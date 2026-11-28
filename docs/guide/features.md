@@ -7122,8 +7122,9 @@ kernel.
   signal adds to its overrun only while the thread has not taken it yet, and
   is lost if the thread has exited. A periodic timer's signal that would be
   dropped as ignored, as it is sent or as `sigaction` makes it ignored, is
-  kept aside with its later expiries counted as overruns, and is queued again
-  once `sigaction` no longer ignores it, as Linux's `ignored_list`; a one-shot
+  kept aside with its later expiries counted as overruns, as Linux's
+  `ignored_list`. It is queued again when `sigaction` replaces `SIG_IGN`;
+  one ignored by default goes back at its timer's next expiry. A one-shot
   timer's is dropped, and so is one kept aside when its timer is set again or
   deleted. A timer on `CLOCK_PROCESS_CPUTIME_ID`
   counts the process's CPU time, and one on `CLOCK_THREAD_CPUTIME_ID` that

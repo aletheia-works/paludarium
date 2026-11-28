@@ -2863,22 +2863,30 @@ fn expire_at(f: &mut Fixture, now: u64) {
 }
 /// A SIGUSR1 timer on the monotonic clock, its ID 0, with value 7.
 fn usr1_timer(f: &mut Fixture) {
+    signal_timer(f, 10);
+}
+/// The same with signal `number`.
+fn signal_timer(f: &mut Fixture, number: u64) {
     let (sev, id) = (DATA + 0x40, DATA);
     f.host
         .set_clock(paludarium_host::ClockId::Monotonic, 1_000_000_000);
     f.mem.write_u64(GuestAddr(sev), 7).unwrap();
-    f.mem.write_u64(GuestAddr(sev + 8), 10).unwrap(); // SIGUSR1, SIGEV_SIGNAL
+    f.mem.write_u64(GuestAddr(sev + 8), number).unwrap(); // SIGEV_SIGNAL
     assert_eq!(f.ret(nr::TIMER_CREATE, &[1, sev, id]), 0);
 }
 /// Takes a pending SIGUSR1 with `rt_sigtimedwait` and no wait; its
 /// `si_overrun`, or the errno.
 fn take_usr1(f: &mut Fixture) -> Result<i32, u64> {
+    take_signal(f, 10)
+}
+/// The same with signal `number`.
+fn take_signal(f: &mut Fixture, number: u64) -> Result<i32, u64> {
     let (set, info, spec) = (DATA + 0x200, DATA + 0x300, DATA + 0x280);
-    f.mem.write_u64(GuestAddr(set), 1 << 9).unwrap();
+    f.mem.write_u64(GuestAddr(set), 1 << (number - 1)).unwrap();
     f.mem.write_u64(GuestAddr(spec), 0).unwrap();
     f.mem.write_u64(GuestAddr(spec + 8), 0).unwrap();
     match f.ret(nr::RT_SIGTIMEDWAIT, &[set, info, spec, 8]) {
-        10 => {
+        got if got == number => {
             let mut siginfo = [0u8; 32];
             f.mem.read(GuestAddr(info), &mut siginfo).unwrap();
             assert_eq!(i32::from_le_bytes(siginfo[8..12].try_into().unwrap()), -2);
@@ -2910,6 +2918,24 @@ fn posix_timer_ignored_signal_is_kept_aside_until_unignored() {
     assert_eq!(take_usr1(&mut f), Ok(4));
     assert_eq!(f.ret(nr::TIMER_GETOVERRUN, &[0]), 4);
     assert_eq!(take_usr1(&mut f), Err(errno(Errno::EAGAIN)));
+}
+/// A handler for a signal ignored by default (SIG_DFL of SIGURG) does not
+/// queue again what was kept aside, as only SIG_IGN is Linux's
+/// `was_ignored`: the timer's next expiry puts it back, its overrun
+/// counted.
+#[test]
+fn posix_timer_signal_ignored_by_default_waits_for_the_next_expiry() {
+    let mut f = fixture();
+    let spec = DATA + 0x100;
+    signal_timer(&mut f, 23);
+    timer_spec(&mut f, spec, 10_000_000, 10_000_000);
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, spec, 0]), 0);
+    expire_at(&mut f, 1_015_000_000);
+    f.thread.state.signal_mask = 1 << 22;
+    set_handler(&mut f, 23, 0x1000);
+    assert_eq!(take_signal(&mut f, 23), Err(errno(Errno::EAGAIN)));
+    expire_at(&mut f, 1_025_000_000);
+    assert_eq!(take_signal(&mut f, 23), Ok(1));
 }
 /// A one-shot timer's ignored signal is dropped, as is one kept aside
 /// when the timer is set again.

@@ -4583,13 +4583,13 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // An ignored signal's pending instances go, as in Linux's
         // do_sigaction: SIG_IGN, or SIG_DFL for one whose default is to
         // ignore it (SIGCHLD, SIGCONT, SIGURG, SIGWINCH). A timer's signal
-        // kept aside while it was ignored is queued again once it is not.
-        let ignores = |action: SignalAction| {
-            action.handler == 1 || action.handler == 0 && matches!(key, 17 | 18 | 23 | 28)
-        };
-        if ignores(new) {
+        // kept aside is queued again when SIG_IGN gives way, as Linux's
+        // `was_ignored` has it; one ignored by default, or by the init of
+        // a nested PID namespace, waits for its timer's next expiry, which
+        // finds it queued and puts it back.
+        if new.handler == 1 || new.handler == 0 && matches!(key, 17 | 18 | 23 | 28) {
             c.group.discard_pending(key, c.process);
-        } else if ignores(old) {
+        } else if old.handler == 1 {
             c.group.unignore_timers(key);
         }
     }

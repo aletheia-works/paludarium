@@ -237,7 +237,7 @@ impl SignalInbox {
     /// signal still waits here, the expiry adds to its overrun instead, as
     /// Linux does with a timer's one pending signal. Returns the timer and
     /// the overrun its signal now has. One Linux would drop as ignored
-    /// (`queue` false) only adds to the overrun of one waiting here: with
+    /// (`queue_it` false) only adds to the overrun of one waiting here: with
     /// none, it is not queued and this gives `None`.
     pub(crate) fn send_timer(
         &self,
@@ -517,7 +517,6 @@ impl SignalInbox {
             .iter()
             .any(|s| fatal(s.number))
     }
-    /// Drops the queued instances of signal `number`.
     /// Takes every signal `number` away; gives those of the timers.
     pub(crate) fn purge(&self, number: i32) -> Vec<signals::TimerSignal> {
         let mut timers = Vec::new();

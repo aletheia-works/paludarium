@@ -845,9 +845,9 @@ fn connect(c: &mut Context<'_>, op: &mut Op, file: &Arc<dyn FileHandle>) -> Issu
 /// ([`crate::sockets::inq_hint`]). One with `MSG_WAITALL` that filled some
 /// of it uses it then, a ring's leaving the head (`io_net_kbuf_recyle`),
 /// and waits to fill the rest, keeping it; its completion names it, with
-/// no `IORING_CQE_F_BUF_MORE`. A ring's with `IOU_PBUF_RING_INC` would be
-/// handed out again meanwhile, so that receive ends short instead
-/// ([`super::Received::can_wait`]).
+/// no `IORING_CQE_F_BUF_MORE`, as Linux 7.0 has it, before 8444de681a17
+/// (`io_net_kbuf_can_retry`) made one of a ring with `IOU_PBUF_RING_INC`
+/// end short.
 ///
 /// A send checks for a socket first (`ENOTSOCK`), and so does a receive,
 /// as Linux master has it (Linux 7.0 waits first with
@@ -1000,11 +1000,7 @@ fn transfer(
                 }
                 return Issued::Again(mask);
             }
-            Ok(n)
-                if n > 0
-                    && crate::sockets::is_stream(file)
-                    && chosen.is_none_or(|chosen| !chosen.incremental) =>
-            {
+            Ok(n) if n > 0 && crate::sockets::is_stream(file) => {
                 // A selected buffer is used now, and kept as it is left.
                 if let Some(chosen) = &chosen {
                     give_back(c, ring, chosen, &Ok(n));
@@ -1076,9 +1072,10 @@ fn transfer(
 /// buffers' flags, so that it does not try again.
 ///
 /// With `MSG_WAITALL` a try that fills fewer bytes than its buffers have
-/// fails, but on a stream or sequenced-packet socket, when it can keep
-/// them ([`super::Received::can_wait`]): it uses them then and waits to
-/// fill the rest, as [`transfer`] does. A message cut fails it too.
+/// fails, but on a stream or sequenced-packet socket it uses them then and
+/// waits to fill the rest, keeping them, as [`transfer`] does: a bundle
+/// of several buffers too, as Linux 7.0 has it, before 8444de681a17
+/// (`io_net_kbuf_can_retry`) made that end short. A message cut fails it too.
 fn receive_bundle(
     c: &mut Context<'_>,
     ring: &Ring,
@@ -1211,12 +1208,8 @@ fn receive_bundle(
         );
         let short = whole && n < room;
         // `io_net_retry`: one that filled its buffers in part waits for the
-        // rest, keeping them, unless they would be handed out again.
-        if short
-            && n > 0
-            && crate::sockets::is_stream(file)
-            && received.as_ref().is_none_or(super::Received::can_wait)
-        {
+        // rest, keeping them.
+        if short && n > 0 && crate::sockets::is_stream(file) {
             let mut left = pieces;
             advance(&mut left, n);
             let bid = match (&held, &received) {

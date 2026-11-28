@@ -9357,18 +9357,25 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap_flags(&mut f, &r), [(1, 4, BUFFER | 12 << 16)]);
         assert_eq!(bytes(&f, got + 16, 4), b"abcd");
-        // A bundle of several ends short, and fails its link, as Linux
-        // master has it (8444de681a17).
+        // A bundle of several waits too, as Linux 7.0 has it (before
+        // 8444de681a17): the head moves past the buffers it filled in part
+        // once, and not again as it completes.
         assert_eq!(f.ret(1, &[b, put, 2]), 2);
         let linked = select(net(RECV, a, 0, 0, 8, WAITALL, 16), 1, LINK);
         submit_only(&mut f, &r, &[linked, nop(2, 0, 0, 0, 0)]);
+        assert_eq!(reap_flags(&mut f, &r), []);
+        assert_eq!(head(&mut f, &r, 1), 4);
+        assert_eq!(f.ret(1, &[b, put + 2, 6]), 6);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(
             reap_flags(&mut f, &r),
-            [(1, 2, BUFFER | 13 << 16), (2, -125, 0)]
+            [(1, 8, BUFFER | 13 << 16), (2, 0, 0)]
         );
         assert_eq!(head(&mut f, &r, 1), 4);
-        // So does one of a ring with IOU_PBUF_RING_INC, whose bytes come
-        // off the buffer.
+        assert_eq!(bytes(&f, got + 24, 4), b"abcd");
+        assert_eq!(bytes(&f, got + 32, 4), b"efgh");
+        // So does one of a ring with IOU_PBUF_RING_INC, whose first bytes
+        // come off the buffer as it waits.
         assert_eq!(pbuf(&mut f, &r, 8, 1, 2, 1 | 2), 0);
         let mapped = f.ret(9, &[0, 4096, 3, 0x01, r.fd, 0x8000_0000 | 2 << 16]);
         entry(&f, mapped, 0, got + 0x80, 10, 9);
@@ -9376,12 +9383,16 @@ mod io_uring {
         assert_eq!(f.ret(1, &[b, put, 2]), 2);
         let linked = select(net(RECV, a, 0, 0, 0, WAITALL, 0), 2, LINK);
         submit_only(&mut f, &r, &[linked, nop(2, 0, 0, 0, 0)]);
+        assert_eq!(reap_flags(&mut f, &r), []);
+        assert_eq!(f.ret(1, &[b, put, 8]), 8);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(
             reap_flags(&mut f, &r),
-            [(1, 2, BUFFER | BUF_MORE | 9 << 16), (2, -125, 0)]
+            [(1, 10, BUFFER | 9 << 16), (2, 0, 0)]
         );
         assert_eq!(f.mem.read_u64(GuestAddr(mapped)).unwrap(), got + 0x82);
         assert_eq!(u32_at(&f, mapped + 8), 8);
+        assert_eq!(bytes(&f, got + 0x80, 10), b"ababcdefgh");
         // A datagram shorter than the buffer, or cut, fails it.
         let (c, d) = unix_pair(&mut f, 2);
         assert_eq!(one(&mut f, &r, &provide(1, got, 6, 7, 4)), 0);

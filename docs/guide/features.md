@@ -2269,9 +2269,9 @@ kernel.
   the rest, a bundle of one buffer too; its completion names it, without
   `IORING_CQE_F_BUF_MORE`, and one cancelled as it waits gives what it read
   with it. A buffer of an incremental ring, or a bundle of several ring
-  buffers, filled in part ends short instead and fails the link (see
-  [Limitations](./limitations.md)). A datagram shorter than the buffer, or
-  cut, fails the link. A receive
+  buffers, waits the same way, as Linux 7.0 does; Linux master ends it
+  short (see [Limitations](./limitations.md)). A datagram shorter than the
+  buffer, or cut, fails the link. A receive
   has `IORING_CQE_F_SOCK_NONEMPTY` while bytes are left on a TCP socket
   (or once its peer finished, as `tcp_inq_hint` tells) or an AF_UNIX
   stream, and an accept while more TCP connections wait. A new socket or

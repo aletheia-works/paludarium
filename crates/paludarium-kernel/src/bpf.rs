@@ -3579,6 +3579,41 @@ mod tests {
     }
 
     #[test]
+    fn the_bloom_hashes_keep_their_outputs() {
+        // A digest of the hashes of bytes and of words at every length
+        // through four 12-byte blocks, under seeds that reach every bit.
+        let (bytes_hash, words_hash) = (jhash, jhash2);
+        let seeds = [0, 1, 2, 7, 0x8000_0000, 0xdead_beef, 0x2152_4111, u32::MAX];
+        let data: Vec<u8> = (0..52u32)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8 ^ (i as u8))
+            .collect();
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |h: u32| {
+            for b in h.to_le_bytes() {
+                digest ^= u64::from(b);
+                digest = digest.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for &seed in &seeds {
+            for len in 0..=data.len() {
+                fold(bytes_hash(&data[..len], seed));
+                fold(bytes_hash(&[0xff; 52][..len], seed));
+            }
+            let words: Vec<u32> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            for len in 0..=words.len() {
+                fold(words_hash(&words[..len], seed));
+                fold(words_hash(&[u32::MAX; 13][..len], seed));
+            }
+        }
+        assert_eq!(digest, 0xdb2c_84f0_d263_4cfc);
+    }
+
+    #[test]
     fn a_bloom_filter_knows_what_was_pushed() {
         assert_eq!(Bloom::mask(1, 5), 63);
         assert_eq!(Bloom::mask(100, 5), 1023);

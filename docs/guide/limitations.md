@@ -565,10 +565,19 @@ verified.
   frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
   before the walk as master does ("recursive call from %s() to %s()",
   `EINVAL`): the differential tests compare the line with that kernel,
-  and master's check comes here once it has it. A scalar is a value the
-  verifier knows or nothing at all, where Linux keeps its bounds, so it
-  walks both ways of a jump Linux knows goes one way, and it prunes no
-  states, so a program with many branches may reach the limits sooner. A
+  and master's check comes here once it has it. What the verifier
+  knows of a scalar is never more than Linux knows, and is less in
+  places, so it may walk both ways of a jump Linux knows goes one way:
+  it does not follow a division, a remainder, a byte swap, a
+  sign-extending move or `BPF_NEG` of a value it does not know, nor a
+  shift by a register; it keeps a product's bounds only for factors of
+  32 bits (16 in a 32-bit product); it keeps no bounds of the low 32
+  bits of its own (it derives them from the 64-bit ones), learns nothing
+  from a 32-bit jump, from `!=` or from `BPF_JSET`, nor of registers
+  that are copies of those a jump compares; a sign-extending load of a
+  value it does not know gives any value; and of a narrower spill it
+  keeps only a known value. It also prunes no states, so a program with
+  many branches may reach the limits sooner. A
   lookup's result may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with
   the immediate 0, or with a value's or a map's pointer it equals, tells,
   or an array's key is one the stack holds

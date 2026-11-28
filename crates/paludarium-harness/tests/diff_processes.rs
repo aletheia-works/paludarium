@@ -434,6 +434,8 @@ mod linux {
         // Its maps need CAP_BPF.
         bpf_prog_maps => ("bpf-prog-maps", "bpf-prog", root),
         // Its maps need CAP_BPF.
+        bpf_prog_ranges => ("bpf-prog-ranges", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_rewrites => ("bpf-prog-rewrites", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_segments => ("bpf-prog-segments", "bpf-prog", root),

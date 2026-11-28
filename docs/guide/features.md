@@ -6460,8 +6460,15 @@ kernel.
   and no wider than the spill, which the load zero- or sign-extends), a
   load through a scalar ("R%d invalid mem
   access 'scalar'", `EACCES`) and the exit's R0, which may be any value.
-  A conditional jump whose operands it knows goes one way; any other is
-  walked both ways. It gives up as Linux does after 1,000,000 instructions
+  Of a scalar it knows which bits are known and the unsigned and signed
+  bounds, as Linux keeps them: after a narrow load; after an addition, a
+  subtraction, a product, an AND, an OR, an XOR or a shift by a known
+  amount, of 64 or 32 bits (a 32-bit result is below 2^32); through
+  copies and spills; and after
+  a conditional jump on either side (an order narrows both operands, an
+  equality makes them one). A conditional jump these facts decide goes
+  one way; any other is walked both ways, each side knowing what the
+  jump tells. It gives up as Linux does after 1,000,000 instructions
   or 8,192 jumps waiting to be walked (`E2BIG`).
 
 - Programs use maps as Linux's verifier lets them. A `BPF_LD_IMM64` of a

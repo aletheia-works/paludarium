@@ -136,6 +136,13 @@
    path reaches, a jump into a 64-bit constant or past either end, and a
    jump from a function into the main program, with the first such
    instruction the log names.
+   bpf-prog-ranges: programs whose load depends on what the verifier knows
+   of a number it does not know the value of: its bounds after a narrow
+   load, a 32-bit operation, an AND, a shift, an addition, a product, a
+   copy or a spill, and after a comparison; its bits after an OR or a
+   shift; each in a jump that skips, or falls short of, a read through
+   the number, which is refused wherever a path reaches it. Then programs
+   where neither kernel knows enough to skip it.
    bpf-prog-corpus: 400 programs from a seeded generator, near the edges
    of what the verifier takes: registers read before they are written,
    the stack and a map's value read and written at their bounds, a
@@ -3727,6 +3734,68 @@ static int case_cfg(void) {
     return 0;
 }
 
+/* bpf-prog-ranges. R2 is the number. ALWAYS(jump) skips the read through
+   it if the jump is taken; NEVER(jump) reaches it only if it is. */
+#define TRAP LDX_B(0, 2, 0)
+#define ALWAYS(...) I(__VA_ARGS__), TRAP, EXIT()
+#define NEVER(...) I(__VA_ARGS__), EXIT(), TRAP, EXIT()
+#define MARK LDX_W(2, 1, 8)    /* __sk_buff.mark: 32 bits */
+#define WORD LDX_DW(2, 10, -8) /* 64 bits never written */
+#define BYTE LDX_B(2, 10, -8)  /* 8 bits never written */
+#define TWO32 MOV(3, 1), I(0x67, 3, 0, 0, 32) /* r3 = 1 << 32 */
+static int case_ranges(void) {
+    /* Programs it takes: the jump is decided. */
+    LOAD("32-bit load below 2^32", MOV(0, 0), MARK, TWO32, ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("byte load at most 255", MOV(0, 0), BYTE, ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("byte load not above 255", MOV(0, 0), BYTE, NEVER(0x25, 2, 0, 1, 255));
+    LOAD("byte load signed above -1", MOV(0, 0), BYTE, ALWAYS(0x65, 2, 0, 1, -1));
+    LOAD("and of 7", MOV(0, 0), MARK, I(0x57, 2, 0, 0, 7), NEVER(0x25, 2, 0, 1, 7));
+    LOAD("right shift by 60", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 60), ALWAYS(0xa5, 2, 0, 1, 16));
+    LOAD("arithmetic right shift by 56", MOV(0, 0), WORD, I(0xc7, 2, 0, 0, 56),
+         ALWAYS(0xc5, 2, 0, 1, 128));
+    LOAD("or of 1", MOV(0, 0), MARK, I(0x47, 2, 0, 0, 1), ALWAYS(0x45, 2, 0, 1, 1));
+    LOAD("left shift by 1", MOV(0, 0), MARK, I(0x67, 2, 0, 0, 1), NEVER(0x45, 2, 0, 1, 1));
+    LOAD("left shift of a byte", MOV(0, 0), BYTE, I(0x67, 2, 0, 0, 4), ALWAYS(0xb5, 2, 0, 1, 4080));
+    LOAD("byte plus 10", MOV(0, 0), BYTE, ADD(2, 10), ALWAYS(0xb5, 2, 0, 1, 265));
+    LOAD("byte plus 10 at least 10", MOV(0, 0), BYTE, ADD(2, 10), ALWAYS(0x35, 2, 0, 1, 10));
+    LOAD("byte less a byte", MOV(0, 0), BYTE, LDX_B(3, 10, -16), I(0x1f, 2, 3, 0, 0),
+         ALWAYS(0xc5, 2, 0, 1, 256));
+    LOAD("byte times byte", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x2f, 2, 3, 0, 0),
+         ALWAYS(0xb5, 2, 0, 1, 65025));
+    LOAD("32-bit add", MOV(0, 0), WORD, I(0x04, 2, 0, 0, 1), TWO32, ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("32-bit move", MOV(0, 0), WORD, I(0xbc, 2, 2, 0, 0), TWO32, ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("32-bit jump on an and", MOV(0, 0), WORD, I(0x57, 2, 0, 0, 255), ALWAYS(0xb6, 2, 0, 1, 255));
+    LOAD("copy", MOV(0, 0), BYTE, MOV_REG(4, 2), MOV_REG(2, 4), ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("spill and fill", MOV(0, 0), BYTE, STX_DW(10, 2, -16), LDX_DW(2, 10, -16),
+         ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("after a comparison", MOV(0, 0), MARK, I(0x25, 2, 0, 3, 10), NEVER(0x25, 2, 0, 1, 20));
+    LOAD("after a signed comparison", MOV(0, 0), WORD, I(0x65, 2, 0, 4, 10), I(0xc5, 2, 0, 3, -10),
+         NEVER(0x65, 2, 0, 1, 10));
+    LOAD("after an equality", MOV(0, 0), MARK, I(0x55, 2, 0, 2, 5), ALWAYS(0x15, 2, 0, 1, 5));
+    LOAD("after a comparison of registers", MOV(0, 0), MARK, I(0x57, 2, 0, 0, 7), LDX_W(3, 1, 0),
+         I(0x2d, 3, 2, 3, 0), NEVER(0x25, 3, 0, 1, 7));
+    LOAD("the other side of a comparison", MOV(0, 0), BYTE, I(0xa5, 2, 0, 2, 100),
+         ALWAYS(0x35, 2, 0, 1, 100));
+
+    /* Programs it refuses: the read is reached. */
+    LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
+    LOAD("64-bit add that may wrap", MOV(0, 0), WORD, ADD(2, 1), ALWAYS(0x25, 2, 0, 1, 0));
+    LOAD("and of an unknown", MOV(0, 0), MARK, LDX_W(3, 1, 0), I(0x5f, 2, 3, 0, 0),
+         ALWAYS(0xb5, 2, 0, 1, 7));
+    LOAD("left shift past the top", MOV(0, 0), BYTE, I(0x67, 2, 0, 0, 60), ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("32-bit jump on a 64-bit bound", MOV(0, 0), BYTE, I(0x67, 2, 0, 0, 28),
+         ALWAYS(0xb6, 2, 0, 1, 0x7fffffff));
+    LOAD("not equal tells nothing", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 5), ALWAYS(0x55, 2, 0, 1, 5));
+    return 0;
+}
+#undef TRAP
+#undef ALWAYS
+#undef NEVER
+#undef MARK
+#undef WORD
+#undef BYTE
+#undef TWO32
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
@@ -3746,5 +3815,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-segments")) return case_segments();
     if (!strcmp(mode, "bpf-prog-testrun")) return case_testrun();
     if (!strcmp(mode, "bpf-prog-cfg")) return case_cfg();
+    if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
     return 2;
 }

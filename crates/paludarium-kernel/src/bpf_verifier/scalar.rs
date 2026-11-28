@@ -1,0 +1,760 @@
+//! What the verifier knows of a scalar: which of its bits are known, and
+//! the unsigned and signed intervals it lies in.
+//!
+//! Linux keeps the same kinds of facts of a scalar (Documentation/bpf's
+//! verifier page: a "tnum" of known bits and minimum and maximum values,
+//! signed and unsigned, of 64 and 32 bits); the known bits' arithmetic is
+//! that of Vishwanathan et al., "Sound, Precise, and Fast Abstract
+//! Interpretation with Tristate Numbers" (CGO 2022).
+//!
+//! The rule here is stricter than soundness: what is known here is never
+//! more than what Linux knows. A scalar here holds every value Linux's
+//! register may hold, so a jump decided here is decided by Linux the same
+//! way, and a path walked by Linux is walked here too (with more, perhaps:
+//! the gap of the safe direction). So that it holds:
+//! - each operation gives Linux's result or less (often nothing at all);
+//! - [`Scalar::tidy`] draws only conclusions Linux draws after each
+//!   operation, in the order it draws them;
+//! - the 32-bit halves are not kept: they come from the 64-bit facts, as
+//!   Linux also derives them.
+
+/// The width an operation or a comparison works in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Width {
+    W32,
+    W64,
+}
+
+impl Width {
+    /// The largest unsigned value.
+    fn max(self) -> u64 {
+        match self {
+            Width::W32 => u64::from(u32::MAX),
+            Width::W64 => u64::MAX,
+        }
+    }
+    fn bits(self) -> u32 {
+        match self {
+            Width::W32 => 32,
+            Width::W64 => 64,
+        }
+    }
+    /// The signed range.
+    fn signed(self) -> (i64, i64) {
+        match self {
+            Width::W32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Width::W64 => (i64::MIN, i64::MAX),
+        }
+    }
+    /// `v`'s low bits, read as signed in this width.
+    fn signed_of(self, v: u64) -> i64 {
+        match self {
+            Width::W32 => i64::from(v as u32 as i32),
+            Width::W64 => v as i64,
+        }
+    }
+}
+
+/// Bits known and unknown: a bit set in `unknown` may be either; any other
+/// is the bit of `known`, whose bits in `unknown` are clear.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Bits {
+    known: u64,
+    unknown: u64,
+}
+
+impl Bits {
+    const ANY: Bits = Bits {
+        known: 0,
+        unknown: u64::MAX,
+    };
+    fn exact(v: u64) -> Bits {
+        Bits {
+            known: v,
+            unknown: 0,
+        }
+    }
+    fn new(known: u64, unknown: u64) -> Bits {
+        Bits {
+            known: known & !unknown,
+            unknown,
+        }
+    }
+    /// Kept to the low bits of `w`, the others 0.
+    fn cut(self, w: Width) -> Bits {
+        Bits::new(self.known & w.max(), self.unknown & w.max())
+    }
+    /// The bits every value of `lo..=hi` shares: those above the highest
+    /// bit where the two differ.
+    fn spanning(lo: u64, hi: u64) -> Bits {
+        let differ = lo ^ hi;
+        if differ == 0 {
+            return Bits::exact(lo);
+        }
+        let free = u64::MAX >> differ.leading_zeros();
+        Bits::new(lo, free)
+    }
+    /// The bits both know of a value both describe.
+    fn both(self, other: Bits) -> Bits {
+        Bits::new(self.known | other.known, self.unknown & other.unknown)
+    }
+    /// The paper's addition: the bits a carry may reach are unknown.
+    fn add(self, b: Bits) -> Bits {
+        let low = self.known.wrapping_add(b.known);
+        let high = low.wrapping_add(self.unknown.wrapping_add(b.unknown));
+        Bits::new(low, (low ^ high) | self.unknown | b.unknown)
+    }
+    /// The paper's subtraction: the bits a borrow may reach are unknown.
+    fn sub(self, b: Bits) -> Bits {
+        let diff = self.known.wrapping_sub(b.known);
+        let most = diff.wrapping_add(self.unknown);
+        let least = diff.wrapping_sub(b.unknown);
+        Bits::new(diff, (most ^ least) | self.unknown | b.unknown)
+    }
+    fn and(self, b: Bits) -> Bits {
+        let known = self.known & b.known;
+        let maybe = (self.known | self.unknown) & (b.known | b.unknown);
+        Bits::new(known, maybe & !known)
+    }
+    fn or(self, b: Bits) -> Bits {
+        let known = self.known | b.known;
+        Bits::new(known, (self.unknown | b.unknown) & !known)
+    }
+    fn xor(self, b: Bits) -> Bits {
+        Bits::new(self.known ^ b.known, self.unknown | b.unknown)
+    }
+    fn shl(self, k: u32) -> Bits {
+        Bits::new(self.known << k, self.unknown << k)
+    }
+    fn shr(self, k: u32) -> Bits {
+        Bits::new(self.known >> k, self.unknown >> k)
+    }
+    /// An arithmetic shift in `w`: the sign bit, known or not, is copied.
+    fn sar(self, k: u32, w: Width) -> Bits {
+        let wide = |v: u64| w.signed_of(v);
+        Bits::new(
+            (wide(self.known) >> k) as u64,
+            (wide(self.unknown) >> k) as u64,
+        )
+        .cut(w)
+    }
+    /// The least and greatest values, unsigned.
+    fn umin(self) -> u64 {
+        self.known
+    }
+    fn umax(self) -> u64 {
+        self.known | self.unknown
+    }
+    /// The least and greatest values, signed in `w`: an unknown sign bit
+    /// set for the least, clear for the greatest.
+    fn smin(self, w: Width) -> i64 {
+        let sign = 1u64 << (w.bits() - 1);
+        w.signed_of(self.known | (self.unknown & sign))
+    }
+    fn smax(self, w: Width) -> i64 {
+        let sign = 1u64 << (w.bits() - 1);
+        w.signed_of(self.known | (self.unknown & !sign & w.max()))
+    }
+}
+
+/// A scalar of some width: its known bits, and intervals unsigned and
+/// signed. The facts of a 64-bit register are a `Scalar` of [`Width::W64`];
+/// those of its low half come from them ([`Scalar::low`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Scalar {
+    bits: Bits,
+    umin: u64,
+    umax: u64,
+    smin: i64,
+    smax: i64,
+}
+
+/// The ways a scalar comparison of two registers can go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Outcome {
+    Always,
+    Never,
+    Either,
+}
+
+impl Scalar {
+    /// Any 64-bit value.
+    pub(super) const ANY: Scalar = Scalar {
+        bits: Bits::ANY,
+        umin: 0,
+        umax: u64::MAX,
+        smin: i64::MIN,
+        smax: i64::MAX,
+    };
+
+    /// Any value of `w`.
+    fn any(w: Width) -> Scalar {
+        let (smin, smax) = w.signed();
+        Scalar {
+            bits: Bits::ANY.cut(w),
+            umin: 0,
+            umax: w.max(),
+            smin,
+            smax,
+        }
+    }
+
+    /// The value `v` (of `w`'s low bits).
+    pub(super) fn exact(v: u64) -> Scalar {
+        Scalar::exact_in(v, Width::W64)
+    }
+    fn exact_in(v: u64, w: Width) -> Scalar {
+        let v = v & w.max();
+        Scalar {
+            bits: Bits::exact(v),
+            umin: v,
+            umax: v,
+            smin: w.signed_of(v),
+            smax: w.signed_of(v),
+        }
+    }
+
+    /// The value, if only one is possible.
+    pub(super) fn known(self) -> Option<u64> {
+        (self.bits.unknown == 0).then_some(self.bits.known)
+    }
+
+    /// The known bits' values, and the bits not known (a tnum's `value`
+    /// and `mask`).
+    pub(super) fn bits(self) -> (u64, u64) {
+        (self.bits.known, self.bits.unknown)
+    }
+
+    /// The low half's facts, as a scalar of [`Width::W32`]: its bits, its
+    /// unsigned interval when the upper half does not change across the
+    /// 64-bit one, and what these tell.
+    pub(super) fn low(self) -> Scalar {
+        let mut low = Scalar::any(Width::W32);
+        low.bits = self.bits.cut(Width::W32);
+        if self.umin >> 32 == self.umax >> 32 {
+            low.umin = self.umin & 0xffff_ffff;
+            low.umax = self.umax & 0xffff_ffff;
+        }
+        low.tidy(Width::W32)
+    }
+
+    /// The low half zero-extended (`zext_32_to_64`): a 32-bit operation's
+    /// result, or a 32-bit move.
+    pub(super) fn zero_extended(low: Scalar) -> Scalar {
+        Scalar {
+            bits: low.bits.cut(Width::W32),
+            umin: low.umin,
+            umax: low.umax,
+            smin: low.umin as i64,
+            smax: low.umax as i64,
+        }
+        .tidy(Width::W64)
+    }
+
+    /// A load of `bytes` of this value (1, 2 or 4), zero-extended: its low
+    /// bits, and its interval when the bits above do not change across it
+    /// (`coerce_reg_to_size`).
+    pub(super) fn truncated(self, bytes: u32) -> Scalar {
+        let mask = (1u64 << (bytes * 8)) - 1;
+        let (umin, umax) = if self.umin & !mask == self.umax & !mask {
+            (self.umin & mask, self.umax & mask)
+        } else {
+            (0, mask)
+        };
+        Scalar {
+            bits: Bits::new(self.bits.known & mask, self.bits.unknown & mask),
+            umin,
+            umax,
+            smin: umin as i64,
+            smax: umax as i64,
+        }
+        .tidy(Width::W64)
+    }
+
+    /// What the facts tell of each other, in this order: the intervals
+    /// from the known bits; each interval from the other where the values
+    /// do not cross the sign; the known bits from the unsigned interval;
+    /// the intervals from the bits again. Facts that cannot all hold leave
+    /// any value of `w`: a path no value takes is walked all the same.
+    fn tidy(mut self, w: Width) -> Scalar {
+        let from_bits = |s: &mut Scalar| {
+            s.umin = s.umin.max(s.bits.umin());
+            s.umax = s.umax.min(s.bits.umax());
+            s.smin = s.smin.max(s.bits.smin(w));
+            s.smax = s.smax.min(s.bits.smax(w));
+        };
+        from_bits(&mut self);
+        let sign = 1u64 << (w.bits() - 1);
+        if self.umin & sign == self.umax & sign {
+            self.smin = self.smin.max(w.signed_of(self.umin));
+            self.smax = self.smax.min(w.signed_of(self.umax));
+        }
+        if (self.smin < 0) == (self.smax < 0) {
+            self.umin = self.umin.max(self.smin as u64 & w.max());
+            self.umax = self.umax.min(self.smax as u64 & w.max());
+        }
+        self.bits = self.bits.both(Bits::spanning(self.umin, self.umax));
+        from_bits(&mut self);
+        let empty = self.umin > self.umax
+            || self.smin > self.smax
+            || self.bits.known & self.bits.unknown != 0;
+        if empty { Scalar::any(w) } else { self }
+    }
+
+    /// An operation of this width with a register of facts `b`. `None`
+    /// is an operation it does not follow, whose result may be any 64-bit
+    /// value.
+    pub(super) fn binary(op: Op, w: Width, a: Scalar, b: Scalar) -> Option<Scalar> {
+        // A shift by an amount known, all of whose 64 bits are below the
+        // width.
+        if matches!(op, Op::Lsh | Op::Rsh | Op::Arsh)
+            && b.known().is_none_or(|k| k >= u64::from(w.bits()))
+        {
+            return None;
+        }
+        let (a, b) = match w {
+            Width::W64 => (a, b),
+            Width::W32 => (a.low(), b.low()),
+        };
+        let r = Scalar::op(op, w, a, b)?;
+        Some(match w {
+            Width::W64 => r,
+            Width::W32 => Scalar::zero_extended(r),
+        })
+    }
+
+    fn op(op: Op, w: Width, a: Scalar, b: Scalar) -> Option<Scalar> {
+        let full = Scalar::any(w);
+        let (smin_w, smax_w) = w.signed();
+        let signed_in = |v: Option<i64>| v.filter(|v| (smin_w..=smax_w).contains(v));
+        let unsigned_in = |v: Option<u64>| v.filter(|&v| v <= w.max());
+        let mut r = full;
+        match op {
+            Op::Add => {
+                r.bits = a.bits.add(b.bits).cut(w);
+                if let (Some(lo), Some(hi)) = (
+                    unsigned_in(a.umin.checked_add(b.umin)),
+                    unsigned_in(a.umax.checked_add(b.umax)),
+                ) {
+                    (r.umin, r.umax) = (lo, hi);
+                }
+                if let (Some(lo), Some(hi)) = (
+                    signed_in(a.smin.checked_add(b.smin)),
+                    signed_in(a.smax.checked_add(b.smax)),
+                ) {
+                    (r.smin, r.smax) = (lo, hi);
+                }
+            }
+            Op::Sub => {
+                r.bits = a.bits.sub(b.bits).cut(w);
+                if a.umin >= b.umax {
+                    (r.umin, r.umax) = (a.umin - b.umax, a.umax - b.umin);
+                }
+                if let (Some(lo), Some(hi)) = (
+                    signed_in(a.smin.checked_sub(b.smax)),
+                    signed_in(a.smax.checked_sub(b.smin)),
+                ) {
+                    (r.smin, r.smax) = (lo, hi);
+                }
+            }
+            Op::Mul => {
+                // Only products of two values of 32 bits, which no 64-bit
+                // product overflows; the bits only from the interval.
+                let small = u64::from(u32::MAX);
+                if w == Width::W64 && a.umax <= small && b.umax <= small {
+                    (r.umin, r.umax) = (a.umin * b.umin, a.umax * b.umax);
+                }
+                if w == Width::W32 && a.umax <= 0xffff && b.umax <= 0xffff {
+                    (r.umin, r.umax) = (a.umin * b.umin, a.umax * b.umax);
+                }
+            }
+            Op::And => {
+                r.bits = a.bits.and(b.bits);
+                r.umax = a.umax.min(b.umax);
+            }
+            Op::Or => {
+                r.bits = a.bits.or(b.bits);
+                r.umin = a.umin.max(b.umin);
+            }
+            Op::Xor => r.bits = a.bits.xor(b.bits),
+            Op::Lsh | Op::Rsh | Op::Arsh => {
+                // Scalar::binary has checked the amount.
+                let k = b.known()? as u32;
+                match op {
+                    Op::Lsh => {
+                        r.bits = a.bits.shl(k).cut(w);
+                        // Only while the greatest value keeps its top bit
+                        // below the width's.
+                        if a.umax <= 1u64 << (w.bits() - 1 - k) {
+                            (r.umin, r.umax) = (a.umin << k, a.umax << k);
+                        }
+                    }
+                    Op::Rsh => {
+                        r.bits = a.bits.shr(k);
+                        (r.umin, r.umax) = (a.umin >> k, a.umax >> k);
+                    }
+                    _ => {
+                        r.bits = a.bits.sar(k, w);
+                        (r.smin, r.smax) = (a.smin >> k, a.smax >> k);
+                    }
+                }
+            }
+        }
+        Some(r.tidy(w))
+    }
+
+    /// How a comparison `a op b` in `w` goes, from the intervals; and for
+    /// `BPF_JSET` of a known `b`, from the bits.
+    pub(super) fn compare(cond: Cond, w: Width, a: Scalar, b: Scalar) -> Outcome {
+        let (a, b) = match w {
+            Width::W64 => (a, b),
+            Width::W32 => (a.low(), b.low()),
+        };
+        let decide = |always: bool, never: bool| {
+            if always {
+                Outcome::Always
+            } else if never {
+                Outcome::Never
+            } else {
+                Outcome::Either
+            }
+        };
+        let apart = a.umin > b.umax || a.umax < b.umin || a.smin > b.smax || a.smax < b.smin;
+        let same = a.known().is_some() && a.known() == b.known();
+        match cond {
+            Cond::Eq => decide(same, apart),
+            Cond::Ne => decide(apart, same),
+            Cond::Set => match b.known() {
+                Some(m) => decide(a.bits.known & m != 0, a.bits.umax() & m == 0),
+                None => Outcome::Either,
+            },
+            Cond::Gt => decide(a.umin > b.umax, a.umax <= b.umin),
+            Cond::Ge => decide(a.umin >= b.umax, a.umax < b.umin),
+            Cond::Lt => decide(a.umax < b.umin, a.umin >= b.umax),
+            Cond::Le => decide(a.umax <= b.umin, a.umin > b.umax),
+            Cond::Sgt => decide(a.smin > b.smax, a.smax <= b.smin),
+            Cond::Sge => decide(a.smin >= b.smax, a.smax < b.smin),
+            Cond::Slt => decide(a.smax < b.smin, a.smin >= b.smax),
+            Cond::Sle => decide(a.smax <= b.smin, a.smin > b.smax),
+        }
+    }
+
+    /// What a 64-bit comparison `a op b` that holds tells of `a` and `b`:
+    /// an order narrows both intervals, an equality makes both the facts
+    /// of both. A comparison that does not hold is passed as its negation.
+    /// Nothing is learnt from `!=` and `BPF_JSET`.
+    pub(super) fn holds(cond: Cond, a: Scalar, b: Scalar) -> (Scalar, Scalar) {
+        let (mut a, mut b) = (a, b);
+        match cond {
+            Cond::Eq => {
+                let both = Scalar {
+                    bits: a.bits.both(b.bits),
+                    umin: a.umin.max(b.umin),
+                    umax: a.umax.min(b.umax),
+                    smin: a.smin.max(b.smin),
+                    smax: a.smax.min(b.smax),
+                };
+                (a, b) = (both, both);
+            }
+            Cond::Ne | Cond::Set => {}
+            // a > b: a is above b's least, b below a's greatest.
+            Cond::Gt => {
+                a.umin = a.umin.max(b.umin.saturating_add(1));
+                b.umax = b.umax.min(a.umax.saturating_sub(1));
+            }
+            Cond::Ge => {
+                a.umin = a.umin.max(b.umin);
+                b.umax = b.umax.min(a.umax);
+            }
+            Cond::Lt => return swap(Scalar::holds(Cond::Gt, b, a)),
+            Cond::Le => return swap(Scalar::holds(Cond::Ge, b, a)),
+            Cond::Sgt => {
+                a.smin = a.smin.max(b.smin.saturating_add(1));
+                b.smax = b.smax.min(a.smax.saturating_sub(1));
+            }
+            Cond::Sge => {
+                a.smin = a.smin.max(b.smin);
+                b.smax = b.smax.min(a.smax);
+            }
+            Cond::Slt => return swap(Scalar::holds(Cond::Sgt, b, a)),
+            Cond::Sle => return swap(Scalar::holds(Cond::Sge, b, a)),
+        }
+        (a.tidy(Width::W64), b.tidy(Width::W64))
+    }
+}
+
+fn swap((a, b): (Scalar, Scalar)) -> (Scalar, Scalar) {
+    (b, a)
+}
+
+/// The operations of two scalars followed here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Op {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Lsh,
+    Rsh,
+    Arsh,
+}
+
+/// The conditions of a conditional jump.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Cond {
+    Eq,
+    Ne,
+    Set,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Sgt,
+    Sge,
+    Slt,
+    Sle,
+}
+
+impl Cond {
+    /// The condition that holds where this one does not.
+    pub(super) fn negated(self) -> Cond {
+        match self {
+            Cond::Eq => Cond::Ne,
+            Cond::Ne => Cond::Eq,
+            // Nothing is learnt from either side of a BPF_JSET.
+            Cond::Set => Cond::Set,
+            Cond::Gt => Cond::Le,
+            Cond::Ge => Cond::Lt,
+            Cond::Lt => Cond::Ge,
+            Cond::Le => Cond::Gt,
+            Cond::Sgt => Cond::Sle,
+            Cond::Sge => Cond::Slt,
+            Cond::Slt => Cond::Sge,
+            Cond::Sle => Cond::Sgt,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        /// A value near an edge: small, near a sign, near the top.
+        fn edgy(&mut self) -> u64 {
+            let small = self.next() % 300;
+            match self.next() % 6 {
+                0 => small,
+                1 => u64::MAX - small,
+                2 => (1 << 63) + small - 150,
+                3 => (1 << 31) + small - 150,
+                4 => u64::from(u32::MAX) - small,
+                _ => self.next(),
+            }
+        }
+    }
+
+    impl Scalar {
+        fn holds_value(self, v: u64, w: Width) -> bool {
+            let v = v & w.max();
+            v & !self.bits.unknown == self.bits.known
+                && (self.umin..=self.umax).contains(&v)
+                && (self.smin..=self.smax).contains(&w.signed_of(v))
+        }
+    }
+
+    /// Facts of a random set of values that holds `v`.
+    fn around(rng: &mut Rng, v: u64) -> Scalar {
+        let other = rng.edgy();
+        let (lo, hi) = (v.min(other), v.max(other));
+        let mut s = Scalar::ANY;
+        match rng.next() % 4 {
+            0 => s = Scalar::exact(v),
+            1 => (s.umin, s.umax) = (lo, hi),
+            2 => {
+                let (lo, hi) = ((v as i64).min(other as i64), (v as i64).max(other as i64));
+                (s.smin, s.smax) = (lo, hi);
+            }
+            _ => s.bits = Bits::new(v, rng.next() & rng.next()),
+        }
+        let s = s.tidy(Width::W64);
+        assert!(s.holds_value(v, Width::W64), "{s:?} {v:#x}");
+        s
+    }
+
+    fn concrete(op: Op, w: Width, a: u64, b: u64) -> Option<u64> {
+        let (a, b) = (a & w.max(), b & w.max());
+        let k = b as u32;
+        let r = match op {
+            Op::Add => a.wrapping_add(b),
+            Op::Sub => a.wrapping_sub(b),
+            Op::Mul => a.wrapping_mul(b),
+            Op::And => a & b,
+            Op::Or => a | b,
+            Op::Xor => a ^ b,
+            _ if b >= u64::from(w.bits()) => return None,
+            Op::Lsh => a << k,
+            Op::Rsh => a >> k,
+            Op::Arsh => (w.signed_of(a) >> k) as u64,
+        };
+        Some(r & w.max())
+    }
+
+    const OPS: [Op; 9] = [
+        Op::Add,
+        Op::Sub,
+        Op::Mul,
+        Op::And,
+        Op::Or,
+        Op::Xor,
+        Op::Lsh,
+        Op::Rsh,
+        Op::Arsh,
+    ];
+    const CONDS: [Cond; 11] = [
+        Cond::Eq,
+        Cond::Ne,
+        Cond::Set,
+        Cond::Gt,
+        Cond::Ge,
+        Cond::Lt,
+        Cond::Le,
+        Cond::Sgt,
+        Cond::Sge,
+        Cond::Slt,
+        Cond::Sle,
+    ];
+
+    fn truth(cond: Cond, w: Width, a: u64, b: u64) -> bool {
+        let (a, b) = (a & w.max(), b & w.max());
+        let (sa, sb) = (w.signed_of(a), w.signed_of(b));
+        match cond {
+            Cond::Eq => a == b,
+            Cond::Ne => a != b,
+            Cond::Set => a & b != 0,
+            Cond::Gt => a > b,
+            Cond::Ge => a >= b,
+            Cond::Lt => a < b,
+            Cond::Le => a <= b,
+            Cond::Sgt => sa > sb,
+            Cond::Sge => sa >= sb,
+            Cond::Slt => sa < sb,
+            Cond::Sle => sa <= sb,
+        }
+    }
+
+    /// Every operation's facts hold its result, a decided comparison goes
+    /// that way, and each side's facts hold the values that take it.
+    #[test]
+    fn the_facts_hold_every_value() {
+        let mut rng = Rng(1);
+        for _ in 0..40_000 {
+            let (x, y) = (rng.edgy(), rng.edgy());
+            let (a, b) = (around(&mut rng, x), around(&mut rng, y));
+            for w in [Width::W32, Width::W64] {
+                for op in OPS {
+                    if let (Some(r), Some(v)) = (Scalar::binary(op, w, a, b), concrete(op, w, x, y))
+                    {
+                        assert!(
+                            r.holds_value(v, Width::W64),
+                            "{op:?} {w:?} {a:?} {b:?} {x:#x} {y:#x} -> {r:?}"
+                        );
+                    }
+                }
+                for cond in CONDS {
+                    let t = truth(cond, w, x, y);
+                    match Scalar::compare(cond, w, a, b) {
+                        Outcome::Always => assert!(t, "{cond:?} {w:?} {a:?} {b:?}"),
+                        Outcome::Never => assert!(!t, "{cond:?} {w:?} {a:?} {b:?}"),
+                        Outcome::Either => {}
+                    }
+                    if w == Width::W64 {
+                        let c = if t { cond } else { cond.negated() };
+                        let (ra, rb) = Scalar::holds(c, a, b);
+                        assert!(
+                            ra.holds_value(x, w) && rb.holds_value(y, w),
+                            "{c:?} {a:?} {b:?}"
+                        );
+                    }
+                }
+            }
+            let low = a.low();
+            assert!(low.holds_value(x, Width::W32));
+            assert!(Scalar::zero_extended(low).holds_value(x & 0xffff_ffff, Width::W64));
+            for bytes in [1, 2, 4] {
+                let mask = (1u64 << (bytes * 8)) - 1;
+                assert!(a.truncated(bytes).holds_value(x & mask, Width::W64));
+            }
+        }
+    }
+
+    #[test]
+    fn known_values_stay_known() {
+        let (a, b) = (Scalar::exact(12), Scalar::exact(5));
+        let at = |op, w| Scalar::binary(op, w, a, b).and_then(Scalar::known);
+        assert_eq!(at(Op::Add, Width::W64), Some(17));
+        assert_eq!(at(Op::Sub, Width::W64), Some(7));
+        assert_eq!(at(Op::And, Width::W32), Some(4));
+        assert_eq!(at(Op::Or, Width::W64), Some(13));
+        assert_eq!(at(Op::Xor, Width::W64), Some(9));
+        assert_eq!(at(Op::Lsh, Width::W64), Some(384));
+        assert_eq!(at(Op::Rsh, Width::W64), Some(0));
+        let m = Scalar::exact(u64::MAX);
+        assert_eq!(
+            Scalar::binary(Op::Add, Width::W32, m, Scalar::exact(2)).and_then(Scalar::known),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn the_bounds_a_program_leans_on() {
+        let byte = Scalar::ANY.truncated(1);
+        assert_eq!(
+            (byte.umin, byte.umax, byte.smin, byte.smax),
+            (0, 255, 0, 255)
+        );
+        let masked = Scalar::binary(Op::And, Width::W64, Scalar::ANY, Scalar::exact(7)).unwrap();
+        assert_eq!((masked.umin, masked.umax), (0, 7));
+        assert_eq!(
+            Scalar::compare(Cond::Gt, Width::W64, masked, Scalar::exact(7)),
+            Outcome::Never
+        );
+        assert_eq!(
+            Scalar::compare(Cond::Le, Width::W64, masked, Scalar::exact(7)),
+            Outcome::Always
+        );
+        let shifted = Scalar::binary(Op::Rsh, Width::W64, Scalar::ANY, Scalar::exact(60)).unwrap();
+        assert_eq!(shifted.umax, 15);
+        // A 32-bit result is below 2^32.
+        let low = Scalar::binary(Op::Xor, Width::W32, Scalar::ANY, Scalar::ANY).unwrap();
+        assert_eq!(low.umax, u64::from(u32::MAX));
+        // After `a <= 10`, `a > 20` never holds.
+        let word = Scalar::ANY.truncated(4);
+        let (le, _) = Scalar::holds(Cond::Le, word, Scalar::exact(10));
+        assert_eq!(
+            Scalar::compare(Cond::Gt, Width::W64, le, Scalar::exact(20)),
+            Outcome::Never
+        );
+        // A bit known set decides BPF_JSET.
+        let odd = Scalar::binary(Op::Or, Width::W64, word, Scalar::exact(1)).unwrap();
+        assert_eq!(
+            Scalar::compare(Cond::Set, Width::W64, odd, Scalar::exact(1)),
+            Outcome::Always
+        );
+        let even = Scalar::binary(Op::Lsh, Width::W64, word, Scalar::exact(1)).unwrap();
+        assert_eq!(
+            Scalar::compare(Cond::Set, Width::W64, even, Scalar::exact(1)),
+            Outcome::Never
+        );
+    }
+}

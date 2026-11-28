@@ -5366,8 +5366,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   値を取ります。`UPDATE_ELEM`（`BPF_ANY` だけ）はハッシュごとにビットを立て（ハッシュの数は
   `map_extra` の下位 4 ビットで、0 なら 5。それより上のビットは `EINVAL`）、`LOOKUP_ELEM`
   は値を読んで、どのビットも立っているかを答えます（そうでなければ `ENOENT`。何も書き
-  戻しません）。ハッシュは、値がワードの並びなら Linux の `jhash2`、そうでなければ
-  `jhash` で、シードはランダムか、`BPF_F_ZERO_SEED` なら 0 です。そのため、0 のシードの
+  戻しません）。ハッシュは Linux も使う Bob Jenkins の lookup3 で、値が 32 ビットの
+  ワードの並びならそのワードの、そうでなければバイトのハッシュです。シードはランダムか、
+  `BPF_F_ZERO_SEED` なら 0 です。そのため、0 のシードの
   フィルタは Linux と同じ偽陽性を返します。ビットの数は `max_entries` とハッシュの数の積の
   7 / 5 倍を、64 以上の 2 のべき乗にしたものです（2^31 を超えれば 2^32）。`DELETE_ELEM` と
   `GET_NEXT_KEY` は `EOPNOTSUPP`、`LOOKUP_AND_DELETE_ELEM` とバッチのコマンドは

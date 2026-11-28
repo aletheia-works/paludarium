@@ -6290,10 +6290,11 @@ kernel.
   Linux's `bloom_filter.c`: `UPDATE_ELEM` (`BPF_ANY` alone) sets a bit for
   each of its hashes (`map_extra`'s low four bits, 5 for 0; more bits are
   `EINVAL`), and `LOOKUP_ELEM` reads the value and says whether every bit
-  is set (`ENOENT` if not), writing nothing back. The hashes are Linux's
-  `jhash2` of a value of whole words, `jhash` of any other, with a random
-  seed, or 0 with `BPF_F_ZERO_SEED`, so a filter with it gives the same
-  false positives as Linux. The bits are `max_entries` times the hashes,
+  is set (`ENOENT` if not), writing nothing back. The hashes are Bob
+  Jenkins' lookup3, which Linux also uses, of the value's 32-bit words if it
+  has whole ones, else of its bytes, with a random seed, or 0 with
+  `BPF_F_ZERO_SEED`, so a filter with it gives the same false positives as
+  Linux. The bits are `max_entries` times the hashes,
   times 7 / 5, a power of two of at least 64 (2^32 past 2^31). `DELETE_ELEM`
   and `GET_NEXT_KEY` are `EOPNOTSUPP`, `LOOKUP_AND_DELETE_ELEM` and the batch
   commands `ENOTSUPP`; it needs `CAP_BPF`, and takes a 312-byte header and

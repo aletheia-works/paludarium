@@ -264,8 +264,9 @@ impl Bloom {
             _ => u32::MAX,
         }
     }
-    /// `hash`: `jhash2` of a value of whole 32-bit words, else `jhash`, with
-    /// the seed and the hash's index, masked: the value's bit for each hash.
+    /// `hash`: lookup3 of a value's 32-bit words if it has whole ones, else
+    /// of its bytes, with the seed and the hash's index, masked: the value's
+    /// bit for each hash.
     fn bits<'a>(&'a self, value: &'a [u8]) -> impl Iterator<Item = u32> + 'a {
         let words: Option<Vec<u32>> = value.len().is_multiple_of(4).then(|| {
             value
@@ -278,8 +279,8 @@ impl Bloom {
         (0..self.hashes).map(move |index| {
             let initval = self.seed.wrapping_add(index);
             let h = match &words {
-                Some(words) => jhash2(words, initval),
-                None => jhash(value, initval),
+                Some(words) => hash_words(words, initval),
+                None => hash_bytes(value, initval),
             };
             h & self.mask
         })
@@ -299,105 +300,63 @@ impl Bloom {
     }
 }
 
-/// `JHASH_INITVAL`.
-const JHASH_INITVAL: u32 = 0xdead_beef;
-
-/// `__jhash_mix`, Bob Jenkins' lookup3 mix.
-fn jhash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
-    for (x, y, z, r) in [
-        (0, 2, 1, 4),
-        (1, 0, 2, 6),
-        (2, 1, 0, 8),
-        (0, 2, 1, 16),
-        (1, 0, 2, 19),
-        (2, 1, 0, 4),
-    ] {
-        let mut v = [*a, *b, *c];
-        v[x] = v[x].wrapping_sub(v[y]);
-        v[x] ^= v[y].rotate_left(r);
-        v[y] = v[y].wrapping_add(v[z]);
-        [*a, *b, *c] = v;
+/// Bob Jenkins' public-domain lookup3 hash (Linux's `jhash`), of `blocks`
+/// of three little-endian words that hold `bytes` bytes, the last one's
+/// missing words zero. Its three words start at 0xdeadbeef plus the length
+/// in bytes and `seed`; each block is added in and mixed, the last with
+/// the final mix, and the hash is the third word: the start itself when
+/// there are no blocks.
+fn lookup3(blocks: impl IntoIterator<Item = [u32; 3]>, bytes: usize, seed: u32) -> u32 {
+    let start = 0xdead_beef_u32
+        .wrapping_add(bytes as u32)
+        .wrapping_add(seed);
+    let mut words = [start; 3];
+    let mut blocks = blocks.into_iter().peekable();
+    while let Some(block) = blocks.next() {
+        for (word, add) in words.iter_mut().zip(block) {
+            *word = word.wrapping_add(add);
+        }
+        if blocks.peek().is_some() {
+            // Six turns, each taking one word from the one before it,
+            // folding that one in rotated, and adding the one after it
+            // into that one.
+            for (step, turn) in [4, 6, 8, 16, 19, 4].into_iter().enumerate() {
+                let (into, by, next) = (step % 3, (step + 2) % 3, (step + 1) % 3);
+                words[into] = words[into].wrapping_sub(words[by]) ^ words[by].rotate_left(turn);
+                words[by] = words[by].wrapping_add(words[next]);
+            }
+        } else {
+            // Seven turns, each turning one word by the one before it.
+            for (step, turn) in [14, 11, 25, 16, 4, 14, 24].into_iter().enumerate() {
+                let (into, by) = ((step + 2) % 3, (step + 1) % 3);
+                words[into] ^= words[by];
+                words[into] = words[into].wrapping_sub(words[by].rotate_left(turn));
+            }
+        }
     }
+    words[2]
 }
 
-/// `__jhash_final`.
-fn jhash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
-    for (x, y, r) in [
-        (2, 1, 14),
-        (0, 2, 11),
-        (1, 0, 25),
-        (2, 1, 16),
-        (0, 2, 4),
-        (1, 0, 14),
-        (2, 1, 24),
-    ] {
-        let mut v = [*a, *b, *c];
-        v[x] ^= v[y];
-        v[x] = v[x].wrapping_sub(v[y].rotate_left(r));
-        [*a, *b, *c] = v;
-    }
+/// lookup3 of `key`'s bytes (Linux's `jhash`).
+fn hash_bytes(key: &[u8], seed: u32) -> u32 {
+    let blocks = key.chunks(12).map(|chunk| {
+        let mut block = [0; 12];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let (words, _) = block.as_chunks::<4>();
+        [0, 1, 2].map(|i| u32::from_le_bytes(words[i]))
+    });
+    lookup3(blocks, key.len(), seed)
 }
 
-/// `jhash`: lookup3's hash of bytes, little-endian words.
-fn jhash(key: &[u8], initval: u32) -> u32 {
-    let start = JHASH_INITVAL
-        .wrapping_add(key.len() as u32)
-        .wrapping_add(initval);
-    let (mut a, mut b, mut c) = (start, start, start);
-    let word = |bytes: &[u8]| {
-        let mut w = [0; 4];
-        w[..bytes.len()].copy_from_slice(bytes);
-        u32::from_le_bytes(w)
-    };
-    let mut rest = key;
-    while rest.len() > 12 {
-        a = a.wrapping_add(word(&rest[0..4]));
-        b = b.wrapping_add(word(&rest[4..8]));
-        c = c.wrapping_add(word(&rest[8..12]));
-        jhash_mix(&mut a, &mut b, &mut c);
-        rest = &rest[12..];
-    }
-    if rest.is_empty() {
-        return c;
-    }
-    // The last block, its missing bytes as zeros.
-    a = a.wrapping_add(word(&rest[..rest.len().min(4)]));
-    if rest.len() > 4 {
-        b = b.wrapping_add(word(&rest[4..rest.len().min(8)]));
-    }
-    if rest.len() > 8 {
-        c = c.wrapping_add(word(&rest[8..]));
-    }
-    jhash_final(&mut a, &mut b, &mut c);
-    c
-}
-
-/// `jhash2`: lookup3's hash of 32-bit words.
-fn jhash2(key: &[u32], initval: u32) -> u32 {
-    let start = JHASH_INITVAL
-        .wrapping_add((key.len() as u32) << 2)
-        .wrapping_add(initval);
-    let (mut a, mut b, mut c) = (start, start, start);
-    let mut rest = key;
-    while rest.len() > 3 {
-        a = a.wrapping_add(rest[0]);
-        b = b.wrapping_add(rest[1]);
-        c = c.wrapping_add(rest[2]);
-        jhash_mix(&mut a, &mut b, &mut c);
-        rest = &rest[3..];
-    }
-    if rest.is_empty() {
-        return c;
-    }
-    a = a.wrapping_add(rest[0]);
-    if let Some(&w) = rest.get(1) {
-        b = b.wrapping_add(w);
-    }
-    if let Some(&w) = rest.get(2) {
-        c = c.wrapping_add(w);
-    }
-    jhash_final(&mut a, &mut b, &mut c);
-    c
+/// lookup3 of `key`'s 32-bit words (Linux's `jhash2`), the same as of
+/// their little-endian bytes.
+fn hash_words(key: &[u32], seed: u32) -> u32 {
+    let blocks = key.chunks(3).map(|chunk| {
+        let mut block = [0; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        block
+    });
+    lookup3(blocks, key.len() * 4, seed)
 }
 
 /// A key and its value.
@@ -3558,13 +3517,13 @@ mod tests {
     }
 
     #[test]
-    fn jhash_is_lookup3() {
+    fn the_bloom_hash_is_lookup3() {
         // Bob Jenkins' own check values for lookup3's hashlittle.
         let text = b"Four score and seven years ago";
-        assert_eq!(jhash(text, 0), 0x1777_0551);
-        assert_eq!(jhash(text, 1), 0xcd62_8161);
-        assert_eq!(jhash(b"", 0), 0xdead_beef);
-        // jhash2 of whole words is jhash of their bytes, at every length
+        assert_eq!(hash_bytes(text, 0), 0x1777_0551);
+        assert_eq!(hash_bytes(text, 1), 0xcd62_8161);
+        assert_eq!(hash_bytes(b"", 0), 0xdead_beef);
+        // The hash of whole words is the hash of their bytes, at every length
         // around the 12-byte blocks.
         for len in [4, 8, 12, 16, 24, 28] {
             let bytes: Vec<u8> = (0..len as u8).map(|b| b.wrapping_mul(37)).collect();
@@ -3574,7 +3533,7 @@ mod tests {
                 .iter()
                 .map(|w| u32::from_le_bytes(*w))
                 .collect();
-            assert_eq!(jhash2(&words, 7), jhash(&bytes, 7), "{len}");
+            assert_eq!(hash_words(&words, 7), hash_bytes(&bytes, 7), "{len}");
         }
     }
 
@@ -3582,7 +3541,7 @@ mod tests {
     fn the_bloom_hashes_keep_their_outputs() {
         // A digest of the hashes of bytes and of words at every length
         // through four 12-byte blocks, under seeds that reach every bit.
-        let (bytes_hash, words_hash) = (jhash, jhash2);
+        let (bytes_hash, words_hash) = (hash_bytes, hash_words);
         let seeds = [0, 1, 2, 7, 0x8000_0000, 0xdead_beef, 0x2152_4111, u32::MAX];
         let data: Vec<u8> = (0..52u32)
             .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8 ^ (i as u8))
@@ -3642,7 +3601,7 @@ mod tests {
             .filter(|v| b.peek(&v.to_le_bytes()).is_err())
             .count();
         assert!(absent > 90, "{absent}");
-        // A value of bytes that are not whole words takes jhash.
+        // A value of bytes that are not whole words takes the hash of bytes.
         b.push(b"abc");
         assert_eq!(b.peek(b"abc"), Ok(()));
     }

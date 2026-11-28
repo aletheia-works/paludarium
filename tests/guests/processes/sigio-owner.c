@@ -1,9 +1,10 @@
 /* Who may be sent a file's SIGIO and SIGURG.
  *
- * F_SETOWN (and F_SETOWN_EX, and the owner dnotify gives a directory)
- * keeps the real and effective user IDs of whoever set the owner. A signal reaches a process only when the effective ID kept is
- * root's, or either kept ID is the process's real or saved one. Who makes
- * the file signal does not count, nor does a later F_SETSIG.
+ * F_SETOWN (and F_SETOWN_EX, a socket's FIOSETOWN and SIOCSPGRP, and the
+ * owner dnotify gives a directory) keeps the real and effective user IDs of
+ * whoever set the owner. A signal reaches a process only when the effective
+ * ID kept is root's, or either kept ID is the process's real or saved one.
+ * Who makes the file signal does not count, nor does a later F_SETSIG.
  *
  * A Landlock domain that scopes signals, when it set the owner, keeps the
  * signal from any process outside the domain, but not from the setter's own
@@ -297,6 +298,95 @@ static void own_process_case(const char *name, int child) {
     printf("%s: io=%d\n", name, found);
 }
 
+/* What an owner ID reads as: "self" for this process, "-group" for its
+   process group, or the number. */
+static const char *owner_text(int id) {
+    static char text[4][16];
+    static int next;
+    char *out = text[next++ % 4];
+    if (id == getpid())
+        return "self";
+    if (id == -getpgrp())
+        return "-group";
+    snprintf(out, 16, "%d", id);
+    return out;
+}
+
+/* FIOGETOWN or SIOCGPGRP of `fd`: the owner, or the errno. */
+static const char *ioctl_owner(int fd, unsigned long request) {
+    static char text[4][16];
+    static int next;
+    char *out = text[next++ % 4];
+    int id = 12345;
+    if (ioctl(fd, request, &id)) {
+        snprintf(out, 16, "e%d", errno);
+        return out;
+    }
+    return owner_text(id);
+}
+
+/* FIOSETOWN or SIOCSPGRP of `fd` to `id`: 0 or the errno. */
+static int ioctl_set_owner(int fd, unsigned long request, int id) {
+    return ioctl(fd, request, &id) ? errno : 0;
+}
+
+/* FIOSETOWN, SIOCSPGRP, FIOGETOWN and SIOCGPGRP, which a socket answers as
+   F_SETOWN and F_GETOWN do, through an int; other files refuse them. It
+   runs in a child that leads a process group of its own, so that group's
+   ID is never 0. */
+static void ioctl_owner_case(const char *name, int fd) {
+    pid_t child = fork();
+    if (child != 0) {
+        if (child > 0)
+            waitpid(child, NULL, 0);
+        else
+            printf("%s: fork %d\n", name, errno);
+        return;
+    }
+    if (setpgid(0, 0)) {
+        printf("%s: setpgid %d\n", name, errno);
+        _exit(1);
+    }
+    int self = ioctl_set_owner(fd, FIOSETOWN, getpid());
+    const char *got = ioctl_owner(fd, FIOGETOWN);
+    const char *pgrp = ioctl_owner(fd, SIOCGPGRP);
+    long fcntl_got = fcntl(fd, F_GETOWN);
+    int group = ioctl_set_owner(fd, SIOCSPGRP, -getpgrp());
+    const char *group_got = ioctl_owner(fd, FIOGETOWN);
+    long fcntl_group = fcntl(fd, F_GETOWN);
+    int by_fcntl = fcntl(fd, F_SETOWN, getpid()) ? errno : 0;
+    const char *fcntl_set = ioctl_owner(fd, SIOCGPGRP);
+    int none = ioctl_set_owner(fd, SIOCSPGRP, 0);
+    const char *none_got = ioctl_owner(fd, FIOGETOWN);
+    int missing = ioctl_set_owner(fd, FIOSETOWN, 0x3fffffff);
+    int lowest = ioctl_set_owner(fd, SIOCSPGRP, -0x7fffffff - 1);
+    int bad_set = ioctl(fd, FIOSETOWN, (void *)8) ? errno : 0;
+    int bad_get = ioctl(fd, SIOCGPGRP, (void *)8) ? errno : 0;
+    printf("%s: set=%d get=%s pgrp=%s fcntl=%s group=%d get=%s fcntl=%s fcntl_set=%d get=%s none=%d get=%s "
+           "missing=%d lowest=%d bad_set=%d bad_get=%d\n",
+           name, self, got, pgrp, owner_text((int)fcntl_got), group,
+           group_got, owner_text((int)fcntl_group), by_fcntl, fcntl_set, none, none_got, missing, lowest, bad_set,
+           bad_get);
+    _exit(0);
+}
+
+/* SIGIO to the owner FIOSETOWN named: an O_ASYNC socket pair made
+   readable by a child. */
+static void ioctl_signal_case(const char *name, unsigned long request) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
+        printf("%s: socketpair %d\n", name, errno);
+        return;
+    }
+    fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_ASYNC);
+    struct owner o = start_owner(ROOT, -1, 0);
+    int set = o.pid > 0 ? ioctl_set_owner(pair[0], request, o.pid) : 98;
+    make_readable(pair[1], 0);
+    printf("%s: set=%d owner=%s\n", name, set, finish_owner(o));
+    close(pair[0]);
+    close(pair[1]);
+}
+
 /* A network namespace of its own, with its loopback up: the emulator
    gives internet sockets to a guest without a network only there. */
 static void own_network(void) {
@@ -442,9 +532,42 @@ int main(void) {
         io_case(&c);
     }
     group_case("group", u1000, u1000, u2000);
+    {
+        int pair[2], pipes[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0) {
+            ioctl_owner_case("ioctl unix", pair[0]);
+            close(pair[0]);
+            close(pair[1]);
+        }
+        if (pipe(pipes) == 0) {
+            ioctl_owner_case("ioctl pipe", pipes[0]);
+            close(pipes[0]);
+            close(pipes[1]);
+        }
+        int file = open("/tmp/paludarium-sigio-owner-file", O_CREAT | O_RDWR | O_TRUNC, 0600);
+        if (file >= 0) {
+            ioctl_owner_case("ioctl regular", file);
+            close(file);
+            unlink("/tmp/paludarium-sigio-owner-file");
+        }
+    }
+    ioctl_signal_case("ioctl fiosetown signal", FIOSETOWN);
+    ioctl_signal_case("ioctl siocspgrp signal", SIOCSPGRP);
     own_process_case("scoped own process", 0);
     own_process_case("scoped own child", 1);
     own_network();
+    {
+        int tcp = socket(AF_INET, SOCK_STREAM, 0);
+        if (tcp >= 0) {
+            ioctl_owner_case("ioctl tcp", tcp);
+            close(tcp);
+        }
+        int udp = socket(AF_INET, SOCK_DGRAM, 0);
+        if (udp >= 0) {
+            ioctl_owner_case("ioctl udp", udp);
+            close(udp);
+        }
+    }
     urgent_case("urgent same", u2000, 0, u2000);
     urgent_case("urgent other", u1000, 0, u2000);
     urgent_case("urgent scoped", ROOT, 1, ROOT);

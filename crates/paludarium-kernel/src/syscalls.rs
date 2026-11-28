@@ -4699,6 +4699,22 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 }
                 return Ok(0);
             }
+            // FIOSETOWN and SIOCSPGRP: a socket's owner, from an int, as
+            // `F_SETOWN` takes it (a negative ID names a process group).
+            // Other files have no such request (`ENOTTY`).
+            0x8901 | 0x8902 if crate::sockets::is_socket(&file) => {
+                let who = read_int(c)?;
+                return crate::fasync::fcntl(c, &file, 8, i64::from(who).cast_unsigned());
+            }
+            // FIOGETOWN and SIOCGPGRP: the owner as `F_GETOWN` gives it,
+            // into an int.
+            0x8903 | 0x8904 if crate::sockets::is_socket(&file) => {
+                let owner = crate::fasync::fcntl(c, &file, 9, 0)? as i32;
+                c.mem
+                    .write(GuestAddr(a[2]), &owner.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
+                return Ok(0);
+            }
             // FIGETBSZ: the block size of the file's file system, as an int
             // (Linux's `EINVAL` for one without, such as overlayfs, is not
             // given).

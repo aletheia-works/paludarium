@@ -3481,6 +3481,33 @@ fn socket_options_are_kept_as_linux_keeps_them() {
     let pid = u64::from(f.thread.state.pid);
     assert_eq!(f.ret(72, [b, 8, pid, 0, 0, 0]), 0);
     assert_eq!(f.ret(72, [b, 9, 0, 0, 0, 0]), pid);
+    // FIOGETOWN and SIOCGPGRP read the same owner into an int; FIOSETOWN
+    // and SIOCSPGRP set it from one, and F_GETOWN sees it.
+    let owner_of = |f: &mut Fixture, fd: u64, request: u64| {
+        f.mem.write(GuestAddr(value), &[0xff; 4]).unwrap();
+        let r = f.ret(16, [fd, request, value, 0, 0, 0]);
+        let mut bytes = [0; 4];
+        f.mem.read(GuestAddr(value), &mut bytes).unwrap();
+        (r, i32::from_le_bytes(bytes))
+    };
+    let set_owner = |f: &mut Fixture, fd: u64, request: u64, who: i32| {
+        f.mem.write(GuestAddr(value), &who.to_le_bytes()).unwrap();
+        f.ret(16, [fd, request, value, 0, 0, 0])
+    };
+    assert_eq!(owner_of(&mut f, b, 0x8903), (0, pid as i32));
+    assert_eq!(owner_of(&mut f, b, 0x8904), (0, pid as i32));
+    assert_eq!(set_owner(&mut f, a, 0x8901, pid as i32), 0);
+    assert_eq!(f.ret(72, [a, 9, 0, 0, 0, 0]), pid);
+    assert_eq!(set_owner(&mut f, a, 0x8902, 0), 0);
+    assert_eq!(owner_of(&mut f, a, 0x8903), (0, 0));
+    assert_eq!(set_owner(&mut f, a, 0x8901, 999_999), fail(3));
+    assert_eq!(set_owner(&mut f, a, 0x8902, i32::MIN), fail(22));
+    assert_eq!(f.ret(16, [a, 0x8901, 8, 0, 0, 0]), fail(14));
+    assert_eq!(f.ret(16, [a, 0x8904, 8, 0, 0, 0]), fail(14));
+    // A pipe has none of them.
+    let (r, _) = pair(&mut f, 293, [IN, 0, 0, 0, 0, 0]);
+    assert_eq!(set_owner(&mut f, r, 0x8901, pid as i32), fail(25));
+    assert_eq!(owner_of(&mut f, r, 0x8903).0, fail(25));
 }
 #[test]
 fn recvfrom_peeks_waits_for_all_and_gives_whole_message_lengths() {

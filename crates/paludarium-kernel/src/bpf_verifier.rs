@@ -936,8 +936,9 @@ fn insn_fields(insn: Insn) -> Checked<()> {
 /// The ways out of an instruction are followed one at a time and each to
 /// its end before the next, the fall-through first (after a call, the
 /// instructions that follow it before the function): which loop is named
-/// when there are several follows from that order, and a loop is named
-/// before an instruction no way reaches.
+/// when there are several follows from that order. As Linux goes on past
+/// a loop, an instruction no way reaches and a jump into a BPF_LD_IMM64
+/// are named before it.
 fn cfg(insns: &[Insn]) -> Checked<()> {
     #[derive(Clone, Copy, PartialEq)]
     enum Seen {
@@ -988,6 +989,9 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
     let n = insns.len();
     let mut seen = vec![Seen::Not; n];
     seen[0] = Seen::Open;
+    // The first loop found, which is refused once every other check has
+    // passed.
+    let mut back_edge = None;
     let mut path = vec![Step {
         at: 0,
         ways: ways(0)?,
@@ -1017,8 +1021,10 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
                     taken: 0,
                 });
             }
+            // Linux takes the loop from a privileged loader and goes on;
+            // the walk refuses it here, after the checks below.
             Seen::Open if !way.call => {
-                return refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}"));
+                back_edge.get_or_insert((from, to));
             }
             Seen::Open | Seen::Done => {}
         }
@@ -1039,7 +1045,10 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
         }
         at += 1;
     }
-    Ok(())
+    match back_edge {
+        Some((from, to)) => refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}")),
+        None => Ok(()),
+    }
 }
 
 /// What a register holds: Linux's `enum bpf_reg_type`, for the types in
@@ -4235,10 +4244,14 @@ mod tests {
             ]),
             (E2BIG, "the call stack of 8 frames is too deep !".into())
         );
-        // A jump back is still a back-edge.
+        // A jump back is still a back-edge, once every insn is reached.
+        assert_eq!(
+            refused(&[mov(0, 0), i(0x15, 0, 0, 1, 0), i(0x05, 0, 0, -3, 0), exit()]),
+            einval("back-edge from insn 2 to 0")
+        );
         assert_eq!(
             refused(&[mov(0, 0), i(0x05, 0, 0, -2, 0), exit()]),
-            einval("back-edge from insn 1 to 0")
+            einval("unreachable insn 2")
         );
     }
 
@@ -4258,10 +4271,15 @@ mod tests {
             einval("back-edge from insn 1 to 1")
         );
         // Of two back-edges, the one on the path that falls through is
-        // found first; a back-edge is found before code no path reaches.
+        // found first; code no path reaches is named before either, as
+        // Linux, which takes the loops, goes on past them.
+        assert_eq!(
+            refused(&[mov(0, 0), jeq(1), ja(-3), jeq(1), ja(-5), exit()]),
+            einval("back-edge from insn 2 to 0")
+        );
         assert_eq!(
             refused(&[mov(0, 0), jeq(1), ja(-3), ja(-4), exit()]),
-            einval("back-edge from insn 2 to 0")
+            einval("unreachable insn 4")
         );
         assert_eq!(
             refused(&[mov(0, 0), jeq(1), exit(), ja(-4)]),
@@ -4269,23 +4287,23 @@ mod tests {
         );
         assert_eq!(
             refused(&[mov(0, 0), ja(-2), exit()]),
-            einval("back-edge from insn 1 to 0")
+            einval("unreachable insn 2")
         );
         // After a call, the insns that follow it come before the function.
         assert_eq!(
-            refused(&[call_by(2), ja(-2), exit(), ja(-1)]),
-            einval("back-edge from insn 1 to 0")
+            refused(&[call_by(3), jeq(1), ja(-3), exit(), ja(-1)]),
+            einval("back-edge from insn 2 to 0")
         );
         assert_eq!(
             refused(&[call_by(2), mov(0, 0), exit(), ja(-1)]),
             einval("back-edge from insn 3 to 3")
         );
         // A jump back into a 64-bit constant follows its second half as an
-        // insn, which leads back to the jump (Linux, which takes the loop,
-        // says "jump into the middle of ldimm64 insn 1").
+        // insn, which leads back to the jump: a loop, which Linux takes and
+        // goes on to find the jump into the constant (bpf-prog-cfg).
         assert_eq!(
             refused(&[mov(0, 0), i(0x18, 1, 0, 0, 0), i(0, 0, 0, 0, 0), ja(-2)]),
-            einval("back-edge from insn 2 to 3")
+            einval("jump into the middle of ldimm64 insn 1")
         );
         // A 32-bit BPF_JA jumps by its imm.
         assert_eq!(

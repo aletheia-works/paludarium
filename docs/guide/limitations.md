@@ -553,7 +553,8 @@ verified.
   pointer with a variable offset, and `BPF_F_TEST_REG_INVARIANTS` with a
   conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
-  takes a bounded loop from a privileged loader). A recursive call is
+  takes a bounded loop from a privileged loader), once the shape's other
+  checks have passed, as Linux makes them past the loop. A recursive call is
   refused as the test machines' 7.0 refuses it, as the walk goes 9
   frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
   before the walk as master does ("recursive call from %s() to %s()",

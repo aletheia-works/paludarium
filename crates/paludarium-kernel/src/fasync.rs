@@ -2,7 +2,7 @@
 //! owner (`F_SETOWN`, `F_SETOWN_EX`) and signal (`F_SETSIG`) of an open file,
 //! and the signal a pipe, socket, pseudo-terminal, inotify instance or the
 //! host's standard stream with `O_ASYNC` sends its owner when it changes.
-use crate::processes::Processes;
+use crate::processes::{Processes, TaskRef};
 use crate::syscalls::Context;
 use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
@@ -31,6 +31,9 @@ pub(crate) enum OwnerKind {
 pub(crate) struct FileOwner {
     pub kind: OwnerKind,
     pub id: u32,
+    /// The handing out of `id` it was named by (Linux's `struct pid`):
+    /// signals reach nothing once that is free.
+    pub task: TaskRef,
     pub signal: i32,
     /// Who made it the owner, which decides whom its signals reach.
     pub setter: Setter,
@@ -46,7 +49,7 @@ pub(crate) struct Setter {
     uid: u32,
     euid: u32,
     landlock: crate::landlock::Landlock,
-    process: u32,
+    process: TaskRef,
 }
 impl Setter {
     /// The calling thread, as it names an owner.
@@ -56,15 +59,15 @@ impl Setter {
             uid: credentials.uid,
             euid: credentials.euid,
             landlock: credentials.landlock.clone(),
-            process: c.process.pid,
+            process: c.processes.task_ref(c.process.pid),
         }
     }
     /// Whether the file's signal may reach the thread of `target`'s IDs in
-    /// process `pid`. Root's effective ID reaches any; otherwise one of the
+    /// the process `pid` names. Root's effective ID reaches any; otherwise one of the
     /// kept IDs must be the target's real or saved one. Then a domain the
     /// setter had that scopes signals keeps them inside it, though never
     /// from the setter's own process.
-    pub(crate) fn reaches(&self, pid: u32, target: &crate::credentials::TaskIds) -> bool {
+    pub(crate) fn reaches(&self, pid: TaskRef, target: &crate::credentials::TaskIds) -> bool {
         let by_ids = self.euid == 0
             || [target.uid, target.suid]
                 .iter()
@@ -202,6 +205,7 @@ fn take_owner(
     let owner = FileOwner {
         kind,
         id,
+        task: c.processes.task_ref(id),
         setter,
         ..current
     };
@@ -431,21 +435,21 @@ mod tests {
             uid,
             euid,
             landlock: none.clone(),
-            process: 1,
+            process: TaskRef::test(1, 1),
         };
         let target = thread([2000, 1000, 3000], &none);
         // Either kept ID, as the target's real or saved one.
-        assert!(setter(2000, 1000).reaches(5, &target));
-        assert!(setter(1000, 2000).reaches(5, &target));
-        assert!(setter(3000, 1000).reaches(5, &target));
-        assert!(setter(1000, 3000).reaches(5, &target));
+        assert!(setter(2000, 1000).reaches(TaskRef::test(5, 5), &target));
+        assert!(setter(1000, 2000).reaches(TaskRef::test(5, 5), &target));
+        assert!(setter(3000, 1000).reaches(TaskRef::test(5, 5), &target));
+        assert!(setter(1000, 3000).reaches(TaskRef::test(5, 5), &target));
         // The target's effective ID does not count.
-        assert!(!setter(1000, 1000).reaches(5, &target));
+        assert!(!setter(1000, 1000).reaches(TaskRef::test(5, 5), &target));
         // Root's effective ID reaches anyone; its real one alone does not.
-        assert!(setter(1000, 0).reaches(5, &target));
-        assert!(!setter(0, 1000).reaches(5, &target));
+        assert!(setter(1000, 0).reaches(TaskRef::test(5, 5), &target));
+        assert!(!setter(0, 1000).reaches(TaskRef::test(5, 5), &target));
         // Nothing kept is root's, which reaches anyone.
-        assert!(Setter::default().reaches(5, &target));
+        assert!(Setter::default().reaches(TaskRef::test(5, 5), &target));
     }
 
     #[test]
@@ -457,26 +461,28 @@ mod tests {
             uid: 0,
             euid: 0,
             landlock: domain.clone(),
-            process: 4,
+            process: TaskRef::test(4, 4),
         };
-        assert!(!setter.reaches(5, &thread([0; 3], &none)));
-        assert!(setter.reaches(5, &thread([0; 3], &domain)));
-        assert!(setter.reaches(5, &thread([0; 3], &inner)));
+        assert!(!setter.reaches(TaskRef::test(5, 5), &thread([0; 3], &none)));
+        assert!(setter.reaches(TaskRef::test(5, 5), &thread([0; 3], &domain)));
+        assert!(setter.reaches(TaskRef::test(5, 5), &thread([0; 3], &inner)));
         // Its own process, whatever its domain is now.
-        assert!(setter.reaches(4, &thread([0; 3], &none)));
+        assert!(setter.reaches(TaskRef::test(4, 4), &thread([0; 3], &none)));
+        // Not a process its ID is handed out to again.
+        assert!(!setter.reaches(TaskRef::test(4, 9), &thread([0; 3], &none)));
         // A domain that scopes no signal does not keep them in.
         let unscoped = Setter {
             landlock: scoping(&[0], &[3]),
             ..setter.clone()
         };
-        assert!(unscoped.reaches(5, &thread([0; 3], &none)));
+        assert!(unscoped.reaches(TaskRef::test(5, 5), &thread([0; 3], &none)));
         // The IDs still count in its own process.
         let other = Setter {
             uid: 1000,
             euid: 1000,
             ..setter
         };
-        assert!(!other.reaches(4, &thread([2000; 3], &none)));
+        assert!(!other.reaches(TaskRef::test(4, 4), &thread([2000; 3], &none)));
     }
     #[test]
     fn owners_drop_the_files_closed_since() {

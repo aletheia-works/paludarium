@@ -185,6 +185,7 @@ fn disown(c: &Context<'_>, files: &[usize]) {
             crate::fasync::FileOwner {
                 kind: crate::fasync::OwnerKind::Process,
                 id: 0,
+                task: crate::processes::TaskRef::default(),
                 signal: 0,
                 setter: crate::fasync::Setter::default(),
             },
@@ -288,6 +289,7 @@ pub(crate) fn set(c: &Context<'_>, fd: u64, d: &Descriptor, arg: u64) -> Result<
             crate::fasync::FileOwner {
                 kind: crate::fasync::OwnerKind::Process,
                 id: c.process.pid,
+                task: c.processes.task_ref(c.process.pid),
                 setter: crate::fasync::Setter::of(c),
                 ..owner
             },

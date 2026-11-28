@@ -1295,6 +1295,9 @@ pub(crate) struct OwnDirectory {
     owner: Option<LiveOwner>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
+    /// The task of a task's directory, as Linux's `proc_inode` keeps its
+    /// `struct pid`: once it is gone, nothing is looked up or listed in it.
+    task: Option<Held>,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
@@ -1307,7 +1310,20 @@ impl OwnDirectory {
             stat,
             position: Mutex::new(0),
             owner: None,
+            task: None,
         }
+    }
+    /// The same, of the task `task` keeps.
+    pub(crate) fn of_task(self, task: Held) -> Self {
+        Self {
+            task: Some(task),
+            ..self
+        }
+    }
+    /// Whether it is a task's directory whose task is gone
+    /// (`get_proc_task` finds none).
+    pub(crate) fn task_gone(&self) -> bool {
+        self.task.as_ref().is_some_and(Held::gone)
     }
     /// The same, owned at each `fstat` by whom `owner` gives.
     pub(crate) fn owned_by(self, owner: LiveOwner) -> Self {
@@ -1318,6 +1334,9 @@ impl OwnDirectory {
     }
 }
 impl FileHandle for OwnDirectory {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
         Err(Errno::EISDIR)
     }
@@ -1429,15 +1448,34 @@ pub(crate) type Dentry = (u32, Option<u32>, Vec<u8>);
 /// for each [`Dentry`] while a file of it is open, as Linux keeps an inode
 /// for the dentry an open file pins: each lookup of the path gives it the
 /// owner of that moment (`pid_revalidate`), which `fstat` of every open
-/// file of it then shows, until the next.
+/// file of it then shows, until the next. A dentry is of the handings out
+/// of its numbers, as Linux's of their `struct pid`s: a task given a number
+/// again has inodes of its own.
 #[derive(Default)]
-pub(crate) struct Owners(Mutex<std::collections::HashMap<Dentry, Inode>>);
+pub(crate) struct Owners(Mutex<std::collections::HashMap<TaskDentry, Inode>>);
+/// A [`Dentry`] with the handings out of its numbers ([`task_dentry`]).
+pub(crate) type TaskDentry = (
+    crate::processes::TaskRef,
+    Option<crate::processes::TaskRef>,
+    Vec<u8>,
+);
+/// `dentry` with the handings out its numbers have now.
+pub(crate) fn task_dentry(
+    processes: &crate::processes::Processes,
+    (pid, tid, path): Dentry,
+) -> TaskDentry {
+    (
+        processes.task_ref(pid),
+        tid.map(|tid| processes.task_ref(tid)),
+        path,
+    )
+}
 /// The owner cell of an open file's inode, gone once no file holds it.
 type Inode = std::sync::Weak<Mutex<(u32, u32)>>;
 impl Owners {
     /// A lookup of `dentry`, whose owner is now `owner`: the owner of its
     /// inode, the open files' if there are any.
-    pub(crate) fn lookup(&self, dentry: Dentry, owner: (u32, u32)) -> Owner {
+    pub(crate) fn lookup(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(inode) = inodes.get(&dentry).and_then(std::sync::Weak::upgrade) {
             *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
@@ -1447,6 +1485,42 @@ impl Owners {
         let inode = Arc::new(Mutex::new(owner));
         inodes.insert(dentry, Arc::downgrade(&inode));
         inode
+    }
+}
+/// What a file of a task keeps of it: the table, weakly, as the file sits
+/// in a descriptor table of theirs, and the handings out of its process's
+/// and thread's IDs, as Linux's `proc_inode` holds the `struct pid`: the
+/// task is gone for it once either is free, even handed out again.
+#[derive(Clone)]
+pub(crate) struct Held {
+    processes: std::sync::Weak<crate::processes::Processes>,
+    tasks: [crate::processes::TaskRef; 2],
+}
+impl Held {
+    pub(crate) fn new(
+        processes: &std::sync::Arc<crate::processes::Processes>,
+        pid: u32,
+        tid: u32,
+    ) -> Self {
+        Self {
+            processes: std::sync::Arc::downgrade(processes),
+            tasks: [processes.task_ref(pid), processes.task_ref(tid)],
+        }
+    }
+    /// Whether the table is there but the task the file was opened on is
+    /// not.
+    pub(crate) fn gone(&self) -> bool {
+        self.processes
+            .upgrade()
+            .is_some_and(|processes| !self.tasks.iter().all(|&task| processes.refers(task)))
+    }
+    /// The table, while the task is still the one the file was opened on.
+    pub(crate) fn upgrade(&self) -> Option<std::sync::Arc<crate::processes::Processes>> {
+        let processes = self.processes.upgrade()?;
+        self.tasks
+            .iter()
+            .all(|&task| processes.refers(task))
+            .then_some(processes)
     }
 }
 /// The [`Dentry`] of `path`, under `/proc/<pid>`, `/proc/self` or
@@ -1519,13 +1593,13 @@ pub(crate) struct GeneratedFile {
 /// the perf events that count the writer a `PERF_RECORD_COMM` of the
 /// thread, as `__set_task_comm`'s `perf_event_comm` does.
 pub(crate) fn comm_writer(
-    processes: std::sync::Weak<crate::processes::Processes>,
+    processes: Held,
     group: Arc<crate::threads::ThreadGroup>,
     pid: u32,
     tid: u32,
 ) -> crate::seq::Writer {
     Box::new(move |b, position| {
-        if !group.threads().iter().any(|&(t, _)| t == tid) {
+        if processes.gone() || !group.threads().iter().any(|&(t, _)| t == tid) {
             return Err(Errno(3)); // ESRCH
         }
         if caller().0 != pid {
@@ -3089,15 +3163,25 @@ mod tests {
     #[test]
     fn a_lookup_gives_the_open_files_inode_its_owner() {
         let owners = Owners::default();
-        let key = || (8, None, b"status".to_vec());
+        let task = crate::processes::TaskRef::test(8, 8);
+        let key = || (task, None, b"status".to_vec());
         let open = owners.lookup(key(), (1000, 1000));
         // Another lookup of the path, after the task changed its IDs, while
         // the file is open: the same inode, with the owner of that moment.
         let again = owners.lookup(key(), (0, 0));
         assert!(Arc::ptr_eq(&open, &again));
         assert_eq!(*open.lock().unwrap(), (0, 0));
+        // The path of a task given the number again is another inode.
+        let other = (
+            crate::processes::TaskRef::test(8, 9),
+            None,
+            b"status".to_vec(),
+        );
+        let new = owners.lookup(other, (5, 5));
+        assert!(!Arc::ptr_eq(&open, &new));
+        assert_eq!(*open.lock().unwrap(), (0, 0));
         // Once no file holds it, a lookup makes a new one.
-        drop((open, again));
+        drop((open, again, new));
         assert_eq!(*owners.lookup(key(), (5, 5)).lock().unwrap(), (5, 5));
     }
     #[test]

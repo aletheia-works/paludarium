@@ -1220,6 +1220,14 @@ impl Files {
             if d.file.stat()?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
+            // A name in the directory of a task that is gone is not there
+            // (`proc_pident_lookup`), though `..` still leads out of it.
+            let first = p
+                .split(|&b| b == b'/')
+                .find(|name| !name.is_empty() && *name != b".");
+            if first.is_some_and(|name| name != b"..") && proc_task_gone(&d) {
+                return Err(Errno::ENOENT);
+            }
             d.file.guest_path_hint().unwrap_or(d.path)
         };
         if base.last() != Some(&b'/') {
@@ -2920,6 +2928,11 @@ fn directory_entries(
     let d = c.files.descriptor(fd)?;
     if d.file.stat()?.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
+    }
+    // A task's directory lists nothing once the task is gone
+    // (`proc_pident_readdir`).
+    if proc_task_gone(&d) {
+        return Err(Errno::ENOENT);
     }
     let task = task_path(c, &d.path);
     let entries = match own_entry(c, &d.path) {
@@ -6919,7 +6932,10 @@ fn write_io_with(
         .as_any()
         .and_then(|a| a.downcast_ref::<crate::sockets::SocketPairEnd>())
     {
-        let sender = crate::sockets::Sender::process(c.process.pid, &c.process.credentials);
+        let sender = crate::sockets::Sender::process(
+            c.processes.task_ref(c.process.pid),
+            &c.process.credentials,
+        );
         return write_with(c, file, bytes, nosignal, dontwait, |b| {
             socket.send(b, &mut Vec::new(), sender)
         });
@@ -8694,7 +8710,8 @@ fn open_path(
             if flags & 3 != 0 {
                 return Err(Errno::EISDIR);
             }
-            let directory = crate::proc::OwnDirectory::opened(flags, stat);
+            let directory = crate::proc::OwnDirectory::opened(flags, stat)
+                .of_task(tasks::held(c.processes, &task));
             // The process's or thread's directory and its `ns` take their
             // owner at each `fstat` (`pid_getattr`); the others their
             // inode's, as the files do.
@@ -9977,16 +9994,22 @@ fn generated_stat_of_last(
     }
     known_stat(c, path, follow)
 }
+/// Whether `d` is a task's `/proc` directory whose task is gone.
+fn proc_task_gone(d: &Descriptor) -> bool {
+    d.file
+        .as_any()
+        .and_then(|any| any.downcast_ref::<crate::proc::OwnDirectory>())
+        .is_some_and(crate::proc::OwnDirectory::task_gone)
+}
 /// A lookup of `path` in a process's `/proc` directory, which gives its
 /// inode the owner `stat` has now ([`crate::proc::Owners`]): that inode,
 /// for a file of one.
 fn proc_lookup(c: &Context<'_>, path: &[u8], stat: &FileStat) -> Option<crate::proc::Owner> {
     let dentry = crate::proc::dentry(path, c.process.pid, c.tid)?;
-    Some(
-        c.processes
-            .proc_owners()
-            .lookup(dentry, (stat.uid, stat.gid)),
-    )
+    Some(c.processes.proc_owners().lookup(
+        crate::proc::task_dentry(c.processes, dentry),
+        (stat.uid, stat.gid),
+    ))
 }
 /// [`generated_stat`] of the files that are always there. A name in
 /// `/dev/pts` that no slave has is `ENOENT`, as devpts holds no other.

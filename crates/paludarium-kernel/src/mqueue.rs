@@ -353,11 +353,11 @@ impl Drop for Charge {
     }
 }
 
-/// The process `mq_notify` registered (`notify_owner`), as many `exec`s in
-/// as it was then (`notify_self_exec_id`), and its user namespace, which
-/// shows the sender's user ID.
+/// The process `mq_notify` registered (`notify_owner`, its ID's handing
+/// out), as many `exec`s in as it was then (`notify_self_exec_id`), and its
+/// user namespace, which shows the sender's user ID.
 struct Registration {
-    owner: u32,
+    owner: crate::processes::TaskRef,
     execs: u64,
     user: crate::users::UserNs,
     notice: Notice,
@@ -412,9 +412,9 @@ struct State {
 }
 
 impl State {
-    /// Drops the registration of process `pid`, if it has the queue's
-    /// (`remove_notification`).
-    fn unregister(&mut self, pid: u32) {
+    /// Drops the registration of the process `pid` names, if it has the
+    /// queue's (`remove_notification`).
+    fn unregister(&mut self, pid: crate::processes::TaskRef) {
         if self
             .registration
             .as_ref()
@@ -485,10 +485,10 @@ impl Queue {
         // A registration lasts no longer than its process; a `SIGEV_THREAD`
         // socket is told it is removed, as the process's last close tells it.
         if state.registration.as_ref().is_some_and(|registration| {
-            !self
-                .processes
-                .upgrade()
-                .is_some_and(|processes| processes.execs(registration.owner).is_some())
+            !self.processes.upgrade().is_some_and(|processes| {
+                processes.refers(registration.owner)
+                    && processes.execs(registration.owner.id).is_some()
+            })
         }) && let Some(registration) = state.registration.take()
         {
             registration.remove();
@@ -527,7 +527,7 @@ impl Queue {
                     let uid = registration.user.shown(Kind::User, uid);
                     if let Some(processes) = self.processes.upgrade() {
                         processes.notify_message_queue(
-                            registration.owner,
+                            registration.owner.id,
                             registration.execs,
                             number,
                             sender,
@@ -553,7 +553,7 @@ impl Queue {
                 Notice::Signal { number, .. } => number,
                 _ => 0,
             };
-            (r.kind(), signal, space.number(r.owner))
+            (r.kind(), signal, space.number(r.owner.id))
         });
         let mut line = format!(
             "QSIZE:{:<10} NOTIFY:{kind:<5} SIGNO:{signal:<5} NOTIFY_PID:{pid:<6}\n",
@@ -1650,12 +1650,12 @@ fn mq_notify(c: &mut Context<'_>, fd: u64, at: u64) -> Result<u64, Errno> {
     let pid = c.process.pid;
     let mut state = queue.lock();
     match notice {
-        None => state.unregister(pid),
+        None => state.unregister(c.processes.task_ref(pid)),
         Some(_) if state.registration.is_some() => return Err(EBUSY),
         Some(notice) => {
             let execs = c.processes.execs(pid).unwrap_or_default();
             state.registration = Some(Registration {
-                owner: pid,
+                owner: c.processes.task_ref(pid),
                 execs,
                 user: c.process.credentials.user.clone(),
                 notice,
@@ -1728,7 +1728,9 @@ pub(crate) fn closed(c: &Context<'_>, d: &crate::files::Descriptor) {
         .as_any()
         .and_then(|any| any.downcast_ref::<QueueFile>())
     {
-        open.queue.lock().unregister(c.process.pid);
+        open.queue
+            .lock()
+            .unregister(c.processes.task_ref(c.process.pid));
     }
 }
 
@@ -1741,7 +1743,10 @@ pub(crate) fn exited(files: &[Arc<dyn FileHandle>], pid: u32) {
             .as_any()
             .and_then(|any| any.downcast_ref::<QueueFile>())
         {
-            open.queue.lock().unregister(pid);
+            let Some(processes) = open.queue.processes.upgrade() else {
+                continue;
+            };
+            open.queue.lock().unregister(processes.task_ref(pid));
         }
     }
 }

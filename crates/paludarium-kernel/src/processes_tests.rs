@@ -7912,6 +7912,7 @@ mod proc_other {
         assert_ne!(leader, 0);
         let mut thread = k.group.public(pid).unwrap();
         thread.credentials.effective = 0;
+        k.processes.hand_out(42);
         k.group.register(42, Arc::new(SignalInbox::default()));
         k.group.publish(42, thread);
         for path in [
@@ -8357,5 +8358,172 @@ mod proc_names {
                 "unprivileged_userfaultfd"
             ]
         );
+    }
+}
+/// What a file owner, a pidfd or a `/proc` directory keeps of the task it
+/// names ([`crate::processes::TaskRef`]): today's results once the task is
+/// reaped, and, with its ID handed out again as a test does by itself,
+/// nothing of the new task.
+mod task_refs {
+    use super::*;
+    const AT_FDCWD: u64 = -100_i64 as u64;
+    fn esrch() -> u64 {
+        Errno(3).to_syscall_return()
+    }
+    fn enoent() -> u64 {
+        Errno::ENOENT.to_syscall_return()
+    }
+    /// Opens `path` with `flags` from `dir` (`AT_FDCWD` for none).
+    fn open_at(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        dir: u64,
+        path: &str,
+        flags: u64,
+    ) -> u64 {
+        m.write(GuestAddr(DATA), format!("{path}\0").as_bytes())
+            .unwrap();
+        syscall(k, t, m, 257, [dir, DATA, flags, 0, 0, 0])
+    }
+    /// Reaps child `pid` (`wait4`).
+    fn reap(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, pid: u64) {
+        assert_eq!(syscall(k, t, m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+    }
+    #[test]
+    fn an_id_is_in_use_until_reaped_and_a_groups_until_its_last_member_leaves() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = ct.tid;
+        let held = k.processes.task_ref(child);
+        assert!(k.processes.refers(held));
+        // A zombie's ID is still its own.
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        assert!(k.processes.refers(held));
+        reap(&mut k, &mut t, &m, u64::from(child));
+        assert!(!k.processes.refers(held));
+        assert!(!k.processes.refers(k.processes.task_ref(child)));
+        // A leader reaped while its group has another member: the group's
+        // ID stays in use until that member leaves the group.
+        let (mut a, mut at, am) = fork(&mut k, &mut t, &m);
+        let (b, bt, bm) = fork(&mut k, &mut t, &m);
+        let (leader, member) = (u64::from(at.tid), u64::from(bt.tid));
+        assert_eq!(syscall(&mut a, &mut at, &am, 109, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 109, [member, leader, 0, 0, 0, 0]),
+            0
+        );
+        let group = k.processes.task_ref(at.tid);
+        finish(&mut a, &at, &am, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, leader);
+        assert!(k.processes.refers(group));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 109, [member, member, 0, 0, 0, 0]),
+            0
+        );
+        assert!(!k.processes.refers(group));
+        drop((b, bm));
+    }
+    #[test]
+    fn a_pidfd_names_nothing_once_its_id_is_reaped_or_handed_out_again() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [pidfd, 0, 0, 0, 0, 0]), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, child);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [pidfd, 0, 0, 0, 0, 0]),
+            esrch()
+        );
+        // The same number for a new task: the old pidfd is not its.
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        let again = u64::from(ot.tid);
+        let old = syscall(&mut k, &mut t, &m, 434, [again, 0, 0, 0, 0, 0]);
+        k.processes.hand_out(ot.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [old, 0, 0, 0, 0, 0]),
+            esrch()
+        );
+        let new = syscall(&mut k, &mut t, &m, 434, [again, 0, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [new, 0, 0, 0, 0, 0]), 0);
+        drop((other, om));
+    }
+    #[test]
+    fn a_file_owner_is_gone_once_its_id_is_reaped_or_handed_out_again() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 22, [DATA + 512, 0, 0, 0, 0, 0]),
+            0
+        );
+        let mut fds = [0; 8];
+        m.read(GuestAddr(DATA + 512), &mut fds).unwrap();
+        let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+        let owner = |k: &mut Kernel, t: &mut Thread| syscall(k, t, &m, 72, [reader, 9, 0, 0, 0, 0]);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 72, [reader, 8, child, 0, 0, 0]),
+            0
+        );
+        assert_eq!(owner(&mut k, &mut t), child);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, child);
+        assert_eq!(owner(&mut k, &mut t), 0);
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        let again = u64::from(ot.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 72, [reader, 8, again, 0, 0, 0]),
+            0
+        );
+        assert_eq!(owner(&mut k, &mut t), again);
+        k.processes.hand_out(ot.tid);
+        assert_eq!(owner(&mut k, &mut t), 0);
+        drop((other, om));
+    }
+    #[test]
+    fn a_proc_directory_shows_nothing_once_its_task_is_reaped_or_handed_out_again() {
+        const DIRECTORY: u64 = 0o200_000;
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = ct.tid;
+        let dir = open_at(
+            &mut k,
+            &mut t,
+            &m,
+            AT_FDCWD,
+            &format!("/proc/{child}"),
+            DIRECTORY,
+        );
+        assert!(dir < 1024);
+        let status = open_at(&mut k, &mut t, &m, dir, "status", 0);
+        assert!(status < 1024);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [status, 0, 0, 0, 0, 0]), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(child));
+        assert_eq!(open_at(&mut k, &mut t, &m, dir, "status", 0), enoent());
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 217, [dir, DATA + 512, 512, 0, 0, 0]),
+            enoent()
+        );
+        // The same number for a new task: the old directory is not its,
+        // though `..` still leads out of it.
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        let again = ot.tid;
+        let path = format!("/proc/{again}");
+        let old = open_at(&mut k, &mut t, &m, AT_FDCWD, &path, DIRECTORY);
+        k.processes.hand_out(again);
+        assert_eq!(open_at(&mut k, &mut t, &m, old, "status", 0), enoent());
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 217, [old, DATA + 512, 512, 0, 0, 0]),
+            enoent()
+        );
+        let up = open_at(&mut k, &mut t, &m, old, "..", DIRECTORY);
+        assert!(up < 1024);
+        let new = open_at(&mut k, &mut t, &m, AT_FDCWD, &format!("{path}/status"), 0);
+        assert!(new < 1024);
+        drop((other, om));
     }
 }

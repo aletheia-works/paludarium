@@ -290,6 +290,7 @@ pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, fd: u64, arg: u32) -> Resul
             crate::fasync::FileOwner {
                 kind: OwnerKind::Process,
                 id: c.process.pid,
+                task: c.processes.task_ref(c.process.pid),
                 setter: crate::fasync::Setter::of(c),
                 ..owner
             },

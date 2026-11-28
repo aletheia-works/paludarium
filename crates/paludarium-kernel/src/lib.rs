@@ -1491,6 +1491,7 @@ impl Kernel {
         notify: &seccomp::Notify,
     ) -> seccomp::Reply {
         memfd::enter(self.group.memlock());
+        fanotify::machine(&self.processes);
         fanotify::enter(thread.state.pid, thread.tid);
         proc::enter(
             thread.state.pid,
@@ -1545,6 +1546,7 @@ impl Kernel {
         access: userfaultfd::Access,
     ) -> Next {
         memfd::enter(self.group.memlock());
+        fanotify::machine(&self.processes);
         fanotify::enter(thread.state.pid, thread.tid);
         proc::enter(
             thread.state.pid,
@@ -2692,6 +2694,7 @@ impl Kernel {
             return Next::Resume;
         };
         memfd::enter(self.group.memlock());
+        fanotify::machine(&self.processes);
         fanotify::enter(thread.state.pid, thread.tid);
         proc::enter(
             thread.state.pid,

@@ -218,7 +218,7 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
         let end = Arc::clone(&ends[side]);
         // SO_PEERCRED names the thread that made the pair, at both ends.
         end.set_peer(Some(crate::sockets::Ucred::of_peer(
-            c.process.pid,
+            c.processes.task_ref(c.process.pid),
             &c.process.credentials,
         )));
         let name = Arc::clone(&names[side]);
@@ -602,7 +602,7 @@ impl UnixSocket {
             }
         }
         self.end.set_peer(Some(crate::sockets::Ucred::of_peer(
-            c.process.pid,
+            c.processes.task_ref(c.process.pid),
             &c.process.credentials,
         )));
         drop(s);
@@ -699,7 +699,7 @@ impl UnixSocket {
         // process, the client the listener's (copy_peercred).
         client.end.set_peer(self.end.peer());
         spare.set_peer(Some(crate::sockets::Ucred::of_peer(
-            c.process.pid,
+            c.processes.task_ref(c.process.pid),
             &c.process.credentials,
         )));
         // It also takes the listener's SO_PASSCRED, SO_PASSPIDFD and

@@ -17,6 +17,7 @@
 //! `EOPNOTSUPP`, as no file system here allows pre-content events.
 use crate::events::{IN, ReadinessHub};
 use crate::page_cache::Key;
+use crate::processes::TaskRef;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
@@ -210,11 +211,27 @@ thread_local! {
     /// The process and thread whose system call runs on this host thread
     /// ([`enter`]): the task an event names, as Linux's `current`.
     static CURRENT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// The serials of the IDs of the machine whose system calls run on this
+    /// host thread ([`machine`]), which an event keeps its task by.
+    static MACHINE: RefCell<crate::processes::IdSerials> = RefCell::default();
 }
 /// Records, as a system call starts, the process `pid` and thread `tid`
 /// it is of.
 pub(crate) fn enter(pid: u32, tid: u32) {
     CURRENT.with(|current| current.set((pid, tid)));
+}
+/// Records, as a system call starts, the machine it runs on, whose task
+/// an event names ([`enter`]).
+pub(crate) fn machine(processes: &crate::processes::Processes) {
+    MACHINE.with(|machine| {
+        if !machine.borrow().of(processes) {
+            *machine.borrow_mut() = processes.id_serials();
+        }
+    });
+}
+/// The task of ID `id` on this host thread's machine, which an event keeps.
+fn current_task(id: u32) -> TaskRef {
+    MACHINE.with(|machine| machine.borrow().task_ref(id))
 }
 
 /// `vfs_get_fsid`, which `statfs` gives as `f_fsid`: the device of the
@@ -538,8 +555,9 @@ enum Body {
 
 struct Event {
     mask: u32,
-    /// The task, by its ID in the emulator; 0 for the overflow event.
-    pid: u32,
+    /// The task, by its ID in the emulator (Linux's `struct pid`); ID 0
+    /// for the overflow event.
+    task: TaskRef,
     body: Body,
     /// A permission event's number in its group's answers ([`Answer`]).
     perm: Option<u64>,
@@ -637,7 +655,7 @@ impl Event {
             }
             Body::Mount(_) | Body::Overflow => 0,
         };
-        hash ^= hash_address(u64::from(self.pid) | u64::from(self.mask & ONDIR) << 32);
+        hash ^= hash_address(u64::from(self.task.id) | u64::from(self.mask & ONDIR) << 32);
         hash
     }
     /// Whether it is in the merge hash (`fanotify_is_hashed_event`): not a
@@ -647,7 +665,7 @@ impl Event {
     }
     /// `fanotify_should_merge`.
     fn merges(&self, new: &Event) -> bool {
-        if self.pid != new.pid
+        if self.task != new.task
             || self.mask & ONDIR != new.mask & ONDIR
             || self.mask & RENAME != new.mask & RENAME
         {
@@ -1435,11 +1453,11 @@ impl Registry {
                 }
                 let event = Event {
                     mask,
-                    pid: if group.flags & REPORT_TID != 0 {
+                    task: current_task(if group.flags & REPORT_TID != 0 {
                         tid
                     } else {
                         pid
-                    },
+                    }),
                     body: Body::Mount(unique),
                     perm: None,
                     bucket: 0,
@@ -1761,7 +1779,7 @@ impl Group {
         };
         Some(Event {
             mask,
-            pid,
+            task: current_task(pid),
             body,
             perm: None,
             bucket: 0,
@@ -1780,7 +1798,7 @@ impl Group {
             queue.overflowed = true;
             queue.events.push_back(Event {
                 mask: Q_OVERFLOW,
-                pid: 0,
+                task: TaskRef::default(),
                 body: Body::Overflow,
                 perm: None,
                 bucket: 0,
@@ -2518,8 +2536,8 @@ fn copy_event(
     let unpriv = group.flags & UNPRIV != 0;
     let fd_error = group.flags & REPORT_FD_ERROR != 0;
     let space = c.group.namespaces(c.tid).pid.clone();
-    let mut pid = space.number(event.pid);
-    if unpriv && event.pid != c.process.pid {
+    let mut pid = space.number(event.task.id);
+    if unpriv && event.task != c.processes.task_ref(c.process.pid) {
         pid = 0;
     }
     let limit = c.group.nofile();
@@ -2548,7 +2566,7 @@ fn copy_event(
     if info_mode & REPORT_PIDFD != 0 {
         if pid != 0 {
             let thread = group.flags & REPORT_TID != 0;
-            let file = crate::processes::PidFd::stale(c.processes, event.pid, thread);
+            let file = crate::processes::PidFd::stale(c.processes, event.task, thread);
             match c.files.install(file, true, limit) {
                 Ok(n) => {
                     pidfd = n as i32;

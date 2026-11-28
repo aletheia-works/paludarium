@@ -598,8 +598,7 @@ pub(super) fn clear_refs(
     flags: u32,
     owner: crate::proc::Owner,
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
-    // Weak, as the file that holds it sits in a descriptor table of theirs.
-    let processes = std::sync::Arc::downgrade(processes);
+    let processes = crate::proc::Held::new(processes, task.pid, task.tid);
     let (pid, tid, thread) = (task.pid, task.tid, task.thread);
     let memory: crate::proc::CurrentMemory = std::sync::Arc::new(move || {
         let processes = processes.upgrade().ok_or(Errno(3))?; // ESRCH
@@ -639,7 +638,7 @@ pub(crate) fn own_live_owner(
     open: bool,
 ) -> crate::proc::LiveOwner {
     // Weak, as the file that holds it sits in a descriptor table of theirs.
-    let processes = std::sync::Arc::downgrade(processes);
+    let processes = crate::proc::Held::new(processes, pid, tid);
     std::sync::Arc::new(move || {
         let Some(view) = processes
             .upgrade()
@@ -696,7 +695,7 @@ enum Reader {
 }
 impl AtRead {
     fn find(
-        processes: &std::sync::Weak<crate::processes::Processes>,
+        processes: &crate::proc::Held,
         (pid, tid, thread): (u32, u32, bool),
     ) -> Result<Self, Errno> {
         let processes = processes.upgrade().ok_or(Errno(3))?; // ESRCH
@@ -777,18 +776,21 @@ pub(super) fn reader_root(c: &Context<'_>, opener: Vec<u8>) -> crate::proc::Read
             .unwrap_or_else(|| opener.clone())
     })
 }
+/// What a file of the task keeps of it ([`crate::proc::Held`]).
+pub(super) fn held(
+    processes: &std::sync::Arc<crate::processes::Processes>,
+    task: &Task,
+) -> crate::proc::Held {
+    crate::proc::Held::new(processes, task.pid, task.tid)
+}
 /// The task's process, thread and whether it is a thread's file, for
-/// [`AtRead::find`], with the table held weakly, as the file that holds it
-/// sits in a descriptor table of theirs.
+/// [`AtRead::find`], with what the file keeps of it ([`Held`]).
 fn at_read(
     processes: &std::sync::Arc<crate::processes::Processes>,
     task: &Task,
-) -> (
-    std::sync::Weak<crate::processes::Processes>,
-    (u32, u32, bool),
-) {
+) -> (crate::proc::Held, (u32, u32, bool)) {
     (
-        std::sync::Arc::downgrade(processes),
+        crate::proc::Held::new(processes, task.pid, task.tid),
         (task.pid, task.tid, task.thread),
     )
 }
@@ -1266,7 +1268,7 @@ pub(super) fn text_file(
         TaskEntry::Comm => {
             let (group, pid, tid) = comm(task);
             file.writing(crate::proc::comm_writer(
-                std::sync::Arc::downgrade(c.processes),
+                crate::proc::Held::new(c.processes, task.pid, task.tid),
                 group,
                 pid,
                 tid,

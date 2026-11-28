@@ -69,8 +69,9 @@ enum Ptracer {
     /// `PR_SET_PTRACER_ANY`: any process.
     Any,
     /// The process of this task, and its descendants, while the task is
-    /// there.
-    Task(u32),
+    /// there: its ID's handing out, which goes with the task
+    /// (`yama_task_free`).
+    Task(TaskRef),
 }
 
 struct Entry {
@@ -238,6 +239,59 @@ struct PriorityThread {
 /// `pid_max`, at its highest (`PID_MAX_LIMIT`), as on a 64-bit Linux that
 /// systemd starts: `set_tid` takes numbers below it.
 pub(crate) const PID_MAX: u32 = 4_194_304;
+/// One handing out of a task ID, as Linux's `struct pid` is one: what a
+/// file owner, a pidfd or a registration keeps of the task it names, so
+/// that it no longer names anything once the ID is free, even after the
+/// ID is handed out again. Serial 0 is no handing out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TaskRef {
+    pub(crate) id: u32,
+    serial: u64,
+}
+#[cfg(test)]
+impl TaskRef {
+    /// ID `id` as its `serial`th handing out.
+    pub(crate) const fn test(id: u32, serial: u64) -> Self {
+        Self { id, serial }
+    }
+}
+/// The serial of each task ID in use, counted up from 1 as each is handed
+/// out. An ID stays in use while a task has it as its own, or a process
+/// as its group's or session's, as Linux's `free_pid` waits for each.
+#[derive(Default)]
+pub(crate) struct Serials {
+    last: u64,
+    by_id: BTreeMap<u32, u64>,
+}
+impl Serials {
+    fn bind(&mut self, id: u32) {
+        self.last += 1;
+        self.by_id.insert(id, self.last);
+    }
+}
+/// The machine's [`Serials`], for what names a task where the machine is
+/// not at hand ([`crate::fanotify`]'s events).
+#[derive(Clone, Default)]
+pub(crate) struct IdSerials(std::sync::Weak<Mutex<Serials>>);
+impl IdSerials {
+    /// As [`Processes::task_ref`], or serial 0 once the machine is gone.
+    pub(crate) fn task_ref(&self, id: u32) -> TaskRef {
+        let serial = self.0.upgrade().map_or(0, |serials| {
+            serials
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .by_id
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+        });
+        TaskRef { id, serial }
+    }
+    /// Whether these are `processes`'s.
+    pub(crate) fn of(&self, processes: &Processes) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&processes.serials))
+    }
+}
 /// A process as [`Processes::view`] gives it.
 pub(crate) struct ProcessView {
     pub parent: u32,
@@ -276,6 +330,8 @@ pub struct Processes {
     /// which [`Self::allocate`] passes over; held while `next` moves.
     taken: Mutex<std::collections::BTreeSet<u32>>,
     entries: Mutex<BTreeMap<u32, Entry>>,
+    /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`.
+    serials: Arc<Mutex<Serials>>,
     tasks: Arc<TaskCount>,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
     /// whatever `fs.nr_open` is ([`Self::set_open_file_limit`]).
@@ -339,6 +395,11 @@ impl Processes {
             next: AtomicU32::new(2),
             open_file_ceiling: AtomicU64::new(u64::MAX),
             taken: Mutex::default(),
+            serials: Arc::new(Mutex::new({
+                let mut serials = Serials::default();
+                serials.bind(1);
+                serials
+            })),
             changed: WaitToken::default(),
             file_owners: Mutex::default(),
             locks: crate::record_locks::Locks::default(),
@@ -567,6 +628,7 @@ impl Processes {
             Some(&id) => self.take(id)?,
             None => self.allocate()?,
         };
+        self.serials().bind(id);
         // When the namespaces refuse it, the ID stays used up, as one from
         // `allocate` does: IDs here are never handed out twice.
         space.enter(id, &set_tid[..set_tid.len().min(levels.len() - 1)])?;
@@ -603,6 +665,13 @@ impl Processes {
                     )
                 },
             );
+        // An ID [`Self::allocate_in`] did not hand out (the tests') is in
+        // use from here.
+        let mut serials = self.serials();
+        if !serials.by_id.contains_key(&pid) {
+            serials.bind(pid);
+        }
+        drop(serials);
         entries.insert(
             pid,
             Entry {
@@ -832,17 +901,20 @@ impl Processes {
         let entry = entries.get(&pid).ok_or(Errno(3))?;
         let (sid, pgid) = (entry.sid, entry.pgid);
         let leader = sid == pid;
-        if leader && terminal.session() == Some(sid) {
+        let session = self.task_ref(sid);
+        if leader && terminal.session_task() == Some(session) {
             return Ok(());
         }
         if !leader || entry.terminal.is_some() {
             return Err(Errno::EPERM);
         }
-        if let Some(other) = terminal.session() {
+        if let Some(other) = terminal.session_task() {
             if !(steal && admin) {
                 return Err(Errno::EPERM);
             }
-            Self::clear_session(&mut entries, other);
+            if self.refers(other) {
+                Self::clear_session(&mut entries, other.id);
+            }
         }
         if !readable && !admin {
             return Err(Errno::EPERM);
@@ -850,7 +922,7 @@ impl Processes {
         if let Some(entry) = entries.get_mut(&pid) {
             entry.terminal = Some(Arc::clone(terminal));
         }
-        terminal.control(sid, pgid);
+        terminal.control(session, self.task_ref(pgid));
         Ok(())
     }
     /// An open of `terminal` without `O_NOCTTY` by `pid`, as Linux's
@@ -864,7 +936,7 @@ impl Processes {
             && terminal.session().is_none()
         {
             entry.terminal = Some(Arc::clone(terminal));
-            terminal.control(entry.sid, entry.pgid);
+            terminal.control(self.task_ref(entry.sid), self.task_ref(entry.pgid));
         }
     }
     /// `TIOCNOTTY` from `pid`, whose controlling terminal `terminal` is: a
@@ -882,7 +954,7 @@ impl Processes {
             entry.terminal = None;
             return Ok(());
         }
-        Self::disassociate(&mut entries, pid, terminal, true);
+        self.disassociate(&mut entries, pid, terminal, true);
         self.changed.notify();
         Ok(())
     }
@@ -891,12 +963,14 @@ impl Processes {
     /// for `TIOCNOTTY`, SIGCONT too, from `pid`; then no process of the
     /// session has it, and it controls no session.
     fn disassociate(
+        &self,
         entries: &mut BTreeMap<u32, Entry>,
         pid: u32,
         terminal: &Arc<crate::pty::Terminal>,
         cont: bool,
     ) {
-        if let Some(pgrp) = terminal.foreground() {
+        if let Some(pgrp) = terminal.foreground_task().filter(|&pgrp| self.refers(pgrp)) {
+            let pgrp = pgrp.id;
             let uid = entries
                 .get(&pid)
                 .map_or(0, |entry| entry.group.task_ids(pid, pid).uid);
@@ -927,7 +1001,11 @@ impl Processes {
     /// controls lose it, and the session's leader gets SIGHUP and SIGCONT.
     pub(crate) fn hang_up_terminal(&self, terminal: &Arc<crate::pty::Terminal>) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(sid) = terminal.session() {
+        if let Some(sid) = terminal
+            .session_task()
+            .filter(|&sid| self.refers(sid))
+            .map(|sid| sid.id)
+        {
             for entry in entries.values_mut().filter(|entry| entry.sid == sid) {
                 if entry
                     .terminal
@@ -961,8 +1039,10 @@ impl Processes {
             return Err(Errno::EPERM);
         }
         let entry = entries.get_mut(&caller).ok_or(Errno(3))?;
+        let old = [entry.sid, entry.pgid];
         (entry.sid, entry.pgid) = (caller, caller);
         entry.terminal = None;
+        self.free_unused(&entries, &old);
         Ok(caller)
     }
     /// `setpgid` from `caller`, in Linux's order: the target is the caller or
@@ -991,7 +1071,8 @@ impl Processes {
             return Err(Errno::EPERM);
         }
         if let Some(entry) = entries.get_mut(&pid) {
-            entry.pgid = pgid;
+            let old = std::mem::replace(&mut entry.pgid, pgid);
+            self.free_unused(&entries, &[old]);
         }
         Ok(())
     }
@@ -1082,6 +1163,10 @@ impl Processes {
             return;
         };
         entry.death_signals.remove(&tid);
+        // A thread other than the leader has its ID only as its own.
+        if tid != pid {
+            self.serials().by_id.remove(&tid);
+        }
         let Some(alive) = alive else {
             entry.last_thread = Some((tid, ids));
             return;
@@ -1106,6 +1191,11 @@ impl Processes {
             if child.parent == pid && child.maker == tid {
                 child.maker = pid;
             }
+        }
+        // The thread's own ID goes with the leader it replaces, as
+        // `exchange_tids` gives it the leader's `struct pid`.
+        if tid != pid {
+            self.serials().by_id.remove(&tid);
         }
     }
     /// The parent-death signals of process `pid`'s live children that `of`
@@ -1298,7 +1388,7 @@ impl Processes {
     fn set_ptracer(&self, pid: u32, ptracer: Option<Ptracer>) -> Result<(), Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(Ptracer::Task(tid)) = ptracer
-            && process_of(&entries, tid).is_none()
+            && process_of(&entries, tid.id).is_none()
         {
             return Err(Errno::EINVAL);
         }
@@ -1336,7 +1426,8 @@ impl Processes {
         match entries.get(&target).and_then(|entry| entry.ptracer) {
             Some(Ptracer::Any) => true,
             Some(Ptracer::Task(tid)) => {
-                process_of(&entries, tid).is_some_and(|tracer| descends(tracer, caller))
+                self.refers(tid)
+                    && process_of(&entries, tid.id).is_some_and(|tracer| descends(tracer, caller))
             }
             None => false,
         }
@@ -1440,7 +1531,7 @@ impl Processes {
             .filter(|entry| entry.sid == pid)
             .and_then(|entry| entry.terminal.clone())
         {
-            Self::disassociate(&mut entries, pid, &terminal, false);
+            self.disassociate(&mut entries, pid, &terminal, false);
         }
         // The init of a PID namespace (the first process is the emulator's):
         // when it exits, every other process the namespace numbers gets
@@ -1643,6 +1734,7 @@ impl Processes {
         // Its tasks are no longer traced (`__ptrace_unlink`).
         self.traces.forget_process(pid);
         entry.space.leave(pid);
+        self.free_unused(entries, &[pid, entry.pgid, entry.sid]);
         let held: Vec<u32> = entries
             .iter()
             .filter(|&(&init, other)| {
@@ -2035,6 +2127,43 @@ impl Processes {
                 .collect(),
         )
     }
+    fn serials(&self) -> std::sync::MutexGuard<'_, Serials> {
+        self.serials.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The handing out of task ID `id` that is in use, to keep for the task,
+    /// group or session it names; serial 0, which [`Self::refers`] never
+    /// takes, when the ID is free.
+    pub(crate) fn task_ref(&self, id: u32) -> TaskRef {
+        let serial = self.serials().by_id.get(&id).copied().unwrap_or(0);
+        TaskRef { id, serial }
+    }
+    /// The machine's serials, to name tasks with where it is not at hand.
+    pub(crate) fn id_serials(&self) -> IdSerials {
+        IdSerials(Arc::downgrade(&self.serials))
+    }
+    /// Hands out ID `id` to a thread a test makes by itself.
+    #[cfg(test)]
+    pub(crate) fn hand_out(&self, id: u32) {
+        self.serials().bind(id);
+    }
+    /// Whether `task`'s ID is still in use from that handing out.
+    pub(crate) fn refers(&self, task: TaskRef) -> bool {
+        task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
+    }
+    /// Frees those of `ids` that nothing has as its own ID, its group's or
+    /// its session's any longer.
+    fn free_unused(&self, entries: &BTreeMap<u32, Entry>, ids: &[u32]) {
+        let mut serials = self.serials();
+        for &id in ids {
+            let used = entries.contains_key(&id)
+                || entries
+                    .values()
+                    .any(|entry| entry.pgid == id || entry.sid == id || entry.group.has_member(id));
+            if !used {
+                serials.by_id.remove(&id);
+            }
+        }
+    }
     /// Whether `pid` has exited: `None` once it is reaped (or never was).
     fn exited(&self, pid: u32) -> Option<bool> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2205,7 +2334,7 @@ impl Processes {
     /// a process or a member of a group (Linux's `pid_task`).
     pub(crate) fn owner_present(&self, owner: &FileOwner) -> bool {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        !Self::owned_by(&entries, owner).is_empty()
+        self.refers(owner.task) && !Self::owned_by(&entries, owner).is_empty()
     }
     /// Whether `owner`'s ID is in use, as Linux's `f_setown` and
     /// `SCM_CREDENTIALS` find it with `find_vpid` (ESRCH otherwise): a
@@ -2223,10 +2352,15 @@ impl Processes {
     /// the IDs of the thread it goes to, a process's first one, stand.
     fn send_owner(&self, owner: &FileOwner, signal: signals::PendingSignal) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        // What it named is gone once the ID is free (Linux's `pid_task` of
+        // the owner's `struct pid`), even handed out again.
+        if !self.refers(owner.task) {
+            return;
+        }
         for (pid, thread) in Self::owned_by(&entries, owner) {
             let reached = entries.get(&pid).is_some_and(|entry| {
                 let target = entry.group.task_ids(pid, thread.unwrap_or(pid));
-                owner.setter.reaches(pid, &target)
+                owner.setter.reaches(self.task_ref(pid), &target)
             });
             if reached {
                 let _ = self.send(&mut entries, pid, thread, signal);
@@ -2530,7 +2664,7 @@ const O_CLOEXEC: u32 = 0o2000000;
 /// up once that process is reaped, as Linux's `pidfd_poll` reports. It is
 /// only a handle; reading or writing it is `EINVAL`.
 pub(crate) struct PidFd {
-    pid: u32,
+    task: TaskRef,
     processes: Arc<Processes>,
     flags: AtomicU32,
 }
@@ -2541,18 +2675,26 @@ impl PidFd {
     pub(crate) fn of(processes: &Arc<Processes>, pid: u32) -> Result<Arc<Self>, Errno> {
         processes.pidfd_target(pid)?;
         Ok(Arc::new(Self {
-            pid,
+            task: processes.task_ref(pid),
             processes: Arc::clone(processes),
             flags: AtomicU32::new(2),
         }))
     }
-    /// The pidfd a fanotify event gives of task `pid` (`pidfd_prepare` with
-    /// `PIDFD_STALE`, so also of a process already reaped), of the thread
-    /// itself with `thread` (`PIDFD_THREAD`); close-on-exec.
-    pub(crate) fn stale(processes: &Arc<Processes>, pid: u32, thread: bool) -> Arc<Self> {
+    /// A close-on-exec pidfd of the process `task` names, as [`Self::of`]
+    /// (ESRCH once its ID is free, or handed out again).
+    pub(crate) fn of_task(processes: &Arc<Processes>, task: TaskRef) -> Result<Arc<Self>, Errno> {
+        if !processes.refers(task) {
+            return Err(Errno(3));
+        }
+        Self::of(processes, task.id)
+    }
+    /// The pidfd a fanotify event gives of the task it kept (`pidfd_prepare`
+    /// with `PIDFD_STALE`, so also of a process already reaped), of the
+    /// thread itself with `thread` (`PIDFD_THREAD`); close-on-exec.
+    pub(crate) fn stale(processes: &Arc<Processes>, task: TaskRef, thread: bool) -> Arc<Self> {
         let thread = if thread { PIDFD_THREAD as u32 } else { 0 };
         Arc::new(Self {
-            pid,
+            task,
             processes: Arc::clone(processes),
             flags: AtomicU32::new(2 | thread),
         })
@@ -2577,7 +2719,7 @@ impl PidFd {
             return Err(crate::files::ESTALE);
         }
         Ok(Arc::new(Self {
-            pid,
+            task: processes.task_ref(pid),
             processes: Arc::clone(processes),
             flags: AtomicU32::new(2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC)),
         }))
@@ -2587,7 +2729,16 @@ impl PidFd {
     /// counter, and IDs here are never handed out twice, so the process's
     /// ID does.
     pub(crate) fn inode(&self) -> u64 {
-        u64::from(self.pid)
+        u64::from(self.task.id)
+    }
+    /// Its process's ID while that is in use from when the pidfd was made;
+    /// then 0, which no task has, so that what it names is gone.
+    pub(crate) fn target(&self) -> u32 {
+        if self.processes.refers(self.task) {
+            self.task.id
+        } else {
+            0
+        }
     }
 }
 impl PidFd {
@@ -2597,7 +2748,7 @@ impl PidFd {
     /// `NSpid`, that number and the task's in each namespace below it down
     /// to its own.
     pub(crate) fn fdinfo(&self) -> Vec<u8> {
-        let Some(numbers) = self.processes.pid_numbers(self.pid) else {
+        let Some(numbers) = self.processes.pid_numbers(self.target()) else {
             return b"Pid:\t-1\nNSpid:\t-1\n".to_vec();
         };
         let mut out = format!("Pid:\t{}\nNSpid:", numbers.first().copied().unwrap_or(0));
@@ -2616,7 +2767,7 @@ impl paludarium_host::FileHandle for PidFd {
     /// own, even once the process is gone.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn paludarium_host::FileHandle>, Errno> {
         Ok(Arc::new(Self {
-            pid: self.pid,
+            task: self.task,
             processes: Arc::clone(&self.processes),
             flags: AtomicU32::new(flags & (3 | PIDFD_NONBLOCK as u32)),
         }))
@@ -2628,7 +2779,7 @@ impl paludarium_host::FileHandle for PidFd {
         // POLLIN | POLLRDNORM after the exit, with POLLHUP after the reaping;
         // a child reaped automatically has both from its exit, as in Linux's
         // pidfd_poll once the task is gone.
-        Ok(match self.processes.exited(self.pid) {
+        Ok(match self.processes.exited(self.target()) {
             Some(false) => (0, 0, 0),
             Some(true) => (0x41, 1, 0),
             None => (0x51, 2, 0),
@@ -2982,7 +3133,7 @@ impl Kernel {
                         .pid_space(thread.tid)
                         .task(number)
                         .ok_or(Errno::EINVAL)?;
-                    Some(Ptracer::Task(tid))
+                    Some(Ptracer::Task(self.processes.task_ref(tid)))
                 };
                 self.processes.set_ptracer(self.process.pid, ptracer)?;
                 return Ok(0);
@@ -3639,12 +3790,12 @@ impl Kernel {
                 }
                 let view = self
                     .processes
-                    .view(pidfd.pid)
+                    .view(pidfd.target())
                     .filter(|view| !view.zombie)
                     .ok_or(Errno(3))?; // ESRCH
                 // ptrace_may_access with the real IDs.
-                let target = view.group.task_ids(pidfd.pid, pidfd.pid);
-                if pidfd.pid != self.process.pid
+                let target = view.group.task_ids(pidfd.target(), pidfd.target());
+                if pidfd.target() != self.process.pid
                     && !thread.state.credentials.may_read_ids(
                         &target,
                         (view.dumpable.user(), &view.exec_user),
@@ -3653,7 +3804,7 @@ impl Kernel {
                 {
                     return Err(Errno::EPERM);
                 }
-                (flags, Ok(view.group.namespaces(pidfd.pid)))
+                (flags, Ok(view.group.namespaces(pidfd.target())))
             } else {
                 return Err(Errno::EINVAL);
             };
@@ -4233,7 +4384,7 @@ impl Kernel {
                     .ok_or(Errno::EBADF)?;
                 // A nonblocking pidfd waits as WNOHANG, but reports EAGAIN.
                 nonblocking = u64::from(d.file.flags()) & PIDFD_NONBLOCK != 0;
-                Wanted::Pid(pidfd.pid)
+                Wanted::Pid(pidfd.target())
             }
             _ => return Err(Errno::EINVAL),
         };
@@ -4472,13 +4623,13 @@ impl Kernel {
             .and_then(|any| any.downcast_ref::<PidFd>())
             .ok_or(Errno::EBADF)?;
         let target = a[1] as u32;
-        let descriptor = if pidfd.pid == self.process.pid {
+        let descriptor = if pidfd.target() == self.process.pid {
             self.files.descriptor(u64::from(target))?
         } else {
             let esrch = Errno(3);
-            let view = self.processes.view(pidfd.pid).ok_or(esrch)?;
-            let public = view.group.public(pidfd.pid).ok_or(esrch)?;
-            if !self.may_attach(thread, pidfd.pid, &view, &public) {
+            let view = self.processes.view(pidfd.target()).ok_or(esrch)?;
+            let public = view.group.public(pidfd.target()).ok_or(esrch)?;
+            if !self.may_attach(thread, pidfd.target(), &view, &public) {
                 return Err(Errno::EPERM);
             }
             if view.zombie {
@@ -4533,11 +4684,11 @@ impl Kernel {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PidFd>())
                 .ok_or(Errno::EBADF)?;
-            if pidfd.pid == self.process.pid {
+            if pidfd.target() == self.process.pid {
                 None
             } else {
-                let view = self.processes.view(pidfd.pid).ok_or(esrch)?;
-                let public = view.group.public(pidfd.pid).ok_or(esrch)?;
+                let view = self.processes.view(pidfd.target()).ok_or(esrch)?;
+                let public = view.group.public(pidfd.target()).ok_or(esrch)?;
                 let memory = public
                     .memory
                     .clone()
@@ -4687,7 +4838,7 @@ impl Kernel {
                     .as_any()
                     .and_then(|any| any.downcast_ref::<PidFd>())
                     .ok_or(Errno::EBADF)?
-                    .pid
+                    .target()
             }
         };
         match self.processes.will_free_memory(pid) {
@@ -4811,7 +4962,7 @@ impl Kernel {
             result => result?,
         }
         let pidfd = Arc::new(PidFd {
-            pid,
+            task: self.processes.task_ref(pid),
             processes: Arc::clone(&self.processes),
             flags: AtomicU32::new((2 | flags & (PIDFD_NONBLOCK | PIDFD_THREAD)) as u32),
         });
@@ -4890,7 +5041,7 @@ impl Kernel {
                     .as_any()
                     .and_then(|any| any.downcast_ref::<PidFd>())
                     .ok_or(Errno::EBADF)?;
-                Some(pidfd.pid)
+                Some(pidfd.target())
             }
         };
         let number = a[1] as i32;

@@ -1794,7 +1794,11 @@ fn control_messages(c: &Context<'_>, control: &[u8]) -> Result<(Passed, Option<U
             if number.cast_signed() <= 0 || !c.processes.owner_exists(&owner) {
                 return Err(Errno(3));
             }
-            credentials = Some(Ucred { pid, uid, gid });
+            credentials = Some(Ucred {
+                pid: c.processes.task_ref(pid),
+                uid,
+                gid,
+            });
         } else if field(at + 8) == SOL_SOCKET {
             if field(at + 12) != SCM_RIGHTS {
                 return Err(Errno::EINVAL);
@@ -1931,7 +1935,7 @@ fn send_to_file(
     } else {
         None
     };
-    let sender = Sender::process(c.process.pid, &c.process.credentials);
+    let sender = Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials);
     send_bytes(
         c,
         &file,
@@ -2045,7 +2049,7 @@ fn send_message_file(
     };
     let sender = Sender {
         credentials,
-        ..Sender::process(c.process.pid, &c.process.credentials)
+        ..Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials)
     };
     let result = send_bytes(
         c,
@@ -2233,7 +2237,7 @@ fn deliver(
     c: &mut Context<'_>,
     header: &MessageHeader,
     received: Received,
-    (credentials, pidfd, security): (Option<Ucred>, Option<u32>, bool),
+    (credentials, pidfd, security): (Option<Ucred>, Option<crate::processes::TaskRef>, bool),
     cloexec: bool,
 ) -> (u64, bool) {
     let passed = received.passed;
@@ -2256,7 +2260,7 @@ fn deliver(
         let mut ucred = [0; UCRED];
         // The sender as the receiver's PID namespace numbers it.
         // And its IDs as the receiver's user namespace shows them.
-        let pid = c.pid_space().number(credentials.pid);
+        let pid = c.pid_space().number(credentials.pid.id);
         let (uid, gid) = (c.shown_uid(credentials.uid), c.shown_gid(credentials.gid));
         for (i, id) in [pid, uid, gid].into_iter().enumerate() {
             ucred[4 * i..][..4].copy_from_slice(&id.to_le_bytes());
@@ -2277,14 +2281,14 @@ fn deliver(
 /// fits is the close-on-exec pidfd installed; else nothing is, and the
 /// message is lost (`MSG_CTRUNC`). A sender gone carries its error,
 /// negative, in place of a number. Returns whether it was lost.
-fn put_pidfd(c: &mut Context<'_>, room: &mut (u64, u64), pid: u32) -> bool {
-    if pid == 0 {
+fn put_pidfd(c: &mut Context<'_>, room: &mut (u64, u64), pid: crate::processes::TaskRef) -> bool {
+    if pid.id == 0 {
         return false;
     }
     if room.1 < (CMSG_HEADER + 4) as u64 {
         return true;
     }
-    let number = match crate::processes::PidFd::of(c.processes, pid)
+    let number = match crate::processes::PidFd::of_task(c.processes, pid)
         .and_then(|pidfd| c.files.install(pidfd, true, c.group.nofile()))
     {
         Ok(fd) => fd as i32,
@@ -2914,10 +2918,10 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         SO_PEERPIDFD => {
             let peer = socket.peer_process();
             // A socket with no peer process: ENODATA.
-            if peer == 0 {
+            if peer.id == 0 {
                 return Err(Errno(61));
             }
-            let pidfd = crate::processes::PidFd::of(c.processes, peer)?;
+            let pidfd = crate::processes::PidFd::of_task(c.processes, peer)?;
             let fd = c.files.install(pidfd, true, c.group.nofile())?;
             int(fd as i32)
         }
@@ -2939,7 +2943,7 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         // gives them.
         SO_PEERCRED => {
             let peer = socket.peer().unwrap_or(Ucred {
-                pid: 0,
+                pid: crate::processes::TaskRef::default(),
                 uid: u32::MAX,
                 gid: u32::MAX,
             });
@@ -2949,7 +2953,7 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else {
                 (c.shown_uid(peer.uid), c.shown_gid(peer.gid))
             };
-            [c.pid_space().number(peer.pid), uid, gid]
+            [c.pid_space().number(peer.pid.id), uid, gid]
                 .iter()
                 .flat_map(|id| id.to_le_bytes())
                 .collect()
@@ -3064,14 +3068,15 @@ fn stream_truesize(len: usize) -> usize {
 /// which a receiver reads as the overflow IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ucred {
-    pid: u32,
+    /// The process (Linux's `struct pid`), ID 0 for none.
+    pid: crate::processes::TaskRef,
     uid: u32,
     gid: u32,
 }
 impl Default for Ucred {
     fn default() -> Self {
         Self {
-            pid: 0,
+            pid: crate::processes::TaskRef::default(),
             uid: crate::users::INVALID,
             gid: crate::users::INVALID,
         }
@@ -3080,7 +3085,10 @@ impl Default for Ucred {
 impl Ucred {
     /// What `SO_PEERCRED` records of the thread with `credentials` in
     /// process `pid`: its effective IDs, as Linux's `cred_to_ucred` reads.
-    pub(crate) fn of_peer(pid: u32, credentials: &crate::credentials::Credentials) -> Self {
+    pub(crate) fn of_peer(
+        pid: crate::processes::TaskRef,
+        credentials: &crate::credentials::Credentials,
+    ) -> Self {
         Self {
             pid,
             uid: credentials.euid,
@@ -3092,13 +3100,16 @@ impl Ucred {
 /// credentials sendmsg's `SCM_CREDENTIALS` gave, if any.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sender {
-    pid: u32,
+    pid: crate::processes::TaskRef,
     uid: u32,
     gid: u32,
     credentials: Option<Ucred>,
 }
 impl Sender {
-    pub(crate) fn process(pid: u32, credentials: &crate::credentials::Credentials) -> Self {
+    pub(crate) fn process(
+        pid: crate::processes::TaskRef,
+        credentials: &crate::credentials::Credentials,
+    ) -> Self {
         Self {
             pid,
             uid: credentials.uid,
@@ -3696,8 +3707,9 @@ impl SocketPairEnd {
             .unwrap_or_else(PoisonError::into_inner)[self.side]
     }
     /// The process this end's `SO_PEERCRED` names, 0 for none.
-    pub(crate) fn peer_process(&self) -> u32 {
-        self.peer().map_or(0, |peer| peer.pid)
+    pub(crate) fn peer_process(&self) -> crate::processes::TaskRef {
+        self.peer()
+            .map_or(crate::processes::TaskRef::default(), |peer| peer.pid)
     }
     /// This end's `SO_PEERCRED` names `peer`, as Linux's `init_peercred`
     /// and `copy_peercred` set it.

@@ -4919,10 +4919,10 @@ kernel.
 - `children` (0444) of a thread lists, each followed by a space, the
   processes it made that are not yet reaped, zombies too, as Linux's
   `children_seq_show`; a child whose maker has ended is its process's first
-  thread's, as `forget_original_parent` gives it to that one. They are in PID
-  order, where Linux's are in the order they came to the thread, which
-  differs once PIDs wrap or an orphan is given to the process. The process's
-  own directory has none.
+  thread's, as `forget_original_parent` gives it to that one. They are in the
+  order they came to the thread, as Linux's list is: a child moved from a
+  thread that ended, or an orphan given to the process, comes after the
+  children already there. The process's own directory has none.
 
 - `projid_map` (0644) reads and takes the project IDs of the task's user
   namespace as `uid_map` does (above), but a write needs no capability and

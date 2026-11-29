@@ -242,6 +242,9 @@ verified.
   the `gone-leader-files` case and the unit test
   `a_task_without_memory_has_its_files_owned_by_root` change with it.
   `meminfo` shows the fixed 4 GiB that `sysinfo` reports, with nothing used.
+  Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
+  CI runners' kernels print them, so a program that expects 7.0's lines
+  exactly sees two more.
 - **Roots of their own, in part**: `chroot` into the generated `/proc` or
   `/dev` (or a directory in them) gives `EINVAL`, where Linux makes it the
   root. `mount` mounts no `proc` filesystem and nothing on `/proc` or

@@ -5303,7 +5303,7 @@ kernel.
   free and available memory and
   nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
-  CMA and unaccepted memory (each 0), a commit limit of half the memory
+  CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
   (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
   direct map of 2 MiB pages but for the first 2 MiB, with no `DirectMap1G`
   as the CPU has no `pdpe1gb`; and the monotonic clock's

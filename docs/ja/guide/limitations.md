@@ -205,6 +205,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   7.2 以降になったら paludarium もそれに合わせ、`gone-leader-files` のケースと単体テスト
   `a_task_without_memory_has_its_files_owned_by_root` もそのとき変わります。
   `meminfo` は `sysinfo` と同じ固定の 4 GiB を、何も使っていないものとして返します。
+  `GPUActive` と `GPUReclaim` の行は 7.0 より後のカーネルのもので、CI のランナーの
+  カーネルが出すのに合わせています。7.0 の行そのままを期待するプログラムには 2 行多く見えます。
 - **自分のルートの一部**：生成される `/proc` や `/dev`（またはその中のディレクトリ）への
   `chroot` は `EINVAL` を返します。Linux はそこをルートにします。`mount` は `proc`
   ファイルシステムをマウントせず、`/proc` や `/dev` に何もマウントしないため、新しいルートの

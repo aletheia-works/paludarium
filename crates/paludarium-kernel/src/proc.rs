@@ -687,6 +687,7 @@ pub(crate) fn render_system_stat(stat: &SystemStat) -> Vec<u8> {
 /// `/proc/meminfo` in Linux 7.0's field order and format for an x86-64
 /// machine built as the distributions build it (zswap, memory failure,
 /// transparent huge pages, CMA and unaccepted memory configured), with the
+/// GPU lines later kernels add, and the
 /// memory `sysinfo` reports: all of it free and nothing used, no swap, no
 /// huge pages and nothing those features hold. The commit limit is half of
 /// memory, as `vm.overcommit_ratio`'s 50 makes it with no swap. The direct
@@ -754,6 +755,9 @@ pub(crate) fn render_meminfo(total: u64) -> Vec<u8> {
         "CmaFree",
         "Unaccepted",
         "Balloon",
+        // What GPU drivers hold, which Linux prints after 7.0.
+        "GPUActive",
+        "GPUReclaim",
     ] {
         line(&mut out, name, 0);
     }
@@ -3882,6 +3886,8 @@ mod generated_tests {
              CmaFree:               0 kB\n\
              Unaccepted:            0 kB\n\
              Balloon:               0 kB\n\
+             GPUActive:             0 kB\n\
+             GPUReclaim:            0 kB\n\
              HugePages_Total:       0\n\
              HugePages_Free:        0\n\
              HugePages_Rsvd:        0\n\

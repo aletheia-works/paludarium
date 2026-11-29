@@ -289,9 +289,9 @@ mod process {
         assert!(matches!(
             t.state.restart_block,
             Some(crate::signals::RestartBlock::Sleep {
-                clock: crate::signals::SleepClock::Process(pid),
+                clock: crate::signals::SleepClock::Process(task),
                 ..
-            }) if pid == ct.tid
+            }) if task == k.processes.task_ref(ct.tid)
         ));
         // The child accounted its CPU time only while the sleep lasted.
         assert!(!c.group.cpu_timers_armed());
@@ -8670,6 +8670,36 @@ mod id_reuse {
         );
         put_path(&m, "..");
         assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        drop((other, om));
+    }
+    #[test]
+    fn a_timer_on_a_process_s_cpu_time_finds_no_task_once_its_id_is_handed_out_again() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        // MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED).
+        let clock = (!u64::from(ct.tid) << 3) | 2;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 222, [clock, 0, DATA + 0x400, 0, 0, 0]),
+            0
+        );
+        let timer = m.read_u64(GuestAddr(DATA + 0x400)).unwrap() & 0xffff_ffff;
+        // itimerspec: no interval, a value of one second.
+        for (at, word) in [0u64, 0, 1, 0].iter().enumerate() {
+            m.write(GuestAddr(DATA + 0x440 + 8 * at as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let arm = |k: &mut Kernel, t: &mut Thread| {
+            syscall(k, t, &m, 223, [timer, 0, DATA + 0x440, 0, 0, 0])
+        };
+        assert_eq!(arm(&mut k, &mut t), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(ct.tid));
+        assert_eq!(k.processes.allocate(), Ok(301));
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(ot.tid, ct.tid);
+        assert_eq!(arm(&mut k, &mut t), e(Errno(3)));
         drop((other, om));
     }
     #[test]

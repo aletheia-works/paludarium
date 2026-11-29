@@ -20,9 +20,10 @@ pub(crate) enum TimerClock {
     /// `CLOCK_THREAD_CPUTIME_ID`: the CPU time of the thread that created
     /// the timer.
     Thread(u32),
-    /// Another process's CPU time, by its ID in the emulator; that
-    /// process's checkpoints expire it ([`Timers::expire_foreign`]).
-    OtherProcess(u32),
+    /// Another process's CPU time, kept as the process rather than its ID,
+    /// which another process may have once it is reaped; that process's
+    /// checkpoints expire it ([`Timers::expire_foreign`]).
+    OtherProcess(crate::processes::TaskRef),
 }
 impl TimerClock {
     pub(crate) fn is_cpu(self) -> bool {
@@ -102,7 +103,9 @@ impl Timers {
     /// signal, so that that process's checkpoints have to look at it.
     pub(crate) fn foreign_armed(&self, pid: u32) -> bool {
         self.table.values().any(|t| {
-            t.clock == TimerClock::OtherProcess(pid) && t.signal.is_some() && t.deadline.is_some()
+            matches!(t.clock, TimerClock::OtherProcess(task) if task.id == pid)
+                && t.signal.is_some()
+                && t.deadline.is_some()
         })
     }
     /// As [`Self::expire`], for the timers on process `pid`'s CPU time,
@@ -117,8 +120,9 @@ impl Timers {
         self.expire_by(
             pending,
             |timer| {
-                (timer.clock == TimerClock::OtherProcess(pid) && timer.signal.is_some())
-                    .then_some(cpu)
+                (matches!(timer.clock, TimerClock::OtherProcess(task) if task.id == pid)
+                    && timer.signal.is_some())
+                .then_some(cpu)
             },
             queues,
         )

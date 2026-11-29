@@ -6319,7 +6319,9 @@ kernel.
   descriptor, so that a second one is `EPERM` too) take the access the descriptor has
   (`EPERM`). The batch commands look up, update, delete and look up and
   delete by count, with `count` written back (an array deletes nothing,
-  `ENOTSUPP`). `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
+  `ENOTSUPP`). A key or value that runs into an unmapped page is written
+  up to that page, and the command is `EFAULT` with `count` 0; a hash
+  writes `out_batch` before `count`, an array after it. `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
   up to the length asked for (`EBADFD` for no descriptor, `EINVAL` for one
   of no map). Every map has an ID of the machine's, handed out from 1 up
   as Linux's `idr_alloc_cyclic` does and freed as the map's last
@@ -6903,7 +6905,8 @@ kernel.
   why a program was refused, in 7.0's words where the two kernels word it
   differently, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
-  that cannot be written `EFAULT`, in place of the load's result, and
+  that runs into an unmapped page `EFAULT`, with its text written from the
+  start up to that page, in place of the load's result, and
   `log_true_size` gives its length. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with

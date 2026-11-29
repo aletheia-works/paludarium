@@ -398,6 +398,8 @@ mod linux {
         bpf_bloom => ("bpf-bloom", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_calls => ("bpf-calls", "bpf", root),
+        // Its maps and loads need CAP_BPF.
+        bpf_copy_out => ("bpf-copy-out", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_elements => ("bpf-elements", "bpf", root),
         // Its maps need CAP_BPF.

@@ -4,14 +4,37 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+/* A classic filter, as <linux/filter.h> has it (musl has no kernel
+ * headers). SO_GET_FILTER is SO_ATTACH_FILTER's number. */
+struct sock_filter {
+    unsigned short code;
+    unsigned char jt, jf;
+    unsigned int k;
+};
+struct sock_fprog {
+    unsigned short len;
+    struct sock_filter *filter;
+};
+#define SO_ATTACH_FILTER 26
+#define SO_GET_FILTER SO_ATTACH_FILTER
 
 static long result(long r) { return r < 0 ? -errno : r; }
 
@@ -30,6 +53,32 @@ static int untouched(const char *p, size_t n) {
     for (size_t i = 0; i < n; i++)
         if ((unsigned char)p[i] != 0xaa) return 0;
     return 1;
+}
+
+
+/* A writable page after an unmapped one: returns its start, with the page
+ * filled with 0xaa. */
+static char *after_hole(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED || munmap(two, page)) exit(87);
+    memset(two + page, 0xaa, page);
+    return two + page;
+}
+
+/* How many of the first n bytes at p are those of want, counted until the
+ * first that differs. */
+static int same(const char *p, const void *want, int n) {
+    int i = 0;
+    while (i < n && p[i] == ((const char *)want)[i]) i++;
+    return i;
+}
+
+/* The lowest free descriptor number. */
+static int lowest(void) {
+    int fd = dup(0);
+    close(fd);
+    return fd;
 }
 
 static int case_getrandom(void) {
@@ -145,11 +194,232 @@ static int case_getdents(void) {
     return 0;
 }
 
+/* getsockopt as sk_getsockopt: the value up to the page that faults, then
+ * EFAULT with *len as it was. */
+static int case_getsockopt(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 88;
+    char *end = edge(), full[16];
+    socklen_t len = 12;
+    if (getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, full, &len)) return 89;
+    len = 12;
+    long cred = result(getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, end - 8, &len));
+    printf("getsockopt peercred=%ld wrote=%d len=%u\n", cred, same(end - 8, full, 8), len);
+    struct timeval tv = {1, 500000};
+    if (setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv)) return 90;
+    memset(end - 8, 0xaa, 8);
+    len = sizeof tv;
+    long timeo = result(getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, end - 8, &len));
+    printf("getsockopt rcvtimeo=%ld wrote=%d len=%u\n", timeo, same(end - 8, &tv, 8), len);
+    /* An int that straddles the page: its first two bytes. */
+    int type = SOCK_STREAM;
+    memset(end - 2, 0xaa, 2);
+    len = 4;
+    long straddle = result(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, end - 2, &len));
+    printf("getsockopt type=%ld wrote=%d len=%u\n", straddle, same(end - 2, &type, 2), len);
+    /* A pidfd whose number cannot be written whole is not installed. */
+    int next = lowest();
+    memset(end - 2, 0xaa, 2);
+    len = 4;
+    long pidfd = result(getsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, end - 2, &len));
+    printf("getsockopt pidfd=%ld wrote=%d len=%u next-free=%d\n", pidfd,
+           same(end - 2, &next, 2), len, lowest() == next);
+    /* Nor one whose *len cannot be written back. */
+    long page = sysconf(_SC_PAGESIZE);
+    socklen_t *held = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (held == MAP_FAILED) return 91;
+    *held = 4;
+    if (mprotect(held, page, PROT_READ)) return 92;
+    int value = -1;
+    long readonly = result(getsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &value, held));
+    printf("getsockopt pidfd-len-readonly=%ld value=%d len=%u next-free=%d\n", readonly,
+           value == next, *held, lowest() == next);
+    /* A classic filter's instructions, up to the page. */
+    struct sock_filter code[] = {
+        {0x80, 0, 0, 0}, /* BPF_LD | BPF_W | BPF_LEN */
+        {0x16, 0, 0, 0}, /* BPF_RET | BPF_A */
+    };
+    struct sock_fprog prog = {2, code};
+    if (setsockopt(sv[1], SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog)) return 93;
+    memset(end - 8, 0xaa, 8);
+    len = 2;
+    long filter = result(getsockopt(sv[1], SOL_SOCKET, SO_GET_FILTER, end - 8, &len));
+    printf("getsockopt filter=%ld wrote=%d len=%u\n", filter, same(end - 8, code, 8), len);
+    close(sv[0]);
+    close(sv[1]);
+    return 0;
+}
+
+/* recvmsg's SCM_CREDENTIALS message at control, 32 bytes of room, from a
+ * datagram sv[0] sends to sv[1]: what it returns, msg_controllen and how
+ * many bytes of want it wrote, of the first n. Each is received twice,
+ * over 0xaa and over 0x55, so that a byte that only happens to match is
+ * not counted. */
+static void credentials(int sv[2], char *control, const char *want, int n, const char *name) {
+    char data[8];
+    long r = 0;
+    int wrote = n;
+    size_t controllen = 0;
+    int flags = 0;
+    for (int fill = 0; fill < 2; fill++) {
+        struct iovec iov = {data, sizeof data};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                           .msg_controllen = 32};
+        memset(control, fill ? 0x55 : 0xaa, n);
+        if (send(sv[0], "abc", 3, 0) != 3) exit(94);
+        r = result(recvmsg(sv[1], &m, 0));
+        int here = same(control, want, n);
+        wrote = here < wrote ? here : wrote;
+        controllen = m.msg_controllen;
+        flags = m.msg_flags;
+    }
+    printf("recvmsg %s=%ld controllen=%zu flags=%#x wrote=%d\n", name, r, controllen, flags,
+           wrote);
+}
+
+/* recvfrom's and recvmsg's address and control messages, as
+ * move_addr_to_user, put_cmsg and scm_detach_fds write them. */
+static int case_recvmsg(void) {
+    /* The sender's autobound name, 8 bytes, runs into the page: its first
+     * 6 come, EFAULT, *addrlen stays, and the datagram is gone. */
+    int to = socket(AF_UNIX, SOCK_DGRAM, 0), from = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un named = {AF_UNIX}, mine;
+    if (bind(to, (struct sockaddr *)&named, sizeof(sa_family_t))) return 95;
+    if (bind(from, (struct sockaddr *)&named, sizeof(sa_family_t))) return 96;
+    socklen_t alen = sizeof named;
+    if (getsockname(to, (struct sockaddr *)&named, &alen)) return 97;
+    alen = sizeof mine;
+    if (getsockname(from, (struct sockaddr *)&mine, &alen)) return 98;
+    if (sendto(from, "one", 3, 0, (struct sockaddr *)&named, sizeof(sa_family_t) + 6) != 3 ||
+        sendto(from, "two", 3, 0, (struct sockaddr *)&named, sizeof(sa_family_t) + 6) != 3)
+        return 100;
+    char *end = edge(), data[8];
+    alen = sizeof(struct sockaddr_un);
+    long address = result(recvfrom(to, data, sizeof data, 0, (struct sockaddr *)(end - 6), &alen));
+    long next = recv(to, data, sizeof data, MSG_DONTWAIT);
+    printf("recvfrom address=%ld wrote=%d len=%u next=%.*s\n", address, same(end - 6, &mine, 6),
+           alen, next > 0 ? (int)next : 0, data);
+    close(to);
+    close(from);
+
+    /* SCM_CREDENTIALS: its header's fields one by one, then its data a
+     * word at a time, up to the store that faults. */
+    int sv[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return 101;
+    if (setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on)) return 102;
+    char want[32];
+    memset(want, 0xaa, sizeof want);
+    credentials(sv, want, want, 0, "whole");
+    for (int room = 4; room <= 24; room += 4) {
+        char name[16];
+        snprintf(name, sizeof name, "room-%d", room);
+        credentials(sv, end - room, want, room, name);
+    }
+
+    /* SCM_RIGHTS: the descriptor goes in, then the level, the type and the
+     * length; a length that faults leaves msg_controllen 0. */
+    char *start = after_hole();
+    int fd = -1;
+    struct iovec iov = {data, sizeof data};
+    char rights[CMSG_SPACE(sizeof(int))];
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = rights,
+                       .msg_controllen = sizeof rights};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &sv[0], sizeof(int));
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 103;
+    if (sendmsg(pair[0], &m, 0) != sizeof data) return 104;
+    int free_fd = lowest();
+    m.msg_control = start - 8;
+    m.msg_controllen = sizeof rights;
+    long r = result(recvmsg(pair[1], &m, 0));
+    memcpy(&fd, start + 8, sizeof fd);
+    int level, kind;
+    memcpy(&level, start, 4);
+    memcpy(&kind, start + 4, 4);
+    printf("recvmsg rights=%ld controllen=%zu flags=%#x level=%d type=%d fd-lowest=%d "
+           "fd-open=%d\n",
+           r, (size_t)m.msg_controllen, m.msg_flags, level == SOL_SOCKET, kind == SCM_RIGHTS,
+           fd == free_fd, fcntl(fd, F_GETFD) >= 0);
+    close(fd);
+    close(pair[0]);
+    close(pair[1]);
+    close(sv[0]);
+    close(sv[1]);
+    return 0;
+}
+
+/* socketpair as __sys_socketpair: flags (EINVAL), both descriptors
+ * (EMFILE), each number stored (EFAULT), and only then the sockets. */
+static int case_socketpair(void) {
+    char *end = edge();
+    int first = lowest();
+    long half = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, end - 4));
+    printf("socketpair half=%ld wrote=%d next-free=%d\n", half, same(end - 4, &first, 4),
+           lowest() == first);
+    memset(end - 4, 0xaa, 4);
+    long straddle = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, end - 2));
+    printf("socketpair straddle=%ld untouched=%d\n", straddle, untouched(end - 2, 2));
+    long family_gone = result(syscall(SYS_socketpair, 200, SOCK_STREAM, 0, end));
+    long protocol_gone = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 7, end));
+    long type_gone = result(syscall(SYS_socketpair, AF_UNIX, 9, 0, end));
+    long flags_gone = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM | 0x100, 0, end));
+    printf("socketpair to-unmapped family=%ld protocol=%ld type=%ld flags=%ld\n", family_gone,
+           protocol_gone, type_gone, flags_gone);
+    /* A family whose sockets have no pairs: its numbers stay in sv. In a
+     * network namespace of its own, where AF_INET sockets can be made. */
+    int sv[2] = {-1, -1};
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (unshare(CLONE_NEWNET)) _exit(108);
+        long inet_gone = result(syscall(SYS_socketpair, AF_INET, SOCK_STREAM, 0, end));
+        long inet = result(syscall(SYS_socketpair, AF_INET, SOCK_STREAM, 0, sv));
+        printf("socketpair inet to-unmapped=%ld inet=%ld sv-lowest=%d next-free=%d\n",
+               inet_gone, inet, sv[0] == first && sv[1] == first + 1, lowest() == first);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) return 109;
+    sv[0] = sv[1] = -1;
+    long family = result(syscall(SYS_socketpair, 200, SOCK_STREAM, 0, sv));
+    printf("socketpair family=%ld sv-lowest=%d\n", family, sv[0] == first);
+    long protocol = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 1, sv));
+    if (protocol == 0) close(sv[0]), close(sv[1]);
+    long raw = result(syscall(SYS_socketpair, AF_UNIX, SOCK_RAW, 0, sv));
+    int kind = -1;
+    socklen_t len = sizeof kind;
+    if (raw == 0) {
+        getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &kind, &len);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    printf("socketpair pf-unix=%ld raw=%ld raw-type=%d\n", protocol, raw, kind);
+    /* One descriptor free: EMFILE before the numbers' EFAULT. */
+    struct rlimit was;
+    if (getrlimit(RLIMIT_NOFILE, &was)) return 105;
+    struct rlimit one = {first + 1, was.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &one)) return 106;
+    long limited = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, end));
+    long limited_flags = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM | 0x100, 0, end));
+    if (setrlimit(RLIMIT_NOFILE, &was)) return 107;
+    printf("socketpair one-free=%ld one-free-flags=%ld next-free=%d\n", limited, limited_flags,
+           lowest() == first);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
     if (!strcmp(mode, "copy-out-getdents")) return case_getdents();
     if (!strcmp(mode, "copy-out-getrandom")) return case_getrandom();
+    if (!strcmp(mode, "copy-out-getsockopt")) return case_getsockopt();
     if (!strcmp(mode, "copy-out-readlink")) return case_readlink();
+    if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
+    if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     return 99;
 }

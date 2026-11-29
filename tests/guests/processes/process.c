@@ -13363,7 +13363,7 @@ static void uw_push(struct uring *u, int fd, struct msghdr *msg, unsigned len,
    or cut, fails the link. Whether a bundle of several ring buffers, or a
    ring buffer with IOU_PBUF_RING_INC, waits for the rest or ends short
    depends on the kernel (Linux master's 8444de681a17 ends it short), so
-   those steps print what is there without waiting. */
+   those steps are left out; see below. */
 static int io_uring_recv_waitall_case(void) {
     struct uring u;
     if (uring_open(&u, 4)) return 80;
@@ -13442,7 +13442,9 @@ static int io_uring_recv_waitall_case(void) {
     /* A bundle of several ring buffers, or a buffer of an IOU_PBUF_RING_INC
      * ring, filled in part is not here: the runners' kernels differ on it.
      * The Azure ones wait as Linux 7.0 does, the AWS ones end it short as
-     * master does since 8444de681a17, and the unit tests pin the first. */
+     * master does since 8444de681a17, and the unit tests pin the first.
+     * The steps come back, following master, once the runners on both
+     * Azure and AWS carry 8444de681a17. */
 
     for (int i = 0; i < 2; i++) {
         unet_push(&u, 31, 99, 1, 6 + i, (long)provided, 6, 0, 0)[40] = 1;

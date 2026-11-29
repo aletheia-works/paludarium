@@ -707,7 +707,9 @@ verified.
   ring hands out again what it has not moved past; Linux master since
   8444de681a17 ends it short and fails its link. The differential tests'
   runners differ on it (those on Azure wait, those on AWS end it short), so
-  only unit tests check it. A send's selected buffers follow Linux master; the kernel of
+  only unit tests check it; the differential tests take it up again, and
+  this follows master, once the runners on both Azure and AWS carry
+  8444de681a17. A send's selected buffers follow Linux master; the kernel of
   the differential tests' runners still sends a provided buffer whole
   whatever the length (before master's b7322810d187), so the tests do not
   compare that, nor whether a bundle whose length runs out on the last

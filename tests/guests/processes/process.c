@@ -24806,7 +24806,9 @@ static int proc_children_case(void) {
     pthread_t thread;
     if (pthread_create(&thread, NULL, pc_thread, NULL)) return 81;
     pthread_join(thread, NULL);
-    ci_read(path);
+    /* The join can return before the thread's exit has given its child to
+       the leader. */
+    pc_read_with(path, pc_kid);
     printf("%sleader's after it ended: %d\n", pc_thread_text, pc_has(ci_text, pc_kid));
     fflush(stdout);
     pid_t reader = fork();

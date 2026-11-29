@@ -2347,8 +2347,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ロックされた読み出し専用とアクセス時刻のフラグを保ち、そのロックを受け継ぎます
   （`mount_too_revealing`、`EPERM`）。最後に、呼び出し元の名前空間のマウントにある（`EINVAL`）
   ディレクトリ（`ENOTDIR`）が要ります。カーネル自身の `/proc` の上にも重ねられ、`umount2` で
-  また外せます。そのファイルはカーネル自身の `/proc` のものです（[制限](./limitations)）。
-  `statfs` は `PROC_SUPER_MAGIC` を返し、mountinfo と mounts はソース（なければ `none`）、
+  また外せます。Linux の `proc_get_tree` が毎回作るのと同じく、マウントごとに自分の
+  スーパーブロックとデバイスを持ち、マウントしたプロセスの PID 名前空間を見せます
+  （`proc_init_fs_context`）。その名前空間のプロセスをそこでの番号の順に並べ、`/proc/<n>` と
+  `task/<n>` をその番号で引き、`self` と `thread-self` は読み手のそこでの番号です（外の
+  読み手には `ENOENT`）。`status`（`Pid`、`Tgid`、`PPid`、`TracerPid` と、その名前空間の
+  段からの `NS*` の行）、`stat`（外の親、グループ、セッション、端末のグループは 0）、
+  `children`、スレッドのリンクもその番号です。ほかのファイルはカーネル自身の `/proc` の
+  ものです。そこから開いたディスクリプターは、読み出し、一覧、`fstat`、そこからの名前の
+  検索でその見え方を保ちます。そこのファイルのバインドマウントも同じで、mountinfo はその
+  ルートをそこでの名前で示します。リンク、`getcwd`、`/proc/self/cwd` はマウントを通った
+  場所の名前を示します。`statfs` は `PROC_SUPER_MAGIC` を返し、mountinfo と mounts はソース（なければ `none`）、
   フラグ、`rw` と一緒に並べます。
 
 - `MS_BIND` 付きの `mount` は、`CAP_SYS_ADMIN` までの同じ確認のあと、Linux の
@@ -2701,8 +2710,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `F_SETOWN`、`F_GETOWN`、`F_GETLK` の `l_pid`、`TIOCGPGRP`、`TIOCSPGRP`、`TIOCGSID`
   でも、`SCM_CREDENTIALS` と `SO_PEERCRED` でも、`shmctl` のプロセス ID と `semctl` の
   `GETPID`、コアの中でも同じです。`kill(-1)` は、呼び出したプロセスの名前空間の、init を除くプロセスに送ります。
-  `/proc` は、Linux で最初の名前空間でマウントした `/proc` と同じく、最初の名前空間の ID を
-  見せます。`/proc/<pid>/status` の `NStgid`、`NSpid`、`NSpgid`、`NSsid` の行は、
+  カーネル自身の `/proc` は、Linux で最初の名前空間でマウントした `/proc` と同じく、最初の名前空間の ID を
+  見せます。`mount` で作った proc ファイルシステムは、マウントした名前空間の ID を見せます（後述）。`/proc/<pid>/status` の `NStgid`、`NSpid`、`NSpgid`、`NSsid` の行は、
   タスクの ID を、そこと、その下から自分の名前空間までのそれぞれの名前空間で示します
   （名前空間の外のグループやセッションは 0）。`clone3` の `set_tid` は、子が取る番号を
   自分の名前空間から外へ 1 つずつ与え、Linux の `alloc_pid` と同じく確かめます。名前空間より

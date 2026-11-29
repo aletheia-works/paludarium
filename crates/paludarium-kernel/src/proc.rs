@@ -1248,6 +1248,10 @@ pub(crate) struct Status<'a> {
     /// The task's own PID namespace, whose numbers of it and those of each
     /// namespace it is in the `NS*` lines give.
     pub space: &'a crate::namespaces::Namespace,
+    /// The PID namespace of the proc file system it is read through, which
+    /// numbers the IDs (`ns_of_pid` of the file's mount); none for the
+    /// first, the kernel's own `/proc`'s.
+    pub from: Option<&'a crate::namespaces::Namespace>,
     pub descriptors: Option<usize>,
     /// Its memory's fields, which a process that no longer has its memory
     /// does not show.
@@ -1309,9 +1313,16 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
     // Each group, then a space Linux has always written after them.
     let groups: Vec<String> = c.groups.iter().map(|&g| gid(g).to_string()).collect();
     let groups = groups.join(" ");
-    // Each ID as the PID namespace of /proc, the first, numbers it, then each
-    // namespace below it down to the task's own (`task_state`).
-    let levels = s.space.levels();
+    // Each ID as the PID namespace of the proc file system numbers it, then
+    // each namespace below it down to the task's own (`task_state`), 0 when
+    // it has none there.
+    let levels: Vec<_> = s
+        .space
+        .levels()
+        .into_iter()
+        .skip_while(|level| s.from.is_some_and(|from| !std::ptr::eq(*level, from)))
+        .collect();
+    let shown = |id: u32| s.from.map_or(id, |from| from.number(id));
     let mut numbers = String::new();
     for (name, id) in [
         ("NStgid", tgid),
@@ -1325,8 +1336,12 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
             numbers.push('\t');
             numbers.push_str(&level.number(id).to_string());
         }
+        if levels.is_empty() {
+            numbers.push_str("\t0");
+        }
         numbers.push('\n');
     }
+    let (tgid, pid) = (shown(tgid), shown(pid));
     let memory = s
         .memory
         .as_ref()
@@ -1354,8 +1369,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
          NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n\
          voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n\
          x86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
-        s.parent,
-        s.tracer,
+        shown(s.parent),
+        shown(s.tracer),
         uid(c.uid),
         uid(c.euid),
         uid(c.suid),
@@ -3585,6 +3600,7 @@ mod tests {
             group_id: 3,
             session: 2,
             space: &namespaces.pid,
+            from: None,
             descriptors: Some(70),
             memory: Some(StatusMemory {
                 size: (40, 30),

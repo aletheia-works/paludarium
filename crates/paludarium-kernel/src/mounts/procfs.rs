@@ -104,7 +104,7 @@ impl Procfs {
         if mount_flags & (mnt::READONLY | mnt::NOSYMFOLLOW) != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        let root = crate::files::proc_root(c, mount_flags)?;
+        let root = crate::files::proc_root(c, mount_flags, &namespaces.pid)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
         namespaced.mount_generated(target, root, source, locks)?;
         Ok(0)

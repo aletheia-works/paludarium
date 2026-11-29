@@ -33470,8 +33470,11 @@ static int exec_io_case(void) {
    type. Its own options other than these are EINVAL. In a user namespace
    that does not own the PID namespace it is EPERM; in a new user and PID
    namespace it may be mounted, with the access-time flags of the locked
-   /proc (strictatime is EPERM). No PID it shows is printed. Runs as root,
-   in a mount namespace of its own. */
+   /proc (strictatime is EPERM), and it shows that namespace: its first
+   process as 1 and its parent as 0, only its own processes, and a device
+   of its own for each mount; a descriptor and the working directory there
+   name their places through the mount. Runs as root, in a mount namespace
+   of its own. */
 static int procm_result(long r) { return r ? errno : 0; }
 /* How many proc file systems mountinfo lists, and the fields of the one
    at `point` from its root on (none if there is none), into `out`. */
@@ -33501,6 +33504,56 @@ static int procm_same(const char *a, const char *b) {
     if (fa >= 0) close(fa);
     if (fb >= 0) close(fb);
     return na > 0 && na == nb && !memcmp(x, y, (size_t)na);
+}
+/* In the first process of a new PID namespace, whose proc file system is
+   mounted at `dir`: what it shows of that namespace. */
+static void procm_namespace(const char *dir) {
+    char path[300], target[300];
+    snprintf(path, sizeof path, "%s/self", dir);
+    ssize_t n = readlink(path, target, sizeof target - 1);
+    target[n > 0 ? n : 0] = 0;
+    printf("self=%s\n", n > 0 ? target : "-");
+    snprintf(path, sizeof path, "%s/self/status", dir);
+    FILE *file = fopen(path, "r");
+    char line[256];
+    while (file && fgets(line, sizeof line, file))
+        if (!strncmp(line, "Pid:", 4) || !strncmp(line, "PPid:", 5) || !strncmp(line, "NSpid:", 6)) printf("%s", line);
+    if (file) fclose(file);
+    int listed = 0, own = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        if (e->d_name[0] >= '0' && e->d_name[0] <= '9') {
+            listed++;
+            own += !strcmp(e->d_name, "1");
+        }
+    if (d) closedir(d);
+    printf("listed=%d own=%d\n", listed, own);
+    struct stat a, b, other;
+    int stats = stat(dir, &a) == 0 && stat("/proc", &b) == 0;
+    printf("own device=%d\n", stats && a.st_dev != b.st_dev);
+    /* A second one, on a tmpfs made in this namespace. */
+    char outer[] = "/tmp/proc-mount-second-XXXXXX";
+    if (mkdtemp(outer)) {
+        int second_mount = procm_result(mount("proc", outer, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL));
+        printf("second=%d devices differ=%d\n", second_mount, stat(outer, &other) == 0 && other.st_dev != a.st_dev);
+        umount2(outer, 0);
+        rmdir(outer);
+    }
+    snprintf(path, sizeof path, "%s/1", dir);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    int at = fd >= 0 ? openat(fd, "status", O_RDONLY) : -1;
+    snprintf(path, sizeof path, "/proc/self/fd/%d", at);
+    n = at >= 0 ? readlink(path, target, sizeof target - 1) : -1;
+    target[n > 0 ? n : 0] = 0;
+    printf("fd link under=%d\n", n > 0 && !strncmp(target, dir, strlen(dir)) && !strcmp(target + strlen(dir), "/1/status"));
+    if (at >= 0) close(at);
+    if (fd >= 0 && fchdir(fd) == 0) {
+        char cwd[300];
+        printf("cwd under=%d\n", getcwd(cwd, sizeof cwd) && !strncmp(cwd, dir, strlen(dir)) && !strcmp(cwd + strlen(dir), "/1"));
+        if (chdir("/")) printf("chdir back failed\n");
+    }
+    if (fd >= 0) close(fd);
 }
 static int procm_inner(void) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
@@ -33547,6 +33600,7 @@ static int procm_inner(void) {
             printf("own pid namespace strictatime=%d\n",
                    procm_result(mount("proc", dir, "proc", quiet | MS_STRICTATIME, NULL)));
             printf("own pid namespace=%d\n", procm_result(mount("proc", dir, "proc", quiet, NULL)));
+            procm_namespace(dir);
             fflush(stdout);
             _exit(0);
         }

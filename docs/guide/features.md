@@ -231,6 +231,13 @@ kernel.
   size, an `int`, is above 0 (`EINVAL`) before the path, and write up to
   the page that faults but then give `EFAULT`, as `readlink_copy` does.
 
+- `read`, `readv`, `pread64` and `preadv` of a regular file, `/proc`'s
+  included, write up to the page that faults and give what they wrote
+  (`EFAULT` when that is nothing), as `filemap_read` and `seq_read_iter`
+  do. `read` and `readv` move the file position by that much alone, and a
+  seq file keeps the rest for the next read; a read at the end gives 0
+  wherever its buffer points.
+
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files and directories (on others, reading gives `ENODATA` and writing `EPERM`),

@@ -4132,14 +4132,27 @@ fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
     }
     total
 }
-/// The bytes for a read into `segments` that copies out in part
-/// ([`copies_in_part`]): as many as can be written, or one when none can,
-/// to learn whether the file has any left (a read at its end is 0, not
-/// `EFAULT`), at most `len`.
-fn partial_read_len(c: &Context<'_>, segments: &[(u64, usize)], len: usize) -> usize {
+/// The bytes for a read of `file` into `segments` that copies out in part
+/// ([`copies_in_part`]), at most `len`: as many as can be written. When
+/// none can, a file whose size bounds `len` has some left (`EFAULT`, with
+/// nothing read); one of size 0 in `/proc` reads one, to learn whether it
+/// has any left, as a read at its end is 0, not `EFAULT`.
+fn partial_read_len(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    len: usize,
+) -> Result<usize, Errno> {
     match writable_part(c, segments).min(len) {
-        0 => len.min(1),
-        room => room,
+        0 if len == 0 => Ok(0),
+        0 if !file.as_any().is_some_and(|file| {
+            crate::seq::is_file(file) || file.is::<crate::proc::GeneratedFile>()
+        }) =>
+        {
+            Err(Errno::EFAULT)
+        }
+        0 => Ok(1),
+        room => Ok(room),
     }
 }
 /// Copies `bytes`, which a read of `file` took, into `segments` up to the
@@ -4616,7 +4629,7 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         None => total,
     };
     let len = if partial {
-        partial_read_len(c, &segments, len)
+        partial_read_len(c, &file, &segments, len)?
     } else {
         len
     };
@@ -4795,7 +4808,7 @@ fn positioned_vector(
             access_permission(c, &file)?;
         }
         let len = if partial {
-            partial_read_len(c, &segments, len)
+            partial_read_len(c, &file, &segments, len)?
         } else {
             len
         };
@@ -6059,7 +6072,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 len
             } else if copies_in_part(&file, &file.stat()?) {
                 crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
-                partial_read_len(c, &[(a[1], len)], len)
+                partial_read_len(c, &file, &[(a[1], len)], len)?
             } else {
                 return Err(Errno::EFAULT);
             };
@@ -6237,7 +6250,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 len
             } else if partial {
                 crate::sockets::access_ok_u64(a[1], requested as u64)?;
-                partial_read_len(c, &[(a[1], len)], len)
+                let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
+                partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
                 return Err(Errno::EFAULT);
             };

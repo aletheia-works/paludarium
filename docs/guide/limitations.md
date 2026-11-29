@@ -421,6 +421,10 @@ verified.
   giving the bytes copied and moving the file position by them alone; a seq
   file keeps the rest for the next read. `/proc`'s `mem` and `pagemap` and
   `/proc/sys`'s files give `EFAULT` before reading and keep their position.
+  When nothing fits, a `/proc` file of size 0 reads one byte to learn
+  whether any is left and then gives it back, so another thread reading the
+  same description at that moment can see its position step back; Linux
+  holds the position (`f_pos_lock`) for the whole read.
   Other kinds of file, and most other calls, write their output whole or
   not at all, so one that faults leaves the part before the fault
   unwritten, where Linux has written it.

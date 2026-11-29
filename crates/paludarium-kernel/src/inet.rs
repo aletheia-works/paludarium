@@ -4724,7 +4724,7 @@ impl InetSocket {
             self.gid.load(Ordering::SeqCst),
         );
         let hash = u32::from_le_bytes(self.random()).max(1);
-        let sent = arrival::Sent::new(
+        let mut sent = arrival::Sent::new(
             peer,
             own,
             options.type_of_service as u8,
@@ -4733,6 +4733,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
+        sent.labelled = self.network.labelled_from(way);
         let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
         let wscale = window.2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
@@ -4794,7 +4795,8 @@ impl InetSocket {
         );
         let way = self.network.way(from.ip(), to, self.now());
         let hash = u32::from_le_bytes(self.random()).max(1);
-        let sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
+        let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
+        sent.labelled = self.network.labelled_from(way);
         let window = arrival::syn_window(rcvbuf, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);

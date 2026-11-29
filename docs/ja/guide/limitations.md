@@ -1092,8 +1092,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
   ソケットは自分のフローラベルを設定できず（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
   `ENOPROTOOPT`）、自動のものを付けるかも選べない（`IPV6_AUTOFLOWLABEL`）ので、
-  `net.ipv6.auto_flowlabels` が 2 のときはどれも付けません。SYN でない TCP の
-  セグメントは、フィルターが見るものでは、送り手の名前空間の設定によらず自動のものを持ちます。まだ自分のポートのない接続は、Linux と同じく乱数の
+  `net.ipv6.auto_flowlabels` が 2 のときはどれも付けません。まだ自分のポートのない接続は、
+  Linux と同じく乱数の
   送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ
   ものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
   `ip_route_newports`）。IPv6 は経路を一度だけ引きます（`tcp_v6_connect`）。

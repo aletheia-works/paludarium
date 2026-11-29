@@ -5229,9 +5229,10 @@ kernel.
     source, the destination and the protocol), each family its own.
     `fib_multipath_use_neigh` takes 0 or 1 so (`proc_dou8vec_minmax`), 0
     in a new namespace, and `auto_flowlabels` 0 to 3, 1 in a new namespace
-    (`IP6_DEFAULT_AUTO_FLOW_LABELS`): an IPv6 UDP datagram and a SYN carry
-    the auto flow label of their hash at 1 and 3, as a socket that has not
-    set `IPV6_AUTOFLOWLABEL` takes it (`ip6_make_flowlabel`), and none at 0
+    (`IP6_DEFAULT_AUTO_FLOW_LABELS`): an IPv6 UDP datagram and a TCP
+    segment, as a filter sees them, carry the auto flow label of their hash
+    where the sender's namespace has 1 or 3, as a socket that has not set
+    `IPV6_AUTOFLOWLABEL` takes it (`ip6_make_flowlabel`), and none at 0
     and 2.
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.

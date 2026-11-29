@@ -4462,9 +4462,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     その外は `EINVAL` です。新しい名前空間では、ファミリーごとにポリシー 0、フィールド 7
     （送り元、宛先、プロトコル）です。`fib_multipath_use_neigh` は同じように 0 か 1 を取り
     （`proc_dou8vec_minmax`）、新しい名前空間では 0 です。`auto_flowlabels` は 0 から 3 を取り、
-    新しい名前空間では 1 です（`IP6_DEFAULT_AUTO_FLOW_LABELS`）。1 と 3 では、
-    `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じく、IPv6 の UDP のデータグラムと SYN が
-    ハッシュから作る自動のフローラベルを持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
+    新しい名前空間では 1 です（`IP6_DEFAULT_AUTO_FLOW_LABELS`）。フィルターが見る
+    IPv6 の UDP のデータグラムと TCP のセグメントは、送り手の名前空間のものが 1 か 3 のときは、
+    `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じくハッシュから作る自動のフローラベルを
+    持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 

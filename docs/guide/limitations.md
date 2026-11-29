@@ -1313,9 +1313,8 @@ verified.
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`), nor whether it takes the auto
   one (`IPV6_AUTOFLOWLABEL`), so at `net.ipv6.auto_flowlabels` 2 none
-  does; a TCP segment but a SYN, as a filter sees it, carries the auto
-  one whatever the sender's namespace has. A connection with no port of
-  its own yet hashes a random source port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
+  does. A connection with no port of its own yet hashes a random source
+  port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
   in each of its lookups, where Linux's IPv4 one draws a new one at each
   (`ip_route_connect`, `ip_route_newports`); IPv6's looks its route up
   once (`tcp_v6_connect`). A UDP

@@ -471,6 +471,7 @@ mod linux {
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
+        copy_out_structs => ("copy-out-structs", "copy-out"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.

@@ -376,9 +376,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
   変えません。何も書けないとき、大きさ 0 の `/proc` のファイルは残りがあるかを知るために 1 バイト
   読んで戻すので、同じオープンファイル記述を同じ瞬間に読むほかのスレッドには位置が戻って見える
-  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。ほかの種類の
-  ファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も書かないので、フォールトすると
-  その前の部分も書かれません。Linux ではそこまでは書かれます。
+  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。`clock_gettime`、
+  `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
+  `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
+  `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
+  構造体も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
+  フィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
+  （`stat`、`statx`、`getrusage`、`wait4`、`uname` など）は、出力を丸ごと書くか何も書かないので、
+  フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
 - **ページフォールトの数**：`ru_minflt` は Linux と同じく、フォールトを起きたときに
   数えます。スレッドの最初のシステムコールより前の、最初のフォールトから数えます。読み込んだプログラムの
   ページをはじめて触れたときに読み込むフォールト（Linux と同じく、読み込みのフォールトでは

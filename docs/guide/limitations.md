@@ -453,9 +453,17 @@ verified.
   `/proc` file of size 0 reads one byte to learn whether any is left and
   then gives it back, so another thread reading the same description at
   that moment can see its position step back; Linux holds the position
-  (`f_pos_lock`) for the whole read. Other kinds of file, and most other
-  calls, write their output whole or not at all, so one that faults leaves
-  the part before the fault unwritten, where Linux has written it.
+  (`f_pos_lock`) for the whole read. The structs of `clock_gettime`,
+  `clock_getres`, `nanosleep`'s remaining time, `getitimer` and
+  `setitimer`, `timer_gettime` and `timer_settime`, `timerfd_gettime` and
+  `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
+  `select` and `recvmmsg` write back, and the host terminal's `TCGETS` and
+  `TIOCGWINSZ` are copied up to that page too, and `gettimeofday`, `time`
+  and `getcpu` write each field whole or not at all, as `put_user` does.
+  Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
+  `wait4`, `uname` and the like), write their output whole or not at all,
+  so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches

@@ -2637,6 +2637,19 @@ fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
     assert_eq!(read(&f, good, length as usize - 5), &version[5..]);
     // At its end a read gives 0, wherever it points.
     assert_eq!(f.ret(0, &[proc, end, 0x100]), 0);
+    // A struct copied with one copy_to_user: the part before the page.
+    f.mem.write(GuestAddr(end - 8), &[0xee; 8]).unwrap();
+    assert_eq!(f.ret(229, &[1, end - 8]), errno(Errno::EFAULT)); // clock_getres
+    assert_eq!(read(&f, end - 8, 8), [0; 8]);
+    // put_user writes each field whole or not at all: gettimeofday's
+    // tv_sec fits, its tv_usec straddles the page and is left.
+    f.mem.write(GuestAddr(end - 12), &[0xee; 12]).unwrap();
+    assert_eq!(f.ret(96, &[end - 12, 0]), errno(Errno::EFAULT));
+    assert_ne!(read(&f, end - 12, 8), [0xee; 8]);
+    assert_eq!(read(&f, end - 4, 4), [0xee; 4]);
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(f.ret(201, &[end - 4]), errno(Errno::EFAULT)); // time
+    assert_eq!(read(&f, end - 4, 4), [0xee; 4]);
 }
 #[test]
 fn dev_reports_its_devices_and_lists_them() {

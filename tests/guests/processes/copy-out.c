@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,13 +12,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SO_PEERPIDFD
@@ -474,6 +478,120 @@ static int case_socketpair(void) {
     return 0;
 }
 
+/* A writable page followed by a read-only one, both filled with 0xaa, and
+ * the read-only one starting with `head`: returns the end of the writable
+ * one. A call that reads its argument there before writing it back faults
+ * only on the write. */
+static char *read_only_edge(const void *head, size_t n) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) exit(80);
+    memset(two, 0xaa, 2 * page);
+    memcpy(two + page, head, n);
+    if (mprotect(two + page, page, PROT_READ)) exit(80);
+    return two + page;
+}
+
+/* Whether the n bytes at p are all 0. */
+static int zeros(const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i]) return 0;
+    return 1;
+}
+
+/* Structs that run into an unmapped page: one copy_to_user writes the
+ * part before it (put_timespec64, put_itimerval, rt_sigaction's,
+ * sigaltstack's, timerfd's, recvmmsg's and select's timeouts), while
+ * put_user writes each field whole or not at all (gettimeofday's timeval,
+ * time, getcpu). */
+static int case_structs(void) {
+    char *end = edge();
+    long monotonic = result(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, end - 8));
+    int seconds = !untouched(end - 8, 8);
+    long resolution = result(syscall(SYS_clock_getres, CLOCK_MONOTONIC, end - 8));
+    printf("clock_gettime part=%ld wrote=%d clock_getres part=%ld zero=%d\n", monotonic,
+           seconds, resolution, zeros(end - 8, 8));
+    memset(end - 16, 0xaa, 16);
+    long get = result(syscall(SYS_getitimer, ITIMER_VIRTUAL, end - 16));
+    int interval = zeros(end - 16, 16);
+    struct itimerval set = {{0, 0}, {100, 0}}, now;
+    memset(end - 16, 0xaa, 16);
+    long swapped = result(syscall(SYS_setitimer, ITIMER_VIRTUAL, &set, end - 16));
+    getitimer(ITIMER_VIRTUAL, &now);
+    printf("getitimer part=%ld interval=%d setitimer part=%ld wrote=%d armed=%d\n", get,
+           interval, swapped, zeros(end - 16, 16), now.it_value.tv_sec > 0);
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_VIRTUAL, &off, NULL);
+    timer_t timer;
+    struct sigevent none = {.sigev_notify = SIGEV_NONE};
+    if (timer_create(CLOCK_MONOTONIC, &none, &timer)) return 110;
+    memset(end - 16, 0xaa, 16);
+    long timer_get = result(syscall(SYS_timer_gettime, timer, end - 16));
+    int timer_interval = zeros(end - 16, 16);
+    struct itimerspec spec = {{0, 0}, {100, 0}}, held;
+    memset(end - 16, 0xaa, 16);
+    long timer_set = result(syscall(SYS_timer_settime, timer, 0, &spec, end - 16));
+    timer_gettime(timer, &held);
+    printf("timer_gettime part=%ld interval=%d timer_settime part=%ld wrote=%d armed=%d\n",
+           timer_get, timer_interval, timer_set, zeros(end - 16, 16), held.it_value.tv_sec > 0);
+    timer_delete(timer);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, 0);
+    if (tfd < 0) return 111;
+    memset(end - 16, 0xaa, 16);
+    long fd_get = result(syscall(SYS_timerfd_gettime, tfd, end - 16));
+    printf("timerfd_gettime part=%ld interval=%d\n", fd_get, zeros(end - 16, 16));
+    close(tfd);
+    /* The old action's handler and flags (SIG_DFL, none), then the fault. */
+    memset(end - 16, 0xaa, 16);
+    long action = result(syscall(SYS_rt_sigaction, SIGUSR1, NULL, end - 16, 8L));
+    memset(end - 8, 0xaa, 8);
+    long stack = result(syscall(SYS_sigaltstack, NULL, end - 8));
+    printf("rt_sigaction part=%ld wrote=%d sigaltstack part=%ld wrote=%d\n", action,
+           zeros(end - 16, 16), stack, zeros(end - 8, 8));
+    /* tv_sec fits, tv_usec does not: only tv_sec is written. */
+    memset(end - 12, 0xaa, 12);
+    long tod = result(syscall(SYS_gettimeofday, end - 12, NULL));
+    int tod_sec = !untouched(end - 12, 8), tod_usec = untouched(end - 4, 4);
+    memset(end - 4, 0xaa, 4);
+    long zone = result(syscall(SYS_gettimeofday, NULL, end - 4));
+    printf("gettimeofday part=%ld sec=%d usec-untouched=%d tz part=%ld wrote=%d\n", tod, tod_sec,
+           tod_usec, zone, zeros(end - 4, 4));
+    memset(end - 4, 0xaa, 4);
+    long seconds_t = result(syscall(SYS_time, end - 4));
+    memset(end - 8, 0xaa, 8);
+    long where = result(syscall(SYS_getcpu, end - 2, end - 8, NULL));
+    printf("time part=%d untouched=%d getcpu part=%ld cpu-untouched=%d node=%d\n",
+           seconds_t == -EFAULT, untouched(end - 4, 4), where, untouched(end - 2, 2),
+           zeros(end - 8, 4));
+    /* Timeouts read in full, written back up to the read-only page. */
+    long usec = 0;
+    char *ro = read_only_edge(&usec, sizeof usec);
+    long one = 1;
+    memcpy(ro - 8, &one, 8);
+    int sv[2];
+    if (pipe(sv) || write(sv[1], "x", 1) != 1) return 112;
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(sv[0], &readable);
+    long ready = result(syscall(SYS_select, sv[0] + 1, &readable, NULL, NULL, ro - 8));
+    long left;
+    memcpy(&left, ro - 8, 8);
+    printf("select ready=%ld sec=%ld\n", ready, left);
+    close(sv[0]);
+    close(sv[1]);
+    memcpy(ro - 8, &one, 8);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) || send(sv[0], "y", 1, 0) != 1) return 113;
+    char data[4];
+    struct iovec iov = {data, sizeof data};
+    struct mmsghdr message = {.msg_hdr = {.msg_iov = &iov, .msg_iovlen = 1}};
+    long got = result(syscall(SYS_recvmmsg, sv[1], &message, 1L, 0L, ro - 8));
+    memcpy(&left, ro - 8, 8);
+    printf("recvmmsg part=%ld sec=%ld\n", got, left);
+    close(sv[0]);
+    close(sv[1]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
@@ -484,5 +602,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-readlink")) return case_readlink();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
+    if (!strcmp(mode, "copy-out-structs")) return case_structs();
     return 99;
 }

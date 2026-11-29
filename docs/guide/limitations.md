@@ -576,8 +576,10 @@ verified.
   from a 32-bit jump, from `!=` or from `BPF_JSET`, nor of registers
   that are copies of those a jump compares; a sign-extending load of a
   value it does not know gives any value; and of a narrower spill it
-  keeps only a known value. It also prunes no states, so a program with
-  many branches may reach the limits sooner. A
+  keeps only a known value. It also prunes no states: a path that
+  reaches a state another was in is not walked again, but its
+  instructions are counted all the same, so a program with many branches
+  may reach the limits sooner. A
   lookup's result may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with
   the immediate 0, or with a value's or a map's pointer it equals, tells,
   or an array's key is one the stack holds

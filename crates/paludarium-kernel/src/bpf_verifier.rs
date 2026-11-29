@@ -40,9 +40,10 @@
 //!   division, say, or a 32-bit jump): so a jump decided here is decided
 //!   by Linux the same way, and one Linux decides may be walked both
 //!   ways here.
-//! - No state is pruned: every path is walked, against the same limit of
+//! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
-//!   pruning only keeps it further from.
+//!   pruning only keeps it further from. A path that reaches a state one
+//!   was in before is counted without being walked again ([`Memo`]).
 //! - A lookup's result is null until the program compares it with 0 in a
 //!   64-bit `BPF_JEQ` or `BPF_JNE` of an immediate, unless it is an
 //!   array's element by a key the stack holds as Linux knows it
@@ -87,6 +88,8 @@ const E2BIG: Errno = Errno(7);
 const COMPLEXITY_LIMIT_INSNS: u32 = 1_000_000;
 /// `BPF_COMPLEXITY_LIMIT_JMP_SEQ`.
 const COMPLEXITY_LIMIT_JMP_SEQ: usize = 8192;
+/// The most states [`Memo`] keeps, with those it is walking from.
+const MEMO_STATES: usize = 1024;
 /// `MAX_BPF_STACK`.
 const MAX_STACK: i64 = 512;
 /// `BPF_MAX_VAR_OFF`.
@@ -460,6 +463,9 @@ fn context_field(off: i64, size: i64, write: bool) -> Option<Field> {
 pub(crate) struct Verified {
     /// `insn_processed`, which fdinfo's `verified_insns` gives.
     pub(crate) processed: u32,
+    /// The instructions walked, as [`Memo`] counts some unwalked.
+    #[cfg(test)]
+    pub(crate) walked: u32,
     /// The stack each function uses (`stack_depth`), in bytes, rounded up
     /// to 8, the main program's first.
     pub(crate) stack_depth: Vec<u32>,
@@ -532,6 +538,8 @@ pub(crate) fn check(
     match result {
         Ok(len) => Ok(Verified {
             processed: walk.processed,
+            #[cfg(test)]
+            walked: walk.walked,
             stack_depth,
             max_stack_depth: walk.max_depth,
             maps: walk.maps.iter().map(|m| m.id).collect(),
@@ -1057,14 +1065,14 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
 /// What a register holds: Linux's `enum bpf_reg_type`, for the types in
 /// range, with a pointer's fixed offset (`reg->off`) and what the verifier
 /// knows of a scalar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Reg {
     NotInit,
     Scalar(Scalar),
     Ptr(Ptr, i32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ptr {
     /// `PTR_TO_CTX`, the `struct __sk_buff` R1 starts with.
     Ctx,
@@ -1123,7 +1131,7 @@ fn reg_name(reg: Reg) -> &'static str {
 /// too. `zeros` has bit `i` set where `slot_type[i]` is `STACK_ZERO`,
 /// which a store of 0 that is no spill makes: byte `i` is the one `i + 1`
 /// below the slot's top.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Bytes(u8),
     Spill(Reg),
@@ -1175,7 +1183,7 @@ type Subreg = [Option<u32>; REGS];
 
 /// A frame below the current one: the caller's registers as the call
 /// left them, its stack, its function and where it goes on.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Caller {
     regs: [Reg; REGS],
     subreg: Subreg,
@@ -1187,7 +1195,7 @@ struct Caller {
 /// A path's state (`bpf_verifier_state`): the current frame's registers,
 /// stack and function, and the frames of its callers, as many as its
 /// number (`curframe`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct State {
     insn: usize,
     regs: [Reg; REGS],
@@ -1293,10 +1301,101 @@ enum Learn {
     NotNull(u8, bool),
 }
 
+/// The paths from states walked before, so that a path that reaches one
+/// again is not walked again: its instructions are counted as if it were,
+/// and it leaves the walk as it did, for what a path does depends on its
+/// state alone. As no instruction is walked twice on a path (there are no
+/// loops), what is walked from a state ends when the branches pending
+/// before it are all that is left. Only where a jump lands, where paths
+/// meet, is a state looked for.
+///
+/// It is the emulator's own: Linux prunes a path whose state an explored
+/// one covers, which changes `insn_processed` (fdinfo's `verified_insns`)
+/// and how soon the limits are reached, by rules it does not document.
+/// Here those stay as they are without pruning: a state is reached again
+/// only where it is the same in every respect, and its paths are counted
+/// whole, past a limit not at all.
+struct Memo {
+    /// Where a jump lands.
+    targets: Vec<bool>,
+    /// From each state walked whole: the instructions processed, and the
+    /// most branches that were pending at once beyond those before it.
+    walked: std::collections::HashMap<State, (u32, usize)>,
+    /// The states being walked from, the latest last: when it began
+    /// (`processed`), the branches pending then, and the most since.
+    open: Vec<(State, u32, usize, usize)>,
+}
+
+impl Memo {
+    fn new(insns: &[Insn]) -> Memo {
+        let mut targets = vec![false; insns.len()];
+        for (i, insn) in insns.iter().enumerate() {
+            if insn.jumps() && !matches!(insn.op(), jmp::CALL | jmp::EXIT) {
+                let to = i as i64 + insn.jump() + 1;
+                if let Some(t) = usize::try_from(to).ok().and_then(|to| targets.get_mut(to)) {
+                    *t = true;
+                }
+            }
+        }
+        Memo {
+            targets,
+            walked: std::collections::HashMap::new(),
+            open: Vec::new(),
+        }
+    }
+
+    /// The instructions the paths from `state` process, if it was walked
+    /// before and they stay within the limits; if not, it begins to be
+    /// walked from, while there is room.
+    fn reached(&mut self, state: &State, processed: u32, pending: usize) -> Option<u32> {
+        if !self.targets[state.insn] {
+            return None;
+        }
+        if let Some(&(count, deepest)) = self.walked.get(state) {
+            if processed + count <= COMPLEXITY_LIMIT_INSNS
+                && pending + deepest <= COMPLEXITY_LIMIT_JMP_SEQ
+            {
+                self.pushed(pending + deepest);
+                return Some(count);
+            }
+            return None;
+        }
+        if self.walked.len() + self.open.len() < MEMO_STATES {
+            self.open.push((state.clone(), processed, pending, pending));
+        }
+        None
+    }
+
+    /// A branch was left for later: `pending` are waiting.
+    fn pushed(&mut self, pending: usize) {
+        if let Some(open) = self.open.last_mut() {
+            open.3 = open.3.max(pending);
+        }
+    }
+
+    /// A path ended with `pending` branches waiting: the states whose
+    /// paths were all walked are kept.
+    fn exit(&mut self, processed: u32, pending: usize) {
+        while let Some((_, _, before, _)) = self.open.last()
+            && *before == pending
+        {
+            let Some((state, began, before, deepest)) = self.open.pop() else {
+                break;
+            };
+            self.pushed(deepest);
+            self.walked
+                .insert(state, (processed - began, deepest - before));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Walk {
     /// `insn_processed`.
     processed: u32,
+    /// The instructions walked, which [`Memo`] keeps below `processed`.
+    #[cfg(test)]
+    walked: u32,
     /// Where each function starts (`subprog_info`), the main program's
     /// first.
     starts: Vec<usize>,
@@ -1390,8 +1489,30 @@ impl Walk {
             callers: Vec::new(),
         };
         let mut pending: Vec<State> = Vec::new();
+        let mut memo = Memo::new(insns);
         loop {
+            // A state walked before from here: its paths are counted, and
+            // left as a path's exit leaves them.
+            let done = match memo.reached(&state, self.processed, pending.len()) {
+                Some(count) => {
+                    self.processed += count;
+                    true
+                }
+                None => false,
+            };
+            if done {
+                memo.exit(self.processed, pending.len());
+                match pending.pop() {
+                    Some(next) => state = next,
+                    None => return Ok(()),
+                }
+                continue;
+            }
             self.processed += 1;
+            #[cfg(test)]
+            {
+                self.walked += 1;
+            }
             if self.processed > COMPLEXITY_LIMIT_INSNS {
                 return refuse(
                     E2BIG,
@@ -1425,6 +1546,7 @@ impl Walk {
                         }
                     }
                     pending.push(other);
+                    memo.pushed(pending.len());
                     if pending.len() > COMPLEXITY_LIMIT_JMP_SEQ {
                         return refuse(
                             E2BIG,
@@ -1433,10 +1555,13 @@ impl Walk {
                     }
                     state.insn = fall;
                 }
-                Step::Exit => match pending.pop() {
-                    Some(next) => state = next,
-                    None => return Ok(()),
-                },
+                Step::Exit => {
+                    memo.exit(self.processed, pending.len());
+                    match pending.pop() {
+                        Some(next) => state = next,
+                        None => return Ok(()),
+                    }
+                }
             }
         }
     }
@@ -3880,8 +4005,8 @@ mod tests {
     ///   `r0 |= 1` after `r0 <<= 1` (R0 is then different on each path,
     ///   so no two meet);
     /// - a call of a function, placed after the main program's `exit`,
-    ///   that forks `inner` times the same way. Its paths meet in either
-    ///   case, as the call clears the caller's R0.
+    ///   that forks `inner` more times the same way (`meet` applies to it
+    ///   too). Each path of the caller walks all of the function's paths.
     fn forks(forks: usize, inner: usize, meet: bool) -> Vec<Insn> {
         let fork = |p: &mut Vec<Insn>, n: usize| {
             for _ in 0..n {
@@ -3943,6 +4068,22 @@ mod tests {
                 "20 2 false: Errno(7) BPF program is too large. Processed 1000001 insn",
             ]
         );
+    }
+
+    /// Paths that meet again in a state walked from before are counted,
+    /// not walked again; those that do not are all walked.
+    #[test]
+    fn a_state_walked_from_before_is_not_walked_again() {
+        let ok = |n, inner, meet| verify(&forks(n, inner, meet), Options::default()).unwrap();
+        let apart = ok(16, 0, false);
+        assert_eq!(apart.processed, 524_288);
+        assert_eq!(apart.walked, apart.processed);
+        let met = ok(17, 0, true);
+        assert_eq!(met.processed, 917_505);
+        assert!(met.walked < 200, "{}", met.walked);
+        let called = ok(12, 3, true);
+        assert_eq!(called.processed, 143_361);
+        assert!(called.walked < 200, "{}", called.walked);
     }
 
     /// `r = map fd`, two instructions.

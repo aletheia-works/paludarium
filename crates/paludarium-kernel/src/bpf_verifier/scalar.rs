@@ -57,7 +57,7 @@ impl Width {
 
 /// Bits known and unknown: a bit set in `unknown` may be either; any other
 /// is the bit of `known`, whose bits in `unknown` are clear.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Bits {
     known: u64,
     unknown: u64,
@@ -160,7 +160,7 @@ impl Bits {
 /// A scalar of some width: its known bits, and intervals unsigned and
 /// signed. The facts of a 64-bit register are a `Scalar` of [`Width::W64`];
 /// those of its low half come from them ([`Scalar::low`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) struct Scalar {
     bits: Bits,
     umin: u64,

@@ -2627,8 +2627,8 @@ kernel.
   machine's root after `(unreachable)`. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. The generated `/proc` and `/dev` are under
-  another root only where a bind mount of them puts them, as no `proc`
-  filesystem is mounted there.
+  another root only where a bind mount of them or a proc file system
+  mounted there puts them.
 
 - `mount` mounts a new tmpfs on a directory of the caller's mount namespace,
   after Linux's checks in Linux's order: the type, the source and the
@@ -2686,6 +2686,22 @@ kernel.
   moves. `MS_RDONLY` makes the new mount and its superblock read-only, and
   the `ro` option the superblock alone, as mountinfo's two `ro` fields show.
   A mount on a shared mount is shared too, in a peer group of its own.
+
+- `mount` of type `proc` makes a new proc file system, as Linux's
+  `fs/proc/root.c` does, after the same checks up to the type: the common
+  `sync`, `dirsync`, `lazytime`, `mand` and `ro` and their opposites and a
+  `source`, any other option `EINVAL` (proc's own `hidepid`, `gid` and
+  `subset` are not supported, `EOPNOTSUPP`); `CAP_SYS_ADMIN` over the user
+  namespace that owns the caller's PID namespace (`EPERM`); in a mount
+  namespace whose owner is not the first user namespace, a proc file system
+  already there whole, whose locked read-only and access-time flags the new
+  one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
+  a directory (`ENOTDIR`) whose mount is in the caller's namespace
+  (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
+  `umount2` takes it away again. Its files are the kernel's own `/proc`'s
+  ([limitations](./limitations)), `statfs` gives `PROC_SUPER_MAGIC`, and
+  mountinfo and mounts list it with its source (`none` without one), its
+  flags and `rw`.
 
 - `mount` with `MS_BIND` makes a bind mount, after the same checks up to
   `CAP_SYS_ADMIN`, as Linux's `do_loopback`: a source (`EINVAL` for none or

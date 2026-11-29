@@ -256,10 +256,9 @@ verified.
   exactly sees two more.
 - **Roots of their own, in part**: `chroot` into the generated `/proc` or
   `/dev` (or a directory in them) gives `EINVAL`, where Linux makes it the
-  root. `mount` mounts no `proc` filesystem and nothing on `/proc` or
-  `/dev`, so the new root's `/proc` or `/dev` shows the generated files
-  only through a bind mount of `/proc` or `/dev` (or a directory in them)
-  made onto it before. In a path that climbs above the root as written,
+  root. The new root's `/proc` or `/dev` shows the generated files only
+  through a proc file system mounted there or a bind mount of `/proc` or
+  `/dev` (or a directory in them) made onto it before. In a path that climbs above the root as written,
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
@@ -1058,12 +1057,20 @@ verified.
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **mount and umount2, in part**: `mount` makes only tmpfs, BPF file
-  systems and bind mounts;
-  any other type is `ENODEV`, as from a kernel without it. Once Linux's
+- **proc file systems, in part**: a proc file system mounted with `mount`
+  shows the kernel's own `/proc`: the first PID namespace's IDs whatever
+  the PID namespace of the process that mounted it, where Linux shows the
+  IDs, the processes and `self` of that namespace, and its files are on
+  `/proc`'s device, where each of Linux's has a device of its own.
+- **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
+  file systems and bind mounts;
+  any other type is `ENODEV`, as from a kernel without it, and so is
+  `fsopen` of `proc`. Once Linux's
   checks before them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a
   remount, a mount on or a move of the generated `/proc` or `/dev` (or a
-  file in them, but for `/dev/shm` and what is below it), and a bind mount of a descriptor's link to a file no path
+  file in them, but for `/dev/shm` and what is below it, and a proc file
+  system on `/proc` itself), a read-only proc file system, one with
+  `nosymfollow`, and proc's own options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
   learns they are not supported, as do `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master) and `MOUNT_ATTR_NOSYMFOLLOW` on

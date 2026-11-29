@@ -1973,6 +1973,36 @@ pub(crate) fn generated_source(
         shallow: false,
     })
 }
+/// The root of a new proc file system (`proc_fill_super`): the files of
+/// the kernel's own `/proc`, with its `stat` and device, mounted with the
+/// flags `flags` ([`paludarium_vfs::mount_flags`]).
+pub(crate) fn proc_root(
+    c: &Context<'_>,
+    flags: u32,
+) -> Result<paludarium_vfs::GeneratedSource, Errno> {
+    let (stat, device, _) = generated_stat(c, b"/proc", true)?.ok_or(Errno::ENOENT)?;
+    Ok(paludarium_vfs::GeneratedSource {
+        kind: "proc",
+        device,
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat,
+        flags,
+        shallow: false,
+    })
+}
+/// Whether the path at `ptr`, its last link followed with `follow`, names
+/// the kernel's own `/proc`, which a proc file system may be mounted on
+/// and unmounted from, unlike the files below it.
+pub(crate) fn names_proc(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
+    let p = lookup_named(c, (-100i32) as u64, path(c, ptr)?, follow)?;
+    let p = match followed(c, &p, follow)? {
+        Some(Followed::Path { path, .. }) => path,
+        Some(Followed::File(d)) => d.path,
+        None => p,
+    };
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| p == b"/proc"))
+}
 /// The mount of the kernel's own that holds the normalized path `p`, as
 /// Linux mounts each: its type, where it is, and its flags
 /// ([`paludarium_vfs::mount_flags`]), `/proc` and `/dev/mqueue` `nosuid`,

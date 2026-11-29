@@ -32729,6 +32729,134 @@ static int overcommit_sysctl_case(void) {
     return 0;
 }
 
+/* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
+   The first one's value differs from machine to machine, so its form
+   shows, and writes of it that change nothing: one out of range (301 to
+   4194304) and the value it has. Someone other than root may not open it
+   to write. A new namespace, of a user namespace of its own whose root is
+   65534 outside, starts at 4194304, its root owns the file, and its
+   numbers wrap at its own pid_max, back to 300, as set_tid is bounded by
+   it. The case runs as root (natively through sudo), as Ubuntu's AppArmor
+   gives a user namespace an unprivileged user makes no capabilities. */
+static long pm_write(const char *text) {
+    int fd = open("/proc/sys/kernel/pid_max", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, text, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(fd);
+    return r;
+}
+static void pm_stat(const char *label) {
+    struct stat st;
+    int r = stat("/proc/sys/kernel/pid_max", &st);
+    printf("%s: stat=%d mode=%o uid=%u gid=%u\n", label, r, (unsigned)(st.st_mode & 07777),
+           (unsigned)st.st_uid, (unsigned)st.st_gid);
+}
+static int pm_map(pid_t pid, const char *name, const char *map) {
+    char file[64];
+    snprintf(file, sizeof file, "/proc/%d/%s", pid, name);
+    int fd = open(file, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, map, strlen(map));
+    close(fd);
+    return r < 0 ? -errno : 0;
+}
+/* In the new namespace's init: its file, then the numbers of children
+   made and reaped one at a time. */
+static int pm_init(void) {
+    if (setresgid(0, 0, 0) || setresuid(0, 0, 0)) return 3;
+    char buf[64];
+    long long value = 0;
+    int formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("nested: formed=%d value=%lld\n", formed, value);
+    pm_stat("nested");
+    printf("nested: low=%ld high=%ld set=%ld\n", pm_write("300"), pm_write("4194305"), pm_write("310\n"));
+    formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("nested: formed=%d value=%lld\n", formed, value);
+    printf("numbers:");
+    for (int i = 0; i < 311; i++) {
+        fflush(stdout);
+        pid_t kid = fork();
+        if (kid == 0) _exit(0);
+        if (kid < 0) {
+            printf(" fork=%d", -errno);
+            break;
+        }
+        waitpid(kid, NULL, 0);
+        if (i >= 306) printf(" %d", kid);
+    }
+    printf("\n");
+    pid_t above[] = {310}, below[] = {305}, init[] = {1};
+    printf("set_tid: above=%ld init=%ld", settid_error(0, SIGCHLD, above, 1), settid_error(0, SIGCHLD, init, 1));
+    long r = settid_clone(0, SIGCHLD, below, 1);
+    if (r == 0) _exit(0);
+    if (r > 0) waitpid(r, NULL, 0);
+    printf(" below=%ld\n", r);
+    fflush(stdout);
+    return 0;
+}
+static int pid_max_case(void) {
+    char buf[64];
+    long long value = -1;
+    int formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("first: formed=%d in-range=%d\n", formed, value >= 301 && value <= 4194304);
+    pm_stat("first");
+    char same[32];
+    snprintf(same, sizeof same, "%lld", value);
+    printf("first: low=%ld high=%ld negative=%ld same=%ld\n", pm_write("300"), pm_write("4194305"),
+           pm_write("-1"), pm_write(same) == (long)strlen(same));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(2);
+        printf("not root: write=%ld\n", pm_write(same));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("not root: child=%d\n", status);
+    fflush(stdout);
+    int made[2], mapped[2];
+    if (pipe(made) || pipe(mapped)) return 1;
+    pid_t outer = fork();
+    if (outer == 0) {
+        char byte = 0;
+        close(made[0]);
+        close(mapped[1]);
+        if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);
+        if (write(made[1], &byte, 1) != 1 || read(mapped[0], &byte, 1) != 1 || byte) _exit(91);
+        fflush(stdout);
+        pid_t init = fork();
+        if (init == 0) _exit(pm_init());
+        int status = 0;
+        waitpid(init, &status, 0);
+        fflush(stdout);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 99);
+    }
+    char byte = 0;
+    close(made[1]);
+    close(mapped[0]);
+    if (read(made[0], &byte, 1) == 1) {
+        int r = pm_map(outer, "uid_map", "0 65534 1");
+        if (!r) r = pm_map(outer, "setgroups", "deny");
+        if (!r) r = pm_map(outer, "gid_map", "0 65534 1");
+        if (r) printf("map=%d\n", r);
+        byte = r != 0;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    if (write(mapped[1], &byte, 1) != 1) printf("release=%d\n", -errno);
+    signal(SIGPIPE, SIG_DFL);
+    close(made[0]);
+    close(mapped[1]);
+    waitpid(outer, &status, 0);
+    printf("outer=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    long long after = -1;
+    sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &after);
+    printf("first: unchanged=%d\n", after == value);
+    return 0;
+}
+
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
     char path[96];
@@ -46707,6 +46835,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
+    if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
     if (!strcmp(mode, "uts-sysctl-poll")) return uts_sysctl_poll_case();

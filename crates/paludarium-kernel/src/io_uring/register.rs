@@ -84,9 +84,9 @@ impl Ring {
         self.disabled.load(Ordering::SeqCst)
     }
 
-    /// Whether `tid` is not the ring's only submitter (`ctx->submitter_task`).
-    pub(super) fn others(&self, tid: u32) -> bool {
-        self.submitter.get().is_some_and(|only| *only != tid)
+    /// Whether `task` is not the ring's only submitter (`ctx->submitter_task`).
+    pub(super) fn others(&self, task: crate::processes::TaskRef) -> bool {
+        self.submitter.get().is_some_and(|only| *only != task)
     }
 
     /// Whether the ring's restrictions allow a registration
@@ -148,7 +148,7 @@ pub(super) fn enable_rings(c: &Context<'_>, ring: &Ring) -> Result<u64, Errno> {
         return Err(EBADFD);
     }
     if ring.flags & SETUP_SINGLE_ISSUER != 0 {
-        let _ = ring.submitter.set(c.tid);
+        let _ = ring.submitter.set(c.processes.task_ref(c.tid));
     }
     ring.disabled.store(false, Ordering::SeqCst);
     Ok(0)

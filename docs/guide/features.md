@@ -3071,12 +3071,29 @@ kernel.
   it down to its own (0 for a group or session outside one). `clone3`'s
   `set_tid` gives the numbers a child takes, one for each namespace from
   its own out, as Linux's `alloc_pid` checks them: `EINVAL` for more numbers
-  than namespaces, for one below 1 or from 4194304 (Linux's highest
-  `pid_max`) on, and for one other than 1 in a namespace with no init yet;
+  than namespaces, for one below 1 or from that namespace's `pid_max` on,
+  and for one other than 1 in a namespace with no init yet;
   `EPERM` without `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user
   namespace that owns the namespace; and `EEXIST` for a number that is
   taken. The first namespace's numbers are the IDs paludarium knows tasks
-  by, so there `set_tid` takes an ID no task has had yet.
+  by, so there `set_tid` takes an ID no task, group or session has.
+  `/proc/sys/kernel/pid_max` is the reader's PID namespace's, as Linux 6.14
+  and later have it: 4194304 at first in each (`PID_MAX_LIMIT`; the first
+  one's as on a 64-bit Linux that systemd starts), of mode 0644, owned by
+  the root of the user namespace that owns the namespace, who, and whoever
+  has `CAP_SYS_ADMIN` over it, may open it to write
+  (`pid_table_root_permissions`, `EACCES`); a write takes an `int` from 301
+  to 4194304 (`EINVAL`). A namespace hands out its numbers in turn below
+  it, after the last it handed out in turn, and from the end goes back to 1,
+  or to 300 (`RESERVED_PIDS`) once its numbering has passed that, taking
+  again those freed, as `alloc_pid`'s `idr_alloc_cyclic`; `fork` and
+  `clone` fail with `EAGAIN` when none is free. A number is freed once no
+  task has it as its own, its group's or its session's (`free_pid`), and a
+  thread's that has exited once its tracer has waited for it. What keeps a
+  task (a pidfd, a file owner, a `/proc` directory or a working directory in
+  one, a message queue's notification, a terminal's session and foreground
+  group, an io_uring's only submitter) names nothing once its number is
+  freed, even when it is handed out again.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Orphans of the namespace come
@@ -5271,8 +5288,9 @@ kernel.
 
 - `/proc/loadavg`, `/proc/meminfo` and `/proc/uptime` agree with `sysinfo`,
   in Linux's formats: load averages of 0 with the running tasks (the threads
-  `/proc/stat`'s `procs_running` counts), the live tasks and the last ID
-  handed out; 4 GiB of total, free and available memory and
+  `/proc/stat`'s `procs_running` counts), the live tasks and the last
+  number the reader's PID namespace handed out in turn; 4 GiB of total,
+  free and available memory and
   nothing else used, no swap and no huge pages; and the monotonic clock's
   uptime with no idle time.
 
@@ -5302,7 +5320,8 @@ kernel.
     `/proc/uptime` counts no idle time.
   - `intr 0`; `ctxt`, the times threads went to sleep; `btime`, the
     real-time clock less the monotonic one in seconds, so `ps` finds the boot
-    time; `processes`, the IDs handed out; `procs_running`, the threads
+    time; `processes`, the IDs handed out in turn, the first process's
+    included; `procs_running`, the threads
     running as `/proc/<pid>/stat` shows them (`R`), the reader included;
     `procs_blocked 0`; and a `softirq` line of zeros.
 
@@ -7372,8 +7391,8 @@ kernel.
   does not join the parent's children's, and with `SIGCHLD` ignored no
   `SIGCHLD` is queued, even while blocked. A zombie from before stays for a
   wait. A pidfd from `pidfd_open` has pidfs's mode 0700 in `fstat`, with
-  no file type, and an inode of its process's own (the process's ID, as IDs
-  are never handed out twice here), as pidfs numbers each process once;
+  no file type, and an inode of its process's own, one for each handing out
+  of the process's ID, as pidfs numbers each `struct pid` once;
   `fstatfs` gives pidfs (`PID_FS_MAGIC`). It becomes readable when its process exits (and hung up
   once it is reaped; an automatically reaped child shows both at once), so
   `epoll` can wait for it; `waitid(P_PIDFD)` on a nonblocking one gives

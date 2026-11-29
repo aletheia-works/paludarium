@@ -1538,12 +1538,12 @@ verified.
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
   cgroup namespace it is in, and there is no
   `/proc/<pid>/timens_offsets` for a time namespace, whose clocks are the
-  first one's. A PID namespace hands out its numbers once each, where
-  Linux's wrap at `pid_max` and are used again; for the same reason
-  `clone3`'s `set_tid` cannot take an ID of the first namespace that a task
-  had before, even once it is freed (`EEXIST`), where Linux takes it again,
-  and its numbers are below 4194304, Linux's highest `pid_max`, whatever the
-  host's is; and a queued signal (`rt_sigqueueinfo`) from
+  first one's. The first PID namespace's `pid_max` starts at 4194304,
+  Linux's highest, whatever the host's is; a task's number that a socket's
+  credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
+  reads 0 in a nested namespace once the task is gone, or that of a task
+  that has its ID since, where Linux still shows the number it had; and a
+  queued signal (`rt_sigqueueinfo`) from
   outside the receiver's namespace has its `si_pid` cleared whatever its
   `si_code`. A namespace file has none of the `NS_GET_*` `ioctl` requests,
   and the numbers of new namespaces are not Linux's, which reuses freed

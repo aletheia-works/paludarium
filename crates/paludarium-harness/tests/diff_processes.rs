@@ -923,6 +923,9 @@ mod linux {
         processes_personality_layout => ("personality-layout", "process", root),
         processes_pgid => ("pgid", "process"),
         processes_pgid_exec => ("pgid-exec", "process"),
+        // Makes a user namespace whose root has capabilities, and writes the
+        // first namespace's value back as root.
+        processes_pid_max => ("pid-max", "process", root),
         // Makes PID namespaces.
         processes_pid_namespace => ("pid-namespace", "process", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.

@@ -3516,8 +3516,9 @@ fn give_context(c: &Context<'_>) {
 /// (`EFAULT`) with no reserved field (`EINVAL`): the ring of descriptor
 /// `data` (`EBADF`, or `EOPNOTSUPP` for another file) goes in the slot
 /// `offset` names, or the first free one for `u32::MAX` (`EINVAL` past the
-/// table, `EBUSY` for none free), and the slot is written back to `offset`
-/// (`EFAULT`, which lets go of it). It gives how many it registered, or the
+/// table, `EBUSY` for none free), and the update is written back with the
+/// slot as its `offset` (`EFAULT` after what fits, which lets go of the
+/// slot). It gives how many it registered, or the
 /// first one's error.
 fn register_ring_fds(c: &Context<'_>, arg: u64, count: u32) -> Result<u64, Errno> {
     if count == 0 || count > RINGFD_REG_MAX {
@@ -3551,7 +3552,10 @@ fn register_ring_fds(c: &Context<'_>, arg: u64, count: u32) -> Result<u64, Errno
                 task.rings[slot as usize] = Some(d.file);
                 slot
             };
-            if c.mem.write(at, &slot.to_le_bytes()).is_err() {
+            // The whole update goes back with the slot as its offset, by
+            // `copy_to_user`: what fits before a fault is written.
+            update[..4].copy_from_slice(&slot.to_le_bytes());
+            if c.copy_out(at.0, &update) < update.len() {
                 c.inbox.task_work().rings[slot as usize] = None;
                 return Err(Errno::EFAULT);
             }
@@ -3782,9 +3786,10 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     }
     put(&mut p, 108, 0);
     p[112..120].fill(0);
-    c.mem
-        .write(GuestAddr(params), &p)
-        .map_err(|_| Errno::EFAULT)?;
+    // `copy_to_user`: what fits before a fault is written.
+    if c.copy_out(params, &p) < p.len() {
+        return Err(Errno::EFAULT);
+    }
     let file: Arc<dyn FileHandle> = Arc::new(ring);
     c.processes
         .io_uring
@@ -4838,9 +4843,10 @@ fn pbuf_status(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno>
         }
     };
     status[4..8].copy_from_slice(&u32::from(head).to_le_bytes());
-    c.mem
-        .write(GuestAddr(arg), &status)
-        .map_err(|_| Errno::EFAULT)?;
+    // `copy_to_user`: what fits before a fault is written.
+    if c.copy_out(arg, &status) < status.len() {
+        return Err(Errno::EFAULT);
+    }
     Ok(0)
 }
 
@@ -4978,9 +4984,10 @@ fn probe(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             probe[16 + 8 * op + 2..16 + 8 * op + 4].copy_from_slice(&OP_SUPPORTED.to_le_bytes());
         }
     }
-    c.mem
-        .write(GuestAddr(a[2]), &probe)
-        .map_err(|_| Errno::EFAULT)?;
+    // `copy_to_user`: what fits before a fault is written.
+    if c.copy_out(a[2], &probe) < probe.len() {
+        return Err(Errno::EFAULT);
+    }
     Ok(0)
 }
 

@@ -445,7 +445,14 @@ verified.
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, and the addresses
   and control messages of `recvmsg` and `recvfrom` write the part before
-  the page that faults, as Linux's `copy_to_user` does. So do `read`,
+  the page that faults, as Linux's `copy_to_user` does. So do the
+  messages of `msgrcv` and `mq_timedreceive`, the structures of `msgctl`,
+  `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`, aio's
+  events, and io_uring's setup parameters, probe, buffer ring status and
+  registered ring descriptors. The values Linux stores in one go
+  (`put_user`), such as `msgrcv`'s type, `mq_timedreceive`'s priority and
+  `io_setup`'s context, are written whole or not at all there and here
+  alike. So do `read`,
   `readv`, `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included, giving the bytes copied and
   moving the file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give

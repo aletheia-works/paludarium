@@ -584,12 +584,12 @@ fn msgrcv(
     c.mem
         .write_u64(GuestAddr(at), message.kind as u64)
         .map_err(|_| Errno::EFAULT)?;
-    c.mem
-        .write(
-            GuestAddr(at.wrapping_add(8)),
-            &message.text[..length as usize],
-        )
-        .map_err(|_| Errno::EFAULT)?;
+    // `store_msg`'s `copy_to_user`: the text up to a fault. The type
+    // above is `put_user`, all of it or none.
+    let text = &message.text[..length as usize];
+    if c.copy_out(at.wrapping_add(8), text) < text.len() {
+        return Err(Errno::EFAULT);
+    }
     Ok(length)
 }
 
@@ -649,10 +649,12 @@ fn msgctl(c: &Context<'_>, id: i32, cmd: i32, buf: u64) -> Result<u64, Errno> {
     if id < 0 || cmd < 0 {
         return Err(Errno::EINVAL);
     }
+    // `copy_to_user`: what fits before a fault is written.
     let write = |bytes: &[u8]| {
-        c.mem
-            .write(GuestAddr(buf), bytes)
-            .map_err(|_| Errno::EFAULT)
+        if c.copy_out(buf, bytes) < bytes.len() {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
     };
     match cmd {
         // `msgctl_info`: `struct msginfo`, with what is in use for

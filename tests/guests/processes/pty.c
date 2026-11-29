@@ -217,6 +217,20 @@ static int case_open(void) {
     fstat(m, &master);
     say("master %d %d %d", S_ISCHR(master.st_mode), major(master.st_rdev) == 5,
         minor(master.st_rdev) == 2);
+    /* /dev/tty and /dev/ptmx, and the master opened through it, are root's
+       and the tty group's (5) as udev leaves them; devpts's own ptmx is
+       root's. */
+    const char *nodes[] = {"/dev/tty", "/dev/ptmx", "/dev/pts/ptmx"};
+    for (size_t i = 0; i < sizeof nodes / sizeof *nodes; i++) {
+        struct stat node;
+        if (stat(nodes[i], &node))
+            say("owner %s errno %d", nodes[i], errno);
+        else
+            say("owner %s %u %u %o", nodes[i], (unsigned)node.st_uid, (unsigned)node.st_gid,
+                (unsigned)(node.st_mode & 07777));
+    }
+    say("master owner %u %u %o", (unsigned)master.st_uid, (unsigned)master.st_gid,
+        (unsigned)(master.st_mode & 07777));
     unsigned device = 0;
     TRY("TIOCGDEV", ioctl(m, TIOCGDEV, &device));
     say("device %d", device == ((136u << 8) | number));

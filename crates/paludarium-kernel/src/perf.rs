@@ -852,6 +852,8 @@ impl Event {
     fn set_paused(&self, paused: bool) {
         let was = std::mem::replace(&mut self.settle().paused, paused);
         if was && !paused {
+            // Its group taken in again, `event_sched_in` unthrottles it.
+            lock(&self.sampler).scheduled_in();
             self.look_at_all();
         }
     }
@@ -2192,7 +2194,7 @@ mod tests {
             state.enabled = true;
             state.count = 1_000_000;
         }
-        throttled.stop_group(600_000);
+        throttled.stop_group(600_000, 0);
         let counts = [&leader, &sampling, &faults, &throttled, &disabled, &alone]
             .map(|event| event.values().0);
         // The clock that throttled left the time out itself; the faults

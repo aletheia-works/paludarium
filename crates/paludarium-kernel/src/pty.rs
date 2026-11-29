@@ -56,7 +56,7 @@ const FLIP: usize = 640 * 1024;
 const OUTPUT_LIMIT: usize = BUFFER + FLIP;
 /// The devpts group a slave belongs to and its mode, as distributions mount
 /// devpts (`gid=5,mode=620`).
-const TTY_GROUP: u32 = 5;
+pub(crate) const TTY_GROUP: u32 = 5;
 const SLAVE_MODE: u32 = 0o620;
 /// The majors of the pseudo-terminal slaves and of `/dev/tty`, `/dev/ptmx`.
 const SLAVE_MAJOR: u64 = 136;
@@ -1423,11 +1423,14 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 /// `/dev/ptmx`'s `stat`, or with `devpts` that of `/dev/pts/ptmx`, whose
-/// mode is devpts's default `ptmxmode` of 0.
+/// mode is devpts's default `ptmxmode` of 0. `/dev/ptmx` is root's and the
+/// `tty` group's, as udev leaves it on the hosts Linux runs on; devpts's own
+/// is root's alone.
 pub(crate) fn ptmx_stat(devpts: bool) -> FileStat {
     FileStat {
         inode: 2,
         mode: if devpts { 0o020_000 } else { 0o020_666 },
+        gid: if devpts { 0 } else { TTY_GROUP },
         links: 1,
         rdev: encode_device(TTYAUX_MAJOR, 2),
         ..FileStat::default()

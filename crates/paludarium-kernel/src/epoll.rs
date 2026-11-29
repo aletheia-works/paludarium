@@ -220,13 +220,22 @@ impl EpollInstance {
             0,
         )
     }
+    #[cfg(test)]
     pub fn collect(&self, max: usize) -> Vec<(u32, u64)> {
+        self.collect_within(max, max).0
+    }
+    /// The ready events, at most `max`, with room to copy only `room` of
+    /// them: a further one that is ready stays so, untaken, as one that
+    /// `ep_send_events` cannot copy goes back on the ready list, and its
+    /// mask comes back with the events (`epoll_put_uevent` writes it
+    /// before the data).
+    pub(crate) fn collect_within(&self, max: usize, room: usize) -> (Vec<(u32, u64)>, Option<u32>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.interests.retain(|_, i| i.file.strong_count() != 0);
         let keys: Vec<_> = state.interests.keys().copied().collect();
         let mut out = Vec::new();
         if keys.is_empty() {
-            return out;
+            return (out, None);
         }
         let start = state.cursor % keys.len();
         for offset in 0..keys.len() {
@@ -264,6 +273,11 @@ impl EpollInstance {
                 continue;
             }
             if let Some((mask, input, output)) = polled.and_then(|ready| i.reported(ready)) {
+                if out.len() == room {
+                    i.listed = true;
+                    state.cursor = index;
+                    return (out, Some(mask));
+                }
                 // A level-triggered report goes back on the list.
                 i.listed = i.events & (ET | ONESHOT) == 0;
                 out.push((mask, i.data));
@@ -279,7 +293,7 @@ impl EpollInstance {
                 }
             }
         }
-        out
+        (out, None)
     }
 }
 impl FileHandle for EpollInstance {
@@ -359,18 +373,29 @@ pub(crate) fn control(
 }
 
 /// The events of `epoll` that are ready, at most `max`, written to `at` as
-/// `epoll_wait` writes them: the buffer is checked (`EFAULT`) before any is
-/// taken, so that none is lost; `None` when none is ready.
+/// `epoll_wait` writes them (`ep_send_events`): each is taken only if
+/// there is mapped room to copy it, so that one that cannot be copied stays
+/// ready, with its mask written if those bytes are mapped. That gives
+/// `EFAULT` when it is the first, and otherwise the ones before it; `None`
+/// when none is ready.
 fn write_events(
     c: &Context<'_>,
     epoll: &EpollInstance,
     at: u64,
     max: usize,
 ) -> Result<Option<u64>, Errno> {
-    c.mem
-        .check_write(GuestAddr(at), max * 12)
-        .map_err(|_| Errno::EFAULT)?;
-    let events = epoll.collect(max);
+    let (events, faulted) = epoll.collect_within(max, writable_slots(c, at, max));
+    if let Some(mask) = faulted {
+        let slot = GuestAddr(at.wrapping_add(events.len() as u64 * 12));
+        if c.mem.check_write(slot, 4).is_ok() {
+            c.mem
+                .write(slot, &mask.to_le_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        if events.is_empty() {
+            return Err(Errno::EFAULT);
+        }
+    }
     if events.is_empty() {
         return Ok(None);
     }
@@ -383,6 +408,26 @@ fn write_events(
         .write(GuestAddr(at), &bytes)
         .map_err(|_| Errno::EFAULT)?;
     Ok(Some(events.len() as u64))
+}
+
+/// How many of `max` events from `at` have all 12 bytes mapped writable,
+/// looked at a page at a time past the first fault.
+fn writable_slots(c: &Context<'_>, at: u64, max: usize) -> usize {
+    const PAGE: u64 = 4096;
+    let len = max * 12;
+    if c.mem.check_write(GuestAddr(at), len).is_ok() {
+        return max;
+    }
+    let mut good = 0;
+    while good < len {
+        let here = at.wrapping_add(good as u64);
+        let step = ((PAGE - here % PAGE) as usize).min(len - good);
+        if c.mem.check_write(GuestAddr(here), step).is_err() {
+            break;
+        }
+        good += step;
+    }
+    good / 12
 }
 
 /// `epoll_sendevents`, for io_uring's `IORING_OP_EPOLL_WAIT`: `max` from 1
@@ -441,8 +486,9 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // reads and checks its timeout, the signal mask is set, then the
         // descriptor (EBADF, `CLASS(fd, f)`) and maxevents are checked, and
         // last that it is an epoll (`do_epoll_pwait`, `do_epoll_wait`,
-        // `ep_check_params`). 6.12 itself checked maxevents before the
-        // descriptor. The deadline is taken at entry.
+        // `ep_check_params`, which checks the events lie in user space
+        // between). 6.12 itself checked maxevents before the descriptor.
+        // The deadline is taken at entry.
         let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
         let deadline = if number == 441 {
             if a[3] == 0 {
@@ -482,6 +528,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             if max <= 0 || max > i32::MAX / 12 {
                 return Err(Errno::EINVAL);
             }
+            crate::sockets::access_ok(a[1], max as usize * 12)?;
             let epoll = d
                 .file
                 .as_any()

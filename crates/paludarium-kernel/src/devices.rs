@@ -164,11 +164,12 @@ pub(crate) fn stat(entry: Entry) -> FileStat {
             rdev: MISC_MAJOR << 8 | USERFAULTFD_MINOR,
             ..FileStat::default()
         },
-        // 0666 and root's, as devtmpfs makes it (`tty_devnode`), with
-        // `/dev/tty`'s number.
+        // 0666 as devtmpfs makes it (`tty_devnode`), root's and the `tty`
+        // group's as udev leaves it, with `/dev/tty`'s number.
         Entry::Tty => FileStat {
             inode: inode(entry),
             mode: 0o020_666,
+            gid: crate::pty::TTY_GROUP,
             links: 1,
             rdev: crate::pty::TTYAUX_MAJOR << 8,
             ..FileStat::default()
@@ -397,5 +398,21 @@ mod device_tests {
             let path = [&b"/dev/"[..], &e.name].concat();
             assert_eq!(stat(entry(&path).unwrap()).inode, e.inode);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_nodes_belong_to_root_and_the_tty_group() {
+        for path in [&b"/dev/tty"[..], b"/dev/ptmx"] {
+            let node = stat(entry(path).unwrap());
+            assert_eq!((node.uid, node.gid, node.mode & 0o7777), (0, 5, 0o666));
+        }
+        let devpts = stat(entry(b"/dev/pts/ptmx").unwrap());
+        assert_eq!((devpts.uid, devpts.gid, devpts.mode & 0o7777), (0, 0, 0));
+        assert_eq!(stat(entry(b"/dev/null").unwrap()).gid, 0);
     }
 }

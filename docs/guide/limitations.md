@@ -565,10 +565,19 @@ verified.
   frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
   before the walk as master does ("recursive call from %s() to %s()",
   `EINVAL`): the differential tests compare the line with that kernel,
-  and master's check comes here once it has it. A scalar is a value the
-  verifier knows or nothing at all, where Linux keeps its bounds, so it
-  walks both ways of a jump Linux knows goes one way, and it prunes no
-  states, so a program with many branches may reach the limits sooner. A
+  and master's check comes here once it has it. What the verifier
+  knows of a scalar is never more than Linux knows, and is less in
+  places, so it may walk both ways of a jump Linux knows goes one way:
+  it does not follow a division, a remainder, a byte swap, a
+  sign-extending move or `BPF_NEG` of a value it does not know, nor a
+  shift by a register; it keeps a product's bounds only for factors of
+  32 bits (16 in a 32-bit product); it keeps no bounds of the low 32
+  bits of its own (it derives them from the 64-bit ones), learns nothing
+  from a 32-bit jump, from `!=` or from `BPF_JSET`, nor of registers
+  that are copies of those a jump compares; a sign-extending load of a
+  value it does not know gives any value; and of a narrower spill it
+  keeps only a known value. It also prunes no states, so a program with
+  many branches may reach the limits sooner. A
   lookup's result may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with
   the immediate 0, or with a value's or a map's pointer it equals, tells,
   or an array's key is one the stack holds
@@ -1209,9 +1218,12 @@ verified.
   no thread to look, they send none.
 - **A POSIX timer's signal, in part**: a timer on a clock of real time
   sends to the process's leader first, where Linux's `posixtimer_get_target`
-  sends to a thread of the process that its interrupt finds running. One
-  whose signal is ignored is dropped as it is taken, where Linux keeps it
-  aside until it is no longer ignored.
+  sends to a thread of the process that its interrupt finds running. A
+  thread-directed timer signal that another thread has already taken into its
+  own state is dropped when `sigaction` makes it ignored, where Linux keeps a
+  periodic timer's aside. A signal still pending when `timer_settime` sets its
+  timer again is delivered, where Linux drops it at delivery
+  (`it_signal_seq`).
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

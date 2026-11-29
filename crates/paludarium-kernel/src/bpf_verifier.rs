@@ -35,11 +35,11 @@
 //!
 //! What the verifier here does not do is a gap of the safe direction: it
 //! rejects programs Linux accepts, and never the other way round.
-//! - A scalar register is a value the verifier knows or none at all,
-//!   where Linux keeps bounds and a tnum: so a value Linux knows, from a
-//!   division or a comparison, say, is not known here, and both sides of
-//!   a conditional jump are walked unless both operands are known. A
-//!   value known here is known to Linux too, with the same value.
+//! - What is known of a scalar ([`scalar`]: its known bits and its
+//!   bounds) is never more than Linux knows, and less in places (a
+//!   division, say, or a 32-bit jump): so a jump decided here is decided
+//!   by Linux the same way, and one Linux decides may be walked both
+//!   ways here.
 //! - No state is pruned: every path is walked, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from.
@@ -73,6 +73,9 @@ use paludarium_types::Errno;
 #[cfg(test)]
 mod pins;
 mod rewrite;
+mod scalar;
+
+use scalar::{Cond, Op, Outcome, Scalar, Width};
 
 const EACCES: Errno = Errno(13);
 const EPROTO: Errno = Errno(71);
@@ -1052,12 +1055,12 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
 }
 
 /// What a register holds: Linux's `enum bpf_reg_type`, for the types in
-/// range, with a pointer's fixed offset (`reg->off`) and a scalar's value
-/// when the verifier knows it.
+/// range, with a pointer's fixed offset (`reg->off`) and what the verifier
+/// knows of a scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reg {
     NotInit,
-    Scalar(Option<u64>),
+    Scalar(Scalar),
     Ptr(Ptr, i32),
 }
 
@@ -1088,6 +1091,19 @@ impl Ptr {
             Ptr::MaybeNull(..) => "map_value_or_null",
         }
     }
+}
+
+/// A scalar the verifier knows nothing of.
+const UNKNOWN: Reg = Reg::Scalar(Scalar::ANY);
+
+/// The scalar `v`.
+fn value(v: u64) -> Reg {
+    Reg::Scalar(Scalar::exact(v))
+}
+
+/// A scalar known to be 0.
+fn is_zero(reg: Reg) -> bool {
+    matches!(reg, Reg::Scalar(v) if v.known() == Some(0))
 }
 
 /// `reg_type_str` of a register.
@@ -1202,7 +1218,7 @@ impl State {
                 && i == id
             {
                 *reg = if null {
-                    Reg::Scalar(Some(0))
+                    value(0)
                 } else {
                     Reg::Ptr(Ptr::Value(map), 0)
                 };
@@ -1261,10 +1277,13 @@ enum Step {
     Exit,
 }
 
-/// What a conditional jump tells of a lookup's result.
+/// What a conditional jump tells of a lookup's result or of scalars.
 #[derive(Clone, Copy)]
 enum Learn {
     Nothing,
+    /// The jump's comparison of scalars holds on the target's side, and
+    /// not on the other ([`refine`]).
+    Compare(Insn),
     /// The result of this ID is 0 on the target's side (`true`) or the
     /// other, and a value on the other side (`mark_ptr_or_null_regs`).
     Null(u32, bool),
@@ -1389,6 +1408,10 @@ impl Walk {
                     other.insn = target;
                     match learn {
                         Learn::Nothing => {}
+                        Learn::Compare(insn) => {
+                            refine(&mut other, insn, true);
+                            refine(&mut state, insn, false);
+                        }
                         Learn::Null(id, on_target) => {
                             other.null_check(id, on_target);
                             state.null_check(id, !on_target);
@@ -1475,7 +1498,7 @@ impl Walk {
                 let low = u64::from(insn.imm as u32);
                 let high = u64::from(insns[i + 1].imm as u32);
                 s.regs[usize::from(insn.dst)] = match self.loads.get(&i) {
-                    None => Reg::Scalar(Some(high << 32 | low)),
+                    None => value(high << 32 | low),
                     Some(&(map, None)) => Reg::Ptr(Ptr::Map(map), 0),
                     Some(&(map, Some(off))) => Reg::Ptr(Ptr::Value(map), off as i32),
                 };
@@ -1589,7 +1612,7 @@ impl Walk {
         }
         if let Some(r) = old {
             write_ok(r)?;
-            s.regs[usize::from(r)] = Reg::Scalar(None);
+            s.regs[usize::from(r)] = UNKNOWN;
         }
         let value = self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
         if let Some(r) = old {
@@ -1679,7 +1702,7 @@ impl Walk {
                     ),
                     Some(Field::Socket) => gap("the context's socket pointers"),
                     Some(Field::Scalar) if value.is_some() => Ok(Reg::NotInit),
-                    Some(Field::Scalar) => Ok(Reg::Scalar(None)),
+                    Some(Field::Scalar) => Ok(UNKNOWN),
                 }
             }
             Reg::Ptr(Ptr::Map(_), _) => gap("the fields of struct bpf_map"),
@@ -1704,11 +1727,11 @@ impl Walk {
                 }
                 let write = value.is_some();
                 self.value_access(ptr, map, total, bytes, write)?;
-                Ok(Reg::Scalar(None))
+                Ok(UNKNOWN)
             }
-            Reg::Scalar(known) => {
+            Reg::Scalar(scalar) => {
                 if options.strict_alignment && bytes > 1 {
-                    match known {
+                    match scalar.known() {
                         Some(v) if v.wrapping_add(off as i64 as u64) % bytes as u64 == 0 => {}
                         Some(v) => {
                             return refuse(
@@ -1720,10 +1743,11 @@ impl Walk {
                             );
                         }
                         None => {
+                            let (known, unknown) = scalar.bits();
                             return refuse(
                                 EACCES,
                                 format!(
-                                    "misaligned access off (0x0; 0xffffffffffffffff)+0+{off} size {bytes}"
+                                    "misaligned access off ({known:#x}; {unknown:#x})+0+{off} size {bytes}"
                                 ),
                             );
                         }
@@ -1812,15 +1836,15 @@ impl Walk {
             }
             func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
                 self.load_bytes(s, id == func::SKB_LOAD_BYTES_RELATIVE)?;
-                Reg::Scalar(None)
+                UNKNOWN
             }
             func::GET_SOCKET_COOKIE | func::GET_SOCKET_UID => {
                 ctx_arg(s, 1, false)?;
-                Reg::Scalar(None)
+                UNKNOWN
             }
             func::GET_NETNS_COOKIE => {
                 ctx_arg(s, 1, true)?;
-                Reg::Scalar(None)
+                UNKNOWN
             }
             func::KTIME_GET_NS
             | func::GET_PRANDOM_U32
@@ -1830,7 +1854,7 @@ impl Walk {
             | func::GET_NUMA_NODE_ID
             | func::KTIME_GET_BOOT_NS
             | func::KTIME_GET_COARSE_NS
-            | func::KTIME_GET_TAI_NS => Reg::Scalar(None),
+            | func::KTIME_GET_TAI_NS => UNKNOWN,
             // libbpf and bpftool take a helper as there unless the log
             // says "unknown func" (or Linux's other words for one a type
             // cannot use), so the line starts with Linux's for an unknown
@@ -1914,7 +1938,7 @@ impl Walk {
             self.ids += 1;
             Reg::Ptr(Ptr::MaybeNull(map, self.ids), 0)
         } else {
-            Reg::Scalar(None)
+            UNKNOWN
         })
     }
 
@@ -1933,8 +1957,10 @@ impl Walk {
         // check_reg_type and check_mem_size_reg of the size.
         read_ok(s, 4)?;
         let len = match s.regs[4] {
-            Reg::Scalar(Some(len)) => len,
-            Reg::Scalar(None) => return gap("helper sizes the verifier does not know"),
+            Reg::Scalar(len) => match len.known() {
+                Some(len) => len,
+                None => return gap("helper sizes the verifier does not know"),
+            },
             reg => {
                 return refuse(EACCES, format!("R4 type={} expected=scalar", reg_name(reg)));
             }
@@ -2266,9 +2292,9 @@ fn ctx_offset(r: u8, off: i32) -> Checked<()> {
 fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
     read_ok(s, r)?;
     match s.regs[usize::from(r)] {
-        Reg::Scalar(Some(0)) if nullable => Ok(()),
+        reg if nullable && is_zero(reg) => Ok(()),
         // Linux may know it is 0.
-        Reg::Scalar(None) if nullable => gap("helper arguments the verifier does not know are 0"),
+        Reg::Scalar(_) if nullable => gap("helper arguments the verifier does not know are 0"),
         Reg::Ptr(Ptr::Ctx, off) => ctx_offset(r, off),
         reg => refuse(EACCES, format!("R{r} type={} expected=ctx", reg_name(reg))),
     }
@@ -2309,7 +2335,7 @@ fn ld_abs(s: &mut State, insn: Insn) -> Checked<()> {
     // check_ptr_off_reg.
     ctx_offset(CTX, off)?;
     s.regs[1..=5].fill(Reg::NotInit);
-    s.regs[0] = Reg::Scalar(None);
+    s.regs[0] = UNKNOWN;
     Ok(())
 }
 
@@ -2341,13 +2367,13 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
     let old = stack[slot];
     // The bytes of a narrower spill: the rest keep STACK_ZERO
     // (mark_stack_slot_misc), and a spill's become STACK_MISC.
-    let spill = |value: Option<u64>| {
+    let spill = |value: Scalar| {
         if bytes == 8 {
             Slot::Spill(Reg::Scalar(value))
         } else {
             let size = bytes as u8;
             Slot::Narrow {
-                value,
+                value: value.known(),
                 size,
                 zeros: old.zeros() & !spill_bytes(size),
             }
@@ -2365,13 +2391,14 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
         }
         Store::Reg(reg @ Reg::Ptr(..)) => Slot::Spill(reg),
         Store::Reg(Reg::Scalar(value)) if aligned => spill(value),
-        Store::Imm(imm) if aligned => spill(Some(i64::from(imm) as u64)),
+        Store::Imm(imm) if aligned => spill(Scalar::exact(i64::from(imm) as u64)),
         _ => {
             // A spill is scrubbed whole (scrub_spilled_slot: its STACK_ZERO
             // bytes too), then the bytes stored are marked.
             let kept = if old.spilled() != 0 { 0 } else { old.zeros() };
             let marked = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
-            let zero = matches!(value, Store::Reg(Reg::Scalar(Some(0))) | Store::Imm(0));
+            let zero =
+                matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
             Slot::Bytes(if zero { kept | marked } else { kept & !marked })
         }
     };
@@ -2396,7 +2423,8 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
         return Some(0);
     }
     let value = match slot {
-        Slot::Spill(Reg::Scalar(value)) | Slot::Narrow { value, .. } => value,
+        Slot::Spill(Reg::Scalar(value)) => value.known(),
+        Slot::Narrow { value, .. } => value,
         _ => return None,
     };
     if run(slot.spilled()) as u32 != size {
@@ -2416,8 +2444,8 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
 fn stack_read(stack: &Stack, at: i64, bytes: i64) -> Checked<Reg> {
     let slot = stack[((-at - 1) / 8) as usize];
     let read = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
-    let known = |known: bool| Ok(Reg::Scalar(known.then_some(0)));
-    let value = match slot {
+    let known = |known: bool| Ok(if known { value(0) } else { UNKNOWN });
+    let held = match slot {
         Slot::Bytes(zeros) => return known(zeros & read == read),
         Slot::Spill(reg @ Reg::Ptr(..)) => {
             if bytes != 8 {
@@ -2426,36 +2454,39 @@ fn stack_read(stack: &Stack, at: i64, bytes: i64) -> Checked<Reg> {
             return Ok(reg);
         }
         Slot::Spill(reg) if bytes == 8 => return Ok(reg),
-        Slot::Spill(Reg::Scalar(value)) | Slot::Narrow { value, .. } => value,
-        Slot::Spill(Reg::NotInit) => None,
+        Slot::Spill(Reg::Scalar(scalar)) => scalar,
+        Slot::Narrow { value, .. } => value.map_or(Scalar::ANY, Scalar::exact),
+        Slot::Spill(Reg::NotInit) => Scalar::ANY,
     };
     let spilled = slot.spilled();
     if bytes <= i64::from(spilled.count_ones()) && at % 8 == 0 {
-        return Ok(Reg::Scalar(value));
+        return Ok(Reg::Scalar(held));
     }
-    known(slot.zeros() & read == read || (value == Some(0) && spilled & read == read))
+    known(slot.zeros() & read == read || (held.known() == Some(0) && spilled & read == read))
 }
 
 /// `coerce_reg_to_size` and `coerce_reg_to_size_sx` of a load of
-/// `width`: a known value is zero-extended, or sign-extended for
-/// `BPF_MEMSX`.
+/// `width`: the value's low bytes, zero-extended, or for `BPF_MEMSX`
+/// sign-extended, which only a known value stays known through here.
 fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
-    let bits = match width {
-        size::B => 8,
-        size::H => 16,
-        size::W => 32,
-        _ => 64,
+    let bytes = match width {
+        size::B => 1,
+        size::H => 2,
+        size::W => 4,
+        _ => return reg,
     };
-    match reg {
-        Reg::Scalar(Some(v)) if bits < 64 => {
-            let shift = 64 - bits;
-            Reg::Scalar(Some(if signed {
-                ((v << shift) as i64 >> shift) as u64
-            } else {
-                v << shift >> shift
-            }))
+    let Reg::Scalar(v) = reg else {
+        return reg;
+    };
+    if !signed {
+        return Reg::Scalar(v.truncated(bytes));
+    }
+    match v.known() {
+        Some(v) => {
+            let shift = 64 - 8 * bytes;
+            value(((v << shift) as i64 >> shift) as u64)
         }
-        reg => reg,
+        None => UNKNOWN,
     }
 }
 
@@ -2470,23 +2501,21 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
             match s.regs[dst] {
                 Reg::Scalar(v) => {
                     write_ok(insn.dst)?;
-                    s.regs[dst] = Reg::Scalar(if op == alu::NEG {
-                        v.map(|v| {
-                            if wide {
-                                v.wrapping_neg()
-                            } else {
-                                u64::from((v as u32).wrapping_neg())
-                            }
-                        })
-                    } else {
-                        None
+                    // Only a known value is followed through either.
+                    let negated = v.known().filter(|_| op == alu::NEG).map(|v| {
+                        if wide {
+                            v.wrapping_neg()
+                        } else {
+                            u64::from((v as u32).wrapping_neg())
+                        }
                     });
+                    s.regs[dst] = negated.map_or(UNKNOWN, value);
                 }
                 _ => {
                     // A pointer becomes an unknown scalar, or the frame
                     // pointer refuses the write.
                     write_ok(insn.dst)?;
-                    s.regs[dst] = Reg::Scalar(None);
+                    s.regs[dst] = UNKNOWN;
                 }
             }
             Ok(())
@@ -2502,20 +2531,20 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                 read_ok(s, insn.src)?;
             }
             write_ok(insn.dst)?;
-            let value = if insn.x() {
+            let moved = if insn.x() {
                 let src = s.regs[usize::from(insn.src)];
                 match (wide, insn.off, src) {
                     (true, 0, src) => src,
-                    (false, 0, Reg::Scalar(v)) => Reg::Scalar(v.map(|v| u64::from(v as u32))),
+                    (false, 0, Reg::Scalar(v)) => Reg::Scalar(Scalar::zero_extended(v.low())),
                     // A sign extension, or a pointer's low half.
-                    _ => Reg::Scalar(None),
+                    _ => UNKNOWN,
                 }
             } else if wide {
-                Reg::Scalar(Some(i64::from(insn.imm) as u64))
+                value(i64::from(insn.imm) as u64)
             } else {
-                Reg::Scalar(Some(u64::from(insn.imm as u32)))
+                value(u64::from(insn.imm as u32))
             };
-            s.regs[dst] = value;
+            s.regs[dst] = moved;
             Ok(())
         }
         _ => {
@@ -2537,12 +2566,12 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
             let src = if insn.x() {
                 s.regs[usize::from(insn.src)]
             } else {
-                Reg::Scalar(Some(i64::from(insn.imm) as u64))
+                value(i64::from(insn.imm) as u64)
             };
             s.regs[dst] = match (d, src) {
                 (Reg::Ptr(..), Reg::Ptr(..)) => {
                     if op == alu::SUB {
-                        Reg::Scalar(None)
+                        UNKNOWN
                     } else {
                         return refuse(
                             EACCES,
@@ -2550,10 +2579,10 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                         );
                     }
                 }
-                (Reg::Scalar(v), Reg::Ptr(p, off)) => pointer_math(insn, p, off, v, true)?,
-                (Reg::Ptr(p, off), Reg::Scalar(v)) => pointer_math(insn, p, off, v, false)?,
-                (Reg::Scalar(a), Reg::Scalar(b)) => Reg::Scalar(scalar_math(insn, a, b)),
-                _ => Reg::Scalar(None),
+                (Reg::Scalar(v), Reg::Ptr(p, off)) => pointer_math(insn, p, off, v.known(), true)?,
+                (Reg::Ptr(p, off), Reg::Scalar(v)) => pointer_math(insn, p, off, v.known(), false)?,
+                (Reg::Scalar(a), Reg::Scalar(b)) => scalar_math(insn, a, b),
+                _ => UNKNOWN,
             };
             Ok(())
         }
@@ -2574,7 +2603,7 @@ fn pointer_math(
     let dst = insn.dst;
     if insn.class() != class::ALU64 {
         if op == alu::SUB {
-            return Ok(Reg::Scalar(None));
+            return Ok(UNKNOWN);
         }
         return refuse(
             EACCES,
@@ -2664,10 +2693,37 @@ fn pointer_math(
     Ok(Reg::Ptr(ptr, off as i32))
 }
 
-/// The value of an operation of two scalars, where Linux's tnum gives it
-/// exactly; any other is unknown here.
-fn scalar_math(insn: Insn, a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    let (a, b) = (a?, b?);
+/// An operation of two scalars: of two known values, the value, where
+/// Linux's known bits give it exactly; of others, what [`Scalar::binary`]
+/// follows of it, and an unknown value for the rest.
+fn scalar_math(insn: Insn, a: Scalar, b: Scalar) -> Reg {
+    if let (Some(a), Some(b)) = (a.known(), b.known()) {
+        return constant_math(insn, a, b).map_or(UNKNOWN, value);
+    }
+    let w = if insn.class() == class::ALU64 {
+        Width::W64
+    } else {
+        Width::W32
+    };
+    let op = match insn.op() {
+        alu::ADD => Op::Add,
+        alu::SUB => Op::Sub,
+        alu::MUL => Op::Mul,
+        alu::AND => Op::And,
+        alu::OR => Op::Or,
+        alu::XOR => Op::Xor,
+        alu::LSH => Op::Lsh,
+        alu::RSH => Op::Rsh,
+        alu::ARSH => Op::Arsh,
+        // A division and a remainder, signed or not.
+        _ => return UNKNOWN,
+    };
+    Scalar::binary(op, w, a, b).map_or(UNKNOWN, Reg::Scalar)
+}
+
+/// The value of an operation of two known values, where Linux's tnum
+/// gives it exactly; any other is unknown here.
+fn constant_math(insn: Insn, a: u64, b: u64) -> Option<u64> {
     let wide = insn.class() == class::ALU64;
     let bits = if wide { 64 } else { 32 };
     let op = insn.op();
@@ -2725,25 +2781,34 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                 read_ok(s, insn.src)?;
                 s.regs[usize::from(insn.src)]
             } else {
-                Reg::Scalar(Some(i64::from(insn.imm) as u64))
+                value(i64::from(insn.imm) as u64)
             };
             let target = (i as i64 + i64::from(insn.off) + 1) as usize;
             let a = s.regs[usize::from(insn.dst)];
             match (a, b) {
-                (Reg::Scalar(Some(a)), Reg::Scalar(Some(b))) => {
-                    if taken(op, a, b, insn.class() == class::JMP32) {
-                        Ok(Step::Next(target))
+                // is_branch_taken of two scalars, from what is known of
+                // them; else both ways, each knowing what the jump tells.
+                (Reg::Scalar(x), Reg::Scalar(y)) => {
+                    let w = if insn.class() == class::JMP32 {
+                        Width::W32
                     } else {
-                        Ok(Step::Next(i + 1))
-                    }
+                        Width::W64
+                    };
+                    Ok(match Scalar::compare(cond(op), w, x, y) {
+                        Outcome::Always => Step::Next(target),
+                        Outcome::Never => Step::Next(i + 1),
+                        Outcome::Either => Step::Branch(i + 1, target, Learn::Compare(insn)),
+                    })
                 }
                 // is_branch_taken: a pointer that cannot be null
                 // (reg_not_null, of a value's or a map's here) is not 0.
                 // Master predicts no 32-bit comparison of one
                 // (e51179a4e098), as its low half may be 0.
-                (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), Reg::Scalar(Some(0)))
-                | (Reg::Scalar(Some(0)), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
-                    if insn.class() == class::JMP && matches!(op, jmp::JEQ | jmp::JNE) =>
+                (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), zero @ Reg::Scalar(_))
+                | (zero @ Reg::Scalar(_), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
+                    if is_zero(zero)
+                        && insn.class() == class::JMP
+                        && matches!(op, jmp::JEQ | jmp::JNE) =>
                 {
                     Ok(Step::Next(if op == jmp::JNE { target } else { i + 1 }))
                 }
@@ -2878,30 +2943,51 @@ fn func_exit(s: &mut State) -> Checked<Step> {
     Ok(Step::Next(caller.ret))
 }
 
-/// `is_branch_taken` of two known values.
-fn taken(op: u8, a: u64, b: u64, narrow: bool) -> bool {
-    let (a, b) = if narrow {
-        (u64::from(a as u32), u64::from(b as u32))
-    } else {
-        (a, b)
-    };
-    let (sa, sb) = if narrow {
-        (i64::from(a as u32 as i32), i64::from(b as u32 as i32))
-    } else {
-        (a as i64, b as i64)
-    };
+/// The condition of a conditional jump's operation.
+fn cond(op: u8) -> Cond {
     match op {
-        jmp::JEQ => a == b,
-        jmp::JNE => a != b,
-        jmp::JSET => a & b != 0,
-        jmp::JGT => a > b,
-        jmp::JGE => a >= b,
-        jmp::JLT => a < b,
-        jmp::JLE => a <= b,
-        jmp::JSGT => sa > sb,
-        jmp::JSGE => sa >= sb,
-        jmp::JSLT => sa < sb,
-        _ => sa <= sb,
+        jmp::JEQ => Cond::Eq,
+        jmp::JNE => Cond::Ne,
+        jmp::JSET => Cond::Set,
+        jmp::JGT => Cond::Gt,
+        jmp::JGE => Cond::Ge,
+        jmp::JLT => Cond::Lt,
+        jmp::JLE => Cond::Le,
+        jmp::JSGT => Cond::Sgt,
+        jmp::JSGE => Cond::Sge,
+        jmp::JSLT => Cond::Slt,
+        _ => Cond::Sle,
+    }
+}
+
+/// `regs_refine_cond_op` of a 64-bit comparison of scalars, on the side
+/// where it `holds` or the other: what it tells of each register. Nothing
+/// is learnt of a register compared with itself, nor from a 32-bit jump.
+fn refine(s: &mut State, insn: Insn, holds: bool) {
+    if insn.class() != class::JMP || (insn.x() && insn.src == insn.dst) {
+        return;
+    }
+    let c = if holds {
+        cond(insn.op())
+    } else {
+        cond(insn.op()).negated()
+    };
+    let (dst, src) = (usize::from(insn.dst), usize::from(insn.src));
+    let Reg::Scalar(a) = s.regs[dst] else {
+        return;
+    };
+    let b = if insn.x() {
+        let Reg::Scalar(b) = s.regs[src] else {
+            return;
+        };
+        b
+    } else {
+        Scalar::exact(i64::from(insn.imm) as u64)
+    };
+    let (a, b) = Scalar::holds(c, a, b);
+    s.regs[dst] = Reg::Scalar(a);
+    if insn.x() {
+        s.regs[src] = Reg::Scalar(b);
     }
 }
 
@@ -3035,6 +3121,370 @@ mod tests {
         }
         // Of 451,584 instructions, made before the checks were written anew.
         assert_eq!((digest, refusals), (0x2dae_bfa7_7895_d275, 383_417));
+    }
+
+    /// The programs of bpf-prog-ranges: in the first 24, what is known of
+    /// R2 decides the jump that skips, or falls short of, the read through
+    /// it; in the others, neither kernel knows enough, so the read is
+    /// reached.
+    #[test]
+    fn the_bounds_decide_jumps_as_bpf_prog_ranges_has_them() {
+        let programs: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "32-bit load below 2^32",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte load at most 255",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0xb5, 2, 0, 1, 255),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte load not above 255",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x25, 2, 0, 1, 255),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte load signed above -1",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x65, 2, 0, 1, -1),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "and of 7",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x57, 2, 0, 0, 7),
+                    i(0x25, 2, 0, 1, 7),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "right shift by 60",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x77, 2, 0, 0, 60),
+                    i(0xa5, 2, 0, 1, 16),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "arithmetic right shift by 56",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0xc7, 2, 0, 0, 56),
+                    i(0xc5, 2, 0, 1, 128),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "or of 1",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x47, 2, 0, 0, 1),
+                    i(0x45, 2, 0, 1, 1),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "left shift by 1",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x67, 2, 0, 0, 1),
+                    i(0x45, 2, 0, 1, 1),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "left shift of a byte",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x67, 2, 0, 0, 4),
+                    i(0xb5, 2, 0, 1, 4080),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte plus 10",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x07, 2, 0, 0, 10),
+                    i(0xb5, 2, 0, 1, 265),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte plus 10 at least 10",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x07, 2, 0, 0, 10),
+                    i(0x35, 2, 0, 1, 10),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte less a byte",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    ldx(0x10, 3, 10, -16),
+                    i(0x1f, 2, 3, 0, 0),
+                    i(0xc5, 2, 0, 1, 256),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "byte times byte",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    mov_reg(3, 2),
+                    i(0x2f, 2, 3, 0, 0),
+                    i(0xb5, 2, 0, 1, 65025),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit add",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x04, 2, 0, 0, 1),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit move",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0xbc, 2, 2, 0, 0),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit jump on an and",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x57, 2, 0, 0, 255),
+                    i(0xb6, 2, 0, 1, 255),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "copy",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    mov_reg(4, 2),
+                    mov_reg(2, 4),
+                    i(0xb5, 2, 0, 1, 255),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "spill and fill",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    stx_dw(10, 2, -16),
+                    ldx(0x18, 2, 10, -16),
+                    i(0xb5, 2, 0, 1, 255),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "after a comparison",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x25, 2, 0, 3, 10),
+                    i(0x25, 2, 0, 1, 20),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "after a signed comparison",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x65, 2, 0, 4, 10),
+                    i(0xc5, 2, 0, 3, -10),
+                    i(0x65, 2, 0, 1, 10),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "after an equality",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x55, 2, 0, 2, 5),
+                    i(0x15, 2, 0, 1, 5),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "after a comparison of registers",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x57, 2, 0, 0, 7),
+                    ldx(0x00, 3, 1, 0),
+                    i(0x2d, 3, 2, 3, 0),
+                    i(0x25, 3, 0, 1, 7),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the other side of a comparison",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0xa5, 2, 0, 2, 100),
+                    i(0x35, 2, 0, 1, 100),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit load compared",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    i(0x25, 2, 0, 1, 100),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "64-bit add that may wrap",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x07, 2, 0, 0, 1),
+                    i(0x25, 2, 0, 1, 0),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "and of an unknown",
+                vec![
+                    mov(0, 0),
+                    ldx(0x00, 2, 1, 8),
+                    ldx(0x00, 3, 1, 0),
+                    i(0x5f, 2, 3, 0, 0),
+                    i(0xb5, 2, 0, 1, 7),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "left shift past the top",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x67, 2, 0, 0, 60),
+                    i(0xb5, 2, 0, 1, 255),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit jump on a 64-bit bound",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x67, 2, 0, 0, 28),
+                    i(0xb6, 2, 0, 1, 0x7fffffff),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "not equal tells nothing",
+                vec![
+                    mov(0, 0),
+                    ldx(0x10, 2, 10, -8),
+                    i(0x15, 2, 0, 2, 5),
+                    i(0x55, 2, 0, 1, 5),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                ],
+            ),
+        ];
+        for (n, (name, program)) in programs.iter().enumerate() {
+            let got = verify(program, Options::default());
+            if n < 24 {
+                assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+            } else {
+                let r = got.expect_err(name);
+                assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+            }
+        }
     }
 
     #[test]

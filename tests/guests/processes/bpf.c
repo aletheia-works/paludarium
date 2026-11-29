@@ -2072,11 +2072,13 @@ static void log_edge(const char *name, uint32_t level, uint32_t size, int n) {
 }
 
 static int case_copy_out(void) {
-    log_edge("rotating-full", 1, 64, 20);
-    log_edge("rotating-room", 1, 4096, 20);
-    log_edge("fixed-full", 1 | 8, 64, 20);
-    log_edge("fixed-room", 1 | 8, 4096, 20);
-    log_edge("level-2", 2, 4096, 40);
+    /* Level 2, as at level 1 Linux writes the walk's trace first and
+       takes it back once the program is taken, and the emulator has no
+       trace (limitations.md). */
+    log_edge("rotating-full", 2, 64, 20);
+    log_edge("rotating-room", 2, 4096, 20);
+    log_edge("fixed-full", 2 | 8, 64, 20);
+    log_edge("fixed-room", 2 | 8, 4096, 20);
     log_edge("gone", 1, 64, 0);
     /* The log fits before the page but its NUL does not. */
     struct prog_attr p = prog();

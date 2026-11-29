@@ -71,6 +71,7 @@ fn start<'a>(argv: &'a [Vec<u8>], envp: &'a [Vec<u8>]) -> StartInfo<'a> {
         ids: [1, 2, 3, 4],
         secure: true,
         program: None,
+        map_low: false,
     }
 }
 
@@ -605,11 +606,23 @@ fn rejects_interpreter_and_bad_segments() {
         load_bytes(&bad_size, &s, &mut mem),
         Err(LoadError::Malformed(_))
     ));
+    // A segment below mmap_min_addr is not mapped and the image fails, as
+    // past exec's point of no return; with CAP_SYS_RAWIO, or a lower
+    // mmap_min_addr, it is mapped.
     let low = build_elf(elf::ET_EXEC, 0, &[load_seg(elf::PF_R, 0x1000, &[0; 8], 8)]);
-    assert!(matches!(
-        load_bytes(&low, &s, &mut AddressSpace::new()),
-        Err(LoadError::Malformed(_))
-    ));
+    let mut refused = AddressSpace::new();
+    assert!(load_bytes(&low, &s, &mut refused).unwrap().fails);
+    assert!(refused.vma_at(GuestAddr(0x1000)).is_none());
+    let rawio = StartInfo {
+        map_low: true,
+        ..start(&[], &[])
+    };
+    let mut mapped = AddressSpace::new();
+    assert!(!load_bytes(&low, &rawio, &mut mapped).unwrap().fails);
+    assert!(mapped.vma_at(GuestAddr(0x1000)).is_some());
+    let mut lowered = AddressSpace::new()
+        .with_min_addr(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(4096)));
+    assert!(!load_bytes(&low, &s, &mut lowered).unwrap().fails);
     let overlapping = build_elf(
         elf::ET_EXEC,
         0,

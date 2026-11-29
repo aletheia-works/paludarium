@@ -842,6 +842,8 @@ mod linux {
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),
         processes_lock_state => ("lock-state", "process"),
+        // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
+        processes_low_segment => ("low-segment", "process", root),
         processes_madvise_advice => ("madvise-advice", "process"),
         processes_madvise_collapse => ("madvise-collapse", "process"),
         processes_madvise_collapse_shmem => ("madvise-collapse-shmem", "process"),

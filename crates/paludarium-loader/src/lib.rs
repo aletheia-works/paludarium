@@ -27,9 +27,6 @@ pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
 /// Size of the initial stack mapping: 8 MiB.
 pub const STACK_SIZE: u64 = 8 << 20;
 
-/// Lowest address a segment may occupy (Linux `mmap_min_addr`).
-pub const MIN_SEGMENT_ADDR: u64 = 0x10000;
-
 /// Space reserved for argument and environment strings: a quarter of the
 /// stack, as Linux does.
 pub const MAX_ARG_BYTES: u64 = STACK_SIZE / 4;
@@ -168,6 +165,10 @@ pub struct StartInfo<'a> {
     /// What the program's segments keep while they last, a [`Named`] to
     /// name them as they are asked.
     pub program: Option<&'a Keep>,
+    /// Whether the new credentials may map below the address space's
+    /// `mmap_min_addr` (`CAP_SYS_RAWIO`), as a segment below it then is
+    /// ([`AddressSpace::min_addr`]).
+    pub map_low: bool,
 }
 
 fn prot_of(flags: u32) -> Prot {
@@ -267,16 +268,19 @@ fn padzero_faults(h: &ProgramHeader, start: u64, size: u64) -> bool {
 /// `MADV_DONTNEED` reads them again, also a read-only one that `mprotect`
 /// made writable and that was written, at its offset in the file `name`.
 /// A segment's data past the end of a file cut short is not there: its
-/// pages wholly past the end raise SIGBUS. Returns the load base, the end
-/// of the highest segment, and whether a segment's `padzero` faults
-/// ([`LoadedImage::fails`]).
+/// pages wholly past the end raise SIGBUS. A segment whose first page is
+/// below the address space's `mmap_min_addr`, unless `map_low`, is not
+/// mapped, and the image fails, as Linux's `elf_map` gets `EPERM` from
+/// `cap_mmap_addr` past exec's point of no return. Returns the load base,
+/// the end of the highest segment, and whether a segment's `padzero` faults
+/// or it was not mapped ([`LoadedImage::fails`]).
 fn map_segments(
     bytes: &[u8],
     name: Option<&[u8]>,
     identity: (u64, u64),
     info: &ElfInfo,
     mem: &mut AddressSpace,
-    dynamic_base: u64,
+    (dynamic_base, map_low): (u64, bool),
     keep: Option<&Keep>,
 ) -> Result<(u64, u64, bool), LoadError> {
     let base = if info.kind == elf::ET_DYN {
@@ -296,10 +300,14 @@ fn map_segments(
         let end = start
             .checked_add(h.memsz)
             .ok_or(LoadError::Malformed("segment address overflow"))?;
-        if start < MIN_SEGMENT_ADDR || end > USER_ADDRESS_LIMIT {
+        if end > USER_ADDRESS_LIMIT {
             return Err(LoadError::Malformed("segment outside the address space"));
         }
         let page_start = GuestAddr(start).page_align_down();
+        if !map_low && page_start.0 < mem.min_addr() {
+            fails = true;
+            continue;
+        }
         let page_end = GuestAddr(end)
             .page_align_up()
             .ok_or(LoadError::Malformed("segment address overflow"))?;
@@ -710,8 +718,15 @@ fn load_image(
         })
     };
     let own = name.map_or((0, 0), identity);
-    let (base, highest, mut fails) =
-        map_segments(bytes, name, own, &info, mem, STATIC_PIE_BASE, start.program)?;
+    let (base, highest, mut fails) = map_segments(
+        bytes,
+        name,
+        own,
+        &info,
+        mem,
+        (STATIC_PIE_BASE, start.map_low),
+        start.program,
+    )?;
     let initial_break = GuestAddr(highest)
         .page_align_up()
         .ok_or(LoadError::Malformed("segment address overflow"))?;
@@ -734,7 +749,7 @@ fn load_image(
             identity(&path),
             &parsed,
             mem,
-            wanted,
+            (wanted, start.map_low),
             keep.as_ref(),
         )?;
         entry_point = GuestAddr(at.wrapping_add(parsed.entry));

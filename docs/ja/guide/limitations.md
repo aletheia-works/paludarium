@@ -170,9 +170,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `core` はどちらでもないので、root としてダンプできるプロセスはコアを書きません。
   `vm/mmap_min_addr` は書いた値そのままです。セキュリティーモジュールの下限
   （`CONFIG_LSM_MMAP_MIN_ADDR`）付きでビルドした Linux は、その下限より下にマッピングを
-  置きません。64 KiB より下にセグメントがある ELF のプログラムは、`vm/mmap_min_addr` が
-  何であっても `execve` で断ります（`ENOEXEC`）。Linux は、値か `CAP_SYS_RAWIO` が許せば
-  マップします。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
+  置きません。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
   だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
   `CommitLimit`。ここにはない `vm.overcommit_ratio` と `vm.overcommit_kbytes` が決める）を
   超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と

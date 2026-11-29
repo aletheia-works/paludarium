@@ -4394,7 +4394,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ファイルです。`unsigned long` を受け取り（`proc_doulongvec_minmax`、`-` は `EINVAL`）、
   `mmap_min_addr_handler` と同じく、`CAP_SYS_RAWIO` のない書き手は書けません（何より先に
   `EPERM`。空の書き込みも同じです）。マシンのアドレス空間はすべて、すぐにこれに従います。
-  ヒント、配置、`mremap`、スタックの伸び、`userfaultfd` の範囲、`MMAP_PAGE_ZERO` です。`max_map_count` は
+  ヒント、配置、`mremap`、スタックの伸び、`userfaultfd` の範囲、`MMAP_PAGE_ZERO` で、`execve` も
+  従います。プログラムかインタープリターのセグメントの最初のページがこれより下にあると、
+  新しい資格情報に `CAP_SYS_RAWIO` がなければマップせず、exec の引き返せない点の後なので、
+  Linux の `elf_map` が `EPERM` を受けるのと同じく、プロセスは `SIGSEGV` で終わります。`max_map_count` は
   マシンの 65530（`DEFAULT_MAX_MAP_COUNT`）で、root のモード 0444 のファイルです。ここでは
   プロセスのマッピングをこれで縛らないので、誰も書くために開けません（`EACCES`）。
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。

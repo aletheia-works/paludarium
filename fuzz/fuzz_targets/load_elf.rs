@@ -38,6 +38,7 @@ fuzz_target!(|data: &[u8]| {
         ids: [0; 4],
         secure: false,
         program: None,
+        map_low: false,
     };
     let mut mem = AddressSpace::new();
     if load_bytes(&file, &start, &mut mem).is_ok() {

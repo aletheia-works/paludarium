@@ -444,6 +444,8 @@ impl Session {
             ids: [0; 4],
             secure: false,
             program: Some(&program),
+            // As root, it has CAP_SYS_RAWIO.
+            map_low: true,
         };
         let mut mem = match self.config.limits.memory {
             Some(max) => AddressSpace::new().with_memory_meter(Arc::new(MemoryMeter::new(max))),

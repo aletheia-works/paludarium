@@ -5153,7 +5153,11 @@ kernel.
   `CAP_SYS_RAWIO` may not write (`EPERM`, before anything else, also for an
   empty write), as `mmap_min_addr_handler` asks. Every address space of the
   machine keeps to it at once: hints, placements, `mremap`, stack growth,
-  `userfaultfd` ranges and `MMAP_PAGE_ZERO`. `max_map_count` is the
+  `userfaultfd` ranges and `MMAP_PAGE_ZERO`, and so does `execve`: a
+  program or interpreter segment whose first page is below it, unless the
+  new credentials have `CAP_SYS_RAWIO`, is not mapped, and as that comes
+  past exec's point of no return the process ends with `SIGSEGV`, as
+  Linux's `elf_map` gets `EPERM`. `max_map_count` is the
   machine's 65530 (`DEFAULT_MAX_MAP_COUNT`), root's, of mode 0444, which no
   one opens to write (`EACCES`), as nothing here bounds a process's
   mappings by it. `overcommit_memory` is the machine's, 0 at first, root's

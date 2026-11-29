@@ -199,10 +199,8 @@ verified.
   `kernel.core_pattern` here, and its `core` is never one, so a process left
   dumpable as root writes no core. `vm/mmap_min_addr` is wholly what was
   written, where a Linux built with a security module's floor
-  (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor. An
-  ELF program whose segment lies below 64 KiB is refused at `execve`
-  (`ENOEXEC`) whatever `vm/mmap_min_addr` is, where Linux maps it when the
-  value or `CAP_SYS_RAWIO` lets it. `vm/overcommit_memory` is kept and read
+  (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
+  `vm/overcommit_memory` is kept and read
   back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
   at 2 a mapping or growth past the commit limit (`CommitLimit` in
   `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`,

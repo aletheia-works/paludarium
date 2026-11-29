@@ -8007,7 +8007,13 @@ one only with an `--allow-net`.
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose
   ID it names), signal-driven I/O and `ITIMER_REAL`, the thread that made the
-  child for `SIGCHLD`, and the one that runs for the timers on CPU time. A
+  child for `SIGCHLD`, and the one that runs for the timers on CPU time: the
+  one whose run used the time up, as Linux's tick runs on it, and for a
+  timer on a thread's CPU clock that thread. A POSIX timer on a clock of real
+  time sends to the thread that is running as it expires, or else to the
+  leader (`posixtimer_get_target`), and a periodic timer's signal kept aside
+  while it was ignored goes to the thread whose `sigaction` no longer
+  ignores it. A
   thread wants a signal it does not block, unless it is in a group stop or a
   ptrace stop, exits, or sleeps with another pending. The others sleep on. A
   thread that takes a signal in takes every other of the process's it does

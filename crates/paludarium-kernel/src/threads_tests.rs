@@ -1457,3 +1457,171 @@ fn a_thread_that_finishes_leaves_the_processs_signals_it_took_in() {
     k.group.drain_process(&mut state);
     assert_eq!(state.pending.len(), 1);
 }
+/// Thread 1, the leader, and thread 2 of a process, each with its state, and
+/// the host whose clock their accounts read: it measures no thread CPU
+/// time, so theirs is the monotonic clock since their first account.
+fn two_threads() -> (
+    paludarium_host::testing::RecordingHost,
+    ThreadGroup,
+    [(Arc<SignalInbox>, ThreadState); 2],
+) {
+    let host = paludarium_host::testing::RecordingHost::default();
+    host.set_clock(paludarium_host::ClockId::Monotonic, 1_000);
+    let group = ThreadGroup::default();
+    group.set_process_inbox(Arc::default());
+    let threads = [1, 2].map(|tid| {
+        let inbox = Arc::new(SignalInbox::default());
+        group.register(tid, Arc::clone(&inbox));
+        let mut state = ThreadState::default();
+        state.seat.take(inbox.tif(), 0);
+        crate::account_cpu(&host, &group, &mut state, tid);
+        // Neither has a look to take from its start.
+        inbox.tif().take_look();
+        (inbox, state)
+    });
+    (host, group, threads)
+}
+/// Linux's tick checks the CPU-time interval timers on the task that runs,
+/// and sends their signals to it: a thread only woken in a wait, which ran
+/// none of the time, leaves them to it, though it looks first.
+#[test]
+fn a_cpu_timer_s_signal_goes_to_the_thread_that_ran_its_time_out() {
+    let (host, group, [(leader, mut sleeper), (runner, mut running)]) = two_threads();
+    // ITIMER_PROF, 10 ms of CPU time on (and a tick).
+    group.swap_cpu_timer(1, Some((10_000_000, 0)));
+    let now = 1_000 + 20_000_000;
+    host.set_clock(paludarium_host::ClockId::Monotonic, now);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    group.expire_timer(&mut sleeper, now);
+    assert_eq!(group.process_pending_set().0, 0);
+    assert!(!leader.tif().looks() && !runner.tif().looks());
+    group.expire_timer(&mut running, now);
+    assert!(!leader.tif().looks());
+    assert!(running.pending.iter().any(|s| s.number == 27));
+    // The leader takes none of it.
+    group.drain_process(&mut sleeper);
+    assert!(sleeper.pending.is_empty());
+}
+/// A checkpoint between runs of a thread's code expires them whether or not
+/// its account moved, and a thread that blocks the signal leaves it to the
+/// one `complete_signal` picks from the last chosen on: the leader here.
+#[test]
+fn a_cpu_timer_s_signal_the_runner_blocks_goes_to_another_thread() {
+    let (host, group, [(leader, _), (runner, mut running)]) = two_threads();
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    group.swap_cpu_timer(1, Some((10_000_000, 0)));
+    let now = 1_000 + 20_000_000;
+    host.set_clock(paludarium_host::ClockId::Monotonic, now);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    // It has looked since its account: a look in a wait leaves the timer.
+    assert!(running.cpu.ran_since_look());
+    group.expire_timer(&mut running, now);
+    assert_eq!(group.process_pending_set().0, 0);
+    group.expire_timer_running(&mut running, now);
+    assert!(leader.tif().looks());
+    assert_eq!(group.process_pending_set().0, 1 << 26);
+}
+/// A thread in `rt_sigtimedwait` chosen for a signal it waits for, which
+/// its mask blocks, keeps that choice when a drain in its wait takes the
+/// look and leaves the signal: the wait takes it from the process's set.
+#[test]
+fn a_drain_that_takes_the_look_leaves_it_to_a_wait_for_the_signal() {
+    let (host, group, [(leader, mut waiting), (runner, mut running)]) = two_threads();
+    waiting.signal_mask = 1 << 26;
+    leader.tif().set_blocked(1 << 26);
+    leader.tif().wait_for(1 << 26);
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    group.swap_cpu_timer(1, Some((10_000_000, 0)));
+    let now = 1_000 + 20_000_000;
+    host.set_clock(paludarium_host::ClockId::Monotonic, now);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    group.expire_timer_running(&mut running, now);
+    assert!(leader.tif().looks());
+    // A timer's drain in the wait takes the look, and the signal stays.
+    group.expire_timer(&mut waiting, now);
+    assert!(!leader.tif().looks());
+    assert!(waiting.pending.is_empty());
+    assert!(waiting.looked);
+    assert_eq!(group.process_pending_set().0, 1 << 26);
+}
+/// A thread that slept and has run less than a tick since sees the
+/// CPU-time clocks a tick behind, so that the one that runs on finds a
+/// timer that has just run out, as a tick seldom finds a task woken a
+/// moment ago.
+#[test]
+fn a_thread_woken_less_than_a_tick_ago_leaves_a_cpu_timer_to_the_one_that_runs() {
+    let (host, group, [(_, mut woken), (_, mut running)]) = two_threads();
+    let _ = paludarium_host::switches::take();
+    // ITIMER_PROF at 39.5 ms of the process's time (with the tick it is
+    // set later by); both threads run 20 ms of it.
+    group.swap_cpu_timer(1, Some((38_500_000, 0)));
+    let now = 1_000 + 20_000_000;
+    host.set_clock(paludarium_host::ClockId::Monotonic, now);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    paludarium_host::switches::sleep(&mut false);
+    crate::account_cpu(&host, &group, &mut woken, 1);
+    assert!(running.cpu.ran_a_tick() && !woken.cpu.ran_a_tick());
+    group.expire_timer_running(&mut woken, now);
+    assert!(woken.pending.is_empty());
+    assert_eq!(group.process_pending_set().0, 0);
+    group.expire_timer_running(&mut running, now);
+    assert!(running.pending.iter().any(|s| s.number == 27));
+}
+/// A thread that has run less than a tick since it slept leaves a CPU-time
+/// timer that ran out a tick ago to another thread that runs, and with
+/// none running it expires it itself.
+#[test]
+fn a_thread_woken_less_than_a_tick_ago_expires_a_cpu_timer_when_no_other_runs() {
+    use std::sync::atomic::Ordering;
+    let (host, group, [(_, mut woken), (other, mut running)]) = two_threads();
+    let _ = paludarium_host::switches::take();
+    // ITIMER_PROF at 30 ms of the process's time; it has run 40 ms.
+    group.swap_cpu_timer(1, Some((29_000_000, 0)));
+    let now = 1_000 + 20_000_000;
+    host.set_clock(paludarium_host::ClockId::Monotonic, now);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    paludarium_host::switches::sleep(&mut false);
+    crate::account_cpu(&host, &group, &mut woken, 1);
+    assert!(!woken.cpu.ran_a_tick());
+    group.expire_timer_running(&mut woken, now);
+    assert!(woken.pending.is_empty());
+    assert_eq!(group.process_pending_set().0, 0);
+    // The other waits in the host now.
+    other.blocked_flag().store(true, Ordering::SeqCst);
+    group.expire_timer_running(&mut woken, now);
+    assert!(woken.pending.iter().any(|s| s.number == 27));
+}
+/// A timer on another process's CPU time names that process by its ID's
+/// handing out: a new process the ID is handed out to again does not expire
+/// a timer on the one before it, though it expires those on its own time.
+#[test]
+fn a_timer_on_an_ended_process_s_cpu_time_is_not_on_its_id_s_next_process() {
+    use crate::processes::TaskRef;
+    use crate::timers::{PosixTimer, TimerClock};
+    let watcher = Arc::new(ThreadGroup::default());
+    watcher.set_process_inbox(Arc::default());
+    let on = |task, signal| PosixTimer {
+        clock: TimerClock::OtherProcess(task),
+        signal: Some(signal),
+        deadline: Some(0),
+        ..PosixTimer::default()
+    };
+    let (earlier, now) = (TaskRef::test(5, 1), TaskRef::test(5, 2));
+    let stale = {
+        let mut timers = watcher.timers.lock().unwrap();
+        let stale = timers.create(on(earlier, 10)).unwrap();
+        timers.create(on(now, 12)).unwrap();
+        stale
+    };
+    let watched = ThreadGroup::default();
+    watched.watch_cpu(now, &watcher);
+    watched.expire_due(0);
+    // SIGUSR2 alone, from the timer on the new process's time.
+    assert_eq!(watcher.process_pending_set().0, 1 << 11);
+    let mut timers = watcher.timers.lock().unwrap();
+    assert_eq!(timers.get_mut(stale).unwrap().deadline, Some(0));
+    assert!(timers.foreign_armed(earlier));
+    assert!(!timers.foreign_armed(now));
+}

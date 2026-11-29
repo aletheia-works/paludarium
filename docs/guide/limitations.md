@@ -883,7 +883,12 @@ verified.
     wakes. They are looked
     at as a thread makes a system call and at least every 100,000
     instructions it runs, not at each tick as on Linux, and a tick is taken as 1 ms, the
-    CI runners' `CONFIG_HZ`. POSIX timers on the CPU-time clocks count
+    CI runners' `CONFIG_HZ`. Only a thread that ran since it last looked
+    expires them, as Linux's tick runs on the task that runs: one only woken
+    in a wait leaves them to the others. One that has run less than a tick
+    since it last slept leaves them to another thread that runs, as a tick
+    seldom finds a task woken a moment ago, and with none running sees them
+    a tick late; a timer may so come up to a tick late. POSIX timers on the CPU-time clocks count
     and are looked at the same way, and so does a sleep on the process's
     CPU clock, which the sleeping thread looks at every tick; where that is
     wall time, the sleep counts its own time too, so a process alone ends
@@ -1230,8 +1235,11 @@ verified.
   the guest `EAGAIN`, which always gets its signal. In WebAssembly, which has
   no thread to look, they send none.
 - **A POSIX timer's signal, in part**: a timer on a clock of real time
-  sends to the process's leader first, where Linux's `posixtimer_get_target`
-  sends to a thread of the process that its interrupt finds running. A
+  sends to the thread that finds it expired at a checkpoint as it runs, and
+  to the leader when a thread that waits finds it first. Linux's
+  `posixtimer_get_target` sends to the thread of the process its interrupt
+  finds running, which depends on the CPU the timer was armed on and the one
+  each thread runs on. A
   thread-directed timer signal that another thread has already taken into its
   own state is dropped when `sigaction` makes it ignored, where Linux keeps a
   periodic timer's aside. A signal still pending when `timer_settime` sets its

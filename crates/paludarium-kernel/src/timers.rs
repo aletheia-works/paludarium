@@ -99,30 +99,29 @@ impl Timers {
                 && t.deadline.is_some()
         })
     }
-    /// Whether a timer on process `pid`'s CPU time is armed to send a
-    /// signal, so that that process's checkpoints have to look at it.
-    pub(crate) fn foreign_armed(&self, pid: u32) -> bool {
+    /// Whether a timer on process `task`'s CPU time is armed to send a
+    /// signal, so that that process's checkpoints have to look at it. A
+    /// timer on an earlier process its ID named is not on its time.
+    pub(crate) fn foreign_armed(&self, task: crate::processes::TaskRef) -> bool {
         self.table.values().any(|t| {
-            matches!(t.clock, TimerClock::OtherProcess(task) if task.id == pid)
-                && t.signal.is_some()
-                && t.deadline.is_some()
+            t.clock == TimerClock::OtherProcess(task) && t.signal.is_some() && t.deadline.is_some()
         })
     }
-    /// As [`Self::expire`], for the timers on process `pid`'s CPU time,
-    /// which is `cpu`: Linux's tick of that process expires them.
+    /// As [`Self::expire`], for the timers on process `task`'s CPU time,
+    /// which is `cpu`: Linux's tick of that process expires them, and not
+    /// those on an earlier process its ID named.
     pub(crate) fn expire_foreign(
         &mut self,
         pending: &mut ThreadState,
-        pid: u32,
+        task: crate::processes::TaskRef,
         cpu: u64,
         queues: impl Fn(i32, Option<u32>) -> bool,
     ) -> Vec<Directed> {
         self.expire_by(
             pending,
             |timer| {
-                (matches!(timer.clock, TimerClock::OtherProcess(task) if task.id == pid)
-                    && timer.signal.is_some())
-                .then_some(cpu)
+                (timer.clock == TimerClock::OtherProcess(task) && timer.signal.is_some())
+                    .then_some(cpu)
             },
             queues,
         )

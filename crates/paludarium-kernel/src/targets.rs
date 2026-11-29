@@ -210,8 +210,6 @@ pub(crate) enum Sent {
     /// This thread, or if it has gone, the first that has not
     /// (`find_alive_thread`).
     Alive(u32),
-    /// The thread that runs, whose CPU time runs a timer out.
-    Running,
 }
 
 /// A thread group's threads that do not exit, in the order they were made.
@@ -239,11 +237,6 @@ impl List {
             Sent::Alive(tid) => self
                 .position(tid)
                 .or_else(|| (!self.threads.is_empty()).then_some(0)),
-            Sent::Running => self
-                .threads
-                .iter()
-                .position(|(_, tif)| !tif.sleeps())
-                .or_else(|| self.position(self.leader)),
         }
     }
 }
@@ -307,9 +300,29 @@ impl Targets {
             tif.set_halted(false);
         }
     }
+    /// Whether a thread other than `tid` runs: it neither waits in the host
+    /// nor is stopped (`task_curr`, near enough).
+    pub(crate) fn another_runs(&self, tid: u32) -> bool {
+        let list = self.list();
+        let mut threads = list.threads.iter();
+        threads.any(|(id, tif)| {
+            *id != tid
+                && !tif.sleeps()
+                && !tif.halted.load(Ordering::SeqCst)
+                && !tif.trapped.load(Ordering::SeqCst)
+        })
+    }
     /// The first of its threads that does not exit (`find_alive_thread`).
     pub(crate) fn alive(&self) -> Option<u32> {
         self.list().threads.first().map(|&(tid, _)| tid)
+    }
+    /// The ID of the thread whose [`Tif`] `tif` is, unless it exits.
+    pub(crate) fn tid_of(&self, tif: &Arc<Tif>) -> Option<u32> {
+        let list = self.list();
+        let mut threads = list.threads.iter();
+        threads
+            .find(|(_, other)| Arc::ptr_eq(other, tif))
+            .map(|&(tid, _)| tid)
     }
     pub(crate) fn find(&self, tid: u32) -> Option<Arc<Tif>> {
         let list = self.list();

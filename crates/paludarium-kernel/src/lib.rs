@@ -246,9 +246,31 @@ pub(crate) struct CpuAccount {
     /// The first ID of an event opened after a `clone` made the thread, or
     /// `None` for one no `clone` made.
     made_before: Option<u64>,
+    /// Its CPU time when it last looked for the timers that have expired
+    /// ([`Self::ran_since_look`]).
+    looked: u64,
+    /// Its CPU time when it was last seen to have slept, from which it has
+    /// run without one ([`Self::ran_a_tick`]).
+    woke: u64,
 }
 
 impl CpuAccount {
+    /// Whether its CPU time has grown since it last looked for the timers
+    /// that have expired, which it does now: it ran guest code, and was
+    /// not only woken in a wait, as Linux's tick runs on the task that
+    /// runs.
+    pub(crate) fn ran_since_look(&mut self) -> bool {
+        let used = self.used.cpu_time();
+        let ran = used > self.looked;
+        self.looked = used;
+        ran
+    }
+    /// Whether it has run a whole tick since it last slept, as a task the
+    /// tick finds running has, more or less: one only woken a moment ago,
+    /// to sleep again, is seldom what a tick finds.
+    pub(crate) fn ran_a_tick(&self) -> bool {
+        self.used.cpu_time().saturating_sub(self.woke) >= threads::TICK_NSEC
+    }
     /// A `clone` made the thread, its inherited events too: those opened
     /// from now are none of its first run's, which was before them.
     pub(crate) fn made(&mut self) {
@@ -966,6 +988,7 @@ pub(crate) fn account_cpu(
     let switches = paludarium_host::switches::take();
     if switches != 0 {
         account.resumed = true;
+        account.woke = used;
         let cpu = account.on.map_or(0, |(cpu, _)| cpu);
         match account.slept.last_mut() {
             Some((on, n)) if *on == cpu => *n = n.saturating_add(switches),
@@ -1022,6 +1045,11 @@ pub struct ThreadState {
     /// The process inbox's [`SignalInbox::notices`] when this thread last
     /// took in the process's signals.
     pub(crate) process_notices: u64,
+    /// A drain took this thread's look at the process's signals since
+    /// `rt_sigtimedwait` last asked ([`threads::ThreadGroup::drain_process`]):
+    /// a signal it was chosen for that the drain left, as one its mask
+    /// blocks, is still its own to take.
+    pub(crate) looked: bool,
     pub(crate) frames: Vec<signals::SavedFrame>,
     pub(crate) timer: signals::RealTimer,
     /// The earliest POSIX timer deadline, synced from the thread group.
@@ -1867,7 +1895,7 @@ impl Kernel {
             paludarium_mmu::faults::arm(self.armed);
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
-            self.group.expire_timer(&mut thread.state, now);
+            self.group.expire_timer_running(&mut thread.state, now);
         }
         // A timerfd that has expired may be what a waiting aio poll waits
         // for, in this process or another: it completes here as the program

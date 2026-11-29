@@ -4956,7 +4956,13 @@ kernel.
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
   counts even a bad descriptor, `pread64` not a file without a position).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
-  count nothing, as on Linux. `read_bytes`, `write_bytes` and
+  count nothing, as on Linux. Exec's own reads of the files it runs count
+  for the thread that ran it, each as Linux's `kernel_read` counts one: the
+  first 256 bytes of the program and of each script on the way
+  (`prepare_binprm`), an ELF program's headers and its interpreter's name,
+  and the interpreter's ELF header and program headers, whether the exec
+  then fails or not, and the first program's too. A read at a position
+  past `i64::MAX` is refused before it, so not counted. `read_bytes`, `write_bytes` and
   `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
   process's adds those of its threads, of its threads that have ended, and

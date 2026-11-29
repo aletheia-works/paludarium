@@ -32974,6 +32974,113 @@ static int low_segment_case(void) {
     return 0;
 }
 
+/* The exec-io case: exec's own reads of the files it runs count in
+   /proc/<pid>/io, as Linux's kernel_read counts each in rchar and syscr:
+   the first 256 bytes of each (prepare_binprm), an ELF program's headers
+   and its interpreter's name, the interpreter's ELF header and its program
+   headers. Each exec runs in a child, whose counts its zombie shows. The
+   files are made here, so their sizes are the same everywhere. */
+/* A position-independent ELF program of one segment that exits with 42,
+   with a PT_INTERP naming `interp` before it when that is not NULL: its
+   size, or -1. */
+static long ei_program(unsigned char *image, const char *interp) {
+    static const unsigned char code[] = {0xbf, 42, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05};
+    int phnum = interp ? 2 : 1;
+    size_t name = interp ? strlen(interp) + 1 : 0;
+    size_t code_at = 64 + 56 * phnum + name, size = code_at + sizeof code;
+    memset(image, 0, size);
+    memcpy(image, "\x7f" "ELF\x02\x01\x01", 7);
+    *(uint16_t *)(image + 16) = 3;        /* ET_DYN */
+    *(uint16_t *)(image + 18) = 62;       /* EM_X86_64 */
+    *(uint32_t *)(image + 20) = 1;
+    *(uint64_t *)(image + 24) = code_at;  /* e_entry */
+    *(uint64_t *)(image + 32) = 64;       /* e_phoff */
+    *(uint16_t *)(image + 52) = 64;
+    *(uint16_t *)(image + 54) = 56;
+    *(uint16_t *)(image + 56) = phnum;
+    unsigned char *ph = image + 64;
+    if (interp) {
+        *(uint32_t *)ph = 3;              /* PT_INTERP */
+        *(uint32_t *)(ph + 4) = 4;
+        *(uint64_t *)(ph + 8) = 64 + 56 * 2;
+        *(uint64_t *)(ph + 32) = name;
+        *(uint64_t *)(ph + 40) = name;
+        *(uint64_t *)(ph + 48) = 1;
+        memcpy(image + 64 + 56 * 2, interp, name);
+        ph += 56;
+    }
+    *(uint32_t *)ph = 1;                  /* PT_LOAD */
+    *(uint32_t *)(ph + 4) = 5;            /* PF_R | PF_X */
+    *(uint64_t *)(ph + 32) = size;
+    *(uint64_t *)(ph + 40) = size;
+    *(uint64_t *)(ph + 48) = 0x1000;
+    memcpy(image + code_at, code, sizeof code);
+    return (long)size;
+}
+static int ei_file(const char *path, const void *bytes, size_t size) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (fd < 0) return -1;
+    int r = write(fd, bytes, size) == (ssize_t)size ? 0 : -1;
+    close(fd);
+    return r;
+}
+/* Runs `path` (or the descriptor `fd` with AT_EMPTY_PATH) in a child and
+   prints its exit and the counts of its zombie. */
+static void ei_run(const char *label, const char *path, int fd) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char *argv[] = {"ei", NULL}, *envp[] = {NULL};
+        if (fd >= 0) syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
+        else execve(path, argv, envp);
+        _exit(100 + errno);
+    }
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    waitid(P_PID, child, &info, WEXITED | WNOWAIT);
+    char proc[64];
+    snprintf(proc, sizeof proc, "/proc/%d/io", (int)child);
+    struct pio io;
+    int r = pio_read(proc, &io);
+    printf("%s: code=%d", label, info.si_status);
+    if (r) printf(" io=%d\n", r);
+    else
+        printf(" rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", io.v[0], io.v[1], io.v[2], io.v[3]);
+    waitpid(child, NULL, 0);
+}
+static int exec_io_case(void) {
+    char dir[] = "/tmp/exec-io-XXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    char prog[64], script[64], via[64], text[64], line[80];
+    snprintf(prog, sizeof prog, "%s/prog", dir);
+    snprintf(script, sizeof script, "%s/script", dir);
+    snprintf(via, sizeof via, "%s/via", dir);
+    snprintf(text, sizeof text, "%s/text", dir);
+    unsigned char image[512];
+    long size = ei_program(image, NULL);
+    if (ei_file(prog, image, size)) return 2;
+    int memfd = memfd_create("ei", MFD_CLOEXEC);
+    if (memfd < 0 || write(memfd, image, size) != size) return 3;
+    snprintf(line, sizeof line, "#!%s\n", prog);
+    if (ei_file(script, line, strlen(line))) return 4;
+    long via_size = ei_program(image, prog);
+    if (ei_file(via, image, via_size)) return 5;
+    if (ei_file(text, "bad", 3)) return 6;
+    printf("sizes: program=%ld script=%zu via=%ld\n", size, strlen(line), via_size);
+    ei_run("program", prog, -1);
+    ei_run("memfd", NULL, memfd);
+    ei_run("script", script, -1);
+    ei_run("interpreter", via, -1);
+    ei_run("not-a-program", text, -1);
+    close(memfd);
+    unlink(prog);
+    unlink(script);
+    unlink(via);
+    unlink(text);
+    rmdir(dir);
+    return 0;
+}
+
 /* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
    The first one's value differs from machine to machine, so its form
    shows, and writes of it that change nothing: one out of range (301 to
@@ -47081,6 +47188,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
+    if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();

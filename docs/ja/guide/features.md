@@ -4226,7 +4226,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `do_readv`、`do_preadv` がそれぞれ決めるとおり、ファイル自身の読み書きで失敗した
   呼び出しは数え、その前に断られたものは数えません（`readv` は不正なディスクリプタも
   数え、`pread64` は位置のないファイルを数えません）。`splice`、`tee`、`vmsplice`、
-  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。`read_bytes`、
+  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
+  ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
+  スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、
+  ELF プログラムのプログラムヘッダーとインタープリター名、インタープリターの ELF ヘッダーと
+  プログラムヘッダーです。exec がそのあと失敗しても数え、最初のプログラムの分も数えます。
+  位置が `i64::MAX` を超える読み出しはその前に断られるので数えません。`read_bytes`、
   `write_bytes`、`cancelled_write_bytes` は、ファイルがすべてメモリにある Linux と同じく
   0 です。ブロックデバイスがないからです。スレッドのファイルはそのスレッドの数を示し、
   プロセスのファイルは、Linux の `do_io_accounting` と `wait_task_zombie` と同じく、

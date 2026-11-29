@@ -174,9 +174,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
   `CommitLimit`。ここにはない `vm.overcommit_ratio` と `vm.overcommit_kbytes` が決める）を
   超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と
-  違って `ENOMEM` になりません。`io` は、Linux の `kernel_read` と `kernel_write` が
-  そのプロセスに数えるもの（`execve` がプログラムとインタープリターを読むこと、コアダンプの
-  書き込み）を数えません。また、Linux がファイルの操作の前でも中でも返す errno
+  違って `ENOMEM` になりません。`io` は、Linux の `kernel_write` が
+  そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
+  `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
+  行いません。また、Linux がファイルの操作の前でも中でも返す errno
   （`EINVAL`、`EFAULT`。eventfd に小さすぎるバッファを渡したときなど）で失敗した読み書きは、
   前で断られたものとして数えません。
   `/proc/stat` は CPU 時間をすべて、`getrusage` と同じくユーザー時間として数えます。スレッドの時間は、システムコールのときにいた CPU（そのあとほかのスレッドの `sched_setaffinity` が

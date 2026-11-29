@@ -207,8 +207,9 @@ verified.
   not here, would set) is not `ENOMEM`, nor at 0 one larger than memory and
   swap together, as it is on Linux.
   `io` does not count what Linux's
-  `kernel_read` and `kernel_write` count for the process (`execve` reading its
-  program and interpreter, a core dump's writes), and a read or write that
+  `kernel_write` counts for the process (a core dump's writes), counts each
+  of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
+  listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
   (`EINVAL`, `EFAULT`: an eventfd's too small a buffer) is taken as refused
   before it, so not counted.

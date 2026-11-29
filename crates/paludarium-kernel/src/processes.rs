@@ -5244,6 +5244,9 @@ impl Kernel {
         // loaded and then asked in their order, before exec commits.
         let mut gathering = Some(crate::fanotify::gather());
         let done = self.exec_opening(thread, mem, n, a, &mut gathering, &mut opens);
+        // Its reads of the files count for the thread that ran it, which
+        // keeps its counts as the leader, whether the exec failed or not.
+        self.group.account_io(thread.tid, opens.reads());
         // An exec that fails before the program loads still asked what its
         // opens and reads asked, as Linux does at each: a denial among them
         // came first, and the opens let through tell their events and close.
@@ -5406,7 +5409,10 @@ impl Kernel {
         let image = match image {
             Some((file, name, denied)) => {
                 let mut head = [0; SCRIPT_HEAD];
-                read_from(&*file, &mut head)?;
+                // `prepare_binprm`'s read counts, failing or not.
+                let got = read_from(&*file, &mut head);
+                opens.read(*got.as_ref().unwrap_or(&0));
+                got?;
                 if let Some(Some(opened)) = opens.0.last() {
                     opened.read();
                 }
@@ -5422,9 +5428,10 @@ impl Kernel {
                         }
                         let capabilities = program_capabilities(|f| file.with_xattrs(f))?;
                         let bytes = read_whole(&*file, limit)?;
-                        if let Some(Some(opened)) = opens.0.last() {
-                            for any in elf_reads(&head, &|at, out| bytes_at(&bytes, at, out)) {
-                                opened.read_some(any);
+                        for got in elf_reads(&head, &|at, out| bytes_at(&bytes, at, out)) {
+                            opens.read(got);
+                            if let Some(Some(opened)) = opens.0.last() {
+                                opened.read_some(got > 0);
                             }
                         }
                         Some((bytes, name, capabilities, denied))
@@ -5485,7 +5492,7 @@ impl Kernel {
                             (gathering, &*opens),
                         );
                         if done.is_ok() {
-                            self.exec_closes = Some(std::mem::take(opens));
+                            self.exec_closes = Some(opens.closes());
                         }
                         return done;
                     }
@@ -5532,7 +5539,7 @@ impl Kernel {
         // The scripts' opens close at the end of exec, as the `fput`s
         // `exec_binprm` defers, once the old image has gone.
         if done.is_ok() {
-            self.exec_closes = Some(std::mem::take(opens));
+            self.exec_closes = Some(opens.closes());
         }
         done
     }
@@ -5679,16 +5686,15 @@ impl Kernel {
             failing.interpreters.push(Arc::clone(&closing));
             // Denied only while it loads, as `load_elf_binary` gives it back.
             drop(deny_writes(&self.files, &path)?);
-            if let Some(closing) = &*closing.lock().unwrap_or_else(PoisonError::into_inner) {
-                // `load_elf_binary` reads its ELF header, then, if that is
-                // one of this machine's, its program headers.
-                closing.read();
-                if let Some(head) = read_head(&self.files, &path) {
-                    for any in interpreter_reads(&head, &path_reader(&self.files, &path)) {
-                        closing.read_some(any);
-                    }
-                }
-            }
+            exec_read_interpreter(
+                &self.files,
+                &path,
+                opens,
+                closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref(),
+            );
             unread.extend(unread_by(stat.as_ref(), may_read));
             let keep: paludarium_loader::Keep =
                 Arc::new((closing, self.files.interpreter_keep(&path)));
@@ -6083,14 +6089,16 @@ pub(crate) fn follow_scripts(
         {
             opened.read();
         }
-        let Some(head) = program.as_ref().and_then(|_| read_head(files, &loaded)) else {
+        let Some((head, got)) = program.as_ref().and_then(|_| read_head(files, &loaded)) else {
             break;
         };
+        opens.read(got);
         let Some((interpreter, argument)) = script_interpreter(&head)? else {
             // The program `load_elf_binary` takes reads more of itself.
-            if let Some(Some(opened)) = opens.0.last() {
-                for any in elf_reads(&head, &path_reader(files, &loaded)) {
-                    opened.read_some(any);
+            for got in elf_reads(&head, &path_reader(files, &loaded)) {
+                opens.read(got);
+                if let Some(Some(opened)) = opens.0.last() {
+                    opened.read_some(got > 0);
                 }
             }
             break;
@@ -6117,9 +6125,36 @@ pub(crate) fn follow_scripts(
 }
 /// Exec's opens of the files it runs, a script's first, for inotify: each
 /// was `IN_OPEN` (`do_open_execat`), and closes when this drops, the last
-/// first, as the `fput`s Linux defers to the end of the call run.
+/// first, as the `fput`s Linux defers to the end of the call run. With them,
+/// what exec's reads of those files (its `kernel_read`s) add to the counts
+/// of `/proc/<pid>/io`.
 #[derive(Default)]
-pub(crate) struct ExecOpens(Vec<Option<crate::inotify::Closing>>);
+pub(crate) struct ExecOpens(
+    Vec<Option<crate::inotify::Closing>>,
+    std::cell::Cell<crate::io_accounting::Io>,
+);
+impl ExecOpens {
+    /// Counts a `kernel_read` that read `got` bytes, as `__kernel_read`
+    /// counts each read it makes, failing or not.
+    fn read(&self, got: usize) {
+        let mut io = self.1.get();
+        io.add(crate::io_accounting::Io {
+            rchar: got as u64,
+            syscr: 1,
+            ..Default::default()
+        });
+        self.1.set(io);
+    }
+    /// The opens, which close once the image exec replaced has gone; the
+    /// counts stay.
+    fn closes(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0), Default::default())
+    }
+    /// What exec's reads counted.
+    pub(crate) fn reads(&self) -> crate::io_accounting::Io {
+        self.1.get()
+    }
+}
 impl Drop for ExecOpens {
     fn drop(&mut self) {
         while self.0.pop().is_some() {}
@@ -6221,8 +6256,9 @@ fn read_whole(file: &dyn paludarium_host::FileHandle, limit: u64) -> Result<Vec<
         }
     }
 }
-/// The first bytes of `file` into `head`, zero after its end.
-fn read_from(file: &dyn paludarium_host::FileHandle, head: &mut [u8]) -> Result<(), Errno> {
+/// The first bytes of `file` into `head`, zero after its end: how many it
+/// read.
+fn read_from(file: &dyn paludarium_host::FileHandle, head: &mut [u8]) -> Result<usize, Errno> {
     let mut at = 0;
     while at < head.len() {
         match file.read_at(at as u64, &mut head[at..])? {
@@ -6230,7 +6266,7 @@ fn read_from(file: &dyn paludarium_host::FileHandle, head: &mut [u8]) -> Result<
             n => at += n,
         }
     }
-    Ok(())
+    Ok(at)
 }
 /// Reads at an offset into a buffer: how many bytes it read.
 pub(crate) type ReadAt<'a> = dyn Fn(u64, &mut [u8]) -> usize + 'a;
@@ -6269,10 +6305,19 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 /// `EM_X86_64`, the machine `elf_check_arch` takes.
 const EM_X86_64: u16 = 62;
+/// A `kernel_read` of `out.len()` bytes at `at` with `read`: how many it
+/// read, or `None` when `rw_verify_area` refuses the position (`EINVAL`: it
+/// or its end past `i64::MAX`), before it asks or counts anything.
+fn kernel_read(read: &ReadAt<'_>, at: u64, out: &mut [u8]) -> Option<usize> {
+    i64::try_from(at)
+        .ok()?
+        .checked_add(i64::try_from(out.len()).ok()?)?;
+    Some(read(at, out))
+}
 /// `load_elf_phdrs` of the ELF header `head` with `read`: the program
-/// headers, when their size is the one it takes, and whether that read
-/// read any byte; `None` without the read.
-fn read_phdrs(head: &[u8], read: &ReadAt<'_>) -> Option<(Vec<u8>, bool)> {
+/// headers, when their size is the one it takes and their read is made,
+/// whose byte count goes to `reads`.
+fn read_phdrs(head: &[u8], read: &ReadAt<'_>, reads: &mut Vec<usize>) -> Option<Vec<u8>> {
     // `e_phentsize` is `sizeof(struct elf_phdr)`, and `e_phnum` gives
     // some, but no more than 64 KiB.
     let size = usize::from(u16_at(head, 56)) * 56;
@@ -6280,15 +6325,16 @@ fn read_phdrs(head: &[u8], read: &ReadAt<'_>) -> Option<(Vec<u8>, bool)> {
         return None;
     }
     let mut phdrs = vec![0; size];
-    let got = read(u64_at(head, 32), &mut phdrs);
+    let got = kernel_read(read, u64_at(head, 32), &mut phdrs)?;
+    reads.push(got);
     phdrs.truncate(got);
-    Some((phdrs, got > 0))
+    Some(phdrs)
 }
 /// The `kernel_read`s `load_elf_binary` makes of the program whose first
-/// bytes are `head`, after `prepare_binprm`'s, with `read`, and whether each
-/// read any byte: its program headers, then the name its `PT_INTERP` gives
-/// (x86-64 has no `PT_GNU_PROPERTY` to read).
-pub(crate) fn elf_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<bool> {
+/// bytes are `head`, after `prepare_binprm`'s, with `read`, and how many
+/// bytes each read: its program headers, then the name its `PT_INTERP`
+/// gives (x86-64 has no `PT_GNU_PROPERTY` to read).
+pub(crate) fn elf_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<usize> {
     let mut reads = Vec::new();
     // ET_EXEC or ET_DYN, of this machine.
     if head[..4] != *b"\x7fELF"
@@ -6297,10 +6343,9 @@ pub(crate) fn elf_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<bool
     {
         return reads;
     }
-    let Some((phdrs, any)) = read_phdrs(head, read) else {
+    let Some(phdrs) = read_phdrs(head, read, &mut reads) else {
         return reads;
     };
-    reads.push(any);
     // A short read (`EIO`) ends the load.
     if phdrs.len() != usize::from(u16_at(head, 56)) * 56 {
         return reads;
@@ -6315,22 +6360,49 @@ pub(crate) fn elf_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<bool
         let size = u64_at(interp, 32);
         if (2..=4096).contains(&size) {
             let mut name = vec![0; size as usize];
-            reads.push(read(u64_at(interp, 8), &mut name) > 0);
+            reads.extend(kernel_read(read, u64_at(interp, 8), &mut name));
         }
     }
     reads
 }
 /// The `kernel_read`s `load_elf_binary` makes of the ELF interpreter whose
-/// first bytes are `head`, with `read`, after that of its ELF header: its
-/// program headers, if it is an ELF file of this machine.
-pub(crate) fn interpreter_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<bool> {
-    if head[..4] != *b"\x7fELF" || u16_at(head, 18) != EM_X86_64 {
-        return Vec::new();
+/// first bytes are `head`, with `read`, after that of its ELF header, and
+/// how many bytes each read: its program headers, if it is an ELF file of
+/// this machine.
+pub(crate) fn interpreter_reads(head: &[u8; SCRIPT_HEAD], read: &ReadAt<'_>) -> Vec<usize> {
+    let mut reads = Vec::new();
+    if head[..4] == *b"\x7fELF" && u16_at(head, 18) == EM_X86_64 {
+        read_phdrs(head, read, &mut reads);
     }
-    read_phdrs(head, read)
-        .map(|(_, any)| any)
-        .into_iter()
-        .collect()
+    reads
+}
+/// `load_elf_binary`'s reads of the ELF interpreter at `path`, counted in
+/// `opens` and told to the watches of `closing`: its ELF header, then, if it
+/// read all of it (else `EIO`) and that is one of this machine's, its program
+/// headers.
+pub(crate) fn exec_read_interpreter(
+    files: &crate::files::Files,
+    path: &[u8],
+    opens: &ExecOpens,
+    closing: Option<&crate::inotify::Closing>,
+) {
+    const ELF_HEADER: usize = 64;
+    if let Some(closing) = closing {
+        closing.read();
+    }
+    let Some((head, got)) = read_head(files, path) else {
+        return;
+    };
+    opens.read(got.min(ELF_HEADER));
+    if got < ELF_HEADER {
+        return;
+    }
+    for got in interpreter_reads(&head, &path_reader(files, path)) {
+        opens.read(got);
+        if let Some(closing) = closing {
+            closing.read_some(got > 0);
+        }
+    }
 }
 /// A script's interpreter, and its argument if any.
 pub(crate) type Script = (Vec<u8>, Option<Vec<u8>>);
@@ -6339,8 +6411,9 @@ const MAX_SCRIPT_DEPTH: usize = 5;
 /// `BINPRM_BUF_SIZE`: how much of a file exec looks at.
 const SCRIPT_HEAD: usize = 256;
 /// The first [`SCRIPT_HEAD`] bytes of the file at `path`, zero after its end,
-/// or `None` when it cannot be read, which loading it then reports.
-fn read_head(files: &crate::files::Files, path: &[u8]) -> Option<[u8; SCRIPT_HEAD]> {
+/// and how many there were, or `None` when it cannot be read, which loading
+/// it then reports.
+fn read_head(files: &crate::files::Files, path: &[u8]) -> Option<([u8; SCRIPT_HEAD], usize)> {
     let file = crate::inotify::unnoticed(|| files.fs().open(path, 0, 0)).ok()?;
     let mut head = [0; SCRIPT_HEAD];
     let mut at = 0;
@@ -6350,7 +6423,7 @@ fn read_head(files: &crate::files::Files, path: &[u8]) -> Option<[u8; SCRIPT_HEA
             Ok(n) => at += n,
         }
     }
-    Some(head)
+    Some((head, at))
 }
 /// A script's interpreter and its one optional argument, as Linux's
 /// `load_script` parses them from the first line of `head`, or `None` for a

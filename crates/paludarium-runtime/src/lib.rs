@@ -455,6 +455,7 @@ impl Session {
         // As `load` finds an interpreter, whose mappings hold its file.
         let image = load_with(&*fs, &loaded, &start, &mut mem, &mut |name| {
             let path = paludarium_vfs::normalize_path(name)?;
+            kernel.first_interpreter_read(&path);
             let keep = kernel.interpreter_keep(&path);
             Ok((path, keep))
         })

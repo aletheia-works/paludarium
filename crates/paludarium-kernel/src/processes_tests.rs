@@ -1735,7 +1735,7 @@ mod exec {
         file[1024..1027].copy_from_slice(b"/i\0");
         file
     }
-    fn reads(file: &[u8], interpreter: bool) -> Vec<bool> {
+    fn reads(file: &[u8], interpreter: bool) -> Vec<usize> {
         let mut head = [0; 256];
         head.copy_from_slice(&file[..256]);
         let read = |at, out: &mut [u8]| crate::processes::bytes_at(file, at, out);
@@ -1747,21 +1747,34 @@ mod exec {
     }
     #[test]
     fn exec_reads_an_elf_file_as_load_elf_binary_does() {
-        // The program headers, then the interpreter's name.
-        assert_eq!(reads(&elf(3, 56, 2, 3), false), [true, true]);
-        assert_eq!(reads(&elf(2, 56, 2, 1), false), [true]);
+        // The program headers, then the interpreter's name, each whole.
+        assert_eq!(reads(&elf(3, 56, 2, 3), false), [112, 3]);
+        assert_eq!(reads(&elf(2, 56, 2, 1), false), [112]);
         // No read of headers it does not take.
-        assert_eq!(reads(&elf(1, 56, 2, 3), false), [false; 0]);
-        assert_eq!(reads(&elf(3, 32, 2, 3), false), [false; 0]);
-        assert_eq!(reads(&elf(3, 56, 0, 3), false), [false; 0]);
+        assert_eq!(reads(&elf(1, 56, 2, 3), false), [0; 0]);
+        assert_eq!(reads(&elf(3, 32, 2, 3), false), [0; 0]);
+        assert_eq!(reads(&elf(3, 56, 0, 3), false), [0; 0]);
         // A short read of the program headers ends the load.
-        assert_eq!(reads(&elf(3, 56, 100, 3)[..256], false), [true]);
+        assert_eq!(reads(&elf(3, 56, 100, 3)[..256], false), [192]);
+        // A read past the end reads nothing, but is made.
+        let mut far = elf(3, 56, 2, 3);
+        far[32..40].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert_eq!(reads(&far, false), [0]);
+        // One at a position past `i64::MAX`, or ending past it, is refused
+        // before it is made (`rw_verify_area`).
+        far[32..40].copy_from_slice(&(1u64 << 63).to_le_bytes());
+        assert_eq!(reads(&far, false), [0; 0]);
+        far[32..40].copy_from_slice(&(i64::MAX as u64 - 100).to_le_bytes());
+        assert_eq!(reads(&far, false), [0; 0]);
+        let mut name_far = elf(3, 56, 2, 3);
+        name_far[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(reads(&name_far, false), [112]);
         // The interpreter's program headers, whatever its type.
-        assert_eq!(reads(&elf(1, 56, 2, 3), true), [true]);
-        assert_eq!(reads(&elf(1, 32, 2, 3), true), [false; 0]);
+        assert_eq!(reads(&elf(1, 56, 2, 3), true), [112]);
+        assert_eq!(reads(&elf(1, 32, 2, 3), true), [0; 0]);
         let mut script = elf(3, 56, 2, 3);
         script[..4].copy_from_slice(b"#!/b");
-        assert_eq!(reads(&script, true), [false; 0]);
+        assert_eq!(reads(&script, true), [0; 0]);
     }
     /// `load_script`'s view of a first line.
     fn parsed(line: &[u8]) -> Result<Option<crate::processes::Script>, Errno> {
@@ -1868,6 +1881,43 @@ mod exec {
         image[header + 32..header + 40].copy_from_slice(&size);
         image[header + 40..header + 48].copy_from_slice(&size);
         image
+    }
+    #[test]
+    fn execs_reads_of_its_files_count_in_io() {
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/ok", &via_ld),
+            ("/ld", &linker),
+            ("/s", b"#!/child\n"),
+            ("/text", b"#!/bad\n"),
+            ("/bad", b"bad"),
+        ]);
+        let counted = |k: &mut Kernel, t: &mut Thread, path: &[u8], ret: u64| {
+            let before = k.group.io(Some(t.tid));
+            assert_eq!(run(k, t, &m, path), ret);
+            let after = k.group.io(Some(t.tid));
+            (after.rchar - before.rchar, after.syscr - before.syscr)
+        };
+        // The script's first bytes, then its interpreter's 256, and that
+        // one's two program headers.
+        assert_eq!(counted(&mut k, &mut t, b"/s", 0), (9 + 256 + 112, 3));
+        // The program's first bytes, its program headers and its
+        // interpreter's name; the interpreter's ELF header and its program
+        // headers.
+        assert_eq!(
+            counted(&mut k, &mut t, b"/ok", 0),
+            (256 + 112 + 4 + 64 + 112, 5)
+        );
+        // A failed exec counts what it read.
+        assert_eq!(
+            counted(&mut k, &mut t, b"/text", Errno(8).to_syscall_return()),
+            (7 + 3, 2)
+        );
+        // None of it is a read or write the guest made.
+        let io = k.group.io(Some(t.tid));
+        assert_eq!((io.wchar, io.syscw), (0, 0));
     }
     /// Opens `path` with `flags` in `k`, as `open(2)` does.
     fn open(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &[u8], flags: u64) -> u64 {

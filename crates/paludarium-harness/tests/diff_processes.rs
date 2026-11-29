@@ -757,6 +757,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_ext_ack_routes => ("ext-ack-routes", "process", root),
         processes_fault_around => ("fault-around", "process"),
+        processes_fault_order => ("fault-order", "process"),
         processes_fd_attributes => ("fd-attributes", "process"),
         processes_fifo => ("fifo", "process"),
         // Changes IDs as root.
@@ -813,7 +814,6 @@ mod linux {
         processes_io_uring_poll => ("io-uring-poll", "process"),
         processes_io_uring_poll_add => ("io-uring-poll-add", "process"),
         processes_io_uring_recv_waitall => ("io-uring-recv-waitall", "process"),
-        processes_fault_order => ("fault-order", "process"),
         processes_io_uring_restrictions => ("io-uring-restrictions", "process"),
         processes_io_uring_ring_fds => ("io-uring-ring-fds", "process"),
         processes_io_uring_ring_poll => ("io-uring-ring-poll", "process"),

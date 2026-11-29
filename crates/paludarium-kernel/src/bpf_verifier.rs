@@ -3873,16 +3873,23 @@ mod tests {
         assert_eq!(r.line, "The sequence of 8193 jumps is too complex.");
     }
 
-    /// `r2 = skb->len`, then `forks` times `if r2 & 1 goto +1` over one
-    /// instruction: `r0 += 1`, so that no two paths meet in the same
-    /// state, or `r3 = 1` after `r3 = 1`, so that both ways meet in one;
-    /// then a call of a function that forks the same way `inner` times,
-    /// and `exit`; the function's instructions come after. Every jump is walked both ways.
+    /// A program whose paths fork, every jump walked both ways:
+    /// - `r2 = skb->len`, a value the verifier does not know;
+    /// - `forks` times `if r2 & 1 goto +1`, over `r3 = 1` when `meet`
+    ///   (R3 is 1 already, so both ways meet in one state), or else over
+    ///   `r0 |= 1` after `r0 <<= 1` (R0 is then different on each path,
+    ///   so no two meet);
+    /// - a call of a function, placed after the main program's `exit`,
+    ///   that forks `inner` times the same way. Its paths meet in either
+    ///   case, as the call clears the caller's R0.
     fn forks(forks: usize, inner: usize, meet: bool) -> Vec<Insn> {
         let fork = |p: &mut Vec<Insn>, n: usize| {
             for _ in 0..n {
+                if !meet {
+                    p.push(i(0x67, 0, 0, 0, 1));
+                }
                 p.push(i(0x45, 2, 0, 1, 1));
-                p.push(if meet { mov(3, 1) } else { i(0x07, 0, 0, 0, 1) });
+                p.push(if meet { mov(3, 1) } else { i(0x47, 0, 0, 0, 1) });
             }
         };
         let mut p = vec![mov(0, 0), mov(3, 1), ldx(0x61, 2, 1, 0)];
@@ -3924,13 +3931,13 @@ mod tests {
         assert_eq!(
             got,
             [
-                "4 2 false: ok 305",
+                "4 2 false: ok 368",
                 "4 2 true: ok 305",
-                "12 3 false: ok 143361",
+                "12 3 false: ok 176128",
                 "12 3 true: ok 143361",
                 "14 0 true: ok 114689",
                 "16 0 true: ok 458753",
-                "16 0 false: ok 458753",
+                "16 0 false: ok 524288",
                 "17 0 true: ok 917505",
                 "20 2 true: Errno(7) BPF program is too large. Processed 1000001 insn",
                 "20 2 false: Errno(7) BPF program is too large. Processed 1000001 insn",

@@ -468,6 +468,8 @@ mod linux {
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
         copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
+        copy_out_recv => ("copy-out-recv", "copy-out"),
+        copy_out_recvmmsg => ("copy-out-recvmmsg", "copy-out"),
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),

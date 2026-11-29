@@ -414,6 +414,170 @@ static int case_recvmsg(void) {
     return 0;
 }
 
+/* What is left to read on fd, and what the call before gave. */
+static void rest(int fd, const char *name, long r, const char *at, const char *want, int n) {
+    char next[32];
+    long more = recv(fd, next, sizeof next, MSG_DONTWAIT);
+    printf("%s=%ld wrote=%d next=%.*s\n", name, r, same(at, want, n), more > 0 ? (int)more : 0,
+           next);
+}
+
+/* recv(2) of each AF_UNIX kind into a buffer that runs into the page. A
+ * stream copies send by send: the one the fault lands in writes its bytes
+ * up to it but stays, and the call gives what came before (EFAULT for
+ * none). A datagram or packet is taken: its bytes up to the fault are
+ * written, and it is lost, with its descriptors. A buffer whose hole lies
+ * past the data copies it all. */
+static int case_recv(void) {
+    char *end = edge();
+    int s[2], d[2], q[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) || socketpair(AF_UNIX, SOCK_DGRAM, 0, d) ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET, 0, q))
+        return 110;
+
+    send(s[0], "abcdefgh", 8, 0);
+    rest(s[1], "stream one", result(recv(s[1], end - 4, 8, 0)), end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    send(s[0], "abcd", 4, 0);
+    send(s[0], "efgh", 4, 0);
+    rest(s[1], "stream second", result(recv(s[1], end - 6, 8, 0)), end - 6, "abcdefgh", 6);
+    memset(end - 16, 0xaa, 16);
+    send(s[0], "abcd", 4, 0);
+    send(s[0], "efgh", 4, 0);
+    rest(s[1], "stream boundary", result(recv(s[1], end - 4, 8, 0)), end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    send(s[0], "ab", 2, 0);
+    rest(s[1], "stream short", result(recv(s[1], end - 4, 8, 0)), end - 4, "ab", 2);
+    memset(end - 16, 0xaa, 16);
+    send(s[0], "abcdefgh", 8, 0);
+    rest(s[1], "stream peek", result(recv(s[1], end - 4, 8, MSG_PEEK)), end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+
+    /* Two iovecs, the second in the hole; on EFAULT neither msg_namelen
+     * nor msg_flags is written. */
+    char head[3], name[16];
+    struct iovec two[2] = {{head, sizeof head}, {end - 2, 5}};
+    struct msghdr m = {.msg_name = name, .msg_namelen = 77, .msg_iov = two, .msg_iovlen = 2};
+    m.msg_flags = 0x5555;
+    send(s[0], "abcdefgh", 8, 0);
+    long r = result(recvmsg(s[1], &m, 0));
+    printf("stream iovecs=%ld head=%d tail=%d namelen=%u flags=%#x\n", r, same(head, "abc", 3),
+           same(end - 2, "de", 2), m.msg_namelen, m.msg_flags);
+    rest(s[1], "stream iovecs-after", 0, end, "", 0);
+    memset(end - 16, 0xaa, 16);
+
+    /* A send that passed a descriptor stays whole: nothing is installed. */
+    int free_fd = lowest();
+    char rights[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {"abcd", 4};
+    struct msghdr out = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = rights,
+                         .msg_controllen = sizeof rights};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&out);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &q[0], sizeof(int));
+    if (sendmsg(s[0], &out, 0) != 4) return 111;
+    r = result(recv(s[1], end - 2, 8, 0));
+    printf("stream rights=%ld wrote=%d installed=%d\n", r, same(end - 2, "ab", 2),
+           lowest() != free_fd);
+    char back[CMSG_SPACE(sizeof(int))], data[8];
+    struct iovec in = {data, sizeof data};
+    struct msghdr again = {.msg_iov = &in, .msg_iovlen = 1, .msg_control = back,
+                           .msg_controllen = sizeof back};
+    r = result(recvmsg(s[1], &again, MSG_DONTWAIT));
+    printf("stream rights-after=%ld data=%d controllen=%zu\n", r, same(data, "abcd", 4),
+           (size_t)again.msg_controllen);
+    if (again.msg_controllen) {
+        int fd;
+        memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&again)), sizeof fd);
+        close(fd);
+    }
+    memset(end - 16, 0xaa, 16);
+
+    send(d[0], "abcdefgh", 8, 0);
+    send(d[0], "two", 3, 0);
+    socklen_t alen = 99;
+    char from[16];
+    r = result(recvfrom(d[1], end - 4, 8, 0, (struct sockaddr *)from, &alen));
+    printf("datagram addrlen=%u\n", alen);
+    rest(d[1], "datagram one", r, end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    send(d[0], "ab", 2, 0);
+    rest(d[1], "datagram short", result(recv(d[1], end - 4, 8, 0)), end - 4, "ab", 2);
+    memset(end - 16, 0xaa, 16);
+    send(d[0], "abcdefgh", 8, 0);
+    rest(d[1], "datagram peek", result(recv(d[1], end - 4, 8, MSG_PEEK)), end - 4, "abcdefgh",
+         4);
+    memset(end - 16, 0xaa, 16);
+
+    /* A datagram that passed a descriptor is lost with it. */
+    free_fd = lowest();
+    out.msg_controllen = sizeof rights;
+    if (sendmsg(d[0], &out, 0) != 4) return 112;
+    send(d[0], "two", 3, 0);
+    char control[CMSG_SPACE(sizeof(int))];
+    struct iovec hole = {end - 2, 8};
+    struct msghdr lost = {.msg_iov = &hole, .msg_iovlen = 1, .msg_control = control,
+                          .msg_controllen = sizeof control};
+    r = result(recvmsg(d[1], &lost, 0));
+    printf("datagram rights=%ld controllen=%zu installed=%d\n", r, (size_t)lost.msg_controllen,
+           lowest() != free_fd);
+    rest(d[1], "datagram rights-after", 0, end, "", 0);
+    memset(end - 16, 0xaa, 16);
+
+    send(q[0], "abcdefgh", 8, 0);
+    send(q[0], "two", 3, 0);
+    rest(q[1], "packet one", result(recv(q[1], end - 4, 8, 0)), end - 4, "abcdefgh", 4);
+    for (int i = 0; i < 2; i++) {
+        close(s[i]);
+        close(d[i]);
+        close(q[i]);
+    }
+    return 0;
+}
+
+/* recvmmsg's msg_len, put after each message is taken: one that faults
+ * loses that message; after a message it becomes the pending error
+ * (sk_err) and the count so far is returned, for the first it is the
+ * call's EFAULT. struct mmsghdr is 64 bytes, msg_len at 56. */
+static int case_recvmmsg(void) {
+    char *end = edge();
+    int d[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, d)) return 113;
+    char bufs[2][8];
+    struct iovec iov[2] = {{bufs[0], 8}, {bufs[1], 8}};
+    struct mmsghdr *vec = (struct mmsghdr *)(end - 56 - sizeof(struct mmsghdr));
+    for (int i = 0; i < 2; i++) {
+        memset(&vec[i].msg_hdr, 0, sizeof vec[i].msg_hdr);
+        vec[i].msg_hdr.msg_iov = &iov[i];
+        vec[i].msg_hdr.msg_iovlen = 1;
+    }
+    send(d[0], "one", 3, 0);
+    send(d[0], "two", 3, 0);
+    send(d[0], "three", 5, 0);
+    long r = result(syscall(SYS_recvmmsg, d[1], vec, 2, MSG_DONTWAIT, NULL));
+    char next[8];
+    long pending = result(recv(d[1], next, sizeof next, MSG_DONTWAIT));
+    long after = result(recv(d[1], next, sizeof next, MSG_DONTWAIT));
+    printf("recvmmsg second=%ld len=%u first=%.3s pending=%ld after=%ld next=%.*s\n", r,
+           vec[0].msg_len, bufs[0], pending, after, after > 0 ? (int)after : 0, next);
+
+    struct mmsghdr *first = (struct mmsghdr *)(end - 56);
+    memset(&first->msg_hdr, 0, sizeof first->msg_hdr);
+    first->msg_hdr.msg_iov = &iov[0];
+    first->msg_hdr.msg_iovlen = 1;
+    send(d[0], "one", 3, 0);
+    send(d[0], "two", 3, 0);
+    r = result(syscall(SYS_recvmmsg, d[1], first, 2, MSG_DONTWAIT, NULL));
+    after = result(recv(d[1], next, sizeof next, MSG_DONTWAIT));
+    printf("recvmmsg first=%ld after=%ld next=%.*s\n", r, after, after > 0 ? (int)after : 0,
+           next);
+    close(d[0]);
+    close(d[1]);
+    return 0;
+}
+
 /* socketpair as __sys_socketpair: flags (EINVAL), both descriptors
  * (EMFILE), each number stored (EFAULT), and only then the sockets. */
 static int case_socketpair(void) {
@@ -482,6 +646,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-getsockopt")) return case_getsockopt();
     if (!strcmp(mode, "copy-out-read")) return case_read();
     if (!strcmp(mode, "copy-out-readlink")) return case_readlink();
+    if (!strcmp(mode, "copy-out-recv")) return case_recv();
+    if (!strcmp(mode, "copy-out-recvmmsg")) return case_recvmmsg();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     return 99;

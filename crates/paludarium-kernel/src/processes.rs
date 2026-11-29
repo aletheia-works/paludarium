@@ -526,7 +526,9 @@ impl Processes {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         let mut threads = 0;
-        for entry in entries.values() {
+        // A zombie's threads have left its group, and it is skipped too as
+        // the other readers skip one whose published memory outlives it.
+        for entry in entries.values().filter(|entry| entry.status.is_none()) {
             for &(tid, _) in entry.group.threads().iter() {
                 let Some(view) = entry.group.public(tid).and_then(|public| public.memory) else {
                     continue;

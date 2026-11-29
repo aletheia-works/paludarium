@@ -854,6 +854,18 @@ mod process {
         assert_eq!(take_sigchld(&mut k, &mut t, &m), (17, [1, ct.tid, 0]));
     }
     #[test]
+    fn a_zombie_has_no_memory_or_kernel_stack_in_meminfo() {
+        let (mut k, mut t, m) = setup();
+        syscall(&mut k, &mut t, &m, 39, [0; 6]);
+        let (_, before) = k.processes.memories();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        syscall(&mut c, &mut ct, &cm, 39, [0; 6]);
+        assert_eq!(k.processes.memories().1, before + 1);
+        // Not yet waited for, it is a zombie.
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(k.processes.memories().1, before);
+    }
+    #[test]
     fn ignored_sigchld_reaps_children_at_once() {
         let (k, mut t, m) = setup();
         let mut k = k.with_task_limit(3);

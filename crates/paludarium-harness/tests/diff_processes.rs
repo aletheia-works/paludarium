@@ -463,6 +463,7 @@ mod linux {
         command_status => ("status", "command"),
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
+        copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),

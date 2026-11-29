@@ -265,13 +265,15 @@ verified.
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
   a new mode of `/dev` itself is not checked when a path goes through it,
-  and an open `/dev` directory's `fstat` shows it as it was when opened. A
-  new mode or owner of `/proc` or `/proc`'s system-wide files, which only
-  root may give these files of root's, is `EPERM`, where Linux keeps it,
-  and times set on them are not kept: their `stat` shows the times they
-  had. Removing or
-  renaming a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`,
-  where Linux gives `EPERM`.
+  and an open `/dev` directory's `fstat` shows it as it was when opened.
+  Only the modification time is kept: their `stat` shows it as the access
+  and change times too, where Linux keeps the access time given and sets
+  the change time to the time of each change. A new mode or owner of
+  `/proc` or `/proc`'s system-wide files, which only root may give these
+  files of root's, is `EPERM`, where Linux keeps it, and times set on them
+  are not kept: their `stat` shows the times they had. Removing or renaming
+  a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`, where
+  Linux gives `EPERM`.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -400,12 +402,21 @@ verified.
 - **Mappings that grow down**: `RLIMIT_AS` does not stop the growth of
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
-- **Copy-outs that run into an unmapped page, in part**: `read` and
-  `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64` and `bpf`'s test runs write the part before the
-  page that faults, as Linux's `copy_to_user` does. Most other calls write
-  their output whole or not at all, so one that faults leaves the part
-  before the fault unwritten, where Linux has written it.
+- **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
+  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64` and
+  `bpf`'s test runs write the part before the page that faults, as Linux's
+  `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
+  pipe or a regular file, `/proc`'s included, giving the bytes copied and
+  moving the file position by them alone; a seq file keeps the rest for the
+  next read. `/proc`'s files with read operations of their own (`cmdline`,
+  `environ`, `mem`, `pagemap`, `/proc/sys`, `oom_adj`, `coredump_filter`,
+  `sessionid` and the like) give `EFAULT` before reading and keep their
+  position. Linux gives `EFAULT` for most of them too, but moves a
+  `/proc/sys` file's position past what it read, and copies `oom_adj`,
+  `coredump_filter` and `sessionid` out in part. Other kinds of file, and
+  most other calls, write their output whole or not at all, so one that
+  faults leaves the part before the fault unwritten, where Linux has
+  written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   `execve`'s loader fills the pages of the program's segments

@@ -1828,6 +1828,31 @@ static void see_leader_throttled(const uint64_t *record, void *with) {
     if ((uint32_t)record[0] == RECORD_THROTTLE && record[2] == l->id) l->throttled = 1;
 }
 
+/* The records in the buffer of a group's leader that samples itself,
+   slower than a member whose throttling stops the group: its own samples,
+   THROTTLE and UNTHROTTLE, which should alternate from a THROTTLE. */
+struct sampling_leader {
+    uint64_t id;
+    int samples, throttles, unthrottles, in_order, others;
+};
+
+static void see_sampling_leader(const uint64_t *record, void *with) {
+    struct sampling_leader *l = with;
+    uint32_t type = (uint32_t)record[0];
+    if (type == RECORD_SAMPLE) {
+        l->samples++;
+    } else if ((type == RECORD_THROTTLE || type == RECORD_UNTHROTTLE) && record[2] == l->id) {
+        int throttle = type == RECORD_THROTTLE;
+        if (throttle != (l->throttles == l->unthrottles)) l->in_order = 0;
+        if (throttle)
+            l->throttles++;
+        else
+            l->unthrottles++;
+    } else {
+        l->others++;
+    }
+}
+
 /* Throttling, with kernel.perf_event_max_sample_rate at 1: one interrupt
    of an event a tick throttles it. Only the harness runs this case on
    Linux, and only where it is allowed to change the sysctl (CI); the case
@@ -1931,7 +1956,36 @@ static int case_throttle(void) {
         alone_all = value[2] * 10 >= running[2] * 9;
         each_record(leader_page, &l.tail, see_leader_throttled, &l);
     }
+    /* A leader that samples is stopped with its group too: a member that
+       samples every 10 us throttles the group at its first interrupt of
+       each tick, and both start again with a whole period at the next
+       tick, or when the thread runs again (event_sched_in), so the
+       leader's period of 500 us never passes. Its buffer gets the
+       group's THROTTLE and UNTHROTTLE records and none of its samples. */
+    struct attr slow = software(0);
+    slow.sample_period = 500000;
+    slow.sample_type = SAMPLE_TID;
+    slow.flags |= DISABLED;
+    int sampling_leader = (int)open_event(&slow, 0, -1, -1, 0);
+    struct attr fast = software(0);
+    fast.sample_period = 10000;
+    fast.sample_type = SAMPLE_TID;
+    int fast_member = (int)open_event(&fast, 0, -1, sampling_leader, 0);
+    void *sampling_page = NULL;
+    struct sampling_leader sl = {.in_order = 1};
+    int sampled = sampling_leader >= 0 && fast_member >= 0 &&
+                  map_event(sampling_leader, 9, PROT_READ | PROT_WRITE, MAP_SHARED, 0, &sampling_page) == 0;
+    if (sampled) {
+        ioctl(sampling_leader, IOC_ID, &sl.id);
+        ioctl(sampling_leader, IOC_ENABLE, 0);
+        spin_cpu(20000000L);
+        ioctl(sampling_leader, IOC_DISABLE, 0);
+        uint64_t sl_tail = 0;
+        each_record(sampling_page, &sl_tail, see_sampling_leader, &sl);
+    }
     say("restored %d", write_sysctl(RATE, saved));
+    say("sampling leader: opened %d samples %d throttled %d unthrottled %d in order %d others %d", sampled,
+        sl.samples, sl.throttles > 0, sl.unthrottles > 0, sl.in_order, sl.others);
     say("mapped %d", mapped);
     say("group: opened %d leader stopped %d member stopped %d alone counts all %d", grouped,
         leader_stopped, member_stopped, alone_all);

@@ -3055,6 +3055,62 @@ fn posix_timer_pending_signal_made_ignored_is_kept_aside() {
     set_handler(&mut f, 10, 0x1000);
     assert_eq!(take_usr1(&mut f), Ok(0));
 }
+/// A SIGUSR1 timer on the monotonic clock for thread 1 (`SIGEV_THREAD_ID`),
+/// its ID 0, with value 7.
+fn usr1_thread_timer(f: &mut Fixture) {
+    let (sev, id) = (DATA + 0x40, DATA);
+    f.host
+        .set_clock(paludarium_host::ClockId::Monotonic, 1_000_000_000);
+    f.mem.write_u64(GuestAddr(sev), 7).unwrap();
+    f.mem.write_u64(GuestAddr(sev + 8), 4 << 32 | 10).unwrap();
+    f.mem.write_u64(GuestAddr(sev + 16), 1).unwrap();
+    assert_eq!(f.ret(nr::TIMER_CREATE, &[1, sev, id]), 0);
+}
+/// A thread's timer keeps its ignored signal aside as a process's does:
+/// each expiry Linux's `prepare_signal` drops is kept, not queued to the
+/// thread's inbox, and `sigaction` queues it there again.
+#[test]
+fn posix_thread_timer_ignored_signal_is_kept_aside_until_unignored() {
+    let mut f = fixture();
+    let spec = DATA + 0x100;
+    usr1_thread_timer(&mut f);
+    set_handler(&mut f, 10, 1);
+    timer_spec(&mut f, spec, 10_000_000, 10_000_000);
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, spec, 0]), 0);
+    expire_at(&mut f, 1_035_000_000);
+    expire_at(&mut f, 1_055_000_000);
+    f.thread.state.signal_mask = 1 << 9;
+    assert_eq!(take_usr1(&mut f), Err(errno(Errno::EAGAIN)));
+    assert_eq!(f.ret(nr::TIMER_GETOVERRUN, &[0]), 4);
+    set_handler(&mut f, 10, 0x1000);
+    assert_eq!(take_usr1(&mut f), Ok(4));
+    assert_eq!(take_usr1(&mut f), Err(errno(Errno::EAGAIN)));
+}
+/// One that waits in the thread's inbox when `sigaction` makes it ignored
+/// is taken away from there and kept aside; while the thread blocks it, the
+/// next expiry moves it back, its overrun counted.
+#[test]
+fn posix_thread_timer_signal_in_the_inbox_made_ignored_is_kept_aside() {
+    let mut f = fixture();
+    let spec = DATA + 0x100;
+    usr1_thread_timer(&mut f);
+    f.thread.state.signal_mask = 1 << 9;
+    timer_spec(&mut f, spec, 10_000_000, 10_000_000);
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, spec, 0]), 0);
+    expire_at(&mut f, 1_015_000_000);
+    set_handler(&mut f, 10, 1);
+    let pending = DATA + 0x500;
+    assert_eq!(f.ret(nr::RT_SIGPENDING, &[pending, 8]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(pending)).unwrap() & 1 << 9, 0);
+    expire_at(&mut f, 1_025_000_000);
+    assert_eq!(take_usr1(&mut f), Ok(1));
+    // Unblocked, the next one goes aside until the handler is set.
+    f.thread.state.signal_mask = 0;
+    expire_at(&mut f, 1_035_000_000);
+    f.thread.state.signal_mask = 1 << 9;
+    set_handler(&mut f, 10, 0x1000);
+    assert_eq!(take_usr1(&mut f), Ok(0));
+}
 #[test]
 fn sigtimedwait_takes_blocked_process_signals_and_times_out() {
     let mut f = fixture();

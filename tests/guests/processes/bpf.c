@@ -2024,7 +2024,8 @@ static int case_pin(void) {
 /* bpf-copy-out: the verifier's log, map batches, one element's lookup,
    next key and lookup and delete, and a map's info written to buffers
    that end at an unmapped page. copy_to_user writes the bytes up to the page
-   that faults, and the call is EFAULT. */
+   that faults, and the call is EFAULT; the info is read in first, so it is
+   EFAULT with nothing written. */
 static unsigned char *edge(void) {
     long page = sysconf(_SC_PAGESIZE);
     unsigned char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2179,6 +2180,16 @@ static int case_copy_out(void) {
     r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
     say("info %ld whole=%ld written=%d start=%d len=%u", r, whole_info, written(end, 12),
         !memcmp(end - 12, &mi, 12), q.info.info_len);
+    /* The caller's info is read in first: what the map has nothing for
+       (no BTF, not offloaded) keeps the caller's bytes. */
+    memset(&mi, 0x5a, sizeof mi);
+    q.info.info_len = sizeof mi;
+    q.info.info = (uintptr_t)&mi;
+    r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
+    printf("info kept %ld type=%u name=%s", r, mi.type, mi.name);
+    hex("rest", (const unsigned char *)&mi.ifindex, 40);
+    hex("extra", (const unsigned char *)&mi.map_extra, 8);
+    say("");
     memset(end - 16, 0xaa, 16);
     r = elem(MAP_LOOKUP_AND_DELETE_ELEM, hash, &key, end - 4, 0);
     printf("take %ld", r);

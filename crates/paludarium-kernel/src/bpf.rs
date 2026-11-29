@@ -2336,7 +2336,8 @@ fn hash_lookup_batch(
 /// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`:
 /// no descriptor is `EBADFD`, one of no map `EINVAL`; bytes past
 /// `struct bpf_map_info` that are not 0, or more than a page, are `E2BIG`;
-/// the structure, up to the length asked for, and that length go back.
+/// the caller's structure is read in, up to the length asked for, and
+/// what the map fills in goes back over it, with that length.
 fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     /// `offsetofend(struct bpf_map_info, hash_size)`, and its size.
     const KNOWN: usize = 100;
@@ -2362,19 +2363,13 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         }
     }
     let len = len.min(SIZE);
+    // The caller's info is read in first, up to the length: a field it
+    // gives nothing for keeps what the caller put there.
     let mut info = [0u8; SIZE];
-    if len >= 96 {
-        c.mem
-            .read(GuestAddr(uinfo.wrapping_add(88)), &mut info[88..96])
-            .map_err(|_| Errno::EFAULT)?;
-    }
-    if len >= KNOWN {
-        c.mem
-            .read(GuestAddr(uinfo.wrapping_add(96)), &mut info[96..100])
-            .map_err(|_| Errno::EFAULT)?;
-    }
+    c.mem
+        .read(GuestAddr(uinfo), &mut info[..len])
+        .map_err(|_| Errno::EFAULT)?;
     let (hash, hash_size) = (word(&info, 88), half(&info, 96));
-    info.fill(0);
     let fields = [
         map.kind,
         map.id,

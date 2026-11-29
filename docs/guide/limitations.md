@@ -417,7 +417,7 @@ verified.
 - **Copy-outs that run into an unmapped page, in part**: `read` and
   `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
   `getdents`, `getdents64`, `bpf`'s test runs, verifier log, map
-  lookups, next keys, lookups and deletes, batches and map info, AF_UNIX
+  lookups, next keys, lookups and deletes and batches, AF_UNIX
   sockets' `getsockopt`, and the addresses and control messages of
   `recvmsg` and `recvfrom` write the part before the page that faults, as
   Linux's `copy_to_user` does. Most other calls write

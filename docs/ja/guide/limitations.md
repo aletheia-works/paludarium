@@ -348,7 +348,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マッピングが伸びること（[機能](./features#system-calls)）も止めません。
 - **マップされていないページにかかる書き出し、一部**：`read` と `readv`、`process_vm_readv`、
   inotify の読み込み、`getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、
-  検証器のログ、マップの検索、次のキー、検索して削除、バッチ、マップの情報、AF_UNIX のソケットの
+  検証器のログ、マップの検索、次のキー、検索して削除、バッチ、AF_UNIX のソケットの
   `getsockopt`、`recvmsg` と `recvfrom` のアドレスと制御メッセージは、
   Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。ほかの多くの呼び出しは
   出力を丸ごと書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux では

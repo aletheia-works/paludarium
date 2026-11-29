@@ -5707,9 +5707,11 @@ kernel.
   device number.
 
 - **Pseudo-terminals**, as Linux's devpts, `pty.c` and N_TTY line discipline
-  make them. Each open of `/dev/ptmx` (5:2, mode 0666, root's and group 5, `tty`,
-  as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 and root's) makes a pair whose slave is `/dev/pts/<n>`, the lowest
-  free number: a character device (136:n, mode 0620, group 5, owned by
+  make them. Each open of `/dev/ptmx` (5:2, mode 0666, root's and group 5,
+  `tty`, as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 and
+  root's, which without `CAP_DAC_OVERRIDE` opens with `EACCES`) makes a
+  pair, whose master's `fstat` is the node it was opened through, and whose
+  slave is `/dev/pts/<n>`, the lowest free number: a character device (136:n, mode 0620, group 5, owned by
   the opener) that `/dev/pts` lists while the master is open. The slave is
   locked until `TIOCSPTLCK` unlocks it, which with `TIOCGPTN` and
   `TIOCGPTLCK` makes `posix_openpt`, `grantpt`, `unlockpt`, `ptsname` and

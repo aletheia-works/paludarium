@@ -1467,6 +1467,9 @@ pub(crate) fn set_slave(
 pub(crate) struct Master {
     terminal: Arc<Terminal>,
     flags: AtomicU32,
+    /// Opened through devpts's own `/dev/pts/ptmx`, whose node its `fstat`
+    /// shows, rather than through `/dev/ptmx`.
+    devpts: bool,
 }
 impl Drop for Master {
     /// `pty_close` of the master: the slave hangs up, its name goes, and
@@ -1503,9 +1506,13 @@ impl Slave {
     }
 }
 
-/// Opens `/dev/ptmx`: a new pair, whose locked slave's number `TIOCGPTN`
-/// gives.
-pub(crate) fn open_master(c: &mut Context<'_>, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+/// Opens `/dev/ptmx`, or with `devpts` `/dev/pts/ptmx`: a new pair, whose
+/// locked slave's number `TIOCGPTN` gives.
+pub(crate) fn open_master(
+    c: &mut Context<'_>,
+    flags: u32,
+    devpts: bool,
+) -> Result<Arc<dyn FileHandle>, Errno> {
     let terminal =
         c.files
             .devpts
@@ -1513,6 +1520,7 @@ pub(crate) fn open_master(c: &mut Context<'_>, flags: u32) -> Result<Arc<dyn Fil
     Ok(Arc::new(Master {
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
+        devpts,
     }))
 }
 
@@ -2604,8 +2612,12 @@ impl FileHandle for Master {
     fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
         Err(Errno(29))
     }
+    /// The node it was opened through, as Linux's `fstat` reads the
+    /// inode of the path `ptmx_open` opened.
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(ptmx_stat(false))
+        Ok(crate::devices::stat(crate::devices::Entry::Ptmx {
+            devpts: self.devpts,
+        }))
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)

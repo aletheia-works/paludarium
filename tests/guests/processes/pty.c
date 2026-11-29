@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -1382,6 +1383,45 @@ static int case_vhangup(void) {
     return 0;
 }
 
+/* A master shows the node it was opened through: /dev/ptmx, root's and the
+   tty group's, or devpts's own ptmx, root's with mode 0. Root opens both;
+   another user may open only /dev/ptmx. */
+static void show_master(const char *path) {
+    struct stat node, master;
+    if (stat(path, &node)) {
+        say("stat %s errno %d", path, errno);
+        return;
+    }
+    int m = open(path, O_RDWR | O_NOCTTY);
+    if (m < 0) {
+        say("open %s errno %d", path, errno);
+        return;
+    }
+    fstat(m, &master);
+    say("master %s %u %u %o same %d %d %d %d", path, (unsigned)master.st_uid,
+        (unsigned)master.st_gid, (unsigned)(master.st_mode & 07777),
+        master.st_ino == node.st_ino, master.st_dev == node.st_dev,
+        master.st_mode == node.st_mode, master.st_rdev == node.st_rdev);
+    close(m);
+}
+static int case_ptmx_owner(void) {
+    show_master("/dev/ptmx");
+    show_master("/dev/pts/ptmx");
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(90);
+        show_master("/dev/ptmx");
+        show_master("/dev/pts/ptmx");
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    say("child %d", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     /* A case that waits for good ends with what it printed so far. */
@@ -1396,6 +1436,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pty-packet")) return case_packet();
     if (!strcmp(mode, "pty-termio")) return case_termio();
     if (!strcmp(mode, "pty-proc-stat")) return case_proc_stat();
+    if (!strcmp(mode, "pty-ptmx-owner")) return case_ptmx_owner();
     if (!strcmp(mode, "pty-async")) return case_async();
     if (!strcmp(mode, "pty-vhangup")) return case_vhangup();
     return 2;

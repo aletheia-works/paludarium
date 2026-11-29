@@ -8497,7 +8497,17 @@ fn open_path(
             {
                 return Err(Errno::ENOTDIR);
             }
-            crate::devices::Entry::Ptmx { .. } => crate::pty::open_master(c, flags)?,
+            // `may_open`'s `inode_permission` for the access asked, which
+            // devpts's own ptmx, of mode 0, refuses a user without
+            // `CAP_DAC_OVERRIDE`.
+            crate::devices::Entry::Ptmx { devpts } => {
+                crate::permissions::permission(
+                    &c.process.credentials,
+                    &crate::devices::stat(entry),
+                    open_mask(flags),
+                )?;
+                crate::pty::open_master(c, flags, devpts)?
+            }
             crate::devices::Entry::Slave(Some(n)) => crate::pty::open_named(c, n, flags)?,
             // No controlling terminal here, in the session outside the
             // emulator: the host's `/dev/tty` where a mount shows it, else
@@ -8526,15 +8536,10 @@ fn open_path(
             // `may_open`'s `inode_permission` for the access asked: the
             // node is root's, of mode 0600.
             crate::devices::Entry::Userfaultfd => {
-                let mask = match flags & 3 {
-                    0 => crate::permissions::MAY_READ,
-                    1 => crate::permissions::MAY_WRITE,
-                    _ => crate::permissions::MAY_READ | crate::permissions::MAY_WRITE,
-                };
                 crate::permissions::permission(
                     &c.process.credentials,
                     &crate::devices::stat(entry),
-                    mask,
+                    open_mask(flags),
                 )?;
                 Arc::new(crate::userfaultfd::Device::new(flags))
             }

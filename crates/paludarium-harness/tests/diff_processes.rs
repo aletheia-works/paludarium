@@ -1199,6 +1199,8 @@ mod linux {
         pty_open => ("pty-open", "pty"),
         pty_packet => ("pty-packet", "pty"),
         pty_proc_stat => ("pty-proc-stat", "pty"),
+        // Root opens devpts's own ptmx, whose mode is 0.
+        pty_ptmx_owner => ("pty-ptmx-owner", "pty", root),
         pty_raw => ("pty-raw", "pty"),
         pty_session => ("pty-session", "pty"),
         pty_signals => ("pty-signals", "pty"),

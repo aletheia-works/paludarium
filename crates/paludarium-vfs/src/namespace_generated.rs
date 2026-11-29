@@ -242,17 +242,26 @@ impl NamespacedFs {
     /// of a generated file system of type `kind` (its root at that file
     /// system's root) whose locked flags a new one with the mount flags
     /// `flags` keeps (read-only, the access-time ones), and the flags'
-    /// locks it has, which the new mount takes. A namespace whose owner is
-    /// not the first user namespace mounts a new one only then
-    /// (`mount_too_revealing`).
+    /// locks it has, which the new mount takes. A mount that a locked one
+    /// covers part of is not wholly there: none of the generated
+    /// directories is one Linux leaves empty for a mount
+    /// (`is_empty_dir_inode`). A namespace whose owner is not the first
+    /// user namespace mounts a new one only then (`mount_too_revealing`).
     #[must_use]
     pub fn fully_visible(&self, kind: &str, flags: u32) -> Option<u32> {
         use mount_flags as mnt;
-        self.table.snapshot().iter().find_map(|e| {
+        let entries = self.table.snapshot();
+        entries.iter().find_map(|e| {
             let Backing::Generated(fs) = &e.backing else {
                 return None;
             };
             if fs.0.kind != kind || e.root != b"/" || detached(&e.point) {
+                return None;
+            }
+            let covered = entries
+                .iter()
+                .any(|child| child.parent == e.id() && child.id() != e.id() && child.locked);
+            if covered {
                 return None;
             }
             if e.locks & mnt::LOCK_READONLY != 0 && flags & mnt::READONLY == 0 {

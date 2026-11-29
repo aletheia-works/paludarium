@@ -87,7 +87,13 @@
 //! `/proc/sys/kernel` also shows the names of the UTS namespace of who
 //! reads or writes ([`Uts`]), as `kernel/utsname_sysctl.c` has them: strings
 //! (`proc_dostring`), of which only root may write `hostname` and
-//! `domainname`.
+//! `domainname`; and `pid_max`, of the opener's own PID namespace, as
+//! `kernel/pid.c` registers one for each: an `int` from 301 to 4194304
+//! (`proc_dointvec_minmax`), of mode 0644, which belongs to the root of the
+//! user namespace that owns the PID namespace, and which that root, or
+//! whoever has `CAP_SYS_ADMIN` over it, may open to write
+//! (`pid_table_root_permissions`), below which the namespace hands out its
+//! numbers ([`crate::namespaces::next_number`]).
 //!
 //! `/proc/sys/vm` has `unprivileged_userfaultfd`, the machine's as the perf
 //! ones are, 0 or 1 (`proc_dointvec_minmax`), which lets [`crate::userfaultfd`]
@@ -477,7 +483,7 @@ pub(crate) enum Kernel {
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
 /// name).
-const KERNEL: [(&[u8], Entry); 25] = [
+const KERNEL: [(&[u8], Entry); 26] = [
     (b"arch", Entry::Uts(Uts::Arch)),
     (b"auto_msgmni", Entry::Kernel(Kernel::AutoMsgmni)),
     (b"cap_last_cap", Entry::Constant(Constant::CapLastCap)),
@@ -506,6 +512,7 @@ const KERNEL: [(&[u8], Entry); 25] = [
         b"perf_event_paranoid",
         Entry::Kernel(Kernel::PerfEventParanoid),
     ),
+    (b"pid_max", Entry::PidMax),
     (b"sem", Entry::Kernel(Kernel::Sem)),
     (b"sem_next_id", Entry::Kernel(Kernel::SemNextId)),
     (b"shm_next_id", Entry::Kernel(Kernel::ShmNextId)),
@@ -968,6 +975,8 @@ pub(crate) enum Entry {
     Net(Net),
     /// `/proc/sys/vm/drop_caches`.
     DropCaches,
+    /// `/proc/sys/kernel/pid_max`, the reader's PID namespace's.
+    PidMax,
 }
 
 /// The entry under `/proc/sys/net` that `rest` (the path after it) names,
@@ -1331,6 +1340,23 @@ fn owner(c: &Context<'_>) -> (u32, u32) {
     )
 }
 
+/// The caller's own PID namespace, whose `kernel.pid_max` it sees, as
+/// Linux's `pid_table_root_lookup` takes `task_active_pid_ns`.
+fn pid_space(c: &Context<'_>) -> Arc<Namespace> {
+    Arc::clone(&c.group.namespaces(c.tid).pid)
+}
+
+/// The root of the user namespace that owns the caller's PID namespace,
+/// whom `kernel.pid_max` belongs to (`pid_table_root_set_ownership`).
+fn pid_owner(c: &Context<'_>) -> (u32, u32) {
+    let space = pid_space(c);
+    let user = space.owner();
+    (
+        user.kernel_of(Kind::User, 0).unwrap_or(0),
+        user.kernel_of(Kind::Group, 0).unwrap_or(0),
+    )
+}
+
 /// The root of the user namespace that owns the caller's network
 /// namespace, whom `/proc/sys/net` belongs to (`net_ctl_set_ownership`).
 fn net_owner(c: &Context<'_>) -> (u32, u32) {
@@ -1566,6 +1592,15 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(fanotify_line(&c.files.caches.notify.fan.limits, file).len())
         },
+        Entry::PidMax => {
+            let (uid, gid) = pid_owner(c);
+            FileStat {
+                mode: 0o100_644,
+                uid,
+                gid,
+                ..crate::proc::stat(line(pid_space(c).pid_max() as i32).len())
+            }
+        }
         // Mode 0200: root may only write it.
         Entry::DropCaches => FileStat {
             mode: 0o100_200,
@@ -1756,6 +1791,9 @@ pub(crate) fn open(
             (Value::Kernel(ipc(c), file), Writers::Restorer(ipc(c)))
         }
         Entry::Kernel(file) => (Value::Kernel(ipc(c), file), Writers::Owner(owner(c).0)),
+        // `pid_table_root_permissions`: the namespace's root, or whoever has
+        // `CAP_SYS_ADMIN` over it, has the owner's bits.
+        Entry::PidMax => (Value::PidMax(pid_space(c)), Writers::PidAdmin(pid_space(c))),
         Entry::Inotify(file) => (
             Value::Inotify(Arc::clone(&c.files.caches.notify), file),
             Writers::Root,
@@ -1821,6 +1859,9 @@ enum Writers {
     /// Root, or whoever has `CAP_NET_ADMIN` over the user namespace that
     /// owns this network namespace (`net_ctl_permissions`).
     NetAdmin(Arc<Namespace>),
+    /// The root of the user namespace that owns this PID namespace, or
+    /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
+    PidAdmin(Arc<Namespace>),
 }
 
 impl Writers {
@@ -1835,6 +1876,13 @@ impl Writers {
                     || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
             }
             Self::NetAdmin(_) => credentials.euid == 0 || self.net_admin(credentials),
+            Self::PidAdmin(pid) => {
+                let owner = pid.owner();
+                credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
+                    || owner
+                        .kernel_of(Kind::User, 0)
+                        .is_some_and(|root| credentials.euid == root)
+            }
         }
     }
     /// Whether `credentials` have `CAP_NET_ADMIN` over the network
@@ -1890,6 +1938,8 @@ enum Value {
     Net(NetFile),
     /// The machine's `vm.drop_caches`, which drops from its caches.
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
+    /// The `kernel.pid_max` of the PID namespace of who opened it.
+    PidMax(Arc<Namespace>),
 }
 
 /// A file of `/proc/sys/net` as opened: of the opener's network
@@ -2095,6 +2145,7 @@ impl Value {
             Self::Machine(machine, file) => machine.line(*file),
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
+            Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::Constant(file, machine, host) => file
                 .int()
                 .map_or_else(|| file.string(machine, host.as_ref()), line),
@@ -2140,6 +2191,16 @@ impl Value {
             Self::DropCaches(machine, _) => {
                 let (value, consumed) = parse(buf, Some((1, 4)))?;
                 machine.drop_caches.store(value, Ordering::SeqCst);
+                Ok(consumed)
+            }
+            // `proc_dointvec_minmax` from `pid_max_min` to `PID_MAX_LIMIT`.
+            Self::PidMax(pid) => {
+                let bounds = (
+                    crate::namespaces::PID_MAX_MIN as i32,
+                    crate::namespaces::PID_MAX as i32,
+                );
+                let (value, consumed) = parse(buf, Some(bounds))?;
+                pid.set_pid_max(value as u32);
                 Ok(consumed)
             }
             // Taken whole by [`NetFile::take`], [`Uts::write`] and
@@ -2673,7 +2734,11 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Constant(Constant::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 30);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 31);
+        assert_eq!(
+            lookup(b"/proc/sys/kernel/pid_max", None),
+            Some(Entry::PidMax)
+        );
         assert_eq!(
             lookup(b"/proc/sys/kernel/random/uuid", None),
             Some(Entry::Constant(Constant::Uuid))

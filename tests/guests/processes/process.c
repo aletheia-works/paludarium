@@ -13363,7 +13363,7 @@ static void uw_push(struct uring *u, int fd, struct msghdr *msg, unsigned len,
    or cut, fails the link. Whether a bundle of several ring buffers, or a
    ring buffer with IOU_PBUF_RING_INC, waits for the rest or ends short
    depends on the kernel (Linux master's 8444de681a17 ends it short), so
-   those steps print what is there without waiting. */
+   those steps are left out; see below. */
 static int io_uring_recv_waitall_case(void) {
     struct uring u;
     if (uring_open(&u, 4)) return 80;
@@ -13397,31 +13397,27 @@ static int io_uring_recv_waitall_case(void) {
     um_run(&u, 0, 1, "message-rest");
     printf("provided %.6s msghdr %#x\n", provided + 8, mh.msg_flags);
 
-    unsigned char *ring = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+    unsigned char *ring = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ring == MAP_FAILED) return 87;
-    for (int g = 2; g <= 3; g++) {
-        unsigned char reg[40] = {0};
-        unsigned long at = (unsigned long)ring + 4096 * (g - 2);
-        unsigned entries = g == 2 ? 8 : 1;
-        unsigned short bgid = g, flags = g == 2 ? 0 : 2;
-        memcpy(reg, &at, 8);
-        memcpy(reg + 8, &entries, 4);
-        memcpy(reg + 12, &bgid, 2);
-        memcpy(reg + 14, &flags, 2);
-        uring_show("ring", syscall(427, u.fd, 22, reg, 1));
-    }
-    for (unsigned i = 0; i < 9; i++) {
-        unsigned char *e = i < 8 ? ring + 16 * i : ring + 4096;
+    unsigned char reg[40] = {0};
+    unsigned long at = (unsigned long)ring;
+    unsigned entries = 8;
+    unsigned short bgid = 2;
+    memcpy(reg, &at, 8);
+    memcpy(reg + 8, &entries, 4);
+    memcpy(reg + 12, &bgid, 2);
+    uring_show("ring", syscall(427, u.fd, 22, reg, 1));
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned char *e = ring + 16 * i;
         unsigned long a = (unsigned long)rin + 8 * i;
-        unsigned len = i < 8 ? 4 : 10;
+        unsigned len = 4;
         unsigned short bid = 10 + i;
         memcpy(e, &a, 8);
         memcpy(e + 8, &len, 4);
         memcpy(e + 12, &bid, 2);
     }
     __atomic_store_n((unsigned short *)(ring + 14), 8, __ATOMIC_RELEASE);
-    __atomic_store_n((unsigned short *)(ring + 4096 + 14), 1, __ATOMIC_RELEASE);
     if (write(sp[1], "m", 1) != 1) return 88;
     uw_push(&u, sp[0], NULL, 0, 2, 0, 0);
     um_run(&u, 1, 0, "ring-part");
@@ -13443,23 +13439,12 @@ static int io_uring_recv_waitall_case(void) {
     if (write(sp[1], "vw", 2) != 2) return 92;
     um_run(&u, 0, 1, "bundle-one-rest");
     printf("buffers %.32s\n", rin);
-    if (write(sp[1], "xy", 2) != 2) return 93;
-    uw_push(&u, sp[0], NULL, 8, 2, 1, 1);
-    um_run(&u, 2, 0, "bundle-several-part");
-    if (write(sp[1], "z12345", 6) != 6) return 94;
-    um_run(&u, 0, 0, "bundle-several-rest");
-    uw_head(&u, 2);
-    printf("read %zd\n", recv(sp[0], rest, sizeof rest, MSG_DONTWAIT));
-    if (write(sp[1], "67", 2) != 2) return 95;
-    uw_push(&u, sp[0], NULL, 0, 3, 0, 1);
-    um_run(&u, 2, 0, "inc-part");
-    if (write(sp[1], "89abcdef", 8) != 8) return 96;
-    um_run(&u, 0, 0, "inc-rest");
-    printf("entry +%ld %u\n",
-           (long)(*(unsigned long *)(ring + 4096) - (unsigned long)(rin + 64)),
-           *(unsigned *)(ring + 4096 + 8));
-    printf("read %zd\n", recv(sp[0], rest, sizeof rest, MSG_DONTWAIT));
-    printf("buffers %.32s %.10s\n", rin + 32, rin + 64);
+    /* A bundle of several ring buffers, or a buffer of an IOU_PBUF_RING_INC
+     * ring, filled in part is not here: the runners' kernels differ on it.
+     * The Azure ones wait as Linux 7.0 does, the AWS ones end it short as
+     * master does since 8444de681a17, and the unit tests pin the first.
+     * The steps come back, following master, once the runners on both
+     * Azure and AWS carry 8444de681a17. */
 
     for (int i = 0; i < 2; i++) {
         unet_push(&u, 31, 99, 1, 6 + i, (long)provided, 6, 0, 0)[40] = 1;
@@ -13473,6 +13458,78 @@ static int io_uring_recv_waitall_case(void) {
     close(gram[0]);
     close(gram[1]);
     close(u.fd);
+    return 0;
+}
+
+/* Faults in epoll_wait's events and pipe's descriptors, in Linux's order:
+ * epoll_wait checks only that the events lie in user space (access_ok)
+ * before it waits, then copies each event as it takes it, so that one it
+ * cannot copy stays ready; pipe takes its descriptors (EMFILE) before it
+ * copies them out (EFAULT), and installs none then. */
+static long fo_errno(long r) { return r < 0 ? -errno : r; }
+static int fault_order_case(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) return 80;
+    if (munmap(two + page, page)) return 81;
+    char *gone = two + page;
+    int ep = epoll_create1(0), a = eventfd(0, 0), b = eventfd(0, 0);
+    if (ep < 0 || a < 0 || b < 0) return 82;
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.u64 = 1}, out[4];
+    struct epoll_event shot = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 2};
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, a, &ev) || epoll_ctl(ep, EPOLL_CTL_ADD, b, &shot)) return 83;
+    printf("epoll idle=%ld kernel=%ld not-epoll=%ld not-epoll-gone=%ld\n",
+           fo_errno(syscall(SYS_epoll_wait, (long)ep, gone, 1L, 20L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)ep, (void *)-4096L, 1L, 20L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)a, (void *)-4096L, 1L, 0L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)a, gone, 1L, 0L)));
+    uint64_t one = 1;
+    for (int round = 0; round < 2; round++) {
+        if (write(round ? b : a, &one, 8) != 8) return 84;
+        long fault = fo_errno(syscall(SYS_epoll_wait, (long)ep, gone, 1L, 0L));
+        long kept = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+        unsigned long long data = kept > 0 ? out[0].data.u64 : 0;
+        long after = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+        printf("epoll %s fault=%ld kept=%ld data=%llu after=%ld\n", round ? "oneshot" : "edge",
+               fault, kept, data, after);
+    }
+    /* Two ready, room for one: the first comes, the second stays. */
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, b, &shot) || write(a, &one, 8) != 8) return 85;
+    struct epoll_event *last = (struct epoll_event *)(gone - sizeof *last);
+    long first = fo_errno(syscall(SYS_epoll_wait, (long)ep, last, 2L, 0L));
+    unsigned long long d1 = first > 0 ? last->data.u64 : 0;
+    long second = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+    unsigned long long d2 = second > 0 ? out[0].data.u64 : 0;
+    printf("epoll partial first=%ld second=%ld both=%d\n", first, second,
+           d1 + d2 == 3 && d1 != d2);
+    /* An event across the end: its mask is written, then its data faults. */
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, b, &shot)) return 86;
+    uint32_t *mask = (uint32_t *)(gone - 8);
+    *mask = 0;
+    long across = fo_errno(syscall(SYS_epoll_wait, (long)ep, gone - 8, 1L, 0L));
+    long then = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+    printf("epoll across=%ld mask=%#x then=%ld data=%llu\n", across, *mask, then,
+           then > 0 ? (unsigned long long)out[0].data.u64 : 0ULL);
+    int probe = dup(0);
+    if (probe < 0) return 87;
+    close(probe);
+    long plain = fo_errno(syscall(SYS_pipe, gone)), flagged = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    int again = dup(0);
+    close(again);
+    struct rlimit old, low;
+    if (getrlimit(RLIMIT_NOFILE, &old)) return 88;
+    low = old;
+    low.rlim_cur = probe + 1;
+    if (setrlimit(RLIMIT_NOFILE, &low)) return 89;
+    long one_free = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    long one_free_plain = fo_errno(syscall(SYS_pipe, gone));
+    low.rlim_cur = probe;
+    if (setrlimit(RLIMIT_NOFILE, &low)) return 90;
+    long none_free = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    long flags = fo_errno(syscall(SYS_pipe2, gone, 1L));
+    if (setrlimit(RLIMIT_NOFILE, &old)) return 91;
+    printf("pipe fault=%ld pipe2=%ld leaked=%d one-free=%ld pipe=%ld none-free=%ld flags=%ld\n",
+           plain, flagged, again != probe, one_free, one_free_plain, none_free, flags);
     return 0;
 }
 
@@ -32842,6 +32899,134 @@ static int overcommit_sysctl_case(void) {
     return 0;
 }
 
+/* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
+   The first one's value differs from machine to machine, so its form
+   shows, and writes of it that change nothing: one out of range (301 to
+   4194304) and the value it has. Someone other than root may not open it
+   to write. A new namespace, of a user namespace of its own whose root is
+   65534 outside, starts at 4194304, its root owns the file, and its
+   numbers wrap at its own pid_max, back to 300, as set_tid is bounded by
+   it. The case runs as root (natively through sudo), as Ubuntu's AppArmor
+   gives a user namespace an unprivileged user makes no capabilities. */
+static long pm_write(const char *text) {
+    int fd = open("/proc/sys/kernel/pid_max", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, text, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(fd);
+    return r;
+}
+static void pm_stat(const char *label) {
+    struct stat st;
+    int r = stat("/proc/sys/kernel/pid_max", &st);
+    printf("%s: stat=%d mode=%o uid=%u gid=%u\n", label, r, (unsigned)(st.st_mode & 07777),
+           (unsigned)st.st_uid, (unsigned)st.st_gid);
+}
+static int pm_map(pid_t pid, const char *name, const char *map) {
+    char file[64];
+    snprintf(file, sizeof file, "/proc/%d/%s", pid, name);
+    int fd = open(file, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, map, strlen(map));
+    close(fd);
+    return r < 0 ? -errno : 0;
+}
+/* In the new namespace's init: its file, then the numbers of children
+   made and reaped one at a time. */
+static int pm_init(void) {
+    if (setresgid(0, 0, 0) || setresuid(0, 0, 0)) return 3;
+    char buf[64];
+    long long value = 0;
+    int formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("nested: formed=%d value=%lld\n", formed, value);
+    pm_stat("nested");
+    printf("nested: low=%ld high=%ld set=%ld\n", pm_write("300"), pm_write("4194305"), pm_write("310\n"));
+    formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("nested: formed=%d value=%lld\n", formed, value);
+    printf("numbers:");
+    for (int i = 0; i < 311; i++) {
+        fflush(stdout);
+        pid_t kid = fork();
+        if (kid == 0) _exit(0);
+        if (kid < 0) {
+            printf(" fork=%d", -errno);
+            break;
+        }
+        waitpid(kid, NULL, 0);
+        if (i >= 306) printf(" %d", kid);
+    }
+    printf("\n");
+    pid_t above[] = {310}, below[] = {305}, init[] = {1};
+    printf("set_tid: above=%ld init=%ld", settid_error(0, SIGCHLD, above, 1), settid_error(0, SIGCHLD, init, 1));
+    long r = settid_clone(0, SIGCHLD, below, 1);
+    if (r == 0) _exit(0);
+    if (r > 0) waitpid(r, NULL, 0);
+    printf(" below=%ld\n", r);
+    fflush(stdout);
+    return 0;
+}
+static int pid_max_case(void) {
+    char buf[64];
+    long long value = -1;
+    int formed = sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &value);
+    printf("first: formed=%d in-range=%d\n", formed, value >= 301 && value <= 4194304);
+    pm_stat("first");
+    char same[32];
+    snprintf(same, sizeof same, "%lld", value);
+    printf("first: low=%ld high=%ld negative=%ld same=%ld\n", pm_write("300"), pm_write("4194305"),
+           pm_write("-1"), pm_write(same) == (long)strlen(same));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(2);
+        printf("not root: write=%ld\n", pm_write(same));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("not root: child=%d\n", status);
+    fflush(stdout);
+    int made[2], mapped[2];
+    if (pipe(made) || pipe(mapped)) return 1;
+    pid_t outer = fork();
+    if (outer == 0) {
+        char byte = 0;
+        close(made[0]);
+        close(mapped[1]);
+        if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);
+        if (write(made[1], &byte, 1) != 1 || read(mapped[0], &byte, 1) != 1 || byte) _exit(91);
+        fflush(stdout);
+        pid_t init = fork();
+        if (init == 0) _exit(pm_init());
+        int status = 0;
+        waitpid(init, &status, 0);
+        fflush(stdout);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 99);
+    }
+    char byte = 0;
+    close(made[1]);
+    close(mapped[0]);
+    if (read(made[0], &byte, 1) == 1) {
+        int r = pm_map(outer, "uid_map", "0 65534 1");
+        if (!r) r = pm_map(outer, "setgroups", "deny");
+        if (!r) r = pm_map(outer, "gid_map", "0 65534 1");
+        if (r) printf("map=%d\n", r);
+        byte = r != 0;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    if (write(mapped[1], &byte, 1) != 1) printf("release=%d\n", -errno);
+    signal(SIGPIPE, SIG_DFL);
+    close(made[0]);
+    close(mapped[1]);
+    waitpid(outer, &status, 0);
+    printf("outer=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    long long after = -1;
+    sl_number("/proc/sys/kernel/pid_max", buf, sizeof buf, &after);
+    printf("first: unchanged=%d\n", after == value);
+    return 0;
+}
+
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
     char path[96];
@@ -46820,6 +47005,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
+    if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
     if (!strcmp(mode, "uts-sysctl-poll")) return uts_sysctl_poll_case();
@@ -47014,6 +47200,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-message")) return io_uring_message_case();
     if (!strcmp(mode, "io-uring-multishot")) return io_uring_multishot_case();
     if (!strcmp(mode, "io-uring-recv-waitall")) return io_uring_recv_waitall_case();
+    if (!strcmp(mode, "fault-order")) return fault_order_case();
     if (!strcmp(mode, "io-uring-splice")) return io_uring_splice_case();
     if (!strcmp(mode, "io-uring-exec-reap")) {
         struct uring r;

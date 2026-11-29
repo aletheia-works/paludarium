@@ -139,6 +139,11 @@ pub struct Files {
     /// The working directory's hold on its file, as `fs->pwd` holds its
     /// dentry; shared with the cwd.
     home: Arc<Mutex<Option<crate::page_cache::Hold>>>,
+    /// The task of a working directory in its `/proc` directory, as the
+    /// dentry `fs->pwd` holds keeps its `struct pid`, so that nothing is
+    /// found from it once the task is gone, even when its ID is handed out
+    /// again; shared with the cwd.
+    cwd_task: Arc<Mutex<Option<crate::proc::Held>>>,
     /// Shared with the cwd: `CLONE_FS` shares both, as on Linux.
     umask: Arc<AtomicU32>,
     /// The root `chroot` gave, `None` for the machine's: Linux's
@@ -298,6 +303,7 @@ impl Default for Files {
             nr_open: Arc::new(AtomicU32::new(crate::sysctl::NR_OPEN)),
             cwd: Arc::new(Mutex::new(b"/".to_vec())),
             home: Arc::default(),
+            cwd_task: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
             root: Arc::default(),
             root_pin: Arc::default(),
@@ -693,6 +699,20 @@ impl Files {
     pub(crate) fn interpreter_keep(&self, path: &[u8]) -> Option<paludarium_loader::Keep> {
         let hold = self.caches.hold(&*self.fs(), path)?;
         Some(Arc::new(hold))
+    }
+    /// Keeps `task` as the task of the working directory, which is in its
+    /// `/proc` directory, or none.
+    fn set_cwd_task(&self, task: Option<crate::proc::Held>) {
+        *self.cwd_task.lock().unwrap_or_else(PoisonError::into_inner) = task;
+    }
+    /// Whether the working directory is in the `/proc` directory of a task
+    /// that is gone.
+    fn cwd_task_gone(&self) -> bool {
+        self.cwd_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(crate::proc::Held::gone)
     }
     /// Lets go of the working directory, as an exiting task's `exit_fs`
     /// does: the last task sharing it ends its hold on the directory.
@@ -1210,7 +1230,16 @@ impl Files {
             }
             return Ok(at);
         }
+        // A name in the directory of a task that is gone is not there
+        // (`proc_pident_lookup`), though `..` still leads out of it.
+        let named = p
+            .split(|&b| b == b'/')
+            .find(|name| !name.is_empty() && *name != b".")
+            .is_some_and(|name| name != b"..");
         let mut base = if dir as i32 == -100 {
+            if named && self.cwd_task_gone() {
+                return Err(Errno::ENOENT);
+            }
             self.cwd
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1220,12 +1249,7 @@ impl Files {
             if d.file.stat()?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            // A name in the directory of a task that is gone is not there
-            // (`proc_pident_lookup`), though `..` still leads out of it.
-            let first = p
-                .split(|&b| b == b'/')
-                .find(|name| !name.is_empty() && *name != b".");
-            if first.is_some_and(|name| name != b"..") && proc_task_gone(&d) {
+            if named && proc_task_gone(&d) {
                 return Err(Errno::ENOENT);
             }
             d.file.guest_path_hint().unwrap_or(d.path)
@@ -1268,6 +1292,7 @@ impl Files {
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.change_directory(b"/".to_vec());
+        self.set_cwd_task(None);
     }
     /// This task's own copy of the descriptor table, as `unshare_fd` gives
     /// one (for `unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE` and exec): of a
@@ -1329,6 +1354,12 @@ impl Files {
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .map(crate::page_cache::Hold::copy),
+            ));
+            child.cwd_task = Arc::new(Mutex::new(
+                self.cwd_task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
             ));
             child.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::SeqCst)));
             child.root = Arc::new(Mutex::new(
@@ -5906,18 +5937,38 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if flags & !(crate::events::NONBLOCK | crate::events::CLOEXEC | O_DIRECT) != 0 {
                 return Err(Errno::EINVAL);
             }
-            c.mem
-                .check_write(GuestAddr(a[0]), 8)
-                .map_err(|_| Errno::EFAULT)?;
-            let [first, second] = c.files.install_pair(
-                new_pipe(c, flags)?,
-                flags & crate::events::CLOEXEC != 0,
-                c.group.nofile(),
-            )?;
+            // `do_pipe2`: the pipe, then its two descriptors (EMFILE), then
+            // their numbers (EFAULT), which leaves neither installed.
+            let ends = new_pipe(c, flags)?;
+            let limit = c.group.nofile();
+            let first = c.files.reserve(limit)?;
+            let second = c
+                .files
+                .reserve(limit)
+                .inspect_err(|_| c.files.unreserve(first))?;
             let mut bytes = [0; 8];
             bytes[..4].copy_from_slice(&first.to_le_bytes());
             bytes[4..].copy_from_slice(&second.to_le_bytes());
-            output(c, a[0], &bytes)?;
+            if let Err(e) = output(c, a[0], &bytes) {
+                c.files.unreserve(first);
+                c.files.unreserve(second);
+                return Err(e);
+            }
+            let cloexec = flags & crate::events::CLOEXEC != 0;
+            for (n, file) in [first, second].into_iter().zip(ends) {
+                c.files.fill(
+                    n,
+                    Descriptor {
+                        shown: None,
+                        file,
+                        path: Vec::new(),
+                        cloexec,
+                        opened: false,
+                        listed: Arc::default(),
+                        landlock: crate::landlock::FS,
+                    },
+                );
+            }
             Ok(0)
         }
         20 => writev(c, a, 0),
@@ -6394,7 +6445,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     crate::permissions::MAY_EXEC,
                 )?;
             }
+            let task = task_path(c, &p)
+                .and_then(|path| tasks::find(c, &path).ok())
+                .map(|task| tasks::held(c.processes, &task));
             c.files.change_directory(p);
+            c.files.set_cwd_task(task);
             Ok(0)
         }
         161 => {
@@ -10379,14 +10434,22 @@ fn system_file(
             crate::cpuinfo::render(crate::syscalls::active_cpus(c))
         }
         crate::proc::SystemEntry::Loadavg => {
-            let (tasks, last_pid) = c.processes.task_counts();
+            // The last number the reader's PID namespace handed out in
+            // turn (`idr_get_cursor` of `task_active_pid_ns`, less 1).
+            let (tasks, last_id) = c.processes.task_counts();
+            let last_pid = c
+                .group
+                .namespaces(c.tid)
+                .pid
+                .last_number()
+                .unwrap_or(last_id);
             crate::proc::render_loadavg(c.processes.running_tasks(c.tid), tasks, last_pid)
         }
         crate::proc::SystemEntry::Meminfo => {
             crate::proc::render_meminfo(crate::syscalls::SYSINFO_RAM)
         }
         crate::proc::SystemEntry::Stat => {
-            let (_, forks) = c.processes.task_counts();
+            let forks = c.processes.forks();
             let clock = |id| c.host.clock(id).unwrap_or(0);
             let boot = clock(paludarium_host::ClockId::Realtime)
                 .saturating_sub(clock(paludarium_host::ClockId::Monotonic));

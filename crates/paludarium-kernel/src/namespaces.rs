@@ -308,18 +308,59 @@ impl Namespace {
     }
 }
 
+/// `pid_max`, at its highest (`PID_MAX_LIMIT`): what a new PID namespace
+/// starts with, as Linux's `create_pid_namespace` sets it, and the first
+/// one too, as on a 64-bit Linux that systemd starts. `set_tid` takes
+/// numbers below a namespace's.
+pub(crate) const PID_MAX: u32 = 4_194_304;
+/// The least `pid_max` a write takes (Linux's `pid_max_min`,
+/// `RESERVED_PIDS + 1`).
+pub(crate) const PID_MAX_MIN: u32 = RESERVED_PIDS + 1;
+/// The numbers below which a namespace's numbering does not go back once
+/// it has passed them (Linux's `RESERVED_PIDS`).
+const RESERVED_PIDS: u32 = 300;
+
+/// The number to hand out in turn in a PID namespace whose last one handed
+/// out in turn was `last`, of those below `pid_max` that `used` does not
+/// take, as Linux's `alloc_pid` has `idr_alloc_cyclic` find it: the first
+/// after `last`, or, from the end, the first from 1, or from
+/// `RESERVED_PIDS` once the numbering has passed it. `None` when every one
+/// is taken.
+pub(crate) fn next_number(last: u32, pid_max: u32, used: impl Fn(u32) -> bool) -> Option<u32> {
+    let start = last.saturating_add(1);
+    let least = if start > RESERVED_PIDS {
+        RESERVED_PIDS
+    } else {
+        1
+    };
+    let free = |from: u32| (from.max(least)..pid_max).find(|&number| !used(number));
+    free(start).or_else(|| if start > least { free(least) } else { None })
+}
+
 /// What a PID namespace numbers, as Linux's `struct pid` gives a task a
 /// number in each namespace from its own up to the first. The first
 /// namespace numbers every task by its ID in the emulator, which is what
 /// the rest of the kernel names tasks by, so it keeps no table; a nested
 /// one hands out its own numbers from 1, and its task 1 is its init.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pids {
     /// The namespace it was made in; none for the first.
     parent: Option<Arc<Namespace>>,
     /// How many namespaces it is beneath the first.
     depth: u32,
     numbers: Mutex<Numbers>,
+    /// Its `kernel.pid_max`: the numbers it hands out are below it.
+    pid_max: AtomicU32,
+}
+impl Default for Pids {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            depth: 0,
+            numbers: Mutex::default(),
+            pid_max: AtomicU32::new(PID_MAX),
+        }
+    }
 }
 /// A task's number in each PID namespace it was in, by the namespace's
 /// inode, taken as the task acted. A System V IPC object keeps these for
@@ -338,7 +379,8 @@ impl KeptPid {
 
 #[derive(Debug, Default)]
 struct Numbers {
-    /// The last number handed out.
+    /// The last number handed out in turn, which `set_tid` does not move,
+    /// as Linux's `idr_alloc` leaves the cursor of `idr_alloc_cyclic`.
     last: u32,
     /// Each task's number, by the task's ID in the emulator, and back.
     by_task: BTreeMap<u32, u32>,
@@ -354,21 +396,16 @@ struct Numbers {
     reboot: Option<i32>,
 }
 impl Numbers {
-    /// The next number after the last handed out that no task has, as
-    /// `idr_alloc_cyclic` skips those `set_tid` took; `EAGAIN` past
-    /// `i32::MAX`.
-    fn next_free(&mut self) -> Result<u32, Errno> {
-        let mut number = self.last;
-        loop {
-            number = number
-                .checked_add(1)
-                .filter(|&n| n <= i32::MAX as u32)
-                .ok_or(Errno::EAGAIN)?;
-            if !self.by_number.contains_key(&number) {
-                self.last = number;
-                return Ok(number);
-            }
-        }
+    /// The next number below `pid_max` that no task has ([`next_number`]),
+    /// as `idr_alloc_cyclic` skips those `set_tid` took; `EAGAIN` when
+    /// there is none.
+    fn next_free(&mut self, pid_max: u32) -> Result<u32, Errno> {
+        let number = next_number(self.last, pid_max, |number| {
+            self.by_number.contains_key(&number)
+        })
+        .ok_or(Errno::EAGAIN)?;
+        self.last = number;
+        Ok(number)
     }
 }
 impl Namespace {
@@ -381,6 +418,21 @@ impl Namespace {
     /// Whether this is the first PID namespace.
     pub(crate) fn is_first(&self) -> bool {
         self.pids.parent.is_none()
+    }
+    /// This PID namespace's `kernel.pid_max`.
+    pub(crate) fn pid_max(&self) -> u32 {
+        self.pids.pid_max.load(Ordering::SeqCst)
+    }
+    /// Sets this PID namespace's `kernel.pid_max`, which its numbers handed
+    /// out from now on are below.
+    pub(crate) fn set_pid_max(&self, value: u32) {
+        self.pids.pid_max.store(value, Ordering::SeqCst);
+    }
+    /// The last number a nested PID namespace handed out in turn, which
+    /// `/proc/loadavg` shows (`idr_get_cursor` less 1); `None` for the
+    /// first, whose IDs the machine hands out.
+    pub(crate) fn last_number(&self) -> Option<u32> {
+        (!self.is_first()).then(|| self.numbers().last)
     }
     /// The number this PID namespace knows task `id` by (Linux's
     /// `pid_nr_ns`): 0 for a task outside it, and for 0.
@@ -471,11 +523,11 @@ impl Namespace {
     }
     /// Gives task `id` a number in this PID namespace and in each one it is
     /// in but the first, as Linux's `alloc_pid`: the numbers of `set_tid`
-    /// (`clone3`'s), from this namespace out, then the next free one in
-    /// each other. `ENOMEM` when its init has exited (as there, only this
-    /// namespace's is looked at), `EEXIST` for a number of `set_tid` that
-    /// is taken, and the first task of a namespace is its init. On a
-    /// failure it has no number in any.
+    /// (`clone3`'s), from this namespace out, then the next free one below
+    /// each other's `pid_max` (`EAGAIN` when there is none). `ENOMEM` when
+    /// its init has exited (as there, only this namespace's is looked at),
+    /// `EEXIST` for a number of `set_tid` that is taken, and the first task
+    /// of a namespace is its init. On a failure it has no number in any.
     pub(crate) fn enter(&self, id: u32, set_tid: &[u32]) -> Result<(), Errno> {
         if self.is_first() {
             return Ok(());
@@ -490,7 +542,7 @@ impl Namespace {
             let number = match set_tid.get(level) {
                 Some(&number) if numbers.by_number.contains_key(&number) => Err(Errno::EEXIST),
                 Some(&number) => Ok(number),
-                None => numbers.next_free(),
+                None => numbers.next_free(at.pid_max()),
             };
             let number = match number {
                 Ok(number) => number,
@@ -695,7 +747,7 @@ impl Namespaces {
             let pids = Pids {
                 parent: Some(self.pid.clone()),
                 depth: self.pid.pids.depth + 1,
-                numbers: Mutex::default(),
+                ..Pids::default()
             };
             new.pid_for_children = Namespace::within(
                 Kind::Pid,
@@ -903,6 +955,39 @@ mod tests {
         inner.pid.close();
         assert_eq!(inner.pid.enter(11, &[]), Err(Errno::ENOMEM));
         assert_eq!(outer.pid.number(11), 0);
+    }
+
+    #[test]
+    fn numbers_go_on_in_turn_and_wrap_to_300_below_pid_max() {
+        let none = |_| false;
+        assert_eq!(next_number(0, 400, none), Some(1));
+        assert_eq!(next_number(5, 400, |n| n == 6), Some(7));
+        // From the end back to 1 until the numbering passes 300, then to 300.
+        assert_eq!(next_number(399, 400, none), Some(300));
+        assert_eq!(next_number(299, 300, none), Some(1));
+        assert_eq!(next_number(350, 400, |n| n < 400 && n != 320), Some(320));
+        // A `pid_max` lowered below the last: from the start again.
+        assert_eq!(next_number(1000, 400, none), Some(300));
+        assert_eq!(next_number(10, 400, |_| true), None);
+        let space = Namespaces::default()
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap()
+            .pid;
+        assert_eq!(space.pid_max(), PID_MAX);
+        space.set_pid_max(301);
+        for id in 1..=300 {
+            space.enter(id, &[]).unwrap();
+        }
+        assert_eq!(space.enter(301, &[]), Err(Errno::EAGAIN));
+        // Past 300, a number below it is not handed out again.
+        space.leave(42);
+        assert_eq!(space.enter(301, &[]), Err(Errno::EAGAIN));
+        space.leave(300);
+        space.enter(302, &[]).unwrap();
+        assert_eq!((space.number(302), space.last_number()), (300, Some(300)));
+        // `set_tid` still takes one.
+        space.enter(303, &[42]).unwrap();
+        assert_eq!(space.number(303), 42);
     }
 
     #[test]

@@ -236,9 +236,6 @@ struct PriorityThread {
     nice_limit: u64,
     rtprio_limit: u64,
 }
-/// `pid_max`, at its highest (`PID_MAX_LIMIT`), as on a 64-bit Linux that
-/// systemd starts: `set_tid` takes numbers below it.
-pub(crate) const PID_MAX: u32 = 4_194_304;
 /// One handing out of a task ID, as Linux's `struct pid` is one: what a
 /// file owner, a pidfd or a registration keeps of the task it names, so
 /// that it no longer names anything once the ID is free, even after the
@@ -257,16 +254,33 @@ impl TaskRef {
 }
 /// The serial of each task ID in use, counted up from 1 as each is handed
 /// out. An ID stays in use while a task has it as its own, or a process
-/// as its group's or session's, as Linux's `free_pid` waits for each.
+/// as its group's or session's, as Linux's `free_pid` waits for each, and
+/// once free it may be handed out again.
 #[derive(Default)]
 pub(crate) struct Serials {
     last: u64,
     by_id: BTreeMap<u32, u64>,
+    /// The nested PID namespace each ID in use was handed out in, whose
+    /// numbers, and those of the namespaces it is in, go with it.
+    spaces: BTreeMap<u32, Arc<Namespace>>,
+    /// The last ID handed out in turn, as the first PID namespace's cursor
+    /// (`set_tid` does not move it).
+    last_id: u32,
+    /// The IDs handed out in turn, the first process's included, which
+    /// `/proc/stat` shows as `processes`.
+    handed_out: u32,
 }
 impl Serials {
     fn bind(&mut self, id: u32) {
         self.last += 1;
         self.by_id.insert(id, self.last);
+    }
+    /// The ID in use whose handing out has serial `serial`.
+    fn id_of(&self, serial: u64) -> Option<u32> {
+        self.by_id
+            .iter()
+            .find(|&(_, &of)| of == serial)
+            .map(|(&id, _)| id)
     }
 }
 /// The machine's [`Serials`], for what names a task where the machine is
@@ -325,12 +339,13 @@ pub(crate) struct ProcessView {
     pub space: Arc<Namespace>,
 }
 pub struct Processes {
-    next: AtomicU32,
-    /// The IDs from `next` on that `clone3`'s `set_tid` took out of turn,
-    /// which [`Self::allocate`] passes over; held while `next` moves.
-    taken: Mutex<std::collections::BTreeSet<u32>>,
+    /// The first PID namespace, whose numbers are the IDs and whose
+    /// `pid_max` they are below.
+    first: Arc<Namespace>,
     entries: Mutex<BTreeMap<u32, Entry>>,
-    /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`.
+    /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`,
+    /// and before a PID namespace's numbers, which [`Self::free`] lets go
+    /// of with it.
     serials: Arc<Mutex<Serials>>,
     tasks: Arc<TaskCount>,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
@@ -392,11 +407,14 @@ impl Processes {
             max: AtomicU64::new(u64::MAX),
         });
         Self {
-            next: AtomicU32::new(2),
+            first: Arc::clone(&space),
             open_file_ceiling: AtomicU64::new(u64::MAX),
-            taken: Mutex::default(),
             serials: Arc::new(Mutex::new({
-                let mut serials = Serials::default();
+                let mut serials = Serials {
+                    last_id: 1,
+                    handed_out: 1,
+                    ..Serials::default()
+                };
                 serials.bind(1);
                 serials
             })),
@@ -490,15 +508,19 @@ impl Processes {
             entry.group.set_soft_limit(7, soft.min(max));
         }
     }
-    /// The live tasks, threads included, and the last ID handed out, for
-    /// `/proc/loadavg`.
+    /// The live tasks, threads included, and the last ID handed out in
+    /// turn, for `/proc/loadavg`.
     pub(crate) fn task_counts(&self) -> (usize, u32) {
         let live = self.tasks.live.load(Ordering::SeqCst);
-        let next = self.next.load(Ordering::SeqCst);
         (
             usize::try_from(live).unwrap_or(usize::MAX),
-            next.saturating_sub(1),
+            self.serials().last_id,
         )
+    }
+    /// The IDs handed out in turn, the first process's included, for
+    /// `/proc/stat`'s `processes`.
+    pub(crate) fn forks(&self) -> u32 {
+        self.serials().handed_out
     }
     /// What every process has used, those reaped included, for
     /// `/proc/stat`.
@@ -554,50 +576,47 @@ impl Processes {
             .count()
             .max(1)
     }
-    /// The next ID, which no task has had: the IDs of the first PID
-    /// namespace are handed out once each, and those `set_tid` took are
-    /// passed over.
+    /// Hands out the next ID in turn, the first PID namespace's number for
+    /// it ([`crate::namespaces::next_number`]): one not in use, below that
+    /// namespace's `pid_max`, after the last handed out in turn, from 300
+    /// again once past the end; `EAGAIN` when every one is in use.
     pub(crate) fn allocate(&self) -> Result<u32, Errno> {
-        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            let id = self
-                .next
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                    (value < i32::MAX as u32).then_some(value + 1)
-                })
-                .map_err(|_| Errno::EAGAIN)?;
-            if !taken.remove(&id) {
-                return Ok(id);
-            }
-        }
+        let pid_max = self.first.pid_max();
+        let mut serials = self.serials();
+        let id = crate::namespaces::next_number(serials.last_id, pid_max, |id| {
+            serials.by_id.contains_key(&id)
+        })
+        .ok_or(Errno::EAGAIN)?;
+        serials.last_id = id;
+        serials.handed_out = serials.handed_out.wrapping_add(1);
+        serials.bind(id);
+        Ok(id)
     }
-    /// Whether ID `id` is free for `set_tid`: no task has had it. One
-    /// handed out before is not, even once it is freed, as IDs here are
-    /// never used twice (where Linux's `idr_alloc` takes a freed one).
-    fn is_free(&self, id: u32) -> bool {
-        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        id >= self.next.load(Ordering::SeqCst) && !taken.contains(&id)
+    /// Whether ID `id` is in use, so that `set_tid` cannot take it.
+    fn in_use(&self, id: u32) -> bool {
+        self.serials().by_id.contains_key(&id)
     }
-    /// Takes ID `id` for `set_tid`, or `EEXIST` when it is not free.
+    /// Hands out ID `id` for `set_tid`, or `EEXIST` when it is in use.
     fn take(&self, id: u32) -> Result<u32, Errno> {
-        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        if id < self.next.load(Ordering::SeqCst) || !taken.insert(id) {
+        let mut serials = self.serials();
+        if serials.by_id.contains_key(&id) {
             return Err(Errno::EEXIST);
         }
+        serials.bind(id);
         Ok(id)
     }
     /// The ID of a new task in PID namespace `space`, numbered there and in
     /// each namespace it is in, as Linux's `alloc_pid`. `set_tid` (`clone3`'s)
     /// gives the numbers to take, from `space` out, the first namespace's
     /// being the ID itself. For each, from `space` out: `EINVAL` beyond the
-    /// namespaces, for a number below 1 or from `pid_max` on, and for one
-    /// other than 1 in a namespace with no init yet; `EPERM` unless
+    /// namespaces, for a number below 1 or from that namespace's `pid_max`
+    /// on, and for one other than 1 in a namespace with no init yet; `EPERM` unless
     /// `credentials` (the caller's) have CAP_SYS_ADMIN or
     /// CAP_CHECKPOINT_RESTORE in the user namespace owning the namespace;
     /// and `EEXIST` for a number that is taken.
     pub(crate) fn allocate_in(
         &self,
-        space: &Namespace,
+        space: &Arc<Namespace>,
         set_tid: &[u32],
         credentials: &crate::credentials::Credentials,
     ) -> Result<u32, Errno> {
@@ -606,7 +625,7 @@ impl Processes {
             return Err(Errno::EINVAL);
         }
         for (&number, &level) in set_tid.iter().zip(levels.iter().rev()) {
-            if !(1..PID_MAX).contains(&number) || number != 1 && level.init().is_none() {
+            if !(1..level.pid_max()).contains(&number) || number != 1 && level.init().is_none() {
                 return Err(Errno::EINVAL);
             }
             let owner = level.owner();
@@ -616,7 +635,7 @@ impl Processes {
                 return Err(Errno::EPERM);
             }
             let taken = if level.is_first() {
-                !self.is_free(number)
+                self.in_use(number)
             } else {
                 level.task(number).is_some()
             };
@@ -628,10 +647,15 @@ impl Processes {
             Some(&id) => self.take(id)?,
             None => self.allocate()?,
         };
-        self.serials().bind(id);
-        // When the namespaces refuse it, the ID stays used up, as one from
-        // `allocate` does: IDs here are never handed out twice.
-        space.enter(id, &set_tid[..set_tid.len().min(levels.len() - 1)])?;
+        // When the namespaces refuse it, the ID is free again, as Linux's
+        // `alloc_pid` gives back what it took (`out_free`).
+        if let Err(error) = space.enter(id, &set_tid[..set_tid.len().min(levels.len() - 1)]) {
+            self.free(&[id]);
+            return Err(error);
+        }
+        if !space.is_first() {
+            self.serials().spaces.insert(id, Arc::clone(space));
+        }
         Ok(id)
     }
     pub(crate) fn insert(
@@ -670,6 +694,9 @@ impl Processes {
         let mut serials = self.serials();
         if !serials.by_id.contains_key(&pid) {
             serials.bind(pid);
+            if !space.is_first() {
+                serials.spaces.insert(pid, Arc::clone(&space));
+            }
         }
         drop(serials);
         entries.insert(
@@ -1163,9 +1190,11 @@ impl Processes {
             return;
         };
         entry.death_signals.remove(&tid);
-        // A thread other than the leader has its ID only as its own.
-        if tid != pid {
-            self.serials().by_id.remove(&tid);
+        // A thread other than the leader has its ID only as its own, which a
+        // tracer that has not waited for its exit keeps (Linux's
+        // `release_task` waits for that wait).
+        if tid != pid && !self.traces.holds_thread_exit(tid) {
+            self.free(&[tid]);
         }
         let Some(alive) = alive else {
             entry.last_thread = Some((tid, ids));
@@ -1195,7 +1224,7 @@ impl Processes {
         // The thread's own ID goes with the leader it replaces, as
         // `exchange_tids` gives it the leader's `struct pid`.
         if tid != pid {
-            self.serials().by_id.remove(&tid);
+            self.free(&[tid]);
         }
     }
     /// The parent-death signals of process `pid`'s live children that `of`
@@ -1731,10 +1760,11 @@ impl Processes {
                 used.add_counts(&mut counts);
             }
         }
-        // Its tasks are no longer traced (`__ptrace_unlink`).
-        self.traces.forget_process(pid);
-        entry.space.leave(pid);
-        self.free_unused(entries, &[pid, entry.pgid, entry.sid]);
+        // Its tasks are no longer traced (`__ptrace_unlink`), and the IDs of
+        // its exited threads that their tracers held go too.
+        let mut ids = self.traces.forget_process(pid);
+        ids.extend([pid, entry.pgid, entry.sid]);
+        self.free_unused(entries, &ids);
         let held: Vec<u32> = entries
             .iter()
             .filter(|&(&init, other)| {
@@ -2146,23 +2176,58 @@ impl Processes {
     pub(crate) fn hand_out(&self, id: u32) {
         self.serials().bind(id);
     }
+    /// The task whose ID is in use from the handing out of serial `serial`
+    /// ([`PidFd::inode`]).
+    pub(crate) fn task_of_serial(&self, serial: u64) -> Option<TaskRef> {
+        let id = self.serials().id_of(serial)?;
+        Some(TaskRef { id, serial })
+    }
     /// Whether `task`'s ID is still in use from that handing out.
     pub(crate) fn refers(&self, task: TaskRef) -> bool {
         task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
     }
     /// Frees those of `ids` that nothing has as its own ID, its group's or
-    /// its session's any longer.
+    /// its session's any longer, nor a tracer as an exit it has not waited
+    /// for.
     fn free_unused(&self, entries: &BTreeMap<u32, Entry>, ids: &[u32]) {
+        let unused: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                id != 0
+                    && !entries.contains_key(&id)
+                    && !entries.values().any(|entry| {
+                        entry.pgid == id || entry.sid == id || entry.group.has_member(id)
+                    })
+                    && !self.traces.holds_thread_exit(id)
+            })
+            .collect();
+        self.free(&unused);
+    }
+    /// Frees `ids`, which nothing uses any longer (Linux's `free_pid`): each
+    /// may be handed out again, and its numbers in the nested PID
+    /// namespaces it was in go.
+    fn free(&self, ids: &[u32]) {
+        // Its numbers go before the serials are let go of, so that no
+        // `allocate` or `set_tid` hands the ID out again while they are
+        // still there.
         let mut serials = self.serials();
         for &id in ids {
-            let used = entries.contains_key(&id)
-                || entries
-                    .values()
-                    .any(|entry| entry.pgid == id || entry.sid == id || entry.group.has_member(id));
-            if !used {
-                serials.by_id.remove(&id);
+            serials.by_id.remove(&id);
+            if let Some(space) = serials.spaces.remove(&id) {
+                space.leave(id);
             }
         }
+    }
+    /// Frees the ID of thread `tid`, which a tracer held as an exit it had
+    /// not waited for, once it lets it go, unless it is a process's.
+    pub(crate) fn free_traced(&self, tid: u32) {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.free_unused(&entries, &[tid]);
+    }
+    /// Frees the ID of thread `tid`, which the host could not start.
+    pub(crate) fn free_abandoned(&self, tid: u32) {
+        self.free(&[tid]);
     }
     /// Whether `pid` has exited: `None` once it is reaped (or never was).
     fn exited(&self, pid: u32) -> Option<bool> {
@@ -2714,22 +2779,24 @@ impl PidFd {
         inode: u64,
         flags: u32,
     ) -> Result<Arc<Self>, Errno> {
-        let pid = u32::try_from(inode).map_err(|_| crate::files::ESTALE)?;
-        if processes.exited(pid).is_none() || space.number(pid) == 0 {
+        let task = processes
+            .task_of_serial(inode)
+            .ok_or(crate::files::ESTALE)?;
+        if processes.exited(task.id).is_none() || space.number(task.id) == 0 {
             return Err(crate::files::ESTALE);
         }
         Ok(Arc::new(Self {
-            task: processes.task_ref(pid),
+            task,
             processes: Arc::clone(processes),
             flags: AtomicU32::new(2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC)),
         }))
     }
     /// The pidfs inode of its process, which `fstat` gives as `st_ino` and
     /// its file handle holds: Linux numbers each `struct pid` once, from a
-    /// counter, and IDs here are never handed out twice, so the process's
-    /// ID does.
+    /// counter, and so here the serial of the handing out of the process's
+    /// ID ([`TaskRef`]).
     pub(crate) fn inode(&self) -> u64 {
-        u64::from(self.task.id)
+        self.task.serial
     }
     /// Its process's ID while that is in use from when the pidfd was made;
     /// then 0, which no task has, so that what it names is gone.
@@ -2855,6 +2922,7 @@ impl Kernel {
     pub fn abandon_child(&mut self, pid: u32, tid: u32) {
         if pid == self.process.pid {
             self.abandon_thread(tid);
+            self.processes.free_abandoned(tid);
         } else {
             self.processes.remove(pid);
         }

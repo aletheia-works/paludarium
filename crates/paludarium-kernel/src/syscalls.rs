@@ -938,8 +938,13 @@ fn sleep_clock_now(c: &mut Context<'_>, clock: SleepClock) -> Result<u64, Errno>
             crate::account_cpu(c.host, c.group, c.process, c.tid);
             Ok(c.group.process_cpu())
         }
-        SleepClock::Process(pid) => c.processes.process_cpu(pid).ok_or(Errno(3)),
-        SleepClock::Thread(tid) => c.group.thread_cpu(tid).ok_or(Errno(3)),
+        SleepClock::Process(task) if c.processes.refers(task) => {
+            c.processes.process_cpu(task.id).ok_or(Errno(3))
+        }
+        SleepClock::Thread(task) if c.processes.refers(task) => {
+            c.group.thread_cpu(task.id).ok_or(Errno(3))
+        }
+        SleepClock::Process(_) | SleepClock::Thread(_) => Err(Errno(3)),
     }
 }
 
@@ -968,7 +973,9 @@ fn sleep_until(
 ) -> Outcome {
     let group = c.group;
     let target = match clock {
-        SleepClock::Process(pid) => c.processes.view(pid).map(|view| view.group),
+        SleepClock::Process(task) if c.processes.refers(task) => {
+            c.processes.view(task.id).map(|view| view.group)
+        }
         _ => None,
     };
     let _sleeping = match clock {
@@ -1305,7 +1312,7 @@ fn posix_timer_clock(c: &Context<'_>, id: u64) -> Result<crate::timers::TimerClo
             GuestClock::OtherProcessCpu(_) => c
                 .pid_space()
                 .task(!(id >> 3) as u32)
-                .map(TimerClock::OtherProcess)
+                .map(|pid| TimerClock::OtherProcess(c.processes.task_ref(pid)))
                 .ok_or(Errno::EINVAL),
             _ => Err(Errno::EINVAL),
         },
@@ -1475,9 +1482,11 @@ fn timer_clock_now(
     mono: u64,
 ) -> Result<u64, Errno> {
     match clock {
-        crate::timers::TimerClock::OtherProcess(pid) => c
+        crate::timers::TimerClock::OtherProcess(task) => c
             .processes
-            .view(pid)
+            .refers(task)
+            .then(|| c.processes.view(task.id))
+            .flatten()
             .map(|view| view.group.process_cpu())
             .ok_or(Errno(3)),
         clock => c.group.timer_clock_now(clock, mono),
@@ -1547,12 +1556,13 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 set_cpu_timer(timers.get_mut(timer_id(a[0]))?, a[1], new, now)
             })?;
             // Another process's checkpoints expire a timer on its CPU time.
-            if let crate::timers::TimerClock::OtherProcess(pid) = clock
+            if let crate::timers::TimerClock::OtherProcess(task) = clock
                 && value != 0
+                && c.processes.refers(task)
                 && let (Some(target), Some(own)) =
-                    (c.processes.view(pid), c.processes.view(c.process.pid))
+                    (c.processes.view(task.id), c.processes.view(c.process.pid))
             {
-                target.group.watch_cpu(pid, &own.group);
+                target.group.watch_cpu(task.id, &own.group);
             }
             if a[3] != 0 {
                 write_words(c.mem, a[3], &old)?;
@@ -1769,10 +1779,10 @@ fn cpu_sleep(c: &mut Context<'_>, id: i32, a: [u64; 6]) -> Outcome {
     }
     let clock = match cpu_clock(c, id, false) {
         Ok(GuestClock::ProcessCpu) => SleepClock::ProcessCpu,
-        Ok(GuestClock::OtherThreadCpu(tid)) => SleepClock::Thread(tid),
+        Ok(GuestClock::OtherThreadCpu(tid)) => SleepClock::Thread(c.processes.task_ref(tid)),
         // cpu_clock found the process by this number.
         Ok(GuestClock::OtherProcessCpu(_)) => match c.pid_space().task(!(id >> 3) as u32) {
-            Some(pid) => SleepClock::Process(pid),
+            Some(pid) => SleepClock::Process(c.processes.task_ref(pid)),
             None => return err(Errno::EINVAL),
         },
         _ => return err(Errno::EINVAL),

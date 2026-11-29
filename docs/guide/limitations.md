@@ -440,14 +440,14 @@ verified.
   points, not at each tick. A `cpu-clock` or `task-clock` event is throttled at
   `perf_event_max_sample_rate` over `HZ` (1000) interrupts in a tick, as
   Linux's hrtimer events are, the ticks being those of its own count, and
-  is unthrottled at the next one, when it is enabled again or when its
-  period is set: the `PERF_RECORD_UNTHROTTLE` of the latter two is written
+  is unthrottled at the next one, when it or its group is enabled again or
+  when its period is set: the `PERF_RECORD_UNTHROTTLE` of the latter two is written
   with its next samples, by the thread it counts. It stops its group, as
   on Linux, but for the members that count faults, switches or
   migrations, which count on, as when those came is not known here, where
   Linux stops them too; and a member of a group with two sampling clocks
-  whose samples were taken before the other's throttling was can keep the
-  samples it took in the time it stopped. The sample rate is not lowered
+  can keep the samples it took in the time it stopped when the checkpoint
+  that took the other's throttling came after that interrupt, not at it. The sample rate is not lowered
   for samples that take too long (`perf_sample_event_took`), which
   `perf_cpu_time_max_percent` sets the limit of; and no other event is
   throttled, as no other event here is an hrtimer's or the hardware's. An
@@ -703,9 +703,13 @@ verified.
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
-  a ring's buffers, waits to fill the rest, as Linux 7.0 on the differential
-  tests' runners does, while the ring hands out again what it has not moved
-  past; Linux master since 8444de681a17 ends it short and fails its link. A send's selected buffers follow Linux master; the kernel of
+  a ring's buffers, waits to fill the rest, as Linux 7.0 does, while the
+  ring hands out again what it has not moved past; Linux master since
+  8444de681a17 ends it short and fails its link. The differential tests'
+  runners differ on it (those on Azure wait, those on AWS end it short), so
+  only unit tests check it; the differential tests take it up again, and
+  this follows master, once the runners on both Azure and AWS carry
+  8444de681a17. A send's selected buffers follow Linux master; the kernel of
   the differential tests' runners still sends a provided buffer whole
   whatever the length (before master's b7322810d187), so the tests do not
   compare that, nor whether a bundle whose length runs out on the last
@@ -1550,12 +1554,12 @@ verified.
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
   cgroup namespace it is in, and there is no
   `/proc/<pid>/timens_offsets` for a time namespace, whose clocks are the
-  first one's. A PID namespace hands out its numbers once each, where
-  Linux's wrap at `pid_max` and are used again; for the same reason
-  `clone3`'s `set_tid` cannot take an ID of the first namespace that a task
-  had before, even once it is freed (`EEXIST`), where Linux takes it again,
-  and its numbers are below 4194304, Linux's highest `pid_max`, whatever the
-  host's is; and a queued signal (`rt_sigqueueinfo`) from
+  first one's. The first PID namespace's `pid_max` starts at 4194304,
+  Linux's highest, whatever the host's is; a task's number that a socket's
+  credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
+  reads 0 in a nested namespace once the task is gone, or that of a task
+  that has its ID since, where Linux still shows the number it had; and a
+  queued signal (`rt_sigqueueinfo`) from
   outside the receiver's namespace has its `si_pid` cleared whatever its
   `si_code`. A namespace file has none of the `NS_GET_*` `ioctl` requests,
   and the numbers of new namespaces are not Linux's, which reuses freed
@@ -1607,6 +1611,13 @@ verified.
   pipe, terminal, socket or regular file, `SIOCOUTQ` for a terminal or
   socket. A guest's own pipes, sockets and regular files are counted as on
   Linux.
+- **Reopening the host's standard streams**: `open` of `/dev/fd/<n>` or
+  `/proc/self/fd/<n>` for one of them succeeds only for the access the
+  stream has (reading for standard input, writing for standard output and
+  error); any other access, such as `creat("/dev/fd/0")`, is `ENXIO`. Linux
+  opens the file behind the stream again, so there it succeeds for
+  `/dev/null`, a regular file, a terminal or a pipe, and only a socket gives
+  `ENXIO`. A guest's own pipes reopen for either access, as on Linux.
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

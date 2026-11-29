@@ -172,11 +172,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`CONFIG_LSM_MMAP_MIN_ADDR`）付きでビルドした Linux は、その下限より下にマッピングを
   置きません。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
   だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
-  `CommitLimit`。ここにはない `vm.overcommit_ratio` と `vm.overcommit_kbytes` が決める）を
+  `CommitLimit`。ここには `vm.overcommit_ratio` も `vm.overcommit_kbytes` もないので、ratio の既定値 50 が決めるメモリーの半分に固定）を
   超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と
-  違って `ENOMEM` になりません。`io` は、Linux の `kernel_read` と `kernel_write` が
-  そのプロセスに数えるもの（`execve` がプログラムとインタープリターを読むこと、コアダンプの
-  書き込み）を数えません。また、Linux がファイルの操作の前でも中でも返す errno
+  違って `ENOMEM` になりません。`io` は、Linux の `kernel_write` が
+  そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
+  `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
+  行いません。また、Linux がファイルの操作の前でも中でも返す errno
   （`EINVAL`、`EFAULT`。eventfd に小さすぎるバッファを渡したときなど）で失敗した読み書きは、
   前で断られたものとして数えません。
   `/proc/stat` は CPU 時間をすべて、`getrusage` と同じくユーザー時間として数えます。スレッドの時間は、システムコールのときにいた CPU（そのあとほかのスレッドの `sched_setaffinity` が
@@ -202,7 +203,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   決めるので、これらのファイルはタスクのもののままで、開くと `ESRCH` です。ランナーが
   7.2 以降になったら paludarium もそれに合わせ、`gone-leader-files` のケースと単体テスト
   `a_task_without_memory_has_its_files_owned_by_root` もそのとき変わります。
-  `meminfo` は `sysinfo` と同じ固定の 4 GiB を、何も使っていないものとして返します。
+  `meminfo` は `sysinfo` と同じ固定の 4 GiB を返し、何を使っていてもすべて空き
+  （`MemFree`、`MemAvailable`）とします。使っている量として数えるのは、マップされた
+  ページ（`AnonPages`、`Mapped`、そのうちの `Shmem` と `Cached`。どこにもマップされて
+  いない tmpfs、memfd、ファイルのページはどこにも数えません）、ロックしたマッピングの
+  ページ（`Mlocked`。共有したページは、ロックしたアドレス空間ごとに数えます）、終わって
+  いない（ゾンビでない）タスクごとに 16 KiB のカーネルスタック、オーバーコミットに数えるプライベートで書き込める
+  メモリー（`Committed_AS`。共有の無名メモリーと shmem のファイルは入りません）だけ
+  です。ページのリスト（`Active`、`Inactive` など）、slab、ページテーブル、dirty と
+  writeback のページは 0 です。
   `GPUActive` と `GPUReclaim` の行は 7.0 より後のカーネルのもので、CI のランナーの
   カーネルが出すのに合わせています。7.0 の行そのままを期待するプログラムには 2 行多く見えます。
 - **自分のルートの一部**：生成される `/proc` や `/dev`（またはその中のディレクトリ）への
@@ -339,15 +348,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **下に伸びるマッピング**：`RLIMIT_AS` は、`mmap` を止めないのと同じく、そうした
   マッピングが伸びること（[機能](./features#system-calls)）も止めません。
 - **マップされていないページにかかる書き出し、一部**：`process_vm_readv`、inotify の読み込み、
-  `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行は、Linux の
-  `copy_to_user` と同じく、フォールトするページの前までを書きます。パイプと通常のファイル
-  （`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
-  返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
-  独自の読み込み操作を持つ `/proc` のファイル（`cmdline`、`environ`、`mem`、`pagemap`、
-  `/proc/sys`、`oom_adj`、`coredump_filter`、`sessionid` など）は読む前に `EFAULT` を返し、
-  位置も変えません。Linux もその多くで `EFAULT` を返しますが、`/proc/sys` のファイルでは読んだ分
-  だけ位置を進め、`oom_adj`、`coredump_filter`、`sessionid` は途中まで写します。ほかの種類の
-  ファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も書かないので、フォールトすると
+  `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、検証器のログ、マップの
+  バッチは、Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。パイプと
+  通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写した
+  バイト数を返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために
+  取っておきます。独自の読み込み操作を持つ `/proc` のファイル（`cmdline`、`environ`、`mem`、
+  `pagemap`、`/proc/sys`、`oom_adj`、`coredump_filter`、`sessionid` など）は読む前に `EFAULT` を
+  返し、位置も変えません。Linux もその多くで `EFAULT` を返しますが、`/proc/sys` のファイルでは
+  読んだ分だけ位置を進め、`oom_adj`、`coredump_filter`、`sessionid` は途中まで写します。ほかの
+  種類のファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も書かないので、フォールトすると
   その前の部分も書かれません。Linux ではそこまでは書かれます。
 - **ページフォールトの数**：`ru_minflt` は Linux と同じく、フォールトを起きたときに
   数えます。スレッドの最初のシステムコールより前の、最初のフォールトから数えます。`execve` のローダーはプログラムのセグメントのページをファイルのバイトで
@@ -514,7 +523,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   オブジェクトも鍵もないので、関数と行の情報、CO-RE の再配置、`fd_array_cnt`、署名は
   断ります。ログには、Linux がレベル 1 と 2 で書く命令ごとと状態ごとのトレースも、master が
   エラーのあとに書く診断もありません。そのため長さ（`log_true_size`）は Linux より短く
-  なります。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
+  なります。Linux はレベル 1 でもそのトレースを書き、プログラムを受け入れると取り消すので、
+  マップされていないページにかかるログのページの前には、Linux ではトレースの先頭が、ここでは
+  ログ自身の行の先頭が残ります。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが

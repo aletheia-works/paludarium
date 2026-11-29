@@ -203,12 +203,14 @@ verified.
   `vm/overcommit_memory` is kept and read
   back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
   at 2 a mapping or growth past the commit limit (`CommitLimit` in
-  `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`,
-  not here, would set) is not `ENOMEM`, nor at 0 one larger than memory and
+  `/proc/meminfo`, fixed at half of memory as `vm.overcommit_ratio`'s
+  default 50 gives it, as neither that nor `vm.overcommit_kbytes` is
+  here) is not `ENOMEM`, nor at 0 one larger than memory and
   swap together, as it is on Linux.
   `io` does not count what Linux's
-  `kernel_read` and `kernel_write` count for the process (`execve` reading its
-  program and interpreter, a core dump's writes), and a read or write that
+  `kernel_write` counts for the process (a core dump's writes), counts each
+  of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
+  listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
   (`EINVAL`, `EFAULT`: an eventfd's too small a buffer) is taken as refused
   before it, so not counted.
@@ -239,7 +241,16 @@ verified.
   is `ESRCH`; paludarium follows that once the runners run 7.2 or later, and
   the `gone-leader-files` case and the unit test
   `a_task_without_memory_has_its_files_owned_by_root` change with it.
-  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, with nothing used.
+  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
+  (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
+  only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and
+  `Cached`, so a page of tmpfs, a memfd or a file that nothing maps counts
+  nowhere), the pages of locked mappings (`Mlocked`, in each space that
+  locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
+  private writable memory charged against overcommit (`Committed_AS`,
+  without shared anonymous memory or shmem files); the page lists
+  (`Active`, `Inactive` and the rest), slab, page tables and dirty or
+  writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
@@ -403,20 +414,20 @@ verified.
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
-  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64` and
-  `bpf`'s test runs write the part before the page that faults, as Linux's
-  `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
-  pipe or a regular file, `/proc`'s included, giving the bytes copied and
-  moving the file position by them alone; a seq file keeps the rest for the
-  next read. `/proc`'s files with read operations of their own (`cmdline`,
-  `environ`, `mem`, `pagemap`, `/proc/sys`, `oom_adj`, `coredump_filter`,
-  `sessionid` and the like) give `EFAULT` before reading and keep their
-  position. Linux gives `EFAULT` for most of them too, but moves a
-  `/proc/sys` file's position past what it read, and copies `oom_adj`,
-  `coredump_filter` and `sessionid` out in part. Other kinds of file, and
-  most other calls, write their output whole or not at all, so one that
-  faults leaves the part before the fault unwritten, where Linux has
-  written it.
+  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`, and
+  `bpf`'s test runs, verifier log and map batches write the part before the
+  page that faults, as Linux's `copy_to_user` does. So do `read`, `readv`,
+  `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
+  giving the bytes copied and moving the file position by them alone; a seq
+  file keeps the rest for the next read. `/proc`'s files with read
+  operations of their own (`cmdline`, `environ`, `mem`, `pagemap`,
+  `/proc/sys`, `oom_adj`, `coredump_filter`, `sessionid` and the like) give
+  `EFAULT` before reading and keep their position. Linux gives `EFAULT` for
+  most of them too, but moves a `/proc/sys` file's position past what it
+  read, and copies `oom_adj`, `coredump_filter` and `sessionid` out in part.
+  Other kinds of file, and most other calls, write their output whole or
+  not at all, so one that faults leaves the part before the fault
+  unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   `execve`'s loader fills the pages of the program's segments
@@ -626,7 +637,10 @@ verified.
   a signature are refused. The log has no trace of each instruction or
   state, which Linux writes at levels 1 and 2, and master's diagnostics
   after an error are not written, so its size (`log_true_size`) is
-  smaller than Linux's. `BPF_PROG_TEST_RUN` runs socket filters as
+  smaller than Linux's. At level 1 Linux writes that trace and takes it
+  back once it takes the program, so a log that runs into an unmapped
+  page holds the trace's start before the page, where here it holds the
+  start of the log's own lines. `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with

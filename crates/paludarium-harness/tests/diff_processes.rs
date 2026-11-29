@@ -398,6 +398,8 @@ mod linux {
         bpf_bloom => ("bpf-bloom", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_calls => ("bpf-calls", "bpf", root),
+        // Its maps and loads need CAP_BPF.
+        bpf_copy_out => ("bpf-copy-out", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_elements => ("bpf-elements", "bpf", root),
         // Its maps need CAP_BPF.
@@ -736,6 +738,7 @@ mod linux {
         processes_enoent => ("enoent", "process"),
         processes_etxtbsy => ("etxtbsy", "process"),
         processes_exec => ("exec", "process"),
+        processes_exec_io => ("exec-io", "process"),
         processes_exec_names => ("exec-names", "process"),
         processes_exec_pending => ("exec-pending", "exec-pending"),
         processes_exec_truncated => ("exec-truncated", "process"),

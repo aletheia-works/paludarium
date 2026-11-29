@@ -4226,7 +4226,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `do_readv`、`do_preadv` がそれぞれ決めるとおり、ファイル自身の読み書きで失敗した
   呼び出しは数え、その前に断られたものは数えません（`readv` は不正なディスクリプタも
   数え、`pread64` は位置のないファイルを数えません）。`splice`、`tee`、`vmsplice`、
-  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。`read_bytes`、
+  `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
+  ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
+  スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、
+  ELF プログラムのプログラムヘッダーとインタープリター名、インタープリターの ELF ヘッダーと
+  プログラムヘッダーです。exec がそのあと失敗しても数え、最初のプログラムの分も数えます。
+  位置が `i64::MAX` を超える読み出しはその前に断られるので数えません。`read_bytes`、
   `write_bytes`、`cancelled_write_bytes` は、ファイルがすべてメモリにある Linux と同じく
   0 です。ブロックデバイスがないからです。スレッドのファイルはそのスレッドの数を示し、
   プロセスのファイルは、Linux の `do_io_accounting` と `wait_task_zombie` と同じく、
@@ -4535,8 +4540,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - `/proc/loadavg`、`/proc/meminfo`、`/proc/uptime` は、Linux と同じ形式で `sysinfo` と
   合った値を返します。ロードアベレージは 0 で、動いているタスク（`/proc/stat` の
-  `procs_running` が数えるスレッド）と生きているタスクの数、読み手の PID 名前空間が最後に順に配った番号が続きます。メモリは合計、空き、使えるものがどれも 4 GiB で、ほかの
-  使用はなく、スワップも huge page もありません。行は、zswap、メモリー障害、transparent huge
+  `procs_running` が数えるスレッド）と生きているタスクの数、読み手の PID 名前空間が最後に順に配った番号が続きます。メモリは合計、空き、使えるものがどれも 4 GiB で、使って
+  いる量として、アドレス空間がマップした無名、ファイル、shmem のページ（共有したものは
+  一度だけ）、ロックしたページ、タスクのカーネルスタック、オーバーコミットに数える
+  メモリーを数えます（制限を参照）。スワップも huge page もありません。行は、zswap、メモリー障害、transparent huge
   page、CMA、unaccepted memory を組み込んだ x86-64 の Linux 7.0 のものに、その後のカーネルが加えた GPU の行を足したもので（どれも 0）、コミットの
   上限はメモリーの半分（`vm.overcommit_ratio` の 50）、vmalloc の領域は 4 段のページングの
   もの、ダイレクトマップは最初の 2 MiB のほかを 2 MiB のページで覆い、CPU に `pdpe1gb` が
@@ -5383,7 +5390,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `LOOKUP_AND_DELETE_ELEM`（配列ではカーネルの `ENOTSUPP`、524）、`BPF_MAP_FREEZE`
   （どのディスクリプタからの書き込みも止めるので、2 回目も `EPERM`）は、ディスクリプタのアクセスを
   要ります（`EPERM`）。バッチのコマンドは、数を指定して検索、更新、削除、検索して削除を行い、
-  `count` を書き戻します（配列は削除できません、`ENOTSUPP`）。`BPF_OBJ_GET_INFO_BY_FD` は
+  `count` を書き戻します（配列は削除できません、`ENOTSUPP`）。キーや値がマップされていない
+  ページにかかると、そのページの前までを書き、`count` を 0 のまま `EFAULT` になります。ハッシュは
+  `out_batch` を `count` の前に、配列は後に書きます。`BPF_OBJ_GET_INFO_BY_FD` は
   マップの `struct bpf_map_info` を求められた長さまで返します（ディスクリプタがなければ
   `EBADFD`、マップでなければ `EINVAL`）。どのマップにもマシンの ID があり、Linux の
   `idr_alloc_cyclic` と同じく 1 から順に渡され、マップの最後の参照がなくなると空きます。
@@ -5851,8 +5860,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（二つの
   カーネルで言い方が違うときは 7.0 の言い方）と "processed %d insns" の行を、固定
-  （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、書けないログは
-  `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。読み込んだ
+  （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
+  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。読み込んだ
   プログラムは `anon_inode:bpf-prog` の close-on-exec のディスクリプタです。その fdinfo は、
   型、タグ（Linux の `bpf_prog_calc_tag` と同じく、マップのディスクリプタを除いた命令の
   SHA-256 の先頭 8 バイト）、メモリ（96 バイトのヘッダーと命令をページで。書き換えで命令が増えれば、その数で）、ID（マップとは

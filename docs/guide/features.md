@@ -4956,8 +4956,14 @@ kernel.
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
   counts even a bad descriptor, `pread64` not a file without a position).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
-  count nothing, as on Linux. `read_bytes`, `write_bytes` and
-  `cancelled_write_bytes` are 0, as on a Linux whose files are all in
+  count nothing, as on Linux. Exec's own reads of the files it runs count
+  for the thread that ran it, each as Linux's `kernel_read` counts one: the
+  first 256 bytes of the program and of each script on the way
+  (`prepare_binprm`), an ELF program's headers and its interpreter's name,
+  and the interpreter's ELF header and program headers, whether the exec
+  then fails or not, and the first program's too. A read at a position
+  past `i64::MAX` is refused before it, so not counted. `read_bytes`,
+  `write_bytes` and `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
   process's adds those of its threads, of its threads that have ended, and
   of the children it reaped with `wait` (with theirs), as Linux's
@@ -5322,8 +5328,11 @@ kernel.
   in Linux's formats: load averages of 0 with the running tasks (the threads
   `/proc/stat`'s `procs_running` counts), the live tasks and the last
   number the reader's PID namespace handed out in turn; 4 GiB of total,
-  free and available memory and
-  nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
+  free and available memory, with the anonymous, file and shmem pages the
+  address spaces map (each once, however many share it), those locked,
+  the tasks' kernel stacks and the memory charged against overcommit
+  counted as used (see limitations), no swap and no huge pages, in Linux
+  7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
   CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
   (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
@@ -6319,7 +6328,9 @@ kernel.
   descriptor, so that a second one is `EPERM` too) take the access the descriptor has
   (`EPERM`). The batch commands look up, update, delete and look up and
   delete by count, with `count` written back (an array deletes nothing,
-  `ENOTSUPP`). `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
+  `ENOTSUPP`). A key or value that runs into an unmapped page is written
+  up to that page, and the command is `EFAULT` with `count` 0; a hash
+  writes `out_batch` before `count`, an array after it. `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
   up to the length asked for (`EBADFD` for no descriptor, `EINVAL` for one
   of no map). Every map has an ID of the machine's, handed out from 1 up
   as Linux's `idr_alloc_cyclic` does and freed as the map's last
@@ -6903,7 +6914,8 @@ kernel.
   why a program was refused, in 7.0's words where the two kernels word it
   differently, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
-  that cannot be written `EFAULT`, in place of the load's result, and
+  that runs into an unmapped page `EFAULT`, with its text written from the
+  start up to that page, in place of the load's result, and
   `log_true_size` gives its length. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with

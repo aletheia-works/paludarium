@@ -1987,6 +1987,15 @@ fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     c.mem.write(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT)
 }
 
+/// A batch's `copy_to_user`: the bytes up to the page that faults are
+/// written, and then it is `EFAULT`.
+fn copy_partly(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+    if c.copy_out(at, bytes) < bytes.len() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
+
 /// `BPF_MAP_LOOKUP_ELEM`, as Linux's `map_lookup_elem`.
 fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     check_attr(attr, 32)?;
@@ -2243,8 +2252,10 @@ fn array_lookup_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Resul
             }
             Err(e) => return Err(e),
         }
-        write(c, element(keys, u64::from(done), key_size), &key)?;
-        copy_value(c, map, &key, element(values, u64::from(done), value_size))?;
+        // The value is taken first, then the key and the value copied out.
+        let value = map.get(&key)?;
+        copy_partly(c, element(keys, u64::from(done), key_size), &key)?;
+        copy_partly(c, element(values, u64::from(done), value_size), &value)?;
         done += 1;
         previous = Some(key);
     }
@@ -2252,7 +2263,7 @@ fn array_lookup_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Resul
     if done > 0
         && let Some(last) = &previous
     {
-        write(c, out_batch, last)?;
+        copy_partly(c, out_batch, last)?;
     }
     result
 }
@@ -2298,8 +2309,8 @@ fn hash_lookup_batch(
     let (taken, left) = map.take(start as usize, max as usize, delete);
     let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
     for (i, (key, value)) in taken.iter().enumerate() {
-        write(c, element(keys, i as u64, key_size), key)?;
-        write(c, element(values, i as u64, value_size), value)?;
+        copy_partly(c, element(keys, i as u64, key_size), key)?;
+        copy_partly(c, element(values, i as u64, value_size), value)?;
     }
     let done = taken.len() as u32;
     let next = if delete {
@@ -2308,8 +2319,9 @@ fn hash_lookup_batch(
         start.saturating_add(done)
     };
     let remaining = left as u32 > next;
+    // A hash gives back where the next batch starts before the count.
+    copy_partly(c, out_batch, &next.to_le_bytes())?;
     put_count(c, at, done)?;
-    write(c, out_batch, &next.to_le_bytes())?;
     if done == 0 || !remaining && done < max {
         return Err(Errno::ENOENT);
     }

@@ -2021,6 +2021,135 @@ static int case_pin(void) {
     return 0;
 }
 
+/* bpf-copy-out: the verifier's log and map batches written to buffers that
+   end at an unmapped page. copy_to_user writes the bytes up to the page
+   that faults, and the call is EFAULT. */
+static unsigned char *edge(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED || munmap(two + page, page)) exit(80);
+    memset(two, 0xaa, page);
+    return two + page;
+}
+
+/* How many of the n bytes before end were written: those not 0xaa. */
+static int written(const unsigned char *end, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) count += end[i - n] != 0xaa;
+    return count;
+}
+
+static void hex(const char *name, const unsigned char *at, int n) {
+    printf(" %s=", name);
+    for (int i = 0; i < n; i++) printf("%02x", at[i]);
+}
+
+static char log_whole[4096];
+
+/* A load whose log, of size bytes at level, starts n bytes before an
+   unmapped page: what it gives, how much was written, and whether that
+   is the start of the log the same load writes in whole. */
+static void log_edge(const char *name, uint32_t level, uint32_t size, int n) {
+    struct prog_attr p = prog();
+    p.log_level = level;
+    p.log_size = sizeof log_whole;
+    p.log_buf = (uintptr_t)log_whole;
+    memset(log_whole, 0, sizeof log_whole);
+    long whole = bpf(PROG_LOAD, &p, sizeof p);
+    if (whole >= 0) close((int)whole);
+    uint32_t true_size = p.log_true_size;
+    unsigned char *end = edge();
+    p = prog();
+    p.log_level = level;
+    p.log_size = size;
+    p.log_buf = (uintptr_t)(end - n);
+    long r = bpf(PROG_LOAD, &p, sizeof p);
+    if (r >= 0) close((int)r);
+    int w = written(end, n);
+    say("log %s %ld written=%d start=%d long=%d same-size=%d", name, r, w,
+        !memcmp(end - n, log_whole, (size_t)w), true_size > (uint32_t)n + 1, p.log_true_size == true_size);
+    munmap(end - sysconf(_SC_PAGESIZE), (size_t)sysconf(_SC_PAGESIZE));
+}
+
+static int case_copy_out(void) {
+    /* Level 2, as at level 1 Linux writes the walk's trace first and
+       takes it back once the program is taken, and the emulator has no
+       trace (limitations.md). */
+    log_edge("rotating-full", 2, 64, 20);
+    log_edge("rotating-room", 2, 4096, 20);
+    log_edge("fixed-full", 2 | 8, 64, 20);
+    log_edge("fixed-room", 2 | 8, 4096, 20);
+    log_edge("gone", 1, 64, 0);
+    /* The log fits before the page but its NUL does not. */
+    struct prog_attr p = prog();
+    p.log_level = 1;
+    p.log_size = sizeof log_whole;
+    p.log_buf = (uintptr_t)log_whole;
+    long whole = bpf(PROG_LOAD, &p, sizeof p);
+    if (whole >= 0) close((int)whole);
+    log_edge("nul", 1, 4096, (int)p.log_true_size - 1);
+
+    int array = make(TYPE_ARRAY, 4, 8, 5, 0);
+    uint32_t k[5] = {0, 1, 2, 3, 4}, count = 5;
+    uint64_t v[5] = {100, 101, 102, 103, 104};
+    batch(MAP_UPDATE_BATCH, array, NULL, NULL, k, v, &count, 0);
+    uint32_t gk[5], out = 99;
+    uint64_t gv[5];
+    unsigned char *end = edge();
+    count = 3;
+    long r = batch(MAP_LOOKUP_BATCH, array, NULL, &out, end - 6, gv, &count, 0);
+    printf("array keys %ld count=%u out=%u", r, count, out);
+    hex("keys", end - 6, 6);
+    say("");
+    memset(end - 16, 0xaa, 16);
+    count = 3;
+    r = batch(MAP_LOOKUP_BATCH, array, NULL, &out, gk, end - 12, &count, 0);
+    printf("array values %ld count=%u out=%u", r, count, out);
+    hex("values", end - 12, 12);
+    say("");
+    memset(end - 16, 0xaa, 16);
+    count = 3;
+    r = batch(MAP_LOOKUP_BATCH, array, NULL, end - 2, gk, gv, &count, 0);
+    printf("array out %ld count=%u", r, count);
+    hex("out", end - 2, 2);
+    say("");
+    close(array);
+
+    int hash = make(TYPE_HASH, 4, 8, 1, 0);
+    uint32_t key = 7;
+    uint64_t value = 70;
+    elem(MAP_UPDATE_ELEM, hash, &key, &value, ANY);
+    memset(end - 16, 0xaa, 16);
+    count = 4;
+    out = 99;
+    r = batch(MAP_LOOKUP_BATCH, hash, NULL, &out, end - 2, gv, &count, 0);
+    printf("hash keys %ld count=%u out=%u", r, count, out);
+    hex("keys", end - 2, 2);
+    say("");
+    memset(end - 16, 0xaa, 16);
+    count = 4;
+    r = batch(MAP_LOOKUP_BATCH, hash, NULL, &out, gk, end - 4, &count, 0);
+    printf("hash values %ld count=%u out=%u", r, count, out);
+    hex("values", end - 4, 4);
+    say("");
+    memset(end - 16, 0xaa, 16);
+    count = 4;
+    r = batch(MAP_LOOKUP_BATCH, hash, NULL, end - 2, gk, gv, &count, 0);
+    printf("hash out %ld count=%u", r, count);
+    hex("out", end - 2, 2);
+    say("");
+    memset(end - 16, 0xaa, 16);
+    count = 4;
+    out = 99;
+    r = batch(MAP_LOOKUP_AND_DELETE_BATCH, hash, NULL, &out, end - 2, gv, &count, 0);
+    printf("hash take keys %ld count=%u out=%u", r, count, out);
+    hex("keys", end - 2, 2);
+    say("");
+    keys("hash after take", hash);
+    close(hash);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self_path = argc > 2 ? argv[2] : argv[0];
@@ -2036,6 +2165,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-lpm")) return case_lpm();
     if (!strcmp(mode, "bpf-maps")) return case_maps();
     if (!strcmp(mode, "bpf-prog-load")) return case_prog_load();
+    if (!strcmp(mode, "bpf-copy-out")) return case_copy_out();
     if (!strcmp(mode, "bpf-mmap")) return case_mmap();
     /* What bpf-mmap's child execs: it says it runs on the descriptor
        after its path, then waits on the next. */

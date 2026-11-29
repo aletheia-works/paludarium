@@ -10659,7 +10659,9 @@ fn system_file(
             crate::proc::render_loadavg(c.processes.running_tasks(c.tid), tasks, last_pid)
         }
         crate::proc::SystemEntry::Meminfo => {
-            crate::proc::render_meminfo(crate::syscalls::SYSINFO_RAM)
+            let (memories, threads) = c.processes.memories();
+            let used = crate::proc::memory_in_use(&memories, threads);
+            crate::proc::render_meminfo(crate::syscalls::SYSINFO_RAM, &used)
         }
         crate::proc::SystemEntry::Stat => {
             let forks = c.processes.forks();

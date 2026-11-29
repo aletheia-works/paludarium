@@ -1315,15 +1315,19 @@ impl Kernel {
                 .map(|s| s.len() + 1 + 8)
                 .sum::<usize>(),
         );
-        let (loaded, _) = processes::follow_scripts(
+        let mut opens = processes::ExecOpens::default();
+        let followed = processes::follow_scripts(
             &self.files,
             &credentials::Credentials::default(),
             (path.to_vec(), loaded),
             program,
             &mut Vec::new(),
             (argv, &mut budget),
-            &mut processes::ExecOpens::default(),
-        )?;
+            &mut opens,
+        );
+        // Its reads of the files count for the first thread, as an exec's.
+        self.group.account_io(self.process.pid, opens.reads());
+        let (loaded, _) = followed?;
         let script = loaded != resolved;
         Ok((loaded, script))
     }
@@ -1333,6 +1337,14 @@ impl Kernel {
     /// ([`paludarium_mmu::AddressSpace::with_min_addr`]).
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
+    }
+    /// Counts the first program's reads of its ELF interpreter, at `path`,
+    /// for the first thread, as an exec counts them in `/proc/<pid>/io`: its
+    /// ELF header, then its program headers.
+    pub fn first_interpreter_read(&self, path: &[u8]) {
+        let opens = processes::ExecOpens::default();
+        processes::exec_read_interpreter(&self.files, path, &opens, None);
+        self.group.account_io(self.process.pid, opens.reads());
     }
     /// What the mappings of the first program's ELF interpreter, at `path`,
     /// keep while they last: a hold on its file, as Linux's hold theirs.

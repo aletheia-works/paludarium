@@ -413,13 +413,15 @@ pub(crate) fn ok(value: u64) -> Outcome {
 
 fn sys_getrandom(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let result = (|| {
-        if a[2] & !7 != 0 {
+        // GRND_INSECURE with GRND_RANDOM asks for two things at once.
+        if a[2] & !7 != 0 || a[2] & 6 == 6 {
             return Err(Errno::EINVAL);
         }
         let len = usize::try_from(a[1].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
-        c.mem
-            .check_write(GuestAddr(a[0]), len)
-            .map_err(|_| Errno::EFAULT)?;
+        // `import_ubuf`, then `get_random_bytes_user`, which copies up to
+        // the first page that faults and gives what it copied (EFAULT for
+        // none).
+        crate::sockets::access_ok(a[0], len)?;
         let mut bytes = [0u8; 256];
         let mut done = 0;
         while done < len {
@@ -427,13 +429,14 @@ fn sys_getrandom(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             c.host
                 .random_bytes(&mut bytes[..count])
                 .map_err(|_| Errno::EIO)?;
-            c.mem
-                .write(
-                    GuestAddr(a[0].checked_add(done as u64).ok_or(Errno::EFAULT)?),
-                    &bytes[..count],
-                )
-                .map_err(|_| Errno::EFAULT)?;
-            done += count;
+            let wrote = c.copy_out(a[0] + done as u64, &bytes[..count]);
+            done += wrote;
+            if wrote < count {
+                break;
+            }
+        }
+        if done == 0 && len != 0 {
+            return Err(Errno::EFAULT);
         }
         Ok(done as u64)
     })();
@@ -1832,7 +1835,33 @@ fn sys_rt_sigreturn(c: &mut Context<'_>, _a: [u64; 6]) -> Outcome {
         Err(()) => Outcome::BadFrame,
     }
 }
+/// Writes `bytes` to `at` as Linux's `copy_to_user` copies them: a page at
+/// a time, up to the first page that cannot be written, giving how many
+/// bytes it wrote. Each page's part is written whole or not at all.
+pub(crate) fn copy_out(mem: &AddressSpace, at: u64, bytes: &[u8]) -> usize {
+    const PAGE: u64 = 4096;
+    let mut done = 0;
+    while done < bytes.len() {
+        let Some(here) = at.checked_add(done as u64) else {
+            break;
+        };
+        let step = ((PAGE - here % PAGE) as usize).min(bytes.len() - done);
+        if mem
+            .write(GuestAddr(here), &bytes[done..done + step])
+            .is_err()
+        {
+            break;
+        }
+        done += step;
+    }
+    done
+}
+
 impl Context<'_> {
+    /// [`copy_out`] to the caller's memory.
+    pub(crate) fn copy_out(&self, at: u64, bytes: &[u8]) -> usize {
+        copy_out(self.mem, at, bytes)
+    }
     /// The PID namespace of the calling thread, which numbers the tasks it
     /// names and sees.
     pub(crate) fn pid_space(&self) -> std::sync::Arc<crate::namespaces::Namespace> {
@@ -5713,4 +5742,52 @@ fn sys_membarrier(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 fn sys_set_tid_address(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     c.process.clear_child_tid = a[0];
     ok(u64::from(c.process.pid))
+}
+
+#[cfg(test)]
+mod copy_out_tests {
+    use super::copy_out;
+    use paludarium_mmu::{AddressSpace, MappingKind, Prot};
+    use paludarium_types::GuestAddr;
+
+    /// Two writable pages at 0x10000, then a hole.
+    fn memory() -> AddressSpace {
+        let mut mem = AddressSpace::new();
+        mem.map(
+            Some(GuestAddr(0x10000)),
+            0x2000,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        mem
+    }
+
+    #[test]
+    fn a_copy_that_does_not_fault_writes_everything() {
+        let mem = memory();
+        assert_eq!(copy_out(&mem, 0x10ffc, b"abcdefgh"), 8);
+        let mut back = [0; 8];
+        mem.read(GuestAddr(0x10ffc), &mut back).unwrap();
+        assert_eq!(&back, b"abcdefgh");
+    }
+
+    #[test]
+    fn a_copy_that_faults_on_its_first_page_writes_nothing() {
+        let mem = memory();
+        assert_eq!(copy_out(&mem, 0x12000, b"abcd"), 0);
+        assert_eq!(copy_out(&mem, 0xfffc, b"abcdefgh"), 0);
+        assert_eq!(copy_out(&mem, u64::MAX - 1, b"abcd"), 0);
+    }
+
+    #[test]
+    fn a_copy_that_faults_in_the_middle_writes_the_pages_before() {
+        let mem = memory();
+        assert_eq!(copy_out(&mem, 0x11ffa, b"abcdefgh"), 6);
+        let mut back = [0; 6];
+        mem.read(GuestAddr(0x11ffa), &mut back).unwrap();
+        assert_eq!(&back, b"abcdef");
+        let page = vec![7; 0x1800];
+        assert_eq!(copy_out(&mem, 0x10c00, &page), 0x1400);
+    }
 }

@@ -395,6 +395,12 @@ verified.
 - **Mappings that grow down**: `RLIMIT_AS` does not stop the growth of
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
+- **Copy-outs that run into an unmapped page, in part**: `read` and
+  `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
+  `getdents`, `getdents64` and `bpf`'s test runs write the part before the
+  page that faults, as Linux's `copy_to_user` does. Most other calls write
+  their output whole or not at all, so one that faults leaves the part
+  before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   `execve`'s loader fills the pages of the program's segments

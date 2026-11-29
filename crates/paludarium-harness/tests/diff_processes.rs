@@ -458,6 +458,9 @@ mod linux {
         command_pre_exec_missing => ("pre-exec-missing", "command"),
         command_spawn => ("spawn", "command"),
         command_status => ("status", "command"),
+        copy_out_getdents => ("copy-out-getdents", "copy-out"),
+        copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
+        copy_out_readlink => ("copy-out-readlink", "copy-out"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.

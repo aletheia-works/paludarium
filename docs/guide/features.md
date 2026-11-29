@@ -219,7 +219,17 @@ kernel.
   directory is unchanged, and `dup` and `fork` share the place. `getdents`
   is the same with the old `linux_dirent`, whose last byte is the type. Both
   keep the count in an `int` as Linux does, so one of 2 GiB or more fits no
-  entry (`EINVAL`).
+  entry (`EINVAL`). Each entry is written field by field in `filldir`'s
+  order, its padding left as it was, so a buffer that runs into an
+  unmapped page gets the entries that fit before it, and the one that
+  faulted stays to be read; when that is the first, the call gives
+  `EFAULT`.
+
+- `getrandom` writes up to the page that faults and gives what it wrote
+  (`EFAULT` when that is nothing), and refuses `GRND_INSECURE` with
+  `GRND_RANDOM` (`EINVAL`). `readlink` and `readlinkat` check that their
+  size, an `int`, is above 0 (`EINVAL`) before the path, and write up to
+  the page that faults but then give `EFAULT`, as `readlink_copy` does.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular

@@ -2577,6 +2577,53 @@ fn fstatfs_of_a_named_fifo_is_its_file_system_s() {
     assert_eq!(words(&f, mine)[0], 0x5049_5045);
 }
 #[test]
+fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
+    let mut f = fixture();
+    let (name, good, end) = (DATA, DATA + 0x100, DATA + 0x2000);
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    // getrandom gives what it copied, and EFAULT only for none.
+    assert_eq!(f.ret(318, &[end - 100, 200, 0]), 100);
+    assert_eq!(f.ret(318, &[end, 8, 0]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(318, &[end, 0, 0]), 0);
+    assert_eq!(f.ret(318, &[end - 8, 8, 6]), errno(Errno::EINVAL));
+    // readlink copies up to the fault and gives EFAULT; its size is an
+    // int checked before the path.
+    f.mem.write(GuestAddr(name), b"/dev/stdin\0").unwrap();
+    assert_eq!(f.ret(89, &[name, end - 4, 64]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 4, 4), b"/pro");
+    assert_eq!(f.ret(89, &[name, good, 1 << 31]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(89, &[0x1000, good, 0]), errno(Errno::EINVAL));
+    // getdents64 takes the entries it could write whole; the one that
+    // faulted stays to be read.
+    f.mem.write(GuestAddr(name), b"/dev\0").unwrap();
+    let dir = f.ret(2, &[name, 0o200000]);
+    f.mem.write(GuestAddr(end - 48), &[0xee; 48]).unwrap();
+    assert_eq!(f.ret(217, &[dir, end - 48, 0x1000]), 48);
+    assert_eq!(read(&f, end - 48 + 21, 1)[0], 0xee); // "."'s padding
+    assert_eq!(f.mem.read_u64(GuestAddr(end - 16)).unwrap(), 2); // ".."'s d_off
+    assert!(f.ret(217, &[dir, good, 0x1000]) > 0);
+    assert_eq!(read(&f, good + 19, 3), b"fd\0");
+    // A first entry that faults gives EFAULT, after the fields before it.
+    let dir = f.ret(2, &[name, 0o200000]);
+    assert_eq!(f.ret(217, &[dir, end - 8, 0x1000]), errno(Errno::EFAULT));
+    f.mem.write(GuestAddr(end - 16), &[0xee; 16]).unwrap();
+    assert_eq!(f.ret(217, &[dir, end - 16, 0x1000]), errno(Errno::EFAULT));
+    assert_eq!(f.mem.read_u64(GuestAddr(end - 8)).unwrap(), 0); // its own d_off
+    assert_ne!(
+        f.mem.read_u64(GuestAddr(end - 16)).unwrap(),
+        0xeeee_eeee_eeee_eeee
+    );
+    assert!(f.ret(217, &[dir, good, 0x1000]) > 0);
+    assert_eq!(read(&f, good + 19, 2), b".\0");
+    // The old getdents too.
+    let dir = f.ret(2, &[name, 0o200000]);
+    assert_eq!(f.ret(78, &[dir, end - 48, 0x1000]), 48);
+}
+#[test]
 fn dev_reports_its_devices_and_lists_them() {
     let mut f = fixture();
     let (name, out) = (DATA, DATA + 0x100);

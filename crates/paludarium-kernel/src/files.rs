@@ -3004,7 +3004,6 @@ fn directory_entries(
     let position = d.file.seek(0, 1)? as usize;
     let mut listed = d.listed.lock().unwrap_or_else(PoisonError::into_inner);
     listed.seek(position, &entries);
-    let mut bytes = Vec::new();
     let mut returned = Vec::new();
     // Linux keeps the count in an `int`: one past `i32::MAX` is negative,
     // so no entry fits.
@@ -3012,32 +3011,67 @@ fn directory_entries(
     // A `linux_dirent` has its name after 18 bytes and its type in its last
     // byte; a `linux_dirent64` has the type, then the name, after 18.
     let name_at = if old { 18 } else { 19 };
+    // Each field is written whole or not at all (`unsafe_put_user`), in
+    // `filldir`'s order: the previous entry's `d_off` (an entry's own
+    // position until the next one rewrites it), then `d_ino`, `d_reclen`,
+    // `d_type`, the name's NUL and the name; the padding is left as it was.
+    // An entry that faults is not taken and ends the call: the entries
+    // before it are what it gives, and with none it is EFAULT.
+    let put = |at: u64, bytes: &[u8]| c.mem.write(GuestAddr(at), bytes).is_ok();
+    let (mut used, mut previous, mut faulted) = (0, 0, false);
     for e in entries.iter().filter(|e| !listed.names.contains(&e.name)) {
         let size = (name_at + e.name.len() + 1 + usize::from(old)).div_ceil(8) * 8;
-        if bytes.len() + size > room {
-            if bytes.is_empty() {
+        if used + size > room {
+            if returned.is_empty() {
                 return Err(Errno::EINVAL);
             }
             break;
         }
-        let pos = bytes.len();
-        bytes.resize(pos + size, 0);
-        bytes[pos..pos + 8].copy_from_slice(&e.inode.to_le_bytes());
-        let next = position + returned.len() + 1;
-        bytes[pos + 8..pos + 16].copy_from_slice(&(next as u64).to_le_bytes());
-        bytes[pos + 16..pos + 18].copy_from_slice(&(size as u16).to_le_bytes());
-        if old {
-            bytes[pos + size - 1] = e.kind;
-        } else {
-            bytes[pos + 18] = e.kind;
+        let at = buf.wrapping_add(used as u64);
+        let before = at.wrapping_sub(previous as u64);
+        let offset = (position + returned.len()) as u64;
+        let kind_at = at.wrapping_add(if old { size as u64 - 1 } else { 18 });
+        let name = at.wrapping_add(name_at as u64);
+        let written = crate::sockets::access_ok(before, size + previous).is_ok()
+            && put(before.wrapping_add(8), &offset.to_le_bytes())
+            && put(at, &e.inode.to_le_bytes())
+            && put(at.wrapping_add(16), &(size as u16).to_le_bytes())
+            && put(kind_at, &[e.kind])
+            && put(name.wrapping_add(e.name.len() as u64), &[0])
+            && put_name(&put, name, &e.name);
+        if !written {
+            faulted = true;
+            break;
         }
-        bytes[pos + name_at..pos + name_at + e.name.len()].copy_from_slice(&e.name);
         returned.push(&e.name);
+        used += size;
+        previous = size;
     }
-    output(c, buf, &bytes)?;
+    if returned.is_empty() {
+        return if faulted { Err(Errno::EFAULT) } else { Ok(0) };
+    }
     d.file.seek(returned.len() as i64, 1)?;
     listed.returned(&returned);
-    Ok(bytes.len() as u64)
+    // The last entry's `d_off` is the position after it.
+    let last = buf.wrapping_add((used - previous) as u64 + 8);
+    if !put(last, &((position + returned.len()) as u64).to_le_bytes()) {
+        return Err(Errno::EFAULT);
+    }
+    Ok(used as u64)
+}
+/// A directory entry's name, written as `unsafe_copy_to_user` writes it: 8
+/// bytes at a time, then 4, 2 and 1, each whole or not at all.
+fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
+    let mut done = 0;
+    for width in [8, 4, 2, 1] {
+        while name.len() - done >= width {
+            if !put(at.wrapping_add(done as u64), &name[done..done + width]) {
+                return false;
+            }
+            done += width;
+        }
+    }
+    true
 }
 /// `ustat(dev, ubuf)`, as Linux's: the free blocks and inodes of the
 /// filesystem whose device `dev` is, in the "new" encoding `stat`'s
@@ -6723,14 +6757,23 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         89 | 267 => {
-            // An empty path reads the link an `O_PATH | O_NOFOLLOW`
+            // `do_readlinkat`: an `int` size above 0 (EINVAL) before the
+            // path. An empty path reads the link an `O_PATH | O_NOFOLLOW`
             // descriptor holds; any other descriptor, and the working
-            // directory (AT_FDCWD), is no link (ENOENT), as Linux's
-            // `do_readlinkat` finds.
-            if n == 267 && path(c, a[1])?.is_empty() {
-                if a[3] == 0 {
-                    return Err(Errno::EINVAL);
+            // directory (AT_FDCWD), is no link (ENOENT). `readlink_copy`
+            // copies up to a fault and then gives EFAULT.
+            let size = if n == 89 { a[2] } else { a[3] } as i32;
+            if size <= 0 {
+                return Err(Errno::EINVAL);
+            }
+            let copy = |c: &Context<'_>, buf: u64, link: &[u8]| {
+                let count = link.len().min(size as usize);
+                if c.copy_out(buf, &link[..count]) < count {
+                    return Err(Errno::EFAULT);
                 }
+                Ok(count as u64)
+            };
+            if n == 267 && path(c, a[1])?.is_empty() {
                 if a[0] as i32 == -100 {
                     return Err(Errno::ENOENT);
                 }
@@ -6741,26 +6784,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     .and_then(|v| v.downcast_ref::<LinkPath>())
                     .ok_or(Errno::ENOENT)?;
                 let b = link.read(c)?;
-                let count = b
-                    .len()
-                    .min(usize::try_from(a[3]).map_err(|_| Errno::EINVAL)?);
-                output(c, a[2], &b[..count])?;
-                return Ok(count as u64);
+                return copy(c, a[2], &b);
             }
-            let (p, buf, len) = if n == 89 {
-                (looked_up(c, (-100i32) as u64, a[0], false)?.0, a[1], a[2])
+            let (p, buf) = if n == 89 {
+                (looked_up(c, (-100i32) as u64, a[0], false)?.0, a[1])
             } else {
-                (looked_up(c, a[0], a[1], false)?.0, a[2], a[3])
+                (looked_up(c, a[0], a[1], false)?.0, a[2])
             };
-            if len == 0 {
-                return Err(Errno::EINVAL);
-            }
             let b = read_link(c, p)?;
-            let count = b
-                .len()
-                .min(usize::try_from(len).map_err(|_| Errno::EINVAL)?);
-            output(c, buf, &b[..count])?;
-            Ok(count as u64)
+            copy(c, buf, &b)
         }
         // getdents (the old `linux_dirent`), getdents64
         78 | 217 => directory_entries(c, a[0], a[1], a[2] as u32, n == 78),

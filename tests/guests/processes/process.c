@@ -24134,7 +24134,8 @@ static int proc_system_case(void) {
    memory (CoreDumping, THP_enabled, untag_mask). PR_SET_THP_DISABLE (41)
    changes THP_enabled for the whole space, which a thread shares and a fork
    and an exec keep; it then refuses MADV_COLLAPSE (25), and a zombie, which
-   has no memory, shows none of the lines. */
+   has no memory, shows none of the lines. The x86 thread features (shadow
+   stack, WRSS) end the file, a zombie's too, with none enabled or locked. */
 static void ss_field(const char *path, const char *name, char *out, size_t size) {
     snprintf(out, size, "missing");
     FILE *f = fopen(path, "r");
@@ -24165,6 +24166,16 @@ static void ss_show(const char *label, const char *path) {
     }
     printf("\n");
 }
+static void ss_features(const char *label, const char *path) {
+    char features[64], locked[64], last[256] = "";
+    ss_field(path, "x86_Thread_features", features, sizeof features);
+    ss_field(path, "x86_Thread_features_locked", locked, sizeof locked);
+    FILE *f = fopen(path, "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f)) snprintf(last, sizeof last, "%.*s", (int)strcspn(line, ":"), line);
+    if (f) fclose(f);
+    printf("%s features: [%s] locked: [%s] last=%s\n", label, features, locked, last);
+}
 static void *ss_thread(void *arg) {
     (void)arg;
     char path[64];
@@ -24185,6 +24196,7 @@ static int status_space_case(const char *self, char **argv) {
         return 0;
     }
     ss_show("default", "/proc/self/status");
+    ss_features("default", "/proc/self/status");
     printf("get: %d\n", prctl(42, 0, 0, 0, 0));
     errno = 0;
     int r = prctl(42, 1, 0, 0, 0);
@@ -24234,6 +24246,7 @@ static int status_space_case(const char *self, char **argv) {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/status", zombie);
     ss_show("zombie", path);
+    ss_features("zombie", path);
     waitpid(zombie, NULL, 0);
     ss_try("enable", 0, 0, 0);
     printf("get: %d\n", prctl(42, 0, 0, 0, 0));

@@ -55,9 +55,13 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   1024). A page counts from its first write until every process that has it
   unmaps it or ends, and shared memory counts once, as does a page that
   `fork` shares until a write copies it. A write beyond the limit ends the
-  process that made it with `SIGKILL`, as the OOM killer does, and an
-  `execve` that does not fit fails with `ENOMEM`. A program that
-  does not fit at all is not started. File contents and pipe and socket
+  process that made it with `SIGKILL`, as the OOM killer does. A page of a
+  program's own segments counts from when it is first touched, as a fault
+  brings it in from the file with up to 15 more around it, and touching one
+  that does not fit ends the process the same way. An `execve` fails with
+  `ENOMEM` when the new program's stack does not fit, or when it runs from
+  a descriptor a file larger than the limit, which it reads whole. A
+  program that does not fit at all is not started. File contents and pipe and socket
   buffers are not counted.
 - Without these options there is no limit.
 - `--allow-net HOST[:PORT]` (or `--allow-net=HOST[:PORT]`) lets the guest

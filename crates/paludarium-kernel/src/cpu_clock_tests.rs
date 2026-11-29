@@ -156,13 +156,14 @@ fn a_clock_that_fails_leaves_the_last_time() {
 fn time_before_the_first_account_counts_to_the_first_cpu() {
     let used = Usage::default();
     used.ran(30 * MS);
-    let mut times = Vec::new();
-    used.add_times(&mut times);
+    let (mut times, mut system) = (Vec::new(), Vec::new());
+    used.add_times(&mut times, &mut system);
     assert!(times.is_empty());
     used.time().arrive(1);
     used.ran(40 * MS);
-    used.add_times(&mut times);
+    used.add_times(&mut times, &mut system);
     assert_eq!(times, [0, 40 * MS]);
+    assert!(system.is_empty());
 }
 
 /// The clock of a thread where the host measures CPU time only as wall
@@ -202,4 +203,120 @@ fn a_thread_s_clock_starts_with_it_and_ends_with_it() {
             .join()
             .unwrap()));
     }
+}
+
+impl Fixture {
+    /// A system call from `from` to `to` ms since the thread's start, its
+    /// account taken at its entry.
+    fn call(&mut self, from: u64, to: u64) {
+        self.at(from * MS);
+        self.account();
+        self.state.cpu.enter_call(&self.host);
+        self.at(to * MS);
+        self.state.cpu.leave_call(&self.host);
+    }
+}
+
+/// The time a timed system call takes, by the monotonic clock, is system
+/// time, and the rest user time; the next calls are taken to take as long.
+#[test]
+fn a_system_call_s_time_is_system_time() {
+    let mut f = Fixture::new();
+    f.call(2, 5);
+    f.at(10 * MS);
+    f.account();
+    let times = f.used().times();
+    assert_eq!(
+        (times.total, times.system, times.user()),
+        (10 * MS, 3 * MS, 7 * MS)
+    );
+    // An untimed call counts the timed one's 3 ms, whatever it took.
+    f.call(12, 13);
+    f.at(20 * MS);
+    f.account();
+    let times = f.used().times();
+    assert_eq!((times.total, times.system), (20 * MS, 6 * MS));
+    assert_eq!(f.group.process_times(), times);
+}
+
+/// One call in [`crate::TIMED_CALLS`] is timed, and what it took moves the
+/// estimate of the others a quarter of the way.
+#[test]
+fn one_call_in_sixteen_is_timed() {
+    let mut f = Fixture::new();
+    f.call(0, 4);
+    let mut at = 10;
+    for _ in 1..crate::TIMED_CALLS {
+        f.call(at, at + 1);
+        at += 10;
+    }
+    // Untimed: 15 calls of 4 ms each, the first's 4 ms too.
+    f.at(at * MS);
+    f.account();
+    assert_eq!(f.used().times().system, 16 * 4 * MS);
+    // The 17th is timed again: 8 ms, so the estimate is 5 ms.
+    f.call(at, at + 8);
+    f.call(at + 20, at + 21);
+    f.at((at + 30) * MS);
+    f.account();
+    assert_eq!(f.used().times().system, (64 + 8 + 5) * MS);
+}
+
+/// An account in a timed call takes its time so far, and the rest of it
+/// counts at the next.
+#[test]
+fn an_account_in_a_call_takes_its_time_so_far() {
+    let mut f = Fixture::new();
+    f.at(2 * MS);
+    f.account();
+    f.state.cpu.enter_call(&f.host);
+    f.at(4 * MS);
+    f.account();
+    assert_eq!(f.used().times().system, 2 * MS);
+    f.at(5 * MS);
+    f.state.cpu.leave_call(&f.host);
+    f.at(9 * MS);
+    f.account();
+    assert_eq!(f.used().times().system, 3 * MS);
+}
+
+/// A call's system time is no more than the CPU time the thread's account
+/// adds, so that the user time another thread has seen never goes back.
+#[test]
+fn system_time_is_no_more_than_the_cpu_time_an_account_adds() {
+    let mut f = Fixture::new();
+    f.account();
+    f.state.cpu.enter_call(&f.host);
+    f.at(6 * MS);
+    // Another thread brings its time up to now meanwhile: all user time
+    // so far, as no account of its own has taken the call's.
+    assert!(f.used().sample());
+    assert_eq!(f.used().times().user(), 6 * MS);
+    f.state.cpu.leave_call(&f.host);
+    f.at(7 * MS);
+    f.account();
+    let times = f.used().times();
+    assert_eq!(
+        (times.total, times.system, times.user()),
+        (7 * MS, MS, 6 * MS)
+    );
+    // Nor is what a call left over once an account took less.
+    f.at(10 * MS);
+    f.account();
+    assert_eq!(f.used().times().system, MS);
+}
+
+/// `/proc/stat` takes each CPU's system time from the threads.
+#[test]
+fn system_time_counts_to_the_cpu_the_thread_is_on() {
+    let mut f = Fixture::new();
+    f.used().time().arrive(1);
+    f.state.cpu.enter_call(&f.host);
+    f.at(4 * MS);
+    f.state.cpu.leave_call(&f.host);
+    f.account();
+    let mut times = CpuTimes::default();
+    f.group.add_cpu_times(&mut times);
+    assert_eq!(times.system.get(1), Some(&(4 * MS)));
+    assert_eq!(times.per_cpu.iter().sum::<u64>(), 4 * MS);
 }

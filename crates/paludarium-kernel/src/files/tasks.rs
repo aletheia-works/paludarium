@@ -437,11 +437,14 @@ fn render_stat(task: &Task, permitted: bool) -> Vec<u8> {
         // As `do_task_stat`: the process's, or for a path under `task` the
         // thread's own.
         cpu: if task.thread {
-            task.view.group.last_thread_cpu(task.tid).unwrap_or(0)
+            task.view
+                .group
+                .last_thread_times(task.tid)
+                .unwrap_or_default()
         } else {
-            task.view.group.process_cpu()
+            task.view.group.process_times()
         },
-        children_cpu: task.view.children_cpu,
+        children_cpu: task.view.group.children_times(task.view.children_cpu),
         // As `do_task_stat`: the process's, its ended threads' too, or for
         // a path under `task` the thread's own.
         faults: if task.thread {

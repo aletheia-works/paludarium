@@ -2622,6 +2622,21 @@ fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
     // The old getdents too.
     let dir = f.ret(2, &[name, 0o200000]);
     assert_eq!(f.ret(78, &[dir, end - 48, 0x1000]), 48);
+    // A seq file's read gives what it copied and keeps the rest; none
+    // copied is EFAULT, which moves nothing.
+    f.mem.write(GuestAddr(name), b"/proc/version\0").unwrap();
+    let whole = f.ret(2, &[name, 0]);
+    let length = f.ret(0, &[whole, good, 0x1000]);
+    let version = read(&f, good, length as usize);
+    let proc = f.ret(2, &[name, 0]);
+    assert_eq!(f.ret(0, &[proc, end - 5, 0x100]), 5);
+    assert_eq!(read(&f, end - 5, 5), &version[..5]);
+    assert_eq!(f.ret(0, &[proc, end, 0x100]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(8, &[proc, 0, 1]), 5);
+    assert_eq!(f.ret(0, &[proc, good, 0x1000]), length - 5);
+    assert_eq!(read(&f, good, length as usize - 5), &version[5..]);
+    // At its end a read gives 0, wherever it points.
+    assert_eq!(f.ret(0, &[proc, end, 0x100]), 0);
 }
 #[test]
 fn dev_reports_its_devices_and_lists_them() {
@@ -4248,13 +4263,15 @@ fn cpu_clocks_count_the_threads_time() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 8)).unwrap(), tick);
     assert_eq!(f.ret(229, &[3, 0]), 0);
     assert_eq!(f.ret(229, &[12, DATA]), errno(Errno::EINVAL));
-    // getrusage and times report the same time; no child has been waited for.
+    // getrusage and times report the same time, as user and system time;
+    // no child has been waited for.
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
     assert_eq!(f.ret(98, &[0, DATA]), 0);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 2);
+    assert!(word(&f, 0) + word(&f, 16) >= 2);
     assert_eq!(f.ret(98, &[u64::MAX, DATA]), 0);
-    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
+    assert_eq!((word(&f, 0), word(&f, 16)), (0, 0));
     assert!(f.ret(100, &[DATA]) as i64 >= 200);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 200);
+    assert!(word(&f, 0) + word(&f, 8) >= 200);
     assert_eq!(f.ret(100, &[0x10]), errno(Errno::EFAULT));
 }
 
@@ -17055,4 +17072,18 @@ fn readlink_of_a_generated_file_that_is_no_link_is_einval() {
             String::from_utf8_lossy(p)
         );
     }
+}
+
+/// A thread's first system call is timed: on a host that measures no CPU
+/// time, its sleep is system time.
+#[test]
+fn the_first_system_call_s_time_is_system_time() {
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(DATA + 0x100), 1).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x108), 0).unwrap();
+    assert_eq!(f.ret(nr::NANOSLEEP, &[DATA + 0x100, 0]), 0);
+    assert_eq!(f.ret(98, &[0, DATA]), 0);
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
+    assert!(word(&f, 16) >= 1, "{} {}", word(&f, 0), word(&f, 16));
+    assert_eq!(word(&f, 0), 0);
 }

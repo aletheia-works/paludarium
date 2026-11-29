@@ -63,8 +63,10 @@ verified.
   so `mlock` fills it and `get_user_pages` may reach it, and its pages 1 and 3
   hold zeros (43648f9f3a67) instead of being a bus error.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
-  page entries. A page of a loaded program's segment counts as
-  anonymous once the segment was written, not once the page was. A read fault in a file's mapping
+  page entries. A page of a loaded program's segment that no write changed
+  is its file's, as on Linux, but each process that runs the program has
+  its own (`Private_Clean`), where Linux's page cache page is shared by
+  every process that maps it (`Shared_Clean`). A read fault in a file's mapping
   maps no more than the 16 pages around it
   ([features](./features#system-calls)), where Linux maps a large folio
   of its page cache whole when the folio lies within the file, the VMA
@@ -103,8 +105,9 @@ verified.
   change.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
-  program's segment, which has no page cache, is a file's (bit 61) until
-  the mapping was written, not until the page was. The frame number is 0 for every reader, also one
+  program's segment, which has no page cache, is mapped exclusively
+  (bit 56) by each process that runs the program until a `fork` shares it,
+  where Linux's page cache page is shared by them. The frame number is 0 for every reader, also one
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
@@ -217,9 +220,30 @@ verified.
   fails with an errno Linux gives both before and in the file's operation
   (`EINVAL`, `EFAULT`: an eventfd's too small a buffer) is taken as refused
   before it, so not counted.
-  `/proc/stat` counts all CPU time as user time, as `getrusage` does, each
-  thread's to the CPU it was on at its system calls or that another thread's
-  `sched_setaffinity` moved it to since, and none as idle; it
+  The split of CPU time into user and system time is approximated. Linux
+  takes it from the ticks that found a task in user or kernel mode, scaled
+  to the precise runtime (`cputime_adjust`), or with
+  `VIRT_CPU_ACCOUNTING_GEN` from the time between each kernel entry and
+  exit. Here one system call in 16 of a thread, its first included, is
+  timed from its entry to its return by the host's monotonic clock, and
+  each other call is taken to take what the timed calls that did not sleep
+  took, the latest the most (it moves the estimate a quarter of the way).
+  That time is system time, but no more than the CPU time the thread's
+  next account adds. So the split is coarser than Linux's: an untimed call
+  that takes much more or less than the timed ones is counted as taking
+  what they took, a call the
+  host preempts counts its wait as system time up to that CPU time, and a
+  timed call that sleeps counts its sleep as system time where the host
+  cannot measure CPU time (WebAssembly), where an untimed one counts it as
+  user time. The kernel's work outside a
+  system call (a fault, a signal's delivery between calls) is user time, and
+  so is the time another thread sees a running thread use before that
+  thread's own account. `getrusage`, `times`, a wait's rusage, a SIGCHLD's
+  `si_utime` and `si_stime`, `/proc/<pid>/stat`, `/proc/stat` and a core's
+  `NT_PRSTATUS` all give that split.
+  `/proc/stat` counts each thread's user and system time to the CPU it was
+  on at its system calls or that another thread's `sched_setaffinity` moved
+  it to since, and none as idle; it
   counts no interrupts or softirqs, and as context switches only the times
   threads went to sleep, as nothing preempts a guest thread, so `status` shows
   those as `voluntary_ctxt_switches` and 0 as `nonvoluntary_ctxt_switches`,
@@ -279,13 +303,15 @@ verified.
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
   a new mode of `/dev` itself is not checked when a path goes through it,
-  and an open `/dev` directory's `fstat` shows it as it was when opened. A
-  new mode or owner of `/proc` or `/proc`'s system-wide files, which only
-  root may give these files of root's, is `EPERM`, where Linux keeps it,
-  and times set on them are not kept: their `stat` shows the times they
-  had. Removing or
-  renaming a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`,
-  where Linux gives `EPERM`.
+  and an open `/dev` directory's `fstat` shows it as it was when opened.
+  Only the modification time is kept: their `stat` shows it as the access
+  and change times too, where Linux keeps the access time given and sets
+  the change time to the time of each change. A new mode or owner of
+  `/proc` or `/proc`'s system-wide files, which only root may give these
+  files of root's, is `EPERM`, where Linux keeps it, and times set on them
+  are not kept: their `stat` shows the times they had. Removing or renaming
+  a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`, where
+  Linux gives `EPERM`.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -414,22 +440,27 @@ verified.
 - **Mappings that grow down**: `RLIMIT_AS` does not stop the growth of
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
-- **Copy-outs that run into an unmapped page, in part**: `read` and
-  `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64`, `bpf`'s test runs, verifier log, map
-  lookups, next keys, lookups and deletes and batches, AF_UNIX
-  sockets' `getsockopt`, and the addresses and control messages of
-  `recvmsg` and `recvfrom` write the part before the page that faults, as
-  Linux's `copy_to_user` does. Most other calls write
-  their output whole or not at all, so one that faults leaves the part
-  before the fault unwritten, where Linux has written it.
+- **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
+  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
+  `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
+  deletes and batches, AF_UNIX sockets' `getsockopt`, and the addresses
+  and control messages of `recvmsg` and `recvfrom` write the part before
+  the page that faults, as Linux's `copy_to_user` does. So do `read`,
+  `readv`, `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included, giving the bytes copied and
+  moving the file position by them alone; a seq file keeps the rest for the
+  next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
+  `EFAULT` before reading and keep their position. When nothing fits, a
+  `/proc` file of size 0 reads one byte to learn whether any is left and
+  then gives it back, so another thread reading the same description at
+  that moment can see its position step back; Linux holds the position
+  (`f_pos_lock`) for the whole read. Other kinds of file, and most other
+  calls, write their output whole or not at all, so one that faults leaves
+  the part before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
-  `execve`'s loader fills the pages of the program's segments
-  with its file's bytes and counts a fault for each page then, where Linux
-  maps the file and counts the faults as the program first touches the
-  pages, a read fault for several of them at once (`fault_around_bytes`);
-  these faults are no `perf` event. Every page of a file is taken to be in
+  The faults that bring a loaded program's pages in as it first touches
+  them, a read fault for up to 16 of them at once (`fault_around_bytes`),
+  as on Linux, are no `perf` event. Every page of a file is taken to be in
   the page cache, so the only major faults (`ru_majflt`, `major-faults`)
   are those of the kernel's accesses that a `userfaultfd` had try again.
   `/proc/<pid>/stat`'s `minflt`, `cminflt`, `majflt` and `cmajflt` read
@@ -899,9 +930,9 @@ verified.
     and `msync` with `MS_INVALIDATE` of the mapping gives `EBUSY`, where it
     succeeds here, as on kernels with the change.
   - The interval timers of CPU time, `ITIMER_VIRTUAL` and `ITIMER_PROF`, and
-    `RLIMIT_CPU` all count the process's whole CPU time, as all of it is user time here
-    (Linux's `ITIMER_VIRTUAL` leaves out the system time; its `RLIMIT_CPU`
-    counts it). Where the host
+    `RLIMIT_CPU` all count the process's whole CPU time, its system time
+    too (Linux's `ITIMER_VIRTUAL` leaves out the system time; its
+    `RLIMIT_CPU` counts it). Where the host
     cannot measure a thread's CPU time, as in WebAssembly, that is wall time,
     so they also count the time a thread sleeps or waits, all of it once it
     wakes. They are looked

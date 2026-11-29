@@ -1743,7 +1743,7 @@ impl Processes {
                     pid: tracing.space.number(pid),
                     uid: entry.group.task_ids(pid, pid).uid,
                     status,
-                    cpu: entry.group.process_cpu(),
+                    cpu: entry.group.process_times(),
                 },
                 self.traces.tracer_task(pid).unwrap_or(tracer),
             );
@@ -1933,7 +1933,7 @@ impl Processes {
             _ => (signals::CLD_EXITED, 0),
         };
         if !(reap && ignored) {
-            let cpu = entry.group.process_cpu();
+            let cpu = entry.group.process_times();
             parent.group.notify_child(
                 code,
                 signals::ChildSignal {
@@ -1965,23 +1965,37 @@ impl Processes {
             entry.group.stop(status);
         }
     }
-    /// The first child of `parent`, in PID order, that `wanted` selects and
-    /// that has an event `wait` asks for, as Linux's `do_wait` looks: an
-    /// exit (removing the child), else an unreported stop, else an
-    /// unreported continue. With `keep` (WNOWAIT) nothing is consumed.
+    /// The first child of `parent` that `wanted` selects and that has an
+    /// event `wait` asks for, as Linux's `do_wait` looks: an exit (removing
+    /// the child), else an unreported stop, else an unreported continue.
+    /// It looks through the children of the waiting thread `tid` first, in
+    /// the order they came to it, then those of each other thread after it
+    /// (`while_each_thread`), or with `only_thread` (`__WNOTHREAD`) those of
+    /// `tid` alone; a child whose maker has ended is the first live
+    /// thread's, as in [`Self::children_of_thread`]. With `keep` (WNOWAIT) nothing is consumed.
     /// `ECHILD` when no child can be waited for: as in `do_wait`, an exited
     /// child counts only with WEXITED or WCONTINUED. The child is given as
     /// the waiter's PID namespace `space` numbers it.
     pub(crate) fn reap(
         &self,
-        parent: u32,
+        (parent, tid, only_thread): (u32, u32, bool),
         space: &Namespace,
         wanted: Wanted,
         wait: WaitFor,
     ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each thread's place in the walk, from the waiting thread on.
+        let live: Vec<u32> = entries.get(&parent).map_or_else(Vec::new, |p| {
+            p.group.threads().iter().map(|&(t, _)| t).collect()
+        });
+        let start = live.iter().position(|&t| t == tid).unwrap_or(0);
+        let place = |maker: u32| {
+            let owner = live.iter().position(|&t| t == maker).unwrap_or(0);
+            (owner + live.len() - start) % live.len().max(1)
+        };
         let matching = |pid: u32, entry: &Entry| {
             entry.parent == parent
+                && (!only_thread || place(entry.maker) == 0)
                 && match wanted {
                     Wanted::Any => true,
                     Wanted::Pid(wanted) => pid == wanted,
@@ -1993,10 +2007,14 @@ impl Processes {
         }) {
             return Err(Errno(10));
         }
-        let ready = entries.iter().find_map(|(&pid, entry)| {
-            if !matching(pid, entry) {
-                return None;
-            }
+        let mut order: Vec<(usize, u64, u32)> = entries
+            .iter()
+            .filter(|&(&pid, entry)| matching(pid, entry))
+            .map(|(&pid, entry)| (place(entry.maker), entry.arrived, pid))
+            .collect();
+        order.sort_unstable();
+        let ready = order.into_iter().find_map(|(_, _, pid)| {
+            let entry = entries.get(&pid)?;
             // A held init has not finished exiting yet, nor has a process
             // whose exit waits for its tracer (`EXIT_TRACE`).
             if entry.held || entry.status.is_some() && self.traces.holds_exit(pid, parent) {
@@ -2019,7 +2037,7 @@ impl Processes {
             // and its children's, the largest peak among them, and their
             // minor faults and voluntary context switches.
             let usage = crate::syscalls::ResourceUsage {
-                cpu: entry.group.process_cpu().saturating_add(entry.children_cpu),
+                cpu: entry.group.waited_times(entry.children_cpu),
                 peak: entry.group.waited_peak(),
                 faults: entry.group.waited_faults(),
                 switches: entry.group.waited_switches(),
@@ -2039,7 +2057,8 @@ impl Processes {
                     let io = entries.get(&pid).map(|child| child.group.io(None));
                     self.release(&mut entries, pid);
                     if let Some(parent) = entries.get_mut(&parent) {
-                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu);
+                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu.total);
+                        parent.group.reaped_system(usage.cpu.system);
                         parent.group.reaped_peak(usage.peak);
                         parent.group.reaped_faults(usage.faults);
                         parent.group.reaped_switches(usage.switches);
@@ -2091,7 +2110,7 @@ impl Processes {
             pid,
             uid: group.task_ids(pid, pid).uid,
             status: signal,
-            cpu: group.process_cpu(),
+            cpu: group.process_times(),
         };
         if let Some(parent) = entries.get(&parent)
             && parent.group.wants_stop_notices()
@@ -2162,7 +2181,7 @@ impl Processes {
         &self,
         pid: u32,
         leader: crate::credentials::TaskIds,
-        cpu: u64,
+        cpu: crate::CpuTime,
         start_stack: u64,
         auxv: Vec<u8>,
     ) -> Option<crate::coredump::Identity> {
@@ -2177,7 +2196,7 @@ impl Processes {
             uid: leader.user.shown(crate::users::Ids::User, leader.uid),
             gid: leader.user.shown(crate::users::Ids::Group, leader.gid),
             cpu,
-            children_cpu: entry.children_cpu,
+            children_cpu: entry.group.children_times(entry.children_cpu),
             start_stack,
             auxv,
             space: entry.space.clone(),
@@ -2707,7 +2726,7 @@ impl Processes {
                 pid,
                 uid: entry.group.task_ids(pid, pid).uid,
                 status: 18,
-                cpu: entry.group.process_cpu(),
+                cpu: entry.group.process_times(),
             };
             if let Some(parent) = entries.get(&parent)
                 && parent.group.wants_stop_notices()
@@ -4413,7 +4432,12 @@ impl Kernel {
         wait: WaitFor,
         only_thread: bool,
     ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
-        let own = self.processes.reap(self.process.pid, space, wanted, wait);
+        let own = self.processes.reap(
+            (self.process.pid, thread.tid, only_thread),
+            space,
+            wanted,
+            wait,
+        );
         if matches!(own, Ok(Some(_))) || !self.processes.traces.any() {
             return own;
         }

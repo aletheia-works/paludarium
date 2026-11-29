@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -191,6 +192,67 @@ static int case_getdents(void) {
         unlink(path);
     }
     rmdir(dir);
+    return 0;
+}
+
+/* read, readv, pread and preadv of a regular file and of /proc's: the part
+ * before the fault, with the position moved by that part alone. */
+static int case_read(void) {
+    char path[] = "/tmp/copy-out-read-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 87;
+    char data[200], buf[16];
+    for (int i = 0; i < 200; i++) data[i] = 'a' + i % 26;
+    if (write(fd, data, 200) != 200 || lseek(fd, 0, SEEK_SET)) return 88;
+    char *end = edge();
+    long part = result(read(fd, end - 10, 50));
+    long pos = lseek(fd, 0, SEEK_CUR);
+    long next = read(fd, buf, 5);
+    printf("read part=%ld wrote=%d pos=%ld next=%d\n", part, !memcmp(end - 10, data, 10), pos,
+           next == 5 && !memcmp(buf, data + 10, 5));
+    long gone = result(read(fd, end, 10));
+    pos = lseek(fd, 0, SEEK_CUR);
+    lseek(fd, 0, SEEK_END);
+    long eof = result(read(fd, end, 10));
+    printf("read gone=%ld pos=%ld eof=%ld\n", gone, pos, eof);
+    /* The first buffer whole, the second up to the fault. */
+    lseek(fd, 0, SEEK_SET);
+    struct iovec two[2] = {{buf, 4}, {end - 3, 10}};
+    long vector = result(readv(fd, two, 2));
+    pos = lseek(fd, 0, SEEK_CUR);
+    printf("readv part=%ld wrote=%d pos=%ld\n", vector,
+           !memcmp(buf, data, 4) && !memcmp(end - 3, data + 4, 3), pos);
+    struct iovec first[2] = {{end, 4}, {buf, 4}};
+    long none = result(readv(fd, first, 2));
+    pos = lseek(fd, 0, SEEK_CUR);
+    printf("readv gone=%ld pos=%ld\n", none, pos);
+    long at = result(pread(fd, end - 6, 20, 50));
+    int at_wrote = !memcmp(end - 6, data + 50, 6);
+    struct iovec one[1] = {{end - 2, 10}};
+    long vat = result(preadv(fd, one, 1, 100));
+    pos = lseek(fd, 0, SEEK_CUR);
+    printf("pread part=%ld wrote=%d preadv part=%ld wrote=%d pos=%ld\n", at, at_wrote, vat,
+           !memcmp(end - 2, data + 100, 2), pos);
+    close(fd);
+    unlink(path);
+    /* A seq file keeps the rest for the next read. */
+    char full[512], rest[512];
+    int proc = open("/proc/version", O_RDONLY);
+    long whole = read(proc, full, sizeof full);
+    close(proc);
+    proc = open("/proc/version", O_RDONLY);
+    long seq = result(read(proc, end - 5, 100));
+    pos = lseek(proc, 0, SEEK_CUR);
+    long more = read(proc, rest, sizeof rest);
+    printf("seq part=%ld wrote=%d pos=%ld rest=%d\n", seq, !memcmp(end - 5, full, 5), pos,
+           whole > 5 && more == whole - 5 && !memcmp(rest, full + 5, more));
+    close(proc);
+    /* cmdline, of a read operation of its own, copies out in part too. */
+    proc = open("/proc/self/cmdline", O_RDONLY);
+    long line = result(read(proc, end - 5, 100));
+    pos = lseek(proc, 0, SEEK_CUR);
+    printf("cmdline part=%ld pos=%ld\n", line, pos);
+    close(proc);
     return 0;
 }
 
@@ -418,6 +480,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-getdents")) return case_getdents();
     if (!strcmp(mode, "copy-out-getrandom")) return case_getrandom();
     if (!strcmp(mode, "copy-out-getsockopt")) return case_getsockopt();
+    if (!strcmp(mode, "copy-out-read")) return case_read();
     if (!strcmp(mode, "copy-out-readlink")) return case_readlink();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();

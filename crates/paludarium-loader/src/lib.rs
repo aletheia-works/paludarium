@@ -344,9 +344,6 @@ fn map_segments(
             &bytes[from..from.saturating_add(len).min(bytes.len())]
         };
         fails |= padzero_faults(h, start, size);
-        // The rest of the segment (bss) stays zero: fresh pages read as zero.
-        mem.write_initial(GuestAddr(start), data)
-            .map_err(|_| LoadError::Errno(Errno::EFAULT))?;
         if file_end.0 > page_start.0 {
             let head = start - page_start.0;
             // Where Linux maps the segment's first page from.
@@ -366,6 +363,26 @@ fn map_segments(
                 offset,
             )
             .map_err(LoadError::Errno)?;
+        }
+        // The file pages come in from the file as they are touched, as
+        // Linux maps them; only the bss part of the last one is cleared now,
+        // as `padzero` clears it.
+        if h.memsz > h.filesz && h.filesz > 0 {
+            let zero_start = start + h.filesz;
+            let zero_end = file_end.0.min(start + h.memsz);
+            if zero_end > zero_start {
+                // A write fault, as `padzero`'s `clear_user`: the page comes
+                // in from the file first. Whether it fails does not matter
+                // here: a writable segment whose page lies past the end of
+                // the file, where it does and Linux's exec fails, is in
+                // `fails` already (`padzero_faults`), and a read-only one
+                // keeps its file's bytes, as Linux ignores the fault there.
+                let zeros = [0; PAGE_SIZE as usize];
+                let _ = mem.write(
+                    GuestAddr(zero_start),
+                    &zeros[..(zero_end - zero_start) as usize],
+                );
+            }
         }
         highest = highest.max(end);
     }

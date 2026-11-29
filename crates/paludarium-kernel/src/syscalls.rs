@@ -5186,25 +5186,25 @@ pub(crate) const SYSINFO_RAM: u64 = 4 << 30;
 /// context switches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResourceUsage {
-    pub cpu: u64,
+    pub cpu: crate::CpuTime,
     pub peak: u64,
     pub faults: crate::Faults,
     pub switches: u64,
 }
 
-/// A `struct rusage` with `usage.cpu` nanoseconds as user time,
+/// A `struct rusage` with `usage.cpu` as user and system time,
 /// `usage.peak` pages as `ru_maxrss` in KiB, `usage.faults` as `ru_minflt`
-/// and `ru_majflt` and `usage.switches` as `ru_nvcsw`. The emulator's own
-/// work for the guest's system calls happens in user space on the host, so
-/// the system time is 0; every page a file's mapping reads is taken to be
+/// and `ru_majflt` and `usage.switches` as `ru_nvcsw`; every page a file's mapping reads is taken to be
 /// in the page cache, so the only major faults are those of the kernel's
 /// accesses that a `userfaultfd` had try again; nothing preempts a guest
 /// thread, so it switches only when it sleeps (`ru_nivcsw` is 0); and the
 /// other counts are not kept.
 pub(crate) fn rusage(usage: ResourceUsage) -> [u8; 144] {
     let mut bytes = [0u8; 144];
-    bytes[..8].copy_from_slice(&(usage.cpu / 1_000_000_000).to_le_bytes());
-    bytes[8..16].copy_from_slice(&(usage.cpu % 1_000_000_000 / 1000).to_le_bytes());
+    for (at, ns) in [(0, usage.cpu.user()), (16, usage.cpu.system)] {
+        bytes[at..at + 8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+    }
     bytes[32..40].copy_from_slice(&(usage.peak * 4).to_le_bytes());
     bytes[64..72].copy_from_slice(&usage.faults.minor.to_le_bytes());
     bytes[72..80].copy_from_slice(&usage.faults.major.to_le_bytes());
@@ -5224,17 +5224,17 @@ pub(crate) fn rusage(usage: ResourceUsage) -> [u8; 144] {
 /// each thread's latest system call, and so are the voluntary context
 /// switches (`signal->nvcsw` and each thread's `nvcsw`, or `cnvcsw`).
 fn sys_getrusage(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    let thread = crate::account_cpu(c.host, c.group, c.process, c.tid);
+    crate::account_cpu(c.host, c.group, c.process, c.tid);
     let own = || c.group.peak(c.mem.resident_pages().0);
     let usage = match a[0] as i32 {
         0 => ResourceUsage {
-            cpu: c.group.process_cpu(),
+            cpu: c.group.process_times(),
             peak: own(),
             faults: c.group.process_faults(),
             switches: c.group.process_switches(),
         },
         1 => ResourceUsage {
-            cpu: thread,
+            cpu: c.process.cpu.used.times(),
             peak: own(),
             faults: c.process.cpu.used.fault_counts(),
             switches: c
@@ -5245,7 +5245,9 @@ fn sys_getrusage(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 .load(std::sync::atomic::Ordering::SeqCst),
         },
         -1 => ResourceUsage {
-            cpu: c.processes.children_cpu(c.process.pid),
+            cpu: c
+                .group
+                .children_times(c.processes.children_cpu(c.process.pid)),
             peak: c.group.children_peak(),
             faults: c.group.children_faults(),
             switches: c.group.children_switches(),
@@ -5265,11 +5267,15 @@ fn sys_times(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         crate::account_cpu(c.host, c.group, c.process, c.tid);
         let ticks = |ns: u64| ns / 10_000_000;
         if a[0] != 0 {
+            let own = c.group.process_times();
+            let children = c
+                .group
+                .children_times(c.processes.children_cpu(c.process.pid));
             let words = [
-                ticks(c.group.process_cpu()),
-                0,
-                ticks(c.processes.children_cpu(c.process.pid)),
-                0,
+                ticks(own.user()),
+                ticks(own.system),
+                ticks(children.user()),
+                ticks(children.system),
             ];
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             c.mem

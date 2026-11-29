@@ -65,8 +65,8 @@ pub(crate) struct Identity {
     pub uid: u32,
     pub gid: u32,
     /// CPU time of the process and of its waited-for children, in ns.
-    pub cpu: u64,
-    pub children_cpu: u64,
+    pub cpu: crate::CpuTime,
+    pub children_cpu: crate::CpuTime,
     /// The initial stack pointer, where argc, argv, envp and the
     /// auxiliary vector start.
     pub start_stack: u64,
@@ -379,8 +379,10 @@ fn prstatus(dump: &Dump, who: &Identity, thread: &ThreadCore) -> [u8; 336] {
     put32(&mut s, 44, who.number(who.sid));
     // The leader reports the whole process's time, as Linux does.
     if thread.tid == who.pid {
-        put_time(&mut s, 48, who.cpu);
-        put_time(&mut s, 80, who.children_cpu);
+        put_time(&mut s, 48, who.cpu.user());
+        put_time(&mut s, 64, who.cpu.system);
+        put_time(&mut s, 80, who.children_cpu.user());
+        put_time(&mut s, 96, who.children_cpu.system);
     }
     let c = &thread.cpu;
     let g = |r: usize| c.gpr[r];

@@ -128,8 +128,11 @@ pub(super) struct Sampler {
     unthrottled: bool,
     /// For a clock, the nanoseconds of its count in which another member's
     /// throttling stopped its group ([`Event::stop_group`]), which its
-    /// hrtimer does not fire in yet to be gone through.
+    /// hrtimer does not fire in yet to be gone through; and those of a
+    /// throttling in the samples being taken now, which start once this
+    /// clock's own have been taken too ([`Self::start_hold`]).
     held: u64,
+    held_next: u64,
 }
 
 /// What a clock's hrtimer gives as its count goes on ([`Sampler::ticks`]):
@@ -212,27 +215,44 @@ impl Sampler {
     /// (`event_sched_in`) or whose period starts over: its record is
     /// written with its next samples, and its hrtimer starts again with a
     /// whole period.
+    ///
+    /// One its group's throttling stopped (`interrupts` at
+    /// `MAX_INTERRUPTS` too) starts again the same way, with no record of
+    /// its own: only the leader's is written, by whichever member
+    /// throttled.
     pub(super) fn scheduled_in(&mut self) {
         if self.throttled {
             self.throttled = false;
             self.interrupts = 0;
             self.unthrottled = true;
             self.left = self.period.max(HRTIMER_MIN) as i64;
+        } else if self.held != 0 || self.held_next != 0 {
+            self.held = 0;
+            self.held_next = 0;
+            self.left = self.period.max(HRTIMER_MIN) as i64;
         }
     }
     /// `perf_event_throttle` of a clock whose group another member's
-    /// throttling stops, for `ns` nanoseconds of its count until the tick
-    /// that unthrottles them: its hrtimer fires none in them and starts
-    /// again with a whole period, as its remaining time is not kept once
-    /// `interrupts` is `MAX_INTERRUPTS` (`perf_swevent_cancel_hrtimer`).
-    /// Gives whether it took them: not if it is throttled itself, and
-    /// stopped already.
+    /// throttling stops, from now for `ns` nanoseconds of its count until
+    /// the tick that unthrottles them: its hrtimer fires none in them and
+    /// starts again with a whole period, as its remaining time is not kept
+    /// once `interrupts` is `MAX_INTERRUPTS` (`perf_swevent_cancel_hrtimer`).
+    /// They start once the samples being taken now are, this clock's
+    /// among them, which are of the time before ([`Self::start_hold`]).
+    /// Gives whether it is stopped by its group: not if it is throttled
+    /// itself, and stopped already.
     fn hold(&mut self, ns: u64) -> bool {
         if self.throttled {
             return false;
         }
-        self.held = self.held.saturating_add(ns);
+        self.held_next = self.held_next.max(ns);
         true
+    }
+    /// The samples of now have been taken: a hold of their throttling
+    /// ([`Self::hold`]) starts, unless one that lasts longer is under way.
+    fn start_hold(&mut self) {
+        let next = std::mem::take(&mut self.held_next);
+        self.held = self.held.max(next);
     }
     /// The overflows of `n` more occurrences of a software event, up to
     /// `limit` of them, which it takes them from: `perf_swevent_event`, one
@@ -541,10 +561,85 @@ pub(crate) fn overflow(
             of_task.filter(|event| event.attr.sampling() && event.counts(group, task.tid));
         of_cpu.chain(of_task).collect()
     };
-    sampling
+    // The thread's clocks go through its time together while two of them
+    // share a group: one's throttling then stops the other from where it
+    // came, which may be well before this checkpoint.
+    let is_clock = |event: &Arc<Event>| {
+        event.counter == Counter::Clock && matches!(event.target, super::Target::Thread { .. })
+    };
+    let leaders: Vec<Arc<Event>> = sampling
+        .iter()
+        .filter(|event| is_clock(event))
+        .map(|event| event.leader())
+        .collect();
+    let together = leaders.iter().enumerate().any(|(i, leader)| {
+        leaders[i + 1..]
+            .iter()
+            .any(|other| Arc::ptr_eq(leader, other))
+    });
+    if !together {
+        let signals = sampling
+            .iter()
+            .filter_map(|event| event.take_samples(task, &usage, per_tick, u64::MAX))
+            .collect();
+        // A throttling stops the group's other clocks from now on, those
+        // whose samples came before its own as well as those after.
+        for event in &sampling {
+            lock(&event.sampler).start_hold();
+        }
+        return signals;
+    }
+    let (clocks, others): (Vec<Arc<Event>>, Vec<Arc<Event>>) =
+        sampling.into_iter().partition(|event| is_clock(event));
+    let mut signals: Vec<PendingSignal> = others
+        .iter()
+        .filter_map(|event| event.take_samples(task, &usage, per_tick, u64::MAX))
+        .collect();
+    // Up to the first that fires, each time, of what they had as this
+    // began: none fires in a step before the one that throttles them all.
+    let mut live: Vec<(Arc<Event>, u64)> = clocks
         .into_iter()
-        .filter_map(|event| event.take_samples(task, &usage, per_tick))
-        .collect()
+        .map(|event| {
+            let pending = event.clock_pending();
+            (event, pending)
+        })
+        .collect();
+    let mut first = true;
+    loop {
+        let step = live
+            .iter()
+            .filter(|&&(_, pending)| pending != 0)
+            .map(|(event, pending)| (*pending).min(lock(&event.sampler).due().max(1)))
+            .min();
+        if step.is_none() && !first {
+            break;
+        }
+        let step = step.unwrap_or(0);
+        let enabled: Vec<bool> = live.iter().map(|(event, _)| event.enabled()).collect();
+        for (event, pending) in &mut live {
+            let cap = step.min(*pending);
+            *pending -= cap;
+            signals.extend(event.take_samples(task, &usage, per_tick, cap));
+        }
+        for (event, _) in &live {
+            lock(&event.sampler).start_hold();
+        }
+        // One its limit disabled has none of the rest.
+        let mut at = 0;
+        live.retain(|(event, _)| {
+            let hung_up = enabled[at] && !event.enabled();
+            at += 1;
+            if hung_up {
+                event.drop_pending();
+            }
+            !hung_up
+        });
+        first = false;
+        if step == 0 {
+            break;
+        }
+    }
+    signals
 }
 
 /// Whether an enabled event samples the faults of the code of thread `tid`
@@ -703,11 +798,15 @@ impl Event {
     }
     /// Its overflows since they were last taken, their samples and the
     /// signals they send, and its `sigtrap`.
+    ///
+    /// A clock of a thread goes through at most `cap` nanoseconds of its
+    /// count, the rest left for the next time.
     fn take_samples(
         self: &Arc<Self>,
         task: &Task<'_>,
         usage: &Arc<crate::Usage>,
         per_tick: u64,
+        cap: u64,
     ) -> Option<PendingSignal> {
         let of_cpu = matches!(self.target, super::Target::Cpu);
         let (occurred, tally) = {
@@ -732,14 +831,20 @@ impl Event {
         // What it gives in order, each in user mode or in the kernel, with
         // the address of its fault.
         let mut fires: Vec<(Fire, bool, At)> = Vec::new();
-        let (stopped, unused) = {
+        let (stopped, unused, hold) = {
             let mut sampler = lock(&self.sampler);
             let freq = sampler.freq();
-            let new = [
+            let mut new = [
                 occurred[0].saturating_sub(sampler.seen[0]),
                 occurred[1].saturating_sub(sampler.seen[1]),
             ];
-            sampler.seen = occurred;
+            if !of_cpu && self.counter == Counter::Clock && cap < new[0] + new[1] {
+                let user = new[0].min(cap);
+                new = [user, new[1].min(cap - user)];
+                sampler.seen = [sampler.seen[0] + new[0], sampler.seen[1] + new[1]];
+            } else {
+                sampler.seen = occurred;
+            }
             let new = match &seen {
                 Some(seen) if self.counter == Counter::Clock => {
                     // The hrtimer went on while no thread ran there, or
@@ -769,11 +874,14 @@ impl Event {
                 } else {
                     (per_tick, &mut limit)
                 };
-                let ended = sampler.ticks(new[0] + new[1], per_tick, limit, &mut ticks);
+                let (stopped, unused) = sampler.ticks(new[0] + new[1], per_tick, limit, &mut ticks);
                 if !exclude {
                     fires.extend(ticks.into_iter().map(|fire| (fire, true, At::default())));
                 }
-                ended
+                // Still throttled, it keeps its group stopped until the
+                // tick that unthrottles it.
+                let hold = if sampler.throttled { sampler.due() } else { 0 };
+                (stopped, unused, hold)
             } else {
                 if freq {
                     let now = self.clock_now();
@@ -798,7 +906,7 @@ impl Event {
                     let counted = [tally.0, tally.1][mode];
                     self.fires(usage, &overflows, mode == 1, (counted, n), &mut fires);
                 }
-                (0, unused)
+                (0, unused, 0)
             }
         };
         if stopped + unused > 0 {
@@ -811,8 +919,8 @@ impl Event {
                 state.running_time = state.running_time.saturating_sub(unused);
             }
         }
-        if stopped > 0 {
-            self.stop_group(stopped);
+        if stopped > 0 || hold > 0 {
+            self.stop_group(stopped, hold);
         }
         if fires.is_empty() {
             return None;
@@ -865,6 +973,30 @@ impl Event {
             .flag(bit::SIGTRAP)
             .then(|| self.sigtrap(task, address.unwrap_or(0)))
     }
+    /// The nanoseconds of a clock's count it has yet to take samples of.
+    fn clock_pending(&self) -> u64 {
+        let occurred = self.settle().occurred;
+        let seen = lock(&self.sampler).seen;
+        occurred[0].saturating_sub(seen[0]) + occurred[1].saturating_sub(seen[1])
+    }
+    /// A clock its limit disabled leaves the rest of its count out, as
+    /// [`Self::take_samples`] does after the sample that used it up.
+    fn drop_pending(&self) {
+        let occurred = self.settle().occurred;
+        let rest = {
+            let mut sampler = lock(&self.sampler);
+            let rest = occurred[0].saturating_sub(sampler.seen[0])
+                + occurred[1].saturating_sub(sampler.seen[1]);
+            sampler.seen = occurred;
+            sampler.throttled = false;
+            sampler.left = sampler.period.max(HRTIMER_MIN) as i64;
+            rest
+        };
+        let mut state = lock(&self.state);
+        state.count = state.count.saturating_sub(rest);
+        state.enabled_time = state.enabled_time.saturating_sub(rest);
+        state.running_time = state.running_time.saturating_sub(rest);
+    }
     /// The samples of `overflows`, of the last `n` occurrences in its
     /// thread's own code or in the `kernel`, which has had `counted` of
     /// them: one for each where they show
@@ -901,12 +1033,15 @@ impl Event {
     }
     /// `perf_event_throttle_group`: this clock's throttling stops its
     /// group's other members that are scheduled in too, for the `stopped`
-    /// nanoseconds of its count it was throttled in. A `cpu-clock` or
-    /// `task-clock` among them leaves those out of its count, as its `stop`
-    /// and `start` do, and one that samples fires none in them
-    /// ([`Sampler::hold`]). The group's counters of faults, switches and
-    /// migrations count on: when those came is not known here.
-    pub(super) fn stop_group(self: &Arc<Self>, stopped: u64) {
+    /// nanoseconds of its count it was throttled in, and for `hold` more
+    /// from now, until the tick that unthrottles it. A `cpu-clock` or
+    /// `task-clock` among them leaves the `stopped` ones out of its count,
+    /// as its `stop` and `start` do, and one that samples, the leader
+    /// too, fires none in the `hold` ones ([`Sampler::hold`]), which come
+    /// before it would fire again. The group's counters of faults,
+    /// switches and migrations count on: when those came is not known
+    /// here.
+    pub(super) fn stop_group(self: &Arc<Self>, stopped: u64, hold: u64) {
         let leader = self.leader();
         let members = std::iter::once(Arc::clone(&leader)).chain(leader.members());
         for member in members {
@@ -917,7 +1052,7 @@ impl Event {
                 let state = member.settle();
                 state.enabled && !state.paused && !state.removed
             };
-            if !active || member.attr.sampling() && !lock(&member.sampler).hold(stopped) {
+            if !active || member.attr.sampling() && !lock(&member.sampler).hold(hold) {
                 continue;
             }
             let mut state = member.settle();
@@ -1642,8 +1777,11 @@ mod tests {
         let mut out = Vec::new();
         ticks(&mut sampler, 50_000, PER_TICK, &mut out);
         // Another member's throttling stops it for 400 us: what was left
-        // of its period is not kept.
+        // of its period is not kept. The hold starts once the samples of
+        // now are taken.
         assert!(sampler.hold(400_000));
+        assert_eq!(sampler.due(), 50_000);
+        sampler.start_hold();
         assert_eq!(sampler.due(), 500_000);
         assert_eq!(ticks(&mut sampler, 499_999, PER_TICK, &mut out), 0);
         assert!(out.is_empty());
@@ -1653,6 +1791,17 @@ mod tests {
         let mut throttled = Sampler::of_period(10_000, Counter::Clock);
         ticks(&mut throttled, 2 * MS - 1, PER_TICK, &mut out);
         assert!(throttled.throttled && !throttled.hold(1));
+        // Taken in again, a clock its group stopped starts with a whole
+        // period, and writes no UNTHROTTLE of its own.
+        let mut held = Sampler::of_period(100_000, Counter::Clock);
+        ticks(&mut held, 50_000, PER_TICK, &mut out);
+        assert!(held.hold(MS));
+        held.start_hold();
+        held.scheduled_in();
+        out.clear();
+        assert_eq!(held.due(), 100_000);
+        ticks(&mut held, 100_000, PER_TICK, &mut out);
+        assert_eq!(out, [Fire::Samples(100_000, 1)]);
     }
 
     #[test]

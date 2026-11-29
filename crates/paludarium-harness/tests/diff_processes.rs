@@ -759,6 +759,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_ext_ack_routes => ("ext-ack-routes", "process", root),
         processes_fault_around => ("fault-around", "process"),
+        processes_fault_order => ("fault-order", "process"),
         processes_fd_attributes => ("fd-attributes", "process"),
         processes_fifo => ("fifo", "process"),
         // Changes IDs as root.
@@ -925,6 +926,9 @@ mod linux {
         processes_personality_layout => ("personality-layout", "process", root),
         processes_pgid => ("pgid", "process"),
         processes_pgid_exec => ("pgid-exec", "process"),
+        // Makes a user namespace whose root has capabilities, and writes the
+        // first namespace's value back as root.
+        processes_pid_max => ("pid-max", "process", root),
         // Makes PID namespaces.
         processes_pid_namespace => ("pid-namespace", "process", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1106,6 +1110,7 @@ mod linux {
         processes_thread_own_counters => ("thread-own-counters", "process"),
         processes_time_calls => ("time-calls", "process"),
         processes_time_set => ("time-set", "process"),
+        processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
         processes_timer_thread => ("timer-thread", "process"),
         // Makes a fanotify group and a userfaultfd for the kernel's faults.

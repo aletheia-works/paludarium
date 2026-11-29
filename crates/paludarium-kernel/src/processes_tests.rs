@@ -289,9 +289,9 @@ mod process {
         assert!(matches!(
             t.state.restart_block,
             Some(crate::signals::RestartBlock::Sleep {
-                clock: crate::signals::SleepClock::Process(pid),
+                clock: crate::signals::SleepClock::Process(task),
                 ..
-            }) if pid == ct.tid
+            }) if task == k.processes.task_ref(ct.tid)
         ));
         // The child accounted its CPU time only while the sleep lasted.
         assert!(!c.group.cpu_timers_armed());
@@ -6511,7 +6511,7 @@ mod set_tid {
         }
     }
     #[test]
-    fn the_first_namespace_takes_an_id_no_task_has_had() {
+    fn the_first_namespace_takes_an_id_not_in_use() {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let first = Namespaces::default();
@@ -6532,7 +6532,7 @@ mod set_tid {
             processes.allocate_in(&first.pid, &[next + 100], &root()),
             Ok(next + 100)
         );
-        for number in [0, crate::processes::PID_MAX, u32::MAX] {
+        for number in [0, crate::namespaces::PID_MAX, u32::MAX] {
             assert_eq!(
                 processes.allocate_in(&first.pid, &[number], &root()),
                 Err(Errno::EINVAL)
@@ -8526,5 +8526,229 @@ mod task_refs {
         let new = open_at(&mut k, &mut t, &m, AT_FDCWD, &format!("{path}/status"), 0);
         assert!(new < 1024);
         drop((other, om));
+    }
+}
+mod id_reuse {
+    use super::*;
+    const AT_FDCWD: u64 = -100_i64 as u64;
+    const NEWPID: u64 = 0x2000_0000;
+    const PID_MAX: &str = "/proc/sys/kernel/pid_max";
+    fn e(error: Errno) -> u64 {
+        error.to_syscall_return()
+    }
+    fn put_path(m: &AddressSpace, path: &str) {
+        m.write(GuestAddr(DATA), format!("{path}\0").as_bytes())
+            .unwrap();
+    }
+    /// What the file at `path` reads.
+    fn read(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &str) -> Vec<u8> {
+        put_path(m, path);
+        let fd = syscall(k, t, m, 2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{path}: {}", fd as i64);
+        let count = syscall(k, t, m, 0, [fd, DATA + 0x800, 64, 0, 0, 0]);
+        assert!(count <= 64, "{path}: {}", count as i64);
+        syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]);
+        let mut bytes = vec![0; count as usize];
+        m.read(GuestAddr(DATA + 0x800), &mut bytes).unwrap();
+        bytes
+    }
+    /// Writes `text` to the file at `path` in one write: the open's error
+    /// or the write's result.
+    fn write(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &str, text: &str) -> u64 {
+        put_path(m, path);
+        let fd = syscall(k, t, m, 2, [DATA, 1, 0, 0, 0, 0]);
+        if fd >= 1024 {
+            return fd;
+        }
+        m.write(GuestAddr(DATA + 0x800), text.as_bytes()).unwrap();
+        let r = syscall(k, t, m, 1, [fd, DATA + 0x800, text.len() as u64, 0, 0, 0]);
+        syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]);
+        r
+    }
+    fn reap(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, pid: u64) {
+        assert_eq!(syscall(k, t, m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+    }
+    /// Hands out IDs in turn, keeping each in use, until `last` is.
+    fn use_up_to(k: &Kernel, last: u32) {
+        loop {
+            let id = k.processes.allocate().unwrap();
+            assert!(id <= last, "{id}");
+            if id == last {
+                return;
+            }
+        }
+    }
+    #[test]
+    fn pid_max_starts_at_linux_s_highest_and_takes_301_up_to_it() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"4194304\n");
+        for bad in ["300", "4194305", "-1", "x"] {
+            assert_eq!(
+                write(&mut k, &mut t, &m, PID_MAX, bad),
+                e(Errno::EINVAL),
+                "{bad}"
+            );
+        }
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "301\n"), 4);
+        assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"301\n");
+        // `set_tid` takes numbers below it.
+        let space = Arc::clone(&k.group.namespaces(1).pid);
+        let root = crate::credentials::Credentials::default();
+        assert_eq!(
+            k.processes.allocate_in(&space, &[301], &root),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(k.processes.allocate_in(&space, &[300], &root), Ok(300));
+        // Only the namespace's root may write it.
+        t.state.credentials.euid = 1000;
+        t.state.credentials.effective = 0;
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "400"), e(Errno::EACCES));
+        assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"301\n");
+    }
+    #[test]
+    fn a_freed_id_is_handed_out_again_from_300_below_pid_max() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        assert_eq!(child, 300);
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 5, [pidfd, DATA + 0x400, 0, 0, 0, 0]),
+            0
+        );
+        let inode = m.read_u64(GuestAddr(DATA + 0x400 + 8)).unwrap();
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, child);
+        // 301 next, then from 300 again, the one freed, and then none.
+        assert_eq!(k.processes.allocate(), Ok(301));
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(u64::from(ot.tid), child);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [pidfd, 0, 0, 0, 0, 0]),
+            e(Errno(3))
+        );
+        let new = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [new, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 5, [new, DATA + 0x400, 0, 0, 0, 0]),
+            0
+        );
+        assert_ne!(m.read_u64(GuestAddr(DATA + 0x400 + 8)).unwrap(), inode);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), e(Errno::EAGAIN));
+        // `/proc/loadavg` shows the last handed out in turn, and
+        // `/proc/stat` how many were.
+        let loadavg = read(&mut k, &mut t, &m, "/proc/loadavg");
+        assert!(
+            loadavg.ends_with(b" 300\n"),
+            "{}",
+            String::from_utf8_lossy(&loadavg)
+        );
+        drop((other, om));
+    }
+    #[test]
+    fn a_working_directory_in_a_task_s_proc_directory_finds_nothing_once_it_is_gone() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        put_path(&m, &format!("/proc/{}", ct.tid));
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "status");
+        assert!(syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]) < 1024);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(ct.tid));
+        assert_eq!(k.processes.allocate(), Ok(301));
+        // The same ID for a new task, whose directory it is not.
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(ot.tid, ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        put_path(&m, "..");
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        drop((other, om));
+    }
+    #[test]
+    fn a_timer_on_a_process_s_cpu_time_finds_no_task_once_its_id_is_handed_out_again() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        // MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED).
+        let clock = (!u64::from(ct.tid) << 3) | 2;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 222, [clock, 0, DATA + 0x400, 0, 0, 0]),
+            0
+        );
+        let timer = m.read_u64(GuestAddr(DATA + 0x400)).unwrap() & 0xffff_ffff;
+        // itimerspec: no interval, a value of one second.
+        for (at, word) in [0u64, 0, 1, 0].iter().enumerate() {
+            m.write(GuestAddr(DATA + 0x440 + 8 * at as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let arm = |k: &mut Kernel, t: &mut Thread| {
+            syscall(k, t, &m, 223, [timer, 0, DATA + 0x440, 0, 0, 0])
+        };
+        assert_eq!(arm(&mut k, &mut t), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(ct.tid));
+        assert_eq!(k.processes.allocate(), Ok(301));
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(ot.tid, ct.tid);
+        assert_eq!(arm(&mut k, &mut t), e(Errno(3)));
+        drop((other, om));
+    }
+    #[test]
+    fn a_nested_namespace_has_its_own_pid_max_owned_by_its_root() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "5000"), 4);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        let number = syscall(&mut k, &mut t, &m, 57, [0; 6]);
+        let (mut i, mut it) = k.take_child().unwrap();
+        assert_eq!(number, u64::from(it.tid));
+        let im = i.take_spawn_memory().unwrap();
+        im.map_shared(
+            Some(GuestAddr(DATA)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .ok();
+        assert_eq!(read(&mut i, &mut it, &im, PID_MAX), b"4194304\n");
+        assert_eq!(write(&mut i, &mut it, &im, PID_MAX, "301"), 3);
+        assert_eq!(read(&mut i, &mut it, &im, PID_MAX), b"301\n");
+        assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"5000\n");
+    }
+    #[test]
+    fn a_group_keeps_its_number_in_a_nested_namespace_after_its_leader_is_reaped() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        syscall(&mut k, &mut t, &m, 57, [0; 6]);
+        let (mut i, mut it) = k.take_child().unwrap();
+        let im = i.take_spawn_memory().unwrap();
+        let spawn = |i: &mut Kernel, it: &mut Thread| {
+            let number = syscall(i, it, &im, 57, [0; 6]);
+            let (mut child, thread) = i.take_child().unwrap();
+            let memory = child.take_spawn_memory().unwrap();
+            (child, thread, memory, number)
+        };
+        let (mut a, mut at, am, leader) = spawn(&mut i, &mut it);
+        let (b, _, bm, member) = spawn(&mut i, &mut it);
+        assert_eq!((leader, member), (2, 3));
+        assert_eq!(syscall(&mut a, &mut at, &am, 109, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut i, &mut it, &im, 109, [3, 2, 0, 0, 0, 0]), 0);
+        finish(&mut a, &at, &am, ExitStatus::Exited(0));
+        reap(&mut i, &mut it, &im, 2);
+        // The group's number is still its own: shown, and signalled.
+        assert_eq!(syscall(&mut i, &mut it, &im, 121, [3, 0, 0, 0, 0, 0]), 2);
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 62, [-2_i64 as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+        drop((b, bm));
     }
 }

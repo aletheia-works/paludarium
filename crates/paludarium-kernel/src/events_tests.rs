@@ -483,6 +483,55 @@ impl Fixture {
 }
 
 #[test]
+fn epoll_wait_copies_each_event_as_it_takes_it_as_linux_does() {
+    const IN: u32 = 1;
+    let (efault, einval) = (
+        Errno::EFAULT.to_syscall_return(),
+        Errno::EINVAL.to_syscall_return(),
+    );
+    let mut f = Fixture::new();
+    let (end, kernel) = (DATA + 0x4000, -4096i64 as u64);
+    let (a, b) = (f.event(0), f.event(0));
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN | 1 << 31, 1), 0); // EPOLLET
+    let shot = IN | 1 << 30; // EPOLLONESHOT
+    assert_eq!(f.add(e, b, shot, 2), 0);
+    // With none ready an unmapped buffer is not looked at; one past user
+    // space is, before the epoll is.
+    assert_eq!(f.ret(232, [e, end, 1, 0, 0, 0]), 0);
+    assert_eq!(f.ret(232, [e, kernel, 1, 0, 0, 0]), efault);
+    assert_eq!(f.ret(232, [a, kernel, 1, 0, 0, 0]), efault);
+    assert_eq!(f.ret(232, [a, end, 1, 0, 0, 0]), einval);
+    // An event it cannot copy stays ready, edge-triggered or one-shot.
+    for (fd, data) in [(a, 1), (b, 2)] {
+        f.put(fd, 1);
+        assert_eq!(f.ret(232, [e, end, 1, 0, 0, 0]), efault);
+        assert_eq!(f.poll(e, 0), 1);
+        assert_eq!(f.data(), data);
+        assert_eq!(f.poll(e, 0), 0);
+    }
+    // Room for one of two: it comes, and the other stays.
+    let modify = |f: &mut Fixture| {
+        let mut bytes = shot.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        f.ret(233, [e, 3, b, DATA, 0, 0])
+    };
+    assert_eq!(modify(&mut f), 0);
+    f.put(a, 1);
+    assert_eq!(f.ret(232, [e, end - 12, 2, 0, 0, 0]), 1);
+    let first = f.mem.read_u64(GuestAddr(end - 8)).unwrap();
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(first + f.data(), 3);
+    // One across the end has its mask written before its data faults.
+    assert_eq!(modify(&mut f), 0);
+    f.mem.write(GuestAddr(end - 8), &[0; 8]).unwrap();
+    assert_eq!(f.ret(232, [e, end - 8, 1, 0, 0, 0]), efault);
+    assert_eq!(f.mem.read_u64(GuestAddr(end - 8)).unwrap(), u64::from(IN));
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.data(), 2);
+}
+#[test]
 fn ofd_dup_keeps_interest() {
     let mut f = Fixture::new();
     let fd = f.event(0);

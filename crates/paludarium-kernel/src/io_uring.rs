@@ -360,8 +360,9 @@ pub(crate) struct Ring {
     sqes_len: u64,
     /// The thread that made it, or that enabled it, with
     /// `IORING_SETUP_SINGLE_ISSUER`: the only one that may submit and
-    /// register, and wait with `IORING_SETUP_DEFER_TASKRUN`.
-    submitter: std::sync::OnceLock<u32>,
+    /// register, and wait with `IORING_SETUP_DEFER_TASKRUN`; kept as the
+    /// task, not its ID, which another thread may have once it is gone.
+    submitter: std::sync::OnceLock<crate::processes::TaskRef>,
     /// `IORING_SETUP_R_DISABLED`, until it is enabled.
     disabled: std::sync::atomic::AtomicBool,
     restrictions: Mutex<register::Restrictions>,
@@ -2783,7 +2784,8 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
         .into_iter()
         .filter(|file| {
             downcast(file).is_ok_and(|ring| {
-                ring.flags & SETUP_DEFER_TASKRUN != 0 && ring.submitter.get() == Some(&c.tid)
+                ring.flags & SETUP_DEFER_TASKRUN != 0
+                    && ring.submitter.get() == Some(&c.processes.task_ref(c.tid))
             })
         })
         .collect();
@@ -3707,7 +3709,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         sqes: pages(sqes_len)?,
         sqes_len,
         submitter: if flags & (SETUP_SINGLE_ISSUER | SETUP_R_DISABLED) == SETUP_SINGLE_ISSUER {
-            c.tid.into()
+            c.processes.task_ref(c.tid).into()
         } else {
             std::sync::OnceLock::new()
         },
@@ -3831,7 +3833,7 @@ fn enter(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if to_submit != 0 {
         // `__io_uring_add_tctx_node_from_submit`: the submitter, then the
         // context, though no entry may be there to take.
-        if ring.others(c.tid) {
+        if ring.others(c.processes.task_ref(c.tid)) {
             return Err(EEXIST);
         }
         give_context(c);
@@ -3956,7 +3958,7 @@ fn wait(
     argsz: u64,
 ) -> Result<(), Errno> {
     let arg = wait_arg(c, flags, argp, argsz)?;
-    if ring.flags & SETUP_DEFER_TASKRUN != 0 && ring.others(c.tid) {
+    if ring.flags & SETUP_DEFER_TASKRUN != 0 && ring.others(c.processes.task_ref(c.tid)) {
         return Err(EEXIST);
     }
     if local_pending(ring) {
@@ -4119,7 +4121,7 @@ fn register(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     let file = ring_file(c, a[0], registered)?;
     let ring = downcast(&file)?;
-    if ring.others(c.tid) {
+    if ring.others(c.processes.task_ref(c.tid)) {
         return Err(EEXIST);
     }
     if !ring.allows_registration(opcode) {

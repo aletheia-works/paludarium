@@ -549,9 +549,23 @@ impl Traces {
     fn settings(&self, tid: u32) -> Option<(Mode, u32, bool)> {
         self.lock().get(&tid).map(|t| (t.mode, t.options, t.seized))
     }
-    /// Forgets the tasks of process `pid`, which has been reaped.
-    pub(crate) fn forget_process(&self, pid: u32) {
-        self.lock().retain(|_, tracee| tracee.pid != pid);
+    /// Forgets the tasks of process `pid`, which has been reaped, and gives
+    /// those it forgot.
+    pub(crate) fn forget_process(&self, pid: u32) -> Vec<u32> {
+        let mut forgot = Vec::new();
+        self.lock().retain(|&tid, tracee| {
+            let keep = tracee.pid != pid;
+            if !keep {
+                forgot.push(tid);
+            }
+            keep
+        });
+        forgot
+    }
+    /// Whether task `tid` has exited and its tracer has not waited for it,
+    /// so that its ID stays in use.
+    pub(crate) fn holds_thread_exit(&self, tid: u32) -> bool {
+        self.lock().get(&tid).is_some_and(|t| t.exited.is_some())
     }
 }
 
@@ -616,6 +630,8 @@ impl crate::Processes {
         drop(tracee);
         if exited && tid == pid {
             self.exit_untraced(pid);
+        } else if exited {
+            self.free_traced(tid);
         }
         self.changed().notify();
     }
@@ -755,10 +771,14 @@ impl crate::Processes {
             self.exit_untraced(pid);
         }
         let (found, any) = found;
-        (
-            found.map(|(tid, event, cpu, uid, _)| (space.number(tid), event, cpu, uid)),
-            any,
-        )
+        let found = found.map(|(tid, event, cpu, uid, _)| (space.number(tid), event, cpu, uid));
+        // A thread's exit waited for, its ID is free.
+        if let Some((tid, pid)) = released
+            && tid != pid
+        {
+            self.free_traced(tid);
+        }
+        (found, any)
     }
 }
 

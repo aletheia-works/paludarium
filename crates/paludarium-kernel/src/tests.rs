@@ -15911,6 +15911,8 @@ fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
     f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
     assert_eq!(elem(&mut f, 1, hash, key, end - 4), errno(Errno::EFAULT));
     assert_eq!(read(&f, end - 4, 4), [8, 7, 6, 5]);
+    // A value whose first byte is past the page: nothing, and EFAULT.
+    assert_eq!(elem(&mut f, 1, hash, key, end), errno(Errno::EFAULT));
     // A key it does not hold is ENOENT, and nothing is written.
     f.mem
         .write(GuestAddr(key + 4), &9u32.to_le_bytes())

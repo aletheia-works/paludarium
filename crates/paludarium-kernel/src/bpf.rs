@@ -2019,9 +2019,17 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
 
 /// Writes the value `key` holds at `at`: `ENOENT` for none, then the bytes
 /// up to the page that faults and `EFAULT`, as `map_lookup_elem`'s
-/// `copy_to_user`.
+/// `copy_to_user`. A first byte that cannot be written is `EFAULT` before
+/// the value is made, as nothing of it would be written, so that a large
+/// array element that was never written costs nothing to refuse; past
+/// `holds`, making it fails for no map that comes here.
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
+    if map.value_size > 0 {
+        c.mem
+            .check_write(GuestAddr(at), 1)
+            .map_err(|_| Errno::EFAULT)?;
+    }
     let value = map.get(key)?;
     copy_partly(c, at, &value)
 }

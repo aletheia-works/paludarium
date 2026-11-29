@@ -1467,9 +1467,9 @@ pub(crate) fn set_slave(
 pub(crate) struct Master {
     terminal: Arc<Terminal>,
     flags: AtomicU32,
-    /// Opened through devpts's own `/dev/pts/ptmx`, whose node its `fstat`
-    /// shows, rather than through `/dev/ptmx`.
-    devpts: bool,
+    /// The node it was opened through, `/dev/ptmx` or devpts's own
+    /// `/dev/pts/ptmx`, which its `fstat` shows.
+    node: crate::devices::Node,
 }
 impl Drop for Master {
     /// `pty_close` of the master: the slave hangs up, its name goes, and
@@ -1486,6 +1486,9 @@ pub(crate) struct Slave {
     /// The hang-ups before its open: one since hangs it up.
     generation: u64,
     alias: bool,
+    /// `/dev/tty`'s node, for an `alias`: its `fstat`, `fchmod` and
+    /// `fchown` are that node's, not the terminal's.
+    node: Option<crate::devices::Node>,
 }
 impl Drop for Slave {
     fn drop(&mut self) {
@@ -1520,7 +1523,7 @@ pub(crate) fn open_master(
     Ok(Arc::new(Master {
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
-        devpts,
+        node: crate::devices::Node::new(crate::devices::Entry::Ptmx { devpts }, &c.files.dev_nodes),
     }))
 }
 
@@ -1563,6 +1566,8 @@ fn open_slave(
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
         generation,
         alias,
+        node: alias
+            .then(|| crate::devices::Node::new(crate::devices::Entry::Tty, &c.files.dev_nodes)),
     });
     terminal.changed();
     if flags & O_NOCTTY == 0 && !alias && flags & 3 != 1 {
@@ -2615,9 +2620,16 @@ impl FileHandle for Master {
     /// The node it was opened through, as Linux's `fstat` reads the
     /// inode of the path `ptmx_open` opened.
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(crate::devices::stat(crate::devices::Entry::Ptmx {
-            devpts: self.devpts,
-        }))
+        Ok(self.node.stat())
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.node.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.node.set_owner(uid, gid)
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.node.set_times(mtime)
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)
@@ -2666,16 +2678,22 @@ impl FileHandle for Slave {
         Err(Errno(29))
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        if self.alias {
-            return Ok(crate::devices::stat(crate::devices::Entry::Tty));
+        if let Some(node) = &self.node {
+            return Ok(node.stat());
         }
         Ok(self.terminal.slave_stat())
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        if let Some(node) = &self.node {
+            return node.set_mode(mode);
+        }
         self.terminal.lock().mode = mode & 0o7777;
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        if let Some(node) = &self.node {
+            return node.set_owner(uid, gid);
+        }
         let mut state = self.terminal.lock();
         state.uid = uid.unwrap_or(state.uid);
         state.gid = gid.unwrap_or(state.gid);

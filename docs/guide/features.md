@@ -8043,7 +8043,10 @@ one only with an `--allow-net`.
   procfs refuses a new mode of a process's file (`proc_setattr`) and a new
   mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; a
   pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner. `truncate` of a regular file there that the caller may write
+  owner, and `/dev`, its devices and its links (devtmpfs's) a new mode,
+  owner and modification time for the whole machine, which their `stat`,
+  the `fstat` of their open files and the next open's permission check see
+  (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
   directory, which `getcwd` names and relative paths start from.

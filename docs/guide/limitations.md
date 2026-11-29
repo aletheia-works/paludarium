@@ -261,11 +261,15 @@ verified.
 - **`O_PATH` of `/dev/tty`**: it opens the controlling terminal as any
   open does, so without one it fails (`ENXIO`), where Linux's `O_PATH`
   opens the name without the device.
-- **Changing the generated files, in part**: a new mode or owner of
-  `/dev`, its devices and links, `/proc` or `/proc`'s system-wide files, which only
-  root may give these files of root's, is `EPERM`, where Linux keeps it;
-  a pseudo-terminal's slave keeps its own. Times set on a generated file
-  are not kept either: its `stat` shows the times it had. Removing or
+- **Changing the generated files, in part**: `/dev`, its devices and its
+  links keep a new mode, owner and modification time for the whole machine,
+  as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
+  a new mode of `/dev` itself is not checked when a path goes through it,
+  and an open `/dev` directory's `fstat` shows it as it was when opened. A
+  new mode or owner of `/proc` or `/proc`'s system-wide files, which only
+  root may give these files of root's, is `EPERM`, where Linux keeps it,
+  and times set on them are not kept: their `stat` shows the times they
+  had. Removing or
   renaming a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`,
   where Linux gives `EPERM`.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block

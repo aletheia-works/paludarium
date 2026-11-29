@@ -21818,6 +21818,74 @@ static int generated_changes_case(void) {
     return 0;
 }
 
+/* The generated-dev-nodes case, as root: a new mode, owner and times of one
+   of devtmpfs's own nodes (/dev/full) stay in its inode, which its stat, an
+   open file's fstat and another user's open all see; fchown and futimens of
+   an open file change it too. The node gets back its mode, owner and times
+   at the end, since natively it is the machine's own. */
+/* Its mode and owner, and its modification time once one was set (the
+   node's own differs from machine to machine). */
+static void gd_show(const char *label, int timed) {
+    struct stat st;
+    if (stat("/dev/full", &st)) {
+        printf("%s errno=%d\n", label, errno);
+        return;
+    }
+    printf("%s mode=%o owner=%d:%d", label, st.st_mode & 07777, (int)st.st_uid, (int)st.st_gid);
+    if (timed) printf(" mtime=%ld.%09ld", (long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+    printf("\n");
+}
+static int generated_dev_nodes_case(void) {
+    struct stat before;
+    if (stat("/dev/full", &before)) return 80;
+    int fd = open("/dev/full", O_RDONLY);
+    if (fd < 0) return 81;
+    printf("before mode=%o owner=%d:%d\n", before.st_mode & 07777, (int)before.st_uid,
+           (int)before.st_gid);
+    printf("chmod=%ld\n", gc_e(chmod("/dev/full", 0600)));
+    struct stat st;
+    fstat(fd, &st);
+    printf("fstat mode=%o\n", st.st_mode & 07777);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(90);
+        int w = open("/dev/full", O_WRONLY);
+        printf("nobody open=%d", w < 0 ? errno : 0);
+        int path = open("/dev/full", O_PATH);
+        printf(" path=%d\n", path < 0 ? errno : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("child=%d\n", reaped(child));
+    printf("chown=%ld\n", gc_e(chown("/dev/full", 65534, 65534)));
+    gd_show("chowned", 0);
+    printf("fchown=%ld\n", gc_e(fchown(fd, 0, 0)));
+    printf("fchmod=%ld\n", gc_e(fchmod(fd, 0644)));
+    gd_show("fchanged", 0);
+    struct timespec times[2] = {{5, 0}, {7, 500}};
+    printf("utimensat=%ld\n", gc_e(utimensat(AT_FDCWD, "/dev/full", times, 0)));
+    gd_show("timed", 1);
+    struct timespec later[2] = {{0, UTIME_OMIT}, {9, 0}};
+    printf("futimens=%ld\n", gc_e(futimens(fd, later)));
+    gd_show("futimens", 1);
+    /* Back as it was. */
+    chown("/dev/full", before.st_uid, before.st_gid);
+    chmod("/dev/full", before.st_mode & 07777);
+    struct timespec back[2] = {before.st_atim, before.st_mtim};
+    utimensat(AT_FDCWD, "/dev/full", back, 0);
+    close(fd);
+    struct stat after;
+    stat("/dev/full", &after);
+    printf("restored=%d\n", after.st_mode == before.st_mode && after.st_uid == before.st_uid &&
+                                after.st_gid == before.st_gid &&
+                                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+                                after.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+    return 0;
+}
+
 /* The beneath case: move_mount with MOVE_MOUNT_BENEATH (Linux master's
    do_move_mount and can_move_mount_beneath) of tmpfs mounts in a temporary
    directory, in a mount namespace of a user namespace of its own: the moved
@@ -47163,6 +47231,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "statx-attributes")) return statx_attributes_case();
     if (!strcmp(mode, "generated-enotdir")) return generated_enotdir_case();
     if (!strcmp(mode, "generated-changes")) return generated_changes_case();
+    if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();

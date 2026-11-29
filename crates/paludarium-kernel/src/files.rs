@@ -114,6 +114,8 @@ pub struct Files {
     pub(crate) unix: Arc<crate::unix::Names>,
     /// The machine's pseudo-terminals.
     pub(crate) devpts: Arc<crate::pty::Devpts>,
+    /// What was changed of the machine's `/dev` nodes.
+    pub(crate) dev_nodes: Arc<crate::devices::Changes>,
     /// The machine's filesystem through the mount namespace's table, from
     /// the machine's root ([`Self::fs`] keeps to the process's), shared with
     /// the working directory (`CLONE_FS`), as Linux's `fs_struct` holds the
@@ -290,6 +292,7 @@ impl Default for Files {
             network: None,
             unix: Arc::default(),
             devpts: Arc::default(),
+            dev_nodes: Arc::default(),
             space: Arc::new(Mutex::new(Space::new(
                 lower,
                 Arc::clone(&first_mounts),
@@ -1772,8 +1775,13 @@ enum Change {
     Mode(u32),
     /// `chown`'s owner and group, as kernel IDs; `None` leaves one as it is.
     Owner(Option<u32>, Option<u32>),
-    /// `utimensat`'s times: now (`touch`), or times given (`set`).
-    Times { touch: bool, set: bool },
+    /// `utimensat`'s times: now (`touch`), or times given (`set`), and the
+    /// modification time it sets (`None` leaves it).
+    Times {
+        touch: bool,
+        set: bool,
+        mtime: Option<i128>,
+    },
     /// `truncate`'s new size.
     Size,
 }
@@ -1812,6 +1820,8 @@ fn change_generated_file(
         Some(crate::devices::Entry::Slave(number)) => number,
         _ => None,
     };
+    // One of devtmpfs's own nodes, whose inode keeps what is changed.
+    let node = crate::devices::entry(&target).filter(|&entry| crate::devices::changeable(entry));
     // `/proc/self` and `/proc/thread-self` not followed are procfs's own
     // links, not a process's files.
     let own_link = !follow && matches!(&target[..], b"/proc/self" | b"/proc/thread-self");
@@ -1828,6 +1838,10 @@ fn change_generated_file(
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
             if let Some(number) = slave {
                 crate::pty::set_slave(c, number, Some(mode), None, None)?;
+            } else if let Some(entry) = node {
+                c.files
+                    .dev_nodes
+                    .change(entry, Some(mode), None, None, None);
             } else if (mode ^ stat.mode) & 0o7777 != 0 {
                 return Err(Errno::EPERM);
             }
@@ -1841,11 +1855,18 @@ fn change_generated_file(
                 uid.is_none_or(|uid| uid == stat.uid) && gid.is_none_or(|gid| gid == stat.gid);
             if let Some(number) = slave {
                 crate::pty::set_slave(c, number, None, uid, gid)?;
+            } else if let Some(entry) = node {
+                c.files.dev_nodes.change(entry, None, uid, gid, None);
             } else if !task && !stays {
                 return Err(Errno::EPERM);
             }
         }
-        Change::Times { touch, set } => crate::permissions::times(creds, &stat, touch, set)?,
+        Change::Times { touch, set, mtime } => {
+            crate::permissions::times(creds, &stat, touch, set)?;
+            if let Some(entry) = node {
+                c.files.dev_nodes.change(entry, None, None, None, mtime);
+            }
+        }
         Change::Size => crate::permissions::truncate(creds, &stat, || Ok(()))?,
     }
     Ok(0)
@@ -2593,7 +2614,7 @@ fn set_times_at(
         }
         None => {}
     }
-    if let Some(changed) = change_generated(c, &p, follow, Change::Times { touch, set }) {
+    if let Some(changed) = change_generated(c, &p, follow, Change::Times { touch, set, mtime }) {
         return changed;
     }
     crate::permissions::want_write(c.files, &p, follow)?;
@@ -7190,7 +7211,7 @@ impl LinkPath {
     fn of(c: &Context<'_>, p: &[u8]) -> Result<Option<Self>, Errno> {
         if let Some(crate::devices::Entry::Link(target)) = crate::devices::entry(p) {
             return Ok(Some(Self {
-                stat: crate::devices::stat(crate::devices::Entry::Link(target)),
+                stat: c.files.dev_nodes.stat(crate::devices::Entry::Link(target)),
                 target: LinkTarget::Fixed(target.to_vec()),
             }));
         }
@@ -8492,6 +8513,15 @@ fn open_path(
     if p == b"/dev/tty" && flags & 0o200000 != 0 {
         return Err(Errno::ENOTDIR);
     }
+    // `may_open`'s permission of the node, before `tty_open` looks for the
+    // controlling terminal.
+    if p == b"/dev/tty" && flags & O_PATH == 0 {
+        crate::permissions::permission(
+            &c.process.credentials,
+            &c.files.dev_nodes.stat(crate::devices::Entry::Tty),
+            open_mask(flags),
+        )?;
+    }
     if p == b"/dev/tty"
         && let Some(file) = crate::pty::open_controlling(c, flags)
     {
@@ -8535,7 +8565,7 @@ fn open_path(
             crate::devices::Entry::Ptmx { devpts } => {
                 crate::permissions::permission(
                     &c.process.credentials,
-                    &crate::devices::stat(entry),
+                    &c.files.dev_nodes.stat(entry),
                     open_mask(flags),
                 )?;
                 crate::pty::open_master(c, flags, devpts)?
@@ -8552,16 +8582,28 @@ fn open_path(
             crate::devices::Entry::Directory if flags & 3 != 0 => return Err(Errno::EISDIR),
             crate::devices::Entry::Directory => Arc::new(crate::proc::OwnDirectory::opened(
                 flags,
-                crate::devices::directory_stat(),
+                c.files.dev_nodes.stat(entry),
             )),
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {
                 return Err(Errno::ENOTDIR);
             }
-            crate::devices::Entry::Device(kind) => Arc::new(crate::devices::Device::new(
-                kind,
-                flags,
-                Some(Arc::clone(c.shared_host)),
-            )),
+            // `may_open`'s `inode_permission` for the access asked, of the
+            // mode the node has now; an `O_PATH` open asks none.
+            crate::devices::Entry::Device(kind) => {
+                if flags & O_PATH == 0 {
+                    crate::permissions::permission(
+                        &c.process.credentials,
+                        &c.files.dev_nodes.stat(entry),
+                        open_mask(flags),
+                    )?;
+                }
+                Arc::new(crate::devices::Device::new(
+                    kind,
+                    flags,
+                    Some(Arc::clone(c.shared_host)),
+                    &c.files.dev_nodes,
+                ))
+            }
             crate::devices::Entry::Userfaultfd if flags & O_DIRECTORY != 0 => {
                 return Err(Errno::ENOTDIR);
             }
@@ -8570,10 +8612,10 @@ fn open_path(
             crate::devices::Entry::Userfaultfd => {
                 crate::permissions::permission(
                     &c.process.credentials,
-                    &crate::devices::stat(entry),
+                    &c.files.dev_nodes.stat(entry),
                     open_mask(flags),
                 )?;
-                Arc::new(crate::userfaultfd::Device::new(flags))
+                Arc::new(crate::userfaultfd::Device::new(flags, &c.files.dev_nodes))
             }
             crate::devices::Entry::Link(_) if flags & O_NOFOLLOW != 0 => {
                 return Err(Errno(40)); // ELOOP
@@ -10137,7 +10179,7 @@ fn known_stat(
             SMALL_BLOCK_SIZE,
         ))),
         Some(entry) => Ok(Some((
-            crate::devices::stat(entry),
+            c.files.dev_nodes.stat(entry),
             device(c, path),
             BLOCK_SIZE,
         ))),

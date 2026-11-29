@@ -4956,8 +4956,14 @@ kernel.
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
   counts even a bad descriptor, `pread64` not a file without a position).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
-  count nothing, as on Linux. `read_bytes`, `write_bytes` and
-  `cancelled_write_bytes` are 0, as on a Linux whose files are all in
+  count nothing, as on Linux. Exec's own reads of the files it runs count
+  for the thread that ran it, each as Linux's `kernel_read` counts one: the
+  first 256 bytes of the program and of each script on the way
+  (`prepare_binprm`), an ELF program's headers and its interpreter's name,
+  and the interpreter's ELF header and program headers, whether the exec
+  then fails or not, and the first program's too. A read at a position
+  past `i64::MAX` is refused before it, so not counted. `read_bytes`,
+  `write_bytes` and `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
   process's adds those of its threads, of its threads that have ended, and
   of the children it reaped with `wait` (with theirs), as Linux's
@@ -5322,8 +5328,11 @@ kernel.
   in Linux's formats: load averages of 0 with the running tasks (the threads
   `/proc/stat`'s `procs_running` counts), the live tasks and the last
   number the reader's PID namespace handed out in turn; 4 GiB of total,
-  free and available memory and
-  nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
+  free and available memory, with the anonymous, file and shmem pages the
+  address spaces map (each once, however many share it), those locked,
+  the tasks' kernel stacks and the memory charged against overcommit
+  counted as used (see limitations), no swap and no huge pages, in Linux
+  7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
   CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
   (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
@@ -8007,7 +8016,13 @@ one only with an `--allow-net`.
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose
   ID it names), signal-driven I/O and `ITIMER_REAL`, the thread that made the
-  child for `SIGCHLD`, and the one that runs for the timers on CPU time. A
+  child for `SIGCHLD`, and the one that runs for the timers on CPU time: the
+  one whose run used the time up, as Linux's tick runs on it, and for a
+  timer on a thread's CPU clock that thread. A POSIX timer on a clock of real
+  time sends to the thread that is running as it expires, or else to the
+  leader (`posixtimer_get_target`), and a periodic timer's signal kept aside
+  while it was ignored goes to the thread whose `sigaction` no longer
+  ignores it. A
   thread wants a signal it does not block, unless it is in a group stop or a
   ptrace stop, exits, or sleeps with another pending. The others sleep on. A
   thread that takes a signal in takes every other of the process's it does
@@ -8043,7 +8058,10 @@ one only with an `--allow-net`.
   procfs refuses a new mode of a process's file (`proc_setattr`) and a new
   mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; a
   pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner. `truncate` of a regular file there that the caller may write
+  owner, and `/dev`, its devices and its links (devtmpfs's) a new mode,
+  owner and modification time for the whole machine, which their `stat`,
+  the `fstat` of their open files and the next open's permission check see
+  (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
   directory, which `getcwd` names and relative paths start from.

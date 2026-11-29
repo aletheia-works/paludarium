@@ -16109,13 +16109,14 @@ fn the_path_calls_change_the_generated_files() {
     assert_eq!(f.ret(80, &[null]), errno(Errno::ENOTDIR));
     assert_eq!(f.ret(80, &[proc_dir]), 0);
     assert_eq!(f.ret(90, &[null, 0o666]), 0);
-    assert_eq!(f.ret(90, &[null, 0o600]), errno(Errno::EPERM));
+    // devtmpfs's node keeps a new mode and owner.
+    assert_eq!(f.ret(90, &[null, 0o600]), 0);
+    assert_eq!(stat_mode_and_mtime(&mut f, null, false).0, 0o020_600);
+    assert_eq!(f.ret(90, &[null, 0o666]), 0);
     assert_eq!(f.ret(90, &[comm, 0o644]), errno(Errno::EPERM));
     assert_eq!(f.ret(92, &[null, 0, 0]), 0);
-    assert_eq!(
-        f.ret(92, &[null, 1, u64::from(u32::MAX)]),
-        errno(Errno::EPERM)
-    );
+    assert_eq!(f.ret(92, &[null, 1, u64::from(u32::MAX)]), 0);
+    assert_eq!(f.ret(92, &[null, 0, 0]), 0);
     assert_eq!(f.ret(92, &[comm, 1, 1]), 0);
     assert_eq!(f.ret(76, &[null, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(76, &[dev, 0]), errno(Errno::EISDIR));

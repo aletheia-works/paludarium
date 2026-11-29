@@ -5553,6 +5553,15 @@ static long proc_read(const char *path, char *buffer, size_t size) {
     return total;
 }
 
+/* A /proc/meminfo field in kB, or -1 when the line is missing. */
+static long meminfo_kb(const char *name) {
+    static char text[8192];
+    long n = proc_read("/proc/meminfo", text, sizeof text);
+    size_t length = strlen(name);
+    for (char *at = n > 0 ? text : NULL; at && *at; at = strchr(at, '\n') ? strchr(at, '\n') + 1 : NULL)
+        if (!strncmp(at, name, length) && at[length] == ':') return strtol(at + length + 1, NULL, 10);
+    return -1;
+}
 /* This process's stat, cmdline, comm, exe and cwd, and the system's loadavg,
    meminfo, uptime and stat: their format, and what the system calls say too. */
 static int proc_own_files_cases(int argc, char **argv) {
@@ -5677,6 +5686,25 @@ static int proc_own_files_cases(int argc, char **argv) {
     }
     printf("meminfo names=%s\n", field_names);
     printf("meminfo direct-map-covers-total=%d\n", total && direct >= total);
+    /* What a mapping adds to the counts of memory in use, with room for
+       what the rest of the machine frees meanwhile. */
+    long committed = meminfo_kb("Committed_AS"), anon = meminfo_kb("AnonPages");
+    char *private_area = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (private_area == MAP_FAILED) return 86;
+    printf("meminfo committed-grows=%d\n", meminfo_kb("Committed_AS") - committed >= 48 << 10);
+    memset(private_area, 1, 64 << 20);
+    printf("meminfo anon-grows=%d\n", meminfo_kb("AnonPages") - anon >= 48 << 10);
+    long locked = meminfo_kb("Mlocked");
+    printf("meminfo mlock=%d", mlock(private_area, 1 << 20));
+    printf(" mlocked-grows=%d\n", meminfo_kb("Mlocked") - locked >= 768);
+    munmap(private_area, 64 << 20);
+    long shmem = meminfo_kb("Shmem"), mapped = meminfo_kb("Mapped");
+    char *shared_area = mmap(NULL, 16 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_area == MAP_FAILED) return 87;
+    memset(shared_area, 1, 16 << 20);
+    printf("meminfo shmem-grows=%d mapped-grows=%d\n", meminfo_kb("Shmem") - shmem >= 12 << 10,
+           meminfo_kb("Mapped") - mapped >= 12 << 10);
+    munmap(shared_area, 16 << 20);
     n = proc_read("/proc/uptime", buffer, sizeof buffer);
     double up = -1, idle = -1;
     int uptime_fields = sscanf(buffer, "%lf %lf", &up, &idle);
@@ -21818,6 +21846,74 @@ static int generated_changes_case(void) {
     return 0;
 }
 
+/* The generated-dev-nodes case, as root: a new mode, owner and times of one
+   of devtmpfs's own nodes (/dev/full) stay in its inode, which its stat, an
+   open file's fstat and another user's open all see; fchown and futimens of
+   an open file change it too. The node gets back its mode, owner and times
+   at the end, since natively it is the machine's own. */
+/* Its mode and owner, and its modification time once one was set (the
+   node's own differs from machine to machine). */
+static void gd_show(const char *label, int timed) {
+    struct stat st;
+    if (stat("/dev/full", &st)) {
+        printf("%s errno=%d\n", label, errno);
+        return;
+    }
+    printf("%s mode=%o owner=%d:%d", label, st.st_mode & 07777, (int)st.st_uid, (int)st.st_gid);
+    if (timed) printf(" mtime=%ld.%09ld", (long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+    printf("\n");
+}
+static int generated_dev_nodes_case(void) {
+    struct stat before;
+    if (stat("/dev/full", &before)) return 80;
+    int fd = open("/dev/full", O_RDONLY);
+    if (fd < 0) return 81;
+    printf("before mode=%o owner=%d:%d\n", before.st_mode & 07777, (int)before.st_uid,
+           (int)before.st_gid);
+    printf("chmod=%ld\n", gc_e(chmod("/dev/full", 0600)));
+    struct stat st;
+    fstat(fd, &st);
+    printf("fstat mode=%o\n", st.st_mode & 07777);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(90);
+        int w = open("/dev/full", O_WRONLY);
+        printf("nobody open=%d", w < 0 ? errno : 0);
+        int path = open("/dev/full", O_PATH);
+        printf(" path=%d\n", path < 0 ? errno : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("child=%d\n", reaped(child));
+    printf("chown=%ld\n", gc_e(chown("/dev/full", 65534, 65534)));
+    gd_show("chowned", 0);
+    printf("fchown=%ld\n", gc_e(fchown(fd, 0, 0)));
+    printf("fchmod=%ld\n", gc_e(fchmod(fd, 0644)));
+    gd_show("fchanged", 0);
+    struct timespec times[2] = {{5, 0}, {7, 500}};
+    printf("utimensat=%ld\n", gc_e(utimensat(AT_FDCWD, "/dev/full", times, 0)));
+    gd_show("timed", 1);
+    struct timespec later[2] = {{0, UTIME_OMIT}, {9, 0}};
+    printf("futimens=%ld\n", gc_e(futimens(fd, later)));
+    gd_show("futimens", 1);
+    /* Back as it was. */
+    chown("/dev/full", before.st_uid, before.st_gid);
+    chmod("/dev/full", before.st_mode & 07777);
+    struct timespec back[2] = {before.st_atim, before.st_mtim};
+    utimensat(AT_FDCWD, "/dev/full", back, 0);
+    close(fd);
+    struct stat after;
+    stat("/dev/full", &after);
+    printf("restored=%d\n", after.st_mode == before.st_mode && after.st_uid == before.st_uid &&
+                                after.st_gid == before.st_gid &&
+                                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+                                after.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+    return 0;
+}
+
 /* The beneath case: move_mount with MOVE_MOUNT_BENEATH (Linux master's
    do_move_mount and can_move_mount_beneath) of tmpfs mounts in a temporary
    directory, in a mount namespace of a user namespace of its own: the moved
@@ -32994,6 +33090,117 @@ static int segment_pages_case(void) {
     for (int i = 0; i < 4; i++)
         printf("page %d: present=%d file=%d\n", i, (int)(entries[i] >> 63 & 1), (int)(entries[i] >> 61 & 1));
     printf("read %d\n", sink != 0);
+    return 0;
+}
+
+/* The exec-io case: exec's own reads of the files it runs count in
+   /proc/<pid>/io, as Linux's kernel_read counts each in rchar and syscr:
+   the first 256 bytes of each (prepare_binprm), an ELF program's headers
+   and its interpreter's name, the interpreter's ELF header and its program
+   headers. Each exec runs in a child, whose counts its parent takes as it
+   reaps it. The files are made here, so their sizes are the same
+   everywhere. */
+/* A position-independent ELF program of one segment that exits with 42,
+   with a PT_INTERP naming `interp` before it when that is not NULL: its
+   size, or -1. */
+static long ei_program(unsigned char *image, const char *interp) {
+    static const unsigned char code[] = {0xbf, 42, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05};
+    int phnum = interp ? 2 : 1;
+    size_t name = interp ? strlen(interp) + 1 : 0;
+    size_t code_at = 64 + 56 * phnum + name, size = code_at + sizeof code;
+    memset(image, 0, size);
+    memcpy(image, "\x7f" "ELF\x02\x01\x01", 7);
+    *(uint16_t *)(image + 16) = 3;        /* ET_DYN */
+    *(uint16_t *)(image + 18) = 62;       /* EM_X86_64 */
+    *(uint32_t *)(image + 20) = 1;
+    *(uint64_t *)(image + 24) = code_at;  /* e_entry */
+    *(uint64_t *)(image + 32) = 64;       /* e_phoff */
+    *(uint16_t *)(image + 52) = 64;
+    *(uint16_t *)(image + 54) = 56;
+    *(uint16_t *)(image + 56) = phnum;
+    unsigned char *ph = image + 64;
+    if (interp) {
+        *(uint32_t *)ph = 3;              /* PT_INTERP */
+        *(uint32_t *)(ph + 4) = 4;
+        *(uint64_t *)(ph + 8) = 64 + 56 * 2;
+        *(uint64_t *)(ph + 32) = name;
+        *(uint64_t *)(ph + 40) = name;
+        *(uint64_t *)(ph + 48) = 1;
+        memcpy(image + 64 + 56 * 2, interp, name);
+        ph += 56;
+    }
+    *(uint32_t *)ph = 1;                  /* PT_LOAD */
+    *(uint32_t *)(ph + 4) = 5;            /* PF_R | PF_X */
+    *(uint64_t *)(ph + 32) = size;
+    *(uint64_t *)(ph + 40) = size;
+    *(uint64_t *)(ph + 48) = 0x1000;
+    memcpy(image + code_at, code, sizeof code);
+    return (long)size;
+}
+static int ei_file(const char *path, const void *bytes, size_t size) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (fd < 0) return -1;
+    int r = write(fd, bytes, size) == (ssize_t)size ? 0 : -1;
+    close(fd);
+    return r;
+}
+/* Runs `path` (or the descriptor `fd` with AT_EMPTY_PATH) in a child and
+   prints its exit and its counts, which this process takes as it reaps it
+   (less this process's own read of its counts before). */
+static void ei_run(const char *label, const char *path, int fd) {
+    fflush(stdout);
+    struct pio a, b;
+    if (pio_read("/proc/self/io", &a)) {
+        printf("%s: io unread\n", label);
+        return;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        char *argv[] = {"ei", NULL}, *envp[] = {NULL};
+        if (fd >= 0) syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
+        else execve(path, argv, envp);
+        _exit(100 + errno);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    if (pio_read("/proc/self/io", &b)) {
+        printf("%s: io unread\n", label);
+        return;
+    }
+    printf("%s: code=%d rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", label,
+           WIFEXITED(status) ? WEXITSTATUS(status) : -1, b.v[0] - a.v[0] - a.bytes, b.v[1] - a.v[1],
+           b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
+}
+static int exec_io_case(void) {
+    char dir[] = "/tmp/exec-io-XXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    char prog[64], script[64], via[64], text[64], line[80];
+    snprintf(prog, sizeof prog, "%s/prog", dir);
+    snprintf(script, sizeof script, "%s/script", dir);
+    snprintf(via, sizeof via, "%s/via", dir);
+    snprintf(text, sizeof text, "%s/text", dir);
+    unsigned char image[512];
+    long size = ei_program(image, NULL);
+    if (ei_file(prog, image, size)) return 2;
+    int memfd = memfd_create("ei", MFD_CLOEXEC);
+    if (memfd < 0 || write(memfd, image, size) != size) return 3;
+    snprintf(line, sizeof line, "#!%s\n", prog);
+    if (ei_file(script, line, strlen(line))) return 4;
+    long via_size = ei_program(image, prog);
+    if (ei_file(via, image, via_size)) return 5;
+    if (ei_file(text, "bad", 3)) return 6;
+    printf("sizes: program=%ld script=%zu via=%ld\n", size, strlen(line), via_size);
+    ei_run("program", prog, -1);
+    ei_run("memfd", NULL, memfd);
+    ei_run("script", script, -1);
+    ei_run("interpreter", via, -1);
+    ei_run("not-a-program", text, -1);
+    close(memfd);
+    unlink(prog);
+    unlink(script);
+    unlink(via);
+    unlink(text);
+    rmdir(dir);
     return 0;
 }
 
@@ -47105,6 +47312,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
+    if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
@@ -47187,6 +47395,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "statx-attributes")) return statx_attributes_case();
     if (!strcmp(mode, "generated-enotdir")) return generated_enotdir_case();
     if (!strcmp(mode, "generated-changes")) return generated_changes_case();
+    if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();

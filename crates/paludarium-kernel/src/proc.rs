@@ -684,16 +684,70 @@ pub(crate) fn render_system_stat(stat: &SystemStat) -> Vec<u8> {
     ));
     out.into_bytes()
 }
+/// What the machine's memory holds, in kB, for `/proc/meminfo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryInUse {
+    /// Anonymous pages mapped (`AnonPages`: `NR_ANON_MAPPED`).
+    pub anonymous: u64,
+    /// Pages of a file or of shmem mapped (`Mapped`: `NR_FILE_MAPPED`),
+    /// which are also what `Cached` counts here.
+    pub mapped: u64,
+    /// Of those, shmem's (`Shmem`).
+    pub shmem: u64,
+    /// Pages resident in locked mappings (`Mlocked`: `NR_MLOCK`).
+    pub locked: u64,
+    /// The tasks' kernel stacks (`KernelStack`).
+    pub kernel_stacks: u64,
+    /// The private writable memory charged against overcommit
+    /// (`Committed_AS`: `vm_committed_as`).
+    pub committed: u64,
+}
+/// [`MemoryInUse`] of the address spaces `memories`, each once, and `tasks`
+/// tasks that have not ended (a zombie's kernel stack is freed). A page several spaces map counts once, as each space's share
+/// of it (`Pss`) adds up to the whole page, but a locked page counts in
+/// each space that locks it; a task's kernel stack is x86-64's
+/// `THREAD_SIZE`, 16 KiB.
+pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize) -> MemoryInUse {
+    const PAGE: u64 = 4096;
+    let (mut anonymous, mut file, mut shmem, mut locked) = (0u64, 0u64, 0u64, 0u64);
+    let mut committed = 0u64;
+    for memory in memories {
+        let mut next = 0;
+        while let Some(vma) = memory.vma_from(next) {
+            let usage = memory.usage(vma.start, vma.end).unwrap_or_default();
+            anonymous = anonymous.saturating_add(usage.pss_anon);
+            file = file.saturating_add(usage.pss_file);
+            shmem = shmem.saturating_add(usage.pss_shmem);
+            // A page locked is locked whole, however many map it.
+            if vma.flags & vm::LOCKED != 0 {
+                locked = locked.saturating_add(usage.resident);
+            }
+            if vma.flags & vm::ACCOUNT != 0 {
+                committed = committed.saturating_add((vma.end - vma.start) / PAGE);
+            }
+            next = vma.end;
+        }
+    }
+    let kb = |pss: u64| (pss >> Usage::PSS_SHIFT) / 1024;
+    MemoryInUse {
+        anonymous: kb(anonymous),
+        mapped: kb(file.saturating_add(shmem)),
+        shmem: kb(shmem),
+        locked: locked.saturating_mul(PAGE / 1024),
+        kernel_stacks: u64::try_from(tasks).unwrap_or(u64::MAX).saturating_mul(16),
+        committed: committed.saturating_mul(PAGE / 1024),
+    }
+}
 /// `/proc/meminfo` in Linux 7.0's field order and format for an x86-64
 /// machine built as the distributions build it (zswap, memory failure,
 /// transparent huge pages, CMA and unaccepted memory configured), with the
 /// GPU lines later kernels add, and the
-/// memory `sysinfo` reports: all of it free and nothing used, no swap, no
-/// huge pages and nothing those features hold. The commit limit is half of
-/// memory, as `vm.overcommit_ratio`'s 50 makes it with no swap. The direct
-/// map covers memory with 2 MiB pages but for its first 2 MiB, and has no
-/// `DirectMap1G` line, as the CPU has no 1 GiB pages (no `pdpe1gb`).
-pub(crate) fn render_meminfo(total: u64) -> Vec<u8> {
+/// memory `sysinfo` reports, all of it free, and what `used` counts; no
+/// swap, no huge pages and nothing those features hold. The commit limit is
+/// half of memory, as `vm.overcommit_ratio`'s 50 makes it with no swap. The
+/// direct map covers memory with 2 MiB pages but for its first 2 MiB, and
+/// has no `DirectMap1G` line, as the CPU has no 1 GiB pages (no `pdpe1gb`).
+pub(crate) fn render_meminfo(total: u64, used: &MemoryInUse) -> Vec<u8> {
     fn line(out: &mut String, name: &str, value: u64) {
         out.push_str(&format!("{:<16}{value:>8} kB\n", format!("{name}:")));
     }
@@ -702,42 +756,42 @@ pub(crate) fn render_meminfo(total: u64) -> Vec<u8> {
     for name in ["MemTotal", "MemFree", "MemAvailable"] {
         line(&mut out, name, kb);
     }
-    for name in [
-        "Buffers",
-        "Cached",
-        "SwapCached",
-        "Active",
-        "Inactive",
-        "Active(anon)",
-        "Inactive(anon)",
-        "Active(file)",
-        "Inactive(file)",
-        "Unevictable",
-        "Mlocked",
-        "SwapTotal",
-        "SwapFree",
-        "Zswap",
-        "Zswapped",
-        "Dirty",
-        "Writeback",
-        "AnonPages",
-        "Mapped",
-        "Shmem",
-        "KReclaimable",
-        "Slab",
-        "SReclaimable",
-        "SUnreclaim",
-        "KernelStack",
-        "PageTables",
-        "SecPageTables",
-        "NFS_Unstable",
-        "Bounce",
-        "WritebackTmp",
+    for (name, value) in [
+        ("Buffers", 0),
+        ("Cached", used.mapped),
+        ("SwapCached", 0),
+        ("Active", 0),
+        ("Inactive", 0),
+        ("Active(anon)", 0),
+        ("Inactive(anon)", 0),
+        ("Active(file)", 0),
+        ("Inactive(file)", 0),
+        ("Unevictable", 0),
+        ("Mlocked", used.locked),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Zswap", 0),
+        ("Zswapped", 0),
+        ("Dirty", 0),
+        ("Writeback", 0),
+        ("AnonPages", used.anonymous),
+        ("Mapped", used.mapped),
+        ("Shmem", used.shmem),
+        ("KReclaimable", 0),
+        ("Slab", 0),
+        ("SReclaimable", 0),
+        ("SUnreclaim", 0),
+        ("KernelStack", used.kernel_stacks),
+        ("PageTables", 0),
+        ("SecPageTables", 0),
+        ("NFS_Unstable", 0),
+        ("Bounce", 0),
+        ("WritebackTmp", 0),
     ] {
-        line(&mut out, name, 0);
+        line(&mut out, name, value);
     }
     line(&mut out, "CommitLimit", kb / 2);
-    line(&mut out, "Committed_AS", 0);
+    line(&mut out, "Committed_AS", used.committed);
     // The vmalloc area of 4-level paging: 32 TiB less a byte.
     line(&mut out, "VmallocTotal", ((32u64 << 40) - 1) >> 10);
     for name in ["VmallocUsed", "VmallocChunk", "Percpu"] {
@@ -2677,6 +2731,49 @@ mod tests {
     }
 
     #[test]
+    fn meminfo_counts_a_page_two_spaces_share_once() {
+        let mut mem = AddressSpace::new();
+        mem.map(
+            Some(GuestAddr(0x10000)),
+            0x5000,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        mem.write(GuestAddr(0x10000), b"x").unwrap();
+        mem.write(GuestAddr(0x11000), b"x").unwrap();
+        // A page only read is the zero page, which counts nowhere.
+        mem.read(GuestAddr(0x12000), &mut [0]).unwrap();
+        let child = mem.fork().unwrap();
+        let shared = memory_in_use(&[mem.view(), child.view()], 3);
+        assert_eq!(
+            shared,
+            MemoryInUse {
+                anonymous: 8,
+                kernel_stacks: 48,
+                committed: 40,
+                ..MemoryInUse::default()
+            }
+        );
+        // Once the child writes one, each has a page of its own.
+        child.write(GuestAddr(0x10000), b"y").unwrap();
+        let apart = memory_in_use(&[mem.view(), child.view()], 3);
+        assert_eq!(apart.anonymous, 12);
+        // A locked range counts its pages whole, the one it shares too.
+        child
+            .lock(
+                GuestAddr(0x10000),
+                0x12000,
+                Some(paludarium_mmu::Lock::OnFault),
+            )
+            .unwrap();
+        let locked = memory_in_use(&[mem.view(), child.view()], 3);
+        assert_eq!((locked.locked, locked.committed), (8, 40));
+        // No space and no task hold nothing.
+        assert_eq!(memory_in_use(&[], 0), MemoryInUse::default());
+    }
+
+    #[test]
     fn clear_refs_cleans_every_page_until_its_next_write() {
         use paludarium_mmu::pagemap::{EXCLUSIVE, PRESENT, SOFT_DIRTY};
         let mut mem = AddressSpace::new();
@@ -3836,7 +3933,7 @@ mod generated_tests {
             format!("{:3} userfaultfd\n", crate::devices::USERFAULTFD_MINOR).into_bytes()
         );
         assert_eq!(
-            String::from_utf8(render_meminfo(4 << 30)).unwrap(),
+            String::from_utf8(render_meminfo(4 << 30, &MemoryInUse::default())).unwrap(),
             "MemTotal:        4194304 kB\n\
              MemFree:         4194304 kB\n\
              MemAvailable:    4194304 kB\n\

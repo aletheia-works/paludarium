@@ -1565,7 +1565,7 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 && let (Some(target), Some(own)) =
                     (c.processes.view(task.id), c.processes.view(c.process.pid))
             {
-                target.group.watch_cpu(task.id, &own.group);
+                target.group.watch_cpu(task, &own.group);
             }
             if a[3] != 0 {
                 write_words(c.mem, a[3], &old)?;
@@ -1723,6 +1723,7 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // once, then as one of them chooses it.
         let _waited = Waited::new(c.process, set);
         let mut looks = true;
+        c.process.looked = false;
         loop {
             let now = c.host.clock(ClockId::Monotonic)?;
             c.group.expire_due(now);
@@ -1731,6 +1732,9 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             c.group.expire_timer(c.process, now);
             // After the timers, so a SIGEV_THREAD_ID signal to this thread is seen.
             c.inbox.drain(c.process);
+            // A drain that took the look took in only what the mask lets
+            // through: one of the set it chose this thread for is left here.
+            looks |= std::mem::take(&mut c.process.looked);
             // The thread's own queue first, then the process's shared one.
             let found = signals::lowest_in(&c.process.pending, set)
                 .map(|index| signals::take_pending(c.process, index))
@@ -4629,7 +4633,7 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if new.handler == 1 || new.handler == 0 && matches!(key, 17 | 18 | 23 | 28) {
             c.group.discard_pending(key, c.process);
         } else if old.handler == 1 {
-            c.group.unignore_timers(key);
+            c.group.unignore_timers(key, Some(c.tid));
         }
     }
     if oldact != 0

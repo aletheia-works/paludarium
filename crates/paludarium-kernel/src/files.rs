@@ -5906,18 +5906,38 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if flags & !(crate::events::NONBLOCK | crate::events::CLOEXEC | O_DIRECT) != 0 {
                 return Err(Errno::EINVAL);
             }
-            c.mem
-                .check_write(GuestAddr(a[0]), 8)
-                .map_err(|_| Errno::EFAULT)?;
-            let [first, second] = c.files.install_pair(
-                new_pipe(c, flags)?,
-                flags & crate::events::CLOEXEC != 0,
-                c.group.nofile(),
-            )?;
+            // `do_pipe2`: the pipe, then its two descriptors (EMFILE), then
+            // their numbers (EFAULT), which leaves neither installed.
+            let ends = new_pipe(c, flags)?;
+            let limit = c.group.nofile();
+            let first = c.files.reserve(limit)?;
+            let second = c
+                .files
+                .reserve(limit)
+                .inspect_err(|_| c.files.unreserve(first))?;
             let mut bytes = [0; 8];
             bytes[..4].copy_from_slice(&first.to_le_bytes());
             bytes[4..].copy_from_slice(&second.to_le_bytes());
-            output(c, a[0], &bytes)?;
+            if let Err(e) = output(c, a[0], &bytes) {
+                c.files.unreserve(first);
+                c.files.unreserve(second);
+                return Err(e);
+            }
+            let cloexec = flags & crate::events::CLOEXEC != 0;
+            for (n, file) in [first, second].into_iter().zip(ends) {
+                c.files.fill(
+                    n,
+                    Descriptor {
+                        shown: None,
+                        file,
+                        path: Vec::new(),
+                        cloexec,
+                        opened: false,
+                        listed: Arc::default(),
+                        landlock: crate::landlock::FS,
+                    },
+                );
+            }
             Ok(0)
         }
         20 => writev(c, a, 0),

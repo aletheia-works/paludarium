@@ -2716,6 +2716,24 @@ fn descriptor_limit_is_enforced_as_linux_does() {
     assert_eq!(f.ret(32, &[3]), 4);
 }
 #[test]
+fn pipe_takes_its_descriptors_before_it_writes_them_as_linux_does() {
+    let mut f = fixture();
+    let limit = DATA + 0x100;
+    // An unmapped array gives EFAULT, and installs neither end.
+    assert_eq!(f.ret(22, &[0x1000]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(293, &[0x1000, 0]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(22, &[DATA]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 3 | 4 << 32);
+    // But only after the flags and the descriptors.
+    f.mem.write_u64(GuestAddr(limit), 6).unwrap();
+    f.mem.write_u64(GuestAddr(limit + 8), 4096).unwrap();
+    assert_eq!(f.ret(160, &[7, limit]), 0); // setrlimit(NOFILE, 6)
+    assert_eq!(f.ret(22, &[0x1000]), errno(Errno::EMFILE));
+    assert_eq!(f.ret(293, &[0x1000, 0]), errno(Errno::EMFILE));
+    assert_eq!(f.ret(293, &[0x1000, 1]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(32, &[3]), 5);
+}
+#[test]
 fn resource_limits_are_recorded_in_linux_order() {
     let mut f = fixture();
     let (new, old) = (DATA, DATA + 0x10);

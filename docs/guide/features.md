@@ -538,7 +538,17 @@ kernel.
   waiting for ever; `EFAULT`, then `EINVAL` for one Linux refuses, while a
   huge one saturates), the signal mask is set (`EINVAL` for a size other
   than 8), then the descriptor is checked (`EBADF`), then `maxevents`
-  (`EINVAL`), and last that it is an epoll (`EINVAL`).
+  (`EINVAL`), that the events lie in user space (`EFAULT`, `access_ok`),
+  and last that it is an epoll (`EINVAL`). Whether the events' memory is
+  mapped shows only as an event is copied there: with none ready the call
+  waits, and one it cannot copy stays ready, while it gives those it copied
+  before it, or `EFAULT` when there were none (`ep_send_events`). An event
+  that crosses the end of the mapping has its mask written before its data
+  faults, as `epoll_put_uevent` writes it.
+
+- `pipe` and `pipe2` check their flags (`EINVAL`), make the pipe, take
+  the two lowest free descriptors (`EMFILE`) and then write their numbers;
+  one that cannot gives `EFAULT` and installs neither (`do_pipe2`).
 
 - `poll` waits like `epoll_wait`: until a descriptor is ready, the timeout
   in milliseconds passes (a negative one never does) or a signal arrives

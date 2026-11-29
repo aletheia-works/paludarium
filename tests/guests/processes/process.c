@@ -13476,6 +13476,78 @@ static int io_uring_recv_waitall_case(void) {
     return 0;
 }
 
+/* Faults in epoll_wait's events and pipe's descriptors, in Linux's order:
+ * epoll_wait checks only that the events lie in user space (access_ok)
+ * before it waits, then copies each event as it takes it, so that one it
+ * cannot copy stays ready; pipe takes its descriptors (EMFILE) before it
+ * copies them out (EFAULT), and installs none then. */
+static long fo_errno(long r) { return r < 0 ? -errno : r; }
+static int fault_order_case(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) return 80;
+    if (munmap(two + page, page)) return 81;
+    char *gone = two + page;
+    int ep = epoll_create1(0), a = eventfd(0, 0), b = eventfd(0, 0);
+    if (ep < 0 || a < 0 || b < 0) return 82;
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.u64 = 1}, out[4];
+    struct epoll_event shot = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 2};
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, a, &ev) || epoll_ctl(ep, EPOLL_CTL_ADD, b, &shot)) return 83;
+    printf("epoll idle=%ld kernel=%ld not-epoll=%ld not-epoll-gone=%ld\n",
+           fo_errno(syscall(SYS_epoll_wait, (long)ep, gone, 1L, 20L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)ep, (void *)-4096L, 1L, 20L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)a, (void *)-4096L, 1L, 0L)),
+           fo_errno(syscall(SYS_epoll_wait, (long)a, gone, 1L, 0L)));
+    uint64_t one = 1;
+    for (int round = 0; round < 2; round++) {
+        if (write(round ? b : a, &one, 8) != 8) return 84;
+        long fault = fo_errno(syscall(SYS_epoll_wait, (long)ep, gone, 1L, 0L));
+        long kept = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+        unsigned long long data = kept > 0 ? out[0].data.u64 : 0;
+        long after = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+        printf("epoll %s fault=%ld kept=%ld data=%llu after=%ld\n", round ? "oneshot" : "edge",
+               fault, kept, data, after);
+    }
+    /* Two ready, room for one: the first comes, the second stays. */
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, b, &shot) || write(a, &one, 8) != 8) return 85;
+    struct epoll_event *last = (struct epoll_event *)(gone - sizeof *last);
+    long first = fo_errno(syscall(SYS_epoll_wait, (long)ep, last, 2L, 0L));
+    unsigned long long d1 = first > 0 ? last->data.u64 : 0;
+    long second = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+    unsigned long long d2 = second > 0 ? out[0].data.u64 : 0;
+    printf("epoll partial first=%ld second=%ld both=%d\n", first, second,
+           d1 + d2 == 3 && d1 != d2);
+    /* An event across the end: its mask is written, then its data faults. */
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, b, &shot)) return 86;
+    uint32_t *mask = (uint32_t *)(gone - 8);
+    *mask = 0;
+    long across = fo_errno(syscall(SYS_epoll_wait, (long)ep, gone - 8, 1L, 0L));
+    long then = fo_errno(syscall(SYS_epoll_wait, (long)ep, out, 4L, 0L));
+    printf("epoll across=%ld mask=%#x then=%ld data=%llu\n", across, *mask, then,
+           then > 0 ? (unsigned long long)out[0].data.u64 : 0ULL);
+    int probe = dup(0);
+    if (probe < 0) return 87;
+    close(probe);
+    long plain = fo_errno(syscall(SYS_pipe, gone)), flagged = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    int again = dup(0);
+    close(again);
+    struct rlimit old, low;
+    if (getrlimit(RLIMIT_NOFILE, &old)) return 88;
+    low = old;
+    low.rlim_cur = probe + 1;
+    if (setrlimit(RLIMIT_NOFILE, &low)) return 89;
+    long one_free = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    long one_free_plain = fo_errno(syscall(SYS_pipe, gone));
+    low.rlim_cur = probe;
+    if (setrlimit(RLIMIT_NOFILE, &low)) return 90;
+    long none_free = fo_errno(syscall(SYS_pipe2, gone, 0L));
+    long flags = fo_errno(syscall(SYS_pipe2, gone, 1L));
+    if (setrlimit(RLIMIT_NOFILE, &old)) return 91;
+    printf("pipe fault=%ld pipe2=%ld leaked=%d one-free=%ld pipe=%ld none-free=%ld flags=%ld\n",
+           plain, flagged, again != probe, one_free, one_free_plain, none_free, flags);
+    return 0;
+}
+
 /* io_uring's IORING_OP_SPLICE and _TEE, which Linux runs in a worker. */
 static unsigned char *us_push(struct uring *u, unsigned char op, unsigned long data, int in,
                               long off_in, int out, long off_out, unsigned len, unsigned flags) {
@@ -46900,6 +46972,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-message")) return io_uring_message_case();
     if (!strcmp(mode, "io-uring-multishot")) return io_uring_multishot_case();
     if (!strcmp(mode, "io-uring-recv-waitall")) return io_uring_recv_waitall_case();
+    if (!strcmp(mode, "fault-order")) return fault_order_case();
     if (!strcmp(mode, "io-uring-splice")) return io_uring_splice_case();
     if (!strcmp(mode, "io-uring-exec-reap")) {
         struct uring r;

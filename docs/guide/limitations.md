@@ -87,6 +87,14 @@ verified.
   `ksys_pwrite64` do for every file, where Linux master takes them for a
   file of unsigned offsets (`FOP_UNSIGNED_OFFSET`). This follows v7.0
   until the runners' kernel has master's change.
+- **`socketpair`'s array on a late failure**: the numbers are stored
+  before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
+  a family, protocol or type with no sockets, or one with no socket pairs,
+  leaves the numbers in the array, and an unwritable array is `EFAULT`
+  before those errors. Linux master (since its 65734bbe4a9f) stores them
+  only once both sockets are made. This follows v7.0, which the
+  differential tests compare, until the runners' kernel has master's
+  change.
 - **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: Linux
   master's `vfs_getattr_nosec` says every file knows it (since its
   f9e450420da2), where Linux 7.0's says it only for a file system with

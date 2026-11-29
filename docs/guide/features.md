@@ -815,12 +815,13 @@ kernel.
   what it sends then give that name. A stream or packet socket of a pair
   connects no more (`EISCONN` once a listener has the name), and a
   datagram one connects elsewhere or to `AF_UNSPEC` as any datagram socket
-  does, disconnecting from the other end as above. As in Linux's
+  does, disconnecting from the other end as above. As in Linux 7.0's
   `__sys_socketpair`, the type's flags are checked (`EINVAL`), both
   descriptors taken (`EMFILE`) and their numbers stored one at a time
   (`EFAULT`, perhaps after the first) before the sockets are made. So a
   family, protocol or type that has none is refused only after that, and
-  the numbers stay in the array. The protocol is 0 or `PF_UNIX`.
+  the numbers stay in the array (Linux master differs:
+  [limitations](./limitations)). The protocol is 0 or `PF_UNIX`.
 
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;

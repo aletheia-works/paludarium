@@ -910,13 +910,15 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Return(result.unwrap_or_else(Errno::to_syscall_return))
 }
 
-/// `socketpair(family, type, protocol, sv)`, as Linux's `__sys_socketpair`:
-/// the type's flags are checked (EINVAL), both descriptors taken (EMFILE)
-/// and their numbers stored in `sv` one at a time (EFAULT, the first
-/// perhaps stored), all before the sockets are made. So a family, protocol
-/// or type with no sockets is refused only after that, a family with no
-/// socket pairs is EOPNOTSUPP, and `sv` keeps the numbers of a pair that was
-/// not made.
+/// `socketpair(family, type, protocol, sv)`, as Linux 7.0's
+/// `__sys_socketpair`, which the CI runners have: the type's flags are
+/// checked (EINVAL), both descriptors taken (EMFILE) and their numbers
+/// stored in `sv` one at a time (EFAULT, the first perhaps stored), all
+/// before the sockets are made. So a family, protocol or type with no
+/// sockets is refused only after that, a family with no socket pairs is
+/// EOPNOTSUPP, and `sv` keeps the numbers of a pair that was not made.
+/// Linux master (65734bbe4a9f, in 7.4) stores the numbers only once both
+/// sockets are made; this follows 7.0 until the runners' kernel has that.
 fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let kind = a[1] as u32;
     if kind & !(NONBLOCK | CLOEXEC | 0xf) != 0 {

@@ -77,6 +77,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   これを拒みます（`EINVAL`）。Linux master は符号なしの位置のファイル
   （`FOP_UNSIGNED_OFFSET`）では受け付けます。ランナーのカーネルに master の変更が入るまで、
   v7.0 に従います。
+- **遅い失敗での `socketpair` の配列**：Linux v7.0 の `__sys_socketpair` と同じく、
+  ソケットを作る前に番号を書きます。なので、ソケットのないファミリーやプロトコル、種類や、
+  ソケットのペアのないファミリーでも配列には番号が残り、書けない配列はそれらより先に
+  `EFAULT` です。Linux master（その 65734bbe4a9f から）は、2 つのソケットができてから
+  番号を書きます。差分テストが比べる v7.0 に、ランナーのカーネルに master の変更が入るまで
+  従います。
 - **`statx` の `stx_attributes_mask` の `STATX_ATTR_VERITY`**：Linux master の
   `vfs_getattr_nosec`（f9e450420da2 から）はどのファイルもこれを知っているとし、Linux 7.0
   では fs-verity のあるファイルシステムだけがそうします。ここに fs-verity のファイルは

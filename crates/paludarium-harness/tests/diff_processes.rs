@@ -465,7 +465,11 @@ mod linux {
         command_status => ("status", "command"),
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
+        copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
+        copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
+        // Its AF_INET rows take a network namespace of their own.
+        copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.

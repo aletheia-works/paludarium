@@ -865,38 +865,6 @@ impl Files {
             .remove(&fd);
         drop(closed);
     }
-    /// Installs a pair, as socketpair does: both descriptors or, with
-    /// fewer than two free below `limit`, neither (EMFILE). One lock covers
-    /// both, so no other thread sees only the first.
-    pub(crate) fn install_pair(
-        &mut self,
-        files: [Arc<dyn FileHandle>; 2],
-        cloexec: bool,
-        limit: u64,
-    ) -> Result<[u32; 2], Errno> {
-        let mut fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
-        let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let one = lowest_free(&fds, &reserved, 0, limit)?;
-        self.make_room(one)?;
-        let two = lowest_free(&fds, &reserved, one + 1, limit)?;
-        self.make_room(two)?;
-        for (n, file) in [one, two].into_iter().zip(files) {
-            let path = Vec::new();
-            fds.insert(
-                n,
-                Descriptor {
-                    shown: None,
-                    file,
-                    path,
-                    cloexec,
-                    opened: false,
-                    listed: Arc::default(),
-                    landlock: crate::landlock::FS,
-                },
-            );
-        }
-        Ok([one, two])
-    }
     /// Takes the lowest free number below `limit` (EMFILE otherwise) before
     /// a call such as open has any effect, as Linux's get_unused_fd_flags;
     /// [`Self::fill`] or [`Self::unreserve`] ends the reservation.
@@ -7820,16 +7788,12 @@ mod files_tests {
         assert_eq!(f.allocate(d(&fs, b"/b"), 3, 5), Ok(4));
         assert_eq!(f.allocate(d(&fs, b"/c"), 3, 5), Err(Errno::EMFILE));
         assert_eq!(f.reserve(0), Err(Errno::EMFILE));
-        // A pair needs two free descriptors; with one (0), neither is taken.
-        let [x, y] = crate::sockets::PipeEnd::pair(0, Arc::clone(&f.readiness))
-            .unwrap()
-            .map(|end| end as Arc<dyn FileHandle>);
-        assert_eq!(
-            f.install_pair([x.clone(), y.clone()], false, 1),
-            Err(Errno::EMFILE)
-        );
-        assert!(f.descriptor(0).is_err());
-        assert_eq!(f.install_pair([x, y], false, 2), Ok([0, 1]));
+        // A reserved number is not free again until it is unreserved.
+        assert_eq!(f.reserve(2), Ok(0));
+        assert_eq!(f.reserve(1), Err(Errno::EMFILE));
+        assert_eq!(f.reserve(2), Ok(1));
+        f.unreserve(0);
+        assert_eq!(f.reserve(1), Ok(0));
     }
     #[test]
     fn a_table_grows_as_far_as_nr_open_lets_it() {

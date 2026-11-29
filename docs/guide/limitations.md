@@ -87,6 +87,14 @@ verified.
   `ksys_pwrite64` do for every file, where Linux master takes them for a
   file of unsigned offsets (`FOP_UNSIGNED_OFFSET`). This follows v7.0
   until the runners' kernel has master's change.
+- **`socketpair`'s array on a late failure**: the numbers are stored
+  before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
+  a family, protocol or type with no sockets, or one with no socket pairs,
+  leaves the numbers in the array, and an unwritable array is `EFAULT`
+  before those errors. Linux master (since its 65734bbe4a9f) stores them
+  only once both sockets are made. This follows v7.0, which the
+  differential tests compare, until the runners' kernel has master's
+  change.
 - **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: Linux
   master's `vfs_getattr_nosec` says every file knows it (since its
   f9e450420da2), where Linux 7.0's says it only for a file system with
@@ -408,10 +416,11 @@ verified.
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `read` and
   `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64`, and `bpf`'s test runs, verifier log, map
-  lookups, next keys, lookups and deletes, batches and map info write the
-  part before the page that faults, as Linux's
-  `copy_to_user` does. Most other calls write
+  `getdents`, `getdents64`, `bpf`'s test runs, verifier log, map
+  lookups, next keys, lookups and deletes, batches and map info, AF_UNIX
+  sockets' `getsockopt`, and the addresses and control messages of
+  `recvmsg` and `recvfrom` write the part before the page that faults, as
+  Linux's `copy_to_user` does. Most other calls write
   their output whole or not at all, so one that faults leaves the part
   before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as

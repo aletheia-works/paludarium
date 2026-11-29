@@ -77,6 +77,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   これを拒みます（`EINVAL`）。Linux master は符号なしの位置のファイル
   （`FOP_UNSIGNED_OFFSET`）では受け付けます。ランナーのカーネルに master の変更が入るまで、
   v7.0 に従います。
+- **遅い失敗での `socketpair` の配列**：Linux v7.0 の `__sys_socketpair` と同じく、
+  ソケットを作る前に番号を書きます。なので、ソケットのないファミリーやプロトコル、種類や、
+  ソケットのペアのないファミリーでも配列には番号が残り、書けない配列はそれらより先に
+  `EFAULT` です。Linux master（その 65734bbe4a9f から）は、2 つのソケットができてから
+  番号を書きます。差分テストが比べる v7.0 に、ランナーのカーネルに master の変更が入るまで
+  従います。
 - **`statx` の `stx_attributes_mask` の `STATX_ATTR_VERITY`**：Linux master の
   `vfs_getattr_nosec`（f9e450420da2 から）はどのファイルもこれを知っているとし、Linux 7.0
   では fs-verity のあるファイルシステムだけがそうします。ここに fs-verity のファイルは
@@ -342,7 +348,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マッピングが伸びること（[機能](./features#system-calls)）も止めません。
 - **マップされていないページにかかる書き出し、一部**：`read` と `readv`、`process_vm_readv`、
   inotify の読み込み、`getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、
-  検証器のログ、マップの検索、次のキー、検索して削除、バッチ、マップの情報は、
+  検証器のログ、マップの検索、次のキー、検索して削除、バッチ、マップの情報、AF_UNIX のソケットの
+  `getsockopt`、`recvmsg` と `recvfrom` のアドレスと制御メッセージは、
   Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。ほかの多くの呼び出しは
   出力を丸ごと書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux では
   そこまでは書かれます。

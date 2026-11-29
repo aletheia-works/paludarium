@@ -185,8 +185,8 @@ pub(crate) struct ChildSignal {
     /// The child's real user ID.
     pub uid: u32,
     pub status: i32,
-    /// CPU time in nanoseconds, all reported as user time.
-    pub cpu: u64,
+    /// Its CPU time, `si_utime` and `si_stime`.
+    pub cpu: crate::CpuTime,
 }
 pub(crate) const SIGCHLD: i32 = 17;
 /// The handler value of an ignored signal, and SIGCHLD's `sa_flags`.
@@ -267,7 +267,8 @@ pub(crate) fn siginfo(process: &ThreadState, signal: &PendingSignal) -> [u8; 128
             .shown(crate::users::Ids::User, child.uid);
         info[20..24].copy_from_slice(&uid.to_le_bytes());
         info[24..28].copy_from_slice(&child.status.to_le_bytes());
-        info[32..40].copy_from_slice(&(child.cpu / 10_000_000).to_le_bytes());
+        info[32..40].copy_from_slice(&(child.cpu.user() / 10_000_000).to_le_bytes());
+        info[40..48].copy_from_slice(&(child.cpu.system / 10_000_000).to_le_bytes());
     } else if signal.code != SI_KERNEL {
         let sender = signal.sender.unwrap_or(process.pid);
         info[16..20].copy_from_slice(&sender.to_le_bytes());

@@ -30515,6 +30515,67 @@ static int cpu_clock_ids_case(void) {
            after_none, last, next);
     return 0;
 }
+/* User and system time as Linux keeps them apart (kernel/sched/cputime.c
+ * cputime_adjust): whatever the split, which ticks or the host decide,
+ * neither ever goes back, and the two add up to no more than the CPU clock
+ * read after them. The process makes system calls and runs its own code by
+ * turns between the looks. */
+struct cs_times {
+    long user, system;
+};
+static long cs_us(struct timeval t) { return t.tv_sec * 1000000L + t.tv_usec; }
+static struct cs_times cs_rusage(int who) {
+    struct rusage use;
+    if (getrusage(who, &use)) return (struct cs_times){-1, -1};
+    return (struct cs_times){cs_us(use.ru_utime), cs_us(use.ru_stime)};
+}
+static struct cs_times cs_times_now(void) {
+    struct tms t;
+    if (times(&t) == (clock_t)-1) return (struct cs_times){-1, -1};
+    return (struct cs_times){(long)t.tms_utime, (long)t.tms_stime};
+}
+static struct cs_times cs_stat(void) {
+    char text[1024];
+    int fd = open("/proc/self/stat", O_RDONLY);
+    long n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    unsigned long user = 0, system = 0;
+    char *at = n > 0 ? (text[n] = 0, strrchr(text, ')')) : NULL;
+    if (!at || sscanf(at + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &system) != 2)
+        return (struct cs_times){-1, -1};
+    return (struct cs_times){(long)user, (long)system};
+}
+static long cs_clock_us(clockid_t id) {
+    struct timespec t;
+    return clock_gettime(id, &t) ? -1 : t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+/* Whether `now` is no less than `last` in either part, then takes it. */
+static int cs_on(struct cs_times *last, struct cs_times now) {
+    int on = now.user >= 0 && now.user >= last->user && now.system >= last->system;
+    *last = now;
+    return on;
+}
+static void cpu_split_rows(void) {
+    struct cs_times self = cs_rusage(RUSAGE_SELF), thread = cs_rusage(RUSAGE_THREAD);
+    struct cs_times ticks = cs_times_now(), stat = cs_stat();
+    int on[4] = {1, 1, 1, 1}, within = 1;
+    for (int round = 0; round < 50; round++) {
+        for (int i = 0; i < 200; i++) syscall(SYS_getppid);
+        for (volatile int spin = 0; spin < 20000; spin++) {}
+        on[0] &= cs_on(&self, cs_rusage(RUSAGE_SELF));
+        long process = cs_clock_us(CLOCK_PROCESS_CPUTIME_ID);
+        on[1] &= cs_on(&thread, cs_rusage(RUSAGE_THREAD));
+        long own = cs_clock_us(CLOCK_THREAD_CPUTIME_ID);
+        on[2] &= cs_on(&ticks, cs_times_now());
+        on[3] &= cs_on(&stat, cs_stat());
+        within &= self.user + self.system <= process && thread.user + thread.system <= own;
+    }
+    result("split-rusage-on", on[0]);
+    result("split-thread-on", on[1]);
+    result("split-times-on", on[2]);
+    result("split-stat-on", on[3]);
+    result("split-within-clock", within);
+}
 /* The CPU time of a thread and of a process that run without a system call
  * or a fault, as another thread and the parent see it: it goes on
  * (kernel/sched/core.c's task_sched_runtime for a thread's clock, and for a
@@ -48499,6 +48560,7 @@ int main(int argc, char **argv) {
         errno = 0;
         result("times-fault", syscall(SYS_times, (void *)1));
         result("errno", errno);
+        cpu_split_rows();
         return 0;
     }
     if (!strcmp(mode, "pdeathsig")) {

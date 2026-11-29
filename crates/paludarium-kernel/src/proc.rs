@@ -628,18 +628,19 @@ pub(crate) fn render_misc() -> Vec<u8> {
     format!("{:3} userfaultfd\n", crate::devices::USERFAULTFD_MINOR).into_bytes()
 }
 /// What the machine's threads have used, for `/proc/stat`: their CPU time
-/// in nanoseconds on each CPU, by its number, and the times they went to
-/// sleep.
+/// in nanoseconds on each CPU, by its number, what of it was system time,
+/// and the times they went to sleep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CpuTimes {
     pub(crate) per_cpu: Vec<u64>,
+    pub(crate) system: Vec<u64>,
     pub(crate) switches: u64,
 }
 impl CpuTimes {
     /// Adds what one thread has used, as of the latest look at it.
     pub(crate) fn add(&mut self, used: &crate::Usage) {
         use std::sync::atomic::Ordering::SeqCst;
-        used.add_times(&mut self.per_cpu);
+        used.add_times(&mut self.per_cpu, &mut self.system);
         self.switches = self.switches.saturating_add(used.switches.load(SeqCst));
     }
 }
@@ -657,9 +658,9 @@ pub(crate) struct SystemStat {
     pub(crate) times: CpuTimes,
 }
 /// `/proc/stat` as Linux's `show_stat` prints it. Each CPU's line gives the
-/// CPU time the threads have run on it in clock ticks (USER_HZ is 100), all
-/// of it as user time, as `getrusage` and `times` count it, and the `cpu`
-/// line their sum over every CPU (`for_each_possible_cpu`); nothing is
+/// CPU time the threads have run on it in clock ticks (USER_HZ is 100), as
+/// user and system time as `getrusage` and `times` count them, and the
+/// `cpu` line their sums over every CPU (`for_each_possible_cpu`); nothing is
 /// counted as idle, as `/proc/uptime` counts no idle time, nor as any other
 /// state. `ctxt` counts the times threads went to sleep, their voluntary
 /// switches, as nothing preempts a guest thread. There are no interrupts or
@@ -667,16 +668,23 @@ pub(crate) struct SystemStat {
 /// and no task waits for I/O (`procs_blocked`).
 pub(crate) fn render_system_stat(stat: &SystemStat) -> Vec<u8> {
     const ZEROS: &str = " 0 0 0 0 0 0 0 0 0";
+    // After the user, nice and system times.
+    const REST: &str = " 0 0 0 0 0 0 0";
     let ticks = |ns: u64| ns / 10_000_000;
-    let at = |cpu: usize| stat.times.per_cpu.get(cpu).copied().unwrap_or(0);
-    let total = stat
-        .times
-        .per_cpu
-        .iter()
-        .fold(0u64, |sum, &time| sum.saturating_add(time));
-    let mut out = format!("cpu  {}{ZEROS}\n", ticks(total));
+    let at = |cpu: usize| {
+        let times = &stat.times;
+        crate::CpuTime {
+            total: times.per_cpu.get(cpu).copied().unwrap_or(0),
+            system: times.system.get(cpu).copied().unwrap_or(0),
+        }
+    };
+    let cpus = stat.times.per_cpu.len().max(stat.times.system.len());
+    let total = (0..cpus).fold(crate::CpuTime::default(), |sum, cpu| sum.plus(at(cpu)));
+    let line =
+        |time: crate::CpuTime| format!("{} 0 {}{REST}\n", ticks(time.user()), ticks(time.system));
+    let mut out = format!("cpu  {}", line(total));
     for cpu in 0..stat.cpus {
-        out.push_str(&format!("cpu{cpu} {}{ZEROS}\n", ticks(at(cpu))));
+        out.push_str(&format!("cpu{cpu} {}", line(at(cpu))));
     }
     out.push_str(&format!(
         "intr 0\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\nsoftirq 0 0{ZEROS}\n",
@@ -847,8 +855,8 @@ pub(crate) struct ProcessStat<'a> {
     /// foreground group, or 0 and -1.
     pub terminal: (u32, i32),
     /// Process and waited-for children's CPU time, in nanoseconds.
-    pub cpu: u64,
-    pub children_cpu: u64,
+    pub cpu: crate::CpuTime,
+    pub children_cpu: crate::CpuTime,
     /// `min_flt` and `maj_flt`, `cmin_flt` and `cmaj_flt`: the faults of
     /// the process (or of the thread, for a path under `task`) and of its
     /// reaped children.
@@ -922,10 +930,10 @@ pub(crate) fn render_stat(s: &ProcessStat<'_>) -> Vec<u8> {
         s.children_faults.minor.to_string(),
         s.faults.major.to_string(),
         s.children_faults.major.to_string(),
-        ticks(s.cpu).to_string(),
-        "0".into(),
-        ticks(s.children_cpu).to_string(),
-        "0".into(),
+        ticks(s.cpu.user()).to_string(),
+        ticks(s.cpu.system).to_string(),
+        ticks(s.children_cpu.user()).to_string(),
+        ticks(s.children_cpu.system).to_string(),
         priority(s.policy, s.rt_priority, s.nice).to_string(),
         s.nice.to_string(),
         s.threads.to_string(),
@@ -3751,8 +3759,14 @@ mod generated_tests {
             group: 5,
             session: 1,
             terminal: (0, -1),
-            cpu: 1_230_000_000,
-            children_cpu: 20_000_000,
+            cpu: crate::CpuTime {
+                total: 1_230_000_000,
+                system: 450_000_000,
+            },
+            children_cpu: crate::CpuTime {
+                total: 20_000_000,
+                system: 10_000_000,
+            },
             faults: crate::Faults {
                 minor: 70,
                 major: 2,
@@ -3791,9 +3805,9 @@ mod generated_tests {
         assert_eq!(fields.len() + 2, 52);
         // minflt, cminflt, majflt and cmajflt.
         assert_eq!(&fields[7..11], ["70", "9", "2", "1"]);
-        // utime and cutime in USER_HZ ticks; priority, nice, threads.
-        assert_eq!(fields[11], "123");
-        assert_eq!(fields[13], "2");
+        // utime, stime, cutime and cstime in USER_HZ ticks; priority,
+        // nice, threads.
+        assert_eq!(&fields[11..15], ["78", "45", "1", "1"]);
         assert_eq!(&fields[15..18], ["23", "3", "2"]);
         // starttime in ticks, vsize, rss in pages.
         assert_eq!(&fields[19..22], ["456", "8192", "3"]);
@@ -3828,8 +3842,8 @@ mod generated_tests {
                 group: 5,
                 session: 1,
                 terminal: (0, -1),
-                cpu: 0,
-                children_cpu: 0,
+                cpu: crate::CpuTime::default(),
+                children_cpu: crate::CpuTime::default(),
                 faults: crate::Faults::default(),
                 children_faults: crate::Faults::default(),
                 started: 0,
@@ -3894,6 +3908,7 @@ mod generated_tests {
             times,
             CpuTimes {
                 per_cpu: vec![80_000_000, 0, 20_000_000],
+                system: Vec::new(),
                 switches: 2,
             }
         );
@@ -4003,13 +4018,14 @@ mod generated_tests {
             times: CpuTimes {
                 // Time on a CPU past those online counts to the total only.
                 per_cpu: vec![1_234_567_891, 5_000_000, 20_000_000],
+                system: vec![234_000_000, 0, 10_000_000],
                 switches: 42,
             },
         });
         assert_eq!(
             String::from_utf8(stat).unwrap(),
-            "cpu  125 0 0 0 0 0 0 0 0 0\n\
-             cpu0 123 0 0 0 0 0 0 0 0 0\n\
+            "cpu  101 0 24 0 0 0 0 0 0 0\n\
+             cpu0 100 0 23 0 0 0 0 0 0 0\n\
              cpu1 0 0 0 0 0 0 0 0 0 0\n\
              intr 0\n\
              ctxt 42\n\

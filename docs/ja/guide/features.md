@@ -4263,8 +4263,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   見直すので、`sched_setaffinity` の後の `stat` はタスクの次のシステムコールから
   それに従います）、リアルタイム優先度とポリシーです。`task` の下のパスはそのスレッド自身のもの
   （CPU 時間とフォールトも）で、プロセスの CPU 時間とフォールトはすべてのスレッドの
-  もの、ほかはリーダーのものです。何も測っていないもの（CPU 時間をすべてユーザーのもの
-  として数えるのでシステム時間）は 0 です。Linux の `ptrace_may_access` がファイルシステムの ID で決めるとおり、
+  もの、ほかはリーダーのものです。`utime` と `stime` は、`getrusage` と同じく CPU 時間を
+  分けたものです。Linux の `ptrace_may_access` がファイルシステムの ID で決めるとおり、
   タスクのメモリを見てはいけない読み手には、Linux の `do_task_stat` と同じく、
   `start_code` と `end_code` を 1、スタックの始まり、`wchan`、`start_data` から後の
   項目をすべて 0 として隠します。その最後の `exit_code` は、終わったプロセスでは wait の
@@ -4570,7 +4570,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     クロックティックで示します。回収したプロセスの分も含むので、数は増えるだけです。
     スレッドの時間は、最後のシステムコールのときにいた CPU の分、そのあとほかのスレッドの
     `sched_setaffinity` が移したなら、その CPU の分になります。
-    `getrusage` や `times` と同じくすべてユーザー時間で、ほかの時間は 0 です。`/proc/uptime` が
+    `getrusage` や `times` と同じくユーザー時間とシステム時間で、ほかの時間は 0 です。`/proc/uptime` が
     アイドルの時間を数えないのと同じく、アイドルも 0 です。
   - 続いて `intr 0`、`ctxt`（スレッドが眠った回数）、`btime`（実時間の時計から単調時計を引いた
     秒数で、`ps` はこれで起動時刻を得ます）、`processes`（最初のプロセスを含め、順に配った ID の数）、`procs_running`
@@ -4972,8 +4972,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   JIT のスレッドのような、エミュレータ自身のスレッドの時間は、どのゲストのスレッドのものでも
   ないので数えません。子は 0 から
   始まり、待たれたときに親の「子の時間」に足されます。`getrusage`、`times`、`wait4` と
-  `waitid` の rusage は、すべてをユーザーの時間として返します。システムコールのための
-  エミュレータの処理も、ホストのユーザー空間で動くためです。`ru_maxrss` は、`VmHWM` と
+  `waitid` の rusage は、スレッドのシステムコールにかかった時間をシステム時間、残りを
+  ユーザー時間として返し、どちらも戻ることはありません（分け方の近似は制限事項を
+  見てください）。`ru_maxrss` は、`VmHWM` と
   同じ常駐の大きさの最大値（KiB）です。プロセス（`RUSAGE_SELF`。`RUSAGE_THREAD` も同じ）
   では、アドレス空間のものと、`execve` で離れたアドレス空間や終了したときのアドレス空間の
   もののうち最大です。`RUSAGE_CHILDREN` では、待たれた子とその子たちのもののうち最大です。
@@ -6332,7 +6333,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`WSTOPPED`）か `WCONTINUED` を付けた待ちにそれぞれ一度だけ報告し（`WNOWAIT` なら
   残します）、親が `SA_NOCLDSTOP` を付けていなければ `SIGCHLD` で知らせます。
   `SIGCHLD` の siginfo には、子の PID、`CLD_*` のコード（`CLD_EXITED`、`CLD_KILLED`、
-  `CLD_STOPPED`、`CLD_CONTINUED`）、状態、`si_utime` としての CPU 時間が入ります。
+  `CLD_STOPPED`、`CLD_CONTINUED`）、状態、`si_utime` と `si_stime` としての CPU 時間が入ります。
   `si_uid` と `waitid` の `si_uid` は子の実ユーザー ID で、`SIGCHLD` が保留中に届いた次の
   `SIGCHLD` は、Linux と同じく捨てます。
   `SIGCHLD` を無視するか `SA_NOCLDWAIT` を設定したプロセスの子は、終了シグナルが

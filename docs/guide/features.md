@@ -5001,9 +5001,8 @@ kernel.
   mask again at once, so after `sched_setaffinity` `stat` follows from the
   task's next system call), and the real-time priority and policy. A path under
   `task` gives the thread's own, its CPU time and faults too; the
-  process's CPU time and faults are all its threads', the rest its leader's. What
-  nothing measures is 0: the system time, as all the CPU time counts as
-  the user's.
+  process's CPU time and faults are all its threads', the rest its leader's.
+  `utime` and `stime` split the CPU time as `getrusage` does.
   A reader that may not see the task's memory, as Linux's
   `ptrace_may_access` decides with its filesystem IDs, gets 1 for
   `start_code` and `end_code` and 0 for the start of the stack, `wchan` and
@@ -5361,7 +5360,7 @@ kernel.
     clock ticks, the CPU time every thread has run, the reaped processes'
     included, so the counts only grow. A thread's time counts to the CPU it
     was on at its latest system call, or to the one another thread's
-    `sched_setaffinity` moved it to since. It is all user time, as
+    `sched_setaffinity` moved it to since. It is user and system time, as
     in `getrusage` and `times`, and the other times are 0, idle too, as
     `/proc/uptime` counts no idle time.
   - `intr 0`; `ctxt`, the times threads went to sleep; `btime`, the
@@ -5833,8 +5832,9 @@ kernel.
   JIT's that compiles in the background, is no guest thread's and is not
   counted. A child starts from zero, and its time joins its parent's children's when it
   is waited for. `getrusage`, `times` and the rusage of `wait4` and `waitid`
-  report it all as user time, as the emulator's work for system calls runs
-  in the host's user space. Their `ru_maxrss` is the peak resident size in
+  report as system time the time the thread's system calls took, and the
+  rest as user time; neither goes back (see limitations for how the split
+  is approximated). Their `ru_maxrss` is the peak resident size in
   KiB, the same peak `VmHWM` shows: for the process (`RUSAGE_SELF`, and
   `RUSAGE_THREAD` too), the largest of its address space's and of those it
   left by `execve` or exited in; for `RUSAGE_CHILDREN`, the largest of the
@@ -7452,7 +7452,7 @@ kernel.
   `WCONTINUED` (`WNOWAIT` leaves them), and `SIGCHLD` tells the parent unless
   it set `SA_NOCLDSTOP`. The siginfo of `SIGCHLD` carries the child's PID, its
   `CLD_*` code (`CLD_EXITED`, `CLD_KILLED`, `CLD_STOPPED`, `CLD_CONTINUED`), its
-  status and its CPU time as `si_utime`; `si_uid` and that of `waitid` are the
+  status and its CPU time as `si_utime` and `si_stime`; `si_uid` and that of `waitid` are the
   child's real user ID, and a `SIGCHLD` sent
   while one is pending is dropped, as Linux does. A child of a process that
   ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped as it exits, as Linux's

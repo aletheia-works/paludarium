@@ -195,6 +195,9 @@ pub struct ThreadGroup {
     /// The voluntary context switches of its reaped children and theirs
     /// (Linux's `signal->cnvcsw`).
     children_switches: AtomicU64,
+    /// The system time of its reaped children and theirs (Linux's
+    /// `signal->cstime`); the processes keep their CPU time.
+    children_system: AtomicU64,
     /// A SIGKILL was sent to the process, which Linux's `complete_signal`
     /// marks as the whole group's exit (SIGNAL_GROUP_EXIT) as it sends it.
     killed: std::sync::atomic::AtomicBool,
@@ -328,6 +331,7 @@ impl Default for ThreadGroup {
             children_faults: AtomicU64::new(0),
             children_major_faults: AtomicU64::new(0),
             children_switches: AtomicU64::new(0),
+            children_system: AtomicU64::new(0),
             killed: std::sync::atomic::AtomicBool::new(false),
             traced: AtomicU32::new(0),
             stop_signal: std::sync::atomic::AtomicI32::new(0),
@@ -767,6 +771,18 @@ impl ThreadGroup {
             used.sample();
         })
     }
+    /// The process's CPU time and system time now, as [`Self::process_cpu`].
+    pub(crate) fn process_times(&self) -> crate::CpuTime {
+        self.cpu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, used)| {
+                used.sample();
+                used.times()
+            })
+            .fold(crate::CpuTime::default(), crate::CpuTime::plus)
+    }
     /// The process's CPU time as of its threads' latest accounts, for what
     /// looks at it at every system call and checkpoint, as Linux's
     /// `fastpath_timer_check` looks at the `cputimer` its threads add to as
@@ -821,6 +837,12 @@ impl ThreadGroup {
         let used = self.last_thread_usage(tid)?;
         used.sample();
         Some(used.cpu_time())
+    }
+    /// [`Self::last_thread_cpu`] with the system time.
+    pub(crate) fn last_thread_times(&self, tid: u32) -> Option<crate::CpuTime> {
+        let used = self.last_thread_usage(tid)?;
+        used.sample();
+        Some(used.times())
     }
     /// The CPU time of live thread `tid` as of its latest account, as
     /// [`Self::accounted_cpu`].
@@ -968,8 +990,8 @@ impl ThreadGroup {
     /// The CPU-time interval timer `index` (0 for `ITIMER_VIRTUAL`, 1 for
     /// `ITIMER_PROF`) as its interval and the time left, replaced by `new`
     /// (a value and an interval) when there is one, as Linux's
-    /// `get_cpu_itimer` and `set_cpu_itimer`. Both count the process's CPU
-    /// time, which is all user time here. A new value is set one tick
+    /// `get_cpu_itimer` and `set_cpu_itimer`. Both count the process's
+    /// whole CPU time, its system time too. A new value is set one tick
     /// later, and an expiry that has come shows one tick left.
     pub(crate) fn swap_cpu_timer(&self, index: usize, new: Option<(u64, u64)>) -> (u64, u64) {
         let mut timers = self
@@ -2193,6 +2215,24 @@ impl ThreadGroup {
         self.children_switches
             .fetch_add(switches, Ordering::Relaxed);
     }
+    /// The CPU time of its reaped children and theirs, `cpu` in all, and
+    /// their system time (`RUSAGE_CHILDREN`).
+    pub(crate) fn children_times(&self, cpu: u64) -> crate::CpuTime {
+        crate::CpuTime {
+            total: cpu,
+            system: self.children_system.load(Ordering::Relaxed).min(cpu),
+        }
+    }
+    /// What a wait reports of its CPU time (`RUSAGE_BOTH`): its own and its
+    /// reaped children's, `children` in all.
+    pub(crate) fn waited_times(&self, children: u64) -> crate::CpuTime {
+        self.process_times().plus(self.children_times(children))
+    }
+    /// Takes a reaped child's system time, its own and its children's
+    /// (`wait_task_zombie`'s `cstime`).
+    pub(crate) fn reaped_system(&self, system: u64) {
+        self.children_system.fetch_add(system, Ordering::Relaxed);
+    }
     /// Takes a reaped child's peak, its own or its children's
     /// (`wait_task_zombie`'s `cmaxrss`).
     pub(crate) fn reaped_peak(&self, pages: u64) {
@@ -2998,7 +3038,7 @@ impl Kernel {
         let Some(identity) = self.processes.core_identity(
             pid,
             self.group.task_ids(pid, pid),
-            self.group.process_cpu(),
+            self.group.process_times(),
             self.group.start_stack(),
             self.group.auxv(),
         ) else {
@@ -3921,7 +3961,10 @@ mod fault_count_tests {
     #[test]
     fn a_rusage_gives_the_faults_as_ru_minflt_and_ru_majflt() {
         let bytes = crate::syscalls::rusage(crate::syscalls::ResourceUsage {
-            cpu: 0,
+            cpu: crate::CpuTime {
+                total: 3_500_000_000,
+                system: 1_250_000_000,
+            },
             peak: 0,
             faults: crate::Faults {
                 minor: 41,
@@ -3929,6 +3972,12 @@ mod fault_count_tests {
             },
             switches: 9,
         });
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        // ru_utime and ru_stime, in seconds and microseconds.
+        assert_eq!(
+            [word(0), word(8), word(16), word(24)],
+            [2, 250_000, 1, 250_000]
+        );
         assert_eq!(u64::from_le_bytes(bytes[64..72].try_into().unwrap()), 41);
         assert_eq!(u64::from_le_bytes(bytes[72..80].try_into().unwrap()), 3);
         // `ru_nvcsw`, and no involuntary switch (`ru_nivcsw`).

@@ -4248,13 +4248,15 @@ fn cpu_clocks_count_the_threads_time() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 8)).unwrap(), tick);
     assert_eq!(f.ret(229, &[3, 0]), 0);
     assert_eq!(f.ret(229, &[12, DATA]), errno(Errno::EINVAL));
-    // getrusage and times report the same time; no child has been waited for.
+    // getrusage and times report the same time, as user and system time;
+    // no child has been waited for.
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
     assert_eq!(f.ret(98, &[0, DATA]), 0);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 2);
+    assert!(word(&f, 0) + word(&f, 16) >= 2);
     assert_eq!(f.ret(98, &[u64::MAX, DATA]), 0);
-    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
+    assert_eq!((word(&f, 0), word(&f, 16)), (0, 0));
     assert!(f.ret(100, &[DATA]) as i64 >= 200);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 200);
+    assert!(word(&f, 0) + word(&f, 8) >= 200);
     assert_eq!(f.ret(100, &[0x10]), errno(Errno::EFAULT));
 }
 
@@ -16875,4 +16877,18 @@ fn readlink_of_a_generated_file_that_is_no_link_is_einval() {
             String::from_utf8_lossy(p)
         );
     }
+}
+
+/// A thread's first system call is timed: on a host that measures no CPU
+/// time, its sleep is system time.
+#[test]
+fn the_first_system_call_s_time_is_system_time() {
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(DATA + 0x100), 1).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x108), 0).unwrap();
+    assert_eq!(f.ret(nr::NANOSLEEP, &[DATA + 0x100, 0]), 0);
+    assert_eq!(f.ret(98, &[0, DATA]), 0);
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
+    assert!(word(&f, 16) >= 1, "{} {}", word(&f, 0), word(&f, 16));
+    assert_eq!(word(&f, 0), 0);
 }

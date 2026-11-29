@@ -2795,6 +2795,52 @@ static int case_side_band_exec(const char *self) {
     return 0;
 }
 
+/* perf-side-band-exec-unsafe: an exec that leaves the process other than
+   dumpable by its user, here as its real user ID is not its effective one,
+   is done with for the events that count it, as Linux's begin_new_exec
+   runs perf_event_exit_task once the credentials are in place: the event
+   enabled on exec takes the COMM of the new program and then the EXIT of
+   the task, none of its mappings, and is hung up; the task's end writes
+   no more. */
+static int case_side_band_exec_unsafe(const char *self) {
+    struct expected e;
+    memset(&e, 0, sizeof e);
+    char exe[PATH_MAX];
+    if (!realpath(self, exe)) snprintf(exe, sizeof exe, "%s", self);
+    const char *base = strrchr(self, '/');
+    e.self = base ? base + 1 : self;
+    e.path = exe;
+    int pipes[2];
+    pipe(pipes);
+    pid_t child = fork();
+    if (child == 0) {
+        char go;
+        close(pipes[1]);
+        read(pipes[0], &go, 1);
+        if (setresuid(65534, 0, 0)) _exit(126);
+        execl(self, self, "perf-spin", (char *)NULL);
+        _exit(127);
+    }
+    close(pipes[0]);
+    e.pid = e.tid = e.child = child;
+    e.parent = getpid();
+    void *page;
+    int fd = open_side_band(child, -1, ATTR_MMAP2 | ATTR_COMM | ATTR_TASK | ENABLE_ON_EXEC, &page);
+    say("open %d", fd >= 0);
+    if (fd < 0) return 1;
+    write(pipes[1], "g", 1);
+    close(pipes[1]);
+    int status;
+    waitpid(child, &status, 0);
+    say("child status %d", status);
+    uint64_t tail = 0;
+    each_record(page, &tail, say_record, &e);
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int ready = poll(&p, 1, 0);
+    say("poll %d revents %#x", ready, p.revents);
+    return 0;
+}
+
 /* The samples of a clock, and those whose instruction and registers are
    the last one's. */
 struct clock_samples {
@@ -2874,6 +2920,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "perf-side-band-namespaces")) return case_side_band_namespaces();
     if (!strcmp(mode, "perf-side-band-switch")) return case_side_band_switch();
     if (!strcmp(mode, "perf-side-band-exec")) return case_side_band_exec(argc > 2 ? argv[2] : argv[0]);
+    if (!strcmp(mode, "perf-side-band-exec-unsafe"))
+        return case_side_band_exec_unsafe(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(mode, "perf-exec")) return case_exec(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(mode, "perf-spin")) {
         spin();

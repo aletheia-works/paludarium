@@ -656,6 +656,9 @@ mod linux {
         perf_side_band_cpu => ("perf-side-band-cpu", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_side_band_exec => ("perf-side-band-exec", "perf", root),
+        // Its events of the kernel and of CPUs need CAP_PERFMON, and it
+        // changes its real user ID.
+        perf_side_band_exec_unsafe => ("perf-side-band-exec-unsafe", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_side_band_namespaces => ("perf-side-band-namespaces", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

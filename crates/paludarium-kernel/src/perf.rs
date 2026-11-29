@@ -1561,13 +1561,19 @@ fn inherit(
 /// the exec ends, opened have no owner any more (`perf_event_exit_task`).
 /// Then the events that count the thread take the side-band records of the
 /// new program (`PERF_RECORD_COMM` of its `name` and its mappings) from
-/// `image`, as `begin_new_exec` and the loader write them.
+/// `image`, as `begin_new_exec` and the loader write them. With `exit`, the
+/// process's parent, the new program leaves the process other than
+/// dumpable by its user (`SUID_DUMP_USER`): between the two, once its
+/// credentials are in place, the thread is done with as at its end
+/// ([`exit_thread`]), as `begin_new_exec` runs `perf_event_exit_task`, so
+/// that only the machine's events of a CPU see its mappings.
 pub(crate) fn exec(
     events: &Events,
     group: &ThreadGroup,
     tid: u32,
     new_tid: u32,
     image: Option<(&Space<'_>, &[u8])>,
+    exit: Option<u32>,
 ) {
     let who = image.map_or(
         Who {
@@ -1579,7 +1585,13 @@ pub(crate) fn exec(
     );
     exec_events(events, group, tid, &who);
     if let Some((space, name)) = image {
-        side_band::exec(events, space, tid, name);
+        side_band::exec_comm(events, space, tid, name);
+    }
+    if let Some(ppid) = exit {
+        exit_thread(events, group, &who, ppid);
+    }
+    if let Some((space, _)) = image {
+        side_band::exec_maps(events, space, tid);
     }
 }
 

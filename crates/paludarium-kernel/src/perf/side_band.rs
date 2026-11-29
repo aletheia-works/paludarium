@@ -632,14 +632,9 @@ pub(crate) fn reprotected(
     space.write(&receivers, changed, None);
 }
 
-/// What an `execve` writes once it has loaded the program: `COMM` of the
-/// program's name, and then the new address space's mappings. First come
-/// the stack's two of `setup_arg_pages`: its `mprotect_fixup` of the
-/// temporary stack, at the top of user space and holding the arguments,
-/// before the stack has a name (`//anon`), and its growth to where it is
-/// (`[stack]`). The loader's mappings follow in the order of their
-/// addresses.
-pub(super) fn exec(events: &Events, space: &Space<'_>, counted: u32, name: &[u8]) {
+/// What an `execve` writes as it begins the new program: `COMM` of the
+/// program's name (`begin_new_exec`'s `__set_task_comm`).
+pub(super) fn exec_comm(events: &Events, space: &Space<'_>, counted: u32, name: &[u8]) {
     let who = space.who;
     comm_from(
         events,
@@ -650,6 +645,16 @@ pub(super) fn exec(events: &Events, space: &Space<'_>, counted: u32, name: &[u8]
         name,
         true,
     );
+}
+
+/// What an `execve` writes once it has loaded the program: the new address
+/// space's mappings. First come the stack's two of `setup_arg_pages`: its
+/// `mprotect_fixup` of the temporary stack, at the top of user space and
+/// holding the arguments, before the stack has a name (`//anon`), and its
+/// growth to where it is (`[stack]`). The loader's mappings follow in the
+/// order of their addresses.
+pub(super) fn exec_maps(events: &Events, space: &Space<'_>, counted: u32) {
+    let who = space.who;
     if !maps(events) {
         return;
     }

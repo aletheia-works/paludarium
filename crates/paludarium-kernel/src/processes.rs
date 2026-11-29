@@ -3060,7 +3060,15 @@ impl Kernel {
                             }
                         });
                         let image = space.as_ref().map(|space| (space, &thread.state.name[..]));
-                        crate::perf::exec(events, &self.group, tid, thread.tid, image);
+                        // Not left dumpable by its user, the process is no
+                        // longer counted by what counted it (`begin_new_exec`'s
+                        // `perf_event_exit_task`).
+                        let exit = self
+                            .processes
+                            .view(self.process.pid)
+                            .filter(|view| !view.dumpable.user())
+                            .map(|view| view.parent);
+                        crate::perf::exec(events, &self.group, tid, thread.tid, image, exit);
                         // The new program cannot start: past the point of
                         // no return, `bprm_execve` forces SIGSEGV, before
                         // any exec stop of a tracer.

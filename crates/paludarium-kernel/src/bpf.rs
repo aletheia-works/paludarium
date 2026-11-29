@@ -2382,6 +2382,9 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         info[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
     }
     info[24..40].copy_from_slice(&map.name);
+    // `btf_vmlinux_value_type_id` is written whatever the map is: 0, as no
+    // map here is a struct_ops one.
+    info[44..48].fill(0);
     info[80..88].copy_from_slice(&map.extra.to_le_bytes());
     // A map's SHA-256 (`map_get_hash`) is not made here.
     if hash != 0 || hash_size != 0 {

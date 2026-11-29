@@ -5406,7 +5406,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `out_batch` を `count` の前に、配列は後に書きます。`BPF_OBJ_GET_INFO_BY_FD` は
   マップの `struct bpf_map_info` を求められた長さまで返します（ディスクリプタがなければ
   `EBADFD`、マップでなければ `EINVAL`）。そのとき呼び出し側の構造体をその長さまで先に読み込むので、
-  マップが何も持たないフィールド（BTF、オフロード先のデバイス）は呼び出し側のバイトのままで、
+  マップが何も持たないフィールド（マップの BTF、オフロード先のデバイス）は呼び出し側のバイトのままで
+  （`btf_vmlinux_value_type_id` は別で、0 になります）、
   マップされていないページにかかる構造体は何も書かずに `EFAULT` になります。`LOOKUP_ELEM` や
   `LOOKUP_AND_DELETE_ELEM` の値、`GET_NEXT_KEY` のキーがマップされていないページにかかるときも、
   そのページの前までを書いて `EFAULT` になります。`LOOKUP_AND_DELETE_ELEM` はそのとき要素を

@@ -15943,7 +15943,9 @@ fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
     assert_eq!(info(&mut f, 88, whole), 0);
     let text = read(&f, whole, 88);
     assert_eq!(text[0..4], 1u32.to_le_bytes());
-    assert_eq!(text[40..80], [0x5a; 40]);
+    assert_eq!(text[40..44], [0x5a; 4]);
+    assert_eq!(text[44..48], [0; 4]);
+    assert_eq!(text[48..80], [0x5a; 32]);
     assert_eq!(text[80..88], [0; 8]);
     f.mem.write(GuestAddr(end - 12), &[0xee; 12]).unwrap();
     assert_eq!(info(&mut f, 40, end - 12), errno(Errno::EFAULT));

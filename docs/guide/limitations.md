@@ -1309,10 +1309,13 @@ verified.
   it by the connection's own random hash and takes another as a segment
   sent again draws a new one (`ip6_ecmp_set_mp_hash`,
   `sk_rethink_txhash`), but here a connection's path is settled as it
-  opens, so a hop whose answers do not come back fails it. An ICMPv6 error
-  takes the hop of its own flow, where Linux's takes that of the packet
-  it tells of (`icmp6_send`). A connection with no port of its own yet
-  hashes a random source port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
+  opens, so a hop whose answers do not come back fails it. A socket sets
+  no flow label of its own (`IPV6_FLOWINFO_SEND` and
+  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`), nor whether it takes the auto
+  one (`IPV6_AUTOFLOWLABEL`), so at `net.ipv6.auto_flowlabels` 2 none
+  does; a TCP segment but a SYN, as a filter sees it, carries the auto
+  one whatever the sender's namespace has. A connection with no port of
+  its own yet hashes a random source port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
   in each of its lookups, where Linux's IPv4 one draws a new one at each
   (`ip_route_connect`, `ip_route_newports`); IPv6's looks its route up
   once (`tcp_v6_connect`). A UDP
@@ -1409,15 +1412,16 @@ verified.
   takes `accept_local`, `send_redirects`, `shared_media` and
   `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
-  `fib_multipath_hash_fields`, `fib_multipath_use_neigh` and the
-  `forwarding`, `rp_filter`,
+  `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
+  `auto_flowlabels` and the `forwarding`, `rp_filter`,
   `accept_dad` and `disable_ipv6` of `all`, `default`,
   `lo` and the veth ends, where Linux has many more; their first namespace's values are as
   Linux is built, not a host's, so a new namespace starts from those.
   A write of `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
-  `fib_multipath_hash_fields` or `fib_multipath_use_neigh` is taken whole and leaves the file where it
-  was, as Linux 7.0 to 7.2 do; master takes what it reads and
-  moves the file on (`proc_vec`).
+  `fib_multipath_hash_fields`, `fib_multipath_use_neigh` or
+  `auto_flowlabels` is taken whole and leaves the file where it was, as
+  Linux 7.0 to 7.2 do; master takes what it reads and moves the file on
+  (`proc_vec`).
   A netconf notification gives
   the settings that have no file (proxy ARP and NDP, multicast and
   broadcast forwarding, ignoring routes with their link down) as 0, as

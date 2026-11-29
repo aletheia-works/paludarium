@@ -61,9 +61,8 @@ const OUTER: u32 = 0x3f;
 /// IPv6 its flow label; and whether they come in a packet (an `skb`), as
 /// `inet_rtm_getroute` builds one for IPv4 and an ICMP error's lookup takes
 /// the one it tells of (`icmp_route_lookup`, `icmp6_send`), rather than a
-/// flow alone,
-/// with the flow hash that packet carries, 0 for none: its sender's
-/// (`skb_set_hash_from_sk` of `sk_txhash`).
+/// flow alone, with the flow hash that packet carries, 0 for none: its
+/// sender's (`skb_set_hash_from_sk` of `sk_txhash`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Flow {
     pub proto: u8,
@@ -240,20 +239,24 @@ impl Seed {
             return flow.socket_hash >> 1;
         }
         let (sport, dport) = flow.ports();
+        // A packet's flow label as its header has it, but under policy 3,
+        // whose dissector turns it to the machine's order
+        // (`skb_flow_dissect_flow_keys`).
+        let custom = policy.policy == 3 && flow.packet;
         let keys = Keys {
             proto: flow.proto,
-            label: flow.label,
+            label: if custom {
+                flow.label.swap_bytes()
+            } else {
+                flow.label
+            },
             sport,
             dport,
             src: src.octets(),
             dst: dst.octets(),
         };
         let hash = self.of(hashed(policy, true), keys, |a, b| a < b);
-        if policy.policy == 3 && flow.packet {
-            mix(hash, 0) >> 1
-        } else {
-            hash >> 1
-        }
+        if custom { mix(hash, 0) >> 1 } else { hash >> 1 }
     }
 }
 
@@ -451,6 +454,52 @@ mod tests {
                 seed.hash4(policy(other), a, b, packet)
             );
         }
+    }
+
+    #[test]
+    fn a_packets_flow_label_is_hashed_as_its_policy_reads_it() {
+        let seed = Seed {
+            machine: 5,
+            user: 0,
+        };
+        let (a, b) = (
+            "2001:db8:5::1".parse::<Ipv6Addr>().unwrap(),
+            "2001:db8:2::1".parse::<Ipv6Addr>().unwrap(),
+        );
+        let label = |label, packet| Flow {
+            label,
+            packet,
+            ..Flow::socket(17, 7100, 9)
+        };
+        let zero = Policy::default();
+        // Policy 0 takes a packet's label as its header has it, as a flow's.
+        assert_eq!(
+            seed.hash6(zero, a, b, label(0x1_2345, true)),
+            seed.hash6(zero, a, b, label(0x1_2345, false))
+        );
+        assert_ne!(
+            seed.hash6(zero, a, b, label(0x1_2345, true)),
+            seed.hash6(zero, a, b, label(0, true))
+        );
+        // Policy 3 a flow's so, and a packet's in the machine's order, mixed
+        // with no inner hash.
+        let custom = Policy {
+            policy: 3,
+            fields: FLOWLABEL,
+        };
+        let keys = |label: u32| Keys {
+            label,
+            ..Keys::<[u8; 16]>::default()
+        };
+        let lower = |x: &[u8; 16], y: &[u8; 16]| x < y;
+        assert_eq!(
+            seed.hash6(custom, a, b, label(0x1_2345, false)),
+            seed.of(FLOWLABEL, keys(0x1_2345), lower) >> 1
+        );
+        assert_eq!(
+            seed.hash6(custom, a, b, label(0x1_2345, true)),
+            mix(seed.of(FLOWLABEL, keys(0x4523_0100), lower), 0) >> 1
+        );
     }
 
     #[test]

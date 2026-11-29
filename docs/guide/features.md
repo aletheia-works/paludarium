@@ -3589,11 +3589,14 @@ kernel.
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
     is: under policy 1 by the flow hash of a connected socket, and under
-    policy 3 mixed with no inner hash. An answer goes back by a lookup of its own,
-    through whichever end that takes: the one its listener is bound to, or
-    to a link-local address the one the packet came in on
-    (`inet6_csk_route_req`, `icmp6_send`). Turning `disable_ipv6` on for an end
-    takes its IPv6 routes and addresses as going down does; off again,
+    policy 3 mixed with no inner hash. Its flow label is the datagram's,
+    the auto one where `net.ipv6.auto_flowlabels` gives one (1 or 3), else
+    none, as its header has it, but under policy 3 in the machine's order
+    (`ip6_multipath_l3_keys`, `skb_flow_dissect_flow_keys`). An answer goes
+    back by a lookup of its own, through whichever end that takes: the one
+    its listener is bound to, or to a link-local address the one the packet
+    came in on (`inet6_csk_route_req`, `icmp6_send`). Turning
+    `disable_ipv6` on for an end takes its IPv6 routes and addresses as going down does; off again,
     while it is up, makes them as coming up does (`dev_disable_change`).
     Going down, it loses its IPv6 routes, told of in the order of a dump,
     but a multipath route's hop, which turns `RTNH_F_DEAD` and
@@ -5179,9 +5182,9 @@ kernel.
   `all`, `default` and each device (`lo` and the veth ends): `ipv4/ip_forward`,
   `ipv4/conf/<device>/forwarding` and `rp_filter`, and
   `ipv6/conf/<device>/accept_dad`, `disable_ipv6` and `forwarding`,
-  `ipv4/fib_multipath_hash_seed`, `ipv4/fib_multipath_use_neigh`, and
+  `ipv4/fib_multipath_hash_seed`, `ipv4/fib_multipath_use_neigh`,
   `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of `ipv4`
-  and of `ipv6`. They and their
+  and of `ipv6`, and `ipv6/auto_flowlabels`. They and their
   directories belong to the root of the user namespace that owns the
   network namespace; the files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
@@ -5225,7 +5228,11 @@ kernel.
     `EINVAL` past them; a new namespace has policy 0 and fields 7 (the
     source, the destination and the protocol), each family its own.
     `fib_multipath_use_neigh` takes 0 or 1 so (`proc_dou8vec_minmax`), 0
-    in a new namespace.
+    in a new namespace, and `auto_flowlabels` 0 to 3, 1 in a new namespace
+    (`IP6_DEFAULT_AUTO_FLOW_LABELS`): an IPv6 UDP datagram and a SYN carry
+    the auto flow label of their hash at 1 and 3, as a socket that has not
+    set `IPV6_AUTOFLOWLABEL` takes it (`ip6_make_flowlabel`), and none at 0
+    and 2.
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 
@@ -6713,8 +6720,8 @@ kernel.
   - The IPv4 header has `IP_TOS`, `DF`, a TTL of 64 and a connected
     socket's IDs from the random one `connect` gives (else a random one);
     the IPv6 header a hop limit of 64 and the auto flow label of the
-    datagram's hash. The UDP checksum is the pseudo-header's, as the device
-    takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
+    datagram's hash, where `net.ipv6.auto_flowlabels` gives one. The UDP
+    checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
     that goes in fragments.
   - The context's `len` is the UDP header's and the payload's; `protocol`
     is `ETH_P_IP` or `ETH_P_IPV6`; `pkt_type` `PACKET_HOST`,

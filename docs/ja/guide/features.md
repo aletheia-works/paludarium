@@ -3075,7 +3075,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     そうして選んだホップのものです（`ip6_dst_lookup_tail`）。ICMPv6 の port unreachable
     は、それが知らせるデータグラムで経路を引き当て（`icmp6_send`）、IPv4 のものと同じく
     ハッシュします。ポリシー 1 では connect されたソケットのフローのハッシュで、ポリシー 3
-    では内側のハッシュなしで混ぜます。答えは自分の引き当てで選ばれる端を通って返ります。
+    では内側のハッシュなしで混ぜます。そのフローラベルはデータグラムのもので、
+    `net.ipv6.auto_flowlabels` が自動のものを付けるとき（1 か 3）はそれ、ほかはなしです。
+    ヘッダのとおりに取りますが、ポリシー 3 ではマシンのバイト順です
+    （`ip6_multipath_l3_keys`、`skb_flow_dissect_flow_keys`）。答えは自分の引き当てで選ばれる
+    端を通って返ります。
     リスナーがバインドされている端があればそこを、リンクローカルのアドレスへはパケットが
     入った端を通ります（`inet6_csk_route_req`、`icmp6_send`）。
     端の `disable_ipv6` を 1 にすると、落ちるときと同じく IPv6 の経路とアドレスを失い、
@@ -4419,7 +4423,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   設定があります。`ipv4/ip_forward`、`ipv4/conf/<デバイス>/forwarding` と `rp_filter`、
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
-  `fib_multipath_hash_policy` と `fib_multipath_hash_fields` です。ファイルとディレクトリは、
+  `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv6/auto_flowlabels` です。
+  ファイルとディレクトリは、
   ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
   書き込みで開けるのは、root と、その名前空間への `CAP_NET_ADMIN` を持つものです
   （`net_ctl_permissions`。開けなければ `EACCES`、書き込みのときに書けなければ
@@ -4456,7 +4461,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `fib_multipath_hash_fields` は 1 から 0xfff（`proc_douintvec_minmax`）を同じように取り、
     その外は `EINVAL` です。新しい名前空間では、ファミリーごとにポリシー 0、フィールド 7
     （送り元、宛先、プロトコル）です。`fib_multipath_use_neigh` は同じように 0 か 1 を取り
-    （`proc_dou8vec_minmax`）、新しい名前空間では 0 です。
+    （`proc_dou8vec_minmax`）、新しい名前空間では 0 です。`auto_flowlabels` は 0 から 3 を取り、
+    新しい名前空間では 1 です（`IP6_DEFAULT_AUTO_FLOW_LABELS`）。1 と 3 では、
+    `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じく、IPv6 の UDP のデータグラムと SYN が
+    ハッシュから作る自動のフローラベルを持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 
@@ -5706,7 +5714,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     終わりまでです。
   - IPv4 のヘッダには `IP_TOS`、`DF`、64 の TTL と、接続したソケットなら `connect` が
     決める乱数から続く ID（ほかは乱数）が入ります。IPv6 のヘッダには 64 のホップ限度と、
-    データグラムのハッシュから作る自動のフローラベルが入ります。UDP のチェックサムは、
+    `net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
+    フローラベルが入ります。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。
   - コンテキストの `len` は UDP ヘッダとペイロードの長さ、`protocol` は `ETH_P_IP` か

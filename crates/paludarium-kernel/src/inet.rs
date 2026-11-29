@@ -782,6 +782,7 @@ impl Network {
             port: None,
             packet: error,
             socket_hash: if error { flow.socket_hash } else { 0 },
+            label: 0,
         };
         let back = self.back4(&there, from, to, &answer, now);
         Self::answered(there, flow, answer.oif, back)
@@ -1114,6 +1115,7 @@ impl Network {
             crate::multipath::Flow {
                 packet: true,
                 socket_hash: flow.socket_hash,
+                label: flow.label,
                 ..crate::multipath::Flow::socket(FLOW_UDP, flow.own_port, flow.dport)
             }
         } else {
@@ -1351,15 +1353,15 @@ impl Network {
     /// The flow of a packet from `from` (the address a socket is bound
     /// to, none for an unbound one) of the protocol and ports `keys`, which
     /// chooses among an IPv6 multipath route's hops (`rt6_multipath_hash`):
-    /// its IPv6 source, or `::`, and no flow label; whether they come in a
-    /// packet, and its hash.
+    /// its IPv6 source, or `::`; whether they come in a packet, with its
+    /// flow label and hash.
     fn flow6(from: Option<IpAddr>, keys: crate::multipath::Flow) -> Flow6 {
         Flow6 {
             src: match from.map(plain) {
                 Some(IpAddr::V6(ip)) => Some(ip),
                 _ => None,
             },
-            label: 0,
+            label: keys.label,
             proto: keys.proto,
             sport: keys.sport,
             dport: keys.dport,
@@ -1470,8 +1472,9 @@ impl Network {
     /// A solicitation for `to` goes out through the veth end `index` at
     /// `now` from `asker`, if it has one (none goes without): to `to`'s
     /// solicited-node group, whose neighbour it takes, as any multicast
-    /// packet does ([`Self::noarp`]). Like ARP's request, it is counted
-    /// only if the end has its carrier ([`Self::send_out`]).
+    /// packet does ([`Self::noarp`]). Like ARP's request, it is counted as
+    /// sent if the end has its carrier, else as `tx_dropped`
+    /// ([`Self::send_out`]).
     fn solicit(&self, index: i32, asker: Option<Ipv6Addr>, to: Ipv6Addr, now: u64) {
         if asker.is_none() {
             return;
@@ -1513,6 +1516,7 @@ impl Network {
             port: None,
             packet: keys.packet,
             socket_hash: keys.socket_hash,
+            label: keys.label,
         };
         let _ = self.reach(answer.index, to, from, &flow, now);
     }
@@ -1643,6 +1647,12 @@ impl Network {
         self.addresses
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Whether a socket's IPv6 packets carry an auto flow label: where
+    /// `auto_flowlabels` is 1 or 3, as a socket that has not set
+    /// `IPV6_AUTOFLOWLABEL` takes it (`ip6_default_np_autolabel`).
+    fn auto_labels(&self) -> bool {
+        matches!(self.addresses().auto_flowlabels6, 1 | 3)
     }
     /// The loopback's addresses at the host's monotonic `now`, which a
     /// socket uses: what has run out by then goes first, as Linux's work
@@ -2289,13 +2299,20 @@ struct Flow {
     /// carry: the socket's (`sk_txhash`), 0 for none.
     packet: bool,
     socket_hash: u32,
+    /// The IPv6 flow label of the packet: of an ICMPv6 error's, the
+    /// packet it tells of (`ip6_multipath_l3_keys`), as the datagram it
+    /// sends goes ([`arrival::Sent::label`]); a lookup of a flow alone takes
+    /// none, as no socket here sets one (`flowi6_get_flowlabel`).
+    label: u32,
 }
 impl Flow {
-    /// The keys of its hash besides its addresses.
+    /// The keys of its hash besides its addresses: a packet's with its flow
+    /// label.
     fn keys(&self) -> crate::multipath::Flow {
         crate::multipath::Flow {
             packet: self.packet,
             socket_hash: self.socket_hash,
+            label: if self.packet { self.label } else { 0 },
             ..crate::multipath::Flow::socket(self.proto, self.sport, self.dport)
         }
     }
@@ -3633,6 +3650,7 @@ impl InetSocket {
             port: None,
             packet: false,
             socket_hash: s.txhash,
+            label: 0,
         };
         // A connected socket's send takes the route it keeps, if that holds,
         // or keeps the one it looks up (`ip6_sk_dst_lookup_flow`): but one to
@@ -3688,6 +3706,9 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let mut sent = self.sent(&mut s, from, plain_to, &options, ids);
+            if v6 {
+                flow.label = sent.label();
+            }
             let (own_mac, mtu) = self.network.veth_link(index);
             // A broadcast one, or one to a group, reaches each socket that
             // takes it, here and across the pair, before `sendto` returns,
@@ -3819,6 +3840,7 @@ impl InetSocket {
                 let keys = crate::multipath::Flow {
                     packet: true,
                     socket_hash: flow.socket_hash,
+                    label: flow.label,
                     ..crate::multipath::Flow::socket(FLOW_UDP, from.port(), to.port())
                 };
                 there.reply(answer, from.ip(), to.ip(), keys, self.now());
@@ -4017,7 +4039,7 @@ impl InetSocket {
             0 if to.is_ipv6() => arrival::flow_hash(from, to, &self.host),
             hash => hash,
         };
-        arrival::Sent::new(
+        let mut sent = arrival::Sent::new(
             from,
             to,
             options.type_of_service as u8,
@@ -4025,7 +4047,9 @@ impl InetSocket {
             hash,
             options.priority as u32,
             ids,
-        )
+        );
+        sent.labelled = self.network.auto_labels();
+        sent
     }
     /// The first datagram that has come, a guest socket's or the stub's
     /// ready answer, in the order they came: its sender and bytes, whether
@@ -4832,7 +4856,7 @@ impl InetSocket {
             self.uid.load(Ordering::SeqCst),
             self.gid.load(Ordering::SeqCst),
         );
-        let sent = arrival::Sent::new(
+        let mut sent = arrival::Sent::new(
             from,
             to,
             options.type_of_service as u8,
@@ -4841,6 +4865,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
+        sent.labelled = self.network.auto_labels();
         let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
@@ -4947,6 +4972,7 @@ impl InetSocket {
             port: Some(to.port()),
             packet: false,
             socket_hash: 0,
+            label: 0,
         };
         let failing = match self
             .network

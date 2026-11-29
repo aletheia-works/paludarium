@@ -17,8 +17,13 @@
    So that nothing else comes in, no address is checked for duplicates, no
    router is solicited, each neighbour is permanent and, a while after the
    links come up, their group reports are done. No flow label is made up
-   (auto_flowlabels 0), and no error is rate limited (icmp's ratemask);
-   Linux alone has these and router_solicitations. */
+   (auto_flowlabels 0) but in the last rounds, and no error is rate
+   limited (icmp's ratemask); Linux alone has that and
+   router_solicitations. In the last rounds each datagram carries the
+   auto flow label of its flow's random hash (auto_flowlabels 1, as a
+   namespace starts), which policy 0 hashes, and policy 3 with the field:
+   so the ports' errors take both hops, as a port's take one each time.
+   Which hops is not printed, as the labels are random. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -423,7 +428,25 @@ static void policy(int ns, int home, const char *policy, const char *fields) {
 static void quiet(void) {
     sysctl("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
     file("/proc/sys/net/ipv6/conf/default/router_solicitations", "0");
-    file("/proc/sys/net/ipv6/auto_flowlabels", "0");
+    sysctl("/proc/sys/net/ipv6/auto_flowlabels", "0");
+}
+/* Whether the errors of datagrams from ports 7100 on, each port's sent
+   twice, take both hops, and each port's the same one twice. */
+static void labelled(const char *label) {
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8:2::1", &to.sin6_addr);
+    int a = 0, c = 0, other = 0, same = 0;
+    for (int i = 0; i < PORTS; i++) {
+        int s = from_port(7100 + i);
+        char first = hop(s, &to), second = hop(s, &to);
+        a += first == 'a';
+        c += first == 'c';
+        other += first != 'a' && first != 'c';
+        same += first == second;
+        close(s);
+    }
+    printf("%s: %s, %d of %d none of them, %d of %d the same twice\n", label,
+           a && c ? "both hops" : "one hop", other, PORTS, same, PORTS);
 }
 
 int main(int argc, char **argv) {
@@ -489,5 +512,15 @@ int main(int argc, char **argv) {
         snprintf(label, sizeof label, "policy 3 fields %s connected", fields[i]);
         connected(label);
     }
+
+    sysctl("/proc/sys/net/ipv6/auto_flowlabels", "1");
+    policy(ns, home, "0", NULL);
+    labelled("policy 0 auto labels");
+    policy(ns, home, "3", "15");
+    labelled("policy 3 fields 15 auto labels");
+    policy(ns, home, "3", "8");
+    labelled("policy 3 fields 8 auto labels");
+    policy(ns, home, "3", "7");
+    labelled("policy 3 fields 7 auto labels");
     return 0;
 }

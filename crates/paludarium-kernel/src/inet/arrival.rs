@@ -57,6 +57,9 @@ pub(super) struct Sent {
     /// (`skb_set_owner_w`), else for IPv6 the flow's hash, which the auto
     /// flow label takes (`ip6_make_flowlabel`), else 0.
     pub(super) hash: u32,
+    /// Whether it carries the auto flow label of its hash (IPv6's
+    /// `auto_flowlabels` of 1 or 3, `ip6_make_flowlabel`), else none.
+    pub(super) labelled: bool,
     /// `sk_priority`.
     pub(super) priority: u32,
     /// The sending task's real user and group IDs: the receive runs in
@@ -122,6 +125,16 @@ impl Way {
 }
 
 impl Sent {
+    /// Its flow label: where it is [`Self::labelled`], the auto one of its
+    /// hash, the low 20 bits of the hash turned left by 16
+    /// (`ip6_make_flowlabel`); else 0.
+    pub(super) fn label(&self) -> u32 {
+        if self.labelled {
+            self.hash.rotate_left(16) & 0xf_ffff
+        } else {
+            0
+        }
+    }
     pub(super) fn new(
         from: SocketAddr,
         to: SocketAddr,
@@ -138,6 +151,7 @@ impl Sent {
             id,
             drawn: OnceLock::new(),
             hash,
+            labelled: true,
             priority,
             ids,
             ttl: HOPS,
@@ -360,11 +374,9 @@ impl Sent {
     }
 
     /// The IPv6 header of a packet of protocol `proto` and `len` bytes from
-    /// its transport header on: no traffic class, and the auto flow label of
-    /// its hash.
+    /// its transport header on: no traffic class, and its flow label.
     fn ipv6(&self, proto: u8, len: usize) -> Vec<u8> {
-        let label = self.hash.rotate_left(16) & 0xf_ffff;
-        let mut h = label.to_be_bytes().to_vec();
+        let mut h = self.label().to_be_bytes().to_vec();
         h[0] = 0x60;
         h.extend((len as u16).to_be_bytes());
         h.extend([proto, self.ttl]);

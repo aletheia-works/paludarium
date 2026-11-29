@@ -1090,8 +1090,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   取ります。Linux 7.2 からは接続ごとの乱数のハッシュで取り、セグメントの再送がハッシュを
   引き直すとほかのホップに移ります（`ip6_ecmp_set_mp_hash`、`sk_rethink_txhash`）。
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
-  ICMPv6 のエラーは自分のフローのホップを取りますが、Linux のものは知らせるパケットの
-  ホップを取ります（`icmp6_send`）。まだ自分のポートのない接続は、Linux と同じく乱数の
+  ソケットは自分のフローラベルを設定できず（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
+  `ENOPROTOOPT`）、自動のものを付けるかも選べない（`IPV6_AUTOFLOWLABEL`）ので、
+  `net.ipv6.auto_flowlabels` が 2 のときはどれも付けません。SYN でない TCP の
+  セグメントは、フィルターが見るものでは、送り手の名前空間の設定によらず自動のものを持ちます。まだ自分のポートのない接続は、Linux と同じく乱数の
   送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ
   ものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
   `ip_route_newports`）。IPv6 は経路を一度だけ引きます（`tcp_v6_connect`）。
@@ -1168,11 +1170,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
-  `fib_multipath_use_neigh` と、`all`、`default`、`lo`、veth の端の
+  `fib_multipath_use_neigh`、`auto_flowlabels` と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6` だけで、Linux にはもっとたくさんあります。
   最初の名前空間の値はホストのものではなく Linux の組み込みの値なので、新しい名前空間も
   そこから始まります。`fib_multipath_hash_seed`、`fib_multipath_hash_policy`、
-  `fib_multipath_hash_fields`、`fib_multipath_use_neigh` への書き込みは、Linux 7.0 から 7.2 と同じく
+  `fib_multipath_hash_fields`、`fib_multipath_use_neigh`、`auto_flowlabels` への書き込みは、Linux 7.0 から 7.2 と同じく
   全部を取り、ファイルの位置を動かしません。master は読んだ分だけを取り、位置を進めます
   （`proc_vec`）。netconf の通知は、ファイルのない
   設定（プロキシ ARP と NDP、マルチキャストとブロードキャストの転送、リンクの落ちた

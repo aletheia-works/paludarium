@@ -191,6 +191,7 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
+/// `ipv6/auto_flowlabels`,
 /// `ipv4/conf/<device>/forwarding` and `rp_filter`, and
 /// `ipv6/conf/<device>/accept_dad`, `disable_ipv6` and `forwarding`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +205,8 @@ pub(crate) enum Net {
     HashFields(bool),
     /// `fib_multipath_use_neigh`.
     UseNeigh,
+    /// IPv6's `auto_flowlabels`.
+    AutoFlowlabels,
     Forwarding(Target),
     RpFilter(Target),
     DisableIpv6(Target),
@@ -984,6 +987,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv4/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(false))),
         b"/ipv4/fib_multipath_hash_seed" => return Some(Entry::Net(Net::HashSeed)),
         b"/ipv4/fib_multipath_use_neigh" => return Some(Entry::Net(Net::UseNeigh)),
+        b"/ipv6/auto_flowlabels" => return Some(Entry::Net(Net::AutoFlowlabels)),
         b"/ipv6/fib_multipath_hash_fields" => return Some(Entry::Net(Net::HashFields(true))),
         b"/ipv6/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(true))),
         b"/ipv4/ip_forward" => return Some(Entry::Net(Net::IpForward)),
@@ -1134,6 +1138,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"ip_forward", DT_REG),
         ],
         Directory::Ipv6 => vec![
+            (b"auto_flowlabels", DT_REG),
             (b"conf", DT_DIR),
             (b"fib_multipath_hash_fields", DT_REG),
             (b"fib_multipath_hash_policy", DT_REG),
@@ -1258,6 +1263,7 @@ fn child(
             _ => None,
         },
         Directory::Ipv6 => match name {
+            b"auto_flowlabels" => Some(Entry::Net(Net::AutoFlowlabels)),
             b"conf" => dir(Directory::Conf6),
             b"fib_multipath_hash_fields" => Some(Entry::Net(Net::HashFields(true))),
             b"fib_multipath_hash_policy" => Some(Entry::Net(Net::HashPolicy(true))),
@@ -1653,6 +1659,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::HashPolicy(v6) => u32::from(policy(v6).policy),
         Net::HashFields(v6) => policy(v6).fields,
         Net::UseNeigh => u32::from(addresses.use_neigh4),
+        Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
         _ => {
             drop(addresses);
             return line(net_value(network, file));
@@ -1669,7 +1676,8 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashSeed
         | Net::HashPolicy(_)
         | Net::HashFields(_)
-        | Net::UseNeigh => Target::All,
+        | Net::UseNeigh
+        | Net::AutoFlowlabels => Target::All,
         Net::Forwarding(target)
         | Net::RpFilter(target)
         | Net::DisableIpv6(target)
@@ -1680,7 +1688,11 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         return 0;
     };
     match file {
-        Net::HashSeed | Net::HashPolicy(_) | Net::HashFields(_) | Net::UseNeigh => 0,
+        Net::HashSeed
+        | Net::HashPolicy(_)
+        | Net::HashFields(_)
+        | Net::UseNeigh
+        | Net::AutoFlowlabels => 0,
         Net::IpForward | Net::Forwarding(_) => conf4.forwarding,
         Net::RpFilter(_) => conf4.rp_filter,
         Net::DisableIpv6(_) => conf6.disable_ipv6,
@@ -1911,8 +1923,9 @@ impl NetFile {
     ///   `proc_douintvec_minmax` does ([`parse_uint`]); so do
     ///   `fib_multipath_hash_policy` (0 to 3, `proc_dou8vec_minmax`) and
     ///   `fib_multipath_hash_fields` (1 to 0xfff), and
-    ///   `fib_multipath_use_neigh` (0 or 1, `proc_dou8vec_minmax`),
-    ///   `EINVAL` out of range.
+    ///   `fib_multipath_use_neigh` (0 or 1, `proc_dou8vec_minmax`), and
+    ///   IPv6's `auto_flowlabels` (0 to 3, `proc_dou8vec_minmax`), `EINVAL`
+    ///   out of range.
     /// - `rp_filter` (`devinet_conf_proc`) takes one so, and marks the
     ///   device as set whatever comes of it.
     /// - IPv6's (`addrconf_sysctl_disable`, `addrconf_sysctl_forward`) take
@@ -1976,6 +1989,17 @@ impl NetFile {
                     return Err(Errno::EINVAL);
                 }
                 self.network.addresses().use_neigh4 = value == 1;
+                Ok(buf.len())
+            }
+            Net::AutoFlowlabels => {
+                if *position != 0 {
+                    return advance(position, buf.len());
+                }
+                let value = u8::try_from(parse_uint(buf)?)
+                    .ok()
+                    .filter(|value| *value <= 3)
+                    .ok_or(Errno::EINVAL)?;
+                self.network.addresses().auto_flowlabels6 = value;
                 Ok(buf.len())
             }
             Net::IpForward | Net::Forwarding(_) => {

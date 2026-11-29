@@ -73,33 +73,6 @@ static int case_readlink(void) {
     return 0;
 }
 
-/* The entries of a directory of three names, so that each entry of either
- * kind takes 24 bytes: ".", "..", "abc", "abd", "abe". Names are shown
- * sorted, as the order is the file system's. */
-static void names(const char *p, long n, int old, char *out) {
-    char found[8][8];
-    int count = 0;
-    for (long at = 0; at < n && count < 8;) {
-        unsigned short reclen;
-        memcpy(&reclen, p + at + 16, 2);
-        snprintf(found[count++], sizeof found[0], "%s", p + at + (old ? 18 : 19));
-        at += reclen;
-    }
-    for (int i = 0; i < count; i++)
-        for (int j = i + 1; j < count; j++)
-            if (strcmp(found[j], found[i]) < 0) {
-                char swap[8];
-                memcpy(swap, found[i], 8);
-                memcpy(found[i], found[j], 8);
-                memcpy(found[j], swap, 8);
-            }
-    out[0] = 0;
-    for (int i = 0; i < count; i++) {
-        strcat(out, i ? "," : "");
-        strcat(out, found[i]);
-    }
-}
-
 /* How many entries are left to read from fd. */
 static int left(int fd, long nr, int old) {
     char buf[4096];
@@ -115,6 +88,9 @@ static int left(int fd, long nr, int old) {
     return count;
 }
 
+/* A directory of three names, so that each entry of either kind takes 24
+ * bytes: ".", "..", "abc", "abd", "abe". Which come first is the file
+ * system's order, so only how many come is shown. */
 static int case_getdents(void) {
     char dir[] = "/tmp/copy-out-XXXXXX", path[64];
     if (!mkdtemp(dir)) return 84;
@@ -128,15 +104,14 @@ static int case_getdents(void) {
     for (int old = 0; old < 2; old++) {
         long nr = old ? SYS_getdents : SYS_getdents64;
         const char *call = old ? "getdents" : "getdents64";
-        char *end = edge(), shown[64];
+        char *end = edge();
         /* Room for two entries: they come, and the third stays. */
         int fd = open(dir, O_RDONLY | O_DIRECTORY);
         if (fd < 0) return 86;
         long two = result(syscall(nr, fd, end - 48, 4096L));
-        names(end - 48, two > 0 ? two : 0, old, shown);
         /* An entry's padding is left as it was. */
         int padding = two > 0 && untouched(end - 48 + (old ? 22 : 23), 1);
-        printf("%s two=%ld names=%s padding=%d left=%d\n", call, two, shown, padding,
+        printf("%s two=%ld padding=%d left=%d\n", call, two, padding,
                left(fd, nr, old));
         close(fd);
         /* The first faults at its d_off, before its d_ino. */

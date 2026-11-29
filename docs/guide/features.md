@@ -4962,8 +4962,8 @@ kernel.
   (`prepare_binprm`), an ELF program's headers and its interpreter's name,
   and the interpreter's ELF header and program headers, whether the exec
   then fails or not, and the first program's too. A read at a position
-  past `i64::MAX` is refused before it, so not counted. `read_bytes`, `write_bytes` and
-  `cancelled_write_bytes` are 0, as on a Linux whose files are all in
+  past `i64::MAX` is refused before it, so not counted. `read_bytes`,
+  `write_bytes` and `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
   process's adds those of its threads, of its threads that have ended, and
   of the children it reaped with `wait` (with theirs), as Linux's

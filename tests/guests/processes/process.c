@@ -32978,8 +32978,9 @@ static int low_segment_case(void) {
    /proc/<pid>/io, as Linux's kernel_read counts each in rchar and syscr:
    the first 256 bytes of each (prepare_binprm), an ELF program's headers
    and its interpreter's name, the interpreter's ELF header and its program
-   headers. Each exec runs in a child, whose counts its zombie shows. The
-   files are made here, so their sizes are the same everywhere. */
+   headers. Each exec runs in a child, whose counts its parent takes as it
+   reaps it. The files are made here, so their sizes are the same
+   everywhere. */
 /* A position-independent ELF program of one segment that exits with 42,
    with a PT_INTERP naming `interp` before it when that is not NULL: its
    size, or -1. */
@@ -33025,9 +33026,15 @@ static int ei_file(const char *path, const void *bytes, size_t size) {
     return r;
 }
 /* Runs `path` (or the descriptor `fd` with AT_EMPTY_PATH) in a child and
-   prints its exit and the counts of its zombie. */
+   prints its exit and its counts, which this process takes as it reaps it
+   (less this process's own read of its counts before). */
 static void ei_run(const char *label, const char *path, int fd) {
     fflush(stdout);
+    struct pio a, b;
+    if (pio_read("/proc/self/io", &a)) {
+        printf("%s: io unread\n", label);
+        return;
+    }
     pid_t child = fork();
     if (child == 0) {
         char *argv[] = {"ei", NULL}, *envp[] = {NULL};
@@ -33035,18 +33042,15 @@ static void ei_run(const char *label, const char *path, int fd) {
         else execve(path, argv, envp);
         _exit(100 + errno);
     }
-    siginfo_t info;
-    memset(&info, 0, sizeof info);
-    waitid(P_PID, child, &info, WEXITED | WNOWAIT);
-    char proc[64];
-    snprintf(proc, sizeof proc, "/proc/%d/io", (int)child);
-    struct pio io;
-    int r = pio_read(proc, &io);
-    printf("%s: code=%d", label, info.si_status);
-    if (r) printf(" io=%d\n", r);
-    else
-        printf(" rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", io.v[0], io.v[1], io.v[2], io.v[3]);
-    waitpid(child, NULL, 0);
+    int status = 0;
+    waitpid(child, &status, 0);
+    if (pio_read("/proc/self/io", &b)) {
+        printf("%s: io unread\n", label);
+        return;
+    }
+    printf("%s: code=%d rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", label,
+           WIFEXITED(status) ? WEXITSTATUS(status) : -1, b.v[0] - a.v[0] - a.bytes, b.v[1] - a.v[1],
+           b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
 }
 static int exec_io_case(void) {
     char dir[] = "/tmp/exec-io-XXXXXX";

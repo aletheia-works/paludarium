@@ -398,6 +398,8 @@ mod linux {
         bpf_bloom => ("bpf-bloom", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_calls => ("bpf-calls", "bpf", root),
+        // Its maps and loads need CAP_BPF.
+        bpf_copy_out => ("bpf-copy-out", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_elements => ("bpf-elements", "bpf", root),
         // Its maps need CAP_BPF.
@@ -463,7 +465,12 @@ mod linux {
         command_status => ("status", "command"),
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
+        copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
+        copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
+        copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
+        // Its AF_INET rows take a network namespace of their own.
+        copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.
@@ -1057,6 +1064,7 @@ mod linux {
         processes_script_exec => ("script-exec", "process", root),
         processes_seccomp => ("seccomp", "process"),
         processes_seccomp_notify => ("seccomp-notify", "process"),
+        processes_segment_pages => ("segment-pages", "process"),
         processes_segment_registers => ("segment-registers", "process"),
         processes_select => ("select", "process"),
         processes_sem => ("sem", "process"),
@@ -1259,6 +1267,8 @@ mod linux {
         userfaultfd_poison => ("userfaultfd-poison", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_scan => ("userfaultfd-scan", "userfaultfd", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_scan_written => ("userfaultfd-scan-written", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_shared => ("userfaultfd-shared", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

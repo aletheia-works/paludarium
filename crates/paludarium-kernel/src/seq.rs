@@ -233,6 +233,21 @@ impl SeqFile {
 pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
 }
+/// Keeps the last `n` bytes a read of `file` took for the next read, as
+/// `seq_read_iter` keeps what it could not copy in its buffer; false when
+/// `file` is not one of these or the bytes are no longer held.
+pub(crate) fn give_back(file: &dyn std::any::Any, n: usize) -> bool {
+    let Some(file) = file.downcast_ref::<SeqFile>() else {
+        return false;
+    };
+    let mut state = file.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if n > state.from || state.position < n as u64 {
+        return false;
+    }
+    state.from -= n;
+    state.position -= n as u64;
+    true
+}
 impl FileHandle for SeqFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

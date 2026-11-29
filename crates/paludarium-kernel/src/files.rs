@@ -865,38 +865,6 @@ impl Files {
             .remove(&fd);
         drop(closed);
     }
-    /// Installs a pair, as socketpair does: both descriptors or, with
-    /// fewer than two free below `limit`, neither (EMFILE). One lock covers
-    /// both, so no other thread sees only the first.
-    pub(crate) fn install_pair(
-        &mut self,
-        files: [Arc<dyn FileHandle>; 2],
-        cloexec: bool,
-        limit: u64,
-    ) -> Result<[u32; 2], Errno> {
-        let mut fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
-        let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let one = lowest_free(&fds, &reserved, 0, limit)?;
-        self.make_room(one)?;
-        let two = lowest_free(&fds, &reserved, one + 1, limit)?;
-        self.make_room(two)?;
-        for (n, file) in [one, two].into_iter().zip(files) {
-            let path = Vec::new();
-            fds.insert(
-                n,
-                Descriptor {
-                    shown: None,
-                    file,
-                    path,
-                    cloexec,
-                    opened: false,
-                    listed: Arc::default(),
-                    landlock: crate::landlock::FS,
-                },
-            );
-        }
-        Ok([one, two])
-    }
     /// Takes the lowest free number below `limit` (EMFILE otherwise) before
     /// a call such as open has any effect, as Linux's get_unused_fd_flags;
     /// [`Self::fill`] or [`Self::unreserve`] ends the reservation.
@@ -4123,6 +4091,103 @@ pub(crate) fn scatter(
     }
     Ok(())
 }
+/// Whether a read of `file`, of `stat`, copies out up to the page that
+/// faults, as `filemap_read` and `seq_read_iter` do for a regular file and
+/// most of `/proc`'s, `cmdline` too: not `/proc`'s `mem`, `pagemap` and
+/// `/proc/sys` files, which are copied out whole or not at all.
+fn copies_in_part(file: &Arc<dyn FileHandle>, stat: &FileStat) -> bool {
+    stat.mode & S_IFMT == S_IFREG
+        && !file.as_any().is_some_and(|file| {
+            file.is::<crate::proc::PagemapFile>()
+                || file.is::<crate::proc::MemFile>()
+                || crate::sysctl::is_file(file)
+        })
+}
+/// Whether every byte of `segments` can be written, as [`iovecs`] checks.
+fn writable(c: &Context<'_>, segments: &[(u64, usize)]) -> bool {
+    segments
+        .iter()
+        .all(|&(base, length)| c.mem.check_write(GuestAddr(base), length).is_ok())
+}
+/// How many bytes of `segments`, in order, can be written before the first
+/// page that cannot, as far as `copy_to_user` gets.
+fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
+    const PAGE: u64 = 4096;
+    let mut total = 0;
+    for &(base, length) in segments {
+        let mut done = 0;
+        while done < length {
+            let Some(here) = base.checked_add(done as u64) else {
+                return total + done;
+            };
+            let step = ((PAGE - here % PAGE) as usize).min(length - done);
+            if c.mem.check_write(GuestAddr(here), step).is_err() {
+                return total + done;
+            }
+            done += step;
+        }
+        total += length;
+    }
+    total
+}
+/// The bytes for a read of `file` into `segments` that copies out in part
+/// ([`copies_in_part`]), at most `len`: as many as can be written. When
+/// none can, a file whose size bounds `len` has some left (`EFAULT`, with
+/// nothing read); one of size 0 in `/proc` reads one, to learn whether it
+/// has any left, as a read at its end is 0, not `EFAULT`.
+fn partial_read_len(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    len: usize,
+) -> Result<usize, Errno> {
+    match writable_part(c, segments).min(len) {
+        0 if len == 0 => Ok(0),
+        0 if !file.as_any().is_some_and(|file| {
+            crate::seq::is_file(file) || file.is::<crate::proc::GeneratedFile>()
+        }) =>
+        {
+            Err(Errno::EFAULT)
+        }
+        0 => Ok(1),
+        room => Ok(room),
+    }
+}
+/// Copies `bytes`, which a read of `file` took, into `segments` up to the
+/// page that faults, as `copy_to_user` does. What is not copied goes back
+/// to the file, with `rewind`, for the next read: a seq file keeps it, and
+/// any other file's position moves back by it. `EFAULT` when nothing was
+/// copied of something read.
+fn copy_out_read(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    bytes: &[u8],
+    rewind: bool,
+) -> Result<u64, Errno> {
+    let mut copied = 0;
+    for &(base, length) in segments {
+        let head = &bytes[copied..bytes.len().min(copied + length)];
+        let done = c.copy_out(base, head);
+        copied += done;
+        if done < head.len() || copied == bytes.len() {
+            break;
+        }
+    }
+    let left = bytes.len() - copied;
+    if rewind
+        && left > 0
+        && !file
+            .as_any()
+            .is_some_and(|any| crate::seq::give_back(any, left))
+    {
+        let _ = file.seek(-(left as i64), 1);
+    }
+    if copied == 0 && !bytes.is_empty() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(copied as u64)
+}
 /// `preadv2`'s and `pwritev2`'s flags (`RWF_*`). `RWF_HIPRI` (0x1), which
 /// polls for a direct transfer, changes nothing for these buffered ones.
 const RWF_HIPRI: u32 = 0x1;
@@ -4549,16 +4614,22 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         );
     }
     let pipe = crate::sockets::pipe(&file).is_some();
-    let segments = if pipe {
-        iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?
-    } else {
-        iovecs(c, a[1], a[2], true)?
-    };
+    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+    // A regular file's read copies out up to the page that faults.
+    let partial = !pipe && !writable(c, &segments);
+    if partial && !copies_in_part(&file, &file.stat()?) {
+        return Err(Errno::EFAULT);
+    }
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let position = file.seek(0, 1).ok();
     let len = match position {
         Some(position) => request(&file, total as u64, position, true)?,
         None => total,
+    };
+    let len = if partial {
+        partial_read_len(c, &file, &segments, len)?
+    } else {
+        len
     };
     if total == 0 && flags != 0 {
         return Ok(0);
@@ -4573,6 +4644,9 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let mut b = buffer(len)?;
     let count = read_waiting(c, &file, &mut b, flags & RWF_NOWAIT != 0)?;
+    if partial {
+        return copy_out_read(c, &file, &segments, &b[..count], true);
+    }
     scatter(c, &segments, &b[..count])?;
     Ok(count as u64)
 }
@@ -4711,7 +4785,16 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
-    let segments = iovecs(c, a[1], a[2], !write)?;
+    let segments = if write {
+        iovecs(c, a[1], a[2], false)?
+    } else {
+        iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?
+    };
+    // A regular file's read copies out up to the page that faults.
+    let partial = !write && !writable(c, &segments);
+    if partial && !copies_in_part(&file, &file.stat()?) {
+        return Err(Errno::EFAULT);
+    }
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let len = request(&file, total as u64, a[3], !write)?;
     if total == 0 && flags != 0 {
@@ -4722,8 +4805,16 @@ fn positioned_vector(
         if total > 0 {
             access_permission(c, &file)?;
         }
+        let len = if partial {
+            partial_read_len(c, &file, &segments, len)?
+        } else {
+            len
+        };
         let mut b = buffer(len)?;
         let count = read_at(&file, a[3], &mut b)?;
+        if partial {
+            return copy_out_read(c, &file, &segments, &b[..count], false);
+        }
         scatter(c, &segments, &b[..count])?;
         return Ok(count as u64);
     }
@@ -5973,12 +6064,22 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
             let len = request(&file, a[2], a[3], true)?;
-            c.mem
-                .check_write(GuestAddr(a[1]), len)
-                .map_err(|_| Errno::EFAULT)?;
+            // A regular file's read copies out up to the page that faults.
+            let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
+            let len = if !partial {
+                len
+            } else if copies_in_part(&file, &file.stat()?) {
+                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
+                partial_read_len(c, &file, &[(a[1], len)], len)?
+            } else {
+                return Err(Errno::EFAULT);
+            };
             access_permission(c, &file)?;
             let mut b = buffer(len)?;
             let count = read_at(&file, a[3], &mut b)?;
+            if partial {
+                return copy_out_read(c, &file, &[(a[1], len)], &b[..count], false);
+            }
             output(c, a[1], &b[..count])?;
             Ok(count as u64)
         }
@@ -6065,9 +6166,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 return Err(Errno::EINVAL);
             }
+            // A regular file's read copies out up to the page that faults.
+            let mut partial = false;
             let len = if n == 0 {
                 if let Some(d) = &d {
                     let metadata = d.file.stat()?;
+                    partial = copies_in_part(&d.file, &metadata);
                     // A namespace file is regular but has no position.
                     if metadata.mode & 0o170000 != 0o100000 || is_namespace(d) {
                         requested
@@ -6134,15 +6238,21 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 };
                 return done.unwrap_or(Err(Errno::EBADF));
             }
-            if n == 1 {
+            let len = if n == 1 {
                 c.mem
                     .check_read(GuestAddr(a[1]), len)
                     .map_err(|_| Errno::EFAULT)?;
+                len
+            } else if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
+                partial = false;
+                len
+            } else if partial {
+                crate::sockets::access_ok_u64(a[1], requested as u64)?;
+                let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
+                partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
-                c.mem
-                    .check_write(GuestAddr(a[1]), len)
-                    .map_err(|_| Errno::EFAULT)?;
-            }
+                return Err(Errno::EFAULT);
+            };
             let mut b = Vec::new();
             b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
             b.resize(len, 0);
@@ -6159,7 +6269,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     return Err(Errno::EBADF);
                 }
                 access_permission(c, &d.file)?;
-                read_blocking(c, &d.file, &mut b)?
+                let count = read_blocking(c, &d.file, &mut b)?;
+                if partial {
+                    return copy_out_read(c, &d.file, &[(a[1], requested)], &b[..count], true);
+                }
+                count
             } else if a[0] == 0 {
                 c.host.read_stdin(&mut b)?
             } else {
@@ -7850,16 +7964,12 @@ mod files_tests {
         assert_eq!(f.allocate(d(&fs, b"/b"), 3, 5), Ok(4));
         assert_eq!(f.allocate(d(&fs, b"/c"), 3, 5), Err(Errno::EMFILE));
         assert_eq!(f.reserve(0), Err(Errno::EMFILE));
-        // A pair needs two free descriptors; with one (0), neither is taken.
-        let [x, y] = crate::sockets::PipeEnd::pair(0, Arc::clone(&f.readiness))
-            .unwrap()
-            .map(|end| end as Arc<dyn FileHandle>);
-        assert_eq!(
-            f.install_pair([x.clone(), y.clone()], false, 1),
-            Err(Errno::EMFILE)
-        );
-        assert!(f.descriptor(0).is_err());
-        assert_eq!(f.install_pair([x, y], false, 2), Ok([0, 1]));
+        // A reserved number is not free again until it is unreserved.
+        assert_eq!(f.reserve(2), Ok(0));
+        assert_eq!(f.reserve(1), Err(Errno::EMFILE));
+        assert_eq!(f.reserve(2), Ok(1));
+        f.unreserve(0);
+        assert_eq!(f.reserve(1), Ok(0));
     }
     #[test]
     fn a_table_grows_as_far_as_nr_open_lets_it() {

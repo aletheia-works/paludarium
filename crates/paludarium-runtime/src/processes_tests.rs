@@ -219,10 +219,17 @@ fn run_with_memory(code: &[u8], memory: Option<u64>) -> Result<ExitStatus, Error
         .with_budget(100)
         .run()
 }
-/// The pages loading `/p` takes: below them the program does not start.
+/// The pages `/p` running `code` takes when it writes nothing: its program's
+/// pages count as they are touched, so with fewer it is killed or does not
+/// start.
 fn loaded_pages(code: &[u8]) -> u64 {
     (0..64)
-        .find(|&pages| run_with_memory(code, Some(pages * 4096)).is_ok())
+        .find(|&pages| {
+            matches!(
+                run_with_memory(code, Some(pages * 4096)),
+                Ok(ExitStatus::Exited(_))
+            )
+        })
         .unwrap()
 }
 #[test]
@@ -233,8 +240,13 @@ fn a_program_that_does_not_fit_the_memory_limit_does_not_start() {
 #[test]
 fn writes_beyond_the_memory_limit_end_the_process_with_sigkill() {
     let exit = [0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05];
+    let loaded = loaded_pages(&touching(0, &exit));
+    // One page fewer and it starts, but touching its code ends it.
+    assert_eq!(
+        run_with_memory(&touching(0, &exit), Some((loaded - 1) * 4096)).unwrap(),
+        ExitStatus::Signaled(signal::SIGKILL)
+    );
     let code = touching(64, &exit);
-    let loaded = loaded_pages(&code);
     // Exactly the pages it writes fit; one fewer does not.
     assert_eq!(
         run_with_memory(&code, Some((loaded + 64) * 4096)).unwrap(),
@@ -252,27 +264,31 @@ fn writes_beyond_the_memory_limit_end_the_process_with_sigkill() {
     ];
     getrandom.extend_from_slice(EXIT_NEGATED);
     let code = touching(0, &getrandom);
-    let loaded = loaded_pages(&code);
     assert_eq!(
         run_with_memory(&code, Some(loaded * 4096)).unwrap(),
         ExitStatus::Signaled(signal::SIGKILL)
+    );
+    assert_eq!(
+        run_with_memory(&code, Some((loaded + 1) * 4096)).unwrap(),
+        ExitStatus::Exited(0)
     );
     assert_eq!(run_with_memory(&code, None).unwrap(), ExitStatus::Exited(0));
 }
 #[test]
 fn a_fork_shares_its_pages_and_an_execve_that_does_not_fit_fails_with_enomem() {
+    let exit = [0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05];
+    let loaded = loaded_pages(&touching(0, &exit));
     // fork shares the 16 written pages and the loaded ones, so it succeeds
     // although copies would not fit in the 8 pages left, as on Linux: the
     // parent exits with its child's PID (2) negated.
     let mut fork = vec![0xb8, 57, 0, 0, 0, 0x0f, 0x05];
     fork.extend_from_slice(EXIT_NEGATED);
     let code = touching(16, &fork);
-    let loaded = loaded_pages(&code);
     assert_eq!(
         run_with_memory(&code, Some((loaded + 24) * 4096)).unwrap(),
         ExitStatus::Exited(254)
     );
-    // With the limit full, execve has no room for the new image.
+    // With the limit full, execve has no room for the new image's stack.
     let mut exec = vec![
         0x48, 0x8d, 0x3d, 0x16, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x31, 0xd2, 0xb8, 0x3b, 0x00, 0x00,
         0x00, 0x0f, 0x05,
@@ -280,7 +296,6 @@ fn a_fork_shares_its_pages_and_an_execve_that_does_not_fit_fails_with_enomem() {
     exec.extend_from_slice(EXIT_NEGATED);
     exec.extend_from_slice(b"/child\0");
     let code = touching(16, &exec);
-    let loaded = loaded_pages(&code);
     assert_eq!(
         run_with_memory(&code, Some((loaded + 16) * 4096)).unwrap(),
         ExitStatus::Exited(12)

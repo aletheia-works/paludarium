@@ -1003,8 +1003,9 @@ pub mod scan {
     /// `UFFDIO_REGISTER_MODE_WP` with `UFFD_FEATURE_WP_ASYNC`, and either
     /// not anonymous or with `UFFD_FEATURE_WP_UNPOPULATED`.
     pub const WPALLOWED: u64 = 1 << 0;
-    /// In a VMA registered for write protection, the page is not
-    /// write-protected.
+    /// The page is not write-protected: an empty entry, or a present page
+    /// or marker without uffd-wp; where there is no page table, only in a
+    /// VMA registered for write protection.
     pub const WRITTEN: u64 = 1 << 1;
     /// A file's page or shared memory's.
     pub const FILE: u64 = 1 << 2;
@@ -1020,12 +1021,9 @@ pub mod scan {
     pub const SOFT_DIRTY: u64 = 1 << 7;
     /// A guard region's page.
     pub const GUARD: u64 = 1 << 8;
-    /// Linux master's: the page was not read-protected by a `userfaultfd`
-    /// registered for read-write protection, which there is none of.
-    pub const ACCESSED: u64 = 1 << 9;
-    /// Every category a request may name (Linux master's
+    /// Every category a request may name (Linux 7.0's
     /// `PM_SCAN_CATEGORIES`).
-    pub const ALL: u64 = (1 << 10) - 1;
+    pub const ALL: u64 = (1 << 9) - 1;
 }
 
 /// A `PAGEMAP_SCAN` request as Linux's `do_pagemap_scan` keeps it through
@@ -1816,6 +1814,12 @@ struct Page {
     cow: bool,
     /// The frame is the file's page-cache page.
     cache: bool,
+    /// The frame holds what was read from the file of a loaded program's
+    /// segment, which has no page cache here, and no write changed it since:
+    /// Linux's entry still maps the page-cache page, so the page is the
+    /// file's, not anonymous, until the first write copies it. Such an entry
+    /// is [`Self::cow`] too, so that write comes to the fault path.
+    pristine: bool,
     /// How many times the file had shrunk ([`PageSource::shrinks`]) when
     /// a private mapping copied the page.
     shrinks: u64,
@@ -1861,6 +1865,7 @@ impl Page {
             file: self.file,
             cow: self.cow,
             cache: self.cache,
+            pristine: self.pristine,
             shrinks: self.shrinks,
             uffd_wp: self.uffd_wp,
             uffd_wp_writable: self.uffd_wp_writable,
@@ -3911,14 +3916,17 @@ impl AddressSpaceData {
                 .or_default()
                 .clone()
         });
+        // A segment's page is read from its file as it is touched.
+        let pristine = shared.is_none() && cache().is_none() && self.segment_with_file(page);
         Page {
             prot,
             frame: Mapped::new(frame.unwrap_or_default()),
             file: self
                 .mapping_at(page)
                 .is_some_and(|m| m.kind == MappingKind::File),
-            cow: shared.is_none() && cache().is_some(),
+            cow: shared.is_none() && cache().is_some() || pristine,
             cache: shared.is_none() && cache().is_some(),
+            pristine,
             // Made now, so no shrink so far can leave it past the end.
             shrinks: self.file_at(page).map_or(0, |(source, _)| source.shrinks()),
             uffd_wp: false,
@@ -4017,6 +4025,7 @@ impl AddressSpaceData {
         }
         if write && p.cow {
             p.cow = false;
+            p.pristine = false;
             if p.cache {
                 p.cache = false;
                 p.shrinks = shrinks.unwrap_or_default();
@@ -4058,9 +4067,8 @@ impl AddressSpaceData {
     /// What the pages of `[start, end)` hold ([`Usage`]), as Linux's
     /// `smaps_pte_entry` finds them. A page of private memory that has a
     /// frame of its own is anonymous, and dirty, as Linux's is once written;
-    /// a loaded program's segment, whose frames hold what was read from its
-    /// file, counts its pages so once the segment was written
-    /// ([`Mapping::anon_vma`]). The page cache's pages are dirty when a store
+    /// a page of a loaded program's segment is its file's until it is
+    /// written ([`Page::pristine`]). The page cache's pages are dirty when a store
     /// changed them since they were written back. A page that more than one
     /// entry maps ([`FrameCell::maps`]) is shared, and counts in `pss` for
     /// its share, as `smaps_account` takes the precise map count.
@@ -4087,7 +4095,8 @@ impl AddressSpaceData {
                     continue;
                 }
                 let written = self.mapping_at(page).is_some_and(|m| m.anon_vma.is_some());
-                let anonymous = !shared && !entry.cache && (!entry.file || written);
+                let anonymous =
+                    !shared && !entry.cache && !entry.pristine && (!entry.file || written);
                 let dirty =
                     anonymous || (shared && bytes.is_some_and(|b| b.dirty.load(Ordering::Acquire)));
                 usage.resident += 1;
@@ -4194,7 +4203,7 @@ impl AddressSpaceData {
         if pte.frame.get().is_none() && !pte.file && !shared {
             return (entry, true);
         }
-        if shared || pte.cache || (pte.file && mapping.anon_vma.is_none()) {
+        if shared || pte.cache || pte.pristine || (pte.file && mapping.anon_vma.is_none()) {
             entry |= pagemap::FILE;
         }
         if pte.frame.maps() == 1 {
@@ -4202,19 +4211,19 @@ impl AddressSpaceData {
         }
         (entry, false)
     }
-    /// The categories of the page at `page` in a VMA registered for write
-    /// protection or not (`wp`), as Linux master's `pagemap_page_category`
-    /// gives them, its VMA's aside: an empty entry is only written in such
-    /// a VMA; a present page and a marker are written there unless
-    /// write-protected, a present page is a file's as [`Self::pagemap`]
-    /// says, and a guard marker is a guard's.
-    fn scan_category(&self, directory: &Directory, page: u64, wp: bool) -> u64 {
+    /// The categories of the page at `page`, as the CI runners' Linux 7.0
+    /// `pagemap_page_category` gives them (with the stable fix 07b4377bdbe7),
+    /// its VMA's aside: an empty entry is written, in any VMA; a present
+    /// page and a marker are written unless write-protected, a present page
+    /// is a file's as [`Self::pagemap`] says, and a guard marker is a
+    /// guard's.
+    fn scan_category(&self, directory: &Directory, page: u64) -> u64 {
         let (entry, zero) = self.pagemap_entry(directory, page);
         let mut categories = 0;
         if entry & (pagemap::PRESENT | pagemap::SWAP) == 0 {
-            return if wp { scan::WRITTEN } else { 0 };
+            return scan::WRITTEN;
         }
-        if wp && entry & pagemap::UFFD_WP == 0 {
+        if entry & pagemap::UFFD_WP == 0 {
             categories |= scan::WRITTEN;
         }
         if entry & pagemap::SOFT_DIRTY != 0 {
@@ -4335,7 +4344,7 @@ impl AddressSpaceData {
                         page = next_page;
                         continue;
                     }
-                    let categories = vma | self.scan_category(&directory, page, wp);
+                    let categories = vma | self.scan_category(&directory, page);
                     if scan.matches(categories) {
                         let mut next = next_page;
                         let result = output.output(scan, categories, page, &mut next);
@@ -4418,8 +4427,7 @@ impl AddressSpaceData {
     /// `map_pages`: anonymous private memory, System V shared memory
     /// ([`PageSource::merges`], as `shm_vm_ops` has neither `map_pages` nor
     /// merging) and secret memory. A loaded program's segment is mapped
-    /// around as a file's private mapping is, which only matters once
-    /// `MADV_DONTNEED` dropped its pages. Like `mincore` here, every page of
+    /// around as a file's private mapping is. Like `mincore` here, every page of
     /// a file within its size is taken to be in the page cache.
     fn fault_around(&self, directory: &mut Directory, page: u64) {
         let watched = Userfault::WP | Userfault::MINOR;
@@ -4464,9 +4472,8 @@ impl AddressSpaceData {
         }
     }
     /// Whether `page` lies in a loaded program's segment that keeps its file
-    /// to read again ([`Self::back_with_file`]). Its pages are made at load,
-    /// before the file is recorded, so only a page `MADV_DONTNEED` dropped
-    /// is read from it.
+    /// to read its pages from ([`Self::back_with_file`]), as they are first
+    /// touched or once `MADV_DONTNEED` dropped them.
     fn segment_with_file(&self, page: u64) -> bool {
         self.mapping_at(page)
             .is_some_and(|m| m.kind == MappingKind::ElfSegment)
@@ -4606,6 +4613,7 @@ impl AddressSpaceData {
                         };
                         child.frame = Mapped::new(frame);
                         child.cow = false;
+                        child.pristine = false;
                         // A new entry (`copy_present_page`).
                         child.touch();
                     } else if !is_shared && !page.cache {
@@ -5726,11 +5734,10 @@ impl AddressSpaceData {
         Ok(0)
     }
 
-    /// Writes ignoring page protection (pages must be mapped). Used by the
-    /// loader to fill the program's segments. Each page it gives a frame
-    /// counts a fault through `get_user_pages` ([`faults::take_forced`]):
-    /// Linux maps the file and faults its pages in as the program first
-    /// touches them, which the pages filled here no longer do.
+    /// Writes ignoring page protection (pages must be mapped), as tests and
+    /// benchmarks set memory up; the loader leaves a program's pages to
+    /// come in from its file as they are touched. Each page it gives a frame
+    /// counts a fault through `get_user_pages` ([`faults::take_forced`]).
     pub fn write_initial(&self, addr: GuestAddr, buf: &[u8]) -> Result<(), Fault> {
         let fresh = {
             let directory = self.read_directory();
@@ -7662,6 +7669,7 @@ impl AddressSpaceData {
                 frame: Mapped::new(Frame::default()),
                 cow: false,
                 cache: false,
+                pristine: false,
                 ..entry
             };
         }
@@ -8572,7 +8580,7 @@ impl AddressSpaceData {
         if pte.frame.get().is_none() && !pte.file && !shared {
             return Err(EBUSY);
         }
-        if shared || pte.cache || (pte.file && mapping.anon_vma.is_none()) {
+        if shared || pte.cache || pte.pristine || (pte.file && mapping.anon_vma.is_none()) {
             return Err(Errno::EIO);
         }
         drop(directory);
@@ -12669,6 +12677,60 @@ mod tests {
             }
             Ok(n)
         }
+    }
+
+    #[test]
+    fn a_segments_pages_are_its_files_until_each_is_written() {
+        let source: Arc<dyn PageSource> = Arc::new(Pattern(4 * PAGE_SIZE));
+        let mut space = AddressSpace::new();
+        let base = GuestAddr(0x4000_0000);
+        space
+            .map(
+                Some(base),
+                4 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                MappingKind::ElfSegment,
+            )
+            .unwrap();
+        space
+            .back_with_file(base, 4 * PAGE_SIZE, source, 0)
+            .unwrap();
+        let mut byte = [0u8; 1];
+        space
+            .read(GuestAddr(base.0 + PAGE_SIZE + 7), &mut byte)
+            .unwrap();
+        assert_eq!(byte[0], ((PAGE_SIZE + 7) % 251) as u8);
+        let state = |space: &AddressSpace| {
+            let view = space.view();
+            let usage = view.usage(base.0, base.0 + 4 * PAGE_SIZE).unwrap();
+            let files: Vec<bool> = view
+                .pagemap(base.0, 4)
+                .unwrap()
+                .iter()
+                .map(|&entry| entry & pagemap::FILE != 0)
+                .collect();
+            (usage.resident, usage.anonymous, files)
+        };
+        // Read from the file as it is touched, with the pages around it:
+        // all the file's, none anonymous.
+        assert_eq!(state(&space), (4, 0, vec![true; 4]));
+        // A write makes that page alone anonymous, with what it held.
+        space
+            .write(GuestAddr(base.0 + 2 * PAGE_SIZE), b"x")
+            .unwrap();
+        assert_eq!(state(&space), (4, 1, vec![true, true, false, true]));
+        space
+            .read(GuestAddr(base.0 + 2 * PAGE_SIZE + 1), &mut byte)
+            .unwrap();
+        assert_eq!(byte[0], ((2 * PAGE_SIZE + 1) % 251) as u8);
+        // A forked child sees the same; a write there makes its own copy.
+        let child = space.fork().unwrap();
+        assert_eq!(state(&child), (4, 1, vec![true, true, false, true]));
+        child.write(GuestAddr(base.0), b"y").unwrap();
+        assert_eq!(state(&child), (4, 2, vec![false, true, false, true]));
+        assert_eq!(state(&space), (4, 1, vec![true, true, false, true]));
+        space.read(base, &mut byte).unwrap();
+        assert_eq!(byte[0], 0);
     }
 
     /// Memory as a perf event's ring buffer is: zero-filled, `VM_PFNMAP` and

@@ -82,9 +82,12 @@ bytes of memory the guest may have at once, as a cgroup's `memory.max`. A page
 counts from its first write until every process that has it unmaps it or ends,
 and shared memory counts once, as does a page that `fork` shares until a write
 copies it. A write beyond it ends the process that made it with `SIGKILL`, as
-the OOM killer does, and an `execve` that does not fit fails with `ENOMEM`; a
-program that does not fit at all fails with
-`invalid-program`. File contents and pipe and socket buffers are not counted.
+the OOM killer does. A page of a program's own segments counts from when it
+is first touched, as a fault brings it in from the file with up to 15 more
+around it, and touching one that does not fit ends the process the same way.
+An `execve` fails with `ENOMEM` when the new program's stack does not fit, or
+when it runs from a descriptor a file larger than the limit, which it reads
+whole; a program that does not fit at all fails with `invalid-program`. File contents and pipe and socket buffers are not counted.
 
 `network.allow` lists the destinations the guest may reach over TCP and the
 names it may resolve: `"github.com:443"`, `"*.github.com"` (every subdomain),

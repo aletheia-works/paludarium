@@ -24134,7 +24134,8 @@ static int proc_system_case(void) {
    memory (CoreDumping, THP_enabled, untag_mask). PR_SET_THP_DISABLE (41)
    changes THP_enabled for the whole space, which a thread shares and a fork
    and an exec keep; it then refuses MADV_COLLAPSE (25), and a zombie, which
-   has no memory, shows none of the lines. */
+   has no memory, shows none of the lines. The x86 thread features (shadow
+   stack, WRSS) end the file, a zombie's too, with none enabled or locked. */
 static void ss_field(const char *path, const char *name, char *out, size_t size) {
     snprintf(out, size, "missing");
     FILE *f = fopen(path, "r");
@@ -24165,6 +24166,16 @@ static void ss_show(const char *label, const char *path) {
     }
     printf("\n");
 }
+static void ss_features(const char *label, const char *path) {
+    char features[64], locked[64], last[256] = "";
+    ss_field(path, "x86_Thread_features", features, sizeof features);
+    ss_field(path, "x86_Thread_features_locked", locked, sizeof locked);
+    FILE *f = fopen(path, "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f)) snprintf(last, sizeof last, "%.*s", (int)strcspn(line, ":"), line);
+    if (f) fclose(f);
+    printf("%s features: [%s] locked: [%s] last=%s\n", label, features, locked, last);
+}
 static void *ss_thread(void *arg) {
     (void)arg;
     char path[64];
@@ -24185,6 +24196,7 @@ static int status_space_case(const char *self, char **argv) {
         return 0;
     }
     ss_show("default", "/proc/self/status");
+    ss_features("default", "/proc/self/status");
     printf("get: %d\n", prctl(42, 0, 0, 0, 0));
     errno = 0;
     int r = prctl(42, 1, 0, 0, 0);
@@ -24234,6 +24246,7 @@ static int status_space_case(const char *self, char **argv) {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/status", zombie);
     ss_show("zombie", path);
+    ss_features("zombie", path);
     waitpid(zombie, NULL, 0);
     ss_try("enable", 0, 0, 0);
     printf("get: %d\n", prctl(42, 0, 0, 0, 0));
@@ -24677,8 +24690,12 @@ static int proc_cgroup_ids_case(void) {
 /* The proc-children case: /proc/<pid>/task/<tid>/children, the processes a
    thread made that are not yet reaped, zombies too, each followed by a
    space; a thread's own children are not its leader's until it ends, when
-   they become the leader's. The process's directory has no children file,
-   and only it has timerslack_ns. */
+   they become the leader's. The list is in the order the children came to
+   the thread, so a thread's child that comes to the leader when the thread
+   ends, and an orphan that comes to a subreaper, follow the children made
+   before, and a wait for any child takes them in that order too. With
+   __WNOTHREAD a wait sees only the calling thread's children. The process's
+   directory has no children file, and only it has timerslack_ns. */
 static int pc_has(const char *text, pid_t pid) {
     char word[24];
     snprintf(word, sizeof word, "%d ", pid);
@@ -24700,8 +24717,64 @@ static int pc_listed(const char *dir, const char *name) {
     closedir(d);
     return found;
 }
+/* Whether pid first comes before pid second in a children list. */
+static int pc_before(const char *text, pid_t first, pid_t second) {
+    char word[24];
+    snprintf(word, sizeof word, " %d ", first);
+    char padded[sizeof ci_text + 2];
+    snprintf(padded, sizeof padded, " %s", text);
+    const char *at_first = strstr(padded, word);
+    snprintf(word, sizeof word, " %d ", second);
+    const char *at_second = strstr(padded, word);
+    return at_first && at_second && at_first < at_second;
+}
+/* Reads path until it lists pid, as a thread's or process's children move
+   in its exit after a join or wait may see it gone. */
+static void pc_read_with(const char *path, pid_t pid) {
+    for (int i = 0; i < 2000; i++) {
+        ci_read(path);
+        if (pc_has(ci_text, pid)) return;
+        usleep(1000);
+    }
+}
+static int pc_ready[2], pc_go[2];
+static pid_t pc_late;
+static void *pc_order_thread(void *unused) {
+    (void)unused;
+    char byte = 0;
+    pc_late = fork();
+    if (pc_late == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_ready[1], &byte, 1) != 1 || read(pc_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
+}
 static pid_t pc_kid;
 static char pc_thread_text[128];
+/* Ends both, waits until both have exited, and gives whichever a wait for
+   any child takes first: 1 for first, 2 for second. */
+static int pc_first_waited(pid_t first, pid_t second) {
+    siginfo_t info;
+    kill(first, SIGKILL);
+    kill(second, SIGKILL);
+    waitid(P_PID, first, &info, WEXITED | WNOWAIT);
+    waitid(P_PID, second, &info, WEXITED | WNOWAIT);
+    memset(&info, 0, sizeof info);
+    if (waitid(P_ALL, 0, &info, WEXITED | WNOWAIT)) return -errno;
+    return info.si_pid == first ? 1 : info.si_pid == second ? 2 : 0;
+}
+static pid_t pc_own;
+static void *pc_own_thread(void *unused) {
+    (void)unused;
+    char byte = 0;
+    pc_own = fork();
+    if (pc_own == 0) _exit(0);
+    siginfo_t info;
+    waitid(P_PID, pc_own, &info, WEXITED | WNOWAIT);
+    if (write(pc_ready[1], &byte, 1) != 1 || read(pc_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
+}
 static void *pc_thread(void *unused) {
     (void)unused;
     pc_kid = fork();
@@ -24746,7 +24819,9 @@ static int proc_children_case(void) {
     pthread_t thread;
     if (pthread_create(&thread, NULL, pc_thread, NULL)) return 81;
     pthread_join(thread, NULL);
-    ci_read(path);
+    /* The join can return before the thread's exit has given its child to
+       the leader. */
+    pc_read_with(path, pc_kid);
     printf("%sleader's after it ended: %d\n", pc_thread_text, pc_has(ci_text, pc_kid));
     fflush(stdout);
     pid_t reader = fork();
@@ -24770,10 +24845,78 @@ static int proc_children_case(void) {
            pc_listed("/proc/self", "loginuid"), pc_listed("/proc/self", "sessionid"),
            pc_listed("/proc/self", "cgroup"), pc_listed("/proc/self", "cpuset"),
            pc_listed("/proc/self", "projid_map"));
-    kill(a, SIGKILL);
-    kill(pc_kid, SIGKILL);
-    waitpid(a, NULL, 0);
-    waitpid(pc_kid, NULL, 0);
+    /* A thread's child made before one of the leader's comes after it when
+       the thread ends. */
+    if (pipe(pc_ready) || pipe(pc_go)) return 82;
+    char byte = 0;
+    if (pthread_create(&thread, NULL, pc_order_thread, NULL)) return 83;
+    if (read(pc_ready[0], &byte, 1) != 1) return 84;
+    pid_t later = fork();
+    if (later == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_go[1], &byte, 1) != 1) return 85;
+    pthread_join(thread, NULL);
+    pc_read_with(path, pc_late);
+    printf("order: pids=%d thread's after leader's=%d\n", pc_late < later, pc_before(ci_text, later, pc_late));
+    /* An orphan comes to the subreaper after the children it made before. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return 86;
+    pid_t middle = fork();
+    if (middle == 0) {
+        pid_t orphan = fork();
+        if (orphan == 0) {
+            pause();
+            _exit(0);
+        }
+        if (write(pc_ready[1], &orphan, sizeof orphan) != sizeof orphan ||
+            read(pc_go[0], &byte, 1) != 1)
+            _exit(1);
+        _exit(0);
+    }
+    pid_t orphan;
+    if (read(pc_ready[0], &orphan, sizeof orphan) != sizeof orphan) return 87;
+    pid_t after = fork();
+    if (after == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_go[1], &byte, 1) != 1) return 88;
+    waitpid(middle, NULL, 0);
+    pc_read_with(path, orphan);
+    printf("order: pids=%d orphan after later child=%d first child first=%d\n", orphan < after,
+           pc_before(ci_text, after, orphan), pc_before(ci_text, a, later));
+    prctl(PR_SET_CHILD_SUBREAPER, 0);
+    int moved = pc_first_waited(later, pc_late);
+    waitpid(later, NULL, 0);
+    waitpid(pc_late, NULL, 0);
+    int orphaned = pc_first_waited(after, orphan);
+    waitpid(after, NULL, 0);
+    waitpid(orphan, NULL, 0);
+    printf("wait: leader's before thread's=%d later child before orphan=%d\n", moved, orphaned);
+    /* __WNOTHREAD (0x20000000): another thread's exited child is not the
+       caller's until that thread ends. */
+    if (pthread_create(&thread, NULL, pc_own_thread, NULL)) return 89;
+    if (read(pc_ready[0], &byte, 1) != 1) return 90;
+    memset(&info, 0, sizeof info);
+    errno = 0;
+    int own = waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT | 0x20000000);
+    printf("wnothread: thread's child=%d errno=%d", own, errno);
+    memset(&info, 0, sizeof info);
+    own = waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT);
+    printf(" without=%d found=%d", own, info.si_pid == pc_own);
+    if (write(pc_go[1], &byte, 1) != 1) return 91;
+    pthread_join(thread, NULL);
+    /* The thread's exit gives its child to the leader, in its own time. */
+    for (int i = 0; i < 2000; i++) {
+        memset(&info, 0, sizeof info);
+        if (!waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT | 0x20000000) && info.si_pid) break;
+        usleep(1000);
+    }
+    printf(" after its thread=%d\n", info.si_pid == pc_own);
+    pid_t ended[] = {a, pc_kid, pc_own};
+    for (int i = 0; i < 3; i++) kill(ended[i], SIGKILL);
+    for (int i = 0; i < 3; i++) waitpid(ended[i], NULL, 0);
     return 0;
 }
 
@@ -30515,6 +30658,67 @@ static int cpu_clock_ids_case(void) {
            after_none, last, next);
     return 0;
 }
+/* User and system time as Linux keeps them apart (kernel/sched/cputime.c
+ * cputime_adjust): whatever the split, which ticks or the host decide,
+ * neither ever goes back, and the two add up to no more than the CPU clock
+ * read after them. The process makes system calls and runs its own code by
+ * turns between the looks. */
+struct cs_times {
+    long user, system;
+};
+static long cs_us(struct timeval t) { return t.tv_sec * 1000000L + t.tv_usec; }
+static struct cs_times cs_rusage(int who) {
+    struct rusage use;
+    if (getrusage(who, &use)) return (struct cs_times){-1, -1};
+    return (struct cs_times){cs_us(use.ru_utime), cs_us(use.ru_stime)};
+}
+static struct cs_times cs_times_now(void) {
+    struct tms t;
+    if (times(&t) == (clock_t)-1) return (struct cs_times){-1, -1};
+    return (struct cs_times){(long)t.tms_utime, (long)t.tms_stime};
+}
+static struct cs_times cs_stat(void) {
+    char text[1024];
+    int fd = open("/proc/self/stat", O_RDONLY);
+    long n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    unsigned long user = 0, system = 0;
+    char *at = n > 0 ? (text[n] = 0, strrchr(text, ')')) : NULL;
+    if (!at || sscanf(at + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &system) != 2)
+        return (struct cs_times){-1, -1};
+    return (struct cs_times){(long)user, (long)system};
+}
+static long cs_clock_us(clockid_t id) {
+    struct timespec t;
+    return clock_gettime(id, &t) ? -1 : t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+/* Whether `now` is no less than `last` in either part, then takes it. */
+static int cs_on(struct cs_times *last, struct cs_times now) {
+    int on = now.user >= 0 && now.user >= last->user && now.system >= last->system;
+    *last = now;
+    return on;
+}
+static void cpu_split_rows(void) {
+    struct cs_times self = cs_rusage(RUSAGE_SELF), thread = cs_rusage(RUSAGE_THREAD);
+    struct cs_times ticks = cs_times_now(), stat = cs_stat();
+    int on[4] = {1, 1, 1, 1}, within = 1;
+    for (int round = 0; round < 50; round++) {
+        for (int i = 0; i < 200; i++) syscall(SYS_getppid);
+        for (volatile int spin = 0; spin < 20000; spin++) {}
+        on[0] &= cs_on(&self, cs_rusage(RUSAGE_SELF));
+        long process = cs_clock_us(CLOCK_PROCESS_CPUTIME_ID);
+        on[1] &= cs_on(&thread, cs_rusage(RUSAGE_THREAD));
+        long own = cs_clock_us(CLOCK_THREAD_CPUTIME_ID);
+        on[2] &= cs_on(&ticks, cs_times_now());
+        on[3] &= cs_on(&stat, cs_stat());
+        within &= self.user + self.system <= process && thread.user + thread.system <= own;
+    }
+    result("split-rusage-on", on[0]);
+    result("split-thread-on", on[1]);
+    result("split-times-on", on[2]);
+    result("split-stat-on", on[3]);
+    result("split-within-clock", within);
+}
 /* The CPU time of a thread and of a process that run without a system call
  * or a fault, as another thread and the parent see it: it goes on
  * (kernel/sched/core.c's task_sched_runtime for a thread's clock, and for a
@@ -33067,6 +33271,29 @@ static int low_segment_case(void) {
     printf("mmap_min_addr above the segment=%d\n", min > 0x1000);
     low_segment_run(0);
     low_segment_run(1);
+    return 0;
+}
+
+/* The segment-pages case: a page of the program's own data segment is its
+   file's (pagemap bit 61) until it is written, page by page, as a private
+   file mapping's is. Four pages of initialized data, all read, then one
+   written; each page's present and file bits. Whether a page is mapped
+   exclusively hangs on the other processes that run the same program at
+   the time, on Linux, so it is left out. */
+static char sp_data[4 * 4096] __attribute__((aligned(4096))) = {1};
+static int segment_pages_case(void) {
+    volatile char sink = 0;
+    for (int i = 0; i < 4; i++) sink += sp_data[i * 4096];
+    sp_data[4096 + 2] = 7;
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) return 1;
+    uint64_t entries[4];
+    off_t at = (off_t)((uintptr_t)sp_data / 4096 * 8);
+    if (pread(fd, entries, sizeof entries, at) != (ssize_t)sizeof entries) return 2;
+    close(fd);
+    for (int i = 0; i < 4; i++)
+        printf("page %d: present=%d file=%d\n", i, (int)(entries[i] >> 63 & 1), (int)(entries[i] >> 61 & 1));
+    printf("read %d\n", sink != 0);
     return 0;
 }
 
@@ -47395,6 +47622,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
+    if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
@@ -48606,6 +48834,7 @@ int main(int argc, char **argv) {
         errno = 0;
         result("times-fault", syscall(SYS_times, (void *)1));
         result("errno", errno);
+        cpu_split_rows();
         return 0;
     }
     if (!strcmp(mode, "pdeathsig")) {

@@ -654,7 +654,7 @@ impl crate::Processes {
                     pid: view.space.number(tid),
                     uid: tracer.1,
                     status,
-                    cpu: 0,
+                    cpu: crate::CpuTime::default(),
                 },
                 self.traces.tracer_task(tid).unwrap_or(tracer.0),
             );
@@ -668,7 +668,7 @@ impl crate::Processes {
     /// voluntary context switches.
     fn usage(group: &crate::ThreadGroup, children_cpu: u64) -> crate::syscalls::ResourceUsage {
         crate::syscalls::ResourceUsage {
-            cpu: group.process_cpu().saturating_add(children_cpu),
+            cpu: group.waited_times(children_cpu),
             peak: group.waited_peak(),
             faults: group.waited_faults(),
             switches: group.waited_switches(),
@@ -996,7 +996,7 @@ impl Kernel {
                     pid: view.space.number(thread.tid),
                     uid: thread.state.credentials.task_ids().uid,
                     status: code & 0x7f,
-                    cpu: self.group.process_cpu(),
+                    cpu: self.group.process_times(),
                 },
                 tracer.1,
             );

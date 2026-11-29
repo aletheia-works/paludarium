@@ -2491,7 +2491,8 @@ static int case_side_band(void) {
 
 /* The thread that writes the leader's `comm` in case_side_band_comm. */
 static void *rename_leader(void *with) {
-    const pid_t *ids = with;
+    pid_t *ids = with;
+    ids[2] = (pid_t)syscall(SYS_gettid);
     char at[64];
     snprintf(at, sizeof at, "/proc/%d/task/%d/comm", ids[0], ids[1]);
     int to = open(at, O_WRONLY);
@@ -2518,7 +2519,8 @@ static void say_comm(const uint64_t *record, void *with) {
 }
 
 static int case_side_band_comm(void) {
-    pid_t ids[2] = {getpid(), (pid_t)syscall(SYS_gettid)};
+    /* The process, the leader and the thread that renames it. */
+    pid_t ids[3] = {getpid(), (pid_t)syscall(SYS_gettid), 0};
     /* Pinned to CPU 0, as the inherited event is of that CPU only. */
     cpu_set_t first;
     CPU_ZERO(&first);
@@ -2537,6 +2539,13 @@ static int case_side_band_comm(void) {
     pthread_t thread;
     pthread_create(&thread, NULL, rename_leader, ids);
     pthread_join(thread, NULL);
+    /* The join returns once the thread's exit clears its TID, before that
+       exit writes its EXIT record (perf_event_exit_task comes after
+       exit_mm in do_exit). Its task goes only after that record, so wait
+       for it to go, and the fork's records come after the exit's. */
+    char task[64];
+    snprintf(task, sizeof task, "/proc/self/task/%d", ids[2]);
+    for (int i = 0; i < 5000 && !access(task, F_OK); i++) usleep(1000);
     /* Another process may not rename this one's threads: no record. */
     pid_t child = fork();
     if (child == 0) {

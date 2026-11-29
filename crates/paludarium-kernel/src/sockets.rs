@@ -910,6 +910,76 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Return(result.unwrap_or_else(Errno::to_syscall_return))
 }
 
+/// `socketpair(family, type, protocol, sv)`, as Linux 7.0's
+/// `__sys_socketpair`, which the CI runners have: the type's flags are
+/// checked (EINVAL), both descriptors taken (EMFILE) and their numbers
+/// stored in `sv` one at a time (EFAULT, the first perhaps stored), all
+/// before the sockets are made. So a family, protocol or type with no
+/// sockets is refused only after that, a family with no socket pairs is
+/// EOPNOTSUPP, and `sv` keeps the numbers of a pair that was not made.
+/// Linux master (65734bbe4a9f, in 7.4) stores the numbers only once both
+/// sockets are made; this follows 7.0 until the runners' kernel has that.
+fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
+    let kind = a[1] as u32;
+    if kind & !(NONBLOCK | CLOEXEC | 0xf) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let limit = c.group.nofile();
+    let one = c.files.reserve(limit)?;
+    let two = c
+        .files
+        .reserve(limit)
+        .inspect_err(|_| c.files.unreserve(one))?;
+    match pair_ends(c, a, [one, two], kind) {
+        Ok(ends) => {
+            for (n, end) in [one, two].into_iter().zip(ends) {
+                let end = crate::files::Descriptor::unnamed(end, kind & CLOEXEC != 0);
+                c.files.fill(n, end);
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            c.files.unreserve(one);
+            c.files.unreserve(two);
+            Err(e)
+        }
+    }
+}
+/// [`socket_pair`]'s numbers stored, then its sockets: AF_UNIX's as
+/// `unix_create` takes its protocol (0 or `PF_UNIX`) and type (`SOCK_RAW` a
+/// datagram socket), another family's made as `socket` makes them and then
+/// refused.
+fn pair_ends(
+    c: &Context<'_>,
+    a: [u64; 6],
+    fds: [u32; 2],
+    kind: u32,
+) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
+    for (i, n) in (0u64..).zip(fds) {
+        let at = a[3].checked_add(4 * i).ok_or(Errno::EFAULT)?;
+        c.mem
+            .write(GuestAddr(at), &n.to_le_bytes())
+            .map_err(|_| Errno::EFAULT)?;
+    }
+    match a[0] {
+        1 => {
+            if a[2] as u32 > 1 {
+                return Err(Errno(93));
+            }
+            let kind = if kind & 0xf == 3 {
+                kind & !0xf | SOCK_DGRAM
+            } else {
+                kind
+            };
+            Ok(crate::unix::pair(c, kind)?.map(|end| end as Arc<dyn FileHandle>))
+        }
+        crate::mctp::AF_MCTP => Err(crate::mctp::pair(c, a).err().unwrap_or(Errno::EOPNOTSUPP)),
+        _ => {
+            make(c, a)?;
+            Err(Errno::EOPNOTSUPP)
+        }
+    }
+}
 /// The socket call `number` on the socket family of descriptor `a[0]`.
 fn route(c: &mut Context<'_>, number: u64, a: [u64; 6]) -> Result<u64, Errno> {
     (|| match number {
@@ -919,37 +989,7 @@ fn route(c: &mut Context<'_>, number: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 .install(socket, a[1] as u32 & CLOEXEC != 0, c.group.nofile())
                 .map(u64::from)
         }
-        53 => {
-            if a[0] == crate::mctp::AF_MCTP {
-                c.mem
-                    .check_write(GuestAddr(a[3]), 8)
-                    .map_err(|_| Errno::EFAULT)?;
-                return crate::mctp::pair(c, a);
-            }
-            if a[0] != 1 {
-                return Err(Errno(97));
-            }
-            if a[2] != 0 {
-                return Err(Errno(93));
-            }
-            c.mem
-                .check_write(GuestAddr(a[3]), 8)
-                .map_err(|_| Errno::EFAULT)?;
-            let kind = u32::try_from(a[1]).map_err(|_| Errno::EINVAL)?;
-            let ends = crate::unix::pair(c, kind)?;
-            let [fd0, fd1] = c.files.install_pair(
-                ends.map(|end| end as Arc<dyn FileHandle>),
-                kind & CLOEXEC != 0,
-                c.group.nofile(),
-            )?;
-            let mut bytes = [0; 8];
-            bytes[..4].copy_from_slice(&fd0.to_le_bytes());
-            bytes[4..].copy_from_slice(&fd1.to_le_bytes());
-            c.mem
-                .write(GuestAddr(a[3]), &bytes)
-                .map_err(|_| Errno::EFAULT)?;
-            Ok(0)
-        }
+        53 => socket_pair(c, a),
         43 | 288 => accept(c, a, if number == 288 { a[3] as u32 } else { 0 }),
         _ => match c.files.descriptor(a[0]) {
             Ok(d) => route_file(c, number, a, &d.file),
@@ -1819,9 +1859,11 @@ fn control_messages(c: &Context<'_>, control: &[u8]) -> Result<(Passed, Option<U
     Ok((passed, credentials))
 }
 /// Writes the address of the socket that sent what was read to `at`, as
-/// `move_addr_to_user` does: as much of it as the length at `len_at` says
-/// there is room for (a negative one is EINVAL), then its whole length
-/// there, 0 for an unnamed socket's or a socket pair's.
+/// `move_addr_to_user` does: first its whole length at `len_at` (0 for an
+/// unnamed socket's or a socket pair's) unless the length there is negative
+/// (EINVAL, left as it was), then as much of the address as that length
+/// gave room for, up to the page that faults (EFAULT, the whole length
+/// already written).
 fn put_address(
     c: &Context<'_>,
     from: Option<&crate::unix::Address>,
@@ -1835,14 +1877,16 @@ fn put_address(
     }
     let mut raw = [0; 4];
     header_read(c, len_at, &mut raw)?;
-    let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
-    let room = room.min(address.len());
-    if room != 0 {
-        c.mem
-            .write(GuestAddr(at), &address[..room])
-            .map_err(|_| Errno::EFAULT)?;
+    let given = i32::from_le_bytes(raw);
+    if given >= 0 {
+        header_write(c, len_at, &(address.len() as u32).to_le_bytes())?;
     }
-    header_write(c, len_at, &(address.len() as u32).to_le_bytes())
+    let room = usize::try_from(given).map_err(|_| Errno::EINVAL)?;
+    let room = room.min(address.len());
+    if c.copy_out(at, &address[..room]) != room {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
 }
 /// What a send of `len` bytes to `address` checks before the data is copied:
 /// a connected stream socket takes no address (EISCONN) and
@@ -2300,7 +2344,9 @@ fn put_pidfd(c: &mut Context<'_>, room: &mut (u64, u64), pid: crate::processes::
 /// start of `room` (the address and length of what is left of the control
 /// buffer), as Linux's `put_cmsg`: cut to what is left, nothing when not
 /// even its header fits, and `room` as it was when it cannot be written.
-/// Returns whether it was cut.
+/// Its header's fields are stored one at a time and then its data a word
+/// at a time ([`put_words`]), up to the store that faults. Returns whether
+/// it was cut.
 pub(crate) fn put_control(c: &Context<'_>, room: &mut (u64, u64), kind: u32, data: &[u8]) -> bool {
     put_control_at(c, room, SOL_SOCKET, kind, data)
 }
@@ -2318,12 +2364,14 @@ pub(crate) fn put_control_at(
     }
     let full = CMSG_HEADER + data.len();
     let len = usize::try_from(left).unwrap_or(usize::MAX).min(full);
-    let mut cmsg = Vec::with_capacity(full);
-    cmsg.extend((len as u64).to_le_bytes());
-    cmsg.extend(level.to_le_bytes());
-    cmsg.extend(kind.to_le_bytes());
-    cmsg.extend(data);
-    if c.mem.write(GuestAddr(at), &cmsg[..len]).is_ok() {
+    let data = &data[..len - CMSG_HEADER];
+    // A message that would run past the top of memory is refused whole.
+    let stored = at.checked_add(len as u64).is_some()
+        && store(c, at, &(len as u64).to_le_bytes())
+        && store(c, at + 8, &level.to_le_bytes())
+        && store(c, at + 12, &kind.to_le_bytes())
+        && put_words(c, at + 16, data) == data.len();
+    if stored {
         let step = (full.next_multiple_of(8) as u64).min(left);
         *room = (at + step, left - step);
     }
@@ -2358,19 +2406,43 @@ fn put_descriptors(
         installed += 1;
     }
     // As scm_detach_fds: the descriptors go in first and the header after,
-    // so a header that cannot be written leaves msg_controllen as it was.
+    // its level, type and then length, so a field that cannot be written
+    // leaves the rest and msg_controllen as they were.
     if installed != 0 {
         let len = CMSG_HEADER + 4 * installed;
-        let mut cmsg = [0; CMSG_HEADER];
-        cmsg[..8].copy_from_slice(&(len as u64).to_le_bytes());
-        cmsg[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
-        cmsg[12..].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-        if c.mem.write(GuestAddr(control), &cmsg).is_ok() {
+        let stored = store(c, control + 8, &SOL_SOCKET.to_le_bytes())
+            && store(c, control + 12, &SCM_RIGHTS.to_le_bytes())
+            && store(c, control, &(len as u64).to_le_bytes());
+        if stored {
             let step = (len.next_multiple_of(8) as u64).min(left);
             *room = (control + step, left - step);
         }
     }
     installed < count
+}
+/// Stores `bytes` at `at` with one store, which writes all of them or, on a
+/// fault, none: Linux's `put_user`.
+fn store(c: &Context<'_>, at: u64, bytes: &[u8]) -> bool {
+    c.mem.write(GuestAddr(at), bytes).is_ok()
+}
+/// Writes `bytes` to `at` as x86-64 Linux's `unsafe_copy_to_user`: 8 bytes
+/// at a time while 8 are left, then 4, 2 and 1, each [`store`]d whole, up
+/// to the first that faults. A word that straddles that page writes nothing
+/// of it. Returns how many bytes were written.
+fn put_words(c: &Context<'_>, at: u64, bytes: &[u8]) -> usize {
+    let mut done = 0;
+    for size in [8, 4, 2, 1] {
+        while bytes.len() - done >= size {
+            let Some(here) = at.checked_add(done as u64) else {
+                return done;
+            };
+            if !store(c, here, &bytes[done..done + size]) {
+                return done;
+            }
+            done += size;
+        }
+    }
+    done
 }
 
 const SO_DEBUG: u32 = 1;
@@ -2852,7 +2924,8 @@ fn attach(socket: &impl Filtered, program: crate::bpf_prog::Attached) -> Result<
 /// length in blocks at `len_at`: no filter is 0 blocks; one attached with
 /// `SO_ATTACH_BPF` has no classic program to give (EACCES); a classic one
 /// is its instructions, and its length in blocks, not bytes, which a
-/// `len` of 0 only asks for, and one short of it is EINVAL.
+/// `len` of 0 only asks for, and one short of it is EINVAL. Instructions
+/// that run into a page that faults are written up to it (EFAULT).
 pub(crate) fn get_filter(
     c: &mut Context<'_>,
     socket: &impl Filtered,
@@ -2869,9 +2942,9 @@ pub(crate) fn get_filter(
         if (len.cast_unsigned() as usize) < blocks {
             return Err(Errno::EINVAL);
         }
-        c.mem
-            .write(GuestAddr(at), &classic.original)
-            .map_err(|_| Errno::EFAULT)?;
+        if c.copy_out(at, &classic.original) != classic.original.len() {
+            return Err(Errno::EFAULT);
+        }
     }
     put_length(c, len_at, blocks as u32)
 }
@@ -2898,6 +2971,7 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let int = |value: i32| value.to_le_bytes().to_vec();
+    let mut pending = None;
     let value = match a[2] as u32 {
         SO_DEBUG => int(options.debug.into()),
         SO_REUSEADDR => int(options.reuse_address.into()),
@@ -2914,7 +2988,8 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         SO_PASSCRED => int(socket.passes_credentials().into()),
         SO_PASSPIDFD => int(socket.lock_sides()[socket.side].pass_pidfd.into()),
         // A new pidfd of the peer process, installed even when `len` holds
-        // only part of its number.
+        // only part of its number, but only once that and `*len` are
+        // written.
         SO_PEERPIDFD => {
             let peer = socket.peer_process();
             // A socket with no peer process: ENODATA.
@@ -2922,7 +2997,8 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 return Err(Errno(61));
             }
             let pidfd = crate::processes::PidFd::of_task(c.processes, peer)?;
-            let fd = c.files.install(pidfd, true, c.group.nofile())?;
+            let fd = c.files.reserve(c.group.nofile())?;
+            pending = Some((fd, pidfd));
             int(fd as i32)
         }
         SO_DONTROUTE => int(options.dont_route.into()),
@@ -2973,13 +3049,21 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         _ => return Err(Errno(92)),
     };
     let len = value.len().min(len.cast_unsigned() as usize);
-    c.mem
-        .write(GuestAddr(a[3]), &value[..len])
-        .map_err(|_| Errno::EFAULT)?;
-    c.mem
-        .write(GuestAddr(a[4]), &(len as u32).to_le_bytes())
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(0)
+    // The value up to the page that faults (EFAULT), then `*len`.
+    let done = if c.copy_out(a[3], &value[..len]) == len {
+        put_length(c, a[4], len as u32)
+    } else {
+        Err(Errno::EFAULT)
+    };
+    if let Some((fd, pidfd)) = pending {
+        match done {
+            Ok(_) => c
+                .files
+                .fill(fd, crate::files::Descriptor::unnamed(pidfd, true)),
+            Err(_) => c.files.unreserve(fd),
+        }
+    }
+    done
 }
 /// `getsockopt`'s `*len` set to `len` (EFAULT).
 fn put_length(c: &Context<'_>, at: u64, len: u32) -> Result<u64, Errno> {

@@ -20,7 +20,7 @@ jobs:
       github.repository_owner == 'aletheia-works' &&
       (github.event.pull_request.head.repo.full_name == github.repository ||
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
-    uses: aletheia-works/.github/.github/workflows/terraform-plan.yml@f1e71b990c2fd7086e78931ba8609b96ac68104b # v1.4.1
+    uses: aletheia-works/.github/.github/workflows/terraform-plan.yml@7909fa16779b51ed8ddd86d5077f11b7ce7901bd # v1.5.1
     with:
       working_directory: infra/github
     secrets: inherit

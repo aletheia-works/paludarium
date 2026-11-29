@@ -495,19 +495,32 @@ static void lookup(int fd, const char *dst, unsigned flags, const char *label) {
     else show(h, label);
 }
 /* What a datagram and a connection to 10.2.0.1 give, and who sent the
-   datagram that comes. */
+   datagram that comes. Each call sends its own byte and waits for it for
+   2 seconds, past ARP's first retransmission (1 second): a datagram that
+   comes later than that, of a call before, is not this one's. */
 static int udp, tcp;
 static void traffic(const char *label) {
+    static char sends = 'a';
+    char mine = sends++;
     struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(7000)}, from = {0};
-    socklen_t len = sizeof from;
     inet_pton(AF_INET, "10.2.0.1", &to.sin_addr);
     int u = socket(AF_INET, SOCK_DGRAM, 0);
-    long sent = result(sendto(u, "x", 1, 0, (void *)&to, sizeof to));
-    struct pollfd ready = {.fd = udp, .events = POLLIN};
+    long sent = result(sendto(u, &mine, 1, 0, (void *)&to, sizeof to));
     char text[32] = "none";
-    if (poll(&ready, 1, 300) > 0) {
-        recvfrom(udp, text, sizeof text, 0, (void *)&from, &len);
-        inet_ntop(AF_INET, &from.sin_addr, text, sizeof text);
+    struct timespec now, end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += 2;
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long left = (end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000;
+        struct pollfd ready = {.fd = udp, .events = POLLIN};
+        if (left <= 0 || poll(&ready, 1, (int)left) <= 0) break;
+        char got = 0;
+        socklen_t len = sizeof from;
+        if (recvfrom(udp, &got, 1, 0, (void *)&from, &len) == 1 && got == mine) {
+            inet_ntop(AF_INET, &from.sin_addr, text, sizeof text);
+            break;
+        }
     }
     close(u);
     int c = socket(AF_INET, SOCK_STREAM, 0);

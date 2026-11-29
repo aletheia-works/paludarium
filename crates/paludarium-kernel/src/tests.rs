@@ -2622,6 +2622,21 @@ fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
     // The old getdents too.
     let dir = f.ret(2, &[name, 0o200000]);
     assert_eq!(f.ret(78, &[dir, end - 48, 0x1000]), 48);
+    // A seq file's read gives what it copied and keeps the rest; none
+    // copied is EFAULT, which moves nothing.
+    f.mem.write(GuestAddr(name), b"/proc/version\0").unwrap();
+    let whole = f.ret(2, &[name, 0]);
+    let length = f.ret(0, &[whole, good, 0x1000]);
+    let version = read(&f, good, length as usize);
+    let proc = f.ret(2, &[name, 0]);
+    assert_eq!(f.ret(0, &[proc, end - 5, 0x100]), 5);
+    assert_eq!(read(&f, end - 5, 5), &version[..5]);
+    assert_eq!(f.ret(0, &[proc, end, 0x100]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(8, &[proc, 0, 1]), 5);
+    assert_eq!(f.ret(0, &[proc, good, 0x1000]), length - 5);
+    assert_eq!(read(&f, good, length as usize - 5), &version[5..]);
+    // At its end a read gives 0, wherever it points.
+    assert_eq!(f.ret(0, &[proc, end, 0x100]), 0);
 }
 #[test]
 fn dev_reports_its_devices_and_lists_them() {
@@ -4248,13 +4263,15 @@ fn cpu_clocks_count_the_threads_time() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 8)).unwrap(), tick);
     assert_eq!(f.ret(229, &[3, 0]), 0);
     assert_eq!(f.ret(229, &[12, DATA]), errno(Errno::EINVAL));
-    // getrusage and times report the same time; no child has been waited for.
+    // getrusage and times report the same time, as user and system time;
+    // no child has been waited for.
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
     assert_eq!(f.ret(98, &[0, DATA]), 0);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 2);
+    assert!(word(&f, 0) + word(&f, 16) >= 2);
     assert_eq!(f.ret(98, &[u64::MAX, DATA]), 0);
-    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
+    assert_eq!((word(&f, 0), word(&f, 16)), (0, 0));
     assert!(f.ret(100, &[DATA]) as i64 >= 200);
-    assert!(f.mem.read_u64(GuestAddr(DATA)).unwrap() >= 200);
+    assert!(word(&f, 0) + word(&f, 8) >= 200);
     assert_eq!(f.ret(100, &[0x10]), errno(Errno::EFAULT));
 }
 
@@ -15858,6 +15875,111 @@ fn bpf_follows_linux_master_where_the_ci_kernel_differs() {
         errno(Errno::EINVAL)
     );
 }
+/// The verifier's log and a map batch write what they can before the page
+/// that faults, and are `EFAULT`.
+#[test]
+fn bpf_logs_and_batches_write_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let (insns, license, attr, end) = (DATA + 0x100, DATA + 0x140, DATA + 0x200, DATA + 0x2000);
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    // r0 = 0; exit, a socket filter, and its log at `log` of `size`.
+    f.mem
+        .write(
+            GuestAddr(insns),
+            &[0xb7, 0, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+    f.mem.write(GuestAddr(license), b"GPL\0").unwrap();
+    let load = |f: &mut Fixture, level: u32, size: u32, log: u64| {
+        let mut a = [0u8; 168];
+        a[0..4].copy_from_slice(&1u32.to_le_bytes());
+        a[4..8].copy_from_slice(&2u32.to_le_bytes());
+        a[8..16].copy_from_slice(&insns.to_le_bytes());
+        a[16..24].copy_from_slice(&license.to_le_bytes());
+        a[24..28].copy_from_slice(&level.to_le_bytes());
+        a[28..32].copy_from_slice(&size.to_le_bytes());
+        a[32..40].copy_from_slice(&log.to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        f.ret(321, &[5, attr, 168])
+    };
+    let whole = DATA + 0x1000;
+    assert!(load(&mut f, 1, 0x400, whole) < 1 << 20);
+    let text = read(&f, whole, 0x400);
+    let len = text.iter().position(|&b| b == 0).unwrap();
+    assert!(len > 40, "{len}");
+    // Rotating or fixed, full or not, the log is its start up to the page.
+    for (level, size) in [(1, 64), (1, 0x400), (1 | 8, 64), (1 | 8, 0x400)] {
+        f.mem.write(GuestAddr(end - 20), &[0xee; 20]).unwrap();
+        assert_eq!(load(&mut f, level, size, end - 20), errno(Errno::EFAULT));
+        assert_eq!(read(&f, end - 20, 20), text[..20], "{level} {size}");
+    }
+    // The text fits, and only its NUL is past the page.
+    let at = end - len as u64;
+    assert_eq!(load(&mut f, 1, 0x400, at), errno(Errno::EFAULT));
+    assert_eq!(read(&f, at, len), text[..len]);
+
+    // An array's lookup batch: the key that faults is written in part, and
+    // the count stays 0.
+    let array = create_map(&mut f, 2, 4, 8, 4, 0);
+    let batch = |f: &mut Fixture, cmd: u64, map: u64, out: u64, keys: u64, values: u64| {
+        let mut a = [0u8; 56];
+        a[8..16].copy_from_slice(&out.to_le_bytes());
+        a[16..24].copy_from_slice(&keys.to_le_bytes());
+        a[24..32].copy_from_slice(&values.to_le_bytes());
+        a[32..36].copy_from_slice(&3u32.to_le_bytes());
+        a[36..40].copy_from_slice(&(map as u32).to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        let r = f.ret(321, &[cmd, attr, 56]);
+        (
+            r,
+            f.mem.read_u64(GuestAddr(attr + 32)).unwrap() & 0xffff_ffff,
+        )
+    };
+    let (out, values) = (DATA + 0x300, DATA + 0x400);
+    f.mem.write(GuestAddr(end - 6), &[0xee; 6]).unwrap();
+    assert_eq!(
+        batch(&mut f, 24, array, out, end - 6, values),
+        (errno(Errno::EFAULT), 0)
+    );
+    assert_eq!(read(&f, end - 6, 6), [0, 0, 0, 0, 1, 0]);
+    // Where the next batch starts goes after the count.
+    f.mem.write(GuestAddr(end - 2), &[0xee; 2]).unwrap();
+    assert_eq!(
+        batch(&mut f, 24, array, end - 2, DATA + 0x500, values),
+        (errno(Errno::EFAULT), 3)
+    );
+    assert_eq!(read(&f, end - 2, 2), [2, 0]);
+    // A hash's goes before it.
+    let hash = create_map(&mut f, 1, 4, 8, 1, 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x600), &7u32.to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 0x608), &70u64.to_le_bytes())
+        .unwrap();
+    let mut a = [0u8; 32];
+    a[0..4].copy_from_slice(&(hash as u32).to_le_bytes());
+    a[8..16].copy_from_slice(&(DATA + 0x600).to_le_bytes());
+    a[16..24].copy_from_slice(&(DATA + 0x608).to_le_bytes());
+    f.mem.write(GuestAddr(attr), &a).unwrap();
+    assert_eq!(f.ret(321, &[2, attr, 32]), 0);
+    f.mem.write(GuestAddr(end - 2), &[0xee; 2]).unwrap();
+    assert_eq!(
+        batch(&mut f, 24, hash, end - 2, DATA + 0x500, values),
+        (errno(Errno::EFAULT), 0)
+    );
+    assert_eq!(read(&f, end - 2, 2), [1, 0]);
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(
+        batch(&mut f, 24, hash, out, DATA + 0x500, end - 4),
+        (errno(Errno::EFAULT), 0)
+    );
+    assert_eq!(read(&f, end - 4, 4), [70, 0, 0, 0]);
+}
 #[test]
 fn prctl_task_perf_events_take_any_arguments() {
     let mut f = fixture();
@@ -16956,4 +17078,18 @@ fn readlink_of_a_generated_file_that_is_no_link_is_einval() {
             String::from_utf8_lossy(p)
         );
     }
+}
+
+/// A thread's first system call is timed: on a host that measures no CPU
+/// time, its sleep is system time.
+#[test]
+fn the_first_system_call_s_time_is_system_time() {
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(DATA + 0x100), 1).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x108), 0).unwrap();
+    assert_eq!(f.ret(nr::NANOSLEEP, &[DATA + 0x100, 0]), 0);
+    assert_eq!(f.ret(98, &[0, DATA]), 0);
+    let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
+    assert!(word(&f, 16) >= 1, "{} {}", word(&f, 0), word(&f, 16));
+    assert_eq!(word(&f, 0), 0);
 }

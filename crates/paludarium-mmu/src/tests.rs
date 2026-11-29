@@ -2019,14 +2019,19 @@ fn pagemap_scan_reports_the_pages_of_each_category_as_regions() {
         ]
     );
     assert_eq!(walk.stop, None);
-    // Without a VMA registered for write protection nothing is written,
-    // and categories it does not return join regions.
+    // Without a VMA registered for write protection, every page that is
+    // not write-protected is written too, the empty one and the guard
+    // marker as well (Linux 7.0 with the stable fix 07b4377bdbe7), and
+    // categories it does not return join regions.
     let (walk, _) = scan_walk(&view, at, end, Some(8), |s| {
         s.returned = scan::WRITTEN | scan::PRESENT;
     });
     assert_eq!(
         walk.regions,
-        [[page(0), page(3), scan::PRESENT], [page(3), page(5), 0]]
+        [
+            [page(0), page(3), scan::WRITTEN | scan::PRESENT],
+            [page(3), page(5), scan::WRITTEN]
+        ]
     );
     // One region of room: the walk stops where the next would start.
     let (walk, request) = scan_walk(&view, at, end, Some(1), any);

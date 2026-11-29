@@ -74,10 +74,21 @@ enum Ptracer {
     Task(TaskRef),
 }
 
+/// The next place in a thread's list of children, which only grows, so a
+/// child that comes to a thread later is listed after those before it.
+static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn arrival() -> u64 {
+    ARRIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Entry {
     parent: u32,
     /// The parent's thread that made it (`real_parent`).
     maker: u32,
+    /// When it came to that thread's list of children (Linux's `sibling`
+    /// place in `children`): at its fork, and again when it moves to
+    /// another thread or process, at the end of that one's list.
+    arrived: u64,
     group: Arc<ThreadGroup>,
     status: Option<ExitStatus>,
     /// Process group ID; inherited on fork and kept across exec.
@@ -443,6 +454,7 @@ impl Processes {
                 Entry {
                     maker: 0,
                     parent: 0,
+                    arrived: arrival(),
                     group,
                     status: None,
                     // Like its session, the first process's group is outside
@@ -728,6 +740,7 @@ impl Processes {
             Entry {
                 parent,
                 maker,
+                arrived: arrival(),
                 group,
                 status: None,
                 pgid,
@@ -810,9 +823,8 @@ impl Processes {
     /// reaped (Linux's `children` list of the thread), by PID: those whose
     /// maker it is and, if it is the first live thread of its process,
     /// those whose maker has ended, as `forget_original_parent` gives them
-    /// to the first live thread (`find_alive_thread`). Linux's list is in
-    /// the order they came to it, which PIDs follow until they wrap and
-    /// orphans given to the process later do not.
+    /// to the first live thread (`find_alive_thread`). They are in the order
+    /// they came to it, as Linux's list is.
     pub(crate) fn children_of_thread(&self, pid: u32, tid: u32) -> Vec<u32> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = entries.get(&pid) else {
@@ -820,13 +832,15 @@ impl Processes {
         };
         let live: Vec<u32> = entry.group.threads().iter().map(|&(t, _)| t).collect();
         let first = live.first() == Some(&tid);
-        entries
+        let mut children: Vec<(u64, u32)> = entries
             .iter()
             .filter(|(_, child)| {
                 child.parent == pid && (child.maker == tid || first && !live.contains(&child.maker))
             })
-            .map(|(&child, _)| child)
-            .collect()
+            .map(|(&child, entry)| (entry.arrived, child))
+            .collect();
+        children.sort_unstable();
+        children.into_iter().map(|(_, child)| child).collect()
     }
     /// The `oom_score_adj` of process `pid`, and whether it is a `vfork`
     /// child that has neither exec'd nor exited (Linux's `in_vfork`).
@@ -1225,9 +1239,17 @@ impl Processes {
             return;
         };
         Self::send_death_signals(&entries, pid, &ids, |child| child.maker == tid);
-        for child in entries.values_mut() {
-            if child.parent == pid && child.maker == tid {
+        // They go to the end of `alive`'s list in their order.
+        let mut moved: Vec<(u64, u32)> = entries
+            .iter()
+            .filter(|(_, child)| child.parent == pid && child.maker == tid)
+            .map(|(&child, entry)| (entry.arrived, child))
+            .collect();
+        moved.sort_unstable();
+        for (_, child) in moved {
+            if let Some(child) = entries.get_mut(&child) {
                 child.maker = alive;
+                child.arrived = arrival();
             }
         }
     }
@@ -1628,17 +1650,20 @@ impl Processes {
         // already exited is reported to its new parent. Then, as
         // kill_orphaned_pgrp, a child's group this exit orphans is told.
         let reaper = Self::new_reaper(&entries, pid);
-        let orphans: Vec<u32> = entries
+        // They go to the end of the reaper's list in their order.
+        let mut orphans: Vec<(u64, u32)> = entries
             .iter()
             .filter(|(_, entry)| entry.parent == pid)
-            .map(|(&orphan, _)| orphan)
+            .map(|(&orphan, entry)| (entry.arrived, orphan))
             .collect();
-        for orphan in orphans {
+        orphans.sort_unstable();
+        for (_, orphan) in orphans {
             let mut reaped = false;
             if let Some(reaper) = reaper {
                 if let Some(entry) = entries.get_mut(&orphan) {
                     entry.parent = reaper;
                     entry.maker = reaper;
+                    entry.arrived = arrival();
                     entry.exit_signal = signals::SIGCHLD;
                 }
                 reaped = entries
@@ -1718,7 +1743,7 @@ impl Processes {
                     pid: tracing.space.number(pid),
                     uid: entry.group.task_ids(pid, pid).uid,
                     status,
-                    cpu: entry.group.process_cpu(),
+                    cpu: entry.group.process_times(),
                 },
                 self.traces.tracer_task(pid).unwrap_or(tracer),
             );
@@ -1908,7 +1933,7 @@ impl Processes {
             _ => (signals::CLD_EXITED, 0),
         };
         if !(reap && ignored) {
-            let cpu = entry.group.process_cpu();
+            let cpu = entry.group.process_times();
             parent.group.notify_child(
                 code,
                 signals::ChildSignal {
@@ -1940,23 +1965,37 @@ impl Processes {
             entry.group.stop(status);
         }
     }
-    /// The first child of `parent`, in PID order, that `wanted` selects and
-    /// that has an event `wait` asks for, as Linux's `do_wait` looks: an
-    /// exit (removing the child), else an unreported stop, else an
-    /// unreported continue. With `keep` (WNOWAIT) nothing is consumed.
+    /// The first child of `parent` that `wanted` selects and that has an
+    /// event `wait` asks for, as Linux's `do_wait` looks: an exit (removing
+    /// the child), else an unreported stop, else an unreported continue.
+    /// It looks through the children of the waiting thread `tid` first, in
+    /// the order they came to it, then those of each other thread after it
+    /// (`while_each_thread`), or with `only_thread` (`__WNOTHREAD`) those of
+    /// `tid` alone; a child whose maker has ended is the first live
+    /// thread's, as in [`Self::children_of_thread`]. With `keep` (WNOWAIT) nothing is consumed.
     /// `ECHILD` when no child can be waited for: as in `do_wait`, an exited
     /// child counts only with WEXITED or WCONTINUED. The child is given as
     /// the waiter's PID namespace `space` numbers it.
     pub(crate) fn reap(
         &self,
-        parent: u32,
+        (parent, tid, only_thread): (u32, u32, bool),
         space: &Namespace,
         wanted: Wanted,
         wait: WaitFor,
     ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each thread's place in the walk, from the waiting thread on.
+        let live: Vec<u32> = entries.get(&parent).map_or_else(Vec::new, |p| {
+            p.group.threads().iter().map(|&(t, _)| t).collect()
+        });
+        let start = live.iter().position(|&t| t == tid).unwrap_or(0);
+        let place = |maker: u32| {
+            let owner = live.iter().position(|&t| t == maker).unwrap_or(0);
+            (owner + live.len() - start) % live.len().max(1)
+        };
         let matching = |pid: u32, entry: &Entry| {
             entry.parent == parent
+                && (!only_thread || place(entry.maker) == 0)
                 && match wanted {
                     Wanted::Any => true,
                     Wanted::Pid(wanted) => pid == wanted,
@@ -1968,10 +2007,14 @@ impl Processes {
         }) {
             return Err(Errno(10));
         }
-        let ready = entries.iter().find_map(|(&pid, entry)| {
-            if !matching(pid, entry) {
-                return None;
-            }
+        let mut order: Vec<(usize, u64, u32)> = entries
+            .iter()
+            .filter(|&(&pid, entry)| matching(pid, entry))
+            .map(|(&pid, entry)| (place(entry.maker), entry.arrived, pid))
+            .collect();
+        order.sort_unstable();
+        let ready = order.into_iter().find_map(|(_, _, pid)| {
+            let entry = entries.get(&pid)?;
             // A held init has not finished exiting yet, nor has a process
             // whose exit waits for its tracer (`EXIT_TRACE`).
             if entry.held || entry.status.is_some() && self.traces.holds_exit(pid, parent) {
@@ -1994,7 +2037,7 @@ impl Processes {
             // and its children's, the largest peak among them, and their
             // minor faults and voluntary context switches.
             let usage = crate::syscalls::ResourceUsage {
-                cpu: entry.group.process_cpu().saturating_add(entry.children_cpu),
+                cpu: entry.group.waited_times(entry.children_cpu),
                 peak: entry.group.waited_peak(),
                 faults: entry.group.waited_faults(),
                 switches: entry.group.waited_switches(),
@@ -2014,7 +2057,8 @@ impl Processes {
                     let io = entries.get(&pid).map(|child| child.group.io(None));
                     self.release(&mut entries, pid);
                     if let Some(parent) = entries.get_mut(&parent) {
-                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu);
+                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu.total);
+                        parent.group.reaped_system(usage.cpu.system);
                         parent.group.reaped_peak(usage.peak);
                         parent.group.reaped_faults(usage.faults);
                         parent.group.reaped_switches(usage.switches);
@@ -2066,7 +2110,7 @@ impl Processes {
             pid,
             uid: group.task_ids(pid, pid).uid,
             status: signal,
-            cpu: group.process_cpu(),
+            cpu: group.process_times(),
         };
         if let Some(parent) = entries.get(&parent)
             && parent.group.wants_stop_notices()
@@ -2137,7 +2181,7 @@ impl Processes {
         &self,
         pid: u32,
         leader: crate::credentials::TaskIds,
-        cpu: u64,
+        cpu: crate::CpuTime,
         start_stack: u64,
         auxv: Vec<u8>,
     ) -> Option<crate::coredump::Identity> {
@@ -2152,7 +2196,7 @@ impl Processes {
             uid: leader.user.shown(crate::users::Ids::User, leader.uid),
             gid: leader.user.shown(crate::users::Ids::Group, leader.gid),
             cpu,
-            children_cpu: entry.children_cpu,
+            children_cpu: entry.group.children_times(entry.children_cpu),
             start_stack,
             auxv,
             space: entry.space.clone(),
@@ -2682,7 +2726,7 @@ impl Processes {
                 pid,
                 uid: entry.group.task_ids(pid, pid).uid,
                 status: 18,
-                cpu: entry.group.process_cpu(),
+                cpu: entry.group.process_times(),
             };
             if let Some(parent) = entries.get(&parent)
                 && parent.group.wants_stop_notices()
@@ -4388,7 +4432,12 @@ impl Kernel {
         wait: WaitFor,
         only_thread: bool,
     ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
-        let own = self.processes.reap(self.process.pid, space, wanted, wait);
+        let own = self.processes.reap(
+            (self.process.pid, thread.tid, only_thread),
+            space,
+            wanted,
+            wait,
+        );
         if matches!(own, Ok(Some(_))) || !self.processes.traces.any() {
             return own;
         }

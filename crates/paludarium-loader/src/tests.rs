@@ -609,10 +609,19 @@ fn rejects_interpreter_and_bad_segments() {
     // A segment below mmap_min_addr is not mapped and the image fails, as
     // past exec's point of no return; with CAP_SYS_RAWIO, or a lower
     // mmap_min_addr, it is mapped.
-    let low = build_elf(elf::ET_EXEC, 0, &[load_seg(elf::PF_R, 0x1000, &[0; 8], 8)]);
+    let low = build_elf(
+        elf::ET_EXEC,
+        0,
+        &[
+            load_seg(elf::PF_R, 0x1000, &[0; 8], 8),
+            load_seg(elf::PF_R, 0x401000, &[0; 8], 8),
+        ],
+    );
     let mut refused = AddressSpace::new();
     assert!(load_bytes(&low, &s, &mut refused).unwrap().fails);
+    // Neither it nor the segments after it are mapped.
     assert!(refused.vma_at(GuestAddr(0x1000)).is_none());
+    assert!(refused.vma_at(GuestAddr(0x401000)).is_none());
     let rawio = StartInfo {
         map_low: true,
         ..start(&[], &[])

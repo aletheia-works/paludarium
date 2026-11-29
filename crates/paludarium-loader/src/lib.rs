@@ -270,10 +270,11 @@ fn padzero_faults(h: &ProgramHeader, start: u64, size: u64) -> bool {
 /// A segment's data past the end of a file cut short is not there: its
 /// pages wholly past the end raise SIGBUS. A segment whose first page is
 /// below the address space's `mmap_min_addr`, unless `map_low`, is not
-/// mapped, and the image fails, as Linux's `elf_map` gets `EPERM` from
-/// `cap_mmap_addr` past exec's point of no return. Returns the load base,
-/// the end of the highest segment, and whether a segment's `padzero` faults
-/// or it was not mapped ([`LoadedImage::fails`]).
+/// mapped, nor is any after it, and the image fails, as Linux's `elf_map`
+/// gets `EPERM` from `cap_mmap_addr` past exec's point of no return and
+/// `load_elf_binary` stops there. Returns the load base, the end of the
+/// highest segment, whether a segment's `padzero` faults or one was not
+/// mapped ([`LoadedImage::fails`]), and whether one was not mapped.
 fn map_segments(
     bytes: &[u8],
     name: Option<&[u8]>,
@@ -282,7 +283,7 @@ fn map_segments(
     mem: &mut AddressSpace,
     (dynamic_base, map_low): (u64, bool),
     keep: Option<&Keep>,
-) -> Result<(u64, u64, bool), LoadError> {
+) -> Result<(u64, u64, bool, bool), LoadError> {
     let base = if info.kind == elf::ET_DYN {
         dynamic_base
     } else {
@@ -305,8 +306,7 @@ fn map_segments(
         }
         let page_start = GuestAddr(start).page_align_down();
         if !map_low && page_start.0 < mem.min_addr() {
-            fails = true;
-            continue;
+            return Ok((base, highest, true, true));
         }
         let page_end = GuestAddr(end)
             .page_align_up()
@@ -369,7 +369,7 @@ fn map_segments(
         }
         highest = highest.max(end);
     }
-    Ok((base, highest, fails))
+    Ok((base, highest, fails, false))
 }
 
 /// The part of the executable that its segments' file pages lie in, and its
@@ -718,7 +718,7 @@ fn load_image(
         })
     };
     let own = name.map_or((0, 0), identity);
-    let (base, highest, mut fails) = map_segments(
+    let (base, highest, mut fails, refused) = map_segments(
         bytes,
         name,
         own,
@@ -735,7 +735,8 @@ fn load_image(
     let program_entry = GuestAddr(base.wrapping_add(info.entry));
     let mut entry_point = program_entry;
     let mut interpreter_at = 0;
-    if let Some((path, file, parsed, keep)) = interpreter {
+    // A refused segment ends the loading: no interpreter is mapped.
+    if let Some((path, file, parsed, keep)) = interpreter.filter(|_| !refused) {
         let top = paludarium_mmu::DEFAULT_MMAP_TOP;
         let wanted = match mem.bottom_up() {
             // The legacy layout maps it upward from its base, as any other
@@ -743,7 +744,7 @@ fn load_image(
             Some(base) => interpreter_low(&parsed, mem, base)?,
             None => interpreter_base(&parsed, top)?,
         };
-        let (at, _, interpreter_fails) = map_segments(
+        let (at, _, interpreter_fails, _) = map_segments(
             &file,
             Some(&path),
             identity(&path),

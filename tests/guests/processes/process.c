@@ -16570,8 +16570,9 @@ static int tl_reaches_max(int id, clockid_t clock) {
 /* A POSIX timer's signal that would be dropped as ignored: a periodic
  * timer's is kept aside until sigaction no longer ignores it, then queued
  * again; a one-shot timer's, or one of a timer set again since, is dropped
- * (Linux's ignored_list, posixtimer_sig_ignore and _unignore). The interval
- * is long, so that no second expiry comes while the case runs. */
+ * (Linux's signal->ignored_posix_timers, posixtimer_sig_ignore and
+ * _unignore). The interval is long, so that no second expiry comes while
+ * the case runs. */
 static void ti_handler(int sig) { (void)sig; }
 static void ti_action(void (*handler)(int)) {
     struct sigaction sa;

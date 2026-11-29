@@ -7123,7 +7123,7 @@ kernel.
   is lost if the thread has exited. A periodic timer's signal that would be
   dropped as ignored, as it is sent or as `sigaction` makes it ignored, is
   kept aside with its later expiries counted as overruns, as Linux's
-  `ignored_list`. It is queued again when `sigaction` replaces `SIG_IGN`;
+  `signal->ignored_posix_timers`. It is queued again when `sigaction` replaces `SIG_IGN`;
   one ignored by default goes back at its timer's next expiry. A one-shot
   timer's is dropped, and so is one kept aside when its timer is set again or
   deleted. A timer on `CLOCK_PROCESS_CPUTIME_ID`

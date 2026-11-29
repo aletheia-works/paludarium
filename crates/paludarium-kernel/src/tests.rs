@@ -2898,7 +2898,8 @@ fn take_signal(f: &mut Fixture, number: u64) -> Result<i32, u64> {
 }
 /// A periodic timer's signal that would be dropped as ignored is kept
 /// aside, counting the expiries after it as overruns, and is queued again
-/// once `sigaction` no longer ignores it, as Linux's `ignored_list` does.
+/// once `sigaction` no longer ignores it, as Linux's
+/// `signal->ignored_posix_timers` does.
 #[test]
 fn posix_timer_ignored_signal_is_kept_aside_until_unignored() {
     let mut f = fixture();

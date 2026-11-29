@@ -46,7 +46,7 @@ pub(crate) struct PosixTimer {
     /// Expirations missed while the previous signal was still pending.
     pub overrun: i32,
     /// Its signal, kept aside while it is ignored, with that signal's
-    /// overrun: Linux's `ignored_list`, which takes a periodic timer's
+    /// overrun: Linux's `signal->ignored_posix_timers`, which takes a periodic timer's
     /// signal that would be dropped as ignored, as it is sent or as
     /// `sigaction` makes it ignored, until `sigaction` no longer ignores it
     /// ([`Timers::take_aside`]).

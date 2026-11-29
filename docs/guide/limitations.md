@@ -1200,7 +1200,12 @@ verified.
   no thread to look, they send none.
 - **A POSIX timer's signal, in part**: a timer on a clock of real time
   sends to the process's leader first, where Linux's `posixtimer_get_target`
-  sends to a thread of the process that its interrupt finds running.
+  sends to a thread of the process that its interrupt finds running. A
+  thread-directed timer signal that another thread has already taken into its
+  own state is dropped when `sigaction` makes it ignored, where Linux keeps a
+  periodic timer's aside. A signal still pending when `timer_settime` sets its
+  timer again is delivered, where Linux drops it at delivery
+  (`it_signal_seq`).
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

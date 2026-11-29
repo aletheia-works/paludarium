@@ -191,8 +191,9 @@ pub(super) fn register_task_restrictions(
     if c.process.io_uring_restrictions.is_some() {
         return Err(Errno::EPERM);
     }
-    let no_new_privs = c.processes.status_of(c.process.pid).2;
-    if !no_new_privs && c.process.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0 {
+    if !c.process.no_new_privs
+        && c.process.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
+    {
         return Err(Errno::EACCES);
     }
     if count != 1 {

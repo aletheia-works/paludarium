@@ -503,7 +503,6 @@ pub(crate) fn sys_seccomp(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         tid: c.tid,
         mem: c.mem,
         group: c.group,
-        processes: c.processes,
         files: Some((&mut *c.files, c.host)),
     };
     Outcome::Return(
@@ -518,7 +517,6 @@ pub(crate) struct Caller<'a> {
     pub tid: u32,
     pub mem: &'a AddressSpace,
     pub group: &'a crate::ThreadGroup,
-    pub processes: &'a crate::processes::Processes,
     /// Its files and host, which a listener needs; prctl, which makes
     /// none, has neither.
     pub files: Option<(&'a mut Files, &'a dyn paludarium_host::Host)>,
@@ -611,8 +609,9 @@ fn set_filter(c: &mut Caller<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
     if len == 0 || len > bpf_classic::MAX_INSNS {
         return Err(Errno::EINVAL);
     }
-    let no_new_privs = c.processes.status_of(c.state.pid).2;
-    if !no_new_privs && c.state.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0 {
+    if !c.state.no_new_privs
+        && c.state.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
+    {
         return Err(Errno::EACCES);
     }
     if at == 0 {
@@ -734,6 +733,9 @@ fn attach(
     c.state.seccomp = new.clone();
     if flags & FLAG_TSYNC != 0 {
         threads.assign_all(&new);
+        if c.state.no_new_privs {
+            c.group.sync_no_new_privs();
+        }
         threads.syncs += 1;
         c.group.seccomp_synced(threads.syncs);
         c.state.seccomp_sync = threads.syncs;

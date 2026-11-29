@@ -3247,6 +3247,37 @@ fn prctl_keeps_death_signal_dumpable_and_no_new_privs() {
     assert_eq!(f.ret(157, &[9999]), errno(Errno::EINVAL));
 }
 #[test]
+fn no_new_privs_is_the_tasks_until_a_tsync_gives_it_to_every_one() {
+    let mut f = fixture();
+    let fresh = |f: &mut Fixture| {
+        let own = std::mem::replace(
+            &mut f.thread.state,
+            ThreadState {
+                pid: 1,
+                ..ThreadState::default()
+            },
+        );
+        let seen = f.ret(157, &[39, 0, 0, 0, 0]);
+        f.thread.state = own;
+        seen
+    };
+    assert_eq!(f.ret(157, &[38, 1, 0, 0, 0]), 0);
+    assert_eq!(f.ret(157, &[39, 0, 0, 0, 0]), 1);
+    // Another task's state, without the flag, does not have it.
+    assert_eq!(fresh(&mut f), 0);
+    // A filter that allows everything, with SECCOMP_FILTER_FLAG_TSYNC, by
+    // the task that has it gives it to every task as it next enters.
+    f.mem
+        .write(GuestAddr(DATA), &[6, 0, 0, 0, 0, 0, 0xff, 0x7f])
+        .unwrap();
+    let mut fprog = [0u8; 16];
+    fprog[0] = 1;
+    fprog[8..].copy_from_slice(&DATA.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x100), &fprog).unwrap();
+    assert_eq!(f.ret(317, &[1, 1, DATA + 0x100]), 0);
+    assert_eq!(fresh(&mut f), 1);
+}
+#[test]
 fn statfs_and_the_generated_mount_table() {
     let mut f = fixture();
     let (path, buf, mounts, empty) = (DATA, DATA + 0x100, DATA + 0x200, DATA + 0x240);

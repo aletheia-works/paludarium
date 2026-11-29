@@ -401,7 +401,8 @@ fn text(task: &Task, entry: TaskEntry, reader: &crate::users::UserNs) -> Option<
             blocked: public.blocked,
             ignored,
             caught,
-            no_new_privs: task.view.no_new_privs,
+            // The task's own, or every task's after a TSYNC gave it.
+            no_new_privs: public.no_new_privs || task.view.group.no_new_privs(),
             seccomp: public.seccomp,
             credentials: &public.credentials,
             reader,

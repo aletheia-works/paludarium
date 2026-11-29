@@ -7264,8 +7264,12 @@ kernel.
   `SECBIT_NO_CAP_AMBIENT_RAISE` refuses it), all per thread,
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
-  `/proc/<pid>/timerslack_ns`), `PR_SET_NO_NEW_PRIVS` and `PR_SET_SECCOMP` (see seccomp below)
-  with their `PR_GET_*`, and Yama's `PR_SET_PTRACER`, which reads no other
+  `/proc/<pid>/timerslack_ns`), `PR_SET_NO_NEW_PRIVS` (per thread: a
+  thread or process the thread makes starts with it, `execve` keeps it, and
+  a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock
+  `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread that has it gives it to every
+  other thread; `/proc/<pid>/task/<tid>/status` shows each thread's) and
+  `PR_SET_SECCOMP` (see seccomp below) with their `PR_GET_*`, and Yama's `PR_SET_PTRACER`, which reads no other
   argument: 0 clears it, `PR_SET_PTRACER_ANY` (or -1 as an `int`) lets any
   process attach, and another value, taken as an `int`, names a task in the
   caller's PID namespace (`EINVAL` for none) whose process, and its

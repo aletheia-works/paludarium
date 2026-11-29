@@ -40,20 +40,23 @@ fn cases_are_listed_once_in_order() {
     let source = include_str!("diff_processes.rs");
     let list = source
         .split_once("    cases!(\n")
-        .unwrap()
+        .expect("no `    cases!(` line")
         .1
         .split_once("\n    );\n")
-        .unwrap()
+        .expect("no `    );` line after `cases!(`")
         .0;
+    // `name => ("mode", "binary"),` or `..., root),`.
+    let parse = |line: &'static str| {
+        let (name, rest) = line.trim_start().split_once(" => (\"")?;
+        let (mode, rest) = rest.split_once("\", \"")?;
+        let (binary, root) = rest.split_once('"')?;
+        (root == ")," || root == ", root),").then_some((name, (mode, binary)))
+    };
     let entries: Vec<_> = list
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| {
-            let (name, rest) = line.trim_start().split_once(" => (\"").unwrap();
-            let (mode, rest) = rest.split_once("\", \"").unwrap();
-            let (binary, root) = rest.split_once('"').unwrap();
-            assert!(root == ")," || root == ", root),", "{line}");
-            (name, (mode, binary))
+            parse(line).unwrap_or_else(|| panic!("a `cases!` line that is not an entry: {line:?}"))
         })
         .collect();
     assert!(entries.len() > 600, "{}", entries.len());

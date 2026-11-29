@@ -5837,6 +5837,8 @@ impl Kernel {
             // exec keeps the seccomp mode and filters.
             seccomp: std::mem::take(&mut thread.state.seccomp),
             seccomp_sync: thread.state.seccomp_sync,
+            // And PR_SET_NO_NEW_PRIVS, which nothing clears.
+            no_new_privs: thread.state.no_new_privs,
             // And the task's ptrace state: the call it is in, its ID before,
             // the syscall-exit stop to come.
             ptrace: std::mem::take(&mut thread.state.ptrace),

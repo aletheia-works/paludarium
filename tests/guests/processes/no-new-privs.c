@@ -1,6 +1,6 @@
 /* PR_SET_NO_NEW_PRIVS is a task's, as Linux keeps it: the thread that sets
- * it has it, its other threads do not, and a thread or process it makes
- * starts with it. A seccomp filter installed with SECCOMP_FILTER_FLAG_TSYNC,
+ * it has it, its other threads do not, a thread or process it makes starts
+ * with it, and exec keeps it. A seccomp filter installed with SECCOMP_FILTER_FLAG_TSYNC,
  * or a Landlock domain with LANDLOCK_RESTRICT_SELF_TSYNC, by a thread that
  * has it gives it to every other thread. Each part runs in a child of its
  * own, as the flag cannot be cleared. */
@@ -88,7 +88,12 @@ static void *setter(void *arg) {
         pthread_create(&t, NULL, made, &setter_saw[1]);
         pthread_join(t, NULL);
         pid_t pid = fork();
-        if (pid == 0) _exit(got() == 1 ? 7 : 8);
+        /* Through an exec too. */
+        if (pid == 0) {
+            char *args[] = {"no-new-privs", "no-new-privs-exec", NULL};
+            execv("/proc/self/exe", args);
+            _exit(9);
+        }
         int status = 0;
         waitpid(pid, &status, 0);
         setter_saw[2] = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -115,7 +120,7 @@ static void part(int which) {
             pthread_create(&u, NULL, made, &other);
             pthread_join(u, NULL);
             printf("own setter=%d main=%d main-shown=%d main-made=%d setter-made=%d "
-                   "setter-forked=%d\n",
+                   "setter-forked-exec=%d\n",
                    setter_saw[0], got(), shown(main_tid), other, setter_saw[1], setter_saw[2]);
         } else {
             printf("%s setter=%d synced=%d main=%d main-shown=%d\n",
@@ -163,6 +168,7 @@ static void part_shown(void) {
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
+    if (!strcmp(mode, "no-new-privs-exec")) return got() == 1 ? 7 : 8;
     if (strcmp(mode, "no-new-privs")) return 99;
     part(1);
     part(2);

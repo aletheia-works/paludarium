@@ -24680,8 +24680,9 @@ static int proc_cgroup_ids_case(void) {
    they become the leader's. The list is in the order the children came to
    the thread, so a thread's child that comes to the leader when the thread
    ends, and an orphan that comes to a subreaper, follow the children made
-   before. The process's directory has no children file, and only it has
-   timerslack_ns. */
+   before, and a wait for any child takes them in that order too. With
+   __WNOTHREAD a wait sees only the calling thread's children. The process's
+   directory has no children file, and only it has timerslack_ns. */
 static int pc_has(const char *text, pid_t pid) {
     char word[24];
     snprintf(word, sizeof word, "%d ", pid);
@@ -24738,6 +24739,29 @@ static void *pc_order_thread(void *unused) {
 }
 static pid_t pc_kid;
 static char pc_thread_text[128];
+/* Ends both, waits until both have exited, and gives whichever a wait for
+   any child takes first: 1 for first, 2 for second. */
+static int pc_first_waited(pid_t first, pid_t second) {
+    siginfo_t info;
+    kill(first, SIGKILL);
+    kill(second, SIGKILL);
+    waitid(P_PID, first, &info, WEXITED | WNOWAIT);
+    waitid(P_PID, second, &info, WEXITED | WNOWAIT);
+    memset(&info, 0, sizeof info);
+    if (waitid(P_ALL, 0, &info, WEXITED | WNOWAIT)) return -errno;
+    return info.si_pid == first ? 1 : info.si_pid == second ? 2 : 0;
+}
+static pid_t pc_own;
+static void *pc_own_thread(void *unused) {
+    (void)unused;
+    char byte = 0;
+    pc_own = fork();
+    if (pc_own == 0) _exit(0);
+    siginfo_t info;
+    waitid(P_PID, pc_own, &info, WEXITED | WNOWAIT);
+    if (write(pc_ready[1], &byte, 1) != 1 || read(pc_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
+}
 static void *pc_thread(void *unused) {
     (void)unused;
     pc_kid = fork();
@@ -24848,9 +24872,36 @@ static int proc_children_case(void) {
     printf("order: pids=%d orphan after later child=%d first child first=%d\n", orphan < after,
            pc_before(ci_text, after, orphan), pc_before(ci_text, a, later));
     prctl(PR_SET_CHILD_SUBREAPER, 0);
-    pid_t ended[] = {a, pc_kid, pc_late, later, orphan, after};
-    for (int i = 0; i < 6; i++) kill(ended[i], SIGKILL);
-    for (int i = 0; i < 6; i++) waitpid(ended[i], NULL, 0);
+    int moved = pc_first_waited(later, pc_late);
+    waitpid(later, NULL, 0);
+    waitpid(pc_late, NULL, 0);
+    int orphaned = pc_first_waited(after, orphan);
+    waitpid(after, NULL, 0);
+    waitpid(orphan, NULL, 0);
+    printf("wait: leader's before thread's=%d later child before orphan=%d\n", moved, orphaned);
+    /* __WNOTHREAD (0x20000000): another thread's exited child is not the
+       caller's until that thread ends. */
+    if (pthread_create(&thread, NULL, pc_own_thread, NULL)) return 89;
+    if (read(pc_ready[0], &byte, 1) != 1) return 90;
+    memset(&info, 0, sizeof info);
+    errno = 0;
+    int own = waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT | 0x20000000);
+    printf("wnothread: thread's child=%d errno=%d", own, errno);
+    memset(&info, 0, sizeof info);
+    own = waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT);
+    printf(" without=%d found=%d", own, info.si_pid == pc_own);
+    if (write(pc_go[1], &byte, 1) != 1) return 91;
+    pthread_join(thread, NULL);
+    /* The thread's exit gives its child to the leader, in its own time. */
+    for (int i = 0; i < 2000; i++) {
+        memset(&info, 0, sizeof info);
+        if (!waitid(P_PID, pc_own, &info, WEXITED | WNOHANG | WNOWAIT | 0x20000000) && info.si_pid) break;
+        usleep(1000);
+    }
+    printf(" after its thread=%d\n", info.si_pid == pc_own);
+    pid_t ended[] = {a, pc_kid, pc_own};
+    for (int i = 0; i < 3; i++) kill(ended[i], SIGKILL);
+    for (int i = 0; i < 3; i++) waitpid(ended[i], NULL, 0);
     return 0;
 }
 

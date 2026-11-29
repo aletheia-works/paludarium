@@ -1343,8 +1343,10 @@ mod process {
             let a = processes.clone();
             let b = processes.clone();
             let (one, two) = (space.clone(), space.clone());
-            let first = scope.spawn(move || a.reap(1, &one, crate::processes::Wanted::Any, EXITS));
-            let second = scope.spawn(move || b.reap(1, &two, crate::processes::Wanted::Any, EXITS));
+            let first = scope
+                .spawn(move || a.reap((1, 1, false), &one, crate::processes::Wanted::Any, EXITS));
+            let second = scope
+                .spawn(move || b.reap((1, 1, false), &two, crate::processes::Wanted::Any, EXITS));
             [first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(

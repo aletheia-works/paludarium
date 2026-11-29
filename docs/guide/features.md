@@ -7448,6 +7448,14 @@ kernel.
   `RLIMIT_NICE` soft limit; otherwise it is `EACCES`. The threads it may
   change do change, and the call then reports the last refusal.
 
+- A wait for any of its children (`wait4` with -1, `waitid` with `P_ALL`, or
+  a process group) looks through them as Linux's `do_wait` does: the calling
+  thread's children first, in the order they came to it (as its `children`
+  file lists them), then each other thread's in turn. With `__WNOTHREAD` it
+  looks only at the calling thread's children, so another thread's child
+  can be waited for only once that thread has ended and its children are
+  the first live thread's.
+
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
   when no child is reported, even on an error, and an exited child cannot be
   waited for without `WEXITED` or `WCONTINUED` (`ECHILD`). A stop and a

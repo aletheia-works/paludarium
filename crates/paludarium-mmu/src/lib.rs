@@ -1003,8 +1003,9 @@ pub mod scan {
     /// `UFFDIO_REGISTER_MODE_WP` with `UFFD_FEATURE_WP_ASYNC`, and either
     /// not anonymous or with `UFFD_FEATURE_WP_UNPOPULATED`.
     pub const WPALLOWED: u64 = 1 << 0;
-    /// In a VMA registered for write protection, the page is not
-    /// write-protected.
+    /// The page is not write-protected: an empty entry, or a present page
+    /// or marker without uffd-wp; where there is no page table, only in a
+    /// VMA registered for write protection.
     pub const WRITTEN: u64 = 1 << 1;
     /// A file's page or shared memory's.
     pub const FILE: u64 = 1 << 2;
@@ -1020,12 +1021,9 @@ pub mod scan {
     pub const SOFT_DIRTY: u64 = 1 << 7;
     /// A guard region's page.
     pub const GUARD: u64 = 1 << 8;
-    /// Linux master's: the page was not read-protected by a `userfaultfd`
-    /// registered for read-write protection, which there is none of.
-    pub const ACCESSED: u64 = 1 << 9;
-    /// Every category a request may name (Linux master's
+    /// Every category a request may name (Linux 7.0's
     /// `PM_SCAN_CATEGORIES`).
-    pub const ALL: u64 = (1 << 10) - 1;
+    pub const ALL: u64 = (1 << 9) - 1;
 }
 
 /// A `PAGEMAP_SCAN` request as Linux's `do_pagemap_scan` keeps it through
@@ -4202,19 +4200,19 @@ impl AddressSpaceData {
         }
         (entry, false)
     }
-    /// The categories of the page at `page` in a VMA registered for write
-    /// protection or not (`wp`), as Linux master's `pagemap_page_category`
-    /// gives them, its VMA's aside: an empty entry is only written in such
-    /// a VMA; a present page and a marker are written there unless
-    /// write-protected, a present page is a file's as [`Self::pagemap`]
-    /// says, and a guard marker is a guard's.
-    fn scan_category(&self, directory: &Directory, page: u64, wp: bool) -> u64 {
+    /// The categories of the page at `page`, as the CI runners' Linux 7.0
+    /// `pagemap_page_category` gives them (with the stable fix 07b4377bdbe7),
+    /// its VMA's aside: an empty entry is written, in any VMA; a present
+    /// page and a marker are written unless write-protected, a present page
+    /// is a file's as [`Self::pagemap`] says, and a guard marker is a
+    /// guard's.
+    fn scan_category(&self, directory: &Directory, page: u64) -> u64 {
         let (entry, zero) = self.pagemap_entry(directory, page);
         let mut categories = 0;
         if entry & (pagemap::PRESENT | pagemap::SWAP) == 0 {
-            return if wp { scan::WRITTEN } else { 0 };
+            return scan::WRITTEN;
         }
-        if wp && entry & pagemap::UFFD_WP == 0 {
+        if entry & pagemap::UFFD_WP == 0 {
             categories |= scan::WRITTEN;
         }
         if entry & pagemap::SOFT_DIRTY != 0 {
@@ -4335,7 +4333,7 @@ impl AddressSpaceData {
                         page = next_page;
                         continue;
                     }
-                    let categories = vma | self.scan_category(&directory, page, wp);
+                    let categories = vma | self.scan_category(&directory, page);
                     if scan.matches(categories) {
                         let mut next = next_page;
                         let result = output.output(scan, categories, page, &mut next);

@@ -123,7 +123,7 @@ kernel.
 | I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` and the sender's pidfd with `SCM_PIDFD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` and the sender's pidfd with `SCM_PIDFD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -822,7 +822,13 @@ kernel.
   what it sends then give that name. A stream or packet socket of a pair
   connects no more (`EISCONN` once a listener has the name), and a
   datagram one connects elsewhere or to `AF_UNSPEC` as any datagram socket
-  does, disconnecting from the other end as above.
+  does, disconnecting from the other end as above. As in Linux 7.0's
+  `__sys_socketpair`, the type's flags are checked (`EINVAL`), both
+  descriptors taken (`EMFILE`) and their numbers stored one at a time
+  (`EFAULT`, perhaps after the first) before the sockets are made. So a
+  family, protocol or type that has none is refused only after that, and
+  the numbers stay in the array (Linux master differs:
+  [limitations](./limitations)). The protocol is 0 or `PF_UNIX`.
 
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
@@ -834,7 +840,12 @@ kernel.
   The other flags have no effect, as on Linux. Their address is the name
   the sending socket has as it is read, even once that socket has gone, as
   Linux's `unix_copy_addr`, cut to the room given but with its whole
-  length; an unnamed socket's has length 0.
+  length; an unnamed socket's has length 0. As in `move_addr_to_user`, the
+  length is written before the address, so an address that runs into an
+  unmapped page is written up to it after its whole length, and the call
+  gives `EFAULT` with the data taken. A control message is written field by field and then a word
+  at a time, as `put_cmsg` does, up to the store that faults. A message
+  that faults is not counted in `msg_controllen`.
 
 - `sendmmsg` and `recvmmsg` send and receive each message of their vector
   as `sendmsg` and `recvmsg` do, on any socket, writing its byte count to
@@ -4926,10 +4937,10 @@ kernel.
 - `children` (0444) of a thread lists, each followed by a space, the
   processes it made that are not yet reaped, zombies too, as Linux's
   `children_seq_show`; a child whose maker has ended is its process's first
-  thread's, as `forget_original_parent` gives it to that one. They are in PID
-  order, where Linux's are in the order they came to the thread, which
-  differs once PIDs wrap or an orphan is given to the process. The process's
-  own directory has none.
+  thread's, as `forget_original_parent` gives it to that one. They are in the
+  order they came to the thread, as Linux's list is: a child moved from a
+  thread that ended, or an orphan given to the process, comes after the
+  children already there. The process's own directory has none.
 
 - `projid_map` (0644) reads and takes the project IDs of the task's user
   namespace as `uid_map` does (above), but a write needs no capability and
@@ -5604,15 +5615,17 @@ kernel.
   from the end it is `EINVAL`. It cannot be written (`EINVAL`, `EBADF` on a
   descriptor open only for reading).
   Its ioctl `PAGEMAP_SCAN` finds the pages of a range by their categories, as
-  Linux master's `do_pagemap_scan` does:
+  the CI runners' Linux 7.0 `do_pagemap_scan` does, with its stable fixes:
   - The categories are `PAGE_IS_WPALLOWED`, `WRITTEN`, `FILE`, `PRESENT`,
     `SWAPPED` (a guard, poison or uffd-wp marker), `PFNZERO`, `SOFT_DIRTY`
     and `GUARD`, from the same state as the entries.
     - `PAGE_IS_WPALLOWED`: the VMA is registered for write protection by a
       `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`, and is not private
       anonymous memory or has `UFFD_FEATURE_WP_UNPOPULATED`.
-    - `PAGE_IS_WRITTEN`: in a VMA registered for write protection, a page
-      that is not write-protected, an empty one too.
+    - `PAGE_IS_WRITTEN`: a page that is not write-protected, in any VMA:
+      an empty one, and a present page or marker without uffd-wp. A range
+      with no page table is written only in a VMA registered for write
+      protection.
   - A page is matched by `category_mask`, `category_anyof_mask` and
     `category_inverted`, and reported with the categories of `return_mask`.
     Pages that meet with the same categories are joined into one region.
@@ -5628,8 +5641,8 @@ kernel.
     and categories (`EINVAL`), a start on a page boundary (`EINVAL`), the
     range and the buffer in user space (`EFAULT`), and a buffer for a
     length (`EINVAL`).
-  - Any other ioctl is `ENOTTY`, and a scan once the address space is gone
-    is `ESRCH`.
+  - Any other ioctl is `EINVAL`, and a scan once the address space is gone
+    finds no pages.
 
 - `/proc/<pid>/mem` (mode 0600, size 0, a thread's too) reads and writes
   the task's memory at the address its position gives, as Linux's `mem_rw`

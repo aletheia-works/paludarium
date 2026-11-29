@@ -105,7 +105,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 | 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
 | イベント | `eventfd`／`eventfd2`、`timerfd_create`／`timerfd_settime`／`timerfd_gettime`、`signalfd`／`signalfd4`、`inotify_init`／`inotify_init1`、`inotify_add_watch`、`inotify_rm_watch`、`fanotify_init`、`fanotify_mark`、`epoll_create`／`epoll_create1`、`epoll_ctl`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`io_uring_setup`、`io_uring_enter`、`io_uring_register`（下を参照） |
 | 非同期 I/O | `io_setup`、`io_destroy`、`io_submit`、`io_cancel`、`io_getevents`、`io_pgetevents`（下を参照） |
-| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
+| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
 | 乱数 | `getrandom` |
 
 - `readv`・`writev` とその位置指定版、`vmsplice`、`sendmsg`、`recvmsg` の `struct iovec` の配列は、
@@ -713,7 +713,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   送ったものがその名前を返します。ペアのストリームとパケットのソケットは、もう接続
   しません（その名前で待ち受けがあれば `EISCONN`）。データグラムのソケットは、ほかの
   データグラムのソケットと同じく、別のソケットや `AF_UNSPEC` へ接続し直し、上と同じく
-  もう一方の端との接続を切ります。
+  もう一方の端との接続を切ります。Linux 7.0 の `__sys_socketpair` と同じく、ソケットを作る前に、
+  種類のフラグを確かめ（`EINVAL`）、2 つのディスクリプタを取り（`EMFILE`）、その番号を
+  1 つずつ書きます（`EFAULT`。1 つ目は書かれていることがあります）。なので、ソケットの
+  ないファミリーやプロトコル、種類はそのあとで断られ、配列には番号が残ります（Linux master
+  とは違います。[制限](./limitations)）。プロトコルは 0 か `PF_UNIX` です。
 
 - `recvmsg` と `recvfrom` は、Linux の AF_UNIX のソケットと同じくフラグを扱います。
   `MSG_PEEK` はデータを残し、受け渡すディスクリプタの写しを渡します。`MSG_WAITALL` は、
@@ -725,7 +729,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   Linux と同じく何もしません。これらが返すアドレスは、Linux の `unix_copy_addr` と
   同じく、読んだときに送ったソケットが持っている名前で、そのソケットがなくなったあとも
   同じです。渡された場所に収まる分だけ書き、長さは全体の長さです。名前のないソケットの
-  アドレスの長さは 0 です。
+  アドレスの長さは 0 です。`move_addr_to_user` と同じく、長さをアドレスより先に書くので、
+  マップされていないページにかかるアドレスは、全体の長さを書いたあとでその前まで書き、
+  データを受け取ったうえで `EFAULT` を返します。制御メッセージは `put_cmsg` と同じく、
+  フィールドごとに、続いて 1 ワードずつ、フォールトする書き込みの前まで書きます。
+  フォールトしたメッセージは `msg_controllen` に数えません。
 
 - `sendmmsg` と `recvmmsg` は、Linux の `__sys_sendmmsg` と `do_recvmmsg` と同じく、ベクターの
   メッセージを 1 つずつ `sendmsg` と `recvmsg` と同じように送受信し（どのソケットでも）、
@@ -4201,8 +4209,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - スレッドの `children`（0444）は、Linux の `children_seq_show` と同じく、そのスレッドが
   作ってまだ回収されていないプロセス（ゾンビも）を、それぞれの後ろに空白を付けて並べます。
   作り手の終わった子は、`forget_original_parent` が渡すのと同じく、プロセスの最初の
-  スレッドのものです。並びは PID の順で、Linux はスレッドに来た順なので、PID が一回りした
-  ときと、孤児がプロセスに渡されたときに違います。プロセス自身のディレクトリにはありません。
+  スレッドのものです。並びは Linux のリストと同じくスレッドに来た順で、終わったスレッドから
+  移った子や、プロセスに渡された孤児は、すでにいる子の後に並びます。プロセス自身の
+  ディレクトリにはありません。
 
 - `projid_map`（0644）は、タスクのユーザーの名前空間のプロジェクト ID を `uid_map`
   （前述）と同じく読み、書き込みを受けます。ただし、Linux の `proc_projid_map_write` と同じく
@@ -4772,16 +4781,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   返しません。`lseek` は Linux の `mem_lseek` と同じく、始めか今の位置からどの位置にも
   動かせ、負の位置にもなります。そこからの `read` は `EINVAL` です。終わりからは
   `EINVAL` です。書き込めません（`EINVAL`。読むためだけに開いたディスクリプタでは `EBADF`）。
-  その ioctl の `PAGEMAP_SCAN` は、Linux master の `do_pagemap_scan` と同じく、範囲の
-  ページを種類で探します。
+  その ioctl の `PAGEMAP_SCAN` は、CI のランナーの Linux 7.0 の `do_pagemap_scan` と
+  同じく（その stable の修正も含みます）、範囲のページを種類で探します。
   - 種類は `PAGE_IS_WPALLOWED`、`WRITTEN`、`FILE`、`PRESENT`、`SWAPPED`（ガード、
     ポイズン、uffd-wp のマーカー）、`PFNZERO`、`SOFT_DIRTY`、`GUARD` で、エントリーと
     同じ状態から決まります。
     - `PAGE_IS_WPALLOWED`：VMA が `UFFD_FEATURE_WP_ASYNC` を持つ `userfaultfd` に
       書き込み保護で登録されていて、プライベートな匿名メモリでないか、
       `UFFD_FEATURE_WP_UNPOPULATED` を持ちます。
-    - `PAGE_IS_WRITTEN`：書き込み保護に登録された VMA の中で、書き込み保護されて
-      いないページです。空のページも含みます。
+    - `PAGE_IS_WRITTEN`：どの VMA でも、書き込み保護されていないページです。空の
+      ページと、uffd-wp のない存在するページやマーカーです。ページテーブルのない
+      範囲は、書き込み保護に登録された VMA の中でだけ書き込まれています。
   - ページは `category_mask`、`category_anyof_mask`、`category_inverted` で選ばれ、
     `return_mask` の種類で知らされます。同じ種類で接するページは 1 つの領域に
     まとまります。
@@ -4794,7 +4804,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - 要求は `pagemap_scan_get_args` と同じく確かめます。大きさ、フラグ、種類
     （`EINVAL`）、ページの区切りから始まること（`EINVAL`）、範囲とバッファーが
     ユーザー空間にあること（`EFAULT`）、長さがあればバッファーがあること（`EINVAL`）です。
-  - ほかの ioctl は `ENOTTY` で、アドレス空間がなくなったあとのスキャンは `ESRCH` です。
+  - ほかの ioctl は `EINVAL` で、アドレス空間がなくなったあとのスキャンはページを
+    見つけません。
 
 - `/proc/<pid>/mem`（モード 0600、大きさ 0。スレッドのものも）は、Linux の `mem_rw` が
   `FOLL_FORCE` 付きの `access_remote_vm` でするのと同じく、位置が示すアドレスでタスクの

@@ -1932,6 +1932,77 @@ static int case_scan(void) {
     return 0;
 }
 
+/* Where Linux 7.0 and master differ: which pages are written outside a VMA
+   registered for write protection and in one without WP_UNPOPULATED,
+   PAGE_IS_ACCESSED, an unknown ioctl, and a scan once the address space is
+   gone. */
+static int case_scan_written(void) {
+    int pm = open("/proc/self/pagemap", O_RDONLY);
+    struct page_region vec[8];
+    const uint64_t kinds = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN | PAGE_IS_PRESENT;
+    char *a = anon(3 * PAGE);
+    a[0] = 'a';
+    volatile char c = a[PAGE];
+    (void)c;
+    struct pm_scan_arg r = scan_arg(a, 3 * PAGE, vec, 8);
+    r.category_anyof_mask = kinds;
+    r.return_mask = kinds;
+    scan_show("unregistered", pm, a, &r);
+    printf("unknown ioctl: %s\n", err(ioctl(pm, _IO('f', 0x20), 0)));
+    r.return_mask = 1 << 9;
+    scan_show("accessed", pm, a, &r);
+
+    pid_t child = fork();
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/pagemap", child);
+    int gone = open(path, O_RDONLY);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    r = scan_arg(a, 3 * PAGE, vec, 8);
+    r.category_anyof_mask = kinds;
+    r.return_mask = kinds;
+    scan_show("gone", gone, a, &r);
+    close(gone);
+
+    int fd = ready(O_NONBLOCK, UFFD_FEATURE_WP_ASYNC);
+    if (fd < 0)
+        return 0;
+    char *w = anon(3 * PAGE);
+    w[0] = 'w';
+    printf("register: %s\n", err(reg(fd, w, 3 * PAGE, UFFDIO_REGISTER_MODE_WP, NULL)));
+    printf("protect: %s\n", err(protect(fd, w, 3 * PAGE, UFFDIO_WRITEPROTECT_MODE_WP)));
+    r = scan_arg(w, 3 * PAGE, vec, 8);
+    r.category_anyof_mask = kinds;
+    r.return_mask = kinds;
+    scan_show("empty", pm, w, &r);
+    w[0] = 'x';
+    scan_show("written", pm, w, &r);
+
+    /* A 2 MiB block of its own that no access gave a page table. */
+    char *big = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *h = (char *)(((uintptr_t)big + (2 << 20) - 1) & -(uintptr_t)(2 << 20));
+    printf("register hole: %s\n", err(reg(fd, h, 3 * PAGE, UFFDIO_REGISTER_MODE_WP, NULL)));
+    r = scan_arg(h, 3 * PAGE, vec, 8);
+    r.category_anyof_mask = kinds;
+    r.return_mask = kinds;
+    scan_show("hole", pm, h, &r);
+    r.flags = PM_SCAN_WP_MATCHING;
+    r.category_anyof_mask = 0;
+    r.category_mask = PAGE_IS_WRITTEN;
+    scan_show("protect hole", pm, h, &r);
+    r.flags = 0;
+    r.category_mask = 0;
+    r.category_anyof_mask = kinds;
+    scan_show("hole after", pm, h, &r);
+    close(fd);
+    close(pm);
+    return 0;
+}
+
 /* A thread that reads `want` messages of `fd`, which blocks. */
 struct events {
     int fd, want;
@@ -2739,6 +2810,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "userfaultfd-move")) return case_move();
     if (!strcmp(mode, "userfaultfd-events")) return case_events();
     if (!strcmp(mode, "userfaultfd-scan")) return case_scan();
+    if (!strcmp(mode, "userfaultfd-scan-written")) return case_scan_written();
     if (!strcmp(mode, "userfaultfd-major")) return case_major();
     printf("unknown mode %s\n", mode);
     return 2;

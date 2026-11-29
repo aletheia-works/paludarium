@@ -87,6 +87,14 @@ verified.
   `ksys_pwrite64` do for every file, where Linux master takes them for a
   file of unsigned offsets (`FOP_UNSIGNED_OFFSET`). This follows v7.0
   until the runners' kernel has master's change.
+- **`socketpair`'s array on a late failure**: the numbers are stored
+  before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
+  a family, protocol or type with no sockets, or one with no socket pairs,
+  leaves the numbers in the array, and an unwritable array is `EFAULT`
+  before those errors. Linux master (since its 65734bbe4a9f) stores them
+  only once both sockets are made. This follows v7.0, which the
+  differential tests compare, until the runners' kernel has master's
+  change.
 - **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: Linux
   master's `vfs_getattr_nosec` says every file knows it (since its
   f9e450420da2), where Linux 7.0's says it only for a file system with
@@ -100,16 +108,11 @@ verified.
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
-  - It follows Linux master where the CI runners' Linux 7.0 differs:
-    - A page is written (`PAGE_IS_WRITTEN`) only in a VMA registered for
-      write protection, where an empty page is written too. Linux 7.0
-      calls every present page and marker that is not write-protected
-      written, and no empty one.
-    - `PAGE_IS_ACCESSED` is taken. No page has it, as there is no read
-      protection.
-    - An unknown ioctl is `ENOTTY`, where Linux 7.0 gives `EINVAL`.
-    - A scan once the address space is gone is `ESRCH`, where Linux 7.0
-      finds no pages.
+  - It follows the CI runners' Linux 7.0 with its stable fixes, not
+    master's later changes: master calls a page written
+    (`PAGE_IS_WRITTEN`) only in a VMA registered for write protection,
+    takes `PAGE_IS_ACCESSED`, gives `ENOTTY` for an unknown ioctl and
+    `ESRCH` for a scan once the address space is gone.
   - No page is `PAGE_IS_HUGE`, as there are no huge pages.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
@@ -414,20 +417,21 @@ verified.
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
-  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`, and
-  `bpf`'s test runs, verifier log and map batches write the part before the
-  page that faults, as Linux's `copy_to_user` does. So do `read`, `readv`,
-  `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
-  giving the bytes copied and moving the file position by them alone; a seq
-  file keeps the rest for the next read. `/proc`'s `mem` and `pagemap` and
-  `/proc/sys`'s files give `EFAULT` before reading and keep their position.
-  When nothing fits, a `/proc` file of size 0 reads one byte to learn
-  whether any is left and then gives it back, so another thread reading the
-  same description at that moment can see its position step back; Linux
-  holds the position (`f_pos_lock`) for the whole read.
-  Other kinds of file, and most other calls, write their output whole or
-  not at all, so one that faults leaves the part before the fault
-  unwritten, where Linux has written it.
+  inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
+  `bpf`'s test runs, verifier log and map batches, AF_UNIX sockets'
+  `getsockopt`, and the addresses and control messages of `recvmsg` and
+  `recvfrom` write the part before the page that faults, as Linux's
+  `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
+  pipe or a regular file, `/proc`'s included, giving the bytes copied and
+  moving the file position by them alone; a seq file keeps the rest for the
+  next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
+  `EFAULT` before reading and keep their position. When nothing fits, a
+  `/proc` file of size 0 reads one byte to learn whether any is left and
+  then gives it back, so another thread reading the same description at
+  that moment can see its position step back; Linux holds the position
+  (`f_pos_lock`) for the whole read. Other kinds of file, and most other
+  calls, write their output whole or not at all, so one that faults leaves
+  the part before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   `execve`'s loader fills the pages of the program's segments

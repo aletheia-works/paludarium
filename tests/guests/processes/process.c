@@ -24677,8 +24677,11 @@ static int proc_cgroup_ids_case(void) {
 /* The proc-children case: /proc/<pid>/task/<tid>/children, the processes a
    thread made that are not yet reaped, zombies too, each followed by a
    space; a thread's own children are not its leader's until it ends, when
-   they become the leader's. The process's directory has no children file,
-   and only it has timerslack_ns. */
+   they become the leader's. The list is in the order the children came to
+   the thread, so a thread's child that comes to the leader when the thread
+   ends, and an orphan that comes to a subreaper, follow the children made
+   before. The process's directory has no children file, and only it has
+   timerslack_ns. */
 static int pc_has(const char *text, pid_t pid) {
     char word[24];
     snprintf(word, sizeof word, "%d ", pid);
@@ -24699,6 +24702,39 @@ static int pc_listed(const char *dir, const char *name) {
     while ((e = readdir(d))) found |= !strcmp(e->d_name, name);
     closedir(d);
     return found;
+}
+/* Whether pid first comes before pid second in a children list. */
+static int pc_before(const char *text, pid_t first, pid_t second) {
+    char word[24];
+    snprintf(word, sizeof word, " %d ", first);
+    char padded[sizeof ci_text + 2];
+    snprintf(padded, sizeof padded, " %s", text);
+    const char *at_first = strstr(padded, word);
+    snprintf(word, sizeof word, " %d ", second);
+    const char *at_second = strstr(padded, word);
+    return at_first && at_second && at_first < at_second;
+}
+/* Reads path until it lists pid, as a thread's or process's children move
+   in its exit after a join or wait may see it gone. */
+static void pc_read_with(const char *path, pid_t pid) {
+    for (int i = 0; i < 2000; i++) {
+        ci_read(path);
+        if (pc_has(ci_text, pid)) return;
+        usleep(1000);
+    }
+}
+static int pc_ready[2], pc_go[2];
+static pid_t pc_late;
+static void *pc_order_thread(void *unused) {
+    (void)unused;
+    char byte = 0;
+    pc_late = fork();
+    if (pc_late == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_ready[1], &byte, 1) != 1 || read(pc_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
 }
 static pid_t pc_kid;
 static char pc_thread_text[128];
@@ -24770,10 +24806,51 @@ static int proc_children_case(void) {
            pc_listed("/proc/self", "loginuid"), pc_listed("/proc/self", "sessionid"),
            pc_listed("/proc/self", "cgroup"), pc_listed("/proc/self", "cpuset"),
            pc_listed("/proc/self", "projid_map"));
-    kill(a, SIGKILL);
-    kill(pc_kid, SIGKILL);
-    waitpid(a, NULL, 0);
-    waitpid(pc_kid, NULL, 0);
+    /* A thread's child made before one of the leader's comes after it when
+       the thread ends. */
+    if (pipe(pc_ready) || pipe(pc_go)) return 82;
+    char byte = 0;
+    if (pthread_create(&thread, NULL, pc_order_thread, NULL)) return 83;
+    if (read(pc_ready[0], &byte, 1) != 1) return 84;
+    pid_t later = fork();
+    if (later == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_go[1], &byte, 1) != 1) return 85;
+    pthread_join(thread, NULL);
+    pc_read_with(path, pc_late);
+    printf("order: pids=%d thread's after leader's=%d\n", pc_late < later, pc_before(ci_text, later, pc_late));
+    /* An orphan comes to the subreaper after the children it made before. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return 86;
+    pid_t middle = fork();
+    if (middle == 0) {
+        pid_t orphan = fork();
+        if (orphan == 0) {
+            pause();
+            _exit(0);
+        }
+        if (write(pc_ready[1], &orphan, sizeof orphan) != sizeof orphan ||
+            read(pc_go[0], &byte, 1) != 1)
+            _exit(1);
+        _exit(0);
+    }
+    pid_t orphan;
+    if (read(pc_ready[0], &orphan, sizeof orphan) != sizeof orphan) return 87;
+    pid_t after = fork();
+    if (after == 0) {
+        pause();
+        _exit(0);
+    }
+    if (write(pc_go[1], &byte, 1) != 1) return 88;
+    waitpid(middle, NULL, 0);
+    pc_read_with(path, orphan);
+    printf("order: pids=%d orphan after later child=%d first child first=%d\n", orphan < after,
+           pc_before(ci_text, after, orphan), pc_before(ci_text, a, later));
+    prctl(PR_SET_CHILD_SUBREAPER, 0);
+    pid_t ended[] = {a, pc_kid, pc_late, later, orphan, after};
+    for (int i = 0; i < 6; i++) kill(ended[i], SIGKILL);
+    for (int i = 0; i < 6; i++) waitpid(ended[i], NULL, 0);
     return 0;
 }
 

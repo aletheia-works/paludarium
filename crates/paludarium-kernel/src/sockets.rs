@@ -1859,10 +1859,11 @@ fn control_messages(c: &Context<'_>, control: &[u8]) -> Result<(Passed, Option<U
     Ok((passed, credentials))
 }
 /// Writes the address of the socket that sent what was read to `at`, as
-/// `move_addr_to_user` does: as much of it as the length at `len_at` says
-/// there is room for (a negative one is EINVAL), up to the page that
-/// faults (EFAULT, the length left as it was), then its whole length there,
-/// 0 for an unnamed socket's or a socket pair's.
+/// `move_addr_to_user` does: first its whole length at `len_at` (0 for an
+/// unnamed socket's or a socket pair's) unless the length there is negative
+/// (EINVAL, left as it was), then as much of the address as that length
+/// gave room for, up to the page that faults (EFAULT, the whole length
+/// already written).
 fn put_address(
     c: &Context<'_>,
     from: Option<&crate::unix::Address>,
@@ -1876,12 +1877,16 @@ fn put_address(
     }
     let mut raw = [0; 4];
     header_read(c, len_at, &mut raw)?;
-    let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
+    let given = i32::from_le_bytes(raw);
+    if given >= 0 {
+        header_write(c, len_at, &(address.len() as u32).to_le_bytes())?;
+    }
+    let room = usize::try_from(given).map_err(|_| Errno::EINVAL)?;
     let room = room.min(address.len());
     if c.copy_out(at, &address[..room]) != room {
         return Err(Errno::EFAULT);
     }
-    header_write(c, len_at, &(address.len() as u32).to_le_bytes())
+    Ok(())
 }
 /// What a send of `len` bytes to `address` checks before the data is copied:
 /// a connected stream socket takes no address (EISCONN) and

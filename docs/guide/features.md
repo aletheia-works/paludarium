@@ -833,9 +833,10 @@ kernel.
   The other flags have no effect, as on Linux. Their address is the name
   the sending socket has as it is read, even once that socket has gone, as
   Linux's `unix_copy_addr`, cut to the room given but with its whole
-  length; an unnamed socket's has length 0. An address that runs into an
-  unmapped page is written up to it, and the call gives `EFAULT` with the
-  data taken. A control message is written field by field and then a word
+  length; an unnamed socket's has length 0. As in `move_addr_to_user`, the
+  length is written before the address, so an address that runs into an
+  unmapped page is written up to it after its whole length, and the call
+  gives `EFAULT` with the data taken. A control message is written field by field and then a word
   at a time, as `put_cmsg` does, up to the store that faults. A message
   that faults is not counted in `msg_controllen`.
 

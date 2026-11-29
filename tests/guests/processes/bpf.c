@@ -2021,8 +2021,9 @@ static int case_pin(void) {
     return 0;
 }
 
-/* bpf-copy-out: the verifier's log and map batches written to buffers that
-   end at an unmapped page. copy_to_user writes the bytes up to the page
+/* bpf-copy-out: the verifier's log, map batches, one element's lookup,
+   next key and lookup and delete, and a map's info written to buffers
+   that end at an unmapped page. copy_to_user writes the bytes up to the page
    that faults, and the call is EFAULT. */
 static unsigned char *edge(void) {
     long page = sysconf(_SC_PAGESIZE);
@@ -2146,6 +2147,44 @@ static int case_copy_out(void) {
     hex("keys", end - 2, 2);
     say("");
     keys("hash after take", hash);
+
+    /* One element's copy-outs, and the map's info. */
+    value = 0x0102030405060708;
+    elem(MAP_UPDATE_ELEM, hash, &key, &value, ANY);
+    memset(end - 16, 0xaa, 16);
+    r = elem(MAP_LOOKUP_ELEM, hash, &key, end - 4, 0);
+    printf("lookup %ld", r);
+    hex("value", end - 4, 4);
+    say("");
+    uint32_t none = 9;
+    memset(end - 16, 0xaa, 16);
+    r = elem(MAP_LOOKUP_ELEM, hash, &none, end - 4, 0);
+    say("lookup none %ld written=%d", r, written(end, 4));
+    memset(end - 16, 0xaa, 16);
+    r = elem(MAP_GET_NEXT_KEY, hash, NULL, end - 2, 0);
+    printf("next key %ld", r);
+    hex("key", end - 2, 2);
+    say("");
+    struct map_info mi;
+    memset(&mi, 0, sizeof mi);
+    union attr q;
+    memset(&q, 0, sizeof q);
+    q.info.bpf_fd = (uint32_t)hash;
+    q.info.info_len = 40;
+    q.info.info = (uintptr_t)&mi;
+    long whole_info = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
+    memset(end - 16, 0xaa, 16);
+    q.info.info_len = 40;
+    q.info.info = (uintptr_t)(end - 12);
+    r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
+    say("info %ld whole=%ld written=%d start=%d len=%u", r, whole_info, written(end, 12),
+        !memcmp(end - 12, &mi, 12), q.info.info_len);
+    memset(end - 16, 0xaa, 16);
+    r = elem(MAP_LOOKUP_AND_DELETE_ELEM, hash, &key, end - 4, 0);
+    printf("take %ld", r);
+    hex("value", end - 4, 4);
+    say("");
+    keys("hash after one take", hash);
     close(hash);
     return 0;
 }

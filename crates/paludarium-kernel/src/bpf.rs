@@ -1987,8 +1987,8 @@ fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     c.mem.write(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT)
 }
 
-/// A batch's `copy_to_user`: the bytes up to the page that faults are
-/// written, and then it is `EFAULT`.
+/// A `copy_to_user`: the bytes up to the page that faults are written, and
+/// then it is `EFAULT`. (`write` is a `put_user`, whole or not at all.)
 fn copy_partly(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     if c.copy_out(at, bytes) < bytes.len() {
         return Err(Errno::EFAULT);
@@ -2017,16 +2017,13 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// Writes the value `key` holds at `at`: `ENOENT` for none, then `EFAULT`
-/// where it cannot go, which is checked before the value is made, so that a
-/// large array element that was never written costs nothing to refuse.
+/// Writes the value `key` holds at `at`: `ENOENT` for none, then the bytes
+/// up to the page that faults and `EFAULT`, as `map_lookup_elem`'s
+/// `copy_to_user`.
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
-    c.mem
-        .check_write(GuestAddr(at), map.value_size as usize)
-        .map_err(|_| Errno::EFAULT)?;
     let value = map.get(key)?;
-    write(c, at, &value)
+    copy_partly(c, at, &value)
 }
 
 /// `BPF_MAP_UPDATE_ELEM`, as Linux's `map_update_elem`.
@@ -2067,7 +2064,7 @@ fn next_key(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         at => Some(read_key(c, &map, at)?),
     };
     let next = map.next(key.as_deref())?;
-    write(c, word(attr, 16), &next)?;
+    copy_partly(c, word(attr, 16), &next)?;
     Ok(0)
 }
 
@@ -2095,7 +2092,7 @@ fn lookup_and_delete(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     } else {
         return Err(ENOTSUPP);
     };
-    write(c, word(attr, 16), &value)?;
+    copy_partly(c, word(attr, 16), &value)?;
     Ok(0)
 }
 
@@ -2387,7 +2384,7 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     if hash != 0 || hash_size != 0 {
         return Err(Errno::EINVAL);
     }
-    write(c, uinfo, &info[..len])?;
+    copy_partly(c, uinfo, &info[..len])?;
     write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
     Ok(0)
 }

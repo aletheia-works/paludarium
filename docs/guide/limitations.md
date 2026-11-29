@@ -408,8 +408,9 @@ verified.
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `read` and
   `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64`, and `bpf`'s test runs, verifier log and map
-  batches write the part before the page that faults, as Linux's
+  `getdents`, `getdents64`, and `bpf`'s test runs, verifier log, map
+  lookups, next keys, lookups and deletes, batches and map info write the
+  part before the page that faults, as Linux's
   `copy_to_user` does. Most other calls write
   their output whole or not at all, so one that faults leaves the part
   before the fault unwritten, where Linux has written it.

@@ -5397,7 +5397,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ページにかかると、そのページの前までを書き、`count` を 0 のまま `EFAULT` になります。ハッシュは
   `out_batch` を `count` の前に、配列は後に書きます。`BPF_OBJ_GET_INFO_BY_FD` は
   マップの `struct bpf_map_info` を求められた長さまで返します（ディスクリプタがなければ
-  `EBADFD`、マップでなければ `EINVAL`）。どのマップにもマシンの ID があり、Linux の
+  `EBADFD`、マップでなければ `EINVAL`）。`LOOKUP_ELEM` や `LOOKUP_AND_DELETE_ELEM` の値、
+  `GET_NEXT_KEY` のキー、情報がマップされていないページにかかるときも、そのページの前までを書いて
+  `EFAULT` になります。`LOOKUP_AND_DELETE_ELEM` はそのとき要素をもう取り出しており、情報の長さは
+  書き戻しません。どのマップにもマシンの ID があり、Linux の
   `idr_alloc_cyclic` と同じく 1 から順に渡され、マップの最後の参照がなくなると空きます。
   `BPF_MAP_GET_NEXT_ID` は `start_id` より後の最初の ID を返し（最後より後は `ENOENT`、
   `INT_MAX` からは `EINVAL`）、`BPF_MAP_GET_FD_BY_ID` はマップの新しい close-on-exec の

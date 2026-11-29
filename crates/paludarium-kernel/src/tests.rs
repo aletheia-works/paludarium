@@ -15882,6 +15882,71 @@ fn bpf_logs_and_batches_write_up_to_the_page_that_faults() {
     );
     assert_eq!(read(&f, end - 4, 4), [70, 0, 0, 0]);
 }
+/// A lookup, a next key, a lookup and delete and a map's info write what
+/// they can before the page that faults, and are `EFAULT`.
+#[test]
+fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let (key, value, attr, end) = (DATA + 0x100, DATA + 0x108, DATA + 0x200, DATA + 0x2000);
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    let elem = |f: &mut Fixture, cmd: u64, map: u64, key: u64, value: u64| {
+        let mut a = [0u8; 32];
+        a[0..4].copy_from_slice(&(map as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&key.to_le_bytes());
+        a[16..24].copy_from_slice(&value.to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        f.ret(321, &[cmd, attr, 32])
+    };
+    let hash = create_map(&mut f, 1, 4, 8, 1, 0);
+    f.mem.write(GuestAddr(key), &7u32.to_le_bytes()).unwrap();
+    f.mem
+        .write(GuestAddr(value), &0x0102_0304_0506_0708u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(elem(&mut f, 2, hash, key, value), 0);
+    // BPF_MAP_LOOKUP_ELEM: the value's first half, before the page.
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(elem(&mut f, 1, hash, key, end - 4), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 4, 4), [8, 7, 6, 5]);
+    // A key it does not hold is ENOENT, and nothing is written.
+    f.mem
+        .write(GuestAddr(key + 4), &9u32.to_le_bytes())
+        .unwrap();
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(
+        elem(&mut f, 1, hash, key + 4, end - 4),
+        errno(Errno::ENOENT)
+    );
+    assert_eq!(read(&f, end - 4, 4), [0xee; 4]);
+    // BPF_MAP_GET_NEXT_KEY from none: the first key's half.
+    f.mem.write(GuestAddr(end - 2), &[0xee; 2]).unwrap();
+    assert_eq!(elem(&mut f, 4, hash, 0, end - 2), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 2, 2), [7, 0]);
+    // BPF_OBJ_GET_INFO_BY_FD: the info up to the page, and its length not.
+    let whole = DATA + 0x400;
+    let info = |f: &mut Fixture, len: u32, at: u64| {
+        let mut a = [0u8; 16];
+        a[0..4].copy_from_slice(&(hash as u32).to_le_bytes());
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a[8..16].copy_from_slice(&at.to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        f.ret(321, &[15, attr, 16])
+    };
+    assert_eq!(info(&mut f, 40, whole), 0);
+    let text = read(&f, whole, 40);
+    f.mem.write(GuestAddr(end - 12), &[0xee; 12]).unwrap();
+    assert_eq!(info(&mut f, 40, end - 12), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 12, 12), text[..12]);
+    assert_eq!(read(&f, attr + 4, 4), 40u32.to_le_bytes());
+    // BPF_MAP_LOOKUP_AND_DELETE_ELEM: the value's half, and it is gone.
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(elem(&mut f, 21, hash, key, end - 4), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 4, 4), [8, 7, 6, 5]);
+    assert_eq!(elem(&mut f, 1, hash, key, value), errno(Errno::ENOENT));
+}
 #[test]
 fn prctl_task_perf_events_take_any_arguments() {
     let mut f = fixture();

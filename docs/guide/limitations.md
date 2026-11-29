@@ -1300,6 +1300,14 @@ verified.
   periodic timer's aside. A signal still pending when `timer_settime` sets its
   timer again is delivered, where Linux drops it at delivery
   (`it_signal_seq`).
+- **A signalfd edge from a process sharing the dispositions, in part**: a
+  signal for the whole of a process that shares its dispositions through
+  `CLONE_SIGHAND` without `CLONE_THREAD` is an edge for the other process's
+  signal files as one of its own threads takes it in, at that thread's next
+  system call or wake-up, where Linux's `signalfd_notify` wakes them as it
+  is sent. While every thread of that process blocks it and none makes a
+  call, an edge-triggered `epoll` of the other process does not see it. A
+  signal for one of its threads counts as it is sent, as on Linux.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

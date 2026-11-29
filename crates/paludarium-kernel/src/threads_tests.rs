@@ -1625,3 +1625,61 @@ fn a_timer_on_an_ended_process_s_cpu_time_is_not_on_its_id_s_next_process() {
     assert!(timers.foreign_armed(earlier));
     assert!(!timers.foreign_armed(now));
 }
+/// A signal made pending in a process wakes the signal files of the
+/// processes that share its dispositions (`CLONE_SIGHAND` without
+/// `CLONE_THREAD`), as Linux's `signalfd_notify` wakes the
+/// `sighand_struct`'s `signalfd_wqh`, and counts for them; not those of a
+/// process with its own, nor after `execve` gives it its own.
+#[test]
+fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
+    let first = ThreadGroup::default();
+    let sharing = first.fork(true);
+    let apart = first.fork(false);
+    let inboxes: Vec<_> = (0..3).map(|_| Arc::new(SignalInbox::default())).collect();
+    first.register(1, Arc::clone(&inboxes[0]));
+    sharing.register(2, Arc::clone(&inboxes[1]));
+    apart.register(3, Arc::clone(&inboxes[2]));
+    // A thread's own signals count from its first drain.
+    for inbox in &inboxes {
+        inbox.drain(&mut ThreadState::default());
+    }
+    let [hub, apart_hub] = [(); 2].map(|()| Arc::new(crate::events::ReadinessHub::default()));
+    sharing.signal_arrivals().wait_on(&hub);
+    apart.signal_arrivals().wait_on(&apart_hub);
+    let tickets = || (hub.token.value(), apart_hub.token.value());
+    let before = tickets();
+    inboxes[0].send_thread(10, 0).unwrap();
+    assert_ne!(tickets().0, before.0);
+    assert_eq!(tickets().1, before.1);
+    assert_eq!(inboxes[1].others_arrivals(), 1);
+    assert_eq!(inboxes[2].others_arrivals(), 0);
+    // A process-directed one counts for the other process as its own
+    // process takes it in, and once for its own threads, which add the
+    // process's count and the others' as `signalfd::observe` does.
+    let seen = |group: &ThreadGroup, inbox: &SignalInbox| {
+        group
+            .process_pending_set()
+            .1
+            .wrapping_add(inbox.others_arrivals())
+    };
+    let own_before = seen(&first, &inboxes[0]);
+    let before = tickets();
+    first.send_process_from(12, 9, 0).unwrap();
+    assert_eq!(first.process_pending_set().0, 1 << 11);
+    assert_ne!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    assert_eq!(seen(&first, &inboxes[0]), own_before.wrapping_add(1));
+    assert_eq!(sharing.process_pending_set().0, 0);
+    // After `execve`, neither process's signals reach the other, and the
+    // count the process's own files see does not move as it changes.
+    let own_before = seen(&first, &inboxes[0]);
+    first.exec_actions();
+    assert_eq!(seen(&first, &inboxes[0]), own_before);
+    let before = tickets();
+    inboxes[0].send_thread(14, 0).unwrap();
+    assert_eq!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    let own_before = seen(&first, &inboxes[0]);
+    inboxes[1].send_thread(15, 0).unwrap();
+    assert_eq!(seen(&first, &inboxes[0]), own_before);
+}

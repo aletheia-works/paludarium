@@ -299,6 +299,70 @@ static int init_edges(void) {
     return 7;
 }
 
+/* A process sharing the dispositions (CLONE_SIGHAND without CLONE_THREAD)
+   with an edge-triggered epoll on its own signal file, ready with a signal
+   of its own: each signal queued to the other process wakes the
+   sighand_struct's signalfd_wqh, which the file waits on, and the epoll
+   reports the file again. A process with its own dispositions gets no
+   edge. Its results go in memory it shares with the first process, which
+   prints them: it does not use stdio. */
+static int sighand_ready[2], sighand_go[2];
+static int sighand_results[6];
+static int sighand_waiter(void *unused) {
+    (void)unused;
+    sigset_t usr1 = set_of(1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    int fd = signalfd(-1, &usr1, SFD_NONBLOCK);
+    int edge = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u32 = 1}, out[2];
+    epoll_ctl(edge, EPOLL_CTL_ADD, fd, &event);
+    kill(getpid(), SIGUSR1);
+    sighand_results[0] = epoll_wait(edge, out, 2, 0);
+    sighand_results[1] = epoll_wait(edge, out, 2, 0);
+    for (int i = 2; i < 6; i += 2) {
+        char byte;
+        write(sighand_ready[1], "x", 1);
+        read(sighand_go[0], &byte, 1);
+        sighand_results[i] = epoll_wait(edge, out, 2, 200);
+        sighand_results[i + 1] = epoll_wait(edge, out, 2, 0);
+    }
+    _exit(0);
+}
+static char sighand_stack[65536] __attribute__((aligned(16)));
+
+/* Takes the signals the first process's side sends, so each is queued
+   again: a standard one already pending queues nothing. */
+static void sighand_take(int rt) {
+    sigset_t sent = set_of(3, SIGUSR2, rt, SIGCHLD);
+    struct timespec none = {0, 0};
+    while (sigtimedwait(&sent, NULL, &none) > 0) {
+    }
+}
+
+/* The first process's side: a process-directed signal, then one for its
+   thread, each blocked, while the other process looks. */
+static void sighand_edges(const char *name, int flags, int rt) {
+    sighand_take(rt);
+    pipe(sighand_ready);
+    pipe(sighand_go);
+    pid_t waiter = clone(sighand_waiter, sighand_stack + sizeof sighand_stack, flags | SIGCHLD, NULL);
+    char byte;
+    read(sighand_ready[0], &byte, 1);
+    kill(getpid(), SIGUSR2);
+    write(sighand_go[1], "x", 1);
+    read(sighand_ready[0], &byte, 1);
+    syscall(SYS_tgkill, getpid(), gettid(), rt);
+    write(sighand_go[1], "x", 1);
+    waitpid(waiter, NULL, 0);
+    for (int i = 0; i < 4; i++) {
+        close(i < 2 ? sighand_ready[i] : sighand_go[i - 2]);
+    }
+    say("%s own %d %d", name, sighand_results[0], sighand_results[1]);
+    say("%s process signal %d %d", name, sighand_results[2], sighand_results[3]);
+    say("%s thread signal %d %d", name, sighand_results[4], sighand_results[5]);
+    sighand_take(rt);
+}
+
 /* Edge-triggered epoll gets an edge for each signal queued to the process,
    as Linux's signalfd_notify wakes the file: one of the file's again, a
    real-time signal while one of its number waits, or another signal, even
@@ -363,6 +427,10 @@ static int case_edges(void) {
     struct signalfd_siginfo info[8];
     say("read %ld", TRY(read(fd, info, sizeof info)) / (long)sizeof *info);
     say("taken %d", epoll_wait(edge, out, 2, 0));
+    sighand_edges("sighand", CLONE_VM | CLONE_SIGHAND, rt);
+    sighand_edges("own sighand", CLONE_VM, rt);
+    /* The other process's signals were its own: this file has none. */
+    say("sighand quiet %d", epoll_wait(edge, out, 2, 0));
     pid_t outer = fork();
     if (outer == 0) {
         if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);

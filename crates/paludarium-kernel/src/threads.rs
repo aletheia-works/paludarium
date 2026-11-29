@@ -111,8 +111,16 @@ pub struct ThreadGroup {
     targets: Arc<Targets>,
     discards: Arc<signals::Discards>,
     /// The signals the threads' drains made pending, for the signal files
-    /// of the other threads ([`SignalInbox::others_arrivals`]).
-    arrivals: Arc<crate::signalfd::Arrivals>,
+    /// of the other threads ([`SignalInbox::others_arrivals`]). A process
+    /// that shares the dispositions through `CLONE_SIGHAND` shares these
+    /// too, as Linux's `signalfd_notify` wakes the `signalfd_wqh` of the
+    /// `sighand_struct`, which every signal file of those processes waits
+    /// on; `execve` gives the process its own ([`Self::exec_actions`]).
+    arrivals: Mutex<Arc<crate::signalfd::Arrivals>>,
+    /// How many of the process-directed signals made pending
+    /// (`process_pending`'s arrivals) were added to [`Self::arrivals`], for
+    /// the processes sharing them; changed under `process_pending`'s lock.
+    process_published: AtomicU64,
     timer_generation: AtomicU64,
     /// The RLIMIT_NOFILE soft limit, which bounds the descriptor numbers this
     /// process allocates, and the RLIMIT_FSIZE one, which bounds the files it
@@ -305,7 +313,8 @@ impl Default for ThreadGroup {
             process_pending: Mutex::new(ThreadState::default()),
             targets,
             discards: Arc::default(),
-            arrivals: Arc::default(),
+            arrivals: Mutex::default(),
+            process_published: AtomicU64::new(0),
             timer_generation: AtomicU64::new(0),
             nofile: AtomicU64::new(1024),
             fsize: AtomicU64::new(u64::MAX),
@@ -709,8 +718,14 @@ impl ThreadGroup {
                 .clone();
             Arc::new(Mutex::new(copy))
         };
+        let arrivals = if share_actions {
+            self.signal_arrivals()
+        } else {
+            Arc::default()
+        };
         Self {
             actions: Arc::new(Mutex::new(actions)),
+            arrivals: Mutex::new(arrivals),
             nofile: AtomicU64::new(self.nofile()),
             fsize: AtomicU64::new(self.fsize()),
             memlock: Arc::new(AtomicU64::new(self.memlock.load(Ordering::SeqCst))),
@@ -1390,6 +1405,19 @@ impl ThreadGroup {
         let mut slot = self.actions.lock().unwrap_or_else(PoisonError::into_inner);
         let kept = signals::flushed(&slot.lock().unwrap_or_else(PoisonError::into_inner));
         *slot = Arc::new(Mutex::new(kept));
+        drop(slot);
+        // Its own count goes on from the shared one's, so a signal file
+        // the process kept sees no arrival in the change.
+        let own = Arc::new(self.signal_arrivals().continued());
+        *self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&own);
+        for inbox in self
+            .members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            inbox.attach(Arc::clone(&self.discards), Arc::clone(&own));
+        }
     }
     pub(crate) fn sync_timer(&self, local: &mut ThreadState) {
         local.timer = self
@@ -1634,7 +1662,7 @@ impl ThreadGroup {
         timer
     }
     pub(crate) fn register(&self, tid: u32, inbox: Arc<SignalInbox>) {
-        inbox.attach(Arc::clone(&self.discards), Arc::clone(&self.arrivals));
+        inbox.attach(Arc::clone(&self.discards), self.signal_arrivals());
         inbox.follow_actions(Arc::clone(&self.actions));
         let wake = inbox.wake_token();
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2702,6 +2730,7 @@ impl ThreadGroup {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             inbox.drain_process(&mut pending);
+            self.publish_process(&pending);
             if pending.pending.iter().any(|s| s.number == 18) {
                 self.stopped.store(false, Ordering::SeqCst);
             }
@@ -2729,6 +2758,7 @@ impl ThreadGroup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain_process(&mut pending);
+        self.publish_process(&pending);
         let index = signals::lowest_in(&pending.pending, set)?;
         Some(pending.pending.remove(index))
     }
@@ -2743,15 +2773,28 @@ impl ThreadGroup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain_process(&mut pending);
+        self.publish_process(&pending);
         pending.pending.clone()
     }
     /// The count of the signals the threads made pending, and the waits
-    /// each wakes.
-    pub(crate) fn signal_arrivals(&self) -> &crate::signalfd::Arrivals {
-        &self.arrivals
+    /// each wakes, shared with the processes that share the dispositions.
+    pub(crate) fn signal_arrivals(&self) -> Arc<crate::signalfd::Arrivals> {
+        Arc::clone(&self.arrivals.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    /// Adds the process-directed signals made pending since this was last
+    /// done to [`Self::arrivals`], which wakes the signal files of the
+    /// processes sharing them; under `process_pending`'s lock.
+    fn publish_process(&self, pending: &ThreadState) {
+        let added = pending.arrivals.wrapping_sub(
+            self.process_published
+                .swap(pending.arrivals, Ordering::SeqCst),
+        );
+        self.signal_arrivals().add(added);
     }
     /// The process-directed signals waiting here, as a signal set, and how
-    /// many have come so far.
+    /// many have come so far, less those added to the shared count
+    /// ([`Self::publish_process`]), which [`SignalInbox::others_arrivals`]
+    /// counts.
     pub(crate) fn process_pending_set(&self) -> (u64, u64) {
         let mut pending = self
             .process_pending
@@ -2761,11 +2804,17 @@ impl ThreadGroup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain_process(&mut pending);
+        self.publish_process(&pending);
         let set = pending
             .pending
             .iter()
             .fold(0, |set, signal| set | 1 << (signal.number - 1));
-        (set, pending.arrivals)
+        (
+            set,
+            pending
+                .arrivals
+                .wrapping_sub(self.process_published.load(Ordering::SeqCst)),
+        )
     }
     /// Sets signal `n`'s action, which a thread changed in its own copy.
     /// An action made `SA_IMMUTABLE` since that thread last synced (another

@@ -6986,7 +6986,12 @@ kernel.
   waiting counts, a standard signal already pending or one ignored and
   unblocked does not, nor one the init of a nested PID namespace drops
   unblocked as it has no handler (`SIGNAL_UNKILLABLE`); a new mask is an
-  edge too. `signalfd` on a
+  edge too. A process that shares the dispositions through `CLONE_SIGHAND`
+  without `CLONE_THREAD` shares these edges, as the `sighand_struct`'s
+  `signalfd_wqh` that `signalfd_notify` wakes is the one every signal file
+  of those processes waits on: a signal queued to the other process is an
+  edge for this file too while one of its signals is pending for the
+  waiter, until an `execve` gives the process its own dispositions. `signalfd` on a
   signalfd's descriptor gives it a new mask (`EINVAL` for another file);
   `SIGKILL` and `SIGSTOP` never enter one, and neither a read nor a poll
   takes a signal whose action is `SA_IMMUTABLE` (below), as Linux master's

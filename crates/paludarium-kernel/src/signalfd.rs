@@ -86,7 +86,9 @@ pub(crate) fn observe(process: &ThreadState, inbox: &SignalInbox, group: &Thread
 /// wait) while one was open. Each signal counted wakes those waits, as
 /// Linux's `signalfd_notify` wakes every waiter on a signal file of the
 /// process as the signal is sent; a waiter otherwise saw it only as its
-/// wait timed out.
+/// wait timed out. The processes sharing their dispositions through
+/// `CLONE_SIGHAND` share one, as their signal files wait on one
+/// `sighand_struct`'s `signalfd_wqh`.
 #[derive(Default)]
 pub(crate) struct Arrivals {
     count: AtomicU64,
@@ -112,6 +114,17 @@ impl Arrivals {
             .collect();
         for hub in hubs {
             hub.changed();
+        }
+    }
+    /// A count for a process that stops sharing this one (`execve`),
+    /// from this one's count, so what its signal files see does not change
+    /// as it does. It has no waits yet: those of the other processes stay
+    /// on this one, and the process's own thread, the only one left, joins
+    /// it as it next waits ([`waiting`]).
+    pub(crate) fn continued(&self) -> Self {
+        Self {
+            count: AtomicU64::new(self.count()),
+            waiters: Mutex::default(),
         }
     }
     /// The waits on `hub` are woken by each signal counted from now on.

@@ -245,7 +245,7 @@ verified.
   only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and
   `Cached`, so a page of tmpfs, a memfd or a file that nothing maps counts
   nowhere), the pages of locked mappings (`Mlocked`, in each space that
-  locks a shared page), 16 KiB of kernel stack for each task, and the
+  locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
   private writable memory charged against overcommit (`Committed_AS`,
   without shared anonymous memory or shmem files); the page lists
   (`Active`, `Inactive` and the rest), slab, page tables and dirty or

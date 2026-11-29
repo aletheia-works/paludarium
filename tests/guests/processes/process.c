@@ -5553,8 +5553,6 @@ static long proc_read(const char *path, char *buffer, size_t size) {
     return total;
 }
 
-/* This process's stat, cmdline, comm, exe and cwd, and the system's loadavg,
-   meminfo, uptime and stat: their format, and what the system calls say too. */
 /* A /proc/meminfo field in kB, or -1 when the line is missing. */
 static long meminfo_kb(const char *name) {
     static char text[8192];
@@ -5564,6 +5562,8 @@ static long meminfo_kb(const char *name) {
         if (!strncmp(at, name, length) && at[length] == ':') return strtol(at + length + 1, NULL, 10);
     return -1;
 }
+/* This process's stat, cmdline, comm, exe and cwd, and the system's loadavg,
+   meminfo, uptime and stat: their format, and what the system calls say too. */
 static int proc_own_files_cases(int argc, char **argv) {
     static char buffer[65536];
     sigset_t set;

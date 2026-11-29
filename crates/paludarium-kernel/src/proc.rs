@@ -703,7 +703,7 @@ pub(crate) struct MemoryInUse {
     pub committed: u64,
 }
 /// [`MemoryInUse`] of the address spaces `memories`, each once, and `tasks`
-/// live tasks. A page several spaces map counts once, as each space's share
+/// tasks that have not ended (a zombie's kernel stack is freed). A page several spaces map counts once, as each space's share
 /// of it (`Pss`) adds up to the whole page, but a locked page counts in
 /// each space that locks it; a task's kernel stack is x86-64's
 /// `THREAD_SIZE`, 16 KiB.

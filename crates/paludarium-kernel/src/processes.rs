@@ -518,22 +518,26 @@ impl Processes {
         )
     }
     /// Every live address space, once however many threads or processes
-    /// run in it, for `/proc/meminfo`'s counts of the machine's memory.
-    pub(crate) fn memories(&self) -> Vec<paludarium_mmu::MemoryView> {
+    /// run in it, and how many threads still have one, for `/proc/meminfo`'s
+    /// counts of the machine's memory: a zombie's, as Linux has freed its
+    /// kernel stack by then, is not one of them.
+    pub(crate) fn memories(&self) -> (Vec<paludarium_mmu::MemoryView>, usize) {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
+        let mut threads = 0;
         for entry in entries.values() {
             for &(tid, _) in entry.group.threads().iter() {
                 let Some(view) = entry.group.public(tid).and_then(|public| public.memory) else {
                     continue;
                 };
+                threads += 1;
                 if seen.insert(view.identity()) {
                     out.push(view);
                 }
             }
         }
-        out
+        (out, threads)
     }
     /// The IDs handed out in turn, the first process's included, for
     /// `/proc/stat`'s `processes`.

@@ -1590,6 +1590,11 @@ verified.
   own `O_NONBLOCK` could stop it short, and the host's other processes
   share that flag. A Windows host cannot tell, so there it is never
   `EAGAIN`.
+- **Standard output on Windows**: a write to standard output may reach the
+  host as two writes, split after its last newline (the Rust standard
+  library's line buffering), so another writer of the same pipe can land
+  between them, where Linux keeps a pipe write of at most `PIPE_BUF` bytes
+  whole. Linux and macOS hosts write it in one.
 - **Pseudo-terminals, in part** ([features](./features#system-calls)):
   One side's write reaches the other's line discipline at once, where Linux
   passes it on from a work queue, so a reader here never finds only part of

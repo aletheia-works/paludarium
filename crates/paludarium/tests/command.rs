@@ -261,3 +261,34 @@ fn cli_missing_program_in_a_mount_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read the program file"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// write(1, DATA, 6); exit_group(0)
+#[cfg(unix)]
+const ONE_WRITE: [u8; 34] = [
+    0xb8, 1, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0xbe, 0x00, 0x20, 0x40, 0x00, 0xba, 6, 0, 0, 0, 0x0f, 0x05,
+    0xb8, 231, 0, 0, 0, 0xbf, 0, 0, 0, 0, 0x0f, 0x05,
+];
+
+#[cfg(unix)]
+#[test]
+fn a_guest_write_to_stdout_is_one_host_write() {
+    use std::os::unix::net::UnixDatagram;
+    // A datagram socket keeps each write apart: a write split at its
+    // newline would come as two.
+    let path = write_guest("one-write", &ONE_WRITE, b"out\nE!");
+    let (theirs, ours) = UnixDatagram::pair().unwrap();
+    let status = binary()
+        .arg("--no-jit")
+        .arg(&path)
+        .stdout(std::os::fd::OwnedFd::from(theirs))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ours.set_nonblocking(true).unwrap();
+    let mut writes = Vec::new();
+    let mut buf = [0; 64];
+    while let Ok(count) = ours.recv(&mut buf) {
+        writes.push(buf[..count].to_vec());
+    }
+    assert_eq!(writes, [b"out\nE!".to_vec()]);
+}

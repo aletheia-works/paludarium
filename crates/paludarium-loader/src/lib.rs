@@ -372,10 +372,15 @@ fn map_segments(
             let zero_end = file_end.0.min(start + h.memsz);
             if zero_end > zero_start {
                 // A write fault, as `padzero`'s `clear_user`: the page comes
-                // in from the file first. One it cannot clear is in `fails`.
+                // in from the file first. Whether it fails does not matter
+                // here: a writable segment whose page lies past the end of
+                // the file, where it does and Linux's exec fails, is in
+                // `fails` already (`padzero_faults`), and a read-only one
+                // keeps its file's bytes, as Linux ignores the fault there.
+                let zeros = [0; PAGE_SIZE as usize];
                 let _ = mem.write(
                     GuestAddr(zero_start),
-                    &vec![0; (zero_end - zero_start) as usize],
+                    &zeros[..(zero_end - zero_start) as usize],
                 );
             }
         }

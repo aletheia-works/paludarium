@@ -5736,11 +5736,10 @@ impl AddressSpaceData {
         Ok(0)
     }
 
-    /// Writes ignoring page protection (pages must be mapped). Used by the
-    /// loader to fill the program's segments. Each page it gives a frame
-    /// counts a fault through `get_user_pages` ([`faults::take_forced`]):
-    /// Linux maps the file and faults its pages in as the program first
-    /// touches them, which the pages filled here no longer do.
+    /// Writes ignoring page protection (pages must be mapped), as tests and
+    /// benchmarks set memory up; the loader leaves a program's pages to
+    /// come in from its file as they are touched. Each page it gives a frame
+    /// counts a fault through `get_user_pages` ([`faults::take_forced`]).
     pub fn write_initial(&self, addr: GuestAddr, buf: &[u8]) -> Result<(), Fault> {
         let fresh = {
             let directory = self.read_directory();

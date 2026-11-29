@@ -2655,8 +2655,8 @@ kernel.
   `ENOTDIR`, `ELOOP`, `EACCES`), `MS_NOUSER` is `EINVAL`, a Landlock domain
   that handles file access `EPERM`, and `CAP_SYS_ADMIN` over the mount
   namespace is needed (`EPERM`). A new mount then needs a type (`EINVAL`)
-  that is `tmpfs` or `bpf` (a BPF file system, below; `ENODEV` for any
-  other), options tmpfs takes (`EINVAL`
+  that is `tmpfs`, `bpf` (a BPF file system, below) or `proc` (a proc file
+  system, below; `ENODEV` for any other), options tmpfs takes (`EINVAL`
   for any other or a value of the wrong kind: `size`, `nr_blocks`,
   `nr_inodes`, `mode`, `uid`, `gid`, `huge`, `mpol`, `inode32`, `inode64`,
   `noswap`, the quota ones, and the common `sync`, `dirsync`, `lazytime` and

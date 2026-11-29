@@ -2275,8 +2275,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   の中で終わらない文字列は `EINVAL`）、リンクをたどってターゲットを探し（`ENOENT`、
   `ENOTDIR`、`ELOOP`、`EACCES`）、`MS_NOUSER` は `EINVAL`、ファイルへのアクセスを扱う
   Landlock のドメインは `EPERM` で、マウント名前空間に対する `CAP_SYS_ADMIN` が要ります
-  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs` か `bpf`（BPF ファイルシステム、
-  後述）であること（ほかは `ENODEV`）、
+  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs`、`bpf`（BPF ファイルシステム、
+  後述）、`proc`（proc ファイルシステム、後述）のどれかであること（ほかは `ENODEV`）、
   tmpfs が受け取るオプション（ほかのもの、種類の違う値は `EINVAL`。`size`、`nr_blocks`、
   `nr_inodes`、`mode`、`uid`、`gid`、`huge`、`mpol`、`inode32`、`inode64`、`noswap`、
   クォータのもの、共通の `sync`、`dirsync`、`lazytime`、`mand` とその反対）、呼び出し元の

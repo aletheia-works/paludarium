@@ -5659,6 +5659,24 @@ static int proc_own_files_cases(int argc, char **argv) {
     if ((line = strstr(buffer, "MemAvailable:"))) sscanf(line, "MemAvailable: %lu kB", &available);
     printf("meminfo first=%d total-is-sysinfo=%d free-within-total=%d\n", !strncmp(buffer, "MemTotal:", 9),
            total == info.totalram * info.mem_unit / 1024, free <= total && available <= total);
+    /* Every field's name in order, but the direct map's, whose sizes follow
+       the CPU's page sizes (DirectMap1G with pdpe1gb); those cover memory. */
+    static char field_names[4096];
+    size_t used = 0;
+    unsigned long direct = 0;
+    for (char *at = n > 0 ? buffer : NULL, *end; at && *at; at = end + 1) {
+        if (!(end = strchr(at, '\n'))) break;
+        char *colon = memchr(at, ':', end - at);
+        if (!colon) continue;
+        if (!strncmp(at, "DirectMap", 9)) {
+            direct += strtoul(colon + 1, NULL, 10);
+            continue;
+        }
+        if (used + (colon - at) + 2 < sizeof field_names)
+            used += sprintf(field_names + used, "%s%.*s", used ? "," : "", (int)(colon - at), at);
+    }
+    printf("meminfo names=%s\n", field_names);
+    printf("meminfo direct-map-covers-total=%d\n", total && direct >= total);
     n = proc_read("/proc/uptime", buffer, sizeof buffer);
     double up = -1, idle = -1;
     int uptime_fields = sscanf(buffer, "%lf %lf", &up, &idle);

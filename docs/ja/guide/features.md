@@ -4517,7 +4517,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - `/proc/loadavg`、`/proc/meminfo`、`/proc/uptime` は、Linux と同じ形式で `sysinfo` と
   合った値を返します。ロードアベレージは 0 で、動いているタスク（`/proc/stat` の
   `procs_running` が数えるスレッド）と生きているタスクの数、読み手の PID 名前空間が最後に順に配った番号が続きます。メモリは合計、空き、使えるものがどれも 4 GiB で、ほかの
-  使用はなく、スワップも huge page もありません。起動からの時間は単調時計の値で、アイドルの
+  使用はなく、スワップも huge page もありません。行は、zswap、メモリー障害、transparent huge
+  page、CMA、unaccepted memory を組み込んだ x86-64 の Linux 7.0 のもので（どれも 0）、コミットの
+  上限はメモリーの半分（`vm.overcommit_ratio` の 50）、vmalloc の領域は 4 段のページングの
+  もの、ダイレクトマップは最初の 2 MiB のほかを 2 MiB のページで覆い、CPU に `pdpe1gb` が
+  ないので `DirectMap1G` はありません。起動からの時間は単調時計の値で、アイドルの
   時間は数えません。
 
 - ほかのシステムのファイルは、エミュレーターが持つものだけで起動したマシンのもので、

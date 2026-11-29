@@ -5301,7 +5301,12 @@ kernel.
   `/proc/stat`'s `procs_running` counts), the live tasks and the last
   number the reader's PID namespace handed out in turn; 4 GiB of total,
   free and available memory and
-  nothing else used, no swap and no huge pages; and the monotonic clock's
+  nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
+  x86-64 machine built with zswap, memory failure, transparent huge pages,
+  CMA and unaccepted memory (each 0), a commit limit of half the memory
+  (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
+  direct map of 2 MiB pages but for the first 2 MiB, with no `DirectMap1G`
+  as the CPU has no `pdpe1gb`; and the monotonic clock's
   uptime with no idle time.
 
 - The system's other files are those of a machine that booted with nothing

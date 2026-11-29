@@ -684,50 +684,78 @@ pub(crate) fn render_system_stat(stat: &SystemStat) -> Vec<u8> {
     ));
     out.into_bytes()
 }
-/// `/proc/meminfo` in Linux's field order and format, with the memory
-/// `sysinfo` reports: all of it free and nothing used, no swap and no huge
-/// pages.
+/// `/proc/meminfo` in Linux 7.0's field order and format for an x86-64
+/// machine built as the distributions build it (zswap, memory failure,
+/// transparent huge pages, CMA and unaccepted memory configured), with the
+/// memory `sysinfo` reports: all of it free and nothing used, no swap, no
+/// huge pages and nothing those features hold. The commit limit is half of
+/// memory, as `vm.overcommit_ratio`'s 50 makes it with no swap. The direct
+/// map covers memory with 2 MiB pages but for its first 2 MiB, and has no
+/// `DirectMap1G` line, as the CPU has no 1 GiB pages (no `pdpe1gb`).
 pub(crate) fn render_meminfo(total: u64) -> Vec<u8> {
-    let kb = total / 1024;
-    let mut fields: Vec<(&str, u64)> =
-        vec![("MemTotal", kb), ("MemFree", kb), ("MemAvailable", kb)];
-    fields.extend(
-        [
-            "Buffers",
-            "Cached",
-            "SwapCached",
-            "Active",
-            "Inactive",
-            "Active(anon)",
-            "Inactive(anon)",
-            "Active(file)",
-            "Inactive(file)",
-            "Unevictable",
-            "Mlocked",
-            "SwapTotal",
-            "SwapFree",
-            "Dirty",
-            "Writeback",
-            "AnonPages",
-            "Mapped",
-            "Shmem",
-            "KReclaimable",
-            "Slab",
-            "SReclaimable",
-            "SUnreclaim",
-            "KernelStack",
-            "PageTables",
-            "NFS_Unstable",
-            "Bounce",
-            "WritebackTmp",
-        ]
-        .map(|name| (name, 0)),
-    );
-    fields.extend([("CommitLimit", kb), ("Committed_AS", 0)]);
-    fields.extend(["VmallocTotal", "VmallocUsed", "VmallocChunk", "Percpu"].map(|name| (name, 0)));
-    let mut out = String::new();
-    for (name, value) in fields {
+    fn line(out: &mut String, name: &str, value: u64) {
         out.push_str(&format!("{:<16}{value:>8} kB\n", format!("{name}:")));
+    }
+    let kb = total / 1024;
+    let mut out = String::new();
+    for name in ["MemTotal", "MemFree", "MemAvailable"] {
+        line(&mut out, name, kb);
+    }
+    for name in [
+        "Buffers",
+        "Cached",
+        "SwapCached",
+        "Active",
+        "Inactive",
+        "Active(anon)",
+        "Inactive(anon)",
+        "Active(file)",
+        "Inactive(file)",
+        "Unevictable",
+        "Mlocked",
+        "SwapTotal",
+        "SwapFree",
+        "Zswap",
+        "Zswapped",
+        "Dirty",
+        "Writeback",
+        "AnonPages",
+        "Mapped",
+        "Shmem",
+        "KReclaimable",
+        "Slab",
+        "SReclaimable",
+        "SUnreclaim",
+        "KernelStack",
+        "PageTables",
+        "SecPageTables",
+        "NFS_Unstable",
+        "Bounce",
+        "WritebackTmp",
+    ] {
+        line(&mut out, name, 0);
+    }
+    line(&mut out, "CommitLimit", kb / 2);
+    line(&mut out, "Committed_AS", 0);
+    // The vmalloc area of 4-level paging: 32 TiB less a byte.
+    line(&mut out, "VmallocTotal", ((32u64 << 40) - 1) >> 10);
+    for name in ["VmallocUsed", "VmallocChunk", "Percpu"] {
+        line(&mut out, name, 0);
+    }
+    // A longer name with a narrower number, as Linux prints it.
+    out.push_str(&format!("{:<19}{:>5} kB\n", "HardwareCorrupted:", 0));
+    for name in [
+        "AnonHugePages",
+        "ShmemHugePages",
+        "ShmemPmdMapped",
+        "FileHugePages",
+        "FilePmdMapped",
+        "CmaTotal",
+        "CmaFree",
+        "Unaccepted",
+        "Balloon",
+    ] {
+        line(&mut out, name, 0);
     }
     // Counts of huge pages have no unit.
     for name in [
@@ -738,8 +766,11 @@ pub(crate) fn render_meminfo(total: u64) -> Vec<u8> {
     ] {
         out.push_str(&format!("{:<16}{:>8}\n", format!("{name}:"), 0));
     }
-    out.push_str(&format!("{:<16}{:>8} kB\n", "Hugepagesize:", 2048));
-    out.push_str(&format!("{:<16}{:>8} kB\n", "Hugetlb:", 0));
+    line(&mut out, "Hugepagesize", 2048);
+    line(&mut out, "Hugetlb", 0);
+    let small = kb.min(2048);
+    line(&mut out, "DirectMap4k", small);
+    line(&mut out, "DirectMap2M", kb - small);
     out.into_bytes()
 }
 
@@ -3818,6 +3849,8 @@ mod generated_tests {
              Mlocked:               0 kB\n\
              SwapTotal:             0 kB\n\
              SwapFree:              0 kB\n\
+             Zswap:                 0 kB\n\
+             Zswapped:              0 kB\n\
              Dirty:                 0 kB\n\
              Writeback:             0 kB\n\
              AnonPages:             0 kB\n\
@@ -3829,21 +3862,34 @@ mod generated_tests {
              SUnreclaim:            0 kB\n\
              KernelStack:           0 kB\n\
              PageTables:            0 kB\n\
+             SecPageTables:         0 kB\n\
              NFS_Unstable:          0 kB\n\
              Bounce:                0 kB\n\
              WritebackTmp:          0 kB\n\
-             CommitLimit:     4194304 kB\n\
+             CommitLimit:     2097152 kB\n\
              Committed_AS:          0 kB\n\
-             VmallocTotal:          0 kB\n\
+             VmallocTotal:   34359738367 kB\n\
              VmallocUsed:           0 kB\n\
              VmallocChunk:          0 kB\n\
              Percpu:                0 kB\n\
+             HardwareCorrupted:     0 kB\n\
+             AnonHugePages:         0 kB\n\
+             ShmemHugePages:        0 kB\n\
+             ShmemPmdMapped:        0 kB\n\
+             FileHugePages:         0 kB\n\
+             FilePmdMapped:         0 kB\n\
+             CmaTotal:              0 kB\n\
+             CmaFree:               0 kB\n\
+             Unaccepted:            0 kB\n\
+             Balloon:               0 kB\n\
              HugePages_Total:       0\n\
              HugePages_Free:        0\n\
              HugePages_Rsvd:        0\n\
              HugePages_Surp:        0\n\
              Hugepagesize:       2048 kB\n\
-             Hugetlb:               0 kB\n"
+             Hugetlb:               0 kB\n\
+             DirectMap4k:        2048 kB\n\
+             DirectMap2M:     4192256 kB\n"
         );
         assert_eq!(render_comm(b"name\0rest"), b"name\n");
         let stat = render_system_stat(&SystemStat {

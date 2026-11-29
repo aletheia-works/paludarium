@@ -4095,16 +4095,14 @@ pub(crate) fn scatter(
 }
 /// Whether a read of `file`, of `stat`, copies out up to the page that
 /// faults, as `filemap_read` and `seq_read_iter` do for a regular file and
-/// most of `/proc`'s: not the files of `/proc` whose own read operations
-/// give `EFAULT` for a fault (`cmdline`, `environ`, `mem`, `pagemap`,
-/// `/proc/sys`), which are copied out whole or not at all.
+/// most of `/proc`'s, `cmdline` too: not `/proc`'s `mem`, `pagemap` and
+/// `/proc/sys` files, which are copied out whole or not at all.
 fn copies_in_part(file: &Arc<dyn FileHandle>, stat: &FileStat) -> bool {
     stat.mode & S_IFMT == S_IFREG
         && !file.as_any().is_some_and(|file| {
             file.is::<crate::proc::PagemapFile>()
                 || file.is::<crate::proc::MemFile>()
                 || crate::sysctl::is_file(file)
-                || crate::seq::reads_on_its_own(file)
         })
 }
 /// Whether every byte of `segments` can be written, as [`iovecs`] checks.

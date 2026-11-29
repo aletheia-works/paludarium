@@ -419,12 +419,8 @@ verified.
   page that faults, as Linux's `copy_to_user` does. So do `read`, `readv`,
   `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
   giving the bytes copied and moving the file position by them alone; a seq
-  file keeps the rest for the next read. `/proc`'s files with read
-  operations of their own (`cmdline`, `environ`, `mem`, `pagemap`,
-  `/proc/sys`, `oom_adj`, `coredump_filter`, `sessionid` and the like) give
-  `EFAULT` before reading and keep their position. Linux gives `EFAULT` for
-  most of them too, but moves a `/proc/sys` file's position past what it
-  read, and copies `oom_adj`, `coredump_filter` and `sessionid` out in part.
+  file keeps the rest for the next read. `/proc`'s `mem` and `pagemap` and
+  `/proc/sys`'s files give `EFAULT` before reading and keep their position.
   Other kinds of file, and most other calls, write their output whole or
   not at all, so one that faults leaves the part before the fault
   unwritten, where Linux has written it.

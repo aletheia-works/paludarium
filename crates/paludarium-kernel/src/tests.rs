@@ -2637,13 +2637,6 @@ fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
     assert_eq!(read(&f, good, length as usize - 5), &version[5..]);
     // At its end a read gives 0, wherever it points.
     assert_eq!(f.ret(0, &[proc, end, 0x100]), 0);
-    // cmdline has a read operation of its own, which gives EFAULT.
-    f.mem
-        .write(GuestAddr(name), b"/proc/self/cmdline\0")
-        .unwrap();
-    let line = f.ret(2, &[name, 0]);
-    assert_eq!(f.ret(0, &[line, end - 1, 0x100]), errno(Errno::EFAULT));
-    assert_eq!(f.ret(8, &[line, 0, 1]), 0);
 }
 #[test]
 fn dev_reports_its_devices_and_lists_them() {

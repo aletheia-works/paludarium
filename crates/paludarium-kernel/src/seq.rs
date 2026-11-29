@@ -233,13 +233,6 @@ impl SeqFile {
 pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
 }
-/// Whether `file` is one of these that Linux gives a read operation of its
-/// own ([`SeqFile::not_seq_opened`]), such as `cmdline`'s, which this
-/// emulator copies out whole or not at all.
-pub(crate) fn reads_on_its_own(file: &dyn std::any::Any) -> bool {
-    file.downcast_ref::<SeqFile>()
-        .is_some_and(|file| !file.seq_opened)
-}
 /// Keeps the last `n` bytes a read of `file` took for the next read, as
 /// `seq_read_iter` keeps what it could not copy in its buffer; false when
 /// `file` is not one of these or the bytes are no longer held.

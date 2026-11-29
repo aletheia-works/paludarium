@@ -198,7 +198,7 @@ static int case_read(void) {
     printf("seq part=%ld wrote=%d pos=%ld rest=%d\n", seq, !memcmp(end - 5, full, 5), pos,
            whole > 5 && more == whole - 5 && !memcmp(rest, full + 5, more));
     close(proc);
-    /* cmdline's own read operation gives EFAULT for a fault. */
+    /* cmdline, of a read operation of its own, copies out in part too. */
     proc = open("/proc/self/cmdline", O_RDONLY);
     long line = result(read(proc, end - 5, 100));
     pos = lseek(proc, 0, SEEK_CUR);

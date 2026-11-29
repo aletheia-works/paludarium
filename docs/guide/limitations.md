@@ -776,9 +776,9 @@ verified.
   `ENOMEM`, as on Linux 7.0, the kernel the differential tests run on;
   Linux master's `io_uring_get_unmapped_area` gives `EINVAL`. This follows
   master once the test runners' kernel does.
-  The features are Linux
-  6.12's, so `IORING_FEAT_RW_ATTR` and `_NO_IOWAIT` are not reported,
-  though `IORING_ENTER_NO_IOWAIT` is taken. A pseudo-terminal's read waits in
+  The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
+  master's `IORING_FEAT_REGBUF_TYPES` is not, as
+  `IORING_RSRC_UPDATE_EXTENDED` is not here. A pseudo-terminal's read waits in
   `io_uring_enter` instead of waiting for its file as a pipe's read does. A file that is never read (an epoll instance, a ring)
   fails with `EINVAL` at once, where Linux first waits for it to be ready.
   An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an

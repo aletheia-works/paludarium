@@ -95,9 +95,11 @@ const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_SINGLE_ISSUER
     | SETUP_DEFER_TASKRUN
     | SETUP_NO_SQARRAY;
-/// The features Linux 6.12 reports, `IORING_FEAT_SINGLE_MMAP` to
-/// `_MIN_TIMEOUT`.
-const FEATURES: u32 = (1 << 16) - 1;
+/// The features Linux 7.0 reports, `IORING_FEAT_SINGLE_MMAP` to
+/// `_NO_IOWAIT`. Master's `_REGBUF_TYPES` comes with
+/// `IORING_RSRC_UPDATE_EXTENDED`, which the differential tests' runners
+/// do not have.
+const FEATURES: u32 = (1 << 18) - 1;
 
 const ENTER_GETEVENTS: u32 = 1 << 0;
 const ENTER_EXT_ARG: u32 = 1 << 3;

@@ -862,7 +862,7 @@ impl Files {
             .remove(&fd);
         drop(closed);
     }
-    /// Installs a pair, as pipe and socketpair do: both descriptors or, with
+    /// Installs a pair, as socketpair does: both descriptors or, with
     /// fewer than two free below `limit`, neither (EMFILE). One lock covers
     /// both, so no other thread sees only the first.
     pub(crate) fn install_pair(

@@ -9506,8 +9506,10 @@ static int io_uring_case(void) {
     printf("\ncq_off:");
     for (int i = 0; i < 7; i++) printf(" %u", *u32p(p, 80 + 4 * i));
     /* SINGLE_MMAP, NODROP, EXT_ARG and RSRC_TAGS: what libuv and liburing
-       look for. */
+       look for. Then Linux 7.0's, SINGLE_MMAP to NO_IOWAIT, whole; the bits
+       after them are master's. */
     printf("\nfeatures: %d\n", (*u32p(p, 20) & 0x503) == 0x503);
+    printf("features-7.0: %#x\n", *u32p(p, 20) & 0x3ffff);
     printf("cloexec: %d\n", fcntl((int)fd, F_GETFD) & FD_CLOEXEC);
     close((int)fd);
 

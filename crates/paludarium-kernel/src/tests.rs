@@ -5692,7 +5692,7 @@ mod io_uring {
         let fd = f.ret(425, &[3, p]);
         assert!(fd < 1024);
         assert_eq!((u32_at(&f, p), u32_at(&f, p + 4)), (4, 8));
-        assert_eq!(u32_at(&f, p + 20), 0xffff);
+        assert_eq!(u32_at(&f, p + 20), 0x3ffff);
         // sq_off: head, tail, ring_mask, ring_entries, flags, dropped, array.
         let sq_off: Vec<u32> = (0..7).map(|i| u32_at(&f, p + 40 + 4 * i)).collect();
         assert_eq!(sq_off, [0, 4, 16, 24, 36, 32, 192]);

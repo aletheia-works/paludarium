@@ -18959,6 +18959,47 @@ static void pp_reads(const char *name, int fd, size_t want, int times) {
     }
     printf("\n");
 }
+/* The pipe-user-pages case: as nobody, whose pipes no other process holds,
+   with fs.pipe-user-pages-soft at its first 16384 and no hard limit, 64
+   pipes grown to fs.pipe-max-size's 1 MiB (256 pages each) fill the soft
+   limit; the next pipe goes past it, so it gets 2 pages, may not grow
+   (EPERM) but may shrink, and once the others are closed a new pipe has
+   its 16 pages again. Runs as root natively, to become nobody. */
+static int pipe_user_pages_case(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(80);
+        int reads[64], grown = 0;
+        for (int i = 0; i < 64; i++) {
+            int p[2];
+            if (pipe(p)) _exit(81);
+            close(p[1]);
+            reads[i] = p[0];
+            grown += fcntl(p[0], F_SETPIPE_SZ, 1 << 20) == 1 << 20;
+        }
+        int p[2];
+        if (pipe(p)) _exit(82);
+        int cut = fcntl(p[0], F_GETPIPE_SZ);
+        errno = 0;
+        int grow = fcntl(p[0], F_SETPIPE_SZ, 65536);
+        int grow_errno = errno;
+        int shrink = fcntl(p[0], F_SETPIPE_SZ, 4096);
+        printf("grown=%d past-soft size=%d grow=%d errno=%d shrink=%d\n", grown, cut, grow, grow_errno,
+               shrink);
+        close(p[0]);
+        close(p[1]);
+        for (int i = 0; i < 64; i++) close(reads[i]);
+        if (pipe(p)) _exit(83);
+        printf("after closing: size=%d\n", fcntl(p[0], F_GETPIPE_SZ));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
 static int pipe_packets_case(void) {
     int p[2];
     if (pipe2(p, O_DIRECT | O_NONBLOCK)) {
@@ -47587,6 +47628,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setattrs")) return setattrs_case();
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
+    if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();

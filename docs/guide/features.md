@@ -725,6 +725,18 @@ kernel.
   writes such a core only to an absolute path or a pipe, and `core` is
   neither.
 
+- `/proc/sys/fs/pipe-user-pages-soft` (16384 at first) and
+  `/proc/sys/fs/pipe-user-pages-hard` (0, no limit) are the machine's,
+  root's files of mode 0644 that take an `unsigned long`
+  (`proc_doulongvec_minmax`). Each pipe and FIFO counts its pages against
+  the real user that made it, as Linux's `user_struct` counts
+  `pipe_bufs`, until the pipe goes. For a user without `CAP_SYS_RESOURCE`
+  and `CAP_SYS_ADMIN`, a new pipe that takes the count past the soft limit
+  gets 2 pages, one past the hard limit is not made (`pipe2` is `ENFILE`
+  and a FIFO's open `ENOMEM`), and `F_SETPIPE_SZ` may not grow a pipe so
+  that the count goes past either (`EPERM`), as `alloc_pipe_info` and
+  `pipe_set_size` have it. A shrink is always let through.
+
 - A pipe holds 16 buffers of a page each (64 KiB), as on Linux, and
   `fcntl`'s `F_SETPIPE_SZ` and `F_GETPIPE_SZ` resize and report it like
   `pipe_set_size`: a power of two of at least a page, `EBUSY` below the

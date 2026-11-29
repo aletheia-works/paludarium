@@ -115,12 +115,14 @@ fn join(
             Some(open) => open.open_again(flags)?,
             None => {
                 let [reader, _] = PipeEnd::fifo(node, Arc::clone(&c.files.readiness))?;
-                reader.start_within(
-                    c.processes.sysctls.pipe_max_size(),
-                    c.process
-                        .credentials
-                        .capable(crate::credentials::CAP_SYS_RESOURCE),
-                );
+                // Past the hard page limit: `ENOMEM`, as `fifo_open`.
+                reader
+                    .start_within(
+                        c.processes.sysctls.pipe_max_size(),
+                        crate::sockets::PipeMaker::of(&c.process.credentials),
+                        &c.processes.sysctls.pipe_pages,
+                    )
+                    .map_err(|()| Errno::ENOMEM)?;
                 reader.open_again(flags)?
             }
         };

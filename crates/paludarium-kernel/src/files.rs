@@ -3864,7 +3864,8 @@ pub(crate) fn iovecs(
 }
 /// The two ends of a new pipe, as `create_pipe_files` makes them for
 /// `pipe2` and io_uring's `IORING_OP_PIPE`: `O_NONBLOCK` on both, packets
-/// with `O_DIRECT`, no larger to start than `fs.pipe-max-size` allows, owned
+/// with `O_DIRECT`, no larger to start than `fs.pipe-max-size` and the
+/// caller's pipe page limits allow ([`crate::sockets::PipePages`]), owned
 /// by the caller's file system IDs. There are no
 /// watch queues, so a notification pipe (`O_NOTIFICATION_PIPE`) is `EINVAL`,
 /// a limitation the guide lists.
@@ -3874,10 +3875,15 @@ pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandl
     }
     let ends = crate::sockets::PipeEnd::pair(flags, Arc::clone(&c.files.readiness))?;
     let creds = &c.process.credentials;
-    ends[0].start_within(
-        c.processes.sysctls.pipe_max_size(),
-        creds.capable(crate::credentials::CAP_SYS_RESOURCE),
-    );
+    // No pipe past the hard page limit: `ENFILE`, as `create_pipe_files`.
+    let maker = crate::sockets::PipeMaker::of(creds);
+    ends[0]
+        .start_within(
+            c.processes.sysctls.pipe_max_size(),
+            maker,
+            &c.processes.sysctls.pipe_pages,
+        )
+        .map_err(|()| Errno(23))?;
     ends[0].set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
     Ok(ends.map(|end| end as Arc<dyn FileHandle>))
 }
@@ -6419,9 +6425,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         pipe.set_size(
                             a[2] as u32,
                             c.processes.sysctls.pipe_max_size(),
-                            c.process
-                                .credentials
-                                .capable(crate::credentials::CAP_SYS_RESOURCE),
+                            crate::sockets::PipeMaker::of(&c.process.credentials),
                         )
                     } else {
                         Ok(pipe.size())

@@ -196,10 +196,7 @@ verified.
   ready, where Linux does in the order they changed, so that of several that
   changed another may be the one it has seen.
   `vm/max_map_count` is of mode 0444 and bounds nothing, where Linux's is
-  root's to write (0644) and makes a mapping past it `ENOMEM`. There are no
-  `fs/pipe-user-pages-soft` and `fs/pipe-user-pages-hard`, and nothing counts
-  a user's pipe pages, so a pipe of a user past Linux's soft limit is not
-  made smaller nor refused growth (`EPERM`).
+  root's to write (0644) and makes a mapping past it `ENOMEM`.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left

@@ -626,6 +626,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   コアも書きません。Linux はそのようなコアを絶対パスかパイプにしか書かず、`core` は
   どちらでもないからです。
 
+- `/proc/sys/fs/pipe-user-pages-soft`（最初は 16384）と
+  `/proc/sys/fs/pipe-user-pages-hard`（0 で制限なし）はマシン全体のもので、
+  `unsigned long` を受け取る root のモード 0644 のファイルです（`proc_doulongvec_minmax`）。
+  パイプと FIFO は、Linux の `user_struct` が `pipe_bufs` を数えるのと同じく、作った
+  実ユーザーのページ数に、なくなるまで自分のページを数えます。`CAP_SYS_RESOURCE` も
+  `CAP_SYS_ADMIN` も持たないユーザーでは、`alloc_pipe_info` と `pipe_set_size` と同じく、
+  数がソフトの上限を超える新しいパイプは 2 ページになり、ハードの上限を超えるものは
+  作られず（`pipe2` は `ENFILE`、FIFO の open は `ENOMEM`）、どちらかを超えるように
+  `F_SETPIPE_SZ` で伸ばすこともできません（`EPERM`）。縮めるのはいつでもできます。
+
 - パイプは Linux と同じく 1 ページのバッファーを 16 個（64 KiB）持ちます。`fcntl` の
   `F_SETPIPE_SZ` と `F_GETPIPE_SZ` は、`pipe_set_size` と同じように大きさを変えて返します。
   大きさは 1 ページ以上の 2 のべき乗で、使っているバッファーより少なくすると `EBUSY`、

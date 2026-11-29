@@ -5322,8 +5322,11 @@ kernel.
   in Linux's formats: load averages of 0 with the running tasks (the threads
   `/proc/stat`'s `procs_running` counts), the live tasks and the last
   number the reader's PID namespace handed out in turn; 4 GiB of total,
-  free and available memory and
-  nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
+  free and available memory, with the anonymous, file and shmem pages the
+  address spaces map (each once, however many share it), those locked,
+  the tasks' kernel stacks and the memory charged against overcommit
+  counted as used (see limitations), no swap and no huge pages, in Linux
+  7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
   CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
   (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a

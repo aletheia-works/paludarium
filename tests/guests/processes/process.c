@@ -5555,6 +5555,15 @@ static long proc_read(const char *path, char *buffer, size_t size) {
 
 /* This process's stat, cmdline, comm, exe and cwd, and the system's loadavg,
    meminfo, uptime and stat: their format, and what the system calls say too. */
+/* A /proc/meminfo field in kB, or -1 when the line is missing. */
+static long meminfo_kb(const char *name) {
+    static char text[8192];
+    long n = proc_read("/proc/meminfo", text, sizeof text);
+    size_t length = strlen(name);
+    for (char *at = n > 0 ? text : NULL; at && *at; at = strchr(at, '\n') ? strchr(at, '\n') + 1 : NULL)
+        if (!strncmp(at, name, length) && at[length] == ':') return strtol(at + length + 1, NULL, 10);
+    return -1;
+}
 static int proc_own_files_cases(int argc, char **argv) {
     static char buffer[65536];
     sigset_t set;
@@ -5677,6 +5686,25 @@ static int proc_own_files_cases(int argc, char **argv) {
     }
     printf("meminfo names=%s\n", field_names);
     printf("meminfo direct-map-covers-total=%d\n", total && direct >= total);
+    /* What a mapping adds to the counts of memory in use, with room for
+       what the rest of the machine frees meanwhile. */
+    long committed = meminfo_kb("Committed_AS"), anon = meminfo_kb("AnonPages");
+    char *private_area = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (private_area == MAP_FAILED) return 86;
+    printf("meminfo committed-grows=%d\n", meminfo_kb("Committed_AS") - committed >= 48 << 10);
+    memset(private_area, 1, 64 << 20);
+    printf("meminfo anon-grows=%d\n", meminfo_kb("AnonPages") - anon >= 48 << 10);
+    long locked = meminfo_kb("Mlocked");
+    printf("meminfo mlock=%d", mlock(private_area, 1 << 20));
+    printf(" mlocked-grows=%d\n", meminfo_kb("Mlocked") - locked >= 768);
+    munmap(private_area, 64 << 20);
+    long shmem = meminfo_kb("Shmem"), mapped = meminfo_kb("Mapped");
+    char *shared_area = mmap(NULL, 16 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_area == MAP_FAILED) return 87;
+    memset(shared_area, 1, 16 << 20);
+    printf("meminfo shmem-grows=%d mapped-grows=%d\n", meminfo_kb("Shmem") - shmem >= 12 << 10,
+           meminfo_kb("Mapped") - mapped >= 12 << 10);
+    munmap(shared_area, 16 << 20);
     n = proc_read("/proc/uptime", buffer, sizeof buffer);
     double up = -1, idle = -1;
     int uptime_fields = sscanf(buffer, "%lf %lf", &up, &idle);

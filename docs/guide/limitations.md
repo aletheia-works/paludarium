@@ -203,8 +203,9 @@ verified.
   `vm/overcommit_memory` is kept and read
   back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
   at 2 a mapping or growth past the commit limit (`CommitLimit` in
-  `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`,
-  not here, would set) is not `ENOMEM`, nor at 0 one larger than memory and
+  `/proc/meminfo`, fixed at half of memory as `vm.overcommit_ratio`'s
+  default 50 gives it, as neither that nor `vm.overcommit_kbytes` is
+  here) is not `ENOMEM`, nor at 0 one larger than memory and
   swap together, as it is on Linux.
   `io` does not count what Linux's
   `kernel_read` and `kernel_write` count for the process (`execve` reading its
@@ -239,7 +240,16 @@ verified.
   is `ESRCH`; paludarium follows that once the runners run 7.2 or later, and
   the `gone-leader-files` case and the unit test
   `a_task_without_memory_has_its_files_owned_by_root` change with it.
-  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, with nothing used.
+  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
+  (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
+  only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and
+  `Cached`, so a page of tmpfs, a memfd or a file that nothing maps counts
+  nowhere), the pages of locked mappings (`Mlocked`, in each space that
+  locks a shared page), 16 KiB of kernel stack for each task, and the
+  private writable memory charged against overcommit (`Committed_AS`,
+  without shared anonymous memory or shmem files); the page lists
+  (`Active`, `Inactive` and the rest), slab, page tables and dirty or
+  writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.

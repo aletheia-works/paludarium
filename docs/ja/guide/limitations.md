@@ -172,7 +172,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`CONFIG_LSM_MMAP_MIN_ADDR`）付きでビルドした Linux は、その下限より下にマッピングを
   置きません。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
   だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
-  `CommitLimit`。ここにはない `vm.overcommit_ratio` と `vm.overcommit_kbytes` が決める）を
+  `CommitLimit`。ここには `vm.overcommit_ratio` も `vm.overcommit_kbytes` もないので、ratio の既定値 50 が決めるメモリーの半分に固定）を
   超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と
   違って `ENOMEM` になりません。`io` は、Linux の `kernel_read` と `kernel_write` が
   そのプロセスに数えるもの（`execve` がプログラムとインタープリターを読むこと、コアダンプの
@@ -202,7 +202,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   決めるので、これらのファイルはタスクのもののままで、開くと `ESRCH` です。ランナーが
   7.2 以降になったら paludarium もそれに合わせ、`gone-leader-files` のケースと単体テスト
   `a_task_without_memory_has_its_files_owned_by_root` もそのとき変わります。
-  `meminfo` は `sysinfo` と同じ固定の 4 GiB を、何も使っていないものとして返します。
+  `meminfo` は `sysinfo` と同じ固定の 4 GiB を返し、何を使っていてもすべて空き
+  （`MemFree`、`MemAvailable`）とします。使っている量として数えるのは、マップされた
+  ページ（`AnonPages`、`Mapped`、そのうちの `Shmem` と `Cached`。どこにもマップされて
+  いない tmpfs、memfd、ファイルのページはどこにも数えません）、ロックしたマッピングの
+  ページ（`Mlocked`。共有したページは、ロックしたアドレス空間ごとに数えます）、タスク
+  ごとに 16 KiB のカーネルスタック、オーバーコミットに数えるプライベートで書き込める
+  メモリー（`Committed_AS`。共有の無名メモリーと shmem のファイルは入りません）だけ
+  です。ページのリスト（`Active`、`Inactive` など）、slab、ページテーブル、dirty と
+  writeback のページは 0 です。
   `GPUActive` と `GPUReclaim` の行は 7.0 より後のカーネルのもので、CI のランナーの
   カーネルが出すのに合わせています。7.0 の行そのままを期待するプログラムには 2 行多く見えます。
 - **自分のルートの一部**：生成される `/proc` や `/dev`（またはその中のディレクトリ）への

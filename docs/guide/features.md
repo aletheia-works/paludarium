@@ -5632,7 +5632,8 @@ kernel.
   open with `O_ASYNC` and room (`POLL_OUT`) every writer one, an `O_RDWR`
   one being both, the one that turned it on last first, as Linux's
   `kill_fasync` goes through them. A standard stream opens, for the access
-  it has, as a new description of it.
+  it has, as a new description of it; any other access is `ENXIO`
+  ([limitations](./limitations)).
   `O_CREAT | O_EXCL` finds the link there (`EEXIST`), and `O_NOFOLLOW` does
   not follow it (`ELOOP`); with `O_PATH` too it opens the link itself, as on
   any symbolic link (`/dev`'s, or a filesystem's): a descriptor whose

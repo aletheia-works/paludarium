@@ -1607,6 +1607,13 @@ verified.
   pipe, terminal, socket or regular file, `SIOCOUTQ` for a terminal or
   socket. A guest's own pipes, sockets and regular files are counted as on
   Linux.
+- **Reopening the host's standard streams**: `open` of `/dev/fd/<n>` or
+  `/proc/self/fd/<n>` for one of them succeeds only for the access the
+  stream has (reading for standard input, writing for standard output and
+  error); any other access, such as `creat("/dev/fd/0")`, is `ENXIO`. Linux
+  opens the file behind the stream again, so there it succeeds for
+  `/dev/null`, a regular file, a terminal or a pipe, and only a socket gives
+  `ENXIO`. A guest's own pipes reopen for either access, as on Linux.
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

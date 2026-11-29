@@ -1103,14 +1103,14 @@ verified.
   IDs, the processes and `self` of that namespace, and its files are on
   `/proc`'s device, where each of Linux's has a device of its own.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts;
-  any other type is `ENODEV`, as from a kernel without it, and so is
-  `fsopen` of `proc`. Once Linux's
-  checks before them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a
-  remount, a mount on or a move of the generated `/proc` or `/dev` (or a
-  file in them, but for `/dev/shm` and what is below it, and a proc file
-  system on `/proc` itself), a read-only proc file system, one with
-  `nosymfollow`, and proc's own options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
+  file systems and bind mounts; any other type is `ENODEV`, as from a
+  kernel without it, and so is `fsopen` of `proc`. A proc file system may
+  be mounted on the generated `/proc` itself. Once Linux's checks before
+  them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a remount, any other
+  mount on or a move of the generated `/proc` or `/dev` (or a file in
+  them, but for `/dev/shm` and what is below it), a read-only proc file
+  system, one with `nosymfollow`, proc's own options (`hidepid`, `gid`,
+  `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
   learns they are not supported, as do `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master) and `MOUNT_ATTR_NOSYMFOLLOW` on

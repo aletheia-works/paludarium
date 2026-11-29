@@ -901,12 +901,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   カーネル自身の `/proc` を見せます。マウントしたプロセスの PID 名前空間が何であれ、
   最初の PID 名前空間の ID を示します。Linux はその名前空間の ID、プロセス、`self` を示します。
   そのファイルは `/proc` のデバイスにあります。Linux ではそれぞれが自分のデバイスを持ちます。
-- **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc ファイルシステム、バインドマウントだけで、ほかの型は、
-  それがないカーネルと同じく `ENODEV` です。`proc` の `fsopen` も同じです。それより前の Linux の確認を通ったあと、
-  tmpfs の `MS_NOSYMFOLLOW` とマウントし直しで付ける `MS_NOSYMFOLLOW`、生成される
-  `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下と、`/proc` そのものへの proc ファイルシステムを除く）へのマウントやその移動、
-  読み出し専用の proc ファイルシステム、`nosymfollow` 付きのもの、proc 自身のオプション（`hidepid`、`gid`、`subset`）、パスのないファイルへの
-  ディスクリプタのリンクのバインドマウントは
+- **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
+  ファイルシステム、バインドマウントだけで、ほかの型は、それがないカーネルと同じく
+  `ENODEV` です。`proc` の `fsopen` も同じです。proc ファイルシステムは、生成される
+  `/proc` そのものにもマウントできます。それより前の Linux の確認を通ったあと、tmpfs の
+  `MS_NOSYMFOLLOW` とマウントし直しで付ける `MS_NOSYMFOLLOW`、生成される `/proc` や
+  `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
+  読み出し専用の proc ファイルシステム、`nosymfollow` 付きのもの、proc 自身のオプション
+  （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
+  バインドマウントは
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`fsmount` の
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）と
   tmpfs への `MOUNT_ATTR_NOSYMFOLLOW`、`/proc` や `/dev` の `fspick`、ID を

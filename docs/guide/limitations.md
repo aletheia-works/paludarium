@@ -443,9 +443,13 @@ verified.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
-  deletes and batches, AF_UNIX sockets' `getsockopt`, and the addresses
-  and control messages of `recvmsg` and `recvfrom` write the part before
-  the page that faults, as Linux's `copy_to_user` does. So do `read`,
+  deletes and batches, AF_UNIX sockets' `getsockopt`, the addresses
+  and control messages of `recvmsg` and `recvfrom`, `get_mempolicy`'s node
+  mask (its zeros past the machine's nodes first), the statuses of
+  `move_pages` without nodes (16 at a time), and the lock of `fcntl`'s
+  `F_GETLK` and `F_OFD_GETLK` write the part before the page that faults,
+  as Linux's `copy_to_user` does. The lock is read in whole first, so only
+  a page that cannot be written but can be read shows its part. So do `read`,
   `readv`, `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included, giving the bytes copied and
   moving the file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give

@@ -15825,6 +15825,57 @@ fn bpf_follows_linux_master_where_the_ci_kernel_differs() {
         errno(Errno::EINVAL)
     );
 }
+/// F_GETLK's lock, get_mempolicy's node mask and move_pages's statuses are
+/// each one `copy_to_user`: what fits before a page that cannot be written
+/// is written, then `EFAULT`.
+#[test]
+fn lock_mempolicy_and_move_pages_copy_out_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let edge = DATA + 0x1000;
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    // F_GETLK, its struct flock reaching a read-only page: read in whole,
+    // written back up to the page.
+    let path = put(&mut f, 0, b"/tmp/straddling-lock");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    assert!(fd < 1024);
+    let lock = edge - 12;
+    f.mem.write(GuestAddr(lock), &[0u8; 12]).unwrap();
+    f.mem.write(GuestAddr(lock), &1i16.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(10, &[edge, 0x1000, 1]), 0);
+    assert_eq!(f.ret(72, &[fd, 5, lock]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, lock, 2), 2i16.to_le_bytes());
+    assert_eq!(f.ret(10, &[edge, 0x1000, 3]), 0);
+    // get_mempolicy's node mask: its first word up to the page; then the
+    // zeros past nr_node_ids, which go first, up to the page too.
+    assert_eq!(f.ret(10, &[edge, 0x1000, 0]), 0);
+    let mask = edge - 4;
+    f.mem.write(GuestAddr(mask), &[0xee; 4]).unwrap();
+    assert_eq!(f.ret(239, &[0, mask, 64, 0, 4]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, mask, 4), [1, 0, 0, 0]);
+    let mask = edge - 12;
+    f.mem.write(GuestAddr(mask), &[0xee; 12]).unwrap();
+    assert_eq!(f.ret(239, &[0, mask, 256, 0, 4]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, mask, 12), [[0xee; 8].as_slice(), &[0; 4]].concat());
+    // move_pages's statuses, a chunk of them reaching the page.
+    let pages = DATA + 0x200;
+    for i in 0..3u64 {
+        f.mem
+            .write(GuestAddr(pages + i * 8), &(DATA + i * 0x100).to_le_bytes())
+            .unwrap();
+    }
+    let status = edge - 8;
+    f.mem.write(GuestAddr(status), &[0xee; 8]).unwrap();
+    assert_eq!(
+        f.ret(279, &[0, 3, pages, 0, status, 0]),
+        errno(Errno::EFAULT)
+    );
+    assert_eq!(read(&f, status, 8), [0; 8]);
+    assert_eq!(f.ret(10, &[edge, 0x1000, 3]), 0);
+}
 /// The verifier's log and a map batch write what they can before the page
 /// that faults, and are `EFAULT`.
 #[test]

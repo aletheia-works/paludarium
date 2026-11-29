@@ -39241,6 +39241,55 @@ int main(int argc, char **argv) {
 #undef MBIND
         return 0;
     }
+    if (!strcmp(mode, "straddle-copy-out")) {
+        /* Structs that reach a page that cannot be written: F_GETLK's lock
+           (read in whole, so the next page is read-only), get_mempolicy's
+           mode and node mask, and move_pages's statuses (the next page is
+           unmapped). Each row prints the result and the bytes before the
+           page, 0xaa where nothing was written. */
+        long page = sysconf(_SC_PAGESIZE);
+        unsigned char *two =
+            mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (two == MAP_FAILED) return 80;
+        unsigned char *edge = two + page;
+#define STRADDLE_ROW(name, call, n)                                                       \
+    do {                                                                                  \
+        errno = 0;                                                                        \
+        long straddle_r = (call);                                                         \
+        printf("%s %ld %d", name, straddle_r, straddle_r < 0 ? errno : 0);                \
+        for (int straddle_i = 0; straddle_i < (n); straddle_i++)                          \
+            printf("%s%02x", straddle_i ? "" : " ", edge[straddle_i - (n)]);              \
+        putchar('\n');                                                                   \
+        fflush(stdout);                                                                   \
+    } while (0)
+        char path[64];
+        snprintf(path, sizeof path, "/tmp/straddle-lock-%d", (int)getpid());
+        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return 81;
+        unlink(path);
+        if (mprotect(edge, (size_t)page, PROT_READ)) return 82;
+        struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        memset(edge - 16, 0xaa, 16);
+        memcpy(edge - 12, &fl, 12);
+        STRADDLE_ROW("getlk", syscall(SYS_fcntl, fd, F_GETLK, edge - 12), 12);
+        memset(edge - 16, 0xaa, 16);
+        memcpy(edge - 12, &fl, 12);
+        STRADDLE_ROW("ofd-getlk", syscall(SYS_fcntl, fd, F_OFD_GETLK, edge - 12), 12);
+        close(fd);
+        if (munmap(edge, (size_t)page)) return 83;
+        memset(edge - 16, 0xaa, 16);
+        STRADDLE_ROW("mode", syscall(SYS_get_mempolicy, edge - 2, NULL, 0, NULL, 0), 2);
+        memset(edge - 16, 0xaa, 16);
+        STRADDLE_ROW("mask", syscall(SYS_get_mempolicy, NULL, edge - 4, 64, NULL, 4), 4);
+        memset(edge - 16, 0xaa, 16);
+        STRADDLE_ROW("mask-zeros", syscall(SYS_get_mempolicy, NULL, edge - 12, 256, NULL, 4), 12);
+        void *pages[3] = {two, two + 64, two + 128};
+        two[0] = 1;
+        memset(edge - 16, 0xaa, 16);
+        STRADDLE_ROW("move-pages", syscall(SYS_move_pages, 0, 3, pages, NULL, edge - 8, 0), 8);
+#undef STRADDLE_ROW
+        return 0;
+    }
     if (!strcmp(mode, "landlock")) {
         /* A directory with a and b inside, each with a file f; c in a. */
         char top[64], a[80], b[80], af[96], bf[96], ac[96], tmp[128];

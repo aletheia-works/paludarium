@@ -1123,6 +1123,7 @@ mod linux {
         processes_stdio_flags => ("stdio-flags", "process"),
         processes_stop_cont_handler => ("stop-cont-handler", "process"),
         processes_stop_restart => ("stop-restart", "process"),
+        processes_straddle_copy_out => ("straddle-copy-out", "process"),
         processes_sysctl_constants => ("sysctl-constants", "process"),
         processes_sysctl_limits => ("sysctl-limits", "process"),
         processes_sysinfo => ("sysinfo", "process"),

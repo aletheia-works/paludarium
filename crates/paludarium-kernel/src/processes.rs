@@ -343,7 +343,9 @@ pub struct Processes {
     /// `pid_max` they are below.
     first: Arc<Namespace>,
     entries: Mutex<BTreeMap<u32, Entry>>,
-    /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`.
+    /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`,
+    /// and before a PID namespace's numbers, which [`Self::free`] lets go
+    /// of with it.
     serials: Arc<Mutex<Serials>>,
     tasks: Arc<TaskCount>,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
@@ -2206,17 +2208,15 @@ impl Processes {
     /// may be handed out again, and its numbers in the nested PID
     /// namespaces it was in go.
     fn free(&self, ids: &[u32]) {
-        let spaces: Vec<(u32, Arc<Namespace>)> = {
-            let mut serials = self.serials();
-            ids.iter()
-                .filter_map(|&id| {
-                    serials.by_id.remove(&id);
-                    serials.spaces.remove(&id).map(|space| (id, space))
-                })
-                .collect()
-        };
-        for (id, space) in spaces {
-            space.leave(id);
+        // Its numbers go before the serials are let go of, so that no
+        // `allocate` or `set_tid` hands the ID out again while they are
+        // still there.
+        let mut serials = self.serials();
+        for &id in ids {
+            serials.by_id.remove(&id);
+            if let Some(space) = serials.spaces.remove(&id) {
+                space.leave(id);
+            }
         }
     }
     /// Frees the ID of thread `tid`, which a tracer held as an exit it had

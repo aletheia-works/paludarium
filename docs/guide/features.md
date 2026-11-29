@@ -6104,7 +6104,13 @@ kernel.
   ends without an `execve` owns the events it opened no more
   (`perf_event_exit_task`), and the events that count it go to Linux's
   `EXIT` state: they count no more, keep their last count and times to be
-  read, stay in their group and lead no new group (`ENODEV`). With
+  read, stay in their group and lead no new group (`ENODEV`). So does an
+  `execve` that leaves the process not dumpable by its user (a set-ID
+  program, or real and effective IDs that differ), as `begin_new_exec` runs
+  `perf_event_exit_task` once the new credentials are in place: the events
+  that count the thread take the new program's `PERF_RECORD_COMM`, then its
+  `PERF_RECORD_EXIT`, and are hung up (`POLLHUP`), and none of the new
+  program's mappings reach them, only the events of a CPU. With
   `inherit`, a new thread or process inherits the groups that count the
   thread that makes it, as `perf_event_init_task` does: each event of them
   gets one of its own, counting the new task, enabled as the one it comes

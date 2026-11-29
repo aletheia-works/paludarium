@@ -276,8 +276,13 @@ impl Log {
 
     /// `bpf_vlog_finalize` of `text`: what fits of it is written, its
     /// beginning in a fixed log (`BPF_LOG_FIXED`) and its end in a
-    /// rotating one, with a NUL; `ENOSPC` if it did not all fit, and
-    /// `EFAULT` if the buffer cannot be written. Gives `log_true_size`.
+    /// rotating one, with a NUL; `ENOSPC` if it did not all fit. Gives
+    /// `log_true_size`.
+    ///
+    /// Either log is written from the buffer's start as the verifier
+    /// goes, a rotating one round again once it is full. A page that
+    /// faults stops it there: the text before that page is left, and it
+    /// is `EFAULT`.
     fn finish(&self, c: &Context<'_>, text: &[u8]) -> (u32, Result<(), Errno>) {
         if self.level == 0 {
             return (0, Ok(()));
@@ -296,7 +301,16 @@ impl Log {
         };
         let mut out = kept.to_vec();
         out.push(0);
-        if c.mem.write(GuestAddr(self.buf), &out).is_err() {
+        // The first time round, before any of it is rotated.
+        let first = &text[..text.len().min(self.size as usize)];
+        let first_round = if first.len() < out.len() {
+            &out[..]
+        } else {
+            first
+        };
+        if c.copy_out(self.buf, first_round) < first_round.len()
+            || c.copy_out(self.buf, &out) < out.len()
+        {
             return (len_max, Err(Errno::EFAULT));
         }
         if len_max > self.size {
@@ -458,7 +472,8 @@ fn verify(
         let depths: Vec<String> = stack_depth.iter().map(u32::to_string).collect();
         lines.push(format!("stack depth {} max {max}", depths.join("+")));
     }
-    // print_verification_stats: the walk keeps no states to prune with.
+    // print_verification_stats: no states are kept to prune with (the
+    // walk's memo is not that).
     lines.push(format!(
         "processed {processed} insns (limit {COMPLEXITY_LIMIT_INSNS}) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0"
     ));

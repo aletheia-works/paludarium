@@ -398,6 +398,8 @@ mod linux {
         bpf_bloom => ("bpf-bloom", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_calls => ("bpf-calls", "bpf", root),
+        // Its maps and loads need CAP_BPF.
+        bpf_copy_out => ("bpf-copy-out", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_elements => ("bpf-elements", "bpf", root),
         // Its maps need CAP_BPF.
@@ -739,6 +741,7 @@ mod linux {
         processes_enoent => ("enoent", "process"),
         processes_etxtbsy => ("etxtbsy", "process"),
         processes_exec => ("exec", "process"),
+        processes_exec_io => ("exec-io", "process"),
         processes_exec_names => ("exec-names", "process"),
         processes_exec_pending => ("exec-pending", "exec-pending"),
         processes_exec_truncated => ("exec-truncated", "process"),
@@ -792,6 +795,8 @@ mod linux {
         processes_futex_wake_op => ("futex-wake-op", "process"),
         processes_generated_binds => ("generated-binds", "process"),
         processes_generated_changes => ("generated-changes", "process"),
+        // Changes /dev/full's mode and owner as root, then opens it as nobody.
+        processes_generated_dev_nodes => ("generated-dev-nodes", "process", root),
         processes_generated_enotdir => ("generated-enotdir", "process"),
         processes_generated_link_names => ("generated-link-names", "process"),
         // Makes, removes and renames names in /proc as root, then becomes nobody.
@@ -1258,6 +1263,8 @@ mod linux {
         userfaultfd_poison => ("userfaultfd-poison", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_scan => ("userfaultfd-scan", "userfaultfd", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_scan_written => ("userfaultfd-scan-written", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_shared => ("userfaultfd-shared", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

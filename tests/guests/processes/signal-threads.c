@@ -24,10 +24,10 @@
  * what they are told to do. Each case is a process of its own, and each step
  * waits for the one before, with a watchdog only so that nothing hangs. */
 static struct shared {
-    volatile int taken[65][4], loops[4], job[4], done[4], gone, vforked;
+    volatile int taken[65][4], loops[4], job[4], done[4], parked[4], gone, vforked;
     volatile pid_t tids[4];
 } *s;
-static int count, pair[2];
+static int count, pair[2], quiet[2], spun = SIGPROF;
 static pid_t target;
 static void ms(long n) {
     struct timespec t = {n / 1000, n % 1000 * 1000000};
@@ -102,11 +102,20 @@ static void *thread(void *arg) {
                 s->done[i]++;
                 s->gone = 1;
                 return NULL;
-            case 8:
-                while (!total(SIGPROF)) {}
+            case 8: /* runs until signal `spun` comes */
+                while (!total(spun)) {}
                 write(pair[1], "x", 1);
                 break;
             case 9: mask(SIG_BLOCK, SIGUSR2); break;
+            case 10: mask(SIG_BLOCK, SIGPROF); break;
+            case 11: handle(SIGUSR1, SA_RESTART); break;
+            case 12: { /* sleeps until it is let go, and so takes no tick */
+                char byte;
+                s->parked[i] = 1;
+                read(quiet[0], &byte, 1);
+                s->parked[i] = 0;
+                break;
+            }
             }
             s->done[i]++;
         }
@@ -171,6 +180,37 @@ static int pending(int number) {
     uint64_t set = 0;
     syscall(SYS_rt_sigpending, &set, 8L);
     return (int)(set >> (number - 1) & 1);
+}
+/* The threads but i sleep in a read until `spin` lets them go, so that no
+ * tick finds them: none wakes now and then as they do in ppoll. */
+static void park(int i) {
+    pipe(quiet);
+    for (int j = 1; j <= count; j++) {
+        if (j == i) continue;
+        s->job[j] = 12;
+        UNTIL(s->parked[j]);
+    }
+    ms(20);
+}
+/* Thread i runs until signal `spun` comes, as the others sleep; those
+ * `park` put to sleep go on after. */
+static void spin(int i) {
+    char byte;
+    pipe(pair);
+    s->job[i] = 8;
+    read(pair[0], &byte, 1);
+    for (int j = 1; j <= count; j++)
+        if (s->parked[j]) write(quiet[1], "x", 1);
+    for (int j = 1; j <= count; j++) UNTIL(!s->parked[j]);
+    settle();
+}
+/* A timer on `clock` that sends the process `number` 100 ms on, and every
+ * 10 s after if `periodic`. */
+static void posix_timer(clockid_t clock, int number, int periodic) {
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = number};
+    timer_t timer;
+    timer_create(clock, &event, &timer);
+    timer_settime(timer, 0, &(struct itimerspec){{periodic ? 10 : 0, 0}, {0, 100000000}}, NULL);
 }
 static void one(int n) {
     target = getpid();
@@ -321,17 +361,13 @@ static void one(int n) {
         mask(SIG_UNBLOCK, SIGUSR2);
         show("handled since", SIGUSR2);
         break;
-    case 11: { /* SIGPROF goes to the thread that runs, as the others sleep */
-        char byte;
+    case 11: /* SIGPROF goes to the thread that runs, as the others sleep */
         handle(SIGPROF, SA_RESTART);
-        pipe(pair);
         start(1);
         setitimer(ITIMER_PROF, &(struct itimerval){{0, 0}, {0, 100000}}, NULL);
-        s->job[1] = 8;
-        read(pair[0], &byte, 1);
+        spin(1);
         show("ITIMER_PROF", SIGPROF);
         break;
-    }
     case 12: { /* a thread that waits for it takes it */
         sigset_t set;
         sigemptyset(&set);
@@ -354,11 +390,56 @@ static void one(int n) {
         expect(SIGRTMIN + 3, 2);
         show("real-time", SIGRTMIN + 3);
         break;
+    case 14: /* but if that thread blocks it, from the one last chosen on */
+        handle(SIGPROF, SA_RESTART);
+        start(2);
+        tell(1, 10);
+        park(1);
+        setitimer(ITIMER_PROF, &(struct itimerval){{0, 0}, {0, 100000}}, NULL);
+        spin(1);
+        show("ITIMER_PROF, blocked by the thread that runs", SIGPROF);
+        break;
+    case 15: /* SIGVTALRM likewise */
+        handle(SIGVTALRM, SA_RESTART);
+        start(2);
+        spun = SIGVTALRM;
+        park(2);
+        setitimer(ITIMER_VIRTUAL, &(struct itimerval){{0, 0}, {0, 100000}}, NULL);
+        spin(2);
+        show("ITIMER_VIRTUAL", SIGVTALRM);
+        break;
+    case 16: /* and a timer's on the process's CPU-time clock */
+        start(2);
+        spun = SIGUSR1;
+        park(2);
+        posix_timer(CLOCK_PROCESS_CPUTIME_ID, SIGUSR1, 0);
+        spin(2);
+        show("CLOCK_PROCESS_CPUTIME_ID", SIGUSR1);
+        break;
+    case 17: /* or on the clock of the thread that runs */
+        start(2);
+        spun = SIGUSR2;
+        park(1);
+        posix_timer((clockid_t)(~(unsigned)s->tids[1] << 3 | 6), SIGUSR2, 0);
+        spin(1);
+        show("a thread's CPU-time clock", SIGUSR2);
+        break;
+    case 18: /* the thread whose sigaction no longer ignores a periodic
+              * timer's signal takes it */
+        start(3);
+        signal(SIGUSR1, SIG_IGN);
+        posix_timer(CLOCK_MONOTONIC, SIGUSR1, 1);
+        /* well after the expiry at 100 ms, even on a loaded machine */
+        ms(400);
+        tell(2, 11);
+        expect(SIGUSR1, 1);
+        show("unignored", SIGUSR1);
+        break;
     }
 }
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    for (int n = 0; n < 14; n++) {
+    for (int n = 0; n < 19; n++) {
         s = mmap(NULL, sizeof *s, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         pid_t pid = fork();
         if (!pid) {

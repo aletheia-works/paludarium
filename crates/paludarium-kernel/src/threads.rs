@@ -135,10 +135,10 @@ pub struct ThreadGroup {
     cpu_sleepers: std::sync::atomic::AtomicUsize,
     /// The processes with a POSIX timer armed on this one's CPU time, which
     /// its checkpoints expire, as Linux's tick of this process does
-    /// ([`Self::watch_cpu`]); this process's ID for them; and whether there
-    /// are any. Locked alone.
+    /// ([`Self::watch_cpu`]); this process as they name it, its ID's
+    /// handing out; and whether there are any. Each locked alone.
     cpu_watchers: Mutex<Vec<std::sync::Weak<ThreadGroup>>>,
-    cpu_watched_as: std::sync::atomic::AtomicU32,
+    cpu_watched_as: Mutex<crate::processes::TaskRef>,
     cpu_watched: std::sync::atomic::AtomicBool,
     /// The core dump a fatal signal started, which the last thread to end
     /// writes. Locked before `members`.
@@ -308,7 +308,7 @@ impl Default for ThreadGroup {
             posix_cpu_armed: std::sync::atomic::AtomicBool::new(false),
             cpu_sleepers: std::sync::atomic::AtomicUsize::new(0),
             cpu_watchers: Mutex::default(),
-            cpu_watched_as: std::sync::atomic::AtomicU32::new(0),
+            cpu_watched_as: Mutex::default(),
             cpu_watched: std::sync::atomic::AtomicBool::new(false),
             core: Mutex::default(),
             start_stack: AtomicU64::new(0),
@@ -858,9 +858,9 @@ impl ThreadGroup {
         }
     }
     /// Lets process `watcher` expire its POSIX timers on this process's CPU
-    /// time from this process's checkpoints, this process being `pid` to
+    /// time from this process's checkpoints, this process being `task` to
     /// it; it stops once the watcher has none armed or has gone.
-    pub(crate) fn watch_cpu(&self, pid: u32, watcher: &Arc<ThreadGroup>) {
+    pub(crate) fn watch_cpu(&self, task: crate::processes::TaskRef, watcher: &Arc<ThreadGroup>) {
         let mut watchers = self
             .cpu_watchers
             .lock()
@@ -871,7 +871,10 @@ impl ThreadGroup {
         {
             watchers.push(Arc::downgrade(watcher));
         }
-        self.cpu_watched_as.store(pid, Ordering::SeqCst);
+        *self
+            .cpu_watched_as
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = task;
         self.cpu_watched.store(true, Ordering::SeqCst);
     }
     /// Expires the timers other processes have on this process's CPU time
@@ -881,7 +884,10 @@ impl ThreadGroup {
         if !self.cpu_watched.load(Ordering::SeqCst) {
             return;
         }
-        let pid = self.cpu_watched_as.load(Ordering::SeqCst);
+        let task = *self
+            .cpu_watched_as
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let cpu = self.accounted_cpu();
         let watchers: Vec<_> = self
             .cpu_watchers
@@ -892,7 +898,7 @@ impl ThreadGroup {
         for weak in &watchers {
             let armed = weak
                 .upgrade()
-                .is_some_and(|watcher| watcher.expire_foreign(pid, cpu));
+                .is_some_and(|watcher| watcher.expire_foreign(task, cpu));
             if !armed {
                 done.push(weak.as_ptr());
             }
@@ -907,10 +913,10 @@ impl ThreadGroup {
                 .store(!watchers.is_empty(), Ordering::SeqCst);
         }
     }
-    /// Expires this process's POSIX timers on process `pid`'s CPU time,
+    /// Expires this process's POSIX timers on process `task`'s CPU time,
     /// which is `cpu`, and wakes its threads for their signals; whether any
     /// is still armed.
-    fn expire_foreign(&self, pid: u32, cpu: u64) -> bool {
+    fn expire_foreign(&self, task: crate::processes::TaskRef, cpu: u64) -> bool {
         let (directed, armed) = {
             let mut pending = self
                 .process_pending
@@ -918,7 +924,7 @@ impl ThreadGroup {
                 .unwrap_or_else(PoisonError::into_inner);
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             let queued = pending.pending.len();
-            let directed = timers.expire_foreign(&mut pending, pid, cpu, |number, thread| {
+            let directed = timers.expire_foreign(&mut pending, task, cpu, |number, thread| {
                 self.timer_queues(number, thread, Sent::Leader)
             });
             let fired = pending.pending.len() > queued;
@@ -927,7 +933,7 @@ impl ThreadGroup {
             } else {
                 Vec::new()
             };
-            (directed, (timers.foreign_armed(pid), fired))
+            (directed, (timers.foreign_armed(task), fired))
         };
         self.send_directed(directed);
         // A signal for the process waits in its pending set: the thread it
@@ -1017,21 +1023,27 @@ impl ThreadGroup {
     /// second, so that one comes every second. The limits are taken to
     /// nanoseconds as Linux's `u64` products are, wrapping. The signals go
     /// through the process's inbox, which wakes a thread that waits.
-    fn expire_cpu_timers(&self) {
-        if !self.cpu_timers_armed() {
+    ///
+    /// Only thread `runner`, which ran out the time it looks at, does: the
+    /// tick that checks these runs on the task that runs, and the signals
+    /// go to it (`current`). It sees the process's CPU time `behind` what
+    /// it is ([`Self::expire_due_by`]).
+    fn expire_cpu_timers(&self, runner: Option<u32>, behind: u64) {
+        let Some(runner) = runner.filter(|_| self.cpu_timers_armed()) else {
             return;
-        }
+        };
         let mut timers = self
             .cpu_timers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = self.accounted_cpu();
+        let now = self.accounted_cpu().saturating_sub(behind);
         // `check_cpu_itimer` and `check_rlimit` send to the thread that runs.
         let send = |number| {
-            if self.prepare(number, Sent::Running) {
-                let _ = self
-                    .inbox_of_process()
-                    .send_to(signals::PendingSignal::user(number, 128), Sent::Running);
+            if self.prepare(number, Sent::Thread(runner)) {
+                let _ = self.inbox_of_process().send_to(
+                    signals::PendingSignal::user(number, 128),
+                    Sent::Thread(runner),
+                );
             }
         };
         // Linux checks ITIMER_PROF first.
@@ -1116,10 +1128,10 @@ impl ThreadGroup {
     }
     /// Queues again the signals kept aside of the timers that send signal
     /// `number`, which `sigaction` no longer ignores, as Linux's
-    /// `posixtimer_sig_unignore` does: one for the process as a timer's
-    /// expiry sends it, one for a thread to that thread, unless it has
-    /// exited.
-    pub(crate) fn unignore_timers(&self, number: i32) {
+    /// `posixtimer_sig_unignore` does: one for the process through thread
+    /// `caller`, which called `sigaction` (`current`), or the leader if it
+    /// is not known; one for a thread to that thread, unless it has exited.
+    pub(crate) fn unignore_timers(&self, number: i32, caller: Option<u32>) {
         let (directed, queued) = {
             let mut pending = self
                 .process_pending
@@ -1149,7 +1161,7 @@ impl ThreadGroup {
         };
         if queued {
             self.inbox_of_process()
-                .queued_elsewhere(number, Sent::Leader);
+                .queued_elsewhere(number, caller.map_or(Sent::Leader, Sent::Thread));
         }
         self.send_directed(directed);
     }
@@ -1443,71 +1455,144 @@ impl ThreadGroup {
         Some(deadlines.sleeping(inbox))
     }
     /// Runs what is due at `now`: what is due in the session, with no lock
-    /// held, and [`Self::expire_due`], whose signals `local` then takes in
-    /// with the process's others.
+    /// held, and [`Self::expire_due_by`], whose signals `local` then takes
+    /// in with the process's others. `local`'s thread counts as the one
+    /// that runs if its CPU time grew since it last looked: it ran up to
+    /// the system call it is in.
     pub(crate) fn expire_timer(&self, local: &mut ThreadState, now: u64) {
+        self.expire_timer_by(local, now, false);
+    }
+    /// [`Self::expire_timer`] at a checkpoint between runs of `local`'s
+    /// thread's code, which runs whether its CPU time grew or not.
+    pub(crate) fn expire_timer_running(&self, local: &mut ThreadState, now: u64) {
+        self.expire_timer_by(local, now, true);
+    }
+    fn expire_timer_by(&self, local: &mut ThreadState, now: u64, runs: bool) {
         local.due = self.deadlines.get().and_then(|deadlines| {
             deadlines.run(|| Some(now));
             deadlines.next()
         });
-        local.timer = self.expire_due(now);
+        let finder = Finder {
+            tid: self.tid_of(local),
+            ran: local.cpu.ran_since_look() || runs,
+            full: local.cpu.ran_a_tick(),
+        };
+        local.timer = self.expire_due_by(now, finder);
         local.posix_deadline = self.posix_deadline();
         self.drain_process(local);
     }
+    /// The ID of the thread whose state `local` is: the one its seat names,
+    /// or the only one there is.
+    fn tid_of(&self, local: &ThreadState) -> Option<u32> {
+        match &local.seat {
+            crate::targets::Seat::Thread(tif) => self.targets.tid_of(tif),
+            crate::targets::Seat::Alone => self.targets.alive(),
+            crate::targets::Seat::Copy => None,
+        }
+    }
     /// Queues the signals of the process's timers due at `now`, for its
-    /// threads to take in; its interval timer after it.
+    /// threads to take in; its interval timer after it. A thread that waits
+    /// calls this, as it looks around in its wait: the CPU-time clocks'
+    /// timers are left to the threads that run ([`Self::expire_timer`]).
     pub(crate) fn expire_due(&self, now: u64) -> signals::RealTimer {
-        self.expire_cpu_timers();
+        self.expire_due_by(
+            now,
+            Finder {
+                tid: None,
+                ran: false,
+                full: false,
+            },
+        )
+    }
+    /// [`Self::expire_due`], looked for by `finder`, which stands for
+    /// Linux's `current` as a timer fires. Linux's tick checks the timers
+    /// on the CPU-time clocks on the task that runs, and a thread's clock's
+    /// own on that thread: here the thread that ran since it last looked
+    /// expires them, and they send their signals to it. A POSIX timer on a
+    /// wall clock sends its signal to the thread its interrupt finds
+    /// running (`posixtimer_get_target`), here the finder if it ran, or
+    /// else, as an interrupt on an idle CPU does, to the leader; and
+    /// `it_real_fn` sends `ITIMER_REAL`'s to the leader. Then
+    /// `complete_signal` picks another thread if that one cannot take it.
+    fn expire_due_by(&self, now: u64, finder: Finder) -> signals::RealTimer {
+        let runner = finder.tid.filter(|_| finder.ran);
+        // A thread that has run less than a tick since it slept is seldom
+        // what a tick finds: it leaves the CPU-time clocks to another
+        // thread that runs, whose own checkpoint finds them, and with none
+        // sees them a tick behind, so that a timer is up to a tick late, as
+        // on Linux. One that has run a whole tick finds them at once.
+        let ticked = runner.filter(|&tid| finder.full || !self.targets.another_runs(tid));
+        let behind = if finder.full { 0 } else { TICK_NSEC };
+        self.expire_cpu_timers(ticked, behind);
         self.expire_watchers();
         // The CPU times of the process and its live threads, taken before
         // the timers are locked.
-        let cpu = self.posix_cpu_armed.load(Ordering::SeqCst).then(|| {
-            let process = self.accounted_cpu();
-            let live: Vec<u32> = self
-                .members
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .copied()
-                .collect();
-            let threads: BTreeMap<u32, u64> = live
-                .into_iter()
-                .filter_map(|tid| self.accounted_thread_cpu(tid).map(|used| (tid, used)))
-                .collect();
-            (process, threads)
-        });
+        let cpu = ticked
+            .filter(|_| self.posix_cpu_armed.load(Ordering::SeqCst))
+            .map(|runner| {
+                let process = self.accounted_cpu().saturating_sub(behind);
+                let live: Vec<u32> = self
+                    .members
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keys()
+                    .copied()
+                    .collect();
+                let threads: BTreeMap<u32, u64> = live
+                    .into_iter()
+                    .filter_map(|tid| {
+                        let used = self.accounted_thread_cpu(tid)?;
+                        Some((tid, used.saturating_sub(behind)))
+                    })
+                    .collect();
+                (process, threads, runner)
+            });
         let mut pending = self
             .process_pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let queued = pending.pending.len();
         signals::expire_timer(&mut pending, now);
+        let posix = pending.pending.len();
+        let wall = match runner {
+            Some(runner) => Sent::Thread(runner),
+            None => Sent::Leader,
+        };
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut directed = timers.expire(&mut pending, now, |number, thread| {
-            self.timer_queues(number, thread, Sent::Leader)
+            self.timer_queues(number, thread, wall)
         });
         let running = pending.pending.len();
-        if let Some((process, threads)) = &cpu {
+        if let Some((process, threads, runner)) = &cpu {
+            // A thread's clock's timers run out on that thread alone.
             directed.extend(timers.expire_cpu(
                 &mut pending,
                 *process,
-                |tid| threads.get(&tid).copied(),
-                |number, thread| self.timer_queues(number, thread, Sent::Running),
+                |tid| {
+                    (tid == *runner)
+                        .then(|| threads.get(&tid).copied())
+                        .flatten()
+                },
+                |number, thread| self.timer_queues(number, thread, Sent::Thread(*runner)),
             ));
             self.posix_cpu_armed
                 .store(timers.cpu_armed(), Ordering::SeqCst);
         }
         drop(timers);
         let timer = pending.timer;
-        // `it_real_fn` sends to the leader, and so does a POSIX timer unless
-        // its interrupt finds another thread running; those on a CPU clock
-        // run out as a thread runs.
+        // `it_real_fn` sends to the leader, a POSIX timer on a wall clock to
+        // the thread its interrupt finds, and one on a CPU clock to the
+        // thread that runs it out.
         let fired: Vec<(i32, Sent)> = pending.pending[queued..]
             .iter()
             .enumerate()
             .map(|(at, s)| {
-                let running = queued + at >= running;
-                let sent = if running { Sent::Running } else { Sent::Leader };
+                let at = queued + at;
+                let sent = match runner {
+                    Some(runner) if at >= running => Sent::Thread(runner),
+                    _ if at >= posix => wall,
+                    _ => Sent::Leader,
+                };
                 (s.number, sent)
             })
             .collect();
@@ -2517,6 +2602,7 @@ impl ThreadGroup {
     pub(crate) fn drain_process(&self, local: &mut ThreadState) -> bool {
         self.settle_mask(local);
         let take = local.seat.take_look();
+        local.looked |= take;
         self.see_process(local, take)
     }
     /// [`Self::drain_process`] of a thread that takes none of them, as in a
@@ -3674,6 +3760,18 @@ fn futex_words(
             })
         })
         .collect()
+}
+
+/// The thread that looks for the timers that have expired, if it is known,
+/// and whether it ran guest code since it last looked, or was only woken in
+/// a wait ([`ThreadGroup::expire_due_by`]).
+#[derive(Clone, Copy)]
+struct Finder {
+    tid: Option<u32>,
+    ran: bool,
+    /// Whether it has run a whole tick since it last slept
+    /// ([`crate::CpuAccount::ran_a_tick`]).
+    full: bool,
 }
 
 /// A thread's sleep on the process's CPU clock ([`ThreadGroup::cpu_sleep`]).

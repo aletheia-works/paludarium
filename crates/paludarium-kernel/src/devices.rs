@@ -5,8 +5,9 @@
 //! `ptmx` and devpts directory `pts` ([`crate::pty`]).
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, Host};
 use paludarium_types::Errno;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The memory devices of major 1, by minor number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +131,114 @@ pub(crate) fn directory_stat() -> FileStat {
         ..FileStat::default()
     }
 }
+/// What `chmod`, `chown` and `utimensat` changed of `/dev`'s own nodes,
+/// one devtmpfs for the whole machine, by inode: Linux keeps them in the
+/// node's inode for as long as the machine runs.
+#[derive(Default)]
+pub(crate) struct Changes {
+    nodes: Mutex<BTreeMap<u64, Changed>>,
+}
+#[derive(Clone, Copy, Default)]
+struct Changed {
+    /// The permission bits (the low 12 of `st_mode`).
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mtime_ns: Option<i128>,
+}
+impl Changes {
+    /// `entry`'s `stat`, with what was changed of it.
+    pub(crate) fn stat(&self, entry: Entry) -> FileStat {
+        let stat = stat(entry);
+        if !changeable(entry) {
+            return stat;
+        }
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(changed) = nodes.get(&stat.inode) else {
+            return stat;
+        };
+        FileStat {
+            mode: changed
+                .mode
+                .map_or(stat.mode, |mode| stat.mode & !0o7777 | mode),
+            uid: changed.uid.unwrap_or(stat.uid),
+            gid: changed.gid.unwrap_or(stat.gid),
+            mtime_ns: changed.mtime_ns.unwrap_or(stat.mtime_ns),
+            ..stat
+        }
+    }
+    /// Keeps a new mode (its permission bits), owner, group or
+    /// modification time of `entry`; `None` leaves one as it is.
+    pub(crate) fn change(
+        &self,
+        entry: Entry,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime_ns: Option<i128>,
+    ) {
+        if !changeable(entry) {
+            return;
+        }
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = nodes.entry(stat(entry).inode).or_default();
+        changed.mode = mode.map(|mode| mode & 0o7777).or(changed.mode);
+        changed.uid = uid.or(changed.uid);
+        changed.gid = gid.or(changed.gid);
+        changed.mtime_ns = mtime_ns.or(changed.mtime_ns);
+    }
+}
+/// One of `/dev`'s nodes as an open file of it shows it: its `fstat`, and
+/// the `fchmod`, `fchown` and `futimens` that change it for every path to
+/// it.
+#[derive(Clone)]
+pub(crate) struct Node {
+    entry: Entry,
+    changes: Arc<Changes>,
+}
+impl Node {
+    pub(crate) fn new(entry: Entry, changes: &Arc<Changes>) -> Self {
+        Self {
+            entry,
+            changes: Arc::clone(changes),
+        }
+    }
+    pub(crate) fn stat(&self) -> FileStat {
+        self.changes.stat(self.entry)
+    }
+    /// devpts's own nodes are not kept: `EPERM`, as before.
+    pub(crate) fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.change(Some(mode), None, None, None)
+    }
+    pub(crate) fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.change(None, uid, gid, None)
+    }
+    pub(crate) fn set_times(&self, mtime: Option<i128>) -> Result<(), Errno> {
+        self.change(None, None, None, mtime)
+    }
+    fn change(
+        &self,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime_ns: Option<i128>,
+    ) -> Result<(), Errno> {
+        if !changeable(self.entry) {
+            return Err(Errno::EPERM);
+        }
+        self.changes.change(self.entry, mode, uid, gid, mtime_ns);
+        Ok(())
+    }
+}
+/// Whether `entry` is one of devtmpfs's own nodes, which [`Changes`]
+/// keeps: not devpts's (`pts`, its `ptmx`, a slave), nor the mqueue
+/// file system's.
+pub(crate) fn changeable(entry: Entry) -> bool {
+    !matches!(
+        entry,
+        Entry::Pts | Entry::Ptmx { devpts: true } | Entry::Slave(_) | Entry::Mqueue | Entry::Queue
+    )
+}
 pub(crate) fn stat(entry: Entry) -> FileStat {
     match entry {
         Entry::Directory => directory_stat(),
@@ -216,13 +325,20 @@ pub(crate) struct Device {
     kind: Kind,
     flags: AtomicU32,
     host: Option<Arc<dyn Host>>,
+    node: Node,
 }
 impl Device {
-    pub(crate) fn new(kind: Kind, flags: u32, host: Option<Arc<dyn Host>>) -> Self {
+    pub(crate) fn new(
+        kind: Kind,
+        flags: u32,
+        host: Option<Arc<dyn Host>>,
+        changes: &Arc<Changes>,
+    ) -> Self {
         Self {
             kind,
             flags: AtomicU32::new(flags & !0x80000),
             host,
+            node: Node::new(Entry::Device(kind), changes),
         }
     }
     pub(crate) fn kind(&self) -> Kind {
@@ -269,7 +385,16 @@ impl FileHandle for Device {
         Ok(0)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(stat(Entry::Device(self.kind)))
+        Ok(self.node.stat())
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.node.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.node.set_owner(uid, gid)
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.node.set_times(mtime)
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)
@@ -301,7 +426,7 @@ impl FileHandle for Device {
 mod device_tests {
     use super::*;
     fn null(flags: u32) -> Device {
-        Device::new(Kind::Null, flags, None)
+        Device::new(Kind::Null, flags, None, &Arc::default())
     }
     #[test]
     fn read_eof() {
@@ -341,7 +466,7 @@ mod device_tests {
         let file = null(2);
         assert_eq!(file.readiness(), Err(Errno::EPERM));
         assert_eq!(
-            Device::new(Kind::Random, 0, None).readiness(),
+            Device::new(Kind::Random, 0, None, &Arc::default()).readiness(),
             Ok((0x41, 1, 1))
         );
         assert_eq!(file.write(b""), Ok(0));
@@ -349,14 +474,17 @@ mod device_tests {
     #[test]
     fn zero_full_and_random() {
         let mut b = [7; 4];
-        assert_eq!(Device::new(Kind::Zero, 2, None).read(&mut b), Ok(4));
+        assert_eq!(
+            Device::new(Kind::Zero, 2, None, &Arc::default()).read(&mut b),
+            Ok(4)
+        );
         assert_eq!(b, [0; 4]);
-        let full = Device::new(Kind::Full, 2, None);
+        let full = Device::new(Kind::Full, 2, None, &Arc::default());
         assert_eq!(full.write(b"x"), Err(Errno(28)));
         assert_eq!(full.stat().unwrap().rdev, 0x107);
         let host: Arc<dyn Host> = Arc::new(paludarium_host::testing::RecordingHost::new());
         assert_eq!(
-            Device::new(Kind::Urandom, 0, Some(host)).read(&mut b),
+            Device::new(Kind::Urandom, 0, Some(host), &Arc::default()).read(&mut b),
             Ok(4)
         );
     }
@@ -404,6 +532,32 @@ mod device_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_stay_with_the_node_and_not_with_devpts() {
+        let changes = Arc::new(Changes::default());
+        let full = Entry::Device(Kind::Full);
+        changes.change(full, Some(0o100_600), Some(65534), None, Some(7));
+        changes.change(full, None, None, Some(65534), None);
+        let stat = changes.stat(full);
+        assert_eq!(
+            (stat.mode, stat.uid, stat.gid, stat.mtime_ns),
+            (0o020_600, 65534, 65534, 7)
+        );
+        // Another node, and every open file of the node, see the same.
+        assert_eq!(
+            changes.stat(Entry::Device(Kind::Null)),
+            super::stat(Entry::Device(Kind::Null))
+        );
+        let node = Node::new(full, &changes);
+        assert_eq!(node.set_mode(0o644), Ok(()));
+        assert_eq!(changes.stat(full).mode, 0o020_644);
+        // devpts's own ptmx is not devtmpfs's.
+        let ptmx = Entry::Ptmx { devpts: true };
+        assert_eq!(Node::new(ptmx, &changes).set_mode(0o666), Err(Errno::EPERM));
+        changes.change(ptmx, Some(0o666), None, None, None);
+        assert_eq!(changes.stat(ptmx).mode, 0o020_000);
+    }
 
     #[test]
     fn terminal_nodes_belong_to_root_and_the_tty_group() {

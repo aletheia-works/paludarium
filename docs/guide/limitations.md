@@ -108,16 +108,11 @@ verified.
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
-  - It follows Linux master where the CI runners' Linux 7.0 differs:
-    - A page is written (`PAGE_IS_WRITTEN`) only in a VMA registered for
-      write protection, where an empty page is written too. Linux 7.0
-      calls every present page and marker that is not write-protected
-      written, and no empty one.
-    - `PAGE_IS_ACCESSED` is taken. No page has it, as there is no read
-      protection.
-    - An unknown ioctl is `ENOTTY`, where Linux 7.0 gives `EINVAL`.
-    - A scan once the address space is gone is `ESRCH`, where Linux 7.0
-      finds no pages.
+  - It follows the CI runners' Linux 7.0 with its stable fixes, not
+    master's later changes: master calls a page written
+    (`PAGE_IS_WRITTEN`) only in a VMA registered for write protection,
+    takes `PAGE_IS_ACCESSED`, gives `ENOTTY` for an unknown ioctl and
+    `ESRCH` for a scan once the address space is gone.
   - No page is `PAGE_IS_HUGE`, as there are no huge pages.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
@@ -211,12 +206,14 @@ verified.
   `vm/overcommit_memory` is kept and read
   back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
   at 2 a mapping or growth past the commit limit (`CommitLimit` in
-  `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`,
-  not here, would set) is not `ENOMEM`, nor at 0 one larger than memory and
+  `/proc/meminfo`, fixed at half of memory as `vm.overcommit_ratio`'s
+  default 50 gives it, as neither that nor `vm.overcommit_kbytes` is
+  here) is not `ENOMEM`, nor at 0 one larger than memory and
   swap together, as it is on Linux.
   `io` does not count what Linux's
-  `kernel_read` and `kernel_write` count for the process (`execve` reading its
-  program and interpreter, a core dump's writes), and a read or write that
+  `kernel_write` counts for the process (a core dump's writes), counts each
+  of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
+  listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
   (`EINVAL`, `EFAULT`: an eventfd's too small a buffer) is taken as refused
   before it, so not counted.
@@ -247,7 +244,16 @@ verified.
   is `ESRCH`; paludarium follows that once the runners run 7.2 or later, and
   the `gone-leader-files` case and the unit test
   `a_task_without_memory_has_its_files_owned_by_root` change with it.
-  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, with nothing used.
+  `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
+  (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
+  only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and
+  `Cached`, so a page of tmpfs, a memfd or a file that nothing maps counts
+  nowhere), the pages of locked mappings (`Mlocked`, in each space that
+  locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
+  private writable memory charged against overcommit (`Committed_AS`,
+  without shared anonymous memory or shmem files); the page lists
+  (`Active`, `Inactive` and the rest), slab, page tables and dirty or
+  writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
@@ -269,11 +275,15 @@ verified.
 - **`O_PATH` of `/dev/tty`**: it opens the controlling terminal as any
   open does, so without one it fails (`ENXIO`), where Linux's `O_PATH`
   opens the name without the device.
-- **Changing the generated files, in part**: a new mode or owner of
-  `/dev`, its devices and links, `/proc` or `/proc`'s system-wide files, which only
-  root may give these files of root's, is `EPERM`, where Linux keeps it;
-  a pseudo-terminal's slave keeps its own. Times set on a generated file
-  are not kept either: its `stat` shows the times it had. Removing or
+- **Changing the generated files, in part**: `/dev`, its devices and its
+  links keep a new mode, owner and modification time for the whole machine,
+  as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
+  a new mode of `/dev` itself is not checked when a path goes through it,
+  and an open `/dev` directory's `fstat` shows it as it was when opened. A
+  new mode or owner of `/proc` or `/proc`'s system-wide files, which only
+  root may give these files of root's, is `EPERM`, where Linux keeps it,
+  and times set on them are not kept: their `stat` shows the times they
+  had. Removing or
   renaming a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`,
   where Linux gives `EPERM`.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
@@ -406,10 +416,10 @@ verified.
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `read` and
   `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64`, `bpf`'s test runs, AF_UNIX sockets'
-  `getsockopt`, and the addresses and control messages of `recvmsg` and
-  `recvfrom` write the part before the page that faults, as Linux's
-  `copy_to_user` does. Most other calls write
+  `getdents`, `getdents64`, `bpf`'s test runs, verifier log and map
+  batches, AF_UNIX sockets' `getsockopt`, and the addresses and control
+  messages of `recvmsg` and `recvfrom` write the part before the page that
+  faults, as Linux's `copy_to_user` does. Most other calls write
   their output whole or not at all, so one that faults leaves the part
   before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
@@ -621,7 +631,10 @@ verified.
   a signature are refused. The log has no trace of each instruction or
   state, which Linux writes at levels 1 and 2, and master's diagnostics
   after an error are not written, so its size (`log_true_size`) is
-  smaller than Linux's. `BPF_PROG_TEST_RUN` runs socket filters as
+  smaller than Linux's. At level 1 Linux writes that trace and takes it
+  back once it takes the program, so a log that runs into an unmapped
+  page holds the trace's start before the page, where here it holds the
+  start of the log's own lines. `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with
@@ -893,7 +906,12 @@ verified.
     wakes. They are looked
     at as a thread makes a system call and at least every 100,000
     instructions it runs, not at each tick as on Linux, and a tick is taken as 1 ms, the
-    CI runners' `CONFIG_HZ`. POSIX timers on the CPU-time clocks count
+    CI runners' `CONFIG_HZ`. Only a thread that ran since it last looked
+    expires them, as Linux's tick runs on the task that runs: one only woken
+    in a wait leaves them to the others. One that has run less than a tick
+    since it last slept leaves them to another thread that runs, as a tick
+    seldom finds a task woken a moment ago, and with none running sees them
+    a tick late; a timer may so come up to a tick late. POSIX timers on the CPU-time clocks count
     and are looked at the same way, and so does a sleep on the process's
     CPU clock, which the sleeping thread looks at every tick; where that is
     wall time, the sleep counts its own time too, so a process alone ends
@@ -1240,8 +1258,11 @@ verified.
   the guest `EAGAIN`, which always gets its signal. In WebAssembly, which has
   no thread to look, they send none.
 - **A POSIX timer's signal, in part**: a timer on a clock of real time
-  sends to the process's leader first, where Linux's `posixtimer_get_target`
-  sends to a thread of the process that its interrupt finds running. A
+  sends to the thread that finds it expired at a checkpoint as it runs, and
+  to the leader when a thread that waits finds it first. Linux's
+  `posixtimer_get_target` sends to the thread of the process its interrupt
+  finds running, which depends on the CPU the timer was armed on and the one
+  each thread runs on. A
   thread-directed timer signal that another thread has already taken into its
   own state is dropped when `sigaction` makes it ignored, where Linux keeps a
   periodic timer's aside. A signal still pending when `timer_settime` sets its

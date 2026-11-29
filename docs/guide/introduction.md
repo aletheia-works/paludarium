@@ -14,7 +14,8 @@ boots, so programs start at once.
 - Runs x86-64 integer and SSE instructions in software.
 - Implements, inside the guest, the Linux system calls programs commonly use:
   files, memory, threads and futexes, signals, time, eventfd, timerfd and
-  epoll, AF_UNIX sockets, and starting other programs.
+  epoll, AF_UNIX sockets, TCP and UDP over IPv4 and IPv6
+  ([Network](./features#network)), and starting other programs.
 - Gives every run its own in-memory filesystem, and shows a host directory
   only when you ask for it, safely.
 - In WebAssembly, runs each guest thread in its own Worker, and can translate
@@ -27,6 +28,29 @@ There are three ways to use it:
 | [The `paludarium` command](./cli) | running one program on your machine |
 | [The Rust library](./rust) | embedding the emulator in your program |
 | [The npm package](./javascript) | running programs in the browser or Node.js |
+
+## Use cases
+
+- **Command-line tools in a web page or Node.js.** Run a Linux build of a
+  tool inside a page, with no server doing the work. This is what
+  [formicarium](https://github.com/aletheia-works/formicarium) does, and the
+  [live demo](../demo) runs a small program in this site the same way.
+- **One Linux build for every desktop.** Ship the Linux binary of a tool to
+  macOS and Windows users too, or embed it in an application through
+  [the Rust library](./rust), without a virtual machine or a container. The
+  same ELF behaves the same on every host ([Platforms](./platforms)).
+- **Programs you don't fully trust.** A guest sees only the system calls
+  paludarium implements, only the host directories you mount, and only the
+  network destinations you allow ([Principles](#principles)).
+- **Runnable examples and teaching.** Let readers run real x86-64 Linux
+  programs from documentation or course pages, each run with its own
+  in-memory filesystem that starts clean.
+- **Results that match Linux.** paludarium aims for the same results as a
+  real x86-64 Linux, and differential tests run programs on both and compare
+  them ([Testing and verification](../design/quality)).
+
+[Limitations](./limitations) lists what a guest program cannot use, such as
+32-bit x86 and AVX, which are out of scope.
 
 ## Why
 

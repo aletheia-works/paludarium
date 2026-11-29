@@ -4930,10 +4930,10 @@ kernel.
 - `children` (0444) of a thread lists, each followed by a space, the
   processes it made that are not yet reaped, zombies too, as Linux's
   `children_seq_show`; a child whose maker has ended is its process's first
-  thread's, as `forget_original_parent` gives it to that one. They are in PID
-  order, where Linux's are in the order they came to the thread, which
-  differs once PIDs wrap or an orphan is given to the process. The process's
-  own directory has none.
+  thread's, as `forget_original_parent` gives it to that one. They are in the
+  order they came to the thread, as Linux's list is: a child moved from a
+  thread that ended, or an orphan given to the process, comes after the
+  children already there. The process's own directory has none.
 
 - `projid_map` (0644) reads and takes the project IDs of the task's user
   namespace as `uid_map` does (above), but a write needs no capability and
@@ -4967,8 +4967,14 @@ kernel.
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
   counts even a bad descriptor, `pread64` not a file without a position).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
-  count nothing, as on Linux. `read_bytes`, `write_bytes` and
-  `cancelled_write_bytes` are 0, as on a Linux whose files are all in
+  count nothing, as on Linux. Exec's own reads of the files it runs count
+  for the thread that ran it, each as Linux's `kernel_read` counts one: the
+  first 256 bytes of the program and of each script on the way
+  (`prepare_binprm`), an ELF program's headers and its interpreter's name,
+  and the interpreter's ELF header and program headers, whether the exec
+  then fails or not, and the first program's too. A read at a position
+  past `i64::MAX` is refused before it, so not counted. `read_bytes`,
+  `write_bytes` and `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
   process's adds those of its threads, of its threads that have ended, and
   of the children it reaped with `wait` (with theirs), as Linux's
@@ -5333,8 +5339,11 @@ kernel.
   in Linux's formats: load averages of 0 with the running tasks (the threads
   `/proc/stat`'s `procs_running` counts), the live tasks and the last
   number the reader's PID namespace handed out in turn; 4 GiB of total,
-  free and available memory and
-  nothing else used, no swap and no huge pages, in Linux 7.0's lines for an
+  free and available memory, with the anonymous, file and shmem pages the
+  address spaces map (each once, however many share it), those locked,
+  the tasks' kernel stacks and the memory charged against overcommit
+  counted as used (see limitations), no swap and no huge pages, in Linux
+  7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
   CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
   (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
@@ -5599,15 +5608,17 @@ kernel.
   from the end it is `EINVAL`. It cannot be written (`EINVAL`, `EBADF` on a
   descriptor open only for reading).
   Its ioctl `PAGEMAP_SCAN` finds the pages of a range by their categories, as
-  Linux master's `do_pagemap_scan` does:
+  the CI runners' Linux 7.0 `do_pagemap_scan` does, with its stable fixes:
   - The categories are `PAGE_IS_WPALLOWED`, `WRITTEN`, `FILE`, `PRESENT`,
     `SWAPPED` (a guard, poison or uffd-wp marker), `PFNZERO`, `SOFT_DIRTY`
     and `GUARD`, from the same state as the entries.
     - `PAGE_IS_WPALLOWED`: the VMA is registered for write protection by a
       `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`, and is not private
       anonymous memory or has `UFFD_FEATURE_WP_UNPOPULATED`.
-    - `PAGE_IS_WRITTEN`: in a VMA registered for write protection, a page
-      that is not write-protected, an empty one too.
+    - `PAGE_IS_WRITTEN`: a page that is not write-protected, in any VMA:
+      an empty one, and a present page or marker without uffd-wp. A range
+      with no page table is written only in a VMA registered for write
+      protection.
   - A page is matched by `category_mask`, `category_anyof_mask` and
     `category_inverted`, and reported with the categories of `return_mask`.
     Pages that meet with the same categories are joined into one region.
@@ -5623,8 +5634,8 @@ kernel.
     and categories (`EINVAL`), a start on a page boundary (`EINVAL`), the
     range and the buffer in user space (`EFAULT`), and a buffer for a
     length (`EINVAL`).
-  - Any other ioctl is `ENOTTY`, and a scan once the address space is gone
-    is `ESRCH`.
+  - Any other ioctl is `EINVAL`, and a scan once the address space is gone
+    finds no pages.
 
 - `/proc/<pid>/mem` (mode 0600, size 0, a thread's too) reads and writes
   the task's memory at the address its position gives, as Linux's `mem_rw`
@@ -6330,7 +6341,9 @@ kernel.
   descriptor, so that a second one is `EPERM` too) take the access the descriptor has
   (`EPERM`). The batch commands look up, update, delete and look up and
   delete by count, with `count` written back (an array deletes nothing,
-  `ENOTSUPP`). `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
+  `ENOTSUPP`). A key or value that runs into an unmapped page is written
+  up to that page, and the command is `EFAULT` with `count` 0; a hash
+  writes `out_batch` before `count`, an array after it. `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
   up to the length asked for (`EBADFD` for no descriptor, `EINVAL` for one
   of no map). Every map has an ID of the machine's, handed out from 1 up
   as Linux's `idr_alloc_cyclic` does and freed as the map's last
@@ -6914,7 +6927,8 @@ kernel.
   why a program was refused, in 7.0's words where the two kernels word it
   differently, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
-  that cannot be written `EFAULT`, in place of the load's result, and
+  that runs into an unmapped page `EFAULT`, with its text written from the
+  start up to that page, in place of the load's result, and
   `log_true_size` gives its length. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with
@@ -8018,7 +8032,13 @@ one only with an `--allow-net`.
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose
   ID it names), signal-driven I/O and `ITIMER_REAL`, the thread that made the
-  child for `SIGCHLD`, and the one that runs for the timers on CPU time. A
+  child for `SIGCHLD`, and the one that runs for the timers on CPU time: the
+  one whose run used the time up, as Linux's tick runs on it, and for a
+  timer on a thread's CPU clock that thread. A POSIX timer on a clock of real
+  time sends to the thread that is running as it expires, or else to the
+  leader (`posixtimer_get_target`), and a periodic timer's signal kept aside
+  while it was ignored goes to the thread whose `sigaction` no longer
+  ignores it. A
   thread wants a signal it does not block, unless it is in a group stop or a
   ptrace stop, exits, or sleeps with another pending. The others sleep on. A
   thread that takes a signal in takes every other of the process's it does
@@ -8054,7 +8074,10 @@ one only with an `--allow-net`.
   procfs refuses a new mode of a process's file (`proc_setattr`) and a new
   mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; a
   pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner. `truncate` of a regular file there that the caller may write
+  owner, and `/dev`, its devices and its links (devtmpfs's) a new mode,
+  owner and modification time for the whole machine, which their `stat`,
+  the `fstat` of their open files and the next open's permission check see
+  (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
   directory, which `getcwd` names and relative paths start from.

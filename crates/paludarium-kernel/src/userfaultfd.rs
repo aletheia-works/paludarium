@@ -935,12 +935,14 @@ const IOC_NEW: u32 = 0xaa00;
 /// no `read` or `write` (`EINVAL`), and seeks nowhere (`noop_llseek`).
 pub(crate) struct Device {
     flags: AtomicU32,
+    node: crate::devices::Node,
 }
 
 impl Device {
-    pub(crate) fn new(flags: u32) -> Self {
+    pub(crate) fn new(flags: u32, changes: &Arc<crate::devices::Changes>) -> Self {
         Self {
             flags: AtomicU32::new(flags & !O_CLOEXEC),
+            node: crate::devices::Node::new(crate::devices::Entry::Userfaultfd, changes),
         }
     }
 }
@@ -965,7 +967,16 @@ impl FileHandle for Device {
         Ok(0)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(crate::devices::stat(crate::devices::Entry::Userfaultfd))
+        Ok(self.node.stat())
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.node.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.node.set_owner(uid, gid)
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.node.set_times(mtime)
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)

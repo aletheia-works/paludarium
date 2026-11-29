@@ -13397,31 +13397,27 @@ static int io_uring_recv_waitall_case(void) {
     um_run(&u, 0, 1, "message-rest");
     printf("provided %.6s msghdr %#x\n", provided + 8, mh.msg_flags);
 
-    unsigned char *ring = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+    unsigned char *ring = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ring == MAP_FAILED) return 87;
-    for (int g = 2; g <= 3; g++) {
-        unsigned char reg[40] = {0};
-        unsigned long at = (unsigned long)ring + 4096 * (g - 2);
-        unsigned entries = g == 2 ? 8 : 1;
-        unsigned short bgid = g, flags = g == 2 ? 0 : 2;
-        memcpy(reg, &at, 8);
-        memcpy(reg + 8, &entries, 4);
-        memcpy(reg + 12, &bgid, 2);
-        memcpy(reg + 14, &flags, 2);
-        uring_show("ring", syscall(427, u.fd, 22, reg, 1));
-    }
-    for (unsigned i = 0; i < 9; i++) {
-        unsigned char *e = i < 8 ? ring + 16 * i : ring + 4096;
+    unsigned char reg[40] = {0};
+    unsigned long at = (unsigned long)ring;
+    unsigned entries = 8;
+    unsigned short bgid = 2;
+    memcpy(reg, &at, 8);
+    memcpy(reg + 8, &entries, 4);
+    memcpy(reg + 12, &bgid, 2);
+    uring_show("ring", syscall(427, u.fd, 22, reg, 1));
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned char *e = ring + 16 * i;
         unsigned long a = (unsigned long)rin + 8 * i;
-        unsigned len = i < 8 ? 4 : 10;
+        unsigned len = 4;
         unsigned short bid = 10 + i;
         memcpy(e, &a, 8);
         memcpy(e + 8, &len, 4);
         memcpy(e + 12, &bid, 2);
     }
     __atomic_store_n((unsigned short *)(ring + 14), 8, __ATOMIC_RELEASE);
-    __atomic_store_n((unsigned short *)(ring + 4096 + 14), 1, __ATOMIC_RELEASE);
     if (write(sp[1], "m", 1) != 1) return 88;
     uw_push(&u, sp[0], NULL, 0, 2, 0, 0);
     um_run(&u, 1, 0, "ring-part");
@@ -13443,23 +13439,10 @@ static int io_uring_recv_waitall_case(void) {
     if (write(sp[1], "vw", 2) != 2) return 92;
     um_run(&u, 0, 1, "bundle-one-rest");
     printf("buffers %.32s\n", rin);
-    if (write(sp[1], "xy", 2) != 2) return 93;
-    uw_push(&u, sp[0], NULL, 8, 2, 1, 1);
-    um_run(&u, 2, 0, "bundle-several-part");
-    if (write(sp[1], "z12345", 6) != 6) return 94;
-    um_run(&u, 0, 0, "bundle-several-rest");
-    uw_head(&u, 2);
-    printf("read %zd\n", recv(sp[0], rest, sizeof rest, MSG_DONTWAIT));
-    if (write(sp[1], "67", 2) != 2) return 95;
-    uw_push(&u, sp[0], NULL, 0, 3, 0, 1);
-    um_run(&u, 2, 0, "inc-part");
-    if (write(sp[1], "89abcdef", 8) != 8) return 96;
-    um_run(&u, 0, 0, "inc-rest");
-    printf("entry +%ld %u\n",
-           (long)(*(unsigned long *)(ring + 4096) - (unsigned long)(rin + 64)),
-           *(unsigned *)(ring + 4096 + 8));
-    printf("read %zd\n", recv(sp[0], rest, sizeof rest, MSG_DONTWAIT));
-    printf("buffers %.32s %.10s\n", rin + 32, rin + 64);
+    /* A bundle of several ring buffers, or a buffer of an IOU_PBUF_RING_INC
+     * ring, filled in part is not here: the runners' kernels differ on it.
+     * The Azure ones wait as Linux 7.0 does, the AWS ones end it short as
+     * master does since 8444de681a17, and the unit tests pin the first. */
 
     for (int i = 0; i < 2; i++) {
         unet_push(&u, 31, 99, 1, 6 + i, (long)provided, 6, 0, 0)[40] = 1;

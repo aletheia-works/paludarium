@@ -3646,6 +3646,7 @@ mod tests {
             assert!(text.contains(line), "{line:?} in {text}");
         }
         assert!(text.starts_with("Name:"));
+        assert!(text.ends_with("\nnonvoluntary_ctxt_switches:\t0\n"), "{text}");
     }
     #[test]
     fn mount_table_lines_escape_paths() {

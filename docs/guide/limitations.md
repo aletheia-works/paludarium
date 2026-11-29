@@ -63,8 +63,10 @@ verified.
   so `mlock` fills it and `get_user_pages` may reach it, and its pages 1 and 3
   hold zeros (43648f9f3a67) instead of being a bus error.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
-  page entries. A page of a loaded program's segment counts as
-  anonymous once the segment was written, not once the page was. A read fault in a file's mapping
+  page entries. A page of a loaded program's segment that no write changed
+  is its file's, as on Linux, but each process that runs the program has
+  its own (`Private_Clean`), where Linux's page cache page is shared by
+  every process that maps it (`Shared_Clean`). A read fault in a file's mapping
   maps no more than the 16 pages around it
   ([features](./features#system-calls)), where Linux maps a large folio
   of its page cache whole when the folio lies within the file, the VMA
@@ -95,8 +97,9 @@ verified.
   change.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
-  program's segment, which has no page cache, is a file's (bit 61) until
-  the mapping was written, not until the page was. The frame number is 0 for every reader, also one
+  program's segment, which has no page cache, is mapped exclusively
+  (bit 56) by each process that runs the program until a `fork` shares it,
+  where Linux's page cache page is shared by them. The frame number is 0 for every reader, also one
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
@@ -404,11 +407,9 @@ verified.
   before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
-  `execve`'s loader fills the pages of the program's segments
-  with its file's bytes and counts a fault for each page then, where Linux
-  maps the file and counts the faults as the program first touches the
-  pages, a read fault for several of them at once (`fault_around_bytes`);
-  these faults are no `perf` event. Every page of a file is taken to be in
+  The faults that bring a loaded program's pages in as it first touches
+  them, a read fault for up to 16 of them at once (`fault_around_bytes`),
+  as on Linux, are no `perf` event. Every page of a file is taken to be in
   the page cache, so the only major faults (`ru_majflt`, `major-faults`)
   are those of the kernel's accesses that a `userfaultfd` had try again.
   `/proc/<pid>/stat`'s `minflt`, `cminflt`, `majflt` and `cmajflt` read

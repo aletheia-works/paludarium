@@ -5543,8 +5543,8 @@ kernel.
   the VMA, its page table and the file, and only pages the page cache
   holds: a memfd's written pages, shared memory's that any process
   touched, and every page of another file within its size. A loaded
-  program's segments, whose pages are all there from the load, are mapped
-  around too once `MADV_DONTNEED` dropped their pages. A page that
+  program's segments are mapped around too: their pages come in from the
+  file as they are first touched, as Linux maps the program. A page that
   has an entry or a marker keeps it. System V shared memory and secret
   memory map none around, as Linux's have no `map_pages`, nor does a VMA
   that `userfaultfd` watches for writes or minor faults. The present bits of `pagemap`

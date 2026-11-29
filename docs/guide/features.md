@@ -4691,7 +4691,10 @@ kernel.
   once `PR_SET_THP_DISABLE` disabled transparent huge pages for the whole
   space) and `untag_mask`, all ones as nothing enables linear address
   masking. `VmPin`, `VmPTE` and the CPU fields are not there, as nothing
-  counts them. The peak of the size is
+  counts them. The file ends, a zombie's too, with `x86_Thread_features` and
+  `x86_Thread_features_locked`, both empty, as Linux built with user shadow
+  stacks shows a thread that has enabled and locked none, since there are
+  no shadow stacks here. The peak of the size is
   Linux's `hiwater_vm`: noted when an unmap takes mapped pages away, as
   `vms_complete_munmap_vmas` calls `update_hiwater_vm` (a fixed mapping
   that replaces them counts its own pages only after it), but not when

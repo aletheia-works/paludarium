@@ -4004,6 +4004,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   致命的なシグナルから、最後のスレッドが書き終えるまで 1）、`THP_enabled`（
   `PR_SET_THP_DISABLE` が空間全体の透過的ヒュージページを止めると 0）、`untag_mask`
   （線形アドレスのマスクを有効にするものがないので、すべてのビットが 1）が続きます。
+  ファイルの最後には、ゾンビのものでも `x86_Thread_features` と `x86_Thread_features_locked`
+  があり、ここにはシャドースタックがないので、ユーザーのシャドースタックを組み込んだ Linux が
+  何も有効にもロックもしていないスレッドに示すとおり、どちらも空です。
   `VmPin`、`VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
   最大値は Linux の `hiwater_vm` です。`vms_complete_munmap_vmas` が `update_hiwater_vm`
   を呼ぶのと同じく、アンマップがマップされたページを取り除くときに記録します。それを置き換える

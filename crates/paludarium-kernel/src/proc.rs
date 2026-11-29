@@ -1333,6 +1333,9 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
             u64::MAX,
         )
     });
+    // The x86 thread features end it, as Linux's
+    // `arch_proc_pid_thread_features` writes them with user shadow stacks
+    // built in: none enabled or locked, as `ARCH_SHSTK_ENABLE` is not here.
     format!(
         "Name:\t{name}\n{umask}State:\t{state}\nTgid:\t{tgid}\nNgid:\t0\n\
          Pid:\t{pid}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n\
@@ -1341,7 +1344,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
          SigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\n\
          CapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n\
          NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n\
-         voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n",
+         voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n\
+         x86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
         s.parent,
         s.tracer,
         uid(c.uid),
@@ -3646,7 +3650,14 @@ mod tests {
             assert!(text.contains(line), "{line:?} in {text}");
         }
         assert!(text.starts_with("Name:"));
-        assert!(text.ends_with("\nnonvoluntary_ctxt_switches:\t0\n"), "{text}");
+        // No shadow stack or WRSS is enabled or locked (`ARCH_SHSTK_*`).
+        assert!(
+            text.ends_with(
+                "\nnonvoluntary_ctxt_switches:\t0\n\
+                 x86_Thread_features:\t\nx86_Thread_features_locked:\t\n"
+            ),
+            "{text}"
+        );
     }
     #[test]
     fn mount_table_lines_escape_paths() {

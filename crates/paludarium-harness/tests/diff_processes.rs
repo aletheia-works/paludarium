@@ -467,6 +467,8 @@ mod linux {
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
+        // setgroups needs root, and capget shows root's sets.
+        copy_out_ids => ("copy-out-ids", "copy-out", root),
         // Its rows take a network namespace of their own.
         copy_out_inet => ("copy-out-inet", "copy-out", root),
         copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),

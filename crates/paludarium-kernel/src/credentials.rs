@@ -1026,14 +1026,18 @@ pub(crate) fn sys_getgroups(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if groups.len() > size as usize {
         return err(Errno::EINVAL);
     }
-    let bytes: Vec<u8> = groups
-        .iter()
-        .flat_map(|&g| c.shown_gid(g).to_le_bytes())
-        .collect();
-    match c.mem.write(GuestAddr(a[1]), &bytes) {
-        Ok(()) => ok(groups.len() as u64),
-        Err(_) => err(Errno::EFAULT),
+    // `groups_to_user`: a `put_user` for each group, whole or not at all,
+    // up to the first that faults.
+    for (i, &group) in groups.iter().enumerate() {
+        let at = a[1].wrapping_add(4 * i as u64);
+        if c.mem
+            .write(GuestAddr(at), &c.shown_gid(group).to_le_bytes())
+            .is_err()
+        {
+            return err(Errno::EFAULT);
+        }
     }
+    ok(groups.len() as u64)
 }
 /// Linux's `cap_validate_magic`: how many 32-bit sets the header's version
 /// has, or for another version writes back the newest and is EINVAL.
@@ -1094,9 +1098,10 @@ pub(crate) fn sys_capget(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             bytes.extend(((set >> shift) as u32).to_le_bytes());
         }
     }
-    match c.mem.write(GuestAddr(data), &bytes) {
+    // One `copy_to_user`, up to the page that faults.
+    match crate::syscalls::copy_whole(c.mem, data, &bytes) {
         Ok(()) => ok(0),
-        Err(_) => err(Errno::EFAULT),
+        Err(e) => err(e),
     }
 }
 /// `capset(header, data)`, as Linux's: only the calling thread (EPERM), and

@@ -576,9 +576,10 @@ fn operate(c: &mut Caller<'_>, op: u32, flags: u32, args: u64) -> Result<u64, Er
             sizes[0..2].copy_from_slice(&80u16.to_le_bytes());
             sizes[2..4].copy_from_slice(&24u16.to_le_bytes());
             sizes[4..6].copy_from_slice(&64u16.to_le_bytes());
-            c.mem
-                .write(GuestAddr(args), &sizes)
-                .map_err(|_| Errno::EFAULT)?;
+            // `copy_to_user`: what fits before a fault is written.
+            if crate::syscalls::copy_out(c.mem, args, &sizes) < sizes.len() {
+                return Err(Errno::EFAULT);
+            }
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -1248,8 +1249,9 @@ fn receive(
     // The thread as the listener's PID namespace numbers it, 0 if it does not.
     let pid = c.group.namespaces(c.tid).pid.number(tid);
     buffer[8..12].copy_from_slice(&pid.to_le_bytes());
-    if c.mem.write(GuestAddr(at), &buffer).is_err() {
-        // The call waits to be received again.
+    // `copy_to_user`: what fits before a fault is written, and the call
+    // waits to be received again.
+    if c.copy_out(at, &buffer) < buffer.len() {
         let mut s = notifier.lock();
         if let Some(notice) = s.find(id) {
             notice.state = State::Init;

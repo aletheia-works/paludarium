@@ -1812,11 +1812,15 @@ pub(crate) fn ioctl(
             .ok_or(Errno::EINVAL)
             .and_then(|rb| rb.pause(argument as u32 != 0))
             .map(|()| 0),
-        IOC_ID => c
-            .mem
-            .write(GuestAddr(argument), &event.id.to_le_bytes())
-            .map(|()| 0)
-            .map_err(|_| Errno::EFAULT),
+        // One `copy_to_user` of the id: the bytes before a page that faults
+        // are written, and the call is `EFAULT`.
+        IOC_ID => {
+            if c.copy_out(argument, &event.id.to_le_bytes()) < 8 {
+                Err(Errno::EFAULT)
+            } else {
+                Ok(0)
+            }
+        }
         _ => Err(Errno::ENOTTY),
     })
 }
@@ -1840,6 +1844,41 @@ pub(crate) fn set_async(
     }
 }
 
+impl EventFile {
+    /// What a read of `len` bytes gives, as `__perf_read`: `ENOSPC` for
+    /// fewer than the read format's size, before the buffer is looked at.
+    fn values(&self, len: usize) -> Result<Vec<u8>, Errno> {
+        let event = &self.event;
+        if len < event.read_size() {
+            return Err(ENOSPC);
+        }
+        let values = event.read_values()?;
+        Ok(values.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+}
+
+/// The perf event of `file`, if it is one.
+pub(crate) fn event_file(file: &Arc<dyn FileHandle>) -> Option<&EventFile> {
+    file.as_any()?.downcast_ref::<EventFile>()
+}
+
+/// `read(2)` of an event into the guest's `len` bytes at `at`, as Linux's
+/// `perf_read_one` and `perf_read_group` copy it: `ENOSPC` first for too
+/// small a buffer, then one `copy_to_user` of the values, which writes the
+/// bytes before a page that faults and is then `EFAULT`.
+pub(crate) fn read_guest(
+    c: &mut Context<'_>,
+    file: &EventFile,
+    at: u64,
+    len: usize,
+) -> Result<usize, Errno> {
+    let bytes = file.values(len)?;
+    if c.copy_out(at, &bytes) < bytes.len() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(bytes.len())
+}
+
 impl FileHandle for EventFile {
     /// Linux's `perf_poll`: `POLLHUP` without a buffer, or for an event
     /// whose task has ended and that has no inherited events left; else
@@ -1853,13 +1892,7 @@ impl FileHandle for EventFile {
     /// Linux's `__perf_read`: `ENOSPC` for a buffer smaller than what the
     /// read format gives.
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        let event = &self.event;
-        let size = event.read_size();
-        if buf.len() < size {
-            return Err(ENOSPC);
-        }
-        let values = event.read_values()?;
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = self.values(buf.len())?;
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)

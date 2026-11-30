@@ -2046,11 +2046,17 @@ fn read_int(c: &Context<'_>, address: u64) -> Result<i32, Errno> {
         .map_err(|_| Errno::EFAULT)?;
     Ok(i32::from_le_bytes(bytes))
 }
+/// A `put_user` of one value: written whole or not at all.
 fn write_bytes(c: &Context<'_>, address: u64, bytes: &[u8]) -> Result<u64, Errno> {
     c.mem
         .write(GuestAddr(address), bytes)
         .map_err(|_| Errno::EFAULT)?;
     Ok(0)
+}
+/// A `copy_to_user` of a struct (a termios, termio or winsize): the part
+/// before the page that faults, then `EFAULT` if that was not all of it.
+fn write_struct(c: &Context<'_>, address: u64, bytes: &[u8]) -> Result<u64, Errno> {
+    crate::syscalls::copy_whole(c.mem, address, bytes).map(|()| 0)
 }
 
 /// `ioctl` of a pseudo-terminal's file; `None` for any other file.
@@ -2180,13 +2186,13 @@ fn terminal_ioctl(
         }
         TCGETS | TCGETS2 => {
             let bytes = terminal.lock().termios.encode(request == TCGETS2);
-            write_bytes(c, arg, &bytes)
+            write_struct(c, arg, &bytes)
         }
         TCGETA => {
             // Copied out with the terminal's lock let go, as Linux holds
             // none: the copy may wait for a `userfaultfd`.
             let bytes = terminal.lock().termios.termio();
-            write_bytes(c, arg, &bytes)
+            write_struct(c, arg, &bytes)
         }
         TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TCSETA | TCSETAW | TCSETAF => {
             check_change(c, &terminal, SIGTTOU)?;
@@ -2226,7 +2232,7 @@ fn terminal_ioctl(
         TIOCGWINSZ => {
             let window = terminal.lock().window;
             let bytes: Vec<u8> = window.iter().flat_map(|v| v.to_le_bytes()).collect();
-            write_bytes(c, arg, &bytes)
+            write_struct(c, arg, &bytes)
         }
         TIOCSWINSZ => {
             let mut bytes = [0; 8];
@@ -2308,7 +2314,7 @@ fn terminal_ioctl(
         // The slave's, whichever side asks (`tty_mode_ioctl`'s `real_tty`).
         TIOCGLCKTRMIOS => {
             let bytes = terminal.lock().locked_termios.encode(false);
-            write_bytes(c, arg, &bytes)
+            write_struct(c, arg, &bytes)
         }
         TIOCSLCKTRMIOS => {
             if !admin {

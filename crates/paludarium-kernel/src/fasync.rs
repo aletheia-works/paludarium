@@ -353,10 +353,10 @@ pub(crate) fn fcntl(
         16 => {
             let kind = current.kind as i32;
             let id = shown_id(c, &current);
+            // One `copy_to_user` of the `f_owner_ex`, up to the page that
+            // faults (`f_getown_ex`).
             let bytes = [kind.to_le_bytes(), id.to_le_bytes()].concat();
-            c.mem
-                .write(GuestAddr(arg), &bytes)
-                .map_err(|_| Errno::EFAULT)?;
+            crate::syscalls::copy_whole(c.mem, arg, &bytes)?;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),

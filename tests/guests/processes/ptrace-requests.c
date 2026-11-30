@@ -1,8 +1,9 @@
 /* More ptrace requests, compared with native Linux on x86-64: the pending
  * signals and the mask of a stopped tracee, PTRACE_LISTEN, the stops
  * SECCOMP_RET_TRACE makes, and PTRACE_ARCH_PRCTL and the rseq
- * registration. No address or PID is printed, only whether it is the one
- * expected. */
+ * registration, and the requests' copy-outs into a buffer that runs into
+ * an unmapped page. No address or PID is printed, only whether it is the
+ * one expected. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -16,6 +17,7 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -698,6 +700,98 @@ static int suspend_seccomp_case(void) {
     return 0;
 }
 
+/* --- ptrace-copy-out -------------------------------------------------- */
+
+/* Requests whose output runs into an unmapped page. With data_is_addr the
+ * buffer goes in addr and the option in data, as ARCH_PRCTL has it. Those
+ * Linux copies with copy_to_user write the bytes before the page and are
+ * EFAULT; those it stores with put_user write nothing. Each row runs the
+ * request twice, over 0xaa and over 0x55, so that a written byte shows
+ * whatever its value, and says how many bytes were written and whether
+ * they are the start of what the same request writes to a mapped buffer. */
+static unsigned char *copy_edge;
+static unsigned char copy_whole[1024];
+
+static void copy_row(const char *name, pid_t child, long request, unsigned long addr, int n,
+                     int data_is_addr) {
+    unsigned char *at = copy_edge - n;
+    long whole = data_is_addr ? pt(request, child, (unsigned long)copy_whole, addr)
+                              : pt(request, child, addr, (unsigned long)copy_whole);
+    memset(at, 0xaa, (size_t)n);
+    long r = data_is_addr ? pt(request, child, (unsigned long)at, addr)
+                          : pt(request, child, addr, (unsigned long)at);
+    unsigned char first[64];
+    memcpy(first, at, (size_t)n);
+    memset(at, 0x55, (size_t)n);
+    if (data_is_addr)
+        pt(request, child, (unsigned long)at, addr);
+    else
+        pt(request, child, addr, (unsigned long)at);
+    int written = 0;
+    while (written < n && (first[written] != 0xaa || at[written] != 0x55)) written++;
+    printf("%s: %ld whole=%ld written=%d start=%d\n", name, r, whole < 0 ? whole : 0, written,
+           !memcmp(first, copy_whole, (size_t)written));
+}
+
+static int copy_out_case(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *two =
+        mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED || munmap(two + page, (size_t)page)) return 80;
+    copy_edge = two + page;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        sigaddset(&set, SIGUSR2);
+        sigprocmask(SIG_BLOCK, &set, NULL);
+        if (pt(PTRACE_TRACEME, 0, 0, 0)) _exit(90);
+        syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR1);
+        syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR2);
+        syscall(SYS_tkill, syscall(SYS_gettid), SIGSTOP);
+        _exit(0);
+    }
+    show("stop", wait_status(child, 0));
+    /* copy_to_user. */
+    copy_row("getregs", child, PTRACE_GETREGS, 0, 16, 0);
+    copy_row("getfpregs", child, PTRACE_GETFPREGS, 0, 20, 0);
+    copy_row("getsiginfo", child, PTRACE_GETSIGINFO, 0, 12, 0);
+    copy_row("getsigmask", child, REQ_GETSIGMASK, 8, 4, 0);
+    copy_row("syscall-info", child, REQ_GET_SYSCALL_INFO, 88, 12, 0);
+    copy_row("rseq-configuration", child, REQ_GET_RSEQ_CONFIGURATION, 32, 12, 0);
+    /* put_user. */
+    copy_row("peekuser", child, PTRACE_PEEKUSER, 8 * 15, 4, 0);
+    copy_row("peekdata", child, PTRACE_PEEKDATA, (unsigned long)copy_whole, 4, 0);
+    copy_row("geteventmsg", child, REQ_GETEVENTMSG, 0, 4, 0);
+    copy_row("arch-get-fs", child, REQ_ARCH_PRCTL, 0x1003, 4, 1);
+    /* GETREGSET: its data is a copy_to_user, its length a put_user after
+     * it, which a fault leaves alone. */
+    struct iovec iov = {copy_edge - 16, sizeof(struct user_regs_struct)};
+    memset(copy_edge - 16, 0xaa, 16);
+    long r = pt(PTRACE_GETREGSET, child, 1, (unsigned long)&iov);
+    int written = 0;
+    while (written < 16 && copy_edge[written - 16] != 0xaa) written++;
+    printf("getregset: %ld written>=%d len=%zu\n", r, written, iov.iov_len);
+    /* PEEKSIGINFO: the first siginfo whole, the second up to the page: one
+     * copied, which is what it gives. */
+    struct peek_args args = {0, 0, 2};
+    siginfo_t whole_infos[2];
+    long whole = pt(REQ_PEEKSIGINFO, child, (unsigned long)&args, (unsigned long)whole_infos);
+    unsigned char *infos = copy_edge - sizeof(siginfo_t) - 16;
+    memset(infos, 0xaa, sizeof(siginfo_t) + 16);
+    r = pt(REQ_PEEKSIGINFO, child, (unsigned long)&args, (unsigned long)infos);
+    written = 0;
+    while (written < 16 && copy_edge[written - 16] != 0xaa) written++;
+    printf("peeksiginfo: %ld whole=%ld first=%d second-written>=%d second-start=%d\n", r, whole,
+           !memcmp(infos, &whole_infos[0], sizeof(siginfo_t)), written,
+           !memcmp(copy_edge - 16, &whole_infos[1], (size_t)written));
+    kill(child, SIGKILL);
+    wait_status(child, 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 99;
     const char *mode = argv[1];
@@ -713,6 +807,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-restart-codes")) code = restart_codes_case();
     if (!strcmp(mode, "ptrace-selectors")) code = selectors_case();
     if (!strcmp(mode, "ptrace-suspend-seccomp")) code = suspend_seccomp_case();
+    if (!strcmp(mode, "ptrace-copy-out")) code = copy_out_case();
     fflush(stdout);
     return code;
 }

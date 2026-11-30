@@ -40,6 +40,10 @@ pub(crate) struct Descriptor {
     /// of it, which its link in `/proc/self/fd` reads, as Linux's `d_path`
     /// names the mount's place; `path` is still the file's own.
     pub(crate) shown: Option<Vec<u8>>,
+    /// The proc file system `mount` made that it was opened through, whose
+    /// view calls on it take ([`crate::proc_mounts`]); none for the
+    /// kernel's own `/proc` and any other file.
+    pub(crate) proc_view: Option<Arc<crate::proc_mounts::View>>,
 }
 /// The names a directory's position has passed, in the order they came. The
 /// position counts these and not places in the listing, which a later call
@@ -96,6 +100,7 @@ impl Descriptor {
             listed: Arc::default(),
             landlock: crate::landlock::FS,
             shown: None,
+            proc_view: None,
         }
     }
     /// The descriptor a process gets for this one's open file over
@@ -186,6 +191,8 @@ fn first_table(
         stat: crate::proc::directory_stat(),
         flags: flags(b"/proc"),
         shallow: true,
+        instance: 0,
+        kept: None,
     };
     let devices = paludarium_vfs::GeneratedSource {
         kind: "devtmpfs",
@@ -195,6 +202,8 @@ fn first_table(
         stat: crate::devices::directory_stat(),
         flags: flags(b"/dev"),
         shallow: true,
+        instance: 0,
+        kept: None,
     };
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
@@ -821,6 +830,7 @@ impl Files {
         self.allocate(
             Descriptor {
                 shown: None,
+                proc_view: None,
                 file,
                 path: Vec::new(),
                 cloexec,
@@ -844,6 +854,7 @@ impl Files {
         self.allocate(
             Descriptor {
                 shown: None,
+                proc_view: None,
                 file,
                 path,
                 cloexec,
@@ -893,6 +904,7 @@ impl Files {
             n,
             Descriptor {
                 shown: None,
+                proc_view: None,
                 file,
                 path,
                 cloexec,
@@ -999,6 +1011,7 @@ impl Files {
                     channel,
                     Descriptor {
                         shown: None,
+                        proc_view: None,
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
@@ -1042,13 +1055,18 @@ impl Files {
     }
     /// Descriptor `fd`, from the low 32 bits of the register only, as Linux's
     /// `fget` takes an `unsigned int`: a caller may leave the upper half dirty.
+    /// A call on one opened through a proc file system `mount` made takes
+    /// that file system's view ([`crate::proc_mounts`]).
     pub(crate) fn descriptor(&self, fd: u64) -> Result<Descriptor, Errno> {
-        self.fds
+        let d = self
+            .fds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(fd as u32))
             .cloned()
-            .ok_or(Errno::EBADF)
+            .ok_or(Errno::EBADF)?;
+        crate::proc_mounts::enter(d.proc_view.clone());
+        Ok(d)
     }
     /// The path, from the machine's root, that `p` names from `dir` (a
     /// descriptor or `AT_FDCWD`): an absolute one starts at the process's
@@ -1070,7 +1088,10 @@ impl Files {
     /// for a file it was bound onto) and the place that names it, none
     /// for any other path.
     pub(crate) fn through_generated(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.namespaced().generated_in(&self.root(), p, follow)
+        let at = self.namespaced().generated_in(&self.root(), p, follow)?;
+        // A walk through a proc file system `mount` made shows its view.
+        crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
+        Some((at.file, at.place))
     }
     /// [`Self::path`] as written, a bind mount's place itself and not the
     /// file it shows: the name an unlink or a rename takes away, which a
@@ -1223,7 +1244,12 @@ impl Files {
             if named && proc_task_gone(&d) {
                 return Err(Errno::ENOENT);
             }
-            d.file.guest_path_hint().unwrap_or(d.path)
+            // One opened through a mount of a generated directory goes on
+            // from where that mount shows it, through the mount again.
+            d.shown
+                .clone()
+                .or_else(|| d.file.guest_path_hint())
+                .unwrap_or(d.path)
         };
         if base.last() != Some(&b'/') {
             base.push(b'/')
@@ -1793,7 +1819,7 @@ fn change_generated_file(
     // `/proc/self` and `/proc/thread-self` not followed are procfs's own
     // links, not a process's files.
     let own_link = !follow && matches!(&target[..], b"/proc/self" | b"/proc/thread-self");
-    let task = !own_link && crate::proc::dentry(&target, c.process.pid, c.tid).is_some();
+    let task = !own_link && dentry(c, &target).is_some();
     let sysctl = crate::sysctl::entry(c, &target).is_some();
     match change {
         Change::Mode(mode) => {
@@ -1931,14 +1957,18 @@ pub(crate) fn generated_source(
             })
     };
     let (kind, base, flags) = generated_mount(&p).ok_or(Errno::ENOENT)?;
+    // A file of a proc file system `mount` made is of that file system.
+    let view = crate::proc_mounts::current().filter(|_| kind == "proc");
     Ok(paludarium_vfs::GeneratedSource {
         kind,
-        device,
+        device: view.as_ref().map_or(device, |view| view.device),
         base: base.to_vec(),
         path: under(base).unwrap_or_default(),
         stat,
         flags,
         shallow: false,
+        instance: view.as_ref().map_or(0, |view| view.device),
+        kept: view.map(|view| view.kept_again()),
     })
 }
 /// The root of a new proc file system (`proc_fill_super`): the files of
@@ -1947,6 +1977,7 @@ pub(crate) fn generated_source(
 pub(crate) fn proc_root(
     c: &Context<'_>,
     flags: u32,
+    pid: &Arc<crate::namespaces::Namespace>,
 ) -> Result<paludarium_vfs::GeneratedSource, Errno> {
     let (stat, device, _) = generated_stat(c, b"/proc", true)?.ok_or(Errno::ENOENT)?;
     Ok(paludarium_vfs::GeneratedSource {
@@ -1957,6 +1988,9 @@ pub(crate) fn proc_root(
         stat,
         flags,
         shallow: false,
+        // The device and the instance the mount gives it.
+        instance: 0,
+        kept: Some(crate::proc_mounts::View::kept(pid)),
     })
 }
 /// Whether the path at `ptr`, its last link followed with `follow`, names
@@ -2000,13 +2034,12 @@ fn own_proc(c: &Context<'_>, p: &[u8]) -> Vec<u8> {
             .filter(|rest| rest.is_empty() || rest[0] == b'/')
             .map(|rest| [to.as_bytes(), rest].concat())
     };
-    own(b"/proc/self", format!("/proc/{}", c.process.pid))
-        .or_else(|| {
-            own(
-                b"/proc/thread-self",
-                format!("/proc/{}/task/{}", c.process.pid, c.tid),
-            )
-        })
+    let (pid, tid) = match (own_number(c), shown_number(c.tid)) {
+        (Ok(pid), Some(tid)) if tid != 0 => (pid, tid),
+        _ => return p.to_vec(),
+    };
+    own(b"/proc/self", format!("/proc/{pid}"))
+        .or_else(|| own(b"/proc/thread-self", format!("/proc/{pid}/task/{tid}")))
         .unwrap_or_else(|| p.to_vec())
 }
 /// [`Files::through_generated`], with `/proc/self` and `/proc/thread-self`
@@ -2148,7 +2181,9 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let p = crate::devices::through_link(&p).unwrap_or(p);
     generated_directories_on_the_way(c, &p, true)?;
     Ok(if p == b"/proc/self" {
-        c.process.pid.to_string().into_bytes()
+        // Its number where the reader's `/proc` shows it; none outside the
+        // PID namespace of a proc file system `mount` made.
+        own_number(c)?.to_string().into_bytes()
     } else if let Some(path) = task_path(c, &p) {
         let task = tasks::find(c, &path)?;
         match tasks::link(&task, path.entry) {
@@ -5796,7 +5831,12 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
         return crate::namespaces::DEVICE;
     }
     if !d.path.is_empty() {
-        return fs.device(&d.path);
+        let device = fs.device(&d.path);
+        // One opened through a proc file system `mount` made is on its own.
+        return match &d.proc_view {
+            Some(view) if in_proc(&d.path) && device == fs.device(b"/proc") => view.device,
+            _ => device,
+        };
     }
     if any.is_some_and(|v| v.is::<crate::processes::PidFd>()) {
         return Internal::Pidfs.device();
@@ -5811,7 +5851,13 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
 /// The minor number of the mount that holds `path` (the longest matching
 /// mount point), so that each mount is its own device.
 fn device(c: &Context<'_>, path: &[u8]) -> u64 {
-    c.files.fs().device(path)
+    let fs = c.files.fs();
+    let device = fs.device(path);
+    if in_proc(path) {
+        proc_device(&*fs, device)
+    } else {
+        device
+    }
 }
 /// The block size of a guest's file: `st_blksize`, `stx_blksize`,
 /// `FIGETBSZ`, and `f_bsize` of a pipe or a socket, which Linux all take from
@@ -6161,6 +6207,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     n,
                     Descriptor {
                         shown: None,
+                        proc_view: None,
                         file,
                         path: Vec::new(),
                         cloexec,
@@ -7383,9 +7430,10 @@ impl LinkPath {
         // Its inode is of the process that opened it: a forked child reads
         // the parent's link.
         let pinned = || match p.strip_prefix(b"/proc/self") {
-            Some(rest) if rest.is_empty() || rest[0] == b'/' => {
-                [format!("/proc/{}", c.process.pid).as_bytes(), rest].concat()
-            }
+            Some(rest) if rest.is_empty() || rest[0] == b'/' => match own_number(c) {
+                Ok(own) => [format!("/proc/{own}").as_bytes(), rest].concat(),
+                Err(_) => p.to_vec(),
+            },
             _ => p.to_vec(),
         };
         match own_entry(c, p) {
@@ -7448,7 +7496,7 @@ impl LinkPath {
     fn target(&self, c: &Context<'_>) -> Result<Vec<u8>, Errno> {
         match &self.target {
             LinkTarget::Fixed(target) => Ok(target.clone()),
-            LinkTarget::OwnProcess => Ok(c.process.pid.to_string().into_bytes()),
+            LinkTarget::OwnProcess => Ok(own_number(c)?.to_string().into_bytes()),
             LinkTarget::Task(path) => task_link(c, path),
         }
     }
@@ -7962,6 +8010,7 @@ mod files_tests {
     fn d(fs: &MemFs, p: &[u8]) -> Descriptor {
         Descriptor {
             shown: None,
+            proc_view: None,
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
@@ -8285,6 +8334,10 @@ pub(crate) fn open_with(
                 fd,
                 Descriptor {
                     shown,
+                    // The proc file system it came through, which calls on
+                    // it take again.
+                    proc_view: crate::proc_mounts::current()
+                        .filter(|_| generated(&path) || path == b"/proc"),
                     file,
                     path,
                     cloexec,
@@ -9654,7 +9707,12 @@ pub(crate) fn through_descriptor(
         Some(crate::devices::Entry::Link(target)) => target.to_vec(),
         _ => p,
     };
-    let Some(crate::proc::OwnEntry::Descriptor(n)) = crate::proc::own_entry(&p, pid) else {
+    // The process by its number where the call's `/proc` shows it: none
+    // outside the PID namespace of a proc file system `mount` made.
+    let Some(own) = shown_number(pid).filter(|&n| n != 0) else {
+        return Ok(None);
+    };
+    let Some(crate::proc::OwnEntry::Descriptor(n)) = crate::proc::own_entry(&p, own) else {
         return Ok(None);
     };
     if leader_gone {
@@ -9895,15 +9953,61 @@ fn own_leader_gone(c: &Context<'_>) -> bool {
 }
 /// [`crate::proc::own_entry`] for the reader's process, which has no entries
 /// of its own once its leader has ended ([`own_leader_gone`]).
+///
+/// Through a proc file system `mount` made, the reader's number is the one
+/// it has in that file system's PID namespace; a reader with none there has
+/// no `self` ([`crate::proc_mounts`]).
 fn own_entry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::OwnEntry> {
     if own_leader_gone(c) {
         return None;
     }
-    crate::proc::own_entry(path, c.process.pid)
+    crate::proc::own_entry(path, shown_number(c.process.pid).filter(|&n| n != 0)?)
 }
-/// [`crate::proc::task_path`] for the reading thread.
+/// [`crate::proc::task_path`] for the reading thread. Through a proc file
+/// system `mount` made, a number in the path is one of that file system's
+/// PID namespace, and the task found its global ID, as Linux's
+/// `proc_pid_lookup` finds it with `find_pid_ns`: none for a number no task
+/// has there, or for `self` and `thread-self` of a reader outside it.
 fn task_path(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::TaskPath> {
-    crate::proc::task_path(path, c.process.pid, c.tid, own_leader_gone(c))
+    let Some(view) = crate::proc_mounts::current() else {
+        return crate::proc::task_path(path, c.process.pid, c.tid, own_leader_gone(c));
+    };
+    let (own, own_tid) = (view.number(c.process.pid), view.number(c.tid));
+    let mut found = crate::proc::task_path(path, own, own_tid, own_leader_gone(c))?;
+    found.pid = view.task(found.pid)?;
+    if let Some(tid) = found.tid {
+        found.tid = Some(view.task(tid)?);
+    }
+    Some(found)
+}
+/// [`crate::proc::dentry`] for the reading thread, its numbers taken as
+/// [`task_path`] takes them.
+fn dentry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Dentry> {
+    let Some(view) = crate::proc_mounts::current() else {
+        return crate::proc::dentry(path, c.process.pid, c.tid);
+    };
+    let (pid, tid, rest) =
+        crate::proc::dentry(path, view.number(c.process.pid), view.number(c.tid))?;
+    let tid = match tid {
+        Some(tid) => Some(view.task(tid)?),
+        None => None,
+    };
+    Some((view.task(pid)?, tid, rest))
+}
+/// The reader's process's number where the running call's `/proc` shows
+/// it ([`shown_number`]): `ENOENT` for none, as Linux's `proc_self_get_link`
+/// finds none outside the PID namespace of a proc file system.
+fn own_number(c: &Context<'_>) -> Result<u32, Errno> {
+    shown_number(c.process.pid)
+        .filter(|&n| n != 0)
+        .ok_or(Errno::ENOENT)
+}
+/// The number the task with global ID `id` has where the running call's
+/// `/proc` shows it: the ID itself in the kernel's own, its number in the
+/// PID namespace of a proc file system `mount` made, 0 for none there
+/// (`pid_nr_ns`).
+pub(crate) fn shown_number(id: u32) -> Option<u32> {
+    Some(crate::proc_mounts::current().map_or(id, |view| view.number(id)))
 }
 /// The queue's name a path in `/dev/mqueue` gives, where the `mqueue`
 /// filesystem is mounted ([`crate::mqueue::mounted_name`]).
@@ -10047,6 +10151,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
     if queue_root(p) {
         return Ok(Some(Followed::File(Descriptor {
             shown: None,
+            proc_view: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
@@ -10061,6 +10166,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
     let file = crate::mqueue::mounted_file(c, &name)?;
     Ok(Some(Followed::File(Descriptor {
         shown: None,
+        proc_view: None,
         file,
         path: p.to_vec(),
         cloexec: false,
@@ -10234,7 +10340,18 @@ fn generated_stat(
     follow: bool,
 ) -> Result<Option<(FileStat, u64, u32)>, Errno> {
     generated_directories_on_the_way(c, path, true)?;
-    generated_stat_of_last(c, path, follow)
+    let stat = generated_stat_of_last(c, path, follow)?;
+    let fs = c.files.fs();
+    Ok(stat.map(|(stat, device, mode)| (stat, proc_device(&*fs, device), mode)))
+}
+/// `device`, the device of a file the kernel's own `/proc` has, or of
+/// another, as a proc file system `mount` made has it: on its own device
+/// ([`crate::proc_mounts`]), when the call came through one.
+fn proc_device(fs: &dyn FileSystem, device: u64) -> u64 {
+    match crate::proc_mounts::current() {
+        Some(view) if device == fs.device(b"/proc") => view.device,
+        _ => device,
+    }
 }
 /// `ENOTDIR` when a name before `path`'s last one is a file paludarium
 /// makes that is not a directory, its link followed as the walk to the
@@ -10300,7 +10417,7 @@ fn proc_task_gone(d: &Descriptor) -> bool {
 /// inode the owner `stat` has now ([`crate::proc::Owners`]): that inode,
 /// for a file of one.
 fn proc_lookup(c: &Context<'_>, path: &[u8], stat: &FileStat) -> Option<crate::proc::Owner> {
-    let dentry = crate::proc::dentry(path, c.process.pid, c.tid)?;
+    let dentry = dentry(c, path)?;
     Some(c.processes.proc_owners().lookup(
         crate::proc::task_dentry(c.processes, dentry),
         (stat.uid, stat.gid),

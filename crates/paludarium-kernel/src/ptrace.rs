@@ -1853,8 +1853,18 @@ impl Kernel {
                 .and_then(|public| public.memory)
                 .ok_or(Errno::EIO)
         };
+        // A put_user: the value whole or not at all.
         let put =
             |at: u64, bytes: &[u8]| mem.write(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT);
+        // A copy_to_user: the bytes before a page that cannot be written,
+        // then EFAULT.
+        let copy = |at: u64, bytes: &[u8]| {
+            if crate::syscalls::copy_out(mem, at, bytes) < bytes.len() {
+                Err(Errno::EFAULT)
+            } else {
+                Ok(())
+            }
+        };
         let get =
             |at: u64, bytes: &mut [u8]| mem.read(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT);
         match request {
@@ -1906,7 +1916,7 @@ impl Kernel {
             }
             PTRACE_GETREGS => {
                 let bytes = traces.stopped(tid, |stop| Ok(general_bytes(stop)))?;
-                put(data, &bytes)?;
+                copy(data, &bytes)?;
                 Ok(0)
             }
             PTRACE_SETREGS => {
@@ -1916,7 +1926,7 @@ impl Kernel {
             }
             PTRACE_GETFPREGS => {
                 let area = traces.stopped(tid, |stop| Ok(fp_area(stop)))?;
-                put(data, &area)?;
+                copy(data, &area)?;
                 Ok(0)
             }
             PTRACE_SETFPREGS => {
@@ -1953,7 +1963,7 @@ impl Kernel {
                             fp_area(stop).to_vec()
                         })
                     })?;
-                    put(base, &bytes[..size])?;
+                    copy(base, &bytes[..size])?;
                 } else {
                     let mut bytes = vec![0u8; size];
                     get(base, &mut bytes)?;
@@ -1987,7 +1997,7 @@ impl Kernel {
                 let kernel = traces.stopped(tid, |stop| stop.siginfo.ok_or(Errno::EINVAL))?;
                 let mut info = [0u8; 128];
                 info[..48].copy_from_slice(&kernel);
-                put(data, &info)?;
+                copy(data, &info)?;
                 Ok(0)
             }
             PTRACE_SETSIGINFO => {
@@ -2083,7 +2093,9 @@ impl Kernel {
                     .take(count as usize)
                     .enumerate()
                 {
-                    if put(data.wrapping_add(slot as u64 * 128), info).is_err() {
+                    // Each one a copy_to_user: one that faults is written
+                    // up to the page.
+                    if copy(data.wrapping_add(slot as u64 * 128), info).is_err() {
                         return if copied > 0 {
                             Ok(copied)
                         } else {
@@ -2099,7 +2111,7 @@ impl Kernel {
                     return Err(Errno::EINVAL);
                 }
                 let mask = traces.stopped(tid, |stop| Ok(stop.mask))?;
-                put(data, &mask.to_le_bytes())?;
+                copy(data, &mask.to_le_bytes())?;
                 Ok(0)
             }
             PTRACE_SETSIGMASK => {
@@ -2126,7 +2138,7 @@ impl Kernel {
                 }
                 let length = usize::try_from(addr).unwrap_or(usize::MAX).min(conf.len());
                 if length != 0 {
-                    put(data, &conf[..length])?;
+                    copy(data, &conf[..length])?;
                 }
                 Ok(conf.len() as u64)
             }
@@ -2164,7 +2176,7 @@ impl Kernel {
                 let (info, size) = traces.stopped(tid, |stop| Ok(syscall_info(stop)))?;
                 let length = size.min(usize::try_from(addr).unwrap_or(usize::MAX));
                 if length != 0 {
-                    put(data, &info[..length])?;
+                    copy(data, &info[..length])?;
                 }
                 Ok(size as u64)
             }

@@ -25,6 +25,34 @@ pub struct GeneratedSource {
     /// names the kernel finds by their paths, and below which a walk goes
     /// only into the mounts on them (`/dev/shm`).
     pub shallow: bool,
+    /// The file system it is of, when that is not the kernel's own (0): a
+    /// proc file system `mount` made, as the device minor
+    /// [`NamespacedFs::mount_generated`] gave it, by which the kernel knows
+    /// what it shows.
+    pub instance: u64,
+    /// What the kernel keeps of that file system (the PID namespace a proc
+    /// file system shows), which a walk into it hands back.
+    pub kept: Option<Kept>,
+}
+/// What the kernel keeps with a file system it makes the files of.
+#[derive(Clone)]
+pub struct Kept(pub Arc<dyn std::any::Any + Send + Sync>);
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+/// Where the kernel finds a file a walk reached in a mount of one it
+/// generates ([`NamespacedFs::generated_in`]).
+pub struct GeneratedAt {
+    /// The file's own path, from the machine's root (`/proc/1/status`).
+    pub file: Vec<u8>,
+    /// The place the walk reached, which names it there.
+    pub place: Vec<u8>,
+    /// Its file system ([`GeneratedSource::instance`]), 0 for the kernel's
+    /// own, and what the kernel keeps of it.
+    pub instance: u64,
+    pub kept: Option<Kept>,
 }
 impl GeneratedSource {
     /// Its path from the machine's root, where the kernel finds it.
@@ -212,14 +240,17 @@ impl NamespacedFs {
     /// resolved `path`, on top of what is there, the kernel's own `/proc`
     /// too: `ENOTDIR` for another file. It shows `from` as its source and
     /// keeps the flags' locks `locks`; on a shared mount it is shared too,
-    /// and it spreads to the peers, as a new tmpfs does.
+    /// and it spreads to the peers, as a new tmpfs does. Each is a new
+    /// superblock with a device of its own, as `proc_get_tree` makes one
+    /// every time, which it gives as its
+    /// [`GeneratedSource::instance`] and returns. The device stays taken.
     pub fn mount_generated(
         &self,
         path: &[u8],
-        source: GeneratedSource,
+        mut source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
-    ) -> Result<(), Errno> {
+    ) -> Result<u64, Errno> {
         self.swept();
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
@@ -232,11 +263,16 @@ impl NamespacedFs {
         } else {
             self.table.new_group()
         };
+        let minor = Numbers::take(&self.table.numbers.minors, 1);
+        source.device = minor & 0xff | (minor & !0xff) << 12;
+        source.instance = source.device;
+        let device = source.device;
         let mut entry = self.generated_entry(source, parent.id(), loc.path.clone(), locks, group);
         entry.source = from;
         let tree = vec![entry];
         let spreads = self.propagated(&entries, parent, &loc.path, &tree, &BTreeSet::new());
-        self.attached(tree, spreads)
+        self.attached(tree, spreads)?;
+        Ok(device)
     }
     /// `mnt_already_visible`: whether the table has a mount of the whole
     /// of a generated file system of type `kind` (its root at that file
@@ -351,6 +387,11 @@ impl NamespacedFs {
     /// walk does not reach, which the call then finds as it would.
     #[must_use]
     pub fn generated(&self, path: &[u8], follow: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.generated_of(path, follow)
+            .map(|at| (at.file, at.place))
+    }
+    /// [`Self::generated`], with the file system the file is of.
+    fn generated_of(&self, path: &[u8], follow: bool) -> Option<GeneratedAt> {
         if !self.table.generated.load(Ordering::SeqCst) {
             return None;
         }
@@ -358,9 +399,14 @@ impl NamespacedFs {
         let loc = self.walk(&entries, path, follow, false, true).ok()?;
         let e = &entries[loc.at?];
         match &e.backing {
-            Backing::Generated(fs) => {
-                Some((fs.0.machine_path(&relative(&e.point, &loc.path)), loc.path))
-            }
+            // From the mount's own root, which a bind of a directory in it
+            // (`clone_mnt`) moves below the file system's.
+            Backing::Generated(fs) => Some(GeneratedAt {
+                file: joined(&fs.0.base, &e.inside(&loc.path)),
+                place: loc.path,
+                instance: fs.0.instance,
+                kept: fs.0.kept.clone(),
+            }),
             _ => None,
         }
     }
@@ -368,14 +414,9 @@ impl NamespacedFs {
     /// `root`: an absolute symbolic link on the way starts there, and `..`
     /// stops there, as the walk of a process under `chroot` goes.
     #[must_use]
-    pub fn generated_in(
-        &self,
-        root: &[u8],
-        path: &[u8],
-        follow: bool,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
+    pub fn generated_in(&self, root: &[u8], path: &[u8], follow: bool) -> Option<GeneratedAt> {
         if root == self.root.as_slice() {
-            return self.generated(path, follow);
+            return self.generated_of(path, follow);
         }
         // The walk reads only the machine's file system and the table.
         Self {
@@ -385,6 +426,6 @@ impl NamespacedFs {
             root: root.to_vec(),
             lower_devices: self.lower_devices,
         }
-        .generated(path, follow)
+        .generated_of(path, follow)
     }
 }

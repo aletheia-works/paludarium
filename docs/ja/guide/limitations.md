@@ -186,14 +186,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   カーネルモードで見つけたティックから比を取り、正確な実行時間に合わせて分けます
   （`cputime_adjust`）。`VIRT_CPU_ACCOUNTING_GEN` では、カーネルに入ってから出るまでの時間で
   分けます。ここでは、スレッドのシステムコールのうち 16 回に 1 回（最初の呼び出しを含みます）
-  だけ、入ってから戻るまでの時間をホストの単調時計で測ります。ほかの呼び出しは、眠らなかった
-  測った呼び出しと同じ時間がかかったものとします（新しいものほど重く、見積もりを 4 分の 1
-  ずつ動かします）。その時間をシステム時間としますが、スレッドの次の計上で増える CPU 時間を
-  超えません。そのため分け方は Linux より粗くなります。測ったものよりずっと長い、または
-  短い呼び出しも、測ったものと同じだけと数えます。ホストに横取りされた呼び出しは、その CPU
-  時間までは待った時間もシステム時間になります。ホストが CPU 時間を測れないところ
-  （WebAssembly）では、測った呼び出しが眠った時間はシステム時間に、測らなかった呼び出しが
-  眠った時間はユーザー時間になります。
+  だけ、入ってから戻るまでの時間を、ホストでのスレッドの CPU 時計で測ります。ホストがほかの
+  スレッドに与えた時間と、眠った時間は入りません（WebAssembly のようにホストが CPU 時間を
+  測れないところでは単調時計で測ります）。ほかの呼び出しは、
+  眠らなかった測った呼び出しと同じ時間がかかったものとします（新しいものほど重く、見積もりを
+  4 分の 1 ずつ動かします）。その時間をシステム時間としますが、スレッドの次の計上で増える CPU
+  時間を超えません。そのため分け方は Linux より粗くなります。測ったものよりずっと長い、または
+  短い呼び出しも、測ったものと同じだけと数えます。ホストが CPU 時間を測れないところでは、
+  ホストに横取りされた呼び出しは、その CPU 時間までは待った時間もシステム時間になり、測った
+  呼び出しが眠った時間はシステム時間に、測らなかった呼び出しが眠った時間はユーザー時間に
+  なります。
   システムコールの外のカーネルの仕事（フォールト、呼び出しの間のシグナルの配送）は
   ユーザー時間です。動いているスレッドが自分で計上する前にほかのスレッドが見た時間も
   同じです。`getrusage`、`times`、wait の rusage、SIGCHLD の `si_utime` と `si_stime`、
@@ -373,7 +375,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （マシンのノードより先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の
   `F_GETLK` と `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの
   前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
-  ときだけです。`keyctl` の `READ`、`DESCRIBE`、`CAPABILITIES`（能力の後の 0 は二番目）も同じです。
+  ときだけです。`ptrace` の `GETREGS`、`GETFPREGS`、`GETREGSET`（そのとき長さは書き戻しません）、
+  `GETSIGINFO`、`PEEKSIGINFO`（フォールトしたものより前に写した数を返します）、`GETSIGMASK`、
+  `GET_SYSCALL_INFO`、`GET_RSEQ_CONFIGURATION` も同じです。`PEEK*`、`PEEKUSER`、`GETEVENTMSG`、
+  `ARCH_PRCTL` の `GET_FS` と `GET_GS` は値を一つ書く（`put_user`）ので、丸ごと書くか何も書かないかです。
+  `keyctl` の `READ`、`DESCRIBE`、`CAPABILITIES`（能力の後の 0 は二番目）も、フォールトするページの
+  前までを書きます。
   `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
@@ -393,13 +400,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
-  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーンも、そのページの前までを
-  写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の siginfo の
-  フィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、
-  `getgroups` は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
-  ファイルと、ほかの多くの呼び出し（`stat`、`statx`、`getrusage`、`uname` など）は、出力を丸ごと
-  書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは
-  書かれます。
+  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`getrusage`、`times`、
+  `sysinfo`、`uname`、`sched_getparam`、`sched_getattr`（大きなバッファーの残りは
+  `copy_struct_to_user` と同じく先に 0 にします）、`sched_rr_get_interval`、`sched_getaffinity`、
+  `rt_sigprocmask` の古いマスク、`rt_sigpending`、`rt_sigtimedwait` の siginfo、`adjtimex` と
+  `clock_adjtime`、`timer_create` の ID、`mincore` のベクター、`modify_ldt` の読み込みも、その
+  ページの前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`arch_prctl` の
+  `ARCH_GET_FS` と `ARCH_GET_GS`、`wait4` の状態、`waitid` の siginfo のフィールド（その間の
+  バイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、`getgroups` は `put_user` と
+  同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
+  （`stat`、`statx` など）は、出力を丸ごと書くか何も書かないので、フォールトするとその前の部分も
+  書かれません。Linux ではそこまでは書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の
@@ -793,9 +804,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     代わりにマッピングをロックしたものとして数えます。上限を超えると `mmap` が `EAGAIN` で、
     そのマッピングの `MS_INVALIDATE` の `msync` は `EBUSY` です。ここでは、変更のある
     カーネルと同じく成功します。
-  - CPU 時間のインターバルタイマー（`ITIMER_VIRTUAL` と `ITIMER_PROF`）と `RLIMIT_CPU` は、
-    どれもプロセスの CPU 時間のすべてを、システム時間も含めて数えます
-    （Linux の `ITIMER_VIRTUAL` はシステムの時間を数えず、`RLIMIT_CPU` は数えます）。WebAssembly のように
+  - CPU 時間のインターバルタイマーと `RLIMIT_CPU` は Linux と同じく数えます。`ITIMER_VIRTUAL` は
+    プロセスのユーザー時間を、`ITIMER_PROF` と `RLIMIT_CPU` は CPU 時間のすべてを数えます。
+    ユーザー時間は、上に書いた近似で CPU 時間をユーザー時間とシステム時間に分けた残りです。WebAssembly のように
     ホストがスレッドの CPU 時間を測れないところでは、それは経過時間なので、スレッドが
     眠ったり待ったりした時間も、起きたときにまとめて数えます。タイマーを確かめるのは、
     Linux のようにティックごとではなく、スレッドがシステムコールをするときと、命令を
@@ -931,10 +942,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイルの持ち主とグループ、そしてゲストがそこに作ったファイルの持ち主とグループを、
   エミュレータが動いている間だけ覚えます。ホストのファイルには書きません。次に動かすと、
   そこのファイルはまたすべて root のものに見えます。
-- **proc ファイルシステムの一部**：`mount` でマウントした proc ファイルシステムは、
-  カーネル自身の `/proc` を見せます。マウントしたプロセスの PID 名前空間が何であれ、
-  最初の PID 名前空間の ID を示します。Linux はその名前空間の ID、プロセス、`self` を示します。
-  そのファイルは `/proc` のデバイスにあります。Linux ではそれぞれが自分のデバイスを持ちます。
+- **proc ファイルシステムの一部**：pidfd の `fdinfo` は、どの proc ファイルシステムを通しても
+  `Pid` と `NSpid` を最初の PID 名前空間から示します。Linux は `fdinfo` のファイルがある proc
+  ファイルシステムの名前空間から取ります。Landlock は、ほかの場所にマウントした proc
+  ファイルシステムや `/proc` のバインドマウントのファイルを、カーネル自身の `/proc` での
+  パスで確かめるので、マウントしたディレクトリへの規則は届きません。パスやディスクリプターを
+  2 つ取る呼び出しで、片方が `mount` で作った proc ファイルシステムを通るものは、もう片方も
+  その見え方で読みます（両方が `/proc` にあるときだけ違いが出ますが、そうした呼び出しの
+  多くは断ります）。`mount` で作った proc ファイルシステムのデバイスは、外したあとも使われた
+  ままです。Linux は次のために空けます。
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントだけで、ほかの型は、それがないカーネルと同じく
   `ENODEV` です。`proc` の `fsopen` も同じです。proc ファイルシステムは、生成される

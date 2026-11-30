@@ -788,9 +788,9 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    FIRST_NAMESPACE_ID, GeneratedSource, InUse, MemoryAt, MountChange, MountHook, MountPin,
-    MountTable, NamespacedFs, NewTmpfs, Propagation, Reach, ReleaseHook, Settings, Show,
-    SuperblockHook, Target, UNIQUE_OFFSET, keeping_expiry, mount_flags,
+    FIRST_NAMESPACE_ID, GeneratedAt, GeneratedSource, InUse, Kept, MemoryAt, MountChange,
+    MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Propagation, Reach, ReleaseHook,
+    Settings, Show, SuperblockHook, Target, UNIQUE_OFFSET, keeping_expiry, mount_flags,
 };
 
 mod open_file;

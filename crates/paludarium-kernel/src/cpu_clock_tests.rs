@@ -320,3 +320,28 @@ fn system_time_counts_to_the_cpu_the_thread_is_on() {
     assert_eq!(times.system.get(1), Some(&(4 * MS)));
     assert_eq!(times.per_cpu.iter().sum::<u64>(), 4 * MS);
 }
+
+/// Where the host measures the thread's CPU time, a timed call is timed by
+/// that clock: a call that waits 50 ms on the monotonic clock, using next
+/// to no CPU time, adds next to none of the 5 ms of CPU time the thread
+/// runs after it as system time, as Linux counts a task's system time
+/// only as it runs in the kernel.
+#[test]
+fn a_call_is_timed_by_the_thread_s_cpu_clock_where_the_host_has_one() {
+    use paludarium_host::Host;
+    let mut f = Fixture::new();
+    f.host.measure_cpu_time();
+    let start = account_cpu(&f.host, &f.group, &mut f.state, 5);
+    f.state.cpu.enter_call(&f.host);
+    f.host.set_clock(Monotonic, 50 * MS);
+    f.state.cpu.leave_call(&f.host);
+    let cpu = || f.host.thread_cpu_time().unwrap();
+    let ran_from = cpu();
+    while cpu() < ran_from + 5 * MS {
+        std::hint::black_box(0);
+    }
+    let used = account_cpu(&f.host, &f.group, &mut f.state, 5);
+    let times = f.used().times();
+    assert!(used.saturating_sub(start) >= 5 * MS, "{times:?}");
+    assert!(times.system < MS, "{times:?}");
+}

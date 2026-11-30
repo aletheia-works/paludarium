@@ -880,10 +880,11 @@ impl MountTable {
         self.boot_only
             .store(entries.iter().all(|e| !e.runtime()), Ordering::SeqCst);
         // The kernel's own `/dev` where it is shows each file at its own
-        // path, so the kernel need not ask.
+        // path, so the kernel need not ask; a proc file system on `/proc`
+        // does not, as its files are its own.
         self.generated.store(
             entries.iter().any(|e| match &e.backing {
-                Backing::Generated(fs) => fs.0.machine_path(b"/") != e.point,
+                Backing::Generated(fs) => fs.0.machine_path(b"/") != e.point || fs.0.instance != 0,
                 _ => false,
             }),
             Ordering::SeqCst,
@@ -3505,7 +3506,7 @@ impl HostFs for NamespacedFs {
 
 #[path = "namespace_generated.rs"]
 mod generated;
-pub use generated::GeneratedSource;
+pub use generated::{GeneratedAt, GeneratedSource, Kept};
 
 #[cfg(test)]
 #[path = "namespace_tests.rs"]

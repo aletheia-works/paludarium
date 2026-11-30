@@ -35051,6 +35051,31 @@ static int path_flags_case(const char *self) {
     rmdir(dir);
     return 0;
 }
+/* For posix-timer: whether SIGUSR1 is pending, a wait for it to be
+ * (at most 5 s), and a wait for a one-shot timer to have expired. */
+static int pt_pending(void) {
+    sigset_t set;
+    sigpending(&set);
+    return sigismember(&set, SIGUSR1);
+}
+static void pt_until_pending(void) {
+    struct timespec ms = {0, 1000000};
+    for (int i = 0; i < 5000 && !pt_pending(); i++) nanosleep(&ms, NULL);
+}
+static void pt_until_expired(timer_t timer) {
+    struct timespec ms = {0, 1000000};
+    struct itimerspec now;
+    for (int i = 0; i < 5000; i++) {
+        if (timer_gettime(timer, &now) || (now.it_value.tv_sec == 0 && now.it_value.tv_nsec == 0))
+            return;
+        nanosleep(&ms, NULL);
+    }
+}
+static volatile sig_atomic_t pt_handled;
+static void pt_handler(int sig) {
+    (void)sig;
+    pt_handled++;
+}
 int main(int argc, char **argv) {
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
     if (argc < 3) return 99;
@@ -45120,6 +45145,60 @@ int main(int argc, char **argv) {
         result("errno", errno);
         errno = 0;
         result("bad-delete", syscall(SYS_timer_delete, (int)(intptr_t)timer));
+        result("errno", errno);
+        /* A signal still pending when timer_settime sets its timer again,
+           or when timer_delete deletes it, is dropped as it is taken
+           (Linux 6.13's it_signal_seq), though sigpending shows it until
+           then: by sigtimedwait, a signal file's read, or delivery to a
+           handler. An expiry of the new setting while it still waits makes
+           it current again, and it comes once. */
+        event.sigev_signo = SIGUSR1;
+        result("stale-create", timer_create(CLOCK_MONOTONIC, &event, &timer));
+        struct itimerspec soon = {{0, 0}, {0, 1000000}}, far = {{0, 0}, {100, 0}};
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        result("stale-pending", pt_pending());
+        result("rearm", timer_settime(timer, 0, &far, NULL));
+        result("rearmed-pending", pt_pending());
+        errno = 0;
+        result("rearmed-taken", sigtimedwait(&set, &info, &zero));
+        result("errno", errno);
+        result("rearmed-gone", pt_pending());
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        result("new-expiry", sigtimedwait(&set, &info, &zero));
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_expired(timer);
+        result("expired-again", sigtimedwait(&set, &info, &zero));
+        errno = 0;
+        result("expired-again-once", sigtimedwait(&set, &info, &zero));
+        result("errno", errno);
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        timer_settime(timer, 0, &far, NULL);
+        uint64_t usr1 = 1ULL << (SIGUSR1 - 1);
+        int file = (int)syscall(SYS_signalfd4, -1, &usr1, 8, O_NONBLOCK);
+        char record[128];
+        errno = 0;
+        result("signalfd-read", read(file, record, sizeof record));
+        result("errno", errno);
+        close(file);
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        timer_settime(timer, 0, &far, NULL);
+        signal(SIGUSR1, pt_handler);
+        sigprocmask(SIG_UNBLOCK, &set, NULL);
+        sigprocmask(SIG_BLOCK, &set, NULL);
+        result("handled", pt_handled);
+        result("handled-gone", pt_pending());
+        timer_settime(timer, 0, &soon, NULL);
+        pt_until_pending();
+        result("deleted", timer_delete(timer));
+        result("deleted-pending", pt_pending());
+        errno = 0;
+        result("deleted-taken", sigtimedwait(&set, &info, &zero));
         result("errno", errno);
         return 0;
     }

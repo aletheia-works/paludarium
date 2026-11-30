@@ -255,6 +255,9 @@ impl SignalInbox {
                 .overrun
                 .saturating_add(timer.overrun)
                 .saturating_add(1);
+            // Stamped with the timer's setting again, as Linux's
+            // `posixtimer_send_sigqueue` does for one already pending.
+            queued.seq = timer.seq;
             return Some((timer.id, queued.overrun));
         }
         if !queue_it {

@@ -6020,6 +6020,13 @@ kernel.
   with the whole request as the time left, as Linux's `do_cpu_nanosleep`
   copies out what it was asked once `posix_cpu_timer_set` finds no task;
   a restart after a stop then finds no task (`EINVAL`).
+  A timer's signal still pending when `timer_settime` sets the timer again,
+  or when `timer_delete` deletes it, is dropped as it is taken, as Linux's
+  delivery drops a signal of an earlier setting (`it_signal_seq`, from
+  6.13): `rt_sigpending` shows it until then, but `rt_sigtimedwait`, a
+  signal file's read and delivery to a handler look past it. An expiry of
+  the new setting while it is still pending makes it current again, and it
+  comes once.
 
 - A sleep on the process's CPU clock ends once the process's threads
   together have used the time, as Linux's `do_cpu_nanosleep`: a time that

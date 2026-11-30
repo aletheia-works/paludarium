@@ -1376,9 +1376,7 @@ verified.
   each thread runs on. A
   thread-directed timer signal that another thread has already taken into its
   own state is dropped when `sigaction` makes it ignored, where Linux keeps a
-  periodic timer's aside. A signal still pending when `timer_settime` sets its
-  timer again is delivered, where Linux drops it at delivery
-  (`it_signal_seq`).
+  periodic timer's aside.
 - **A signalfd edge from a process sharing the dispositions, in part**: a
   signal for the whole of a process that shares its dispositions through
   `CLONE_SIGHAND` without `CLONE_THREAD` is an edge for the other process's

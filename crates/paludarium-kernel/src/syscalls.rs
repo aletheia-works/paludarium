@@ -1524,6 +1524,7 @@ fn set_cpu_timer(
     timer.interval = if value == 0 { 0 } else { interval };
     timer.overrun = 0;
     timer.aside = None;
+    timer.seq = timer.seq.wrapping_add(1);
     Ok(old)
 }
 
@@ -1582,9 +1583,11 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             });
             timer.interval = if value == 0 { 0 } else { interval };
             timer.overrun = 0;
-            // A signal kept aside from before is not sent any more, as
-            // Linux's delivery drops one of an earlier setting.
+            // A signal kept aside from before is not sent any more, and one
+            // still pending is dropped as it is taken, as Linux's delivery
+            // drops one of an earlier setting.
             timer.aside = None;
+            timer.seq = timer.seq.wrapping_add(1);
             Ok::<_, Errno>(old)
         })?;
         if a[3] != 0 {
@@ -1728,13 +1731,11 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             // through: one of the set it chose this thread for is left here.
             looks |= std::mem::take(&mut c.process.looked);
             // The thread's own queue first, then the process's shared one.
-            let found = signals::lowest_in(&c.process.pending, set)
-                .map(|index| signals::take_pending(c.process, index))
-                .or_else(|| {
-                    std::mem::take(&mut looks)
-                        .then(|| c.group.take_process_signal(set))
-                        .flatten()
-                });
+            let found = c.group.take_own(c.process, set).or_else(|| {
+                std::mem::take(&mut looks)
+                    .then(|| c.group.take_process_signal(set))
+                    .flatten()
+            });
             if let Some(signal) = found {
                 if a[1] != 0 {
                     // copy_siginfo_to_user: one copy_to_user, then the

@@ -1185,7 +1185,7 @@ impl ThreadGroup {
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             match sent {
                 Some((id, overrun)) => timers.set_overrun(id, overrun),
-                None if !queued => timers.set_aside(timer.id, signal.number, timer.overrun),
+                None if !queued => timers.set_aside(timer, signal.number),
                 None => {}
             }
         }
@@ -2647,7 +2647,7 @@ impl ThreadGroup {
         }
         let mut table = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         for timer in timers {
-            table.set_aside(timer.id, number, timer.overrun);
+            table.set_aside(timer, number);
         }
     }
     /// Drops what `local` holds of signals discarded since they were sent.
@@ -2768,19 +2768,55 @@ impl ThreadGroup {
     }
     /// Takes the lowest process-directed signal in `set`, even a blocked one
     /// that [`Self::drain_process`] leaves for another thread
-    /// (`rt_sigtimedwait`).
+    /// (`rt_sigtimedwait`), dropping a timer's signal of an earlier setting
+    /// on the way ([`Self::delivers`]).
     pub(crate) fn take_process_signal(&self, set: u64) -> Option<signals::PendingSignal> {
-        let mut pending = self
-            .process_pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.process_inbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain_process(&mut pending);
-        self.publish_process(&pending);
-        let index = signals::lowest_in(&pending.pending, set)?;
-        Some(pending.pending.remove(index))
+        loop {
+            let signal = {
+                let mut pending = self
+                    .process_pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.process_inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain_process(&mut pending);
+                self.publish_process(&pending);
+                let index = signals::lowest_in(&pending.pending, set)?;
+                pending.pending.remove(index)
+            };
+            if self.delivers(&signal) {
+                return Some(signal);
+            }
+        }
+    }
+    /// Takes the lowest of `local`'s own pending signals in `set`, dropping
+    /// a timer's signal of an earlier setting on the way, as
+    /// `rt_sigtimedwait` and a signal file's read take them.
+    pub(crate) fn take_own(
+        &self,
+        local: &mut ThreadState,
+        set: u64,
+    ) -> Option<signals::PendingSignal> {
+        while let Some(index) = signals::lowest_in(&local.pending, set) {
+            let signal = signals::take_pending(local, index);
+            if self.delivers(&signal) {
+                return Some(signal);
+            }
+        }
+        None
+    }
+    /// Whether `signal`, just taken, is delivered: not a timer's signal
+    /// queued before `timer_settime` set its timer again, nor one of a
+    /// deleted timer, which Linux's `posixtimer_deliver_signal` drops as
+    /// `dequeue_signal` takes it, to look for the next one.
+    pub(crate) fn delivers(&self, signal: &signals::PendingSignal) -> bool {
+        signal.timer.is_none_or(|timer| {
+            self.timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_current(&timer)
+        })
     }
     /// The signals pending for the whole process, in the order they came
     /// (Linux's `shared_pending` list).

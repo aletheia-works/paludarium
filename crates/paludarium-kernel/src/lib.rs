@@ -2095,6 +2095,11 @@ impl Kernel {
         let mut delivered = false;
         while let Some(index) = signals::next_pending(&thread.state, false) {
             let mut signal = signals::take_pending(&mut thread.state, index);
+            // A timer's signal of an earlier setting is dropped as it is
+            // taken, before a tracer sees it (`dequeue_signal`).
+            if !self.group.delivers(&signal) {
+                continue;
+            }
             // A traced thread reports each signal but SIGKILL and one whose
             // action is `SA_IMMUTABLE` to its tracer first, which may cancel
             // or change it (`ptrace_signal`).

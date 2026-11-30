@@ -1543,3 +1543,55 @@ fn a_queue_gives_its_synchronous_signals_then_its_lowest() {
     }
     assert_eq!(order, [11, 10, 12, 17, 34]);
 }
+/// A timer's signal still pending when `timer_settime` sets the timer again,
+/// or when `timer_delete` deletes it, is dropped as it is taken, as Linux's
+/// `posixtimer_deliver_signal` does from 6.13 on (`it_signal_seq`), though
+/// `rt_sigpending` shows it until then. An expiry of the new setting while
+/// it is still pending makes it current again: delivered once.
+#[test]
+fn posix_timer_signal_of_an_earlier_setting_is_dropped() {
+    let mut f = fixture();
+    f.thread.state.signal_mask = 1 << 9; // SIGUSR1 blocked, to stay pending
+    set_monotonic(&f, 1_000_000_000);
+    f.mem.write_u64(GuestAddr(DATA + 256), 42).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 264), 10).unwrap(); // SIGEV_SIGNAL, SIGUSR1
+    f.mem.write_u64(GuestAddr(DATA + 192), 1 << 9).unwrap(); // the set waited for
+    f.mem.write_u64(GuestAddr(DATA + 200), 0).unwrap(); // no time to wait
+    f.mem.write_u64(GuestAddr(DATA + 208), 0).unwrap();
+    let pending = |f: &mut Fixture| {
+        assert_eq!(f.ret(127, &[DATA + 128, 8]), 0); // rt_sigpending
+        f.mem.read_u64(GuestAddr(DATA + 128)).unwrap()
+    };
+    let wait = |f: &mut Fixture| f.ret(nr::RT_SIGTIMEDWAIT, &[DATA + 192, 0, DATA + 200, 8]);
+    let expire_at = |f: &mut Fixture, at: u64| {
+        set_monotonic(f, at);
+        f.kernel.checkpoint(&mut f.thread, &f.mem);
+    };
+    assert_eq!(f.ret(nr::TIMER_CREATE, &[1, DATA + 256, DATA + 320]), 0);
+    write_itimerval(&f, DATA, [0, 0, 1, 0]); // once, 1 s on
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, DATA, 0]), 0);
+    expire_at(&mut f, 2_000_000_000);
+    assert_eq!(pending(&mut f), 1 << 9);
+    // Set again: still pending, but dropped as it is taken.
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, DATA, 0]), 0);
+    assert_eq!(pending(&mut f), 1 << 9);
+    assert_eq!(wait(&mut f), errno(Errno::EAGAIN));
+    assert_eq!(pending(&mut f), 0);
+    // The new setting's expiry comes.
+    expire_at(&mut f, 3_000_000_000);
+    assert_eq!(wait(&mut f), 10);
+    // One of the new setting expiring while the old is pending: once.
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, DATA, 0]), 0);
+    expire_at(&mut f, 4_000_000_000);
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, DATA, 0]), 0);
+    expire_at(&mut f, 5_000_000_000);
+    assert_eq!(wait(&mut f), 10);
+    assert_eq!(wait(&mut f), errno(Errno::EAGAIN));
+    // Deleted: still pending, but dropped as it is taken.
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, DATA, 0]), 0);
+    expire_at(&mut f, 6_000_000_000);
+    assert_eq!(f.ret(nr::TIMER_DELETE, &[0]), 0);
+    assert_eq!(pending(&mut f), 1 << 9);
+    assert_eq!(wait(&mut f), errno(Errno::EAGAIN));
+    assert_eq!(pending(&mut f), 0);
+}

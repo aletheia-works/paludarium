@@ -295,8 +295,8 @@ fn read_signals(
 fn take(c: &mut Context<'_>, mask: u64) -> Option<signals::PendingSignal> {
     c.group.drain_process(c.process);
     c.inbox.drain(c.process);
-    signals::lowest_in(&c.process.pending, mask)
-        .map(|index| signals::take_pending(c.process, index))
+    c.group
+        .take_own(c.process, mask)
         .or_else(|| c.group.take_process_signal(mask))
 }
 

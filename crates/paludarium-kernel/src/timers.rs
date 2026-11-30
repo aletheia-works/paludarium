@@ -52,6 +52,15 @@ pub(crate) struct PosixTimer {
     /// `sigaction` makes it ignored, until `sigaction` no longer ignores it
     /// ([`Timers::take_aside`]).
     pub aside: Option<i32>,
+    /// How many times `timer_settime` has set it (Linux's
+    /// `it_signal_seq`). Each expiry stamps its signal with it, and one
+    /// still pending is stamped again ([`TimerSignal::seq`]); a signal taken
+    /// with an earlier stamp, or once the timer is deleted, is dropped as
+    /// Linux's `posixtimer_deliver_signal` drops it
+    /// ([`Timers::is_current`]).
+    pub seq: u64,
+    /// The stamp of the signal kept aside ([`Self::aside`]).
+    pub aside_seq: u64,
 }
 
 /// The timers of one process: not inherited by `fork`, deleted by `exec`.
@@ -80,6 +89,14 @@ impl Timers {
     }
     pub(crate) fn get(&self, id: i32) -> Result<&PosixTimer, Errno> {
         self.table.get(&id).ok_or(Errno::EINVAL)
+    }
+    /// Whether a timer's signal is of its timer's current setting, and so
+    /// delivered as it is taken: not one queued before `timer_settime` set
+    /// it again, nor one of a deleted timer.
+    pub(crate) fn is_current(&self, signal: &TimerSignal) -> bool {
+        self.table
+            .get(&signal.id)
+            .is_some_and(|timer| timer.seq == signal.seq)
     }
     /// The next deadline on the monotonic clock.
     pub(crate) fn next_deadline(&self) -> Option<u64> {
@@ -212,6 +229,7 @@ impl Timers {
                 timer.overrun = overrun;
                 if !queued {
                     timer.aside = Some(overrun);
+                    timer.aside_seq = timer.seq;
                     continue;
                 }
                 // Blocked since it was ignored: it is pending again, as
@@ -228,6 +246,7 @@ impl Timers {
                             id,
                             overrun: missed,
                             value: timer.value,
+                            seq: timer.seq,
                         }),
                         ..PendingSignal::thread(number, SI_TIMER)
                     },
@@ -241,6 +260,7 @@ impl Timers {
                 .find_map(|s| s.timer.as_mut().filter(|t| t.id == id))
             {
                 queued.overrun = queued.overrun.saturating_add(missed).saturating_add(1);
+                queued.seq = timer.seq;
                 timer.overrun = queued.overrun;
                 continue;
             }
@@ -248,6 +268,7 @@ impl Timers {
                 timer.aside = (timer.interval != 0).then_some(missed);
                 if timer.aside.is_some() {
                     timer.overrun = missed;
+                    timer.aside_seq = timer.seq;
                 }
                 continue;
             }
@@ -257,6 +278,7 @@ impl Timers {
                     id,
                     overrun: missed,
                     value: timer.value,
+                    seq: timer.seq,
                 }),
                 ..PendingSignal::user(number, SI_TIMER)
             });
@@ -273,13 +295,14 @@ impl Timers {
     /// queued or was taken away as ignored, if the timer still sends that
     /// signal and is periodic (`posixtimer_sig_ignore`); it is dropped if
     /// not.
-    pub(crate) fn set_aside(&mut self, id: i32, number: i32, overrun: i32) {
-        if let Some(timer) = self.table.get_mut(&id)
+    pub(crate) fn set_aside(&mut self, signal: TimerSignal, number: i32) {
+        if let Some(timer) = self.table.get_mut(&signal.id)
             && timer.signal == Some(number)
             && timer.interval != 0
         {
-            timer.aside = Some(overrun);
-            timer.overrun = overrun;
+            timer.aside = Some(signal.overrun);
+            timer.aside_seq = signal.seq;
+            timer.overrun = signal.overrun;
         }
     }
     /// Takes the signals kept aside of the timers that send signal `number`,
@@ -298,6 +321,7 @@ impl Timers {
                 id,
                 overrun,
                 value: timer.value,
+                seq: timer.aside_seq,
             };
             let base = if timer.thread.is_some() {
                 PendingSignal::thread(number, SI_TIMER)

@@ -225,6 +225,9 @@ pub(crate) struct TimerSignal {
     pub id: i32,
     pub overrun: i32,
     pub value: u64,
+    /// The timer's [`crate::timers::PosixTimer::seq`] as it expired: a
+    /// signal of an earlier setting is dropped as it is taken.
+    pub seq: u64,
 }
 /// `si_code` of a signal from a POSIX timer.
 pub(crate) const SI_TIMER: i32 = -2;

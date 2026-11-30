@@ -186,14 +186,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   カーネルモードで見つけたティックから比を取り、正確な実行時間に合わせて分けます
   （`cputime_adjust`）。`VIRT_CPU_ACCOUNTING_GEN` では、カーネルに入ってから出るまでの時間で
   分けます。ここでは、スレッドのシステムコールのうち 16 回に 1 回（最初の呼び出しを含みます）
-  だけ、入ってから戻るまでの時間をホストの単調時計で測ります。ほかの呼び出しは、眠らなかった
-  測った呼び出しと同じ時間がかかったものとします（新しいものほど重く、見積もりを 4 分の 1
-  ずつ動かします）。その時間をシステム時間としますが、スレッドの次の計上で増える CPU 時間を
-  超えません。そのため分け方は Linux より粗くなります。測ったものよりずっと長い、または
-  短い呼び出しも、測ったものと同じだけと数えます。ホストに横取りされた呼び出しは、その CPU
-  時間までは待った時間もシステム時間になります。ホストが CPU 時間を測れないところ
-  （WebAssembly）では、測った呼び出しが眠った時間はシステム時間に、測らなかった呼び出しが
-  眠った時間はユーザー時間になります。
+  だけ、入ってから戻るまでの時間を、ホストでのスレッドの CPU 時計で測ります。ホストがほかの
+  スレッドに与えた時間と、眠った時間は入りません（WebAssembly のようにホストが CPU 時間を
+  測れないところでは単調時計で測ります）。ほかの呼び出しは、
+  眠らなかった測った呼び出しと同じ時間がかかったものとします（新しいものほど重く、見積もりを
+  4 分の 1 ずつ動かします）。その時間をシステム時間としますが、スレッドの次の計上で増える CPU
+  時間を超えません。そのため分け方は Linux より粗くなります。測ったものよりずっと長い、または
+  短い呼び出しも、測ったものと同じだけと数えます。ホストが CPU 時間を測れないところでは、
+  ホストに横取りされた呼び出しは、その CPU 時間までは待った時間もシステム時間になり、測った
+  呼び出しが眠った時間はシステム時間に、測らなかった呼び出しが眠った時間はユーザー時間に
+  なります。
   システムコールの外のカーネルの仕事（フォールト、呼び出しの間のシグナルの配送）は
   ユーザー時間です。動いているスレッドが自分で計上する前にほかのスレッドが見た時間も
   同じです。`getrusage`、`times`、wait の rusage、SIGCHLD の `si_utime` と `si_stime`、
@@ -393,17 +395,20 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
-  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`stat` とその仲間、
-  `statx`、`statfs`、`fstatfs`、`ustat`、`cachestat`、`name_to_handle_at` のハンドル、
+  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`getrusage`、`times`、
+  `sysinfo`、`uname`、`sched_getparam`、`sched_getattr`（大きなバッファーの残りは
+  `copy_struct_to_user` と同じく先に 0 にします）、`sched_rr_get_interval`、`sched_getaffinity`、
+  `rt_sigprocmask` の古いマスク、`rt_sigpending`、`rt_sigtimedwait` の siginfo、`adjtimex` と
+  `clock_adjtime`、`timer_create` の ID、`mincore` のベクター、`modify_ldt` の読み込み、`stat` と
+  その仲間、`statx`、`statfs`、`fstatfs`、`ustat`、`cachestat`、`name_to_handle_at` のハンドル、
   `FS_IOC_FSGETXATTR`、`file_getattr`（大きな構造体の残りを先に消し、そこでフォールトすると
   構造体の前に `EFAULT`）の構造体、`getxattr` と `listxattr` の仲間の値と一覧も、そのページの
-  前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の
-  siginfo のフィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、
-  `getresgid`、`getgroups`、`name_to_handle_at` のマウント ID（フォールトするとハンドルは
-  書きません）は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
-  ファイルと、ほかの多くの呼び出し（`getrusage`、`uname` など）は、出力を丸ごと
-  書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは
-  書かれます。
+  前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`arch_prctl` の `ARCH_GET_FS` と
+  `ARCH_GET_GS`、`wait4` の状態、`waitid` の siginfo のフィールド（その間のバイトは変えません）、
+  `get_robust_list`、`getresuid`、`getresgid`、`getgroups`、`name_to_handle_at` のマウント ID
+  （フォールトするとハンドルは書きません）は `put_user` と同じくフィールドごとに丸ごと書くか
+  何も書きません。ほかの種類のファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も
+  書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の
@@ -791,9 +796,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     代わりにマッピングをロックしたものとして数えます。上限を超えると `mmap` が `EAGAIN` で、
     そのマッピングの `MS_INVALIDATE` の `msync` は `EBUSY` です。ここでは、変更のある
     カーネルと同じく成功します。
-  - CPU 時間のインターバルタイマー（`ITIMER_VIRTUAL` と `ITIMER_PROF`）と `RLIMIT_CPU` は、
-    どれもプロセスの CPU 時間のすべてを、システム時間も含めて数えます
-    （Linux の `ITIMER_VIRTUAL` はシステムの時間を数えず、`RLIMIT_CPU` は数えます）。WebAssembly のように
+  - CPU 時間のインターバルタイマーと `RLIMIT_CPU` は Linux と同じく数えます。`ITIMER_VIRTUAL` は
+    プロセスのユーザー時間を、`ITIMER_PROF` と `RLIMIT_CPU` は CPU 時間のすべてを数えます。
+    ユーザー時間は、上に書いた近似で CPU 時間をユーザー時間とシステム時間に分けた残りです。WebAssembly のように
     ホストがスレッドの CPU 時間を測れないところでは、それは経過時間なので、スレッドが
     眠ったり待ったりした時間も、起きたときにまとめて数えます。タイマーを確かめるのは、
     Linux のようにティックごとではなく、スレッドがシステムコールをするときと、命令を

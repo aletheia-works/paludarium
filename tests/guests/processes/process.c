@@ -16450,6 +16450,12 @@ static void cit_spin(int want, long limit) {
         }
 }
 static long cit_us(struct timeval t) { return t.tv_sec * 1000000L + t.tv_usec; }
+/* SIGPROF and SIGVTALRM, counted apart. */
+static volatile sig_atomic_t cit_profs, cit_virtuals;
+static void cit_count(int sig) {
+    if (sig == SIGPROF) cit_profs++;
+    else cit_virtuals++;
+}
 static void *cit_spinner(void *arg) {
     (void)arg;
     long end = cit_cpu() + 5000000000L;
@@ -16530,6 +16536,32 @@ static int cpu_itimer_case(const char *self) {
     syscall(SYS_getitimer, 1L, &v);
     printf("virtual fired=%d signo=%d now=%ld %ld\n", (int)cit_fired, (int)cit_signo,
            cit_us(v.it_interval), cit_us(v.it_value));
+    /* ITIMER_VIRTUAL counts the user time alone, ITIMER_PROF the system
+       time too: each tick adds no more to the first's sample than to the
+       second's, which Linux's check_cpu_itimer looks at first, so with the
+       same period SIGVTALRM never comes more often. In a loop of system
+       calls, whose time is system time, it comes less often. Until 20
+       SIGPROFs, or 20 s of CPU time. */
+    struct sigaction counting;
+    memset(&counting, 0, sizeof counting);
+    counting.sa_handler = cit_count;
+    counting.sa_flags = SA_RESTART;
+    sigaction(SIGPROF, &counting, NULL);
+    sigaction(SIGVTALRM, &counting, NULL);
+    v = (struct itimerval){{0, 10000}, {0, 10000}};
+    syscall(SYS_setitimer, 2L, &v, NULL);
+    syscall(SYS_setitimer, 1L, &v, NULL);
+    int no_more = 1;
+    for (long end = cit_cpu() + 20000000000L; cit_profs < 20 && cit_cpu() < end;) {
+        for (int i = 0; i < 100; i++) syscall(SYS_getppid);
+        no_more &= cit_virtuals <= cit_profs;
+    }
+    syscall(SYS_setitimer, 1L, NULL, NULL);
+    syscall(SYS_setitimer, 2L, NULL, NULL);
+    printf("virtual no-more-than-prof=%d fewer-in-calls=%d prof-came=%d\n", no_more,
+           cit_virtuals < cit_profs, cit_profs >= 20);
+    sigaction(SIGPROF, &sa, NULL);
+    sigaction(SIGVTALRM, &sa, NULL);
     /* Another thread's CPU time counts, and the signal reaches a thread
        that waits for it. */
     sigset_t set;

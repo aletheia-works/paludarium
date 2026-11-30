@@ -485,6 +485,7 @@ mod linux {
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         copy_out_structs => ("copy-out-structs", "copy-out"),
+        copy_out_sys => ("copy-out-sys", "copy-out"),
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         dnotify_calls => ("dnotify-calls", "inotify"),

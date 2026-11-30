@@ -213,12 +213,13 @@ static void posix_timer(clockid_t clock, int number, int periodic) {
     timer_settime(timer, 0, &(struct itimerspec){{periodic ? 10 : 0, 0}, {0, 100000000}}, NULL);
 }
 /* A timer on `clock` that sends the process `number` at `at`, and every
- * `interval` s after. */
+ * `interval` s after; a row says if it could not be set. */
 static void timer_at(clockid_t clock, int number, long interval, struct timespec at) {
     struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = number};
     timer_t timer;
-    timer_create(clock, &event, &timer);
-    timer_settime(timer, TIMER_ABSTIME, &(struct itimerspec){{interval, 0}, at}, NULL);
+    if (timer_create(clock, &event, &timer) ||
+        timer_settime(timer, TIMER_ABSTIME, &(struct itimerspec){{interval, 0}, at}, NULL))
+        printf("timer for %d: errno %d\n", number, errno);
 }
 static void one(int n) {
     target = getpid();
@@ -440,12 +441,12 @@ static void one(int n) {
         /* Once its first expiry has come: a one-shot timer on the same clock
            for the same time, armed after it from the same CPU, expires after
            it, as Linux runs a CPU's hrtimers of the same expiry in the order
-           they were armed. Its SIGUSR2, which every thread blocks, is waited
-           for here. */
+           they were armed. Its SIGUSR2, which every thread blocks, is looked
+           for here, with the watchdog of every wait. */
         cpu_set_t here;
         CPU_ZERO(&here);
         CPU_SET(sched_getcpu(), &here);
-        sched_setaffinity(0, sizeof here, &here);
+        if (sched_setaffinity(0, sizeof here, &here)) printf("affinity: errno %d\n", errno);
         struct timespec at;
         clock_gettime(CLOCK_MONOTONIC, &at);
         at.tv_nsec += 100000000;
@@ -455,10 +456,11 @@ static void one(int n) {
         }
         timer_at(CLOCK_MONOTONIC, SIGUSR1, 10, at);
         timer_at(CLOCK_MONOTONIC, SIGUSR2, 0, at);
+        UNTIL(pending(SIGUSR2));
         sigset_t after;
         sigemptyset(&after);
         sigaddset(&after, SIGUSR2);
-        sigwaitinfo(&after, NULL);
+        printf("marker %d\n", sigtimedwait(&after, NULL, &(struct timespec){0, 0}));
         tell(2, 11);
         expect(SIGUSR1, 1);
         show("unignored", SIGUSR1);

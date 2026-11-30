@@ -467,18 +467,23 @@ mod linux {
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
+        // Its rows take a network namespace of their own.
+        copy_out_inet => ("copy-out-inet", "copy-out", root),
         copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),
+        copy_out_lsm => ("copy-out-lsm", "copy-out-security"),
         copy_out_msg => ("copy-out-msg", "copy-out-ipc"),
         copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
         copy_out_recv => ("copy-out-recv", "copy-out"),
         copy_out_recvmmsg => ("copy-out-recvmmsg", "copy-out"),
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
+        copy_out_seccomp => ("copy-out-seccomp", "copy-out-security"),
         copy_out_sem => ("copy-out-sem", "copy-out-ipc"),
         copy_out_shm => ("copy-out-shm", "copy-out-ipc"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         copy_out_structs => ("copy-out-structs", "copy-out"),
+        copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.

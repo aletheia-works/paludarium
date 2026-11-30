@@ -2242,8 +2242,10 @@ pub(crate) fn numa_maps_file(
 /// anonymous and dirty, all of them (`mapped`) if that is neither, the most
 /// entries that map one (`mapmax`) if more than 1, those counted as
 /// referenced (`active`) if fewer than all, and those of node 0 (`N0`),
-/// with the page size. Nothing is swapped, in the swap cache or under
-/// writeback, and no huge page is mapped.
+/// with the page size. A hugetlb VMA is ` huge`, its pages counted and
+/// sized as huge pages, as `smaps` sizes them; the empty pool gives it none
+/// here, so its line ends there. Nothing is swapped, in the swap cache or
+/// under writeback.
 fn numa_line(
     vma: &Vma,
     start: u64,
@@ -2278,6 +2280,24 @@ fn numa_line(
         }
         None => {}
     }
+    let huge = vma.flags & vm::HUGETLB != 0;
+    let (pages_per, page_kb) = if huge {
+        line.extend_from_slice(b" huge");
+        (
+            crate::hugetlb::HUGE_PAGE / 4096,
+            crate::hugetlb::HUGE_PAGE >> 10,
+        )
+    } else {
+        (1, 4)
+    };
+    let usage = Usage {
+        resident: usage.resident / pages_per,
+        anonymous: usage.anonymous / pages_per,
+        shared_dirty: usage.shared_dirty / pages_per,
+        private_dirty: usage.private_dirty / pages_per,
+        referenced: usage.referenced / pages_per,
+        ..usage
+    };
     let pages = usage.resident;
     if pages != 0 {
         let dirty = usage.shared_dirty + usage.private_dirty;
@@ -2296,11 +2316,12 @@ fn numa_line(
         if usage.mapcount_max > 1 {
             field("mapmax", usage.mapcount_max);
         }
-        if usage.referenced < pages {
+        // Linux leaves a hugetlb VMA's `active` out.
+        if usage.referenced < pages && !huge {
             field("active", usage.referenced);
         }
         field("N0", pages);
-        field("kernelpagesize_kB", 4);
+        field("kernelpagesize_kB", page_kb);
     }
     line.push(b'\n');
     line

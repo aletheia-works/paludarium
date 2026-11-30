@@ -19068,10 +19068,20 @@ static int numa_maps_case(void) {
     volatile char *file = mmap(NULL, 4 * page, PROT_READ, MAP_PRIVATE, fd, 0);
     if (file == MAP_FAILED) return 83;
     for (int i = 0; i < 4; i++) (void)file[i * page];
+    /* A hugetlb mapping that takes no page from the pool, which is empty
+       here (and on the runners): huge, with no counts. */
+    char *huge = mmap(NULL, 2 << 20, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1, 0);
     nm_read();
     nm_show("anon", anon);
     nm_show("shared", shared);
     nm_show("file", (const char *)file);
+    if (huge != MAP_FAILED) {
+        nm_show("huge", huge);
+        munmap(huge, 2 << 20);
+    } else {
+        printf("huge: mmap errno=%d\n", errno);
+    }
     int fields = 0;
     for (const char *at = nm_text; (at = strstr(at, " kernelpagesize_kB=")); at++) fields++;
     printf("lines end with the page size: %d\n", fields > 0);

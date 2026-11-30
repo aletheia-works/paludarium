@@ -114,6 +114,27 @@ mod pipe_tests {
         PipeEnd::pair(0, Arc::default()).unwrap()
     }
     #[test]
+    fn a_wait_for_the_pipe_s_lock_shows_the_thread_uninterruptible() {
+        let [r, w] = pair();
+        let held = r.hold();
+        let tif = Arc::new(crate::targets::Tif::default());
+        let waiter = {
+            let tif = Arc::clone(&tif);
+            std::thread::spawn(move || {
+                let _entered = tif.enter();
+                drop(w.hold());
+            })
+        };
+        let start = std::time::Instant::now();
+        while !tif.uninterruptible() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        drop(held);
+        waiter.join().unwrap();
+        assert!(!tif.uninterruptible());
+    }
+    #[test]
     fn transfer() {
         let [r, w] = pair();
         w.write(b"abc").unwrap();
@@ -3741,11 +3762,14 @@ impl Pair {
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
-    /// [`PipeEnd::hold`], the wait for which shows the thread asleep.
+    /// [`PipeEnd::hold`], the wait for which shows the thread asleep, and
+    /// in `D (disk sleep)` as Linux's `mutex_lock` of the pipe's `mutex`
+    /// sleeps `TASK_UNINTERRUPTIBLE`.
     fn hold(&self) -> Held<'_> {
         if let Some(held) = self.try_hold() {
             return held;
         }
+        let _shown = crate::targets::uninterruptible_here();
         let mut waiting = paludarium_host::blocked::Waiting::new();
         waiting.sleep();
         paludarium_host::switches::sleep(&mut false);

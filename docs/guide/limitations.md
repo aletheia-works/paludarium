@@ -251,10 +251,10 @@ verified.
   `status` has no `VmPin` or `VmPTE`, as nothing counts the pages pinned
   (`pinned_vm`) or the bytes of the page tables.
   Another process's thread is `D (disk sleep)` only in the waits Linux makes
-  `TASK_KILLABLE` that paludarium has (see features) and `S (sleeping)` in
-  every other, where Linux also shows its uninterruptible locks (a pipe's
-  mutex, which a thread here takes without showing it asleep) and I/O
-  waits as `D`. A thread shows another
+  `TASK_KILLABLE` or `TASK_UNINTERRUPTIBLE` that paludarium has (see
+  features) and `S (sleeping)` in every other, where Linux also shows its
+  other uninterruptible locks and its I/O waits as `D`: a read or write of
+  the host's files does not show the thread asleep at all, so it is `R`. A thread shows another
   process what it published at its last system call or signal check, so a mask
   changed only for the length of a call (`rt_sigsuspend`, `ppoll`) is seen
   only while the thread is stopped in it. A task with no memory left (a

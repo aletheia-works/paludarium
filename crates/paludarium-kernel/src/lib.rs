@@ -1969,6 +1969,7 @@ impl Kernel {
         let _copies = self.resolve_copies(thread);
         // As in `handle`: a wait here shows the thread asleep.
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
+        let _entered = self.inbox.tif().enter();
         // A traced thread's clone goes on once the new task has started.
         if thread.state.ptrace.hold {
             return Next::Resume;
@@ -2359,6 +2360,7 @@ impl Kernel {
         // What it waits for in the host while it handles the stop shows it
         // as sleeping (`/proc/<pid>/stat`), and nothing else does.
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
+        let _entered = self.inbox.tif().enter();
         // `orig_rax`: the call it enters, as it entered it, or -1.
         let orig_rax = if matches!(reason, ExitReason::Syscall { .. }) {
             thread.cpu.gpr[reg::RAX]

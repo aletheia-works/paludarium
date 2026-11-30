@@ -4857,7 +4857,9 @@ kernel.
   sleeps `TASK_KILLABLE` in (a `vfork` parent waiting for its child, an
   open waiting for a fanotify listener's answer, a task waiting for its
   userfaultfd event to be read, and a seccomp notification's wait once
-  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` makes it killable), and `R`
+  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` makes it killable) or
+  `TASK_UNINTERRUPTIBLE` in (a wait for a pipe's lock while another thread
+  moves the pipe's bytes, as `mutex_lock` of the pipe's `mutex`), and `R`
   otherwise, also while it runs in a system
   call that does not wait. A zombie keeps its name and IDs, counts one
   thread, and has no memory, umask or descriptors: its `cmdline`,

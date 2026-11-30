@@ -881,10 +881,12 @@ fn semctl(c: &Context<'_>, id: i32, n: i32, cmd: i32, arg: u64) -> Result<u64, E
     if id < 0 {
         return Err(Errno::EINVAL);
     }
+    // `copy_to_user`: what fits before a fault is written.
     let write = |bytes: &[u8]| {
-        c.mem
-            .write(GuestAddr(arg), bytes)
-            .map_err(|_| Errno::EFAULT)
+        if c.copy_out(arg, bytes) < bytes.len() {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
     };
     match cmd {
         IPC_INFO | SEM_INFO => {
@@ -1066,9 +1068,10 @@ fn main(c: &Context<'_>, id: i32, n: i32, cmd: i32, arg: u64) -> Result<u64, Err
                     .flat_map(|s| (s.value as u16).to_le_bytes())
                     .collect()
             };
-            c.mem
-                .write(GuestAddr(arg), &values)
-                .map_err(|_| Errno::EFAULT)?;
+            // `copy_to_user`: the values up to a fault.
+            if c.copy_out(arg, &values) < values.len() {
+                return Err(Errno::EFAULT);
+            }
             Ok(0)
         }
         SETALL => {

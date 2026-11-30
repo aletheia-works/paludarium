@@ -1491,9 +1491,11 @@ fn mq_timedreceive(
             .write(GuestAddr(priority_at), &priority.to_le_bytes())
             .map_err(|_| Errno::EFAULT)?;
     }
-    c.mem
-        .write(GuestAddr(at), &text)
-        .map_err(|_| Errno::EFAULT)?;
+    // `store_msg`'s `copy_to_user`: the text up to a fault. The priority
+    // above is `put_user`, all of it or none.
+    if c.copy_out(at, &text) < text.len() {
+        return Err(Errno::EFAULT);
+    }
     Ok(text.len() as u64)
 }
 
@@ -1712,10 +1714,9 @@ fn mq_getsetattr(c: &mut Context<'_>, fd: u64, new: u64, old: u64) -> Result<u64
         }
         attr
     };
-    if old != 0 {
-        c.mem
-            .write(GuestAddr(old), &attr)
-            .map_err(|_| Errno::EFAULT)?;
+    // `copy_to_user`: what fits before a fault is written.
+    if old != 0 && c.copy_out(old, &attr) < attr.len() {
+        return Err(Errno::EFAULT);
     }
     Ok(0)
 }

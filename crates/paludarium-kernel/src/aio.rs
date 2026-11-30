@@ -378,7 +378,9 @@ impl Ring {
             let mut bytes = vec![0; avail as usize * EVENT_BYTES as usize];
             self.pages.load(u64::from(pos) * EVENT_BYTES, &mut bytes);
             let to = events.wrapping_add(ret as u64 * EVENT_BYTES);
-            if c.mem.write(GuestAddr(to), &bytes).is_err() {
+            // `copy_to_user`: the events up to a fault are written, and
+            // the head stays.
+            if c.copy_out(to, &bytes) < bytes.len() {
                 return -i64::from(Errno::EFAULT.0);
             }
             ret += avail;

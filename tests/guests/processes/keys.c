@@ -529,7 +529,8 @@ static int case_permissions(void) {
    that runs into an unmapped page. Linux copies each with copy_to_user
    (CAPABILITIES then clears the rest with clear_user), so the bytes before
    the page are written and the call is EFAULT. Each row prints the bytes
-   before the page, aa where nothing was written. */
+   before the page, aa where nothing was written, or for CAPABILITIES how
+   many were written. */
 static void edge_row(const char *label, long r, const unsigned char *at, int n) {
     printf("%s: %ld", label, r);
     printf(" ");
@@ -553,10 +554,27 @@ static int case_copy_out(void) {
     long r = keyctl(6, id, (unsigned long)(edge - 10), sizeof whole, 0);
     printf("describe: %ld whole=%ld start=%d", r, len, !memcmp(edge - 10, whole, 10));
     printf("\n");
-    memset(edge - 16, 0xaa, 16);
-    edge_row("capabilities", keyctl(31, (unsigned long)(edge - 4), 8, 0, 0), edge - 4, 4);
-    memset(edge - 16, 0xaa, 16);
-    edge_row("capabilities-short", keyctl(31, (unsigned long)(edge - 1), 4, 0, 0), edge - 1, 1);
+    /* The capabilities themselves follow the kernel's configuration, so
+       only how many of their bytes were written shows, and the zeros after
+       them: over 0xaa and over 0x55, so that a written byte shows whatever
+       its value. */
+    unsigned char caps[2] = {0, 0};
+    long size = keyctl(31, (unsigned long)caps, sizeof caps, 0, 0);
+    for (int n = 4; n >= 1; n -= 3) {
+        unsigned char first[4];
+        memset(edge - 16, 0xaa, 16);
+        r = keyctl(31, (unsigned long)(edge - n), 8, 0, 0);
+        memcpy(first, edge - n, (size_t)n);
+        memset(edge - 16, 0x55, 16);
+        keyctl(31, (unsigned long)(edge - n), 8, 0, 0);
+        int written = 0;
+        while (written < n && (first[written] != 0xaa || edge[written - n] != 0x55)) written++;
+        int same = written >= 2 ? !memcmp(first, caps, 2) : written == 1 ? first[0] == caps[0] : 1;
+        int zeros = 1;
+        for (int i = 2; i < written; i++) zeros &= first[i] == 0;
+        printf("capabilities-%d: %ld size=%ld written=%d same=%d zeros=%d\n", n, r, size, written, same,
+               zeros);
+    }
     return 0;
 }
 

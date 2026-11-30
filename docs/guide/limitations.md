@@ -447,10 +447,11 @@ verified.
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
   part. So do `keyctl`'s `READ`, `DESCRIBE` and `CAPABILITIES` (whose
-  zeros after the capabilities come second). So do the messages of `msgrcv` and `mq_timedreceive`, the
-  structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
-  `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
-  buffer ring status and registered ring descriptors. The values Linux
+  zeros after the capabilities come second), the messages of `msgrcv`
+  and `mq_timedreceive`, the structures of `msgctl`, `semctl` (with
+  `GETALL`'s values), `shmctl` and `mq_getsetattr`, aio's events, and
+  io_uring's setup parameters, probe, buffer ring status and registered
+  ring descriptors. The values Linux
   stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority and `io_setup`'s context, are written whole
   or not at all there and here alike. So do `read`, `readv`, `pread64` and

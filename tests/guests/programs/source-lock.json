@@ -2,7 +2,7 @@
   "schema": 1,
   "toolchain": "nightly-2026-11-22",
   "target": "x86_64-unknown-linux-musl",
-  "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.10.1", "revision": "429af5d24c98789e396db75724907f6a08fda2a6", "lock_sha256": "75055cdf053072c7ec6ae38a79110cc0c9b7b103dde3c26c93db60db0d83ee88", "primer": "empty file, outside unmodified source tree"},
+  "aube": {"repository": "https://github.com/aubepkg/aube", "tag": "v2.11.1", "revision": "4cd80b8b0597138ba89a658bdb0ea4fbc3a7bb91", "lock_sha256": "c62d06bd7311fc912e9fc5d74c611bdd2664f4016e2fcc740952d41cf690b54d", "primer": "empty file, outside unmodified source tree"},
   "ripgrep": {"repository": "https://github.com/BurntSushi/ripgrep", "tag": "16.0.0", "revision": "669cb4c755db20b26c3af3d923c042ae224c7496", "lock_sha256": "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"},
   "coreutils": {"repository": "https://github.com/uutils/coreutils", "tag": "0.13.0", "revision": "07b76df463390fd56856725201ae52df5df0a063", "lock_sha256": "a86913b2ebcbff692b0ebb7c998b65ff4ee4cdce7f12f95e4ce0dff148178b8f"},
   "guest_license_exceptions": [
@@ -12,11 +12,5 @@
   "coreutils_license_exceptions": [
     {"crate": "notify@8.2.2", "allow": ["CC0-1.0"]}
   ],
-  "guest_advisory_exceptions": [
-    {
-      "id": "RUSTSEC-2026-0592",
-      "crate": "url@2.5.8",
-      "reason": "through hickory-net, hickory-resolver and reqwest; fixed in url 2.5.9"
-    }
-  ]
+  "guest_advisory_exceptions": []
 }

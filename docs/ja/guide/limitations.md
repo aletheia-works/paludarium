@@ -370,21 +370,28 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **マップされていないページにかかる書き出し、一部**：`process_vm_readv`、inotify の読み込み、
   `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、検証器のログ、マップの
   検索、次のキー、検索して削除、バッチ、AF_UNIX のソケットの `getsockopt` と、その `recv`、
-  `recvfrom`、`recvmsg` のデータ、アドレス、制御メッセージは、
-  Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。`msgrcv` と
-  `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、`shmctl`、`mq_getsetattr`
-  の構造体、aio のイベント、io_uring のセットアップのパラメーター、プローブ、バッファーリングの
-  状態、登録したリングの記述子も同じです。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の
-  型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、Linux でもここでも丸ごと書くか
-  何も書かないかです。パイプと通常のファイル
+  `recvfrom`、`recvmsg` のデータ、アドレス、制御メッセージ、`get_mempolicy` のノードマスク
+  （マシンのノードより先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の
+  `F_GETLK` と `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの
+  前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
+  ときだけです。`msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
+  `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
+  プローブ、バッファーリングの状態、登録したリングの記述子も同じです。Linux が一度に書く値
+  （`put_user`）、たとえば `msgrcv` の型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、
+  Linux でもここでも丸ごと書くか何も書かないかです。パイプと通常のファイル
   （`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
   変えません。何も書けないとき、大きさ 0 の `/proc` のファイルは残りがあるかを知るために 1 バイト
   読んで戻すので、同じオープンファイル記述を同じ瞬間に読むほかのスレッドには位置が戻って見える
-  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。ほかの種類の
-  ファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も書かないので、フォールトすると
-  その前の部分も書かれません。Linux ではそこまでは書かれます。
+  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。`clock_gettime`、
+  `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
+  `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
+  `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
+  構造体も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
+  フィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
+  （`stat`、`statx`、`getrusage`、`wait4`、`uname` など）は、出力を丸ごと書くか何も書かないので、
+  フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
 - **フォールトする AF_UNIX のストリームの読み込み**：Linux は大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の

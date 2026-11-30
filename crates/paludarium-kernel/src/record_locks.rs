@@ -813,9 +813,11 @@ pub(crate) fn fcntl(
             }
             None => raw[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
         }
-        c.mem
-            .write(GuestAddr(arg), &raw)
-            .map_err(|_| Errno::EFAULT)?;
+        // One copy_to_user: the part before a page that cannot be written
+        // is written, then EFAULT.
+        if c.copy_out(arg, &raw) < raw.len() {
+            return Err(Errno::EFAULT);
+        }
         return Ok(0);
     }
     // fcntl_setlk: the range and type, the access the type needs, then an

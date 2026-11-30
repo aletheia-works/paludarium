@@ -478,6 +478,7 @@ mod linux {
         copy_out_shm => ("copy-out-shm", "copy-out-ipc"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
+        copy_out_structs => ("copy-out-structs", "copy-out"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.
@@ -1131,6 +1132,7 @@ mod linux {
         processes_stdio_flags => ("stdio-flags", "process"),
         processes_stop_cont_handler => ("stop-cont-handler", "process"),
         processes_stop_restart => ("stop-restart", "process"),
+        processes_straddle_copy_out => ("straddle-copy-out", "process"),
         processes_sysctl_constants => ("sysctl-constants", "process"),
         processes_sysctl_limits => ("sysctl-limits", "process"),
         processes_sysinfo => ("sysinfo", "process"),

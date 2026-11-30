@@ -425,7 +425,8 @@ pub(crate) fn sys_get_mempolicy(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
     if mask_at != 0 {
         // copy_nodes_to_user: the bits asked for, up to the word of
-        // nr_node_ids, and zeros up to a page past it.
+        // nr_node_ids, and zeros up to a page past it, cleared first. Each
+        // is written up to a page that cannot be, then EFAULT.
         let mut copy = (maxnode.wrapping_sub(1)).next_multiple_of(64) / 8;
         let bytes = NODE_IDS.div_ceil(64) * 8;
         if copy > bytes {
@@ -433,19 +434,13 @@ pub(crate) fn sys_get_mempolicy(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 return err(Errno::EINVAL);
             }
             let zeros = vec![0u8; (copy - bytes) as usize];
-            if c.mem
-                .write(GuestAddr(mask_at.wrapping_add(bytes)), &zeros)
-                .is_err()
-            {
+            if c.copy_out(mask_at.wrapping_add(bytes), &zeros) < zeros.len() {
                 return err(Errno::EFAULT);
             }
             copy = bytes;
         }
         let word = nodes.to_le_bytes();
-        if c.mem
-            .write(GuestAddr(mask_at), &word[..copy as usize])
-            .is_err()
-        {
+        if c.copy_out(mask_at, &word[..copy as usize]) < copy as usize {
             return err(Errno::EFAULT);
         }
     }
@@ -631,8 +626,13 @@ pub(crate) fn move_pages(
                 .iter()
                 .flat_map(|addr| page_status(target, u64::from_le_bytes(*addr)).to_le_bytes())
                 .collect();
-            mem.write(GuestAddr(status.wrapping_add(done * 4)), &statuses)
-                .map_err(|_| Errno::EFAULT)?;
+            // A chunk's statuses are one copy_to_user: up to a page that
+            // cannot be written, then EFAULT.
+            if crate::syscalls::copy_out(mem, status.wrapping_add(done * 4), &statuses)
+                < statuses.len()
+            {
+                return Err(Errno::EFAULT);
+            }
             done += n;
         }
         return Ok(0);

@@ -443,10 +443,14 @@ verified.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
-  deletes and batches, AF_UNIX sockets' `getsockopt`, and the data,
-  addresses and control messages of their `recv`, `recvfrom` and `recvmsg`
-  write the part before the page that faults, as Linux's `copy_to_user`
-  does. So do the messages of `msgrcv` and `mq_timedreceive`, the
+  deletes and batches, AF_UNIX sockets' `getsockopt`, the data, addresses
+  and control messages of their `recv`, `recvfrom` and `recvmsg`,
+  `get_mempolicy`'s node mask (its zeros past the machine's nodes first),
+  the statuses of `move_pages` without nodes (16 at a time), and the lock
+  of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
+  that faults, as Linux's `copy_to_user` does. The lock is read in whole
+  first, so only a page that cannot be written but can be read shows its
+  part. So do the messages of `msgrcv` and `mq_timedreceive`, the
   structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
   `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
   buffer ring status and registered ring descriptors. The values Linux
@@ -460,9 +464,17 @@ verified.
   `/proc` file of size 0 reads one byte to learn whether any is left and
   then gives it back, so another thread reading the same description at
   that moment can see its position step back; Linux holds the position
-  (`f_pos_lock`) for the whole read. Other kinds of file, and most other
-  calls, write their output whole or not at all, so one that faults leaves
-  the part before the fault unwritten, where Linux has written it.
+  (`f_pos_lock`) for the whole read. The structs of `clock_gettime`,
+  `clock_getres`, `nanosleep`'s remaining time, `getitimer` and
+  `setitimer`, `timer_gettime` and `timer_settime`, `timerfd_gettime` and
+  `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
+  `select` and `recvmmsg` write back, and the host terminal's `TCGETS` and
+  `TIOCGWINSZ` are copied up to that page too, and `gettimeofday`, `time`
+  and `getcpu` write each field whole or not at all, as `put_user` does.
+  Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
+  `wait4`, `uname` and the like), write their output whole or not at all,
+  so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **An AF_UNIX stream read that faults**: Linux keeps a large send in
   several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the

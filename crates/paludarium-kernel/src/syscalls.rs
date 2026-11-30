@@ -497,12 +497,10 @@ fn read_timespec(mem: &AddressSpace, addr: u64) -> Result<u64, Errno> {
         .saturating_add(nsec as u64)
         .min(i64::MAX as u64))
 }
+/// Writes a `timespec` of `nanos` as `put_timespec64` does, with one
+/// `copy_to_user`: the part before the page that faults, then `EFAULT`.
 fn write_timespec(mem: &AddressSpace, addr: u64, nanos: u64) -> Result<(), Errno> {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&(nanos / 1_000_000_000).to_le_bytes());
-    bytes[8..].copy_from_slice(&(nanos % 1_000_000_000).to_le_bytes());
-    mem.write(GuestAddr(addr), &bytes)
-        .map_err(|_| Errno::EFAULT)
+    write_words(mem, addr, &[nanos / 1_000_000_000, nanos % 1_000_000_000])
 }
 /// What a `clockid_t` reads: a host clock, the time of its latest tick, or
 /// the CPU time of this process or thread or of another. MONOTONIC_RAW,
@@ -614,18 +612,20 @@ fn sys_clock_gettime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// of UTC, as nothing sets another; either may be null.
 fn sys_gettimeofday(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let result = read_clock(c, GuestClock::Host(ClockId::Realtime)).and_then(|now| {
+        // Each field of the timeval is a `put_user` of its own, which a
+        // field that runs into an unmapped page does not write at all; the
+        // timezone is one `copy_to_user`.
         if a[0] != 0 {
             let seconds = now / 1_000_000_000;
             let micros = now % 1_000_000_000 / 1000;
-            let bytes = [seconds.to_le_bytes(), micros.to_le_bytes()].concat();
-            c.mem
-                .write(GuestAddr(a[0]), &bytes)
-                .map_err(|_| Errno::EFAULT)?;
+            for (at, value) in [(a[0], seconds), (a[0].wrapping_add(8), micros)] {
+                c.mem
+                    .write(GuestAddr(at), &value.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
+            }
         }
         if a[1] != 0 {
-            c.mem
-                .write(GuestAddr(a[1]), &[0; 8])
-                .map_err(|_| Errno::EFAULT)?;
+            copy_whole(c.mem, a[1], &[0; 8])?;
         }
         Ok(())
     });
@@ -4569,7 +4569,17 @@ pub(crate) fn read_words<const N: usize>(mem: &AddressSpace, at: u64) -> Result<
 
 pub(crate) fn write_words(mem: &AddressSpace, at: u64, words: &[u64]) -> Result<(), Errno> {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    mem.write(GuestAddr(at), &bytes).map_err(|_| Errno::EFAULT)
+    copy_whole(mem, at, &bytes)
+}
+/// Writes `bytes` to `at` as one `copy_to_user` of a struct: the part
+/// before the page that faults ([`copy_out`]), then `EFAULT` if that was not
+/// all of it.
+pub(crate) fn copy_whole(mem: &AddressSpace, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+    if copy_out(mem, at, bytes) == bytes.len() {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
+    }
 }
 
 /// `rt_sigaction`, in Linux's order: the size, the new action read, the
@@ -4987,9 +4997,9 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             }
             8
         };
-        c.mem
-            .write(GuestAddr(a[2]), &bytes[..len])
-            .map_err(|_| Errno::EFAULT)?;
+        // `TCGETS` and `TIOCGWINSZ` copy their struct with one
+        // `copy_to_user`.
+        copy_whole(c.mem, a[2], &bytes[..len])?;
         Ok(0)
     };
     match run() {

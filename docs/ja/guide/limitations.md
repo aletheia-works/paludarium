@@ -374,7 +374,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （マシンのノードより先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の
   `F_GETLK` と `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの
   前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
-  ときだけです。`msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
+  ときだけです。`ptrace` の `GETREGS`、`GETFPREGS`、`GETREGSET`（そのとき長さは書き戻しません）、
+  `GETSIGINFO`、`PEEKSIGINFO`（フォールトしたものより前に写した数を返します）、`GETSIGMASK`、
+  `GET_SYSCALL_INFO`、`GET_RSEQ_CONFIGURATION` も同じです。`PEEK*`、`PEEKUSER`、`GETEVENTMSG`、
+  `ARCH_PRCTL` の `GET_FS` と `GET_GS` は値を一つ書く（`put_user`）ので、丸ごと書くか何も書かないかです。
+  `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子も同じです。Linux が一度に書く値
   （`put_user`）、たとえば `msgrcv` の型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、

@@ -1197,6 +1197,7 @@ mod linux {
         ptrace_attach => ("ptrace-attach", "ptrace"),
         ptrace_attach_stopped => ("ptrace-attach-stopped", "ptrace"),
         ptrace_clone => ("ptrace-clone", "ptrace-syscalls"),
+        ptrace_copy_out => ("ptrace-copy-out", "ptrace-requests"),
         ptrace_detach => ("ptrace-detach", "ptrace"),
         ptrace_events => ("ptrace-events", "ptrace-syscalls"),
         ptrace_exit_core => ("ptrace-exit-core", "ptrace-requests"),

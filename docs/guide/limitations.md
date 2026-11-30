@@ -450,7 +450,12 @@ verified.
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
-  part. So do the messages of `msgrcv` and `mq_timedreceive`, the
+  part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET` (whose length
+  is not written back then), `GETSIGINFO`, `PEEKSIGINFO` (which gives the
+  number copied before the one that faults), `GETSIGMASK`,
+  `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`,
+  `PEEKUSER`, `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store
+  one value (`put_user`), whole or not at all. So do the messages of `msgrcv` and `mq_timedreceive`, the
   structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
   `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
   buffer ring status and registered ring descriptors. The values Linux

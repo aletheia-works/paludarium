@@ -1065,18 +1065,6 @@ impl Files {
     }
     /// Descriptor `fd`, from the low 32 bits of the register only, as Linux's
     /// `fget` takes an `unsigned int`: a caller may leave the upper half dirty.
-    /// Makes descriptor `fd` keep the detached mount `pin` keeps, as
-    /// `fsmount`'s descriptor keeps its mount ([`Descriptor::keeps`]).
-    pub(crate) fn keep_mount(&self, fd: u32, pin: paludarium_vfs::MountPin) {
-        if let Some(d) = self
-            .fds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&fd)
-        {
-            d.keeps = Some(Arc::new(pin));
-        }
-    }
     /// A call on one opened through a proc file system `mount` made takes
     /// that file system's view ([`crate::proc_mounts`]).
     pub(crate) fn descriptor(&self, fd: u64) -> Result<Descriptor, Errno> {
@@ -1089,6 +1077,18 @@ impl Files {
             .ok_or(Errno::EBADF)?;
         crate::proc_mounts::enter(d.proc_view.clone());
         Ok(d)
+    }
+    /// Makes descriptor `fd` keep the detached mount `pin` keeps, as
+    /// `fsmount`'s descriptor keeps its mount ([`Descriptor::keeps`]).
+    pub(crate) fn keep_mount(&self, fd: u32, pin: paludarium_vfs::MountPin) {
+        if let Some(d) = self
+            .fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&fd)
+        {
+            d.keeps = Some(Arc::new(pin));
+        }
     }
     /// The path, from the machine's root, that `p` names from `dir` (a
     /// descriptor or `AT_FDCWD`): an absolute one starts at the process's

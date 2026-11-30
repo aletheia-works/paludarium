@@ -20064,6 +20064,25 @@ static int dev_tty_node_case(void) {
     printf("excl=%d directory=%d\n", excl_error, dir < 0 ? -errno : 0);
     if (excl >= 0) close(excl);
     if (dir >= 0) close(dir);
+    /* O_PATH opens the name alone, so a process with no controlling
+       terminal gets the node, where a plain open is ENXIO. */
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setsid() < 0) _exit(2);
+        int plain = open("/dev/tty", O_RDWR | O_CLOEXEC);
+        int plain_error = plain < 0 ? -errno : 0;
+        int path = open("/dev/tty", O_PATH | O_CLOEXEC);
+        struct stat ps;
+        int fs = path < 0 ? -1 : fstat(path, &ps);
+        printf("no-tty plain=%d path=%d mode=%o rdev=%u:%u getfl-path=%d\n", plain_error,
+               path < 0 ? -errno : 0, fs ? 0 : ps.st_mode, fs ? 0 : major(ps.st_rdev),
+               fs ? 0 : minor(ps.st_rdev), path < 0 ? 0 : (fcntl(path, F_GETFL) & O_PATH) != 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) return 3;
     return 0;
 }
 /* The named-fifo-statfs case: fstatfs of a fifo opened by its name is the

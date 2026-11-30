@@ -8736,17 +8736,22 @@ fn open_path(
             open_mask(flags),
         )?;
     }
+    // `O_PATH` opens the name alone (`FMODE_PATH`, no `tty_open`), with or
+    // without a controlling terminal.
     if p == b"/dev/tty"
+        && flags & O_PATH == 0
         && let Some(file) = crate::pty::open_controlling(c, flags)
     {
         return Ok((file?, p.to_vec()));
     }
-    // An open of a pseudo-terminal, or of `userfaultfd`'s device, makes or
-    // changes something, which an open of its path does not.
+    // An open of a pseudo-terminal, of the controlling terminal or of
+    // `userfaultfd`'s device, makes or changes something, which an open of
+    // its path does not.
     if flags & O_PATH != 0
         && let Some(
             crate::devices::Entry::Ptmx { .. }
             | crate::devices::Entry::Slave(Some(_))
+            | crate::devices::Entry::Tty
             | crate::devices::Entry::Userfaultfd,
         ) = crate::devices::entry(p)
     {

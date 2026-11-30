@@ -297,9 +297,6 @@ verified.
   and `unlink`, `rmdir` and `rename` of a name there give `EPERM`, where
   Linux's devtmpfs makes, removes and renames them. Another user gets
   Linux's `EACCES`.
-- **`O_PATH` of `/dev/tty`**: it opens the controlling terminal as any
-  open does, so without one it fails (`ENXIO`), where Linux's `O_PATH`
-  opens the name without the device.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but

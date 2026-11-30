@@ -5872,7 +5872,8 @@ kernel.
     0666, root's and group 5 as udev leaves it) opens the
     controlling terminal (`ENXIO` without one; a process of the session
     outside the emulator opens the host's `/dev/tty` where a mount shows
-    it, else `ENXIO` too). `TIOCSPGRP`,
+    it, else `ENXIO` too); with `O_PATH` it opens the node alone, with or
+    without a controlling terminal. `TIOCSPGRP`,
     `TIOCGPGRP` and `TIOCGSID` set and give the foreground group and the
     session. A background group's read gets `SIGTTIN`, and its write with
     `TOSTOP` or its `termios` change `SIGTTOU`, which restarts the call

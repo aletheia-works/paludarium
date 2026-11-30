@@ -187,7 +187,11 @@ head is the release PR's merge commit, or a later main head when an earlier
 labels `autorelease: pending` and `autorelease: tagged` are managed in
 `infra/github/main.tf`. Release Please writes no `CHANGELOG.md`
 (`skip-changelog`): the release PR body holds the release notes, and the
-`tag` job copies that section into the GitHub release. When the head is
+`tag` job copies that section into the GitHub release. When the notes are
+too large for the body, Release Please saves them to `release-notes.md` on
+the `release-please--branches--main--components--paludarium--release-notes`
+branch and the body only links there; the `tag` job then reads that file as
+the branch had it when the release PR merged. When the head is
 later than the merge commit, the `tag` job adds the commits between them, as
 Release Please lists them: the `feat`, `fix`, `perf` and `revert` commits in
 their sections, and the note of any breaking change (`!` or a

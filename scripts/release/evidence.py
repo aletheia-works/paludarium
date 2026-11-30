@@ -27,6 +27,7 @@ yanked) and uploads the rest, so a fix to the release scripts can finish a
 stopped publication.
 """
 
+import base64
 import importlib.util
 import json
 import os
@@ -61,6 +62,11 @@ APPEAR_SECONDS = 15 * 60
 COMPLETE_SECONDS = 150 * 60
 POLL_SECONDS = 60
 RELEASE_BRANCH = "release-please--branches--main--components--paludarium"
+# Where Release Please saves the notes it cannot fit in the release PR body,
+# which then only links to them.
+NOTES_BRANCH = RELEASE_BRANCH + "--release-notes"
+NOTES_FILE = "release-notes.md"
+TOO_LARGE = "This release is too large to preview in the pull request body."
 RELEASE_BOT = "aletheia-works-bot[bot]"
 PENDING = "autorelease: pending"
 
@@ -257,6 +263,11 @@ def produce(
     return dict(ready="true", version=version, head=head)
 
 
+def heading(line, version):
+    """Whether `line` starts version's section, as Release Please writes it."""
+    return line.startswith(f"## {version} ") or line.startswith(f"## [{version}](")
+
+
 def release_notes(text, version):
     """The release notes section of version, without its heading.
 
@@ -265,11 +276,7 @@ def release_notes(text, version):
     PR body the section ends at the `---` line before the footer.
     """
     lines = text.splitlines()
-    starts = [
-        i
-        for i, line in enumerate(lines)
-        if line.startswith(f"## {version} ") or line.startswith(f"## [{version}](")
-    ]
+    starts = [i for i, line in enumerate(lines) if heading(line, version)]
     policy.require(
         len(starts) == 1,
         f"release notes have {len(starts):d} sections for {version} (exactly one required)",
@@ -367,6 +374,30 @@ def with_later_commits(notes, commits):
     return "\n\n\n".join(parts) + "\n"
 
 
+def saved_notes(api, pull, version):
+    """The notes Release Please saved to NOTES_BRANCH for a release PR whose
+    body only links to them: release-notes.md as the branch had it when the
+    PR merged, since it is rewritten for the next release PR."""
+    link = f"https://github.com/{policy.REPOSITORY}/blob/{NOTES_BRANCH}/{NOTES_FILE}"
+    body = pull["body"] or ""
+    policy.require(
+        TOO_LARGE in body and link in body,
+        f"release notes have 0 sections for {version}, and the release PR body"
+        f" links to no {NOTES_FILE}",
+    )
+    commits = api.get(f"commits?sha={NOTES_BRANCH}&until={pull['merged_at']}&per_page=1")
+    policy.require(
+        isinstance(commits, list) and len(commits) == 1,
+        f"{NOTES_BRANCH} has no commit before the release PR merged",
+    )
+    found = api.get(f"contents/{NOTES_FILE}?ref={commits[0]['sha']}")
+    policy.require(
+        found.get("type") == "file" and found.get("encoding") == "base64",
+        f"{NOTES_FILE} on {NOTES_BRANCH} is not a file's contents",
+    )
+    return base64.b64decode(found["content"]).decode()
+
+
 def release_pr_notes(api, head, version):
     """The notes of version from the body of its merged release PR.
 
@@ -376,6 +407,8 @@ def release_pr_notes(api, head, version):
     merge commit. Main may have moved on after the release PR was merged (when
     an earlier Publish run stopped); the commits since then are released too,
     so they are added to the notes, as Release Please would have listed them.
+    A release too large for the PR body has its notes in NOTES_BRANCH
+    ([`saved_notes`]).
     """
     owner = policy.REPOSITORY.split("/")[0]
     pulls = api.get(f"pulls?state=closed&base=main&head={owner}:{RELEASE_BRANCH}&per_page=100")
@@ -405,7 +438,10 @@ def release_pr_notes(api, head, version):
         len(commits) == compare.get("ahead_by", 0) and len(commits) < COMPARE_LIMIT,
         f"commits after the release PR incomplete: {len(commits):d} listed",
     )
-    return with_later_commits(release_notes(pending[0]["body"] or "", version), commits)
+    text = pending[0]["body"] or ""
+    if not any(heading(line, version) for line in text.splitlines()):
+        text = saved_notes(api, pending[0], version)
+    return with_later_commits(release_notes(text, version), commits)
 
 
 def main(environ=None, api=None, **kwargs):

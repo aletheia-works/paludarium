@@ -2,6 +2,7 @@
 replaced by in-memory fakes; nothing reaches the network, and a passing test
 is not evidence that any real run, tag or registry state exists."""
 
+import base64
 import io
 import itertools
 import json
@@ -500,10 +501,27 @@ class FakePulls:
         self.commits = [dict(sha=sha, commit=dict(message=m)) for sha, m in commits]
         self.ahead_by = len(self.commits) if ahead_by is None else ahead_by
 
+    # NOTES_BRANCH's commits by date, and release-notes.md at each.
+    saved = (
+        ("2026-10-20T10:00:00Z", "e" * 40, BODY),
+        ("2026-10-21T10:00:00Z", "f" * 40, "## [0.1.2](x)\n"),
+    )
+
     def get(self, route):
         self.routes.append(route)
         if route.startswith("pulls?"):
             return self.pulls
+        if route.startswith("commits?"):
+            until = re.fullmatch(
+                rf"commits\?sha={re.escape(E.NOTES_BRANCH)}&until=(\S+)&per_page=1", route
+            )[1]
+            return [dict(sha=sha) for at, sha, _ in reversed(self.saved) if at <= until][:1]
+        if route.startswith("contents/"):
+            ref = re.fullmatch(r"contents/release-notes\.md\?ref=(\w+)", route)[1]
+            text = next(text for _, sha, text in self.saved if sha == ref)
+            return dict(
+                type="file", encoding="base64", content=base64.b64encode(text.encode()).decode()
+            )
         return dict(status=self.status, ahead_by=self.ahead_by, commits=self.commits)
 
 
@@ -562,6 +580,37 @@ class ReleaseNotes(unittest.TestCase):
             E.release_pr_notes(FakePulls([release_pr()], "identical"), HEAD, "0.1.1"),
             E.release_notes(BODY, "0.1.1"),
         )
+
+    def test_notes_too_large_for_the_body_come_from_the_notes_branch_at_the_merge(self):
+        # #963's body, for 0.19.0: Release Please saved the notes instead.
+        linked = (
+            "This release is too large to preview in the pull request body. View the full "
+            "release notes here: https://github.com/aletheia-works/paludarium/blob/"
+            "release-please--branches--main--components--paludarium--release-notes/"
+            "release-notes.md"
+        )
+        api = FakePulls([release_pr(body=linked)])
+        self.assertEqual(E.release_pr_notes(api, HEAD, "0.1.1"), E.release_notes(BODY, "0.1.1"))
+        self.assertEqual(
+            api.routes[1:],
+            [
+                f"compare/{MERGE}...{HEAD}",
+                f"commits?sha={E.NOTES_BRANCH}&until=2026-10-20T11:47:24Z&per_page=1",
+                "contents/release-notes.md?ref=" + "e" * 40,
+            ],
+        )
+        # The notes the branch had at the merge, not the next release's.
+        api.saved = (("2026-10-20T10:00:00Z", "e" * 40, "## [0.1.2](x)\n"),)
+        with self.assertRaisesRegex(ValueError, "0 sections for 0.1.1"):
+            E.release_pr_notes(api, HEAD, "0.1.1")
+        api.saved = ()
+        with self.assertRaisesRegex(ValueError, "no commit before the release PR merged"):
+            E.release_pr_notes(api, HEAD, "0.1.1")
+        # Neither notes nor the link: stop, as before.
+        bare = FakePulls([release_pr(body="Something else")])
+        with self.assertRaisesRegex(ValueError, "0 sections for 0.1.1, and .* links to no"):
+            E.release_pr_notes(bare, HEAD, "0.1.1")
+        self.assertFalse(any(r.startswith(("commits?", "contents/")) for r in bare.routes))
 
     def test_commits_after_the_release_pr_join_their_sections(self):
         # Main moved on after the release PR merged, so a later head is

@@ -29,7 +29,10 @@ const LOOPED: u32 = 5;
 /// The loopback's index (`LOOPBACK_IFINDEX`) and MTU.
 const LO_INDEX: u32 = 1;
 pub(super) const LO_MTU: usize = 65_536;
-/// `sysctl_ip_default_ttl` and IPv6's `hop_limit`.
+/// The default of `ip_default_ttl` and of IPv6's `hop_limit` (`IPDEFTTL`,
+/// `IPV6_DEFAULT_HOPLIMIT`), which a datagram takes from the sysctls
+/// ([`super::InetSocket`]'s `unicast_ttl`); here, what the DNS stub's answer
+/// and a TCP segment, as a filter sees it, carry.
 pub(super) const HOPS: u8 = 64;
 /// `IPPROTO_UDP` and `IPPROTO_TCP`.
 const UDP: u8 = 17;

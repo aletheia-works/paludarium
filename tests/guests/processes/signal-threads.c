@@ -212,6 +212,14 @@ static void posix_timer(clockid_t clock, int number, int periodic) {
     timer_create(clock, &event, &timer);
     timer_settime(timer, 0, &(struct itimerspec){{periodic ? 10 : 0, 0}, {0, 100000000}}, NULL);
 }
+/* A timer on `clock` that sends the process `number` at `at`, and every
+ * `interval` s after. */
+static void timer_at(clockid_t clock, int number, long interval, struct timespec at) {
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = number};
+    timer_t timer;
+    timer_create(clock, &event, &timer);
+    timer_settime(timer, TIMER_ABSTIME, &(struct itimerspec){{interval, 0}, at}, NULL);
+}
 static void one(int n) {
     target = getpid();
     handle(SIGUSR1, SA_RESTART);
@@ -424,17 +432,38 @@ static void one(int n) {
         spin(1);
         show("a thread's CPU-time clock", SIGUSR2);
         break;
-    case 18: /* the thread whose sigaction no longer ignores a periodic
-              * timer's signal takes it */
+    case 18: { /* the thread whose sigaction no longer ignores a periodic
+                * timer's signal takes it */
+        mask(SIG_BLOCK, SIGUSR2);
         start(3);
         signal(SIGUSR1, SIG_IGN);
-        posix_timer(CLOCK_MONOTONIC, SIGUSR1, 1);
-        /* well after the expiry at 100 ms, even on a loaded machine */
-        ms(400);
+        /* Once its first expiry has come: a one-shot timer on the same clock
+           for the same time, armed after it from the same CPU, expires after
+           it, as Linux runs a CPU's hrtimers of the same expiry in the order
+           they were armed. Its SIGUSR2, which every thread blocks, is waited
+           for here. */
+        cpu_set_t here;
+        CPU_ZERO(&here);
+        CPU_SET(sched_getcpu(), &here);
+        sched_setaffinity(0, sizeof here, &here);
+        struct timespec at;
+        clock_gettime(CLOCK_MONOTONIC, &at);
+        at.tv_nsec += 100000000;
+        if (at.tv_nsec >= 1000000000) {
+            at.tv_sec++;
+            at.tv_nsec -= 1000000000;
+        }
+        timer_at(CLOCK_MONOTONIC, SIGUSR1, 10, at);
+        timer_at(CLOCK_MONOTONIC, SIGUSR2, 0, at);
+        sigset_t after;
+        sigemptyset(&after);
+        sigaddset(&after, SIGUSR2);
+        sigwaitinfo(&after, NULL);
         tell(2, 11);
         expect(SIGUSR1, 1);
         show("unignored", SIGUSR1);
         break;
+    }
     }
 }
 int main(void) {

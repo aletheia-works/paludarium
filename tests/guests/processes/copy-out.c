@@ -568,8 +568,10 @@ static int case_structs(void) {
     char *ro = read_only_edge(&usec, sizeof usec);
     long one = 1;
     memcpy(ro - 8, &one, 8);
+    /* A select that waits its whole second out writes back 0 seconds,
+     * whatever the clock: tv_sec in the writable page, then the fault. */
     int sv[2];
-    if (pipe(sv) || write(sv[1], "x", 1) != 1) return 112;
+    if (pipe(sv)) return 112;
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(sv[0], &readable);
@@ -579,14 +581,15 @@ static int case_structs(void) {
     printf("select ready=%ld sec=%ld\n", ready, left);
     close(sv[0]);
     close(sv[1]);
+    /* recvmmsg's remaining time depends on the clock, so only the fault
+     * of its write is shown. */
     memcpy(ro - 8, &one, 8);
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) || send(sv[0], "y", 1, 0) != 1) return 113;
     char data[4];
     struct iovec iov = {data, sizeof data};
     struct mmsghdr message = {.msg_hdr = {.msg_iov = &iov, .msg_iovlen = 1}};
     long got = result(syscall(SYS_recvmmsg, sv[1], &message, 1L, 0L, ro - 8));
-    memcpy(&left, ro - 8, 8);
-    printf("recvmmsg part=%ld sec=%ld\n", got, left);
+    printf("recvmmsg part=%ld\n", got);
     close(sv[0]);
     close(sv[1]);
     return 0;

@@ -1589,9 +1589,25 @@ pub(crate) fn message_header_with(
     write: bool,
     vectors: bool,
 ) -> Result<MessageHeader, Errno> {
+    header_checked(c, at, write, vectors)
+}
+/// The `msghdr` at `at` for an AF_UNIX recvmsg, which copies its data out
+/// up to the page that faults ([`receive_message_file`]): its iovecs are
+/// checked only as `import_iovec`'s `access_ok` checks them.
+fn received_header(c: &Context<'_>, at: u64) -> Result<MessageHeader, Errno> {
+    header_checked(c, at, false, true)
+}
+/// [`message_header_with`]; with `check`, the buffers of a header that is
+/// written to are checked whole first.
+fn header_checked(
+    c: &Context<'_>,
+    at: u64,
+    check: bool,
+    vectors: bool,
+) -> Result<MessageHeader, Errno> {
     let before = READ_BEFORE.with(|read| read.borrow().clone());
     if let Some((_, header)) = before.filter(|(read, _)| *read == at) {
-        if write {
+        if check {
             for &(base, len) in &header.iov {
                 c.mem
                     .check_write(GuestAddr(base), len)
@@ -1614,13 +1630,14 @@ pub(crate) fn message_header_with(
     if word(24) > 1024 {
         return Err(Errno(90)); // EMSGSIZE
     }
-    // recvmsg sees that its buffers can be written before it takes the data,
-    // which a failed copy would leave in place. sendmsg's are only checked as
-    // access_ok does, as they are copied after the address is checked: that
-    // check is iovecs_checked's own, so the closure does nothing more.
+    // A recvmsg that copies out whole sees that its buffers can be written
+    // before it takes the data, which a failed copy would leave in place.
+    // sendmsg's, and those of an AF_UNIX recvmsg, which copies out up to the
+    // page that faults, are only checked as access_ok does: that check is
+    // iovecs_checked's own, so the closure does nothing more.
     let iov = if !vectors {
         Vec::new()
-    } else if write {
+    } else if check {
         crate::files::iovecs(c, word(16), word(24), true)?
     } else {
         crate::files::iovecs_checked(c.mem, word(16), word(24), |_, _| Ok(()))?
@@ -1888,6 +1905,48 @@ fn put_address(
     }
     Ok(())
 }
+/// How many bytes of the buffers `segments`, in order, can be written
+/// before the first page that cannot ([`crate::inotify::writable`]).
+fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
+    let mut room = 0;
+    for &(base, len) in segments {
+        let fits = crate::inotify::writable(c, base, len);
+        room += fits;
+        if fits < len {
+            break;
+        }
+    }
+    room
+}
+/// Copies what a read put in `bytes` out to `segments`, as
+/// `skb_copy_datagram_msg` does: the bytes it took, then those of the
+/// message or send the copy faulted in, up to the fault. A read that
+/// faulted before it took any gives `EFAULT` (the message is gone, the
+/// send stays, [`Received`]); one that took some returns them, as
+/// `unix_stream_read_generic` gives `copied` before its error.
+fn copied_out(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    bytes: &[u8],
+    received: &Received,
+) -> Result<(), Errno> {
+    let mut rest = &bytes[..received.count + received.fault];
+    let mut wrote = 0;
+    for &(base, len) in segments {
+        let (head, tail) = rest.split_at(len.min(rest.len()));
+        let done = c.copy_out(base, head);
+        wrote += done;
+        if done < head.len() {
+            break;
+        }
+        rest = tail;
+    }
+    // A page unmapped since the read was planned faults before its end.
+    if received.faulted && received.count == 0 || wrote < received.count {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
 /// What a send of `len` bytes to `address` checks before the data is copied:
 /// a connected stream socket takes no address (EISCONN) and
 /// `unix_seqpacket_sendmsg` ignores it, while `unix_dgram_sendmsg` checks it
@@ -2004,17 +2063,13 @@ fn receive_from_file(
     let file = socket_file(file)?;
     let socket = as_socket(&file)?;
     socket.check_out_of_band(a[3])?;
-    c.mem
-        .check_write(GuestAddr(a[1]), len)
-        .map_err(|_| Errno::EFAULT)?;
+    let room = crate::inotify::writable(c, a[1], len);
     let mut bytes = Vec::new();
     bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
     bytes.resize(len, 0);
-    let received = receive_with(c, &file, socket, &mut bytes, a[3], true)?;
+    let received = receive_with(c, &file, socket, &mut bytes, a[3], true, room)?;
     let returned = received.returned(a[3]);
-    c.mem
-        .write(GuestAddr(a[1]), &bytes[..received.count])
-        .map_err(|_| Errno::EFAULT)?;
+    copied_out(c, &[(a[1], len)], &bytes, &received)?;
     // Closed here, outside the socket's lock.
     drop(received.passed);
     if a[4] != 0 {
@@ -2032,7 +2087,7 @@ pub(crate) fn read(
 ) -> Result<usize, Errno> {
     let socket = as_socket(file)?;
     let flags = if nowait { MSG_DONTWAIT } else { 0 };
-    let received = receive_with(c, file, socket, buf, flags, false)?;
+    let received = receive_with(c, file, socket, buf, flags, false, usize::MAX)?;
     Ok(received.count)
 }
 /// `sendmsg(fd, msg, flags)` on a socket pair, with `SCM_RIGHTS` and
@@ -2117,16 +2172,17 @@ fn receive_message_file(
     a: [u64; 6],
 ) -> Result<u64, Errno> {
     let file = socket_file(file)?;
-    let header = message_header(c, a[1], true)?;
+    let header = received_header(c, a[1])?;
     let socket = as_socket(&file)?;
     socket.check_out_of_band(a[2])?;
     let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
+    let room = room_of(c, &header.iov);
     let mut bytes = Vec::new();
     bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
     bytes.resize(total, 0);
-    let received = receive_with(c, &file, socket, &mut bytes, a[2], true)?;
+    let received = receive_with(c, &file, socket, &mut bytes, a[2], true, room)?;
     let returned = received.returned(a[2]);
-    crate::files::scatter(c, &header.iov, &bytes[..received.count])?;
+    copied_out(c, &header.iov, &bytes, &received)?;
     // ____sys_recvmsg starts msg_flags with MSG_CMSG_CLOEXEC, and
     // unix_stream_recv_urg adds MSG_OOB.
     let mut flags = (a[2] & (MSG_CMSG_CLOEXEC | MSG_OOB)) as u32;
@@ -2217,6 +2273,8 @@ fn send_bytes(
 /// after some data, which it then returns, or, with `SO_PASSCRED` or
 /// `SO_PASSPIDFD`, data of other credentials comes. `MSG_OOB` takes a
 /// stream's out-of-band byte, and never waits. Other flags have no effect.
+/// The first `room` bytes of `bytes` can be copied out; a copy that would
+/// go past them ends the read ([`Received`]).
 fn receive_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -2224,6 +2282,7 @@ fn receive_with(
     bytes: &mut [u8],
     flags: u64,
     message: bool,
+    room: usize,
 ) -> Result<Received, Errno> {
     let dontwait = flags & MSG_DONTWAIT != 0;
     let peek = flags & MSG_PEEK != 0;
@@ -2233,7 +2292,7 @@ fn receive_with(
     // SO_RCVTIMEO bounds the whole call, its later waits too.
     let wait = deadline(c, file, true)?;
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive_dontwait(bytes, message, peek, dontwait)
+        socket.receive_dontwait(bytes, message, peek, dontwait, room)
     })?;
     // A peek returns what it found, as unix_stream_read_generic does.
     let target = if flags & MSG_WAITALL != 0 {
@@ -2246,18 +2305,21 @@ fn receive_with(
         && (1..target).contains(&received.count)
         && received.passed.is_empty()
         && !received.at_mark
+        && !received.faulted
     {
         let done = received.count;
         let more = crate::files::wait_for_read_until(c, file, false, wait, || {
-            socket.receive_more(&mut bytes[done..], received.credentials)
+            socket.receive_more(&mut bytes[done..], received.credentials, room - done)
         });
         match more {
-            Ok(more) if more.count != 0 => {
+            Ok(more) if more.count != 0 || more.faulted => {
                 received.count += more.count;
                 received.length += more.count;
                 received.passed = more.passed;
                 received.at_mark = more.at_mark;
                 received.discarded.extend(more.discarded);
+                received.faulted = more.faulted;
+                received.fault = more.fault;
             }
             // The end of the stream, or an error such as a signal after
             // some data, which Linux's unix_stream_read_generic returns
@@ -3249,8 +3311,23 @@ pub(crate) struct Received {
     timestamp: Option<(u64, Timestamps)>,
     /// The name of the socket that sent the data read.
     from: Option<crate::unix::Address>,
+    /// The copy ran into the page that faults, `room` bytes into the
+    /// buffer: what came before it is in the buffer, `fault` bytes past
+    /// `count`, the bytes of the message, or of the stream's send, the
+    /// fault is in. A message is taken all the same; a send stays.
+    faulted: bool,
+    fault: usize,
 }
 impl Received {
+    /// The copy that ran into the page that faults, `room` bytes into the
+    /// buffer, as a message's: none of it is taken as read, so the call
+    /// gives `EFAULT`, as Linux's `__unix_dgram_recvmsg` after a short
+    /// `skb_copy_datagram_msg`.
+    fn fault_at(&mut self, room: usize) {
+        self.fault = room;
+        self.count = 0;
+        self.faulted = true;
+    }
     /// What recvmsg or recvfrom returns: with `MSG_TRUNC`, a message's
     /// whole length, even past the buffer, as Linux's AF_UNIX sockets do.
     fn returned(&self, flags: u64) -> u64 {
@@ -4078,16 +4155,18 @@ impl SocketPairEnd {
         message: bool,
         peek: bool,
     ) -> Result<Received, Errno> {
-        self.receive_dontwait(buf, message, peek, false)
+        self.receive_dontwait(buf, message, peek, false, usize::MAX)
     }
     /// [`Self::receive`], with `MSG_DONTWAIT` (`dontwait`), which a
-    /// datagram socket's read tells apart from one that waits.
+    /// datagram socket's read tells apart from one that waits, into a
+    /// buffer whose first `room` bytes can be copied out ([`Received`]).
     pub(crate) fn receive_dontwait(
         &self,
         buf: &mut [u8],
         message: bool,
         peek: bool,
         dontwait: bool,
+        room: usize,
     ) -> Result<Received, Errno> {
         // An unconnected AF_UNIX socket reads nothing: a stream's
         // `unix_stream_read_generic` is EINVAL, a packet socket's
@@ -4120,9 +4199,9 @@ impl SocketPairEnd {
             return Ok(Received::default());
         }
         let result = if self.pair.messages() {
-            self.read_message(buf, peek, dontwait)
+            self.read_message(buf, peek, dontwait, room)
         } else {
-            self.read_stream(buf, peek, None)
+            self.read_stream(buf, peek, None, room)
         };
         self.after_read(peek, &result);
         result
@@ -4132,8 +4211,13 @@ impl SocketPairEnd {
     /// whole call, it stops at the out-of-band mark rather than drop or pass
     /// it, and with `SO_PASSCRED` before data of other `credentials` than it
     /// read.
-    fn receive_more(&self, buf: &mut [u8], credentials: Ucred) -> Result<Received, Errno> {
-        let result = self.read_stream(buf, false, Some(credentials));
+    fn receive_more(
+        &self,
+        buf: &mut [u8],
+        credentials: Ucred,
+        room: usize,
+    ) -> Result<Received, Errno> {
+        let result = self.read_stream(buf, false, Some(credentials), room);
         self.after_read(false, &result);
         result
     }
@@ -4341,8 +4425,16 @@ impl SocketPairEnd {
     /// `peek` leaves the message, and gives copies of its descriptors, as
     /// Linux's `scm_fp_dup`; from `SO_PEEK_OFF` it starts that far in,
     /// past whole messages, as `__skb_try_recv_from_queue`, and the length
-    /// it gives is what is left of the message from there.
-    fn read_message(&self, buf: &mut [u8], peek: bool, dontwait: bool) -> Result<Received, Errno> {
+    /// it gives is what is left of the message from there. A copy that
+    /// would fault, `room` bytes into `buf`, takes the message all the same,
+    /// but a peek that does moves `SO_PEEK_OFF` no further ([`Received`]).
+    fn read_message(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        dontwait: bool,
+        room: usize,
+    ) -> Result<Received, Errno> {
         let nonblocking = dontwait || self.flags() & NONBLOCK != 0;
         let mut sides = self
             .pair
@@ -4380,7 +4472,7 @@ impl SocketPairEnd {
             {
                 *d = *s;
             }
-            let received = Received {
+            let mut received = Received {
                 count,
                 truncated: count < left,
                 passed: message.passed.clone(),
@@ -4390,7 +4482,12 @@ impl SocketPairEnd {
                 from: message.from.clone(),
                 ..Received::default()
             };
-            Self::peeked(own, count);
+            // A peek that faults moves SO_PEEK_OFF no further.
+            if count > room {
+                received.fault_at(room);
+            } else {
+                Self::peeked(own, count);
+            }
             return Ok(received);
         }
         let message = if peek { None } else { own.writes.pop_front() };
@@ -4425,7 +4522,7 @@ impl SocketPairEnd {
         Self::consumed(own, message.len);
         sides[1 - self.side].output_epoch = sides[1 - self.side].output_epoch.wrapping_add(1);
         self.pair.hub.changed();
-        Ok(Received {
+        let mut received = Received {
             count,
             truncated: count < message.len,
             passed: message.passed,
@@ -4434,7 +4531,11 @@ impl SocketPairEnd {
             timestamp,
             from: message.from,
             ..Received::default()
-        })
+        };
+        if count > room {
+            received.fault_at(room);
+        }
+        Ok(received)
     }
     /// The timestamp a message read by an end that takes `timestamps`
     /// gets: when it was `sent`, or else now, which it then keeps for a
@@ -4460,12 +4561,15 @@ impl SocketPairEnd {
     /// them. With `SO_PASSCRED` it also ends before a write of other
     /// credentials than the first it reads, or than `after` for a call that
     /// already read some ([`Self::receive_more`]). A `peek` from
-    /// `SO_PEEK_OFF` on leaves the data where it is.
+    /// `SO_PEEK_OFF` on leaves the data where it is. It ends before the
+    /// write a copy into `buf` would fault in, `room` bytes into it
+    /// ([`Received`]).
     fn read_stream(
         &self,
         buf: &mut [u8],
         peek: bool,
         after: Option<Ucred>,
+        room: usize,
     ) -> Result<Received, Errno> {
         let inline = self.out_of_band_inline();
         let mut sides = self
@@ -4515,13 +4619,14 @@ impl SocketPairEnd {
         }
         if peek {
             let skip = usize::try_from(own.peek_offset).unwrap_or(0);
-            let received = Self::peek_stream(own, buf, skip, inline, glue);
+            let received = Self::peek_stream(own, buf, skip, inline, glue, room);
             Self::peeked(own, received.count);
             return if received.count == 0
                 && received.passed.is_empty()
                 && !buf.is_empty()
                 && !received.at_mark
                 && !received.other_sender
+                && !received.faulted
             {
                 if eof {
                     Ok(Received::default())
@@ -4578,6 +4683,18 @@ impl SocketPairEnd {
                 }
             }
             let count = front.len.min(buf.len() - received.count);
+            // A send the copy cannot finish stays whole, with its bytes up
+            // to the fault written, as unix_stream_read_generic consumes a
+            // chunk only once it is copied.
+            if received.count + count > room {
+                let part = room.saturating_sub(received.count);
+                for (d, s) in buf[received.count..][..part].iter_mut().zip(&own.bytes) {
+                    *d = *s;
+                }
+                received.fault = part;
+                received.faulted = true;
+                break;
+            }
             for byte in &mut buf[received.count..received.count + count] {
                 *byte = own.bytes.pop_front().ok_or(Errno::EIO)?;
             }
@@ -4624,6 +4741,7 @@ impl SocketPairEnd {
             && received.passed.is_empty()
             && !buf.is_empty()
             && !received.other_sender
+            && !received.faulted
         {
             drop(sides);
             return if eof {
@@ -4637,13 +4755,15 @@ impl SocketPairEnd {
     }
     /// What a stream read from `skip` bytes on would take, left in `own`:
     /// it stops after a write that passed descriptors, giving copies of
-    /// them, and, when it `glue`s, before one of other credentials.
+    /// them, when it `glue`s before one of other credentials, and before
+    /// the one a copy would fault in, `room` bytes into `buf`.
     fn peek_stream(
         own: &Side,
         buf: &mut [u8],
         mut skip: usize,
         inline: bool,
         glue: bool,
+        room: usize,
     ) -> Received {
         let mut received = Received::default();
         let mut credentials = None;
@@ -4678,6 +4798,18 @@ impl SocketPairEnd {
             }
             let count = (write.len - skip).min(buf.len() - received.count);
             let from = at + skip;
+            if received.count + count > room {
+                let part = room.saturating_sub(received.count);
+                for (d, s) in buf[received.count..][..part]
+                    .iter_mut()
+                    .zip(own.bytes.range(from..from + part))
+                {
+                    *d = *s;
+                }
+                received.fault = part;
+                received.faulted = true;
+                break;
+            }
             for (d, s) in buf[received.count..received.count + count]
                 .iter_mut()
                 .zip(own.bytes.range(from..from + count))
@@ -5888,6 +6020,56 @@ mod events_tests {
         drop(d);
         assert!(kept.upgrade().is_none());
         drop(c);
+    }
+    /// A read whose copy would fault `room` bytes in.
+    fn read_to(end: &SocketPairEnd, buf: &mut [u8], peek: bool, room: usize) -> Received {
+        end.receive_dontwait(buf, true, peek, true, room).unwrap()
+    }
+    #[test]
+    fn a_stream_read_that_faults_leaves_the_send_it_faults_in() {
+        let [a, b] = pair();
+        send(&a, b"abcd");
+        send(&a, b"efgh");
+        set_peek_offset(&b, 0);
+        let mut buf = [0; 8];
+        // A peek copies the first send and the second up to the fault, but
+        // moves the offset past the first only.
+        let peeked = read_to(&b, &mut buf, true, 6);
+        assert_eq!((peeked.count, peeked.fault, peeked.faulted), (4, 2, true));
+        assert_eq!(&buf[..6], b"abcdef");
+        assert_eq!(peek_offset(&b), 4);
+        set_peek_offset(&b, -1);
+        let read = read_to(&b, &mut [0; 8], false, 6);
+        assert_eq!((read.count, read.fault, read.faulted), (4, 2, true));
+        // At the send's start, nothing is taken.
+        let none = read_to(&b, &mut buf, false, 0);
+        assert_eq!((none.count, none.fault, none.faulted), (0, 0, true));
+        let rest = read_to(&b, &mut buf, false, 8);
+        assert_eq!((&buf[..rest.count], rest.faulted), (&b"efgh"[..], false));
+        // A hole past the data is no fault.
+        send(&a, b"ij");
+        let short = read_to(&b, &mut buf, false, 2);
+        assert_eq!((short.count, short.faulted), (2, false));
+    }
+    #[test]
+    fn a_message_read_that_faults_takes_the_message() {
+        let [a, b] = SocketPairEnd::pair(SOCK_DGRAM, Arc::default()).unwrap();
+        send(&a, b"abcdefgh");
+        send(&a, b"two");
+        set_peek_offset(&b, 0);
+        let mut buf = [0; 8];
+        let peeked = read_to(&b, &mut buf, true, 4);
+        assert_eq!((peeked.count, peeked.fault, peeked.faulted), (0, 4, true));
+        assert_eq!(&buf[..4], b"abcd");
+        assert_eq!(peek_offset(&b), 0);
+        let read = read_to(&b, &mut buf, false, 4);
+        assert_eq!((read.count, read.fault, read.faulted), (0, 4, true));
+        let next = read_to(&b, &mut buf, false, 8);
+        assert_eq!(&buf[..next.count], b"two");
+        // A message shorter than the room is copied whole.
+        send(&a, b"ab");
+        let short = read_to(&b, &mut buf, false, 2);
+        assert_eq!((short.count, short.faulted), (2, false));
     }
     #[test]
     fn a_message_peek_passes_over_whole_messages() {

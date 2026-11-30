@@ -5081,3 +5081,29 @@ fn a_loopback_port_a_guest_socket_holds_is_not_the_hosts() {
     assert_eq!(streams.len(), 1);
     assert_eq!(streams[0].peer(), "127.0.0.1:5001".parse().unwrap());
 }
+/// A recv whose buffer runs into the unmapped page after the fixture's
+/// memory writes up to it: a stream keeps the send it faults in, a
+/// datagram is lost.
+#[test]
+fn integration_recv_copies_out_up_to_the_fault() {
+    let mut f = Fixture::new();
+    let end = DATA + 0x4000;
+    for (kind, kept) in [(1, true), (2, false)] {
+        let (a, b) = pair(&mut f, 53, [1, kind, 0, DATA, 0, 0]);
+        f.mem.write(GuestAddr(SEND), b"abcdefgh").unwrap();
+        assert_eq!(f.ret(44, [a, SEND, 8, 0, 0, 0]), 8);
+        assert_eq!(f.ret(44, [a, SEND, 3, 0, 0, 0]), 3);
+        assert_eq!(
+            f.ret(45, [b, end - 4, 8, 0, 0, 0]),
+            Errno::EFAULT.to_syscall_return()
+        );
+        let mut wrote = [0; 4];
+        f.mem.read(GuestAddr(end - 4), &mut wrote).unwrap();
+        assert_eq!(&wrote, b"abcd");
+        let next = f.ret(45, [b, RECEIVE, 16, 0x40, 0, 0]);
+        assert_eq!(next, if kept { 11 } else { 3 });
+        // Data shorter than the room before the hole is copied whole.
+        assert_eq!(f.ret(44, [a, SEND, 2, 0, 0, 0]), 2);
+        assert_eq!(f.ret(45, [b, end - 4, 8, 0, 0, 0]), 2);
+    }
+}

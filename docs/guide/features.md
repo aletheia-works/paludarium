@@ -843,9 +843,19 @@ kernel.
   length; an unnamed socket's has length 0. As in `move_addr_to_user`, the
   length is written before the address, so an address that runs into an
   unmapped page is written up to it after its whole length, and the call
-  gives `EFAULT` with the data taken. A control message is written field by field and then a word
-  at a time, as `put_cmsg` does, up to the store that faults. A message
-  that faults is not counted in `msg_controllen`.
+  gives `EFAULT` with the data taken. A control message is written field by
+  field and then a word at a time, as `put_cmsg` does, up to the store that
+  faults. A message that faults is not counted in `msg_controllen`. The
+  data is copied out as `skb_copy_datagram_msg` copies it, up to the page
+  that faults; a buffer whose unmapped page lies past the data copies it
+  all. A datagram or packet that runs into the page is taken all the same,
+  with its bytes up to it written and its descriptors closed, and the call
+  gives `EFAULT` and writes nothing else (no name, flags or
+  `msg_controllen`); a peek leaves it, and `SO_PEEK_OFF`, where they were.
+  A stream is copied send by send, as `unix_stream_read_generic` copies
+  it: the send the fault is in has its bytes up to it written but stays
+  queued, and the call returns what the sends before it gave, or `EFAULT`
+  for none.
 
 - `sendmmsg` and `recvmmsg` send and receive each message of their vector
   as `sendmsg` and `recvmsg` do, on any socket, writing its byte count to

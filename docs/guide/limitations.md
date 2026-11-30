@@ -443,9 +443,9 @@ verified.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log and map batches, AF_UNIX sockets'
-  `getsockopt`, and the addresses and control messages of `recvmsg` and
-  `recvfrom` write the part before the page that faults, as Linux's
-  `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
+  `getsockopt`, and the data, addresses and control messages of their
+  `recv`, `recvfrom` and `recvmsg` write the part before the page that
+  faults, as Linux's `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
   pipe or a regular file, `/proc`'s included, giving the bytes copied and
   moving the file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
@@ -456,6 +456,11 @@ verified.
   (`f_pos_lock`) for the whole read. Other kinds of file, and most other
   calls, write their output whole or not at all, so one that faults leaves
   the part before the fault unwritten, where Linux has written it.
+- **An AF_UNIX stream read that faults**: Linux keeps a large send in
+  several buffers (`unix_stream_sendmsg`), and a read that faults in one
+  takes those before it; here a send is one, so the read stops before the
+  whole send. `read` and `readv` of an AF_UNIX socket copy out whole or not
+  at all.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches

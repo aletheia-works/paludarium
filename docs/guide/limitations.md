@@ -684,9 +684,9 @@ verified.
   and master's check comes here once it has it. What the verifier
   knows of a scalar is never more than Linux knows, and is less in
   places, so it may walk both ways of a jump Linux knows goes one way:
-  it does not follow a division, a remainder, a byte swap, a
-  sign-extending move or `BPF_NEG` of a value it does not know, nor a
-  shift by a register; it keeps a product's bounds only for factors of
+  it does not follow a division, a remainder, a byte swap or a
+  sign-extending move of a value it does not know, nor a shift by a
+  register (`BPF_NEG` it follows as 0 minus the value, as Linux does); it keeps a product's bounds only for factors of
   32 bits (16 in a 32-bit product); it keeps no bounds of the low 32
   bits of its own (it derives them from the 64-bit ones), learns nothing
   from a 32-bit jump, from `!=` or from `BPF_JSET`, nor of registers

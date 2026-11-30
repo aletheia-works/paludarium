@@ -3776,6 +3776,12 @@ static int case_ranges(void) {
          I(0x2d, 3, 2, 3, 0), NEVER(0x25, 3, 0, 1, 7));
     LOAD("the other side of a comparison", MOV(0, 0), BYTE, I(0xa5, 2, 0, 2, 100),
          ALWAYS(0x35, 2, 0, 1, 100));
+    /* A negation is 0 - x: a byte's is in [-255, 0], a 32-bit one's below 2^32. */
+    LOAD("negated byte at most 0", MOV(0, 0), BYTE, I(0x87, 2, 0, 0, 0), ALWAYS(0xd5, 2, 0, 1, 0));
+    LOAD("negated byte at least -255", MOV(0, 0), BYTE, I(0x87, 2, 0, 0, 0),
+         ALWAYS(0x75, 2, 0, 1, -255));
+    LOAD("32-bit negation below 2^32", MOV(0, 0), BYTE, I(0x84, 2, 0, 0, 0), TWO32,
+         ALWAYS(0xad, 2, 3, 1, 0));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3786,6 +3792,9 @@ static int case_ranges(void) {
     LOAD("32-bit jump on a 64-bit bound", MOV(0, 0), BYTE, I(0x67, 2, 0, 0, 28),
          ALWAYS(0xb6, 2, 0, 1, 0x7fffffff));
     LOAD("not equal tells nothing", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 5), ALWAYS(0x55, 2, 0, 1, 5));
+    LOAD("negated word compared", MOV(0, 0), WORD, I(0x87, 2, 0, 0, 0), ALWAYS(0xd5, 2, 0, 1, 0));
+    LOAD("negated byte may be -255", MOV(0, 0), BYTE, I(0x87, 2, 0, 0, 0),
+         ALWAYS(0x75, 2, 0, 1, -254));
     return 0;
 }
 #undef TRAP

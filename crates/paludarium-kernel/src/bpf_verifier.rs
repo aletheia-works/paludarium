@@ -2626,15 +2626,22 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
             match s.regs[dst] {
                 Reg::Scalar(v) => {
                     write_ok(insn.dst)?;
-                    // Only a known value is followed through either.
-                    let negated = v.known().filter(|_| op == alu::NEG).map(|v| {
-                        if wide {
-                            v.wrapping_neg()
-                        } else {
-                            u64::from((v as u32).wrapping_neg())
+                    s.regs[dst] = if op == alu::NEG {
+                        // A negation is 0 - x, as Linux makes it: the
+                        // subtraction's bounds and known bits.
+                        match v.known() {
+                            Some(v) if wide => value(v.wrapping_neg()),
+                            Some(v) => value(u64::from((v as u32).wrapping_neg())),
+                            None => {
+                                let w = if wide { Width::W64 } else { Width::W32 };
+                                Scalar::binary(Op::Sub, w, Scalar::exact(0), v)
+                                    .map_or(UNKNOWN, Reg::Scalar)
+                            }
                         }
-                    });
-                    s.regs[dst] = negated.map_or(UNKNOWN, value);
+                    } else {
+                        // A byte swap's value is not followed.
+                        UNKNOWN
+                    };
                 }
                 _ => {
                     // A pointer becomes an unknown scalar, or the frame
@@ -3609,6 +3616,84 @@ mod tests {
                 let r = got.expect_err(name);
                 assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
             }
+        }
+    }
+
+    /// `BPF_NEG` of a value the verifier does not know is 0 - x, as
+    /// Linux's `adjust_scalar_min_max_vals` makes it: the bounds and known
+    /// bits of the subtraction (bpf-prog-ranges has the same programs).
+    #[test]
+    fn a_negation_is_zero_minus_the_value() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "negated byte at most 0",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x87, 2, 0, 0, 0),
+                    i(0xd5, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "negated byte at least -255",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x87, 2, 0, 0, 0),
+                    i(0x75, 2, 0, 1, -255),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit negation below 2^32",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x84, 2, 0, 0, 0),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "negated word compared",
+                vec![
+                    mov(0, 0),
+                    ldx(0x18, 2, 10, -8),
+                    i(0x87, 2, 0, 0, 0),
+                    i(0xd5, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "negated byte may be -255",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x87, 2, 0, 0, 0),
+                    i(0x75, 2, 0, 1, -254),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
         }
     }
 

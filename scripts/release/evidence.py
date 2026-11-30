@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlencode
 
 import acceptance
 import check
@@ -131,8 +132,10 @@ class Waiter:
 
     def rerun_coming(self, run):
         """Whether rerun-unacquired.yml reruns this completed attempt: its
-        workflow is one it follows and ci-rerun.py's decision says so."""
-        if run["path"].rsplit("/", 1)[-1] not in ci_rerun.WATCHED.values():
+        workflow is one it follows and ci-rerun.py's decision, made on the same
+        jobs, annotations and later runs, says so."""
+        workflow = run["path"].rsplit("/", 1)[-1]
+        if workflow not in ci_rerun.WATCHED.values():
             return False
         attempt = run.get("run_attempt") or 1
         jobs = acceptance.listing(
@@ -146,8 +149,10 @@ class Waiter:
             for job in jobs
             if ci_rerun.needs_annotations(job)
         }
+        query = urlencode(dict(branch=run["head_branch"], event=run["event"], per_page=20))
+        later = self.api.get(f"actions/workflows/{workflow}/runs?{query}")["workflow_runs"]
         rerun, reasons = ci_rerun.decide(
-            dict(run, run_attempt=attempt), jobs, notes, False, attempt
+            dict(run, run_attempt=attempt), jobs, notes, ci_rerun.replaced(run, later), attempt
         )
         for reason in reasons:
             print("{}: run {:d}: {}".format(run["path"], run["id"], reason), file=sys.stderr)

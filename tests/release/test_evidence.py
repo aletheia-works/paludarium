@@ -75,6 +75,16 @@ class FakeGitHub:
                 and r["event"] == match[3]
             ]
             return dict(total_count=len(rows), workflow_runs=[dict(r) for r in rows])
+        match = re.fullmatch(
+            r"actions/workflows/([^/]+)/runs\?branch=main&event=(\w+)&per_page=20", route
+        )
+        if match:
+            rows = [
+                r
+                for r in self.runs
+                if r["path"].endswith("/" + match[1]) and r["event"] == match[2]
+            ]
+            return dict(total_count=len(rows), workflow_runs=[dict(r) for r in rows])
         match = re.fullmatch(r"actions/runs/(\d+)", route)
         if match:
             run = next(r for r in self.runs if r["id"] == int(match[1]))
@@ -348,6 +358,19 @@ class Evidence(unittest.TestCase):
         ):
             produce(api)
         self.assertIn("already rerun 2 times", log.getvalue())
+
+    def test_a_run_a_later_run_replaced_fails_at_once(self):
+        api = FakeGitHub()
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["quality.yml"] = [("failure", [untaken()]), ("success", [])]
+        # A dispatch for a newer head, after this one.
+        api.add("quality.yml", "workflow_dispatch", head=OTHER)["id"] = 99
+        with (
+            redirect_stderr(io.StringIO()) as log,
+            self.assertRaisesRegex(ValueError, "concluded failure; not dispatched again"),
+        ):
+            produce(api)
+        self.assertIn("a later run of this branch exists", log.getvalue())
 
     def test_a_rerun_that_never_comes_is_refused(self):
         api = FakeGitHub()

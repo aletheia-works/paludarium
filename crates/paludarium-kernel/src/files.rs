@@ -4620,6 +4620,14 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             flags,
         );
     }
+    if let Some(event) = crate::perf::event_file(&file) {
+        return readv_instance(
+            c,
+            &|c, base, length| crate::perf::read_guest(c, event, base, length),
+            a,
+            flags,
+        );
+    }
     let pipe = crate::sockets::pipe(&file).is_some();
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     // A regular file's read copies out up to the page that faults.
@@ -6217,6 +6225,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::userfaultfd::read_guest(c, uffd, a[1], len).map(|n| n as u64);
+            }
+            // A perf event copies its values out as Linux's `perf_read` does.
+            if n == 0
+                && let Some(d) = &d
+                && let Some(event) = crate::perf::event_file(&d.file)
+            {
+                crate::sockets::access_ok_u64(a[1], a[2])?;
+                return crate::perf::read_guest(c, event, a[1], len).map(|n| n as u64);
             }
             // A fanotify group takes responses to its permission events.
             if n == 1

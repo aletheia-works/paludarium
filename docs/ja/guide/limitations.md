@@ -209,8 +209,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `D (disk sleep)` になるのは、paludarium にある、Linux が `TASK_KILLABLE` か
   `TASK_UNINTERRUPTIBLE` にする待ち（機能を参照）の中だけで、ほかの待ちではすべて
   `S (sleeping)` です。Linux はほかの割り込めないロックや I/O の待ちも `D` と見せます。
-  ホストのファイルの読み書きはスレッドを眠っているとまったく見せないので、`R` です。スレッドが
-  ほかのプロセスに見せるのは最後のシステムコールかシグナルの確認で公開したものなので、
+  ホストのファイルの読み書きはスレッドを眠っているとまったく見せないので、`R` です。
+  スレッドがほかのプロセスに見せるのは最後のシステムコールかシグナルの確認で公開したものなので、
   呼び出しの間だけ変えたマスク（`rt_sigsuspend`、`ppoll`）は、スレッドがその中で停止している
   間しか見えません。メモリーの残っていないタスク（ゾンビや、ほかのスレッドより先に
   終わったリーダー）は、ディレクトリー以外のファイルが root のものになるので、root で
@@ -377,7 +377,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
-  通知、`UFFDIO_API` の返答も同じです。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
+  通知、`UFFDIO_API` の返答、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
+  も同じで、そのあと `EFAULT` になります。読み込みの形式より小さいバッファーは、バッファーを
+  見る前に `ENOSPC` です。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
   `mq_timedreceive` の優先度、`io_setup` のコンテキスト、`lsm_list_modules` の ID、
   `UFFDIO_REGISTER` の ioctl は、Linux でもここでも丸ごと書くか何も書かないかです。パイプと
   通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
@@ -389,7 +391,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
   `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
-  構造体も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
+  構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
+  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex` も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
   フィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
   （`stat`、`statx`、`getrusage`、`wait4`、`uname` など）は、出力を丸ごと書くか何も書かないので、
   フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。

@@ -455,10 +455,11 @@ verified.
   number copied before the one that faults), `GETSIGMASK`,
   `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`,
   `PEEKUSER`, `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store
-  one value (`put_user`), whole or not at all. So do the messages of `msgrcv` and `mq_timedreceive`, the
-  structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
-  `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
-  buffer ring status and registered ring descriptors. The values Linux
+  one value (`put_user`), whole or not at all. The same goes for the
+  messages of `msgrcv` and `mq_timedreceive`, the structures of `msgctl`,
+  `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`, aio's
+  events, and io_uring's setup parameters, probe, buffer ring status and
+  registered ring descriptors. The values Linux
   stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority and `io_setup`'s context, are written whole
   or not at all there and here alike. So do `read`, `readv`, `pread64` and

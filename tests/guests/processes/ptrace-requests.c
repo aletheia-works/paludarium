@@ -702,13 +702,13 @@ static int suspend_seccomp_case(void) {
 
 /* --- ptrace-copy-out -------------------------------------------------- */
 
-/* Requests whose output runs into an unmapped page (data_is_addr: the
- * buffer goes in addr, and addr's argument in data, as ARCH_PRCTL has it). Those Linux copies
- * with copy_to_user write the bytes before the page and are EFAULT; those
- * it stores with put_user write nothing. Each row runs the request twice,
- * over 0xaa and over 0x55, so that a written byte shows whatever its value,
- * and says how many bytes were written and whether they are the start of
- * what the same request writes to a mapped buffer. */
+/* Requests whose output runs into an unmapped page. With data_is_addr the
+ * buffer goes in addr and the option in data, as ARCH_PRCTL has it. Those
+ * Linux copies with copy_to_user write the bytes before the page and are
+ * EFAULT; those it stores with put_user write nothing. Each row runs the
+ * request twice, over 0xaa and over 0x55, so that a written byte shows
+ * whatever its value, and says how many bytes were written and whether
+ * they are the start of what the same request writes to a mapped buffer. */
 static unsigned char *copy_edge;
 static unsigned char copy_whole[1024];
 

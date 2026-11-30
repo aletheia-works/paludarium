@@ -369,8 +369,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マッピングが伸びること（[機能](./features#system-calls)）も止めません。
 - **マップされていないページにかかる書き出し、一部**：`process_vm_readv`、inotify の読み込み、
   `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、検証器のログ、マップの
-  バッチ、AF_UNIX のソケットの `getsockopt` と、その `recv`、`recvfrom`、`recvmsg` のデータ、
-  アドレス、制御メッセージは、
+  検索、次のキー、検索して削除、バッチ、AF_UNIX のソケットの `getsockopt` と、その `recv`、
+  `recvfrom`、`recvmsg` のデータ、アドレス、制御メッセージは、
   Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。パイプと通常のファイル
   （`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。

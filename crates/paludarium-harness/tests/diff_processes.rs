@@ -635,6 +635,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_write_credentials => ("netlink-write-credentials", "netlink-options", root),
         no_child => ("no-child", "process"),
+        no_new_privs => ("no-new-privs", "no-new-privs"),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

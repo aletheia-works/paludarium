@@ -6365,7 +6365,13 @@ kernel.
   up to that page, and the command is `EFAULT` with `count` 0; a hash
   writes `out_batch` before `count`, an array after it. `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
   up to the length asked for (`EBADFD` for no descriptor, `EINVAL` for one
-  of no map). Every map has an ID of the machine's, handed out from 1 up
+  of no map). It reads the caller's structure in first, up to that length,
+  so a field the map has nothing for (its BTF, an offloaded device) keeps
+  the caller's bytes, `btf_vmlinux_value_type_id` aside, which is 0, and a structure that runs into an unmapped page is
+  `EFAULT` with nothing written. A value from `LOOKUP_ELEM` or
+  `LOOKUP_AND_DELETE_ELEM` and a key from `GET_NEXT_KEY` that run into an
+  unmapped page are written up to that page too, and the command is
+  `EFAULT`; `LOOKUP_AND_DELETE_ELEM` has taken the element out by then. Every map has an ID of the machine's, handed out from 1 up
   as Linux's `idr_alloc_cyclic` does and freed as the map's last
   reference goes: `BPF_MAP_GET_NEXT_ID` gives the first one past
   `start_id` (`ENOENT` past the last, `EINVAL` from `INT_MAX`) and
@@ -7309,8 +7315,12 @@ kernel.
   `SECBIT_NO_CAP_AMBIENT_RAISE` refuses it), all per thread,
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
-  `/proc/<pid>/timerslack_ns`), `PR_SET_NO_NEW_PRIVS` and `PR_SET_SECCOMP` (see seccomp below)
-  with their `PR_GET_*`, and Yama's `PR_SET_PTRACER`, which reads no other
+  `/proc/<pid>/timerslack_ns`), `PR_SET_NO_NEW_PRIVS` (per thread: a
+  thread or process the thread makes starts with it, `execve` keeps it, and
+  a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock
+  `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread that has it gives it to every
+  other thread; `/proc/<pid>/task/<tid>/status` shows each thread's) and
+  `PR_SET_SECCOMP` (see seccomp below) with their `PR_GET_*`, and Yama's `PR_SET_PTRACER`, which reads no other
   argument: 0 clears it, `PR_SET_PTRACER_ANY` (or -1 as an `int`) lets any
   process attach, and another value, taken as an `int`, names a task in the
   caller's PID namespace (`EINVAL` for none) whose process, and its

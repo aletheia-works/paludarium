@@ -1246,6 +1246,10 @@ pub struct ThreadState {
     /// `true`), as also for an install of guards that has to start again
     /// ([`syscalls::restart_guard_install`]). Taken with `restart`.
     pub(crate) seccomp_restart: Option<bool>,
+    /// PR_SET_NO_NEW_PRIVS, which Linux keeps per task: set by the thread
+    /// (or by a TSYNC of another that has it, [`ThreadGroup::no_new_privs`]),
+    /// copied by a thread or process it makes, kept by exec, never cleared.
+    pub(crate) no_new_privs: bool,
     /// What the thread keeps of ptrace ([`ptrace::Local`]).
     pub(crate) ptrace: ptrace::Local,
     /// The io_uring restrictions of the task (`task_struct.io_uring_restrict`),
@@ -1326,6 +1330,7 @@ struct Published {
     /// Its mode and filters, by identity, so that a `seccomp` or `prctl`
     /// that changes them publishes them.
     seccomp: seccomp::Seccomp,
+    no_new_privs: bool,
 }
 
 impl Kernel {
@@ -1838,6 +1843,7 @@ impl Kernel {
                 && p.credentials == state.credentials
                 && p.personality == state.personality
                 && p.seccomp == state.seccomp
+                && p.no_new_privs == state.no_new_privs
         }) {
             return;
         }
@@ -1852,6 +1858,7 @@ impl Kernel {
                 memory: Some(mem.view()),
                 files: self.files.view(),
                 seccomp: (state.seccomp.mode, state.seccomp.filters()),
+                no_new_privs: state.no_new_privs,
                 personality: state.personality,
             },
         );
@@ -1864,6 +1871,7 @@ impl Kernel {
             credentials: state.credentials.clone(),
             personality: state.personality,
             seccomp: state.seccomp.clone(),
+            no_new_privs: state.no_new_privs,
         });
     }
 
@@ -2770,6 +2778,7 @@ impl Kernel {
     fn system_call(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         self.sync_actions(thread);
         self.group.take_landlock(&mut thread.state.credentials);
+        thread.state.no_new_privs |= self.group.no_new_privs();
         // Before the call queues a signal itself (a fault, SIGPIPE, tgkill
         // to itself), so that it does not merge into a discarded one.
         self.group.apply_discards(&mut thread.state);

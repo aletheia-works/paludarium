@@ -5423,7 +5423,13 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ページにかかると、そのページの前までを書き、`count` を 0 のまま `EFAULT` になります。ハッシュは
   `out_batch` を `count` の前に、配列は後に書きます。`BPF_OBJ_GET_INFO_BY_FD` は
   マップの `struct bpf_map_info` を求められた長さまで返します（ディスクリプタがなければ
-  `EBADFD`、マップでなければ `EINVAL`）。どのマップにもマシンの ID があり、Linux の
+  `EBADFD`、マップでなければ `EINVAL`）。そのとき呼び出し側の構造体をその長さまで先に読み込むので、
+  マップが何も持たないフィールド（マップの BTF、オフロード先のデバイス）は呼び出し側のバイトのままで
+  （`btf_vmlinux_value_type_id` は別で、0 になります）、
+  マップされていないページにかかる構造体は何も書かずに `EFAULT` になります。`LOOKUP_ELEM` や
+  `LOOKUP_AND_DELETE_ELEM` の値、`GET_NEXT_KEY` のキーがマップされていないページにかかるときも、
+  そのページの前までを書いて `EFAULT` になります。`LOOKUP_AND_DELETE_ELEM` はそのとき要素を
+  もう取り出しています。どのマップにもマシンの ID があり、Linux の
   `idr_alloc_cyclic` と同じく 1 から順に渡され、マップの最後の参照がなくなると空きます。
   `BPF_MAP_GET_NEXT_ID` は `start_id` より後の最初の ID を返し（最後より後は `ENOENT`、
   `INT_MAX` からは `EINVAL`）、`BPF_MAP_GET_FD_BY_ID` はマップの新しい close-on-exec の
@@ -6206,7 +6212,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
   見てください）、
-  `PR_SET_NO_NEW_PRIVS`、`PR_SET_SECCOMP`（下の seccomp を見てください）と、
+  `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
+  `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
+  `LANDLOCK_RESTRICT_SELF_TSYNC` は、ほかのすべてのスレッドにも与えます。
+  `/proc/<pid>/task/<tid>/status` はスレッドごとの値を示します）、`PR_SET_SECCOMP`（下の seccomp を見てください）と、
   それぞれの `PR_GET_*`、そして Yama の `PR_SET_PTRACER` に対応します。`PR_SET_PTRACER` は
   ほかの引数を読みません。0 で消え、`PR_SET_PTRACER_ANY`（`int` として -1 も同じ）でどの
   プロセスもアタッチできるようになります。ほかの値は `int` として、呼び出し元の PID 名前空間の

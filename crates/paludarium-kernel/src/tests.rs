@@ -3262,6 +3262,37 @@ fn prctl_keeps_death_signal_dumpable_and_no_new_privs() {
     assert_eq!(f.ret(157, &[9999]), errno(Errno::EINVAL));
 }
 #[test]
+fn no_new_privs_is_the_tasks_until_a_tsync_gives_it_to_every_one() {
+    let mut f = fixture();
+    let fresh = |f: &mut Fixture| {
+        let own = std::mem::replace(
+            &mut f.thread.state,
+            ThreadState {
+                pid: 1,
+                ..ThreadState::default()
+            },
+        );
+        let seen = f.ret(157, &[39, 0, 0, 0, 0]);
+        f.thread.state = own;
+        seen
+    };
+    assert_eq!(f.ret(157, &[38, 1, 0, 0, 0]), 0);
+    assert_eq!(f.ret(157, &[39, 0, 0, 0, 0]), 1);
+    // Another task's state, without the flag, does not have it.
+    assert_eq!(fresh(&mut f), 0);
+    // A filter that allows everything, with SECCOMP_FILTER_FLAG_TSYNC, by
+    // the task that has it gives it to every task as it next enters.
+    f.mem
+        .write(GuestAddr(DATA), &[6, 0, 0, 0, 0, 0, 0xff, 0x7f])
+        .unwrap();
+    let mut fprog = [0u8; 16];
+    fprog[0] = 1;
+    fprog[8..].copy_from_slice(&DATA.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x100), &fprog).unwrap();
+    assert_eq!(f.ret(317, &[1, 1, DATA + 0x100]), 0);
+    assert_eq!(fresh(&mut f), 1);
+}
+#[test]
 fn statfs_and_the_generated_mount_table() {
     let mut f = fixture();
     let (path, buf, mounts, empty) = (DATA, DATA + 0x100, DATA + 0x200, DATA + 0x240);
@@ -15898,6 +15929,81 @@ fn bpf_logs_and_batches_write_up_to_the_page_that_faults() {
         (errno(Errno::EFAULT), 0)
     );
     assert_eq!(read(&f, end - 4, 4), [70, 0, 0, 0]);
+}
+/// A lookup, a next key, a lookup and delete and a map's info write what
+/// they can before the page that faults, and are `EFAULT`.
+#[test]
+fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let (key, value, attr, end) = (DATA + 0x100, DATA + 0x108, DATA + 0x200, DATA + 0x2000);
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    let elem = |f: &mut Fixture, cmd: u64, map: u64, key: u64, value: u64| {
+        let mut a = [0u8; 32];
+        a[0..4].copy_from_slice(&(map as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&key.to_le_bytes());
+        a[16..24].copy_from_slice(&value.to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        f.ret(321, &[cmd, attr, 32])
+    };
+    let hash = create_map(&mut f, 1, 4, 8, 1, 0);
+    f.mem.write(GuestAddr(key), &7u32.to_le_bytes()).unwrap();
+    f.mem
+        .write(GuestAddr(value), &0x0102_0304_0506_0708u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(elem(&mut f, 2, hash, key, value), 0);
+    // BPF_MAP_LOOKUP_ELEM: the value's first half, before the page.
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(elem(&mut f, 1, hash, key, end - 4), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 4, 4), [8, 7, 6, 5]);
+    // A value whose first byte is past the page: nothing, and EFAULT.
+    assert_eq!(elem(&mut f, 1, hash, key, end), errno(Errno::EFAULT));
+    // A key it does not hold is ENOENT, and nothing is written.
+    f.mem
+        .write(GuestAddr(key + 4), &9u32.to_le_bytes())
+        .unwrap();
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(
+        elem(&mut f, 1, hash, key + 4, end - 4),
+        errno(Errno::ENOENT)
+    );
+    assert_eq!(read(&f, end - 4, 4), [0xee; 4]);
+    // BPF_MAP_GET_NEXT_KEY from none: the first key's half.
+    f.mem.write(GuestAddr(end - 2), &[0xee; 2]).unwrap();
+    assert_eq!(elem(&mut f, 4, hash, 0, end - 2), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 2, 2), [7, 0]);
+    // BPF_OBJ_GET_INFO_BY_FD reads the caller's info in first, so one that
+    // runs into the page is EFAULT with nothing written; a field the map
+    // has nothing for keeps the caller's bytes.
+    let whole = DATA + 0x400;
+    let info = |f: &mut Fixture, len: u32, at: u64| {
+        let mut a = [0u8; 16];
+        a[0..4].copy_from_slice(&(hash as u32).to_le_bytes());
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a[8..16].copy_from_slice(&at.to_le_bytes());
+        f.mem.write(GuestAddr(attr), &a).unwrap();
+        f.ret(321, &[15, attr, 16])
+    };
+    f.mem.write(GuestAddr(whole), &[0x5a; 88]).unwrap();
+    assert_eq!(info(&mut f, 88, whole), 0);
+    let text = read(&f, whole, 88);
+    assert_eq!(text[0..4], 1u32.to_le_bytes());
+    assert_eq!(text[40..44], [0x5a; 4]);
+    assert_eq!(text[44..48], [0; 4]);
+    assert_eq!(text[48..80], [0x5a; 32]);
+    assert_eq!(text[80..88], [0; 8]);
+    f.mem.write(GuestAddr(end - 12), &[0xee; 12]).unwrap();
+    assert_eq!(info(&mut f, 40, end - 12), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 12, 12), [0xee; 12]);
+    assert_eq!(read(&f, attr + 4, 4), 40u32.to_le_bytes());
+    // BPF_MAP_LOOKUP_AND_DELETE_ELEM: the value's half, and it is gone.
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(elem(&mut f, 21, hash, key, end - 4), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 4, 4), [8, 7, 6, 5]);
+    assert_eq!(elem(&mut f, 1, hash, key, value), errno(Errno::ENOENT));
 }
 #[test]
 fn prctl_task_perf_events_take_any_arguments() {

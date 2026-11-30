@@ -1987,8 +1987,8 @@ fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     c.mem.write(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT)
 }
 
-/// A batch's `copy_to_user`: the bytes up to the page that faults are
-/// written, and then it is `EFAULT`.
+/// A `copy_to_user`: the bytes up to the page that faults are written, and
+/// then it is `EFAULT`. (`write` is a `put_user`, whole or not at all.)
 fn copy_partly(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     if c.copy_out(at, bytes) < bytes.len() {
         return Err(Errno::EFAULT);
@@ -2017,16 +2017,21 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// Writes the value `key` holds at `at`: `ENOENT` for none, then `EFAULT`
-/// where it cannot go, which is checked before the value is made, so that a
-/// large array element that was never written costs nothing to refuse.
+/// Writes the value `key` holds at `at`: `ENOENT` for none, then the bytes
+/// up to the page that faults and `EFAULT`, as `map_lookup_elem`'s
+/// `copy_to_user`. A first byte that cannot be written is `EFAULT` before
+/// the value is made, as nothing of it would be written, so that a large
+/// array element that was never written costs nothing to refuse; past
+/// `holds`, making it fails for no map that comes here.
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
-    c.mem
-        .check_write(GuestAddr(at), map.value_size as usize)
-        .map_err(|_| Errno::EFAULT)?;
+    if map.value_size > 0 {
+        c.mem
+            .check_write(GuestAddr(at), 1)
+            .map_err(|_| Errno::EFAULT)?;
+    }
     let value = map.get(key)?;
-    write(c, at, &value)
+    copy_partly(c, at, &value)
 }
 
 /// `BPF_MAP_UPDATE_ELEM`, as Linux's `map_update_elem`.
@@ -2067,7 +2072,7 @@ fn next_key(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         at => Some(read_key(c, &map, at)?),
     };
     let next = map.next(key.as_deref())?;
-    write(c, word(attr, 16), &next)?;
+    copy_partly(c, word(attr, 16), &next)?;
     Ok(0)
 }
 
@@ -2095,7 +2100,7 @@ fn lookup_and_delete(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     } else {
         return Err(ENOTSUPP);
     };
-    write(c, word(attr, 16), &value)?;
+    copy_partly(c, word(attr, 16), &value)?;
     Ok(0)
 }
 
@@ -2331,7 +2336,8 @@ fn hash_lookup_batch(
 /// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`:
 /// no descriptor is `EBADFD`, one of no map `EINVAL`; bytes past
 /// `struct bpf_map_info` that are not 0, or more than a page, are `E2BIG`;
-/// the structure, up to the length asked for, and that length go back.
+/// the caller's structure is read in, up to the length asked for, and
+/// what the map fills in goes back over it, with that length.
 fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     /// `offsetofend(struct bpf_map_info, hash_size)`, and its size.
     const KNOWN: usize = 100;
@@ -2357,19 +2363,13 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         }
     }
     let len = len.min(SIZE);
+    // The caller's info is read in first, up to the length: a field it
+    // gives nothing for keeps what the caller put there.
     let mut info = [0u8; SIZE];
-    if len >= 96 {
-        c.mem
-            .read(GuestAddr(uinfo.wrapping_add(88)), &mut info[88..96])
-            .map_err(|_| Errno::EFAULT)?;
-    }
-    if len >= KNOWN {
-        c.mem
-            .read(GuestAddr(uinfo.wrapping_add(96)), &mut info[96..100])
-            .map_err(|_| Errno::EFAULT)?;
-    }
+    c.mem
+        .read(GuestAddr(uinfo), &mut info[..len])
+        .map_err(|_| Errno::EFAULT)?;
     let (hash, hash_size) = (word(&info, 88), half(&info, 96));
-    info.fill(0);
     let fields = [
         map.kind,
         map.id,
@@ -2382,12 +2382,15 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         info[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
     }
     info[24..40].copy_from_slice(&map.name);
+    // `btf_vmlinux_value_type_id` is written whatever the map is: 0, as no
+    // map here is a struct_ops one.
+    info[44..48].fill(0);
     info[80..88].copy_from_slice(&map.extra.to_le_bytes());
     // A map's SHA-256 (`map_get_hash`) is not made here.
     if hash != 0 || hash_size != 0 {
         return Err(Errno::EINVAL);
     }
-    write(c, uinfo, &info[..len])?;
+    copy_partly(c, uinfo, &info[..len])?;
     write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
     Ok(0)
 }

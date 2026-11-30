@@ -821,8 +821,7 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
 /// (the check in its `syscalls.c` after 7.0, which the runner's kernel has).
 pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CAP_SYS_ADMIN: u64 = 1 << 21;
-    let no_new_privs = c.processes.status_of(c.process.pid).2;
-    if !no_new_privs && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
+    if !c.process.no_new_privs && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
         return Err(Errno::EPERM);
     }
     let flags = a[1] as u32;
@@ -833,6 +832,9 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         if flags & RESTRICT_SELF_TSYNC != 0 {
             let domain = c.process.credentials.landlock.clone();
             c.process.credentials.landlock_sync = c.group.sync_landlock(&domain);
+            if c.process.no_new_privs {
+                c.group.sync_no_new_privs();
+            }
         }
         return Ok(0);
     }
@@ -890,6 +892,9 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         // kernel, as Linux's task works do before they return to it; what
         // others see of them changes now.
         c.process.credentials.landlock_sync = c.group.sync_landlock(&domain);
+        if c.process.no_new_privs {
+            c.group.sync_no_new_privs();
+        }
     }
     c.process.credentials.landlock = domain;
     c.group

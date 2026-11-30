@@ -87,6 +87,10 @@ pub struct ThreadGroup {
     /// The last `LANDLOCK_RESTRICT_SELF_TSYNC`: its number and the domain
     /// every thread takes when it next enters the kernel.
     landlock_syncs: AtomicU64,
+    /// Whether a `SECCOMP_FILTER_FLAG_TSYNC` or a
+    /// `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread with PR_SET_NO_NEW_PRIVS
+    /// gave it to every thread ([`Self::no_new_privs`]).
+    no_new_privs: std::sync::atomic::AtomicBool,
     landlock_sync: Mutex<crate::landlock::Landlock>,
     /// Every thread's seccomp state, for `SECCOMP_FILTER_FLAG_TSYNC`, and
     /// how many of those there have been, which a thread entering the
@@ -262,6 +266,8 @@ pub(crate) struct PublicThread {
     pub files: crate::files::FilesView,
     /// Its seccomp mode and number of filters.
     pub seccomp: (u8, u32),
+    /// Its PR_SET_NO_NEW_PRIVS ([`crate::ThreadState::no_new_privs`]).
+    pub no_new_privs: bool,
     /// Its execution domain and flags (`personality`).
     pub personality: u32,
 }
@@ -288,6 +294,7 @@ impl Default for ThreadGroup {
             namespaces: Mutex::default(),
             first_namespaces: Arc::default(),
             landlock_syncs: AtomicU64::new(0),
+            no_new_privs: std::sync::atomic::AtomicBool::new(false),
             landlock_sync: Mutex::default(),
             seccomp: Mutex::default(),
             seccomp_syncs: AtomicU64::new(0),
@@ -1892,6 +1899,18 @@ impl ThreadGroup {
             ids.landlock = domain.clone();
         }
         self.landlock_syncs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    /// A TSYNC (seccomp's or Landlock's) of a thread with
+    /// PR_SET_NO_NEW_PRIVS gives it to every other thread of the group, as
+    /// Linux's `seccomp_sync_threads` and Landlock's task works set it.
+    pub(crate) fn sync_no_new_privs(&self) {
+        self.no_new_privs.store(true, Ordering::SeqCst);
+    }
+    /// Whether a TSYNC gave every thread PR_SET_NO_NEW_PRIVS: a thread takes
+    /// it as it enters the kernel, and `/proc` shows it of each thread at
+    /// once. A thread made since has it from its maker, which had it.
+    pub(crate) fn no_new_privs(&self) -> bool {
+        self.no_new_privs.load(Ordering::SeqCst)
     }
     /// A thread entering the kernel takes the domain of a
     /// `LANDLOCK_RESTRICT_SELF_TSYNC` it has not taken yet, as Linux's task

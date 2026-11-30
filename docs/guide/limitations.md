@@ -442,11 +442,12 @@ verified.
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
-  `bpf`'s test runs, verifier log and map batches, AF_UNIX sockets'
-  `getsockopt`, and the data, addresses and control messages of their
-  `recv`, `recvfrom` and `recvmsg` write the part before the page that
-  faults, as Linux's `copy_to_user` does. So do `read`, `readv`, `pread64` and `preadv` of a
-  pipe or a regular file, `/proc`'s included, giving the bytes copied and
+  `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
+  deletes and batches, AF_UNIX sockets' `getsockopt`, and the data,
+  addresses and control messages of their `recv`, `recvfrom` and `recvmsg`
+  write the part before the page that faults, as Linux's `copy_to_user`
+  does. So do `read`, `readv`, `pread64` and `preadv` of a pipe or a
+  regular file, `/proc`'s included, giving the bytes copied and
   moving the file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
   `EFAULT` before reading and keep their position. When nothing fits, a

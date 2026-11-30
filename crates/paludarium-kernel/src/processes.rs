@@ -117,9 +117,8 @@ struct Entry {
     /// The IDs of the last of its threads to exit, which its children's
     /// parent-death signals come from.
     last_thread: Option<(u32, TaskIds)>,
-    /// PR_SET_DUMPABLE and PR_SET_NO_NEW_PRIVS, recorded for PR_GET_*.
+    /// PR_SET_DUMPABLE, recorded for PR_GET_DUMPABLE.
     dumpable: Dumpable,
-    no_new_privs: bool,
     /// The user namespace its program runs in, where a reader of an
     /// undumpable process needs `CAP_SYS_PTRACE` (Linux's
     /// `exec_state->user_ns`): set at exec, kept across fork.
@@ -328,7 +327,6 @@ pub(crate) struct ProcessView {
     pub queue_limit: u64,
     /// The resource limits, soft and hard, which `/proc/<pid>/limits` shows.
     pub limits: [(u64, u64); RLIMITS],
-    pub no_new_privs: bool,
     pub dumpable: Dumpable,
     /// The user namespace its program runs in ([`Entry::exec_user`]).
     pub exec_user: crate::users::UserNs,
@@ -469,7 +467,6 @@ impl Processes {
                     death_signals: BTreeMap::new(),
                     last_thread: None,
                     dumpable: Dumpable::User,
-                    no_new_privs: false,
                     exec_user: crate::users::UserNs::default(),
                     stop_report: None,
                     continue_report: false,
@@ -704,14 +701,14 @@ impl Processes {
         space: Arc<Namespace>,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let (pgid, sid, limits, (dumpable, exec_user), (no_new_privs, oom), terminal) =
+        let (pgid, sid, limits, (dumpable, exec_user), oom, terminal) =
             entries.get(&parent).map_or(
                 (
                     pid,
                     0,
                     DEFAULT_LIMITS,
                     (Dumpable::User, Default::default()),
-                    (false, (0, 0)),
+                    (0, 0),
                     None,
                 ),
                 |p| {
@@ -720,7 +717,7 @@ impl Processes {
                         p.sid,
                         p.limits(),
                         (p.dumpable, p.exec_user.clone()),
-                        (p.no_new_privs, p.oom),
+                        p.oom,
                         p.terminal.clone(),
                     )
                 },
@@ -751,7 +748,6 @@ impl Processes {
                 death_signals: BTreeMap::new(),
                 last_thread: None,
                 dumpable,
-                no_new_privs,
                 exec_user,
                 stop_report: None,
                 continue_report: false,
@@ -808,14 +804,6 @@ impl Processes {
                 Ok(None)
             }
             37 => Ok(Some(i32::from(entry.subreaper))),
-            // PR_SET_NO_NEW_PRIVS (only to 1, for good), PR_GET_NO_NEW_PRIVS
-            38 if a[1] == 1 && a[2] == 0 && a[3] == 0 && a[4] == 0 => {
-                entry.no_new_privs = true;
-                Ok(None)
-            }
-            39 if a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 => {
-                Ok(Some(i32::from(entry.no_new_privs)))
-            }
             _ => Err(Errno::EINVAL),
         }
     }
@@ -1442,14 +1430,6 @@ impl Processes {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.get(&pid).map_or(0, |entry| entry.children_cpu)
     }
-    /// What `/proc/self/status` shows of `pid`: its parent, its
-    /// RLIMIT_SIGPENDING soft limit and PR_SET_NO_NEW_PRIVS.
-    pub(crate) fn status_of(&self, pid: u32) -> (u32, u64, bool) {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.get(&pid).map_or((0, 4096, false), |entry| {
-            (entry.parent, entry.limits[11].0, entry.no_new_privs)
-        })
-    }
     /// The live process that thread `tid` is in.
     pub(crate) fn thread_leader(&self, tid: u32) -> Option<u32> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1531,7 +1511,6 @@ impl Processes {
             rss_limit: entry.limits[5].0,
             queue_limit: entry.limits[11].0,
             limits: entry.limits(),
-            no_new_privs: entry.no_new_privs,
             dumpable: entry.dumpable,
             exec_user: entry.exec_user.clone(),
             zombie: entry.status.is_some(),
@@ -3350,6 +3329,15 @@ impl Kernel {
                 return Ok(0);
             }
             30 => return Ok(self.group.sched(thread.tid).slack),
+            // PR_SET_NO_NEW_PRIVS (only to 1, for good) and
+            // PR_GET_NO_NEW_PRIVS, the calling task's.
+            38 if a[1] == 1 && a[2] == 0 && a[3] == 0 && a[4] == 0 => {
+                thread.state.no_new_privs = true;
+                return Ok(0);
+            }
+            39 if a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 => {
+                return Ok(u64::from(thread.state.no_new_privs));
+            }
             // PR_GET_SECCOMP, PR_SET_SECCOMP
             21 => return Ok(crate::seccomp::mode(&thread.state)),
             22 => {
@@ -3359,7 +3347,6 @@ impl Kernel {
                         tid: thread.tid,
                         mem,
                         group: &self.group,
-                        processes: &self.processes,
                         files: None,
                     },
                     a[1],
@@ -5653,7 +5640,7 @@ impl Kernel {
                 return Err(error);
             }
         };
-        let (_, _, no_new_privs) = self.processes.status_of(self.process.pid);
+        let no_new_privs = thread.state.no_new_privs;
         // `mnt_may_suid`: the file that runs (a script's interpreter, as
         // Linux's `bprm_creds_from_file` takes `bprm->file`) on a `nosuid`
         // mount, or on a superblock of a user namespace the caller is not
@@ -5929,6 +5916,8 @@ impl Kernel {
             // exec keeps the seccomp mode and filters.
             seccomp: std::mem::take(&mut thread.state.seccomp),
             seccomp_sync: thread.state.seccomp_sync,
+            // And PR_SET_NO_NEW_PRIVS, which nothing clears.
+            no_new_privs: thread.state.no_new_privs,
             // And the task's ptrace state: the call it is in, its ID before,
             // the syscall-exit stop to come.
             ptrace: std::mem::take(&mut thread.state.ptrace),

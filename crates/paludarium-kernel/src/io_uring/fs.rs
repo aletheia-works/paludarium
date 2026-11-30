@@ -1,8 +1,10 @@
 //! io_uring's file requests, as Linux's `io_uring/openclose.c`, `fs.c`,
-//! `statx.c`, `sync.c`, `truncate.c` and `advise.c` have them:
+//! `statx.c`, `sync.c`, `truncate.c`, `advise.c` and `xattr.c` have them:
 //! `IORING_OP_OPENAT`, `_OPENAT2`, `_CLOSE`, `_STATX`, `_FALLOCATE`,
 //! `_FADVISE`, `_MADVISE`, `_RENAMEAT`, `_UNLINKAT`, `_MKDIRAT`,
-//! `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE` and `_PIPE`.
+//! `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`, `_SYNC_FILE_RANGE`,
+//! `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR` and
+//! `_FIXED_FD_INSTALL`.
 //!
 //! Each runs as the call it stands for does. Linux runs most of them in a
 //! worker, so there its completion may come after a later request's; here
@@ -28,8 +30,14 @@ pub(super) const OP_SYMLINKAT: u8 = 38;
 pub(super) const OP_LINKAT: u8 = 39;
 pub(super) const OP_FTRUNCATE: u8 = 55;
 pub(super) const OP_PIPE: u8 = 62;
+pub(super) const OP_SYNC_FILE_RANGE: u8 = 8;
+pub(super) const OP_FSETXATTR: u8 = 41;
+pub(super) const OP_SETXATTR: u8 = 42;
+pub(super) const OP_FGETXATTR: u8 = 43;
+pub(super) const OP_GETXATTR: u8 = 44;
+pub(super) const OP_FIXED_FD_INSTALL: u8 = 54;
 
-pub(super) const OPS: [u8; 14] = [
+pub(super) const OPS: [u8; 20] = [
     OP_FALLOCATE,
     OP_OPENAT,
     OP_CLOSE,
@@ -44,6 +52,12 @@ pub(super) const OPS: [u8; 14] = [
     OP_LINKAT,
     OP_FTRUNCATE,
     OP_PIPE,
+    OP_SYNC_FILE_RANGE,
+    OP_FSETXATTR,
+    OP_SETXATTR,
+    OP_FGETXATTR,
+    OP_GETXATTR,
+    OP_FIXED_FD_INSTALL,
 ];
 
 const AT_REMOVEDIR: u32 = 0x200;
@@ -57,6 +71,9 @@ const O_TMPFILE: u64 = 0o20000000;
 /// `VALID_OPEN_FLAGS`, and `O_PATH_FLAGS`.
 const VALID_OPEN_FLAGS: u64 = 0o37777703;
 const O_PATH_FLAGS: u64 = 0o200000 | 0o400000 | O_PATH | O_CLOEXEC;
+/// `IORING_FIXED_FD_NO_CLOEXEC`: the installed descriptor is not
+/// close-on-exec.
+const FIXED_FD_NO_CLOEXEC: u32 = 1;
 /// What `IORING_OP_PIPE` takes, as `pipe2`: `O_CLOEXEC`, `O_NONBLOCK`,
 /// `O_DIRECT` and `O_NOTIFICATION_PIPE`.
 const PIPE_FLAGS: u32 = 0o2000000 | 0o4000 | 0o40000 | 0o200;
@@ -109,6 +126,19 @@ enum Op {
         at: u64,
         flags: u32,
         slot: u32,
+    },
+    /// `fsetxattr` (`set`) or `fgetxattr` of an open file: the name, the
+    /// value, the size and `fsetxattr`'s flags.
+    Xattr {
+        set: bool,
+        fd: i32,
+        fixed: bool,
+        a: [u64; 4],
+    },
+    /// A registered slot's file, which goes in a descriptor.
+    Install {
+        slot: i32,
+        cloexec: bool,
     },
 }
 
@@ -245,6 +275,63 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
                 a: [off, length, u64::from(rw_flags)],
             }
         }
+        // `io_sfr_prep`: then `sync_file_range` of the file, its length
+        // 32 bits.
+        OP_SYNC_FILE_RANGE => {
+            if addr != 0 || buf_index != 0 || file_index != 0 {
+                return Err(Errno::EINVAL);
+            }
+            Op::File {
+                op: opcode,
+                fd,
+                fixed,
+                a: [off, u64::from(len), u64::from(rw_flags)],
+            }
+        }
+        // `io_fsetxattr_prep` and `io_fgetxattr_prep`: `fgetxattr`'s flags
+        // (`EINVAL`), then the call on the file, a registered one too.
+        OP_FSETXATTR | OP_FGETXATTR => {
+            let set = opcode == OP_FSETXATTR;
+            if !set && rw_flags != 0 {
+                return Err(Errno::EINVAL);
+            }
+            Op::Xattr {
+                set,
+                fd,
+                fixed,
+                a: [addr, off, u64::from(len), u64::from(rw_flags)],
+            }
+        }
+        // `io_setxattr_prep` and `io_getxattr_prep`: no registered file
+        // (`EBADF`), `getxattr`'s flags (`EINVAL`), then `setxattr` and
+        // `getxattr` of the path at `addr3`, which follow a last link.
+        OP_SETXATTR | OP_GETXATTR => {
+            on_path()?;
+            let set = opcode == OP_SETXATTR;
+            if !set && rw_flags != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let a = [addr3, addr, off, u64::from(len), u64::from(rw_flags), 0];
+            call(if set { 188 } else { 191 }, a, [Some(addr3), None], false)
+        }
+        // `io_install_fixed_fd_prep`: a registered file only (`EBADF`), its
+        // flags (`EINVAL`), and not with a personality (`EPERM`).
+        OP_FIXED_FD_INSTALL => {
+            unused(off != 0 || addr != 0 || len != 0 || file_index != 0 || addr3 != 0)?;
+            if !fixed {
+                return Err(Errno::EBADF);
+            }
+            if rw_flags & !FIXED_FD_NO_CLOEXEC != 0 {
+                return Err(Errno::EINVAL);
+            }
+            if u16_at(sqe, 42) != 0 {
+                return Err(Errno::EPERM);
+            }
+            Op::Install {
+                slot: fd,
+                cloexec: rw_flags & FIXED_FD_NO_CLOEXEC == 0,
+            }
+        }
         // `io_pipe_prep`: its `buf_index` and `len` are not looked at.
         OP_PIPE => {
             if fd != 0 || off != 0 || addr3 != 0 || rw_flags & !PIPE_FLAGS != 0 {
@@ -310,7 +397,12 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
                 fs.names.push((*at, read));
             }
         }
-        Op::Close { .. } | Op::File { .. } | Op::Madvise { .. } | Op::Pipe { .. } => {}
+        Op::Close { .. }
+        | Op::File { .. }
+        | Op::Madvise { .. }
+        | Op::Pipe { .. }
+        | Op::Xattr { .. }
+        | Op::Install { .. } => {}
     }
     Ok(())
 }
@@ -324,8 +416,8 @@ fn name(c: &Context<'_>, at: u64, empty: bool) -> Result<Vec<u8>, Errno> {
 }
 
 /// Runs a file request, and says whether it fails its link: only an open, a
-/// close, an `IORING_OP_FADVISE`, a pipe and a file that is not found do
-/// (`req_set_fail`).
+/// close, an `IORING_OP_FADVISE`, a pipe, an install and a file that is not
+/// found do (`req_set_fail`).
 pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
     let res = |r: Result<u64, Errno>| r.map_or_else(|e| -e.0, |v| v as i32);
     match &fs.op {
@@ -355,6 +447,32 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
             let done = crate::files::with_names(&fs.names, || crate::files::run(c, *number, *a));
             (res(done), false)
         }
+        // `io_fsetxattr` and `io_fgetxattr` fail no link but for a file
+        // they do not find.
+        &Op::Xattr { set, fd, fixed, a } => {
+            let found = match file_of(c, ring, fd, fixed) {
+                Ok(found) => found,
+                Err(e) => return (-e.0, true),
+            };
+            let done = if set {
+                crate::files::fsetxattr_open(c, &found, a)
+            } else {
+                crate::files::fgetxattr_open(c, &found, [a[0], a[1], a[2]])
+            };
+            (res(done), false)
+        }
+        // `io_install_fixed_fd`: `receive_fd`, a descriptor of the same open
+        // file with its own close-on-exec flag.
+        &Op::Install { slot, cloexec } => {
+            let done = match file_of(c, ring, slot, true) {
+                Ok(found) => res(c
+                    .files
+                    .allocate(found.received(cloexec), 0, c.group.nofile())
+                    .map(u64::from)),
+                Err(e) => -e.0,
+            };
+            (done, done < 0)
+        }
         &Op::Pipe { at, flags, slot } => {
             let done = res(pipe(c, ring, at, flags, slot));
             (done, done < 0)
@@ -381,6 +499,10 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
                     if done.is_ok() {
                         crate::files::notify_open(c, &found, crate::inotify::MODIFY);
                     }
+                    (res(done), false)
+                }
+                OP_SYNC_FILE_RANGE => {
+                    let done = crate::files::sync_file_range_open(&found.file, a[0], a[1], a[2]);
                     (res(done), false)
                 }
                 _ => (res(crate::files::ftruncate_open(c, &found, a[0])), false),

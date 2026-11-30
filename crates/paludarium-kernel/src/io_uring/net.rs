@@ -1,6 +1,6 @@
 //! io_uring's socket requests, as Linux's `io_uring/net.c`
-//! has them: `IORING_OP_SHUTDOWN`, `_SOCKET`, `_ACCEPT`, `_CONNECT`,
-//! `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`.
+//! has them: `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`,
+//! `_ACCEPT`, `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`.
 //!
 //! The preparation checks are Linux 7.0's, which the differential tests
 //! run on. A request is issued as Linux issues it inline, nonblocking
@@ -29,6 +29,8 @@ pub(super) const OP_SEND: u8 = 26;
 pub(super) const OP_RECV: u8 = 27;
 pub(super) const OP_SHUTDOWN: u8 = 34;
 pub(super) const OP_SOCKET: u8 = 45;
+pub(super) const OP_BIND: u8 = 56;
+pub(super) const OP_LISTEN: u8 = 57;
 
 /// `IORING_RECVSEND_*`, `IORING_RECV_MULTISHOT` and `IORING_SEND_*`, a send
 /// or receive's flags in its `ioprio`.
@@ -181,6 +183,11 @@ impl Net {
 enum Op {
     /// `how`, as `shutdown` takes it.
     Shutdown { how: u32 },
+    /// The address and its length, as `bind` takes them; the preparation
+    /// reads the address ([`prepare_memory`]).
+    Bind { addr: u64, len: u64 },
+    /// The backlog, as `listen` takes it.
+    Listen { backlog: u32 },
     Socket {
         domain: i32,
         kind: u32,
@@ -260,6 +267,20 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 return Err(Errno::EINVAL);
             }
             Op::Shutdown { how: len }
+        }
+        // `io_bind_prep`: the address's length is in `addr2`.
+        OP_BIND => {
+            if len != 0 || buf_index != 0 || rw_flags != 0 || file_index != 0 {
+                return Err(Errno::EINVAL);
+            }
+            Op::Bind { addr, len: off }
+        }
+        // `io_listen_prep`.
+        OP_LISTEN => {
+            if addr != 0 || buf_index != 0 || rw_flags != 0 || file_index != 0 || off != 0 {
+                return Err(Errno::EINVAL);
+            }
+            Op::Listen { backlog: len }
         }
         OP_SOCKET => {
             if addr != 0 || rw_flags != 0 || buf_index != 0 {
@@ -405,7 +426,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
 }
 
 /// What a socket request's preparation reads of the caller's memory: a
-/// connect's or a send's address (`move_addr_to_kernel`: longer than 128
+/// bind's, a connect's or a send's address (`move_addr_to_kernel`: longer than 128
 /// bytes or negative is `EINVAL`, one that cannot be read `EFAULT`), then
 /// a buffer that must be in the user half (`import_ubuf`, `EFAULT`), cut
 /// to `MAX_RW_COUNT`.
@@ -413,6 +434,10 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
     match &mut net.op {
         Op::Connect { addr, len, raw, .. } => {
             *raw = crate::inet::read_raw(c, *addr, *len)?;
+        }
+        // `bind`, as it issues, reads the same bytes again.
+        &mut Op::Bind { addr, len } => {
+            crate::inet::read_raw(c, addr, len)?;
         }
         &mut Op::Transfer {
             ref mut len,
@@ -571,6 +596,30 @@ pub(super) fn run(
                 &file,
             ));
             Issued::Done(res, 0, false)
+        }
+        // `io_bind` and `io_listen`: no socket is `ENOTSOCK`, then the call.
+        &mut Op::Bind { addr, len } => Issued::Done(
+            to_res(crate::sockets::route_file(
+                c,
+                49,
+                [0, addr, len, 0, 0, 0],
+                &file,
+            )),
+            0,
+            false,
+        ),
+        &mut Op::Listen { backlog } => {
+            let backlog = i64::from(backlog as i32) as u64;
+            Issued::Done(
+                to_res(crate::sockets::route_file(
+                    c,
+                    50,
+                    [0, backlog, 0, 0, 0, 0],
+                    &file,
+                )),
+                0,
+                false,
+            )
         }
         Op::Accept { .. } => accept(c, ring, net.polled, &net.op, &file),
         Op::Connect { .. } => connect(c, &mut net.op, &file),

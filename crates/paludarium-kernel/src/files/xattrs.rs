@@ -139,7 +139,10 @@ impl Target {
         Ok(Self::Path { path, follow, stat })
     }
     fn at_descriptor(c: &Context<'_>, fd: u64) -> Result<Self, Errno> {
-        let d = c.files.descriptor(fd)?;
+        Self::of(c.files.descriptor(fd)?)
+    }
+    /// An open file's: `EBADF` for an `O_PATH` one.
+    fn of(d: super::Descriptor) -> Result<Self, Errno> {
         if d.file.flags() & O_PATH != 0 {
             return Err(Errno::EBADF);
         }
@@ -522,6 +525,19 @@ fn args(c: &Context<'_>, addr: u64, size: u64) -> Result<[u64; 3], Errno> {
         u64::from_le_bytes(bytes)
     };
     Ok([field(0, 8), field(8, 4), field(12, 4)])
+}
+
+/// `fgetxattr` of the open file `d`, which io_uring's
+/// `IORING_OP_FGETXATTR` may have from a registered slot: the name at
+/// `ptr`, the value to `addr`, `size` bytes at most.
+pub(crate) fn get_open(c: &Context<'_>, d: &super::Descriptor, a: [u64; 3]) -> Result<u64, Errno> {
+    get(c, |_| Target::of(d.clone()), a)
+}
+
+/// `fsetxattr` of the open file `d`, as [`get_open`] for
+/// `IORING_OP_FSETXATTR`: the name, the value, its size and the flags.
+pub(crate) fn set_open(c: &Context<'_>, d: &super::Descriptor, a: [u64; 4]) -> Result<u64, Errno> {
+    set(c, |_| Target::of(d.clone()), a)
 }
 
 /// `at_flags` of the `*xattrat` calls: only these two, or `EINVAL`.

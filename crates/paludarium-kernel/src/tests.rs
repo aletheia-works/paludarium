@@ -6132,9 +6132,9 @@ mod io_uring {
         assert_eq!(
             supported,
             [
-                0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 55, 59, 60, 61,
-                62
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44,
+                45, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -7685,6 +7685,78 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]), 0);
         submit(&mut f, 1);
         assert_eq!(count(&mut f), errno(Errno::EAGAIN));
+    }
+
+    #[test]
+    fn a_registered_file_goes_in_a_descriptor_and_sockets_bind_and_listen() {
+        const FIXED_FD_INSTALL: u8 = 54;
+        const BIND: u8 = 56;
+        const LISTEN: u8 = 57;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (files, addr) = (DATA + 0x300, DATA + 0x340);
+        let efd = f.ret(290, &[0, 0]);
+        let entry = |opcode: u8, fd: u64, fixed: bool| {
+            let mut e = rw(opcode, fd, 0, 0, 0);
+            e[1] = u8::from(fixed);
+            e
+        };
+        // Its checks: a registered file only, its flags, no personality.
+        assert_eq!(one(&mut f, &r, &entry(FIXED_FD_INSTALL, efd, false)), -9);
+        let mut flagged = entry(FIXED_FD_INSTALL, 0, true);
+        flagged[28] = 2;
+        assert_eq!(one(&mut f, &r, &flagged), -22);
+        let mut addressed = entry(FIXED_FD_INSTALL, 0, true);
+        addressed[16] = 1;
+        assert_eq!(one(&mut f, &r, &addressed), -22);
+        // An empty slot, then the eventfd, close-on-exec unless asked not.
+        f.mem
+            .write(
+                GuestAddr(files),
+                &[(efd as u32).to_le_bytes(), [0xff; 4]].concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(427, &[r.fd, 2, files, 2]), 0);
+        assert_eq!(one(&mut f, &r, &entry(FIXED_FD_INSTALL, 1, true)), -9);
+        let installed = one(&mut f, &r, &entry(FIXED_FD_INSTALL, 0, true));
+        assert!(installed > efd as i32, "{installed}");
+        assert_eq!(f.ret(1, &[installed as u64, addr, 0]), errno(Errno::EINVAL));
+        assert_eq!(f.ret(1, &[installed as u64, 0, 0]), errno(Errno::EINVAL));
+        assert_eq!(f.ret(72, &[installed as u64, 1]), 1);
+        let mut open = entry(FIXED_FD_INSTALL, 0, true);
+        open[28] = 1;
+        let kept = one(&mut f, &r, &open);
+        assert_eq!(f.ret(72, &[kept as u64, 1]), 0);
+        // The same open file: a write to one is read from the other.
+        f.mem.write(GuestAddr(addr), &3u64.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(1, &[kept as u64, addr, 8]), 8);
+        assert_eq!(f.ret(0, &[efd, addr, 8]), 8);
+        assert_eq!(bytes(&f, addr, 8), 3u64.to_le_bytes());
+        // A bind of an abstract AF_UNIX name, then a listen; checks and no
+        // socket (`ENOTSOCK`) as Linux has them.
+        let unix = f.ret(41, &[1, 1, 0]);
+        f.mem.write(GuestAddr(addr), &[1, 0, 0, b'u']).unwrap();
+        let bind = |fd: u64, len: u64| {
+            let mut e = rw(BIND, fd, len, addr, 0);
+            e[8..16].copy_from_slice(&len.to_le_bytes());
+            e
+        };
+        let mut lengthy = bind(unix, 4);
+        lengthy[24] = 1;
+        assert_eq!(one(&mut f, &r, &lengthy), -22);
+        assert_eq!(one(&mut f, &r, &bind(unix, 129)), -22);
+        assert_eq!(one(&mut f, &r, &bind(efd, 4)), -88);
+        assert_eq!(one(&mut f, &r, &bind(unix, 4)), 0);
+        let listen = |fd: u64, off: u64| {
+            let mut e = rw(LISTEN, fd, off, 0, 0);
+            e[24..28].copy_from_slice(&5u32.to_le_bytes());
+            e
+        };
+        assert_eq!(one(&mut f, &r, &listen(unix, 1)), -22);
+        assert_eq!(one(&mut f, &r, &listen(efd, 0)), -88);
+        assert_eq!(one(&mut f, &r, &listen(unix, 0)), 0);
+        // IORING_OP_SYNC_FILE_RANGE of an eventfd: `ESPIPE`, as `sync_file_range`.
+        assert_eq!(one(&mut f, &r, &rw(8, efd, 0, 0, 0)), -29);
     }
 
     #[test]

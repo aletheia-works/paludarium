@@ -815,10 +815,11 @@ verified.
   `_TIMEOUT_REMOVE`, `_LINK_TIMEOUT`, `IORING_OP_POLL_ADD`,
   `_POLL_REMOVE`, the file requests `IORING_OP_OPENAT`, `_OPENAT2`,
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
-  `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE` and
-  `_PIPE`, `IORING_OP_SPLICE` and `_TEE`, and the socket requests
-  `IORING_OP_SHUTDOWN`, `_SOCKET`, `_ACCEPT`, `_CONNECT`, `_SEND`,
-  `_RECV`, `_SENDMSG` and `_RECVMSG` run; the other operations, up to
+  `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
+  `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
+  and `_FIXED_FD_INSTALL`, `IORING_OP_SPLICE` and `_TEE`, and the socket
+  requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
@@ -847,7 +848,11 @@ verified.
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
-  a FIFO that may create it waits there. An `IORING_OP_SPLICE` or `_TEE`
+  a FIFO that may create it waits there. The xattr requests read their
+  name, and `_SETXATTR` and `_FSETXATTR` their value, as they run, where
+  Linux reads them as it prepares the request: a request before them in
+  their link that writes there changes what they use, and a bad name with
+  a bad descriptor gives `EBADF`, where Linux gives `EFAULT`. An `IORING_OP_SPLICE` or `_TEE`
   that waits is cancelled as a request that waits for its file, where Linux
   interrupts its worker, and a splice to a socket can wait there for part
   of it. A timeout expires at

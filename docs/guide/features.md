@@ -2040,10 +2040,11 @@ kernel.
   `_TIMEOUT_REMOVE` and `_LINK_TIMEOUT`, the polls `IORING_OP_POLL_ADD` and
   `_POLL_REMOVE`, the file requests `IORING_OP_OPENAT`, `_OPENAT2`,
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
-  `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE` and
-  `_PIPE`, `IORING_OP_SPLICE` and `_TEE`, and the socket requests
-  `IORING_OP_SHUTDOWN`, `_SOCKET`, `_ACCEPT`, `_CONNECT`, `_SEND`,
-  `_RECV`, `_SENDMSG` and `_RECVMSG`. The other operations, up to Linux
+  `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
+  `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
+  and `_FIXED_FD_INSTALL`, `IORING_OP_SPLICE` and `_TEE`, and the socket
+  requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
@@ -2263,8 +2264,11 @@ kernel.
   `user_data` (`IORING_POLL_UPDATE_USER_DATA`), with which it polls again.
 
 - The socket requests are Linux 7.0's (`io_uring/net.c`):
-  `IORING_OP_SHUTDOWN`, `_SOCKET`, `_ACCEPT`, `_CONNECT`, `_SEND`,
-  `_RECV`, `_SENDMSG` and `_RECVMSG`. The last two read their `msghdr` and
+  `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`. A bind reads its
+  address (its length in `addr2`) as it is prepared; both it and a listen
+  give `ENOTSOCK` for a file that is no socket, then what `bind` and
+  `listen` give. The last two read their `msghdr` and
   its iovecs as they are prepared (`io_msg_copy_hdr`: `EFAULT`, `EINVAL`,
   `EMSGSIZE`), so one that waits needs them no more. A receive with
   `MSG_WAITALL` whose message or ancillary data was cut fails its link.

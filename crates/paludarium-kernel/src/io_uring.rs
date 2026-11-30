@@ -11,9 +11,10 @@
 //! `IORING_OP_POLL_ADD` and `_POLL_REMOVE` ([`poll`]), the file requests
 //! `IORING_OP_OPENAT`, `_OPENAT2`, `_CLOSE`, `_STATX`, `_FALLOCATE`,
 //! `_FADVISE`, `_MADVISE`, `_RENAMEAT`, `_UNLINKAT`, `_MKDIRAT`,
-//! `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE` and `_PIPE` ([`fs`]), and the socket
-//! requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_ACCEPT`, `_CONNECT`,
-//! `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`, with multishot accepts and
+//! `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`, `_SYNC_FILE_RANGE`, the
+//! xattr requests and `_FIXED_FD_INSTALL` ([`fs`]), and the socket
+//! requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
+//! `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`, with multishot accepts and
 //! receives ([`net`]), and `IORING_OP_SPLICE` and `_TEE` ([`splice`]). The
 //! others answer
 //! `EOPNOTSUPP`, as on a Linux built without them, and
@@ -162,7 +163,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 31] = [
+const OPS: [u8; 33] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -187,6 +188,8 @@ const OPS: [u8; 31] = [
     net::OP_RECVMSG,
     net::OP_SHUTDOWN,
     net::OP_SOCKET,
+    net::OP_BIND,
+    net::OP_LISTEN,
     timeout::OP_TIMEOUT,
     timeout::OP_TIMEOUT_REMOVE,
     timeout::OP_LINK_TIMEOUT,
@@ -1485,6 +1488,8 @@ impl Ring {
             }
             net::OP_SHUTDOWN
             | net::OP_SOCKET
+            | net::OP_BIND
+            | net::OP_LISTEN
             | net::OP_ACCEPT
             | net::OP_CONNECT
             | net::OP_SEND

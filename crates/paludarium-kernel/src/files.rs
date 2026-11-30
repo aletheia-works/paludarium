@@ -12,6 +12,7 @@ use paludarium_vfs::{FileSystem, HostFs, MemFs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+pub(crate) use xattrs::{get_open as fgetxattr_open, set_open as fsetxattr_open};
 pub const NUMBERS: &[u64] = &[
     0, 2, 3, 4, 5, 6, 8, 17, 18, 19, 20, 21, 22, 32, 33, 40, 72, 73, 74, 75, 76, 77, 78, 79, 80,
     81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 132, 133, 136, 137, 138, 161, 162,
@@ -7152,25 +7153,33 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // file, a directory, a block device or a link). Its `stat` writes the
         // stores of shared mappings back to the file; what reaches the host's
         // file is the host's to write out, as for `write`.
-        277 => {
-            let file = io_descriptor(c, a[0])?;
-            let (offset, nbytes) = (a[1] as i64, a[2] as i64);
-            let end = offset.wrapping_add(nbytes);
-            if a[3] as u32 & !7 != 0 || offset < 0 || end < 0 || end < offset {
-                return Err(Errno::EINVAL);
-            }
-            if !matches!(
-                file.stat()?.mode & 0o170000,
-                0o100000 | 0o040000 | 0o060000 | 0o120000
-            ) {
-                return Err(Errno(29)); // ESPIPE
-            }
-            Ok(0)
-        }
+        277 => sync_file_range_open(&io_descriptor(c, a[0])?, a[1], a[2], a[3]),
         // fadvise64: a hint, checked as Linux checks it
         221 => fadvise(&io_descriptor(c, a[0])?, a[1], a[2], a[3]),
         _ => Err(Errno::ENOSYS),
     }
+}
+/// `sync_file_range` of an open file, after its descriptor (which
+/// io_uring's `IORING_OP_SYNC_FILE_RANGE` may have from a registered slot):
+/// the flags and the range (EINVAL), then the file's type (ESPIPE).
+pub(crate) fn sync_file_range_open(
+    file: &Arc<dyn FileHandle>,
+    offset: u64,
+    nbytes: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let (offset, nbytes) = (offset as i64, nbytes as i64);
+    let end = offset.wrapping_add(nbytes);
+    if flags as u32 & !7 != 0 || offset < 0 || end < 0 || end < offset {
+        return Err(Errno::EINVAL);
+    }
+    if !matches!(
+        file.stat()?.mode & 0o170000,
+        0o100000 | 0o040000 | 0o060000 | 0o120000
+    ) {
+        return Err(Errno(29)); // ESPIPE
+    }
+    Ok(0)
 }
 /// `do_ftruncate`.
 pub(crate) fn ftruncate_open(c: &mut Context<'_>, d: &Descriptor, len: u64) -> Result<u64, Errno> {

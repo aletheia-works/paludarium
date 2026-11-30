@@ -4101,7 +4101,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ディレクトリ、最後の名前が `.` か `..` であること（`EEXIST`、`EISDIR`、`EINVAL`、
   `ENOTEMPTY`、`EBUSY`）、名前を探すこと（procfs は持たない名前を見つけず `ENOENT`、ある
   名前を作るのは `EEXIST`）、末尾のスラッシュ（`ENOTDIR`、`EISDIR`）、ディレクトリに書く
-  許可の順で、最後は `EPERM` です。procfs と devpts にはそうした操作がないからです。`/proc`、
+  許可の順で、最後は `EPERM` です。procfs と devpts にはそうした操作がなく、ここでは `/dev` の
+  カーネル自身の名前もそうだからです（root が `/dev` に足す名前は、ほかのファイルシステムと同じく
+  進みます）。`/proc`、
   `/dev`、ほかのファイルシステムのあいだの `link` と `rename` は、まず `EXDEV` です。許可は
   procfs 自身のもので、プロセスとスレッドのディレクトリは変更できません（root も `EPERM`）。
   プロセスの `fd` には自分のスレッドが書けます。`/proc/sys` のディレクトリには誰も書けません

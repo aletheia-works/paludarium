@@ -4813,7 +4813,9 @@ kernel.
   lookup (procfs finds no name it does not have, `ENOENT`, where a name
   that is there is `EEXIST` to make), the trailing slash (`ENOTDIR`,
   `EISDIR`), the permission to write the directory and then `EPERM`, as
-  procfs and devpts have no such operation; `link` and `rename` between
+  procfs and devpts have no such operation, nor here the kernel's own
+  names in `/dev` (a name root adds there goes on as on any file system);
+  `link` and `rename` between
   `/proc`, `/dev` and another file system are `EXDEV` first. The
   permission is procfs's own: a process's and a thread's directory are
   immutable (`EPERM`, root's too), a process's `fd` lets its own threads

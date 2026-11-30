@@ -109,6 +109,7 @@ pub fn compiler_with(threshold: u16, background: bool) -> Option<Arc<dyn Compile
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod native {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,6 +142,39 @@ mod native {
     /// it, it forgets them all.
     const MAX_KEPT: usize = 1 << 16;
 
+    /// What compiling a block builds in, kept by each thread that compiles
+    /// for its next block: Cranelift's context, with the function in it, and
+    /// the frontend's. Their allocations then serve block after block.
+    pub(crate) struct Scratch {
+        context: cranelift_codegen::Context,
+        builder: cranelift_frontend::FunctionBuilderContext,
+        /// Set while a block is built in it: still set at the next, a build
+        /// panicked part way, and the scratch starts again new.
+        busy: bool,
+    }
+
+    impl Default for Scratch {
+        fn default() -> Self {
+            Self {
+                context: cranelift_codegen::Context::new(),
+                builder: cranelift_frontend::FunctionBuilderContext::new(),
+                busy: false,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Scratch {
+        /// Marks the scratch as a build that panicked part way left it.
+        pub(crate) fn interrupt(&mut self) {
+            self.busy = true;
+        }
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<Scratch> = RefCell::default();
+    }
+
     /// What compiles: shared with the thread that does.
     struct Machine {
         isa: OwnedTargetIsa,
@@ -157,15 +191,38 @@ mod native {
         /// The machine code of `forms`, `None` when Cranelift fails or the
         /// code would need relocating.
         fn machine_code(&self, forms: &[Form]) -> Option<Vec<u8>> {
-            let function = emit::function(forms, exec::helpers(), self.isa.frontend_config());
-            let mut context = cranelift_codegen::Context::for_function(function);
-            let compiled = context
-                .compile(&*self.isa, &mut ControlPlane::default())
-                .ok()?;
-            if !compiled.buffer.relocs().is_empty() {
-                return None;
+            SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+                Ok(mut scratch) => self.machine_code_in(forms, &mut scratch),
+                // Not reached: compiling compiles nothing else.
+                Err(_) => self.machine_code_in(forms, &mut Scratch::default()),
+            })
+        }
+
+        /// [`Self::machine_code`], built in `scratch`.
+        fn machine_code_in(&self, forms: &[Form], scratch: &mut Scratch) -> Option<Vec<u8>> {
+            if scratch.busy {
+                *scratch = Scratch::default();
             }
-            Some(compiled.code_buffer().to_vec())
+            scratch.busy = true;
+            scratch.context.clear();
+            emit::function(
+                forms,
+                exec::helpers(),
+                self.isa.frontend_config(),
+                &mut scratch.context.func,
+                &mut scratch.builder,
+            );
+            let code = match scratch
+                .context
+                .compile(&*self.isa, &mut ControlPlane::default())
+            {
+                Ok(compiled) if compiled.buffer.relocs().is_empty() => {
+                    Some(compiled.code_buffer().to_vec())
+                }
+                _ => None,
+            };
+            scratch.busy = false;
+            code
         }
 
         /// Compiles `forms` into `block`.
@@ -332,6 +389,17 @@ mod native {
         #[cfg(test)]
         pub(crate) fn machine_code(&self, forms: &[Form]) -> Option<Vec<u8>> {
             self.machine.machine_code(forms)
+        }
+
+        /// The machine code of `forms` built in `scratch`, which a test
+        /// makes new or keeps.
+        #[cfg(test)]
+        pub(crate) fn machine_code_in(
+            &self,
+            forms: &[Form],
+            scratch: &mut Scratch,
+        ) -> Option<Vec<u8>> {
+            self.machine.machine_code_in(forms, scratch)
         }
 
         /// Whether compiling panics from now on.

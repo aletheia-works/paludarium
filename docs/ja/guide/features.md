@@ -2122,6 +2122,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EINVAL`）、`execve` とスレッドの終わりはすべてを空にし（`io_uring_unreg_ringfd`）、
   文脈もなくします。
 
+- `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
+  同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
+  なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。
+  eventfd は、`io_commit_cqring_flush` と同じく、新しい完了を書いたまとまりごとに 1 を数えます。
+  投入のまとまり、タスクワークの実行、場所を待っていた完了がそうです。プログラムがリングの
+  `cq_flags` に `IORING_CQ_EVENTFD_DISABLED` を立てているあいだは数えません。
+  `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます
+  （いつ数えるかは[制限](./limitations)にあります）。
+  `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
+
 - `IORING_REGISTER_FILES` は、差分テストのカーネルである Linux 7.0 の
   `io_sqe_files_register` と同じくリングのファイルを登録します（更新と割り当て範囲も 7.0 の
   ものです）。引数が要り（`EFAULT`）、それからまだ登録していないこと（`EBUSY`）、1 個以上（`EINVAL`）で 1048576 個と
@@ -4049,7 +4059,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じ順番で持ちます
   （umask、ID、スレッドの数、シグナルのマスク、ケーパビリティなど）。メモリの項目は
   Linux の `task_mem` のもので、ゾンビは示しません。マップの大きさの最大値と大きさ
-  （`VmPeak`、`VmSize`）、ロックしたメモリ（`VmLck`）、常駐するメモリの最大値と常駐する
+  （`VmPeak`、`VmSize`）、ロックしたメモリ（`VmLck`）、ピン留めしたメモリ（`VmPin`。Linux の `pinned_vm` で、io_uring に登録した
+  バッファーと、perf のリングバッファーのうち `kernel.perf_event_mlock_kb` を超えたページです。登録したり
+  マップしたりしたアドレス空間に数えます）、常駐するメモリの最大値と常駐する
   メモリ（`VmHWM`、`VmRSS`）、それを匿名のもの、ファイルのもの、shmem のものに分けたもの
   （`RssAnon`、`RssFile`、`RssShmem`）、書き込めるプライベートなマップとスタック（`VmData`、
   `VmStk`）、コードの範囲とそのほかの実行できるマップ（`VmExe`、`VmLib`）です。スワップ
@@ -4061,7 +4073,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ファイルの最後には、ゾンビのものでも `x86_Thread_features` と `x86_Thread_features_locked`
   があり、ここにはシャドースタックがないので、ユーザーのシャドースタックを組み込んだ Linux が
   何も有効にもロックもしていないスレッドに示すとおり、どちらも空です。
-  `VmPin`、`VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
+  `VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
   最大値は Linux の `hiwater_vm` です。`vms_complete_munmap_vmas` が `update_hiwater_vm`
   を呼ぶのと同じく、アンマップがマップされたページを取り除くときに記録します。それを置き換える
   固定のマップは、そのあとで自分のページを数えます。`mremap` がページを

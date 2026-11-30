@@ -1031,6 +1031,10 @@ pub(crate) struct StatusMemory {
     pub size: (u64, u64),
     /// The pages locked (`VmLck`: `locked_vm`).
     pub locked: u64,
+    /// The pages pinned (`VmPin`: `pinned_vm`): a perf ring buffer's
+    /// beyond `kernel.perf_event_mlock_kb` and io_uring's registered
+    /// buffers ([`crate::perf::Events::pinned`]), which the caller adds.
+    pub pinned: u64,
     /// The peak of the resident pages and those resident now (`VmHWM`,
     /// `VmRSS`).
     pub resident: (u64, u64),
@@ -1082,9 +1086,9 @@ pub(crate) fn status_memory(memory: &MemoryView, code: (u64, u64)) -> Option<Sta
     Some(out)
 }
 /// The memory lines of `status`, as Linux's `task_mem` writes them, but for
-/// `VmPin` and `VmPTE`: nothing counts the pages pinned (`pinned_vm`) or
-/// the page tables' bytes (`mm_pgtables_bytes`). No huge page of hugetlbfs
-/// is ever there, as its pool is empty, and nothing is swapped out.
+/// `VmPTE`: there are no page tables whose bytes to count
+/// (`mm_pgtables_bytes`). No huge page of hugetlbfs is ever there, as its
+/// pool is empty, and nothing is swapped out.
 fn status_memory_lines(m: &StatusMemory) -> String {
     const PAGE: u64 = 4096;
     // `PAGE_ALIGN(end_code) - (start_code & PAGE_MASK)`, no more than the
@@ -1099,6 +1103,7 @@ fn status_memory_lines(m: &StatusMemory) -> String {
         ("VmPeak", m.size.0 * 4),
         ("VmSize", m.size.1 * 4),
         ("VmLck", m.locked * 4),
+        ("VmPin", m.pinned * 4),
         ("VmHWM", m.resident.0 * 4),
         ("VmRSS", m.resident.1 * 4),
         ("RssAnon", m.anonymous * 4),
@@ -1286,8 +1291,8 @@ pub(crate) struct SpaceFlags {
     pub thp_enabled: bool,
 }
 /// `/proc/<pid>/status` in Linux's field order. Of the memory fields
-/// `VmPin` and `VmPTE` are not there ([`status_memory_lines`]), and none of
-/// the CPU ones, as nothing measures them; parsers treat them as optional.
+/// `VmPTE` is not there ([`status_memory_lines`]), and none of the CPU ones
+/// are, as nothing measures them; parsers treat them as optional.
 pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
     let mut name = String::new();
     for &b in s.name.iter().take_while(|&&b| b != 0) {
@@ -3605,6 +3610,7 @@ mod tests {
             memory: Some(StatusMemory {
                 size: (40, 30),
                 locked: 3,
+                pinned: 2,
                 resident: (9, 5),
                 anonymous: 2,
                 shmem: 1,
@@ -3658,7 +3664,7 @@ mod tests {
             "Gid:\t0\t0\t0\t0\n",
             // In Linux's place, the session's leader outside the namespace.
             "Groups:\t5 6 \nNStgid:\t3\t1\nNSpid:\t4\t2\nNSpgid:\t3\t1\nNSsid:\t2\t0\nVmPeak:\t     160 kB\nVmSize:\t     120 kB\n\
-             VmLck:\t      12 kB\nVmHWM:\t      36 kB\nVmRSS:\t      20 kB\n\
+             VmLck:\t      12 kB\nVmPin:\t       8 kB\nVmHWM:\t      36 kB\nVmRSS:\t      20 kB\n\
              RssAnon:\t       8 kB\nRssFile:\t       8 kB\nRssShmem:\t       4 kB\n\
              VmData:\t      24 kB\nVmStk:\t       8 kB\nVmExe:\t       8 kB\n\
              VmLib:\t       8 kB\nVmSwap:\t       0 kB\nHugetlbPages:\t       0 kB\n\

@@ -535,6 +535,37 @@ pub(crate) fn next_id() -> u64 {
     NEXT_ID.load(Ordering::Relaxed)
 }
 
+/// Pages an address space has pinned (`pinned_vm`) for other than a ring
+/// buffer, given back when this goes ([`Events::pin`]).
+pub(crate) struct PinnedPages {
+    accounts: Arc<buffer::Accounts>,
+    space: u64,
+    pages: u64,
+}
+impl Drop for PinnedPages {
+    fn drop(&mut self) {
+        self.accounts.unpin(self.space, self.pages);
+    }
+}
+impl Events {
+    /// The pages address space `space` has pinned (`mm->pinned_vm`): its
+    /// ring buffers' beyond `kernel.perf_event_mlock_kb` and what
+    /// [`Self::pin`] added.
+    pub(crate) fn pinned(&self, space: u64) -> u64 {
+        self.accounts.pinned(space)
+    }
+    /// Adds `pages` to what address space `space` has pinned until what is
+    /// returned goes.
+    pub(crate) fn pin(&self, space: u64, pages: u64) -> PinnedPages {
+        self.accounts.pin(space, pages);
+        PinnedPages {
+            accounts: Arc::clone(&self.accounts),
+            space,
+            pages,
+        }
+    }
+}
+
 /// The machine's events by the thread that opened them (each task's
 /// `perf_event_list`, for `PR_TASK_PERF_EVENTS_DISABLE` and `ENABLE`), and
 /// those that wait for their task's `execve` (`enable_on_exec` and
@@ -543,7 +574,9 @@ pub(crate) fn next_id() -> u64 {
 #[derive(Default)]
 pub(crate) struct Events {
     lists: Mutex<Lists>,
-    /// What users and address spaces have locked of ring buffers.
+    /// What users and address spaces have locked of ring buffers, and the
+    /// pages each address space has pinned (`pinned_vm`), which io_uring's
+    /// registered buffers add to ([`Events::pin`]).
     accounts: Arc<buffer::Accounts>,
     /// Whether an event of a task has sampled, so that the system calls
     /// look for samples to take ([`sample::overflow`]) only then.
@@ -1929,6 +1962,24 @@ impl FileHandle for EventFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_count_on_their_space_until_they_go() {
+        let events = Events::default();
+        assert_eq!(events.pinned(7), 0);
+        let first = events.pin(7, 2);
+        let second = events.pin(7, 3);
+        let other = events.pin(8, 1);
+        assert_eq!((events.pinned(7), events.pinned(8)), (5, 1));
+        drop(first);
+        assert_eq!(events.pinned(7), 3);
+        drop((second, other));
+        assert_eq!((events.pinned(7), events.pinned(8)), (0, 0));
+        // Nothing pinned adds nothing.
+        let none = events.pin(9, 0);
+        assert_eq!(events.pinned(9), 0);
+        drop(none);
+    }
 
     /// Thread `tid` of a process of its own number, on CPU 0.
     fn thread_on(tid: u32) -> Who {

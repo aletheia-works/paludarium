@@ -206,8 +206,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スレッドが眠った回数だけです。ゲストのスレッドを横取りするものがないためです。そのため
   `status` は、それを `voluntary_ctxt_switches` として示し、`nonvoluntary_ctxt_switches` は
   0 です。`getrusage` と wait の rusage も同じく `ru_nvcsw` に示し、`ru_nivcsw` は 0 です。
-  ピン留めしたページ（`pinned_vm`）とページテーブルのバイト数は何も数えないので、`status` には
-  `VmPin` と `VmPTE` がありません。ほかのプロセスのスレッドが
+  数えるページテーブルのバイト数がないので、`status` には `VmPTE` がありません。`VmPin` は、
+  登録した io_uring のバッファーのページを、それを登録したアドレス空間に数えます。Linux は
+  リングを作った空間に数えます。ほかのプロセスのスレッドが
   `D (disk sleep)` になるのは、paludarium にある、Linux が `TASK_KILLABLE` か
   `TASK_UNINTERRUPTIBLE` にする待ち（機能を参照）の中だけで、ほかの待ちではすべて
   `S (sleeping)` です。Linux はほかの割り込めないロックや I/O の待ちも `D` と見せます。
@@ -405,13 +406,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `sysinfo`、`uname`、`sched_getparam`、`sched_getattr`（大きなバッファーの残りは
   `copy_struct_to_user` と同じく先に 0 にします）、`sched_rr_get_interval`、`sched_getaffinity`、
   `rt_sigprocmask` の古いマスク、`rt_sigpending`、`rt_sigtimedwait` の siginfo、`adjtimex` と
-  `clock_adjtime`、`timer_create` の ID、`mincore` のベクター、`modify_ldt` の読み込みも、その
-  ページの前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`arch_prctl` の
-  `ARCH_GET_FS` と `ARCH_GET_GS`、`wait4` の状態、`waitid` の siginfo のフィールド（その間の
-  バイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、`getgroups` は `put_user` と
-  同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
-  （`stat`、`statx` など）は、出力を丸ごと書くか何も書かないので、フォールトするとその前の部分も
-  書かれません。Linux ではそこまでは書かれます。
+  `clock_adjtime`、`timer_create` の ID、`mincore` のベクター、`modify_ldt` の読み込み、`stat` と
+  その仲間、`statx`、`statfs`、`fstatfs`、`ustat`、`cachestat`、`name_to_handle_at` のハンドル、
+  `FS_IOC_FSGETXATTR`、`file_getattr`（大きな構造体の残りを先に消し、そこでフォールトすると
+  構造体の前に `EFAULT`）の構造体、`getxattr` と `listxattr` の仲間の値と一覧も、そのページの
+  前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`arch_prctl` の `ARCH_GET_FS` と
+  `ARCH_GET_GS`、`wait4` の状態、`waitid` の siginfo のフィールド（その間のバイトは変えません）、
+  `get_robust_list`、`getresuid`、`getresgid`、`getgroups`、`name_to_handle_at` のマウント ID
+  （フォールトするとハンドルは書きません）は `put_user` と同じくフィールドごとに丸ごと書くか
+  何も書きません。ほかの種類のファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も
+  書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の
@@ -704,7 +708,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_REGISTER_SYNC_CANCEL`、`IORING_REGISTER_PERSONALITY`、
   `IORING_UNREGISTER_PERSONALITY`、`IORING_REGISTER_RESTRICTIONS`、
   `IORING_REGISTER_ENABLE_RINGS`、`IORING_REGISTER_RING_FDS`、
-  `IORING_UNREGISTER_RING_FDS` だけです（ほかは `EINVAL`）。リングなし（記述子 -1）では
+  `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
+  `IORING_UNREGISTER_EVENTFD` だけです（ほかは `EINVAL`）。`IORING_REGISTER_EVENTFD_ASYNC` で
+  登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
+  `IORING_OP_FSYNC` の多くのように、ワーカーで動いた要求の完了を数えます。
+  `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
+  タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
+  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。リングなし（記述子 -1）では
   タスクの `IORING_REGISTER_RESTRICTIONS` だけがあります。`IORING_REGISTER_SEND_MSG_RING`、
   `_QUERY`、`_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
   Linux 7.0 とテストを走らせるカーネルと同じく、リングなしの登録を制限しません。Linux master は

@@ -2549,7 +2549,7 @@ fn write_statfs(
     {
         b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
-    output(c, addr, &b)?;
+    output_struct(c, addr, &b)?;
     Ok(0)
 }
 /// `AT_FDCWD`, as the 64-bit register holds it.
@@ -3149,7 +3149,7 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
         b[0..4].copy_from_slice(&(stats.blocks_free as i32).to_le_bytes());
         b[8..16].copy_from_slice(&stats.files_free.to_le_bytes());
     }
-    output(c, buf, &b)?;
+    output_struct(c, buf, &b)?;
     Ok(0)
 }
 /// EBADF for a call that takes its descriptors as Linux's `fdget` does,
@@ -3231,6 +3231,15 @@ fn fchownat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 }
 pub(crate) fn output(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), Errno> {
     c.mem.write(GuestAddr(addr), b).map_err(|_| Errno::EFAULT)
+}
+/// A struct copied out whole, as Linux's `copy_to_user` copies one: the
+/// bytes up to a page the caller may not write are written, then
+/// `EFAULT` ([`crate::syscalls::copy_out`]).
+pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), Errno> {
+    if c.copy_out(addr, b) < b.len() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
@@ -3717,7 +3726,7 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let cached = file.cached_pages(first, last);
     let mut out = [0u8; 40];
     out[..8].copy_from_slice(&cached.to_le_bytes());
-    output(c, a[2], &out)?;
+    output_struct(c, a[2], &out)?;
     Ok(0)
 }
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`, with the
@@ -5197,7 +5206,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     };
     b[0..4].copy_from_slice(&(STATX_BASIC_STATS | bit).to_le_bytes());
     b[144..152].copy_from_slice(&id.to_le_bytes());
-    output(c, out, &b)?;
+    output_struct(c, out, &b)?;
     Ok(0)
 }
 /// Whether `device` is a tmpfs or devtmpfs mount's.
@@ -5364,7 +5373,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if fits {
         out.extend_from_slice(&bytes);
     }
-    output(c, handle, &out)?;
+    output_struct(c, handle, &out)?;
     if fits { Ok(0) } else { Err(Errno::EOVERFLOW) }
 }
 /// `FD_PIDFS_ROOT` and `FD_NSFS_ROOT`: the roots of pidfs and nsfs, which
@@ -5713,7 +5722,7 @@ fn stat(
 ) -> Result<u64, Errno> {
     let mut bytes = encode_stat(shown(c, s), block_size)?;
     bytes[0..8].copy_from_slice(&device.to_le_bytes());
-    output(c, addr, &bytes)?;
+    output_struct(c, addr, &bytes)?;
     Ok(0)
 }
 /// Waits up to 10 ms for a lock another holder has, as a blocking `flock` or

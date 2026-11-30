@@ -247,8 +247,10 @@ verified.
   threads went to sleep, as nothing preempts a guest thread, so `status` shows
   those as `voluntary_ctxt_switches` and 0 as `nonvoluntary_ctxt_switches`,
   and `getrusage` and a wait's rusage as `ru_nvcsw` and 0 as `ru_nivcsw`.
-  `status` has no `VmPin` or `VmPTE`, as nothing counts the pages pinned
-  (`pinned_vm`) or the bytes of the page tables.
+  `status` has no `VmPTE`, as there are no page tables whose bytes to
+  count. Its `VmPin` counts a registered io_uring buffer's pages on the
+  address space that registers it, where Linux counts them on the space
+  that made the ring.
   Another process's thread is `D (disk sleep)` only in the waits Linux makes
   `TASK_KILLABLE` or `TASK_UNINTERRUPTIBLE` that paludarium has (see
   features) and `S (sleeping)` in every other, where Linux also shows its
@@ -491,14 +493,19 @@ verified.
   `copy_struct_to_user` does), `sched_rr_get_interval`,
   `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
   `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
-  `timer_create`'s ID, `mincore`'s vector and `modify_ldt`'s read are
-  copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
-  `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s status,
-  `waitid`'s siginfo fields (leaving the bytes between them),
-  `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write each
-  field whole or not at all, as `put_user` does. Other kinds of file, and
-  most other calls (`stat`, `statx` and the like), write their output
-  whole or not at all, so one that faults leaves the part before the
+  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the
+  structs of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`,
+  `cachestat`, `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and
+  `file_getattr` (a larger struct's rest cleared first, `EFAULT` before the
+  struct when that faults), and the values and lists of the `getxattr` and
+  `listxattr` calls are copied up to that page too. `gettimeofday`'s
+  timeval, `time`, `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and
+  `ARCH_GET_GS`, `wait4`'s status, `waitid`'s siginfo fields (leaving the
+  bytes between them), `get_robust_list`, `getresuid`, `getresgid`,
+  `getgroups` and `name_to_handle_at`'s mount ID (which, when it faults,
+  leaves the handle unwritten) write each field whole or not at all, as
+  `put_user` does. Other kinds of file, and most other calls, write their
+  output whole or not at all, so one that faults leaves the part before the
   fault unwritten, where Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
@@ -869,8 +876,15 @@ verified.
   `IORING_REGISTER_PBUF_STATUS`, `IORING_REGISTER_SYNC_CANCEL`,
   `IORING_REGISTER_PERSONALITY`, `IORING_UNREGISTER_PERSONALITY`,
   `IORING_REGISTER_RESTRICTIONS`, `IORING_REGISTER_ENABLE_RINGS`,
-  `IORING_REGISTER_RING_FDS` and `IORING_UNREGISTER_RING_FDS` (the others
-  give `EINVAL`). Without a ring (descriptor -1), only a task's
+  `IORING_REGISTER_RING_FDS`, `IORING_UNREGISTER_RING_FDS`,
+  `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC` and `IORING_UNREGISTER_EVENTFD`
+  (the others give `EINVAL`). An eventfd registered with
+  `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
+  on an io-wq worker here; Linux counts those that do, such as most of
+  `IORING_OP_FSYNC`'s. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  task work that a wake-up (a file becoming ready) puts on the ring's list
+  comes at once; the test runners' kernel, as Linux master, gives it after
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor -1), only a task's
   `IORING_REGISTER_RESTRICTIONS` is there: `IORING_REGISTER_SEND_MSG_RING`,
   `_QUERY` and `_BPF_FILTER` give `EINVAL`, and a task's restrictions have
   no BPF filters. Those restrictions do not limit the registrations without

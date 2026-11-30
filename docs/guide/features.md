@@ -2471,6 +2471,18 @@ kernel.
   `execve` and the thread's exit empty them all (`io_uring_unreg_ringfd`),
   and take its context away.
 
+- `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
+  the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
+  does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a
+  descriptor (`EFAULT`) that is open (`EBADF`) and an eventfd (`EINVAL`).
+  The eventfd counts one for each batch that posts new completions, as
+  `io_commit_cqring_flush` does: a submission's, a run of task work's, or
+  completions that waited for room. It counts nothing while the program
+  sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
+  `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
+  ring's list ([limitations](./limitations) say when). `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`)
+  and gives `ENXIO` when none is registered.
+
 - `IORING_REGISTER_FILES` registers a ring's files as Linux 7.0's
   `io_sqe_files_register` does, the kernel the differential tests run on
   (its updates and allocation range are 7.0's too). It needs an argument
@@ -4748,7 +4760,11 @@ kernel.
   has Linux's fields in Linux's order (umask, IDs, threads, signal masks,
   capabilities and so on) and the memory ones of Linux's `task_mem`, which
   a zombie does not show: the peak of the size of the mappings and the
-  size (`VmPeak`, `VmSize`), the locked memory (`VmLck`), the peak of the
+  size (`VmPeak`, `VmSize`), the locked memory (`VmLck`), the pinned
+  memory (`VmPin`: Linux's `pinned_vm`, the pages of io_uring's registered
+  buffers and of a perf ring buffer beyond `kernel.perf_event_mlock_kb`,
+  which count on the address space that registered or mapped them), the
+  peak of the
   resident memory and the resident memory (`VmHWM`, `VmRSS`), split into
   what is anonymous, a file's and shmem's (`RssAnon`, `RssFile`,
   `RssShmem`), the private writable mappings and the stack (`VmData`,
@@ -4759,8 +4775,8 @@ kernel.
   process's core until the last thread has written it), `THP_enabled` (0
   once `PR_SET_THP_DISABLE` disabled transparent huge pages for the whole
   space) and `untag_mask`, all ones as nothing enables linear address
-  masking. `VmPin`, `VmPTE` and the CPU fields are not there, as nothing
-  counts them. The file ends, a zombie's too, with `x86_Thread_features` and
+  masking. `VmPTE` and the CPU fields are not there, as nothing counts
+  them. The file ends, a zombie's too, with `x86_Thread_features` and
   `x86_Thread_features_locked`, both empty, as Linux built with user shadow
   stacks shows a thread that has enabled and locked none, since there are
   no shadow stacks here. The peak of the size is

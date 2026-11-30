@@ -1140,6 +1140,7 @@ mod linux {
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
         processes_sparse => ("sparse", "process"),
+        processes_stat_copy_out => ("stat-copy-out", "process"),
         processes_statfs => ("statfs", "process"),
         processes_status_memory => ("status-memory", "process"),
         processes_status_space => ("status-space", "process"),
@@ -1272,6 +1273,8 @@ mod linux {
         trap_flag_syscall => ("trap-flag-syscall", "single-step"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
+        uring_eventfd => ("uring-eventfd", "uring-eventfd"),
+        uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_calls => ("userfaultfd-calls", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

@@ -305,11 +305,21 @@ pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
 /// The contents of `status`, `statm`, `limits`, `auxv`, `cmdline`
 /// or `comm`, and the others made of the task; `None` for any other entry.
 pub(super) fn content(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Vec<u8>> {
-    text(task, entry, &c.process.credentials.user)
+    text(
+        task,
+        entry,
+        &c.process.credentials.user,
+        &c.processes.perf_events,
+    )
 }
 /// [`content`] of `entry`, the IDs in it as user namespace `reader` sees
-/// them.
-fn text(task: &Task, entry: TaskEntry, reader: &crate::users::UserNs) -> Option<Vec<u8>> {
+/// them, and the pages its address space has pinned as `pins` counts them.
+fn text(
+    task: &Task,
+    entry: TaskEntry,
+    reader: &crate::users::UserNs,
+    pins: &crate::perf::Events,
+) -> Option<Vec<u8>> {
     let public = &task.public;
     let seen = crate::proc_mounts::current();
     let (ignored, caught) = task.handled();
@@ -379,9 +389,11 @@ fn text(task: &Task, entry: TaskEntry, reader: &crate::users::UserNs) -> Option<
             space: &task.view.space,
             from: seen.as_ref().and_then(|view| view.space()),
             descriptors: task.holds().then(|| public.files.descriptors()),
-            memory: task
-                .memory()
-                .and_then(|memory| crate::proc::status_memory(memory, task.code())),
+            memory: task.memory().and_then(|memory| {
+                let mut lines = crate::proc::status_memory(memory, task.code())?;
+                lines.pinned = memory.id().map_or(0, |space| pins.pinned(space));
+                Some(lines)
+            }),
             space_flags: task
                 .memory()
                 .and_then(paludarium_mmu::MemoryView::thp_disable)
@@ -1284,7 +1296,7 @@ pub(super) fn text_file(
             } = AtRead::find(&processes, which)?;
             let (_, reader) = crate::proc::caller();
             let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-            Ok(text(&task, entry, &opener).unwrap_or_default())
+            Ok(text(&task, entry, &opener, &processes.perf_events).unwrap_or_default())
         })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);

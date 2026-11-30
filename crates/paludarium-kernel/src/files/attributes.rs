@@ -6,7 +6,7 @@
 //! `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`;
 //! any other file, as one in a mounted host directory or under `/proc`,
 //! behaves as a file system without them.
-use super::{copy_struct, output, xattrs::Target};
+use super::{copy_struct, output, output_struct, xattrs::Target};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -316,9 +316,18 @@ fn file_getattr(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     let target = Target::at(c, [a[0], a[1], flags], true)?;
     let current = current(&|f: &mut dyn FnMut(&mut u32)| target.with_attributes(c, f))?;
-    let mut out = vec![0; size as usize];
+    // `copy_struct_to_user`: the rest of a larger struct cleared first
+    // (`clear_user`, `EFAULT` before the struct), then the struct.
+    let ksize = FILE_ATTR_SIZE_VER0 as usize;
+    let size = size as usize;
+    if size > ksize
+        && c.copy_out(addr.wrapping_add(ksize as u64), &vec![0; size - ksize]) < size - ksize
+    {
+        return Err(Errno::EFAULT);
+    }
+    let mut out = [0; FILE_ATTR_SIZE_VER0 as usize];
     out[..8].copy_from_slice(&u64::from(xflags_of(current)).to_le_bytes());
-    output(c, addr, &out)?;
+    output_struct(c, addr, &out[..size.min(ksize)])?;
     Ok(0)
 }
 
@@ -432,7 +441,7 @@ pub(crate) fn ioctl(
             _ => {
                 let mut out = [0; FSXATTR_SIZE];
                 out[..4].copy_from_slice(&xflags_of(current).to_le_bytes());
-                output(c, arg, &out)?;
+                output_struct(c, arg, &out)?;
             }
         }
         Ok(0)

@@ -272,6 +272,11 @@ const REGISTER_RING_FDS: u64 = 20;
 const UNREGISTER_RING_FDS: u64 = 21;
 const REGISTER_FILE_ALLOC_RANGE: u64 = 25;
 const REGISTER_PBUF_STATUS: u64 = 26;
+const REGISTER_EVENTFD: u64 = 4;
+const UNREGISTER_EVENTFD: u64 = 5;
+const REGISTER_EVENTFD_ASYNC: u64 = 7;
+/// `IORING_CQ_EVENTFD_DISABLED`, which the program sets in `cq_flags`.
+const CQ_EVENTFD_DISABLED: u32 = 1;
 /// `IOU_PBUF_RING_MMAP`: the kernel gives the ring's pages, which the
 /// ring's descriptor maps at `IORING_OFF_PBUF_RING`.
 const PBUF_RING_MMAP: u16 = 1;
@@ -401,10 +406,23 @@ pub(crate) struct Ring {
     /// descriptor's input generation for `poll` and `epoll`.
     hub: Arc<crate::events::ReadinessHub>,
     posted: std::sync::atomic::AtomicU64,
+    /// The eventfd `IORING_REGISTER_EVENTFD` registered (`ctx->io_ev_fd`).
+    eventfd: Mutex<Option<RingEventfd>>,
     /// Its own anonymous inode's status (`anon_inode_create_getfile`).
     stat: FileStat,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
+}
+
+/// An eventfd a ring tells of its completions (`struct io_ev_fd`).
+struct RingEventfd {
+    counter: Arc<dyn FileHandle>,
+    /// `IORING_REGISTER_EVENTFD_ASYNC`: only completions an io-wq worker
+    /// posts count, and no request runs on one here.
+    asynchronous: bool,
+    /// The completion queue's tail when it was last told
+    /// (`last_cq_tail`): it is told only of new completions.
+    last_tail: u32,
 }
 
 /// A thread's task work for its rings without
@@ -764,6 +782,9 @@ struct RegisteredBuffer {
     pages: Arc<paludarium_mmu::Pinned>,
     charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
     count: u64,
+    /// Its pages on the registering address space's `pinned_vm`, as
+    /// `io_account_mem` adds them to `ctx->mm_account`'s.
+    _pinned: crate::perf::PinnedPages,
 }
 
 impl Drop for RegisteredBuffer {
@@ -864,6 +885,9 @@ struct State {
     /// `io_submit_flush_completions`); a registered file's tag goes in at
     /// once (`io_post_aux_cqe`).
     deferred: Option<Vec<Done>>,
+    /// While [`Ring::end`] posts a batch's completions, which tell the
+    /// eventfd once, at its end, as one `io_commit_cqring_flush` does.
+    ending: bool,
     /// The registered files the requests of the running submission found,
     /// in order, which they hold until their completions are posted
     /// (`io_free_batch_list`).
@@ -1115,6 +1139,7 @@ impl Ring {
     fn end(&self) -> Vec<Deferred> {
         let mut state = self.state();
         let done = state.deferred.take().unwrap_or_default();
+        state.ending = true;
         for done in &done {
             if done.post {
                 self.post(&mut state, done.user_data, done.res, done.flags);
@@ -1144,7 +1169,37 @@ impl Ring {
                 self.post(&mut state, retired.tag, 0, 0);
             }
         }
+        state.ending = false;
+        self.tell_eventfd(Some(state.cq_tail));
         next
+    }
+
+    /// Tells the registered eventfd (`io_eventfd_signal`), unless the
+    /// program set `IORING_CQ_EVENTFD_DISABLED` or it was registered with
+    /// `IORING_REGISTER_EVENTFD_ASYNC`. With the completion queue's tail,
+    /// only if it moved since it was last told; without, as task work
+    /// starts the list of an `IORING_SETUP_DEFER_TASKRUN` ring, always.
+    fn tell_eventfd(&self, tail: Option<u32>) {
+        let mut eventfd = self.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(eventfd) = eventfd.as_mut() else {
+            return;
+        };
+        if self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED != 0 || eventfd.asynchronous {
+            return;
+        }
+        if let Some(tail) = tail {
+            if tail == eventfd.last_tail {
+                return;
+            }
+            eventfd.last_tail = tail;
+        }
+        if let Some(counter) = eventfd
+            .counter
+            .as_any()
+            .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        {
+            counter.signal();
+        }
     }
 
     /// Puts a completion in the queue, or keeps it while the queue is full
@@ -1196,6 +1251,9 @@ impl Ring {
         if moved {
             self.store_u32(CQ_TAIL, state.cq_tail);
             self.posted();
+            if !state.ending {
+                self.tell_eventfd(Some(state.cq_tail));
+            }
         }
         let flags = self.load_u32(SQ_FLAGS);
         let waiting = if state.overflow.is_empty() {
@@ -3254,6 +3312,7 @@ fn add_work(
         };
         if first {
             ring.mark_taskrun(true);
+            ring.tell_eventfd(None);
         }
         if let Some(hub) = hub {
             hub.changed();
@@ -3741,6 +3800,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         hash_bits: cq_entries.ilog2().saturating_sub(5).clamp(1, 8),
         hub: Arc::clone(&c.files.readiness),
         posted: std::sync::atomic::AtomicU64::new(0),
+        eventfd: Mutex::default(),
     };
     ring.store_u32(SQ_RING_MASK, sq_entries - 1);
     ring.store_u32(CQ_RING_MASK, cq_entries - 1);
@@ -4208,9 +4268,52 @@ fn run_registration(
         REGISTER_SYNC_CANCEL if a[2] == 0 || a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_SYNC_CANCEL => sync_cancel(c, ring, a[2]),
         REGISTER_RING_FDS => register_ring_fds(c, a[2], a[3] as u32),
+        REGISTER_EVENTFD | REGISTER_EVENTFD_ASYNC if a[3] as u32 != 1 => Err(Errno::EINVAL),
+        REGISTER_EVENTFD => register_eventfd(c, ring, a[2], false),
+        REGISTER_EVENTFD_ASYNC => register_eventfd(c, ring, a[2], true),
+        UNREGISTER_EVENTFD if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
+        UNREGISTER_EVENTFD => ring
+            .eventfd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(|_| 0)
+            .ok_or(ENXIO),
         UNREGISTER_RING_FDS => unregister_ring_fds(c, a[2], a[3] as u32),
         _ => Err(Errno::EINVAL),
     }
+}
+
+/// `IORING_REGISTER_EVENTFD` and `_ASYNC` (`io_eventfd_register`): none
+/// registered yet (`EBUSY`), then the descriptor at `arg` (`EFAULT`), which
+/// `fdget` finds (`EBADF`) and is an eventfd (`EINVAL`). It is told of the
+/// completions posted from then on.
+fn register_eventfd(
+    c: &Context<'_>,
+    ring: &Ring,
+    arg: u64,
+    asynchronous: bool,
+) -> Result<u64, Errno> {
+    // The state first, as a completion takes them.
+    let state = ring.state();
+    let mut eventfd = ring.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
+    if eventfd.is_some() {
+        return Err(EBUSY);
+    }
+    let d = fget(c, read_fd(c, arg)?)?;
+    if d.file
+        .as_any()
+        .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        .is_none()
+    {
+        return Err(Errno::EINVAL);
+    }
+    *eventfd = Some(RingEventfd {
+        counter: d.file,
+        asynchronous,
+        last_tail: state.cq_tail,
+    });
+    Ok(0)
 }
 
 /// Reads the descriptor number at `addr` (`EFAULT`).
@@ -4586,6 +4689,7 @@ fn buffer_node(
             pages: Arc::new(pinned),
             charged: ring.charged.clone(),
             count,
+            _pinned: c.processes.perf_events.pin(c.mem.id(), count),
         }),
         tag,
     })))

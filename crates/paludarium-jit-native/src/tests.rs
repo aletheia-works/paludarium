@@ -7,7 +7,7 @@ use paludarium_mmu::{AddressSpace, MappingKind, Prot, Referenced, Userfault, fau
 use paludarium_types::{GuestAddr, PAGE_SIZE};
 
 use crate::exec::thread_cpu_time;
-use crate::native::{NativeCompiler, Worker};
+use crate::native::{NativeCompiler, Scratch, Worker};
 
 const CODE: u64 = 0x40_0000;
 const DATA: u64 = 0x60_0000;
@@ -685,6 +685,34 @@ fn every_form_does_what_the_interpreter_does() {
         stopped += compare(&compiler, code, &mut random, 300);
     }
     assert!(stopped > 0, "no form failed");
+}
+
+/// A block's machine code is the same whether Cranelift's and the
+/// frontend's contexts are new or kept from the blocks compiled before,
+/// and after a build that was cut short.
+#[test]
+fn kept_contexts_compile_what_new_ones_do() {
+    let compiler = NativeCompiler::new(1, false).unwrap();
+    let mut random = Random(0x6a09_e667_f3bc_c908);
+    let mut blocks: Vec<Vec<Form>> = FORMS.iter().map(|code| forms(code)).collect();
+    for _ in 0..300 {
+        let len = 2 + random.next() % 10;
+        let mut code = Vec::new();
+        for _ in 0..len {
+            code.extend_from_slice(FORMS[(random.next() % FORMS.len() as u64) as usize]);
+        }
+        blocks.push(forms(&code));
+    }
+    let mut kept = Scratch::default();
+    for (n, forms) in blocks.iter().enumerate() {
+        if n % 97 == 50 {
+            kept.interrupt();
+        }
+        let new = compiler.machine_code_in(forms, &mut Scratch::default());
+        assert!(new.is_some(), "block {n} does not compile");
+        assert_eq!(compiler.machine_code_in(forms, &mut kept), new, "block {n}");
+        assert_eq!(compiler.machine_code(forms), new, "block {n}, the thread's");
+    }
 }
 
 #[test]

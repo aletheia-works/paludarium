@@ -2114,15 +2114,20 @@ pub(crate) fn block_signature() -> Signature {
     sig
 }
 
-/// The function that runs `forms` on the [`CpuState`] it is given.
+/// Builds into `func` the function that runs `forms` on the [`CpuState`]
+/// it is given. `func` must be empty ([`Function::clear`]) and `context`
+/// unused or left by a build that finished, so that both may be kept from
+/// one block to the next: the function is then what a new one would be.
 pub(crate) fn function(
     forms: &[Form],
     helpers: Helpers,
     config: cranelift_codegen::isa::TargetFrontendConfig,
-) -> Function {
-    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), block_signature());
-    let mut context = FunctionBuilderContext::new();
-    let mut b = FunctionBuilder::new(&mut func, &mut context);
+    func: &mut Function,
+    context: &mut FunctionBuilderContext,
+) {
+    func.name = UserFuncName::user(0, 0);
+    func.signature = block_signature();
+    let mut b = FunctionBuilder::new(func, context);
 
     let mut load_sig = Signature::new(CallConv::SystemV);
     load_sig.params.extend([AbiParam::new(I64); 3]);
@@ -2189,5 +2194,4 @@ pub(crate) fn function(
     b.ins().return_(&[count]);
     b.seal_all_blocks();
     b.finalize(config);
-    func
 }

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -524,6 +525,41 @@ static int case_permissions(void) {
     return 0;
 }
 
+/* keys-copy-out: keyctl's READ, DESCRIBE and CAPABILITIES into a buffer
+   that runs into an unmapped page. Linux copies each with copy_to_user
+   (CAPABILITIES then clears the rest with clear_user), so the bytes before
+   the page are written and the call is EFAULT. Each row prints the bytes
+   before the page, aa where nothing was written. */
+static void edge_row(const char *label, long r, const unsigned char *at, int n) {
+    printf("%s: %ld", label, r);
+    printf(" ");
+    for (int i = 0; i < n; i++) printf("%02x", at[i]);
+    printf("\n");
+}
+static int case_copy_out(void) {
+    start_session();
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *two =
+        mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED || munmap(two + page, (size_t)page)) return 80;
+    unsigned char *edge = two + page;
+    long id = add_key("user", "copy", "0123456789abcdef", 16, SESSION);
+    show("add", id);
+    memset(edge - 16, 0xaa, 16);
+    edge_row("read", keyctl(11, id, (unsigned long)(edge - 8), 16, 0), edge - 8, 8);
+    char whole[128];
+    long len = keyctl(6, id, (unsigned long)whole, sizeof whole, 0);
+    memset(edge - 16, 0xaa, 16);
+    long r = keyctl(6, id, (unsigned long)(edge - 10), sizeof whole, 0);
+    printf("describe: %ld whole=%ld start=%d", r, len, !memcmp(edge - 10, whole, 10));
+    printf("\n");
+    memset(edge - 16, 0xaa, 16);
+    edge_row("capabilities", keyctl(31, (unsigned long)(edge - 4), 8, 0, 0), edge - 4, 4);
+    memset(edge - 16, 0xaa, 16);
+    edge_row("capabilities-short", keyctl(31, (unsigned long)(edge - 1), 4, 0, 0), edge - 1, 1);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self = argc > 2 ? argv[2] : "/keys";
@@ -535,6 +571,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-exec-child")) return case_exec_child(self);
     if (!strcmp(mode, "keys-parent")) return case_parent();
     if (!strcmp(mode, "keys-permissions")) return case_permissions();
+    if (!strcmp(mode, "keys-copy-out")) return case_copy_out();
     printf("unknown mode %s\n", mode);
     return 2;
 }

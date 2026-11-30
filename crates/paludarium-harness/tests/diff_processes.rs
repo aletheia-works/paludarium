@@ -557,6 +557,8 @@ mod linux {
         ip_options => ("ip-options", "ip-options", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
+        // Makes keys as root, as the other keys cases do.
+        keys_copy_out => ("keys-copy-out", "keys", root),
         // Sets up keyrings as root and becomes other users.
         keys_keyrings => ("keys-keyrings", "keys", root),
         // Sets up keyrings as root and becomes other users.

@@ -535,11 +535,6 @@ pub(crate) fn next_id() -> u64 {
     NEXT_ID.load(Ordering::Relaxed)
 }
 
-/// The machine's events by the thread that opened them (each task's
-/// `perf_event_list`, for `PR_TASK_PERF_EVENTS_DISABLE` and `ENABLE`), and
-/// those that wait for their task's `execve` (`enable_on_exec` and
-/// `remove_on_exec`), each matched by its task's thread group as well as
-/// its thread ID.
 /// Pages an address space has pinned (`pinned_vm`) for other than a ring
 /// buffer, given back when this goes ([`Events::pin`]).
 pub(crate) struct PinnedPages {
@@ -571,6 +566,11 @@ impl Events {
     }
 }
 
+/// The machine's events by the thread that opened them (each task's
+/// `perf_event_list`, for `PR_TASK_PERF_EVENTS_DISABLE` and `ENABLE`), and
+/// those that wait for their task's `execve` (`enable_on_exec` and
+/// `remove_on_exec`), each matched by its task's thread group as well as
+/// its thread ID.
 #[derive(Default)]
 pub(crate) struct Events {
     lists: Mutex<Lists>,

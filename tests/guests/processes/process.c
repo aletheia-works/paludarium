@@ -25021,7 +25021,11 @@ static int proc_children_case(void) {
    peak it had), and a fork child's VmPeak is its VmSize (dup_mm). What the process had before is the runtime's own, so the
    changes are printed, in pages, and VmLib (the vDSO's text). Reading is
    into a static buffer, and every call is made once before, so that no
-   page of code, stack or stdio comes in between. */
+   page of code, stack or stdio comes in between. Every page of the
+   program's own file is read before too: its segments come in 16 pages at
+   a time as they are first touched (fault-around), so a block that code or
+   data reached first inside a measurement would count in RssFile there,
+   which depends on where the compiler put the code. */
 static char sm_text[1 << 13];
 static int sm_read(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -25042,6 +25046,39 @@ static long sm_field(const char *name) {
 enum { SM_PEAK, SM_SIZE, SM_HWM, SM_RSS, SM_ANON, SM_FILE, SM_SHMEM, SM_DATA, SM_STK, SM_EXE, SM_LIB, SM_N };
 static const char *const sm_names[SM_N] = {"VmPeak", "VmSize", "VmHWM", "VmRSS", "RssAnon", "RssFile",
                                            "RssShmem", "VmData", "VmStk", "VmExe", "VmLib"};
+/* Reads a byte of every page of each readable mapping of this program's
+   file, as /proc/self/maps names it by device and inode, or by path. */
+static int sm_touch_image(void) {
+    struct stat own;
+    if (stat("/proc/self/exe", &own)) return 0;
+    char path[4096];
+    ssize_t path_len = readlink("/proc/self/exe", path, sizeof path - 1);
+    path[path_len > 0 ? path_len : 0] = 0;
+    static char maps[1 << 14];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, maps, sizeof maps - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    maps[n] = 0;
+    int touched = 0;
+    for (char *line = maps; *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : "") {
+        unsigned long start, end, inode;
+        unsigned major, minor;
+        char perms[5];
+        int name = 0;
+        if (sscanf(line, "%lx-%lx %4s %*x %x:%x %lu %n", &start, &end, perms, &major, &minor, &inode, &name) !=
+            6)
+            continue;
+        size_t named = strcspn(line + name, "\n");
+        int same_file = inode == own.st_ino && major == major(own.st_dev) && minor == minor(own.st_dev);
+        int same_path = path_len > 0 && named == (size_t)path_len && !strncmp(line + name, path, named);
+        if (perms[0] != 'r' || !(same_file || same_path)) continue;
+        for (unsigned long at = start; at < end; at += 4096) (void)*(volatile char *)at;
+        touched++;
+    }
+    return touched;
+}
 static void sm_take(long *v) {
     sm_read("/proc/self/status");
     for (int i = 0; i < SM_N; i++) v[i] = sm_field(sm_names[i]);
@@ -25075,7 +25112,9 @@ static int status_memory_case(void) {
            v[SM_RSS] == v[SM_ANON] + v[SM_FILE] + v[SM_SHMEM], v[SM_PEAK] >= v[SM_SIZE], v[SM_HWM] >= v[SM_RSS],
            v[SM_LIB], sm_field("VmSwap"), sm_field("HugetlbPages"));
 
-    /* Every call once, on memory of its own, before anything counts. */
+    /* Every call once, on memory of its own, before anything counts, and
+       every page of the program's file in. */
+    if (!sm_touch_image()) return 1;
     int exe = open("/proc/self/exe", O_RDONLY);
     if (exe < 0) return 1;
     char *warm = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

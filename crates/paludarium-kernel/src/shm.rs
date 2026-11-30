@@ -748,10 +748,12 @@ fn shmctl(c: &Context<'_>, id: i32, cmd: i32, buf: u64) -> Result<u64, Errno> {
     if cmd < 0 || id < 0 {
         return Err(Errno::EINVAL);
     }
+    // `copy_to_user`: what fits before a fault is written.
     let write = |bytes: &[u8]| {
-        c.mem
-            .write(GuestAddr(buf), bytes)
-            .map_err(|_| Errno::EFAULT)
+        if c.copy_out(buf, bytes) < bytes.len() {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
     };
     match cmd {
         // `struct shminfo64`, the namespace's limits, `shmseg` its

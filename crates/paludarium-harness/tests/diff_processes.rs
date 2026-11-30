@@ -381,6 +381,7 @@ mod linux {
     }
     cases!(
         aio_calls => ("aio-calls", "aio"),
+        aio_copy_out => ("copy-out-aio", "copy-out-ipc"),
         aio_full => ("aio-full", "aio"),
         aio_getevents => ("aio-getevents", "aio"),
         aio_lifetime => ("aio-lifetime", "aio"),
@@ -466,9 +467,13 @@ mod linux {
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
+        copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),
+        copy_out_msg => ("copy-out-msg", "copy-out-ipc"),
         copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
+        copy_out_sem => ("copy-out-sem", "copy-out-ipc"),
+        copy_out_shm => ("copy-out-shm", "copy-out-ipc"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         dnotify_calls => ("dnotify-calls", "inotify"),
@@ -568,6 +573,7 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_congested => ("mqueue-congested", "mqueue", root),
+        mqueue_copy_out => ("copy-out-mqueue", "copy-out-ipc"),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_dev => ("mqueue-dev", "mqueue", root),

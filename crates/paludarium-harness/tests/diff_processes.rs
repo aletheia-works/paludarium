@@ -879,6 +879,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_link_attributes => ("link-attributes", "process", root),
         processes_link_path => ("link-path", "process"),
+        processes_listing_copy_out => ("listing-copy-out", "process"),
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),
         processes_lock_state => ("lock-state", "process"),

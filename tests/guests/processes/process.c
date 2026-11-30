@@ -33623,6 +33623,57 @@ static int proc_mount_case(void) {
     return 0;
 }
 
+/* The listing-copy-out case: listmount copies its IDs out with one
+   copy_to_user, and statmount its strings and then its struct, each up to a
+   page the caller may not write, then EFAULT; a fault in the strings
+   leaves the struct unwritten. In a mount namespace of a user namespace of
+   its own, whose mounts stay. Each row: the errno, whether the part
+   before the page matches a whole call's, and whether it is untouched. */
+static int listing_copy_out_case(void) {
+    if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) return 1;
+    unsigned char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || mprotect(page + 4096, 4096, PROT_NONE)) return 2;
+    struct ls_req req = {24, 0, ~0ULL, 0, 0};
+    unsigned long long ids[64];
+    long n = ls_list(&req, ids, 64, 0);
+    printf("listmount=%d enough=%d\n", n < 0 ? errno : 0, n >= 3);
+    if (n >= 3) {
+        /* Room for two IDs and half of the third. */
+        unsigned char *at = page + 4096 - 20;
+        memset(at, 0xa5, 20);
+        errno = 0;
+        long r = ls_list(&req, (unsigned long long *)at, (size_t)n, 0);
+        printf("listmount across: errno=%d prefix=%d\n", r < 0 ? errno : 0, !memcmp(at, ids, 16));
+    }
+    /* The struct alone across the page. */
+    req.mnt_id = ls_statx("/", 1);
+    unsigned char whole[1024];
+    long got = ls_stat(&req, whole, 512, 0);
+    req.param = 0x1; /* STATMOUNT_SB_BASIC */
+    got = ls_stat(&req, whole, 512, 0);
+    printf("statmount=%d\n", got < 0 ? errno : 0);
+    if (got == 0) {
+        unsigned char *at = page + 4096 - 400;
+        memset(at, 0xa5, 400);
+        errno = 0;
+        long r = ls_stat(&req, at, 512, 0);
+        printf("statmount across: errno=%d prefix=%d\n", r < 0 ? errno : 0, !memcmp(at, whole, 400));
+        /* The strings ("\0/\0": an empty one, then the mount point) across
+           the page: the struct stays unwritten. */
+        req.param = 0x10; /* STATMOUNT_MNT_POINT */
+        at = page + 4096 - 514;
+        memset(at, 0xa5, 514);
+        errno = 0;
+        r = ls_stat(&req, at, 600, 0);
+        int untouched = 1;
+        for (int i = 0; i < 512; i++) untouched &= at[i] == 0xa5;
+        printf("statmount strings across: errno=%d struct-untouched=%d string-byte=%d\n", r < 0 ? errno : 0,
+               untouched, at[512] == 0 && at[513] == '/');
+    }
+    munmap(page, 8192);
+    return 0;
+}
+
 /* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
    The first one's value differs from machine to machine, so its form
    shows, and writes of it that change nothing: one out of range (301 to
@@ -47779,6 +47830,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
+    if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();

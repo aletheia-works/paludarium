@@ -458,14 +458,19 @@ fn statmount(
     let mask_now = s.mask;
     s.put64(8, mask_now);
     s.put32(0, (copied + s.strings.len()) as u32);
+    // `copy_statmount_to_user`: the strings, then the struct, each copied
+    // up to a page the caller may not write (`copy_to_user`); a fault in
+    // the strings leaves the struct unwritten.
+    let whole = |at: u64, bytes: &[u8]| {
+        if c.copy_out(at, bytes) < bytes.len() {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
+    };
     if !s.strings.is_empty() {
-        c.mem
-            .write(GuestAddr(buf + STATMOUNT_SIZE as u64), &s.strings)
-            .map_err(|_| Errno::EFAULT)?;
+        whole(buf + STATMOUNT_SIZE as u64, &s.strings)?;
     }
-    c.mem
-        .write(GuestAddr(buf), &s.fixed[..copied])
-        .map_err(|_| Errno::EFAULT)?;
+    whole(buf, &s.fixed[..copied])?;
     Ok(0)
 }
 
@@ -536,9 +541,11 @@ fn listmount(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Re
             out.push(unique);
         }
     }
+    // One `copy_to_user` of the IDs: those before a page the caller may
+    // not write are written, then `EFAULT`.
     let bytes: Vec<u8> = out.iter().flat_map(|u| u.to_le_bytes()).collect();
-    c.mem
-        .write(GuestAddr(ids), &bytes)
-        .map_err(|_| Errno::EFAULT)?;
+    if c.copy_out(ids, &bytes) < bytes.len() {
+        return Err(Errno::EFAULT);
+    }
     Ok(out.len() as u64)
 }

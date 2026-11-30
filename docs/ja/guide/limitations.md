@@ -377,7 +377,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
-  通知、`UFFDIO_API` の返答、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
+  通知、`UFFDIO_API` の返答、`listmount` の ID、`statmount` の文字列とそのあとの構造体（文字列で
+  フォールトすると構造体は書きません）、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
   も同じで、そのあと `EFAULT` になります。読み込みの形式より小さいバッファーは、バッファーを
   見る前に `ENOSPC` です。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
   `mq_timedreceive` の優先度、`io_setup` のコンテキスト、`lsm_list_modules` の ID、

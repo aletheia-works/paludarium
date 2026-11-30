@@ -2159,11 +2159,14 @@ impl Counts {
 }
 
 /// A datagram from another guest socket.
+#[derive(Clone)]
 struct Datagram {
     from: SocketAddr,
     seq: u64,
     /// The real time it came, which a timestamp gives.
     came: Option<u64>,
+    /// Its TTL, or hop limit, as it came.
+    ttl: u8,
     bytes: Vec<u8>,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
@@ -2486,6 +2489,15 @@ struct Options {
     pktinfo_device: u32,
     /// `SO_TIMESTAMP`, its kin and `SO_TIMESTAMPING`.
     timestamps: Timestamps,
+    /// `IP_TTL` (`uc_ttl`) and `IPV6_UNICAST_HOPS` (`hop_limit`): the TTL
+    /// and hop limit of what the socket sends to one address, -1 for the
+    /// namespace's `ip_default_ttl` and the output device's `hop_limit`.
+    unicast_ttl: i32,
+    unicast_hops: i32,
+    /// `IP_RECVTTL` and `IPV6_RECVHOPLIMIT`: a datagram comes with its TTL
+    /// (`IP_TTL`), or an IPv6 one with its hop limit (`IPV6_HOPLIMIT`).
+    receive_ttl: bool,
+    receive_hops: bool,
 }
 impl Options {
     /// The device a datagram to the IPv6 address `to` goes out through, of
@@ -2549,6 +2561,10 @@ impl Default for Options {
             multicast_all6: true,
             pktinfo_device: 0,
             timestamps: Timestamps::default(),
+            unicast_ttl: -1,
+            unicast_hops: -1,
+            receive_ttl: false,
+            receive_hops: false,
         }
     }
 }
@@ -3705,7 +3721,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            let mut sent = self.sent(&mut s, from, plain_to, &options, ids);
+            let mut sent = self.sent(&mut s, from, plain_to, &options, ids, index);
             if v6 {
                 flow.label = sent.label();
             }
@@ -3879,7 +3895,14 @@ impl InetSocket {
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
             let to_peer = s.peer == Some(dest);
-            let sent = self.sent(&mut s, from, dest, &options, ids);
+            let sent = self.sent(
+                &mut s,
+                from,
+                dest,
+                &options,
+                ids,
+                crate::netdev::LOOPBACK_INDEX,
+            );
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -4008,6 +4031,7 @@ impl InetSocket {
         s.inbox.push_back(Datagram {
             from,
             seq,
+            ttl: sent.ttl,
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: bytes[..kept].to_vec(),
             size,
@@ -4016,9 +4040,10 @@ impl InetSocket {
         self.signals.waking(Reason::In);
         self.hub.changed();
     }
-    /// What a datagram from `from` to `to` that this socket sends now is
-    /// made with (`ip_make_skb`, `ip6_make_skb`), for its receivers'
-    /// filters: a connected socket's next IPv4 ID, and its flow hash.
+    /// What a datagram from `from` to `to` that this socket sends now out
+    /// through the device `out` is made with (`ip_make_skb`,
+    /// `ip6_make_skb`), for its receivers: a connected socket's next IPv4
+    /// ID, its flow hash, and its TTL ([`Self::unicast_ttl`]).
     fn sent(
         &self,
         s: &mut State,
@@ -4026,6 +4051,7 @@ impl InetSocket {
         to: SocketAddr,
         options: &Options,
         ids: (u32, u32),
+        out: i32,
     ) -> arrival::Sent {
         let (from, to) = (
             SocketAddr::new(plain(from.ip()), from.port()),
@@ -4049,13 +4075,36 @@ impl InetSocket {
             ids,
         );
         sent.labelled = self.network.auto_labels();
+        sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out);
         sent
     }
+    /// The TTL of what this socket sends to one address out through the
+    /// device `out`: its own `IP_TTL` or `IPV6_UNICAST_HOPS`, else the
+    /// namespace's `ip_default_ttl` (`ip_select_ttl`, `ip4_dst_hoplimit`),
+    /// or the device's `hop_limit` (`ip6_sk_dst_hoplimit`,
+    /// `ip6_dst_hoplimit`), or `all`'s for no device.
+    fn unicast_ttl(&self, options: &Options, v6: bool, out: i32) -> u8 {
+        let own = if v6 {
+            options.unicast_hops
+        } else {
+            options.unicast_ttl
+        };
+        if let Ok(ttl) = u8::try_from(own) {
+            return ttl;
+        }
+        if !v6 {
+            return self.network.addresses().default_ttl4;
+        }
+        let devices = self.network.devices();
+        let limit = devices
+            .by_index(out)
+            .map_or(devices.all6.hop_limit, |device| device.conf6.hop_limit);
+        u8::try_from(limit).unwrap_or(arrival::HOPS)
+    }
     /// The first datagram that has come, a guest socket's or the stub's
-    /// ready answer, in the order they came: its sender and bytes, whether
-    /// it is the answer, and when it came (an answer, none: it comes as it
-    /// is read).
-    fn first_datagram(&self, s: &State) -> Option<(SocketAddr, Vec<u8>, bool, Option<u64>)> {
+    /// ready answer, in the order they came, and whether it is the answer
+    /// (which has no time it came: it comes as it is read).
+    fn first_datagram(&self, s: &State) -> Option<(Datagram, bool)> {
         let answer = s
             .queries
             .front()
@@ -4064,11 +4113,18 @@ impl InetSocket {
             (Some((seq, from, answer)), datagram)
                 if datagram.is_none_or(|datagram| seq < datagram.seq) =>
             {
-                Some((from, answer, true, None))
+                // The stub's answer comes as from a server one hop away.
+                let answer = Datagram {
+                    from,
+                    seq,
+                    came: None,
+                    ttl: arrival::HOPS,
+                    size: answer.len(),
+                    bytes: answer,
+                };
+                Some((answer, true))
             }
-            (_, Some(datagram)) => {
-                Some((datagram.from, datagram.bytes.clone(), false, datagram.came))
-            }
+            (_, Some(datagram)) => Some((datagram.clone(), false)),
             _ => None,
         }
     }
@@ -4083,7 +4139,17 @@ impl InetSocket {
         if let Some(error) = s.error.take() {
             return Err(error);
         }
-        let Some((from, bytes, answer, came)) = self.first_datagram(&s) else {
+        let Some((
+            Datagram {
+                from,
+                bytes,
+                came,
+                ttl,
+                ..
+            },
+            answer,
+        )) = self.first_datagram(&s)
+        else {
             return if s.read_shut && waits {
                 Ok(Received::bytes(0))
             } else {
@@ -4110,6 +4176,7 @@ impl InetSocket {
             length: bytes.len(),
             from: Some(from),
             came,
+            ttl,
             ..Received::bytes(n)
         })
     }
@@ -4121,7 +4188,7 @@ impl InetSocket {
     fn next_datagram(&self) -> usize {
         let s = self.lock();
         self.first_datagram(&s)
-            .map_or(0, |(_, bytes, ..)| bytes.len())
+            .map_or(0, |(datagram, _)| datagram.bytes.len())
     }
     /// The bytes waiting to be read, and to be sent, for `FIONREAD` and
     /// `SIOCOUTQ`; a listener has neither (EINVAL, as Linux's `tcp_ioctl`).
@@ -5349,6 +5416,8 @@ struct Received {
     urgent: bool,
     /// When a datagram came, which a timestamp gives.
     came: Option<u64>,
+    /// A datagram's TTL, or hop limit.
+    ttl: u8,
 }
 impl Received {
     fn bytes(count: usize) -> Self {
@@ -5359,6 +5428,7 @@ impl Received {
             at_mark: false,
             urgent: false,
             came: None,
+            ttl: 0,
         }
     }
 }
@@ -6250,15 +6320,35 @@ pub(crate) fn dispatch(
             // A datagram's timestamps, as `udp_recvmsg` gives them
             // (`sock_recv_timestamp`); with no control buffer, only
             // MSG_CTRUNC tells of them.
-            let timestamps = socket.options().timestamps;
-            let mut used = 0u64;
-            if let Some(came) = received.came.filter(|_| timestamps.wanted()) {
-                let mut room = (header.control, header.control_len);
-                if header.control == 0 || timestamps.put(c, &mut room, came) {
+            let options = *socket.options();
+            let timestamps = options.timestamps;
+            let mut room = (header.control, header.control_len);
+            if let Some(came) = received.came.filter(|_| timestamps.wanted())
+                && (header.control == 0 || timestamps.put(c, &mut room, came))
+            {
+                flags |= MSG_CTRUNC;
+            }
+            // Then `IP_RECVTTL`'s TTL of an IPv4 datagram, to an IPv6 socket
+            // too, or `IPV6_RECVHOPLIMIT`'s hop limit of an IPv6 one, as an
+            // `int` (`ip_cmsg_recv_offset`, `ip6_datagram_recv_specific_ctl`).
+            if socket.datagram
+                && let Some(from) = received.from
+            {
+                let v4 = plain(from.ip()).is_ipv4();
+                let (wanted, level, kind) = if v4 {
+                    (options.receive_ttl, 0, 2)
+                } else {
+                    (options.receive_hops, 41, 52)
+                };
+                let ttl = i32::from(received.ttl).to_le_bytes();
+                if wanted
+                    && (header.control == 0
+                        || crate::sockets::put_control_at(c, &mut room, level, kind, &ttl))
+                {
                     flags |= MSG_CTRUNC;
                 }
-                used = header.control_len - room.1;
             }
+            let used = header.control_len - room.1;
             // `____sys_recvmsg` puts msg_flags back before msg_controllen.
             crate::sockets::header_write(c, a[1] + 48, &flags.to_le_bytes())?;
             crate::sockets::header_write(c, a[1] + 40, &used.to_le_bytes())?;
@@ -6674,6 +6764,36 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     .ok_or(ENODEV)?
             };
             bind_to_device(c, socket, &mut socket.options(), index.cast_signed())?;
+        }
+        // `IP_TTL`: -1 or 1 to 255, of one byte too, but not of none
+        // (`do_ip_setsockopt`).
+        (0, 2) => {
+            let value = option4_int(c, at, len)?;
+            if (len as u32 as i32) < 1 || value != -1 && !(1..=255).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().unicast_ttl = value;
+        }
+        // `IP_RECVTTL`, which TCP takes and never uses.
+        (0, 12) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().receive_ttl = value != 0;
+        }
+        // `IPV6_UNICAST_HOPS`: -1 to 255, of an `int`; 0 too.
+        (41, 16) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 || !(-1..=255).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().unicast_hops = value;
+        }
+        // `IPV6_RECVHOPLIMIT`, of an `int`.
+        (41, 51) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().receive_hops = value != 0;
         }
         // `IPV6_MULTICAST_HOPS`, not of TCP (`ENOPROTOOPT`): -1 is 1.
         (41, 18) if socket.family == Family::V6 => {
@@ -7177,6 +7297,30 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 12) => i32::from(options.quick_ack),
                 (6, 18) => options.user_timeout,
                 (0, 1) => options.type_of_service,
+                // `IP_TTL`: the namespace's `ip_default_ttl` while none.
+                (0, 2) if options.unicast_ttl < 0 => {
+                    i32::from(socket.network.addresses().default_ttl4)
+                }
+                (0, 2) => options.unicast_ttl,
+                (0, 12) => i32::from(options.receive_ttl),
+                // `IPV6_UNICAST_HOPS`: while none, the `hop_limit` of the
+                // device of the route a connected socket keeps, else
+                // `all`'s (`do_ipv6_getsockopt`).
+                (41, 16) if socket.family == Family::V6 => {
+                    if options.unicast_hops >= 0 {
+                        options.unicast_hops
+                    } else {
+                        let device = socket.lock().kept6.map(|kept| match kept.dest {
+                            Dest::Veth(index, _) => index,
+                            _ => crate::netdev::LOOPBACK_INDEX,
+                        });
+                        let devices = socket.network.devices();
+                        device
+                            .and_then(|index| devices.by_index(index))
+                            .map_or(devices.all6.hop_limit, |d| d.conf6.hop_limit)
+                    }
+                }
+                (41, 51) if socket.family == Family::V6 => i32::from(options.receive_hops),
                 // `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP` and
                 // `IP_MULTICAST_ALL`.
                 (0, 33) => i32::from(options.multicast_ttl),

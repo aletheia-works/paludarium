@@ -93,8 +93,9 @@ pub(crate) struct Conf4 {
 }
 
 /// A device's IPv6 settings, or those of `all` or `default`
-/// (`struct ipv6_devconf`), as Linux is built: all 0 but `accept_dad`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// (`struct ipv6_devconf`), as Linux is built: all 0 but `accept_dad` and
+/// `hop_limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Conf6 {
     pub forwarding: i32,
     pub disable_ipv6: i32,
@@ -102,6 +103,22 @@ pub(crate) struct Conf6 {
     /// -1 (`ipv6_add_dev`). An address of a device is checked for
     /// duplicates unless both its and `all`'s are below 1.
     pub accept_dad: i32,
+    /// `DEVCONF_HOPLIMIT`, 1 to 255, 64 as Linux is built
+    /// (`IPV6_DEFAULT_HOPLIMIT`): the hop limit of a packet out through the
+    /// device whose socket sets none (`ip6_dst_hoplimit`); `all`'s, that
+    /// an unconnected socket's `IPV6_UNICAST_HOPS` reads. A write to `all`
+    /// changes no device's.
+    pub hop_limit: i32,
+}
+impl Default for Conf6 {
+    fn default() -> Self {
+        Self {
+            forwarding: 0,
+            disable_ipv6: 0,
+            accept_dad: 0,
+            hop_limit: 64,
+        }
+    }
 }
 
 /// What a device has sent or taken in: its packets and their bytes

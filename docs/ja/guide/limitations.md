@@ -1073,7 +1073,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     閉じます。
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
-  ソケットのフィルターなど、Linux にあるほかのオプションです。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
+  ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
+  オプション（`IP_MINTTL`、`IP_RECVTOS`、`IPV6_TCLASS`、UDP のものすべてなど）です。
+  inet のソケットの `sendmsg` は制御メッセージを読まないので、データグラムはソケットの TTL や
+  ホップ限度を持ちます。Linux はそこで `IP_TTL` と `IPV6_HOPLIMIT` を取ります。経路の
+  `hoplimit` のメトリックはどちらも決めません。Linux の `ip4_dst_hoplimit` と
+  `ip6_dst_hoplimit` は sysctl より先にそれを取ります。接続した TCP のソケットの
+  `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
+  デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない
   Linux と同じです。SELinux のある Linux は送り手や相手のコンテキストを渡し、
   AppArmor のある Linux は `SO_PEERSEC` で相手のラベルを渡します。

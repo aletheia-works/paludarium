@@ -203,9 +203,10 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
-/// `ipv6/auto_flowlabels`,
+/// `ipv4/ip_default_ttl`, `ipv6/auto_flowlabels`,
 /// `ipv4/conf/<device>/forwarding` and `rp_filter`, and
-/// `ipv6/conf/<device>/accept_dad`, `disable_ipv6` and `forwarding`.
+/// `ipv6/conf/<device>/accept_dad`, `disable_ipv6`, `forwarding` and
+/// `hop_limit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Net {
     IpForward,
@@ -219,11 +220,14 @@ pub(crate) enum Net {
     UseNeigh,
     /// IPv6's `auto_flowlabels`.
     AutoFlowlabels,
+    /// IPv4's `ip_default_ttl`.
+    DefaultTtl,
     Forwarding(Target),
     RpFilter(Target),
     DisableIpv6(Target),
     Forwarding6(Target),
     AcceptDad(Target),
+    HopLimit(Target),
 }
 
 /// A file of a device's directory, by name, and what it is for a device.
@@ -234,10 +238,11 @@ const CONF4: [DeviceFile; 2] = [
     (b"forwarding", Net::Forwarding),
     (b"rp_filter", Net::RpFilter),
 ];
-const CONF6: [DeviceFile; 3] = [
+const CONF6: [DeviceFile; 4] = [
     (b"accept_dad", Net::AcceptDad),
     (b"disable_ipv6", Net::DisableIpv6),
     (b"forwarding", Net::Forwarding6),
+    (b"hop_limit", Net::HopLimit),
 ];
 
 /// A file of `/proc/sys/fs/mqueue`.
@@ -1035,6 +1040,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/auto_flowlabels" => return Some(Entry::Net(Net::AutoFlowlabels)),
         b"/ipv6/fib_multipath_hash_fields" => return Some(Entry::Net(Net::HashFields(true))),
         b"/ipv6/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(true))),
+        b"/ipv4/ip_default_ttl" => return Some(Entry::Net(Net::DefaultTtl)),
         b"/ipv4/ip_forward" => return Some(Entry::Net(Net::IpForward)),
         _ => {}
     }
@@ -1182,6 +1188,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"fib_multipath_hash_policy", DT_REG),
             (b"fib_multipath_hash_seed", DT_REG),
             (b"fib_multipath_use_neigh", DT_REG),
+            (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
         ],
         Directory::Ipv6 => vec![
@@ -1308,6 +1315,7 @@ fn child(
             b"fib_multipath_hash_policy" => Some(Entry::Net(Net::HashPolicy(false))),
             b"fib_multipath_hash_seed" => Some(Entry::Net(Net::HashSeed)),
             b"fib_multipath_use_neigh" => Some(Entry::Net(Net::UseNeigh)),
+            b"ip_default_ttl" => Some(Entry::Net(Net::DefaultTtl)),
             b"ip_forward" => Some(Entry::Net(Net::IpForward)),
             _ => None,
         },
@@ -1741,6 +1749,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::HashFields(v6) => policy(v6).fields,
         Net::UseNeigh => u32::from(addresses.use_neigh4),
         Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
+        Net::DefaultTtl => u32::from(addresses.default_ttl4),
         _ => {
             drop(addresses);
             return line(net_value(network, file));
@@ -1758,12 +1767,14 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashPolicy(_)
         | Net::HashFields(_)
         | Net::UseNeigh
-        | Net::AutoFlowlabels => Target::All,
+        | Net::AutoFlowlabels
+        | Net::DefaultTtl => Target::All,
         Net::Forwarding(target)
         | Net::RpFilter(target)
         | Net::DisableIpv6(target)
         | Net::Forwarding6(target)
-        | Net::AcceptDad(target) => target,
+        | Net::AcceptDad(target)
+        | Net::HopLimit(target) => target,
     };
     let Some((conf4, conf6)) = crate::netconf::get(&network.devices(), target) else {
         return 0;
@@ -1773,12 +1784,14 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashPolicy(_)
         | Net::HashFields(_)
         | Net::UseNeigh
-        | Net::AutoFlowlabels => 0,
+        | Net::AutoFlowlabels
+        | Net::DefaultTtl => 0,
         Net::IpForward | Net::Forwarding(_) => conf4.forwarding,
         Net::RpFilter(_) => conf4.rp_filter,
         Net::DisableIpv6(_) => conf6.disable_ipv6,
         Net::Forwarding6(_) => conf6.forwarding,
         Net::AcceptDad(_) => conf6.accept_dad,
+        Net::HopLimit(_) => conf6.hop_limit,
     }
 }
 
@@ -2020,13 +2033,15 @@ impl NetFile {
     ///   `fib_multipath_hash_policy` (0 to 3, `proc_dou8vec_minmax`) and
     ///   `fib_multipath_hash_fields` (1 to 0xfff), and
     ///   `fib_multipath_use_neigh` (0 or 1, `proc_dou8vec_minmax`), and
-    ///   IPv6's `auto_flowlabels` (0 to 3, `proc_dou8vec_minmax`), `EINVAL`
+    ///   IPv6's `auto_flowlabels` (0 to 3, `proc_dou8vec_minmax`), and
+    ///   IPv4's `ip_default_ttl` (1 to 255, `proc_dou8vec_minmax`), `EINVAL`
     ///   out of range.
     /// - `rp_filter` (`devinet_conf_proc`) takes one so, and marks the
     ///   device as set whatever comes of it.
     /// - IPv6's (`addrconf_sysctl_disable`, `addrconf_sysctl_forward`) take
     ///   one so too, as Linux master's handlers do (7.0's left a bad value
-    ///   unreported, and had `forwarding` of `all` or a device return 1).
+    ///   unreported, and had `forwarding` of `all` or a device return 1);
+    ///   `hop_limit` (`proc_dointvec_minmax`) only from 1 to 255 (`EINVAL`).
     fn take(&self, buf: &[u8], position: &mut u64, net_admin: bool) -> Result<usize, Errno> {
         // `proc_first_pos_non_zero_ignore`: past the start, a write is
         // taken whole and sets nothing.
@@ -2097,6 +2112,32 @@ impl NetFile {
                     .ok_or(Errno::EINVAL)?;
                 self.network.addresses().auto_flowlabels6 = value;
                 Ok(buf.len())
+            }
+            // `proc_dou8vec_minmax`, 1 to 255.
+            Net::DefaultTtl => {
+                if *position != 0 {
+                    return advance(position, buf.len());
+                }
+                let value = u8::try_from(parse_uint(buf)?)
+                    .ok()
+                    .filter(|value| *value >= 1)
+                    .ok_or(Errno::EINVAL)?;
+                self.network.addresses().default_ttl4 = value;
+                Ok(buf.len())
+            }
+            // `proc_dointvec_minmax`, 1 to 255; past the start, the value
+            // as it was.
+            Net::HopLimit(target) => {
+                let (value, taken) = match parsed {
+                    Ok((value, consumed)) => (value, consumed),
+                    Err(true) => (net_value(&self.network, self.file), buf.len()),
+                    Err(false) => return Err(Errno::EINVAL),
+                };
+                if !(1..=255).contains(&value) {
+                    return Err(Errno::EINVAL);
+                }
+                crate::netconf::set_hop_limit(&mut self.network.devices(), target, value);
+                advance(position, taken)
             }
             Net::IpForward | Net::Forwarding(_) => {
                 if !net_admin {
@@ -2973,9 +3014,61 @@ mod tests {
                 b"..",
                 b"accept_dad",
                 b"disable_ipv6",
-                b"forwarding"
+                b"forwarding",
+                b"hop_limit"
             ]
         );
+    }
+
+    #[test]
+    fn ip_default_ttl_and_hop_limit_take_1_to_255_each_where_it_is_kept() {
+        let network = Arc::new(crate::inet::Network::isolated(crate::users::first()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let write = |file, text: &[u8]| {
+            let file = NetFile {
+                file,
+                network: Arc::clone(&network),
+                host: Arc::clone(&host),
+            };
+            file.take(text, &mut 0, false)
+        };
+        let read = |file| String::from_utf8(net_line(&network, file)).unwrap();
+        // `proc_dou8vec_minmax` from 1 to 255, the namespace's own.
+        assert_eq!(read(Net::DefaultTtl), "64\n");
+        for bad in [&b"0"[..], b"256", b"-1", b"x"] {
+            assert_eq!(write(Net::DefaultTtl, bad), Err(Errno::EINVAL), "{bad:?}");
+        }
+        assert_eq!(write(Net::DefaultTtl, b"100\n"), Ok(4));
+        assert_eq!(read(Net::DefaultTtl), "100\n");
+        let other = crate::inet::Network::isolated(crate::users::first());
+        assert_eq!(net_line(&other, Net::DefaultTtl), b"64\n");
+        // `proc_dointvec_minmax` from 1 to 255, each device's, `all`'s and
+        // `default`'s apart: a write to `all` changes no device's.
+        let lo = Target::Device(crate::netdev::LOOPBACK_INDEX);
+        for target in [Target::All, Target::Default, lo] {
+            assert_eq!(read(Net::HopLimit(target)), "64\n");
+        }
+        for bad in [&b"0"[..], b"256", b"-1", b"x"] {
+            assert_eq!(write(Net::HopLimit(lo), bad), Err(Errno::EINVAL), "{bad:?}");
+        }
+        assert_eq!(write(Net::HopLimit(lo), b"77"), Ok(2));
+        assert_eq!(write(Net::HopLimit(Target::All), b"55\n"), Ok(3));
+        assert_eq!(write(Net::HopLimit(Target::Default), b"44"), Ok(2));
+        assert_eq!(read(Net::HopLimit(lo)), "77\n");
+        assert_eq!(read(Net::HopLimit(Target::All)), "55\n");
+        assert_eq!(read(Net::HopLimit(Target::Default)), "44\n");
+        // A device made now takes `default`'s, as `ipv6_add_dev` copies it.
+        let default6 = network.devices().default6;
+        let va = crate::netdev::Device::veth(
+            1000,
+            b"va".to_vec(),
+            [2, 0, 0, 0, 0, 0xa],
+            1500,
+            (crate::netdev::Conf4::default(), default6),
+        );
+        network.devices().add(va, true);
+        assert_eq!(read(Net::HopLimit(Target::Device(1000))), "44\n");
     }
 
     #[test]

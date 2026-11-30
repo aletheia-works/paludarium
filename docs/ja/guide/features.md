@@ -4508,9 +4508,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - `/proc/sys/net` には、Linux の `net/ipv4/devinet.c` と `net/ipv6/addrconf.c` が `all`、
   `default`、デバイスごと（`lo` と veth の端）に持つのと同じく、開いたプロセスのネットワーク名前空間の
   設定があります。`ipv4/ip_forward`、`ipv4/conf/<デバイス>/forwarding` と `rp_filter`、
-  `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、
+  `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
-  `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv6/auto_flowlabels` です。
+  `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
+  `ipv6/auto_flowlabels` です。
   ファイルとディレクトリは、
   ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
   書き込みで開けるのは、root と、その名前空間への `CAP_NET_ADMIN` を持つものです
@@ -4553,6 +4554,13 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     IPv6 の UDP のデータグラムと TCP のセグメントは、送り手の名前空間のものが 1 か 3 のときは、
     `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じくハッシュから作る自動のフローラベルを
     持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
+  - `ip_default_ttl` は 1 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 64
+    （`IPDEFTTL`）です。`IP_TTL` のないソケットの IPv4 のパケットの TTL で（`ip4_dst_hoplimit`）、
+    そのソケットの `IP_TTL` が読む値です。`hop_limit` は 1 から 255 を取り
+    （`proc_dointvec_minmax`）、組み込みの値は 64 です。デバイスのものは、`IPV6_UNICAST_HOPS` の
+    ないソケットがそのデバイスから出す IPv6 のパケットのホップ限度で（`ip6_dst_hoplimit`）、
+    新しいデバイスは `default` のものを取ります。`all` のものはどのデバイスのものも変えず、
+    接続していないソケットの `IPV6_UNICAST_HOPS` が読む値です。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 
@@ -5825,10 +5833,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     データグラム全体ですが、`__ip_append_data` か `__ip6_append_data` がページに置く
     とき（ヘッダと確保する余白を合わせて `SKB_MAX_ALLOC` を超えるとき）は UDP ヘッダの
     終わりまでです。
-  - IPv4 のヘッダには `IP_TOS`、`DF`、64 の TTL と、接続したソケットなら `connect` が
-    決める乱数から続く ID（ほかは乱数）が入ります。IPv6 のヘッダには 64 のホップ限度と、
-    `net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
-    フローラベルが入ります。UDP のチェックサムは、
+  - IPv4 のヘッダには `IP_TOS`、`DF`、`IP_TTL` かそれがなければ `net.ipv4.ip_default_ttl` の
+    TTL と、接続したソケットなら `connect` が決める乱数から続く ID（ほかは乱数）が入ります。
+    IPv6 のヘッダには `IPV6_UNICAST_HOPS` かそれがなければ出ていくデバイスの `hop_limit` の
+    ホップ限度と、`net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
+    フローラベルが入ります。フィルターから見た TCP のセグメントのものは 64 です。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。
   - コンテキストの `len` は UDP ヘッダとペイロードの長さ、`protocol` は `ETH_P_IP` か
@@ -6471,7 +6480,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
-    `IP_TOS`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じで、`SO_SNDBUF` と `SO_RCVBUF` は既定の `wmem_max` と `rmem_max`（212992）までを
+    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、
+    `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
+    `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
+    デバイスの `hop_limit`、ほかは `all` のものを読みます（`do_ipv6_getsockopt`）。`IP_RECVTTL` が
+    あると IPv4 のアドレスからのデータグラムは（IPv6 のソケットへも）TTL（`IP_TTL`）を、
+    `IPV6_RECVHOPLIMIT` があると IPv6 のアドレスからのものはホップ限度（`IPV6_HOPLIMIT`）を、
+    それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に
+    切ります。DNS の代わりの答えは 64 を伴います。`SO_SNDBUF` と `SO_RCVBUF` は既定の `wmem_max` と `rmem_max`（212992）までを
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを

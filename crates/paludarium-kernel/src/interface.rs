@@ -1420,6 +1420,10 @@ pub(crate) struct Addresses {
     /// IPv6's `auto_flowlabels`: 0 to 3, 1 (`IP6_DEFAULT_AUTO_FLOW_LABELS`)
     /// as a namespace starts.
     pub auto_flowlabels6: u8,
+    /// IPv4's `ip_default_ttl`: 1 to 255, 64 (`IPDEFTTL`) as a namespace
+    /// starts, not taken from another (`inet_init_net`). The TTL of a
+    /// packet whose socket sets none (`ip4_dst_hoplimit`).
+    pub default_ttl4: u8,
     serials6: Serials6,
 }
 /// What the route an IPv6 socket keeps hangs on ([`Addresses::keeps6`]):
@@ -1533,6 +1537,7 @@ impl Addresses {
             multipath6: crate::multipath::Policy::default(),
             use_neigh4: false,
             auto_flowlabels6: 1,
+            default_ttl4: 64,
         }
     }
     /// A packet goes out through the loopback to `next` at `now`, as

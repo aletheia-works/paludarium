@@ -5288,10 +5288,11 @@ kernel.
   Linux's `net/ipv4/devinet.c` and `net/ipv6/addrconf.c` keep them for
   `all`, `default` and each device (`lo` and the veth ends): `ipv4/ip_forward`,
   `ipv4/conf/<device>/forwarding` and `rp_filter`, and
-  `ipv6/conf/<device>/accept_dad`, `disable_ipv6` and `forwarding`,
-  `ipv4/fib_multipath_hash_seed`, `ipv4/fib_multipath_use_neigh`,
-  `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of `ipv4`
-  and of `ipv6`, and `ipv6/auto_flowlabels`. They and their
+  `ipv6/conf/<device>/accept_dad`, `disable_ipv6`, `forwarding` and
+  `hop_limit`, `ipv4/fib_multipath_hash_seed`,
+  `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
+  `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
+  `ipv4/ip_default_ttl` and `ipv6/auto_flowlabels`. They and their
   directories belong to the root of the user namespace that owns the
   network namespace; the files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
@@ -5341,6 +5342,15 @@ kernel.
     where the sender's namespace has 1 or 3, as a socket that has not set
     `IPV6_AUTOFLOWLABEL` takes it (`ip6_make_flowlabel`), and none at 0
     and 2.
+  - `ip_default_ttl` takes 1 to 255 (`proc_dou8vec_minmax`), 64
+    (`IPDEFTTL`) in every new namespace; it is the TTL of an IPv4 packet
+    whose socket has no `IP_TTL` (`ip4_dst_hoplimit`), and what that
+    socket's `IP_TTL` reads. `hop_limit` takes 1 to 255
+    (`proc_dointvec_minmax`), 64 as built: a device's is the hop limit of
+    an IPv6 packet out through it whose socket has no
+    `IPV6_UNICAST_HOPS` (`ip6_dst_hoplimit`), a new device takes
+    `default`'s, and `all`'s, which changes no device's, is what an
+    unconnected socket's `IPV6_UNICAST_HOPS` reads.
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 
@@ -6857,10 +6867,12 @@ kernel.
     `__ip_append_data` or `__ip6_append_data` puts it in pages (past
     `SKB_MAX_ALLOC` with the headers and the room they reserve), when it is
     the UDP header's.
-  - The IPv4 header has `IP_TOS`, `DF`, a TTL of 64 and a connected
-    socket's IDs from the random one `connect` gives (else a random one);
-    the IPv6 header a hop limit of 64 and the auto flow label of the
-    datagram's hash, where `net.ipv6.auto_flowlabels` gives one. The UDP
+  - The IPv4 header has `IP_TOS`, `DF`, the TTL of `IP_TTL` or else
+    `net.ipv4.ip_default_ttl`, and a connected socket's IDs from the random
+    one `connect` gives (else a random one); the IPv6 header the hop limit
+    of `IPV6_UNICAST_HOPS` or else its output device's `hop_limit`, and the
+    auto flow label of the datagram's hash, where `net.ipv6.auto_flowlabels`
+    gives one. A TCP segment's, as a filter sees it, is 64. The UDP
     checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
     that goes in fragments.
   - The context's `len` is the UDP header's and the payload's; `protocol`
@@ -7607,7 +7619,17 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `IP_TOS` and `IPV6_V6ONLY`, with Linux's defaults and range checks: `SO_SNDBUF` and `SO_RCVBUF` are at most the default
+    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IPV6_UNICAST_HOPS`,
+    `IPV6_RECVHOPLIMIT` and `IPV6_V6ONLY`, with Linux's defaults and range
+    checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
+    then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
+    to 255 of an `int`, and while -1 reads the `hop_limit` of the device of
+    a connected socket's route, else `all`'s (`do_ipv6_getsockopt`). With
+    `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
+    comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
+    IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after
+    its timestamp, cut to the control buffer as `put_cmsg` cuts it; the
+    DNS stub's answer comes with 64. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
     `wmem_max` and `rmem_max` (212992), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two

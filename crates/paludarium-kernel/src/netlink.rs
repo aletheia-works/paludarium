@@ -3702,8 +3702,9 @@ fn inet6_settings(conf: crate::netdev::Conf6, up: bool, stats: bool) -> Vec<u8> 
         60000, 0, 0, 0, 0, 0, 0, -1, 0, 0, 10000, 1000, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 3_600_000,
         0, 0, 1, 0, 0, 0, 0, 0, 1024, 0, 65535, -1, 1, 0, 0, 0,
     ];
-    // `DEVCONF_FORWARDING` and `DEVCONF_DISABLE_IPV6`.
+    // `DEVCONF_FORWARDING`, `DEVCONF_HOPLIMIT` and `DEVCONF_DISABLE_IPV6`.
     values[0] = conf.forwarding;
+    values[1] = conf.hop_limit;
     values[26] = conf.disable_ipv6;
     let words =
         |values: &[i32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };

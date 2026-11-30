@@ -270,6 +270,20 @@ pub(crate) fn set_accept_dad(devices: &mut Devices, target: Target, value: i32) 
         }
     }
 }
+/// A write of `hop_limit` of `target`, which the next packet out through
+/// the device reads; `all`'s changes no device's, as `proc_dointvec_minmax`
+/// writes it alone.
+pub(crate) fn set_hop_limit(devices: &mut Devices, target: Target, value: i32) {
+    match target {
+        Target::Default => devices.default6.hop_limit = value,
+        Target::All => devices.all6.hop_limit = value,
+        Target::Device(index) => {
+            if let Some(device) = devices.by_index_mut(index) {
+                device.conf6.hop_limit = value;
+            }
+        }
+    }
+}
 /// A write of `disable_ipv6` of `target`: the devices whose IPv6 it turns
 /// off or on, by index.
 pub(crate) fn set_disable_ipv6(

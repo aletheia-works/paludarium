@@ -33,6 +33,20 @@ pub struct GeneratedSource {
     /// What the kernel keeps of that file system (the PID namespace a proc
     /// file system shows), which a walk into it hands back.
     pub kept: Option<Kept>,
+    /// The file system that holds the names the kernel does not make, as
+    /// devtmpfs keeps the ones root adds (`/dev` only): every call on the
+    /// mount goes to it but the root's `stat`, which stays the kernel's.
+    /// None for a file system that holds no other names.
+    pub backing: Option<GeneratedBacking>,
+}
+/// The file system behind a [`GeneratedSource`] ([`GeneratedSource::backing`]),
+/// one for the whole machine.
+#[derive(Clone)]
+pub struct GeneratedBacking(pub Arc<dyn FileSystem>);
+impl std::fmt::Debug for GeneratedBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GeneratedBacking")
+    }
 }
 /// What the kernel keeps with a file system it makes the files of.
 #[derive(Clone)]
@@ -74,14 +88,24 @@ impl GeneratedFs {
     fn refused<T>(&self, error: Errno) -> Result<T, Errno> {
         Err(if self.0.shallow { Errno::ENOENT } else { error })
     }
+    /// The file system that holds the names the kernel does not make
+    /// ([`GeneratedSource::backing`]), if any.
+    fn backing(&self) -> Option<&dyn FileSystem> {
+        self.0.backing.as_ref().map(|backing| &*backing.0)
+    }
 }
 impl HostFs for GeneratedFs {
-    fn open(&self, _path: &[u8], _flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        match self.backing() {
+            Some(fs) => fs.open(path, flags, mode),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn metadata(&self, path: &[u8], _follow: bool) -> Result<FileStat, Errno> {
+    fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         if path == self.0.path.as_slice() {
             Ok(self.0.stat)
+        } else if let Some(fs) = self.backing() {
+            fs.metadata(path, follow)
         } else if !self.0.shallow
             && self.0.stat.mode & S_IFMT == S_IFDIR
             && within(path, &self.0.path)
@@ -95,79 +119,127 @@ impl HostFs for GeneratedFs {
             Err(Errno::ENOENT)
         }
     }
-    fn mkdir(&self, _path: &[u8], _mode: u32) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.mkdir(path, mode),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn unlink(&self, _path: &[u8], _directory: bool) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.unlink(path, directory),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn link(&self, _old: &[u8], _new: &[u8]) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.link(old, new),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn symlink(&self, _target: &[u8], _path: &[u8]) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.symlink(target, path),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn readlink(&self, _path: &[u8]) -> Result<Vec<u8>, Errno> {
-        self.refused(Errno::EINVAL)
+    fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        match self.backing() {
+            Some(fs) => fs.readlink(path),
+            None => self.refused(Errno::EINVAL),
+        }
     }
-    fn rename(&self, _old: &[u8], _new: &[u8]) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+    fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.rename(old, new),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn rename_with(&self, _old: &[u8], _new: &[u8], flags: u32) -> Result<(), Errno> {
-        self.refused(if flags == 0 {
-            Errno::EOPNOTSUPP
-        } else {
-            Errno::EINVAL
-        })
+    fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.rename_with(old, new, flags),
+            None => self.refused(if flags == 0 {
+                Errno::EOPNOTSUPP
+            } else {
+                Errno::EINVAL
+            }),
+        }
     }
-    fn read_dir(&self, _path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
-        self.refused(Errno::ENOTDIR)
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
+        match self.backing() {
+            Some(fs) => fs.read_dir(path),
+            None => self.refused(Errno::ENOTDIR),
+        }
     }
-    fn statfs(&self, _path: &[u8]) -> Result<FsStats, Errno> {
-        self.refused(Errno::ENOSYS)
+    fn statfs(&self, path: &[u8]) -> Result<FsStats, Errno> {
+        match self.backing() {
+            Some(fs) => fs.statfs(path),
+            None => self.refused(Errno::ENOSYS),
+        }
     }
-    fn make_socket(&self, _path: &[u8], _mode: u32) -> Result<FileStat, Errno> {
-        self.refused(Errno::EPERM)
+    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+        match self.backing() {
+            Some(fs) => fs.make_socket(path, mode),
+            None => self.refused(Errno::EPERM),
+        }
     }
-    fn make_fifo(&self, _path: &[u8], _mode: u32) -> Result<FileStat, Errno> {
-        self.refused(Errno::EPERM)
+    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+        match self.backing() {
+            Some(fs) => fs.make_fifo(path, mode),
+            None => self.refused(Errno::EPERM),
+        }
     }
     fn with_xattrs(
         &self,
-        _path: &[u8],
-        _follow: bool,
-        _f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+        match self.backing() {
+            Some(fs) => fs.with_xattrs(path, follow, f),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
     fn with_attributes(
         &self,
-        _path: &[u8],
-        _follow: bool,
-        _f: &mut dyn FnMut(&mut u32),
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        self.refused(Errno::EOPNOTSUPP)
+        match self.backing() {
+            Some(fs) => fs.with_attributes(path, follow, f),
+            None => self.refused(Errno::EOPNOTSUPP),
+        }
     }
-    fn set_mode(&self, _path: &[u8], _mode: u32) -> Result<(), Errno> {
-        self.refused(Errno::EPERM)
+    fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        match self.backing() {
+            Some(fs) => fs.set_mode(path, mode),
+            None => self.refused(Errno::EPERM),
+        }
     }
     fn set_owner(
         &self,
-        _path: &[u8],
-        _follow: bool,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
+        path: &[u8],
+        follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
     ) -> Result<(), Errno> {
-        self.refused(Errno::EPERM)
+        match self.backing() {
+            Some(fs) => fs.set_owner(path, follow, uid, gid),
+            None => self.refused(Errno::EPERM),
+        }
     }
     fn set_times(
         &self,
-        _path: &[u8],
-        _follow: bool,
-        _atime: Option<i128>,
-        _mtime: Option<i128>,
+        path: &[u8],
+        follow: bool,
+        atime: Option<i128>,
+        mtime: Option<i128>,
     ) -> Result<(), Errno> {
-        self.refused(Errno::EPERM)
+        match self.backing() {
+            Some(fs) => fs.set_times(path, follow, atime, mtime),
+            None => self.refused(Errno::EPERM),
+        }
     }
 }
 impl FileSystem for GeneratedFs {}

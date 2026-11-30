@@ -192,7 +192,12 @@ fn allowed(c: &Context<'_>, dir: &[u8], stat: &FileStat, mask: u32) -> Result<()
 /// `filename_parentat` of the name: its directory is there and is one,
 /// and may be searched.
 fn directory(c: &Context<'_>, name: &Name) -> Result<FileStat, Errno> {
-    let (stat, ..) = generated_stat(c, &name.dir, true)?.ok_or(Errno::ENOENT)?;
+    let stat = match generated_stat(c, &name.dir, true)? {
+        Some((stat, ..)) => stat,
+        // A directory root added to `/dev`.
+        None if name.holder == Holder::Dev => c.files.fs().metadata(&name.dir, true)?,
+        None => return Err(Errno::ENOENT),
+    };
     if stat.mode & TYPE != DIRECTORY {
         return Err(Errno::ENOTDIR);
     }
@@ -209,6 +214,8 @@ fn looked_up(c: &Context<'_>, name: &Name) -> Result<Option<FileStat>, Errno> {
         // `/dev/shm`, a mount of the file system's own.
         None if mount_point(name) => Ok(c.files.fs().metadata(&name.path, false).ok()),
         None if name.holder == Holder::Proc => Err(Errno::ENOENT),
+        // A name root added to `/dev`, or none there (a negative dentry).
+        None if name.holder == Holder::Dev => Ok(c.files.fs().metadata(&name.path, false).ok()),
         None => Ok(None),
     }
 }
@@ -224,6 +231,18 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
     Ok(())
 }
 
+/// Whether the name is one in `/dev` (or in a directory added there) that
+/// the kernel does not make: one root added, or none yet, which devtmpfs
+/// keeps as any file system keeps its names ([`crate::files::Files::dev_names`]),
+/// so the call goes on as on any other.
+fn added(name: &Name) -> bool {
+    name.holder == Holder::Dev
+        && name.last == Last::Name
+        && crate::devices::entry(&name.path).is_none()
+        && (name.dir == b"/dev" || crate::devices::entry(&name.dir).is_none())
+        && !mount_point(name)
+}
+
 fn is_directory(stat: &FileStat) -> bool {
     stat.mode & TYPE == DIRECTORY
 }
@@ -236,8 +255,9 @@ fn mount_point(name: &Name) -> bool {
 
 /// `unlink` (`directory_call` false) and `rmdir` of the name `raw` resolves to
 /// at `p`, when it is in a generated directory: Linux's error, or `EPERM`
-/// as root in `/dev`, where devtmpfs would remove it. None for a name
-/// elsewhere.
+/// for a name the kernel makes in `/dev`, which devtmpfs would let root
+/// remove. None for a name elsewhere, or one in `/dev` the kernel does not
+/// make ([`added`]), whose call goes on.
 pub(crate) fn remove(c: &Context<'_>, raw: &[u8], p: &[u8], directory_call: bool) -> Option<Errno> {
     if let Some(top) = top(raw, p) {
         // `may_delete_dentry` in the root's directory, then the mount on
@@ -251,6 +271,9 @@ pub(crate) fn remove(c: &Context<'_>, raw: &[u8], p: &[u8], directory_call: bool
         });
     }
     let name = name(raw, p)?;
+    if added(&name) {
+        return None;
+    }
     Some(
         removed(c, &name, directory_call)
             .err()
@@ -296,8 +319,8 @@ fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Err
 
 /// `mkdir` (`directory_call` true), `mknod` and `symlink` of the name
 /// `raw` resolves to at `p`, when it is in a generated directory: Linux's
-/// error, or `ENOENT` as root in `/dev`, where devtmpfs would make it. None
-/// for a name elsewhere.
+/// error. None for a name elsewhere, or one in `/dev` the kernel does not
+/// make ([`added`]), which devtmpfs makes as any file system does.
 ///
 /// `request` is Landlock's right to make it.
 pub(crate) fn make(
@@ -311,6 +334,9 @@ pub(crate) fn make(
         return Some(Errno::EEXIST);
     }
     let name = name(raw, p)?;
+    if added(&name) {
+        return None;
+    }
     Some(
         made(c, &name, directory_call, request)
             .err()
@@ -351,6 +377,19 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
         return Some(Errno::EEXIST);
     }
     let name = name(raw, p)?;
+    // A new name in `/dev` the kernel does not make, of a file that is not
+    // one of the kernel's: `filename_create` finds it there (`EEXIST`)
+    // before the mounts are compared, else the link goes on (`EXDEV`
+    // across mounts).
+    if added(&name) && crate::devices::entry(old).is_none() {
+        return match looked_up(c, &name) {
+            Ok(Some(_)) => Some(Errno::EEXIST),
+            // A file on another mount (`EXDEV`), before the permission.
+            Ok(None) if holder_of(old) != Some(Holder::Dev) => Some(EXDEV),
+            Ok(None) => None,
+            Err(e) => Some(e),
+        };
+    }
     let linked = || -> Result<(), Errno> {
         let dir = directory(c, &name)?;
         if name.last != Last::Name || looked_up(c, &name)?.is_some() {
@@ -387,6 +426,10 @@ pub(crate) fn link_from(
 ) -> Option<Result<(), Errno>> {
     holder_of(old)?;
     let old = paludarium_vfs::normalize_path(old).ok()?;
+    // A name root added to `/dev`, which is found as any other.
+    if name(raw, &old).is_some_and(|name| added(&name)) {
+        return None;
+    }
     Some(
         match generated_stat(c, &old, follow || raw.ends_with(b"/")) {
             Ok(Some((stat, ..))) if raw.ends_with(b"/") && !is_directory(&stat) => {
@@ -412,6 +455,23 @@ pub(crate) fn rename(
 ) -> Option<Result<u64, Errno>> {
     let old_name = name(old_raw, old);
     let new_name = name(new_raw, new);
+    // Names root added to `/dev`, and names elsewhere: the rename goes on
+    // as on any file system (`EXDEV` across mounts); one of the kernel's
+    // own names on either side stays its own.
+    let plain = |name: &Option<Name>, raw: &[u8], p: &[u8]| {
+        name.as_ref().map_or(top(raw, p).is_none(), added)
+    };
+    if (old_name.as_ref().is_some_and(added) || new_name.as_ref().is_some_and(added))
+        && plain(&old_name, old_raw, old)
+        && plain(&new_name, new_raw, new)
+    {
+        // One name elsewhere is on another mount: `EXDEV`, before either
+        // name is looked up.
+        if old_name.is_none() || new_name.is_none() {
+            return Some(Err(EXDEV));
+        }
+        return None;
+    }
     if old_name.is_none() && new_name.is_none() {
         if top(old_raw, old).is_none() && top(new_raw, new).is_none() {
             return None;
@@ -607,10 +667,9 @@ fn renamed(
 /// when it is in a generated directory or is `/proc` or `/dev`, as
 /// `open_last_lookups` and `do_open` take it: a trailing slash is `EISDIR`,
 /// a file that is there `EEXIST` with `O_EXCL` and a directory `EISDIR`;
-/// one that is not there is `ENOENT` in `/proc`, which makes no file, and
-/// needs the permission to write `/dev` (`may_o_create`, else `ENOENT` as
-/// root, where devtmpfs would make it). None for an open that goes on: a
-/// file that is there and no directory, without `O_EXCL`.
+/// one that is not there is `ENOENT` in `/proc`, which makes no file. None
+/// for an open that goes on: a file that is there and no directory, without
+/// `O_EXCL`, or a name in `/dev` the kernel does not make ([`added`]).
 pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> Option<Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
@@ -642,6 +701,9 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         };
     }
     let name = name(raw, p)?;
+    if added(&name) {
+        return None;
+    }
     let opened = || -> Result<Option<Errno>, Errno> {
         let dir = directory(c, &name)?;
         if name.last != Last::Name {

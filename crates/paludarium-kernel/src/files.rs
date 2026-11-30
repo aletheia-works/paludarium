@@ -121,6 +121,9 @@ pub struct Files {
     pub(crate) devpts: Arc<crate::pty::Devpts>,
     /// What was changed of the machine's `/dev` nodes.
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
+    /// The names in the machine's `/dev` that the kernel does not make,
+    /// which root adds there and devtmpfs keeps for the whole machine.
+    pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
     /// The machine's filesystem through the mount namespace's table, from
     /// the machine's root ([`Self::fs`] keeps to the process's), shared with
     /// the working directory (`CLONE_FS`), as Linux's `fs_struct` holds the
@@ -166,6 +169,24 @@ pub struct Files {
     /// `/dev/shm`; none for the epoch.
     host: Option<Arc<dyn paludarium_host::Host>>,
 }
+/// The file system that holds the names root adds to `/dev`, empty, its
+/// root devtmpfs's (`0755`, root's), its files' times from `host`'s
+/// realtime clock.
+fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs::GeneratedBacking {
+    let fs = match host {
+        Some(host) => {
+            let host = Arc::clone(host);
+            MemFs::with_clock(Arc::new(move || {
+                host.clock(paludarium_host::ClockId::Realtime)
+            }))
+        }
+        None => MemFs::new(),
+    };
+    let _ = fs.set_mode(b"/", 0o755);
+    // Past the inodes of the kernel's own names ([`crate::devices`]).
+    fs.number_from(1024);
+    paludarium_vfs::GeneratedBacking(Arc::new(fs))
+}
 /// The first mount namespace's table on `lower`: its mounts, then the
 /// kernel's own `/dev` (a devtmpfs, which the lower filesystem need not
 /// have) and the tmpfs on `/dev/shm`, as Linux has them from start-up,
@@ -173,6 +194,7 @@ pub struct Files {
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
+    dev_names: &paludarium_vfs::GeneratedBacking,
 ) -> Arc<paludarium_vfs::MountTable> {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
@@ -193,6 +215,7 @@ fn first_table(
         shallow: true,
         instance: 0,
         kept: None,
+        backing: None,
     };
     let devices = paludarium_vfs::GeneratedSource {
         kind: "devtmpfs",
@@ -204,6 +227,7 @@ fn first_table(
         shallow: true,
         instance: 0,
         kept: None,
+        backing: Some(dev_names.clone()),
     };
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
@@ -293,7 +317,8 @@ impl Default for Files {
         let _ = fs.mkdir(b"/tmp", 0o1777);
         let caches = Arc::default();
         let lower: Arc<dyn FileSystem> = Arc::new(fs);
-        let first_mounts = first_table(&lower, None);
+        let dev_names = device_names(None);
+        let first_mounts = first_table(&lower, None, &dev_names);
         released_to_notifiers(&first_mounts, &caches);
         Self {
             readiness: Arc::default(),
@@ -302,6 +327,7 @@ impl Default for Files {
             unix: Arc::default(),
             devpts: Arc::default(),
             dev_nodes: Arc::default(),
+            dev_names,
             space: Arc::new(Mutex::new(Space::new(
                 lower,
                 Arc::clone(&first_mounts),
@@ -572,7 +598,11 @@ impl Files {
     /// filesystem would keep showing it.
     /// Its mounts are the first mount namespace's.
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
-        let old = std::mem::replace(&mut self.first_mounts, first_table(&fs, self.host.as_ref()));
+        self.dev_names = device_names(self.host.as_ref());
+        let old = std::mem::replace(
+            &mut self.first_mounts,
+            first_table(&fs, self.host.as_ref(), &self.dev_names),
+        );
         released_to_notifiers(&self.first_mounts, &self.caches);
         // The first namespace goes on with the new table: the old one, as it
         // goes, tells fanotify of nothing and does not end the namespace.
@@ -1969,6 +1999,9 @@ pub(crate) fn generated_source(
         shallow: false,
         instance: view.as_ref().map_or(0, |view| view.device),
         kept: view.map(|view| view.kept_again()),
+        // A bind of `/dev` shows the kernel's own names only, not the ones
+        // root added (a limitation the guide lists).
+        backing: None,
     })
 }
 /// The root of a new proc file system (`proc_fill_super`): the files of
@@ -1991,6 +2024,7 @@ pub(crate) fn proc_root(
         // The device and the instance the mount gives it.
         instance: 0,
         kept: Some(crate::proc_mounts::View::kept(pid)),
+        backing: None,
     })
 }
 /// Whether the path at `ptr`, its last link followed with `follow`, names
@@ -3044,7 +3078,16 @@ fn directory_entries(
         _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Directory) => {
             // `shm` while the mount table has it (none once unmounted).
             let shm = c.files.namespaced().metadata(b"/dev/shm", true).is_ok();
-            crate::devices::entries(c.files.fs().metadata(b"/", true)?.inode, shm)
+            let mut entries =
+                crate::devices::entries(c.files.fs().metadata(b"/", true)?.inode, shm);
+            // Then the names root added, which devtmpfs keeps beside its own.
+            let added = c.files.dev_names.0.read_dir(b"/")?;
+            entries.extend(
+                added
+                    .into_iter()
+                    .filter(|entry| !matches!(&entry.name[..], b"." | b"..")),
+            );
+            entries
         }
         _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Mqueue) => {
             crate::mqueue::mounted_entries(c, crate::devices::directory_stat().inode)

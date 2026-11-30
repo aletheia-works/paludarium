@@ -16542,6 +16542,10 @@ fn the_path_calls_go_through_a_link_into_the_generated_files() {
                 call(&mut f, 88, &[other, p]),
             ]);
             let _ = f.ret(87, &[other]);
+            // What the calls made in `/dev` goes, so that the next path
+            // finds what the first did (the kernel's names stay).
+            let _ = f.ret(84, &[p]);
+            let _ = f.ret(87, &[p]);
         }
         assert_eq!(
             results[0],
@@ -17207,9 +17211,11 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
             [1, 20, 17, 17, 17, 17, EXDEV, EXDEV, 1],
             [13, 13, 17, 17, 17, 17, EXDEV, EXDEV, 13],
         ),
+        // As root, devtmpfs makes the name (the open first), removes it,
+        // makes a directory there, links and renames as any file system.
         (
             b"/dev/x8",
-            [2, 2, 2, 2, 2, EXDEV, 2, EXDEV, 2],
+            [0, 2, 0, 17, 0, 17, EXDEV, EXDEV, 0],
             [2, 2, 13, 13, 13, EXDEV, 2, EXDEV, 2],
         ),
     ];
@@ -17245,6 +17251,11 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
                 String::from_utf8_lossy(name),
                 if nobody { "nobody" } else { "root" }
             );
+            // What root made in `/dev` goes (the kernel's names stay).
+            for path in [q, p] {
+                let _ = f.ret(84, &[path]);
+                let _ = f.ret(87, &[path]);
+            }
         }
     };
     run(&mut f, false);
@@ -17428,4 +17439,95 @@ fn the_first_system_call_s_time_is_system_time() {
     let word = |f: &Fixture, at: u64| f.mem.read_u64(GuestAddr(DATA + at)).unwrap();
     assert!(word(&f, 16) >= 1, "{} {}", word(&f, 0), word(&f, 16));
     assert_eq!(word(&f, 0), 0);
+}
+#[test]
+fn root_makes_and_removes_names_in_dev_for_the_whole_machine() {
+    let mut f = fixture();
+    // Past the 144-byte stat that stat_mode_and_mtime writes at 0x100.
+    let dir = put(&mut f, 0x200, b"/dev/added");
+    let file = put(&mut f, 0x240, b"/dev/added/file");
+    let link = put(&mut f, 0x280, b"/dev/added-link");
+    let fifo = put(&mut f, 0x2c0, b"/dev/added-fifo");
+    let target = put(&mut f, 0x300, b"added");
+    let dev = put(&mut f, 0x340, b"/dev");
+    let null = put(&mut f, 0x380, b"/dev/null");
+    let inode = |f: &mut Fixture, path: u64| {
+        let out = DATA + 0x600;
+        assert_eq!(f.ret(6, &[path, out]), 0);
+        f.mem.read_u64(GuestAddr(out + 8)).unwrap()
+    };
+    // mkdir, a file in it, a symbolic link and a FIFO.
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(83, &[dir, 0o755]), errno(Errno::EEXIST));
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    assert_eq!(f.ret(1, &[fd, target, 5]), 5);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(88, &[target, link]), 0);
+    assert_eq!(f.ret(133, &[fifo, 0o010_644, 0]), 0);
+    assert_eq!(stat_mode_and_mtime(&mut f, dir, false).0, 0o040_755);
+    assert_eq!(
+        stat_mode_and_mtime(&mut f, link, true).0 & 0o170_000,
+        0o120_000
+    );
+    assert_eq!(
+        stat_mode_and_mtime(&mut f, fifo, false).0 & 0o170_000,
+        0o010_000
+    );
+    assert_eq!(whole(&mut f, b"/dev/added/file"), b"added");
+    // A device node is `EPERM`, as elsewhere: no device stands behind it.
+    let node = put(&mut f, 0x480, b"/dev/added-node");
+    assert_eq!(f.ret(133, &[node, 0o020_644, 0x103]), errno(Errno::EPERM));
+    // A name the kernel makes is still there and stays its own.
+    assert_eq!(f.ret(83, &[null, 0o755]), errno(Errno::EEXIST));
+    assert_eq!(f.ret(87, &[null]), errno(Errno::EPERM));
+    // The added names have inodes of their own.
+    let added = [inode(&mut f, dir), inode(&mut f, link), inode(&mut f, fifo)];
+    for own in [inode(&mut f, dev), inode(&mut f, null)] {
+        assert!(!added.contains(&own), "{own} in {added:?}");
+    }
+    // `/dev` lists them beside its own names.
+    let d = f.ret(2, &[dev, 0o200_000]);
+    let buf = DATA + 0x1000;
+    let mut names = Vec::new();
+    loop {
+        let n = f.ret(217, &[d, buf, 0x1000]);
+        if n == 0 {
+            break;
+        }
+        let mut bytes = vec![0; n as usize];
+        f.mem.read(GuestAddr(buf), &mut bytes).unwrap();
+        let mut at = 0;
+        while at < bytes.len() {
+            let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
+            let name = &bytes[at + 19..at + reclen];
+            names.push(name[..name.iter().position(|&b| b == 0).unwrap()].to_vec());
+            at += reclen;
+        }
+    }
+    for name in [&b"added"[..], b"added-link", b"added-fifo", b"null"] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    // Links and renames among them, as on any file system; across mounts
+    // `EXDEV`, and one of the kernel's own names stays its own.
+    let hard = put(&mut f, 0x3c0, b"/dev/added/hard");
+    let moved = put(&mut f, 0x400, b"/dev/added-moved");
+    let tmp = put(&mut f, 0x440, b"/tmp/added");
+    assert_eq!(f.ret(86, &[file, hard]), 0);
+    assert_eq!(whole(&mut f, b"/dev/added/hard"), b"added");
+    assert_eq!(f.ret(86, &[file, tmp]), errno(Errno(18)));
+    assert_eq!(f.ret(82, &[fifo, moved]), 0);
+    assert_eq!(f.ret(82, &[moved, tmp]), errno(Errno(18)));
+    assert_eq!(f.ret(82, &[moved, null]), errno(Errno::EPERM));
+    assert_eq!(f.ret(82, &[moved, fifo]), 0);
+    assert_eq!(f.ret(87, &[hard]), 0);
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(f.ret(84, &[dir]), 0);
+    assert_eq!(f.ret(87, &[link]), 0);
+    assert_eq!(f.ret(87, &[fifo]), 0);
+    assert_eq!(f.ret(4, &[dir, DATA + 0x600]), errno(Errno::ENOENT));
 }

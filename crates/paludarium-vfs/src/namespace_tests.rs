@@ -373,6 +373,7 @@ fn null() -> GeneratedSource {
         shallow: false,
         instance: 0,
         kept: None,
+        backing: None,
     }
 }
 
@@ -496,6 +497,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
         shallow: false,
         instance: 0,
         kept: None,
+        backing: None,
     };
     fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0)
         .unwrap();

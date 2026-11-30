@@ -292,16 +292,19 @@ verified.
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
   `fchroot`, new in Linux master, is not there (`ENOSYS`).
-- **Names in `/dev`**: as root, a call that makes a name in `/dev`
-  (`mkdir`, `mknod`, `symlink`, an `open` with `O_CREAT`) gives `ENOENT`,
-  and `unlink`, `rmdir` and `rename` of a name there give `EPERM`, where
-  Linux's devtmpfs makes, removes and renames them. Another user gets
-  Linux's `EACCES`.
+- **Names in `/dev`, in part**: root makes, removes, links and renames
+  names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
+  but the kernel's own names there (`/dev/null` and the like) can be
+  neither removed nor renamed, nor replaced by a rename (`EPERM`), where
+  Linux's root may, and a bind mount of `/dev` shows the kernel's names
+  only, not the ones root added. A character or block device node is
+  `EPERM` there as elsewhere.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
-  a new mode of `/dev` itself is not checked when a path goes through it,
-  and an open `/dev` directory's `fstat` shows it as it was when opened.
+  a new mode of `/dev` itself is checked only on the way to a name root
+  added there, not to the kernel's own, and an open `/dev` directory's
+  `fstat` shows it as it was when opened.
   Only the modification time is kept: their `stat` shows it as the access
   and change times too, where Linux keeps the access time given and sets
   the change time to the time of each change. A new mode or owner of

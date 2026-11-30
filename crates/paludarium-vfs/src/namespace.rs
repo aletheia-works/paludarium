@@ -3506,7 +3506,7 @@ impl HostFs for NamespacedFs {
 
 #[path = "namespace_generated.rs"]
 mod generated;
-pub use generated::{GeneratedAt, GeneratedSource, Kept};
+pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, Kept};
 
 #[cfg(test)]
 #[path = "namespace_tests.rs"]

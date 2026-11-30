@@ -8221,7 +8221,12 @@ one only with an `--allow-net`.
   (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
-  directory, which `getcwd` names and relative paths start from.
+  directory, which `getcwd` names and relative paths start from. Root
+  makes names of its own in `/dev` (`mkdir`, `mknod` of a FIFO, socket or
+  regular file, `symlink`, an `open` with `O_CREAT`), and removes, links
+  and renames them, as devtmpfs does: they stay for the whole machine,
+  numbered past the kernel's own, and `/dev` lists them after its own
+  names; another user gets `EACCES` from `/dev`'s mode.
 - `linkat` takes `AT_SYMLINK_FOLLOW`, which follows a symbolic link the old
   path ends in (a dangling one is `ENOENT`) and a link in `/proc/self/fd` to
   the descriptor's file, and `AT_EMPTY_PATH`, which with an empty old path

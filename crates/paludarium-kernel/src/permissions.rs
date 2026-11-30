@@ -305,11 +305,20 @@ pub(crate) fn walk(
     let mut links = 0;
     while let Some(part) = pending.pop() {
         let here = join(&parts);
-        if crate::files::generated(&here) {
+        // The kernel's own files are checked where it makes them; a name
+        // root added to `/dev`, and what is below it, is walked as on any
+        // file system, from `/dev`'s own mode.
+        if crate::files::generated(&here) && !added_below_dev(&here, &part) {
             return Ok(Found::default());
         }
-        let Ok(directory) = files.fs().metadata(&here, false) else {
-            return Ok(Found::default());
+        // `/dev` as the kernel shows it, with any mode root gave it.
+        let directory = if here == b"/dev" {
+            files.dev_nodes.stat(crate::devices::Entry::Directory)
+        } else {
+            match files.fs().metadata(&here, false) {
+                Ok(directory) => directory,
+                Err(_) => return Ok(Found::default()),
+            }
         };
         if directory.mode & TYPE != DIRECTORY {
             return Ok(Found::default());
@@ -328,14 +337,25 @@ pub(crate) fn walk(
         parts.push(part);
         let candidate = join(&parts);
         let last = pending.is_empty();
-        if crate::files::generated(&candidate) {
+        // `/dev` on the way to a name root added there is walked into.
+        let into_added = pending
+            .last()
+            .is_some_and(|next| added_below_dev(&candidate, next));
+        if crate::files::generated(&candidate) && !into_added {
             return Ok(Found::default());
         }
-        let Ok(stat) = files.fs().metadata(&candidate, false) else {
-            return Ok(Found {
-                parent: last.then_some(directory),
-                file: None,
-            });
+        let stat = if into_added {
+            files.dev_nodes.stat(crate::devices::Entry::Directory)
+        } else {
+            match files.fs().metadata(&candidate, false) {
+                Ok(stat) => stat,
+                Err(_) => {
+                    return Ok(Found {
+                        parent: last.then_some(directory),
+                        file: None,
+                    });
+                }
+            }
         };
         if stat.mode & TYPE == SYMLINK && (!last || follow) {
             links += 1;
@@ -365,6 +385,15 @@ pub(crate) fn walk(
         parent: None,
         file: files.fs().metadata(&join(&parts), false).ok(),
     })
+}
+
+/// Whether `part` names, in `here`, a name of `/dev` the kernel does not
+/// make (one root added, or none yet), rather than one of its own, a mount
+/// on `/dev` (`shm`, `pts`, `mqueue`) or `.` and `..`.
+fn added_below_dev(here: &[u8], part: &[u8]) -> bool {
+    here == b"/dev"
+        && !matches!(part, b"." | b".." | b"shm" | b"pts" | b"mqueue")
+        && crate::devices::entry(&[b"/dev/", part].concat()).is_none()
 }
 
 /// [`walk`] with the thread's credentials. Root skips it while no file may

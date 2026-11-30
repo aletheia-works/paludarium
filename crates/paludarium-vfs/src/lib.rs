@@ -740,6 +740,13 @@ impl MemFs {
     pub fn mark_shmem(&self) {
         lock(&self.tree).shmem = true;
     }
+    /// Numbers the files made from now on from `first` on (their inodes),
+    /// past the ones a file system it stands beside has, as `/dev`'s names
+    /// that root adds are numbered past the kernel's own.
+    pub fn number_from(&self, first: u64) {
+        let mut tree = lock(&self.tree);
+        tree.next = tree.next.max(first);
+    }
     /// What its files take, against the limits a mount sets.
     pub(crate) fn usage(&self) -> Arc<Usage> {
         Arc::clone(&lock(&self.tree).usage)
@@ -788,9 +795,10 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    FIRST_NAMESPACE_ID, GeneratedAt, GeneratedSource, InUse, Kept, MemoryAt, MountChange,
-    MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Propagation, Reach, ReleaseHook,
-    Settings, Show, SuperblockHook, Target, UNIQUE_OFFSET, keeping_expiry, mount_flags,
+    FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking, GeneratedSource, InUse, Kept, MemoryAt,
+    MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Propagation, Reach,
+    ReleaseHook, Settings, Show, SuperblockHook, Target, UNIQUE_OFFSET, keeping_expiry,
+    mount_flags,
 };
 
 mod open_file;

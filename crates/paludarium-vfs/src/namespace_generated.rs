@@ -274,6 +274,36 @@ impl NamespacedFs {
         self.attached(tree, spreads)?;
         Ok(device)
     }
+    /// `fsmount` of a new file system the kernel generates the files of
+    /// (`fsopen("proc")`), `source` its root: a mount in a detached tree of
+    /// its own, as [`Self::mount_detached`] makes one, showing `from` as its
+    /// source and keeping the flags' locks `locks`; a new superblock with a
+    /// device of its own, as [`Self::mount_generated`] gives one. Its path,
+    /// the pin that keeps it, its ID and its device.
+    pub fn mount_detached_generated(
+        &self,
+        mut source: GeneratedSource,
+        from: Vec<u8>,
+        locks: u32,
+    ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
+        self.swept();
+        let minor = Numbers::take(&self.table.numbers.minors, 1);
+        source.device = minor & 0xff | (minor & !0xff) << 12;
+        source.instance = source.device;
+        let device = source.device;
+        let mut entry = self.generated_entry(source, 0, Vec::new(), locks, 0);
+        entry.source = from;
+        let id = entry.id();
+        entry.parent = id;
+        entry.point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
+        let point = entry.point.clone();
+        let pin = MountPin::new(&entry.token, false);
+        self.table.update(|entries| {
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok((point, pin, id, device))
+    }
     /// `mnt_already_visible`: whether the table has a mount of the whole
     /// of a generated file system of type `kind` (its root at that file
     /// system's root) whose locked flags a new one with the mount flags

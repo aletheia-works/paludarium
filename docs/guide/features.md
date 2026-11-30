@@ -2984,8 +2984,8 @@ kernel.
   the target private and the source shared or a slave (`EINVAL`).
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
-  `fs/fsopen.c`) make a tmpfs or a BPF file system through a file system
-  context, a descriptor
+  `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system
+  through a file system context, a descriptor
   (`anon_inode:[fscontext]`) that `fsconfig` fills and acts on. `fsopen`
   needs `CAP_SYS_ADMIN` over the mount namespace (`EPERM`) and known flags
   (`EINVAL`), and any type but those is `ENODEV`. `fsconfig` checks each
@@ -2996,11 +2996,17 @@ kernel.
   refused (`e tmpfs: Bad value for 'size'`, `e tmpfs: Unknown parameter
   'x'`, ...), oldest first, then `ENODATA`. `FSCONFIG_CMD_CREATE` makes
   the superblock (`CAP_SYS_ADMIN` over the user namespace, `EPERM`), after
-  which the context takes no parameter (`EBUSY`). `fsmount` checks its
-  flags and mount attributes (`EINVAL`), then mounts it in a detached tree
-  as `open_tree` makes one (`EINVAL` before the superblock is made,
-  `EBUSY` once mounted), which `move_mount` attaches; the context then
-  reconfigures it. `fspick` gives a context of a mount's superblock (at the
+  which the context takes no parameter (`EBUSY`); a proc file system's
+  user namespace is the one that owns the caller's PID namespace, and its
+  options are those `mount` takes for it. `fsmount` checks its flags and
+  mount attributes (`EINVAL`), then, for a proc file system,
+  `mount_too_revealing` (`EPERM`) and what `mount` does not support of it
+  (`EOPNOTSUPP`), then mounts it in a detached tree as `open_tree` makes
+  one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
+  `move_mount` attaches, a proc file system on the kernel's own `/proc`
+  too; the context then reconfigures it. A proc file system made so shows
+  the PID namespace of the process that made it, and its descriptor keeps
+  the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
   mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
   flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
   `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves

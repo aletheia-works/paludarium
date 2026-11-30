@@ -2565,7 +2565,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   プライベート、ソースは共有かスレーブであることが要ります（`EINVAL`）。
 
 - `fsopen`、`fsconfig`、`fsmount`、`fspick`（Linux master の `fs/fsopen.c`）は、
-  ファイルシステムのコンテキストを通して tmpfs か BPF ファイルシステムを作ります。コンテキストは
+  ファイルシステムのコンテキストを通して tmpfs、BPF ファイルシステム、proc ファイルシステムを作ります。コンテキストは
   ディスクリプタ（`anon_inode:[fscontext]`）で、`fsconfig` が中身を入れて操作します。
   `fsopen` はマウント名前空間に対する `CAP_SYS_ADMIN`（`EPERM`）と知っているフラグ
   （`EINVAL`）を求め、それら以外の型は `ENODEV` です。`fsconfig` はコマンドごとの
@@ -2575,10 +2575,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `read` が古い順に返し（`e tmpfs: Bad value for 'size'`、`e tmpfs: Unknown parameter
   'x'` など）、なくなると `ENODATA` です。`FSCONFIG_CMD_CREATE` はスーパーブロックを
   作り（ユーザー名前空間に対する `CAP_SYS_ADMIN`、`EPERM`）、そのあとコンテキストは
-  パラメーターを受け取りません（`EBUSY`）。`fsmount` はフラグとマウントの属性を確かめ
-  （`EINVAL`）、`open_tree` と同じ切り離された木にそれをマウントします（スーパー
-  ブロックを作る前は `EINVAL`、マウントしたあとは `EBUSY`）。`move_mount` でそれを
-  つなげ、コンテキストはそのあとそれをマウントし直すものになります。`fspick` は
+  パラメーターを受け取りません（`EBUSY`）。proc ファイルシステムのユーザー名前空間は
+  呼び出し元の PID 名前空間を持つものです。そのオプションは `mount` が proc に受け取るもの
+  です。`fsmount` はフラグとマウントの属性を確かめ（`EINVAL`）、proc ファイルシステムでは
+  次に `mount_too_revealing`（`EPERM`）と `mount` ができないもの（`EOPNOTSUPP`）を確かめ、
+  `open_tree` と同じ切り離された木にそれをマウントします（スーパーブロックを作る前は
+  `EINVAL`、マウントしたあとは `EBUSY`）。`move_mount` でそれをつなげ（proc ファイル
+  システムはカーネル自身の `/proc` の上にも）、コンテキストはそのあとそれをマウントし直す
+  ものになります。こうして作った proc ファイルシステムは作ったプロセスの PID 名前空間を
+  見せ、そのディスクリプタは最後に閉じるまで切り離されたマウントを保ちます
+  （`dissolve_on_fput`）。`fspick` は
   マウントのスーパーブロックのコンテキストを返し（マウントのルートでなければ
   `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げたフラグと tmpfs の
   オプションを `MS_REMOUNT` と同じく変えます（スーパーブロックのユーザー名前空間に

@@ -16,6 +16,7 @@ const MS_RDONLY: u64 = 1;
 
 /// What a mount was asked for: its source and the superblock flags the
 /// options set and clear.
+#[derive(Clone)]
 pub(super) struct Procfs {
     source: Option<Vec<u8>>,
     sb_set: u64,
@@ -80,21 +81,12 @@ impl Procfs {
         mut mount_flags: u32,
     ) -> Result<u64, Errno> {
         let namespaces = c.group.namespaces(c.tid);
-        let creds = &c.process.credentials;
-        if !creds.capable_in(CAP_SYS_ADMIN, namespaces.pid.owner()) {
+        if !Self::capable(c) {
             return Err(Errno::EPERM);
         }
-        let sb_flags = (sb_flags | self.sb_set) & !self.sb_clear;
-        if sb_flags & MS_RDONLY != 0 {
-            mount_flags |= mnt::READONLY;
-        }
+        mount_flags |= self.read_only(sb_flags);
         let namespaced = c.files.namespaced();
-        let mut locks = 0;
-        if !std::ptr::eq(namespaces.mnt.owner(), &**crate::users::first()) {
-            locks = namespaced
-                .fully_visible(KIND, mount_flags)
-                .ok_or(Errno::EPERM)?;
-        }
+        let locks = Self::revealing(c, mount_flags)?;
         if !super::check_mnt(c, &namespaces.mnt) {
             return Err(Errno::EINVAL);
         }
@@ -108,5 +100,61 @@ impl Procfs {
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
         namespaced.mount_generated(target, root, source, locks)?;
         Ok(0)
+    }
+    /// `mount_capable` of a proc file system: CAP_SYS_ADMIN over the user
+    /// namespace that owns the caller's PID namespace (`fc->user_ns`).
+    pub(super) fn capable(c: &Context<'_>) -> bool {
+        let namespaces = c.group.namespaces(c.tid);
+        c.process
+            .credentials
+            .capable_in(CAP_SYS_ADMIN, namespaces.pid.owner())
+    }
+    /// The mount flag the superblock flags `sb_flags` and the options make
+    /// read-only, if they do.
+    fn read_only(&self, sb_flags: u64) -> u32 {
+        let sb_flags = (sb_flags | self.sb_set) & !self.sb_clear;
+        if sb_flags & MS_RDONLY != 0 {
+            mnt::READONLY
+        } else {
+            0
+        }
+    }
+    /// `mount_too_revealing` for a new mount with the flags `mount_flags`:
+    /// in a mount namespace the first user namespace does not own, the
+    /// locks of a proc file system already wholly there, which the new one
+    /// takes (`EPERM` for none); none else.
+    fn revealing(c: &Context<'_>, mount_flags: u32) -> Result<u32, Errno> {
+        let namespaces = c.group.namespaces(c.tid);
+        if std::ptr::eq(namespaces.mnt.owner(), &**crate::users::first()) {
+            return Ok(0);
+        }
+        c.files
+            .namespaced()
+            .fully_visible(KIND, mount_flags)
+            .ok_or(Errno::EPERM)
+    }
+    /// `fsmount` of the context's superblock with the mount flags
+    /// `mount_flags`: `mount_too_revealing` (`EPERM`), then, as for
+    /// `mount`, a read-only one or one with `nosymfollow` is not supported
+    /// (`EOPNOTSUPP`); the mount in a detached tree of its own, its path,
+    /// the pin that keeps it and its ID.
+    pub(super) fn fsmount(
+        self,
+        c: &Context<'_>,
+        mut mount_flags: u32,
+    ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
+        mount_flags |= self.read_only(0);
+        let locks = Self::revealing(c, mount_flags)?;
+        if mount_flags & (mnt::READONLY | mnt::NOSYMFOLLOW) != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let pid = c.group.namespaces(c.tid).pid.clone();
+        let root = crate::files::proc_root(c, mount_flags, &pid)?;
+        let source = self.source.unwrap_or_else(|| b"none".to_vec());
+        let (point, pin, id, _) = c
+            .files
+            .namespaced()
+            .mount_detached_generated(root, source, locks)?;
+        Ok((point, pin, id))
     }
 }

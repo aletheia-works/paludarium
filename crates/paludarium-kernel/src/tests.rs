@@ -14621,6 +14621,70 @@ fn whole(f: &mut Fixture, path: &[u8]) -> Vec<u8> {
     f.ret(3, &[fd]);
     out
 }
+/// `fsopen("proc")` makes a proc file system as `mount -t proc` does: the
+/// same options, `fsmount` a detached mount of it, which `move_mount` puts on
+/// a directory or on `/proc` itself.
+#[test]
+fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/fp"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    let (hidepid, two, bogus, empty, on_proc) = (
+        put(&mut f, 0x40, b"hidepid"),
+        put(&mut f, 0x50, b"2"),
+        put(&mut f, 0x60, b"bogus"),
+        put(&mut f, 0x70, b""),
+        put(&mut f, 0x80, b"/proc"),
+    );
+    let made = |f: &mut Fixture| {
+        let fd = f.ret(430, &[proc, 0]);
+        assert!((fd as i64) >= 0);
+        // Its own options are not supported here; others are not its own.
+        assert_eq!(
+            f.ret(431, &[fd, 1, hidepid, two, 0]),
+            errno(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(f.ret(431, &[fd, 0, bogus, 0, 0]), errno(Errno::EINVAL));
+        assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
+        // nosuid, nodev, noexec.
+        let mount = f.ret(432, &[fd, 0, 0xe]);
+        assert!((mount as i64) >= 0, "{}", mount as i64);
+        mount
+    };
+    let mount = made(&mut f);
+    assert_eq!(f.ret(429, &[mount, empty, (-100i64) as u64, dir, 4]), 0);
+    assert_eq!(
+        whole(&mut f, b"/tmp/fp/self/comm"),
+        whole(&mut f, b"/proc/self/comm")
+    );
+    let mountinfo = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
+    let line = mountinfo.lines().find(|l| l.contains(" /tmp/fp ")).unwrap();
+    assert!(
+        line.ends_with(" / /tmp/fp rw,nosuid,nodev,noexec,relatime - proc none rw"),
+        "{line}"
+    );
+    // On the kernel's own `/proc`, on top of it, and gone again.
+    let mount = made(&mut f);
+    assert_eq!(f.ret(429, &[mount, empty, (-100i64) as u64, on_proc, 4]), 0);
+    assert_eq!(
+        whole(&mut f, b"/proc/self/comm"),
+        whole(&mut f, b"/tmp/fp/self/comm")
+    );
+    // In use while `fsmount`'s descriptor is open, as on Linux.
+    assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno(16)));
+    assert_eq!(f.ret(3, &[mount]), 0);
+    assert_eq!(f.ret(166, &[on_proc, 0]), 0);
+    assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno::EINVAL));
+    // A tmpfs still goes nowhere on it.
+    let tmpfs = put(&mut f, 0x90, b"tmpfs");
+    let fd = f.ret(430, &[tmpfs, 0]);
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
+    let mount = f.ret(432, &[fd, 0, 0]);
+    assert_eq!(
+        f.ret(429, &[mount, empty, (-100i64) as u64, on_proc, 4]),
+        errno(Errno::EOPNOTSUPP)
+    );
+}
 /// `mount -t proc` makes a proc file system with the kernel's own `/proc`'s
 /// files, on a directory or on `/proc` itself, which `umount2` takes away
 /// again; mountinfo shows it with its source and flags.

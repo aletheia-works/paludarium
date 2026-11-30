@@ -1174,8 +1174,8 @@ verified.
   where Linux frees it for the next.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts; any other type is `ENODEV`, as from a
-  kernel without it, and so is `fsopen` of `proc`. A proc file system may
-  be mounted on the generated `/proc` itself. Once Linux's checks before
+  kernel without it, for `fsopen` too. A proc file system may be
+  mounted, or moved with `move_mount`, on the generated `/proc` itself. Once Linux's checks before
   them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a remount, any other
   mount on or a move of the generated `/proc` or `/dev` (or a file in
   them, but for `/dev/shm` and what is below it), a read-only proc file

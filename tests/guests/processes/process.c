@@ -33624,6 +33624,27 @@ static void procm_namespace(const char *dir) {
     ssize_t n = readlink(path, target, sizeof target - 1);
     target[n > 0 ? n : 0] = 0;
     printf("self=%s\n", n > 0 ? target : "-");
+    /* One made through fsopen shows this namespace too. */
+    char made[] = "/tmp/proc-mount-fsopen-XXXXXX";
+    int ctx = mkdtemp(made) ? (int)syscall(430, "proc", 0) : -1;
+    if (ctx >= 0 && !syscall(431, ctx, 6, NULL, NULL, 0)) {
+        int m = (int)syscall(432, ctx, 0, 0x2 | 0x4 | 0x8);
+        if (m >= 0 && !syscall(429, m, "", AT_FDCWD, made, 0x4)) {
+            char link[300], to[32];
+            snprintf(link, sizeof link, "%s/self", made);
+            ssize_t got = readlink(link, to, sizeof to - 1);
+            to[got > 0 ? got : 0] = 0;
+            printf("fsopen self=%s\n", got > 0 ? to : "-");
+            close(m);
+            umount2(made, 0);
+        } else {
+            printf("fsopen mount=%d\n", errno);
+        }
+    } else {
+        printf("fsopen create=%d\n", errno);
+    }
+    if (ctx >= 0) close(ctx);
+    rmdir(made);
     snprintf(path, sizeof path, "%s/self/status", dir);
     FILE *file = fopen(path, "r");
     char line[256];
@@ -33690,6 +33711,27 @@ static int procm_inner(void) {
     printf("umount proc=%d\n", procm_result(umount2("/proc", 0)));
     printf("umount dir=%d\n", procm_result(umount2(dir, 0)));
     printf("listed=%d\n", procm_lines(NULL, NULL, 0) - before);
+    /* The same through fsopen, fsconfig, fsmount and move_mount. */
+    int ctx = (int)syscall(430, "proc", 0);
+    printf("fsopen=%d\n", ctx < 0 ? errno : 0);
+    if (ctx >= 0) {
+        printf("fsconfig bad=%d\n", procm_result(syscall(431, ctx, 0 /* SET_FLAG */, "bogus", NULL, 0)));
+        printf("fsconfig source=%d\n",
+               procm_result(syscall(431, ctx, 1 /* SET_STRING */, "source", "fsproc", 0)));
+        printf("create=%d\n", procm_result(syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0)));
+        int m = (int)syscall(432, ctx, 0, 0x2 | 0x4 | 0x8 /* NOSUID NODEV NOEXEC */);
+        printf("fsmount=%d\n", m < 0 ? errno : 0);
+        if (m >= 0) {
+            printf("move_mount=%d\n", procm_result(syscall(429, m, "", AT_FDCWD, dir, 0x4)));
+            printf("files=%d\n", procm_same(comm, "/proc/self/comm"));
+            procm_lines(dir, shown, sizeof shown);
+            printf("listed: %s\n", shown);
+            printf("busy=%d\n", procm_result(umount2(dir, 0)));
+            close(m);
+            printf("umount=%d\n", procm_result(umount2(dir, 0)));
+        }
+        close(ctx);
+    }
     fflush(stdout);
     /* A user namespace of its own, but the first PID namespace. */
     pid_t child = fork();

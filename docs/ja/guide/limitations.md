@@ -955,8 +955,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ままです。Linux は次のために空けます。
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントだけで、ほかの型は、それがないカーネルと同じく
-  `ENODEV` です。`proc` の `fsopen` も同じです。proc ファイルシステムは、生成される
-  `/proc` そのものにもマウントできます。それより前の Linux の確認を通ったあと、tmpfs の
+  `ENODEV` です。`fsopen` も同じです。proc ファイルシステムは、生成される
+  `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の確認を通ったあと、tmpfs の
   `MS_NOSYMFOLLOW` とマウントし直しで付ける `MS_NOSYMFOLLOW`、生成される `/proc` や
   `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
   読み出し専用の proc ファイルシステム、`nosymfollow` 付きのもの、proc 自身のオプション

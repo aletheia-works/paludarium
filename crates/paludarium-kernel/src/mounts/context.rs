@@ -11,6 +11,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{NewTmpfs, Target, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
+use super::procfs::{self, Procfs};
 use super::{
     AT_FDCWD, CAP_SYS_ADMIN, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH, Refused, Tmpfs,
     Value, built_tmpfs, may_mount, outcome, over_superblock, reconfigure_superblock, user_string,
@@ -76,12 +77,12 @@ enum Phase {
 
 /// What a context makes or changes.
 enum Purpose {
-    /// A new tmpfs or BPF file system (`FS_CONTEXT_FOR_MOUNT`): its
+    /// A new tmpfs, BPF or proc file system (`FS_CONTEXT_FOR_MOUNT`): its
     /// options, then the superblock `FSCONFIG_CMD_CREATE` made, which
     /// `fsmount` takes.
     Mount {
         options: Options,
-        made: Option<NewTmpfs>,
+        made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
     /// the options asked of it.
@@ -92,6 +93,15 @@ enum Purpose {
 enum Options {
     Tmpfs(Box<Tmpfs>),
     Bpf(Box<Bpffs>),
+    Proc(Box<Procfs>),
+}
+
+/// The superblock `FSCONFIG_CMD_CREATE` made: a tmpfs's or a BPF file
+/// system's, or a proc file system's, whose files are the kernel's own
+/// `/proc`'s and whose mount `fsmount` makes.
+enum Made {
+    Memory(NewTmpfs),
+    Proc(Box<Procfs>),
 }
 
 struct State {
@@ -225,6 +235,7 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
     let options = match &name[..] {
         b"tmpfs" => Options::Tmpfs(Box::new(Tmpfs::fresh(c, None))),
         b"bpf" => Options::Bpf(Box::new(Bpffs::fresh(c, None))),
+        b"proc" => Options::Proc(Box::new(Procfs::fresh(None))),
         _ => return Err(super::ENODEV),
     };
     let purpose = Purpose::Mount {
@@ -371,6 +382,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Bpf(_),
                     ..
                 } => bpffs::KIND,
+                Purpose::Mount {
+                    options: Options::Proc(_),
+                    ..
+                } => procfs::KIND,
                 Purpose::Reconfigure { mount, .. } => c
                     .files
                     .namespaced()
@@ -386,6 +401,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Bpf(options),
                     ..
                 } => options.parse(c, &key, value),
+                Purpose::Mount {
+                    options: Options::Proc(options),
+                    ..
+                } => options.parse(&key, value),
                 Purpose::Reconfigure { asked, .. } if kind == "tmpfs" => {
                     asked.parse(c, &key, value)
                 }
@@ -429,15 +448,34 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     if state.phase != Phase::CreateParams {
         return Err(EBUSY);
     }
-    if !c.process.credentials.administers_own() {
+    // A proc file system's user namespace is its PID namespace's owner.
+    let proc = matches!(
+        state.purpose,
+        Purpose::Mount {
+            options: Options::Proc(_),
+            ..
+        }
+    );
+    let capable = if proc {
+        Procfs::capable(c)
+    } else {
+        c.process.credentials.administers_own()
+    };
+    if !capable {
         return Err(Errno::EPERM);
     }
     let Purpose::Mount { options, made } = &mut state.purpose else {
         return Err(EBUSY);
     };
     let built = match options {
-        Options::Tmpfs(options) => built_tmpfs(c, (**options).clone(), 0, mnt::RELATIME),
-        Options::Bpf(options) => (**options).clone().built(c, 0, mnt::RELATIME),
+        Options::Tmpfs(options) => {
+            built_tmpfs(c, (**options).clone(), 0, mnt::RELATIME).map(Made::Memory)
+        }
+        Options::Bpf(options) => (**options)
+            .clone()
+            .built(c, 0, mnt::RELATIME)
+            .map(Made::Memory),
+        Options::Proc(options) => Ok(Made::Proc(options.clone())),
     };
     match built {
         Ok(new) => {
@@ -566,16 +604,30 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     let Purpose::Mount { made, .. } = &mut state.purpose else {
         return Err(EBUSY);
     };
-    let Some(mut new) = made.take() else {
+    let Some(new) = made.take() else {
         return Err(EBUSY);
     };
-    new.flags = mount_flags;
     // As Linux master's `fsmount`, the mount is made and the context
     // cleaned before the descriptor is: a descriptor it cannot have
     // (`EMFILE`) leaves the context cleaned, and the mount goes with the
     // last hold on it (`dissolve_on_fput`), so a second `fsmount` is
-    // `EBUSY` there too. Making the mount itself does not fail.
-    let (point, pin, id) = c.files.namespaced().mount_detached(new)?;
+    // `EBUSY` there too. Making the mount itself does not fail, but for a
+    // proc file system `mount_too_revealing` comes first (`EPERM`), which
+    // leaves the superblock to mount.
+    let proc = matches!(new, Made::Proc(_));
+    let (point, pin, id) = match new {
+        Made::Memory(mut new) => {
+            new.flags = mount_flags;
+            c.files.namespaced().mount_detached(new)?
+        }
+        Made::Proc(options) => match (*options).clone().fsmount(c, mount_flags) {
+            Ok(made) => made,
+            Err(errno) => {
+                *made = Some(Made::Proc(options));
+                return Err(errno);
+            }
+        },
+    };
     // `vfs_clean_context`: the context now reconfigures the new mount.
     state.purpose = Purpose::Reconfigure {
         mount: id,
@@ -589,6 +641,11 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
         0
     };
     let opened = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0);
-    drop(pin);
+    // A proc file system's files hold no pin on the mount: the descriptor
+    // keeps it.
+    match opened {
+        Ok(fd) if proc => c.files.keep_mount(fd as u32, pin),
+        _ => drop(pin),
+    }
     opened
 }

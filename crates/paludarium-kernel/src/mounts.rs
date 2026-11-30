@@ -490,8 +490,8 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     let follow_to = flags & MOVE_MOUNT_T_SYMLINKS != 0;
     let empty_to = flags & MOVE_MOUNT_T_EMPTY_PATH != 0;
-    let raw = maybe_empty(c, a[3], empty_to)?;
-    let to = crate::files::mount_at(c, a[2], raw, follow_to, empty_to)?;
+    let raw_to = maybe_empty(c, a[3], empty_to)?;
+    let to = crate::files::mount_at(c, a[2], raw_to.clone(), follow_to, empty_to)?;
     let follow_from = flags & MOVE_MOUNT_F_SYMLINKS != 0;
     let empty_from = flags & MOVE_MOUNT_F_EMPTY_PATH != 0;
     let raw = maybe_empty(c, a[1], empty_from)?;
@@ -499,10 +499,23 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);
     }
+    let namespaced = c.files.namespaced();
+    // A proc file system may go on the kernel's own `/proc`, as `mount`
+    // puts one there; nothing else may.
+    let to = match (&from, to) {
+        (Some(from), None)
+            if namespaced
+                .target(from)
+                .is_ok_and(|found| found.kind == procfs::KIND && !found.kernel_own)
+                && crate::files::names_proc_at(c, a[2], raw_to, follow_to)? =>
+        {
+            Some(b"/proc".to_vec())
+        }
+        (_, to) => to,
+    };
     let (Some(from), Some(to)) = (from, to) else {
         return Err(Errno::EOPNOTSUPP);
     };
-    let namespaced = c.files.namespaced();
     if flags & MOVE_MOUNT_SET_GROUP != 0 {
         namespaced.set_group(&from, follow_from, &to, follow_to)?;
         return Ok(0);

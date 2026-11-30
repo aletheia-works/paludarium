@@ -31,6 +31,10 @@ class FakeGitHub:
         self.runs = []
         self.posts = []
         self.conclusion = conclusion
+        # workflow -> its attempts in order, each (conclusion, jobs); a run
+        # moves to its next attempt each time it is looked at again.
+        self.attempts = {}
+        self.notes = {}
         self.ids = itertools.count(1)
         self.add("ci.yml", "push")
 
@@ -43,6 +47,7 @@ class FakeGitHub:
             head_branch="main",
             status=status,
             conclusion=None,
+            run_attempt=1,
             repository=dict(full_name=policy.REPOSITORY),
             head_repository=dict(full_name=policy.REPOSITORY),
         )
@@ -73,14 +78,45 @@ class FakeGitHub:
         match = re.fullmatch(r"actions/runs/(\d+)", route)
         if match:
             run = next(r for r in self.runs if r["id"] == int(match[1]))
-            run.update(status="completed", conclusion=self.conclusion)
+            plan = self.plan(run)
+            if run["status"] == "completed" and run["run_attempt"] < len(plan):
+                run["run_attempt"] += 1
+            run.update(status="completed", conclusion=plan[run["run_attempt"] - 1][0])
             return dict(run)
+        match = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)/jobs\?per_page=100", route)
+        if match:
+            run = next(r for r in self.runs if r["id"] == int(match[1]))
+            jobs = self.plan(run)[int(match[2]) - 1][1]
+            return dict(total_count=len(jobs), jobs=jobs)
+        match = re.fullmatch(r"check-runs/(\d+)/annotations", route)
+        if match:
+            return [dict(message=m) for m in self.notes.get(match[1], [])]
         raise AssertionError("unexpected route " + route)
+
+    def plan(self, run):
+        workflow = run["path"].rsplit("/", 1)[1]
+        if workflow in self.attempts:
+            return self.attempts[workflow]
+        jobs = [] if self.conclusion == "success" else [ran(self.conclusion)]
+        return [(self.conclusion, jobs)]
 
     def post(self, route, body):
         self.posts.append((route, body))
         workflow = re.fullmatch(r"actions/workflows/([^/]+)/dispatches", route)[1]
         self.add(workflow, "workflow_dispatch", head=self.main)
+
+
+NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
+
+
+def ran(conclusion, name="test"):
+    """A job that ran a step and ended so."""
+    return dict(id=902, name=name, conclusion=conclusion, steps=[{}], runner_name="runner 1")
+
+
+def untaken(name="wasm (macos-latest, safari)"):
+    """A job no hosted runner took: cancelled, no step, no runner."""
+    return dict(id=901, name=name, conclusion="cancelled", steps=[], runner_name="")
 
 
 class Clock:
@@ -253,6 +289,75 @@ class Evidence(unittest.TestCase):
             "actions/workflows/release-acceptance.yml/dispatches", [p[0] for p in api.posts]
         )
         self.assertEqual(len(api.posts), 3)
+
+    def test_jobs_no_runner_took_wait_for_the_rerun_and_the_latest_attempt_counts(self):
+        for workflow in ("ci.yml", "quality.yml", "macos-quality.yml"):
+            with self.subTest(workflow):
+                api = FakeGitHub()
+                api.notes = {"901": [NOT_ACQUIRED]}
+                api.attempts[workflow] = [
+                    ("failure", [untaken()]),
+                    ("cancelled", [untaken()]),
+                    ("success", []),
+                ]
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(produce(api)["ready"], "true")
+                self.assertEqual(len(api.posts), 4)
+                self.assertIn("no runner took it", log.getvalue())
+                run = next(r for r in api.runs if r["path"].endswith("/" + workflow))
+                self.assertEqual(run["run_attempt"], 3)
+
+    def test_a_job_that_ran_a_step_fails_at_once_even_beside_one_no_runner_took(self):
+        api = FakeGitHub()
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["quality.yml"] = [
+            ("failure", [untaken(), ran("failure")]),
+            ("success", []),
+        ]
+        with (
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "quality.yml: run 3 concluded failure"),
+        ):
+            produce(api)
+        self.assertEqual(len(api.posts), 3)
+
+    def test_a_cancelled_job_without_the_annotation_fails_at_once(self):
+        api = FakeGitHub()
+        api.notes = {"901": ["The operation was canceled."]}
+        api.attempts["macos-quality.yml"] = [("cancelled", [untaken()]), ("success", [])]
+        with (
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "concluded cancelled; not dispatched again"),
+        ):
+            produce(api)
+
+    def test_a_workflow_no_rerun_follows_fails_at_once(self):
+        api = FakeGitHub()
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["release-check.yml"] = [("failure", [untaken()]), ("success", [])]
+        with self.assertRaisesRegex(ValueError, "release-check.yml: run 4 concluded failure"):
+            produce(api)
+
+    def test_the_third_attempt_without_a_runner_is_the_last(self):
+        api = FakeGitHub()
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["quality.yml"] = [("failure", [untaken()])] * 3 + [("success", [])]
+        with (
+            redirect_stderr(io.StringIO()) as log,
+            self.assertRaisesRegex(ValueError, "run 3 concluded failure"),
+        ):
+            produce(api)
+        self.assertIn("already rerun 2 times", log.getvalue())
+
+    def test_a_rerun_that_never_comes_is_refused(self):
+        api = FakeGitHub()
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["quality.yml"] = [("failure", [untaken()])]
+        with (
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "attempt 1 was not rerun"),
+        ):
+            produce(api)
 
     def test_run_that_never_appears_is_refused(self):
         api = FakeGitHub()

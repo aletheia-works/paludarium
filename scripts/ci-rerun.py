@@ -1,10 +1,12 @@
-"""Reruns a CI run whose only failures are jobs no runner took.
+"""Reruns a run whose only failures are jobs no runner took.
 
 GitHub cancels a job that no hosted runner acquires (macOS arm64 runners
-run short of capacity) with an annotation and no step run. Such a run is
-rerun with `gh run rerun --failed`, at most MAX_EXTRA times. A job that ran a
-step and failed is never rerun: then nothing is. ci-ok, which fails because
-of those jobs, is the one other failure allowed, and it runs again with them.
+run short of capacity) with an annotation and no step run. A run of a
+workflow in WATCHED whose only failures are such jobs is rerun with
+`gh run rerun --failed`, at most MAX_EXTRA times. A job that ran a step and
+failed is never rerun: then nothing is. CI's ci-ok, which fails because of
+those jobs, is the one other failure allowed, and it runs again with them.
+scripts/release/evidence.py uses `decide` to wait for these reruns.
 """
 
 import argparse
@@ -15,7 +17,15 @@ import sys
 from pathlib import Path
 from urllib.parse import urlencode
 
-CI = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+CI = WORKFLOWS / "ci.yml"
+# The workflows rerun-unacquired.yml follows, by name, and their files: CI,
+# and the quality runs the release evidence waits for.
+WATCHED = {
+    "CI": "ci.yml",
+    "Full quality": "quality.yml",
+    "macOS host and fuzz": "macos-quality.yml",
+}
 
 NOT_ACQUIRED = "was not acquired by Runner"
 MAX_EXTRA = 2
@@ -32,6 +42,12 @@ def unacquired(job, annotations):
         and not job.get("runner_name")
         and any(NOT_ACQUIRED in note for note in annotations)
     )
+
+
+def needs_annotations(job):
+    """Whether `job` failed with no step run, so that its annotations tell
+    whether a runner took it."""
+    return job["conclusion"] in FAILED and not job.get("steps")
 
 
 def repository(run):
@@ -118,7 +134,7 @@ def main_rerun(repo, run_id, attempt=None, dry_run=False):
         page += 1
     annotations = {}
     for job in jobs:
-        if job["conclusion"] in FAILED and not job.get("steps"):
+        if needs_annotations(job):
             notes = json.loads(gh("api", f"repos/{repo}/check-runs/{job['id']}/annotations"))
             annotations[job["id"]] = [note["message"] for note in notes]
     later = json.loads(
@@ -262,11 +278,16 @@ def self_test():
     for gate in GATES:
         if f"\n  {gate}:\n" not in text:
             raise AssertionError(f"{gate} is no job of ci.yml")
-    if "\nname: CI\n" not in text:
-        raise AssertionError("rerun-unacquired.yml follows the workflow named CI")
+    for name, file in WATCHED.items():
+        if f"\nname: {name}\n" not in (WORKFLOWS / file).read_text(encoding="utf-8"):
+            raise AssertionError(f"{file} is not the workflow named {name}")
+    follower = (WORKFLOWS / "rerun-unacquired.yml").read_text(encoding="utf-8")
+    listed = "workflows: [" + ", ".join(f"'{n}'" for n in WATCHED) + "]"
+    if listed not in follower:
+        raise AssertionError(f"rerun-unacquired.yml does not follow {listed}")
     print(
-        f"ci-rerun ready: {len(cases)} cases, {len(replacements)} replacements"
-        f" and {len(GATES)} gate checked"
+        f"ci-rerun ready: {len(cases)} cases, {len(replacements)} replacements,"
+        f" {len(GATES)} gate and {len(WATCHED)} workflows checked"
     )
 
 

@@ -126,6 +126,9 @@ RULES = (
     ({"rust", "dependencies", "fuzz"}, ("fuzz/",)),
     ({"dependencies"}, ("deny.toml",)),
     ({"rust"}, ("clippy.toml",)),
+    # rerun-unacquired.yml's decision, which the release evidence shares
+    # (tests/release/test_evidence.py loads it).
+    ({"rust", "release_check"}, ("scripts/ci-rerun.py",)),
     # The release package check: its scripts and tests, and the files every
     # package ships.
     (
@@ -466,6 +469,7 @@ def self_test():
         "infra/github/main.tf": NONE,
         ".github/workflows/release.yml": NONE,
         "scripts/release/acceptance.py": {"release_check"},
+        "scripts/ci-rerun.py": {"rust", "release_check"},
         "tests/release/test_acceptance.py": {"release_check"},
         "crates/paludarium-cpu/src/lib.rs": ALL,
         "crates/paludarium-cpu/README.md": ALL,

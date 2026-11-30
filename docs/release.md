@@ -288,7 +288,12 @@ itself.
    already dispatched for the head is reused, never doubled), waits for all
    of them, then dispatches `release-acceptance.yml` once and waits for it. A
    failed run is not dispatched again (performance is measured once per head);
-   the head then needs a person. A job that failed for a reason outside the
+   the head then needs a person. The one exception is a `ci.yml`,
+   `quality.yml` or `macos-quality.yml` run whose only failures are jobs no
+   hosted runner took (cancelled with GitHub's "was not acquired by Runner"
+   annotation and no step run): `rerun-unacquired.yml` reruns its failed
+   jobs, at most twice, and the evidence waits for the next attempt, within
+   the same time, and judges the latest. A job that failed for a reason outside the
    emulator (a browser that did not load the page, a runner that was not
    available) may be re-run in the same run, except the
    `wasm-programs / differential (ubuntu-latest, node)` job that measures

@@ -32,6 +32,8 @@ jobs:
     permissions:
       contents: read
       actions: write
+      # The annotations that tell a job no runner took (scripts/ci-rerun.py).
+      checks: read
     outputs:
       ready: ${{ steps.evidence.outputs.ready }}
       version: ${{ steps.evidence.outputs.version }}

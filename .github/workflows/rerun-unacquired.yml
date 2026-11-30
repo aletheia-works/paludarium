@@ -1,16 +1,18 @@
 name: Rerun jobs no runner took
 
 # GitHub cancels a job that no hosted runner acquires (macOS arm64 runners run
-# short of capacity) with an annotation and no step run. When those are a CI
-# run's only failures, but for ci-ok, which fails because of them,
+# short of capacity) with an annotation and no step run. When those are a run's
+# only failures, but for CI's ci-ok, which fails because of them,
 # scripts/ci-rerun.py reruns the failed jobs, at most twice; ci-ok keeps
-# failing until they ran. A job that ran a step and failed is never rerun.
+# failing until they ran. A job that ran a step and failed is never rerun. It
+# follows CI and the quality runs that scripts/release/evidence.py waits for,
+# which waits for these reruns in turn (ci-rerun.py's WATCHED names them).
 # workflow_run runs this file and the script as they are on main, never a pull
 # request's. Actions are pinned by commit SHA.
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: ['CI', 'Full quality', 'macOS host and fuzz']
     types: [completed]
 
 permissions: {}

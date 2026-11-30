@@ -72,6 +72,12 @@
 //! ([`crate::files::Files`]), and `pipe-max-size` rounded as `fs/pipe.c`'s
 //! `round_pipe_size` rounds it, which bounds the pipes of a user without
 //! `CAP_SYS_RESOURCE` ([`crate::sockets::PipeEnd::set_size`]).
+//! `/proc/sys/fs/pipe-user-pages-soft` (16384 at first) and
+//! `pipe-user-pages-hard` (0, no limit) are the machine's `unsigned long`s
+//! (`proc_doulongvec_minmax`), root's of mode 0644: how many pages the pipes
+//! of a user without `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` may hold before
+//! its new pipes get 2 pages, and none at all
+//! ([`crate::sockets::PipePages`]).
 //!
 //! `/proc/sys/fs/suid_dumpable` is the machine's `int` from 0 to 2
 //! (`proc_dointvec_minmax`), root's of mode 0644, 0 at first: how dumpable
@@ -474,6 +480,11 @@ pub(crate) enum Kernel {
     /// `unsigned int`s.
     NrOpen,
     PipeMaxSize,
+    /// `/proc/sys/fs/pipe-user-pages-hard` and `pipe-user-pages-soft`
+    /// (`fs/pipe.c`), the machine's `unsigned long`s: how many pages a
+    /// user's pipes may hold ([`crate::sockets::PipePages`]).
+    PipeUserPagesHard,
+    PipeUserPagesSoft,
     /// `/proc/sys/fs/suid_dumpable` (`fs/exec.c`), the machine's `int`: how
     /// dumpable a process becomes when its credentials change or its exec
     /// is not of the same IDs ([`crate::processes::Dumpable`]).
@@ -655,6 +666,8 @@ impl Kernel {
                 | Self::PtraceScope
                 | Self::NrOpen
                 | Self::PipeMaxSize
+                | Self::PipeUserPagesHard
+                | Self::PipeUserPagesSoft
                 | Self::SuidDumpable
                 | Self::MmapMinAddr
         )
@@ -688,6 +701,9 @@ pub(crate) struct Machine {
     /// ([`crate::files::Files`]).
     pub(crate) nr_open: Arc<AtomicU32>,
     pipe_max_size: AtomicU32,
+    /// `fs.pipe-user-pages-soft` and `fs.pipe-user-pages-hard`, with the
+    /// pages each user's pipes hold, which every pipe charges.
+    pub(crate) pipe_pages: Arc<crate::sockets::PipePages>,
     /// `fs.suid_dumpable`, 0 at first (`SUID_DUMP_DISABLE`).
     suid_dumpable: AtomicI32,
     /// `vm.mmap_min_addr`, which each address space of the machine shares
@@ -717,6 +733,7 @@ impl Default for Machine {
             dir_notify_enable: AtomicI32::new(1),
             nr_open: Arc::new(AtomicU32::new(NR_OPEN)),
             pipe_max_size: AtomicU32::new(PIPE_MAX_SIZE),
+            pipe_pages: Arc::default(),
             suid_dumpable: AtomicI32::new(0),
             mmap_min_addr: Arc::new(AtomicU64::new(paludarium_mmu::MMAP_MIN_ADDR)),
             boot_id: std::sync::OnceLock::new(),
@@ -818,6 +835,12 @@ impl Machine {
         match file {
             Kernel::NrOpen => return format!("{}\n", self.nr_open()).into_bytes(),
             Kernel::PipeMaxSize => return format!("{}\n", self.pipe_max_size()).into_bytes(),
+            Kernel::PipeUserPagesHard => {
+                return format!("{}\n", self.pipe_pages.limits().1).into_bytes();
+            }
+            Kernel::PipeUserPagesSoft => {
+                return format!("{}\n", self.pipe_pages.limits().0).into_bytes();
+            }
             Kernel::MmapMinAddr => {
                 return format!("{}\n", self.mmap_min_addr.load(Ordering::SeqCst)).into_bytes();
             }
@@ -884,6 +907,19 @@ impl Machine {
                     return Err(Errno::EINVAL);
                 }
                 self.mmap_min_addr.store(value, Ordering::SeqCst);
+                return Ok(consumed);
+            }
+            // `proc_doulongvec_minmax` with no bounds.
+            Kernel::PipeUserPagesHard | Kernel::PipeUserPagesSoft => {
+                let (negative, value, consumed) = scan(buf)?;
+                if negative {
+                    return Err(Errno::EINVAL);
+                }
+                if file == Kernel::PipeUserPagesHard {
+                    self.pipe_pages.set_hard(value);
+                } else {
+                    self.pipe_pages.set_soft(value);
+                }
                 return Ok(consumed);
             }
             // `proc_dopipe_max_size`: the value, cut to an `unsigned int`,
@@ -1057,6 +1093,8 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/fs/leases-enable" => Some(Entry::Kernel(Kernel::LeasesEnable)),
         b"/fs/nr_open" => Some(Entry::Kernel(Kernel::NrOpen)),
         b"/fs/pipe-max-size" => Some(Entry::Kernel(Kernel::PipeMaxSize)),
+        b"/fs/pipe-user-pages-hard" => Some(Entry::Kernel(Kernel::PipeUserPagesHard)),
+        b"/fs/pipe-user-pages-soft" => Some(Entry::Kernel(Kernel::PipeUserPagesSoft)),
         b"/fs/suid_dumpable" => Some(Entry::Kernel(Kernel::SuidDumpable)),
         b"/kernel" => Some(Entry::Directory(Directory::Kernel)),
         b"/kernel/yama" => Some(Entry::Directory(Directory::Yama)),
@@ -1169,6 +1207,8 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"mqueue", DT_DIR),
             (b"nr_open", DT_REG),
             (b"pipe-max-size", DT_REG),
+            (b"pipe-user-pages-hard", DT_REG),
+            (b"pipe-user-pages-soft", DT_REG),
             (b"suid_dumpable", DT_REG),
         ],
         Directory::Mqueue => SETTINGS.iter().map(|&(name, _)| (name, DT_REG)).collect(),
@@ -1312,6 +1352,8 @@ fn child(
             b"mqueue" => dir(Directory::Mqueue),
             b"nr_open" => Some(Entry::Kernel(Kernel::NrOpen)),
             b"pipe-max-size" => Some(Entry::Kernel(Kernel::PipeMaxSize)),
+            b"pipe-user-pages-hard" => Some(Entry::Kernel(Kernel::PipeUserPagesHard)),
+            b"pipe-user-pages-soft" => Some(Entry::Kernel(Kernel::PipeUserPagesSoft)),
             b"suid_dumpable" => Some(Entry::Kernel(Kernel::SuidDumpable)),
             _ => None,
         },
@@ -1412,6 +1454,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
+        | Kernel::PipeUserPagesHard
+        | Kernel::PipeUserPagesSoft
         | Kernel::SuidDumpable
         | Kernel::MmapMinAddr => Vec::new(),
     }
@@ -1500,6 +1544,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
+        | Kernel::PipeUserPagesHard
+        | Kernel::PipeUserPagesSoft
         | Kernel::SuidDumpable
         | Kernel::MmapMinAddr => Err(Errno::EINVAL),
     }
@@ -2702,7 +2748,7 @@ mod tests {
             lookup(b"/proc/sys/fs/dir-notify-enable", None),
             Some(Entry::Kernel(Kernel::DirNotifyEnable))
         );
-        assert_eq!(entries_of(Directory::Fs, None).len(), 13);
+        assert_eq!(entries_of(Directory::Fs, None).len(), 15);
         assert_eq!(
             lookup(b"/proc/sys/fs/suid_dumpable", None),
             Some(Entry::Kernel(Kernel::SuidDumpable))
@@ -2975,6 +3021,24 @@ mod tests {
             );
         }
         assert_eq!(machine.pipe_max_size(), 4096);
+        // `fs.pipe-user-pages-soft` and `-hard`: any `unsigned long`
+        // (`proc_doulongvec_minmax`), 16384 and 0 at first.
+        assert_eq!(read(Kernel::PipeUserPagesSoft), "16384\n");
+        assert_eq!(read(Kernel::PipeUserPagesHard), "0\n");
+        assert_eq!(machine.write(Kernel::PipeUserPagesSoft, b"5\n"), Ok(2));
+        assert_eq!(
+            machine.write(Kernel::PipeUserPagesHard, b"18446744073709551615"),
+            Ok(20)
+        );
+        assert_eq!(machine.pipe_pages.limits(), (5, u64::MAX));
+        for bad in [&b"-1"[..], b"x", b"18446744073709551616"] {
+            assert_eq!(
+                machine.write(Kernel::PipeUserPagesSoft, bad),
+                Err(Errno::EINVAL),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(read(Kernel::PipeUserPagesSoft), "5\n");
         // `vm.max_map_count` reads `DEFAULT_MAX_MAP_COUNT`, of mode 0444.
         assert_eq!(Constant::MaxMapCount.int(), Some(65530));
         assert!(!Constant::MaxMapCount.writable());

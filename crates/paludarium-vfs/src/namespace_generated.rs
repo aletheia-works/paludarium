@@ -207,6 +207,79 @@ impl NamespacedFs {
             Ok(())
         })
     }
+    /// `do_add_mount` of a new file system the kernel generates the files
+    /// of (`mount -t proc`), `source` its root, on the directory at the
+    /// resolved `path`, on top of what is there, the kernel's own `/proc`
+    /// too: `ENOTDIR` for another file. It shows `from` as its source and
+    /// keeps the flags' locks `locks`; on a shared mount it is shared too,
+    /// and it spreads to the peers, as a new tmpfs does.
+    pub fn mount_generated(
+        &self,
+        path: &[u8],
+        source: GeneratedSource,
+        from: Vec<u8>,
+        locks: u32,
+    ) -> Result<(), Errno> {
+        self.swept();
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, path, true, false, true)?;
+        if self.lstat(&entries, &loc)?.mode & S_IFMT != S_IFDIR {
+            return Err(Errno::ENOTDIR);
+        }
+        let parent = self.entry(&entries, &loc);
+        let group = if parent.group == 0 {
+            0
+        } else {
+            self.table.new_group()
+        };
+        let mut entry = self.generated_entry(source, parent.id(), loc.path.clone(), locks, group);
+        entry.source = from;
+        let tree = vec![entry];
+        let spreads = self.propagated(&entries, parent, &loc.path, &tree, &BTreeSet::new());
+        self.attached(tree, spreads)
+    }
+    /// `mnt_already_visible`: whether the table has a mount of the whole
+    /// of a generated file system of type `kind` (its root at that file
+    /// system's root) whose locked flags a new one with the mount flags
+    /// `flags` keeps (read-only, the access-time ones), and the flags'
+    /// locks it has, which the new mount takes. A mount that a locked one
+    /// covers part of is not wholly there: none of the generated
+    /// directories is one Linux leaves empty for a mount
+    /// (`is_empty_dir_inode`). A namespace whose owner is not the first
+    /// user namespace mounts a new one only then (`mount_too_revealing`).
+    #[must_use]
+    pub fn fully_visible(&self, kind: &str, flags: u32) -> Option<u32> {
+        use mount_flags as mnt;
+        let entries = self.table.snapshot();
+        entries.iter().find_map(|e| {
+            let Backing::Generated(fs) = &e.backing else {
+                return None;
+            };
+            if fs.0.kind != kind || e.root != b"/" || detached(&e.point) {
+                return None;
+            }
+            let covered = entries
+                .iter()
+                .any(|child| child.parent == e.id() && child.id() != e.id() && child.locked);
+            if covered {
+                return None;
+            }
+            if e.locks & mnt::LOCK_READONLY != 0 && flags & mnt::READONLY == 0 {
+                return None;
+            }
+            if e.locks & mnt::LOCK_ATIME != 0 && e.flags & mnt::ATIME != flags & mnt::ATIME {
+                return None;
+            }
+            Some(
+                e.locks
+                    & (mnt::LOCK_READONLY
+                        | mnt::LOCK_NODEV
+                        | mnt::LOCK_NOSUID
+                        | mnt::LOCK_NOEXEC
+                        | mnt::LOCK_ATIME),
+            )
+        })
+    }
     /// The mount of the generated file `source` on mount `parent` at
     /// `point`, with the flags' locks `locks`, in peer group `group`.
     fn generated_entry(

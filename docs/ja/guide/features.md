@@ -626,6 +626,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   コアも書きません。Linux はそのようなコアを絶対パスかパイプにしか書かず、`core` は
   どちらでもないからです。
 
+- `/proc/sys/fs/pipe-user-pages-soft`（最初は 16384）と
+  `/proc/sys/fs/pipe-user-pages-hard`（0 で制限なし）はマシン全体のもので、
+  `unsigned long` を受け取る root のモード 0644 のファイルです（`proc_doulongvec_minmax`）。
+  パイプと FIFO は、Linux の `user_struct` が `pipe_bufs` を数えるのと同じく、作った
+  実ユーザーのページ数に、なくなるまで自分のページを数えます。`CAP_SYS_RESOURCE` も
+  `CAP_SYS_ADMIN` も持たないユーザーでは、`alloc_pipe_info` と `pipe_set_size` と同じく、
+  数がソフトの上限を超える新しいパイプは 2 ページになり、ハードの上限を超えるものは
+  作られず（`pipe2` は `ENFILE`、FIFO の open は `ENOMEM`）、どちらかを超えるように
+  `F_SETPIPE_SZ` で伸ばすこともできません（`EPERM`）。縮めるのはいつでもできます。
+
 - パイプは Linux と同じく 1 ページのバッファーを 16 個（64 KiB）持ちます。`fcntl` の
   `F_SETPIPE_SZ` と `F_GETPIPE_SZ` は、`pipe_set_size` と同じように大きさを変えて返します。
   大きさは 1 ページ以上の 2 のべき乗で、使っているバッファーより少なくすると `EBUSY`、
@@ -2275,16 +2285,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ディレクトリをルートからのパスで返し、ルートの下にないときは、マシンのルートからのパスの前に
   `(unreachable)` を付けて返します。`fork` の子はルートを保ち、名前の変更はディレクトリと
   一緒にルートも動かし、マウント名前空間への `setns` はマシンのルートに戻します。生成される
-  `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所だけです。
-  そこには `proc` ファイルシステムがマウントされていないからです。
+  `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所か、
+  proc ファイルシステムをマウントした場所だけです。
 
 - `mount` は、呼び出し元のマウント名前空間のディレクトリに新しい tmpfs をマウントします。
   その前に Linux と同じ順に確かめます。型・ソース・オプションを写し（`EFAULT`。4096 バイト
   の中で終わらない文字列は `EINVAL`）、リンクをたどってターゲットを探し（`ENOENT`、
   `ENOTDIR`、`ELOOP`、`EACCES`）、`MS_NOUSER` は `EINVAL`、ファイルへのアクセスを扱う
   Landlock のドメインは `EPERM` で、マウント名前空間に対する `CAP_SYS_ADMIN` が要ります
-  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs` か `bpf`（BPF ファイルシステム、
-  後述）であること（ほかは `ENODEV`）、
+  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs`、`bpf`（BPF ファイルシステム、
+  後述）、`proc`（proc ファイルシステム、後述）のどれかであること（ほかは `ENODEV`）、
   tmpfs が受け取るオプション（ほかのもの、種類の違う値は `EINVAL`。`size`、`nr_blocks`、
   `nr_inodes`、`mode`、`uid`、`gid`、`huge`、`mpol`、`inode32`、`inode64`、`noswap`、
   クォータのもの、共通の `sync`、`dirsync`、`lazytime`、`mand` とその反対）、呼び出し元の
@@ -2327,6 +2337,19 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   スーパーブロックを読み出し専用にし、`ro` オプションはスーパーブロックだけをそうします。
   mountinfo の 2 つの `ro` の欄がそれを示します。共有マウントの上のマウントも、自分の
   ピアグループで共有になります。
+
+- 型が `proc` の `mount` は、Linux の `fs/proc/root.c` と同じく、新しい proc ファイルシステムを
+  作ります。型までの確認は同じで、そのあと次を確かめます。共通の `sync`、`dirsync`、`lazytime`、
+  `mand`、`ro` とその反対と `source` のほかのオプションは `EINVAL` です（proc 自身の
+  `hidepid`、`gid`、`subset` はできず、`EOPNOTSUPP` です）。呼び出し元の PID 名前空間を持つ
+  ユーザー名前空間での `CAP_SYS_ADMIN`（`EPERM`）が要ります。最初のユーザー名前空間が持たない
+  マウント名前空間では、すでに丸ごと見えている proc ファイルシステムが要り、新しいものはその
+  ロックされた読み出し専用とアクセス時刻のフラグを保ち、そのロックを受け継ぎます
+  （`mount_too_revealing`、`EPERM`）。最後に、呼び出し元の名前空間のマウントにある（`EINVAL`）
+  ディレクトリ（`ENOTDIR`）が要ります。カーネル自身の `/proc` の上にも重ねられ、`umount2` で
+  また外せます。そのファイルはカーネル自身の `/proc` のものです（[制限](./limitations)）。
+  `statfs` は `PROC_SUPER_MAGIC` を返し、mountinfo と mounts はソース（なければ `none`）、
+  フラグ、`rw` と一緒に並べます。
 
 - `MS_BIND` 付きの `mount` は、`CAP_SYS_ADMIN` までの同じ確認のあと、Linux の
   `do_loopback` と同じくバインドマウントを作ります。ソースが要り（ないものや空のものは
@@ -4141,7 +4164,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   何を待っていても）は `S (sleeping)` です。ただし、Linux のタスクが `TASK_KILLABLE` で眠る
   待ち（子を待つ `vfork` の親、fanotify のリスナーの答えを待つ open、userfaultfd の
   イベントが読まれるのを待つタスク、`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` で kill だけで
-  終わるようになった seccomp の通知の待ち）では `D (disk sleep)` です。それ以外は `R` です。待たないシステムコールの中に
+  終わるようになった seccomp の通知の待ち）と `TASK_UNINTERRUPTIBLE` で眠る待ち（ほかの
+  スレッドがパイプのバイトを動かしている間の、パイプのロックの待ち。パイプの `mutex` の
+  `mutex_lock` と同じです）では `D (disk sleep)` です。それ以外は `R` です。待たないシステムコールの中に
   いる間も `R` です。
   ゾンビは名前と ID を残し、スレッドは 1 つと数え、メモリも umask もディスクリプタも
   持ちません。Linux と同じく、`cmdline`、`maps`、`smaps` は空、`statm` はすべて 0、`fd` と `fdinfo` には何もなく、`exe`、`cwd`、`root` は `ENOENT` で、`limits` は残ります。
@@ -6532,6 +6557,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     付きません。読まれずに待っているバイトがあるときに届いたバイトは、Linux の
     `tcp_try_coalesce` が前のセグメントにつなげるときと同じく、待っているバイトにも
     自分の時刻を与えます。
+  - **フォールトする書き出し**：受け取ったデータは、`skb_copy_datagram_msg` と同じく、
+    フォールトするページの前まで写します。マップされていないページがデータより後ろにある
+    バッファーには全部を写します。そのページにかかる UDP のデータグラムは、`udp_recvmsg` と
+    同じく、それでも受け取られ、その前までのバイトを書き、落としたものとして数えます
+    （`/proc/net/udp` の `drops`）。覗き見では数えません。そのページにかかる TCP のデータは、
+    `tcp_recvmsg_locked` が写し終えたセグメントだけを受け取るのと同じく、残ります。どちらの
+    呼び出しも `EFAULT` を返し、ほかには何も書きません。アドレスは `recvfrom`、`recvmsg`、
+    `getsockname`、`getpeername`、`accept` のどれでも、`move_addr_to_user` と同じく、先に
+    全体の長さを書き、続いてアドレスをフォールトの前まで書きます。`getsockopt` も値を
+    フォールトの前まで書きます。長さは、`SOL_SOCKET` では `sk_getsockopt` と同じく値のあとに、
+    IP、IPv6、TCP のレベルでは `do_ip_getsockopt` などと同じく値の前に書きます。
 - **名前解決**：組み込みの DNS の代わりが、ゲストのリゾルバが 53 番ポートへ送る UDP の
   問い合わせに、宛先のアドレスによらず答えます。宛先は `/etc/resolv.conf` のサーバー、
   またはその既定です。許可した名前の `A` と `AAAA` の問い合わせには、ホストが引いた

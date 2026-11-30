@@ -184,6 +184,40 @@ impl Tif {
     }
 }
 
+std::thread_local! {
+    /// The flags of the guest thread this host thread runs the kernel for,
+    /// while it does ([`Tif::enter`]).
+    static CURRENT: std::cell::RefCell<Option<Arc<Tif>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The time a host thread runs the kernel for a guest thread
+/// ([`Tif::enter`]); it gives back the one it ran for before.
+#[must_use]
+pub(crate) struct Entered(Option<Arc<Tif>>);
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        CURRENT.with(|current| *current.borrow_mut() = before);
+    }
+}
+
+impl Tif {
+    /// This host thread runs the kernel for the thread of these flags until
+    /// what is returned goes, so that a wait deep in it, which has no
+    /// context to hand, can show the thread in an uninterruptible sleep
+    /// ([`uninterruptible_here`]).
+    pub(crate) fn enter(self: &Arc<Self>) -> Entered {
+        Entered(CURRENT.with(|current| current.borrow_mut().replace(Arc::clone(self))))
+    }
+}
+
+/// [`Tif::sleep_uninterruptible`] of the thread this host thread runs the
+/// kernel for, if any: a wait Linux's task sleeps `TASK_UNINTERRUPTIBLE` in
+/// (a `mutex_lock`), which `/proc` shows as `D (disk sleep)` while it lasts.
+pub(crate) fn uninterruptible_here() -> Option<Uninterruptible> {
+    CURRENT.with(|current| current.borrow().as_ref().map(Tif::sleep_uninterruptible))
+}
+
 /// A wait of [`Tif::sleep_uninterruptible`].
 pub(crate) struct Uninterruptible(Arc<Tif>);
 impl Drop for Uninterruptible {
@@ -485,5 +519,31 @@ mod tests {
         assert!(!tif.uninterruptible());
         drop(killable);
         assert!(!tif.sleeps());
+    }
+
+    #[test]
+    fn a_wait_deep_in_the_kernel_shows_the_entered_thread_uninterruptible() {
+        // Outside the kernel's work for a thread, nothing is shown.
+        assert!(uninterruptible_here().is_none());
+        let outer = Arc::new(Tif::default());
+        let inner = Arc::new(Tif::default());
+        let entered = outer.enter();
+        {
+            let _shown = uninterruptible_here();
+            assert!(outer.uninterruptible());
+        }
+        assert!(!outer.uninterruptible());
+        // Within another, the inner thread's is shown, and the outer one's
+        // again once the inner ends.
+        {
+            let _inner = inner.enter();
+            let _shown = uninterruptible_here();
+            assert!(inner.uninterruptible());
+            assert!(!outer.uninterruptible());
+        }
+        let shown = uninterruptible_here();
+        assert!(outer.uninterruptible() && !inner.uninterruptible());
+        drop((shown, entered));
+        assert!(uninterruptible_here().is_none());
     }
 }

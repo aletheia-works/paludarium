@@ -18973,6 +18973,47 @@ static void pp_reads(const char *name, int fd, size_t want, int times) {
     }
     printf("\n");
 }
+/* The pipe-user-pages case: as nobody, whose pipes no other process holds,
+   with fs.pipe-user-pages-soft at its first 16384 and no hard limit, 64
+   pipes grown to fs.pipe-max-size's 1 MiB (256 pages each) fill the soft
+   limit; the next pipe goes past it, so it gets 2 pages, may not grow
+   (EPERM) but may shrink, and once the others are closed a new pipe has
+   its 16 pages again. Runs as root natively, to become nobody. */
+static int pipe_user_pages_case(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(80);
+        int reads[64], grown = 0;
+        for (int i = 0; i < 64; i++) {
+            int p[2];
+            if (pipe(p)) _exit(81);
+            close(p[1]);
+            reads[i] = p[0];
+            grown += fcntl(p[0], F_SETPIPE_SZ, 1 << 20) == 1 << 20;
+        }
+        int p[2];
+        if (pipe(p)) _exit(82);
+        int cut = fcntl(p[0], F_GETPIPE_SZ);
+        errno = 0;
+        int grow = fcntl(p[0], F_SETPIPE_SZ, 65536);
+        int grow_errno = errno;
+        int shrink = fcntl(p[0], F_SETPIPE_SZ, 4096);
+        printf("grown=%d past-soft size=%d grow=%d errno=%d shrink=%d\n", grown, cut, grow, grow_errno,
+               shrink);
+        close(p[0]);
+        close(p[1]);
+        for (int i = 0; i < 64; i++) close(reads[i]);
+        if (pipe(p)) _exit(83);
+        printf("after closing: size=%d\n", fcntl(p[0], F_GETPIPE_SZ));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
 static int pipe_packets_case(void) {
     int p[2];
     if (pipe2(p, O_DIRECT | O_NONBLOCK)) {
@@ -33422,6 +33463,112 @@ static int exec_io_case(void) {
     return 0;
 }
 
+/* The proc-mount case: mount -t proc makes a proc file system with the
+   files of the kernel's own /proc, on a directory and on /proc itself,
+   which umount2 takes away again; mountinfo shows its root, flags, type,
+   source and superblock options (its device is left out), and statfs its
+   type. Its own options other than these are EINVAL. In a user namespace
+   that does not own the PID namespace it is EPERM; in a new user and PID
+   namespace it may be mounted, with the access-time flags of the locked
+   /proc (strictatime is EPERM). No PID it shows is printed. Runs as root,
+   in a mount namespace of its own. */
+static int procm_result(long r) { return r ? errno : 0; }
+/* How many proc file systems mountinfo lists, and the fields of the one
+   at `point` from its root on (none if there is none), into `out`. */
+static int procm_lines(const char *point, char *out, size_t size) {
+    FILE *file = fopen("/proc/self/mountinfo", "r");
+    if (!file) return -1;
+    char line[1024];
+    int count = 0;
+    if (out) out[0] = 0;
+    while (fgets(line, sizeof line, file)) {
+        char root[256], at[256], opts[256], type[64], source[256], super[256];
+        if (sscanf(line, "%*s %*s %*s %255s %255s %255s%*[^-]- %63s %255s %255s", root, at, opts, type, source,
+                   super) != 6 ||
+            strcmp(type, "proc"))
+            continue;
+        count++;
+        if (out && point && !strcmp(at, point))
+            snprintf(out, size, "root=%s opts=%s type=%s source=%s super=%s", root, opts, type, source, super);
+    }
+    fclose(file);
+    return count;
+}
+static int procm_same(const char *a, const char *b) {
+    char x[256] = {0}, y[256] = {0};
+    int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY);
+    ssize_t na = fa >= 0 ? read(fa, x, sizeof x - 1) : -1, nb = fb >= 0 ? read(fb, y, sizeof y - 1) : -1;
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    return na > 0 && na == nb && !memcmp(x, y, (size_t)na);
+}
+static int procm_inner(void) {
+    const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 81;
+    char dir[] = "/tmp/proc-mount-XXXXXX";
+    if (!mkdtemp(dir)) return 82;
+    char shown[1200];
+    int before = procm_lines(NULL, NULL, 0);
+    printf("bad option=%d\n", procm_result(mount("proc", dir, "proc", quiet, "bogus")));
+    printf("mount=%d\n", procm_result(mount("proc", dir, "proc", quiet, NULL)));
+    char comm[300];
+    snprintf(comm, sizeof comm, "%s/self/comm", dir);
+    printf("files=%d\n", procm_same(comm, "/proc/self/comm"));
+    int now = procm_lines(dir, shown, sizeof shown);
+    printf("listed=%d %s\n", now - before, shown);
+    struct statfs fs;
+    memset(&fs, 0, sizeof fs);
+    int statted = procm_result(statfs(dir, &fs));
+    printf("statfs=%d type=%#lx\n", statted, (unsigned long)fs.f_type);
+    printf("on proc=%d\n", procm_result(mount("proc", "/proc", "proc", quiet, NULL)));
+    printf("listed=%d\n", procm_lines(NULL, NULL, 0) - before);
+    printf("umount proc=%d\n", procm_result(umount2("/proc", 0)));
+    printf("umount dir=%d\n", procm_result(umount2(dir, 0)));
+    printf("listed=%d\n", procm_lines(NULL, NULL, 0) - before);
+    fflush(stdout);
+    /* A user namespace of its own, but the first PID namespace. */
+    pid_t child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) _exit(90);
+        printf("other user namespace=%d\n", procm_result(mount("proc", dir, "proc", quiet, NULL)));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    /* A user and a PID namespace of its own, mounted from in that PID
+       namespace's first process. */
+    child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)) _exit(91);
+        pid_t inner = fork();
+        if (inner == 0) {
+            printf("own pid namespace strictatime=%d\n",
+                   procm_result(mount("proc", dir, "proc", quiet | MS_STRICTATIME, NULL)));
+            printf("own pid namespace=%d\n", procm_result(mount("proc", dir, "proc", quiet, NULL)));
+            fflush(stdout);
+            _exit(0);
+        }
+        int inner_status = 0;
+        waitpid(inner, &inner_status, 0);
+        _exit(WIFEXITED(inner_status) ? WEXITSTATUS(inner_status) : 92);
+    }
+    waitpid(child, &status, 0);
+    printf("children=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    rmdir(dir);
+    return 0;
+}
+static int proc_mount_case(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) _exit(procm_inner());
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
    The first one's value differs from machine to machine, so its form
    shows, and writes of it that change nothing: one out of range (301 to
@@ -47578,6 +47725,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
+    if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
@@ -47650,6 +47798,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setattrs")) return setattrs_case();
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
+    if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();

@@ -477,6 +477,43 @@ fn a_bind_mount_of_a_generated_file_keeps_its_locks_in_a_locked_copy() {
 }
 
 #[test]
+fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
+    let (lower, fs) = machine();
+    let proc = GeneratedSource {
+        kind: "proc",
+        device: 3,
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            inode: 1,
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        flags: mount_flags::NOSUID | mount_flags::RELATIME,
+        shallow: false,
+    };
+    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0)
+        .unwrap();
+    use mount_flags::*;
+    assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
+    assert_eq!(fs.fully_visible("sysfs", RELATIME), None);
+    // In a copy for a less privileged owner, the flags are locked: the new
+    // mount keeps the access-time ones and takes the locks.
+    let locked = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    assert_eq!(
+        locked.fully_visible("proc", RELATIME),
+        Some(LOCK_ATIME | LOCK_NOSUID)
+    );
+    assert_eq!(locked.fully_visible("proc", NOATIME), None);
+    // A mount on a directory in it, locked in the copy, hides part of it.
+    fs.mount(b"/tmp/m/sys", tmpfs(0)).unwrap();
+    assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
+    let covered = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    assert_eq!(covered.fully_visible("proc", RELATIME), None);
+}
+
+#[test]
 fn a_recursive_bind_copies_the_mounts_below() {
     let (_, fs) = machine();
     fs.mount(b"/tmp/m/under", tmpfs(0)).unwrap();

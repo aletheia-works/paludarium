@@ -196,10 +196,7 @@ verified.
   ready, where Linux does in the order they changed, so that of several that
   changed another may be the one it has seen.
   `vm/max_map_count` is of mode 0444 and bounds nothing, where Linux's is
-  root's to write (0644) and makes a mapping past it `ENOMEM`. There are no
-  `fs/pipe-user-pages-soft` and `fs/pipe-user-pages-hard`, and nothing counts
-  a user's pipe pages, so a pipe of a user past Linux's soft limit is not
-  made smaller nor refused growth (`EPERM`).
+  root's to write (0644) and makes a mapping past it `ENOMEM`.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left
@@ -251,10 +248,10 @@ verified.
   `status` has no `VmPin` or `VmPTE`, as nothing counts the pages pinned
   (`pinned_vm`) or the bytes of the page tables.
   Another process's thread is `D (disk sleep)` only in the waits Linux makes
-  `TASK_KILLABLE` that paludarium has (see features) and `S (sleeping)` in
-  every other, where Linux also shows its uninterruptible locks (a pipe's
-  mutex, which a thread here takes without showing it asleep) and I/O
-  waits as `D`. A thread shows another
+  `TASK_KILLABLE` or `TASK_UNINTERRUPTIBLE` that paludarium has (see
+  features) and `S (sleeping)` in every other, where Linux also shows its
+  other uninterruptible locks and its I/O waits as `D`: a read or write of
+  the host's files does not show the thread asleep at all, so it is `R`. A thread shows another
   process what it published at its last system call or signal check, so a mask
   changed only for the length of a call (`rt_sigsuspend`, `ppoll`) is seen
   only while the thread is stopped in it. A task with no memory left (a
@@ -283,10 +280,9 @@ verified.
   exactly sees two more.
 - **Roots of their own, in part**: `chroot` into the generated `/proc` or
   `/dev` (or a directory in them) gives `EINVAL`, where Linux makes it the
-  root. `mount` mounts no `proc` filesystem and nothing on `/proc` or
-  `/dev`, so the new root's `/proc` or `/dev` shows the generated files
-  only through a bind mount of `/proc` or `/dev` (or a directory in them)
-  made onto it before. In a path that climbs above the root as written,
+  root. The new root's `/proc` or `/dev` shows the generated files only
+  through a proc file system mounted there or a bind mount of `/proc` or
+  `/dev` (or a directory in them) made onto it before. In a path that climbs above the root as written,
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
@@ -444,8 +440,9 @@ verified.
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, the data, addresses
-  and control messages of their `recv`, `recvfrom` and `recvmsg`,
-  `get_mempolicy`'s node mask (its zeros past the machine's nodes first),
+  and control messages of their `recv`, `recvfrom` and `recvmsg`, inet
+  sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
+  node mask (its zeros past the machine's nodes first),
   the statuses of `move_pages` without nodes (16 at a time), and the lock
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
@@ -478,11 +475,14 @@ verified.
   and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
   like), write their output whole or not at all, so one that faults leaves
   the part before the fault unwritten, where Linux has written it.
-- **An AF_UNIX stream read that faults**: Linux keeps a large send in
-  several buffers (`unix_stream_sendmsg`), and a read that faults in one
+- **A socket read that faults**: Linux keeps a large AF_UNIX stream send
+  in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
   whole send. `read` and `readv` of an AF_UNIX socket copy out whole or not
-  at all.
+  at all. TCP data waiting to be read counts as one segment, as loopback's
+  small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
+  none of it, where Linux takes the segments it did not join before the
+  one the fault is in.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches
@@ -1125,12 +1125,20 @@ verified.
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **mount and umount2, in part**: `mount` makes only tmpfs, BPF file
-  systems and bind mounts;
-  any other type is `ENODEV`, as from a kernel without it. Once Linux's
-  checks before them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a
-  remount, a mount on or a move of the generated `/proc` or `/dev` (or a
-  file in them, but for `/dev/shm` and what is below it), and a bind mount of a descriptor's link to a file no path
+- **proc file systems, in part**: a proc file system mounted with `mount`
+  shows the kernel's own `/proc`: the first PID namespace's IDs whatever
+  the PID namespace of the process that mounted it, where Linux shows the
+  IDs, the processes and `self` of that namespace, and its files are on
+  `/proc`'s device, where each of Linux's has a device of its own.
+- **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
+  file systems and bind mounts; any other type is `ENODEV`, as from a
+  kernel without it, and so is `fsopen` of `proc`. A proc file system may
+  be mounted on the generated `/proc` itself. Once Linux's checks before
+  them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a remount, any other
+  mount on or a move of the generated `/proc` or `/dev` (or a file in
+  them, but for `/dev/shm` and what is below it), a read-only proc file
+  system, one with `nosymfollow`, proc's own options (`hidepid`, `gid`,
+  `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
   learns they are not supported, as do `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master) and `MOUNT_ATTR_NOSYMFOLLOW` on

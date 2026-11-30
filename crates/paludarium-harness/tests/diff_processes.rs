@@ -469,6 +469,8 @@ mod linux {
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
         // setgroups needs root, and capget shows root's sets.
         copy_out_ids => ("copy-out-ids", "copy-out", root),
+        // Its rows take a network namespace of their own.
+        copy_out_inet => ("copy-out-inet", "copy-out", root),
         copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),
         copy_out_msg => ("copy-out-msg", "copy-out-ipc"),
         copy_out_read => ("copy-out-read", "copy-out"),
@@ -975,6 +977,7 @@ mod linux {
         processes_pipe_packets => ("pipe-packets", "process"),
         processes_pipe_reopen => ("pipe-reopen", "process"),
         processes_pipe_size => ("pipe-size", "process"),
+        processes_pipe_user_pages => ("pipe-user-pages", "process", root),
         processes_pkey => ("pkey", "process"),
         processes_poll => ("poll", "process"),
         processes_poll_default => ("poll-default", "process"),
@@ -1001,6 +1004,8 @@ mod linux {
         processes_proc_login => ("proc-login", "process", root),
         processes_proc_maps => ("proc-maps", "process", root),
         processes_proc_mem => ("proc-mem", "process", root),
+        // Mounts proc file systems, which takes CAP_SYS_ADMIN.
+        processes_proc_mount => ("proc-mount", "process", root),
         // Sets an oom_score_adj below 0, then becomes an unprivileged user.
         processes_proc_oom => ("proc-oom", "process", root),
         // Goes through a process's descriptors as another user.

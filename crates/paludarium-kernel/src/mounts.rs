@@ -37,6 +37,7 @@ use crate::syscalls::{Context, Outcome};
 
 mod bpffs;
 mod context;
+mod procfs;
 pub(crate) use context::{FsContext, sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick};
 mod listing;
 pub(crate) use listing::{sys_listmount, sys_statmount};
@@ -637,9 +638,17 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if flags & MS_STRICTATIME != 0 {
         mount_flags &= !(mnt::RELATIME | mnt::NOATIME);
     }
-    let Some(target) = target else {
-        // `/proc` and `/dev`, which the kernel generates, hold no mounts.
-        return Err(Errno::EOPNOTSUPP);
+    // A new mount, not a change of one that is there.
+    let changes =
+        MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE | MS_MOVE;
+    let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
+    let target = match target {
+        Some(target) => target,
+        // A proc file system may go on the kernel's own `/proc`.
+        None if new_proc && crate::files::names_proc(c, a[1], true)? => b"/proc".to_vec(),
+        // `/proc` and `/dev`, which the kernel generates, hold no other
+        // mounts.
+        None => return Err(Errno::EOPNOTSUPP),
     };
     let sb_flags = flags
         & (MS_RDONLY
@@ -676,6 +685,16 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     if flags & MS_MOVE != 0 {
         return move_mount(c, source, &target, &namespaces.mnt);
+    }
+    if new_proc {
+        let mut options = procfs::Procfs::fresh(source);
+        for option in data.as_deref().map(split_options).unwrap_or_default() {
+            let Some((key, value)) = option_pair(option) else {
+                continue;
+            };
+            options.parse(key, Value::of(value))?;
+        }
+        return options.mount(c, &target, sb_flags, mount_flags);
     }
     let fs = new_tmpfs(c, kind, source, data.as_deref(), sb_flags, mount_flags)?;
     // do_add_mount: the parent is in the caller's namespace (`EINVAL`), then
@@ -1660,11 +1679,18 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if !may_mount(c, &namespaces.mnt) {
         return Err(Errno::EPERM);
     }
-    let Some(target) = target else {
+    // A proc file system mounted on the kernel's own `/proc` may go again;
+    // nothing else there may.
+    let on_proc =
+        target.is_none() && crate::files::names_proc(c, ptr, flags & UMOUNT_NOFOLLOW == 0)?;
+    let Some(target) = target.or_else(|| on_proc.then(|| b"/proc".to_vec())) else {
         return Err(Errno::EINVAL);
     };
     let namespaced = c.files.namespaced();
     let found = namespaced.umount_target(&target)?;
+    if on_proc && found.kernel_own {
+        return Err(Errno::EINVAL);
+    }
     if !found.root || !check_mnt(c, &namespaces.mnt) || found.locked {
         return Err(Errno::EINVAL);
     }

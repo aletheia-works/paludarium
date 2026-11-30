@@ -6104,8 +6104,10 @@ fn encode_address(family: Family, address: SocketAddr) -> Vec<u8> {
     }
 }
 /// Writes `address` to `at` with its length at `len_at`, as
-/// `move_addr_to_user`: the length read there first (EFAULT, EINVAL when
-/// negative) bounds the bytes written, and the full length goes back.
+/// `move_addr_to_user`: the length read there first (EFAULT) bounds the
+/// bytes written. Unless it is negative (EINVAL, nothing written), the full
+/// length goes back before the address, which is then written up to the
+/// page that faults (EFAULT).
 pub(crate) fn write_address(
     c: &Context<'_>,
     address: &[u8],
@@ -6116,16 +6118,18 @@ pub(crate) fn write_address(
     c.mem
         .read(GuestAddr(len_at), &mut raw)
         .map_err(|_| Errno::EFAULT)?;
-    let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
-    let n = room.min(address.len());
-    if n > 0 {
+    let given = i32::from_le_bytes(raw);
+    if given >= 0 {
         c.mem
-            .write(GuestAddr(at), &address[..n])
+            .write(GuestAddr(len_at), &(address.len() as u32).to_le_bytes())
             .map_err(|_| Errno::EFAULT)?;
     }
-    c.mem
-        .write(GuestAddr(len_at), &(address.len() as u32).to_le_bytes())
-        .map_err(|_| Errno::EFAULT)
+    let room = usize::try_from(given).map_err(|_| Errno::EINVAL)?;
+    let n = room.min(address.len());
+    if c.copy_out(at, &address[..n]) != n {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
 }
 
 /// The system calls of an inet socket, `file` of descriptor `a[0]`.
@@ -6179,12 +6183,12 @@ pub(crate) fn dispatch(
         }
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
+            let segments = [(a[1], len)];
+            let room = crate::sockets::room_of(c, &segments);
             let mut bytes = vec![0; len];
-            let received = receive(c, file, socket, &mut bytes, a[3])?;
+            let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[3], room)?;
             if a[3] & MSG_TRUNC == 0 || socket.datagram {
-                c.mem
-                    .write(GuestAddr(a[1]), &bytes[..received.count])
-                    .map_err(|_| Errno::EFAULT)?;
+                fault_copied(c, &segments, &bytes, (received.count, room, faulted))?;
             }
             if a[4] != 0 {
                 let address = received
@@ -6214,14 +6218,15 @@ pub(crate) fn dispatch(
             send(c, file, socket, &bytes, a[2], to)
         }
         47 => {
-            let header = crate::sockets::message_header(c, a[1], true)?;
+            let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
+            let room = crate::sockets::room_of(c, &header.iov);
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(total, 0);
-            let received = receive(c, file, socket, &mut bytes, a[2])?;
+            let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[2], room)?;
             if a[2] & MSG_TRUNC == 0 || socket.datagram {
-                crate::files::scatter(c, &header.iov, &bytes[..received.count])?;
+                fault_copied(c, &header.iov, &bytes, (received.count, room, faulted))?;
             }
             let mut flags = 0u32;
             if socket.datagram && received.length > received.count {
@@ -6239,13 +6244,8 @@ pub(crate) fn dispatch(
                     .from
                     .map(|from| encode_address(socket.family, from))
                     .unwrap_or_default();
-                if let Some((at, room)) = header.name {
-                    let n = room.min(address.len());
-                    c.mem
-                        .write(GuestAddr(at), &address[..n])
-                        .map_err(|_| Errno::EFAULT)?;
-                }
-                crate::sockets::header_write(c, a[1] + 8, &(address.len() as u32).to_le_bytes())?;
+                let at = header.name.map_or(0, |(at, _)| at);
+                write_address(c, &address, at, a[1] + 8)?;
             }
             // A datagram's timestamps, as `udp_recvmsg` gives them
             // (`sock_recv_timestamp`); with no control buffer, only
@@ -6259,8 +6259,9 @@ pub(crate) fn dispatch(
                 }
                 used = header.control_len - room.1;
             }
-            crate::sockets::header_write(c, a[1] + 40, &used.to_le_bytes())?;
+            // `____sys_recvmsg` puts msg_flags back before msg_controllen.
             crate::sockets::header_write(c, a[1] + 48, &flags.to_le_bytes())?;
+            crate::sockets::header_write(c, a[1] + 40, &used.to_le_bytes())?;
             Ok(returned(&received, a[2], socket.datagram) as u64)
         }
         _ => Err(Errno::ENOSYS),
@@ -6355,6 +6356,63 @@ fn send(
             socket.send(part, to, push, ids)
         },
     )
+}
+/// [`receive`] into a buffer of which only the first `room` bytes can be
+/// copied out, as `skb_copy_datagram_msg` copies up to the page that
+/// faults: a datagram longer than that is taken all the same, with its
+/// bytes up to the fault written, and counted as a drop, as `udp_recvmsg`
+/// counts it, but a peek leaves it. Stream data that runs past it stays, as
+/// `tcp_recvmsg_locked` takes an skb only once it is copied; the received
+/// data counts here as one skb, as loopback's small segments coalesce. A
+/// stream read takes at most `room` bytes. Gives whether the copy faults,
+/// when the call gives `EFAULT` after the bytes up to the fault
+/// ([`fault_copied`]).
+fn receive_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    buf: &mut [u8],
+    flags: u64,
+    room: usize,
+) -> Result<(Received, bool), Errno> {
+    // A stream's MSG_TRUNC copies nothing, and its urgent byte goes as it is.
+    let copies = socket.datagram || flags & (MSG_TRUNC | MSG_OOB) == 0;
+    if !copies || room >= buf.len() {
+        return Ok((receive(c, file, socket, buf, flags)?, false));
+    }
+    let peek = flags & MSG_PEEK != 0;
+    let received = if socket.datagram {
+        receive(c, file, socket, buf, flags)?
+    } else {
+        receive(c, file, socket, buf, flags | MSG_PEEK)?
+    };
+    if received.count > room {
+        if socket.datagram && !peek {
+            let mut s = socket.lock();
+            s.drops = s.drops.wrapping_add(1);
+        }
+        return Ok((received, true));
+    }
+    if socket.datagram || peek {
+        return Ok((received, false));
+    }
+    Ok((receive(c, file, socket, &mut buf[..room], flags)?, false))
+}
+/// Copies out what a read put in `bytes` to `segments`: with `faulted`
+/// ([`receive_in_part`]), the `room` bytes before the fault and then
+/// `EFAULT`; else the `count` bytes it took, `EFAULT` should a page have
+/// gone since.
+fn fault_copied(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    bytes: &[u8],
+    (count, room, faulted): (usize, usize, bool),
+) -> Result<(), Errno> {
+    let n = if faulted { room } else { count };
+    if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n || faulted {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
 }
 /// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
 /// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
@@ -7148,13 +7206,25 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             }
         }
     };
+    // The value is copied up to the page that faults (EFAULT). The socket
+    // level's `sk_getsockopt` writes the length after it; IP's, IPv6's and
+    // TCP's getsockopt write it first, so one that cannot be written leaves
+    // the value unwritten.
     let n = room.min(value.len());
-    c.mem
-        .write(GuestAddr(at), &value[..n])
-        .map_err(|_| Errno::EFAULT)?;
-    c.mem
-        .write(GuestAddr(len_at), &(n as u32).to_le_bytes())
-        .map_err(|_| Errno::EFAULT)?;
+    let put_length = |c: &Context<'_>| {
+        c.mem
+            .write(GuestAddr(len_at), &(n as u32).to_le_bytes())
+            .map_err(|_| Errno::EFAULT)
+    };
+    if level != 1 {
+        put_length(c)?;
+    }
+    if c.copy_out(at, &value[..n]) != n {
+        return Err(Errno::EFAULT);
+    }
+    if level == 1 {
+        put_length(c)?;
+    }
     Ok(0)
 }
 

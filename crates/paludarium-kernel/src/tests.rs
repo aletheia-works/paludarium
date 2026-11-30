@@ -14455,6 +14455,87 @@ fn whole(f: &mut Fixture, path: &[u8]) -> Vec<u8> {
     f.ret(3, &[fd]);
     out
 }
+/// `mount -t proc` makes a proc file system with the kernel's own `/proc`'s
+/// files, on a directory or on `/proc` itself, which `umount2` takes away
+/// again; mountinfo shows it with its source and flags.
+#[test]
+fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
+    const MS_NOSUID: u64 = 2;
+    const MS_NODEV: u64 = 4;
+    const MS_NOEXEC: u64 = 8;
+    const MS_RDONLY: u64 = 1;
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    // In a mount namespace of its own, whose mounts are private.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    let mount = |f: &mut Fixture, target: u64, flags: u64, data: u64| {
+        f.ret(165, &[proc, target, proc, flags, data])
+    };
+    // Its own options are not supported; others are not its own.
+    let hidepid = put(&mut f, 0x40, b"hidepid=2");
+    assert_eq!(mount(&mut f, dir, quiet, hidepid), errno(Errno::EOPNOTSUPP));
+    let bogus = put(&mut f, 0x60, b"bogus");
+    assert_eq!(mount(&mut f, dir, quiet, bogus), errno(Errno::EINVAL));
+    // A read-only one could not keep its files from being written.
+    assert_eq!(mount(&mut f, dir, MS_RDONLY, 0), errno(Errno::EOPNOTSUPP));
+    let ro = put(&mut f, 0x80, b"ro");
+    assert_eq!(mount(&mut f, dir, 0, ro), errno(Errno::EOPNOTSUPP));
+    assert_eq!(mount(&mut f, dir, quiet, 0), 0);
+    assert_eq!(
+        whole(&mut f, b"/tmp/p/self/comm"),
+        whole(&mut f, b"/proc/self/comm")
+    );
+    // procfs's magic number, as `statfs` gives it.
+    assert_eq!(f.ret(137, &[dir, DATA + 0x400]), 0);
+    let mut kind = [0; 8];
+    f.mem.read(GuestAddr(DATA + 0x400), &mut kind).unwrap();
+    assert_eq!(u64::from_le_bytes(kind), 0x9fa0);
+    let lines = |f: &mut Fixture| {
+        String::from_utf8(whole(f, b"/proc/self/mountinfo"))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(" - proc "))
+            .map(|line| {
+                line.split_once(' ')
+                    .unwrap()
+                    .1
+                    .split_once(' ')
+                    .unwrap()
+                    .1
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = lines(&mut f);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(
+        shown[1].ends_with(" / /tmp/p rw,nosuid,nodev,noexec,relatime - proc proc rw"),
+        "{shown:?}"
+    );
+    // On the kernel's own `/proc`, on top of it; then gone again, which
+    // the kernel's own is not.
+    let on_proc = put(&mut f, 0xa0, b"/proc");
+    assert_eq!(mount(&mut f, on_proc, quiet, 0), 0);
+    assert_eq!(lines(&mut f).len(), 3);
+    assert_eq!(
+        whole(&mut f, b"/proc/self/comm"),
+        whole(&mut f, b"/tmp/p/self/comm")
+    );
+    assert_eq!(f.ret(166, &[on_proc, 0]), 0);
+    assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(lines(&mut f).len(), 1);
+    // Another type still holds no mount there.
+    let tmpfs = put(&mut f, 0xc0, b"tmpfs");
+    assert_eq!(
+        f.ret(165, &[proc, on_proc, tmpfs, 0, 0]),
+        errno(Errno::EOPNOTSUPP)
+    );
+}
 /// mount(2)'s checks come in Linux's order: the strings and options are
 /// copied, the target looked up, then the flags, the capability and the
 /// type and options of a new mount.

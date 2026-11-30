@@ -2122,6 +2122,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EINVAL`）、`execve` とスレッドの終わりはすべてを空にし（`io_uring_unreg_ringfd`）、
   文脈もなくします。
 
+- `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
+  同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
+  なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。
+  eventfd は、`io_commit_cqring_flush` と同じく、新しい完了を書いたまとまりごとに 1 を数えます。
+  投入のまとまり、タスクワークの実行、場所を待っていた完了がそうです。プログラムがリングの
+  `cq_flags` に `IORING_CQ_EVENTFD_DISABLED` を立てているあいだは数えません。
+  `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます。
+  `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
+
 - `IORING_REGISTER_FILES` は、差分テストのカーネルである Linux 7.0 の
   `io_sqe_files_register` と同じくリングのファイルを登録します（更新と割り当て範囲も 7.0 の
   ものです）。引数が要り（`EFAULT`）、それからまだ登録していないこと（`EBUSY`）、1 個以上（`EINVAL`）で 1048576 個と

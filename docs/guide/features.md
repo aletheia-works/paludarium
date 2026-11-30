@@ -2471,6 +2471,18 @@ kernel.
   `execve` and the thread's exit empty them all (`io_uring_unreg_ringfd`),
   and take its context away.
 
+- `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
+  the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
+  does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a
+  descriptor (`EFAULT`) that is open (`EBADF`) and an eventfd (`EINVAL`).
+  The eventfd counts one for each batch that posts new completions, as
+  `io_commit_cqring_flush` does: a submission's, a run of task work's, or
+  completions that waited for room. It counts nothing while the program
+  sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
+  `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
+  ring's list. `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`)
+  and gives `ENXIO` when none is registered.
+
 - `IORING_REGISTER_FILES` registers a ring's files as Linux 7.0's
   `io_sqe_files_register` does, the kernel the differential tests run on
   (its updates and allocation range are 7.0's too). It needs an argument

@@ -7522,6 +7522,93 @@ mod io_uring {
     }
 
     #[test]
+    fn an_eventfd_is_told_of_each_batch_of_new_completions() {
+        const REGISTER_EVENTFD: u64 = 4;
+        const UNREGISTER_EVENTFD: u64 = 5;
+        const REGISTER_EVENTFD_ASYNC: u64 = 7;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (arg, value) = (DATA + 0x300, DATA + 0x310);
+        let efd = f.ret(290, &[0, 0x800]);
+        let put_fd = |f: &Fixture, fd: u64| {
+            f.mem
+                .write(GuestAddr(arg), &(fd as u32).to_le_bytes())
+                .unwrap();
+        };
+        // What it counted since the last read, or EAGAIN.
+        let count = |f: &mut Fixture| f.ret(0, &[efd, value, 8]);
+        let taken = |f: &mut Fixture| {
+            let r = count(f);
+            if r == 8 {
+                u64::from_le_bytes(bytes(f, value, 8).try_into().unwrap())
+            } else {
+                0
+            }
+        };
+        let submit = |f: &mut Fixture, n: u32| {
+            for _ in 0..n {
+                let slot = u32_at(f, r.rings + 4) & 3;
+                push(f, &r, slot, &nop(1, 0, 0, 0, 0));
+            }
+            assert_eq!(f.ret(426, &[r.fd, u64::from(n), 0, 0]), u64::from(n));
+            reap(f, &r);
+        };
+        // The checks, in Linux's order.
+        put_fd(&f, efd);
+        assert_eq!(
+            f.ret(427, &[r.fd, REGISTER_EVENTFD, arg, 2]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            f.ret(427, &[r.fd, UNREGISTER_EVENTFD, 0, 0]),
+            errno(Errno(6))
+        );
+        assert_eq!(
+            f.ret(427, &[r.fd, UNREGISTER_EVENTFD, arg, 0]),
+            errno(Errno::EINVAL)
+        );
+        put_fd(&f, 999);
+        assert_eq!(
+            f.ret(427, &[r.fd, REGISTER_EVENTFD, arg, 1]),
+            errno(Errno::EBADF)
+        );
+        put_fd(&f, r.fd);
+        assert_eq!(
+            f.ret(427, &[r.fd, REGISTER_EVENTFD, arg, 1]),
+            errno(Errno::EINVAL)
+        );
+        put_fd(&f, efd);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD, arg, 1]), 0);
+        assert_eq!(
+            f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]),
+            errno(Errno(16))
+        );
+        // One count for a batch of completions.
+        submit(&mut f, 2);
+        assert_eq!(taken(&mut f), 1);
+        submit(&mut f, 1);
+        assert_eq!(taken(&mut f), 1);
+        // IORING_CQ_EVENTFD_DISABLED stops it; the next completion counts
+        // once it is cleared.
+        f.mem
+            .write(GuestAddr(r.rings + 40), &1u32.to_le_bytes())
+            .unwrap();
+        submit(&mut f, 1);
+        assert_eq!(count(&mut f), errno(Errno::EAGAIN));
+        f.mem
+            .write(GuestAddr(r.rings + 40), &0u32.to_le_bytes())
+            .unwrap();
+        submit(&mut f, 1);
+        assert_eq!(taken(&mut f), 1);
+        // With IORING_REGISTER_EVENTFD_ASYNC only a worker's completions
+        // count, and no request runs on one here.
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_EVENTFD, 0, 0]), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]), 0);
+        submit(&mut f, 1);
+        assert_eq!(count(&mut f), errno(Errno::EAGAIN));
+    }
+
+    #[test]
     fn a_pipe_uses_its_ring_buffer_once_the_read_is_done() {
         let mut f = fixture();
         let r = ring(&mut f);

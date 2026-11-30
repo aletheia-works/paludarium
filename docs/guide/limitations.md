@@ -461,9 +461,9 @@ verified.
   whole or not at all there and here alike. So do `read`, `readv`,
   `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
   giving the bytes copied and moving the file position by them alone; a
-  seq file keeps the rest for the
-  next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
-  `EFAULT` before reading and keep their position. When nothing fits, a
+  seq file keeps the rest for the next read. `/proc`'s `mem` and
+  `pagemap` and `/proc/sys`'s files give `EFAULT` before reading and keep
+  their position. When nothing fits, a
   `/proc` file of size 0 reads one byte to learn whether any is left and
   then gives it back, so another thread reading the same description at
   that moment can see its position step back; Linux holds the position
@@ -849,8 +849,12 @@ verified.
   `IORING_REGISTER_PBUF_STATUS`, `IORING_REGISTER_SYNC_CANCEL`,
   `IORING_REGISTER_PERSONALITY`, `IORING_UNREGISTER_PERSONALITY`,
   `IORING_REGISTER_RESTRICTIONS`, `IORING_REGISTER_ENABLE_RINGS`,
-  `IORING_REGISTER_RING_FDS` and `IORING_UNREGISTER_RING_FDS` (the others
-  give `EINVAL`). Without a ring (descriptor -1), only a task's
+  `IORING_REGISTER_RING_FDS`, `IORING_UNREGISTER_RING_FDS`,
+  `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC` and `IORING_UNREGISTER_EVENTFD`
+  (the others give `EINVAL`). An eventfd registered with
+  `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
+  on an io-wq worker here; Linux counts those that do, such as most of
+  `IORING_OP_FSYNC`'s. Without a ring (descriptor -1), only a task's
   `IORING_REGISTER_RESTRICTIONS` is there: `IORING_REGISTER_SEND_MSG_RING`,
   `_QUERY` and `_BPF_FILTER` give `EINVAL`, and a task's restrictions have
   no BPF filters. Those restrictions do not limit the registrations without

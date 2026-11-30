@@ -1941,6 +1941,36 @@ pub(crate) fn generated_source(
         shallow: false,
     })
 }
+/// The root of a new proc file system (`proc_fill_super`): the files of
+/// the kernel's own `/proc`, with its `stat` and device, mounted with the
+/// flags `flags` ([`paludarium_vfs::mount_flags`]).
+pub(crate) fn proc_root(
+    c: &Context<'_>,
+    flags: u32,
+) -> Result<paludarium_vfs::GeneratedSource, Errno> {
+    let (stat, device, _) = generated_stat(c, b"/proc", true)?.ok_or(Errno::ENOENT)?;
+    Ok(paludarium_vfs::GeneratedSource {
+        kind: "proc",
+        device,
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat,
+        flags,
+        shallow: false,
+    })
+}
+/// Whether the path at `ptr`, its last link followed with `follow`, names
+/// the kernel's own `/proc`, which a proc file system may be mounted on
+/// and unmounted from, unlike the files below it.
+pub(crate) fn names_proc(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
+    let p = lookup_named(c, (-100i32) as u64, path(c, ptr)?, follow)?;
+    let p = match followed(c, &p, follow)? {
+        Some(Followed::Path { path, .. }) => path,
+        Some(Followed::File(d)) => d.path,
+        None => p,
+    };
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| p == b"/proc"))
+}
 /// The mount of the kernel's own that holds the normalized path `p`, as
 /// Linux mounts each: its type, where it is, and its flags
 /// ([`paludarium_vfs::mount_flags`]), `/proc` and `/dev/mqueue` `nosuid`,
@@ -3864,20 +3894,27 @@ pub(crate) fn iovecs(
 }
 /// The two ends of a new pipe, as `create_pipe_files` makes them for
 /// `pipe2` and io_uring's `IORING_OP_PIPE`: `O_NONBLOCK` on both, packets
-/// with `O_DIRECT`, no larger to start than `fs.pipe-max-size` allows, owned
+/// with `O_DIRECT`, no larger to start than `fs.pipe-max-size` and the
+/// caller's pipe page limits allow ([`crate::sockets::PipePages`]), owned
 /// by the caller's file system IDs. There are no
 /// watch queues, so a notification pipe (`O_NOTIFICATION_PIPE`) is `EINVAL`,
 /// a limitation the guide lists.
 pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
+    const ENFILE: Errno = Errno(23);
     if flags & O_NOTIFICATION_PIPE != 0 {
         return Err(Errno::EINVAL);
     }
     let ends = crate::sockets::PipeEnd::pair(flags, Arc::clone(&c.files.readiness))?;
     let creds = &c.process.credentials;
-    ends[0].start_within(
-        c.processes.sysctls.pipe_max_size(),
-        creds.capable(crate::credentials::CAP_SYS_RESOURCE),
-    );
+    // No pipe past the hard page limit: `ENFILE`, as `create_pipe_files`.
+    let maker = crate::sockets::PipeMaker::of(creds);
+    ends[0]
+        .start_within(
+            c.processes.sysctls.pipe_max_size(),
+            maker,
+            &c.processes.sysctls.pipe_pages,
+        )
+        .map_err(|()| ENFILE)?;
     ends[0].set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
     Ok(ends.map(|end| end as Arc<dyn FileHandle>))
 }
@@ -6419,9 +6456,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         pipe.set_size(
                             a[2] as u32,
                             c.processes.sysctls.pipe_max_size(),
-                            c.process
-                                .credentials
-                                .capable(crate::credentials::CAP_SYS_RESOURCE),
+                            crate::sockets::PipeMaker::of(&c.process.credentials),
                         )
                     } else {
                         Ok(pipe.size())

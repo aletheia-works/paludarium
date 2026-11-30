@@ -113,6 +113,83 @@ mod pipe_tests {
     fn pair() -> [Arc<PipeEnd>; 2] {
         PipeEnd::pair(0, Arc::default()).unwrap()
     }
+    const NOBODY: PipeMaker = PipeMaker {
+        user: 65534,
+        resource: false,
+        admin: false,
+    };
+    fn count(pages: &PipePages, user: u32) -> u64 {
+        pages.change(user, 0, 0)
+    }
+    #[test]
+    fn pipes_charge_their_makers_pages_within_the_limits() {
+        let pages = Arc::new(PipePages::default());
+        pages.set_soft(40);
+        let max = 1 << 20;
+        // Two pipes of 16 pages, then one past the soft limit of 2.
+        let first = pair();
+        first[0].start_within(max, NOBODY, &pages).unwrap();
+        let second = pair();
+        second[0].start_within(max, NOBODY, &pages).unwrap();
+        assert_eq!(count(&pages, 65534), 32);
+        let third = pair();
+        third[0].start_within(max, NOBODY, &pages).unwrap();
+        assert_eq!(third[0].size(), 8192);
+        assert_eq!(count(&pages, 65534), 34);
+        // Growing past the soft limit is EPERM and counts nothing; a
+        // shrink is let through and gives pages back.
+        assert_eq!(third[0].set_size(65536, max, NOBODY), Err(Errno::EPERM));
+        assert_eq!(count(&pages, 65534), 34);
+        assert_eq!(first[0].set_size(4096, max, NOBODY), Ok(4096));
+        assert_eq!(count(&pages, 65534), 19);
+        // CAP_SYS_RESOURCE or CAP_SYS_ADMIN is not held to the limits.
+        let admin = PipeMaker {
+            admin: true,
+            ..NOBODY
+        };
+        assert_eq!(third[0].set_size(1 << 16, max, admin), Ok(65536));
+        assert_eq!(count(&pages, 65534), 33);
+        // Past the hard limit there is no pipe, and nothing is counted.
+        pages.set_hard(40);
+        let fourth = pair();
+        assert_eq!(fourth[0].start_within(max, NOBODY, &pages), Ok(()));
+        assert_eq!(count(&pages, 65534), 35);
+        let fifth = pair();
+        pages.set_hard(36);
+        assert_eq!(fifth[0].start_within(max, NOBODY, &pages), Err(()));
+        assert_eq!(count(&pages, 65534), 35);
+        // Each user has a count of its own, and a pipe that goes gives its
+        // pages back.
+        let root = PipeMaker { user: 0, ..NOBODY };
+        let other = pair();
+        other[0].start_within(max, root, &pages).unwrap();
+        assert_eq!(count(&pages, 0), 16);
+        drop(other);
+        assert_eq!(count(&pages, 0), 0);
+        drop((first, second, third, fourth));
+        assert_eq!(count(&pages, 65534), 0);
+    }
+    #[test]
+    fn a_wait_for_the_pipe_s_lock_shows_the_thread_uninterruptible() {
+        let [r, w] = pair();
+        let held = r.hold();
+        let tif = Arc::new(crate::targets::Tif::default());
+        let waiter = {
+            let tif = Arc::clone(&tif);
+            std::thread::spawn(move || {
+                let _entered = tif.enter();
+                drop(w.hold());
+            })
+        };
+        let start = std::time::Instant::now();
+        while !tif.uninterruptible() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        drop(held);
+        waiter.join().unwrap();
+        assert!(!tif.uninterruptible());
+    }
     #[test]
     fn transfer() {
         let [r, w] = pair();
@@ -289,6 +366,99 @@ mod pipe_tests {
 const PIPE_DEFAULT: usize = 16 * 4096;
 /// A page: the most one of a pipe's buffers holds.
 const PIPE_PAGE: usize = 4096;
+/// The pages a new pipe of a user past `fs.pipe-user-pages-soft` holds.
+const PIPE_MIN_PAGES: u64 = 2;
+/// `fs.pipe-user-pages-soft` at first: 16 pages for each of 1024 files.
+const PIPE_USER_PAGES_SOFT: u64 = 16 * 1024;
+
+/// How many pages each user's pipes hold, by the kernel ID of the real user
+/// that made each (a `user_struct`'s `pipe_bufs`), and the machine's
+/// `fs.pipe-user-pages-soft` and `fs.pipe-user-pages-hard`, each 0 for no
+/// limit. A user without `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` past the
+/// soft one has new pipes of 2 pages, and past the hard one none at all,
+/// and past either may not grow a pipe.
+pub(crate) struct PipePages {
+    soft: AtomicU64,
+    hard: AtomicU64,
+    users: Mutex<BTreeMap<u32, u64>>,
+}
+impl Default for PipePages {
+    fn default() -> Self {
+        Self {
+            soft: AtomicU64::new(PIPE_USER_PAGES_SOFT),
+            hard: AtomicU64::new(0),
+            users: Mutex::default(),
+        }
+    }
+}
+impl PipePages {
+    /// `fs.pipe-user-pages-soft` and `fs.pipe-user-pages-hard`.
+    pub(crate) fn limits(&self) -> (u64, u64) {
+        (
+            self.soft.load(Ordering::SeqCst),
+            self.hard.load(Ordering::SeqCst),
+        )
+    }
+    pub(crate) fn set_soft(&self, pages: u64) {
+        self.soft.store(pages, Ordering::SeqCst);
+    }
+    pub(crate) fn set_hard(&self, pages: u64) {
+        self.hard.store(pages, Ordering::SeqCst);
+    }
+    /// Moves `user`'s count from `old` pages of one pipe to `new`, giving
+    /// what it counts then.
+    fn change(&self, user: u32, old: u64, new: u64) -> u64 {
+        let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = users.entry(user).or_default();
+        *count = (*count + new).saturating_sub(old);
+        let now = *count;
+        if now == 0 {
+            users.remove(&user);
+        }
+        now
+    }
+    /// Whether `count` is past the soft and the hard limit.
+    fn past(&self, count: u64) -> (bool, bool) {
+        let (soft, hard) = self.limits();
+        (soft != 0 && count > soft, hard != 0 && count > hard)
+    }
+}
+/// Who makes a pipe, for its pages: the kernel ID of its real user, and
+/// whether it has `CAP_SYS_RESOURCE` (which `fs.pipe-max-size` and the
+/// page limits ask) and `CAP_SYS_ADMIN` (which the page limits also take).
+#[derive(Clone, Copy)]
+pub(crate) struct PipeMaker {
+    pub user: u32,
+    pub resource: bool,
+    pub admin: bool,
+}
+impl PipeMaker {
+    /// The caller of credentials `creds`, whose real user's count a pipe
+    /// goes on (`get_current_user`).
+    pub(crate) fn of(creds: &crate::credentials::Credentials) -> Self {
+        Self {
+            user: creds.uid,
+            resource: creds.capable(crate::credentials::CAP_SYS_RESOURCE),
+            admin: creds.capable(crate::credentials::CAP_SYS_ADMIN),
+        }
+    }
+    /// Whether the page limits hold for it (`pipe_is_unprivileged_user`).
+    fn limited(self) -> bool {
+        !self.resource && !self.admin
+    }
+}
+/// A pipe's pages on its maker's count (`nr_accounted`).
+struct PipeCharge {
+    pages: Arc<PipePages>,
+    user: u32,
+    held: AtomicU64,
+}
+impl Drop for PipeCharge {
+    fn drop(&mut self) {
+        self.pages
+            .change(self.user, self.held.load(Ordering::SeqCst), 0);
+    }
+}
 /// `O_DIRECT`, which makes a pipe's writes packets (`is_packetized`).
 const O_DIRECT: u32 = 0o40000;
 /// One of a pipe's buffers, as Linux's `struct pipe_buffer` keeps it: its
@@ -496,30 +666,83 @@ impl PipeEnd {
         let _held = self.hold();
         self.endpoint.pair.window() as u64
     }
-    /// Gives a new pipe of a maker without `CAP_SYS_RESOURCE` (`resource`)
-    /// no more room than `fs.pipe-max-size` (`max_size`), as Linux's
-    /// `alloc_pipe_info` does.
-    pub(crate) fn start_within(&self, max_size: u32, resource: bool) {
-        if PIPE_DEFAULT > max_size as usize && !resource {
-            self.endpoint
-                .pair
-                .window
-                .store(max_size as usize, Ordering::SeqCst);
+    /// Sizes a new pipe as Linux's `alloc_pipe_info` does and charges its
+    /// pages to `maker`'s count in `pages`: no more room than
+    /// `fs.pipe-max-size` (`max_size`) without `CAP_SYS_RESOURCE`, and 2
+    /// pages for a maker the limits hold past the soft one. Past the hard
+    /// one there is no pipe: `Err`, which `pipe2` gives as `ENFILE` and a
+    /// FIFO's open as `ENOMEM`.
+    pub(crate) fn start_within(
+        &self,
+        max_size: u32,
+        maker: PipeMaker,
+        pages: &Arc<PipePages>,
+    ) -> Result<(), ()> {
+        let mut size = PIPE_DEFAULT;
+        if size > max_size as usize && !maker.resource {
+            size = max_size as usize;
         }
+        let mut held = (size / PIPE_PAGE) as u64;
+        let mut count = pages.change(maker.user, 0, held);
+        if pages.past(count).0 && maker.limited() {
+            count = pages.change(maker.user, held, PIPE_MIN_PAGES);
+            held = PIPE_MIN_PAGES;
+            size = PIPE_MIN_PAGES as usize * PIPE_PAGE;
+        }
+        if pages.past(count).1 && maker.limited() {
+            pages.change(maker.user, held, 0);
+            return Err(());
+        }
+        let pair = &self.endpoint.pair;
+        pair.window.store(size, Ordering::SeqCst);
+        let _ = pair.charge.set(PipeCharge {
+            pages: Arc::clone(pages),
+            user: maker.user,
+            held: AtomicU64::new(held),
+        });
+        Ok(())
     }
     /// `F_SETPIPE_SZ`, as Linux's `pipe_set_size`: the size rounds up to a
     /// power of two of at least a page (`EINVAL` past 2^31), may grow past
-    /// `fs.pipe-max-size` (`max_size`) only with `CAP_SYS_RESOURCE`
-    /// (`resource`, else `EPERM`), and may not drop below the pages the
-    /// unread data fills (`EBUSY`). Returns the new size.
-    pub(crate) fn set_size(&self, size: u32, max_size: u32, resource: bool) -> Result<u64, Errno> {
+    /// `fs.pipe-max-size` (`max_size`) only with `CAP_SYS_RESOURCE`, nor
+    /// past either page limit for a caller they hold (`maker`, else
+    /// `EPERM`), and may not drop below the pages the unread data fills
+    /// (`EBUSY`). The pipe's pages move on its maker's count. Returns the
+    /// new size.
+    pub(crate) fn set_size(
+        &self,
+        size: u32,
+        max_size: u32,
+        maker: PipeMaker,
+    ) -> Result<u64, Errno> {
         if size > 1 << 31 {
             return Err(Errno::EINVAL);
         }
         let size = size.max(4096).next_power_of_two() as usize;
         let _held = self.hold();
-        if size > self.endpoint.pair.window() && size > max_size as usize && !resource {
+        let grows = size > self.endpoint.pair.window();
+        if grows && size > max_size as usize && !maker.resource {
             return Err(Errno::EPERM);
+        }
+        // The new pages count before the limits are looked at, and go back
+        // if the size does not change.
+        let charge = self.endpoint.pair.charge.get();
+        let slots = (size / PIPE_PAGE) as u64;
+        let before = charge.map(|charge| {
+            let before = charge.held.load(Ordering::SeqCst);
+            (before, charge.pages.change(charge.user, before, slots))
+        });
+        let revert = || {
+            if let (Some(charge), Some((before, _))) = (charge, before) {
+                charge.pages.change(charge.user, slots, before);
+            }
+        };
+        if let (Some(charge), Some((_, count))) = (charge, before) {
+            let (soft, hard) = charge.pages.past(count);
+            if grows && (soft || hard) && maker.limited() {
+                revert();
+                return Err(Errno::EPERM);
+            }
         }
         let sides = self
             .endpoint
@@ -537,7 +760,11 @@ impl PipeEnd {
         .pipe_bufs
         .len();
         if size / PIPE_PAGE < used {
+            revert();
             return Err(Errno(16)); // EBUSY
+        }
+        if let Some(charge) = charge {
+            charge.held.store(slots, Ordering::SeqCst);
         }
         self.endpoint.pair.window.store(size, Ordering::SeqCst);
         drop(sides);
@@ -1591,10 +1818,10 @@ pub(crate) fn message_header_with(
 ) -> Result<MessageHeader, Errno> {
     header_checked(c, at, write, vectors)
 }
-/// The `msghdr` at `at` for an AF_UNIX recvmsg, which copies its data out
-/// up to the page that faults ([`receive_message_file`]): its iovecs are
+/// The `msghdr` at `at` for a recvmsg that copies its data out up to the
+/// page that faults ([`receive_message_file`], inet's): its iovecs are
 /// checked only as `import_iovec`'s `access_ok` checks them.
-fn received_header(c: &Context<'_>, at: u64) -> Result<MessageHeader, Errno> {
+pub(crate) fn received_header(c: &Context<'_>, at: u64) -> Result<MessageHeader, Errno> {
     header_checked(c, at, false, true)
 }
 /// [`message_header_with`]; with `check`, the buffers of a header that is
@@ -1918,7 +2145,7 @@ fn read_buffer(len: usize, room: usize) -> Result<Vec<u8>, Errno> {
 }
 /// How many bytes of the buffers `segments`, in order, can be written
 /// before the first page that cannot ([`crate::inotify::writable`]).
-fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
+pub(crate) fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
     let mut room = 0;
     for &(base, len) in segments {
         let fits = crate::inotify::writable(c, base, len);
@@ -1941,22 +2168,31 @@ fn copied_out(
     bytes: &[u8],
     received: &Received,
 ) -> Result<(), Errno> {
-    let mut rest = &bytes[..received.count + received.fault];
-    let mut wrote = 0;
-    for &(base, len) in segments {
-        let (head, tail) = rest.split_at(len.min(rest.len()));
-        let done = c.copy_out(base, head);
-        wrote += done;
-        if done < head.len() {
-            break;
-        }
-        rest = tail;
-    }
+    let wrote = scatter_in_part(c, segments, &bytes[..received.count + received.fault]);
     // A page unmapped since the read was planned faults before its end.
     if received.faulted && received.count == 0 || wrote < received.count {
         return Err(Errno::EFAULT);
     }
     Ok(())
+}
+/// Copies `bytes` out to the buffers `segments`, in order, up to the page
+/// that faults ([`Context::copy_out`]); returns how many it wrote.
+pub(crate) fn scatter_in_part(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    mut bytes: &[u8],
+) -> usize {
+    let mut wrote = 0;
+    for &(base, len) in segments {
+        let (head, tail) = bytes.split_at(len.min(bytes.len()));
+        let done = c.copy_out(base, head);
+        wrote += done;
+        if done < head.len() {
+            break;
+        }
+        bytes = tail;
+    }
+    wrote
 }
 /// What a send of `len` bytes to `address` checks before the data is copied:
 /// a connected stream socket takes no address (EISCONN) and
@@ -3731,6 +3967,9 @@ struct Pair {
     held: Mutex<()>,
     /// The host, whose real-time clock gives messages their timestamps.
     clock: std::sync::OnceLock<Arc<dyn paludarium_host::Host>>,
+    /// The pages a pipe holds against its maker's count, given back when
+    /// the pipe goes ([`PipePages`]).
+    charge: OnceLock<PipeCharge>,
 }
 impl Pair {
     /// [`PipeEnd::try_hold`].
@@ -3741,11 +3980,14 @@ impl Pair {
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
-    /// [`PipeEnd::hold`], the wait for which shows the thread asleep.
+    /// [`PipeEnd::hold`], the wait for which shows the thread asleep, and
+    /// in `D (disk sleep)` as Linux's `mutex_lock` of the pipe's `mutex`
+    /// sleeps `TASK_UNINTERRUPTIBLE`.
     fn hold(&self) -> Held<'_> {
         if let Some(held) = self.try_hold() {
             return held;
         }
+        let _shown = crate::targets::uninterruptible_here();
         let mut waiting = paludarium_host::blocked::Waiting::new();
         waiting.sleep();
         paludarium_host::switches::sleep(&mut false);
@@ -4060,6 +4302,7 @@ impl SocketPairEnd {
             pipe: AtomicBool::new(false),
             held: Mutex::default(),
             clock: std::sync::OnceLock::new(),
+            charge: OnceLock::new(),
             sides: Mutex::new(std::array::from_fn(|side| Side {
                 inode: inodes[side],
                 output_epoch: 1,

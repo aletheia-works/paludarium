@@ -725,6 +725,18 @@ kernel.
   writes such a core only to an absolute path or a pipe, and `core` is
   neither.
 
+- `/proc/sys/fs/pipe-user-pages-soft` (16384 at first) and
+  `/proc/sys/fs/pipe-user-pages-hard` (0, no limit) are the machine's,
+  root's files of mode 0644 that take an `unsigned long`
+  (`proc_doulongvec_minmax`). Each pipe and FIFO counts its pages against
+  the real user that made it, as Linux's `user_struct` counts
+  `pipe_bufs`, until the pipe goes. For a user without `CAP_SYS_RESOURCE`
+  and `CAP_SYS_ADMIN`, a new pipe that takes the count past the soft limit
+  gets 2 pages, one past the hard limit is not made (`pipe2` is `ENFILE`
+  and a FIFO's open `ENOMEM`), and `F_SETPIPE_SZ` may not grow a pipe so
+  that the count goes past either (`EPERM`), as `alloc_pipe_info` and
+  `pipe_set_size` have it. A shrink is always let through.
+
 - A pipe holds 16 buffers of a page each (64 KiB), as on Linux, and
   `fcntl`'s `F_SETPIPE_SZ` and `F_GETPIPE_SZ` resize and report it like
   `pipe_set_size`: a power of two of at least a page, `EBUSY` below the
@@ -2655,8 +2667,8 @@ kernel.
   machine's root after `(unreachable)`. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. The generated `/proc` and `/dev` are under
-  another root only where a bind mount of them puts them, as no `proc`
-  filesystem is mounted there.
+  another root only where a bind mount of them or a proc file system
+  mounted there puts them.
 
 - `mount` mounts a new tmpfs on a directory of the caller's mount namespace,
   after Linux's checks in Linux's order: the type, the source and the
@@ -2665,8 +2677,8 @@ kernel.
   `ENOTDIR`, `ELOOP`, `EACCES`), `MS_NOUSER` is `EINVAL`, a Landlock domain
   that handles file access `EPERM`, and `CAP_SYS_ADMIN` over the mount
   namespace is needed (`EPERM`). A new mount then needs a type (`EINVAL`)
-  that is `tmpfs` or `bpf` (a BPF file system, below; `ENODEV` for any
-  other), options tmpfs takes (`EINVAL`
+  that is `tmpfs`, `bpf` (a BPF file system, below) or `proc` (a proc file
+  system, below; `ENODEV` for any other), options tmpfs takes (`EINVAL`
   for any other or a value of the wrong kind: `size`, `nr_blocks`,
   `nr_inodes`, `mode`, `uid`, `gid`, `huge`, `mpol`, `inode32`, `inode64`,
   `noswap`, the quota ones, and the common `sync`, `dirsync`, `lazytime` and
@@ -2714,6 +2726,22 @@ kernel.
   moves. `MS_RDONLY` makes the new mount and its superblock read-only, and
   the `ro` option the superblock alone, as mountinfo's two `ro` fields show.
   A mount on a shared mount is shared too, in a peer group of its own.
+
+- `mount` of type `proc` makes a new proc file system, as Linux's
+  `fs/proc/root.c` does, after the same checks up to the type: the common
+  `sync`, `dirsync`, `lazytime`, `mand` and `ro` and their opposites and a
+  `source`, any other option `EINVAL` (proc's own `hidepid`, `gid` and
+  `subset` are not supported, `EOPNOTSUPP`); `CAP_SYS_ADMIN` over the user
+  namespace that owns the caller's PID namespace (`EPERM`); in a mount
+  namespace whose owner is not the first user namespace, a proc file system
+  already there whole, whose locked read-only and access-time flags the new
+  one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
+  a directory (`ENOTDIR`) whose mount is in the caller's namespace
+  (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
+  `umount2` takes it away again. Its files are the kernel's own `/proc`'s
+  ([limitations](./limitations)), `statfs` gives `PROC_SUPER_MAGIC`, and
+  mountinfo and mounts list it with its source (`none` without one), its
+  flags and `rw`.
 
 - `mount` with `MS_BIND` makes a bind mount, after the same checks up to
   `CAP_SYS_ADMIN`, as Linux's `do_loopback`: a source (`EINVAL` for none or
@@ -4857,7 +4885,9 @@ kernel.
   sleeps `TASK_KILLABLE` in (a `vfork` parent waiting for its child, an
   open waiting for a fanotify listener's answer, a task waiting for its
   userfaultfd event to be read, and a seccomp notification's wait once
-  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` makes it killable), and `R`
+  `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` makes it killable) or
+  `TASK_UNINTERRUPTIBLE` in (a wait for a pipe's lock while another thread
+  moves the pipe's bytes, as `mutex_lock` of the pipe's `mutex`), and `R`
   otherwise, also while it runs in a system
   call that does not wait. A zombie keeps its name and IDs, counts one
   thread, and has no memory, umask or descriptors: its `cmdline`,
@@ -7678,6 +7708,20 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     input gets none. Bytes that come while others wait unread give those
     their time, as Linux's `tcp_try_coalesce` gives a segment it joins to
     the one before it.
+  - **Copy-outs that fault**: received data is copied out up to the page
+    that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
+    unmapped page lies past the data copies it all. A UDP datagram that
+    runs into the page is taken all the same, with its bytes up to it
+    written, and counted as a drop (the `drops` of `/proc/net/udp`), as
+    `udp_recvmsg` does, unless peeked; TCP data that does stays, as
+    `tcp_recvmsg_locked` takes a segment only once it is copied. Either
+    call then gives `EFAULT` and writes nothing else. An address is
+    written as `move_addr_to_user` writes it, the whole length first and
+    then the address up to the fault, for `recvfrom`, `recvmsg`,
+    `getsockname`, `getpeername` and `accept`. `getsockopt` writes a value
+    up to the fault too, its length after it at `SOL_SOCKET`, as
+    `sk_getsockopt` does, and before it at the IP, IPv6 and TCP levels, as
+    `do_ip_getsockopt` and the others do.
 - **Name resolution**: a built-in DNS stub answers the UDP queries a guest's
   resolver sends to port 53, at any address: the server of
   `/etc/resolv.conf`, or its default. It answers `A` and `AAAA` questions

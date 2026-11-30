@@ -5945,6 +5945,38 @@ mod shm {
     }
 
     #[test]
+    fn a_pipe_past_the_hard_page_limit_is_enfile_and_a_fifo_s_open_enomem() {
+        let (mut k, mut t, m) = setup();
+        let path = DATA + 0x200;
+        m.write(GuestAddr(path), b"/tmp/pages-fifo\0").unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 133, [path, 0o010_666, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 117, [1000, 1000, 1000, 0, 0, 0]),
+            0
+        );
+        k.processes.sysctls.pipe_pages.set_hard(8);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 22, [DATA + 0x100, 0, 0, 0, 0, 0]),
+            e(Errno(23))
+        );
+        // O_RDONLY | O_NONBLOCK, so the open does not wait for a writer.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 2, [path, 0o4000, 0, 0, 0, 0]),
+            e(Errno::ENOMEM)
+        );
+        // Within the limit, both are made.
+        k.processes.sysctls.pipe_pages.set_hard(0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 22, [DATA + 0x100, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert!(syscall(&mut k, &mut t, &m, 2, [path, 0o4000, 0, 0, 0, 0]) < 1024);
+    }
+
+    #[test]
     fn an_embedder_s_open_file_ceiling_stays_whatever_nr_open_is() {
         let (k, mut t, m) = setup();
         let mut k = k.with_open_file_limit(100);

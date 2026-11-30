@@ -1017,6 +1017,9 @@ pub struct Target {
     /// where it is, so taking it away would show that again, not the
     /// directory under it: it cannot be unmounted or moved.
     pub boot: bool,
+    /// The kernel's own `/proc` or `/dev` from start-up
+    /// ([`GeneratedSource::shallow`]), which stays.
+    pub kernel_own: bool,
     /// The namespace's own root, which has no parent.
     pub namespace_root: bool,
     pub locked: bool,
@@ -1504,6 +1507,7 @@ impl NamespacedFs {
             id,
             root,
             boot: self.stays(entries, e),
+            kernel_own: matches!(&e.backing, Backing::Generated(fs) if fs.0.shallow),
             namespace_root: entries
                 .get(Self::root_index(entries))
                 .is_some_and(|root| root.id() == id),

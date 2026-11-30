@@ -320,7 +320,9 @@ fn file_getattr(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // (`clear_user`, `EFAULT` before the struct), then the struct.
     let ksize = FILE_ATTR_SIZE_VER0 as usize;
     let size = size as usize;
-    if size > ksize && c.copy_out(addr + ksize as u64, &vec![0; size - ksize]) < size - ksize {
+    if size > ksize
+        && c.copy_out(addr.wrapping_add(ksize as u64), &vec![0; size - ksize]) < size - ksize
+    {
         return Err(Errno::EFAULT);
     }
     let mut out = [0; FILE_ATTR_SIZE_VER0 as usize];

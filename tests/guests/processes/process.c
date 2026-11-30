@@ -5686,25 +5686,39 @@ static int proc_own_files_cases(int argc, char **argv) {
     }
     printf("meminfo names=%s\n", field_names);
     printf("meminfo direct-map-covers-total=%d\n", total && direct >= total);
-    /* What a mapping adds to the counts of memory in use, with room for
-       what the rest of the machine frees meanwhile. */
-    long committed = meminfo_kb("Committed_AS"), anon = meminfo_kb("AnonPages");
-    char *private_area = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (private_area == MAP_FAILED) return 86;
-    printf("meminfo committed-grows=%d\n", meminfo_kb("Committed_AS") - committed >= 48 << 10);
-    memset(private_area, 1, 64 << 20);
-    printf("meminfo anon-grows=%d\n", meminfo_kb("AnonPages") - anon >= 48 << 10);
-    long locked = meminfo_kb("Mlocked");
-    printf("meminfo mlock=%d", mlock(private_area, 1 << 20));
-    printf(" mlocked-grows=%d\n", meminfo_kb("Mlocked") - locked >= 768);
-    munmap(private_area, 64 << 20);
-    long shmem = meminfo_kb("Shmem"), mapped = meminfo_kb("Mapped");
-    char *shared_area = mmap(NULL, 16 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (shared_area == MAP_FAILED) return 87;
-    memset(shared_area, 1, 16 << 20);
-    printf("meminfo shmem-grows=%d mapped-grows=%d\n", meminfo_kb("Shmem") - shmem >= 12 << 10,
-           meminfo_kb("Mapped") - mapped >= 12 << 10);
-    munmap(shared_area, 16 << 20);
+    /* What a mapping adds to the counts of memory in use. The counts are
+       the whole machine's, which other processes move both ways while a
+       mapping is in place, so each row looks up to 20 times and shows 1 at
+       the first that sees the growth: while the mapping is there and
+       written, Linux has its pages in the count. One that does not count
+       them sees no growth in any attempt. */
+    int committed_grows = 0, anon_grows = 0, mlocked_grows = 0, mlock_result = 0;
+    int shmem_grows = 0, mapped_grows = 0;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        if (committed_grows && anon_grows && mlocked_grows && shmem_grows && mapped_grows) break;
+        long committed = meminfo_kb("Committed_AS"), anon = meminfo_kb("AnonPages");
+        char *private_area = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (private_area == MAP_FAILED) return 86;
+        committed_grows |= meminfo_kb("Committed_AS") - committed >= 48 << 10;
+        memset(private_area, 1, 64 << 20);
+        anon_grows |= meminfo_kb("AnonPages") - anon >= 48 << 10;
+        long locked = meminfo_kb("Mlocked");
+        int result = mlock(private_area, 1 << 20);
+        if (attempt == 0) mlock_result = result;
+        mlocked_grows |= meminfo_kb("Mlocked") - locked >= 768;
+        munmap(private_area, 64 << 20);
+        long shmem = meminfo_kb("Shmem"), mapped = meminfo_kb("Mapped");
+        char *shared_area = mmap(NULL, 16 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared_area == MAP_FAILED) return 87;
+        memset(shared_area, 1, 16 << 20);
+        shmem_grows |= meminfo_kb("Shmem") - shmem >= 12 << 10;
+        mapped_grows |= meminfo_kb("Mapped") - mapped >= 12 << 10;
+        munmap(shared_area, 16 << 20);
+    }
+    printf("meminfo committed-grows=%d\n", committed_grows);
+    printf("meminfo anon-grows=%d\n", anon_grows);
+    printf("meminfo mlock=%d mlocked-grows=%d\n", mlock_result, mlocked_grows);
+    printf("meminfo shmem-grows=%d mapped-grows=%d\n", shmem_grows, mapped_grows);
     n = proc_read("/proc/uptime", buffer, sizeof buffer);
     double up = -1, idle = -1;
     int uptime_fields = sscanf(buffer, "%lf %lf", &up, &idle);

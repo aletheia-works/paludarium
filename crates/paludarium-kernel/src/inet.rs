@@ -6357,10 +6357,6 @@ fn send(
         },
     )
 }
-/// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
-/// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
-/// read reaches the urgent mark, and `MSG_OOB` takes the urgent byte (UDP
-/// ignores it, as Linux's `udp_recvmsg`).
 /// [`receive`] into a buffer of which only the first `room` bytes can be
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
@@ -6418,6 +6414,10 @@ fn fault_copied(
     }
     Ok(())
 }
+/// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
+/// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
+/// read reaches the urgent mark, and `MSG_OOB` takes the urgent byte (UDP
+/// ignores it, as Linux's `udp_recvmsg`).
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,

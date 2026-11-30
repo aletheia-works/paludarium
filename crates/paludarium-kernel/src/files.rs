@@ -3870,6 +3870,7 @@ pub(crate) fn iovecs(
 /// watch queues, so a notification pipe (`O_NOTIFICATION_PIPE`) is `EINVAL`,
 /// a limitation the guide lists.
 pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
+    const ENFILE: Errno = Errno(23);
     if flags & O_NOTIFICATION_PIPE != 0 {
         return Err(Errno::EINVAL);
     }
@@ -3883,7 +3884,7 @@ pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandl
             maker,
             &c.processes.sysctls.pipe_pages,
         )
-        .map_err(|()| Errno(23))?;
+        .map_err(|()| ENFILE)?;
     ends[0].set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
     Ok(ends.map(|end| end as Arc<dyn FileHandle>))
 }

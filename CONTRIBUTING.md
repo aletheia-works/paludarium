@@ -111,8 +111,8 @@ Link the relevant issue, explain the change, and highlight review risks.
 Do not rewrite shared history. Sign off commits created through GitHub's web UI.
 Pin every GitHub Action to a full commit SHA. Do not apply workflow labels by
 judgment; labels are applied mechanically.
-Do not rerun by hand the jobs of a `CI` run that no runner acquired;
-`rerun-unacquired.yml` reruns them (see
+Do not rerun by hand the jobs of a `CI`, `Full quality` or `macOS host and
+fuzz` run that no runner acquired; `rerun-unacquired.yml` reruns them (see
 [Testing and verification](docs/design/quality.md)). It does not watch
 other workflows, such as `Publish` or `release-acceptance`.
 

@@ -350,15 +350,18 @@ a path at run time without saying what it reads.
 GitHub cancels a job that no hosted runner acquires, as macOS arm64 runners
 run short of capacity, with an annotation ("not acquired by Runner") and no
 step run. `ci-ok` fails then, as those tests did not run. When such jobs
-are a CI run's only failures but for `ci-ok`, `rerun-unacquired.yml`
-reruns the failed jobs with `gh run rerun --failed`, at most twice per run,
-and not when a later run of the branch replaced it. A job that ran a step
-and failed is never rerun, and then nothing is. Its log says why each run
-was or was not rerun; `scripts/ci-rerun.py --self-test` checks the decision.
+are the only failures of a run of `CI`, `Full quality` or `macOS host and
+fuzz` (but for CI's `ci-ok`), `rerun-unacquired.yml` reruns the failed jobs
+with `gh run rerun --failed`, at most twice per run, and not when a later
+run of the branch replaced it. A job that ran a step and failed is never
+rerun, and then nothing is. Its log says why each run was or was not rerun;
+`scripts/ci-rerun.py --self-test` checks the decision. The release evidence
+(`scripts/release/evidence.py`) makes the same decision on the quality runs
+it waits for, and waits for that rerun instead of failing.
 
-So do not rerun such jobs of a `CI` run by hand: the workflow starts as soon
-as the run completes. It watches only `CI`, not `Publish` or
-`release-acceptance`. A hand rerun started first makes it see an attempt that is not
+So do not rerun such jobs of those runs by hand: the workflow starts as soon
+as the run completes. It watches only those three, not `Publish`,
+`Release package checks` or `release-acceptance`. A hand rerun started first makes it see an attempt that is not
 the latest, and it then reruns nothing. Rerun by hand only when its log says
 the run was already rerun twice, or when a job that ran a step failed and
 you have reason to think the failure was a flake.

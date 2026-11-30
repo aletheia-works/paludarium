@@ -33680,9 +33680,8 @@ static int listing_copy_out_case(void) {
     /* The struct alone across the page. */
     req.mnt_id = ls_statx("/", 1);
     unsigned char whole[1024];
-    long got = ls_stat(&req, whole, 512, 0);
     req.param = 0x1; /* STATMOUNT_SB_BASIC */
-    got = ls_stat(&req, whole, 512, 0);
+    long got = ls_stat(&req, whole, 512, 0);
     printf("statmount=%d\n", got < 0 ? errno : 0);
     if (got == 0) {
         unsigned char *at = page + 4096 - 400;

@@ -255,11 +255,11 @@ pub(crate) struct CpuAccount {
     woke: u64,
     /// Its system calls so far, of which one in [`TIMED_CALLS`] is timed.
     calls: u64,
-    /// The monotonic clock as the timed system call the thread is in
-    /// started, or as an account in it last took its time so far.
+    /// The thread's clock ([`call_clock`]) as the timed system call it is
+    /// in started, or as an account in it last took its time so far.
     call_from: Option<u64>,
-    /// The monotonic time its timed system calls took since its latest
-    /// account, and its other calls since then, each taken to take
+    /// The time its timed system calls took since its latest account, by
+    /// that clock, and its other calls since then, each taken to take
     /// [`Self::call_estimate`]: that much of the CPU time it adds next is,
     /// at most, its system time.
     call_time: u64,
@@ -267,9 +267,9 @@ pub(crate) struct CpuAccount {
     /// What a call took, as the timed calls that did not sleep showed it,
     /// the latest the most.
     call_estimate: u64,
-    /// The monotonic clock as its latest account read it, where the host
-    /// has no clock of its CPU time and that is its CPU time.
-    wall_read: Option<u64>,
+    /// The thread's clock ([`call_clock`]) as its latest account read it,
+    /// which a timed call that starts then starts from.
+    entry_read: Option<u64>,
 }
 
 /// One system call in this many is timed, the first included, and the
@@ -301,14 +301,13 @@ impl CpuAccount {
         self.made_before = Some(perf::next_id());
     }
     /// The thread starts a system call, its account just taken; one in
-    /// [`TIMED_CALLS`] is timed from now, by the clock that account read
-    /// where that is the monotonic one.
+    /// [`TIMED_CALLS`] is timed from now, by the clock that account read.
     fn enter_call(&mut self, host: &dyn Host) {
         let timed = self.calls.is_multiple_of(TIMED_CALLS);
         self.calls = self.calls.wrapping_add(1);
-        let wall = self.wall_read.take();
+        let read = self.entry_read.take();
         if timed {
-            self.call_from = Some(wall.unwrap_or_else(|| monotonic(host)));
+            self.call_from = Some(read.unwrap_or_else(|| call_clock(host)));
         } else {
             self.untimed_calls = self.untimed_calls.saturating_add(1);
         }
@@ -317,7 +316,7 @@ impl CpuAccount {
     /// sleep tells what a call takes.
     fn leave_call(&mut self, host: &dyn Host) {
         if let Some(from) = self.call_from.take() {
-            let span = monotonic(host).saturating_sub(from);
+            let span = call_clock(host).saturating_sub(from);
             self.call_time = self.call_time.saturating_add(span);
             if !paludarium_host::switches::pending() {
                 self.call_estimate = match self.call_estimate {
@@ -327,15 +326,15 @@ impl CpuAccount {
             }
         }
     }
-    /// The monotonic time its system calls have taken since its latest
-    /// account, the timed one it is in included so far, and the others
+    /// The time its system calls have taken since its latest account, by
+    /// [`call_clock`], the timed one it is in included so far, and the others
     /// taken to take [`Self::call_estimate`] each, which now starts again.
     fn take_call_time(&mut self, host: &dyn Host) -> u64 {
         let untimed = std::mem::take(&mut self.untimed_calls);
         let mut time = std::mem::take(&mut self.call_time)
             .saturating_add(untimed.saturating_mul(self.call_estimate));
         if let Some(from) = self.call_from {
-            let now = monotonic(host);
+            let now = call_clock(host);
             time = time.saturating_add(now.saturating_sub(from));
             self.call_from = Some(now);
         }
@@ -440,16 +439,16 @@ impl paludarium_host::ThreadCpuClock for WallClock {
 /// What the host shows of the calling thread's CPU time: the wall time
 /// where it cannot measure it.
 fn host_cpu_time(host: &dyn Host) -> u64 {
-    host_cpu_or_wall_time(host).0
+    host.thread_cpu_time().unwrap_or_else(|_| monotonic(host))
 }
-/// [`host_cpu_time`], and whether it is the monotonic clock's.
-fn host_cpu_or_wall_time(host: &dyn Host) -> (u64, bool) {
-    match host.thread_cpu_time() {
-        Ok(now) => (now, false),
-        Err(_) => (monotonic(host), true),
-    }
+/// The clock a timed system call is timed by: the thread's CPU clock,
+/// which leaves out what the host gave other threads and the time the call
+/// slept, or the monotonic clock where the host has none, as in
+/// WebAssembly.
+fn call_clock(host: &dyn Host) -> u64 {
+    host_cpu_time(host)
 }
-/// The host's monotonic clock, which times a system call.
+/// The host's monotonic clock.
 fn monotonic(host: &dyn Host) -> u64 {
     host.clock(paludarium_host::ClockId::Monotonic).unwrap_or(0)
 }
@@ -1114,15 +1113,16 @@ pub(crate) fn account_cpu(
     tid: u32,
 ) -> u64 {
     use std::sync::atomic::Ordering;
-    let (now, wall) = host_cpu_or_wall_time(host);
+    let now = host_cpu_time(host);
     let on_cpu = state.on_cpu.map(|on| on.cpu);
     let account = &mut state.cpu;
-    account.wall_read = wall.then_some(now);
+    account.entry_read = Some(now);
     register_usage(group, tid, account);
     let base = start_account(host, group, account, tid, || now);
-    // What its system calls took since its last account, by the monotonic
-    // clock, is its system time, of no more than the CPU time it adds: a
-    // call that slept took little of it, and one the host preempted not
+    // What its system calls took since its last account, by its CPU
+    // clock (the monotonic one where the host has none), is its system
+    // time, of no more than the CPU time it adds: by the monotonic clock,
+    // a call that slept took little of it, and one the host preempted not
     // all of its time.
     let in_calls = account.take_call_time(host);
     let usage = &account.used;

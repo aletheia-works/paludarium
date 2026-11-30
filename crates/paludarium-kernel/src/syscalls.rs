@@ -791,9 +791,7 @@ fn sys_adjtimex(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             .read(GuestAddr(a[0]), &mut timex)
             .map_err(|_| Errno::EFAULT)?;
         let result = read_timex(c, &mut timex);
-        c.mem
-            .write(GuestAddr(a[0]), &timex)
-            .map_err(|_| Errno::EFAULT)?;
+        copy_whole(c.mem, a[0], &timex)?;
         result
     })())
 }
@@ -819,9 +817,7 @@ fn sys_clock_adjtime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             _ => return Err(Errno::EINVAL),
         }
         let result = read_timex(c, &mut timex)?;
-        c.mem
-            .write(GuestAddr(a[1]), &timex)
-            .map_err(|_| Errno::EFAULT)?;
+        copy_whole(c.mem, a[1], &timex)?;
         Ok(result)
     })())
 }
@@ -1385,17 +1381,13 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // The ID is written out before the clock's own check, and a timer
         // that fails either has used its ID up, as Linux's
         // `do_timer_create` has.
-        let created = c
-            .mem
-            .write(GuestAddr(a[2]), &id.to_le_bytes())
-            .map_err(|_| Errno::EFAULT)
-            .and_then(|()| {
-                if is_alarm(a[0]) {
-                    may_use_alarm(c)
-                } else {
-                    clock.map(|_| ())
-                }
-            });
+        let created = copy_whole(c.mem, a[2], &id.to_le_bytes()).and_then(|()| {
+            if is_alarm(a[0]) {
+                may_use_alarm(c)
+            } else {
+                clock.map(|_| ())
+            }
+        });
         if let Err(e) = created {
             c.group.with_timers(c.process, |timers| timers.delete(id))?;
             return Err(e);
@@ -1745,9 +1737,9 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 });
             if let Some(signal) = found {
                 if a[1] != 0 {
-                    c.mem
-                        .write(GuestAddr(a[1]), &signals::siginfo(c.process, &signal))
-                        .map_err(|_| Errno::EFAULT)?;
+                    // copy_siginfo_to_user: one copy_to_user, then the
+                    // expansion cleared, up to the page that faults.
+                    copy_whole(c.mem, a[1], &signals::siginfo(c.process, &signal))?;
                 }
                 return Ok(signal.number as u64);
             }
@@ -3251,7 +3243,8 @@ fn sys_mincore(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 None => mapped = false,
             }
         }
-        if c.mem.write(GuestAddr(vec + done), &piece).is_err() {
+        // Each chunk is one copy_to_user, up to the page that faults.
+        if copy_whole(c.mem, vec + done, &piece).is_err() {
             return err(Errno::EFAULT);
         }
         if !mapped {
@@ -4209,8 +4202,7 @@ fn refresh_ldt_segments(cpu: &mut CpuState, mem: &AddressSpace) {
 /// Writes `len` zero bytes at `ptr` and gives `len` (`EFAULT` if it
 /// cannot).
 fn zero_user(mem: &AddressSpace, ptr: u64, len: u64) -> Result<u64, Errno> {
-    mem.write(GuestAddr(ptr), &vec![0; len as usize])
-        .map_err(|_| Errno::EFAULT)?;
+    copy_whole(mem, ptr, &vec![0; len as usize])?;
     Ok(len)
 }
 
@@ -4232,8 +4224,9 @@ fn read_ldt(mem: &AddressSpace, ptr: u64, bytecount: u64) -> Result<u64, Errno> 
     }
     let bytecount = bytecount.min(LDT_ENTRIES * 8);
     bytes.resize(bytecount as usize, 0);
-    mem.write(GuestAddr(ptr), &bytes)
-        .map_err(|_| Errno::EFAULT)?;
+    // The entries' copy_to_user and the rest's clear_user, each up to the
+    // page that faults.
+    copy_whole(mem, ptr, &bytes)?;
     Ok(bytecount)
 }
 
@@ -4673,10 +4666,7 @@ fn sys_rt_sigpending(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             set | 1 << (signal.number - 1)
         })
         & c.process.signal_mask;
-    match c
-        .mem
-        .write(GuestAddr(a[0]), &pending.to_le_bytes()[..a[1] as usize])
-    {
+    match copy_whole(c.mem, a[0], &pending.to_le_bytes()[..a[1] as usize]) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -4697,11 +4687,7 @@ fn sys_rt_sigprocmask(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if new.is_some() && how > 2 {
         return err(Errno::EINVAL);
     }
-    if oldset != 0
-        && c.mem
-            .write_u64(GuestAddr(oldset), c.process.signal_mask)
-            .is_err()
-    {
+    if oldset != 0 && copy_whole(c.mem, oldset, &c.process.signal_mask.to_le_bytes()).is_err() {
         return err(Errno::EFAULT);
     }
     if let Some(v) = new {
@@ -5139,7 +5125,7 @@ fn sys_uname(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     for (i, field) in fields.iter().enumerate() {
         bytes[i * FIELD..i * FIELD + field.len()].copy_from_slice(field);
     }
-    match c.mem.write(GuestAddr(a[0]), &bytes) {
+    match copy_whole(c.mem, a[0], &bytes) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5264,7 +5250,7 @@ fn sys_getrusage(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         },
         _ => return err(Errno::EINVAL),
     };
-    match c.mem.write(GuestAddr(a[1]), &rusage(usage)) {
+    match copy_whole(c.mem, a[1], &rusage(usage)) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5288,9 +5274,7 @@ fn sys_times(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 ticks(children.system),
             ];
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            c.mem
-                .write(GuestAddr(a[0]), &bytes)
-                .map_err(|_| Errno::EFAULT)?;
+            copy_whole(c.mem, a[0], &bytes)?;
         }
         Ok(ticks(c.host.clock(ClockId::Monotonic)?))
     })();
@@ -5315,7 +5299,7 @@ fn sys_sysinfo(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         .max(1);
     info[80..82].copy_from_slice(&procs.to_le_bytes());
     info[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
-    match c.mem.write(GuestAddr(a[0]), &info) {
+    match copy_whole(c.mem, a[0], &info) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5372,7 +5356,7 @@ fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         }
     }
     let copied = mask.len().min(len as usize);
-    match c.mem.write(GuestAddr(a[2]), &mask[..copied]) {
+    match copy_whole(c.mem, a[2], &mask[..copied]) {
         Ok(()) => ok(copied as u64),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5526,7 +5510,7 @@ fn sys_sched_getparam(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Ok(_) => 0,
         Err(e) => return err(e),
     };
-    match c.mem.write(GuestAddr(a[1]), &priority.to_le_bytes()) {
+    match copy_whole(c.mem, a[1], &priority.to_le_bytes()) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5579,7 +5563,7 @@ fn sys_sched_rr_get_interval(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&(interval / 1_000_000_000).to_le_bytes());
     bytes[8..].copy_from_slice(&(interval % 1_000_000_000).to_le_bytes());
-    match c.mem.write(GuestAddr(a[1]), &bytes) {
+    match copy_whole(c.mem, a[1], &bytes) {
         Ok(()) => ok(0),
         Err(_) => err(Errno::EFAULT),
     }
@@ -5632,12 +5616,18 @@ fn sys_sched_getattr(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
     bytes.extend_from_slice(&sched.clamps[0].value.to_le_bytes());
     bytes.extend_from_slice(&sched.clamps[1].value.to_le_bytes());
-    // copy_struct_to_user (since Linux 6.13): a larger buffer gets zeros
-    // after the structure.
-    bytes.resize(size as usize, 0);
-    match c.mem.write(GuestAddr(a[1]), &bytes) {
+    // copy_struct_to_user (since Linux 6.13): a larger buffer's tail is
+    // cleared first, then the structure copied, each up to the page that
+    // faults; a tail that faults leaves the structure unwritten.
+    let tail = (size as usize).saturating_sub(bytes.len());
+    if tail > 0 && copy_whole(c.mem, a[1].wrapping_add(bytes.len() as u64), &vec![0; tail]).is_err()
+    {
+        return err(Errno::EFAULT);
+    }
+    bytes.truncate(size as usize);
+    match copy_whole(c.mem, a[1], &bytes) {
         Ok(()) => ok(0),
-        Err(_) => err(Errno::EFAULT),
+        Err(e) => err(e),
     }
 }
 

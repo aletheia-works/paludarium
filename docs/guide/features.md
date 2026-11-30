@@ -6034,7 +6034,8 @@ kernel.
 - The interval timers of the process's CPU time, `ITIMER_VIRTUAL` and
   `ITIMER_PROF`, send `SIGVTALRM` and `SIGPROF` from the kernel
   (`SI_KERNEL`) when the process's threads together have used their time,
-  as Linux's `check_cpu_itimer`: each expiry goes on by one interval, a new
+  as Linux's `check_cpu_itimer`: `ITIMER_VIRTUAL` counts their user time,
+  and `ITIMER_PROF` their user and system time. Each expiry goes on by one interval, a new
   value starts a tick later, and an expiry that has come shows a tick left.
   A value of 0 disarms one but keeps its interval, and a value set past
   `KTIME_MAX` shows negative seconds, as Linux's `ns_to_timespec64` makes

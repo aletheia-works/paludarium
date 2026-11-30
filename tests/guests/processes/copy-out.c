@@ -1076,6 +1076,114 @@ static int case_tty(void) {
     return 0;
 }
 
+/* The rest of the system calls' structs that run into an unmapped page:
+ * one copy_to_user each, written up to the page (getrusage, times,
+ * sysinfo, uname, the sched_* getters, the old signal mask, the pending
+ * set, sigtimedwait's siginfo, adjtimex, timer_create's ID, mincore's
+ * vector, modify_ldt's read), and arch_prctl's base, a put_user, whole or
+ * not at all. */
+static int case_sys(void) {
+    char *end = edge();
+    long usage = result(syscall(SYS_getrusage, RUSAGE_SELF, end - 16));
+    int utime = !untouched(end - 16, 16);
+    memset(end - 8, 0xaa, 8);
+    long ticks = result(syscall(SYS_times, end - 8));
+    int tms = !untouched(end - 8, 8);
+    memset(end - 8, 0xaa, 8);
+    long info = result(syscall(SYS_sysinfo, end - 8));
+    int uptime = !untouched(end - 8, 8);
+    long name = result(syscall(SYS_uname, end - 8));
+    printf("getrusage part=%ld wrote=%d times part=%ld wrote=%d sysinfo part=%ld wrote=%d "
+           "uname part=%ld sysname=%d\n",
+           usage, utime, ticks, tms, info, uptime, name, !memcmp(end - 8, "Linux\0\0\0", 8));
+    memset(end - 2, 0xaa, 2);
+    long param = result(syscall(SYS_sched_getparam, 0, end - 2));
+    int priority = zeros(end - 2, 2);
+    memset(end - 8, 0xaa, 8);
+    long attr = result(syscall(SYS_sched_getattr, 0, end - 8, 56, 0));
+    unsigned size;
+    memcpy(&size, end - 8, 4);
+    printf("sched_getparam part=%ld zero=%d sched_getattr part=%ld size=%u policy=%d\n", param,
+           priority, attr, size, zeros(end - 4, 4));
+    /* A larger buffer's tail is cleared first: when it faults, the
+     * structure is not written. */
+    memset(end - 60, 0xaa, 60);
+    long tail = result(syscall(SYS_sched_getattr, 0, end - 60, 64, 0));
+    printf("sched_getattr tail=%ld struct-untouched=%d tail-zero=%d\n", tail,
+           untouched(end - 60, 56), zeros(end - 4, 4));
+    memset(end - 8, 0xaa, 8);
+    long interval = result(syscall(SYS_sched_rr_get_interval, 0, end - 8));
+    int interval_sec = zeros(end - 8, 8);
+    memset(end - 4, 0xaa, 4);
+    long affinity = result(syscall(SYS_sched_getaffinity, 0, 8, end - 4));
+    printf("sched_rr_get_interval part=%ld zero=%d sched_getaffinity part=%ld wrote=%d\n",
+           interval, interval_sec, affinity, !untouched(end - 4, 4));
+    /* The old mask and the pending set: nothing blocked or pending. */
+    memset(end - 4, 0xaa, 4);
+    long mask = result(syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, end - 4, 8));
+    int mask_zero = zeros(end - 4, 4);
+    memset(end - 4, 0xaa, 4);
+    long pending = result(syscall(SYS_rt_sigpending, end - 4, 8));
+    printf("rt_sigprocmask part=%ld zero=%d rt_sigpending part=%ld zero=%d\n", mask, mask_zero,
+           pending, zeros(end - 4, 4));
+    /* sigtimedwait takes the signal, then its siginfo faults. */
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    raise(SIGUSR1);
+    memset(end - 16, 0xaa, 16);
+    long waited = result(syscall(SYS_rt_sigtimedwait, &usr1, end - 16, NULL, 8));
+    int signo;
+    memcpy(&signo, end - 16, 4);
+    sigset_t left;
+    sigpending(&left);
+    printf("rt_sigtimedwait part=%ld signo=%d taken=%d\n", waited, signo,
+           !sigismember(&left, SIGUSR1));
+    sigprocmask(SIG_UNBLOCK, &usr1, NULL);
+    /* adjtimex reads its timex whole, then writes it back up to the
+     * read-only page: modes and offset in the writable one. */
+    static const char none[256];
+    char *ro = read_only_edge(none, sizeof none);
+    memset(ro - 16, 0, 8);
+    memset(ro - 8, 0x11, 8);
+    long adjust = result(syscall(SYS_adjtimex, ro - 16));
+    static const char filled[8] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11};
+    int offset_written = memcmp(ro - 8, filled, 8) != 0;
+    memset(ro - 16, 0, 8);
+    memset(ro - 8, 0x11, 8);
+    long clock_adjust = result(syscall(SYS_clock_adjtime, CLOCK_REALTIME, ro - 16));
+    int clock_offset = memcmp(ro - 8, filled, 8) != 0;
+    printf("adjtimex part=%ld offset=%d clock_adjtime part=%ld offset=%d\n", adjust,
+           offset_written, clock_adjust, clock_offset);
+    /* timer_create's ID straddles the page: its first half comes. */
+    struct sigevent quiet = {.sigev_notify = SIGEV_NONE};
+    memset(end - 2, 0xaa, 2);
+    long created = result(syscall(SYS_timer_create, CLOCK_MONOTONIC, &quiet, end - 2));
+    printf("timer_create part=%ld wrote=%d\n", created, !untouched(end - 2, 2));
+    /* mincore's vector of two pages: the first byte in the page. */
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) return 120;
+    two[0] = two[page] = 1;
+    end[-1] = (char)0xaa;
+    long core = result(syscall(SYS_mincore, two, 2 * page, end - 1));
+    printf("mincore part=%ld first=%d\n", core, end[-1] == 1);
+    /* modify_ldt's read: an entry set, then read into the page's end. */
+    struct {
+        unsigned entry, base, limit, flags;
+    } desc = {0, 0, 0xfff, 0x51}; /* seg_32bit, limit_in_pages, useable */
+    if (syscall(SYS_modify_ldt, 1, &desc, sizeof desc)) return 121;
+    memset(end - 8, 0xaa, 8);
+    long ldt = result(syscall(SYS_modify_ldt, 0, end - 8, 16));
+    printf("modify_ldt read=%ld wrote=%d\n", ldt, !untouched(end - 8, 8));
+    /* arch_prctl's base is one put_user: straddling, it is not written. */
+    memset(end - 4, 0xaa, 4);
+    long base = result(syscall(SYS_arch_prctl, 0x1003, end - 4)); /* ARCH_GET_FS */
+    printf("arch_prctl part=%ld untouched=%d\n", base, untouched(end - 4, 4));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
@@ -1090,6 +1198,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
+    if (!strcmp(mode, "copy-out-sys")) return case_sys();
     if (!strcmp(mode, "copy-out-tty")) return case_tty();
     if (!strcmp(mode, "copy-out-inet")) return case_inet();
     return 99;

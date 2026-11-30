@@ -5141,7 +5141,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - プロセスの CPU 時間のインターバルタイマー（`ITIMER_VIRTUAL` と `ITIMER_PROF`）は、Linux の
   `check_cpu_itimer` と同じく、プロセスのスレッドが合わせてその時間を使うと、カーネルから
-  （`SI_KERNEL`）`SIGVTALRM` と `SIGPROF` を送ります。満了するたびに間隔ひとつ分だけ進み、
+  （`SI_KERNEL`）`SIGVTALRM` と `SIGPROF` を送ります。`ITIMER_VIRTUAL` はユーザー時間を、
+  `ITIMER_PROF` はユーザー時間とシステム時間を数えます。満了するたびに間隔ひとつ分だけ進み、
   新しい値は 1 ティック遅れて始まり、時間が来たタイマーは残り 1 ティックと見せます。値が 0
   なら止めますが間隔は残し、`KTIME_MAX` を超えて設定した値は、Linux の `ns_to_timespec64`
   と同じく負の秒数に見えます。`fork` の子はどちらも持たずに始まり、`execve` は引き継ぎます。

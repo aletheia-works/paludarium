@@ -222,17 +222,19 @@ verified.
   to the precise runtime (`cputime_adjust`), or with
   `VIRT_CPU_ACCOUNTING_GEN` from the time between each kernel entry and
   exit. Here one system call in 16 of a thread, its first included, is
-  timed from its entry to its return by the host's monotonic clock, and
-  each other call is taken to take what the timed calls that did not sleep
+  timed from its entry to its return by the thread's CPU clock on the
+  host, which leaves out what the host gave other threads and the time it
+  slept (by the monotonic clock where the host cannot measure CPU time, as
+  in WebAssembly), and each
+  other call is taken to take what the timed calls that did not sleep
   took, the latest the most (it moves the estimate a quarter of the way).
   That time is system time, but no more than the CPU time the thread's
   next account adds. So the split is coarser than Linux's: an untimed call
   that takes much more or less than the timed ones is counted as taking
-  what they took, a call the
-  host preempts counts its wait as system time up to that CPU time, and a
-  timed call that sleeps counts its sleep as system time where the host
-  cannot measure CPU time (WebAssembly), where an untimed one counts it as
-  user time. The kernel's work outside a
+  what they took. Where the host cannot measure CPU time, a call the host
+  preempts counts its wait as system time up to that CPU time, and a timed
+  call that sleeps counts its sleep as system time, where an untimed one
+  counts it as user time. The kernel's work outside a
   system call (a fault, a signal's delivery between calls) is user time, and
   so is the time another thread sees a running thread use before that
   thread's own account. `getrusage`, `times`, a wait's rusage, a SIGCHLD's
@@ -448,21 +450,27 @@ verified.
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
-  part. So do `keyctl`'s `READ`, `DESCRIBE` and `CAPABILITIES` (whose zeros
-  after the capabilities come second), the messages of `msgrcv` and
-  `mq_timedreceive`, the structures of `msgctl`, `semctl` (with `GETALL`'s
-  values), `shmctl` and `mq_getsetattr`, aio's events, io_uring's setup
-  parameters, probe, buffer ring status and registered ring descriptors,
-  seccomp's notification sizes and received notifications, `UFFDIO_API`'s
-  reply, `listmount`'s IDs, `statmount`'s strings and then its struct (a
-  fault in the strings leaving the struct unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read` and
-  `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller than
-  the read format, before the buffer is looked at. The values Linux stores
-  in one go (`put_user`), such as `msgrcv`'s type, `mq_timedreceive`'s
-  priority, `io_setup`'s context, `lsm_list_modules`' IDs and
-  `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there and here
-  alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or a
-  regular file, `/proc`'s included, giving the bytes copied and moving the
+  part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET` (whose length
+  is not written back then), `GETSIGINFO`, `PEEKSIGINFO` (which gives the
+  number copied before the one that faults), `GETSIGMASK`,
+  `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`, `PEEKUSER`,
+  `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store one value
+  (`put_user`), whole or not at all. The same goes for `keyctl`'s `READ`,
+  `DESCRIBE` and `CAPABILITIES` (whose zeros after the capabilities come
+  second), the messages of `msgrcv` and `mq_timedreceive`, the structures of
+  `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`,
+  aio's events, io_uring's setup parameters, probe, buffer ring status and
+  registered ring descriptors, seccomp's notification sizes and received
+  notifications, `UFFDIO_API`'s reply, `listmount`'s IDs, `statmount`'s
+  strings and then its struct (a fault in the strings leaving the struct
+  unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
+  and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
+  than the read format, before the buffer is looked at.
+  The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
+  `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
+  IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
+  and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
+  a regular file, `/proc`'s included, giving the bytes copied and moving the
   file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
   `EFAULT` before reading and keep their position. When nothing fits, a
@@ -477,14 +485,21 @@ verified.
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
   `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
   `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
-  `wait4` and `waitid`, `capget`'s sets and `gettimeofday`'s timezone are
+  `wait4` and `waitid`, `capget`'s sets, `gettimeofday`'s timezone,
+  `getrusage`, `times`, `sysinfo`, `uname`, `sched_getparam`,
+  `sched_getattr` (whose larger buffer's tail is cleared first, as
+  `copy_struct_to_user` does), `sched_rr_get_interval`,
+  `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
+  `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
+  `timer_create`'s ID, `mincore`'s vector and `modify_ldt`'s read are
   copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
-  `wait4`'s status, `waitid`'s siginfo fields (leaving the bytes between
-  them), `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write
-  each field whole or not at all, as `put_user` does. Other kinds of file,
-  and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
-  like), write their output whole or not at all, so one that faults leaves
-  the part before the fault unwritten, where Linux has written it.
+  `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s status,
+  `waitid`'s siginfo fields (leaving the bytes between them),
+  `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write each
+  field whole or not at all, as `put_user` does. Other kinds of file, and
+  most other calls (`stat`, `statx` and the like), write their output
+  whole or not at all, so one that faults leaves the part before the
+  fault unwritten, where Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
@@ -966,10 +981,11 @@ verified.
     its mappings as locked instead: `mmap` gives `EAGAIN` past the limit,
     and `msync` with `MS_INVALIDATE` of the mapping gives `EBUSY`, where it
     succeeds here, as on kernels with the change.
-  - The interval timers of CPU time, `ITIMER_VIRTUAL` and `ITIMER_PROF`, and
-    `RLIMIT_CPU` all count the process's whole CPU time, its system time
-    too (Linux's `ITIMER_VIRTUAL` leaves out the system time; its
-    `RLIMIT_CPU` counts it). Where the host
+  - The interval timers of CPU time and `RLIMIT_CPU` count as Linux's do:
+    `ITIMER_VIRTUAL` the process's user time, and `ITIMER_PROF` and
+    `RLIMIT_CPU` its whole CPU time. The user time is the share the split
+    of the CPU time into user and system time, approximated as above,
+    leaves. Where the host
     cannot measure a thread's CPU time, as in WebAssembly, that is wall time,
     so they also count the time a thread sleeps or waits, all of it once it
     wakes. They are looked

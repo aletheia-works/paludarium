@@ -1905,6 +1905,17 @@ fn put_address(
     }
     Ok(())
 }
+/// The kernel's buffer for a read of `len` bytes of which `room` can be
+/// copied out: one byte past the room is enough to tell a copy that would
+/// fault ([`Received`]), so a large buffer that runs into an unmapped page
+/// takes no more memory than that, as Linux copies straight to the guest.
+fn read_buffer(len: usize, room: usize) -> Result<Vec<u8>, Errno> {
+    let size = if room < len { room + 1 } else { len };
+    let mut bytes = Vec::new();
+    bytes.try_reserve(size).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
 /// How many bytes of the buffers `segments`, in order, can be written
 /// before the first page that cannot ([`crate::inotify::writable`]).
 fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
@@ -2064,9 +2075,7 @@ fn receive_from_file(
     let socket = as_socket(&file)?;
     socket.check_out_of_band(a[3])?;
     let room = crate::inotify::writable(c, a[1], len);
-    let mut bytes = Vec::new();
-    bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(len, 0);
+    let mut bytes = read_buffer(len, room)?;
     let received = receive_with(c, &file, socket, &mut bytes, a[3], true, room)?;
     let returned = received.returned(a[3]);
     copied_out(c, &[(a[1], len)], &bytes, &received)?;
@@ -2177,9 +2186,7 @@ fn receive_message_file(
     socket.check_out_of_band(a[2])?;
     let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
     let room = room_of(c, &header.iov);
-    let mut bytes = Vec::new();
-    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(total, 0);
+    let mut bytes = read_buffer(total, room)?;
     let received = receive_with(c, &file, socket, &mut bytes, a[2], true, room)?;
     let returned = received.returned(a[2]);
     copied_out(c, &header.iov, &bytes, &received)?;

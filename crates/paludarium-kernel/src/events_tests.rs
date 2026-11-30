@@ -5105,5 +5105,9 @@ fn integration_recv_copies_out_up_to_the_fault() {
         // Data shorter than the room before the hole is copied whole.
         assert_eq!(f.ret(44, [a, SEND, 2, 0, 0, 0]), 2);
         assert_eq!(f.ret(45, [b, end - 4, 8, 0, 0, 0]), 2);
+        // However long the buffer is said to be: nothing is reserved past
+        // the room.
+        assert_eq!(f.ret(44, [a, SEND, 2, 0, 0, 0]), 2);
+        assert_eq!(f.ret(45, [b, end - 4, 0x7fff_f000, 0, 0, 0]), 2);
     }
 }

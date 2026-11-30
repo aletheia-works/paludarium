@@ -2128,7 +2128,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   eventfd は、`io_commit_cqring_flush` と同じく、新しい完了を書いたまとまりごとに 1 を数えます。
   投入のまとまり、タスクワークの実行、場所を待っていた完了がそうです。プログラムがリングの
   `cq_flags` に `IORING_CQ_EVENTFD_DISABLED` を立てているあいだは数えません。
-  `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます。
+  `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます
+  （いつ数えるかは[制限](./limitations)にあります）。
   `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
 
 - `IORING_REGISTER_FILES` は、差分テストのカーネルである Linux 7.0 の

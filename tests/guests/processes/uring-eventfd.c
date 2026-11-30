@@ -180,14 +180,22 @@ static int case_defer(void) {
     push(&r, &rd);
     enter(&r, 1, 0);
     long armed = counted(efd);
-    /* The read's task work goes on the ring's own list, which counts
-     * before any completion is posted; posting it counts again. */
+    /* The read's task work goes on the ring's own list, which counts one;
+     * posting its completion counts another. A wake-up's count comes after
+     * an RCU grace period on the runners' kernel (master's
+     * IOU_F_TWQ_IN_WAKE), so only the total is looked at, once both came
+     * or 2 seconds passed. */
     if (write(fds[1], "x", 1) != 1) return 85;
-    long queued = counted(efd);
     long got = enter(&r, 0, 1);
     reap(&r);
-    long posted = counted(efd);
-    printf("defer armed=%ld queued=%ld got=%ld posted=%ld\n", armed, queued, got, posted);
+    long total = 0;
+    for (int i = 0; i < 200 && total < 2; i++) {
+        long n = counted(efd);
+        if (n > 0) total += n;
+        else usleep(10000);
+    }
+    long after = counted(efd);
+    printf("defer armed=%ld got=%ld total=%ld after=%ld\n", armed, got, total, after);
     return 0;
 }
 

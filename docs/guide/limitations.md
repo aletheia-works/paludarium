@@ -858,7 +858,10 @@ verified.
   (the others give `EINVAL`). An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as most of
-  `IORING_OP_FSYNC`'s. Without a ring (descriptor -1), only a task's
+  `IORING_OP_FSYNC`'s. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  task work that a wake-up (a file becoming ready) puts on the ring's list
+  comes at once; the test runners' kernel, as Linux master, gives it after
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor -1), only a task's
   `IORING_REGISTER_RESTRICTIONS` is there: `IORING_REGISTER_SEND_MSG_RING`,
   `_QUERY` and `_BPF_FILTER` give `EINVAL`, and a task's restrictions have
   no BPF filters. Those restrictions do not limit the registrations without

@@ -695,7 +695,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
   `IORING_UNREGISTER_EVENTFD` だけです（ほかは `EINVAL`）。`IORING_REGISTER_EVENTFD_ASYNC` で
   登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  `IORING_OP_FSYNC` の多くのように、ワーカーで動いた要求の完了を数えます。リングなし（記述子 -1）では
+  `IORING_OP_FSYNC` の多くのように、ワーカーで動いた要求の完了を数えます。
+  `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
+  タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
+  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。リングなし（記述子 -1）では
   タスクの `IORING_REGISTER_RESTRICTIONS` だけがあります。`IORING_REGISTER_SEND_MSG_RING`、
   `_QUERY`、`_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
   Linux 7.0 とテストを走らせるカーネルと同じく、リングなしの登録を制限しません。Linux master は

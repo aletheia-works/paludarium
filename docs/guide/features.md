@@ -2480,7 +2480,7 @@ kernel.
   completions that waited for room. It counts nothing while the program
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
-  ring's list. `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`)
+  ring's list ([limitations](./limitations) say when). `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`)
   and gives `ENXIO` when none is registered.
 
 - `IORING_REGISTER_FILES` registers a ring's files as Linux 7.0's

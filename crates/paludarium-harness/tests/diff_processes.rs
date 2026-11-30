@@ -1138,6 +1138,7 @@ mod linux {
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
         processes_sparse => ("sparse", "process"),
+        processes_stat_copy_out => ("stat-copy-out", "process"),
         processes_statfs => ("statfs", "process"),
         processes_status_memory => ("status-memory", "process"),
         processes_status_space => ("status-space", "process"),

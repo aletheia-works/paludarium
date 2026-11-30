@@ -2576,6 +2576,85 @@ fn fstatfs_of_a_named_fifo_is_its_file_system_s() {
     assert_eq!(f.ret(138, &[read_end, mine]), 0);
     assert_eq!(words(&f, mine)[0], 0x5049_5045);
 }
+/// The stat family copies its structs out whole (Linux's `copy_to_user`):
+/// up to the page that faults, then `EFAULT`; name_to_handle_at's mount ID
+/// is one store, whole or not at all, before the handle.
+#[test]
+fn stat_structs_copy_out_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let (name, good, end) = (DATA, DATA + 0x100, DATA + 0x2000);
+    let fill =
+        |f: &mut Fixture, at: u64, n: usize| f.mem.write(GuestAddr(at), &vec![0xee; n]).unwrap();
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    f.mem.write(GuestAddr(name), b"/proc\0").unwrap();
+    // stat: its 144 bytes, 40 of them past the end.
+    assert_eq!(f.ret(4, &[name, good]), 0);
+    let whole = read(&f, good, 104);
+    fill(&mut f, end - 104, 104);
+    assert_eq!(f.ret(4, &[name, end - 104]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 104, 104), whole);
+    // statfs: its 120 bytes.
+    assert_eq!(f.ret(137, &[name, good]), 0);
+    let whole = read(&f, good, 90);
+    fill(&mut f, end - 90, 90);
+    assert_eq!(f.ret(137, &[name, end - 90]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 90, 90), whole);
+    // cachestat of a file: its 40 bytes.
+    f.mem.write(GuestAddr(name), b"/tmp/cs\0").unwrap();
+    let fd = f.ret(2, &[name, 0o102, 0o600]);
+    assert!(fd < 1 << 20);
+    f.mem.write(GuestAddr(good + 0x200), &[0u8; 16]).unwrap();
+    assert_eq!(f.ret(451, &[fd, good + 0x200, good, 0]), 0);
+    let whole = read(&f, good, 24);
+    fill(&mut f, end - 24, 24);
+    assert_eq!(
+        f.ret(451, &[fd, good + 0x200, end - 24, 0]),
+        errno(Errno::EFAULT)
+    );
+    assert_eq!(read(&f, end - 24, 24), whole);
+    // name_to_handle_at: a mount ID across the end is not written, nor is
+    // the handle; a handle across it is written up to it.
+    f.mem.write(GuestAddr(good), &128u32.to_le_bytes()).unwrap();
+    let handled = f.ret(303, &[(-100i64) as u64, name, good, good + 0x300, 0]);
+    assert_eq!(handled, 0);
+    {
+        let size = 8 + (f.mem.read_u64(GuestAddr(good)).unwrap() & 0xffff_ffff) as usize;
+        let whole = read(&f, good, size - 4);
+        fill(&mut f, good + 0x400, size);
+        f.mem
+            .write(GuestAddr(good + 0x400), &128u32.to_le_bytes())
+            .unwrap();
+        fill(&mut f, end - 2, 2);
+        assert_eq!(
+            f.ret(303, &[(-100i64) as u64, name, good + 0x400, end - 2, 0]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(read(&f, end - 2, 2), [0xee; 2]);
+        assert_eq!(read(&f, good + 0x408, 1), [0xee]);
+        fill(&mut f, end - (size as u64 - 4), size - 4);
+        f.mem
+            .write(GuestAddr(end - (size as u64 - 4)), &128u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            f.ret(
+                303,
+                &[
+                    (-100i64) as u64,
+                    name,
+                    end - (size as u64 - 4),
+                    good + 0x300,
+                    0
+                ]
+            ),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(read(&f, end - (size as u64 - 4), size - 4), whole);
+    }
+}
 #[test]
 fn copy_outs_write_up_to_the_page_that_faults_as_linux_does() {
     let mut f = fixture();

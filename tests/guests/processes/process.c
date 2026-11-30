@@ -33623,6 +33623,143 @@ static int proc_mount_case(void) {
     return 0;
 }
 
+/* The stat-copy-out case: the structs the stat family and the xattr calls
+   copy out whole (Linux's copy_to_user) are written up to a page the caller
+   may not write, then EFAULT; name_to_handle_at's mount ID is one store
+   (put_user), written whole or not at all, and a fault there leaves the
+   handle unwritten; file_getattr clears a larger struct's rest first
+   (copy_struct_to_user). Each row: the errno, whether the part before the
+   page matches what a call into a whole buffer gave, and whether it is
+   untouched. */
+static unsigned char *sco_page;
+#define SCO_FILL 0xa5
+/* A buffer of `size` bytes whose last `past` bytes are on the page the
+   caller may not write, filled first. */
+static unsigned char *sco_buffer(size_t size, size_t past) {
+    unsigned char *at = sco_page + 4096 - (size - past);
+    memset(at, SCO_FILL, size - past);
+    return at;
+}
+static void sco_row(const char *name, long r, const unsigned char *at, const unsigned char *whole, size_t before) {
+    int untouched = 1;
+    for (size_t i = 0; i < before; i++) untouched &= at[i] == SCO_FILL;
+    printf("%s: errno=%d prefix=%d untouched=%d\n", name, r < 0 ? errno : 0, !memcmp(at, whole, before), untouched);
+}
+static int stat_copy_out_case(void) {
+    sco_page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (sco_page == MAP_FAILED || mprotect(sco_page + 4096, 4096, PROT_NONE)) return 1;
+    unsigned char whole[512];
+    unsigned char *at;
+    /* stat of /proc, whose fields stay. */
+    struct stat st;
+    stat("/proc", &st);
+    memcpy(whole, &st, sizeof st);
+    at = sco_buffer(sizeof st, 40);
+    errno = 0;
+    sco_row("stat", syscall(SYS_newfstatat, AT_FDCWD, "/proc", at, 0), at, whole, sizeof st - 40);
+    struct statx sx;
+    memset(&sx, 0, sizeof sx);
+    syscall(SYS_statx, AT_FDCWD, "/proc", 0, STATX_BASIC_STATS, &sx);
+    memcpy(whole, &sx, sizeof sx);
+    at = sco_buffer(sizeof sx, 100);
+    errno = 0;
+    sco_row("statx", syscall(SYS_statx, AT_FDCWD, "/proc", 0, STATX_BASIC_STATS, at), at, whole, sizeof sx - 100);
+    struct statfs sf;
+    statfs("/proc", &sf);
+    memcpy(whole, &sf, sizeof sf);
+    at = sco_buffer(sizeof sf, 30);
+    errno = 0;
+    sco_row("statfs", syscall(SYS_statfs, "/proc", at), at, whole, sizeof sf - 30);
+    int procfd = open("/proc", O_RDONLY | O_DIRECTORY);
+    at = sco_buffer(sizeof sf, 30);
+    errno = 0;
+    sco_row("fstatfs", syscall(SYS_fstatfs, procfd, at), at, whole, sizeof sf - 30);
+    close(procfd);
+    /* A file on a tmpfs, with a user xattr. */
+    char path[] = "/dev/shm/stat-copy-out-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 2;
+    const char value[] = "0123456789abcdef";
+    printf("setxattr=%d\n", setxattr(path, "user.sco", value, 16, 0) ? errno : 0);
+    at = sco_buffer(16, 8);
+    errno = 0;
+    sco_row("getxattr", getxattr(path, "user.sco", at, 16), at, (const unsigned char *)value, 8);
+    char names[64];
+    long listed = listxattr(path, names, sizeof names);
+    memcpy(whole, names, listed > 0 ? (size_t)listed : 0);
+    if (listed > 4) {
+        at = sco_buffer((size_t)listed, 4);
+        errno = 0;
+        sco_row("listxattr", listxattr(path, (char *)at, (size_t)listed), at, whole, (size_t)listed - 4);
+    }
+    /* name_to_handle_at: the mount ID across the page, then the handle. */
+    struct {
+        unsigned int handle_bytes;
+        int handle_type;
+        unsigned char f_handle[128];
+    } handle, *h;
+    int mount_id = 0;
+    handle.handle_bytes = 128;
+    long got = syscall(SYS_name_to_handle_at, AT_FDCWD, path, &handle, &mount_id, 0);
+    printf("name_to_handle_at=%d\n", got ? errno : 0);
+    if (got == 0) {
+        size_t size = 8 + handle.handle_bytes;
+        memcpy(whole, &handle, size);
+        h = (void *)sco_buffer(size, 0);
+        memset(h, SCO_FILL, size);
+        h->handle_bytes = handle.handle_bytes;
+        unsigned char *id = sco_buffer(4, 2);
+        errno = 0;
+        long r = syscall(SYS_name_to_handle_at, AT_FDCWD, path, h, id, 0);
+        printf("mount id across: errno=%d id-untouched=%d handle-untouched=%d\n", r < 0 ? errno : 0,
+               id[0] == SCO_FILL && id[1] == SCO_FILL, ((unsigned char *)h)[8] == SCO_FILL);
+        at = sco_buffer(size, 4);
+        ((unsigned int *)at)[0] = handle.handle_bytes;
+        errno = 0;
+        r = syscall(SYS_name_to_handle_at, AT_FDCWD, path, at, &mount_id, 0);
+        sco_row("handle", r, at, whole, size - 4);
+    }
+    /* file_getattr: a larger struct's rest across the page, then the
+       struct itself. */
+#ifndef SYS_file_getattr
+#define SYS_file_getattr 468
+#endif
+    unsigned char fa[32];
+    memset(fa, 0, sizeof fa);
+    long attr = syscall(SYS_file_getattr, AT_FDCWD, path, fa, 24, 0);
+    printf("file_getattr=%d\n", attr ? errno : 0);
+    if (attr == 0) {
+        memcpy(whole, fa, 24);
+        /* The rest is cleared up to the page first, and the struct then not
+           copied. */
+        at = sco_buffer(32, 4);
+        errno = 0;
+        long rest = syscall(SYS_file_getattr, AT_FDCWD, path, at, 32, 0);
+        int struct_untouched = 1, rest_zero = 1;
+        for (int i = 0; i < 24; i++) struct_untouched &= at[i] == SCO_FILL;
+        for (int i = 24; i < 28; i++) rest_zero &= at[i] == 0;
+        printf("file_getattr rest: errno=%d struct-untouched=%d rest-zero=%d\n", rest < 0 ? errno : 0,
+               struct_untouched, rest_zero);
+        at = sco_buffer(24, 8);
+        errno = 0;
+        sco_row("file_getattr", syscall(SYS_file_getattr, AT_FDCWD, path, at, 24, 0), at, whole, 16);
+    }
+    /* FS_IOC_FSGETXATTR: a struct fsxattr. */
+    unsigned char fsx[28];
+    long ioc = ioctl(fd, _IOR('X', 31, struct { unsigned char b[28]; }), fsx);
+    printf("fsgetxattr=%d\n", ioc ? errno : 0);
+    if (ioc == 0) {
+        memcpy(whole, fsx, sizeof fsx);
+        at = sco_buffer(sizeof fsx, 8);
+        errno = 0;
+        sco_row("fsgetxattr", ioctl(fd, _IOR('X', 31, struct { unsigned char b[28]; }), at), at, whole, sizeof fsx - 8);
+    }
+    close(fd);
+    unlink(path);
+    munmap(sco_page, 8192);
+    return 0;
+}
+
 /* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
    The first one's value differs from machine to machine, so its form
    shows, and writes of it that change nothing: one out of range (301 to
@@ -47779,6 +47916,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
+    if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();

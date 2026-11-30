@@ -476,14 +476,20 @@ verified.
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
   `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
   `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
-  `wait4` and `waitid`, `capget`'s sets and `gettimeofday`'s timezone are
-  copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
-  `wait4`'s status, `waitid`'s siginfo fields (leaving the bytes between
-  them), `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write
-  each field whole or not at all, as `put_user` does. Other kinds of file,
-  and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
-  like), write their output whole or not at all, so one that faults leaves
-  the part before the fault unwritten, where Linux has written it.
+  `wait4` and `waitid`, `capget`'s sets, `gettimeofday`'s timezone, the
+  structs of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`,
+  `cachestat`, `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and
+  `file_getattr` (a larger struct's rest cleared first, `EFAULT` before the
+  struct when that faults), and the values and lists of the `getxattr` and
+  `listxattr` calls are copied up to that page too. `gettimeofday`'s
+  timeval, `time`, `getcpu`, `wait4`'s status, `waitid`'s siginfo fields
+  (leaving the bytes between them), `get_robust_list`, `getresuid`,
+  `getresgid`, `getgroups` and `name_to_handle_at`'s mount ID (which, when
+  it faults, leaves the handle unwritten) write each field whole or not at
+  all, as `put_user` does. Other kinds of file, and most other calls
+  (`getrusage`, `uname` and the like), write their output whole or not at
+  all, so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the

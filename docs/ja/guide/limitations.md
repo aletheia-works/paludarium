@@ -393,11 +393,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
-  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーンも、そのページの前までを
-  写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の siginfo の
-  フィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、
-  `getgroups` は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
-  ファイルと、ほかの多くの呼び出し（`stat`、`statx`、`getrusage`、`uname` など）は、出力を丸ごと
+  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`stat` とその仲間、
+  `statx`、`statfs`、`fstatfs`、`ustat`、`cachestat`、`name_to_handle_at` のハンドル、
+  `FS_IOC_FSGETXATTR`、`file_getattr`（大きな構造体の残りを先に消し、そこでフォールトすると
+  構造体の前に `EFAULT`）の構造体、`getxattr` と `listxattr` の仲間の値と一覧も、そのページの
+  前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の
+  siginfo のフィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、
+  `getresgid`、`getgroups`、`name_to_handle_at` のマウント ID（フォールトするとハンドルは
+  書きません）は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
+  ファイルと、ほかの多くの呼び出し（`getrusage`、`uname` など）は、出力を丸ごと
   書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは
   書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに

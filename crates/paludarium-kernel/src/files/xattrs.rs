@@ -1,7 +1,7 @@
 //! Extended attributes, as Linux's `fs/xattr.c` handles them. They are kept
 //! with a file in memory; what holds no attributes, as a mounted host
 //! directory, behaves as a file system without them.
-use super::{Followed, O_PATH, copy_struct, generated_stat, lookup, output, path};
+use super::{Followed, O_PATH, copy_struct, generated_stat, lookup, output_struct, path};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat, Xattrs};
@@ -396,7 +396,7 @@ fn get(
         if length > size.min(XATTR_SIZE_MAX) {
             return Err(ERANGE);
         }
-        output(c, addr, &value)?;
+        output_struct(c, addr, &value)?;
     }
     Ok(length)
 }
@@ -428,7 +428,7 @@ fn list(c: &Context<'_>, target: &Target, addr: u64, size: u64) -> Result<u64, E
                 ERANGE
             });
         }
-        output(c, addr, &names)?;
+        output_struct(c, addr, &names)?;
     }
     Ok(length)
 }

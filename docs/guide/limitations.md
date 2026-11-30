@@ -251,9 +251,10 @@ verified.
   `TASK_KILLABLE` or `TASK_UNINTERRUPTIBLE` that paludarium has (see
   features) and `S (sleeping)` in every other, where Linux also shows its
   other uninterruptible locks and its I/O waits as `D`: a read or write of
-  the host's files does not show the thread asleep at all, so it is `R`. A thread shows another
-  process what it published at its last system call or signal check, so a mask
-  changed only for the length of a call (`rt_sigsuspend`, `ppoll`) is seen
+  the host's files does not show the thread asleep at all, so it is `R`.
+  A thread shows another process what it published at its last system call
+  or signal check, so a mask changed only for the length of a call
+  (`rt_sigsuspend`, `ppoll`) is seen
   only while the thread is stopped in it. A task with no memory left (a
   zombie, or a leader that ended before its other threads) has its files but
   its directory owned by root, so a reader that is not root gets `EACCES` for
@@ -449,7 +450,10 @@ verified.
   part. So do the messages of `msgrcv` and `mq_timedreceive`, the
   structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
   `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
-  buffer ring status and registered ring descriptors. The values Linux
+  buffer ring status and registered ring descriptors, the ID
+  `PERF_EVENT_IOC_ID` gives, and a perf event's `read` and `readv`, which
+  are then `EFAULT`, after `ENOSPC` for a buffer smaller than the read
+  format, before the buffer is looked at. The values Linux
   stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority and `io_setup`'s context, are written whole
   or not at all there and here alike. So do `read`, `readv`, `pread64` and

@@ -318,6 +318,31 @@ static int case_counts(void) {
     long got = TRY(ioctl(fd, IOC_ID, &id));
     say("read %zd counted %d enabled %d running %d id %ld same %d", n, values[0] > 0, values[1] > 0,
         values[2] > 0 && values[2] <= values[1], got, id == values[3]);
+    /* PERF_EVENT_IOC_ID's copy_to_user writes the id's bytes before a page
+       that faults, then gives EFAULT. */
+    char *area = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(area + 4096, 4096);
+    memset(area + 4092, 0xaa, 4);
+    long straddling = TRY(ioctl(fd, IOC_ID, area + 4092));
+    say("straddling id %ld first half %d", straddling, !memcmp(area + 4092, &id, 4));
+    /* A read too small for the read format is ENOSPC before the buffer is
+       looked at, even one that is not mapped. */
+    say("small read of unmapped %ld", TRY(read(fd, area + 4096, 8)));
+    munmap(area, 4096);
+    /* A read's one copy_to_user writes the values before a page that
+       faults, then gives EFAULT: the count and half the ID. */
+    struct attr only_id = software(1);
+    only_id.read_format = FORMAT_ID;
+    int id_fd = (int)open_event(&only_id, 0, -1, -1, FLAG_FD_CLOEXEC);
+    uint64_t only = 0;
+    ioctl(id_fd, IOC_ID, &only);
+    area = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(area + 4096, 4096);
+    memset(area + 4084, 0xaa, 12);
+    long cut = TRY(read(id_fd, area + 4084, 16));
+    say("straddling read %ld id half %d", cut, !memcmp(area + 4092, &only, 4));
+    munmap(area, 4096);
+    close(id_fd);
     say("write %ld", TRY(write(fd, values, 8)));
     say("unknown ioctl %ld", TRY(ioctl(fd, _IO('$', 99), 0)));
     say("refresh %ld", TRY(ioctl(fd, IOC_REFRESH, 1)));

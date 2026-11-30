@@ -444,8 +444,9 @@ verified.
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, the data, addresses
-  and control messages of their `recv`, `recvfrom` and `recvmsg`,
-  `get_mempolicy`'s node mask (its zeros past the machine's nodes first),
+  and control messages of their `recv`, `recvfrom` and `recvmsg`, inet
+  sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
+  node mask (its zeros past the machine's nodes first),
   the statuses of `move_pages` without nodes (16 at a time), and the lock
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
@@ -475,11 +476,14 @@ verified.
   `wait4`, `uname` and the like), write their output whole or not at all,
   so one that faults leaves the part before the fault unwritten, where
   Linux has written it.
-- **An AF_UNIX stream read that faults**: Linux keeps a large send in
-  several buffers (`unix_stream_sendmsg`), and a read that faults in one
+- **A socket read that faults**: Linux keeps a large AF_UNIX stream send
+  in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
   whole send. `read` and `readv` of an AF_UNIX socket copy out whole or not
-  at all.
+  at all. TCP data waiting to be read counts as one segment, as loopback's
+  small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
+  none of it, where Linux takes the segments it did not join before the
+  one the fault is in.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches

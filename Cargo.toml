@@ -25,7 +25,7 @@ version = "0.18.0"
 edition = "2024"
 # The latest stable Rust, patch included; scripts/bump-pins.py moves it with
 # each release.
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 readme = "README.md"
 repository = "https://github.com/aletheia-works/paludarium"
 license = "Apache-2.0"

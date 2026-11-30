@@ -9210,6 +9210,17 @@ fn open_path(
                 },
                 owner,
             )),
+            crate::proc::OwnEntry::NumaMaps => {
+                let view = c.processes.view(c.process.pid).ok_or(Errno(3))?;
+                Arc::new(crate::proc::numa_maps_file(
+                    c.mem.view(),
+                    c.group.start_stack(),
+                    flags,
+                    tasks::reader_root(c, c.files.root()),
+                    tasks::policies(&view.group, c.process.pid),
+                    owner,
+                ))
+            }
             crate::proc::OwnEntry::Pagemap => {
                 Arc::new(crate::proc::PagemapFile::open(c.mem.view(), flags, owner))
             }
@@ -10623,7 +10634,8 @@ fn other_generated_stat(
         }
         crate::proc::OwnEntry::Maps
         | crate::proc::OwnEntry::Smaps
-        | crate::proc::OwnEntry::SmapsRollup => crate::proc::stat(0),
+        | crate::proc::OwnEntry::SmapsRollup
+        | crate::proc::OwnEntry::NumaMaps => crate::proc::stat(0),
         crate::proc::OwnEntry::Pagemap => crate::proc::private_stat(0),
         crate::proc::OwnEntry::Descriptor(n) => {
             let d = c.files.descriptor(u64::from(n)).ok()?;

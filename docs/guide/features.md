@@ -4719,7 +4719,7 @@ kernel.
   (`ELOOP`), and `O_PATH | O_NOFOLLOW` opens the link itself, which reads
   as the PID of the process reading it and names itself `/proc/self`; then
   `/proc/self/status`, `stat`, `statm`, `cmdline`, `environ`, `auxv`,
-  `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `mem`, `mounts`, `mountinfo`,
+  `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timerslack_ns`, `fd`, `fdinfo`, `ns` and `task`. They are owned by the process's
@@ -4756,7 +4756,18 @@ kernel.
   summed before it is rounded to kB and split by what each page is
   (`Pss_Anon`, `Pss_File`, and `Pss_Shmem` for shared memory of no file, a
   tmpfs file, a memfd or System V shared memory), and its open is `ESRCH`
-  for a task with no memory left. `status`
+  for a task with no memory left. `numa_maps` has a line for each VMA, or
+  for each part of one with a memory policy of its own (where Linux's
+  `mbind` splits the VMA), as Linux's `show_numa_map` writes it: the start,
+  the policy (the part's own, else the thread's, in `mpol_to_str`'s words:
+  `default`, `bind:0`, `prefer:0`, `local` and the rest, with `=static`,
+  `=relative` and `balancing`), the file (`file=`, its name escaped as
+  `seq_path` escapes newlines, tabs, `=` and spaces), else `heap` or
+  `stack`, and, for a part with pages, how many are anonymous (`anon`) and
+  dirty (`dirty`), all of them (`mapped`) when that is neither, the most
+  entries that map one of them in any process (`mapmax`) when more than one,
+  `active` (see limitations), node 0's (`N0`) and the page size
+  (`kernelpagesize_kB=4`); the gate area has none. `status`
   has Linux's fields in Linux's order (umask, IDs, threads, signal masks,
   capabilities and so on) and the memory ones of Linux's `task_mem`, which
   a zombie does not show: the peak of the size of the mappings and the
@@ -4836,7 +4847,7 @@ kernel.
   Linux lists them, which is what `ps`, `pgrep` and `pidof` read. Another
   process's `/proc/<pid>` (0555, owned by its effective IDs) has `status`,
   `stat`, `statm`, `cmdline`, `environ` (0400), `auxv` (0400), `limits`, `personality` (0400),
-  `comm`, `syscall` (0400), `maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
+  `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
   `timerslack_ns` (0666), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `fdinfo`, `ns`

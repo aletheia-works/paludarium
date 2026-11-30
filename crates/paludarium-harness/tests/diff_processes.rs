@@ -946,6 +946,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_netlink_strict => ("netlink-strict", "process", root),
         processes_nofile_limit => ("nofile-limit", "process"),
+        processes_numa_maps => ("numa-maps", "process"),
         processes_offset => ("offset", "process"),
         processes_old_forms => ("old-forms", "process"),
         processes_old_times => ("old-times", "process"),

@@ -4025,7 +4025,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リンクをたどり、`O_NOFOLLOW` はたどらず `ELOOP` です。`O_PATH | O_NOFOLLOW` は
   リンクそのものを開き、読んだプロセスの PID を読み、自分を `/proc/self` と
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
-  `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
+  `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
   `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timerslack_ns`、`fd`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
@@ -4055,7 +4055,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `[rollup]` だけを付けます。`Pss` は kB に丸める前に合計し、ページの種類ごとに分けます
   （`Pss_Anon`、`Pss_File`、そしてファイルのない共有メモリー、tmpfs のファイル、memfd、
   System V 共有メモリーの `Pss_Shmem`）。メモリーの残っていないタスクの `smaps_rollup` は、
-  開くと `ESRCH` です。`status` は、Linux と同じ項目を
+  開くと `ESRCH` です。`numa_maps` は、Linux の `show_numa_map` と同じく、VMA ごとに、
+  または自分のメモリーポリシーを持つ VMA の部分ごとに（Linux の `mbind` はそこで VMA を分けます）
+  1 行を書きます。始まり、ポリシー（その部分のもの、なければスレッドのものを、`mpol_to_str` の
+  言葉で。`default`、`bind:0`、`prefer:0`、`local` など。`=static`、`=relative`、`balancing` も付けます）、
+  ファイル（`file=`。名前は `seq_path` と同じく改行、タブ、`=`、空白をエスケープします）、なければ
+  `heap` か `stack`、そしてページのある部分では、匿名のもの（`anon`）と dirty なもの（`dirty`）の数、
+  そのどちらでもなければ全部の数（`mapped`）、どこかのプロセスでそのページの 1 つを
+  マップしているエントリーの最大数が 1 より多ければその数（`mapmax`）、`active`（制限を参照）、
+  ノード 0 の数（`N0`）、ページの大きさ（`kernelpagesize_kB=4`）です。ゲートエリアの行はありません。`status` は、Linux と同じ項目を
   同じ順番で持ちます
   （umask、ID、スレッドの数、シグナルのマスク、ケーパビリティなど）。メモリの項目は
   Linux の `task_mem` のもので、ゾンビは示しません。マップの大きさの最大値と大きさ
@@ -4120,7 +4128,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ディレクトリ（ゾンビも含む）を、Linux と同じくこの順に並べます。ファイルシステムがそこに持つもの
   （`--mount /:/` ではホストの項目）は並べません。`ps`、`pgrep`、`pidof` が読むのはこれです。ほかのプロセスの `/proc/<pid>`（0555 で、持ち主はその実効 ID）には、
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
-  `syscall`（0400）、`maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
+  `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
   `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`fdinfo`、
   `ns`（0511）、`task` があり、

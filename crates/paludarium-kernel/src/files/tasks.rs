@@ -552,6 +552,16 @@ pub(super) fn maps(
     owner: crate::proc::Owner,
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
     match task.memory() {
+        Some(memory) if kind == crate::proc::MapsKind::NumaMaps => {
+            std::sync::Arc::new(crate::proc::numa_maps_file(
+                memory.clone(),
+                task.start_stack(),
+                flags,
+                root,
+                policies(&task.view.group, task.tid),
+                owner,
+            ))
+        }
         Some(memory) => std::sync::Arc::new(crate::proc::maps_file(
             memory.clone(),
             task.start_stack(),
@@ -566,6 +576,15 @@ pub(super) fn maps(
                 .with_owner(owner),
         ),
     }
+}
+/// The memory policies of thread `tid` of `group` and of its address
+/// space's ranges, as `numa_maps` shows them at each read.
+pub(super) fn policies(
+    group: &std::sync::Arc<crate::ThreadGroup>,
+    tid: u32,
+) -> crate::proc::Policies {
+    let group = std::sync::Arc::clone(group);
+    Box::new(move |start, end| group.numa().shown(tid, start, end))
 }
 /// `pagemap` of the task, opened with `flags`: its pages' entries;
 /// `ESRCH` once it has no memory, as Linux's `pagemap_open`.

@@ -55,6 +55,54 @@ pub(crate) struct MemPolicy {
     user: NodeMask,
 }
 
+impl MemPolicy {
+    /// A policy as Linux's `mpol_to_str` words it for `numa_maps`: its
+    /// mode, `=` and its mode flags (`static` or `relative`, and
+    /// `balancing`) if it has any, and `:` and its nodes as a list if it has
+    /// any; `default` for none.
+    fn shown(policy: Option<&Self>) -> String {
+        let Some(policy) = policy else {
+            return "default".to_owned();
+        };
+        let mode = match policy.mode {
+            MPOL_PREFERRED => "prefer",
+            MPOL_BIND => "bind",
+            MPOL_INTERLEAVE => "interleave",
+            MPOL_WEIGHTED_INTERLEAVE => "weighted interleave",
+            MPOL_LOCAL => "local",
+            MPOL_PREFERRED_MANY => "prefer (many)",
+            _ => "default",
+        };
+        let mut shown = mode.to_owned();
+        let flags = policy.flags & MPOL_MODE_FLAGS;
+        if flags != 0 {
+            shown.push('=');
+            if flags & MPOL_F_STATIC_NODES != 0 {
+                shown.push_str("static");
+            } else if flags & MPOL_F_RELATIVE_NODES != 0 {
+                shown.push_str("relative");
+            }
+            if flags & MPOL_F_NUMA_BALANCING != 0 {
+                if !flags.is_power_of_two() {
+                    shown.push('|');
+                }
+                shown.push_str("balancing");
+            }
+        }
+        // The nodes of a mode that has them (`MPOL_DEFAULT` and
+        // `MPOL_LOCAL` have none), as a list of ranges: here node 0 at most.
+        if !matches!(policy.mode, MPOL_DEFAULT | MPOL_LOCAL) && policy.nodes != 0 {
+            let nodes: Vec<String> = (0..64)
+                .filter(|n| policy.nodes & (1 << n) != 0)
+                .map(|n| n.to_string())
+                .collect();
+            shown.push(':');
+            shown.push_str(&nodes.join(","));
+        }
+        shown
+    }
+}
+
 /// The policies of a thread group's threads, and of ranges of its address
 /// space (Linux keeps the latter on the VMAs; clone with `CLONE_VM` shares
 /// them).
@@ -162,6 +210,29 @@ impl Numa {
         }
         drop(tasks);
         *self.ranges.lock().unwrap_or_else(PoisonError::into_inner) = Arc::default();
+    }
+    /// The policies of `[start, end)` as `/proc/<pid>/numa_maps` shows
+    /// them for thread `tid`, in order and covering the range: each part
+    /// with a policy of its own, which Linux's VMAs are cut at, and the
+    /// rest with the thread's ([`MemPolicy::shown`] of either, `default`
+    /// for none).
+    pub(crate) fn shown(&self, tid: u32, start: u64, end: u64) -> Vec<(u64, u64, String)> {
+        let task = MemPolicy::shown(self.task(tid).as_ref());
+        let ranges = self.ranges();
+        let ranges = ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut parts = Vec::new();
+        let mut at = start;
+        for (s, e, policy) in ranges.within(start, end) {
+            if at < s {
+                parts.push((at, s, task.clone()));
+            }
+            parts.push((s, e, MemPolicy::shown(Some(&policy))));
+            at = e;
+        }
+        if at < end {
+            parts.push((at, end, task));
+        }
+        parts
     }
     /// `[start, start + len)` was unmapped or mapped anew, which ends the
     /// policies of the VMAs there.
@@ -655,6 +726,63 @@ pub(crate) fn move_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numa_maps_words_each_policy_as_mpol_to_str_does() {
+        let policy = |mode, flags, nodes| MemPolicy {
+            mode,
+            flags,
+            nodes,
+            user: [0; WORDS],
+        };
+        assert_eq!(MemPolicy::shown(None), "default");
+        for (mode, flags, nodes, shown) in [
+            (MPOL_BIND, 0, 1, "bind:0"),
+            (MPOL_PREFERRED, 0, 1, "prefer:0"),
+            (MPOL_LOCAL, 0, 0, "local"),
+            (
+                MPOL_INTERLEAVE,
+                MPOL_F_STATIC_NODES,
+                1,
+                "interleave=static:0",
+            ),
+            (
+                MPOL_PREFERRED_MANY,
+                MPOL_F_RELATIVE_NODES,
+                1,
+                "prefer (many)=relative:0",
+            ),
+            (MPOL_BIND, MPOL_F_NUMA_BALANCING, 1, "bind=balancing:0"),
+            (
+                MPOL_BIND,
+                MPOL_F_STATIC_NODES | MPOL_F_NUMA_BALANCING,
+                1,
+                "bind=static|balancing:0",
+            ),
+            (MPOL_WEIGHTED_INTERLEAVE, 0, 1, "weighted interleave:0"),
+        ] {
+            assert_eq!(MemPolicy::shown(Some(&policy(mode, flags, nodes))), shown);
+        }
+        // The parts of a range: the thread's policy around a range's own.
+        let numa = Numa::default();
+        numa.set_task(5, Some(policy(MPOL_PREFERRED, 0, 1)));
+        numa.ranges()
+            .lock()
+            .unwrap()
+            .set(0x2000, 0x3000, Some(policy(MPOL_BIND, 0, 1)));
+        assert_eq!(
+            numa.shown(5, 0x1000, 0x4000),
+            [
+                (0x1000, 0x2000, "prefer:0".to_owned()),
+                (0x2000, 0x3000, "bind:0".to_owned()),
+                (0x3000, 0x4000, "prefer:0".to_owned()),
+            ]
+        );
+        assert_eq!(
+            numa.shown(6, 0x1000, 0x2000),
+            [(0x1000, 0x2000, "default".to_owned())]
+        );
+    }
 
     fn bind(nodes: u64) -> MemPolicy {
         policy(

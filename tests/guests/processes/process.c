@@ -19011,6 +19011,102 @@ static void pp_reads(const char *name, int fd, size_t want, int times) {
    limit; the next pipe goes past it, so it gets 2 pages, may not grow
    (EPERM) but may shrink, and once the others are closed a new pipe has
    its 16 pages again. Runs as root natively, to become nobody. */
+/* The numa-maps case: /proc/self/numa_maps has a line for each VMA, or for
+   each part of one with a memory policy of its own, as show_numa_map
+   writes it: the policy, the file (its name escaped), heap or stack, and
+   the counts of its pages. The mappings' lines are printed by what each
+   mapping is, as their addresses differ from run to run, without active=:
+   that is the pages on the kernel's active lists, which Linux moves pages
+   between as it ages them, so it is no fixed number natively. */
+static char nm_text[1 << 15];
+static void nm_show(const char *label, const char *at) {
+    char key[32];
+    snprintf(key, sizeof key, "%08lx ", (unsigned long)at);
+    const char *line = strstr(nm_text, key);
+    if (line != nm_text && line && line[-1] != '\n') line = NULL;
+    if (!line) {
+        printf("%s: none\n", label);
+        return;
+    }
+    printf("%s:", label);
+    const char *field = line + strlen(key) - 1;
+    const char *end = strchr(field, '\n');
+    while (field < end) {
+        const char *next = memchr(field + 1, ' ', (size_t)(end - field - 1));
+        if (!next) next = end;
+        if (strncmp(field, " active=", 8)) printf("%.*s", (int)(next - field), field);
+        field = next;
+    }
+    printf("\n");
+}
+static void nm_read(void) {
+    int fd = open("/proc/self/numa_maps", O_RDONLY);
+    ssize_t n = 0, got;
+    if (fd >= 0) {
+        while ((got = read(fd, nm_text + n, sizeof nm_text - 1 - (size_t)n)) > 0) n += got;
+        close(fd);
+    }
+    nm_text[n] = 0;
+}
+static int numa_maps_case(void) {
+    const long page = 4096;
+    char *anon = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *shared = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (anon == MAP_FAILED || shared == MAP_FAILED) return 80;
+    anon[0] = 1;
+    anon[2 * page] = 1;
+    shared[0] = 1;
+    /* A file of its own, written out first, so that its pages are clean and
+       nothing else maps them. */
+    const char *name = "/tmp/numa maps=case";
+    unlink(name);
+    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 81;
+    static char block[4 * 4096];
+    memset(block, 'n', sizeof block);
+    if (write(fd, block, sizeof block) != (ssize_t)sizeof block || fsync(fd)) return 82;
+    volatile char *file = mmap(NULL, 4 * page, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (file == MAP_FAILED) return 83;
+    for (int i = 0; i < 4; i++) (void)file[i * page];
+    nm_read();
+    nm_show("anon", anon);
+    nm_show("shared", shared);
+    nm_show("file", (const char *)file);
+    int fields = 0;
+    for (const char *at = nm_text; (at = strstr(at, " kernelpagesize_kB=")); at++) fields++;
+    printf("lines end with the page size: %d\n", fields > 0);
+    /* A policy of its own on the last two pages cuts the line there. */
+    unsigned long one = 1;
+    printf("mbind=%ld\n", syscall(SYS_mbind, anon + 2 * page, 2 * page, 2L, &one, 65L, 0L) ? -errno : 0L);
+    nm_read();
+    nm_show("anon", anon);
+    nm_show("anon bound", anon + 2 * page);
+    /* A child shares the written pages until it writes. */
+    int ready[2];
+    if (pipe(ready)) return 84;
+    pid_t child = fork();
+    if (child == 0) {
+        char byte = 0;
+        close(ready[1]);
+        read(ready[0], &byte, 1);
+        _exit(0);
+    }
+    nm_read();
+    nm_show("anon shared by a child", anon);
+    close(ready[1]);
+    waitpid(child, NULL, 0);
+    /* The thread's own policy is what the others show. */
+    printf("set_mempolicy=%ld\n", syscall(SYS_set_mempolicy, 1L, &one, 65L) ? -errno : 0L);
+    nm_read();
+    nm_show("anon", anon);
+    nm_show("anon bound", anon + 2 * page);
+    nm_show("shared", shared);
+    syscall(SYS_set_mempolicy, 0L, NULL, 0L);
+    munmap((void *)file, 4 * page);
+    close(fd);
+    unlink(name);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -48232,6 +48328,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();

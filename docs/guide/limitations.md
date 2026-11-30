@@ -1140,7 +1140,11 @@ verified.
     that grows before its other checks of the new range.
   - A memory policy that `mbind` gives a shared mapping belongs to that
     mapping, where Linux keeps it with the shared memory itself, for every
-    process that maps it. `/proc/<pid>/numa_maps` does not exist.
+    process that maps it. `/proc/<pid>/numa_maps`' `active=` counts the
+    pages referenced since they were mapped or `clear_refs` cleared them
+    (`smaps`' `Referenced`), as there are no LRU lists here, where Linux
+    counts the pages on its active lists, which it moves pages between as it
+    ages them.
   - `shmdt` finds the attachments of the segments of the thread's IPC
     namespace only, where Linux detaches one made before `setns` or
     `unshare` moved the thread to another. An `mprotect`, `mlock`,

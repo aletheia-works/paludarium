@@ -74,6 +74,8 @@ pub(crate) enum OwnEntry {
     Smaps,
     /// `smaps_rollup`: what all the VMAs hold, in one.
     SmapsRollup,
+    /// `numa_maps`: each VMA's memory policy and pages by node.
+    NumaMaps,
     /// `pagemap`: an entry of 8 bytes for each page ([`PagemapFile`]).
     Pagemap,
     /// `fd`, and one of its links by descriptor number.
@@ -105,6 +107,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
         b"/maps" => Some(OwnEntry::Maps),
         b"/smaps" => Some(OwnEntry::Smaps),
         b"/smaps_rollup" => Some(OwnEntry::SmapsRollup),
+        b"/numa_maps" => Some(OwnEntry::NumaMaps),
         b"/pagemap" => Some(OwnEntry::Pagemap),
         b"/fd" | b"/fd/" => Some(OwnEntry::Descriptors),
         b"/fdinfo" | b"/fdinfo/" => Some(OwnEntry::DescriptorInfos),
@@ -120,7 +123,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 40] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 41] = [
     (b"task", 4),
     (b"fd", 4),
     (b"fdinfo", 4),
@@ -137,6 +140,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 40] = [
     (b"stat", 8),
     (b"statm", 8),
     (b"maps", 8),
+    (b"numa_maps", 8),
     (b"mem", 8),
     (b"cwd", 10),
     (b"root", 10),
@@ -165,7 +169,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 40] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 41] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 42] = [
     (b"task", 4),
     (b"fd", 4),
     (b"fdinfo", 4),
@@ -183,6 +187,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 41] = [
     (b"statm", 8),
     (b"maps", 8),
     (b"children", 8),
+    (b"numa_maps", 8),
     (b"mem", 8),
     (b"cwd", 10),
     (b"root", 10),
@@ -353,6 +358,7 @@ pub(crate) fn task_path(
         b"maps" => TaskEntry::Maps(MapsKind::Maps),
         b"smaps" => TaskEntry::Maps(MapsKind::Smaps),
         b"smaps_rollup" => TaskEntry::Maps(MapsKind::Rollup),
+        b"numa_maps" => TaskEntry::Maps(MapsKind::NumaMaps),
         b"pagemap" => TaskEntry::Pagemap,
         b"mem" => TaskEntry::Mem,
         b"clear_refs" => TaskEntry::ClearRefs,
@@ -2111,7 +2117,15 @@ pub(crate) enum MapsKind {
     Smaps,
     /// `smaps_rollup`: all of them in one ([`rollup_lines`]).
     Rollup,
+    /// `numa_maps`: a line for each VMA, or each part of one with a memory
+    /// policy of its own ([`numa_line`]).
+    NumaMaps,
 }
+
+/// The memory policies of a range, as `numa_maps` shows them at each read
+/// ([`crate::mempolicy::Numa::shown`]): each part, in order, with its
+/// policy's words.
+pub(crate) type Policies = Box<dyn Fn(u64, u64) -> Vec<(u64, u64, String)> + Send + Sync>;
 
 /// The lines of `/proc/<pid>/maps` ([`maps_file`]), one for each VMA of the
 /// address space it was opened on, by the address it starts at: a read sees
@@ -2124,6 +2138,8 @@ struct Maps {
     kind: MapsKind,
     /// The root of whoever reads, from which file names are shown.
     root: ReaderRoot,
+    /// The task's memory policies, for `numa_maps`.
+    policies: Option<Policies>,
 }
 impl crate::seq::Records for Maps {
     /// The line of the VMA at `next` or after it, and where the next starts.
@@ -2133,6 +2149,26 @@ impl crate::seq::Records for Maps {
         }
         if self.kind == MapsKind::Rollup {
             return Ok((next == 0).then(|| (rollup_lines(&self.memory), MAPS_END)));
+        }
+        // `numa_maps` shows none of the gate area, which has no `mm`
+        // (`show_numa_map`).
+        if let (MapsKind::NumaMaps, Some(policies)) = (self.kind, &self.policies) {
+            let Some(vma) = self.memory.vma_from(next) else {
+                return Ok(None);
+            };
+            let mut lines = Vec::new();
+            for (start, end, policy) in policies(vma.start, vma.end) {
+                let usage = self.memory.usage(start, end).unwrap_or_default();
+                lines.extend_from_slice(&numa_line(
+                    &vma,
+                    start,
+                    &policy,
+                    self.start_stack,
+                    &(self.root)(),
+                    usage,
+                ));
+            }
+            return Ok(Some((lines, vma.end)));
         }
         // The gate area comes after the last VMA, while there is a space
         // (`proc_get_vma`).
@@ -2174,8 +2210,100 @@ pub(crate) fn maps_file(
         start_stack,
         kind,
         root,
+        policies: None,
     };
     crate::seq::SeqFile::of_task(Box::new(maps), flags, stat(0), owner)
+}
+
+/// `/proc/<pid>/numa_maps` of `memory`, as [`maps_file`] makes the others,
+/// with the task's memory `policies`.
+pub(crate) fn numa_maps_file(
+    memory: MemoryView,
+    start_stack: u64,
+    flags: u32,
+    root: ReaderRoot,
+    policies: Policies,
+    owner: Owner,
+) -> crate::seq::SeqFile {
+    let maps = Maps {
+        memory,
+        start_stack,
+        kind: MapsKind::NumaMaps,
+        root,
+        policies: Some(policies),
+    };
+    crate::seq::SeqFile::of_task(Box::new(maps), flags, stat(0), owner)
+}
+
+/// The line of `numa_maps` for the part of `vma` from `start` with memory
+/// policy `policy` and pages `usage`, as Linux's `show_numa_map` writes it:
+/// the start and the policy; the file (its name escaped as `seq_path`
+/// escapes it), else `heap` or `stack`; and, if it has pages, how many are
+/// anonymous and dirty, all of them (`mapped`) if that is neither, the most
+/// entries that map one (`mapmax`) if more than 1, those counted as
+/// referenced (`active`) if fewer than all, and those of node 0 (`N0`),
+/// with the page size. Nothing is swapped, in the swap cache or under
+/// writeback, and no huge page is mapped.
+fn numa_line(
+    vma: &Vma,
+    start: u64,
+    policy: &str,
+    start_stack: u64,
+    root: &[u8],
+    usage: Usage,
+) -> Vec<u8> {
+    let mut line = format!("{start:08x} {policy}").into_bytes();
+    match &vma.file {
+        Some(file) => {
+            let seen;
+            let name: &[u8] = if file.source {
+                let name = file.name.as_deref().unwrap_or_default();
+                seen = crate::files::seen_from(root, name);
+                seen.as_deref().unwrap_or(name)
+            } else {
+                b"/dev/zero (deleted)"
+            };
+            line.extend_from_slice(b" file=");
+            for &b in name {
+                if matches!(b, b'\n' | b'\t' | b'=' | b' ') {
+                    line.extend_from_slice(format!("\\{b:03o}").as_bytes());
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+        None if vma.heap => line.extend_from_slice(b" heap"),
+        None if vma.start <= start_stack && vma.end >= start_stack => {
+            line.extend_from_slice(b" stack");
+        }
+        None => {}
+    }
+    let pages = usage.resident;
+    if pages != 0 {
+        let dirty = usage.shared_dirty + usage.private_dirty;
+        let mut field = |name: &str, value: u64| {
+            line.extend_from_slice(format!(" {name}={value}").as_bytes());
+        };
+        if usage.anonymous != 0 {
+            field("anon", usage.anonymous);
+        }
+        if dirty != 0 {
+            field("dirty", dirty);
+        }
+        if pages != usage.anonymous && pages != dirty {
+            field("mapped", pages);
+        }
+        if usage.mapcount_max > 1 {
+            field("mapmax", usage.mapcount_max);
+        }
+        if usage.referenced < pages {
+            field("active", usage.referenced);
+        }
+        field("N0", pages);
+        field("kernelpagesize_kB", 4);
+    }
+    line.push(b'\n');
+    line
 }
 
 /// Linux's `TASK_SIZE` with 4-level page tables: where `pagemap` ends.
@@ -2953,6 +3081,58 @@ mod tests {
         // Nothing once the space is gone.
         drop(mem);
         assert_eq!(file.read_at(4, &mut buf), Ok(0));
+    }
+
+    #[test]
+    fn numa_maps_shows_each_part_s_policy_and_its_pages() {
+        let mut mem = AddressSpace::new();
+        mem.map(
+            Some(GuestAddr(0x5000)),
+            0x3000,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        mem.map(
+            Some(GuestAddr(0x7fff0000)),
+            0x1000,
+            Prot::READ_WRITE,
+            MappingKind::Stack,
+        )
+        .unwrap();
+        // Two pages written, and the middle one only read (the zero page).
+        let mut byte = [0];
+        mem.write(GuestAddr(0x5000), b"x").unwrap();
+        mem.read(GuestAddr(0x6000), &mut byte).unwrap();
+        mem.write(GuestAddr(0x7000), b"x").unwrap();
+        // The last page has a policy of its own, which cuts the line.
+        let file = numa_maps_file(
+            mem.view(),
+            0x7fff0800,
+            0,
+            Box::new(|| b"/".to_vec()),
+            Box::new(|start, end| {
+                if start == 0x5000 {
+                    vec![
+                        (start, 0x7000, "default".into()),
+                        (0x7000, end, "bind:0".into()),
+                    ]
+                } else {
+                    vec![(start, end, "default".into())]
+                }
+            }),
+            Owner::default(),
+        );
+        let text = String::from_utf8(read_all(&file, 4096)).unwrap();
+        // Written pages are anonymous and dirty; the stack has none yet.
+        // Every written page counts as referenced, so `active` is not
+        // there; no `[vsyscall]` line.
+        assert_eq!(
+            text,
+            "00005000 default anon=1 dirty=1 N0=1 kernelpagesize_kB=4\n\
+             00007000 bind:0 anon=1 dirty=1 N0=1 kernelpagesize_kB=4\n\
+             7fff0000 default stack\n"
+        );
     }
 
     #[test]

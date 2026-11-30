@@ -1294,6 +1294,9 @@ pub struct Usage {
     pub pss_anon: u64,
     pub pss_file: u64,
     pub pss_shmem: u64,
+    /// The most page table entries that map one of its pages, in any
+    /// process (`numa_maps`' `mapmax`, Linux's `folio_precise_page_mapcount`).
+    pub mapcount_max: u64,
 }
 
 /// The VMAs whose pages `clear_refs` 1, 2 and 3 make unreferenced
@@ -4103,6 +4106,7 @@ impl AddressSpaceData {
                 usage.referenced += u64::from(entry.young.load(Ordering::Relaxed));
                 usage.anonymous += u64::from(anonymous);
                 let maps = u64::from(entry.frame.maps().max(1));
+                usage.mapcount_max = usage.mapcount_max.max(maps);
                 let pss = (PAGE_SIZE << Usage::PSS_SHIFT) / maps;
                 usage.pss += pss;
                 if dirty {

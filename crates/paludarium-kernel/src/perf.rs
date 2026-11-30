@@ -1756,6 +1756,10 @@ const IOC_PERIOD: u64 = 0x4008_2404;
 const IOC_SET_OUTPUT: u64 = 0x2405;
 const IOC_ID: u64 = 0x8008_2407;
 const IOC_PAUSE_OUTPUT: u64 = 0x4004_2409;
+const IOC_SET_FILTER: u64 = 0x4008_2406;
+const IOC_SET_BPF: u64 = 0x4004_2408;
+const IOC_QUERY_BPF: u64 = 0xc008_240a;
+const IOC_MODIFY_ATTRIBUTES: u64 = 0x4008_240b;
 const IOC_FLAG_GROUP: u64 = 1;
 
 /// `mmap` of an event's file: its ring buffer ([`buffer`]), at
@@ -1781,8 +1785,11 @@ pub(crate) fn mmap(
 /// ([`Event::refresh`]); `SET_OUTPUT` to
 /// another event's buffer ([`buffer::set_output`]), whose descriptor must
 /// be an event's (`EBADF`), or to none for -1; `PAUSE_OUTPUT` of the
-/// event's buffer (`EINVAL` without one); every other request is `ENOTTY`
-/// here.
+/// event's buffer (`EINVAL` without one). `SET_FILTER`, `SET_BPF`,
+/// `QUERY_BPF` and `MODIFY_ATTRIBUTES` check their argument and refuse, as
+/// Linux does for a software event, which has no tracepoint, address
+/// filter or breakpoint to change ([`refused`]). Every other request is
+/// `ENOTTY`.
 pub(crate) fn ioctl(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -1854,8 +1861,60 @@ pub(crate) fn ioctl(
                 Ok(0)
             }
         }
+        IOC_SET_FILTER | IOC_SET_BPF | IOC_QUERY_BPF | IOC_MODIFY_ATTRIBUTES => {
+            refused(c, &event, request, argument)
+        }
         _ => Err(Errno::ENOTTY),
     })
+}
+
+/// What Linux's `_perf_ioctl` gives a software event for the requests
+/// that only a tracepoint, an event with address filters, a BPF program of
+/// `BPF_PROG_TYPE_PERF_EVENT` or a breakpoint can take, none of which is
+/// here:
+/// - `SET_FILTER`: the filter's string as `strndup_user` takes it, up to a
+///   page with its NUL (`EFAULT` for one it cannot read, `EINVAL` for a
+///   longer one), then `EINVAL` (`perf_event_set_filter`).
+/// - `SET_BPF`: the program's descriptor (`bpf_prog_get`: `EBADF`, and
+///   `EINVAL` for a file that is no program), then `EINVAL`, as only a
+///   program of `BPF_PROG_TYPE_PERF_EVENT` attaches to it
+///   (`perf_event_set_bpf_handler`).
+/// - `QUERY_BPF`: `EPERM` without `CAP_PERFMON` or `CAP_SYS_ADMIN`, then
+///   `EINVAL` for an event that is no tracepoint
+///   (`perf_event_query_prog_array`).
+/// - `MODIFY_ATTRIBUTES`: the attributes as `perf_event_open` takes them
+///   ([`copy_attr`], with its `E2BIG` that writes the size back), then
+///   `EINVAL` for another type and `EOPNOTSUPP` for the event's own
+///   (`perf_event_modify_attr`, which changes only a breakpoint).
+fn refused(c: &Context<'_>, event: &Event, request: u64, argument: u64) -> Result<u64, Errno> {
+    match request {
+        IOC_SET_FILTER => {
+            let mut byte = [0];
+            for at in 0..PAGE as u64 {
+                c.mem
+                    .read(GuestAddr(argument.wrapping_add(at)), &mut byte)
+                    .map_err(|_| Errno::EFAULT)?;
+                if byte[0] == 0 {
+                    break;
+                }
+            }
+            Err(Errno::EINVAL)
+        }
+        IOC_SET_BPF => {
+            crate::bpf_prog::program(c, argument as u32)?;
+            Err(Errno::EINVAL)
+        }
+        IOC_QUERY_BPF if !perfmon_capable(c) => Err(Errno::EPERM),
+        IOC_QUERY_BPF => Err(Errno::EINVAL),
+        _ => {
+            let attr = copy_attr(c, argument)?;
+            if attr.kind == event.attr.kind {
+                Err(Errno::EOPNOTSUPP)
+            } else {
+                Err(Errno::EINVAL)
+            }
+        }
+    }
 }
 
 /// Whether `file` is an event's (`perf_fops`), which takes `O_ASYNC`.

@@ -497,8 +497,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   設定しません。マッピングの
   確認と置き場所の確認の両方が失敗するときは、ここではマッピングの確認のエラーに
   なります。cgroup の
-  モード（`PERF_FLAG_PID_CGROUP`）は `EBADF` です。ioctl の `SET_FILTER`、`SET_BPF`、
-  `QUERY_BPF`、`MODIFY_ATTRIBUTES` は `ENOTTY` です。`remove_on_exec` は、
+  モード（`PERF_FLAG_PID_CGROUP`）は `EBADF` です。`remove_on_exec` は、
   Linux master が 7.2 から（037a3c43edfb）するように、イベントをグループから外し、そうした
   イベントは新しいグループを率いられません（`ENODEV`、fa091f46c383）。テストのマシンの
   Linux 7.0 はグループに残し、リーダーとしても受け付けるので、これらは単体テストだけで

@@ -5287,7 +5287,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   小さすぎると `ENOSPC` です。グループのメンバーはリーダーと同じタスク、CPU、クロックで、
   pinned でも exclusive でもないこと（`EINVAL`）が要り、リーダーが有効な間だけ数えます。
   ioctl は `PERF_EVENT_IOC_ENABLE`、`DISABLE`、`RESET`（イベントか、`PERF_IOC_FLAG_GROUP`
-  ならそのグループ）と `PERF_EVENT_IOC_ID` があり、サンプリングしないイベントでは `PERIOD`
+  ならそのグループ）と `PERF_EVENT_IOC_ID` があります。`SET_FILTER`、`SET_BPF`、`QUERY_BPF`、
+  `MODIFY_ATTRIBUTES` は、トレースポイント、アドレスフィルターのあるイベント、
+  `BPF_PROG_TYPE_PERF_EVENT` の BPF プログラム、ブレークポイントだけが受け取るもので、Linux と
+  同じく引数を確かめてから、ソフトウェアのイベントでの Linux と同じく断ります。読めない
+  フィルターの文字列は `EFAULT`、1 ページを超えるものは `EINVAL`、それから `EINVAL` です。ない
+  記述子は `EBADF`、BPF プログラムでないものは `EINVAL`、それから `EINVAL` です。`QUERY_BPF` は
+  `CAP_PERFMON` も `CAP_SYS_ADMIN` もなければ `EPERM`、それから `EINVAL` です。新しい属性は
+  `perf_event_open` と同じく確かめ、それから種類が違えば `EINVAL`、同じなら `EOPNOTSUPP` です。
+  サンプリングしないイベントでは `PERIOD`
   は `EINVAL` で、サンプリングするイベントには新しい周期（`freq` なら新しい頻度）を
   与え、周期は初めからになります。`REFRESH` は、サンプリングしないか、新しい
   タスクが引き継ぐイベントでは `EINVAL` で、そうでなければその数だけオーバーフローを

@@ -22,6 +22,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -98,6 +99,10 @@ struct attr {
 #define IOC_SET_OUTPUT _IO('$', 5)
 #define IOC_ID _IOR('$', 7, uint64_t *)
 #define IOC_FLAG_GROUP 1
+#define IOC_SET_FILTER _IOW('$', 6, char *)
+#define IOC_SET_BPF _IOW('$', 8, uint32_t)
+#define IOC_QUERY_BPF _IOWR('$', 10, void *)
+#define IOC_MODIFY_ATTRIBUTES _IOW('$', 11, void *)
 
 #define FLAG_FD_NO_GROUP 1
 #define FLAG_FD_OUTPUT 2
@@ -345,6 +350,35 @@ static int case_counts(void) {
     close(id_fd);
     say("write %ld", TRY(write(fd, values, 8)));
     say("unknown ioctl %ld", TRY(ioctl(fd, _IO('$', 99), 0)));
+    /* What only a tracepoint, an address filter, a BPF perf-event program or
+       a breakpoint takes: a software event checks the argument and refuses. */
+    static char long_filter[4097];
+    memset(long_filter, 'a', 4096);
+    say("filter %ld unreadable %ld too long %ld", TRY(ioctl(fd, IOC_SET_FILTER, "")),
+        TRY(ioctl(fd, IOC_SET_FILTER, NULL)), TRY(ioctl(fd, IOC_SET_FILTER, long_filter)));
+    int not_bpf[2];
+    if (pipe(not_bpf)) return 1;
+    say("bpf no fd %ld not a program %ld", TRY(ioctl(fd, IOC_SET_BPF, -1)),
+        TRY(ioctl(fd, IOC_SET_BPF, not_bpf[0])));
+    close(not_bpf[0]);
+    close(not_bpf[1]);
+    uint64_t query[2] = {0, 0};
+    say("query bpf %ld", TRY(ioctl(fd, IOC_QUERY_BPF, query)));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(80);
+        say("query bpf as nobody %ld", TRY(ioctl(fd, IOC_QUERY_BPF, query)));
+        fflush(stdout);
+        _exit(0);
+    }
+    int child_status = 0;
+    waitpid(child, &child_status, 0);
+    struct attr same = software(1), other = software(1);
+    other.type = 0;
+    say("modify same %ld other type %ld unreadable %ld", TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &same)),
+        TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &other)), TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, NULL)));
     say("refresh %ld", TRY(ioctl(fd, IOC_REFRESH, 1)));
     uint64_t period = 1000;
     say("period %ld", TRY(ioctl(fd, IOC_PERIOD, &period)));

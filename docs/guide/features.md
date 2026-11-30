@@ -6208,7 +6208,17 @@ kernel.
   clock, and neither pinned nor exclusive (`EINVAL`); it counts only while
   its leader is enabled. The ioctls `PERF_EVENT_IOC_ENABLE`, `DISABLE` and
   `RESET`, each of the event or with `PERF_IOC_FLAG_GROUP` of its group,
-  and `PERF_EVENT_IOC_ID` are there; `PERIOD` is `EINVAL` for an event
+  and `PERF_EVENT_IOC_ID` are there. `SET_FILTER`, `SET_BPF`, `QUERY_BPF`
+  and `MODIFY_ATTRIBUTES`, which only a tracepoint, an event with address
+  filters, a BPF program of `BPF_PROG_TYPE_PERF_EVENT` or a breakpoint
+  takes, check their argument as Linux's do and then refuse, as Linux's do
+  for a software event: a filter string it cannot read is `EFAULT` and one
+  past a page `EINVAL`, then `EINVAL`; a descriptor that is not there is
+  `EBADF` and one that is no BPF program `EINVAL`, then `EINVAL`;
+  `QUERY_BPF` is `EPERM` without `CAP_PERFMON` or `CAP_SYS_ADMIN`, then
+  `EINVAL`; and new attributes are checked as `perf_event_open` checks
+  them, then `EINVAL` for another type and `EOPNOTSUPP` for the event's own.
+  `PERIOD` is `EINVAL` for an event
   that does not sample, and gives a sampling event a new period (or with
   `freq` a new frequency) that starts over; `REFRESH` is `EINVAL` for an
   event that does not sample or that new tasks inherit, and else allows

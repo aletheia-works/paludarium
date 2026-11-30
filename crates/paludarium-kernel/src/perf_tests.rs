@@ -380,6 +380,26 @@ fn id_needs_a_writable_address_and_other_requests_are_enotty() {
 }
 
 #[test]
+fn filters_bpf_and_new_attributes_are_checked_then_refused() {
+    let (mut k, mut t, m) = setup();
+    let fd = open(&mut k, &mut t, &m, &Spec::default(), -1);
+    let mut ioctl = |request: u64, argument: u64| {
+        syscall(&mut k, &mut t, &m, IOCTL, [fd, request, argument, 0, 0, 0])
+    };
+    m.write(GuestAddr(OUT), b"\0").unwrap();
+    // SET_FILTER: the string, then no filter a software event takes.
+    assert_eq!(ioctl(0x4008_2406, UNMAPPED), errno(Errno::EFAULT));
+    assert_eq!(ioctl(0x4008_2406, OUT), errno(Errno::EINVAL));
+    // SET_BPF: the program's descriptor first.
+    assert_eq!(ioctl(0x4004_2408, u64::from(u32::MAX)), errno(Errno::EBADF));
+    assert_eq!(ioctl(0x4004_2408, fd), errno(Errno::EINVAL));
+    // QUERY_BPF: no tracepoint, for one who may ask.
+    assert_eq!(ioctl(0xc008_240a, OUT), errno(Errno::EINVAL));
+    // MODIFY_ATTRIBUTES: the attributes, then nothing to modify.
+    assert_eq!(ioctl(0x4008_240b, UNMAPPED), errno(Errno::EFAULT));
+}
+
+#[test]
 fn the_descriptor_takes_no_write_seek_or_truncate() {
     let (mut k, mut t, m) = setup();
     let fd = open(&mut k, &mut t, &m, &Spec::default(), -1);

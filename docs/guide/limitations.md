@@ -464,8 +464,10 @@ verified.
   `clock_getres`, `nanosleep`'s remaining time, `getitimer` and
   `setitimer`, `timer_gettime` and `timer_settime`, `timerfd_gettime` and
   `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
-  `select` and `recvmmsg` write back, and the host terminal's `TCGETS` and
-  `TIOCGWINSZ` are copied up to that page too, and `gettimeofday`, `time`
+  `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
+  `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
+  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`) and `F_GETOWN_EX`'s
+  `f_owner_ex` are copied up to that page too, and `gettimeofday`, `time`
   and `getcpu` write each field whole or not at all, as `put_user` does.
   Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
   `wait4`, `uname` and the like), write their output whole or not at all,

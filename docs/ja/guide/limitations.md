@@ -386,7 +386,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
   `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
-  構造体も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
+  構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
+  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex` も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
   フィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
   （`stat`、`statx`、`getrusage`、`wait4`、`uname` など）は、出力を丸ごと書くか何も書かないので、
   フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。

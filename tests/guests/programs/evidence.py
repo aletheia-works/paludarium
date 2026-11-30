@@ -32,13 +32,7 @@ COREUTILS_LICENSE_SUFFIX = (
 # until the pinned aube release no longer locks the crate, with the reason its
 # ignore entry gives. source-lock.json lists the same; scripts/bump-pins.py
 # drops an entry from both when a release's Cargo.lock no longer has its crate.
-ADVISORY_EXCEPTIONS = [
-    {
-        "id": "RUSTSEC-2026-0592",
-        "crate": "url@2.5.8",
-        "reason": "through hickory-net, hickory-resolver and reqwest; fixed in url 2.5.9",
-    },
-]
+ADVISORY_EXCEPTIONS = []
 # The root policy's empty advisory ignore list, which the guest policy fills.
 ROOT_IGNORE = b"ignore = []\n"
 LICENSE_SUFFIX = (

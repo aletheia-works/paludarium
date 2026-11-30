@@ -680,7 +680,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`MULTISHOT_MAX_RETRY`）続くとキューに戻し、ほかのタスクワークを先に動かします。
   `IORING_RECVSEND_FIXED_BUF` を付けた送受信は、差分テストを走らせるカーネルである Linux 7.0 と
   同じく `EINVAL` です。Linux master は登録したバッファーのバイトを動かします。テストを走らせる
-  カーネルが追いつけば master に合わせます。送信のアドレスは実行するときに読み直します。
+  カーネルが追いつけば master に合わせます。送信と bind のアドレスは実行するときに読み直すので、リンクで前にある要求がそこへ書くと変わります。
   `MSG_WAITALL` の `IORING_OP_RECV` は、置き場のない補助データではリンクを失敗させません
   （Linux では失敗します）。`IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを

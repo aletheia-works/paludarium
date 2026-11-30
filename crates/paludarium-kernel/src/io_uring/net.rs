@@ -435,7 +435,8 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
         Op::Connect { addr, len, raw, .. } => {
             *raw = crate::inet::read_raw(c, *addr, *len)?;
         }
-        // `bind`, as it issues, reads the same bytes again.
+        // `bind`, as it issues, reads them again (a limitation: Linux uses
+        // these bytes).
         &mut Op::Bind { addr, len } => {
             crate::inet::read_raw(c, addr, len)?;
         }

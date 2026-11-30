@@ -842,7 +842,8 @@ verified.
   `IORING_RECVSEND_FIXED_BUF` is `EINVAL`, as on Linux 7.0, the kernel the
   differential tests run on; Linux master moves the bytes of a registered
   buffer. This follows master once the test runners' kernel does. A
-  send's address is read again as it runs, and an `IORING_OP_RECV` with
+  send's or a bind's address is read again as it runs, so a request before
+  it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room
   for, as Linux's does. An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux

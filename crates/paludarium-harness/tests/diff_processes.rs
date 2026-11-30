@@ -561,6 +561,7 @@ mod linux {
         invalid_wait => ("invalid-wait", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_options => ("ip-options", "ip-options", root),
+        ip_ttl => ("ip-ttl", "ip-options", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
         // Sets up keyrings as root and becomes other users.

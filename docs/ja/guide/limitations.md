@@ -376,10 +376,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
   ときだけです。`msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
-  プローブ、バッファーリングの状態、登録したリングの記述子も同じです。Linux が一度に書く値
-  （`put_user`）、たとえば `msgrcv` の型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、
-  Linux でもここでも丸ごと書くか何も書かないかです。パイプと通常のファイル
-  （`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
+  プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
+  通知、`UFFDIO_API` の返答も同じです。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
+  `mq_timedreceive` の優先度、`io_setup` のコンテキスト、`lsm_list_modules` の ID、
+  `UFFDIO_REGISTER` の ioctl は、Linux でもここでも丸ごと書くか何も書かないかです。パイプと
+  通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
   変えません。何も書けないとき、大きさ 0 の `/proc` のファイルは残りがあるかを知るために 1 バイト

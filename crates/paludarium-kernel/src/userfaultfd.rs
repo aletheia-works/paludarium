@@ -1087,11 +1087,14 @@ fn validate(start: u64, len: u64, min: u64) -> Result<(), Errno> {
 /// fails. A context takes its features once (`EINVAL`).
 fn api(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [api, mut features, _] = words::<3>(c, arg)?;
+    // Both copy-outs are `copy_to_user`: what fits before a fault is
+    // written.
     let fail = |c: &Context<'_>, error: Errno| {
-        c.mem
-            .write(GuestAddr(arg), &[0; 24])
-            .map_err(|_| Errno::EFAULT)
-            .and(Err(error))
+        Err(if c.copy_out(arg, &[0; 24]) < 24 {
+            Errno::EFAULT
+        } else {
+            error
+        })
     };
     if api != API {
         return fail(c, Errno::EINVAL);
@@ -1109,9 +1112,9 @@ fn api(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errn
     reply[..8].copy_from_slice(&API.to_le_bytes());
     reply[8..16].copy_from_slice(&FEATURES.to_le_bytes());
     reply[16..].copy_from_slice(&API_IOCTLS.to_le_bytes());
-    c.mem
-        .write(GuestAddr(arg), &reply)
-        .map_err(|_| Errno::EFAULT)?;
+    if c.copy_out(arg, &reply) < reply.len() {
+        return Err(Errno::EFAULT);
+    }
     if context
         .features
         .compare_exchange(

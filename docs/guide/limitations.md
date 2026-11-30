@@ -440,21 +440,25 @@ verified.
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, the data, addresses
-  and control messages of their `recv`, `recvfrom` and `recvmsg`,
-  `get_mempolicy`'s node mask (its zeros past the machine's nodes first),
+  and control messages of their `recv`, `recvfrom` and `recvmsg`, inet
+  sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
+  node mask (its zeros past the machine's nodes first),
   the statuses of `move_pages` without nodes (16 at a time), and the lock
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
   part. So do the messages of `msgrcv` and `mq_timedreceive`, the
   structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
-  `mq_getsetattr`, aio's events, and io_uring's setup parameters, probe,
-  buffer ring status and registered ring descriptors. The values Linux
-  stores in one go (`put_user`), such as `msgrcv`'s type,
-  `mq_timedreceive`'s priority and `io_setup`'s context, are written whole
-  or not at all there and here alike. So do `read`, `readv`, `pread64` and
-  `preadv` of a pipe or a regular file, `/proc`'s included, giving the bytes copied and
-  moving the file position by them alone; a seq file keeps the rest for the
+  `mq_getsetattr`, aio's events, io_uring's setup parameters, probe,
+  buffer ring status and registered ring descriptors, seccomp's
+  notification sizes and received notifications, and `UFFDIO_API`'s
+  reply. The values Linux stores in one go (`put_user`), such as
+  `msgrcv`'s type, `mq_timedreceive`'s priority, `io_setup`'s context,
+  `lsm_list_modules`' IDs and `UFFDIO_REGISTER`'s ioctls, are written
+  whole or not at all there and here alike. So do `read`, `readv`,
+  `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
+  giving the bytes copied and moving the file position by them alone; a
+  seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
   `EFAULT` before reading and keep their position. When nothing fits, a
   `/proc` file of size 0 reads one byte to learn whether any is left and
@@ -473,11 +477,14 @@ verified.
   `wait4`, `uname` and the like), write their output whole or not at all,
   so one that faults leaves the part before the fault unwritten, where
   Linux has written it.
-- **An AF_UNIX stream read that faults**: Linux keeps a large send in
-  several buffers (`unix_stream_sendmsg`), and a read that faults in one
+- **A socket read that faults**: Linux keeps a large AF_UNIX stream send
+  in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
   whole send. `read` and `readv` of an AF_UNIX socket copy out whole or not
-  at all.
+  at all. TCP data waiting to be read counts as one segment, as loopback's
+  small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
+  none of it, where Linux takes the segments it did not join before the
+  one the fault is in.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches

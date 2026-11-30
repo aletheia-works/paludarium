@@ -936,6 +936,49 @@ static int case_inet(void) {
     return WEXITSTATUS(status);
 }
 
+/* A pseudo-terminal's and a file's structs that run into an unmapped
+ * page: the termios, termio, winsize and f_owner_ex are one copy_to_user
+ * each, written up to the page; an int is one put_user, whole or not at
+ * all. */
+static int case_tty(void) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return 117;
+    char *end = edge();
+    long termios = result(ioctl(master, 0x5401, end - 8)); /* TCGETS */
+    int termios_flags = !untouched(end - 8, 8);
+    memset(end - 8, 0xaa, 8);
+    long termios2 = result(ioctl(master, 0x802c542a, end - 8)); /* TCGETS2 */
+    int termios2_flags = !untouched(end - 8, 8);
+    memset(end - 8, 0xaa, 8);
+    long termio = result(ioctl(master, 0x5405, end - 8)); /* TCGETA */
+    printf("tcgets part=%ld wrote=%d tcgets2 part=%ld wrote=%d tcgeta part=%ld wrote=%d\n",
+           termios, termios_flags, termios2, termios2_flags, termio, !untouched(end - 8, 8));
+    /* Rows and columns in the page, the pixel sizes past it. */
+    unsigned short size[4] = {24, 80, 1, 2};
+    if (ioctl(master, 0x5414, size)) return 118; /* TIOCSWINSZ */
+    memset(end - 4, 0xaa, 4);
+    long window = result(ioctl(master, 0x5413, end - 4)); /* TIOCGWINSZ */
+    printf("tiocgwinsz part=%ld wrote=%d\n", window, !memcmp(end - 4, size, 4));
+    /* The locked termios, all clear, from its flags. */
+    memset(end - 8, 0xaa, 8);
+    long locked = result(ioctl(master, 0x5456, end - 8)); /* TIOCGLCKTRMIOS */
+    printf("tiocglcktrmios part=%ld zero=%d\n", locked, zeros(end - 8, 8));
+    /* The pty's number straddles the page: it is not written. */
+    memset(end - 2, 0xaa, 2);
+    long number = result(ioctl(master, 0x80045430, end - 2)); /* TIOCGPTN */
+    printf("tiocgptn part=%ld untouched=%d\n", number, untouched(end - 2, 2));
+    close(master);
+    /* F_GETOWN_EX of a file with no owner: its type, 0, then the fault. */
+    int fds[2];
+    if (pipe(fds)) return 119;
+    memset(end - 4, 0xaa, 4);
+    long owner = result(fcntl(fds[0], 16, end - 4)); /* F_GETOWN_EX */
+    printf("f_getown_ex part=%ld zero=%d\n", owner, zeros(end - 4, 4));
+    close(fds[0]);
+    close(fds[1]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
@@ -949,6 +992,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
+    if (!strcmp(mode, "copy-out-tty")) return case_tty();
     if (!strcmp(mode, "copy-out-inet")) return case_inet();
     return 99;
 }

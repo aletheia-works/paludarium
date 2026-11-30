@@ -2738,10 +2738,22 @@ kernel.
   one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
   a directory (`ENOTDIR`) whose mount is in the caller's namespace
   (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
-  `umount2` takes it away again. Its files are the kernel's own `/proc`'s
-  ([limitations](./limitations)), `statfs` gives `PROC_SUPER_MAGIC`, and
-  mountinfo and mounts list it with its source (`none` without one), its
-  flags and `rw`.
+  `umount2` takes it away again. Each mount is a superblock of its own,
+  with a device of its own, as Linux's `proc_get_tree` makes one every
+  time, and shows the PID namespace of the process that mounted it
+  (`proc_init_fs_context`): its processes, by their numbers there, in
+  their order; `/proc/<n>` and its `task/<n>` by those numbers;
+  `self` and `thread-self` as the reader's numbers there (`ENOENT` for a
+  reader outside it); and those numbers in `status` (`Pid`, `Tgid`,
+  `PPid`, `TracerPid`, the `NS*` lines from that namespace's level), `stat`
+  (with the parent, group, session and terminal's group outside it as 0),
+  `children` and the thread links. Its other files are the kernel's own
+  `/proc`'s. A descriptor opened through it keeps that view, for a read, a
+  listing, `fstat` and a lookup from it, as does a bind mount of a file
+  in it, which mountinfo roots at its name there; its links, `getcwd` and
+  `/proc/self/cwd` name the places through the mount. `statfs` gives
+  `PROC_SUPER_MAGIC`, and mountinfo and mounts list it with its source
+  (`none` without one), its flags and `rw`.
 
 - `mount` with `MS_BIND` makes a bind mount, after the same checks up to
   `CAP_SYS_ADMIN`, as Linux's `do_loopback`: a source (`EINVAL` for none or
@@ -3140,11 +3152,12 @@ kernel.
   `TIOCGPGRP`, `TIOCSPGRP` and `TIOCGSID`; for `SCM_CREDENTIALS` and
   `SO_PEERCRED`; for `shmctl`'s process IDs and `semctl`'s `GETPID`; and
   for a core's. `kill(-1)`
-  signals the processes of the caller's namespace but its init. `/proc`
-  shows the first namespace's IDs, as Linux's `/proc` mounted in it does,
-  and the `NStgid`, `NSpid`, `NSpgid` and `NSsid` lines of
-  `/proc/<pid>/status` give a task's IDs there and in each namespace below
-  it down to its own (0 for a group or session outside one). `clone3`'s
+  signals the processes of the caller's namespace but its init. The
+  kernel's own `/proc` shows the first namespace's IDs, as Linux's `/proc`
+  mounted in it does, and a proc file system `mount` made those of the
+  namespace it was mounted in (below); the `NStgid`, `NSpid`, `NSpgid` and
+  `NSsid` lines of `/proc/<pid>/status` give a task's IDs there and in each
+  namespace below it down to its own (0 for a group or session outside one). `clone3`'s
   `set_tid` gives the numbers a child takes, one for each namespace from
   its own out, as Linux's `alloc_pid` checks them: `EINVAL` for more numbers
   than namespaces, for one below 1 or from that namespace's `pid_max` on,

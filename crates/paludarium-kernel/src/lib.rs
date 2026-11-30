@@ -94,6 +94,7 @@ mod page_cache;
 mod pagemap_scan;
 mod perf;
 mod proc;
+mod proc_mounts;
 mod proc_net;
 mod process_vm;
 mod processes;
@@ -2778,6 +2779,8 @@ impl Kernel {
         next
     }
     fn system_call(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
+        // Each call starts on the kernel's own `/proc` ([`proc_mounts`]).
+        proc_mounts::reset();
         self.sync_actions(thread);
         self.group.take_landlock(&mut thread.state.credentials);
         thread.state.no_new_privs |= self.group.no_new_privs();

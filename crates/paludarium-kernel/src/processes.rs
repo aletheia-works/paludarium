@@ -3873,11 +3873,10 @@ impl Kernel {
         let resource = usize::try_from(resource as u32).map_err(|_| Errno::EINVAL)?;
         let sender = thread.state.credentials.task_ids();
         let (soft, hard) = self.processes.limit(sender, own, named, resource, new)?;
+        // The old limits are one `copy_to_user`, up to the page that faults.
         if old != 0 {
-            mem.write_u64(GuestAddr(old), soft)
-                .map_err(|_| Errno::EFAULT)?;
-            mem.write_u64(GuestAddr(old + 8), hard)
-                .map_err(|_| Errno::EFAULT)?;
+            let bytes = [soft.to_le_bytes(), hard.to_le_bytes()].concat();
+            crate::syscalls::copy_whole(mem, old, &bytes)?;
         }
         Ok(0)
     }
@@ -4395,9 +4394,10 @@ impl Kernel {
                     mem.write(GuestAddr(a[1]), &raw.to_le_bytes())
                         .map_err(|_| Errno::EFAULT)?;
                 }
+                // The status is a `put_user`, whole or not at all; the
+                // rusage one `copy_to_user`, up to the page that faults.
                 if a[3] != 0 {
-                    mem.write(GuestAddr(a[3]), &crate::syscalls::rusage(usage))
-                        .map_err(|_| Errno::EFAULT)?;
+                    crate::syscalls::copy_whole(mem, a[3], &crate::syscalls::rusage(usage))?;
                 }
                 return Ok(u64::from(pid));
             }
@@ -4450,8 +4450,7 @@ impl Kernel {
         if let Ok(Some((_, _, usage, _))) = found
             && a[4] != 0
         {
-            mem.write(GuestAddr(a[4]), &crate::syscalls::rusage(usage))
-                .map_err(|_| Errno::EFAULT)?;
+            crate::syscalls::copy_whole(mem, a[4], &crate::syscalls::rusage(usage))?;
         }
         if a[2] != 0 {
             let (signo, code, pid, uid, status) = match found {
@@ -4470,9 +4469,13 @@ impl Kernel {
                 Ok(Some((pid, ChildEvent::Continued, _, uid))) => (17, 6, pid, uid, 18),
                 _ => (0, 0, 0, 0, 0),
             };
-            let mut info = [0; 28];
+            // Each field is an `unsafe_put_user` of its own, in this order,
+            // whole or not at all, after a range check of the whole
+            // siginfo; the bytes between them are left as they were.
+            crate::sockets::access_ok_u64(a[2], 128)?;
             for (at, value) in [
                 (0, signo),
+                (4, 0),
                 (8, code),
                 (16, pid as i32),
                 (
@@ -4485,10 +4488,9 @@ impl Kernel {
                 ),
                 (24, status),
             ] {
-                info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                mem.write(GuestAddr(a[2] + at), &value.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
             }
-            mem.write(GuestAddr(a[2]), &info)
-                .map_err(|_| Errno::EFAULT)?;
         }
         found.map(|_| 0)
     }

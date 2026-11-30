@@ -450,20 +450,21 @@ verified.
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
-  part. So do the messages of `msgrcv` and `mq_timedreceive`, the
-  structures of `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and
-  `mq_getsetattr`, aio's events, io_uring's setup parameters, probe,
-  buffer ring status and registered ring descriptors, seccomp's
-  notification sizes and received notifications, `UFFDIO_API`'s reply, the
-  ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read` and `readv`,
-  which are then `EFAULT`, after `ENOSPC` for a buffer smaller than the
-  read format, before the buffer is looked at. The values Linux stores in one go (`put_user`), such as
-  `msgrcv`'s type, `mq_timedreceive`'s priority, `io_setup`'s context,
-  `lsm_list_modules`' IDs and `UFFDIO_REGISTER`'s ioctls, are written
-  whole or not at all there and here alike. So do `read`, `readv`,
-  `pread64` and `preadv` of a pipe or a regular file, `/proc`'s included,
-  giving the bytes copied and moving the file position by them alone; a
-  seq file keeps the rest for the
+  part. So do `keyctl`'s `READ`, `DESCRIBE` and `CAPABILITIES` (whose zeros
+  after the capabilities come second), the messages of `msgrcv` and
+  `mq_timedreceive`, the structures of `msgctl`, `semctl` (with `GETALL`'s
+  values), `shmctl` and `mq_getsetattr`, aio's events, io_uring's setup
+  parameters, probe, buffer ring status and registered ring descriptors,
+  seccomp's notification sizes and received notifications, `UFFDIO_API`'s
+  reply, the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read` and
+  `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller than
+  the read format, before the buffer is looked at. The values Linux stores
+  in one go (`put_user`), such as `msgrcv`'s type, `mq_timedreceive`'s
+  priority, `io_setup`'s context, `lsm_list_modules`' IDs and
+  `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there and here
+  alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or a
+  regular file, `/proc`'s included, giving the bytes copied and moving the
+  file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
   `EFAULT` before reading and keep their position. When nothing fits, a
   `/proc` file of size 0 reads one byte to learn whether any is left and
@@ -475,13 +476,16 @@ verified.
   `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
   `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
-  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`) and `F_GETOWN_EX`'s
-  `f_owner_ex` are copied up to that page too, and `gettimeofday`, `time`
-  and `getcpu` write each field whole or not at all, as `put_user` does.
-  Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
-  `wait4`, `uname` and the like), write their output whole or not at all,
-  so one that faults leaves the part before the fault unwritten, where
-  Linux has written it.
+  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
+  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
+  `wait4` and `waitid`, `capget`'s sets and `gettimeofday`'s timezone are
+  copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
+  `wait4`'s status, `waitid`'s siginfo fields (leaving the bytes between
+  them), `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write
+  each field whole or not at all, as `put_user` does. Other kinds of file,
+  and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
+  like), write their output whole or not at all, so one that faults leaves
+  the part before the fault unwritten, where Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
@@ -1132,11 +1136,17 @@ verified.
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **proc file systems, in part**: a proc file system mounted with `mount`
-  shows the kernel's own `/proc`: the first PID namespace's IDs whatever
-  the PID namespace of the process that mounted it, where Linux shows the
-  IDs, the processes and `self` of that namespace, and its files are on
-  `/proc`'s device, where each of Linux's has a device of its own.
+- **proc file systems, in part**: a pidfd's `fdinfo` gives its `Pid` and
+  `NSpid` from the first PID namespace through any proc file system, where
+  Linux takes them from that of the proc file system the `fdinfo` file is
+  in. Landlock checks a file of a proc file system mounted elsewhere, or
+  of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
+  a rule on the mount's directory does not reach it. A call that takes two
+  paths or descriptors, one through a proc file system `mount` made, reads
+  the other through that file system's view too (which can only matter
+  where both are in `/proc`, which most such calls refuse). The device a
+  proc file system `mount` made has stays taken once it is unmounted,
+  where Linux frees it for the next.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts; any other type is `ENODEV`, as from a
   kernel without it, and so is `fsopen` of `proc`. A proc file system may

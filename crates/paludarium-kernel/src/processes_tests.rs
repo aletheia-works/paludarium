@@ -6354,6 +6354,185 @@ mod pid_namespaces {
     fn kill(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, target: u64, number: u64) -> u64 {
         syscall(k, t, m, 62, [target, number, 0, 0, 0, 0])
     }
+    /// The text of the file at `path`, or the error.
+    fn text(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &str) -> Result<String, u64> {
+        m.write(GuestAddr(DATA), format!("{path}\0").as_bytes())
+            .unwrap();
+        let fd = syscall(k, t, m, 2, [DATA, 0, 0, 0, 0, 0]);
+        if fd >= 1 << 20 {
+            return Err(fd);
+        }
+        let count = syscall(k, t, m, 0, [fd, DATA + 1024, 2048, 0, 0, 0]);
+        syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]);
+        let mut bytes = vec![0; count as usize];
+        m.read(GuestAddr(DATA + 1024), &mut bytes).unwrap();
+        Ok(String::from_utf8(bytes).unwrap())
+    }
+    /// The device of the file at `path` (`st_dev`).
+    fn device(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &str) -> u64 {
+        m.write(GuestAddr(DATA), format!("{path}\0").as_bytes())
+            .unwrap();
+        assert_eq!(
+            syscall(k, t, m, 4, [DATA, DATA + 3072, 0, 0, 0, 0]),
+            0,
+            "{path}"
+        );
+        m.read_u64(GuestAddr(DATA + 3072)).unwrap()
+    }
+    /// A proc file system mounted in a PID namespace shows that namespace:
+    /// its processes by their numbers there, `self` as the reader's number
+    /// there (none for a reader outside), and the IDs in `status` and `stat`
+    /// as it numbers them; each mount has a device of its own. The kernel's
+    /// own `/proc` stays the first namespace's.
+    #[test]
+    fn a_proc_file_system_shows_the_pid_namespace_it_was_mounted_in() {
+        let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
+        for dir in ["/tmp/pp", "/tmp/pq"] {
+            im.write(GuestAddr(DATA), format!("{dir}\0").as_bytes())
+                .unwrap();
+            assert_eq!(
+                syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]),
+                0
+            );
+        }
+        let mount = |i: &mut Kernel, it: &mut Thread, im: &AddressSpace, dir: &str| {
+            im.write(GuestAddr(DATA), b"proc\0").unwrap();
+            im.write(GuestAddr(DATA + 64), format!("{dir}\0").as_bytes())
+                .unwrap();
+            syscall(i, it, im, 165, [DATA, DATA + 64, DATA, 0, 0, 0])
+        };
+        assert_eq!(mount(&mut i, &mut it, &im, "/tmp/pp"), 0);
+        assert_eq!(mount(&mut i, &mut it, &im, "/tmp/pq"), 0);
+        let global = it.tid;
+        assert_ne!(global, 1);
+        // Inside: the init is 1, its parent outside 0.
+        assert_eq!(
+            link(&mut i, &mut it, &im, "/tmp/pp/self"),
+            Ok(b"1".to_vec())
+        );
+        let status = text(&mut i, &mut it, &im, "/tmp/pp/self/status").unwrap();
+        for line in [
+            "Tgid:\t1\n",
+            "Pid:\t1\n",
+            "PPid:\t0\n",
+            "NStgid:\t1\n",
+            "NSpid:\t1\n",
+        ] {
+            assert!(status.contains(line), "{line:?} in {status}");
+        }
+        let stat = text(&mut i, &mut it, &im, "/tmp/pp/1/stat").unwrap();
+        assert!(stat.starts_with("1 ("), "{stat}");
+        assert_eq!(stat.split(' ').nth(3), Some("0"), "{stat}");
+        assert_eq!(
+            text(&mut i, &mut it, &im, &format!("/tmp/pp/{global}/status")),
+            Err(e(Errno::ENOENT))
+        );
+        // The kernel's own `/proc` shows the first namespace's IDs.
+        assert_eq!(
+            link(&mut i, &mut it, &im, "/proc/self"),
+            Ok(global.to_string().into_bytes())
+        );
+        // Outside the namespace, the mount has no `self`; its 1 is the init.
+        assert_eq!(
+            link(&mut k, &mut t, &m, "/tmp/pp/self"),
+            Err(e(Errno::ENOENT))
+        );
+        let init = text(&mut k, &mut t, &m, "/tmp/pp/1/status").unwrap();
+        assert!(init.contains("Pid:\t1\n"), "{init}");
+        // Each mount is a device of its own.
+        let devices = [
+            device(&mut i, &mut it, &im, "/proc/self/status"),
+            device(&mut i, &mut it, &im, "/tmp/pp/self/status"),
+            device(&mut i, &mut it, &im, "/tmp/pq/self/status"),
+        ];
+        assert_ne!(devices[0], devices[1]);
+        assert_ne!(devices[1], devices[2]);
+        assert_eq!(device(&mut i, &mut it, &im, "/tmp/pp"), devices[1]);
+        // What the reader is shown names the places as it reached them.
+        let getcwd = |i: &mut Kernel, it: &mut Thread, im: &AddressSpace| {
+            let n = syscall(i, it, im, 79, [DATA + 2048, 256, 0, 0, 0, 0]);
+            let mut bytes = vec![0; n as usize - 1];
+            im.read(GuestAddr(DATA + 2048), &mut bytes).unwrap();
+            bytes
+        };
+        im.write(GuestAddr(DATA), b"/tmp/pp/1\0").unwrap();
+        assert_eq!(syscall(&mut i, &mut it, &im, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(getcwd(&mut i, &mut it, &im), b"/tmp/pp/1");
+        assert_eq!(
+            link(&mut i, &mut it, &im, "/proc/self/cwd"),
+            Ok(b"/tmp/pp/1".to_vec())
+        );
+        im.write(GuestAddr(DATA), b"/\0").unwrap();
+        assert_eq!(syscall(&mut i, &mut it, &im, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        im.write(GuestAddr(DATA), b"/tmp/pp/1\0").unwrap();
+        let dir = syscall(&mut i, &mut it, &im, 2, [DATA, 0o200000, 0, 0, 0, 0]);
+        assert!(dir < 1 << 20);
+        assert_eq!(syscall(&mut i, &mut it, &im, 81, [dir, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(getcwd(&mut i, &mut it, &im), b"/tmp/pp/1");
+        im.write(GuestAddr(DATA), b"status\0").unwrap();
+        let at = syscall(&mut i, &mut it, &im, 257, [dir, DATA, 0, 0, 0, 0]);
+        assert!(at < 1 << 20);
+        assert_eq!(
+            link(&mut i, &mut it, &im, &format!("/proc/self/fd/{at}")),
+            Ok(b"/tmp/pp/1/status".to_vec())
+        );
+        im.write(GuestAddr(DATA), b"/tmp/pp/self/status\0").unwrap();
+        let own = syscall(&mut i, &mut it, &im, 2, [DATA, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            link(&mut i, &mut it, &im, &format!("/proc/self/fd/{own}")),
+            Ok(b"/tmp/pp/1/status".to_vec())
+        );
+        // An absolute path from a descriptor there is the kernel's own
+        // `/proc`'s again, and a descriptor's link by the process's number
+        // there leads to its file.
+        let read_fd = |i: &mut Kernel, it: &mut Thread, im: &AddressSpace, fd: u64| {
+            let n = syscall(i, it, im, 0, [fd, DATA + 1024, 2048, 0, 0, 0]);
+            let mut bytes = vec![0; n as usize];
+            im.read(GuestAddr(DATA + 1024), &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        im.write(GuestAddr(DATA), b"/proc/self/status\0").unwrap();
+        let absolute = syscall(&mut i, &mut it, &im, 257, [dir, DATA, 0, 0, 0, 0]);
+        assert!(absolute < 1 << 20);
+        let own_status = read_fd(&mut i, &mut it, &im, absolute);
+        assert!(
+            own_status.contains(&format!("Pid:\t{global}\n")),
+            "{own_status}"
+        );
+        let by_number = text(&mut i, &mut it, &im, &format!("/tmp/pp/1/fd/{own}")).unwrap();
+        assert!(by_number.contains("Pid:\t1\n"), "{by_number}");
+        // A bind mount of a directory there is of that file system, rooted
+        // at the name it has there.
+        im.write(GuestAddr(DATA), b"/tmp/pb\0").unwrap();
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        im.write(GuestAddr(DATA + 64), b"/tmp/pp/1\0").unwrap();
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 165, [DATA + 64, DATA, 0, 4096, 0, 0]),
+            0
+        );
+        let mountinfo = text(&mut i, &mut it, &im, "/proc/self/mountinfo").unwrap();
+        let bound = mountinfo
+            .lines()
+            .find(|line| line.contains(" /tmp/pb "))
+            .unwrap();
+        assert!(bound.contains(" /1 /tmp/pb "), "{bound}");
+        assert!(!mountinfo.contains('\0'));
+        assert_eq!(device(&mut i, &mut it, &im, "/tmp/pb/status"), devices[1]);
+        assert_eq!(
+            text(&mut i, &mut it, &im, "/tmp/pb/status").unwrap(),
+            text(&mut i, &mut it, &im, "/tmp/pp/1/status").unwrap()
+        );
+        // procfs's type.
+        im.write(GuestAddr(DATA), b"/tmp/pp\0").unwrap();
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 137, [DATA, DATA + 3072, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(im.read_u64(GuestAddr(DATA + 3072)).unwrap(), 0x9fa0);
+    }
     /// The first process, after `unshare(CLONE_NEWPID)`, and the init of
     /// the new namespace, its first child.
     fn namespace() -> ((Kernel, Thread, AddressSpace), Process) {

@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -936,6 +937,102 @@ static int case_inet(void) {
     return WEXITSTATUS(status);
 }
 
+/* A child that exits with code at once. */
+static pid_t exiting(int code) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(code);
+    if (pid < 0) exit(114);
+    return pid;
+}
+
+/* Process and credential structs that run into an unmapped page:
+ * prlimit's old limits, the rusage of wait4 and waitid and capget's sets
+ * are one copy_to_user each, written up to the page; wait4's status,
+ * waitid's siginfo fields, get_robust_list, getresuid and getgroups put
+ * each field whole or not at all, in order. */
+static int case_ids(void) {
+    char *end = edge();
+    long limits = result(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, end - 8));
+    int soft = !untouched(end - 8, 8);
+    memset(end - 4, 0xaa, 4);
+    long old_limits = result(syscall(SYS_getrlimit, RLIMIT_NOFILE, end - 4));
+    printf("prlimit part=%ld wrote=%d getrlimit part=%ld wrote=%d\n", limits, soft, old_limits,
+           !untouched(end - 4, 4));
+    /* The status straddles the page: the child is reaped all the same. */
+    pid_t child = exiting(3);
+    memset(end - 2, 0xaa, 2);
+    long status_gone = result(syscall(SYS_wait4, child, end - 2, 0, NULL));
+    int status_untouched = untouched(end - 2, 2);
+    long again = result(syscall(SYS_wait4, child, NULL, 0, NULL));
+    printf("wait4 status=%ld untouched=%d again=%ld\n", status_gone, status_untouched, again);
+    /* The rusage runs into it: ru_utime comes, after the status. */
+    child = exiting(4);
+    int status = 0;
+    memset(end - 16, 0xaa, 16);
+    long usage = result(syscall(SYS_wait4, child, &status, 0, end - 16));
+    printf("wait4 rusage=%ld utime=%d status=%d\n", usage, !untouched(end - 16, 16),
+           WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    /* waitid's fields, each in turn up to si_uid at the page; the four
+     * bytes after si_code are left as they were. */
+    child = exiting(5);
+    memset(end - 20, 0xaa, 20);
+    long fields = result(syscall(SYS_waitid, P_PID, child, end - 20, WEXITED, NULL));
+    int signo, error, code, pid_seen;
+    memcpy(&signo, end - 20, 4);
+    memcpy(&error, end - 16, 4);
+    memcpy(&code, end - 12, 4);
+    memcpy(&pid_seen, end - 4, 4);
+    printf("waitid fields=%ld signo=%d errno=%d code=%d gap-untouched=%d pid=%d reaped=%d\n",
+           fields, signo, error, code, untouched(end - 8, 4), pid_seen == child,
+           result(syscall(SYS_waitid, P_PID, child, NULL, WEXITED | WNOHANG, NULL)) == -ECHILD);
+    /* Its rusage comes first: when it faults, the siginfo is not written. */
+    child = exiting(6);
+    char info[128];
+    memset(info, 0xaa, sizeof info);
+    long info_usage = result(syscall(SYS_waitid, P_PID, child, info, WEXITED, end - 16));
+    printf("waitid rusage=%ld info-untouched=%d\n", info_usage, untouched(info, sizeof info));
+    /* get_robust_list: the length, then the head, which straddles. */
+    long length = 0;
+    memset(end - 4, 0xaa, 4);
+    long robust = result(syscall(SYS_get_robust_list, 0, end - 4, &length));
+    printf("get_robust_list part=%ld len=%ld head-untouched=%d\n", robust, length,
+           untouched(end - 4, 4));
+    /* getresuid: the real ID, then the effective one straddles, and the
+     * saved one is not written. */
+    unsigned real = 0xaaaaaaaa, saved = 0xaaaaaaaa;
+    memset(end - 2, 0xaa, 2);
+    long ids = result(syscall(SYS_getresuid, &real, end - 2, &saved));
+    printf("getresuid part=%ld real=%d effective-untouched=%d saved-untouched=%d\n", ids,
+           real != 0xaaaaaaaa, untouched(end - 2, 2), saved == 0xaaaaaaaa);
+    /* capget's two sets, cut inside the first: its effective and
+     * permitted words come, the rest does not. */
+    struct {
+        unsigned version;
+        int pid;
+    } header = {0x20080522, 0};
+    memset(end - 8, 0xaa, 8);
+    long caps = result(syscall(SYS_capget, &header, end - 8));
+    printf("capget part=%ld wrote=%d\n", caps, !untouched(end - 8, 8));
+    /* getgroups: a put_user for each group, the first in the page and the
+     * second straddling it. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        gid_t two[2] = {1, 2};
+        if (setgroups(2, two)) _exit(115);
+        memset(end - 6, 0xaa, 6);
+        long groups = result(syscall(SYS_getgroups, 2, end - 6));
+        gid_t first;
+        memcpy(&first, end - 6, 4);
+        printf("getgroups part=%ld first=%u second-untouched=%d\n", groups, first,
+               untouched(end - 2, 2));
+        fflush(stdout);
+        _exit(0);
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) return 116;
+    return 0;
+}
+
 /* A pseudo-terminal's and a file's structs that run into an unmapped
  * page: the termios, termio, winsize and f_owner_ex are one copy_to_user
  * each, written up to the page; an int is one put_user, whole or not at
@@ -985,6 +1082,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-getdents")) return case_getdents();
     if (!strcmp(mode, "copy-out-getrandom")) return case_getrandom();
     if (!strcmp(mode, "copy-out-getsockopt")) return case_getsockopt();
+    if (!strcmp(mode, "copy-out-ids")) return case_ids();
     if (!strcmp(mode, "copy-out-read")) return case_read();
     if (!strcmp(mode, "copy-out-readlink")) return case_readlink();
     if (!strcmp(mode, "copy-out-recv")) return case_recv();

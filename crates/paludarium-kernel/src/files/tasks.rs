@@ -321,6 +321,7 @@ fn text(
     pins: &crate::perf::Events,
 ) -> Option<Vec<u8>> {
     let public = &task.public;
+    let seen = crate::proc_mounts::current();
     let (ignored, caught) = task.handled();
     Some(match entry {
         TaskEntry::Comm => crate::proc::render_comm(&public.name),
@@ -374,6 +375,7 @@ fn text(
             }
             bytes
         }
+        // Numbered as the proc file system it is read through numbers it.
         TaskEntry::Status => crate::proc::render_status(&crate::proc::Status {
             name: &public.name,
             umask: task.holds().then(|| public.files.umask()),
@@ -385,6 +387,7 @@ fn text(
             group_id: task.view.group_id,
             session: task.view.session,
             space: &task.view.space,
+            from: seen.as_ref().and_then(|view| view.space()),
             descriptors: task.holds().then(|| public.files.descriptors()),
             memory: task.memory().and_then(|memory| {
                 let mut lines = crate::proc::status_memory(memory, task.code())?;
@@ -435,18 +438,26 @@ fn render_stat(task: &Task, permitted: bool) -> Vec<u8> {
         .unwrap_or((0, 0));
     let threads = task.threads();
     let sched = task.view.group.sched(task.tid);
+    // Numbered as the proc file system it is read through numbers them, 0
+    // for one outside its PID namespace.
+    let shown = |id: u32| crate::files::shown_number(id).unwrap_or(id);
+    let (tty, foreground) = crate::pty::stat_fields(task.view.terminal.as_deref());
+    let foreground = match u32::try_from(foreground) {
+        Ok(id) if id != 0 => shown(id).cast_signed(),
+        _ => foreground,
+    };
     crate::proc::render_stat(&crate::proc::ProcessStat {
-        pid: task.tid,
+        pid: shown(task.tid),
         name: &task.public.name,
         state: task.state.0,
         // As root sees it: whether the task sleeps, though not for a
         // process of more than one thread as a whole.
         waiting: task.state.0 != 'R' && (task.thread || threads < 2),
         exit_signal: task.view.exit_signal,
-        parent: task.view.parent,
-        group: task.view.group_id,
-        session: task.view.session,
-        terminal: crate::pty::stat_fields(task.view.terminal.as_deref()),
+        parent: shown(task.view.parent),
+        group: shown(task.view.group_id),
+        session: shown(task.view.session),
+        terminal: (tty, foreground),
         // As `do_task_stat`: the process's, or for a path under `task` the
         // thread's own.
         cpu: if task.thread {
@@ -1093,11 +1104,14 @@ pub(super) fn children(
     (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
     let (weak, which) = at_read(processes, task);
+    // Numbered as the proc file system it was opened through numbers them.
+    let seen = crate::proc_mounts::current();
     let text: crate::proc::Text = std::sync::Arc::new(move || {
         let now = AtRead::find(&weak, which)?;
         let (pid, tid, _) = which;
         let mut text = String::new();
         for child in now.processes.children_of_thread(pid, tid) {
+            let child = seen.as_ref().map_or(child, |view| view.number(child));
             text.push_str(&format!("{child} "));
         }
         Ok(text.into_bytes())
@@ -1206,15 +1220,19 @@ pub(super) fn stat_file(
     owner: crate::proc::Owner,
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
     let (processes, which) = at_read(processes, task);
+    // Read as the proc file system it was opened through shows it.
+    let seen = crate::proc_mounts::current();
     let text: crate::proc::Text = std::sync::Arc::new(move || {
-        let now = AtRead::find(&processes, which)?;
-        let (_, reader) = crate::proc::caller();
-        let permitted = now.may_read();
-        let AtRead {
-            processes, view, ..
-        } = now;
-        let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-        Ok(render_stat(&task, permitted))
+        crate::proc_mounts::viewing(seen.clone(), || {
+            let now = AtRead::find(&processes, which)?;
+            let (_, reader) = crate::proc::caller();
+            let permitted = now.may_read();
+            let AtRead {
+                processes, view, ..
+            } = now;
+            let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
+            Ok(render_stat(&task, permitted))
+        })
     });
     std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner))
 }
@@ -1269,13 +1287,17 @@ pub(super) fn text_file(
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
     let (processes, which) = at_read(c.processes, task);
     let opener = c.process.credentials.user.clone();
+    // Read as the proc file system it was opened through shows it.
+    let seen = crate::proc_mounts::current();
     let text: crate::proc::Text = std::sync::Arc::new(move || {
-        let AtRead {
-            processes, view, ..
-        } = AtRead::find(&processes, which)?;
-        let (_, reader) = crate::proc::caller();
-        let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-        Ok(text(&task, entry, &opener, &processes.perf_events).unwrap_or_default())
+        crate::proc_mounts::viewing(seen.clone(), || {
+            let AtRead {
+                processes, view, ..
+            } = AtRead::find(&processes, which)?;
+            let (_, reader) = crate::proc::caller();
+            let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
+            Ok(text(&task, entry, &opener, &processes.perf_events).unwrap_or_default())
+        })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);
     // `comm` renames its thread when written, as Linux's `comm_write`;
@@ -1402,7 +1424,11 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
                     .and_then(|d| super::link_target(&holder(task).ok_or(Errno::ENOENT)?, &d)),
             );
         }
-        TaskEntry::ThreadLink => Some(format!("{}/task/{}", task.pid, task.tid).into_bytes()),
+        TaskEntry::ThreadLink => {
+            // By their numbers where the reader's `/proc` shows them.
+            let shown = |id: u32| crate::files::shown_number(id).unwrap_or(id);
+            Some(format!("{}/task/{}", shown(task.pid), shown(task.tid)).into_bytes())
+        }
         TaskEntry::NetLink => Some(b"self/net".to_vec()),
         TaskEntry::MountsLink => Some(b"self/mounts".to_vec()),
         TaskEntry::Exe => task.holds().then(|| task.view.group.executable()),
@@ -1651,9 +1677,11 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
             if !threads.contains(&task.pid) {
                 threads.insert(0, task.pid);
             }
+            // By their numbers where the reader's `/proc` shows them.
             listing(
                 threads
                     .into_iter()
+                    .filter_map(|tid| crate::files::shown_number(tid).filter(|&n| n != 0))
                     .map(|tid| (tid.to_string().into_bytes(), DT_DIR)),
             )
         }
@@ -1722,10 +1750,17 @@ pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
             names.push((name.to_vec(), kind));
         }
     }
+    // Through a proc file system `mount` made, the processes of its PID
+    // namespace, by their numbers there, in their order (`next_tgid`).
+    let mut pids: Vec<u32> = c
+        .processes
+        .pids()
+        .into_iter()
+        .filter_map(|pid| crate::files::shown_number(pid).filter(|&n| n != 0))
+        .collect();
+    pids.sort_unstable();
     names.extend(
-        c.processes
-            .pids()
-            .into_iter()
+        pids.into_iter()
             .map(|pid| (pid.to_string().into_bytes(), DT_DIR)),
     );
     listing(names)

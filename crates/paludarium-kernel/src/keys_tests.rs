@@ -516,3 +516,33 @@ fn quotas_stop_an_ordinary_user() {
         errno(Errno::EACCES)
     );
 }
+
+/// READ, DESCRIBE and CAPABILITIES into a buffer that runs into an
+/// unmapped page: each copy_to_user (and CAPABILITIES' clear_user) writes
+/// the bytes before the page, and the call is EFAULT.
+#[test]
+fn reads_descriptions_and_capabilities_copy_out_up_to_the_page_that_faults() {
+    let mut f = fixture();
+    let end = DATA + 0x10000;
+    let read = |f: &Fixture, at: u64, n: usize| {
+        let mut b = vec![0; n];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    assert!(serial(f.join(None)));
+    let k = f.add("user", "copy", b"0123456789abcdef", SESSION);
+    assert!(serial(k));
+    f.mem.write(GuestAddr(end - 8), &[0xee; 8]).unwrap();
+    assert_eq!(f.keyctl(&[11, k, end - 8, 16]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 8, 8), b"01234567");
+    f.mem.write(GuestAddr(end - 6), &[0xee; 6]).unwrap();
+    assert_eq!(f.keyctl(&[6, k, end - 6, 64]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 6, 6), b"user;0");
+    f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();
+    assert_eq!(f.keyctl(&[31, end - 4, 8]), errno(Errno::EFAULT));
+    let caps = crate::keys::CAPABILITIES;
+    assert_eq!(read(&f, end - 4, 4), [caps[0], caps[1], 0, 0]);
+    f.mem.write(GuestAddr(end - 1), &[0xee]).unwrap();
+    assert_eq!(f.keyctl(&[31, end - 1, 4]), errno(Errno::EFAULT));
+    assert_eq!(read(&f, end - 1, 1), [caps[0]]);
+}

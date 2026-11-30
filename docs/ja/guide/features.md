@@ -5295,6 +5295,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   記述子は `EBADF`、BPF プログラムでないものは `EINVAL`、それから `EINVAL` です。`QUERY_BPF` は
   `CAP_PERFMON` も `CAP_SYS_ADMIN` もなければ `EPERM`、それから `EINVAL` です。新しい属性は
   `perf_event_open` と同じく確かめ、それから種類が違えば `EINVAL`、同じなら `EOPNOTSUPP` です。
+  `cpu-clock` と `task-clock` のイベントの種類は、`PERF_TYPE_SOFTWARE` ではなく、その PMU のもの
+  です。Linux は起動するときに `cpu_clock` と `task_clock` の PMU に `PERF_TYPE_MAX` の次から
+  6 と 7 を付け、クロックのイベントはその PMU の種類になり、`SIGTRAP` の `si_perf_type` もそれを
+  示します。種類 6 か 7 のイベントは対応するクロックとして開き、もう一方のものは `ENOENT` です。
   サンプリングしないイベントでは `PERIOD`
   は `EINVAL` で、サンプリングするイベントには新しい周期（`freq` なら新しい頻度）を
   与え、周期は初めからになります。`REFRESH` は、サンプリングしないか、新しい

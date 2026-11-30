@@ -77,6 +77,14 @@ const TYPE_HW_CACHE: u32 = 3;
 
 const SW_CPU_CLOCK: u64 = 0;
 const SW_TASK_CLOCK: u64 = 1;
+/// The types Linux gives the `cpu_clock` and `task_clock` PMUs, the first
+/// two it numbers after `PERF_TYPE_MAX` (`perf_pmu_register` with -1, as
+/// `perf_event_init` registers them at boot, before any other dynamic PMU,
+/// so the CI runners' kernels give the same), which a `cpu-clock` or
+/// `task-clock` event takes for its own (`perf_swevent_init`) and an event
+/// may be opened with.
+const TYPE_CPU_CLOCK: u32 = 6;
+const TYPE_TASK_CLOCK: u32 = 7;
 const SW_PAGE_FAULTS: u64 = 2;
 const SW_CONTEXT_SWITCHES: u64 = 3;
 const SW_CPU_MIGRATIONS: u64 = 4;
@@ -1227,7 +1235,7 @@ fn open(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if flags & !PERF_FLAG_ALL != 0 {
         return Err(Errno::EINVAL);
     }
-    let attr = copy_attr(c, a[0])?;
+    let mut attr = copy_attr(c, a[0])?;
     if !attr.flag(bit::EXCLUDE_KERNEL)
         || attr.flag(bit::TEXT_POKE)
         || attr.sample_type & SAMPLE_CALLCHAIN != 0 && !attr.flag(bit::EXCLUDE_CALLCHAIN_KERNEL)
@@ -1300,6 +1308,12 @@ fn open(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let counter = init(&attr)?;
+    // A clock is its own PMU's event, of that PMU's type
+    // (`perf_swevent_init`), which `MODIFY_ATTRIBUTES` compares with and a
+    // `SIGTRAP` gives as `si_perf_type`.
+    attr.kind = clock_type(attr.config)
+        .filter(|_| counter == Counter::Clock)
+        .unwrap_or(attr.kind);
     // No software PMU takes AUX output or `aux_start_paused`, and an event
     // may not both pause and resume AUX output.
     if attr.flag(bit::AUX_OUTPUT) {
@@ -1404,11 +1418,25 @@ fn open(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         .map(u64::from)
 }
 
+/// The type of the PMU of the clock `config` names, if it names one.
+fn clock_type(config: u64) -> Option<u32> {
+    match config {
+        SW_CPU_CLOCK => Some(TYPE_CPU_CLOCK),
+        SW_TASK_CLOCK => Some(TYPE_TASK_CLOCK),
+        _ => None,
+    }
+}
+
 /// The PMU that takes `attr` (`perf_init_event`): the software events that
-/// count here, `EOPNOTSUPP` for branch sampling of one, and `ENOENT` for
-/// every other type and event, as no PMU takes them.
+/// count here, and a clock of its own PMU's type too (`cpu_clock_event_init`,
+/// `task_clock_event_init`), `EOPNOTSUPP` for branch sampling of one, and
+/// `ENOENT` for every other type and event, as no PMU takes them.
 fn init(attr: &Attr) -> Result<Counter, Errno> {
-    match (attr.kind, attr.config) {
+    let kind = match clock_type(attr.config) {
+        Some(clock) if attr.kind == clock => TYPE_SOFTWARE,
+        _ => attr.kind,
+    };
+    match (kind, attr.config) {
         (TYPE_SOFTWARE, config) if config < SW_MAX => {
             if attr.sample_type & SAMPLE_BRANCH_STACK != 0 {
                 return Err(Errno::EOPNOTSUPP);
@@ -1885,7 +1913,9 @@ pub(crate) fn ioctl(
 /// - `MODIFY_ATTRIBUTES`: the attributes as `perf_event_open` takes them
 ///   ([`copy_attr`], with its `E2BIG` that writes the size back), then
 ///   `EINVAL` for another type and `EOPNOTSUPP` for the event's own
-///   (`perf_event_modify_attr`, which changes only a breakpoint).
+///   (`perf_event_modify_attr`, which changes only a breakpoint). A
+///   `cpu-clock` or `task-clock` event's own type is its PMU's
+///   ([`clock_type`]), not `PERF_TYPE_SOFTWARE`.
 fn refused(c: &Context<'_>, event: &Event, request: u64, argument: u64) -> Result<u64, Errno> {
     match request {
         IOC_SET_FILTER => {

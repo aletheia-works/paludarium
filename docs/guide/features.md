@@ -6217,7 +6217,13 @@ kernel.
   `EBADF` and one that is no BPF program `EINVAL`, then `EINVAL`;
   `QUERY_BPF` is `EPERM` without `CAP_PERFMON` or `CAP_SYS_ADMIN`, then
   `EINVAL`; and new attributes are checked as `perf_event_open` checks
-  them, then `EINVAL` for another type and `EOPNOTSUPP` for the event's own.
+  them, then `EINVAL` for another type and `EOPNOTSUPP` for the event's own,
+  which for a `cpu-clock` or `task-clock` event is its PMU's, not
+  `PERF_TYPE_SOFTWARE`. Linux numbers the `cpu_clock` and `task_clock` PMUs
+  6 and 7 as it boots, the first after `PERF_TYPE_MAX`, and a clock event
+  takes its PMU's type, which a `SIGTRAP`'s `si_perf_type` gives too; an
+  event of type 6 or 7 opens as the matching clock, and of the other one's
+  `ENOENT`.
   `PERIOD` is `EINVAL` for an event
   that does not sample, and gives a sampling event a new period (or with
   `freq` a new frequency) that starts over; `REFRESH` is `EINVAL` for an

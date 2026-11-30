@@ -375,10 +375,22 @@ static int case_counts(void) {
     }
     int child_status = 0;
     waitpid(child, &child_status, 0);
-    struct attr same = software(1), other = software(1);
+    /* A task-clock event's type is its PMU's, 7 (the second Linux numbers
+       after PERF_TYPE_MAX), not PERF_TYPE_SOFTWARE. */
+    struct attr software_type = software(1), own = software(1), other = software(1);
+    own.type = 7;
     other.type = 0;
-    say("modify same %ld other type %ld unreadable %ld", TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &same)),
+    say("modify software type %ld own %ld other type %ld unreadable %ld",
+        TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &software_type)), TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &own)),
         TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, &other)), TRY(ioctl(fd, IOC_MODIFY_ATTRIBUTES, NULL)));
+    /* That PMU takes a task-clock event of its own type, and the cpu_clock
+       PMU (6) takes none. */
+    long by_pmu = open_event(&own, 0, -1, -1, FLAG_FD_CLOEXEC);
+    struct attr wrong_pmu = own;
+    wrong_pmu.type = 6;
+    long wrong = open_event(&wrong_pmu, 0, -1, -1, FLAG_FD_CLOEXEC);
+    say("open by its pmu %d by the other %ld", by_pmu >= 0, wrong < 0 ? -errno : wrong);
+    if (by_pmu >= 0) close((int)by_pmu);
     say("refresh %ld", TRY(ioctl(fd, IOC_REFRESH, 1)));
     uint64_t period = 1000;
     say("period %ld", TRY(ioctl(fd, IOC_PERIOD, &period)));

@@ -395,8 +395,41 @@ fn filters_bpf_and_new_attributes_are_checked_then_refused() {
     assert_eq!(ioctl(0x4004_2408, fd), errno(Errno::EINVAL));
     // QUERY_BPF: no tracepoint, for one who may ask.
     assert_eq!(ioctl(0xc008_240a, OUT), errno(Errno::EINVAL));
-    // MODIFY_ATTRIBUTES: the attributes, then nothing to modify.
+    // MODIFY_ATTRIBUTES: the attributes, then nothing to modify: the
+    // dummy event's own type is the software one.
     assert_eq!(ioctl(0x4008_240b, UNMAPPED), errno(Errno::EFAULT));
+    let attr = |kind: u32| {
+        let mut bytes = [0u8; 64];
+        bytes[..4].copy_from_slice(&kind.to_le_bytes());
+        bytes[4..8].copy_from_slice(&64u32.to_le_bytes());
+        m.write(GuestAddr(OUT + 0x100), &bytes).unwrap();
+        OUT + 0x100
+    };
+    assert_eq!(ioctl(0x4008_240b, attr(1)), errno(Errno::EOPNOTSUPP));
+    assert_eq!(ioctl(0x4008_240b, attr(0)), errno(Errno::EINVAL));
+    drop(ioctl);
+    // A task-clock event's own type is its PMU's, 7.
+    let clock = open(
+        &mut k,
+        &mut t,
+        &m,
+        &Spec {
+            config: 1,
+            ..Spec::default()
+        },
+        -1,
+    );
+    let mut clock_ioctl = |argument: u64| {
+        syscall(
+            &mut k,
+            &mut t,
+            &m,
+            IOCTL,
+            [clock, 0x4008_240b, argument, 0, 0, 0],
+        )
+    };
+    assert_eq!(clock_ioctl(attr(1)), errno(Errno::EINVAL));
+    assert_eq!(clock_ioctl(attr(7)), errno(Errno::EOPNOTSUPP));
 }
 
 #[test]

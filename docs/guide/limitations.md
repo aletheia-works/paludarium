@@ -222,17 +222,19 @@ verified.
   to the precise runtime (`cputime_adjust`), or with
   `VIRT_CPU_ACCOUNTING_GEN` from the time between each kernel entry and
   exit. Here one system call in 16 of a thread, its first included, is
-  timed from its entry to its return by the host's monotonic clock, and
-  each other call is taken to take what the timed calls that did not sleep
+  timed from its entry to its return by the thread's CPU clock on the
+  host, which leaves out what the host gave other threads and the time it
+  slept (by the monotonic clock where the host cannot measure CPU time, as
+  in WebAssembly), and each
+  other call is taken to take what the timed calls that did not sleep
   took, the latest the most (it moves the estimate a quarter of the way).
   That time is system time, but no more than the CPU time the thread's
   next account adds. So the split is coarser than Linux's: an untimed call
   that takes much more or less than the timed ones is counted as taking
-  what they took, a call the
-  host preempts counts its wait as system time up to that CPU time, and a
-  timed call that sleeps counts its sleep as system time where the host
-  cannot measure CPU time (WebAssembly), where an untimed one counts it as
-  user time. The kernel's work outside a
+  what they took. Where the host cannot measure CPU time, a call the host
+  preempts counts its wait as system time up to that CPU time, and a timed
+  call that sleeps counts its sleep as system time, where an untimed one
+  counts it as user time. The kernel's work outside a
   system call (a fault, a signal's delivery between calls) is user time, and
   so is the time another thread sees a running thread use before that
   thread's own account. `getrusage`, `times`, a wait's rusage, a SIGCHLD's
@@ -961,10 +963,11 @@ verified.
     its mappings as locked instead: `mmap` gives `EAGAIN` past the limit,
     and `msync` with `MS_INVALIDATE` of the mapping gives `EBUSY`, where it
     succeeds here, as on kernels with the change.
-  - The interval timers of CPU time, `ITIMER_VIRTUAL` and `ITIMER_PROF`, and
-    `RLIMIT_CPU` all count the process's whole CPU time, its system time
-    too (Linux's `ITIMER_VIRTUAL` leaves out the system time; its
-    `RLIMIT_CPU` counts it). Where the host
+  - The interval timers of CPU time and `RLIMIT_CPU` count as Linux's do:
+    `ITIMER_VIRTUAL` the process's user time, and `ITIMER_PROF` and
+    `RLIMIT_CPU` its whole CPU time. The user time is the share the split
+    of the CPU time into user and system time, approximated as above,
+    leaves. Where the host
     cannot measure a thread's CPU time, as in WebAssembly, that is wall time,
     so they also count the time a thread sleeps or waits, all of it once it
     wakes. They are looked

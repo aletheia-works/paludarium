@@ -1683,3 +1683,40 @@ fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
     inboxes[1].send_thread(15, 0).unwrap();
     assert_eq!(seen(&first, &inboxes[0]), own_before);
 }
+/// `ITIMER_VIRTUAL` counts the process's user time alone, as Linux's
+/// `CPUCLOCK_VIRT` does, and `ITIMER_PROF` its whole CPU time: the time a
+/// system call takes moves only the second.
+#[test]
+fn itimer_virtual_counts_user_time_and_itimer_prof_all() {
+    let (host, group, [_, (_, mut running)]) = two_threads();
+    let at = |ms: u64| {
+        let now = 1_000 + ms * 1_000_000;
+        host.set_clock(paludarium_host::ClockId::Monotonic, now);
+        now
+    };
+    // Both 5 ms on, and a tick: due at 6 ms.
+    group.swap_cpu_timer(0, Some((5_000_000, 0)));
+    group.swap_cpu_timer(1, Some((5_000_000, 0)));
+    let pending = |state: &ThreadState, number| state.pending.iter().any(|s| s.number == number);
+    // A system call of 8 ms, timed as the thread's first.
+    at(0);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    running.cpu.enter_call(&host);
+    at(8);
+    running.cpu.leave_call(&host);
+    let now = at(9);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    group.expire_timer(&mut running, now);
+    assert!(pending(&running, 27));
+    assert!(!pending(&running, 26));
+    // 1 ms of user time so far: 5 ms left, and at 13 ms 1 ms short.
+    assert_eq!(group.swap_cpu_timer(0, None), (0, 5_000_000));
+    let now = at(13);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    group.expire_timer(&mut running, now);
+    assert!(!pending(&running, 26));
+    let now = at(14);
+    crate::account_cpu(&host, &group, &mut running, 2);
+    group.expire_timer(&mut running, now);
+    assert!(pending(&running, 26));
+}

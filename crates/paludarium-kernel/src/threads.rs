@@ -812,6 +812,18 @@ impl ThreadGroup {
     fn accounted_cpu(&self) -> u64 {
         self.sum_cpu(|_| ())
     }
+    /// The process's CPU time and user time as of its threads' latest
+    /// accounts, as [`Self::accounted_cpu`]: Linux's `ITIMER_VIRTUAL`
+    /// counts the user time alone (`CPUCLOCK_VIRT`), its `ITIMER_PROF` and
+    /// `RLIMIT_CPU` the whole (`CPUCLOCK_PROF`).
+    fn accounted_times(&self) -> crate::CpuTime {
+        self.cpu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, used)| used.times())
+            .fold(crate::CpuTime::default(), crate::CpuTime::plus)
+    }
     fn sum_cpu(&self, look: impl Fn(&crate::Usage)) -> u64 {
         self.cpu
             .lock()
@@ -1012,16 +1024,22 @@ impl ThreadGroup {
     /// The CPU-time interval timer `index` (0 for `ITIMER_VIRTUAL`, 1 for
     /// `ITIMER_PROF`) as its interval and the time left, replaced by `new`
     /// (a value and an interval) when there is one, as Linux's
-    /// `get_cpu_itimer` and `set_cpu_itimer`. Both count the process's
-    /// whole CPU time, its system time too. A new value is set one tick
-    /// later, and an expiry that has come shows one tick left.
+    /// `get_cpu_itimer` and `set_cpu_itimer`. `ITIMER_VIRTUAL` counts the
+    /// process's user time, and `ITIMER_PROF` its whole CPU time, its
+    /// system time too. A new value is set one tick later, and an expiry
+    /// that has come shows one tick left.
     pub(crate) fn swap_cpu_timer(&self, index: usize, new: Option<(u64, u64)>) -> (u64, u64) {
         let mut timers = self
             .cpu_timers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let old = timers.itimers[index];
-        let now = self.process_cpu();
+        let times = self.process_times();
+        let now = if index == 0 {
+            times.user()
+        } else {
+            times.total
+        };
         let left = match old.expires {
             0 => 0,
             expires if expires <= now => TICK_NSEC,
@@ -1080,7 +1098,9 @@ impl ThreadGroup {
             .cpu_timers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = self.accounted_cpu().saturating_sub(behind);
+        let times = self.accounted_times();
+        let now = times.total.saturating_sub(behind);
+        let user = times.user().saturating_sub(behind);
         // `check_cpu_itimer` and `check_rlimit` send to the thread that runs.
         let send = |number| {
             if self.prepare(number, Sent::Thread(runner)) {
@@ -1091,7 +1111,7 @@ impl ThreadGroup {
             }
         };
         // Linux checks ITIMER_PROF first.
-        for (index, number) in [(1, 27), (0, 26)] {
+        for (index, number, now) in [(1, 27, now), (0, 26, user)] {
             let timer = &mut timers.itimers[index];
             if timer.expires != 0 && now >= timer.expires {
                 timer.expires = match timer.incr {

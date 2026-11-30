@@ -1123,9 +1123,12 @@ verified.
   Linux takes them from that of the proc file system the `fdinfo` file is
   in. Landlock checks a file of a proc file system mounted elsewhere, or
   of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
-  a rule on the mount's directory does not reach it. The device a proc
-  file system `mount` made has stays taken once it is unmounted, where
-  Linux frees it for the next.
+  a rule on the mount's directory does not reach it. A call that takes two
+  paths or descriptors, one through a proc file system `mount` made, reads
+  the other through that file system's view too (which can only matter
+  where both are in `/proc`, which most such calls refuse). The device a
+  proc file system `mount` made has stays taken once it is unmounted,
+  where Linux frees it for the next.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts; any other type is `ENODEV`, as from a
   kernel without it, and so is `fsopen` of `proc`. A proc file system may

@@ -6482,6 +6482,25 @@ mod pid_namespaces {
             link(&mut i, &mut it, &im, &format!("/proc/self/fd/{own}")),
             Ok(b"/tmp/pp/1/status".to_vec())
         );
+        // An absolute path from a descriptor there is the kernel's own
+        // `/proc`'s again, and a descriptor's link by the process's number
+        // there leads to its file.
+        let read_fd = |i: &mut Kernel, it: &mut Thread, im: &AddressSpace, fd: u64| {
+            let n = syscall(i, it, im, 0, [fd, DATA + 1024, 2048, 0, 0, 0]);
+            let mut bytes = vec![0; n as usize];
+            im.read(GuestAddr(DATA + 1024), &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        im.write(GuestAddr(DATA), b"/proc/self/status\0").unwrap();
+        let absolute = syscall(&mut i, &mut it, &im, 257, [dir, DATA, 0, 0, 0, 0]);
+        assert!(absolute < 1 << 20);
+        let own_status = read_fd(&mut i, &mut it, &im, absolute);
+        assert!(
+            own_status.contains(&format!("Pid:\t{global}\n")),
+            "{own_status}"
+        );
+        let by_number = text(&mut i, &mut it, &im, &format!("/tmp/pp/1/fd/{own}")).unwrap();
+        assert!(by_number.contains("Pid:\t1\n"), "{by_number}");
         // A bind mount of a directory there is of that file system, rooted
         // at the name it has there.
         im.write(GuestAddr(DATA), b"/tmp/pb\0").unwrap();

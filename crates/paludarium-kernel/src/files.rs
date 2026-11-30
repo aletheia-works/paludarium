@@ -9691,7 +9691,12 @@ pub(crate) fn through_descriptor(
         Some(crate::devices::Entry::Link(target)) => target.to_vec(),
         _ => p,
     };
-    let Some(crate::proc::OwnEntry::Descriptor(n)) = crate::proc::own_entry(&p, pid) else {
+    // The process by its number where the call's `/proc` shows it: none
+    // outside the PID namespace of a proc file system `mount` made.
+    let Some(own) = shown_number(pid).filter(|&n| n != 0) else {
+        return Ok(None);
+    };
+    let Some(crate::proc::OwnEntry::Descriptor(n)) = crate::proc::own_entry(&p, own) else {
         return Ok(None);
     };
     if leader_gone {

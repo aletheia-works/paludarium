@@ -89,7 +89,7 @@ const PERSISTENT_EXPIRY: i64 = 3 * 24 * 3600;
 /// What `KEYCTL_CAPABILITIES` reports: the call itself, persistent
 /// keyrings, invalidation, restriction and moving; keyring names and keys
 /// kept per user namespace.
-const CAPABILITIES: [u8; 2] = [0x01 | 0x02 | 0x20 | 0x40 | 0x80, 0x01 | 0x02];
+pub(crate) const CAPABILITIES: [u8; 2] = [0x01 | 0x02 | 0x20 | 0x40 | 0x80, 0x01 | 0x02];
 
 const CAP_SETUID: u64 = 1 << 7;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
@@ -1763,10 +1763,11 @@ fn describe(c: &Context<'_>, id: i32, buffer: u64, len: u64) -> Result<u64, Errn
     drop(state);
     text.extend_from_slice(&key.description);
     text.push(0);
-    if buffer != 0 && len >= text.len() as u64 {
-        c.mem
-            .write(GuestAddr(buffer), &text)
-            .map_err(|_| Errno::EFAULT)?;
+    // Two copy_to_user, of the information and of the description with its
+    // NUL, one after the other: the bytes before a page that cannot be
+    // written, then EFAULT.
+    if buffer != 0 && len >= text.len() as u64 && c.copy_out(buffer, &text) < text.len() {
+        return Err(Errno::EFAULT);
     }
     Ok(text.len() as u64)
 }
@@ -1845,10 +1846,10 @@ fn read(c: &Context<'_>, id: i32, buffer: u64, len: u64) -> Result<u64, Errno> {
     };
     drop(state);
     let size = data.len() as u64;
-    if buffer != 0 && len != 0 && size != 0 && size <= len {
-        c.mem
-            .write(GuestAddr(buffer), &data)
-            .map_err(|_| Errno::EFAULT)?;
+    // One copy_to_user: up to a page that cannot be written, then EFAULT.
+    if buffer != 0 && len != 0 && size != 0 && size <= len && c.copy_out(buffer, &data) < data.len()
+    {
+        return Err(Errno::EFAULT);
     }
     Ok(size)
 }
@@ -2156,18 +2157,20 @@ fn move_key(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// cleared.
 fn capabilities(c: &Context<'_>, buffer: u64, len: u64) -> Result<u64, Errno> {
     if len > 0 {
+        // A copy_to_user, then a clear_user of the rest: each up to a
+        // page that cannot be written, then EFAULT.
         let copied = len.min(CAPABILITIES.len() as u64);
-        c.mem
-            .write(GuestAddr(buffer), &CAPABILITIES[..copied as usize])
-            .map_err(|_| Errno::EFAULT)?;
-        // `clear_user` of the rest.
+        let first = &CAPABILITIES[..copied as usize];
+        if c.copy_out(buffer, first) < first.len() {
+            return Err(Errno::EFAULT);
+        }
         let zeros = [0; PAGE_SIZE as usize];
         let mut at = copied;
         while at < len {
             let chunk = (len - at).min(PAGE_SIZE);
-            c.mem
-                .write(GuestAddr(buffer.wrapping_add(at)), &zeros[..chunk as usize])
-                .map_err(|_| Errno::EFAULT)?;
+            if c.copy_out(buffer.wrapping_add(at), &zeros[..chunk as usize]) < chunk as usize {
+                return Err(Errno::EFAULT);
+            }
             at += chunk;
         }
     }

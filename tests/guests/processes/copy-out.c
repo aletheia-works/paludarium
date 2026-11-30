@@ -4,12 +4,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -758,6 +763,178 @@ static int case_structs(void) {
     close(sv[1]);
     return 0;
 }
+/* getsockopt of an inet socket into room that ends `at` bytes in: what it
+ * gives, how many bytes of the whole value it wrote and *optlen after. The
+ * socket level (sk_getsockopt) writes the value and then the length; IP,
+ * IPv6, TCP and UDP write the length first. */
+static void inet_option(int fd, int level, int name, socklen_t given, int at,
+                        const char *label) {
+    char full[64];
+    socklen_t whole = given;
+    if (getsockopt(fd, level, name, full, &whole)) printf("inet %s full=%d\n", label, -errno);
+    char *end = edge();
+    socklen_t len = given;
+    long r = result(getsockopt(fd, level, name, end - at, &len));
+    printf("inet %s=%ld wrote=%d len=%u\n", label, r, same(end - at, full, at), len);
+}
+
+/* The drops /proc/net/udp shows for the IPv4 socket on `port`. */
+static long udp_drops(int port) {
+    FILE *f = fopen("/proc/net/udp", "r");
+    if (!f) return -2;
+    char line[512];
+    long drops = -1;
+    if (!fgets(line, sizeof line, f)) line[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned local;
+        if (sscanf(line, "%*d: %*x:%x", &local) != 1 || (int)local != port) continue;
+        /* The last field; the line is padded with spaces. */
+        char *field = NULL;
+        for (char *t = strtok(line, " \n"); t; t = strtok(NULL, " \n")) field = t;
+        if (field) drops = strtol(field, NULL, 10);
+    }
+    fclose(f);
+    return drops;
+}
+
+/* Waits until fd has something to read. */
+static void readable(int fd) {
+    struct pollfd p = {fd, POLLIN, 0};
+    poll(&p, 1, 2000);
+}
+
+static int inet_rows(void) {
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_STREAM, 0),
+        six = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (u < 0 || t < 0 || six < 0) return 120;
+    if (ioctl(u, SIOCGIFFLAGS, &ifr)) return 121;
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(u, SIOCSIFFLAGS, &ifr)) return 122;
+
+    int on = 1;
+    struct timeval tv = {1, 500000};
+    if (setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) ||
+        setsockopt(t, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) ||
+        setsockopt(six, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on))
+        return 123;
+    inet_option(u, SOL_SOCKET, SO_TYPE, 4, 2, "socket-type");
+    inet_option(u, SOL_SOCKET, SO_RCVTIMEO, sizeof tv, 8, "socket-rcvtimeo");
+    inet_option(u, IPPROTO_IP, IP_MULTICAST_TTL, 8, 2, "ip-multicast-ttl");
+    inet_option(t, IPPROTO_TCP, TCP_NODELAY, 8, 2, "tcp-nodelay");
+    inet_option(t, IPPROTO_TCP, TCP_INFO, 16, 8, "tcp-info");
+    inet_option(six, IPPROTO_IPV6, IPV6_V6ONLY, 8, 2, "ipv6-v6only");
+    /* A length that cannot be written back: IP's is written first, so no
+     * value comes; the socket level's last, after the value. */
+    long page = sysconf(_SC_PAGESIZE);
+    socklen_t *held = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (held == MAP_FAILED) return 124;
+    *held = 4;
+    if (mprotect(held, page, PROT_READ)) return 125;
+    int value = -1;
+    long r = result(getsockopt(u, IPPROTO_IP, IP_MULTICAST_TTL, &value, held));
+    printf("inet ip-multicast-ttl-len-readonly=%ld value=%d\n", r, value);
+    value = -1;
+    r = result(getsockopt(u, SOL_SOCKET, SO_TYPE, &value, held));
+    printf("inet socket-type-len-readonly=%ld value=%d\n", r, value);
+
+    /* UDP: a datagram that runs into the page is taken and counted as a
+     * drop, with its bytes up to the fault written; a peek leaves it. */
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t alen = sizeof at;
+    int from = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(u, (struct sockaddr *)&at, sizeof at) ||
+        getsockname(u, (struct sockaddr *)&at, &alen))
+        return 126;
+    int port = ntohs(at.sin_port);
+    /* An address that runs into the page: as move_addr_to_user, the whole
+     * length goes back first, then its bytes up to the fault. */
+    char *end = edge();
+    socklen_t given = 32;
+    r = result(getsockname(u, (struct sockaddr *)(end - 6), &given));
+    printf("inet getsockname=%ld wrote=%d len=%u\n", r, same(end - 6, &at, 6), given);
+    memset(end - 16, 0xaa, 16);
+    char data[8];
+    sendto(from, "addr", 4, 0, (struct sockaddr *)&at, sizeof at);
+    readable(u);
+    given = 32;
+    /* The sender's name: its port, at the loopback address it sent from. */
+    struct sockaddr_in sender;
+    socklen_t slen = sizeof sender;
+    getsockname(from, (struct sockaddr *)&sender, &slen);
+    sender.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    r = result(recvfrom(u, data, sizeof data, 0, (struct sockaddr *)(end - 6), &given));
+    printf("udp address=%ld wrote=%d len=%u\n", r, same(end - 6, &sender, 6), given);
+    memset(end - 16, 0xaa, 16);
+    sendto(from, "abcdefgh", 8, 0, (struct sockaddr *)&at, sizeof at);
+    sendto(from, "two", 3, 0, (struct sockaddr *)&at, sizeof at);
+    readable(u);
+    r = result(recv(u, end - 4, 8, 0));
+    printf("udp drops=%ld\n", udp_drops(port));
+    rest(u, "udp one", r, end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    sendto(from, "abcdefgh", 8, 0, (struct sockaddr *)&at, sizeof at);
+    readable(u);
+    r = result(recv(u, end - 4, 8, MSG_PEEK));
+    printf("udp peek-drops=%ld\n", udp_drops(port));
+    rest(u, "udp peek", r, end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    sendto(from, "ab", 2, 0, (struct sockaddr *)&at, sizeof at);
+    readable(u);
+    rest(u, "udp short", result(recv(u, end - 4, 8, 0)), end - 4, "ab", 2);
+    memset(end - 16, 0xaa, 16);
+    /* recvmsg: on EFAULT neither msg_namelen nor msg_flags is written. */
+    char head[3], name[32];
+    struct iovec two[2] = {{head, sizeof head}, {end - 2, 5}};
+    struct msghdr m = {.msg_name = name, .msg_namelen = 77, .msg_iov = two, .msg_iovlen = 2};
+    m.msg_flags = 0x5555;
+    sendto(from, "abcdefgh", 8, 0, (struct sockaddr *)&at, sizeof at);
+    readable(u);
+    r = result(recvmsg(u, &m, 0));
+    printf("udp iovecs=%ld head=%d tail=%d namelen=%u flags=%#x\n", r, same(head, "abc", 3),
+           same(end - 2, "de", 2), m.msg_namelen, m.msg_flags);
+    memset(end - 16, 0xaa, 16);
+
+    /* TCP: data the copy faults in stays, with its bytes up to the fault
+     * written; a buffer whose hole lies past the data copies it all. */
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    at.sin_port = 0;
+    alen = sizeof at;
+    if (bind(listener, (struct sockaddr *)&at, sizeof at) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&at, &alen) ||
+        connect(t, (struct sockaddr *)&at, sizeof at))
+        return 127;
+    int peer = accept(listener, NULL, NULL);
+    if (peer < 0) return 128;
+    send(t, "abcdefgh", 8, 0);
+    readable(peer);
+    rest(peer, "tcp one", result(recv(peer, end - 4, 8, 0)), end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    send(t, "abcdefgh", 8, 0);
+    readable(peer);
+    rest(peer, "tcp peek", result(recv(peer, end - 4, 8, MSG_PEEK)), end - 4, "abcdefgh", 4);
+    memset(end - 16, 0xaa, 16);
+    send(t, "ab", 2, 0);
+    readable(peer);
+    rest(peer, "tcp short", result(recv(peer, end - 4, 8, 0)), end - 4, "ab", 2);
+    return 0;
+}
+
+/* The inet rows, in a network namespace of a child's own. */
+static int case_inet(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (unshare(CLONE_NEWNET)) _exit(119);
+        int code = inet_rows();
+        fflush(stdout);
+        _exit(code);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return 118;
+    return WEXITSTATUS(status);
+}
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -772,5 +949,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
+    if (!strcmp(mode, "copy-out-inet")) return case_inet();
     return 99;
 }

@@ -7708,6 +7708,20 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     input gets none. Bytes that come while others wait unread give those
     their time, as Linux's `tcp_try_coalesce` gives a segment it joins to
     the one before it.
+  - **Copy-outs that fault**: received data is copied out up to the page
+    that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
+    unmapped page lies past the data copies it all. A UDP datagram that
+    runs into the page is taken all the same, with its bytes up to it
+    written, and counted as a drop (the `drops` of `/proc/net/udp`), as
+    `udp_recvmsg` does, unless peeked; TCP data that does stays, as
+    `tcp_recvmsg_locked` takes a segment only once it is copied. Either
+    call then gives `EFAULT` and writes nothing else. An address is
+    written as `move_addr_to_user` writes it, the whole length first and
+    then the address up to the fault, for `recvfrom`, `recvmsg`,
+    `getsockname`, `getpeername` and `accept`. `getsockopt` writes a value
+    up to the fault too, its length after it at `SOL_SOCKET`, as
+    `sk_getsockopt` does, and before it at the IP, IPv6 and TCP levels, as
+    `do_ip_getsockopt` and the others do.
 - **Name resolution**: a built-in DNS stub answers the UDP queries a guest's
   resolver sends to port 53, at any address: the server of
   `/etc/resolv.conf`, or its default. It answers `A` and `AAAA` questions

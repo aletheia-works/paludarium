@@ -1818,10 +1818,10 @@ pub(crate) fn message_header_with(
 ) -> Result<MessageHeader, Errno> {
     header_checked(c, at, write, vectors)
 }
-/// The `msghdr` at `at` for an AF_UNIX recvmsg, which copies its data out
-/// up to the page that faults ([`receive_message_file`]): its iovecs are
+/// The `msghdr` at `at` for a recvmsg that copies its data out up to the
+/// page that faults ([`receive_message_file`], inet's): its iovecs are
 /// checked only as `import_iovec`'s `access_ok` checks them.
-fn received_header(c: &Context<'_>, at: u64) -> Result<MessageHeader, Errno> {
+pub(crate) fn received_header(c: &Context<'_>, at: u64) -> Result<MessageHeader, Errno> {
     header_checked(c, at, false, true)
 }
 /// [`message_header_with`]; with `check`, the buffers of a header that is
@@ -2145,7 +2145,7 @@ fn read_buffer(len: usize, room: usize) -> Result<Vec<u8>, Errno> {
 }
 /// How many bytes of the buffers `segments`, in order, can be written
 /// before the first page that cannot ([`crate::inotify::writable`]).
-fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
+pub(crate) fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
     let mut room = 0;
     for &(base, len) in segments {
         let fits = crate::inotify::writable(c, base, len);
@@ -2168,22 +2168,31 @@ fn copied_out(
     bytes: &[u8],
     received: &Received,
 ) -> Result<(), Errno> {
-    let mut rest = &bytes[..received.count + received.fault];
-    let mut wrote = 0;
-    for &(base, len) in segments {
-        let (head, tail) = rest.split_at(len.min(rest.len()));
-        let done = c.copy_out(base, head);
-        wrote += done;
-        if done < head.len() {
-            break;
-        }
-        rest = tail;
-    }
+    let wrote = scatter_in_part(c, segments, &bytes[..received.count + received.fault]);
     // A page unmapped since the read was planned faults before its end.
     if received.faulted && received.count == 0 || wrote < received.count {
         return Err(Errno::EFAULT);
     }
     Ok(())
+}
+/// Copies `bytes` out to the buffers `segments`, in order, up to the page
+/// that faults ([`Context::copy_out`]); returns how many it wrote.
+pub(crate) fn scatter_in_part(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    mut bytes: &[u8],
+) -> usize {
+    let mut wrote = 0;
+    for &(base, len) in segments {
+        let (head, tail) = bytes.split_at(len.min(bytes.len()));
+        let done = c.copy_out(base, head);
+        wrote += done;
+        if done < head.len() {
+            break;
+        }
+        bytes = tail;
+    }
+    wrote
 }
 /// What a send of `len` bytes to `address` checks before the data is copied:
 /// a connected stream socket takes no address (EISCONN) and

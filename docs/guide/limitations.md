@@ -307,9 +307,7 @@ verified.
   the change time to the time of each change. A new mode or owner of
   `/proc` or `/proc`'s system-wide files, which only root may give these
   files of root's, is `EPERM`, where Linux keeps it, and times set on them
-  are not kept: their `stat` shows the times they had. Removing or renaming
-  a generated name (`unlink`, `rmdir`, `rename`) gives `ENOENT`, where
-  Linux gives `EPERM`.
+  are not kept: their `stat` shows the times they had.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be

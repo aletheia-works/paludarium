@@ -827,14 +827,15 @@ static int case_ids(void) {
     long ids = result(syscall(SYS_getresuid, &real, end - 2, &saved));
     printf("getresuid part=%ld real=%d effective-untouched=%d saved-untouched=%d\n", ids,
            real != 0xaaaaaaaa, untouched(end - 2, 2), saved == 0xaaaaaaaa);
-    /* capget's two sets: the first in the page, the second not. */
+    /* capget's two sets, cut inside the first: its effective and
+     * permitted words come, the rest does not. */
     struct {
         unsigned version;
         int pid;
     } header = {0x20080522, 0};
-    memset(end - 12, 0xaa, 12);
-    long caps = result(syscall(SYS_capget, &header, end - 12));
-    printf("capget part=%ld wrote=%d\n", caps, !untouched(end - 12, 12));
+    memset(end - 8, 0xaa, 8);
+    long caps = result(syscall(SYS_capget, &header, end - 8));
+    printf("capget part=%ld wrote=%d\n", caps, !untouched(end - 8, 8));
     /* getgroups: a put_user for each group, the first in the page and the
      * second straddling it. */
     fflush(stdout);

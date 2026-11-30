@@ -453,15 +453,16 @@ verified.
   number copied before the one that faults), `GETSIGMASK`,
   `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`, `PEEKUSER`,
   `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store one value
-  (`put_user`), whole or not at all. The same goes for the messages of
-  `msgrcv` and `mq_timedreceive`, the structures of `msgctl`, `semctl` (with
-  `GETALL`'s values), `shmctl` and `mq_getsetattr`, aio's events, io_uring's
-  setup parameters, probe, buffer ring status and registered ring
-  descriptors, seccomp's notification sizes and received notifications,
-  `UFFDIO_API`'s reply, the ID `PERF_EVENT_IOC_ID` gives, and a perf event's
-  `read` and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer
-  smaller than the read format, before the buffer is looked at. The values
-  Linux stores in one go (`put_user`), such as `msgrcv`'s type,
+  (`put_user`), whole or not at all. The same goes for `keyctl`'s `READ`,
+  `DESCRIBE` and `CAPABILITIES` (whose zeros after the capabilities come
+  second), the messages of `msgrcv` and `mq_timedreceive`, the structures of
+  `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`,
+  aio's events, io_uring's setup parameters, probe, buffer ring status and
+  registered ring descriptors, seccomp's notification sizes and received
+  notifications, `UFFDIO_API`'s reply, the ID `PERF_EVENT_IOC_ID` gives, and
+  a perf event's `read` and `readv`, which are then `EFAULT`, after `ENOSPC`
+  for a buffer smaller than the read format, before the buffer is looked at.
+  The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
   and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
@@ -478,13 +479,16 @@ verified.
   `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
   `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
-  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`) and `F_GETOWN_EX`'s
-  `f_owner_ex` are copied up to that page too, and `gettimeofday`, `time`
-  and `getcpu` write each field whole or not at all, as `put_user` does.
-  Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
-  `wait4`, `uname` and the like), write their output whole or not at all,
-  so one that faults leaves the part before the fault unwritten, where
-  Linux has written it.
+  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
+  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
+  `wait4` and `waitid`, `capget`'s sets and `gettimeofday`'s timezone are
+  copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
+  `wait4`'s status, `waitid`'s siginfo fields (leaving the bytes between
+  them), `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write
+  each field whole or not at all, as `put_user` does. Other kinds of file,
+  and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
+  like), write their output whole or not at all, so one that faults leaves
+  the part before the fault unwritten, where Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the

@@ -377,6 +377,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `GETSIGINFO`、`PEEKSIGINFO`（フォールトしたものより前に写した数を返します）、`GETSIGMASK`、
   `GET_SYSCALL_INFO`、`GET_RSEQ_CONFIGURATION` も同じです。`PEEK*`、`PEEKUSER`、`GETEVENTMSG`、
   `ARCH_PRCTL` の `GET_FS` と `GET_GS` は値を一つ書く（`put_user`）ので、丸ごと書くか何も書かないかです。
+  `keyctl` の `READ`、`DESCRIBE`、`CAPABILITIES`（能力の後の 0 は二番目）も、フォールトするページの
+  前までを書きます。
   `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
@@ -395,10 +397,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
-  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex` も、そのページの前までを写します。`gettimeofday`、`time`、`getcpu` は `put_user` と同じく
-  フィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
-  （`stat`、`statx`、`getrusage`、`wait4`、`uname` など）は、出力を丸ごと書くか何も書かないので、
-  フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
+  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
+  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーンも、そのページの前までを
+  写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の siginfo の
+  フィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、
+  `getgroups` は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
+  ファイルと、ほかの多くの呼び出し（`stat`、`statx`、`getrusage`、`uname` など）は、出力を丸ごと
+  書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは
+  書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の

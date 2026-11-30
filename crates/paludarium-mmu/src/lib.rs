@@ -9008,6 +9008,11 @@ impl MemoryView {
     pub fn identity(&self) -> usize {
         self.data.as_ptr() as *const () as usize
     }
+    /// [`AddressSpace::id`] of the space, while it lives.
+    #[must_use]
+    pub fn id(&self) -> Option<u64> {
+        self.with_data(AddressSpaceData::id)
+    }
     /// Whether this is a view of `space`, while it lives.
     #[must_use]
     pub fn is_of(&self, space: &AddressSpace) -> bool {

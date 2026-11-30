@@ -204,8 +204,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スレッドが眠った回数だけです。ゲストのスレッドを横取りするものがないためです。そのため
   `status` は、それを `voluntary_ctxt_switches` として示し、`nonvoluntary_ctxt_switches` は
   0 です。`getrusage` と wait の rusage も同じく `ru_nvcsw` に示し、`ru_nivcsw` は 0 です。
-  ピン留めしたページ（`pinned_vm`）とページテーブルのバイト数は何も数えないので、`status` には
-  `VmPin` と `VmPTE` がありません。ほかのプロセスのスレッドが
+  数えるページテーブルのバイト数がないので、`status` には `VmPTE` がありません。`VmPin` は、
+  登録した io_uring のバッファーのページを、それを登録したアドレス空間に数えます。Linux は
+  リングを作った空間に数えます。ほかのプロセスのスレッドが
   `D (disk sleep)` になるのは、paludarium にある、Linux が `TASK_KILLABLE` か
   `TASK_UNINTERRUPTIBLE` にする待ち（機能を参照）の中だけで、ほかの待ちではすべて
   `S (sleeping)` です。Linux はほかの割り込めないロックや I/O の待ちも `D` と見せます。

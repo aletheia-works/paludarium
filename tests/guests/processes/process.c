@@ -24976,8 +24976,8 @@ static int proc_children_case(void) {
 }
 
 /* The status-memory case: /proc/self/status has task_mem's memory fields
-   in task_mem's order (VmPin and VmPTE aside, which paludarium does not
-   show), in agreement with statm (VmSize its size, VmData and VmStk its
+   in task_mem's order (VmPTE aside, which paludarium does not show), in
+   agreement with statm (VmSize its size, VmData and VmStk its
    data, VmExe its text) and with each other (VmRSS the sum of RssAnon,
    RssFile and RssShmem, VmPeak and VmHWM no less than VmSize and VmRSS).
    They change as Linux's do: a private mapping counts in VmSize and
@@ -25024,7 +25024,7 @@ static int status_memory_case(void) {
         if (!colon) break;
         size_t len = (size_t)(colon - line);
         int memory = !strncmp(line, "Vm", 2) || !strncmp(line, "Rss", 3) || !strncmp(line, "Hugetlb", 7);
-        if (memory && !(len == 5 && (!strncmp(line, "VmPin", 5) || !strncmp(line, "VmPTE", 5)))) {
+        if (memory && !(len == 5 && !strncmp(line, "VmPTE", 5))) {
             strncat(names, line, len);
             strcat(names, " ");
         }
@@ -25129,6 +25129,27 @@ static int status_memory_case(void) {
     printf("parent: peak-above-size=%d\n", v[SM_PEAK] > v[SM_SIZE]);
     printf("%s", line);
     close(exe);
+
+    /* io_uring's registered buffers count in VmPin (pinned_vm) while they
+       are registered, as io_account_mem adds them to the ring's mm, with
+       or without CAP_IPC_LOCK; 2 pages fit the RLIMIT_MEMLOCK a user has. */
+    sm_read("/proc/self/status");
+    long pin_before = sm_field("VmPin");
+    unsigned char params[120] = {0};
+    int ring = (int)syscall(425, 4, params);
+    char *bufs = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ring < 0 || bufs == MAP_FAILED) return 1;
+    struct iovec vec = {bufs, 2 * (size_t)page};
+    long registered = syscall(427, ring, 0, &vec, 1);
+    sm_read("/proc/self/status");
+    long pin_registered = sm_field("VmPin");
+    long unregistered = syscall(427, ring, 1, NULL, 0);
+    sm_read("/proc/self/status");
+    long pin_after = sm_field("VmPin");
+    printf("pinned: before=%ld registered=%ld +%ld unregistered=%ld +%ld\n", pin_before, registered,
+           pin_registered - pin_before, unregistered, pin_after - pin_before);
+    close(ring);
+    munmap(bufs, 2 * page);
     return 0;
 }
 

@@ -4735,7 +4735,11 @@ kernel.
   has Linux's fields in Linux's order (umask, IDs, threads, signal masks,
   capabilities and so on) and the memory ones of Linux's `task_mem`, which
   a zombie does not show: the peak of the size of the mappings and the
-  size (`VmPeak`, `VmSize`), the locked memory (`VmLck`), the peak of the
+  size (`VmPeak`, `VmSize`), the locked memory (`VmLck`), the pinned
+  memory (`VmPin`: Linux's `pinned_vm`, the pages of io_uring's registered
+  buffers and of a perf ring buffer beyond `kernel.perf_event_mlock_kb`,
+  which count on the address space that registered or mapped them), the
+  peak of the
   resident memory and the resident memory (`VmHWM`, `VmRSS`), split into
   what is anonymous, a file's and shmem's (`RssAnon`, `RssFile`,
   `RssShmem`), the private writable mappings and the stack (`VmData`,
@@ -4746,8 +4750,8 @@ kernel.
   process's core until the last thread has written it), `THP_enabled` (0
   once `PR_SET_THP_DISABLE` disabled transparent huge pages for the whole
   space) and `untag_mask`, all ones as nothing enables linear address
-  masking. `VmPin`, `VmPTE` and the CPU fields are not there, as nothing
-  counts them. The file ends, a zombie's too, with `x86_Thread_features` and
+  masking. `VmPTE` and the CPU fields are not there, as nothing counts
+  them. The file ends, a zombie's too, with `x86_Thread_features` and
   `x86_Thread_features_locked`, both empty, as Linux built with user shadow
   stacks shows a thread that has enabled and locked none, since there are
   no shadow stacks here. The peak of the size is

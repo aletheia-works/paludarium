@@ -764,6 +764,9 @@ struct RegisteredBuffer {
     pages: Arc<paludarium_mmu::Pinned>,
     charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
     count: u64,
+    /// Its pages on the registering address space's `pinned_vm`, as
+    /// `io_account_mem` adds them to `ctx->mm_account`'s.
+    _pinned: crate::perf::PinnedPages,
 }
 
 impl Drop for RegisteredBuffer {
@@ -4586,6 +4589,7 @@ fn buffer_node(
             pages: Arc::new(pinned),
             charged: ring.charged.clone(),
             count,
+            _pinned: c.processes.perf_events.pin(c.mem.id(), count),
         }),
         tag,
     })))

@@ -63,8 +63,20 @@ impl Accounts {
     fn user(&self, uid: u32) -> u64 {
         lock(&self.users).get(&uid).copied().unwrap_or(0)
     }
-    fn pinned(&self, space: u64) -> u64 {
+    /// The pages address space `space` has pinned (`pinned_vm`).
+    pub(crate) fn pinned(&self, space: u64) -> u64 {
         lock(&self.pinned).get(&space).copied().unwrap_or(0)
+    }
+    /// Adds `pages` to what address space `space` has pinned, as another
+    /// pin than a ring buffer's does (io_uring's `io_account_mem`).
+    pub(crate) fn pin(&self, space: u64, pages: u64) {
+        if pages != 0 {
+            *lock(&self.pinned).entry(space).or_default() += pages;
+        }
+    }
+    /// Gives back what [`Self::pin`] added.
+    pub(crate) fn unpin(&self, space: u64, pages: u64) {
+        take(&self.pinned, space, pages);
     }
     /// `perf_mmap_account`.
     fn charge(&self, uid: u32, user: u64, space: u64, pinned: u64) {

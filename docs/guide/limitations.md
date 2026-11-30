@@ -245,8 +245,10 @@ verified.
   threads went to sleep, as nothing preempts a guest thread, so `status` shows
   those as `voluntary_ctxt_switches` and 0 as `nonvoluntary_ctxt_switches`,
   and `getrusage` and a wait's rusage as `ru_nvcsw` and 0 as `ru_nivcsw`.
-  `status` has no `VmPin` or `VmPTE`, as nothing counts the pages pinned
-  (`pinned_vm`) or the bytes of the page tables.
+  `status` has no `VmPTE`, as there are no page tables whose bytes to
+  count. Its `VmPin` counts a registered io_uring buffer's pages on the
+  address space that registers it, where Linux counts them on the space
+  that made the ring.
   Another process's thread is `D (disk sleep)` only in the waits Linux makes
   `TASK_KILLABLE` or `TASK_UNINTERRUPTIBLE` that paludarium has (see
   features) and `S (sleeping)` in every other, where Linux also shows its

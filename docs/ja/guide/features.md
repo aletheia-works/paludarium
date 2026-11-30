@@ -4040,7 +4040,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じ順番で持ちます
   （umask、ID、スレッドの数、シグナルのマスク、ケーパビリティなど）。メモリの項目は
   Linux の `task_mem` のもので、ゾンビは示しません。マップの大きさの最大値と大きさ
-  （`VmPeak`、`VmSize`）、ロックしたメモリ（`VmLck`）、常駐するメモリの最大値と常駐する
+  （`VmPeak`、`VmSize`）、ロックしたメモリ（`VmLck`）、ピン留めしたメモリ（`VmPin`。Linux の `pinned_vm` で、io_uring に登録した
+  バッファーと、perf のリングバッファーのうち `kernel.perf_event_mlock_kb` を超えたページです。登録したり
+  マップしたりしたアドレス空間に数えます）、常駐するメモリの最大値と常駐する
   メモリ（`VmHWM`、`VmRSS`）、それを匿名のもの、ファイルのもの、shmem のものに分けたもの
   （`RssAnon`、`RssFile`、`RssShmem`）、書き込めるプライベートなマップとスタック（`VmData`、
   `VmStk`）、コードの範囲とそのほかの実行できるマップ（`VmExe`、`VmLib`）です。スワップ
@@ -4052,7 +4054,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ファイルの最後には、ゾンビのものでも `x86_Thread_features` と `x86_Thread_features_locked`
   があり、ここにはシャドースタックがないので、ユーザーのシャドースタックを組み込んだ Linux が
   何も有効にもロックもしていないスレッドに示すとおり、どちらも空です。
-  `VmPin`、`VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
+  `VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
   最大値は Linux の `hiwater_vm` です。`vms_complete_munmap_vmas` が `update_hiwater_vm`
   を呼ぶのと同じく、アンマップがマップされたページを取り除くときに記録します。それを置き換える
   固定のマップは、そのあとで自分のページを数えます。`mremap` がページを

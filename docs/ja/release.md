@@ -30,6 +30,10 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    JSR の版のメタデータは毎回新しい `?uncached=` のクエリを付けて問い合わせます。
 5. **タグ**：すべての公開が成功した後で、最後にタグと GitHub Release を作ります。
    GitHub Release の本文には、マージした release PR の本文のリリースノートを使います。
+   ノートが本文に入りきらないとき、Release Please はそれを
+   `release-please--branches--main--components--paludarium--release-notes` ブランチの
+   `release-notes.md` に置き、本文にはそこへのリンクだけを書きます。そのときは、release PR を
+   マージした時点のそのブランチのファイルからノートを読みます。
    前の Publish の run が止まっている間に main が進むと、公開するのは release PR の
    マージコミットより後の main の head になります。そのときは、間に入ったコミットのうち
    `feat`、`fix`、`perf`、`revert` を、Release Please と同じ形でそれぞれの節に書き足します。

@@ -441,10 +441,9 @@ impl paludarium_host::ThreadCpuClock for WallClock {
 fn host_cpu_time(host: &dyn Host) -> u64 {
     host.thread_cpu_time().unwrap_or_else(|_| monotonic(host))
 }
-/// The clock a timed system call is timed by: the thread's CPU clock,
-/// which leaves out what the host gave other threads and the time the call
-/// slept, or the monotonic clock where the host has none, as in
-/// WebAssembly.
+/// The clock a timed system call is timed by, [`host_cpu_time`]: a CPU
+/// clock leaves out what the host gave other threads and the time the call
+/// slept.
 fn call_clock(host: &dyn Host) -> u64 {
     host_cpu_time(host)
 }

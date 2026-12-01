@@ -284,8 +284,19 @@ impl SignalInbox {
     /// sent to `sent` if it is for the process.
     /// A signal for the thread that Linux would queue ([`Tif::queues`])
     /// counts as an arrival as it is sent, as `signalfd_notify` wakes the
-    /// process's signal files then, not as its thread takes it in later.
+    /// process's signal files then, not as its thread takes it in later; one
+    /// for the process is counted by the group
+    /// ([`crate::ThreadGroup::send_process_signal_to`]).
     pub(crate) fn send_to(&self, signal: signals::PendingSignal, sent: Sent) -> Result<(), Errno> {
+        self.send_queued(signal, sent).map(|_| ())
+    }
+    /// [`Self::send_to`], and whether it queued the signal: not one already
+    /// waiting here, as a standard signal is kept once.
+    pub(crate) fn send_queued(
+        &self,
+        signal: signals::PendingSignal,
+        sent: Sent,
+    ) -> Result<bool, Errno> {
         let number = signal.number;
         if !(1..=64).contains(&number) {
             return Err(Errno::EINVAL);
@@ -299,7 +310,7 @@ impl SignalInbox {
                 .iter()
                 .any(|s| s.number == number && s.target == signal.target)
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut signal = signal;
         if let Some(ignored) = ignored {
@@ -313,7 +324,7 @@ impl SignalInbox {
         self.wake.store(true, Ordering::SeqCst);
         self.notices.fetch_add(1, Ordering::SeqCst);
         self.notify_listeners();
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn subscribe(&self, wake: &Arc<AtomicBool>) {
         let mut listeners = self

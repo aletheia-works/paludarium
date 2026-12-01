@@ -1653,9 +1653,10 @@ fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
     assert_eq!(tickets().1, before.1);
     assert_eq!(inboxes[1].others_arrivals(), 1);
     assert_eq!(inboxes[2].others_arrivals(), 0);
-    // A process-directed one counts for the other process as its own
-    // process takes it in, and once for its own threads, which add the
-    // process's count and the others' as `signalfd::observe` does.
+    // A process-directed one counts for the other process as it is sent,
+    // before its own process takes it in, and once for its own threads,
+    // which add the process's count and the others' as `signalfd::observe`
+    // does. Another of a standard number already pending counts for none.
     let seen = |group: &ThreadGroup, inbox: &SignalInbox| {
         group
             .process_pending_set()
@@ -1665,11 +1666,17 @@ fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
     let own_before = seen(&first, &inboxes[0]);
     let before = tickets();
     first.send_process_from(12, 9, 0).unwrap();
-    assert_eq!(first.process_pending_set().0, 1 << 11);
     assert_ne!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    assert_eq!(first.process_pending_set().0, 1 << 11);
     assert_eq!(seen(&sharing, &inboxes[1]), 2);
     assert_eq!(seen(&first, &inboxes[0]), own_before.wrapping_add(1));
     assert_eq!(sharing.process_pending_set().0, 0);
+    let before = tickets();
+    first.send_process_from(12, 9, 0).unwrap();
+    assert_eq!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    assert_eq!(seen(&first, &inboxes[0]), own_before.wrapping_add(1));
     // After `execve`, neither process's signals reach the other, and the
     // count the process's own files see does not move as it changes.
     let own_before = seen(&first, &inboxes[0]);

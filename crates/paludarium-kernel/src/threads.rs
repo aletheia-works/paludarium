@@ -1100,6 +1100,8 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner);
         let times = self.accounted_times();
         let now = times.total.saturating_sub(behind);
+        // The tick lag is in CPU time, and taking it off the user time as
+        // well can only make SIGVTALRM later than Linux's, never earlier.
         let user = times.user().saturating_sub(behind);
         // `check_cpu_itimer` and `check_rlimit` send to the thread that runs.
         let send = |number| {
@@ -1434,15 +1436,40 @@ impl ThreadGroup {
         self.send_process_signal_to(signal, Sent::Leader)
     }
     /// The same, through its task `sent`.
+    ///
+    /// A signal it queues counts as an arrival as it is sent, for the signal
+    /// files of this process and of those sharing its dispositions, as
+    /// Linux's `signalfd_notify` wakes them then, not as a thread takes it
+    /// in later; but a standard one already pending for the process, which
+    /// queues nothing (`legacy_queue`), does not.
     pub(crate) fn send_process_signal_to(
         &self,
         signal: signals::PendingSignal,
         sent: Sent,
     ) -> Result<(), Errno> {
-        if !self.prepare(signal.number, sent) {
+        let number = signal.number;
+        if !self.prepare(number, sent) {
             return Ok(());
         }
-        self.inbox_of_process().send_to(signal, sent)
+        let fresh = !(1..32).contains(&number)
+            || !self
+                .process_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .iter()
+                .any(|s| s.number == number && s.target == signals::PendingTarget::Process);
+        let queued = self.inbox_of_process().send_queued(
+            signals::PendingSignal {
+                counted: fresh,
+                ..signal
+            },
+            sent,
+        )?;
+        if queued && fresh {
+            self.signal_arrivals().add(1);
+        }
+        Ok(())
     }
     /// Sends thread `tid` of this process `signal`, directed at it.
     pub(crate) fn send_thread_signal(

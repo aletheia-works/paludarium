@@ -17603,3 +17603,37 @@ fn root_makes_and_removes_names_in_dev_for_the_whole_machine() {
     assert_eq!(f.ret(87, &[fifo]), 0);
     assert_eq!(f.ret(4, &[dir, DATA + 0x600]), errno(Errno::ENOENT));
 }
+#[test]
+fn a_bind_of_dev_makes_and_removes_the_names_of_dev_itself() {
+    let mut f = fixture();
+    let d = put(&mut f, 0x200, b"/tmp/d");
+    let dev = put(&mut f, 0x240, b"/dev");
+    let made = put(&mut f, 0x280, b"/tmp/d/made");
+    let made_dev = put(&mut f, 0x2c0, b"/dev/made");
+    let file = put(&mut f, 0x300, b"/tmp/d/made/file");
+    let moved = put(&mut f, 0x340, b"/tmp/d/moved");
+    let null = put(&mut f, 0x380, b"/tmp/d/null");
+    let null_moved = put(&mut f, 0x3c0, b"/tmp/d/null-moved");
+    let out = DATA + 0x600;
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    assert_eq!(f.ret(165, &[dev, d, 0, 4096, 0]), 0);
+    // A name made through the bind mount is one of /dev's, and back.
+    assert_eq!(f.ret(83, &[made, 0o755]), 0);
+    assert_eq!(f.ret(4, &[made_dev, out]), 0);
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(whole(&mut f, b"/dev/made/file"), b"");
+    assert_eq!(f.ret(82, &[made, moved]), 0);
+    assert_eq!(f.ret(4, &[made_dev, out]), errno(Errno::ENOENT));
+    // The kernel's own names stay its own through the bind mount.
+    assert_eq!(f.ret(87, &[null]), errno(Errno::EPERM));
+    assert_eq!(f.ret(82, &[null, null_moved]), errno(Errno::EPERM));
+    assert_eq!(f.ret(83, &[null, 0o755]), errno(Errno::EEXIST));
+    // The mount's place itself is a mount point.
+    assert_eq!(f.ret(84, &[d]), errno(Errno(16)));
+    let moved_file = put(&mut f, 0x400, b"/tmp/d/moved/file");
+    assert_eq!(f.ret(87, &[moved_file]), 0);
+    assert_eq!(f.ret(84, &[moved]), 0);
+    assert_eq!(f.ret(4, &[moved, out]), errno(Errno::ENOENT));
+}

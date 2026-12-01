@@ -296,9 +296,8 @@ verified.
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
   neither removed nor renamed, nor replaced by a rename (`EPERM`), where
-  Linux's root may, and a bind mount of `/dev` shows the kernel's names
-  only, not the ones root added. A character or block device node is
-  `EPERM` there as elsewhere.
+  Linux's root may. A character or block device node is `EPERM` there as
+  elsewhere.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but

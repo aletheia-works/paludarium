@@ -8243,7 +8243,9 @@ one only with an `--allow-net`.
   regular file, `symlink`, an `open` with `O_CREAT`), and removes, links
   and renames them, as devtmpfs does: they stay for the whole machine,
   numbered past the kernel's own, and `/dev` lists them after its own
-  names; another user gets `EACCES` from `/dev`'s mode.
+  names; another user gets `EACCES` from `/dev`'s mode. A name made,
+  removed or renamed in a bind mount of `/dev` (or of `/proc`) is one of
+  that directory itself, so the same rules hold there.
 - `linkat` takes `AT_SYMLINK_FOLLOW`, which follows a symbolic link the old
   path ends in (a dangling one is `ENOENT`) and a link in `/proc/self/fd` to
   the descriptor's file, and `AT_EMPTY_PATH`, which with an empty old path

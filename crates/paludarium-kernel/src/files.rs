@@ -1152,7 +1152,28 @@ impl Files {
         if generated(&named) || named == b"/proc" || named == b"/dev" {
             return Ok(named);
         }
-        Ok(into_generated(&*self.fs(), &named, false).unwrap_or(named))
+        if let Some(linked) = into_generated(&*self.fs(), &named, false) {
+            return Ok(linked);
+        }
+        Ok(self.parent_through_generated(&named).unwrap_or(named))
+    }
+    /// `named` with its directory in a bind mount of a directory the
+    /// kernel generates (`/dev` bound onto `/tmp/d`) as that directory's own
+    /// path, its last name (and trailing slashes) kept: a name made,
+    /// removed or renamed there is one of the kernel's directory, as on
+    /// Linux, where the bind mount shows the same file system. None for a
+    /// name elsewhere, and for the mount's place itself, whose directory
+    /// is not in it.
+    fn parent_through_generated(&self, named: &[u8]) -> Option<Vec<u8>> {
+        let end = named.iter().rposition(|&b| b != b'/')? + 1;
+        let slash = named[..end].iter().rposition(|&b| b == b'/')?;
+        let parent = if slash == 0 {
+            &b"/"[..]
+        } else {
+            &named[..slash]
+        };
+        let (file, _) = self.through_generated(parent, true)?;
+        Some([&file[..], &named[slash..]].concat())
     }
     /// The path `joined`, whose `..` would leave `root` as written, with
     /// everything up to its last `..` walked as Linux walks it: a `..`

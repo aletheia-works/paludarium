@@ -446,6 +446,18 @@ impl SignalInbox {
                         || self.tif.drops_unhandled(number, synchronous)),
         )
     }
+    /// The signals the group's actions ignore ([`signals::ignored_set`]);
+    /// `None` for an inbox of no group.
+    fn ignored_set(&self) -> Option<u64> {
+        let slot = self
+            .actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let actions = Arc::clone(&slot.lock().unwrap_or_else(PoisonError::into_inner));
+        let set = signals::ignored_set(&actions.lock().unwrap_or_else(PoisonError::into_inner));
+        Some(set)
+    }
     /// Counts signal `number`, sent for this inbox's thread, as an arrival
     /// for every thread of the group if Linux would queue it; whether it did.
     /// Under the queue's lock, which a drain sets the thread's own pending
@@ -541,13 +553,22 @@ impl SignalInbox {
     /// shared queue first, so that every thread sees the process's signals in
     /// one queue and in the order they came, as Linux keeps them.
     pub(crate) fn drain(&self, process: &mut ThreadState) -> WakeReceipt {
+        let discards = self
+            .discards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // What the group's actions ignore, read before the queue's lock as
+        // [`Self::ignores`] is, once there has been a discard to catch up on.
+        // With no actions to look at (an inbox of no group), a periodic
+        // timer's signal is handed over, as one still ignored.
+        let ignored = discards
+            .as_ref()
+            .filter(|discards| discards.marked())
+            .map_or(!0, |_| self.ignored_set().unwrap_or(!0));
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(discards) = &*self.discards.lock().unwrap_or_else(PoisonError::into_inner) {
-            // With no actions to look at (an inbox of no group), a periodic
-            // timer's signal is handed over, as one still ignored.
-            discards.apply(process, |number| {
-                self.ignores(number, false).unwrap_or(true)
-            });
+        if let Some(discards) = &discards {
+            discards.apply(process, |number| ignored >> (number - 1) & 1 != 0);
         }
         let control = self.control_wake.swap(false, Ordering::SeqCst);
         let received = WakeReceipt {

@@ -140,6 +140,18 @@ fn valid_stack(ss: u16, mem: &AddressSpace) -> u16 {
 pub(crate) fn ignored_by(handler: u64, number: i32) -> bool {
     handler == SIG_IGN || handler == 0 && matches!(number, 17 | 18 | 23 | 28)
 }
+/// The signals `actions` ignores ([`ignored_by`]), bit `n - 1` for signal
+/// `n`.
+pub(crate) fn ignored_set(actions: &std::collections::BTreeMap<i32, SignalAction>) -> u64 {
+    (1..=64).fold(0, |set, number| {
+        let handler = actions.get(&number).map_or(0, |action| action.handler);
+        if ignored_by(handler, number) {
+            set | 1 << (number - 1)
+        } else {
+            set
+        }
+    })
+}
 /// When a `sigaction` last discarded each signal's pending instances, as
 /// Linux's `flush_sigqueue_mask` does for a signal it makes ignored. Each
 /// discard takes the next generation, and every signal records the
@@ -155,6 +167,9 @@ pub(crate) struct Discards {
     generations: [std::sync::atomic::AtomicU64; 64],
     handed: std::sync::Mutex<Vec<(i32, TimerSignal)>>,
     any_handed: std::sync::atomic::AtomicBool,
+    /// Whether any discard was made, before which no thread need look at
+    /// what is ignored as it catches up.
+    marked: std::sync::atomic::AtomicBool,
 }
 static GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -168,6 +183,7 @@ impl Default for Discards {
             generations: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             handed: std::sync::Mutex::default(),
             any_handed: std::sync::atomic::AtomicBool::new(false),
+            marked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -186,6 +202,11 @@ impl Discards {
             slot.store(generation, Ordering::SeqCst);
         }
         LATEST.store(generation, Ordering::SeqCst);
+        self.marked.store(true, Ordering::SeqCst);
+    }
+    /// Whether a discard has been made.
+    pub(crate) fn marked(&self) -> bool {
+        self.marked.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Drops the signals in `state` sent before their latest discard, but a
     /// periodic timer's: that one is handed over while `ignored` says its

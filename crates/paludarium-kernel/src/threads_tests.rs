@@ -1821,3 +1821,49 @@ fn a_default_ignored_timer_signal_taken_in_waits_for_the_next_expiry() {
     inbox.drain(&mut runner);
     assert!(has(&runner));
 }
+/// The same, the thread catching up in its inbox's drain, as a wait does,
+/// and taking the signal back through the group's drain: before the ignore
+/// lifts it is handed over, after it the thread keeps it.
+#[test]
+fn a_thread_catching_up_in_a_drain_hands_its_timer_signal_over() {
+    for unignored_first in [false, true] {
+        let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+        runner.signal_mask = 1 << 9; // SIGUSR1 blocked, to stay pending
+        group
+            .timers
+            .lock()
+            .unwrap()
+            .create(crate::timers::PosixTimer {
+                signal: Some(10),
+                thread: Some(2),
+                deadline: Some(5_000),
+                interval: 1_000_000_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        group.expire_due(5_000);
+        inbox.drain(&mut runner);
+        let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 10);
+        assert!(has(&runner));
+        let ignore = crate::SignalAction {
+            handler: signals::SIG_IGN,
+            ..Default::default()
+        };
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        if unignored_first {
+            group.set_action(10, crate::SignalAction::default());
+            group.unignore_timers(10, Some(1));
+            inbox.drain(&mut runner);
+            assert!(has(&runner), "kept, caught up after the unignore");
+            continue;
+        }
+        inbox.drain(&mut runner);
+        assert!(!has(&runner), "handed over while ignored");
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        group.drain_process(&mut runner);
+        inbox.drain(&mut runner);
+        assert!(has(&runner), "back after the unignore");
+    }
+}

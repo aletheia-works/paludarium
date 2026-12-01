@@ -271,6 +271,31 @@ impl Scalar {
         .tidy(Width::W64)
     }
 
+    /// A `BPF_END` of `size` bits (16, 32 or 64), as Linux's
+    /// `scalar_byte_swap` leaves the register: where the bytes are swapped,
+    /// the known bits are swapped within the size (those above it 0) and
+    /// the intervals forgotten; a size of 16 or 32 then keeps only those
+    /// bits (`coerce_reg_to_size`); and the intervals are made again from
+    /// what is left. A 64-bit one that swaps nothing leaves it as it was.
+    pub(super) fn byte_swapped(self, size: u32, swap: bool) -> Scalar {
+        let mut s = self;
+        if swap {
+            let bswap = |v: u64| match size {
+                16 => u64::from((v as u16).swap_bytes()),
+                32 => u64::from((v as u32).swap_bytes()),
+                _ => v.swap_bytes(),
+            };
+            s = Scalar {
+                bits: Bits::new(bswap(self.bits.known), bswap(self.bits.unknown)),
+                ..Scalar::ANY
+            };
+        }
+        if size < 64 {
+            s = s.truncated(size / 8);
+        }
+        s.tidy(Width::W64)
+    }
+
     /// What the facts tell of each other, in this order: the intervals
     /// from the known bits; each interval from the other where the values
     /// do not cross the sign; the known bits from the unsigned interval;
@@ -748,6 +773,22 @@ mod tests {
             for bytes in [1, 2, 4] {
                 let mask = (1u64 << (bytes * 8)) - 1;
                 assert!(a.truncated(bytes).holds_value(x & mask, Width::W64));
+            }
+            for size in [16, 32, 64] {
+                for swap in [false, true] {
+                    let v = match (size, swap) {
+                        (16, true) => u64::from((x as u16).swap_bytes()),
+                        (32, true) => u64::from((x as u32).swap_bytes()),
+                        (_, true) => x.swap_bytes(),
+                        (64, false) => x,
+                        (_, false) => x & ((1u64 << size) - 1),
+                    };
+                    let r = a.byte_swapped(size, swap);
+                    assert!(
+                        r.holds_value(v, Width::W64),
+                        "{size} {swap} {a:?} {x:#x} -> {r:?}"
+                    );
+                }
             }
         }
     }

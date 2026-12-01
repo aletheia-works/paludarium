@@ -3790,6 +3790,21 @@ static int case_ranges(void) {
          ALWAYS(0x35, 2, 0, 1, 4));
     LOAD("high nibble clear, at most 15", MOV(0, 0), BYTE, I(0x45, 2, 0, 2, 0xf0),
          ALWAYS(0xb5, 2, 0, 1, 15));
+    /* A byte swap: its known bits swapped, the bounds made again from them,
+       and a 16- or 32-bit one truncated. BPF_TO_LE swaps nothing here. */
+    LOAD("byte swapped 16, at most 0xff00", MOV(0, 0), BYTE, I(0xd7, 2, 0, 0, 16),
+         ALWAYS(0xb5, 2, 0, 1, 0xff00));
+    LOAD("byte swapped 16, low byte clear", MOV(0, 0), BYTE, I(0xd7, 2, 0, 0, 16),
+         NEVER(0x45, 2, 0, 1, 0xff));
+    LOAD("to_le 16 of a word below 2^16", MOV(0, 0), WORD, I(0xd4, 2, 0, 0, 16),
+         ALWAYS(0xb5, 2, 0, 1, 0xffff));
+    LOAD("bswap64 of a 32-bit load, low half clear", MOV(0, 0), MARK, I(0xd7, 2, 0, 0, 64),
+         NEVER(0x45, 2, 0, 1, 0x7fffffff));
+    LOAD("to_be 32 of a byte below 2^32", MOV(0, 0), BYTE, I(0xdc, 2, 0, 0, 32), TWO32,
+         ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("a known value swapped", MOV(0, 0), MOV(2, 0x0102), I(0xd7, 2, 0, 0, 16),
+         ALWAYS(0x15, 2, 0, 1, 0x0201));
+    LOAD("to_le 64 keeps the bounds", MOV(0, 0), BYTE, I(0xd4, 2, 0, 0, 64), ALWAYS(0xb5, 2, 0, 1, 255));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3809,6 +3824,8 @@ static int case_ranges(void) {
        so a byte at most 100 is then at most 126. */
     LOAD("bits not set forget the bounds", MOV(0, 0), BYTE, I(0x25, 2, 0, 3, 100),
          I(0x45, 2, 0, 2, 1), ALWAYS(0xb5, 2, 0, 1, 100));
+    LOAD("byte swap of a word is any 16 bits", MOV(0, 0), WORD, I(0xd7, 2, 0, 0, 16),
+         ALWAYS(0xb5, 2, 0, 1, 0xff00));
     return 0;
 }
 #undef TRAP

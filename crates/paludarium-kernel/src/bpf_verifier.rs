@@ -2639,8 +2639,12 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                             }
                         }
                     } else {
-                        // A byte swap's value is not followed.
-                        UNKNOWN
+                        // A byte swap: always for BPF_ALU64 (bswap), and
+                        // for BPF_TO_BE on this little-endian machine;
+                        // BPF_TO_LE only truncates.
+                        let swap = wide || insn.x();
+                        let size = u32::try_from(insn.imm).unwrap_or(64);
+                        Reg::Scalar(v.byte_swapped(size, swap))
                     };
                 }
                 _ => {
@@ -3795,6 +3799,114 @@ mod tests {
                 ],
             ),
         ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    /// `BPF_END` as Linux's `scalar_byte_swap` leaves a register: the
+    /// known bits swapped where the bytes are, the bounds forgotten, a 16-
+    /// or 32-bit size truncated, and the bounds made again from the bits
+    /// (bpf-prog-ranges has the same programs).
+    #[test]
+    fn a_byte_swap_keeps_what_its_bits_tell() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let mark = || ldx(0x00, 2, 1, 8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let two32 = || [mov(3, 1), i(0x67, 3, 0, 0, 32)];
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "byte swapped 16, at most 0xff00",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0xd7, 2, 0, 0, 16),
+                    i(0xb5, 2, 0, 1, 0xff00),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "byte swapped 16, low byte clear",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0xd7, 2, 0, 0, 16),
+                    i(0x45, 2, 0, 1, 0xff),
+                    exit(),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "to_le 16 of a word below 2^16",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0xd4, 2, 0, 0, 16),
+                    i(0xb5, 2, 0, 1, 0xffff),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "bswap64 of a 32-bit load, low half clear",
+                vec![
+                    mov(0, 0),
+                    mark(),
+                    i(0xd7, 2, 0, 0, 64),
+                    i(0x45, 2, 0, 1, 0x7fff_ffff),
+                    exit(),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            ("to_be 32 of a byte below 2^32", {
+                let mut p = vec![mov(0, 0), byte(), i(0xdc, 2, 0, 0, 32)];
+                p.extend(two32());
+                p.extend([i(0xad, 2, 3, 1, 0), trap(), exit()]);
+                p
+            }),
+            (
+                "a known value swapped",
+                vec![
+                    mov(0, 0),
+                    mov(2, 0x0102),
+                    i(0xd7, 2, 0, 0, 16),
+                    i(0x15, 2, 0, 1, 0x0201),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "to_le 64 keeps the bounds",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0xd4, 2, 0, 0, 64),
+                    i(0xb5, 2, 0, 1, 255),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![(
+            "byte swap of a word is any 16 bits",
+            vec![
+                mov(0, 0),
+                word(),
+                i(0xd7, 2, 0, 0, 16),
+                i(0xb5, 2, 0, 1, 0xff00),
+                trap(),
+                exit(),
+            ],
+        )];
         for (name, program) in &reached {
             let r = verify(program, Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");

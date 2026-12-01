@@ -7359,7 +7359,8 @@ kernel.
   does; the C library builds the thread on `SIGEV_THREAD_ID`. A thread's timer
   signal adds to its overrun only while the thread has not taken it yet, and
   is lost if the thread has exited. A periodic timer's signal that would be
-  dropped as ignored, as it is sent or as `sigaction` makes it ignored, is
+  dropped as ignored, as it is sent or as `sigaction` makes it ignored (one
+  a thread has taken in already too, as that thread catches up), is
   kept aside with its later expiries counted as overruns, as Linux's
   `signal->ignored_posix_timers`. It is queued again when `sigaction` replaces `SIG_IGN`;
   one ignored by default goes back at its timer's next expiry. A one-shot

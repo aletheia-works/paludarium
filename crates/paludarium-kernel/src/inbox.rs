@@ -543,7 +543,9 @@ impl SignalInbox {
     pub(crate) fn drain(&self, process: &mut ThreadState) -> WakeReceipt {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(discards) = &*self.discards.lock().unwrap_or_else(PoisonError::into_inner) {
-            discards.apply(process);
+            discards.apply(process, |number| {
+                self.ignores(number, false).unwrap_or(true) || matches!(number, 17 | 18 | 23 | 28)
+            });
         }
         let control = self.control_wake.swap(false, Ordering::SeqCst);
         let received = WakeReceipt {
@@ -753,7 +755,7 @@ mod signals_time_tests {
         // The caller's own discard.
         let discards = signals::Discards::default();
         discards.mark(10);
-        discards.apply(&mut state);
+        discards.apply(&mut state, |_| true);
         two.send_thread(10, 0).unwrap();
         assert_eq!(one.others_arrivals(), 2);
         two.drain(&mut state);

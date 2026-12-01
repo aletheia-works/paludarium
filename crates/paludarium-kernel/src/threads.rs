@@ -1190,12 +1190,56 @@ impl ThreadGroup {
             }
         }
     }
+    /// Whether a periodic timer's signal `number` the process's action
+    /// discarded stays kept aside: while the action ignores it, and for a
+    /// signal ignored by default (SIGCHLD, SIGCONT, SIGURG, SIGWINCH) until
+    /// its timer next expires, as Linux's `do_sigaction` queues kept
+    /// signals again only when `SIG_IGN` gives way (`was_ignored`).
+    fn ignores_now(&self, number: i32) -> bool {
+        let handler = self
+            .shared_actions()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&number)
+            .map_or(0, |action| action.handler);
+        handler == signals::SIG_IGN || matches!(number, 17 | 18 | 23 | 28)
+    }
+    /// Keeps aside the periodic timers' signals threads handed over as they
+    /// caught up on a discard while those signals were ignored
+    /// ([`signals::Discards::apply`]), as Linux kept them aside as
+    /// `sigaction` made them ignored.
+    fn keep_handed_aside(&self) -> Vec<i32> {
+        let handed = self.discards.take_handed();
+        if handed.is_empty() {
+            return Vec::new();
+        }
+        let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut numbers: Vec<i32> = handed.iter().map(|&(number, _)| number).collect();
+        for (number, signal) in handed {
+            timers.set_aside(signal, number);
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+    }
+    /// [`Self::keep_handed_aside`], and queues again those of a signal
+    /// `sigaction` no longer ignores, which it did not find aside as it
+    /// lifted the ignore.
+    fn settle_handed(&self) {
+        for number in self.keep_handed_aside() {
+            if !self.ignores_now(number) {
+                self.unignore_timers(number, None);
+            }
+        }
+    }
     /// Queues again the signals kept aside of the timers that send signal
     /// `number`, which `sigaction` no longer ignores, as Linux's
     /// `posixtimer_sig_unignore` does: one for the process through thread
     /// `caller`, which called `sigaction` (`current`), or the leader if it
     /// is not known; one for a thread to that thread, unless it has exited.
     pub(crate) fn unignore_timers(&self, number: i32, caller: Option<u32>) {
+        // Those a thread handed over since are kept aside first.
+        self.keep_handed_aside();
         let (directed, queued) = {
             let mut pending = self
                 .process_pending
@@ -2607,9 +2651,9 @@ impl ThreadGroup {
     /// themselves; `local`, the caller's, drops them now.
     ///
     /// A periodic timer's signal taken away is kept aside, as Linux's
-    /// `sigqueue_free_ignored` does ([`crate::timers::Timers::set_aside`]),
-    /// except one another thread has taken in already, which that thread
-    /// drops.
+    /// `sigqueue_free_ignored` does ([`crate::timers::Timers::set_aside`]);
+    /// one another thread has taken in already is handed over as that
+    /// thread catches up ([`signals::Discards::apply`]).
     pub(crate) fn discard_pending(&self, number: i32, local: &mut ThreadState) {
         let mut timers: Vec<signals::TimerSignal> = local
             .pending
@@ -2619,7 +2663,7 @@ impl ThreadGroup {
             .collect();
         self.discards.mark(number);
         self.targets.forget_own(number);
-        self.discards.apply(local);
+        self.discards.apply(local, |n| self.ignores_now(n));
         let mut pending = self
             .process_pending
             .lock()
@@ -2652,7 +2696,8 @@ impl ThreadGroup {
     }
     /// Drops what `local` holds of signals discarded since they were sent.
     pub(crate) fn apply_discards(&self, local: &mut ThreadState) {
-        self.discards.apply(local);
+        self.discards.apply(local, |n| self.ignores_now(n));
+        self.settle_handed();
     }
     /// How many signals have been sent to the process inbox so far
     /// ([`SignalInbox::notices`]). A wait reads it before its own inbox
@@ -2738,7 +2783,8 @@ impl ThreadGroup {
         {
             local.signal_actions.insert(number, action);
         }
-        self.discards.apply(local);
+        self.discards.apply(local, |n| self.ignores_now(n));
+        self.settle_handed();
         let inbox = self.inbox_of_process();
         // Counted before they are moved: one sent between shows later.
         let notices = inbox.notices();

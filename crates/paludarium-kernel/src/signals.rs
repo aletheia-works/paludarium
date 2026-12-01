@@ -139,7 +139,17 @@ fn valid_stack(ss: u16, mem: &AddressSpace) -> u16 {
 /// discard takes the next generation, and every signal records the
 /// generation it was sent in, so dropping the instances sent before a
 /// discard keeps those sent after it, whenever a thread catches up.
-pub(crate) struct Discards([std::sync::atomic::AtomicU64; 64]);
+///
+/// A periodic timer's signal a thread catches up on is not dropped but
+/// handed over, to be kept aside as Linux's `posixtimer_sig_ignore` keeps
+/// it ([`crate::ThreadGroup::settle_handed`]), or kept by the thread if
+/// the signal is no longer ignored by then, as `posixtimer_sig_unignore`
+/// would have queued it to that thread again.
+pub(crate) struct Discards {
+    generations: [std::sync::atomic::AtomicU64; 64],
+    handed: std::sync::Mutex<Vec<(i32, TimerSignal)>>,
+    any_handed: std::sync::atomic::AtomicBool,
+}
 static GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The generation a signal sent now belongs to.
@@ -148,9 +158,11 @@ pub(crate) fn generation() -> u64 {
 }
 impl Default for Discards {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| {
-            std::sync::atomic::AtomicU64::new(0)
-        }))
+        Self {
+            generations: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            handed: std::sync::Mutex::default(),
+            any_handed: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 impl Discards {
@@ -161,21 +173,57 @@ impl Discards {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = LATEST.load(Ordering::SeqCst) + 1;
-        if let Some(slot) = usize::try_from(number - 1).ok().and_then(|i| self.0.get(i)) {
+        if let Some(slot) = usize::try_from(number - 1)
+            .ok()
+            .and_then(|i| self.generations.get(i))
+        {
             slot.store(generation, Ordering::SeqCst);
         }
         LATEST.store(generation, Ordering::SeqCst);
     }
-    /// Drops the signals in `state` sent before their latest discard.
-    pub(crate) fn apply(&self, state: &mut ThreadState) {
+    /// Drops the signals in `state` sent before their latest discard, but a
+    /// periodic timer's: that one is handed over while `ignored` says its
+    /// signal is still ignored, and kept if not.
+    pub(crate) fn apply(&self, state: &mut ThreadState, ignored: impl Fn(i32) -> bool) {
         use std::sync::atomic::Ordering;
+        let mut handed = Vec::new();
         state.pending.retain(|signal| {
-            usize::try_from(signal.number - 1)
+            let kept = usize::try_from(signal.number - 1)
                 .ok()
-                .and_then(|i| self.0.get(i))
-                .is_none_or(|slot| slot.load(Ordering::SeqCst) <= signal.born)
+                .and_then(|i| self.generations.get(i))
+                .is_none_or(|slot| slot.load(Ordering::SeqCst) <= signal.born);
+            match signal.timer {
+                Some(timer) if !kept && timer.periodic => {
+                    if !ignored(signal.number) {
+                        return true;
+                    }
+                    handed.push((signal.number, timer));
+                    false
+                }
+                _ => kept,
+            }
         });
         refresh_own(state);
+        if !handed.is_empty() {
+            self.handed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(handed);
+            self.any_handed.store(true, Ordering::SeqCst);
+        }
+    }
+    /// The timers' signals handed over since this was last called.
+    pub(crate) fn take_handed(&self) -> Vec<(i32, TimerSignal)> {
+        use std::sync::atomic::Ordering;
+        if !self.any_handed.swap(false, Ordering::SeqCst) {
+            return Vec::new();
+        }
+        std::mem::take(
+            &mut *self
+                .handed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 /// `si_pid`, `si_status` and the CPU time (`si_utime`) of a SIGCHLD.
@@ -228,6 +276,9 @@ pub(crate) struct TimerSignal {
     /// The timer's [`crate::timers::PosixTimer::seq`] as it expired: a
     /// signal of an earlier setting is dropped as it is taken.
     pub seq: u64,
+    /// Whether the timer was periodic as it sent it (Linux's
+    /// `it_sig_periodic`): only such a signal is kept aside while ignored.
+    pub periodic: bool,
 }
 /// `si_code` of a signal from a POSIX timer.
 pub(crate) const SI_TIMER: i32 = -2;

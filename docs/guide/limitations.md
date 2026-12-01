@@ -1371,10 +1371,7 @@ verified.
   to the leader when a thread that waits finds it first. Linux's
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
-  each thread runs on. A
-  thread-directed timer signal that another thread has already taken into its
-  own state is dropped when `sigaction` makes it ignored, where Linux keeps a
-  periodic timer's aside.
+  each thread runs on.
 - **A signalfd edge from a process sharing the dispositions, in part**: a
   signal for the whole of a process that shares its dispositions through
   `CLONE_SIGHAND` without `CLONE_THREAD` is an edge for the other process's

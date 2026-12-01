@@ -247,6 +247,7 @@ impl Timers {
                             overrun: missed,
                             value: timer.value,
                             seq: timer.seq,
+                            periodic: timer.interval != 0,
                         }),
                         ..PendingSignal::thread(number, SI_TIMER)
                     },
@@ -279,6 +280,7 @@ impl Timers {
                     overrun: missed,
                     value: timer.value,
                     seq: timer.seq,
+                    periodic: timer.interval != 0,
                 }),
                 ..PendingSignal::user(number, SI_TIMER)
             });
@@ -291,14 +293,14 @@ impl Timers {
             timer.overrun = overrun;
         }
     }
-    /// Keeps aside the signal of timer `id`, with its overrun, which was not
-    /// queued or was taken away as ignored, if the timer still sends that
-    /// signal and is periodic (`posixtimer_sig_ignore`); it is dropped if
-    /// not.
+    /// Keeps aside a timer's signal, with its overrun and stamp, which was
+    /// not queued or was taken away as ignored, if the timer is still there
+    /// to send that signal and was periodic as it sent it
+    /// (`posixtimer_sig_ignore`); it is dropped if not.
     pub(crate) fn set_aside(&mut self, signal: TimerSignal, number: i32) {
         if let Some(timer) = self.table.get_mut(&signal.id)
             && timer.signal == Some(number)
-            && timer.interval != 0
+            && signal.periodic
         {
             timer.aside = Some(signal.overrun);
             timer.aside_seq = signal.seq;
@@ -322,6 +324,7 @@ impl Timers {
                 overrun,
                 value: timer.value,
                 seq: timer.aside_seq,
+                periodic: true,
             };
             let base = if timer.thread.is_some() {
                 PendingSignal::thread(number, SI_TIMER)

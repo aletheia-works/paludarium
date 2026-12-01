@@ -1720,3 +1720,62 @@ fn itimer_virtual_counts_user_time_and_itimer_prof_all() {
     group.expire_timer(&mut running, now);
     assert!(pending(&running, 26));
 }
+/// A thread's periodic SIGEV_THREAD_ID timer signal, already taken into
+/// that thread's own state, is kept aside when `sigaction` makes it ignored
+/// and queued to that thread again when the ignore lifts, as Linux's
+/// `posixtimer_sig_ignore` and `posixtimer_sig_unignore` do; a one-shot
+/// timer's is dropped.
+#[test]
+fn a_thread_s_periodic_timer_signal_taken_in_comes_back_when_unignored() {
+    for periodic in [true, false] {
+        let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+        runner.signal_mask = 1 << 9; // SIGUSR1 blocked, to stay pending
+        group
+            .timers
+            .lock()
+            .unwrap()
+            .create(crate::timers::PosixTimer {
+                signal: Some(10),
+                thread: Some(2),
+                deadline: Some(5_000),
+                interval: if periodic { 1_000_000_000_000 } else { 0 },
+                ..Default::default()
+            })
+            .unwrap();
+        group.expire_due(5_000);
+        inbox.drain(&mut runner);
+        let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 10);
+        assert!(has(&runner));
+        let ignore = crate::SignalAction {
+            handler: signals::SIG_IGN,
+            ..Default::default()
+        };
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        // The thread catches up while it is ignored.
+        group.apply_discards(&mut runner);
+        assert!(!has(&runner));
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        inbox.drain(&mut runner);
+        assert_eq!(has(&runner), periodic, "periodic {periodic}");
+        // Caught up only once the ignore has lifted: a periodic one stays,
+        // as Linux queued it to the thread again then.
+        runner.pending.clear();
+        group.timers.lock().unwrap().get_mut(0).unwrap().deadline = Some(6_000);
+        group.expire_due(6_000);
+        inbox.drain(&mut runner);
+        assert!(has(&runner));
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        group.apply_discards(&mut runner);
+        inbox.drain(&mut runner);
+        assert_eq!(
+            runner.pending.iter().filter(|s| s.number == 10).count(),
+            usize::from(periodic),
+            "periodic {periodic}, caught up late"
+        );
+    }
+}

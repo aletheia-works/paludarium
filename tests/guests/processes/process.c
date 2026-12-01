@@ -16898,6 +16898,71 @@ static void ti_sleep(long ns) {
     while (nanosleep(&t, &t) && errno == EINTR) {
     }
 }
+/* A thread's SIGEV_THREAD_ID timer signal, already pending for it (taken
+ * in), when another thread makes it ignored and then handled again: a
+ * periodic timer's is kept aside and queued to the thread again (Linux's
+ * posixtimer_sig_ignore and posixtimer_sig_unignore), a one-shot one's
+ * is dropped. */
+static int tt_report[2], tt_go[2];
+static volatile sig_atomic_t tt_handled;
+static void tt_handler(int sig) {
+    (void)sig;
+    tt_handled++;
+}
+static void *tt_thread(void *unused) {
+    (void)unused;
+    int tid = (int)syscall(SYS_gettid);
+    write(tt_report[1], &tid, sizeof tid);
+    struct timespec ms = {0, 1000000};
+    sigset_t pending;
+    for (int i = 0; i < 5000; i++) {
+        sigpending(&pending);
+        if (sigismember(&pending, SIGUSR1)) break;
+        nanosleep(&ms, NULL);
+    }
+    int taken = sigismember(&pending, SIGUSR1);
+    write(tt_report[1], &taken, sizeof taken);
+    char byte;
+    read(tt_go[0], &byte, 1);
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+    int handled = tt_handled;
+    write(tt_report[1], &handled, sizeof handled);
+    return NULL;
+}
+static void tt_rows(const char *name, long interval) {
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    if (pipe(tt_report) || pipe(tt_go)) return;
+    tt_handled = 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, tt_thread, NULL);
+    int tid = 0;
+    read(tt_report[0], &tid, sizeof tid);
+    struct thread_event event = {7, SIGUSR1, 4, tid, {0}};
+    int id = -1;
+    syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &id);
+    struct itimerspec soon = {{interval, 0}, {0, 1000000}};
+    syscall(SYS_timer_settime, id, 0, &soon, NULL);
+    int taken = 0, handled = -1;
+    read(tt_report[0], &taken, sizeof taken);
+    signal(SIGUSR1, SIG_IGN);
+    struct sigaction action = {.sa_handler = tt_handler};
+    sigaction(SIGUSR1, &action, NULL);
+    write(tt_go[1], "x", 1);
+    read(tt_report[0], &handled, sizeof handled);
+    pthread_join(thread, NULL);
+    syscall(SYS_timer_delete, id);
+    for (int i = 0; i < 2; i++) {
+        close(tt_report[i]);
+        close(tt_go[i]);
+    }
+    printf("thread %s taken=%d handled=%d\n", name, taken, handled);
+}
 static int timer_ignored_worker(void) {
     sigset_t usr1, none;
     sigemptyset(&usr1);
@@ -16957,6 +17022,9 @@ static int timer_ignored_worker(void) {
     printf("blocked pending-while-ignored=%d\n", ti_usr1_pending());
     ti_action(ti_handler);
     ti_take("blocked unignored", id);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    tt_rows("periodic", 10);
+    tt_rows("one-shot", 0);
     sigprocmask(SIG_SETMASK, &none, NULL);
     return 0;
 }

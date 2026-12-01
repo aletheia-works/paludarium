@@ -567,9 +567,9 @@ impl SignalInbox {
             .filter(|discards| discards.marked())
             .map_or(!0, |_| self.ignored_set().unwrap_or(!0));
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(discards) = &discards {
-            discards.apply(process, |number| ignored >> (number - 1) & 1 != 0);
-        }
+        let handed = discards.as_ref().map_or(0, |discards| {
+            discards.apply(process, |number| ignored >> (number - 1) & 1 != 0)
+        });
         let control = self.control_wake.swap(false, Ordering::SeqCst);
         let received = WakeReceipt {
             signals: !queue.is_empty(),
@@ -590,6 +590,27 @@ impl SignalInbox {
         // Sender stores while holding this same mutex, preventing a lost wake.
         // A process signal still queued keeps it until it is dispatched.
         self.wake.store(!queue.is_empty(), Ordering::SeqCst);
+        drop(queue);
+        // An ignore lifted since `ignored` was read: what was handed over and
+        // not yet kept aside by that unignore is the thread's again.
+        if handed != 0
+            && let Some(discards) = &discards
+        {
+            let lifted = handed & !self.ignored_set().unwrap_or(!0);
+            let back = if lifted == 0 {
+                Vec::new()
+            } else {
+                discards.take_back(lifted)
+            };
+            if !back.is_empty() {
+                let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                for signal in back {
+                    signals::queue(process, signal);
+                }
+                self.tif.set_own(signals::own_set(process));
+                self.publish(process);
+            }
+        }
         received
     }
     /// Process dispatch must leave directed signals in their owning thread inbox.

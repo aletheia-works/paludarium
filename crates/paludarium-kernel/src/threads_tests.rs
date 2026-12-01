@@ -1867,3 +1867,31 @@ fn a_thread_catching_up_in_a_drain_hands_its_timer_signal_over() {
         assert!(has(&runner), "back after the unignore");
     }
 }
+/// A periodic timer's signal a thread hands over is reported, and one taken
+/// back (its ignore lifted meanwhile) is the thread's again as one sent
+/// now: a later catch-up keeps it, and nothing is left to keep aside.
+#[test]
+fn a_handed_over_timer_signal_taken_back_is_kept() {
+    let discards = signals::Discards::default();
+    let timer = signals::TimerSignal {
+        id: 0,
+        overrun: 0,
+        value: 0,
+        seq: 0,
+        periodic: true,
+    };
+    let mut state = ThreadState::default();
+    state.pending.push(signals::PendingSignal {
+        timer: Some(timer),
+        ..signals::PendingSignal::thread(10, signals::SI_TIMER)
+    });
+    discards.mark(10);
+    assert_eq!(discards.apply(&mut state, |_| true), 1 << 9);
+    assert!(state.pending.is_empty());
+    let back = discards.take_back(1 << 9);
+    assert_eq!(back.len(), 1);
+    assert!(discards.take_handed().is_empty());
+    state.pending.extend(back);
+    assert_eq!(discards.apply(&mut state, |_| true), 0);
+    assert_eq!(state.pending.len(), 1);
+}

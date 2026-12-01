@@ -1213,9 +1213,11 @@ impl ThreadGroup {
             return Vec::new();
         }
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut numbers: Vec<i32> = handed.iter().map(|&(number, _)| number).collect();
-        for (number, signal) in handed {
-            timers.set_aside(signal, number);
+        let mut numbers: Vec<i32> = handed.iter().map(|signal| signal.number).collect();
+        for signal in handed {
+            if let Some(timer) = signal.timer {
+                timers.set_aside(timer, signal.number);
+            }
         }
         numbers.sort_unstable();
         numbers.dedup();

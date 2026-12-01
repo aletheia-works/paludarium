@@ -165,7 +165,7 @@ pub(crate) fn ignored_set(actions: &std::collections::BTreeMap<i32, SignalAction
 /// would have queued it to that thread again.
 pub(crate) struct Discards {
     generations: [std::sync::atomic::AtomicU64; 64],
-    handed: std::sync::Mutex<Vec<(i32, TimerSignal)>>,
+    handed: std::sync::Mutex<Vec<PendingSignal>>,
     any_handed: std::sync::atomic::AtomicBool,
     /// Whether any discard was made, before which no thread need look at
     /// what is ignored as it catches up.
@@ -210,11 +210,12 @@ impl Discards {
     }
     /// Drops the signals in `state` sent before their latest discard, but a
     /// periodic timer's: that one is handed over while `ignored` says its
-    /// signal is still ignored, and kept if not.
-    pub(crate) fn apply(&self, state: &mut ThreadState, ignored: impl Fn(i32) -> bool) {
+    /// signal is still ignored, and kept, as one sent now, if not. Returns
+    /// the signals it handed over, bit `n - 1` for signal `n`.
+    pub(crate) fn apply(&self, state: &mut ThreadState, ignored: impl Fn(i32) -> bool) -> u64 {
         use std::sync::atomic::Ordering;
         let mut handed = Vec::new();
-        state.pending.retain(|signal| {
+        state.pending.retain_mut(|signal| {
             let kept = usize::try_from(signal.number - 1)
                 .ok()
                 .and_then(|i| self.generations.get(i))
@@ -222,15 +223,19 @@ impl Discards {
             match signal.timer {
                 Some(timer) if !kept && timer.periodic => {
                     if !ignored(signal.number) {
+                        signal.born = generation();
                         return true;
                     }
-                    handed.push((signal.number, timer));
+                    handed.push(*signal);
                     false
                 }
                 _ => kept,
             }
         });
         refresh_own(state);
+        let set = handed
+            .iter()
+            .fold(0, |set, signal| set | 1 << (signal.number - 1));
         if !handed.is_empty() {
             self.handed
                 .lock()
@@ -238,9 +243,10 @@ impl Discards {
                 .extend(handed);
             self.any_handed.store(true, Ordering::SeqCst);
         }
+        set
     }
     /// The timers' signals handed over since this was last called.
-    pub(crate) fn take_handed(&self) -> Vec<(i32, TimerSignal)> {
+    pub(crate) fn take_handed(&self) -> Vec<PendingSignal> {
         use std::sync::atomic::Ordering;
         if !self.any_handed.swap(false, Ordering::SeqCst) {
             return Vec::new();
@@ -251,6 +257,27 @@ impl Discards {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+    /// Takes back the handed-over signals of `set` (bit `n - 1` for signal
+    /// `n`) not yet kept aside, as ones sent now: a thread that handed them
+    /// over as an ignore lifted keeps them, as Linux queued them again then.
+    pub(crate) fn take_back(&self, set: u64) -> Vec<PendingSignal> {
+        let mut handed = self
+            .handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut back = Vec::new();
+        handed.retain(|signal| {
+            let taken = set >> (signal.number - 1) & 1 != 0;
+            if taken {
+                back.push(PendingSignal {
+                    born: generation(),
+                    ..*signal
+                });
+            }
+            !taken
+        });
+        back
     }
 }
 /// `si_pid`, `si_status` and the CPU time (`si_utime`) of a SIGCHLD.

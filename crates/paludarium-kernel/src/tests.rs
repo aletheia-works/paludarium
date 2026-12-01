@@ -17878,8 +17878,10 @@ fn a_new_mode_of_dev_is_searched_and_shown_by_an_open_dev() {
     assert_eq!(mode_of(&mut f, opened), 0o755);
     assert_eq!(f.ret(90, &[dev, 0o700]), 0);
     assert_eq!(mode_of(&mut f, opened), 0o700);
-    // Root goes through, as its capabilities let it.
+    // Root goes through, as its capabilities let it; it makes /dev the
+    // working directory before it gives them up.
     assert_eq!(f.ret(4, &[null, out]), 0);
+    assert_eq!(f.ret(81, &[opened]), 0);
     // Another user may not search it, on the way to any name there, nor
     // open it to read it.
     assert_eq!(f.ret(119, &[65534, 65534, 65534]), 0);
@@ -17891,4 +17893,12 @@ fn a_new_mode_of_dev_is_searched_and_shown_by_an_open_dev() {
     assert_eq!(f.ret(21, &[null, 0]), errno(Errno::EACCES));
     assert_eq!(f.ret(2, &[dev, 0o200_000]), errno(Errno::EACCES));
     assert_eq!(f.ret(4, &[dev, out]), 0);
+    // So does a walk that starts there: from a descriptor of /dev opened
+    // before, and from /dev as the working directory.
+    let relative = put(&mut f, 0x300, b"null");
+    let at = |f: &mut Fixture, fd: u64| f.ret(262, &[fd, relative, out, 0]);
+    assert_eq!(at(&mut f, opened), errno(Errno::EACCES));
+    assert_eq!(f.ret(257, &[opened, relative, 2, 0]), errno(Errno::EACCES));
+    assert_eq!(f.ret(4, &[relative, out]), errno(Errno::EACCES));
+    assert_eq!(f.ret(81, &[opened]), errno(Errno::EACCES));
 }

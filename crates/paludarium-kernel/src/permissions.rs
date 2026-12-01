@@ -305,6 +305,16 @@ pub(crate) fn walk(
     let mut links = 0;
     while let Some(part) = pending.pop() {
         let here = join(&parts);
+        // A walk that starts in `/dev` (the working directory or a
+        // descriptor of it) searches it too, for any name, `.` and `..` as
+        // well, as Linux's `may_lookup` does.
+        if here == b"/dev" {
+            permission(
+                creds,
+                &files.dev_nodes.stat(crate::devices::Entry::Directory),
+                MAY_EXEC,
+            )?;
+        }
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.

@@ -1167,16 +1167,17 @@ verified.
   in. Landlock checks a file of a proc file system mounted elsewhere, or
   of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
   a rule on the mount's directory does not reach it. A call that takes two
-  paths or descriptors, one through a proc file system `mount` made, reads
-  the other through that file system's view too (which can only matter
-  where both are in `/proc`, which most such calls refuse). The device a
-  proc file system `mount` made has stays taken once it is unmounted,
-  where Linux frees it for the next.
+  paths or descriptors, one through a proc file system `mount` or
+  `fsmount` made, reads the other through that file system's view too
+  (which can only matter where both are in `/proc`, which most such calls
+  refuse). The device a proc file system `mount` or `fsmount` made has
+  stays taken once it is unmounted, where Linux frees it for the next.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts; any other type is `ENODEV`, as from a
   kernel without it, for `fsopen` too. A proc file system may be
-  mounted, or moved with `move_mount`, on the generated `/proc` itself. Once Linux's checks before
-  them pass, `MS_NOSYMFOLLOW` on a tmpfs or set by a remount, any other
+  mounted, or moved with `move_mount`, on the generated `/proc` itself.
+  Once Linux's checks before them pass, `MS_NOSYMFOLLOW` on a tmpfs or set
+  by a remount, any other
   mount on or a move of the generated `/proc` or `/dev` (or a file in
   them, but for `/dev/shm` and what is below it), a read-only proc file
   system, one with `nosymfollow`, proc's own options (`hidepid`, `gid`,

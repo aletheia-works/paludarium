@@ -34,6 +34,17 @@ impl TimerClock {
     }
 }
 
+/// What `/proc/<pid>/timers` shows of a timer, as Linux's `do_timer_create`
+/// records it: the signal number given, also for `SIGEV_NONE`
+/// (`sigq.info.si_signo`), the notification as given (`it_sigev_notify`),
+/// and the clock ID as given (`it_clock`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub signal: i32,
+    pub notify: u32,
+    pub clock: i32,
+}
+
 /// One timer. `signal` is `None` for `SIGEV_NONE`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PosixTimer {
@@ -61,6 +72,8 @@ pub(crate) struct PosixTimer {
     pub seq: u64,
     /// The stamp of the signal kept aside ([`Self::aside`]).
     pub aside_seq: u64,
+    /// What `/proc/<pid>/timers` shows of it.
+    pub shown: Shown,
 }
 
 /// The timers of one process: not inherited by `fork`, deleted by `exec`.
@@ -86,6 +99,18 @@ impl Timers {
     }
     pub(crate) fn clear(&mut self) {
         self.table.clear();
+    }
+    /// The timers `/proc/<pid>/timers` lists, by ID, newest first, as
+    /// Linux's `signal->posix_timers` list puts each new one at its head.
+    /// One whose signal is kept aside ([`PosixTimer::aside`]) is listed too:
+    /// Linux's `ignored_posix_timers` holds it by a node of its own, and it
+    /// stays on `posix_timers`.
+    pub(crate) fn listed(&self) -> Vec<(i32, PosixTimer)> {
+        self.table
+            .iter()
+            .rev()
+            .map(|(&id, timer)| (id, *timer))
+            .collect()
     }
     pub(crate) fn get(&self, id: i32) -> Result<&PosixTimer, Errno> {
         self.table.get(&id).ok_or(Errno::EINVAL)

@@ -19281,6 +19281,74 @@ static int madvise_lazy_case(void) {
     waitpid(child, NULL, 0);
     return 0;
 }
+/* The proc-timers case: /proc/self/timers lists the process's POSIX
+   timers, newest first, as Linux's show_timer writes them: the ID (handed
+   out from 0), the signal and value as given (sival_ptr in 16 hex
+   digits), how it notifies and whom, and the clock ID as given. The
+   timers are made with the system call itself, as the C library makes
+   SIGEV_THREAD timers of its own. A deleted timer is gone, and a periodic
+   one whose signal is ignored as it fires, set aside on
+   ignored_posix_timers, is still listed, as it is once its signal is no
+   longer ignored. The PID and the thread's ID are printed as "self". */
+static void pt_show(const char *label) {
+    static char text[4096];
+    int fd = open("/proc/self/timers", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    text[n > 0 ? n : 0] = 0;
+    printf("%s:\n", label);
+    char self[32], thread[32];
+    snprintf(self, sizeof self, "pid.%d\n", getpid());
+    snprintf(thread, sizeof thread, "tid.%ld\n", syscall(SYS_gettid));
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        if (!end) break;
+        char *dot = strstr(line, "pid.") ? strstr(line, "pid.") : strstr(line, "tid.");
+        if (dot && dot < end && (!strncmp(dot, self, strlen(self)) || !strncmp(dot, thread, strlen(thread))))
+            printf("  %.*s%.4sself\n", (int)(dot - line), line, dot);
+        else
+            printf("  %.*s\n", (int)(end - line), line);
+        line = end + 1;
+    }
+}
+static long pt_create(int clock, int notify, int signal, unsigned long value, long tid) {
+    struct {
+        unsigned long value;
+        int signo, notify;
+        int tid, pad[11];
+    } event = {value, signal, notify, (int)tid, {0}};
+    int id = -1;
+    if (syscall(SYS_timer_create, clock, notify < 0 ? NULL : (void *)&event, &id)) return -errno;
+    return id;
+}
+static int proc_timers_case(void) {
+    pt_show("none");
+    long plain = pt_create(CLOCK_REALTIME, -1, 0, 0, 0);
+    long signalled = pt_create(CLOCK_MONOTONIC, 0, SIGUSR1, 0x1234, 0);
+    long silent = pt_create(CLOCK_PROCESS_CPUTIME_ID, 1, 7, 0xabcd, 0);
+    long threaded = pt_create(CLOCK_MONOTONIC, 2, SIGUSR2, 0, 0);
+    long targeted = pt_create(CLOCK_THREAD_CPUTIME_ID, 4, SIGRTMIN, 0x55, syscall(SYS_gettid));
+    printf("made: %ld %ld %ld %ld %ld\n", plain, signalled, silent, threaded, targeted);
+    pt_show("five");
+    printf("delete=%ld\n", syscall(SYS_timer_delete, (int)threaded) ? -errno : 0L);
+    pt_show("four");
+    /* A periodic timer whose signal is ignored as it fires. */
+    signal(SIGUSR1, SIG_IGN);
+    struct itimerspec every = {{0, 1000000}, {0, 1000000}};
+    printf("arm=%ld\n", syscall(SYS_timer_settime, (int)signalled, 0, &every, NULL) ? -errno : 0L);
+    struct timespec nap = {0, 30000000};
+    nanosleep(&nap, NULL);
+    pt_show("ignored");
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    signal(SIGUSR1, SIG_DFL);
+    pt_show("no longer ignored");
+    struct itimerspec off = {{0, 0}, {0, 0}};
+    syscall(SYS_timer_settime, (int)signalled, 0, &off, NULL);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -48544,6 +48612,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "proc-timers")) return proc_timers_case();
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);

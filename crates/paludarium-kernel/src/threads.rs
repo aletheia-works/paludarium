@@ -1566,6 +1566,14 @@ impl ThreadGroup {
         }
         old
     }
+    /// The POSIX timers `/proc/<pid>/timers` lists, read only
+    /// ([`crate::timers::Timers::listed`]).
+    pub(crate) fn listed_timers(&self) -> Vec<(i32, crate::timers::PosixTimer)> {
+        self.timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .listed()
+    }
     /// Runs `f` on the POSIX timers, then lets waits see the new deadlines.
     pub(crate) fn with_timers<T>(
         &self,

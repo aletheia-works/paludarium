@@ -4052,7 +4052,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
-  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timerslack_ns`、`fd`、`fdinfo`、`ns`、`task`
+  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`fd`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
@@ -4157,12 +4157,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`coredump_filter`、`timerslack_ns`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`coredump_filter`、`timers`、`timerslack_ns`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の
@@ -4269,6 +4269,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   32 ビットを超えると `ERANGE`）の下位 9 ビットを設定し、渡された全部の数を返します。
   そのメモリで動くスレッドがなくなると空を読み、書き込みは `ESRCH` です。スレッドの
   ディレクトリにはありません。
+
+- `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`
+  と同じ形で並べます。`ID:`（0 から順に配られます）、`signal:` に与えられたシグナル番号と値
+  （`sigev_value` を 16 桁の 16 進で。`sigevent` がなければ `SIGALRM` とタイマーの ID）、
+  `notify:` に `signal`、`none`、`thread` のいずれかと、`/pid.` にプロセス、`SIGEV_THREAD_ID`
+  なら `/tid.` にスレッド（proc マウントの PID 名前空間での番号）、`ClockID:` に与えられた
+  クロックの ID（CPU クロックの負の ID も）です。シグナルが無視されるとして脇に置かれた
+  周期タイマー（Linux の `ignored_posix_timers`）も、Linux と同じく並びます。
 
 - プロセスの `timerslack_ns`（0666）は、リーダーのスレッドのタイマーのゆとり（ナノ秒）で、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK` は呼んだスレッドのものを設定し、読みます。

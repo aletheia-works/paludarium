@@ -327,6 +327,14 @@ fn text(
         TaskEntry::Comm => crate::proc::render_comm(&public.name),
         TaskEntry::Statm => crate::proc::render_statm(task.memory(), task.code()),
         TaskEntry::Limits => crate::proc::render_limits(&task.view.limits),
+        // The process's POSIX timers as they are now, each thread numbered
+        // as the proc file system it is read through numbers it.
+        TaskEntry::Timers => {
+            let space = seen.as_ref().and_then(|view| view.space());
+            crate::proc::render_timers(&task.view.group.listed_timers(), task.pid, |id| {
+                space.map_or(id, |space| space.number(id))
+            })
+        }
         // What its exec saved, as Linux's `auxv_read`; nothing once its
         // memory is gone, when it no longer opens.
         TaskEntry::Auxv if task.memory().is_some() => task.view.group.auxv(),
@@ -1265,6 +1273,7 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
         TaskEntry::Status
             | TaskEntry::Statm
             | TaskEntry::Limits
+            | TaskEntry::Timers
             | TaskEntry::Cmdline
             | TaskEntry::Comm
             | TaskEntry::Cgroup
@@ -1714,7 +1723,10 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                 .into_iter()
                 .filter(|(name, _)| {
                     if task.thread {
-                        !matches!(*name, b"task" | b"coredump_filter" | b"timerslack_ns")
+                        !matches!(
+                            *name,
+                            b"task" | b"coredump_filter" | b"timers" | b"timerslack_ns"
+                        )
                     } else {
                         *name != b"children"
                     }

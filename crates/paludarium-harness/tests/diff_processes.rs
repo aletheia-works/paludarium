@@ -1056,6 +1056,7 @@ mod linux {
         // Reads a child's syscall file as another user.
         processes_proc_syscall => ("proc-syscall", "process", root),
         processes_proc_system => ("proc-system", "process"),
+        processes_proc_timers => ("proc-timers", "process"),
         // Sets a real-time policy, then becomes an unprivileged user.
         processes_proc_timerslack => ("proc-timerslack", "process", root),
         processes_process_vm => ("process-vm", "process"),

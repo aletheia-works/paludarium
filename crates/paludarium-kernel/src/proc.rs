@@ -123,7 +123,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 41] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 42] = [
     (b"task", 4),
     (b"fd", 4),
     (b"fdinfo", 4),
@@ -164,12 +164,13 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 41] = [
     (b"gid_map", 8),
     (b"projid_map", 8),
     (b"setgroups", 8),
+    (b"timers", 8),
     (b"timerslack_ns", 8),
 ];
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 42] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 43] = [
     (b"task", 4),
     (b"fd", 4),
     (b"fdinfo", 4),
@@ -211,6 +212,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 42] = [
     (b"gid_map", 8),
     (b"projid_map", 8),
     (b"setgroups", 8),
+    (b"timers", 8),
     (b"timerslack_ns", 8),
 ];
 
@@ -258,6 +260,9 @@ pub(crate) enum TaskEntry {
     /// `loginuid` and `sessionid`, of its audit login.
     LoginUid,
     SessionId,
+    /// `timers`, of its process's POSIX timers ([`render_timers`]), which a
+    /// thread's directory does not have.
+    Timers,
     /// `timerslack_ns`, of its timer slack, which a thread's directory does
     /// not have.
     TimerSlack,
@@ -371,6 +376,7 @@ pub(crate) fn task_path(
         b"loginuid" => TaskEntry::LoginUid,
         b"sessionid" => TaskEntry::SessionId,
         b"timerslack_ns" => TaskEntry::TimerSlack,
+        b"timers" => TaskEntry::Timers,
         b"children" => TaskEntry::Children,
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
@@ -436,16 +442,18 @@ pub(crate) fn task_path(
             | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
             | b"syscall" | b"mem" | b"oom_score" | b"oom_adj" | b"oom_score_adj"
             | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid" | b"timerslack_ns"
-            | b"children",
+            | b"timers" | b"children",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
         _ => (None, entry(&parts)),
     };
-    // A thread's directory has no `coredump_filter` and no
+    // A thread's directory has no `coredump_filter`, `timers` and
     // `timerslack_ns` (`tid_base_stuff`), and only it has `children`.
     let entry = match entry {
-        TaskEntry::CoredumpFilter | TaskEntry::TimerSlack if tid.is_some() => TaskEntry::Missing,
+        TaskEntry::CoredumpFilter | TaskEntry::Timers | TaskEntry::TimerSlack if tid.is_some() => {
+            TaskEntry::Missing
+        }
         TaskEntry::Children if tid.is_none() => TaskEntry::Missing,
         found => found,
     };
@@ -1126,6 +1134,40 @@ fn status_memory_lines(m: &StatusMemory) -> String {
     }
     lines
 }
+/// `/proc/<pid>/timers`, as Linux's `show_timer` writes each of `timers`
+/// (newest first, [`crate::timers::Timers::listed`]): its ID, its signal
+/// and value (`sival_ptr` as `%px` prints it), how it notifies (`signal`,
+/// `none` or `thread`) and whom, the process or (`SIGEV_THREAD_ID`) a
+/// thread numbered by `number`, and its clock.
+pub(crate) fn render_timers(
+    timers: &[(i32, crate::timers::PosixTimer)],
+    pid: u32,
+    number: impl Fn(u32) -> u32,
+) -> Vec<u8> {
+    const SIGEV_THREAD_ID: u32 = 4;
+    let mut out = String::new();
+    for (id, timer) in timers {
+        let shown = timer.shown;
+        let how = match shown.notify & !SIGEV_THREAD_ID {
+            1 => "none",
+            2 => "thread",
+            _ => "signal",
+        };
+        let (whom, task) = match timer.thread {
+            Some(tid) if shown.notify & SIGEV_THREAD_ID != 0 => ("tid", tid),
+            _ => ("pid", pid),
+        };
+        out.push_str(&format!(
+            "ID: {id}\nsignal: {}/{:016x}\nnotify: {how}/{whom}.{}\nClockID: {}\n",
+            shown.signal,
+            timer.value,
+            number(task),
+            shown.clock
+        ));
+    }
+    out.into_bytes()
+}
+
 /// `/proc/<pid>/limits`, as Linux's `proc_pid_limits` writes the soft and
 /// hard limits, from `RLIMIT_CPU` to `RLIMIT_RTTIME`.
 pub(crate) fn render_limits(limits: &[(u64, u64); crate::processes::RLIMITS]) -> Vec<u8> {
@@ -3549,6 +3591,60 @@ mod tests {
         // Once no file holds it, a lookup makes a new one.
         drop((open, again, new));
         assert_eq!(*owners.lookup(key(), (5, 5)).lock().unwrap(), (5, 5));
+    }
+    #[test]
+    fn timers_are_listed_newest_first_as_linux_writes_them() {
+        use crate::timers::{PosixTimer, Shown, Timers};
+        let mut timers = Timers::default();
+        let plain = PosixTimer {
+            shown: Shown {
+                signal: 14,
+                notify: 0,
+                clock: 0,
+            },
+            ..PosixTimer::default()
+        };
+        let aimed = PosixTimer {
+            thread: Some(7),
+            value: 0x55,
+            shown: Shown {
+                signal: 34,
+                notify: 4,
+                clock: -6,
+            },
+            ..PosixTimer::default()
+        };
+        let silent = PosixTimer {
+            value: 0xabcd,
+            shown: Shown {
+                signal: 7,
+                notify: 1,
+                clock: 2,
+            },
+            ..PosixTimer::default()
+        };
+        let ignored = PosixTimer {
+            aside: Some(10),
+            ..plain
+        };
+        for timer in [plain, aimed, silent, ignored] {
+            timers.create(timer).unwrap();
+        }
+        // The one set aside as ignored is listed too, as Linux keeps it on
+        // `posix_timers`.
+        let listed = timers.listed();
+        assert_eq!(
+            listed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [3, 2, 1, 0]
+        );
+        let text = String::from_utf8(render_timers(&listed, 5, |id| id + 100)).unwrap();
+        assert_eq!(
+            text,
+            "ID: 3\nsignal: 14/0000000000000000\nnotify: signal/pid.105\nClockID: 0\n\
+             ID: 2\nsignal: 7/000000000000abcd\nnotify: none/pid.105\nClockID: 2\n\
+             ID: 1\nsignal: 34/0000000000000055\nnotify: signal/tid.107\nClockID: -6\n\
+             ID: 0\nsignal: 14/0000000000000000\nnotify: signal/pid.105\nClockID: 0\n"
+        );
     }
     #[test]
     fn limits_are_as_linux_writes_them() {

@@ -4600,10 +4600,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じくハッシュから作る自動のフローラベルを
     持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
   - `ip_default_ttl` は 1 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 64
-    （`IPDEFTTL`）です。`IP_TTL` のないソケットの IPv4 のパケットの TTL で（`ip4_dst_hoplimit`）、
-    そのソケットの `IP_TTL` が読む値です。`hop_limit` は 1 から 255 を取り
-    （`proc_dointvec_minmax`）、組み込みの値は 64 です。デバイスのものは、`IPV6_UNICAST_HOPS` の
-    ないソケットがそのデバイスから出す IPv6 のパケットのホップ限度で（`ip6_dst_hoplimit`）、
+    （`IPDEFTTL`）です。`IP_TTL` のないソケットが、`hoplimit` のメトリックのない経路で送る IPv4 の
+    パケットの TTL で（`ip4_dst_hoplimit`）、そのソケットの `IP_TTL` が経路によらず読む値です。
+    `hop_limit` は 1 から 255 を取り（`proc_dointvec_minmax`）、組み込みの値は 64 です。デバイスの
+    ものは、`IPV6_UNICAST_HOPS` のないソケットが `hoplimit` のメトリックのない経路でそのデバイスから
+    出す IPv6 のパケットのホップ限度で（`ip6_dst_hoplimit`）、
     新しいデバイスは `default` のものを取ります。`all` のものはどのデバイスのものも変えず、
     接続していないソケットの `IPV6_UNICAST_HOPS` が読む値です。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
@@ -5896,10 +5897,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     データグラム全体ですが、`__ip_append_data` か `__ip6_append_data` がページに置く
     とき（ヘッダと確保する余白を合わせて `SKB_MAX_ALLOC` を超えるとき）は UDP ヘッダの
     終わりまでです。
-  - IPv4 のヘッダには `IP_TOS`、`DF`、`IP_TTL` かそれがなければ `net.ipv4.ip_default_ttl` の
-    TTL と、接続したソケットなら `connect` が決める乱数から続く ID（ほかは乱数）が入ります。
-    IPv6 のヘッダには `IPV6_UNICAST_HOPS` かそれがなければ出ていくデバイスの `hop_limit` の
-    ホップ限度と、`net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
+  - IPv4 のヘッダには `IP_TOS`、`DF`、`IP_TTL`、なければ経路の `hoplimit` のメトリック、それも
+    なければ `net.ipv4.ip_default_ttl` の TTL と、接続したソケットなら `connect` が決める乱数から
+    続く ID（ほかは乱数）が入ります。IPv6 のヘッダには `IPV6_UNICAST_HOPS`、なければ経路の
+    `hoplimit` のメトリック、それもなければ出ていくデバイスの `hop_limit` のホップ限度（グループへの
+    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）と、`net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
     フローラベルが入ります。フィルターから見た TCP のセグメントのものは 64 です。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。
@@ -6548,7 +6550,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
-    デバイスの `hop_limit`、ほかは `all` のものを読みます（`do_ipv6_getsockopt`）。`IP_RECVTTL` が
+    `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
+    （`do_ipv6_getsockopt`）。`IP_RECVTTL` が
     あると IPv4 のアドレスからのデータグラムは（IPv6 のソケットへも）TTL（`IP_TTL`）を、
     `IPV6_RECVHOPLIMIT` があると IPv6 のアドレスからのものはホップ限度（`IPV6_HOPLIMIT`）を、
     それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に

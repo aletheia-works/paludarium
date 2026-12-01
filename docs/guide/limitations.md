@@ -1363,9 +1363,7 @@ verified.
   `IP_MINTTL`, `IP_RECVTOS`, `IPV6_TCLASS` and every UDP one. An inet
   socket's `sendmsg` reads no control messages, so a datagram has the
   socket's TTL or hop limit, where Linux takes `IP_TTL` and
-  `IPV6_HOPLIMIT` there; a route's `hoplimit` metric sets neither, where
-  Linux's `ip4_dst_hoplimit` and `ip6_dst_hoplimit` take it before the
-  sysctls; and a connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
+  `IPV6_HOPLIMIT` there; and a connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and

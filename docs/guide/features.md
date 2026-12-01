@@ -5407,11 +5407,12 @@ kernel.
     and 2.
   - `ip_default_ttl` takes 1 to 255 (`proc_dou8vec_minmax`), 64
     (`IPDEFTTL`) in every new namespace; it is the TTL of an IPv4 packet
-    whose socket has no `IP_TTL` (`ip4_dst_hoplimit`), and what that
-    socket's `IP_TTL` reads. `hop_limit` takes 1 to 255
-    (`proc_dointvec_minmax`), 64 as built: a device's is the hop limit of
-    an IPv6 packet out through it whose socket has no
-    `IPV6_UNICAST_HOPS` (`ip6_dst_hoplimit`), a new device takes
+    whose socket has no `IP_TTL` and whose route has no `hoplimit` metric
+    (`ip4_dst_hoplimit`), and what that socket's `IP_TTL` reads, whatever
+    its route. `hop_limit` takes 1 to 255 (`proc_dointvec_minmax`), 64 as
+    built: a device's is the hop limit of an IPv6 packet out through it
+    whose socket has no `IPV6_UNICAST_HOPS` and whose route no `hoplimit`
+    metric (`ip6_dst_hoplimit`), a new device takes
     `default`'s, and `all`'s, which changes no device's, is what an
     unconnected socket's `IPV6_UNICAST_HOPS` reads.
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
@@ -6955,10 +6956,13 @@ kernel.
     `__ip_append_data` or `__ip6_append_data` puts it in pages (past
     `SKB_MAX_ALLOC` with the headers and the room they reserve), when it is
     the UDP header's.
-  - The IPv4 header has `IP_TOS`, `DF`, the TTL of `IP_TTL` or else
-    `net.ipv4.ip_default_ttl`, and a connected socket's IDs from the random
-    one `connect` gives (else a random one); the IPv6 header the hop limit
-    of `IPV6_UNICAST_HOPS` or else its output device's `hop_limit`, and the
+  - The IPv4 header has `IP_TOS`, `DF`, the TTL of `IP_TTL`, else of its
+    route's `hoplimit` metric, else `net.ipv4.ip_default_ttl`, and a
+    connected socket's IDs from the random one `connect` gives (else a
+    random one); the IPv6 header the hop limit of `IPV6_UNICAST_HOPS`, else
+    of its route's `hoplimit` metric, else its output device's
+    `hop_limit` (a datagram to a group takes `IP_MULTICAST_TTL` or
+    `IPV6_MULTICAST_HOPS`, whatever its route), and the
     auto flow label of the datagram's hash, where `net.ipv6.auto_flowlabels`
     gives one. A TCP segment's, as a filter sees it, is 64. The UDP
     checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
@@ -7712,8 +7716,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `IPV6_RECVHOPLIMIT` and `IPV6_V6ONLY`, with Linux's defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
-    to 255 of an `int`, and while -1 reads the `hop_limit` of the device of
-    a connected socket's route, else `all`'s (`do_ipv6_getsockopt`). With
+    to 255 of an `int`, and while -1 reads a connected socket's route's
+    `hoplimit` metric, or else the `hop_limit` of its device, and else
+    `all`'s (`do_ipv6_getsockopt`). With
     `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after

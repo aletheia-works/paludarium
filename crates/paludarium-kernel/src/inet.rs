@@ -631,6 +631,36 @@ impl Network {
             }
         }
     }
+    /// The `RTAX_HOPLIMIT` metric of the route [`Self::route`] finds out
+    /// through a veth end to `to`, 0 for none: the TTL or hop limit of
+    /// what a socket that sets neither sends there (`ip4_dst_hoplimit`,
+    /// `ip6_dst_hoplimit`). The lookup is the same, so it finds the same
+    /// route, a multipath one's hop too.
+    fn hop_metric(
+        &self,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+        (oif, strict): (u32, bool),
+        keys: crate::multipath::Flow,
+        now: Option<u64>,
+    ) -> u32 {
+        let metrics = match to.ip() {
+            IpAddr::V6(ip) => self
+                .route6(ip, from, (oif, strict), keys, now)
+                .map(|(route, _)| route.metrics),
+            IpAddr::V4(ip) if oif != 0 => self
+                .addresses_at(now)
+                .lookup4_flow(ip, 0, oif)
+                .map(|route| route.metrics),
+            IpAddr::V4(ip) => {
+                let order = self.devices().order();
+                self.addresses_at(now)
+                    .output4(ip, 0, 0, source4(from), keys, &order)
+                    .map(|route| route.metrics)
+            }
+        };
+        metrics.map_or(0, |metrics| metrics[HOPLIMIT_METRIC])
+    }
     /// The IPv6 route of [`Self::route`] to `ip`, and the state of the
     /// tables it was found in.
     fn route6(
@@ -2256,6 +2286,8 @@ struct Kept6 {
     serial: u64,
     from: Option<IpAddr>,
 }
+/// Where `RTAX_HOPLIMIT` (10) is in a route's metrics.
+const HOPLIMIT_METRIC: usize = 9;
 /// Where a connection or datagram goes ([`Network::route`]).
 #[derive(Clone, Copy)]
 enum Dest {
@@ -3677,10 +3709,10 @@ impl InetSocket {
         let kept = s
             .kept6
             .filter(|kept| keeps && self.network.takes_kept6(kept, oif, now));
-        let route = match kept {
+        let (route, metric) = match kept {
             Some(kept) => {
                 flow.src = kept.from;
-                kept.dest
+                (kept.dest, kept.route.metrics[HOPLIMIT_METRIC])
             }
             None => {
                 let route = self
@@ -3691,7 +3723,14 @@ impl InetSocket {
                         self.network
                             .kept6(route, plain_to, source, through, flow.keys(), now);
                 }
-                route
+                let metric = match route {
+                    Dest::Veth(..) => {
+                        self.network
+                            .hop_metric(plain_to, source, through, flow.keys(), now)
+                    }
+                    _ => 0,
+                };
+                (route, metric)
             }
         };
         if let Dest::Veth(index, cast) = route {
@@ -3721,7 +3760,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            let mut sent = self.sent(&mut s, from, plain_to, &options, ids, index);
+            let mut sent = self.sent(&mut s, from, plain_to, &options, ids, (index, metric));
             if v6 {
                 flow.label = sent.label();
             }
@@ -3901,7 +3940,7 @@ impl InetSocket {
                 dest,
                 &options,
                 ids,
-                crate::netdev::LOOPBACK_INDEX,
+                (crate::netdev::LOOPBACK_INDEX, 0),
             );
             drop(s);
             let now = self.now();
@@ -4041,9 +4080,10 @@ impl InetSocket {
         self.hub.changed();
     }
     /// What a datagram from `from` to `to` that this socket sends now out
-    /// through the device `out` is made with (`ip_make_skb`,
-    /// `ip6_make_skb`), for its receivers: a connected socket's next IPv4
-    /// ID, its flow hash, and its TTL ([`Self::unicast_ttl`]).
+    /// through the device `out`, by a route of the hoplimit metric
+    /// `metric`, is made with (`ip_make_skb`, `ip6_make_skb`), for its
+    /// receivers: a connected socket's next IPv4 ID, its flow hash, and
+    /// its TTL ([`Self::unicast_ttl`]).
     fn sent(
         &self,
         s: &mut State,
@@ -4051,7 +4091,7 @@ impl InetSocket {
         to: SocketAddr,
         options: &Options,
         ids: (u32, u32),
-        out: i32,
+        (out, metric): (i32, u32),
     ) -> arrival::Sent {
         let (from, to) = (
             SocketAddr::new(plain(from.ip()), from.port()),
@@ -4075,21 +4115,25 @@ impl InetSocket {
             ids,
         );
         sent.labelled = self.network.auto_labels();
-        sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out);
+        sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out, metric);
         sent
     }
     /// The TTL of what this socket sends to one address out through the
-    /// device `out`: its own `IP_TTL` or `IPV6_UNICAST_HOPS`, else the
+    /// device `out` by a route of the hoplimit metric `metric`: its own
+    /// `IP_TTL` or `IPV6_UNICAST_HOPS`, else the metric, unless 0, else the
     /// namespace's `ip_default_ttl` (`ip_select_ttl`, `ip4_dst_hoplimit`),
     /// or the device's `hop_limit` (`ip6_sk_dst_hoplimit`,
     /// `ip6_dst_hoplimit`), or `all`'s for no device.
-    fn unicast_ttl(&self, options: &Options, v6: bool, out: i32) -> u8 {
+    fn unicast_ttl(&self, options: &Options, v6: bool, out: i32, metric: u32) -> u8 {
         let own = if v6 {
             options.unicast_hops
         } else {
             options.unicast_ttl
         };
         if let Ok(ttl) = u8::try_from(own) {
+            return ttl;
+        }
+        if let Ok(ttl @ 1..) = u8::try_from(metric) {
             return ttl;
         }
         if !v6 {
@@ -7310,14 +7354,22 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     if options.unicast_hops >= 0 {
                         options.unicast_hops
                     } else {
-                        let device = socket.lock().kept6.map(|kept| match kept.dest {
-                            Dest::Veth(index, _) => index,
-                            _ => crate::netdev::LOOPBACK_INDEX,
+                        let kept = socket.lock().kept6.map(|kept| {
+                            let index = match kept.dest {
+                                Dest::Veth(index, _) => index,
+                                _ => crate::netdev::LOOPBACK_INDEX,
+                            };
+                            (index, kept.route.metrics[HOPLIMIT_METRIC])
                         });
                         let devices = socket.network.devices();
-                        device
-                            .and_then(|index| devices.by_index(index))
-                            .map_or(devices.all6.hop_limit, |d| d.conf6.hop_limit)
+                        match kept {
+                            // The route's hoplimit metric first.
+                            Some((_, metric @ 1..)) => metric.cast_signed(),
+                            Some((index, _)) => devices
+                                .by_index(index)
+                                .map_or(devices.all6.hop_limit, |d| d.conf6.hop_limit),
+                            None => devices.all6.hop_limit,
+                        }
                     }
                 }
                 (41, 51) if socket.family == Family::V6 => i32::from(options.receive_hops),

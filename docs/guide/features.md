@@ -2232,9 +2232,10 @@ kernel.
 
 - The file requests run as the calls they stand for, as Linux's do. Their
   entries are checked as Linux checks them (`EINVAL`, `EBADF` for
-  `IOSQE_FIXED_FILE` on one that names a path), and their names, and
-  `struct open_how`, are read as the entry is taken (`EFAULT`,
-  `ENAMETOOLONG`, `ENOENT` for an empty one), so what a request before it in
+  `IOSQE_FIXED_FILE` on one that names a path), and their names, an xattr
+  request's name before its path (`ERANGE`), and `struct open_how`, are
+  read as the entry is taken (`EFAULT`, `ENAMETOOLONG`, `ENOENT` for an
+  empty one), so what a request before it in
   its link writes there does not change them. An open that would not create
   or cut a file does not wait, as Linux's first try (`O_NONBLOCK`) does
   not: a FIFO opens to be read at once. An open can go in a registered slot

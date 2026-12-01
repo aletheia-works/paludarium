@@ -208,8 +208,16 @@ impl Target {
     }
 }
 
-/// `import_xattr_name`: from 1 to 255 bytes, or `ERANGE`.
-fn name(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
+/// `import_xattr_name`: from 1 to 255 bytes, or `ERANGE`. A name an
+/// io_uring request read as it was prepared ([`super::with_names`]) is that
+/// one.
+pub(crate) fn name(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
+    if let Some(name) = super::read_before(ptr) {
+        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+            return Err(ERANGE);
+        }
+        return Ok(name);
+    }
     let mut name = Vec::new();
     loop {
         let mut byte = [0];

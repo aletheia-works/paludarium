@@ -7794,6 +7794,42 @@ mod io_uring {
     }
 
     #[test]
+    fn an_xattr_request_keeps_the_name_it_read_as_it_was_prepared() {
+        const READ: u8 = 22;
+        const FGETXATTR: u8 = 43;
+        const LINK: u8 = 1 << 2;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem.write(GuestAddr(DATA), b"/tmp/xattr-names\0").unwrap();
+        let fd = f.ret(2, &[DATA, 66, 0o600]);
+        let (name, value, pipe) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        for (key, v) in [(b"user.a\0", b"A"), (b"user.b\0", b"B")] {
+            f.mem.write(GuestAddr(name), key).unwrap();
+            f.mem.write(GuestAddr(value), v).unwrap();
+            assert_eq!(f.ret(190, &[fd, name, value, 1, 0]), 0);
+        }
+        // A read that rewrites the name to "user.b", linked to an
+        // FGETXATTR of it: the request uses "user.a", read at submission.
+        assert_eq!(f.ret(22, &[pipe]), 0);
+        let (reader, writer) = (u64::from(u32_at(&f, pipe)), u64::from(u32_at(&f, pipe + 4)));
+        f.mem.write(GuestAddr(value), b"user.b\0").unwrap();
+        assert_eq!(f.ret(1, &[writer, value, 7]), 7);
+        f.mem.write(GuestAddr(name), b"user.a\0").unwrap();
+        f.mem.write(GuestAddr(value), &[0; 4]).unwrap();
+        let mut read = rw(READ, reader, 0, name, 7);
+        read[1] = LINK;
+        let mut get = rw(FGETXATTR, fd, value, name, 4);
+        get[32..40].copy_from_slice(&2u64.to_le_bytes());
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &read);
+        push(&mut f, &r, (slot + 1) & 3, &get);
+        assert_eq!(f.ret(426, &[r.fd, 2, 2, GETEVENTS]), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 7), (2, 1)]);
+        assert_eq!(bytes(&f, value, 1), b"A");
+        assert_eq!(bytes(&f, name, 6), b"user.b");
+    }
+
+    #[test]
     fn a_registered_file_goes_in_a_descriptor_and_sockets_bind_and_listen() {
         const FIXED_FD_INSTALL: u8 = 54;
         const BIND: u8 = 56;

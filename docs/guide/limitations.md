@@ -854,15 +854,14 @@ verified.
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
-  a FIFO that may create it waits there. The xattr requests read their
-  name, and `_SETXATTR` and `_FSETXATTR` their value, as they run, where
-  Linux reads them as it prepares the request: a request before them in
-  their link that writes there changes what they use, and a bad name with
-  a bad descriptor gives `EBADF`, where Linux gives `EFAULT`. A file that
-  `IORING_OP_MSG_RING` sends to a ring with `IORING_SETUP_DEFER_TASKRUN`
-  goes in at once, where Linux installs it as task work of that ring's
-  submitter, so another thread that owns it sees it sooner. An `IORING_OP_SPLICE` or `_TEE`
-  that waits is cancelled as a request that waits for its file, where Linux
+  a FIFO that may create it waits there. `_SETXATTR` and `_FSETXATTR` read
+  their value as they run, where Linux reads it as it prepares the
+  request, so a request before them in their link that writes there
+  changes the value they set; their name is read as Linux reads it. A file
+  that `IORING_OP_MSG_RING` sends to a ring with
+  `IORING_SETUP_DEFER_TASKRUN` goes in at once, where Linux installs it as
+  task work of that ring's submitter, so another thread that owns it sees
+  it sooner. An `IORING_OP_SPLICE` or `_TEE` that waits is cancelled as a request that waits for its file, where Linux
   interrupts its worker, and a splice to a socket can wait there for part
   of it. A timeout expires at
   the checkpoints where its process can run: one due while every thread

@@ -83,6 +83,8 @@ const PIPE_FLAGS: u32 = 0o2000000 | 0o4000 | 0o40000 | 0o200;
 pub(super) struct Fs {
     op: Op,
     names: Vec<(u64, Vec<u8>)>,
+    /// The xattr name an xattr request reads first (`import_xattr_name`).
+    xattr: Option<u64>,
 }
 
 enum Op {
@@ -291,10 +293,8 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
         // `io_fsetxattr_prep` and `io_fgetxattr_prep`: `fgetxattr`'s flags
         // (`EINVAL`), then the call on the file, a registered one too.
         OP_FSETXATTR | OP_FGETXATTR => {
+            xattr_flags(opcode == OP_FSETXATTR, rw_flags)?;
             let set = opcode == OP_FSETXATTR;
-            if !set && rw_flags != 0 {
-                return Err(Errno::EINVAL);
-            }
             Op::Xattr {
                 set,
                 fd,
@@ -307,10 +307,8 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
         // `getxattr` of the path at `addr3`, which follow a last link.
         OP_SETXATTR | OP_GETXATTR => {
             on_path()?;
+            xattr_flags(opcode == OP_SETXATTR, rw_flags)?;
             let set = opcode == OP_SETXATTR;
-            if !set && rw_flags != 0 {
-                return Err(Errno::EINVAL);
-            }
             let a = [addr3, addr, off, u64::from(len), u64::from(rw_flags), 0];
             call(if set { 188 } else { 191 }, a, [Some(addr3), None], false)
         }
@@ -353,7 +351,12 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
             }
         }
     };
+    let xattr = matches!(
+        opcode,
+        OP_FSETXATTR | OP_SETXATTR | OP_FGETXATTR | OP_GETXATTR
+    );
     Ok(Work::Fs(Box::new(Fs {
+        xattr: xattr.then_some(addr),
         op,
         names: match opcode {
             OP_OPENAT | OP_OPENAT2 => vec![(addr, Vec::new())],
@@ -362,10 +365,26 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
     })))
 }
 
+/// `getxattr`'s flags, none (`EINVAL`), and `setxattr`'s, only
+/// `XATTR_CREATE` and `XATTR_REPLACE` (`EINVAL`, as `setxattr_copy` checks
+/// them before the name).
+fn xattr_flags(set: bool, flags: u32) -> Result<(), Errno> {
+    if flags & if set { !3 } else { !0 } != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
 /// The rest of their `prep`: the names (`delayed_getname`: `EFAULT`,
 /// `ENAMETOOLONG`, `ENOENT` for an empty one), and before them an
 /// `IORING_OP_OPENAT2`'s `struct open_how` (`copy_struct_from_user`).
 pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> {
+    // An xattr request's name, before its path (`__io_getxattr_prep`,
+    // `setxattr_copy`).
+    if let Some(at) = fs.xattr {
+        let name = crate::files::xattr_name(c, at)?;
+        fs.names.push((at, name));
+    }
     match &mut fs.op {
         Op::Open {
             how,
@@ -454,11 +473,13 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
                 Ok(found) => found,
                 Err(e) => return (-e.0, true),
             };
-            let done = if set {
-                crate::files::fsetxattr_open(c, &found, a)
-            } else {
-                crate::files::fgetxattr_open(c, &found, [a[0], a[1], a[2]])
-            };
+            let done = crate::files::with_names(&fs.names, || {
+                if set {
+                    crate::files::fsetxattr_open(c, &found, a)
+                } else {
+                    crate::files::fgetxattr_open(c, &found, [a[0], a[1], a[2]])
+                }
+            });
             (res(done), false)
         }
         // `io_install_fixed_fd`: `receive_fd`, a descriptor of the same open

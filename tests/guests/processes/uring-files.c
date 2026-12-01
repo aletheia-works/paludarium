@@ -48,6 +48,8 @@ struct cqe {
     uint32_t flags;
 };
 #define IOSQE_FIXED_FILE 1
+#define IOSQE_IO_LINK 4
+#define IORING_OP_READ 22
 #define IORING_OP_SYNC_FILE_RANGE 8
 #define IORING_OP_FSETXATTR 41
 #define IORING_OP_SETXATTR 42
@@ -293,6 +295,37 @@ static int case_xattr(void) {
     printf("fxattr set=%d,%d get=%d,%d/%ld values=%s,%s flags=%d bad=%d/%ld exists=%d/%ld\n",
            fset[0], fset[1], fget[0], fget[1], s_fget, fgot[0], fgot[1], fget_flags, fget_bad,
            s_fget_bad, fset_exists, s_fset_exists);
+    /* The name is read as the request is prepared: a read before it in its
+     * link that rewrites it does not change the name it uses. */
+    if (fsetxattr(fd, "user.a", "A", 1, 0) || fsetxattr(fd, "user.b", "B", 1, 0)) return 87;
+    int names[2];
+    if (pipe(names) || write(names[1], "user.b", 7) != 7) return 88;
+    char name[8] = "user.a", linked[4] = {0};
+    e = entry(IORING_OP_READ, names[0], IOSQE_IO_LINK);
+    e.addr = (uintptr_t)name;
+    e.len = 7;
+    struct sqe get = entry(IORING_OP_FGETXATTR, fd, 0);
+    get.addr = (uintptr_t)name;
+    get.off = (uintptr_t)linked;
+    get.len = sizeof linked;
+    get.user_data = 2;
+    uint32_t tail = *at(&r, r.p.sq_off.tail);
+    struct sqe both[2] = {e, get};
+    for (int i = 0; i < 2; i++) {
+        uint32_t slot = (tail + i) & *at(&r, r.p.sq_off.ring_mask);
+        r.sqes[slot] = both[i];
+        at(&r, r.p.sq_off.array)[slot] = slot;
+    }
+    __atomic_store_n(at(&r, r.p.sq_off.tail), tail + 2, __ATOMIC_RELEASE);
+    long linked_submitted =
+        syscall(SYS_io_uring_enter, r.fd, 2L, 2L, (long)IORING_ENTER_GETEVENTS, NULL, 0L);
+    uint32_t head = *at(&r, r.p.cq_off.head);
+    struct cqe *cqes = (struct cqe *)(r.sq + r.p.cq_off.cqes);
+    int read_res = cqes[head & *at(&r, r.p.cq_off.ring_mask)].res;
+    int get_res = cqes[(head + 1) & *at(&r, r.p.cq_off.ring_mask)].res;
+    __atomic_store_n(at(&r, r.p.cq_off.head), head + 2, __ATOMIC_RELEASE);
+    printf("linked-name submitted=%ld read=%d get=%d value=%s name=%s\n", linked_submitted,
+           read_res, get_res, linked, name);
     /* sync_file_range: the range, the flags, the file's type. */
     int fds[2];
     if (pipe(fds)) return 86;

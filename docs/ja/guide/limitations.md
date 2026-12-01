@@ -691,10 +691,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （Linux では失敗します）。`IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを
   `io_uring_enter` が取ったときに実行するので、その完了は Linux が先に入れるものより先に来ることが
-  あります。FIFO を作るかもしれない open はそこで待ちます。xattr の要求は、名前を、
-  `_SETXATTR` と `_FSETXATTR` は値も、実行するときに読みます。Linux は要求を準備するときに読みます。
-  そのため、リンクで前にある要求がそこへ書くと使う内容が変わり、名前も記述子も不正なときは、Linux の
-  `EFAULT` ではなく `EBADF` になります。`IORING_OP_MSG_RING` が `IORING_SETUP_DEFER_TASKRUN` の
+  あります。FIFO を作るかもしれない open はそこで待ちます。`_SETXATTR` と `_FSETXATTR` は、
+  値を実行するときに読みます。Linux は要求を準備するときに読むので、リンクで前にある要求がそこへ
+  書くと、設定する値が変わります。名前は Linux と同じく準備のときに読みます。`IORING_OP_MSG_RING` が `IORING_SETUP_DEFER_TASKRUN` の
   リングに送るファイルはすぐに入ります。Linux はそのリングの提出元のタスクワークとして入れるので、
   それを持つほかのスレッドには、ここでは早く見えます。待っている `IORING_OP_SPLICE` や `_TEE` の
   取り消しは、ファイルを待つ要求と同じです（Linux はワーカーに割り込みます）。ソケットへの

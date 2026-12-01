@@ -6457,11 +6457,6 @@ impl AddressSpaceData {
         }
     }
 
-    /// `clear_refs` 1 to 3, as Linux's `clear_refs_pte_range` clears the
-    /// accessed bit of every page entry of the VMAs `which` takes. The next
-    /// access to each page sets it again ([`Page::touch`]): the epoch, which
-    /// the mutable borrow moves on, empties the [`ThreadTlb`]s, and the code
-    /// generation has instructions fetched again before they run.
     /// `MADV_COLD` of `[start, end)` (Linux's
     /// `madvise_cold_or_pageout_pte_range` without pageout): each page one
     /// entry maps is made old, so its next access marks it again; a page
@@ -6513,6 +6508,11 @@ impl AddressSpaceData {
             }
         }
     }
+    /// `clear_refs` 1 to 3, as Linux's `clear_refs_pte_range` clears the
+    /// accessed bit of every page entry of the VMAs `which` takes. The next
+    /// access to each page sets it again ([`Page::touch`]): the epoch, which
+    /// the mutable borrow moves on, empties the [`ThreadTlb`]s, and the code
+    /// generation has instructions fetched again before they run.
     fn clear_referenced(&mut self, which: Referenced) {
         let directory = self.read_directory();
         for (&dir, table) in directory.iter() {

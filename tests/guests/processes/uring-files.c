@@ -326,6 +326,35 @@ static int case_xattr(void) {
     __atomic_store_n(at(&r, r.p.cq_off.head), head + 2, __ATOMIC_RELEASE);
     printf("linked-name submitted=%ld read=%d get=%d value=%s name=%s\n", linked_submitted,
            read_res, get_res, linked, name);
+    /* The value of a set too: a read before it that rewrites it does not
+     * change the value it sets. */
+    char set_value[4] = "old", seen_value[4] = {0};
+    if (write(names[1], "new", 3) != 3) return 89;
+    e = entry(IORING_OP_READ, names[0], IOSQE_IO_LINK);
+    e.addr = (uintptr_t)set_value;
+    e.len = 3;
+    struct sqe setter = entry(IORING_OP_FSETXATTR, fd, 0);
+    setter.addr = (uintptr_t)"user.v";
+    setter.off = (uintptr_t)set_value;
+    setter.len = 3;
+    setter.user_data = 2;
+    tail = *at(&r, r.p.sq_off.tail);
+    struct sqe pair[2] = {e, setter};
+    for (int i = 0; i < 2; i++) {
+        uint32_t slot = (tail + i) & *at(&r, r.p.sq_off.ring_mask);
+        r.sqes[slot] = pair[i];
+        at(&r, r.p.sq_off.array)[slot] = slot;
+    }
+    __atomic_store_n(at(&r, r.p.sq_off.tail), tail + 2, __ATOMIC_RELEASE);
+    long value_submitted =
+        syscall(SYS_io_uring_enter, r.fd, 2L, 2L, (long)IORING_ENTER_GETEVENTS, NULL, 0L);
+    head = *at(&r, r.p.cq_off.head);
+    int value_read = cqes[head & *at(&r, r.p.cq_off.ring_mask)].res;
+    int value_set = cqes[(head + 1) & *at(&r, r.p.cq_off.ring_mask)].res;
+    __atomic_store_n(at(&r, r.p.cq_off.head), head + 2, __ATOMIC_RELEASE);
+    long seen_len = fgetxattr(fd, "user.v", seen_value, 3);
+    printf("linked-value submitted=%ld read=%d set=%d seen=%ld/%.3s buffer=%.3s\n",
+           value_submitted, value_read, value_set, seen_len, seen_value, set_value);
     /* sync_file_range: the range, the flags, the file's type. */
     int fds[2];
     if (pipe(fds)) return 86;

@@ -7794,6 +7794,44 @@ mod io_uring {
     }
 
     #[test]
+    fn an_xattr_set_keeps_the_value_it_read_as_it_was_prepared() {
+        const READ: u8 = 22;
+        const FSETXATTR: u8 = 41;
+        const LINK: u8 = 1 << 2;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem
+            .write(GuestAddr(DATA), b"/tmp/xattr-values\0")
+            .unwrap();
+        let fd = f.ret(2, &[DATA, 66, 0o600]);
+        let (name, value, pipe, got) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+        f.mem.write(GuestAddr(name), b"user.v\0").unwrap();
+        // A read that rewrites the value to "new", linked to an FSETXATTR
+        // of it: the request sets "old", read at submission.
+        assert_eq!(f.ret(22, &[pipe]), 0);
+        let (reader, writer) = (u64::from(u32_at(&f, pipe)), u64::from(u32_at(&f, pipe + 4)));
+        f.mem.write(GuestAddr(got), b"new").unwrap();
+        assert_eq!(f.ret(1, &[writer, got, 3]), 3);
+        f.mem.write(GuestAddr(value), b"old").unwrap();
+        let mut read = rw(READ, reader, 0, value, 3);
+        read[1] = LINK;
+        let mut set = rw(FSETXATTR, fd, value, name, 3);
+        set[32..40].copy_from_slice(&2u64.to_le_bytes());
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &read);
+        push(&mut f, &r, (slot + 1) & 3, &set);
+        assert_eq!(f.ret(426, &[r.fd, 2, 2, GETEVENTS]), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 3), (2, 0)]);
+        assert_eq!(bytes(&f, value, 3), b"new");
+        assert_eq!(f.ret(193, &[fd, name, got, 8]), 3);
+        assert_eq!(bytes(&f, got, 3), b"old");
+        // More than XATTR_SIZE_MAX is E2BIG as it is prepared, before the
+        // bytes are read.
+        let big = rw(FSETXATTR, fd, 1 << 40, name, 65537);
+        assert_eq!(one(&mut f, &r, &big), -7);
+    }
+
+    #[test]
     fn an_xattr_request_keeps_the_name_it_read_as_it_was_prepared() {
         const READ: u8 = 22;
         const FGETXATTR: u8 = 43;

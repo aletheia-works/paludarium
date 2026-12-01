@@ -1942,7 +1942,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - ファイルの要求は、Linux と同じく、それぞれが表す呼び出しとして実行します。エントリーは Linux と
   同じく調べ（`EINVAL`。パスを使うものの `IOSQE_FIXED_FILE` は `EBADF`）、名前（xattr の要求の名前は
-  パスより先に。`ERANGE`）と `struct open_how` はエントリーを取るときに読むので（`EFAULT`、`ENAMETOOLONG`、空なら `ENOENT`）、同じリンクの前の
+  パスより先に。`ERANGE`。set の値はその後に。`E2BIG`）と `struct open_how` はエントリーを取るときに読むので（`EFAULT`、`ENAMETOOLONG`、空なら `ENOENT`）、同じリンクの前の
   要求がそこに書いても変わりません。ファイルを作ったり切り詰めたりしない open は、Linux の最初の
   試み（`O_NONBLOCK`）と同じく待たないので、FIFO は読み取り用ならすぐに開きます。open は登録した
   スロットに入れることもでき（`file_index`、`IORING_FILE_INDEX_ALLOC`）、close はそれを空にします。

@@ -1911,3 +1911,40 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].timer.map(|t| t.id), Some(1));
 }
+/// For a process sharing the dispositions, each real-time signal sent to
+/// the other process counts as it is sent, however many of its number are
+/// pending, and a timer's signal counts as the timer queues it, before any
+/// thread of that process takes it in.
+#[test]
+fn a_sighand_peer_counts_real_time_and_timer_signals_as_they_are_queued() {
+    let first = ThreadGroup::default();
+    let sharing = first.fork(true);
+    let [one, two] = [(); 2].map(|()| Arc::new(SignalInbox::default()));
+    first.register(1, Arc::clone(&one));
+    sharing.register(2, Arc::clone(&two));
+    for inbox in [&one, &two] {
+        inbox.drain(&mut ThreadState::default());
+    }
+    let hub = Arc::new(crate::events::ReadinessHub::default());
+    sharing.signal_arrivals().wait_on(&hub);
+    for count in 1..=2 {
+        let before = hub.token.value();
+        first.send_process_from(40, 9, 0).unwrap();
+        assert_ne!(hub.token.value(), before);
+        assert_eq!(two.others_arrivals(), count);
+    }
+    first
+        .timers
+        .lock()
+        .unwrap()
+        .create(crate::timers::PosixTimer {
+            signal: Some(12),
+            deadline: Some(5_000),
+            ..Default::default()
+        })
+        .unwrap();
+    let before = hub.token.value();
+    first.expire_due(5_000);
+    assert_ne!(hub.token.value(), before);
+    assert_eq!(two.others_arrivals(), 3);
+}

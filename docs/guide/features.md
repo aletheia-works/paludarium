@@ -7724,8 +7724,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IPV6_UNICAST_HOPS`,
-    `IPV6_RECVHOPLIMIT` and `IPV6_V6ONLY`, with Linux's defaults and range
+    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `IPV6_UNICAST_HOPS`, `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS` and
+    `IPV6_V6ONLY`, with Linux's defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
@@ -7735,7 +7736,19 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after
     its timestamp, cut to the control buffer as `put_cmsg` cuts it; the
-    DNS stub's answer comes with 64. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
+    DNS stub's answer comes with 64. Then, with `IP_RECVTOS`, the IPv4
+    one's type of service (`IP_TOS`, a byte), and with `IPV6_RECVTCLASS`
+    the IPv6 one's traffic class (`IPV6_TCLASS`, an `int`). A datagram's
+    `sendmsg` reads its control messages as `udp_sendmsg` and
+    `udpv6_sendmsg` do, after the address's checks and the socket's port:
+    each message's length as `CMSG_OK` checks it and `SOL_UDP`'s
+    (`UDP_SEGMENT` alone), then by the destination's family, an IPv4-mapped
+    one's being IPv4, `IP_TTL` (an `int`, 1 to 255) and `IP_TOS` (an `int`
+    or a byte, 0 to 255, which sets the priority too), or `IPV6_HOPLIMIT`,
+    RFC 2292's, and `IPV6_TCLASS` (an `int`, -1 for the socket's, to 255),
+    each over the socket's own, to a group too; another level's are passed
+    over, and a type that Linux knows not of the family's level or of
+    `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
     `wmem_max` and `rmem_max` (212992), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two

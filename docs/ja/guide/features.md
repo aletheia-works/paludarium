@@ -6557,8 +6557,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
-    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、
-    `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、
+    `IPV6_RECVTCLASS`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -6566,7 +6566,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     あると IPv4 のアドレスからのデータグラムは（IPv6 のソケットへも）TTL（`IP_TTL`）を、
     `IPV6_RECVHOPLIMIT` があると IPv6 のアドレスからのものはホップ限度（`IPV6_HOPLIMIT`）を、
     それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に
-    切ります。DNS の代わりの答えは 64 を伴います。`SO_SNDBUF` と `SO_RCVBUF` は既定の `wmem_max` と `rmem_max`（212992）までを
+    切ります。DNS の代わりの答えは 64 を伴います。続けて、`IP_RECVTOS` があると IPv4 のものは
+    サービス種別（`IP_TOS`、1 バイト）を、`IPV6_RECVTCLASS` があると IPv6 のものはトラフィック
+    クラス（`IPV6_TCLASS`、`int`）を伴います。データグラムの `sendmsg` は、`udp_sendmsg` と
+    `udpv6_sendmsg` と同じく、アドレスの確かめとソケットのポートのあとで制御メッセージを読みます。
+    まず各メッセージの長さを `CMSG_OK` と同じく、`SOL_UDP` のもの（`UDP_SEGMENT` だけ）を確かめ、
+    続いて宛先のファミリー（IPv4 射影アドレスは IPv4）によって、`IP_TTL`（`int` で 1 から 255）と
+    `IP_TOS`（`int` か 1 バイトで 0 から 255、優先度も決めます）、または `IPV6_HOPLIMIT`、
+    RFC 2292 のもの、`IPV6_TCLASS`（`int` で -1（ソケットのもの）から 255）を、ソケットの値より
+    優先して取ります。グループへのものも同じです。ほかのレベルのものは読み飛ばし、ファミリーの
+    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は既定の `wmem_max` と `rmem_max`（212992）までを
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを

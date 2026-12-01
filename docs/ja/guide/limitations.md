@@ -1117,9 +1117,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_MINTTL`、`IP_RECVTOS`、`IPV6_TCLASS`、UDP のものすべてなど）です。
-  inet のソケットの `sendmsg` は制御メッセージを読まないので、データグラムはソケットの TTL や
-  ホップ限度を持ちます。Linux はそこで `IP_TTL` と `IPV6_HOPLIMIT` を取ります。接続した TCP のソケットの
+  オプション（`IP_MINTTL`、`IP_RECVOPTS`、`IPV6_TCLASS`、UDP のものすべてなど）です。
+  データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
+  ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
+  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK`、
+  `SO_PRIORITY`、タイムスタンプのものです。TCP のソケットのものは何も読みません。Linux は
+  `SOL_SOCKET` のものを確かめます。接続した TCP のソケットの
   `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
   デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない

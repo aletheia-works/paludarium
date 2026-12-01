@@ -1656,7 +1656,7 @@ const MAX_PASSED: usize = 253;
 const CMSG_HEADER: usize = 16;
 /// The largest control buffer sendmsg copies in: `sock_kmalloc` refuses one
 /// of `net.core.optmem_max` (128 KiB by default since Linux 6.9) or more.
-const MAX_CONTROL: u64 = 128 * 1024;
+pub(crate) const MAX_CONTROL: u64 = 128 * 1024;
 
 /// A `struct user_msghdr`, as Linux's `__copy_msghdr` checks it.
 #[derive(Clone, Default)]

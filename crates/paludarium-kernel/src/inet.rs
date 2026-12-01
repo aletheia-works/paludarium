@@ -2197,6 +2197,8 @@ struct Datagram {
     came: Option<u64>,
     /// Its TTL, or hop limit, as it came.
     ttl: u8,
+    /// Its type of service, or traffic class.
+    tos: u8,
     bytes: Vec<u8>,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
@@ -2530,6 +2532,11 @@ struct Options {
     /// (`IP_TTL`), or an IPv6 one with its hop limit (`IPV6_HOPLIMIT`).
     receive_ttl: bool,
     receive_hops: bool,
+    /// `IP_RECVTOS` and `IPV6_RECVTCLASS`: a datagram comes with its type
+    /// of service (`IP_TOS`, a byte), or an IPv6 one with its traffic class
+    /// (`IPV6_TCLASS`, an `int`).
+    receive_tos: bool,
+    receive_tclass: bool,
 }
 impl Options {
     /// The device a datagram to the IPv6 address `to` goes out through, of
@@ -2597,6 +2604,8 @@ impl Default for Options {
             unicast_hops: -1,
             receive_ttl: false,
             receive_hops: false,
+            receive_tos: false,
+            receive_tclass: false,
         }
     }
 }
@@ -3026,7 +3035,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram(bytes, to, ids);
+            return self.send_datagram(bytes, to, ids, &[]);
         }
         self.settle();
         let (no_delay, cork) = {
@@ -3646,6 +3655,7 @@ impl InetSocket {
         bytes: &[u8],
         to: Option<SocketAddr>,
         ids: (u32, u32),
+        control: &[u8],
     ) -> Result<usize, Errno> {
         let options = *self.options();
         let mut s = self.lock();
@@ -3670,6 +3680,10 @@ impl InetSocket {
         // Its port comes before its route, which hashes it
         // (`inet_send_prepare`).
         let sport = self.autobind(&mut s, &options)?.port();
+        // Then sendmsg's control messages, by the destination's family
+        // (`udp_sendmsg`, `udpv6_sendmsg`).
+        let control =
+            DatagramControl::read(control, plain_to.is_ipv4(), self.family == Family::V6)?;
         // Out through the scope ID's device, of an address that needs one,
         // else the socket's, the sticky `IPV6_PKTINFO`'s, or the one for a
         // group or another address (`udpv6_sendmsg`).
@@ -3760,7 +3774,13 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            let mut sent = self.sent(&mut s, from, plain_to, &options, ids, (index, metric));
+            let mut sent = self.sent(
+                &mut s,
+                (from, plain_to),
+                (&options, &control),
+                ids,
+                (index, metric),
+            );
             if v6 {
                 flow.label = sent.label();
             }
@@ -3777,7 +3797,8 @@ impl InetSocket {
                 } else {
                     options.multicast_ttl
                 };
-                if group {
+                // A control message's TTL goes to a group too.
+                if group && control.ttl(v6).is_none() {
                     sent.ttl = hops;
                 }
                 let dst = if group {
@@ -3936,9 +3957,8 @@ impl InetSocket {
             let to_peer = s.peer == Some(dest);
             let sent = self.sent(
                 &mut s,
-                from,
-                dest,
-                &options,
+                (from, dest),
+                (&options, &control),
                 ids,
                 (crate::netdev::LOOPBACK_INDEX, 0),
             );
@@ -4071,6 +4091,11 @@ impl InetSocket {
             from,
             seq,
             ttl: sent.ttl,
+            tos: if plain(from.ip()).is_ipv4() {
+                sent.tos
+            } else {
+                sent.tclass
+            },
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: bytes[..kept].to_vec(),
             size,
@@ -4087,9 +4112,8 @@ impl InetSocket {
     fn sent(
         &self,
         s: &mut State,
-        from: SocketAddr,
-        to: SocketAddr,
-        options: &Options,
+        (from, to): (SocketAddr, SocketAddr),
+        (options, control): (&Options, &DatagramControl),
         ids: (u32, u32),
         (out, metric): (i32, u32),
     ) -> arrival::Sent {
@@ -4116,6 +4140,17 @@ impl InetSocket {
         );
         sent.labelled = self.network.auto_labels();
         sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out, metric);
+        // sendmsg's control messages over the socket's own.
+        let v6 = to.is_ipv6();
+        if let Some(ttl) = control.ttl(v6) {
+            sent.ttl = ttl;
+        }
+        if v6 {
+            sent.tclass = control.tclass.unwrap_or(0);
+        } else if let Some(tos) = control.tos {
+            sent.tos = tos;
+            sent.priority = tos_priority(i32::from(tos)) as u32;
+        }
         sent
     }
     /// The TTL of what this socket sends to one address out through the
@@ -4163,6 +4198,7 @@ impl InetSocket {
                     seq,
                     came: None,
                     ttl: arrival::HOPS,
+                    tos: 0,
                     size: answer.len(),
                     bytes: answer,
                 };
@@ -4189,6 +4225,7 @@ impl InetSocket {
                 bytes,
                 came,
                 ttl,
+                tos,
                 ..
             },
             answer,
@@ -4221,6 +4258,7 @@ impl InetSocket {
             from: Some(from),
             came,
             ttl,
+            tos,
             ..Received::bytes(n)
         })
     }
@@ -5462,6 +5500,8 @@ struct Received {
     came: Option<u64>,
     /// A datagram's TTL, or hop limit.
     ttl: u8,
+    /// A datagram's type of service, or traffic class.
+    tos: u8,
 }
 impl Received {
     fn bytes(count: usize) -> Self {
@@ -5473,6 +5513,7 @@ impl Received {
             urgent: false,
             came: None,
             ttl: 0,
+            tos: 0,
         }
     }
 }
@@ -6319,6 +6360,15 @@ pub(crate) fn dispatch(
                 Some((at, len)) => read_address(c, socket, at, len as u64)?,
                 None => None,
             };
+            // ____sys_sendmsg: a control buffer past INT_MAX, or one that
+            // sock_kmalloc refuses, is ENOBUFS; it is copied before the data.
+            if header.control_len >= crate::sockets::MAX_CONTROL {
+                return Err(Errno(105));
+            }
+            let mut control = vec![0; header.control_len as usize];
+            c.mem
+                .read(GuestAddr(header.control), &mut control)
+                .map_err(|_| Errno::EFAULT)?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -6329,7 +6379,7 @@ pub(crate) fn dispatch(
                     .read(GuestAddr(base), &mut bytes[start..])
                     .map_err(|_| Errno::EFAULT)?;
             }
-            send(c, file, socket, &bytes, a[2], to)
+            send_with(c, file, socket, &bytes, a[2], to, &control)
         }
         47 => {
             let header = crate::sockets::received_header(c, a[1])?;
@@ -6388,6 +6438,21 @@ pub(crate) fn dispatch(
                 if wanted
                     && (header.control == 0
                         || crate::sockets::put_control_at(c, &mut room, level, kind, &ttl))
+                {
+                    flags |= MSG_CTRUNC;
+                }
+                // Then `IP_RECVTOS`'s type of service, a byte, or
+                // `IPV6_RECVTCLASS`'s traffic class, an `int`.
+                let (wanted, kind) = if v4 {
+                    (options.receive_tos, 1)
+                } else {
+                    (options.receive_tclass, 67)
+                };
+                let tclass = i32::from(received.tos).to_le_bytes();
+                let value = if v4 { &[received.tos][..] } else { &tclass[..] };
+                if wanted
+                    && (header.control == 0
+                        || crate::sockets::put_control_at(c, &mut room, level, kind, value))
                 {
                     flags |= MSG_CTRUNC;
                 }
@@ -6469,6 +6534,19 @@ fn send(
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
+    send_with(c, file, socket, bytes, flags, to, &[])
+}
+/// [`send`] with sendmsg's control buffer `control`, which a datagram's
+/// [`DatagramControl`] reads and TCP passes over.
+fn send_with(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    bytes: &[u8],
+    flags: u64,
+    to: Option<SocketAddr>,
+    control: &[u8],
+) -> Result<u64, Errno> {
     if flags & MSG_OOB != 0 && socket.datagram {
         return Err(EOPNOTSUPP);
     }
@@ -6482,6 +6560,9 @@ fn send(
         flags & MSG_NOSIGNAL != 0,
         flags & MSG_DONTWAIT != 0,
         |part| {
+            if socket.datagram {
+                return socket.send_datagram(part, to, ids, control);
+            }
             let push = Push {
                 more: flags & MSG_MORE != 0,
                 urgent: flags & MSG_OOB != 0,
@@ -6589,6 +6670,164 @@ fn receive(
     Ok(received)
 }
 
+/// What sendmsg's control messages set for a datagram, read as
+/// `udp_sendmsg` and `udpv6_sendmsg` read them: first `udp_cmsg_send`, which
+/// checks each message's length as `CMSG_OK` does and `SOL_UDP`'s (only
+/// `UDP_SEGMENT`), then, by the destination's family, `ip_cmsg_send` or
+/// `ip6_datagram_send_ctl`, which check `SOL_SOCKET`'s
+/// (`__sock_cmsg_send`) and their own level's and pass over others'.
+/// `IP_TTL`, `IP_TOS`, `IPV6_HOPLIMIT` (and RFC 2292's) and `IPV6_TCLASS`
+/// are taken; the other types Linux knows are checked as Linux checks their
+/// lengths and do nothing more here, and one it knows not is `EINVAL`.
+#[derive(Clone, Copy, Default)]
+struct DatagramControl {
+    ttl: Option<u8>,
+    tos: Option<u8>,
+    hops: Option<u8>,
+    tclass: Option<u8>,
+}
+impl DatagramControl {
+    /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
+    /// or an IPv6 one, from an IPv6 socket (`v6_socket`) or not.
+    fn read(control: &[u8], v4: bool, v6_socket: bool) -> Result<Self, Errno> {
+        const CMSG_HEADER: usize = 16;
+        let len = |n: usize| CMSG_HEADER + n;
+        // `for_each_cmsghdr` with `CMSG_OK`: each header whole in the
+        // buffer, its length at least its header's and not past the buffer.
+        let mut messages = Vec::new();
+        let mut at = 0;
+        while control.len() - at >= CMSG_HEADER {
+            let word = |i: usize| -> [u8; 4] {
+                control[at + i..at + i + 4].try_into().unwrap_or_default()
+            };
+            let cmsg_len = u64::from_le_bytes(control[at..at + 8].try_into().unwrap_or_default());
+            let (level, kind) = (i32::from_le_bytes(word(8)), i32::from_le_bytes(word(12)));
+            let Ok(size) = usize::try_from(cmsg_len) else {
+                return Err(Errno::EINVAL);
+            };
+            if size < CMSG_HEADER || size > control.len() - at {
+                return Err(Errno::EINVAL);
+            }
+            // `__udp_cmsg_send`: `UDP_SEGMENT`, a `u16`.
+            if level == 17 && !(kind == 103 && size == len(2)) {
+                return Err(Errno::EINVAL);
+            }
+            messages.push((level, kind, &control[at + CMSG_HEADER..at + size]));
+            at += size.next_multiple_of(8);
+            if at > control.len() {
+                break;
+            }
+        }
+        let int = |data: &[u8]| -> Option<i32> { Some(i32::from_le_bytes(data.try_into().ok()?)) };
+        let mut read = Self::default();
+        for (level, kind, data) in messages {
+            let size = len(data.len());
+            if level == 1 {
+                sock_control(kind, size)?;
+                continue;
+            }
+            if v4 {
+                // An IPv6 socket's `IPV6_PKTINFO` names an IPv4-mapped
+                // source, which is not taken here.
+                if v6_socket && level == 41 && kind == 50 {
+                    if size < len(20) || data[..12] != [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                        return Err(Errno::EINVAL);
+                    }
+                    continue;
+                }
+                if level != 0 {
+                    continue;
+                }
+                match kind {
+                    // `IP_TTL`: an `int`, 1 to 255.
+                    2 => {
+                        let ttl = int(data).filter(|_| size == len(4)).ok_or(Errno::EINVAL)?;
+                        read.ttl = Some(
+                            u8::try_from(ttl)
+                                .ok()
+                                .filter(|t| *t >= 1)
+                                .ok_or(Errno::EINVAL)?,
+                        );
+                    }
+                    // `IP_TOS`: an `int` or a byte, 0 to 255.
+                    1 => {
+                        let tos = match data.len() {
+                            4 => int(data).unwrap_or(-1),
+                            1 => i32::from(data[0]),
+                            _ => return Err(Errno::EINVAL),
+                        };
+                        read.tos = Some(u8::try_from(tos).map_err(|_| Errno::EINVAL)?);
+                    }
+                    // `IP_PKTINFO`, an `in_pktinfo`; `IP_RETOPTS`, options;
+                    // `IP_PROTOCOL`, 1 to 255.
+                    8 if size != len(12) => return Err(Errno::EINVAL),
+                    8 | 7 => {}
+                    52 if !int(data)
+                        .filter(|_| size == len(4))
+                        .is_some_and(|p| (1..=255).contains(&p)) =>
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    52 => {}
+                    _ => return Err(Errno::EINVAL),
+                }
+                continue;
+            }
+            if level != 41 {
+                continue;
+            }
+            match kind {
+                // `IPV6_HOPLIMIT` and RFC 2292's, and `IPV6_TCLASS`: an
+                // `int`, -1 (the socket's) to 255.
+                52 | 8 | 67 => {
+                    let value = int(data).filter(|_| size == len(4)).ok_or(Errno::EINVAL)?;
+                    if !(-1..=255).contains(&value) {
+                        return Err(Errno::EINVAL);
+                    }
+                    let value = u8::try_from(value).ok();
+                    if kind == 67 {
+                        read.tclass = value;
+                    } else {
+                        read.hops = value;
+                    }
+                }
+                // `IPV6_PKTINFO` (and RFC 2292's), an `in6_pktinfo`;
+                // `IPV6_FLOWINFO`, at least its 4 bytes; the extension
+                // headers, at least theirs; `IPV6_DONTFRAG`, 0 or 1.
+                50 | 2 if size < len(20) => return Err(Errno::EINVAL),
+                11 if size < len(4) => return Err(Errno::EINVAL),
+                54 | 3 | 4 | 59 | 55 | 57 | 5 if size < len(2) => return Err(Errno::EINVAL),
+                62 if !int(data)
+                    .filter(|_| size == len(4))
+                    .is_some_and(|d| d == 0 || d == 1) =>
+                {
+                    return Err(Errno::EINVAL);
+                }
+                50 | 2 | 11 | 54 | 3 | 4 | 59 | 55 | 57 | 5 | 62 => {}
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        Ok(read)
+    }
+    /// The TTL, or hop limit, a message set for a datagram of IPv6 (`v6`)
+    /// or IPv4.
+    fn ttl(&self, v6: bool) -> Option<u8> {
+        if v6 { self.hops } else { self.ttl }
+    }
+}
+/// A `SOL_SOCKET` message of a datagram's sendmsg, as `__sock_cmsg_send`
+/// checks it, of `size` bytes: `SO_MARK`, `SO_TIMESTAMPING` (either),
+/// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
+/// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
+/// needs `SO_TXTIME`, which no socket has here, and another type is
+/// `EINVAL`. None does more here.
+fn sock_control(kind: i32, size: usize) -> Result<(), Errno> {
+    match kind {
+        36 | 37 | 65 | 81 | 12 | 79 if size == 16 + 4 => Ok(()),
+        1 | 2 => Ok(()),
+        _ => Err(Errno::EINVAL),
+    }
+}
 /// The priority a type of service gives (`rt_tos2priority`, `ip_tos2prio`):
 /// best effort, bulk, interactive or interactive bulk, by its TOS bits.
 fn tos_priority(tos: i32) -> i32 {
@@ -6830,6 +7069,19 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 return Err(Errno::EINVAL);
             }
             socket.options().unicast_hops = value;
+        }
+        // `IP_RECVTOS`.
+        (0, 13) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().receive_tos = value != 0;
+        }
+        // `IPV6_RECVTCLASS`, of an `int`.
+        (41, 66) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().receive_tclass = value != 0;
         }
         // `IPV6_RECVHOPLIMIT`, of an `int`.
         (41, 51) if socket.family == Family::V6 => {
@@ -7373,6 +7625,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     }
                 }
                 (41, 51) if socket.family == Family::V6 => i32::from(options.receive_hops),
+                (0, 13) => i32::from(options.receive_tos),
+                (41, 66) if socket.family == Family::V6 => i32::from(options.receive_tclass),
                 // `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP` and
                 // `IP_MULTICAST_ALL`.
                 (0, 33) => i32::from(options.multicast_ttl),
@@ -7679,6 +7933,99 @@ fn build_answer(query: &Query, code: u8, addresses: &[IpAddr], limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A control message of `level` and `kind` holding `data`, of length
+    /// `len` (its own for 0), padded to 8 bytes.
+    fn cmsg(level: i32, kind: i32, data: &[u8], len: usize) -> Vec<u8> {
+        let size = if len == 0 { 16 + data.len() } else { len };
+        let mut m = (size as u64).to_le_bytes().to_vec();
+        m.extend(level.to_le_bytes());
+        m.extend(kind.to_le_bytes());
+        m.extend(data);
+        m.resize((16 + data.len()).next_multiple_of(8), 0);
+        m
+    }
+    #[test]
+    fn a_datagram_s_control_messages_are_read_as_linux_reads_them() {
+        let int = |v: i32| v.to_le_bytes();
+        let read = |m: &[u8], v4| DatagramControl::read(m, v4, true);
+        // IPv4's: IP_TTL of an int, IP_TOS of an int or a byte.
+        let both = [cmsg(0, 2, &int(9), 0), cmsg(0, 1, &[0x20], 0)].concat();
+        let got = read(&both, true).unwrap();
+        assert_eq!(
+            (got.ttl, got.tos, got.ttl(false)),
+            (Some(9), Some(0x20), Some(9))
+        );
+        for bad in [
+            cmsg(0, 2, &int(0), 0),
+            cmsg(0, 2, &int(256), 0),
+            cmsg(0, 2, &[9], 0),
+            cmsg(0, 1, &int(256), 0),
+            cmsg(0, 1, &[1, 2], 0),
+            cmsg(0, 99, &int(1), 0),
+            cmsg(0, 8, &int(0), 0),
+            cmsg(0, 52, &int(0), 0),
+            cmsg(1, 999, &int(1), 0),
+            cmsg(1, 61, &int(1), 0),
+            cmsg(17, 1, &int(1), 0),
+            cmsg(0, 2, &int(9), 15),
+            cmsg(0, 2, &int(9), 64),
+        ] {
+            assert_eq!(read(&bad, true).err(), Some(Errno::EINVAL), "{bad:?}");
+        }
+        // Another level is passed over; known ones are taken as they are.
+        let passed = [
+            cmsg(41, 52, &int(3), 0),
+            cmsg(1234, 1, &int(1), 0),
+            cmsg(1, 1, &int(0), 0),
+            cmsg(1, 36, &int(1), 0),
+            cmsg(17, 103, &[0, 4], 0),
+            cmsg(0, 8, &[0; 12], 0),
+            cmsg(0, 52, &int(17), 0),
+            cmsg(0, 7, &[], 0),
+        ]
+        .concat();
+        let got = read(&passed, true).unwrap();
+        assert_eq!((got.ttl, got.hops), (None, None));
+        // An IPv6 socket's IPV6_PKTINFO to an IPv4 address: IPv4-mapped.
+        let mut mapped = [0u8; 20];
+        mapped[10..12].copy_from_slice(&[0xff, 0xff]);
+        assert!(read(&cmsg(41, 50, &mapped, 0), true).is_ok());
+        assert_eq!(
+            read(&cmsg(41, 50, &[0; 20], 0), true).err(),
+            Some(Errno::EINVAL)
+        );
+        // IPv6's: -1 to 255, -1 the socket's.
+        let six = [cmsg(41, 52, &int(9), 0), cmsg(41, 67, &int(0x28), 0)].concat();
+        let got = read(&six, false).unwrap();
+        assert_eq!(
+            (got.hops, got.tclass, got.ttl(true)),
+            (Some(9), Some(0x28), Some(9))
+        );
+        let socket_s = [cmsg(41, 8, &int(-1), 0), cmsg(41, 67, &int(-1), 0)].concat();
+        let got = read(&socket_s, false).unwrap();
+        assert_eq!((got.hops, got.tclass), (None, None));
+        for bad in [
+            cmsg(41, 52, &int(256), 0),
+            cmsg(41, 52, &int(-2), 0),
+            cmsg(41, 67, &[1], 0),
+            cmsg(41, 200, &int(1), 0),
+            cmsg(41, 62, &int(2), 0),
+            cmsg(41, 11, &[0, 0], 0),
+            cmsg(41, 54, &[0], 0),
+        ] {
+            assert_eq!(read(&bad, false).err(), Some(Errno::EINVAL), "{bad:?}");
+        }
+        let passed = [
+            cmsg(0, 2, &int(0), 0),
+            cmsg(41, 62, &int(1), 0),
+            cmsg(41, 50, &[0; 20], 0),
+        ]
+        .concat();
+        assert!(read(&passed, false).is_ok());
+        // Less than a header is no message.
+        assert!(read(&[1, 2, 3], true).is_ok());
+    }
 
     #[test]
     fn types_of_service_give_linuxs_priorities() {

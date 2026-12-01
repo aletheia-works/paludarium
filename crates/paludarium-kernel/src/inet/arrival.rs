@@ -70,6 +70,9 @@ pub(super) struct Sent {
     pub(super) ids: (u32, u32),
     /// Its time to live, or hop limit.
     pub(super) ttl: u8,
+    /// An IPv6 packet's traffic class: 0, or what `IPV6_TCLASS` gave
+    /// sendmsg (an IPv4 one's is [`Self::tos`]).
+    pub(super) tclass: u8,
 }
 
 /// What a SYN, or the SYN-ACK that acknowledges it, goes with: its sequence
@@ -158,6 +161,7 @@ impl Sent {
             priority,
             ids,
             ttl: HOPS,
+            tclass: 0,
         }
     }
 
@@ -377,10 +381,10 @@ impl Sent {
     }
 
     /// The IPv6 header of a packet of protocol `proto` and `len` bytes from
-    /// its transport header on: no traffic class, and its flow label.
+    /// its transport header on: its traffic class and its flow label.
     fn ipv6(&self, proto: u8, len: usize) -> Vec<u8> {
-        let mut h = self.label().to_be_bytes().to_vec();
-        h[0] = 0x60;
+        let first = 6 << 28 | u32::from(self.tclass) << 20 | self.label();
+        let mut h = first.to_be_bytes().to_vec();
         h.extend((len as u16).to_be_bytes());
         h.extend([proto, self.ttl]);
         h.extend(v6(self.from.ip()));

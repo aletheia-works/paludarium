@@ -1360,10 +1360,13 @@ verified.
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_MINTTL`, `IP_RECVTOS`, `IPV6_TCLASS` and every UDP one. An inet
-  socket's `sendmsg` reads no control messages, so a datagram has the
-  socket's TTL or hop limit, where Linux takes `IP_TTL` and
-  `IPV6_HOPLIMIT` there; and a connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
+  `IP_MINTTL`, `IP_RECVOPTS`, `IPV6_TCLASS` and every UDP one. A
+  datagram's `sendmsg` checks the other control messages Linux takes but
+  does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
+  `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
+  `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
+  `SO_MARK`, `SO_PRIORITY` and the timestamping ones; a TCP socket's
+  reads none, where Linux checks `SOL_SOCKET`'s. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and

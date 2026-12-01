@@ -666,7 +666,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、`IORING_OP_POLL_ADD`、`_POLL_REMOVE`、ファイルの要求 `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
-  `_FIXED_FD_INSTALL`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`
+  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`
   だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
   `MSG_WAITALL` の受信が、`IOU_PBUF_RING_INC` のリングのバッファーや、リングの複数のバッファーの
   バンドル（`IORING_RECVSEND_BUNDLE`）を一部だけ埋めたときは、Linux 7.0 と
@@ -691,7 +691,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   あります。FIFO を作るかもしれない open はそこで待ちます。xattr の要求は、名前を、
   `_SETXATTR` と `_FSETXATTR` は値も、実行するときに読みます。Linux は要求を準備するときに読みます。
   そのため、リンクで前にある要求がそこへ書くと使う内容が変わり、名前も記述子も不正なときは、Linux の
-  `EFAULT` ではなく `EBADF` になります。待っている `IORING_OP_SPLICE` や `_TEE` の
+  `EFAULT` ではなく `EBADF` になります。`IORING_OP_MSG_RING` が `IORING_SETUP_DEFER_TASKRUN` の
+  リングに送るファイルはすぐに入ります。Linux はそのリングの提出元のタスクワークとして入れるので、
+  それを持つほかのスレッドには、ここでは早く見えます。待っている `IORING_OP_SPLICE` や `_TEE` の
   取り消しは、ファイルを待つ要求と同じです（Linux はワーカーに割り込みます）。ソケットへの
   splice は、途中からそこで待つことがあります。タイムアウトの期限は、そのプロセスが走れるチェックポイントで
   来ます。すべてのスレッドが `nanosleep` で眠るあいだに期限が来たものは、眠りが終わるときに
@@ -715,12 +717,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
   `IORING_UNREGISTER_EVENTFD` だけです（ほかは `EINVAL`）。`IORING_REGISTER_EVENTFD_ASYNC` で
   登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  `IORING_OP_FSYNC` の多くのように、ワーカーで動いた要求の完了を数えます。
+  多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
   猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。リングなし（記述子 -1）では
-  タスクの `IORING_REGISTER_RESTRICTIONS` だけがあります。`IORING_REGISTER_SEND_MSG_RING`、
-  `_QUERY`、`_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
+  タスクの `IORING_REGISTER_RESTRICTIONS` と `IORING_REGISTER_SEND_MSG_RING` だけがあります。
+  `_QUERY` と `_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
   Linux 7.0 とテストを走らせるカーネルと同じく、リングなしの登録を制限しません。Linux master は
   許されていないものをそこで断ります（`EACCES`、4a93427e99a8）。テストを走らせるカーネルが
   追いつけば master に合わせます。`IORING_REGISTER_BUFFERS_UPDATE` は、差分テストを走らせる

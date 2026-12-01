@@ -6133,8 +6133,8 @@ mod io_uring {
             supported,
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44,
-                45, 54, 55, 56, 57, 59, 60, 61, 62
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+                44, 45, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -7685,6 +7685,112 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]), 0);
         submit(&mut f, 1);
         assert_eq!(count(&mut f), errno(Errno::EAGAIN));
+    }
+
+    #[test]
+    fn msg_ring_posts_to_another_ring_and_sends_registered_files() {
+        const MSG_RING: u8 = 40;
+        const CQE_SKIP: u32 = 1;
+        const FLAGS_PASS: u32 = 2;
+        const SEND_MSG_RING: u64 = 31;
+        let mut f = fixture();
+        let (a, b) = (ring(&mut f), ring(&mut f));
+        let defer = ring_with(&mut f, 1 << 12 | 1 << 13);
+        let efd = f.ret(290, &[0, 0]);
+        // A message: data (cmd 0) or a file (cmd 1), its `user_data` and
+        // result, flags, `file_index` and source slot.
+        let msg =
+            |target: u64, cmd: u64, user_data: u64, len: u32, flags: u32, dst: u32, src: u64| {
+                let mut e = rw(MSG_RING, target, user_data, cmd, len);
+                e[28..32].copy_from_slice(&flags.to_le_bytes());
+                e[44..48].copy_from_slice(&dst.to_le_bytes());
+                e[48..56].copy_from_slice(&src.to_le_bytes());
+                e
+            };
+        // Data: the target's completion is the message's; the sender's is 0.
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 0, 7, 42, 0, 0, 0)), 0);
+        assert_eq!(reap(&mut f, &b), [(7, 42)]);
+        // Its checks: no ring (`EBADFD`), `CQE_SKIP`, a source slot, a
+        // `file_index` without `FLAGS_PASS`, a command, a personality.
+        assert_eq!(one(&mut f, &a, &msg(efd, 0, 7, 42, 0, 0, 0)), -77);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 0, 7, 42, CQE_SKIP, 0, 0)), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 0, 7, 42, 0, 0, 1)), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 0, 7, 42, 0, 3, 0)), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 2, 7, 42, 0, 0, 0)), -22);
+        let mut personal = msg(b.fd, 0, 7, 42, 0, 0, 0);
+        personal[42] = 1;
+        assert_eq!(one(&mut f, &a, &personal), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 0, 8, 1, FLAGS_PASS, 5, 0)), 0);
+        let flags = u32_at(
+            &f,
+            b.rings + 64 + 16 * u64::from(u32_at(&f, b.rings + 8) & 7) + 12,
+        );
+        assert_eq!((reap(&mut f, &b), flags), (vec![(8, 1)], 5));
+        // To its own ring: the message's completion comes first.
+        let slot = u32_at(&f, a.rings + 4) & 3;
+        push(&mut f, &a, slot, &msg(a.fd, 0, 9, 3, 0, 0, 0));
+        assert_eq!(f.ret(426, &[a.fd, 1, 2, GETEVENTS]), 1);
+        assert_eq!(reap(&mut f, &a), [(9, 3), (1, 0)]);
+        // A target with IORING_SETUP_DEFER_TASKRUN gets it as its task work
+        // runs.
+        assert_eq!(one(&mut f, &a, &msg(defer.fd, 0, 10, 4, 0, 0, 0)), 0);
+        assert_eq!(u32_at(&f, defer.rings + 12), 0);
+        assert_eq!(f.ret(426, &[defer.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &defer), [(10, 4)]);
+        // Files: registered slot 0 of `a` to slot 2 of `b`, then to a free
+        // one; not to itself, with no `len`, from an empty slot.
+        let files = DATA + 0x300;
+        f.mem
+            .write(
+                GuestAddr(files),
+                &[(efd as u32).to_le_bytes(), [0xff; 4]].concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(427, &[a.fd, 2, files, 2]), 0);
+        f.mem.write(GuestAddr(files), &[0xff; 12]).unwrap();
+        assert_eq!(f.ret(427, &[b.fd, 2, files, 3]), 0);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 1, 11, 0, 0, 2, 0)), 0);
+        assert_eq!(reap(&mut f, &b), [(11, 0)]);
+        // A free slot after the last one set (`alloc_hint`), whose index
+        // is the result, then the first.
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 1, 12, 0, 0, u32::MAX, 0)), 2);
+        assert_eq!(reap(&mut f, &b), [(12, 2)]);
+        assert_eq!(
+            one(&mut f, &a, &msg(b.fd, 1, 13, 0, CQE_SKIP, u32::MAX, 0)),
+            0
+        );
+        assert!(reap(&mut f, &b).is_empty());
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 1, 14, 0, 0, u32::MAX, 0)), -23);
+        assert_eq!(one(&mut f, &a, &msg(a.fd, 1, 14, 0, 0, 1, 0)), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 1, 14, 1, 0, 1, 0)), -22);
+        assert_eq!(one(&mut f, &a, &msg(b.fd, 1, 14, 0, 0, 1, 1)), -9);
+        // Without a ring: IORING_REGISTER_SEND_MSG_RING sends data only.
+        let entry = DATA + 0x400;
+        let blind = |f: &mut Fixture, e: &[u8; 64], count: u64| {
+            f.mem.write(GuestAddr(entry), e).unwrap();
+            f.ret(427, &[u64::from(u32::MAX), SEND_MSG_RING, entry, count])
+        };
+        assert_eq!(blind(&mut f, &msg(b.fd, 0, 15, 6, 0, 0, 0), 1), 0);
+        assert_eq!(reap(&mut f, &b), [(15, 6)]);
+        assert_eq!(
+            blind(&mut f, &msg(b.fd, 0, 15, 6, 0, 0, 0), 2),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            blind(&mut f, &msg(b.fd, 1, 15, 0, 0, 1, 0), 1),
+            errno(Errno::EINVAL)
+        );
+        let mut flagged = msg(b.fd, 0, 15, 6, 0, 0, 0);
+        flagged[1] = 1;
+        assert_eq!(blind(&mut f, &flagged, 1), errno(Errno::EINVAL));
+        assert_eq!(
+            blind(&mut f, &msg(efd, 0, 15, 6, 0, 0, 0), 1),
+            errno(EBADFD)
+        );
+        assert_eq!(
+            blind(&mut f, &msg(999, 0, 15, 6, 0, 0, 0), 1),
+            errno(Errno::EBADF)
+        );
     }
 
     #[test]

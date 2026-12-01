@@ -361,8 +361,9 @@ it waits for, and waits for that rerun instead of failing.
 
 So do not rerun such jobs of those runs by hand: the workflow starts as soon
 as the run completes. It watches only those three, not `Publish`,
-`Release package checks` or `release-acceptance`. A hand rerun started first makes it see an attempt that is not
-the latest, and it then reruns nothing. Rerun by hand only when its log says
+`Release package checks` or `release-acceptance`. A hand rerun started
+first makes it see an attempt that is not the latest, and it then reruns
+nothing. Rerun by hand only when its log says
 the run was already rerun twice, or when a job that ran a step failed and
 you have reason to think the failure was a flake.
 

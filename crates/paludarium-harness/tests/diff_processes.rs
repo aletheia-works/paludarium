@@ -1278,6 +1278,8 @@ mod linux {
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
         uring_install => ("uring-install", "uring-files"),
+        uring_msg_data => ("uring-msg-data", "uring-msg"),
+        uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_calls => ("userfaultfd-calls", "userfaultfd", root),

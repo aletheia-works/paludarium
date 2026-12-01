@@ -15,7 +15,8 @@
 //! xattr requests and `_FIXED_FD_INSTALL` ([`fs`]), and the socket
 //! requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
 //! `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`, with multishot accepts and
-//! receives ([`net`]), and `IORING_OP_SPLICE` and `_TEE` ([`splice`]). The
+//! receives ([`net`]), `IORING_OP_MSG_RING` ([`msg_ring`]), and
+//! `IORING_OP_SPLICE` and `_TEE` ([`splice`]). The
 //! others answer
 //! `EOPNOTSUPP`, as on a Linux built without them, and
 //! `IORING_REGISTER_PROBE` says so. `IORING_REGISTER_BUFFERS` registers
@@ -62,6 +63,7 @@ use paludarium_types::{Errno, GuestAddr};
 use crate::syscalls::{Context, Outcome, err, ok};
 
 mod fs;
+mod msg_ring;
 mod net;
 mod poll;
 mod register;
@@ -163,7 +165,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 33] = [
+const OPS: [u8; 34] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -190,6 +192,7 @@ const OPS: [u8; 33] = [
     net::OP_SOCKET,
     net::OP_BIND,
     net::OP_LISTEN,
+    msg_ring::OP_MSG_RING,
     timeout::OP_TIMEOUT,
     timeout::OP_TIMEOUT_REMOVE,
     timeout::OP_LINK_TIMEOUT,
@@ -275,6 +278,7 @@ const REGISTER_RING_FDS: u64 = 20;
 const UNREGISTER_RING_FDS: u64 = 21;
 const REGISTER_FILE_ALLOC_RANGE: u64 = 25;
 const REGISTER_PBUF_STATUS: u64 = 26;
+const REGISTER_SEND_MSG_RING: u64 = 31;
 const REGISTER_EVENTFD: u64 = 4;
 const UNREGISTER_EVENTFD: u64 = 5;
 const REGISTER_EVENTFD_ASYNC: u64 = 7;
@@ -552,6 +556,13 @@ enum Deferred {
     /// `io_req_task_link_timeout`: a linked timeout that expired, and the
     /// `user_data` of the request it is for.
     LinkTimeout { request: Request, head: u64 },
+    /// `io_msg_tw_complete`: a message from another ring's
+    /// `IORING_OP_MSG_RING` posts its completion (`io_add_aux_cqe`).
+    Post {
+        user_data: u64,
+        res: i32,
+        flags: u32,
+    },
 }
 
 /// The requests of a ring that wait for their files (`ctx->cancel_table`),
@@ -950,6 +961,8 @@ enum Work {
     TimeoutRemove(Box<timeout::Remove>),
     /// A file request ([`fs`]).
     Fs(Box<fs::Fs>),
+    /// `IORING_OP_MSG_RING`.
+    Msg(Box<msg_ring::Msg>),
     /// `IORING_OP_SPLICE` and `_TEE` ([`splice`]).
     Splice(Box<splice::Splice>),
     /// `IORING_OP_POLL_ADD` ([`poll`]).
@@ -1212,6 +1225,13 @@ impl Ring {
         if !self.flush(state) {
             self.posted();
         }
+    }
+
+    /// Posts a completion now, to the overflow if the queue is full
+    /// (`io_post_aux_cqe`).
+    fn post_now(&self, user_data: u64, res: i32, flags: u32) {
+        let mut state = self.state();
+        self.post(&mut state, user_data, res, flags);
     }
 
     /// Posts a completion a request still goes on after
@@ -1506,6 +1526,10 @@ impl Ring {
                 }
             }
             _ if fs::OPS.contains(&opcode) => match fs::prepare(opcode, flags, sqe) {
+                Ok(work) => work,
+                Err(e) => return fail(request, e),
+            },
+            msg_ring::OP_MSG_RING => match msg_ring::prepare(sqe) {
                 Ok(work) => work,
                 Err(e) => return fail(request, e),
             },
@@ -2277,6 +2301,10 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
             let (res, failed) = fs::run(c, ring, fs);
             return (res, 0, failed, None);
         }
+        Work::Msg(msg) => {
+            let (res, failed) = msg_ring::run(c, ring, msg);
+            return (res, 0, failed, None);
+        }
         // `io_fsync`: `vfs_fsync_range`, `EINVAL` for a file without
         // `fsync`; nothing is cached, so the range and `IORING_FSYNC_DATASYNC`
         // change nothing.
@@ -2357,6 +2385,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
             bid,
         } => result(manage_buffers(ring, provide, count, addr, len, bgid, bid)),
         Work::Fs(_)
+        | Work::Msg(_)
         | Work::Splice(_)
         | Work::EpollWait { .. }
         | Work::Fsync { .. }
@@ -2940,6 +2969,11 @@ fn run_terminated(polls: &Polls, ring: &Ring, work: Deferred) {
                 Deferred::LinkTimeout { request, head } => {
                     timeout::run_link(None, ring, &request, head);
                 }
+                Deferred::Post {
+                    user_data,
+                    res,
+                    flags,
+                } => ring.post_now(user_data, res, flags),
             }
         }
         pending = ring.end();
@@ -3287,6 +3321,11 @@ fn run_deferred(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wo
         Deferred::LinkTimeout { request, head } => {
             timeout::run_link(Some(c), ring, &request, head);
         }
+        Deferred::Post {
+            user_data,
+            res,
+            flags,
+        } => ring.post_now(user_data, res, flags),
     }
 }
 
@@ -4188,6 +4227,7 @@ fn register(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             register::REGISTER_RESTRICTIONS => {
                 register::register_task_restrictions(c, a[2], a[3] as u32)
             }
+            REGISTER_SEND_MSG_RING => msg_ring::register_send(c, a[2], a[3] as u32),
             _ => Err(Errno::EINVAL),
         };
     }

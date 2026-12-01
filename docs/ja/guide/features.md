@@ -1785,7 +1785,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、ポーリングの `IORING_OP_POLL_ADD` と `_POLL_REMOVE`、ファイルの要求
   `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、`_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
-  `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_SPLICE` と
+  `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
   `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
@@ -2134,6 +2134,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます
   （いつ数えるかは[制限](./limitations)にあります）。
   `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
+
+- `IORING_OP_MSG_RING` は、Linux 7.0 の `io_uring/msg_ring.c` と同じく、ほかのリングへ送ります。
+  エントリーは `buf_index` もパーソナリティも取らず、フラグは `IORING_MSG_RING_CQE_SKIP` と
+  `_FLAGS_PASS` だけです（`EINVAL`）。リングでない宛先と、まだ有効でない宛先は `EBADFD` です。
+  `IORING_MSG_DATA` は、エントリーの `off` と `len`（`_FLAGS_PASS` では `file_index` をフラグに）で
+  宛先に完了を入れ、キューがいっぱいならオーバーフローに入れます。自分のリングにも送れて、その
+  完了が先に来ます。`IORING_SETUP_DEFER_TASKRUN` のリングには、そのリングのタスクワークが走るときに
+  入ります。`IORING_MSG_SEND_FD` は、このリングの `addr3` の登録ファイル（なければ `EBADF`）を、
+  open と同じく宛先の登録ファイルに入れ（`file_index`、`IORING_FILE_INDEX_ALLOC`）、自分のリングへは
+  送れず、`len` も取りません（`EINVAL`）。`IORING_MSG_RING_CQE_SKIP` でなければ、宛先に結果を
+  入れます。リングなし（記述子 -1）の `IORING_REGISTER_SEND_MSG_RING` は `IORING_MSG_DATA` だけを送ります。
 
 - `IORING_REGISTER_FILES` は、差分テストのカーネルである Linux 7.0 の
   `io_sqe_files_register` と同じくリングのファイルを登録します（更新と割り当て範囲も 7.0 の

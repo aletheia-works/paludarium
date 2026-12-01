@@ -473,9 +473,9 @@ verified.
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
   and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
   a regular file, `/proc`'s included, giving the bytes copied and moving the
-  file position by them alone; a seq file keeps the rest for the
-  next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
-  `EFAULT` before reading and keep their position. When nothing fits, a
+  file position by them alone; a seq file keeps the rest for the next
+  read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT`
+  before reading and keep their position. When nothing fits, a
   `/proc` file of size 0 reads one byte to learn whether any is left and
   then gives it back, so another thread reading the same description at
   that moment can see its position step back; Linux holds the position
@@ -820,7 +820,8 @@ verified.
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
   `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
   `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
-  and `_FIXED_FD_INSTALL`, `IORING_OP_SPLICE` and `_TEE`, and the socket
+  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
+  `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
@@ -856,7 +857,10 @@ verified.
   name, and `_SETXATTR` and `_FSETXATTR` their value, as they run, where
   Linux reads them as it prepares the request: a request before them in
   their link that writes there changes what they use, and a bad name with
-  a bad descriptor gives `EBADF`, where Linux gives `EFAULT`. An `IORING_OP_SPLICE` or `_TEE`
+  a bad descriptor gives `EBADF`, where Linux gives `EFAULT`. A file that
+  `IORING_OP_MSG_RING` sends to a ring with `IORING_SETUP_DEFER_TASKRUN`
+  goes in at once, where Linux installs it as task work of that ring's
+  submitter, so another thread that owns it sees it sooner. An `IORING_OP_SPLICE` or `_TEE`
   that waits is cancelled as a request that waits for its file, where Linux
   interrupts its worker, and a splice to a socket can wait there for part
   of it. A timeout expires at
@@ -885,13 +889,14 @@ verified.
   `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC` and `IORING_UNREGISTER_EVENTFD`
   (the others give `EINVAL`). An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
-  on an io-wq worker here; Linux counts those that do, such as most of
-  `IORING_OP_FSYNC`'s. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  on an io-wq worker here; Linux counts those that do, such as those of
+  most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
-  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor -1), only a task's
-  `IORING_REGISTER_RESTRICTIONS` is there: `IORING_REGISTER_SEND_MSG_RING`,
-  `_QUERY` and `_BPF_FILTER` give `EINVAL`, and a task's restrictions have
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor
+  -1), only a task's `IORING_REGISTER_RESTRICTIONS` and
+  `IORING_REGISTER_SEND_MSG_RING` are there: `_QUERY` and `_BPF_FILTER`
+  give `EINVAL`, and a task's restrictions have
   no BPF filters. Those restrictions do not limit the registrations without
   a ring, as on Linux 7.0 and the test runners' kernel; Linux master
   refuses the ones they do not allow there (`EACCES`, 4a93427e99a8). This

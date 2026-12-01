@@ -2042,7 +2042,8 @@ kernel.
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
   `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
   `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
-  and `_FIXED_FD_INSTALL`, `IORING_OP_SPLICE` and `_TEE`, and the socket
+  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
+  `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
@@ -2484,8 +2485,24 @@ kernel.
   completions that waited for room. It counts nothing while the program
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
-  ring's list ([limitations](./limitations) say when). `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`)
-  and gives `ENXIO` when none is registered.
+  ring's list ([limitations](./limitations) say when).
+  `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
+  `ENXIO` when none is registered.
+
+- `IORING_OP_MSG_RING` sends to another ring, as Linux 7.0's
+  `io_uring/msg_ring.c` does. Its entry takes no `buf_index` or
+  personality and only `IORING_MSG_RING_CQE_SKIP` and `_FLAGS_PASS`
+  (`EINVAL`), and a target that is no ring is `EBADFD`, as is one not
+  enabled yet. `IORING_MSG_DATA` posts a completion there with the entry's
+  `off` and `len` (with `_FLAGS_PASS`, `file_index` as its flags), to its
+  overflow if its queue is full; it may go to its own ring, whose
+  completion then comes first. To a ring with `IORING_SETUP_DEFER_TASKRUN`
+  it comes as that ring's task work runs. `IORING_MSG_SEND_FD` puts this
+  ring's registered file at `addr3` (`EBADF` for none) in the target's
+  registered files as an open does (`file_index`, `IORING_FILE_INDEX_ALLOC`),
+  not to its own ring and with no `len` (`EINVAL`), and posts the result
+  there unless `IORING_MSG_RING_CQE_SKIP`. `IORING_REGISTER_SEND_MSG_RING`,
+  without a ring (descriptor -1), sends `IORING_MSG_DATA` only.
 
 - `IORING_REGISTER_FILES` registers a ring's files as Linux 7.0's
   `io_sqe_files_register` does, the kernel the differential tests run on

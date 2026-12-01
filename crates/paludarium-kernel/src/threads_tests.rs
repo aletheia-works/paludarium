@@ -1990,3 +1990,39 @@ fn a_sighand_peer_counts_a_timer_signal_queued_again_at_unignore() {
     assert_ne!(hub.token.value(), before);
     assert_eq!(two.others_arrivals(), 1);
 }
+/// A timer on another process's CPU time counts its signal for a process
+/// sharing the watcher's dispositions as that other process's checkpoint
+/// queues it, before any thread of the watcher takes it in.
+#[test]
+fn a_sighand_peer_counts_a_signal_of_a_timer_on_another_process_s_time() {
+    use crate::processes::TaskRef;
+    use crate::timers::{PosixTimer, TimerClock};
+    let watcher = Arc::new(ThreadGroup::default());
+    watcher.set_process_inbox(Arc::default());
+    let sharing = watcher.fork(true);
+    let inbox = Arc::new(SignalInbox::default());
+    sharing.register(2, Arc::clone(&inbox));
+    inbox.drain(&mut ThreadState::default());
+    let task = TaskRef::test(5, 1);
+    watcher
+        .timers
+        .lock()
+        .unwrap()
+        .create(PosixTimer {
+            clock: TimerClock::OtherProcess(task),
+            signal: Some(12),
+            deadline: Some(0),
+            ..PosixTimer::default()
+        })
+        .unwrap();
+    let hub = Arc::new(crate::events::ReadinessHub::default());
+    sharing.signal_arrivals().wait_on(&hub);
+    let before = hub.token.value();
+    let watched = ThreadGroup::default();
+    watched.watch_cpu(task, &watcher);
+    watched.expire_due(0);
+    assert_ne!(hub.token.value(), before);
+    assert_eq!(inbox.others_arrivals(), 1);
+    assert_eq!(watcher.process_pending_set().0, 1 << 11);
+    assert_eq!(inbox.others_arrivals(), 1);
+}

@@ -1425,9 +1425,14 @@ pub(crate) struct OwnDirectory {
     /// The task of a task's directory, as Linux's `proc_inode` keeps its
     /// `struct pid`: once it is gone, nothing is looked up or listed in it.
     task: Option<Held>,
+    /// Its whole `stat` at each `fstat`, for `/dev`, whose mode, owner and
+    /// times root may change while it is open ([`Self::stat_from`]).
+    live: Option<LiveStat>,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
+/// The `stat` of a directory as it is now.
+pub(crate) type LiveStat = Arc<dyn Fn() -> FileStat + Send + Sync>;
 impl OwnDirectory {
     /// The directory an open with `flags` made, which keeps the open's
     /// flags, as Linux's `f_flags` does.
@@ -1437,6 +1442,7 @@ impl OwnDirectory {
             stat,
             position: Mutex::new(0),
             owner: None,
+            live: None,
             task: None,
         }
     }
@@ -1451,6 +1457,13 @@ impl OwnDirectory {
     /// (`get_proc_task` finds none).
     pub(crate) fn task_gone(&self) -> bool {
         self.task.as_ref().is_some_and(Held::gone)
+    }
+    /// The same, whose `fstat` gives what `live` gives at that time.
+    pub(crate) fn stat_from(self, live: LiveStat) -> Self {
+        Self {
+            live: Some(live),
+            ..self
+        }
     }
     /// The same, owned at each `fstat` by whom `owner` gives.
     pub(crate) fn owned_by(self, owner: LiveOwner) -> Self {
@@ -1483,6 +1496,9 @@ impl FileHandle for OwnDirectory {
         Ok(*position)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
+        if let Some(live) = &self.live {
+            return Ok(live());
+        }
         Ok(match &self.owner {
             Some(owner) => {
                 let (uid, gid) = owner();

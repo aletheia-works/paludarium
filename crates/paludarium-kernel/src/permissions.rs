@@ -341,6 +341,15 @@ pub(crate) fn walk(
         let into_added = pending
             .last()
             .is_some_and(|next| added_below_dev(&candidate, next));
+        // `/dev` itself is searched with any mode root gave it, on the way
+        // to any name there, the kernel's own as well.
+        if candidate == b"/dev" && !pending.is_empty() {
+            permission(
+                creds,
+                &files.dev_nodes.stat(crate::devices::Entry::Directory),
+                MAY_EXEC,
+            )?;
+        }
         if crate::files::generated(&candidate) && !into_added {
             return Ok(Found::default());
         }

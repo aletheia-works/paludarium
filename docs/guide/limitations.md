@@ -300,10 +300,7 @@ verified.
   elsewhere.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
-  as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own; but
-  a new mode of `/dev` itself is checked only on the way to a name root
-  added there, not to the kernel's own, and an open `/dev` directory's
-  `fstat` shows it as it was when opened.
+  as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
   Only the modification time is kept: their `stat` shows it as the access
   and change times too, where Linux keeps the access time given and sets
   the change time to the time of each change. A new mode or owner of

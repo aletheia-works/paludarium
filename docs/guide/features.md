@@ -8292,7 +8292,9 @@ one only with an `--allow-net`.
   owner, and `/dev`, its devices and its links (devtmpfs's) a new mode,
   owner and modification time for the whole machine, which their `stat`,
   the `fstat` of their open files and the next open's permission check see
-  (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
+  (`fchmod`, `fchown` and `futimens` of an open device change it too);
+  a new mode of `/dev` itself is searched on the way to any name there and
+  checked by an open of it, and an open `/dev` shows it at each `fstat`. `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
   directory, which `getcwd` names and relative paths start from. Root

@@ -8923,10 +8923,22 @@ fn open_path(
             },
             // A directory opens only for reading, a device not as one.
             crate::devices::Entry::Directory if flags & 3 != 0 => return Err(Errno::EISDIR),
-            crate::devices::Entry::Directory => Arc::new(crate::proc::OwnDirectory::opened(
-                flags,
-                c.files.dev_nodes.stat(entry),
-            )),
+            // `may_open` of the mode `/dev` has now, and an `fstat` that
+            // shows it as it is then.
+            crate::devices::Entry::Directory => {
+                if flags & O_PATH == 0 {
+                    crate::permissions::permission(
+                        &c.process.credentials,
+                        &c.files.dev_nodes.stat(entry),
+                        open_mask(flags),
+                    )?;
+                }
+                let nodes = Arc::clone(&c.files.dev_nodes);
+                Arc::new(
+                    crate::proc::OwnDirectory::opened(flags, nodes.stat(entry))
+                        .stat_from(Arc::new(move || nodes.stat(entry))),
+                )
+            }
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {
                 return Err(Errno::ENOTDIR);
             }

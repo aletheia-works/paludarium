@@ -17859,3 +17859,36 @@ fn a_bind_of_dev_makes_and_removes_the_names_of_dev_itself() {
     }
     assert_eq!(f.ret(87, &[uptime]), errno(Errno::EPERM));
 }
+#[test]
+fn a_new_mode_of_dev_is_searched_and_shown_by_an_open_dev() {
+    let mut f = fixture();
+    let dev = put(&mut f, 0x200, b"/dev");
+    let null = put(&mut f, 0x240, b"/dev/null");
+    let shm = put(&mut f, 0x280, b"/dev/shm");
+    let pts = put(&mut f, 0x2c0, b"/dev/pts");
+    let out = DATA + 0x600;
+    let mode_of = |f: &mut Fixture, fd: u64| {
+        assert_eq!(f.ret(5, &[fd, out]), 0);
+        let mut mode = [0; 4];
+        f.mem.read(GuestAddr(out + 24), &mut mode).unwrap();
+        u32::from_le_bytes(mode) & 0o7777
+    };
+    // An open /dev shows a mode root gives it afterwards.
+    let opened = f.ret(2, &[dev, 0o200_000]);
+    assert_eq!(mode_of(&mut f, opened), 0o755);
+    assert_eq!(f.ret(90, &[dev, 0o700]), 0);
+    assert_eq!(mode_of(&mut f, opened), 0o700);
+    // Root goes through, as its capabilities let it.
+    assert_eq!(f.ret(4, &[null, out]), 0);
+    // Another user may not search it, on the way to any name there, nor
+    // open it to read it.
+    assert_eq!(f.ret(119, &[65534, 65534, 65534]), 0);
+    assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
+    for path in [null, shm, pts] {
+        assert_eq!(f.ret(4, &[path, out]), errno(Errno::EACCES));
+    }
+    assert_eq!(f.ret(2, &[null, 2, 0]), errno(Errno::EACCES));
+    assert_eq!(f.ret(21, &[null, 0]), errno(Errno::EACCES));
+    assert_eq!(f.ret(2, &[dev, 0o200_000]), errno(Errno::EACCES));
+    assert_eq!(f.ret(4, &[dev, out]), 0);
+}

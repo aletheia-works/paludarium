@@ -1274,10 +1274,10 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
-        uring_install => ("uring-install", "uring-files"),
-        uring_xattr => ("uring-xattr", "uring-files"),
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
+        uring_install => ("uring-install", "uring-files"),
+        uring_xattr => ("uring-xattr", "uring-files"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_calls => ("userfaultfd-calls", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

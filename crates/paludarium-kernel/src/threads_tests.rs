@@ -1779,3 +1779,45 @@ fn a_thread_s_periodic_timer_signal_taken_in_comes_back_when_unignored() {
         );
     }
 }
+/// A thread's periodic timer signal ignored by default (SIGURG), taken in
+/// while blocked, and discarded as `sigaction` gives it back `SIG_DFL`, is
+/// kept aside: a handler then does not queue it again, as Linux does that
+/// only when `SIG_IGN` gives way, and the timer's next expiry does.
+#[test]
+fn a_default_ignored_timer_signal_taken_in_waits_for_the_next_expiry() {
+    let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+    runner.signal_mask = 1 << 22; // SIGURG blocked, to stay pending
+    let handled = crate::SignalAction {
+        handler: 0x1000,
+        ..Default::default()
+    };
+    group.set_action(23, handled);
+    group
+        .timers
+        .lock()
+        .unwrap()
+        .create(crate::timers::PosixTimer {
+            signal: Some(23),
+            thread: Some(2),
+            deadline: Some(5_000),
+            interval: 1_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    group.expire_due(5_000);
+    inbox.drain(&mut runner);
+    let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 23);
+    assert!(has(&runner));
+    group.set_action(23, crate::SignalAction::default());
+    group.discard_pending(23, &mut leader);
+    group.apply_discards(&mut runner);
+    assert!(!has(&runner));
+    // A handler again: nothing comes until the timer expires.
+    group.set_action(23, handled);
+    group.apply_discards(&mut runner);
+    inbox.drain(&mut runner);
+    assert!(!has(&runner));
+    group.expire_due(1_005_000);
+    inbox.drain(&mut runner);
+    assert!(has(&runner));
+}

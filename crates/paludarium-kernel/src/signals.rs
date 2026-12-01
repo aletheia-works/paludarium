@@ -134,6 +134,12 @@ fn valid_stack(ss: u16, mem: &AddressSpace) -> u16 {
         segments::USER_DS
     }
 }
+/// Whether an action with `handler` ignores signal `number`: `SIG_IGN`, or
+/// `SIG_DFL` for one ignored by default (SIGCHLD, SIGCONT, SIGURG,
+/// SIGWINCH), as Linux's `sig_handler_ignored` reads it.
+pub(crate) fn ignored_by(handler: u64, number: i32) -> bool {
+    handler == SIG_IGN || handler == 0 && matches!(number, 17 | 18 | 23 | 28)
+}
 /// When a `sigaction` last discarded each signal's pending instances, as
 /// Linux's `flush_sigqueue_mask` does for a signal it makes ignored. Each
 /// discard takes the next generation, and every signal records the

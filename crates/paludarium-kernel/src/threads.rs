@@ -1190,11 +1190,10 @@ impl ThreadGroup {
             }
         }
     }
-    /// Whether a periodic timer's signal `number` the process's action
-    /// discarded stays kept aside: while the action ignores it, and for a
-    /// signal ignored by default (SIGCHLD, SIGCONT, SIGURG, SIGWINCH) until
-    /// its timer next expires, as Linux's `do_sigaction` queues kept
-    /// signals again only when `SIG_IGN` gives way (`was_ignored`).
+    /// Whether the process's action ignores signal `number` now: `SIG_IGN`,
+    /// or `SIG_DFL` for a signal ignored by default (SIGCHLD, SIGCONT,
+    /// SIGURG, SIGWINCH). A periodic timer's signal a thread catches up on
+    /// is kept aside while it is, and kept by the thread once it is not.
     fn ignores_now(&self, number: i32) -> bool {
         let handler = self
             .shared_actions()
@@ -1202,7 +1201,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .map_or(0, |action| action.handler);
-        handler == signals::SIG_IGN || matches!(number, 17 | 18 | 23 | 28)
+        signals::ignored_by(handler, number)
     }
     /// Keeps aside the periodic timers' signals threads handed over as they
     /// caught up on a discard while those signals were ignored
@@ -1224,7 +1223,9 @@ impl ThreadGroup {
     }
     /// [`Self::keep_handed_aside`], and queues again those of a signal
     /// `sigaction` no longer ignores, which it did not find aside as it
-    /// lifted the ignore.
+    /// lifted the ignore. (A signal ignored by default that a handler
+    /// replaced comes back here too, where Linux leaves it for its timer's
+    /// next expiry: only when a thread hands it over after that change.)
     fn settle_handed(&self) {
         for number in self.keep_handed_aside() {
             if !self.ignores_now(number) {

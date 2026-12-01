@@ -543,8 +543,10 @@ impl SignalInbox {
     pub(crate) fn drain(&self, process: &mut ThreadState) -> WakeReceipt {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(discards) = &*self.discards.lock().unwrap_or_else(PoisonError::into_inner) {
+            // With no actions to look at (an inbox of no group), a periodic
+            // timer's signal is handed over, as one still ignored.
             discards.apply(process, |number| {
-                self.ignores(number, false).unwrap_or(true) || matches!(number, 17 | 18 | 23 | 28)
+                self.ignores(number, false).unwrap_or(true)
             });
         }
         let control = self.control_wake.swap(false, Ordering::SeqCst);

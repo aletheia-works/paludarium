@@ -249,10 +249,215 @@ static int ttl_rows(void) {
     return 0;
 }
 
+/* ip-cmsg: what sendmsg's control messages do to a UDP datagram, in a
+   network namespace of its own (so as root): IP_TTL (an int, 1 to 255) and
+   IP_TOS (an int or a byte, 0 to 255) to an IPv4 address (ip_cmsg_send),
+   IPV6_HOPLIMIT and IPV6_2292HOPLIMIT, and IPV6_TCLASS (an int, -1 to 255,
+   -1 for the socket's) to an IPv6 one (ip6_datagram_send_ctl), each over
+   the socket's own values. Each message is checked as CMSG_OK checks it; a
+   type of the destination's level that Linux knows not, or a SOL_SOCKET one,
+   is EINVAL, and another level is passed over, so an IPv6 socket's
+   datagram to an IPv4-mapped address takes IPv4's. The receiver's
+   IP_RECVTTL, IP_RECVTOS, IPV6_RECVHOPLIMIT and IPV6_RECVTCLASS tell what
+   each datagram carries. */
+struct control {
+    unsigned char bytes[128];
+    size_t len;
+};
+/* Appends a message of `level` and `type` with `n` bytes of `data`, of
+   cmsg_len `len` (CMSG_LEN(n) for 0). */
+static void add(struct control *c, int level, int type, const void *data, size_t n, size_t len) {
+    struct cmsghdr h = {.cmsg_len = len ? len : CMSG_LEN(n), .cmsg_level = level, .cmsg_type = type};
+    memcpy(c->bytes + c->len, &h, sizeof h);
+    memcpy(c->bytes + c->len + sizeof h, data, n);
+    c->len += CMSG_SPACE(n);
+}
+static void add_int(struct control *c, int level, int type, int value) {
+    add(c, level, type, &value, sizeof value, 0);
+}
+/* Sends a datagram from `s` to `to` with the messages of `c` (none for
+   NULL), then reads it on `r`: what each step gave, and the int or byte
+   each message it came with holds. */
+static void sent_with(int s, const struct sockaddr *to, socklen_t tlen, const struct control *c, int r,
+                      const char *label) {
+    struct iovec out = {"c", 1};
+    struct msghdr m = {.msg_name = (void *)to, .msg_namelen = tlen, .msg_iov = &out, .msg_iovlen = 1};
+    struct control copy;
+    if (c) {
+        copy = *c;
+        m.msg_control = copy.bytes;
+        m.msg_controllen = copy.len;
+    }
+    long sent = result(sendmsg(s, &m, 0));
+    printf("  %s: sent=%ld", label, sent);
+    if (sent < 0 || r < 0) {
+        printf("\n");
+        return;
+    }
+    char data[4], control[128];
+    struct iovec in = {data, sizeof data};
+    struct msghdr got = {.msg_iov = &in, .msg_iovlen = 1, .msg_control = control,
+                         .msg_controllen = sizeof control};
+    long n = result(recvmsg(r, &got, MSG_DONTWAIT));
+    printf(" recv=%ld", n);
+    for (struct cmsghdr *h = n >= 0 ? CMSG_FIRSTHDR(&got) : NULL; h; h = CMSG_NXTHDR(&got, h)) {
+        size_t len = h->cmsg_len - CMSG_LEN(0);
+        int v = 0;
+        if (len == 1)
+            v = *CMSG_DATA(h);
+        else
+            memcpy(&v, CMSG_DATA(h), sizeof v);
+        printf(" [%d %d %zu %#x]", h->cmsg_level, h->cmsg_type, len, (unsigned)v);
+    }
+    printf("\n");
+}
+static void on(int s, int level, int name) {
+    const int one = 1;
+    if (setsockopt(s, level, name, &one, sizeof one)) printf("  on %d %d=%d\n", level, name, -errno);
+}
+static int cmsg_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    printf("IPv4\n");
+    int r4 = bound(AF_INET, "127.0.0.1");
+    on(r4, IPPROTO_IP, IP_RECVTTL);
+    on(r4, IPPROTO_IP, IP_RECVTOS);
+    struct sockaddr_in at4;
+    socklen_t len4 = sizeof at4;
+    getsockname(r4, (struct sockaddr *)&at4, &len4);
+    const struct sockaddr *to4 = (const struct sockaddr *)&at4;
+    int s4 = socket(AF_INET, SOCK_DGRAM, 0);
+    sent_with(s4, to4, len4, NULL, r4, "none");
+    struct control c = {0};
+    add_int(&c, IPPROTO_IP, IP_TTL, 9);
+    sent_with(s4, to4, len4, &c, r4, "IP_TTL 9");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IP, IP_TOS, 0x10);
+    sent_with(s4, to4, len4, &c, r4, "IP_TOS 0x10");
+    c = (struct control){0};
+    const unsigned char byte = 0x20;
+    add(&c, IPPROTO_IP, IP_TOS, &byte, 1, 0);
+    add_int(&c, IPPROTO_IP, IP_TTL, 7);
+    sent_with(s4, to4, len4, &c, r4, "IP_TOS byte 0x20, IP_TTL 7");
+    const int own = 33, tos = 0x08;
+    setsockopt(s4, IPPROTO_IP, IP_TTL, &own, sizeof own);
+    setsockopt(s4, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    sent_with(s4, to4, len4, NULL, r4, "socket's 33 and 0x08");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IP, IP_TTL, 9);
+    add_int(&c, IPPROTO_IP, IP_TOS, 0x04);
+    sent_with(s4, to4, len4, &c, r4, "over the socket's");
+    static const struct {
+        int level, type, value;
+        size_t len;
+        const char *label;
+    } bad4[] = {
+        {IPPROTO_IP, IP_TTL, 0, 0, "IP_TTL 0"},
+        {IPPROTO_IP, IP_TTL, 256, 0, "IP_TTL 256"},
+        {IPPROTO_IP, IP_TTL, 9, CMSG_LEN(1), "IP_TTL of a byte"},
+        {IPPROTO_IP, IP_TOS, 256, 0, "IP_TOS 256"},
+        {IPPROTO_IP, IP_TOS, -1, 0, "IP_TOS -1"},
+        {IPPROTO_IP, IP_TOS, 1, CMSG_LEN(2), "IP_TOS of two bytes"},
+        {IPPROTO_IP, 99, 1, 0, "SOL_IP type 99"},
+        {SOL_SOCKET, 999, 1, 0, "SOL_SOCKET type 999"},
+        {IPPROTO_IPV6, IPV6_HOPLIMIT, 3, 0, "IPV6_HOPLIMIT, another level"},
+        {1234, 1, 1, 0, "level 1234"},
+        {SOL_SOCKET, SCM_RIGHTS, 0, 0, "SCM_RIGHTS"},
+    };
+    for (size_t i = 0; i < sizeof bad4 / sizeof bad4[0]; i++) {
+        c = (struct control){0};
+        add(&c, bad4[i].level, bad4[i].type, &bad4[i].value, sizeof(int), bad4[i].len);
+        sent_with(s4, to4, len4, &c, r4, bad4[i].label);
+    }
+    /* A message whose length is less than its header's, or past the
+       buffer. */
+    c = (struct control){0};
+    add(&c, IPPROTO_IP, IP_TTL, &own, sizeof own, sizeof(struct cmsghdr) - 1);
+    sent_with(s4, to4, len4, &c, r4, "cmsg_len short");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IP, IP_TTL, 9);
+    struct cmsghdr *first = (struct cmsghdr *)c.bytes;
+    first->cmsg_len = c.len + 8;
+    sent_with(s4, to4, len4, &c, r4, "cmsg_len past the buffer");
+    /* The address's errors come first. */
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IP, IP_TTL, 0);
+    sent_with(socket(AF_INET, SOCK_DGRAM, 0), NULL, 0, &c, -1, "no address, IP_TTL 0");
+
+    printf("IPv6\n");
+    int r6 = bound(AF_INET6, "::1");
+    on(r6, IPPROTO_IPV6, IPV6_RECVHOPLIMIT);
+    on(r6, IPPROTO_IPV6, IPV6_RECVTCLASS);
+    int got_on = -1;
+    socklen_t olen = sizeof got_on;
+    getsockopt(r6, IPPROTO_IPV6, IPV6_RECVTCLASS, &got_on, &olen);
+    printf("  IPV6_RECVTCLASS reads %d\n", got_on);
+    struct sockaddr_in6 at6;
+    socklen_t len6 = sizeof at6;
+    getsockname(r6, (struct sockaddr *)&at6, &len6);
+    const struct sockaddr *to6 = (const struct sockaddr *)&at6;
+    int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    sent_with(s6, to6, len6, NULL, r6, "none");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IPV6, IPV6_HOPLIMIT, 9);
+    add_int(&c, IPPROTO_IPV6, IPV6_TCLASS, 0x28);
+    sent_with(s6, to6, len6, &c, r6, "IPV6_HOPLIMIT 9, IPV6_TCLASS 0x28");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IPV6, 8, 7); /* IPV6_2292HOPLIMIT */
+    sent_with(s6, to6, len6, &c, r6, "IPV6_2292HOPLIMIT 7");
+    const int hops = 20;
+    setsockopt(s6, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, sizeof hops);
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IPV6, IPV6_HOPLIMIT, -1);
+    add_int(&c, IPPROTO_IPV6, IPV6_TCLASS, -1);
+    sent_with(s6, to6, len6, &c, r6, "-1s, the socket's 20");
+    static const struct {
+        int level, type, value;
+        size_t len;
+        const char *label;
+    } bad6[] = {
+        {IPPROTO_IPV6, IPV6_HOPLIMIT, 256, 0, "IPV6_HOPLIMIT 256"},
+        {IPPROTO_IPV6, IPV6_HOPLIMIT, -2, 0, "IPV6_HOPLIMIT -2"},
+        {IPPROTO_IPV6, IPV6_HOPLIMIT, 9, CMSG_LEN(1), "IPV6_HOPLIMIT of a byte"},
+        {IPPROTO_IPV6, IPV6_TCLASS, 256, 0, "IPV6_TCLASS 256"},
+        {IPPROTO_IPV6, IPV6_TCLASS, -2, 0, "IPV6_TCLASS -2"},
+        {IPPROTO_IPV6, 200, 1, 0, "SOL_IPV6 type 200"},
+        {IPPROTO_IP, IP_TTL, 3, 0, "IP_TTL, another level"},
+        {SOL_SOCKET, 999, 1, 0, "SOL_SOCKET type 999"},
+    };
+    for (size_t i = 0; i < sizeof bad6 / sizeof bad6[0]; i++) {
+        c = (struct control){0};
+        add(&c, bad6[i].level, bad6[i].type, &bad6[i].value, sizeof(int), bad6[i].len);
+        sent_with(s6, to6, len6, &c, r6, bad6[i].label);
+    }
+
+    /* An IPv6 socket's datagram to an IPv4-mapped address: IPv4's. */
+    printf("IPv4-mapped\n");
+    struct sockaddr_in6 mapped = {.sin6_family = AF_INET6, .sin6_port = at4.sin_port};
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped.sin6_addr);
+    int d6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IP, IP_TTL, 21);
+    add_int(&c, IPPROTO_IP, IP_TOS, 0x40);
+    sent_with(d6, (struct sockaddr *)&mapped, sizeof mapped, &c, r4, "IP_TTL 21, IP_TOS 0x40");
+    c = (struct control){0};
+    add_int(&c, IPPROTO_IPV6, IPV6_HOPLIMIT, 3);
+    sent_with(d6, (struct sockaddr *)&mapped, sizeof mapped, &c, r4, "IPV6_HOPLIMIT 3");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
+    if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

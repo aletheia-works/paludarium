@@ -165,7 +165,9 @@ pub(crate) fn ignored_set(actions: &std::collections::BTreeMap<i32, SignalAction
 /// would have queued it to that thread again.
 pub(crate) struct Discards {
     generations: [std::sync::atomic::AtomicU64; 64],
-    handed: std::sync::Mutex<Vec<PendingSignal>>,
+    /// Each with the inbox, by address, whose drain handed it over (0 for
+    /// none), which alone takes it back ([`Self::take_back`]).
+    handed: std::sync::Mutex<Vec<(usize, PendingSignal)>>,
     any_handed: std::sync::atomic::AtomicBool,
     /// Whether any discard was made, before which no thread need look at
     /// what is ignored as it catches up.
@@ -213,6 +215,16 @@ impl Discards {
     /// signal is still ignored, and kept, as one sent now, if not. Returns
     /// the signals it handed over, bit `n - 1` for signal `n`.
     pub(crate) fn apply(&self, state: &mut ThreadState, ignored: impl Fn(i32) -> bool) -> u64 {
+        self.apply_by(state, 0, ignored)
+    }
+    /// [`Self::apply`] in the drain of the inbox at address `owner`, which
+    /// may take back what it handed over.
+    pub(crate) fn apply_by(
+        &self,
+        state: &mut ThreadState,
+        owner: usize,
+        ignored: impl Fn(i32) -> bool,
+    ) -> u64 {
         use std::sync::atomic::Ordering;
         let mut handed = Vec::new();
         state.pending.retain_mut(|signal| {
@@ -226,7 +238,7 @@ impl Discards {
                         signal.born = generation();
                         return true;
                     }
-                    handed.push(*signal);
+                    handed.push((owner, *signal));
                     false
                 }
                 _ => kept,
@@ -235,7 +247,7 @@ impl Discards {
         refresh_own(state);
         let set = handed
             .iter()
-            .fold(0, |set, signal| set | 1 << (signal.number - 1));
+            .fold(0, |set, (_, signal)| set | 1 << (signal.number - 1));
         if !handed.is_empty() {
             self.handed
                 .lock()
@@ -257,18 +269,23 @@ impl Discards {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+        .into_iter()
+        .map(|(_, signal)| signal)
+        .collect()
     }
-    /// Takes back the handed-over signals of `set` (bit `n - 1` for signal
-    /// `n`) not yet kept aside, as ones sent now: a thread that handed them
-    /// over as an ignore lifted keeps them, as Linux queued them again then.
-    pub(crate) fn take_back(&self, set: u64) -> Vec<PendingSignal> {
+    /// Takes back the signals of `set` (bit `n - 1` for signal `n`) the
+    /// drain of the inbox at `owner` handed over and that are not yet kept
+    /// aside, as ones sent now: a thread that handed them over as an ignore
+    /// lifted keeps them, as Linux queued them again then to it. Another
+    /// thread's stay, for the group to queue to that thread.
+    pub(crate) fn take_back(&self, owner: usize, set: u64) -> Vec<PendingSignal> {
         let mut handed = self
             .handed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut back = Vec::new();
-        handed.retain(|signal| {
-            let taken = set >> (signal.number - 1) & 1 != 0;
+        handed.retain(|(by, signal)| {
+            let taken = *by == owner && set >> (signal.number - 1) & 1 != 0;
             if taken {
                 back.push(PendingSignal {
                     born: generation(),

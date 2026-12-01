@@ -446,6 +446,10 @@ impl SignalInbox {
                         || self.tif.drops_unhandled(number, synchronous)),
         )
     }
+    /// This inbox's address, which names its drain's hand-overs.
+    fn address(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
     /// The signals the group's actions ignore ([`signals::ignored_set`]);
     /// `None` for an inbox of no group.
     fn ignored_set(&self) -> Option<u64> {
@@ -568,7 +572,9 @@ impl SignalInbox {
             .map_or(!0, |_| self.ignored_set().unwrap_or(!0));
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let handed = discards.as_ref().map_or(0, |discards| {
-            discards.apply(process, |number| ignored >> (number - 1) & 1 != 0)
+            discards.apply_by(process, self.address(), |number| {
+                ignored >> (number - 1) & 1 != 0
+            })
         });
         let control = self.control_wake.swap(false, Ordering::SeqCst);
         let received = WakeReceipt {
@@ -600,7 +606,7 @@ impl SignalInbox {
             let back = if lifted == 0 {
                 Vec::new()
             } else {
-                discards.take_back(lifted)
+                discards.take_back(self.address(), lifted)
             };
             if !back.is_empty() {
                 let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);

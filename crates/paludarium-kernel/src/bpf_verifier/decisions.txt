@@ -865,7 +865,7 @@
 0864 ok 13
 0865 ok 11
 0866 ok 13
-0867 ok 58
+0867 ok 46
 0868 13 R5 invalid mem access 'scalar'
 0869 ok 40
 0870 ok 16
@@ -1542,7 +1542,7 @@
 1541 13 R2 invalid mem access 'scalar'
 1542 ok 15
 1543 13 R5 invalid mem access 'scalar'
-1544 ok 21
+1544 ok 16
 1545 ok 12
 1546 13 R2 invalid mem access 'scalar'
 1547 13 R4 invalid mem access 'scalar'

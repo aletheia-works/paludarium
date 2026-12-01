@@ -428,6 +428,11 @@ impl Scalar {
                 Some(m) => decide(a.bits.known & m != 0, a.bits.umax() & m == 0),
                 None => Outcome::Either,
             },
+            Cond::Clear => match Scalar::compare(Cond::Set, Width::W64, a, b) {
+                Outcome::Always => Outcome::Never,
+                Outcome::Never => Outcome::Always,
+                Outcome::Either => Outcome::Either,
+            },
             Cond::Gt => decide(a.umin > b.umax, a.umax <= b.umin),
             Cond::Ge => decide(a.umin >= b.umax, a.umax < b.umin),
             Cond::Lt => decide(a.umax < b.umin, a.umin >= b.umax),
@@ -442,8 +447,19 @@ impl Scalar {
     /// What a 64-bit comparison `a op b` that holds tells of `a` and `b`:
     /// an order narrows both intervals, an equality makes both the facts
     /// of both. A comparison that does not hold is passed as its negation.
-    /// Nothing is learnt from `!=` and `BPF_JSET`.
+    /// `!=`, `BPF_JSET` and its negation tell something only of a register
+    /// compared with a known value (`b`, or else `a`): `!=` moves a bound
+    /// that is that value off it, a set bit of one bit alone is known set,
+    /// and bits that are not set are known clear, the intervals forgotten
+    /// first and made again from the bits.
     pub(super) fn holds(cond: Cond, a: Scalar, b: Scalar) -> (Scalar, Scalar) {
+        if matches!(cond, Cond::Ne | Cond::Set | Cond::Clear) {
+            return match (b.known(), a.known()) {
+                (Some(v), _) => (a.knowing(cond, v), b),
+                (None, Some(v)) => (a, b.knowing(cond, v)),
+                (None, None) => (a, b),
+            };
+        }
         let (mut a, mut b) = (a, b);
         match cond {
             Cond::Eq => {
@@ -456,7 +472,7 @@ impl Scalar {
                 };
                 (a, b) = (both, both);
             }
-            Cond::Ne | Cond::Set => {}
+            Cond::Ne | Cond::Set | Cond::Clear => {}
             // a > b: a is above b's least, b below a's greatest.
             Cond::Gt => {
                 a.umin = a.umin.max(b.umin.saturating_add(1));
@@ -480,6 +496,40 @@ impl Scalar {
             Cond::Sle => return swap(Scalar::holds(Cond::Sge, b, a)),
         }
         (a.tidy(Width::W64), b.tidy(Width::W64))
+    }
+}
+
+impl Scalar {
+    /// What `self cond v` tells of `self`, for `!=`, `BPF_JSET` and its
+    /// negation with the known value `v`.
+    fn knowing(mut self, cond: Cond, v: u64) -> Scalar {
+        match cond {
+            Cond::Ne => {
+                if self.umin == v {
+                    self.umin = self.umin.wrapping_add(1);
+                }
+                if self.umax == v {
+                    self.umax = self.umax.wrapping_sub(1);
+                }
+                if self.smin == v as i64 {
+                    self.smin = self.smin.wrapping_add(1);
+                }
+                if self.smax == v as i64 {
+                    self.smax = self.smax.wrapping_sub(1);
+                }
+            }
+            // One bit alone: that bit is set.
+            Cond::Set if v.is_power_of_two() => self.bits = self.bits.or(Bits::exact(v)),
+            Cond::Set => return self,
+            Cond::Clear => {
+                self = Scalar {
+                    bits: self.bits.and(Bits::exact(!v)),
+                    ..Scalar::ANY
+                };
+            }
+            _ => return self,
+        }
+        self.tidy(Width::W64)
     }
 }
 
@@ -507,6 +557,8 @@ pub(super) enum Cond {
     Eq,
     Ne,
     Set,
+    /// `BPF_JSET` that does not hold: no bit of the mask is set.
+    Clear,
     Gt,
     Ge,
     Lt,
@@ -523,8 +575,8 @@ impl Cond {
         match self {
             Cond::Eq => Cond::Ne,
             Cond::Ne => Cond::Eq,
-            // Nothing is learnt from either side of a BPF_JSET.
-            Cond::Set => Cond::Set,
+            Cond::Set => Cond::Clear,
+            Cond::Clear => Cond::Set,
             Cond::Gt => Cond::Le,
             Cond::Ge => Cond::Lt,
             Cond::Lt => Cond::Ge,
@@ -621,7 +673,7 @@ mod tests {
         Op::Rsh,
         Op::Arsh,
     ];
-    const CONDS: [Cond; 11] = [
+    const CONDS: [Cond; 12] = [
         Cond::Eq,
         Cond::Ne,
         Cond::Set,
@@ -633,6 +685,7 @@ mod tests {
         Cond::Sge,
         Cond::Slt,
         Cond::Sle,
+        Cond::Clear,
     ];
 
     fn truth(cond: Cond, w: Width, a: u64, b: u64) -> bool {
@@ -642,6 +695,7 @@ mod tests {
             Cond::Eq => a == b,
             Cond::Ne => a != b,
             Cond::Set => a & b != 0,
+            Cond::Clear => a & b == 0,
             Cond::Gt => a > b,
             Cond::Ge => a >= b,
             Cond::Lt => a < b,

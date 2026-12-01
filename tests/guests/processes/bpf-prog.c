@@ -3782,6 +3782,14 @@ static int case_ranges(void) {
          ALWAYS(0x75, 2, 0, 1, -255));
     LOAD("32-bit negation below 2^32", MOV(0, 0), BYTE, I(0x84, 2, 0, 0, 0), TWO32,
          ALWAYS(0xad, 2, 3, 1, 0));
+    /* != at a bound's edge moves the bound; a set bit alone is known set;
+       bits not set are known clear. */
+    LOAD("not 0, at least 1", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 0), ALWAYS(0x35, 2, 0, 1, 1));
+    LOAD("not 255, at most 254", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 255), ALWAYS(0xb5, 2, 0, 1, 254));
+    LOAD("bit 2 set, at least 4", MOV(0, 0), MARK, I(0x45, 2, 0, 1, 4), EXIT(),
+         ALWAYS(0x35, 2, 0, 1, 4));
+    LOAD("high nibble clear, at most 15", MOV(0, 0), BYTE, I(0x45, 2, 0, 2, 0xf0),
+         ALWAYS(0xb5, 2, 0, 1, 15));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3795,6 +3803,12 @@ static int case_ranges(void) {
     LOAD("negated word compared", MOV(0, 0), WORD, I(0x87, 2, 0, 0, 0), ALWAYS(0xd5, 2, 0, 1, 0));
     LOAD("negated byte may be -255", MOV(0, 0), BYTE, I(0x87, 2, 0, 0, 0),
          ALWAYS(0x75, 2, 0, 1, -254));
+    LOAD("two bits, one set tells nothing", MOV(0, 0), MARK, I(0x45, 2, 0, 1, 6), EXIT(),
+         ALWAYS(0x35, 2, 0, 1, 2));
+    /* Bits not set: the bounds are forgotten and made again from the bits,
+       so a byte at most 100 is then at most 126. */
+    LOAD("bits not set forget the bounds", MOV(0, 0), BYTE, I(0x25, 2, 0, 3, 100),
+         I(0x45, 2, 0, 2, 1), ALWAYS(0xb5, 2, 0, 1, 100));
     return 0;
 }
 #undef TRAP

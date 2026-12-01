@@ -3697,6 +3697,110 @@ mod tests {
         }
     }
 
+    /// What `!=` and `BPF_JSET` with a known value teach, as Linux's
+    /// `regs_refine_cond_op` has it: `!=` a bound moves that bound, a set
+    /// bit alone is known set, and bits not set are known clear, the
+    /// bounds made again from the bits alone (bpf-prog-ranges has the same
+    /// programs).
+    #[test]
+    fn not_equal_and_bit_tests_teach_what_linux_learns() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let mark = || ldx(0x00, 2, 1, 8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "not 0, at least 1",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x15, 2, 0, 2, 0),
+                    i(0x35, 2, 0, 1, 1),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "not 255, at most 254",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x15, 2, 0, 2, 255),
+                    i(0xb5, 2, 0, 1, 254),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "bit 2 set, at least 4",
+                vec![
+                    mov(0, 0),
+                    mark(),
+                    i(0x45, 2, 0, 1, 4),
+                    exit(),
+                    i(0x35, 2, 0, 1, 4),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "high nibble clear, at most 15",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x45, 2, 0, 2, 0xf0),
+                    i(0xb5, 2, 0, 1, 15),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "not 5 tells nothing inside",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x15, 2, 0, 2, 5),
+                    i(0x55, 2, 0, 1, 5),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "two bits, one set tells nothing",
+                vec![
+                    mov(0, 0),
+                    mark(),
+                    i(0x45, 2, 0, 1, 6),
+                    exit(),
+                    i(0x35, 2, 0, 1, 2),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "bits not set forget the bounds",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x25, 2, 0, 3, 100),
+                    i(0x45, 2, 0, 2, 1),
+                    i(0xb5, 2, 0, 1, 100),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
     #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
@@ -4072,10 +4176,12 @@ mod tests {
 
     #[test]
     fn the_walk_stops_at_the_pending_branch_limit() {
-        // Each unknown jump leaves its target to walk later.
+        // Each unknown jump leaves its target to walk later: `r0 & r0`,
+        // which teaches nothing of R0, where `r0 == 0` would leave R0 not
+        // 0 on the path that goes on, deciding every later one.
         let mut insns = vec![ldx(0x18, 0, 10, -8)];
         for _ in 0..=COMPLEXITY_LIMIT_JMP_SEQ {
-            insns.push(i(0x15, 0, 0, 0, 0));
+            insns.push(i(0x4d, 0, 0, 0, 0));
         }
         insns.push(exit());
         let r = verify(&insns, Options::default()).expect_err("accepted");
@@ -4085,20 +4191,25 @@ mod tests {
 
     /// A program whose paths fork, every jump walked both ways:
     /// - `r2 = skb->len`, a value the verifier does not know;
-    /// - `forks` times `if r2 & 1 goto +1`, over `r3 = 1` when `meet`
+    /// - `forks` times `if r2 & r2 goto +1`, over `r3 = 1` when `meet`
     ///   (R3 is 1 already, so both ways meet in one state), or else over
     ///   `r0 |= 1` after `r0 <<= 1` (R0 is then different on each path,
     ///   so no two meet);
     /// - a call of a function, placed after the main program's `exit`,
     ///   that forks `inner` more times the same way (`meet` applies to it
     ///   too). Each path of the caller walks all of the function's paths.
+    ///
+    /// A jump of a register with itself teaches neither Linux nor this
+    /// verifier anything of it, so each fork stays undecided and the paths
+    /// that meet are in one state; `if r2 & 1` would leave bit 0 known on
+    /// each path, deciding every later one.
     fn forks(forks: usize, inner: usize, meet: bool) -> Vec<Insn> {
         let fork = |p: &mut Vec<Insn>, n: usize| {
             for _ in 0..n {
                 if !meet {
                     p.push(i(0x67, 0, 0, 0, 1));
                 }
-                p.push(i(0x45, 2, 0, 1, 1));
+                p.push(i(0x4d, 2, 2, 1, 0));
                 p.push(if meet { mov(3, 1) } else { i(0x47, 0, 0, 0, 1) });
             }
         };

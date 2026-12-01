@@ -7111,6 +7111,26 @@ mod io_uring {
         push(&mut f, &r, slot, &select(READ_MULTISHOT, reader, 0, 0, 3));
         assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
         assert_eq!(cqes(&mut f), [(1, BUFFER | MORE | 5 << 16), (0, 0)]);
+        // A completion that finds the queue full ends it with that one, to
+        // the overflow, with no IORING_CQE_F_MORE (`io_req_post_cqe`).
+        assert_eq!(f.ret(22, &[fds]), 0);
+        let (q, w) = (u64::from(u32_at(&f, fds)), u64::from(u32_at(&f, fds + 4)));
+        assert_eq!(one(&mut f, &r, &provide(1, buf, 8, 3, 6)), 0);
+        for _ in 0..2 {
+            for _ in 0..4 {
+                let slot = u32_at(&f, r.rings + 4) & 3;
+                push(&mut f, &r, slot, &nop(7, 0, 0, 0, 0));
+            }
+            assert_eq!(f.ret(426, &[r.fd, 4, 0, 0]), 4);
+        }
+        f.mem.write(GuestAddr(data), b"g").unwrap();
+        assert_eq!(f.ret(1, &[w, data, 1]), 1);
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &select(READ_MULTISHOT, q, 0, 0, 3));
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0]), 1);
+        assert_eq!(cqes(&mut f).len(), 8);
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS]), 0);
+        assert_eq!(cqes(&mut f), [(1, BUFFER | 6 << 16)]);
     }
 
     #[test]

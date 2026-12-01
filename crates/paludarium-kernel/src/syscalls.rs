@@ -3529,12 +3529,15 @@ pub(crate) fn restart_guard_install(c: &mut Context<'_>, number: u64) -> Errno {
 
 /// `madvise(addr, len, advice)` on `mem`, which `process_madvise` gives
 /// each of its ranges of the caller's own memory too. Implemented are
-/// `MADV_WILLNEED`; `MADV_COLD` and `MADV_PAGEOUT`, which nothing to
-/// reclaim makes hints; the access-pattern hints, KSM's `MADV_MERGEABLE`
+/// `MADV_WILLNEED`; `MADV_COLD`, which makes the pages old
+/// ([`AddressSpace::advise_cold`]), and `MADV_PAGEOUT`, which nothing to
+/// reclaim makes a hint; the access-pattern hints, KSM's `MADV_MERGEABLE`
 /// and `MADV_UNMERGEABLE` and THP's `MADV_HUGEPAGE` and `MADV_NOHUGEPAGE`,
 /// which change only the flags of the VMAs (`/proc/<pid>/smaps` shows
 /// them), as no page here depends on them; the discards `MADV_DONTNEED`,
-/// `MADV_DONTNEED_LOCKED` (which takes locked VMAs too) and `MADV_FREE`;
+/// `MADV_DONTNEED_LOCKED` (which takes locked VMAs too) and `MADV_FREE`,
+/// which keeps the contents but makes the pages clean and lazily freeable
+/// ([`AddressSpace::advise_free`]);
 /// and `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` ([`populate`]); and
 /// the flags `fork` and core dumps look at, `MADV_DONTFORK`, `MADV_DOFORK`,
 /// `MADV_WIPEONFORK`, `MADV_KEEPONFORK`, `MADV_DONTDUMP` and `MADV_DODUMP`
@@ -3664,9 +3667,11 @@ pub(crate) fn advise(
         return short_of_locked(mem, addr, end, true, |to| {
             // The event comes before the check of the VMA's kind
             // (`madvise_free_single_vma`).
+            // Its pages are made clean and lazily freeable.
             let mut drop = |from: u64, to: u64| {
                 mem.check_private_anonymous(GuestAddr(from), to - from)?;
                 mem.clear_poisons(GuestAddr(from), to - from);
+                mem.advise_free(GuestAddr(from), to);
                 Ok(())
             };
             removing(addr, to, &mut |_, _| Ok(()), &mut drop)
@@ -3675,7 +3680,15 @@ pub(crate) fn advise(
     // MADV_COLD and MADV_PAGEOUT take no locked VMA (`can_madv_lru_vma`).
     if advice == MADV_COLD || advice == MADV_PAGEOUT {
         let stop = mem.first_off_lru(GuestAddr(addr), end);
-        return short_of(mem, addr, end, stop, false, |to| covered(mem, addr, to));
+        // MADV_COLD makes the pages it reaches old (`folio_deactivate`).
+        // The VMAs it finds take it, though a hole makes it `ENOMEM`
+        // (`madvise_walk_vmas`).
+        return short_of(mem, addr, end, stop, false, |to| {
+            if advice == MADV_COLD {
+                mem.advise_cold(GuestAddr(addr), to);
+            }
+            covered(mem, addr, to)
+        });
     }
     covered(mem, addr, end)
 }

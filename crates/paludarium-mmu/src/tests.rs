@@ -1791,6 +1791,81 @@ fn a_fork_that_fails_closes_the_vmas_it_opened() {
 }
 
 #[test]
+fn cold_makes_pages_old_and_free_makes_them_clean_and_lazy_until_written() {
+    let mut m = AddressSpace::new();
+    let at = m
+        .map(
+            Some(GuestAddr(0x10000)),
+            0x4000,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    for page in 0..3u64 {
+        m.write(GuestAddr(at.0 + page * 0x1000), b"x").unwrap();
+    }
+    // The fourth page is only read: the zero page, which neither touches.
+    let mut byte = [0];
+    m.read(GuestAddr(at.0 + 0x3000), &mut byte).unwrap();
+    let end = at.0 + 0x4000;
+    let usage = |m: &AddressSpace| m.view().usage(at.0, end).unwrap();
+    assert_eq!(usage(&m).referenced, 3);
+    m.advise_cold(at, end);
+    let cold = usage(&m);
+    assert_eq!(
+        (cold.referenced, cold.private_dirty, cold.lazyfree),
+        (0, 3, 0)
+    );
+    // An access marks a page again.
+    m.read(at, &mut byte).unwrap();
+    assert_eq!(usage(&m).referenced, 1);
+    m.advise_free(at, end);
+    let free = usage(&m);
+    assert_eq!(
+        (
+            free.referenced,
+            free.private_dirty,
+            free.private_clean,
+            free.lazyfree
+        ),
+        (0, 0, 3, 3)
+    );
+    assert_eq!(free.anonymous, 3);
+    // The contents stay; a write dirties its page again, which is lazy no
+    // more.
+    m.read(GuestAddr(at.0 + 0x1000), &mut byte).unwrap();
+    assert_eq!(byte, *b"x");
+    m.write(GuestAddr(at.0 + 0x2000), b"y").unwrap();
+    let written = usage(&m);
+    assert_eq!(
+        (
+            written.private_dirty,
+            written.private_clean,
+            written.lazyfree
+        ),
+        (1, 2, 2)
+    );
+    // A page a fork shares is made lazy too, but MADV_COLD leaves it.
+    let child = m.fork().unwrap();
+    m.read(at, &mut byte).unwrap();
+    m.advise_cold(at, end);
+    // All three were accessed since the last MADV_FREE, and stay so.
+    assert_eq!(usage(&m).referenced, 3);
+    m.advise_free(at, end);
+    let shared = usage(&m);
+    assert_eq!(
+        (
+            shared.shared_dirty,
+            shared.shared_clean,
+            shared.lazyfree,
+            shared.referenced
+        ),
+        (0, 3, 3, 0)
+    );
+    drop(child);
+}
+
+#[test]
 fn a_fork_leaves_out_a_pinned_page_the_child_does_not_get() {
     for advice in [FlagAdvice::DontFork, FlagAdvice::WipeOnFork] {
         // Room for the one page written: `dup_mmap` copies no page of a

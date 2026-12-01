@@ -1219,9 +1219,14 @@ kernel.
   Shared memory keeps its own contents and loses its entries, as Linux's
   zap clears them: shmem's, System V shared memory's and a shared file
   mapping's pages are mapped again at their next access. `MADV_FREE` keeps the contents, as
-  Linux does without memory pressure.
-  `MADV_WILLNEED` is accepted, and so are `MADV_COLD` and `MADV_PAGEOUT`
-  (with nothing to reclaim, hints too): each needs the range mapped
+  Linux does without memory pressure, and makes each page with contents
+  (one a `fork` shares too) old, clean and lazily freeable, as Linux's
+  `madvise_free_pte_range` does: `smaps` counts it in `Referenced` no more,
+  in `Private_Clean` rather than `Private_Dirty`, and in `LazyFree`, until
+  a write dirties it again.
+  `MADV_WILLNEED` is accepted, and so are `MADV_COLD`, which makes each
+  page that one entry maps old (`Referenced` drops until its next access),
+  and `MADV_PAGEOUT` (with nothing to reclaim, a hint): each needs the range mapped
   (`ENOMEM`), and the last two refuse locked memory, huge pages
   (`MAP_HUGETLB`) and memory Linux maps `VM_PFNMAP` (`EINVAL`). `MADV_DONTNEED_LOCKED` discards as
   `MADV_DONTNEED` does. `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE`

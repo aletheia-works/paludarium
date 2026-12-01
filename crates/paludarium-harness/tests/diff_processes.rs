@@ -891,6 +891,7 @@ mod linux {
         processes_madvise_collapse_shmem => ("madvise-collapse-shmem", "process"),
         processes_madvise_fork => ("madvise-fork", "process"),
         processes_madvise_guard => ("madvise-guard", "process"),
+        processes_madvise_lazy => ("madvise-lazy", "process"),
         processes_madvise_remove => ("madvise-remove", "process"),
         // Becomes nobody for its names.
         processes_magic_link_names => ("magic-link-names", "process", root),

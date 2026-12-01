@@ -1073,9 +1073,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   メモリで、0 として読めます。共有メモリは自分の中身を保ち、Linux の zap と同じく
   エントリーを外します。shmem、System V 共有メモリ、ファイルの共有マッピングの
   ページは、次のアクセスでまたマップされます。`MADV_FREE` では
-  中身を残します。メモリが足りているときの Linux と同じです。
-  `MADV_WILLNEED` を受け付けます。`MADV_COLD` と `MADV_PAGEOUT`（回収するものが
-  ないので、これもヒントです）も受け付け、どれも範囲がマップされていることが要ります
+  中身を残します。メモリが足りているときの Linux と同じです。そして Linux の
+  `madvise_free_pte_range` と同じく、中身のあるページ（`fork` で共有したものも）を
+  古く、きれいにして、遅れて解放してよいものにします。`smaps` では、次に書き込まれて
+  汚れるまで、`Referenced` に数えず、`Private_Dirty` ではなく `Private_Clean` に、そして
+  `LazyFree` に数えます。
+  `MADV_WILLNEED` を受け付けます。`MADV_COLD`（1 つのエントリーだけがマップするページを
+  古くし、次にアクセスされるまで `Referenced` から外します）と `MADV_PAGEOUT`（回収するものが
+  ないので、ヒントです）も受け付け、どれも範囲がマップされていることが要ります
   （`ENOMEM`）。あとの 2 つは、ロックしたメモリ、ヒュージページ（`MAP_HUGETLB`）、Linux が
   `VM_PFNMAP` でマップするメモリを受け付けません（`EINVAL`）。
   `MADV_DONTNEED_LOCKED` は `MADV_DONTNEED` と同じく捨てます。`MADV_POPULATE_READ` と

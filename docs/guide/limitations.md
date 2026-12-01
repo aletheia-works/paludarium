@@ -129,8 +129,8 @@ verified.
   through its own page table entry since `clear_refs` 1 to 3 cleared it.
   Linux also counts one whose folio is marked as referenced, as a `read` of
   its file or another process's access may have it. The kernel never ages
-  a page here, as it may on Linux, and `MADV_COLD` and `MADV_FREE` leave
-  the bit, which they clear on Linux. Linux flushes no TLB for 1 to 3, so
+  a page here, as it may on Linux; only `MADV_COLD` and `MADV_FREE` clear
+  the bit, as on Linux. Linux flushes no TLB for 1 to 3, so
   there an access to a page that the CPU's TLB still holds may leave it
   unreferenced; here the next access always marks it.
 - **4-level paging only**: the emulated machine always has 4-level page

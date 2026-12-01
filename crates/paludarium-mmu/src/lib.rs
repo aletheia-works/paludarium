@@ -1297,6 +1297,9 @@ pub struct Usage {
     /// The most page table entries that map one of its pages, in any
     /// process (`numa_maps`' `mapmax`, Linux's `folio_precise_page_mapcount`).
     pub mapcount_max: u64,
+    /// The anonymous pages `MADV_FREE` made lazily freeable and that no
+    /// write dirtied since (`LazyFree`); they count as clean.
+    pub lazyfree: u64,
 }
 
 /// The VMAs whose pages `clear_refs` 1, 2 and 3 make unreferenced
@@ -1848,6 +1851,12 @@ struct Page {
     /// ([`Self::touch`]), so every entry a [`ThreadTlb`] copies has it and
     /// an access through one has nothing to set.
     young: AtomicBool,
+    /// `MADV_FREE` made the entry clean and its page lazily freeable
+    /// (`clear_young_dirty_ptes`, `folio_mark_lazyfree`): the page is not
+    /// dirty and counts as `LazyFree` until its next write, which takes the
+    /// locks to end it ([`Self::cached_access`]). Without memory pressure
+    /// its contents stay.
+    lazy: bool,
 }
 
 impl Page {
@@ -1874,6 +1883,7 @@ impl Page {
             uffd_wp_writable: self.uffd_wp_writable,
             soft_dirty: self.soft_dirty,
             young: AtomicBool::new(false),
+            lazy: self.lazy,
         }
     }
 
@@ -1900,7 +1910,7 @@ impl Page {
     /// `clear_soft_dirty` write-protects it, which takes the locks to set
     /// the bit ([`AddressSpaceData::prepare_write`]) and so is no fault.
     fn cached_access(&self) -> Prot {
-        if self.soft_dirty {
+        if self.soft_dirty && !self.lazy {
             self.access()
         } else {
             Prot(self.prot.0 & !Prot::WRITE.0)
@@ -3936,6 +3946,7 @@ impl AddressSpaceData {
             uffd_wp_writable: false,
             soft_dirty: self.mapping_at(page).is_some_and(|m| m.soft_dirty),
             young: AtomicBool::new(true),
+            lazy: false,
         }
     }
     /// A new entry for `page`, with its file read into it if need be.
@@ -4100,8 +4111,9 @@ impl AddressSpaceData {
                 let written = self.mapping_at(page).is_some_and(|m| m.anon_vma.is_some());
                 let anonymous =
                     !shared && !entry.cache && !entry.pristine && (!entry.file || written);
-                let dirty =
-                    anonymous || (shared && bytes.is_some_and(|b| b.dirty.load(Ordering::Acquire)));
+                let dirty = anonymous && !entry.lazy
+                    || (shared && bytes.is_some_and(|b| b.dirty.load(Ordering::Acquire)));
+                usage.lazyfree += u64::from(anonymous && entry.lazy);
                 usage.resident += 1;
                 usage.referenced += u64::from(entry.young.load(Ordering::Relaxed));
                 usage.anonymous += u64::from(anonymous);
@@ -5286,6 +5298,7 @@ impl AddressSpaceData {
                     !p.cow
                         && !p.write_protected()
                         && p.soft_dirty
+                        && !p.lazy
                         && p.frame.get().is_some()
                         && !self.may_be_truncated(page, p)
                 })
@@ -5370,6 +5383,8 @@ impl AddressSpaceData {
                 && let Some(Some(p)) = table.pages.get_mut(slot)
             {
                 p.soft_dirty = true;
+                // And no longer lazily freeable (`pte_mkdirty`).
+                p.lazy = false;
             }
             if let Some(p) = lookup(&directory, page)
                 && self.frame_for_write(page, p).is_none()
@@ -6447,6 +6462,57 @@ impl AddressSpaceData {
     /// access to each page sets it again ([`Page::touch`]): the epoch, which
     /// the mutable borrow moves on, empties the [`ThreadTlb`]s, and the code
     /// generation has instructions fetched again before they run.
+    /// `MADV_COLD` of `[start, end)` (Linux's
+    /// `madvise_cold_or_pageout_pte_range` without pageout): each page one
+    /// entry maps is made old, so its next access marks it again; a page
+    /// other entries map too is left (`folio_mapcount` above its pages).
+    fn advise_cold(&mut self, start: u64, end: u64) {
+        self.each_entry(start, end, |entry, _| {
+            if entry.frame.maps() <= 1 {
+                entry.young.store(false, Ordering::Relaxed);
+            }
+        });
+        self.code.generation.fetch_add(1, Ordering::Release);
+    }
+    /// `MADV_FREE` of `[start, end)`, a private anonymous range (Linux's
+    /// `madvise_free_pte_range`): each page with contents is made old,
+    /// clean and lazily freeable ([`Page::lazy`]), one a `fork` shares too,
+    /// as Linux leaves only a folio marked dirty or in the swap cache,
+    /// which an anonymous one here never is; the zero page has none to free.
+    fn advise_free(&mut self, start: u64, end: u64) {
+        self.each_entry(start, end, |entry, has_bytes| {
+            if !has_bytes {
+                return;
+            }
+            entry.young.store(false, Ordering::Relaxed);
+            entry.lazy = true;
+        });
+        self.code.generation.fetch_add(1, Ordering::Release);
+    }
+    /// Runs `f` on each page entry of `[start, end)`, with whether its frame
+    /// has contents.
+    fn each_entry(&mut self, start: u64, end: u64, mut f: impl FnMut(&mut Page, bool)) {
+        let directory = self
+            .directory
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if end <= start {
+            return;
+        }
+        let (first, last) = (
+            start / PAGE_SIZE / ENTRIES_PER_TABLE,
+            (end - 1) / PAGE_SIZE / ENTRIES_PER_TABLE,
+        );
+        for (&dir, table) in directory.range_mut(first..=last) {
+            for (slot, entry) in table.pages.iter_mut().enumerate() {
+                let page = (dir * ENTRIES_PER_TABLE + slot as u64) * PAGE_SIZE;
+                if let Some(entry) = entry.as_mut().filter(|_| page >= start && page < end) {
+                    let has_bytes = entry.frame.get().is_some();
+                    f(entry, has_bytes);
+                }
+            }
+        }
+    }
     fn clear_referenced(&mut self, which: Referenced) {
         let directory = self.read_directory();
         for (&dir, table) in directory.iter() {
@@ -7901,6 +7967,7 @@ impl AddressSpaceData {
                     uffd_wp_writable: false,
                     soft_dirty: true,
                     young: AtomicBool::new(true),
+                    lazy: false,
                     ..entry
                 },
                 _ => self.page(to, dst_mapping.prot),
@@ -10778,6 +10845,14 @@ impl AddressSpace {
     /// See [`AddressSpaceData::clear_poisons`].
     pub fn clear_poisons(&self, addr: GuestAddr, len: u64) {
         self.locked().clear_poisons(addr, len);
+    }
+    /// See [`AddressSpaceData::advise_cold`].
+    pub fn advise_cold(&self, addr: GuestAddr, end: u64) {
+        self.locked().advise_cold(addr.0, end);
+    }
+    /// See [`AddressSpaceData::advise_free`].
+    pub fn advise_free(&self, addr: GuestAddr, end: u64) {
+        self.locked().advise_free(addr.0, end);
     }
     /// See [`AddressSpaceData::back_with_file`].
     pub fn back_with_file(

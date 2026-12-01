@@ -19117,6 +19117,102 @@ static int numa_maps_case(void) {
     unlink(name);
     return 0;
 }
+/* The madvise-lazy case: MADV_COLD makes the pages of private memory that
+   one entry maps old, so smaps' Referenced drops until they are accessed
+   again; MADV_FREE makes them old, clean and lazily freeable: Referenced
+   0, Private_Clean rather than Private_Dirty and LazyFree, with their
+   contents kept (no memory pressure frees them), until a write dirties
+   one again. A page a forked child shares is made lazy too, as only a folio
+   marked dirty or in the swap cache is left, but MADV_COLD leaves it. Linux
+   moves a
+   folio to the lazy-free list through a per-CPU batch, which shows in
+   LazyFree only once drained, so the case stays on one CPU and drains it
+   with a second MADV_FREE of a page of its own, as madvise_free_single_vma
+   calls lru_add_drain first. Three pages keep it far from any memory
+   pressure. */
+static char ml_text[1 << 15];
+static void ml_show(const char *label, const char *at) {
+    int fd = open("/proc/self/smaps", O_RDONLY);
+    ssize_t n = 0, got;
+    if (fd >= 0) {
+        while ((got = read(fd, ml_text + n, sizeof ml_text - 1 - (size_t)n)) > 0) n += got;
+        close(fd);
+    }
+    ml_text[n] = 0;
+    char key[32];
+    snprintf(key, sizeof key, "%08lx-", (unsigned long)at);
+    const char *vma = strstr(ml_text, key);
+    if (!vma) {
+        printf("%s: none\n", label);
+        return;
+    }
+    const char *names[] = {"Referenced", "Private_Clean", "Private_Dirty", "Shared_Dirty", "Anonymous",
+                           "LazyFree"};
+    printf("%s:", label);
+    for (int i = 0; i < 6; i++) {
+        char field[32];
+        snprintf(field, sizeof field, "\n%s:", names[i]);
+        const char *f = strstr(vma, field);
+        printf(" %s=%ld", names[i], f ? strtol(f + strlen(field), NULL, 10) : -1L);
+    }
+    printf("\n");
+}
+static int madvise_lazy_case(void) {
+    const long page = 4096;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    if (sched_getaffinity(0, sizeof one, &one)) return 80;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+        if (CPU_ISSET(cpu, &one)) {
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            break;
+        }
+    if (sched_setaffinity(0, sizeof one, &one)) return 81;
+    /* The two apart, between pages of no access, so that they stay VMAs
+       of their own. */
+    char *room = mmap(NULL, 32 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (room == MAP_FAILED) return 82;
+    int rw = PROT_READ | PROT_WRITE, fixed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    char *area = mmap(room + 4 * page, 4 * page, rw, fixed, -1, 0);
+    char *drain = mmap(room + 16 * page, page, rw, fixed, -1, 0);
+    if (area == MAP_FAILED || drain == MAP_FAILED) return 82;
+    for (int i = 0; i < 3; i++) area[i * page] = (char)('a' + i);
+    volatile char sink = area[3 * page]; /* the zero page */
+    (void)sink;
+    ml_show("written", area);
+    printf("cold=%d\n", madvise(area, 4 * page, MADV_COLD) ? -errno : 0);
+    ml_show("cold", area);
+    sink = area[0];
+    ml_show("one read", area);
+    drain[0] = 1;
+    printf("free=%d\n", madvise(area, 4 * page, MADV_FREE) ? -errno : 0);
+    madvise(drain, page, MADV_FREE);
+    ml_show("freed", area);
+    printf("kept=%d\n", area[0] == 'a' && area[page] == 'b' && area[2 * page] == 'c');
+    area[2 * page] = 'z';
+    ml_show("one written", area);
+    /* A child shares the page just written, dirty: MADV_FREE leaves it. */
+    int ready[2];
+    if (pipe(ready)) return 83;
+    pid_t child = fork();
+    if (child == 0) {
+        char byte;
+        close(ready[1]);
+        read(ready[0], &byte, 1);
+        _exit(0);
+    }
+    sink = area[0];
+    printf("shared cold=%d\n", madvise(area, 4 * page, MADV_COLD) ? -errno : 0);
+    ml_show("shared cold", area);
+    madvise(area, 4 * page, MADV_FREE);
+    drain[0] = 1;
+    madvise(drain, page, MADV_FREE);
+    ml_show("shared freed", area);
+    close(ready[1]);
+    waitpid(child, NULL, 0);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -48338,6 +48434,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "listings")) return listings_case();

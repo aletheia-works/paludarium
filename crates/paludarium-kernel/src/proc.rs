@@ -2023,7 +2023,7 @@ fn smap_usage_lines(usage: &Usage, locked: u64, rollup: bool) -> String {
         ("Referenced:     ", kb(usage.referenced)),
         ("Anonymous:      ", kb(usage.anonymous)),
         ("KSM:            ", 0),
-        ("LazyFree:       ", 0),
+        ("LazyFree:       ", kb(usage.lazyfree)),
         ("AnonHugePages:  ", 0),
         ("ShmemPmdMapped: ", 0),
         ("FilePmdMapped:  ", 0),
@@ -2068,6 +2068,7 @@ fn rollup_lines(memory: &MemoryView) -> Vec<u8> {
         total.private_clean += usage.private_clean;
         total.private_dirty += usage.private_dirty;
         total.anonymous += usage.anonymous;
+        total.lazyfree += usage.lazyfree;
         total.pss += usage.pss;
         total.pss_dirty += usage.pss_dirty;
         total.pss_anon += usage.pss_anon;

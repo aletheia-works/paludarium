@@ -461,18 +461,6 @@ impl SignalInbox {
     fn address(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }
-    /// The signals the group's actions ignore ([`signals::ignored_set`]);
-    /// `None` for an inbox of no group.
-    fn ignored_set(&self) -> Option<u64> {
-        let slot = self
-            .actions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        let actions = Arc::clone(&slot.lock().unwrap_or_else(PoisonError::into_inner));
-        let set = signals::ignored_set(&actions.lock().unwrap_or_else(PoisonError::into_inner));
-        Some(set)
-    }
     /// Counts signal `number`, sent for this inbox's thread, as an arrival
     /// for every thread of the group if Linux would queue it; whether it did.
     /// Under the queue's lock, which a drain sets the thread's own pending
@@ -573,20 +561,10 @@ impl SignalInbox {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        // What the group's actions ignore, read before the queue's lock as
-        // [`Self::ignores`] is, once there has been a discard to catch up on.
-        // With no actions to look at (an inbox of no group), a periodic
-        // timer's signal is handed over, as one still ignored.
-        let ignored = discards
-            .as_ref()
-            .filter(|discards| discards.marked())
-            .map_or(!0, |_| self.ignored_set().unwrap_or(!0));
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let handed = discards.as_ref().map_or(0, |discards| {
-            discards.apply_by(process, self.address(), |number| {
-                ignored >> (number - 1) & 1 != 0
-            })
-        });
+        let handed = discards
+            .as_ref()
+            .map_or(0, |discards| discards.apply_by(process, self.address()));
         let control = self.control_wake.swap(false, Ordering::SeqCst);
         let received = WakeReceipt {
             signals: !queue.is_empty(),
@@ -608,12 +586,13 @@ impl SignalInbox {
         // A process signal still queued keeps it until it is dispatched.
         self.wake.store(!queue.is_empty(), Ordering::SeqCst);
         drop(queue);
-        // An ignore lifted since `ignored` was read: what was handed over and
-        // not yet kept aside by that unignore is the thread's again.
+        // A `SIG_IGN` lifted since the hand-over was decided: what was
+        // handed over and not yet kept aside by that unignore is the
+        // thread's again.
         if handed != 0
             && let Some(discards) = &discards
         {
-            let lifted = handed & !self.ignored_set().unwrap_or(!0);
+            let lifted = discards.lifted(handed);
             let back = if lifted == 0 {
                 Vec::new()
             } else {
@@ -816,7 +795,7 @@ mod signals_time_tests {
         // The caller's own discard.
         let discards = signals::Discards::default();
         discards.mark(10);
-        discards.apply(&mut state, |_| true);
+        discards.apply(&mut state);
         two.send_thread(10, 0).unwrap();
         assert_eq!(one.others_arrivals(), 2);
         two.drain(&mut state);

@@ -134,24 +134,6 @@ fn valid_stack(ss: u16, mem: &AddressSpace) -> u16 {
         segments::USER_DS
     }
 }
-/// Whether an action with `handler` ignores signal `number`: `SIG_IGN`, or
-/// `SIG_DFL` for one ignored by default (SIGCHLD, SIGCONT, SIGURG,
-/// SIGWINCH), as Linux's `sig_handler_ignored` reads it.
-pub(crate) fn ignored_by(handler: u64, number: i32) -> bool {
-    handler == SIG_IGN || handler == 0 && matches!(number, 17 | 18 | 23 | 28)
-}
-/// The signals `actions` ignores ([`ignored_by`]), bit `n - 1` for signal
-/// `n`.
-pub(crate) fn ignored_set(actions: &std::collections::BTreeMap<i32, SignalAction>) -> u64 {
-    (1..=64).fold(0, |set, number| {
-        let handler = actions.get(&number).map_or(0, |action| action.handler);
-        if ignored_by(handler, number) {
-            set | 1 << (number - 1)
-        } else {
-            set
-        }
-    })
-}
 /// When a `sigaction` last discarded each signal's pending instances, as
 /// Linux's `flush_sigqueue_mask` does for a signal it makes ignored. Each
 /// discard takes the next generation, and every signal records the
@@ -160,18 +142,20 @@ pub(crate) fn ignored_set(actions: &std::collections::BTreeMap<i32, SignalAction
 ///
 /// A periodic timer's signal a thread catches up on is not dropped but
 /// handed over, to be kept aside as Linux's `posixtimer_sig_ignore` keeps
-/// it ([`crate::ThreadGroup::settle_handed`]), or kept by the thread if
-/// the signal is no longer ignored by then, as `posixtimer_sig_unignore`
-/// would have queued it to that thread again.
+/// it ([`crate::ThreadGroup::settle_handed`]), or kept by the thread if a
+/// `sigaction` has lifted `SIG_IGN` since the discard, as
+/// `posixtimer_sig_unignore` would have queued it to that thread again. A
+/// handler that only replaced `SIG_DFL` lifts nothing: Linux leaves the
+/// signal aside until its timer's next expiry.
 pub(crate) struct Discards {
     generations: [std::sync::atomic::AtomicU64; 64],
+    /// When a `sigaction` last lifted each signal's `SIG_IGN` ([`Self::lift`]),
+    /// in the same generations.
+    lifts: [std::sync::atomic::AtomicU64; 64],
     /// Each with the inbox, by address, whose drain handed it over (0 for
     /// none), which alone takes it back ([`Self::take_back`]).
     handed: std::sync::Mutex<Vec<(usize, PendingSignal)>>,
     any_handed: std::sync::atomic::AtomicBool,
-    /// Whether any discard was made, before which no thread need look at
-    /// what is ignored as it catches up.
-    marked: std::sync::atomic::AtomicBool,
 }
 static GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -179,52 +163,61 @@ static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 pub(crate) fn generation() -> u64 {
     LATEST.load(std::sync::atomic::Ordering::SeqCst)
 }
+/// Gives signal `number`'s slot of `slots` the next generation.
+fn stamp(slots: &[std::sync::atomic::AtomicU64; 64], number: i32) {
+    use std::sync::atomic::Ordering;
+    let _serial = GENERATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = LATEST.load(Ordering::SeqCst) + 1;
+    if let Some(slot) = usize::try_from(number - 1).ok().and_then(|i| slots.get(i)) {
+        slot.store(generation, Ordering::SeqCst);
+    }
+    LATEST.store(generation, Ordering::SeqCst);
+}
 impl Default for Discards {
     fn default() -> Self {
         Self {
             generations: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            lifts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             handed: std::sync::Mutex::default(),
             any_handed: std::sync::atomic::AtomicBool::new(false),
-            marked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 impl Discards {
     /// Records a discard of signal `number` (1 to 64).
     pub(crate) fn mark(&self, number: i32) {
-        use std::sync::atomic::Ordering;
-        let _serial = GENERATION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = LATEST.load(Ordering::SeqCst) + 1;
-        if let Some(slot) = usize::try_from(number - 1)
-            .ok()
-            .and_then(|i| self.generations.get(i))
-        {
-            slot.store(generation, Ordering::SeqCst);
-        }
-        LATEST.store(generation, Ordering::SeqCst);
-        self.marked.store(true, Ordering::SeqCst);
+        stamp(&self.generations, number);
     }
-    /// Whether a discard has been made.
-    pub(crate) fn marked(&self) -> bool {
-        self.marked.load(std::sync::atomic::Ordering::SeqCst)
+    /// Records that a `sigaction` lifted signal `number`'s `SIG_IGN`, after
+    /// which Linux's `posixtimer_sig_unignore` has queued again what was
+    /// kept aside.
+    pub(crate) fn lift(&self, number: i32) {
+        stamp(&self.lifts, number);
+    }
+    /// The signals of `set` (bit `n - 1` for signal `n`) whose `SIG_IGN` a
+    /// `sigaction` lifted after their latest discard.
+    pub(crate) fn lifted(&self, set: u64) -> u64 {
+        use std::sync::atomic::Ordering;
+        (0..64).filter(|i| set >> i & 1 != 0).fold(0, |lifted, i| {
+            if self.lifts[i].load(Ordering::SeqCst) > self.generations[i].load(Ordering::SeqCst) {
+                lifted | 1 << i
+            } else {
+                lifted
+            }
+        })
     }
     /// Drops the signals in `state` sent before their latest discard, but a
-    /// periodic timer's: that one is handed over while `ignored` says its
-    /// signal is still ignored, and kept, as one sent now, if not. Returns
-    /// the signals it handed over, bit `n - 1` for signal `n`.
-    pub(crate) fn apply(&self, state: &mut ThreadState, ignored: impl Fn(i32) -> bool) -> u64 {
-        self.apply_by(state, 0, ignored)
+    /// periodic timer's: that one is handed over, and kept, as one sent now,
+    /// if a `sigaction` lifted its `SIG_IGN` since ([`Self::lifted`]).
+    /// Returns the signals it handed over, bit `n - 1` for signal `n`.
+    pub(crate) fn apply(&self, state: &mut ThreadState) -> u64 {
+        self.apply_by(state, 0)
     }
     /// [`Self::apply`] in the drain of the inbox at address `owner`, which
     /// may take back what it handed over.
-    pub(crate) fn apply_by(
-        &self,
-        state: &mut ThreadState,
-        owner: usize,
-        ignored: impl Fn(i32) -> bool,
-    ) -> u64 {
+    pub(crate) fn apply_by(&self, state: &mut ThreadState, owner: usize) -> u64 {
         use std::sync::atomic::Ordering;
         let mut handed = Vec::new();
         state.pending.retain_mut(|signal| {
@@ -234,7 +227,7 @@ impl Discards {
                 .is_none_or(|slot| slot.load(Ordering::SeqCst) <= signal.born);
             match signal.timer {
                 Some(timer) if !kept && timer.periodic => {
-                    if !ignored(signal.number) {
+                    if self.lifted(1 << (signal.number - 1)) != 0 {
                         signal.born = generation();
                         return true;
                     }

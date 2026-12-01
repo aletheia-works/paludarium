@@ -1828,6 +1828,81 @@ fn a_default_ignored_timer_signal_taken_in_waits_for_the_next_expiry() {
     inbox.drain(&mut runner);
     assert!(has(&runner));
 }
+/// The same, the thread catching up on the discard only after the handler
+/// replaced `SIG_DFL`, in its own catch-up or in its inbox's drain: the
+/// signal is still kept aside until the timer's next expiry, which counts
+/// that expiry as its overrun, as Linux kept it aside at the discard and
+/// the handler lifted no `SIG_IGN`. Had `SIG_IGN` come between, the
+/// handler would have queued it again, and the thread keeps it.
+#[test]
+fn a_default_ignored_timer_signal_caught_up_after_a_handler_waits_for_the_next_expiry() {
+    for (drained, ignored_between) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("drained {drained}, SIG_IGN between {ignored_between}");
+        let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+        runner.signal_mask = 1 << 22; // SIGURG blocked, to stay pending
+        let handled = crate::SignalAction {
+            handler: 0x1000,
+            ..Default::default()
+        };
+        group.set_action(23, handled);
+        group
+            .timers
+            .lock()
+            .unwrap()
+            .create(crate::timers::PosixTimer {
+                signal: Some(23),
+                thread: Some(2),
+                deadline: Some(5_000),
+                interval: 1_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        group.expire_due(5_000);
+        inbox.drain(&mut runner);
+        let overruns = |state: &ThreadState| {
+            state
+                .pending
+                .iter()
+                .filter(|s| s.number == 23)
+                .map(|s| s.timer.map_or(-1, |t| t.overrun))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(overruns(&runner), [0], "{case}");
+        group.set_action(23, crate::SignalAction::default());
+        group.discard_pending(23, &mut leader);
+        if ignored_between {
+            group.set_action(
+                23,
+                crate::SignalAction {
+                    handler: signals::SIG_IGN,
+                    ..Default::default()
+                },
+            );
+            group.discard_pending(23, &mut leader);
+        }
+        group.set_action(23, handled);
+        if ignored_between {
+            group.unignore_timers(23, Some(1));
+        }
+        // The thread catches up only now.
+        if drained {
+            inbox.drain(&mut runner);
+            group.drain_process(&mut runner);
+            inbox.drain(&mut runner);
+        } else {
+            group.apply_discards(&mut runner);
+            inbox.drain(&mut runner);
+        }
+        if ignored_between {
+            assert_eq!(overruns(&runner), [0], "{case}");
+            continue;
+        }
+        assert_eq!(overruns(&runner), [] as [i32; 0], "{case}");
+        group.expire_due(1_005_000);
+        inbox.drain(&mut runner);
+        assert_eq!(overruns(&runner), [1], "{case}");
+    }
+}
 /// The same, the thread catching up in its inbox's drain, as a wait does,
 /// and taking the signal back through the group's drain: before the ignore
 /// lifts it is handed over, after it the thread keeps it.
@@ -1898,14 +1973,14 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
         state
     });
     discards.mark(10);
-    assert_eq!(discards.apply_by(&mut one, 1, |_| true), 1 << 9);
-    assert_eq!(discards.apply_by(&mut two, 2, |_| true), 1 << 9);
+    assert_eq!(discards.apply_by(&mut one, 1), 1 << 9);
+    assert_eq!(discards.apply_by(&mut two, 2), 1 << 9);
     assert!(one.pending.is_empty() && two.pending.is_empty());
     let back = discards.take_back(1, 1 << 9);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].timer.map(|t| t.id), Some(0));
     one.pending.extend(back);
-    assert_eq!(discards.apply_by(&mut one, 1, |_| true), 0);
+    assert_eq!(discards.apply_by(&mut one, 1), 0);
     assert_eq!(one.pending.len(), 1);
     let left = discards.take_handed();
     assert_eq!(left.len(), 1);

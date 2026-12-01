@@ -1195,19 +1195,6 @@ impl ThreadGroup {
             }
         }
     }
-    /// Whether the process's action ignores signal `number` now: `SIG_IGN`,
-    /// or `SIG_DFL` for a signal ignored by default (SIGCHLD, SIGCONT,
-    /// SIGURG, SIGWINCH). A periodic timer's signal a thread catches up on
-    /// is kept aside while it is, and kept by the thread once it is not.
-    fn ignores_now(&self, number: i32) -> bool {
-        let handler = self
-            .shared_actions()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&number)
-            .map_or(0, |action| action.handler);
-        signals::ignored_by(handler, number)
-    }
     /// Keeps aside the periodic timers' signals threads handed over as they
     /// caught up on a discard while those signals were ignored
     /// ([`signals::Discards::apply`]), as Linux kept them aside as
@@ -1229,14 +1216,15 @@ impl ThreadGroup {
         numbers
     }
     /// [`Self::keep_handed_aside`], and queues again those of a signal
-    /// `sigaction` no longer ignores, which it did not find aside as it
-    /// lifted the ignore. (A signal ignored by default that a handler
-    /// replaced comes back here too, where Linux leaves it for its timer's
-    /// next expiry: only when a thread hands it over after that change.)
+    /// whose `SIG_IGN` a `sigaction` lifted after their discard
+    /// ([`signals::Discards::lifted`]), which it did not find aside as it
+    /// lifted the ignore. Those of a signal ignored by default that a
+    /// handler replaced stay aside for their timer's next expiry, as on
+    /// Linux.
     fn settle_handed(&self) {
         for number in self.keep_handed_aside() {
-            if !self.ignores_now(number) {
-                self.unignore_timers(number, None);
+            if self.discards.lifted(1 << (number - 1)) != 0 {
+                self.queue_aside(number, None);
             }
         }
     }
@@ -1246,6 +1234,11 @@ impl ThreadGroup {
     /// `caller`, which called `sigaction` (`current`), or the leader if it
     /// is not known; one for a thread to that thread, unless it has exited.
     pub(crate) fn unignore_timers(&self, number: i32, caller: Option<u32>) {
+        self.discards.lift(number);
+        self.queue_aside(number, caller);
+    }
+    /// [`Self::unignore_timers`] past recording the lift.
+    fn queue_aside(&self, number: i32, caller: Option<u32>) {
         // Those a thread handed over since are kept aside first.
         self.keep_handed_aside();
         let (directed, queued) = {
@@ -2705,7 +2698,7 @@ impl ThreadGroup {
             .collect();
         self.discards.mark(number);
         self.targets.forget_own(number);
-        self.discards.apply(local, |n| self.ignores_now(n));
+        self.discards.apply(local);
         let mut pending = self
             .process_pending
             .lock()
@@ -2738,7 +2731,7 @@ impl ThreadGroup {
     }
     /// Drops what `local` holds of signals discarded since they were sent.
     pub(crate) fn apply_discards(&self, local: &mut ThreadState) {
-        self.discards.apply(local, |n| self.ignores_now(n));
+        self.discards.apply(local);
         self.settle_handed();
     }
     /// How many signals have been sent to the process inbox so far
@@ -2825,7 +2818,7 @@ impl ThreadGroup {
         {
             local.signal_actions.insert(number, action);
         }
-        self.discards.apply(local, |n| self.ignores_now(n));
+        self.discards.apply(local);
         self.settle_handed();
         let inbox = self.inbox_of_process();
         // Counted before they are moved: one sent between shows later.

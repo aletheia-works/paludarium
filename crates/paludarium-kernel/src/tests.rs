@@ -14889,6 +14889,36 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
     assert_eq!(f.ret(3, &[mount]), 0);
     assert_eq!(f.ret(166, &[on_proc, 0]), 0);
     assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno::EINVAL));
+    // Onto a descriptor of it, or the working directory there, with
+    // `MOVE_MOUNT_T_EMPTY_PATH`, as Linux takes it.
+    let at_proc = f.ret(257, &[(-100i64) as u64, on_proc, 0x21_0000, 0]);
+    assert!((at_proc as i64) >= 0);
+    for (dir, setup) in [(at_proc, false), ((-100i64) as u64, true)] {
+        if setup {
+            assert_eq!(f.ret(80, &[on_proc]), 0);
+        }
+        let mount = made(&mut f);
+        assert_eq!(f.ret(429, &[mount, empty, dir, empty, 0x44]), 0);
+        assert_eq!(f.ret(3, &[mount]), 0);
+        assert_eq!(
+            whole(&mut f, b"/proc/self/comm"),
+            whole(&mut f, b"/tmp/fp/self/comm")
+        );
+        if setup {
+            // The working directory, kept here by its path, would keep the
+            // mount in use.
+            let root = put(&mut f, 0xa0, b"/");
+            assert_eq!(f.ret(80, &[root]), 0);
+        }
+        assert_eq!(f.ret(166, &[on_proc, 0]), 0);
+        assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno::EINVAL));
+    }
+    assert_eq!(f.ret(3, &[at_proc]), 0);
+    // `mount`'s empty target is still no place.
+    assert_eq!(
+        f.ret(165, &[proc, empty, proc, 0xe, 0]),
+        errno(Errno::ENOENT)
+    );
     // A tmpfs still goes nowhere on it.
     let tmpfs = put(&mut f, 0x90, b"tmpfs");
     let fd = f.ret(430, &[tmpfs, 0]);

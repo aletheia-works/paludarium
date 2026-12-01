@@ -507,7 +507,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if namespaced
                 .target(from)
                 .is_ok_and(|found| found.kind == procfs::KIND && !found.kernel_own)
-                && crate::files::names_proc_at(c, a[2], raw_to, follow_to)? =>
+                && crate::files::names_proc_at(c, a[2], raw_to, follow_to, empty_to)? =>
         {
             Some(b"/proc".to_vec())
         }

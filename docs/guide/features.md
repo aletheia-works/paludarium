@@ -3031,7 +3031,8 @@ kernel.
   (`EOPNOTSUPP`), then mounts it in a detached tree as `open_tree` makes
   one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
   `move_mount` attaches, a proc file system on the kernel's own `/proc`
-  too; the context then reconfigures it. A proc file system made so shows
+  too (named by its path, or by a descriptor of it or the working
+  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it. A proc file system made so shows
   the PID namespace of the process that made it, and its descriptor keeps
   the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
   mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the

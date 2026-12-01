@@ -2077,18 +2077,28 @@ pub(crate) fn proc_root(
 /// the kernel's own `/proc`, which a proc file system may be mounted on
 /// and unmounted from, unlike the files below it.
 pub(crate) fn names_proc(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
-    names_proc_at(c, (-100i32) as u64, path(c, ptr)?, follow)
+    names_proc_at(c, (-100i32) as u64, path(c, ptr)?, follow, false)
 }
 /// [`names_proc`] of the path `raw` from the directory `dir` (a
-/// descriptor or `AT_FDCWD`).
+/// descriptor or `AT_FDCWD`). An empty path with `empty` names `dir`
+/// itself, as [`mount_at`] takes it: the working directory for
+/// `AT_FDCWD`, else the place the descriptor was opened through.
 pub(crate) fn names_proc_at(
     c: &Context<'_>,
     dir: u64,
     raw: Vec<u8>,
     follow: bool,
+    empty: bool,
 ) -> Result<bool, Errno> {
     if raw.is_empty() {
-        return Ok(false);
+        if !empty {
+            return Ok(false);
+        }
+        if dir as i32 == -100 {
+            return names_proc_at(c, dir, b".".to_vec(), false, false);
+        }
+        let d = c.files.descriptor(dir)?;
+        return names_proc_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false, false);
     }
     let p = lookup_named(c, dir, raw, follow)?;
     let p = match followed(c, &p, follow)? {

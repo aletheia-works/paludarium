@@ -34002,6 +34002,23 @@ static int procm_inner(void) {
         }
         close(ctx);
     }
+    /* Onto a descriptor of /proc itself, with MOVE_MOUNT_T_EMPTY_PATH. */
+    int at_proc = open("/proc", O_PATH | O_DIRECTORY);
+    ctx = (int)syscall(430, "proc", 0);
+    if (at_proc >= 0 && ctx >= 0 && !syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0)) {
+        int m = (int)syscall(432, ctx, 0, 0x2 | 0x4 | 0x8);
+        if (m >= 0) {
+            printf("empty path onto proc=%d\n",
+                   procm_result(syscall(429, m, "", at_proc, "", 0x4 | 0x40 /* F_ and T_EMPTY_PATH */)));
+            close(m);
+            printf("listed=%d\n", procm_lines(NULL, NULL, 0) - before);
+            printf("umount proc=%d\n", procm_result(umount2("/proc", 0)));
+        }
+    }
+    if (ctx >= 0) close(ctx);
+    if (at_proc >= 0) close(at_proc);
+    /* mount's empty target names no place. */
+    printf("empty target=%d\n", procm_result(mount("proc", "", "proc", quiet, NULL)));
     fflush(stdout);
     /* A user namespace of its own, but the first PID namespace. */
     pid_t child = fork();

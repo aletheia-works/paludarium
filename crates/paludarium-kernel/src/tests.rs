@@ -17636,4 +17636,20 @@ fn a_bind_of_dev_makes_and_removes_the_names_of_dev_itself() {
     assert_eq!(f.ret(87, &[moved_file]), 0);
     assert_eq!(f.ret(84, &[moved]), 0);
     assert_eq!(f.ret(4, &[moved, out]), errno(Errno::ENOENT));
+    // A bind of /proc gives procfs's own errors there, as /proc does.
+    let p = put(&mut f, 0x440, b"/tmp/p");
+    let proc_dir = put(&mut f, 0x480, b"/proc");
+    let uptime = put(&mut f, 0x4c0, b"/tmp/p/uptime");
+    let x8 = put(&mut f, 0x500, b"/tmp/p/x8");
+    assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    assert_eq!(f.ret(165, &[proc_dir, p, 0, 4096, 0]), 0);
+    let direct = put(&mut f, 0x540, b"/proc/uptime");
+    let direct_x8 = put(&mut f, 0x580, b"/proc/x8");
+    for (through, own) in [(uptime, direct), (x8, direct_x8)] {
+        for call in [87, 84] {
+            assert_eq!(f.ret(call, &[through]), f.ret(call, &[own]), "call {call}");
+        }
+        assert_eq!(f.ret(83, &[through, 0o755]), f.ret(83, &[own, 0o755]));
+    }
+    assert_eq!(f.ret(87, &[uptime]), errno(Errno::EPERM));
 }

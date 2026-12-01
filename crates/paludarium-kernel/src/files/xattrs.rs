@@ -211,20 +211,6 @@ impl Target {
 /// `import_xattr_name`: from 1 to 255 bytes, or `ERANGE`. A name an
 /// io_uring request read as it was prepared ([`super::with_names`]) is that
 /// one.
-/// `setxattr_copy`'s value of `size` bytes at `addr`, as io_uring reads it
-/// when it prepares a request: no more than `XATTR_SIZE_MAX` (`E2BIG`),
-/// then the bytes (`EFAULT`).
-pub(crate) fn value(c: &Context<'_>, addr: u64, size: u64) -> Result<Vec<u8>, Errno> {
-    if size > XATTR_SIZE_MAX {
-        return Err(E2BIG);
-    }
-    let mut value = vec![0; size as usize];
-    c.mem
-        .read(GuestAddr(addr), &mut value)
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(value)
-}
-
 pub(crate) fn name(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
     if let Some(name) = super::read_before(ptr) {
         if name.is_empty() || name.len() > XATTR_NAME_MAX {
@@ -250,6 +236,20 @@ pub(crate) fn name(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
         return Err(ERANGE);
     }
     Ok(name)
+}
+
+/// `setxattr_copy`'s value of `size` bytes at `addr`, as io_uring reads it
+/// when it prepares a request: no more than `XATTR_SIZE_MAX` (`E2BIG`),
+/// then the bytes (`EFAULT`).
+pub(crate) fn value(c: &Context<'_>, addr: u64, size: u64) -> Result<Vec<u8>, Errno> {
+    if size > XATTR_SIZE_MAX {
+        return Err(E2BIG);
+    }
+    let mut value = vec![0; size as usize];
+    c.mem
+        .read(GuestAddr(addr), &mut value)
+        .map_err(|_| Errno::EFAULT)?;
+    Ok(value)
 }
 
 /// `xattr_resolve_name`: a namespace the file system of `target` has, with

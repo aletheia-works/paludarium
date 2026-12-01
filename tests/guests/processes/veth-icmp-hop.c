@@ -58,6 +58,8 @@
 #define RTA_GATEWAY 5
 #define RTA_PREFSRC 7
 #define RTA_MULTIPATH 9
+#define RTA_METRICS 8
+#define RTAX_HOPLIMIT 10
 #define VA 1000
 #define VB 1001
 #define VC 1002
@@ -402,7 +404,115 @@ static void policy(int ns, int home, const char *policy, const char *fields) {
     setns(home, CLONE_NEWNET);
 }
 
+/* veth-hoplimit: the same namespaces with va and vb alone, and 10.2.0.1/24
+   and 10.3.0.1/24 on the far lo, routed through 10.0.0.2 with a hoplimit
+   metric of 9 and with none. A datagram whose socket has no IP_TTL takes
+   its route's metric, else net.ipv4.ip_default_ttl (ip4_dst_hoplimit); one
+   with IP_TTL takes that. IP_TTL reads the sysctl, not the metric. The far
+   side's IP_RECVTTL tells each one's TTL. */
+static int ttl_receiver = -1;
+static void route_hops(int fd, const char *dst, const char *via, int oif, unsigned hops, const char *label) {
+    struct body b = {0};
+    const unsigned char rtm[12] = {AF_INET, 24, 0, 0, 254, 3, 0, 1};
+    unsigned char in[4];
+    raw(&b, rtm, sizeof rtm);
+    inet_pton(AF_INET, dst, in);
+    put(&b, RTA_DST, in, 4);
+    inet_pton(AF_INET, via, in);
+    put(&b, RTA_GATEWAY, in, 4);
+    put32(&b, RTA_OIF, (unsigned)oif);
+    if (hops) {
+        size_t metrics = begin(&b, RTA_METRICS);
+        put32(&b, RTAX_HOPLIMIT, hops);
+        end(&b, metrics);
+    }
+    request(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &b, label);
+}
+/* Sends a datagram from `s` to `ip` port 5000 (none for -1 on a connected
+   socket) and prints the TTL the far side took it with. */
+static void ttl_to(int s, const char *ip, const char *label) {
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(5000)};
+    long sent;
+    if (ip) {
+        inet_pton(AF_INET, ip, &to.sin_addr);
+        sent = result(sendto(s, "t", 1, 0, (struct sockaddr *)&to, sizeof to));
+    } else {
+        sent = result(send(s, "t", 1, 0));
+    }
+    struct pollfd ready = {.fd = ttl_receiver, .events = POLLIN};
+    int polled = poll(&ready, 1, 2000);
+    char data[4], control[64];
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof control};
+    long r = polled > 0 ? result(recvmsg(ttl_receiver, &m, MSG_DONTWAIT)) : -1;
+    int ttl = -1;
+    for (struct cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c))
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) memcpy(&ttl, CMSG_DATA(c), sizeof ttl);
+    printf("%s: sent=%ld recv=%ld ttl=%d\n", label, sent, r, ttl);
+}
+static int ttl_of(int s) {
+    int v = -9;
+    socklen_t len = sizeof v;
+    if (getsockopt(s, IPPROTO_IP, IP_TTL, &v, &len)) return -errno;
+    return v;
+}
+static int hoplimit_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address4(ctl, VA, "10.0.0.1", 24, "add va's address");
+    address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
+    address4(far, 1, "10.3.0.1", 24, "add 10.3.0.1/24");
+    ttl_receiver = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = htons(5000)};
+    printf("bind=%ld\n", result(bind(ttl_receiver, (struct sockaddr *)&any, sizeof any)));
+    const int on = 1;
+    printf("IP_RECVTTL=%ld\n", result(setsockopt(ttl_receiver, IPPROTO_IP, IP_RECVTTL, &on, sizeof on)));
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    route_hops(ctl, "10.2.0.0", "10.0.0.2", VA, 9, "10.2.0.0/24 through va, hoplimit 9");
+    route_hops(ctl, "10.3.0.0", "10.0.0.2", VA, 0, "10.3.0.0/24 through va");
+
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    ttl_to(s, "10.2.0.1", "metric 9");
+    ttl_to(s, "10.3.0.1", "no metric");
+    printf("IP_TTL reads %d\n", ttl_of(s));
+    sysctl("/proc/sys/net/ipv4/ip_default_ttl", "100");
+    ttl_to(s, "10.2.0.1", "metric 9, default 100");
+    ttl_to(s, "10.3.0.1", "no metric, default 100");
+    printf("IP_TTL reads %d\n", ttl_of(s));
+    const int own = 33, none = -1;
+    setsockopt(s, IPPROTO_IP, IP_TTL, &own, sizeof own);
+    ttl_to(s, "10.2.0.1", "IP_TTL 33, metric 9");
+    ttl_to(s, "10.3.0.1", "IP_TTL 33");
+    setsockopt(s, IPPROTO_IP, IP_TTL, &none, sizeof none);
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(5000)};
+    inet_pton(AF_INET, "10.2.0.1", &to.sin_addr);
+    printf("connect=%ld\n", result(connect(c, (struct sockaddr *)&to, sizeof to)));
+    ttl_to(c, NULL, "connected, metric 9");
+    printf("connected IP_TTL reads %d\n", ttl_of(c));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-hoplimit")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return hoplimit_rows();
+    }
     if (argc < 2 || strcmp(argv[1], "veth-icmp-hop")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));

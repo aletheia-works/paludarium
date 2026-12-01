@@ -1335,6 +1335,10 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_hash_seed => ("veth-hash-seed", "veth-hash-seed", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_hoplimit => ("veth-hoplimit", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_hoplimit6 => ("veth-hoplimit6", "veth-icmp6-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_icmp6_hop => ("veth-icmp6-hop", "veth-icmp6-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_icmp_hop => ("veth-icmp-hop", "veth-icmp-hop", root),

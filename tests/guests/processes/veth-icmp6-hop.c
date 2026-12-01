@@ -69,6 +69,8 @@
 #define RTA_OIF 4
 #define RTA_GATEWAY 5
 #define RTA_MULTIPATH 9
+#define RTA_METRICS 8
+#define RTAX_HOPLIMIT 10
 #define VA 1000
 #define VB 1001
 #define VC 1002
@@ -449,7 +451,125 @@ static void labelled(const char *label) {
            a && c ? "both hops" : "one hop", other, PORTS, same, PORTS);
 }
 
+/* veth-hoplimit6: the same namespaces with va and vb alone, and
+   2001:db8:2::1/64 and 2001:db8:3::1/64 on the far lo, routed through
+   2001:db8::2 with a hoplimit metric of 7 and with none. A datagram whose
+   socket has no IPV6_UNICAST_HOPS takes its route's metric, else its
+   output device's hop_limit (ip6_dst_hoplimit); one with it takes that. A
+   connected socket's IPV6_UNICAST_HOPS of -1 reads its route's the same
+   way, an unconnected one's all's hop_limit. The far side's
+   IPV6_RECVHOPLIMIT tells each one's hop limit. */
+static int hops_receiver = -1;
+static void route_hops(int fd, const char *dst, const char *via, int oif, unsigned hops, const char *label) {
+    struct body b = {0};
+    const unsigned char rtm[12] = {AF_INET6, 64, 0, 0, 254, 3, 0, 1};
+    unsigned char in[16];
+    raw(&b, rtm, sizeof rtm);
+    inet_pton(AF_INET6, dst, in);
+    put(&b, RTA_DST, in, 16);
+    inet_pton(AF_INET6, via, in);
+    put(&b, RTA_GATEWAY, in, 16);
+    put32(&b, RTA_OIF, (unsigned)oif);
+    if (hops) {
+        size_t metrics = begin(&b, RTA_METRICS);
+        put32(&b, RTAX_HOPLIMIT, hops);
+        end(&b, metrics);
+    }
+    request(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &b, label);
+}
+/* Sends a datagram from `s` to `ip` port 5000 (on a connected socket for
+   NULL) and prints the hop limit the far side took it with. */
+static void hops_to(int s, const char *ip, const char *label) {
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(5000)};
+    long sent;
+    if (ip) {
+        inet_pton(AF_INET6, ip, &to.sin6_addr);
+        sent = result(sendto(s, "h", 1, 0, (struct sockaddr *)&to, sizeof to));
+    } else {
+        sent = result(send(s, "h", 1, 0));
+    }
+    struct pollfd ready = {.fd = hops_receiver, .events = POLLIN};
+    int polled = poll(&ready, 1, 2000);
+    char data[4], control[64];
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof control};
+    long r = polled > 0 ? result(recvmsg(hops_receiver, &m, MSG_DONTWAIT)) : -1;
+    int hops = -1;
+    for (struct cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c))
+        if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) memcpy(&hops, CMSG_DATA(c), sizeof hops);
+    printf("%s: sent=%ld recv=%ld hops=%d\n", label, sent, r, hops);
+}
+static int hops_of(int s) {
+    int v = -9;
+    socklen_t len = sizeof v;
+    if (getsockopt(s, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &v, &len)) return -errno;
+    return v;
+}
+static int connected_to(const char *ip) {
+    int c = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(5000)};
+    inet_pton(AF_INET6, ip, &to.sin6_addr);
+    if (connect(c, (struct sockaddr *)&to, sizeof to)) printf("connect %s=%d\n", ip, -errno);
+    return c;
+}
+static int hoplimit_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    quiet();
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    quiet();
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address6(ctl, VA, "2001:db8::1", 64, "add va's address");
+    address6(far, VB, "2001:db8::2", 64, "add vb's address");
+    address6(far, 1, "2001:db8:2::1", 64, "add 2001:db8:2::1/64");
+    address6(far, 1, "2001:db8:3::1", 64, "add 2001:db8:3::1/64");
+    neighbour6(ctl, VA, "2001:db8::2", 0x0b, "va's neighbour");
+    neighbour6(far, VB, "2001:db8::1", 0x0a, "vb's neighbour");
+    hops_receiver = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_port = htons(5000)};
+    printf("bind=%ld\n", result(bind(hops_receiver, (struct sockaddr *)&any, sizeof any)));
+    const int on = 1;
+    printf("IPV6_RECVHOPLIMIT=%ld\n",
+           result(setsockopt(hops_receiver, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof on)));
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    route_hops(ctl, "2001:db8:2::", "2001:db8::2", VA, 7, "2001:db8:2::/64 through va, hoplimit 7");
+    route_hops(ctl, "2001:db8:3::", "2001:db8::2", VA, 0, "2001:db8:3::/64 through va");
+    /* The links' group reports are done in a few seconds. */
+    struct timespec reports = {3, 0};
+    nanosleep(&reports, NULL);
+
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    hops_to(s, "2001:db8:2::1", "metric 7");
+    hops_to(s, "2001:db8:3::1", "no metric");
+    sysctl("/proc/sys/net/ipv6/conf/va/hop_limit", "50");
+    hops_to(s, "2001:db8:2::1", "metric 7, va 50");
+    hops_to(s, "2001:db8:3::1", "no metric, va 50");
+    printf("unconnected IPV6_UNICAST_HOPS reads %d\n", hops_of(s));
+    int c2 = connected_to("2001:db8:2::1"), c3 = connected_to("2001:db8:3::1");
+    printf("connected IPV6_UNICAST_HOPS reads %d through the metric, %d without\n", hops_of(c2),
+           hops_of(c3));
+    hops_to(c2, NULL, "connected, metric 7");
+    const int own = 20;
+    setsockopt(s, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &own, sizeof own);
+    hops_to(s, "2001:db8:2::1", "IPV6_UNICAST_HOPS 20, metric 7");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-hoplimit6")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return hoplimit_rows();
+    }
     if (argc < 2 || strcmp(argv[1], "veth-icmp6-hop")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));

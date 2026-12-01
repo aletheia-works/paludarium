@@ -284,7 +284,7 @@ Node.js の Worker で、probe 全体を JIT ありとなしで 10 回ずつ、�
 公開の前の測定（Node.js 26.12.0）では、平均で JIT なしが 5.75 秒、JIT ありが 4.55 秒
 （約 21% 速い）、p = 1/1024 でした。ほかの CPU やブラウザでも速くなるとは主張していません。
 
-### ネイティブの JIT の変更を比べる
+### ネイティブの JIT の変更を比べる {#comparing-a-native-jit-change}
 
 ワークフロー `Native JIT A/B`（`jit-ab.yml`）は、ネイティブの JIT の変更を、変更の元の
 コミットと同じランナーで比べます。手で動かすか、fork の `jit-bench-*` ブランチに変更を

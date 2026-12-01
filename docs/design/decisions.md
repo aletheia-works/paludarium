@@ -212,7 +212,13 @@ JIT made slower from 14 to 3. It kept most of the long programs' gain, though
 less of it for some: Perl's hash benchmark was 46% faster instead of 53%, `perl
 -c` 3% instead of 10%. The registers live in memory, not in Cranelift variables:
 each early exit then needs no copy of every register, which made compiling about
-three times faster and the code faster too.
+three times faster and the code faster too. It keeps Cranelift's default
+register allocator. The single-pass one (`regalloc_algorithm=single_pass`)
+compiled a block 27–50% faster, but made code about twice as large, and that
+code ran slower. In an [A/B check](./quality#comparing-a-native-jit-change)
+(fork run 46484639220, AMD EPYC 7763), next to an A/A row with no case strictly
+slower or faster, 10 of 36 cases were strictly slower and none faster: Perl's
+hash benchmark by 41%, its mixed benchmark by 38%, OCaml by 22%.
 
 It now compiles more of each block than when it was added, and it is much
 faster for long programs. The numbers, and what is still slower, are in the

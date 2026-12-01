@@ -3,7 +3,7 @@
 //! operations:
 //! `IORING_OP_NOP`, `IORING_OP_EPOLL_CTL` (the one libuv batches its
 //! `epoll_ctl` calls with) and `_EPOLL_WAIT`, the file transfers
-//! `IORING_OP_READ`, `_WRITE`, `_READV`, `_WRITEV` and `_FSYNC`,
+//! `IORING_OP_READ`, `_READ_MULTISHOT`, `_WRITE`, `_READV`, `_WRITEV` and `_FSYNC`,
 //! `IORING_OP_FILES_UPDATE`,
 //! `IORING_OP_PROVIDE_BUFFERS` and `_REMOVE_BUFFERS`,
 //! `IORING_OP_ASYNC_CANCEL` ([`cancel`]), the timeouts `IORING_OP_TIMEOUT`,
@@ -157,6 +157,8 @@ const OP_WRITE_FIXED: u8 = 5;
 const OP_ASYNC_CANCEL: u8 = 14;
 const OP_FILES_UPDATE: u8 = 20;
 const OP_READ: u8 = 22;
+/// `IORING_OP_READ_MULTISHOT`.
+const OP_READ_MULTISHOT: u8 = 49;
 const OP_WRITE: u8 = 23;
 const OP_EPOLL_CTL: u8 = 29;
 const OP_PROVIDE_BUFFERS: u8 = 31;
@@ -165,7 +167,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 34] = [
+const OPS: [u8; 35] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -175,6 +177,7 @@ const OPS: [u8; 34] = [
     OP_ASYNC_CANCEL,
     OP_FILES_UPDATE,
     OP_READ,
+    OP_READ_MULTISHOT,
     OP_WRITE,
     OP_EPOLL_CTL,
     OP_PROVIDE_BUFFERS,
@@ -1016,6 +1019,9 @@ struct Transfer {
     /// `IOSQE_BUFFER_SELECT`: a buffer of group `buf_index` is chosen at
     /// issue.
     select: bool,
+    /// `IORING_OP_READ_MULTISHOT`: it reads to a buffer of its group each
+    /// time its file has data, posting each read with `IORING_CQE_F_MORE`.
+    multishot: bool,
     offset: u64,
     addr: u64,
     len: u32,
@@ -1326,7 +1332,12 @@ impl Ring {
             if flags & IOSQE_BUFFER_SELECT != 0
                 && !matches!(
                     opcode,
-                    OP_READ | OP_READV | net::OP_SEND | net::OP_RECV | net::OP_RECVMSG
+                    OP_READ
+                        | OP_READ_MULTISHOT
+                        | OP_READV
+                        | net::OP_SEND
+                        | net::OP_RECV
+                        | net::OP_RECVMSG
                 )
             {
                 return fail(request, EOPNOTSUPP);
@@ -1344,6 +1355,7 @@ impl Ring {
         let transfer = matches!(
             opcode,
             OP_READ
+                | OP_READ_MULTISHOT
                 | OP_WRITE
                 | OP_READV
                 | OP_WRITEV
@@ -1371,6 +1383,13 @@ impl Ring {
         }
         let int_at = |at: usize| int_at(sqe, at);
         let fixed = flags & IOSQE_FIXED_FILE != 0;
+        // `io_read_mshot_prep`: provided buffers only, and no `addr` or
+        // `len` (`EINVAL`).
+        if opcode == OP_READ_MULTISHOT
+            && (flags & IOSQE_BUFFER_SELECT == 0 || u64_at(sqe, 16) != 0 || u32_at(sqe, 24) != 0)
+        {
+            return fail(request, Errno::EINVAL);
+        }
         request.work = match opcode {
             _ if transfer => Work::Transfer(Box::new(Transfer {
                 fd: int_at(4),
@@ -1389,6 +1408,7 @@ impl Ring {
                 ),
                 buf_index: u16::from_le_bytes([sqe[40], sqe[41]]),
                 select: flags & IOSQE_BUFFER_SELECT != 0,
+                multishot: opcode == OP_READ_MULTISHOT,
                 offset: u64_at(sqe, 8),
                 addr: u64_at(sqe, 16),
                 len: u32_at(sqe, 24),
@@ -1835,6 +1855,10 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
         return (result, 0, poll, asked(&transfer.segments));
     }
     let pollable = !crate::files::aio_positioned(&opened.file);
+    // `io_read_mshot`: only a file that can be polled (`EBADFD`).
+    if transfer.multishot && !(pollable && opened.file.readiness().is_ok()) {
+        return (Err(register::EBADFD), 0, None, 0);
+    }
     let chosen = match transfer.kept {
         Some(kept) => kept,
         None => match select(c, ring, transfer.buf_index, transfer.len, pollable) {
@@ -1847,6 +1871,24 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
         let segment = [(chosen.addr, len as usize)];
         issue(c, transfer, &opened, crate::files::Memory::Guest(&segment))
     });
+    // A multishot read gives its buffer back when it waits, finds the end
+    // or fails (`io_kbuf_recycle`), and chooses one again as it goes on.
+    // After a read issued inline it waits for its file (`IOU_RETRY`); one
+    // that waited before reads again at once (`io_poll_multishot_retry`).
+    if transfer.multishot {
+        if !matches!(result, Ok(n) if n > 0) {
+            net::recycle(ring, &chosen);
+            return (result, 0, waits(&result, None), len);
+        }
+        let flags = give_back(c, ring, &chosen, &result);
+        let rearm = transfer.found.is_none().then(|| Waits {
+            file: Arc::clone(&opened.file),
+            mask: POLL_UNMASK | POLL_IN_EVENTS,
+            kept: None,
+            found: (opened.clone(), buffer.clone()),
+        });
+        return (result, flags, rearm, len);
+    }
     // A read that waits keeps a provided buffer; a ring's stays at the
     // ring's head (`io_kbuf_recycle`, as a file that can be polled uses it
     // only once its read is done) and is chosen again as the read goes on.
@@ -2553,9 +2595,15 @@ fn issue_link(
         if let Some(own) = own {
             c.process.credentials = own;
         }
-        if let (res, flags, _, None) = done
-            && let Work::Net(net) = &mut request.work
-            && net.goes_on(res)
+        let goes_on = match &mut request.work {
+            Work::Net(net) => done.3.is_none() && net.goes_on(done.0),
+            // `io_read_mshot`: a read of some bytes posts, then reads again,
+            // or first waits for its file when it was issued inline.
+            Work::Transfer(transfer) => transfer.multishot && done.0 > 0,
+            _ => false,
+        };
+        if let (res, flags, _, ref then) = done
+            && goes_on
         {
             // The completions of the batch go first (`io_req_post_cqe`),
             // and what it holds goes on with it.
@@ -2571,8 +2619,14 @@ fn issue_link(
                 if let Work::Net(net) = &mut request.work {
                     net.posted(flags);
                 }
-                continue;
+                if then.is_none() {
+                    continue;
+                }
+                // `IOU_RETRY` from the inline issue: it waits for its file.
+                break (0, 0, false, done.3);
             }
+            // A completion it cannot post ends it with that one.
+            break (res, flags, res < 0, None);
         }
         break done;
     };

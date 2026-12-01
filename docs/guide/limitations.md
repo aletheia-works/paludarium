@@ -812,7 +812,8 @@ verified.
   Linux reloads them in every thread of the address space. A null selector
   clears the `%fs` or `%gs` base, where AMD's CPUs before Zen 2 keep it.
 - **io_uring, in part**: only `IORING_OP_NOP`, `IORING_OP_EPOLL_CTL`,
-  `_EPOLL_WAIT`, `IORING_OP_READ`, `_WRITE`, `_READV`, `_WRITEV`, `_FSYNC`,
+  `_EPOLL_WAIT`, `IORING_OP_READ`, `_READ_MULTISHOT`, `_WRITE`, `_READV`,
+  `_WRITEV`, `_FSYNC`,
   `_READ_FIXED`, `_WRITE_FIXED`, `_READV_FIXED`, `_WRITEV_FIXED`,
   `IORING_OP_FILES_UPDATE`, `IORING_OP_PROVIDE_BUFFERS`,
   `_REMOVE_BUFFERS`, `IORING_OP_ASYNC_CANCEL`, `IORING_OP_TIMEOUT`,

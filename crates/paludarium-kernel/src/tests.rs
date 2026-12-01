@@ -6134,7 +6134,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 54, 55, 56, 57, 59, 60, 61, 62
+                44, 45, 49, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -7042,6 +7042,75 @@ mod io_uring {
             contents.len() as u64
         );
         fd
+    }
+
+    #[test]
+    fn a_multishot_read_posts_each_read_to_a_buffer_until_it_ends() {
+        const READ_MULTISHOT: u8 = 49;
+        const MORE: u32 = 1 << 1;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (buf, fds, data) = (DATA + 0x800, DATA + 0x300, DATA + 0x400);
+        assert_eq!(f.ret(22, &[fds]), 0);
+        let (reader, writer) = (u64::from(u32_at(&f, fds)), u64::from(u32_at(&f, fds + 4)));
+        let put = |f: &mut Fixture, bytes: &[u8]| {
+            f.mem.write(GuestAddr(data), bytes).unwrap();
+            assert_eq!(
+                f.ret(1, &[writer, data, bytes.len() as u64]),
+                bytes.len() as u64
+            );
+        };
+        // The completions waiting, with their flags.
+        let cqes = |f: &mut Fixture| {
+            let (mut head, tail) = (u32_at(f, r.rings + 8), u32_at(f, r.rings + 12));
+            let mut out = Vec::new();
+            while head != tail {
+                let at = r.rings + 64 + 16 * u64::from(head & 7);
+                out.push((u32_at(f, at + 8) as i32, u32_at(f, at + 12)));
+                head += 1;
+            }
+            f.mem
+                .write(GuestAddr(r.rings + 8), &head.to_le_bytes())
+                .unwrap();
+            out
+        };
+        // Provided buffers only, no `addr` or `len`, and a file that can be
+        // polled (`EBADFD` for a regular one).
+        assert_eq!(one(&mut f, &r, &rw(READ_MULTISHOT, reader, 0, 0, 0)), -22);
+        let mut addressed = select(READ_MULTISHOT, reader, 0, 0, 3);
+        addressed[16] = 8;
+        assert_eq!(one(&mut f, &r, &addressed), -22);
+        assert_eq!(
+            one(&mut f, &r, &select(READ_MULTISHOT, reader, 0, 8, 3)),
+            -22
+        );
+        let regular = file(&mut f, b"/m\0", b"data");
+        assert_eq!(
+            one(&mut f, &r, &select(READ_MULTISHOT, regular, 0, 0, 3)),
+            -77
+        );
+        assert_eq!(one(&mut f, &r, &provide(2, buf, 8, 3, 0)), 0);
+        // Each read posts with IORING_CQE_F_MORE and its buffer. Issued
+        // inline, it then waits for its file; woken, it reads again at once,
+        // and with no buffer left ends (`ENOBUFS`, no IORING_CQE_F_MORE).
+        put(&mut f, b"abc");
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &select(READ_MULTISHOT, reader, 0, 0, 3));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(cqes(&mut f), [(3, BUFFER | MORE)]);
+        assert_eq!(bytes(&f, buf, 3), b"abc");
+        put(&mut f, b"de");
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(cqes(&mut f), [(2, BUFFER | MORE | 1 << 16), (ENOBUFS, 0)]);
+        assert_eq!(bytes(&f, buf + 8, 2), b"de");
+        // At the end of the file it ends with 0, its buffer given back.
+        assert_eq!(one(&mut f, &r, &provide(2, buf, 8, 3, 5)), 0);
+        put(&mut f, b"f");
+        assert_eq!(f.ret(3, &[writer]), 0);
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &select(READ_MULTISHOT, reader, 0, 0, 3));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(cqes(&mut f), [(1, BUFFER | MORE | 5 << 16), (0, 0)]);
     }
 
     #[test]

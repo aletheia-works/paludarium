@@ -1783,7 +1783,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - io_uring は、差分テストを走らせるカーネルである Linux 7.0 のもので、テストのランナーのカーネルに
   ある Linux master の変更（NOP の `IOSQE_FIXED_FILE` など）も含みます。操作、登録、setup と
   `io_uring_enter` のフラグは、それが知っているものです。操作は `IORING_OP_NOP`、`IORING_OP_EPOLL_CTL`（libuv が
-  `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_WRITE`、
+  `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、
   `_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、`_READV_FIXED`、`_WRITEV_FIXED`、
   `IORING_OP_FILES_UPDATE`、
   `IORING_OP_PROVIDE_BUFFERS` と `_REMOVE_BUFFERS`、`IORING_OP_ASYNC_CANCEL`、タイムアウト
@@ -2139,6 +2139,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます
   （いつ数えるかは[制限](./limitations)にあります）。
   `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
+
+- `IORING_OP_READ_MULTISHOT` は、Linux 7.0 の `io_read_mshot` と同じく読みます。用意したバッファー
+  だけを使い、`addr` と `len` は取らず（`EINVAL`）、ポーリングできるファイルから読みます（通常の
+  ファイルは `EBADFD`）。読むたびにグループのバッファーを 1 つ取り、その数を `IORING_CQE_F_MORE` と
+  バッファー付きで入れます。その場で発行したときはそのあとファイルを待ち、起こされたときはすぐに
+  また読むので、バッファーが残っていなければ `ENOBUFS` で終わることがあります。待つことになった読み、
+  終わりに達した読み、失敗した読みはバッファーを返します。終わりは 0 を、エラーはそれを、どちらも
+  `IORING_CQE_F_MORE` なしで入れて終わります。キューがいっぱいで入れられないときも終わります。
+  取り消すと `ECANCELED` で終わります。
 
 - `IORING_OP_MSG_RING` は、Linux 7.0 の `io_uring/msg_ring.c` と同じく、ほかのリングへ送ります。
   エントリーは `buf_index` もパーソナリティも取らず、フラグは `IORING_MSG_RING_CQE_SKIP` と

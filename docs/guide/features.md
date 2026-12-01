@@ -2037,7 +2037,8 @@ kernel.
   `io_uring_enter` flags are those it knows of. Its
   operations are `IORING_OP_NOP`,
   `IORING_OP_EPOLL_CTL` (which libuv batches its `epoll_ctl` calls with) and
-  `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_WRITE`, `_READV`,
+  `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_READ_MULTISHOT`,
+  `_WRITE`, `_READV`,
   `_WRITEV`, `_FSYNC`, `_READ_FIXED`, `_WRITE_FIXED`, `_READV_FIXED` and
   `_WRITEV_FIXED`, `IORING_OP_FILES_UPDATE`,
   `IORING_OP_PROVIDE_BUFFERS` and `_REMOVE_BUFFERS`,
@@ -2494,6 +2495,17 @@ kernel.
   ring's list ([limitations](./limitations) say when).
   `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
   `ENXIO` when none is registered.
+
+- `IORING_OP_READ_MULTISHOT` reads as Linux 7.0's `io_read_mshot` does:
+  with provided buffers only, and no `addr` or `len` (`EINVAL`), from a
+  file that can be polled (`EBADFD` for a regular file). Each read takes a
+  buffer of its group and posts its count with `IORING_CQE_F_MORE` and the
+  buffer; issued inline, it then waits for its file, and once woken it reads
+  again at once, so it may end with `ENOBUFS` when no buffer is left. A
+  read that would wait, finds the end or fails gives its buffer back; the
+  end posts 0 and an error ends it, both without `IORING_CQE_F_MORE`, as
+  does a completion that finds the queue full. A cancel ends it with
+  `ECANCELED`.
 
 - `IORING_OP_MSG_RING` sends to another ring, as Linux 7.0's
   `io_uring/msg_ring.c` does. Its entry takes no `buf_index` or

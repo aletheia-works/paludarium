@@ -682,18 +682,19 @@ verified.
   and master's check comes here once it has it. What the verifier
   knows of a scalar is never more than Linux knows, and is less in
   places, so it may walk both ways of a jump Linux knows goes one way:
-  it does not follow a division, a remainder or a sign-extending move of
-  a value it does not know, nor a shift by a register (`BPF_NEG` it
-  follows as 0 minus the value, and a byte swap as its known bits
-  swapped, the bounds made again from them, as Linux does); it keeps a
+  it does not follow a division or a remainder of a value it does not
+  know (as Linux does, it follows `BPF_NEG` as 0 minus the value, a byte
+  swap as its known bits swapped, the bounds made again from them, a
+  sign-extending move or load as an interval that stays on one side of
+  the sign or else any value of the size's signed range, and a shift by
+  a register only of a known amount below the width); it keeps a
   product's bounds only for factors of 32 bits (16 in a 32-bit product);
   it keeps no bounds of the low 32 bits of its own (it derives them from
   the 64-bit ones), learns nothing from a 32-bit jump, nor of registers
   that are copies of those a jump compares (from `!=` and `BPF_JSET`
   with a known value it learns what Linux does: a bound that is the
   value moves off it, a set bit alone is known set, and bits not set are
-  known clear, the bounds made again from the bits); a sign-extending
-  load of a value it does not know gives any value; and of a narrower
+  known clear, the bounds made again from the bits); and of a narrower
   spill it keeps only a known value. It also prunes no states: a path
   that reaches a state another was in is not walked again, but its
   instructions are counted all the same, so a program with many branches

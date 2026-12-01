@@ -3805,6 +3805,19 @@ static int case_ranges(void) {
     LOAD("a known value swapped", MOV(0, 0), MOV(2, 0x0102), I(0xd7, 2, 0, 0, 16),
          ALWAYS(0x15, 2, 0, 1, 0x0201));
     LOAD("to_le 64 keeps the bounds", MOV(0, 0), BYTE, I(0xd4, 2, 0, 0, 64), ALWAYS(0xb5, 2, 0, 1, 255));
+    /* A sign extension: an interval that stays on one side of the sign, or
+       else any value of the size's signed range. */
+    LOAD("movsx8 of a byte up to 127", MOV(0, 0), BYTE, I(0x57, 2, 0, 0, 127), I(0xbf, 2, 2, 8, 0),
+         ALWAYS(0xb5, 2, 0, 1, 127));
+    LOAD("movsx8 of a byte at least -128", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0),
+         ALWAYS(0x75, 2, 0, 1, -128));
+    LOAD("movsx8 of a byte at most 127", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0), ALWAYS(0xd5, 2, 0, 1, 127));
+    LOAD("ldsx of a stack byte at least -128", MOV(0, 0), I(0x91, 2, 10, -8, 0),
+         ALWAYS(0x75, 2, 0, 1, -128));
+    LOAD("32-bit movsx8 below 2^32", MOV(0, 0), BYTE, I(0xbc, 2, 2, 8, 0), TWO32,
+         ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("a known value sign-extended", MOV(0, 0), MOV(2, 0x80), I(0xbf, 2, 2, 8, 0),
+         ALWAYS(0x15, 2, 0, 1, -128));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3826,6 +3839,7 @@ static int case_ranges(void) {
          I(0x45, 2, 0, 2, 1), ALWAYS(0xb5, 2, 0, 1, 100));
     LOAD("byte swap of a word is any 16 bits", MOV(0, 0), WORD, I(0xd7, 2, 0, 0, 16),
          ALWAYS(0xb5, 2, 0, 1, 0xff00));
+    LOAD("movsx8 of a word is any byte", MOV(0, 0), WORD, I(0xbf, 2, 2, 8, 0), ALWAYS(0x75, 2, 0, 1, 0));
     return 0;
 }
 #undef TRAP

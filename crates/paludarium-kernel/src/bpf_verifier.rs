@@ -2590,9 +2590,9 @@ fn stack_read(stack: &Stack, at: i64, bytes: i64) -> Checked<Reg> {
     known(slot.zeros() & read == read || (held.known() == Some(0) && spilled & read == read))
 }
 
-/// `coerce_reg_to_size` and `coerce_reg_to_size_sx` of a load of
-/// `width`: the value's low bytes, zero-extended, or for `BPF_MEMSX`
-/// sign-extended, which only a known value stays known through here.
+/// A load of `width`, as Linux leaves the register: the value's low
+/// bytes, zero-extended, or for `BPF_MEMSX` sign-extended
+/// ([`Scalar::sign_extended`]).
 fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
     let bytes = match width {
         size::B => 1,
@@ -2603,16 +2603,11 @@ fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
     let Reg::Scalar(v) = reg else {
         return reg;
     };
-    if !signed {
-        return Reg::Scalar(v.truncated(bytes));
-    }
-    match v.known() {
-        Some(v) => {
-            let shift = 64 - 8 * bytes;
-            value(((v << shift) as i64 >> shift) as u64)
-        }
-        None => UNKNOWN,
-    }
+    Reg::Scalar(if signed {
+        v.sign_extended(bytes, Width::W64)
+    } else {
+        v.truncated(bytes)
+    })
 }
 
 /// `check_alu_op`.
@@ -2672,7 +2667,15 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                 match (wide, insn.off, src) {
                     (true, 0, src) => src,
                     (false, 0, Reg::Scalar(v)) => Reg::Scalar(Scalar::zero_extended(v.low())),
-                    // A sign extension, or a pointer's low half.
+                    // A sign extension of 8, 16 or 32 bits to 64, or of
+                    // 8 or 16 to 32, zero-extended then.
+                    (true, off @ (8 | 16 | 32), Reg::Scalar(v)) => {
+                        Reg::Scalar(v.sign_extended(off as u32 / 8, Width::W64))
+                    }
+                    (false, off @ (8 | 16), Reg::Scalar(v)) => Reg::Scalar(Scalar::zero_extended(
+                        v.low().sign_extended(off as u32 / 8, Width::W32),
+                    )),
+                    // A pointer's low half or sign extension.
                     _ => UNKNOWN,
                 }
             } else if wide {
@@ -3903,6 +3906,107 @@ mod tests {
                 word(),
                 i(0xd7, 2, 0, 0, 16),
                 i(0xb5, 2, 0, 1, 0xff00),
+                trap(),
+                exit(),
+            ],
+        )];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    /// A sign-extending move or load keeps what Linux keeps: a known
+    /// value's sign extension, an interval whose ends sign-extend to one
+    /// sign, or else any value of the size's signed range (bpf-prog-ranges
+    /// has the same programs).
+    #[test]
+    fn a_sign_extension_keeps_what_linux_keeps() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let movsx = |off: i16| i(0xbf, 2, 2, off, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "movsx8 of a byte up to 127",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x57, 2, 0, 0, 127),
+                    movsx(8),
+                    i(0xb5, 2, 0, 1, 127),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "movsx8 of a byte at least -128",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx(8),
+                    i(0x75, 2, 0, 1, -128),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "movsx8 of a byte at most 127",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx(8),
+                    i(0xd5, 2, 0, 1, 127),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "ldsx of a stack byte at least -128",
+                vec![
+                    mov(0, 0),
+                    i(0x91, 2, 10, -8, 0),
+                    i(0x75, 2, 0, 1, -128),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit movsx8 below 2^32",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0xbc, 2, 2, 8, 0),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a known value sign-extended",
+                vec![
+                    mov(0, 0),
+                    mov(2, 0x80),
+                    movsx(8),
+                    i(0x15, 2, 0, 1, -128),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![(
+            "movsx8 of a word is any byte",
+            vec![
+                mov(0, 0),
+                word(),
+                movsx(8),
+                i(0x75, 2, 0, 1, 0),
                 trap(),
                 exit(),
             ],

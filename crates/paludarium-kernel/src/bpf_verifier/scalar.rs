@@ -296,6 +296,46 @@ impl Scalar {
         s.tidy(Width::W64)
     }
 
+    /// The low `bytes` (1, 2 or 4) of this value of width `w`,
+    /// sign-extended to `w`, as Linux leaves a register after a
+    /// sign-extending move or load: a known value stays known; a signed
+    /// interval whose ends share the bits above `bytes`, and whose ends'
+    /// low bytes sign-extend to values of one sign, becomes the interval
+    /// of those; anything else is any value of `bytes`' signed range.
+    pub(super) fn sign_extended(self, bytes: u32, w: Width) -> Scalar {
+        let bits = 8 * bytes;
+        let sext = |v: i64| {
+            let shift = 64 - bits;
+            (v << shift) >> shift
+        };
+        let unsigned = |v: i64| v as u64 & w.max();
+        if let Some(k) = self.known() {
+            return Scalar::exact_in(unsigned(sext(k as i64)), w);
+        }
+        let (lo, hi) = (unsigned(self.smin) >> bits, unsigned(self.smax) >> bits);
+        if lo == hi {
+            let (a, b) = (sext(self.smin), sext(self.smax));
+            let (min, max) = (a.min(b), a.max(b));
+            if (min >= 0) == (max >= 0) {
+                return Scalar {
+                    bits: Bits::spanning(unsigned(min), unsigned(max)),
+                    umin: unsigned(min),
+                    umax: unsigned(max),
+                    smin: min,
+                    smax: max,
+                }
+                .tidy(w);
+            }
+        }
+        let half = 1i64 << (bits - 1);
+        Scalar {
+            smin: -half,
+            smax: half - 1,
+            ..Scalar::any(w)
+        }
+        .tidy(w)
+    }
+
     /// What the facts tell of each other, in this order: the intervals
     /// from the known bits; each interval from the other where the values
     /// do not cross the sign; the known bits from the unsigned interval;
@@ -773,6 +813,25 @@ mod tests {
             for bytes in [1, 2, 4] {
                 let mask = (1u64 << (bytes * 8)) - 1;
                 assert!(a.truncated(bytes).holds_value(x & mask, Width::W64));
+            }
+            let sext = |bytes: u32| {
+                let shift = 64 - 8 * bytes;
+                ((x << shift) as i64 >> shift) as u64
+            };
+            for bytes in [1, 2, 4] {
+                let r = a.sign_extended(bytes, Width::W64);
+                assert!(
+                    r.holds_value(sext(bytes), Width::W64),
+                    "{bytes} {a:?} {x:#x} -> {r:?}"
+                );
+            }
+            for bytes in [1, 2] {
+                let r = a.low().sign_extended(bytes, Width::W32);
+                let v = sext(bytes) & 0xffff_ffff;
+                assert!(
+                    r.holds_value(v, Width::W32),
+                    "32 {bytes} {a:?} {x:#x} -> {r:?}"
+                );
             }
             for size in [16, 32, 64] {
                 for swap in [false, true] {

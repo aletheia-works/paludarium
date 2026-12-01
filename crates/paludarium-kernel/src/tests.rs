@@ -7090,9 +7090,9 @@ mod io_uring {
             -77
         );
         assert_eq!(one(&mut f, &r, &provide(2, buf, 8, 3, 0)), 0);
-        // Each read posts with IORING_CQE_F_MORE and its buffer. Issued
-        // inline, it then waits for its file; woken, it reads again at once,
-        // and with no buffer left ends (`ENOBUFS`, no IORING_CQE_F_MORE).
+        // Each read posts with IORING_CQE_F_MORE and its buffer, then waits
+        // for its file again; data with no buffer left ends it (`ENOBUFS`,
+        // no IORING_CQE_F_MORE).
         put(&mut f, b"abc");
         let slot = u32_at(&f, r.rings + 4) & 3;
         push(&mut f, &r, slot, &select(READ_MULTISHOT, reader, 0, 0, 3));
@@ -7101,8 +7101,12 @@ mod io_uring {
         assert_eq!(bytes(&f, buf, 3), b"abc");
         put(&mut f, b"de");
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
-        assert_eq!(cqes(&mut f), [(2, BUFFER | MORE | 1 << 16), (ENOBUFS, 0)]);
+        assert_eq!(cqes(&mut f), [(2, BUFFER | MORE | 1 << 16)]);
         assert_eq!(bytes(&f, buf + 8, 2), b"de");
+        put(&mut f, b"x");
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(cqes(&mut f), [(ENOBUFS, 0)]);
+        assert_eq!(f.ret(0, &[reader, data, 1]), 1);
         // At the end of the file it ends with 0, its buffer given back.
         assert_eq!(one(&mut f, &r, &provide(2, buf, 8, 3, 5)), 0);
         put(&mut f, b"f");

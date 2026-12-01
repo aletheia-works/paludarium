@@ -2500,8 +2500,8 @@ kernel.
   with provided buffers only, and no `addr` or `len` (`EINVAL`), from a
   file that can be polled (`EBADFD` for a regular file). Each read takes a
   buffer of its group and posts its count with `IORING_CQE_F_MORE` and the
-  buffer; issued inline, it then waits for its file, and once woken it reads
-  again at once, so it may end with `ENOBUFS` when no buffer is left. A
+  buffer, then waits for its file again; data that finds no buffer left
+  ends it with `ENOBUFS`. A
   read that would wait, finds the end or fails gives its buffer back; the
   end posts 0 and an error ends it, both without `IORING_CQE_F_MORE`, as
   does a completion that finds the queue full. A cancel ends it with

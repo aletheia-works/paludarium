@@ -1873,21 +1873,21 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
     });
     // A multishot read gives its buffer back when it waits, finds the end
     // or fails (`io_kbuf_recycle`), and chooses one again as it goes on.
-    // After a read issued inline it waits for its file (`IOU_RETRY`); one
-    // that waited before reads again at once (`io_poll_multishot_retry`).
+    // After each read it waits for its file again (`IOU_RETRY`), which
+    // reads at once if the file is still ready.
     if transfer.multishot {
         if !matches!(result, Ok(n) if n > 0) {
             net::recycle(ring, &chosen);
             return (result, 0, waits(&result, None), len);
         }
         let flags = give_back(c, ring, &chosen, &result);
-        let rearm = transfer.found.is_none().then(|| Waits {
+        let rearm = Waits {
             file: Arc::clone(&opened.file),
             mask: POLL_UNMASK | POLL_IN_EVENTS,
             kept: None,
             found: (opened.clone(), buffer.clone()),
-        });
-        return (result, flags, rearm, len);
+        };
+        return (result, flags, Some(rearm), len);
     }
     // A read that waits keeps a provided buffer; a ring's stays at the
     // ring's head (`io_kbuf_recycle`, as a file that can be polled uses it
@@ -2597,8 +2597,8 @@ fn issue_link(
         }
         let goes_on = match &mut request.work {
             Work::Net(net) => done.3.is_none() && net.goes_on(done.0),
-            // `io_read_mshot`: a read of some bytes posts, then reads again,
-            // or first waits for its file when it was issued inline.
+            // `io_read_mshot`: a read of some bytes posts, then waits for
+            // its file again.
             Work::Transfer(transfer) => transfer.multishot && done.0 > 0,
             _ => false,
         };

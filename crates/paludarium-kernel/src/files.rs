@@ -11036,8 +11036,10 @@ fn system_file(
         crate::proc::SystemEntry::Stat => {
             let forks = c.processes.forks();
             let clock = |id| c.host.clock(id).unwrap_or(0);
+            // Earlier by the reader's boot-time offset, as its clock reads.
             let boot = clock(paludarium_host::ClockId::Realtime)
-                .saturating_sub(clock(paludarium_host::ClockId::Monotonic));
+                .saturating_sub(clock(paludarium_host::ClockId::Monotonic))
+                .saturating_add_signed(crate::syscalls::boottime_offset(c).saturating_neg());
             crate::proc::render_system_stat(&crate::proc::SystemStat {
                 cpus: crate::syscalls::active_cpus(c),
                 boot_time: boot / 1_000_000_000,

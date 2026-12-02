@@ -35920,6 +35920,16 @@ static long long to_start(pid_t pid) {
     if (field) sscanf(field + 1, "%lld", &start);
     return start;
 }
+/* btime in /proc/stat, in seconds. */
+static long long to_btime(void) {
+    FILE *file = fopen("/proc/stat", "r");
+    char line[256];
+    long long btime = -1;
+    while (file && fgets(line, sizeof line, file))
+        if (sscanf(line, "btime %lld", &btime) == 1) break;
+    if (file) fclose(file);
+    return btime;
+}
 static int time_offsets_case(void) {
     /* The first namespace has had its tasks from the start. */
     to_show("first", TO_FILE);
@@ -35983,7 +35993,8 @@ static int time_offsets_case(void) {
         printf("a: own-monotonic=%ld\n", to_seconds(to_clock(CLOCK_MONOTONIC) - mono_before));
         long long mono = to_clock(CLOCK_MONOTONIC), raw = to_clock(CLOCK_MONOTONIC_RAW),
                   coarse = to_clock(CLOCK_MONOTONIC_COARSE), boot = to_clock(CLOCK_BOOTTIME),
-                  real = to_clock(CLOCK_REALTIME), up = to_uptime(), info = to_sysinfo(), start = to_start(getpid());
+                  real = to_clock(CLOCK_REALTIME), up = to_uptime(), info = to_sysinfo(), start = to_start(getpid()),
+                  btime = to_btime();
         fflush(stdout);
         pid_t g = child();
         if (g == 0) {
@@ -35994,6 +36005,9 @@ static int time_offsets_case(void) {
             long long info_moved = to_sysinfo() - info;
             printf("g: uptime=%ld sysinfo=%d start=%lld\n", to_seconds(to_uptime() - up),
                    info_moved == 2000 || info_moved == 2001, (to_start(getppid()) - start + 50) / 100);
+            /* Boot time is as early as the boot-time clock is ahead. */
+            long long btime_moved = btime - to_btime();
+            printf("g: btime=%d\n", btime_moved >= 1999 && btime_moved <= 2001);
             to_show("g-self", TO_FILE);
             /* A namespace made from this one starts with its offsets, and
                takes others until a task enters it. */

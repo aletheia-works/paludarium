@@ -3166,7 +3166,8 @@ kernel.
   and `ERANGE` for a clock moved below 0 or past half of `KTIME_MAX`. A
   task's monotonic (and its coarse and raw) and boot-time clocks read
   moved by its namespace's offsets, and so do `/proc/uptime`, `sysinfo`'s
-  uptime and the start times in `/proc/<pid>/stat` it reads; the
+  uptime and the start times in `/proc/<pid>/stat` it reads, with the boot
+  time in `/proc/stat` (`btime`) as much earlier; the
   real-time clock does not move. `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`

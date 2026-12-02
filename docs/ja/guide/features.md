@@ -2716,7 +2716,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ユーザーの名前空間での `CAP_SYS_TIME` が要ります（`EPERM`）。行になっていなければ `EINVAL`、
   時計が 0 より前か `KTIME_MAX` の半分より後になるなら `ERANGE` です。タスクが読む単調時計
   （coarse と raw も）と起動時刻の時計は、その名前空間のオフセットだけ動き、そのタスクが読む
-  `/proc/uptime`、`sysinfo` の稼働時間、`/proc/<pid>/stat` の開始時刻も同じです。実時間の時計は
+  `/proc/uptime`、`sysinfo` の稼働時間、`/proc/<pid>/stat` の開始時刻も同じで、`/proc/stat` の
+  起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
   動きません。`clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）

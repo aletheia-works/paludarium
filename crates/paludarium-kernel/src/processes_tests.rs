@@ -2961,6 +2961,26 @@ mod namespaces {
             file(&mut k, &mut t, None).unwrap(),
             b"monotonic        1000         0\nboottime         2000         5\n"
         );
+        let btime = |k: &mut Kernel, t: &mut Thread| {
+            m.write(GuestAddr(DATA), b"/proc/stat\0").unwrap();
+            let fd = syscall(k, t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+            let mut text = Vec::new();
+            loop {
+                let n = syscall(k, t, &m, 0, [fd, DATA + 3072, 1024, 0, 0, 0]);
+                assert!(n <= 1024, "{}", n as i64);
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = vec![0; n as usize];
+                m.read(GuestAddr(DATA + 3072), &mut chunk).unwrap();
+                text.extend(chunk);
+            }
+            syscall(k, t, &m, 3, [fd, 0, 0, 0, 0, 0]);
+            let text = String::from_utf8(text).unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix("btime ")).unwrap();
+            line.parse::<i64>().unwrap()
+        };
+        let parent_btime = btime(&mut k, &mut t);
         let (mono, boot, real) = (
             clock(&mut k, &mut t, 1),
             clock(&mut k, &mut t, 7),
@@ -2981,6 +3001,9 @@ mod namespaces {
             (2000 * second..2001 * second).contains(&child_boot),
             "{child_boot}"
         );
+        // Boot time is as early as the boot-time clock is ahead.
+        let moved_btime = parent_btime - btime(&mut child, &mut ct);
+        assert!((1999..=2001).contains(&moved_btime), "{moved_btime}");
         let child_real = moved(clock(&mut child, &mut ct, 0), real);
         assert!((0..second).contains(&child_real), "{child_real}");
         // The caller's own clocks stay.

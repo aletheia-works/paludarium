@@ -508,10 +508,109 @@ static int hoplimit_rows(void) {
     return 0;
 }
 
+/* veth-pktinfo: the same namespaces with va and vb alone, 10.2.0.1/24 on
+   the far lo routed through 10.0.0.2, and the far side's socket on port
+   5000 in 224.1.2.3 on vb. IP_PKTINFO gives the device a datagram came in
+   on and, for a unicast one, its destination as the address that answers
+   it; for a broadcast or a group the source of the route back to its
+   sender (fib_compute_spec_dst). One to this namespace's own address of va
+   comes in on lo, but reads va, its route's (inet_iif). IP_RECVORIGDSTADDR
+   gives the destination. */
+static void came(int r, const char *label) {
+    struct pollfd ready = {.fd = r, .events = POLLIN};
+    int polled = poll(&ready, 1, 2000);
+    char data[4], control[128];
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof control};
+    long n = polled > 0 ? result(recvmsg(r, &m, MSG_DONTWAIT)) : -1;
+    printf("%s: recv=%ld", label, n);
+    for (struct cmsghdr *h = n > 0 ? CMSG_FIRSTHDR(&m) : NULL; h; h = CMSG_NXTHDR(&m, h)) {
+        char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
+        if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo p;
+            memcpy(&p, CMSG_DATA(h), sizeof p);
+            inet_ntop(AF_INET, &p.ipi_spec_dst, a, sizeof a);
+            inet_ntop(AF_INET, &p.ipi_addr, b, sizeof b);
+            printf(" [pktinfo ifindex=%d spec_dst=%s addr=%s]", p.ipi_ifindex, a, b);
+        } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_ORIGDSTADDR) {
+            struct sockaddr_in o;
+            memcpy(&o, CMSG_DATA(h), sizeof o);
+            inet_ntop(AF_INET, &o.sin_addr, a, sizeof a);
+            printf(" [origdst %s:%d]", a, ntohs(o.sin_port));
+        } else {
+            printf(" [%d %d]", h->cmsg_level, h->cmsg_type);
+        }
+    }
+    printf("\n");
+}
+static void send_to(int s, const char *ip, int port, const char *label) {
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(port)};
+    inet_pton(AF_INET, ip, &to.sin_addr);
+    printf("%s: sent=%ld\n", label, result(sendto(s, "p", 1, 0, (struct sockaddr *)&to, sizeof to)));
+}
+static int pktinfo_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address4(ctl, VA, "10.0.0.1", 24, "add va's address");
+    address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
+    const int on = 1;
+    int r = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = htons(5000)};
+    printf("bind=%ld\n", result(bind(r, (struct sockaddr *)&any, sizeof any)));
+    printf("IP_PKTINFO=%ld\n", result(setsockopt(r, IPPROTO_IP, IP_PKTINFO, &on, sizeof on)));
+    printf("IP_RECVORIGDSTADDR=%ld\n", result(setsockopt(r, IPPROTO_IP, IP_RECVORIGDSTADDR, &on, sizeof on)));
+    struct ip_mreqn group = {.imr_ifindex = VB};
+    inet_pton(AF_INET, "224.1.2.3", &group.imr_multiaddr);
+    printf("join=%ld\n", result(setsockopt(r, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, sizeof group)));
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    route_hops(ctl, "10.2.0.0", "10.0.0.2", VA, 0, "10.2.0.0/24 through va");
+    int own = socket(AF_INET, SOCK_DGRAM, 0);
+    any.sin_port = htons(5001);
+    printf("bind=%ld\n", result(bind(own, (struct sockaddr *)&any, sizeof any)));
+    printf("IP_PKTINFO=%ld\n", result(setsockopt(own, IPPROTO_IP, IP_PKTINFO, &on, sizeof on)));
+
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("SO_BROADCAST=%ld\n", result(setsockopt(s, SOL_SOCKET, SO_BROADCAST, &on, sizeof on)));
+    struct ip_mreqn out = {.imr_ifindex = VA};
+    printf("IP_MULTICAST_IF=%ld\n", result(setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &out, sizeof out)));
+    send_to(s, "10.0.0.2", 5000, "to 10.0.0.2");
+    came(r, "  far");
+    send_to(s, "10.2.0.1", 5000, "to 10.2.0.1");
+    came(r, "  far");
+    send_to(s, "10.0.0.255", 5000, "to 10.0.0.255");
+    came(r, "  far");
+    send_to(s, "224.1.2.3", 5000, "to 224.1.2.3");
+    came(r, "  far");
+    send_to(s, "10.0.0.1", 5001, "to 10.0.0.1, va's own");
+    came(own, "  here");
+    send_to(s, "127.0.0.1", 5001, "to 127.0.0.1");
+    came(own, "  here");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "veth-hoplimit")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return hoplimit_rows();
+    }
+    if (argc >= 2 && !strcmp(argv[1], "veth-pktinfo")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return pktinfo_rows();
     }
     if (argc < 2 || strcmp(argv[1], "veth-icmp-hop")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);

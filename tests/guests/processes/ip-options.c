@@ -453,11 +453,170 @@ static int cmsg_rows(void) {
     return 0;
 }
 
+/* ip-pktinfo: where a datagram came, in a network namespace of its own
+   with lo up (so as root). IP_PKTINFO gives an IPv4 one's in_pktinfo:
+   the device it came in on, the address that answers it and its
+   destination (ip_cmsg_recv_pktinfo); the first two are 0 for one that
+   came while the socket had neither IP_PKTINFO nor IPV6_RECVPKTINFO
+   (ipv4_pktinfo_prepare). An IPv6 socket's IPV6_RECVPKTINFO gives
+   IPV6_PKTINFO, of an IPv4 one too, IPv4-mapped, before all of IPv4's
+   (ip6_datagram_recv_common_ctl). IP_RECVORIGDSTADDR and
+   IPV6_RECVORIGDSTADDR give the destination and port last. The IPv4
+   options take a byte too; the IPv6 ones need an int. */
+static void arrived(int r, socklen_t room, const char *label) {
+    char data[4], control[256];
+    memset(control, 0xaa, sizeof control);
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = room};
+    long n = result(recvmsg(r, &m, MSG_DONTWAIT));
+    printf("  %s: recv=%ld controllen=%zu flags=%#x\n", label, n, (size_t)m.msg_controllen, m.msg_flags);
+    for (struct cmsghdr *h = n >= 0 ? CMSG_FIRSTHDR(&m) : NULL; h; h = CMSG_NXTHDR(&m, h)) {
+        char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
+        printf("    [%d %d len=%zu]", h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len);
+        if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo p;
+            memcpy(&p, CMSG_DATA(h), sizeof p);
+            inet_ntop(AF_INET, &p.ipi_spec_dst, a, sizeof a);
+            inet_ntop(AF_INET, &p.ipi_addr, b, sizeof b);
+            printf(" ifindex=%d spec_dst=%s addr=%s", p.ipi_ifindex, a, b);
+        } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO) {
+            struct in6_pktinfo p;
+            memcpy(&p, CMSG_DATA(h), sizeof p);
+            inet_ntop(AF_INET6, &p.ipi6_addr, a, sizeof a);
+            printf(" addr=%s ifindex=%u", a, p.ipi6_ifindex);
+        } else if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_ORIGDSTADDR) {
+            struct sockaddr_in s;
+            memcpy(&s, CMSG_DATA(h), sizeof s);
+            inet_ntop(AF_INET, &s.sin_addr, a, sizeof a);
+            unsigned char zero[8];
+            memcpy(zero, s.sin_zero, 8);
+            printf(" family=%d port=%d addr=%s zero=%d", s.sin_family, s.sin_port != 0, a,
+                   !memcmp(zero, "\0\0\0\0\0\0\0\0", 8));
+        } else if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_ORIGDSTADDR) {
+            struct sockaddr_in6 s;
+            memcpy(&s, CMSG_DATA(h), sizeof s);
+            inet_ntop(AF_INET6, &s.sin6_addr, a, sizeof a);
+            printf(" family=%d port=%d flow=%u addr=%s scope=%u", s.sin6_family, s.sin6_port != 0,
+                   s.sin6_flowinfo, a, s.sin6_scope_id);
+        } else if (h->cmsg_len == CMSG_LEN(1)) {
+            printf(" %d", *CMSG_DATA(h));
+        } else if (h->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            int v;
+            memcpy(&v, CMSG_DATA(h), sizeof v);
+            printf(" %d", v);
+        }
+        printf("\n");
+    }
+}
+/* Sends a byte from `s` to `ip` at `r`'s port, then reads it on `r`. */
+static void to_port(int s, int family, const char *ip, int r, socklen_t room, const char *label) {
+    struct sockaddr_storage own;
+    socklen_t len = sizeof own;
+    getsockname(r, (struct sockaddr *)&own, &len);
+    long sent;
+    if (family == AF_INET) {
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = ((struct sockaddr_in6 *)&own)->sin6_port};
+        inet_pton(AF_INET, ip, &to.sin_addr);
+        sent = result(sendto(s, "p", 1, 0, (struct sockaddr *)&to, sizeof to));
+    } else {
+        struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = ((struct sockaddr_in6 *)&own)->sin6_port};
+        inet_pton(AF_INET6, ip, &to.sin6_addr);
+        sent = result(sendto(s, "p", 1, 0, (struct sockaddr *)&to, sizeof to));
+    }
+    printf("%s: sent=%ld\n", label, sent);
+    arrived(r, room, label);
+}
+static int pktinfo_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    printf("options\n");
+    int d4 = socket(AF_INET, SOCK_DGRAM, 0), t4 = socket(AF_INET, SOCK_STREAM, 0);
+    int d6 = socket(AF_INET6, SOCK_DGRAM, 0), t6 = socket(AF_INET6, SOCK_STREAM, 0);
+    opt(d4, IPPROTO_IP, IP_PKTINFO, 5, 4, "IP_PKTINFO 5");
+    opt(d4, IPPROTO_IP, IP_PKTINFO, 0, 1, "IP_PKTINFO byte 0");
+    opt(d4, IPPROTO_IP, IP_PKTINFO, 1, 1, "IP_PKTINFO byte 1");
+    opt(d4, IPPROTO_IP, IP_RECVORIGDSTADDR, 7, 4, "IP_RECVORIGDSTADDR 7");
+    opt(t4, IPPROTO_IP, IP_PKTINFO, 1, 4, "stream IP_PKTINFO");
+    opt(t4, IPPROTO_IP, IP_RECVORIGDSTADDR, 1, 4, "stream IP_RECVORIGDSTADDR");
+    opt(d4, IPPROTO_IPV6, IPV6_RECVPKTINFO, 1, 4, "IPv4 socket's IPV6_RECVPKTINFO");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVPKTINFO, 3, 4, "IPV6_RECVPKTINFO 3");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVPKTINFO, 0, 1, "IPV6_RECVPKTINFO byte");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, 9, 4, "IPV6_RECVORIGDSTADDR 9");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, 0, 2, "IPV6_RECVORIGDSTADDR 2 bytes");
+    opt(d6, IPPROTO_IP, IP_PKTINFO, 1, 4, "IPv6 socket's IP_PKTINFO");
+    opt(t6, IPPROTO_IPV6, IPV6_RECVPKTINFO, 1, 4, "stream IPV6_RECVPKTINFO");
+    opt(t6, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, 1, 4, "stream IPV6_RECVORIGDSTADDR");
+    close(d4);
+    close(t4);
+    close(d6);
+    close(t6);
+
+    printf("IPv4\n");
+    int s4 = socket(AF_INET, SOCK_DGRAM, 0), s6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    int r4 = bound(AF_INET, "0.0.0.0");
+    on(r4, IPPROTO_IP, IP_PKTINFO);
+    on(r4, IPPROTO_IP, IP_RECVTTL);
+    on(r4, IPPROTO_IP, IP_RECVTOS);
+    on(r4, IPPROTO_IP, IP_RECVORIGDSTADDR);
+    to_port(s4, AF_INET, "127.0.0.1", r4, 256, "to 127.0.0.1");
+    to_port(s4, AF_INET, "127.0.0.5", r4, 256, "to 127.0.0.5");
+    to_port(s6, AF_INET6, "::ffff:127.0.0.9", r4, 256, "from an IPv6 socket to ::ffff:127.0.0.9");
+    to_port(s4, AF_INET, "127.0.0.1", r4, CMSG_SPACE(sizeof(struct in_pktinfo)), "room for one");
+    to_port(s4, AF_INET, "127.0.0.1", r4, CMSG_SPACE(sizeof(struct in_pktinfo)) + 4, "room for one and a half");
+    int late = bound(AF_INET, "0.0.0.0");
+    struct sockaddr_in at = {0};
+    socklen_t alen = sizeof at;
+    getsockname(late, (struct sockaddr *)&at, &alen);
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    printf("before IP_PKTINFO: sent=%ld\n", result(sendto(s4, "p", 1, 0, (struct sockaddr *)&at, sizeof at)));
+    on(late, IPPROTO_IP, IP_PKTINFO);
+    arrived(late, 256, "IP_PKTINFO after it came");
+    printf("IP_RECVORIGDSTADDR alone\n");
+    int orig = bound(AF_INET, "127.0.0.1");
+    on(orig, IPPROTO_IP, IP_RECVORIGDSTADDR);
+    to_port(s4, AF_INET, "127.0.0.1", orig, 256, "to 127.0.0.1");
+
+    printf("IPv6\n");
+    int r6 = bound(AF_INET6, "::");
+    on(r6, IPPROTO_IPV6, IPV6_RECVPKTINFO);
+    on(r6, IPPROTO_IPV6, IPV6_RECVHOPLIMIT);
+    on(r6, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR);
+    to_port(s6, AF_INET6, "::1", r6, 256, "to ::1");
+    to_port(s4, AF_INET, "127.0.0.1", r6, 256, "from an IPv4 socket");
+    on(r6, IPPROTO_IP, IP_PKTINFO);
+    on(r6, IPPROTO_IP, IP_RECVTTL);
+    on(r6, IPPROTO_IP, IP_RECVORIGDSTADDR);
+    to_port(s4, AF_INET, "127.0.0.3", r6, 256, "from an IPv4 socket, with IPv4's");
+    to_port(s6, AF_INET6, "::ffff:127.0.0.1", r6, 256, "to ::ffff:127.0.0.1, with IPv4's");
+    to_port(s6, AF_INET6, "::1", r6, 256, "to ::1, with IPv4's");
+    int late6 = bound(AF_INET6, "::");
+    struct sockaddr_in6 at6 = {0};
+    alen = sizeof at6;
+    getsockname(late6, (struct sockaddr *)&at6, &alen);
+    struct sockaddr_in back = {.sin_family = AF_INET, .sin_port = at6.sin6_port};
+    back.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    printf("before IPV6_RECVPKTINFO: sent=%ld", result(sendto(s4, "p", 1, 0, (struct sockaddr *)&back, sizeof back)));
+    at6.sin6_addr = in6addr_loopback;
+    printf(" %ld\n", result(sendto(s6, "p", 1, 0, (struct sockaddr *)&at6, sizeof at6)));
+    on(late6, IPPROTO_IPV6, IPV6_RECVPKTINFO);
+    arrived(late6, 256, "IPv4's, IPV6_RECVPKTINFO after it came");
+    arrived(late6, 256, "IPv6's, IPV6_RECVPKTINFO after it came");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
+    if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

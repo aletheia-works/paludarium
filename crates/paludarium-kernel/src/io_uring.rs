@@ -3019,7 +3019,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
     run_own(c);
     cancel_task(&c.processes.io_uring, c.inbox);
     timeout::kill(&c.processes.io_uring, c.inbox);
-    futex::kill(&c.processes.io_uring, c.inbox, true);
+    futex::kill(&c.processes.io_uring, c.inbox);
     if task_work_due(c.inbox) {
         run_task_work(c);
     }
@@ -3036,7 +3036,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
 /// thread that exits: no worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     unregister_all_rings(inbox);
-    futex::kill(polls, inbox, false);
+    futex::kill(polls, inbox);
     let work = {
         let mut task_work = inbox.task_work();
         task_work.exited = true;
@@ -3279,11 +3279,12 @@ fn cancel_matches(hashed: &mut Hashed, key: &CancelKey, file: Option<usize>, seq
 
 /// Linux's `__io_async_cancel`, which `IORING_OP_ASYNC_CANCEL` and
 /// `IORING_REGISTER_SYNC_CANCEL` run: the requests of the ring that wait
-/// for their files, then the timeouts, are the ones it can find (no request
-/// runs in a worker, which it would look for first).
-/// With `IORING_ASYNC_CANCEL_ALL` or `_ANY` it cancels every one that
-/// matches and gives how many, else the first, giving 0, or `ENOENT` for
-/// none.
+/// for their files, then the futex waits, then the timeouts, are the ones
+/// it can find (no request runs in a worker, which it would look for
+/// first). With `IORING_ASYNC_CANCEL_ALL` or `_ANY` it cancels every one
+/// that matches and gives how many, the futex waits one `io_try_cancel`
+/// found counting once; else the first, giving 0, or 1 for a futex wait
+/// (`io_cancel_remove`'s count), or `ENOENT` for none.
 fn cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -3297,30 +3298,35 @@ fn cancel(
         cancels.seq
     };
     if !all {
-        return try_cancel(c, ring, key, file, seq).map(|_| 0);
+        return try_cancel(c, ring, key, file, seq).map(|(_, res)| res);
     }
     let mut count = 0;
-    while let Ok(found) = try_cancel(c, ring, key, file, seq) {
-        count += found.max(1);
+    while let Ok((found, _)) = try_cancel(c, ring, key, file, seq) {
+        count += found;
     }
     Ok(count)
 }
 
 /// `io_try_cancel`: a request that waits for its file, else a futex wait,
-/// else a timeout.
+/// else a timeout. It gives how many `__io_async_cancel` counts for
+/// `IORING_ASYNC_CANCEL_ALL`, and what it gives for one: the futex waits
+/// it found count once and give `io_cancel_remove`'s count, the others
+/// each and 0.
 fn try_cancel(
     c: &Context<'_>,
     ring: &Ring,
     key: &CancelKey,
     file: Option<usize>,
     seq: u32,
-) -> Result<u64, Errno> {
+) -> Result<(u64, u64), Errno> {
     match cancel_polls(c, ring, key, file, seq) {
         Err(Errno::ENOENT) => match futex::cancel_one(c, ring, key, file, seq) {
-            Err(Errno::ENOENT) => timeout::cancel_one(c, ring, key, seq),
-            result => result,
+            Err(Errno::ENOENT) => {
+                timeout::cancel_one(c, ring, key, seq).map(|found| (found.max(1), 0))
+            }
+            result => result.map(|found| (1, found)),
         },
-        result => result,
+        result => result.map(|found| (found.max(1), 0)),
     }
 }
 

@@ -7,11 +7,12 @@
 //! their files go on ([`super::complete_ready`]), as Linux's wake function
 //! adds that task work.
 //!
-//! Where Linux master differs from 7.0, the kernel of the test runners, it
-//! follows master: a cancelled wait fails its link (9a7cbe50dd95), a lone
-//! thread's exit cancels only its waits on a private word (4d327bbd1cd2), and
-//! a wake that finds another word of a vector already woken takes that word
-//! from its queue (7faaa6812aba).
+//! It follows 7.0, the kernel of the test runners, where Linux master
+//! differs: a cancelled wait does not fail its link (master's 9a7cbe50dd95
+//! does), a lone thread's exit cancels all its waits (master's 4d327bbd1cd2
+//! only those on a private word), and a wake that finds another word of a
+//! vector already woken counts that word and leaves it queued (master's
+//! 7faaa6812aba takes it from its queue).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -64,8 +65,7 @@ pub(super) struct Waits {
 }
 
 /// A futex wait that waits: the thread that submitted it, its waiters, one
-/// a word, whether one of its words is private, and the request with the
-/// rest of its link.
+/// a word, and the request with the rest of its link.
 struct Waiting {
     hashed: Hashed,
     inbox: Arc<crate::SignalInbox>,
@@ -73,7 +73,6 @@ struct Waiting {
     futexes: Futexes,
     waiters: Vec<Arc<Waiter>>,
     vector: bool,
-    private: bool,
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
 }
@@ -87,8 +86,9 @@ impl Waiting {
     }
 
     /// Takes its waiters from their queues, as `futex_unqueue_multiple`
-    /// does, giving the index of the last that a wake took already, if one
-    /// did.
+    /// does, giving the index of the one that a wake took already, if one
+    /// did: a vector's first wake claims it, and later wakes leave its words
+    /// queued ([`Futexes::register_vector`]).
     fn unqueue(&self) -> Option<usize> {
         let mut woken = None;
         for (index, waiter) in self.waiters.iter().enumerate() {
@@ -107,11 +107,10 @@ impl Waiting {
         !(self.vector && self.woken()) && self.unqueue().is_none()
     }
 
-    /// The task work that completes it with `res`, failing its link if it
-    /// was `cancelled` (`req_set_fail` in Linux master's
-    /// `__io_futex_cancel`), which also posts its completion with
-    /// `IOSQE_CQE_SKIP_SUCCESS`.
-    fn complete(mut self, res: i32, cancelled: bool) -> Deferred {
+    /// The task work that completes it with `res`. A cancelled one does not
+    /// fail its link (7.0's `__io_futex_cancel` sets no `req_set_fail`), so
+    /// its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its completion.
+    fn complete(mut self, res: i32) -> Deferred {
         let mut chain = std::mem::take(&mut self.chain);
         let request = chain.remove(0);
         Deferred::Complete {
@@ -126,7 +125,7 @@ impl Waiting {
             held: std::mem::take(&mut self.held),
             rest: chain,
             flags: request.flags,
-            failed: cancelled,
+            failed: false,
         }
     }
 }
@@ -241,11 +240,10 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
         Futex::Word { word, .. } => (std::slice::from_ref(word), false),
         Futex::Vector { words, .. } => (words.as_slice(), true),
     };
-    let private = words.iter().any(|w| w.private);
     let queued = if !vector && words[0].mask == 0 {
         Err(Errno::EINVAL)
     } else {
-        c.group.futexes.register_all(c.mem, words)
+        c.group.futexes.register_vector(c.mem, words)
     };
     let waiters = match queued {
         Ok(waiters) => waiters,
@@ -271,7 +269,6 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
         futexes: c.group.futexes.clone(),
         waiters,
         vector,
-        private,
         chain,
         held,
     });
@@ -318,7 +315,7 @@ pub(super) fn complete_woken(polls: &Polls) {
                 ring,
                 &inbox,
                 Some(&hub),
-                waiting.complete(res, false),
+                waiting.complete(res),
             );
         }
     }
@@ -371,18 +368,17 @@ pub(super) fn cancel_one(
             ring,
             &inbox,
             other.then_some(&*hub),
-            waiting.complete(-ECANCELED.0, true),
+            waiting.complete(-ECANCELED.0),
         );
     }
     Ok(count)
 }
 
-/// `io_futex_remove_all`, as the thread of `inbox` calls `execve` or its
-/// process exits (`all`), or it exits alone: its futex waits, or alone only
-/// those on a private word, which Linux master tracks
+/// `io_futex_remove_all`, as the thread of `inbox` calls `execve` or exits,
+/// alone or with its process: its futex waits, which 7.0 tracks as inflight
 /// (`io_req_track_inflight`), leave their rings, and those no wake took fail
 /// with `ECANCELED`.
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -391,23 +387,21 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
             let mut waits = ring.futex_waits();
             let (killed, kept) = std::mem::take(&mut waits.list)
                 .into_iter()
-                .partition(|waiting| {
-                    Arc::ptr_eq(&waiting.inbox, inbox) && (all || waiting.private)
-                });
+                .partition(|waiting| Arc::ptr_eq(&waiting.inbox, inbox));
             waits.list = kept;
             killed
         };
         for waiting in killed {
             // One a wake took completes as its task work would.
             let work = if waiting.cancel() {
-                waiting.complete(-ECANCELED.0, true)
+                waiting.complete(-ECANCELED.0)
             } else {
                 let res = if waiting.vector {
                     waiting.unqueue().map_or(0, |index| index as i32)
                 } else {
                     0
                 };
-                waiting.complete(res, false)
+                waiting.complete(res)
             };
             add_work(polls, &file, ring, inbox, None, work);
         }

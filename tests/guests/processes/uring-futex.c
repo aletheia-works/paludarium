@@ -1,8 +1,9 @@
 /* IORING_OP_FUTEX_WAIT, _FUTEX_WAKE and _FUTEX_WAITV: a wait completes
  * once a wake, of the ring or of the futex call, takes it; a vector gives
  * the index of the word woken; the checks of each; a cancellation; and the
- * waits of a thread that exits. A cancelled wait's link, which Linux master
- * fails and 7.0 does not, is left to the unit tests. */
+ * private waits of a thread that exits. Where Linux master and 7.0 differ,
+ * the unit tests pin 7.0's behaviour: a cancelled wait's link, a second wake
+ * of a woken vector, and a lone thread's exit with a shared wait. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -274,6 +275,14 @@ int main(int argc, char **argv) {
     one("waitv", waitv(4), 0);
     one("cancel-waitv", cancel(4), 2);
     wake("cancel-waitv-call", &other, 1);
+    /* IORING_ASYNC_CANCEL_ALL: the futex waits one search found count once
+     * (io_cancel_remove gives their count to __io_async_cancel's loop). */
+    struct sqe cancel_all = cancel(1);
+    cancel_all.op_flags = 1;
+    one("wait", wait, 0);
+    one("wait", wait, 0);
+    one("cancel-all", cancel_all, 3);
+    wake("cancel-all-call", &word, 2);
     /* One a wake took is not cancelled, and completes as it would. */
     struct sqe cancel_waitv = cancel(4), cancel_wait = cancel(1);
     one("waitv", waitv(4), 0);

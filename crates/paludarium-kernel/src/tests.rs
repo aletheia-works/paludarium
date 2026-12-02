@@ -10181,34 +10181,44 @@ mod io_uring {
         f.mem.write_u64(GuestAddr(list), 4).unwrap();
         assert_eq!(submit(&mut f, &[waitv]), [(4, -11)]);
         f.mem.write_u64(GuestAddr(list), 3).unwrap();
-        // A cancellation takes a wait from its queue, which fails with
-        // ECANCELED, failing its link and posting with
-        // IOSQE_CQE_SKIP_SUCCESS (Linux master's 9a7cbe50dd95).
+        // A cancellation gives 1 (`io_cancel_remove`'s count) and takes a
+        // wait from its queue, which completes with ECANCELED without
+        // failing its link, so IOSQE_CQE_SKIP_SUCCESS skips it, as Linux
+        // 7.0 has it (master's 9a7cbe50dd95 fails it).
         let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
         assert_eq!(submit(&mut f, &[wait]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
         assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, -2)]);
         let mut linked = wait;
         linked[1] = LINK;
         assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125), (5, -125)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, 0)]);
         let mut skipped = wait;
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1)]);
         assert_eq!(submit(&mut f, &[waitv]), []);
-        assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 0), (4, -125)]);
+        assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 1), (4, -125)]);
+        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
+        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        assert_eq!(submit(&mut f, &[wait, wait]), []);
+        let all = with(cancel(1), 28, &1u32.to_le_bytes());
+        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        assert_eq!(f.ret(202, &[word, 1 | 128, 2]), 0);
         assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
-        // A wake that finds another word of a woken vector takes it from its
-        // queue too (Linux master's 7faaa6812aba), and the vector gives the
-        // last index woken.
+        // A wake that finds another word of a woken vector counts it and
+        // leaves it queued until the vector completes, with the index of the
+        // word its first wake took, as Linux 7.0's `io_futex_wakev_fn` has
+        // it (master's 7faaa6812aba takes it from its queue).
         assert_eq!(submit(&mut f, &[waitv]), []);
         let wake_other = fx(WAKE, 7, other, 1, u64::from(u32::MAX));
+        let wake_again = fx(WAKE, 8, word, 1, u64::from(u32::MAX));
         assert_eq!(
-            submit(&mut f, &[wake, wake_other]),
-            [(2, 1), (7, 1), (4, 1)]
+            submit(&mut f, &[wake_other, wake, wake_again]),
+            [(7, 1), (2, 1), (8, 1), (4, 0)]
         );
+        assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
         // One a wake took is not cancelled, and completes as it would.
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(
@@ -10228,6 +10238,26 @@ mod io_uring {
         assert_eq!(
             submit(&mut f, &[differs, sqe(NOP, 5)]),
             [(1, -11), (5, -125)]
+        );
+    }
+
+    /// A thread that exits alone cancels its futex waits, a shared word's
+    /// too, as Linux 7.0 tracks every one as inflight (master's
+    /// 4d327bbd1cd2 cancels only those on a private word).
+    #[test]
+    fn a_thread_that_exits_cancels_its_futex_waits() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let word = DATA + 0x100;
+        f.mem.write(GuestAddr(word), &7u32.to_le_bytes()).unwrap();
+        // FUTEX2_SIZE_U32, shared.
+        let e = with(sqe(51, 1), 4, &2u32.to_le_bytes());
+        let e = with(e, 8, &7u64.to_le_bytes());
+        let e = with(e, 16, &word.to_le_bytes());
+        let wait = with(e, 48, &u64::from(u32::MAX).to_le_bytes());
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &wait, false),
+            [(1, -125)]
         );
     }
 

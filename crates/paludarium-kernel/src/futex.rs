@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 /// What a futex word is told apart by, as Linux's `futex_key`: a word in
@@ -46,6 +46,9 @@ pub(crate) struct Waiter {
     /// The queue it waits in, which a requeue changes; read and written
     /// only under the queues' lock.
     key: Mutex<Key>,
+    /// What every word of an io_uring vector shares, which its first wake
+    /// takes (`io_futexv_claim`), or none for a call's waiter.
+    claim: Option<Arc<AtomicBool>>,
 }
 impl Waiter {
     fn key(&self) -> Key {
@@ -126,6 +129,15 @@ fn checked_key(
 /// Wakes waiters of `key` in the order they came, those whose bits meet
 /// `mask`, until `count` are woken: one at least, as Linux counts a wake
 /// before it compares.
+/// Whether a wake that found `waiter` takes it: every waiter but the word of
+/// an io_uring vector another wake took, which Linux 7.0's
+/// `io_futex_wakev_fn` counts and leaves queued.
+fn takes(waiter: &Waiter) -> bool {
+    waiter
+        .claim
+        .as_ref()
+        .is_none_or(|claim| !claim.swap(true, Ordering::SeqCst))
+}
 fn wake_queue(
     queues: &mut BTreeMap<Key, Vec<Arc<Waiter>>>,
     key: Key,
@@ -137,11 +149,14 @@ fn wake_queue(
     if let Some(queue) = queues.get_mut(&key) {
         queue.retain(|waiter| {
             if !done && waiter.mask & mask != 0 {
-                waiter.state.store(1, Ordering::SeqCst);
-                waiter.token.notify();
+                let taken = takes(waiter);
+                if taken {
+                    waiter.state.store(1, Ordering::SeqCst);
+                    waiter.token.notify();
+                }
                 woke += 1;
                 done = woke >= count;
-                false
+                !taken
             } else {
                 true
             }
@@ -261,6 +276,23 @@ impl Futexes {
         mem: &AddressSpace,
         words: &[Word],
     ) -> Result<Vec<Arc<Waiter>>, Errno> {
+        self.register_words(mem, words, None)
+    }
+    /// [`Self::register_all`] for an io_uring vector, whose words share a
+    /// claim that the first wake of any of them takes.
+    pub fn register_vector(
+        &self,
+        mem: &AddressSpace,
+        words: &[Word],
+    ) -> Result<Vec<Arc<Waiter>>, Errno> {
+        self.register_words(mem, words, Some(Arc::default()))
+    }
+    fn register_words(
+        &self,
+        mem: &AddressSpace,
+        words: &[Word],
+        claim: Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<Arc<Waiter>>, Errno> {
         let (keys, mut queues) = 'retry: loop {
             let keys = words
                 .iter()
@@ -289,6 +321,7 @@ impl Futexes {
                     state: AtomicU32::new(0),
                     mask: word.mask,
                     key: Mutex::new(key),
+                    claim: claim.clone(),
                 });
                 queues.entry(key).or_default().push(waiter.clone());
                 waiter
@@ -414,8 +447,12 @@ impl Futexes {
             }
             taken += 1;
             if taken <= wake {
-                waiter.state.store(1, Ordering::SeqCst);
-                waiter.token.notify();
+                if takes(&waiter) {
+                    waiter.state.store(1, Ordering::SeqCst);
+                    waiter.token.notify();
+                } else {
+                    kept.push(waiter);
+                }
             } else if first == second {
                 // `requeue_futex` leaves a waiter in place in its own bucket.
                 kept.push(waiter);

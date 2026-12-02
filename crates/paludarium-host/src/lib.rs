@@ -1102,10 +1102,8 @@ mod ignored_tests {
         // SAFETY: as above.
         unsafe { libc::signal(libc::SIGURG, old) };
         assert_ne!(ignored & 1 << (23 - 1), 0);
-        // SIGPIPE as the test program started, not as Rust's runtime set it.
-        assert_eq!(
-            ignored & 1 << (13 - 1) != 0,
-            super::SIGPIPE_IGNORED_AT_START.load(std::sync::atomic::Ordering::SeqCst)
-        );
+        // SIGPIPE comes from the record its initialiser made, which only a
+        // program started with it ignored can show: the command's tests
+        // (`the_guest_starts_with_sigpipe_as_the_command_did`) do.
     }
 }

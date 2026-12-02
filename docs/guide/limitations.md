@@ -1375,9 +1375,8 @@ verified.
   Capabilities are not checked here, so the options that need
   `CAP_NET_ADMIN` (`SO_DEBUG`, `SO_SNDBUFFORCE`, …) are set as for root.
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
-  signal starts ignored, where on Linux the first program starts with those
-  it was started with ignored still ignored, as it does on Linux and macOS
-  hosts.
+  signal starts ignored, where Linux's `execve` keeps the ones the program
+  was started with ignored.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

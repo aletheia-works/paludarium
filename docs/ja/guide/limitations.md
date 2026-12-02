@@ -1131,8 +1131,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここではケーパビリティを確かめないので、`CAP_NET_ADMIN` の要るオプション
   （`SO_DEBUG`、`SO_SNDBUFFORCE` など）も root と同じく設定できます。
 - **起動時に無視するシグナル**：WebAssembly と Windows のホストでは、無視した状態で始める
-  シグナルはありません。Linux では、最初のプログラムは起動したときに無視していたシグナルを
-  無視したまま始め、Linux と macOS のホストでもそうなります。
+  シグナルはありません。Linux の `execve` は、プログラムが起動したときに無視していたシグナルを
+  無視したまま残します。
 - **通知パイプ**：ウォッチキューはないので、`O_NOTIFICATION_PIPE` を付けた `pipe2` と
   io_uring の `IORING_OP_PIPE` は `EINVAL` です。`CONFIG_WATCH_QUEUE` 付きでビルドした Linux は、
   鍵とデバイスの通知が投稿されるパイプを作ります。

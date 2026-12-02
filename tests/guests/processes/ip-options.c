@@ -825,6 +825,15 @@ static int recverr_rows(void) {
     queued(s, 64, 256, "the local one");
     pending(s, "after the local one");
     queued(s, 64, 256, "the ICMP one");
+    /* A local error after an ICMP one is no pending error once the ICMP
+       one is taken: only an ICMP one is followed. */
+    printf("refused: sent=%ld\n", send_to(s, AF_INET, "127.0.0.8", 9, 1));
+    pending(s, "refused");
+    printf("then too long: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65508));
+    queued(s, 64, 256, "the ICMP one");
+    pending(s, "after the ICMP one");
+    queued(s, 64, 256, "the local one");
+    pending(s, "after the local one");
     close(s);
 
     printf("IPv4, connected\n");

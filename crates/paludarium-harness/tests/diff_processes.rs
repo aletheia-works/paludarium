@@ -1413,6 +1413,10 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_unicast_if => ("veth-unicast-if", "veth-unicast-if", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_unreachable => ("veth-unreachable", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_unreachable6 => ("veth-unreachable6", "veth-icmp6-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_use_neigh => ("veth-use-neigh", "veth-use-neigh", root),
         vfork_exec => ("vfork-exec", "process"),
         vfork_exit => ("vfork-exit", "process"),

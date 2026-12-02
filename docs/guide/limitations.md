@@ -1759,7 +1759,11 @@ verified.
   wait yet: an absolute time on the monotonic or boot-time clock, for
   `clock_nanosleep`, `timer_settime`, `timerfd_settime` or a `futex` wait,
   is taken on the first namespace's clocks, where Linux takes it on the
-  waiter's. The first PID namespace's `pid_max` starts at 4194304,
+  waiter's. The monotonic and boot-time clocks start near 0 when the
+  emulator starts (in WebAssembly, when the page or worker running it
+  started), where Linux's count from the machine's boot, so a negative
+  offset larger than the time since then moves a clock below 0 and is
+  `ERANGE`, where Linux takes it. The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task

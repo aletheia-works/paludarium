@@ -5024,7 +5024,9 @@ kernel.
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
   thread, numbered in the PID namespace of the proc mount, and `ClockID:`
-  the clock ID given (a CPU clock's negative one too). A periodic timer whose
+  the clock ID given (a CPU clock's negative one too; `CLOCK_PROCESS_CPUTIME_ID`
+  and `CLOCK_THREAD_CPUTIME_ID` show as the caller's own CPU clocks, -6 and
+  -2, as Linux's `timer_create` stores them). A periodic timer whose
   signal is set aside as ignored (Linux's `ignored_posix_timers`) is still
   listed, as on Linux.
 

@@ -4275,7 +4275,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`sigev_value` を 16 桁の 16 進で。`sigevent` がなければ `SIGALRM` とタイマーの ID）、
   `notify:` に `signal`、`none`、`thread` のいずれかと、`/pid.` にプロセス、`SIGEV_THREAD_ID`
   なら `/tid.` にスレッド（proc マウントの PID 名前空間での番号）、`ClockID:` に与えられた
-  クロックの ID（CPU クロックの負の ID も）です。シグナルが無視されるとして脇に置かれた
+  クロックの ID（CPU クロックの負の ID も。`CLOCK_PROCESS_CPUTIME_ID` と
+  `CLOCK_THREAD_CPUTIME_ID` は、Linux の `timer_create` が記録するとおり、呼んだプロセスと
+  スレッド自身の CPU クロック -6 と -2 になります）です。シグナルが無視されるとして脇に置かれた
   周期タイマー（Linux の `ignored_posix_timers`）も、Linux と同じく並びます。
 
 - プロセスの `timerslack_ns`（0666）は、リーダーのスレッドのタイマーのゆとり（ナノ秒）で、

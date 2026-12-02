@@ -19284,7 +19284,9 @@ static int madvise_lazy_case(void) {
 /* The proc-timers case: /proc/self/timers lists the process's POSIX
    timers, newest first, as Linux's show_timer writes them: the ID (handed
    out from 0), the signal and value as given (sival_ptr in 16 hex
-   digits), how it notifies and whom, and the clock ID as given. The
+   digits), how it notifies and whom, and the clock ID as given, but
+   CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID, which show as the
+   caller's own CPU clocks (-6 and -2). The
    timers are made with the system call itself, as the C library makes
    SIGEV_THREAD timers of its own. A deleted timer is gone, and a periodic
    one whose signal is ignored as it fires, set aside on
@@ -19303,8 +19305,10 @@ static void pt_show(const char *label) {
     for (char *line = text; *line;) {
         char *end = strchr(line, '\n');
         if (!end) break;
+        *end = 0;
         char *dot = strstr(line, "pid.") ? strstr(line, "pid.") : strstr(line, "tid.");
-        if (dot && dot < end && (!strncmp(dot, self, strlen(self)) || !strncmp(dot, thread, strlen(thread))))
+        *end = '\n';
+        if (dot && (!strncmp(dot, self, strlen(self)) || !strncmp(dot, thread, strlen(thread))))
             printf("  %.*s%.4sself\n", (int)(dot - line), line, dot);
         else
             printf("  %.*s\n", (int)(end - line), line);

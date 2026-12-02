@@ -2709,7 +2709,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   持って始まり、新しい名前空間のユーザー名前空間がほかのものならそれをロックします
   （`lock_mnt_tree`）。その中の `mount` と `umount2` は、その名前空間のマウントだけを変え
   ます。スレッドのルートと作業ディレクトリは同じパスのまま写しの上に移ります。新しい time 名前空間は、スレッドの子が入るものです。メモリーを共有しない子は
-  それに入り、スレッドもプログラムを実行するとそれに入ります。`clone` は、Linux と同じく
+  それに入り、スレッドもプログラムを実行するとそれに入ります。新しい time 名前空間は、作った元の
+  名前空間のオフセットを持って始まります。`/proc/<pid>/timens_offsets` は、プロセスの子が入る
+  名前空間のオフセットを示し、タスクが入るまではそれを設定します（入った後は `EACCES`）。書くのは
+  時計（`monotonic` か `1`、`boottime` か `7`）と秒とナノ秒の行を 2 行までで、名前空間を持つ
+  ユーザーの名前空間での `CAP_SYS_TIME` が要ります（`EPERM`）。行になっていなければ `EINVAL`、
+  時計が 0 より前か `KTIME_MAX` の半分より後になるなら `ERANGE` です。タスクが読む単調時計
+  （coarse と raw も）と起動時刻の時計は、その名前空間のオフセットだけ動き、そのタスクが読む
+  `/proc/uptime`、`sysinfo` の稼働時間、`/proc/<pid>/stat` の開始時刻も同じです。実時間の時計は
+  動きません。`clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の
@@ -4082,7 +4090,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
-  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
+  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
@@ -4187,12 +4195,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`、`timens_offsets`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の
@@ -4230,7 +4238,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じで（ダンプできないプロセスのディレクトリ（0555）もそのプロセスのものです）、開くときは Linux の `generic_permission` と同じく、ほかの何よりも先に通常の
   ファイルのモードをその持ち主に対して確かめます（`EACCES`）。書き込むには、`comm`、
   `oom_adj`、`oom_score_adj`、`loginuid`、`coredump_filter`、`uid_map`、`gid_map`、`projid_map`、
-  `setgroups`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
+  `setgroups`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
   `auxv`、`pagemap`、`mem` を読むには持ち主か `CAP_DAC_OVERRIDE` が要ります。開いたものの `fstat` は、
   このプロセス自身のもの（前述）と同じく持ち主を示します。`statm` と `limits` は、Linux と同じく誰でも読めます。
   `fd` そのものを読むことと中を探すことは、Linux の

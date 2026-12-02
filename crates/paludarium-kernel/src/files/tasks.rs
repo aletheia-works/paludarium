@@ -525,8 +525,9 @@ fn text(
 
 /// `stat` of the task, which shows a reader where its memory is only if
 /// Linux's `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` lets it read the
-/// task (`permitted`), as `do_task_stat` decides at each read.
-fn render_stat(task: &Task, permitted: bool) -> Vec<u8> {
+/// task (`permitted`), as `do_task_stat` decides at each read. Its start
+/// time is in the reader's time namespace, `boottime` its boot-time offset.
+fn render_stat(task: &Task, permitted: bool, boottime: i64) -> Vec<u8> {
     let (ignored, caught) = task.handled();
     let (arguments, environment) = task.string_ranges();
     let (virtual_size, start_brk) = task
@@ -574,7 +575,12 @@ fn render_stat(task: &Task, permitted: bool) -> Vec<u8> {
             task.view.group.process_faults()
         },
         children_faults: task.view.group.children_faults(),
-        started: task.view.group.started(task.tid).unwrap_or(0),
+        started: task
+            .view
+            .group
+            .started(task.tid)
+            .unwrap_or(0)
+            .saturating_add_signed(boottime),
         resident: task
             .memory()
             .and_then(paludarium_mmu::MemoryView::resident_pages)
@@ -1209,6 +1215,154 @@ pub(super) fn timer_slack(
     });
     std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner).writing(writer))
 }
+/// `timens_offsets` of the process: the offsets of the time namespace its
+/// children take (`time_for_children`), as `unshare(CLONE_NEWTIME)` makes
+/// one to set them in before a task enters it. A read shows each clock's,
+/// `monotonic` then `boottime`, as `%-10s %10lld %9ld`. A write takes one or
+/// two lines of a clock (by name, or `1` or `7`), whole seconds and
+/// nanoseconds below a second (`EINVAL` else), and needs the opener to have
+/// `CAP_SYS_TIME` in the user namespace that owns the time namespace
+/// (`EPERM`); `EACCES` once a task has entered it; `ERANGE` for an offset
+/// that would put that clock in the namespace now below 0 or above half of
+/// `KTIME_SEC_MAX` seconds. It takes all that is written. `ESRCH` once the
+/// process has been reaped.
+pub(super) fn timens_offsets(
+    c: &Context<'_>,
+    task: &Task,
+    (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
+) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
+    let (weak, which) = at_read(c.processes, task);
+    let (_, tid, _) = which;
+    let namespace = move |now: &AtRead| now.view.group.namespaces(tid).time_for_children.clone();
+    let text: crate::proc::Text = {
+        let weak = weak.clone();
+        std::sync::Arc::new(move || {
+            let now = AtRead::find(&weak, which)?;
+            let (monotonic, boottime) = namespace(&now).offsets.get();
+            let line = |name: &str, offset: i64| {
+                let seconds = offset.div_euclid(1_000_000_000);
+                let nanoseconds = offset.rem_euclid(1_000_000_000);
+                format!("{name:<10} {seconds:>10} {nanoseconds:>9}\n")
+            };
+            Ok((line("monotonic", monotonic) + &line("boottime", boottime)).into_bytes())
+        })
+    };
+    let creds = c.process.credentials.clone();
+    let host = std::sync::Arc::clone(c.shared_host);
+    let writer: crate::seq::Writer = Box::new(move |bytes, position| {
+        // One write from the start, shorter than a page.
+        if position != 0 || bytes.len() >= 4096 {
+            return Err(Errno::EINVAL);
+        }
+        let (offsets, taken) = parse_timens_offsets(bytes)?;
+        let now = AtRead::find(&weak, which)?;
+        let target = namespace(&now);
+        if !creds.capable_in(crate::credentials::CAP_SYS_TIME, target.owner()) {
+            return Err(Errno::EPERM);
+        }
+        // The host never suspends: its boot time is its monotonic time.
+        let clock = i128::from(host.clock(paludarium_host::ClockId::Monotonic)?);
+        // KTIME_SEC_MAX: KTIME_MAX in whole seconds. Each offset, and the
+        // clock it moves, stay within it, the clock within half and not
+        // below 0.
+        const MOST: i128 = i64::MAX as i128 / 1_000_000_000;
+        for &(_, offset) in &offsets {
+            let seconds = offset.div_euclid(1_000_000_000);
+            let moved = (clock + offset).div_euclid(1_000_000_000);
+            if !(-MOST..=MOST).contains(&seconds) || !(0..=MOST / 2).contains(&moved) {
+                return Err(Errno(34)); // ERANGE
+            }
+        }
+        target.offsets.set(|(mut monotonic, mut boottime)| {
+            for (boot, offset) in offsets {
+                let offset = i64::try_from(offset).map_err(|_| Errno(34))?;
+                if boot {
+                    boottime = offset;
+                } else {
+                    monotonic = offset;
+                }
+            }
+            Ok((monotonic, boottime))
+        })?;
+        Ok((taken, position))
+    });
+    std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner).writing(writer))
+}
+/// The offsets a write of `timens_offsets` gives, and how much of it they
+/// take. Each line is a clock, `monotonic` or `1`, `boottime` or `7`, read
+/// as a word of at most nine bytes, then its offset in whole seconds and
+/// nanoseconds below a second, anything after them left; the two first
+/// lines are read, and the write takes no more. `EINVAL` for a line that
+/// is not one, an empty one included; the write ends at a NUL.
+fn parse_timens_offsets(bytes: &[u8]) -> Result<(Vec<(bool, i128)>, usize), Errno> {
+    let text = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    let mut offsets = Vec::new();
+    let mut start = 0;
+    loop {
+        let rest = &text[start..];
+        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
+            Some(end) => (
+                &rest[..end],
+                Some(start + end + 1).filter(|&n| n < text.len()),
+            ),
+            None => (rest, None),
+        };
+        offsets.push(parse_timens_offset(line).ok_or(Errno::EINVAL)?);
+        match next {
+            Some(next) if offsets.len() < 2 => start = next,
+            Some(next) => return Ok((offsets, next)),
+            None => return Ok((offsets, bytes.len())),
+        }
+    }
+}
+/// One line of a `timens_offsets` write: whether it is the boot-time
+/// clock's, and its offset in nanoseconds.
+fn parse_timens_offset(line: &[u8]) -> Option<(bool, i128)> {
+    let mut rest = line;
+    let skip = |rest: &mut &[u8]| {
+        while let [first, tail @ ..] = *rest
+            && first.is_ascii_whitespace()
+        {
+            *rest = tail;
+        }
+    };
+    let digits = |rest: &mut &[u8]| -> Option<i128> {
+        let count = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (number, tail) = rest.split_at(count);
+        *rest = tail;
+        (count > 0).then_some(())?;
+        number.iter().try_fold(0i128, |n, &d| {
+            n.checked_mul(10)?.checked_add(i128::from(d - b'0'))
+        })
+    };
+    skip(&mut rest);
+    let word = rest
+        .iter()
+        .take(9)
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    let (clock, tail) = rest.split_at(word);
+    rest = tail;
+    skip(&mut rest);
+    let negative = rest.first() == Some(&b'-');
+    if negative {
+        rest = &rest[1..];
+    }
+    let seconds = digits(&mut rest)?;
+    let seconds = if negative { -seconds } else { seconds };
+    i64::try_from(seconds).ok()?;
+    skip(&mut rest);
+    let nanoseconds = digits(&mut rest)?;
+    if nanoseconds >= 1_000_000_000 {
+        return None;
+    }
+    let boot = match clock {
+        b"monotonic" | b"1" => false,
+        b"boottime" | b"7" => true,
+        _ => return None,
+    };
+    Some((boot, seconds * 1_000_000_000 + nanoseconds))
+}
 /// `children` of a thread, as Linux's `children_seq_show` writes it when
 /// it is read: the PID of each process the thread made, as `fork` puts it
 /// on the thread's list of children, each with a space after it, until it
@@ -1341,13 +1495,19 @@ pub(super) fn stat_file(
     let text: crate::proc::Text = std::sync::Arc::new(move || {
         crate::proc_mounts::viewing(seen.clone(), || {
             let now = AtRead::find(&processes, which)?;
-            let (_, reader) = crate::proc::caller();
+            let (reader_pid, reader) = crate::proc::caller();
             let permitted = now.may_read();
             let AtRead {
                 processes, view, ..
             } = now;
+            let boottime = crate::namespaces::time_offsets(|| {
+                processes
+                    .view(reader_pid)
+                    .map_or_else(Default::default, |own| own.group.namespaces(reader))
+            })
+            .1;
             let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-            Ok(render_stat(&task, permitted))
+            Ok(render_stat(&task, permitted, boottime))
         })
     });
     std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner))
@@ -1384,6 +1544,7 @@ pub(super) fn at_read_file(
         TaskEntry::Stat => stat_file(c.processes, task, flags, stat, owner),
         TaskEntry::Environ => environ_file(task, flags, stat, owner),
         TaskEntry::TimerSlack => timer_slack(c.processes, task, (flags, stat, owner)),
+        TaskEntry::TimensOffsets => timens_offsets(c, task, (flags, stat, owner)),
         TaskEntry::Children => children(c.processes, task, (flags, stat, owner)),
         _ if made_at_read(entry) => text_file(c, task, entry, flags, stat, owner),
         _ => return None,
@@ -1758,6 +1919,7 @@ pub(super) fn stat(
         | TaskEntry::Comm
         | TaskEntry::Oom(crate::proc::OomFile::Adj | crate::proc::OomFile::ScoreAdj)
         | TaskEntry::CoredumpFilter
+        | TaskEntry::TimensOffsets
         | TaskEntry::LoginUid => FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(0)
@@ -1855,6 +2017,7 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                                 | b"coredump_filter"
                                 | b"timers"
                                 | b"timerslack_ns"
+                                | b"timens_offsets"
                         )
                     } else {
                         *name != b"children"

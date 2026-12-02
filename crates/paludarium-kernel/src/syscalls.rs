@@ -599,10 +599,29 @@ fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
         GuestClock::OtherThreadCpu(tid) => c.group.thread_cpu(tid).ok_or(Errno::EINVAL),
     }
 }
+/// The offset the calling thread's time namespace adds to clock `id`, a
+/// `clockid_t`: its monotonic one to `CLOCK_MONOTONIC`, `_RAW` and
+/// `_COARSE`, its boot-time one to `CLOCK_BOOTTIME` and `_ALARM`, and none
+/// to any other clock, as Linux's `timens_add_monotonic` and
+/// `timens_add_boottime` (`CLOCK_REALTIME` is the system's).
+fn time_offset(c: &Context<'_>, id: u64) -> i64 {
+    let (monotonic, boottime) = crate::namespaces::time_offsets(|| c.group.namespaces(c.tid));
+    match id as u32 as i32 {
+        1 | 4 | 6 => monotonic,
+        7 | 9 => boottime,
+        _ => 0,
+    }
+}
+/// The boot-time offset of the calling thread's time namespace, which
+/// `/proc/uptime`, `sysinfo` and the start times of `/proc/<pid>/stat` add.
+pub(crate) fn boottime_offset(c: &Context<'_>) -> i64 {
+    time_offset(c, 7)
+}
 fn sys_clock_gettime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    let offset = time_offset(c, a[0]);
     let result = guest_clock(c, a[0], true)
         .and_then(|clock| read_clock(c, clock))
-        .and_then(|value| write_timespec(c.mem, a[1], value));
+        .and_then(|value| write_timespec(c.mem, a[1], value.saturating_add_signed(offset)));
     match result {
         Ok(()) => ok(0),
         Err(e) => err(e),
@@ -5316,9 +5335,12 @@ fn sys_times(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// memory is a fixed [`SYSINFO_RAM`] with nothing used and no swap, the load
 /// averages are 0 and `procs` counts this process's threads.
 fn sys_sysinfo(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    // Rounded up to a whole second, as Linux's do_sysinfo rounds it.
+    // Rounded up to a whole second, as Linux's do_sysinfo rounds it, in the
+    // caller's time namespace.
     let uptime = match c.host.clock(ClockId::Monotonic) {
-        Ok(ns) => ns.div_ceil(1_000_000_000),
+        Ok(ns) => ns
+            .saturating_add_signed(boottime_offset(c))
+            .div_ceil(1_000_000_000),
         Err(e) => return err(e),
     };
     let mut info = [0u8; 112];

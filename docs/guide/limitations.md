@@ -1754,9 +1754,12 @@ verified.
   message queues and the POSIX message queues of an IPC namespace and the
   mounts of a mount namespace: there are no control groups, so
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
-  cgroup namespace it is in, and there is no
-  `/proc/<pid>/timens_offsets` for a time namespace, whose clocks are the
-  first one's. The first PID namespace's `pid_max` starts at 4194304,
+  cgroup namespace it is in. A time namespace's offsets
+  (`/proc/<pid>/timens_offsets`) move the clocks its tasks read, but no
+  wait yet: an absolute time on the monotonic or boot-time clock, for
+  `clock_nanosleep`, `timer_settime`, `timerfd_settime` or a `futex` wait,
+  is taken on the first namespace's clocks, where Linux takes it on the
+  waiter's. The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task

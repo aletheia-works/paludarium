@@ -3156,7 +3156,18 @@ kernel.
   `mount` and `umount2` in it change its mounts alone; the thread's root and
   working directory stay at their paths, on the copies. A new time namespace is the one
   the thread's children enter: a child that does not share its memory
-  enters it, and so does the thread when it runs a program. `clone` refuses
+  enters it, and so does the thread when it runs a program. It starts with
+  the offsets of the namespace it was made from, which
+  `/proc/<pid>/timens_offsets` shows for the namespace the process's
+  children enter and sets there until a task enters it (`EACCES` from
+  then): up to two lines of a clock, `monotonic` or `1`, `boottime` or
+  `7`, its seconds and its nanoseconds, with `CAP_SYS_TIME` in the user
+  namespace that owns it (`EPERM`), `EINVAL` for a line that is not one
+  and `ERANGE` for a clock moved below 0 or past half of `KTIME_MAX`. A
+  task's monotonic (and its coarse and raw) and boot-time clocks read
+  moved by its namespace's offsets, and so do `/proc/uptime`, `sysinfo`'s
+  uptime and the start times in `/proc/<pid>/stat` it reads; the
+  real-time clock does not move. `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as
@@ -4794,7 +4805,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -4924,13 +4935,13 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
   reaped, whatever a mounted host `/proc` holds. `task` lists the threads of
   the process, and `/proc/<pid>/task/<tid>` (the reader's own threads too)
-  has the same files but `task`, `map_files`, `coredump_filter`, `timers` and `timerslack_ns`, and
+  has the same files but `task`, `map_files`, `coredump_filter`, `timers`, `timerslack_ns` and `timens_offsets`, and
   `children` too, of that thread: its name, its signal masks,
   its ID as `Pid` with the process's as `Tgid`, its own credentials (the
   process's `status`, `/proc/self/status` too, shows the leader's, as Linux's
@@ -4974,7 +4985,7 @@ kernel.
   file's mode for that owner before anything else, as Linux's
   `generic_permission` does (`EACCES`): writing needs `CAP_DAC_OVERRIDE`
   but for `comm`, `oom_adj`, `oom_score_adj`, `loginuid`, `coredump_filter`,
-  `uid_map`, `gid_map`, `projid_map` and `setgroups` (0644) and `timerslack_ns`
+  `uid_map`, `gid_map`, `projid_map`, `setgroups` and `timens_offsets` (0644) and `timerslack_ns`
   (0666), and
   reading `environ`, `auxv`, `pagemap` or `mem` needs the owner or
   `CAP_DAC_OVERRIDE`. `fstat` of an opened one shows the owner as this

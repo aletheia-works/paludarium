@@ -123,7 +123,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 43] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 44] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -135,6 +135,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 43] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"timens_offsets", 8),
     (b"comm", 8),
     (b"syscall", 8),
     (b"cmdline", 8),
@@ -171,7 +172,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 43] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 44] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 45] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -183,6 +184,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 44] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"timens_offsets", 8),
     (b"comm", 8),
     (b"syscall", 8),
     (b"cmdline", 8),
@@ -308,6 +310,8 @@ pub(crate) enum TaskEntry {
     /// namespace.
     IdMap(crate::users::Ids),
     Setgroups,
+    /// `timens_offsets`, of the time namespace the process's children take.
+    TimensOffsets,
     /// A name paludarium does not have there.
     Missing,
 }
@@ -395,6 +399,7 @@ pub(crate) fn task_path(
         b"gid_map" => TaskEntry::IdMap(crate::users::Ids::Group),
         b"projid_map" => TaskEntry::IdMap(crate::users::Ids::Project),
         b"setgroups" => TaskEntry::Setgroups,
+        b"timens_offsets" => TaskEntry::TimensOffsets,
         _ => TaskEntry::Missing,
     };
     // An entry of the task's directory, a link of its `ns` or `fd`, or a
@@ -452,20 +457,22 @@ pub(crate) fn task_path(
             | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
             | b"syscall" | b"mem" | b"oom_score" | b"oom_adj" | b"oom_score_adj"
             | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid" | b"timerslack_ns"
-            | b"timers" | b"children",
+            | b"timers" | b"children" | b"timens_offsets",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
         _ => (None, entry(&parts)),
     };
-    // A thread's directory has no `map_files`, `coredump_filter`, `timers`
-    // and `timerslack_ns` (`tid_base_stuff`), and only it has `children`.
+    // A thread's directory has no `map_files`, `coredump_filter`, `timers`,
+    // `timerslack_ns` and `timens_offsets` (`tid_base_stuff`), and only it
+    // has `children`.
     let entry = match entry {
         TaskEntry::MappedFiles
         | TaskEntry::MappedFile(..)
         | TaskEntry::CoredumpFilter
         | TaskEntry::Timers
         | TaskEntry::TimerSlack
+        | TaskEntry::TimensOffsets
             if tid.is_some() =>
         {
             TaskEntry::Missing

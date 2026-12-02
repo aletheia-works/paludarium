@@ -1169,6 +1169,8 @@ mod linux {
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),
         processes_time_calls => ("time-calls", "process"),
+        // Makes time namespaces, and its writes depend on CAP_SYS_TIME.
+        processes_time_offsets => ("time-offsets", "process", root),
         processes_time_set => ("time-set", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),

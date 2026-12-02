@@ -11059,10 +11059,12 @@ fn system_file(
         crate::proc::SystemEntry::Misc => crate::proc::render_misc(),
         crate::proc::SystemEntry::Swaps => crate::proc::SWAPS.to_vec(),
         crate::proc::SystemEntry::Version => crate::proc::render_version(),
+        // In the opener's time namespace.
         crate::proc::SystemEntry::Uptime => crate::proc::render_uptime(
             c.host
                 .clock(paludarium_host::ClockId::Monotonic)
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .saturating_add_signed(crate::syscalls::boottime_offset(c)),
         ),
         crate::proc::SystemEntry::Locks => {
             return Arc::new(crate::record_locks::proc_file(c, flags));

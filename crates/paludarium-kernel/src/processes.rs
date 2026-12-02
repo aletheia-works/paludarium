@@ -4037,6 +4037,7 @@ impl Kernel {
                 }
                 Kind::Cgroup => mine.cgroup = new,
                 Kind::Time => {
+                    new.offsets.freeze();
                     mine.time = new.clone();
                     mine.time_for_children = new;
                 }

@@ -1514,8 +1514,8 @@ impl Ring {
 
     /// Linux's `io_init_req` and the operation's `prep`: the checks of the
     /// entry, then its operation's own.
-    /// `too_wide`: a 128-byte operation that has no room
-    /// ([`submit`]).
+    ///
+    /// `too_wide` is a 128-byte operation that has no room ([`submit`]).
     fn prepare(&self, state: &mut State, sqe: &[u8], too_wide: bool) -> Request {
         let opcode = sqe[0];
         let flags = sqe[1];
@@ -4005,7 +4005,9 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
         // A 128-byte operation (`is_128`) in a ring of 64-byte entries
         // takes this one and the next, with `IORING_SETUP_SQE_MIXED`, if
         // the submission has it and it does not wrap; else it is `EINVAL`
-        // (`io_init_req`).
+        // (`io_init_req`). As there, the entry the array names must not be
+        // the last, and the operation skips the next slot of the array,
+        // whichever entry that slot names.
         let mut too_wide = false;
         if matches!(sqe[0], OP_NOP128 | OP_URING_CMD128) && ring.flags & SETUP_SQE128 == 0 {
             if ring.flags & SETUP_SQE_MIXED == 0 || left < 2 || index >= ring.sq_entries - 1 {

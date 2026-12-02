@@ -220,6 +220,28 @@ static void submissions(void) {
     printf(" then=%ld", enter(&r, 1, 0));
     reap(&r, "");
     done(&r);
+
+    /* The array names the operation's first entry, and the next slot of the
+     * array goes with it, whichever entry that slot names: the NOP of entry
+     * 0 never runs. */
+    if (setup(&r, 4, IORING_SETUP_SQE_MIXED, 0)) return;
+    e = nop(IORING_OP_NOP128, 6);
+    memcpy(r.sqes + 128, &e, sizeof e);
+    e = nop(IORING_OP_NOP, 7);
+    memcpy(r.sqes, &e, sizeof e);
+    e = nop(IORING_OP_NOP, 8);
+    memcpy(r.sqes + 64, &e, sizeof e);
+    {
+        uint32_t *array = (uint32_t *)(r.rings + r.p.sq_off.array);
+        array[0] = 2;
+        array[1] = 0;
+        array[2] = 1;
+    }
+    __atomic_store_n(at(&r, r.p.sq_off.tail), 3, __ATOMIC_RELEASE);
+    printf("mixed-array submitted=%ld", enter(&r, 3, 2));
+    printf(" head=%u", *at(&r, r.p.sq_off.head));
+    reap(&r, "");
+    done(&r);
 }
 
 static void completions(void) {

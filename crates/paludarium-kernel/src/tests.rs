@@ -6029,6 +6029,26 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 1);
         assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
         assert_eq!(reap(&mut f, &r), [(4, -22), (5, 0)]);
+        // The array names the operation's first entry, and the next slot of
+        // the array goes with it, whichever entry that slot names: here
+        // the NOP of entry 0 never runs.
+        let r = ring_of(&mut f, 1 << 19);
+        f.mem.write(GuestAddr(r.sqes + 128), &sqe(63, 8)).unwrap();
+        f.mem.write(GuestAddr(r.sqes), &sqe(0, 9)).unwrap();
+        f.mem.write(GuestAddr(r.sqes + 64), &sqe(0, 10)).unwrap();
+        for (slot, index) in [2u32, 0, 1].into_iter().enumerate() {
+            f.mem
+                .write(
+                    GuestAddr(r.array + r.rings + 4 * slot as u64),
+                    &index.to_le_bytes(),
+                )
+                .unwrap();
+        }
+        f.mem
+            .write(GuestAddr(r.rings + 4), &3u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 3);
+        assert_eq!(reap(&mut f, &r), [(8, 0), (10, 0)]);
         // `IORING_OP_URING_CMD128` takes two as well, though it does not
         // run here; its failure ends the submission, which counts both.
         let r = ring_of(&mut f, 1 << 19);

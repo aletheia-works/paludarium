@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,13 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* <linux/errqueue.h>'s, which the guests' headers do not have. */
+struct sock_extended_err {
+    unsigned int ee_errno;
+    unsigned char ee_origin, ee_type, ee_code, ee_pad;
+    unsigned int ee_info, ee_data;
+};
 
 static long result(long r) { return r < 0 ? -errno : r; }
 static void sized(int fd, int option, const unsigned char *bytes, socklen_t len) {
@@ -611,12 +619,271 @@ static int pktinfo_rows(void) {
     return 0;
 }
 
+/* ip-recverr: the error queue, in a network namespace of its own with lo
+   up (so as root). With IP_RECVERR, ICMP's port unreachable for an IPv4
+   datagram is queued with what it holds of the payload, and is the
+   pending error of a socket not connected too (__udp4_lib_err); IPv6's
+   takes IPV6_RECVERR (__udp6_lib_err). MSG_ERRQUEUE takes the first,
+   never waiting: its payload, the destination it was sent to as the name,
+   and IP_RECVERR's or IPV6_RECVERR's sock_extended_err and offender, by
+   the socket's family (ip_recv_error, ipv6_recv_error); the pending
+   error then follows the next ICMP one. A datagram too long for any
+   packet queues a local EMSGSIZE, which is no pending error
+   (ip_local_error, ipv6_local_error). Turning the option off empties the
+   queue. */
+static void pollerr(int s, const char *label) {
+    struct pollfd p = {s, POLLIN, 0};
+    int n = poll(&p, 1, 1000);
+    printf("  %s: poll=%d revents=%#x\n", label, n, p.revents);
+}
+static void pending(int s, const char *label) {
+    int e = -1;
+    socklen_t len = sizeof e;
+    long r = result(getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &len));
+    printf("  %s: SO_ERROR=%ld %d\n", label, r, e);
+}
+static void named(const struct sockaddr_storage *a, socklen_t len) {
+    char b[INET6_ADDRSTRLEN];
+    if (len == 0) {
+        printf(" name=none");
+    } else if (a->ss_family == AF_INET) {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)a;
+        inet_ntop(AF_INET, &s->sin_addr, b, sizeof b);
+        printf(" name=%d %s:%d len=%u", s->sin_family, b, ntohs(s->sin_port), len);
+    } else {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)a;
+        inet_ntop(AF_INET6, &s->sin6_addr, b, sizeof b);
+        printf(" name=%d [%s]:%d flow=%u scope=%u len=%u", s->sin6_family, b, ntohs(s->sin6_port),
+               s->sin6_flowinfo, s->sin6_scope_id, len);
+    }
+}
+static void queued(int s, size_t size, socklen_t room, const char *label) {
+    static char data[4096];
+    char control[256];
+    memset(data, 0, sizeof data);
+    memset(control, 0xaa, sizeof control);
+    struct sockaddr_storage name;
+    memset(&name, 0xaa, sizeof name);
+    struct iovec iov = {data, size};
+    struct msghdr m = {.msg_name = &name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = room};
+    long n = result(recvmsg(s, &m, MSG_ERRQUEUE));
+    printf("  %s: recv=%ld", label, n);
+    if (n < 0) {
+        printf("\n");
+        return;
+    }
+    printf(" flags=%#x controllen=%zu", m.msg_flags, (size_t)m.msg_controllen);
+    named(&name, m.msg_namelen);
+    printf(" data=%.*s\n", n > 8 ? 8 : (int)n, data);
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        printf("    [%d %d len=%zu]", h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len);
+        if (h->cmsg_len >= CMSG_LEN(sizeof(struct sock_extended_err))) {
+            struct sock_extended_err e;
+            memcpy(&e, CMSG_DATA(h), sizeof e);
+            printf(" errno=%u origin=%u type=%u code=%u pad=%u info=%u data=%u", e.ee_errno, e.ee_origin,
+                   e.ee_type, e.ee_code, e.ee_pad, e.ee_info, e.ee_data);
+            size_t rest = h->cmsg_len - CMSG_LEN(sizeof e);
+            struct sockaddr_storage o;
+            memset(&o, 0, sizeof o);
+            memcpy(&o, CMSG_DATA(h) + sizeof e, rest < sizeof o ? rest : sizeof o);
+            printf(" offender");
+            if (o.ss_family == 0) {
+                const unsigned char *z = CMSG_DATA(h) + sizeof e;
+                int zero = 1;
+                for (size_t i = 0; i < rest; i++) zero &= z[i] == 0;
+                printf(" none zero=%d", zero);
+            } else {
+                named(&o, o.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+            }
+        }
+        printf("\n");
+    }
+}
+/* Sends `n` bytes of digits from `s` to `ip` at `port`. */
+static long send_to(int s, int family, const char *ip, int port, size_t n) {
+    static char bytes[70000];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = '0' + i % 10;
+    if (family == AF_INET) {
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(port)};
+        inet_pton(AF_INET, ip, &to.sin_addr);
+        return result(sendto(s, bytes, n, 0, (struct sockaddr *)&to, sizeof to));
+    }
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+    inet_pton(AF_INET6, ip, &to.sin6_addr);
+    return result(sendto(s, bytes, n, 0, (struct sockaddr *)&to, sizeof to));
+}
+static void plain_recv(int s, const char *label) {
+    char b[8];
+    printf("  %s: recv=%ld\n", label, result(recv(s, b, sizeof b, MSG_DONTWAIT)));
+}
+static int recverr_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    printf("options\n");
+    int d4 = socket(AF_INET, SOCK_DGRAM, 0), t4 = socket(AF_INET, SOCK_STREAM, 0);
+    int d6 = socket(AF_INET6, SOCK_DGRAM, 0), t6 = socket(AF_INET6, SOCK_STREAM, 0);
+    opt(d4, IPPROTO_IP, IP_RECVERR, 5, 4, "IP_RECVERR 5");
+    opt(d4, IPPROTO_IP, IP_RECVERR, 0, 1, "IP_RECVERR byte 0");
+    opt(d4, IPPROTO_IP, IP_RECVERR, 1, 1, "IP_RECVERR byte 1");
+    opt(t4, IPPROTO_IP, IP_RECVERR, 1, 4, "stream IP_RECVERR");
+    opt(d4, IPPROTO_IPV6, IPV6_RECVERR, 1, 4, "IPv4 socket's IPV6_RECVERR");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVERR, 3, 4, "IPV6_RECVERR 3");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVERR, 0, 1, "IPV6_RECVERR byte");
+    opt(d6, IPPROTO_IP, IP_RECVERR, 1, 4, "IPv6 socket's IP_RECVERR");
+    opt(t6, IPPROTO_IPV6, IPV6_RECVERR, 1, 4, "stream IPV6_RECVERR");
+    queued(t4, 8, 256, "stream MSG_ERRQUEUE");
+    char b[8];
+    printf("  stream recvfrom MSG_ERRQUEUE: %ld\n", result(recvfrom(t6, b, sizeof b, MSG_ERRQUEUE, NULL, NULL)));
+    close(d4);
+    close(t4);
+    close(d6);
+    close(t6);
+
+    printf("IPv4, not asked\n");
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("to 127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 3));
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    pending(s, "not connected");
+    close(s);
+
+    printf("IPv4, IP_RECVERR\n");
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("to 127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 3));
+    pollerr(s, "queued");
+    plain_recv(s, "a receive");
+    pollerr(s, "after the pending error");
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    queued(s, 64, 256, "again");
+    pollerr(s, "empty");
+    /* Each refusal is the pending error, which the next send would give:
+       SO_ERROR takes it between them. */
+    printf("to 127.0.0.2:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.2", 9, 4));
+    pending(s, "between");
+    printf("to 127.0.0.3:7: sent=%ld\n", send_to(s, AF_INET, "127.0.0.3", 7, 5));
+    pollerr(s, "two queued");
+    pending(s, "two queued");
+    queued(s, 64, 256, "first");
+    pending(s, "after the first");
+    queued(s, 64, 256, "second");
+    pending(s, "after the second");
+    printf("to 127.0.0.1:9, 1000 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 1000));
+    pending(s, "between");
+    printf("10 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 10));
+    queued(s, 4096, 256, "1000 bytes");
+    queued(s, 4, CMSG_SPACE(8), "4 bytes of room, and little control room");
+    printf("to 127.0.0.4:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.4", 9, 6));
+    struct sockaddr_in from;
+    socklen_t flen = sizeof from;
+    memset(&from, 0, sizeof from);
+    long n = result(recvfrom(s, b, sizeof b, MSG_ERRQUEUE, (struct sockaddr *)&from, &flen));
+    char a[INET6_ADDRSTRLEN];
+    inet_ntop(AF_INET, &from.sin_addr, a, sizeof a);
+    printf("  recvfrom MSG_ERRQUEUE: %ld %s:%d len=%u\n", n, a, ntohs(from.sin_port), flen);
+    pending(s, "after recvfrom");
+    printf("to 127.0.0.5:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.5", 9, 2));
+    pending(s, "between");
+    printf("to 127.0.0.5:7: sent=%ld\n", send_to(s, AF_INET, "127.0.0.5", 7, 2));
+    struct mmsghdr mm[3];
+    char mdata[3][8], mcontrol[3][64];
+    struct iovec miov[3];
+    memset(mm, 0, sizeof mm);
+    for (int i = 0; i < 3; i++) {
+        miov[i] = (struct iovec){mdata[i], sizeof mdata[i]};
+        mm[i].msg_hdr = (struct msghdr){.msg_iov = &miov[i], .msg_iovlen = 1, .msg_control = mcontrol[i],
+                                        .msg_controllen = sizeof mcontrol[i]};
+    }
+    n = result(recvmmsg(s, mm, 3, MSG_ERRQUEUE, NULL));
+    printf("  recvmmsg MSG_ERRQUEUE: %ld", n);
+    for (int i = 0; i < n; i++) printf(" [%u %#x %zu]", mm[i].msg_len, mm[i].msg_hdr.msg_flags,
+                                       (size_t)mm[i].msg_hdr.msg_controllen);
+    printf("\n");
+    printf("to 127.0.0.6:9, then IP_RECVERR off: sent=%ld\n", send_to(s, AF_INET, "127.0.0.6", 9, 1));
+    opt(s, IPPROTO_IP, IP_RECVERR, 0, 4, "IP_RECVERR 0");
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    pending(s, "off");
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("65508 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65508));
+    pollerr(s, "too long");
+    plain_recv(s, "a receive");
+    pending(s, "too long");
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    printf("65536 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65536));
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    pending(s, "before");
+    printf("too long: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65508));
+    printf("then refused: sent=%ld\n", send_to(s, AF_INET, "127.0.0.7", 9, 1));
+    pending(s, "both");
+    queued(s, 64, 256, "the local one");
+    pending(s, "after the local one");
+    queued(s, 64, 256, "the ICMP one");
+    close(s);
+
+    printf("IPv4, connected\n");
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in nine = {.sin_family = AF_INET, .sin_port = htons(9)};
+    nine.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    printf("connect=%ld\n", result(connect(s, (struct sockaddr *)&nine, sizeof nine)));
+    printf("send: %ld\n", result(send(s, "c", 1, 0)));
+    queued(s, 64, 256, "not asked");
+    pending(s, "not asked");
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("send: %ld\n", result(send(s, "cd", 2, 0)));
+    pending(s, "asked");
+    queued(s, 64, 256, "asked");
+    printf("elsewhere, to 127.0.0.8:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.8", 9, 1));
+    queued(s, 64, 256, "elsewhere");
+    pending(s, "elsewhere");
+    printf("65508 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65508));
+    queued(s, 64, 256, "too long");
+    close(s);
+
+    printf("IPv6\n");
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    on(s, IPPROTO_IPV6, IPV6_RECVERR);
+    printf("to [::1]:9: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 3));
+    pollerr(s, "queued");
+    pending(s, "queued");
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    printf("to ::ffff:127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 3));
+    queued(s, 64, 256, "without IP_RECVERR");
+    pending(s, "without IP_RECVERR");
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("to ::ffff:127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 3));
+    queued(s, 64, 256, "with IP_RECVERR");
+    printf("to [::1]:9, 2000 bytes: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 2000));
+    queued(s, 4096, 256, "2000 bytes");
+    printf("65528 bytes: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 65528));
+    pending(s, "too long");
+    queued(s, 64, 256, "too long");
+    printf("to ::ffff:127.0.0.1:9, 65508 bytes: sent=%ld\n",
+           send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 65508));
+    queued(s, 64, 256, "too long, IPv4");
+    printf("to [::1]:9, then IPV6_RECVERR off: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 1));
+    opt(s, IPPROTO_IPV6, IPV6_RECVERR, 0, 4, "IPV6_RECVERR 0");
+    queued(s, 64, 256, "MSG_ERRQUEUE");
+    pending(s, "off");
+    printf("to [::1]:9: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 1));
+    queued(s, 64, 256, "IPV6_RECVERR off");
+    close(s);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
+    if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

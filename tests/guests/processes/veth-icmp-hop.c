@@ -33,6 +33,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* <linux/errqueue.h>'s, which the guests' headers do not have. */
+struct sock_extended_err {
+    unsigned int ee_errno;
+    unsigned char ee_origin, ee_type, ee_code, ee_pad;
+    unsigned int ee_info, ee_data;
+};
+
 #define NETLINK_ROUTE_ 0
 #define RTM_NEWLINK 16
 #define RTM_NEWADDR 20
@@ -603,6 +610,86 @@ static int pktinfo_rows(void) {
     return 0;
 }
 
+/* veth-recverr: ICMP's port unreachable across a veth pair, from the
+   namespace whose address the datagram was to, comes back to a socket that
+   asked for IP_RECVERR and is queued, named by that destination, with
+   that address as its offender (__udp4_lib_err, ip_recv_error); a
+   datagram too long for any packet queues a local EMSGSIZE with the MTU of
+   the route's device (ip_local_error). The ICMP errors stay under the rate
+   Linux lets go to one peer (icmp_ratelimit). */
+static void errq(int s, const char *label) {
+    struct pollfd p = {s, POLLIN, 0};
+    int polled = poll(&p, 1, 1000);
+    char data[64], control[128];
+    struct sockaddr_in name;
+    memset(&name, 0, sizeof name);
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_name = &name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = sizeof control};
+    long n = result(recvmsg(s, &m, MSG_ERRQUEUE));
+    printf("  %s: poll=%d revents=%#x recv=%ld", label, polled, p.revents, n);
+    if (n < 0) {
+        printf("\n");
+        return;
+    }
+    char a[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &name.sin_addr, a, sizeof a);
+    printf(" flags=%#x namelen=%u name=%s:%d\n", m.msg_flags, m.msg_namelen, a, ntohs(name.sin_port));
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        struct sock_extended_err e;
+        struct sockaddr_in o;
+        memcpy(&e, CMSG_DATA(h), sizeof e);
+        memcpy(&o, CMSG_DATA(h) + sizeof e, sizeof o);
+        inet_ntop(AF_INET, &o.sin_addr, a, sizeof a);
+        printf("    [%d %d len=%zu] errno=%u origin=%u type=%u code=%u info=%u offender=%d %s\n",
+               h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len, e.ee_errno, e.ee_origin, e.ee_type,
+               e.ee_code, e.ee_info, o.sin_family, a);
+    }
+}
+static int recverr_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address4(ctl, VA, "10.0.0.1", 24, "add va's address");
+    address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    route_hops(ctl, "10.2.0.0", "10.0.0.2", VA, 0, "10.2.0.0/24 through va");
+    const int on = 1;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("IP_RECVERR=%ld\n", result(setsockopt(s, IPPROTO_IP, IP_RECVERR, &on, sizeof on)));
+    send_to(s, "10.0.0.2", 9, "to 10.0.0.2:9");
+    errq(s, "MSG_ERRQUEUE");
+    send_to(s, "10.2.0.1", 9, "to 10.2.0.1:9");
+    errq(s, "MSG_ERRQUEUE");
+    static char big[65508];
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "10.0.0.2", &to.sin_addr);
+    printf("65508 bytes: sent=%ld\n", result(sendto(s, big, sizeof big, 0, (struct sockaddr *)&to, sizeof to)));
+    errq(s, "MSG_ERRQUEUE");
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("connect=%ld\n", result(connect(c, (struct sockaddr *)&to, sizeof to)));
+    printf("send=%ld\n", result(send(c, "c", 1, 0)));
+    errq(c, "not asked");
+    int e = 0;
+    socklen_t len = sizeof e;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &len);
+    printf("  SO_ERROR=%d\n", e);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "veth-hoplimit")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
@@ -611,6 +698,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "veth-pktinfo")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return pktinfo_rows();
+    }
+    if (argc >= 2 && !strcmp(argv[1], "veth-recverr")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return recverr_rows();
     }
     if (argc < 2 || strcmp(argv[1], "veth-icmp-hop")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);

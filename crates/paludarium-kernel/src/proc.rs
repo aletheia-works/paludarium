@@ -123,7 +123,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 44] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 45] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -168,11 +168,12 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 44] = [
     (b"setgroups", 8),
     (b"timers", 8),
     (b"timerslack_ns", 8),
+    (b"arch_status", 8),
 ];
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 45] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 46] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -218,6 +219,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 45] = [
     (b"setgroups", 8),
     (b"timers", 8),
     (b"timerslack_ns", 8),
+    (b"arch_status", 8),
 ];
 
 /// An entry of another process's directory, `/proc/<pid>`, or of a
@@ -270,6 +272,8 @@ pub(crate) enum TaskEntry {
     /// `timerslack_ns`, of its timer slack, which a thread's directory does
     /// not have.
     TimerSlack,
+    /// `arch_status`, of its AVX-512 use ([`render_arch_status`]).
+    ArchStatus,
     /// `children`, the processes it made, which only a thread's directory
     /// has.
     Children,
@@ -387,6 +391,7 @@ pub(crate) fn task_path(
         b"sessionid" => TaskEntry::SessionId,
         b"timerslack_ns" => TaskEntry::TimerSlack,
         b"timers" => TaskEntry::Timers,
+        b"arch_status" => TaskEntry::ArchStatus,
         b"children" => TaskEntry::Children,
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
@@ -457,7 +462,7 @@ pub(crate) fn task_path(
             | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
             | b"syscall" | b"mem" | b"oom_score" | b"oom_adj" | b"oom_score_adj"
             | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid" | b"timerslack_ns"
-            | b"timers" | b"children" | b"timens_offsets",
+            | b"timers" | b"arch_status" | b"children" | b"timens_offsets",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
@@ -1156,6 +1161,12 @@ fn status_memory_lines(m: &StatusMemory) -> String {
         lines.push_str(&format!("{name}:\t{kilobytes:8} kB\n"));
     }
     lines
+}
+/// `/proc/<pid>/arch_status`, as Linux's `proc_pid_arch_status` writes it
+/// on x86: an `AVX512_elapsed_ms` line only on a CPU with AVX512F. The
+/// virtual CPU has none (`CPUID` reports no AVX-512), so it is empty.
+pub(crate) fn render_arch_status() -> Vec<u8> {
+    Vec::new()
 }
 /// `/proc/<pid>/timers`, as Linux's `show_timer` writes each of `timers`
 /// (newest first, [`crate::timers::Timers::listed`]): its ID, its signal
@@ -3774,6 +3785,15 @@ mod tests {
         assert_eq!(mapped_range(b"ffffffffffffffff-1"), Some((u64::MAX, 1)));
     }
     #[test]
+    fn arch_status_is_empty_without_avx512() {
+        // The virtual CPU reports no AVX512F, for which Linux's
+        // `proc_pid_arch_status` writes nothing.
+        assert_eq!(render_arch_status(), b"");
+        let cpuinfo = String::from_utf8(crate::cpuinfo::render(1)).unwrap();
+        assert!(cpuinfo.contains("\nflags\t\t: "));
+        assert!(!cpuinfo.split_whitespace().any(|flag| flag == "avx512f"));
+    }
+    #[test]
     fn task_paths_are_other_processes_and_threads() {
         let path = |p: &[u8]| task_path(p, 7, 9, false);
         let at = |pid, tid, entry| Some(TaskPath { pid, tid, entry });
@@ -3922,6 +3942,15 @@ mod tests {
             at(8, Some(9), TaskEntry::Syscall)
         );
         assert_eq!(path(b"/proc/8/fd/1"), at(8, None, TaskEntry::Descriptor(1)));
+        // `arch_status`, the process's own and a thread's too.
+        assert_eq!(
+            path(b"/proc/self/arch_status"),
+            at(7, None, TaskEntry::ArchStatus)
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/arch_status"),
+            at(8, Some(9), TaskEntry::ArchStatus)
+        );
         // `map_files`, the process's own too, but no thread's.
         assert_eq!(
             path(b"/proc/self/map_files"),

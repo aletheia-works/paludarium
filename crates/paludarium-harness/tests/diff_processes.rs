@@ -1003,6 +1003,7 @@ mod linux {
         processes_priority => ("priority", "process"),
         processes_private => ("private", "process"),
         processes_private_file_mapping => ("private-file-mapping", "process"),
+        processes_proc_arch_status => ("proc-arch-status", "process"),
         processes_proc_at_read => ("proc-at-read", "process"),
         processes_proc_block_size => ("proc-block-size", "process"),
         // Makes user namespaces, then becomes an unprivileged user.

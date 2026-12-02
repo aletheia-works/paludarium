@@ -19554,6 +19554,62 @@ static int proc_map_files_case(void) {
     rmdir(dir);
     return 0;
 }
+/* The proc-arch-status case: /proc/<pid>/arch_status (0444, of a process
+   and of a thread) holds, as Linux's proc_pid_arch_status writes it on
+   x86, one "AVX512_elapsed_ms:\t<ms>" line only on a CPU with AVX512F (-1
+   until the task has used AVX-512), and nothing otherwise. Whether the CPU
+   has it differs between machines, and the time with it, so what is
+   printed is that the file agrees with /proc/cpuinfo's avx512f flag and,
+   when it has a line, that the line has that form. */
+static int as_has_avx512(void) {
+    static char text[65536];
+    int fd = open("/proc/cpuinfo", O_RDONLY);
+    size_t total = 0;
+    ssize_t n;
+    while (fd >= 0 && total < sizeof text - 1 &&
+           (n = read(fd, text + total, sizeof text - 1 - total)) > 0)
+        total += (size_t)n;
+    if (fd >= 0) close(fd);
+    text[total] = 0;
+    char *flags = strstr(text, "\nflags\t");
+    if (!flags) return -1;
+    char *end = strchr(flags + 1, '\n');
+    if (end) *end = 0;
+    char *found = strstr(flags, " avx512f");
+    return found && (found[8] == ' ' || found[8] == 0);
+}
+static void as_show(const char *label, const char *path, int avx512) {
+    struct stat st;
+    errno = 0;
+    int got = stat(path, &st);
+    printf("%s: stat=%d errno=%d", label, got, got ? errno : 0);
+    if (!got) printf(" mode=%o size=%lld", st.st_mode, (long long)st.st_size);
+    char text[256];
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    printf(" read=%d", n < 0 ? -1 : 0);
+    if (n < 0) {
+        printf("\n");
+        return;
+    }
+    text[n] = 0;
+    long value = 0;
+    char after = 0;
+    int formed = n == 0 || (sscanf(text, "AVX512_elapsed_ms:\t%ld%c", &value, &after) == 2 &&
+                            after == '\n' && value >= -1 && !strchr(strchr(text, '\n') + 1, '\n') &&
+                            !strncmp(text, "AVX512_elapsed_ms:\t", 19));
+    printf(" matches-cpu=%d well-formed=%d\n", (n > 0) == (avx512 == 1), formed);
+}
+static int proc_arch_status_case(void) {
+    int avx512 = as_has_avx512();
+    if (avx512 < 0) return 90;
+    as_show("process", "/proc/self/arch_status", avx512);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%ld/arch_status", syscall(SYS_gettid));
+    as_show("thread", path, avx512);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -48835,6 +48891,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
+    if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();

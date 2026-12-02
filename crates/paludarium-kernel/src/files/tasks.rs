@@ -416,6 +416,7 @@ fn text(
         TaskEntry::Comm => crate::proc::render_comm(&public.name),
         TaskEntry::Statm => crate::proc::render_statm(task.memory(), task.code()),
         TaskEntry::Limits => crate::proc::render_limits(&task.view.limits),
+        TaskEntry::ArchStatus => crate::proc::render_arch_status(),
         // The process's POSIX timers as they are now, each thread numbered
         // as the proc file system it is read through numbers it.
         TaskEntry::Timers => {
@@ -1363,6 +1364,7 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::Statm
             | TaskEntry::Limits
             | TaskEntry::Timers
+            | TaskEntry::ArchStatus
             | TaskEntry::Cmdline
             | TaskEntry::Comm
             | TaskEntry::Cgroup

@@ -4794,7 +4794,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -4924,7 +4924,7 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `arch_status`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
@@ -5084,6 +5084,11 @@ kernel.
   caller's own CPU clocks, -6 and -2, as Linux's `timer_create` stores
   them). A periodic timer whose signal is set aside as ignored (Linux's
   `ignored_posix_timers`) is still listed, as on Linux.
+
+- `arch_status`, of a process and of a thread, is what Linux's
+  `proc_pid_arch_status` writes on x86: an `AVX512_elapsed_ms:` line only on
+  a CPU with AVX512F. The virtual CPU reports no AVX-512 (above), so it is
+  empty.
 
 - `timerslack_ns` (0666) of a process is its leader thread's timer slack in
   nanoseconds, which `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` set and read

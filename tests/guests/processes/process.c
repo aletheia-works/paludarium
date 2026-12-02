@@ -19640,6 +19640,66 @@ static int proc_arch_status_case(void) {
     as_show("thread", path, avx512);
     return 0;
 }
+/* The proc-ksm case: /proc/<pid>/ksm_merging_pages and ksm_stat (0400, of
+   a process and of a thread), as Linux's proc_pid_ksm_merging_pages and
+   proc_pid_ksm_stat write them. paludarium's KSM merges nothing, so the
+   counts are 0, as Linux's are while ksmd has merged nothing: the pages
+   advised here are never touched, so ksmd has none of them to scan.
+   ksm_mergeable follows MADV_MERGEABLE on a private mapping and
+   MADV_UNMERGEABLE, not on a shared one, which KSM leaves alone; a
+   zombie's files are empty. */
+static void ksm_show(const char *label, const char *path) {
+    struct stat st;
+    errno = 0;
+    int got = stat(path, &st);
+    printf("%s: stat=%d errno=%d", label, got, got ? errno : 0);
+    if (!got) printf(" mode=%o size=%lld", st.st_mode, (long long)st.st_size);
+    char text[512];
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    int open_errno = fd < 0 ? errno : 0;
+    if (fd >= 0) close(fd);
+    if (n < 0) {
+        printf(" read=-1 errno=%d\n", open_errno);
+        return;
+    }
+    text[n] = 0;
+    printf(" read=%zd [", n);
+    for (ssize_t i = 0; i < n; i++) putchar(text[i] == '\n' ? '|' : text[i]);
+    printf("]\n");
+}
+static int proc_ksm_case(void) {
+    char path[96];
+    ksm_show("process merging", "/proc/self/ksm_merging_pages");
+    ksm_show("process stat", "/proc/self/ksm_stat");
+    long tid = syscall(SYS_gettid);
+    snprintf(path, sizeof path, "/proc/self/task/%ld/ksm_merging_pages", tid);
+    ksm_show("thread merging", path);
+    snprintf(path, sizeof path, "/proc/self/task/%ld/ksm_stat", tid);
+    ksm_show("thread stat", path);
+    char *private = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (private == MAP_FAILED || shared == MAP_FAILED) return 90;
+    printf("shared advise=%d\n", madvise(shared, 4096, MADV_MERGEABLE));
+    ksm_show("after shared", "/proc/self/ksm_stat");
+    printf("private advise=%d\n", madvise(private + 4096, 4096, MADV_MERGEABLE));
+    ksm_show("after private", "/proc/self/ksm_stat");
+    ksm_show("after private merging", "/proc/self/ksm_merging_pages");
+    printf("unmerge advise=%d\n", madvise(private + 4096, 4096, MADV_UNMERGEABLE));
+    ksm_show("after unmerge", "/proc/self/ksm_stat");
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    if (child < 0) return 91;
+    /* Waited for but not reaped, the child is a zombie. */
+    siginfo_t info;
+    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 92;
+    snprintf(path, sizeof path, "/proc/%d/ksm_merging_pages", child);
+    ksm_show("zombie merging", path);
+    snprintf(path, sizeof path, "/proc/%d/ksm_stat", child);
+    ksm_show("zombie stat", path);
+    waitpid(child, NULL, 0);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -48922,6 +48982,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
+    if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();

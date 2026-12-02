@@ -1017,6 +1017,7 @@ mod linux {
         // Reads a process's maps, descriptors, auxv, pagemap or io as other users, or makes it
         // another user's.
         processes_proc_io => ("proc-io", "process", root),
+        processes_proc_ksm => ("proc-ksm", "process"),
         processes_proc_links => ("proc-links", "process"),
         processes_proc_locks => ("proc-locks", "process"),
         // Changes a set login user, then becomes an unprivileged user.

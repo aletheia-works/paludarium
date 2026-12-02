@@ -417,6 +417,7 @@ fn text(
         TaskEntry::Statm => crate::proc::render_statm(task.memory(), task.code()),
         TaskEntry::Limits => crate::proc::render_limits(&task.view.limits),
         TaskEntry::ArchStatus => crate::proc::render_arch_status(),
+        TaskEntry::Ksm(stat) => crate::proc::render_ksm(task.memory(), stat),
         // The process's POSIX timers as they are now, each thread numbered
         // as the proc file system it is read through numbers it.
         TaskEntry::Timers => {
@@ -1365,6 +1366,7 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::Limits
             | TaskEntry::Timers
             | TaskEntry::ArchStatus
+            | TaskEntry::Ksm(_)
             | TaskEntry::Cmdline
             | TaskEntry::Comm
             | TaskEntry::Cgroup
@@ -1742,9 +1744,11 @@ pub(super) fn stat(
         // As Linux's, of size 0, as they are made as they are read.
         TaskEntry::Maps(_) => crate::proc::stat(0),
         // 0400, as Linux's.
-        TaskEntry::Pagemap | TaskEntry::Io | TaskEntry::Personality | TaskEntry::Syscall => {
-            crate::proc::private_stat(0)
-        }
+        TaskEntry::Pagemap
+        | TaskEntry::Io
+        | TaskEntry::Personality
+        | TaskEntry::Syscall
+        | TaskEntry::Ksm(_) => crate::proc::private_stat(0),
         // 0444, as Linux's.
         TaskEntry::Wchan => crate::proc::stat(0),
         // 0200, as Linux's.

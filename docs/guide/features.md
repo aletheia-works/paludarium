@@ -4825,7 +4825,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -4955,7 +4955,7 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `arch_status`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
@@ -5120,6 +5120,14 @@ kernel.
   `proc_pid_arch_status` writes on x86: an `AVX512_elapsed_ms:` line only on
   a CPU with AVX512F. The virtual CPU reports no AVX-512 (above), so it is
   empty.
+
+- `ksm_merging_pages` and `ksm_stat` (0400), of a process and of a thread,
+  are what Linux's `proc_pid_ksm_merging_pages` and `proc_pid_ksm_stat`
+  write: `0`, and the `ksm_rmap_items`, `ksm_zero_pages`,
+  `ksm_merging_pages` and `ksm_process_profit` counts, all 0 as KSM merges
+  nothing here (see Limitations), then `ksm_merge_any: no` and
+  `ksm_mergeable:`, `yes` while a private mapping of the process has
+  `MADV_MERGEABLE` (not undone by `MADV_UNMERGEABLE`). A zombie's are empty.
 
 - `timerslack_ns` (0666) of a process is its leader thread's timer slack in
   nanoseconds, which `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` set and read

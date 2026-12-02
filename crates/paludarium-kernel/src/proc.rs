@@ -123,7 +123,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 44] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 46] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -168,11 +168,13 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 44] = [
     (b"timers", 8),
     (b"timerslack_ns", 8),
     (b"arch_status", 8),
+    (b"ksm_merging_pages", 8),
+    (b"ksm_stat", 8),
 ];
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 45] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 47] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -218,6 +220,8 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 45] = [
     (b"timers", 8),
     (b"timerslack_ns", 8),
     (b"arch_status", 8),
+    (b"ksm_merging_pages", 8),
+    (b"ksm_stat", 8),
 ];
 
 /// An entry of another process's directory, `/proc/<pid>`, or of a
@@ -272,6 +276,9 @@ pub(crate) enum TaskEntry {
     TimerSlack,
     /// `arch_status`, of its AVX-512 use ([`render_arch_status`]).
     ArchStatus,
+    /// `ksm_stat` (`true`) or `ksm_merging_pages`, of the pages KSM merged
+    /// in its memory ([`render_ksm`]).
+    Ksm(bool),
     /// `children`, the processes it made, which only a thread's directory
     /// has.
     Children,
@@ -388,6 +395,8 @@ pub(crate) fn task_path(
         b"timerslack_ns" => TaskEntry::TimerSlack,
         b"timers" => TaskEntry::Timers,
         b"arch_status" => TaskEntry::ArchStatus,
+        b"ksm_merging_pages" => TaskEntry::Ksm(false),
+        b"ksm_stat" => TaskEntry::Ksm(true),
         b"children" => TaskEntry::Children,
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
@@ -457,7 +466,7 @@ pub(crate) fn task_path(
             | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
             | b"syscall" | b"mem" | b"oom_score" | b"oom_adj" | b"oom_score_adj"
             | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid" | b"timerslack_ns"
-            | b"timers" | b"arch_status" | b"children",
+            | b"timers" | b"arch_status" | b"ksm_merging_pages" | b"ksm_stat" | b"children",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
@@ -1160,6 +1169,36 @@ fn status_memory_lines(m: &StatusMemory) -> String {
 /// virtual CPU has none (`CPUID` reports no AVX-512), so it is empty.
 pub(crate) fn render_arch_status() -> Vec<u8> {
     Vec::new()
+}
+/// `/proc/<pid>/ksm_stat` (`stat`) or `ksm_merging_pages`, as Linux's
+/// `proc_pid_ksm_stat` and `proc_pid_ksm_merging_pages` write them. KSM
+/// never merges a page here, so every count is 0, as Linux's are while
+/// `ksmd` does not run; `ksm_merge_any` is `no`, as no `PR_SET_MEMORY_MERGE`
+/// sets it, and `ksm_mergeable` says whether a VMA of `memory` has
+/// `MADV_MERGEABLE`'s `VM_MERGEABLE`. Both are empty without memory, as a
+/// zombie's.
+pub(crate) fn render_ksm(memory: Option<&MemoryView>, stat: bool) -> Vec<u8> {
+    let Some(memory) = memory else {
+        return Vec::new();
+    };
+    if !stat {
+        return b"0\n".to_vec();
+    }
+    let mut mergeable = false;
+    let mut next = 0;
+    while let Some(vma) = memory.vma_from(next) {
+        if vma.flags & vm::MERGEABLE != 0 {
+            mergeable = true;
+            break;
+        }
+        next = vma.end;
+    }
+    format!(
+        "ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\n\
+         ksm_merge_any: no\nksm_mergeable: {}\n",
+        if mergeable { "yes" } else { "no" }
+    )
+    .into_bytes()
 }
 /// `/proc/<pid>/timers`, as Linux's `show_timer` writes each of `timers`
 /// (newest first, [`crate::timers::Timers::listed`]): its ID, its signal
@@ -3778,6 +3817,44 @@ mod tests {
         assert_eq!(mapped_range(b"ffffffffffffffff-1"), Some((u64::MAX, 1)));
     }
     #[test]
+    fn ksm_counts_nothing_merged() {
+        use paludarium_mmu::{AddressSpace, FlagAdvice, MappingKind};
+        // A zombie's are empty, as Linux's, which have no `mm` to show.
+        assert_eq!(render_ksm(None, false), b"");
+        assert_eq!(render_ksm(None, true), b"");
+        let mut mem = AddressSpace::new();
+        let at = mem
+            .map(None, 2 * 4096, Prot::READ_WRITE, MappingKind::Anonymous)
+            .unwrap();
+        let stat = |mergeable: &str| {
+            format!(
+                "ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\n\
+                 ksm_process_profit 0\nksm_merge_any: no\nksm_mergeable: {mergeable}\n"
+            )
+            .into_bytes()
+        };
+        assert_eq!(render_ksm(Some(&mem.view()), false), b"0\n");
+        assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
+        // `MADV_MERGEABLE` on one page of it makes the process mergeable,
+        // though nothing is merged; `MADV_UNMERGEABLE` undoes it.
+        let second = at.0 + 4096;
+        mem.advise_flags(
+            GuestAddr(second),
+            second + 4096,
+            FlagAdvice::Mergeable(true),
+        )
+        .unwrap();
+        assert_eq!(render_ksm(Some(&mem.view()), true), stat("yes"));
+        assert_eq!(render_ksm(Some(&mem.view()), false), b"0\n");
+        mem.advise_flags(
+            GuestAddr(second),
+            second + 4096,
+            FlagAdvice::Mergeable(false),
+        )
+        .unwrap();
+        assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
+    }
+    #[test]
     fn arch_status_is_empty_without_avx512() {
         // The virtual CPU reports no AVX512F, for which Linux's
         // `proc_pid_arch_status` writes nothing.
@@ -3935,6 +4012,16 @@ mod tests {
             at(8, Some(9), TaskEntry::Syscall)
         );
         assert_eq!(path(b"/proc/8/fd/1"), at(8, None, TaskEntry::Descriptor(1)));
+        // `ksm_stat` and `ksm_merging_pages`, the process's own and a
+        // thread's too.
+        assert_eq!(
+            path(b"/proc/self/ksm_stat"),
+            at(7, None, TaskEntry::Ksm(true))
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/ksm_merging_pages"),
+            at(8, Some(9), TaskEntry::Ksm(false))
+        );
         // `arch_status`, the process's own and a thread's too.
         assert_eq!(
             path(b"/proc/self/arch_status"),

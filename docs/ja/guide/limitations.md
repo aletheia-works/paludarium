@@ -123,6 +123,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   なく、ビットを消すのは、Linux と同じく `MADV_COLD` と `MADV_FREE` だけです。Linux は
   1 から 3 で TLB をフラッシュしないので、CPU の TLB がまだ持つページは、アクセスしても
   未参照のままのことがあります。ここでは、次のアクセスで必ず参照になります。
+- **KSM による統合なし**：KSM はページを統合しないので、`/proc/<pid>/ksm_stat` と
+  `ksm_merging_pages` の数は、`ksmd` が動かないとき（`/sys/kernel/mm/ksm/run` が既定の 0）の
+  Linux と同じく 0 のままです。`MADV_MERGEABLE` と `MADV_UNMERGEABLE` は、`ksm_mergeable` と
+  `smaps` の `VmFlags` が示すフラグを付け外しするだけです。`PR_SET_MEMORY_MERGE` と
+  `PR_GET_MEMORY_MERGE` は、KSM なしでビルドした Linux と同じく `EINVAL` を返すので、
+  `ksm_merge_any` は常に `no` です。
 - **4 段のページングだけ**：エミュレートするマシンは、ホストの CPU にかかわらず常に 4 段の
   ページテーブルを持ちます。ユーザー空間は 2^47 バイト未満で終わり、`TASK_SIZE_MAX` を使う
   検査ではすべて 2^47 - 4096 です。`ptrace` の `PTRACE_POKEUSER`、`PTRACE_SETREGS`、

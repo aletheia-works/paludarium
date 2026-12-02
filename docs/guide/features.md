@@ -6830,7 +6830,8 @@ kernel.
   through copies and spills; and after a
   conditional jump on either side (an order narrows both operands, an
   equality makes them one, and `!=` or `BPF_JSET` with a known value
-  narrows the other operand's bounds or bits). A conditional jump these
+  narrows the other operand's bounds or bits; a 32-bit jump narrows the
+  low halves, and the registers as far as the low halves bound them). A conditional jump these
   facts decide goes one way; any other is walked both ways, each side
   knowing what the jump tells. It gives up as Linux does after 1,000,000
   instructions or 8,192 jumps waiting to be walked (`E2BIG`).

@@ -139,10 +139,11 @@
    bpf-prog-ranges: programs whose load depends on what the verifier knows
    of a number it does not know the value of: its bounds after a narrow
    load, a 32-bit operation, an AND, a shift, an addition, a product, a
-   copy or a spill, and after a comparison; its bits after an OR, a
-   shift or a product; each in a jump that skips, or falls short of, a read through
-   the number, which is refused wherever a path reaches it. Then programs
-   where neither kernel knows enough to skip it.
+   copy or a spill, and after a comparison of 64 or 32 bits; its bits
+   after an OR, a shift or a product; each in a jump that skips, or
+   falls short of, a read through the number, which is refused wherever
+   a path reaches it. Then programs where neither kernel knows enough to
+   skip it.
    bpf-prog-corpus: 400 programs from a seeded generator, near the edges
    of what the verifier takes: registers read before they are written,
    the stack and a map's value read and written at their bounds, a
@@ -3848,6 +3849,13 @@ static int case_ranges(void) {
     LOAD("odd value times 3", MOV(0, 0), WORD, I(0x47, 2, 0, 0, 1), I(0x27, 2, 0, 0, 3),
          ALWAYS(0x45, 2, 0, 1, 1));
     LOAD("32-bit product by 6", MOV(0, 0), WORD, I(0x24, 2, 0, 0, 6), NEVER(0x45, 2, 0, 1, 1));
+    /* A 32-bit jump narrows the low half, and with it the register. */
+    LOAD("32-bit bound of a 32-bit load", MOV(0, 0), MARK, I(0x26, 2, 0, 4, 100),
+         NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("sign-extended word not negative in 32 bits", MOV(0, 0), MARK, I(0xbf, 2, 2, 32, 0),
+         I(0xc6, 2, 0, 4, 0), NEVER(0xc5, 2, 0, 1, 0), EXIT());
+    LOAD("low half above 5", MOV(0, 0), WORD, I(0xb6, 2, 0, 4, 5), NEVER(0x15, 2, 0, 1, 0), EXIT());
+    LOAD("low half equal to 7", MOV(0, 0), WORD, I(0x56, 2, 0, 4, 7), NEVER(0x45, 2, 0, 1, 8), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3876,6 +3884,8 @@ static int case_ranges(void) {
     LOAD("product that may overflow", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 1), I(0x27, 2, 0, 0, 4),
          ALWAYS(0x75, 2, 0, 1, 0));
     LOAD("any value times 3 may be odd", MOV(0, 0), WORD, I(0x27, 2, 0, 0, 3), NEVER(0x45, 2, 0, 1, 1));
+    LOAD("32-bit bound of a word", MOV(0, 0), WORD, I(0x26, 2, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100),
+         EXIT());
     return 0;
 }
 #undef TRAP

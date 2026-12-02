@@ -702,8 +702,13 @@ verified.
   which the differential tests compare with, and the verifier here keep
   both. It keeps a product's bounds and known bits as Linux does (the
   ends' products, unsigned and signed, where none overflows, and the
-  bits by long multiplication); it keeps no bounds of the low 32 bits of its own (it derives them from
-  the 64-bit ones), learns nothing from a 32-bit jump, nor of registers
+  bits by long multiplication); it keeps no bounds of the low 32 bits
+  of its own (it derives them from the 64-bit ones), so what a 32-bit
+  jump tells of the low half is kept only where it narrows the register
+  as Linux 7.0 carries it over (the low bits, each end moved to the low
+  half's unsigned bounds, and a sign-extended 32-bit value whose low
+  half is not negative bounded by it; master's circular intervals keep
+  all of these), and lost otherwise; it learns nothing of registers
   that are copies of those a jump compares (from `!=` and `BPF_JSET`
   with a known value it learns what Linux does: a bound that is the
   value moves off it, a set bit alone is known set, and bits not set are

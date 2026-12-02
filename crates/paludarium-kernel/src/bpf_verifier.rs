@@ -36,9 +36,9 @@
 //! What the verifier here does not do is a gap of the safe direction: it
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and its
-//!   bounds) is never more than Linux knows, and less in places (a
-//!   32-bit jump, say): so a jump decided here is decided by Linux the
-//!   same way, and one Linux decides may be walked both ways here.
+//!   bounds) is never more than Linux knows, and less in places (the
+//!   low half's own bounds, say): so a jump decided here is decided by
+//!   Linux the same way, and one Linux decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -3106,13 +3106,18 @@ fn cond(op: u8) -> Cond {
     }
 }
 
-/// `regs_refine_cond_op` of a 64-bit comparison of scalars, on the side
-/// where it `holds` or the other: what it tells of each register. Nothing
-/// is learnt of a register compared with itself, nor from a 32-bit jump.
+/// `regs_refine_cond_op` of a comparison of scalars, 64-bit or 32-bit, on
+/// the side where it `holds` or the other: what it tells of each
+/// register. Nothing is learnt of a register compared with itself.
 fn refine(s: &mut State, insn: Insn, holds: bool) {
-    if insn.class() != class::JMP || (insn.x() && insn.src == insn.dst) {
+    if insn.x() && insn.src == insn.dst {
         return;
     }
+    let w = if insn.class() == class::JMP32 {
+        Width::W32
+    } else {
+        Width::W64
+    };
     let c = if holds {
         cond(insn.op())
     } else {
@@ -3130,7 +3135,7 @@ fn refine(s: &mut State, insn: Insn, holds: bool) {
     } else {
         Scalar::exact(i64::from(insn.imm) as u64)
     };
-    let (a, b) = Scalar::holds(c, a, b);
+    let (a, b) = Scalar::holds(c, w, a, b);
     s.regs[dst] = Reg::Scalar(a);
     if insn.x() {
         s.regs[src] = Reg::Scalar(b);
@@ -4284,6 +4289,90 @@ mod tests {
                 ],
             ),
         ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_32_bit_jump_narrows_what_linux_narrows() {
+        let word32 = || ldx(0x00, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let movsx32 = || i(0xbf, 2, 2, 32, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "a 32-bit bound of a 32-bit load bounds the register",
+                vec![
+                    mov(0, 0),
+                    word32(),
+                    i(0x26, 2, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 100),
+                    exit(),
+                    trap(),
+                    exit(),
+                    exit(),
+                ],
+            ),
+            (
+                "a sign-extended word not negative in 32 bits is not negative",
+                vec![
+                    mov(0, 0),
+                    word32(),
+                    movsx32(),
+                    i(0xc6, 2, 0, 4, 0),
+                    i(0xc5, 2, 0, 1, 0),
+                    exit(),
+                    trap(),
+                    exit(),
+                    exit(),
+                ],
+            ),
+            (
+                "a low half above 5 moves the least value",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0xb6, 2, 0, 4, 5),
+                    i(0x15, 2, 0, 1, 0),
+                    exit(),
+                    trap(),
+                    exit(),
+                    exit(),
+                ],
+            ),
+            (
+                "a low half equal to 7 has bit 3 clear",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x56, 2, 0, 4, 7),
+                    i(0x45, 2, 0, 1, 8),
+                    exit(),
+                    trap(),
+                    exit(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![(
+            "a 32-bit bound leaves the upper half of a word unknown",
+            vec![
+                mov(0, 0),
+                word(),
+                i(0x26, 2, 0, 4, 100),
+                i(0x25, 2, 0, 1, 100),
+                exit(),
+                trap(),
+                exit(),
+                exit(),
+            ],
+        )];
         for (name, program) in &reached {
             let r = verify(program, Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");

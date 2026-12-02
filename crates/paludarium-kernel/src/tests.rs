@@ -5908,6 +5908,254 @@ mod io_uring {
         assert_eq!(u32_at(&f, p + 64), 9, "the array offset stays as given");
     }
 
+    /// A ring of 4 entries of setup `flags`, mapped as [`ring`] maps it.
+    fn ring_of(f: &mut Fixture, flags: u32) -> Ring {
+        let p = params(f, flags);
+        let fd = f.ret(425, &[4, p]);
+        assert!(fd < 1024, "{fd:#x}");
+        let array = u64::from(u32_at(f, p + 64));
+        let rings = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, 0]);
+        let sqes = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, OFF_SQES]);
+        Ring {
+            fd,
+            rings,
+            sqes,
+            array,
+        }
+    }
+
+    /// Puts `sqe` at entry `index`, `size` bytes each, names it in the next
+    /// slot of the array, and moves the tail past `slots` slots.
+    fn push_at(f: &mut Fixture, r: &Ring, index: u32, size: u64, sqe: &[u8; 64], slots: u32) {
+        f.mem
+            .write(GuestAddr(r.sqes + size * u64::from(index)), sqe)
+            .unwrap();
+        let tail = u32_at(f, r.rings + 4);
+        for i in 0..slots {
+            let slot = u64::from((tail + i) & 3);
+            f.mem
+                .write(
+                    GuestAddr(r.array + r.rings + 4 * slot),
+                    &(index + i).to_le_bytes(),
+                )
+                .unwrap();
+        }
+        f.mem
+            .write(GuestAddr(r.rings + 4), &(tail + slots).to_le_bytes())
+            .unwrap();
+    }
+
+    /// A NOP with `IORING_NOP_CQE32` and the other 16 bytes it posts.
+    fn nop32(opcode: u8, user_data: u64, extra: [u64; 2]) -> [u8; 64] {
+        let mut nop = sqe(opcode, user_data);
+        nop[28..32].copy_from_slice(&(1u32 << 5).to_le_bytes());
+        nop[8..16].copy_from_slice(&extra[0].to_le_bytes());
+        nop[16..24].copy_from_slice(&extra[1].to_le_bytes());
+        nop
+    }
+
+    /// The completion queue's entry `index`, `size` bytes each: its
+    /// `user_data`, `res`, `flags`, and the 16 bytes after them.
+    fn cqe_at(f: &Fixture, r: &Ring, index: u32, size: u64) -> (u64, i32, u32, [u64; 2]) {
+        let mut cqe = [0; 32];
+        f.mem
+            .read(GuestAddr(r.rings + 64 + size * u64::from(index)), &mut cqe)
+            .unwrap();
+        let u64_of = |at: usize| u64::from_le_bytes(cqe[at..at + 8].try_into().unwrap());
+        (
+            u64_of(0),
+            i32::from_le_bytes(cqe[8..12].try_into().unwrap()),
+            u32::from_le_bytes(cqe[12..16].try_into().unwrap()),
+            [u64_of(16), u64_of(24)],
+        )
+    }
+
+    /// Moves the completion queue's head to its tail, and gives the tail.
+    fn consume(f: &mut Fixture, r: &Ring) -> u32 {
+        let tail = u32_at(f, r.rings + 12);
+        f.mem
+            .write(GuestAddr(r.rings + 8), &tail.to_le_bytes())
+            .unwrap();
+        tail
+    }
+
+    #[test]
+    fn large_entries_size_the_rings_as_linux_does() {
+        let mut f = fixture();
+        // 8 completions of 32 bytes: Linux doubles all of `struct io_rings`,
+        // so the array follows at 2 * (64 + 8 * 16).
+        let p = params(&mut f, 1 << 11);
+        assert!(f.ret(425, &[4, p]) < 1024);
+        assert_eq!(u32_at(&f, p + 64), 384);
+        // 128-byte or mixed entries leave the rings as they are.
+        for flags in [1 << 10, 1 << 18, 1 << 19] {
+            let p = params(&mut f, flags);
+            assert!(f.ret(425, &[4, p]) < 1024);
+            assert_eq!(u32_at(&f, p + 64), 192, "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn a_128_byte_operation_takes_two_entries_of_a_mixed_queue() {
+        let mut f = fixture();
+        // A ring of 64-byte entries refuses it, and the submission ends.
+        let r = ring_of(&mut f, 0);
+        push_at(&mut f, &r, 0, 64, &sqe(63, 1), 1);
+        push_at(&mut f, &r, 1, 64, &sqe(0, 2), 1);
+        assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, -22)]);
+        // A ring of 128-byte entries takes it in one, as any other.
+        let r = ring_of(&mut f, 1 << 10);
+        push_at(&mut f, &r, 0, 128, &sqe(0, 1), 1);
+        push_at(&mut f, &r, 1, 128, &sqe(63, 2), 1);
+        push_at(&mut f, &r, 2, 128, &nop32(0, 3, [5, 6]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 3);
+        assert_eq!(reap(&mut f, &r), [(1, 0), (2, 0), (3, -22)]);
+        // A mixed ring takes the entry after it too, and counts both.
+        let r = ring_of(&mut f, 1 << 19);
+        push_at(&mut f, &r, 0, 64, &sqe(63, 1), 2);
+        push_at(&mut f, &r, 2, 64, &sqe(0, 2), 1);
+        assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 3);
+        assert_eq!(u32_at(&f, r.rings), 3, "the head moved past both");
+        assert_eq!(reap(&mut f, &r), [(1, 0), (2, 0)]);
+        // Not when the submission has only it left, nor when it is the last
+        // entry, which the next would wrap from; the next slot is then a
+        // request of its own.
+        push_at(&mut f, &r, 0, 64, &sqe(63, 3), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(reap(&mut f, &r), [(3, -22)]);
+        push_at(&mut f, &r, 3, 64, &sqe(63, 4), 1);
+        push_at(&mut f, &r, 0, 64, &sqe(0, 5), 1);
+        assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(reap(&mut f, &r), [(4, -22), (5, 0)]);
+        // `IORING_OP_URING_CMD128` takes two as well, though it does not
+        // run here; its failure ends the submission, which counts both.
+        let r = ring_of(&mut f, 1 << 19);
+        push_at(&mut f, &r, 0, 64, &sqe(64, 6), 2);
+        push_at(&mut f, &r, 2, 64, &sqe(0, 7), 1);
+        assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 2);
+        assert_eq!(reap(&mut f, &r), [(6, -95)]);
+    }
+
+    #[test]
+    fn a_nop_fills_a_32_byte_completion_where_the_ring_has_them() {
+        let mut f = fixture();
+        // Not in a ring of 16-byte ones.
+        let r = ring_of(&mut f, 0);
+        push_at(&mut f, &r, 0, 64, &nop32(0, 1, [5, 6]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, -22)]);
+        // In one of 32-byte ones, every completion is 32 bytes: the NOP's
+        // with `off` and `addr`, another's with zeros.
+        let r = ring_of(&mut f, 1 << 11);
+        push_at(&mut f, &r, 0, 64, &nop32(0, 1, [5, 6]), 1);
+        push_at(&mut f, &r, 1, 64, &sqe(0, 2), 1);
+        assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 2);
+        assert_eq!(cqe_at(&f, &r, 0, 32), (1, 0, 0, [5, 6]));
+        assert_eq!(cqe_at(&f, &r, 1, 32), (2, 0, 0, [0, 0]));
+        assert_eq!(consume(&mut f, &r), 2);
+        // A completion that is no request's (`io_post_aux_cqe`, here a
+        // message to the ring itself) leaves the other 16 bytes as they
+        // were.
+        f.mem
+            .write(GuestAddr(r.rings + 64 + 32 * 2 + 16), &[0xab; 16])
+            .unwrap();
+        let mut msg = sqe(40, 3);
+        msg[4..8].copy_from_slice(&(r.fd as u32).to_le_bytes());
+        msg[8..16].copy_from_slice(&7u64.to_le_bytes());
+        msg[24..28].copy_from_slice(&9u32.to_le_bytes());
+        push_at(&mut f, &r, 2, 64, &msg, 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        let stale = u64::from_le_bytes([0xab; 8]);
+        assert_eq!(cqe_at(&f, &r, 2, 32), (7, 9, 0, [stale, stale]));
+        assert_eq!(cqe_at(&f, &r, 3, 32), (3, 0, 0, [0, 0]));
+    }
+
+    #[test]
+    fn a_message_that_passes_cqe_f_32_writes_32_bytes_as_linux_7_0_does() {
+        let mut f = fixture();
+        // A ring of 16-byte completions: Linux 7.0 posts it (master's
+        // 15cd3ccf9b17 refuses it), in one entry, with zeros over the next.
+        let r = ring_of(&mut f, 0);
+        let msg = |user_data: u64| {
+            let mut msg = sqe(40, 1);
+            msg[1] = 1 << 6;
+            msg[4..8].copy_from_slice(&(r.fd as u32).to_le_bytes());
+            msg[8..16].copy_from_slice(&user_data.to_le_bytes());
+            msg[24..28].copy_from_slice(&9u32.to_le_bytes());
+            msg[28..32].copy_from_slice(&2u32.to_le_bytes());
+            msg[44..48].copy_from_slice(&(1u32 << 15).to_le_bytes());
+            msg
+        };
+        f.mem
+            .write(GuestAddr(r.rings + 64 + 16), &[0xab; 16])
+            .unwrap();
+        push_at(&mut f, &r, 0, 64, &msg(7), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 1);
+        assert_eq!(cqe_at(&f, &r, 0, 16), (7, 9, 1 << 15, [0, 0]));
+        assert_eq!(consume(&mut f, &r), 1);
+        // From the last entry, an empty `IORING_CQE_F_SKIP` one fills it
+        // first, here too.
+        for i in 0..6 {
+            push_at(&mut f, &r, i & 3, 64, &sqe(0, 10 + u64::from(i)), 1);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        }
+        assert_eq!(consume(&mut f, &r), 7);
+        push_at(&mut f, &r, 0, 64, &msg(8), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 9);
+        let (user_data, res, flags, _) = cqe_at(&f, &r, 7, 16);
+        assert_eq!((user_data, res, flags), (0, 0, 1 << 5));
+        assert_eq!(cqe_at(&f, &r, 0, 16), (8, 9, 1 << 15, [0, 0]));
+    }
+
+    #[test]
+    fn a_mixed_queue_takes_two_entries_for_a_32_byte_completion() {
+        let mut f = fixture();
+        let r = ring_of(&mut f, 1 << 18);
+        // `IORING_CQE_F_32` and two entries, the second its other 16 bytes.
+        push_at(&mut f, &r, 0, 64, &nop32(0, 1, [5, 6]), 1);
+        push_at(&mut f, &r, 1, 64, &sqe(0, 2), 1);
+        assert_eq!(f.ret(426, &[r.fd, 2, 0, 0, 0, 0]), 2);
+        assert_eq!(cqe_at(&f, &r, 0, 16), (1, 0, 1 << 15, [5, 6]));
+        assert_eq!(cqe_at(&f, &r, 2, 16), (2, 0, 0, [0, 0]));
+        assert_eq!(consume(&mut f, &r), 3);
+        // Four more leave the last entry of 8: an empty one marked
+        // `IORING_CQE_F_SKIP` fills it, and the completion goes at the start.
+        for i in 0..4 {
+            push_at(&mut f, &r, i, 64, &sqe(0, 10 + u64::from(i)), 1);
+        }
+        assert_eq!(f.ret(426, &[r.fd, 4, 0, 0, 0, 0]), 4);
+        assert_eq!(consume(&mut f, &r), 7);
+        push_at(&mut f, &r, 0, 64, &nop32(0, 3, [7, 8]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 10);
+        let (user_data, res, flags, _) = cqe_at(&f, &r, 7, 16);
+        assert_eq!((user_data, res, flags), (0, 0, 1 << 5));
+        assert_eq!(cqe_at(&f, &r, 0, 16), (3, 0, 1 << 15, [7, 8]));
+        assert_eq!(consume(&mut f, &r), 10);
+        // A full queue keeps it, whole, until there is room.
+        for i in 0..3 {
+            push_at(&mut f, &r, i, 64, &sqe(0, 20 + u64::from(i)), 1);
+        }
+        push_at(&mut f, &r, 3, 64, &sqe(0, 23), 1);
+        assert_eq!(f.ret(426, &[r.fd, 4, 0, 0, 0, 0]), 4);
+        for i in 0..3 {
+            push_at(&mut f, &r, i, 64, &sqe(0, 24 + u64::from(i)), 1);
+        }
+        push_at(&mut f, &r, 3, 64, &nop32(0, 4, [9, 10]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 4, 0, 0, 0, 0]), 4);
+        assert_eq!(u32_at(&f, r.rings + 12), 17);
+        assert_ne!(u32_at(&f, r.rings + 36) & 2, 0, "IORING_SQ_CQ_OVERFLOW");
+        assert_eq!(consume(&mut f, &r), 17);
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 19);
+        assert_eq!(cqe_at(&f, &r, 1, 16), (4, 0, 1 << 15, [9, 10]));
+        assert_eq!(u32_at(&f, r.rings + 36) & 2, 0);
+    }
+
     #[test]
     fn setup_refuses_what_linux_does_and_what_is_not_implemented() {
         let mut f = fixture();
@@ -5918,8 +6166,17 @@ mod io_uring {
         assert_eq!(f.ret(425, &[4, 0]), errno(Errno::EFAULT));
         f.mem.write(GuestAddr(p + 32), &[1]).unwrap();
         assert_eq!(f.ret(425, &[4, p]), einval);
-        // Unknown, and SQPOLL, IOPOLL, SQE128, CQE32 and NO_MMAP.
-        for flag in [1 << 17, 1 << 1, 1, 1 << 10, 1 << 11, 1 << 14] {
+        // Unknown, and SQPOLL, IOPOLL and NO_MMAP; a queue of large
+        // entries that also mixes sizes (CQE32 with CQE_MIXED, SQE128 with
+        // SQE_MIXED).
+        for flag in [
+            1 << 17,
+            1 << 1,
+            1,
+            1 << 14,
+            1 << 11 | 1 << 18,
+            1 << 10 | 1 << 19,
+        ] {
             let p = params(&mut f, flag);
             assert_eq!(f.ret(425, &[4, p]), einval, "{flag:#x}");
         }
@@ -5932,6 +6189,13 @@ mod io_uring {
         let p = params(&mut f, 1 << 3);
         f.mem.write(GuestAddr(p + 4), &2u32.to_le_bytes()).unwrap();
         assert_eq!(f.ret(425, &[4, p]), einval);
+        // A mixed queue of one entry has no room for a large one's two.
+        let eoverflow = errno(Errno::EOVERFLOW);
+        let p = params(&mut f, 1 << 19);
+        assert_eq!(f.ret(425, &[1, p]), eoverflow);
+        let p = params(&mut f, 1 << 3 | 1 << 18);
+        f.mem.write(GuestAddr(p + 4), &1u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(425, &[1, p]), eoverflow);
     }
 
     #[test]
@@ -6134,7 +6398,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62
+                44, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another

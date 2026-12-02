@@ -86,23 +86,37 @@ const SETUP_R_DISABLED: u32 = 1 << 6;
 const SETUP_SUBMIT_ALL: u32 = 1 << 7;
 const SETUP_COOP_TASKRUN: u32 = 1 << 8;
 const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+/// `IORING_SETUP_SQE128`: every submission queue entry is 128 bytes.
+const SETUP_SQE128: u32 = 1 << 10;
+/// `IORING_SETUP_CQE32`: every completion queue entry is 32 bytes.
+const SETUP_CQE32: u32 = 1 << 11;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 const SETUP_NO_SQARRAY: u32 = 1 << 16;
+/// `IORING_SETUP_CQE_MIXED`: a completion is 16 bytes, or 32 bytes in two
+/// entries with `IORING_CQE_F_32`.
+const SETUP_CQE_MIXED: u32 = 1 << 18;
+/// `IORING_SETUP_SQE_MIXED`: an entry is 64 bytes, but a 128-byte
+/// operation's takes two.
+const SETUP_SQE_MIXED: u32 = 1 << 19;
 /// Every flag Linux 7.0 knows: `IORING_SETUP_IOPOLL` to `_SQ_REWIND`.
 const SETUP_KNOWN: u32 = (1 << 21) - 1;
 /// The flags implemented. `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ`,
-/// `SQE128`, `CQE32`, `NO_MMAP`, `REGISTERED_FD_ONLY`, `HYBRID_IOPOLL`,
-/// `CQE_MIXED`, `SQE_MIXED` and `SQ_REWIND` are not.
+/// `NO_MMAP`, `REGISTERED_FD_ONLY`, `HYBRID_IOPOLL` and `SQ_REWIND` are
+/// not.
 const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_CLAMP
     | SETUP_R_DISABLED
     | SETUP_SUBMIT_ALL
     | SETUP_COOP_TASKRUN
     | SETUP_TASKRUN_FLAG
+    | SETUP_SQE128
+    | SETUP_CQE32
     | SETUP_SINGLE_ISSUER
     | SETUP_DEFER_TASKRUN
-    | SETUP_NO_SQARRAY;
+    | SETUP_NO_SQARRAY
+    | SETUP_CQE_MIXED
+    | SETUP_SQE_MIXED;
 /// The features Linux 7.0 reports, `IORING_FEAT_SINGLE_MMAP` to
 /// `_NO_IOWAIT`. Master's `_REGBUF_TYPES` comes with
 /// `IORING_RSRC_UPDATE_EXTENDED`, which the differential tests' runners
@@ -147,6 +161,26 @@ const LOCAL_TW_DEFAULT_MAX: u32 = 20;
 const SQE_BYTES: u64 = 64;
 const CQE_BYTES: u64 = 16;
 
+/// The size of each submission queue entry of a ring of setup `flags`:
+/// 128 bytes with `IORING_SETUP_SQE128`.
+fn sqe_bytes(flags: u32) -> u64 {
+    if flags & SETUP_SQE128 != 0 {
+        2 * SQE_BYTES
+    } else {
+        SQE_BYTES
+    }
+}
+
+/// The size of each completion queue entry of a ring of setup `flags`:
+/// 32 bytes with `IORING_SETUP_CQE32`.
+fn cqe_bytes(flags: u32) -> u64 {
+    if flags & SETUP_CQE32 != 0 {
+        2 * CQE_BYTES
+    } else {
+        CQE_BYTES
+    }
+}
+
 /// Where `mmap` finds the rings: `IORING_OFF_SQ_RING` and `_CQ_RING` the
 /// rings, `IORING_OFF_SQES` the entries, chosen by these bits of the offset.
 const OFF_MMAP_MASK: u64 = 0xf800_0000;
@@ -172,8 +206,9 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 41] = [
+const OPS: [u8; 42] = [
     OP_NOP,
+    OP_NOP128,
     OP_READV,
     OP_WRITEV,
     OP_FSYNC,
@@ -219,6 +254,11 @@ const OPS: [u8; 41] = [
 fn supported(opcode: u8) -> bool {
     OPS.contains(&opcode) || fs::OPS.contains(&opcode)
 }
+/// `IORING_OP_NOP128`: `IORING_OP_NOP` in a 128-byte entry.
+const OP_NOP128: u8 = 63;
+/// `IORING_OP_URING_CMD128`, which does not run here, but takes a 128-byte
+/// entry as `IORING_OP_NOP128` does.
+const OP_URING_CMD128: u8 = 64;
 /// `IORING_OP_LAST` of Linux 7.0, after `IORING_OP_URING_CMD128`.
 const OP_LAST: u8 = 65;
 /// `KMALLOC_MAX_SIZE` on x86-64: the most `kmalloc` gives at once, 4 MiB
@@ -309,6 +349,12 @@ const OFF_PBUF_SHIFT: u64 = 16;
 const MAX_BIDS_PER_BGID: u64 = 1 << 16;
 /// `IORING_CQE_F_MORE`: the request posts more completions.
 const CQE_F_MORE: u32 = 1 << 1;
+/// `IORING_CQE_F_SKIP`: an empty completion that fills the last entry of
+/// an `IORING_SETUP_CQE_MIXED` queue, before a 32-byte one at its start.
+const CQE_F_SKIP: u32 = 1 << 5;
+/// `IORING_CQE_F_32`: a 32-byte completion of an `IORING_SETUP_CQE_MIXED`
+/// queue, in two entries.
+const CQE_F_32: u32 = 1 << 15;
 /// `IORING_CQE_F_NOTIF`: a zero-copy send's notification.
 const CQE_F_NOTIF: u32 = 1 << 3;
 const CQE_F_BUFFER: u32 = 1;
@@ -630,6 +676,62 @@ struct CancelKey {
     opcode: u8,
 }
 
+/// A completion on its way into the queue, as Linux writes it: its first
+/// 16 bytes, then the 16 more it writes, if any, and whether it takes two
+/// entries of a queue of 16-byte ones.
+#[derive(Clone, Copy)]
+struct Cqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+    extra: Option<[u64; 2]>,
+    wide: bool,
+}
+
+impl Cqe {
+    /// A request's completion (`io_fill_cqe_req`), which writes the other
+    /// 16 bytes of a 32-byte entry: its own, or zeros.
+    fn request(ring_flags: u32, done: &Done) -> Self {
+        let wide = done.flags & CQE_F_32 != 0;
+        Cqe {
+            user_data: done.user_data,
+            res: done.res,
+            flags: done.flags,
+            extra: (wide || ring_flags & SETUP_CQE32 != 0).then(|| done.extra.unwrap_or_default()),
+            wide,
+        }
+    }
+
+    /// Another completion (`io_fill_cqe_aux`), which leaves the other 16
+    /// bytes of an `IORING_SETUP_CQE32` entry as they were, and zeros them
+    /// only with `IORING_CQE_F_32`.
+    fn aux(user_data: u64, res: i32, flags: u32) -> Self {
+        let wide = flags & CQE_F_32 != 0;
+        Cqe {
+            user_data,
+            res,
+            flags,
+            extra: wide.then_some([0; 2]),
+            wide,
+        }
+    }
+
+    /// The completion kept in the kernel while the queue is full
+    /// (`io_alloc_ocqe`), which copies 32 bytes, zeros past what it had, in
+    /// a 32-byte entry or with `IORING_CQE_F_32`, but takes two entries
+    /// only for the latter in a queue of 16-byte ones
+    /// (`__io_cqring_overflow_flush`).
+    fn overflowed(self, ring_flags: u32) -> Self {
+        let big = ring_flags & SETUP_CQE32 != 0;
+        let wide = self.flags & CQE_F_32 != 0;
+        Cqe {
+            extra: (wide || big).then(|| self.extra.unwrap_or_default()),
+            wide: wide && !big,
+            ..self
+        }
+    }
+}
+
 /// A request that completed in a batch: its completion, whether it posts
 /// one, and the task work its link goes on with.
 struct Done {
@@ -637,6 +739,9 @@ struct Done {
     res: i32,
     flags: u32,
     post: bool,
+    /// The other 16 bytes of a 32-byte completion (`req->big_cqe`), which
+    /// only `IORING_NOP_CQE32` fills here.
+    extra: Option<[u64; 2]>,
     /// Its linked timeout ([`Request::ltimeout`]), which is over with it
     /// (`io_disarm_next`).
     ltimeout: Option<u64>,
@@ -917,7 +1022,7 @@ struct State {
     cq_tail: u32,
     /// Completions that found the queue full (`IORING_FEAT_NODROP`), in
     /// order: they go in as the program makes room.
-    overflow: VecDeque<(u64, i32, u32)>,
+    overflow: VecDeque<Cqe>,
     /// A request asked to skip its completion: `IOSQE_IO_DRAIN` is
     /// `EOPNOTSUPP` from then on.
     drain_disabled: bool,
@@ -966,6 +1071,8 @@ enum Work {
         file: Option<(i32, bool)>,
         buffer: Option<u16>,
         tw: bool,
+        /// With `IORING_NOP_CQE32`, the completion's other 16 bytes.
+        extra: Option<[u64; 2]>,
     },
     EpollCtl {
         epfd: i32,
@@ -1141,7 +1248,7 @@ impl Ring {
             Some(deferred) => deferred.push(done),
             None => {
                 if done.post {
-                    self.post(&mut state, done.user_data, done.res, done.flags);
+                    self.post(&mut state, Cqe::request(self.flags, &done));
                 }
             }
         }
@@ -1173,7 +1280,7 @@ impl Ring {
             if Arc::strong_count(&node) > 1 {
                 state.retired.push(node);
             } else if node.tag != 0 {
-                self.post(&mut state, node.tag, 0, 0);
+                self.post(&mut state, Cqe::aux(node.tag, 0, 0));
             }
         }
     }
@@ -1195,7 +1302,7 @@ impl Ring {
         state.ending = true;
         for done in &done {
             if done.post {
-                self.post(&mut state, done.user_data, done.res, done.flags);
+                self.post(&mut state, Cqe::request(self.flags, done));
             }
         }
         let mut next = Vec::new();
@@ -1209,7 +1316,7 @@ impl Ring {
             {
                 let retired = state.retired.remove(at);
                 if retired.tag != 0 {
-                    self.post(&mut state, retired.tag, 0, 0);
+                    self.post(&mut state, Cqe::aux(retired.tag, 0, 0));
                 }
             }
         }
@@ -1219,7 +1326,7 @@ impl Ring {
             if Arc::strong_count(&retired) > 1 {
                 state.retired.push(retired);
             } else if retired.tag != 0 {
-                self.post(&mut state, retired.tag, 0, 0);
+                self.post(&mut state, Cqe::aux(retired.tag, 0, 0));
             }
         }
         state.ending = false;
@@ -1257,9 +1364,17 @@ impl Ring {
 
     /// Puts a completion in the queue, or keeps it while the queue is full
     /// or completions wait already, which keeps them in order.
-    fn post(&self, state: &mut State, user_data: u64, res: i32, flags: u32) {
-        state.overflow.push_back((user_data, res, flags));
+    fn post(&self, state: &mut State, cqe: Cqe) {
+        let tail = state.cq_tail;
+        if state.overflow.is_empty() && self.fill(state, &cqe) {
+            self.moved(state);
+            return;
+        }
+        state.overflow.push_back(cqe.overflowed(self.flags));
         if !self.flush(state) {
+            if state.cq_tail != tail {
+                self.moved(state);
+            }
             self.posted();
         }
     }
@@ -1268,18 +1383,22 @@ impl Ring {
     /// (`io_post_aux_cqe`).
     fn post_now(&self, user_data: u64, res: i32, flags: u32) {
         let mut state = self.state();
-        self.post(&mut state, user_data, res, flags);
+        self.post(&mut state, Cqe::aux(user_data, res, flags));
     }
 
     /// Posts a completion a request still goes on after
-    /// (`io_req_post_cqe`), unless the queue is full.
+    /// (`io_req_post_cqe`), unless the queue is full or completions wait.
     fn post_aux(&self, user_data: u64, res: i32, flags: u32) -> bool {
         let mut state = self.state();
-        if !state.overflow.is_empty() || self.completions() >= self.cq_entries {
+        if !state.overflow.is_empty() {
             return false;
         }
-        self.post(&mut state, user_data, res, flags);
-        true
+        let tail = state.cq_tail;
+        let posted = self.fill(&mut state, &Cqe::aux(user_data, res, flags));
+        if state.cq_tail != tail {
+            self.moved(&mut state);
+        }
+        posted
     }
 
     /// Tells those that poll the ring's descriptor of a completion
@@ -1290,31 +1409,73 @@ impl Ring {
         self.hub.changed();
     }
 
-    /// Moves the completions waiting in the kernel into the room the
-    /// program made, and says whether any still wait in `sq_flags`, and
-    /// whether it moved any.
-    fn flush(&self, state: &mut State) -> bool {
+    /// Finds room for a completion (`io_get_cqe_overflow` and
+    /// `io_cqe_cache_refill`): where it goes, and moves the tail past it, or
+    /// none if the queue has no room. A 32-byte one in a queue of 16-byte
+    /// entries takes two, which do not wrap: when only the last one is
+    /// left before the end, an empty `IORING_CQE_F_SKIP` one fills it, if
+    /// there is room for it. A mixed queue counts both in its tail.
+    fn room(&self, state: &mut State, wide: bool) -> Option<u64> {
+        let entries = self.cq_entries;
         let head = self.load_u32(CQ_HEAD);
-        let mut moved = false;
-        while state.cq_tail.wrapping_sub(head) < self.cq_entries
-            && let Some((user_data, res, flags)) = state.overflow.pop_front()
-        {
-            let slot = u64::from(state.cq_tail & (self.cq_entries - 1));
-            let mut cqe = [0; CQE_BYTES as usize];
-            cqe[..8].copy_from_slice(&user_data.to_le_bytes());
-            cqe[8..12].copy_from_slice(&res.to_le_bytes());
-            cqe[12..].copy_from_slice(&flags.to_le_bytes());
-            self.rings.store(CQES + slot * CQE_BYTES, &cqe);
-            state.cq_tail = state.cq_tail.wrapping_add(1);
-            moved = true;
-        }
-        if moved {
-            self.store_u32(CQ_TAIL, state.cq_tail);
-            self.posted();
-            if !state.ending {
-                self.tell_eventfd(Some(state.cq_tail));
+        let mut off = state.cq_tail & (entries - 1);
+        if wide && off + 1 == entries {
+            if state.cq_tail.wrapping_sub(head) >= entries {
+                return None;
             }
+            // `io_fill_nop_cqe` indexes 16-byte entries, even in a queue
+            // of 32-byte ones.
+            let mut skip = [0; CQE_BYTES as usize];
+            skip[12..].copy_from_slice(&CQE_F_SKIP.to_le_bytes());
+            self.rings.store(CQES + u64::from(off) * CQE_BYTES, &skip);
+            state.cq_tail = state.cq_tail.wrapping_add(1);
+            off = 0;
         }
+        let free = entries - state.cq_tail.wrapping_sub(head).min(entries);
+        if free.min(entries - off) < 1 + u32::from(wide) {
+            return None;
+        }
+        state.cq_tail = state.cq_tail.wrapping_add(1);
+        if wide && self.flags & SETUP_CQE_MIXED != 0 {
+            state.cq_tail = state.cq_tail.wrapping_add(1);
+        }
+        Some(CQES + u64::from(off) * cqe_bytes(self.flags))
+    }
+
+    /// Writes a completion into the queue, if it has room ([`Ring::room`]).
+    fn fill(&self, state: &mut State, cqe: &Cqe) -> bool {
+        let Some(at) = self.room(state, cqe.wide) else {
+            return false;
+        };
+        let mut bytes = [0; 2 * CQE_BYTES as usize];
+        bytes[..8].copy_from_slice(&cqe.user_data.to_le_bytes());
+        bytes[8..12].copy_from_slice(&cqe.res.to_le_bytes());
+        bytes[12..16].copy_from_slice(&cqe.flags.to_le_bytes());
+        let len = match cqe.extra {
+            Some([extra1, extra2]) => {
+                bytes[16..24].copy_from_slice(&extra1.to_le_bytes());
+                bytes[24..].copy_from_slice(&extra2.to_le_bytes());
+                bytes.len()
+            }
+            None => CQE_BYTES as usize,
+        };
+        self.rings.store(at, &bytes[..len]);
+        true
+    }
+
+    /// Publishes the tail the completions moved, and tells those that wait
+    /// for them.
+    fn moved(&self, state: &mut State) {
+        self.store_u32(CQ_TAIL, state.cq_tail);
+        self.posted();
+        if !state.ending {
+            self.tell_eventfd(Some(state.cq_tail));
+        }
+        self.mark_overflow(state);
+    }
+
+    /// Sets `IORING_SQ_CQ_OVERFLOW` while completions wait in the kernel.
+    fn mark_overflow(&self, state: &State) {
         let flags = self.load_u32(SQ_FLAGS);
         let waiting = if state.overflow.is_empty() {
             flags & !SQ_CQ_OVERFLOW
@@ -1323,6 +1484,25 @@ impl Ring {
         };
         if waiting != flags {
             self.store_u32(SQ_FLAGS, waiting);
+        }
+    }
+
+    /// Moves the completions waiting in the kernel into the room the
+    /// program made (`__io_cqring_overflow_flush`), and says whether any
+    /// still wait in `sq_flags`, and whether it moved any.
+    fn flush(&self, state: &mut State) -> bool {
+        let tail = state.cq_tail;
+        let mut moved = false;
+        while let Some(&cqe) = state.overflow.front()
+            && self.fill(state, &cqe)
+        {
+            state.overflow.pop_front();
+            moved = true;
+        }
+        if state.cq_tail != tail {
+            self.moved(state);
+        } else {
+            self.mark_overflow(state);
         }
         moved
     }
@@ -1334,7 +1514,9 @@ impl Ring {
 
     /// Linux's `io_init_req` and the operation's `prep`: the checks of the
     /// entry, then its operation's own.
-    fn prepare(&self, state: &mut State, sqe: &[u8]) -> Request {
+    /// `too_wide`: a 128-byte operation that has no room
+    /// ([`submit`]).
+    fn prepare(&self, state: &mut State, sqe: &[u8], too_wide: bool) -> Request {
         let opcode = sqe[0];
         let flags = sqe[1];
         let mut request = Request {
@@ -1351,7 +1533,7 @@ impl Ring {
             request.failed = Some(e);
             request
         };
-        if opcode >= OP_LAST {
+        if opcode >= OP_LAST || too_wide {
             return fail(request, Errno::EINVAL);
         }
         if flags & !SQE_COMMON_FLAGS != 0 {
@@ -1492,13 +1674,16 @@ impl Ring {
                     Err(e) => return fail(request, e),
                 }
             }
-            OP_NOP => {
-                // `io_nop_prep`: no ring has 32-byte completions.
+            OP_NOP | OP_NOP128 => {
+                // `io_nop_prep`: a 32-byte completion needs a ring that has
+                // them, and carries `off` and `addr`.
                 let nop_flags = u32_at(sqe, 28);
-                if nop_flags & !NOP_FLAGS != 0 || nop_flags & NOP_CQE32 != 0 {
+                let has = |flag: u32| nop_flags & flag != 0;
+                if nop_flags & !NOP_FLAGS != 0
+                    || has(NOP_CQE32) && self.flags & (SETUP_CQE32 | SETUP_CQE_MIXED) == 0
+                {
                     return fail(request, Errno::EINVAL);
                 }
-                let has = |flag: u32| nop_flags & flag != 0;
                 Work::Nop {
                     result: if has(NOP_INJECT_RESULT) {
                         int_at(24)
@@ -1509,6 +1694,7 @@ impl Ring {
                     file: has(NOP_FILE).then(|| (int_at(4), fixed || has(NOP_FIXED_FILE))),
                     buffer: has(NOP_FIXED_BUFFER).then(|| u16::from_le_bytes([sqe[40], sqe[41]])),
                     tw: has(NOP_TW),
+                    extra: has(NOP_CQE32).then(|| [u64_at(sqe, 8), u64_at(sqe, 16)]),
                 }
             }
             OP_ASYNC_CANCEL => {
@@ -2586,6 +2772,7 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
             res: -head.failed.unwrap_or(ECANCELED).0,
             flags: 0,
             post: true,
+            extra: None,
             ltimeout: None,
             next,
         };
@@ -2750,11 +2937,21 @@ fn issue_link(
         arm(c, file, ring, waits, chain, held);
         return;
     }
+    // `io_req_set_res32`: in a mixed queue, a 32-byte completion says so.
+    let extra = match request.work {
+        Work::Nop { extra, .. } => extra,
+        _ => None,
+    };
     let done = Done {
         user_data: request.user_data,
         res,
-        flags,
+        flags: if extra.is_some() && ring.flags & SETUP_CQE_MIXED != 0 {
+            flags | CQE_F_32
+        } else {
+            flags
+        },
         post: true,
+        extra,
         ltimeout: request.ltimeout,
         next: Vec::new(),
     };
@@ -3180,6 +3377,7 @@ fn fail_request(ring: &Ring, mut chain: Vec<Request>, e: Errno) {
         res,
         flags,
         post: true,
+        extra: None,
         ltimeout: request.ltimeout,
         next: Vec::new(),
     };
@@ -3198,6 +3396,7 @@ fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
             res: -request.failed.unwrap_or(ECANCELED).0,
             flags: 0,
             post: !skip,
+            extra: None,
             ltimeout: None,
             next: Vec::new(),
         };
@@ -3227,6 +3426,7 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
             res,
             flags: CQE_F_NOTIF,
             post: true,
+            extra: None,
             ltimeout: None,
             next: Vec::new(),
         },
@@ -3800,8 +4000,22 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
             }
         }
         let mut sqe = [0; SQE_BYTES as usize];
-        ring.sqes.load(u64::from(index) * SQE_BYTES, &mut sqe);
-        let mut request = ring.prepare(&mut ring.state(), &sqe);
+        ring.sqes
+            .load(u64::from(index) * sqe_bytes(ring.flags), &mut sqe);
+        // A 128-byte operation (`is_128`) in a ring of 64-byte entries
+        // takes this one and the next, with `IORING_SETUP_SQE_MIXED`, if
+        // the submission has it and it does not wrap; else it is `EINVAL`
+        // (`io_init_req`).
+        let mut too_wide = false;
+        if matches!(sqe[0], OP_NOP128 | OP_URING_CMD128) && ring.flags & SETUP_SQE128 == 0 {
+            if ring.flags & SETUP_SQE_MIXED == 0 || left < 2 || index >= ring.sq_entries - 1 {
+                too_wide = true;
+            } else {
+                head = head.wrapping_add(1);
+                left -= 1;
+            }
+        }
+        let mut request = ring.prepare(&mut ring.state(), &sqe, too_wide);
         if request.failed.is_none() {
             prepare_memory(c, ring, &mut request, u64_at(&sqe, 16));
         }
@@ -4042,12 +4256,26 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     if flags & SETUP_DEFER_TASKRUN != 0 && flags & SETUP_SINGLE_ISSUER == 0 {
         return Err(Errno::EINVAL);
     }
+    // A queue of large entries does not also mix sizes
+    // (`io_uring_sanitise_params`).
+    let both = |a: u32, b: u32| flags & (a | b) == a | b;
+    if both(SETUP_CQE32, SETUP_CQE_MIXED) || both(SETUP_SQE128, SETUP_SQE_MIXED) {
+        return Err(Errno::EINVAL);
+    }
+    // A mixed queue has room for a large entry's two (`rings_size`).
+    if flags & SETUP_CQE_MIXED != 0 && cq_entries < 2
+        || flags & SETUP_SQE_MIXED != 0 && sq_entries < 2
+    {
+        return Err(Errno::EOVERFLOW);
+    }
     // The completion queue entries end on a cache line, and the
-    // submission queue's array follows them.
-    let cqes_end = (CQES + u64::from(cq_entries) * CQE_BYTES).next_multiple_of(64);
+    // submission queue's array follows them. With 32-byte entries, Linux
+    // doubles the size of the whole `struct io_rings`, its head too.
+    let cqes_end = ((CQES + u64::from(cq_entries) * CQE_BYTES) * (cqe_bytes(flags) / CQE_BYTES))
+        .next_multiple_of(64);
     let sq_array = (flags & SETUP_NO_SQARRAY == 0).then_some(cqes_end);
     let rings_len = cqes_end + sq_array.map_or(0, |_| 4 * u64::from(sq_entries));
-    let sqes_len = u64::from(sq_entries) * SQE_BYTES;
+    let sqes_len = u64::from(sq_entries) * sqe_bytes(flags);
     let pages = |len: u64| ring_pages(c, len);
     let ring = Ring {
         status: Default::default(),

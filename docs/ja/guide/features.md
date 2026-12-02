@@ -1782,7 +1782,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - io_uring は、差分テストを走らせるカーネルである Linux 7.0 のもので、テストのランナーのカーネルに
   ある Linux master の変更（NOP の `IOSQE_FIXED_FILE` など）も含みます。操作、登録、setup と
-  `io_uring_enter` のフラグは、それが知っているものです。操作は `IORING_OP_NOP`、`IORING_OP_EPOLL_CTL`（libuv が
+  `io_uring_enter` のフラグは、それが知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
   `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、
   `_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、`_READV_FIXED`、`_WRITEV_FIXED`、
   `IORING_OP_FILES_UPDATE`、
@@ -1908,8 +1908,29 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `fd` のファイルを、`IORING_NOP_FIXED_FILE` があれば登録したものを探し、
   `IORING_NOP_FIXED_BUFFER` は登録したバッファー `buf_index` を探します。これは Linux
   master と同じで、`IOSQE_FIXED_FILE` でも登録したファイルを指します。ファイルが見つからない
-  NOP は `EBADF` で、バッファーが見つからない NOP は `EFAULT` で完了します。32 バイトの完了を持つリングはないので `IORING_NOP_CQE32`
-  は `EINVAL` で、知らないフラグも `EINVAL` です。
+  NOP は `EBADF` で、バッファーが見つからない NOP は `EFAULT` で完了します。
+  `IORING_NOP_CQE32` は 32 バイトの完了を書き、残りの 16 バイトは `off` と `addr` です。
+  32 バイトの完了を持たないリングでは `EINVAL` で、知らないフラグも `EINVAL` です。
+  `IORING_OP_NOP128` は、128 バイトのエントリーに入れた同じ NOP です。
+
+- 大きなエントリーは Linux 7.0 のもの（`io_uring_sanitise_params`、`rings_size`、
+  `io_init_req`、`io_get_cqe_overflow`、`io_cqe_cache_refill`）と同じです。
+  - `IORING_SETUP_SQE128` は送信キューのエントリーをすべて 128 バイトにし、
+    `IORING_SETUP_CQE32` は完了をすべて 32 バイトにします。`IORING_SETUP_SQE_MIXED` と
+    `_CQE_MIXED` は大きさを混ぜます。大きなエントリーのキューは大きさを混ぜられず（`EINVAL`）、
+    エントリーが一つの混在キューは `EOVERFLOW` です。
+  - `_CQE32` では、Linux は `struct io_rings` 全体を、先頭も含めて 2 倍の大きさにするので、
+    送信キューの配列はその後ろに移ります。
+  - 64 バイトのエントリーのキューでは、128 バイトの操作（`IORING_OP_NOP128`、ここでは実行しない
+    `_URING_CMD128`）は `EINVAL` です。ただしキューに `_SQE_MIXED` があれば、自分のエントリーと
+    次のエントリーを使います。そのため送信にその二つが残っていて、最初のものが最後のエントリーで
+    あってはいけません。送信は二つと数えます。
+  - `_CQE32` のキューでは、要求の完了は 32 バイトすべてを書き、自分のもののあとは 0 です。
+    要求のものでない完了（`io_post_aux_cqe`、`io_req_post_cqe`）は最初の 16 バイトだけを書きます。
+  - 混在キューでは、32 バイトの完了には `IORING_CQE_F_32` が付き、折り返さない二つのエントリーを
+    使います。最後のエントリーしか残っていないときは、まず `IORING_CQE_F_SKIP` の付いた空の
+    エントリーがそこを埋めます。入らないものは、ほかの完了と同じく、まるごとカーネルで待ちます。
+  - `IORING_OP_MSG_RING` が `IORING_CQE_F_32` を渡した完了も二つのエントリーを使い、二つ目は 0 です。
 
 - 転送は Linux の `io_prep_rw` と `io_read` または `io_write` と同じ順に調べ、同じところで
   失敗します。準備では優先度、属性、バッファーかベクターを調べ、そこでのエラーは投入を

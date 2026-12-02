@@ -829,7 +829,7 @@ verified.
   `modify_ldt` only the calling thread's `%ds` and `%es` load again, where
   Linux reloads them in every thread of the address space. A null selector
   clears the `%fs` or `%gs` base, where AMD's CPUs before Zen 2 keep it.
-- **io_uring, in part**: only `IORING_OP_NOP`, `IORING_OP_EPOLL_CTL`,
+- **io_uring, in part**: only `IORING_OP_NOP` and `_NOP128`, `IORING_OP_EPOLL_CTL`,
   `_EPOLL_WAIT`, `IORING_OP_READ`, `_READ_MULTISHOT`, `_WRITE`, `_READV`,
   `_WRITEV`, `_FSYNC`,
   `_READ_FIXED`, `_WRITE_FIXED`, `_READV_FIXED`, `_WRITEV_FIXED`,
@@ -907,7 +907,23 @@ verified.
   no siginfo, as master's 14572de82e50 and 2cf20c4e0f72 have it, where 7.0
   looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
   counts the waitid requests, and the futex waits, once for each search,
-  as 7.0 does, where master counts each one (21ddbb14f7c3). An
+  as 7.0 does, where master counts each one (21ddbb14f7c3).
+  Large completions follow 7.0 where master changed them after it, and
+  the differential tests do not compare these points. In master, a
+  completion that is no request's zeros the other 16 bytes of a 32-byte
+  entry (f11a16c82001); in 7.0 and here, they stay as they were. In master,
+  the empty `IORING_CQE_F_SKIP` entry is only in mixed queues, and only
+  when there is room for it and the 32-byte completion after
+  (210775174428, 4f3c75125533), and a 32-byte completion in an
+  `IORING_SETUP_CQE32` queue needs one free entry, not two
+  (ab5853c068b1). In master, an `IORING_OP_MSG_RING` that passes
+  `IORING_CQE_F_32` to a ring with neither `_CQE32` nor `_CQE_MIXED` is
+  `EINVAL` (15cd3ccf9b17); 7.0 and this emulator post it, and its other
+  16 bytes zero the next entry. One point follows master: once a 32-byte
+  completion finds no room, the completions after it wait in the kernel
+  behind it. In 7.0, a 16-byte completion later in the same batch could
+  still take the entry the 32-byte one left; master's 78f9c9cffef0 stops
+  that. An
   `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
@@ -925,9 +941,8 @@ verified.
   waiting, where Linux cancels them, and a ring polled by a request of its
   own stays until that request ends. The setup flags
   `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ`,
-  `_SQE128`, `_CQE32`, `_NO_MMAP`, `_REGISTERED_FD_ONLY`,
-  `_HYBRID_IOPOLL`, `_CQE_MIXED`, `_SQE_MIXED` and `_SQ_REWIND` give
-  `EINVAL`. No wait region can be registered (`IORING_REGISTER_MEM_REGION`),
+  `_NO_MMAP`, `_REGISTERED_FD_ONLY`, `_HYBRID_IOPOLL` and `_SQ_REWIND`
+  give `EINVAL`. No wait region can be registered (`IORING_REGISTER_MEM_REGION`),
   so a wait with `IORING_ENTER_EXT_ARG_REG` fails with `EFAULT` (`EINVAL`
   for a size other than `struct io_uring_reg_wait`'s),
   and `io_uring_register` has only `IORING_REGISTER_PROBE`,

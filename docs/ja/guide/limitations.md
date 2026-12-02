@@ -675,7 +675,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   直すのは呼んだスレッドだけで、Linux はアドレス空間のすべてのスレッドで読み込み直します。
   null のセレクタは `%fs` と `%gs` のベースを消しますが、Zen 2 より前の AMD の CPU は
   ベースを残します。
-- **io_uring の一部**：実行するのは `IORING_OP_NOP`、`IORING_OP_EPOLL_CTL`、`_EPOLL_WAIT`、
+- **io_uring の一部**：実行するのは `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`、`_EPOLL_WAIT`、
   `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、`_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、
   `_READV_FIXED`、`_WRITEV_FIXED`、`IORING_OP_FILES_UPDATE`、`IORING_OP_PROVIDE_BUFFERS`、`_REMOVE_BUFFERS`、`IORING_OP_ASYNC_CANCEL`、
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、`IORING_OP_POLL_ADD`、`_POLL_REMOVE`、ファイルの要求 `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、
@@ -727,6 +727,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ECANCELED` で失敗させます。7.0 はカーネルのワーカーから見ます。`IORING_ASYNC_CANCEL_ALL` の
   取り消しは、7.0 と同じく waitid の要求と futex の待ちを探すごとに 1 と数えます。master は
   一つずつ数えます（21ddbb14f7c3）。
+  大きな完了は、7.0 のあとに master が変えたところでも 7.0 に従い、差分テストはこれらを
+  比べません。master では、要求のものでない完了は 32 バイトのエントリーの残り 16 バイトを
+  0 にします（f11a16c82001）。7.0 とここでは、元のまま残ります。master では、
+  `IORING_CQE_F_SKIP` の空のエントリーは混在キューだけで、それとあとの 32 バイトの完了が
+  入るときだけ書き（210775174428、4f3c75125533）、`IORING_SETUP_CQE32` のキューの 32 バイトの
+  完了は、空きのエントリーが二つではなく一つあれば入ります（ab5853c068b1）。master では、
+  `_CQE32` も `_CQE_MIXED` もないリングに `IORING_CQE_F_32` を渡す `IORING_OP_MSG_RING` は
+  `EINVAL` です（15cd3ccf9b17）。7.0 とここではその完了を書き、残りの 16 バイトが次の
+  エントリーを 0 にします。一点は master に従います。32 バイトの完了の場所がなかったときは、そのあとの完了もその後ろで
+  カーネルで待ちます。7.0 では、同じまとまりのあとの 16 バイトの完了が、32 バイトのものが残した
+  エントリーに入ることがあり、master の 78f9c9cffef0 がそれを止めます。
   `IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを
   `io_uring_enter` が取ったときに実行するので、その完了は Linux が先に入れるものより先に来ることが
@@ -739,8 +750,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   完了します（Linux のタイマーはその時点で完了させます）。単独で終了するスレッドは、リングを待つポーリングを
   残します（Linux は取り消します）。自分の要求にポーリングされるリングは、その要求が終わるまで
   残ります。setup のフラグ `IORING_SETUP_IOPOLL`、`_SQPOLL`、
-  `_SQ_AFF`、`_ATTACH_WQ`、`_SQE128`、`_CQE32`、`_NO_MMAP`、
-  `_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL`、`_CQE_MIXED`、`_SQE_MIXED`、`_SQ_REWIND` は
+  `_SQ_AFF`、`_ATTACH_WQ`、`_NO_MMAP`、`_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL`、`_SQ_REWIND` は
   `EINVAL` です。待つための領域は登録できない（`IORING_REGISTER_MEM_REGION`）ので、
   `IORING_ENTER_EXT_ARG_REG` で待つと `EFAULT` で失敗します（大きさが `struct io_uring_reg_wait`
   のものでなければ `EINVAL`）。`io_uring_register` は `IORING_REGISTER_PROBE`、

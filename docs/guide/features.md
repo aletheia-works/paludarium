@@ -2035,7 +2035,7 @@ kernel.
   the changes of Linux master that the test runners' kernel has, such as a
   NOP's `IOSQE_FIXED_FILE`; its operations, registrations and setup and
   `io_uring_enter` flags are those it knows of. Its
-  operations are `IORING_OP_NOP`,
+  operations are `IORING_OP_NOP` and `_NOP128`,
   `IORING_OP_EPOLL_CTL` (which libuv batches its `epoll_ctl` calls with) and
   `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_READ_MULTISHOT`,
   `_WRITE`, `_READV`,
@@ -2198,8 +2198,34 @@ kernel.
   `IORING_NOP_FIXED_FILE`, and `IORING_NOP_FIXED_BUFFER` for registered
   buffer `buf_index`, as Linux master does; `IOSQE_FIXED_FILE` also names
   a registered file. A NOP that does not find its file completes with
-  `EBADF`, and one that does not find its buffer with `EFAULT`. `IORING_NOP_CQE32` is `EINVAL`,
-  as no ring has 32-byte completions, and so are unknown flags.
+  `EBADF`, and one that does not find its buffer with `EFAULT`.
+  `IORING_NOP_CQE32` fills a 32-byte completion, with its `off` and `addr`
+  as the other 16 bytes; it is `EINVAL` in a ring without 32-byte
+  completions, and so are unknown flags. `IORING_OP_NOP128` is the same NOP
+  in a 128-byte entry.
+
+- Large entries are Linux 7.0's (`io_uring_sanitise_params`, `rings_size`,
+  `io_init_req`, `io_get_cqe_overflow` and `io_cqe_cache_refill`):
+  - `IORING_SETUP_SQE128` makes every submission queue entry 128 bytes, and
+    `IORING_SETUP_CQE32` every completion 32 bytes. `IORING_SETUP_SQE_MIXED`
+    and `_CQE_MIXED` mix sizes. A queue of large entries does not also mix
+    them (`EINVAL`), and a mixed queue of one entry is `EOVERFLOW`.
+  - With `_CQE32`, Linux doubles the size of all of `struct io_rings`, its
+    head too, so the submission queue's array moves after that.
+  - A 128-byte operation (`IORING_OP_NOP128`, or `_URING_CMD128`, which does
+    not run here) in a queue of 64-byte entries is `EINVAL`, unless the
+    queue has `_SQE_MIXED`. There it takes its entry and the next, so the
+    submission must still have both and the first must not be the last
+    entry. The submission counts both.
+  - In a `_CQE32` queue, a request's completion fills all 32 bytes, with
+    zeros after its own. A completion that is no request's
+    (`io_post_aux_cqe`, `io_req_post_cqe`) fills only the first 16.
+  - In a mixed queue, a 32-byte completion is marked `IORING_CQE_F_32` and
+    takes two entries, which do not wrap: when only the last entry is
+    left, an empty one marked `IORING_CQE_F_SKIP` fills it first. One that
+    does not fit waits in the kernel, whole, as other completions do.
+  - A completion that `IORING_OP_MSG_RING` passes `IORING_CQE_F_32` to also
+    takes two entries, the second zeros.
 
 - A transfer is checked as Linux's `io_prep_rw` and `io_read` or
   `io_write` check it, and fails at the same step. Its preparation takes the

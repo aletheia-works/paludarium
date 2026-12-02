@@ -82,6 +82,7 @@ impl Waiting {
                 res,
                 flags: 0,
                 post: true,
+                extra: None,
                 ltimeout: request.ltimeout,
                 next: Vec::new(),
             },

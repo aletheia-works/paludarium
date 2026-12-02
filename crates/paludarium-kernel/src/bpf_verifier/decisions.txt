@@ -1361,7 +1361,7 @@
 1360 13 R5 invalid mem access 'scalar'
 1361 ok 7
 1362 ok 10
-1363 ok 23
+1363 ok 22
 1364 ok 11
 1365 13 R2 invalid mem access 'scalar'
 1366 ok 26
@@ -1503,7 +1503,7 @@
 1502 ok 11
 1503 13 R4 invalid mem access 'scalar'
 1504 ok 15
-1505 ok 24
+1505 ok 17
 1506 13 R2 invalid mem access 'scalar'
 1507 ok 13
 1508 ok 11

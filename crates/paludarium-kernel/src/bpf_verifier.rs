@@ -37,7 +37,7 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and its
 //!   bounds) is never more than Linux knows, and less in places (a
-//!   product, say, or a 32-bit jump): so a jump decided here is decided
+//!   product's known bits, say, or a 32-bit jump): so a jump decided here is decided
 //!   by Linux the same way, and one Linux decides may be walked both
 //!   ways here.
 //! - No state is pruned: every path is counted, against the same limit of
@@ -4155,6 +4155,86 @@ mod tests {
                 ],
             ),
         ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_product_keeps_what_linux_keeps() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let movsx8 = || i(0xbf, 2, 2, 8, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "a signed byte times -3 is at most 384",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx8(),
+                    i(0x27, 2, 0, 0, -3),
+                    i(0xd5, 2, 0, 1, 384),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a signed byte squared is at least -16256",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx8(),
+                    mov_reg(3, 2),
+                    i(0x2f, 2, 3, 0, 0),
+                    i(0x75, 2, 0, 1, -16256),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a 32-bit product of 17 bits by 3",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x54, 2, 0, 0, 0x1ffff),
+                    i(0x24, 2, 0, 0, 3),
+                    i(0xb5, 2, 0, 1, 393_213),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a 64-bit product of 34 bits by 4 is below 2^36",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x77, 2, 0, 0, 30),
+                    i(0x27, 2, 0, 0, 4),
+                    i(0x77, 2, 0, 0, 36),
+                    i(0x15, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![(
+            "a product that may overflow is any value",
+            vec![
+                mov(0, 0),
+                word(),
+                i(0x77, 2, 0, 0, 1),
+                i(0x27, 2, 0, 0, 4),
+                i(0x75, 2, 0, 1, 0),
+                trap(),
+                exit(),
+            ],
+        )];
         for (name, program) in &reached {
             let r = verify(program, Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");

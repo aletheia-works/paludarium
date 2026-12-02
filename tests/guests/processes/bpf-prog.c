@@ -3834,6 +3834,15 @@ static int case_ranges(void) {
          ALWAYS(0x75, 2, 0, 1, -9));
     LOAD("division by a register of 0", MOV(0, 0), WORD, MOV(3, 0), I(0x3f, 2, 3, 0, 0),
          ALWAYS(0x15, 2, 0, 1, 0));
+    /* A product: the ends' products where none overflows. */
+    LOAD("signed byte times -3", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0), I(0x27, 2, 0, 0, -3),
+         ALWAYS(0xd5, 2, 0, 1, 384));
+    LOAD("signed byte squared", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0), MOV_REG(3, 2), I(0x2f, 2, 3, 0, 0),
+         ALWAYS(0x75, 2, 0, 1, -16256));
+    LOAD("32-bit product of 17 bits by 3", MOV(0, 0), WORD, I(0x54, 2, 0, 0, 0x1ffff), I(0x24, 2, 0, 0, 3),
+         ALWAYS(0xb5, 2, 0, 1, 393213));
+    LOAD("64-bit product of 34 bits by 4", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 30), I(0x27, 2, 0, 0, 4),
+         I(0x77, 2, 0, 0, 36), ALWAYS(0x15, 2, 0, 1, 0));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3859,6 +3868,8 @@ static int case_ranges(void) {
     LOAD("remainder by 16 may be 15", MOV(0, 0), MARK, I(0x97, 2, 0, 0, 16), ALWAYS(0xa5, 2, 0, 1, 15));
     LOAD("quotient by a divisor not known", MOV(0, 0), BYTE, LDX_B(3, 10, -16), I(0x3f, 2, 3, 0, 0),
          ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("product that may overflow", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 1), I(0x27, 2, 0, 0, 4),
+         ALWAYS(0x75, 2, 0, 1, 0));
     return 0;
 }
 #undef TRAP

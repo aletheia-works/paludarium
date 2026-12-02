@@ -423,14 +423,24 @@ impl Scalar {
                 }
             }
             Op::Mul => {
-                // Only products of two values of 32 bits, which no 64-bit
-                // product overflows; the bits only from the interval.
-                let small = u64::from(u32::MAX);
-                if w == Width::W64 && a.umax <= small && b.umax <= small {
-                    (r.umin, r.umax) = (a.umin * b.umin, a.umax * b.umax);
+                // The ends' products, unsigned and signed, where none of
+                // them overflows the width; the bits only from the
+                // intervals.
+                if let (Some(lo), Some(hi)) = (
+                    unsigned_in(a.umin.checked_mul(b.umin)),
+                    unsigned_in(a.umax.checked_mul(b.umax)),
+                ) {
+                    (r.umin, r.umax) = (lo, hi);
                 }
-                if w == Width::W32 && a.umax <= 0xffff && b.umax <= 0xffff {
-                    (r.umin, r.umax) = (a.umin * b.umin, a.umax * b.umax);
+                let ends = [
+                    a.smin.checked_mul(b.smin),
+                    a.smin.checked_mul(b.smax),
+                    a.smax.checked_mul(b.smin),
+                    a.smax.checked_mul(b.smax),
+                ]
+                .map(signed_in);
+                if let [Some(p), Some(q), Some(s), Some(t)] = ends {
+                    (r.smin, r.smax) = (p.min(q).min(s).min(t), p.max(q).max(s).max(t));
                 }
             }
             Op::And => {

@@ -696,27 +696,32 @@ verified.
   one side of the sign or else any value of the size's signed range, and
   a shift by a register only of a known amount below the width. Master
   also keeps a stride of a scalar (the step its values are apart, and
-  their remainder by it); none is kept here. It keeps a product's bounds
-  only for factors of 32 bits (16 in a 32-bit product); it keeps no
-  bounds of the low 32 bits of its own (it derives them from the 64-bit
-  ones), learns nothing from a 32-bit jump, nor of registers that are
-  copies of those a jump compares (from `!=` and `BPF_JSET` with a known
-  value it learns what Linux does: a bound that is the value moves off
-  it, a set bit alone is known set, and bits not set are known clear,
-  the bounds made again from the bits); and of a narrower spill it keeps
-  only a known value. It also prunes no states: a path that reaches a
-  state another was in is not walked again, but its instructions are
-  counted all the same, so a program with many branches may reach the
-  limits sooner. A lookup's result may be null until a 64-bit `BPF_JEQ`
-  or `BPF_JNE` with the immediate 0, or with a value's or a map's
-  pointer it equals, tells, or an array's key is one the stack holds
-  ([System calls](./features#system-calls)). Linux 7.0 also learns it
-  from equality with the stack's or the context's pointer, and master
-  from equality with a register it knows is 0; where the two decide
-  differently it refuses, so neither tells here. A read of the stack is
-  known where Linux knows it (zeros stored, a scalar spilled read from
-  its start, an atomic's old value), but not one of zeros and a spill of
-  0 together, which master knows as 0 and Linux 7.0 does not.
+  their remainder by it); none is kept here. Master also keeps one
+  circular interval for both signs, so where the unsigned and signed
+  bounds meet in two pieces it keeps only the smaller one; Linux 7.0,
+  which the differential tests compare with, and the verifier here keep
+  both. It keeps a product's bounds as Linux does (the ends' products,
+  unsigned and signed, where none overflows), but its known bits only
+  from those bounds, where Linux also multiplies the known bits; it
+  keeps no bounds of the low 32 bits of its own (it derives them from
+  the 64-bit ones), learns nothing from a 32-bit jump, nor of registers
+  that are copies of those a jump compares (from `!=` and `BPF_JSET`
+  with a known value it learns what Linux does: a bound that is the
+  value moves off it, a set bit alone is known set, and bits not set are
+  known clear, the bounds made again from the bits); and of a narrower
+  spill it keeps only a known value. It also prunes no states: a path
+  that reaches a state another was in is not walked again, but its
+  instructions are counted all the same, so a program with many branches
+  may reach the limits sooner. A lookup's result may be null until a
+  64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's
+  or a map's pointer it equals, tells, or an array's key is one the
+  stack holds ([System calls](./features#system-calls)). Linux 7.0 also
+  learns it from equality with the stack's or the context's pointer, and
+  master from equality with a register it knows is 0; where the two
+  decide differently it refuses, so neither tells here. A read of the
+  stack is known where Linux knows it (zeros stored, a scalar spilled
+  read from its start, an atomic's old value), but not one of zeros and
+  a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
   Where master and the test machines' Linux 7.0 decide differently, it
   refuses: master takes a larger stack where its JIT can, makes a number
   of a pointer that any operator is applied to, and takes an exit for

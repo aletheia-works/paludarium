@@ -301,9 +301,9 @@ verified.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
-  Only the modification time is kept: their `stat` shows it as the access
-  and change times too, where Linux keeps the access time given and sets
-  the change time to the time of each change. A new mode or owner of
+  Only the modification time is kept: their `stat`, like every file's
+  here, shows access and change times of 0, where Linux keeps the access
+  time given and sets the change time to the time of each change. A new mode or owner of
   `/proc` or `/proc`'s system-wide files, which only root may give these
   files of root's, is `EPERM`, where Linux keeps it, and times set on them
   are not kept: their `stat` shows the times they had.

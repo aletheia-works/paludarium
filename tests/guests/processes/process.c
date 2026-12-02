@@ -17668,6 +17668,17 @@ static int mt_inner(const char *self) {
     printf(" top=%d", mt_result(umount2(m, 0)));
     printf(" beneath=%d", mt_result(umount2(m, 0)));
     printf(" none=%d\n", mt_result(umount2(m, 0)));
+    /* One in a mount moved beneath another goes along with it and stays on
+       it: the top one is not in use, the one beneath is. */
+    printf("cwd beneath top=%d", mt_result(mount("none", m, "tmpfs", 0, NULL)));
+    printf(" moved=%d", mt_result(mount("none", m2, "tmpfs", 0, NULL)));
+    if (chdir(m2)) return 99;
+    printf(" move_mount=%d", mt_result(syscall(429, AT_FDCWD, m2, AT_FDCWD, m, 0x200 /* BENEATH */)));
+    printf(" top=%d", mt_result(umount2(m, 0)));
+    printf(" busy=%d", mt_result(umount2(m, 0)));
+    if (chdir(mt_base)) return 100;
+    printf(" beneath=%d", mt_result(umount2(m, 0)));
+    printf(" none=%d\n", mt_result(umount2(m, 0)));
     /* A mount hides what is under it. */
     printf("hidden mount=%d", mt_result(mount("none", h, "tmpfs", 0, NULL)));
     printf(" under=%d", access(hx, F_OK) ? errno : 0);

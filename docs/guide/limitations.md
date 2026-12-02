@@ -1331,11 +1331,11 @@ verified.
   in it is used by its path, which no longer leads there. For the same
   reason a lookup from a working directory entered before a mount was put
   on top of it finds the files of the mount on top, where Linux finds
-  those of the mount it entered. A mount ID is the
-  lowest free one from 21, and the root's parent is shown as 1. A bind mount keeps its source by path: a rename
-  in another namespace leaves it at the old path, and when its source is
-  removed it shows nothing, where Linux keeps the deleted directory and
-  mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
+  those of the mount it entered. A mount ID is the lowest free one from 21,
+  and the root's parent is shown as 1. A bind mount keeps its source by
+  path: a rename in another namespace leaves it at the old path, and when
+  its source is removed it shows nothing, where Linux keeps the deleted
+  directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file

@@ -490,9 +490,10 @@ impl FilesView {
 /// directories through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relocation {
-    /// A mount moved (`move_mount`, `MS_MOVE`): one that stays where it was
-    /// keeps its hold on the mount it was on, as Linux's `path` keeps its
-    /// mount when another goes on top or beneath.
+    /// A mount moved (`move_mount`, `MS_MOVE`): each keeps its hold on the
+    /// mount it was on, wherever that now is, as a move leaves Linux's
+    /// `path` on its mount: one under a mount moved on top or beneath stays
+    /// on its own, and one in the moved mount goes along on it.
     Move,
     /// `pivot_root`: each is held on the mount now at its place, as
     /// `chroot_fs_refs` puts the old root's users on the new root, though
@@ -526,18 +527,14 @@ impl FilesView {
                 None => return,
             }
         };
-        let cwd = seen_from(&root, cwd).unwrap_or_else(|| b"/".to_vec());
-        let was = root_cell
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or_else(|| b"/".to_vec(), |r| r.path.clone());
-        // Whether one stays is told by its path alone: no move puts a
-        // different mount at the same path in the same change, so the same
-        // path after a move is the same mount.
-        let root_stays = how == Relocation::Move && was == root;
-        let cwd_stays =
-            root_stays && *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) == cwd;
+        // A move leaves each on the mount it was on, which its hold names
+        // already; its new path may not, as the topmost mount there can be
+        // another (one moved beneath). A working directory left outside the
+        // root is put on the root.
+        let inside = seen_from(&root, cwd);
+        let root_stays = how == Relocation::Move;
+        let cwd_stays = root_stays && inside.is_some();
+        let cwd = inside.unwrap_or_else(|| b"/".to_vec());
         if let Some(pin) = self.root_pin.upgrade().filter(|_| !root_stays) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }

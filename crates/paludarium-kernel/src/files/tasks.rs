@@ -1219,14 +1219,15 @@ pub(super) fn timer_slack(
 /// `timens_offsets` of the process: the offsets of the time namespace its
 /// children take (`time_for_children`), as `unshare(CLONE_NEWTIME)` makes
 /// one to set them in before a task enters it. A read shows each clock's,
-/// `monotonic` then `boottime`, as `%-10s %10lld %9ld`. A write takes one or
-/// two lines of a clock (by name, or `1` or `7`), whole seconds and
-/// nanoseconds below a second (`EINVAL` else), and needs the opener to have
-/// `CAP_SYS_TIME` in the user namespace that owns the time namespace
-/// (`EPERM`); `EACCES` once a task has entered it; `ERANGE` for an offset
-/// that would put that clock in the namespace now below 0 or above half of
-/// `KTIME_SEC_MAX` seconds. It takes all that is written. `ESRCH` once the
-/// process has been reaped.
+/// `monotonic` then `boottime`, as `%-10s %10lld %9ld`. A write from the
+/// start, shorter than a page, reads up to two lines of a clock (by name,
+/// or `1` or `7`), whole seconds and nanoseconds below a second (`EINVAL`
+/// else), and takes only the lines it read. It then needs the opener to
+/// have `CAP_SYS_TIME` in the user namespace that owns the time namespace
+/// (`EPERM`); `ERANGE` for an offset that would put that clock in the
+/// namespace now below 0 or above half of `KTIME_SEC_MAX` seconds; and
+/// `EACCES` once a task has entered it. `ESRCH` once the process has been
+/// reaped.
 pub(super) fn timens_offsets(
     c: &Context<'_>,
     task: &Task,

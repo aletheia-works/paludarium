@@ -14997,15 +14997,12 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
             whole(&mut f, b"/proc/self/comm"),
             whole(&mut f, b"/tmp/fp/self/comm")
         );
-        if setup {
-            // The working directory, kept here by its path, would keep the
-            // mount in use.
-            let root = put(&mut f, 0xa0, b"/");
-            assert_eq!(f.ret(80, &[root]), 0);
-        }
+        // A working directory entered before stays on the mount under it.
         assert_eq!(f.ret(166, &[on_proc, 0]), 0);
         assert_eq!(f.ret(166, &[on_proc, 0]), errno(Errno::EINVAL));
     }
+    let root = put(&mut f, 0xa0, b"/");
+    assert_eq!(f.ret(80, &[root]), 0);
     assert_eq!(f.ret(3, &[at_proc]), 0);
     // `mount`'s empty target is still no place.
     assert_eq!(
@@ -15021,6 +15018,46 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
         f.ret(429, &[mount, empty, (-100i64) as u64, on_proc, 4]),
         errno(Errno::EOPNOTSUPP)
     );
+}
+/// A mount moved onto the working directory's directory leaves the working
+/// directory on the mount under it, as Linux's `path` keeps its mount:
+/// `umount2` of the moved one is not `EBUSY` for it. One in the moved
+/// mount still keeps that mount in use.
+#[test]
+fn a_working_directory_stays_on_its_mount_when_one_moves_on_top() {
+    let mut f = fixture();
+    let (tmpfs, under, from, root, empty) = (
+        put(&mut f, 0, b"tmpfs"),
+        put(&mut f, 0x10, b"/tmp/under"),
+        put(&mut f, 0x30, b"/tmp/from"),
+        put(&mut f, 0x50, b"/"),
+        put(&mut f, 0x60, b""),
+    );
+    assert_eq!(f.ret(83, &[under, 0o755]), 0);
+    assert_eq!(f.ret(83, &[from, 0o755]), 0);
+    // In a mount namespace of its own, whose mounts are private.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    assert_eq!(f.ret(80, &[under]), 0);
+    // `move_mount` of an `fsmount` one.
+    let fd = f.ret(430, &[tmpfs, 0]);
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
+    let mount = f.ret(432, &[fd, 0, 0]);
+    assert!((mount as i64) >= 0);
+    assert_eq!(f.ret(429, &[mount, empty, (-100i64) as u64, under, 4]), 0);
+    assert_eq!(f.ret(3, &[mount]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), 0);
+    // `MS_MOVE` of one mounted elsewhere.
+    assert_eq!(f.ret(165, &[tmpfs, from, tmpfs, 0, 0]), 0);
+    assert_eq!(f.ret(165, &[from, under, 0, 1 << 13, 0]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), 0);
+    // A working directory in the moved mount moves with it and keeps it.
+    assert_eq!(f.ret(165, &[tmpfs, from, tmpfs, 0, 0]), 0);
+    assert_eq!(f.ret(80, &[from]), 0);
+    assert_eq!(f.ret(165, &[from, under, 0, 1 << 13, 0]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), errno(Errno(16)));
+    assert_eq!(f.ret(80, &[root]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), 0);
 }
 /// `mount -t proc` makes a proc file system with the kernel's own `/proc`'s
 /// files, on a directory or on `/proc` itself, which `umount2` takes away

@@ -488,8 +488,16 @@ impl FilesView {
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both
     /// from the machine's root, with their holds on the mounts there; a
-    /// working directory not under the root is the root.
-    fn relocate(&self, caches: &Arc<crate::page_cache::PageCaches>, root: Vec<u8>, cwd: &[u8]) {
+    /// working directory not under the root is the root. With `keep`, one
+    /// that stays where it was keeps its hold on the mount it was on, as
+    /// Linux's `path` keeps its mount when another goes on top.
+    fn relocate(
+        &self,
+        caches: &Arc<crate::page_cache::PageCaches>,
+        root: Vec<u8>,
+        cwd: &[u8],
+        keep: bool,
+    ) {
         let (Some(space), Some(root_cell), Some(cwd_cell)) = (
             self.space.upgrade(),
             self.root.upgrade(),
@@ -507,14 +515,22 @@ impl FilesView {
             }
         };
         let cwd = seen_from(&root, cwd).unwrap_or_else(|| b"/".to_vec());
-        if let Some(pin) = self.root_pin.upgrade() {
+        let was = root_cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(|| b"/".to_vec(), |r| r.path.clone());
+        let root_stays = keep && was == root;
+        let cwd_stays =
+            root_stays && *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) == cwd;
+        if let Some(pin) = self.root_pin.upgrade().filter(|_| !root_stays) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }
         *root_cell.lock().unwrap_or_else(PoisonError::into_inner) = (root != b"/").then(|| Root {
             path: root,
             fs: Arc::clone(&fs),
         });
-        if let Some(home) = self.home.upgrade() {
+        if let Some(home) = self.home.upgrade().filter(|_| !cwd_stays) {
             let hold = caches.hold(&*fs, &cwd);
             let last = std::mem::replace(
                 &mut *home.lock().unwrap_or_else(PoisonError::into_inner),
@@ -531,10 +547,13 @@ impl Files {
     /// mounts (Linux's dentries go with a moved mount, and
     /// `chroot_fs_refs` puts the old root's users on the new one): `place`
     /// gets each root and then its working directory, from the machine's
-    /// root, and gives back where they now are.
+    /// root, and gives back where they now are. With `keep` (a move, not
+    /// `pivot_root`), one that stays where it was keeps its hold on its
+    /// mount.
     pub(crate) fn relocate(
         &self,
         processes: &crate::processes::Processes,
+        keep: bool,
         place: impl FnOnce(&[Vec<u8>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let table = self.mount_table();
@@ -576,7 +595,7 @@ impl Files {
         let placed = place(&paths)?;
         for (v, pair) in views.iter().zip(placed.chunks(2)) {
             if let [root, cwd] = pair {
-                v.relocate(&self.caches, root.clone(), cwd);
+                v.relocate(&self.caches, root.clone(), cwd, keep);
             }
         }
         Ok(())

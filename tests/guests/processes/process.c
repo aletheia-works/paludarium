@@ -17626,6 +17626,29 @@ static int mt_inner(const char *self) {
            access(inside, F_OK) ? errno : 0);
     close(fd);
     printf("umount again=%d\n", mt_result(umount2(m, 0)));
+    /* A mount moved onto the working directory's directory leaves the
+       working directory on the mount under it: not busy for it. */
+    if (chdir(m)) return 92;
+    printf("moved over cwd mount=%d", mt_result(mount("none", m2, "tmpfs", 0, NULL)));
+    printf(" move=%d", mt_result(mount(m2, m, NULL, MS_MOVE, NULL)));
+    printf(" umount=%d", mt_result(umount2(m, 0)));
+    int ctx = (int)syscall(430, "tmpfs", 0);
+    int made = ctx < 0 || syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0) ? -1 : (int)syscall(432, ctx, 0, 0);
+    printf(" fsmount=%d", made < 0 ? errno : 0);
+    if (made >= 0) {
+        printf(" move_mount=%d", mt_result(syscall(429, made, "", AT_FDCWD, m, 0x4 /* F_EMPTY_PATH */)));
+        close(made);
+        printf(" umount=%d", mt_result(umount2(m, 0)));
+    }
+    if (ctx >= 0) close(ctx);
+    if (chdir(mt_base)) return 93;
+    /* One in the moved mount moves with it and keeps it in use. */
+    printf(" inside mount=%d", mt_result(mount("none", m2, "tmpfs", 0, NULL)));
+    if (chdir(m2)) return 94;
+    printf(" move=%d", mt_result(mount(m2, m, NULL, MS_MOVE, NULL)));
+    printf(" busy=%d", mt_result(umount2(m, 0)));
+    if (chdir(mt_base)) return 95;
+    printf(" umount=%d\n", mt_result(umount2(m, 0)));
     /* A mount hides what is under it. */
     printf("hidden mount=%d", mt_result(mount("none", h, "tmpfs", 0, NULL)));
     printf(" under=%d", access(hx, F_OK) ? errno : 0);

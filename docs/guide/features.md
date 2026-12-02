@@ -3094,7 +3094,8 @@ kernel.
   user namespace (`EPERM`), and no Landlock domain that handles file access
   (`EPERM`). A mount in use, by an open file (an `O_PATH` one and a mapping
   too), a working directory or a root, or with other mounts on it, is
-  `EBUSY`, unless `MNT_DETACH` takes it and those on it away at once, their
+  `EBUSY` (a working directory or a root entered before a mount was moved
+  on top stays on the mount under it, as on Linux), unless `MNT_DETACH` takes it and those on it away at once, their
   open files still reading and writing. `MNT_EXPIRE` (`EINVAL` with
   `MNT_FORCE` or `MNT_DETACH`, or of the caller's root) marks a mount no one
   uses (`EAGAIN`) and unmounts it the next time; a lookup that ends on the

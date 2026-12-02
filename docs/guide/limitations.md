@@ -1307,10 +1307,7 @@ verified.
   path, and `rmdir` of a directory that is a mount point in another
   namespace leaves that mount there, where Linux detaches it. A detached
   mount's open files keep working, but a working directory or a descriptor
-  in it is used by its path, which no longer leads there. For the same
-  reason a working directory entered before a mount goes on top of it
-  keeps the new mount in use, so `umount2` of it gives `EBUSY`; on Linux
-  the working directory stays on the mount underneath. A mount ID is the
+  in it is used by its path, which no longer leads there. A mount ID is the
   lowest free one from 21, and the root's parent is shown as 1. A bind mount keeps its source by path: a rename
   in another namespace leaves it at the old path, and when its source is
   removed it shows nothing, where Linux keeps the deleted directory and

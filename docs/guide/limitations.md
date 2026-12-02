@@ -676,29 +676,32 @@ verified.
   frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
   before the walk as master does ("recursive call from %s() to %s()",
   `EINVAL`): the differential tests compare the line with that kernel,
-  and master's check comes here once it has it. What the verifier
-  knows of a scalar is never more than Linux knows, and is less in
-  places, so it may walk both ways of a jump Linux knows goes one way:
-  it does not follow a division or a remainder of a value it does not
-  know, which Linux follows by a known divisor. It follows, as Linux
-  does, `BPF_NEG` as 0 minus the value, a byte swap as its known bits
-  swapped, the bounds made again from them, a sign-extending move or
-  load as an interval that stays on one side of the sign or else any
-  value of the size's signed range, and a shift by a register only of a
-  known amount below the width. It keeps a product's bounds only for
-  factors of 32 bits (16 in a 32-bit product); it keeps no bounds of the
-  low 32 bits of its own (it derives them from the 64-bit ones), learns
-  nothing from a 32-bit jump, nor of registers that are copies of those
-  a jump compares (from `!=` and `BPF_JSET` with a known value it learns
-  what Linux does: a bound that is the value moves off it, a set bit
-  alone is known set, and bits not set are known clear, the bounds made
-  again from the bits); and of a narrower spill it keeps only a known
-  value. It also prunes no states: a path that reaches a state another
-  was in is not walked again, but its instructions are counted all the
-  same, so a program with many branches may reach the limits sooner. A
-  lookup's result may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with
-  the immediate 0, or with a value's or a map's pointer it equals, tells,
-  or an array's key is one the stack holds
+  and master's check comes here once it has it. What the verifier knows
+  of a scalar is never more than Linux knows, and is less in places, so
+  it may walk both ways of a jump Linux knows goes one way. It follows,
+  as Linux does, a division or a remainder only by a known value (a
+  quotient as the interval's ends divided, a remainder below the divisor
+  and of the dividend's sign, or the dividend itself when it is already
+  within that; x / 0 is 0 and x % 0 is x), `BPF_NEG` as 0 minus the
+  value, a byte swap as its known bits swapped, the bounds made again
+  from them, a sign-extending move or load as an interval that stays on
+  one side of the sign or else any value of the size's signed range, and
+  a shift by a register only of a known amount below the width. Master
+  also keeps a stride of a scalar (the step its values are apart, and
+  their remainder by it); none is kept here. It keeps a product's bounds
+  only for factors of 32 bits (16 in a 32-bit product); it keeps no
+  bounds of the low 32 bits of its own (it derives them from the 64-bit
+  ones), learns nothing from a 32-bit jump, nor of registers that are
+  copies of those a jump compares (from `!=` and `BPF_JSET` with a known
+  value it learns what Linux does: a bound that is the value moves off
+  it, a set bit alone is known set, and bits not set are known clear,
+  the bounds made again from the bits); and of a narrower spill it keeps
+  only a known value. It also prunes no states: a path that reaches a
+  state another was in is not walked again, but its instructions are
+  counted all the same, so a program with many branches may reach the
+  limits sooner. A lookup's result may be null until a 64-bit `BPF_JEQ`
+  or `BPF_JNE` with the immediate 0, or with a value's or a map's
+  pointer it equals, tells, or an array's key is one the stack holds
   ([System calls](./features#system-calls)). Linux 7.0 also learns it
   from equality with the stack's or the context's pointer, and master
   from equality with a register it knows is 0; where the two decide

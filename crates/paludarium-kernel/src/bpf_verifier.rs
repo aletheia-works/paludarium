@@ -37,7 +37,7 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and its
 //!   bounds) is never more than Linux knows, and less in places (a
-//!   division, say, or a 32-bit jump): so a jump decided here is decided
+//!   product, say, or a 32-bit jump): so a jump decided here is decided
 //!   by Linux the same way, and one Linux decides may be walked both
 //!   ways here.
 //! - No state is pruned: every path is counted, against the same limit of
@@ -2833,10 +2833,13 @@ fn pointer_math(
 }
 
 /// An operation of two scalars: of two known values, the value, where
-/// Linux's known bits give it exactly; of others, what [`Scalar::binary`]
-/// follows of it, and an unknown value for the rest.
+/// Linux's known bits give it exactly; of others, and of a division or a
+/// remainder (whose value Linux has from its interval), what
+/// [`Scalar::binary`] follows of it, and an unknown value for the rest.
 fn scalar_math(insn: Insn, a: Scalar, b: Scalar) -> Reg {
-    if let (Some(a), Some(b)) = (a.known(), b.known()) {
+    if let (Some(a), Some(b)) = (a.known(), b.known())
+        && !matches!(insn.op(), alu::DIV | alu::MOD)
+    {
         return constant_math(insn, a, b).map_or(UNKNOWN, value);
     }
     let w = if insn.class() == class::ALU64 {
@@ -2854,7 +2857,12 @@ fn scalar_math(insn: Insn, a: Scalar, b: Scalar) -> Reg {
         alu::LSH => Op::Lsh,
         alu::RSH => Op::Rsh,
         alu::ARSH => Op::Arsh,
-        // A division and a remainder, signed or not.
+        alu::DIV => Op::Div {
+            signed: insn.off == 1,
+        },
+        alu::MOD => Op::Mod {
+            signed: insn.off == 1,
+        },
         _ => return UNKNOWN,
     };
     Scalar::binary(op, w, a, b).map_or(UNKNOWN, Reg::Scalar)
@@ -4018,6 +4026,142 @@ mod tests {
     }
 
     #[test]
+    fn a_division_by_a_known_value_keeps_what_linux_keeps() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let trap = || ldx(0x10, 0, 2, 0);
+        let movsx8 = || i(0xbf, 2, 2, 8, 0);
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "a remainder by 16 is at most 15",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x97, 2, 0, 0, 16),
+                    i(0xb5, 2, 0, 1, 15),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a byte's remainder by 1000 is the byte",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x97, 2, 0, 0, 1000),
+                    i(0xb5, 2, 0, 1, 255),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a byte's quotient by 16 is at most 15",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    i(0x37, 2, 0, 0, 16),
+                    i(0xb5, 2, 0, 1, 15),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a known quotient, then a known remainder",
+                vec![
+                    mov(0, 0),
+                    mov(2, 64),
+                    i(0x37, 2, 0, 0, 0x7fff_ffff),
+                    i(0xb4, 3, 0, 0, -8),
+                    i(0x9f, 2, 3, 0, 0),
+                    i(0x55, 2, 0, 1, 255),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a 32-bit remainder of -1 by 7 is below 7",
+                vec![
+                    mov(0, 0),
+                    mov(2, -1),
+                    i(0x94, 2, 0, 0, 7),
+                    i(0xa5, 2, 0, 1, 63),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a signed quotient by -2 is at most 64",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx8(),
+                    i(0x37, 2, 0, 1, -2),
+                    i(0xd5, 2, 0, 1, 64),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a signed remainder by 10 is at least -9",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    movsx8(),
+                    i(0x97, 2, 0, 1, 10),
+                    i(0x75, 2, 0, 1, -9),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a division by a register of 0 is 0",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    mov(3, 0),
+                    i(0x3f, 2, 3, 0, 0),
+                    i(0x15, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let reached: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "a remainder by 16 may be 15",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x97, 2, 0, 0, 16),
+                    i(0xa5, 2, 0, 1, 15),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a quotient by a divisor not known is any value",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    ldx(0x10, 3, 10, -16),
+                    i(0x3f, 2, 3, 0, 0),
+                    i(0xb5, 2, 0, 1, 255),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
         // A 64-bit constant counts once.
@@ -4324,21 +4468,16 @@ mod tests {
             mov(0, 0),
             exit(),
         ]);
-        // A division is not followed here, so both ways are walked.
-        assert!(
-            verify(
-                &[
-                    mov(1, 8),
-                    i(0x37, 1, 0, 0, 2),
-                    i(0x55, 1, 0, 1, 4),
-                    ldx(0x18, 0, 1, 0),
-                    mov(0, 0),
-                    exit()
-                ],
-                Options::default()
-            )
-            .is_err()
-        );
+        // 8 / 2 == 4, from the interval as Linux has it, so the read
+        // of a scalar is never reached.
+        ok(&[
+            mov(1, 8),
+            i(0x37, 1, 0, 0, 2),
+            i(0x15, 1, 0, 1, 4),
+            ldx(0x18, 0, 1, 0),
+            mov(0, 0),
+            exit(),
+        ]);
     }
 
     #[test]

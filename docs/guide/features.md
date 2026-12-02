@@ -6746,9 +6746,10 @@ kernel.
   Of a scalar it knows which bits are known and the unsigned and signed
   bounds, as Linux keeps them: after a narrow load, zero- or
   sign-extending; after an addition, a subtraction, a product, an AND,
-  an OR, an XOR or a shift by a known amount, of 64 or 32 bits (a 32-bit
-  result is below 2^32); after a negation, a byte swap or a
-  sign-extending move; through copies and spills; and after a
+  an OR, an XOR, a shift by a known amount, or a division or a remainder
+  by a known value, signed or not, of 64 or 32 bits (a 32-bit result is
+  below 2^32); after a negation, a byte swap or a sign-extending move;
+  through copies and spills; and after a
   conditional jump on either side (an order narrows both operands, an
   equality makes them one, and `!=` or `BPF_JSET` with a known value
   narrows the other operand's bounds or bits). A conditional jump these

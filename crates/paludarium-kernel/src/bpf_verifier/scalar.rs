@@ -464,6 +464,55 @@ impl Scalar {
                     }
                 }
             }
+            Op::Div { signed } | Op::Mod { signed } => {
+                // Only by a divisor known (is_safe_to_compute_dst_reg_range).
+                let c = b.known()?;
+                let div = matches!(op, Op::Div { .. });
+                // BPF's x / 0 is 0, and x % 0 is x.
+                if c == 0 {
+                    return Some(if div { Scalar::exact_in(0, w) } else { a });
+                }
+                let sc = w.signed_of(c);
+                match (div, signed) {
+                    // Dividing by a positive number keeps the order of
+                    // the ends.
+                    (true, false) => (r.umin, r.umax) = (a.umin / c, a.umax / c),
+                    // BPF's least value / -1 is itself; with any other
+                    // value beside it the quotients wrap round.
+                    (true, true) if a.smin == smin_w && sc == -1 => {
+                        if a.smax == smin_w {
+                            (r.smin, r.smax) = (smin_w, smin_w);
+                        }
+                    }
+                    (true, true) => {
+                        let (x, y) = (a.smin / sc, a.smax / sc);
+                        (r.smin, r.smax) = (x.min(y), x.max(y));
+                    }
+                    // A remainder is below the divisor, and an interval
+                    // already below it is left as it was.
+                    (false, false) => {
+                        if a.umax < c {
+                            return Some(a);
+                        }
+                        (r.umin, r.umax) = (0, c - 1);
+                    }
+                    // A signed remainder takes the dividend's sign, and
+                    // is smaller in size than the divisor.
+                    (false, true) => {
+                        let most = (sc.unsigned_abs() - 1) as i64;
+                        if -most <= a.smin && a.smax <= most {
+                            return Some(a);
+                        }
+                        (r.smin, r.smax) = if a.smin >= 0 {
+                            (0, a.smax.min(most))
+                        } else if a.smax <= 0 {
+                            (a.smin.max(-most), 0)
+                        } else {
+                            (-most, most)
+                        };
+                    }
+                }
+            }
         }
         Some(r.tidy(w))
     }
@@ -614,6 +663,14 @@ pub(super) enum Op {
     Lsh,
     Rsh,
     Arsh,
+    /// `BPF_DIV`, signed when the instruction's offset is 1.
+    Div {
+        signed: bool,
+    },
+    /// `BPF_MOD`, signed when the instruction's offset is 1.
+    Mod {
+        signed: bool,
+    },
 }
 
 /// The conditions of a conditional jump.
@@ -719,6 +776,18 @@ mod tests {
             Op::And => a & b,
             Op::Or => a | b,
             Op::Xor => a ^ b,
+            Op::Div { .. } | Op::Mod { .. } if b == 0 => {
+                if matches!(op, Op::Div { .. }) {
+                    0
+                } else {
+                    a
+                }
+            }
+            Op::Div { signed: false } => a / b,
+            Op::Mod { signed: false } => a % b,
+            // BPF's least value / -1 is itself, and its % -1 is 0.
+            Op::Div { signed: true } => w.signed_of(a).wrapping_div(w.signed_of(b)) as u64,
+            Op::Mod { signed: true } => w.signed_of(a).wrapping_rem(w.signed_of(b)) as u64,
             _ if b >= u64::from(w.bits()) => return None,
             Op::Lsh => a << k,
             Op::Rsh => a >> k,
@@ -727,7 +796,7 @@ mod tests {
         Some(r & w.max())
     }
 
-    const OPS: [Op; 9] = [
+    const OPS: [Op; 13] = [
         Op::Add,
         Op::Sub,
         Op::Mul,
@@ -737,6 +806,10 @@ mod tests {
         Op::Lsh,
         Op::Rsh,
         Op::Arsh,
+        Op::Div { signed: false },
+        Op::Div { signed: true },
+        Op::Mod { signed: false },
+        Op::Mod { signed: true },
     ];
     const CONDS: [Cond; 12] = [
         Cond::Eq,

@@ -3818,6 +3818,22 @@ static int case_ranges(void) {
          ALWAYS(0xad, 2, 3, 1, 0));
     LOAD("a known value sign-extended", MOV(0, 0), MOV(2, 0x80), I(0xbf, 2, 2, 8, 0),
          ALWAYS(0x15, 2, 0, 1, -128));
+    /* A division or a remainder by a known value. */
+    LOAD("remainder by 16 of a 32-bit load", MOV(0, 0), MARK, I(0x97, 2, 0, 0, 16),
+         ALWAYS(0xb5, 2, 0, 1, 15));
+    LOAD("byte remainder by 1000 is the byte", MOV(0, 0), BYTE, I(0x97, 2, 0, 0, 1000),
+         ALWAYS(0xb5, 2, 0, 1, 255));
+    LOAD("byte quotient by 16", MOV(0, 0), BYTE, I(0x37, 2, 0, 0, 16), ALWAYS(0xb5, 2, 0, 1, 15));
+    LOAD("known quotient then remainder", MOV(0, 0), MOV(2, 64), I(0x37, 2, 0, 0, 0x7fffffff),
+         I(0xb4, 3, 0, 0, -8), I(0x9f, 2, 3, 0, 0), ALWAYS(0x55, 2, 0, 1, 255));
+    LOAD("32-bit remainder of -1 by 7", MOV(0, 0), MOV(2, -1), I(0x94, 2, 0, 0, 7),
+         ALWAYS(0xa5, 2, 0, 1, 63));
+    LOAD("signed quotient by -2", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0), I(0x37, 2, 0, 1, -2),
+         ALWAYS(0xd5, 2, 0, 1, 64));
+    LOAD("signed remainder by 10", MOV(0, 0), BYTE, I(0xbf, 2, 2, 8, 0), I(0x97, 2, 0, 1, 10),
+         ALWAYS(0x75, 2, 0, 1, -9));
+    LOAD("division by a register of 0", MOV(0, 0), WORD, MOV(3, 0), I(0x3f, 2, 3, 0, 0),
+         ALWAYS(0x15, 2, 0, 1, 0));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3840,6 +3856,9 @@ static int case_ranges(void) {
     LOAD("byte swap of a word is any 16 bits", MOV(0, 0), WORD, I(0xd7, 2, 0, 0, 16),
          ALWAYS(0xb5, 2, 0, 1, 0xff00));
     LOAD("movsx8 of a word is any byte", MOV(0, 0), WORD, I(0xbf, 2, 2, 8, 0), ALWAYS(0x75, 2, 0, 1, 0));
+    LOAD("remainder by 16 may be 15", MOV(0, 0), MARK, I(0x97, 2, 0, 0, 16), ALWAYS(0xa5, 2, 0, 1, 15));
+    LOAD("quotient by a divisor not known", MOV(0, 0), BYTE, LDX_B(3, 10, -16), I(0x3f, 2, 3, 0, 0),
+         ALWAYS(0xb5, 2, 0, 1, 255));
     return 0;
 }
 #undef TRAP

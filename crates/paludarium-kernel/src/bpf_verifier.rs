@@ -1062,14 +1062,55 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
 }
 
 /// What a register holds: Linux's `enum bpf_reg_type`, for the types in
-/// range, with a pointer's fixed offset (`reg->off`) and what the verifier
-/// knows of a scalar.
+/// range, with a pointer's fixed offset (`reg->off`), and what the verifier
+/// knows of a scalar and the copies it is one of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Reg {
     NotInit,
-    Scalar(Scalar),
+    Scalar(Scalar, Link),
     Ptr(Ptr, i32),
 }
+
+/// The copies of one value a scalar is one of (`reg->id`): the registers
+/// and spills a move, a spill or a fill made of it, which hold the value
+/// still. What a jump tells of one is what every other copy is told
+/// ([`State::sync`]). `id` names them, 0 none.
+///
+/// Where Linux may count a register among them but it is not sure here
+/// that Linux tells it what a jump tells of the others, as after the copy
+/// plus a constant that Linux follows (`BPF_ADD_CONST`), or a narrower
+/// spill or fill, the copy is not `sure`: it is counted as one of them,
+/// for the most a jump tells ([`LINKED_REGS`]), but neither tells nor is
+/// told anything. So what is known here stays no more than what Linux
+/// knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Link {
+    id: u32,
+    sure: bool,
+}
+
+impl Link {
+    /// One of no copies.
+    const NONE: Link = Link { id: 0, sure: false };
+    /// The same copies, counted only.
+    fn counted(self) -> Link {
+        Link {
+            sure: false,
+            ..self
+        }
+    }
+    /// The same copies, sure only if `sure`.
+    fn sure_if(self, sure: bool) -> Link {
+        if sure { self } else { self.counted() }
+    }
+}
+
+/// The most copies a jump tells what it tells of the registers it compares
+/// (`LINKED_REGS_MAX`): 6 in 7.0, 5 in master (`BPF_LINKED_REGS_MAX`), so
+/// that where the two decide differently, it does as the one that refuses.
+/// Linux makes the copies past them no copies; here they are counted only
+/// ([`State::cap_copies`]).
+const LINKED_REGS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ptr {
@@ -1101,23 +1142,28 @@ impl Ptr {
 }
 
 /// A scalar the verifier knows nothing of.
-const UNKNOWN: Reg = Reg::Scalar(Scalar::ANY);
+const UNKNOWN: Reg = Reg::Scalar(Scalar::ANY, Link::NONE);
 
 /// The scalar `v`.
 fn value(v: u64) -> Reg {
-    Reg::Scalar(Scalar::exact(v))
+    Reg::Scalar(Scalar::exact(v), Link::NONE)
+}
+
+/// A scalar of no copies.
+fn scalar(v: Scalar) -> Reg {
+    Reg::Scalar(v, Link::NONE)
 }
 
 /// A scalar known to be 0.
 fn is_zero(reg: Reg) -> bool {
-    matches!(reg, Reg::Scalar(v) if v.known() == Some(0))
+    matches!(reg, Reg::Scalar(v, _) if v.known() == Some(0))
 }
 
 /// `reg_type_str` of a register.
 fn reg_name(reg: Reg) -> &'static str {
     match reg {
         Reg::NotInit => "?",
-        Reg::Scalar(_) => "scalar",
+        Reg::Scalar(..) => "scalar",
         Reg::Ptr(p, _) => p.name(),
     }
 }
@@ -1129,7 +1175,8 @@ fn reg_name(reg: Reg) -> &'static str {
 /// may read slots never written (`allow_uninit_stack`), so those are bytes
 /// too. `zeros` has bit `i` set where `slot_type[i]` is `STACK_ZERO`,
 /// which a store of 0 that is no spill makes: byte `i` is the one `i + 1`
-/// below the slot's top.
+/// below the slot's top. A narrower spill is only counted among the copies
+/// of its register (`link`), as its value is kept only when known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Bytes(u8),
@@ -1138,6 +1185,7 @@ enum Slot {
         value: Option<u64>,
         size: u8,
         zeros: u8,
+        link: Link,
     },
 }
 
@@ -1205,6 +1253,121 @@ struct State {
 }
 
 impl State {
+    /// Each scalar's copies, in a register or spilled, in the order Linux
+    /// collects them (`collect_linked_regs`): the current frame first and
+    /// its callers' down to the first, in each the registers but the frame
+    /// pointer, then the stack's slots from its top.
+    fn each_link(&mut self, mut f: impl FnMut(&mut Link, Option<&mut Scalar>)) {
+        let frames = std::iter::once((&mut self.regs, &mut self.stack)).chain(
+            self.callers
+                .iter_mut()
+                .rev()
+                .map(|caller| (&mut caller.regs, &mut caller.stack)),
+        );
+        for (regs, stack) in frames {
+            for reg in &mut regs[..FP] {
+                if let Reg::Scalar(v, link) = reg {
+                    f(link, Some(v));
+                }
+            }
+            for slot in stack.iter_mut() {
+                match slot {
+                    Slot::Spill(Reg::Scalar(v, link)) => f(link, Some(v)),
+                    Slot::Narrow { link, .. } => f(link, None),
+                    _ => {}
+                }
+            }
+        }
+    }
+    /// An ID no copies have.
+    fn fresh_link(&mut self) -> u32 {
+        let mut most = 0;
+        self.each_link(|link, _| most = most.max(link.id));
+        most + 1
+    }
+    /// `assign_scalar_id_before_mov`: register `r` is copied, so a scalar
+    /// not known becomes one of copies if it was not; the copy's link,
+    /// sure only if `sure`.
+    fn copy_of(&mut self, r: usize, sure: bool) -> Link {
+        let fresh = self.fresh_link();
+        let Reg::Scalar(v, link) = &mut self.regs[r] else {
+            return Link::NONE;
+        };
+        if link.id == 0 {
+            if v.known().is_some() {
+                return Link::NONE;
+            }
+            *link = Link {
+                id: fresh,
+                sure: true,
+            };
+        }
+        link.sure_if(sure)
+    }
+    /// `collect_linked_regs` at a conditional jump, whether or not it is
+    /// taken (as master does it): the copies of the source's, then of the
+    /// destination's, past the most a jump tells, are counted only from
+    /// then on.
+    fn cap_copies(&mut self, insn: Insn) {
+        let id = |reg: Reg| match reg {
+            Reg::Scalar(_, link) if link.id != 0 => Some(link.id),
+            _ => None,
+        };
+        let src = insn.x().then(|| id(self.regs[usize::from(insn.src)]));
+        let dst = id(self.regs[usize::from(insn.dst)]);
+        let mut count = 0;
+        for id in [src.flatten(), dst].into_iter().flatten() {
+            self.each_link(|link, _| {
+                if link.id == id {
+                    if count < LINKED_REGS {
+                        count += 1;
+                    } else {
+                        *link = link.counted();
+                    }
+                }
+            });
+        }
+    }
+    /// `sync_linked_regs` after a jump: every sure copy of the source, then
+    /// of the destination, is what the jump left of it.
+    fn sync(&mut self, insn: Insn) {
+        let src = insn.x().then_some(insn.src);
+        for r in [src, Some(insn.dst)].into_iter().flatten() {
+            let Reg::Scalar(known, link) = self.regs[usize::from(r)] else {
+                continue;
+            };
+            if link.id == 0 || !link.sure {
+                continue;
+            }
+            self.each_link(|copy, v| {
+                if let Some(v) = v
+                    && *copy == link
+                {
+                    *v = known;
+                }
+            });
+        }
+    }
+    /// The state with its copies' IDs numbered in the order they are met:
+    /// what a path does depends on which copies are of one value, not on
+    /// the numbers.
+    fn canonical(&self) -> State {
+        let mut state = self.clone();
+        let mut seen: Vec<u32> = Vec::new();
+        state.each_link(|link, _| {
+            if link.id != 0 {
+                let at = match seen.iter().position(|&id| id == link.id) {
+                    Some(at) => at,
+                    None => {
+                        seen.push(link.id);
+                        seen.len() - 1
+                    }
+                };
+                link.id = at as u32 + 1;
+            }
+        });
+        state
+    }
     /// The current frame's number.
     fn frame(&self) -> u8 {
         self.callers.len() as u8
@@ -1350,6 +1513,7 @@ impl Memo {
         if !self.targets[state.insn] {
             return None;
         }
+        let state = &state.canonical();
         if let Some(&(count, deepest)) = self.walked.get(state) {
             if processed + count <= COMPLEXITY_LIMIT_INSNS
                 && pending + deepest <= COMPLEXITY_LIMIT_JMP_SEQ
@@ -1544,6 +1708,9 @@ impl Walk {
                             }
                         }
                     }
+                    let jump = insns[state.insn];
+                    other.sync(jump);
+                    state.sync(jump);
                     pending.push(other);
                     memo.pushed(pending.len());
                     if pending.len() > COMPLEXITY_LIMIT_JMP_SEQ {
@@ -1648,6 +1815,12 @@ impl Walk {
     fn store(&mut self, s: &mut State, insn: Insn, i: usize, options: Options) -> Checked<()> {
         read_ok(s, insn.src)?;
         read_ok(s, insn.dst)?;
+        // A scalar spilled from a slot's start is a copy of it.
+        if let Reg::Ptr(Ptr::Stack(_), base) = s.regs[usize::from(insn.dst)]
+            && (i64::from(base) + i64::from(insn.off)) % 8 == 0
+        {
+            s.copy_of(usize::from(insn.src), true);
+        }
         let value = Store::Reg(s.regs[usize::from(insn.src)]);
         let pointer = s.regs[usize::from(insn.dst)];
         self.access(s, insn.dst, insn.off, insn.size(), Some(value), options)?;
@@ -1799,6 +1972,7 @@ impl Walk {
                     );
                 }
                 let caller = frame != s.frame();
+                let fresh = s.fresh_link();
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -total);
                 match value {
@@ -1806,7 +1980,7 @@ impl Walk {
                         stack_write(stack, caller, total, bytes, value)?;
                         Ok(Reg::NotInit)
                     }
-                    None => stack_read(stack, total, bytes),
+                    None => stack_read(stack, total, bytes, fresh),
                 }
             }
             Reg::Ptr(Ptr::Ctx, base) => {
@@ -1853,7 +2027,7 @@ impl Walk {
                 self.value_access(ptr, map, total, bytes, write)?;
                 Ok(UNKNOWN)
             }
-            Reg::Scalar(scalar) => {
+            Reg::Scalar(scalar, _) => {
                 if options.strict_alignment && bytes > 1 {
                     match scalar.known() {
                         Some(v) if v.wrapping_add(off as i64 as u64) % bytes as u64 == 0 => {}
@@ -2081,7 +2255,7 @@ impl Walk {
         // check_reg_type and check_mem_size_reg of the size.
         read_ok(s, 4)?;
         let len = match s.regs[4] {
-            Reg::Scalar(len) => match len.known() {
+            Reg::Scalar(len, _) => match len.known() {
                 Some(len) => len,
                 None => return gap("helper sizes the verifier does not know"),
             },
@@ -2418,7 +2592,7 @@ fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
     match s.regs[usize::from(r)] {
         reg if nullable && is_zero(reg) => Ok(()),
         // Linux may know it is 0.
-        Reg::Scalar(_) if nullable => gap("helper arguments the verifier does not know are 0"),
+        Reg::Scalar(..) if nullable => gap("helper arguments the verifier does not know are 0"),
         Reg::Ptr(Ptr::Ctx, off) => ctx_offset(r, off),
         reg => refuse(EACCES, format!("R{r} type={} expected=ctx", reg_name(reg))),
     }
@@ -2491,15 +2665,16 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
     let old = stack[slot];
     // The bytes of a narrower spill: the rest keep STACK_ZERO
     // (mark_stack_slot_misc), and a spill's become STACK_MISC.
-    let spill = |value: Scalar| {
+    let spill = |value: Scalar, link: Link| {
         if bytes == 8 {
-            Slot::Spill(Reg::Scalar(value))
+            Slot::Spill(Reg::Scalar(value, link))
         } else {
             let size = bytes as u8;
             Slot::Narrow {
                 value: value.known(),
                 size,
                 zeros: old.zeros() & !spill_bytes(size),
+                link: link.counted(),
             }
         }
     };
@@ -2514,8 +2689,8 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
             );
         }
         Store::Reg(reg @ Reg::Ptr(..)) => Slot::Spill(reg),
-        Store::Reg(Reg::Scalar(value)) if aligned => spill(value),
-        Store::Imm(imm) if aligned => spill(Scalar::exact(i64::from(imm) as u64)),
+        Store::Reg(Reg::Scalar(value, link)) if aligned => spill(value, link),
+        Store::Imm(imm) if aligned => spill(Scalar::exact(i64::from(imm) as u64), Link::NONE),
         _ => {
             // A spill is scrubbed whole (scrub_spilled_slot: its STACK_ZERO
             // bytes too), then the bytes stored are marked.
@@ -2547,7 +2722,7 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
         return Some(0);
     }
     let value = match slot {
-        Slot::Spill(Reg::Scalar(value)) => value.known(),
+        Slot::Spill(Reg::Scalar(value, _)) => value.known(),
         Slot::Narrow { value, .. } => value,
         _ => return None,
     };
@@ -2565,8 +2740,14 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
 /// unknown. Master's `mark_reg_stack_read` also knows a read of bytes
 /// each `STACK_ZERO` or a spill of 0 as 0, where 7.0 does not: as
 /// where the two decide differently, it does as the one that refuses.
-fn stack_read(stack: &Stack, at: i64, bytes: i64) -> Checked<Reg> {
-    let slot = stack[((-at - 1) / 8) as usize];
+///
+/// A fill is a copy of the spill, which becomes one of copies (with the ID
+/// `fresh`) if it was not: of 8 bytes, or, counted only, of 4 bytes from a
+/// 4-byte spill. A narrower read keeps the spill's copies, as [`narrowed`]
+/// has it.
+fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg> {
+    let index = ((-at - 1) / 8) as usize;
+    let slot = stack[index];
     let read = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
     let known = |known: bool| Ok(if known { value(0) } else { UNKNOWN });
     let held = match slot {
@@ -2577,16 +2758,48 @@ fn stack_read(stack: &Stack, at: i64, bytes: i64) -> Checked<Reg> {
             }
             return Ok(reg);
         }
+        Slot::Spill(Reg::Scalar(v, link)) if bytes == 8 => {
+            let reg = if link.id == 0 && v.known().is_none() {
+                let reg = Reg::Scalar(
+                    v,
+                    Link {
+                        id: fresh,
+                        sure: true,
+                    },
+                );
+                stack[index] = Slot::Spill(reg);
+                reg
+            } else {
+                Reg::Scalar(v, link)
+            };
+            return Ok(reg);
+        }
         Slot::Spill(reg) if bytes == 8 => return Ok(reg),
-        Slot::Spill(Reg::Scalar(scalar)) => scalar,
-        Slot::Narrow { value, .. } => value.map_or(Scalar::ANY, Scalar::exact),
-        Slot::Spill(Reg::NotInit) => Scalar::ANY,
+        Slot::Spill(Reg::Scalar(scalar, link)) => (scalar, link),
+        Slot::Narrow {
+            value, size, link, ..
+        } => {
+            let link = if link.id == 0 && value.is_none() && bytes == 4 && size == 4 {
+                let link = Link {
+                    id: fresh,
+                    sure: false,
+                };
+                if let Slot::Narrow { link: kept, .. } = &mut stack[index] {
+                    *kept = link;
+                }
+                link
+            } else {
+                link.counted()
+            };
+            (value.map_or(Scalar::ANY, Scalar::exact), link)
+        }
+        Slot::Spill(Reg::NotInit) => (Scalar::ANY, Link::NONE),
     };
     let spilled = slot.spilled();
     if bytes <= i64::from(spilled.count_ones()) && at % 8 == 0 {
-        return Ok(Reg::Scalar(held));
+        return Ok(Reg::Scalar(held.0, held.1));
     }
-    known(slot.zeros() & read == read || (held.known() == Some(0) && spilled & read == read))
+    known(slot.zeros() & read == read || (held.0.known() == Some(0) && spilled & read == read))
 }
 
 /// A load of `width`, as Linux leaves the register: the value's low
@@ -2599,14 +2812,17 @@ fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
         size::W => 4,
         _ => return reg,
     };
-    let Reg::Scalar(v) = reg else {
+    let Reg::Scalar(v, link) = reg else {
         return reg;
     };
-    Reg::Scalar(if signed {
+    // A copy stays one if the load leaves its value as it is.
+    let kept = link.sure_if(v.fits(bytes * 8 - u32::from(signed)));
+    let v = if signed {
         v.sign_extended(bytes, Width::W64)
     } else {
         v.truncated(bytes)
-    })
+    };
+    Reg::Scalar(v, kept)
 }
 
 /// `check_alu_op`.
@@ -2618,7 +2834,7 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
         alu::NEG | alu::END => {
             read_ok(s, insn.dst)?;
             match s.regs[dst] {
-                Reg::Scalar(v) => {
+                Reg::Scalar(v, link) => {
                     write_ok(insn.dst)?;
                     s.regs[dst] = if op == alu::NEG {
                         // A negation is 0 - x, as Linux makes it: the
@@ -2629,7 +2845,7 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                             None => {
                                 let w = if wide { Width::W64 } else { Width::W32 };
                                 Scalar::binary(Op::Sub, w, Scalar::exact(0), v)
-                                    .map_or(UNKNOWN, Reg::Scalar)
+                                    .map_or(UNKNOWN, scalar)
                             }
                         }
                     } else {
@@ -2638,7 +2854,10 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                         // BPF_TO_LE only truncates.
                         let swap = wide || insn.x();
                         let size = u32::try_from(insn.imm).unwrap_or(64);
-                        Reg::Scalar(v.byte_swapped(size, swap))
+                        // Only a conversion that leaves the value as it is
+                        // (to little-endian of 64 bits) keeps its copies.
+                        let kept = if swap || size < 64 { Link::NONE } else { link };
+                        Reg::Scalar(v.byte_swapped(size, swap), kept)
                     };
                 }
                 _ => {
@@ -2662,18 +2881,33 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
             }
             write_ok(insn.dst)?;
             let moved = if insn.x() {
-                let src = s.regs[usize::from(insn.src)];
-                match (wide, insn.off, src) {
+                // A copy of a scalar is one of its copies, if the move
+                // leaves the value as it is: a 32-bit move of a value
+                // below 2^32, a sign extension of a value whose sign bit
+                // is clear. Where it is not sure here that Linux finds it
+                // so, the copy is counted only.
+                let src = usize::from(insn.src);
+                match (wide, insn.off, s.regs[src]) {
+                    (true, 0, Reg::Scalar(..)) => {
+                        s.copy_of(src, true);
+                        s.regs[src]
+                    }
                     (true, 0, src) => src,
-                    (false, 0, Reg::Scalar(v)) => Reg::Scalar(Scalar::zero_extended(v.low())),
+                    (false, 0, Reg::Scalar(v, _)) => {
+                        let link = s.copy_of(src, v.fits(32));
+                        Reg::Scalar(Scalar::zero_extended(v.low()), link)
+                    }
                     // A sign extension of 8, 16 or 32 bits to 64, or of
                     // 8 or 16 to 32, zero-extended then.
-                    (true, off @ (8 | 16 | 32), Reg::Scalar(v)) => {
-                        Reg::Scalar(v.sign_extended(off as u32 / 8, Width::W64))
+                    (true, off @ (8 | 16 | 32), Reg::Scalar(v, _)) => {
+                        let link = s.copy_of(src, v.fits(off as u32 - 1));
+                        Reg::Scalar(v.sign_extended(off as u32 / 8, Width::W64), link)
                     }
-                    (false, off @ (8 | 16), Reg::Scalar(v)) => Reg::Scalar(Scalar::zero_extended(
-                        v.low().sign_extended(off as u32 / 8, Width::W32),
-                    )),
+                    (false, off @ (8 | 16), Reg::Scalar(v, _)) => {
+                        let link = s.copy_of(src, v.fits(off as u32 - 1));
+                        let v = v.low().sign_extended(off as u32 / 8, Width::W32);
+                        Reg::Scalar(Scalar::zero_extended(v), link)
+                    }
                     // A pointer's low half or sign extension.
                     _ => UNKNOWN,
                 }
@@ -2717,9 +2951,21 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                         );
                     }
                 }
-                (Reg::Scalar(v), Reg::Ptr(p, off)) => pointer_math(insn, p, off, v.known(), true)?,
-                (Reg::Ptr(p, off), Reg::Scalar(v)) => pointer_math(insn, p, off, v.known(), false)?,
-                (Reg::Scalar(a), Reg::Scalar(b)) => scalar_math(insn, a, b),
+                (Reg::Scalar(v, _), Reg::Ptr(p, off)) => {
+                    pointer_math(insn, p, off, v.known(), true)?
+                }
+                (Reg::Ptr(p, off), Reg::Scalar(v, _)) => {
+                    pointer_math(insn, p, off, v.known(), false)?
+                }
+                (Reg::Scalar(a, link), Reg::Scalar(b, _)) => match scalar_math(insn, a, b) {
+                    // Linux keeps a copy plus or minus a constant among the
+                    // copies (BPF_ADD_CONST), told what a jump tells of them
+                    // moved by the constant; here it is counted only.
+                    Reg::Scalar(v, _) if matches!(op, alu::ADD | alu::SUB) => {
+                        Reg::Scalar(v, link.counted())
+                    }
+                    reg => reg,
+                },
                 _ => UNKNOWN,
             };
             Ok(())
@@ -2864,7 +3110,7 @@ fn scalar_math(insn: Insn, a: Scalar, b: Scalar) -> Reg {
         },
         _ => return UNKNOWN,
     };
-    Scalar::binary(op, w, a, b).map_or(UNKNOWN, Reg::Scalar)
+    Scalar::binary(op, w, a, b).map_or(UNKNOWN, scalar)
 }
 
 /// The value of an operation of two known values, where Linux's tnum
@@ -2923,8 +3169,11 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
         jmp::JCOND => gap("may_goto"),
         op => {
             read_ok(s, insn.dst)?;
-            let b = if insn.x() {
+            if insn.x() {
                 read_ok(s, insn.src)?;
+            }
+            s.cap_copies(insn);
+            let b = if insn.x() {
                 s.regs[usize::from(insn.src)]
             } else {
                 value(i64::from(insn.imm) as u64)
@@ -2934,7 +3183,7 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
             match (a, b) {
                 // is_branch_taken of two scalars, from what is known of
                 // them; else both ways, each knowing what the jump tells.
-                (Reg::Scalar(x), Reg::Scalar(y)) => {
+                (Reg::Scalar(x, _), Reg::Scalar(y, _)) => {
                     let w = if insn.class() == class::JMP32 {
                         Width::W32
                     } else {
@@ -2950,8 +3199,8 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                 // (reg_not_null, of a value's or a map's here) is not 0.
                 // Master predicts no 32-bit comparison of one
                 // (e51179a4e098), as its low half may be 0.
-                (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), zero @ Reg::Scalar(_))
-                | (zero @ Reg::Scalar(_), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
+                (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), zero @ Reg::Scalar(..))
+                | (zero @ Reg::Scalar(..), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
                     if is_zero(zero)
                         && insn.class() == class::JMP
                         && matches!(op, jmp::JEQ | jmp::JNE) =>
@@ -3124,21 +3373,21 @@ fn refine(s: &mut State, insn: Insn, holds: bool) {
         cond(insn.op()).negated()
     };
     let (dst, src) = (usize::from(insn.dst), usize::from(insn.src));
-    let Reg::Scalar(a) = s.regs[dst] else {
+    let Reg::Scalar(a, la) = s.regs[dst] else {
         return;
     };
-    let b = if insn.x() {
-        let Reg::Scalar(b) = s.regs[src] else {
+    let (b, lb) = if insn.x() {
+        let Reg::Scalar(b, lb) = s.regs[src] else {
             return;
         };
-        b
+        (b, lb)
     } else {
-        Scalar::exact(i64::from(insn.imm) as u64)
+        (Scalar::exact(i64::from(insn.imm) as u64), Link::NONE)
     };
     let (a, b) = Scalar::holds(c, w, a, b);
-    s.regs[dst] = Reg::Scalar(a);
+    s.regs[dst] = Reg::Scalar(a, la);
     if insn.x() {
-        s.regs[src] = Reg::Scalar(b);
+        s.regs[src] = Reg::Scalar(b, lb);
     }
 }
 
@@ -4376,6 +4625,109 @@ mod tests {
         for (name, program) in &reached {
             let r = verify(program, Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_jump_tells_the_copies_what_it_tells() {
+        let word32 = || ldx(0x00, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let trap = |r| ldx(0x10, 0, r, 0);
+        // R3 is compared; the read through R2 is reached only if R2 may be
+        // above 100.
+        let after = |copy: Vec<Insn>| {
+            let mut program = vec![mov(0, 0)];
+            program.extend(copy);
+            program.extend([
+                i(0x25, 3, 0, 4, 100),
+                i(0x25, 2, 0, 1, 100),
+                exit(),
+                trap(2),
+                exit(),
+                exit(),
+            ]);
+            program
+        };
+        let taken = [
+            ("a copy", after(vec![word(), mov_reg(3, 2)])),
+            (
+                "a 32-bit copy of a 32-bit load",
+                after(vec![word32(), i(0xbc, 3, 2, 0, 0)]),
+            ),
+            (
+                "a fill of a spill",
+                after(vec![word(), stx_dw(10, 2, -16), ldx(0x18, 3, 10, -16)]),
+            ),
+            (
+                "a copy of a copy",
+                after(vec![word(), mov_reg(4, 2), mov_reg(3, 4)]),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        // A copy compared, and its spill filled after: the spill is told.
+        let filled = [
+            mov(0, 0),
+            word(),
+            stx_dw(10, 2, -16),
+            i(0x25, 2, 0, 5, 100),
+            ldx(0x18, 2, 10, -16),
+            i(0x25, 2, 0, 1, 100),
+            exit(),
+            trap(2),
+            exit(),
+            exit(),
+        ];
+        assert!(verify(&filled, Options::default()).is_ok());
+        let reached = [
+            (
+                "a copy changed after",
+                after(vec![word(), mov_reg(3, 2), i(0x47, 3, 0, 0, 0)]),
+            ),
+            (
+                "a 32-bit copy of a word",
+                after(vec![word(), i(0xbc, 3, 2, 0, 0)]),
+            ),
+            // Linux follows a copy plus a constant, told what the copy is
+            // told moved by the constant; here it is not.
+            (
+                "a copy plus 0",
+                after(vec![word(), mov_reg(3, 2), i(0x07, 3, 0, 0, 0)]),
+            ),
+            // Linux 7.0 tells six copies, master five: the sixth, R7, is
+            // told nothing, as master has it.
+            (
+                "a sixth copy",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    mov_reg(3, 2),
+                    mov_reg(4, 2),
+                    mov_reg(5, 2),
+                    mov_reg(6, 2),
+                    mov_reg(7, 2),
+                    i(0x25, 2, 0, 8, 100),
+                    mov_reg(0, 3),
+                    mov_reg(0, 4),
+                    mov_reg(0, 5),
+                    mov_reg(0, 6),
+                    i(0x25, 7, 0, 1, 100),
+                    exit(),
+                    trap(7),
+                    exit(),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert!(
+                r.line.ends_with("invalid mem access 'scalar'"),
+                "{name}: {}",
+                r.line
+            );
         }
     }
 

@@ -1039,7 +1039,7 @@
 1038 13 R2 invalid mem access 'scalar'
 1039 13 R5 invalid mem access 'scalar'
 1040 ok 15
-1041 ok 73
+1041 ok 65
 1042 13 R5 invalid mem access 'scalar'
 1043 ok 11
 1044 ok 20
@@ -1373,7 +1373,7 @@
 1372 ok 10
 1373 ok 16
 1374 13 R2 invalid mem access 'scalar'
-1375 ok 47
+1375 ok 44
 1376 ok 11
 1377 13 R3 invalid mem access 'scalar'
 1378 13 R5 invalid mem access 'scalar'

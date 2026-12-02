@@ -708,8 +708,13 @@ verified.
   as Linux 7.0 carries it over (the low bits, each end moved to the low
   half's unsigned bounds, and a sign-extended 32-bit value whose low
   half is not negative bounded by it; master's circular intervals keep
-  all of these), and lost otherwise; it learns nothing of registers
-  that are copies of those a jump compares (from `!=` and `BPF_JSET`
+  all of these), and lost otherwise; what a jump tells of a register it
+  tells the copies of it that a move, a spill of 8 bytes or a fill made
+  (a 32-bit move of a value below 2^32 and a sign extension of a value
+  whose sign bit is clear too), five at most as master has it (Linux 7.0
+  tells six), but not a copy plus a constant or a narrower spill or
+  fill, which Linux follows and which count among the five here but are
+  told nothing (from `!=` and `BPF_JSET`
   with a known value it learns what Linux does: a bound that is the
   value moves off it, a set bit alone is known set, and bits not set are
   known clear, the bounds made again from the bits); and of a narrower

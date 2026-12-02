@@ -241,6 +241,12 @@ impl Scalar {
         (self.bits.unknown == 0).then_some(self.bits.known)
     }
 
+    /// Whether every value is below `2^bits` (`get_reg_width` at most
+    /// `bits`), for `bits` below 64.
+    pub(super) fn fits(self, bits: u32) -> bool {
+        self.umax >> bits == 0
+    }
+
     /// The known bits' values, and the bits not known (a tnum's `value`
     /// and `mask`).
     pub(super) fn bits(self) -> (u64, u64) {

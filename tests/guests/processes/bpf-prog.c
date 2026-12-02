@@ -3856,6 +3856,13 @@ static int case_ranges(void) {
          I(0xc6, 2, 0, 4, 0), NEVER(0xc5, 2, 0, 1, 0), EXIT());
     LOAD("low half above 5", MOV(0, 0), WORD, I(0xb6, 2, 0, 4, 5), NEVER(0x15, 2, 0, 1, 0), EXIT());
     LOAD("low half equal to 7", MOV(0, 0), WORD, I(0x56, 2, 0, 4, 7), NEVER(0x45, 2, 0, 1, 8), EXIT());
+    /* A jump tells every copy of the register it compares what it tells. */
+    LOAD("original of a compared copy", MOV(0, 0), WORD, MOV_REG(3, 2), I(0x25, 3, 0, 4, 100),
+         NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("32-bit copy of a 32-bit load", MOV(0, 0), MARK, I(0xbc, 3, 2, 0, 0),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("fill of a compared spill", MOV(0, 0), WORD, STX_DW(10, 2, -16), I(0x25, 2, 0, 5, 100),
+         LDX_DW(2, 10, -16), NEVER(0x25, 2, 0, 1, 100), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3886,6 +3893,10 @@ static int case_ranges(void) {
     LOAD("any value times 3 may be odd", MOV(0, 0), WORD, I(0x27, 2, 0, 0, 3), NEVER(0x45, 2, 0, 1, 1));
     LOAD("32-bit bound of a word", MOV(0, 0), WORD, I(0x26, 2, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100),
          EXIT());
+    LOAD("copy changed after", MOV(0, 0), WORD, MOV_REG(3, 2), I(0x47, 3, 0, 0, 0),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("32-bit copy of a word", MOV(0, 0), WORD, I(0xbc, 3, 2, 0, 0), I(0x25, 3, 0, 4, 100),
+         NEVER(0x25, 2, 0, 1, 100), EXIT());
     return 0;
 }
 #undef TRAP

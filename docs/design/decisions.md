@@ -259,7 +259,8 @@ CI's own records, so anyone can check it:
 A note on reading the first criterion: `ci.yml` cancels a run on main when a
 newer push to main starts one (`concurrency` with `cancel-in-progress`), so
 many of main's `differential-jit` jobs show as cancelled. A cancelled job did
-not finish its comparison, so it is neither a pass nor a failure.
+not finish its comparison, so it is neither a pass nor a failure: the count
+skips cancelled jobs and reads the runs that finished.
 
 The last criterion holds. With three rounds, the case that tripped changed
 from runner to runner (aube's `list` by 3% on an Intel Xeon 6973P-C; probe's

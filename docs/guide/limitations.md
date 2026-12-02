@@ -700,10 +700,9 @@ verified.
   circular interval for both signs, so where the unsigned and signed
   bounds meet in two pieces it keeps only the smaller one; Linux 7.0,
   which the differential tests compare with, and the verifier here keep
-  both. It keeps a product's bounds as Linux does (the ends' products,
-  unsigned and signed, where none overflows), but its known bits only
-  from those bounds, where Linux also multiplies the known bits; it
-  keeps no bounds of the low 32 bits of its own (it derives them from
+  both. It keeps a product's bounds and known bits as Linux does (the
+  ends' products, unsigned and signed, where none overflows, and the
+  bits by long multiplication); it keeps no bounds of the low 32 bits of its own (it derives them from
   the 64-bit ones), learns nothing from a 32-bit jump, nor of registers
   that are copies of those a jump compares (from `!=` and `BPF_JSET`
   with a known value it learns what Linux does: a bound that is the

@@ -111,6 +111,27 @@ impl Bits {
         let least = diff.wrapping_sub(b.unknown);
         Bits::new(diff, (most ^ least) | self.unknown | b.unknown)
     }
+    /// The bits a value of either has: those both know alike.
+    fn either(self, other: Bits) -> Bits {
+        let differ = (self.known ^ other.known) | self.unknown | other.unknown;
+        Bits::new(self.known & other.known, differ)
+    }
+    /// A product as long multiplication: for each bit of `self`, from the
+    /// lowest, `b` shifted to it is added if the bit is 1, and if the bit
+    /// is unknown the sum is what the sums with and without it share.
+    fn mul(self, b: Bits) -> Bits {
+        let mut sum = Bits::exact(0);
+        let (mut a, mut b) = (self, b);
+        while a.known | a.unknown != 0 {
+            if a.known & 1 != 0 {
+                sum = sum.add(b);
+            } else if a.unknown & 1 != 0 {
+                sum = sum.either(sum.add(b));
+            }
+            (a, b) = (a.shr(1), b.shl(1));
+        }
+        sum
+    }
     fn and(self, b: Bits) -> Bits {
         let known = self.known & b.known;
         let maybe = (self.known | self.unknown) & (b.known | b.unknown);
@@ -423,9 +444,9 @@ impl Scalar {
                 }
             }
             Op::Mul => {
-                // The ends' products, unsigned and signed, where none of
-                // them overflows the width; the bits only from the
-                // intervals.
+                // The product's bits, and the ends' products, unsigned
+                // and signed, where none of them overflows the width.
+                r.bits = a.bits.mul(b.bits).cut(w);
                 if let (Some(lo), Some(hi)) = (
                     unsigned_in(a.umin.checked_mul(b.umin)),
                     unsigned_in(a.umax.checked_mul(b.umax)),

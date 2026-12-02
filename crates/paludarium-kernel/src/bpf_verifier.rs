@@ -37,9 +37,8 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and its
 //!   bounds) is never more than Linux knows, and less in places (a
-//!   product's known bits, say, or a 32-bit jump): so a jump decided here is decided
-//!   by Linux the same way, and one Linux decides may be walked both
-//!   ways here.
+//!   32-bit jump, say): so a jump decided here is decided by Linux the
+//!   same way, and one Linux decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -4218,23 +4217,73 @@ mod tests {
                     exit(),
                 ],
             ),
+            (
+                "any value times 4 has its low 2 bits clear",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x27, 2, 0, 0, 4),
+                    i(0x45, 2, 0, 1, 3),
+                    exit(),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "an odd value times 3 is odd",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x47, 2, 0, 0, 1),
+                    i(0x27, 2, 0, 0, 3),
+                    i(0x45, 2, 0, 1, 1),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "a 32-bit product by 6 is even",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x24, 2, 0, 0, 6),
+                    i(0x45, 2, 0, 1, 1),
+                    exit(),
+                    trap(),
+                    exit(),
+                ],
+            ),
         ];
         for (name, program) in &taken {
             let got = verify(program, Options::default());
             assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
         }
-        let reached: Vec<(&str, Vec<Insn>)> = vec![(
-            "a product that may overflow is any value",
-            vec![
-                mov(0, 0),
-                word(),
-                i(0x77, 2, 0, 0, 1),
-                i(0x27, 2, 0, 0, 4),
-                i(0x75, 2, 0, 1, 0),
-                trap(),
-                exit(),
-            ],
-        )];
+        let reached: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "a product that may overflow is any value",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x77, 2, 0, 0, 1),
+                    i(0x27, 2, 0, 0, 4),
+                    i(0x75, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "any value times 3 may be odd",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x27, 2, 0, 0, 3),
+                    i(0x45, 2, 0, 1, 1),
+                    exit(),
+                    trap(),
+                    exit(),
+                ],
+            ),
+        ];
         for (name, program) in &reached {
             let r = verify(program, Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");

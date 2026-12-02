@@ -139,8 +139,8 @@
    bpf-prog-ranges: programs whose load depends on what the verifier knows
    of a number it does not know the value of: its bounds after a narrow
    load, a 32-bit operation, an AND, a shift, an addition, a product, a
-   copy or a spill, and after a comparison; its bits after an OR or a
-   shift; each in a jump that skips, or falls short of, a read through
+   copy or a spill, and after a comparison; its bits after an OR, a
+   shift or a product; each in a jump that skips, or falls short of, a read through
    the number, which is refused wherever a path reaches it. Then programs
    where neither kernel knows enough to skip it.
    bpf-prog-corpus: 400 programs from a seeded generator, near the edges
@@ -3843,6 +3843,11 @@ static int case_ranges(void) {
          ALWAYS(0xb5, 2, 0, 1, 393213));
     LOAD("64-bit product of 34 bits by 4", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 30), I(0x27, 2, 0, 0, 4),
          I(0x77, 2, 0, 0, 36), ALWAYS(0x15, 2, 0, 1, 0));
+    /* A product's known bits: long multiplication of the bits. */
+    LOAD("any value times 4", MOV(0, 0), WORD, I(0x27, 2, 0, 0, 4), NEVER(0x45, 2, 0, 1, 3));
+    LOAD("odd value times 3", MOV(0, 0), WORD, I(0x47, 2, 0, 0, 1), I(0x27, 2, 0, 0, 3),
+         ALWAYS(0x45, 2, 0, 1, 1));
+    LOAD("32-bit product by 6", MOV(0, 0), WORD, I(0x24, 2, 0, 0, 6), NEVER(0x45, 2, 0, 1, 1));
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3870,6 +3875,7 @@ static int case_ranges(void) {
          ALWAYS(0xb5, 2, 0, 1, 255));
     LOAD("product that may overflow", MOV(0, 0), WORD, I(0x77, 2, 0, 0, 1), I(0x27, 2, 0, 0, 4),
          ALWAYS(0x75, 2, 0, 1, 0));
+    LOAD("any value times 3 may be odd", MOV(0, 0), WORD, I(0x27, 2, 0, 0, 3), NEVER(0x45, 2, 0, 1, 1));
     return 0;
 }
 #undef TRAP

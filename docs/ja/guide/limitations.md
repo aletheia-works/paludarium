@@ -1123,7 +1123,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK`、
   `SO_PRIORITY`、タイムスタンプのものです。TCP のソケットのものは何も読みません。Linux は
-  `SOL_SOCKET` のものを確かめます。接続した TCP のソケットの
+  `SOL_SOCKET` のものを確かめます。ただし制御バッファは、データグラムと同じように写し取り、
+  同じ制限（`ENOBUFS`、`EFAULT`）をかけます。接続した TCP のソケットの
   `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
   デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない

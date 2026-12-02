@@ -1368,7 +1368,9 @@ verified.
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
   `SO_MARK`, `SO_PRIORITY` and the timestamping ones; a TCP socket's
-  reads none, where Linux checks `SOL_SOCKET`'s. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
+  reads none, where Linux checks `SOL_SOCKET`'s, though its control buffer
+  is copied and limited as a datagram's (`ENOBUFS`, `EFAULT`). A connected
+  TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and

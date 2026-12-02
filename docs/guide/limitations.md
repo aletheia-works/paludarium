@@ -103,6 +103,14 @@ verified.
   fs-verity. No file here has fs-verity, and the mask follows v7.0, which
   the differential tests compare, until the runners' kernel has master's
   change.
+- **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
+  an ordinary file (shared anonymous memory, System V shared memory, a
+  hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
+  (`ENOENT`), where Linux opens or `stat`s that mapping's file; its own
+  `lstat` and `readlink` are as on Linux. Listing another process's
+  `map_files` checks only the directory's mode, where Linux's
+  `proc_map_files_readdir` also refuses a reader that may not read the
+  process (`EACCES`), as a lookup of a name there does here too.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
   program's segment, which has no page cache, is mapped exclusively

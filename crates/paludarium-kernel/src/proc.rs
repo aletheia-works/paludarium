@@ -123,9 +123,10 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 42] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 43] = [
     (b"task", 4),
     (b"fd", 4),
+    (b"map_files", 4),
     (b"fdinfo", 4),
     (b"ns", 4),
     (b"net", 4),
@@ -170,9 +171,10 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 42] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 43] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 44] = [
     (b"task", 4),
     (b"fd", 4),
+    (b"map_files", 4),
     (b"fdinfo", 4),
     (b"ns", 4),
     (b"net", 4),
@@ -281,6 +283,10 @@ pub(crate) enum TaskEntry {
     /// `fdinfo`, and its file of a descriptor by number.
     DescriptorInfos,
     DescriptorInfo(u32),
+    /// `map_files`, and its link of a mapping of a file, named by the
+    /// mapping's start and end ([`mapped_range`]).
+    MappedFiles,
+    MappedFile(u64, u64),
     /// `mountinfo` (true) or `mounts`: the mounts of the task's mount
     /// namespace, from its root.
     Mounts(bool),
@@ -396,6 +402,7 @@ pub(crate) fn task_path(
     let entry = |parts: &[&[u8]]| match parts {
         [b"fd"] => TaskEntry::Descriptors,
         [b"fdinfo"] => TaskEntry::DescriptorInfos,
+        [b"map_files"] => TaskEntry::MappedFiles,
         [name] => file(name),
         [b"ns", name] => {
             crate::namespaces::Entry::named(name).map_or(TaskEntry::Missing, TaskEntry::Namespace)
@@ -410,6 +417,9 @@ pub(crate) fn task_path(
         [b"fdinfo", name] => {
             descriptor_number(name).map_or(TaskEntry::Missing, TaskEntry::DescriptorInfo)
         }
+        [b"map_files", name] => mapped_range(name).map_or(TaskEntry::Missing, |(start, end)| {
+            TaskEntry::MappedFile(start, end)
+        }),
         _ => TaskEntry::Missing,
     };
     let thread = |name: &[u8]| descriptor_number(name).filter(|&tid| tid != 0);
@@ -436,7 +446,7 @@ pub(crate) fn task_path(
         // timer slack files and `children` are here
         // (`/proc/self/mountinfo` and `mounts` are [`mount_table`]'s); the
         // rest of its own directory is `own_entry`'s.
-        [b"ns" | b"net", ..]
+        [b"ns" | b"net" | b"map_files", ..]
         | [
             b"uid_map" | b"gid_map" | b"projid_map" | b"setgroups" | b"mounts" | b"mountinfo"
             | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
@@ -448,10 +458,16 @@ pub(crate) fn task_path(
         [] => (None, TaskEntry::Directory),
         _ => (None, entry(&parts)),
     };
-    // A thread's directory has no `coredump_filter`, `timers` and
-    // `timerslack_ns` (`tid_base_stuff`), and only it has `children`.
+    // A thread's directory has no `map_files`, `coredump_filter`, `timers`
+    // and `timerslack_ns` (`tid_base_stuff`), and only it has `children`.
     let entry = match entry {
-        TaskEntry::CoredumpFilter | TaskEntry::Timers | TaskEntry::TimerSlack if tid.is_some() => {
+        TaskEntry::MappedFiles
+        | TaskEntry::MappedFile(..)
+        | TaskEntry::CoredumpFilter
+        | TaskEntry::Timers
+        | TaskEntry::TimerSlack
+            if tid.is_some() =>
+        {
             TaskEntry::Missing
         }
         TaskEntry::Children if tid.is_none() => TaskEntry::Missing,
@@ -1230,6 +1246,25 @@ fn descriptor_number(name: &[u8]) -> Option<u32> {
         return None;
     }
     std::str::from_utf8(name).ok()?.parse().ok()
+}
+/// The start and end of a mapping a name in `map_files` gives, as Linux's
+/// `dname_to_vma_addr` reads it: two numbers in hex, either of which may
+/// have no digits, joined by `-`, with no leading zero but for a start of 0
+/// and an end of just `0`.
+pub(crate) fn mapped_range(name: &[u8]) -> Option<(u64, u64)> {
+    let name = name.strip_suffix(b"/").unwrap_or(name);
+    let hex = |part: &[u8]| -> Option<u64> {
+        part.iter().try_fold(0u64, |value, &digit| {
+            let digit = (digit as char).to_digit(16)?;
+            value.checked_mul(16)?.checked_add(u64::from(digit))
+        })
+    };
+    let at = name.iter().position(|&b| b == b'-')?;
+    let (start, end) = (&name[..at], &name[at + 1..]);
+    if start.len() > 1 && start[0] == b'0' || end.len() > 1 && end[0] == b'0' {
+        return None;
+    }
+    Some((hex(start)?, hex(end)?))
 }
 /// The `fd` directory's `stat`: 0500 and owned, as Linux shows it.
 pub(crate) fn descriptors_stat() -> FileStat {
@@ -3708,6 +3743,30 @@ mod tests {
         );
     }
     #[test]
+    fn map_files_names_are_read_as_linux_reads_them() {
+        assert_eq!(
+            mapped_range(b"7f00a000-7f00c000"),
+            Some((0x7f00_a000, 0x7f00_c000))
+        );
+        assert_eq!(
+            mapped_range(b"7F00A000-7F00C000"),
+            Some((0x7f00_a000, 0x7f00_c000))
+        );
+        // A start of 0, and either number of no digits, are read as 0.
+        assert_eq!(mapped_range(b"0-1000"), Some((0, 0x1000)));
+        assert_eq!(mapped_range(b"-1000"), Some((0, 0x1000)));
+        assert_eq!(mapped_range(b"1000-"), Some((0x1000, 0)));
+        assert_eq!(mapped_range(b"1000-0"), Some((0x1000, 0)));
+        // No other leading zero, nothing else, and nothing past 64 bits.
+        assert_eq!(mapped_range(b"01000-2000"), None);
+        assert_eq!(mapped_range(b"1000-02000"), None);
+        assert_eq!(mapped_range(b"1000-2000-"), None);
+        assert_eq!(mapped_range(b"0x1000-2000"), None);
+        assert_eq!(mapped_range(b"1000"), None);
+        assert_eq!(mapped_range(b"10000000000000000-1"), None);
+        assert_eq!(mapped_range(b"ffffffffffffffff-1"), Some((u64::MAX, 1)));
+    }
+    #[test]
     fn task_paths_are_other_processes_and_threads() {
         let path = |p: &[u8]| task_path(p, 7, 9, false);
         let at = |pid, tid, entry| Some(TaskPath { pid, tid, entry });
@@ -3856,6 +3915,23 @@ mod tests {
             at(8, Some(9), TaskEntry::Syscall)
         );
         assert_eq!(path(b"/proc/8/fd/1"), at(8, None, TaskEntry::Descriptor(1)));
+        // `map_files`, the process's own too, but no thread's.
+        assert_eq!(
+            path(b"/proc/self/map_files"),
+            at(7, None, TaskEntry::MappedFiles)
+        );
+        assert_eq!(
+            path(b"/proc/8/map_files/400000-401000"),
+            at(8, None, TaskEntry::MappedFile(0x40_0000, 0x40_1000))
+        );
+        assert_eq!(
+            path(b"/proc/8/map_files/1x-2"),
+            at(8, None, TaskEntry::Missing)
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/map_files"),
+            at(8, Some(9), TaskEntry::Missing)
+        );
         assert_eq!(path(b"/proc/8/fd/"), at(8, None, TaskEntry::Descriptors));
         assert_eq!(
             path(b"/proc/8/fdinfo/12"),

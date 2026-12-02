@@ -4768,7 +4768,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `fd`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -4898,13 +4898,13 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
   reaped, whatever a mounted host `/proc` holds. `task` lists the threads of
   the process, and `/proc/<pid>/task/<tid>` (the reader's own threads too)
-  has the same files but `task`, `coredump_filter`, `timers` and `timerslack_ns`, and
+  has the same files but `task`, `map_files`, `coredump_filter`, `timers` and `timerslack_ns`, and
   `children` too, of that thread: its name, its signal masks,
   its ID as `Pid` with the process's as `Tgid`, its own credentials (the
   process's `status`, `/proc/self/status` too, shows the leader's, as Linux's
@@ -5031,17 +5031,33 @@ kernel.
   and returns all it was given; once no thread runs in the memory it reads
   empty and a write is `ESRCH`. A thread's directory has none.
 
+- `map_files` (0500, read and looked in as `fd` is) has a link for each
+  mapping of a file, shared anonymous memory's too, named by its start and
+  end in hex (`7f00a000-7f00c000`), in address order, as Linux's
+  `proc_map_files_readdir` names them; a thread's directory has none. A
+  name is looked up only by a reader that may read the process (`EACCES`),
+  and only a mapping's whole range of a file is there (`ENOENT`): two hex
+  numbers, either of which may have no digits, with no leading zero but
+  for a start of 0, as `dname_to_vma_addr` reads them. A link is 0400, and
+  0600 for a file open for writing (shared anonymous memory's is), of size
+  64, and reads as `maps` names the file (`/dev/zero (deleted)` for shared
+  anonymous memory, and the name followed by `(deleted)` once the file is
+  removed). Only a caller with `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE`
+  in the first user namespace follows it (`EPERM`), as Linux's
+  `proc_map_files_get_link` lets it, to the file, which `open` opens again
+  as a link of `fd` does.
+
 - `timers` lists the process's POSIX timers, newest first, as Linux's
   `show_timer` writes them: `ID:` (handed out from 0), `signal:` the signal
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
   thread, numbered in the PID namespace of the proc mount, and `ClockID:`
-  the clock ID given (a CPU clock's negative one too; `CLOCK_PROCESS_CPUTIME_ID`
-  and `CLOCK_THREAD_CPUTIME_ID` show as the caller's own CPU clocks, -6 and
-  -2, as Linux's `timer_create` stores them). A periodic timer whose
-  signal is set aside as ignored (Linux's `ignored_posix_timers`) is still
-  listed, as on Linux.
+  the clock ID given (a CPU clock's negative one too;
+  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` show as the
+  caller's own CPU clocks, -6 and -2, as Linux's `timer_create` stores
+  them). A periodic timer whose signal is set aside as ignored (Linux's
+  `ignored_posix_timers`) is still listed, as on Linux.
 
 - `timerslack_ns` (0666) of a process is its leader thread's timer slack in
   nanoseconds, which `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` set and read

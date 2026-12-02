@@ -1015,6 +1015,8 @@ mod linux {
         processes_proc_locks => ("proc-locks", "process"),
         // Changes a set login user, then becomes an unprivileged user.
         processes_proc_login => ("proc-login", "process", root),
+        // Follows a link as root, then reads them as an unprivileged user.
+        processes_proc_map_files => ("proc-map-files", "process", root),
         processes_proc_maps => ("proc-maps", "process", root),
         processes_proc_mem => ("proc-mem", "process", root),
         // Mounts proc file systems, which takes CAP_SYS_ADMIN.

@@ -9164,6 +9164,24 @@ fn open_path(
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
             return reopen_descriptor(c, &holder, d, flags, mode);
         }
+        // A link of `map_files` opens the mapping's file again, for a
+        // caller that may follow it (`EPERM`), as Linux's
+        // `proc_map_files_get_link` jumps to it.
+        if let crate::proc::TaskEntry::MappedFile(start, end) = path.entry {
+            let vma = tasks::mapped_file(&task, start, end).ok_or(Errno::ENOENT)?;
+            if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+                return Err(Errno(40)); // ELOOP
+            }
+            if flags & (O_NOFOLLOW | O_PATH) != O_NOFOLLOW | O_PATH {
+                tasks::may_follow_mapped(c)?;
+            }
+            if flags & 0o300 == 0o300 {
+                return Err(Errno::EEXIST);
+            }
+            let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+            let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
+            return reopen_descriptor(c, &holder, d, flags, mode);
+        }
         if let crate::proc::TaskEntry::DescriptorInfo(n) = path.entry {
             let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
             let others: Vec<Descriptor> = tasks::descriptors(&task)

@@ -19286,12 +19286,12 @@ static int madvise_lazy_case(void) {
    out from 0), the signal and value as given (sival_ptr in 16 hex
    digits), how it notifies and whom, and the clock ID as given, but
    CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID, which show as the
-   caller's own CPU clocks (-6 and -2). The
-   timers are made with the system call itself, as the C library makes
-   SIGEV_THREAD timers of its own. A deleted timer is gone, and a periodic
-   one whose signal is ignored as it fires, set aside on
-   ignored_posix_timers, is still listed, as it is once its signal is no
-   longer ignored. The PID and the thread's ID are printed as "self". */
+   caller's own CPU clocks (-6 and -2). The timers are made with the
+   system call itself, as the C library makes SIGEV_THREAD timers of its
+   own. A deleted timer is gone, and a periodic one whose signal is
+   ignored as it fires, set aside on ignored_posix_timers, is still
+   listed, as it is once its signal is no longer ignored. The PID and the
+   thread's ID are printed as "self". */
 static void pt_show(const char *label) {
     static char text[4096];
     int fd = open("/proc/self/timers", O_RDONLY);
@@ -19351,6 +19351,184 @@ static int proc_timers_case(void) {
     pt_show("no longer ignored");
     struct itimerspec off = {{0, 0}, {0, 0}};
     syscall(SYS_timer_settime, (int)signalled, 0, &off, NULL);
+    return 0;
+}
+/* The proc-map-files case: /proc/self/map_files has a link for each
+   mapping of a file, shared anonymous memory's too, named by its start and
+   end in hex with no leading zeros, as Linux's proc_map_files_readdir
+   names them: 0500, the process's alone; each link 0400, or 0600 for a
+   file open for writing, of size 64, which reads as maps names the file.
+   A name that is not a mapping's whole range, or not of a file, or that
+   has a leading zero, is not there. Root (the case runs as root) follows a
+   link to the file; an unprivileged user may read it but not follow it
+   (EPERM). Addresses are never printed. */
+static void mf_name(char *out, size_t size, const void *start, size_t length) {
+    snprintf(out, size, "/proc/self/map_files/%lx-%lx", (unsigned long)start,
+             (unsigned long)start + length);
+}
+static void mf_show(const char *label, const char *link, const char *expect) {
+    struct stat st;
+    char target[256];
+    errno = 0;
+    int got = lstat(link, &st);
+    printf("%s: lstat=%d errno=%d", label, got, got ? errno : 0);
+    if (!got) printf(" mode=%o size=%lld", st.st_mode, (long long)st.st_size);
+    errno = 0;
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    printf(" readlink=%d errno=%d", n < 0 ? -1 : 0, n < 0 ? errno : 0);
+    if (n >= 0) {
+        target[n] = 0;
+        if (expect && !strcmp(target, expect)) printf(" target=expected");
+        else printf(" target=%s", target);
+    }
+    printf("\n");
+}
+static void mf_follow(const char *label, const char *link, const struct stat *file) {
+    struct stat st;
+    errno = 0;
+    int got = stat(link, &st);
+    printf("%s: stat=%d errno=%d", label, got, got ? errno : 0);
+    if (!got) printf(" same-inode=%d size=%lld", st.st_ino == file->st_ino, (long long)st.st_size);
+    errno = 0;
+    int fd = open(link, O_RDONLY);
+    printf(" open=%d errno=%d", fd < 0 ? -1 : 0, fd < 0 ? errno : 0);
+    if (fd >= 0) {
+        char c = 0;
+        printf(" read=%c", read(fd, &c, 1) == 1 ? c : '?');
+        close(fd);
+    }
+    errno = 0;
+    fd = open(link, O_RDONLY | O_NOFOLLOW);
+    printf(" nofollow=%d errno=%d\n", fd < 0 ? -1 : 0, fd < 0 ? errno : 0);
+    if (fd >= 0) close(fd);
+}
+/* The links map_files lists, checked against the mappings of files that
+   maps shows (a nonzero inode): as many, each a mapping's range, in order. */
+static void mf_listing(const char *label) {
+    static char maps[65536];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    size_t total = 0;
+    ssize_t n;
+    while (fd >= 0 && total < sizeof maps - 1 &&
+           (n = read(fd, maps + total, sizeof maps - 1 - total)) > 0)
+        total += (size_t)n;
+    if (fd >= 0) close(fd);
+    maps[total] = 0;
+    unsigned long want[256][2];
+    int files = 0;
+    for (char *line = maps; *line && files < 256;) {
+        unsigned long start, end, inode;
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %lu", &start, &end, &inode) == 3 && inode) {
+            want[files][0] = start;
+            want[files][1] = end;
+            files++;
+        }
+        char *next = strchr(line, '\n');
+        if (!next) break;
+        line = next + 1;
+    }
+    DIR *dir = opendir("/proc/self/map_files");
+    if (!dir) {
+        printf("%s: opendir errno=%d\n", label, errno);
+        return;
+    }
+    int listed = 0, matching = 0, plain = 1;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') continue;
+        unsigned long start, end;
+        char again[64];
+        if (sscanf(entry->d_name, "%lx-%lx", &start, &end) != 2) plain = 0;
+        snprintf(again, sizeof again, "%lx-%lx", start, end);
+        if (strcmp(again, entry->d_name) || entry->d_type != DT_LNK) plain = 0;
+        if (listed < files && want[listed][0] == start && want[listed][1] == end) matching++;
+        listed++;
+    }
+    closedir(dir);
+    printf("%s: listed-as-maps=%d in-order=%d plain-names=%d\n", label, listed == files,
+           matching == files, plain);
+}
+static int proc_map_files_case(void) {
+    long page = 4096;
+    char dir[] = "/tmp/map-files-XXXXXX";
+    if (!mkdtemp(dir)) return 90;
+    char path[64];
+    snprintf(path, sizeof path, "%s/data", dir);
+    char fill[2 * 4096];
+    memset(fill, 'm', sizeof fill);
+    int rw = open(path, O_CREAT | O_RDWR, 0644);
+    if (rw < 0 || write(rw, fill, sizeof fill) != (long)sizeof fill) return 91;
+    int ro = open(path, O_RDONLY);
+    struct stat file;
+    if (ro < 0 || fstat(ro, &file)) return 92;
+    /* Each mapping lies between unmapped pages, not to merge. */
+    char *base = mmap(NULL, 16 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 93;
+    munmap(base, (size_t)(16 * page));
+    char *privately = mmap(base + page, 2 * page, PROT_READ, MAP_FIXED | MAP_PRIVATE, ro, 0);
+    char *shared = mmap(base + 4 * page, page, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, rw, page);
+    char *zero = mmap(base + 6 * page, page, PROT_READ | PROT_WRITE,
+                      MAP_FIXED | MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char *anon = mmap(base + 8 * page, page, PROT_READ | PROT_WRITE,
+                      MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (privately == MAP_FAILED || shared == MAP_FAILED || zero == MAP_FAILED || anon == MAP_FAILED)
+        return 94;
+    struct stat st;
+    if (lstat("/proc/self/map_files", &st)) return 95;
+    printf("directory: mode=%o links=%ld\n", st.st_mode, (long)st.st_nlink);
+    mf_listing("listing");
+    char link[96];
+    mf_name(link, sizeof link, privately, (size_t)(2 * page));
+    mf_show("file-private", link, path);
+    char shared_link[96];
+    mf_name(shared_link, sizeof shared_link, shared, (size_t)page);
+    mf_show("file-shared", shared_link, path);
+    char zero_link[96];
+    mf_name(zero_link, sizeof zero_link, zero, (size_t)page);
+    mf_show("shared-anonymous", zero_link, NULL);
+    char other[96];
+    mf_name(other, sizeof other, anon, (size_t)page);
+    mf_show("private-anonymous", other, NULL);
+    mf_name(other, sizeof other, privately, (size_t)page);
+    mf_show("part-of-a-mapping", other, NULL);
+    snprintf(other, sizeof other, "/proc/self/map_files/0%lx-%lx", (unsigned long)privately,
+             (unsigned long)privately + 2 * page);
+    mf_show("leading-zero", other, NULL);
+    snprintf(other, sizeof other, "/proc/self/map_files/%lX-%lX", (unsigned long)privately,
+             (unsigned long)privately + 2 * page);
+    mf_show("upper-case", other, path);
+    mf_show("not-a-range", "/proc/self/map_files/mapping", NULL);
+    mf_follow("root-follows", link, &file);
+    /* An unprivileged user reads the links but does not follow them. The
+       change of IDs makes it undumpable, so it is made dumpable again. */
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(79);
+        if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) _exit(78);
+        mf_listing("unprivileged-listing");
+        mf_show("unprivileged", link, path);
+        mf_follow("unprivileged-follows", link, &file);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) return 96;
+    printf("unprivileged: status=%#x\n", status);
+    /* Once the file is removed, its link says so, as maps does. */
+    if (unlink(path)) return 97;
+    char deleted[96];
+    snprintf(deleted, sizeof deleted, "%s (deleted)", path);
+    mf_show("file-removed", link, deleted);
+    munmap(privately, (size_t)(2 * page));
+    mf_show("unmapped", link, NULL);
+    munmap(shared, (size_t)page);
+    munmap(zero, (size_t)page);
+    munmap(anon, (size_t)page);
+    close(ro);
+    close(rw);
+    rmdir(dir);
     return 0;
 }
 static int pipe_user_pages_case(void) {
@@ -48633,6 +48811,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();

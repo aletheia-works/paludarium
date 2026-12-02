@@ -4062,7 +4062,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
-  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`fd`、`fdinfo`、`ns`、`task`
+  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
@@ -4167,12 +4167,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`coredump_filter`、`timers`、`timerslack_ns`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の
@@ -4279,6 +4279,18 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   32 ビットを超えると `ERANGE`）の下位 9 ビットを設定し、渡された全部の数を返します。
   そのメモリで動くスレッドがなくなると空を読み、書き込みは `ESRCH` です。スレッドの
   ディレクトリにはありません。
+
+- `map_files`（0500。`fd` と同じく読めて、中を引けます）には、ファイルの各マッピング
+  （共有の無名メモリも）のリンクが、Linux の `proc_map_files_readdir` と同じく開始と終了の
+  16 進（`7f00a000-7f00c000`）の名前でアドレス順に並びます。スレッドのディレクトリには
+  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、あるのはファイルの
+  マッピングの範囲全体だけです（`ENOENT`）。名前は `dname_to_vma_addr` と同じく 2 つの 16 進数で、
+  どちらも数字がなくてもよく、開始の 0 を除いて先頭の 0 は許しません。リンクは 0400 で、
+  書き込み用に開いたファイル（共有の無名メモリも）なら 0600、大きさは 64 で、`maps` と同じ
+  ファイル名を読みます（共有の無名メモリは `/dev/zero (deleted)`、ファイルが消されると
+  名前の後に `(deleted)` が付きます）。たどれるのは、Linux の `proc_map_files_get_link` と同じく最初のユーザー
+  名前空間で `CAP_SYS_ADMIN` か `CAP_CHECKPOINT_RESTORE` を持つものだけで（`EPERM`）、
+  たどった先のファイルを `open` は `fd` のリンクと同じく開き直します。
 
 - `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`
   と同じ形で並べます。`ID:`（0 から順に配られます）、`signal:` に与えられたシグナル番号と値

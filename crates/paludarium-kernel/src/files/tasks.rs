@@ -244,8 +244,12 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         }
         TaskEntry::Environ if !task.may_access(c, true) => Err(Errno::EACCES),
         TaskEntry::Auxv if !task.may_access(c, false) => Err(Errno::EACCES),
-        TaskEntry::Descriptors => descriptors_permission(c, task, crate::permissions::MAY_READ),
-        TaskEntry::Descriptor(_) => {
+        TaskEntry::Descriptors | TaskEntry::MappedFiles => {
+            descriptors_permission(c, task, crate::permissions::MAY_READ)
+        }
+        // Looked up only by a reader that may read the task, as Linux's
+        // `proc_map_files_lookup` and `proc_fd_access_allowed` check.
+        TaskEntry::Descriptor(_) | TaskEntry::MappedFile(..) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
             if task.may_access(c, false) {
                 Ok(())
@@ -279,6 +283,91 @@ fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) -> Result<(),
     }
     let stat = task.owned(crate::proc::descriptors_stat());
     crate::permissions::permission(&c.process.credentials, &stat, mask)
+}
+/// Whether the caller may follow a link of `map_files`: with CAP_SYS_ADMIN
+/// or CAP_CHECKPOINT_RESTORE in the first user namespace, as Linux's
+/// `checkpoint_restore_ns_capable(&init_user_ns)` (`EPERM`).
+pub(super) fn may_follow_mapped(c: &Context<'_>) -> Result<(), Errno> {
+    let creds = &c.process.credentials;
+    if creds.capable(crate::credentials::CAP_SYS_ADMIN)
+        || creds.capable(crate::credentials::CAP_CHECKPOINT_RESTORE)
+    {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
+    }
+}
+/// Whether `vma` maps a file (Linux's `vm_file`), as shared anonymous
+/// memory does too, but not the special mappings `[vvar]`,
+/// `[vvar_vclock]` and `[vdso]`, which Linux makes of no file.
+fn maps_file(vma: &paludarium_mmu::Vma) -> bool {
+    vma.file.as_ref().is_some_and(|file| {
+        !file.source
+            || file
+                .name
+                .as_ref()
+                .is_none_or(|name| name.first() != Some(&b'['))
+    })
+}
+/// The VMA of a file that a link of `map_files` names: one that starts at
+/// `start` and ends at `end`, and maps a file (Linux's `find_exact_vma` with
+/// a `vm_file`).
+pub(super) fn mapped_file(task: &Task, start: u64, end: u64) -> Option<paludarium_mmu::Vma> {
+    let vma = task.memory()?.vma_from(start)?;
+    (vma.start == start && vma.end == end && maps_file(&vma)).then_some(vma)
+}
+/// The VMAs of files `map_files` lists, in order.
+fn mapped_files(task: &Task) -> Vec<paludarium_mmu::Vma> {
+    let Some(memory) = task.memory() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut next = 0;
+    while let Some(vma) = memory.vma_from(next) {
+        next = vma.end;
+        if maps_file(&vma) {
+            found.push(vma);
+        }
+    }
+    found
+}
+/// The open file of an ordinary file's mapping, which a link of `map_files`
+/// leads to; `None` for another mapping, such as of shared anonymous memory
+/// or System V shared memory.
+pub(super) fn mapped_open_file(
+    task: &Task,
+    vma: &paludarium_mmu::Vma,
+) -> Option<super::Descriptor> {
+    let source = task.memory()?.vma_source(vma.start)?;
+    let pages = source
+        .as_any()?
+        .downcast_ref::<crate::page_cache::FilePages>()?;
+    let mut d = super::Descriptor::unnamed(std::sync::Arc::clone(pages.file()), false);
+    let name = vma.file.as_ref()?.name.clone()?;
+    d.path = name
+        .strip_suffix(b" (deleted)")
+        .map_or(name.clone(), <[u8]>::to_vec);
+    Some(d)
+}
+/// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
+/// for writing, as Linux's `proc_map_files_instantiate` gives it from the
+/// file's `f_mode`, and of size 64. Shared anonymous memory's file is open
+/// for both; another mapping not of an ordinary file is taken as its
+/// `VM_MAYWRITE` tells, which a shared mapping has only when it is.
+fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
+    let writes = match mapped_open_file(task, vma) {
+        Some(d) => d.file.flags() & 3 != 0,
+        None => {
+            vma.file.as_ref().is_some_and(|file| !file.source)
+                || vma.flags & paludarium_mmu::vm::MAYWRITE != 0
+        }
+    };
+    FileStat {
+        mode: 0o120_400 | if writes { 0o200 } else { 0 },
+        links: 1,
+        size: 64,
+        ..FileStat::default()
+    }
 }
 /// Whose the task's descriptors are ([`super::Holder`]); `None` once it has
 /// ended.
@@ -1452,6 +1541,13 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
                     .and_then(|d| super::link_target(&holder(task).ok_or(Errno::ENOENT)?, &d)),
             );
         }
+        // The mapping's file, as `maps` names it.
+        TaskEntry::MappedFile(start, end) => {
+            mapped_file(task, start, end).map(|vma| match vma.file {
+                Some(file) if file.source => file.name.unwrap_or_default(),
+                _ => b"/dev/zero (deleted)".to_vec(),
+            })
+        }
         TaskEntry::ThreadLink => {
             // By their numbers where the reader's `/proc` shows them.
             let shown = |id: u32| crate::files::shown_number(id).unwrap_or(id);
@@ -1594,6 +1690,27 @@ pub(super) fn stat(
             mode: 0o040_555,
             ..crate::proc::directory_stat()
         },
+        // 0500 and the owner's, as `fd`, of size 0.
+        TaskEntry::MappedFiles => crate::proc::descriptors_stat(),
+        // Looked up by a reader that may read the task while the mapping is
+        // there; followed only with CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
+        // in the first user namespace (`EPERM`), as Linux's
+        // `proc_map_files_get_link` lets it, to the file it leads to.
+        TaskEntry::MappedFile(start, end) => {
+            check(c, task, entry)?;
+            let vma = mapped_file(task, start, end).ok_or(Errno::ENOENT)?;
+            if !follow {
+                return Ok((mapped_link_stat(task, &vma), 0, BLOCK_SIZE));
+            }
+            may_follow_mapped(c)?;
+            let d = mapped_open_file(task, &vma).ok_or(Errno::ENOENT)?;
+            let holder = holder(task).ok_or(Errno::ENOENT)?;
+            return Ok((
+                d.file.stat()?,
+                holder.device(&d),
+                super::descriptor_block_size(c, &d),
+            ));
+        }
         // Looked up in `fd`, which its mode lets the reader look in, while
         // the descriptor is open; followed, the file it leads to.
         TaskEntry::Descriptor(n) => {
@@ -1693,6 +1810,14 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                     .map(|(n, _)| (n.to_string().into_bytes(), kind)),
             )
         }
+        // Each mapping of a file by its start and end in hex, as Linux's
+        // `proc_map_files_readdir` names them.
+        TaskEntry::MappedFiles => listing(mapped_files(task).into_iter().map(|vma| {
+            (
+                format!("{:x}-{:x}", vma.start, vma.end).into_bytes(),
+                DT_LNK,
+            )
+        })),
         TaskEntry::Threads => {
             let mut threads: Vec<u32> = task
                 .view
@@ -1725,7 +1850,11 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                     if task.thread {
                         !matches!(
                             *name,
-                            b"task" | b"coredump_filter" | b"timers" | b"timerslack_ns"
+                            b"task"
+                                | b"map_files"
+                                | b"coredump_filter"
+                                | b"timers"
+                                | b"timerslack_ns"
                         )
                     } else {
                         *name != b"children"

@@ -875,12 +875,17 @@ verified.
   a linked timeout, the timeout's `ECANCELED` posts before the
   notification of a send that ended, where Linux posts it after. A futex
   wait that a wake took goes on at the end of the call that woke it,
-  where Linux adds its task work as it wakes it. A wake that finds another
-  word of a woken vector (`IORING_OP_FUTEX_WAITV`) counts it and takes it
-  from its queue, as it does for `futex_waitv`, and the vector completes
-  with the index of the last word woken. Linux leaves that word queued
-  until the vector completes, counting it for each wake until then, and
-  gives the index of the first. An
+  where Linux adds its task work as it wakes it. The futex requests follow
+  Linux master where the test runners' kernel (7.0) differs, so the
+  differential tests do not compare these: a cancelled wait fails its link
+  and posts with `IOSQE_CQE_SKIP_SUCCESS` (9a7cbe50dd95); a wake that finds
+  another word of a woken vector (`IORING_OP_FUTEX_WAITV`) takes it from
+  its queue, and the vector gives the last index woken (7faaa6812aba),
+  where 7.0 leaves the word queued and gives the first; a thread that exits
+  alone cancels only its waits on a private word (4d327bbd1cd2); and a wake
+  finds a private wait queued before the process's first thread
+  (3eff68bce255), which 7.0 misses once that thread gives the process its
+  own futex hash. An
   `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so

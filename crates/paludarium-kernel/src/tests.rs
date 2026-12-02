@@ -10181,9 +10181,9 @@ mod io_uring {
         f.mem.write_u64(GuestAddr(list), 4).unwrap();
         assert_eq!(submit(&mut f, &[waitv]), [(4, -11)]);
         f.mem.write_u64(GuestAddr(list), 3).unwrap();
-        // A cancellation takes a wait from its queue, which completes with
-        // ECANCELED without failing its link, and posts nothing with
-        // IOSQE_CQE_SKIP_SUCCESS.
+        // A cancellation takes a wait from its queue, which fails with
+        // ECANCELED, failing its link and posting with
+        // IOSQE_CQE_SKIP_SUCCESS (Linux master's 9a7cbe50dd95).
         let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
         assert_eq!(submit(&mut f, &[wait]), []);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125)]);
@@ -10192,14 +10192,23 @@ mod io_uring {
         let mut linked = wait;
         linked[1] = LINK;
         assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125), (5, 0)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125), (5, -125)]);
         let mut skipped = wait;
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125)]);
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 0), (4, -125)]);
         assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
+        // A wake that finds another word of a woken vector takes it from its
+        // queue too (Linux master's 7faaa6812aba), and the vector gives the
+        // last index woken.
+        assert_eq!(submit(&mut f, &[waitv]), []);
+        let wake_other = fx(WAKE, 7, other, 1, u64::from(u32::MAX));
+        assert_eq!(
+            submit(&mut f, &[wake, wake_other]),
+            [(2, 1), (7, 1), (4, 1)]
+        );
         // One a wake took is not cancelled, and completes as it would.
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(

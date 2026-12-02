@@ -2387,7 +2387,7 @@ kernel.
     on once its send ended, and after that when it failed before it sent
     (`io_send_zc_cleanup`).
 
-- The futex requests are Linux 7.0's (`io_uring/futex.c`):
+- The futex requests are Linux master's (`io_uring/futex.c`):
   - `IORING_OP_FUTEX_WAIT` and `_FUTEX_WAKE` take the word in `addr`, the
     value (a wake's count) in `addr2`, the mask in `addr3` and futex2's
     flags in `fd`. Their `len`, `futex_flags`, `buf_index` and
@@ -2402,14 +2402,17 @@ kernel.
     fail with (`EAGAIN` for a value that differs). Else it waits until a
     wake of the ring or of any call takes it. It then completes as task
     work of the thread that submitted it, with 0, or for a vector with the
-    index of the word woken, whose other words leave their queues then.
+    index of the last word woken, whose other words leave their queues
+    then. A wake that finds another word of a vector already woken takes
+    that word from its queue too.
   - A wake wakes as futex2's `futex_wake` does, and wakes none for a
     count of 0.
   - `IORING_OP_ASYNC_CANCEL` looks for a wait after the requests that
     wait for their files and before the timeouts, but not one a wake took
-    already. A cancelled wait completes with `ECANCELED` without failing
-    its link, so `IOSQE_CQE_SKIP_SUCCESS` skips its completion. A thread's
-    `execve` or exit cancels its waits so too.
+    already. A cancelled wait fails with `ECANCELED`, failing its link,
+    and posts even with `IOSQE_CQE_SKIP_SUCCESS`. A thread's `execve` or
+    its process's exit cancels its waits so too, and a thread that exits
+    alone its waits on a private word.
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

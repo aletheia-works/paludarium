@@ -3019,7 +3019,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
     run_own(c);
     cancel_task(&c.processes.io_uring, c.inbox);
     timeout::kill(&c.processes.io_uring, c.inbox);
-    futex::kill(&c.processes.io_uring, c.inbox);
+    futex::kill(&c.processes.io_uring, c.inbox, true);
     if task_work_due(c.inbox) {
         run_task_work(c);
     }
@@ -3036,7 +3036,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
 /// thread that exits: no worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     unregister_all_rings(inbox);
-    futex::kill(polls, inbox);
+    futex::kill(polls, inbox, false);
     let work = {
         let mut task_work = inbox.task_work();
         task_work.exited = true;

@@ -6,6 +6,12 @@
 //! submitted it, at the checkpoints that let the requests that wait for
 //! their files go on ([`super::complete_ready`]), as Linux's wake function
 //! adds that task work.
+//!
+//! Where Linux master differs from 7.0, the kernel of the test runners, it
+//! follows master: a cancelled wait fails its link (9a7cbe50dd95), a lone
+//! thread's exit cancels only its waits on a private word (4d327bbd1cd2), and
+//! a wake that finds another word of a vector already woken takes that word
+//! from its queue (7faaa6812aba).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -58,7 +64,8 @@ pub(super) struct Waits {
 }
 
 /// A futex wait that waits: the thread that submitted it, its waiters, one
-/// a word, and the request with the rest of its link.
+/// a word, whether one of its words is private, and the request with the
+/// rest of its link.
 struct Waiting {
     hashed: Hashed,
     inbox: Arc<crate::SignalInbox>,
@@ -66,6 +73,7 @@ struct Waiting {
     futexes: Futexes,
     waiters: Vec<Arc<Waiter>>,
     vector: bool,
+    private: bool,
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
 }
@@ -99,10 +107,11 @@ impl Waiting {
         !(self.vector && self.woken()) && self.unqueue().is_none()
     }
 
-    /// The task work that completes it with `res`, which fails nothing: a
-    /// cancelled wait's link goes on, and its completion is skipped with
-    /// `IOSQE_CQE_SKIP_SUCCESS` (`io_req_set_res` without `req_set_fail`).
-    fn complete(mut self, res: i32) -> Deferred {
+    /// The task work that completes it with `res`, failing its link if it
+    /// was `cancelled` (`req_set_fail` in Linux master's
+    /// `__io_futex_cancel`), which also posts its completion with
+    /// `IOSQE_CQE_SKIP_SUCCESS`.
+    fn complete(mut self, res: i32, cancelled: bool) -> Deferred {
         let mut chain = std::mem::take(&mut self.chain);
         let request = chain.remove(0);
         Deferred::Complete {
@@ -117,7 +126,7 @@ impl Waiting {
             held: std::mem::take(&mut self.held),
             rest: chain,
             flags: request.flags,
-            failed: false,
+            failed: cancelled,
         }
     }
 }
@@ -232,6 +241,7 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
         Futex::Word { word, .. } => (std::slice::from_ref(word), false),
         Futex::Vector { words, .. } => (words.as_slice(), true),
     };
+    let private = words.iter().any(|w| w.private);
     let queued = if !vector && words[0].mask == 0 {
         Err(Errno::EINVAL)
     } else {
@@ -261,6 +271,7 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
         futexes: c.group.futexes.clone(),
         waiters,
         vector,
+        private,
         chain,
         held,
     });
@@ -307,7 +318,7 @@ pub(super) fn complete_woken(polls: &Polls) {
                 ring,
                 &inbox,
                 Some(&hub),
-                waiting.complete(res),
+                waiting.complete(res, false),
             );
         }
     }
@@ -315,8 +326,8 @@ pub(super) fn complete_woken(polls: &Polls) {
 
 /// `io_futex_cancel`: the futex waits that match `key`, the latest first,
 /// every one with `IORING_ASYNC_CANCEL_ALL` else the first, are cancelled
-/// and complete with `ECANCELED` as task work, giving how many, or `ENOENT`
-/// for none. One that a wake took is not, though it matched.
+/// and fail with `ECANCELED` as task work, giving how many, or `ENOENT` for
+/// none. One that a wake took is not, though it matched.
 pub(super) fn cancel_one(
     c: &Context<'_>,
     ring: &Ring,
@@ -360,17 +371,18 @@ pub(super) fn cancel_one(
             ring,
             &inbox,
             other.then_some(&*hub),
-            waiting.complete(-ECANCELED.0),
+            waiting.complete(-ECANCELED.0, true),
         );
     }
     Ok(count)
 }
 
-/// `io_futex_remove_all`, as the thread of `inbox` calls `execve` or exits:
-/// its futex waits leave their rings, and those no wake took complete with
-/// `ECANCELED`, which every futex request is tracked for
-/// (`io_req_track_inflight`).
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
+/// `io_futex_remove_all`, as the thread of `inbox` calls `execve` or its
+/// process exits (`all`), or it exits alone: its futex waits, or alone only
+/// those on a private word, which Linux master tracks
+/// (`io_req_track_inflight`), leave their rings, and those no wake took fail
+/// with `ECANCELED`.
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -379,20 +391,25 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
             let mut waits = ring.futex_waits();
             let (killed, kept) = std::mem::take(&mut waits.list)
                 .into_iter()
-                .partition(|waiting| Arc::ptr_eq(&waiting.inbox, inbox));
+                .partition(|waiting| {
+                    Arc::ptr_eq(&waiting.inbox, inbox) && (all || waiting.private)
+                });
             waits.list = kept;
             killed
         };
         for waiting in killed {
             // One a wake took completes as its task work would.
-            let res = if waiting.cancel() {
-                -ECANCELED.0
-            } else if waiting.vector {
-                waiting.unqueue().map_or(0, |index| index as i32)
+            let work = if waiting.cancel() {
+                waiting.complete(-ECANCELED.0, true)
             } else {
-                0
+                let res = if waiting.vector {
+                    waiting.unqueue().map_or(0, |index| index as i32)
+                } else {
+                    0
+                };
+                waiting.complete(res, false)
             };
-            add_work(polls, &file, ring, inbox, None, waiting.complete(res));
+            add_work(polls, &file, ring, inbox, None, work);
         }
     }
 }

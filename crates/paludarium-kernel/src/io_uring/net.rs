@@ -1,6 +1,7 @@
 //! io_uring's socket requests, as Linux's `io_uring/net.c`
 //! has them: `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`,
-//! `_ACCEPT`, `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`.
+//! `_ACCEPT`, `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`,
+//! `_SEND_ZC` and `_SENDMSG_ZC`.
 //!
 //! The preparation checks are Linux 7.0's, which the differential tests
 //! run on. A request is issued as Linux issues it inline, nonblocking
@@ -29,6 +30,8 @@ pub(super) const OP_SEND: u8 = 26;
 pub(super) const OP_RECV: u8 = 27;
 pub(super) const OP_SHUTDOWN: u8 = 34;
 pub(super) const OP_SOCKET: u8 = 45;
+pub(super) const OP_SEND_ZC: u8 = 47;
+pub(super) const OP_SENDMSG_ZC: u8 = 48;
 pub(super) const OP_BIND: u8 = 56;
 pub(super) const OP_LISTEN: u8 = 57;
 
@@ -36,6 +39,8 @@ pub(super) const OP_LISTEN: u8 = 57;
 /// or receive's flags in its `ioprio`.
 const RECVSEND_POLL_FIRST: u16 = 1 << 0;
 const RECV_MULTISHOT: u16 = 1 << 1;
+const RECVSEND_FIXED_BUF: u16 = 1 << 2;
+const SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
 const RECVSEND_BUNDLE: u16 = 1 << 4;
 const SEND_VECTORIZED: u16 = 1 << 5;
 /// Linux 7.0's `SENDMSG_FLAGS` and `RECVMSG_FLAGS`. Linux master adds
@@ -43,6 +48,12 @@ const SEND_VECTORIZED: u16 = 1 << 5;
 /// the kernel the differential tests run on.
 const SENDMSG_FLAGS: u16 = RECVSEND_POLL_FIRST | RECVSEND_BUNDLE | SEND_VECTORIZED;
 const RECVMSG_FLAGS: u16 = RECVSEND_POLL_FIRST | RECV_MULTISHOT | RECVSEND_BUNDLE;
+/// `IO_ZC_FLAGS_VALID`, a zero-copy send's flags.
+const ZC_FLAGS: u16 =
+    RECVSEND_POLL_FIRST | RECVSEND_FIXED_BUF | SEND_ZC_REPORT_USAGE | SEND_VECTORIZED;
+/// `IORING_NOTIF_USAGE_ZC_COPIED`: the notification's result when the
+/// bytes were copied, or none were sent.
+const NOTIF_USAGE_ZC_COPIED: i32 = i32::MIN;
 /// `IORING_ACCEPT_*`, an accept's flags in its `ioprio`.
 const ACCEPT_MULTISHOT: u16 = 1 << 0;
 const ACCEPT_DONTWAIT: u16 = 1 << 1;
@@ -105,6 +116,13 @@ pub(super) struct Net {
 }
 
 impl Net {
+    /// Whether a zero-copy send's notification went with its send's end,
+    /// before the rest of its link goes on, or goes as the request is
+    /// freed, after it.
+    pub(super) fn flushed(&self) -> bool {
+        matches!(self.op, Op::Transfer { flushed: true, .. })
+    }
+
     /// Whether it goes on after `res`, which it posts: an accept after any
     /// connection, a receive after any bytes but the last it may take.
     pub(super) fn goes_on(&mut self, res: i32) -> bool {
@@ -243,6 +261,12 @@ enum Op {
         /// first buffers, which its completion keeps (`req->cqe.flags` with
         /// `IORING_RECV_RETRY`), so it does not try again.
         retried: Option<u32>,
+        /// An `IORING_OP_SEND_ZC` or `_SENDMSG_ZC`, which only a socket that
+        /// can send without copying takes (`SOCK_SUPPORT_ZC`), and whether
+        /// its send ended, which flushes its notification then
+        /// (`io_notif_flush` in `io_send_zc`) rather than as it is freed.
+        zc: bool,
+        flushed: bool,
     },
 }
 
@@ -407,6 +431,39 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 picked: None,
                 inq: None,
                 retried: None,
+                zc: false,
+                flushed: false,
+            }
+        }
+        // The rest of `io_send_zc_prep`, after the notification: the flags,
+        // then `io_send_setup`'s `__pad3[0]`, or for a message no `addr2`
+        // or `file_index`. Its `len` is not checked.
+        OP_SEND_ZC | OP_SENDMSG_ZC => {
+            let message = opcode == OP_SENDMSG_ZC;
+            if ioprio & !ZC_FLAGS != 0 {
+                return Err(Errno::EINVAL);
+            }
+            if !message && u16_at(sqe, 46) != 0 || message && (off != 0 || file_index != 0) {
+                return Err(Errno::EINVAL);
+            }
+            Op::Transfer {
+                send: true,
+                buf: addr,
+                len,
+                msg_flags: rw_flags | MSG_NOSIGNAL,
+                flags: ioprio,
+                to: (!message && off != 0).then(|| (off, u16_at(sqe, 44))),
+                group: None,
+                done: 0,
+                message: message.then(Box::default),
+                bundle: false,
+                next: false,
+                vector: (ioprio & SEND_VECTORIZED != 0 && !message).then(Vec::new),
+                picked: None,
+                inq: None,
+                retried: None,
+                zc: true,
+                flushed: false,
             }
         }
         _ => return Err(super::EOPNOTSUPP),
@@ -448,6 +505,8 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
             send,
             ref mut message,
             ref mut vector,
+            zc,
+            flags,
             ..
         } => {
             if let Some(message) = message {
@@ -456,11 +515,16 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
                 if net.multishot {
                     net.layout = Some(layout(c, buf)?);
                 }
-                return Ok(());
+                return fixed_zc(zc, flags);
             }
             if let Some((at, to_len)) = to {
                 crate::inet::read_raw(c, at, u64::from(to_len))?;
             }
+            // `io_send_setup`: a registered buffer is one buffer.
+            if zc && flags & RECVSEND_FIXED_BUF != 0 && flags & SEND_VECTORIZED != 0 {
+                return Err(Errno::EINVAL);
+            }
+            fixed_zc(zc, flags)?;
             // `io_net_import_vec`: `len` iovecs at `buf`.
             if let Some(vector) = vector {
                 *vector = crate::files::iovecs_checked(c.mem, buf, u64::from(*len), |_, _| Ok(()))?;
@@ -474,6 +538,30 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
         _ => {}
     }
     Ok(())
+}
+
+/// A zero-copy send of a registered buffer (`IORING_RECVSEND_FIXED_BUF`),
+/// which Linux takes, is `EINVAL` here: the send path takes the caller's
+/// memory, not a registered buffer's pinned pages.
+fn fixed_zc(zc: bool, flags: u16) -> Result<(), Errno> {
+    if zc && flags & RECVSEND_FIXED_BUF != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// The result of the notification of a zero-copy send whose entry is
+/// `sqe` (`io_send_zc_prep`): with `IORING_SEND_ZC_REPORT_USAGE`, and no
+/// other flag it does not know, `IORING_NOTIF_USAGE_ZC_COPIED`, as every
+/// send here copies its bytes, as Linux does over loopback and veth
+/// (`skb_orphan_frags_rx`), and a send of none was not zero-copy either.
+pub(super) fn notification(sqe: &[u8]) -> i32 {
+    let ioprio = u16_at(sqe, 2);
+    if ioprio & !ZC_FLAGS == 0 && ioprio & SEND_ZC_REPORT_USAGE != 0 {
+        NOTIF_USAGE_ZC_COPIED
+    } else {
+        0
+    }
 }
 
 /// What a message's preparation reads (`io_msg_copy_hdr`): the `msghdr`
@@ -923,6 +1011,8 @@ fn transfer(
         next,
         vector,
         picked,
+        zc,
+        flushed,
         ..
     } = op
     else {
@@ -939,6 +1029,10 @@ fn transfer(
     };
     if !crate::sockets::is_socket(file) {
         return Issued::Done(-Errno(88).0, 0, true);
+    }
+    // Only TCP and UDP send without copying (`SOCK_SUPPORT_ZC`).
+    if *zc && crate::inet::of(file).is_none() {
+        return Issued::Done(-super::EOPNOTSUPP.0, 0, true);
     }
     if !polled && *flags & RECVSEND_POLL_FIRST != 0 {
         return Issued::Again(mask);
@@ -1082,6 +1176,7 @@ fn transfer(
     } else if cut {
         failed = true;
     }
+    *flushed = *zc;
     let res = match result {
         Ok(n) => (n + *done) as i32,
         Err(_) if *done != 0 => *done as i32,

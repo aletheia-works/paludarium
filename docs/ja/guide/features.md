@@ -1792,7 +1792,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
   `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
-  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
+  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
   `fstat` は新しい inode 番号、ファイルの型のないモード 0600、作ったスレッドの `fsuid` と
@@ -1968,7 +1968,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   もう一度ポーリングさせます。
 
 - ソケットの要求は Linux 7.0 のもの（`io_uring/net.c`）で、`IORING_OP_SHUTDOWN`、
-  `_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG` です。
+  `_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
+  `_SEND_ZC`、`_SENDMSG_ZC` です。
   bind はアドレス（長さは `addr2`）を準備のときに読みます。bind と listen は、ソケットでない
   ファイルには `ENOTSOCK` を返し、そのあとは `bind` と `listen` が返すものを返します。最後の 2 つは
   `msghdr` とその iovec を準備のときに読むので（`io_msg_copy_hdr`。`EFAULT`、`EINVAL`、
@@ -2030,6 +2031,24 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じく、受信は `IORING_RECVSEND_POLL_FIRST` で待つ前にソケットかどうかを調べ（`ENOTSOCK`）、
   非ブロッキングのソケットの接続が `EAGAIN`（AF_UNIX のリスナーのバックログがいっぱい）なら、
   それで完了します。Linux 7.0 はソケットを待ってからやり直します。
+
+- `IORING_OP_SEND_ZC` と `_SENDMSG_ZC` は、`IORING_OP_SEND` と `_SENDMSG` と同じく送り、
+  それぞれのチェックを加えます（`io_send_zc_prep`、`io_send_zc`、`io_sendmsg_zc`）。
+  - まず、`addr3`、`__pad2`、`IOSQE_CQE_SKIP_SUCCESS` は `EINVAL`、`IOSQE_BUFFER_SELECT` は
+    `EOPNOTSUPP` です。
+  - それを越えると、準備で通知を作り、そのあとのどの失敗でも通知を入れます。
+    `IORING_RECVSEND_POLL_FIRST`、`_FIXED_BUF`、`IORING_SEND_ZC_REPORT_USAGE`、
+    `IORING_SEND_VECTORIZED` 以外のフラグは `EINVAL` で、送信の `__pad3` やメッセージの `addr2`、
+    `file_index` も同じです。長さは調べません。
+  - 動くのは TCP と UDP のソケットだけです（`SOCK_SUPPORT_ZC`）。ほかのソケットは、ソケットでない
+    ファイルの `ENOTSOCK` を調べたあとで `EOPNOTSUPP` です。
+  - 完了は結果にかかわらず `IORING_CQE_F_MORE` を持ちます。ただし、失敗したリンクの残りにあるものは、
+    それなしで取り消されます。
+  - そのあと通知が、同じ `user_data`、`IORING_CQE_F_NOTIF`、結果 0 で入ります。
+    `IORING_SEND_ZC_REPORT_USAGE` があれば結果は `IORING_NOTIF_USAGE_ZC_COPIED` です。ここでは
+    どの送信もバイトをコピーし、Linux も loopback と veth ではそうするからです。
+  - 通知はタスクワークとして入ります。送信が終わっていれば、リンクの残りが続く前に入り、送る前に
+    失敗したものでは、そのあとに入ります（`io_send_zc_cleanup`）。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。

@@ -667,8 +667,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、`IORING_OP_POLL_ADD`、`_POLL_REMOVE`、ファイルの要求 `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
-  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`
-  だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
+  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
+  `_SEND_ZC`、`_SENDMSG_ZC` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
   `MSG_WAITALL` の受信が、`IOU_PBUF_RING_INC` のリングのバッファーや、リングの複数のバッファーの
   バンドル（`IORING_RECVSEND_BUNDLE`）を一部だけ埋めたときは、Linux 7.0 と
   同じく残りを埋めるまで待ち、そのあいだリングはヘッドが越えていない分をまた渡してしまいます。
@@ -686,7 +686,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   同じく `EINVAL` です。Linux master は登録したバッファーのバイトを動かします。テストを走らせる
   カーネルが追いつけば master に合わせます。送信と bind のアドレスは実行するときに読み直すので、リンクで前にある要求がそこへ書くと変わります。
   `MSG_WAITALL` の `IORING_OP_RECV` は、置き場のない補助データではリンクを失敗させません
-  （Linux では失敗します）。`IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
+  （Linux では失敗します）。ゼロコピーの送信（`IORING_OP_SEND_ZC`、`_SENDMSG_ZC`）は、実行するときに
+  バイトをコピーし、完了のすぐあとに通知を入れます。Linux は、ネットワークがページを放したときに
+  入れるので、TCP では相手の確認応答を待つことがあります。コピーせずに送るデバイスなら
+  `IORING_NOTIF_USAGE_ZC_COPIED` を報告しませんが、ここではどの送信も報告します。登録したバッファーの
+  もの（`IORING_RECVSEND_FIXED_BUF`）は、その前のチェックのあとで `EINVAL` です。Linux はバッファーの
+  ページから送りますが、ここの送信の経路は呼び出し元のメモリしか取らないからです。実行するあいだ、
+  そのページは RLIMIT_MEMLOCK に数えません（`io_notif_account_mem`）。リンクしたタイムアウトがあると、
+  送信が終わったものでは、タイムアウトの `ECANCELED` が通知より先に入ります。Linux ではあとです。
+  `IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを
   `io_uring_enter` が取ったときに実行するので、その完了は Linux が先に入れるものより先に来ることが
   あります。FIFO を作るかもしれない open はそこで待ちます。`_SETXATTR` と `_FSETXATTR` は、

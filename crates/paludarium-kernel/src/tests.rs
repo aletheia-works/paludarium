@@ -6014,7 +6014,7 @@ mod io_uring {
         // An operation 6.12 lacks, then one it has but is not implemented:
         // each ends the submission after itself.
         push(&mut f, &r, 0, &sqe(200, 1));
-        push(&mut f, &r, 1, &sqe(47, 2));
+        push(&mut f, &r, 1, &sqe(50, 2));
         push(&mut f, &r, 2, &sqe(0, 3));
         assert_eq!(f.ret(426, &[r.fd, 3, 0, 0]), 1);
         assert_eq!(f.ret(426, &[r.fd, 2, 0, 0]), 1);
@@ -6134,7 +6134,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 49, 54, 55, 56, 57, 59, 60, 61, 62
+                44, 45, 47, 48, 49, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -10006,6 +10006,120 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &net(RECV, b, 0, got, 8, 0, 0)), 0);
         assert_eq!(one(&mut f, &r, &net(SEND, a, 0, put, 1, 0, 0)), -32);
         assert_eq!(one(&mut f, &r, &net(SHUTDOWN, a, 0, 0, 7, 0, 0)), -22);
+    }
+
+    #[test]
+    fn zero_copy_sends_post_a_notification_after_their_completion() {
+        const SEND_ZC: u8 = 47;
+        const SENDMSG_ZC: u8 = 48;
+        const MORE: u32 = 2;
+        const NOTIF: u32 = 8;
+        const LINK: u8 = 1 << 2;
+        const SKIP: u8 = 1 << 6;
+        const SELECT: u8 = 1 << 5;
+        const REPORT: u16 = 1 << 3;
+        const FIXED: u16 = 1 << 2;
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let submit = |f: &mut Fixture, entries: &[[u8; 64]]| {
+            for e in entries {
+                let slot = u32_at(f, r.rings + 4) & 3;
+                push(f, &r, slot, e);
+            }
+            let n = entries.len() as u64;
+            assert_eq!(f.ret(426, &[r.fd, n, 0, GETEVENTS]), n);
+            reap_flags(f, &r)
+        };
+        let (to, put, got, msg) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+        // A UDP socket bound on loopback, and one that sends to it.
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem.write(GuestAddr(got), &16u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(51, &[a, to, got]), 0);
+        let b = f.ret(41, &[2, 2, 0]);
+        f.mem.write(GuestAddr(put), b"zero").unwrap();
+        let zc = |fd: u64, len: u32, ioprio: u16| {
+            with(
+                net(SEND_ZC, fd, to, put, len, 0, ioprio),
+                44,
+                &16u16.to_le_bytes(),
+            )
+        };
+        // The completion says more comes, then the notification.
+        assert_eq!(
+            submit(&mut f, &[zc(b, 4, 0)]),
+            [(1, 4, MORE), (1, 0, NOTIF)]
+        );
+        assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), 4);
+        assert_eq!(bytes(&f, got, 4), b"zero");
+        // IORING_SEND_ZC_REPORT_USAGE: the bytes were copied.
+        assert_eq!(
+            submit(&mut f, &[zc(b, 2, REPORT)]),
+            [(1, 2, MORE), (1, i32::MIN, NOTIF)]
+        );
+        assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), 2);
+        // An IORING_OP_SENDMSG_ZC of a msghdr naming the address.
+        f.mem.write_u64(GuestAddr(msg), to).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 8), 16).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 16), msg + 0x40).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 24), 1).unwrap();
+        f.mem.write(GuestAddr(msg + 32), &[0; 24]).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 0x40), put).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 0x48), 3).unwrap();
+        let message = net(SENDMSG_ZC, b, 0, msg, 0, 0, 0);
+        assert_eq!(submit(&mut f, &[message]), [(1, 3, MORE), (1, 0, NOTIF)]);
+        assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), 3);
+        // Before the notification is made: addr3, __pad2 and
+        // IOSQE_CQE_SKIP_SUCCESS are EINVAL alone, as is IOSQE_BUFFER_SELECT
+        // EOPNOTSUPP.
+        for (e, res) in [
+            (with(zc(b, 4, 0), 48, &[1]), -22),
+            (with(zc(b, 4, 0), 56, &[1]), -22),
+            (with(zc(b, 4, 0), 1, &[SKIP]), -22),
+            (with(zc(b, 4, 0), 1, &[SELECT]), -95),
+        ] {
+            assert_eq!(submit(&mut f, &[e]), [(1, res, 0)]);
+        }
+        // After it, a failure has both: a flag it does not know, __pad3, a
+        // message's addr2 or file_index, a registered buffer (not here),
+        // an address that cannot be read.
+        let (_, write) = a_pipe(&mut f, DATA + 0x500);
+        let (unix, _) = unix_pair(&mut f, 2);
+        for (e, res) in [
+            (zc(b, 4, 1 << 4), -22),
+            (with(zc(b, 4, 0), 46, &[1]), -22),
+            (with(message, 8, &[1]), -22),
+            (with(message, 44, &[1]), -22),
+            (zc(b, 4, FIXED), -22),
+            (with(zc(b, 4, 0), 8, &(1u64 << 40).to_le_bytes()), -14),
+            // A file that is no socket, or a socket that copies.
+            (zc(write, 4, 0), -88),
+            (zc(unix, 4, 0), -95),
+        ] {
+            assert_eq!(submit(&mut f, &[e]), [(1, res, MORE), (1, 0, NOTIF)]);
+        }
+        // A failure fails its link, whose rest is ECANCELED without
+        // IORING_CQE_F_MORE; each notification comes after the rest went on,
+        // as the request is freed.
+        let mut first = zc(unix, 4, 0);
+        first[1] = LINK;
+        let second = with(zc(b, 4, 0), 32, &[2]);
+        assert_eq!(
+            submit(&mut f, &[first, second]),
+            [(1, -95, MORE), (2, -125, 0), (1, 0, NOTIF), (2, 0, NOTIF)]
+        );
+        // One whose send ended notifies before the rest of its link goes on.
+        let mut first = zc(b, 4, 0);
+        first[1] = LINK;
+        assert_eq!(
+            submit(&mut f, &[first, second]),
+            [(1, 4, MORE), (1, 0, NOTIF), (2, 4, MORE), (2, 0, NOTIF)]
+        );
     }
 
     #[test]

@@ -1286,6 +1286,8 @@ mod linux {
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_calls => ("userfaultfd-calls", "userfaultfd", root),

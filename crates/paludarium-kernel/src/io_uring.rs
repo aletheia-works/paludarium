@@ -167,7 +167,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 35] = [
+const OPS: [u8; 37] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -191,6 +191,8 @@ const OPS: [u8; 35] = [
     net::OP_RECV,
     net::OP_SENDMSG,
     net::OP_RECVMSG,
+    net::OP_SEND_ZC,
+    net::OP_SENDMSG_ZC,
     net::OP_SHUTDOWN,
     net::OP_SOCKET,
     net::OP_BIND,
@@ -298,6 +300,8 @@ const OFF_PBUF_SHIFT: u64 = 16;
 const MAX_BIDS_PER_BGID: u64 = 1 << 16;
 /// `IORING_CQE_F_MORE`: the request posts more completions.
 const CQE_F_MORE: u32 = 1 << 1;
+/// `IORING_CQE_F_NOTIF`: a zero-copy send's notification.
+const CQE_F_NOTIF: u32 = 1 << 3;
 const CQE_F_BUFFER: u32 = 1;
 const CQE_F_BUF_MORE: u32 = 1 << 4;
 const CQE_BUFFER_SHIFT: u32 = 16;
@@ -927,6 +931,9 @@ struct Request {
     ltimeout: Option<u64>,
     /// Its personality, which it runs with (`REQ_F_CREDS`).
     credentials: Option<Arc<dyn register::Personality>>,
+    /// A zero-copy send's notification, once its preparation made it
+    /// (`zc->notif`): its result.
+    notif: Option<i32>,
     work: Work,
 }
 
@@ -1313,6 +1320,7 @@ impl Ring {
             failed: None,
             ltimeout: None,
             credentials: None,
+            notif: None,
             work: Work::None,
         };
         let fail = |mut request: Request, e: Errno| {
@@ -1369,7 +1377,13 @@ impl Ring {
         let takes_ioprio = transfer
             || matches!(
                 opcode,
-                net::OP_ACCEPT | net::OP_SEND | net::OP_RECV | net::OP_SENDMSG | net::OP_RECVMSG
+                net::OP_ACCEPT
+                    | net::OP_SEND
+                    | net::OP_RECV
+                    | net::OP_SENDMSG
+                    | net::OP_RECVMSG
+                    | net::OP_SEND_ZC
+                    | net::OP_SENDMSG_ZC
             );
         if supported(opcode) && !takes_ioprio && u16::from_le_bytes([sqe[2], sqe[3]]) != 0 {
             return fail(request, Errno::EINVAL);
@@ -1539,6 +1553,22 @@ impl Ring {
                 Ok(work) => work,
                 Err(e) => return fail(request, e),
             },
+            // `io_send_zc_prep`: `addr3` and `__pad2[0]`, and no
+            // `IOSQE_CQE_SKIP_SUCCESS`, before the notification is made,
+            // which any later failure posts too.
+            net::OP_SEND_ZC | net::OP_SENDMSG_ZC => {
+                if u64_at(sqe, 48) != 0
+                    || u64_at(sqe, 56) != 0
+                    || flags & IOSQE_CQE_SKIP_SUCCESS != 0
+                {
+                    return fail(request, Errno::EINVAL);
+                }
+                request.notif = Some(net::notification(sqe));
+                match net::prepare(opcode, flags, sqe) {
+                    Ok(work) => work,
+                    Err(e) => return fail(request, e),
+                }
+            }
             timeout::OP_TIMEOUT | timeout::OP_TIMEOUT_REMOVE | timeout::OP_LINK_TIMEOUT => {
                 match timeout::prepare(opcode, fixed, sqe) {
                     Ok(work) => work,
@@ -2510,14 +2540,15 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
         if !chain.is_empty() {
             next.push(Deferred::Fail { chain, skip });
         }
-        ring.complete(Done {
+        let done = Done {
             user_data: head.user_data,
             res: -head.failed.unwrap_or(ECANCELED).0,
             flags: 0,
             post: true,
             ltimeout: None,
             next,
-        });
+        };
+        ring.complete(notify(done, &head, true));
         return;
     }
     issue_link(c, file, ring, chain, Vec::new());
@@ -2672,7 +2703,11 @@ fn issue_link(
         );
         return;
     }
-    ring.complete(finish(done, request.flags, failed, chain));
+    ring.complete(notify(
+        finish(done, request.flags, failed, chain),
+        &request,
+        true,
+    ));
 }
 
 /// Makes a request wait for its file (`io_arm_poll_handler`), holding the
@@ -3059,21 +3094,64 @@ fn fail_request(ring: &Ring, mut chain: Vec<Request>, e: Errno) {
         ltimeout: request.ltimeout,
         next: Vec::new(),
     };
-    ring.complete(finish(done, request.flags, true, chain));
+    ring.complete(notify(
+        finish(done, request.flags, true, chain),
+        &request,
+        true,
+    ));
 }
 
 /// `io_req_tw_fail_links`: the rest of a link that failed.
 fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
     for request in chain {
-        ring.complete(Done {
+        let done = Done {
             user_data: request.user_data,
             res: -request.failed.unwrap_or(ECANCELED).0,
             flags: 0,
             post: !skip,
             ltimeout: None,
             next: Vec::new(),
-        });
+        };
+        ring.complete(notify(done, &request, false));
     }
+}
+
+/// A zero-copy send's completion once its notification was made: it says
+/// more comes (`IORING_CQE_F_MORE`, as `io_send_zc` and `io_sendrecv_fail`
+/// set it), but for one of the rest of a failed link (`io_fail_links`).
+/// The notification posts after it as task work, even when its own
+/// completion is skipped: before the rest of its link goes on if its send
+/// ended (`io_notif_flush` in `io_send_zc`), else after, as the request is
+/// freed (`io_send_zc_cleanup` after `io_queue_next`).
+fn notify(mut done: Done, request: &Request, more: bool) -> Done {
+    let Some(res) = request.notif else {
+        return done;
+    };
+    if more {
+        done.flags |= CQE_F_MORE;
+    }
+    // A request of its own, which completes in its batch
+    // (`io_req_task_complete`).
+    let post = Deferred::Complete {
+        done: Done {
+            user_data: request.user_data,
+            res,
+            flags: CQE_F_NOTIF,
+            post: true,
+            ltimeout: None,
+            next: Vec::new(),
+        },
+        held: Vec::new(),
+        rest: Vec::new(),
+        flags: 0,
+        failed: false,
+    };
+    if matches!(&request.work, Work::Net(net) if net.flushed()) {
+        done.next.insert(0, post);
+    } else {
+        done.next.push(post);
+    }
+    done
 }
 
 /// The identity of an open file, which a cancellation with

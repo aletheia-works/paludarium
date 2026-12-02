@@ -2051,7 +2051,8 @@ kernel.
   and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
-  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`. The other operations, up to Linux
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
+  `_SENDMSG_ZC`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
@@ -2273,7 +2274,8 @@ kernel.
 
 - The socket requests are Linux 7.0's (`io_uring/net.c`):
   `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
-  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`. A bind reads its
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
+  `_SENDMSG_ZC`. A bind reads its
   address (its length in `addr2`) as it is prepared; both it and a listen
   give `ENOTSOCK` for a file that is no socket, then what `bind` and
   `listen` give. The last two read their `msghdr` and
@@ -2360,6 +2362,29 @@ kernel.
   `IORING_RECVSEND_POLL_FIRST` waits, and a nonblocking socket's connect
   that gives `EAGAIN` (an AF_UNIX listener's full backlog) completes with
   it, where Linux 7.0 waits for the socket and tries again.
+
+- `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
+  `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
+  `io_send_zc`, `io_sendmsg_zc`):
+  - First, an `addr3`, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is
+    `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - Past those, the preparation makes a notification, which every later
+    failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
+    `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
+    `IORING_SEND_VECTORIZED` is `EINVAL`, and so are a send's `__pad3` and
+    a message's `addr2` or `file_index`. The length is not checked.
+  - It runs only on a TCP or UDP socket (`SOCK_SUPPORT_ZC`): another
+    socket is `EOPNOTSUPP`, after `ENOTSOCK` for a file that is no socket.
+  - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
+    one in the rest of a failed link, which is cancelled without it.
+  - Then the notification posts, with the same `user_data`,
+    `IORING_CQE_F_NOTIF` and result 0. With
+    `IORING_SEND_ZC_REPORT_USAGE` the result is
+    `IORING_NOTIF_USAGE_ZC_COPIED`, as every send here copies its bytes,
+    as Linux does over loopback and veth.
+  - The notification posts as task work: before the rest of its link goes
+    on once its send ended, and after that when it failed before it sent
+    (`io_send_zc_cleanup`).
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

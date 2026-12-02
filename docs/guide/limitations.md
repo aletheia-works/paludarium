@@ -823,7 +823,8 @@ verified.
   and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
-  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG` run; the other operations, up to
+  `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
+  `_SENDMSG_ZC` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
@@ -849,7 +850,19 @@ verified.
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room
-  for, as Linux's does. An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
+  for, as Linux's does. A zero-copy send (`IORING_OP_SEND_ZC`,
+  `_SENDMSG_ZC`) copies its bytes as it runs and posts its notification
+  right after its completion. Linux posts it once the network lets go of
+  the pages, which on TCP can wait for the peer's acknowledgement. A
+  device that sends without copying would report no
+  `IORING_NOTIF_USAGE_ZC_COPIED`, but every send here reports it. One of a
+  registered buffer (`IORING_RECVSEND_FIXED_BUF`) is `EINVAL` after the
+  checks before it, where Linux sends from the buffer's pages, as the
+  send path takes only the caller's memory. Its pages do not count
+  against RLIMIT_MEMLOCK while it runs (`io_notif_account_mem`), and with
+  a linked timeout, the timeout's `ECANCELED` posts before the
+  notification of a send that ended, where Linux posts it after. An
+  `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of

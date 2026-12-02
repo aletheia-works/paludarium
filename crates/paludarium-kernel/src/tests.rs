@@ -7797,6 +7797,7 @@ mod io_uring {
     fn an_xattr_set_keeps_the_value_it_read_as_it_was_prepared() {
         const READ: u8 = 22;
         const FSETXATTR: u8 = 41;
+        const SETXATTR: u8 = 42;
         const LINK: u8 = 1 << 2;
         let mut f = fixture();
         let r = ring(&mut f);
@@ -7829,6 +7830,35 @@ mod io_uring {
         // bytes are read.
         let big = rw(FSETXATTR, fd, 1 << 40, name, 65537);
         assert_eq!(one(&mut f, &r, &big), -7);
+        // A value at its name's address, shorter than the name, rewritten
+        // by the read before it: the set still uses "use", read at
+        // submission.
+        assert_eq!(f.ret(1, &[writer, got, 3]), 3);
+        let mut read = rw(READ, reader, 0, name, 3);
+        read[1] = LINK;
+        let mut set = rw(FSETXATTR, fd, name, name, 3);
+        set[32..40].copy_from_slice(&2u64.to_le_bytes());
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &read);
+        push(&mut f, &r, (slot + 1) & 3, &set);
+        assert_eq!(f.ret(426, &[r.fd, 2, 2, GETEVENTS]), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 3), (2, 0)]);
+        f.mem.write(GuestAddr(name), b"user.v\0").unwrap();
+        assert_eq!(f.ret(193, &[fd, name, got, 8]), 3);
+        assert_eq!(bytes(&f, got, 3), b"use");
+        // A SETXATTR whose value is at its path's address: the path is
+        // still the whole string.
+        let other = DATA + 0x500;
+        f.mem.write(GuestAddr(other), b"user.w\0").unwrap();
+        let mut set = rw(SETXATTR, 0, DATA, other, 3);
+        set[48..56].copy_from_slice(&DATA.to_le_bytes());
+        assert_eq!(one(&mut f, &r, &set), 0);
+        assert_eq!(f.ret(193, &[fd, other, got, 8]), 3);
+        assert_eq!(bytes(&f, got, 3), b"/tm");
+        // An empty value reads nothing, wherever it points.
+        let empty = rw(FSETXATTR, fd, 1 << 40, other, 0);
+        assert_eq!(one(&mut f, &r, &empty), 0);
+        assert_eq!(f.ret(190, &[fd, other, 1 << 40, 0, 0]), 0);
     }
 
     #[test]

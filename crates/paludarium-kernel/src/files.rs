@@ -1732,6 +1732,16 @@ fn read_before(addr: u64) -> Option<Vec<u8>> {
             .map(|(_, name)| name.clone())
     })
 }
+/// The `size` bytes at `addr` read before: a name or path read there with
+/// that length holds the same bytes.
+fn read_before_sized(addr: u64, size: u64) -> Option<Vec<u8>> {
+    NAMES.with(|read| {
+        let read = read.borrow();
+        read.iter()
+            .find(|(at, bytes)| *at == addr && bytes.len() as u64 == size)
+            .map(|(_, bytes)| bytes.clone())
+    })
+}
 /// The NUL-terminated string at `addr`, of at most 4096 bytes.
 pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     if addr == 0 {

@@ -471,7 +471,7 @@ fn set(
         return Err(E2BIG);
     }
     // A value an io_uring request read as it was prepared is that one.
-    let mut value = match super::read_before(addr).filter(|v| v.len() as u64 == size) {
+    let mut value = match super::read_before_sized(addr, size) {
         Some(value) => value,
         None => {
             let mut value = vec![0; size as usize];

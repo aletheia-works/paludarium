@@ -389,11 +389,12 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
         fs.names.push((at, name));
     }
     // A set's value after it (`E2BIG`, `EFAULT`), which it uses whatever
-    // a request before it in its link writes there.
-    if let Some((at, size)) = fs.value {
-        let value = crate::files::xattr_value(c, at, size)?;
-        fs.names.push((at, value));
-    }
+    // a request before it in its link writes there. It goes in after the
+    // path, so that a path at the same address finds its own string.
+    let value = match fs.value {
+        Some((at, size)) => Some((at, crate::files::xattr_value(c, at, size)?)),
+        None => None,
+    };
     match &mut fs.op {
         Op::Open {
             how,
@@ -432,6 +433,7 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
         | Op::Xattr { .. }
         | Op::Install { .. } => {}
     }
+    fs.names.extend(value);
     Ok(())
 }
 

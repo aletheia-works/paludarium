@@ -1397,9 +1397,9 @@ verified.
     socket goes, where Linux's garbage collector closes them a little
     later, from a work queue.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
-  port unreachable, the one ICMP error made here, and a local `EMSGSIZE`.
-  ICMP's host unreachable once ARP gives up, and `MSG_ZEROCOPY`'s and the
-  timestamps' notices, are never queued, and `IP_RECVERR_RFC4884` is
+  port unreachable and host unreachable (ICMPv6's address unreachable),
+  the ICMP errors made here, and a local `EMSGSIZE`. `MSG_ZEROCOPY`'s and
+  the timestamps' notices are never queued, and `IP_RECVERR_RFC4884` is
   `ENOPROTOOPT`. A queued error takes nothing of `SO_RCVBUF`, where Linux
   counts it and drops one that does not fit. A message from the queue
   brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
@@ -1583,7 +1583,11 @@ verified.
   link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`. ICMP's port unreachable is not rate limited
   (`icmpv4_xrlim_allow`, `icmpv6_xrlim_allow`), so every datagram to a closed port of the
   peer's makes a connected socket's next send `ECONNREFUSED`, and queues an
-  error where `IP_RECVERR` or `IPV6_RECVERR` asks; and a
+  error where `IP_RECVERR` or `IPV6_RECVERR` asks. Nor is the host
+  unreachable for each datagram that waited for a neighbour until it gave
+  up (`icmp_global_allow`), and as many datagrams wait
+  as are sent, where Linux keeps a neighbour's latest within
+  `unres_qlen_bytes` and drops the older; and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

@@ -3597,8 +3597,10 @@ kernel.
     second apart, `mcast_probes`), as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
     the loopback is down, and where answers come back to no one), and a
-    datagram is dropped, as is one to a loopback address, which
-    `arp_process` takes no request for. A connection or datagram from a
+    datagram, as one to a loopback address, which `arp_process` takes no
+    request for, waits and is dropped then, each that waited bringing
+    ICMP's host unreachable back over the loopback, which only a socket
+    that asked for `IP_RECVERR` learns of (below). A connection or datagram from a
     loopback address out through an end is `EINVAL`, and a route lookup
     of one too (`__mkroute_output`); where no address of a scope to fit is there
     (`inet_select_addr`), it leaves from 0.0.0.0, which ARP asks from too
@@ -7862,7 +7864,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     port unreachable for an IPv4 datagram is queued on the socket's error
     queue, and becomes its pending error though it is not connected
     (`__udp4_lib_err`); `IPV6_RECVERR` does so for an IPv6 one, ICMPv6's
-    (`__udp6_lib_err`). A socket connected elsewhere takes none. A datagram
+    (`__udp6_lib_err`). So is ICMP's host unreachable for each datagram
+    that waited for a neighbour until ARP gave up, or ICMPv6's address
+    unreachable once neighbour discovery did, 3 seconds after the first
+    probe, from the address the datagram left from; without the option
+    it is no pending error, connected or not, and with the loopback down
+    it never comes. A socket connected elsewhere takes none. A datagram
     too long for any packet (past 65,507 bytes to an IPv4 address, up to
     65,535; past 65,527 to an IPv6 one) queues a local `EMSGSIZE` with the
     MTU of the route's device (at most 65,535 for IPv4), which is no

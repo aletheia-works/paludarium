@@ -6613,8 +6613,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、`IP_RECVORIGDSTADDR`、
-    `IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、`IPV6_RECVPKTINFO`、
-    `IPV6_RECVORIGDSTADDR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -6633,7 +6633,22 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     ものは、`ipv4_pktinfo_prepare` と同じく、デバイスも答えるアドレスも 0 です。最後に
     `IP_RECVORIGDSTADDR` と `IPV6_RECVORIGDSTADDR` は宛先とポートを `sockaddr_in`
     （`IP_ORIGDSTADDR`）か `sockaddr_in6`（`IPV6_ORIGDSTADDR`。リンクローカルのものはデバイスを
-    スコープ ID に）で渡します。データグラムの `sendmsg` は、`udp_sendmsg` と
+    スコープ ID に）で渡します。`IP_RECVERR` があると、IPv4 のデータグラムへの ICMP の
+    port unreachable をソケットのエラーキューに積み、接続していなくても保留中のエラーにします
+    （`__udp4_lib_err`）。`IPV6_RECVERR` は IPv6 のものへの ICMPv6 のものを同じく扱います
+    （`__udp6_lib_err`）。ほかへ接続したソケットはどちらも受けません。どのパケットにも収まらない
+    長さのデータグラム（IPv4 のアドレスへは 65,507 バイトを超えて 65,535 バイトまで、IPv6 の
+    ものへは 65,527 バイトを超えるもの）は、経路のデバイスの MTU（IPv4 では 65,535 まで）を伴う
+    ローカルの `EMSGSIZE` を
+    積み、これは保留中のエラーにはなりません（`ip_local_error`、`ipv6_local_error`）。
+    `MSG_ERRQUEUE` の受信は TCP でも最初のエラーを取り、なければすぐ `EAGAIN` です。ICMP の
+    エラーが持っていた分のデータグラムのペイロード（IPv4 で 520 バイト、IPv6 で 1,184 バイト）を、
+    宛先とポートを名前に（ローカルの IPv4 のエラーは接続した相手のポートで、相手がなければ
+    0）、フラグに `MSG_ERRQUEUE` を立てて渡し、ソケットのファミリーによって
+    `IP_RECVERR` か `IPV6_RECVERR` の `sock_extended_err` と、エラーを送ったアドレス（offender。
+    ローカルのエラーにはありません）を伴います。保留中のエラーはそのあと、次に積まれた ICMP の
+    エラーのものになるか、なくなります（`sock_dequeue_err_skb`）。積まれたエラーは `POLLERR` で、
+    どちらかのオプションを切るとキューは空になります。データグラムの `sendmsg` は、`udp_sendmsg` と
     `udpv6_sendmsg` と同じく、アドレスの確かめとソケットのポートのあとで制御メッセージを読みます。
     まず各メッセージの長さを `CMSG_OK` と同じく、`SOL_UDP` のもの（`UDP_SEGMENT` だけ）を確かめ、
     続いて宛先のファミリー（IPv4 射影アドレスは IPv4）によって、`IP_TTL`（`int` で 1 から 255）と

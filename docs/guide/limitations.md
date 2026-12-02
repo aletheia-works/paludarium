@@ -1376,6 +1376,16 @@ verified.
   - The sockets only unread messages hold are closed at once when another
     socket goes, where Linux's garbage collector closes them a little
     later, from a work queue.
+- **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
+  port unreachable, the one ICMP error made here, and a local `EMSGSIZE`.
+  ICMP's host unreachable once ARP gives up, and `MSG_ZEROCOPY`'s and the
+  timestamps' notices, are never queued, and `IP_RECVERR_RFC4884` is
+  `ENOPROTOOPT`. A queued error takes nothing of `SO_RCVBUF`, where Linux
+  counts it and drops one that does not fit. A message from the queue
+  brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
+  its timestamp, and the error packet's own TTL, type of service,
+  `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
+  name's flow information is 0 with `IPV6_FLOWINFO_SEND` too.
 - **Socket options**: `setsockopt` refuses, with `ENOPROTOOPT`, the options
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
@@ -1555,7 +1565,8 @@ verified.
   `RTM_GETMULTICAST` of Linux master's
   link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`. ICMP's port unreachable is not rate limited
   (`icmpv4_xrlim_allow`, `icmpv6_xrlim_allow`), so every datagram to a closed port of the
-  peer's makes a connected socket's next send `ECONNREFUSED`; and a
+  peer's makes a connected socket's next send `ECONNREFUSED`, and queues an
+  error where `IP_RECVERR` or `IPV6_RECVERR` asks; and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

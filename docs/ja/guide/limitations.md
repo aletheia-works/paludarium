@@ -1126,6 +1126,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - 読まれていないメッセージだけが持っているソケットは、ほかのソケットがなくなると
     すぐに閉じられます。Linux のガベージコレクタは、ワークキューから少しあとに
     閉じます。
+- **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る唯一の ICMP の
+  エラーである port unreachable と、ローカルの `EMSGSIZE` だけです。ARP が諦めたあとの ICMP の
+  host unreachable、`MSG_ZEROCOPY` とタイムスタンプの通知は積まず、`IP_RECVERR_RFC4884` は
+  `ENOPROTOOPT` です。積んだエラーは `SO_RCVBUF` を使いません。Linux は数えて、収まらない
+  ものを捨てます。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
+  伴います。Linux は、ソケットが求めていれば、タイムスタンプと、エラーのパケット自身の TTL、
+  サービス種別、`in_pktinfo`、IPv6 のオプションも加えます。IPv6 の名前のフロー情報は、
+  `IPV6_FLOWINFO_SEND` があっても 0 です。
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
@@ -1272,7 +1280,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   とおりに出ていきますが、Linux は受け取ります。Linux の master のリンク層のグループ
   （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。ICMP の port unreachable の頻度を
   抑えないので（`icmpv4_xrlim_allow`、`icmpv6_xrlim_allow`）、相手の閉じたポートへのデータグラムのたびに、
-  接続したソケットの次の送信は `ECONNREFUSED` になります。組を通る接続は、端が
+  接続したソケットの次の送信は `ECONNREFUSED` になり、`IP_RECVERR` か `IPV6_RECVERR` が
+  あればエラーを積みます。組を通る接続は、端が
   落ちても、消えても、移っても、使っていたアドレスや経路が消えても続きます。Linux では
   パケットが止まります。ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect
   ごとに 3 秒後に失敗します。Linux では、近隣を解決している間の試みは一緒に失敗します。

@@ -97,6 +97,7 @@ const MSG_TRUNC: u64 = 0x20;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_WAITALL: u64 = 0x100;
+const MSG_ERRQUEUE: u64 = 0x2000;
 const MSG_NOSIGNAL: u64 = 0x4000;
 const MSG_MORE: u64 = 0x8000;
 /// The DNS port, whose datagrams the stub answers.
@@ -2153,6 +2154,8 @@ struct State {
     /// The IPv6 anycast addresses it has joined (`ipv6_ac_list`), the
     /// newest first.
     anycast6: Vec<crate::anycast::Member>,
+    /// The errors `MSG_ERRQUEUE` reads (`sk_error_queue`), the oldest first.
+    errors: VecDeque<QueuedError>,
     /// What the inbox takes of `SO_RCVBUF`, as Linux's `sk_rmem_alloc`.
     inbox_size: usize,
     /// How many datagrams and queries have come, which orders them.
@@ -2204,6 +2207,73 @@ impl Counts {
             ),
             ..Self::default()
         }
+    }
+}
+
+/// Where a queued error comes from (`ee_origin`). `MSG_ZEROCOPY`'s
+/// notices would be another (`SO_EE_ORIGIN_ZEROCOPY`), as would
+/// timestamps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ErrorOrigin {
+    /// The socket's own send (`SO_EE_ORIGIN_LOCAL`).
+    Local = 1,
+    /// An ICMP or ICMPv6 error (`SO_EE_ORIGIN_ICMP`, `SO_EE_ORIGIN_ICMP6`).
+    Icmp = 2,
+    Icmp6 = 3,
+}
+
+/// An error on a socket's error queue, as `MSG_ERRQUEUE` gives it.
+#[derive(Clone, Debug)]
+struct QueuedError {
+    origin: ErrorOrigin,
+    errno: Errno,
+    /// The ICMP type and code; 0 for a local one.
+    kind: u8,
+    code: u8,
+    /// `ee_info`: a local `EMSGSIZE`'s MTU, 0 for the ICMP errors here.
+    info: u32,
+    /// The destination of the packet it tells of, which a receive names
+    /// ([`Self::named`]).
+    to: SocketAddr,
+    /// Who sent an ICMP error (`SO_EE_OFFENDER`), and the device it came in
+    /// on, which scopes a link-local address.
+    offender: Option<IpAddr>,
+    device: u32,
+    /// What it holds of the payload of the packet it tells of.
+    bytes: Vec<u8>,
+}
+impl QueuedError {
+    /// Whether it is an ICMP error, which `sk_err` follows
+    /// (`is_icmp_err_skb`).
+    fn icmp(&self) -> bool {
+        self.origin != ErrorOrigin::Local
+    }
+    /// Whether a receive names its destination: for every origin here, of
+    /// a port of 0 too, though only with a port for others
+    /// (`ipv4_datagram_support_addr`, `ipv6_datagram_support_addr`).
+    fn named(&self) -> bool {
+        matches!(
+            self.origin,
+            ErrorOrigin::Local | ErrorOrigin::Icmp | ErrorOrigin::Icmp6
+        ) || self.to.port() != 0
+    }
+    /// Its `IP_RECVERR` control message for a socket of `family`, or
+    /// `IPV6_RECVERR`'s: a `sock_extended_err`, then the offender, which a
+    /// local error has none of (`ip_recv_error`, `ipv6_recv_error`).
+    fn control(&self, family: Family) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(44);
+        raw.extend_from_slice(&(self.errno.0 as u32).to_le_bytes());
+        raw.extend_from_slice(&[self.origin as u8, self.kind, self.code, 0]);
+        raw.extend_from_slice(&self.info.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        match self.offender {
+            Some(offender) => raw.extend_from_slice(&encode_address(
+                family,
+                scoped(SocketAddr::new(offender, 0), self.device),
+            )),
+            None => raw.resize(raw.len() + if family == Family::V4 { 16 } else { 28 }, 0),
+        }
+        raw
     }
 }
 
@@ -2580,6 +2650,11 @@ struct Options {
     /// with its destination (`IP_ORIGDSTADDR`, `IPV6_ORIGDSTADDR`).
     receive_destination: bool,
     receive_destination6: bool,
+    /// `IP_RECVERR` and `IPV6_RECVERR`: an IPv4 packet's errors, or an
+    /// IPv6 one's, are queued for `MSG_ERRQUEUE`, and ICMP's are the
+    /// pending error of a socket not connected too.
+    receive_errors: bool,
+    receive_errors6: bool,
 }
 impl Options {
     /// The device a datagram to the IPv6 address `to` goes out through, of
@@ -2653,6 +2728,8 @@ impl Default for Options {
             receive_pktinfo: false,
             receive_destination: false,
             receive_destination6: false,
+            receive_errors: false,
+            receive_errors6: false,
         }
     }
 }
@@ -2949,6 +3026,111 @@ impl InetSocket {
         let mut s = self.lock();
         s.note();
         s.error = Some(error);
+    }
+    /// Takes the first queued error, as `MSG_ERRQUEUE` does
+    /// (`sock_dequeue_err_skb`): the pending error becomes the next one's
+    /// where that is an ICMP error, and none where the one taken was and
+    /// the next is not; while more wait, they are told of again.
+    fn take_queued_error(&self) -> Option<QueuedError> {
+        let mut s = self.lock();
+        let error = s.errors.pop_front()?;
+        match s.errors.front().filter(|next| next.icmp()) {
+            Some(next) => s.error = Some(next.errno),
+            None if error.icmp() => s.error = None,
+            None => {}
+        }
+        let more = !s.errors.is_empty();
+        drop(s);
+        if more {
+            self.report_error();
+        }
+        Some(error)
+    }
+    /// Tells of an error (`sk_error_report`).
+    fn report_error(&self) {
+        self.signals.send(Reason::Error);
+        self.hub.changed();
+    }
+    /// ICMP's port unreachable for the datagram of `bytes` this socket sent
+    /// to `to`, which comes back in on `device` (`__udp4_lib_err`,
+    /// `__udp6_lib_err`). A socket connected elsewhere is not the one it
+    /// finds. One that asked for the errors of the packet's family
+    /// (`IP_RECVERR`, `IPV6_RECVERR`) queues it, with as much of the payload
+    /// as the error holds, and takes it as its pending error; else only a
+    /// socket connected there takes it.
+    fn port_unreachable(&self, to: SocketAddr, bytes: &[u8], device: u32) {
+        let options = *self.options();
+        let mut s = self.lock();
+        let to_peer = s.peer == Some(to);
+        if s.peer.is_some() && !to_peer {
+            return;
+        }
+        let v4 = to.is_ipv4();
+        if if v4 {
+            options.receive_errors
+        } else {
+            options.receive_errors6
+        } {
+            // What fits of the packet: 576 bytes of IPv4 less its header
+            // and ICMP's (`icmp_send`), or IPv6's minimum MTU less its
+            // header and ICMPv6's (`icmp6_send`); less the packet's own
+            // headers and UDP's.
+            let room = if v4 { 576 - 28 - 28 } else { 1280 - 48 - 48 };
+            s.errors.push_back(QueuedError {
+                origin: if v4 {
+                    ErrorOrigin::Icmp
+                } else {
+                    ErrorOrigin::Icmp6
+                },
+                errno: ECONNREFUSED,
+                kind: if v4 { 3 } else { 1 },
+                code: if v4 { 3 } else { 4 },
+                info: 0,
+                to,
+                // The destination answers from the address it was sent to.
+                offender: Some(to.ip()),
+                device,
+                bytes: bytes[..bytes.len().min(room)].to_vec(),
+            });
+        } else if !to_peer {
+            return;
+        }
+        s.error = Some(ECONNREFUSED);
+        drop(s);
+        self.report_error();
+    }
+    /// Queues the `EMSGSIZE` of a datagram to `to` too long for any packet,
+    /// of a route of MTU `mtu`, where the socket asked for the errors of
+    /// its family (`ip_local_error`, `ipv6_local_error`), an IPv4 route's
+    /// MTU being at most 65535 (`ipv4_mtu`). Its port is an IPv4 one's
+    /// connected peer's, 0 for none, and an IPv6 one's own. It is no
+    /// pending error. Whether one was queued.
+    fn too_long(s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
+        let v4 = to.is_ipv4();
+        if !(if v4 {
+            options.receive_errors
+        } else {
+            options.receive_errors6
+        }) {
+            return false;
+        }
+        let port = if v4 {
+            s.peer.map_or(0, |peer| peer.port())
+        } else {
+            to.port()
+        };
+        s.errors.push_back(QueuedError {
+            origin: ErrorOrigin::Local,
+            errno: EMSGSIZE,
+            kind: 0,
+            code: 0,
+            info: u32::try_from(if v4 { mtu.min(65_535) } else { mtu }).unwrap_or(u32::MAX),
+            to: SocketAddr::new(to.ip(), port),
+            offender: None,
+            device: 0,
+            bytes: Vec::new(),
+        });
+        true
     }
     /// The ports of this socket's protocol, without the holds in
     /// `TIME_WAIT` that have ended.
@@ -3818,6 +4000,11 @@ impl InetSocket {
                 return Err(Errno::EACCES);
             }
             if bytes.len() > if v6 { 65_527 } else { 65_507 } {
+                let mtu = self.network.veth_link(index).1;
+                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                    drop(s);
+                    self.report_error();
+                }
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
@@ -3925,7 +4112,6 @@ impl InetSocket {
                 }
                 return Ok(bytes.len());
             }
-            let to_peer = s.peer == Some(plain_to);
             drop(s);
             let (there, answer) =
                 match self
@@ -3980,10 +4166,8 @@ impl InetSocket {
                     };
                     receiver.deliver_on(from, bytes, peer_index, &sent, way);
                 }
-                None if answer.is_some() && to_peer => {
-                    self.lock().error = Some(ECONNREFUSED);
-                    self.signals.send(Reason::Error);
-                    self.hub.changed();
+                None if answer.is_some() => {
+                    self.port_unreachable(plain_to, bytes, index as u32);
                 }
                 None => {}
             }
@@ -3994,14 +4178,21 @@ impl InetSocket {
                 return Err(ENETUNREACH);
             }
             // The most a datagram holds: 65535 bytes less the UDP header,
-            // and IPv4's.
+            // and IPv4's. Past 65535 bytes an IPv4 one goes no further
+            // (`udp_sendmsg`), and is no error to queue.
             let most = if dest.is_ipv4() { 65_507 } else { 65_527 };
+            if dest.is_ipv4() && bytes.len() > 65_535 {
+                return Err(EMSGSIZE);
+            }
             if bytes.len() > most {
+                if Self::too_long(&mut s, &options, dest, arrival::LO_MTU) {
+                    drop(s);
+                    self.report_error();
+                }
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
-            let to_peer = s.peer == Some(dest);
             let sent = self.sent(
                 &mut s,
                 (from, dest),
@@ -4034,15 +4225,12 @@ impl InetSocket {
             if dest.port() != DNS || self.network.isolated {
                 // The loopback answers with ICMP's port unreachable, which
                 // goes back out through it, and which only a socket
-                // connected there learns of (`__udp4_lib_err`).
+                // connected there, or asking for errors, learns of
+                // (`__udp4_lib_err`).
                 self.network.output(from.ip(), now);
                 self.network
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
-                if to_peer {
-                    self.lock().error = Some(ECONNREFUSED);
-                    self.signals.send(Reason::Error);
-                    self.hub.changed();
-                }
+                self.port_unreachable(dest, bytes, crate::netdev::LOOPBACK_OIF);
                 return Ok(bytes.len());
             }
             s = self.lock();
@@ -5618,7 +5806,7 @@ impl FileHandle for InetSocket {
             // `datagram_poll`: shut for reading is readable and read-hung-up,
             // and hung up once shut both ways.
             let ready = self.first_datagram(&s).is_some() || s.read_shut;
-            let error = u32::from(s.error.is_some()) * POLLERR;
+            let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
             let ends = (u32::from(s.read_shut) * POLLRDHUP)
                 | (u32::from(s.read_shut && s.write_shut) * POLLHUP);
             return Ok((OUT | (u32::from(ready) * IN) | error | ends, s.received, 0));
@@ -6456,6 +6644,13 @@ pub(crate) fn dispatch(
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
             let segments = [(a[1], len)];
+            if a[3] & MSG_ERRQUEUE != 0 {
+                let (count, _, name) = receive_error(c, socket, &segments)?;
+                if a[4] != 0 {
+                    write_address(c, &name, a[4], a[5])?;
+                }
+                return Ok(count as u64);
+            }
             let room = crate::sockets::room_of(c, &segments);
             let mut bytes = vec![0; len];
             let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[3], room)?;
@@ -6500,6 +6695,37 @@ pub(crate) fn dispatch(
         }
         47 => {
             let header = crate::sockets::received_header(c, a[1])?;
+            if a[2] & MSG_ERRQUEUE != 0 {
+                let (count, error, name) = receive_error(c, socket, &header.iov)?;
+                if header.has_name {
+                    let at = header.name.map_or(0, |(at, _)| at);
+                    write_address(c, &name, at, a[1] + 8)?;
+                }
+                let mut flags = MSG_ERRQUEUE as u32;
+                if error.bytes.len() > count {
+                    flags |= MSG_TRUNC as u32;
+                }
+                let mut room = (header.control, header.control_len);
+                let (level, kind) = match socket.family {
+                    Family::V4 => (0, 11),
+                    Family::V6 => (41, 25),
+                };
+                if header.control == 0
+                    || crate::sockets::put_control_at(
+                        c,
+                        &mut room,
+                        level,
+                        kind,
+                        &error.control(socket.family),
+                    )
+                {
+                    flags |= MSG_CTRUNC;
+                }
+                let used = header.control_len - room.1;
+                crate::sockets::header_write(c, a[1] + 48, &flags.to_le_bytes())?;
+                crate::sockets::header_write(c, a[1] + 40, &used.to_le_bytes())?;
+                return Ok(count as u64);
+            }
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let room = crate::sockets::room_of(c, &header.iov);
             let mut bytes = Vec::new();
@@ -6658,6 +6884,29 @@ pub(crate) fn connect_raw(
 ) -> Result<u64, Errno> {
     socket.landlock(c, raw, crate::landlock::CONNECT_TCP)?;
     socket.connect(c, parse_address(socket.family, raw)?, nowait)
+}
+/// A receive of `MSG_ERRQUEUE` into `segments` (`ip_recv_error`,
+/// `ipv6_recv_error`), of a socket of either protocol: the first queued
+/// error, or `EAGAIN` at once for none, whose payload it copies as far as
+/// the segments go. A fault is `EFAULT`, the error gone. With the count
+/// copied, it gives the error and the name of the packet's destination
+/// ([`QueuedError::named`]).
+fn receive_error(
+    c: &mut Context<'_>,
+    socket: &InetSocket,
+    segments: &[(u64, usize)],
+) -> Result<(usize, QueuedError, Vec<u8>), Errno> {
+    let error = socket.take_queued_error().ok_or(Errno::EAGAIN)?;
+    let total = segments.iter().map(|(_, len)| len).sum::<usize>();
+    let count = total.min(error.bytes.len());
+    let room = crate::sockets::room_of(c, segments);
+    fault_copied(c, segments, &error.bytes, (count, room, room < count))?;
+    let name = if error.named() {
+        encode_address(socket.family, scoped(error.to, error.device))
+    } else {
+        Vec::new()
+    };
+    Ok((count, error, name))
 }
 /// What a receive returns: with `MSG_TRUNC`, a datagram's whole length.
 fn returned(received: &Received, flags: u64, datagram: bool) -> usize {
@@ -7227,6 +7476,25 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             }
             socket.options().receive_tclass = value != 0;
         }
+        // `IP_RECVERR`, and `IPV6_RECVERR` of an `int`: turned off, either
+        // empties the queue, of both families' errors.
+        (0, 11) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().receive_errors = value != 0;
+            if value == 0 {
+                socket.lock().errors.clear();
+            }
+        }
+        (41, 25) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().receive_errors6 = value != 0;
+            if value == 0 {
+                socket.lock().errors.clear();
+            }
+        }
         // `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
         (0, 8) => {
             let value = option4_int(c, at, len)?;
@@ -7794,6 +8062,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 13) => i32::from(options.receive_tos),
                 (41, 66) if socket.family == Family::V6 => i32::from(options.receive_tclass),
                 (0, 8) => i32::from(options.pktinfo),
+                (0, 11) => i32::from(options.receive_errors),
+                (41, 25) if socket.family == Family::V6 => i32::from(options.receive_errors6),
                 (0, 20) => i32::from(options.receive_destination),
                 (41, 49) if socket.family == Family::V6 => i32::from(options.receive_pktinfo),
                 (41, 74) if socket.family == Family::V6 => i32::from(options.receive_destination6),
@@ -8114,6 +8384,45 @@ mod tests {
         m.extend(data);
         m.resize((16 + data.len()).next_multiple_of(8), 0);
         m
+    }
+    #[test]
+    fn a_queued_error_is_given_as_linux_gives_it() {
+        let refused = QueuedError {
+            origin: ErrorOrigin::Icmp,
+            errno: ECONNREFUSED,
+            kind: 3,
+            code: 3,
+            info: 0,
+            to: "127.0.0.5:9".parse().unwrap(),
+            offender: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 5))),
+            device: 1,
+            bytes: Vec::new(),
+        };
+        let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend([2, 0, 0, 0, 127, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(refused.control(Family::V4), expected);
+        // An IPv6 socket's has the offender mapped.
+        let six = refused.control(Family::V6);
+        assert_eq!(six.len(), 44);
+        assert_eq!(six[16..18], [10, 0]);
+        assert_eq!(
+            six[24..40],
+            Ipv4Addr::new(127, 0, 0, 5).to_ipv6_mapped().octets()
+        );
+        // A local one has no offender, and the MTU as its information.
+        let local = QueuedError {
+            origin: ErrorOrigin::Local,
+            errno: EMSGSIZE,
+            kind: 0,
+            code: 0,
+            info: 65_536,
+            offender: None,
+            ..refused
+        };
+        let mut expected = vec![90, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        expected.resize(44, 0);
+        assert_eq!(local.control(Family::V6), expected);
+        assert!(!local.icmp());
     }
     #[test]
     fn where_a_datagram_came_is_given_as_linux_gives_it() {

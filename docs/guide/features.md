@@ -7795,9 +7795,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_PKTINFO`,
-    `IP_RECVORIGDSTADDR`, `IPV6_UNICAST_HOPS`, `IPV6_RECVHOPLIMIT`,
-    `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`, `IPV6_RECVORIGDSTADDR` and
-    `IPV6_V6ONLY`, with Linux's defaults and range
+    `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
+    `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
+    `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
+    defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
@@ -7821,7 +7822,26 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     as `ipv4_pktinfo_prepare` leaves them. Last, `IP_RECVORIGDSTADDR` and
     `IPV6_RECVORIGDSTADDR` give its destination and port as a `sockaddr_in`
     (`IP_ORIGDSTADDR`) or a `sockaddr_in6` (`IPV6_ORIGDSTADDR`, with the
-    device as the scope ID of a link-local one). A datagram's
+    device as the scope ID of a link-local one). With `IP_RECVERR`, ICMP's
+    port unreachable for an IPv4 datagram is queued on the socket's error
+    queue, and becomes its pending error though it is not connected
+    (`__udp4_lib_err`); `IPV6_RECVERR` does so for an IPv6 one, ICMPv6's
+    (`__udp6_lib_err`). A socket connected elsewhere takes none. A datagram
+    too long for any packet (past 65,507 bytes to an IPv4 address, up to
+    65,535; past 65,527 to an IPv6 one) queues a local `EMSGSIZE` with the
+    MTU of the route's device (at most 65,535 for IPv4), which is no
+    pending error (`ip_local_error`,
+    `ipv6_local_error`). A receive with `MSG_ERRQUEUE`, of TCP too, takes
+    the first queued error, or is `EAGAIN` at once: as much as the ICMP
+    error held of the datagram's payload (520 bytes of IPv4, 1,184 of
+    IPv6), named by its destination and port (a local IPv4 error by the
+    connected peer's port, or 0), with `MSG_ERRQUEUE`
+    among the flags and, by the socket's family, `IP_RECVERR`'s or
+    `IPV6_RECVERR`'s `sock_extended_err` and the offender, the address the
+    error came from, which a local error has none of. The pending error
+    then becomes the next queued ICMP error's, or none (`sock_dequeue_err_skb`).
+    A queued error is `POLLERR`, and turning either option off empties the
+    queue. A datagram's
     `sendmsg` reads its control messages as `udp_sendmsg` and
     `udpv6_sendmsg` do, after the address's checks and the socket's port:
     each message's length as `CMSG_OK` checks it and `SOL_UDP`'s

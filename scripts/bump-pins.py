@@ -43,7 +43,10 @@ GUESTS = {
 }
 # The guests whose audit ignores advisories: the source-lock.json key and the
 # evidence.py list that both hold the exceptions.
-GUEST_ADVISORIES = {"aube": ("guest_advisory_exceptions", "ADVISORY_EXCEPTIONS")}
+GUEST_ADVISORIES = {
+    "aube": ("guest_advisory_exceptions", "ADVISORY_EXCEPTIONS"),
+    "coreutils": ("coreutils_advisory_exceptions", "COREUTILS_ADVISORY_EXCEPTIONS"),
+}
 # What a guest's bump must also check, beyond its build, audit and tests.
 GUEST_NOTES = {
     "coreutils": [
@@ -270,7 +273,8 @@ def bump_guest(name, get=fetch):
         edit_line(page, f"**{name}**", lock["tag"], tag)
     dropped = drop_unused_advisories(name, locked_crates(cargo_lock))
     notes = [
-        f"- Drops the advisory exception {a['id']}: the release no longer locks {a['crate']}."
+        f"- Drops the advisory exception {a.get('id', 'for the yanked crate')}: "
+        f"the release no longer locks {a['crate']}."
         for a in dropped
     ]
     body = "\n".join(
@@ -431,8 +435,10 @@ def self_test():
             {"id": "RUSTSEC-0000-0001", "crate": "kept@1.0.0", "reason": "still locked"},
             {"id": "RUSTSEC-0000-0002", "crate": "gone@2.0.0", "reason": "fixed"},
         ]
+        # coreutils's: a yanked crate version, which has no advisory ID.
+        yanked = [{"crate": "yanked@0.1.0", "reason": "is yanked"}]
 
-        def write_advisories(exceptions):
+        def write_advisories(exceptions, coreutils=()):
             (ROOT / SOURCE_LOCK).write_text(
                 "{\n"
                 + guest_line("aube", "v2.8.1", "a" * 40, "b" * 64)
@@ -442,14 +448,19 @@ def self_test():
                 + guest_line("coreutils", "0.13.0", "f" * 40, "0" * 64)
                 + ',\n  "guest_advisory_exceptions": '
                 + json_exceptions(exceptions)
+                + ',\n  "coreutils_advisory_exceptions": '
+                + json_exceptions(list(coreutils))
                 + "\n}\n"
             )
             (ROOT / EVIDENCE).parent.mkdir(parents=True, exist_ok=True)
             (ROOT / EVIDENCE).write_text(
-                "# before\n" + python_exceptions("ADVISORY_EXCEPTIONS", exceptions) + "AFTER = 1\n"
+                "# before\n"
+                + python_exceptions("ADVISORY_EXCEPTIONS", exceptions)
+                + python_exceptions("COREUTILS_ADVISORY_EXCEPTIONS", list(coreutils))
+                + "AFTER = 1\n"
             )
 
-        write_advisories(advisories)
+        write_advisories(advisories, yanked)
         for page in FEATURE_PAGES:
             (ROOT / page).parent.mkdir(parents=True, exist_ok=True)
             (ROOT / page).write_text(
@@ -490,8 +501,10 @@ def self_test():
             evidence
             == "# before\n"
             + python_exceptions("ADVISORY_EXCEPTIONS", advisories[:1])
+            + python_exceptions("COREUTILS_ADVISORY_EXCEPTIONS", yanked)
             + "AFTER = 1\n"
         ), evidence
+        assert locks["coreutils_advisory_exceptions"] == yanked, locks
         assert "RUSTSEC-0000-0002" in body and "gone@2.0.0" in body, body
         assert "RUSTSEC-0000-0001" not in body, body
         for page in FEATURE_PAGES:
@@ -509,7 +522,11 @@ def self_test():
         title, body = bump_guest("coreutils", aube_get("0.14.0"))
         assert title == "chore(guests): bump coreutils to 0.14.0", title
         assert "notify" in body, body
+        # Its yanked-crate exception goes, named by its crate; aube's stays.
+        assert "for the yanked crate" in body and "yanked@0.1.0" in body, body
         locks = json.loads((ROOT / SOURCE_LOCK).read_text())
+        assert locks["coreutils_advisory_exceptions"] == [], locks
+        assert "COREUTILS_ADVISORY_EXCEPTIONS = []\n" in (ROOT / EVIDENCE).read_text()
         assert locks["coreutils"]["tag"] == "0.14.0" and locks["ripgrep"]["tag"] == "15.10.0"
         for page in FEATURE_PAGES:
             assert "(0.14.0)" in (ROOT / page).read_text()

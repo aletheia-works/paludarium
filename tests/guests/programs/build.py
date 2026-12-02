@@ -159,10 +159,14 @@ def build(directory):
             "licenses": retain_licenses(metadata, lock["guest_license_exceptions"], directory),
         }
         # coreutils keeps its own config: the root policy with only its
-        # approved license exception, and the root's advisory rules.
+        # approved license and advisory exceptions.
         coreutils_config = directory / "coreutils-deny.toml"
         coreutils_config.write_bytes(
-            coreutils_policy(root_policy, lock["coreutils_license_exceptions"])
+            coreutils_policy(
+                root_policy,
+                lock["coreutils_license_exceptions"],
+                lock["coreutils_advisory_exceptions"],
+            )
         )
         coreutils_metadata = json.loads(
             subprocess.check_output(
@@ -182,6 +186,7 @@ def build(directory):
         )
         receipt["coreutils_license_policy"] = {
             "exceptions": lock["coreutils_license_exceptions"],
+            "advisories": lock["coreutils_advisory_exceptions"],
             "guest_config_sha256": digest(coreutils_config),
             "licenses": retain_licenses(
                 coreutils_metadata, lock["coreutils_license_exceptions"], directory

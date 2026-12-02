@@ -28,11 +28,25 @@ COREUTILS_LICENSE_EXCEPTIONS = [{"crate": "notify@8.2.2", "allow": ["CC0-1.0"]}]
 COREUTILS_LICENSE_SUFFIX = (
     b'\n[[licenses.exceptions]]\ncrate = "notify@8.2.2"\nallow = ["CC0-1.0"]\n'
 )
-# RustSec advisories aube's audit ignores for now, each approved by the user
-# until the pinned aube release no longer locks the crate, with the reason its
-# ignore entry gives. source-lock.json lists the same; scripts/bump-pins.py
-# drops an entry from both when a release's Cargo.lock no longer has its crate.
-ADVISORY_EXCEPTIONS = []
+# What a guest's audit ignores for now, each approved by the user until the
+# pinned release no longer locks the crate, with the reason its ignore entry
+# gives: a RustSec advisory (`id`), or with no `id` the crate version being
+# yanked. source-lock.json lists the same; scripts/bump-pins.py drops an entry
+# from both when a release's Cargo.lock no longer has its crate.
+# pin-project-lite 0.2.15 to 0.2.18 were yanked on 2026-12-02; the user allowed
+# the yanked 0.2.17 in aube and coreutils on 2026-12-03 until they lock 0.2.19.
+ADVISORY_EXCEPTIONS = [
+    {
+        "crate": "pin-project-lite@0.2.17",
+        "reason": "is yanked; locked through tokio",
+    },
+]
+COREUTILS_ADVISORY_EXCEPTIONS = [
+    {
+        "crate": "pin-project-lite@0.2.17",
+        "reason": "is yanked; locked through tokio",
+    },
+]
 # The root policy's empty advisory ignore list, which the guest policy fills.
 ROOT_IGNORE = b"ignore = []\n"
 LICENSE_SUFFIX = (
@@ -41,11 +55,18 @@ LICENSE_SUFFIX = (
 )
 
 
+def ignore_key(advisory):
+    """What an ignore entry matches: the advisory, or the yanked crate version."""
+    if "id" in advisory:
+        return f'id = "{advisory["id"]}"'
+    return f'crate = "{advisory["crate"]}"'
+
+
 def advisory_ignore(advisories):
     """The ignore list of `advisories`. One that no crate matches any more
     fails the audit, so that a guest bump cannot leave a stale exception."""
     entries = "".join(
-        f'  {{ id = "{a["id"]}", reason = "{a["crate"]} {a["reason"]}" }},\n' for a in advisories
+        f'  {{ {ignore_key(a)}, reason = "{a["crate"]} {a["reason"]}" }},\n' for a in advisories
     )
     return f'unused-ignored-advisory = "deny"\nignore = [\n{entries}]\n'.encode()
 
@@ -61,13 +82,15 @@ def guest_policy(root_bytes, exceptions, advisories):
     return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories)) + LICENSE_SUFFIX
 
 
-def coreutils_policy(root_bytes, exceptions):
-    """The root policy with coreutils' approved license exception, and nothing else."""
+def coreutils_policy(root_bytes, exceptions, advisories):
+    """The root policy with coreutils' approved exceptions, and nothing else."""
     if exceptions != COREUTILS_LICENSE_EXCEPTIONS:
         raise ValueError("unapproved coreutils license exception")
+    if advisories != COREUTILS_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved coreutils advisory exception")
     if root_bytes.count(ROOT_IGNORE) != 1:
         raise ValueError("root policy lacks one empty advisory ignore list")
-    return root_bytes + COREUTILS_LICENSE_SUFFIX
+    return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories)) + COREUTILS_LICENSE_SUFFIX
 
 
 def license_file_name(exception):
@@ -99,8 +122,11 @@ def policy_receipt_valid(directory, receipt, root_bytes):
     coreutils = receipt["coreutils_license_policy"]
     if coreutils["exceptions"] != COREUTILS_LICENSE_EXCEPTIONS:
         raise ValueError("unapproved coreutils license exception")
+    if coreutils["advisories"] != COREUTILS_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved coreutils advisory exception")
     config = directory / "coreutils-deny.toml"
-    if config.read_bytes() != coreutils_policy(root_bytes, coreutils["exceptions"]):
+    expected = coreutils_policy(root_bytes, coreutils["exceptions"], coreutils["advisories"])
+    if config.read_bytes() != expected:
         raise ValueError("coreutils config does not inherit exact root policy")
     if digest(config) != coreutils["guest_config_sha256"]:
         raise ValueError("coreutils config hash differs")

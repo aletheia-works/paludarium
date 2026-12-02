@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from evidence import (
     ADVISORY_EXCEPTIONS,
+    COREUTILS_ADVISORY_EXCEPTIONS,
     COREUTILS_LICENSE_EXCEPTIONS,
     COREUTILS_LICENSE_SUFFIX,
     LICENSE_EXCEPTIONS,
@@ -38,6 +39,27 @@ def policy(root, exceptions=LICENSE_EXCEPTIONS, advisories=ADVISORY_EXCEPTIONS):
     return guest_policy(root, exceptions, advisories)
 
 
+def utils_policy(
+    root, exceptions=COREUTILS_LICENSE_EXCEPTIONS, advisories=COREUTILS_ADVISORY_EXCEPTIONS
+):
+    return coreutils_policy(root, exceptions, advisories)
+
+
+def ignored(advisories):
+    """Each ignore entry as cargo-deny reads it: what it matches, and its reason."""
+    return [
+        (("id", a["id"]) if "id" in a else ("crate", a["crate"]), f"{a['crate']} {a['reason']}")
+        for a in advisories
+    ]
+
+
+def parsed_ignores(config):
+    return [
+        (("id", e["id"]) if "id" in e else ("crate", e["crate"]), e["reason"])
+        for e in tomllib.loads(config.decode())["advisories"]["ignore"]
+    ]
+
+
 class PolicyTests(unittest.TestCase):
     def test_exact_root_inheritance(self):
         rest = b'[licenses]\nallow = ["Apache-2.0"]\nconfidence-threshold = 0.93\n'
@@ -59,20 +81,40 @@ class PolicyTests(unittest.TestCase):
         config = tomllib.loads(policy(EMPTY).decode())
         self.assertEqual(config["licenses"]["exceptions"], LICENSE_EXCEPTIONS)
         self.assertEqual(config["advisories"]["unused-ignored-advisory"], "deny")
+        self.assertEqual(parsed_ignores(policy(EMPTY)), ignored(ADVISORY_EXCEPTIONS))
+
+    def test_an_entry_without_an_id_ignores_the_yanked_crate_version(self):
+        yanked = {"crate": "y@0.1.0", "reason": "is yanked"}
+        advisory = {"id": "RUSTSEC-0000-0001", "crate": "a@1.0.0", "reason": "fixed later"}
         self.assertEqual(
-            [(entry["id"], entry["reason"]) for entry in config["advisories"]["ignore"]],
-            [(a["id"], f"{a['crate']} {a['reason']}") for a in ADVISORY_EXCEPTIONS],
+            advisory_ignore([advisory, yanked]),
+            b'unused-ignored-advisory = "deny"\nignore = [\n'
+            b'  { id = "RUSTSEC-0000-0001", reason = "a@1.0.0 fixed later" },\n'
+            b'  { crate = "y@0.1.0", reason = "y@0.1.0 is yanked" },\n]\n',
         )
 
-    def test_coreutils_policy_adds_only_its_license_exception(self):
+    def test_coreutils_policy_adds_only_its_exceptions(self):
+        lock = json_source_lock()
+        self.assertEqual(lock["coreutils_license_exceptions"], COREUTILS_LICENSE_EXCEPTIONS)
+        self.assertEqual(lock["coreutils_advisory_exceptions"], COREUTILS_ADVISORY_EXCEPTIONS)
+        config = utils_policy(EMPTY)
         self.assertEqual(
-            json_source_lock()["coreutils_license_exceptions"], COREUTILS_LICENSE_EXCEPTIONS
+            config,
+            b"[advisories]\n"
+            + advisory_ignore(COREUTILS_ADVISORY_EXCEPTIONS)
+            + COREUTILS_LICENSE_SUFFIX,
         )
-        config = coreutils_policy(EMPTY, COREUTILS_LICENSE_EXCEPTIONS)
-        self.assertEqual(config, EMPTY + COREUTILS_LICENSE_SUFFIX)
         parsed = tomllib.loads(config.decode())
         self.assertEqual(parsed["licenses"]["exceptions"], COREUTILS_LICENSE_EXCEPTIONS)
-        self.assertEqual(parsed["advisories"]["ignore"], [])
+        self.assertEqual(parsed_ignores(config), ignored(COREUTILS_ADVISORY_EXCEPTIONS))
+        for advisories in (
+            [*COREUTILS_ADVISORY_EXCEPTIONS, OTHER_ADVISORY],
+            COREUTILS_ADVISORY_EXCEPTIONS[:-1],
+        ):
+            if advisories == COREUTILS_ADVISORY_EXCEPTIONS:
+                continue
+            with self.subTest(advisories=advisories), self.assertRaises(ValueError):
+                utils_policy(EMPTY, advisories=advisories)
         for exceptions in (
             [],
             [{"crate": "notify@8.2.3", "allow": ["CC0-1.0"]}],
@@ -80,9 +122,9 @@ class PolicyTests(unittest.TestCase):
             [*COREUTILS_LICENSE_EXCEPTIONS, *LICENSE_EXCEPTIONS[:1]],
         ):
             with self.subTest(exceptions=exceptions), self.assertRaises(ValueError):
-                coreutils_policy(EMPTY, exceptions)
+                utils_policy(EMPTY, exceptions)
         with self.assertRaises(ValueError):
-            coreutils_policy(b"", COREUTILS_LICENSE_EXCEPTIONS)
+            utils_policy(b"")
 
     def test_root_policy_lacking_one_empty_ignore_list_rejected(self):
         for root in (b"", EMPTY + EMPTY, b'[advisories]\nignore = ["RUSTSEC-0000-0000"]\n'):
@@ -142,7 +184,7 @@ class PolicyTests(unittest.TestCase):
                 license_file.write_bytes(b"complete test license fixture\n")
                 licenses[exception["crate"]] = {"source": REGISTRY, "sha256": digest(license_file)}
             coreutils_config = directory / "coreutils-deny.toml"
-            coreutils_config.write_bytes(coreutils_policy(root, COREUTILS_LICENSE_EXCEPTIONS))
+            coreutils_config.write_bytes(utils_policy(root))
             coreutils_licenses = {}
             for exception in COREUTILS_LICENSE_EXCEPTIONS:
                 license_file = directory / "licenses" / license_file_name(exception)
@@ -155,6 +197,7 @@ class PolicyTests(unittest.TestCase):
                 "audits": {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0},
                 "coreutils_license_policy": {
                     "exceptions": copy.deepcopy(COREUTILS_LICENSE_EXCEPTIONS),
+                    "advisories": copy.deepcopy(COREUTILS_ADVISORY_EXCEPTIONS),
                     "guest_config_sha256": digest(coreutils_config),
                     "licenses": coreutils_licenses,
                 },
@@ -210,7 +253,7 @@ class PolicyTests(unittest.TestCase):
             coreutils_config.write_bytes(root)
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)
-            coreutils_config.write_bytes(coreutils_policy(root, COREUTILS_LICENSE_EXCEPTIONS))
+            coreutils_config.write_bytes(utils_policy(root))
             cc0 = directory / "licenses/notify-8.2.2-CC0-1.0.txt"
             cc0.write_bytes(b"truncated")
             with self.assertRaises(ValueError):
@@ -220,6 +263,10 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)
             coreutils["exceptions"] = copy.deepcopy(COREUTILS_LICENSE_EXCEPTIONS)
+            coreutils["advisories"] = [*COREUTILS_ADVISORY_EXCEPTIONS, OTHER_ADVISORY]
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            coreutils["advisories"] = copy.deepcopy(COREUTILS_ADVISORY_EXCEPTIONS)
             coreutils["licenses"]["notify@8.2.2"]["source"] = "git+https://example.invalid"
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)

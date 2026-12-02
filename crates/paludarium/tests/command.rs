@@ -292,3 +292,32 @@ fn a_guest_write_to_stdout_is_one_host_write() {
     }
     assert_eq!(writes, [b"out\nE!".to_vec()]);
 }
+
+/// rt_sigaction(SIGPIPE, NULL, DATA, 8); exit_group(the old handler's low
+/// 32 bits): 0 for `SIG_DFL`, 1 for `SIG_IGN`, 0x77 if nothing was written.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SIGPIPE_ACTION: [u8; 45] = [
+    0xb8, 13, 0, 0, 0, 0xbf, 13, 0, 0, 0, 0x31, 0xf6, 0xba, 0x00, 0x20, 0x40, 0x00, 0x41, 0xba, 8,
+    0, 0, 0, 0x0f, 0x05, 0x8b, 0x3c, 0x25, 0x00, 0x20, 0x40, 0x00, 0xb8, 231, 0, 0, 0, 0x0f, 0x05,
+    0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b,
+];
+
+/// The guest's first program starts with `SIGPIPE` ignored when the command
+/// did, as Linux's `execve` keeps `SIG_IGN`, though Rust's runtime ignores
+/// it in the command itself before `main`; and at its default otherwise.
+/// Through the binary, so that the initialiser that reads it is in it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_guest_starts_with_sigpipe_as_the_command_did() {
+    let path = write_guest("sigpipe-action", &SIGPIPE_ACTION, &[0x77; 32]);
+    for (trap, wanted) in [("trap - PIPE", 0), ("trap '' PIPE", 1)] {
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{trap}; exec \"$0\" --no-jit \"$1\""))
+            .arg(env!("CARGO_BIN_EXE_paludarium"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(wanted), "{trap}");
+    }
+}

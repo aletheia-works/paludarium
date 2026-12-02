@@ -1,12 +1,14 @@
 /* Signals a program starts with ignored.
  *
  * The test starts this program with SIGINT and SIGQUIT ignored, as a shell
- * starts a job it puts in the background with `&`. Linux's execve keeps an
- * ignored action (`flush_signal_handlers` resets only the handled ones), so
- * the program starts with them ignored, a forked child and a program it
- * execs keep them, a SIGINT it sends itself is discarded, and it may still
- * change them. */
+ * starts a job it puts in the background with `&`, and SIGPIPE, as a
+ * program that ignores it starts another. Linux's execve keeps an ignored
+ * action (`flush_signal_handlers` resets only the handled ones), so the
+ * program starts with them ignored, a forked child and a program it execs
+ * keep them, a SIGINT it sends itself is discarded, a write to a pipe with
+ * no reader fails with EPIPE and no signal, and it may still change them. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,8 +30,9 @@ static const char *disposition(int sig) {
 }
 
 static void show(const char *who) {
-    printf("%s: INT %s QUIT %s TERM %s USR1 %s\n", who, disposition(SIGINT),
-           disposition(SIGQUIT), disposition(SIGTERM), disposition(SIGUSR1));
+    printf("%s: INT %s QUIT %s PIPE %s TERM %s USR1 %s\n", who, disposition(SIGINT),
+           disposition(SIGQUIT), disposition(SIGPIPE), disposition(SIGTERM),
+           disposition(SIGUSR1));
     fflush(stdout);
 }
 
@@ -49,6 +52,21 @@ int main(int argc, char **argv) {
     sigpending(&pending);
     printf("sent INT: alive, pending %d\n", sigismember(&pending, SIGINT));
     fflush(stdout);
+
+    /* A pipe with no reader: EPIPE, and the program lives on. */
+    int fds[2];
+    if (pipe(fds) == 0) {
+        close(fds[0]);
+        errno = 0;
+        long wrote = write(fds[1], "x", 1);
+        int error = errno;
+        sigemptyset(&pending);
+        sigpending(&pending);
+        printf("closed pipe: wrote %ld errno %s, pending %d\n", wrote,
+               error == EPIPE ? "EPIPE" : "other", sigismember(&pending, SIGPIPE));
+        fflush(stdout);
+        close(fds[1]);
+    }
 
     int pid = fork();
     if (pid == 0) {

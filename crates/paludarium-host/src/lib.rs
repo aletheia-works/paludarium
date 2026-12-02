@@ -987,7 +987,7 @@ mod windows_tests;
 /// The host's signals and the Linux numbers they stand for, those a process
 /// can inherit ignored (not `SIGKILL` or `SIGSTOP`). `SIGPIPE` is not
 /// among them: Rust's runtime ignores it before `main` in every program, so
-/// whether the emulator was started with it ignored cannot be told.
+/// it is read before that runtime starts ([`SIGPIPE_IGNORED_AT_START`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const INHERITABLE: [(libc::c_int, u32); 26] = [
     (libc::SIGHUP, 1),
@@ -1018,10 +1018,55 @@ const INHERITABLE: [(libc::c_int, u32); 26] = [
     (libc::SIGSYS, 31),
 ];
 
-/// Which of [`INHERITABLE`] this process has ignored now, as Linux numbers.
+/// Whether this process started with `SIGPIPE` ignored, as
+/// [`record_sigpipe`] read it before Rust's runtime ignored it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static SIGPIPE_IGNORED_AT_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Reads `SIGPIPE`'s action as the process starts. It runs from the
+/// executable's initialisers ([`RECORD_SIGPIPE`]), which the C library
+/// runs before `main` and so before Rust's runtime sets `SIG_IGN`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+extern "C" fn record_sigpipe() {
+    // SAFETY: a query of the action alone, into a zeroed struct.
+    let handler = unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) != 0 {
+            return;
+        }
+        old.sa_sigaction
+    };
+    SIGPIPE_IGNORED_AT_START.store(
+        handler == libc::SIG_IGN,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// [`record_sigpipe`] among the executable's initialisers: `.init_array`
+/// on Linux, `__mod_init_func` on macOS, which the C library or `dyld`
+/// runs before `main`. [`native_ignored_signals`] refers to it, so that
+/// the linker keeps it in every program this crate is part of.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[used]
+// SAFETY: these sections hold pointers to functions that take nothing and
+// return nothing, run once as the program starts; `record_sigpipe` is one,
+// and it touches only an atomic and the C library's `sigaction`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static RECORD_SIGPIPE: extern "C" fn() = record_sigpipe;
+
+/// Which of [`INHERITABLE`] this process has ignored now, as Linux numbers,
+/// and `SIGPIPE` if it started with it ignored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn native_ignored_signals() -> u64 {
-    let mut ignored = 0;
+    // Kept by the linker through this use ([`RECORD_SIGPIPE`]).
+    std::hint::black_box(&RECORD_SIGPIPE);
+    let mut ignored = if SIGPIPE_IGNORED_AT_START.load(std::sync::atomic::Ordering::SeqCst) {
+        1 << (13 - 1)
+    } else {
+        0
+    };
     // Linux's real-time signals, past the two its C library keeps.
     #[cfg(target_os = "linux")]
     let real_time = (libc::SIGRTMIN()..=libc::SIGRTMAX())
@@ -1057,7 +1102,10 @@ mod ignored_tests {
         // SAFETY: as above.
         unsafe { libc::signal(libc::SIGURG, old) };
         assert_ne!(ignored & 1 << (23 - 1), 0);
-        // Rust's runtime ignores SIGPIPE, which is not reported.
-        assert_eq!(ignored & 1 << (13 - 1), 0);
+        // SIGPIPE as the test program started, not as Rust's runtime set it.
+        assert_eq!(
+            ignored & 1 << (13 - 1) != 0,
+            super::SIGPIPE_IGNORED_AT_START.load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 }

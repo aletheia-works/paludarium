@@ -197,12 +197,13 @@ mod linux {
                 TIMEOUT
             };
             // The ignored-start case starts with SIGINT and SIGQUIT ignored,
-            // as a shell's `&` job does: through `sh`'s `trap ''`, which
-            // `exec` keeps, natively, and from the host emulated.
+            // as a shell's `&` job does, and SIGPIPE: through `sh`'s
+            // `trap ''`, which `exec` keeps, natively, and from the host
+            // emulated.
             let native = if mode == "ignored-start" {
                 let mut sh = vec![
                     "-c".to_owned(),
-                    "trap '' INT QUIT; exec \"$0\" \"$@\"".to_owned(),
+                    "trap '' INT QUIT PIPE; exec \"$0\" \"$@\"".to_owned(),
                     self_path.clone(),
                 ];
                 sh.extend(args.iter().cloned());
@@ -287,7 +288,7 @@ mod linux {
             };
             let host = Arc::new(RecordingHost::new());
             if mode == "ignored-start" {
-                host.start_ignoring(1 << (2 - 1) | 1 << (3 - 1));
+                host.start_ignoring(1 << (2 - 1) | 1 << (3 - 1) | 1 << (13 - 1));
             }
             // Its files must be on a host's file system, as the native run's
             // /tmp is, whose inodes go once nothing uses them (a tmpfs keeps

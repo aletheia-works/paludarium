@@ -5127,7 +5127,8 @@ kernel.
   `ksm_merging_pages` and `ksm_process_profit` counts, all 0 as KSM merges
   nothing here (see Limitations), then `ksm_merge_any: no` and
   `ksm_mergeable:`, `yes` while a private mapping of the process has
-  `MADV_MERGEABLE` (not undone by `MADV_UNMERGEABLE`). A zombie's are empty.
+  `MADV_MERGEABLE` set, until `MADV_UNMERGEABLE` clears it. A zombie's are
+  empty.
 
 - `timerslack_ns` (0666) of a process is its leader thread's timer slack in
   nanoseconds, which `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` set and read

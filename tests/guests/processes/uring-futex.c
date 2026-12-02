@@ -277,6 +277,16 @@ int main(int argc, char **argv) {
     one("waitv", waitv(4), 0);
     one("cancel-waitv", cancel(4), 2);
     wake("cancel-waitv-call", &other, 1);
+    /* One a wake took is not cancelled, and completes as it would. */
+    struct sqe cancel_waitv = cancel(4), cancel_wait = cancel(1);
+    one("waitv", waitv(4), 0);
+    push(&r, &wake_one);
+    push(&r, &cancel_waitv);
+    run(&r, "woken-cancel-waitv", 2, 3);
+    one("wait", wait, 0);
+    push(&r, &wake_one);
+    push(&r, &cancel_wait);
+    run(&r, "woken-cancel-wait", 2, 3);
     /* A link goes on once its wait is woken; a failure fails it. */
     push(&r, &linked);
     push(&r, &nop);

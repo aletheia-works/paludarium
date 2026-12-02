@@ -10200,6 +10200,17 @@ mod io_uring {
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 0), (4, -125)]);
         assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
+        // One a wake took is not cancelled, and completes as it would.
+        assert_eq!(submit(&mut f, &[waitv]), []);
+        assert_eq!(
+            submit(&mut f, &[wake, cancel(4)]),
+            [(2, 1), (6, -2), (4, 1)]
+        );
+        assert_eq!(submit(&mut f, &[wait]), []);
+        assert_eq!(
+            submit(&mut f, &[wake, cancel(1)]),
+            [(2, 1), (6, -2), (1, 0)]
+        );
         // A link goes on once the wait is woken; a failure fails it.
         assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
         assert_eq!(submit(&mut f, &[wake]), [(2, 1), (1, 0), (5, 0)]);

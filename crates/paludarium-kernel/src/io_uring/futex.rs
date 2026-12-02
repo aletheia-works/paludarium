@@ -94,8 +94,9 @@ impl Waiting {
     /// `__io_futex_cancel`: a wait that no wake took leaves its queues and
     /// is cancelled; one that a wake took is not, and completes as it would.
     fn cancel(&self) -> bool {
-        // A vector is taken by its first wake (`io_futexv_claim`).
-        self.vector && self.woken() || self.unqueue().is_none()
+        // A vector is taken by its first wake (`io_futexv_claim`), and a
+        // word by its own.
+        !(self.vector && self.woken()) && self.unqueue().is_none()
     }
 
     /// The task work that completes it with `res`, which fails nothing: a

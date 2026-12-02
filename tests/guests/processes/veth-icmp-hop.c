@@ -58,6 +58,11 @@ struct sock_extended_err {
 #define IFLA_INFO_DATA 2
 #define VETH_INFO_PEER 1
 #define IFA_LOCAL 2
+#define RTM_NEWNEIGH 28
+#define NDA_DST 1
+#define NDA_LLADDR 2
+#define NUD_PERMANENT 0x80
+#define NLM_F_REPLACE 0x100
 #define IFA_ADDRESS_ 1
 #define RTA_DST 1
 #define RTA_SRC 2
@@ -695,8 +700,9 @@ static int recverr_rows(void) {
    host unreachable comes back from this namespace itself for each datagram
    that waited (neigh_invalidate, ipv4_link_failure). A socket that asked for
    IP_RECVERR queues it and takes it as its pending error; for any other it
-   is no hard error, connected or not (__udp4_lib_err). With the loopback
-   down, the error has no way back. */
+   is no hard error, connected or not (__udp4_lib_err). A neighbour
+   resolved while datagrams wait sends them, with no error. With the
+   loopback down, the error has no way back. */
 static long since(const struct timespec *t) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -750,6 +756,20 @@ static void unreached(int s, const char *label) {
                e.ee_code, e.ee_info, e.ee_data, o.sin_family, a, ntohs(o.sin_port));
     }
 }
+/* Makes `ip` a permanent neighbour of the device of `index`, at the link
+   address 02:00:00:00:00:44. */
+static void neighbour4(int fd, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    unsigned char m[12] = {AF_INET, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8), 0, 0,
+                           NUD_PERMANENT, 0, 0, 0};
+    const unsigned char mac[6] = {2, 0, 0, 0, 0, 0x44};
+    unsigned char in[4];
+    inet_pton(AF_INET, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, NDA_DST, in, 4);
+    put(&b, NDA_LLADDR, mac, 6);
+    request(fd, RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, &b, label);
+}
 static int unreachable_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
@@ -791,22 +811,30 @@ static int unreachable_rows(void) {
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");
 
+    /* Those no error comes to wait together, for 4 seconds. */
     int quiet = socket(AF_INET, SOCK_DGRAM, 0);
     datagram(quiet, "10.0.0.7", 1, "not asked, to 10.0.0.7");
-    waited(quiet, "then");
-    pending_error(quiet);
     int c = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
     inet_pton(AF_INET, "10.0.0.6", &to.sin_addr);
     printf("connect to 10.0.0.6=%ld\n", result(connect(c, (struct sockaddr *)&to, sizeof to)));
     printf("not asked, connected: send=%ld\n", result(send(c, "c", 1, 0)));
-    waited(c, "then");
+    /* Resolved while it waits, it goes then, and nothing comes back. */
+    datagram(s, "10.0.0.4", 1, "to 10.0.0.4");
+    neighbour4(ctl, VA, "10.0.0.4", "10.0.0.4 permanent meanwhile");
+    struct pollfd all[3] = {{quiet, POLLIN, 0}, {c, POLLIN, 0}, {s, POLLIN, 0}};
+    printf("  then: poll=%d revents=%#x %#x %#x\n", poll(all, 3, 4000), all[0].revents, all[1].revents,
+           all[2].revents);
+    pending_error(quiet);
     pending_error(c);
     printf("send again=%ld\n", result(send(c, "c", 1, 0)));
+    pending_error(s);
+    unreached(s, "MSG_ERRQUEUE");
 
     set_link(ctl, 1, 0, "down lo");
     datagram(s, "10.0.0.5", 1, "lo down, to 10.0.0.5");
-    waited(s, "then");
+    struct pollfd lo_down = {s, POLLIN, 0};
+    printf("  then: poll=%d revents=%#x\n", poll(&lo_down, 1, 4000), lo_down.revents);
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");
     return 0;

@@ -3191,8 +3191,10 @@ impl InetSocket {
     /// The datagrams whose neighbour has given up are dropped, each in the
     /// order they went with ICMP's host unreachable back to its socket
     /// from this namespace, through its loopback (`ipv4_link_failure`,
-    /// `ndisc_error_report`): with the loopback down it never comes. Run
-    /// at their times ([`Due`]), with no socket's state locked.
+    /// `ndisc_error_report`): with the loopback down it never comes. One
+    /// whose neighbour resolved meanwhile, as from the peer's own request
+    /// or one added, has no error, and is lost, where Linux sends it then.
+    /// Run at their times ([`Due`]), with no socket's state locked.
     fn deliver_unreached(&self) {
         let Some(now) = self.now() else { return };
         let failed: Vec<Unreached> = self
@@ -3204,7 +3206,12 @@ impl InetSocket {
             .collect();
         let back = self.network.is_up();
         for u in failed {
-            if back && let Some(socket) = u.socket.upgrade() {
+            let (index, hop) = u.neighbour;
+            let resolved = self.network.addresses_at(Some(now)).neigh_valid(index, hop);
+            if back
+                && !resolved
+                && let Some(socket) = u.socket.upgrade()
+            {
                 socket.unreachable(
                     Unreachable::Host(u.from),
                     u.to,

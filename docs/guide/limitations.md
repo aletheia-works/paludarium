@@ -1585,9 +1585,10 @@ verified.
   peer's makes a connected socket's next send `ECONNREFUSED`, and queues an
   error where `IP_RECVERR` or `IPV6_RECVERR` asks. Nor is the host
   unreachable for each datagram that waited for a neighbour until it gave
-  up (`icmp_global_allow`), and as many datagrams wait
-  as are sent, where Linux keeps a neighbour's latest within
-  `unres_qlen_bytes` and drops the older; and a
+  up (`icmp_global_allow`). The latest of a neighbour's datagrams wait
+  within `unres_qlen_bytes` (212,992 bytes) by their lengths, the older
+  dropped, where Linux counts each with its buffer's overhead
+  (`truesize`), so fewer wait there; and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

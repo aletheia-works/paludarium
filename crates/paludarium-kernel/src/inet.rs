@@ -775,7 +775,8 @@ impl Network {
             IpAddr::V6(hop) => self.neighbour6(index, None, hop, now),
         };
         let Some(lladdr) = lladdr else {
-            return Reach::Unanswered(self.addresses().neigh_gives_up(index, hop));
+            let gives_up = self.addresses().neigh_gives_up(index, hop);
+            return Reach::Unanswered(gives_up.map(|at| (at, hop)));
         };
         let peer = self.veth_peer(index).and_then(|(peer, _)| peer);
         let Some((there, peer_index, _)) = peer.filter(|p| p.2 == lladdr) else {
@@ -1127,7 +1128,8 @@ impl Network {
     ) -> Reach {
         let hop = self.next_hop6(index, to, &Self::flow6(flow.src, flow.keys()), now);
         let Some(lladdr) = self.neighbour6(index, Some(from), hop, now) else {
-            return Reach::Unanswered(self.addresses().neigh_gives_up(index, hop));
+            let gives_up = self.addresses().neigh_gives_up(index, hop);
+            return Reach::Unanswered(gives_up.map(|at| (at, IpAddr::V6(hop))));
         };
         let peer = self.nd_peer(index);
         let Some((there, peer_index, _)) = peer.filter(|p| p.2 == lladdr) else {
@@ -2461,10 +2463,17 @@ impl Flow {
 struct Unreached {
     socket: Weak<InetSocket>,
     at: u64,
+    /// The veth end and address of the neighbour it waits for.
+    neighbour: (i32, IpAddr),
+    /// Its whole length, of which `bytes` may be the first part.
+    len: usize,
     from: IpAddr,
     to: SocketAddr,
     bytes: Vec<u8>,
 }
+/// How many bytes of datagrams wait for one neighbour at most
+/// (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go past it.
+const UNRESOLVED_BYTES: usize = 212_992;
 /// Which of ICMP's destination unreachable errors comes back.
 #[derive(Clone, Copy)]
 enum Unreachable {
@@ -2490,9 +2499,10 @@ enum Reach {
     /// ARP is answered, and the packet dropped where it comes.
     Dropped,
     /// Nobody answers ARP, or neighbour discovery, for its neighbour: it
-    /// waits for that neighbour until the time given, when it gives up
+    /// waits for that neighbour, at the address given, until the time
+    /// given, when it gives up
     /// ([`crate::interface::Addresses::neigh_gives_up`]), if it is one.
-    Unanswered(Option<u64>),
+    Unanswered(Option<(u64, IpAddr)>),
 }
 /// What ARP finds out through a veth end ([`Network::arp`]).
 struct Arp {
@@ -3122,22 +3132,48 @@ impl InetSocket {
         drop(s);
         self.report_error();
     }
-    /// The datagram of `bytes` from `from` to `to` waits for its neighbour
-    /// until `at`, when that gives up and ICMP's host unreachable comes
-    /// back for it ([`Self::deliver_unreached`]).
-    fn wait_for_neighbour(&self, at: u64, from: IpAddr, to: SocketAddr, bytes: &[u8]) {
+    /// The datagram of `bytes` from `from` to `to` waits for its
+    /// `neighbour` until `at`, when that gives up and ICMP's host
+    /// unreachable comes back for it ([`Self::deliver_unreached`]). The
+    /// oldest that wait for that neighbour are dropped, with no error,
+    /// past [`UNRESOLVED_BYTES`] of them (`__neigh_event_send`), and those
+    /// of sockets gone are forgotten.
+    fn wait_for_neighbour(
+        &self,
+        at: u64,
+        neighbour: (i32, IpAddr),
+        from: IpAddr,
+        to: SocketAddr,
+        bytes: &[u8],
+    ) {
         let room = icmp_room(to.is_ipv4());
-        self.network
+        let mut unreached = self
+            .network
             .unreached
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Unreached {
-                socket: Weak::clone(&self.this),
-                at,
-                from: plain(from),
-                to,
-                bytes: bytes[..bytes.len().min(room)].to_vec(),
-            });
+            .unwrap_or_else(PoisonError::into_inner);
+        unreached.retain(|u| u.socket.strong_count() > 0);
+        let mut waiting: usize = unreached
+            .iter()
+            .filter(|u| u.neighbour == neighbour)
+            .map(|u| u.len)
+            .sum();
+        while waiting + bytes.len() > UNRESOLVED_BYTES {
+            let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
+                break;
+            };
+            waiting -= unreached.remove(oldest).len;
+        }
+        unreached.push(Unreached {
+            socket: Weak::clone(&self.this),
+            at,
+            neighbour,
+            len: bytes.len(),
+            from: plain(from),
+            to,
+            bytes: bytes[..bytes.len().min(room)].to_vec(),
+        });
+        drop(unreached);
         self.try_at(self.next_unreached().unwrap_or(at));
     }
     /// When the first of this socket's datagrams that wait for a neighbour
@@ -4202,10 +4238,11 @@ impl InetSocket {
                     // It waits for its neighbour, and is dropped unsent once
                     // that gives up.
                     Reach::Unanswered(gives_up) => {
-                        if let Some(at) = gives_up
+                        if let Some((at, hop)) = gives_up
                             && self.now().is_some()
                         {
-                            self.wait_for_neighbour(at, from.ip(), plain_to, bytes);
+                            let neighbour = (index, hop);
+                            self.wait_for_neighbour(at, neighbour, from.ip(), plain_to, bytes);
                         }
                         return Ok(bytes.len());
                     }

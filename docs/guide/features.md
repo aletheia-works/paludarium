@@ -7745,8 +7745,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     (`UDP_SEGMENT` alone), then by the destination's family, an IPv4-mapped
     one's being IPv4, `IP_TTL` (an `int`, 1 to 255) and `IP_TOS` (an `int`
     or a byte, 0 to 255, which sets the priority too), or `IPV6_HOPLIMIT`,
-    RFC 2292's, and `IPV6_TCLASS` (an `int`, -1 for the socket's, to 255),
-    each over the socket's own, to a group too; another level's are passed
+    RFC 2292's, and `IPV6_TCLASS` (an `int`, -1 to 255: a hop limit of -1
+    is the socket's, but a traffic class of -1 goes as 0xff, as Linux 7.0
+    keeps it in a byte), each over the socket's own, to a group too; another level's are passed
     over, and a type that Linux knows not of the family's level or of
     `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
     `wmem_max` and `rmem_max` (212992), doubled; a new `IP_TOS` sets

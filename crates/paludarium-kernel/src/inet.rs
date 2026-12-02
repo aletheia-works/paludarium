@@ -6677,7 +6677,7 @@ fn receive(
 /// `ip6_datagram_send_ctl`, which check `SOL_SOCKET`'s
 /// (`__sock_cmsg_send`) and their own level's and pass over others'.
 /// `IP_TTL`, `IP_TOS`, `IPV6_HOPLIMIT` (and RFC 2292's) and `IPV6_TCLASS`
-/// are taken; the other types Linux knows are checked as Linux checks their
+/// (-1 as 0xff) are taken; the other types Linux knows are checked as Linux checks their
 /// lengths and do nothing more here, and one it knows not is `EINVAL`.
 #[derive(Clone, Copy, Default)]
 struct DatagramControl {
@@ -6778,17 +6778,18 @@ impl DatagramControl {
             }
             match kind {
                 // `IPV6_HOPLIMIT` and RFC 2292's, and `IPV6_TCLASS`: an
-                // `int`, -1 (the socket's) to 255.
+                // `int`, -1 to 255. A hop limit of -1 is the socket's
+                // (`udpv6_sendmsg`), but a traffic class of -1 goes into
+                // the `u8` of the cork as it is (`ip6_setup_cork`): 0xff.
                 52 | 8 | 67 => {
                     let value = int(data).filter(|_| size == len(4)).ok_or(Errno::EINVAL)?;
                     if !(-1..=255).contains(&value) {
                         return Err(Errno::EINVAL);
                     }
-                    let value = u8::try_from(value).ok();
                     if kind == 67 {
-                        read.tclass = value;
+                        read.tclass = Some(value as u8);
                     } else {
-                        read.hops = value;
+                        read.hops = u8::try_from(value).ok();
                     }
                 }
                 // `IPV6_PKTINFO` (and RFC 2292's), an `in6_pktinfo`;
@@ -8002,9 +8003,10 @@ mod tests {
             (got.hops, got.tclass, got.ttl(true)),
             (Some(9), Some(0x28), Some(9))
         );
-        let socket_s = [cmsg(41, 8, &int(-1), 0), cmsg(41, 67, &int(-1), 0)].concat();
-        let got = read(&socket_s, false).unwrap();
-        assert_eq!((got.hops, got.tclass), (None, None));
+        // A hop limit of -1 is the socket's; a traffic class of -1 is 0xff.
+        let minus = [cmsg(41, 8, &int(-1), 0), cmsg(41, 67, &int(-1), 0)].concat();
+        let got = read(&minus, false).unwrap();
+        assert_eq!((got.hops, got.tclass), (None, Some(0xff)));
         for bad in [
             cmsg(41, 52, &int(256), 0),
             cmsg(41, 52, &int(-2), 0),

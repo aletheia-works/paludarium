@@ -839,8 +839,8 @@ verified.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV` run; the other operations, up to
+  `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
@@ -890,6 +890,19 @@ verified.
   (4d327bbd1cd2). A wake here also finds a private wait queued before the
   process's first thread, as master does (3eff68bce255), where 7.0 misses
   it once that thread gives the process its own futex hash. An
+  `IORING_OP_WAITID` whose child changed looks again at the next checkpoint
+  of any thread, or within 10 ms of its submitter's wait, where Linux's
+  wake adds its task work at once. It follows 7.0 where master differs,
+  and the differential tests do not compare these points. Master's waitid
+  on a nonblocking pidfd with no event gives `EAGAIN`, as the call does
+  (c82621eb2c9a), where 7.0 gives 0. 7.0 writes a siginfo of no child with
+  the code, PID, user and status the request's storage held before, which
+  master clears (93d93f5f8da7); here they are 0. Task work that comes
+  after the submitting thread exited fails it with `ECANCELED` and writes
+  no siginfo, as master's 14572de82e50 and 2cf20c4e0f72 have it, where 7.0
+  looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
+  counts the waitid requests, and the futex waits, once for each search,
+  as 7.0 does, where master counts each one (21ddbb14f7c3). An
   `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so

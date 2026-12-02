@@ -17,8 +17,9 @@
 //! `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
 //! `_SENDMSG_ZC`, with multishot accepts and receives ([`net`]),
 //! `IORING_OP_MSG_RING` ([`msg_ring`]), `IORING_OP_SPLICE` and `_TEE`
-//! ([`splice`]), and the futex requests `IORING_OP_FUTEX_WAIT`,
-//! `_FUTEX_WAKE` and `_FUTEX_WAITV` ([`futex`]). The
+//! ([`splice`]), the futex requests `IORING_OP_FUTEX_WAIT`,
+//! `_FUTEX_WAKE` and `_FUTEX_WAITV` ([`futex`]), and `IORING_OP_WAITID`
+//! ([`waitid`]). The
 //! others answer
 //! `EOPNOTSUPP`, as on a Linux built without them, and
 //! `IORING_REGISTER_PROBE` says so. `IORING_REGISTER_BUFFERS` registers
@@ -70,6 +71,7 @@ mod msg_ring;
 mod net;
 mod poll;
 mod register;
+mod waitid;
 pub(crate) use register::Restrictions;
 mod splice;
 mod timeout;
@@ -170,7 +172,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 40] = [
+const OPS: [u8; 41] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -211,6 +213,7 @@ const OPS: [u8; 40] = [
     futex::OP_FUTEX_WAIT,
     futex::OP_FUTEX_WAKE,
     futex::OP_FUTEX_WAITV,
+    waitid::OP_WAITID,
 ];
 /// Whether operation `opcode` runs.
 fn supported(opcode: u8) -> bool {
@@ -423,6 +426,8 @@ pub(crate) struct Ring {
     timeouts: Mutex<timeout::Timeouts>,
     /// The futex waits that wait ([`futex`]).
     futexes: Mutex<futex::Waits>,
+    /// The waitid requests that wait ([`waitid`]).
+    waitids: Mutex<waitid::Waits>,
     /// The readiness hub of the thread that made it, which a completion
     /// tells (`io_poll_wq_wake`), and how many times one went in: its
     /// descriptor's input generation for `poll` and `epoll`.
@@ -500,6 +505,8 @@ pub(crate) struct Polls {
     timers: std::sync::atomic::AtomicBool,
     /// A ring may have a futex wait that waits ([`futex`]).
     futexes: std::sync::atomic::AtomicBool,
+    /// A ring may have a waitid request that waits ([`waitid`]).
+    waitids: std::sync::atomic::AtomicBool,
 }
 
 /// A request that waits for its file (`struct async_poll`): the ring, the
@@ -580,6 +587,9 @@ enum Deferred {
         res: i32,
         flags: u32,
     },
+    /// `io_waitid_cb`: a waitid request whose child changed looks again
+    /// ([`waitid::run`]).
+    Waitid(u64),
 }
 
 /// The requests of a ring that wait for their files (`ctx->cancel_table`),
@@ -991,6 +1001,8 @@ enum Work {
     PollRemove(Box<poll::Remove>),
     /// `IORING_OP_FUTEX_WAIT`, `_FUTEX_WAKE` and `_FUTEX_WAITV` ([`futex`]).
     Futex(Box<futex::Futex>),
+    /// `IORING_OP_WAITID` ([`waitid`]).
+    Waitid(Box<waitid::Wait>),
     /// `IORING_OP_ASYNC_CANCEL`: what it looks for, and whether its `fd` is
     /// a registered one (`IOSQE_FIXED_FILE`).
     Cancel {
@@ -1574,6 +1586,10 @@ impl Ring {
                     Err(e) => return fail(request, e),
                 }
             }
+            waitid::OP_WAITID => match waitid::prepare(sqe) {
+                Ok(work) => work,
+                Err(e) => return fail(request, e),
+            },
             net::OP_SEND_ZC | net::OP_SENDMSG_ZC => {
                 if u64_at(sqe, 48) != 0
                     || u64_at(sqe, 56) != 0
@@ -2490,6 +2506,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
         | Work::Poll(_)
         | Work::PollRemove(_)
         | Work::Futex(_)
+        | Work::Waitid(_)
         | Work::Nop { .. }
         | Work::None => 0,
     };
@@ -2635,65 +2652,85 @@ fn issue_link(
         futex::wait(c, ring, chain, held);
         return;
     }
+    // `io_waitid` completes at once, or waits for a child.
+    let looked = match &request.work {
+        Work::Waitid(wait) => Some(waitid::look(c, wait)),
+        _ => None,
+    };
+    if let Some(waitid::Looked::Waits(waitid, ticket)) = looked {
+        chain.insert(0, request);
+        let held = {
+            let mut state = ring.state();
+            let at = mark.min(state.held.len());
+            state.held.split_off(at)
+        };
+        waitid::arm(c, ring, (waitid, ticket), chain, held);
+        return;
+    }
     let mut mark = mark;
     let split_held = |mark: usize| {
         let mut state = ring.state();
         let at = mark.min(state.held.len());
         state.held.split_off(at)
     };
-    let (res, flags, failed, waits) = loop {
-        // `io_issue_sqe` takes its personality for as long as it runs
-        // (`override_creds`).
-        let own = request.credentials.as_ref().map(|credentials| {
-            std::mem::replace(
-                &mut c.process.credentials,
-                credentials.credentials().clone(),
-            )
-        });
-        let done = match &mut request.work {
-            Work::PollRemove(remove) => {
-                let res = poll::remove(c, file, ring, remove).map_or_else(|e| -e.0, |v| v as i32);
-                (res, 0, res < 0, None)
-            }
-            work => run(c, ring, work),
-        };
-        if let Some(own) = own {
-            c.process.credentials = own;
-        }
-        let goes_on = match &mut request.work {
-            Work::Net(net) => done.3.is_none() && net.goes_on(done.0),
-            // `io_read_mshot`: a read of some bytes posts, then waits for
-            // its file again.
-            Work::Transfer(transfer) => transfer.multishot && done.0 > 0,
-            _ => false,
-        };
-        if let (res, flags, _, ref then) = done
-            && goes_on
-        {
-            // The completions of the batch go first (`io_req_post_cqe`),
-            // and what it holds goes on with it.
-            let held = split_held(mark);
-            flush_batch(c, file, ring);
-            ring.begin();
-            let posted = ring.post_aux(request.user_data, res, flags | CQE_F_MORE);
-            let mut state = ring.state();
-            mark = state.held.len();
-            state.held.extend(held);
-            drop(state);
-            if posted {
-                if let Work::Net(net) = &mut request.work {
-                    net.posted(flags);
+    let (res, flags, failed, waits) = if let Some(waitid::Looked::Done(res)) = looked {
+        (res, 0, res < 0, None)
+    } else {
+        loop {
+            // `io_issue_sqe` takes its personality for as long as it runs
+            // (`override_creds`).
+            let own = request.credentials.as_ref().map(|credentials| {
+                std::mem::replace(
+                    &mut c.process.credentials,
+                    credentials.credentials().clone(),
+                )
+            });
+            let done = match &mut request.work {
+                Work::PollRemove(remove) => {
+                    let res =
+                        poll::remove(c, file, ring, remove).map_or_else(|e| -e.0, |v| v as i32);
+                    (res, 0, res < 0, None)
                 }
-                if then.is_none() {
-                    continue;
-                }
-                // `IOU_RETRY` from the inline issue: it waits for its file.
-                break (0, 0, false, done.3);
+                work => run(c, ring, work),
+            };
+            if let Some(own) = own {
+                c.process.credentials = own;
             }
-            // A completion it cannot post ends it with that one.
-            break (res, flags, res < 0, None);
+            let goes_on = match &mut request.work {
+                Work::Net(net) => done.3.is_none() && net.goes_on(done.0),
+                // `io_read_mshot`: a read of some bytes posts, then waits for
+                // its file again.
+                Work::Transfer(transfer) => transfer.multishot && done.0 > 0,
+                _ => false,
+            };
+            if let (res, flags, _, ref then) = done
+                && goes_on
+            {
+                // The completions of the batch go first (`io_req_post_cqe`),
+                // and what it holds goes on with it.
+                let held = split_held(mark);
+                flush_batch(c, file, ring);
+                ring.begin();
+                let posted = ring.post_aux(request.user_data, res, flags | CQE_F_MORE);
+                let mut state = ring.state();
+                mark = state.held.len();
+                state.held.extend(held);
+                drop(state);
+                if posted {
+                    if let Work::Net(net) = &mut request.work {
+                        net.posted(flags);
+                    }
+                    if then.is_none() {
+                        continue;
+                    }
+                    // `IOU_RETRY` from the inline issue: it waits for its file.
+                    break (0, 0, false, done.3);
+                }
+                // A completion it cannot post ends it with that one.
+                break (res, flags, res < 0, None);
+            }
+            break done;
         }
-        break done;
     };
     if let Some(waits) = waits {
         match &mut request.work {
@@ -2805,6 +2842,7 @@ pub(crate) fn complete_ready(polls: &Polls, host: &dyn paludarium_host::Host) {
     timeout::expire(polls, host);
     wake(polls);
     futex::complete_woken(polls);
+    waitid::changed(polls);
     run_fallback(polls);
 }
 
@@ -3020,6 +3058,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
     cancel_task(&c.processes.io_uring, c.inbox);
     timeout::kill(&c.processes.io_uring, c.inbox);
     futex::kill(&c.processes.io_uring, c.inbox);
+    waitid::kill(c);
     if task_work_due(c.inbox) {
         run_task_work(c);
     }
@@ -3100,6 +3139,19 @@ fn run_terminated(polls: &Polls, ring: &Ring, work: Deferred) {
                     res,
                     flags,
                 } => ring.post_now(user_data, res, flags),
+                Deferred::Waitid(id) => {
+                    if let Some(Deferred::Complete {
+                        done,
+                        held,
+                        rest,
+                        flags,
+                        failed,
+                    }) = waitid::run_exited(ring, id)
+                    {
+                        ring.state().held.extend(held);
+                        ring.complete(finish(done, flags, failed, rest));
+                    }
+                }
             }
         }
         pending = ring.end();
@@ -3279,12 +3331,14 @@ fn cancel_matches(hashed: &mut Hashed, key: &CancelKey, file: Option<usize>, seq
 
 /// Linux's `__io_async_cancel`, which `IORING_OP_ASYNC_CANCEL` and
 /// `IORING_REGISTER_SYNC_CANCEL` run: the requests of the ring that wait
-/// for their files, then the futex waits, then the timeouts, are the ones
-/// it can find (no request runs in a worker, which it would look for
-/// first). With `IORING_ASYNC_CANCEL_ALL` or `_ANY` it cancels every one
-/// that matches and gives how many, the futex waits one `io_try_cancel`
-/// found counting once; else the first, giving 0, or 1 for a futex wait
-/// (`io_cancel_remove`'s count), or `ENOENT` for none.
+/// for their files, then the waitid requests, then the futex waits, then
+/// the timeouts, are the ones it can find (no request runs in a worker,
+/// which it would look for first). With `IORING_ASYNC_CANCEL_ALL` or
+/// `_ANY` it cancels every one that matches and gives how many, the waitid
+/// requests or futex waits one `io_try_cancel` found counting once (Linux
+/// 7.0; master's 21ddbb14f7c3 counts each); else the first, giving 0, or 1
+/// for a waitid request or a futex wait (`io_cancel_remove`'s count), or
+/// `ENOENT` for none.
 fn cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -3307,11 +3361,11 @@ fn cancel(
     Ok(count)
 }
 
-/// `io_try_cancel`: a request that waits for its file, else a futex wait,
-/// else a timeout. It gives how many `__io_async_cancel` counts for
-/// `IORING_ASYNC_CANCEL_ALL`, and what it gives for one: the futex waits
-/// it found count once and give `io_cancel_remove`'s count, the others
-/// each and 0.
+/// `io_try_cancel`: a request that waits for its file, else a waitid
+/// request, else a futex wait, else a timeout. It gives how many
+/// `__io_async_cancel` counts for `IORING_ASYNC_CANCEL_ALL`, and what it
+/// gives for one: the waitid requests or futex waits it found count once
+/// and give `io_cancel_remove`'s count, the others each and 0.
 fn try_cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -3320,14 +3374,18 @@ fn try_cancel(
     seq: u32,
 ) -> Result<(u64, u64), Errno> {
     match cancel_polls(c, ring, key, file, seq) {
-        Err(Errno::ENOENT) => match futex::cancel_one(c, ring, key, file, seq) {
-            Err(Errno::ENOENT) => {
-                timeout::cancel_one(c, ring, key, seq).map(|found| (found.max(1), 0))
-            }
-            result => result.map(|found| (1, found)),
-        },
-        result => result.map(|found| (found.max(1), 0)),
+        Err(Errno::ENOENT) => {}
+        result => return result.map(|found| (found.max(1), 0)),
     }
+    match waitid::cancel_one(c, ring, key, file, seq) {
+        Err(Errno::ENOENT) => {}
+        result => return result.map(|found| (1, found)),
+    }
+    match futex::cancel_one(c, ring, key, file, seq) {
+        Err(Errno::ENOENT) => {}
+        result => return result.map(|found| (1, found)),
+    }
+    timeout::cancel_one(c, ring, key, seq).map(|found| (found.max(1), 0))
 }
 
 /// Linux's `io_poll_cancel`: marks the requests that match `key` cancelled,
@@ -3505,6 +3563,11 @@ fn run_deferred(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wo
             res,
             flags,
         } => ring.post_now(user_data, res, flags),
+        Deferred::Waitid(id) => {
+            if let Some(work) = waitid::run(c, ring, id) {
+                run_deferred(c, file, ring, work);
+            }
+        }
     }
 }
 
@@ -4020,6 +4083,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         cancels: Mutex::default(),
         timeouts: Mutex::default(),
         futexes: Mutex::default(),
+        waitids: Mutex::default(),
         // `io_ring_ctx_alloc`: `ilog2(cq_entries) - 5`, from 1 to 8.
         hash_bits: cq_entries.ilog2().saturating_sub(5).clamp(1, 8),
         hub: Arc::clone(&c.files.readiness),

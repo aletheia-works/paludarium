@@ -2772,6 +2772,186 @@ const PIDFD_THREAD: u64 = 0x80;
 /// `O_CLOEXEC`, which a pidfd from `open_by_handle_at` keeps in its flags.
 const O_CLOEXEC: u32 = 0o2000000;
 
+/// A child's event a wait found: its number as the waiter's PID namespace
+/// has it, the event, its CPU time and its user.
+pub(crate) type Found = (u32, ChildEvent, crate::syscalls::ResourceUsage, u32);
+
+/// What a wait finds, as Linux's `__do_wait` looks: the children of
+/// `parent` ([`Processes::reap`]), then the tasks it traces
+/// ([`Processes::reap_traced`]), those of thread `tid` alone with
+/// `__WNOTHREAD` (`only_thread`). `ECHILD` only when neither has one it
+/// wants.
+pub(crate) fn reap_any(
+    processes: &Processes,
+    (parent, tid, only_thread): (u32, u32, bool),
+    space: &Namespace,
+    wanted: Wanted,
+    wait: WaitFor,
+) -> Result<Option<Found>, Errno> {
+    let own = processes.reap((parent, tid, only_thread), space, wanted, wait);
+    if matches!(own, Ok(Some(_))) || !processes.traces.any() {
+        return own;
+    }
+    let waiter = crate::ptrace::Waiter {
+        pid: parent,
+        tid,
+        only_thread,
+    };
+    let (traced, any) = processes.reap_traced(waiter, space, wanted, wait);
+    match (traced, own) {
+        (Some(found), _) => Ok(Some(found)),
+        (None, Err(_)) if any => Ok(None),
+        (None, own) => own,
+    }
+}
+
+/// A `waitid` as Linux's `kernel_waitid_prepare` takes it, which the call
+/// and io_uring's `IORING_OP_WAITID` share: the thread that waits, what for,
+/// and its options.
+#[derive(Clone)]
+pub(crate) struct Waitid {
+    parent: u32,
+    tid: u32,
+    space: Arc<Namespace>,
+    wanted: Wanted,
+    pub(crate) options: u32,
+    /// A nonblocking pidfd names the child: the wait does not sleep
+    /// (`O_NONBLOCK` adds `WNOHANG` to `wo_flags`).
+    pub(crate) nonblocking: bool,
+}
+
+impl Waitid {
+    /// `kernel_waitid_prepare` for thread `tid` of process `parent`:
+    /// `options` must be known and want an event (`EINVAL`), and `which`
+    /// with `id` names `P_ALL`, a `P_PID` above 0, a `P_PGID` from 0 (the
+    /// caller's) or a `P_PIDFD`, whose descriptor must be a pidfd (`EBADF`).
+    /// The numbers are those of `space`, the caller's PID namespace, and the
+    /// child is the one they name now.
+    pub(crate) fn prepare(
+        (processes, files): (&Processes, &crate::files::Files),
+        (parent, tid): (u32, u32),
+        space: Arc<Namespace>,
+        (which, id, options): (i32, i32, u32),
+    ) -> Result<Self, Errno> {
+        const KNOWN: u64 =
+            WNOHANG | 2 | WEXITED | 8 | WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+        if u64::from(options) & !KNOWN != 0 || u64::from(options) & (2 | WEXITED | 8) == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut nonblocking = false;
+        let wanted = match which {
+            0 => Wanted::Any,
+            1 if id > 0 => Wanted::Pid(Kernel::named(&space, id as u32)),
+            2 if id > 0 => Wanted::Pgid(Kernel::named(&space, id as u32)),
+            2 if id == 0 => Wanted::Pgid(processes.pgid(parent)?),
+            3 if id >= 0 => {
+                let d = files.descriptor(id as u64)?;
+                let pidfd = d
+                    .file
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<PidFd>())
+                    .ok_or(Errno::EBADF)?;
+                nonblocking = u64::from(d.file.flags()) & PIDFD_NONBLOCK != 0;
+                Wanted::Pid(pidfd.target())
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        Ok(Self {
+            parent,
+            tid,
+            space,
+            wanted,
+            options,
+            nonblocking,
+        })
+    }
+
+    /// One look for the event it waits for (`__do_wait`): `None` when no
+    /// child has it yet.
+    pub(crate) fn reap(&self, processes: &Processes) -> Result<Option<Found>, Errno> {
+        self.look(processes, false)
+    }
+
+    /// Whether a look would find an event or fail, without consuming it:
+    /// what wakes a wait for a child (`pid_child_should_wake`).
+    pub(crate) fn ready(&self, processes: &Processes) -> bool {
+        !matches!(self.look(processes, true), Ok(None))
+    }
+
+    fn look(&self, processes: &Processes, keep: bool) -> Result<Option<Found>, Errno> {
+        let options = u64::from(self.options);
+        reap_any(
+            processes,
+            (self.parent, self.tid, options & WNOTHREAD != 0),
+            &self.space,
+            self.wanted,
+            WaitFor {
+                keep: keep || options & WNOWAIT != 0,
+                exits: options & WEXITED != 0,
+                stops: options & 2 != 0,
+                continues: options & 8 != 0,
+            },
+        )
+    }
+
+    /// The wait sleeps for no event: `WNOHANG`, or a nonblocking pidfd.
+    pub(crate) fn nohang(&self) -> bool {
+        u64::from(self.options) & WNOHANG != 0 || self.nonblocking
+    }
+}
+
+/// Writes `waitid`'s siginfo at `addr`, as Linux's `waitid` and io_uring's
+/// `io_waitid_copy_si` do: `si_signo` (`SIGCHLD` for a child, else 0),
+/// `si_errno`, `si_code`, `si_pid`, `si_uid` (as `credentials` show it) and
+/// `si_status`, zeros when no child is reported (a `si_uid` of 0 too, which
+/// is not mapped into the caller's user namespace). Each field is an
+/// `unsafe_put_user` of its own, in this order, whole or not at all, after
+/// a range check of the whole siginfo (`EFAULT`); the bytes between them are
+/// left as they were.
+pub(crate) fn write_siginfo(
+    mem: &AddressSpace,
+    addr: u64,
+    found: Option<&Found>,
+    credentials: &crate::credentials::Credentials,
+) -> Result<(), Errno> {
+    let (signo, code, pid, uid, status) = match found.copied() {
+        Some((pid, ChildEvent::Exited(ExitStatus::Exited(code)), _, uid)) => {
+            (17, 1, pid, uid, code & 255)
+        }
+        Some((pid, ChildEvent::Exited(ExitStatus::Signaled(signal)), _, uid)) => {
+            (17, 2, pid, uid, signal)
+        }
+        Some((pid, ChildEvent::Dumped(signal), _, uid)) => (17, 3, pid, uid, signal),
+        // CLD_STOPPED and CLD_CONTINUED.
+        Some((pid, ChildEvent::Stopped(signal), _, uid)) => (17, 5, pid, uid, signal),
+        Some((pid, ChildEvent::Trapped(code), _, uid)) => {
+            (17, crate::ptrace::CLD_TRAPPED, pid, uid, code)
+        }
+        Some((pid, ChildEvent::Continued, _, uid)) => (17, 6, pid, uid, 18),
+        _ => (0, 0, 0, 0, 0),
+    };
+    crate::sockets::access_ok_u64(addr, 128)?;
+    for (at, value) in [
+        (0, signo),
+        (4, 0),
+        (8, code),
+        (16, pid as i32),
+        (
+            20,
+            if found.is_some() {
+                credentials.user.shown(crate::users::Ids::User, uid) as i32
+            } else {
+                0
+            },
+        ),
+        (24, status),
+    ] {
+        mem.write(GuestAddr(addr + at), &value.to_le_bytes())
+            .map_err(|_| Errno::EFAULT)?;
+    }
+    Ok(())
+}
+
 /// A pidfd (`pidfd_open`): readable once its process has exited, and hung
 /// up once that process is reaped, as Linux's `pidfd_poll` reports. It is
 /// only a handle; reading or writing it is `EINVAL`.
@@ -4407,10 +4587,7 @@ impl Kernel {
             self.child_wait(thread, ticket)?;
         }
     }
-    /// What a wait finds, as Linux's `__do_wait` looks: the caller's
-    /// children ([`Processes::reap`]), then the tasks it traces
-    /// ([`Processes::reap_traced`]), those of its thread alone with
-    /// `__WNOTHREAD`. `ECHILD` only when neither has one it wants.
+    /// [`reap_any`] for the calling thread.
     fn reap_any(
         &self,
         thread: &Thread,
@@ -4418,32 +4595,17 @@ impl Kernel {
         wanted: Wanted,
         wait: WaitFor,
         only_thread: bool,
-    ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
-        let own = self.processes.reap(
+    ) -> Result<Option<Found>, Errno> {
+        reap_any(
+            &self.processes,
             (self.process.pid, thread.tid, only_thread),
             space,
             wanted,
             wait,
-        );
-        if matches!(own, Ok(Some(_))) || !self.processes.traces.any() {
-            return own;
-        }
-        let waiter = crate::ptrace::Waiter {
-            pid: self.process.pid,
-            tid: thread.tid,
-            only_thread,
-        };
-        let (traced, any) = self.processes.reap_traced(waiter, space, wanted, wait);
-        match (traced, own) {
-            (Some(found), _) => Ok(Some(found)),
-            (None, Err(_)) if any => Ok(None),
-            (None, own) => own,
-        }
+        )
     }
     /// `waitid(idtype, id, infop, options, rusage)` with Linux's checks and
-    /// copy-out: the siginfo fields (`si_signo`, `si_errno`, `si_code`,
-    /// `si_pid`, `si_uid`, `si_status`) are written, as zeros when no child
-    /// is reported, even on an error; the rusage (the child's CPU time) only
+    /// copy-out ([`write_siginfo`]); the rusage (the child's CPU time) only
     /// with a child.
     fn waitid(&self, thread: &mut Thread, mem: &AddressSpace, a: [u64; 6]) -> Result<u64, Errno> {
         let found = self.waitid_child(thread, a);
@@ -4453,97 +4615,30 @@ impl Kernel {
             crate::syscalls::copy_whole(mem, a[4], &crate::syscalls::rusage(usage))?;
         }
         if a[2] != 0 {
-            let (signo, code, pid, uid, status) = match found {
-                Ok(Some((pid, ChildEvent::Exited(ExitStatus::Exited(code)), _, uid))) => {
-                    (17, 1, pid, uid, code & 255)
-                }
-                Ok(Some((pid, ChildEvent::Exited(ExitStatus::Signaled(signal)), _, uid))) => {
-                    (17, 2, pid, uid, signal)
-                }
-                Ok(Some((pid, ChildEvent::Dumped(signal), _, uid))) => (17, 3, pid, uid, signal),
-                // CLD_STOPPED and CLD_CONTINUED.
-                Ok(Some((pid, ChildEvent::Stopped(signal), _, uid))) => (17, 5, pid, uid, signal),
-                Ok(Some((pid, ChildEvent::Trapped(code), _, uid))) => {
-                    (17, crate::ptrace::CLD_TRAPPED, pid, uid, code)
-                }
-                Ok(Some((pid, ChildEvent::Continued, _, uid))) => (17, 6, pid, uid, 18),
-                _ => (0, 0, 0, 0, 0),
-            };
-            // Each field is an `unsafe_put_user` of its own, in this order,
-            // whole or not at all, after a range check of the whole
-            // siginfo; the bytes between them are left as they were.
-            crate::sockets::access_ok_u64(a[2], 128)?;
-            for (at, value) in [
-                (0, signo),
-                (4, 0),
-                (8, code),
-                (16, pid as i32),
-                (
-                    20,
-                    thread
-                        .state
-                        .credentials
-                        .user
-                        .shown(crate::users::Ids::User, uid) as i32,
-                ),
-                (24, status),
-            ] {
-                mem.write(GuestAddr(a[2] + at), &value.to_le_bytes())
-                    .map_err(|_| Errno::EFAULT)?;
-            }
+            write_siginfo(
+                mem,
+                a[2],
+                found.as_ref().ok().and_then(Option::as_ref),
+                &thread.state.credentials,
+            )?;
         }
         found.map(|_| 0)
     }
-    fn waitid_child(
-        &self,
-        thread: &mut Thread,
-        a: [u64; 6],
-    ) -> Result<Option<(u32, ChildEvent, crate::syscalls::ResourceUsage, u32)>, Errno> {
-        const KNOWN: u64 =
-            WNOHANG | 2 | WEXITED | 8 | WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
-        let options = u64::from(a[3] as u32);
-        if options & !KNOWN != 0 || options & (2 | WEXITED | 8) == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let id = a[1] as i32;
-        let mut nonblocking = false;
-        let space = self.pid_space(thread.tid);
-        let wanted = match a[0] as i32 {
-            0 => Wanted::Any,
-            1 if id > 0 => Wanted::Pid(Self::named(&space, id as u32)),
-            2 if id > 0 => Wanted::Pgid(Self::named(&space, id as u32)),
-            2 if id == 0 => Wanted::Pgid(self.processes.pgid(self.process.pid)?),
-            3 if id >= 0 => {
-                let d = self.files.descriptor(id as u64)?;
-                let pidfd = d
-                    .file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PidFd>())
-                    .ok_or(Errno::EBADF)?;
-                // A nonblocking pidfd waits as WNOHANG, but reports EAGAIN.
-                nonblocking = u64::from(d.file.flags()) & PIDFD_NONBLOCK != 0;
-                Wanted::Pid(pidfd.target())
-            }
-            _ => return Err(Errno::EINVAL),
-        };
+    fn waitid_child(&self, thread: &mut Thread, a: [u64; 6]) -> Result<Option<Found>, Errno> {
+        let waitid = Waitid::prepare(
+            (&self.processes, &self.files),
+            (self.process.pid, thread.tid),
+            self.pid_space(thread.tid),
+            (a[0] as i32, a[1] as i32, a[3] as u32),
+        )?;
         loop {
             let ticket = self.processes.changed().value();
-            let found = self.reap_any(
-                thread,
-                &space,
-                wanted,
-                WaitFor {
-                    keep: options & WNOWAIT != 0,
-                    exits: options & WEXITED != 0,
-                    stops: options & 2 != 0,
-                    continues: options & 8 != 0,
-                },
-                options & WNOTHREAD != 0,
-            )?;
-            if found.is_some() || options & WNOHANG != 0 {
+            let found = waitid.reap(&self.processes)?;
+            if found.is_some() || waitid.options & WNOHANG as u32 != 0 {
                 return Ok(found);
             }
-            if nonblocking {
+            // A nonblocking pidfd waits as WNOHANG, but reports EAGAIN.
+            if waitid.nonblocking {
                 return Err(Errno::EAGAIN);
             }
             self.child_wait(thread, ticket)?;

@@ -2052,8 +2052,8 @@ kernel.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV`. The other operations, up to Linux
+  `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
@@ -2122,17 +2122,19 @@ kernel.
 - `IORING_OP_ASYNC_CANCEL` and `IORING_REGISTER_SYNC_CANCEL` cancel the
   requests of their ring that wait for their files, as Linux master's
   `io_uring/cancel.c` and `io_poll_cancel` do, or, finding none of those,
-  the ring's futex waits, then its timeouts. No request runs in a worker,
+  the ring's waitid requests, then its futex waits, then its timeouts. No
+  request runs in a worker,
   so there is no other one to find.
   - A cancellation matches by `user_data`, by file with
     `IORING_ASYNC_CANCEL_FD` (a registered one with `_FD_FIXED` or
     `IOSQE_FIXED_FILE`), by operation with `_OP`, or any request with
     `_ANY`. With `_USERDATA` the `user_data` must match too.
   - Without `_ALL` or `_ANY` it cancels the first match and gives 0 (1
-    for a futex wait, `io_cancel_remove`'s count), or `ENOENT`, which
-    fails its link. With them it cancels every match and gives how many,
-    0 for none; the futex waits count once, as one `io_try_cancel` finds
-    them all. The order is that of the ring's hash table
+    for a waitid request or a futex wait, `io_cancel_remove`'s count), or
+    `ENOENT`, which fails its link. With them it cancels every match and
+    gives how many, 0 for none; the waitid requests count once, and so do
+    the futex waits, as one `io_try_cancel` finds them all (Linux 7.0;
+    master's 21ddbb14f7c3 counts each). The order is that of the ring's hash table
     (`hash_long` of the `user_data`, latest first within a bucket).
   - A cancelled request completes with `ECANCELED` as task work of the
     thread that submitted it, after the cancellation, and fails its link. A
@@ -2415,6 +2417,31 @@ kernel.
     its link, so its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its
     completion. A thread's `execve` or exit, alone or with its process,
     cancels its waits so too.
+
+- `IORING_OP_WAITID` is Linux 7.0's (`io_uring/waitid.c`):
+  - It takes `waitid`'s `idtype` in `len`, its ID in `fd`, its options in
+    `file_index` and its siginfo in `addr2`, and no rusage. Its `addr`,
+    `buf_index`, `addr3` and `waitid_flags` are 0 (`EINVAL`).
+  - As it runs, `waitid`'s checks of the options, the ID type, the ID and
+    a pidfd fail it with no siginfo written. Then it looks once, as the
+    call does. An event completes it with 0, not the child's PID. `ECHILD`
+    fails it and its link. No event with `WNOHANG`, or with a nonblocking
+    pidfd, completes it with 0, where the call gives `EAGAIN` for the
+    pidfd.
+  - Each of these writes the siginfo as the call does: `SIGCHLD` and the
+    child's event, or zeros for none. A siginfo that faults gives
+    `EFAULT`, and the child stays reaped.
+  - Else it waits. Once a child of the process changes, it looks again as
+    task work of the thread that submitted it. That look completes it, or
+    leaves it waiting.
+  - `IORING_OP_ASYNC_CANCEL` looks for it after the requests that wait
+    for their files and before the futex waits, but not for one whose look
+    is queued; that look then fails it instead of waiting again. A
+    cancelled request writes the siginfo of none and completes with
+    `ECANCELED`, failing its link.
+  - A thread's `execve`, or its process's exit, cancels its requests so
+    too. A thread that exits alone leaves them waiting, as Linux 7.0 does
+    not track them as inflight.
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

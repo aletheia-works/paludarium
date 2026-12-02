@@ -1792,7 +1792,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
   `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
-  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
+  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
   `fstat` は新しい inode 番号、ファイルの型のないモード 0600、作ったスレッドの `fsuid` と
@@ -1844,15 +1844,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - `IORING_OP_ASYNC_CANCEL` と `IORING_REGISTER_SYNC_CANCEL` は、Linux master の
   `io_uring/cancel.c` と `io_poll_cancel` と同じく、そのリングでファイルを待つ要求を取り消し、
-  それが見つからなければリングの futex の待ちを、それもなければタイムアウトを取り消します。ワーカーで走る要求はないので、
+  それが見つからなければリングの waitid の要求を、それもなければ futex の待ちを、それもなければタイムアウトを取り消します。ワーカーで走る要求はないので、
   ほかに見つけるものはありません。
   - 取り消しは `user_data` で、`IORING_ASYNC_CANCEL_FD` ならファイルで（`_FD_FIXED` か
     `IOSQE_FIXED_FILE` なら登録したファイルで）、`_OP` なら操作で一致を探し、`_ANY` なら
     どの要求にも一致します。`_USERDATA` があれば `user_data` も一致しなければなりません。
-  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（futex の待ちでは
+  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（waitid の要求と futex の待ちでは
     `io_cancel_remove` の数の 1）を返し、なければ `ENOENT` を返してリンクを失敗させます。
-    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。futex の
-    待ちは、一度の `io_try_cancel` がすべて見つけるので、まとめて 1 と数えます。順序はリングのハッシュ表のもの（`user_data` の
+    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。waitid の
+    要求と futex の待ちは、一度の `io_try_cancel` がすべて見つけるので、それぞれまとめて 1 と数えます
+    （Linux 7.0。master の 21ddbb14f7c3 は一つずつ数えます）。順序はリングのハッシュ表のもの（`user_data` の
     `hash_long`、同じバケツでは新しいものが先）です。
   - 取り消された要求は、取り消しのあとで、投入したスレッドのタスクワークとして
     `ECANCELED` で完了し、リンクを失敗させます。保っていた提供バッファーは使われます
@@ -2070,6 +2071,25 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     起床がすでに取ったものは探しません。取り消した待ちは `ECANCELED` で完了しますが、リンクは
     失敗させないので、リンクは続き、`IOSQE_CQE_SKIP_SUCCESS` があれば完了は入りません。
     スレッドの `execve` や終了も、スレッドだけでもプロセスごとでも、その待ちを同じく取り消します。
+
+- `IORING_OP_WAITID` は Linux 7.0 のもの（`io_uring/waitid.c`）です。
+  - `waitid` の `idtype` を `len`、ID を `fd`、オプションを `file_index`、siginfo を `addr2` で
+    受け取り、rusage は取りません。`addr`、`buf_index`、`addr3`、`waitid_flags` は 0 です
+    （`EINVAL`）。
+  - 実行するとき、オプション、ID の種類、ID、pidfd を `waitid` と同じく調べ、だめなら siginfo を
+    書かずに失敗します。そのあと呼び出しと同じく一度見ます。イベントがあれば、子の PID ではなく 0 で
+    完了します。`ECHILD` なら、リンクごと失敗します。`WNOHANG` か非ブロッキングの pidfd で
+    イベントがなければ 0 で完了します（呼び出しはその pidfd では `EAGAIN` を返します）。
+  - どの場合も、呼び出しと同じく siginfo を書きます。`SIGCHLD` と子のイベントか、なければ 0 です。
+    siginfo がフォールトすれば `EFAULT` で、子は回収されたままです。
+  - そうでなければ待ちます。プロセスの子が変わると、送ったスレッドのタスクワークとしてもう一度
+    見ます。それで完了するか、また待ちます。
+  - `IORING_OP_ASYNC_CANCEL` は、ファイルを待つ要求のあと、futex の待ちの前にこれを探します。
+    もう一度見るタスクワークがすでにあるものは取り消しません。そのタスクワークは、また待つかわりに
+    これを失敗させます。取り消した要求は子のない siginfo を書き、`ECANCELED` で完了して
+    リンクを失敗させます。
+  - スレッドの `execve` やプロセスの終了も、その要求を同じく取り消します。スレッドだけが終わるときは
+    待たせたままにします。Linux 7.0 はこれを実行中の要求として数えないからです。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。

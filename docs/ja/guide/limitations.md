@@ -679,7 +679,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
   `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
-  `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
+  `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
   `MSG_WAITALL` の受信が、`IOU_PBUF_RING_INC` のリングのバッファーや、リングの複数のバッファーの
   バンドル（`IORING_RECVSEND_BUNDLE`）を一部だけ埋めたときは、Linux 7.0 と
   同じく残りを埋めるまで待ち、そのあいだリングはヘッドが越えていない分をまた渡してしまいます。
@@ -714,6 +714,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   プライベートなワードの待ちだけを取り消します（4d327bbd1cd2）。また、ここでは master と同じく、
   プロセスの最初のスレッドより前にキューに入ったプライベートな待ちも起床が見つけます
   （3eff68bce255）。7.0 では、そのスレッドがプロセスに自分の futex ハッシュを与えると見失います。
+  子が変わった `IORING_OP_WAITID` は、どれかのスレッドの次のチェックポイントか、送ったスレッドの
+  待ちの 10 ms 以内にもう一度見ます。Linux の起床はすぐにタスクワークを加えます。これも master と
+  違うところでは 7.0 に合わせ、差分テストはそれらの点を比べません。master では、イベントのない
+  非ブロッキングの pidfd の waitid は呼び出しと同じく `EAGAIN` を返します（c82621eb2c9a）。7.0 は
+  0 です。7.0 は子のない siginfo のコード、PID、ユーザー、状態を、要求の記憶域に前にあった値で
+  書き、master はそれを 0 にします（93d93f5f8da7）。ここでは 0 です。送ったスレッドが終わったあとに
+  来たタスクワークは、master の 14572de82e50 と 2cf20c4e0f72 と同じく、siginfo を書かずに
+  `ECANCELED` で失敗させます。7.0 はカーネルのワーカーから見ます。`IORING_ASYNC_CANCEL_ALL` の
+  取り消しは、7.0 と同じく waitid の要求と futex の待ちを探すごとに 1 と数えます。master は
+  一つずつ数えます（21ddbb14f7c3）。
   `IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを
   `io_uring_enter` が取ったときに実行するので、その完了は Linux が先に入れるものより先に来ることが

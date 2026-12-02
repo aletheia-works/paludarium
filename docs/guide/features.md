@@ -2052,7 +2052,8 @@ kernel.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC`. The other operations, up to Linux
+  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
@@ -2385,6 +2386,30 @@ kernel.
   - The notification posts as task work: before the rest of its link goes
     on once its send ended, and after that when it failed before it sent
     (`io_send_zc_cleanup`).
+
+- The futex requests are Linux 7.0's (`io_uring/futex.c`):
+  - `IORING_OP_FUTEX_WAIT` and `_FUTEX_WAKE` take the word in `addr`, the
+    value (a wake's count) in `addr2`, the mask in `addr3` and futex2's
+    flags in `fd`. Their `len`, `futex_flags`, `buf_index` and
+    `file_index` are 0, and the flags, value and mask are what futex2's
+    calls take (`EINVAL`).
+  - `_FUTEX_WAITV` takes a list of `struct futex_waitv` in `addr` and its
+    length, from 1 to 128, in `len`, with no flags, `addr2` or `addr3`
+    (`EINVAL`). It reads the list as it is prepared, as `futex_waitv`
+    reads it.
+  - A wait for no bits is `EINVAL`. Then a wait queues as futex2's
+    `futex_wait` and `futex_waitv` do, and fails its link with what they
+    fail with (`EAGAIN` for a value that differs). Else it waits until a
+    wake of the ring or of any call takes it. It then completes as task
+    work of the thread that submitted it, with 0, or for a vector with the
+    index of the word woken, whose other words leave their queues then.
+  - A wake wakes as futex2's `futex_wake` does, and wakes none for a
+    count of 0.
+  - `IORING_OP_ASYNC_CANCEL` looks for a wait after the requests that
+    wait for their files and before the timeouts, but not one a wake took
+    already. A cancelled wait completes with `ECANCELED` without failing
+    its link, so `IOSQE_CQE_SKIP_SUCCESS` skips its completion. A thread's
+    `execve` or exit cancels its waits so too.
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

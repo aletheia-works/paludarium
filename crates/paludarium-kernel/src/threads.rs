@@ -3972,7 +3972,7 @@ impl Kernel {
 }
 
 /// `FUTEX_WAITV_MAX`, the most words one `futex_waitv` waits on.
-const FUTEX_WAITV_MAX: u64 = 128;
+pub(crate) const FUTEX_WAITV_MAX: u64 = 128;
 /// A valid `timespec` as Linux's ktime, which saturates at `KTIME_MAX`.
 fn ktime(seconds: i64, ns: i64) -> u64 {
     (seconds as u64)
@@ -3985,7 +3985,7 @@ fn ktime(seconds: i64, ns: i64) -> u64 {
 /// `FUTEX2_NUMA`, `FUTEX2_MPOL` (a node from the memory policy, which is
 /// always node 0 here) and `FUTEX2_PRIVATE`, else `EINVAL`. It gives
 /// whether the word is private and followed by a node word.
-fn futex2_flags(flags: u32) -> Result<(bool, bool), Errno> {
+pub(crate) fn futex2_flags(flags: u32) -> Result<(bool, bool), Errno> {
     const SIZE_MASK: u32 = 3;
     const SIZE_U32: u32 = 2;
     const NUMA: u32 = 4;
@@ -4000,7 +4000,7 @@ fn futex2_flags(flags: u32) -> Result<(bool, bool), Errno> {
 /// `futex_parse_waitv` reads them one after another: each readable
 /// (`EFAULT`), with known flags and no `__reserved` ([`futex2_flags`],
 /// `EINVAL`) and a value that fits the word (`EINVAL`).
-fn futex_words(
+pub(crate) fn futex_words(
     mem: &AddressSpace,
     list: u64,
     count: u64,

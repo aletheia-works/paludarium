@@ -1286,6 +1286,7 @@ mod linux {
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
+        uring_futex => ("uring-futex", "uring-futex"),
         uring_install => ("uring-install", "uring-files"),
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),

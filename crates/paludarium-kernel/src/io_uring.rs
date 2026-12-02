@@ -14,9 +14,11 @@
 //! `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`, `_SYNC_FILE_RANGE`, the
 //! xattr requests and `_FIXED_FD_INSTALL` ([`fs`]), and the socket
 //! requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
-//! `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG` and `_RECVMSG`, with multishot accepts and
-//! receives ([`net`]), `IORING_OP_MSG_RING` ([`msg_ring`]), and
-//! `IORING_OP_SPLICE` and `_TEE` ([`splice`]). The
+//! `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
+//! `_SENDMSG_ZC`, with multishot accepts and receives ([`net`]),
+//! `IORING_OP_MSG_RING` ([`msg_ring`]), `IORING_OP_SPLICE` and `_TEE`
+//! ([`splice`]), and the futex requests `IORING_OP_FUTEX_WAIT`,
+//! `_FUTEX_WAKE` and `_FUTEX_WAITV` ([`futex`]). The
 //! others answer
 //! `EOPNOTSUPP`, as on a Linux built without them, and
 //! `IORING_REGISTER_PROBE` says so. `IORING_REGISTER_BUFFERS` registers
@@ -63,6 +65,7 @@ use paludarium_types::{Errno, GuestAddr};
 use crate::syscalls::{Context, Outcome, err, ok};
 
 mod fs;
+mod futex;
 mod msg_ring;
 mod net;
 mod poll;
@@ -167,7 +170,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 37] = [
+const OPS: [u8; 40] = [
     OP_NOP,
     OP_READV,
     OP_WRITEV,
@@ -205,6 +208,9 @@ const OPS: [u8; 37] = [
     poll::OP_POLL_REMOVE,
     splice::OP_SPLICE,
     splice::OP_TEE,
+    futex::OP_FUTEX_WAIT,
+    futex::OP_FUTEX_WAKE,
+    futex::OP_FUTEX_WAITV,
 ];
 /// Whether operation `opcode` runs.
 fn supported(opcode: u8) -> bool {
@@ -415,6 +421,8 @@ pub(crate) struct Ring {
     hash_bits: u32,
     /// The timeouts that wait.
     timeouts: Mutex<timeout::Timeouts>,
+    /// The futex waits that wait ([`futex`]).
+    futexes: Mutex<futex::Waits>,
     /// The readiness hub of the thread that made it, which a completion
     /// tells (`io_poll_wq_wake`), and how many times one went in: its
     /// descriptor's input generation for `poll` and `epoll`.
@@ -490,6 +498,8 @@ pub(crate) struct Polls {
     rings: Mutex<Vec<std::sync::Weak<dyn FileHandle>>>,
     /// A ring may have a timer armed ([`timeout`]).
     timers: std::sync::atomic::AtomicBool,
+    /// A ring may have a futex wait that waits ([`futex`]).
+    futexes: std::sync::atomic::AtomicBool,
 }
 
 /// A request that waits for its file (`struct async_poll`): the ring, the
@@ -979,6 +989,8 @@ enum Work {
     Poll(Box<poll::Poll>),
     /// `IORING_OP_POLL_REMOVE`.
     PollRemove(Box<poll::Remove>),
+    /// `IORING_OP_FUTEX_WAIT`, `_FUTEX_WAKE` and `_FUTEX_WAITV` ([`futex`]).
+    Futex(Box<futex::Futex>),
     /// `IORING_OP_ASYNC_CANCEL`: what it looks for, and whether its `fd` is
     /// a registered one (`IOSQE_FIXED_FILE`).
     Cancel {
@@ -1556,6 +1568,12 @@ impl Ring {
             // `io_send_zc_prep`: `addr3` and `__pad2[0]`, and no
             // `IOSQE_CQE_SKIP_SUCCESS`, before the notification is made,
             // which any later failure posts too.
+            futex::OP_FUTEX_WAIT | futex::OP_FUTEX_WAKE | futex::OP_FUTEX_WAITV => {
+                match futex::prepare(opcode, sqe) {
+                    Ok(work) => work,
+                    Err(e) => return fail(request, e),
+                }
+            }
             net::OP_SEND_ZC | net::OP_SENDMSG_ZC => {
                 if u64_at(sqe, 48) != 0
                     || u64_at(sqe, 56) != 0
@@ -1670,6 +1688,7 @@ fn prepare_memory(c: &Context<'_>, ring: &Ring, request: &mut Request, addr: u64
         Work::Fs(fs) => fs::prepare_memory(c, fs),
         Work::Timeout(timeout) => timeout::prepare_memory(c, ring, timeout),
         Work::TimeoutRemove(remove) => timeout::prepare_update(c, remove),
+        Work::Futex(futex) => futex::prepare_memory(c, futex),
         _ => Ok(()),
     };
     if let Err(e) = result {
@@ -2377,6 +2396,10 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
             let (res, failed) = msg_ring::run(c, ring, msg);
             return (res, 0, failed, None);
         }
+        Work::Futex(futex) => {
+            let (res, failed) = futex::wake(c, futex);
+            return (res, 0, failed, None);
+        }
         // `io_fsync`: `vfs_fsync_range`, `EINVAL` for a file without
         // `fsync`; nothing is cached, so the range and `IORING_FSYNC_DATASYNC`
         // change nothing.
@@ -2466,6 +2489,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
         | Work::Timeout(_)
         | Work::Poll(_)
         | Work::PollRemove(_)
+        | Work::Futex(_)
         | Work::Nop { .. }
         | Work::None => 0,
     };
@@ -2599,6 +2623,16 @@ fn issue_link(
             state.held.split_off(at)
         };
         poll::add(c, file, ring, chain, held);
+        return;
+    }
+    if matches!(&request.work, Work::Futex(futex) if futex.waits()) {
+        chain.insert(0, request);
+        let held = {
+            let mut state = ring.state();
+            let at = mark.min(state.held.len());
+            state.held.split_off(at)
+        };
+        futex::wait(c, ring, chain, held);
         return;
     }
     let mut mark = mark;
@@ -2770,6 +2804,7 @@ fn ready(file: &Arc<dyn FileHandle>, mask: u32) -> bool {
 pub(crate) fn complete_ready(polls: &Polls, host: &dyn paludarium_host::Host) {
     timeout::expire(polls, host);
     wake(polls);
+    futex::complete_woken(polls);
     run_fallback(polls);
 }
 
@@ -2984,6 +3019,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
     run_own(c);
     cancel_task(&c.processes.io_uring, c.inbox);
     timeout::kill(&c.processes.io_uring, c.inbox);
+    futex::kill(&c.processes.io_uring, c.inbox);
     if task_work_due(c.inbox) {
         run_task_work(c);
     }
@@ -3000,6 +3036,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
 /// thread that exits: no worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     unregister_all_rings(inbox);
+    futex::kill(polls, inbox);
     let work = {
         let mut task_work = inbox.task_work();
         task_work.exited = true;
@@ -3269,7 +3306,8 @@ fn cancel(
     Ok(count)
 }
 
-/// `io_try_cancel`: a request that waits for its file, else a timeout.
+/// `io_try_cancel`: a request that waits for its file, else a futex wait,
+/// else a timeout.
 fn try_cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -3278,7 +3316,10 @@ fn try_cancel(
     seq: u32,
 ) -> Result<u64, Errno> {
     match cancel_polls(c, ring, key, file, seq) {
-        Err(Errno::ENOENT) => timeout::cancel_one(c, ring, key, seq),
+        Err(Errno::ENOENT) => match futex::cancel_one(c, ring, key, file, seq) {
+            Err(Errno::ENOENT) => timeout::cancel_one(c, ring, key, seq),
+            result => result,
+        },
         result => result,
     }
 }
@@ -3972,6 +4013,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         local: Mutex::default(),
         cancels: Mutex::default(),
         timeouts: Mutex::default(),
+        futexes: Mutex::default(),
         // `io_ring_ctx_alloc`: `ilog2(cq_entries) - 5`, from 1 to 8.
         hash_bits: cq_entries.ilog2().saturating_sub(5).clamp(1, 8),
         hub: Arc::clone(&c.files.readiness),

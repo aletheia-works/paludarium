@@ -6134,7 +6134,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 47, 48, 49, 54, 55, 56, 57, 59, 60, 61, 62
+                44, 45, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -10074,6 +10074,141 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &net(RECV, b, 0, got, 8, 0, 0)), 0);
         assert_eq!(one(&mut f, &r, &net(SEND, a, 0, put, 1, 0, 0)), -32);
         assert_eq!(one(&mut f, &r, &net(SHUTDOWN, a, 0, 0, 7, 0, 0)), -22);
+    }
+
+    #[test]
+    fn futex_requests_wait_and_wake_as_futex2_does() {
+        const WAIT: u8 = 51;
+        const WAKE: u8 = 52;
+        const WAITV: u8 = 53;
+        const CANCEL: u8 = 14;
+        const NOP: u8 = 0;
+        const LINK: u8 = 1 << 2;
+        const SKIP: u8 = 1 << 6;
+        // FUTEX2_SIZE_U32 | FUTEX2_PRIVATE.
+        const FLAGS: u32 = 2 | 128;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let submit = |f: &mut Fixture, entries: &[[u8; 64]]| {
+            for e in entries {
+                let slot = u32_at(f, r.rings + 4) & 3;
+                push(f, &r, slot, e);
+            }
+            let n = entries.len() as u64;
+            assert_eq!(f.ret(426, &[r.fd, n, 0, GETEVENTS]), n);
+            reap(f, &r)
+        };
+        let (word, other, list) = (DATA + 0x100, DATA + 0x104, DATA + 0x200);
+        f.mem.write(GuestAddr(word), &7u32.to_le_bytes()).unwrap();
+        f.mem.write(GuestAddr(other), &3u32.to_le_bytes()).unwrap();
+        let fx = |opcode: u8, user_data: u64, addr: u64, value: u64, mask: u64| {
+            let e = with(sqe(opcode, user_data), 4, &FLAGS.to_le_bytes());
+            let e = with(e, 8, &value.to_le_bytes());
+            let e = with(e, 16, &addr.to_le_bytes());
+            with(e, 48, &mask.to_le_bytes())
+        };
+        let wait = fx(WAIT, 1, word, 7, u64::from(u32::MAX));
+        let wake = fx(WAKE, 2, word, 1, u64::from(u32::MAX));
+        // A wait waits; a wake completes, then the wait it woke with 0.
+        assert_eq!(submit(&mut f, &[wait]), []);
+        assert_eq!(submit(&mut f, &[wake]), [(2, 1), (1, 0)]);
+        // In one submission too, and a wake by the futex call.
+        assert_eq!(submit(&mut f, &[wait, wake]), [(2, 1), (1, 0)]);
+        assert_eq!(submit(&mut f, &[wait]), []);
+        assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        // A wake of none, of a count of 0, or with no bits.
+        assert_eq!(submit(&mut f, &[wake]), [(2, 0)]);
+        assert_eq!(submit(&mut f, &[wait]), []);
+        assert_eq!(submit(&mut f, &[fx(WAKE, 2, word, 0, 1)]), [(2, 0)]);
+        assert_eq!(submit(&mut f, &[fx(WAKE, 2, word, 1, 0)]), [(2, -22)]);
+        // A wake passes over a wait whose bits it misses.
+        let narrow = fx(WAKE, 2, word, 1, 2);
+        let wait_one = fx(WAIT, 3, word, 7, 1);
+        assert_eq!(submit(&mut f, &[wait_one, narrow]), [(2, 1), (1, 0)]);
+        assert_eq!(submit(&mut f, &[narrow]), [(2, 0)]);
+        assert_eq!(f.ret(202, &[word, 1 | 128, 9]), 1);
+        assert_eq!(reap(&mut f, &r), [(3, 0)]);
+        // A value that differs, no bits to wait for, and the fields a
+        // request does not use or a flag it does not know.
+        for (e, res) in [
+            (fx(WAIT, 1, word, 8, 1), -11),
+            (fx(WAIT, 1, word, 7, 0), -22),
+            (fx(WAIT, 1, word + 1, 7, 1), -22),
+            (fx(WAIT, 1, 8, 7, 1), -14),
+            (fx(WAIT, 1, word, 1 << 32, 1), -22),
+            (fx(WAIT, 1, word, 7, 1 << 32), -22),
+            (with(wait, 4, &3u32.to_le_bytes()), -22),
+            (with(wait, 4, &(FLAGS | 16).to_le_bytes()), -22),
+            (with(wait, 24, &[1]), -22),
+            (with(wait, 28, &[1]), -22),
+            (with(wait, 40, &[1]), -22),
+            (with(wait, 44, &[1]), -22),
+            (with(with(wake, 24, &[1]), 32, &[1]), -22),
+            (with(wait, 2, &[1]), -22),
+            (with(wait, 1, &[1 << 5]), -95),
+        ] {
+            assert_eq!(submit(&mut f, &[e]), [(1, res)]);
+        }
+        // A vector gives the index of the word that was woken.
+        for (at, (value, addr)) in [(3u64, other), (7, word)].into_iter().enumerate() {
+            let entry = list + 24 * at as u64;
+            f.mem.write_u64(GuestAddr(entry), value).unwrap();
+            f.mem.write_u64(GuestAddr(entry + 8), addr).unwrap();
+            f.mem.write_u64(GuestAddr(entry + 16), 2 | 128).unwrap();
+        }
+        let waitv = with(with(sqe(WAITV, 4), 16, &list.to_le_bytes()), 24, &[2]);
+        assert_eq!(submit(&mut f, &[waitv]), []);
+        assert_eq!(submit(&mut f, &[wake]), [(2, 1), (4, 1)]);
+        // Its other word left its queue.
+        assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
+        assert_eq!(submit(&mut f, &[waitv]), []);
+        assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(4, 0)]);
+        assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
+        for (e, res) in [
+            (with(waitv, 24, &[0]), -22),
+            (with(waitv, 24, &[129]), -22),
+            (with(waitv, 4, &[1]), -22),
+            (with(waitv, 8, &[1]), -22),
+            (with(waitv, 28, &[1]), -22),
+            (with(waitv, 48, &[1]), -22),
+            (with(waitv, 16, &8u64.to_le_bytes()), -14),
+            (with(waitv, 24, &[3]), -22),
+        ] {
+            assert_eq!(submit(&mut f, &[e]), [(4, res)]);
+        }
+        f.mem.write_u64(GuestAddr(list), 4).unwrap();
+        assert_eq!(submit(&mut f, &[waitv]), [(4, -11)]);
+        f.mem.write_u64(GuestAddr(list), 3).unwrap();
+        // A cancellation takes a wait from its queue, which completes with
+        // ECANCELED without failing its link, and posts nothing with
+        // IOSQE_CQE_SKIP_SUCCESS.
+        let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
+        assert_eq!(submit(&mut f, &[wait]), []);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125)]);
+        assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, -2)]);
+        let mut linked = wait;
+        linked[1] = LINK;
+        assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0), (1, -125), (5, 0)]);
+        let mut skipped = wait;
+        skipped[1] = SKIP;
+        assert_eq!(submit(&mut f, &[skipped]), []);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 0)]);
+        assert_eq!(submit(&mut f, &[waitv]), []);
+        assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 0), (4, -125)]);
+        assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
+        // A link goes on once the wait is woken; a failure fails it.
+        assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
+        assert_eq!(submit(&mut f, &[wake]), [(2, 1), (1, 0), (5, 0)]);
+        let mut differs = fx(WAIT, 1, word, 8, 1);
+        differs[1] = LINK;
+        assert_eq!(
+            submit(&mut f, &[differs, sqe(NOP, 5)]),
+            [(1, -11), (5, -125)]
+        );
     }
 
     #[test]

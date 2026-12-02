@@ -835,7 +835,8 @@ verified.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC` run; the other operations, up to
+  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
@@ -872,7 +873,14 @@ verified.
   send path takes only the caller's memory. Its pages do not count
   against RLIMIT_MEMLOCK while it runs (`io_notif_account_mem`), and with
   a linked timeout, the timeout's `ECANCELED` posts before the
-  notification of a send that ended, where Linux posts it after. An
+  notification of a send that ended, where Linux posts it after. A futex
+  wait that a wake took goes on at the end of the call that woke it,
+  where Linux adds its task work as it wakes it. A wake that finds another
+  word of a woken vector (`IORING_OP_FUTEX_WAITV`) counts it and takes it
+  from its queue, as it does for `futex_waitv`, and the vector completes
+  with the index of the last word woken. Linux leaves that word queued
+  until the vector completes, counting it for each wake until then, and
+  gives the index of the first. An
   `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so

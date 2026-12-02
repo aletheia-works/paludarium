@@ -15204,7 +15204,8 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
 /// A mount moved onto the working directory's directory leaves the working
 /// directory on the mount under it, as Linux's `path` keeps its mount:
 /// `umount2` of the moved one is not `EBUSY` for it. One in the moved
-/// mount still keeps that mount in use.
+/// mount still keeps that mount in use, and one on a mount another is moved
+/// beneath stays on the top one.
 #[test]
 fn a_working_directory_stays_on_its_mount_when_one_moves_on_top() {
     let mut f = fixture();
@@ -15240,6 +15241,25 @@ fn a_working_directory_stays_on_its_mount_when_one_moves_on_top() {
     assert_eq!(f.ret(166, &[under, 0]), errno(Errno(16)));
     assert_eq!(f.ret(80, &[root]), 0);
     assert_eq!(f.ret(166, &[under, 0]), 0);
+    // `MOVE_MOUNT_BENEATH` of one beneath the working directory's mount:
+    // the working directory stays on the top one, which it keeps in use,
+    // and not on the one beneath.
+    assert_eq!(f.ret(165, &[tmpfs, under, tmpfs, 0, 0]), 0);
+    assert_eq!(f.ret(80, &[under]), 0);
+    let fd = f.ret(430, &[tmpfs, 0]);
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
+    let mount = f.ret(432, &[fd, 0, 0]);
+    assert!((mount as i64) >= 0);
+    assert_eq!(
+        f.ret(429, &[mount, empty, (-100i64) as u64, under, 0x204]),
+        0
+    );
+    assert_eq!(f.ret(3, &[mount]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), errno(Errno(16)));
+    assert_eq!(f.ret(80, &[root]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), 0);
+    assert_eq!(f.ret(166, &[under, 0]), errno(Errno::EINVAL));
 }
 /// `mount -t proc` makes a proc file system with the kernel's own `/proc`'s
 /// files, on a directory or on `/proc` itself, which `umount2` takes away

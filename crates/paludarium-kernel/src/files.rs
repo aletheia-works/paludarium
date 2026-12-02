@@ -486,18 +486,29 @@ impl FilesView {
         })
     }
 }
+/// What change [`Files::relocate`] follows the roots and working
+/// directories through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relocation {
+    /// A mount moved (`move_mount`, `MS_MOVE`): one that stays where it was
+    /// keeps its hold on the mount it was on, as Linux's `path` keeps its
+    /// mount when another goes on top or beneath.
+    Move,
+    /// `pivot_root`: each is held on the mount now at its place, as
+    /// `chroot_fs_refs` puts the old root's users on the new root, though
+    /// `/` stays `/`.
+    Pivot,
+}
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both
-    /// from the machine's root, with their holds on the mounts there; a
-    /// working directory not under the root is the root. With `keep`, one
-    /// that stays where it was keeps its hold on the mount it was on, as
-    /// Linux's `path` keeps its mount when another goes on top.
+    /// from the machine's root, with their holds on the mounts there, as
+    /// `how` says; a working directory not under the root is the root.
     fn relocate(
         &self,
         caches: &Arc<crate::page_cache::PageCaches>,
         root: Vec<u8>,
         cwd: &[u8],
-        keep: bool,
+        how: Relocation,
     ) {
         let (Some(space), Some(root_cell), Some(cwd_cell)) = (
             self.space.upgrade(),
@@ -521,7 +532,10 @@ impl FilesView {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or_else(|| b"/".to_vec(), |r| r.path.clone());
-        let root_stays = keep && was == root;
+        // Whether one stays is told by its path alone: no move puts a
+        // different mount at the same path in the same change, so the same
+        // path after a move is the same mount.
+        let root_stays = how == Relocation::Move && was == root;
         let cwd_stays =
             root_stays && *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) == cwd;
         if let Some(pin) = self.root_pin.upgrade().filter(|_| !root_stays) {
@@ -548,13 +562,12 @@ impl Files {
     /// mounts (Linux's dentries go with a moved mount, and
     /// `chroot_fs_refs` puts the old root's users on the new one): `place`
     /// gets each root and then its working directory, from the machine's
-    /// root, and gives back where they now are. With `keep` (a move, not
-    /// `pivot_root`), one that stays where it was keeps its hold on its
-    /// mount.
+    /// root, and gives back where they now are; `how` says what holds
+    /// each keeps ([`Relocation`]).
     pub(crate) fn relocate(
         &self,
         processes: &crate::processes::Processes,
-        keep: bool,
+        how: Relocation,
         place: impl FnOnce(&[Vec<u8>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let table = self.mount_table();
@@ -596,7 +609,7 @@ impl Files {
         let placed = place(&paths)?;
         for (v, pair) in views.iter().zip(placed.chunks(2)) {
             if let [root, cwd] = pair {
-                v.relocate(&self.caches, root.clone(), cwd, keep);
+                v.relocate(&self.caches, root.clone(), cwd, how);
             }
         }
         Ok(())

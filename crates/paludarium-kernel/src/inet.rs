@@ -2232,8 +2232,8 @@ struct QueuedError {
     code: u8,
     /// `ee_info`: a local `EMSGSIZE`'s MTU, 0 for the ICMP errors here.
     info: u32,
-    /// The destination of the packet it tells of, which a receive names
-    /// ([`Self::named`]).
+    /// The destination of the packet it tells of, which a receive names,
+    /// of a port of 0 too.
     to: SocketAddr,
     /// Who sent an ICMP error (`SO_EE_OFFENDER`), and the device it came in
     /// on, which scopes a link-local address.
@@ -2247,15 +2247,6 @@ impl QueuedError {
     /// (`is_icmp_err_skb`).
     fn icmp(&self) -> bool {
         self.origin != ErrorOrigin::Local
-    }
-    /// Whether a receive names its destination: for every origin here, of
-    /// a port of 0 too, though only with a port for others
-    /// (`ipv4_datagram_support_addr`, `ipv6_datagram_support_addr`).
-    fn named(&self) -> bool {
-        matches!(
-            self.origin,
-            ErrorOrigin::Local | ErrorOrigin::Icmp | ErrorOrigin::Icmp6
-        ) || self.to.port() != 0
     }
     /// Its `IP_RECVERR` control message for a socket of `family`, or
     /// `IPV6_RECVERR`'s: a `sock_extended_err`, then the offender, which a
@@ -6889,8 +6880,7 @@ pub(crate) fn connect_raw(
 /// `ipv6_recv_error`), of a socket of either protocol: the first queued
 /// error, or `EAGAIN` at once for none, whose payload it copies as far as
 /// the segments go. A fault is `EFAULT`, the error gone. With the count
-/// copied, it gives the error and the name of the packet's destination
-/// ([`QueuedError::named`]).
+/// copied, it gives the error and the name of the packet's destination.
 fn receive_error(
     c: &mut Context<'_>,
     socket: &InetSocket,
@@ -6901,11 +6891,10 @@ fn receive_error(
     let count = total.min(error.bytes.len());
     let room = crate::sockets::room_of(c, segments);
     fault_copied(c, segments, &error.bytes, (count, room, room < count))?;
-    let name = if error.named() {
-        encode_address(socket.family, scoped(error.to, error.device))
-    } else {
-        Vec::new()
-    };
+    // Every origin here is named, of a port of 0 too; a zerocopy or
+    // timestamp notice would be only with a port
+    // (`ipv4_datagram_support_addr`, `ipv6_datagram_support_addr`).
+    let name = encode_address(socket.family, scoped(error.to, error.device));
     Ok((count, error, name))
 }
 /// What a receive returns: with `MSG_TRUNC`, a datagram's whole length.

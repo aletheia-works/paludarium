@@ -19646,14 +19646,18 @@ static int proc_arch_status_case(void) {
    counts are 0, as Linux's are while ksmd has merged nothing: the pages
    advised here are never touched, so ksmd has none of them to scan.
    ksm_mergeable follows MADV_MERGEABLE on a private mapping and
-   MADV_UNMERGEABLE, not on a shared one, which KSM leaves alone; a
-   zombie's files are empty. */
+   MADV_UNMERGEABLE, not on a shared one, which KSM leaves alone. The
+   files of a dumpable process of nobody's are nobody's, which nobody
+   reads; once it is a zombie they are root's, as task_dump_owner gives a
+   task without an mm, so nobody gets EACCES and root reads them empty.
+   The case runs as root, each read as nobody in a child of its own. */
 static void ksm_show(const char *label, const char *path) {
     struct stat st;
     errno = 0;
     int got = stat(path, &st);
     printf("%s: stat=%d errno=%d", label, got, got ? errno : 0);
-    if (!got) printf(" mode=%o size=%lld", st.st_mode, (long long)st.st_size);
+    if (!got)
+        printf(" mode=%o size=%lld root=%d", st.st_mode, (long long)st.st_size, st.st_uid == 0);
     char text[512];
     int fd = open(path, O_RDONLY);
     ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
@@ -19667,6 +19671,18 @@ static void ksm_show(const char *label, const char *path) {
     printf(" read=%zd [", n);
     for (ssize_t i = 0; i < n; i++) putchar(text[i] == '\n' ? '|' : text[i]);
     printf("]\n");
+}
+static void ksm_show_as_nobody(const char *label, const char *path) {
+    fflush(stdout);
+    pid_t reader = fork();
+    if (reader == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(80);
+        ksm_show(label, path);
+        fflush(stdout);
+        _exit(0);
+    }
+    if (reader > 0) waitpid(reader, NULL, 0);
 }
 static int proc_ksm_case(void) {
     char path[96];
@@ -19687,17 +19703,42 @@ static int proc_ksm_case(void) {
     ksm_show("after private merging", "/proc/self/ksm_merging_pages");
     printf("unmerge advise=%d\n", madvise(private + 4096, 4096, MADV_UNMERGEABLE));
     ksm_show("after unmerge", "/proc/self/ksm_stat");
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return 91;
+    fflush(stdout);
     pid_t child = fork();
-    if (child == 0) _exit(0);
-    if (child < 0) return 91;
+    if (child == 0) {
+        close(ready[0]);
+        close(go[1]);
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+            _exit(80);
+        char byte = 1;
+        if (write(ready[1], &byte, 1) != 1) _exit(81);
+        while (read(go[0], &byte, 1) > 0) {
+        }
+        _exit(0);
+    }
+    if (child < 0) return 92;
+    close(ready[1]);
+    close(go[0]);
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) return 93;
+    char merging[64], stat_path[64];
+    snprintf(merging, sizeof merging, "/proc/%d/ksm_merging_pages", child);
+    snprintf(stat_path, sizeof stat_path, "/proc/%d/ksm_stat", child);
+    ksm_show_as_nobody("live merging as nobody", merging);
+    ksm_show_as_nobody("live stat as nobody", stat_path);
+    close(go[1]);
     /* Waited for but not reaped, the child is a zombie. */
     siginfo_t info;
-    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 92;
-    snprintf(path, sizeof path, "/proc/%d/ksm_merging_pages", child);
-    ksm_show("zombie merging", path);
-    snprintf(path, sizeof path, "/proc/%d/ksm_stat", child);
-    ksm_show("zombie stat", path);
+    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 94;
+    ksm_show_as_nobody("zombie merging as nobody", merging);
+    ksm_show_as_nobody("zombie stat as nobody", stat_path);
+    ksm_show("zombie merging as root", merging);
+    ksm_show("zombie stat as root", stat_path);
     waitpid(child, NULL, 0);
+    close(ready[0]);
     return 0;
 }
 static int pipe_user_pages_case(void) {

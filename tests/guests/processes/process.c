@@ -35966,8 +35966,11 @@ static int time_offsets_case(void) {
         to_show("a-joined", TO_FILE);
         printf("a: three=%ld\n", to_put("7 3 0\n  1\t4 0 and more\nboottime x\n"));
         to_show("a-three", TO_FILE);
-        /* Negative, by nanoseconds alone: the clocks may have started a
-           moment ago. */
+        /* Negative, by nanoseconds alone, once the clocks are past a
+           second: an emulator's may have started a moment ago, and a clock
+           moved below 0 is ERANGE. */
+        struct timespec pause = {1, 100000000};
+        nanosleep(&pause, NULL);
         printf("a: negative=%ld\n", to_put("monotonic -1 999999999\nboottime -1 999999990\n"));
         to_show("a-negative", TO_FILE);
         printf("a: no-newline=%ld\n", to_put("boottime 6 7"));

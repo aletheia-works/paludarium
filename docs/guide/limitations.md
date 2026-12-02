@@ -1347,9 +1347,10 @@ verified.
   mount's open files keep working, but a working directory or a descriptor
   in it is used by its path, which no longer leads there. For the same
   reason a lookup from a working directory entered before a mount was put
-  on top of it finds the files of the mount on top, where Linux finds
-  those of the mount it entered. A mount ID is the lowest free one from 21,
-  and the root's parent is shown as 1. A bind mount keeps its source by
+  on top of it, or from one in a mount moved beneath another
+  (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
+  finds those of the mount it entered. A mount ID is the lowest free one
+  from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: a rename in another namespace leaves it at the old path, and when
   its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with

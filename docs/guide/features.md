@@ -7751,8 +7751,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`,
-    `IPV6_UNICAST_HOPS`, `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS` and
+    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_PKTINFO`,
+    `IP_RECVORIGDSTADDR`, `IPV6_UNICAST_HOPS`, `IPV6_RECVHOPLIMIT`,
+    `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`, `IPV6_RECVORIGDSTADDR` and
     `IPV6_V6ONLY`, with Linux's defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
@@ -7765,7 +7766,19 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     its timestamp, cut to the control buffer as `put_cmsg` cuts it; the
     DNS stub's answer comes with 64. Then, with `IP_RECVTOS`, the IPv4
     one's type of service (`IP_TOS`, a byte), and with `IPV6_RECVTCLASS`
-    the IPv6 one's traffic class (`IPV6_TCLASS`, an `int`). A datagram's
+    the IPv6 one's traffic class (`IPV6_TCLASS`, an `int`). Where a
+    datagram came goes before its TTL: an IPv6 socket's `IPV6_RECVPKTINFO`
+    gives `IPV6_PKTINFO`, its destination (IPv4-mapped for an IPv4 one) and
+    device, and then `IP_PKTINFO` gives an IPv4 one's `in_pktinfo`: its
+    device, the address that answers it (its destination, or for a
+    broadcast or a group the source of the route back) and its destination.
+    The device is the one it came in on, or for an IPv4 one sent to an
+    address of this namespace that address's device; an IPv4 one that came
+    while the socket had neither option reads 0 for both device and answer,
+    as `ipv4_pktinfo_prepare` leaves them. Last, `IP_RECVORIGDSTADDR` and
+    `IPV6_RECVORIGDSTADDR` give its destination and port as a `sockaddr_in`
+    (`IP_ORIGDSTADDR`) or a `sockaddr_in6` (`IPV6_ORIGDSTADDR`, with the
+    device as the scope ID of a link-local one). A datagram's
     `sendmsg` reads its control messages as `udp_sendmsg` and
     `udpv6_sendmsg` do, after the address's checks and the socket's port:
     each message's length as `CMSG_OK` checks it and `SOL_UDP`'s

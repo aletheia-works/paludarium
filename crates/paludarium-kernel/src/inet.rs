@@ -1183,6 +1183,25 @@ impl Network {
         let addresses = self.addresses_at(now);
         (addresses.local6(from) && addresses.nd_target(own, hop)).then_some((back, own))
     }
+    /// The address that answers an IPv4 datagram from `from` to `to` which
+    /// came in here, `IP_PKTINFO`'s `ipi_spec_dst`: `to` itself when it is
+    /// one of the namespace's own addresses, else, for a broadcast or a
+    /// group, the source of the route back to `from`; 0.0.0.0 for none.
+    fn answering(&self, from: Ipv4Addr, to: Ipv4Addr, now: Option<u64>) -> Ipv4Addr {
+        let addresses = self.addresses_at(now);
+        let local = addresses
+            .lookup4(to)
+            .is_ok_and(|route| route.kind == crate::interface::Kind::Local);
+        if local {
+            return to;
+        }
+        let order = self.devices().order();
+        addresses
+            .lookup4(from)
+            .ok()
+            .and_then(|route| addresses.source4(&route, from, &order))
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
     /// The device a packet to this namespace's own address `ip` comes in on:
     /// that of its local route, which for an IPv6 one is its address's
     /// device (`addrconf_f6i_alloc`); 0 for an IPv4 one.
@@ -2199,9 +2218,24 @@ struct Datagram {
     ttl: u8,
     /// Its type of service, or traffic class.
     tos: u8,
+    arrival: Arrival,
     bytes: Vec<u8>,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
+}
+/// Where a datagram came, which `IP_PKTINFO`, `IPV6_RECVPKTINFO` and the
+/// `ORIGDSTADDR` options give.
+#[derive(Clone, Copy)]
+struct Arrival {
+    /// Its destination, IPv4 for an IPv4-mapped one, and port.
+    to: SocketAddr,
+    /// The device it came in on: an IPv6 one's (`IP6CB(skb)->iif`), or an
+    /// IPv4 one's route's, else its own (`inet_iif`).
+    device: u32,
+    /// For an IPv4 one, the address that answers it (`ipi_spec_dst`), had
+    /// the socket `IP_PKTINFO` or `IPV6_RECVPKTINFO` as it came
+    /// (`ipv4_pktinfo_prepare`); without, its device reads 0 too.
+    answering: Option<Ipv4Addr>,
 }
 /// What a datagram of `len` bytes on the loopback takes of the receive
 /// buffer, as x86-64 Linux 7.0 counts its `skb->truesize`: the `sk_buff`
@@ -2537,6 +2571,15 @@ struct Options {
     /// (`IPV6_TCLASS`, an `int`).
     receive_tos: bool,
     receive_tclass: bool,
+    /// `IP_PKTINFO` and `IPV6_RECVPKTINFO`: a datagram comes with where it
+    /// came (`IP_PKTINFO`, an `in_pktinfo`), or with an IPv6 socket's
+    /// `IPV6_PKTINFO` (an `in6_pktinfo`), of an IPv4 one too.
+    pktinfo: bool,
+    receive_pktinfo: bool,
+    /// `IP_RECVORIGDSTADDR` and `IPV6_RECVORIGDSTADDR`: a datagram comes
+    /// with its destination (`IP_ORIGDSTADDR`, `IPV6_ORIGDSTADDR`).
+    receive_destination: bool,
+    receive_destination6: bool,
 }
 impl Options {
     /// The device a datagram to the IPv6 address `to` goes out through, of
@@ -2606,6 +2649,10 @@ impl Default for Options {
             receive_hops: false,
             receive_tos: false,
             receive_tclass: false,
+            pktinfo: false,
+            receive_pktinfo: false,
+            receive_destination: false,
+            receive_destination6: false,
         }
     }
 }
@@ -3973,7 +4020,13 @@ impl InetSocket {
             let dif = self.network.arrival_device(dest, now);
             let receiver = self.ports().receiver(dest, from, dif);
             if let Some(receiver) = receiver {
-                let iif = self.network.local_device(dest.ip(), now);
+                // An IPv4 one comes in on its route's device (`inet_iif`),
+                // which its local route sets (`orig_oif`).
+                let iif = if v6 {
+                    self.network.local_device(dest.ip(), now)
+                } else {
+                    dif
+                };
                 receiver.deliver_on(from, bytes, iif, &sent, arrival::Way::Loopback);
                 return Ok(bytes.len());
             }
@@ -4068,10 +4121,22 @@ impl InetSocket {
             Some(filter) => sent.filter(&filter, bytes, way, &self.host),
             None => Some(bytes.len()),
         };
-        let limit = usize::try_from(self.options().receive_buffer).unwrap_or(0);
+        let options = *self.options();
+        let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
         // A datagram from an IPv4 address goes as IPv4, to a dual-stack
         // socket too.
         let size = truesize(bytes.len(), plain(from.ip()).is_ipv4());
+        let answering = match (plain(from.ip()), sent.to.ip()) {
+            (IpAddr::V4(source), IpAddr::V4(to)) if options.pktinfo || options.receive_pktinfo => {
+                Some(self.network.answering(source, to, self.now()))
+            }
+            _ => None,
+        };
+        let arrival = Arrival {
+            to: sent.to,
+            device: iif,
+            answering,
+        };
         let mut s = self.lock();
         let Some(kept) = kept else {
             s.drops = s.drops.wrapping_add(1);
@@ -4096,6 +4161,7 @@ impl InetSocket {
             } else {
                 sent.tclass
             },
+            arrival,
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: bytes[..kept].to_vec(),
             size,
@@ -4192,13 +4258,29 @@ impl InetSocket {
             (Some((seq, from, answer)), datagram)
                 if datagram.is_none_or(|datagram| seq < datagram.seq) =>
             {
-                // The stub's answer comes as from a server one hop away.
+                // The stub's answer comes as from a server one hop away, to
+                // the socket's own address, or the loopback's.
+                let own = s.bound.map_or(0, |bound| bound.port());
+                let ip = match s.bound.map(|bound| plain(bound.ip())) {
+                    Some(ip) if !ip.is_unspecified() => ip,
+                    _ if plain(from.ip()).is_ipv4() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    _ => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                };
+                let answering = match ip {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                };
                 let answer = Datagram {
                     from,
                     seq,
                     came: None,
                     ttl: arrival::HOPS,
                     tos: 0,
+                    arrival: Arrival {
+                        to: SocketAddr::new(ip, own),
+                        device: crate::netdev::LOOPBACK_OIF,
+                        answering,
+                    },
                     size: answer.len(),
                     bytes: answer,
                 };
@@ -4226,6 +4308,7 @@ impl InetSocket {
                 came,
                 ttl,
                 tos,
+                arrival,
                 ..
             },
             answer,
@@ -4259,6 +4342,7 @@ impl InetSocket {
             came,
             ttl,
             tos,
+            arrival: Some(arrival),
             ..Received::bytes(n)
         })
     }
@@ -5502,6 +5586,8 @@ struct Received {
     ttl: u8,
     /// A datagram's type of service, or traffic class.
     tos: u8,
+    /// Where a datagram came.
+    arrival: Option<Arrival>,
 }
 impl Received {
     fn bytes(count: usize) -> Self {
@@ -5514,6 +5600,7 @@ impl Received {
             came: None,
             ttl: 0,
             tos: 0,
+            arrival: None,
         }
     }
 }
@@ -6258,6 +6345,36 @@ fn encode_address(family: Family, address: SocketAddr) -> Vec<u8> {
         }
     }
 }
+/// The `in_pktinfo` of an IPv4 datagram that came as `arrival`: its
+/// device and the address that answers it, both 0 had the socket asked for
+/// neither as it came, then its destination.
+fn pktinfo4(arrival: &Arrival) -> [u8; 12] {
+    let mut raw = [0; 12];
+    if let Some(answering) = arrival.answering {
+        raw[..4].copy_from_slice(&arrival.device.to_le_bytes());
+        raw[4..8].copy_from_slice(&answering.octets());
+    }
+    if let IpAddr::V4(to) = arrival.to.ip() {
+        raw[8..].copy_from_slice(&to.octets());
+    }
+    raw
+}
+/// The `in6_pktinfo` of a datagram that came as `arrival`: its
+/// destination, IPv4-mapped for an IPv4 one, then its device, which for an
+/// IPv4 one is `in_pktinfo`'s.
+fn pktinfo6(arrival: &Arrival) -> [u8; 20] {
+    let (ip, device) = match arrival.to.ip() {
+        IpAddr::V4(to) => (
+            to.to_ipv6_mapped(),
+            arrival.answering.map_or(0, |_| arrival.device),
+        ),
+        IpAddr::V6(to) => (to, arrival.device),
+    };
+    let mut raw = [0; 20];
+    raw[..16].copy_from_slice(&ip.octets());
+    raw[16..].copy_from_slice(&device.to_le_bytes());
+    raw
+}
 /// Writes `address` to `at` with its length at `len_at`, as
 /// `move_addr_to_user`: the length read there first (EFAULT) bounds the
 /// bytes written. Unless it is negative (EINVAL, nothing written), the full
@@ -6422,24 +6539,38 @@ pub(crate) fn dispatch(
             {
                 flags |= MSG_CTRUNC;
             }
-            // Then `IP_RECVTTL`'s TTL of an IPv4 datagram, to an IPv6 socket
-            // too, or `IPV6_RECVHOPLIMIT`'s hop limit of an IPv6 one, as an
-            // `int` (`ip_cmsg_recv_offset`, `ip6_datagram_recv_specific_ctl`).
+            // Then an IPv6 socket's `IPV6_RECVPKTINFO`, of an IPv4 datagram
+            // too (`ip6_datagram_recv_common_ctl`); then `IP_PKTINFO` of an
+            // IPv4 one, to an IPv6 socket too, and `IP_RECVTTL`'s TTL, or
+            // `IPV6_RECVHOPLIMIT`'s hop limit of an IPv6 one, as an `int`
+            // (`ip_cmsg_recv_offset`, `ip6_datagram_recv_specific_ctl`).
             if socket.datagram
                 && let Some(from) = received.from
             {
                 let v4 = plain(from.ip()).is_ipv4();
+                let mut put = |level: u32, kind: u32, value: &[u8]| {
+                    if header.control == 0
+                        || crate::sockets::put_control_at(c, &mut room, level, kind, value)
+                    {
+                        flags |= MSG_CTRUNC;
+                    }
+                };
+                let arrival = received.arrival;
+                if let Some(arrival) = arrival.filter(|_| options.receive_pktinfo)
+                    && socket.family == Family::V6
+                {
+                    put(41, 50, &pktinfo6(&arrival));
+                }
+                if let Some(arrival) = arrival.filter(|_| options.pktinfo && v4) {
+                    put(0, 8, &pktinfo4(&arrival));
+                }
                 let (wanted, level, kind) = if v4 {
                     (options.receive_ttl, 0, 2)
                 } else {
                     (options.receive_hops, 41, 52)
                 };
-                let ttl = i32::from(received.ttl).to_le_bytes();
-                if wanted
-                    && (header.control == 0
-                        || crate::sockets::put_control_at(c, &mut room, level, kind, &ttl))
-                {
-                    flags |= MSG_CTRUNC;
+                if wanted {
+                    put(level, kind, &i32::from(received.ttl).to_le_bytes());
                 }
                 // Then `IP_RECVTOS`'s type of service, a byte, or
                 // `IPV6_RECVTCLASS`'s traffic class, an `int`.
@@ -6450,11 +6581,21 @@ pub(crate) fn dispatch(
                 };
                 let tclass = i32::from(received.tos).to_le_bytes();
                 let value = if v4 { &[received.tos][..] } else { &tclass[..] };
-                if wanted
-                    && (header.control == 0
-                        || crate::sockets::put_control_at(c, &mut room, level, kind, value))
-                {
-                    flags |= MSG_CTRUNC;
+                if wanted {
+                    put(level, kind, value);
+                }
+                // Last, `IP_RECVORIGDSTADDR`'s destination of an IPv4 one, or
+                // `IPV6_RECVORIGDSTADDR`'s of an IPv6 one.
+                let wanted = if v4 {
+                    options.receive_destination
+                } else {
+                    options.receive_destination6
+                };
+                if let Some(arrival) = arrival.filter(|_| wanted) {
+                    let to = scoped(arrival.to, arrival.device);
+                    let kind = if v4 { 20 } else { 74 };
+                    let family = if v4 { Family::V4 } else { Family::V6 };
+                    put(level, kind, &encode_address(family, to));
                 }
             }
             let used = header.control_len - room.1;
@@ -6677,8 +6818,10 @@ fn receive(
 /// `ip6_datagram_send_ctl`, which check `SOL_SOCKET`'s
 /// (`__sock_cmsg_send`) and their own level's and pass over others'.
 /// `IP_TTL`, `IP_TOS`, `IPV6_HOPLIMIT` (and RFC 2292's) and `IPV6_TCLASS`
-/// (-1 as 0xff) are taken; the other types Linux knows are checked as Linux checks their
-/// lengths and do nothing more here, and one it knows not is `EINVAL`.
+/// are taken: a hop limit of -1 is the socket's, but a traffic class of -1
+/// goes as 0xff, and with no `IPV6_TCLASS` a datagram goes with 0. The
+/// other types Linux knows are checked as Linux checks their lengths and do
+/// nothing more here, and one it knows not is `EINVAL`.
 #[derive(Clone, Copy, Default)]
 struct DatagramControl {
     ttl: Option<u8>,
@@ -7083,6 +7226,28 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 return Err(Errno::EINVAL);
             }
             socket.options().receive_tclass = value != 0;
+        }
+        // `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
+        (0, 8) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().pktinfo = value != 0;
+        }
+        (0, 20) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().receive_destination = value != 0;
+        }
+        // `IPV6_RECVPKTINFO` and `IPV6_RECVORIGDSTADDR`, of an `int`.
+        (41, 49 | 74) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            if name == 49 {
+                options.receive_pktinfo = value != 0;
+            } else {
+                options.receive_destination6 = value != 0;
+            }
         }
         // `IPV6_RECVHOPLIMIT`, of an `int`.
         (41, 51) if socket.family == Family::V6 => {
@@ -7628,6 +7793,10 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (41, 51) if socket.family == Family::V6 => i32::from(options.receive_hops),
                 (0, 13) => i32::from(options.receive_tos),
                 (41, 66) if socket.family == Family::V6 => i32::from(options.receive_tclass),
+                (0, 8) => i32::from(options.pktinfo),
+                (0, 20) => i32::from(options.receive_destination),
+                (41, 49) if socket.family == Family::V6 => i32::from(options.receive_pktinfo),
+                (41, 74) if socket.family == Family::V6 => i32::from(options.receive_destination6),
                 // `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP` and
                 // `IP_MULTICAST_ALL`.
                 (0, 33) => i32::from(options.multicast_ttl),
@@ -7945,6 +8114,44 @@ mod tests {
         m.extend(data);
         m.resize((16 + data.len()).next_multiple_of(8), 0);
         m
+    }
+    #[test]
+    fn where_a_datagram_came_is_given_as_linux_gives_it() {
+        let to: SocketAddr = "10.0.0.255:5000".parse().unwrap();
+        let prepared = Arrival {
+            to,
+            device: 3,
+            answering: Some(Ipv4Addr::new(10, 0, 0, 2)),
+        };
+        assert_eq!(
+            pktinfo4(&prepared),
+            [3, 0, 0, 0, 10, 0, 0, 2, 10, 0, 0, 255]
+        );
+        let mut mapped = [0; 20];
+        mapped[10..16].copy_from_slice(&[0xff, 0xff, 10, 0, 0, 255]);
+        mapped[16] = 3;
+        assert_eq!(pktinfo6(&prepared), mapped);
+        // Neither option as it came: no device, no answering address.
+        let unprepared = Arrival {
+            answering: None,
+            ..prepared
+        };
+        assert_eq!(
+            pktinfo4(&unprepared),
+            [0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 255]
+        );
+        mapped[16] = 0;
+        assert_eq!(pktinfo6(&unprepared), mapped);
+        // An IPv6 one's device is always its own.
+        let six = Arrival {
+            to: "[::1]:5000".parse().unwrap(),
+            device: 1,
+            answering: None,
+        };
+        let mut raw = [0; 20];
+        raw[15] = 1;
+        raw[16] = 1;
+        assert_eq!(pktinfo6(&six), raw);
     }
     #[test]
     fn a_datagram_s_control_messages_are_read_as_linux_reads_them() {

@@ -6579,8 +6579,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
-    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、
-    `IPV6_RECVTCLASS`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、`IP_RECVORIGDSTADDR`、
+    `IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、`IPV6_RECVPKTINFO`、
+    `IPV6_RECVORIGDSTADDR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -6590,7 +6591,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に
     切ります。DNS の代わりの答えは 64 を伴います。続けて、`IP_RECVTOS` があると IPv4 のものは
     サービス種別（`IP_TOS`、1 バイト）を、`IPV6_RECVTCLASS` があると IPv6 のものはトラフィック
-    クラス（`IPV6_TCLASS`、`int`）を伴います。データグラムの `sendmsg` は、`udp_sendmsg` と
+    クラス（`IPV6_TCLASS`、`int`）を伴います。データグラムの届き先は TTL より前に伴います。
+    IPv6 のソケットの `IPV6_RECVPKTINFO` は `IPV6_PKTINFO` で宛先（IPv4 のものは IPv4 射影
+    アドレス）とデバイスを、続けて `IP_PKTINFO` は IPv4 のものの `in_pktinfo` で、デバイス、
+    答えるアドレス（宛先。ブロードキャストやグループへのものは送り手へ戻る経路の送信元）、
+    宛先を渡します。デバイスは届いたデバイスで、IPv4 のものがこの名前空間のアドレスに
+    送られたときは、そのアドレスのデバイスです。どちらのオプションもないあいだに届いた IPv4 の
+    ものは、`ipv4_pktinfo_prepare` と同じく、デバイスも答えるアドレスも 0 です。最後に
+    `IP_RECVORIGDSTADDR` と `IPV6_RECVORIGDSTADDR` は宛先とポートを `sockaddr_in`
+    （`IP_ORIGDSTADDR`）か `sockaddr_in6`（`IPV6_ORIGDSTADDR`。リンクローカルのものはデバイスを
+    スコープ ID に）で渡します。データグラムの `sendmsg` は、`udp_sendmsg` と
     `udpv6_sendmsg` と同じく、アドレスの確かめとソケットのポートのあとで制御メッセージを読みます。
     まず各メッセージの長さを `CMSG_OK` と同じく、`SOL_UDP` のもの（`UDP_SEGMENT` だけ）を確かめ、
     続いて宛先のファミリー（IPv4 射影アドレスは IPv4）によって、`IP_TTL`（`int` で 1 から 255）と

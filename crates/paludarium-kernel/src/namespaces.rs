@@ -221,8 +221,11 @@ impl TimeOffsets {
     pub(crate) fn get(&self) -> (i64, i64) {
         *self.values.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// Freezes the offsets, as a task enters the namespace.
+    /// Freezes the offsets, as a task enters the namespace. It takes the
+    /// offsets' lock, so a `set` that has already checked `frozen` finishes
+    /// first and none can follow.
     pub(crate) fn freeze(&self) {
+        let _values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
         self.frozen.store(true, Ordering::SeqCst);
     }
     /// Sets the offsets `change` gives from the ones there are, unless a

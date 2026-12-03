@@ -121,6 +121,27 @@ mod linux {
         }
     }
 
+    /// The host's IPv6 neighbour table as `/proc/net/stat/ndisc_cache` tells
+    /// it, summed over its CPUs' lines: its entries, in every namespace,
+    /// and how many times it was forced to collect them (`neigh_forced_gc`),
+    /// which deletes any namespace's unused `NUD_NOARP` and multicast
+    /// neighbours. None where it cannot be read.
+    fn ndisc_cache() -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string("/proc/net/stat/ndisc_cache").ok()?;
+        let mut lines = text.lines();
+        let names: Vec<&str> = lines.next()?.split_whitespace().collect();
+        let entries = names.iter().position(|&n| n == "entries")?;
+        let forced = names.iter().position(|&n| n == "forced_gc_runs")?;
+        let mut runs = 0;
+        let mut count = None;
+        for line in lines {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            count = Some(u64::from_str_radix(fields.get(entries)?, 16).ok()?);
+            runs += u64::from_str_radix(fields.get(forced)?, 16).ok()?;
+        }
+        Some((count?, runs))
+    }
+
     fn case(test: &str, mode: &str, binary: &str, as_root: bool) {
         static FIXTURE: Mutex<()> = Mutex::new(());
         let _fixture = FIXTURE
@@ -200,6 +221,11 @@ mod linux {
             // as a shell's `&` job does, and SIGPIPE: through `sh`'s
             // `trap ''`, which `exec` keeps, natively, and from the host
             // emulated.
+            // A diagnosis, compared with nothing: whether the host's IPv6
+            // neighbour table was forced to collect while Linux ran the case
+            // whose own multicast neighbours that would delete.
+            let watched = mode == "veth-ipv6-own-neighbours";
+            let before = watched.then(ndisc_cache).flatten();
             let native = if mode == "ignored-start" {
                 let mut sh = vec![
                     "-c".to_owned(),
@@ -216,6 +242,12 @@ mod linux {
             } else {
                 run_native_within(&program, binary, &args, limit).unwrap()
             };
+            if watched {
+                eprintln!(
+                    "{mode}: ndisc_cache (entries, forced_gc_runs) before {before:?}, after {:?}",
+                    ndisc_cache()
+                );
+            }
             let bytes = std::fs::read(&program).unwrap();
             let config = Config::new(
                 format!("/{binary}"),

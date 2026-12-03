@@ -16929,6 +16929,94 @@ fn chroot_keeps_paths_to_the_new_root() {
     let p = s(&mut f, 0, b"/none");
     assert_eq!(f.ret(161, &[p]), errno(Errno::ENOENT));
 }
+/// `/proc` and `/dev` may be the root, as any directory may be on Linux:
+/// below it are the generated files, found by their paths from there, `..`
+/// stops at it, and `/proc/<pid>/mountinfo` lists only the mounts under
+/// it. A directory deeper in them (`/dev/pts`, `/proc/self`, `/proc/sys`)
+/// is `ENOENT` (a limitation the guide lists), where Linux makes it the
+/// root.
+#[test]
+fn chroot_into_proc_and_dev_finds_their_files() {
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let bytes = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let read = |f: &mut Fixture, dir: u64, path: &[u8]| -> Result<Vec<u8>, u64> {
+        let p = s(f, 0, path);
+        let fd = f.ret(257, &[dir, p, 0, 0]);
+        if (fd as i64) < 0 {
+            return Err(fd);
+        }
+        let n = f.ret(0, &[fd, DATA + 0x1000, 0x1000]);
+        f.ret(3, &[fd]);
+        Ok(bytes(f, n))
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = bytes(f, n);
+        out.pop();
+        out
+    };
+    let here = (-100i32) as u64;
+    for (root, listed_name, inside, outside) in [
+        (
+            &b"/dev"[..],
+            &b"null"[..],
+            &b"/null"[..],
+            &b"/self/status"[..],
+        ),
+        (b"/proc", b"self", b"/self/status", b"/null"),
+    ] {
+        let mut f = fixture();
+        let p = s(&mut f, 0, b"/proc/self");
+        let own = f.ret(2, &[p, 0o200_000, 0]);
+        let p = s(&mut f, 0, root);
+        assert_eq!(f.ret(161, &[p]), 0);
+        // The working directory stayed outside the new root.
+        assert_eq!(cwd(&mut f), b"(unreachable)/");
+        let p = s(&mut f, 0, b"/..");
+        assert_eq!(f.ret(80, &[p]), 0);
+        assert_eq!(cwd(&mut f), b"/");
+        assert!(read(&mut f, here, inside).is_ok());
+        assert!(read(&mut f, here, &[b"/../..", inside].concat()).is_ok());
+        assert_eq!(read(&mut f, here, outside), Err(errno(Errno::ENOENT)));
+        // The root's own directory lists its names.
+        let p = s(&mut f, 0, b"/");
+        let fd = f.ret(2, &[p, 0o200_000, 0]);
+        let n = f.ret(217, &[fd, DATA + 0x1000, 0x1000]);
+        let listed = bytes(&mut f, n);
+        let entry = [listed_name, b"\0"].concat();
+        assert!(listed.windows(entry.len()).any(|w| w == entry));
+        // Its root reads as `/`, and its mount table is what is below it.
+        let p = s(&mut f, 0x400, b"root");
+        let n = f.ret(267, &[own, p, DATA + 0x1000, 256]);
+        assert_eq!(bytes(&mut f, n), b"/");
+        let table = read(&mut f, own, b"mountinfo").unwrap();
+        let points: Vec<&[u8]> = table
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split(|&b| b == b' ').nth(4).unwrap())
+            .collect();
+        let expected: &[&[u8]] = if root == b"/dev" {
+            &[b"/", b"/shm"]
+        } else {
+            &[b"/"]
+        };
+        assert_eq!(points, expected);
+    }
+    for deeper in [&b"/dev/pts"[..], b"/proc/self", b"/proc/sys"] {
+        let mut f = fixture();
+        let p = s(&mut f, 0, deeper);
+        assert_eq!(f.ret(161, &[p]), errno(Errno::ENOENT));
+    }
+}
 /// A `..` that climbs above the root as written goes up from the target of
 /// the symbolic link before it, and a walk that ends early ends there, as
 /// Linux's `link_path_walk` does.

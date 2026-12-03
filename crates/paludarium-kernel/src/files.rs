@@ -6917,11 +6917,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
+            // `/proc` and `/dev` may be the root, as any directory may on
+            // Linux: the generated files are found below it by their own
+            // paths. A directory deeper in them (`/dev/pts`, `/proc/self`)
+            // has no place in the file system to keep to (`ENOENT`, a
+            // limitation the guide lists).
             let root = resolved(c.files, &p).ok_or(Errno::ENOENT)?;
-            // The generated `/proc` and `/dev` are no filesystem to keep to.
-            if root == b"/proc" || generated(&root) {
-                return Err(Errno::EINVAL);
-            }
             c.files.set_root(root)?;
             Ok(0)
         }

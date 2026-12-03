@@ -291,11 +291,13 @@ verified.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
-- **Roots of their own, in part**: `chroot` into the generated `/proc` or
-  `/dev` (or a directory in them) gives `EINVAL`, where Linux makes it the
-  root. The new root's `/proc` or `/dev` shows the generated files only
-  through a proc file system mounted there or a bind mount of `/proc` or
-  `/dev` (or a directory in them) made onto it before. In a path that climbs above the root as written,
+- **Roots of their own, in part**: `chroot` into a directory deeper in the
+  generated `/proc` or `/dev` (such as `/dev/pts`, `/proc/self` or
+  `/proc/sys`) gives `ENOENT`, where Linux makes it the root; `/proc` and
+  `/dev` themselves may be the root. Another root's `/proc` or `/dev` shows
+  the generated files only through a proc file system mounted there or a
+  bind mount of `/proc` or `/dev` (or a directory in them) made onto it
+  before. In a path that climbs above the root as written,
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
@@ -311,10 +313,10 @@ verified.
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
   Only the modification time is kept: their `stat`, like every file's
   here, shows access and change times of 0, where Linux keeps the access
-  time given and sets the change time to the time of each change. A new mode or owner of
-  `/proc` or `/proc`'s system-wide files, which only root may give these
-  files of root's, is `EPERM`, where Linux keeps it, and times set on them
-  are not kept: their `stat` shows the times they had.
+  time given and sets the change time to the time of each change. A new
+  mode or owner of `/proc` or `/proc`'s system-wide files, which only root
+  may give these files of root's, is `EPERM`, where Linux keeps it, and
+  times set on them are not kept: their `stat` shows the times they had.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be

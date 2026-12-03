@@ -17308,6 +17308,40 @@ static int chroot_exec_case(void) {
     printf("exec /proc=%d\n", access("/proc/self", F_OK) ? errno : 0);
     return 0;
 }
+/* A root in the generated /proc or /dev, as any directory may be one: a
+   child in a user namespace of its own (CAP_SYS_CHROOT) chroots there and
+   finds the files below it from that root, `..` stopping at it. `name` is
+   a file found there, `other` one of the other directory, which is not. */
+static void cr_generated(const char *root, const char *name, const char *other) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(90);
+        int proc = open("/proc/self", O_RDONLY | O_DIRECTORY);
+        long rooted = cr_call(root);
+        printf("%s: chroot=%ld\n", root, rooted);
+        if (rooted) _exit(89);
+        cr_link("  own root", proc, "root");
+        close(proc);
+        printf("  chdir=%d", chdir("/..") ? errno : 0);
+        char up[64];
+        snprintf(up, sizeof up, "/../..%s", name);
+        printf(" %s=%d %s=%d %s=%d\n", name, access(name, R_OK) ? errno : 0, up,
+               access(up, R_OK) ? errno : 0, other, access(other, F_OK) ? errno : 0);
+        cr_cwd("  root");
+        /* The root's own directory lists the name. */
+        DIR *dir = opendir("/");
+        int listed = 0;
+        for (struct dirent *e; dir && (e = readdir(dir));)
+            listed |= !strncmp(e->d_name, name + 1, strcspn(name + 1, "/")) &&
+                      e->d_name[strcspn(name + 1, "/")] == 0;
+        if (dir) closedir(dir);
+        printf("  listed=%d\n", listed);
+        _exit(0);
+    }
+    printf("%s: status=%d\n", root, reaped(child));
+}
 static int chroot_case(const char *self) {
     if (!mkdtemp(cr_base)) return 93;
     chmod(cr_base, 0755);
@@ -17463,6 +17497,8 @@ static int chroot_case(const char *self) {
     snprintf(path, sizeof path, "%s/f", cr_base);
     unlink(path);
     printf("cleaned=%d\n", rmdir(cr_base) == 0);
+    cr_generated("/proc", "/self/status", "/null");
+    cr_generated("/dev", "/null", "/self/status");
     return 0;
 }
 

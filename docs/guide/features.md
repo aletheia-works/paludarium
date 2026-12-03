@@ -2799,9 +2799,11 @@ kernel.
   from the root, or, when it is not under the root, its path from the
   machine's root after `(unreachable)`. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
-  goes back to the machine's root. The generated `/proc` and `/dev` are under
-  another root only where a bind mount of them or a proc file system
-  mounted there puts them.
+  goes back to the machine's root. `/proc` and `/dev` may themselves be the
+  root, as any directory may on Linux: below it are the generated files,
+  `..` stops at it, and `/proc/<pid>/mountinfo` lists only the mounts under
+  it. The generated `/proc` and `/dev` are under another root only where a
+  bind mount of them or a proc file system mounted there puts them.
 
 - `mount` mounts a new tmpfs on a directory of the caller's mount namespace,
   after Linux's checks in Linux's order: the type, the source and the

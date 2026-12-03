@@ -236,10 +236,16 @@ CI's own records, so anyone can check it:
    `differential-jit` job on main passed (`ci.yml`, which runs on each push to
    main that changes Rust), and so did every night's Debian comparison with
    the JIT (the `jit` run of `distro-programs.yml`), with every case giving
-   native Linux's result. One failure starts the count again. The two
-   complement each other: the first compiles every block the first time it
-   runs, over [most of the differential tests](./quality#the-native-jit); the
-   second uses the default threshold, over Debian's real programs.
+   native Linux's result. One failure starts the count again, unless it also
+   happens without the JIT: a failure does not count when the same case fails
+   in the same run without the JIT, that is in the `differential` job of the
+   same `ci.yml` run, or in the `interpreter` run of the same night's
+   `distro-programs.yml`. Each job's log names the case on its `FAILED` or
+   `DIFF` line, so the two logs show whether it is the same case. The
+   `differential-jit` job and the Debian comparison complement each other: the
+   first compiles every block the first time it runs, over
+   [most of the differential tests](./quality#the-native-jit); the second uses
+   the default threshold, over Debian's real programs.
 2. **Fuzzing.** The nightly `jit_native` fuzz target, which compares compiled
    code with the interpreter for arbitrary instruction bytes, found nothing in
    each of those 14 nights. The target exists already, so no new one is needed.

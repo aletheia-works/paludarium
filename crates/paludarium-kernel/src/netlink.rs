@@ -1408,6 +1408,7 @@ impl NetlinkSocket {
             // when the change then fails.
             RTM_NEWNEIGH | RTM_DELNEIGH if !matches!(family, AF_BRIDGE | AF_MCTP) => {
                 let (events, result) = change_neighbour(&self.network, header, payload, now);
+                self.network.send_waiting(&events);
                 notices.extend(told(events, header.seq, port, false, false, now));
                 result.map(|()| false)
             }

@@ -1678,10 +1678,38 @@ impl Network {
     /// out is ([`Self::addresses_at`]).
     fn later(&self, events: Vec<crate::interface::Event>) {
         if !events.is_empty() {
+            self.send_waiting(&events);
             self.expired
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(events);
+        }
+    }
+    /// The datagrams that wait for a neighbour `events` tell has resolved
+    /// go, in the order they were sent, as `__neigh_update` sends what
+    /// waits for one that becomes valid: what becomes of it later, as its
+    /// deletion, changes nothing for them. Called with no socket's state,
+    /// nor this namespace's addresses, locked.
+    pub(crate) fn send_waiting(&self, events: &[crate::interface::Event]) {
+        for event in events {
+            let crate::interface::Event::NewNeighbour(n) = event else {
+                continue;
+            };
+            if n.state & crate::interface::NUD_VALID == 0 {
+                continue;
+            }
+            let neighbour = (n.index, n.ip);
+            let resolved: Vec<Unreached> = self
+                .unreached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extract_if(.., |u| u.neighbour == neighbour)
+                .collect();
+            for u in resolved {
+                if let Some(socket) = u.socket.upgrade() {
+                    socket.send_resolved(u.out);
+                }
+            }
         }
     }
     /// A packet goes out through the loopback to `to` at the host's
@@ -2457,19 +2485,28 @@ impl Flow {
         }
     }
 }
-/// A datagram from `from` to `to` that waits for its neighbour until `at`,
-/// when that gives up (`neigh_invalidate`), with as much of it as ICMP's
-/// error holds.
+/// A unicast datagram out through the veth end `index`, as its socket
+/// sent it, to go as [`Network::reach`] finds its neighbour
+/// ([`InetSocket::unicast_out`]).
+struct Out {
+    index: i32,
+    from: SocketAddr,
+    to: SocketAddr,
+    bytes: Vec<u8>,
+    flow: Flow,
+    sent: arrival::Sent,
+    own_mac: [u8; 6],
+    mtu: usize,
+    v6: bool,
+}
+/// A datagram that waits for its neighbour until `at`, when that gives up
+/// (`neigh_invalidate`), or goes once that resolves (`__neigh_update`).
 struct Unreached {
     socket: Weak<InetSocket>,
     at: u64,
     /// The veth end and address of the neighbour it waits for.
     neighbour: (i32, IpAddr),
-    /// Its whole length, of which `bytes` may be the first part.
-    len: usize,
-    from: IpAddr,
-    to: SocketAddr,
-    bytes: Vec<u8>,
+    out: Out,
 }
 /// How many bytes of datagrams wait for one neighbour at most
 /// (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go past it.
@@ -3132,21 +3169,93 @@ impl InetSocket {
         drop(s);
         self.report_error();
     }
-    /// The datagram of `bytes` from `from` to `to` waits for its
-    /// `neighbour` until `at`, when that gives up and ICMP's host
-    /// unreachable comes back for it ([`Self::deliver_unreached`]). The
-    /// oldest that wait for that neighbour are dropped, with no error,
-    /// past [`UNRESOLVED_BYTES`] of them (`__neigh_event_send`), and those
-    /// of sockets gone are forgotten.
-    fn wait_for_neighbour(
-        &self,
-        at: u64,
-        neighbour: (i32, IpAddr),
-        from: IpAddr,
-        to: SocketAddr,
-        bytes: &[u8],
-    ) {
-        let room = icmp_room(to.is_ipv4());
+    /// What becomes of the unicast datagram `out` as `reach` finds its
+    /// neighbour: one nobody answers for waits for it, and is dropped unsent
+    /// once that gives up ([`Self::wait_for_neighbour`]); one dropped where
+    /// it comes, or as it goes without the carrier, is counted as sent;
+    /// else it comes to the socket that takes it there, or ICMP's port
+    /// unreachable comes back where answers come.
+    fn unicast_out(&self, out: Out, reach: Reach) {
+        let (there, answer) = match reach {
+            Reach::Answered(there, answer) => (there, Some(answer)),
+            Reach::OneWay(there) => (there, None),
+            Reach::Unanswered(gives_up) => {
+                if let Some((at, hop)) = gives_up
+                    && self.now().is_some()
+                {
+                    self.wait_for_neighbour(at, (out.index, hop), out);
+                }
+                return;
+            }
+            Reach::Dropped => {
+                let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+                self.network.send_out(out.index, &frames);
+                return;
+            }
+        };
+        let Out {
+            index,
+            from,
+            to,
+            ref bytes,
+            flow,
+            ref sent,
+            own_mac,
+            mtu,
+            v6,
+        } = out;
+        let peer_index = self.network.peer_index(index);
+        self.network
+            .count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
+        let receiver = there.ports(true).receiver(to, from, peer_index);
+        // ICMP's port unreachable comes back, where answers come, through
+        // the peer's neighbour of `from`, out through the end its route
+        // takes, routed with the datagram it tells of
+        // (`icmp_route_lookup`, `icmp6_send`).
+        if receiver.is_none()
+            && let Some(answer) = &answer
+        {
+            let keys = crate::multipath::Flow {
+                packet: true,
+                socket_hash: flow.socket_hash,
+                label: flow.label,
+                ..crate::multipath::Flow::socket(FLOW_UDP, from.port(), to.port())
+            };
+            there.reply(answer, from.ip(), to.ip(), keys, self.now());
+            let icmp = frames::unreachable(v6, bytes.len(), frames::ETHERNET);
+            there.count(answer.index, &[icmp]);
+        }
+        match receiver {
+            Some(receiver) => {
+                let way = arrival::Way::Veth {
+                    index: peer_index,
+                    src: own_mac,
+                    dst: there.veth_link(peer_index as i32).0,
+                    mtu,
+                };
+                receiver.deliver_on(from, bytes, peer_index, sent, way);
+            }
+            None if answer.is_some() => {
+                self.unreachable(Unreachable::Port, to, bytes, index as u32);
+            }
+            None => {}
+        }
+    }
+    /// The datagram `out`, whose neighbour has resolved while it waited,
+    /// goes now ([`Network::send_waiting`]).
+    fn send_resolved(&self, out: Out) {
+        let reach =
+            self.network
+                .reach(out.index, out.from.ip(), out.to.ip(), &out.flow, self.now());
+        self.unicast_out(out, reach);
+    }
+    /// The datagram `out` waits for its `neighbour` until `at`, when that
+    /// gives up and ICMP's host unreachable comes back for it
+    /// ([`Self::deliver_unreached`]), unless that resolves first
+    /// ([`Network::send_waiting`]). The oldest that wait for that neighbour
+    /// are dropped, with no error, past [`UNRESOLVED_BYTES`] of them
+    /// (`__neigh_event_send`), and those of sockets gone are forgotten.
+    fn wait_for_neighbour(&self, at: u64, neighbour: (i32, IpAddr), out: Out) {
         let mut unreached = self
             .network
             .unreached
@@ -3156,22 +3265,19 @@ impl InetSocket {
         let mut waiting: usize = unreached
             .iter()
             .filter(|u| u.neighbour == neighbour)
-            .map(|u| u.len)
+            .map(|u| u.out.bytes.len())
             .sum();
-        while waiting + bytes.len() > UNRESOLVED_BYTES {
+        while waiting + out.bytes.len() > UNRESOLVED_BYTES {
             let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
                 break;
             };
-            waiting -= unreached.remove(oldest).len;
+            waiting -= unreached.remove(oldest).out.bytes.len();
         }
         unreached.push(Unreached {
             socket: Weak::clone(&self.this),
             at,
             neighbour,
-            len: bytes.len(),
-            from: plain(from),
-            to,
-            bytes: bytes[..bytes.len().min(room)].to_vec(),
+            out,
         });
         drop(unreached);
         self.try_at(self.next_unreached().unwrap_or(at));
@@ -3191,10 +3297,8 @@ impl InetSocket {
     /// The datagrams whose neighbour has given up are dropped, each in the
     /// order they went with ICMP's host unreachable back to its socket
     /// from this namespace, through its loopback (`ipv4_link_failure`,
-    /// `ndisc_error_report`): with the loopback down it never comes. One
-    /// whose neighbour resolved meanwhile, as from the peer's own request
-    /// or one added, has no error, and is lost, where Linux sends it then.
-    /// Run at their times ([`Due`]), with no socket's state locked.
+    /// `ndisc_error_report`): with the loopback down it never comes. Run
+    /// at their times ([`Due`]), with no socket's state locked.
     fn deliver_unreached(&self) {
         let Some(now) = self.now() else { return };
         let failed: Vec<Unreached> = self
@@ -3206,16 +3310,11 @@ impl InetSocket {
             .collect();
         let back = self.network.is_up();
         for u in failed {
-            let (index, hop) = u.neighbour;
-            let resolved = self.network.addresses_at(Some(now)).neigh_valid(index, hop);
-            if back
-                && !resolved
-                && let Some(socket) = u.socket.upgrade()
-            {
+            if back && let Some(socket) = u.socket.upgrade() {
                 socket.unreachable(
-                    Unreachable::Host(u.from),
-                    u.to,
-                    &u.bytes,
+                    Unreachable::Host(plain(u.out.from.ip())),
+                    u.out.to,
+                    &u.out.bytes,
                     crate::netdev::LOOPBACK_OIF,
                 );
             }
@@ -4235,71 +4334,21 @@ impl InetSocket {
                 return Ok(bytes.len());
             }
             drop(s);
-            let (there, answer) =
-                match self
-                    .network
-                    .reach(index, from.ip(), to.ip(), &flow, self.now())
-                {
-                    Reach::Answered(there, answer) => (there, Some(answer)),
-                    Reach::OneWay(there) => (there, None),
-                    // It waits for its neighbour, and is dropped unsent once
-                    // that gives up.
-                    Reach::Unanswered(gives_up) => {
-                        if let Some((at, hop)) = gives_up
-                            && self.now().is_some()
-                        {
-                            let neighbour = (index, hop);
-                            self.wait_for_neighbour(at, neighbour, from.ip(), plain_to, bytes);
-                        }
-                        return Ok(bytes.len());
-                    }
-                    // Sent, and dropped where it comes; or, without the
-                    // carrier, dropped as it goes.
-                    Reach::Dropped => {
-                        let frames = frames::udp(v6, bytes.len(), mtu, frames::ETHERNET);
-                        self.network.send_out(index, &frames);
-                        return Ok(bytes.len());
-                    }
-                };
-            let peer_index = self.network.peer_index(index);
-            self.network
-                .count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
-            let receiver =
-                there
-                    .ports(true)
-                    .receiver(plain_to, from, self.network.peer_index(index));
-            // ICMP's port unreachable comes back, where answers come, through
-            // the peer's neighbour of `from`, out through the end its route
-            // takes, routed with the datagram it tells of
-            // (`icmp_route_lookup`, `icmp6_send`).
-            if receiver.is_none()
-                && let Some(answer) = &answer
-            {
-                let keys = crate::multipath::Flow {
-                    packet: true,
-                    socket_hash: flow.socket_hash,
-                    label: flow.label,
-                    ..crate::multipath::Flow::socket(FLOW_UDP, from.port(), to.port())
-                };
-                there.reply(answer, from.ip(), to.ip(), keys, self.now());
-                let icmp = frames::unreachable(v6, bytes.len(), frames::ETHERNET);
-                there.count(answer.index, &[icmp]);
-            }
-            match receiver {
-                Some(receiver) => {
-                    let way = arrival::Way::Veth {
-                        index: peer_index,
-                        src: own_mac,
-                        dst: there.veth_link(peer_index as i32).0,
-                        mtu,
-                    };
-                    receiver.deliver_on(from, bytes, peer_index, &sent, way);
-                }
-                None if answer.is_some() => {
-                    self.unreachable(Unreachable::Port, plain_to, bytes, index as u32);
-                }
-                None => {}
-            }
+            let reach = self
+                .network
+                .reach(index, from.ip(), to.ip(), &flow, self.now());
+            let out = Out {
+                index,
+                from,
+                to: plain_to,
+                bytes: bytes.to_vec(),
+                flow,
+                sent,
+                own_mac,
+                mtu,
+                v6,
+            };
+            self.unicast_out(out, reach);
             return Ok(bytes.len());
         }
         if let Dest::Here(dest) = route {

@@ -3639,7 +3639,10 @@ kernel.
     datagram, as one to a loopback address, which `arp_process` takes no
     request for, waits and is dropped then, each that waited bringing
     ICMP's host unreachable back over the loopback, which only a socket
-    that asked for `IP_RECVERR` learns of (below). A connection or datagram from a
+    that asked for `IP_RECVERR` learns of (below). Where its neighbour
+    resolves first, as the peer's request from that address teaches it or
+    a neighbour added makes it, the datagrams that wait go then, with no
+    error, whatever becomes of that neighbour after (`__neigh_update`). A connection or datagram from a
     loopback address out through an end is `EINVAL`, and a route lookup
     of one too (`__mkroute_output`); where no address of a scope to fit is there
     (`inet_select_addr`), it leaves from 0.0.0.0, which ARP asks from too

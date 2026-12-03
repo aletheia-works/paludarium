@@ -217,15 +217,15 @@ mod linux {
             } else {
                 TIMEOUT
             };
-            // The ignored-start case starts with SIGINT and SIGQUIT ignored,
-            // as a shell's `&` job does, and SIGPIPE: through `sh`'s
-            // `trap ''`, which `exec` keeps, natively, and from the host
-            // emulated.
             // A diagnosis, compared with nothing: whether the host's IPv6
             // neighbour table was forced to collect while Linux ran the case
             // whose own multicast neighbours that would delete.
             let watched = mode == "veth-ipv6-own-neighbours";
             let before = watched.then(ndisc_cache).flatten();
+            // The ignored-start case starts with SIGINT and SIGQUIT ignored,
+            // as a shell's `&` job does, and SIGPIPE: through `sh`'s
+            // `trap ''`, which `exec` keeps, natively, and from the host
+            // emulated.
             let native = if mode == "ignored-start" {
                 let mut sh = vec![
                     "-c".to_owned(),

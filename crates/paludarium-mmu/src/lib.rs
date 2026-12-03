@@ -3867,7 +3867,9 @@ impl AddressSpaceData {
     }
     /// Whether KSM may merge the pages of `m` (Linux's `ksm_compatible`):
     /// not shared memory, memory core mm does not back ([`Self::special`]),
-    /// hugetlbfs's, or droppable memory.
+    /// hugetlbfs's, or droppable memory. Its start is enough to look at, as
+    /// a mapping's memory is attached for the whole of it and a split
+    /// copies it with the mapping.
     fn ksm_compatible(&self, m: &Mapping) -> bool {
         let at = m.start.0;
         self.shared_at(at).is_none()

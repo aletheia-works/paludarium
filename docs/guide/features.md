@@ -4860,7 +4860,11 @@ kernel.
   open took, as they are at each read; a process that has ended,
   until it is reaped, has them, but they open as `EINVAL`, and so do a
   process's when its leader ended before its other threads, whose own
-  under `task/<tid>` still open. Each file system has its own `st_dev`, as
+  under `task/<tid>` still open. `/proc/<pid>/mountstats` (0400, the
+  process's only) has a line for each of the same mounts, as Linux's
+  `show_vfsstat` writes it: `device`, the source, `mounted on`, the mount
+  point and `with fstype`, the type, as `mounts` shows them, with no
+  statistics, which only NFS gives. Each file system has its own `st_dev`, as
   its mounts' lines in `mountinfo` say, so `df` lists every file system. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
@@ -4929,7 +4933,7 @@ kernel.
   (`ELOOP`), and `O_PATH | O_NOFOLLOW` opens the link itself, which reads
   as the PID of the process reading it and names itself `/proc/self`; then
   `/proc/self/status`, `stat`, `statm`, `cmdline`, `environ`, `auxv`,
-  `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
+  `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`, `mountstats`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
@@ -5062,13 +5066,13 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `mountstats` (0400), `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
   reaped, whatever a mounted host `/proc` holds. `task` lists the threads of
   the process, and `/proc/<pid>/task/<tid>` (the reader's own threads too)
-  has the same files but `task`, `map_files`, `coredump_filter`, `timers`, `timerslack_ns` and `timens_offsets`, and
+  has the same files but `task`, `map_files`, `coredump_filter`, `mountstats`, `timers`, `timerslack_ns` and `timens_offsets`, and
   `children` too, of that thread: its name, its signal masks,
   its ID as `Pid` with the process's as `Tgid`, its own credentials (the
   process's `status`, `/proc/self/status` too, shows the leader's, as Linux's

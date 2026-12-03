@@ -4127,7 +4127,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   読むたびにそのときの中身で見せます。終わったプロセスは、回収されるまで
   これらのファイルを持ちますが、開くと `EINVAL` です。ほかのスレッドより先に終わった
   リーダーのプロセスのもの（`/proc/<pid>/mountinfo`）も、開くと `EINVAL` です。残った
-  スレッドの `task/<tid>` のものは開けます。
+  スレッドの `task/<tid>` のものは開けます。`/proc/<pid>/mountstats`（0400、プロセスだけが
+  持ちます）は、Linux の `show_vfsstat` と同じく同じマウントを 1 行ずつ、`device`、ソース、
+  `mounted on`、マウントポイント、`with fstype`、種類の順に、`mounts` と同じ書き方で
+  示します。統計は NFS だけが出すので付けません。
   ファイルシステムごとに `mountinfo` のマウントの行と同じ `st_dev` を持つので、
   `df` はどのファイルシステムも表示します。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
@@ -4186,7 +4189,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リンクをたどり、`O_NOFOLLOW` はたどらず `ELOOP` です。`O_PATH | O_NOFOLLOW` は
   リンクそのものを開き、読んだプロセスの PID を読み、自分を `/proc/self` と
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
-  `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
+  `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`mountstats`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
   `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
@@ -4293,12 +4296,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`mountstats`（0400）、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`、`timens_offsets`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`mountstats`、`timers`、`timerslack_ns`、`timens_offsets`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の

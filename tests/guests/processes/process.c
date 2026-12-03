@@ -20013,6 +20013,143 @@ static int prctl_memory_merge_case(const char *self) {
     merge_show("end");
     return 0;
 }
+/* The proc-mountstats case: /proc/<pid>/mountstats, a line for each mount
+   as Linux's show_vfsstat writes it, "device <source> mounted on <path>
+   with fstype <type>", of the same mounts, sources, escaped paths and
+   types as mounts shows, with no statistics but NFS's. It is the
+   process's only (no thread has it), 0400 and its owner's, so nobody
+   reads a dumpable process of its own but not root's. A child in a mount
+   namespace of its own shows its own mount; an ended child's is EINVAL.
+   Native and emulated mounts differ, so the case prints only how the two
+   files agree. The case runs as root. */
+static char ms_text[2][1 << 16];
+static int ms_read(const char *path, int slot) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    long total = 0, n;
+    while (total < (long)sizeof ms_text[slot] - 1 &&
+           (n = read(fd, ms_text[slot] + total, sizeof ms_text[slot] - 1 - (size_t)total)) > 0)
+        total += n;
+    close(fd);
+    ms_text[slot][total] = 0;
+    return (int)total;
+}
+/* How the mountstats of `pid` ("self" or a number) agrees with its
+   mounts: the lines, and those whose device, path and type differ. */
+static void ms_compare(const char *label, const char *pid) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%s/mountstats", pid);
+    int stats = ms_read(path, 0);
+    snprintf(path, sizeof path, "/proc/%s/mounts", pid);
+    int mounts = ms_read(path, 1);
+    if (stats < 0 || mounts < 0) {
+        printf("%s: stats=%d mounts=%d\n", label, stats, mounts);
+        return;
+    }
+    int lines = 0, differ = 0, extra = 0;
+    char *a = ms_text[0], *b = ms_text[1];
+    while (*a && *b) {
+        char *a_end = strchr(a, '\n'), *b_end = strchr(b, '\n');
+        if (!a_end || !b_end) break;
+        *a_end = *b_end = 0;
+        char device[1024], at[1024], type[256], tail[256] = "";
+        char source[1024], point[1024], kind[256];
+        int got = sscanf(a, "device %1023s mounted on %1023s with fstype %255s %255s", device, at, type, tail);
+        int want = sscanf(b, "%1023s %1023s %255s", source, point, kind);
+        char built[4096];
+        snprintf(built, sizeof built, "device %s mounted on %s with fstype %s", source, point, kind);
+        if (got < 3 || want != 3 || strcmp(device, source) || strcmp(at, point) || strcmp(type, kind))
+            differ++;
+        else if (got == 3 && strcmp(a, built))
+            differ++;
+        else
+            extra += got == 4;
+        lines++;
+        a = a_end + 1;
+        b = b_end + 1;
+    }
+    printf("%s: lines=%d differ=%d with-stats=%d rest=%d/%d\n", label, lines > 0, differ, extra, *a != 0,
+           *b != 0);
+}
+static void ms_access(const char *label, const char *path) {
+    struct stat st;
+    int r = stat(path, &st);
+    printf("%s: stat=%d", label, r ? errno : 0);
+    if (!r) printf(" mode=%o size=%lld root=%d", st.st_mode & 07777, (long long)st.st_size, st.st_uid == 0);
+    int got = ms_read(path, 0);
+    printf(" read=%s%d\n", got < 0 ? "-" : "", got < 0 ? -got : got > 0);
+}
+static int proc_mountstats_case(void) {
+    char path[256], base[] = "/tmp/paludarium-ms-XXXXXX", point[300];
+    ms_compare("self", "self");
+    ms_access("self", "/proc/self/mountstats");
+    long tid = syscall(SYS_gettid);
+    snprintf(path, sizeof path, "/proc/self/task/%ld/mountstats", tid);
+    ms_access("thread", path);
+    ms_access("thread-self", "/proc/thread-self/mountstats");
+    int listed[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        if (i) snprintf(path, sizeof path, "/proc/self/task/%ld", tid);
+        DIR *dir = opendir(i ? path : "/proc/self");
+        for (struct dirent *e; dir && (e = readdir(dir));) listed[i] += !strcmp(e->d_name, "mountstats");
+        if (dir) closedir(dir);
+    }
+    printf("listed process=%d thread=%d\n", listed[0], listed[1]);
+    /* As nobody: its own once dumpable, and not root's. */
+    char parent[64];
+    snprintf(parent, sizeof parent, "/proc/%d/mountstats", (int)getpid());
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid < 0) return 80;
+    if (!kid) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+            _exit(80);
+        ms_access("nobody own", "/proc/self/mountstats");
+        ms_access("nobody root's", parent);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("nobody status=%d\n", reaped(kid));
+    /* A mount namespace of its own, with a tmpfs at a path with a space. */
+    if (!mkdtemp(base)) return 81;
+    snprintf(point, sizeof point, "%s/a b", base);
+    if (mkdir(point, 0755)) return 82;
+    int ready[2], done[2];
+    if (pipe(ready) || pipe(done)) return 83;
+    fflush(stdout);
+    kid = fork();
+    if (kid < 0) return 84;
+    if (!kid) {
+        char byte = 'r';
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) ||
+            mount("ms-tmpfs", point, "tmpfs", 0, NULL))
+            byte = 'f';
+        if (write(ready[1], &byte, 1) != 1 || read(done[0], &byte, 1) != 1) _exit(88);
+        _exit(0);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) return 85;
+    printf("namespace ready=%c\n", byte);
+    char kid_pid[16], escaped[400];
+    snprintf(kid_pid, sizeof kid_pid, "%d", (int)kid);
+    ms_compare("namespace", kid_pid);
+    snprintf(escaped, sizeof escaped, "device ms-tmpfs mounted on %s/a\\040b with fstype tmpfs\n", base);
+    snprintf(path, sizeof path, "/proc/%d/mountstats", (int)kid);
+    ms_read(path, 0);
+    int in_kid = strstr(ms_text[0], escaped) != NULL;
+    ms_read("/proc/self/mountstats", 0);
+    printf("own mount: child=%d self=%d\n", in_kid, strstr(ms_text[0], escaped) != NULL);
+    if (write(done[1], "d", 1) != 1) return 86;
+    /* Ended and not reaped: there, but EINVAL to open. */
+    siginfo_t info;
+    if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 87;
+    ms_access("zombie", path);
+    printf("status=%d\n", reaped(kid));
+    rmdir(point);
+    rmdir(base);
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -49624,6 +49761,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
+    if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();
     if (!strcmp(mode, "prctl-memory-merge")) return prctl_memory_merge_case(self);
     if (!strcmp(mode, "prctl-memory-merge-exec")) return prctl_memory_merge_after_exec();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();

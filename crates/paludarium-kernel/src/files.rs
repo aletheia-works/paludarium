@@ -9169,7 +9169,7 @@ fn open_path(
             }
             crate::devices::Entry::Link(target) => return open_path(c, target, flags, mode),
         }
-    } else if let Some(mountinfo) = crate::proc::mount_table(p) {
+    } else if let Some(table) = crate::proc::mount_table(p) {
         // The zombie leader's directory, once the leader has ended, has no
         // `nsproxy`, whose mounts Linux's `mounts_open_common` refuses.
         if own_leader_gone(c) {
@@ -9181,7 +9181,7 @@ fn open_path(
         let owner = Arc::new(Mutex::new((stat.uid, stat.gid)));
         Arc::new(crate::proc::mounts_file(
             (c.files.fs(), c.files.root()),
-            mountinfo,
+            table,
             (flags, stat, owner),
         ))
     } else if tasks::is_root(p) {
@@ -9278,8 +9278,8 @@ fn open_path(
             let file = crate::users::map_file(task.user(), ids, creds.clone(), at_read);
             return Ok((Arc::new(file), p.to_vec()));
         }
-        if let (crate::proc::TaskEntry::Mounts(mountinfo), Some(view)) = (path.entry, mount_view) {
-            let file = crate::proc::mounts_file(view, mountinfo, at_read);
+        if let (crate::proc::TaskEntry::Mounts(table), Some(view)) = (path.entry, mount_view) {
+            let file = crate::proc::mounts_file(view, table, at_read);
             return Ok((Arc::new(file), p.to_vec()));
         }
         if let crate::proc::TaskEntry::Maps(kind) = path.entry {

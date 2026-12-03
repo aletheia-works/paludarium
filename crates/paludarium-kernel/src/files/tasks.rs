@@ -455,8 +455,8 @@ fn text(
             .into_bytes(),
         TaskEntry::Setgroups => public.credentials.user.setgroups_text().to_vec(),
         // Nothing once it has ended, whose open is `EINVAL` ([`mounts`]).
-        TaskEntry::Mounts(mountinfo) => mounts(task).map_or_else(Vec::new, |(fs, root)| {
-            crate::proc::render(&fs.mounts(), mountinfo, &root)
+        TaskEntry::Mounts(table) => mounts(task).map_or_else(Vec::new, |(fs, root)| {
+            crate::proc::render(&fs.mounts(), table, &root)
         }),
         // The argument or environment strings as they are in its memory now;
         // nothing for a zombie.
@@ -1805,7 +1805,13 @@ pub(super) fn stat(
             return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
         }
         TaskEntry::MountsLink if follow => {
-            return stat(c, path, task, TaskEntry::Mounts(false), true);
+            return stat(
+                c,
+                path,
+                task,
+                TaskEntry::Mounts(crate::proc::MountTable::Mounts),
+                true,
+            );
         }
         TaskEntry::MountsLink => {
             let stat = FileStat {
@@ -1910,7 +1916,8 @@ pub(super) fn stat(
         | TaskEntry::Io
         | TaskEntry::Personality
         | TaskEntry::Syscall
-        | TaskEntry::Ksm(_) => crate::proc::private_stat(0),
+        | TaskEntry::Ksm(_)
+        | TaskEntry::Mounts(crate::proc::MountTable::Stats) => crate::proc::private_stat(0),
         // 0444, as Linux's.
         TaskEntry::Wchan => crate::proc::stat(0),
         // 0200, as Linux's.
@@ -2022,6 +2029,7 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                             b"task"
                                 | b"map_files"
                                 | b"coredump_filter"
+                                | b"mountstats"
                                 | b"timers"
                                 | b"timerslack_ns"
                                 | b"timens_offsets"

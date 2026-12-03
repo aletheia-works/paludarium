@@ -1063,6 +1063,8 @@ mod linux {
         processes_proc_mem => ("proc-mem", "process", root),
         // Mounts proc file systems, which takes CAP_SYS_ADMIN.
         processes_proc_mount => ("proc-mount", "process", root),
+        // Reads mountstats against mounts, as nobody, in a namespace of its own and ended.
+        processes_proc_mountstats => ("proc-mountstats", "process", root),
         // Sets an oom_score_adj below 0, then becomes an unprivileged user.
         processes_proc_oom => ("proc-oom", "process", root),
         // Goes through a process's descriptors as another user.

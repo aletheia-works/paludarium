@@ -46,13 +46,23 @@ pub(crate) fn write_only_stat() -> FileStat {
         ..stat(0)
     }
 }
-/// The paths served, and whether each one is the mountinfo format.
-pub(crate) fn mount_table(path: &[u8]) -> Option<bool> {
+/// The paths served, and the table each one is.
+pub(crate) fn mount_table(path: &[u8]) -> Option<MountTable> {
     match path {
-        b"/proc/self/mountinfo" => Some(true),
-        b"/proc/self/mounts" => Some(false),
+        b"/proc/self/mountinfo" => Some(MountTable::Info),
+        b"/proc/self/mounts" => Some(MountTable::Mounts),
         _ => None,
     }
+}
+/// Which table of a mount namespace's mounts a file of `/proc` writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountTable {
+    /// `mounts`, as Linux's `show_vfsmnt` writes it.
+    Mounts,
+    /// `mountinfo`, as Linux's `show_mountinfo` writes it.
+    Info,
+    /// `mountstats`, as Linux's `show_vfsstat` writes it.
+    Stats,
 }
 
 /// This process's own /proc entries, under `/proc/self` or `/proc/<pid>`.
@@ -123,7 +133,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 47] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 48] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -149,6 +159,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 47] = [
     (b"exe", 10),
     (b"mounts", 8),
     (b"mountinfo", 8),
+    (b"mountstats", 8),
     (b"clear_refs", 8),
     (b"smaps", 8),
     (b"smaps_rollup", 8),
@@ -175,7 +186,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 47] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 48] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 49] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -202,6 +213,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 48] = [
     (b"exe", 10),
     (b"mounts", 8),
     (b"mountinfo", 8),
+    (b"mountstats", 8),
     (b"clear_refs", 8),
     (b"smaps", 8),
     (b"smaps_rollup", 8),
@@ -300,9 +312,9 @@ pub(crate) enum TaskEntry {
     /// mapping's start and end ([`mapped_range`]).
     MappedFiles,
     MappedFile(u64, u64),
-    /// `mountinfo` (true) or `mounts`: the mounts of the task's mount
-    /// namespace, from its root.
-    Mounts(bool),
+    /// `mounts`, `mountinfo` or `mountstats`: the mounts of the task's
+    /// mount namespace, from its root.
+    Mounts(MountTable),
     /// `/proc/thread-self`, a link to the reading thread's directory.
     ThreadLink,
     /// `ns`, the directory of the task's namespaces, and one of its links.
@@ -405,8 +417,9 @@ pub(crate) fn task_path(
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
         b"syscall" => TaskEntry::Syscall,
-        b"mounts" => TaskEntry::Mounts(false),
-        b"mountinfo" => TaskEntry::Mounts(true),
+        b"mounts" => TaskEntry::Mounts(MountTable::Mounts),
+        b"mountinfo" => TaskEntry::Mounts(MountTable::Info),
+        b"mountstats" => TaskEntry::Mounts(MountTable::Stats),
         b"ns" => TaskEntry::Namespaces,
         b"net" => TaskEntry::Net,
         b"uid_map" => TaskEntry::IdMap(crate::users::Ids::User),
@@ -468,22 +481,23 @@ pub(crate) fn task_path(
         [b"ns" | b"net" | b"map_files", ..]
         | [
             b"uid_map" | b"gid_map" | b"projid_map" | b"setgroups" | b"mounts" | b"mountinfo"
-            | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs" | b"personality" | b"wchan"
-            | b"syscall" | b"mem" | b"oom_score" | b"oom_adj" | b"oom_score_adj"
-            | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid" | b"timerslack_ns"
-            | b"timers" | b"arch_status" | b"ksm_merging_pages" | b"ksm_stat" | b"children"
-            | b"timens_offsets",
+            | b"mountstats" | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs"
+            | b"personality" | b"wchan" | b"syscall" | b"mem" | b"oom_score" | b"oom_adj"
+            | b"oom_score_adj" | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid"
+            | b"timerslack_ns" | b"timers" | b"arch_status" | b"ksm_merging_pages" | b"ksm_stat"
+            | b"children" | b"timens_offsets",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
         _ => (None, entry(&parts)),
     };
-    // A thread's directory has no `map_files`, `coredump_filter`, `timers`,
-    // `timerslack_ns` and `timens_offsets` (`tid_base_stuff`), and only it
-    // has `children`.
+    // A thread's directory has no `map_files`, `coredump_filter`,
+    // `mountstats`, `timers`, `timerslack_ns` and `timens_offsets`
+    // (`tid_base_stuff`), and only it has `children`.
     let entry = match entry {
         TaskEntry::MappedFiles
         | TaskEntry::MappedFile(..)
+        | TaskEntry::Mounts(MountTable::Stats)
         | TaskEntry::CoredumpFilter
         | TaskEntry::Timers
         | TaskEntry::TimerSlack
@@ -1676,12 +1690,13 @@ fn escape(path: &[u8]) -> String {
     out
 }
 
-/// `mountinfo` or `mounts` lines for `mounts`, as Linux's `show_mountinfo`
-/// and `show_vfsmnt` print them; a mount from start-up has its filesystem
+/// `mountinfo`, `mounts` or `mountstats` lines for `mounts`, as Linux's
+/// `show_mountinfo`, `show_vfsmnt` and `show_vfsstat` print them, the last
+/// with no statistics, which only NFS has; a mount from start-up has its filesystem
 /// type as its source, so host paths are not shown. Mount points are shown
 /// from `root`, the process's root, and those not under it are left out, as
 /// Linux's `seq_path_root` skips them.
-pub(crate) fn render(mounts: &[MountPoint], mountinfo: bool, root: &[u8]) -> Vec<u8> {
+pub(crate) fn render(mounts: &[MountPoint], table: MountTable, root: &[u8]) -> Vec<u8> {
     let mut out = String::new();
     for mount in mounts {
         let Some(path) = crate::files::seen_from(root, &mount.path) else {
@@ -1693,20 +1708,28 @@ pub(crate) fn render(mounts: &[MountPoint], mountinfo: bool, root: &[u8]) -> Vec
         let (kind, options) = (mount.kind, &mount.options);
         let (common, fs) = (&mount.common_options, &mount.super_options);
         let state = |read_only: bool| if read_only { "ro" } else { "rw" };
-        if mountinfo {
-            let (major, minor) = paludarium_types::device_numbers(mount.device);
-            let (own, sb) = (state(mount.read_only), state(mount.super_read_only));
-            let tags = &mount.tags;
-            out.push_str(&format!(
-                "{} {} {major}:{minor} {root} {path} {own}{options}{tags} - {kind} {source} {sb}{common}{fs}\n",
-                mount.id, mount.parent
-            ));
-        } else {
-            // `show_vfsmnt`: read-only when the mount or its superblock is.
-            let both = state(mount.read_only || mount.super_read_only);
-            out.push_str(&format!(
-                "{source} {path} {kind} {both}{common}{options}{fs} 0 0\n"
-            ));
+        match table {
+            MountTable::Info => {
+                let (major, minor) = paludarium_types::device_numbers(mount.device);
+                let (own, sb) = (state(mount.read_only), state(mount.super_read_only));
+                let tags = &mount.tags;
+                out.push_str(&format!(
+                    "{} {} {major}:{minor} {root} {path} {own}{options}{tags} - {kind} {source} {sb}{common}{fs}\n",
+                    mount.id, mount.parent
+                ));
+            }
+            MountTable::Mounts => {
+                // `show_vfsmnt`: read-only when the mount or its superblock is.
+                let both = state(mount.read_only || mount.super_read_only);
+                out.push_str(&format!(
+                    "{source} {path} {kind} {both}{common}{options}{fs} 0 0\n"
+                ));
+            }
+            MountTable::Stats => {
+                out.push_str(&format!(
+                    "device {source} mounted on {path} with fstype {kind}\n"
+                ));
+            }
         }
     }
     out.into_bytes()
@@ -1920,10 +1943,10 @@ pub(crate) fn comm_writer(
 /// `show_mountinfo` walk the namespace its open took.
 pub(crate) fn mounts_file(
     (fs, root): (Arc<dyn paludarium_vfs::FileSystem>, Vec<u8>),
-    mountinfo: bool,
+    table: MountTable,
     (flags, stat, owner): (u32, FileStat, Owner),
 ) -> crate::seq::SeqFile {
-    let text = move || render(&fs.mounts(), mountinfo, &root);
+    let text = move || render(&fs.mounts(), table, &root);
     crate::seq::SeqFile::of_task(Box::new(crate::seq::Lines(text)), flags, stat, owner)
 }
 impl GeneratedFile {
@@ -3946,19 +3969,36 @@ mod tests {
         // Every task's mount tables, the reader's own too.
         assert_eq!(
             path(b"/proc/8/mountinfo"),
-            at(8, None, TaskEntry::Mounts(true))
+            at(8, None, TaskEntry::Mounts(MountTable::Info))
         );
         assert_eq!(
             path(b"/proc/7/mounts"),
-            at(7, None, TaskEntry::Mounts(false))
+            at(7, None, TaskEntry::Mounts(MountTable::Mounts))
         );
         assert_eq!(
             path(b"/proc/thread-self/mountinfo"),
-            at(7, Some(9), TaskEntry::Mounts(true))
+            at(7, Some(9), TaskEntry::Mounts(MountTable::Info))
         );
         assert_eq!(
             path(b"/proc/8/task/8/mounts"),
-            at(8, Some(8), TaskEntry::Mounts(false))
+            at(8, Some(8), TaskEntry::Mounts(MountTable::Mounts))
+        );
+        // `mountstats` is the process's only (`tgid_base_stuff`).
+        assert_eq!(
+            path(b"/proc/self/mountstats"),
+            at(7, None, TaskEntry::Mounts(MountTable::Stats))
+        );
+        assert_eq!(
+            path(b"/proc/8/mountstats"),
+            at(8, None, TaskEntry::Mounts(MountTable::Stats))
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/mountstats"),
+            at(8, Some(9), TaskEntry::Missing)
+        );
+        assert_eq!(
+            path(b"/proc/thread-self/mountstats"),
+            at(7, Some(9), TaskEntry::Missing)
         );
         assert_eq!(
             path(b"/proc/8/maps"),
@@ -4243,20 +4283,27 @@ mod tests {
             MountPoint::boot(1, b"/my dir".to_vec(), "hostfs"),
         ];
         assert_eq!(
-            String::from_utf8(render(&mounts, true, b"/")).unwrap(),
+            String::from_utf8(render(&mounts, MountTable::Info, b"/")).unwrap(),
             "21 1 0:1 / / rw,relatime - tmpfs tmpfs rw\n\
              22 21 0:2 / /my\\040dir rw,relatime - hostfs hostfs rw\n"
         );
         assert_eq!(
-            String::from_utf8(render(&mounts, false, b"/")).unwrap(),
+            String::from_utf8(render(&mounts, MountTable::Mounts, b"/")).unwrap(),
             "tmpfs / tmpfs rw,relatime 0 0\nhostfs /my\\040dir hostfs rw,relatime 0 0\n"
         );
         // From a root, only the mounts at or under it, from there.
         assert_eq!(
-            String::from_utf8(render(&mounts, true, b"/my dir")).unwrap(),
+            String::from_utf8(render(&mounts, MountTable::Info, b"/my dir")).unwrap(),
             "22 21 0:2 / / rw,relatime - hostfs hostfs rw\n"
         );
-        assert_eq!(render(&mounts, false, b"/my"), b"");
+        assert_eq!(render(&mounts, MountTable::Mounts, b"/my"), b"");
+        // `show_vfsstat`'s lines, with no statistics.
+        assert_eq!(
+            String::from_utf8(render(&mounts, MountTable::Stats, b"/")).unwrap(),
+            "device tmpfs mounted on / with fstype tmpfs\n\
+             device hostfs mounted on /my\\040dir with fstype hostfs\n"
+        );
+        assert_eq!(render(&mounts, MountTable::Stats, b"/my"), b"");
         let file = GeneratedFile::open(b"abc".to_vec(), 0);
         let mut buf = [0; 2];
         assert_eq!(file.read(&mut buf), Ok(2));

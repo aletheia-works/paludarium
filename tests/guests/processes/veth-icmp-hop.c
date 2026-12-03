@@ -794,6 +794,42 @@ static void forget4(int fd, int index, const char *ip, const char *label) {
     put(&b, NDA_DST, in, 4);
     request(fd, RTM_DELNEIGH, 0, &b, label);
 }
+/* Sends `count` datagrams of `len` bytes, each numbered in its first two
+   bytes, from a fresh socket to `ip`, whose neighbour nobody answers yet.
+   Then vb takes `ip`, `r` binds it, and va learns vb's link address for
+   it: what waited comes to `r`, which counts it. Those that wait are
+   counted by their buffers' truesize, up to unres_qlen_bytes, the oldest
+   dropped (__neigh_event_send). */
+static void burst(int ctl, int far, int r, const char *ip, size_t len, int count) {
+    static unsigned char payload[1000];
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, ip, &to.sin_addr);
+    int sent = 0;
+    for (int i = 0; i < count; i++) {
+        payload[0] = (unsigned char)i;
+        payload[1] = (unsigned char)(i >> 8);
+        if (sendto(s, payload, len, 0, (struct sockaddr *)&to, sizeof to) == (long)len) sent++;
+    }
+    printf("%d datagrams of %zu bytes to %s: %d sent\n", count, len, ip, sent);
+    address4(far, VB, ip, 24, "  vb takes it");
+    struct sockaddr_in at = to;
+    printf("  bind=%ld\n", result(bind(r, (struct sockaddr *)&at, sizeof at)));
+    neighbour4(ctl, VA, ip, 0x0b, "  at vb's link address");
+    unsigned char data[1000];
+    int came = 0, first = -1, last = -1;
+    struct pollfd p = {r, POLLIN, 0};
+    while (poll(&p, 1, 1000) > 0) {
+        long n = recv(r, data, sizeof data, MSG_DONTWAIT);
+        if (n < 0) break;
+        int i = n >= 2 ? data[0] | data[1] << 8 : data[0];
+        if (first < 0) first = i;
+        last = i;
+        came++;
+    }
+    printf("  came=%d first=%d last=%d\n", came, first, last);
+    close(s);
+}
 static int unreachable_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
@@ -815,6 +851,12 @@ static int unreachable_rows(void) {
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     int t = socket(AF_INET, SOCK_DGRAM, 0);
+    /* Room for all that may wait for a neighbour. */
+    int many[2], room = 400000;
+    for (int i = 0; i < 2; i++) {
+        many[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(many[i], SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+    }
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
     const int on = 1;
 
@@ -879,6 +921,9 @@ static int unreachable_rows(void) {
     printf("send again=%ld\n", result(send(c, "c", 1, 0)));
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");
+
+    burst(ctl, far, many[0], "10.0.0.12", 1, 300);
+    burst(ctl, far, many[1], "10.0.0.13", 1000, 150);
 
     set_link(ctl, 1, 0, "down lo");
     datagram(s, "10.0.0.5", 1, "lo down, to 10.0.0.5");

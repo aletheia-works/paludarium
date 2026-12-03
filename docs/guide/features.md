@@ -3717,7 +3717,10 @@ kernel.
     resolves first, as the peer's request from that address teaches it or
     a neighbour added makes it, the datagrams that wait go then, with no
     error, whatever becomes of that neighbour after (`__neigh_update`), even
-    those of a socket closed meanwhile. A connection or datagram from a
+    those of a socket closed meanwhile. The latest of a neighbour's
+    datagrams wait within `unres_qlen_bytes` (212,992 bytes), each counted
+    as x86-64 Linux 7.0 counts its buffer's `truesize` (960 bytes for one
+    of a byte), the older dropped (`__neigh_event_send`). A connection or datagram from a
     loopback address out through an end is `EINVAL`, and a route lookup
     of one too (`__mkroute_output`); where no address of a scope to fit is there
     (`inet_select_addr`), it leaves from 0.0.0.0, which ARP asks from too

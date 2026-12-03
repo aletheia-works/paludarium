@@ -1742,7 +1742,8 @@ impl Network {
     /// The datagram `u` waits for its neighbour until that gives up, unless
     /// that resolves first ([`Self::send_waiting`]). The oldest that wait
     /// for that neighbour are dropped, with no error, past
-    /// [`UNRESOLVED_BYTES`] of them (`__neigh_event_send`), and those of
+    /// [`UNRESOLVED_BYTES`] of them, each counted as its packets'
+    /// `truesize` ([`Out::truesize`], `__neigh_event_send`), and those of
     /// sockets gone whose neighbour has given up are forgotten.
     fn wait_for_neighbour(&self, u: Unreached) {
         let neighbour = u.neighbour;
@@ -1758,13 +1759,13 @@ impl Network {
         let mut waiting: usize = unreached
             .iter()
             .filter(|u| u.neighbour == neighbour)
-            .map(|u| u.out.bytes.len())
+            .map(|u| u.out.truesize())
             .sum();
-        while waiting + u.out.bytes.len() > UNRESOLVED_BYTES {
+        while waiting + u.out.truesize() > UNRESOLVED_BYTES {
             let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
                 break;
             };
-            waiting -= unreached.remove(oldest).out.bytes.len();
+            waiting -= unreached.remove(oldest).out.truesize();
         }
         unreached.push(u);
         drop(unreached);
@@ -2628,6 +2629,40 @@ struct Out {
     mtu: usize,
     v6: bool,
 }
+impl Out {
+    /// What its packets take of what may wait for a neighbour, as x86-64
+    /// Linux 7.0 counts their `skb->truesize`: one packet, as on the
+    /// loopback ([`truesize`]), when it fits the end's MTU, else each
+    /// fragment `__ip_append_data` (or `__ip6_append_data`) makes, a head
+    /// holding its IP header, its part of the UDP header and bytes, and
+    /// the room for the link header (and an IPv6 fragment header).
+    fn truesize(&self) -> usize {
+        let len = self.bytes.len();
+        let (ip, udp, room) = if self.v6 { (40, 8, 24) } else { (20, 8, 31) };
+        if ip + udp + len <= self.mtu {
+            return truesize(len, !self.v6);
+        }
+        // Each fragment but the last holds what fits in eights.
+        let most = if self.v6 {
+            ((self.mtu - ip) & !7) - 8
+        } else {
+            (self.mtu - ip) & !7
+        };
+        let mut left = udp + len;
+        let mut total = 0;
+        while left > 0 {
+            let part = left.min(most);
+            let head = ip + part + room;
+            total += if head >= crate::skb::MAX_ALLOC {
+                crate::skb::SKB + crate::skb::SMALL_HEAD + part
+            } else {
+                crate::skb::truesize(head)
+            };
+            left -= part;
+        }
+        total
+    }
+}
 /// A datagram that waits for its neighbour until `at`, when that gives up
 /// (`neigh_invalidate`), or goes once that resolves (`__neigh_update`).
 struct Unreached {
@@ -2650,8 +2685,9 @@ enum Unsent {
     /// Nobody takes its port, and ICMP's port unreachable comes back.
     Refused(Out),
 }
-/// How many bytes of datagrams wait for one neighbour at most
-/// (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go past it.
+/// How many bytes of datagrams, by their `truesize`, wait for one
+/// neighbour at most (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go
+/// past it.
 const UNRESOLVED_BYTES: usize = 212_992;
 /// Which of ICMP's destination unreachable errors comes back.
 #[derive(Clone, Copy)]

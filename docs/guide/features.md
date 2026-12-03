@@ -2849,7 +2849,8 @@ kernel.
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. `/proc`, `/dev` and the directories in
   them (`/dev/pts`, `/proc/sys`) may be the root, as any directory may on
-  Linux: below it are the generated files, `..` stops at it, and
+  Linux: below it are the generated files, `..` stops at it and goes up
+  from a directory below it, and
   `/proc/<pid>/mountinfo` lists only the mounts under it. `/proc/self` and
   `/proc/thread-self` are followed to the caller's own directory, which a
   child of `fork` keeps. Once the task is gone, a walk from a root, a

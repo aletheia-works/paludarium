@@ -17342,6 +17342,32 @@ static void cr_generated(const char *root, const char *name, const char *other) 
     }
     printf("%s: status=%d\n", root, reaped(child));
 }
+/* errno of open(path), 0 for success. */
+static int cr_open(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+/* Below a root in /proc/sys, a `..` after a directory goes up in a path
+   that climbs above the root as written; one after a file is ENOTDIR. */
+static void cr_generated_up(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(90);
+        if (cr_call("/proc/sys")) _exit(89);
+        printf("  up: kernel=%d kernel/.=%d twice=%d file=%d", cr_open("/kernel/../../kernel/ostype"),
+               cr_open("/kernel/./../../../kernel/ostype"),
+               cr_open("/kernel/../kernel/../../kernel/ostype"),
+               cr_open("/kernel/ostype/../../kernel/ostype"));
+        int entered = chdir("/kernel/../..") ? errno : 0;
+        printf(" chdir=%d relative=%d\n", entered, cr_open("kernel/ostype"));
+        _exit(0);
+    }
+    printf("/proc/sys up: status=%d\n", reaped(child));
+}
 /* errno of openat(dir, name) for a directory, 0 for success. */
 static int cr_openat(int dir, const char *name) {
     int fd = openat(dir, name, O_RDONLY | O_DIRECTORY);
@@ -17628,6 +17654,7 @@ static int chroot_case(const char *self) {
     cr_generated("/dev", "/null", "/self/status");
     cr_generated("/dev/pts", "/ptmx", "/null");
     cr_generated("/proc/sys", "/kernel/ostype", "/self/status");
+    cr_generated_up();
     cr_generated("/proc/self", "/status", "/null");
     cr_generated("/proc/thread-self", "/status", "/null");
     cr_task_roots();

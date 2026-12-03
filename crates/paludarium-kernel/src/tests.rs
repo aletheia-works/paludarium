@@ -17589,6 +17589,49 @@ fn chroot_into_generated_directories_finds_their_files() {
         assert!(listed.windows(entry.len()).any(|w| w == entry));
     }
 }
+/// Under a root the kernel generates (`/proc/sys`), a `..` after a
+/// directory below it goes up, in a path that climbs above the root as
+/// written, as Linux's walk goes up from any directory; one after a file
+/// that is no directory is `ENOTDIR`.
+#[test]
+fn a_dotdot_below_a_generated_root_goes_up() {
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let here = (-100i32) as u64;
+    let mut f = fixture();
+    let p = s(&mut f, b"/proc/sys");
+    assert_eq!(f.ret(161, &[p]), 0);
+    let open = |f: &mut Fixture, path: &[u8]| -> u64 {
+        let p = s(f, path);
+        let fd = f.ret(257, &[here, p, 0, 0]);
+        if (fd as i64) >= 0 {
+            f.ret(3, &[fd]);
+            return 0;
+        }
+        fd
+    };
+    for (path, expected) in [
+        (&b"/kernel/../../kernel/ostype"[..], 0),
+        (b"/kernel/./../../../kernel/ostype", 0),
+        (b"/kernel/../kernel/../../kernel/ostype", 0),
+        (b"/kernel/ostype/../../kernel/ostype", errno(Errno::ENOTDIR)),
+    ] {
+        assert_eq!(
+            open(&mut f, path),
+            expected,
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+    }
+    // A working directory taken there finds the names of the root.
+    let p = s(&mut f, b"/kernel/../..");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(open(&mut f, b"kernel/ostype"), 0);
+}
 /// A `..` that climbs above the root as written goes up from the target of
 /// the symbolic link before it, and a walk that ends early ends there, as
 /// Linux's `link_path_walk` does.

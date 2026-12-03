@@ -1354,9 +1354,41 @@ impl Files {
                         at = next;
                         continue;
                     }
+                    // A file the kernel generates, below the root: the
+                    // walk goes on to it, and the call's lookup finds it.
+                    Err(_) if Generated::of(&next).made() => {
+                        at = next;
+                        continue;
+                    }
                     _ => {}
                 }
                 at = next;
+            }
+            // A file the kernel generates has no place in the file system
+            // to look at here: the rest is left to the call's own lookup,
+            // which asks each name on the way to be a directory, but for a
+            // `..` that would leave the root.
+            if Generated::of(&at).made() {
+                left.push_front(part);
+                let mut depth = at.strip_prefix(root).map_or(0, |below| {
+                    below
+                        .split(|&b| b == b'/')
+                        .filter(|n| !n.is_empty())
+                        .count()
+                });
+                left.retain(|part| match &part[..] {
+                    b".." if depth == 0 => false,
+                    b".." => {
+                        depth -= 1;
+                        true
+                    }
+                    b"." => true,
+                    _ => {
+                        depth += 1;
+                        true
+                    }
+                });
+                break;
             }
             // The walk ends here: nothing below is a name to go up from.
             left.retain(|part| part != b"..");

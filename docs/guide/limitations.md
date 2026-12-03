@@ -309,10 +309,7 @@ verified.
   keeps the owner the task had when the directory the walk started from
   was taken, where Linux keeps the one its last lookup gave it. Below
   `net` there, names are `ENOENT` and `..` leads out, where Linux still
-  finds them. In
-  a path that climbs above a root the kernel generates (such as
-  `/proc/sys`), a `..` after a directory below that root ends the walk
-  there, where Linux goes up. Another root's `/proc` or `/dev` shows
+  finds them. Another root's `/proc` or `/dev` shows
   the generated files only through a proc file system mounted there or a
   bind mount of `/proc` or `/dev` (or a directory in them) made onto it
   before. In a path that climbs above the root as written,
@@ -320,6 +317,18 @@ verified.
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
   `fchroot`, new in Linux master, is not there (`ENOSYS`).
+- **`.` and `..` in the generated files, in part**: a `.` or `..` after
+  `/proc`, `/dev` or a name in them finds nothing (`ENOENT`), as in
+  `/dev/./null`, `/dev/../dev/null`, `/dev/pts/../null`,
+  `/proc/self/./status`, `/proc/self/fd/../status` and
+  `/proc/../proc/self/status`, where Linux finds the file; after a file
+  that is no directory they are `ENOTDIR`, as on Linux. Only `/proc/sys`
+  takes them, from the names as written: a `..` after a name that is not
+  there (`/proc/sys/kernel/none/../ostype`) finds the file, where Linux
+  gives `ENOENT`, and `getcwd` gives a working directory taken through
+  them with its `.` and `..` (`/proc/sys/kernel/..`). Below a root the
+  kernel generates it is the same: a path that climbs above that root as
+  written leaves its `..` below the root to these lookups.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be

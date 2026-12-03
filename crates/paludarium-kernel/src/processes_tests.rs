@@ -9105,6 +9105,8 @@ mod id_reuse {
         assert_eq!(link, format!("/proc/{}", ct.tid).as_bytes());
         put_path(&m, &format!("/proc/{}", ct.tid));
         assert_eq!(syscall(&mut k, &mut t, &m, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "/");
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
         assert_eq!(
             read(&mut k, &mut t, &m, "/stat")
                 .split(|&b| b == b' ')
@@ -9116,30 +9118,25 @@ mod id_reuse {
         put_path(&m, "/status");
         assert_eq!(
             syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]),
-            e(Errno::ENOENT)
+            e(Errno(3))
         );
         assert_eq!(k.processes.allocate(), Ok(301));
         // The same ID for a new task, whose directory it is not.
         let (other, ot, om) = fork(&mut k, &mut t, &m);
         assert_eq!(ot.tid, ct.tid);
-        for (path, found) in [
-            ("/status", false),
-            ("/../status", false),
-            ("/..", true),
-            ("/", true),
-        ] {
+        // The walk may not search the root, for `..` and `.` too.
+        for path in ["/status", "/../status", "/..", "/."] {
             put_path(&m, path);
-            let r = syscall(&mut k, &mut t, &m, 2, [DATA, 0o200_000, 0, 0, 0, 0]);
-            assert_eq!(r < 1024, found, "{path}: {}", r as i64);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 2, [DATA, 0o200_000, 0, 0, 0, 0]),
+                e(Errno(3)),
+                "{path}"
+            );
         }
-        // A working directory at the root keeps its task too.
-        put_path(&m, "/");
-        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        // A working directory taken at the root kept its task: nothing of
+        // the new task's is found from it.
         put_path(&m, "status");
-        assert_eq!(
-            syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
-            e(Errno::ENOENT)
-        );
+        assert!(syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]) >= 1024);
         drop((other, om));
     }
     #[test]

@@ -2830,8 +2830,11 @@ kernel.
   Linux: below it are the generated files, `..` stops at it, and
   `/proc/<pid>/mountinfo` lists only the mounts under it. `/proc/self` and
   `/proc/thread-self` are followed to the caller's own directory, which a
-  child of `fork` keeps; once its task is gone, nothing is found in it. The generated `/proc` and `/dev` are under another root only where a
-  bind mount of them or a proc file system mounted there puts them.
+  child of `fork` keeps; once its task is gone, a path that names anything
+  from that root is `ESRCH`, as Linux's walk may not search it
+  (`proc_pid_permission`). The generated `/proc` and `/dev` are under
+  another root only where a bind mount of them or a proc file system
+  mounted there puts them.
 
 - `mount` mounts a new tmpfs on a directory of the caller's mount namespace,
   after Linux's checks in Linux's order: the type, the source and the

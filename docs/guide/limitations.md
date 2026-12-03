@@ -292,11 +292,14 @@ verified.
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
 - **Roots of their own, in part**: a root in a task's `/proc` directory
-  whose task is gone finds no name in it, as on Linux, but the root itself
-  is `ENOENT` for `open`, `stat` and `chdir`, or shows the directory of a
-  new task given the same ID, where Linux still finds the directory and
-  only its listing is `ENOENT`; `getcwd` there gives `/` where Linux gives
-  `ENOENT`. The same holds for a working directory in such a directory. In
+  whose task is gone is `ESRCH` for a path that names anything from it, as
+  on Linux, but the root itself (`/`) is `ENOENT` for `open`, `stat` and
+  `chdir`, or shows the directory of a new task given the same ID, where
+  Linux's `stat` still finds it and `open` and `chdir` are `ESRCH`;
+  `getcwd` there gives `/` where Linux gives `ENOENT`. A working directory
+  in a task's directory whose task is gone gives `ENOENT` for the names in
+  it and lets `..` out, where Linux gives `ESRCH` for both, and its
+  `getcwd` gives its path, where Linux gives `ENOENT`. In
   a path that climbs above a root the kernel generates (such as
   `/proc/sys`), a `..` after a directory below that root ends the walk
   there, where Linux goes up. Another root's `/proc` or `/dev` shows

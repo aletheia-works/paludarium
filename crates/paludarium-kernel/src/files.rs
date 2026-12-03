@@ -1369,11 +1369,12 @@ impl Files {
             if root == b"/" {
                 return Ok(p);
             }
-            if self.root_task_gone()
-                && p.split(|&b| b == b'/')
-                    .any(|name| !matches!(name, b"" | b"." | b".."))
-            {
-                return Err(Errno::ENOENT);
+            // A root that is a task's directory whose task is gone may not
+            // be searched: the walk asks for search permission on it before
+            // each name, `.` and `..` included, and `proc_pid_permission`
+            // finds no task (`ESRCH`).
+            if self.root_task_gone() && p.split(|&b| b == b'/').any(|name| !name.is_empty()) {
+                return Err(Errno(3)); // ESRCH
             }
             let start = p.iter().position(|&b| b != b'/').unwrap_or(p.len());
             let rest = &p[start..];

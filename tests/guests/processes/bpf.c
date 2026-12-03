@@ -2200,7 +2200,8 @@ static int case_copy_out(void) {
         part[88 + i] = 1;
         q.info.info_len = 90;
         q.info.info = (uintptr_t)part;
-        say("hash byte %d %ld len %u", 88 + i, bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q), q.info.info_len);
+        r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
+        say("hash byte %d %ld len %u", 88 + i, r, q.info.info_len);
     }
     memset(part, 0, sizeof part);
     memset(part + 90, 0xff, 6);

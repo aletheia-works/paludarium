@@ -1159,8 +1159,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .map_or(0, |action| action.handler);
-        let ignored = handler == 1
-            || handler == 0 && (matches!(number, 17 | 18 | 23 | 28) || self.targets.unkillable());
+        let ignored = signals::ignores(handler, number, self.targets.unkillable());
         !ignored
             || self
                 .targets
@@ -1294,7 +1293,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .map_or(0, |action| action.handler);
-        let ignored = handler == 1 || handler == 0 && matches!(number, 17 | 18 | 23 | 28);
+        let ignored = signals::ignores(handler, number, false);
         if number == 18 && self.stopped.swap(false, Ordering::SeqCst) {
             self.targets.resume();
             self.inbox_of_process().passed_on();

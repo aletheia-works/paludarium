@@ -303,6 +303,19 @@ pub(crate) struct ChildSignal {
 pub(crate) const SIGCHLD: i32 = 17;
 /// The handler value of an ignored signal, and SIGCHLD's `sa_flags`.
 pub(crate) const SIG_IGN: u64 = 1;
+/// Whether an action of `handler` ignores signal `number`: `SIG_IGN`, or
+/// the default (`SIG_DFL`, 0) for a signal whose default is to be ignored
+/// (SIGCHLD, SIGCONT, SIGURG and SIGWINCH), or, with `init_drops`, the
+/// default for any signal. The caller says whether the init of a nested
+/// PID namespace drops this one when it has no handler for it, which
+/// differs by where the signal is looked at: as it is sent, by how it is
+/// sent ([`crate::targets::Tif::drops_unhandled`]; a timer's, not forced,
+/// SIGKILL and SIGSTOP included); as it is taken, all but SIGKILL and
+/// SIGSTOP; and not at all where only the action counts (`sigaction`
+/// taking pending ones away, a sleep, a wait choosing what interrupts it).
+pub(crate) fn ignores(handler: u64, number: i32, init_drops: bool) -> bool {
+    handler == SIG_IGN || handler == 0 && (matches!(number, 17 | 18 | 23 | 28) || init_drops)
+}
 /// `flush_signal_handlers(t, 0)`, as `execve` and `CLONE_CLEAR_SIGHAND` reset
 /// the actions: a handled signal goes back to its default, and an ignored one
 /// stays ignored, with no flags, restorer or mask.
@@ -514,13 +527,11 @@ pub(crate) fn wakes(process: &ThreadState, signal: &PendingSignal) -> bool {
         .get(&signal.number)
         .copied()
         .unwrap_or_default();
-    let ignored = action.handler == 1
-        || action.handler == 0
-            && (matches!(signal.number, 17 | 18 | 23 | 28)
-                || process
-                    .seat
-                    .tif()
-                    .is_some_and(|tif| tif.drops_unhandled(signal.number, signal.synchronous)));
+    let init_drops = process
+        .seat
+        .tif()
+        .is_some_and(|tif| tif.drops_unhandled(signal.number, signal.synchronous));
+    let ignored = ignores(action.handler, signal.number, init_drops);
     signal.synchronous || blocked || !ignored
 }
 
@@ -682,9 +693,7 @@ pub(crate) fn next_pending(process: &ThreadState, skip_ignored: bool) -> Option<
                 .get(&signal.number)
                 .copied()
                 .unwrap_or_default();
-            let ignored = !signal.synchronous
-                && (action.handler == 1
-                    || action.handler == 0 && matches!(signal.number, 17 | 18 | 23 | 28));
+            let ignored = !signal.synchronous && ignores(action.handler, signal.number, false);
             eligible && (!skip_ignored || !ignored)
         })
         .min_by_key(|(index, signal)| {
@@ -980,6 +989,22 @@ pub(crate) fn expire_timer(process: &mut ThreadState, now: u64) {
 #[cfg(test)]
 mod fatal_tests {
     use super::*;
+
+    /// `SIG_IGN` ignores every signal it can be set for, the default only
+    /// SIGCHLD, SIGCONT, SIGURG and SIGWINCH, or every signal when the
+    /// init of a nested PID namespace drops it, and a handler none.
+    #[test]
+    fn an_action_ignores_by_sig_ign_by_default_or_as_an_init_drops() {
+        for number in 1..=64 {
+            let by_default = matches!(number, 17 | 18 | 23 | 28);
+            assert!(ignores(SIG_IGN, number, false), "{number}");
+            assert!(ignores(SIG_IGN, number, true), "{number}");
+            assert_eq!(ignores(0, number, false), by_default, "{number}");
+            assert!(ignores(0, number, true), "{number}");
+            assert!(!ignores(0x1000, number, false), "{number}");
+            assert!(!ignores(0x1000, number, true), "{number}");
+        }
+    }
 
     /// `sig_fatal`, less the signals that dump core.
     #[test]

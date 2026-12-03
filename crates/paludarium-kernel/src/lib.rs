@@ -2128,15 +2128,12 @@ impl Kernel {
                 let siginfo = signals::siginfo(&thread.state, &signal);
                 return self.terminate_with(thread, signal.number, siginfo);
             }
-            if action.handler == 1
-                || action.handler == 0 && matches!(signal.number, 17 | 18 | 23 | 28)
-            {
-                continue;
-            }
             // The init of a nested PID namespace takes no signal it has no
             // handler for, but SIGKILL and SIGSTOP, which come only forced
             // (Linux's SIGNAL_UNKILLABLE in `get_signal`).
-            if action.handler == 0 && !matches!(signal.number, 9 | 19) && self.group.unkillable() {
+            let init_drops =
+                action.handler == 0 && !matches!(signal.number, 9 | 19) && self.group.unkillable();
+            if signals::ignores(action.handler, signal.number, init_drops) {
                 continue;
             }
             if signal.number == 19 || action.handler == 0 && matches!(signal.number, 20..=22) {

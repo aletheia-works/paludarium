@@ -1143,11 +1143,14 @@ fn sleep_until(
 fn ends_sleep(process: &ThreadState) -> bool {
     process.pending.iter().any(|s| {
         process.signal_mask & (1u64 << (s.number - 1)) == 0
-            && process.signal_actions.get(&s.number).is_none_or(|a| {
-                a.handler != 1 && (a.handler != 0 || !matches!(s.number, 17 | 18 | 23 | 28))
-            })
-            && (process.signal_actions.contains_key(&s.number)
-                || !matches!(s.number, 17 | 18 | 23 | 28))
+            && !signals::ignores(
+                process
+                    .signal_actions
+                    .get(&s.number)
+                    .map_or(0, |a| a.handler),
+                s.number,
+                false,
+            )
     })
 }
 /// Linux's `KTIME_MAX`, where its times stop.
@@ -4700,7 +4703,7 @@ fn sys_rt_sigaction(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // `was_ignored` has it; one ignored by default, or by the init of
         // a nested PID namespace, waits for its timer's next expiry, which
         // finds it queued and puts it back.
-        if new.handler == 1 || new.handler == 0 && matches!(key, 17 | 18 | 23 | 28) {
+        if signals::ignores(new.handler, key, false) {
             c.group.discard_pending(key, c.process);
         } else if old.handler == 1 {
             c.group.unignore_timers(key, Some(c.tid));

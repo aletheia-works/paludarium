@@ -450,12 +450,11 @@ impl SignalInbox {
             .get(&number)
             .copied()
             .unwrap_or_default();
-        Some(
-            action.handler == signals::SIG_IGN
-                || action.handler == 0
-                    && (matches!(number, 17 | 18 | 23 | 28)
-                        || self.tif.drops_unhandled(number, synchronous)),
-        )
+        Some(signals::ignores(
+            action.handler,
+            number,
+            self.tif.drops_unhandled(number, synchronous),
+        ))
     }
     /// This inbox's address, which names its drain's hand-overs.
     fn address(&self) -> usize {

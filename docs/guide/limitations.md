@@ -717,7 +717,8 @@ verified.
   of a value whose sign bit is clear too), five at most as master has it
   (Linux 7.0 tells six), but not a copy plus a constant or a narrower
   spill or fill, which Linux follows and which count among the five here
-  but are told nothing. Of a narrower spill it keeps only a known value. It also prunes no states: a path
+  but are told nothing; a narrower spill keeps only a known value. It
+  also prunes no states: a path
   that reaches a state another was in is not walked again, but its
   instructions are counted all the same, so a program with many branches
   may reach the limits sooner. A lookup's result may be null until a

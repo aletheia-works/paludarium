@@ -36092,10 +36092,10 @@ static int time_offsets_case(void) {
    monotonic or boot-time clock is the waiter's clock's, for
    clock_nanosleep, timer_settime, timerfd_settime and the futex waits. Each
    wait is to 50 ms from now on the waiter's clock, or to a time past, and a
-   SIGALRM after 3 s ends one that waits on another clock. io_uring's
-   absolute timeouts take the offsets only since Linux 7.1, and the rows
-   show what the CI kernel does. Only whether each ended in time, and how,
-   is compared. */
+   SIGALRM after 3 s ends one that waits on another clock. Only whether
+   each ended in time, and how, is compared. io_uring's absolute timeouts
+   are left out: they take the offsets since Linux 7.1, and the CI runners'
+   kernels differ there. */
 static void ow_alarm(int sig) { (void)sig; }
 static long long ow_at(clockid_t id, long long from_now) { return to_clock(id) + from_now; }
 static struct timespec ow_ts(long long ns) {
@@ -36194,34 +36194,6 @@ static int time_offset_waits_case(void) {
         until = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
         start = ow_start();
         ow_result("futex2-wait", syscall(455, &word, 0, 0xffffffffUL, 2 | 128, &until, CLOCK_MONOTONIC), start);
-        /* io_uring: IORING_OP_TIMEOUT with IORING_TIMEOUT_ABS, then
-           io_uring_enter's IORING_ENTER_ABS_TIMER (with
-           IORING_ENTER_EXT_ARG), each on the monotonic clock. */
-        struct uring ring;
-        if (uring_open(&ring, 4)) {
-            printf("uring: open errno=%d\n", errno);
-        } else {
-            struct timespec when = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
-            unsigned char *sqe = uring_push(&ring, 11, 1);
-            unsigned long addr = (unsigned long)(uintptr_t)&when;
-            unsigned len = 1, flags = 1;
-            memcpy(sqe + 16, &addr, 8);
-            memcpy(sqe + 24, &len, 4);
-            memcpy(sqe + 28, &flags, 4);
-            start = ow_start();
-            ow_result("uring-timeout", uring_enter(ring.fd, 1, 1, 1, NULL, 0), start);
-            uring_reap(&ring, "uring-timeout-cqes");
-            struct {
-                uint64_t sigmask;
-                uint32_t sigmask_size, min_wait;
-                uint64_t ts;
-            } arg = {0, 0, 0, 0};
-            when = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
-            arg.ts = (uint64_t)(uintptr_t)&when;
-            start = ow_start();
-            ow_result("uring-abs-timer", uring_enter(ring.fd, 0, 1, 1 | 8 | 32, &arg, sizeof arg), start);
-            close(ring.fd);
-        }
         fflush(stdout);
         _exit(0);
     }

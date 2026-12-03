@@ -1475,6 +1475,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   単調時計と起動時刻の時計は、エミュレーターが始まったとき（WebAssembly では、それを動かすページか
   ワーカーが始まったとき）に 0 近くから始まり、Linux ではマシンの起動から数えます。そのため、それからの
   時間より大きい負のオフセットは時計を 0 より前にするので `ERANGE` になります。Linux では受け付けます。
+  io_uring の絶対時刻のタイムアウト（`IORING_TIMEOUT_ABS` と、`io_uring_enter` の
+  `IORING_ENTER_ABS_TIMER`）にはオフセットを当てません。これは Linux 7.0 と同じで、Linux の
+  master（9cc6bac1bebf と 45d2b37a37ab 以降）では待つ側の時計のものとして受け取ります。
   最初の PID 名前空間の `pid_max` は、ホストのものに
   よらず、Linux の最大の 4194304 から始まります。ソケットの資格情報（`SCM_CREDENTIALS`、
   `SO_PEERCRED`）や fanotify のイベントが取っておいたタスクの番号は、入れ子の名前空間では、

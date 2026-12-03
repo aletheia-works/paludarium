@@ -9090,6 +9090,59 @@ mod id_reuse {
         drop((other, om));
     }
     #[test]
+    fn a_root_in_a_task_s_proc_directory_finds_nothing_once_it_is_gone() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // `/proc/self` is followed: the root is the child's own directory.
+        put_path(&cm, "/proc/self");
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, &format!("/proc/{}/root", ct.tid));
+        let n = syscall(&mut k, &mut t, &m, 89, [DATA, DATA + 0x800, 64, 0, 0, 0]);
+        let mut link = vec![0; n as usize];
+        m.read(GuestAddr(DATA + 0x800), &mut link).unwrap();
+        assert_eq!(link, format!("/proc/{}", ct.tid).as_bytes());
+        put_path(&m, &format!("/proc/{}", ct.tid));
+        assert_eq!(syscall(&mut k, &mut t, &m, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            read(&mut k, &mut t, &m, "/stat")
+                .split(|&b| b == b' ')
+                .next(),
+            Some(format!("{}", ct.tid).as_bytes())
+        );
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(ct.tid));
+        put_path(&m, "/status");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        assert_eq!(k.processes.allocate(), Ok(301));
+        // The same ID for a new task, whose directory it is not.
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(ot.tid, ct.tid);
+        for (path, found) in [
+            ("/status", false),
+            ("/../status", false),
+            ("/..", true),
+            ("/", true),
+        ] {
+            put_path(&m, path);
+            let r = syscall(&mut k, &mut t, &m, 2, [DATA, 0o200_000, 0, 0, 0, 0]);
+            assert_eq!(r < 1024, found, "{path}: {}", r as i64);
+        }
+        // A working directory at the root keeps its task too.
+        put_path(&m, "/");
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "status");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        drop((other, om));
+    }
+    #[test]
     fn a_timer_on_a_process_s_cpu_time_finds_no_task_once_its_id_is_handed_out_again() {
         let (mut k, mut t, m) = setup();
         assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);

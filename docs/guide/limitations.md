@@ -291,10 +291,15 @@ verified.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
-- **Roots of their own, in part**: `chroot` into a directory deeper in the
-  generated `/proc` or `/dev` (such as `/dev/pts`, `/proc/self` or
-  `/proc/sys`) gives `ENOENT`, where Linux makes it the root; `/proc` and
-  `/dev` themselves may be the root. Another root's `/proc` or `/dev` shows
+- **Roots of their own, in part**: a root in a task's `/proc` directory
+  whose task is gone finds no name in it, as on Linux, but the root itself
+  is `ENOENT` for `open`, `stat` and `chdir`, or shows the directory of a
+  new task given the same ID, where Linux still finds the directory and
+  only its listing is `ENOENT`; `getcwd` there gives `/` where Linux gives
+  `ENOENT`. The same holds for a working directory in such a directory. In
+  a path that climbs above a root the kernel generates (such as
+  `/proc/sys`), a `..` after a directory below that root ends the walk
+  there, where Linux goes up. Another root's `/proc` or `/dev` shows
   the generated files only through a proc file system mounted there or a
   bind mount of `/proc` or `/dev` (or a directory in them) made onto it
   before. In a path that climbs above the root as written,

@@ -17342,6 +17342,53 @@ static void cr_generated(const char *root, const char *name, const char *other) 
     }
     printf("%s: status=%d\n", root, reaped(child));
 }
+/* A root in a task's /proc directory: /proc/self is followed, so a child
+   forked under it still finds its parent's files there, and once that task
+   is gone nothing is found in it. */
+static void cr_task_roots(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(90);
+        pid_t mid = fork();
+        if (mid == 0) {
+            if (cr_call("/proc/self")) _exit(89);
+            pid_t low = fork();
+            if (low == 0) {
+                char text[64] = {0};
+                int fd = open("/stat", O_RDONLY);
+                if (fd < 0 || read(fd, text, sizeof text - 1) < 0) _exit(88);
+                printf("self: forked child reads its parent's=%d\n",
+                       atoi(text) == (int)getppid());
+                _exit(0);
+            }
+            printf("self: child status=%d\n", reaped(low));
+            _exit(0);
+        }
+        printf("self: status=%d\n", reaped(mid));
+        int gate[2];
+        if (pipe(gate)) _exit(87);
+        pid_t task = fork();
+        if (task == 0) {
+            char c;
+            close(gate[1]);
+            ssize_t got = read(gate[0], &c, 1);
+            _exit(got < 0);
+        }
+        close(gate[0]);
+        char path[64];
+        snprintf(path, sizeof path, "/proc/%d", (int)task);
+        long rooted = cr_call(path);
+        int before = access("/status", F_OK) ? errno : 0;
+        close(gate[1]);
+        int status = reaped(task);
+        printf("task root: chroot=%ld before=%d status=%d after=%d\n", rooted, before, status,
+               access("/status", F_OK) ? errno : 0);
+        _exit(0);
+    }
+    printf("task roots: status=%d\n", reaped(child));
+}
 static int chroot_case(const char *self) {
     if (!mkdtemp(cr_base)) return 93;
     chmod(cr_base, 0755);
@@ -17499,6 +17546,11 @@ static int chroot_case(const char *self) {
     printf("cleaned=%d\n", rmdir(cr_base) == 0);
     cr_generated("/proc", "/self/status", "/null");
     cr_generated("/dev", "/null", "/self/status");
+    cr_generated("/dev/pts", "/ptmx", "/null");
+    cr_generated("/proc/sys", "/kernel/ostype", "/self/status");
+    cr_generated("/proc/self", "/status", "/null");
+    cr_generated("/proc/thread-self", "/status", "/null");
+    cr_task_roots();
     return 0;
 }
 

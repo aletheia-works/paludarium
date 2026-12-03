@@ -17213,14 +17213,13 @@ fn chroot_keeps_paths_to_the_new_root() {
     let p = s(&mut f, 0, b"/none");
     assert_eq!(f.ret(161, &[p]), errno(Errno::ENOENT));
 }
-/// `/proc` and `/dev` may be the root, as any directory may be on Linux:
-/// below it are the generated files, found by their paths from there, `..`
-/// stops at it, and `/proc/<pid>/mountinfo` lists only the mounts under
-/// it. A directory deeper in them (`/dev/pts`, `/proc/self`, `/proc/sys`)
-/// is `ENOENT` (a limitation the guide lists), where Linux makes it the
-/// root.
+/// `/proc`, `/dev` and the directories in them may be the root, as any
+/// directory may be on Linux: below it are the generated files, found by
+/// their paths from there, `..` stops at it, and `/proc/<pid>/mountinfo`
+/// lists only the mounts under it. `/proc/self` and `/proc/thread-self`
+/// are followed to the caller's own directory.
 #[test]
-fn chroot_into_proc_and_dev_finds_their_files() {
+fn chroot_into_generated_directories_finds_their_files() {
     let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
         let mut bytes = text.to_vec();
         bytes.push(0);
@@ -17295,10 +17294,44 @@ fn chroot_into_proc_and_dev_finds_their_files() {
         };
         assert_eq!(points, expected);
     }
-    for deeper in [&b"/dev/pts"[..], b"/proc/self", b"/proc/sys"] {
+    // A directory deeper in them may be the root too, with no place in
+    // the file system below it.
+    for (deeper, listed_name, inside, outside) in [
+        (&b"/dev/pts"[..], &b"ptmx"[..], &b"/ptmx"[..], &b"/null"[..]),
+        (b"/proc/sys", b"kernel", b"/kernel/ostype", b"/self/status"),
+        (b"/proc/self", b"status", b"/status", b"/null"),
+        (b"/proc/thread-self", b"status", b"/status", b"/null"),
+    ] {
         let mut f = fixture();
         let p = s(&mut f, 0, deeper);
-        assert_eq!(f.ret(161, &[p]), errno(Errno::ENOENT));
+        assert_eq!(f.ret(161, &[p]), 0);
+        let p = s(&mut f, 0, b"/");
+        assert_eq!(f.ret(80, &[p]), 0);
+        assert_eq!(cwd(&mut f), b"/");
+        // Opened only: a read of `/ptmx` waits for input.
+        let open = |f: &mut Fixture, path: &[u8]| -> u64 {
+            let p = s(f, 0, path);
+            let fd = f.ret(257, &[here, p, 0o4000, 0]);
+            if (fd as i64) >= 0 {
+                f.ret(3, &[fd]);
+                return 0;
+            }
+            fd
+        };
+        assert_eq!(open(&mut f, inside), 0);
+        assert_eq!(
+            open(&mut f, &[b"/..", inside].concat()),
+            0,
+            "{}",
+            String::from_utf8_lossy(deeper)
+        );
+        assert_eq!(open(&mut f, outside), errno(Errno::ENOENT));
+        let p = s(&mut f, 0, b"/");
+        let fd = f.ret(2, &[p, 0o200_000, 0]);
+        let n = f.ret(217, &[fd, DATA + 0x1000, 0x1000]);
+        let listed = bytes(&mut f, n);
+        let entry = [listed_name, b"\0"].concat();
+        assert!(listed.windows(entry.len()).any(|w| w == entry));
     }
 }
 /// A `..` that climbs above the root as written goes up from the target of

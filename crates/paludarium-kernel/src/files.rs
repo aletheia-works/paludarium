@@ -164,6 +164,10 @@ pub struct Files {
     /// found from it once the task is gone, even when its ID is handed out
     /// again; shared with the cwd.
     cwd_task: Arc<Mutex<Option<crate::proc::Held>>>,
+    /// The task of a root in its `/proc` directory, as [`Self::cwd_task`]
+    /// is the working directory's: `fs->root` holds its `struct pid` too;
+    /// shared with the cwd.
+    root_task: Arc<Mutex<Option<crate::proc::Held>>>,
     /// Shared with the cwd: `CLONE_FS` shares both, as on Linux.
     umask: Arc<AtomicU32>,
     /// The root `chroot` gave, `None` for the machine's: Linux's
@@ -352,6 +356,7 @@ impl Default for Files {
             cwd: Arc::new(Mutex::new(b"/".to_vec())),
             home: Arc::default(),
             cwd_task: Arc::default(),
+            root_task: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
             root: Arc::default(),
             root_pin: Arc::default(),
@@ -790,6 +795,29 @@ impl Files {
     /// that is gone.
     fn cwd_task_gone(&self) -> bool {
         self.cwd_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(crate::proc::Held::gone)
+    }
+    /// Keeps `task` as the task of the root, which is in its `/proc`
+    /// directory, or none.
+    fn set_root_task(&self, task: Option<crate::proc::Held>) {
+        *self
+            .root_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = task;
+    }
+    /// The task of the root, which is in its `/proc` directory, or none.
+    fn root_task(&self) -> Option<crate::proc::Held> {
+        self.root_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    /// Whether the root is the `/proc` directory of a task that is gone.
+    fn root_task_gone(&self) -> bool {
+        self.root_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -1262,8 +1290,20 @@ impl Files {
             if up && written {
                 ups -= 1;
             }
-            let here = fs.metadata(&at, false);
-            if here.is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY) {
+            // A generated root (`/dev/pts`, `/proc/sys`) has no place in the
+            // file system; it and the directories above it are directories,
+            // as `chroot` found it to be one.
+            let above_root = |at: &[u8]| {
+                at == b"/"
+                    || root
+                        .strip_prefix(at)
+                        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+            };
+            if above_root(&at)
+                || fs
+                    .metadata(&at, false)
+                    .is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY)
+            {
                 if up {
                     if at != root && at != b"/" {
                         let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
@@ -1275,6 +1315,10 @@ impl Files {
                     continue;
                 }
                 let next = child_of(&at, &part);
+                if above_root(&next) {
+                    at = next;
+                    continue;
+                }
                 match fs.metadata(&next, false) {
                     Ok(stat) if stat.mode & 0o170000 == SYMLINK && links < 40 => {
                         links += 1;
@@ -1315,9 +1359,21 @@ impl Files {
         if p.is_empty() {
             return Err(Errno::ENOENT);
         }
+        // A name in the directory of a task that is gone is not there
+        // (`proc_pident_lookup`), though `..` still leads out of it.
+        let named = p
+            .split(|&b| b == b'/')
+            .find(|name| !name.is_empty() && *name != b".")
+            .is_some_and(|name| name != b"..");
         if p.first() == Some(&b'/') {
             if root == b"/" {
                 return Ok(p);
+            }
+            if self.root_task_gone()
+                && p.split(|&b| b == b'/')
+                    .any(|name| !matches!(name, b"" | b"." | b".."))
+            {
+                return Err(Errno::ENOENT);
             }
             let start = p.iter().position(|&b| b != b'/').unwrap_or(p.len());
             let rest = &p[start..];
@@ -1328,12 +1384,6 @@ impl Files {
             }
             return Ok(at);
         }
-        // A name in the directory of a task that is gone is not there
-        // (`proc_pident_lookup`), though `..` still leads out of it.
-        let named = p
-            .split(|&b| b == b'/')
-            .find(|name| !name.is_empty() && *name != b".")
-            .is_some_and(|name| name != b"..");
         let mut base = if dir as i32 == -100 {
             if named && self.cwd_task_gone() {
                 return Err(Errno::ENOENT);
@@ -1396,6 +1446,7 @@ impl Files {
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.change_directory(b"/".to_vec());
         self.set_cwd_task(None);
+        self.set_root_task(None);
     }
     /// This task's own copy of the descriptor table, as `unshare_fd` gives
     /// one (for `unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE` and exec): of a
@@ -1460,6 +1511,12 @@ impl Files {
             ));
             child.cwd_task = Arc::new(Mutex::new(
                 self.cwd_task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ));
+            child.root_task = Arc::new(Mutex::new(
+                self.root_task
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
@@ -6876,9 +6933,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     crate::permissions::MAY_EXEC,
                 )?;
             }
-            let task = task_path(c, &p)
-                .and_then(|path| tasks::find(c, &path).ok())
-                .map(|task| tasks::held(c.processes, &task));
+            // The root keeps its own task, which may be gone and its ID
+            // handed out again.
+            let task = if p == c.files.root() {
+                c.files.root_task()
+            } else {
+                task_path(c, &p)
+                    .and_then(|path| tasks::find(c, &path).ok())
+                    .map(|task| tasks::held(c.processes, &task))
+            };
             c.files.change_directory(p);
             c.files.set_cwd_task(task);
             Ok(0)
@@ -6917,13 +6980,35 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
-            // `/proc` and `/dev` may be the root, as any directory may on
-            // Linux: the generated files are found below it by their own
-            // paths. A directory deeper in them (`/dev/pts`, `/proc/self`)
-            // has no place in the file system to keep to (`ENOENT`, a
-            // limitation the guide lists).
-            let root = resolved(c.files, &p).ok_or(Errno::ENOENT)?;
+            // Any directory may be the root, as on Linux: one the kernel
+            // generates (`/proc/sys`, `/dev/pts`) has no place in the file
+            // system below it, and its files are found by their own paths.
+            // `/proc/self` and `/proc/thread-self` lead to the caller's own
+            // directory, which keeps its task: once that is gone, nothing is
+            // found from the root (`proc_pident_lookup`).
+            let root = match resolved(c.files, &p) {
+                Some(root) => root,
+                None => {
+                    let root = own_proc(c, &paludarium_vfs::normalize_path(&p)?);
+                    if !generated(&root) {
+                        return Err(Errno::ENOENT);
+                    }
+                    root
+                }
+            };
+            let task = match task_path(c, &root) {
+                Some(path) if matches!(path.entry, crate::proc::TaskEntry::Directory) => {
+                    tasks::find(c, &path)
+                        .ok()
+                        .map(|task| tasks::held(c.processes, &task))
+                }
+                Some(_) => None,
+                // The caller's own process directory.
+                None => (root == own_proc(c, b"/proc/self"))
+                    .then(|| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid)),
+            };
             c.files.set_root(root)?;
+            c.files.set_root_task(task);
             Ok(0)
         }
         82 | 264 | 316 => {

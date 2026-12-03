@@ -1727,8 +1727,53 @@ impl Network {
                     &u.out.flow,
                     now,
                 );
-                let _ = self.unicast_out(u.out, reach, now);
+                // One whose neighbour is unresolved again waits again.
+                if let Some(Unsent::Waits(at, hop, out)) = self.unicast_out(u.out, reach, now) {
+                    self.wait_for_neighbour(Unreached {
+                        neighbour: (out.index, hop),
+                        at,
+                        out,
+                        ..u
+                    });
+                }
             }
+        }
+    }
+    /// The datagram `u` waits for its neighbour until that gives up, unless
+    /// that resolves first ([`Self::send_waiting`]). The oldest that wait
+    /// for that neighbour are dropped, with no error, past
+    /// [`UNRESOLVED_BYTES`] of them (`__neigh_event_send`), and those of
+    /// sockets gone whose neighbour has given up are forgotten.
+    fn wait_for_neighbour(&self, u: Unreached) {
+        let neighbour = u.neighbour;
+        let now = u
+            .host
+            .clock(paludarium_host::ClockId::Monotonic)
+            .unwrap_or(0);
+        let mut unreached = self
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unreached.retain(|u| u.socket.strong_count() > 0 || now < u.at);
+        let mut waiting: usize = unreached
+            .iter()
+            .filter(|u| u.neighbour == neighbour)
+            .map(|u| u.out.bytes.len())
+            .sum();
+        while waiting + u.out.bytes.len() > UNRESOLVED_BYTES {
+            let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
+                break;
+            };
+            waiting -= unreached.remove(oldest).out.bytes.len();
+        }
+        unreached.push(u);
+        drop(unreached);
+        // A neighbour that resolved on another thread after `reach` found
+        // it unresolved, and before this one waited, has told nothing of
+        // it: it is sent now, as Linux's neighbour, locked meanwhile, would
+        // have sent it.
+        if self.addresses().neigh_valid(neighbour.0, neighbour.1) {
+            self.send_waiting_for(neighbour);
         }
     }
     /// What becomes, at the host's monotonic `now`, of the unicast
@@ -3295,48 +3340,15 @@ impl InetSocket {
     /// The datagram `out` waits for its `neighbour` until `at`, when that
     /// gives up and ICMP's host unreachable comes back for it
     /// ([`Self::deliver_unreached`]), unless that resolves first
-    /// ([`Network::send_waiting`]). The oldest that wait for that neighbour
-    /// are dropped, with no error, past [`UNRESOLVED_BYTES`] of them
-    /// (`__neigh_event_send`), and those of sockets gone whose neighbour
-    /// has given up are forgotten.
+    /// ([`Network::wait_for_neighbour`]).
     fn wait_for_neighbour(&self, at: u64, neighbour: (i32, IpAddr), out: Out) {
-        let mut unreached = self
-            .network
-            .unreached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let now = self.now().unwrap_or(0);
-        unreached.retain(|u| u.socket.strong_count() > 0 || now < u.at);
-        let mut waiting: usize = unreached
-            .iter()
-            .filter(|u| u.neighbour == neighbour)
-            .map(|u| u.out.bytes.len())
-            .sum();
-        while waiting + out.bytes.len() > UNRESOLVED_BYTES {
-            let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
-                break;
-            };
-            waiting -= unreached.remove(oldest).out.bytes.len();
-        }
-        unreached.push(Unreached {
+        self.network.wait_for_neighbour(Unreached {
             socket: Weak::clone(&self.this),
             host: Arc::clone(&self.host),
             at,
             neighbour,
             out,
         });
-        drop(unreached);
-        // A neighbour that resolved on another thread after `reach` found
-        // it unresolved, and before this one waited, has told nothing of
-        // it: it is sent now, as Linux's neighbour, locked meanwhile, would
-        // have sent it.
-        if self
-            .network
-            .addresses()
-            .neigh_valid(neighbour.0, neighbour.1)
-        {
-            self.network.send_waiting_for(neighbour);
-        }
         self.try_at(self.next_unreached().unwrap_or(at));
     }
     /// When the first of this socket's datagrams that wait for a neighbour

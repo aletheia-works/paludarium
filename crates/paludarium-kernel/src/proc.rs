@@ -1565,6 +1565,8 @@ pub(crate) struct OwnDirectory {
     /// Its whole `stat` at each `fstat`, for `/dev`, whose mode, owner and
     /// times root may change while it is open ([`Self::stat_from`]).
     live: Option<LiveStat>,
+    /// Whether it is a task's `fd` ([`Self::counting`]).
+    counting: bool,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
@@ -1581,6 +1583,7 @@ impl OwnDirectory {
             owner: None,
             live: None,
             task: None,
+            counting: false,
         }
     }
     /// The same, of the task `task` keeps.
@@ -1594,6 +1597,18 @@ impl OwnDirectory {
     /// (`get_proc_task` finds none).
     pub(crate) fn task_gone(&self) -> bool {
         self.task.as_ref().is_some_and(Held::gone)
+    }
+    /// The task of a task's directory.
+    pub(crate) fn task(&self) -> Option<&Held> {
+        self.task.as_ref()
+    }
+    /// The same, a task's `fd`, whose `fstat` counts the task's open
+    /// descriptors: `ENOENT` once the task is gone (`proc_readfd_count`).
+    pub(crate) fn counting(self) -> Self {
+        Self {
+            counting: true,
+            ..self
+        }
     }
     /// The same, whose `fstat` gives what `live` gives at that time.
     pub(crate) fn stat_from(self, live: LiveStat) -> Self {
@@ -1635,6 +1650,9 @@ impl FileHandle for OwnDirectory {
     fn stat(&self) -> Result<FileStat, Errno> {
         if let Some(live) = &self.live {
             return Ok(live());
+        }
+        if self.counting && self.task_gone() {
+            return Err(Errno::ENOENT);
         }
         Ok(match &self.owner {
             Some(owner) => {
@@ -1775,6 +1793,10 @@ impl Owners {
 pub(crate) struct Held {
     processes: std::sync::Weak<crate::processes::Processes>,
     tasks: [crate::processes::TaskRef; 2],
+    /// Who owned the task's directories when it was taken, a 0555 one's
+    /// and another's, as each inode keeps the owner its last lookup gave
+    /// it (`pid_update_inode`); root's when not known.
+    owners: [(u32, u32); 2],
 }
 impl Held {
     pub(crate) fn new(
@@ -1785,7 +1807,21 @@ impl Held {
         Self {
             processes: std::sync::Arc::downgrade(processes),
             tasks: [processes.task_ref(pid), processes.task_ref(tid)],
+            owners: [(0, 0); 2],
         }
+    }
+    /// The same, its directories owned by `owners`: a 0555 one's and
+    /// another's.
+    pub(crate) fn owned_by(self, owners: [(u32, u32); 2]) -> Self {
+        Self { owners, ..self }
+    }
+    /// Who owned its directory of mode `mode` when it was taken.
+    pub(crate) fn owner(&self, mode: u32) -> (u32, u32) {
+        self.owners[usize::from(mode & 0o7777 != 0o555)]
+    }
+    /// The IDs of its process and thread.
+    pub(crate) fn ids(&self) -> (u32, u32) {
+        (self.tasks[0].id, self.tasks[1].id)
     }
     /// Whether the table is there but the task the file was opened on is
     /// not.

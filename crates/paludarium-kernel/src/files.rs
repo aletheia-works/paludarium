@@ -1369,6 +1369,73 @@ impl Files {
         }
         path
     }
+    /// Where the path `p` from `dir` ends when it starts at a directory of
+    /// a task that is gone (the root for an absolute one) and names
+    /// nothing but `.` and `..`: a directory of that task ([`GoneEnd`]),
+    /// none for any other path. An empty `p` is the directory `dir` itself.
+    /// Errors are the walk's ([`walk_gone`]).
+    pub(crate) fn gone_end(&self, dir: u64, p: &[u8]) -> Result<Option<GoneEnd>, Errno> {
+        let names = || p.split(|&b| b == b'/').filter(|name| !name.is_empty());
+        if names().any(|name| name != b"." && name != b"..") {
+            return Ok(None);
+        }
+        let root = self.root();
+        let (at, task, at_root) = if p.first() == Some(&b'/') {
+            if root == b"/" {
+                return Ok(None);
+            }
+            (root.clone(), self.root_task(), true)
+        } else if p.is_empty() || dir as i32 != -100 {
+            let Ok(d) = self.descriptor(dir) else {
+                return Ok(None);
+            };
+            let task = d
+                .file
+                .as_any()
+                .and_then(|any| any.downcast_ref::<crate::proc::OwnDirectory>())
+                .and_then(|directory| directory.task().cloned());
+            let at = d.shown.unwrap_or(d.path);
+            let at_root = at == root;
+            (at, task, at_root)
+        } else {
+            let cwd = self
+                .cwd
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let task = self
+                .cwd_task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let at_root = cwd == root;
+            (cwd, task, at_root)
+        };
+        let Some(task) = task.filter(crate::proc::Held::gone) else {
+            return Ok(None);
+        };
+        let Some(mut below) = below_task(&at) else {
+            return Ok(None);
+        };
+        let depth = gone_depth(&below, p, at_root)?;
+        // Its path, `at`'s with as many names taken off as the walk went
+        // up; above `thread-self`, by the IDs the directory kept.
+        let mut path = paludarium_vfs::normalize_path(&at).map_err(|_| Errno::ENOENT)?;
+        if depth < 2 && below.get(1).is_some_and(|name| name == b"thread-self") {
+            let (pid, _) = task.ids();
+            path = format!("/proc/{pid}").into_bytes();
+            if depth == 1 {
+                path.extend_from_slice(b"/task");
+            }
+        } else {
+            for _ in depth..below.len() {
+                let last = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                path.truncate(last);
+            }
+        }
+        below.truncate(depth);
+        Ok(Some(GoneEnd { below, task, path }))
+    }
     fn joined(&self, root: &[u8], dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         if p.is_empty() {
             return Err(Errno::ENOENT);
@@ -1408,7 +1475,9 @@ impl Files {
             cwd
         } else {
             let d = self.descriptor(dir)?;
-            if d.file.stat()?.mode & 0o170000 != 0o040000 {
+            // A directory of a task that is gone is one still, though its
+            // `getattr` may fail (`fd`'s, `ENOENT`).
+            if !proc_task_gone(&d) && d.file.stat()?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
             if proc_task_gone(&d) {
@@ -5377,6 +5446,13 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     on_tmpfs,
                 )
             }
+        } else if !raw.is_empty()
+            && let Some(end) = c.files.gone_end(dir, &raw)?
+            && let Some(found) = end.stat(c)
+        {
+            // A directory of a task that is gone, which the walk holds.
+            let (stat, device, block_size) = found?;
+            (stat, device, block_size, false, Vec::new(), end.path, false)
         } else {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             let (p, _) = lookup(c, dir, raw, follow)?;
@@ -6613,7 +6689,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         4 | 6 | 262 => {
-            let (p, out, follow) = if n == 262 {
+            let (dir, raw, out, follow) = if n == 262 {
                 if a[3] & !0x1100 != 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -6628,15 +6704,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         descriptor_block_size(c, &d),
                     );
                 }
-                let follow = a[3] & 0x100 == 0;
-                (lookup(c, a[0], raw, follow)?.0, a[2], follow)
+                (a[0], raw, a[2], a[3] & 0x100 == 0)
             } else {
-                (
-                    looked_up(c, (-100i32) as u64, a[0], n == 4)?.0,
-                    a[1],
-                    n == 4,
-                )
+                ((-100i32) as u64, path(c, a[0])?, a[1], n == 4)
             };
+            // A directory of a task that is gone, which the walk holds.
+            if !raw.is_empty()
+                && let Some(end) = c.files.gone_end(dir, &raw)?
+                && let Some(found) = end.stat(c)
+            {
+                let (s, device, block_size) = found?;
+                return stat(c, out, s, device, block_size);
+            }
+            let p = lookup(c, dir, raw, follow)?.0;
             if let Some((generated, device, block_size)) = generated_stat(c, &p, follow)? {
                 return stat(c, out, generated, device, block_size);
             }
@@ -6903,6 +6983,21 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // A directory the kernel generates, through a bind mount of
             // it: the working directory is the mount's place, as `getcwd`
             // names it, and paths from it lead there again.
+            let gone = if n == 80 {
+                c.files.gone_end((-100i32) as u64, &path(c, a[0])?)?
+            } else {
+                c.files.gone_end(a[0], b"")?
+            };
+            // A directory of a task that is gone, which the walk holds (or
+            // the descriptor), with the search permission `chdir` asks.
+            if let Some(end) = gone
+                && let Some(inode) = end.inode(c)
+            {
+                end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
+                c.files.change_directory(end.path);
+                c.files.set_cwd_task(Some(end.task));
+                return Ok(0);
+            }
             let p = if n == 80 {
                 let raw = path(c, a[0])?;
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
@@ -8557,6 +8652,44 @@ pub(crate) fn open_with(
     resolve: u64,
     reserve: bool,
 ) -> Result<(Option<u32>, Descriptor), Errno> {
+    if resolve == 0
+        && !raw.is_empty()
+        && let Some(end) = c.files.gone_end(dir, &raw)?
+    {
+        let flags = path_flags(u32::try_from(flags).map_err(|_| Errno::EINVAL)?);
+        if flags & 3 == 3 {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(opened) = open_gone(c, &end, flags) {
+            let fd = reserve
+                .then(|| c.files.reserve(c.group.nofile()))
+                .transpose()?;
+            return match opened
+                .and_then(|file| Ok((file, landlock_after_open(c, &end.path, flags)?)))
+            {
+                Ok((file, landlock)) => Ok((
+                    fd,
+                    Descriptor {
+                        shown: None,
+                        proc_view: None,
+                        keeps: None,
+                        file,
+                        path: end.path,
+                        cloexec: flags & 0x80000 != 0,
+                        opened: true,
+                        listed: Arc::default(),
+                        landlock,
+                    },
+                )),
+                Err(error) => {
+                    if let Some(fd) = fd {
+                        c.files.unreserve(fd);
+                    }
+                    Err(error)
+                }
+            };
+        }
+    }
     let p = c.files.named(dir, raw.clone())?;
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
     let flags = path_flags(flags);
@@ -8670,6 +8803,41 @@ pub(crate) fn open_with(
             Err(error)
         }
     }
+}
+/// An open of `end`, a directory of a task that is gone that the walk
+/// holds, as Linux's `do_open` makes it: `EISDIR` to create or write, and,
+/// but for `O_PATH`, the read permission `may_open` asks (`ESRCH` from
+/// `proc_pid_permission` for the process's directory and its `task`).
+/// None for a directory paludarium does not know there, or `O_TMPFILE`.
+fn open_gone(
+    c: &Context<'_>,
+    end: &GoneEnd,
+    flags: u32,
+) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
+    const O_CREAT: u32 = 0o100;
+    const O_TMPFILE: u32 = 0o20000000;
+    if flags & O_TMPFILE != 0 {
+        return None;
+    }
+    let inode = end.inode(c)?;
+    Some((|| {
+        if flags & O_CREAT != 0 {
+            return Err(Errno::EISDIR);
+        }
+        if flags & O_PATH == 0 {
+            if flags & 3 != 0 {
+                return Err(Errno::EISDIR);
+            }
+            end.permission(c, &inode, crate::permissions::MAY_READ)?;
+        }
+        let directory = crate::proc::OwnDirectory::opened(flags, inode).of_task(end.task.clone());
+        let directory = if end.below.last().is_some_and(|name| name == b"fd") {
+            directory.counting()
+        } else {
+            directory
+        };
+        Ok(PathOnly::of(Arc::new(directory), flags))
+    })())
 }
 const EXDEV: Errno = Errno(18);
 const RESOLVE_NO_XDEV: u64 = 0x01;
@@ -9411,6 +9579,11 @@ fn open_path(
             }
             let directory = crate::proc::OwnDirectory::opened(flags, stat)
                 .of_task(tasks::held(c.processes, &task));
+            let directory = if path.entry == crate::proc::TaskEntry::Descriptors {
+                directory.counting()
+            } else {
+                directory
+            };
             // The process's or thread's directory and its `ns` take their
             // owner at each `fstat` (`pid_getattr`); the others their
             // inode's, as the files do.
@@ -10840,8 +11013,17 @@ fn held_task(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Held> {
         Some(path) => tasks::find(c, &path)
             .ok()
             .map(|task| tasks::held(c.processes, &task)),
-        None => (path == own_proc(c, b"/proc/self"))
-            .then(|| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid)),
+        None => (path == own_proc(c, b"/proc/self")).then(|| {
+            let own = crate::proc::TaskPath {
+                pid: c.process.pid,
+                tid: None,
+                entry: crate::proc::TaskEntry::Directory,
+            };
+            tasks::find(c, &own).map_or_else(
+                |_| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid),
+                |task| tasks::held(c.processes, &task),
+            )
+        }),
     }
 }
 /// Where `path`, a directory in the `/proc` directory of a task, is below
@@ -10882,18 +11064,28 @@ fn walk_gone(at: &[u8], names: &[u8], at_root: bool) -> Result<(), Errno> {
     let Some(below) = below_task(at) else {
         return Ok(());
     };
-    let refused = |depth: usize| depth == 0 || (depth == 1 && below[0] == b"task");
-    let mut depth = below.len();
-    let top = if at_root { depth } else { 0 };
-    let mut names = names
-        .split(|&b| b == b'/')
-        .filter(|name| !name.is_empty())
-        .peekable();
-    if at_root && names.peek().is_none() && refused(depth) {
+    if at_root && names.split(|&b| b == b'/').all(<[u8]>::is_empty) && refused(&below) {
         return Err(Errno(3)); // ESRCH
     }
-    for name in names {
-        if refused(depth) {
+    gone_depth(&below, names, at_root).map(drop)
+}
+/// Whether `proc_pid_permission` refuses a directory `below` the process's
+/// directory once its task is gone: the process's directory itself and its
+/// `task`.
+fn refused(below: &[Vec<u8>]) -> bool {
+    match below {
+        [] => true,
+        [task] => task == b"task",
+        _ => false,
+    }
+}
+/// How far below the process's directory [`walk_gone`]'s walk of `names`
+/// from `below` ends.
+fn gone_depth(below: &[Vec<u8>], names: &[u8], at_root: bool) -> Result<usize, Errno> {
+    let mut depth = below.len();
+    let top = if at_root { depth } else { 0 };
+    for name in names.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
+        if refused(&below[..depth]) {
             return Err(Errno(3)); // ESRCH
         }
         match name {
@@ -10902,7 +11094,51 @@ fn walk_gone(at: &[u8], names: &[u8], at_root: bool) -> Result<(), Errno> {
             _ => return Err(Errno::ENOENT),
         }
     }
-    Ok(())
+    Ok(depth)
+}
+/// Where a walk from a directory of a task that is gone ends when it names
+/// nothing but `.` and `..` ([`Files::gone_end`]): at a directory of that
+/// task, which Linux's walk holds without a lookup, so the call finds that
+/// directory rather than what its path names now.
+pub(crate) struct GoneEnd {
+    /// Where it is below the process's directory ([`below_task`]).
+    below: Vec<Vec<u8>>,
+    /// The task, as the directory the walk started from kept it.
+    task: crate::proc::Held,
+    /// Its path.
+    path: Vec<u8>,
+}
+impl GoneEnd {
+    /// Its `stat` ([`tasks::gone_stat`]), none for a directory paludarium
+    /// does not know there.
+    fn stat(&self, c: &Context<'_>) -> Option<Result<(FileStat, u64, u32), Errno>> {
+        tasks::gone_stat(c, &self.path, &self.below, &self.task)
+    }
+    /// The `stat` of its inode, for a permission check: an `fd` too, whose
+    /// `getattr` is `ENOENT`.
+    fn inode(&self, c: &Context<'_>) -> Option<FileStat> {
+        if self.below.last().is_some_and(|name| name == b"fd") {
+            let (uid, gid) = self.task.owner(crate::proc::descriptors_stat().mode);
+            return Some(FileStat {
+                uid,
+                gid,
+                ..crate::proc::descriptors_stat()
+            });
+        }
+        self.stat(c)?.ok().map(|(stat, ..)| stat)
+    }
+    /// What Linux's `may_open` and `chdir` ask of it, `mask` permission:
+    /// `ESRCH` from `proc_pid_permission` for the process's directory and
+    /// its `task`, the mode's answer for the rest.
+    fn permission(&self, c: &Context<'_>, stat: &FileStat, mask: u32) -> Result<(), Errno> {
+        if refused(&self.below) {
+            return Err(Errno(3)); // ESRCH
+        }
+        if crate::permissions::unchecked(&c.process.credentials) {
+            return Ok(());
+        }
+        crate::permissions::permission(&c.process.credentials, stat, mask)
+    }
 }
 /// [`walk_gone`], or for a directory it does not know, `ENOENT` for a
 /// path that `named` something.

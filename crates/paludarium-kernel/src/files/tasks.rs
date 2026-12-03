@@ -927,12 +927,53 @@ pub(super) fn reader_root(c: &Context<'_>, opener: Vec<u8>) -> crate::proc::Read
             .unwrap_or_else(|| opener.clone())
     })
 }
-/// What a file of the task keeps of it ([`crate::proc::Held`]).
+/// What a file of the task keeps of it ([`crate::proc::Held`]), with who
+/// owns its directories now.
 pub(super) fn held(
     processes: &std::sync::Arc<crate::processes::Processes>,
     task: &Task,
 ) -> crate::proc::Held {
-    crate::proc::Held::new(processes, task.pid, task.tid)
+    let owner = |stat: FileStat| {
+        let stat = task.owned(stat);
+        (stat.uid, stat.gid)
+    };
+    crate::proc::Held::new(processes, task.pid, task.tid).owned_by([
+        owner(crate::proc::directory_stat()),
+        owner(crate::proc::descriptors_stat()),
+    ])
+}
+/// The `stat` of a directory of a task that is gone, `below` its process's
+/// directory ([`super::below_task`]), which `task` kept, as Linux's
+/// `getattr` gives it from the inode alone: the process's or a thread's
+/// directory and their `ns` are root's (`pid_getattr`), `task` and the rest
+/// keep the owner their last lookup gave them, and `fd` is `ENOENT`
+/// (`proc_readfd_count`). None for a directory paludarium does not know
+/// there.
+pub(super) fn gone_stat(
+    c: &Context<'_>,
+    path: &[u8],
+    below: &[Vec<u8>],
+    task: &crate::proc::Held,
+) -> Option<Result<(FileStat, u64, u32), Errno>> {
+    let last = match below {
+        [] => None,
+        [task, _] if task == b"task" => None,
+        [name] | [_, _, name] => Some(&name[..]),
+        _ => return None,
+    };
+    let (stat, root) = match last {
+        None => (crate::proc::directory_stat(), true),
+        Some(b"task") if below.len() == 1 => (crate::proc::directory_stat(), false),
+        Some(b"ns") => (crate::proc::namespaces_stat(), true),
+        Some(b"fd") => return Some(Err(Errno::ENOENT)),
+        _ => return None,
+    };
+    let (uid, gid) = if root { (0, 0) } else { task.owner(stat.mode) };
+    Some(Ok((
+        FileStat { uid, gid, ..stat },
+        device(c, path),
+        SMALL_BLOCK_SIZE,
+    )))
 }
 /// The task's process, thread and whether it is a thread's file, for
 /// [`AtRead::find`], with what the file keeps of it ([`Held`]).

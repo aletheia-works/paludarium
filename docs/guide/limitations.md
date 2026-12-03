@@ -298,14 +298,18 @@ verified.
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
 - **Roots of their own, in part**: once the task of a directory in its
-  `/proc` directory is gone, `stat` of the process's directory as the root
-  (`/`) is `ESRCH`, where Linux's `stat` still finds it. A path from a
-  thread's directory or `fd` there that ends at a directory of the task
-  (`.`, or `..` as its last name), and a thread's directory as the root
-  itself, are looked up again by their path, which gives `ENOENT` or the
-  directory of a new task given the same ID, where Linux finds the old
-  directory. Below `net` there, names are `ENOENT` and `..` leads out,
-  where Linux still finds them. In
+  `/proc` directory is gone, a path from there that ends at a directory of
+  the task without a name (`.`, `..` or the root itself) finds that
+  directory only for `stat`, `statx`, `open`, `chdir` and `fchdir`. Other
+  calls, `openat2` with `RESOLVE_*` flags, and a path that ends at a
+  directory of the task other than the process's or a thread's, `task`,
+  `fd` and `ns` look it up again by its path. That gives `ENOENT`, `ESRCH`
+  for the process's directory as the root, or the directory of a new task
+  given the same ID, where Linux finds the old directory. Such a `task`
+  keeps the owner the task had when the directory the walk started from
+  was taken, where Linux keeps the one its last lookup gave it. Below
+  `net` there, names are `ENOENT` and `..` leads out, where Linux still
+  finds them. In
   a path that climbs above a root the kernel generates (such as
   `/proc/sys`), a `..` after a directory below that root ends the walk
   there, where Linux goes up. Another root's `/proc` or `/dev` shows

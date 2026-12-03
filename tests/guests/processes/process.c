@@ -17349,6 +17349,13 @@ static int cr_openat(int dir, const char *name) {
     close(fd);
     return 0;
 }
+/* errno of fstatat(dir, name) (AT_EMPTY_PATH for ""), 0 for a directory,
+   -1 for another file. */
+static int cr_stat_at(int dir, const char *name) {
+    struct stat st;
+    if (fstatat(dir, name, &st, *name ? 0 : AT_EMPTY_PATH)) return errno;
+    return S_ISDIR(st.st_mode) ? 0 : -1;
+}
 /* A working directory and directories held open in a task's /proc
    directory, once the task is gone: the process's directory and its task
    are not searched (ESRCH), a thread's directory and fd find no name
@@ -17385,6 +17392,30 @@ static void cr_gone_dirs(void) {
            cr_openat(dirs[1], up), cr_openat(dirs[2], "0"), cr_openat(dirs[2], "../fd"));
     printf("gone cwd: fd=%d .=%d chdir..=%d getcwd=%d\n", cr_openat(AT_FDCWD, "fd"),
            cr_openat(AT_FDCWD, "."), chdir("..") ? errno : 0, getcwd(cwd, sizeof cwd) ? 0 : errno);
+    /* A path that names only . and .. ends at a directory of the gone
+       task, which the walk holds: stat it (pid_getattr; fd's is ENOENT),
+       open and enter it as its own permission lets (ESRCH for the
+       process's directory and task, but for O_PATH). */
+    printf("gone ends: stat thread/.=%d thread/..=%d thread/../..=%d fd/..=%d fd/.=%d fd=%d\n",
+           cr_stat_at(dirs[1], "."), cr_stat_at(dirs[1], ".."), cr_stat_at(dirs[1], "../.."),
+           cr_stat_at(dirs[2], ".."), cr_stat_at(dirs[2], "."), cr_stat_at(dirs[2], ""));
+    int held = openat(dirs[2], "..", O_PATH);
+    printf("gone ends: open fd/..=%d path=%d write=%d create=%d thread/.=%d fd/.=%d\n",
+           cr_openat(dirs[2], ".."), held < 0 ? errno : 0,
+           openat(dirs[2], "..", O_WRONLY) < 0 ? errno : 0,
+           openat(dirs[2], "..", O_RDONLY | O_CREAT, 0600) < 0 ? errno : 0,
+           cr_openat(dirs[1], "."), cr_openat(dirs[2], "."));
+    if (held >= 0) close(held);
+    int base = fchdir(dirs[0]) ? errno : 0;
+    int thread = fchdir(dirs[1]) ? errno : 0;
+    int rise = chdir("..") ? errno : 0;
+    int here = cr_stat_at(AT_FDCWD, ".");
+    int left = getcwd(cwd, sizeof cwd) ? 0 : errno;
+    int fd = fchdir(dirs[2]) ? errno : 0;
+    size_t length = getcwd(cwd, sizeof cwd) ? strlen(cwd) : 0;
+    printf("gone ends: fchdir base=%d thread=%d chdir..=%d stat.=%d getcwd=%d fchdir fd=%d"
+           " getcwd=%d\n",
+           base, thread, rise, here, left, fd, length > 3 && !strcmp(cwd + length - 3, "/fd"));
     for (int i = 0; i < 3; i++) close(dirs[i]);
     if (chdir("/")) _exit(85);
 }
@@ -17432,8 +17463,8 @@ static void cr_task_roots(void) {
         int status = reaped(task);
         printf("task root: chroot=%ld before=%d status=%d after=%d\n", rooted, before, status,
                access("/status", F_OK) ? errno : 0);
-        printf("task root itself: open=%d chdir=%d\n", cr_openat(AT_FDCWD, "/"),
-               chdir("/") ? errno : 0);
+        printf("task root itself: open=%d chdir=%d stat=%d\n", cr_openat(AT_FDCWD, "/"),
+               chdir("/") ? errno : 0, cr_stat_at(AT_FDCWD, "/"));
         _exit(0);
     }
     printf("task roots: status=%d\n", reaped(child));

@@ -2857,7 +2857,14 @@ kernel.
   Linux's: the process's directory and its `task` may not be searched, for
   `.` and `..` too, and the process's directory as the root is not opened
   itself (`ESRCH`, `proc_pid_permission`); a thread's directory, `fd` and
-  the others find no name (`ENOENT`) and lead up. `getcwd` in the
+  the others find no name (`ENOENT`) and lead up. A path there that names
+  nothing but `.` and `..` ends at that directory of the task, which the
+  walk holds, not at what its path names now: `stat` gives the directory
+  as its `getattr` does, root's for the process's and a thread's directory
+  and `ns` (`pid_getattr`) and `ENOENT` for `fd`, an open one's `fstat`
+  too (`proc_readfd_count` finds no task), and `open`, `chdir` and `fchdir` ask the directory's own
+  permission (`ESRCH` for the process's directory and `task`, but for an
+  `O_PATH` open). `getcwd` in the
   process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
   them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system

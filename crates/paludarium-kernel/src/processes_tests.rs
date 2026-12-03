@@ -9242,6 +9242,19 @@ mod id_reuse {
                 "{path}"
             );
         }
+        // Its `stat` asks no permission (`pid_getattr`): root's directory.
+        put_path(&m, "/");
+        assert_eq!(
+            syscall(
+                &mut k,
+                &mut t,
+                &m,
+                262,
+                [AT_FDCWD, DATA, DATA + 0x400, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA + 0x400 + 24)).unwrap(), 0o040_555);
         // A working directory taken at the root kept its task: nothing of
         // the new task's is found from it.
         put_path(&m, "status");
@@ -9280,6 +9293,123 @@ mod id_reuse {
             syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]),
             e(Errno::ENOENT)
         );
+    }
+    /// A path from a directory of a gone task that names only `.` and
+    /// `..` ends at a directory of that task, which Linux's walk holds:
+    /// not the directory of a new task given the same ID. Its `stat` is
+    /// `pid_getattr`'s (`proc_task_getattr`'s for `task`, `ENOENT` for
+    /// `fd`), and `open` and `chdir` ask the permission of the directory
+    /// itself.
+    #[test]
+    fn paths_that_end_at_a_gone_task_s_directory_find_that_directory() {
+        const O_DIRECTORY: u64 = 0o200_000;
+        const O_PATH: u64 = 0o10_000_000;
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
+        use_up_to(&k, 299);
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = ct.tid;
+        let at = |k: &mut Kernel, t: &mut Thread, n: u64, dir: u64, path: &str, a: u64| {
+            put_path(&m, path);
+            syscall(k, t, &m, n, [dir, DATA, a, 0, 0, 0])
+        };
+        let mut dirs = Vec::new();
+        for path in ["", &format!("/task/{pid}"), "/fd"] {
+            let fd = at(
+                &mut k,
+                &mut t,
+                257,
+                AT_FDCWD,
+                &format!("/proc/{pid}{path}"),
+                O_DIRECTORY,
+            );
+            assert!(fd < 1024, "{path}");
+            dirs.push(fd);
+        }
+        let (base, thread, fds) = (dirs[0], dirs[1], dirs[2]);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(pid));
+        assert_eq!(k.processes.allocate(), Ok(301));
+        // The same ID for a new task, whose directories these are not.
+        let (other, ot, om) = fork(&mut k, &mut t, &m);
+        assert_eq!(ot.tid, pid);
+        let mode = |k: &mut Kernel, t: &mut Thread, dir: u64, path: &str| {
+            put_path(&m, path);
+            let r = syscall(k, t, &m, 262, [dir, DATA, DATA + 0x400, 0, 0, 0]);
+            (r == 0)
+                .then(|| m.read_u64(GuestAddr(DATA + 0x400 + 24)).unwrap() as u32)
+                .ok_or(r)
+        };
+        assert_eq!(mode(&mut k, &mut t, thread, "."), Ok(0o040_555));
+        assert_eq!(mode(&mut k, &mut t, thread, ".."), Ok(0o040_555));
+        assert_eq!(mode(&mut k, &mut t, thread, "../.."), Err(e(Errno(3))));
+        assert_eq!(mode(&mut k, &mut t, fds, ".."), Ok(0o040_555));
+        assert_eq!(mode(&mut k, &mut t, fds, "."), Err(e(Errno::ENOENT)));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 5, [fds, DATA + 0x400, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        // `statx` the same, and an empty path is no directory of it.
+        for (path, flags, result) in [(".", 0, 0), ("", 0, e(Errno::ENOENT)), (".", 0x100, 0)] {
+            put_path(&m, path);
+            assert_eq!(
+                syscall(
+                    &mut k,
+                    &mut t,
+                    &m,
+                    332,
+                    [thread, DATA, flags, 0x7ff, DATA + 0x400, 0]
+                ),
+                result,
+                "{path} {flags}"
+            );
+        }
+        // `open`: the process's directory refuses it, but for `O_PATH`;
+        // the thread's and `fd` let it in, and list nothing.
+        assert_eq!(at(&mut k, &mut t, 257, fds, "..", O_DIRECTORY), e(Errno(3)));
+        let path_only = at(&mut k, &mut t, 257, fds, "..", O_PATH);
+        assert!(path_only < 1024);
+        assert_eq!(at(&mut k, &mut t, 257, fds, "..", 1), e(Errno::EISDIR));
+        assert_eq!(at(&mut k, &mut t, 257, fds, "..", 0o100), e(Errno::EISDIR));
+        for (dir, path) in [(thread, "."), (fds, "."), (fds, "./.")] {
+            let fd = at(&mut k, &mut t, 257, dir, path, O_DIRECTORY);
+            assert!(fd < 1024, "{dir} {path}");
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 217, [fd, DATA + 0x400, 512, 0, 0, 0]),
+                e(Errno::ENOENT),
+                "{dir} {path}"
+            );
+        }
+        // `chdir` and `fchdir`: the same permission, and the working
+        // directory holds the gone task's directory.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 81, [base, 0, 0, 0, 0, 0]),
+            e(Errno(3))
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 81, [thread, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "..");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]),
+            e(Errno(3))
+        );
+        assert_eq!(mode(&mut k, &mut t, AT_FDCWD, "."), Ok(0o040_555));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        put_path(&m, ".");
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "status");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 81, [fds, 0, 0, 0, 0, 0]), 0);
+        let n = syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]);
+        let mut cwd = vec![0; n as usize];
+        m.read(GuestAddr(DATA + 0x800), &mut cwd).unwrap();
+        assert_eq!(cwd, format!("/proc/{pid}/fd\0").as_bytes());
+        drop((other, om));
     }
     #[test]
     fn a_timer_on_a_process_s_cpu_time_finds_no_task_once_its_id_is_handed_out_again() {

@@ -1607,7 +1607,9 @@ verified.
   up (`icmp_global_allow`). The latest of a neighbour's datagrams wait
   within `unres_qlen_bytes` (212,992 bytes) by their lengths, the older
   dropped, where Linux counts each with its buffer's overhead
-  (`truesize`), so fewer wait there; and a
+  (`truesize`), so fewer wait there. A datagram whose socket is closed
+  while it waits is dropped, where Linux's still goes once the neighbour
+  resolves; and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

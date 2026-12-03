@@ -344,9 +344,9 @@ pub(crate) struct Network {
     /// each with when it fails, and with what. Taken out before any
     /// socket's state is locked.
     fails: Mutex<Vec<(Weak<Stream>, u64, Errno)>>,
-    /// The datagrams out through a veth end that wait for a neighbour that
-    /// never answers, in the order they went. Taken out before any
-    /// socket's state is locked.
+    /// The datagrams out through a veth end that wait for their neighbour,
+    /// in the order they went, until it resolves or gives up. Taken out
+    /// before any socket's state is locked.
     unreached: Mutex<Vec<Unreached>>,
     /// A nested network namespace's, which has nothing but its loopback
     /// and veth ends: no route to the host, and no

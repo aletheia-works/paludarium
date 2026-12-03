@@ -1785,10 +1785,10 @@ verified.
   the base one, where Linux's is random from half to one and a half times
   it; an entry's size and the queue's length in packets of x86-64's
   `struct neighbour` and `SKB_TRUESIZE`. A table counts the namespace's
-  neighbours, with statistics of 0, the hash key and mask of a new table,
-  and the times since its flush and new key since the emulator began,
-  where Linux's count every namespace's; its own parameters' references
-  are 1.
+  neighbours, with statistics of 0 and the hash key and mask of a new
+  table, where Linux's count every namespace's; in WebAssembly, the times
+  since its flush and new key are since the emulator began, not the
+  machine's boot. Its own parameters' references are 1.
   The options not listed in the features are `ENOPROTOOPT`. A namespace
   ID is given by `RTM_NEWNSID`, by telling of a veth end whose peer is in
   another namespace and by moving a veth end there: Linux's `peernet2id_alloc` gives one on its own
@@ -1833,11 +1833,11 @@ verified.
   mounts of a mount namespace: there are no control groups, so
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
   cgroup namespace it is in. In a time namespace with offsets
-  (`/proc/<pid>/timens_offsets`), the monotonic and boot-time clocks start near 0 when the
-  emulator starts (in WebAssembly, when the page or worker running it
-  started), where Linux's count from the machine's boot, so a negative
-  offset larger than the time since then moves a clock below 0 and is
-  `ERANGE`, where Linux takes it. An absolute io_uring timeout
+  (`/proc/<pid>/timens_offsets`) in WebAssembly, the monotonic and
+  boot-time clocks start near 0 when the emulator starts, where Linux's
+  count from the machine's boot, so a negative offset larger than the time
+  since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
+  the uptime is that time too. An absolute io_uring timeout
   (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.

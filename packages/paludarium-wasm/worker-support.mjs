@@ -22,7 +22,11 @@ export function listen(worker, message, error) {
   else { worker.addEventListener("message", event => message(event.data)); worker.addEventListener("error", event => error(new Error(event.message))); }
 }
 export async function stopWorker(worker) { await worker.terminate(); }
-export function imports(memory, { spawnTask, cost, net } = {}) {
+/**
+ * The Wasm imports of a worker. `origin` is the emulator's boot, as a `performance.timeOrigin`: the monotonic clock
+ * counts from it in every worker, as Linux's counts from its boot.
+ */
+export function imports(memory, { spawnTask, cost, net, origin = performance.timeOrigin } = {}) {
   const sleepWord = new Int32Array(new SharedArrayBuffer(4));
   const jit = jitImports(memory, cost);
   // The guest's network requests go to the coordinator, which owns the sockets; text is copied out of shared memory.
@@ -56,7 +60,7 @@ export function imports(memory, { spawnTask, cost, net } = {}) {
       net_resolve(id, pointer, length) { try { return request({ op: "resolve", id, name: text(pointer, length) }); } catch { return -1; } },
       net_kick(id) { request({ op: "kick", id }); },
       net_nodelay(id, on) { request({ op: "nodelay", id, on: on !== 0 }); },
-      clock_ms(kind) { return kind === 0 ? Date.now() : performance.timeOrigin + performance.now(); },
+      clock_ms(kind) { return kind === 0 ? Date.now() : Math.max(0, performance.timeOrigin + performance.now() - origin); },
       sleep_ms(ms) { Atomics.wait(sleepWord, 0, 0, Math.max(0, Math.min(ms, 10))); },
     },
   };

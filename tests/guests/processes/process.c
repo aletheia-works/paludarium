@@ -36114,8 +36114,17 @@ static int time_offsets_case(void) {
         to_show("a-joined", TO_FILE);
         printf("a: three=%ld\n", to_put("7 3 0\n  1\t4 0 and more\nboottime x\n"));
         to_show("a-three", TO_FILE);
+        /* The clocks count from the host's boot: an offset may take the
+           monotonic one back to it, not past it (ERANGE). */
+        long long since_boot = to_clock(CLOCK_MONOTONIC) / 1000000000LL;
+        char back[64];
+        snprintf(back, sizeof back, "monotonic %lld 0\n", -(since_boot + 5));
+        long past_boot = to_put(back);
+        snprintf(back, sizeof back, "monotonic %lld 0\n", since_boot > 10 ? -(since_boot - 5) : 0LL);
+        long to_boot = to_put(back);
+        printf("a: past-boot=%ld to-boot=%d\n", past_boot, to_boot == (long)strlen(back));
         /* Negative, by nanoseconds alone, once the clocks are past a
-           second: an emulator's may have started a moment ago, and a clock
+           second (in WebAssembly they start with the emulator), as a clock
            moved below 0 is ERANGE. */
         struct timespec pause = {1, 100000000};
         nanosleep(&pause, NULL);

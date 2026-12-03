@@ -5289,7 +5289,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   1 ms）。スケジューラの呼び出しも同じティックを使います。ここでは、ティックは
   単調時計でその倍数ちょうどに来て、Linux の時刻管理がティックごとに両方を更新するのと
   同じく、2 つの粗い時計は同じ瞬間に進みます。`clock_getres` は 1 ns、粗い時計では
-  ティックの長さを返します。
+  ティックの長さを返します。単調時計と起動時刻の時計は、Linux と同じくホストの起動から
+  数えるので、稼働時間はホストのものです。ブラウザーが起動時刻を教えない WebAssembly では、
+  エミュレーターが始まったときから数えます。
 
 - `clock_nanosleep` と `timer_create` は、`CLOCK_REALTIME`、`CLOCK_MONOTONIC`、
   `CLOCK_BOOTTIME`、`CLOCK_TAI`、プロセスの CPU 時計で動きます。`timer_create` は、

@@ -6398,8 +6398,9 @@ fn neighbour_parms(body: &mut Vec<u8>, v6: bool, device: Option<i32>, refs: u32)
 /// (`neightbl_valid_dump_info`). A table counts the namespace's
 /// neighbours, and its statistics are all 0, where Linux counts every
 /// namespace's; its hash's key and mask are those of a new table, and
-/// the times since it was flushed and since its key was made are since
-/// the emulator began.
+/// the times since it was flushed and since its key was made are the
+/// monotonic clock's, since the host's boot, in milliseconds cut to 32
+/// bits as `jiffies_to_msecs` cuts them.
 fn neighbour_tables(
     network: &Network,
     payload: &[u8],
@@ -6449,7 +6450,7 @@ fn neighbour_tables(
         (ends, ends6)
     };
     let addresses = network.addresses();
-    let since = u32::try_from(now / 1_000_000).unwrap_or(u32::MAX);
+    let since = (now / 1_000_000) as u32;
     let mut messages = Vec::new();
     for v6 in [false, true] {
         let family = if v6 { AF_INET6 } else { AF_INET };

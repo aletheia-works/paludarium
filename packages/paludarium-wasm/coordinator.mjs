@@ -10,6 +10,8 @@ const childWorkers = new Set();
 const idleWorkers = [];
 let workerSerial = 0;
 let disposing = false;
+// The emulator's boot: its monotonic clock counts from when this worker started, in every worker it runs in.
+const origin = performance.timeOrigin;
 /**
  * A Worker for one execution, kept for the next instead of being stopped. In WebKit, a Worker that
  * holds an instance of a shared memory ending while another thread grows that memory crashes the
@@ -278,7 +280,7 @@ async function sharedProbe() {
       };
       slot.failed = cause => { fatal(String(cause)); for (const promise of child.pending.values()) promise.reject(cause); };
       const started = child.next("started"); children.push(child);
-      slot.worker.postMessage({ type: "execute", operation: "probe", module, memory, stackTop, tlsPointer, tokenHandle: token });
+      slot.worker.postMessage({ type: "execute", origin, operation: "probe", module, memory, stackTop, tlsPointer, tokenHandle: token });
       child.diagnostics = (await started).diagnostics;
     }
     const completions = children.map(child => { const done = child.next("probe-done"); child.worker.postMessage({ type: "probe-go", space }); return done; });
@@ -347,7 +349,7 @@ async function launchTask(job, handle) {
         resolveDone();
       } else if (report.type === "failed") { fatal(report.error, report.memoryBytes); resolveDone(); }
     };
-    slot.worker.postMessage({ type: "execute", operation: "task", module, memory, sessionHandle: job.handle, taskHandle: handle, stackTop, tlsPointer, tokenHandle: token });
+    slot.worker.postMessage({ type: "execute", origin, operation: "task", module, memory, sessionHandle: job.handle, taskHandle: handle, stackTop, tlsPointer, tokenHandle: token });
   } catch (cause) { fatal(`guest Worker start failed: ${cause}`); resolveDone(); }
 }
 async function launch(message) {
@@ -391,7 +393,7 @@ async function launch(message) {
       else if (report.type === "failed") fatal(report.error, report.memoryBytes);
     };
     job.poll = setInterval(() => { try { flush(job); } catch (cause) { fatal(String(cause)); } }, 10);
-    slot.worker.postMessage({ type: "execute", module, memory, sessionHandle: handle, stackTop, tlsPointer, tokenHandle: token });
+    slot.worker.postMessage({ type: "execute", origin, module, memory, sessionHandle: handle, stackTop, tlsPointer, tokenHandle: token });
   } finally { if (typeof e.config_drop === "function") e.config_drop(config); }
 }
 port.listen(async message => {
@@ -400,7 +402,7 @@ port.listen(async message => {
     if (message.type === "init") {
       module = message.module; memory = message.memory;
       // Dropping a session closes its sockets from here: their kicks come back through the same path.
-      e = (await WebAssembly.instantiate(module, imports(memory, { net: request => queueMicrotask(() => void netRequest(null, request)) }))).exports;
+      e = (await WebAssembly.instantiate(module, imports(memory, { origin, net: request => queueMicrotask(() => void netRequest(null, request)) }))).exports;
       if (typeof e.cost_reset === "function") e.cost_reset();
       // In WebKit, growing a shared memory while other threads run in it fails them ("Out of bounds
       // memory access") or crashes the page, so grow it to close to its maximum now, before any guest

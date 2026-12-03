@@ -1,5 +1,6 @@
 # cargo-deny configuration.
 # Run: cargo deny --locked check
+# and: cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check
 
 [graph]
 all-features = true

@@ -1898,6 +1898,12 @@ impl Addresses {
             .filter(|n| n.timer && n.state & NUD_INCOMPLETE != 0)
             .map(|n| n.updated + 3 * SECOND)
     }
+    /// Whether the neighbour `ip` of the veth end `index` is valid.
+    pub(crate) fn neigh_valid(&self, index: i32, ip: IpAddr) -> bool {
+        self.neighbours
+            .iter()
+            .any(|n| n.index == index && n.ip == ip && n.state & NUD_VALID != 0)
+    }
     /// An ARP request, or a neighbour solicitation, from `ip` at `lladdr`
     /// comes in on the veth end `index` at `now` for an address of this
     /// namespace's, as `arp_process` (`neigh_event_ns`) and

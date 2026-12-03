@@ -1698,17 +1698,22 @@ impl Network {
             if n.state & crate::interface::NUD_VALID == 0 {
                 continue;
             }
-            let neighbour = (n.index, n.ip);
-            let resolved: Vec<Unreached> = self
-                .unreached
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extract_if(.., |u| u.neighbour == neighbour)
-                .collect();
-            for u in resolved {
-                if let Some(socket) = u.socket.upgrade() {
-                    socket.send_resolved(u.out);
-                }
+            self.send_waiting_for((n.index, n.ip));
+        }
+    }
+    /// The datagrams that wait for `neighbour`, which has resolved, go in
+    /// the order they were sent ([`Self::send_waiting`]). Each is taken
+    /// out once, whichever thread finds it first.
+    fn send_waiting_for(&self, neighbour: (i32, IpAddr)) {
+        let resolved: Vec<Unreached> = self
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_if(.., |u| u.neighbour == neighbour)
+            .collect();
+        for u in resolved {
+            if let Some(socket) = u.socket.upgrade() {
+                socket.send_resolved(u.out);
             }
         }
     }
@@ -3280,6 +3285,17 @@ impl InetSocket {
             out,
         });
         drop(unreached);
+        // A neighbour that resolved on another thread after `reach` found
+        // it unresolved, and before this one waited, has told nothing of
+        // it: it is sent now, as Linux's neighbour, locked meanwhile, would
+        // have sent it.
+        if self
+            .network
+            .addresses()
+            .neigh_valid(neighbour.0, neighbour.1)
+        {
+            self.network.send_waiting_for(neighbour);
+        }
         self.try_at(self.next_unreached().unwrap_or(at));
     }
     /// When the first of this socket's datagrams that wait for a neighbour

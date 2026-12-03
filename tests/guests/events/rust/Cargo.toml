@@ -14,6 +14,6 @@ name = "events-unix"
 path = "unix.rs"
 
 [dependencies]
-tokio = { version = "=1.48.0", features = ["net", "rt-multi-thread", "time"] }
+tokio = { version = "=1.54.1", features = ["net", "rt-multi-thread", "time"] }
 
 [workspace]

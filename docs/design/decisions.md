@@ -256,6 +256,12 @@ CI's own records, so anyone can check it:
    long ones, since turning the JIT on by default would add its cost to every
    command.
 
+A note on reading the first criterion: `ci.yml` cancels a run on main when a
+newer push to main starts one (`concurrency` with `cancel-in-progress`), so
+many of main's `differential-jit` jobs show as cancelled. A cancelled job did
+not finish its comparison, so it is neither a pass nor a failure: the count
+skips cancelled jobs and reads the runs that finished.
+
 The last criterion holds. With three rounds, the case that tripped changed
 from runner to runner (aube's `list` by 3% on an Intel Xeon 6973P-C; probe's
 `fs-basic`, probe's `tokio-timer` and ripgrep's `parallel` case by 1–4% on an
@@ -274,6 +280,15 @@ the JIT compiles and runs code as it did at `c615ddf8`, with the same defaults.
 A change to the compiled code, to how blocks are compiled or entered, or to the
 threshold or compiling in the background, is measured again, on the commit
 that brings it, before the switch.
+
+The workflow ran again on 2026-12-01 on main at `6cbf4a23`, three fork runs,
+all on AMD runners hosted on Azure: two on an AMD EPYC 9V74 (runs 46591936472
+and 46591940793) and one on an AMD EPYC 7763 (run 46756566016). In all three
+no case was slower; Java was 59–61% faster, Perl's hash benchmark 67–70% and
+OCaml 63–65%. The largest slowdown of a case's median was 3.6–4.2% (probe's
+`fs-basic`, `rayon` and `fs-symlink`), inside the spread of the rounds, and
+ripgrep's `no-match` was 0.1–1.5% faster. No Intel runner came up in the three
+runs, so for this commit the speed criterion has been measured on AMD only.
 
 **A known limitation of the default.** Short programs pay for their first
 compiles. A third run of the same commit, on an AMD EPYC 7763 (run

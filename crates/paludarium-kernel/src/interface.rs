@@ -1887,6 +1887,24 @@ impl Addresses {
         n.unconfirmed = false;
         (Some(lladdr), true, vec![Event::NewNeighbour(*n)])
     }
+    /// When the incomplete neighbour `ip` of the veth end `index` gives up,
+    /// 3 seconds after its first probe ([`Neighbour::arp_timer`]), failing
+    /// the packets that wait for it; none for any other.
+    pub(crate) fn neigh_gives_up(&self, index: i32, ip: impl Into<IpAddr>) -> Option<u64> {
+        let ip = ip.into();
+        self.neighbours
+            .iter()
+            .find(|n| n.index == index && n.ip == ip)
+            .filter(|n| n.timer && n.state & NUD_INCOMPLETE != 0)
+            .map(|n| n.updated + 3 * SECOND)
+    }
+    /// Whether the neighbour `ip` of the veth end `index` is valid, as one
+    /// is that resolved while packets waited for it.
+    pub(crate) fn neigh_valid(&self, index: i32, ip: IpAddr) -> bool {
+        self.neighbours
+            .iter()
+            .any(|n| n.index == index && n.ip == ip && n.state & NUD_VALID != 0)
+    }
     /// An ARP request, or a neighbour solicitation, from `ip` at `lladdr`
     /// comes in on the veth end `index` at `now` for an address of this
     /// namespace's, as `arp_process` (`neigh_event_ns`) and
@@ -6741,9 +6759,22 @@ mod tests {
         // Unanswered: incomplete, failed 3 seconds on, told of.
         let (lladdr, asked, events) = a.neigh_output(1000, ip4("10.77.0.9"), None, start);
         assert_eq!((lladdr, asked, events.len()), (None, true, 0));
+        let gives_up = Some(start + 3 * SECOND);
+        assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), gives_up);
         assert!(a.expire(start + SECOND).is_empty());
         assert_eq!(find(&a, "10.77.0.9").probes, 5);
+        // A packet more waits with the first.
+        let _ = a.neigh_output(1000, ip4("10.77.0.9"), None, start + SECOND);
+        assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), gives_up);
         assert_eq!(told(&a.expire(start + 3 * SECOND)), ["+10.77.0.9 0x20 6"]);
+        assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), None);
+        // Failed, the next packet asks again.
+        let _ = a.neigh_output(1000, ip4("10.77.0.9"), None, start + 4 * SECOND);
+        assert_eq!(
+            a.neigh_gives_up(1000, ip4("10.77.0.9")),
+            Some(start + 7 * SECOND)
+        );
+        assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.2")), None);
         // Broadcast and multicast need no ARP.
         let (lladdr, asked, _) = a.neigh_output(1000, Ipv4Addr::BROADCAST, None, start);
         assert_eq!((lladdr, asked), (Some([0xff; 6]), false));
@@ -6774,7 +6805,11 @@ mod tests {
         let _ = a.neigh_output(1000, ip4("10.77.0.4"), None, start);
         assert_eq!(told(&a.expire(start + 5 * SECOND)), ["+10.77.0.4 0x10 0"]);
         assert_eq!(find(&a, "10.77.0.4").probes, 1);
-        assert_eq!(told(&a.expire(start + 8 * SECOND)), ["+10.77.0.4 0x20 3"]);
+        // 10.77.0.9, asked again, has failed again a second before.
+        assert_eq!(
+            told(&a.expire(start + 8 * SECOND)),
+            ["+10.77.0.9 0x20 6", "+10.77.0.4 0x20 3"]
+        );
         // A permanent one takes nothing learned.
         let ask = NeighbourAsk {
             ip: "10.77.0.5".parse().unwrap(),

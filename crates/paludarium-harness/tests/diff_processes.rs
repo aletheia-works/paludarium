@@ -1174,6 +1174,8 @@ mod linux {
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),
         processes_time_calls => ("time-calls", "process"),
+        // Makes time namespaces, and its writes depend on CAP_SYS_TIME.
+        processes_time_offsets => ("time-offsets", "process", root),
         processes_time_set => ("time-set", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
@@ -1299,6 +1301,7 @@ mod linux {
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
+        uring_waitid => ("uring-waitid", "uring-waitid"),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_calls => ("userfaultfd-calls", "userfaultfd", root),
@@ -1414,6 +1417,10 @@ mod linux {
         veth_traffic => ("veth-traffic", "veth-traffic", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_unicast_if => ("veth-unicast-if", "veth-unicast-if", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_unreachable => ("veth-unreachable", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_unreachable6 => ("veth-unreachable6", "veth-icmp6-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_use_neigh => ("veth-use-neigh", "veth-use-neigh", root),
         vfork_exec => ("vfork-exec", "process"),

@@ -16,7 +16,8 @@
 //! - [`Scalar::tidy`] draws only conclusions Linux draws after each
 //!   operation, in the order it draws them;
 //! - the 32-bit halves are not kept: they come from the 64-bit facts, as
-//!   Linux also derives them.
+//!   Linux also derives them, and what a 32-bit jump tells of one is
+//!   kept only as it narrows the register ([`Scalar::holds`]).
 
 /// The width an operation or a comparison works in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -589,19 +590,78 @@ impl Scalar {
         }
     }
 
-    /// What a 64-bit comparison `a op b` that holds tells of `a` and `b`:
-    /// an order narrows both intervals, an equality makes both the facts
-    /// of both. A comparison that does not hold is passed as its negation.
-    /// `!=`, `BPF_JSET` and its negation tell something only of a register
-    /// compared with a known value (`b`, or else `a`): `!=` moves a bound
-    /// that is that value off it, a set bit of one bit alone is known set,
-    /// and bits that are not set are known clear, the intervals forgotten
-    /// first and made again from the bits.
-    pub(super) fn holds(cond: Cond, a: Scalar, b: Scalar) -> (Scalar, Scalar) {
+    /// What a comparison `a op b` in `w` that holds tells of the 64-bit
+    /// registers `a` and `b`. A 32-bit one narrows their low halves
+    /// ([`Scalar::narrowed`]), and a low half that changed then narrows
+    /// its register ([`Scalar::with_low`]); a register whose bits a 32-bit
+    /// `BPF_JSET`'s negation clears loses all its intervals first, as
+    /// Linux forgets them before it clears the bits.
+    pub(super) fn holds(cond: Cond, w: Width, a: Scalar, b: Scalar) -> (Scalar, Scalar) {
+        if w == Width::W64 {
+            return Scalar::narrowed(cond, w, a, b);
+        }
+        let (la, lb) = (a.low(), b.low());
+        let (na, nb) = Scalar::narrowed(cond, w, la, lb);
+        let clears = cond == Cond::Clear;
+        let a_cleared = clears && lb.known().is_some();
+        let b_cleared = clears && !a_cleared && la.known().is_some();
+        let lift = |r: Scalar, old: Scalar, new: Scalar, cleared: bool| {
+            if new == old && !cleared {
+                r
+            } else {
+                r.with_low(new, cleared)
+            }
+        };
+        (lift(a, la, na, a_cleared), lift(b, lb, nb, b_cleared))
+    }
+
+    /// The register whose low half is narrowed to `low`, as Linux carries
+    /// a subregister's facts into the register (`__reg_deduce_mixed_bounds`
+    /// of 7.0): the low bits are `low`'s; each end of the intervals, with
+    /// its low half moved to `low`'s unsigned end, where that is nearer;
+    /// and a register that is a sign-extended 32-bit value (between
+    /// `i32::MIN` and `i32::MAX`) whose low half is not negative is that
+    /// half's signed interval. Master's circular intervals keep all of
+    /// this. With `forget`, the intervals are forgotten first.
+    fn with_low(self, low: Scalar, forget: bool) -> Scalar {
+        const LOW: u64 = 0xffff_ffff;
+        let mut r = if forget {
+            Scalar {
+                bits: self.bits,
+                ..Scalar::ANY
+            }
+        } else {
+            self
+        };
+        r.bits = Bits::new(
+            (r.bits.known & !LOW) | low.bits.known,
+            (r.bits.unknown & !LOW) | low.bits.unknown,
+        );
+        let (lo, hi) = (low.umin, low.umax);
+        r.umin = r.umin.max((r.umin & !LOW) | lo);
+        r.umax = r.umax.min((r.umax & !LOW) | hi);
+        r.smin = r.smin.max(((r.smin as u64 & !LOW) | lo) as i64);
+        r.smax = r.smax.min(((r.smax as u64 & !LOW) | hi) as i64);
+        if low.smin >= 0 && r.smin >= i64::from(i32::MIN) && r.smax <= i64::from(i32::MAX) {
+            (r.smin, r.smax) = (low.smin, low.smax);
+            (r.umin, r.umax) = (low.smin as u64, low.smax as u64);
+        }
+        r.tidy(Width::W64)
+    }
+
+    /// What a comparison `a op b` of scalars of `w` that holds tells of
+    /// `a` and `b`: an order narrows both intervals, an equality makes
+    /// both the facts of both. A comparison that does not hold is passed
+    /// as its negation. `!=`, `BPF_JSET` and its negation tell something
+    /// only of a register compared with a known value (`b`, or else `a`):
+    /// `!=` moves a bound that is that value off it, a set bit of one bit
+    /// alone is known set, and bits that are not set are known clear, the
+    /// intervals forgotten first and made again from the bits.
+    fn narrowed(cond: Cond, w: Width, a: Scalar, b: Scalar) -> (Scalar, Scalar) {
         if matches!(cond, Cond::Ne | Cond::Set | Cond::Clear) {
             return match (b.known(), a.known()) {
-                (Some(v), _) => (a.knowing(cond, v), b),
-                (None, Some(v)) => (a, b.knowing(cond, v)),
+                (Some(v), _) => (a.knowing(cond, w, v), b),
+                (None, Some(v)) => (a, b.knowing(cond, w, v)),
                 (None, None) => (a, b),
             };
         }
@@ -627,8 +687,8 @@ impl Scalar {
                 a.umin = a.umin.max(b.umin);
                 b.umax = b.umax.min(a.umax);
             }
-            Cond::Lt => return swap(Scalar::holds(Cond::Gt, b, a)),
-            Cond::Le => return swap(Scalar::holds(Cond::Ge, b, a)),
+            Cond::Lt => return swap(Scalar::narrowed(Cond::Gt, w, b, a)),
+            Cond::Le => return swap(Scalar::narrowed(Cond::Ge, w, b, a)),
             Cond::Sgt => {
                 a.smin = a.smin.max(b.smin.saturating_add(1));
                 b.smax = b.smax.min(a.smax.saturating_sub(1));
@@ -637,17 +697,17 @@ impl Scalar {
                 a.smin = a.smin.max(b.smin);
                 b.smax = b.smax.min(a.smax);
             }
-            Cond::Slt => return swap(Scalar::holds(Cond::Sgt, b, a)),
-            Cond::Sle => return swap(Scalar::holds(Cond::Sge, b, a)),
+            Cond::Slt => return swap(Scalar::narrowed(Cond::Sgt, w, b, a)),
+            Cond::Sle => return swap(Scalar::narrowed(Cond::Sge, w, b, a)),
         }
-        (a.tidy(Width::W64), b.tidy(Width::W64))
+        (a.tidy(w), b.tidy(w))
     }
 }
 
 impl Scalar {
     /// What `self cond v` tells of `self`, for `!=`, `BPF_JSET` and its
     /// negation with the known value `v`.
-    fn knowing(mut self, cond: Cond, v: u64) -> Scalar {
+    fn knowing(mut self, cond: Cond, w: Width, v: u64) -> Scalar {
         match cond {
             Cond::Ne => {
                 if self.umin == v {
@@ -656,10 +716,10 @@ impl Scalar {
                 if self.umax == v {
                     self.umax = self.umax.wrapping_sub(1);
                 }
-                if self.smin == v as i64 {
+                if self.smin == w.signed_of(v) {
                     self.smin = self.smin.wrapping_add(1);
                 }
-                if self.smax == v as i64 {
+                if self.smax == w.signed_of(v) {
                     self.smax = self.smax.wrapping_sub(1);
                 }
             }
@@ -668,13 +728,13 @@ impl Scalar {
             Cond::Set => return self,
             Cond::Clear => {
                 self = Scalar {
-                    bits: self.bits.and(Bits::exact(!v)),
-                    ..Scalar::ANY
+                    bits: self.bits.and(Bits::exact(!v)).cut(w),
+                    ..Scalar::any(w)
                 };
             }
             _ => return self,
         }
-        self.tidy(Width::W64)
+        self.tidy(w)
     }
 }
 
@@ -901,14 +961,12 @@ mod tests {
                         Outcome::Never => assert!(!t, "{cond:?} {w:?} {a:?} {b:?}"),
                         Outcome::Either => {}
                     }
-                    if w == Width::W64 {
-                        let c = if t { cond } else { cond.negated() };
-                        let (ra, rb) = Scalar::holds(c, a, b);
-                        assert!(
-                            ra.holds_value(x, w) && rb.holds_value(y, w),
-                            "{c:?} {a:?} {b:?}"
-                        );
-                    }
+                    let c = if t { cond } else { cond.negated() };
+                    let (ra, rb) = Scalar::holds(c, w, a, b);
+                    assert!(
+                        ra.holds_value(x, Width::W64) && rb.holds_value(y, Width::W64),
+                        "{c:?} {w:?} {a:?} {b:?} {x:#x} {y:#x} -> {ra:?} {rb:?}"
+                    );
                 }
             }
             let low = a.low();
@@ -998,7 +1056,7 @@ mod tests {
         assert_eq!(low.umax, u64::from(u32::MAX));
         // After `a <= 10`, `a > 20` never holds.
         let word = Scalar::ANY.truncated(4);
-        let (le, _) = Scalar::holds(Cond::Le, word, Scalar::exact(10));
+        let (le, _) = Scalar::holds(Cond::Le, Width::W64, word, Scalar::exact(10));
         assert_eq!(
             Scalar::compare(Cond::Gt, Width::W64, le, Scalar::exact(20)),
             Outcome::Never

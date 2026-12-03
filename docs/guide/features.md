@@ -2052,8 +2052,8 @@ kernel.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV`. The other operations, up to Linux
+  `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID`. The other operations, up to Linux
   7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
@@ -2122,17 +2122,19 @@ kernel.
 - `IORING_OP_ASYNC_CANCEL` and `IORING_REGISTER_SYNC_CANCEL` cancel the
   requests of their ring that wait for their files, as Linux master's
   `io_uring/cancel.c` and `io_poll_cancel` do, or, finding none of those,
-  the ring's futex waits, then its timeouts. No request runs in a worker,
+  the ring's waitid requests, then its futex waits, then its timeouts. No
+  request runs in a worker,
   so there is no other one to find.
   - A cancellation matches by `user_data`, by file with
     `IORING_ASYNC_CANCEL_FD` (a registered one with `_FD_FIXED` or
     `IOSQE_FIXED_FILE`), by operation with `_OP`, or any request with
     `_ANY`. With `_USERDATA` the `user_data` must match too.
   - Without `_ALL` or `_ANY` it cancels the first match and gives 0 (1
-    for a futex wait, `io_cancel_remove`'s count), or `ENOENT`, which
-    fails its link. With them it cancels every match and gives how many,
-    0 for none; the futex waits count once, as one `io_try_cancel` finds
-    them all. The order is that of the ring's hash table
+    for a waitid request or a futex wait, `io_cancel_remove`'s count), or
+    `ENOENT`, which fails its link. With them it cancels every match and
+    gives how many, 0 for none; the waitid requests count once, and so do
+    the futex waits, as one `io_try_cancel` finds them all (Linux 7.0;
+    master's 21ddbb14f7c3 counts each). The order is that of the ring's hash table
     (`hash_long` of the `user_data`, latest first within a bucket).
   - A cancelled request completes with `ECANCELED` as task work of the
     thread that submitted it, after the cancellation, and fails its link. A
@@ -2415,6 +2417,31 @@ kernel.
     its link, so its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its
     completion. A thread's `execve` or exit, alone or with its process,
     cancels its waits so too.
+
+- `IORING_OP_WAITID` is Linux 7.0's (`io_uring/waitid.c`):
+  - It takes `waitid`'s `idtype` in `len`, its ID in `fd`, its options in
+    `file_index` and its siginfo in `addr2`, and no rusage. Its `addr`,
+    `buf_index`, `addr3` and `waitid_flags` are 0 (`EINVAL`).
+  - As it runs, `waitid`'s checks of the options, the ID type, the ID and
+    a pidfd fail it with no siginfo written. Then it looks once, as the
+    call does. An event completes it with 0, not the child's PID. `ECHILD`
+    fails it and its link. No event with `WNOHANG`, or with a nonblocking
+    pidfd, completes it with 0, where the call gives `EAGAIN` for the
+    pidfd.
+  - Each of these writes the siginfo as the call does: `SIGCHLD` and the
+    child's event, or zeros for none. A siginfo that faults gives
+    `EFAULT`, and the child stays reaped.
+  - Else it waits. Once a child of the process changes, it looks again as
+    task work of the thread that submitted it. That look completes it, or
+    leaves it waiting.
+  - `IORING_OP_ASYNC_CANCEL` looks for it after the requests that wait
+    for their files and before the futex waits, but not for one whose look
+    is queued; that look then fails it instead of waiting again. A
+    cancelled request writes the siginfo of none and completes with
+    `ECANCELED`, failing its link.
+  - A thread's `execve`, or its process's exit, cancels its requests so
+    too. A thread that exits alone leaves them waiting, as Linux 7.0 does
+    not track them as inflight.
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:
@@ -3187,7 +3214,19 @@ kernel.
   `mount` and `umount2` in it change its mounts alone; the thread's root and
   working directory stay at their paths, on the copies. A new time namespace is the one
   the thread's children enter: a child that does not share its memory
-  enters it, and so does the thread when it runs a program. `clone` refuses
+  enters it, and so does the thread when it runs a program. It starts with
+  the offsets of the namespace it was made from, which
+  `/proc/<pid>/timens_offsets` shows for the namespace the process's
+  children enter and sets there until a task enters it (`EACCES` from
+  then): up to two lines of a clock, `monotonic` or `1`, `boottime` or
+  `7`, its seconds and its nanoseconds, with `CAP_SYS_TIME` in the user
+  namespace that owns it (`EPERM`), `EINVAL` for a line that is not one
+  and `ERANGE` for a clock moved below 0 or past half of `KTIME_MAX`. A
+  task's monotonic (and its coarse and raw) and boot-time clocks read
+  moved by its namespace's offsets, and so do `/proc/uptime`, `sysinfo`'s
+  uptime and the start times in `/proc/<pid>/stat` it reads, with the boot
+  time in `/proc/stat` (`btime`) as much earlier; the
+  real-time clock does not move. `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as
@@ -3597,8 +3636,10 @@ kernel.
     second apart, `mcast_probes`), as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
     the loopback is down, and where answers come back to no one), and a
-    datagram is dropped, as is one to a loopback address, which
-    `arp_process` takes no request for. A connection or datagram from a
+    datagram, as one to a loopback address, which `arp_process` takes no
+    request for, waits and is dropped then, each that waited bringing
+    ICMP's host unreachable back over the loopback, which only a socket
+    that asked for `IP_RECVERR` learns of (below). A connection or datagram from a
     loopback address out through an end is `EINVAL`, and a route lookup
     of one too (`__mkroute_output`); where no address of a scope to fit is there
     (`inet_select_addr`), it leaves from 0.0.0.0, which ARP asks from too
@@ -4825,7 +4866,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -4955,13 +4996,13 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
   reaped, whatever a mounted host `/proc` holds. `task` lists the threads of
   the process, and `/proc/<pid>/task/<tid>` (the reader's own threads too)
-  has the same files but `task`, `map_files`, `coredump_filter`, `timers` and `timerslack_ns`, and
+  has the same files but `task`, `map_files`, `coredump_filter`, `timers`, `timerslack_ns` and `timens_offsets`, and
   `children` too, of that thread: its name, its signal masks,
   its ID as `Pid` with the process's as `Tgid`, its own credentials (the
   process's `status`, `/proc/self/status` too, shows the leader's, as Linux's
@@ -5005,7 +5046,7 @@ kernel.
   file's mode for that owner before anything else, as Linux's
   `generic_permission` does (`EACCES`): writing needs `CAP_DAC_OVERRIDE`
   but for `comm`, `oom_adj`, `oom_score_adj`, `loginuid`, `coredump_filter`,
-  `uid_map`, `gid_map`, `projid_map` and `setgroups` (0644) and `timerslack_ns`
+  `uid_map`, `gid_map`, `projid_map`, `setgroups` and `timens_offsets` (0644) and `timerslack_ns`
   (0666), and
   reading `environ`, `auxv`, `pagemap` or `mem` needs the owner or
   `CAP_DAC_OVERRIDE`. `fstat` of an opened one shows the owner as this
@@ -6839,7 +6880,8 @@ kernel.
   through copies and spills; and after a
   conditional jump on either side (an order narrows both operands, an
   equality makes them one, and `!=` or `BPF_JSET` with a known value
-  narrows the other operand's bounds or bits). A conditional jump these
+  narrows the other operand's bounds or bits; a 32-bit jump narrows the
+  low halves, and the registers as far as the low halves bound them). A conditional jump these
   facts decide goes one way; any other is walked both ways, each side
   knowing what the jump tells. It gives up as Linux does after 1,000,000
   instructions or 8,192 jumps waiting to be walked (`E2BIG`).
@@ -7871,7 +7913,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     port unreachable for an IPv4 datagram is queued on the socket's error
     queue, and becomes its pending error though it is not connected
     (`__udp4_lib_err`); `IPV6_RECVERR` does so for an IPv6 one, ICMPv6's
-    (`__udp6_lib_err`). A socket connected elsewhere takes none. A datagram
+    (`__udp6_lib_err`). So is ICMP's host unreachable for each datagram
+    that waited for a neighbour until ARP gave up, or ICMPv6's address
+    unreachable once neighbour discovery did, 3 seconds after the first
+    probe, from the address the datagram left from; without the option
+    it is no pending error, connected or not, and with the loopback down
+    it never comes. A socket connected elsewhere takes none. A datagram
     too long for any packet (past 65,507 bytes to an IPv4 address, up to
     65,535; past 65,527 to an IPv6 one) queues a local `EMSGSIZE` with the
     MTU of the route's device (at most 65,535 for IPv4), which is no

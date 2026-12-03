@@ -11033,8 +11033,10 @@ fn system_file(
         crate::proc::SystemEntry::Stat => {
             let forks = c.processes.forks();
             let clock = |id| c.host.clock(id).unwrap_or(0);
+            // Earlier by the reader's boot-time offset, as its clock reads.
             let boot = clock(paludarium_host::ClockId::Realtime)
-                .saturating_sub(clock(paludarium_host::ClockId::Monotonic));
+                .saturating_sub(clock(paludarium_host::ClockId::Monotonic))
+                .saturating_add_signed(crate::syscalls::boottime_offset(c).saturating_neg());
             crate::proc::render_system_stat(&crate::proc::SystemStat {
                 cpus: crate::syscalls::active_cpus(c),
                 boot_time: boot / 1_000_000_000,
@@ -11056,10 +11058,12 @@ fn system_file(
         crate::proc::SystemEntry::Misc => crate::proc::render_misc(),
         crate::proc::SystemEntry::Swaps => crate::proc::SWAPS.to_vec(),
         crate::proc::SystemEntry::Version => crate::proc::render_version(),
+        // In the opener's time namespace.
         crate::proc::SystemEntry::Uptime => crate::proc::render_uptime(
             c.host
                 .clock(paludarium_host::ClockId::Monotonic)
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .saturating_add_signed(crate::syscalls::boottime_offset(c)),
         ),
         crate::proc::SystemEntry::Locks => {
             return Arc::new(crate::record_locks::proc_file(c, flags));

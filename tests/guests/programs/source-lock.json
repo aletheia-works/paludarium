@@ -12,5 +12,16 @@
   "coreutils_license_exceptions": [
     {"crate": "notify@8.2.2", "allow": ["CC0-1.0"]}
   ],
-  "guest_advisory_exceptions": []
+  "guest_advisory_exceptions": [
+    {
+      "crate": "pin-project-lite@0.2.17",
+      "reason": "is yanked; locked through tokio"
+    }
+  ],
+  "coreutils_advisory_exceptions": [
+    {
+      "crate": "pin-project-lite@0.2.17",
+      "reason": "is yanked; locked through tokio"
+    }
+  ]
 }

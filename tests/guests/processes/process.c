@@ -35973,6 +35973,222 @@ static void pt_handler(int sig) {
     (void)sig;
     pt_handled++;
 }
+/* A time namespace's clock offsets, which /proc/PID/timens_offsets sets
+   until a task enters the namespace: the monotonic and boot-time clocks of
+   the tasks in it move by them, and what reads them, /proc/uptime,
+   sysinfo and the start times in /proc/PID/stat, with them; the real-time
+   clock does not. Which namespace a read shows, what a write takes and the
+   order of its errors are compared too. Whole seconds only, never a clock's
+   value. */
+#define TO_FILE "/proc/self/timens_offsets"
+#define CAP_SYS_TIME_BIT (1ULL << 25)
+static long to_write(const char *path, const char *text, size_t length, off_t at) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1000 - errno;
+    errno = 0;
+    long r = at ? pwrite(fd, text, length, at) : write(fd, text, length);
+    r = r < 0 ? -errno : r;
+    close(fd);
+    return r;
+}
+static long to_put(const char *text) { return to_write(TO_FILE, text, strlen(text), 0); }
+static void to_show(const char *who, const char *path) {
+    char text[256] = {0};
+    int fd = open(path, O_RDONLY);
+    long n = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
+    if (fd >= 0) close(fd);
+    printf("%s: n=%ld\n%s", who, n, n > 0 ? text : "");
+}
+static long long to_clock(clockid_t id) {
+    struct timespec ts;
+    if (clock_gettime(id, &ts)) return -1;
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+/* Nanoseconds in whole seconds, to the nearest. */
+static long to_seconds(long long ns) { return (ns + (ns >= 0 ? 500000000LL : -500000000LL)) / 1000000000LL; }
+static long long to_uptime(void) {
+    FILE *file = fopen("/proc/uptime", "r");
+    double up = -1;
+    if (!file || fscanf(file, "%lf", &up) != 1) up = -1;
+    if (file) fclose(file);
+    return (long long)(up * 1e9);
+}
+static long long to_sysinfo(void) {
+    struct sysinfo info;
+    return sysinfo(&info) ? -1 : info.uptime;
+}
+/* The start time in /proc/PID/stat, in clock ticks. */
+static long long to_start(pid_t pid) {
+    char path[64], text[1024] = {0};
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    long n = read(fd, text, sizeof text - 1);
+    close(fd);
+    char *field = n > 0 ? strrchr(text, ')') : NULL;
+    long long start = -1;
+    /* The 22nd field, the 20th after the name's. */
+    for (int i = 0; field && i < 20; i++) field = strchr(field + 1, ' ');
+    if (field) sscanf(field + 1, "%lld", &start);
+    return start;
+}
+/* btime in /proc/stat, in seconds. */
+static long long to_btime(void) {
+    FILE *file = fopen("/proc/stat", "r");
+    char line[256];
+    long long btime = -1;
+    while (file && fgets(line, sizeof line, file))
+        if (sscanf(line, "btime %lld", &btime) == 1) break;
+    if (file) fclose(file);
+    return btime;
+}
+static int time_offsets_case(void) {
+    /* The first namespace has had its tasks from the start. */
+    to_show("first", TO_FILE);
+    printf("first: write=%ld\n", to_put("monotonic 1 0\n"));
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return 90;
+    char byte;
+    fflush(stdout);
+    pid_t a = child();
+    if (a == 0) {
+        long long mono_before = to_clock(CLOCK_MONOTONIC);
+        errno = 0;
+        long made = syscall(SYS_unshare, NS_NEWTIME);
+        printf("a: unshare=%ld errno=%d\n", made, errno);
+        to_show("a-new", TO_FILE);
+        const char *wrong[] = {
+            "realtime 1 0\n", "monotonic 1 1000000000\n", "monotonic 1\n", "monotonic 1 0\n\nboottime 1 0\n",
+            "monotonicc 1 0\n", "monotonic 1 -1\n", "monotonic 1.5 0\n", "monotonic -100000000000 0\n",
+            "boottime 9000000000 0\n", "boottime 9300000000 0\n", "monotonic 1 0\nrealtime 1 0\n", "\n", " \n",
+        };
+        for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) printf("a: wrong%zu=%ld\n", i, to_put(wrong[i]));
+        printf("a: empty=%ld pwrite=%ld", to_write(TO_FILE, "", 0, 0), to_write(TO_FILE, "monotonic 1 0\n", 14, 1));
+        /* A write from past the start. */
+        int moved = open(TO_FILE, O_WRONLY);
+        long sought = lseek(moved, 1, SEEK_SET);
+        errno = 0;
+        long past = write(moved, "monotonic 1 0\n", 14);
+        printf(" lseek=%ld past=%ld errno=%d\n", sought, past, errno);
+        close(moved);
+        to_show("a-unchanged", TO_FILE);
+        /* A clock word of nine bytes at most, and what follows the numbers
+           left; two lines are read, and the write takes no more. */
+        printf("a: joined=%ld\n", to_put("monotonic1 2\n"));
+        to_show("a-joined", TO_FILE);
+        printf("a: three=%ld\n", to_put("7 3 0\n  1\t4 0 and more\nboottime x\n"));
+        to_show("a-three", TO_FILE);
+        /* Negative, by nanoseconds alone, once the clocks are past a
+           second: an emulator's may have started a moment ago, and a clock
+           moved below 0 is ERANGE. */
+        struct timespec pause = {1, 100000000};
+        nanosleep(&pause, NULL);
+        printf("a: negative=%ld\n", to_put("monotonic -1 999999999\nboottime -1 999999990\n"));
+        to_show("a-negative", TO_FILE);
+        printf("a: no-newline=%ld\n", to_put("boottime 6 7"));
+        to_show("a-no-newline", TO_FILE);
+        /* CAP_SYS_TIME of the opener: a wrong clock is EINVAL first, then
+           EPERM before ERANGE. */
+        caps_only(CAPS_ALL & ~CAP_SYS_TIME_BIT);
+        int held = open(TO_FILE, O_WRONLY);
+        caps_only(CAPS_ALL);
+        errno = 0;
+        long bad = write(held, "realtime 1 0\n", 13);
+        printf("a: uncapable bad=%ld errno=%d", bad, errno);
+        errno = 0;
+        long range = write(held, "monotonic -100000000000 0\n", 26);
+        printf(" range=%ld errno=%d", range, errno);
+        errno = 0;
+        long fine = write(held, "monotonic 5 0\n", 14);
+        printf(" fine=%ld errno=%d\n", fine, errno);
+        close(held);
+        printf("a: set=%ld\n", to_put("monotonic 1000 0\nboottime 2000 0\n"));
+        to_show("a-set", TO_FILE);
+        /* Its own clocks stay. */
+        printf("a: own-monotonic=%ld\n", to_seconds(to_clock(CLOCK_MONOTONIC) - mono_before));
+        long long mono = to_clock(CLOCK_MONOTONIC), raw = to_clock(CLOCK_MONOTONIC_RAW),
+                  coarse = to_clock(CLOCK_MONOTONIC_COARSE), boot = to_clock(CLOCK_BOOTTIME),
+                  real = to_clock(CLOCK_REALTIME), up = to_uptime(), info = to_sysinfo(), start = to_start(getpid()),
+                  btime = to_btime();
+        fflush(stdout);
+        pid_t g = child();
+        if (g == 0) {
+            printf("g: monotonic=%ld raw=%ld coarse=%ld boottime=%ld realtime=%ld\n",
+                   to_seconds(to_clock(CLOCK_MONOTONIC) - mono), to_seconds(to_clock(CLOCK_MONOTONIC_RAW) - raw),
+                   to_seconds(to_clock(CLOCK_MONOTONIC_COARSE) - coarse),
+                   to_seconds(to_clock(CLOCK_BOOTTIME) - boot), to_seconds(to_clock(CLOCK_REALTIME) - real));
+            long long info_moved = to_sysinfo() - info;
+            printf("g: uptime=%ld sysinfo=%d start=%lld\n", to_seconds(to_uptime() - up),
+                   info_moved == 2000 || info_moved == 2001, (to_start(getppid()) - start + 50) / 100);
+            /* Boot time is as early as the boot-time clock is ahead. */
+            long long btime_moved = btime - to_btime();
+            printf("g: btime=%d\n", btime_moved >= 1999 && btime_moved <= 2001);
+            to_show("g-self", TO_FILE);
+            /* A namespace made from this one starts with its offsets, and
+               takes others until a task enters it. */
+            errno = 0;
+            long again = syscall(SYS_unshare, NS_NEWTIME);
+            printf("g: unshare=%ld errno=%d\n", again, errno);
+            to_show("g-new", TO_FILE);
+            printf("g: set=%ld\n", to_put("monotonic 7 0\n"));
+            to_show("g-set", TO_FILE);
+            fflush(stdout);
+            _exit(0);
+        }
+        result("g", reaped(g));
+        /* A task has entered it: no more writes, though a range is checked
+           first. */
+        printf("a: after=%ld range=%ld\n", to_put("monotonic 3000 0\n"), to_put("monotonic -100000000000 0\n"));
+        to_show("a-after", TO_FILE);
+        fflush(stdout);
+        if (write(ready[1], "r", 1) != 1 || read(go[0], &byte, 1) != 1) _exit(91);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (read(ready[0], &byte, 1) != 1) return 92;
+    /* Another process's file. */
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/timens_offsets", (int)a);
+    to_show("parent-reads-a", path);
+    printf("parent: a's=%ld\n", to_write(path, "monotonic 1 0\n", 14, 0));
+    if (write(go[1], "g", 1) != 1) return 93;
+    result("a", reaped(a));
+    /* setns into a namespace no task is in yet freezes its offsets, and its
+       clocks are moved for the task that entered. */
+    int made[2], entered[2];
+    if (pipe(made) || pipe(entered)) return 94;
+    fflush(stdout);
+    pid_t b = child();
+    if (b == 0) {
+        long r = syscall(SYS_unshare, NS_NEWTIME);
+        printf("b: unshare=%ld set=%ld\n", r, to_put("monotonic 500 0\n"));
+        fflush(stdout);
+        if (write(made[1], "m", 1) != 1 || read(entered[0], &byte, 1) != 1) _exit(95);
+        printf("b: after=%ld\n", to_put("monotonic 600 0\n"));
+        to_show("b-after", TO_FILE);
+        fflush(stdout);
+        _exit(0);
+    }
+    if (read(made[0], &byte, 1) != 1) return 96;
+    fflush(stdout);
+    pid_t c = child();
+    if (c == 0) {
+        char who[16];
+        snprintf(who, sizeof who, "%d", (int)b);
+        int fd = ns_open(who, "time_for_children");
+        long long before = to_clock(CLOCK_MONOTONIC);
+        long joined = ns_setns(fd, NS_NEWTIME);
+        printf("c: setns=%ld monotonic=%ld\n", joined, to_seconds(to_clock(CLOCK_MONOTONIC) - before));
+        to_show("c-self", TO_FILE);
+        fflush(stdout);
+        _exit(0);
+    }
+    result("c", reaped(c));
+    if (write(entered[1], "e", 1) != 1) return 97;
+    result("b", reaped(b));
+    return 0;
+}
 int main(int argc, char **argv) {
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
     if (argc < 3) return 99;
@@ -49099,6 +49315,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "vsyscall-entries")) return vsyscall_entries_case();
     if (!strcmp(mode, "thread-caps-status")) return thread_caps_status_case();
     if (!strcmp(mode, "zombie-ns-links")) return zombie_ns_links_case();
+    if (!strcmp(mode, "time-offsets")) return time_offsets_case();
     if (!strcmp(mode, "userns-nondumpable-read")) return userns_nondumpable_read_case(self);
     if (!strcmp(mode, "userns-nondumpable-target")) return userns_nondumpable_target();
     if (!strcmp(mode, "userns-nondumpable-stage")) return userns_nondumpable_stage(self);

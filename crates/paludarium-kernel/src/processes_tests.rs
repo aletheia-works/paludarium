@@ -2872,6 +2872,148 @@ mod namespaces {
             own
         );
     }
+    /// `/proc/self/timens_offsets` sets the offsets of the time namespace
+    /// children take until a task enters it: a fork in it reads its
+    /// monotonic and boot-time clocks moved by them, and the real-time
+    /// clock not; the caller's own clocks stay. Its uptime moves too.
+    #[test]
+    fn a_new_time_namespace_s_offsets_move_its_clocks_once_set() {
+        let (mut k, mut t, m) = setup();
+        k.group.register(1, Arc::new(SignalInbox::default()));
+        let file = |k: &mut Kernel, t: &mut Thread, write: Option<&[u8]>| {
+            m.write(GuestAddr(DATA), b"/proc/self/timens_offsets\0")
+                .unwrap();
+            let fd = syscall(k, t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{}", fd as i64);
+            let result = match write {
+                Some(bytes) => {
+                    m.write(GuestAddr(DATA + 512), bytes).unwrap();
+                    let n = syscall(k, t, &m, 1, [fd, DATA + 512, bytes.len() as u64, 0, 0, 0]);
+                    Err(n)
+                }
+                None => {
+                    let n = syscall(k, t, &m, 0, [fd, DATA + 1024, 256, 0, 0, 0]);
+                    let mut text = vec![0; n as usize];
+                    m.read(GuestAddr(DATA + 1024), &mut text).unwrap();
+                    Ok(text)
+                }
+            };
+            syscall(k, t, &m, 3, [fd, 0, 0, 0, 0, 0]);
+            result
+        };
+        let clock = |k: &mut Kernel, t: &mut Thread, id: u64| {
+            assert_eq!(syscall(k, t, &m, 228, [id, DATA + 2048, 0, 0, 0, 0]), 0);
+            let s = m.read_u64(GuestAddr(DATA + 2048)).unwrap();
+            let ns = m.read_u64(GuestAddr(DATA + 2056)).unwrap();
+            i128::from(s) * 1_000_000_000 + i128::from(ns)
+        };
+        assert_eq!(
+            file(&mut k, &mut t, None).unwrap(),
+            b"monotonic           0         0\nboottime            0         0\n"
+        );
+        // The first namespace has had its tasks from the start.
+        let written = b"monotonic 1000 0\nboottime 2000 5\n";
+        assert_eq!(
+            file(&mut k, &mut t, Some(written)),
+            Err(Errno::EACCES.to_syscall_return())
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 272, [NEWTIME, 0, 0, 0, 0, 0]),
+            0
+        );
+        for (bad, errno) in [
+            (&b"realtime 1 0\n"[..], Errno::EINVAL),
+            (b"monotonic 1 1000000000\n", Errno::EINVAL),
+            (b"monotonic 1\n", Errno::EINVAL),
+            (b"monotonic 1 0\n\nboottime 1 0\n", Errno::EINVAL),
+            (b"monotonicc 1 0\n", Errno::EINVAL),
+            (b"monotonic 1 -1\n", Errno::EINVAL),
+            (b"monotonic -100000000000 0\n", Errno(34)),
+            (b"boottime 9000000000 0\n", Errno(34)),
+        ] {
+            assert_eq!(
+                file(&mut k, &mut t, Some(bad)),
+                Err(errno.to_syscall_return()),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert_eq!(
+            file(&mut k, &mut t, Some(written)),
+            Err(written.len() as u64)
+        );
+        // Two lines are read, and the write takes no more.
+        assert_eq!(
+            file(&mut k, &mut t, Some(b"7 3 0\n1 4 0 and more\nboottime x\n")),
+            Err(21)
+        );
+        assert_eq!(
+            file(&mut k, &mut t, None).unwrap(),
+            b"monotonic           4         0\nboottime            3         0\n"
+        );
+        assert_eq!(
+            file(&mut k, &mut t, Some(written)),
+            Err(written.len() as u64)
+        );
+        // By number too, and the other clock's stays.
+        assert_eq!(file(&mut k, &mut t, Some(b"1 1000 0\n")), Err(9));
+        assert_eq!(
+            file(&mut k, &mut t, None).unwrap(),
+            b"monotonic        1000         0\nboottime         2000         5\n"
+        );
+        let btime = |k: &mut Kernel, t: &mut Thread| {
+            m.write(GuestAddr(DATA), b"/proc/stat\0").unwrap();
+            let fd = syscall(k, t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+            let mut text = Vec::new();
+            loop {
+                let n = syscall(k, t, &m, 0, [fd, DATA + 3072, 1024, 0, 0, 0]);
+                assert!(n <= 1024, "{}", n as i64);
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = vec![0; n as usize];
+                m.read(GuestAddr(DATA + 3072), &mut chunk).unwrap();
+                text.extend(chunk);
+            }
+            syscall(k, t, &m, 3, [fd, 0, 0, 0, 0, 0]);
+            let text = String::from_utf8(text).unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix("btime ")).unwrap();
+            line.parse::<i64>().unwrap()
+        };
+        let parent_btime = btime(&mut k, &mut t);
+        let (mono, boot, real) = (
+            clock(&mut k, &mut t, 1),
+            clock(&mut k, &mut t, 7),
+            clock(&mut k, &mut t, 0),
+        );
+        let pid = syscall(&mut k, &mut t, &m, 56, [17, 0, 0, 0, 0, 0]);
+        assert!(pid < 1 << 20);
+        let (mut child, mut ct) = k.take_child().unwrap();
+        let second = 1_000_000_000;
+        let moved = |now: i128, before: i128| now - before;
+        let child_mono = moved(clock(&mut child, &mut ct, 1), mono);
+        assert!(
+            (1000 * second..1001 * second).contains(&child_mono),
+            "{child_mono}"
+        );
+        let child_boot = moved(clock(&mut child, &mut ct, 7), boot);
+        assert!(
+            (2000 * second..2001 * second).contains(&child_boot),
+            "{child_boot}"
+        );
+        // Boot time is as early as the boot-time clock is ahead.
+        let moved_btime = parent_btime - btime(&mut child, &mut ct);
+        assert!((1999..=2001).contains(&moved_btime), "{moved_btime}");
+        let child_real = moved(clock(&mut child, &mut ct, 0), real);
+        assert!((0..second).contains(&child_real), "{child_real}");
+        // The caller's own clocks stay.
+        assert!(clock(&mut k, &mut t, 1) - mono < second);
+        // A task has entered it: no more writes.
+        assert_eq!(
+            file(&mut k, &mut t, Some(written)),
+            Err(Errno::EACCES.to_syscall_return())
+        );
+    }
     #[test]
     fn o_path_opens_a_generated_file_s_path_alone_whatever_else_it_asks() {
         const O_PATH: u64 = 0o10000000;

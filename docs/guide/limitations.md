@@ -709,8 +709,13 @@ verified.
   which the differential tests compare with, and the verifier here keep
   both. It keeps a product's bounds and known bits as Linux does (the
   ends' products, unsigned and signed, where none overflows, and the
-  bits by long multiplication); it keeps no bounds of the low 32 bits of its own (it derives them from
-  the 64-bit ones), learns nothing from a 32-bit jump, nor of registers
+  bits by long multiplication); it keeps no bounds of the low 32 bits
+  of its own (it derives them from the 64-bit ones), so what a 32-bit
+  jump tells of the low half is kept only where it narrows the register
+  as Linux 7.0 carries it over (the low bits, each end moved to the low
+  half's unsigned bounds, and a sign-extended 32-bit value whose low
+  half is not negative bounded by it; master's circular intervals keep
+  all of these), and lost otherwise; it learns nothing of registers
   that are copies of those a jump compares (from `!=` and `BPF_JSET`
   with a known value it learns what Linux does: a bound that is the
   value moves off it, a set bit alone is known set, and bits not set are
@@ -846,8 +851,8 @@ verified.
   `_TEE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
-  `_SENDMSG_ZC`, and the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV` run; the other operations, up to
+  `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID` run; the other operations, up to
   Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
@@ -897,6 +902,19 @@ verified.
   (4d327bbd1cd2). A wake here also finds a private wait queued before the
   process's first thread, as master does (3eff68bce255), where 7.0 misses
   it once that thread gives the process its own futex hash. An
+  `IORING_OP_WAITID` whose child changed looks again at the next checkpoint
+  of any thread, or within 10 ms of its submitter's wait, where Linux's
+  wake adds its task work at once. It follows 7.0 where master differs,
+  and the differential tests do not compare these points. Master's waitid
+  on a nonblocking pidfd with no event gives `EAGAIN`, as the call does
+  (c82621eb2c9a), where 7.0 gives 0. 7.0 writes a siginfo of no child with
+  the code, PID, user and status the request's storage held before, which
+  master clears (93d93f5f8da7); here they are 0. Task work that comes
+  after the submitting thread exited fails it with `ECANCELED` and writes
+  no siginfo, as master's 14572de82e50 and 2cf20c4e0f72 have it, where 7.0
+  looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
+  counts the waitid requests, and the futex waits, once for each search,
+  as 7.0 does, where master counts each one (21ddbb14f7c3). An
   `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
   and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
@@ -1354,9 +1372,10 @@ verified.
   mount's open files keep working, but a working directory or a descriptor
   in it is used by its path, which no longer leads there. For the same
   reason a lookup from a working directory entered before a mount was put
-  on top of it finds the files of the mount on top, where Linux finds
-  those of the mount it entered. A mount ID is the lowest free one from 21,
-  and the root's parent is shown as 1. A bind mount keeps its source by
+  on top of it, or from one in a mount moved beneath another
+  (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
+  finds those of the mount it entered. A mount ID is the lowest free one
+  from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: a rename in another namespace leaves it at the old path, and when
   its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
@@ -1404,9 +1423,9 @@ verified.
     socket goes, where Linux's garbage collector closes them a little
     later, from a work queue.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
-  port unreachable, the one ICMP error made here, and a local `EMSGSIZE`.
-  ICMP's host unreachable once ARP gives up, and `MSG_ZEROCOPY`'s and the
-  timestamps' notices, are never queued, and `IP_RECVERR_RFC4884` is
+  port unreachable and host unreachable (ICMPv6's address unreachable),
+  the ICMP errors made here, and a local `EMSGSIZE`. `MSG_ZEROCOPY`'s and
+  the timestamps' notices are never queued, and `IP_RECVERR_RFC4884` is
   `ENOPROTOOPT`. A queued error takes nothing of `SO_RCVBUF`, where Linux
   counts it and drops one that does not fit. A message from the queue
   brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
@@ -1590,7 +1609,14 @@ verified.
   link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`. ICMP's port unreachable is not rate limited
   (`icmpv4_xrlim_allow`, `icmpv6_xrlim_allow`), so every datagram to a closed port of the
   peer's makes a connected socket's next send `ECONNREFUSED`, and queues an
-  error where `IP_RECVERR` or `IPV6_RECVERR` asks; and a
+  error where `IP_RECVERR` or `IPV6_RECVERR` asks. Nor is the host
+  unreachable for each datagram that waited for a neighbour until it gave
+  up (`icmp_global_allow`). The latest of a neighbour's datagrams wait
+  within `unres_qlen_bytes` (212,992 bytes) by their lengths, the older
+  dropped, where Linux counts each with its buffer's overhead
+  (`truesize`), so fewer wait there. A datagram whose neighbour resolves
+  while it waits, as a neighbour added does, brings no error and is lost,
+  where Linux sends it then; and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
@@ -1784,9 +1810,16 @@ verified.
   message queues and the POSIX message queues of an IPC namespace and the
   mounts of a mount namespace: there are no control groups, so
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
-  cgroup namespace it is in, and there is no
-  `/proc/<pid>/timens_offsets` for a time namespace, whose clocks are the
-  first one's. The first PID namespace's `pid_max` starts at 4194304,
+  cgroup namespace it is in. A time namespace's offsets
+  (`/proc/<pid>/timens_offsets`) move the clocks its tasks read, but no
+  wait yet: an absolute time on the monotonic or boot-time clock, for
+  `clock_nanosleep`, `timer_settime`, `timerfd_settime` or a `futex` wait,
+  is taken on the first namespace's clocks, where Linux takes it on the
+  waiter's. The monotonic and boot-time clocks start near 0 when the
+  emulator starts (in WebAssembly, when the page or worker running it
+  started), where Linux's count from the machine's boot, so a negative
+  offset larger than the time since then moves a clock below 0 and is
+  `ERANGE`, where Linux takes it. The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task

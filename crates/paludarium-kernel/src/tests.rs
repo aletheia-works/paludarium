@@ -6014,7 +6014,7 @@ mod io_uring {
         // An operation 6.12 lacks, then one it has but is not implemented:
         // each ends the submission after itself.
         push(&mut f, &r, 0, &sqe(200, 1));
-        push(&mut f, &r, 1, &sqe(50, 2));
+        push(&mut f, &r, 1, &sqe(46, 2));
         push(&mut f, &r, 2, &sqe(0, 3));
         assert_eq!(f.ret(426, &[r.fd, 3, 0, 0]), 1);
         assert_eq!(f.ret(426, &[r.fd, 2, 0, 0]), 1);
@@ -6134,7 +6134,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62
+                44, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -10259,6 +10259,205 @@ mod io_uring {
             child_submits_and_exits(&mut f, &r, &wait, false),
             [(1, -125)]
         );
+    }
+
+    /// A waitid request (`IORING_OP_WAITID`): `idtype` in `len`, the ID in
+    /// `fd`, the options in `file_index` and the siginfo in `addr2`.
+    fn waitid(user_data: u64, which: u32, id: i32, options: u32, infop: u64) -> [u8; 64] {
+        let e = with(sqe(50, user_data), 4, &id.to_le_bytes());
+        let e = with(e, 8, &infop.to_le_bytes());
+        let e = with(e, 24, &which.to_le_bytes());
+        with(e, 44, &options.to_le_bytes())
+    }
+
+    /// The fields of the siginfo at `at` that `waitid` writes: `si_signo`,
+    /// `si_errno`, `si_code`, `si_pid`, `si_uid` and `si_status`.
+    fn siginfo(f: &Fixture, at: u64) -> [u32; 6] {
+        [0, 4, 8, 16, 20, 24].map(|off| u32_at(f, at + off))
+    }
+
+    /// A child: its PID, its kernel, its thread and its memory.
+    type Child = (u32, Box<Kernel>, Thread, Arc<AddressSpace>);
+
+    /// Forks a child that runs until it is ended.
+    fn child(f: &mut Fixture) -> Child {
+        let pid = f.ret(57, &[0; 6]) as u32;
+        let (mut child, thread) = f.kernel.take_child().unwrap();
+        let memory = child.take_spawn_memory().unwrap();
+        (pid, child, thread, memory)
+    }
+
+    /// Ends a child's process with exit code `code`, which leaves it a
+    /// zombie.
+    fn end(child: &mut Child, code: i32) {
+        let (_, kernel, thread, memory) = child;
+        kernel.group.stop(ExitStatus::Exited(code));
+        kernel.finish_thread(thread, memory);
+        kernel.complete_process(ExitStatus::Exited(code));
+    }
+
+    #[test]
+    fn waitid_requests_wait_for_a_child_as_waitid_does() {
+        const CANCEL: u8 = 14;
+        const NOP: u8 = 0;
+        const LINK: u8 = 1 << 2;
+        const SKIP: u8 = 1 << 6;
+        const P_ALL: u32 = 0;
+        const P_PID: u32 = 1;
+        const P_PIDFD: u32 = 3;
+        const WNOHANG: u32 = 1;
+        const WEXITED: u32 = 4;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let submit = |f: &mut Fixture, entries: &[[u8; 64]]| {
+            for e in entries {
+                let slot = u32_at(f, r.rings + 4) & 3;
+                push(f, &r, slot, e);
+            }
+            let n = entries.len() as u64;
+            assert_eq!(f.ret(426, &[r.fd, n, 0, GETEVENTS]), n);
+            reap(f, &r)
+        };
+        let info = DATA + 0x100;
+        let fill = |f: &mut Fixture| f.mem.write(GuestAddr(info), &[0xff; 128]).unwrap();
+        // No child: ECHILD, with the siginfo of none written.
+        fill(&mut f);
+        let any = waitid(1, P_ALL, 0, WEXITED, info);
+        assert_eq!(submit(&mut f, &[any]), [(1, -10)]);
+        assert_eq!(siginfo(&f, info), [0; 6]);
+        // The checks of `kernel_waitid_prepare` write no siginfo, and those
+        // of the preparation are the fields it does not use.
+        fill(&mut f);
+        for (e, res) in [
+            (waitid(1, P_ALL, 0, 0, info), -22),
+            (waitid(1, P_ALL, 0, WEXITED | 0x10, info), -22),
+            (waitid(1, 9, 0, WEXITED, info), -22),
+            (waitid(1, P_PID, 0, WEXITED, info), -22),
+            (waitid(1, P_PIDFD, -1, WEXITED, info), -22),
+            (waitid(1, P_PIDFD, 0, WEXITED, info), -9),
+            (with(any, 16, &[1]), -22),
+            (with(any, 28, &[1]), -22),
+            (with(any, 40, &[1]), -22),
+            (with(any, 48, &[1]), -22),
+            (with(any, 2, &[1]), -22),
+        ] {
+            assert_eq!(submit(&mut f, &[e]), [(1, res)]);
+        }
+        assert_eq!(u32_at(&f, info), u32::MAX);
+        // A child that runs: WNOHANG gives 0 at once, with no child in the
+        // siginfo; a wait waits until the child exits, then gives 0 and the
+        // child's exit as task work of the next call.
+        let mut one = child(&mut f);
+        let pid = one.0;
+        fill(&mut f);
+        let nohang = waitid(1, P_PID, pid as i32, WEXITED | WNOHANG, info);
+        assert_eq!(submit(&mut f, &[nohang]), [(1, 0)]);
+        assert_eq!(siginfo(&f, info), [0; 6]);
+        let wait = waitid(1, P_PID, pid as i32, WEXITED, info);
+        assert_eq!(submit(&mut f, &[wait]), []);
+        end(&mut one, 3);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        // SIGCHLD, CLD_EXITED, the child, root and its code.
+        assert_eq!(siginfo(&f, info), [17, 0, 1, pid, 0, 3]);
+        assert_eq!(submit(&mut f, &[wait]), [(1, -10)]);
+        // A siginfo that faults gives EFAULT, and the child is reaped; none
+        // gives the event without one.
+        let mut one = child(&mut f);
+        end(&mut one, 4);
+        let faults = waitid(1, P_PID, one.0 as i32, WEXITED, 8);
+        assert_eq!(submit(&mut f, &[faults]), [(1, -14)]);
+        let mut one = child(&mut f);
+        assert_eq!(submit(&mut f, &[waitid(1, P_ALL, 0, WEXITED, 0)]), []);
+        end(&mut one, 5);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        // A link goes on once the wait completes.
+        let mut one = child(&mut f);
+        let mut linked = waitid(1, P_PID, one.0 as i32, WEXITED, info);
+        linked[1] = LINK;
+        assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
+        end(&mut one, 0);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 0), (5, 0)]);
+        // A cancellation gives 1 (`io_cancel_remove`'s count) and fails the
+        // wait with ECANCELED, which fails its link and posts even with
+        // IOSQE_CQE_SKIP_SUCCESS; the siginfo of none is written.
+        let mut one = child(&mut f);
+        let wait = waitid(1, P_PID, one.0 as i32, WEXITED, info);
+        let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
+        assert_eq!(submit(&mut f, &[wait]), []);
+        fill(&mut f);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
+        assert_eq!(siginfo(&f, info), [0; 6]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, -2)]);
+        let mut linked = wait;
+        linked[1] = LINK;
+        assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, -125)]);
+        let mut skipped = wait;
+        skipped[1] = SKIP;
+        assert_eq!(submit(&mut f, &[skipped]), []);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
+        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
+        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        assert_eq!(submit(&mut f, &[wait, wait]), []);
+        let all = with(cancel(1), 28, &1u32.to_le_bytes());
+        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        // A wait whose child exited is not cancelled by a cancellation in
+        // the same call: its look is queued already, and finds the child.
+        assert_eq!(submit(&mut f, &[wait]), []);
+        end(&mut one, 6);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, -2), (1, 0)]);
+        assert_eq!(siginfo(&f, info)[5], 6);
+    }
+
+    /// Forks a child whose child, forked first, runs on; the child submits
+    /// a wait for any of its children and exits, its whole process with
+    /// `group`. Gives the parent's completions and the grandchild.
+    fn child_waits_and_exits(f: &mut Fixture, r: &Ring, group: bool) -> (Vec<(u64, i32)>, Child) {
+        let (_, mut child, mut thread, memory) = child(f);
+        let syscall = |child: &mut Kernel, thread: &mut Thread, number: u64, args: [u64; 4]| {
+            thread.cpu.gpr[reg::RAX] = number;
+            for (at, v) in [reg::RDI, reg::RSI, reg::RDX, reg::R10].iter().zip(args) {
+                thread.cpu.gpr[*at] = v;
+            }
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            assert_eq!(child.handle(thread, &memory, reason), Next::Resume);
+            thread.cpu.gpr[reg::RAX]
+        };
+        let pid = syscall(&mut child, &mut thread, 57, [0; 4]) as u32;
+        let (mut grandchild, grandthread) = child.take_child().unwrap();
+        let grandmemory = grandchild.take_spawn_memory().unwrap();
+        let slot = u32_at(f, r.rings + 4) & 3;
+        push(f, r, slot, &waitid(1, 0, 0, 4, 0));
+        assert_eq!(syscall(&mut child, &mut thread, 426, [r.fd, 1, 0, 0]), 1);
+        if group {
+            child.group.stop(ExitStatus::Exited(0));
+        }
+        child.finish_thread(&thread, &memory);
+        (reap(f, r), (pid, grandchild, grandthread, grandmemory))
+    }
+
+    /// `execve` or a whole process's exit cancels a thread's waitid
+    /// requests (`io_waitid_remove_all` with `cancel_all`); a thread that
+    /// exits alone leaves them waiting, as Linux 7.0 does not track them as
+    /// inflight. A child that then changes has its task work fail it with
+    /// ECANCELED, as Linux master's `io_waitid_cb` does for an exited task's
+    /// (7.0 looks from a kernel worker).
+    #[test]
+    fn a_process_that_exits_cancels_its_waitid_requests_and_a_thread_does_not() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (done, _grandchild) = child_waits_and_exits(&mut f, &r, true);
+        assert_eq!(done, [(1, -125)]);
+        let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, false);
+        assert_eq!(done, []);
+        end(&mut grandchild, 0);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, -125)]);
     }
 
     #[test]

@@ -6,9 +6,10 @@
 //! numbers it gives the tasks in it ([`Pids`]), and a nested network
 //! namespace its own network, with only a loopback, and abstract socket
 //! names ([`Sockets`]), and a mount namespace its own table of mounts
-//! ([`Namespace::mounts`]); the cgroup and time namespaces have nothing in
-//! them that paludarium keeps apart (there is no cgroup file and no clock
-//! offset), so a new one differs only in its identity.
+//! ([`Namespace::mounts`]), and a time namespace the offsets of its
+//! monotonic and boot-time clocks ([`TimeOffsets`]); the cgroup namespace
+//! has nothing in it that paludarium keeps apart (there is no cgroup file),
+//! so a new one differs only in its identity.
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
@@ -198,6 +199,65 @@ pub(crate) struct Namespace {
     /// The user namespace that owns it, whose capabilities act on it
     /// (Linux's `ns->user_ns`); none for one the first user namespace owns.
     owner: Option<Arc<Namespace>>,
+    /// A time namespace's clock offsets.
+    pub offsets: TimeOffsets,
+}
+/// Whether any time namespace has had an offset set: until one has, every
+/// clock reads as the first namespace's, with no namespace to look up.
+static ANY_OFFSET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The offsets a time namespace adds to `CLOCK_MONOTONIC` and
+/// `CLOCK_BOOTTIME` (and their coarse, raw and alarm forms), in
+/// nanoseconds, as `/proc/<pid>/timens_offsets` sets them before the first
+/// task enters the namespace; that freezes them, as Linux's
+/// `timens_commit` does. A new namespace starts with the offsets of the one
+/// it was made from.
+#[derive(Debug, Default)]
+pub(crate) struct TimeOffsets {
+    values: Mutex<(i64, i64)>,
+    frozen: std::sync::atomic::AtomicBool,
+}
+impl TimeOffsets {
+    /// The monotonic and boot-time offsets.
+    pub(crate) fn get(&self) -> (i64, i64) {
+        *self.values.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Freezes the offsets, as a task enters the namespace. It takes the
+    /// offsets' lock, so a `set` that has already checked `frozen` finishes
+    /// first and none can follow.
+    pub(crate) fn freeze(&self) {
+        let _values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        self.frozen.store(true, Ordering::SeqCst);
+    }
+    /// Sets the offsets `change` gives from the ones there are, unless a
+    /// task has entered the namespace (`EACCES`); `change` may refuse them.
+    pub(crate) fn set(
+        &self,
+        change: impl FnOnce((i64, i64)) -> Result<(i64, i64), Errno>,
+    ) -> Result<(), Errno> {
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.frozen.load(Ordering::SeqCst) {
+            return Err(Errno::EACCES);
+        }
+        let new = change(*values)?;
+        if new != (0, 0) {
+            ANY_OFFSET.store(true, Ordering::SeqCst);
+        }
+        *values = new;
+        Ok(())
+    }
+    /// Takes `from`'s offsets, as a new namespace starts.
+    fn copy(&self, from: &Self) {
+        *self.values.lock().unwrap_or_else(PoisonError::into_inner) = from.get();
+    }
+}
+/// The offsets of `namespaces`' time namespace, `(0, 0)` while no time
+/// namespace has any.
+pub(crate) fn time_offsets(namespaces: impl FnOnce() -> Arc<Namespaces>) -> (i64, i64) {
+    if ANY_OFFSET.load(Ordering::SeqCst) {
+        namespaces().time.offsets.get()
+    } else {
+        (0, 0)
+    }
 }
 /// What the sockets of a nested network namespace are in: its own network,
 /// and its abstract socket names once a socket looks for them. The first
@@ -240,6 +300,7 @@ impl Namespace {
             mounts: OnceLock::new(),
             users: crate::users::Users::default(),
             owner,
+            offsets: TimeOffsets::default(),
         })
     }
     /// The first user namespace ([`crate::users::first`]).
@@ -264,6 +325,7 @@ impl Namespace {
             mounts: OnceLock::new(),
             owner: users.parent().cloned(),
             users,
+            offsets: TimeOffsets::default(),
         })
     }
     /// The user namespace that owns it; a user namespace's is its parent,
@@ -656,6 +718,8 @@ impl Default for Namespaces {
         let new = |kind, inode| Namespace::new(kind, inode, names.clone());
         let pid = new(Kind::Pid, PID_INIT);
         let time = new(Kind::Time, TIME_INIT);
+        // The first one has its tasks from the start.
+        time.offsets.freeze();
         Self {
             net: new(Kind::Net, DYNAMIC_FIRST),
             uts: new(Kind::Uts, UTS_INIT),
@@ -769,6 +833,9 @@ impl Namespaces {
         }
         if flags & CLONE_NEWTIME != 0 {
             new.time_for_children = self.fresh(&self.time_for_children, owner);
+            new.time_for_children
+                .offsets
+                .copy(&self.time_for_children.offsets);
         }
         Ok(new)
     }
@@ -785,6 +852,7 @@ impl Namespaces {
         let mut new = self.unshared(flags, owner)?;
         if !shares_memory {
             new.time = new.time_for_children.clone();
+            new.time.offsets.freeze();
         }
         new.pid = new.pid_for_children.clone();
         Ok(new)
@@ -794,6 +862,7 @@ impl Namespaces {
     pub(crate) fn exec(&self) -> Self {
         let mut new = self.clone();
         new.time = new.time_for_children.clone();
+        new.time.offsets.freeze();
         new
     }
 }

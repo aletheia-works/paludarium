@@ -189,10 +189,15 @@ class BuildIntegration(unittest.TestCase):
             config, root.replace(evidence.ROOT_IGNORE, ignore) + evidence.LICENSE_SUFFIX
         )
         self.assertEqual(receipt["license_policy"]["advisories"], evidence.ADVISORY_EXCEPTIONS)
-        # coreutils gets the root policy and its one license exception only.
+        # coreutils gets the root policy and its own exceptions only.
+        coreutils = evidence.advisory_ignore(evidence.COREUTILS_ADVISORY_EXCEPTIONS)
         self.assertEqual(
             (self.directory / "coreutils-deny.toml").read_bytes(),
-            root + evidence.COREUTILS_LICENSE_SUFFIX,
+            root.replace(evidence.ROOT_IGNORE, coreutils) + evidence.COREUTILS_LICENSE_SUFFIX,
+        )
+        self.assertEqual(
+            receipt["coreutils_license_policy"]["advisories"],
+            evidence.COREUTILS_ADVISORY_EXCEPTIONS,
         )
 
     def test_audit_failure_propagates_before_any_build(self):

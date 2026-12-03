@@ -1792,7 +1792,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
   `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
-  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
+  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
   `fstat` は新しい inode 番号、ファイルの型のないモード 0600、作ったスレッドの `fsuid` と
@@ -1844,15 +1844,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - `IORING_OP_ASYNC_CANCEL` と `IORING_REGISTER_SYNC_CANCEL` は、Linux master の
   `io_uring/cancel.c` と `io_poll_cancel` と同じく、そのリングでファイルを待つ要求を取り消し、
-  それが見つからなければリングの futex の待ちを、それもなければタイムアウトを取り消します。ワーカーで走る要求はないので、
+  それが見つからなければリングの waitid の要求を、それもなければ futex の待ちを、それもなければタイムアウトを取り消します。ワーカーで走る要求はないので、
   ほかに見つけるものはありません。
   - 取り消しは `user_data` で、`IORING_ASYNC_CANCEL_FD` ならファイルで（`_FD_FIXED` か
     `IOSQE_FIXED_FILE` なら登録したファイルで）、`_OP` なら操作で一致を探し、`_ANY` なら
     どの要求にも一致します。`_USERDATA` があれば `user_data` も一致しなければなりません。
-  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（futex の待ちでは
+  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（waitid の要求と futex の待ちでは
     `io_cancel_remove` の数の 1）を返し、なければ `ENOENT` を返してリンクを失敗させます。
-    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。futex の
-    待ちは、一度の `io_try_cancel` がすべて見つけるので、まとめて 1 と数えます。順序はリングのハッシュ表のもの（`user_data` の
+    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。waitid の
+    要求と futex の待ちは、一度の `io_try_cancel` がすべて見つけるので、それぞれまとめて 1 と数えます
+    （Linux 7.0。master の 21ddbb14f7c3 は一つずつ数えます）。順序はリングのハッシュ表のもの（`user_data` の
     `hash_long`、同じバケツでは新しいものが先）です。
   - 取り消された要求は、取り消しのあとで、投入したスレッドのタスクワークとして
     `ECANCELED` で完了し、リンクを失敗させます。保っていた提供バッファーは使われます
@@ -2070,6 +2071,25 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     起床がすでに取ったものは探しません。取り消した待ちは `ECANCELED` で完了しますが、リンクは
     失敗させないので、リンクは続き、`IOSQE_CQE_SKIP_SUCCESS` があれば完了は入りません。
     スレッドの `execve` や終了も、スレッドだけでもプロセスごとでも、その待ちを同じく取り消します。
+
+- `IORING_OP_WAITID` は Linux 7.0 のもの（`io_uring/waitid.c`）です。
+  - `waitid` の `idtype` を `len`、ID を `fd`、オプションを `file_index`、siginfo を `addr2` で
+    受け取り、rusage は取りません。`addr`、`buf_index`、`addr3`、`waitid_flags` は 0 です
+    （`EINVAL`）。
+  - 実行するとき、オプション、ID の種類、ID、pidfd を `waitid` と同じく調べ、だめなら siginfo を
+    書かずに失敗します。そのあと呼び出しと同じく一度見ます。イベントがあれば、子の PID ではなく 0 で
+    完了します。`ECHILD` なら、リンクごと失敗します。`WNOHANG` か非ブロッキングの pidfd で
+    イベントがなければ 0 で完了します（呼び出しはその pidfd では `EAGAIN` を返します）。
+  - どの場合も、呼び出しと同じく siginfo を書きます。`SIGCHLD` と子のイベントか、なければ 0 です。
+    siginfo がフォールトすれば `EFAULT` で、子は回収されたままです。
+  - そうでなければ待ちます。プロセスの子が変わると、送ったスレッドのタスクワークとしてもう一度
+    見ます。それで完了するか、また待ちます。
+  - `IORING_OP_ASYNC_CANCEL` は、ファイルを待つ要求のあと、futex の待ちの前にこれを探します。
+    もう一度見るタスクワークがすでにあるものは取り消しません。そのタスクワークは、また待つかわりに
+    これを失敗させます。取り消した要求は子のない siginfo を書き、`ECANCELED` で完了して
+    リンクを失敗させます。
+  - スレッドの `execve` やプロセスの終了も、その要求を同じく取り消します。スレッドだけが終わるときは
+    待たせたままにします。Linux 7.0 はこれを実行中の要求として数えないからです。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。
@@ -2731,7 +2751,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   持って始まり、新しい名前空間のユーザー名前空間がほかのものならそれをロックします
   （`lock_mnt_tree`）。その中の `mount` と `umount2` は、その名前空間のマウントだけを変え
   ます。スレッドのルートと作業ディレクトリは同じパスのまま写しの上に移ります。新しい time 名前空間は、スレッドの子が入るものです。メモリーを共有しない子は
-  それに入り、スレッドもプログラムを実行するとそれに入ります。`clone` は、Linux と同じく
+  それに入り、スレッドもプログラムを実行するとそれに入ります。新しい time 名前空間は、作った元の
+  名前空間のオフセットを持って始まります。`/proc/<pid>/timens_offsets` は、プロセスの子が入る
+  名前空間のオフセットを示し、タスクが入るまではそれを設定します（入った後は `EACCES`）。書くのは
+  時計（`monotonic` か `1`、`boottime` か `7`）と秒とナノ秒の行を 2 行までで、名前空間を持つ
+  ユーザーの名前空間での `CAP_SYS_TIME` が要ります（`EPERM`）。行になっていなければ `EINVAL`、
+  時計が 0 より前か `KTIME_MAX` の半分より後になるなら `ERANGE` です。タスクが読む単調時計
+  （coarse と raw も）と起動時刻の時計は、その名前空間のオフセットだけ動き、そのタスクが読む
+  `/proc/uptime`、`sysinfo` の稼働時間、`/proc/<pid>/stat` の開始時刻も同じで、`/proc/stat` の
+  起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
+  動きません。`clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の
@@ -3066,8 +3095,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     接続は、ARP があきらめる 3 秒後（1 秒おきの 3 回の問い合わせ、`mcast_probes`）に、
     ループバックを通る ICMP の host unreachable が伝える `EHOSTUNREACH` で失敗し
     （ループバックが下がっていると、また答えがどこにも戻らないと、ハンドシェイクの再送が
-    尽きた後の `ETIMEDOUT`）、データグラムは捨てられます。`arp_process` が問い合わせを
-    受けないループバックのアドレスへのものも同じです。ループバックのアドレスから端を
+    尽きた後の `ETIMEDOUT`）、データグラムは待ったあとそのとき捨てられます。`arp_process` が
+    問い合わせを受けないループバックのアドレスへのものも同じです。待ったデータグラムごとに
+    ICMP の host unreachable がループバックを通って戻り、`IP_RECVERR` を求めたソケットだけが
+    それを知ります（後述）。ループバックのアドレスから端を
     通る接続とデータグラムは `EINVAL` で、経路の検索も同じです（`__mkroute_output`）。範囲の合うアドレスが
     ないとき（`inet_select_addr`）は 0.0.0.0 から出ます。ARP もそこから問い合わせて相手は
     答えますが、相手は届いたものを martian として捨てるので、接続は時間切れ
@@ -4104,7 +4135,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
-  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
+  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
@@ -4209,12 +4240,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`timers`、`timerslack_ns`、`timens_offsets`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の
@@ -4252,7 +4283,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じで（ダンプできないプロセスのディレクトリ（0555）もそのプロセスのものです）、開くときは Linux の `generic_permission` と同じく、ほかの何よりも先に通常の
   ファイルのモードをその持ち主に対して確かめます（`EACCES`）。書き込むには、`comm`、
   `oom_adj`、`oom_score_adj`、`loginuid`、`coredump_filter`、`uid_map`、`gid_map`、`projid_map`、
-  `setgroups`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
+  `setgroups`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
   `auxv`、`pagemap`、`mem` を読むには持ち主か `CAP_DAC_OVERRIDE` が要ります。開いたものの `fstat` は、
   このプロセス自身のもの（前述）と同じく持ち主を示します。`statm` と `limits` は、Linux と同じく誰でも読めます。
   `fd` そのものを読むことと中を探すことは、Linux の
@@ -5798,8 +5829,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   シフト、わかっている値での（符号付きかどうかを問わず）割り算と余りの後（32 ビットの結果は 2^32
   未満です）、符号反転、バイトの入れ替え、符号拡張する move の
   後、コピーやスピルを通しても、条件ジャンプの両側でも（大小の比較は両方のオペランドを狭め、
-  等しさは二つを同じにし、わかっている値との `!=` や `BPF_JSET` はもう一方の範囲かビットを狭めます）
-  わかります。これでわかる条件ジャンプは一方へだけ進み、ほかは
+  等しさは二つを同じにし、わかっている値との `!=` や `BPF_JSET` はもう一方の範囲かビットを狭めます。
+  32 ビットのジャンプは下位半分を狭め、下位半分が制限する分だけレジスタも狭めます）わかります。これでわかる条件ジャンプは一方へだけ進み、ほかは
   両方をたどります。それぞれの側では、ジャンプからわかったことを使います。Linux と同じく、1,000,000 命令か、
   たどるのを待つジャンプが 8,192 個を超えるとあきらめます（`E2BIG`）。
 
@@ -6670,7 +6701,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     スコープ ID に）で渡します。`IP_RECVERR` があると、IPv4 のデータグラムへの ICMP の
     port unreachable をソケットのエラーキューに積み、接続していなくても保留中のエラーにします
     （`__udp4_lib_err`）。`IPV6_RECVERR` は IPv6 のものへの ICMPv6 のものを同じく扱います
-    （`__udp6_lib_err`）。ほかへ接続したソケットはどちらも受けません。どのパケットにも収まらない
+    （`__udp6_lib_err`）。ARP があきらめるまで近隣を待ったデータグラムごとの ICMP の host
+    unreachable、近隣探索があきらめたときの ICMPv6 の address unreachable（最初の問い合わせの
+    3 秒後）も、データグラムが出たアドレスから来たものとして同じく積みます。オプションがなければ、
+    接続していてもいなくても保留中のエラーにはならず、ループバックが下がっていれば届きません。
+    ほかへ接続したソケットはどちらも受けません。どのパケットにも収まらない
     長さのデータグラム（IPv4 のアドレスへは 65,507 バイトを超えて 65,535 バイトまで、IPv6 の
     ものへは 65,527 バイトを超えるもの）は、経路のデバイスの MTU（IPv4 では 65,535 まで）を伴う
     ローカルの `EMSGSIZE` を

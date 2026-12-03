@@ -565,7 +565,129 @@ static int hoplimit_rows(void) {
     return 0;
 }
 
+/* veth-unreachable6: veth-unreachable's rows for IPv6, where neighbour
+   discovery gives up 3 seconds after its first solicitation and ICMPv6's
+   address unreachable comes back from this namespace itself for each
+   datagram that waited (ndisc_error_report), queued for a socket that asked
+   for IPV6_RECVERR (__udp6_lib_err). An IPv4 socket's IP_RECVERR is not
+   that. */
+struct sock_extended_err {
+    unsigned int ee_errno;
+    unsigned char ee_origin, ee_type, ee_code, ee_pad;
+    unsigned int ee_info, ee_data;
+};
+static long since(const struct timespec *t) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - t->tv_sec) * 1000 + (now.tv_nsec - t->tv_nsec) / 1000000;
+}
+static void datagram(int s, const char *ip, size_t len, const char *label) {
+    static char payload[1300];
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, ip, &to.sin6_addr);
+    printf("%s: sent=%ld\n", label,
+           result(sendto(s, payload, len, 0, (struct sockaddr *)&to, sizeof to)));
+}
+/* Polls `s` for up to 5 seconds, giving the whole seconds waited. */
+static void waited(int s, const char *label) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    struct pollfd p = {s, POLLIN, 0};
+    int polled = poll(&p, 1, 5000);
+    printf("  %s: poll=%d revents=%#x after %lds\n", label, polled, p.revents, since(&t) / 1000);
+}
+static void pending_error(int s) {
+    int e = 0;
+    socklen_t len = sizeof e;
+    getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &len);
+    printf("  SO_ERROR=%d\n", e);
+}
+static void unreached(int s, const char *label) {
+    char data[2048], control[128];
+    struct sockaddr_in6 name;
+    memset(&name, 0, sizeof name);
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_name = &name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = sizeof control};
+    long n = result(recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT));
+    printf("  %s: recv=%ld", label, n);
+    if (n < 0) {
+        printf("\n");
+        return;
+    }
+    char a[INET6_ADDRSTRLEN];
+    inet_ntop(AF_INET6, &name.sin6_addr, a, sizeof a);
+    printf(" flags=%#x namelen=%u name=[%s]:%d scope=%u\n", m.msg_flags, m.msg_namelen, a,
+           ntohs(name.sin6_port), name.sin6_scope_id);
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        struct sock_extended_err e;
+        struct sockaddr_in6 o;
+        memcpy(&e, CMSG_DATA(h), sizeof e);
+        memcpy(&o, CMSG_DATA(h) + sizeof e, sizeof o);
+        inet_ntop(AF_INET6, &o.sin6_addr, a, sizeof a);
+        printf("    [%d %d len=%zu] errno=%u origin=%u type=%u code=%u info=%u data=%u offender=%d [%s]:%d "
+               "scope=%u\n",
+               h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len, e.ee_errno, e.ee_origin, e.ee_type,
+               e.ee_code, e.ee_info, e.ee_data, o.sin6_family, a, ntohs(o.sin6_port), o.sin6_scope_id);
+    }
+}
+static int unreachable_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    quiet();
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    quiet();
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address6(ctl, VA, "2001:db8::1", 64, "add va's address");
+    address6(far, VB, "2001:db8::2", 64, "add vb's address");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    const int on = 1;
+
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    printf("IPV6_RECVERR=%ld\n", result(setsockopt(s, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof on)));
+    datagram(s, "2001:db8::9", 1, "to 2001:db8::9");
+    unreached(s, "at once");
+    waited(s, "then");
+    unreached(s, "MSG_ERRQUEUE");
+    pending_error(s);
+    datagram(s, "2001:db8::8", 1300, "1300 bytes to 2001:db8::8");
+    datagram(s, "2001:db8::8", 2, "2 more bytes to 2001:db8::8");
+    waited(s, "then");
+    unreached(s, "MSG_ERRQUEUE");
+    pending_error(s);
+    unreached(s, "MSG_ERRQUEUE");
+    pending_error(s);
+
+    int v4 = socket(AF_INET6, SOCK_DGRAM, 0);
+    printf("IP_RECVERR alone=%ld\n", result(setsockopt(v4, IPPROTO_IP, IP_RECVERR, &on, sizeof on)));
+    datagram(v4, "2001:db8::7", 1, "to 2001:db8::7");
+    waited(v4, "then");
+    pending_error(v4);
+    unreached(v4, "MSG_ERRQUEUE");
+    int c = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8::6", &to.sin6_addr);
+    printf("connect to 2001:db8::6=%ld\n", result(connect(c, (struct sockaddr *)&to, sizeof to)));
+    printf("not asked, connected: send=%ld\n", result(send(c, "c", 1, 0)));
+    waited(c, "then");
+    pending_error(c);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-unreachable6")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return unreachable_rows();
+    }
     if (argc >= 2 && !strcmp(argv[1], "veth-hoplimit6")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return hoplimit_rows();

@@ -344,6 +344,10 @@ pub(crate) struct Network {
     /// each with when it fails, and with what. Taken out before any
     /// socket's state is locked.
     fails: Mutex<Vec<(Weak<Stream>, u64, Errno)>>,
+    /// The datagrams out through a veth end that wait for a neighbour that
+    /// never answers, in the order they went. Taken out before any
+    /// socket's state is locked.
+    unreached: Mutex<Vec<Unreached>>,
     /// A nested network namespace's, which has nothing but its loopback
     /// and veth ends: no route to the host, and no
     /// DNS stub.
@@ -408,6 +412,7 @@ impl Network {
             udp_ports: Mutex::new(Ports::beside(host)),
             syns: Mutex::default(),
             fails: Mutex::default(),
+            unreached: Mutex::default(),
             isolated: false,
             up: AtomicBool::new(true),
             ever_up: AtomicBool::new(true),
@@ -758,18 +763,20 @@ impl Network {
             (IpAddr::V6(from), IpAddr::V6(to)) => {
                 return self.reach6(index, from, to, flow, now);
             }
-            _ => return Reach::Unanswered,
+            _ => return Reach::Unanswered(None),
         };
         if index == crate::netdev::LOOPBACK_INDEX {
             self.output(IpAddr::V4(to), now);
             return Reach::Dropped;
         }
-        let lladdr = match self.next_hop4(index, to, flow, now) {
+        let hop = self.next_hop4(index, to, flow, now);
+        let lladdr = match hop {
             IpAddr::V4(hop) => self.neighbour4(index, from, hop, now),
             IpAddr::V6(hop) => self.neighbour6(index, None, hop, now),
         };
         let Some(lladdr) = lladdr else {
-            return Reach::Unanswered;
+            let gives_up = self.addresses().neigh_gives_up(index, hop);
+            return Reach::Unanswered(gives_up.map(|at| (at, hop)));
         };
         let peer = self.veth_peer(index).and_then(|(peer, _)| peer);
         let Some((there, peer_index, _)) = peer.filter(|p| p.2 == lladdr) else {
@@ -1121,7 +1128,8 @@ impl Network {
     ) -> Reach {
         let hop = self.next_hop6(index, to, &Self::flow6(flow.src, flow.keys()), now);
         let Some(lladdr) = self.neighbour6(index, Some(from), hop, now) else {
-            return Reach::Unanswered;
+            let gives_up = self.addresses().neigh_gives_up(index, hop);
+            return Reach::Unanswered(gives_up.map(|at| (at, IpAddr::V6(hop))));
         };
         let peer = self.nd_peer(index);
         let Some((there, peer_index, _)) = peer.filter(|p| p.2 == lladdr) else {
@@ -2449,6 +2457,33 @@ impl Flow {
         }
     }
 }
+/// A datagram from `from` to `to` that waits for its neighbour until `at`,
+/// when that gives up (`neigh_invalidate`), with as much of it as ICMP's
+/// error holds.
+struct Unreached {
+    socket: Weak<InetSocket>,
+    at: u64,
+    /// The veth end and address of the neighbour it waits for.
+    neighbour: (i32, IpAddr),
+    /// Its whole length, of which `bytes` may be the first part.
+    len: usize,
+    from: IpAddr,
+    to: SocketAddr,
+    bytes: Vec<u8>,
+}
+/// How many bytes of datagrams wait for one neighbour at most
+/// (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go past it.
+const UNRESOLVED_BYTES: usize = 212_992;
+/// Which of ICMP's destination unreachable errors comes back.
+#[derive(Clone, Copy)]
+enum Unreachable {
+    /// No socket has the port (`ICMP_PORT_UNREACH`, `ICMPV6_PORT_UNREACH`),
+    /// from the destination.
+    Port,
+    /// The neighbour gave up (`ICMP_HOST_UNREACH`, `ICMPV6_ADDR_UNREACH`),
+    /// from this namespace's own address the datagram went from.
+    Host(IpAddr),
+}
 /// Where an answer goes out: through the veth end `index`, by a lookup with
 /// the device `oif` named (0 for none).
 struct Back {
@@ -2463,8 +2498,11 @@ enum Reach {
     OneWay(Arc<Network>),
     /// ARP is answered, and the packet dropped where it comes.
     Dropped,
-    /// Nobody answers ARP for its destination.
-    Unanswered,
+    /// Nobody answers ARP, or neighbour discovery, for its neighbour: it
+    /// waits for that neighbour, at the address given, until the time
+    /// given, when it gives up
+    /// ([`crate::interface::Addresses::neigh_gives_up`]), if it is one.
+    Unanswered(Option<(u64, IpAddr)>),
 }
 /// What ARP finds out through a veth end ([`Network::arp`]).
 struct Arp {
@@ -3042,14 +3080,15 @@ impl InetSocket {
         self.signals.send(Reason::Error);
         self.hub.changed();
     }
-    /// ICMP's port unreachable for the datagram of `bytes` this socket sent
-    /// to `to`, which comes back in on `device` (`__udp4_lib_err`,
-    /// `__udp6_lib_err`). A socket connected elsewhere is not the one it
-    /// finds. One that asked for the errors of the packet's family
-    /// (`IP_RECVERR`, `IPV6_RECVERR`) queues it, with as much of the payload
-    /// as the error holds, and takes it as its pending error; else only a
-    /// socket connected there takes it.
-    fn port_unreachable(&self, to: SocketAddr, bytes: &[u8], device: u32) {
+    /// ICMP's destination unreachable error `which` for the datagram of
+    /// `bytes` this socket sent to `to`, which comes back in on `device`
+    /// (`__udp4_lib_err`, `__udp6_lib_err`). A socket connected elsewhere
+    /// is not the one it finds. One that asked for the errors of the
+    /// packet's family (`IP_RECVERR`, `IPV6_RECVERR`) queues it, with as
+    /// much of the payload as the error holds, and takes it as its pending
+    /// error; else only a socket connected there takes it, and only the
+    /// port's, which is a hard error (`icmp_err_convert`).
+    fn unreachable(&self, which: Unreachable, to: SocketAddr, bytes: &[u8], device: u32) {
         let options = *self.options();
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
@@ -3057,38 +3096,130 @@ impl InetSocket {
             return;
         }
         let v4 = to.is_ipv4();
+        let errno = match which {
+            Unreachable::Port => ECONNREFUSED,
+            Unreachable::Host(_) => EHOSTUNREACH,
+        };
         if if v4 {
             options.receive_errors
         } else {
             options.receive_errors6
         } {
-            // What fits of the packet: 576 bytes of IPv4 less its header
-            // and ICMP's (`icmp_send`), or IPv6's minimum MTU less its
-            // header and ICMPv6's (`icmp6_send`); less the packet's own
-            // headers and UDP's.
-            let room = if v4 { 576 - 28 - 28 } else { 1280 - 48 - 48 };
+            let (code, offender) = match which {
+                // The destination answers from the address it was sent to.
+                Unreachable::Port => (if v4 { 3 } else { 4 }, to.ip()),
+                Unreachable::Host(from) => (if v4 { 1 } else { 3 }, from),
+            };
             s.errors.push_back(QueuedError {
                 origin: if v4 {
                     ErrorOrigin::Icmp
                 } else {
                     ErrorOrigin::Icmp6
                 },
-                errno: ECONNREFUSED,
+                errno,
                 kind: if v4 { 3 } else { 1 },
-                code: if v4 { 3 } else { 4 },
+                code,
                 info: 0,
                 to,
-                // The destination answers from the address it was sent to.
-                offender: Some(to.ip()),
+                offender: Some(offender),
                 device,
-                bytes: bytes[..bytes.len().min(room)].to_vec(),
+                bytes: bytes[..bytes.len().min(icmp_room(v4))].to_vec(),
             });
-        } else if !to_peer {
+        } else if !to_peer || errno != ECONNREFUSED {
             return;
         }
-        s.error = Some(ECONNREFUSED);
+        s.error = Some(errno);
         drop(s);
         self.report_error();
+    }
+    /// The datagram of `bytes` from `from` to `to` waits for its
+    /// `neighbour` until `at`, when that gives up and ICMP's host
+    /// unreachable comes back for it ([`Self::deliver_unreached`]). The
+    /// oldest that wait for that neighbour are dropped, with no error,
+    /// past [`UNRESOLVED_BYTES`] of them (`__neigh_event_send`), and those
+    /// of sockets gone are forgotten.
+    fn wait_for_neighbour(
+        &self,
+        at: u64,
+        neighbour: (i32, IpAddr),
+        from: IpAddr,
+        to: SocketAddr,
+        bytes: &[u8],
+    ) {
+        let room = icmp_room(to.is_ipv4());
+        let mut unreached = self
+            .network
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unreached.retain(|u| u.socket.strong_count() > 0);
+        let mut waiting: usize = unreached
+            .iter()
+            .filter(|u| u.neighbour == neighbour)
+            .map(|u| u.len)
+            .sum();
+        while waiting + bytes.len() > UNRESOLVED_BYTES {
+            let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
+                break;
+            };
+            waiting -= unreached.remove(oldest).len;
+        }
+        unreached.push(Unreached {
+            socket: Weak::clone(&self.this),
+            at,
+            neighbour,
+            len: bytes.len(),
+            from: plain(from),
+            to,
+            bytes: bytes[..bytes.len().min(room)].to_vec(),
+        });
+        drop(unreached);
+        self.try_at(self.next_unreached().unwrap_or(at));
+    }
+    /// When the first of this socket's datagrams that wait for a neighbour
+    /// fails.
+    fn next_unreached(&self) -> Option<u64> {
+        self.network
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|u| core::ptr::eq(u.socket.as_ptr(), self))
+            .map(|u| u.at)
+            .min()
+    }
+    /// The datagrams whose neighbour has given up are dropped, each in the
+    /// order they went with ICMP's host unreachable back to its socket
+    /// from this namespace, through its loopback (`ipv4_link_failure`,
+    /// `ndisc_error_report`): with the loopback down it never comes. One
+    /// whose neighbour resolved meanwhile, as from the peer's own request
+    /// or one added, has no error, and is lost, where Linux sends it then.
+    /// Run at their times ([`Due`]), with no socket's state locked.
+    fn deliver_unreached(&self) {
+        let Some(now) = self.now() else { return };
+        let failed: Vec<Unreached> = self
+            .network
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_if(.., |u| u.at <= now || u.socket.strong_count() == 0)
+            .collect();
+        let back = self.network.is_up();
+        for u in failed {
+            let (index, hop) = u.neighbour;
+            let resolved = self.network.addresses_at(Some(now)).neigh_valid(index, hop);
+            if back
+                && !resolved
+                && let Some(socket) = u.socket.upgrade()
+            {
+                socket.unreachable(
+                    Unreachable::Host(u.from),
+                    u.to,
+                    &u.bytes,
+                    crate::netdev::LOOPBACK_OIF,
+                );
+            }
+        }
     }
     /// Queues the `EMSGSIZE` of a datagram to `to` too long for any packet,
     /// of a route of MTU `mtu`, where the socket asked for the errors of
@@ -4111,10 +4242,17 @@ impl InetSocket {
                 {
                     Reach::Answered(there, answer) => (there, Some(answer)),
                     Reach::OneWay(there) => (there, None),
-                    // Dropped once ARP gives up, unsent; ICMP's host
-                    // unreachable that tells of it is no hard error
-                    // (`__udp4_lib_err`).
-                    Reach::Unanswered => return Ok(bytes.len()),
+                    // It waits for its neighbour, and is dropped unsent once
+                    // that gives up.
+                    Reach::Unanswered(gives_up) => {
+                        if let Some((at, hop)) = gives_up
+                            && self.now().is_some()
+                        {
+                            let neighbour = (index, hop);
+                            self.wait_for_neighbour(at, neighbour, from.ip(), plain_to, bytes);
+                        }
+                        return Ok(bytes.len());
+                    }
                     // Sent, and dropped where it comes; or, without the
                     // carrier, dropped as it goes.
                     Reach::Dropped => {
@@ -4158,7 +4296,7 @@ impl InetSocket {
                     receiver.deliver_on(from, bytes, peer_index, &sent, way);
                 }
                 None if answer.is_some() => {
-                    self.port_unreachable(plain_to, bytes, index as u32);
+                    self.unreachable(Unreachable::Port, plain_to, bytes, index as u32);
                 }
                 None => {}
             }
@@ -4221,7 +4359,7 @@ impl InetSocket {
                 self.network.output(from.ip(), now);
                 self.network
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
-                self.port_unreachable(dest, bytes, crate::netdev::LOOPBACK_OIF);
+                self.unreachable(Unreachable::Port, dest, bytes, crate::netdev::LOOPBACK_OIF);
                 return Ok(bytes.len());
             }
             s = self.lock();
@@ -5412,8 +5550,8 @@ impl InetSocket {
                 return Ok(joined);
             }
             Reach::OneWay(_) | Reach::Dropped => (SYN_TIMEOUT, ETIMEDOUT),
-            Reach::Unanswered if self.network.is_up() => (ARP_TIMEOUT, EHOSTUNREACH),
-            Reach::Unanswered => (SYN_TIMEOUT, ETIMEDOUT),
+            Reach::Unanswered(_) if self.network.is_up() => (ARP_TIMEOUT, EHOSTUNREACH),
+            Reach::Unanswered(_) => (SYN_TIMEOUT, ETIMEDOUT),
         };
         let stream = Stream::new(to);
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
@@ -6273,6 +6411,10 @@ impl Due for InetSocket {
     /// this may have come early, for one that had gone.
     fn run(&self) {
         self.retry_syns();
+        self.deliver_unreached();
+        if let Some(at) = self.next_unreached() {
+            self.try_at(at);
+        }
         let syns = self
             .network
             .syns
@@ -6875,6 +7017,12 @@ pub(crate) fn connect_raw(
 ) -> Result<u64, Errno> {
     socket.landlock(c, raw, crate::landlock::CONNECT_TCP)?;
     socket.connect(c, parse_address(socket.family, raw)?, nowait)
+}
+/// What fits of a packet in ICMP's error: 576 bytes of IPv4 less its
+/// header and ICMP's (`icmp_send`), or IPv6's minimum MTU less its header
+/// and ICMPv6's (`icmp6_send`); less the packet's own headers and UDP's.
+const fn icmp_room(v4: bool) -> usize {
+    if v4 { 576 - 28 - 28 } else { 1280 - 48 - 48 }
 }
 /// A receive of `MSG_ERRQUEUE` into `segments` (`ip_recv_error`,
 /// `ipv6_recv_error`), of a socket of either protocol: the first queued

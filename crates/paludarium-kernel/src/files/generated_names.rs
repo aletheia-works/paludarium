@@ -11,7 +11,7 @@
 //! process's `fd` lets its own threads in (`proc_fd_permission`), and no
 //! directory of `/proc/sys` may be written (`proc_sys_permission`); the
 //! rest go by their mode, as `/dev` (devtmpfs, 0755 root).
-use super::{device, generated_stat, in_shm, landlock_name};
+use super::{device, generated_stat, landlock_name};
 use crate::permissions::{MAY_EXEC, MAY_WRITE, permission};
 use crate::syscalls::Context;
 use paludarium_host::FileStat;
@@ -111,18 +111,19 @@ fn top<'a>(raw: &[u8], p: &[u8]) -> Option<&'a [u8]> {
     let written = raw.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     let last = raw[..written].rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     let named = paludarium_vfs::normalize_path(&p[..end]).ok()?;
-    (matches!(&named[..], b"/proc" | b"/dev") && last != b"." && last != b"..").then_some(b"/")
+    (super::Generated::of(&named).root() && last != b"." && last != b"..").then_some(b"/")
 }
 
 /// The file system of the generated directory `dir`, a normalized path.
 fn holder(dir: &[u8]) -> Option<Holder> {
     let under =
         |base: &[u8]| dir == base || dir.starts_with(base) && dir.get(base.len()) == Some(&b'/');
-    if under(b"/proc") {
+    let kind = super::Generated::of(dir);
+    if kind.in_proc() {
         Some(Holder::Proc)
     } else if under(b"/dev/pts") {
         Some(Holder::Devpts)
-    } else if under(b"/dev") && !in_shm(dir) && !under(b"/dev/mqueue") {
+    } else if kind.mounted() && !under(b"/dev/mqueue") {
         Some(Holder::Dev)
     } else {
         None

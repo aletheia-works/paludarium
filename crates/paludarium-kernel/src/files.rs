@@ -1245,7 +1245,7 @@ impl Files {
     /// holds the mount of `/dev/shm`, is not what such a link reaches.)
     pub(crate) fn named_parent_linked(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let named = self.named(dir, p)?;
-        if generated(&named) || named == b"/proc" || named == b"/dev" {
+        if Generated::of(&named).kernels() {
             return Ok(named);
         }
         if let Some(linked) = into_generated(&*self.fs(), &named, false) {
@@ -1914,7 +1914,7 @@ fn looked_up_linked(
 /// generated path it leads to, so that a call goes on there as it does
 /// for that path.
 fn linked_generated_path(c: &Context<'_>, p: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
-    if generated(&p) || p == b"/proc" {
+    if Generated::of(&p).kernels() {
         return Ok(p);
     }
     let Err(error) = c.files.fs().metadata(&p, follow) else {
@@ -1929,7 +1929,7 @@ fn linked_generated_path(c: &Context<'_>, p: Vec<u8>, follow: bool) -> Result<Ve
 /// The `stat` of the directory `chdir` or `chroot` goes to at `p`, its
 /// links followed: one in `/dev` or `/proc` the kernel's own.
 fn directory_stat(c: &Context<'_>, p: &[u8]) -> Result<FileStat, Errno> {
-    if (generated(p) || p == b"/proc")
+    if Generated::of(p).kernels()
         && let Some((stat, ..)) = generated_stat(c, p, true)?
     {
         return Ok(stat);
@@ -1984,7 +1984,9 @@ fn change_generated(
     follow: bool,
     change: Change,
 ) -> Option<Result<u64, Errno>> {
-    (generated(p) || p == b"/proc").then(|| change_generated_file(c, p, follow, change))
+    Generated::of(p)
+        .kernels()
+        .then(|| change_generated_file(c, p, follow, change))
 }
 /// [`change_generated`] of a generated `p`.
 fn change_generated_file(
@@ -2218,7 +2220,7 @@ pub(crate) fn names_proc_at(
         Some(Followed::File(d)) => d.path,
         None => p,
     };
-    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| p == b"/proc"))
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::ProcRoot))
 }
 /// The mount of the kernel's own that holds the normalized path `p`, as
 /// Linux mounts each: its type, where it is, and its flags
@@ -2361,9 +2363,7 @@ fn mount_path_in(
         Some(Followed::File(d)) => d.path,
         None => p,
     };
-    if generated(&p)
-        || paludarium_vfs::normalize_path(&p).is_ok_and(|p| p == b"/proc" || p == b"/dev")
-    {
+    if generated(&p) || paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p).root()) {
         return Ok(None);
     }
     c.files.fs().metadata(&p, follow)?;
@@ -2435,7 +2435,7 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     } else {
         // Another file the kernel generates is no link (`EINVAL`), as
         // `do_readlinkat` finds, and one that is not there `ENOENT`.
-        if generated(&p) || p == b"/proc" {
+        if Generated::of(&p).kernels() {
             match generated_stat(c, &p, false)? {
                 None => return Err(Errno::ENOENT),
                 Some((stat, ..)) if stat.mode & 0o170000 != 0o120000 => {
@@ -2992,7 +2992,7 @@ fn chown_path(
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
     }
-    if generated(path) || path == b"/proc" {
+    if Generated::of(path).kernels() {
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, follow, Change::Owner(uid, gid));
     }
@@ -6111,9 +6111,9 @@ const NSFS_MAGIC: u64 = 0x6e73_6673;
 /// The anonymous inodes' file system, which eventfds, epolls, timerfds,
 /// signalfds, inotify instances and the like are on.
 const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
-/// Whether `path` is in `/proc`, which is procfs on Linux.
+/// [`Generated::in_proc`] of `path`.
 fn in_proc(path: &[u8]) -> bool {
-    path == b"/proc" || path.starts_with(b"/proc/")
+    Generated::of(path).in_proc()
 }
 /// The block size of the file at guest `path`, which is not one of
 /// [`generated_stat`]'s: procfs's in `/proc`, else [`BLOCK_SIZE`].
@@ -7140,9 +7140,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // through a link as by their names.
             let end = p.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
             let named = &p[..end];
-            if (generated(named) || named == b"/proc" || named == b"/dev")
-                && generated_stat(c, named, false)?.is_some()
-            {
+            if Generated::of(named).kernels() && generated_stat(c, named, false)?.is_some() {
                 return Err(Errno::EEXIST);
             }
             crate::bpf_fs::lookup(c, &p)?;
@@ -8232,6 +8230,58 @@ impl FileHandle for StandardFile {
 #[cfg(test)]
 mod files_tests {
     use super::*;
+    /// Each path's kind, and each method the set the checks it replaced
+    /// spelled out: `generated()` was `devices::entry` or below `/proc`,
+    /// and the rest added `/proc`, `/dev` and the other names in `/dev`
+    /// but `/dev/shm`.
+    #[test]
+    fn generated_kinds_keep_the_sets_their_checks_had() {
+        use Generated::*;
+        let cases: &[(&[u8], Generated)] = &[
+            (b"/proc", ProcRoot),
+            (b"/proc/", Proc),
+            (b"/proc/self", Proc),
+            (b"/proc/sys/kernel/ostype", Proc),
+            (b"/procx", Outside),
+            (b"/dev", DevRoot),
+            (b"/dev/", DevRoot),
+            (b"/dev/null", Dev),
+            (b"/dev/pts", Dev),
+            (b"/dev/pts/", Dev),
+            (b"/dev/pts/0", Dev),
+            (b"/dev/pts/ptmx", Dev),
+            (b"/dev/mqueue", Dev),
+            (b"/dev/fd", Dev),
+            (b"/dev/made-by-root", DevOther),
+            (b"/dev/pts/0/x", DevOther),
+            (b"/dev/shm", Shm),
+            (b"/dev/shm/", Shm),
+            (b"/dev/shm/x", Shm),
+            (b"/dev/shmx", DevOther),
+            (b"/devx", Outside),
+            (b"/", Outside),
+            (b"/tmp/proc", Outside),
+            (b"", Outside),
+        ];
+        for &(path, kind) in cases {
+            let name = String::from_utf8_lossy(path);
+            assert_eq!(Generated::of(path), kind, "{name}");
+            let old = crate::devices::entry(path).is_some() || path.starts_with(b"/proc/");
+            assert_eq!(kind.made(), old, "made {name}");
+            assert_eq!(kind.kernels(), old || path == b"/proc", "kernels {name}");
+            let mounted = old
+                || path == b"/proc"
+                || path == b"/dev"
+                || path.starts_with(b"/dev/") && !in_shm(path);
+            assert_eq!(kind.mounted(), mounted, "mounted {name}");
+            let in_proc = path == b"/proc" || path.starts_with(b"/proc/");
+            assert_eq!(kind.in_proc(), in_proc, "in_proc {name}");
+            assert_eq!(
+                kind.root(),
+                path == b"/proc" || path == b"/dev" || path == b"/dev/"
+            );
+        }
+    }
     fn entries(names: &[&str]) -> Vec<paludarium_host::DirectoryEntry> {
         names
             .iter()
@@ -8602,7 +8652,7 @@ pub(crate) fn open_with(
                     // The proc file system it came through, which calls on
                     // it take again.
                     proc_view: crate::proc_mounts::current()
-                        .filter(|_| generated(&path) || path == b"/proc"),
+                        .filter(|_| Generated::of(&path).kernels()),
                     keeps: None,
                     file,
                     path,
@@ -9676,7 +9726,7 @@ fn reopen_descriptor(
 fn landlock_target(c: &Context<'_>, p: &[u8], follow: bool) -> Option<Vec<u8>> {
     // /proc and /dev are named as given: no name there is a mounted file.
     if let Ok(normal) = paludarium_vfs::normalize_path(p)
-        && (normal == b"/proc" || generated(&normal))
+        && Generated::of(&normal).kernels()
     {
         return Some(normal);
     }
@@ -9802,8 +9852,72 @@ pub(crate) fn rule_object(
     };
     Ok((object, directory))
 }
+/// Where a path is among the files the kernel generates, by the path as
+/// it is given (normalize it first where `.`, `..` or doubled slashes may
+/// be in it). Every check of "a path of the generated `/proc` or `/dev`"
+/// asks this, through the set of kinds its method names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Generated {
+    /// `/proc` itself, procfs's root, which the machine's root holds with
+    /// the mount on it.
+    ProcRoot,
+    /// A path below `/proc`.
+    Proc,
+    /// `/dev` itself, with or without a trailing slash.
+    DevRoot,
+    /// A name in `/dev` the kernel makes ([`crate::devices::entry`]): its
+    /// fixed names, `pts` and `mqueue` and the names in them.
+    Dev,
+    /// Another name in `/dev`: one root made there, or none.
+    DevOther,
+    /// `/dev/shm` or below it, a tmpfs the mount table holds ([`in_shm`]).
+    Shm,
+    /// Anywhere else.
+    Outside,
+}
+impl Generated {
+    pub(crate) fn of(path: &[u8]) -> Self {
+        if path == b"/proc" {
+            Self::ProcRoot
+        } else if path.starts_with(b"/proc/") {
+            Self::Proc
+        } else if in_shm(path) {
+            Self::Shm
+        } else {
+            match crate::devices::entry(path) {
+                Some(crate::devices::Entry::Directory) => Self::DevRoot,
+                Some(_) => Self::Dev,
+                None if path.starts_with(b"/dev/") => Self::DevOther,
+                None => Self::Outside,
+            }
+        }
+    }
+    /// A file the kernel makes by its path: below `/proc`, `/dev` itself
+    /// and its names ([`generated`]).
+    pub(crate) fn made(self) -> bool {
+        matches!(self, Self::Proc | Self::DevRoot | Self::Dev)
+    }
+    /// [`Self::made`], or `/proc` itself: a file the kernel's own `stat`,
+    /// `readlink` and changes answer for.
+    pub(crate) fn kernels(self) -> bool {
+        self.made() || self == Self::ProcRoot
+    }
+    /// In procfs or the `/dev` mount, any name there: not `/dev/shm`.
+    pub(crate) fn mounted(self) -> bool {
+        !matches!(self, Self::Shm | Self::Outside)
+    }
+    /// `/proc` or below it, procfs on Linux.
+    pub(crate) fn in_proc(self) -> bool {
+        matches!(self, Self::ProcRoot | Self::Proc)
+    }
+    /// `/proc` or `/dev` itself.
+    pub(crate) fn root(self) -> bool {
+        matches!(self, Self::ProcRoot | Self::DevRoot)
+    }
+}
+/// [`Generated::made`] of `path`.
 pub(crate) fn generated(path: &[u8]) -> bool {
-    crate::devices::entry(path).is_some() || path.starts_with(b"/proc/")
+    Generated::of(path).made()
 }
 /// Whether the path `p` is `/dev/shm` or below it, which the mount table
 /// holds (a tmpfs from start-up), not the kernel.
@@ -9918,9 +10032,7 @@ fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>>
     if fs.root() != b"/" {
         return None;
     }
-    let inside = |p: &[u8]| {
-        generated(p) || p == b"/proc" || p == b"/dev" || p.starts_with(b"/dev/") && !in_shm(p)
-    };
+    let inside = |p: &[u8]| Generated::of(p).mounted();
     let trailing = path.ends_with(b"/");
     let mut pending: Vec<Vec<u8>> = path
         .split(|&b| b == b'/')
@@ -10091,7 +10203,7 @@ pub(crate) fn exec_jumped(
     let mut p = c.files.path(dir, through)?;
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
-        if !generated(&p) && p != b"/proc" {
+        if !Generated::of(&p).kernels() {
             let Err(error) = c.files.fs().metadata(&p, follow) else {
                 return Ok(jumped.then_some(p));
             };
@@ -10567,7 +10679,7 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         }
         _ if let Some(shown) = &d.shown => shown.clone(),
         // `/proc` itself is procfs's root, which no other filesystem holds.
-        _ if generated(&d.path) || d.path == b"/proc" => h.generated(&opened_path(d)),
+        _ if Generated::of(&d.path).kernels() => h.generated(&opened_path(d)),
         // The descriptor of a symbolic link itself names the link.
         _ if any.is_some_and(|v| v.is::<LinkPath>()) => {
             paludarium_vfs::normalize_path(&d.path).unwrap_or_else(|_| d.path.clone())

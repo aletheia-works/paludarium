@@ -30,9 +30,7 @@ const EROFS: Errno = Errno(30);
 /// `/dev/shm`, a tmpfs the mount table holds.
 fn generated(path: &[u8]) -> bool {
     let path = paludarium_vfs::normalize_path(path).unwrap_or_else(|_| path.to_vec());
-    let under =
-        |dir: &[u8]| path == dir || path.starts_with(dir) && path.get(dir.len()) == Some(&b'/');
-    under(b"/proc") || under(b"/dev") && !crate::files::in_shm(&path)
+    crate::files::Generated::of(&path).mounted()
 }
 /// `raw` without the slashes it ends in, but for a root.
 fn trimmed(raw: &[u8]) -> &[u8] {

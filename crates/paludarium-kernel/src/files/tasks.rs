@@ -2099,7 +2099,8 @@ pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
 /// Whether `path` is /proc itself.
 pub(super) fn is_root(path: &[u8]) -> bool {
     path.starts_with(b"/proc")
-        && paludarium_vfs::normalize_path(path).is_ok_and(|path| path == b"/proc")
+        && paludarium_vfs::normalize_path(path)
+            .is_ok_and(|path| super::Generated::of(&path) == super::Generated::ProcRoot)
 }
 
 #[cfg(test)]

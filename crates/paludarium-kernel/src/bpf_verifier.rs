@@ -5071,6 +5071,27 @@ mod tests {
                 "byte fill of a 32-bit spill",
                 after(vec![mark(), stx_w(-16), ldx(0x10, 3, 10, -16)]),
             ),
+            // R3 is R2 plus 0, so the jump makes the spill one of them
+            // plus 0; a 4-byte fill then makes it and R4 new copies, so
+            // R4 tells R2 nothing.
+            (
+                "4-byte fill of a spill told by a copy plus 0",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    stx_w(-16),
+                    mov_reg(3, 2),
+                    i(0x07, 3, 0, 0, 0),
+                    i(0x25, 3, 0, 6, 100),
+                    ldx(0x00, 4, 10, -16),
+                    i(0x25, 4, 0, 4, 50),
+                    i(0x25, 2, 0, 1, 50),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                    exit(),
+                ],
+            ),
             // Linux 7.0 keeps a sign-extending fill one of the copies,
             // master only when its sign bit is clear: as master, R3 tells
             // R2 nothing.

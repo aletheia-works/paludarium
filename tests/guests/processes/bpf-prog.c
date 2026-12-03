@@ -3917,6 +3917,9 @@ static int case_ranges(void) {
          MOV_REG(4, 2), I(0x07, 4, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 4, 0, 1, 105), EXIT());
     LOAD("byte spill of a word", MOV(0, 0), WORD, I(0x73, 10, 2, -16, 0), LDX_B(3, 10, -16),
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("4-byte fill of a spill told by a copy plus 0", MOV(0, 0), BYTE, STX_W(10, 2, -16), MOV_REG(3, 2),
+         I(0x07, 3, 0, 0, 0), I(0x25, 3, 0, 6, 100), LDX_W(4, 10, -16), I(0x25, 4, 0, 4, 50),
+         NEVER(0x25, 2, 0, 1, 50), EXIT());
     LOAD("byte fill of a 32-bit spill", MOV(0, 0), MARK, STX_W(10, 2, -16), LDX_B(3, 10, -16),
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     return 0;

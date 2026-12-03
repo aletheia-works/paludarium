@@ -1079,7 +1079,8 @@ enum Reg {
 ///
 /// Where Linux may count a register among them but it is not sure here
 /// that Linux tells it what a jump tells of the others, as after a
-/// narrower spill or fill, the copy is not `sure`: it is counted as one of
+/// narrower spill or fill of a value that may not fit in it, the copy is
+/// not `sure`: it is counted as one of
 /// them, for the most a jump tells ([`LINKED_REGS`]), but neither tells nor
 /// is told anything. So what is known here stays no more than what Linux
 /// knows.
@@ -1202,14 +1203,15 @@ fn reg_name(reg: Reg) -> &'static str {
 /// may read slots never written (`allow_uninit_stack`), so those are bytes
 /// too. `zeros` has bit `i` set where `slot_type[i]` is `STACK_ZERO`,
 /// which a store of 0 that is no spill makes: byte `i` is the one `i + 1`
-/// below the slot's top. A narrower spill is only counted among the copies
-/// of its register (`link`), as its value is kept only when known.
+/// below the slot's top. A narrower spill keeps the register's whole value,
+/// as Linux does, and is one of its copies (`link`) when the value fits in
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Bytes(u8),
     Spill(Reg),
     Narrow {
-        value: Option<u64>,
+        value: Scalar,
         size: u8,
         zeros: u8,
         link: Link,
@@ -1300,7 +1302,7 @@ impl State {
             for slot in stack.iter_mut() {
                 match slot {
                     Slot::Spill(Reg::Scalar(v, link)) => f(link, Some(v)),
-                    Slot::Narrow { link, .. } => f(link, None),
+                    Slot::Narrow { value, link, .. } => f(link, Some(value)),
                     _ => {}
                 }
             }
@@ -2744,16 +2746,19 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
     let old = stack[slot];
     // The bytes of a narrower spill: the rest keep STACK_ZERO
     // (mark_stack_slot_misc), and a spill's become STACK_MISC.
+    // A narrower spill is a copy of the register only if the value fits
+    // in it (`get_reg_width`); Linux's bounds may be narrower than these,
+    // so it may be one there where it is counted only here.
     let spill = |value: Scalar, link: Link| {
         if bytes == 8 {
             Slot::Spill(Reg::Scalar(value, link))
         } else {
             let size = bytes as u8;
             Slot::Narrow {
-                value: value.known(),
+                value,
                 size,
                 zeros: old.zeros() & !spill_bytes(size),
-                link: link.counted(),
+                link: link.sure_if(value.fits(u32::from(size) * 8)),
             }
         }
     };
@@ -2802,7 +2807,7 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
     }
     let value = match slot {
         Slot::Spill(Reg::Scalar(value, _)) => value.known(),
-        Slot::Narrow { value, .. } => value,
+        Slot::Narrow { value, .. } => value.known(),
         _ => return None,
     };
     if run(slot.spilled()) as u32 != size {
@@ -2821,9 +2826,12 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
 /// where the two decide differently, it does as the one that refuses.
 ///
 /// A fill is a copy of the spill, which becomes one of copies (with the ID
-/// `fresh`) if it was not: of 8 bytes, or, counted only, of 4 bytes from a
-/// 4-byte spill. A narrower read keeps the spill's copies, as [`narrowed`]
-/// has it.
+/// `fresh`) if it was not, or of new ones if it was the value plus a
+/// constant: of 8 bytes, or of 4 bytes from a 4-byte spill of a value that
+/// fits in 32 bits. A narrower fill is one of the spill's copies if the
+/// value fits in it, and none if it does not (`get_reg_width`). Where
+/// Linux's bounds may decide either way, as these may be wider, the copy
+/// is counted only.
 fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg> {
     let index = ((-at - 1) / 8) as usize;
     let slot = stack[index];
@@ -2863,26 +2871,48 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
         Slot::Narrow {
             value, size, link, ..
         } => {
-            let link = if link.id == 0 && value.is_none() && bytes == 4 && size == 4 {
-                let link = Link {
-                    id: fresh,
-                    sure: false,
-                    add: Add::None,
+            let mut link = link;
+            if at % 8 == 0
+                && bytes == 4
+                && size == 4
+                && (link.id == 0 || (link.sure && link.add != Add::None))
+            {
+                // A known value's bounds are Linux's, so only an unknown
+                // one may fit there and not here.
+                link = match (value.fits(32), value.known()) {
+                    (true, Some(_)) => Link::NONE,
+                    (true, None) => Link {
+                        id: fresh,
+                        sure: true,
+                        add: Add::None,
+                    },
+                    (false, Some(_)) => link,
+                    (false, None) if link.id == 0 => Link {
+                        id: fresh,
+                        sure: false,
+                        add: Add::None,
+                    },
+                    (false, None) => link.counted(),
                 };
                 if let Slot::Narrow { link: kept, .. } = &mut stack[index] {
                     *kept = link;
                 }
-                link
-            } else {
-                link.counted()
-            };
-            (value.map_or(Scalar::ANY, Scalar::exact), link)
+            }
+            (value, link)
         }
         Slot::Spill(Reg::NotInit) => (Scalar::ANY, Link::NONE),
     };
     let spilled = slot.spilled();
     if bytes <= i64::from(spilled.count_ones()) && at % 8 == 0 {
-        return Ok(Reg::Scalar(held.0, held.1));
+        let (value, link) = held;
+        let link = if value.fits(bytes as u32 * 8) {
+            link
+        } else if value.known().is_some() {
+            Link::NONE
+        } else {
+            link.counted()
+        };
+        return Ok(Reg::Scalar(value, link));
     }
     known(slot.zeros() & read == read || (held.0.known() == Some(0) && spilled & read == read))
 }
@@ -4969,6 +4999,84 @@ mod tests {
                     i(0x25, 3, 0, 4, 100),
                     i(0x25, 4, 0, 1, 105),
                 ),
+            ),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert!(
+                r.line.ends_with("invalid mem access 'scalar'"),
+                "{name}: {}",
+                r.line
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrower_spill_is_told_as_bpf_prog_ranges_has_it() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        let mark = || ldx(0x00, 2, 1, 8);
+        let stx_w = |off| i(0x63, 10, 2, off, 0);
+        let stx_b = |off| i(0x73, 10, 2, off, 0);
+        // R3 is compared; the read through R2 is reached only if R2 may be
+        // above 100.
+        let after = |copy: Vec<Insn>| {
+            let mut program = vec![mov(0, 0)];
+            program.extend(copy);
+            program.extend([
+                i(0x25, 3, 0, 4, 100),
+                i(0x25, 2, 0, 1, 100),
+                exit(),
+                ldx(0x10, 0, 2, 0),
+                exit(),
+                exit(),
+            ]);
+            program
+        };
+        let taken = [
+            (
+                "fill of a compared byte spill",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    stx_b(-16),
+                    i(0x25, 2, 0, 5, 100),
+                    ldx(0x10, 2, 10, -16),
+                    i(0x25, 2, 0, 1, 100),
+                    exit(),
+                    ldx(0x10, 0, 2, 0),
+                    exit(),
+                    exit(),
+                ],
+            ),
+            (
+                "original of a compared 4-byte fill",
+                after(vec![mark(), stx_w(-16), ldx(0x00, 3, 10, -16)]),
+            ),
+            (
+                "original of a compared byte fill of a 4-byte spill",
+                after(vec![byte(), stx_w(-16), ldx(0x10, 3, 10, -16)]),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            (
+                "byte spill of a word",
+                after(vec![word(), stx_b(-16), ldx(0x10, 3, 10, -16)]),
+            ),
+            (
+                "byte fill of a 32-bit spill",
+                after(vec![mark(), stx_w(-16), ldx(0x10, 3, 10, -16)]),
+            ),
+            // Linux 7.0 keeps a sign-extending fill one of the copies,
+            // master only when its sign bit is clear: as master, R3 tells
+            // R2 nothing.
+            (
+                "sign-extending fill of a byte spill",
+                after(vec![byte(), stx_b(-16), i(0x91, 3, 10, -16, 0)]),
             ),
         ];
         for (name, program) in &refused {

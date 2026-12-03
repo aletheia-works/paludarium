@@ -3870,6 +3870,13 @@ static int case_ranges(void) {
          I(0x04, 3, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 95), EXIT());
     LOAD("copy minus 5 of a compared original", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x17, 3, 0, 0, 5),
          I(0x25, 2, 0, 4, 50), NEVER(0x65, 3, 0, 1, 45), EXIT());
+    /* And a narrower spill or fill of a value that fits in it. */
+    LOAD("fill of a compared byte spill", MOV(0, 0), BYTE, I(0x73, 10, 2, -16, 0), I(0x25, 2, 0, 5, 100),
+         LDX_B(2, 10, -16), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("original of a compared 4-byte fill", MOV(0, 0), MARK, STX_W(10, 2, -16), LDX_W(3, 10, -16),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("original of a compared byte fill of a 4-byte spill", MOV(0, 0), BYTE, STX_W(10, 2, -16),
+         LDX_B(3, 10, -16), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3908,6 +3915,10 @@ static int case_ranges(void) {
          I(0x07, 3, 0, 0, 1), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("64-bit copy plus 5 beside a 32-bit one", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x04, 3, 0, 0, 5),
          MOV_REG(4, 2), I(0x07, 4, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 4, 0, 1, 105), EXIT());
+    LOAD("byte spill of a word", MOV(0, 0), WORD, I(0x73, 10, 2, -16, 0), LDX_B(3, 10, -16),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("byte fill of a 32-bit spill", MOV(0, 0), MARK, STX_W(10, 2, -16), LDX_B(3, 10, -16),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     return 0;
 }
 #undef TRAP

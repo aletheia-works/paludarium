@@ -736,10 +736,14 @@ verified.
   one constant of 32 bits (in a 32-bit operation, of a value below 2^32),
   as Linux does: one of a 32-bit operation tells one of a 64-bit
   operation nothing, nor the other way, and `r += r` makes no copy as in
-  master (7.0 makes one). A narrower spill or fill, which Linux follows,
-  counts among the five here but is told nothing; a narrower spill keeps
-  only a known value. It also prunes no states: a path
-  that reaches a state another was in is not walked again, but its
+  master (7.0 makes one). A narrower spill or fill is a copy, as in
+  Linux, when the value fits in it (a 4-byte fill of a 4-byte spill makes
+  one if the spill was none); where Linux's bounds may say it fits and
+  these do not, it counts among the five but is told nothing. A
+  sign-extending fill is a copy only when the sign bit is clear, as in
+  master (7.0 makes one whenever the value fits). It also prunes no
+  states: a path that reaches a state another was in is not walked again,
+  but its
   instructions are counted all the same, so a program with many branches
   may reach the limits sooner. A lookup's result may be null until a
   64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's

@@ -1073,25 +1073,52 @@ enum Reg {
 
 /// The copies of one value a scalar is one of (`reg->id`): the registers
 /// and spills a move, a spill or a fill made of it, which hold the value
-/// still. What a jump tells of one is what every other copy is told
-/// ([`State::sync`]). `id` names them, 0 none.
+/// still, or the value plus a constant (`add`). What a jump tells of one
+/// is what every other copy is told, moved by the difference of their
+/// constants ([`State::sync`]). `id` names them, 0 none.
 ///
 /// Where Linux may count a register among them but it is not sure here
-/// that Linux tells it what a jump tells of the others, as after the copy
-/// plus a constant that Linux follows (`BPF_ADD_CONST`), or a narrower
-/// spill or fill, the copy is not `sure`: it is counted as one of them,
-/// for the most a jump tells ([`LINKED_REGS`]), but neither tells nor is
-/// told anything. So what is known here stays no more than what Linux
+/// that Linux tells it what a jump tells of the others, as after a
+/// narrower spill or fill, the copy is not `sure`: it is counted as one of
+/// them, for the most a jump tells ([`LINKED_REGS`]), but neither tells nor
+/// is told anything. So what is known here stays no more than what Linux
 /// knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Link {
     id: u32,
     sure: bool,
+    add: Add,
+}
+
+/// The constant a copy holds more than the value (`BPF_ADD_CONST32` or
+/// `BPF_ADD_CONST64` with `reg->delta`): one 64-bit addition or
+/// subtraction of a constant, or one 32-bit one of a value below 2^32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Add {
+    /// The value itself.
+    #[default]
+    None,
+    W32(i32),
+    W64(i32),
+}
+
+impl Add {
+    /// The constant, 0 for the value itself.
+    fn delta(self) -> i64 {
+        match self {
+            Add::None => 0,
+            Add::W32(d) | Add::W64(d) => i64::from(d),
+        }
+    }
 }
 
 impl Link {
     /// One of no copies.
-    const NONE: Link = Link { id: 0, sure: false };
+    const NONE: Link = Link {
+        id: 0,
+        sure: false,
+        add: Add::None,
+    };
     /// The same copies, counted only.
     fn counted(self) -> Link {
         Link {
@@ -1286,10 +1313,31 @@ impl State {
         most + 1
     }
     /// `assign_scalar_id_before_mov`: register `r` is copied, so a scalar
-    /// not known becomes one of copies if it was not; the copy's link,
-    /// sure only if `sure`.
+    /// not known becomes one of copies if it was not, or of new ones if it
+    /// was the value plus a constant; the copy's link, sure only if `sure`
+    /// (that Linux makes it a copy).
+    ///
+    /// Where it is not sure, Linux may have left a register that was the
+    /// value plus a constant one of the value's copies, or made it one of
+    /// new ones: here all those copies are counted only from then on, so
+    /// that no copy is told what Linux may not tell it.
     fn copy_of(&mut self, r: usize, sure: bool) -> Link {
         let fresh = self.fresh_link();
+        let Reg::Scalar(v, link) = self.regs[r] else {
+            return Link::NONE;
+        };
+        if link.sure && link.add != Add::None {
+            if !sure {
+                self.each_link(|copy, _| {
+                    if copy.id == link.id {
+                        *copy = copy.counted();
+                    }
+                });
+                return link.counted();
+            }
+            self.regs[r] = Reg::Scalar(v, Link::NONE);
+            return self.copy_of(r, true);
+        }
         let Reg::Scalar(v, link) = &mut self.regs[r] else {
             return Link::NONE;
         };
@@ -1300,6 +1348,7 @@ impl State {
             *link = Link {
                 id: fresh,
                 sure: true,
+                add: Add::None,
             };
         }
         link.sure_if(sure)
@@ -1329,7 +1378,9 @@ impl State {
         }
     }
     /// `sync_linked_regs` after a jump: every sure copy of the source, then
-    /// of the destination, is what the jump left of it.
+    /// of the destination, is what the jump left of it, plus the
+    /// difference of their constants. A copy plus a constant of 32 bits is
+    /// told nothing by one of 64 bits, nor the other way.
     fn sync(&mut self, insn: Insn) {
         let src = insn.x().then_some(insn.src);
         for r in [src, Some(insn.dst)].into_iter().flatten() {
@@ -1340,10 +1391,27 @@ impl State {
                 continue;
             }
             self.each_link(|copy, v| {
-                if let Some(v) = v
-                    && *copy == link
-                {
-                    *v = known;
+                let Some(v) = v else {
+                    return;
+                };
+                if copy.id != link.id || !copy.sure {
+                    return;
+                }
+                match (copy.add, link.add) {
+                    (Add::W32(_), Add::W64(_)) | (Add::W64(_), Add::W32(_)) => {}
+                    (a, b) if a.delta() == b.delta() => {
+                        *v = known;
+                        *copy = link;
+                    }
+                    (a, b) => {
+                        let w = if matches!((a, b), (Add::W32(_), _) | (_, Add::W32(_))) {
+                            Width::W32
+                        } else {
+                            Width::W64
+                        };
+                        let by = Scalar::exact((a.delta() - b.delta()) as u64);
+                        *v = Scalar::binary(Op::Add, w, known, by).unwrap_or(Scalar::ANY);
+                    }
                 }
             });
         }
@@ -1815,11 +1883,22 @@ impl Walk {
     fn store(&mut self, s: &mut State, insn: Insn, i: usize, options: Options) -> Checked<()> {
         read_ok(s, insn.src)?;
         read_ok(s, insn.dst)?;
-        // A scalar spilled from a slot's start is a copy of it.
+        // A scalar spilled from a slot's start is a copy of it, if the
+        // spill holds all its value.
         if let Reg::Ptr(Ptr::Stack(_), base) = s.regs[usize::from(insn.dst)]
             && (i64::from(base) + i64::from(insn.off)) % 8 == 0
         {
-            s.copy_of(usize::from(insn.src), true);
+            let bits = match insn.size() {
+                size::B => 8,
+                size::H => 16,
+                size::W => 32,
+                _ => 64,
+            };
+            let fits = match s.regs[usize::from(insn.src)] {
+                Reg::Scalar(v, _) => bits == 64 || v.fits(bits),
+                _ => true,
+            };
+            s.copy_of(usize::from(insn.src), fits);
         }
         let value = Store::Reg(s.regs[usize::from(insn.src)]);
         let pointer = s.regs[usize::from(insn.dst)];
@@ -2759,14 +2838,19 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
             return Ok(reg);
         }
         Slot::Spill(Reg::Scalar(v, link)) if bytes == 8 => {
-            let reg = if link.id == 0 && v.known().is_none() {
-                let reg = Reg::Scalar(
-                    v,
+            // A spill of the value plus a constant becomes one of new
+            // copies, or of none if it is known.
+            let reg = if link.id == 0 || (link.sure && link.add != Add::None) {
+                let link = if v.known().is_none() {
                     Link {
                         id: fresh,
                         sure: true,
-                    },
-                );
+                        add: Add::None,
+                    }
+                } else {
+                    Link::NONE
+                };
+                let reg = Reg::Scalar(v, link);
                 stack[index] = Slot::Spill(reg);
                 reg
             } else {
@@ -2783,6 +2867,7 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
                 let link = Link {
                     id: fresh,
                     sure: false,
+                    add: Add::None,
                 };
                 if let Slot::Narrow { link: kept, .. } = &mut stack[index] {
                     *kept = link;
@@ -2958,11 +3043,8 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                     pointer_math(insn, p, off, v.known(), false)?
                 }
                 (Reg::Scalar(a, link), Reg::Scalar(b, _)) => match scalar_math(insn, a, b) {
-                    // Linux keeps a copy plus or minus a constant among the
-                    // copies (BPF_ADD_CONST), told what a jump tells of them
-                    // moved by the constant; here it is counted only.
                     Reg::Scalar(v, _) if matches!(op, alu::ADD | alu::SUB) => {
-                        Reg::Scalar(v, link.counted())
+                        Reg::Scalar(v, added(insn, link, a, b))
                     }
                     reg => reg,
                 },
@@ -2970,6 +3052,50 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
             };
             Ok(())
         }
+    }
+}
+
+/// The copies a scalar `before` plus or minus `by` is one of, as Linux
+/// keeps them for a privileged loader (`BPF_ADD_CONST`): those of the
+/// value, plus the constant, if it was the value itself and `by` is a
+/// constant of 32 bits (in a 32-bit operation, of a value below 2^32);
+/// otherwise none. Where Linux may know `by` or the value's width better,
+/// the copy is counted only. Master makes no copy of `r += r`, where 7.0
+/// does: as where the two decide differently, it does as the one that
+/// refuses.
+fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
+    if link.id == 0 || !link.sure {
+        return link;
+    }
+    if link.add != Add::None || (insn.x() && insn.src == insn.dst) {
+        return Link::NONE;
+    }
+    let wide = insn.class() == class::ALU64;
+    let constant = if wide { by.known() } else { by.low().known() };
+    let Some(constant) = constant else {
+        return link.counted();
+    };
+    let off = if wide {
+        match i32::try_from(constant as i64) {
+            Ok(off) => off,
+            Err(_) => return Link::NONE,
+        }
+    } else if before.fits(32) {
+        constant as u32 as i32
+    } else {
+        return link.counted();
+    };
+    let off = if insn.op() == alu::SUB {
+        match off.checked_neg() {
+            Some(off) => off,
+            None => return Link::NONE,
+        }
+    } else {
+        off
+    };
+    Link {
+        add: if wide { Add::W64(off) } else { Add::W32(off) },
+        ..link
     }
 }
 
@@ -4632,6 +4758,7 @@ mod tests {
     fn a_jump_tells_the_copies_what_it_tells() {
         let word32 = || ldx(0x00, 2, 10, -8);
         let word = || ldx(0x18, 2, 10, -8);
+        let byte = || ldx(0x10, 2, 10, -8);
         let trap = |r| ldx(0x10, 0, r, 0);
         // R3 is compared; the read through R2 is reached only if R2 may be
         // above 100.
@@ -4662,6 +4789,27 @@ mod tests {
                 "a copy of a copy",
                 after(vec![word(), mov_reg(4, 2), mov_reg(3, 4)]),
             ),
+            (
+                "a copy plus 0",
+                after(vec![word(), mov_reg(3, 2), i(0x07, 3, 0, 0, 0)]),
+            ),
+            // R3 is R2 + 5, so R3 <= 100 tells R2 <= 95.
+            (
+                "a copy plus a constant",
+                after(vec![byte(), mov_reg(3, 2), i(0x07, 3, 0, 0, 5)]),
+            ),
+            (
+                "a copy minus a constant",
+                after(vec![byte(), mov_reg(3, 2), i(0x17, 3, 0, 0, -5)]),
+            ),
+            (
+                "a 32-bit copy plus a constant",
+                after(vec![byte(), mov_reg(3, 2), i(0x04, 3, 0, 0, 5)]),
+            ),
+            (
+                "a copy plus a constant register",
+                after(vec![byte(), mov_reg(3, 2), mov(4, 5), i(0x0f, 3, 4, 0, 0)]),
+            ),
         ];
         for (name, program) in &taken {
             let got = verify(program, Options::default());
@@ -4690,11 +4838,44 @@ mod tests {
                 "a 32-bit copy of a word",
                 after(vec![word(), i(0xbc, 3, 2, 0, 0)]),
             ),
-            // Linux follows a copy plus a constant, told what the copy is
-            // told moved by the constant; here it is not.
+            // A second constant ends the copy.
             (
-                "a copy plus 0",
-                after(vec![word(), mov_reg(3, 2), i(0x07, 3, 0, 0, 0)]),
+                "a copy plus two constants",
+                after(vec![
+                    byte(),
+                    mov_reg(3, 2),
+                    i(0x07, 3, 0, 0, 5),
+                    i(0x07, 3, 0, 0, 0),
+                ]),
+            ),
+            // A copy of a copy plus a constant is a copy of that one only.
+            (
+                "a copy of a copy plus a constant",
+                after(vec![
+                    byte(),
+                    mov_reg(4, 2),
+                    i(0x07, 4, 0, 0, 5),
+                    mov_reg(3, 4),
+                ]),
+            ),
+            // A copy plus a constant of 32 bits is told nothing by one of
+            // 64: R3 <= 100 tells R2, not R4.
+            (
+                "a 64-bit copy plus a constant beside a 32-bit one",
+                vec![
+                    mov(0, 0),
+                    byte(),
+                    mov_reg(3, 2),
+                    i(0x04, 3, 0, 0, 5),
+                    mov_reg(4, 2),
+                    i(0x07, 4, 0, 0, 5),
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 4, 0, 1, 105),
+                    exit(),
+                    trap(4),
+                    exit(),
+                    exit(),
+                ],
             ),
             // Linux 7.0 tells six copies, master five: the sixth, R7, is
             // told nothing, as master has it.
@@ -4722,6 +4903,75 @@ mod tests {
             ),
         ];
         for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert!(
+                r.line.ends_with("invalid mem access 'scalar'"),
+                "{name}: {}",
+                r.line
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_plus_a_constant_is_told_as_bpf_prog_ranges_has_it() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        // The prefix, a jump to the end, then a read through R2 reached
+        // only if `never` is taken.
+        let never = |prefix: Vec<Insn>, compare: Insn, never: Insn| {
+            let mut program = vec![mov(0, 0), byte(), mov_reg(3, 2)];
+            program.extend(prefix);
+            program.extend([compare, never, exit(), ldx(0x10, 0, 2, 0), exit(), exit()]);
+            program
+        };
+        let taken = [
+            (
+                "original of a compared copy plus 5",
+                never(
+                    vec![i(0x07, 3, 0, 0, 5)],
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 95),
+                ),
+            ),
+            (
+                "original of a compared 32-bit copy plus 5",
+                never(
+                    vec![i(0x04, 3, 0, 0, 5)],
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 95),
+                ),
+            ),
+            (
+                "copy minus 5 of a compared original",
+                never(
+                    vec![i(0x17, 3, 0, 0, 5)],
+                    i(0x25, 2, 0, 4, 50),
+                    i(0x65, 3, 0, 1, 45),
+                ),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            (
+                "copy plus two constants",
+                never(
+                    vec![i(0x07, 3, 0, 0, 5), i(0x07, 3, 0, 0, 1)],
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 100),
+                ),
+            ),
+            (
+                "64-bit copy plus 5 beside a 32-bit one",
+                never(
+                    vec![i(0x04, 3, 0, 0, 5), mov_reg(4, 2), i(0x07, 4, 0, 0, 5)],
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 4, 0, 1, 105),
+                ),
+            ),
+        ];
+        for (name, program) in &refused {
             let r = verify(program, Options::default()).expect_err(name);
             assert!(
                 r.line.ends_with("invalid mem access 'scalar'"),

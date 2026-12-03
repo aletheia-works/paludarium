@@ -724,10 +724,13 @@ verified.
   register it tells the copies of it that a move, a spill of 8 bytes or
   a fill made (a 32-bit move of a value below 2^32 and a sign extension
   of a value whose sign bit is clear too), five at most as master has it
-  (Linux 7.0 tells six), but not a copy plus a constant or a narrower
-  spill or fill, which Linux follows and which count among the five here
-  but are told nothing; a narrower spill keeps only a known value. It
-  also prunes no states: a path
+  (Linux 7.0 tells six), and, moved by the constant, a copy plus or minus
+  one constant of 32 bits (in a 32-bit operation, of a value below 2^32),
+  as Linux does: one of a 32-bit operation tells one of a 64-bit
+  operation nothing, nor the other way, and `r += r` makes no copy as in
+  master (7.0 makes one). A narrower spill or fill, which Linux follows,
+  counts among the five here but is told nothing; a narrower spill keeps
+  only a known value. It also prunes no states: a path
   that reaches a state another was in is not walked again, but its
   instructions are counted all the same, so a program with many branches
   may reach the limits sooner. A lookup's result may be null until a

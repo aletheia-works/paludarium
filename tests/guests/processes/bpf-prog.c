@@ -3863,6 +3863,13 @@ static int case_ranges(void) {
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("fill of a compared spill", MOV(0, 0), WORD, STX_DW(10, 2, -16), I(0x25, 2, 0, 5, 100),
          LDX_DW(2, 10, -16), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    /* And a copy plus a constant, moved by the constant. */
+    LOAD("original of a compared copy plus 5", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x07, 3, 0, 0, 5),
+         I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 95), EXIT());
+    LOAD("original of a compared 32-bit copy plus 5", MOV(0, 0), BYTE, MOV_REG(3, 2),
+         I(0x04, 3, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 95), EXIT());
+    LOAD("copy minus 5 of a compared original", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x17, 3, 0, 0, 5),
+         I(0x25, 2, 0, 4, 50), NEVER(0x65, 3, 0, 1, 45), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3897,6 +3904,10 @@ static int case_ranges(void) {
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("32-bit copy of a word", MOV(0, 0), WORD, I(0xbc, 3, 2, 0, 0), I(0x25, 3, 0, 4, 100),
          NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("copy plus two constants", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x07, 3, 0, 0, 5),
+         I(0x07, 3, 0, 0, 1), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("64-bit copy plus 5 beside a 32-bit one", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x04, 3, 0, 0, 5),
+         MOV_REG(4, 2), I(0x07, 4, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 4, 0, 1, 105), EXIT());
     return 0;
 }
 #undef TRAP

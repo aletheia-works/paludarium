@@ -2190,6 +2190,25 @@ static int case_copy_out(void) {
     hex("rest", (const unsigned char *)&mi.ifindex, 40);
     hex("extra", (const unsigned char *)&mi.map_extra, 8);
     say("");
+    /* An info_len of 90 reads in only the first two bytes of `hash`
+       (bytes 88 to 95): one not 0 there asks for a hash, which a hash map
+       cannot give. Bytes past the length are not read and keep what the
+       caller put there. */
+    unsigned char part[96];
+    for (int i = 0; i < 2; i++) {
+        memset(part, 0, sizeof part);
+        part[88 + i] = 1;
+        q.info.info_len = 90;
+        q.info.info = (uintptr_t)part;
+        say("hash byte %d %ld len %u", 88 + i, bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q), q.info.info_len);
+    }
+    memset(part, 0, sizeof part);
+    memset(part + 90, 0xff, 6);
+    q.info.info_len = 90;
+    r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
+    printf("hash past the length %ld len %u type=%u", r, q.info.info_len, part[0]);
+    hex("past", part + 88, 8);
+    say("");
     memset(end - 16, 0xaa, 16);
     r = elem(MAP_LOOKUP_AND_DELETE_ELEM, hash, &key, end - 4, 0);
     printf("take %ld", r);

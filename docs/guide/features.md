@@ -3402,11 +3402,15 @@ kernel.
   freed, even when it is handed out again.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
-  `SIGNAL_UNKILLABLE`); a fault still ends it. Orphans of the namespace come
-  to it, or to a child subreaper within the namespace. When it exits, every
-  other process of the namespace gets SIGKILL and none may join it any more
-  (`ENOMEM`); its parent learns of the exit only once the rest is gone, its
-  children reaped by the init, as Linux's `zap_pid_ns_processes`.
+  `SIGNAL_UNKILLABLE`); a fault still ends it. One it blocked as it came and
+  then lets through, for good or for a wait's mask, ends the wait and goes:
+  a call that runs again when no handler runs does so (`ppoll` and
+  `pselect6` wait on), and `epoll_pwait` gives `EINTR`. Orphans of the
+  namespace come to it, or to a child subreaper within the namespace. When
+  it exits, every other process of the namespace gets SIGKILL and none may
+  join it any more (`ENOMEM`); its parent learns of the exit only once the
+  rest is gone, its children reaped by the init, as Linux's
+  `zap_pid_ns_processes`.
 
 - A new network namespace, as Linux's `loopback_net_init` makes it, has a
   loopback alone, `lo` (index 1), which is down: a TCP or UDP socket there

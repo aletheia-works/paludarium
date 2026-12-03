@@ -2092,11 +2092,14 @@ impl Kernel {
             io_uring::run_task_work(&mut ctx);
         }
         let mut delivered = false;
+        // Whether a signal was taken and dropped here with no handler run.
+        let mut dropped = false;
         while let Some(index) = signals::next_pending(&thread.state, false) {
             let mut signal = signals::take_pending(&mut thread.state, index);
             // A timer's signal of an earlier setting is dropped as it is
             // taken, before a tracer sees it (`dequeue_signal`).
             if !self.group.delivers(&signal) {
+                dropped = true;
                 continue;
             }
             // A traced thread reports each signal but SIGKILL and one whose
@@ -2134,6 +2137,7 @@ impl Kernel {
             let init_drops =
                 action.handler == 0 && !matches!(signal.number, 9 | 19) && self.group.unkillable();
             if signals::ignores(action.handler, signal.number, init_drops) {
+                dropped = true;
                 continue;
             }
             if signal.number == 19 || action.handler == 0 && matches!(signal.number, 20..=22) {
@@ -2260,10 +2264,13 @@ impl Kernel {
         // `arch_do_signal_or_restart` restarts a call with no signal to
         // deliver: ERESTARTSYS, ERESTARTNOHAND and ERESTARTNOINTR run again,
         // and ERESTART_RESTARTBLOCK through restart_syscall; a call that
-        // gives EINTR (epoll_wait) gives it.
+        // gives EINTR (epoll_wait) gives it. So does one a signal ended
+        // that was dropped as it was taken: one the init of a nested PID
+        // namespace has no handler for, which ends a wait as it comes, then
+        // goes (ppoll and pselect6 run again; epoll_pwait gives EINTR).
         if thread.state.stopped {
             Self::stop_rewind(thread, &restart, rewound);
-        } else if restart.traced || notified {
+        } else if restart.traced || notified || dropped {
             Self::rewind_restart(thread, restart.number);
         }
         if thread.state.stopped {

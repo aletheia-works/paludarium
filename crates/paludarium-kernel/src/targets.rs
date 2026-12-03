@@ -135,6 +135,10 @@ impl Tif {
     pub(crate) fn set_traced(&self, traced: bool) {
         self.traced.store(traced, Ordering::SeqCst);
     }
+    /// Whether it is traced, which keeps a signal it ignores (`sig_ignored`).
+    pub(crate) fn traced(&self) -> bool {
+        self.traced.load(Ordering::SeqCst)
+    }
     /// It sleeps until what is returned goes (`TASK_KILLABLE`).
     pub(crate) fn sleep_killable(self: &Arc<Self>) -> Killable {
         self.killable.store(true, Ordering::SeqCst);

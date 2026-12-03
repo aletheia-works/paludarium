@@ -656,6 +656,31 @@ fn signal_realtime_queue_has_no_invented_quota() {
 }
 
 #[test]
+fn a_wait_passes_over_an_ignored_signal_only_as_linux_would_have_dropped_it() {
+    let mut state = crate::ThreadState::default();
+    // SIGURG, ignored by default, pending as the thread neither blocks it
+    // nor is traced (a child's SIGCHLD comes so): the wait goes on, and the
+    // delivery takes it.
+    signals::queue(&mut state, signals::PendingSignal::user(23, 0));
+    assert_eq!(signals::next_pending(&state, true), None);
+    assert_eq!(signals::next_pending(&state, false), Some(0));
+    // Pending as the thread blocks it, then let through by a wait's mask:
+    // it ends the wait.
+    state.signal_mask = 0;
+    state.wait_own_mask = Some((0, signals::bit(23)));
+    assert_eq!(signals::next_pending(&state, true), Some(0));
+    // That mask is gone once the call's own stands in no more.
+    state.signal_mask = signals::bit(10);
+    assert_eq!(signals::next_pending(&state, true), None);
+    // A traced thread keeps it, whatever it blocks.
+    state.wait_own_mask = None;
+    let inbox = crate::inbox::SignalInbox::default();
+    inbox.tif().set_traced(true);
+    state.seat.take(inbox.tif(), state.signal_mask);
+    assert_eq!(signals::next_pending(&state, true), Some(0));
+}
+
+#[test]
 fn signal_realtime_selection_keeps_fifo_and_masks() {
     let mut f = signal_fixture();
     // Native same-process kill then sigqueue yielded si_code 0 then -1.

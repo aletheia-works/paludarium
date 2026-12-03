@@ -1292,6 +1292,9 @@ fn pgetevents(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if let Some(mask) = mask {
         c.process.signal_mask = mask & !crate::signals::unblockable();
         crate::userfaultfd::mask_changed(c.process.signal_mask);
+        // Sends from now see the mask (`set_current_blocked`).
+        c.group.settle_mask(c.process);
+        c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
     }
     let got = get_events(c, a[0], a[1] as i64, a[2] as i64, a[3], until);
     let interrupted = crate::events::signalled(c);

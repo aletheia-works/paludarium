@@ -1173,6 +1173,10 @@ pub struct ThreadState {
     pub signal_mask: u64,
     /// One-time original mask for a signal interrupting epoll_pwait.
     pub(crate) wait_restore_mask: Option<u64>,
+    /// While a call's wait mask stands in for the thread's own (ppoll,
+    /// pselect6, epoll_pwait, io_pgetevents, io_uring_enter, rt_sigsuspend):
+    /// that mask, and the own one, which Linux keeps as `saved_sigmask`.
+    pub(crate) wait_own_mask: Option<(u64, u64)>,
     pub alt_stack: AltStack,
     pub clear_child_tid: u64,
     pub exit_status: Option<ExitStatus>,
@@ -1974,6 +1978,8 @@ impl Kernel {
         if thread.state.ptrace.hold {
             return Next::Resume;
         }
+        // A call's wait mask lasts no longer than the call.
+        thread.state.wait_own_mask = None;
         // Only the checkpoint right after the syscall may restart it.
         let mut restart = ptrace::Restart {
             number: thread.state.restart.take(),

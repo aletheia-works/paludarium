@@ -678,23 +678,43 @@ const SYNCHRONOUS_MASK: u64 = (1 << (11 - 1))
 /// SIGBUS, SIGILL, SIGTRAP, SIGFPE and SIGSYS first, then the lowest number;
 /// queue position breaks ties, so a real-time signal's instances come in the
 /// order they were queued.
+///
+/// A wait (`skip_ignored`) passes over one its action ignores that Linux
+/// would have dropped as it was sent (`sig_ignored`), as some come here
+/// unfiltered (a child's SIGCHLD): one the thread's own mask does not block,
+/// of a thread not traced. One it blocks ends the wait once the call's mask
+/// lets it through (ppoll, pselect6, epoll_pwait, io_pgetevents,
+/// io_uring_enter, rt_sigsuspend), as Linux's `signal_pending` sees it, and
+/// goes as it is taken.
 pub(crate) fn next_pending(process: &ThreadState, skip_ignored: bool) -> Option<usize> {
+    let own_mask = match process.wait_own_mask {
+        Some((wait, own)) if wait == process.signal_mask => own,
+        _ => process.signal_mask,
+    };
+    let traced = process.seat.tif().is_some_and(|tif| tif.traced());
     process
         .pending
         .iter()
         .enumerate()
         .filter(|(_, signal)| {
+            let bit = 1u64 << (signal.number - 1);
             let eligible = (signal.synchronous
                 || matches!(signal.number, 9 | 19)
-                || process.signal_mask & (1u64 << (signal.number - 1)) == 0)
+                || process.signal_mask & bit == 0)
                 && (!process.stopped || matches!(signal.number, 9 | 18));
-            let action = process
-                .signal_actions
-                .get(&signal.number)
-                .copied()
-                .unwrap_or_default();
-            let ignored = !signal.synchronous && ignores(action.handler, signal.number, false);
-            eligible && (!skip_ignored || !ignored)
+            let dropped = skip_ignored
+                && !signal.synchronous
+                && !traced
+                && own_mask & bit == 0
+                && ignores(
+                    process
+                        .signal_actions
+                        .get(&signal.number)
+                        .map_or(0, |action| action.handler),
+                    signal.number,
+                    false,
+                );
+            eligible && !dropped
         })
         .min_by_key(|(index, signal)| {
             (

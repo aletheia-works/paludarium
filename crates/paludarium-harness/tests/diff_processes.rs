@@ -873,7 +873,9 @@ mod linux {
         processes_hiwater => ("hiwater", "process"),
         processes_ids => ("ids", "process"),
         processes_ignore_discards => ("ignore-discards", "process"),
+        processes_ignored_signal_traced => ("ignored-signal-traced", "ignored-signals"),
         processes_ignored_signal_wait => ("ignored-signal-wait", "process"),
+        processes_ignored_signal_waits => ("ignored-signal-waits", "ignored-signals"),
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),

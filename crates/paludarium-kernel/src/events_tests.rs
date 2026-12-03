@@ -234,20 +234,25 @@ fn pwait_mask_restores_without_handler_for_masked_ignored_metadata() {
         let e = f.epoll();
         let original = 1 << 13;
         f.thread.state.signal_mask = original;
-        f.thread.state.signal_actions.insert(
-            14,
-            SignalAction {
-                handler: if mode == 1 { 1 } else { DATA + 0x1000 },
-                ..SignalAction::default()
-            },
-        );
+        let action = SignalAction {
+            handler: if mode == 1 { 1 } else { DATA + 0x1000 },
+            ..SignalAction::default()
+        };
+        f.thread.state.signal_actions.insert(14, action);
+        f.kernel.group.set_action(14, action);
         let inbox = Arc::new(SignalInbox::default());
         f.kernel = f.kernel.with_signal_inbox(Arc::clone(&inbox));
+        // The thread is the group's, as from its first checkpoint, so a
+        // signal sent as `kill` sends it sees the wait's mask: SIG_IGN, which
+        // that mask leaves unblocked, drops it as it is sent.
+        f.kernel.group.register(f.thread.tid, Arc::clone(&inbox));
+        f.thread.state.seat.take(inbox.tif(), original);
+        let group = Arc::clone(&f.kernel.group);
         *f.host.action.lock().unwrap() = Some(Box::new(move || {
             if mode == 2 {
                 inbox.timer_changed();
             } else {
-                inbox.send(14).unwrap();
+                group.send_process_from(14, 2, 0).unwrap();
             }
         }));
         f.mem

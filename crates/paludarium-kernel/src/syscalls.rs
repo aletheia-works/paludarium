@@ -1708,6 +1708,9 @@ fn sys_rt_sigsuspend(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let old_mask = c.process.signal_mask;
         c.process.signal_mask = mask & !unblockable();
         crate::userfaultfd::mask_changed(c.process.signal_mask);
+        // Sends from now see the mask (`set_current_blocked`).
+        c.group.settle_mask(c.process);
+        c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
         let result = wait_for_signal(c);
         // The checkpoint installs the signal's frame (saving the original
         // mask) and then restores it, also when no handler runs.
@@ -2333,6 +2336,9 @@ fn with_wait_mask(
     if let Some(mask) = mask {
         c.process.signal_mask = mask & !unblockable();
         crate::userfaultfd::mask_changed(c.process.signal_mask);
+        // Sends from now see the mask (`set_current_blocked`).
+        c.group.settle_mask(c.process);
+        c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
     }
     let result = call(c);
     if mask.is_some() {

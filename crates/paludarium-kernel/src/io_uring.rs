@@ -4604,6 +4604,9 @@ fn wait(
             .map_err(|_| Errno::EFAULT)?
             & !((1 << 8) | (1 << 18));
         crate::userfaultfd::mask_changed(c.process.signal_mask);
+        // Sends from now see the mask (`set_current_blocked`).
+        c.group.settle_mask(c.process);
+        c.process.wait_own_mask = Some((c.process.signal_mask, old_mask));
     }
     // Whether it is to sleep anew, rather than sleeps on.
     let mut fresh = true;

@@ -703,8 +703,9 @@ static int recverr_rows(void) {
    IP_RECVERR queues it and takes it as its pending error; for any other it
    is no hard error, connected or not (__udp4_lib_err). A neighbour
    resolved while datagrams wait sends them then (__neigh_update), with no
-   error, even if it is deleted before ARP would have given up. With the
-   loopback down, the error has no way back. */
+   error, even if it is deleted before ARP would have given up, and even
+   one whose socket was closed meanwhile. With the loopback down, the error
+   has no way back. */
 static long since(const struct timespec *t) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -759,12 +760,12 @@ static void unreached(int s, const char *label) {
     }
 }
 /* Makes `ip` a permanent neighbour of the device of `index`, at the link
-   address 02:00:00:00:00:44. */
-static void neighbour4(int fd, int index, const char *ip, const char *label) {
+   address 02:00:00:00:00:`last`. */
+static void neighbour4(int fd, int index, const char *ip, unsigned char last, const char *label) {
     struct body b = {0};
     unsigned char m[12] = {AF_INET, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8), 0, 0,
                            NUD_PERMANENT, 0, 0, 0};
-    const unsigned char mac[6] = {2, 0, 0, 0, 0, 0x44};
+    const unsigned char mac[6] = {2, 0, 0, 0, 0, last};
     unsigned char in[4];
     inet_pton(AF_INET, ip, in);
     raw(&b, m, sizeof m);
@@ -834,7 +835,7 @@ static int unreachable_rows(void) {
     printf("not asked, connected: send=%ld\n", result(send(c, "c", 1, 0)));
     /* Resolved while it waits, it goes then, and nothing comes back. */
     datagram(s, "10.0.0.4", 1, "to 10.0.0.4");
-    neighbour4(ctl, VA, "10.0.0.4", "10.0.0.4 permanent meanwhile");
+    neighbour4(ctl, VA, "10.0.0.4", 0x44, "10.0.0.4 permanent meanwhile");
     /* Resolved as vb asks for va's address from one of its own that it
        has meanwhile, it comes there then; deleted after, it has gone, and
        nothing comes back either. */
@@ -849,6 +850,14 @@ static int unreachable_rows(void) {
            result(sendto(t, "t", 1, 0, (struct sockaddr *)&one, sizeof one)));
     came(t, "  at 10.0.0.3");
     forget4(ctl, VA, "10.0.0.3", "delete 10.0.0.3 then");
+    /* That of a socket closed while it waits goes as well once its
+       neighbour resolves, here as vb's link address. */
+    int gone = socket(AF_INET, SOCK_DGRAM, 0);
+    datagram(gone, "10.0.0.3", 1, "to 10.0.0.3 again");
+    printf("close=%ld\n", result(close(gone)));
+    neighbour4(ctl, VA, "10.0.0.3", 0x0b, "10.0.0.3 at vb meanwhile");
+    came(t, "  at 10.0.0.3");
+    forget4(ctl, VA, "10.0.0.3", "delete 10.0.0.3 again");
     struct pollfd all[3] = {{quiet, POLLIN, 0}, {c, POLLIN, 0}, {s, POLLIN, 0}};
     printf("  then: poll=%d revents=%#x %#x %#x\n", poll(all, 3, 4000), all[0].revents, all[1].revents,
            all[2].revents);

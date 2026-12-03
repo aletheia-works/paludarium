@@ -748,6 +748,14 @@ static int unreachable_rows(void) {
     resolve6(ctl, VA, "2001:db8::3", 0x0b, "2001:db8::3 at vb's address meanwhile");
     arrived(t, "  at 2001:db8::3");
     forget6(ctl, VA, "2001:db8::3", "delete 2001:db8::3 then");
+    /* That of a socket closed while it waits goes as well once its
+       neighbour resolves. */
+    int gone = socket(AF_INET6, SOCK_DGRAM, 0);
+    datagram(gone, "2001:db8::3", 1, "to 2001:db8::3 again");
+    printf("close=%ld\n", result(close(gone)));
+    resolve6(ctl, VA, "2001:db8::3", 0x0b, "2001:db8::3 at vb's address again");
+    arrived(t, "  at 2001:db8::3");
+    forget6(ctl, VA, "2001:db8::3", "delete 2001:db8::3 again");
     waited(s, "then");
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");

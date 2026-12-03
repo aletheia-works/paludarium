@@ -101,7 +101,7 @@ struct body {
 };
 
 static unsigned seq;
-/* RTNLGRP_LINK of the first namespace, where carriers are waited for. */
+/* RTNLGRP_LINK of the first namespace, where va and vc are waited for. */
 static int events = -1;
 
 static long result(long r) { return r < 0 ? -errno : r; }
@@ -180,8 +180,6 @@ static void drain(int fd) {
     while (recv(fd, buf, sizeof buf, MSG_DONTWAIT) > 0) {
     }
 }
-/* Whether `h` is the RTM_NEWLINK of the device of `index` with its
-   carrier `carrier`. */
 /* Whether `h` tells the device of `index` is up and running
    (IF_OPER_UP). Linux tells that once linkwatch, which may come up to a
    second after the carrier, has put the device's queue in place
@@ -492,8 +490,8 @@ static int hoplimit_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_running(events, VA, "va's carrier");
-    wait_running(far_events, VB, "vb's carrier");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -586,8 +584,8 @@ static int pktinfo_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_running(events, VA, "va's carrier");
-    wait_running(far_events, VB, "vb's carrier");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -678,8 +676,8 @@ static int recverr_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_running(events, VA, "va's carrier");
-    wait_running(far_events, VB, "vb's carrier");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -799,8 +797,8 @@ static int unreachable_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_running(events, VA, "va's carrier");
-    wait_running(far_events, VB, "vb's carrier");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
@@ -899,12 +897,12 @@ int main(int argc, char **argv) {
     set_link(far, VD, 1, "up vd");
     drain(events);
     set_link(ctl, VA, 1, "up va");
-    wait_running(events, VA, "va's carrier");
-    wait_running(far_events, VB, "vb's carrier");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
     drain(events);
     set_link(ctl, VC, 1, "up vc");
-    wait_running(events, VC, "vc's carrier");
-    wait_running(far_events, VD, "vd's carrier");
+    wait_running(events, VC, "vc running");
+    wait_running(far_events, VD, "vd running");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(ctl, VC, "10.1.0.1", 24, "add vc's address");
     address4(ctl, 1, "10.5.0.1", 32, "add 10.5.0.1/32");

@@ -9347,6 +9347,30 @@ mod io_uring {
         let small = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
         let sizes: Vec<u32> = (0..8).map(|i| u32_at(&f, small + 4 * i)).collect();
         assert_eq!(sizes, [4, 4, 4, 4, 0, 1, 1, 2]);
+        // Indices that wrapped past 2^32: the head and tail move, and as
+        // 7.0 copies only while an index is below the tail, no entry does;
+        // a head past its tail otherwise does not fit.
+        let r = ring_with(&mut f, DEFERRED);
+        f.mem
+            .write(GuestAddr(r.sqes + 3 * 64 + 32), &7u64.to_le_bytes())
+            .unwrap();
+        for (at, value) in [(0, u32::MAX), (4, 1)] {
+            f.mem
+                .write(GuestAddr(r.rings + at), &value.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), 0);
+        let wrapped = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
+        let sqes = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, OFF_SQES]);
+        assert_eq!(
+            (u32_at(&f, wrapped), u32_at(&f, wrapped + 4)),
+            (u32::MAX, 1)
+        );
+        assert_eq!(u32_at(&f, sqes + 7 * 64 + 32), 0);
+        f.mem
+            .write(GuestAddr(wrapped + 4), &(u32::MAX - 1).to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), errno(EOVERFLOW));
     }
 
     #[test]

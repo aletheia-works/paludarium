@@ -38,8 +38,11 @@ const SQ_NEED_WAKEUP: u32 = 1;
 ///   with the entries between them, each to the slot its index takes in
 ///   the new queue, if they fit (`EOVERFLOW`, which keeps the old queues).
 ///   As Linux 7.0 does, the submission queue's array is not looked at, nor
-///   written, nor a 32-byte completion of a mixed queue kept whole, and a
-///   head past its tail moves no entry.
+///   written, nor a 32-byte completion of a mixed queue kept whole. The
+///   count between head and tail wraps, so a head past its tail is
+///   `EOVERFLOW` unless the indices wrapped past 2³² with few entries
+///   between them: then, as 7.0 copies only while an index is below the
+///   tail, no entry moves, but the head and tail do.
 /// - The dropped and overflow counts and both flags move over, and
 ///   `IORING_SQ_TASKRUN` and `_NEED_WAKEUP` are set.
 ///

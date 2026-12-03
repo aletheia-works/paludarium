@@ -259,7 +259,8 @@ pub(super) fn prepare(opcode: u8, fixed: bool, sqe: &[u8]) -> Result<Work, Errno
 
 /// `io_parse_user_time`: the time at `arg` (`EFAULT`), or `arg` itself in
 /// nanoseconds with `IORING_TIMEOUT_IMMEDIATE_ARG`, neither negative
-/// (`EINVAL`). No time namespace has an offset.
+/// (`EINVAL`). As in Linux 7.0, an absolute time is not moved by the
+/// caller's time namespace offsets (master's 9cc6bac1bebf moves it).
 fn parse_time(c: &Context<'_>, arg: u64, flags: u32) -> Result<u64, Errno> {
     if flags & IMMEDIATE_ARG != 0 {
         return if (arg as i64) < 0 {

@@ -1909,6 +1909,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_NOP_FIXED_BUFFER` は登録したバッファー `buf_index` を探します。これは Linux
   master と同じで、`IOSQE_FIXED_FILE` でも登録したファイルを指します。ファイルが見つからない
   NOP は `EBADF` で、バッファーが見つからない NOP は `EFAULT` で完了します。
+  `IORING_NOP_INJECT_RESULT` があっても同じで、これは master の e97ff8b62d46 の動きです。
+  Linux 7.0.11 の stable リリースと、ランナーの 7.0 のカーネルにも入っています。
   `IORING_NOP_CQE32` は 32 バイトの完了を書き、残りの 16 バイトは `off` と `addr` です。
   32 バイトの完了を持たないリングでは `EINVAL` で、知らないフラグも `EINVAL` です。
   `IORING_OP_NOP128` は、128 バイトのエントリーに入れた同じ NOP です。

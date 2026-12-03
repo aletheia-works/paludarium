@@ -2620,8 +2620,10 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
             let res = result(r);
             return (res, flags, res < 0 || short, waits);
         }
-        // `io_nop`, as Linux master has it: a file it does not find is
-        // `EBADF`, then a registered buffer `EFAULT`, else its result.
+        // `io_nop`, as Linux master has it and 7.0.11's stable release
+        // (e97ff8b62d46, which the runners' 7.0 kernels carry): a file it
+        // does not find is `EBADF`, then a registered buffer `EFAULT`, even
+        // with an injected result, else its result.
         &mut Work::Nop {
             result,
             file,
@@ -4571,6 +4573,8 @@ fn wait(
     let deadline = arg
         .timeout
         .map(|time| {
+            // As in Linux 7.0, not moved by the caller's time namespace
+            // offsets (master's 45d2b37a37ab moves it).
             if flags & ENTER_ABS_TIMER != 0 {
                 time
             } else {

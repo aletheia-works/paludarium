@@ -2198,7 +2198,9 @@ kernel.
   `IORING_NOP_FIXED_FILE`, and `IORING_NOP_FIXED_BUFFER` for registered
   buffer `buf_index`, as Linux master does; `IOSQE_FIXED_FILE` also names
   a registered file. A NOP that does not find its file completes with
-  `EBADF`, and one that does not find its buffer with `EFAULT`.
+  `EBADF`, and one that does not find its buffer with `EFAULT`, even with
+  `IORING_NOP_INJECT_RESULT`, as master's e97ff8b62d46 has it; Linux
+  7.0.11's stable release and the runners' 7.0 kernels have it too.
   `IORING_NOP_CQE32` fills a 32-byte completion, with its `off` and `addr`
   as the other 16 bytes; it is `EINVAL` in a ring without 32-byte
   completions, and so are unknown flags. `IORING_OP_NOP128` is the same NOP

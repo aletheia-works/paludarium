@@ -8642,6 +8642,62 @@ mod io_uring {
         assert_eq!(now(&f), 170 * MS);
     }
 
+    /// Linux 7.0 takes the absolute time of an `IORING_TIMEOUT_ABS` timeout
+    /// and of an `IORING_ENTER_ABS_TIMER` wait on the first time namespace's
+    /// clocks, whatever the caller's namespace. Master's 9cc6bac1bebf and
+    /// 45d2b37a37ab (v7.1) move it by the caller's offsets; the CI runners'
+    /// 7.0 kernels do not have them.
+    #[test]
+    fn absolute_io_uring_times_ignore_the_time_namespace_as_linux_7_0_does() {
+        const MS: u64 = 1_000_000;
+        let mut f = fixture();
+        at_time(&f, 10 * SECOND);
+        // The caller enters a time namespace 100 s ahead on both clocks.
+        let path = DATA + 0x1800;
+        assert_eq!(f.ret(272, &[0x80]), 0);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/timens_offsets\0")
+            .unwrap();
+        let fd = f.ret(2, &[path, 1]);
+        assert!(fd < 1024, "{}", fd as i64);
+        let offsets = b"monotonic 100 0\nboottime 100 0\n";
+        f.mem.write(GuestAddr(path + 0x100), offsets).unwrap();
+        let length = offsets.len() as u64;
+        assert_eq!(f.ret(1, &[fd, path + 0x100, length]), length);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/ns/time_for_children\0")
+            .unwrap();
+        let fd = f.ret(2, &[path, 0]);
+        assert!(fd < 1024, "{}", fd as i64);
+        assert_eq!(f.ret(308, &[fd, 0]), 0);
+        assert_eq!(f.ret(228, &[1, path + 0x200]), 0);
+        assert_eq!(f.mem.read_u64(GuestAddr(path + 0x200)).unwrap(), 110);
+        // 11 s and 12 s, long past on the caller's clocks, are still ahead.
+        let r = ring(&mut f);
+        let at = DATA + 0x100;
+        let monotonic = timeout(&f, TIMEOUT, 1, at, 11 * SECOND, 1, 0);
+        let boottime = timeout(&f, TIMEOUT, 2, at + 16, 12 * SECOND, 1 | 4, 0);
+        assert_eq!(batch(&mut f, &r, &[monotonic, boottime]), []);
+        assert_eq!(later(&mut f, &r, 11 * SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, 11 * SECOND), [(1, -62)]);
+        assert_eq!(later(&mut f, &r, 12 * SECOND), [(2, -62)]);
+        // A wait until 12.05 s ends then, not at once.
+        let (arg, ts) = (DATA + 0x600, DATA + 0x640);
+        f.mem.write(GuestAddr(arg), &[0; 24]).unwrap();
+        f.mem.write_u64(GuestAddr(arg + 16), ts).unwrap();
+        f.mem.write_u64(GuestAddr(ts), 12).unwrap();
+        f.mem.write_u64(GuestAddr(ts + 8), 50 * MS).unwrap();
+        assert_eq!(
+            f.ret(426, &[r.fd, 0, 1, GETEVENTS | 1 << 3 | 1 << 5, arg, 24]),
+            errno(Errno(62))
+        );
+        assert_eq!(
+            f.host.clock(paludarium_host::ClockId::Monotonic).unwrap(),
+            12 * SECOND + 50 * MS
+        );
+    }
+
     #[test]
     fn a_timeout_completes_after_its_number_of_completions() {
         let mut f = fixture();

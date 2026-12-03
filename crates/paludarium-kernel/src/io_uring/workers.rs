@@ -89,7 +89,7 @@ pub(super) fn add_task(c: &Context<'_>, ring: &Ring) {
         let mut task = c.inbox.task_work();
         let context = task.context.get_or_insert_with(|| {
             let cpus = u32::try_from(crate::syscalls::active_cpus(c)).unwrap_or(u32::MAX);
-            let bound = ring.sq_entries.min(cpus.saturating_mul(4));
+            let bound = ring.queues().sq_entries.min(cpus.saturating_mul(4));
             let mut workers = [bound as i32, nproc as i32];
             if let Some(limits) = limits {
                 set_max(&mut workers, limits, nproc);

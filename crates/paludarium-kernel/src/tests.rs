@@ -7024,12 +7024,15 @@ mod io_uring {
     #[test]
     fn registered_buffers_charge_memlock_until_they_go() {
         let mut f = fixture();
-        // RLIMIT_MEMLOCK of one page, for a user without CAP_IPC_LOCK.
-        f.mem.write_u64(GuestAddr(DATA), 4096).unwrap();
-        f.mem.write_u64(GuestAddr(DATA + 8), 4096).unwrap();
-        assert_eq!(f.ret(160, &[8, DATA]), 0);
+        // A user without CAP_IPC_LOCK, whose two rings' queues take two
+        // pages each (Linux 7.0's `io_create_region`), then RLIMIT_MEMLOCK
+        // of five pages.
         assert_eq!(f.ret(105, &[1000]), 0);
         let r = ring(&mut f);
+        let other = ring(&mut f);
+        f.mem.write_u64(GuestAddr(DATA), 5 * 4096).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 8), 5 * 4096).unwrap();
+        assert_eq!(f.ret(160, &[8, DATA]), 0);
         let (vec, buf) = (DATA + 0x100, DATA + 0x800);
         // Two pages: past the limit.
         iovecs(&f, vec, &[(buf + 0x7ff, 2)]);
@@ -7038,8 +7041,10 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, 0, vec, 2]), errno(Errno::ENOMEM));
         iovecs(&f, vec, &[(buf, 0x10)]);
         assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        // A third ring finds no room for its queues.
+        let p = params(&mut f, 0);
+        assert_eq!(f.ret(425, &[4, p]), errno(Errno::ENOMEM));
         // Another ring of the user finds the page taken until it goes.
-        let other = ring(&mut f);
         assert_eq!(f.ret(427, &[other.fd, 0, vec, 1]), errno(Errno::ENOMEM));
         assert_eq!(f.ret(427, &[r.fd, 1, 0, 0]), 0);
         assert_eq!(f.ret(427, &[other.fd, 0, vec, 1]), 0);
@@ -9262,6 +9267,220 @@ mod io_uring {
         assert_eq!(clock(&mut f, 1, 1), errno(Errno::EINVAL));
         assert_eq!(clock(&mut f, 1, 0), 0);
         assert_eq!(clock(&mut f, 7, 0), 0);
+    }
+
+    const RESIZE_RINGS: u64 = 33;
+    const CLONE_BUFFERS: u64 = 30;
+    /// `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`.
+    const DEFERRED: u32 = 1 << 12 | 1 << 13;
+    const CQSIZE: u32 = 1 << 3;
+
+    /// `IORING_REGISTER_RESIZE_RINGS` of ring `fd` to `sq` entries, and
+    /// `cq` with `IORING_SETUP_CQSIZE` in `flags`, from parameters at `p`.
+    fn resize(f: &mut Fixture, fd: u64, p: u64, (sq, cq, flags): (u32, u32, u32)) -> u64 {
+        f.mem.write(GuestAddr(p), &[0; 120]).unwrap();
+        for (at, value) in [(0, sq), (4, cq), (8, flags)] {
+            f.mem
+                .write(GuestAddr(p + at), &value.to_le_bytes())
+                .unwrap();
+        }
+        f.ret(427, &[fd, RESIZE_RINGS, p, 1])
+    }
+
+    #[test]
+    fn resizing_rings_moves_their_entries_as_linux_7_0_does() {
+        let mut f = fixture();
+        let p = DATA + 0x1100;
+        let einval = errno(Errno::EINVAL);
+        // Only a ring with IORING_SETUP_DEFER_TASKRUN.
+        let plain = ring(&mut f);
+        assert_eq!(resize(&mut f, plain.fd, p, (8, 0, 0)), einval);
+        let r = ring_with(&mut f, DEFERRED);
+        assert_eq!(f.ret(427, &[r.fd, RESIZE_RINGS, 0, 1]), einval);
+        assert_eq!(f.ret(427, &[r.fd, RESIZE_RINGS, p, 0]), einval);
+        assert_eq!(
+            f.ret(427, &[r.fd, RESIZE_RINGS, 0x10, 1]),
+            errno(Errno::EFAULT)
+        );
+        // Only IORING_SETUP_CQSIZE and _CLAMP, and sizes as setup takes.
+        for bad in [(8, 0, R_DISABLED), (0, 0, 0), (8, 4, CQSIZE), (40000, 0, 0)] {
+            assert_eq!(resize(&mut f, r.fd, p, bad), einval, "{bad:?}");
+        }
+        // Three completions, and an entry not submitted.
+        for (slot, data) in [(0, 1), (1, 2), (2, 3)] {
+            push(&mut f, &r, slot, &sqe(0, data));
+        }
+        assert_eq!(f.ret(426, &[r.fd, 3, 3, GETEVENTS]), 3);
+        push(&mut f, &r, 3, &sqe(0, 9));
+        assert_eq!(resize(&mut f, r.fd, p, (8, 16, CQSIZE)), 0);
+        // The parameters come back as setup gives them.
+        let back: Vec<u32> = [0, 4, 8, 64, 100].map(|at| u32_at(&f, p + at)).into();
+        assert_eq!(back, [8, 16, CQSIZE, 320, 64]);
+        // A new mapping shows the new queues, with the heads, tails and
+        // entries of the old, and both flags set.
+        let rings = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
+        let sqes = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, OFF_SQES]);
+        let fields: Vec<u32> = (0..12).map(|i| u32_at(&f, rings + 4 * i)).collect();
+        assert_eq!(fields, [3, 4, 0, 3, 7, 15, 8, 16, 0, 5, 0, 0]);
+        let cqes: Vec<u32> = (0..3).map(|i| u32_at(&f, rings + 64 + 16 * i)).collect();
+        assert_eq!(cqes, [1, 2, 3]);
+        assert_eq!(u32_at(&f, sqes + 3 * 64 + 32), 9);
+        // As Linux 7.0 leaves it, the new array is zeroed: the entry
+        // submitted is the first, which is empty, a NOP of no user data.
+        assert_eq!(u32_at(&f, rings + 320 + 4 * 3), 0);
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(u32_at(&f, rings + 12), 4);
+        assert_eq!(u32_at(&f, rings + 64 + 16 * 3), 0);
+        // The old mapping keeps the old pages, which no longer change.
+        assert_eq!(u32_at(&f, r.rings + 12), 3);
+        // Entries that do not fit leave the queues as they are, after the
+        // parameters went back.
+        assert_eq!(resize(&mut f, r.fd, p, (1, 2, CQSIZE)), errno(EOVERFLOW));
+        assert_eq!((u32_at(&f, p), u32_at(&f, p + 4)), (1, 2));
+        f.mem
+            .write(GuestAddr(rings + 8), &4u32.to_le_bytes())
+            .unwrap();
+        f.mem
+            .write(GuestAddr(rings + 4), &6u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (1, 0, 0)), errno(EOVERFLOW));
+        assert_eq!(u32_at(&f, rings + 24), 8);
+        f.mem
+            .write(GuestAddr(rings + 4), &4u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (1, 0, 0)), 0);
+        let small = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
+        let sizes: Vec<u32> = (0..8).map(|i| u32_at(&f, small + 4 * i)).collect();
+        assert_eq!(sizes, [4, 4, 4, 4, 0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn resized_queues_charge_memlock_beside_the_old_until_they_go() {
+        let mut f = fixture();
+        let p = DATA + 0x1100;
+        // A user without CAP_IPC_LOCK, whose ring's queues take two pages.
+        assert_eq!(f.ret(105, &[1000]), 0);
+        let r = ring_with(&mut f, DEFERRED);
+        // RLIMIT_MEMLOCK of `pages`, up to four.
+        let limit = |f: &mut Fixture, pages: u64| {
+            f.mem.write_u64(GuestAddr(DATA), pages * 4096).unwrap();
+            f.mem.write_u64(GuestAddr(DATA + 8), 4 * 4096).unwrap();
+            assert_eq!(f.ret(160, &[8, DATA]), 0);
+        };
+        // The new rings fit beside the old queues, the new entries do not:
+        // the parameters went back first.
+        limit(&mut f, 3);
+        assert_eq!(resize(&mut f, r.fd, p, (4, 0, 0)), errno(Errno::ENOMEM));
+        assert_eq!(u32_at(&f, p + 4), 8);
+        // Parameters it cannot write back free the new rings.
+        limit(&mut f, 4);
+        let read_only = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        f.mem
+            .write(GuestAddr(read_only), &4u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(10, &[read_only, 4096, 1]), 0);
+        assert_eq!(
+            f.ret(427, &[r.fd, RESIZE_RINGS, read_only, 1]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(resize(&mut f, r.fd, p, (4, 0, 0)), 0);
+        // The old queues went: another ring's fit.
+        ring(&mut f);
+    }
+
+    #[test]
+    fn cloned_buffers_are_shared_as_linux_7_0_does() {
+        let mut f = fixture();
+        let (vec, buf, arg, tags) = (DATA + 0x100, DATA + 0x800, DATA + 0x1c0, DATA + 0x180);
+        let einval = errno(Errno::EINVAL);
+        let (src, dst) = (ring(&mut f), ring(&mut f));
+        let clone = |f: &mut Fixture, fd: u64, at: [u32; 5], pad: u32| {
+            for (i, value) in at.iter().chain(&[pad, 0, 0]).enumerate() {
+                f.mem
+                    .write(GuestAddr(arg + 4 * i as u64), &value.to_le_bytes())
+                    .unwrap();
+            }
+            f.ret(427, &[fd, CLONE_BUFFERS, arg, 1])
+        };
+        // `src_fd`, flags, `src_off`, `dst_off`, `nr`.
+        let all = |fd: u64| [fd as u32, 0, 0, 0, 0];
+        assert_eq!(f.ret(427, &[dst.fd, CLONE_BUFFERS, 0, 1]), einval);
+        assert_eq!(f.ret(427, &[dst.fd, CLONE_BUFFERS, arg, 2]), einval);
+        assert_eq!(
+            f.ret(427, &[dst.fd, CLONE_BUFFERS, 0x10, 1]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(
+            clone(&mut f, dst.fd, [src.fd as u32, 4, 0, 0, 0], 0),
+            einval
+        );
+        assert_eq!(clone(&mut f, dst.fd, all(src.fd), 1), einval);
+        // The source: a ring descriptor, or a registered one.
+        assert_eq!(clone(&mut f, dst.fd, all(999), 0), errno(Errno::EBADF));
+        assert_eq!(f.ret(293, &[DATA + 0x300, 0]), 0);
+        let pipe = u64::from(u32_at(&f, DATA + 0x300));
+        assert_eq!(clone(&mut f, dst.fd, all(pipe), 0), errno(Errno(95)));
+        assert_eq!(clone(&mut f, dst.fd, [16, 1, 0, 0, 0], 0), einval);
+        assert_eq!(
+            clone(&mut f, dst.fd, [0, 1, 0, 0, 0], 0),
+            errno(Errno::EBADF)
+        );
+        // Which must have buffers.
+        assert_eq!(clone(&mut f, dst.fd, all(src.fd), 0), errno(ENXIO));
+        iovecs(
+            &f,
+            vec,
+            &[(buf, 0x10), (buf + 0x10, 0x10), (buf + 0x20, 0x10)],
+        );
+        assert_eq!(f.ret(427, &[src.fd, 0, vec, 3]), 0);
+        // The range.
+        let s = src.fd as u32;
+        for (range, e) in [
+            ([s, 0, 1, 0, 0], einval),
+            ([s, 0, 0, 1, 0], einval),
+            ([s, 0, 0, 0, 4], einval),
+            ([s, 0, 2, 0, 2], errno(EOVERFLOW)),
+            ([s, 0, 0, u32::MAX, 1], errno(EOVERFLOW)),
+            ([s, 0, 0, 16384, 1], einval),
+        ] {
+            assert_eq!(clone(&mut f, dst.fd, range, 0), e, "{range:?}");
+        }
+        // Both rings hold them: the source's go, and the clone's stay.
+        assert_eq!(clone(&mut f, dst.fd, all(src.fd), 0), 0);
+        assert_eq!(clone(&mut f, dst.fd, all(src.fd), 0), errno(EBUSY));
+        assert_eq!(f.ret(427, &[src.fd, 1, 0, 0]), 0);
+        f.mem.write(GuestAddr(DATA), b"/a\0").unwrap();
+        let file = f.ret(2, &[DATA, 0o102, 0o600]);
+        f.mem.write(GuestAddr(DATA), b"abc").unwrap();
+        assert_eq!(f.ret(1, &[file, DATA, 3]), 3);
+        let read = |index: u64| fixed(READ_FIXED, file, 0, buf + 0x10 * index, 3, index as u16);
+        assert_eq!(one(&mut f, &dst, &read(2)), 3);
+        assert_eq!(bytes(&f, buf + 0x20, 3), b"abc");
+        // Into a range of tagged buffers, replacing them: only those
+        // replaced post their tags, and the clones have none.
+        let tagged = ring(&mut f);
+        for (i, tag) in [11u64, 12, 13].iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(tags + 8 * i as u64), *tag)
+                .unwrap();
+        }
+        rsrc_register(&f, DATA + 0x1e0, 3, 0, vec, tags);
+        assert_eq!(f.ret(427, &[tagged.fd, 15, DATA + 0x1e0, 32]), 0);
+        let one_at = |dst_off| [dst.fd as u32, 2, 0, dst_off, 1];
+        assert_eq!(clone(&mut f, tagged.fd, one_at(1), 0), 0);
+        assert_eq!(reap(&mut f, &tagged), [(12, 0)]);
+        // Past the end, the table grows with empty slots.
+        assert_eq!(clone(&mut f, tagged.fd, one_at(5), 0), 0);
+        assert_eq!(one(&mut f, &tagged, &read(4)), -14);
+        assert_eq!(f.ret(427, &[tagged.fd, 1, 0, 0]), 0);
+        assert_eq!(reap(&mut f, &tagged), [(13, 0), (11, 0)]);
+        // A ring may replace its own.
+        assert_eq!(clone(&mut f, dst.fd, all(dst.fd), 0), errno(EBUSY));
+        assert_eq!(clone(&mut f, dst.fd, [dst.fd as u32, 2, 0, 0, 0], 0), 0);
+        // Rings that charge other users do not share.
+        assert_eq!(f.ret(105, &[1000]), 0);
+        let user = ring(&mut f);
+        assert_eq!(clone(&mut f, user.fd, all(dst.fd), 0), einval);
     }
 
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.

@@ -2613,6 +2613,45 @@ kernel.
   reserved field or an argument count, `EFAULT`). Linux master keeps all
   of these as 7.0 does.
 
+- A ring's queues, and their sizing, are Linux 7.0's (`io_prepare_config`,
+  `io_create_region`), and so are `IORING_REGISTER_RESIZE_RINGS` and
+  `IORING_REGISTER_CLONE_BUFFERS`:
+  - The pages of a ring's rings and of its submission queue entries charge
+    the ring's user under RLIMIT_MEMLOCK (`ENOMEM`), as registered buffers
+    do, unless its maker had `CAP_IPC_LOCK`, and give it back as they go.
+  - `IORING_REGISTER_RESIZE_RINGS` takes one `struct io_uring_params`
+    (`EINVAL`) for a ring with `IORING_SETUP_DEFER_TASKRUN` (`EINVAL`),
+    read whole (`EFAULT`), with no flag but `IORING_SETUP_CQSIZE` and
+    `_CLAMP` (`EINVAL`). The ring's `_NO_SQARRAY`, `_SQE128`, `_CQE32`,
+    `_SQE_MIXED` and `_CQE_MIXED` join them, and the sizes are checked as
+    setup checks them. The new rings are charged, the parameters go back as
+    setup gives them, with the flags (`EFAULT`), then the new entries are
+    charged, so for a while both the old queues and the new count.
+  - Then the heads and tails, read from the ring's memory, move over with
+    the entries between them, each to the slot its index takes in the new
+    queue; if they do not fit (`EOVERFLOW`), the ring keeps its queues. The
+    dropped and overflow counts and both flag words move too, and
+    `IORING_SQ_TASKRUN` and `_NEED_WAKEUP` are set. A mapping made before
+    keeps the old pages, which no longer change; `mmap` of the descriptor
+    then shows the new ones.
+  - `IORING_REGISTER_CLONE_BUFFERS` takes one
+    `struct io_uring_clone_buffers` (`EINVAL`, `EFAULT`) with no flag but
+    `IORING_REGISTER_SRC_REGISTERED` and `_DST_REPLACE` and no padding
+    (`EINVAL`). Without `_DST_REPLACE` the ring may have no buffers
+    (`EBUSY`). The source ring is found as `io_uring_register` finds one,
+    by descriptor or by registered index, and a single submitter of it
+    must be the caller (`EEXIST`). Both rings must charge the same user, or
+    none, and come from the same address space (`EINVAL`); offsets need a
+    count (`EINVAL`); the source must have buffers (`ENXIO`); the range
+    must lie among them (`EINVAL`, `EOVERFLOW` past their end) and end
+    within `IORING_MAX_REG_BUFFERS` slots (`EOVERFLOW` if it wraps, else
+    `EINVAL`).
+  - The ring's table then holds the source's buffers from `dst_off`, each
+    in a new slot with no tag, which charges nothing again; its own
+    buffers before and after the range stay, and slots between its end and
+    the range are empty. With `_DST_REPLACE` the buffers the range replaced
+    go, the last first, and post their tags.
+
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
   does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a

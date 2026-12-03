@@ -2228,6 +2228,37 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取ります（ほかの時計、予約した欄、引数の数は
   `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
 
+- リングのキューとその大きさは Linux 7.0 のもの（`io_prepare_config`、`io_create_region`）で、
+  `IORING_REGISTER_RESIZE_RINGS` と `IORING_REGISTER_CLONE_BUFFERS` もそうです。
+  - リングのリングと投入キューのエントリーのページは、登録したバッファーと同じく、リングの
+    ユーザーに RLIMIT_MEMLOCK の中で負担させます（`ENOMEM`）。作った人が `CAP_IPC_LOCK` を
+    持っていたときは負担させません。ページがなくなると負担も戻します。
+  - `IORING_REGISTER_RESIZE_RINGS` は `struct io_uring_params` を 1 つ取り（`EINVAL`）、
+    `IORING_SETUP_DEFER_TASKRUN` のリングだけが使えます（`EINVAL`）。引数は全部読み（`EFAULT`）、
+    フラグは `IORING_SETUP_CQSIZE` と `_CLAMP` だけです（`EINVAL`）。そこにリングの
+    `_NO_SQARRAY`、`_SQE128`、`_CQE32`、`_SQE_MIXED`、`_CQE_MIXED` が加わり、大きさはセットアップ
+    と同じく調べます。新しいリングを負担させ、引数をセットアップと同じくフラグも含めて書き戻し
+    （`EFAULT`）、それから新しいエントリーを負担させます。なので、しばらくは古いキューと新しい
+    キューの両方が数えられます。
+  - そのあと、リングのメモリーから読んだ先頭と末尾と、そのあいだのエントリーが移ります。
+    各エントリーは、その番号が新しいキューで取る場所に入ります。収まらなければ（`EOVERFLOW`）、
+    リングは今のキューのままです。捨てた数とあふれた数、両方のフラグの語も移り、
+    `IORING_SQ_TASKRUN` と `_NEED_WAKEUP` が立ちます。前に作った mapping は古いページのままで、
+    それはもう変わりません。そのあとの記述子の `mmap` は新しいページを見せます。
+  - `IORING_REGISTER_CLONE_BUFFERS` は `struct io_uring_clone_buffers` を 1 つ取り（`EINVAL`、
+    `EFAULT`）、フラグは `IORING_REGISTER_SRC_REGISTERED` と `_DST_REPLACE` だけで、詰め物は 0
+    です（`EINVAL`）。`_DST_REPLACE` がなければ、リングにバッファーがあってはいけません
+    （`EBUSY`）。元のリングは `io_uring_register` と同じく、記述子か登録した番号で探します。
+    元のリングに投入者が 1 人だけと決まっていれば、それは呼んだスレッドです（`EEXIST`）。
+    2 つのリングは同じユーザーに負担させるか、どちらも負担させず、同じアドレス空間から作られて
+    いなければいけません（`EINVAL`）。オフセットには数が要り（`EINVAL`）、元にバッファーが要り
+    （`ENXIO`）、範囲はその中にあって（`EINVAL`、末尾を越えれば `EOVERFLOW`）、
+    `IORING_MAX_REG_BUFFERS` 個の場所の中で終わります（一周すれば `EOVERFLOW`、ほかは `EINVAL`）。
+  - そのあと、リングの表は `dst_off` から元のバッファーを持ちます。どれもタグのない新しい場所で、
+    もう一度負担させることはしません。範囲の前とあとのリングのバッファーは残り、表の末尾と
+    範囲のあいだの場所は空になります。`_DST_REPLACE` では、範囲が置き換えたバッファーが最後の
+    ものから順になくなり、そのタグを書きます。
+
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
   なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。

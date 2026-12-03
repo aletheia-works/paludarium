@@ -1338,6 +1338,9 @@ mod linux {
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
+        uring_resize => ("uring-resize", "uring-resize"),
+        // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
+        uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_waitid => ("uring-waitid", "uring-waitid"),

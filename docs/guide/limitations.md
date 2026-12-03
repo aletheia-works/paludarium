@@ -982,8 +982,17 @@ verified.
   `IORING_REGISTER_RING_FDS`, `IORING_UNREGISTER_RING_FDS`,
   `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC`, `IORING_UNREGISTER_EVENTFD`,
   `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
-  `IORING_REGISTER_IOWQ_MAX_WORKERS` and `IORING_REGISTER_CLOCK`
-  (the others give `EINVAL`). No io-wq worker runs: the CPU mask of
+  `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
+  `IORING_REGISTER_CLONE_BUFFERS` and `IORING_REGISTER_RESIZE_RINGS`
+  (the others give `EINVAL`). `IORING_REGISTER_RESIZE_RINGS` and the
+  queues' charge follow Linux 7.0, which the test runners' kernel is;
+  Linux master differs, and the differential tests do not compare these
+  points: it charges no RLIMIT_MEMLOCK for the queues (`io_create_region`
+  with no user); it rewrites the submission queue's array, where 7.0 leaves
+  the new one zeroed, so an entry waiting there is submitted as entry 0;
+  it keeps a 32-byte entry of a mixed queue
+  whole, failing a resize that would wrap it (`EOVERFLOW`); and it moves
+  entries whose indices wrap past 2³², which 7.0 leaves behind. No io-wq worker runs: the CPU mask of
   `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
   one the thread's cpuset allows, where Linux refuses a CPU its cpuset
   leaves out, or one that may be added but is not online (`EINVAL`). The

@@ -65,12 +65,14 @@ use paludarium_types::{Errno, GuestAddr};
 
 use crate::syscalls::{Context, Outcome, err, ok};
 
+mod clone;
 mod fs;
 mod futex;
 mod msg_ring;
 mod net;
 mod poll;
 mod register;
+mod resize;
 mod waitid;
 mod workers;
 pub(crate) use register::Restrictions;
@@ -197,12 +199,12 @@ const OP_WRITE_FIXED: u8 = 5;
 const OP_ASYNC_CANCEL: u8 = 14;
 const OP_FILES_UPDATE: u8 = 20;
 const OP_READ: u8 = 22;
-/// `IORING_OP_READ_MULTISHOT`.
-const OP_READ_MULTISHOT: u8 = 49;
 const OP_WRITE: u8 = 23;
 const OP_EPOLL_CTL: u8 = 29;
 const OP_PROVIDE_BUFFERS: u8 = 31;
 const OP_REMOVE_BUFFERS: u8 = 32;
+/// `IORING_OP_READ_MULTISHOT`.
+const OP_READ_MULTISHOT: u8 = 49;
 const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
@@ -424,17 +426,66 @@ impl PageSource for RingPages {
     }
 }
 
-/// A ring and what the kernel keeps of it.
-pub(crate) struct Ring {
-    flags: u32,
+/// A ring's queues: their sizes, `struct io_rings` with the submission
+/// queue's array after the completion queue entries unless
+/// `IORING_SETUP_NO_SQARRAY`, and the submission queue entries. Their
+/// pages charge the ring's user, within RLIMIT_MEMLOCK, until they go
+/// (`io_create_region` and `io_free_region` of Linux 7.0).
+struct Queues {
     sq_entries: u32,
     cq_entries: u32,
-    /// `struct io_rings`, and the submission queue's array after the
-    /// completion queue entries unless `IORING_SETUP_NO_SQARRAY`.
     rings: SharedPages,
     sq_array: Option<u64>,
     sqes: SharedPages,
     sqes_len: u64,
+    _charges: [Charge; 2],
+}
+
+/// Pages of RLIMIT_MEMLOCK a ring's user is charged with, given back when
+/// this goes.
+struct Charge {
+    charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
+    pages: u64,
+}
+
+impl Charge {
+    /// Charges the pages `len` bytes take to `charged`'s user, within the
+    /// running process's RLIMIT_MEMLOCK (`__io_account_mem`, `ENOMEM`).
+    fn new(
+        c: &Context<'_>,
+        charged: &Option<(Arc<crate::memfd::SecretPages>, u32)>,
+        len: u64,
+    ) -> Result<Self, Errno> {
+        let pages = len.div_ceil(4096);
+        let limit = c.processes.soft_limit(c.process.pid, 8) >> 12;
+        if let Some((secret, user)) = charged
+            && !secret.charge(*user, pages, limit)
+        {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(Self {
+            charged: charged.clone(),
+            pages,
+        })
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some((secret, user)) = &self.charged {
+            secret.release(*user, self.pages);
+        }
+    }
+}
+
+/// A ring and what the kernel keeps of it.
+pub(crate) struct Ring {
+    flags: u32,
+    /// Its queues, which `IORING_REGISTER_RESIZE_RINGS` replaces
+    /// ([`resize`]).
+    queues: std::sync::RwLock<Arc<Queues>>,
+    /// The address space that made it (`ctx->mm_account`).
+    mm: u64,
     /// The thread that made it, or that enabled it, with
     /// `IORING_SETUP_SINGLE_ISSUER`: the only one that may submit and
     /// register, and wait with `IORING_SETUP_DEFER_TASKRUN`; kept as the
@@ -903,10 +954,11 @@ struct Node {
     tag: u64,
 }
 
-/// What a [`Node`] holds: a registered file, or a registered buffer.
+/// What a [`Node`] holds: a registered file, or a registered buffer,
+/// which the nodes `IORING_REGISTER_CLONE_BUFFERS` made share ([`clone`]).
 enum Held {
     File(crate::files::Descriptor),
-    Buffer(RegisteredBuffer),
+    Buffer(Arc<RegisteredBuffer>),
 }
 
 impl Node {
@@ -918,7 +970,7 @@ impl Node {
     }
     fn buffer(&self) -> Option<&RegisteredBuffer> {
         match &self.held {
-            Held::Buffer(buffer) => Some(buffer),
+            Held::Buffer(buffer) => Some(buffer.as_ref()),
             Held::File(_) => None,
         }
     }
@@ -1216,7 +1268,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
-impl Ring {
+impl Queues {
     fn load_u32(&self, at: u64) -> u32 {
         let mut bytes = [0; 4];
         self.rings.load(at, &mut bytes);
@@ -1225,6 +1277,21 @@ impl Ring {
 
     fn store_u32(&self, at: u64, value: u32) {
         self.rings.store(at, &value.to_le_bytes());
+    }
+}
+
+impl Ring {
+    /// Its queues as they are now.
+    fn queues(&self) -> Arc<Queues> {
+        Arc::clone(&self.queues.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn load_u32(&self, at: u64) -> u32 {
+        self.queues().load_u32(at)
+    }
+
+    fn store_u32(&self, at: u64, value: u32) {
+        self.queues().store_u32(at, value);
     }
     /// Its lock, held across a submission or a run of its task work.
     fn submitting(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1421,8 +1488,9 @@ impl Ring {
     /// left before the end, an empty `IORING_CQE_F_SKIP` one fills it, if
     /// there is room for it. A mixed queue counts both in its tail.
     fn room(&self, state: &mut State, wide: bool) -> Option<u64> {
-        let entries = self.cq_entries;
-        let head = self.load_u32(CQ_HEAD);
+        let queues = self.queues();
+        let entries = queues.cq_entries;
+        let head = queues.load_u32(CQ_HEAD);
         let mut off = state.cq_tail & (entries - 1);
         if wide && off + 1 == entries {
             if state.cq_tail.wrapping_sub(head) >= entries {
@@ -1432,7 +1500,7 @@ impl Ring {
             // of 32-byte ones.
             let mut skip = [0; CQE_BYTES as usize];
             skip[12..].copy_from_slice(&CQE_F_SKIP.to_le_bytes());
-            self.rings.store(CQES + u64::from(off) * CQE_BYTES, &skip);
+            queues.rings.store(CQES + u64::from(off) * CQE_BYTES, &skip);
             state.cq_tail = state.cq_tail.wrapping_add(1);
             off = 0;
         }
@@ -1464,7 +1532,7 @@ impl Ring {
             }
             None => CQE_BYTES as usize,
         };
-        self.rings.store(at, &bytes[..len]);
+        self.queues().rings.store(at, &bytes[..len]);
         true
     }
 
@@ -3978,13 +4046,15 @@ fn run_local(
 /// `IORING_SETUP_SUBMIT_ALL`; an index past the entries in the queue's
 /// array is dropped and ends it before it.
 fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: u32) -> u32 {
-    let mask = ring.sq_entries - 1;
+    // The ring's lock is held, which a resize takes too.
+    let queues = ring.queues();
+    let mask = queues.sq_entries - 1;
     let (mut head, available) = {
         let state = ring.state();
-        let tail = ring.load_u32(SQ_TAIL);
+        let tail = queues.load_u32(SQ_TAIL);
         (
             state.sq_head,
-            tail.wrapping_sub(state.sq_head).min(ring.sq_entries),
+            tail.wrapping_sub(state.sq_head).min(queues.sq_entries),
         )
     };
     let total = wanted.min(available);
@@ -3994,20 +4064,17 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
     while left > 0 {
         let mut index = head & mask;
         head = head.wrapping_add(1);
-        if let Some(array) = ring.sq_array {
-            index = {
-                let mut bytes = [0; 4];
-                ring.rings.load(array + 4 * u64::from(index), &mut bytes);
-                u32::from_le_bytes(bytes)
-            };
-            if index >= ring.sq_entries {
-                let dropped = ring.load_u32(SQ_DROPPED);
-                ring.store_u32(SQ_DROPPED, dropped.wrapping_add(1));
+        if let Some(array) = queues.sq_array {
+            index = queues.load_u32(array + 4 * u64::from(index));
+            if index >= queues.sq_entries {
+                let dropped = queues.load_u32(SQ_DROPPED);
+                queues.store_u32(SQ_DROPPED, dropped.wrapping_add(1));
                 break;
             }
         }
         let mut sqe = [0; SQE_BYTES as usize];
-        ring.sqes
+        queues
+            .sqes
             .load(u64::from(index) * sqe_bytes(ring.flags), &mut sqe);
         // A 128-byte operation (`is_128`) in a ring of 64-byte entries
         // takes this one and the next, with `IORING_SETUP_SQE_MIXED`, if
@@ -4017,7 +4084,7 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
         // whichever entry that slot names.
         let mut too_wide = false;
         if matches!(sqe[0], OP_NOP128 | OP_URING_CMD128) && ring.flags & SETUP_SQE128 == 0 {
-            if ring.flags & SETUP_SQE_MIXED == 0 || left < 2 || index >= ring.sq_entries - 1 {
+            if ring.flags & SETUP_SQE_MIXED == 0 || left < 2 || index >= queues.sq_entries - 1 {
                 too_wide = true;
             } else {
                 head = head.wrapping_add(1);
@@ -4226,37 +4293,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     if flags & !SETUP_KNOWN != 0 || flags & !SETUP_IMPLEMENTED != 0 {
         return Err(Errno::EINVAL);
     }
-    if entries == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let entries = if entries > MAX_ENTRIES {
-        if flags & SETUP_CLAMP == 0 {
-            return Err(Errno::EINVAL);
-        }
-        MAX_ENTRIES
-    } else {
-        entries
-    };
-    let sq_entries = entries.next_power_of_two();
-    let cq_entries = if flags & SETUP_CQSIZE != 0 {
-        let mut cq = u32_at(&p, 4);
-        if cq == 0 {
-            return Err(Errno::EINVAL);
-        }
-        if cq > MAX_CQ_ENTRIES {
-            if flags & SETUP_CLAMP == 0 {
-                return Err(Errno::EINVAL);
-            }
-            cq = MAX_CQ_ENTRIES;
-        }
-        let cq = cq.next_power_of_two();
-        if cq < sq_entries {
-            return Err(Errno::EINVAL);
-        }
-        cq
-    } else {
-        2 * sq_entries
-    };
+    let (sq_entries, cq_entries) = fill_params(flags, entries, u32_at(&p, 4))?;
     if flags & SETUP_COOP_TASKRUN == 0
         && flags & SETUP_TASKRUN_FLAG != 0
         && flags & SETUP_DEFER_TASKRUN == 0
@@ -4272,31 +4309,24 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     if both(SETUP_CQE32, SETUP_CQE_MIXED) || both(SETUP_SQE128, SETUP_SQE_MIXED) {
         return Err(Errno::EINVAL);
     }
-    // A mixed queue has room for a large entry's two (`rings_size`).
-    if flags & SETUP_CQE_MIXED != 0 && cq_entries < 2
-        || flags & SETUP_SQE_MIXED != 0 && sq_entries < 2
-    {
-        return Err(Errno::EOVERFLOW);
-    }
-    // The completion queue entries end on a cache line, and the
-    // submission queue's array follows them. With 32-byte entries, Linux
-    // doubles the size of the whole `struct io_rings`, its head too.
-    let cqes_end = ((CQES + u64::from(cq_entries) * CQE_BYTES) * (cqe_bytes(flags) / CQE_BYTES))
-        .next_multiple_of(64);
-    let sq_array = (flags & SETUP_NO_SQARRAY == 0).then_some(cqes_end);
-    let rings_len = cqes_end + sq_array.map_or(0, |_| 4 * u64::from(sq_entries));
-    let sqes_len = u64::from(sq_entries) * sqe_bytes(flags);
-    let pages = |len: u64| ring_pages(c, len);
+    let charged = (!c.process.credentials.capable(CAP_IPC_LOCK)).then(|| {
+        (
+            Arc::clone(&c.processes.secret_pages),
+            c.process.credentials.uid,
+        )
+    });
+    let layout = Layout::new(flags, sq_entries, cq_entries)?;
+    let queues = {
+        let rings = Charge::new(c, &charged, layout.rings_len)?;
+        let sqes = Charge::new(c, &charged, layout.sqes_len)?;
+        layout.queues(c, [rings, sqes])?
+    };
     let ring = Ring {
         status: Default::default(),
         stat: crate::files::own_anonymous_inode(&c.process.credentials),
         flags,
-        sq_entries,
-        cq_entries,
-        rings: pages(rings_len)?,
-        sq_array,
-        sqes: pages(sqes_len)?,
-        sqes_len,
+        queues: std::sync::RwLock::new(Arc::new(queues)),
+        mm: c.mem.id(),
         submitter: if flags & (SETUP_SINGLE_ISSUER | SETUP_R_DISABLED) == SETUP_SINGLE_ISSUER {
             c.processes.task_ref(c.tid).into()
         } else {
@@ -4308,12 +4338,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         personalities: Mutex::default(),
         submitting: Mutex::default(),
         state: Mutex::default(),
-        charged: (!c.process.credentials.capable(CAP_IPC_LOCK)).then(|| {
-            (
-                Arc::clone(&c.processes.secret_pages),
-                c.process.credentials.uid,
-            )
-        }),
+        charged,
         buffers: Mutex::default(),
         files: Mutex::default(),
         buffer_lists: Mutex::default(),
@@ -4333,50 +4358,8 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         },
         workers: Mutex::default(),
     };
-    ring.store_u32(SQ_RING_MASK, sq_entries - 1);
-    ring.store_u32(CQ_RING_MASK, cq_entries - 1);
-    ring.store_u32(SQ_RING_ENTRIES, sq_entries);
-    ring.store_u32(CQ_RING_ENTRIES, cq_entries);
-
-    fn put(p: &mut [u8], at: usize, value: u32) {
-        p[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    put(&mut p, 0, sq_entries);
-    put(&mut p, 4, cq_entries);
+    layout.fill_offsets(&mut p);
     put(&mut p, 20, FEATURES);
-    // struct io_sqring_offsets, from byte 40; the array stays as given
-    // without one.
-    let sq_off = [
-        SQ_HEAD,
-        SQ_TAIL,
-        SQ_RING_MASK,
-        SQ_RING_ENTRIES,
-        SQ_FLAGS,
-        SQ_DROPPED,
-    ];
-    for (i, off) in sq_off.iter().enumerate() {
-        put(&mut p, 40 + 4 * i, *off as u32);
-    }
-    if let Some(array) = sq_array {
-        put(&mut p, 64, array as u32);
-    }
-    put(&mut p, 68, 0);
-    p[72..80].fill(0);
-    // struct io_cqring_offsets, from byte 80.
-    let cq_off = [
-        CQ_HEAD,
-        CQ_TAIL,
-        CQ_RING_MASK,
-        CQ_RING_ENTRIES,
-        CQ_OVERFLOW,
-        CQES,
-        CQ_FLAGS,
-    ];
-    for (i, off) in cq_off.iter().enumerate() {
-        put(&mut p, 80 + 4 * i, *off as u32);
-    }
-    put(&mut p, 108, 0);
-    p[112..120].fill(0);
     // `copy_to_user`: what fits before a fault is written.
     if c.copy_out(params, &p) < p.len() {
         return Err(Errno::EFAULT);
@@ -4391,6 +4374,146 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     // `io_uring_create` gives its thread a context, then a descriptor.
     give_context(c, downcast(&file)?);
     c.files.install(file, true, c.group.nofile())
+}
+
+/// `io_uring_fill_params`: the submission queue's entries, `entries` (1,
+/// `EINVAL`) up to `IORING_MAX_ENTRIES` (`EINVAL`, unless
+/// `IORING_SETUP_CLAMP` lowers it), to the next power of two; and the
+/// completion queue's, twice as many or, with `IORING_SETUP_CQSIZE`,
+/// `cq` (1, `EINVAL`) up to `IORING_MAX_CQ_ENTRIES` (likewise) to the next
+/// power of two, which may not be fewer (`EINVAL`).
+fn fill_params(flags: u32, entries: u32, cq: u32) -> Result<(u32, u32), Errno> {
+    if entries == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let entries = if entries > MAX_ENTRIES {
+        if flags & SETUP_CLAMP == 0 {
+            return Err(Errno::EINVAL);
+        }
+        MAX_ENTRIES
+    } else {
+        entries
+    };
+    let sq_entries = entries.next_power_of_two();
+    let cq_entries = if flags & SETUP_CQSIZE != 0 {
+        let mut cq = cq;
+        if cq == 0 {
+            return Err(Errno::EINVAL);
+        }
+        if cq > MAX_CQ_ENTRIES {
+            if flags & SETUP_CLAMP == 0 {
+                return Err(Errno::EINVAL);
+            }
+            cq = MAX_CQ_ENTRIES;
+        }
+        let cq = cq.next_power_of_two();
+        if cq < sq_entries {
+            return Err(Errno::EINVAL);
+        }
+        cq
+    } else {
+        2 * sq_entries
+    };
+    Ok((sq_entries, cq_entries))
+}
+
+/// Where a ring's queues are (`rings_size`).
+struct Layout {
+    sq_entries: u32,
+    cq_entries: u32,
+    sq_array: Option<u64>,
+    rings_len: u64,
+    sqes_len: u64,
+}
+
+impl Layout {
+    fn new(flags: u32, sq_entries: u32, cq_entries: u32) -> Result<Self, Errno> {
+        // A mixed queue has room for a large entry's two.
+        if flags & SETUP_CQE_MIXED != 0 && cq_entries < 2
+            || flags & SETUP_SQE_MIXED != 0 && sq_entries < 2
+        {
+            return Err(Errno::EOVERFLOW);
+        }
+        // The completion queue entries end on a cache line, and the
+        // submission queue's array follows them. With 32-byte entries,
+        // Linux doubles the size of the whole `struct io_rings`, its head
+        // too.
+        let cqes_end = ((CQES + u64::from(cq_entries) * CQE_BYTES)
+            * (cqe_bytes(flags) / CQE_BYTES))
+            .next_multiple_of(64);
+        let sq_array = (flags & SETUP_NO_SQARRAY == 0).then_some(cqes_end);
+        Ok(Self {
+            sq_entries,
+            cq_entries,
+            sq_array,
+            rings_len: cqes_end + sq_array.map_or(0, |_| 4 * u64::from(sq_entries)),
+            sqes_len: u64::from(sq_entries) * sqe_bytes(flags),
+        })
+    }
+
+    /// The queues' zeroed pages, which `charges` pay for, with their
+    /// sizes in `struct io_rings`.
+    fn queues(&self, c: &Context<'_>, charges: [Charge; 2]) -> Result<Queues, Errno> {
+        let queues = Queues {
+            sq_entries: self.sq_entries,
+            cq_entries: self.cq_entries,
+            rings: ring_pages(c, self.rings_len)?,
+            sq_array: self.sq_array,
+            sqes: ring_pages(c, self.sqes_len)?,
+            sqes_len: self.sqes_len,
+            _charges: charges,
+        };
+        queues.store_u32(SQ_RING_MASK, self.sq_entries - 1);
+        queues.store_u32(CQ_RING_MASK, self.cq_entries - 1);
+        queues.store_u32(SQ_RING_ENTRIES, self.sq_entries);
+        queues.store_u32(CQ_RING_ENTRIES, self.cq_entries);
+        Ok(queues)
+    }
+
+    /// Writes the sizes and the offsets into `struct io_uring_params`, as
+    /// `io_prepare_config` gives them: the offsets of
+    /// `struct io_sqring_offsets` from byte 40, the array's only with one,
+    /// and of `struct io_cqring_offsets` from byte 80, with no
+    /// `user_addr`.
+    fn fill_offsets(&self, p: &mut [u8; 120]) {
+        put(p, 0, self.sq_entries);
+        put(p, 4, self.cq_entries);
+        let sq_off = [
+            SQ_HEAD,
+            SQ_TAIL,
+            SQ_RING_MASK,
+            SQ_RING_ENTRIES,
+            SQ_FLAGS,
+            SQ_DROPPED,
+        ];
+        for (i, off) in sq_off.iter().enumerate() {
+            put(p, 40 + 4 * i, *off as u32);
+        }
+        if let Some(array) = self.sq_array {
+            put(p, 64, array as u32);
+        }
+        put(p, 68, 0);
+        p[72..80].fill(0);
+        let cq_off = [
+            CQ_HEAD,
+            CQ_TAIL,
+            CQ_RING_MASK,
+            CQ_RING_ENTRIES,
+            CQ_OVERFLOW,
+            CQES,
+            CQ_FLAGS,
+        ];
+        for (i, off) in cq_off.iter().enumerate() {
+            put(p, 80 + 4 * i, *off as u32);
+        }
+        put(p, 108, 0);
+        p[112..120].fill(0);
+    }
+}
+
+/// Writes `value` at byte `at` of `p`.
+fn put(p: &mut [u8], at: usize, value: u32) {
+    p[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Zeroed pages the kernel gives for `len` bytes, which a mapping of the
@@ -4461,7 +4584,7 @@ fn enter(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             c,
             &file,
             ring,
-            (min_complete as i32).min(ring.cq_entries as i32) as u32,
+            (min_complete as i32).min(ring.queues().cq_entries as i32) as u32,
             flags,
             a[4],
             a[5],
@@ -4693,8 +4816,9 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// files' tagged registrations, updates and allocation range, the rings of
 /// buffers' registrations and status, `IORING_REGISTER_SYNC_CANCEL`, the
 /// ring descriptors' registrations, the personalities, the restrictions,
-/// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits and
-/// `IORING_REGISTER_CLOCK`; every other operation gives `EINVAL`.
+/// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
+/// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS` and
+/// `IORING_REGISTER_RESIZE_RINGS`; every other operation gives `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -4802,6 +4926,13 @@ fn run_registration(
         REGISTER_SYNC_CANCEL if a[2] == 0 || a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_SYNC_CANCEL => sync_cancel(c, ring, a[2]),
         REGISTER_RING_FDS => register_ring_fds(c, ring, a[2], a[3] as u32),
+        clone::REGISTER_CLONE_BUFFERS | resize::REGISTER_RESIZE_RINGS
+            if a[2] == 0 || a[3] as u32 != 1 =>
+        {
+            Err(Errno::EINVAL)
+        }
+        clone::REGISTER_CLONE_BUFFERS => clone::clone_buffers(c, ring, a[2]),
+        resize::REGISTER_RESIZE_RINGS => resize::resize_rings(c, ring, a[2]),
         workers::REGISTER_IOWQ_AFF if a[2] == 0 || a[3] as u32 == 0 => Err(Errno::EINVAL),
         workers::REGISTER_IOWQ_AFF => workers::register_affinity(c, a[2], a[3] as u32),
         workers::UNREGISTER_IOWQ_AFF if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
@@ -5225,14 +5356,14 @@ fn buffer_node(
         return Err(Errno::ENOMEM);
     }
     Ok(Some(Arc::new(Node {
-        held: Held::Buffer(RegisteredBuffer {
+        held: Held::Buffer(Arc::new(RegisteredBuffer {
             base,
             len,
             pages: Arc::new(pinned),
             charged: ring.charged.clone(),
             count,
             _pinned: c.processes.perf_events.pin(c.mem.id(), count),
-        }),
+        })),
         tag,
     })))
 }
@@ -5660,8 +5791,11 @@ pub(crate) fn region(
         return Some(Err(Errno::EINVAL));
     }
     let (pages, whole) = match offset & OFF_MMAP_MASK {
-        0 | OFF_CQ_RING => (ring.rings.clone(), None),
-        OFF_SQES => (ring.sqes.clone(), Some(ring.sqes_len)),
+        0 | OFF_CQ_RING => (ring.queues().rings.clone(), None),
+        OFF_SQES => {
+            let queues = ring.queues();
+            (queues.sqes.clone(), Some(queues.sqes_len))
+        }
         OFF_PBUF_RING => {
             // The ID is an `unsigned int` there.
             let id = ((offset & !OFF_MMAP_MASK) >> OFF_PBUF_SHIFT) as u32;
@@ -5737,7 +5871,12 @@ impl FileHandle for Ring {
     /// generation never moves.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let mut mask = 0;
-        if self.load_u32(SQ_TAIL).wrapping_sub(self.load_u32(SQ_HEAD)) != self.sq_entries {
+        let queues = self.queues();
+        if queues
+            .load_u32(SQ_TAIL)
+            .wrapping_sub(queues.load_u32(SQ_HEAD))
+            != queues.sq_entries
+        {
             mask |= crate::events::OUT | POLL_WRNORM;
         }
         if self.completions() != 0 || !self.state().overflow.is_empty() || local_pending(self) {

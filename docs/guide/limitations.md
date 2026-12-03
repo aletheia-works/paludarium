@@ -984,11 +984,9 @@ verified.
   `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
   `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
   `IORING_REGISTER_CLONE_BUFFERS` and `IORING_REGISTER_RESIZE_RINGS`
-  (the others give `EINVAL`). `IORING_REGISTER_RESIZE_RINGS` and the
-  queues' charge follow Linux 7.0, which the test runners' kernel is;
-  Linux master differs, and the differential tests do not compare these
-  points: it charges no RLIMIT_MEMLOCK for the queues (`io_create_region`
-  with no user); it rewrites the submission queue's array, where 7.0 leaves
+  (the others give `EINVAL`). `IORING_REGISTER_RESIZE_RINGS` follows Linux
+  7.0, which the test runners' kernel is; Linux master differs, and the
+  differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
   the new one zeroed, so an entry waiting there is submitted as entry 0;
   it keeps a 32-byte entry of a mixed queue
   whole, failing a resize that would wrap it (`EOVERFLOW`); and it moves

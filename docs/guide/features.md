@@ -2613,20 +2613,19 @@ kernel.
   reserved field or an argument count, `EFAULT`). Linux master keeps all
   of these as 7.0 does.
 
-- A ring's queues, and their sizing, are Linux 7.0's (`io_prepare_config`,
-  `io_create_region`), and so are `IORING_REGISTER_RESIZE_RINGS` and
+- A ring's queues, and their sizing, are Linux 7.0's (`io_prepare_config`),
+  and so are `IORING_REGISTER_RESIZE_RINGS` and
   `IORING_REGISTER_CLONE_BUFFERS`:
   - The pages of a ring's rings and of its submission queue entries charge
-    the ring's user under RLIMIT_MEMLOCK (`ENOMEM`), as registered buffers
-    do, unless its maker had `CAP_IPC_LOCK`, and give it back as they go.
+    no RLIMIT_MEMLOCK, as on the test runners' kernel and Linux master
+    (b59cabf9b4ac); Linux 7.0.14 charged them.
   - `IORING_REGISTER_RESIZE_RINGS` takes one `struct io_uring_params`
     (`EINVAL`) for a ring with `IORING_SETUP_DEFER_TASKRUN` (`EINVAL`),
     read whole (`EFAULT`), with no flag but `IORING_SETUP_CQSIZE` and
     `_CLAMP` (`EINVAL`). The ring's `_NO_SQARRAY`, `_SQE128`, `_CQE32`,
     `_SQE_MIXED` and `_CQE_MIXED` join them, and the sizes are checked as
-    setup checks them. The new rings are charged, the parameters go back as
-    setup gives them, with the flags (`EFAULT`), then the new entries are
-    charged, so for a while both the old queues and the new count.
+    setup checks them. The parameters go back as setup gives them, with
+    the flags (`EFAULT`).
   - Then the heads and tails, read from the ring's memory, move over with
     the entries between them, each to the slot its index takes in the new
     queue; if they do not fit (`EOVERFLOW`), the ring keeps its queues. The

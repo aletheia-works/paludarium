@@ -7024,15 +7024,12 @@ mod io_uring {
     #[test]
     fn registered_buffers_charge_memlock_until_they_go() {
         let mut f = fixture();
-        // A user without CAP_IPC_LOCK, whose two rings' queues take two
-        // pages each (Linux 7.0's `io_create_region`), then RLIMIT_MEMLOCK
-        // of five pages.
+        // RLIMIT_MEMLOCK of one page, for a user without CAP_IPC_LOCK.
+        f.mem.write_u64(GuestAddr(DATA), 4096).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 8), 4096).unwrap();
+        assert_eq!(f.ret(160, &[8, DATA]), 0);
         assert_eq!(f.ret(105, &[1000]), 0);
         let r = ring(&mut f);
-        let other = ring(&mut f);
-        f.mem.write_u64(GuestAddr(DATA), 5 * 4096).unwrap();
-        f.mem.write_u64(GuestAddr(DATA + 8), 5 * 4096).unwrap();
-        assert_eq!(f.ret(160, &[8, DATA]), 0);
         let (vec, buf) = (DATA + 0x100, DATA + 0x800);
         // Two pages: past the limit.
         iovecs(&f, vec, &[(buf + 0x7ff, 2)]);
@@ -7041,10 +7038,8 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, 0, vec, 2]), errno(Errno::ENOMEM));
         iovecs(&f, vec, &[(buf, 0x10)]);
         assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
-        // A third ring finds no room for its queues.
-        let p = params(&mut f, 0);
-        assert_eq!(f.ret(425, &[4, p]), errno(Errno::ENOMEM));
         // Another ring of the user finds the page taken until it goes.
+        let other = ring(&mut f);
         assert_eq!(f.ret(427, &[other.fd, 0, vec, 1]), errno(Errno::ENOMEM));
         assert_eq!(f.ret(427, &[r.fd, 1, 0, 0]), 0);
         assert_eq!(f.ret(427, &[other.fd, 0, vec, 1]), 0);
@@ -9355,25 +9350,18 @@ mod io_uring {
     }
 
     #[test]
-    fn resized_queues_charge_memlock_beside_the_old_until_they_go() {
+    fn resized_queues_charge_no_memlock_as_the_runners_kernel_does() {
         let mut f = fixture();
         let p = DATA + 0x1100;
-        // A user without CAP_IPC_LOCK, whose ring's queues take two pages.
+        // A user without CAP_IPC_LOCK, under RLIMIT_MEMLOCK of no pages:
+        // the queues charge nothing (Linux master's b59cabf9b4ac).
         assert_eq!(f.ret(105, &[1000]), 0);
+        f.mem.write_u64(GuestAddr(DATA), 0).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 8), 0).unwrap();
+        assert_eq!(f.ret(160, &[8, DATA]), 0);
         let r = ring_with(&mut f, DEFERRED);
-        // RLIMIT_MEMLOCK of `pages`, up to four.
-        let limit = |f: &mut Fixture, pages: u64| {
-            f.mem.write_u64(GuestAddr(DATA), pages * 4096).unwrap();
-            f.mem.write_u64(GuestAddr(DATA + 8), 4 * 4096).unwrap();
-            assert_eq!(f.ret(160, &[8, DATA]), 0);
-        };
-        // The new rings fit beside the old queues, the new entries do not:
-        // the parameters went back first.
-        limit(&mut f, 3);
-        assert_eq!(resize(&mut f, r.fd, p, (4, 0, 0)), errno(Errno::ENOMEM));
-        assert_eq!(u32_at(&f, p + 4), 8);
-        // Parameters it cannot write back free the new rings.
-        limit(&mut f, 4);
+        assert_eq!(resize(&mut f, r.fd, p, (64, 0, 0)), 0);
+        // Parameters it cannot write back leave the queues as they are.
         let read_only = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
         f.mem
             .write(GuestAddr(read_only), &4u32.to_le_bytes())
@@ -9383,9 +9371,8 @@ mod io_uring {
             f.ret(427, &[r.fd, RESIZE_RINGS, read_only, 1]),
             errno(Errno::EFAULT)
         );
-        assert_eq!(resize(&mut f, r.fd, p, (4, 0, 0)), 0);
-        // The old queues went: another ring's fit.
-        ring(&mut f);
+        let rings = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
+        assert_eq!(u32_at(&f, rings + 24), 64);
     }
 
     #[test]

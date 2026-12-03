@@ -2228,18 +2228,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取ります（ほかの時計、予約した欄、引数の数は
   `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
 
-- リングのキューとその大きさは Linux 7.0 のもの（`io_prepare_config`、`io_create_region`）で、
+- リングのキューとその大きさは Linux 7.0 のもの（`io_prepare_config`）で、
   `IORING_REGISTER_RESIZE_RINGS` と `IORING_REGISTER_CLONE_BUFFERS` もそうです。
-  - リングのリングと投入キューのエントリーのページは、登録したバッファーと同じく、リングの
-    ユーザーに RLIMIT_MEMLOCK の中で負担させます（`ENOMEM`）。作った人が `CAP_IPC_LOCK` を
-    持っていたときは負担させません。ページがなくなると負担も戻します。
+  - リングのリングと投入キューのエントリーのページは、テストのランナーのカーネルと Linux master
+    （b59cabf9b4ac）と同じく、RLIMIT_MEMLOCK を負担させません。Linux 7.0.14 は負担させていました。
   - `IORING_REGISTER_RESIZE_RINGS` は `struct io_uring_params` を 1 つ取り（`EINVAL`）、
     `IORING_SETUP_DEFER_TASKRUN` のリングだけが使えます（`EINVAL`）。引数は全部読み（`EFAULT`）、
     フラグは `IORING_SETUP_CQSIZE` と `_CLAMP` だけです（`EINVAL`）。そこにリングの
     `_NO_SQARRAY`、`_SQE128`、`_CQE32`、`_SQE_MIXED`、`_CQE_MIXED` が加わり、大きさはセットアップ
-    と同じく調べます。新しいリングを負担させ、引数をセットアップと同じくフラグも含めて書き戻し
-    （`EFAULT`）、それから新しいエントリーを負担させます。なので、しばらくは古いキューと新しい
-    キューの両方が数えられます。
+    と同じく調べます。引数は、セットアップと同じくフラグも含めて書き戻します（`EFAULT`）。
   - そのあと、リングのメモリーから読んだ先頭と末尾と、そのあいだのエントリーが移ります。
     各エントリーは、その番号が新しいキューで取る場所に入ります。収まらなければ（`EOVERFLOW`）、
     リングは今のキューのままです。捨てた数とあふれた数、両方のフラグの語も移り、

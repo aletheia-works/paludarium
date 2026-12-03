@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 use paludarium_types::{Errno, GuestAddr};
 
 use super::{
-    CQ_FLAGS, CQ_HEAD, CQ_OVERFLOW, CQ_TAIL, CQES, Charge, EOVERFLOW, Layout, Ring, SETUP_CLAMP,
+    CQ_FLAGS, CQ_HEAD, CQ_OVERFLOW, CQ_TAIL, CQES, EOVERFLOW, Layout, Ring, SETUP_CLAMP,
     SETUP_CQE_MIXED, SETUP_CQE32, SETUP_CQSIZE, SETUP_DEFER_TASKRUN, SETUP_NO_SQARRAY,
     SETUP_SQE_MIXED, SETUP_SQE128, SQ_DROPPED, SQ_FLAGS, SQ_HEAD, SQ_TAIL, SQ_TASKRUN, cqe_bytes,
     fill_params, put, sqe_bytes, u32_at,
@@ -31,10 +31,9 @@ const SQ_NEED_WAKEUP: u32 = 1;
 /// `_CLAMP` (`EINVAL`). The ring's flags of its queues' layout join them,
 /// and the sizes are checked as setup checks them.
 ///
-/// - The new rings charge the ring's user (`ENOMEM`), then the parameters
-///   go back as setup gives them, with the flags joined (`EFAULT`, which
-///   frees the rings), then the new entries charge it (`ENOMEM`): the old
-///   queues are charged until they go.
+/// - The parameters go back as setup gives them, with the flags joined
+///   (`EFAULT`). The new queues charge no RLIMIT_MEMLOCK, as on the test
+///   runners' kernel and Linux master (b59cabf9b4ac).
 /// - Then the queues' heads and tails, from the ring's memory, move over
 ///   with the entries between them, each to the slot its index takes in
 ///   the new queue, if they fit (`EOVERFLOW`, which keeps the old queues).
@@ -61,15 +60,13 @@ pub(super) fn resize_rings(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result
     let flags = flags | ring.flags & COPY_FLAGS;
     let (sq_entries, cq_entries) = fill_params(flags, u32_at(&p, 0), u32_at(&p, 4))?;
     let layout = Layout::new(flags, sq_entries, cq_entries)?;
-    let rings = Charge::new(c, &ring.charged, layout.rings_len)?;
     put(&mut p, 8, flags);
     layout.fill_offsets(&mut p);
     // `copy_to_user`: what fits before a fault is written.
     if c.copy_out(arg, &p) < p.len() {
         return Err(Errno::EFAULT);
     }
-    let sqes = Charge::new(c, &ring.charged, layout.sqes_len)?;
-    let new = layout.queues(c, [rings, sqes])?;
+    let new = layout.queues(c)?;
 
     let _submitting = ring.submitting();
     let _state = ring.state();

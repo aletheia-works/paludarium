@@ -429,8 +429,8 @@ impl PageSource for RingPages {
 /// A ring's queues: their sizes, `struct io_rings` with the submission
 /// queue's array after the completion queue entries unless
 /// `IORING_SETUP_NO_SQARRAY`, and the submission queue entries. Their
-/// pages charge the ring's user, within RLIMIT_MEMLOCK, until they go
-/// (`io_create_region` and `io_free_region` of Linux 7.0).
+/// pages charge no RLIMIT_MEMLOCK, as on the test runners' kernel and
+/// Linux master (b59cabf9b4ac); Linux 7.0.14 charged them.
 struct Queues {
     sq_entries: u32,
     cq_entries: u32,
@@ -438,44 +438,6 @@ struct Queues {
     sq_array: Option<u64>,
     sqes: SharedPages,
     sqes_len: u64,
-    _charges: [Charge; 2],
-}
-
-/// Pages of RLIMIT_MEMLOCK a ring's user is charged with, given back when
-/// this goes.
-struct Charge {
-    charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
-    pages: u64,
-}
-
-impl Charge {
-    /// Charges the pages `len` bytes take to `charged`'s user, within the
-    /// running process's RLIMIT_MEMLOCK (`__io_account_mem`, `ENOMEM`).
-    fn new(
-        c: &Context<'_>,
-        charged: &Option<(Arc<crate::memfd::SecretPages>, u32)>,
-        len: u64,
-    ) -> Result<Self, Errno> {
-        let pages = len.div_ceil(4096);
-        let limit = c.processes.soft_limit(c.process.pid, 8) >> 12;
-        if let Some((secret, user)) = charged
-            && !secret.charge(*user, pages, limit)
-        {
-            return Err(Errno::ENOMEM);
-        }
-        Ok(Self {
-            charged: charged.clone(),
-            pages,
-        })
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        if let Some((secret, user)) = &self.charged {
-            secret.release(*user, self.pages);
-        }
-    }
 }
 
 /// A ring and what the kernel keeps of it.
@@ -4309,18 +4271,8 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     if both(SETUP_CQE32, SETUP_CQE_MIXED) || both(SETUP_SQE128, SETUP_SQE_MIXED) {
         return Err(Errno::EINVAL);
     }
-    let charged = (!c.process.credentials.capable(CAP_IPC_LOCK)).then(|| {
-        (
-            Arc::clone(&c.processes.secret_pages),
-            c.process.credentials.uid,
-        )
-    });
     let layout = Layout::new(flags, sq_entries, cq_entries)?;
-    let queues = {
-        let rings = Charge::new(c, &charged, layout.rings_len)?;
-        let sqes = Charge::new(c, &charged, layout.sqes_len)?;
-        layout.queues(c, [rings, sqes])?
-    };
+    let queues = layout.queues(c)?;
     let ring = Ring {
         status: Default::default(),
         stat: crate::files::own_anonymous_inode(&c.process.credentials),
@@ -4338,7 +4290,12 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         personalities: Mutex::default(),
         submitting: Mutex::default(),
         state: Mutex::default(),
-        charged,
+        charged: (!c.process.credentials.capable(CAP_IPC_LOCK)).then(|| {
+            (
+                Arc::clone(&c.processes.secret_pages),
+                c.process.credentials.uid,
+            )
+        }),
         buffers: Mutex::default(),
         files: Mutex::default(),
         buffer_lists: Mutex::default(),
@@ -4451,9 +4408,8 @@ impl Layout {
         })
     }
 
-    /// The queues' zeroed pages, which `charges` pay for, with their
-    /// sizes in `struct io_rings`.
-    fn queues(&self, c: &Context<'_>, charges: [Charge; 2]) -> Result<Queues, Errno> {
+    /// The queues' zeroed pages, with their sizes in `struct io_rings`.
+    fn queues(&self, c: &Context<'_>) -> Result<Queues, Errno> {
         let queues = Queues {
             sq_entries: self.sq_entries,
             cq_entries: self.cq_entries,
@@ -4461,7 +4417,6 @@ impl Layout {
             sq_array: self.sq_array,
             sqes: ring_pages(c, self.sqes_len)?,
             sqes_len: self.sqes_len,
-            _charges: charges,
         };
         queues.store_u32(SQ_RING_MASK, self.sq_entries - 1);
         queues.store_u32(CQ_RING_MASK, self.cq_entries - 1);

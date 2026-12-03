@@ -7,9 +7,8 @@
  * differs from 7.0 (the submission queue's array, which 7.0 leaves zeroed,
  * and the 32-byte completions of a mixed queue), it is not looked at.
  *
- * uring-resize-memlock (as root): a child as nobody finds the queues
- * charged to RLIMIT_MEMLOCK, the old beside the new while it resizes
- * (Linux 7.0's io_create_region). */
+ * uring-resize-memlock (as root): a child as nobody finds that the queues,
+ * new or resized, charge no RLIMIT_MEMLOCK, which registered buffers do. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -375,30 +374,20 @@ static void clone_checks(void) {
     printf("own-thread %ld\n", clone_from(&tagged, single.fd, 0, 0, 0, 0));
 }
 
-/* As nobody, whose queues and buffers RLIMIT_MEMLOCK holds. */
+/* As nobody, under RLIMIT_MEMLOCK of one page: the queues charge nothing
+   (Linux master's b59cabf9b4ac, which the test runners' kernel has), and
+   registered buffers do. */
 static void memlock(void) {
-    struct rlimit limit = {4096, 4 * 4096};
+    struct rlimit limit = {4096, 4096};
     if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(80);
     if (setrlimit(RLIMIT_MEMLOCK, &limit)) _exit(81);
     struct ring r, other;
     struct io_uring_params p;
-    /* Each ring's queues take two pages. */
-    printf("one-page %ld\n", setup(&r, 4, DEFERRED));
-    limit.rlim_cur = 2 * 4096;
-    setrlimit(RLIMIT_MEMLOCK, &limit);
-    printf("two-pages %ld\n", setup(&r, 4, DEFERRED));
-    /* The new rings fit beside the old queues, the new entries do not: the
-       parameters went back first. */
-    limit.rlim_cur = 3 * 4096;
-    setrlimit(RLIMIT_MEMLOCK, &limit);
-    long n = resize(&r, &p, 4, 0, 0);
-    printf("resize-three %ld cq=%u\n", n, p.cq_entries);
-    limit.rlim_cur = 4 * 4096;
-    setrlimit(RLIMIT_MEMLOCK, &limit);
-    printf("resize-four %ld\n", resize(&r, &p, 4, 0, 0));
-    /* The old queues went: another ring's fit, and then no buffer. */
-    printf("other %ld\n", setup(&other, 4, 0));
-    printf("buffer %ld\n", reg(other.fd, IORING_REGISTER_BUFFERS, vecs, 1));
+    printf("setup %ld\n", setup(&r, 4, DEFERRED));
+    printf("resize %ld\n", resize(&r, &p, 64, 0, 0));
+    printf("other %ld\n", setup(&other, 64, 0));
+    printf("buffer %ld\n", reg(r.fd, IORING_REGISTER_BUFFERS, vecs, 1));
+    printf("other-buffer %ld\n", reg(other.fd, IORING_REGISTER_BUFFERS, vecs, 1));
 }
 
 int main(int argc, char **argv) {

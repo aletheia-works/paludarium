@@ -319,9 +319,11 @@ jobs:
           install_args: cargo-deny
           cache: false
       # Licenses compatible with Apache-2.0, crates.io only, RustSec,
-      # forbidden crates. The Rust events guest is a workspace of its own.
+      # forbidden crates. The fuzz crate and the Rust events guest are
+      # workspaces of their own.
       - run: |
           cargo deny --locked check
+          cargo deny --locked --manifest-path fuzz/Cargo.toml check
           cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check
 
   differential:

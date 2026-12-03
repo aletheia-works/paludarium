@@ -91,6 +91,7 @@ run = "cargo build --locked -p paludarium && cargo test --locked -p paludarium-h
 description = "cargo-deny: advisories, licenses, bans and sources"
 run = [
   "cargo deny --locked check",
+  "cargo deny --locked --manifest-path fuzz/Cargo.toml check",
   "cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check",
 ]
 

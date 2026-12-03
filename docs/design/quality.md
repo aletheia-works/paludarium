@@ -299,8 +299,10 @@ every test passing.
   for the Linux, macOS and Windows targets, so the native crates keep building
   with stable; the tests use only the pinned nightly. Both clippy runs also
   check the `fuzz/` crate, a workspace of its own (the stable one for Linux).
-  `cargo deny` also checks the Rust events guest (`tests/guests/events/rust`),
-  another workspace of its own, so its lockfile meets the same policy.
+  `cargo deny` also checks the `fuzz/` crate and the Rust events guest
+  (`tests/guests/events/rust`), so their lockfiles meet the same policy. Its
+  only exception lets the fuzz crate's `libfuzzer-sys` carry LLVM's former
+  NCSA license as well.
   `mise run lint:all` runs the same clippy runs locally (`rust:check`), the
   stable one through `scripts/stable-cargo.sh`; the CI workflows that run
   `lint:all` leave the stable one to `stable-clippy`.
@@ -365,9 +367,9 @@ So do not rerun such jobs of those runs by hand: the workflow starts as soon
 as the run completes. It watches only those three, not `Publish`,
 `Release package checks` or `release-acceptance`. A hand rerun started
 first makes it see an attempt that is not the latest, and it then reruns
-nothing. Rerun by hand only when its log says
-the run was already rerun twice, or when a job that ran a step failed and
-you have reason to think the failure was a flake.
+nothing. Rerun by hand only when its log says the run was already rerun
+twice, or when a job that ran a step failed and you have reason to think the
+failure was a flake.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. Only aube and coreutils have exceptions. coreutils has
@@ -379,9 +381,9 @@ advisory, or a yanked crate version (now `pin-project-lite` 0.2.17, which both
 lock through tokio); each gives its reason in its ignore entry. An exception
 that no crate matches fails the audit. So when a release's `Cargo.lock` no
 longer has the crate, the weekly bump (`scripts/bump-pins.py`) removes the
-exception in the same pull request.
-`tests/guests/programs/evidence.py` lists every exception, and `source-lock.json`
-names them with the exact crate versions.
+exception in the same pull request. `tests/guests/programs/evidence.py`
+lists every exception, and `source-lock.json` names them with the exact crate
+versions.
 
 ## Acceptance before a release
 

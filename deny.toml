@@ -1,5 +1,6 @@
 # cargo-deny configuration.
 # Run: cargo deny --locked check
+# and: cargo deny --locked --manifest-path fuzz/Cargo.toml check
 # and: cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check
 
 [graph]
@@ -28,6 +29,12 @@ allow = [
 confidence-threshold = 0.93
 # The allow list is a policy, not a census: unused entries are fine.
 unused-allowed-license = "allow"
+
+# The fuzz crate's libFuzzer, under LLVM's former NCSA license as well. The
+# fuzz targets are never published, so this reaches only `fuzz/Cargo.lock`.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
 
 [bans]
 multiple-versions = "warn"

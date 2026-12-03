@@ -53,7 +53,8 @@ struct sock_extended_err {
 #define IFLA_IFNAME 3
 #define IFLA_LINKINFO 18
 #define IFLA_NET_NS_PID 19
-#define IFLA_CARRIER 33
+#define IFLA_OPERSTATE 16
+#define IF_OPER_UP 6
 #define IFLA_INFO_KIND 1
 #define IFLA_INFO_DATA 2
 #define VETH_INFO_PEER 1
@@ -181,7 +182,13 @@ static void drain(int fd) {
 }
 /* Whether `h` is the RTM_NEWLINK of the device of `index` with its
    carrier `carrier`. */
-static int is(const struct nl_header *h, int index, int carrier) {
+/* Whether `h` tells the device of `index` is up and running
+   (IF_OPER_UP). Linux tells that once linkwatch, which may come up to a
+   second after the carrier, has put the device's queue in place
+   (linkwatch_do_dev: rfc2863_policy, dev_activate, netif_state_change);
+   until then what the device sends is dropped (noop_qdisc). The carrier
+   alone is told before, as the link comes up. */
+static int running(const struct nl_header *h, int index) {
     const unsigned char *body = (const unsigned char *)(h + 1);
     int len = (int)(h->len - sizeof *h), got;
     if (h->type != RTM_NEWLINK) return 0;
@@ -192,14 +199,14 @@ static int is(const struct nl_header *h, int index, int carrier) {
         memcpy(&alen, body + a, 2);
         memcpy(&kind, body + a + 2, 2);
         if (alen < 4 || a + alen > len) break;
-        if ((kind & 0x3fff) == IFLA_CARRIER && alen >= 5) return body[a + 4] == carrier;
+        if ((kind & 0x3fff) == IFLA_OPERSTATE && alen >= 5) return body[a + 4] == IF_OPER_UP;
         a += (alen + 3) & ~3;
     }
     return 0;
 }
-/* Waits, up to 5 s however much else comes, for the device of `index`
-   to have its carrier `carrier`. */
-static void wait_carrier(int index, int carrier, const char *label) {
+/* Waits, up to 5 s however much else comes, until the monitor `fd` is
+   told the device of `index` is up and running. */
+static void wait_running(int fd, int index, const char *label) {
     static unsigned char buf[65536];
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -207,14 +214,14 @@ static void wait_carrier(int index, int carrier, const char *label) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         long left = 5000 - ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000);
         if (left <= 0) break;
-        struct pollfd ready = {.fd = events, .events = POLLIN};
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
         if (poll(&ready, 1, (int)(left < 1000 ? left : 1000)) <= 0) continue;
         long n;
-        while ((n = recv(events, buf, sizeof buf, MSG_DONTWAIT)) > 0)
+        while ((n = recv(fd, buf, sizeof buf, MSG_DONTWAIT)) > 0)
             for (long at = 0; at + (long)sizeof(struct nl_header) <= n;) {
                 const struct nl_header *h = (const void *)(buf + at);
                 if (h->len < sizeof *h || at + h->len > n) break;
-                if (is(h, index, carrier)) return;
+                if (running(h, index)) return;
                 at += (h->len + 3) & ~3u;
             }
     }
@@ -477,6 +484,7 @@ static int hoplimit_rows(void) {
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int far = route_socket(0);
+    int far_events = route_socket(1);
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     set_link(far, 1, 1, "up the other lo");
@@ -484,7 +492,8 @@ static int hoplimit_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_carrier(VA, 1, "va's carrier");
+    wait_running(events, VA, "va's carrier");
+    wait_running(far_events, VB, "vb's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -569,6 +578,7 @@ static int pktinfo_rows(void) {
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int far = route_socket(0);
+    int far_events = route_socket(1);
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     set_link(far, 1, 1, "up the other lo");
@@ -576,7 +586,8 @@ static int pktinfo_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_carrier(VA, 1, "va's carrier");
+    wait_running(events, VA, "va's carrier");
+    wait_running(far_events, VB, "vb's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -659,6 +670,7 @@ static int recverr_rows(void) {
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int far = route_socket(0);
+    int far_events = route_socket(1);
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     set_link(far, 1, 1, "up the other lo");
@@ -666,7 +678,8 @@ static int recverr_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_carrier(VA, 1, "va's carrier");
+    wait_running(events, VA, "va's carrier");
+    wait_running(far_events, VB, "vb's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     address4(far, 1, "10.2.0.1", 24, "add 10.2.0.1/24");
@@ -778,6 +791,7 @@ static int unreachable_rows(void) {
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int far = route_socket(0);
+    int far_events = route_socket(1);
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     set_link(far, 1, 1, "up the other lo");
@@ -785,7 +799,8 @@ static int unreachable_rows(void) {
     drain(events);
     set_link(ctl, 1, 1, "up lo");
     set_link(ctl, VA, 1, "up va");
-    wait_carrier(VA, 1, "va's carrier");
+    wait_running(events, VA, "va's carrier");
+    wait_running(far_events, VB, "vb's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
@@ -868,6 +883,7 @@ int main(int argc, char **argv) {
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int far = route_socket(0);
+    int far_events = route_socket(1);
     int ns = open("/proc/self/ns/net", O_RDONLY);
     sysctl("/proc/sys/net/ipv4/conf/all/rp_filter", "0");
     sysctl("/proc/sys/net/ipv4/conf/default/rp_filter", "0");
@@ -883,10 +899,12 @@ int main(int argc, char **argv) {
     set_link(far, VD, 1, "up vd");
     drain(events);
     set_link(ctl, VA, 1, "up va");
-    wait_carrier(VA, 1, "va's carrier");
+    wait_running(events, VA, "va's carrier");
+    wait_running(far_events, VB, "vb's carrier");
     drain(events);
     set_link(ctl, VC, 1, "up vc");
-    wait_carrier(VC, 1, "vc's carrier");
+    wait_running(events, VC, "vc's carrier");
+    wait_running(far_events, VD, "vd's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(ctl, VC, "10.1.0.1", 24, "add vc's address");
     address4(ctl, 1, "10.5.0.1", 32, "add 10.5.0.1/32");

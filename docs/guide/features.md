@@ -8552,11 +8552,12 @@ one only with an `--allow-net`.
   (`sig_ignored`), so that a handler set later does not run for it. It is
   kept if the thread it is sent to (the leader, for a process) blocks it or
   is traced, and then ends a wait as any pending signal does: one a wait's
-  mask lets through (`ppoll`, `pselect6`, `epoll_pwait`, `io_pgetevents`,
-  `rt_sigsuspend`), and any wait of a traced thread, which stops for its
-  tracer there. It goes as it is taken, and a call that runs again when no
-  handler runs does so (`ppoll` and `pselect6` wait on), while `epoll_pwait`
-  gives `EINTR`. `SIGCONT` takes the pending stop signals away, and a stop signal
+  mask lets through (`ppoll`, `pselect6`, `epoll_pwait`, `epoll_pwait2`,
+  `io_pgetevents`, `io_uring_enter`, `rt_sigsuspend`), and any wait of a
+  traced thread, which stops for its tracer there. It goes as it is taken,
+  and a call that runs again when no handler runs does so (`ppoll`,
+  `pselect6` and `io_pgetevents` wait on), while `epoll_pwait`,
+  `epoll_pwait2` and `io_uring_enter` give `EINTR`. `SIGCONT` takes the pending stop signals away, and a stop signal
   the pending `SIGCONT`, even one that is then dropped.
 - A signal sent to a process goes to the thread Linux's `complete_signal`
   chooses: the one it is sent to, or else the first that wants it, from the

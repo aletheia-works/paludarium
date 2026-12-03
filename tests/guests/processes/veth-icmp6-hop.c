@@ -61,6 +61,7 @@
 #define IFA_FLAGS 8
 #define IFA_F_NODAD 0x02
 #define RTM_NEWNEIGH 28
+#define RTM_DELNEIGH 29
 #define NDA_DST 1
 #define NDA_LLADDR 2
 #define NUD_PERMANENT 0x80
@@ -570,7 +571,9 @@ static int hoplimit_rows(void) {
    address unreachable comes back from this namespace itself for each
    datagram that waited (ndisc_error_report), queued for a socket that asked
    for IPV6_RECVERR (__udp6_lib_err). An IPv4 socket's IP_RECVERR is not
-   that. */
+   that. A neighbour resolved while datagrams wait sends them then, with no
+   error, even if it is deleted before neighbour discovery would have given
+   up. */
 struct sock_extended_err {
     unsigned int ee_errno;
     unsigned char ee_origin, ee_type, ee_code, ee_pad;
@@ -631,6 +634,23 @@ static void unreached(int s, const char *label) {
                e.ee_code, e.ee_info, e.ee_data, o.sin6_family, a, ntohs(o.sin6_port), o.sin6_scope_id);
     }
 }
+/* Deletes the neighbour `ip` of the device of `index`. */
+static void forget6(int fd, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    const unsigned char m[12] = {AF_INET6, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8)};
+    unsigned char in[16];
+    inet_pton(AF_INET6, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, NDA_DST, in, 16);
+    request(fd, RTM_DELNEIGH, 0, &b, label);
+}
+/* What comes to `t` within 2 seconds. */
+static void arrived(int t, const char *label) {
+    struct pollfd p = {t, POLLIN, 0};
+    char data[16];
+    long n = poll(&p, 1, 2000) > 0 ? result(recv(t, data, sizeof data, MSG_DONTWAIT)) : -1;
+    printf("%s: recv=%ld\n", label, n);
+}
 static int unreachable_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
@@ -649,6 +669,7 @@ static int unreachable_rows(void) {
     wait_carrier(VA, 1, "va's carrier");
     address6(ctl, VA, "2001:db8::1", 64, "add va's address");
     address6(far, VB, "2001:db8::2", 64, "add vb's address");
+    int t = socket(AF_INET6, SOCK_DGRAM, 0);
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
     const int on = 1;
 
@@ -666,6 +687,23 @@ static int unreachable_rows(void) {
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");
     pending_error(s);
+    /* Resolved as vb asks for va's address from one of its own that it
+       has meanwhile, it comes there then; deleted after, it has gone, and
+       nothing comes back. */
+    datagram(s, "2001:db8::3", 1, "to 2001:db8::3");
+    address6(far, VB, "2001:db8::3", 64, "add 2001:db8::3 to vb");
+    struct sockaddr_in6 three = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8::3", &three.sin6_addr);
+    printf("bind to [2001:db8::3]:9=%ld\n", result(bind(t, (struct sockaddr *)&three, sizeof three)));
+    struct sockaddr_in6 one = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8::1", &one.sin6_addr);
+    printf("from 2001:db8::3 to 2001:db8::1: sent=%ld\n",
+           result(sendto(t, "t", 1, 0, (struct sockaddr *)&one, sizeof one)));
+    arrived(t, "  at 2001:db8::3");
+    forget6(ctl, VA, "2001:db8::3", "delete 2001:db8::3 then");
+    waited(s, "then");
+    pending_error(s);
+    unreached(s, "MSG_ERRQUEUE");
 
     int v4 = socket(AF_INET6, SOCK_DGRAM, 0);
     printf("IP_RECVERR alone=%ld\n", result(setsockopt(v4, IPPROTO_IP, IP_RECVERR, &on, sizeof on)));

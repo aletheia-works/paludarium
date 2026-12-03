@@ -63,6 +63,7 @@ struct sock_extended_err {
 #define NDA_LLADDR 2
 #define NUD_PERMANENT 0x80
 #define NLM_F_REPLACE 0x100
+#define RTM_DELNEIGH 29
 #define IFA_ADDRESS_ 1
 #define RTA_DST 1
 #define RTA_SRC 2
@@ -701,7 +702,8 @@ static int recverr_rows(void) {
    that waited (neigh_invalidate, ipv4_link_failure). A socket that asked for
    IP_RECVERR queues it and takes it as its pending error; for any other it
    is no hard error, connected or not (__udp4_lib_err). A neighbour
-   resolved while datagrams wait sends them, with no error. With the
+   resolved while datagrams wait sends them then (__neigh_update), with no
+   error, even if it is deleted before ARP would have given up. With the
    loopback down, the error has no way back. */
 static long since(const struct timespec *t) {
     struct timespec now;
@@ -770,6 +772,16 @@ static void neighbour4(int fd, int index, const char *ip, const char *label) {
     put(&b, NDA_LLADDR, mac, 6);
     request(fd, RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, &b, label);
 }
+/* Deletes the neighbour `ip` of the device of `index`. */
+static void forget4(int fd, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    const unsigned char m[12] = {AF_INET, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8)};
+    unsigned char in[4];
+    inet_pton(AF_INET, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, NDA_DST, in, 4);
+    request(fd, RTM_DELNEIGH, 0, &b, label);
+}
 static int unreachable_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
@@ -788,6 +800,7 @@ static int unreachable_rows(void) {
     wait_carrier(VA, 1, "va's carrier");
     address4(ctl, VA, "10.0.0.1", 24, "add va's address");
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    int t = socket(AF_INET, SOCK_DGRAM, 0);
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
     const int on = 1;
 
@@ -822,6 +835,20 @@ static int unreachable_rows(void) {
     /* Resolved while it waits, it goes then, and nothing comes back. */
     datagram(s, "10.0.0.4", 1, "to 10.0.0.4");
     neighbour4(ctl, VA, "10.0.0.4", "10.0.0.4 permanent meanwhile");
+    /* Resolved as vb asks for va's address from one of its own that it
+       has meanwhile, it comes there then; deleted after, it has gone, and
+       nothing comes back either. */
+    datagram(s, "10.0.0.3", 1, "to 10.0.0.3");
+    address4(far, VB, "10.0.0.3", 24, "add 10.0.0.3 to vb");
+    struct sockaddr_in three = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "10.0.0.3", &three.sin_addr);
+    printf("bind to 10.0.0.3:9=%ld\n", result(bind(t, (struct sockaddr *)&three, sizeof three)));
+    struct sockaddr_in one = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "10.0.0.1", &one.sin_addr);
+    printf("from 10.0.0.3 to 10.0.0.1: sent=%ld\n",
+           result(sendto(t, "t", 1, 0, (struct sockaddr *)&one, sizeof one)));
+    came(t, "  at 10.0.0.3");
+    forget4(ctl, VA, "10.0.0.3", "delete 10.0.0.3 then");
     struct pollfd all[3] = {{quiet, POLLIN, 0}, {c, POLLIN, 0}, {s, POLLIN, 0}};
     printf("  then: poll=%d revents=%#x %#x %#x\n", poll(all, 3, 4000), all[0].revents, all[1].revents,
            all[2].revents);

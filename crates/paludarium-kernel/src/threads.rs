@@ -41,29 +41,125 @@ impl Default for Login {
         }
     }
 }
+/// What a process keeps for one of its threads, as Linux's `task_struct`
+/// keeps it per thread. Each field is `None` until the thread has it; a
+/// record with none is dropped.
+#[derive(Default)]
+struct Task {
+    /// Its nice value. The leader's stays after it exits, as its zombie
+    /// task does, until the process is reaped.
+    nice: Option<i32>,
+    /// When it was made, on the monotonic clock (Linux's `start_boottime`,
+    /// as this host never suspends), kept as its nice value is; the
+    /// leader's stays for the thread that ends its `execve`, as Linux's
+    /// `de_thread` gives it the leader's.
+    started: Option<u64>,
+    /// Its scheduling attributes and I/O priority, kept as its nice value
+    /// is; one without has the defaults.
+    sched: Option<crate::scheduling::Sched>,
+    /// Its audit login user and session ([`Login`]), kept as its
+    /// scheduling attributes are; one without has neither.
+    login: Option<Login>,
+    /// The CPU mask `sched_setaffinity` gave it; one without lets every CPU
+    /// run it.
+    affinity: Option<Vec<u64>>,
+    /// What signalling it looks at, for other processes to read; a thread
+    /// without one is root's ([`TaskIds`]).
+    ids: Option<TaskIds>,
+    /// Its keyrings ([`crate::keys::Keyrings`]), which Linux keeps in its
+    /// credentials, for the thread and for a child giving it a session
+    /// keyring.
+    keyrings: Option<crate::keys::Keyrings>,
+    /// Its namespaces (`nsproxy`), for the thread itself and for other
+    /// processes to read; a thread without them has the group's first ones.
+    namespaces: Option<Arc<crate::namespaces::Namespaces>>,
+    /// The head `set_robust_list` gave it.
+    robust_list: Option<u64>,
+    /// Its System V semaphore undo list, once it has one, which
+    /// `CLONE_SYSVSEM` shares (Linux's `sysvsem.undo_list`).
+    sem_undo: Option<Arc<crate::sem::UndoList>>,
+    /// What tells the System V shared memory segments it made that it still
+    /// runs (Linux's `sysvshm.shm_clist`).
+    shm_creator: Option<Arc<crate::shm::Creator>>,
+    /// What it keeps itself that other processes read in `/proc`, as of its
+    /// last checkpoint. The leader's stays while it is a zombie.
+    public: Option<PublicThread>,
+    /// The name a write to `comm` gave it, which it takes at its next
+    /// system call or checkpoint (Linux's `set_task_comm` of it).
+    rename: Option<[u8; 16]>,
+    /// Its read and write counts (Linux's `ioac`).
+    io: Option<crate::io_accounting::Io>,
+}
+impl Task {
+    fn is_empty(&self) -> bool {
+        self.nice.is_none()
+            && self.started.is_none()
+            && self.sched.is_none()
+            && self.login.is_none()
+            && self.affinity.is_none()
+            && self.ids.is_none()
+            && self.keyrings.is_none()
+            && self.namespaces.is_none()
+            && self.robust_list.is_none()
+            && self.sem_undo.is_none()
+            && self.shm_creator.is_none()
+            && self.public.is_none()
+            && self.rename.is_none()
+            && self.io.is_none()
+    }
+}
+/// The records of a group's threads ([`Task`]), and the read and write
+/// counts of the threads and reaped children that are gone (with the
+/// threads', Linux's `signal->ioac`).
+#[derive(Default)]
+struct Tasks {
+    by_tid: BTreeMap<u32, Task>,
+    gone_io: crate::io_accounting::Io,
+}
+impl Tasks {
+    fn get(&self, tid: u32) -> Option<&Task> {
+        self.by_tid.get(&tid)
+    }
+    /// Thread `tid`'s record, made now if it has none.
+    fn entry(&mut self, tid: u32) -> &mut Task {
+        self.by_tid.entry(tid).or_default()
+    }
+    /// Takes what `field` takes from thread `tid`'s record, dropping the
+    /// record if that left it empty.
+    fn take<T>(&mut self, tid: u32, field: impl FnOnce(&mut Task) -> Option<T>) -> Option<T> {
+        let task = self.by_tid.get_mut(&tid)?;
+        let value = field(task);
+        if task.is_empty() {
+            self.by_tid.remove(&tid);
+        }
+        value
+    }
+    /// Takes what `field` takes from every record but thread `keep`'s, for
+    /// the caller to drop once the lock is let go of.
+    fn take_others<T>(
+        &mut self,
+        keep: u32,
+        mut field: impl FnMut(&mut Task) -> Option<T>,
+    ) -> Vec<T> {
+        let mut taken = Vec::new();
+        self.by_tid.retain(|&tid, task| {
+            if tid != keep
+                && let Some(value) = field(task)
+            {
+                taken.push(value);
+            }
+            !task.is_empty()
+        });
+        taken
+    }
+}
 pub struct ThreadGroup {
     exec_owner: AtomicU32,
     retired: Mutex<BTreeSet<u32>>,
     stopped: std::sync::atomic::AtomicBool,
     members: Mutex<BTreeMap<u32, Arc<SignalInbox>>>,
-    /// Each thread's nice value, which Linux keeps per thread. The leader's
-    /// stays after it exits, as its zombie task does, until the process is
-    /// reaped.
-    nice: Mutex<BTreeMap<u32, i32>>,
-    /// When each thread was made, on the monotonic clock (Linux's
-    /// `start_boottime`, as this host never suspends), kept as its nice
-    /// value is; the leader's stays for the thread that ends its `execve`,
-    /// as Linux's `de_thread` gives it the leader's.
-    started: Mutex<BTreeMap<u32, u64>>,
-    /// Each thread's scheduling attributes and I/O priority, kept as its
-    /// nice value is; one without has the defaults.
-    sched: Mutex<BTreeMap<u32, crate::scheduling::Sched>>,
-    /// Each thread's audit login user and session ([`Login`]), kept as its
-    /// scheduling attributes are; one without has neither.
-    login: Mutex<BTreeMap<u32, Login>>,
-    /// The CPU mask `sched_setaffinity` gave each thread, which Linux keeps
-    /// per thread; one without lets every CPU run it.
-    affinity: Mutex<BTreeMap<u32, Vec<u64>>>,
+    /// What it keeps for each of its threads ([`Task`]), under one lock.
+    tasks: Mutex<Tasks>,
     /// How many times a CPU mask has been set, so that a thread on a
     /// virtual CPU reads its mask again only after a change.
     affinity_changes: std::sync::atomic::AtomicU64,
@@ -71,18 +167,8 @@ pub struct ThreadGroup {
     numa: crate::mempolicy::Numa,
     /// The aio contexts of its address space.
     aio: crate::aio::Contexts,
-    /// What signalling each thread looks at, for other processes to read;
-    /// a thread without one is root's ([`TaskIds`]).
-    task_ids: Mutex<BTreeMap<u32, TaskIds>>,
-    /// Each thread's keyrings ([`crate::keys::Keyrings`]), which Linux
-    /// keeps in its credentials, for the thread and for a child giving it a
-    /// session keyring.
-    keyrings: Mutex<BTreeMap<u32, crate::keys::Keyrings>>,
-    /// Each thread's namespaces, which Linux keeps per thread (`nsproxy`),
-    /// for the thread itself and for other processes to read; a thread
-    /// without them has the first ones, which every process made from this
-    /// one shares.
-    namespaces: Mutex<BTreeMap<u32, Arc<crate::namespaces::Namespaces>>>,
+    /// The namespaces of a thread without its own ([`Task::namespaces`]),
+    /// which every process made from this one shares.
     first_namespaces: Arc<crate::namespaces::Namespaces>,
     /// The last `LANDLOCK_RESTRICT_SELF_TSYNC`: its number and the domain
     /// every thread takes when it next enters the kernel.
@@ -167,14 +253,6 @@ pub struct ThreadGroup {
     /// Where its data starts and ends (`start_data` and `end_data`), which
     /// `stat` shows.
     data: Mutex<(u64, u64)>,
-    /// The head `set_robust_list` gave each thread that called it.
-    robust_lists: Mutex<BTreeMap<u32, u64>>,
-    /// Each thread's System V semaphore undo list, once it has one, which
-    /// `CLONE_SYSVSEM` shares (Linux's `sysvsem.undo_list`).
-    sem_undo: Mutex<BTreeMap<u32, Arc<crate::sem::UndoList>>>,
-    /// What tells the System V shared memory segments each thread made
-    /// that it still runs (Linux's `sysvshm.shm_clist`).
-    shm_creators: Mutex<BTreeMap<u32, Arc<crate::shm::Creator>>>,
     /// The path of the program the process runs, which `/proc/self/exe`
     /// names (Linux's `exe_file`).
     executable: Mutex<crate::program_name::ProgramName>,
@@ -183,18 +261,6 @@ pub struct ThreadGroup {
     /// `dup_mm_exe_file` denies again); none for a program of no regular
     /// file.
     exe_file: Mutex<Option<Arc<crate::page_cache::WriteAccess>>>,
-    /// What each thread keeps itself that other processes read in `/proc`,
-    /// as of its last checkpoint. The leader's stays while it is a zombie.
-    public: Mutex<BTreeMap<u32, PublicThread>>,
-    /// The names a write to `comm` gave threads, which each takes at its
-    /// next system call or checkpoint (Linux's `set_task_comm` of it).
-    renames: Mutex<BTreeMap<u32, [u8; 16]>>,
-    /// The read and write counts of each thread, and of the threads and
-    /// reaped children that are gone (Linux's `signal->ioac`).
-    io: Mutex<(
-        BTreeMap<u32, crate::io_accounting::Io>,
-        crate::io_accounting::Io,
-    )>,
     /// The peak resident pages of the address spaces it left by `execve`
     /// and of the one it exited in (Linux's `signal->maxrss`), and the
     /// largest of its reaped children's (`signal->cmaxrss`).
@@ -289,17 +355,10 @@ impl Default for ThreadGroup {
             retired: Mutex::new(BTreeSet::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             members: Mutex::new(BTreeMap::new()),
-            nice: Mutex::default(),
-            started: Mutex::default(),
-            sched: Mutex::default(),
-            login: Mutex::default(),
-            affinity: Mutex::default(),
+            tasks: Mutex::default(),
             affinity_changes: std::sync::atomic::AtomicU64::new(0),
             numa: crate::mempolicy::Numa::default(),
             aio: crate::aio::Contexts::default(),
-            task_ids: Mutex::default(),
-            keyrings: Mutex::default(),
-            namespaces: Mutex::default(),
             first_namespaces: Arc::default(),
             landlock_syncs: AtomicU64::new(0),
             no_new_privs: std::sync::atomic::AtomicBool::new(false),
@@ -334,14 +393,8 @@ impl Default for ThreadGroup {
             auxv: Mutex::default(),
             code: Mutex::default(),
             data: Mutex::default(),
-            robust_lists: Mutex::default(),
-            sem_undo: Mutex::default(),
-            shm_creators: Mutex::default(),
             executable: Mutex::default(),
             exe_file: Mutex::default(),
-            public: Mutex::default(),
-            renames: Mutex::default(),
-            io: Mutex::default(),
             peak: AtomicU64::new(0),
             children_peak: AtomicU64::new(0),
             children_faults: AtomicU64::new(0),
@@ -436,17 +489,20 @@ impl ThreadGroup {
     }
     /// The address spaces its threads run in, as they last published them.
     pub(crate) fn memory_identities(&self) -> Vec<usize> {
-        self.public
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.tasks()
+            .by_tid
             .values()
-            .filter_map(|thread| {
-                thread
+            .filter_map(|task| {
+                task.public
+                    .as_ref()?
                     .memory
                     .as_ref()
                     .map(paludarium_mmu::MemoryView::identity)
             })
             .collect()
+    }
+    fn tasks(&self) -> std::sync::MutexGuard<'_, Tasks> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Makes the process the init of a nested PID namespace.
     pub(crate) fn set_unkillable(&self) {
@@ -454,10 +510,7 @@ impl ThreadGroup {
     }
     /// Keeps the robust list head of `tid`.
     pub(crate) fn set_robust_list(&self, tid: u32, head: u64) {
-        self.robust_lists
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, head);
+        self.tasks().entry(tid).robust_list = Some(head);
     }
     /// The robust list head of `tid`, 0 if it has none, or `None` if no such
     /// thread is in this group.
@@ -471,54 +524,43 @@ impl ThreadGroup {
             return None;
         }
         Some(
-            self.robust_lists
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&tid)
-                .copied()
+            self.tasks()
+                .get(tid)
+                .and_then(|task| task.robust_list)
                 .unwrap_or(0),
         )
     }
     /// Takes the robust list head of `tid`, as it ends or calls `execve`.
     pub(crate) fn take_robust_list(&self, tid: u32) -> Option<u64> {
-        self.robust_lists
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid)
+        self.tasks().take(tid, |task| task.robust_list.take())
     }
     /// The undo list of `tid`, which it is given now if it has none
     /// (Linux's `get_undo_list`).
     pub(crate) fn sem_undo_list(&self, tid: u32) -> Arc<crate::sem::UndoList> {
         Arc::clone(
-            self.sem_undo
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            self.tasks()
                 .entry(tid)
-                .or_insert_with(crate::sem::UndoList::new),
+                .sem_undo
+                .get_or_insert_with(crate::sem::UndoList::new),
         )
     }
     /// What tells `tid`'s undo list apart, if it has one, without giving it
     /// one (Linux's `sysvsem.undo_list` for `kcmp`).
     pub(crate) fn sem_undo_identity(&self, tid: u32) -> Option<usize> {
-        self.sem_undo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
+        self.tasks()
+            .get(tid)?
+            .sem_undo
+            .as_ref()
             .map(|list| Arc::as_ptr(list) as usize)
     }
     /// Gives `tid` the undo list `list`.
     pub(crate) fn set_sem_undo_list(&self, tid: u32, list: Arc<crate::sem::UndoList>) {
-        self.sem_undo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, list);
+        let old = self.tasks().entry(tid).sem_undo.replace(list);
+        drop(old);
     }
     /// Takes the undo list of `tid`, as it ends or leaves it.
     pub(crate) fn take_sem_undo_list(&self, tid: u32) -> Option<Arc<crate::sem::UndoList>> {
-        self.sem_undo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid)
+        self.tasks().take(tid, |task| task.sem_undo.take())
     }
     /// Thread `tid` of process `pid` leaves its undo list, if it has one,
     /// which the last thread to leave applies (`exit_sem`).
@@ -538,24 +580,21 @@ impl ThreadGroup {
         tid: u32,
         segments: &crate::shm::Segments,
     ) -> Arc<crate::shm::Creator> {
-        let mut creators = self
-            .shm_creators
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let creator = creators.entry(tid).or_insert_with(|| segments.creator());
-        if !creator.of(segments) {
-            *creator = segments.creator();
-        }
-        Arc::clone(creator)
+        let mut tasks = self.tasks();
+        let creator = tasks
+            .entry(tid)
+            .shm_creator
+            .get_or_insert_with(|| segments.creator());
+        let old = (!creator.of(segments)).then(|| std::mem::replace(creator, segments.creator()));
+        let creator = Arc::clone(creator);
+        drop(tasks);
+        drop(old);
+        creator
     }
     /// Thread `tid` leaves the segments it made, as it ends or leaves its
     /// IPC namespace (Linux's `exit_shm`).
     pub(crate) fn leave_shm(&self, tid: u32) {
-        let creator = self
-            .shm_creators
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
+        let creator = self.tasks().take(tid, |task| task.shm_creator.take());
         if let Some(creator) = creator {
             crate::shm::leave(creator);
         }
@@ -565,12 +604,9 @@ impl ThreadGroup {
     /// One the leader still had is left first, as the leader's exit does.
     pub(crate) fn renumber_shm_creator(&self, from: u32, to: u32) {
         let left = {
-            let mut creators = self
-                .shm_creators
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match creators.remove(&from) {
-                Some(creator) => creators.insert(to, creator),
+            let mut tasks = self.tasks();
+            match tasks.take(from, |task| task.shm_creator.take()) {
+                Some(creator) => tasks.entry(to).shm_creator.replace(creator),
                 None => None,
             }
         };
@@ -605,22 +641,19 @@ impl ThreadGroup {
         members.insert(pid, inbox);
         // The new leader has not exited, whatever the old one left.
         self.leader_exit.store(0, Ordering::SeqCst);
+        let mut tasks = self.tasks();
         // The thread that ran execve keeps its nice value as the leader.
-        let mut nice = self.nice.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(value) = nice.remove(&old_tid) {
-            nice.insert(pid, value);
+        if let Some(value) = tasks.take(old_tid, |task| task.nice.take()) {
+            tasks.entry(pid).nice = Some(value);
         }
         // execve waited for the other threads to finish, which dropped their
         // values, so only the PID's value is kept.
-        nice.retain(|&tid, _| tid == pid);
-        drop(nice);
-        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        let own = started.remove(&old_tid);
-        if let Some(at) = own {
-            started.entry(pid).or_insert(at);
+        tasks.take_others(pid, |task| task.nice.take());
+        if let Some(at) = tasks.take(old_tid, |task| task.started.take()) {
+            tasks.entry(pid).started.get_or_insert(at);
         }
-        started.retain(|&tid, _| tid == pid);
-        drop(started);
+        tasks.take_others(pid, |task| task.started.take());
+        drop(tasks);
         // Its counts, which Linux's `de_thread` leaves with the thread as it
         // takes the leader's ID: those the old leader kept stay the
         // process's (`signal->min_flt` and the CPU time) under no thread's.
@@ -638,53 +671,45 @@ impl ThreadGroup {
                 }
             }
         }
-        let mut sched = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(value) = sched.remove(&old_tid) {
-            sched.insert(pid, value);
+        let mut tasks = self.tasks();
+        if let Some(value) = tasks.take(old_tid, |task| task.sched.take()) {
+            tasks.entry(pid).sched = Some(value);
         }
-        sched.retain(|&tid, _| tid == pid);
-        drop(sched);
-        let mut login = self.login.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(value) = login.remove(&old_tid) {
-            login.insert(pid, value);
+        tasks.take_others(pid, |task| task.sched.take());
+        if let Some(value) = tasks.take(old_tid, |task| task.login.take()) {
+            tasks.entry(pid).login = Some(value);
         }
-        login.retain(|&tid, _| tid == pid);
-        drop(login);
+        tasks.take_others(pid, |task| task.login.take());
         // So is the record of the thread that ran it, until it publishes
         // what the new program shows.
-        let mut public = self.public.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(record) = public.remove(&old_tid) {
-            public.insert(pid, record);
+        let mut ended = Vec::new();
+        if let Some(record) = tasks.take(old_tid, |task| task.public.take()) {
+            ended.extend(tasks.entry(pid).public.replace(record));
         }
-        public.retain(|&tid, _| tid == pid);
-        drop(public);
+        ended.extend(tasks.take_others(pid, |task| task.public.take()));
         // The thread that ran it keeps its counts as the leader; the others
         // added theirs to the process's when they ended.
-        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        let (threads, gone) = &mut *io;
-        let kept = threads.remove(&old_tid);
-        for (_, counts) in std::mem::take(threads) {
+        let kept = tasks.take(old_tid, |task| task.io.take());
+        let mut gone = tasks.gone_io;
+        for counts in tasks.take_others(u32::MAX, |task| task.io.take()) {
             gone.add(counts);
         }
+        tasks.gone_io = gone;
         if let Some(counts) = kept {
-            threads.insert(pid, counts);
+            tasks.entry(pid).io = Some(counts);
         }
-        drop(io);
         // A rename of a thread execve ended, which must not name the new
         // program when the thread that ran it takes the leader's TID; that
         // thread took its own at the system call's entry.
-        self.renames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        tasks.take_others(u32::MAX, |task| task.rename.take());
         // So does its CPU mask.
-        let mut affinity = self.affinity.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = affinity.remove(&old_tid);
-        affinity.clear();
+        let kept = tasks.take(old_tid, |task| task.affinity.take());
+        tasks.take_others(u32::MAX, |task| task.affinity.take());
         if let Some(mask) = kept {
-            affinity.insert(pid, mask);
+            tasks.entry(pid).affinity = Some(mask);
         }
-        drop(affinity);
+        drop(tasks);
+        drop(ended);
         // And its memory policy; the new address space has none of its own,
         // and no aio contexts.
         self.numa.exec(old_tid, pid);
@@ -1787,11 +1812,7 @@ impl ThreadGroup {
             self.targets.add(tid, &tif);
         }
         drop(members);
-        self.nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(tid)
-            .or_insert(0);
+        self.tasks().entry(tid).nice.get_or_insert(0);
         if new {
             self.process_inbox
                 .lock()
@@ -1802,29 +1823,17 @@ impl ThreadGroup {
     /// The nice value of thread `tid`, if it has one (a live thread, or the
     /// leader of an unreaped process).
     pub(crate) fn nice(&self, tid: u32) -> Option<i32> {
-        self.nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .copied()
+        self.tasks().get(tid)?.nice
     }
     /// Notes that thread `tid` was made at `at` nanoseconds of the
     /// monotonic clock, unless it was noted already.
     pub(crate) fn set_started(&self, tid: u32, at: u64) {
-        self.started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(tid)
-            .or_insert(at);
+        self.tasks().entry(tid).started.get_or_insert(at);
     }
     /// When thread `tid` was made ([`Self::set_started`]), if it is a live
     /// thread or the leader of an unreaped process.
     pub(crate) fn started(&self, tid: u32) -> Option<u64> {
-        self.started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .copied()
+        self.tasks().get(tid)?.started
     }
     /// The NUMA memory policies ([`crate::mempolicy`]).
     pub(crate) fn numa(&self) -> &crate::mempolicy::Numa {
@@ -1837,10 +1846,9 @@ impl ThreadGroup {
     /// The lowest CPU thread `tid`'s mask allows, which a thread without
     /// `rseq` reports it runs on (`getcpu`).
     pub(crate) fn lowest_cpu(&self, tid: u32) -> u32 {
-        self.affinity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
+        self.tasks()
+            .get(tid)
+            .and_then(|task| task.affinity.as_ref())
             .map_or(0, |set| {
                 set.iter()
                     .enumerate()
@@ -1852,20 +1860,13 @@ impl ThreadGroup {
     }
     /// The CPU mask of thread `tid`, if `sched_setaffinity` gave it one.
     pub(crate) fn affinity(&self, tid: u32) -> Option<Vec<u64>> {
-        self.affinity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .cloned()
+        self.tasks().get(tid)?.affinity.clone()
     }
     /// `sched_setaffinity`'s new mask for thread `tid`: what the thread
     /// counts from now is its new lowest CPU's ([`crate::Usage::moved_to`]),
     /// though it looks the CPU up again only at its next account.
     pub(crate) fn set_affinity(&self, tid: u32, mask: Vec<u64>) {
-        self.affinity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, mask);
+        self.tasks().entry(tid).affinity = Some(mask);
         self.affinity_changes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(usage) = self.last_thread_usage(tid) {
@@ -1878,37 +1879,29 @@ impl ThreadGroup {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     pub(crate) fn set_nice(&self, tid: u32, value: i32) {
-        self.nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, value);
+        self.tasks().entry(tid).nice = Some(value);
     }
     /// `setpriority`'s change: only a thread that still has a value, so one
     /// that exited since it was found is not given one again.
     pub(crate) fn update_nice(&self, tid: u32, value: i32) {
         if let Some(nice) = self
-            .nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .tasks()
+            .by_tid
             .get_mut(&tid)
+            .and_then(|task| task.nice.as_mut())
         {
             *nice = value;
         }
     }
     /// The scheduling attributes of thread `tid`.
     pub(crate) fn sched(&self, tid: u32) -> crate::scheduling::Sched {
-        self.sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .copied()
+        self.tasks()
+            .get(tid)
+            .and_then(|task| task.sched)
             .unwrap_or_default()
     }
     pub(crate) fn set_sched(&self, tid: u32, value: crate::scheduling::Sched) {
-        self.sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, value);
+        self.tasks().entry(tid).sched = Some(value);
     }
     /// Changes the scheduling attributes of thread `tid` with `change`,
     /// which no other change of them comes between.
@@ -1917,72 +1910,54 @@ impl ThreadGroup {
         tid: u32,
         change: impl FnOnce(&mut crate::scheduling::Sched) -> T,
     ) -> T {
-        change(
-            self.sched
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(tid)
-                .or_default(),
-        )
+        change(self.tasks().entry(tid).sched.get_or_insert_default())
     }
     /// The audit login user and session of thread `tid`.
     pub(crate) fn login(&self, tid: u32) -> Login {
-        self.login
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .copied()
+        self.tasks()
+            .get(tid)
+            .and_then(|task| task.login)
             .unwrap_or_default()
     }
     pub(crate) fn set_login(&self, tid: u32, value: Login) {
-        self.login
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, value);
+        self.tasks().entry(tid).login = Some(value);
     }
     /// The bandwidth the group's deadline threads take, but `except`'s.
     pub(crate) fn deadline_bandwidth(&self, except: Option<u32>) -> u64 {
-        self.sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.tasks()
+            .by_tid
             .iter()
             .filter(|&(&tid, _)| Some(tid) != except)
-            .map(|(_, sched)| sched.bandwidth())
+            .filter_map(|(_, task)| task.sched.as_ref())
+            .map(crate::scheduling::Sched::bandwidth)
             .sum()
     }
     /// The nice values of every thread, for `PRIO_PGRP` and `PRIO_USER`.
     pub(crate) fn nices(&self) -> Vec<(u32, i32)> {
-        self.nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.tasks()
+            .by_tid
             .iter()
-            .map(|(&tid, &value)| (tid, value))
+            .filter_map(|(&tid, task)| Some((tid, task.nice?)))
             .collect()
     }
     /// Records what acting on thread `tid` looks at, when its credentials
     /// change or it starts.
     pub(crate) fn set_task_ids(&self, tid: u32, ids: TaskIds) {
-        self.task_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, ids);
+        let old = self.tasks().entry(tid).ids.replace(ids);
+        drop(old);
     }
     /// What acting on thread `tid` of process `pid` looks at: a thread no
     /// longer here counts as the leader, whose credentials a zombie keeps.
     pub(crate) fn task_ids(&self, pid: u32, tid: u32) -> TaskIds {
-        let ids = self.task_ids.lock().unwrap_or_else(PoisonError::into_inner);
-        ids.get(&tid)
-            .or_else(|| ids.get(&pid))
-            .cloned()
-            .unwrap_or_default()
+        let tasks = self.tasks();
+        let ids = |tid| tasks.get(tid).and_then(|task| task.ids.as_ref());
+        ids(tid).or_else(|| ids(pid)).cloned().unwrap_or_default()
     }
     /// Thread `tid`'s namespaces.
     pub(crate) fn namespaces(&self, tid: u32) -> Arc<crate::namespaces::Namespaces> {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .cloned()
+        self.tasks()
+            .get(tid)
+            .and_then(|task| task.namespaces.clone())
             .unwrap_or_else(|| self.first_namespaces.clone())
     }
     /// Thread `tid` no longer holds its mount namespace (Linux's
@@ -1990,30 +1965,34 @@ impl ThreadGroup {
     /// the others, the PID namespace that still numbers it among them, and
     /// takes the first mount namespace in its place.
     pub(crate) fn leave_mount_namespace(&self, tid: u32) {
-        let mut all = self
-            .namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(own) = all.get_mut(&tid) {
-            let mut left = (**own).clone();
-            left.mnt = Arc::clone(&self.first_namespaces.mnt);
-            *own = Arc::new(left);
-        }
+        let mut tasks = self.tasks();
+        let old = tasks
+            .by_tid
+            .get_mut(&tid)
+            .and_then(|task| task.namespaces.as_mut())
+            .map(|own| {
+                let mut left = (**own).clone();
+                left.mnt = Arc::clone(&self.first_namespaces.mnt);
+                std::mem::replace(own, Arc::new(left))
+            });
+        drop(tasks);
+        drop(old);
     }
     pub(crate) fn set_namespaces(&self, tid: u32, namespaces: crate::namespaces::Namespaces) {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, Arc::new(namespaces));
+        let old = self
+            .tasks()
+            .entry(tid)
+            .namespaces
+            .replace(Arc::new(namespaces));
+        drop(old);
     }
     /// After exec, thread `pid` is all there is, with `namespaces`.
     pub(crate) fn reset_namespaces(&self, pid: u32, namespaces: crate::namespaces::Namespaces) {
-        let mut all = self
-            .namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        all.clear();
-        all.insert(pid, Arc::new(namespaces));
+        let mut tasks = self.tasks();
+        let mut old = tasks.take_others(pid, |task| task.namespaces.take());
+        old.extend(tasks.entry(pid).namespaces.replace(Arc::new(namespaces)));
+        drop(tasks);
+        drop(old);
     }
     /// `LANDLOCK_RESTRICT_SELF_TSYNC`: every thread takes `domain`, which
     /// is what acting on them looks at from now on. Returns the number the
@@ -2025,10 +2004,10 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner);
         *sync = domain.clone();
         for ids in self
-            .task_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .tasks()
+            .by_tid
             .values_mut()
+            .filter_map(|task| task.ids.as_mut())
         {
             ids.landlock = domain.clone();
         }
@@ -2130,45 +2109,59 @@ impl ThreadGroup {
             .cloned()
             .unwrap_or_else(|| own.clone())
     }
-    /// Thread `tid` is gone, unless it led process `pid`.
-    fn forget_task_ids(&self, pid: u32, tid: u32) {
-        if tid != pid {
-            self.task_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&tid);
-            let keyrings = self
-                .keyrings
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&tid);
-            drop(keyrings);
-            let namespaces = self
-                .namespaces
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&tid);
-            // Its number goes with it; the leader's waits for the process.
-            if let Some(namespaces) = namespaces {
-                namespaces.pid.leave(tid);
+    /// Thread `tid` of process `pid` is gone: its record goes, but for what
+    /// the leader's zombie keeps (what acting on it looks at, its keyrings,
+    /// its namespaces and what it showed) and, with `nice_stays`, its nice
+    /// value, start, scheduling attributes, login and I/O counts too. Its
+    /// I/O counts that go join the process's, as `__exit_signal` adds them,
+    /// and it leaves its seccomp state.
+    fn forget_thread(&self, pid: u32, tid: u32, nice_stays: bool) {
+        let mut tasks = self.tasks();
+        if !nice_stays {
+            tasks.take(tid, |task| {
+                task.nice = None;
+                task.started = None;
+                task.sched = None;
+                task.login = None;
+                // A rename it did not live to take.
+                task.rename = None;
+                None::<()>
+            });
+            if let Some(counts) = tasks.take(tid, |task| task.io.take()) {
+                tasks.gone_io.add(counts);
             }
+        }
+        let (ids, keyrings, namespaces) = if tid == pid {
+            (None, None, None)
+        } else {
+            (
+                tasks.take(tid, |task| task.ids.take()),
+                tasks.take(tid, |task| task.keyrings.take()),
+                tasks.take(tid, |task| task.namespaces.take()),
+            )
+        };
+        drop(tasks);
+        drop(ids);
+        drop(keyrings);
+        // Its number goes with it; the leader's waits for the process.
+        if let Some(namespaces) = namespaces {
+            namespaces.pid.leave(tid);
+        }
+        self.forget_seccomp(tid);
+        if tid != pid {
+            let public = self.tasks().take(tid, |task| task.public.take());
+            drop(public);
         }
     }
     /// Thread `tid`'s keyrings.
     pub(crate) fn keyrings(&self, tid: u32) -> crate::keys::Keyrings {
-        self.keyrings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .cloned()
+        self.tasks()
+            .get(tid)
+            .and_then(|task| task.keyrings.clone())
             .unwrap_or_default()
     }
     pub(crate) fn set_keyrings(&self, tid: u32, keyrings: crate::keys::Keyrings) {
-        let old = self
-            .keyrings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, keyrings);
+        let old = self.tasks().entry(tid).keyrings.replace(keyrings);
         drop(old);
     }
     /// The thread and keyrings of a group of one thread.
@@ -2185,78 +2178,44 @@ impl ThreadGroup {
     }
     /// After exec, thread `pid`, with `keyrings`, is all there is.
     pub(crate) fn reset_keyrings(&self, pid: u32, keyrings: crate::keys::Keyrings) {
-        let old =
-            std::mem::take(&mut *self.keyrings.lock().unwrap_or_else(PoisonError::into_inner));
+        let old = self
+            .tasks()
+            .take_others(u32::MAX, |task| task.keyrings.take());
         self.set_keyrings(pid, keyrings);
         drop(old);
     }
     /// After exec, thread `pid` is all there is.
     pub(crate) fn reset_task_ids(&self, pid: u32, ids: TaskIds) {
-        let mut all = self.task_ids.lock().unwrap_or_else(PoisonError::into_inner);
-        all.clear();
-        all.insert(pid, ids);
-    }
-    fn forget_nice(&self, tid: u32) {
-        self.nice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
-        self.started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
-        self.sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
-        self.login
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
-        // A rename it did not live to take.
-        self.renames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid);
-        // Its counts join the process's, as `__exit_signal` adds them.
-        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        let (threads, gone) = &mut *io;
-        if let Some(counts) = threads.remove(&tid) {
-            gone.add(counts);
-        }
+        let mut tasks = self.tasks();
+        let mut old = tasks.take_others(pid, |task| task.ids.take());
+        old.extend(tasks.entry(pid).ids.replace(ids));
+        drop(tasks);
+        drop(old);
     }
     /// Counts `io` for thread `tid`.
     pub(crate) fn account_io(&self, tid: u32, io: crate::io_accounting::Io) {
-        self.io
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .entry(tid)
-            .or_default()
-            .add(io);
+        self.tasks().entry(tid).io.get_or_insert_default().add(io);
     }
     /// The counts of thread `tid`, or with `None` of the whole process: its
     /// threads' and those of the threads and reaped children that are gone,
     /// as Linux's `do_io_accounting` sums them.
     pub(crate) fn io(&self, tid: Option<u32>) -> crate::io_accounting::Io {
-        let io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        let (threads, gone) = &*io;
+        let tasks = self.tasks();
         match tid {
-            Some(tid) => threads.get(&tid).copied().unwrap_or_default(),
-            None => threads.values().fold(*gone, |mut sum, &counts| {
-                sum.add(counts);
-                sum
-            }),
+            Some(tid) => tasks.get(tid).and_then(|task| task.io).unwrap_or_default(),
+            None => tasks.by_tid.values().filter_map(|task| task.io).fold(
+                tasks.gone_io,
+                |mut sum, counts| {
+                    sum.add(counts);
+                    sum
+                },
+            ),
         }
     }
     /// Adds the counts of a reaped child, as `wait_task_zombie` adds them
     /// to its parent's.
     pub(crate) fn reaped_io(&self, child: crate::io_accounting::Io) {
-        self.io
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .1
-            .add(child);
+        self.tasks().gone_io.add(child);
     }
     /// Keeps `pages`, the peak resident size of an address space it is
     /// done with, as Linux's `setmax_mm_hiwater_rss` into `signal->maxrss`
@@ -2277,12 +2236,17 @@ impl ThreadGroup {
     /// kept peak, its children's and, while a thread still runs, its address
     /// space's.
     pub(crate) fn waited_peak(&self) -> u64 {
-        let live = self
-            .public
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        // The views are read once the lock is let go of, as no other
+        // record's is needed for them.
+        let views: Vec<_> = self
+            .tasks()
+            .by_tid
             .values()
-            .filter_map(|thread| thread.memory.as_ref()?.resident_pages())
+            .filter_map(|task| task.public.as_ref()?.memory.clone())
+            .collect();
+        let live = views
+            .iter()
+            .filter_map(paludarium_mmu::MemoryView::resident_pages)
             .map(|(peak, _)| peak)
             .max()
             .unwrap_or(0);
@@ -2393,49 +2357,30 @@ impl ThreadGroup {
     }
     /// Publishes what thread `tid` shows in `/proc`.
     pub(crate) fn publish(&self, tid: u32, thread: PublicThread) {
-        self.public
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, thread);
+        let old = self.tasks().entry(tid).public.replace(thread);
+        drop(old);
     }
     /// Renames thread `tid` to `name`, as `/proc` shows it at once and the
     /// thread takes at its next system call or checkpoint ([`Self::take_rename`]).
     /// A thread that is gone is not renamed.
     pub(crate) fn rename(&self, tid: u32, name: [u8; 16]) {
-        let mut public = self.public.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(record) = public.get_mut(&tid) else {
+        let mut tasks = self.tasks();
+        let Some(task) = tasks.by_tid.get_mut(&tid) else {
+            return;
+        };
+        let Some(record) = task.public.as_mut() else {
             return;
         };
         record.name = name;
-        self.renames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tid, name);
+        task.rename = Some(name);
     }
     /// The name a write to `comm` gave thread `tid` since it last looked.
     pub(crate) fn take_rename(&self, tid: u32) -> Option<[u8; 16]> {
-        self.renames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tid)
+        self.tasks().take(tid, |task| task.rename.take())
     }
     /// What thread `tid` last published, if it is here.
     pub(crate) fn public(&self, tid: u32) -> Option<PublicThread> {
-        self.public
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tid)
-            .cloned()
-    }
-    /// Thread `tid` is gone, unless it led process `pid`, whose zombie
-    /// keeps what it showed.
-    fn forget_public(&self, pid: u32, tid: u32) {
-        if tid != pid {
-            self.public
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&tid);
-        }
+        self.tasks().get(tid)?.public.clone()
     }
     /// The registers of live thread `tid`'s last entry into the kernel.
     pub(crate) fn kernel_entry(&self, tid: u32) -> Option<crate::inbox::KernelEntry> {
@@ -2465,11 +2410,12 @@ impl ThreadGroup {
     }
     /// Whether a thread of this group runs in `space`, as it last published.
     pub(crate) fn uses_memory(&self, space: &paludarium_mmu::AddressSpace) -> bool {
-        self.public
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .any(|thread| thread.memory.as_ref().is_some_and(|view| view.is_of(space)))
+        self.tasks().by_tid.values().any(|task| {
+            task.public
+                .as_ref()
+                .and_then(|thread| thread.memory.as_ref())
+                .is_some_and(|view| view.is_of(space))
+        })
     }
     /// Whether another process shares these signal dispositions
     /// (`CLONE_SIGHAND`), as Linux's `sighand->count` above one.
@@ -2505,6 +2451,13 @@ impl ThreadGroup {
     /// and its name keeps the file no longer, so that a removed program
     /// ends (`IN_DELETE_SELF`) before a parent's wait does. No reader sees
     /// the name a zombie keeps.
+    /// The last thread has left: no thread runs the program any more
+    /// ([`Self::release_program`]), and no process uses the address space's
+    /// aio contexts (`exit_aio`).
+    fn last_thread_left(&self) {
+        self.release_program();
+        self.aio.release();
+    }
     pub(crate) fn release_program(&self) {
         self.set_exe_file(None);
         let held = {
@@ -3041,19 +2994,19 @@ impl Kernel {
             self.group.targets.remove(tid);
             members.is_empty()
         };
+        self.leave_ipc(tid);
+        // As in `finish_thread`: no thread left runs the program.
+        if alone {
+            self.group.last_thread_left();
+        }
+        self.group.forget_thread(self.process.pid, tid, false);
+    }
+    /// `exit_sem`, where the last thread sharing the undo list applies it,
+    /// and `exit_shm`, which makes orphans of the segments thread `tid` made.
+    fn leave_ipc(&self, tid: u32) {
         self.group
             .leave_sem_undo_list(tid, self.process.pid, self.wall_seconds());
         self.group.leave_shm(tid);
-        // As in `finish_thread`: no thread left runs the program.
-        if alone {
-            self.group.release_program();
-            // `exit_aio`, once no process uses the address space.
-            self.group.aio().release();
-        }
-        self.group.forget_nice(tid);
-        self.group.forget_task_ids(self.process.pid, tid);
-        self.group.forget_seccomp(tid);
-        self.group.forget_public(self.process.pid, tid);
     }
     /// The time of day in seconds, for System V semaphores' times.
     pub(crate) fn wall_seconds(&self) -> i64 {
@@ -3181,11 +3134,7 @@ impl Kernel {
                 Self::clear_child_tid(&self.group, mem, addr);
             }
         }
-        // exit_sem: the last thread sharing the undo list applies it.
-        self.group
-            .leave_sem_undo_list(thread.tid, self.process.pid, self.wall_seconds());
-        // exit_shm: the segments it made are orphans now.
-        self.group.leave_shm(thread.tid);
+        self.leave_ipc(thread.tid);
         // Its CPU time is told for good, to the perf events that count it
         // and to the wait for its process (`__exit_signal`).
         thread.state.cpu.used.retire();
@@ -3225,8 +3174,7 @@ impl Kernel {
         // of its address space's contexts (`exit_mm`, `exit_aio`), before
         // the exit is told.
         if alone {
-            self.group.release_program();
-            self.group.aio().release();
+            self.group.last_thread_left();
         }
         // `exit_notify`'s `forget_original_parent`: the children it made
         // go to a thread still alive, and learn of it.
@@ -3241,12 +3189,9 @@ impl Kernel {
             self.group.task_ids(self.process.pid, thread.tid),
             alive,
         );
-        if thread.tid != self.process.pid {
-            self.group.forget_nice(thread.tid);
-        }
-        self.group.forget_task_ids(self.process.pid, thread.tid);
-        self.group.forget_seccomp(thread.tid);
-        self.group.forget_public(self.process.pid, thread.tid);
+        // A leader's zombie keeps its nice value, as Linux's does.
+        self.group
+            .forget_thread(self.process.pid, thread.tid, thread.tid == self.process.pid);
     }
     fn clear_child_tid(group: &ThreadGroup, mem: &AddressSpace, addr: u64) {
         if addr != 0 && mem.write(GuestAddr(addr), &0u32.to_le_bytes()).is_ok() {

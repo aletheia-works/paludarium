@@ -758,6 +758,8 @@ mod linux {
         // Ubuntu's AppArmor gives none to one an unprivileged user makes.
         processes_admin => ("admin", "process", root),
         processes_affinity => ("affinity", "process"),
+        // Makes a PID namespace.
+        processes_affinity_reuse => ("affinity-reuse", "process", root),
         processes_alarm_clocks => ("alarm-clocks", "process"),
         processes_anon_reopen => ("anon-reopen", "process"),
         processes_anon_thp_placement => ("anon-thp-placement", "process"),

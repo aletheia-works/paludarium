@@ -2112,9 +2112,9 @@ impl ThreadGroup {
     /// Thread `tid` of process `pid` is gone: its record goes, but for what
     /// the leader's zombie keeps (what acting on it looks at, its keyrings,
     /// its namespaces and what it showed) and, with `nice_stays`, its nice
-    /// value, start, scheduling attributes, login and I/O counts too. Its
-    /// I/O counts that go join the process's, as `__exit_signal` adds them,
-    /// and it leaves its seccomp state.
+    /// value, start, scheduling attributes, CPU mask, login and I/O counts
+    /// too. Its I/O counts that go join the process's, as `__exit_signal`
+    /// adds them, and it leaves its seccomp state.
     fn forget_thread(&self, pid: u32, tid: u32, nice_stays: bool) {
         let mut tasks = self.tasks();
         if !nice_stays {
@@ -2122,6 +2122,8 @@ impl ThreadGroup {
                 task.nice = None;
                 task.started = None;
                 task.sched = None;
+                // Not for a thread that takes its TID again.
+                task.affinity = None;
                 task.login = None;
                 // A rename it did not live to take.
                 task.rename = None;

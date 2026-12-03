@@ -345,6 +345,21 @@ fn clear_child_tid_on_finish() {
     assert_eq!(b, [0; 4]);
     assert_eq!(k.group.active_threads(), 1);
 }
+/// A thread's CPU mask goes with it, so a thread that takes its TID again
+/// does not find it; the leader keeps its own.
+#[test]
+fn an_ending_thread_s_cpu_mask_goes_with_it() {
+    let mut k = kernel();
+    let mut t = thread();
+    let m = memory();
+    let tid = clone(&mut k, &mut t, &m, 0x1310900) as u32;
+    let (mut child, ct) = k.take_child().unwrap();
+    k.group.set_affinity(1, vec![0b10]);
+    child.group.set_affinity(tid, vec![0b1]);
+    child.finish_thread(&ct, &m);
+    assert_eq!(k.group.affinity(tid), None);
+    assert_eq!(k.group.affinity(1), Some(vec![0b10]));
+}
 /// A robust list at `DATA + 0x100` with `entries` at the given addresses, each
 /// followed 8 bytes on by its futex word.
 fn robust_list(m: &AddressSpace, entries: &[u64], pending: u64) -> u64 {

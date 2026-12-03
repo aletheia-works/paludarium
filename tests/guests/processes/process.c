@@ -35278,6 +35278,74 @@ static int pid_max_case(void) {
     return 0;
 }
 
+/* The affinity-reuse case: a thread's CPU mask goes with it. A thread
+   pinned to one CPU exits, and the thread that takes its TID again, made
+   by a thread that never set a mask, has its maker's mask, not the one
+   the gone thread left. A PID namespace of its own whose pid_max is 301
+   has only 300 to give once its numbers wrap. The case runs as root
+   (natively through sudo) to make the namespace. */
+static unsigned long ar_one[16], ar_seen[16];
+static long ar_tid[2];
+static void *ar_pinned(void *unused) {
+    (void)unused;
+    ar_tid[0] = syscall(SYS_sched_setaffinity, 0, sizeof ar_one, ar_one) ? -errno : syscall(SYS_gettid);
+    return NULL;
+}
+static void *ar_later(void *unused) {
+    (void)unused;
+    ar_tid[1] = syscall(SYS_gettid);
+    syscall(SYS_sched_getaffinity, 0, sizeof ar_seen, ar_seen);
+    return NULL;
+}
+static int ar_init(void) {
+    printf("pid_max=%ld\n", pm_write("301"));
+    pid_t kid = 0;
+    for (int i = 0; i < 400 && kid >= 0 && kid < 299; i++) {
+        kid = fork();
+        if (kid == 0) _exit(0);
+        if (kid > 0) waitpid(kid, NULL, 0);
+    }
+    printf("wrapped=%d\n", kid == 299);
+    unsigned long all[16] = {0};
+    syscall(SYS_sched_getaffinity, 0, sizeof all, all);
+    /* The lowest CPU the thread may run on. */
+    for (int i = 0; i < 16 && !ar_one[0]; i++) {
+        if (all[i]) ar_one[i] = all[i] & -all[i];
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, ar_pinned, NULL)) return 2;
+    pthread_join(thread, NULL);
+    printf("pinned=%d\n", ar_tid[0] == 300);
+    /* Its number is free only once the exit that pthread_join waits for
+       has ended. */
+    int made = EAGAIN;
+    for (int i = 0; i < 1000 && made == EAGAIN; i++) {
+        made = pthread_create(&thread, NULL, ar_later, NULL);
+        if (made == EAGAIN) usleep(1000);
+    }
+    if (made) return 3;
+    pthread_join(thread, NULL);
+    printf("reused=%d inherited=%d\n", ar_tid[1] == ar_tid[0], !memcmp(ar_seen, all, sizeof all));
+    fflush(stdout);
+    return 0;
+}
+static int affinity_reuse_case(void) {
+    fflush(stdout);
+    pid_t outer = fork();
+    if (outer == 0) {
+        if (unshare(CLONE_NEWPID)) _exit(90);
+        pid_t init = fork();
+        if (init == 0) _exit(ar_init());
+        int status = 0;
+        waitpid(init, &status, 0);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 99);
+    }
+    int status = 0;
+    waitpid(outer, &status, 0);
+    printf("outer=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
     char path[96];
@@ -49728,6 +49796,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
+    if (!strcmp(mode, "affinity-reuse")) return affinity_reuse_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
     if (!strcmp(mode, "uts-sysctl-poll")) return uts_sysctl_poll_case();

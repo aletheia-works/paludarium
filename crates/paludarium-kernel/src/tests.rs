@@ -9136,6 +9136,21 @@ mod io_uring {
         assert_eq!(max_workers(&mut f, other, at, [0, 0]), (0, [3, 1000]));
     }
 
+    /// An infinite `RLIMIT_NPROC` is -1 as the io-wq's unbound limit, as C's
+    /// `int` takes it, which reads back as 0 and limits nothing.
+    #[test]
+    fn an_infinite_nproc_limit_reads_back_as_no_unbound_workers() {
+        let mut f = fixture();
+        let (limit, at) = (DATA + 0x40, DATA + 0x80);
+        f.mem.write_u64(GuestAddr(limit), u64::MAX).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[6, limit]), 0);
+        let r = ring(&mut f);
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0]), (0, [4, 0]));
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0x7fff_ffff]), (0, [4, 0]));
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0]), (0, [4, 0x7fff_ffff]));
+    }
+
     /// A thread without an io_uring context has no io-wq:
     /// `IORING_REGISTER_IOWQ_MAX_WORKERS` writes zeros, though it sets the
     /// ring's limits, and `IORING_REGISTER_IOWQ_AFF` is `EINVAL`. Its first

@@ -976,7 +976,10 @@ verified.
   (the others give `EINVAL`). No io-wq worker runs: the CPU mask of
   `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
   one the thread's cpuset allows, where Linux refuses a CPU its cpuset
-  leaves out, or one that may be added but is not online (`EINVAL`).
+  leaves out, or one that may be added but is not online (`EINVAL`). The
+  mask is read up to the size of one for the online CPUs, where Linux reads
+  up to the size of one for every CPU that may be added (`nr_cpu_ids`), so
+  a long mask that runs past its mapping may fault there and not here.
   `CLOCK_BOOTTIME` is the monotonic clock, as the machine is never
   suspended. An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs

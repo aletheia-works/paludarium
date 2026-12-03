@@ -10720,7 +10720,6 @@ fn generated_stat_of_last(
     }
     known_stat(c, path, follow)
 }
-/// Whether `d` is a task's `/proc` directory whose task is gone.
 /// The task whose `/proc` directory `path` is in, kept for a working
 /// directory or a root there, as Linux's `fs->pwd` and `fs->root` keep the
 /// dentry and its `struct pid`: the caller's own process directory too.
@@ -10804,6 +10803,7 @@ fn walk_gone_or(at: &[u8], names: &[u8], at_root: bool, named: bool) -> Result<(
         Ok(())
     }
 }
+/// Whether `d` is a task's `/proc` directory whose task is gone.
 fn proc_task_gone(d: &Descriptor) -> bool {
     d.file
         .as_any()

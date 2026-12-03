@@ -36088,6 +36088,146 @@ static int time_offsets_case(void) {
     result("b", reaped(b));
     return 0;
 }
+/* Absolute waits in a time namespace with offsets: an absolute time on the
+   monotonic or boot-time clock is the waiter's clock's, for
+   clock_nanosleep, timer_settime, timerfd_settime and the futex waits. Each
+   wait is to 50 ms from now on the waiter's clock, or to a time past, and a
+   SIGALRM after 3 s ends one that waits on another clock. io_uring's
+   absolute timeouts take the offsets only since Linux 7.1, and the rows
+   show what the CI kernel does. Only whether each ended in time, and how,
+   is compared. */
+static void ow_alarm(int sig) { (void)sig; }
+static long long ow_at(clockid_t id, long long from_now) { return to_clock(id) + from_now; }
+static struct timespec ow_ts(long long ns) {
+    struct timespec ts = {ns / 1000000000LL, ns % 1000000000LL};
+    return ts;
+}
+/* Arms the 3 s guard and gives the start, on the waiter's monotonic clock. */
+static long long ow_start(void) {
+    alarm(3);
+    return to_clock(CLOCK_MONOTONIC);
+}
+/* Whether the wait since `start` ended in under 1.5 s. */
+static int ow_quick(long long start) {
+    int quick = to_clock(CLOCK_MONOTONIC) - start < 1500000000LL;
+    alarm(0);
+    return quick;
+}
+static void ow_sleep(const char *name, clockid_t id, long long from_now) {
+    struct timespec until = ow_ts(ow_at(id, from_now));
+    long long start = ow_start();
+    int r = clock_nanosleep(id, TIMER_ABSTIME, &until, NULL);
+    printf("%s: r=%d quick=%d\n", name, r, ow_quick(start));
+}
+static void ow_timer(const char *name, clockid_t id) {
+    struct sigevent event = {0};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR2;
+    timer_t timer;
+    if (timer_create(id, &event, &timer)) {
+        printf("%s: create errno=%d\n", name, errno);
+        return;
+    }
+    struct itimerspec value = {{0, 0}, ow_ts(ow_at(id, 50000000LL))};
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    long long start = ow_start();
+    int set_r = timer_settime(timer, TIMER_ABSTIME, &value, NULL);
+    struct timespec most = {2, 0};
+    int got = sigtimedwait(&set, NULL, &most);
+    printf("%s: set=%d got=%d quick=%d\n", name, set_r, got, ow_quick(start));
+    timer_delete(timer);
+}
+static void ow_timerfd(const char *name, clockid_t id) {
+    int fd = timerfd_create(id, 0);
+    struct itimerspec value = {{0, 0}, ow_ts(ow_at(id, 50000000LL))};
+    long long start = ow_start();
+    int set_r = timerfd_settime(fd, TFD_TIMER_ABSTIME, &value, NULL);
+    struct pollfd p = {fd, POLLIN, 0};
+    int ready = poll(&p, 1, 2000);
+    printf("%s: set=%d ready=%d quick=%d\n", name, set_r, ready, ow_quick(start));
+    close(fd);
+}
+static void ow_result(const char *name, long r, long long start) {
+    int e = r < 0 ? errno : 0;
+    printf("%s: r=%ld errno=%d quick=%d\n", name, r, e, ow_quick(start));
+}
+static int time_offset_waits_case(void) {
+    struct sigaction action = {0};
+    action.sa_handler = ow_alarm;
+    sigaction(SIGALRM, &action, NULL);
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &usr2, NULL);
+    errno = 0;
+    long made = syscall(SYS_unshare, NS_NEWTIME);
+    printf("unshare=%ld errno=%d set=%ld\n", made, errno, to_put("monotonic 1000 0\nboottime 2000 0\n"));
+    fflush(stdout);
+    pid_t g = child();
+    if (g == 0) {
+        ow_sleep("sleep-monotonic", CLOCK_MONOTONIC, 50000000LL);
+        ow_sleep("sleep-boottime", CLOCK_BOOTTIME, 50000000LL);
+        ow_sleep("sleep-monotonic-past", CLOCK_MONOTONIC, -500000000000LL);
+        ow_sleep("sleep-boottime-past", CLOCK_BOOTTIME, -1500000000000LL);
+        ow_sleep("sleep-realtime", CLOCK_REALTIME, 50000000LL);
+        ow_timer("timer-monotonic", CLOCK_MONOTONIC);
+        ow_timer("timer-boottime", CLOCK_BOOTTIME);
+        ow_timerfd("timerfd-monotonic", CLOCK_MONOTONIC);
+        ow_timerfd("timerfd-boottime", CLOCK_BOOTTIME);
+        static uint32_t word;
+        struct timespec until = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
+        long long start = ow_start();
+        ow_result("futex-bitset", syscall(SYS_futex, &word, 9 | 128, 0, &until, NULL, ~0u), start);
+        until = ow_ts(ow_at(CLOCK_REALTIME, 50000000LL));
+        start = ow_start();
+        ow_result("futex-bitset-realtime",
+                  syscall(SYS_futex, &word, 9 | 128 | 256, 0, &until, NULL, ~0u),
+                  start);
+        /* struct futex_waitv: val, uaddr, flags (FUTEX2_SIZE_U32 |
+           FUTEX2_PRIVATE), reserved. */
+        uint64_t waiter[3] = {0, (uint64_t)(uintptr_t)&word, 2 | 128};
+        until = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
+        start = ow_start();
+        ow_result("futex-waitv", syscall(449, waiter, 1, 0, &until, CLOCK_MONOTONIC), start);
+        until = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
+        start = ow_start();
+        ow_result("futex2-wait", syscall(455, &word, 0, 0xffffffffUL, 2 | 128, &until, CLOCK_MONOTONIC), start);
+        /* io_uring: IORING_OP_TIMEOUT with IORING_TIMEOUT_ABS, then
+           io_uring_enter's IORING_ENTER_ABS_TIMER (with
+           IORING_ENTER_EXT_ARG), each on the monotonic clock. */
+        struct uring ring;
+        if (uring_open(&ring, 4)) {
+            printf("uring: open errno=%d\n", errno);
+        } else {
+            struct timespec when = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
+            unsigned char *sqe = uring_push(&ring, 11, 1);
+            unsigned long addr = (unsigned long)(uintptr_t)&when;
+            unsigned len = 1, flags = 1;
+            memcpy(sqe + 16, &addr, 8);
+            memcpy(sqe + 24, &len, 4);
+            memcpy(sqe + 28, &flags, 4);
+            start = ow_start();
+            ow_result("uring-timeout", uring_enter(ring.fd, 1, 1, 1, NULL, 0), start);
+            uring_reap(&ring, "uring-timeout-cqes");
+            struct {
+                uint64_t sigmask;
+                uint32_t sigmask_size, min_wait;
+                uint64_t ts;
+            } arg = {0, 0, 0, 0};
+            when = ow_ts(ow_at(CLOCK_MONOTONIC, 50000000LL));
+            arg.ts = (uint64_t)(uintptr_t)&when;
+            start = ow_start();
+            ow_result("uring-abs-timer", uring_enter(ring.fd, 0, 1, 1 | 8 | 32, &arg, sizeof arg), start);
+            close(ring.fd);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    result("g", reaped(g));
+    return 0;
+}
 int main(int argc, char **argv) {
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
     if (argc < 3) return 99;
@@ -49214,6 +49354,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "thread-caps-status")) return thread_caps_status_case();
     if (!strcmp(mode, "zombie-ns-links")) return zombie_ns_links_case();
     if (!strcmp(mode, "time-offsets")) return time_offsets_case();
+    if (!strcmp(mode, "time-offset-waits")) return time_offset_waits_case();
     if (!strcmp(mode, "userns-nondumpable-read")) return userns_nondumpable_read_case(self);
     if (!strcmp(mode, "userns-nondumpable-target")) return userns_nondumpable_target();
     if (!strcmp(mode, "userns-nondumpable-stage")) return userns_nondumpable_stage(self);

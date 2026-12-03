@@ -3734,13 +3734,16 @@ impl Kernel {
             // Linux's ktime saturates at KTIME_MAX, as does adding the
             // relative wait of FUTEX_WAIT to now (`ktime_add_safe`).
             let value = ktime(seconds, ns);
-            Some(if op == 0 {
-                self.host
+            // FUTEX_WAIT_BITSET's absolute time on the monotonic clock is
+            // the caller's time namespace's.
+            Some(match op {
+                0 => self
+                    .host
                     .clock(clock)?
                     .saturating_add(value)
-                    .min(i64::MAX as u64)
-            } else {
-                value
+                    .min(i64::MAX as u64),
+                9 => crate::namespaces::host_time(self.time_offsets(thread.tid), 1, value),
+                _ => value,
             })
         } else {
             None
@@ -3821,7 +3824,7 @@ impl Kernel {
         if a[2] != 0 || a[1] == 0 || a[1] > FUTEX_WAITV_MAX || a[0] == 0 {
             return Err(Errno::EINVAL);
         }
-        let (clock, deadline) = self.futex2_deadline(mem, a[3], a[4] as i32)?;
+        let (clock, deadline) = self.futex2_deadline(thread.tid, mem, a[3], a[4] as i32)?;
         let words = futex_words(mem, a[0], a[1])?;
         let waiters = self.group.futexes.register_all(mem, &words)?;
         self.futex_sleep(thread, &waiters, clock, deadline)
@@ -3841,7 +3844,7 @@ impl Kernel {
         if a[1] >> 32 != 0 || a[2] >> 32 != 0 {
             return Err(Errno::EINVAL);
         }
-        let (clock, deadline) = self.futex2_deadline(mem, a[4], a[5] as i32)?;
+        let (clock, deadline) = self.futex2_deadline(thread.tid, mem, a[4], a[5] as i32)?;
         if a[2] == 0 {
             return Err(Errno::EINVAL);
         }
@@ -3856,12 +3859,18 @@ impl Kernel {
         self.futex_sleep(thread, &waiters, clock, deadline)
             .map(|_| 0)
     }
+    /// The offsets of thread `tid`'s time namespace.
+    fn time_offsets(&self, tid: u32) -> (i64, i64) {
+        crate::namespaces::time_offsets(|| self.group.namespaces(tid))
+    }
     /// The absolute timeout of futex2's waits, as Linux's
     /// `futex2_setup_timeout`: none without one, else on `CLOCK_REALTIME`
     /// or `CLOCK_MONOTONIC` (`EINVAL`), read (`EFAULT`) and valid
-    /// (`EINVAL`), saturating at `KTIME_MAX`.
+    /// (`EINVAL`), saturating at `KTIME_MAX`. A monotonic time is thread
+    /// `tid`'s time namespace's.
     fn futex2_deadline(
         &self,
+        tid: u32,
         mem: &AddressSpace,
         timeout: u64,
         clock: i32,
@@ -3882,7 +3891,10 @@ impl Kernel {
         if seconds < 0 || !(0..1_000_000_000).contains(&ns) {
             return Err(Errno::EINVAL);
         }
-        Ok((clock, Some(ktime(seconds, ns))))
+        let value = ktime(seconds, ns);
+        let id = if clock == ClockId::Monotonic { 1 } else { 0 };
+        let value = crate::namespaces::host_time(self.time_offsets(tid), id, value);
+        Ok((clock, Some(value)))
     }
     /// Sleeps until one of `waiters`, which share a token, is woken, giving
     /// its index (the last one woken, as Linux's `futex_unqueue_multiple`

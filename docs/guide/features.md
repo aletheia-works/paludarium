@@ -3226,7 +3226,10 @@ kernel.
   moved by its namespace's offsets, and so do `/proc/uptime`, `sysinfo`'s
   uptime and the start times in `/proc/<pid>/stat` it reads, with the boot
   time in `/proc/stat` (`btime`) as much earlier; the
-  real-time clock does not move. `clone` refuses
+  real-time clock does not move. An absolute time on those clocks is the
+  waiter's too, for `clock_nanosleep`, `timer_settime`, `timerfd_settime`,
+  `FUTEX_WAIT_BITSET`, `futex_waitv` and futex2's `futex_wait`: the wait
+  ends when the waiter's clock reaches it. `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as

@@ -1172,6 +1172,8 @@ mod linux {
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),
         processes_time_calls => ("time-calls", "process"),
+        // Makes a time namespace with offsets and waits to absolute times in it.
+        processes_time_offset_waits => ("time-offset-waits", "process", root),
         // Makes time namespaces, and its writes depend on CAP_SYS_TIME.
         processes_time_offsets => ("time-offsets", "process", root),
         processes_time_set => ("time-set", "process"),

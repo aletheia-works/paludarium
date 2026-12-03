@@ -605,12 +605,11 @@ fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
 /// to any other clock, as Linux's `timens_add_monotonic` and
 /// `timens_add_boottime` (`CLOCK_REALTIME` is the system's).
 fn time_offset(c: &Context<'_>, id: u64) -> i64 {
-    let (monotonic, boottime) = crate::namespaces::time_offsets(|| c.group.namespaces(c.tid));
-    match id as u32 as i32 {
-        1 | 4 | 6 => monotonic,
-        7 | 9 => boottime,
-        _ => 0,
-    }
+    crate::namespaces::clock_offset(time_offsets(c), id as u32 as i32)
+}
+/// The offsets of the calling thread's time namespace.
+pub(crate) fn time_offsets(c: &Context<'_>) -> (i64, i64) {
+    crate::namespaces::time_offsets(|| c.group.namespaces(c.tid))
 }
 /// The boot-time offset of the calling thread's time namespace, which
 /// `/proc/uptime`, `sysinfo` and the start times of `/proc/<pid>/stat` add.
@@ -929,7 +928,16 @@ fn sys_clock_getres(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Err(e) => err(e),
     }
 }
-fn sleep(c: &mut Context<'_>, clock: SleepClock, absolute: bool, req: u64, rem: u64) -> Outcome {
+/// A sleep on `clock` for the request at `req`, or, `absolute`, until it:
+/// an absolute time on clock `id` is the caller's time namespace's
+/// ([`crate::namespaces::host_time`]).
+fn sleep(
+    c: &mut Context<'_>,
+    clock: SleepClock,
+    (id, absolute): (i32, bool),
+    req: u64,
+    rem: u64,
+) -> Outcome {
     let request = match read_timespec(c.mem, req) {
         Ok(t) => t,
         Err(e) => return err(e),
@@ -939,7 +947,7 @@ fn sleep(c: &mut Context<'_>, clock: SleepClock, absolute: bool, req: u64, rem: 
         Err(e) => return err(e),
     };
     let deadline = if absolute {
-        request
+        crate::namespaces::host_time(time_offsets(c), id, request)
     } else {
         now.saturating_add(request).min(i64::MAX as u64)
     };
@@ -1569,6 +1577,7 @@ fn set_cpu_timer(
 /// Linux's `common_timer_set`, it looks at no flag but `TIMER_ABSTIME`, takes
 /// the value and the interval up to `KTIME_MAX`, and a relative expiry past
 /// it stops there (`ktime_add_safe`), on the monotonic clock for both clocks.
+/// An absolute expiry is on the caller's time namespace's clock.
 fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
         if a[2] == 0 {
@@ -1601,6 +1610,7 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             }
             return Ok(0);
         }
+        let offsets = time_offsets(c);
         let old = c.group.with_timers(c.process, |timers| {
             let timer = timers.get_mut(timer_id(a[0]))?;
             let old = timer_state(timer, mono);
@@ -1611,7 +1621,8 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             };
             timer.deadline = (value != 0).then(|| {
                 let delay = if a[1] & TIMER_ABSTIME != 0 {
-                    value.saturating_sub(now)
+                    crate::namespaces::host_time(offsets, timer.shown.clock, value)
+                        .saturating_sub(now)
                 } else {
                     value.min((i64::MAX as u64).saturating_sub(mono))
                 };
@@ -1800,7 +1811,13 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 
 fn sys_nanosleep(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    sleep(c, SleepClock::Host(ClockId::Monotonic), false, a[0], a[1])
+    sleep(
+        c,
+        SleepClock::Host(ClockId::Monotonic),
+        (1, false),
+        a[0],
+        a[1],
+    )
 }
 /// A sleep on a CPU clock named by a negative ID, as Linux's
 /// `posix_cpu_nsleep` checks it: the request is read first, then the
@@ -1823,7 +1840,7 @@ fn cpu_sleep(c: &mut Context<'_>, id: i32, a: [u64; 6]) -> Outcome {
         },
         _ => return err(Errno::EINVAL),
     };
-    sleep(c, clock, a[1] & 1 != 0, a[2], a[3])
+    sleep(c, clock, (a[0] as u32 as i32, a[1] & 1 != 0), a[2], a[3])
 }
 /// `clock_nanosleep(clock, flags, request, remain)`: on the clocks
 /// [`timer_clock`] gives, looking at no flag but `TIMER_ABSTIME` (an alarm
@@ -1859,7 +1876,7 @@ fn sys_clock_nanosleep(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             return err(e);
         }
     }
-    sleep(c, clock, a[1] & 1 != 0, a[2], a[3])
+    sleep(c, clock, (a[0] as u32 as i32, a[1] & 1 != 0), a[2], a[3])
 }
 fn sys_rt_sigreturn(c: &mut Context<'_>, _a: [u64; 6]) -> Outcome {
     match signals::restore(c.process, c.cpu, c.mem) {

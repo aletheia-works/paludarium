@@ -2875,7 +2875,8 @@ mod namespaces {
     /// `/proc/self/timens_offsets` sets the offsets of the time namespace
     /// children take until a task enters it: a fork in it reads its
     /// monotonic and boot-time clocks moved by them, and the real-time
-    /// clock not; the caller's own clocks stay. Its uptime moves too.
+    /// clock not; the caller's own clocks stay. Its uptime moves too, and
+    /// an absolute time it sets a timer to is on its clocks.
     #[test]
     fn a_new_time_namespace_s_offsets_move_its_clocks_once_set() {
         let (mut k, mut t, m) = setup();
@@ -3008,6 +3009,52 @@ mod namespaces {
         assert!((0..second).contains(&child_real), "{child_real}");
         // The caller's own clocks stay.
         assert!(clock(&mut k, &mut t, 1) - mono < second);
+        // An absolute time on its clocks is the child's: 5 s from its now
+        // is 5 s left, for a timer file and a POSIX timer.
+        let left = || {
+            let s = m.read_u64(GuestAddr(DATA + 2560 + 16)).unwrap();
+            let ns = m.read_u64(GuestAddr(DATA + 2560 + 24)).unwrap();
+            i128::from(s) * 1_000_000_000 + i128::from(ns)
+        };
+        let at = |k: &mut Kernel, t: &mut Thread, id: u64| {
+            let then = clock(k, t, id) + 5 * second;
+            m.write(GuestAddr(DATA + 2560), &[0; 32]).unwrap();
+            m.write_u64(GuestAddr(DATA + 2560 + 16), (then / second) as u64)
+                .unwrap();
+            m.write_u64(GuestAddr(DATA + 2560 + 24), (then % second) as u64)
+                .unwrap();
+        };
+        for id in [1, 7] {
+            let fd = syscall(&mut child, &mut ct, &m, 283, [id, 0, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{}", fd as i64);
+            at(&mut child, &mut ct, id);
+            let set = [fd, 1, DATA + 2560, 0, 0, 0];
+            assert_eq!(syscall(&mut child, &mut ct, &m, 286, set), 0);
+            let get = [fd, DATA + 2560, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut child, &mut ct, &m, 287, get), 0);
+            let remaining = left();
+            assert!(
+                (4 * second..=5 * second).contains(&remaining),
+                "{id}: {remaining}"
+            );
+            syscall(&mut child, &mut ct, &m, 3, [fd, 0, 0, 0, 0, 0]);
+            // timer_create with no sigevent, then timer_settime and
+            // timer_gettime.
+            let made = [id, 0, DATA + 2600, 0, 0, 0];
+            assert_eq!(syscall(&mut child, &mut ct, &m, 222, made), 0);
+            let timer = m.read_u64(GuestAddr(DATA + 2600)).unwrap() as u32 as u64;
+            at(&mut child, &mut ct, id);
+            let set = [timer, 1, DATA + 2560, 0, 0, 0];
+            assert_eq!(syscall(&mut child, &mut ct, &m, 223, set), 0);
+            let get = [timer, DATA + 2560, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut child, &mut ct, &m, 224, get), 0);
+            let remaining = left();
+            assert!(
+                (4 * second..=5 * second).contains(&remaining),
+                "{id}: {remaining}"
+            );
+            syscall(&mut child, &mut ct, &m, 226, [timer, 0, 0, 0, 0, 0]);
+        }
         // A task has entered it: no more writes.
         assert_eq!(
             file(&mut k, &mut t, Some(written)),

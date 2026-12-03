@@ -2760,7 +2760,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （coarse と raw も）と起動時刻の時計は、その名前空間のオフセットだけ動き、そのタスクが読む
   `/proc/uptime`、`sysinfo` の稼働時間、`/proc/<pid>/stat` の開始時刻も同じで、`/proc/stat` の
   起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
-  動きません。`clone` は、Linux と同じく
+  動きません。それらの時計での絶対時刻も待つ側の時計のもので、`clock_nanosleep`、
+  `timer_settime`、`timerfd_settime`、`FUTEX_WAIT_BITSET`、`futex_waitv`、futex2 の
+  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。`clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の

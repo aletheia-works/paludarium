@@ -85,7 +85,8 @@ fn as_timer(file: &Arc<dyn FileHandle>) -> &TimerFile {
 
 /// `timerfd_settime(fd, flags, new, old)`, in Linux's order: read `new`, check
 /// the flags and times, find the timer, set it (clearing its count), then
-/// write the old setting out.
+/// write the old setting out. An absolute time is on the caller's time
+/// namespace's clock.
 fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let [i_sec, i_nsec, v_sec, v_nsec] = read_words::<4>(c.mem, a[2])?;
     if a[1] as u32 as u64 & !(TIMER_ABSTIME | TIMER_CANCEL_ON_SET) != 0 {
@@ -95,6 +96,7 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = timer(c, a[0])?;
     let timer = as_timer(&file);
     let now = timer.host.clock(timer.clock)?;
+    let offsets = crate::syscalls::time_offsets(c);
     let old = {
         let mut state = timer.lock(now);
         let old = state.setting(now);
@@ -102,7 +104,7 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         state.expired = None;
         state.deadline = (value != 0).then(|| {
             if a[1] & TIMER_ABSTIME != 0 {
-                value
+                crate::namespaces::host_time(offsets, timer.clockid, value)
             } else {
                 now.saturating_add(value).min(KTIME_MAX)
             }

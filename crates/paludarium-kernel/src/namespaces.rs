@@ -259,6 +259,25 @@ pub(crate) fn time_offsets(namespaces: impl FnOnce() -> Arc<Namespaces>) -> (i64
         (0, 0)
     }
 }
+/// The offset of `offsets` that a time namespace adds to clock `id`, a
+/// `clockid_t`: the monotonic one to `CLOCK_MONOTONIC`, `_RAW` and
+/// `_COARSE`, the boot-time one to `CLOCK_BOOTTIME` and `_ALARM`, and none
+/// to any other clock (`CLOCK_REALTIME` is the system's).
+pub(crate) fn clock_offset((monotonic, boottime): (i64, i64), id: i32) -> i64 {
+    match id {
+        1 | 4 | 6 => monotonic,
+        7 | 9 => boottime,
+        _ => 0,
+    }
+}
+/// `value`, an absolute time on clock `id` as a task of a time namespace
+/// with `offsets` reads it, as the first namespace's clock reads it:
+/// earlier by the clock's offset, from 0 up to `KTIME_MAX`. A wait to it
+/// ends when the task's clock reaches it, as on Linux.
+pub(crate) fn host_time(offsets: (i64, i64), id: i32, value: u64) -> u64 {
+    let moved = i128::from(value) - i128::from(clock_offset(offsets, id));
+    moved.clamp(0, i128::from(i64::MAX)) as u64
+}
 /// What the sockets of a nested network namespace are in: its own network,
 /// and its abstract socket names once a socket looks for them. The first
 /// namespace has none, and its sockets are in the session's.

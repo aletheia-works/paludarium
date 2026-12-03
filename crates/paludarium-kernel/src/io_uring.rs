@@ -72,6 +72,7 @@ mod net;
 mod poll;
 mod register;
 mod waitid;
+mod workers;
 pub(crate) use register::Restrictions;
 mod splice;
 mod timeout;
@@ -481,6 +482,10 @@ pub(crate) struct Ring {
     posted: std::sync::atomic::AtomicU64,
     /// The eventfd `IORING_REGISTER_EVENTFD` registered (`ctx->io_ev_fd`).
     eventfd: Mutex<Option<RingEventfd>>,
+    /// Which ring it is, for the threads' contexts that name it.
+    id: u64,
+    /// Its threads' io-wqs' limits ([`workers`]).
+    workers: Mutex<workers::RingWorkers>,
     /// Its own anonymous inode's status (`anon_inode_create_getfile`).
     stat: FileStat,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
@@ -513,10 +518,10 @@ pub(crate) struct TaskWork {
     /// The thread exited (`PF_EXITING`): work added from then on runs at
     /// once as Linux's `io_fallback_tw` runs it ([`run_terminated`]).
     exited: bool,
-    /// The thread has an io_uring context (`current->io_uring`), which
-    /// making a ring, submitting to one or registering a ring descriptor
-    /// gives it, neither `fork` nor `clone` copies, and `execve` takes away.
-    context: bool,
+    /// The thread's io_uring context (`current->io_uring`), which making a
+    /// ring, submitting to one or registering a ring descriptor gives it,
+    /// neither `fork` nor `clone` copies, and `execve` takes away.
+    context: Option<workers::TaskContext>,
     /// The rings it registered (`tctx->registered_rings`,
     /// `IORING_REGISTER_RING_FDS`), which `io_uring_enter` and
     /// `io_uring_register` find by index with `IORING_ENTER_REGISTERED_RING`
@@ -3222,7 +3227,7 @@ fn live_rings(polls: &Polls) -> Vec<Arc<dyn FileHandle>> {
 /// context goes (`__io_uring_free`).
 pub(crate) fn exec_task(c: &mut Context<'_>) {
     cancel_all_task(c);
-    c.inbox.task_work().context = false;
+    c.inbox.task_work().context = None;
 }
 
 /// `io_uring_cancel_generic` with `cancel_all`, which `execve` and a whole
@@ -4063,15 +4068,16 @@ fn ring_file(c: &Context<'_>, fd: u64, registered: bool) -> Result<Arc<dyn FileH
         return ring_of(c, fd);
     }
     let task = c.inbox.task_work();
-    if !task.context || fd as u32 >= RINGFD_REG_MAX {
+    if task.context.is_none() || fd as u32 >= RINGFD_REG_MAX {
         return Err(Errno::EINVAL);
     }
     task.rings[fd as u32 as usize].clone().ok_or(Errno::EBADF)
 }
 
-/// Gives the running thread an io_uring context (`__io_uring_add_tctx_node`).
-fn give_context(c: &Context<'_>) {
-    c.inbox.task_work().context = true;
+/// Gives the running thread an io_uring context for `ring`
+/// (`__io_uring_add_tctx_node`, [`workers::add_task`]).
+fn give_context(c: &Context<'_>, ring: &Ring) {
+    workers::add_task(c, ring);
 }
 
 /// `IORING_REGISTER_RING_FDS`, as Linux's `io_ringfd_register`: 1 to 16
@@ -4083,11 +4089,11 @@ fn give_context(c: &Context<'_>) {
 /// slot as its `offset` (`EFAULT` after what fits, which lets go of the
 /// slot). It gives how many it registered, or the
 /// first one's error.
-fn register_ring_fds(c: &Context<'_>, arg: u64, count: u32) -> Result<u64, Errno> {
+fn register_ring_fds(c: &Context<'_>, ring: &Ring, arg: u64, count: u32) -> Result<u64, Errno> {
     if count == 0 || count > RINGFD_REG_MAX {
         return Err(Errno::EINVAL);
     }
-    give_context(c);
+    give_context(c, ring);
     let mut done = 0;
     let failed = (|| -> Result<(), Errno> {
         while done < count {
@@ -4141,7 +4147,7 @@ fn unregister_ring_fds(c: &Context<'_>, arg: u64, count: u32) -> Result<u64, Err
     if count == 0 || count > RINGFD_REG_MAX {
         return Err(Errno::EINVAL);
     }
-    if !c.inbox.task_work().context {
+    if c.inbox.task_work().context.is_none() {
         return Ok(0);
     }
     let mut done = 0;
@@ -4321,6 +4327,11 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         hub: Arc::clone(&c.files.readiness),
         posted: std::sync::atomic::AtomicU64::new(0),
         eventfd: Mutex::default(),
+        id: {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        },
+        workers: Mutex::default(),
     };
     ring.store_u32(SQ_RING_MASK, sq_entries - 1);
     ring.store_u32(CQ_RING_MASK, cq_entries - 1);
@@ -4377,10 +4388,9 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(Arc::downgrade(&file));
-    let fd = c.files.install(file, true, c.group.nofile())?;
-    // `io_uring_create` gives its thread a context.
-    give_context(c);
-    Ok(fd)
+    // `io_uring_create` gives its thread a context, then a descriptor.
+    give_context(c, downcast(&file)?);
+    c.files.install(file, true, c.group.nofile())
 }
 
 /// Zeroed pages the kernel gives for `len` bytes, which a mapping of the
@@ -4423,7 +4433,7 @@ fn enter(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         if ring.others(c.processes.task_ref(c.tid)) {
             return Err(EEXIST);
         }
-        give_context(c);
+        give_context(c, ring);
         {
             let _submitting = ring.submitting();
             ring.flush(&mut ring.state());
@@ -4682,8 +4692,9 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// `IORING_REGISTER_PROBE`, the buffers' and the files' registrations, the
 /// files' tagged registrations, updates and allocation range, the rings of
 /// buffers' registrations and status, `IORING_REGISTER_SYNC_CANCEL`, the
-/// ring descriptors' registrations, the personalities, the restrictions and
-/// `IORING_REGISTER_ENABLE_RINGS`; every other operation gives `EINVAL`.
+/// ring descriptors' registrations, the personalities, the restrictions,
+/// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits and
+/// `IORING_REGISTER_CLOCK`; every other operation gives `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -4790,7 +4801,15 @@ fn run_registration(
         REGISTER_PBUF_STATUS => pbuf_status(c, ring, a[2]),
         REGISTER_SYNC_CANCEL if a[2] == 0 || a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_SYNC_CANCEL => sync_cancel(c, ring, a[2]),
-        REGISTER_RING_FDS => register_ring_fds(c, a[2], a[3] as u32),
+        REGISTER_RING_FDS => register_ring_fds(c, ring, a[2], a[3] as u32),
+        workers::REGISTER_IOWQ_AFF if a[2] == 0 || a[3] as u32 == 0 => Err(Errno::EINVAL),
+        workers::REGISTER_IOWQ_AFF => workers::register_affinity(c, a[2], a[3] as u32),
+        workers::UNREGISTER_IOWQ_AFF if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
+        workers::UNREGISTER_IOWQ_AFF => workers::unregister_affinity(c),
+        workers::REGISTER_IOWQ_MAX_WORKERS if a[2] == 0 || a[3] as u32 != 2 => Err(Errno::EINVAL),
+        workers::REGISTER_IOWQ_MAX_WORKERS => workers::register_max_workers(c, ring, a[2]),
+        workers::REGISTER_CLOCK if a[2] == 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
+        workers::REGISTER_CLOCK => workers::register_clock(c, a[2]),
         REGISTER_EVENTFD | REGISTER_EVENTFD_ASYNC if a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_EVENTFD => register_eventfd(c, ring, a[2], false),
         REGISTER_EVENTFD_ASYNC => register_eventfd(c, ring, a[2], true),

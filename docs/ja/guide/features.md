@@ -2213,6 +2213,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EINVAL`）、`execve` とスレッドの終わりはすべてを空にし（`io_uring_unreg_ringfd`）、
   文脈もなくします。
 
+- スレッドの io_uring の文脈には、Linux 7.0 の `io_init_wq_offload` と同じく io-wq が付き、
+  プログラムが読めるところを保ちます。上限は、束縛されたワーカーが最初のリングの投入エントリー数
+  （CPU 1 つあたり 4 のほうが少なければそれ）、束縛されないワーカーが `RLIMIT_NPROC` から始まり、
+  スレッドのどのリングも同じものを使います。`IORING_REGISTER_IOWQ_MAX_WORKERS` は 2 つの上限を
+  取り（ほかの数は `EINVAL`、`EFAULT`）、どちらも `INT_MAX` 以下です（`EINVAL`）。0 でない
+  ものはリングとスレッドの上限になり（`RLIMIT_NPROC` まで）、スレッドの前の上限を書き戻します
+  （`EFAULT` でも上限は変わります）。io-wq のないスレッドは 0 を書きます。そのあと、リングを
+  使ったスレッドはどれもリングの上限を取り、あとで使うスレッドも io-wq を持つときに取ります。
+  `IORING_REGISTER_IOWQ_AFF` は CPU マスクを、マスクの大きさまで読み（ないときは `EINVAL`、
+  `EFAULT`）、`IORING_UNREGISTER_IOWQ_AFF` はそれを戻します（引数があれば `EINVAL`）。
+  io-wq のないスレッドでは、どちらも `EINVAL` です。`IORING_REGISTER_CLOCK` は、リングの待ちに
+  `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取ります（ほかの時計、予約した欄、引数の数は
+  `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
+
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
   なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。

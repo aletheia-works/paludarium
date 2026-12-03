@@ -778,7 +778,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_PERSONALITY`、`IORING_REGISTER_RESTRICTIONS`、
   `IORING_REGISTER_ENABLE_RINGS`、`IORING_REGISTER_RING_FDS`、
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
-  `IORING_UNREGISTER_EVENTFD` だけです（ほかは `EINVAL`）。`IORING_REGISTER_EVENTFD_ASYNC` で
+  `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
+  `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK` だけです（ほかは `EINVAL`）。
+  io-wq のワーカーは動きません。`IORING_REGISTER_IOWQ_AFF` の CPU マスクは読むだけで保たず、
+  どの CPU もスレッドの cpuset が許すものとみなします。Linux は cpuset が外す CPU や、
+  追加できてもオンラインでない CPU を断ります（`EINVAL`）。マシンが休止しないので、
+  `CLOCK_BOOTTIME` は単調時計です。`IORING_REGISTER_EVENTFD_ASYNC` で
   登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
   多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた

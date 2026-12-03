@@ -970,8 +970,15 @@ verified.
   `IORING_REGISTER_PERSONALITY`, `IORING_UNREGISTER_PERSONALITY`,
   `IORING_REGISTER_RESTRICTIONS`, `IORING_REGISTER_ENABLE_RINGS`,
   `IORING_REGISTER_RING_FDS`, `IORING_UNREGISTER_RING_FDS`,
-  `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC` and `IORING_UNREGISTER_EVENTFD`
-  (the others give `EINVAL`). An eventfd registered with
+  `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC`, `IORING_UNREGISTER_EVENTFD`,
+  `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
+  `IORING_REGISTER_IOWQ_MAX_WORKERS` and `IORING_REGISTER_CLOCK`
+  (the others give `EINVAL`). No io-wq worker runs: the CPU mask of
+  `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
+  one the thread's cpuset allows, where Linux refuses a CPU its cpuset
+  leaves out, or one that may be added but is not online (`EINVAL`).
+  `CLOCK_BOOTTIME` is the monotonic clock, as the machine is never
+  suspended. An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as those of
   most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for

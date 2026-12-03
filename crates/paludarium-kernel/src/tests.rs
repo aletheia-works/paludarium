@@ -9065,6 +9065,190 @@ mod io_uring {
         assert_eq!(f.ret(426, &[3, 0, 0, 1 << 4]), errno(Errno::EBADF));
     }
 
+    const IOWQ_AFF: u64 = 17;
+    const UNIOWQ_AFF: u64 = 18;
+    const IOWQ_MAX_WORKERS: u64 = 19;
+    const CLOCK: u64 = 29;
+
+    /// `IORING_REGISTER_IOWQ_MAX_WORKERS` of `ring` with `new`, from `at`:
+    /// its result and the limits it wrote back.
+    fn max_workers(f: &mut Fixture, ring: u64, at: u64, new: [u32; 2]) -> (u64, [u32; 2]) {
+        f.mem.write(GuestAddr(at), &new[0].to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 4), &new[1].to_le_bytes())
+            .unwrap();
+        let result = f.ret(427, &[ring, IOWQ_MAX_WORKERS, at, 2]);
+        (result, [u32_at(f, at), u32_at(f, at + 4)])
+    }
+
+    /// A thread's io-wq comes with its io_uring context, as Linux 7.0's
+    /// `io_init_wq_offload` makes it: at most the first ring's submission
+    /// entries (or four for each CPU) bound workers and `RLIMIT_NPROC`
+    /// unbound ones. `IORING_REGISTER_IOWQ_MAX_WORKERS` gives its old
+    /// limits and sets each nonzero new one, no more than `RLIMIT_NPROC`;
+    /// the thread's other rings share it.
+    #[test]
+    fn io_wq_limits_are_the_thread_s_and_kept_as_linux_7_0_keeps_them() {
+        let mut f = fixture();
+        let (limit, at) = (DATA + 0x40, DATA + 0x80);
+        f.mem.write_u64(GuestAddr(limit), 1000).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), 4096).unwrap();
+        assert_eq!(f.ret(160, &[6, limit]), 0); // setrlimit(NPROC)
+        let r = ring(&mut f);
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0]), (0, [4, 1000]));
+        // The call's checks.
+        assert_eq!(
+            f.ret(427, &[r.fd, IOWQ_MAX_WORKERS, 0, 2]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            f.ret(427, &[r.fd, IOWQ_MAX_WORKERS, at, 1]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            f.ret(427, &[r.fd, IOWQ_MAX_WORKERS, 0x10, 2]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(
+            max_workers(&mut f, r.fd, at, [0x8000_0000, 0]).0,
+            errno(Errno::EINVAL)
+        );
+        // More than RLIMIT_NPROC is RLIMIT_NPROC.
+        assert_eq!(max_workers(&mut f, r.fd, at, [2, 5000]), (0, [4, 1000]));
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0]), (0, [2, 1000]));
+        // A write back that faults is EFAULT, with the limits set.
+        let page = DATA + 0x1000;
+        f.mem.write(GuestAddr(page), &3u32.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(page + 4), &0u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(10, &[page, 4096, 1]), 0);
+        assert_eq!(
+            f.ret(427, &[r.fd, IOWQ_MAX_WORKERS, page, 2]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(f.ret(10, &[page, 4096, 3]), 0);
+        assert_eq!(max_workers(&mut f, r.fd, at, [0, 0]), (0, [3, 1000]));
+        // Another ring of the thread's shares its io-wq.
+        let p = params(&mut f, 0);
+        let other = f.ret(425, &[1, p]);
+        assert!(other < 1024, "{other:#x}");
+        assert_eq!(max_workers(&mut f, other, at, [0, 0]), (0, [3, 1000]));
+    }
+
+    /// A thread without an io_uring context has no io-wq:
+    /// `IORING_REGISTER_IOWQ_MAX_WORKERS` writes zeros, though it sets the
+    /// ring's limits, and `IORING_REGISTER_IOWQ_AFF` is `EINVAL`. Its first
+    /// submission gives it one, with the ring's limits, and a later call of
+    /// another thread sets them again for each thread that used the ring.
+    #[test]
+    fn a_ring_s_io_wq_limits_reach_each_thread_that_used_it() {
+        let mut f = fixture();
+        let (limit, at, mask) = (DATA + 0x40, DATA + 0x80, DATA + 0xc0);
+        f.mem.write_u64(GuestAddr(limit), 1000).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), 4096).unwrap();
+        assert_eq!(f.ret(160, &[6, limit]), 0);
+        let r = ring(&mut f);
+        assert_eq!(max_workers(&mut f, r.fd, at, [3, 0]), (0, [4, 1000]));
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &nop(5, 0, 0, 0, 0));
+        f.ret(57, &[0; 6]);
+        let (mut child, mut thread) = f.kernel.take_child().unwrap();
+        let memory = child.take_spawn_memory().unwrap();
+        let mut call = |child: &mut Kernel, number: u64, args: [u64; 4]| {
+            thread.cpu.gpr[reg::RAX] = number;
+            for (r, v) in [reg::RDI, reg::RSI, reg::RDX, reg::R10].iter().zip(args) {
+                thread.cpu.gpr[*r] = v;
+            }
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            assert_eq!(child.handle(&mut thread, &memory, reason), Next::Resume);
+            thread.cpu.gpr[reg::RAX]
+        };
+        let limits = |at: u64| {
+            let mut b = [0u8; 8];
+            memory.read(GuestAddr(at), &mut b).unwrap();
+            [
+                u32::from_le_bytes(b[..4].try_into().unwrap()),
+                u32::from_le_bytes(b[4..].try_into().unwrap()),
+            ]
+        };
+        memory.write(GuestAddr(at), &[0; 8]).unwrap();
+        memory.write(GuestAddr(mask), &[1; 8]).unwrap();
+        // The forked child has no context.
+        assert_eq!(call(&mut child, 427, [r.fd, IOWQ_MAX_WORKERS, at, 2]), 0);
+        assert_eq!(limits(at), [0, 0]);
+        assert_eq!(
+            call(&mut child, 427, [r.fd, IOWQ_AFF, mask, 8]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            call(&mut child, 427, [r.fd, UNIOWQ_AFF, 0, 0]),
+            errno(Errno::EINVAL)
+        );
+        // Its submission gives it one, with the ring's limits.
+        assert_eq!(call(&mut child, 426, [r.fd, 1, 0, 0]), 1);
+        assert_eq!(call(&mut child, 427, [r.fd, IOWQ_MAX_WORKERS, at, 2]), 0);
+        assert_eq!(limits(at), [3, 1000]);
+        assert_eq!(call(&mut child, 427, [r.fd, IOWQ_AFF, mask, 8]), 0);
+        // The parent's call sets them for the child too.
+        assert_eq!(max_workers(&mut f, r.fd, at, [1, 7]), (0, [3, 1000]));
+        memory.write(GuestAddr(at), &[0; 8]).unwrap();
+        assert_eq!(call(&mut child, 427, [r.fd, IOWQ_MAX_WORKERS, at, 2]), 0);
+        assert_eq!(limits(at), [1, 7]);
+        child.finish_thread(&thread, &memory);
+    }
+
+    /// `IORING_REGISTER_IOWQ_AFF` reads a CPU mask, no longer than one,
+    /// for the thread's io-wq, and `IORING_UNREGISTER_IOWQ_AFF` takes it
+    /// back; `IORING_REGISTER_CLOCK` takes the monotonic or the boot-time
+    /// clock, as Linux 7.0's `io_uring/register.c` checks them.
+    #[test]
+    fn io_wq_cpu_masks_and_the_ring_s_clock_are_checked_as_linux_7_0_does() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let mask = DATA + 0x80;
+        f.mem.write(GuestAddr(mask), &[1; 8]).unwrap();
+        for (arg, len) in [(0, 8), (mask, 0)] {
+            assert_eq!(
+                f.ret(427, &[r.fd, IOWQ_AFF, arg, len]),
+                errno(Errno::EINVAL)
+            );
+        }
+        assert_eq!(f.ret(427, &[r.fd, IOWQ_AFF, 0x10, 8]), errno(Errno::EFAULT));
+        assert_eq!(f.ret(427, &[r.fd, IOWQ_AFF, mask, 8]), 0);
+        // No more than a CPU mask is read, so a long one may run off the
+        // mapping; an empty one is allowed.
+        let end = DATA + 0x2000 - 8;
+        f.mem.write(GuestAddr(end), &[0; 8]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, IOWQ_AFF, end, 4096]), 0);
+        for (arg, len) in [(mask, 0), (0, 1)] {
+            assert_eq!(
+                f.ret(427, &[r.fd, UNIOWQ_AFF, arg, len]),
+                errno(Errno::EINVAL)
+            );
+        }
+        assert_eq!(f.ret(427, &[r.fd, UNIOWQ_AFF, 0, 0]), 0);
+        // The clock.
+        let reg = DATA + 0x100;
+        let clock = |f: &mut Fixture, id: u32, resv: u32| {
+            f.mem.write(GuestAddr(reg), &id.to_le_bytes()).unwrap();
+            f.mem.write(GuestAddr(reg + 4), &[0; 12]).unwrap();
+            f.mem
+                .write(GuestAddr(reg + 12), &resv.to_le_bytes())
+                .unwrap();
+            f.ret(427, &[r.fd, CLOCK, reg, 0])
+        };
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, 0, 0]), errno(Errno::EINVAL));
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, reg, 1]), errno(Errno::EINVAL));
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, 0x10, 0]), errno(Errno::EFAULT));
+        assert_eq!(clock(&mut f, 0, 0), errno(Errno::EINVAL));
+        assert_eq!(clock(&mut f, 1, 1), errno(Errno::EINVAL));
+        assert_eq!(clock(&mut f, 1, 0), 0);
+        assert_eq!(clock(&mut f, 7, 0), 0);
+    }
+
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.
     fn poll_add(data: u64, fd: u64, events: u32, flags: u32) -> [u8; 64] {
         let mut e = sqe(6, data);

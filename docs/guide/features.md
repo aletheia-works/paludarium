@@ -2593,6 +2593,25 @@ kernel.
   `execve` and the thread's exit empty them all (`io_uring_unreg_ringfd`),
   and take its context away.
 
+- A thread's io_uring context comes with an io-wq, as Linux 7.0's
+  `io_init_wq_offload` makes it, and keeps what a program can read of it.
+  Its limits start at the first ring's submission entries (or four for
+  each CPU, if fewer) bound workers and `RLIMIT_NPROC` unbound ones, and
+  every ring of the thread shares them. `IORING_REGISTER_IOWQ_MAX_WORKERS`
+  takes two limits (`EINVAL` for another count, `EFAULT`), neither above
+  `INT_MAX` (`EINVAL`). Each nonzero one becomes the ring's and the
+  thread's, no more than `RLIMIT_NPROC`, and the thread's old ones are
+  written back (`EFAULT`, with the limits set); a thread without an io-wq
+  writes zeros. Each thread that used the ring then takes the ring's
+  limits, and one that uses it later takes them with its io-wq.
+  `IORING_REGISTER_IOWQ_AFF` reads a CPU mask, up to a mask's size
+  (`EINVAL` for none, `EFAULT`), and `IORING_UNREGISTER_IOWQ_AFF` takes
+  it back (`EINVAL` with an argument); both are `EINVAL` for a thread
+  without an io-wq. `IORING_REGISTER_CLOCK` takes `CLOCK_MONOTONIC` or
+  `CLOCK_BOOTTIME` for the ring's waits (`EINVAL` for another clock, a
+  reserved field or an argument count, `EFAULT`). Linux master keeps all
+  of these as 7.0 does.
+
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
   does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a

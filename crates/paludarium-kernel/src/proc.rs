@@ -1181,10 +1181,10 @@ pub(crate) fn render_arch_status() -> Vec<u8> {
 /// `/proc/<pid>/ksm_stat` (`stat`) or `ksm_merging_pages`, as Linux's
 /// `proc_pid_ksm_stat` and `proc_pid_ksm_merging_pages` write them. KSM
 /// never merges a page here, so every count is 0, as Linux's are while
-/// `ksmd` does not run; `ksm_merge_any` is `no`, as no `PR_SET_MEMORY_MERGE`
-/// sets it, and `ksm_mergeable` says whether a VMA of `memory` has
-/// `MADV_MERGEABLE`'s `VM_MERGEABLE`. Both are empty without memory, as a
-/// zombie's.
+/// `ksmd` does not run; `ksm_merge_any` says whether `PR_SET_MEMORY_MERGE`
+/// turned KSM on for the whole of `memory`, and `ksm_mergeable` whether a
+/// VMA of it has `VM_MERGEABLE`, which that and `MADV_MERGEABLE` give. Both
+/// are empty without memory, as a zombie's.
 pub(crate) fn render_ksm(memory: Option<&MemoryView>, stat: bool) -> Vec<u8> {
     let Some(memory) = memory else {
         return Vec::new();
@@ -1201,10 +1201,12 @@ pub(crate) fn render_ksm(memory: Option<&MemoryView>, stat: bool) -> Vec<u8> {
         }
         next = vma.end;
     }
+    let yes = |on: bool| if on { "yes" } else { "no" };
     format!(
         "ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\n\
-         ksm_merge_any: no\nksm_mergeable: {}\n",
-        if mergeable { "yes" } else { "no" }
+         ksm_merge_any: {}\nksm_mergeable: {}\n",
+        yes(memory.merge_any().unwrap_or(false)),
+        yes(mergeable)
     )
     .into_bytes()
 }
@@ -3834,13 +3836,14 @@ mod tests {
         let at = mem
             .map(None, 2 * 4096, Prot::READ_WRITE, MappingKind::Anonymous)
             .unwrap();
-        let stat = |mergeable: &str| {
+        let stat_of = |any: &str, mergeable: &str| {
             format!(
                 "ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\n\
-                 ksm_process_profit 0\nksm_merge_any: no\nksm_mergeable: {mergeable}\n"
+                 ksm_process_profit 0\nksm_merge_any: {any}\nksm_mergeable: {mergeable}\n"
             )
             .into_bytes()
         };
+        let stat = |mergeable: &str| stat_of("no", mergeable);
         assert_eq!(render_ksm(Some(&mem.view()), false), b"0\n");
         assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
         // `MADV_MERGEABLE` on one page of it makes the process mergeable,
@@ -3860,6 +3863,36 @@ mod tests {
             FlagAdvice::Mergeable(false),
         )
         .unwrap();
+        assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
+        // `PR_SET_MEMORY_MERGE` makes every mapping KSM may merge
+        // mergeable, and each new one; shared memory stays as it is.
+        let flags = |mem: &AddressSpace, addr: u64| {
+            mem.view()
+                .vma_from(addr)
+                .map(|vma| vma.flags & vm::MERGEABLE != 0)
+        };
+        let shared = mem
+            .map_shared(None, 4096, Prot::READ_WRITE, MappingKind::Anonymous)
+            .unwrap();
+        mem.mark_shared(shared, 4096).unwrap();
+        mem.set_merge_any(true);
+        assert!(mem.merge_any());
+        assert_eq!(render_ksm(Some(&mem.view()), true), stat_of("yes", "yes"));
+        assert_eq!(flags(&mem, at.0), Some(true));
+        assert_eq!(flags(&mem, shared.0), Some(false));
+        let new = mem
+            .map(None, 4096, Prot::READ, MappingKind::Anonymous)
+            .unwrap();
+        assert_eq!(flags(&mem, new.0), Some(true));
+        // `MADV_UNMERGEABLE` takes it from one, which turning it on again
+        // does not give back; turning it off takes it from all.
+        mem.advise_flags(new, new.0 + 4096, FlagAdvice::Mergeable(false))
+            .unwrap();
+        mem.set_merge_any(true);
+        assert_eq!(flags(&mem, new.0), Some(false));
+        mem.set_merge_any(false);
+        assert!(!mem.merge_any());
+        assert_eq!(flags(&mem, at.0), Some(false));
         assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
     }
     #[test]

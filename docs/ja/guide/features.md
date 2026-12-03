@@ -1090,7 +1090,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   止まります。`MADV_DONTFORK` と `MADV_DOFORK`、`MADV_WIPEONFORK` と `MADV_KEEPONFORK`、
   `MADV_DONTDUMP` と `MADV_DODUMP`、アクセスの仕方のヒント（`MADV_NORMAL`、
   `MADV_SEQUENTIAL`、`MADV_RANDOM`）、`MADV_HUGEPAGE` と `MADV_NOHUGEPAGE`、KSM の
-  `MADV_MERGEABLE`（共有メモリはそのままにします）と `MADV_UNMERGEABLE` は、範囲の
+  `MADV_MERGEABLE`（共有メモリ、hugetlbfs のメモリ、コア mm が支えないメモリ、
+  破棄できるメモリといった、KSM が統合できないものはそのままにします）と `MADV_UNMERGEABLE` は、範囲の
   VMA のフラグを付けたり外したりします（あとのものでページは変わりません）。
   VMA は、Linux と同じように前後の VMA から分かれたり、つながったりします
   （`/proc/<pid>/maps`）。VMA を順に処理し、受け付けない VMA があればそこで `EINVAL`
@@ -4416,9 +4417,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `proc_pid_ksm_merging_pages` と `proc_pid_ksm_stat` が書くものです。`0` と、
   `ksm_rmap_items`、`ksm_zero_pages`、`ksm_merging_pages`、`ksm_process_profit` の数
   （ここでは KSM が何も統合しないのですべて 0、制限事項を参照）、続いて
-  `ksm_merge_any: no` と `ksm_mergeable:` があります。後者は、プロセスのプライベートな
-  マッピングに `MADV_MERGEABLE` があるあいだ（`MADV_UNMERGEABLE` で戻すまで）`yes` です。
-  ゾンビのものは空です。
+  `ksm_merge_any:` と `ksm_mergeable:` があります。前者は `PR_SET_MEMORY_MERGE` が
+  アドレス空間全体で KSM を有効にしているあいだ `yes` です。後者は、プロセスのマッピングに
+  `VM_MERGEABLE`（それと `MADV_MERGEABLE` が付けます）があるあいだ、
+  `MADV_UNMERGEABLE` か無効にする指定で外すまで `yes` です。ゾンビのものは空です。
 
 - プロセスの `timerslack_ns`（0666）は、リーダーのスレッドのタイマーのゆとり（ナノ秒）で、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK` は呼んだスレッドのものを設定し、読みます。
@@ -6512,6 +6514,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   止めたときは、Linux の `vma_thp_disabled` と同じく `MADV_COLLAPSE` を断ります（`EINVAL`）。
   ほかに変わるものはありません。どちらでも、Linux と同じくヒュージページが入るところに
   マップを置くためです。
+  `PR_SET_MEMORY_MERGE` と `PR_GET_MEMORY_MERGE` も、Linux の `MMF_VM_MERGE_ANY` と
+  同じくアドレス空間のもので、`fork` した子と `execve` は保ちます。どのプロセスも使えます。
+  2 番目の引数が 0 でなければ、KSM が統合できるすべてのマッピングと、そのあと `mmap` や
+  `brk` が作るマッピングで KSM を有効にします（`VM_MERGEABLE`、smaps の `mg`）。そのため
+  `execve` のあとはプログラムのマッピングに付き、スタックと vDSO には付きません。0 なら
+  すべてのマッピングから、`MADV_MERGEABLE` が付けたものも含めて外します。すでにその状態なら
+  何も変えないので、`MADV_UNMERGEABLE` で外したマッピングは外れたままです。3〜5 番目の
+  引数、または `PR_GET_MEMORY_MERGE` への引数は `EINVAL` です。`PR_GET_MEMORY_MERGE`
+  は 0 か 1 を返します。どちらでも KSM はページを統合しません（制限事項を参照）。
   ほかの指定には `EINVAL` を返します。
 
 - プロセスが終わると、その子は、`PR_SET_CHILD_SUBREAPER` を設定していてまだ終わって

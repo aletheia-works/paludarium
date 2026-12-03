@@ -1236,8 +1236,9 @@ kernel.
   `MADV_DONTFORK` and `MADV_DOFORK`, `MADV_WIPEONFORK` and
   `MADV_KEEPONFORK`, `MADV_DONTDUMP` and `MADV_DODUMP`, the access-pattern
   hints (`MADV_NORMAL`, `MADV_SEQUENTIAL`, `MADV_RANDOM`), `MADV_HUGEPAGE`
-  and `MADV_NOHUGEPAGE`, and KSM's `MADV_MERGEABLE` (which leaves shared
-  memory as it is) and `MADV_UNMERGEABLE` set and clear flags of the VMAs
+  and `MADV_NOHUGEPAGE`, and KSM's `MADV_MERGEABLE` (which leaves as it is
+  what KSM may not merge: shared memory, hugetlbfs's, memory core mm does
+  not back, and droppable memory) and `MADV_UNMERGEABLE` set and clear flags of the VMAs
   of the range (no page here depends on the last ones), which then split from and merge with
   their neighbours as Linux's do (`/proc/<pid>/maps`). They go VMA by VMA:
   one that refuses the advice stops it with `EINVAL` (`MADV_WIPEONFORK`
@@ -5207,10 +5208,11 @@ kernel.
   are what Linux's `proc_pid_ksm_merging_pages` and `proc_pid_ksm_stat`
   write: `0`, and the `ksm_rmap_items`, `ksm_zero_pages`,
   `ksm_merging_pages` and `ksm_process_profit` counts, all 0 as KSM merges
-  nothing here (see Limitations), then `ksm_merge_any: no` and
-  `ksm_mergeable:`, `yes` while a private mapping of the process has
-  `MADV_MERGEABLE` set, until `MADV_UNMERGEABLE` clears it. A zombie's are
-  empty.
+  nothing here (see Limitations), then `ksm_merge_any:`, `yes` while
+  `PR_SET_MEMORY_MERGE` has KSM on for the whole address space, and
+  `ksm_mergeable:`, `yes` while a mapping of the process has
+  `VM_MERGEABLE`, which that and `MADV_MERGEABLE` give, until
+  `MADV_UNMERGEABLE` or turning it off clears it. A zombie's are empty.
 
 - `timerslack_ns` (0666) of a process is its leader thread's timer slack in
   nanoseconds, which `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` set and read
@@ -7702,6 +7704,17 @@ kernel.
   as Linux's `vma_thp_disabled` decides; nothing else changes, as the
   emulator places a mapping where a huge page would fit either way, as
   Linux does.
+  `PR_SET_MEMORY_MERGE` and `PR_GET_MEMORY_MERGE` are of the address space
+  too, as Linux's `MMF_VM_MERGE_ANY`, which a `fork`ed child and an
+  `execve` keep; any process may use them. A nonzero second argument turns
+  KSM on for every mapping it may merge (`VM_MERGEABLE`, smaps' `mg`), and
+  for each new one `mmap` or `brk` makes, so after an `execve` the
+  program's mappings have it but not its stack or vDSO; 0 takes the flag
+  from every mapping, `MADV_MERGEABLE`'s too. Asking for what is already so
+  changes nothing, so a mapping `MADV_UNMERGEABLE` cleared stays so. A
+  third to fifth argument, or any argument to `PR_GET_MEMORY_MERGE`, is
+  `EINVAL`; that gives 0 or 1. KSM merges no page either way (see
+  Limitations).
   Other options give `EINVAL`.
 
 - When a process exits, its children go to the nearest ancestor that set

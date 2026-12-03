@@ -145,9 +145,8 @@ verified.
   `/proc/<pid>/ksm_stat` and `ksm_merging_pages` stay 0, as Linux's do
   while `ksmd` does not run (`/sys/kernel/mm/ksm/run` 0, its default).
   `MADV_MERGEABLE` and `MADV_UNMERGEABLE` only set and clear the flag that
-  `ksm_mergeable` and `smaps`'s `VmFlags` show. `PR_SET_MEMORY_MERGE` and
-  `PR_GET_MEMORY_MERGE` give `EINVAL`, as on a Linux built without KSM, so
-  `ksm_merge_any` is always `no`.
+  `ksm_mergeable` and `smaps`'s `VmFlags` show, and so does
+  `PR_SET_MEMORY_MERGE` for every mapping.
 - **4-level paging only**: the emulated machine always has 4-level page
   tables, whatever CPU the host has: user space ends below 2^47 bytes, and
   `TASK_SIZE_MAX` is 2^47 - 4096 for every check that asks for it, as the

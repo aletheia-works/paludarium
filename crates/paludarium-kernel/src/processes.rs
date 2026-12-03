@@ -3565,6 +3565,22 @@ impl Kernel {
                 });
                 return Ok(0);
             }
+            // PR_SET_MEMORY_MERGE, PR_GET_MEMORY_MERGE: KSM for every
+            // mapping of the address space (Linux's `MMF_VM_MERGE_ANY`), for
+            // any caller, as `prctl` asks for no capability.
+            67 => {
+                if a[2..5].iter().any(|&arg| arg != 0) {
+                    return Err(Errno::EINVAL);
+                }
+                mem.set_merge_any(a[1] != 0);
+                return Ok(0);
+            }
+            68 => {
+                if a[1..5].iter().any(|&arg| arg != 0) {
+                    return Err(Errno::EINVAL);
+                }
+                return Ok(u64::from(mem.merge_any()));
+            }
             _ => {}
         }
         match self
@@ -5797,6 +5813,9 @@ impl Kernel {
         memory.set_dump_filter(mem.dump_filter());
         // And `PR_SET_THP_DISABLE`'s flags (`MMF_INIT_LEGACY_MASK`).
         memory.set_thp_disable(mem.thp_disable());
+        // And `PR_SET_MEMORY_MERGE`'s, which the mappings it loads take
+        // (`ksm_execve`), but for the stack.
+        memory.set_merge_any(mem.merge_any());
         // An exec that fails from here closes the program before the
         // interpreter it opened: `free_bprm`'s `fput` comes after
         // `load_elf_binary`'s, and runs first.

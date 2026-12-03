@@ -161,7 +161,7 @@ pub struct Mapping {
     /// `MADV_HUGEPAGE` or `MADV_NOHUGEPAGE`, which `MAP_STACK` gives too
     /// (`VM_HUGEPAGE`, `VM_NOHUGEPAGE`).
     pub huge_pages: Option<bool>,
-    /// `MADV_MERGEABLE` (KSM's `VM_MERGEABLE`).
+    /// `MADV_MERGEABLE` or `PR_SET_MEMORY_MERGE` (KSM's `VM_MERGEABLE`).
     pub mergeable: bool,
     /// It grows down (Linux's `VM_GROWSDOWN`): the main stack, and a
     /// mapping `mmap` made with `MAP_GROWSDOWN`. An access to an unmapped
@@ -3437,6 +3437,11 @@ struct AddressSpaceData {
     /// What `PR_SET_THP_DISABLE` set (Linux's `MMF_DISABLE_THP_*`), which a
     /// fork's copy and an `execve`'s new space keep too.
     thp_disable: ThpDisable,
+    /// `PR_SET_MEMORY_MERGE` turned KSM on for every mapping KSM may merge
+    /// (Linux's `MMF_VM_MERGE_ANY`), which a fork's copy and an `execve`'s
+    /// new space keep too: each new one `mmap` or `brk` makes is
+    /// `VM_MERGEABLE` ([`Self::set_merge_any`]).
+    merge_any: bool,
 }
 
 impl Drop for AddressSpaceData {
@@ -3545,6 +3550,7 @@ impl AddressSpaceData {
             peak_size: 0,
             dump_filter: DEFAULT_DUMP_FILTER,
             thp_disable: ThpDisable::No,
+            merge_any: false,
         }
     }
 
@@ -3734,6 +3740,7 @@ impl AddressSpaceData {
             },
         );
         self.unaccount(addr.0, end);
+        self.settle_merge_any(addr.0, end);
         Ok(())
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
@@ -3776,6 +3783,7 @@ impl AddressSpaceData {
             },
         );
         self.unaccount(addr.0, end);
+        self.settle_merge_any(addr.0, end);
         Ok(())
     }
     /// Maps `[start, start+len)` again to show the shared memory it shows
@@ -3854,7 +3862,56 @@ impl AddressSpaceData {
                 cache,
             },
         );
+        self.settle_merge_any(addr.0, end);
         Ok(())
+    }
+    /// Whether KSM may merge the pages of `m` (Linux's `ksm_compatible`):
+    /// not shared memory, memory core mm does not back ([`Self::special`]),
+    /// hugetlbfs's, or droppable memory.
+    fn ksm_compatible(&self, m: &Mapping) -> bool {
+        let at = m.start.0;
+        self.shared_at(at).is_none()
+            && !m.droppable
+            && !self.special(at)
+            && self.page_size_at(at) == PAGE_SIZE
+    }
+    /// Takes `VM_MERGEABLE` from the new mappings in `[start, end)` that
+    /// KSM may not merge ([`Self::ksm_compatible`]), once they have their
+    /// memory: [`Self::map`] gave it to them all under
+    /// [`Self::merge_any`].
+    fn settle_merge_any(&mut self, start: u64, end: u64) {
+        let refused: Vec<u64> = self
+            .mappings
+            .range(start..end)
+            .filter(|(_, m)| m.mergeable && !self.ksm_compatible(m))
+            .map(|(&at, _)| at)
+            .collect();
+        for at in refused {
+            if let Some(m) = self.mappings.get_mut(&at) {
+                m.mergeable = false;
+            }
+        }
+    }
+    /// `PR_SET_MEMORY_MERGE`, as Linux's `ksm_enable_merge_any` and
+    /// `ksm_disable_merge_any`: turning it on makes every mapping KSM may
+    /// merge `VM_MERGEABLE`, and turning it off takes the flag from every
+    /// mapping, `MADV_MERGEABLE`'s too. Asking for what is already so
+    /// changes nothing, so a mapping `MADV_UNMERGEABLE` cleared stays so.
+    fn set_merge_any(&mut self, on: bool) {
+        if on == self.merge_any {
+            return;
+        }
+        self.merge_any = on;
+        let starts: Vec<u64> = self.mappings.keys().copied().collect();
+        for at in starts {
+            let Some(&m) = self.mappings.get(&at) else {
+                continue;
+            };
+            let mergeable = on && (m.mergeable || self.ksm_compatible(&m));
+            if let Some(m) = self.mappings.get_mut(&at) {
+                m.mergeable = mergeable;
+            }
+        }
     }
     /// Forgets the files of `[start, end)`, keeping the rest of each range.
     fn unback(&mut self, start: u64, end: u64) {
@@ -4536,6 +4593,7 @@ impl AddressSpaceData {
         copy.anon_names = self.anon_names.clone();
         copy.dump_filter = self.dump_filter;
         copy.thp_disable = self.thp_disable;
+        copy.merge_any = self.merge_any;
         copy.shared = self.shared.clone();
         copy.backing = self.backing.clone();
         // Linux's `VM_COPY_ON_FORK` has `VM_MAYBE_GUARD`: the child gets the
@@ -6087,7 +6145,11 @@ impl AddressSpaceData {
                 no_reserve: false,
                 read_hint: None,
                 huge_pages: None,
-                mergeable: false,
+                // `ksm_vma_flags` of `mmap_region` and `do_brk_flags`: the
+                // stack `execve` makes is no mapping of theirs. What KSM
+                // may not merge loses it as the mapping gets its memory
+                // ([`Self::settle_merge_any`]).
+                mergeable: self.merge_any && kind != MappingKind::Stack,
                 grows_down: kind == MappingKind::Stack,
                 userfault: None,
                 no_exec: false,
@@ -7031,7 +7093,7 @@ impl AddressSpaceData {
             {
                 continue;
             }
-            let ksm = self.shared_at(start).is_none() && !m.droppable;
+            let ksm = self.ksm_compatible(&m);
             let advise = |m: &mut Mapping| match advice {
                 FlagAdvice::DontFork => m.dont_fork = true,
                 FlagAdvice::DoFork => m.dont_fork = false,
@@ -7041,9 +7103,8 @@ impl AddressSpaceData {
                 FlagAdvice::DoDump => m.dont_dump = false,
                 FlagAdvice::Read(hint) => m.read_hint = hint,
                 FlagAdvice::HugePages(huge) => m.huge_pages = Some(huge),
-                // KSM leaves shared memory, the rings, which core mm does
-                // not back, and droppable memory as they are
-                // (`ksm_compatible`).
+                // KSM leaves what it may not merge as it is
+                // ([`Self::ksm_compatible`]).
                 FlagAdvice::Mergeable(on) => m.mergeable = on && (m.mergeable || ksm),
             };
             let (from, to) = (start.max(addr), m.end().min(end));
@@ -8100,6 +8161,7 @@ impl AddressSpaceData {
             mapping.account = false;
             mapping.wipe_on_fork = true;
             mapping.dont_dump = true;
+            mapping.mergeable = false;
         }
     }
     /// Gives the new mappings in `[addr, end)` `MAP_GROWSDOWN`'s
@@ -9113,6 +9175,13 @@ impl MemoryView {
         let _serialization = lock_spinning(&self.serialization);
         Some(lock_spinning(&data).thp_disable)
     }
+    /// [`AddressSpace::merge_any`] of the space, while it lives.
+    #[must_use]
+    pub fn merge_any(&self) -> Option<bool> {
+        let data = self.data.upgrade()?;
+        let _serialization = lock_spinning(&self.serialization);
+        Some(lock_spinning(&data).merge_any)
+    }
     /// The first VMA that ends after `addr`, if the space still lives and
     /// has one.
     #[must_use]
@@ -10095,6 +10164,16 @@ impl AddressSpace {
     }
     pub fn set_thp_disable(&self, value: ThpDisable) {
         self.locked().thp_disable = value;
+    }
+    /// Whether `PR_SET_MEMORY_MERGE` turned KSM on for every mapping
+    /// (`false` at first), which an `execve`'s new space takes from the old.
+    #[must_use]
+    pub fn merge_any(&self) -> bool {
+        self.locked().merge_any
+    }
+    /// `PR_SET_MEMORY_MERGE` ([`AddressSpaceData::set_merge_any`]).
+    pub fn set_merge_any(&self, on: bool) {
+        self.locked().set_merge_any(on);
     }
     /// The kernel's `membarrier` state for this space, shared by every
     /// thread that runs in it.

@@ -19829,6 +19829,141 @@ static int proc_ksm_case(void) {
     close(ready[0]);
     return 0;
 }
+/* The prctl-memory-merge case: PR_SET_MEMORY_MERGE and PR_GET_MEMORY_MERGE
+   (Linux's MMF_VM_MERGE_ANY), which any process may use, checked as nobody
+   in a child. Turning it on makes every mapping KSM may merge VM_MERGEABLE
+   (smaps' "mg"), and each new one; shared memory stays as it is, and so
+   does a mapping MADV_UNMERGEABLE cleared when it is turned on again.
+   Turning it off takes the flag from all. A fork keeps it, and so does an
+   exec, whose program and data take it but not its stack or vDSO. */
+#ifndef PR_SET_MEMORY_MERGE
+#define PR_SET_MEMORY_MERGE 67
+#define PR_GET_MEMORY_MERGE 68
+#endif
+static char merge_data[4096] = {1};
+/* Whether the VMA that holds `at`, or the one named `name` when `at` is 0,
+   has VM_MERGEABLE ("mg" in smaps' VmFlags): 1, 0, or -1 without one. */
+static int merge_vma_mg(unsigned long at, const char *name) {
+    static char text[1 << 18];
+    int fd = open("/proc/self/smaps", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t length = 0;
+    ssize_t n;
+    while (length < sizeof text - 1 && (n = read(fd, text + length, sizeof text - 1 - length)) > 0)
+        length += (size_t)n;
+    close(fd);
+    text[length] = 0;
+    int found = 0;
+    for (char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+        char *end = strchr(line, '\n');
+        unsigned long start, stop;
+        if (sscanf(line, "%lx-%lx ", &start, &stop) == 2 && strchr(line, ' ') &&
+            strchr(line, ' ') < (end ? end : line + strlen(line))) {
+            if (at)
+                found = start <= at && at < stop;
+            else {
+                size_t len = (end ? (size_t)(end - line) : strlen(line)), name_len = strlen(name);
+                found = len >= name_len && !strncmp(line + len - name_len, name, name_len);
+            }
+            continue;
+        }
+        if (!found || strncmp(line, "VmFlags:", 8)) continue;
+        for (char *p = line + 8; p && (!end || p < end); p = strchr(p + 1, ' '))
+            if (!strncmp(p, " mg", 3) && (p[3] == ' ' || p[3] == '\n' || p[3] == 0)) return 1;
+        return 0;
+    }
+    return -1;
+}
+static void merge_show(const char *label) {
+    char text[512];
+    int fd = open("/proc/self/ksm_stat", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    printf("%s: get=%d", label, prctl(PR_GET_MEMORY_MERGE, 0, 0, 0, 0));
+    if (n < 0) {
+        printf(" stat=-1\n");
+        return;
+    }
+    text[n] = 0;
+    char any[8] = "?", mergeable[8] = "?";
+    char *at = strstr(text, "ksm_merge_any: ");
+    if (at) sscanf(at + 15, "%7[a-z]", any);
+    at = strstr(text, "ksm_mergeable: ");
+    if (at) sscanf(at + 15, "%7[a-z]", mergeable);
+    printf(" merge_any=%s mergeable=%s\n", any, mergeable);
+}
+static int prctl_memory_merge_after_exec(void) {
+    merge_show("after exec");
+    printf("after exec: program=%d data=%d stack=%d vdso=%d\n",
+           merge_vma_mg((unsigned long)(uintptr_t)&prctl_memory_merge_after_exec, NULL),
+           merge_vma_mg((unsigned long)(uintptr_t)merge_data, NULL), merge_vma_mg(0, "[stack]"),
+           merge_vma_mg(0, "[vdso]"));
+    return 0;
+}
+static int prctl_memory_merge_case(const char *self) {
+    merge_show("start");
+    errno = 0;
+    int bad_set = prctl(PR_SET_MEMORY_MERGE, 1, 1, 0, 0);
+    printf("set arg3: %d errno=%d\n", bad_set, bad_set ? errno : 0);
+    errno = 0;
+    int bad_get = prctl(PR_GET_MEMORY_MERGE, 1, 0, 0, 0);
+    printf("get arg2: %d errno=%d\n", bad_get, bad_get < 0 ? errno : 0);
+    fflush(stdout);
+    pid_t nobody = fork();
+    if (nobody == 0) {
+        /* Dumpable again, so that nobody owns its /proc files. */
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+            _exit(80);
+        errno = 0;
+        int set = prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0);
+        printf("nobody set: %d errno=%d\n", set, set ? errno : 0);
+        merge_show("nobody");
+        fflush(stdout);
+        _exit(0);
+    }
+    if (nobody < 0) return 90;
+    waitpid(nobody, NULL, 0);
+    char *private = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (private == MAP_FAILED || shared == MAP_FAILED) return 91;
+    printf("before: private=%d shared=%d\n", merge_vma_mg((unsigned long)private, NULL),
+           merge_vma_mg((unsigned long)shared, NULL));
+    printf("set 2: %d\n", prctl(PR_SET_MEMORY_MERGE, 2, 0, 0, 0));
+    merge_show("on");
+    printf("on: private=%d shared=%d stack=%d vdso=%d\n", merge_vma_mg((unsigned long)private, NULL),
+           merge_vma_mg((unsigned long)shared, NULL), merge_vma_mg(0, "[stack]"), merge_vma_mg(0, "[vdso]"));
+    char *later = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (later == MAP_FAILED) return 92;
+    printf("new: %d\n", merge_vma_mg((unsigned long)later, NULL));
+    printf("unmerge advise=%d\n", madvise(later, 4096, MADV_UNMERGEABLE));
+    printf("set again: %d\n", prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0));
+    printf("unmerged: %d private=%d\n", merge_vma_mg((unsigned long)later, NULL),
+           merge_vma_mg((unsigned long)private, NULL));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        merge_show("fork child");
+        printf("fork child: private=%d\n", merge_vma_mg((unsigned long)private, NULL));
+        fflush(stdout);
+        char *arguments[] = {(char *)self, "prctl-memory-merge-exec", (char *)self, NULL};
+        execv(self, arguments);
+        _exit(81);
+    }
+    if (child < 0) return 93;
+    int status;
+    waitpid(child, &status, 0);
+    printf("exec child status=%d\n", status);
+    printf("advise=%d\n", madvise(private, 4096, MADV_MERGEABLE));
+    printf("set 0: %d\n", prctl(PR_SET_MEMORY_MERGE, 0, 0, 0, 0));
+    merge_show("off");
+    printf("off: private=%d\n", merge_vma_mg((unsigned long)private, NULL));
+    printf("advise=%d\n", madvise(private, 4096, MADV_MERGEABLE));
+    printf("set 0 again: %d\n", prctl(PR_SET_MEMORY_MERGE, 0, 0, 0, 0));
+    printf("advised: private=%d\n", merge_vma_mg((unsigned long)private, NULL));
+    merge_show("end");
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -49440,6 +49575,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
+    if (!strcmp(mode, "prctl-memory-merge")) return prctl_memory_merge_case(self);
+    if (!strcmp(mode, "prctl-memory-merge-exec")) return prctl_memory_merge_after_exec();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();

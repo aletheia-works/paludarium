@@ -147,6 +147,8 @@ RULES = (
     # The x87 guest, and the script that builds it, also run in the wasm
     # programs' x87 step.
     ({"rust", "wasm"}, ("tests/guests/processes/x87.c", "tests/guests/processes/build.sh")),
+    # The Rust events guest, a workspace of its own, which cargo-deny also checks.
+    ({"rust", "dependencies"}, ("tests/guests/events/rust/",)),
     # Guests, coverage scripts and their tests are used by the Rust jobs.
     ({"rust"}, ("tests/", "scripts/", "tools/")),
     # Documentation, infrastructure, the other workflows, lint settings and
@@ -492,6 +494,8 @@ def self_test():
         "tests/guests/processes/process.c": {"rust"},
         "tests/guests/encodings/observe.c": {"rust"},
         "tests/guests/distro/compare.py": {"rust"},
+        "tests/guests/events/rust/Cargo.lock": {"rust", "dependencies"},
+        "tests/guests/events/events.c": {"rust"},
         ".github/workflows/distro-programs.yml": NONE,
         "scripts/coverage-check.py": {"rust"},
         "scripts/syscall-docs.py": NONE,

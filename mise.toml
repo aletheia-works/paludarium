@@ -89,7 +89,10 @@ run = "cargo build --locked -p paludarium && cargo test --locked -p paludarium-h
 
 [tasks.deny]
 description = "cargo-deny: advisories, licenses, bans and sources"
-run = "cargo deny --locked check"
+run = [
+  "cargo deny --locked check",
+  "cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check",
+]
 
 [tasks.ci]
 description = "The local checks a pull request needs: lint, build, unit tests and cargo-deny"

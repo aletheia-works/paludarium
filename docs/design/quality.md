@@ -299,6 +299,8 @@ every test passing.
   for the Linux, macOS and Windows targets, so the native crates keep building
   with stable; the tests use only the pinned nightly. Both clippy runs also
   check the `fuzz/` crate, a workspace of its own (the stable one for Linux).
+  `cargo deny` also checks the Rust events guest (`tests/guests/events/rust`),
+  another workspace of its own, so its lockfile meets the same policy.
   `mise run lint:all` runs the same clippy runs locally (`rust:check`), the
   stable one through `scripts/stable-cargo.sh`; the CI workflows that run
   `lint:all` leave the stable one to `stable-clippy`.

@@ -356,8 +356,10 @@ jobs:
           install_args: cargo-deny
           cache: false
       # Licenses compatible with Apache-2.0, crates.io only, RustSec,
-      # forbidden crates.
-      - run: cargo deny --locked check
+      # forbidden crates. The Rust events guest is a workspace of its own.
+      - run: |
+          cargo deny --locked check
+          cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check
 
   differential:
     name: differential tests (x86-64 Linux)

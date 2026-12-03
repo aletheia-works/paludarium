@@ -1261,6 +1261,7 @@ mod linux {
         ptrace_wait => ("ptrace-wait", "ptrace"),
         pty_async => ("pty-async", "pty"),
         pty_canonical => ("pty-canonical", "pty"),
+        pty_dev_tty_open => ("pty-dev-tty-open", "pty"),
         pty_hangup => ("pty-hangup", "pty"),
         pty_open => ("pty-open", "pty"),
         pty_packet => ("pty-packet", "pty"),

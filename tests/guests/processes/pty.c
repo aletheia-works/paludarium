@@ -1422,6 +1422,49 @@ static int case_ptmx_owner(void) {
     return 0;
 }
 
+/* A child on its own terminal opens `/dev/tty` for writing, also with
+   O_CREAT and O_TRUNC as a program's `open(path, "w")` does: either flag
+   leaves the controlling terminal's open as it is, and what goes through it
+   reaches the master. Needs no root: the pair comes from /dev/ptmx. */
+static int case_dev_tty_open(void) {
+    int m, s;
+    if (openpty(&m, &s, NULL, NULL, NULL)) return 1;
+    pid_t child = fork();
+    if (child == 0) {
+        close(m);
+        say("setsid %d", setsid() == getpid());
+        TRY("TIOCSCTTY", ioctl(s, TIOCSCTTY, 0));
+        const struct {
+            const char *label;
+            int flags;
+        } opens[] = {
+            {"write-only", O_WRONLY},
+            {"creat", O_WRONLY | O_CREAT},
+            {"creat trunc", O_WRONLY | O_CREAT | O_TRUNC},
+        };
+        for (unsigned i = 0; i < sizeof opens / sizeof *opens; i++) {
+            errno = 0;
+            int tty = open("/dev/tty", opens[i].flags | O_CLOEXEC, 0666);
+            say("%s open %d %d", opens[i].label, tty >= 0, tty < 0 ? errno : 0);
+            if (tty < 0) continue;
+            struct stat st;
+            fstat(tty, &st);
+            say("%s %d %d %d", opens[i].label, S_ISCHR(st.st_mode), major(st.st_rdev) == 5,
+                minor(st.st_rdev) == 0);
+            char line[32];
+            int length = snprintf(line, sizeof line, "%s\n", opens[i].label);
+            TRY("write", write(tty, line, length));
+            close(tty);
+        }
+        _exit(5);
+    }
+    close(s);
+    int status = wait_status(child);
+    show_to_end("master", m);
+    say("child %d", WEXITSTATUS(status));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     /* A case that waits for good ends with what it printed so far. */
@@ -1439,5 +1482,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pty-ptmx-owner")) return case_ptmx_owner();
     if (!strcmp(mode, "pty-async")) return case_async();
     if (!strcmp(mode, "pty-vhangup")) return case_vhangup();
+    if (!strcmp(mode, "pty-dev-tty-open")) return case_dev_tty_open();
     return 2;
 }

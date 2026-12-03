@@ -17342,9 +17342,55 @@ static void cr_generated(const char *root, const char *name, const char *other) 
     }
     printf("%s: status=%d\n", root, reaped(child));
 }
+/* errno of openat(dir, name) for a directory, 0 for success. */
+static int cr_openat(int dir, const char *name) {
+    int fd = openat(dir, name, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+/* A working directory and directories held open in a task's /proc
+   directory, once the task is gone: the process's directory and its task
+   are not searched (ESRCH), a thread's directory and fd find no name
+   (ENOENT) and lead up, and getcwd finds the process's directory unlinked. */
+static void cr_gone_dirs(void) {
+    int gate[2];
+    if (pipe(gate)) _exit(86);
+    pid_t task = fork();
+    if (task == 0) {
+        char c;
+        close(gate[1]);
+        ssize_t got = read(gate[0], &c, 1);
+        _exit(got < 0);
+    }
+    close(gate[0]);
+    char path[64], name[16];
+    snprintf(name, sizeof name, "%d", (int)task);
+    const char *below[] = {"task", "task/", "fd"};
+    int dirs[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof path, "/proc/%d/%s%s", (int)task, below[i], i == 1 ? name : "");
+        dirs[i] = open(path, O_RDONLY | O_DIRECTORY);
+    }
+    snprintf(path, sizeof path, "/proc/%d", (int)task);
+    int entered = chdir(path) ? errno : 0;
+    close(gate[1]);
+    int status = reaped(task);
+    char up[32], cwd[64];
+    snprintf(up, sizeof up, "../%d", (int)task);
+    printf("gone dirs: opened=%d chdir=%d status=%d task/n=%d task/..=%d thread/fd=%d"
+           " thread/../n=%d fd/0=%d fd/../fd=%d\n",
+           dirs[0] >= 0 && dirs[1] >= 0 && dirs[2] >= 0, entered, status,
+           cr_openat(dirs[0], name), cr_openat(dirs[0], ".."), cr_openat(dirs[1], "fd"),
+           cr_openat(dirs[1], up), cr_openat(dirs[2], "0"), cr_openat(dirs[2], "../fd"));
+    printf("gone cwd: fd=%d .=%d chdir..=%d getcwd=%d\n", cr_openat(AT_FDCWD, "fd"),
+           cr_openat(AT_FDCWD, "."), chdir("..") ? errno : 0, getcwd(cwd, sizeof cwd) ? 0 : errno);
+    for (int i = 0; i < 3; i++) close(dirs[i]);
+    if (chdir("/")) _exit(85);
+}
 /* A root in a task's /proc directory: /proc/self is followed, so a child
    forked under it still finds its parent's files there, and once that task
-   is gone nothing is found in it. */
+   is gone nothing is found in it, and the root itself is not opened. */
 static void cr_task_roots(void) {
     fflush(stdout);
     pid_t child = fork();
@@ -17367,6 +17413,7 @@ static void cr_task_roots(void) {
             _exit(0);
         }
         printf("self: status=%d\n", reaped(mid));
+        cr_gone_dirs();
         int gate[2];
         if (pipe(gate)) _exit(87);
         pid_t task = fork();
@@ -17385,6 +17432,8 @@ static void cr_task_roots(void) {
         int status = reaped(task);
         printf("task root: chroot=%ld before=%d status=%d after=%d\n", rooted, before, status,
                access("/status", F_OK) ? errno : 0);
+        printf("task root itself: open=%d chdir=%d\n", cr_openat(AT_FDCWD, "/"),
+               chdir("/") ? errno : 0);
         _exit(0);
     }
     printf("task roots: status=%d\n", reaped(child));

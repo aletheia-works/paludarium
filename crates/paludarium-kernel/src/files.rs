@@ -815,6 +815,20 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Whether the working directory is the `/proc` directory of a process
+    /// or a thread that is gone, which Linux's `proc_flush_pid` takes out
+    /// of the dentry cache: `getcwd` finds it unlinked (`ENOENT`). Those
+    /// below it, `fd` or `task`, stay where they were.
+    fn cwd_unlinked(&self) -> bool {
+        self.cwd_task_gone()
+            && below_task(&self.cwd.lock().unwrap_or_else(PoisonError::into_inner)).is_some_and(
+                |below| match &below[..] {
+                    [] => true,
+                    [task, _] => task == b"task",
+                    _ => false,
+                },
+            )
+    }
     /// Whether the root is the `/proc` directory of a task that is gone.
     fn root_task_gone(&self) -> bool {
         self.root_task
@@ -1359,8 +1373,9 @@ impl Files {
         if p.is_empty() {
             return Err(Errno::ENOENT);
         }
-        // A name in the directory of a task that is gone is not there
-        // (`proc_pident_lookup`), though `..` still leads out of it.
+        // A name in a directory of a task that is gone, one
+        // [`walk_gone`] does not know, is not there (`proc_pident_lookup`),
+        // though `..` still leads out of it.
         let named = p
             .split(|&b| b == b'/')
             .find(|name| !name.is_empty() && *name != b".")
@@ -1369,12 +1384,8 @@ impl Files {
             if root == b"/" {
                 return Ok(p);
             }
-            // A root that is a task's directory whose task is gone may not
-            // be searched: the walk asks for search permission on it before
-            // each name, `.` and `..` included, and `proc_pid_permission`
-            // finds no task (`ESRCH`).
-            if self.root_task_gone() && p.split(|&b| b == b'/').any(|name| !name.is_empty()) {
-                return Err(Errno(3)); // ESRCH
+            if self.root_task_gone() {
+                walk_gone(root, &p, true)?;
             }
             let start = p.iter().position(|&b| b != b'/').unwrap_or(p.len());
             let rest = &p[start..];
@@ -1386,20 +1397,23 @@ impl Files {
             return Ok(at);
         }
         let mut base = if dir as i32 == -100 {
-            if named && self.cwd_task_gone() {
-                return Err(Errno::ENOENT);
-            }
-            self.cwd
+            let cwd = self
+                .cwd
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+                .clone();
+            if self.cwd_task_gone() {
+                walk_gone_or(&cwd, &p, cwd == root, named)?;
+            }
+            cwd
         } else {
             let d = self.descriptor(dir)?;
             if d.file.stat()?.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
-            if named && proc_task_gone(&d) {
-                return Err(Errno::ENOENT);
+            if proc_task_gone(&d) {
+                let at = d.shown.as_deref().unwrap_or(&d.path);
+                walk_gone_or(at, &p, at == root, named)?;
             }
             // One opened through a mount of a generated directory goes on
             // from where that mount shows it, through the mount again.
@@ -6865,6 +6879,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // From the process's root, as Linux's `prepend_path` gives it,
             // or from the machine's, marked unreachable, when the working
             // directory is not under the root.
+            if c.files.cwd_unlinked() {
+                return Err(Errno::ENOENT);
+            }
             let cwd = c
                 .files
                 .cwd
@@ -6939,9 +6956,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let task = if p == c.files.root() {
                 c.files.root_task()
             } else {
-                task_path(c, &p)
-                    .and_then(|path| tasks::find(c, &path).ok())
-                    .map(|task| tasks::held(c.processes, &task))
+                held_task(c, &p)
             };
             c.files.change_directory(p);
             c.files.set_cwd_task(task);
@@ -6985,8 +7000,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // generates (`/proc/sys`, `/dev/pts`) has no place in the file
             // system below it, and its files are found by their own paths.
             // `/proc/self` and `/proc/thread-self` lead to the caller's own
-            // directory, which keeps its task: once that is gone, nothing is
-            // found from the root (`proc_pident_lookup`).
+            // directory, which keeps its task: once that is gone, a walk
+            // from the root is refused ([`walk_gone`]).
             let root = match resolved(c.files, &p) {
                 Some(root) => root,
                 None => {
@@ -6997,17 +7012,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     root
                 }
             };
-            let task = match task_path(c, &root) {
-                Some(path) if matches!(path.entry, crate::proc::TaskEntry::Directory) => {
-                    tasks::find(c, &path)
-                        .ok()
-                        .map(|task| tasks::held(c.processes, &task))
-                }
-                Some(_) => None,
-                // The caller's own process directory.
-                None => (root == own_proc(c, b"/proc/self"))
-                    .then(|| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid)),
-            };
+            let task = held_task(c, &root);
             c.files.set_root(root)?;
             c.files.set_root_task(task);
             Ok(0)
@@ -10716,6 +10721,89 @@ fn generated_stat_of_last(
     known_stat(c, path, follow)
 }
 /// Whether `d` is a task's `/proc` directory whose task is gone.
+/// The task whose `/proc` directory `path` is in, kept for a working
+/// directory or a root there, as Linux's `fs->pwd` and `fs->root` keep the
+/// dentry and its `struct pid`: the caller's own process directory too.
+fn held_task(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::Held> {
+    match task_path(c, path) {
+        Some(path) => tasks::find(c, &path)
+            .ok()
+            .map(|task| tasks::held(c.processes, &task)),
+        None => (path == own_proc(c, b"/proc/self"))
+            .then(|| crate::proc::Held::new(c.processes, c.process.pid, c.process.pid)),
+    }
+}
+/// Where `path`, a directory in the `/proc` directory of a task, is below
+/// that process's directory, one name each: none for the process's own, `task`
+/// and the thread's number for a thread's (`/proc/thread-self`). `None`
+/// for a path outside one, or deeper than [`walk_gone`] knows (`net`'s
+/// directories, which are not the task's).
+fn below_task(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let path = paludarium_vfs::normalize_path(path).ok()?;
+    let mut parts = path
+        .strip_prefix(b"/proc/")?
+        .split(|&b| b == b'/')
+        .filter(|name| !name.is_empty());
+    let mut below = match parts.next()? {
+        b"thread-self" => vec![b"task".to_vec(), b"thread-self".to_vec()],
+        b"self" => Vec::new(),
+        head if head.iter().all(u8::is_ascii_digit) => Vec::new(),
+        _ => return None,
+    };
+    below.extend(parts.map(<[u8]>::to_vec));
+    let known = match &below[..] {
+        [] | [_] => true,
+        [task, ..] => task == b"task" && below.len() <= 3,
+    };
+    known.then_some(below)
+}
+/// A walk of `names` from `at`, a directory in the `/proc` directory of a
+/// task that is gone, as Linux's `link_path_walk`: before each name it asks
+/// for search permission on the directory it is in, which
+/// `proc_pid_permission` refuses on the process's directory and its `task`
+/// (`ESRCH`), `.` and `..` included. Elsewhere it is given, and a name is
+/// not found (`proc_pident_lookup`, `ENOENT`), while `..` goes up, though
+/// not above the root (`at_root`). The root itself, a directory that only
+/// `proc_pid_permission` lets in, is `ESRCH` too, as Linux's open and
+/// `chdir` of it are. A walk that ends without a name goes on from the
+/// path as it is.
+fn walk_gone(at: &[u8], names: &[u8], at_root: bool) -> Result<(), Errno> {
+    let Some(below) = below_task(at) else {
+        return Ok(());
+    };
+    let refused = |depth: usize| depth == 0 || (depth == 1 && below[0] == b"task");
+    let mut depth = below.len();
+    let top = if at_root { depth } else { 0 };
+    let mut names = names
+        .split(|&b| b == b'/')
+        .filter(|name| !name.is_empty())
+        .peekable();
+    if at_root && names.peek().is_none() && refused(depth) {
+        return Err(Errno(3)); // ESRCH
+    }
+    for name in names {
+        if refused(depth) {
+            return Err(Errno(3)); // ESRCH
+        }
+        match name {
+            b"." => {}
+            b".." => depth = depth.saturating_sub(1).max(top),
+            _ => return Err(Errno::ENOENT),
+        }
+    }
+    Ok(())
+}
+/// [`walk_gone`], or for a directory it does not know, `ENOENT` for a
+/// path that `named` something.
+fn walk_gone_or(at: &[u8], names: &[u8], at_root: bool, named: bool) -> Result<(), Errno> {
+    if below_task(at).is_some() {
+        walk_gone(at, names, at_root)
+    } else if named {
+        Err(Errno::ENOENT)
+    } else {
+        Ok(())
+    }
+}
 fn proc_task_gone(d: &Descriptor) -> bool {
     d.file
         .as_any()

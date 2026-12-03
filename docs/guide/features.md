@@ -2832,9 +2832,14 @@ kernel.
   Linux: below it are the generated files, `..` stops at it, and
   `/proc/<pid>/mountinfo` lists only the mounts under it. `/proc/self` and
   `/proc/thread-self` are followed to the caller's own directory, which a
-  child of `fork` keeps; once its task is gone, a path that names anything
-  from that root is `ESRCH`, as Linux's walk may not search it
-  (`proc_pid_permission`). The generated `/proc` and `/dev` are under
+  child of `fork` keeps. Once the task is gone, a walk from a root, a
+  working directory or a directory descriptor in its directory goes as
+  Linux's: the process's directory and its `task` may not be searched, for
+  `.` and `..` too, and the process's directory as the root is not opened
+  itself (`ESRCH`, `proc_pid_permission`); a thread's directory, `fd` and
+  the others find no name (`ENOENT`) and lead up. `getcwd` in the
+  process's or a thread's directory is `ENOENT`, as `proc_flush_pid` takes
+  them out of the dentry cache; in `fd` or `task` it gives the path. The generated `/proc` and `/dev` are under
   another root only where a bind mount of them or a proc file system
   mounted there puts them.
 

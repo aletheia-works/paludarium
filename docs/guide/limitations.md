@@ -298,15 +298,15 @@ verified.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
-- **Roots of their own, in part**: a root in a task's `/proc` directory
-  whose task is gone is `ESRCH` for a path that names anything from it, as
-  on Linux, but the root itself (`/`) is `ENOENT` for `open`, `stat` and
-  `chdir`, or shows the directory of a new task given the same ID, where
-  Linux's `stat` still finds it and `open` and `chdir` are `ESRCH`;
-  `getcwd` there gives `/` where Linux gives `ENOENT`. A working directory
-  in a task's directory whose task is gone gives `ENOENT` for the names in
-  it and lets `..` out, where Linux gives `ESRCH` for both, and its
-  `getcwd` gives its path, where Linux gives `ENOENT`. In
+- **Roots of their own, in part**: once the task of a directory in its
+  `/proc` directory is gone, `stat` of the process's directory as the root
+  (`/`) is `ESRCH`, where Linux's `stat` still finds it. A path from a
+  thread's directory or `fd` there that ends at a directory of the task
+  (`.`, or `..` as its last name), and a thread's directory as the root
+  itself, are looked up again by their path, which gives `ENOENT` or the
+  directory of a new task given the same ID, where Linux finds the old
+  directory. Below `net` there, names are `ENOENT` and `..` leads out,
+  where Linux still finds them. In
   a path that climbs above a root the kernel generates (such as
   `/proc/sys`), a `..` after a directory below that root ends the walk
   there, where Linux goes up. Another root's `/proc` or `/dev` shows

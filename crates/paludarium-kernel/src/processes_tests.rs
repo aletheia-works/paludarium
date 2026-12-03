@@ -8968,25 +8968,27 @@ mod task_refs {
         assert_eq!(syscall(&mut k, &mut t, &m, 3, [status, 0, 0, 0, 0, 0]), 0);
         finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(child));
-        assert_eq!(open_at(&mut k, &mut t, &m, dir, "status", 0), enoent());
+        // The walk may not search it (`proc_pid_permission`); a listing
+        // finds no task (`proc_pident_readdir`).
+        let esrch = Errno(3).to_syscall_return();
+        assert_eq!(open_at(&mut k, &mut t, &m, dir, "status", 0), esrch);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 217, [dir, DATA + 512, 512, 0, 0, 0]),
             enoent()
         );
         // The same number for a new task: the old directory is not its,
-        // though `..` still leads out of it.
+        // and `..` does not lead out of it either.
         let (other, ot, om) = fork(&mut k, &mut t, &m);
         let again = ot.tid;
         let path = format!("/proc/{again}");
         let old = open_at(&mut k, &mut t, &m, AT_FDCWD, &path, DIRECTORY);
         k.processes.hand_out(again);
-        assert_eq!(open_at(&mut k, &mut t, &m, old, "status", 0), enoent());
+        assert_eq!(open_at(&mut k, &mut t, &m, old, "status", 0), esrch);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 217, [old, DATA + 512, 512, 0, 0, 0]),
             enoent()
         );
-        let up = open_at(&mut k, &mut t, &m, old, "..", DIRECTORY);
-        assert!(up < 1024);
+        assert_eq!(open_at(&mut k, &mut t, &m, old, "..", DIRECTORY), esrch);
         let new = open_at(&mut k, &mut t, &m, AT_FDCWD, &format!("{path}/status"), 0);
         assert!(new < 1024);
         drop((other, om));
@@ -9128,13 +9130,72 @@ mod id_reuse {
         // The same ID for a new task, whose directory it is not.
         let (other, ot, om) = fork(&mut k, &mut t, &m);
         assert_eq!(ot.tid, ct.tid);
+        // The walk may not search it (`proc_pid_permission`), for `..` too,
+        // and `getcwd` finds it taken out of the dentry cache.
         assert_eq!(
             syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
-            e(Errno::ENOENT)
+            e(Errno(3))
         );
         put_path(&m, "..");
-        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]),
+            e(Errno(3))
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
         drop((other, om));
+    }
+    /// Below a process's directory, only its `task` is searched as the
+    /// directory itself is (`proc_pid_permission`); the thread's directory,
+    /// `fd` and the rest let the walk in, find no name, and lead up.
+    #[test]
+    fn directories_below_a_gone_task_s_proc_directory_are_walked_as_on_linux() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = ct.tid;
+        let open = |k: &mut Kernel, t: &mut Thread, dir: u64, path: &str| {
+            put_path(&m, path);
+            syscall(k, t, &m, 257, [dir, DATA, 0o200_000, 0, 0, 0])
+        };
+        let mut dirs = Vec::new();
+        for path in ["", "/task", &format!("/task/{pid}"), "/fd"] {
+            let fd = open(&mut k, &mut t, AT_FDCWD, &format!("/proc/{pid}{path}"));
+            assert!(fd < 1024, "{path}");
+            dirs.push(fd);
+        }
+        put_path(&m, &format!("/proc/{pid}/fd"));
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(pid));
+        let (base, tasks, thread, fds) = (dirs[0], dirs[1], dirs[2], dirs[3]);
+        let ns = format!("{pid}");
+        for (dir, path, errno) in [
+            (base, "fd", 3),
+            (base, ".", 3),
+            (tasks, &ns[..], 3),
+            (tasks, "..", 3),
+            (thread, "fd", 2),
+            (thread, &format!("../{pid}"), 3),
+            (thread, "./../.", 3),
+            (fds, "0", 2),
+            (fds, "../fd", 3),
+            (AT_FDCWD, "0", 2),
+            (AT_FDCWD, "../fd", 3),
+        ] {
+            assert_eq!(
+                open(&mut k, &mut t, dir, path),
+                e(Errno(errno)),
+                "{dir} {path}"
+            );
+        }
+        // `fd` stays in the dentry cache, as `proc_flush_pid` takes out only
+        // the process's and its threads' directories.
+        let n = syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]);
+        let mut cwd = vec![0; n as usize];
+        m.read(GuestAddr(DATA + 0x800), &mut cwd).unwrap();
+        assert_eq!(cwd, format!("/proc/{pid}/fd\0").as_bytes());
     }
     #[test]
     fn a_root_in_a_task_s_proc_directory_finds_nothing_once_it_is_gone() {
@@ -9171,8 +9232,9 @@ mod id_reuse {
         // The same ID for a new task, whose directory it is not.
         let (other, ot, om) = fork(&mut k, &mut t, &m);
         assert_eq!(ot.tid, ct.tid);
-        // The walk may not search the root, for `..` and `.` too.
-        for path in ["/status", "/../status", "/..", "/."] {
+        // The walk may not search the root, for `..` and `.` too, and it is
+        // not opened itself.
+        for path in ["/status", "/../status", "/..", "/.", "/"] {
             put_path(&m, path);
             assert_eq!(
                 syscall(&mut k, &mut t, &m, 2, [DATA, 0o200_000, 0, 0, 0, 0]),
@@ -9183,8 +9245,41 @@ mod id_reuse {
         // A working directory taken at the root kept its task: nothing of
         // the new task's is found from it.
         put_path(&m, "status");
-        assert!(syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]) >= 1024);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
+            e(Errno(3))
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
         drop((other, om));
+    }
+    /// A thread's directory as the root lets the walk in once its task is
+    /// gone: names are not found, `..` stays at the root.
+    #[test]
+    fn a_root_in_a_thread_s_proc_directory_finds_no_name_once_it_is_gone() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = ct.tid;
+        put_path(&m, &format!("/proc/{pid}/task/{pid}"));
+        assert_eq!(syscall(&mut k, &mut t, &m, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&m, "/");
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(pid));
+        for path in ["/status", "/../status", "/./../fd", "status", "../status"] {
+            put_path(&m, path);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]),
+                e(Errno::ENOENT),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
     }
     #[test]
     fn a_timer_on_a_process_s_cpu_time_finds_no_task_once_its_id_is_handed_out_again() {

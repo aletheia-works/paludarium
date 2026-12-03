@@ -4406,7 +4406,7 @@ impl Kernel {
             .aio()
             .new_process(group.aio(), child_mem.as_deref(), group.numa());
         // `copy_process` notes when the child was made (`start_boottime`).
-        group.set_started(pid, self.host.clock(ClockId::Monotonic).unwrap_or(0));
+        group.set_started(pid, self.host.clock(ClockId::Boottime).unwrap_or(0));
         inbox.tif().set_blocked(parent.state.signal_mask);
         group.register(pid, inbox.clone());
         // copy_semundo: CLONE_SYSVSEM shares the undo list, which the

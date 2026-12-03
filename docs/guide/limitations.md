@@ -672,8 +672,8 @@ verified.
   as on Linux, but not drawn as Linux draws them.
   No JIT compiles a program: the interpreter runs it. Of the helpers'
   values, the processor is 0, a network namespace's cookie is 1 (the
-  initial one's) in every namespace, the boot and coarse clocks are the
-  monotonic one, and `CLOCK_TAI` is the real time. The verifier's
+  initial one's) in every namespace, the coarse clock is the monotonic
+  one, and `CLOCK_TAI` is the real time. The verifier's
   rewrites are counted, not made: the interpreter runs the instructions as
   loaded. Linux's verifier knows of more branches that they are never
   taken than the one here does (below), and removes the code only those
@@ -994,8 +994,7 @@ verified.
   mask is read up to the size of one for the online CPUs, where Linux reads
   up to the size of one for every CPU that may be added (`nr_cpu_ids`), so
   a long mask that runs past its mapping may fault there and not here.
-  `CLOCK_BOOTTIME` is the monotonic clock, as the machine is never
-  suspended. An eventfd registered with
+  An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as those of
   most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
@@ -1859,7 +1858,13 @@ verified.
   boot-time clocks start near 0 when the emulator starts, where Linux's
   count from the machine's boot, so a negative offset larger than the time
   since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
-  the uptime is that time too. An absolute io_uring timeout
+  the uptime is that time too. The boot-time clock counts the time the
+  host was suspended only on Linux and macOS: on Windows and in
+  WebAssembly it is the monotonic clock. A POSIX timer, and an
+  `io_uring_enter` wait on a ring whose clock is `CLOCK_BOOTTIME`, keep
+  their end on the monotonic clock from when they are set, so one on the
+  boot-time clock that a suspension of the host overlaps ends that much
+  later, where Linux ends it as the host resumes. An absolute io_uring timeout
   (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.

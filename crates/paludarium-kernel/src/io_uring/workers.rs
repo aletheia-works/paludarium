@@ -191,10 +191,8 @@ pub(super) fn unregister_affinity(c: &Context<'_>) -> Result<u64, Errno> {
 /// `IORING_REGISTER_CLOCK` (`io_register_clock`): a `struct
 /// io_uring_clock_register` at `arg` (`EFAULT`) with no reserved field
 /// (`EINVAL`), whose clock, `CLOCK_MONOTONIC` or `CLOCK_BOOTTIME`
-/// (`EINVAL`), the ring's waits then measure their time on. The machine is
-/// never suspended here, so the boot-time clock is the monotonic one, and
-/// nothing changes.
-pub(super) fn register_clock(c: &Context<'_>, arg: u64) -> Result<u64, Errno> {
+/// (`EINVAL`), the ring's waits then measure their time on.
+pub(super) fn register_clock(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
     let mut reg = [0u8; 16];
     c.mem
         .read(GuestAddr(arg), &mut reg)
@@ -202,10 +200,14 @@ pub(super) fn register_clock(c: &Context<'_>, arg: u64) -> Result<u64, Errno> {
     if reg[4..].iter().any(|&b| b != 0) {
         return Err(Errno::EINVAL);
     }
-    match u32_at(&reg, 0) {
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(0),
-        _ => Err(Errno::EINVAL),
-    }
+    let boottime = match u32_at(&reg, 0) {
+        CLOCK_MONOTONIC => false,
+        CLOCK_BOOTTIME => true,
+        _ => return Err(Errno::EINVAL),
+    };
+    ring.boottime
+        .store(boottime, std::sync::atomic::Ordering::Relaxed);
+    Ok(0)
 }
 
 impl Ring {

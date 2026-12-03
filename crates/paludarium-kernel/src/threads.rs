@@ -49,8 +49,8 @@ struct Task {
     /// Its nice value. The leader's stays after it exits, as its zombie
     /// task does, until the process is reaped.
     nice: Option<i32>,
-    /// When it was made, on the monotonic clock (Linux's `start_boottime`,
-    /// as this host never suspends), kept as its nice value is; the
+    /// When it was made, on the boot-time clock (Linux's `start_boottime`),
+    /// kept as its nice value is; the
     /// leader's stays for the thread that ends its `execve`, as Linux's
     /// `de_thread` gives it the leader's.
     started: Option<u64>,
@@ -3570,7 +3570,7 @@ impl Kernel {
         self.group.set_started(
             tid,
             self.host
-                .clock(paludarium_host::ClockId::Monotonic)
+                .clock(paludarium_host::ClockId::Boottime)
                 .unwrap_or(0),
         );
         inbox.tif().set_blocked(state.signal_mask);

@@ -209,8 +209,9 @@ fn clock_nanosleep_clocks_and_flags() {
         .set_clock(paludarium_host::ClockId::Realtime, 1_000);
     f.host.set_clock(paludarium_host::ClockId::Monotonic, 100);
     timespec(&mut f, 0, 42);
-    // BOOTTIME sleeps on the monotonic clock, TAI on the real-time one, and
-    // flags other than TIMER_ABSTIME are not looked at.
+    // BOOTTIME sleeps on the boot-time clock (here the monotonic time), TAI
+    // on the real-time one, and flags other than TIMER_ABSTIME are not
+    // looked at.
     assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[7, 2, DATA, 0]), 0);
     assert_eq!(f.host.clock(paludarium_host::ClockId::Monotonic), Ok(142));
     assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[11, !1, DATA, 0]), 0);
@@ -227,6 +228,39 @@ fn clock_nanosleep_clocks_and_flags() {
             errno(Errno::EINVAL)
         );
     }
+}
+/// The boot-time clocks read, sleep and time on the host's boot-time
+/// clock, ahead of the monotonic one by the time the host was suspended,
+/// and `sysinfo` takes its uptime from it.
+#[test]
+fn boot_time_clocks_count_the_time_suspended() {
+    use paludarium_host::ClockId;
+    let mut f = fixture();
+    f.host.set_clock(ClockId::Monotonic, 100);
+    f.host.set_clock(ClockId::Boottime, 5_000_000_100);
+    for (clock, seconds) in [(1, 0), (4, 0), (7, 5), (9, 5)] {
+        assert_eq!(f.ret(syscalls::nr::CLOCK_GETTIME, &[clock, DATA]), 0);
+        let read = |at| f.mem.read_u64(GuestAddr(at)).unwrap();
+        assert_eq!((read(DATA), read(DATA + 8)), (seconds, 100), "{clock}");
+    }
+    // An absolute sleep ends at the boot-time clock's time, 42 ns on.
+    timespec(&mut f, 5, 142);
+    assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[7, 1, DATA, 0]), 0);
+    assert_eq!(f.host.clock(ClockId::Monotonic), Ok(142));
+    // A timerfd set to 10 ns past it has 10 ns left.
+    let fd = f.ret(syscalls::nr::TIMERFD_CREATE, &[7, 0]);
+    assert!((fd as i64) >= 0, "{fd}");
+    let new = DATA + 64;
+    for (at, value) in [(new, 0), (new + 8, 0), (new + 16, 5), (new + 24, 152)] {
+        f.mem.write(GuestAddr(at), &u64::to_le_bytes(value)).unwrap();
+    }
+    assert_eq!(f.ret(syscalls::nr::TIMERFD_SETTIME, &[fd, 1, new, 0]), 0);
+    assert_eq!(f.ret(syscalls::nr::TIMERFD_GETTIME, &[fd, DATA]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA + 16)).unwrap(), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA + 24)).unwrap(), 10);
+    // The uptime, rounded up to a second.
+    assert_eq!(f.ret(syscalls::nr::SYSINFO, &[DATA]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 6);
 }
 /// Linux's `make_process_cpuclock` and `make_thread_cpuclock`.
 fn cpu_clock_id(pid: u32, thread: bool, which: i32) -> u64 {

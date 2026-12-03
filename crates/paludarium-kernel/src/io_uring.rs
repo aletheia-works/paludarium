@@ -442,6 +442,9 @@ pub(crate) struct Ring {
     submitter: std::sync::OnceLock<crate::processes::TaskRef>,
     /// `IORING_SETUP_R_DISABLED`, until it is enabled.
     disabled: std::sync::atomic::AtomicBool,
+    /// `IORING_REGISTER_CLOCK` gave `CLOCK_BOOTTIME` (`ctx->clockid`), which
+    /// its waits then measure their time on.
+    boottime: std::sync::atomic::AtomicBool,
     restrictions: Mutex<register::Restrictions>,
     /// Its registrations are restricted by its task's restrictions
     /// (`IO_RING_F_RESTRICT_INHERITED`), which hold while it is disabled.
@@ -4303,6 +4306,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
             std::sync::OnceLock::new()
         },
         disabled: (flags & SETUP_R_DISABLED != 0).into(),
+        boottime: false.into(),
         restrictions: Mutex::new(register::of_task(c)),
         inherited: register::of_task(c).restricts_registrations(),
         personalities: Mutex::default(),
@@ -4579,16 +4583,25 @@ fn wait(
     let mut wanted = target.wrapping_sub(first);
     let timeouts = timeout::done(ring);
     let start = c.host.clock(paludarium_host::ClockId::Monotonic)? as i64;
+    // An absolute time is on the ring's clock (`io_get_time`); a boot-time
+    // one is moved to the monotonic clock the wait runs on.
+    let behind = if ring.boottime.load(std::sync::atomic::Ordering::Relaxed) {
+        (c.host.clock(paludarium_host::ClockId::Boottime)? as i64).wrapping_sub(start)
+    } else {
+        0
+    };
     // `KTIME_MAX` is no timeout.
     let deadline = arg
         .timeout
         .map(|time| {
             // As in Linux 7.0, not moved by the caller's time namespace
             // offsets (master's 45d2b37a37ab moves it).
-            if flags & ENTER_ABS_TIMER != 0 {
+            if flags & ENTER_ABS_TIMER == 0 {
+                time.wrapping_add(start)
+            } else if time == i64::MAX {
                 time
             } else {
-                time.wrapping_add(start)
+                time.wrapping_sub(behind)
             }
         })
         .filter(|end| *end != i64::MAX);
@@ -4809,7 +4822,7 @@ fn run_registration(
         workers::REGISTER_IOWQ_MAX_WORKERS if a[2] == 0 || a[3] as u32 != 2 => Err(Errno::EINVAL),
         workers::REGISTER_IOWQ_MAX_WORKERS => workers::register_max_workers(c, ring, a[2]),
         workers::REGISTER_CLOCK if a[2] == 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
-        workers::REGISTER_CLOCK => workers::register_clock(c, a[2]),
+        workers::REGISTER_CLOCK => workers::register_clock(c, ring, a[2]),
         REGISTER_EVENTFD | REGISTER_EVENTFD_ASYNC if a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_EVENTFD => register_eventfd(c, ring, a[2], false),
         REGISTER_EVENTFD_ASYNC => register_eventfd(c, ring, a[2], true),

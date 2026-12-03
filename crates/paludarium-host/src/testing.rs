@@ -15,6 +15,9 @@ pub type Busy = std::sync::Arc<dyn Fn() -> (u64, usize) + Send + Sync>;
 struct Streams {
     terminals: [Option<TerminalInfo>; 3],
     monotonic: u64,
+    /// How far the boot-time clock runs ahead of the monotonic one: the
+    /// time a host was suspended.
+    suspended: u64,
     realtime: u64,
     interrupt_wait: bool,
     stdin: Vec<u8>,
@@ -51,6 +54,7 @@ impl Default for Streams {
         Self {
             terminals: [None; 3],
             monotonic: 0,
+            suspended: 0,
             realtime: 1_700_000_000_000_000_000,
             interrupt_wait: false,
             stdin: Vec::new(),
@@ -73,6 +77,7 @@ impl Streams {
     fn now(&self, clock: ClockId) -> u64 {
         match clock {
             ClockId::Monotonic => self.monotonic,
+            ClockId::Boottime => self.monotonic.saturating_add(self.suspended),
             ClockId::Realtime => self.realtime,
         }
     }
@@ -111,11 +116,14 @@ impl RecordingHost {
         self.lock().terminals[stream.index()] = info;
     }
 
-    /// Sets a deterministic clock in nanoseconds.
+    /// Sets a deterministic clock in nanoseconds. The boot-time clock is
+    /// the monotonic one and the time suspended, which setting it sets (at
+    /// least the monotonic time).
     pub fn set_clock(&self, clock: ClockId, value: u64) {
         let mut s = self.lock();
         match clock {
             ClockId::Monotonic => s.monotonic = value,
+            ClockId::Boottime => s.suspended = value.saturating_sub(s.monotonic),
             ClockId::Realtime => s.realtime = value,
         }
     }

@@ -1164,6 +1164,7 @@ impl Event {
     pub(super) fn clock_now(&self) -> u64 {
         let id = match self.clockid {
             Some(0 | 11) => ClockId::Realtime,
+            Some(7) => ClockId::Boottime,
             _ => ClockId::Monotonic,
         };
         self.host.clock(id).unwrap_or(0)

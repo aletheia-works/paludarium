@@ -450,7 +450,8 @@ pub(crate) fn err(e: Errno) -> Outcome {
 /// The clock a `clock_nanosleep` sleeps on or a `timer_create` timer runs
 /// on, as Linux's `k_clock`s give them: TAI and REALTIME_ALARM on the
 /// real-time clock (TAI's offset is 0), BOOTTIME and BOOTTIME_ALARM on the
-/// monotonic one (this host never suspends); an alarm clock also needs
+/// boot-time one, which counts the time the host was suspended; an alarm
+/// clock also needs
 /// CAP_WAKE_ALARM ([`may_use_alarm`]). MONOTONIC_RAW and the coarse clocks
 /// can only be read (`EOPNOTSUPP`), as can the thread's CPU clock for a
 /// sleep (`thread`). Unknown clocks are `EINVAL`; [`posix_timer_clock`]
@@ -459,7 +460,8 @@ pub(crate) fn err(e: Errno) -> Outcome {
 fn timer_clock(id: u64, thread: Errno) -> Result<ClockId, Errno> {
     match id as u32 as i32 {
         0 | 8 | 11 => Ok(ClockId::Realtime),
-        1 | 7 | 9 => Ok(ClockId::Monotonic),
+        1 => Ok(ClockId::Monotonic),
+        7 | 9 => Ok(ClockId::Boottime),
         3 => Err(thread),
         4..=6 => Err(Errno::EOPNOTSUPP),
         _ => Err(Errno::EINVAL),
@@ -503,10 +505,10 @@ fn write_timespec(mem: &AddressSpace, addr: u64, nanos: u64) -> Result<(), Errno
     write_words(mem, addr, &[nanos / 1_000_000_000, nanos % 1_000_000_000])
 }
 /// What a `clockid_t` reads: a host clock, the time of its latest tick, or
-/// the CPU time of this process or thread or of another. MONOTONIC_RAW,
-/// BOOTTIME (this host never suspends), the two alarm clocks and TAI (with a
-/// TAI offset of 0, as Linux has until NTP sets one) read the monotonic and
-/// real-time clocks.
+/// the CPU time of this process or thread or of another. MONOTONIC_RAW
+/// reads the monotonic clock, BOOTTIME and BOOTTIME_ALARM the boot-time
+/// one, and REALTIME_ALARM and TAI (with a TAI offset of 0, as Linux has
+/// until NTP sets one) the real-time one.
 enum GuestClock {
     Host(ClockId),
     /// `CLOCK_REALTIME_COARSE` and `CLOCK_MONOTONIC_COARSE`: the time Linux's
@@ -526,7 +528,8 @@ enum GuestClock {
 fn guest_clock(c: &Context<'_>, id: u64, gettime: bool) -> Result<GuestClock, Errno> {
     Ok(match id as u32 as i32 {
         0 | 8 | 11 => GuestClock::Host(ClockId::Realtime),
-        1 | 4 | 7 | 9 => GuestClock::Host(ClockId::Monotonic),
+        1 | 4 => GuestClock::Host(ClockId::Monotonic),
+        7 | 9 => GuestClock::Host(ClockId::Boottime),
         5 => GuestClock::Coarse(ClockId::Realtime),
         6 => GuestClock::Coarse(ClockId::Monotonic),
         2 => GuestClock::ProcessCpu,
@@ -588,8 +591,9 @@ fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
             let mono = c.host.clock(ClockId::Monotonic)?;
             let since = mono % tick;
             match id {
-                ClockId::Monotonic => Ok(mono - since),
                 ClockId::Realtime => c.host.clock(id).map(|now| now.saturating_sub(since)),
+                // Only the monotonic clock has a coarse form besides.
+                ClockId::Monotonic | ClockId::Boottime => Ok(mono - since),
             }
         }
         GuestClock::ProcessCpu => Ok(c.group.process_cpu()),
@@ -1345,9 +1349,11 @@ fn posix_timer_clock(c: &Context<'_>, id: u64) -> Result<crate::timers::TimerClo
                 .ok_or(Errno::EINVAL),
             _ => Err(Errno::EINVAL),
         },
+        // A boot-time timer's deadline is kept on the monotonic clock too,
+        // from the boot-time clock's time when it is set.
         _ => timer_clock(id, Errno::EINVAL).map(|clock| match clock {
             ClockId::Realtime => TimerClock::Realtime,
-            ClockId::Monotonic => TimerClock::Monotonic,
+            ClockId::Monotonic | ClockId::Boottime => TimerClock::Monotonic,
         }),
     }
 }
@@ -1592,6 +1598,7 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let value = timespec_ktime(v_sec, v_nsec)?;
         let mono = c.host.clock(ClockId::Monotonic)?;
         let real = c.host.clock(ClockId::Realtime)?;
+        let boot = c.host.clock(ClockId::Boottime)?;
         let clock = timer_clock_of(c, timer_id(a[0]))?;
         if clock.is_cpu() {
             crate::account_cpu(c.host, c.group, c.process, c.tid);
@@ -1619,6 +1626,8 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             let old = timer_state(timer, mono);
             let now = if timer.clock == crate::timers::TimerClock::Realtime {
                 real
+            } else if matches!(timer.shown.clock, 7 | 9) {
+                boot
             } else {
                 mono
             };
@@ -5351,13 +5360,13 @@ fn sys_times(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome(result)
 }
 
-/// `struct sysinfo` (112 bytes): the uptime is the monotonic clock's, the
+/// `struct sysinfo` (112 bytes): the uptime is the boot-time clock's, the
 /// memory is a fixed [`SYSINFO_RAM`] with nothing used and no swap, the load
 /// averages are 0 and `procs` counts this process's threads.
 fn sys_sysinfo(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     // Rounded up to a whole second, as Linux's do_sysinfo rounds it, in the
     // caller's time namespace.
-    let uptime = match c.host.clock(ClockId::Monotonic) {
+    let uptime = match c.host.clock(ClockId::Boottime) {
         Ok(ns) => ns
             .saturating_add_signed(boottime_offset(c))
             .div_ceil(1_000_000_000),

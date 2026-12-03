@@ -2225,8 +2225,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_REGISTER_IOWQ_AFF` は CPU マスクを、マスクの大きさまで読み（ないときは `EINVAL`、
   `EFAULT`）、`IORING_UNREGISTER_IOWQ_AFF` はそれを戻します（引数があれば `EINVAL`）。
   io-wq のないスレッドでは、どちらも `EINVAL` です。`IORING_REGISTER_CLOCK` は、リングの待ちに
-  `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取ります（ほかの時計、予約した欄、引数の数は
-  `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
+  `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取り、`IORING_ENTER_ABS_TIMER` の時刻はその時計の
+  ものになります（ほかの時計、予約した欄、引数の数は `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
 
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
@@ -5320,9 +5320,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （下位 3 ビットが `3`）も `EINVAL` です。時計 ID は、Linux のシステムコールと同じく
   `int` として受け取るので、上位 32 ビットは見ません。
 
-- `clock_gettime` は、`CLOCK_MONOTONIC_RAW`、粗い時計、`CLOCK_BOOTTIME`（ホストは
-  サスペンドしないものとします）、アラームの時計、`CLOCK_TAI`（TAI のずれは 0）も
-  読めます。粗い時計は、Linux と同じく直近のティックの時刻を返し、`time` は
+- `clock_gettime` は、`CLOCK_MONOTONIC_RAW`、粗い時計、`CLOCK_BOOTTIME`、
+  アラームの時計、`CLOCK_TAI`（TAI のずれは 0）も読めます。粗い時計は、Linux と同じく直近のティックの時刻を返し、`time` は
   `CLOCK_REALTIME_COARSE` の秒を返します。そのため、どちらも `CLOCK_REALTIME` や
   `gettimeofday` より最大 1 ティック遅れます。ティックはホストのもので、ホストの
   `CLOCK_MONOTONIC_COARSE` の分解能です（ホストが教えない macOS、Windows、WebAssembly では
@@ -5330,8 +5329,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   単調時計でその倍数ちょうどに来て、Linux の時刻管理がティックごとに両方を更新するのと
   同じく、2 つの粗い時計は同じ瞬間に進みます。`clock_getres` は 1 ns、粗い時計では
   ティックの長さを返します。単調時計と起動時刻の時計は、Linux と同じくホストの起動から
-  数えるので、稼働時間はホストのものです。ブラウザーが起動時刻を教えない WebAssembly では、
-  エミュレーターが始まったときから数えます。
+  数え、起動時刻の時計はホストが休止した時間も足します。Linux ではホストの
+  `CLOCK_BOOTTIME`、macOS では眠った時間を含む稼働時間（`CLOCK_MONOTONIC_RAW`）で、
+  単調時計は含まない稼働時間（`CLOCK_UPTIME_RAW`）です。`/proc/uptime` と `sysinfo` の
+  稼働時間、`/proc/stat` の `btime`、`/proc/<pid>/stat` の開始時刻は、Linux と同じく
+  起動時刻の時計のものなので、ホストのものになります。ブラウザーが起動を教えない
+  WebAssembly では、どちらの時計もエミュレーターが始まったときから数えます。
 
 - `clock_nanosleep` と `timer_create` は、`CLOCK_REALTIME`、`CLOCK_MONOTONIC`、
   `CLOCK_BOOTTIME`、`CLOCK_TAI`、プロセスの CPU 時計で動きます。`timer_create` は、
@@ -5339,7 +5342,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   粗い時計は読むことしかできないので `EOPNOTSUPP` になり、スレッドの CPU 時計で眠る
   ときも `EOPNOTSUPP` です。`clock_nanosleep` は、`flags` のうち `TIMER_ABSTIME`
   しか見ません。アラームの時計でも動き、`CLOCK_REALTIME_ALARM` は実時間の時計、
-  `CLOCK_BOOTTIME_ALARM` は単調時計で動きます。CI のランナーのようにマシンを起こせる
+  `CLOCK_BOOTTIME_ALARM` は起動時刻の時計で動きます。CI のランナーのようにマシンを起こせる
   RTC がある Linux の `alarmtimer.c` と同じく、`CAP_WAKE_ALARM` が要ります。眠る場合は、
   要求を読み、次に `TIMER_ABSTIME` 以外の `flags` を断り（`EINVAL`）、そのあとで
   ケーパビリティのない呼び出し元を断ります（`EPERM`）。`timer_create` は、断る前に
@@ -6205,11 +6208,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   別のプログラムの ID）、検証器が通った命令の数を示します。`prog_jited` と実行の統計は 0 です。
   Linux が受け入れるのに検証器が断るものは [制限](./limitations) を参照してください。
 
-- timerfd は `CLOCK_REALTIME` か `CLOCK_MONOTONIC` で動き（`CLOCK_BOOTTIME` は
-  `CLOCK_MONOTONIC` として扱います）、絶対時刻と周期の指定ができます。読むと前回からの
+- timerfd は `CLOCK_REALTIME`、`CLOCK_MONOTONIC`、`CLOCK_BOOTTIME` で動き、
+  絶対時刻と周期の指定ができます。読むと前回からの
   満了の回数を返し、満了すると `poll` と `epoll` から読めるように見えます。
   `TFD_TIMER_CANCEL_ON_SET` は受け付けますが、ゲストは時計を設定できないので取り消しは
-  起きません。アラームの時計は `CLOCK_REALTIME` と `CLOCK_MONOTONIC` として動き、
+  起きません。アラームの時計は `CLOCK_REALTIME` と `CLOCK_BOOTTIME` として動き、
   `CAP_WAKE_ALARM` が要ります（`EPERM`。知らないフラグの `EINVAL` が先です）。
 
 - signalfd（`signalfd`、`signalfd4`）は、読むスレッドに保留されているシグナルのうち

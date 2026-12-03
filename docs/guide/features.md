@@ -2609,8 +2609,9 @@ kernel.
   (`EINVAL` for none, `EFAULT`), and `IORING_UNREGISTER_IOWQ_AFF` takes
   it back (`EINVAL` with an argument); both are `EINVAL` for a thread
   without an io-wq. `IORING_REGISTER_CLOCK` takes `CLOCK_MONOTONIC` or
-  `CLOCK_BOOTTIME` for the ring's waits (`EINVAL` for another clock, a
-  reserved field or an argument count, `EFAULT`). Linux master keeps all
+  `CLOCK_BOOTTIME` for the ring's waits, whose `IORING_ENTER_ABS_TIMER`
+  times are then on that clock (`EINVAL` for another clock, a reserved
+  field or an argument count, `EFAULT`). Linux master keeps all
   of these as 7.0 does.
 
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
@@ -6271,7 +6272,7 @@ kernel.
   system calls take it, so the high 32 bits are not looked at.
 
 - `clock_gettime` also reads `CLOCK_MONOTONIC_RAW`, the coarse clocks,
-  `CLOCK_BOOTTIME` (the host never suspends), the alarm clocks and
+  `CLOCK_BOOTTIME`, the alarm clocks and
   `CLOCK_TAI` (with a TAI offset of 0). The coarse clocks give the time of
   the latest tick, and `time` gives the seconds of `CLOCK_REALTIME_COARSE`,
   as Linux's do, so either can be up to a tick behind `CLOCK_REALTIME` and
@@ -6282,9 +6283,15 @@ kernel.
   moving at the same instant, as Linux's timekeeping updates both at each
   tick. `clock_getres` gives 1 ns,
   and the tick for the coarse clocks. The monotonic and boot-time clocks
-  count from the host's boot, as Linux's do, so the uptime is the host's;
-  in WebAssembly, where the browser does not tell it, they count from when
-  the emulator started.
+  count from the host's boot, as Linux's do, and the boot-time one adds
+  the time the host was suspended: on Linux it is the host's
+  `CLOCK_BOOTTIME`, on macOS its uptime with the time asleep
+  (`CLOCK_MONOTONIC_RAW`), where the monotonic clock is its uptime without
+  it (`CLOCK_UPTIME_RAW`). The uptime in `/proc/uptime` and `sysinfo`,
+  `/proc/stat`'s `btime` and the start times in `/proc/<pid>/stat` are on
+  the boot-time clock, as Linux's are, so they are the host's. In
+  WebAssembly, where the browser does not tell the boot, both clocks count
+  from when the emulator started.
 
 - `clock_nanosleep` and `timer_create` run on `CLOCK_REALTIME`,
   `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, `CLOCK_TAI` and the process's CPU
@@ -6293,7 +6300,7 @@ kernel.
   only be read), as does the thread's CPU clock for a sleep, and
   `clock_nanosleep` looks at no flag but `TIMER_ABSTIME`. They also run on
   the alarm clocks, `CLOCK_REALTIME_ALARM` on the real-time clock and
-  `CLOCK_BOOTTIME_ALARM` on the monotonic one, with `CAP_WAKE_ALARM`, as
+  `CLOCK_BOOTTIME_ALARM` on the boot-time one, with `CAP_WAKE_ALARM`, as
   Linux's `alarmtimer.c` with an RTC that can wake the machine, as the CI
   runners have: a sleep reads its request, then refuses any flag but
   `TIMER_ABSTIME` (`EINVAL`), then a caller without the capability
@@ -7358,12 +7365,12 @@ kernel.
   [Limitations](./limitations) for what the verifier refuses that Linux
   takes.
 
-- A timerfd runs on `CLOCK_REALTIME` or `CLOCK_MONOTONIC` (`CLOCK_BOOTTIME`
-  as `CLOCK_MONOTONIC`), with absolute and periodic settings. A read returns
+- A timerfd runs on `CLOCK_REALTIME`, `CLOCK_MONOTONIC` or
+  `CLOCK_BOOTTIME`, with absolute and periodic settings. A read returns
   the expirations since the last one, and `poll` and `epoll` see it readable
   once it has expired. `TFD_TIMER_CANCEL_ON_SET` is accepted, but the guest
   cannot set the clock, so it never cancels. The alarm clocks run as
-  `CLOCK_REALTIME` and `CLOCK_MONOTONIC` and need `CAP_WAKE_ALARM`
+  `CLOCK_REALTIME` and `CLOCK_BOOTTIME` and need `CAP_WAKE_ALARM`
   (`EPERM`, after unknown flags give `EINVAL`).
 
 - A signalfd (`signalfd`, `signalfd4`) reads the signals of its mask that are

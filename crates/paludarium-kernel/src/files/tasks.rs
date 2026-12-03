@@ -1304,13 +1304,16 @@ pub(super) fn timens_offsets(
         if !creds.capable_in(crate::credentials::CAP_SYS_TIME, target.owner()) {
             return Err(Errno::EPERM);
         }
-        // The host never suspends: its boot time is its monotonic time.
-        let clock = i128::from(host.clock(paludarium_host::ClockId::Monotonic)?);
+        // Each offset moves its own clock, the monotonic or the boot-time
+        // one, as Linux's `proc_timens_set_offset` reads them.
+        let monotonic = i128::from(host.clock(paludarium_host::ClockId::Monotonic)?);
+        let boottime = i128::from(host.clock(paludarium_host::ClockId::Boottime)?);
         // KTIME_SEC_MAX: KTIME_MAX in whole seconds. Each offset, and the
         // clock it moves, stay within it, the clock within half and not
         // below 0.
         const MOST: i128 = i64::MAX as i128 / 1_000_000_000;
-        for &(_, offset) in &offsets {
+        for &(boot, offset) in &offsets {
+            let clock = if boot { boottime } else { monotonic };
             let seconds = offset.div_euclid(1_000_000_000);
             let moved = (clock + offset).div_euclid(1_000_000_000);
             if !(-MOST..=MOST).contains(&seconds) || !(0..=MOST / 2).contains(&moved) {

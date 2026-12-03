@@ -148,6 +148,8 @@ impl Host for WasmHost {
             Err(Error::new(ErrorKind::Host, "Worker randomness unavailable"))
         }
     }
+    /// The browser tells no time asleep, so the boot-time clock is the
+    /// monotonic one.
     fn clock(&self, clock: ClockId) -> Result<u64, Errno> {
         // SAFETY: scalar import, no guest pointer, JS returns milliseconds.
         let value = unsafe { clock_ms(if clock == ClockId::Realtime { 0 } else { 1 }) };

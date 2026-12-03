@@ -1095,7 +1095,7 @@ fn start_account(
         // A thread no clone made, the first process's, was made about now.
         group.set_started(
             tid,
-            host.clock(paludarium_host::ClockId::Monotonic).unwrap_or(0),
+            host.clock(paludarium_host::ClockId::Boottime).unwrap_or(0),
         );
         now()
     })

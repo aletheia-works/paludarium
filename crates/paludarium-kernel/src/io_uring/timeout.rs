@@ -90,12 +90,13 @@ struct Expiry {
 impl Expiry {
     /// `hrtimer_start`: a relative time is from now, on the monotonic clock
     /// whichever the timer's is (`__hrtimer_setup`), and an absolute one on
-    /// the timer's. The machine is never suspended, so `CLOCK_BOOTTIME` is
-    /// `CLOCK_MONOTONIC`.
+    /// the timer's.
     fn new(host: &dyn Host, timer_flags: u32, abs: bool, time: u64) -> Self {
         if abs {
             let clock = if timer_flags & REALTIME != 0 {
                 ClockId::Realtime
+            } else if timer_flags & BOOTTIME != 0 {
+                ClockId::Boottime
             } else {
                 ClockId::Monotonic
             };
@@ -113,6 +114,7 @@ impl Expiry {
 struct Now {
     monotonic: u64,
     realtime: u64,
+    boottime: u64,
 }
 
 impl Now {
@@ -120,6 +122,7 @@ impl Now {
         Self {
             monotonic: host.clock(ClockId::Monotonic).unwrap_or(0),
             realtime: host.clock(ClockId::Realtime).unwrap_or(0),
+            boottime: host.clock(ClockId::Boottime).unwrap_or(0),
         }
     }
 
@@ -128,6 +131,7 @@ impl Now {
         let now = match expiry.clock {
             ClockId::Realtime => self.realtime,
             ClockId::Monotonic => self.monotonic,
+            ClockId::Boottime => self.boottime,
         };
         now.checked_sub(expiry.at)
     }
@@ -138,6 +142,9 @@ impl Now {
             ClockId::Realtime => self
                 .monotonic
                 .saturating_add(expiry.at.saturating_sub(self.realtime)),
+            ClockId::Boottime => self
+                .monotonic
+                .saturating_add(expiry.at.saturating_sub(self.boottime)),
             ClockId::Monotonic => expiry.at,
         }
     }

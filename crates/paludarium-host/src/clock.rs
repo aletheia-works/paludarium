@@ -10,6 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub enum ClockId {
     Realtime,
     Monotonic,
+    /// The monotonic time and the time the host was suspended, as Linux's
+    /// `CLOCK_BOOTTIME`; the monotonic time where the host does not tell.
+    Boottime,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitOutcome {
@@ -25,22 +28,56 @@ pub(crate) fn native_clock(clock: ClockId) -> Result<u64, Errno> {
             .map_err(|_| Errno::EIO)
             .and_then(|d| u64::try_from(d.as_nanos()).map_err(|_| Errno::ERANGE)),
         ClockId::Monotonic => since_boot(),
+        ClockId::Boottime => since_boot_with_suspend(),
     }
 }
 /// The host's monotonic time, counted from its boot as Linux's
-/// `CLOCK_MONOTONIC` counts it, so that the guest's monotonic and boot-time
-/// clocks, its uptime and the offsets a time namespace takes are the
-/// host's.
+/// `CLOCK_MONOTONIC` counts it, so that the guest's monotonic clock, and
+/// the offsets a time namespace takes, are the host's.
 #[cfg(target_os = "linux")]
 fn since_boot() -> Result<u64, Errno> {
     nanoseconds(rustix::time::clock_gettime(
         rustix::time::ClockId::Monotonic,
     ))
 }
+/// The host's time since boot with the time it was suspended, its
+/// `CLOCK_BOOTTIME`, which the guest's boot-time clock and uptime are.
+#[cfg(target_os = "linux")]
+fn since_boot_with_suspend() -> Result<u64, Errno> {
+    nanoseconds(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+}
+/// macOS's time since boot without the time it slept (`CLOCK_UPTIME_RAW`,
+/// `mach_absolute_time`), as Linux's `CLOCK_MONOTONIC`.
+#[cfg(target_os = "macos")]
+fn since_boot() -> Result<u64, Errno> {
+    macos_clock(libc::CLOCK_UPTIME_RAW)
+}
+/// macOS's time since boot with the time it slept (`CLOCK_MONOTONIC_RAW`,
+/// `mach_continuous_time`), as Linux's `CLOCK_BOOTTIME`.
+#[cfg(target_os = "macos")]
+fn since_boot_with_suspend() -> Result<u64, Errno> {
+    macos_clock(libc::CLOCK_MONOTONIC_RAW)
+}
+#[cfg(target_os = "macos")]
+fn macos_clock(id: libc::clockid_t) -> Result<u64, Errno> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the out pointer is a live, aligned timespec.
+    if unsafe { libc::clock_gettime(id, &raw mut t) } != 0 {
+        return Err(Errno::EIO);
+    }
+    u64::try_from(t.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(u64::try_from(t.tv_nsec).ok()?))
+        .ok_or(Errno::ERANGE)
+}
 /// Elsewhere the host's time since boot is read once, and `Instant` counts
-/// on from it: macOS's `CLOCK_MONOTONIC` has only microseconds, Windows'
-/// interrupt time 100 ns. A host that gives none starts at 0.
-#[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+/// on from it, as Windows' interrupt time has only 100 ns. A host that
+/// gives none starts at 0.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32")))]
 fn since_boot() -> Result<u64, Errno> {
     use std::{sync::OnceLock, time::Instant};
     static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
@@ -50,8 +87,14 @@ fn since_boot() -> Result<u64, Errno> {
         .and_then(|elapsed| elapsed.checked_add(base))
         .ok_or(Errno::ERANGE)
 }
-/// macOS's time since boot.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// These hosts' time with suspend is not read: the boot-time clock is the
+/// monotonic one, as for a host that never suspends.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32")))]
+fn since_boot_with_suspend() -> Result<u64, Errno> {
+    since_boot()
+}
+/// Another Unix host's time since boot.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn boot_base() -> u64 {
     nanoseconds(rustix::time::clock_gettime(
         rustix::time::ClockId::Monotonic,
@@ -384,15 +427,47 @@ mod tests {
         let value = native_clock(ClockId::Monotonic).unwrap();
         assert!((before..=host()).contains(&value), "{before} {value}");
     }
+    /// The boot-time clock is the host's `CLOCK_BOOTTIME`, the monotonic
+    /// time and the time the host was suspended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_time_is_the_host_s_since_boot_with_suspend() {
+        let host =
+            || nanoseconds(rustix::time::clock_gettime(rustix::time::ClockId::Boottime)).unwrap();
+        let before = host();
+        let value = native_clock(ClockId::Boottime).unwrap();
+        assert!((before..=host()).contains(&value), "{before} {value}");
+    }
+    /// On macOS the monotonic clock is the time since boot without sleep
+    /// (`CLOCK_UPTIME_RAW`, which `Instant` reads), and the boot-time one
+    /// adds the time asleep (`CLOCK_MONOTONIC_RAW`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clocks_are_its_uptime_without_and_with_sleep() {
+        for (clock, id) in [
+            (ClockId::Monotonic, libc::CLOCK_UPTIME_RAW),
+            (ClockId::Boottime, libc::CLOCK_MONOTONIC_RAW),
+        ] {
+            let before = macos_clock(id).unwrap();
+            let value = native_clock(clock).unwrap();
+            let after = macos_clock(id).unwrap();
+            assert!(before > 0 && (before..=after).contains(&value), "{clock:?}");
+        }
+    }
     /// Elsewhere it starts at the host's time since boot and keeps going.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn monotonic_time_starts_at_the_host_s_boot_time() {
         let base = boot_base();
         let first = native_clock(ClockId::Monotonic).unwrap();
-        // macOS reads its base in whole microseconds.
-        assert!(base > 0 && first + 1_000 >= base, "{base} {first}");
+        assert!(base > 0 && first >= base, "{base} {first}");
         assert!(native_clock(ClockId::Monotonic).unwrap() >= first);
+    }
+    /// The boot-time clock never runs behind the monotonic one.
+    #[test]
+    fn boot_time_is_at_least_the_monotonic_time() {
+        let monotonic = native_clock(ClockId::Monotonic).unwrap();
+        assert!(native_clock(ClockId::Boottime).unwrap() >= monotonic);
     }
     #[test]
     fn thread_cpu_time_grows_with_work_and_not_past_wall_time() {

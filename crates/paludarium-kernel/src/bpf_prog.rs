@@ -853,14 +853,13 @@ impl FilterSocket {
 }
 
 impl crate::bpf_interp::Kernel for Receiving<'_> {
-    /// The emulator's boot time runs as its monotonic clock, `CLOCK_TAI` as
-    /// its real time, and the coarse clock as the fine one.
+    /// `CLOCK_TAI` runs as the real time, and the coarse clock as the fine
+    /// one.
     fn clock(&mut self, clock: crate::bpf_interp::Clock) -> u64 {
         use crate::bpf_interp::Clock;
         let id = match clock {
-            Clock::Monotonic | Clock::Boot | Clock::MonotonicCoarse => {
-                paludarium_host::ClockId::Monotonic
-            }
+            Clock::Monotonic | Clock::MonotonicCoarse => paludarium_host::ClockId::Monotonic,
+            Clock::Boot => paludarium_host::ClockId::Boottime,
             Clock::Tai => paludarium_host::ClockId::Realtime,
         };
         self.host.and_then(|h| h.clock(id).ok()).unwrap_or(0)

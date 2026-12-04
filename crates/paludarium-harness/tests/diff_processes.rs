@@ -618,6 +618,10 @@ mod linux {
         keys_proc => ("keys-proc", "keys", root),
         // Makes keys as root, as the other keys cases do.
         keys_proc_threads => ("keys-proc-threads", "keys", root),
+        // Restricts itself without no_new_privs, which needs CAP_SYS_ADMIN.
+        keys_proc_landlock => ("keys-proc-landlock", "keys", root),
+        // Maps uid 0 into the user namespaces it joins and makes.
+        keys_proc_userns => ("keys-proc-userns", "keys", root),
         // Writes root's key sysctls and becomes a user of its own.
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.

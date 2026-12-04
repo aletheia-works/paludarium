@@ -1483,7 +1483,8 @@ verified.
   taken, but nothing is logged. With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
-  once, and `/proc` shows it after each one's next system call. A
+  once, and `/proc` shows it after each one's next system call; the
+  keyrings in `/proc/keys` count their credentials as their own at once. A
   rename's Landlock check comes after its permission checks, where Linux's
   comes before them, which shows only when both refuse. A rule on a file under
   `/proc` does not count for `execve`. An open checks the file its path

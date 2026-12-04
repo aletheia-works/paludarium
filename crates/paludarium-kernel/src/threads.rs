@@ -2106,14 +2106,17 @@ impl ThreadGroup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *sync = domain.clone();
-        for ids in self
-            .tasks()
-            .by_tid
-            .values_mut()
-            .filter_map(|task| task.ids.as_mut())
-        {
-            ids.landlock = domain.clone();
+        // Linux's task works commit new credentials in every thread before
+        // the call returns, so each holds its keyrings on its own now.
+        let mut old = Vec::new();
+        for task in self.tasks().by_tid.values_mut() {
+            if let Some(ids) = task.ids.as_mut() {
+                ids.landlock = domain.clone();
+            }
+            let own = task.keyrings.as_ref().map(crate::keys::Keyrings::own);
+            old.extend(own.and_then(|own| task.keyrings.replace(own)));
         }
+        drop(old);
         self.landlock_syncs.fetch_add(1, Ordering::SeqCst) + 1
     }
     /// A TSYNC (seccomp's or Landlock's) of a thread with
@@ -2131,14 +2134,9 @@ impl ThreadGroup {
     /// A thread entering the kernel takes the domain of a
     /// `LANDLOCK_RESTRICT_SELF_TSYNC` it has not taken yet, as Linux's task
     /// work does before it returns to the thread.
-    pub(crate) fn take_landlock(
-        &self,
-        tid: u32,
-        credentials: &mut crate::credentials::Credentials,
-    ) {
+    pub(crate) fn take_landlock(&self, credentials: &mut crate::credentials::Credentials) {
         let syncs = self.landlock_syncs.load(Ordering::SeqCst);
         if syncs != credentials.landlock_sync {
-            self.own_keyrings(tid);
             let sync = self
                 .landlock_sync
                 .lock()

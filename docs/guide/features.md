@@ -1824,10 +1824,12 @@ kernel.
   has a thread keyring, and a thread that changes its credentials
   (`setuid`, `capset`, the capability `prctl`s, a keyring of its own and
   the like) gets credentials of its own; a `setresuid` or `setresgid`
-  that changes nothing changes no credentials. Revoking a key ends its life then,
-  as Linux, whose `revoked_at` shares the expiry's storage, does:
-  `/proc/keys` shows it `expd`, and the collector unlinks it `gc_delay`
-  seconds later.
+  that changes nothing changes no credentials. A
+  `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread credentials of its own
+  before it returns, as Linux's task works do. Revoking a key ends its
+  life then, as Linux, whose `revoked_at` shares the expiry's storage,
+  does: `/proc/keys` shows it `expd`, and the collector unlinks it
+  `gc_delay` seconds later.
   `keyctl` takes every option of a kernel built without big keys,
   Diffie-Hellman, asymmetric keys and notifications: `GET_KEYRING_ID`,
   `JOIN_SESSION_KEYRING` (named sessions too), `UPDATE`, `REVOKE`, `CHOWN`,

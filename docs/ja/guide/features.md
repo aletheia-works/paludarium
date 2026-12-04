@@ -1596,9 +1596,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   新しいスレッドは、作ったスレッドがスレッドのキーリングを持たなければその資格情報を共有し、
   資格情報を変えたスレッド（`setuid`、`capset`、ケーパビリティの `prctl`、自分のキーリングなど）は
   自分の資格情報を持ちます。何も変えない `setresuid` や `setresgid` は、資格情報を変えません。
-  鍵を取り消すと、`revoked_at` が
-  期限と同じ場所に入る Linux と同じく、その時点で期限が切れます。`/proc/keys` には `expd` と出て、
-  ガベージコレクターが `gc_delay` 秒後にリンクを外します。
+  `LANDLOCK_RESTRICT_SELF_TSYNC` は、Linux のタスクワークと同じく、戻る前にすべてのスレッドに
+  自分の資格情報を持たせます。
+  鍵を取り消すと、`revoked_at` が期限と同じ場所に入る Linux と同じく、その時点で期限が切れます。
+  `/proc/keys` には `expd` と出て、ガベージコレクターが `gc_delay` 秒後にリンクを外します。
   `keyctl` は、big key、Diffie-Hellman、非対称鍵、通知のないカーネルの
   すべてのオプションを受け付けます。`GET_KEYRING_ID`、`JOIN_SESSION_KEYRING`（名前付きの
   セッションも）、`UPDATE`、`REVOKE`、`CHOWN`、`SETPERM`、`DESCRIBE`、`CLEAR`、`LINK`、

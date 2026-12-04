@@ -17392,12 +17392,13 @@ static void cr_generated_up_at(const char *root, const char *up, const char *fil
    is not there; a working directory taken through them is the directory. */
 static void cr_generated_dots(void) {
     const char *paths[] = {
-        "/dev/./null", "/dev/../dev/null", "/dev/pts/../null", "/dev/pts/./ptmx",
+        "/dev/./null", "/dev/../dev/null", "/dev/pts/../null", "/dev/pts/.",
         "/proc/self/./status", "/proc/self/fd/../status", "/proc/../proc/self/status",
         "/proc/sys/./kernel/ostype", "/proc/sys/../self/status",
         "/proc/thread-self/../../status", "/dev/fd/../status", "/proc/net/../status",
         "/proc/self/status/../status", "/dev/null/../null", "/proc/mounts/..",
-        "/proc/self/ns/net/..", "/proc/sys/kernel/none/../ostype", 0};
+        "/proc/self/ns/net/..", "/proc/sys/kernel/none/../ostype", "/proc/../dev/./null",
+        "/dev/../proc/self/fd/../status", 0};
     printf("generated dots:");
     for (int i = 0; paths[i]; i++) {
         struct stat st;

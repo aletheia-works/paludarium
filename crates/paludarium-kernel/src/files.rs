@@ -10997,8 +10997,11 @@ fn proc_device(fs: &dyn FileSystem, device: u64) -> u64 {
 /// links followed first (a `..` after `/proc/thread-self` or `/dev/fd`
 /// goes up from where it leads), and at the root a `..` stays. A name on
 /// the way that is not there is `ENOENT`, and one that is no directory
-/// `ENOTDIR`. Names before `/proc` or `/dev`, and those after a `..` that
-/// leads out of them, are left as they are, for the file system's walk.
+/// `ENOTDIR`. Names before `/proc` or `/dev`, and those after a name of
+/// the file system's there (`/dev/shm`), are left as they are, for the
+/// file system's walk; after a `..` that leads out of them, the rest is
+/// walked again from there, as it may come back into them
+/// (`/proc/../dev/./null`).
 fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
     let dot = |name: &[u8]| name == b"." || name == b"..";
     let names: Vec<&[u8]> = path
@@ -11020,12 +11023,19 @@ fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
     let root = c.files.root();
     for (k, name) in names.iter().enumerate().skip(next) {
         if !Generated::of(&at).kernels() {
-            // Out of them: the file system's walk takes the rest.
+            // Out of them: the rest from there, which may come back in when
+            // a `.` or `..` (or the link before it) led out. That path is
+            // shorter, so this ends; a name of the file system's
+            // (`/dev/shm`) leaves the rest to its walk.
             let mut out = names[k..].iter().fold(at, |at, name| child_of(&at, name));
             if path.ends_with(b"/") {
                 out.push(b'/');
             }
-            return Ok(out);
+            return if dot(names[k - 1]) {
+                generated_dots(c, &out)
+            } else {
+                Ok(out)
+            };
         }
         if !dot(name) {
             at = child_of(&at, name);

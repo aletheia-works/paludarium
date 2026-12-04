@@ -20,7 +20,8 @@
  * death signal. Each comes while another thread waits in ppoll with it
  * unblocked, and again blocked, to see whether it is kept pending. Mode
  * kernel-init-pdeath-handled gives the init a handler for the parent death
- * signal, to show it is sent at all. The init is a child's child, in a user
+ * signal, to show it is sent at all, and kernel-init-pdeath-blocked blocks it
+ * with none, to see it kept pending as the others are. The init is a child's child, in a user
  * and PID namespace of its own, so no root is needed. */
 
 static void say(const char *format, ...) {
@@ -148,8 +149,26 @@ static int pdeath_handled(int done) {
     return 7;
 }
 
-static int init_main(int done, int handled) {
-    if (handled) return pdeath_handled(done);
+/* The same with no handler, blocked: the parent's end of the ready pipe
+ * closes as it exits, a moment before it sends the signal. */
+static int pdeath_blocked(int done) {
+    say("init is 1 %d", getpid() == 1);
+    block(SIGUSR2, SIG_BLOCK);
+    prctl(PR_SET_PDEATHSIG, SIGUSR2);
+    close(ready[0]);
+    write(ready[1], "r", 1);
+    struct pollfd gone = {ready[1], 0, 0};
+    poll(&gone, 1, 2000);
+    struct timespec t = {0, 200000000};
+    ppoll(NULL, 0, &t, NULL);
+    say("pdeath blocked pending=%d", pending(SIGUSR2));
+    close(done);
+    return 7;
+}
+
+static int init_main(int done, int kind) {
+    if (kind == 1) return pdeath_handled(done);
+    if (kind == 2) return pdeath_blocked(done);
     say("init is 1 %d", getpid() == 1);
     probe("pipe", SIGPIPE, 300);
 
@@ -185,8 +204,10 @@ static int init_main(int done, int handled) {
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
-    int handled = !strcmp(mode, "kernel-init-pdeath-handled");
-    if (!handled && strcmp(mode, "kernel-init-signals")) return 2;
+    int kind = !strcmp(mode, "kernel-init-pdeath-handled") ? 1
+               : !strcmp(mode, "kernel-init-pdeath-blocked") ? 2
+                                                             : 0;
+    if (!kind && strcmp(mode, "kernel-init-signals")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     int done[2];
     pipe(done);
@@ -196,7 +217,7 @@ int main(int argc, char **argv) {
         close(done[0]);
         if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);
         pid_t init = fork();
-        if (init == 0) _exit(init_main(done[1], handled));
+        if (init == 0) _exit(init_main(done[1], kind));
         close(done[1]);
         close(ready[1]);
         /* Leaves once the init waits for the parent death signal. */

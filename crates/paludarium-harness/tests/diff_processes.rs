@@ -917,6 +917,7 @@ mod linux {
         processes_job_stop => ("job-stop", "process"),
         processes_kcmp => ("kcmp", "process"),
         processes_kernel_info => ("kernel-info", "process"),
+        processes_kernel_init_pdeath_blocked => ("kernel-init-pdeath-blocked", "kernel-init-signals"),
         processes_kernel_init_pdeath_handled => ("kernel-init-pdeath-handled", "kernel-init-signals"),
         processes_kernel_init_signals => ("kernel-init-signals", "kernel-init-signals"),
         processes_kernel_sysctl => ("kernel-sysctl", "process", root),

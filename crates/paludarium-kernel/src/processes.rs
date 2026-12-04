@@ -3537,6 +3537,10 @@ impl Kernel {
             // credentials.
             7 | 8 | 23 | 24 | 27 | 28 | 47 => {
                 if let Some(done) = thread.state.credentials.prctl(a) {
+                    // The options that set something commit new credentials.
+                    if done.is_ok() && (matches!(a[0], 8 | 24 | 28) || a[0] == 47 && a[1] != 1) {
+                        self.group.own_keyrings(thread.tid);
+                    }
                     return done;
                 }
             }
@@ -4013,6 +4017,7 @@ impl Kernel {
         }
         if credentials != thread.state.credentials {
             self.group.set_task_ids(thread.tid, credentials.task_ids());
+            self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;
         }
         if let Some(files) = files {
@@ -4296,6 +4301,7 @@ impl Kernel {
         self.group.set_namespaces(thread.tid, mine);
         if credentials != thread.state.credentials {
             self.group.set_task_ids(thread.tid, credentials.task_ids());
+            self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;
         }
         self.namespaces_record(thread);

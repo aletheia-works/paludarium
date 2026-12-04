@@ -616,6 +616,8 @@ mod linux {
         keys_permissions => ("keys-permissions", "keys", root),
         // Makes keys as root and reads /proc/keys as nobody too.
         keys_proc => ("keys-proc", "keys", root),
+        // Makes keys as root, as the other keys cases do.
+        keys_proc_threads => ("keys-proc-threads", "keys", root),
         // Writes root's key sysctls and becomes a user of its own.
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.

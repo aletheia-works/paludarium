@@ -2127,9 +2127,14 @@ impl ThreadGroup {
     /// A thread entering the kernel takes the domain of a
     /// `LANDLOCK_RESTRICT_SELF_TSYNC` it has not taken yet, as Linux's task
     /// work does before it returns to the thread.
-    pub(crate) fn take_landlock(&self, credentials: &mut crate::credentials::Credentials) {
+    pub(crate) fn take_landlock(
+        &self,
+        tid: u32,
+        credentials: &mut crate::credentials::Credentials,
+    ) {
         let syncs = self.landlock_syncs.load(Ordering::SeqCst);
         if syncs != credentials.landlock_sync {
+            self.own_keyrings(tid);
             let sync = self
                 .landlock_sync
                 .lock()
@@ -2263,6 +2268,16 @@ impl ThreadGroup {
     }
     pub(crate) fn set_keyrings(&self, tid: u32, keyrings: crate::keys::Keyrings) {
         let old = self.tasks().entry(tid).keyrings.replace(keyrings);
+        drop(old);
+    }
+    /// Thread `tid` changed its credentials (`commit_creds`): its keyrings
+    /// are no longer the ones it shared.
+    pub(crate) fn own_keyrings(&self, tid: u32) {
+        let mut tasks = self.tasks();
+        let task = tasks.entry(tid);
+        let own = task.keyrings.as_ref().map(crate::keys::Keyrings::own);
+        let old = own.and_then(|own| task.keyrings.replace(own));
+        drop(tasks);
         drop(old);
     }
     /// The thread and keyrings of a group of one thread.
@@ -3596,14 +3611,14 @@ impl Kernel {
         let mut state = parent.state.clone();
         self.group
             .set_task_ids(tid, parent.state.credentials.task_ids());
-        // A new thread of a thread with a thread keyring gets one of its
-        // own; it shares the process keyring (`copy_creds`).
-        let keyrings = self.group.keyrings(parent.tid);
-        let thread_keyring = keyrings.has_thread_keyring().then(|| {
+        // A new thread shares its maker's credentials, keyrings and all,
+        // unless the maker has a thread keyring: then it gets credentials
+        // and a thread keyring of its own, and the same process keyring
+        // (`copy_creds`).
+        let keyrings = self.group.keyrings(parent.tid).for_thread(|| {
             crate::keys::thread_keyring_for(&self.processes, &*self.host, &parent.state.credentials)
         });
-        self.group
-            .set_keyrings(tid, keyrings.with_thread_keyring(thread_keyring.flatten()));
+        self.group.set_keyrings(tid, keyrings);
         (state.seccomp, state.seccomp_sync) =
             self.group
                 .seccomp_for_thread(parent.tid, &parent.state.seccomp, tid);

@@ -899,6 +899,7 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
     c.process.credentials.landlock = domain;
     c.group
         .set_task_ids(c.tid, c.process.credentials.task_ids());
+    c.group.own_keyrings(c.tid);
     Ok(0)
 }
 

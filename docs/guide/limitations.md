@@ -1266,10 +1266,10 @@ verified.
     owner's `/proc/key-users` line one key shorter and its `/proc/keys`
     line gone, where Linux frees it a little later and counts it there
     until then; a thread keyring follows only the file-system IDs that
-    `setfsuid`, `setuid` and the like change. A keyring's usage in
-    `/proc/keys` counts each thread of a process that holds it, where
-    Linux's threads share their credentials until one has a thread
-    keyring, and count once.
+    `setfsuid`, `setuid` and the like change. Credentials that a thread
+    lets go of, as it ends or changes them, let go of their keyrings at
+    once, where Linux does so after an RCU grace period, so a keyring's
+    usage in `/proc/keys` drops a little later there.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

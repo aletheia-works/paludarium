@@ -878,6 +878,7 @@ fn commit(c: &mut Context<'_>, new: Credentials) {
         c.processes.credentials_changed(c.process.pid, c.tid);
     }
     c.group.set_task_ids(c.tid, new.task_ids());
+    c.group.own_keyrings(c.tid);
     c.group
         .keyrings(c.tid)
         .follow_ids(&c.process.credentials, &new);

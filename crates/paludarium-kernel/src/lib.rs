@@ -2796,7 +2796,8 @@ impl Kernel {
         // Each call starts on the kernel's own `/proc` ([`proc_mounts`]).
         proc_mounts::reset();
         self.sync_actions(thread);
-        self.group.take_landlock(&mut thread.state.credentials);
+        self.group
+            .take_landlock(thread.tid, &mut thread.state.credentials);
         thread.state.no_new_privs |= self.group.no_new_privs();
         // Before the call queues a signal itself (a fault, SIGPIPE, tgkill
         // to itself), so that it does not merge into a discarded one.

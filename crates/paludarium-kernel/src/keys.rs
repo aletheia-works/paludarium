@@ -326,8 +326,9 @@ impl crate::seq::Records for KeyUsers {
 /// `proc_keys_show` prints it, by serial number. Whether the opener
 /// possesses a key is looked for in the keyrings it had when it opened the
 /// file (`f_cred`), and only for a key whose possessor may view it. A key's
-/// usage is what holds it: the keyrings that link it, each thread whose
-/// keyrings have it, and the registers of a user namespace.
+/// usage is what holds it: the keyrings that link it, the credentials
+/// ([`Keyrings`], which threads share) that have it, and the registers of
+/// a user namespace.
 pub(crate) fn proc_keys(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
     let rings = keyrings(c);
     let weak = |ring: &Option<Arc<Key>>| ring.as_ref().map(Arc::downgrade);
@@ -383,12 +384,12 @@ impl KeyList {
             .filter_map(Weak::upgrade)
             .collect();
         let [thread, process, session] = self.rings.clone().map(|ring| ring?.upgrade());
-        let rings = Keyrings {
+        let rings = Keyrings(Arc::new(Rings {
             thread,
             process,
             session,
             default: self.default,
-        };
+        }));
         // What holds each key before the searches below take it too: not
         // this list, nor the opener's keyrings just taken.
         let held_here = |key: &Arc<Key>| {
@@ -639,9 +640,14 @@ impl State {
 }
 
 /// A thread's keyrings and its `request_key` default, which its
-/// credentials hold in Linux.
+/// credentials hold in Linux. The threads that share credentials share
+/// them, and hold each keyring once: a clone is the same credentials, and
+/// a change makes the changer credentials of its own (`prepare_creds`).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Keyrings {
+pub(crate) struct Keyrings(Arc<Rings>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rings {
     thread: Option<Arc<Key>>,
     process: Option<Arc<Key>>,
     session: Option<Arc<Key>>,
@@ -649,15 +655,33 @@ pub(crate) struct Keyrings {
     default: i32,
 }
 
+impl std::ops::Deref for Keyrings {
+    type Target = Rings;
+    fn deref(&self) -> &Rings {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Keyrings {
+    fn deref_mut(&mut self) -> &mut Rings {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 impl Keyrings {
     /// What a new process gets: its parent's session keyring and default,
     /// no thread or process keyring.
     pub(crate) fn for_process(&self) -> Self {
-        Self {
+        Self(Arc::new(Rings {
             session: self.session.clone(),
             default: self.default,
-            ..Self::default()
-        }
+            ..Rings::default()
+        }))
+    }
+    /// The same keyrings in credentials of their own, as `commit_creds`
+    /// gives a thread that changes its credentials.
+    pub(crate) fn own(&self) -> Self {
+        Self(Arc::new(Rings::clone(self)))
     }
     /// What exec leaves (`prepare_exec_creds`): the session keyring and
     /// the default.
@@ -1402,9 +1426,16 @@ pub(crate) fn thread_keyring_for(
 }
 
 impl Keyrings {
-    pub(crate) fn with_thread_keyring(mut self, keyring: Option<Arc<Key>>) -> Self {
-        self.thread = keyring;
-        self
+    /// A new thread's keyrings (`copy_creds`): these, shared, unless they
+    /// have a thread keyring, when the thread gets credentials of its own
+    /// with `keyring` in its place.
+    pub(crate) fn for_thread(&self, keyring: impl FnOnce() -> Option<Arc<Key>>) -> Self {
+        if !self.has_thread_keyring() {
+            return self.clone();
+        }
+        let mut own = self.own();
+        own.thread = keyring();
+        own
     }
     /// `key_fsuid_changed` and `key_fsgid_changed`: the thread keyring
     /// follows the thread's filesystem IDs.
@@ -2316,10 +2347,10 @@ fn session_to_parent(c: &Context<'_>) -> Result<u64, Errno> {
     }
     group.set_keyrings(
         tid,
-        Keyrings {
+        Keyrings(Arc::new(Rings {
             session: Some(session),
-            ..parent_rings
-        },
+            ..Rings::clone(&parent_rings)
+        })),
     );
     Ok(0)
 }

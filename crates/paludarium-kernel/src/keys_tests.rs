@@ -710,3 +710,39 @@ fn proc_keys_lists_the_keys_the_reader_may_view() {
         "{text}"
     );
 }
+
+#[test]
+fn threads_that_share_credentials_hold_a_keyring_once() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let usage = |f: &mut Fixture| {
+        let text = f.read_file("/proc/keys");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{session:08x} ")))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned();
+        line[17..22].trim().parse::<u32>().unwrap()
+    };
+    assert_eq!(usage(&mut f), 1);
+    // A new thread shares its maker's credentials...
+    let group = &f.kernel.group;
+    group.set_keyrings(2, group.keyrings(1).for_thread(|| None));
+    assert_eq!(usage(&mut f), 1);
+    // ...until either changes them.
+    f.kernel.group.own_keyrings(2);
+    assert_eq!(usage(&mut f), 2);
+    // A thread with a thread keyring gives each new thread credentials of
+    // its own.
+    let thread = f.keyctl(&[0, THREAD, 1]);
+    assert!(serial(thread), "{thread:#x}");
+    assert_eq!(usage(&mut f), 2);
+    let group = &f.kernel.group;
+    group.set_keyrings(3, group.keyrings(1).for_thread(|| None));
+    assert_eq!(usage(&mut f), 3);
+    // A thread's credentials go with it.
+    f.kernel
+        .group
+        .set_keyrings(2, crate::keys::Keyrings::default());
+    assert_eq!(usage(&mut f), 2);
+}

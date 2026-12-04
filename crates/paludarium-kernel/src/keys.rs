@@ -683,6 +683,10 @@ impl Keyrings {
     pub(crate) fn own(&self) -> Self {
         Self(Arc::new(Rings::clone(self)))
     }
+    /// Whether these are the same credentials' keyrings, not a copy.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// What exec leaves (`prepare_exec_creds`): the session keyring and
     /// the default.
     pub(crate) fn after_exec(&self) -> Self {

@@ -750,3 +750,34 @@ fn threads_that_share_credentials_hold_a_keyring_once() {
         .set_keyrings(2, crate::keys::Keyrings::default());
     assert_eq!(usage(&mut f), 2);
 }
+
+#[test]
+fn a_landlock_tsync_gives_the_callers_sharers_its_new_credentials() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let usage = |f: &mut Fixture| {
+        let text = f.read_file("/proc/keys");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{session:08x} ")))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned();
+        line[17..22].trim().parse::<u32>().unwrap()
+    };
+    // Thread 2 shares the caller's credentials, thread 3 has its own.
+    let group = &f.kernel.group;
+    group.set_keyrings(2, group.keyrings(1).for_thread(|| None));
+    group.set_keyrings(3, group.keyrings(1).for_thread(|| None));
+    group.own_keyrings(3);
+    assert_eq!(usage(&mut f), 2);
+    let group = &f.kernel.group;
+    let before = (group.keyrings(1), group.keyrings(3));
+    group.sync_landlock(1, &crate::landlock::Landlock::default());
+    let (one, two, three) = (group.keyrings(1), group.keyrings(2), group.keyrings(3));
+    // The caller and thread 2 share new credentials; thread 3 has new ones
+    // of its own.
+    assert!(one.same(&two));
+    assert!(!one.same(&before.0) && !one.same(&three) && !three.same(&before.1));
+    drop((one, two, three, before));
+    assert_eq!(usage(&mut f), 2);
+}

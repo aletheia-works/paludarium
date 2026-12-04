@@ -2097,25 +2097,43 @@ impl ThreadGroup {
         drop(tasks);
         drop(old);
     }
-    /// `LANDLOCK_RESTRICT_SELF_TSYNC`: every thread takes `domain`, which
-    /// is what acting on them looks at from now on. Returns the number the
-    /// caller, which takes it itself, records as taken.
-    pub(crate) fn sync_landlock(&self, domain: &crate::landlock::Landlock) -> u64 {
+    /// `LANDLOCK_RESTRICT_SELF_TSYNC` of thread `tid`: every thread takes
+    /// `domain`, which is what acting on them looks at from now on, in new
+    /// credentials. Returns the number the caller, which takes it itself,
+    /// records as taken.
+    pub(crate) fn sync_landlock(&self, tid: u32, domain: &crate::landlock::Landlock) -> u64 {
         let mut sync = self
             .landlock_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *sync = domain.clone();
-        // Linux's task works commit new credentials in every thread before
-        // the call returns, so each holds its keyrings on its own now.
+        // Every thread commits new credentials before the call returns, as
+        // Linux's task works do: a thread that shared the caller's takes the
+        // caller's new ones, and any other a copy of its own.
+        let mut tasks = self.tasks();
+        let callers = tasks
+            .by_tid
+            .get(&tid)
+            .and_then(|task| task.keyrings.clone());
+        let new = callers.as_ref().map(crate::keys::Keyrings::own);
         let mut old = Vec::new();
-        for task in self.tasks().by_tid.values_mut() {
+        for (&each, task) in &mut tasks.by_tid {
             if let Some(ids) = task.ids.as_mut() {
                 ids.landlock = domain.clone();
             }
-            let own = task.keyrings.as_ref().map(crate::keys::Keyrings::own);
-            old.extend(own.and_then(|own| task.keyrings.replace(own)));
+            let shared = each == tid
+                || callers
+                    .as_ref()
+                    .zip(task.keyrings.as_ref())
+                    .is_some_and(|(callers, its)| callers.same(its));
+            let next = match (&new, &task.keyrings) {
+                (Some(new), Some(_)) if shared => Some(new.clone()),
+                (_, its) => its.as_ref().map(crate::keys::Keyrings::own),
+            };
+            old.extend(next.and_then(|next| task.keyrings.replace(next)));
         }
+        drop(tasks);
+        drop(callers);
         drop(old);
         self.landlock_syncs.fetch_add(1, Ordering::SeqCst) + 1
     }

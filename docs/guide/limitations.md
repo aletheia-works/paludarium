@@ -1281,7 +1281,10 @@ verified.
     `setfsuid`, `setuid` and the like change. Credentials that a thread
     lets go of, as it ends or changes them, let go of their keyrings at
     once, where Linux does so after an RCU grace period, so a keyring's
-    usage in `/proc/keys` drops a little later there.
+    usage in `/proc/keys` drops a little later there. An open file keeps
+    the credentials that opened it (`f_cred`) and so their keyrings in
+    Linux; here it does not, so a usage counts only the credentials of
+    threads.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU
@@ -1484,7 +1487,7 @@ verified.
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
   once, and `/proc` shows it after each one's next system call; the
-  keyrings in `/proc/keys` count their credentials as their own at once. A
+  keyrings in `/proc/keys` count their new credentials at once. A
   rename's Landlock check comes after its permission checks, where Linux's
   comes before them, which shows only when both refuse. A rule on a file under
   `/proc` does not count for `execve`. An open checks the file its path

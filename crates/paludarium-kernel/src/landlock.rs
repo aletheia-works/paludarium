@@ -829,12 +829,15 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         return Err(Errno::EINVAL);
     }
     if a[0] as i32 == -1 && flags & !RESTRICT_SELF_TSYNC == RESTRICT_SELF_LOG_SUBDOMAINS_OFF {
+        // Linux commits new credentials here too.
         if flags & RESTRICT_SELF_TSYNC != 0 {
             let domain = c.process.credentials.landlock.clone();
-            c.process.credentials.landlock_sync = c.group.sync_landlock(&domain);
+            c.process.credentials.landlock_sync = c.group.sync_landlock(c.tid, &domain);
             if c.process.no_new_privs {
                 c.group.sync_no_new_privs();
             }
+        } else {
+            c.group.own_keyrings(c.tid);
         }
         return Ok(0);
     }
@@ -891,7 +894,7 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         // Every other thread takes the same domain when it next enters the
         // kernel, as Linux's task works do before they return to it; what
         // others see of them changes now.
-        c.process.credentials.landlock_sync = c.group.sync_landlock(&domain);
+        c.process.credentials.landlock_sync = c.group.sync_landlock(c.tid, &domain);
         if c.process.no_new_privs {
             c.group.sync_no_new_privs();
         }
@@ -900,7 +903,7 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
     c.group
         .set_task_ids(c.tid, c.process.credentials.task_ids());
     if flags & RESTRICT_SELF_TSYNC == 0 {
-        // With TSYNC, sync_landlock gave every thread its own already.
+        // With TSYNC, sync_landlock gave every thread new ones already.
         c.group.own_keyrings(c.tid);
     }
     Ok(0)

@@ -868,10 +868,54 @@ static int case_proc_threads(void) {
 }
 
 /* keys-proc-landlock: a Landlock domain restricted with
-   LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process
-   credentials of its own, so threads that shared one hold the session
-   keyring once each. The threads wait in read, which the task work
-   interrupts before the call returns. */
+   LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process new
+   credentials before the call returns: the threads that shared the
+   caller's share its new ones, and any other gets its own. An open file
+   keeps the credentials that opened it in Linux, so these threads wait on
+   a condition variable, not a pipe made with the credentials TSYNC
+   replaces. */
+struct cv_worker {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    char command, result;
+};
+static struct cv_worker cv_workers[2];
+static void *cv_work(void *arg) {
+    struct cv_worker *w = arg;
+    for (;;) {
+        pthread_mutex_lock(&w->lock);
+        while (!w->command) pthread_cond_wait(&w->changed, &w->lock);
+        char c = w->command;
+        pthread_mutex_unlock(&w->lock);
+        if (c == 'q') return NULL;
+        /* setuid commits credentials even when the ID stays. */
+        long r = c == 's' ? e(syscall(SYS_setuid, getuid())) : -1;
+        pthread_mutex_lock(&w->lock);
+        w->command = 0;
+        w->result = r ? 'e' : 'o';
+        pthread_cond_broadcast(&w->changed);
+        pthread_mutex_unlock(&w->lock);
+    }
+}
+static void cv_start(struct cv_worker *w) {
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_cond_init(&w->changed, NULL);
+    if (pthread_create(&w->thread, NULL, cv_work, w)) {
+        printf("start failed\n");
+        exit(1);
+    }
+}
+static void cv_ask(const char *label, struct cv_worker *w, char command) {
+    pthread_mutex_lock(&w->lock);
+    w->command = command;
+    w->result = 0;
+    pthread_cond_broadcast(&w->changed);
+    while (command != 'q' && !w->result) pthread_cond_wait(&w->changed, &w->lock);
+    char c = w->result;
+    pthread_mutex_unlock(&w->lock);
+    if (label) printf("%s: %s\n", label, c == 'o' ? "ok" : "failed");
+}
 static long pl_restrict(void) {
     unsigned long long handled[3] = {1ULL << 2, 0, 0}; /* LANDLOCK_ACCESS_FS_READ_FILE */
     long ruleset = syscall(444, handled, sizeof handled, 0L);
@@ -890,24 +934,28 @@ static long pl_restrict(void) {
 static int case_proc_landlock(void) {
     start_session();
     pt_session = id_of(SESSION, 0);
-    pt_start(&pt_workers[0]);
-    pt_start(&pt_workers[1]);
+    cv_start(&cv_workers[0]);
+    cv_start(&cv_workers[1]);
     pt_usage("three threads");
+    cv_ask("b setuid", &cv_workers[1], 's');
+    pt_usage("b own");
     long r = pl_restrict();
     printf("restrict with tsync: %s\n", r ? "failed" : "ok");
-    pt_settled("each own", 3);
+    /* The caller and a share new credentials, b has its own. */
+    pt_settled("after tsync", 2);
     for (int k = 1; k >= 0; k--) {
-        if (write(pt_workers[k].command[1], "q", 1) != 1) return 1;
-        pthread_join(pt_workers[k].thread, NULL);
+        cv_ask(NULL, &cv_workers[k], 'q');
+        pthread_join(cv_workers[k].thread, NULL);
     }
     return 0;
 }
 
 /* keys-proc-userns: setns and unshare into a user namespace give the
    caller new credentials. Both need a single thread, so the old ones are
-   freed; a thread made after shares the new ones until it changes its
-   own. The helper leaves the session keyring before it makes the
-   namespace the case joins, so it holds the keyring no more. */
+   freed (no file made with them stays open); a thread made after shares
+   the new ones until it changes its own. The helper leaves the session
+   keyring before it makes the namespace the case joins, so it holds the
+   keyring no more. */
 static int write_self(const char *file, const char *text) {
     char path[64];
     snprintf(path, sizeof path, "/proc/self/%s", file);
@@ -949,6 +997,11 @@ static int case_proc_userns(void) {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/ns/user", helper);
     int ns = open(path, O_RDONLY | O_CLOEXEC);
+    /* The pipes keep the credentials that made them in Linux; let the
+       helper go before setns replaces them. */
+    close(ready[0]);
+    close(hold[1]);
+    waitpid(helper, NULL, 0);
     printf("setns: %s\n", ns >= 0 && setns(ns, CLONE_NEWUSER) == 0 ? "ok" : "failed");
     if (ns >= 0) close(ns);
     pt_settled("after setns", 1);
@@ -961,8 +1014,6 @@ static int case_proc_userns(void) {
     pt_usage("a own");
     if (write(pt_workers[0].command[1], "q", 1) != 1) return 1;
     pthread_join(pt_workers[0].thread, NULL);
-    close(hold[1]);
-    waitpid(helper, NULL, 0);
     return 0;
 }
 

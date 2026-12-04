@@ -1735,7 +1735,9 @@ impl ThreadGroup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let queued = pending.pending.len();
-        signals::expire_timer(&mut pending, now);
+        signals::expire_timer(&mut pending, now, || {
+            self.timer_queues(14, None, Sent::Leader)
+        });
         let posix = pending.pending.len();
         let wall = match runner {
             Some(runner) => Sent::Thread(runner),

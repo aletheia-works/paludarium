@@ -988,7 +988,10 @@ pub(crate) fn next_deadline(process: &ThreadState) -> Option<u64> {
         .flatten()
         .min()
 }
-pub(crate) fn expire_timer(process: &mut ThreadState, now: u64) {
+/// Runs the interval timer out at `now`: its SIGALRM is queued if `queues`,
+/// which `it_real_fn`'s send asks as `sig_ignored` does (an ignored one the
+/// leader does not block is dropped), and the timer goes on either way.
+pub(crate) fn expire_timer(process: &mut ThreadState, now: u64, queues: impl FnOnce() -> bool) {
     if let Some(deadline) = process.timer.deadline
         && now >= deadline
     {
@@ -1002,7 +1005,9 @@ pub(crate) fn expire_timer(process: &mut ThreadState, now: u64) {
                 .and_then(|n| n.checked_mul(interval))
                 .and_then(|delta| deadline.checked_add(delta))
         };
-        queue(process, PendingSignal::user(14, 128));
+        if queues() {
+            queue(process, PendingSignal::user(14, 128));
+        }
     }
 }
 

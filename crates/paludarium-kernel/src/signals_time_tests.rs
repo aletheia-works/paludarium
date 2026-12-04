@@ -635,10 +635,10 @@ fn signal_timer_periodic_coalesces_and_advances() {
         deadline: Some(10),
         interval: 5,
     };
-    signals::expire_timer(&mut f.thread.state, 26);
+    signals::expire_timer(&mut f.thread.state, 26, || true);
     assert_eq!(f.thread.state.timer.deadline, Some(30));
     assert_eq!(f.thread.state.pending.len(), 1);
-    signals::expire_timer(&mut f.thread.state, 31);
+    signals::expire_timer(&mut f.thread.state, 31, || true);
     assert_eq!(f.thread.state.pending.len(), 1);
 }
 #[test]

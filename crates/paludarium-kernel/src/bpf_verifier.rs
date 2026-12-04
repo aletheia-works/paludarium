@@ -5240,6 +5240,45 @@ mod tests {
     }
 
     #[test]
+    fn a_64_bit_left_shift_works_out_the_low_half_as_bpf_prog_ranges_has_it() {
+        let word = || ldx(0x18, 2, 10, -8);
+        // The read through R2 is reached only if the last jump is taken.
+        let never = |code: u8, dst: u8, imm: i32| {
+            vec![i(code, dst, 0, 1, imm), exit(), ldx(0x10, 0, 2, 0), exit()]
+        };
+        // A 32-bit jump bounds R2's low half to 100, a 64-bit left shift
+        // by `k` follows, and a 32-bit jump of `bound` ends it.
+        let shifted = |k: i32, bound: i32| {
+            let last = never(0x26, 2, bound);
+            let skip = 1 + last.len() as i16;
+            let mut program = vec![mov(0, 0), word(), i(0x26, 2, 0, skip, 100)];
+            program.push(i(0x67, 2, 0, 0, k));
+            program.extend(last);
+            program.push(exit());
+            program
+        };
+        let taken = [
+            ("by 2", shifted(2, 400)),
+            ("by 24, the top bit still clear", shifted(24, 100 << 24)),
+            ("by 32, a low half of zeros", shifted(32, 0)),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        // By 25 the greatest value would reach the top bit, so only the
+        // known bits are left: up to 127 << 25.
+        let refused = [
+            ("by 25", shifted(25, (100u32 << 25) as i32)),
+            ("by 2, one less", shifted(2, 399)),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
         // A 64-bit constant counts once.

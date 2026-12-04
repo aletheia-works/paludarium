@@ -481,13 +481,20 @@ impl Scalar {
 
     /// The low half's intervals of a 64-bit operation's result, worked out
     /// in 32 bits beside it as Linux works them out: an addition, a
-    /// subtraction, a product and the bitwise operations, whose low half
-    /// is that operation of the operands' low halves. Of the others, and
+    /// subtraction, a product, the bitwise operations and a left shift by
+    /// less than 32, whose low half is that operation of the operands' low
+    /// halves. A right shift's low half takes bits of the upper half, and
+    /// a left shift by 32 or more leaves a low half of zeros, which the
+    /// 64-bit result's bits already tell. Of these and the others, and
     /// where the result is the operand, the low half comes only from the
     /// 64-bit result.
     fn half_of(op: Op, a: Scalar, b: Scalar) -> Half {
         match op {
             Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
+                Scalar::op(op, Width::W32, a.low(), b.low()).map_or(Half::ANY, Half::of)
+            }
+            // Scalar::binary has checked that the amount is known.
+            Op::Lsh if b.known().is_some_and(|k| k < 32) => {
                 Scalar::op(op, Width::W32, a.low(), b.low()).map_or(Half::ANY, Half::of)
             }
             _ => Half::ANY,
@@ -1039,6 +1046,23 @@ mod tests {
             Cond::Sge => sa >= sb,
             Cond::Slt => sa < sb,
             Cond::Sle => sa <= sb,
+        }
+    }
+
+    /// A 64-bit left shift by each amount keeps facts, its low half's
+    /// intervals included, that hold the value, from an operand whose low
+    /// half's intervals a 32-bit jump may have told.
+    #[test]
+    fn a_left_shift_s_low_half_holds_every_value() {
+        let mut rng = Rng(7);
+        for _ in 0..4_000 {
+            let x = rng.edgy();
+            let mut a = around(&mut rng, x);
+            a.half = Half::of(around(&mut rng, x & u64::from(u32::MAX)).low());
+            for k in 0..64 {
+                let r = Scalar::binary(Op::Lsh, Width::W64, a, Scalar::exact(k)).unwrap();
+                assert!(r.holds_value(x << k, Width::W64), "{a:?} << {k} -> {r:?}");
+            }
         }
     }
 

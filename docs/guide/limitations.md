@@ -740,9 +740,11 @@ verified.
   of the whole register, and works them out as Linux does when an
   operation writes the register: a 32-bit operation's are its result's,
   a 4-byte load of a spilled value's are its low half's, and a 64-bit
-  addition, subtraction, product, `AND`, `OR` or `XOR` works out its
-  result's low half in 32 bits beside it. Any other operation forgets
-  them, where Linux may work out new ones, and so does a 64-bit
+  addition, subtraction, product, `AND`, `OR`, `XOR` or left shift by a
+  constant below 32 works out its result's low half in 32 bits beside
+  it (a right shift forgets them, as Linux does, since its low half
+  takes bits of the upper half). Any other operation forgets them,
+  where Linux may work out new ones, and so does a 64-bit
   `BPF_JSET` that does not hold, which forgets the register's bounds;
   otherwise it derives them from the 64-bit ones. What such a jump tells
   also narrows the register as Linux 7.0 carries it over (the low bits,

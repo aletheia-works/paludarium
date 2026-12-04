@@ -543,13 +543,16 @@ pub(crate) enum SystemEntry {
     Cmdline,
     /// `/proc/devices` ([`render_devices`]).
     Devices,
-    /// `/proc/diskstats` and `/proc/partitions`, which Linux's
-    /// `diskstats_show` and `show_partition` fill with a line for every
-    /// disk, `/proc/partitions` with its header before the first. There
-    /// are no disks here, so both are empty, as Linux's are when none is
-    /// registered: its header too is printed only if a first disk is found
-    /// (`show_partition_start`).
+    /// `/proc/diskstats`, which Linux's `diskstats_show` fills with a line
+    /// for every disk. There are no disks here, so it is empty, as Linux's
+    /// is when none is registered.
     Diskstats,
+    /// `/proc/execdomains` ([`EXECDOMAINS`]).
+    Execdomains,
+    /// `/proc/partitions`, which Linux's `show_partition` fills with a line
+    /// for every partition, after a header it prints only if a first disk
+    /// is found (`show_partition_start`). There are no disks here, so it
+    /// is empty, header too.
     Partitions,
     /// `/proc/filesystems` ([`render_filesystems`]).
     Filesystems,
@@ -583,6 +586,7 @@ pub(crate) fn system_entry(path: &[u8]) -> Option<SystemEntry> {
         b"/proc/cpuinfo" => Some(SystemEntry::Cpuinfo),
         b"/proc/devices" => Some(SystemEntry::Devices),
         b"/proc/diskstats" => Some(SystemEntry::Diskstats),
+        b"/proc/execdomains" => Some(SystemEntry::Execdomains),
         b"/proc/filesystems" => Some(SystemEntry::Filesystems),
         b"/proc/misc" => Some(SystemEntry::Misc),
         b"/proc/partitions" => Some(SystemEntry::Partitions),
@@ -661,6 +665,9 @@ impl SystemEntry {
 /// asks for nothing: the root file system read-only at first, as a boot
 /// loader's `ro` asks.
 pub(crate) const CMDLINE: &[u8] = b"ro\n";
+/// `/proc/execdomains`, as Linux's `execdomains_proc_show` prints it: a
+/// fixed line naming Linux's own execution domain, the only one it has.
+pub(crate) const EXECDOMAINS: &[u8] = b"0-0\tLinux           \t[kernel]\n";
 /// `/proc/swaps`, as Linux's `swap_show` prints its header. Nothing swaps:
 /// the machine's memory is all the memory there is, as `sysinfo`'s
 /// `totalswap` of 0 says, so no area follows.
@@ -4713,6 +4720,10 @@ mod generated_tests {
         assert_eq!(system_entry(b"/proc/self/partitions"), None);
         assert_eq!(system_entry(b"/proc/misc"), Some(SystemEntry::Misc));
         assert_eq!(system_entry(b"/proc/swaps"), Some(SystemEntry::Swaps));
+        assert_eq!(
+            system_entry(b"/proc/execdomains"),
+            Some(SystemEntry::Execdomains)
+        );
         assert_eq!(system_entry(b"/proc/version"), Some(SystemEntry::Version));
         assert_eq!(system_entry(b"/proc/self/version"), None);
     }

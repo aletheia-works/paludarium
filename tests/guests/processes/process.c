@@ -25839,10 +25839,11 @@ static int proc_oom_case(void) {
 }
 
 /* The proc-system case: /proc's version, cmdline, filesystems, devices,
-   misc, swaps, cgroups, partitions and diskstats. What they hold differs from machine to machine,
-   so their format is checked, and what other calls say of the same things:
-   uname's names in version, sysfs's types in filesystems, /dev's devices'
-   numbers in devices and misc. */
+   misc, swaps, cgroups, partitions, diskstats and execdomains. What they
+   hold differs from machine to machine, so their format is checked, and
+   what other calls say of the same things: uname's names in version,
+   sysfs's types in filesystems, /dev's devices' numbers in devices and
+   misc. execdomains is a fixed line, checked whole. */
 static char psys_text[65536];
 static void psys_stat(const char *path, long n) {
     struct stat st = {0}, opened = {0};
@@ -26000,13 +26001,17 @@ static int proc_system_case(void) {
     n = proc_read("/proc/diskstats", psys_text, sizeof psys_text);
     printf("diskstats formed=%d\n", n >= 0 && psys_disks(psys_text, 1));
     psys_stat("/proc/diskstats", n);
+    /* execdomains: Linux's own domain, the only one. */
+    n = proc_read("/proc/execdomains", psys_text, sizeof psys_text);
+    printf("execdomains n=%ld same=%d\n", n, !strcmp(psys_text, "0-0\tLinux           \t[kernel]\n"));
+    psys_stat("/proc/execdomains", n);
     /* /proc lists them all, as regular files. */
-    const char *names_[] = {"cgroups", "cmdline",    "cpuinfo", "devices", "diskstats",
+    const char *names_[] = {"cgroups", "cmdline", "cpuinfo",    "devices", "diskstats", "execdomains",
                             "filesystems", "misc", "partitions", "swaps", "version"};
     int listed = 0;
     DIR *proc = opendir("/proc");
     for (struct dirent *e; proc && (e = readdir(proc));)
-        for (int i = 0; i < 10; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
+        for (int i = 0; i < 11; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
     if (proc) closedir(proc);
     printf("listed=%d\n", listed);
     /* Past one, as past any file. An open for writing is checked against

@@ -3510,11 +3510,13 @@ kernel.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
-  goes as it is sent, whoever sends it (a CPU timer's `SIGPROF` too), and
-  so ends no wait. A traced init keeps them for its tracer, all but a
-  SIGKILL from inside, and the tracer sees a stop for each; resumed with
-  one, the init drops it as it takes it. One it blocked as it came and
-  then lets through, for good or for a wait's mask, ends the wait and goes:
+  goes as it is sent, whoever sends it: a CPU timer's `SIGPROF` and
+  `SIGXCPU`, and the kernel's `SIGPIPE`, `SIGXFSZ`, `SIGIO` and parent death
+  signal too. It so ends no wait, and one it blocks stays pending. A traced
+  init keeps them for its tracer, all but a SIGKILL from inside, and the
+  tracer sees a stop for each; resumed with one, the init drops it as it
+  takes it. One it blocked as it came and then lets through, for good or
+  for a wait's mask, ends the wait and goes:
   a call that runs again when no handler runs does so (`ppoll` and
   `pselect6` wait on), and `epoll_pwait` gives `EINTR`. Orphans of the
   namespace come to it, or to a child subreaper within the namespace. When

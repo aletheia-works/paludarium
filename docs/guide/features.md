@@ -3542,8 +3542,9 @@ kernel.
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
   goes as it is sent, whoever sends it: a CPU timer's `SIGPROF` and
-  `SIGXCPU`, and the kernel's `SIGPIPE`, `SIGXFSZ`, `SIGIO` and parent death
-  signal too. It so ends no wait, and one it blocks stays pending. A traced
+  `SIGXCPU`, and the kernel's `SIGPIPE`, `SIGXFSZ`, `SIGIO`, `SIGURG` and
+  parent death signal too. It so ends no wait, and one it blocks stays
+  pending. A traced
   init keeps them for its tracer, all but a SIGKILL from inside, and the
   tracer sees a stop for each; resumed with one, the init drops it as it
   takes it. One it blocked as it came and then lets through, for good or

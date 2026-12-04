@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -9,8 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,7 +26,10 @@
  * unblocked, and again blocked, to see whether it is kept pending. Mode
  * kernel-init-pdeath-handled gives the init a handler for the parent death
  * signal, to show it is sent at all, and kernel-init-pdeath-blocked blocks it
- * with none, to see it kept pending as the others are. The init is a child's child, in a user
+ * with none, to see it kept pending as the others are. Mode kernel-init-sigurg
+ * does the same with the SIGURG of a loopback TCP connection's urgent byte,
+ * the init named its owner by its own PID 1, in a network namespace of its
+ * own whose loopback it brings up. The init is a child's child, in a user
  * and PID namespace of its own, so no root is needed. */
 
 static void say(const char *format, ...) {
@@ -74,6 +82,8 @@ static int pipe_fds[2];
 static int file_fd = -1;
 static int io_fds[2];
 static int ready[2];
+static int urg_client = -1;
+static int urg_server = -1;
 
 static int trigger(const char *name) {
     errno = 0;
@@ -94,6 +104,15 @@ static int trigger(const char *name) {
         char c;
         read(io_fds[0], &c, 1);
         return r;
+    }
+    if (!strcmp(name, "urg")) {
+        int r = (int)send(urg_client, "!", 1, MSG_OOB);
+        /* The urgent mark shows once the byte, and its SIGURG, have come. */
+        struct pollfd p = {urg_server, POLLPRI, 0};
+        int seen = poll(&p, 1, 2000) == 1 && (p.revents & POLLPRI);
+        char c;
+        recv(urg_server, &c, 1, MSG_OOB);
+        return r < 0 ? -errno : seen;
     }
     if (!strcmp(name, "xcpu")) {
         long from = cpu_ms();
@@ -166,9 +185,45 @@ static int pdeath_blocked(int done) {
     return 7;
 }
 
+/* A loopback TCP connection whose server end the init owns, then SIGURG as
+ * the others. */
+static int sigurg(int done) {
+    say("init is 1 %d", getpid() == 1);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u < 0 || ioctl(u, SIOCGIFFLAGS, &ifr)) say("lo %d", errno);
+    ifr.ifr_flags |= IFF_UP;
+    if (u >= 0 && ioctl(u, SIOCSIFFLAGS, &ifr)) say("lo up %d", errno);
+    if (u >= 0) close(u);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof at;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&at, sizeof at) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&at, &len)) {
+        say("listen %d", errno);
+        return 3;
+    }
+    urg_client = socket(AF_INET, SOCK_STREAM, 0);
+    if (urg_client < 0 || connect(urg_client, (struct sockaddr *)&at, sizeof at)) {
+        say("connect %d", errno);
+        return 3;
+    }
+    urg_server = accept(listener, NULL, NULL);
+    say("owner set %d", fcntl(urg_server, F_SETOWN, getpid()));
+    probe("urg", SIGURG, 300);
+    /* Lets the parent leave as in the other modes. */
+    close(ready[0]);
+    write(ready[1], "r", 1);
+    close(done);
+    return 7;
+}
+
 static int init_main(int done, int kind) {
     if (kind == 1) return pdeath_handled(done);
     if (kind == 2) return pdeath_blocked(done);
+    if (kind == 3) return sigurg(done);
     say("init is 1 %d", getpid() == 1);
     probe("pipe", SIGPIPE, 300);
 
@@ -206,6 +261,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     int kind = !strcmp(mode, "kernel-init-pdeath-handled") ? 1
                : !strcmp(mode, "kernel-init-pdeath-blocked") ? 2
+               : !strcmp(mode, "kernel-init-sigurg")         ? 3
                                                              : 0;
     if (!kind && strcmp(mode, "kernel-init-signals")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -215,7 +271,8 @@ int main(int argc, char **argv) {
     pid_t outer = fork();
     if (outer == 0) {
         close(done[0]);
-        if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);
+        int net = kind == 3 ? CLONE_NEWNET : 0;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWPID | net)) _exit(90);
         pid_t init = fork();
         if (init == 0) _exit(init_main(done[1], kind));
         close(done[1]);

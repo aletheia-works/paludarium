@@ -10991,18 +10991,19 @@ fn proc_device(fs: &dyn FileSystem, device: u64) -> u64 {
         _ => device,
     }
 }
-/// `path` with each `.` and `..` after `/proc`, `/dev` or a name in them
-/// taken as Linux's walk takes it, where no file system holds the names to
-/// look at: a `.` stays and a `..` goes up, from a directory each, its
-/// links followed first (a `..` after `/proc/thread-self` or `/dev/fd`
-/// goes up from where it leads), and at the root a `..` stays. A name on
-/// the way that is not there is `ENOENT`, and one that is no directory
-/// `ENOTDIR`. Names before `/proc` or `/dev`, and those after a name of
-/// the file system's there (`/dev/shm`), are left as they are, for the
-/// file system's walk; after a `..` that leads out of them, the rest is
-/// walked again from there, as it may come back into them
-/// (`/proc/../dev/./null`).
+/// `path` with each `.` and `..` taken as Linux's walk takes it, when it
+/// goes through `/proc` or `/dev`, where no file system holds the names to
+/// look at: a `.` stays and a `..` goes up, from a directory each, and at
+/// the root a `..` stays. In the generated files a link before it is
+/// followed first (a `..` after `/proc/thread-self` or `/dev/fd` goes up
+/// from where it leads), a name on the way that is not there is `ENOENT`
+/// and one that is no directory `ENOTDIR`. On the file system a `.` or
+/// `..` is taken there only after a directory that is no symbolic link
+/// (`/tmp/../dev/./null`); after anything else the path is left as it is,
+/// for the file system's walk, and so is a path that never reaches
+/// `/proc` or `/dev`.
 fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
+    const DIRECTORY: u32 = 0o040000;
     let dot = |name: &[u8]| name == b"." || name == b"..";
     let names: Vec<&[u8]> = path
         .split(|&b| b == b'/')
@@ -11011,41 +11012,35 @@ fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
     if path.first() != Some(&b'/') || !names.iter().any(|name| dot(name)) {
         return Ok(path.to_vec());
     }
-    let mut at = b"/".to_vec();
-    let mut next = 0;
-    while !Generated::of(&at).kernels() {
-        match names.get(next) {
-            Some(name) if !dot(name) => at = child_of(&at, name),
-            _ => return Ok(path.to_vec()),
-        }
-        next += 1;
-    }
     let root = c.files.root();
-    for (k, name) in names.iter().enumerate().skip(next) {
-        if !Generated::of(&at).kernels() {
-            // Out of them: the rest from there, which may come back in when
-            // a `.` or `..` (or the link before it) led out. That path is
-            // shorter, so this ends; a name of the file system's
-            // (`/dev/shm`) leaves the rest to its walk.
-            let mut out = names[k..].iter().fold(at, |at, name| child_of(&at, name));
-            if path.ends_with(b"/") {
-                out.push(b'/');
-            }
-            return if dot(names[k - 1]) {
-                generated_dots(c, &out)
-            } else {
-                Ok(out)
-            };
-        }
+    let fs = c.files.fs();
+    let mut at = b"/".to_vec();
+    let mut reached = false;
+    for name in &names {
+        let generated = Generated::of(&at).kernels();
+        reached |= generated;
         if !dot(name) {
             at = child_of(&at, name);
             continue;
         }
-        at = generated_directory(c, &at, 0)?;
+        if generated {
+            at = generated_directory(c, &at, 0)?;
+        } else if at != root
+            && at != b"/"
+            && !fs
+                .metadata(&at, false)
+                .is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY)
+        {
+            // A link or what is not there: the file system's walk.
+            return Ok(path.to_vec());
+        }
         if *name == b".." && at != root && at != b"/" {
             let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
             at.truncate(parent.max(1));
         }
+    }
+    if !(reached || Generated::of(&at).kernels()) {
+        return Ok(path.to_vec());
     }
     if path.ends_with(b"/") && at != b"/" {
         at.push(b'/');

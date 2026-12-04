@@ -17398,7 +17398,7 @@ static void cr_generated_dots(void) {
         "/proc/thread-self/../../status", "/dev/fd/../status", "/proc/net/../status",
         "/proc/self/status/../status", "/dev/null/../null", "/proc/mounts/..",
         "/proc/self/ns/net/..", "/proc/sys/kernel/none/../ostype", "/proc/../dev/./null",
-        "/dev/../proc/self/fd/../status", 0};
+        "/dev/../proc/self/fd/../status", "/proc/../tmp/../dev/./null", 0};
     printf("generated dots:");
     for (int i = 0; paths[i]; i++) {
         struct stat st;

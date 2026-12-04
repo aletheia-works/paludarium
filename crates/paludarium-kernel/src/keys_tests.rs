@@ -546,3 +546,118 @@ fn reads_descriptions_and_capabilities_copy_out_up_to_the_page_that_faults() {
     assert_eq!(f.keyctl(&[31, end - 1, 4]), errno(Errno::EFAULT));
     assert_eq!(read(&f, end - 1, 1), [caps[0]]);
 }
+
+impl Fixture {
+    /// `open(path, flags)`.
+    fn open(&mut self, path: &str, flags: u64) -> u64 {
+        let path = self.put(path.as_bytes());
+        self.ret(2, &[path, flags, 0])
+    }
+    /// Writes `text` to `path`: what `open`, or else `write`, returned.
+    fn write_file(&mut self, path: &str, text: &str) -> u64 {
+        let fd = self.open(path, 1);
+        if !serial(fd + 1) {
+            return fd;
+        }
+        let at = self.put(text.as_bytes());
+        let written = self.ret(1, &[fd, at, text.len() as u64]);
+        assert_eq!(self.ret(3, &[fd]), 0);
+        written
+    }
+    /// What `path` reads.
+    fn read_file(&mut self, path: &str) -> String {
+        let fd = self.open(path, 0);
+        assert!(serial(fd + 1), "open {path}: {fd:#x}");
+        let n = self.ret(0, &[fd, BUF, 4096]);
+        assert!(n <= 4096, "read {path}: {n:#x}");
+        assert_eq!(self.ret(3, &[fd]), 0);
+        let mut text = vec![0; n as usize];
+        self.mem.read(GuestAddr(BUF), &mut text).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+}
+
+/// `/proc/sys/kernel/keys` starts at Linux's defaults, takes what root
+/// writes within each file's bounds, and what it holds is what the key
+/// calls enforce: a user's quota of keys and how long an expired key stays
+/// linked.
+#[test]
+fn key_sysctls_bound_and_drive_the_quotas_and_the_garbage_collector() {
+    const KEYS: &str = "/proc/sys/kernel/keys/";
+    let mut f = fixture();
+    for (name, value) in [
+        ("gc_delay", "300\n"),
+        ("maxbytes", "20000\n"),
+        ("maxkeys", "200\n"),
+        ("persistent_keyring_expiry", "259200\n"),
+        ("root_maxbytes", "25000000\n"),
+        ("root_maxkeys", "1000000\n"),
+    ] {
+        assert_eq!(f.read_file(&format!("{KEYS}{name}")), value, "{name}");
+    }
+    // The quotas take 1 and up, the times 0 and up.
+    assert_eq!(
+        f.write_file(&format!("{KEYS}maxkeys"), "0"),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(
+        f.write_file(&format!("{KEYS}gc_delay"), "-1"),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(f.write_file(&format!("{KEYS}maxkeys"), "3"), 1);
+    assert_eq!(f.write_file(&format!("{KEYS}gc_delay"), "0"), 1);
+    assert_eq!(f.read_file(&format!("{KEYS}maxkeys")), "3\n");
+    f.join(None);
+    f.become_user(1000);
+    // Only root opens them to write.
+    assert_eq!(
+        f.write_file(&format!("{KEYS}maxkeys"), "9"),
+        errno(Errno::EACCES)
+    );
+    // The session keyring and two keys fill a quota of three.
+    f.join(None);
+    let k = f.add("user", "a", b"x", SESSION);
+    assert!(serial(f.add("user", "b", b"x", SESSION)));
+    assert_eq!(f.add("user", "c", b"x", SESSION), errno(EDQUOT));
+    // With no delay an expired key is gone at once.
+    assert_eq!(f.keyctl(&[15, k, 10]), 0);
+    f.advance(11);
+    assert_eq!(f.keyctl(&[11, k, BUF, 10]), errno(ENOKEY));
+}
+
+/// `/proc/key-users` has a line for each user with keys: its keys, those
+/// in its quota and their bytes, and the quota as the sysctls have it.
+#[test]
+fn key_users_shows_each_user_s_keys_and_quota() {
+    let mut f = fixture();
+    f.join(None);
+    f.become_user(1000);
+    f.join(None);
+    assert!(serial(f.add("user", "a", b"xyz", SESSION)));
+    let text = f.read_file("/proc/key-users");
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("1000:"))
+        .unwrap_or_else(|| panic!("no line for 1000 in {text:?}"));
+    // The session keyring ("_ses" and its NUL, 4 bytes for its link) and
+    // the key ("a" and its NUL, 3 bytes of payload).
+    assert_eq!(line, " 1000:     2 2/2 2/200 14/20000", "{text}");
+}
+
+/// A persistent keyring lives `persistent_keyring_expiry` seconds after
+/// its last use, as root last wrote it.
+#[test]
+fn persistent_keyrings_live_as_long_as_the_sysctl_says() {
+    let mut f = fixture();
+    f.join(None);
+    assert_eq!(
+        f.write_file("/proc/sys/kernel/keys/persistent_keyring_expiry", "5"),
+        1
+    );
+    let keyring = f.keyctl(&[22, u64::from(u32::MAX), SESSION]);
+    assert!(serial(keyring));
+    f.advance(4);
+    assert_eq!(f.links(keyring), Vec::<u64>::new());
+    f.advance(2);
+    assert_eq!(f.keyctl(&[11, keyring, BUF, 10]), errno(EKEYEXPIRED));
+}

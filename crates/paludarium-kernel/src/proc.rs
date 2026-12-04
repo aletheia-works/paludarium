@@ -539,6 +539,8 @@ pub(crate) enum SystemEntry {
     Cpuinfo,
     /// `/proc/locks` ([`crate::record_locks::proc_file`]).
     Locks,
+    /// `/proc/key-users` ([`crate::keys::proc_key_users`]).
+    KeyUsers,
     Meminfo,
     Stat,
     Uptime,
@@ -559,6 +561,7 @@ pub(crate) fn system_entry(path: &[u8]) -> Option<SystemEntry> {
         b"/proc/version" => Some(SystemEntry::Version),
         b"/proc/loadavg" => Some(SystemEntry::Loadavg),
         b"/proc/locks" => Some(SystemEntry::Locks),
+        b"/proc/key-users" => Some(SystemEntry::KeyUsers),
         b"/proc/meminfo" => Some(SystemEntry::Meminfo),
         b"/proc/stat" => Some(SystemEntry::Stat),
         b"/proc/uptime" => Some(SystemEntry::Uptime),

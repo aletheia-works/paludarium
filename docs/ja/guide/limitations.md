@@ -1003,14 +1003,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ランナーのカーネルでの `truesize`）取りますが、そのソケットのほかのデータグラムは長さの
     分だけ取ります。Linux はそれらも `truesize` で数えます。そのため、いっぱいになるまでに
     Linux より多くのデータグラムが入ることがあります。
-  - 鍵には `/proc/keys`、`/proc/key-users`、`/proc/sys/kernel/keys` がなく、`big_key`、
+  - 鍵には `/proc/keys` がなく、`big_key`、
     `asymmetric`、`encrypted`、`trusted` の型、Diffie-Hellman、公開鍵、監視の操作
     （`EOPNOTSUPP`）、鍵を作る `/sbin/request-key` もありません。最初のプロセスは
     セッションのキーリングなしで始まります（ログインすれば 1 つ持ちます）。カーネル自身の
     `.builtin_trusted_keys`、BPF、dm-verity、fs-verity のキーリングもありません（`ENOKEY`）。
-    ガベージコレクターの仕事（無効にした鍵と、期限が切れて 5 分たった鍵のリンクを外すこと）は、
-    専用のワーカーではなく、次の鍵の呼び出しの始めに行います。最後のリンクを失った鍵は
-    すぐになくなり、割り当ても戻ります。Linux では少しあとで解放します。スレッドのキーリングが従うのは、`setfsuid` や `setuid` などが変える
+    ガベージコレクターの仕事（無効にした鍵と、期限が切れて `kernel.keys.gc_delay` 秒たった鍵の
+    リンクを外すこと）は、専用のワーカーではなく、次の鍵の呼び出しの始めに行います。最後のリンクを
+    失った鍵はすぐになくなり、割り当ても戻り、所有者の `/proc/key-users` の行も鍵 1 つ分減ります。
+    Linux では少しあとで解放し、それまではそこに数えます。スレッドのキーリングが従うのは、`setfsuid` や `setuid` などが変える
     ファイルシステムの ID だけです。
   - `ptrace` の、機能の一覧にない要求は `EIO` を返します。
     `PTRACE_ARCH_PRCTL` は、エミュレータの `arch_prctl` と同じく `fs` と `gs` のベースだけで、

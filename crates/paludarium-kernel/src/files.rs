@@ -11624,6 +11624,9 @@ fn system_file(
         crate::proc::SystemEntry::Locks => {
             return Arc::new(crate::record_locks::proc_file(c, flags));
         }
+        crate::proc::SystemEntry::KeyUsers => {
+            return Arc::new(crate::keys::proc_key_users(c, flags));
+        }
         crate::proc::SystemEntry::SysvipcMsg => return Arc::new(crate::msg::proc_file(c, flags)),
         crate::proc::SystemEntry::SysvipcSem => return Arc::new(crate::sem::proc_file(c, flags)),
         crate::proc::SystemEntry::SysvipcShm => return Arc::new(crate::shm::proc_file(c, flags)),

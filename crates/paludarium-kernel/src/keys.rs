@@ -10,7 +10,11 @@
 //! key's mask to what it may do. A key lives while a keyring links it or a
 //! thread's keyrings hold it: here an [`Arc`] does both, and a key's
 //! quota (`kernel.keys.maxkeys` and `maxbytes`, or root's) goes back to
-//! its owner when the last one goes.
+//! its owner when the last one goes. Those quotas, `kernel.keys.gc_delay`
+//! and `kernel.keys.persistent_keyring_expiry` are the machine's
+//! [`Limits`], which root may write in `/proc/sys/kernel/keys`
+//! ([`crate::sysctl`]); `/proc/key-users` shows what each user has
+//! ([`proc_key_users`]).
 //!
 //! The types are `keyring`, `user` and `logon`, and the kernel is one
 //! without `CONFIG_BIG_KEYS`, `CONFIG_KEY_DH_OPERATIONS`,
@@ -20,6 +24,7 @@
 //! is negated for 60 seconds and the call fails with `ENOENT`, so no
 //! thread ever holds the authority to instantiate a key.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use paludarium_host::{ClockId, Host};
@@ -80,12 +85,8 @@ const MAX_USER_PAYLOAD: usize = 32767;
 const MAX_DEPTH: usize = 6;
 /// `KEYQUOTA_LINK_BYTES`: what a link in a keyring charges its owner.
 const LINK_BYTES: u64 = 4;
-/// `kernel.keys.gc_delay`: how long an expired key stays linked.
-const GC_DELAY: i64 = 5 * 60;
 /// How long a negated key lasts (`key_negative_timeout`).
 const NEGATIVE_TIMEOUT: i64 = 60;
-/// `kernel.keys.persistent_keyring_expiry`.
-const PERSISTENT_EXPIRY: i64 = 3 * 24 * 3600;
 /// What `KEYCTL_CAPABILITIES` reports: the call itself, persistent
 /// keyrings, invalidation, restriction and moving; keyring names and keys
 /// kept per user namespace.
@@ -133,70 +134,197 @@ impl Kind {
     }
 }
 
-/// What a key's quota is charged to its owner: `kernel.keys.maxkeys` and
-/// `maxbytes`, or root's.
+/// The machine's key sysctls (`/proc/sys/kernel/keys`), at Linux's
+/// defaults at first: a user's quota of keys and of bytes, root's, the
+/// seconds an expired key stays linked before the garbage collector takes
+/// it, and the seconds a persistent keyring lives after its last use.
+#[derive(Debug)]
+pub(crate) struct Limits {
+    pub(crate) maxkeys: AtomicI32,
+    pub(crate) maxbytes: AtomicI32,
+    pub(crate) root_maxkeys: AtomicI32,
+    pub(crate) root_maxbytes: AtomicI32,
+    pub(crate) gc_delay: AtomicI32,
+    pub(crate) persistent_keyring_expiry: AtomicI32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            maxkeys: AtomicI32::new(200),
+            maxbytes: AtomicI32::new(20_000),
+            root_maxkeys: AtomicI32::new(1_000_000),
+            root_maxbytes: AtomicI32::new(25_000_000),
+            gc_delay: AtomicI32::new(5 * 60),
+            persistent_keyring_expiry: AtomicI32::new(3 * 24 * 3600),
+        }
+    }
+}
+
+impl Limits {
+    /// The quota of keys and of bytes of user `uid`: root's for user ID 0.
+    fn quota(&self, uid: u32) -> (u64, u64) {
+        let (keys, bytes) = if uid == 0 {
+            (&self.root_maxkeys, &self.root_maxbytes)
+        } else {
+            (&self.maxkeys, &self.maxbytes)
+        };
+        let read = |value: &AtomicI32| u64::try_from(value.load(Ordering::SeqCst)).unwrap_or(0);
+        (read(keys), read(bytes))
+    }
+    fn gc_delay(&self) -> i64 {
+        i64::from(self.gc_delay.load(Ordering::SeqCst))
+    }
+    fn persistent_keyring_expiry(&self) -> i64 {
+        i64::from(self.persistent_keyring_expiry.load(Ordering::SeqCst))
+    }
+}
+
+/// What a user has (`struct key_user`): its keys, and of them those that
+/// count against its quota and the bytes they charge it. Every key here is
+/// instantiated as it is made, so the keys instantiated are all of them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    keys: u64,
+    quota_keys: u64,
+    quota_bytes: u64,
+}
+
+/// What each user has, by kernel user ID, and the machine's [`Limits`].
 #[derive(Debug, Default)]
-pub(crate) struct Quotas(Mutex<BTreeMap<u32, (u64, u64)>>);
+pub(crate) struct Quotas {
+    limits: Arc<Limits>,
+    table: Mutex<BTreeMap<u32, Usage>>,
+}
 
 impl Quotas {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, (u64, u64)>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Usage>> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn limits(uid: u32) -> (u64, u64) {
-        if uid == 0 {
-            (1_000_000, 25_000_000)
-        } else {
-            (200, 20_000)
-        }
-    }
-    /// Charges `uid` a key of `bytes`, `EDQUOT` past its quota unless
-    /// `overrun`.
-    fn charge(&self, uid: u32, bytes: u64, overrun: bool) -> Result<(), Errno> {
-        let (keys, max_bytes) = Self::limits(uid);
+    /// Counts a new key of `uid`, and charges it `bytes` as `quota` says:
+    /// `EDQUOT` past its quota unless it may overrun it.
+    fn charge(&self, uid: u32, bytes: u64, quota: Quota) -> Result<(), Errno> {
+        let (keys, max_bytes) = self.limits.quota(uid);
         let mut table = self.lock();
         let used = table.entry(uid).or_default();
-        if !overrun && (used.0 + 1 > keys || used.1 + bytes > max_bytes) {
+        if quota == Quota::In
+            && (used.quota_keys + 1 > keys || used.quota_bytes + bytes > max_bytes)
+        {
+            if used.keys == 0 {
+                table.remove(&uid);
+            }
             return Err(EDQUOT);
         }
-        used.0 += 1;
-        used.1 += bytes;
+        used.keys += 1;
+        if quota != Quota::Not {
+            used.quota_keys += 1;
+            used.quota_bytes += bytes;
+        }
         Ok(())
     }
-    fn release(&self, uid: u32, bytes: u64) {
+    /// A key of `uid` is gone, and with `in_quota` the `bytes` it charged:
+    /// a user with no keys left is no longer shown.
+    fn release(&self, uid: u32, bytes: u64, in_quota: bool) {
         let mut table = self.lock();
         if let Some(used) = table.get_mut(&uid) {
-            used.0 = used.0.saturating_sub(1);
-            used.1 = used.1.saturating_sub(bytes);
+            used.keys = used.keys.saturating_sub(1);
+            if in_quota {
+                used.quota_keys = used.quota_keys.saturating_sub(1);
+                used.quota_bytes = used.quota_bytes.saturating_sub(bytes);
+            }
+            if used.keys == 0 {
+                table.remove(&uid);
+            }
         }
     }
-    /// Moves a key of `bytes` from `from` to `to`, `EDQUOT` past `to`'s
-    /// quota (`keyctl_chown_key`).
-    fn transfer(&self, from: u32, to: u32, bytes: u64) -> Result<(), Errno> {
-        let (keys, max_bytes) = Self::limits(to);
+    /// Moves a key of `bytes` from `from` to `to` (`keyctl_chown_key`),
+    /// with `in_quota` its charge too, `EDQUOT` past `to`'s quota.
+    fn transfer(&self, from: u32, to: u32, bytes: u64, in_quota: bool) -> Result<(), Errno> {
+        let (keys, max_bytes) = self.limits.quota(to);
         let mut table = self.lock();
         let used = table.entry(to).or_default();
-        if used.0 + 1 > keys || used.1 + bytes > max_bytes {
+        if in_quota && (used.quota_keys + 1 > keys || used.quota_bytes + bytes > max_bytes) {
+            if used.keys == 0 {
+                table.remove(&to);
+            }
             return Err(EDQUOT);
         }
-        used.0 += 1;
-        used.1 += bytes;
-        if let Some(old) = table.get_mut(&from) {
-            old.0 = old.0.saturating_sub(1);
-            old.1 = old.1.saturating_sub(bytes);
+        used.keys += 1;
+        if in_quota {
+            used.quota_keys += 1;
+            used.quota_bytes += bytes;
         }
+        drop(table);
+        self.release(from, bytes, in_quota);
         Ok(())
     }
     /// Changes what `uid` is charged by `delta` bytes, `EDQUOT` when it
     /// grows past the quota.
     fn adjust(&self, uid: u32, delta: i64) -> Result<(), Errno> {
-        let (_, max_bytes) = Self::limits(uid);
+        let (_, max_bytes) = self.limits.quota(uid);
         let mut table = self.lock();
         let used = table.entry(uid).or_default();
-        if delta > 0 && used.1 + delta.unsigned_abs() > max_bytes {
+        if delta > 0 && used.quota_bytes + delta.unsigned_abs() > max_bytes {
             return Err(EDQUOT);
         }
-        used.1 = used.1.saturating_add_signed(delta);
+        used.quota_bytes = used.quota_bytes.saturating_add_signed(delta);
         Ok(())
+    }
+}
+
+/// `/proc/key-users`, opened with `flags`: a line for each user that has
+/// a key and that the opener's user namespace names, by kernel user ID, as
+/// `proc_key_users_show` prints it: the user, what holds its record (its
+/// keys), its keys and those instantiated, its keys and bytes that count
+/// against its quota and that quota. The records are those of each read,
+/// held for it as `key_user_lock` holds them.
+pub(crate) fn proc_key_users(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
+    let records = KeyUsers {
+        quotas: Arc::clone(&c.processes.keys.quotas),
+        user: c.process.credentials.user.clone(),
+    };
+    crate::seq::SeqFile::open(Box::new(records), flags)
+}
+
+struct KeyUsers {
+    quotas: Arc<Quotas>,
+    user: crate::users::UserNs,
+}
+
+impl KeyUsers {
+    fn now(&self) -> crate::seq::Held {
+        let table = self.quotas.lock().clone();
+        let lines = table
+            .into_iter()
+            .filter_map(|(uid, used)| {
+                let shown = self.user.id_of(Ids::User, uid)?;
+                let (max_keys, max_bytes) = self.quotas.limits.quota(uid);
+                Some(
+                    format!(
+                        "{shown:5}: {:5} {}/{} {}/{max_keys} {}/{max_bytes}\n",
+                        used.keys, used.keys, used.keys, used.quota_keys, used.quota_bytes,
+                    )
+                    .into_bytes(),
+                )
+            })
+            .collect();
+        crate::seq::Held(lines)
+    }
+}
+
+impl crate::seq::Records for KeyUsers {
+    fn record(&self, index: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
+        self.now().record(index)
+    }
+    fn held(&self) -> Option<Box<dyn crate::seq::Records>> {
+        Some(Box::new(self.now()))
+    }
+}
+
+impl Keys {
+    /// The machine's key sysctls.
+    pub(crate) fn limits(&self) -> &Arc<Limits> {
+        &self.quotas.limits
     }
 }
 
@@ -242,12 +370,12 @@ impl std::fmt::Debug for Key {
 }
 
 impl Drop for Key {
-    /// `key_put` of the last reference: the quota goes back to the owner.
+    /// `key_put` of the last reference, and the garbage collector's end
+    /// of the key: the quota goes back to the owner, who has one key less.
     fn drop(&mut self) {
-        if self.in_quota {
-            let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-            self.quotas.release(state.uid, state.quotalen);
-        }
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.quotas
+            .release(state.uid, state.quotalen, self.in_quota);
     }
 }
 
@@ -473,9 +601,7 @@ impl Keys {
             return Err(Errno::EINVAL);
         }
         let quotalen = description.len() as u64 + 1;
-        if quota != Quota::Not {
-            self.quotas.charge(uid, quotalen, quota == Quota::Overrun)?;
-        }
+        self.quotas.charge(uid, quotalen, quota)?;
         let mut registry = self.registry();
         registry.serials.retain(|_, key| key.strong_count() > 0);
         // `key_alloc_serial`: a random number of at least 3, then the
@@ -604,6 +730,7 @@ impl Keys {
     /// stay, and so does what a link charged its keyring's owner, as
     /// `keyring_gc` calls no `key_payload_reserve`.
     fn collect(&self, now: i64) {
+        let gc_delay = self.quotas.limits.gc_delay();
         let keyrings: Vec<Arc<Key>> = self
             .registry()
             .serials
@@ -613,7 +740,7 @@ impl Keys {
             .collect();
         let dead = |key: &Arc<Key>| {
             let state = key.lock();
-            state.invalidated || state.expiry.is_some_and(|expiry| expiry + GC_DELAY <= now)
+            state.invalidated || state.expiry.is_some_and(|expiry| expiry + gc_delay <= now)
         };
         for keyring in keyrings {
             let links = {
@@ -1719,9 +1846,8 @@ fn chown(c: &Context<'_>, id: i32, owner: u32, group_id: u32) -> Result<u64, Err
         return Err(Errno::EACCES);
     }
     if let Some(uid) = new_uid.filter(|&uid| uid != state.uid) {
-        if key.in_quota {
-            key.quotas.transfer(state.uid, uid, state.quotalen)?;
-        }
+        key.quotas
+            .transfer(state.uid, uid, state.quotalen, key.in_quota)?;
         state.uid = uid;
     }
     if let Some(gid) = new_gid {
@@ -2069,7 +2195,7 @@ fn persistent(c: &Context<'_>, uid: u32, dest: i32) -> Result<u64, Errno> {
     };
     let linked = keys.link(&dest, &keyring, cred);
     if linked.is_ok() || created {
-        keyring.lock().expiry = Some(now(c) + PERSISTENT_EXPIRY);
+        keyring.lock().expiry = Some(now(c) + keys.quotas.limits.persistent_keyring_expiry());
     }
     linked?;
     Ok(keyring.serial as u64)

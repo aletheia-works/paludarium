@@ -57,6 +57,16 @@
 //! `yama_dointvec_minmax` asks; it takes 0 to 3, and once 3 it stays
 //! (`EINVAL`).
 //!
+//! `/proc/sys/kernel/keys` has the machine's key sysctls, as
+//! `security/keys/sysctl.c` has them ([`crate::keys::Limits`]): root's
+//! `int`s of mode 0644 (`proc_dointvec_minmax`), which only root opens to
+//! write. `maxkeys` and `maxbytes` (200 and 20000 at first) are the quota
+//! of keys and of bytes of each user but root, and `root_maxkeys` and
+//! `root_maxbytes` (1000000 and 25000000) root's, each from 1; `gc_delay`
+//! (300) is the seconds an expired key stays linked, and
+//! `persistent_keyring_expiry` (259200) the seconds a persistent keyring
+//! lives after its last use, each from 0; all of them to `INT_MAX`.
+//!
 //! `/proc/sys/kernel` has the machine's constants ([`Constant`]), root's
 //! and of mode 0444: `cap_last_cap` and `ngroups_max`, as
 //! `kernel/sysctl.c` has them, and `seccomp/actions_avail`, as
@@ -164,6 +174,8 @@ pub(crate) enum Directory {
     Kernel,
     /// `kernel/yama`, which has `ptrace_scope` alone.
     Yama,
+    /// `kernel/keys`, of the machine's key sysctls ([`Keys`]).
+    Keys,
     /// `kernel/random`, whose files are [`Constant`]s.
     Random,
     /// `kernel/seccomp`, which has `actions_avail` alone.
@@ -304,6 +316,42 @@ const INOTIFY: [(&[u8], Inotify); 3] = [
     (b"max_user_instances", Inotify::UserInstances),
     (b"max_user_watches", Inotify::UserWatches),
 ];
+
+/// A file of `/proc/sys/kernel/keys` ([`crate::keys::Limits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keys {
+    GcDelay,
+    Maxbytes,
+    Maxkeys,
+    PersistentKeyringExpiry,
+    RootMaxbytes,
+    RootMaxkeys,
+}
+
+/// The key files by name, in the order Linux lists them (by name).
+const KEYS: [(&[u8], Keys); 6] = [
+    (b"gc_delay", Keys::GcDelay),
+    (b"maxbytes", Keys::Maxbytes),
+    (b"maxkeys", Keys::Maxkeys),
+    (b"persistent_keyring_expiry", Keys::PersistentKeyringExpiry),
+    (b"root_maxbytes", Keys::RootMaxbytes),
+    (b"root_maxkeys", Keys::RootMaxkeys),
+];
+
+impl Keys {
+    /// Its value in `limits`, and the least it takes: 0 for the times, 1
+    /// for the quotas.
+    fn of(self, limits: &crate::keys::Limits) -> (&AtomicI32, i32) {
+        match self {
+            Self::GcDelay => (&limits.gc_delay, 0),
+            Self::PersistentKeyringExpiry => (&limits.persistent_keyring_expiry, 0),
+            Self::Maxbytes => (&limits.maxbytes, 1),
+            Self::Maxkeys => (&limits.maxkeys, 1),
+            Self::RootMaxbytes => (&limits.root_maxbytes, 1),
+            Self::RootMaxkeys => (&limits.root_maxkeys, 1),
+        }
+    }
+}
 
 /// A file of `/proc/sys/fs/fanotify`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1013,6 +1061,7 @@ pub(crate) enum Entry {
     Aio(Aio),
     Inotify(Inotify),
     Fanotify(Fanotify),
+    Keys(Keys),
     Kernel(Kernel),
     Constant(Constant),
     Uts(Uts),
@@ -1105,6 +1154,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/kernel" => Some(Entry::Directory(Directory::Kernel)),
         b"/kernel/yama" => Some(Entry::Directory(Directory::Yama)),
         b"/kernel/yama/ptrace_scope" => Some(Entry::Kernel(Kernel::PtraceScope)),
+        b"/kernel/keys" => Some(Entry::Directory(Directory::Keys)),
         b"/kernel/random" => Some(Entry::Directory(Directory::Random)),
         b"/kernel/seccomp" => Some(Entry::Directory(Directory::Seccomp)),
         b"/kernel/seccomp/actions_avail" => Some(Entry::Constant(Constant::ActionsAvail)),
@@ -1119,6 +1169,12 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
                 && (rest.is_empty() || rest.starts_with(b"/"))
             {
                 return net_entry(rest, network?);
+            }
+            if let Some(name) = rest.strip_prefix(b"/kernel/keys/") {
+                return KEYS
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|&(_, file)| Entry::Keys(file));
             }
             if let Some(name) = rest.strip_prefix(b"/kernel/random/") {
                 return RANDOM
@@ -1226,7 +1282,8 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
                 .iter()
                 .map(|&(name, _)| (name, DT_REG))
                 .chain([
-                    (&b"random"[..], DT_DIR),
+                    (&b"keys"[..], DT_DIR),
+                    (b"random", DT_DIR),
                     (b"seccomp", DT_DIR),
                     (b"yama", DT_DIR),
                 ])
@@ -1235,6 +1292,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             names
         }
         Directory::Yama => vec![(b"ptrace_scope", DT_REG)],
+        Directory::Keys => KEYS.iter().map(|&(name, _)| (name, DT_REG)).collect(),
         Directory::Random => RANDOM.iter().map(|&(name, _)| (name, DT_REG)).collect(),
         Directory::Seccomp => vec![(b"actions_avail", DT_REG)],
     };
@@ -1266,7 +1324,9 @@ fn parent(directory: Directory) -> Option<Directory> {
         Directory::Sys => return None,
         Directory::Fs | Directory::Kernel | Directory::Net | Directory::Vm => Directory::Sys,
         Directory::Mqueue | Directory::Inotify | Directory::Fanotify => Directory::Fs,
-        Directory::Yama | Directory::Random | Directory::Seccomp => Directory::Kernel,
+        Directory::Yama | Directory::Keys | Directory::Random | Directory::Seccomp => {
+            Directory::Kernel
+        }
         Directory::Ipv4 | Directory::Ipv6 => Directory::Net,
         Directory::Conf4 => Directory::Ipv4,
         Directory::Conf6 => Directory::Ipv6,
@@ -1369,10 +1429,12 @@ fn child(
         Directory::Inotify => find(&INOTIFY.map(|(n, f)| (n, Entry::Inotify(f)))),
         Directory::Fanotify => find(&FANOTIFY.map(|(n, f)| (n, Entry::Fanotify(f)))),
         Directory::Kernel if name == b"yama" => dir(Directory::Yama),
+        Directory::Kernel if name == b"keys" => dir(Directory::Keys),
         Directory::Kernel if name == b"random" => dir(Directory::Random),
         Directory::Kernel if name == b"seccomp" => dir(Directory::Seccomp),
         Directory::Kernel => find(&KERNEL),
         Directory::Yama => (name == b"ptrace_scope").then_some(Entry::Kernel(Kernel::PtraceScope)),
+        Directory::Keys => find(&KEYS.map(|(n, f)| (n, Entry::Keys(f)))),
         Directory::Random => find(&RANDOM.map(|(n, f)| (n, Entry::Constant(f)))),
         Directory::Seccomp => {
             (name == b"actions_avail").then_some(Entry::Constant(Constant::ActionsAvail))
@@ -1579,6 +1641,11 @@ fn inotify_line(limits: &crate::inotify::Limits, file: Inotify) -> Vec<u8> {
     }
 }
 
+/// The value of a key file, as a line.
+fn keys_line(limits: &crate::keys::Limits, file: Keys) -> Vec<u8> {
+    line(file.of(limits).0.load(Ordering::SeqCst))
+}
+
 /// The value of a fanotify file, as a line.
 fn fanotify_line(limits: &crate::fanotify::Limits, file: Fanotify) -> Vec<u8> {
     match file {
@@ -1651,6 +1718,10 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
         Entry::Fanotify(file) => FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(fanotify_line(&c.files.caches.notify.fan.limits, file).len())
+        },
+        Entry::Keys(file) => FileStat {
+            mode: 0o100_644,
+            ..crate::proc::stat(keys_line(c.processes.keys.limits(), file).len())
         },
         Entry::PidMax => {
             let (uid, gid) = pid_owner(c);
@@ -1883,6 +1954,11 @@ pub(crate) fn open(
             Value::Fanotify(Arc::clone(&c.files.caches.notify.fan), file),
             Writers::Root,
         ),
+        // The machine's: root's, which only root may open to write.
+        Entry::Keys(file) => (
+            Value::Keys(Arc::clone(c.processes.keys.limits()), file),
+            Writers::Root,
+        ),
         // `test_perm`: root has the owner's bits, everyone else the others'.
         Entry::Aio(aio) => (
             Value::Aio(Arc::clone(&c.processes.aio), aio),
@@ -1998,6 +2074,8 @@ enum Value {
     Aio(Arc<crate::aio::Limits>, Aio),
     Inotify(Arc<crate::inotify::Notifier>, Inotify),
     Fanotify(Arc<crate::fanotify::Registry>, Fanotify),
+    /// The machine's key sysctls.
+    Keys(Arc<crate::keys::Limits>, Keys),
     Kernel(Arc<Namespace>, Kernel),
     /// The machine's.
     Machine(Arc<Machine>, Kernel),
@@ -2252,6 +2330,7 @@ impl Value {
             Self::Aio(limits, aio) => aio_line(limits, *aio),
             Self::Inotify(notifier, file) => inotify_line(&notifier.limits, *file),
             Self::Fanotify(registry, file) => fanotify_line(&registry.limits, *file),
+            Self::Keys(limits, file) => keys_line(limits, *file),
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
             Self::Machine(machine, file) => machine.line(*file),
             Self::Net(net) => net_line(&net.network, net.file),
@@ -2298,6 +2377,13 @@ impl Value {
             }
             Self::Kernel(ipc, file) => kernel_write(ipc, *file, buf),
             Self::Machine(machine, file) => machine.write(*file, buf),
+            // `proc_dointvec_minmax` from 0 or 1 to `INT_MAX`.
+            Self::Keys(limits, file) => {
+                let (value, least) = file.of(limits);
+                let (written, consumed) = parse(buf, Some((least, i32::MAX)))?;
+                value.store(written, Ordering::SeqCst);
+                Ok(consumed)
+            }
             // `proc_dointvec_minmax` from 1 to 4.
             Self::DropCaches(machine, _) => {
                 let (value, consumed) = parse(buf, Some((1, 4)))?;
@@ -2720,6 +2806,7 @@ mod tests {
             Directory::Fanotify,
             Directory::Kernel,
             Directory::Yama,
+            Directory::Keys,
             Directory::Random,
             Directory::Seccomp,
             Directory::Net,
@@ -2845,7 +2932,16 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Constant(Constant::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 31);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 32);
+        assert_eq!(
+            lookup(b"/proc/sys/kernel/keys", None),
+            Some(Entry::Directory(Directory::Keys))
+        );
+        assert_eq!(
+            lookup(b"/proc/sys/kernel/keys/root_maxbytes", None),
+            Some(Entry::Keys(Keys::RootMaxbytes))
+        );
+        assert_eq!(entries_of(Directory::Keys, None).len(), 8);
         assert_eq!(
             lookup(b"/proc/sys/kernel/pid_max", None),
             Some(Entry::PidMax)

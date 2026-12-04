@@ -9,12 +9,15 @@
    which are root's or nobody's on both sides. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -578,6 +581,102 @@ static int case_copy_out(void) {
     return 0;
 }
 
+/* The keys-sysctl case: /proc/sys/kernel/keys and /proc/key-users. The
+   files' modes, owners and values (the machine's defaults, which no case
+   changes), a write of the value a file has and of values out of its
+   bounds, which change nothing. A user of its own, which no other case
+   is, may not open them to write; it makes a session keyring and keys of
+   each kind, and /proc/key-users shows its line (the machine's other
+   users' lines differ from machine to machine). */
+static const char *const KEY_SYSCTLS[] = {"gc_delay", "maxbytes", "maxkeys",
+                                          "persistent_keyring_expiry", "root_maxbytes",
+                                          "root_maxkeys"};
+#define KS_USER 45678
+static long ks_write(const char *name, const char *text) {
+    char path[96];
+    snprintf(path, sizeof path, "/proc/sys/kernel/keys/%s", name);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, text, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(fd);
+    return r;
+}
+static void ks_show(const char *label) {
+    printf("%s:", label);
+    for (unsigned i = 0; i < sizeof KEY_SYSCTLS / sizeof *KEY_SYSCTLS; i++) {
+        char path[96], text[64] = {0};
+        snprintf(path, sizeof path, "/proc/sys/kernel/keys/%s", KEY_SYSCTLS[i]);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        long n = fd < 0 ? -errno : read(fd, text, sizeof text - 1);
+        if (fd >= 0) close(fd);
+        if (n > 0 && text[n - 1] == '\n') text[n - 1] = 0;
+        printf(" %s=%s", KEY_SYSCTLS[i], n > 0 ? text : "?");
+    }
+    printf("\n");
+}
+static void ks_stat(const char *path) {
+    struct stat st;
+    int r = stat(path, &st) ? -errno : 0;
+    printf("%s: stat=%d mode=%o uid=%u gid=%u\n", path, r, (unsigned)st.st_mode, (unsigned)st.st_uid,
+           (unsigned)st.st_gid);
+}
+/* The line of /proc/key-users for KS_USER, or that there is none. */
+static void ks_line(const char *label) {
+    static char text[65536];
+    int fd = open("/proc/key-users", O_RDONLY | O_CLOEXEC);
+    long n = 0, r;
+    while (fd >= 0 && (r = read(fd, text + n, sizeof text - 1 - n)) > 0) n += r;
+    if (fd >= 0) close(fd);
+    text[n] = 0;
+    char want[16];
+    snprintf(want, sizeof want, "%d:", KS_USER);
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        while (*line == ' ') line++;
+        if (!strncmp(line, want, strlen(want))) {
+            printf("%s: [%s]\n", label, line);
+            return;
+        }
+    }
+    printf("%s: none (open=%d)\n", label, fd < 0 ? -errno : 0);
+}
+static int case_sysctl(void) {
+    ks_stat("/proc/sys/kernel/keys");
+    ks_stat("/proc/sys/kernel/keys/maxkeys");
+    ks_stat("/proc/key-users");
+    ks_show("first");
+    char same[64] = {0};
+    int fd = open("/proc/sys/kernel/keys/maxkeys", O_RDONLY | O_CLOEXEC);
+    long n = fd < 0 ? -errno : read(fd, same, sizeof same - 1);
+    if (fd >= 0) close(fd);
+    printf("root: same=%d", n > 0 && ks_write("maxkeys", same) == n);
+    printf(" zero=%ld negative=%ld past=%ld", ks_write("maxkeys", "0"),
+           ks_write("gc_delay", "-1"), ks_write("root_maxbytes", "2147483648"));
+    printf(" text=%ld\n", ks_write("persistent_keyring_expiry", "x"));
+    ks_show("after");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(KS_USER, KS_USER, KS_USER) ||
+            setresuid(KS_USER, KS_USER, KS_USER))
+            _exit(2);
+        printf("user: write=%ld\n", ks_write("maxkeys", same));
+        ks_line("before");
+        start_session();
+        ks_line("session");
+        show("user key", add_key("user", "a", "xyz", 3, SESSION));
+        show("logon key", add_key("logon", "s:b", "pq", 2, SESSION));
+        show("keyring", add_key("keyring", "ring", NULL, 0, SESSION));
+        ks_line("keys");
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self = argc > 2 ? argv[2] : "/keys";
@@ -590,6 +689,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-parent")) return case_parent();
     if (!strcmp(mode, "keys-permissions")) return case_permissions();
     if (!strcmp(mode, "keys-copy-out")) return case_copy_out();
+    if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
     printf("unknown mode %s\n", mode);
     return 2;
 }

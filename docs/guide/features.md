@@ -1798,7 +1798,18 @@ kernel.
   a negative key's error), and a key found through the thread's keyrings
   is possessed. Each user has Linux's quotas (200 keys and 20000 bytes, a
   million keys and 25 MB for root), which a keyring's links count against
-  too. `keyctl` takes every option of a kernel built without big keys,
+  too. They are the machine's `/proc/sys/kernel/keys` files, as
+  `security/keys/sysctl.c` has them: `maxkeys`, `maxbytes`,
+  `root_maxkeys` and `root_maxbytes`, from 1, and `gc_delay` (300, the
+  seconds an expired key stays linked) and `persistent_keyring_expiry`
+  (259200, the seconds a persistent keyring lives after its last use), from
+  0, all to `INT_MAX` (`EINVAL`), root's files of mode 0644 that only root
+  may open to write (`EACCES`); what root writes there is what the key
+  calls enforce from then on. `/proc/key-users` has a line for each user
+  with keys that the reader's user namespace maps, as Linux's
+  `proc_key_users_show` prints it: the user, its keys (three times, as
+  what holds its record, all of them and those instantiated), those in its
+  quota and their bytes, each over its quota. `keyctl` takes every option of a kernel built without big keys,
   Diffie-Hellman, asymmetric keys and notifications: `GET_KEYRING_ID`,
   `JOIN_SESSION_KEYRING` (named sessions too), `UPDATE`, `REVOKE`, `CHOWN`,
   `SETPERM`, `DESCRIBE`, `CLEAR`, `LINK`, `UNLINK`, `SEARCH`, `READ`,
@@ -4978,7 +4989,7 @@ kernel.
   one of `/proc/self/fd`: a `rename` or `link` there is on procfs, not
   `EXDEV`.
 
-- The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/loadavg`, `/proc/locks` (above),
+- The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/key-users` (above), `/proc/loadavg`, `/proc/locks` (above),
   `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/version` and the other system files (below), `/proc/net` and `/proc/sysvipc` (below), `/proc/sys` with only
   `fs`, `kernel`, `net` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
   directory its entries can be opened relative to and that lists them, and `/proc/self`, a
@@ -5919,7 +5930,7 @@ kernel.
   - A segment's or queue's PIDs, which `IPC_STAT` gives too, still show
     once their process is gone, as the object keeps its `struct pid`.
 
-- These system files (`cpuinfo`, `loadavg`, `locks`, `meminfo`, `stat`, `uptime`, the
+- These system files (`cpuinfo`, `key-users`, `loadavg`, `locks`, `meminfo`, `stat`, `uptime`, the
   files above but `cmdline`, and `sysvipc`'s) are of size 0, as Linux's `proc_create` makes them, and a
   read goes on to the end of what they hold. So is every file of a process's
   or a thread's directory (`stat` and `fstat` alike), as Linux's

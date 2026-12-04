@@ -1576,7 +1576,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`EKEYREVOKED`、`EKEYEXPIRED`、`EACCES`、否定の鍵のエラー）もそのとおりです。スレッドの
   キーリングから見つかった鍵は所持しているものとします。ユーザーごとに Linux と同じ割り当て
   （鍵 200 個と 20000 バイト。ルートは 100 万個と 25 MB）があり、キーリングのリンクも
-  そこに数えます。`keyctl` は、big key、Diffie-Hellman、非対称鍵、通知のないカーネルの
+  そこに数えます。これらは Linux の `security/keys/sysctl.c` と同じく、マシンの
+  `/proc/sys/kernel/keys` のファイルです。`maxkeys`、`maxbytes`、`root_maxkeys`、
+  `root_maxbytes` は 1 から、`gc_delay`（300。期限の切れた鍵がリンクされたままでいる秒数）と
+  `persistent_keyring_expiry`（259200。永続キーリングが最後に使われてから残る秒数）は 0 から、
+  どれも `INT_MAX` までを取り（ほかは `EINVAL`）、ルートの持つモード 0644 のファイルで、
+  書くために開けるのはルートだけです（`EACCES`）。ルートが書いた値を、それからの鍵の呼び出しが
+  守ります。`/proc/key-users` には、鍵を持つユーザーのうち読み手のユーザー名前空間が対応づける
+  ものごとに、Linux の `proc_key_users_show` と同じ形で 1 行があります。ユーザー、その鍵の数
+  （記録を保つものの数、すべての鍵、インスタンス化された鍵として 3 回）、割り当てに数える鍵と
+  そのバイト数、それぞれの割り当てです。`keyctl` は、big key、Diffie-Hellman、非対称鍵、通知のないカーネルの
   すべてのオプションを受け付けます。`GET_KEYRING_ID`、`JOIN_SESSION_KEYRING`（名前付きの
   セッションも）、`UPDATE`、`REVOKE`、`CHOWN`、`SETPERM`、`DESCRIBE`、`CLEAR`、`LINK`、
   `UNLINK`、`SEARCH`、`READ`、`SET_REQKEY_KEYRING`、`SET_TIMEOUT`、`GET_SECURITY`、
@@ -4220,7 +4229,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名前は `/proc/self/fd` の名前で、そこでの `rename` や `link` は `EXDEV` ではなく procfs の
   上のものです。
 
-- `/proc` にあるのは、ほかには `/proc/cpuinfo`（後述）、`/proc/loadavg`、`/proc/locks`（前述）、`/proc/meminfo`、`/proc/stat`、`/proc/uptime`、`/proc/version` などほかのシステムのファイル（後述）、`/proc/net`、`/proc/sysvipc`（後述）、
+- `/proc` にあるのは、ほかには `/proc/cpuinfo`（後述）、`/proc/key-users`（前述）、`/proc/loadavg`、`/proc/locks`（前述）、`/proc/meminfo`、`/proc/stat`、`/proc/uptime`、`/proc/version` などほかのシステムのファイル（後述）、`/proc/net`、`/proc/sysvipc`（後述）、
   `fs`、`kernel`、`net`、`vm` だけを持つ `/proc/sys`（後述）、
   プロセスごとのディレクトリと、自分のプロセスのものです。`/proc/<pid>` は、その中のものを相対的に開けて、それらを並べる
   ディレクトリです。`/proc/self` はそこへの
@@ -5007,7 +5016,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - セグメントやキューの PID は、`IPC_STAT` が返すものも、そのプロセスがなくなっても見えます。
     オブジェクトがその `struct pid` を持ち続けるためです。
 
-- これらのシステムのファイル（`cpuinfo`、`loadavg`、`locks`、`meminfo`、`stat`、`uptime`、前述のうち `cmdline` 以外のもの、`sysvipc` の中のもの）の
+- これらのシステムのファイル（`cpuinfo`、`key-users`、`loadavg`、`locks`、`meminfo`、`stat`、`uptime`、前述のうち `cmdline` 以外のもの、`sysvipc` の中のもの）の
   サイズは、Linux の `proc_create` が作るものと同じく 0 です。読み込みは中身の終わりまで進みます。
   プロセスやスレッドのディレクトリのファイルも、Linux の `proc_pid_make_inode` が残すとおり、
   読み込みが何を返しても（`stat` でも `fstat` でも）サイズは 0 です。

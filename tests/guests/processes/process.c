@@ -35309,8 +35309,11 @@ static int ar_init(void) {
     unsigned long all[16] = {0};
     syscall(SYS_sched_getaffinity, 0, sizeof all, all);
     /* The lowest CPU the thread may run on. */
-    for (int i = 0; i < 16 && !ar_one[0]; i++) {
-        if (all[i]) ar_one[i] = all[i] & -all[i];
+    for (int i = 0; i < 16; i++) {
+        if (all[i]) {
+            ar_one[i] = all[i] & -all[i];
+            break;
+        }
     }
     pthread_t thread;
     if (pthread_create(&thread, NULL, ar_pinned, NULL)) return 2;

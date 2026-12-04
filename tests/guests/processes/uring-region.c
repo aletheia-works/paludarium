@@ -247,8 +247,14 @@ static void waits(void) {
     printf("unaligned %ld\n", enter(&r, 0, 1, REG_WAIT, 68, 64));
     printf("past-end %ld\n", enter(&r, 0, 1, REG_WAIT, 4096 - 56, 64));
     printf("wraps %ld\n", enter(&r, 0, 1, REG_WAIT, -8, 64));
-    put_wait(mine, 4096 - 64, 1, 0, NULL, 0);
+    /* The struct that ends the region is read at offset 0
+     * (array_index_nospec bounds the offset by the size less the struct). */
+    put_wait(mine, 4096 - 64, 0, 2, NULL, 0);
+    put_wait(mine, 0, 1, 0, NULL, 0);
     printf("last %ld\n", enter(&r, 0, 1, REG_WAIT, 4096 - 64, 64));
+    put_wait(mine, 4096 - 64, 1, 0, NULL, 0);
+    put_wait(mine, 0, 0, 2, NULL, 0);
+    printf("last-first %ld\n", enter(&r, 0, 1, REG_WAIT, 4096 - 64, 64));
     uint64_t mask = 0;
     put_wait(mine, 192, 1, 0, &mask, 4);
     printf("mask-size %ld\n", enter(&r, 0, 1, REG_WAIT, 192, 64));

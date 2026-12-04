@@ -2691,8 +2691,11 @@ kernel.
     a multiple of 8 and within a region for waits (`EFAULT`), with no flag
     but `IORING_REG_WAIT_TS` (`EINVAL`). Its timeout, `min_wait_usec` and
     signal mask then work as those of `struct io_uring_getevents_arg`, read
-    from the region as the wait starts. The program's pages stay the
-    region's whatever is mapped at their address later.
+    from the region as the wait starts. A struct that ends the region is
+    read at offset 0, as Linux 7.0 and master read it (their
+    `array_index_nospec` passes only offsets below the region's size less
+    the struct's). The program's pages stay the region's whatever is
+    mapped at their address later.
 
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`

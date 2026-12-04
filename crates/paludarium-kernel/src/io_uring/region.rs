@@ -202,6 +202,11 @@ pub(super) fn of(ring: &Ring) -> Option<Arc<ParamRegion>> {
 /// `IORING_REG_WAIT_TS` (`EINVAL`). It gives the signal mask's address and
 /// size, `min_wait_usec` in nanoseconds, and the timeout, if it has one,
 /// as a `ktime_t`.
+///
+/// The struct that ends the region is read at offset 0, as the test
+/// runners' kernel reads it, Linux 7.0 and master alike: their
+/// `array_index_nospec` bounds the offset by the region's size less the
+/// struct's, which only offsets below it pass.
 pub(super) fn wait_arg(ring: &Ring, at: u64) -> Result<(u64, u64, u64, Option<i64>), Errno> {
     let region = of(ring).filter(|region| region.wait);
     let size = region.as_ref().map_or(0, |region| region.size);
@@ -211,6 +216,7 @@ pub(super) fn wait_arg(ring: &Ring, at: u64) -> Result<(u64, u64, u64, Option<i6
     let Some(region) = region else {
         return Err(Errno::EFAULT);
     };
+    let at = if at < size - REG_WAIT_SIZE { at } else { 0 };
     let mut w = [0u8; REG_WAIT_SIZE as usize];
     region.read(at, &mut w);
     let flags = u32_at(&w, 20);

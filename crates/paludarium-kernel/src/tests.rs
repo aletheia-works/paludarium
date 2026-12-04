@@ -9641,8 +9641,15 @@ mod io_uring {
         assert_eq!(wait(&mut f, 68, 64), efault);
         assert_eq!(wait(&mut f, 4096 - 56, 64), efault);
         assert_eq!(wait(&mut f, u64::MAX - 7, 64), efault);
-        reg_wait(&mut f, user + 4096 - 64, 1_000_000, 0, 1, (0, 0));
+        // The struct that ends the region is read at offset 0, as the
+        // runners' kernel (7.0 and master alike) reads it.
+        reg_wait(&mut f, user + 4096 - 64, 0, 0, 2, (0, 0));
+        reg_wait(&mut f, user, 1_000_000, 0, 1, (0, 0));
         assert_eq!(wait(&mut f, 4096 - 64, 64), errno(ETIME));
+        reg_wait(&mut f, user + 4096 - 64, 1_000_000, 0, 1, (0, 0));
+        reg_wait(&mut f, user, 0, 0, 2, (0, 0));
+        assert_eq!(wait(&mut f, 4096 - 64, 64), einval);
+        assert_eq!(wait(&mut f, 0, 64), einval);
         // Its signal mask, whose size must be a mask's.
         reg_wait(&mut f, user + 192, 1_000_000, 0, 1, (DATA, 4));
         assert_eq!(wait(&mut f, 192, 64), einval);

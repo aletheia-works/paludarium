@@ -2288,7 +2288,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     オフセットは 8 の倍数で、待つための領域の中です（`EFAULT`）。フラグは `IORING_REG_WAIT_TS`
     だけです（`EINVAL`）。タイムアウト、`min_wait_usec`、シグナルマスクは
     `struct io_uring_getevents_arg` のものと同じく働き、待ち始めるときに領域から読みます。
-    プログラムのページは、あとでそのアドレスに何を mapping しても領域のものです。
+    領域の最後にある struct は、Linux 7.0 と master と同じく、オフセット 0 から読みます
+    （その `array_index_nospec` は、領域の大きさから struct の大きさを引いた値より小さい
+    オフセットだけを通します）。プログラムのページは、あとでそのアドレスに何を mapping しても
+    領域のものです。
 
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が

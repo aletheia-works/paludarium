@@ -1591,9 +1591,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `expd`、または秒から週の単位）、権限、読み手のユーザー名前空間での所有者とグループ、型、
   型がその鍵について示すもの（user や logon の鍵の長さ、キーリングのリンクの数か `empty`）です。
   Linux と同じく、鍵が所持者に表示を許していて、読み手のキーリングを探してその鍵が見つかれば
-  所持者として、そうでなければ所有者、グループ、その他として見ます。鍵を取り消すと、CI の
-  ランナーのカーネルと同じく、その時点で期限が切れます。`/proc/keys` には `expd` と出て、
-  ガベージコレクターが `gc_delay` 秒後にリンクを外します。`keyctl` は、big key、Diffie-Hellman、非対称鍵、通知のないカーネルの
+  所持者として、そうでなければ所有者、グループ、その他として見ます。鍵を取り消すと、`revoked_at` が
+  期限と同じ場所に入る Linux と同じく、その時点で期限が切れます。`/proc/keys` には `expd` と出て、
+  ガベージコレクターが `gc_delay` 秒後にリンクを外します。
+  `keyctl` は、big key、Diffie-Hellman、非対称鍵、通知のないカーネルの
   すべてのオプションを受け付けます。`GET_KEYRING_ID`、`JOIN_SESSION_KEYRING`（名前付きの
   セッションも）、`UPDATE`、`REVOKE`、`CHOWN`、`SETPERM`、`DESCRIBE`、`CLEAR`、`LINK`、
   `UNLINK`、`SEARCH`、`READ`、`SET_REQKEY_KEYRING`、`SET_TIMEOUT`、`GET_SECURITY`、

@@ -1819,8 +1819,10 @@ kernel.
   reader views a key as its possessor when the key gives its possessor
   view and a search of the reader's keyrings finds it, as Linux does, and
   else as its owner, group or other. Revoking a key ends its life then,
-  as the CI runners' kernel does: `/proc/keys` shows it `expd`, and the
-  collector unlinks it `gc_delay` seconds later. `keyctl` takes every option of a kernel built without big keys,
+  as Linux, whose `revoked_at` shares the expiry's storage, does:
+  `/proc/keys` shows it `expd`, and the collector unlinks it `gc_delay`
+  seconds later.
+  `keyctl` takes every option of a kernel built without big keys,
   Diffie-Hellman, asymmetric keys and notifications: `GET_KEYRING_ID`,
   `JOIN_SESSION_KEYRING` (named sessions too), `UPDATE`, `REVOKE`, `CHOWN`,
   `SETPERM`, `DESCRIBE`, `CLEAR`, `LINK`, `UNLINK`, `SEARCH`, `READ`,

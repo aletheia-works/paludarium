@@ -2011,10 +2011,9 @@ fn revoke(c: &Context<'_>, id: i32) -> Result<u64, Errno> {
     let mut state = key.lock();
     if !state.revoked {
         state.revoked = true;
-        // The kernel of the CI runners ends the key's life then, so that
-        // `/proc/keys` says `expd` and the collector unlinks it
-        // `gc_delay` seconds on (Linux master keeps the expiry and notes
-        // the time apart).
+        // Linux's `revoked_at` shares its storage with the expiry, so the
+        // key's life ends then: `/proc/keys` says `expd`, and the
+        // collector unlinks it `gc_delay` seconds on.
         if state.expiry.is_none_or(|expiry| expiry > now) {
             state.expiry = Some(now);
         }

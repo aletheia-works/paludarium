@@ -30,7 +30,6 @@ const INACTIVE: u32 = 255;
 /// kernel's `NR_CPUS` + 1, 8192 + 1 on the x86-64 builds of Debian, Ubuntu
 /// and Fedora.
 const FIRST_ID: u32 = 8192 + 1;
-const ENOENT: Errno = Errno(2);
 
 /// A ring's busy-poll settings (`ctx->napi_*`).
 #[derive(Debug)]
@@ -115,7 +114,7 @@ pub(super) fn register(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Er
             Err(Errno::EINVAL)
         }
         STATIC_ADD_ID if !napi.ids.insert(param) => Err(EEXIST),
-        STATIC_DEL_ID if !napi.ids.remove(&param) => Err(ENOENT),
+        STATIC_DEL_ID if !napi.ids.remove(&param) => Err(Errno::ENOENT),
         STATIC_ADD_ID | STATIC_DEL_ID => Ok(0),
         _ => Err(Errno::EINVAL),
     }

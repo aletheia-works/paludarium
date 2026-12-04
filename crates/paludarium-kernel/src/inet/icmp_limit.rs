@@ -108,14 +108,14 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Whether `error` goes at `now`, in milliseconds. One that came in
-    /// through the loopback (`from_loopback`), or of a type the mask
-    /// leaves out, always goes. Else the namespace must have a credit
-    /// left, or a second's share refilled, and then the address's bucket
-    /// must hold one error's time; one that goes takes `draw % 3` credits
-    /// (none, one or two at random).
-    pub(crate) fn allow(&mut self, error: Error, from_loopback: bool, now: u64, draw: u32) -> bool {
-        if from_loopback || !self.limited(error) {
+    /// Whether `error`, which tells of a packet that did not come in
+    /// through the loopback, goes at `now`, in milliseconds. One of a type
+    /// the mask leaves out always goes. Else the namespace must have a
+    /// credit left, or a second's share refilled, and then the address's
+    /// bucket must hold one error's time; one that goes takes `draw % 3`
+    /// credits (none, one or two at random).
+    pub(crate) fn allow(&mut self, error: Error, now: u64, draw: u32) -> bool {
+        if !self.limited(error) {
             return true;
         }
         if !self.fill(now) {
@@ -220,19 +220,15 @@ mod tests {
         for (v6, each) in [(false, 1000), (true, 100)] {
             let mut limits = Limits::default();
             let error = port_unreachable(v6, Some(A));
-            let went = (0..10)
-                .filter(|_| limits.allow(error, false, 5000, 1))
-                .count();
+            let went = (0..10).filter(|_| limits.allow(error, 5000, 1)).count();
             assert_eq!(went, 6);
-            assert!(!limits.allow(error, false, 5000 + each - 1, 1));
-            assert!(limits.allow(error, false, 5000 + each, 1));
-            assert!(!limits.allow(error, false, 5000 + each, 1));
+            assert!(!limits.allow(error, 5000 + each - 1, 1));
+            assert!(limits.allow(error, 5000 + each, 1));
+            assert!(!limits.allow(error, 5000 + each, 1));
             // Another address has a bucket of its own.
-            assert!(limits.allow(port_unreachable(v6, Some(B)), false, 6000, 1));
+            assert!(limits.allow(port_unreachable(v6, Some(B)), 6000, 1));
             // Time gone fills a bucket up to six errors' worth.
-            let went = (0..10)
-                .filter(|_| limits.allow(error, false, 100_000, 1))
-                .count();
+            let went = (0..10).filter(|_| limits.allow(error, 100_000, 1)).count();
             assert_eq!(went, 6);
         }
     }
@@ -241,62 +237,47 @@ mod tests {
     fn the_namespace_takes_fifty_credits_then_refills_after_a_fiftieth() {
         let mut limits = Limits::default();
         let error = port_unreachable(false, None);
-        let went = (0..100)
-            .filter(|_| limits.allow(error, false, 5000, 1))
-            .count();
+        let went = (0..100).filter(|_| limits.allow(error, 5000, 1)).count();
         assert_eq!(went, 50);
-        assert!(!limits.allow(error, false, 5019, 1));
+        assert!(!limits.allow(error, 5019, 1));
         // 20 ms give 20 credits.
-        let went = (0..100)
-            .filter(|_| limits.allow(error, false, 5020, 1))
-            .count();
+        let went = (0..100).filter(|_| limits.allow(error, 5020, 1)).count();
         assert_eq!(went, 20);
         // Errors that take no credit go on while one is left.
         let mut limits = Limits::default();
-        assert_eq!(
-            (0..100)
-                .filter(|_| limits.allow(error, false, 0, 0))
-                .count(),
-            100
-        );
+        assert_eq!((0..100).filter(|_| limits.allow(error, 0, 0)).count(), 100);
         // Two each: 25 go.
         let mut limits = Limits::default();
-        assert_eq!(
-            (0..100)
-                .filter(|_| limits.allow(error, false, 0, 2))
-                .count(),
-            25
-        );
+        assert_eq!((0..100).filter(|_| limits.allow(error, 0, 2)).count(), 25);
     }
 
     #[test]
-    fn the_loopback_and_types_out_of_the_mask_are_never_limited() {
+    fn types_out_of_the_mask_are_never_limited() {
         let mut limits = Limits {
             per_second: 0,
             ..Limits::default()
         };
         let error = port_unreachable(false, Some(A));
-        assert!((0..100).all(|_| limits.allow(error, true, 0, 2)));
         let needed = Error {
             code: FRAG_NEEDED,
             ..error
         };
-        assert!((0..100).all(|_| limits.allow(needed, false, 0, 2)));
+        assert!((0..100).all(|_| limits.allow(needed, 0, 2)));
         let redirect = Error { kind: 5, ..error };
-        assert!((0..100).all(|_| limits.allow(redirect, false, 0, 2)));
+        assert!((0..100).all(|_| limits.allow(redirect, 0, 2)));
         let too_big = Error {
             v6: true,
             kind: PACKET_TOO_BIG,
             ..error
         };
-        assert!((0..100).all(|_| limits.allow(too_big, false, 0, 2)));
+        assert!((0..100).all(|_| limits.allow(too_big, 0, 2)));
         // IPv6's mask as it is set.
         limits.ratemask6 = [1 << PACKET_TOO_BIG, 0, 0, 0];
-        assert!(!limits.allow(too_big, false, 0, 2));
+        assert!(!limits.allow(too_big, 0, 2));
         let port6 = port_unreachable(true, Some(A));
-        assert!((0..100).all(|_| limits.allow(port6, false, 0, 2)));
+        assert!((0..100).all(|_| limits.allow(port6, 0, 2)));
         // Nothing a second: no credit ever comes.
-        assert!(!limits.allow(error, false, 0, 2));
+        assert!(!limits.allow(error, 0, 2));
     }
 
     #[test]
@@ -306,11 +287,6 @@ mod tests {
             ..Limits::default()
         };
         let error = port_unreachable(false, Some(A));
-        assert_eq!(
-            (0..100)
-                .filter(|_| limits.allow(error, false, 0, 1))
-                .count(),
-            50
-        );
+        assert_eq!((0..100).filter(|_| limits.allow(error, 0, 1)).count(), 50);
     }
 }

@@ -1862,8 +1862,10 @@ impl Network {
         // the peer's neighbour of `from`, out through the end its route
         // takes, routed with the datagram it tells of
         // (`icmp_route_lookup`, `icmp6_send`), unless the peer's limits
-        // hold it back: its address's bucket too, unless `from` is the
-        // peer's own and so its route goes through its loopback.
+        // hold it back: its address's bucket too, of the address as IPv4
+        // has it where it is mapped, unless `from` is the peer's own and
+        // so its route goes through its loopback.
+        let sender = plain(from.ip());
         let refused = receiver.is_none()
             && answer.is_some()
             && there.icmp_allowed(
@@ -1871,9 +1873,8 @@ impl Network {
                     v6,
                     kind: if v6 { 1 } else { 3 },
                     code: if v6 { 4 } else { 3 },
-                    peer: (!there.is_local(from.ip(), now)).then_some(from.ip()),
+                    peer: (!there.is_local(sender, now)).then_some(sender),
                 },
-                false,
                 now,
                 draw,
             );
@@ -1903,24 +1904,18 @@ impl Network {
         }
         None
     }
-    /// Whether an ICMP error it sends at the host's monotonic `now` goes,
-    /// as its limits let it ([`icmp_limit::Limits::allow`]): one that
-    /// tells of a packet that came in through the loopback
-    /// (`from_loopback`) always does, and so does any while the time is
-    /// unknown. `draw` is a random number, which says how many credits it
-    /// takes.
-    fn icmp_allowed(
-        &self,
-        error: icmp_limit::Error,
-        from_loopback: bool,
-        now: Option<u64>,
-        draw: u32,
-    ) -> bool {
+    /// Whether an ICMP error it sends out through a veth end at the host's
+    /// monotonic `now` goes, as its limits let it
+    /// ([`icmp_limit::Limits::allow`]); any does while the time is
+    /// unknown. One that tells of a packet that came in through the
+    /// loopback is never limited, and so never asks. `draw` is a random
+    /// number, which says how many credits it takes.
+    fn icmp_allowed(&self, error: icmp_limit::Error, now: Option<u64>, draw: u32) -> bool {
         let Some(now) = now else { return true };
         self.icmp_limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .allow(error, from_loopback, now / 1_000_000, draw)
+            .allow(error, now / 1_000_000, draw)
     }
     /// Whether `ip` is one of its own addresses at the host's monotonic
     /// `now`, which a route takes through its loopback.
@@ -3529,7 +3524,7 @@ impl InetSocket {
             let mut told = false;
             for at in 0..errors {
                 let draw = u32::from_le_bytes(self.random());
-                let allowed = self.network.icmp_allowed(error, false, Some(now), draw);
+                let allowed = self.network.icmp_allowed(error, Some(now), draw);
                 told |= at == 0 && allowed;
             }
             // Without its first fragment, the error tells of no datagram

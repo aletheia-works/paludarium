@@ -102,18 +102,20 @@ fn boot_base() -> u64 {
     .unwrap_or(0)
 }
 /// Windows' time since boot, without the time it slept, as Linux's
-/// `CLOCK_MONOTONIC`.
+/// `CLOCK_MONOTONIC`. The precise reading (Windows 10 and later) counts
+/// from the performance counter, as `Instant` does; the plain one is only
+/// updated at each tick of the clock interrupt, so a base read from it is
+/// up to a tick behind, by a different amount each time.
 #[cfg(windows)]
 fn boot_base() -> u64 {
-    #[link(name = "kernel32")]
+    // Exported by KernelBase through its API set, not by kernel32.
+    #[link(name = "api-ms-win-core-realtime-l1-1-1", kind = "raw-dylib")]
     unsafe extern "system" {
-        fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+        fn QueryUnbiasedInterruptTimePrecise(time: *mut u64);
     }
     let mut time = 0;
     // SAFETY: the out pointer is a live, aligned u64.
-    if unsafe { QueryUnbiasedInterruptTime(&raw mut time) } == 0 {
-        return 0;
-    }
+    unsafe { QueryUnbiasedInterruptTimePrecise(&raw mut time) };
     time.saturating_mul(100)
 }
 /// A `timespec` in nanoseconds.

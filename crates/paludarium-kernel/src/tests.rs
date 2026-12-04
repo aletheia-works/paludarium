@@ -17819,10 +17819,87 @@ fn chroot_into_generated_directories_finds_their_files() {
         assert!(listed.windows(entry.len()).any(|w| w == entry));
     }
 }
-/// Under a root the kernel generates (`/proc/sys`), a `..` after a
-/// directory below it goes up, in a path that climbs above the root as
-/// written, as Linux's walk goes up from any directory; one after a file
-/// that is no directory is `ENOTDIR`.
+/// A `.` or `..` after `/proc`, `/dev` or a name in them is taken as
+/// Linux's walk takes it: from a directory, its link followed first
+/// (`/proc/thread-self`, `/dev/fd`, `/proc/net`), `ENOTDIR` after a file
+/// that is no directory and `ENOENT` after a name that is not there. A
+/// working directory taken through them is the directory itself, for
+/// `getcwd` too.
+#[test]
+fn dots_in_generated_paths_are_walked_as_on_linux() {
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let here = (-100i32) as u64;
+    let mut f = fixture();
+    let open = |f: &mut Fixture, dir: u64, path: &[u8]| -> u64 {
+        let p = s(f, path);
+        let fd = f.ret(257, &[dir, p, 0, 0]);
+        if (fd as i64) >= 0 {
+            f.ret(3, &[fd]);
+            return 0;
+        }
+        fd
+    };
+    let ok = 0;
+    let enotdir = errno(Errno::ENOTDIR);
+    let enoent = errno(Errno::ENOENT);
+    for (path, expected) in [
+        (&b"/dev/./null"[..], ok),
+        (b"/dev/../dev/null", ok),
+        (b"/dev/pts/../null", ok),
+        (b"/dev/pts/./ptmx", ok),
+        (b"/proc/self/./status", ok),
+        (b"/proc/self/fd/../status", ok),
+        (b"/proc/../proc/self/status", ok),
+        (b"/proc/sys/./kernel/ostype", ok),
+        (b"/proc/sys/../self/status", ok),
+        (b"/proc/thread-self/../../status", ok),
+        (b"/proc/1/task/1/../../status", ok),
+        (b"/dev/fd/../status", ok),
+        (b"/proc/net/../status", ok),
+        (b"/proc/../tmp", ok),
+        (b"/proc/self/status/../status", enotdir),
+        (b"/dev/null/../null", enotdir),
+        (b"/proc/mounts/..", enotdir),
+        (b"/proc/self/ns/net/..", enotdir),
+        (b"/proc/sys/kernel/none/../ostype", enoent),
+    ] {
+        let name = String::from_utf8_lossy(path).into_owned();
+        assert_eq!(open(&mut f, here, path), expected, "open {name}");
+        let p = s(&mut f, path);
+        let stat = f.ret(4, &[p, DATA + 0x800]);
+        assert_eq!(stat, expected, "stat {name}");
+    }
+    // From a directory descriptor and a working directory there.
+    let p = s(&mut f, b"/proc/self/fd");
+    let fd = f.ret(257, &[here, p, 0o200_000, 0]);
+    assert_eq!(open(&mut f, fd, b"../status"), 0);
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    for (to, at) in [
+        (&b"/proc/sys/kernel"[..], &b"/proc/sys/kernel"[..]),
+        (b"..", b"/proc/sys"),
+        (b"/proc/sys/kernel/..", b"/proc/sys"),
+        (b"/proc/thread-self/..", b"/proc/1/task"),
+    ] {
+        let p = s(&mut f, to);
+        assert_eq!(f.ret(80, &[p]), 0, "{}", String::from_utf8_lossy(to));
+        assert_eq!(cwd(&mut f), at);
+    }
+}
+/// Under a root the kernel generates, a `..` after a directory below it
+/// goes up, in a path that climbs above the root as written, as Linux's
+/// walk goes up from any directory; one after a file that is no directory
+/// is `ENOTDIR`, and one after a name that is not there `ENOENT`.
 #[test]
 fn a_dotdot_below_a_generated_root_goes_up() {
     let s = |f: &mut Fixture, text: &[u8]| -> u64 {
@@ -17832,9 +17909,6 @@ fn a_dotdot_below_a_generated_root_goes_up() {
         DATA
     };
     let here = (-100i32) as u64;
-    let mut f = fixture();
-    let p = s(&mut f, b"/proc/sys");
-    assert_eq!(f.ret(161, &[p]), 0);
     let open = |f: &mut Fixture, path: &[u8]| -> u64 {
         let p = s(f, path);
         let fd = f.ret(257, &[here, p, 0, 0]);
@@ -17844,23 +17918,50 @@ fn a_dotdot_below_a_generated_root_goes_up() {
         }
         fd
     };
-    for (path, expected) in [
-        (&b"/kernel/../../kernel/ostype"[..], 0),
-        (b"/kernel/./../../../kernel/ostype", 0),
-        (b"/kernel/../kernel/../../kernel/ostype", 0),
-        (b"/kernel/ostype/../../kernel/ostype", errno(Errno::ENOTDIR)),
+    for (root, path, expected) in [
+        (&b"/proc/sys"[..], &b"/kernel/../../kernel/ostype"[..], 0),
+        (b"/proc/sys", b"/kernel/./../../../kernel/ostype", 0),
+        (b"/proc/sys", b"/kernel/../kernel/../../kernel/ostype", 0),
+        (
+            b"/proc/sys",
+            b"/kernel/ostype/../../kernel/ostype",
+            errno(Errno::ENOTDIR),
+        ),
+        (
+            b"/proc/sys",
+            b"/kernel/none/../../kernel/ostype",
+            errno(Errno::ENOENT),
+        ),
+        (b"/proc/self", b"/fd/../../status", 0),
+        (
+            b"/proc/self",
+            b"/status/../../status",
+            errno(Errno::ENOTDIR),
+        ),
+        (b"/proc", b"/self/fd/../../../self/status", 0),
+        (b"/dev", b"/pts/../../null", 0),
     ] {
-        assert_eq!(
-            open(&mut f, path),
-            expected,
-            "{}",
+        let mut f = fixture();
+        let p = s(&mut f, root);
+        assert_eq!(f.ret(161, &[p]), 0);
+        let name = format!(
+            "{} {}",
+            String::from_utf8_lossy(root),
             String::from_utf8_lossy(path)
         );
+        assert_eq!(open(&mut f, path), expected, "{name}");
     }
-    // A working directory taken there finds the names of the root.
+    // A working directory taken there is the root.
+    let mut f = fixture();
+    let p = s(&mut f, b"/proc/sys");
+    assert_eq!(f.ret(161, &[p]), 0);
     let p = s(&mut f, b"/kernel/../..");
     assert_eq!(f.ret(80, &[p]), 0);
     assert_eq!(open(&mut f, b"kernel/ostype"), 0);
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut cwd = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut cwd).unwrap();
+    assert_eq!(cwd, b"/\0");
 }
 /// A `..` that climbs above the root as written goes up from the target of
 /// the symbolic link before it, and a walk that ends early ends there, as

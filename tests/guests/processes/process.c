@@ -17350,7 +17350,8 @@ static int cr_open(const char *path) {
     return 0;
 }
 /* Below a root in /proc/sys, a `..` after a directory goes up in a path
-   that climbs above the root as written; one after a file is ENOTDIR. */
+   that climbs above the root as written; one after a file is ENOTDIR and
+   one after a name that is not there ENOENT. */
 static void cr_generated_up(void) {
     fflush(stdout);
     pid_t child = fork();
@@ -17358,15 +17359,66 @@ static void cr_generated_up(void) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(90);
         if (cr_call("/proc/sys")) _exit(89);
-        printf("  up: kernel=%d kernel/.=%d twice=%d file=%d", cr_open("/kernel/../../kernel/ostype"),
-               cr_open("/kernel/./../../../kernel/ostype"),
+        printf("  up: kernel=%d kernel/.=%d twice=%d file=%d none=%d",
+               cr_open("/kernel/../../kernel/ostype"), cr_open("/kernel/./../../../kernel/ostype"),
                cr_open("/kernel/../kernel/../../kernel/ostype"),
-               cr_open("/kernel/ostype/../../kernel/ostype"));
+               cr_open("/kernel/ostype/../../kernel/ostype"),
+               cr_open("/kernel/none/../../kernel/ostype"));
         int entered = chdir("/kernel/../..") ? errno : 0;
-        printf(" chdir=%d relative=%d\n", entered, cr_open("kernel/ostype"));
+        char cwd[64];
+        printf(" chdir=%d relative=%d getcwd=%s\n", entered, cr_open("kernel/ostype"),
+               getcwd(cwd, sizeof cwd) ? cwd : "?");
         _exit(0);
     }
     printf("/proc/sys up: status=%d\n", reaped(child));
+}
+/* The same below a root of /proc/self, /proc or /dev: `up` goes up from a
+   directory below the root, `file` meets a file that is no directory. */
+static void cr_generated_up_at(const char *root, const char *up, const char *file) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(90);
+        if (cr_call(root)) _exit(89);
+        printf("  up: %s=%d %s=%d\n", up, cr_open(up), file, cr_open(file));
+        _exit(0);
+    }
+    printf("%s up: status=%d\n", root, reaped(child));
+}
+/* A `.` or `..` after /proc, /dev or a name in them, with no root of its
+   own: from a directory, its link followed first (/proc/thread-self,
+   /dev/fd, /proc/net), ENOTDIR after a file and ENOENT after a name that
+   is not there; a working directory taken through them is the directory. */
+static void cr_generated_dots(void) {
+    const char *paths[] = {
+        "/dev/./null", "/dev/../dev/null", "/dev/pts/../null", "/dev/pts/./ptmx",
+        "/proc/self/./status", "/proc/self/fd/../status", "/proc/../proc/self/status",
+        "/proc/sys/./kernel/ostype", "/proc/sys/../self/status",
+        "/proc/thread-self/../../status", "/dev/fd/../status", "/proc/net/../status",
+        "/proc/self/status/../status", "/dev/null/../null", "/proc/mounts/..",
+        "/proc/self/ns/net/..", "/proc/sys/kernel/none/../ostype", 0};
+    printf("generated dots:");
+    for (int i = 0; paths[i]; i++) {
+        struct stat st;
+        printf(" %s=%d/%d", paths[i], cr_open(paths[i]), stat(paths[i], &st) ? errno : 0);
+    }
+    int fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    int status = openat(fd, "../status", O_RDONLY);
+    printf(" fd/../status=%d\n", status < 0 ? errno : 0);
+    if (status >= 0) close(status);
+    if (fd >= 0) close(fd);
+    char before[256], cwd[256], task[64];
+    if (!getcwd(before, sizeof before)) return;
+    int kernel = chdir("/proc/sys/kernel") ? errno : 0;
+    int up = chdir("..") ? errno : 0;
+    printf("generated dots: chdir kernel=%d ..=%d getcwd=%s", kernel, up,
+           getcwd(cwd, sizeof cwd) ? cwd : "?");
+    int thread = chdir("/proc/thread-self/..") ? errno : 0;
+    snprintf(task, sizeof task, "/proc/%d/task", (int)getpid());
+    printf(" thread-self/..=%d task=%d\n", thread,
+           getcwd(cwd, sizeof cwd) && !strcmp(cwd, task));
+    if (chdir(before)) _exit(88);
 }
 /* errno of openat(dir, name) for a directory, 0 for success. */
 static int cr_openat(int dir, const char *name) {
@@ -17655,6 +17707,10 @@ static int chroot_case(const char *self) {
     cr_generated("/dev/pts", "/ptmx", "/null");
     cr_generated("/proc/sys", "/kernel/ostype", "/self/status");
     cr_generated_up();
+    cr_generated_up_at("/proc/self", "/fd/../../status", "/status/../../status");
+    cr_generated_up_at("/proc", "/self/fd/../../../self/status", "/self/status/../..");
+    cr_generated_up_at("/dev", "/pts/../../null", "/null/../../null");
+    cr_generated_dots();
     cr_generated("/proc/self", "/status", "/null");
     cr_generated("/proc/thread-self", "/status", "/null");
     cr_task_roots();

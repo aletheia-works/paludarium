@@ -2879,8 +2879,10 @@ kernel.
   caller's user namespace (`EPERM`). An absolute path or symbolic link then
   starts at the root and `..` stays there, for exec and its interpreters
   too. In a path that climbs above the root as written, a `..` after a
-  symbolic link goes up from the link's target, and a name that is not
-  there or is no directory ends the walk, as Linux's `link_path_walk` does.
+  symbolic link goes up from the link's target, and a name on the file
+  system that is not there or is no directory ends the walk, as Linux's
+  `link_path_walk` does; a generated name below the root goes on, for the
+  walk of the generated files below.
   The working directory stays where it was, and from one outside the
   root a path goes anywhere, as on Linux. `getcwd` gives a working directory
   from the root, or, when it is not under the root, its path from the
@@ -5111,7 +5113,13 @@ kernel.
   call that looks it up, as Linux's walk finds. The links on the way are
   followed, so a link to a directory is gone on in. The calls that make or
   remove the last name only check the names before it, and their own
-  errors above come after that.
+  errors above come after that. A `.` or `..` after `/proc`, `/dev` or a
+  name in them is walked as Linux walks it: from a directory, its link
+  followed first (`..` after `/proc/thread-self` goes up to the process's
+  `task`, after `/dev/fd` or `/proc/net` to the process's directory),
+  `ENOTDIR` after a file that is no directory and `ENOENT` after a name
+  that is not there; a working directory taken through them is the
+  directory itself, as `getcwd` gives it.
 
 - `/proc` lists the files above, and nothing the filesystem has there (with
   `--mount /:/`, none of the host's own entries), and then a directory for every process of the guest, zombies included, as

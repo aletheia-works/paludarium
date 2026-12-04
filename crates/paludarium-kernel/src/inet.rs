@@ -1745,12 +1745,13 @@ impl Network {
     /// [`UNRESOLVED_BYTES`] of them, each counted as its packets'
     /// `truesize` ([`Out::truesize`], `__neigh_event_send`), and those of
     /// sockets gone whose neighbour has given up are forgotten.
-    fn wait_for_neighbour(&self, u: Unreached) {
+    fn wait_for_neighbour(&self, mut u: Unreached) {
         let neighbour = u.neighbour;
         let now = u
             .host
             .clock(paludarium_host::ClockId::Monotonic)
             .unwrap_or(0);
+        u.sizes = u.out.truesizes();
         let mut unreached = self
             .unreached
             .lock()
@@ -1759,15 +1760,28 @@ impl Network {
         let mut waiting: usize = unreached
             .iter()
             .filter(|u| u.neighbour == neighbour)
-            .map(|u| u.out.truesize())
+            .flat_map(|u| &u.sizes[u.out.lost..])
             .sum();
-        while waiting + u.out.truesize() > UNRESOLVED_BYTES {
-            let Some(oldest) = unreached.iter().position(|u| u.neighbour == neighbour) else {
-                break;
-            };
-            waiting -= unreached.remove(oldest).out.truesize();
-        }
+        // Its packets wait one by one, each dropping the oldest packets
+        // that wait, its own first fragments too, past the limit.
+        let sizes = core::mem::take(&mut u.sizes);
         unreached.push(u);
+        let new = unreached.len() - 1;
+        for (queued, &size) in sizes.iter().enumerate() {
+            unreached[new].sizes.push(size);
+            while waiting + size > UNRESOLVED_BYTES {
+                let Some(oldest) = unreached.iter_mut().enumerate().find_map(|(at, u)| {
+                    let waits = if at == new { queued } else { u.sizes.len() };
+                    (u.neighbour == neighbour && u.out.lost < waits).then_some(u)
+                }) else {
+                    break;
+                };
+                waiting -= oldest.sizes[oldest.out.lost];
+                oldest.out.lost += 1;
+            }
+            waiting += size;
+        }
+        unreached.retain(|u| u.out.lost < u.sizes.len());
         drop(unreached);
         // A neighbour that resolved on another thread after `reach` found
         // it unresolved, and before this one waited, has told nothing of
@@ -1784,6 +1798,20 @@ impl Network {
     /// unreachable comes back where answers come. What its socket is told
     /// of is left to it: that it waits, and that the port was refused.
     fn unicast_out(&self, out: Out, reach: Reach, now: Option<u64>) -> Option<Unsent> {
+        // One whose first fragments were dropped as it waited sends the
+        // rest, which the destination never puts together.
+        if out.lost > 0 {
+            let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+            let rest = &frames[out.lost.min(frames.len())..];
+            match reach {
+                Reach::Unanswered(gives_up) => {
+                    return gives_up.map(|(at, hop)| Unsent::Waits(at, hop, out));
+                }
+                Reach::Dropped => self.send_out(out.index, rest),
+                Reach::Answered(..) | Reach::OneWay(_) => self.count(out.index, rest),
+            }
+            return None;
+        }
         let (there, answer) = match reach {
             Reach::Answered(there, answer) => (there, Some(answer)),
             Reach::OneWay(there) => (there, None),
@@ -1806,6 +1834,7 @@ impl Network {
             own_mac,
             mtu,
             v6,
+            lost: _,
         } = out;
         let peer_index = self.peer_index(index);
         self.count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
@@ -2628,19 +2657,22 @@ struct Out {
     own_mac: [u8; 6],
     mtu: usize,
     v6: bool,
+    /// How many of its first fragments were dropped as it waited for its
+    /// neighbour: the rest still go, and come to nothing.
+    lost: usize,
 }
 impl Out {
-    /// What its packets take of what may wait for a neighbour, as x86-64
-    /// Linux 7.0 counts their `skb->truesize`: one packet, as on the
-    /// loopback ([`truesize`]), when it fits the end's MTU, else each
+    /// What each of its packets takes of what may wait for a neighbour,
+    /// as x86-64 Linux 7.0 counts its `skb->truesize`: one packet, as on
+    /// the loopback ([`truesize`]), when it fits the end's MTU, else each
     /// fragment `__ip_append_data` (or `__ip6_append_data`) makes, a head
     /// holding its IP header, its part of the UDP header and bytes, and
     /// the room for the link header (and an IPv6 fragment header).
-    fn truesize(&self) -> usize {
+    fn truesizes(&self) -> Vec<usize> {
         let len = self.bytes.len();
         let (ip, udp, room) = if self.v6 { (40, 8, 24) } else { (20, 8, 31) };
         if ip + udp + len <= self.mtu {
-            return truesize(len, !self.v6);
+            return vec![truesize(len, !self.v6)];
         }
         // Each fragment but the last holds what fits in eights.
         let most = if self.v6 {
@@ -2649,18 +2681,18 @@ impl Out {
             (self.mtu - ip) & !7
         };
         let mut left = udp + len;
-        let mut total = 0;
+        let mut sizes = Vec::new();
         while left > 0 {
             let part = left.min(most);
             let head = ip + part + room;
-            total += if head >= crate::skb::MAX_ALLOC {
+            sizes.push(if head >= crate::skb::MAX_ALLOC {
                 crate::skb::SKB + crate::skb::SMALL_HEAD + part
             } else {
                 crate::skb::truesize(head)
-            };
+            });
             left -= part;
         }
-        total
+        sizes
     }
 }
 /// A datagram that waits for its neighbour until `at`, when that gives up
@@ -2675,6 +2707,9 @@ struct Unreached {
     /// The veth end and address of the neighbour it waits for.
     neighbour: (i32, IpAddr),
     out: Out,
+    /// What each of its packets takes of the neighbour's queue
+    /// ([`Out::truesizes`]), set as it begins to wait.
+    sizes: Vec<usize>,
 }
 /// What a socket is left to tell of a unicast datagram that did not
 /// come anywhere ([`Network::unicast_out`]).
@@ -3384,6 +3419,7 @@ impl InetSocket {
             at,
             neighbour,
             out,
+            sizes: Vec::new(),
         });
         self.try_at(self.next_unreached().unwrap_or(at));
     }
@@ -3415,7 +3451,12 @@ impl InetSocket {
             .collect();
         let back = self.network.is_up();
         for u in failed {
-            if back && let Some(socket) = u.socket.upgrade() {
+            // Without its first fragment, the error tells of no datagram
+            // (`icmp_send`, and `__udp6_lib_err` finds no socket).
+            if back
+                && u.out.lost == 0
+                && let Some(socket) = u.socket.upgrade()
+            {
                 socket.unreachable(
                     Unreachable::Host(plain(u.out.from.ip())),
                     u.out.to,
@@ -4452,6 +4493,7 @@ impl InetSocket {
                 own_mac,
                 mtu,
                 v6,
+                lost: 0,
             };
             self.unicast_out(out, reach);
             return Ok(bytes.len());

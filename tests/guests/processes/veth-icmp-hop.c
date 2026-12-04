@@ -799,9 +799,28 @@ static void forget4(int fd, int index, const char *ip, const char *label) {
    Then vb takes `ip`, `r` binds it, and va learns vb's link address for
    it: what waited comes to `r`, which counts it. Those that wait are
    counted by their buffers' truesize, up to unres_qlen_bytes, the oldest
-   dropped (__neigh_event_send). */
+   dropped (__neigh_event_send). One longer than the MTU waits as its
+   fragments, each dropped on its own: one whose first fragments went still
+   sends the rest as its neighbour resolves, which va counts, and never
+   comes. */
+/* The packets va has sent, from /proc/net/dev. */
+static long va_sent(void) {
+    char line[512];
+    long sent = -1;
+    FILE *f = fopen("/proc/net/dev", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        char name[32];
+        long n[10];
+        if (sscanf(line, " %31[^:]: %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", name, &n[0], &n[1], &n[2],
+                   &n[3], &n[4], &n[5], &n[6], &n[7], &n[8], &n[9]) == 11 &&
+            !strcmp(name, "va"))
+            sent = n[9];
+    }
+    if (f) fclose(f);
+    return sent;
+}
 static void burst(int ctl, int far, int r, const char *ip, size_t len, int count) {
-    static unsigned char payload[1000];
+    static unsigned char payload[3000];
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
     inet_pton(AF_INET, ip, &to.sin_addr);
@@ -815,8 +834,10 @@ static void burst(int ctl, int far, int r, const char *ip, size_t len, int count
     address4(far, VB, ip, 24, "  vb takes it");
     struct sockaddr_in at = to;
     printf("  bind=%ld\n", result(bind(r, (struct sockaddr *)&at, sizeof at)));
+    long before = va_sent();
     neighbour4(ctl, VA, ip, 0x0b, "  at vb's link address");
-    unsigned char data[1000];
+    printf("  va sent %ld packets\n", va_sent() - before);
+    unsigned char data[3000];
     int came = 0, first = -1, last = -1;
     struct pollfd p = {r, POLLIN, 0};
     while (poll(&p, 1, 1000) > 0) {
@@ -852,8 +873,8 @@ static int unreachable_rows(void) {
     address4(far, VB, "10.0.0.2", 24, "add vb's address");
     int t = socket(AF_INET, SOCK_DGRAM, 0);
     /* Room for all that may wait for a neighbour. */
-    int many[2], room = 400000;
-    for (int i = 0; i < 2; i++) {
+    int many[3], room = 400000;
+    for (int i = 0; i < 3; i++) {
         many[i] = socket(AF_INET, SOCK_DGRAM, 0);
         setsockopt(many[i], SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
     }
@@ -924,6 +945,7 @@ static int unreachable_rows(void) {
 
     burst(ctl, far, many[0], "10.0.0.12", 1, 300);
     burst(ctl, far, many[1], "10.0.0.13", 1000, 150);
+    burst(ctl, far, many[2], "10.0.0.14", 3000, 40);
 
     set_link(ctl, 1, 0, "down lo");
     datagram(s, "10.0.0.5", 1, "lo down, to 10.0.0.5");

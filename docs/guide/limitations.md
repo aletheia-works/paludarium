@@ -1679,9 +1679,7 @@ verified.
   peer's makes a connected socket's next send `ECONNREFUSED`, and queues an
   error where `IP_RECVERR` or `IPV6_RECVERR` asks. Nor is the host
   unreachable for each datagram that waited for a neighbour until it gave
-  up (`icmp_global_allow`). A datagram longer than the end's MTU waits for
-  its neighbour whole, its fragments counted together, where Linux queues
-  each fragment, and may drop the first of them alone; and a
+  up (`icmp_global_allow`); and a
   connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

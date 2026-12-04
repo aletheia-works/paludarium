@@ -41,8 +41,9 @@ fn outcome(result: Result<u64, Errno>) -> Outcome {
 
 /// `timerfd_create(clockid, flags)`. CLOCK_BOOTTIME runs on the boot-time
 /// clock, which counts the time the host was suspended, and the alarm
-/// clocks as CLOCK_REALTIME and CLOCK_BOOTTIME. Unknown flags or clocks give `EINVAL`, then an alarm
-/// clock without CAP_WAKE_ALARM `EPERM`, in Linux's order.
+/// clocks as CLOCK_REALTIME and CLOCK_BOOTTIME. Unknown flags or clocks
+/// give `EINVAL`, then an alarm clock without CAP_WAKE_ALARM `EPERM`, in
+/// Linux's order.
 fn create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let clock = match a[0] as i32 {
         0 | 8 => ClockId::Realtime,

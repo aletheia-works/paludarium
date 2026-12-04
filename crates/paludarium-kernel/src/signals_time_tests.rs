@@ -262,6 +262,56 @@ fn boot_time_clocks_count_the_time_suspended() {
     assert_eq!(f.ret(syscalls::nr::SYSINFO, &[DATA]), 0);
     assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 6);
 }
+/// A POSIX timer on `CLOCK_BOOTTIME` keeps its deadline on that clock: a
+/// suspension of the host that passes it expires it as the host resumes,
+/// with no more monotonic time, as Linux's boot-time hrtimer does. The
+/// process's waits are woken to see it.
+#[test]
+fn a_boot_time_posix_timer_expires_as_the_host_resumes() {
+    use paludarium_host::ClockId;
+    const SECOND: u64 = 1_000_000_000;
+    let mut f = fixture();
+    f.host.set_clock(ClockId::Monotonic, SECOND);
+    f.host.set_clock(ClockId::Boottime, 2 * SECOND);
+    // SIGALRM blocked, to be seen pending.
+    let mask = DATA + 0x200;
+    f.mem.write_u64(GuestAddr(mask), 1 << 13).unwrap();
+    assert_eq!(f.ret(syscalls::nr::RT_SIGPROCMASK, &[0, mask, 0, 8]), 0);
+    let id = DATA + 0x100;
+    assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[7, 0, id]), 0);
+    let new = DATA + 0x40;
+    for (at, value) in [(new, 0), (new + 8, 0), (new + 16, 10), (new + 24, 0)] {
+        f.mem.write_u64(GuestAddr(at), value).unwrap();
+    }
+    assert_eq!(f.ret(syscalls::nr::TIMER_SETTIME, &[0, 0, new, 0]), 0);
+    let left = |f: &mut Fixture| {
+        assert_eq!(f.ret(syscalls::nr::TIMER_GETTIME, &[0, DATA + 0x80]), 0);
+        let read = |at| f.mem.read_u64(GuestAddr(DATA + 0x80 + at)).unwrap();
+        read(16) * SECOND + read(24)
+    };
+    assert_eq!(left(&mut f), 10 * SECOND);
+    // A suspension of 4 s counts towards it; one of a minute passes it.
+    f.host.set_clock(ClockId::Boottime, 6 * SECOND);
+    assert_eq!(left(&mut f), 6 * SECOND);
+    f.host.set_clock(ClockId::Boottime, 66 * SECOND);
+    // The process's waits see it within 10 ms of real time, the virtual
+    // clock moving on by as little.
+    let pending = DATA + 0x300;
+    let mut seen = false;
+    for _ in 0..500 {
+        timespec(&mut f, 0, 1);
+        assert_eq!(f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[1, 0, DATA, 0]), 0);
+        assert_eq!(f.ret(syscalls::nr::RT_SIGPENDING, &[pending, 8]), 0);
+        if f.mem.read_u64(GuestAddr(pending)).unwrap() & 1 << 13 != 0 {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(seen);
+    let mono = f.host.clock(ClockId::Monotonic).unwrap();
+    assert!(mono < 2 * SECOND, "{mono}");
+}
 /// Linux's `make_process_cpuclock` and `make_thread_cpuclock`.
 fn cpu_clock_id(pid: u32, thread: bool, which: i32) -> u64 {
     u64::from(((!(pid as i32)) << 3 | if thread { 4 } else { 0 } | which) as u32)

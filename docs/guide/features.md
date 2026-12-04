@@ -2620,8 +2620,10 @@ kernel.
   (`EINVAL` for none, `EFAULT`), and `IORING_UNREGISTER_IOWQ_AFF` takes
   it back (`EINVAL` with an argument); both are `EINVAL` for a thread
   without an io-wq. `IORING_REGISTER_CLOCK` takes `CLOCK_MONOTONIC` or
-  `CLOCK_BOOTTIME` for the ring's waits, whose `IORING_ENTER_ABS_TIMER`
-  times are then on that clock (`EINVAL` for another clock, a reserved
+  `CLOCK_BOOTTIME` for the ring's waits, whose times, relative and
+  `IORING_ENTER_ABS_TIMER` ones, are then on that clock, so that a wait
+  on `CLOCK_BOOTTIME` that a suspension of the host passes ends as the
+  host resumes (`EINVAL` for another clock, a reserved
   field or an argument count, `EFAULT`). Linux master keeps all
   of these as 7.0 does.
 
@@ -6350,7 +6352,11 @@ kernel.
   `/proc/stat`'s `btime` and the start times in `/proc/<pid>/stat` are on
   the boot-time clock, as Linux's are, so they are the host's. In
   WebAssembly, where the browser does not tell the boot, both clocks count
-  from when the emulator started.
+  from when the emulator started. A POSIX timer on a boot-time clock keeps
+  its end on that clock, so one that a suspension of the host passes
+  expires as the host resumes, as Linux's does: while one is armed, a
+  thread of the host looks at the clocks every 10 ms and wakes the
+  process's waits once the host has resumed.
 
 - `clock_nanosleep` and `timer_create` run on `CLOCK_REALTIME`,
   `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, `CLOCK_TAI` and the process's CPU

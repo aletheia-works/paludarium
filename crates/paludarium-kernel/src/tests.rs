@@ -9264,6 +9264,44 @@ mod io_uring {
         assert_eq!(clock(&mut f, 7, 0), 0);
     }
 
+    /// A wait on a ring whose clock is `CLOCK_BOOTTIME` ends as the host
+    /// resumes from a suspension that passes its end, as Linux's
+    /// `io_cqring_wait` on that clock does: the monotonic clock it waits on
+    /// stops while the host is suspended.
+    #[test]
+    fn a_boot_time_ring_s_wait_ends_as_the_host_resumes() {
+        use paludarium_host::ClockId;
+        const MINUTE: u64 = 60 * SECOND;
+        let mut f = fixture();
+        at_time(&f, 10 * SECOND);
+        f.host.set_clock(ClockId::Boottime, 20 * SECOND);
+        let r = ring(&mut f);
+        let reg = DATA + 0x100;
+        f.mem.write(GuestAddr(reg), &7u32.to_le_bytes()).unwrap();
+        f.mem.write(GuestAddr(reg + 4), &[0; 12]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, reg, 0]), 0);
+        // Until a minute on, on the boot-time clock.
+        let (arg, ts) = (DATA + 0x600, DATA + 0x640);
+        f.mem.write(GuestAddr(arg), &[0; 24]).unwrap();
+        f.mem.write_u64(GuestAddr(arg + 16), ts).unwrap();
+        f.mem.write_u64(GuestAddr(ts), 80).unwrap();
+        f.mem.write_u64(GuestAddr(ts + 8), 0).unwrap();
+        // The host is suspended for an hour as the wait starts.
+        let host = Arc::clone(&f.host);
+        let suspend = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let boot = host.clock(ClockId::Boottime).unwrap();
+            host.set_clock(ClockId::Boottime, boot + 60 * MINUTE);
+        });
+        assert_eq!(
+            f.ret(426, &[r.fd, 0, 1, GETEVENTS | 1 << 3 | 1 << 5, arg, 24]),
+            errno(Errno(62))
+        );
+        suspend.join().unwrap();
+        let waited = f.host.clock(ClockId::Monotonic).unwrap() - 10 * SECOND;
+        assert!(waited < MINUTE, "{waited}");
+    }
+
     const RESIZE_RINGS: u64 = 33;
     const CLONE_BUFFERS: u64 = 30;
     /// `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`.

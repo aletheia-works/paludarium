@@ -1,7 +1,9 @@
 //! POSIX per-process timers (`timer_create` and family). Deadlines of the
-//! wall clocks are kept on the monotonic clock; a `CLOCK_REALTIME` timer is
-//! converted when armed. Those of the CPU-time clocks are kept in that CPU
-//! time, as Linux's `cpu_timer` expiry is.
+//! wall clocks are kept on the monotonic clock, and a `CLOCK_REALTIME`
+//! timer's is converted when armed. Those of the boot-time clocks are kept
+//! on the boot-time clock, so that a suspension of the host counts towards
+//! them. Those of the CPU-time clocks are kept in that CPU time, as Linux's
+//! `cpu_timer` expiry is.
 use std::collections::BTreeMap;
 
 use paludarium_types::Errno;
@@ -15,6 +17,9 @@ pub(crate) enum TimerClock {
     #[default]
     Monotonic,
     Realtime,
+    /// `CLOCK_BOOTTIME` and `CLOCK_BOOTTIME_ALARM`: the deadline is on the
+    /// boot-time clock, which counts the time the host was suspended.
+    Boottime,
     /// `CLOCK_PROCESS_CPUTIME_ID`: the process's CPU time.
     Process,
     /// `CLOCK_THREAD_CPUTIME_ID`: the CPU time of the thread that created
@@ -123,11 +128,24 @@ impl Timers {
             .get(&signal.id)
             .is_some_and(|timer| timer.seq == signal.seq)
     }
-    /// The next deadline on the monotonic clock.
-    pub(crate) fn next_deadline(&self) -> Option<u64> {
+    /// The next deadline on the monotonic clock, the boot-time clock being
+    /// `suspended` ahead of it.
+    pub(crate) fn next_deadline(&self, suspended: u64) -> Option<u64> {
         self.table
             .values()
             .filter(|t| !t.clock.is_cpu())
+            .filter_map(|t| match t.clock {
+                TimerClock::Boottime => t.deadline.map(|d| d.saturating_sub(suspended)),
+                _ => t.deadline,
+            })
+            .min()
+    }
+    /// The next deadline on the boot-time clock of a timer that sends a
+    /// signal.
+    pub(crate) fn next_boot_deadline(&self) -> Option<u64> {
+        self.table
+            .values()
+            .filter(|t| t.clock == TimerClock::Boottime && t.signal.is_some())
             .filter_map(|t| t.deadline)
             .min()
     }
@@ -168,7 +186,9 @@ impl Timers {
             queues,
         )
     }
-    /// Queues the signal of every timer due at `now` into `pending`. An
+    /// Queues the signal of every timer due at `now`, on the monotonic
+    /// clock, or at `now` and `suspended` on the boot-time clock, into
+    /// `pending`. An
     /// expiry while the timer's last signal is still pending counts as an
     /// overrun of that signal instead, as on Linux. The signals of
     /// SIGEV_THREAD_ID timers are returned with their thread instead, for
@@ -182,11 +202,15 @@ impl Timers {
         &mut self,
         pending: &mut ThreadState,
         now: u64,
+        suspended: u64,
         queues: impl Fn(i32, Option<u32>) -> bool,
     ) -> Vec<Directed> {
         self.expire_by(
             pending,
-            |timer| (!timer.clock.is_cpu()).then_some(now),
+            |timer| match timer.clock {
+                TimerClock::Boottime => Some(now.saturating_add(suspended)),
+                clock => (!clock.is_cpu()).then_some(now),
+            },
             queues,
         )
     }
@@ -208,7 +232,10 @@ impl Timers {
                 _ if timer.signal.is_none() => None,
                 TimerClock::Process => Some(process),
                 TimerClock::Thread(tid) => thread(tid),
-                TimerClock::Monotonic | TimerClock::Realtime | TimerClock::OtherProcess(_) => None,
+                TimerClock::Monotonic
+                | TimerClock::Realtime
+                | TimerClock::Boottime
+                | TimerClock::OtherProcess(_) => None,
             },
             queues,
         )

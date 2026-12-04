@@ -451,12 +451,12 @@ pub(crate) fn err(e: Errno) -> Outcome {
 /// on, as Linux's `k_clock`s give them: TAI and REALTIME_ALARM on the
 /// real-time clock (TAI's offset is 0), BOOTTIME and BOOTTIME_ALARM on the
 /// boot-time one, which counts the time the host was suspended; an alarm
-/// clock also needs
-/// CAP_WAKE_ALARM ([`may_use_alarm`]). MONOTONIC_RAW and the coarse clocks
-/// can only be read (`EOPNOTSUPP`), as can the thread's CPU clock for a
-/// sleep (`thread`). Unknown clocks are `EINVAL`; [`posix_timer_clock`]
-/// adds the CPU clocks for timers, and [`sys_clock_nanosleep`] the
-/// process's and, by number, other tasks' ([`cpu_sleep`]) for a sleep.
+/// clock also needs CAP_WAKE_ALARM ([`may_use_alarm`]). MONOTONIC_RAW and
+/// the coarse clocks can only be read (`EOPNOTSUPP`), as can the thread's
+/// CPU clock for a sleep (`thread`). Unknown clocks are `EINVAL`;
+/// [`posix_timer_clock`] adds the CPU clocks for timers, and
+/// [`sys_clock_nanosleep`] the process's and, by number, other tasks'
+/// ([`cpu_sleep`]) for a sleep.
 fn timer_clock(id: u64, thread: Errno) -> Result<ClockId, Errno> {
     match id as u32 as i32 {
         0 | 8 | 11 => Ok(ClockId::Realtime),
@@ -1349,11 +1349,10 @@ fn posix_timer_clock(c: &Context<'_>, id: u64) -> Result<crate::timers::TimerClo
                 .ok_or(Errno::EINVAL),
             _ => Err(Errno::EINVAL),
         },
-        // A boot-time timer's deadline is kept on the monotonic clock too,
-        // from the boot-time clock's time when it is set.
         _ => timer_clock(id, Errno::EINVAL).map(|clock| match clock {
             ClockId::Realtime => TimerClock::Realtime,
-            ClockId::Monotonic | ClockId::Boottime => TimerClock::Monotonic,
+            ClockId::Monotonic => TimerClock::Monotonic,
+            ClockId::Boottime => TimerClock::Boottime,
         }),
     }
 }
@@ -1585,8 +1584,10 @@ fn set_cpu_timer(
 /// new value, find the timer, set it, then write the old value out. As
 /// Linux's `common_timer_set`, it looks at no flag but `TIMER_ABSTIME`, takes
 /// the value and the interval up to `KTIME_MAX`, and a relative expiry past
-/// it stops there (`ktime_add_safe`), on the monotonic clock for both clocks.
-/// An absolute expiry is on the caller's time namespace's clock.
+/// it stops there (`ktime_add_safe`). A `CLOCK_REALTIME` timer's expiry
+/// is kept on the monotonic clock, and a boot-time clock's on the
+/// boot-time clock. An absolute expiry is on the caller's time namespace's
+/// clock.
 fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
         if a[2] == 0 {
@@ -1621,24 +1622,25 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             return Ok(0);
         }
         let offsets = time_offsets(c);
+        c.group.note_suspended(mono, boot);
         let old = c.group.with_timers(c.process, |timers| {
             let timer = timers.get_mut(timer_id(a[0]))?;
-            let old = timer_state(timer, mono);
-            let now = if timer.clock == crate::timers::TimerClock::Realtime {
-                real
-            } else if matches!(timer.shown.clock, 7 | 9) {
-                boot
-            } else {
-                mono
+            // The clock the deadline is kept on, and the one an absolute
+            // expiry is given on.
+            let (base, now) = match timer.clock {
+                crate::timers::TimerClock::Realtime => (mono, real),
+                crate::timers::TimerClock::Boottime => (boot, boot),
+                _ => (mono, mono),
             };
+            let old = timer_state(timer, base);
             timer.deadline = (value != 0).then(|| {
                 let delay = if a[1] & TIMER_ABSTIME != 0 {
                     crate::namespaces::host_time(offsets, timer.shown.clock, value)
                         .saturating_sub(now)
                 } else {
-                    value.min((i64::MAX as u64).saturating_sub(mono))
+                    value.min((i64::MAX as u64).saturating_sub(base))
                 };
-                mono.saturating_add(delay)
+                base.saturating_add(delay)
             });
             timer.interval = if value == 0 { 0 } else { interval };
             timer.overrun = 0;
@@ -1649,6 +1651,12 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             timer.seq = timer.seq.wrapping_add(1);
             Ok::<_, Errno>(old)
         })?;
+        if clock == crate::timers::TimerClock::Boottime
+            && value != 0
+            && let Some(view) = c.processes.view(c.process.pid)
+        {
+            view.group.watch_suspension(c.shared_host);
+        }
         if a[3] != 0 {
             write_words(c.mem, a[3], &old)?;
         }
@@ -1665,12 +1673,16 @@ fn sys_timer_gettime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let now = if clock.is_cpu() {
             crate::account_cpu(c.host, c.group, c.process, c.tid);
             timer_clock_now(c, clock, mono).ok()
+        } else if clock == crate::timers::TimerClock::Boottime {
+            let boot = c.host.clock(ClockId::Boottime)?;
+            c.group.note_suspended(mono, boot);
+            Some(boot)
         } else {
             Some(mono)
         };
         let state = c.group.with_timers(c.process, |timers| {
             timers.get_mut(timer_id(a[0])).map(|t| match now {
-                _ if !clock.is_cpu() => timer_state(t, mono),
+                Some(now) if !clock.is_cpu() => timer_state(t, now),
                 Some(now) if t.deadline.is_some() => {
                     let left = cpu_timer_left(t, now);
                     itimerspec(t.interval, left)

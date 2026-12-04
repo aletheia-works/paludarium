@@ -2234,8 +2234,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_REGISTER_IOWQ_AFF` は CPU マスクを、マスクの大きさまで読み（ないときは `EINVAL`、
   `EFAULT`）、`IORING_UNREGISTER_IOWQ_AFF` はそれを戻します（引数があれば `EINVAL`）。
   io-wq のないスレッドでは、どちらも `EINVAL` です。`IORING_REGISTER_CLOCK` は、リングの待ちに
-  `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取り、`IORING_ENTER_ABS_TIMER` の時刻はその時計の
-  ものになります（ほかの時計、予約した欄、引数の数は `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
+  `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取り、相対の時刻も `IORING_ENTER_ABS_TIMER` の時刻も
+  その時計のものになります。そのため、`CLOCK_BOOTTIME` の待ちは、ホストの休止で終わりを過ぎると
+  ホストが再開したときに終わります（ほかの時計、予約した欄、引数の数は `EINVAL`、`EFAULT`）。Linux master も、どれも 7.0 と同じです。
 
 - リングのキューとその大きさは Linux 7.0 のもの（`io_prepare_config`）で、
   `IORING_REGISTER_RESIZE_RINGS` と `IORING_REGISTER_CLONE_BUFFERS` もそうです。
@@ -5378,6 +5379,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   稼働時間、`/proc/stat` の `btime`、`/proc/<pid>/stat` の開始時刻は、Linux と同じく
   起動時刻の時計のものなので、ホストのものになります。ブラウザーが起動を教えない
   WebAssembly では、どちらの時計もエミュレーターが始まったときから数えます。
+  起動時刻の時計の POSIX タイマーは、終わりをその時計の時刻で持ちます。そのため、
+  ホストの休止で終わりを過ぎたタイマーは、Linux と同じくホストが再開したときに切れます。
+  そうしたタイマーがある間は、ホストのスレッドが 10 ms ごとに時計を見て、ホストが再開したら
+  プロセスの待ちを起こします。
 
 - `clock_nanosleep` と `timer_create` は、`CLOCK_REALTIME`、`CLOCK_MONOTONIC`、
   `CLOCK_BOOTTIME`、`CLOCK_TAI`、プロセスの CPU 時計で動きます。`timer_create` は、

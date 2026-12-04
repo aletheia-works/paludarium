@@ -1882,11 +1882,7 @@ verified.
   since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
   the uptime is that time too. The boot-time clock counts the time the
   host was suspended only on Linux and macOS: on Windows and in
-  WebAssembly it is the monotonic clock. A POSIX timer, and an
-  `io_uring_enter` wait on a ring whose clock is `CLOCK_BOOTTIME`, keep
-  their end on the monotonic clock from when they are set, so one on the
-  boot-time clock that a suspension of the host overlaps ends that much
-  later, where Linux ends it as the host resumes. An absolute io_uring timeout
+  WebAssembly it is the monotonic clock. An absolute io_uring timeout
   (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.

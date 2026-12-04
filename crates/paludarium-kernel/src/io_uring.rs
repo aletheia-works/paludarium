@@ -4660,14 +4660,15 @@ fn wait(
     let mut target = ring.load_u32(CQ_HEAD).wrapping_add(min);
     let mut wanted = target.wrapping_sub(first);
     let timeouts = timeout::done(ring);
-    let start = c.host.clock(paludarium_host::ClockId::Monotonic)? as i64;
-    // An absolute time is on the ring's clock (`io_get_time`); a boot-time
-    // one is moved to the monotonic clock the wait runs on.
-    let behind = if ring.boottime.load(std::sync::atomic::Ordering::Relaxed) {
-        (c.host.clock(paludarium_host::ClockId::Boottime)? as i64).wrapping_sub(start)
+    // The times are on the ring's clock (`io_get_time`), which a boot-time
+    // ring's suspension of the host moves on, so that a wait it overlaps
+    // ends as the host resumes.
+    let clock = if ring.boottime.load(std::sync::atomic::Ordering::Relaxed) {
+        paludarium_host::ClockId::Boottime
     } else {
-        0
+        paludarium_host::ClockId::Monotonic
     };
+    let start = c.host.clock(clock)? as i64;
     // `KTIME_MAX` is no timeout.
     let deadline = arg
         .timeout
@@ -4676,10 +4677,8 @@ fn wait(
             // offsets (master's 45d2b37a37ab moves it).
             if flags & ENTER_ABS_TIMER == 0 {
                 time.wrapping_add(start)
-            } else if time == i64::MAX {
-                time
             } else {
-                time.wrapping_sub(behind)
+                time
             }
         })
         .filter(|end| *end != i64::MAX);
@@ -4718,9 +4717,12 @@ fn wait(
         {
             break Ok(());
         }
-        let now = match c.host.clock(paludarium_host::ClockId::Monotonic) {
-            Ok(now) => now as i64,
-            Err(e) => break Err(e),
+        let (now, mono) = match (
+            c.host.clock(clock),
+            c.host.clock(paludarium_host::ClockId::Monotonic),
+        ) {
+            (Ok(now), Ok(mono)) => (now as i64, mono as i64),
+            (Err(e), _) | (_, Err(e)) => break Err(e),
         };
         // Linux master looks at the timeout before it arms the timer of
         // either time, which then is the only one there is.
@@ -4741,8 +4743,11 @@ fn wait(
             continue;
         }
         // Task work that comes as it waits runs here, and ends no wait
-        // (`io_cqring_wait_schedule` checks `task_sigpending`).
-        let end = least.or(deadline).map(|end| end.max(0) as u64);
+        // (`io_cqring_wait_schedule` checks `task_sigpending`). The wait
+        // runs on the monotonic clock and looks again within 10 ms.
+        let end = least
+            .or(deadline)
+            .map(|end| end.saturating_sub(now).saturating_add(mono).max(0) as u64);
         if let Err(e) = crate::events::wait_for(c, ticket, end, false) {
             break Err(e);
         }

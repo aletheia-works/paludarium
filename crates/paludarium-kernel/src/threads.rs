@@ -229,6 +229,14 @@ pub struct ThreadGroup {
     /// Whether a POSIX timer on a CPU-time clock is armed
     /// ([`crate::timers::Timers::cpu_armed`]).
     posix_cpu_armed: std::sync::atomic::AtomicBool,
+    /// How far the boot-time clock was last seen ahead of the monotonic
+    /// one: the time the host was suspended, which the POSIX timers on the
+    /// boot-time clocks are converted by ([`Self::note_suspended`]).
+    suspended: AtomicU64,
+    /// Whether a thread watches for a suspension of the host to end while
+    /// a POSIX timer on a boot-time clock is armed
+    /// ([`Self::watch_suspension`]).
+    suspension_watched: std::sync::atomic::AtomicBool,
     /// The threads sleeping on the process's CPU clock ([`CpuSleep`]).
     cpu_sleepers: std::sync::atomic::AtomicUsize,
     /// The processes with a POSIX timer armed on this one's CPU time, which
@@ -384,6 +392,8 @@ impl Default for ThreadGroup {
             cpu_timers: Mutex::default(),
             cpu_timers_armed: std::sync::atomic::AtomicBool::new(false),
             posix_cpu_armed: std::sync::atomic::AtomicBool::new(false),
+            suspended: AtomicU64::new(0),
+            suspension_watched: std::sync::atomic::AtomicBool::new(false),
             cpu_sleepers: std::sync::atomic::AtomicUsize::new(0),
             cpu_watchers: Mutex::default(),
             cpu_watched_as: Mutex::default(),
@@ -933,7 +943,7 @@ impl ThreadGroup {
         match clock {
             TimerClock::Process => Ok(self.process_cpu()),
             TimerClock::Thread(tid) => self.thread_cpu(tid).ok_or(Errno(3)), // ESRCH
-            TimerClock::Monotonic | TimerClock::Realtime => Ok(mono),
+            TimerClock::Monotonic | TimerClock::Realtime | TimerClock::Boottime => Ok(mono),
             // The caller looks for the other process ([`crate::processes`]).
             TimerClock::OtherProcess(_) => Err(Errno(3)),
         }
@@ -1554,7 +1564,73 @@ impl ThreadGroup {
         self.timers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .next_deadline()
+            .next_deadline(self.suspended.load(Ordering::SeqCst))
+    }
+    /// Keeps how far the boot-time clock `boot` is ahead of the monotonic
+    /// clock `mono`, read together; if that grew, the host was suspended,
+    /// and every wait looks at the deadlines again.
+    pub(crate) fn note_suspended(&self, mono: u64, boot: u64) {
+        let suspended = boot.saturating_sub(mono);
+        if self.suspended.fetch_max(suspended, Ordering::SeqCst) < suspended {
+            self.timers_changed();
+        }
+    }
+    /// While a POSIX timer on a boot-time clock is armed to send a signal,
+    /// a thread of the host's looks at the clocks every 10 ms, as a wait
+    /// does ([`crate::deadlines`]), and once a suspension of the host has
+    /// ended, wakes the process's waits, whose deadlines it moves earlier
+    /// ([`Self::note_suspended`]): a timer due by then expires as the host
+    /// resumes, as Linux's `alarmtimer` and boot-time hrtimers do. The
+    /// waits themselves run on the monotonic clock, which a suspension
+    /// stops. WebAssembly has no suspension to see, as its boot-time clock
+    /// is the monotonic one.
+    pub(crate) fn watch_suspension(self: &Arc<Self>, host: &Arc<dyn paludarium_host::Host>) {
+        if cfg!(target_arch = "wasm32") || self.suspension_watched.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let group = Arc::downgrade(self);
+        let host = Arc::clone(host);
+        let started = std::thread::Builder::new()
+            .name("suspension".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let Some(group) = group.upgrade() else { return };
+                    let armed = group
+                        .timers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .next_boot_deadline()
+                        .is_some();
+                    if !armed || group.status().is_some() {
+                        group.suspension_watched.store(false, Ordering::SeqCst);
+                        // A timer armed as this one stopped watching starts
+                        // none of its own.
+                        let again = group
+                            .timers
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .next_boot_deadline()
+                            .is_some();
+                        if !again
+                            || group.status().is_some()
+                            || group.suspension_watched.swap(true, Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    if let (Ok(mono), Ok(boot)) = (
+                        host.clock(ClockId::Monotonic),
+                        host.clock(ClockId::Boottime),
+                    ) {
+                        group.note_suspended(mono, boot);
+                    }
+                }
+            });
+        if started.is_err() {
+            self.suspension_watched.store(false, Ordering::SeqCst);
+        }
     }
     #[cfg(test)]
     pub(crate) fn set_timer(&self, timer: signals::RealTimer) {
@@ -1749,7 +1825,8 @@ impl ThreadGroup {
             None => Sent::Leader,
         };
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut directed = timers.expire(&mut pending, now, |number, thread| {
+        let suspended = self.suspended.load(Ordering::SeqCst);
+        let mut directed = timers.expire(&mut pending, now, suspended, |number, thread| {
             self.timer_queues(number, thread, wall)
         });
         let running = pending.pending.len();

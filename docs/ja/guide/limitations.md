@@ -1535,10 +1535,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マシンの起動から数えます。そのため、それからの時間より大きい負のオフセットは時計を 0 より前にするので
   `ERANGE` になります。Linux では受け付けます。稼働時間もその時間です。
   起動時刻の時計がホストの休止した時間を数えるのは、Linux と macOS だけです。Windows と
-  WebAssembly では単調時計と同じです。POSIX タイマーと、時計が `CLOCK_BOOTTIME` のリングでの
-  `io_uring_enter` の待ちは、設定したときに終わりを単調時計の時刻にします。そのため、
-  起動時刻の時計のものでも、ホストの休止をまたぐと、その分だけ遅く終わります。Linux では
-  ホストが再開したときに終わります。
+  WebAssembly では単調時計と同じです。
   io_uring の絶対時刻のタイムアウト（`IORING_TIMEOUT_ABS` と、`io_uring_enter` の
   `IORING_ENTER_ABS_TIMER`）にはオフセットを当てません。これは Linux 7.0 と同じで、Linux の
   master（9cc6bac1bebf と 45d2b37a37ab 以降）では待つ側の時計のものとして受け取ります。

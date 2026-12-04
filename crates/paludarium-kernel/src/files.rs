@@ -7078,7 +7078,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
-                d.shown.unwrap_or(d.path)
+                match d.shown.clone() {
+                    Some(shown) => shown,
+                    None if d.path.is_empty() || generated(&d.path) => d.path,
+                    // The directory itself, its `.`, `..` and links taken,
+                    // as the descriptor holds the dentry its walk ended at.
+                    None => d
+                        .file
+                        .stat()
+                        .ok()
+                        .and_then(|stat| current_path(c.files, &d, stat.inode))
+                        .unwrap_or(d.path),
+                }
             };
             let stat = directory_stat(c, &p)?;
             if stat.mode & 0o170000 != 0o040000 {

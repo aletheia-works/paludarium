@@ -17434,6 +17434,20 @@ static void cr_generated_dots(void) {
     int same = chdir("/proc/self/cwd/.") ? errno : 0;
     printf(" before=%d cwd/.=%d same=%d\n", back, same,
            getcwd(cwd, sizeof cwd) && !strcmp(cwd, before));
+    // A directory opened through `..` is the directory itself, for
+    // `getcwd` after `fchdir` too.
+    char dotted[300];
+    snprintf(dotted, sizeof dotted, "%s/./..", before);
+    const char *opened[] = {"/proc/self/cwd/..", dotted, 0};
+    printf("generated dots: fchdir");
+    for (int i = 0; opened[i]; i++) {
+        if (chdir(before)) _exit(88);
+        int dir = open(opened[i], O_RDONLY | O_DIRECTORY);
+        int to = dir < 0 ? errno : fchdir(dir) ? errno : 0;
+        printf(" %d=%d:%s", i, to, getcwd(cwd, sizeof cwd) ? cwd : "?");
+        if (dir >= 0) close(dir);
+    }
+    printf("\n");
     if (chdir(before)) _exit(88);
 }
 /* errno of openat(dir, name) for a directory, 0 for success. */

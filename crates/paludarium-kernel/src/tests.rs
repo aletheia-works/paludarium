@@ -18333,6 +18333,65 @@ fn dots_in_generated_paths_are_walked_as_on_linux() {
         assert_eq!(cwd(&mut f), at);
     }
 }
+/// A directory opened by a path is the directory the walk ends at, as its
+/// `/proc/self/fd` link and `getcwd` after `fchdir` name it: its `.` and
+/// `..` taken and its symbolic links followed.
+#[test]
+fn a_directory_opened_is_named_as_the_walk_ends() {
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let read = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let here = (-100i32) as u64;
+    let mut f = fixture();
+    for dir in [&b"/tmp/o-a"[..], b"/tmp/o-a/b"] {
+        let p = s(&mut f, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let target = s(&mut f, b"/tmp/o-a/b");
+    f.mem.write(GuestAddr(DATA + 0x800), b"/tmp/o-l\0").unwrap();
+    assert_eq!(f.ret(88, &[target, DATA + 0x800]), 0);
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    for (flags, path, at) in [
+        (0o200_000, &b"/tmp/.."[..], &b"/"[..]),
+        (0o200_000, b"/tmp/o-l/..", b"/tmp/o-a"),
+        (0o200_000, b"/tmp/o-l", b"/tmp/o-a/b"),
+        (0o200_000, b"/tmp/./o-a//b/", b"/tmp/o-a/b"),
+        (0o200_000, b"o-a/b/..", b"/tmp/o-a"),
+        (0o200_000, b"o-l/.", b"/tmp/o-a/b"),
+        (0o200_000, b"/proc/self/cwd/..", b"/"),
+        (0o200_000, b"/proc/self/cwd/o-l/..", b"/tmp/o-a"),
+        (0o10_000_000, b"/tmp/o-l/..", b"/tmp/o-a"),
+        (0o10_000_000, b"/tmp/..", b"/"),
+    ] {
+        let name = String::from_utf8_lossy(path).into_owned();
+        let p = s(&mut f, path);
+        let fd = f.ret(257, &[here, p, flags, 0]);
+        assert!((fd as i64) >= 0, "open {name}: {}", fd as i64);
+        let link = format!("/proc/self/fd/{fd}");
+        let l = s(&mut f, link.as_bytes());
+        let n = f.ret(89, &[l, DATA + 0x1000, 256]);
+        assert_eq!(read(&mut f, n), at, "readlink {name}");
+        if flags != 0o10_000_000 {
+            let home = s(&mut f, b"/tmp");
+            assert_eq!(f.ret(81, &[fd]), 0, "fchdir {name}");
+            let n = f.ret(79, &[DATA + 0x1000, 256]);
+            let mut cwd = read(&mut f, n);
+            cwd.pop();
+            assert_eq!(cwd, at, "getcwd {name}");
+            assert_eq!(f.ret(80, &[home]), 0);
+        }
+        f.ret(3, &[fd]);
+    }
+}
 /// The working directory `chdir` makes is the directory the walk ends at,
 /// as `getcwd` names it: its `.` and `..` taken and its symbolic links
 /// followed, through `/proc/self/cwd` too, and kept below a root of its

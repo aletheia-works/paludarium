@@ -5220,9 +5220,9 @@ kernel.
   `ENOTDIR` after a file that is no directory and `ENOENT` after a name
   that is not there; a working directory taken through them is the
   directory itself, as `getcwd` gives it. So is one on the file system:
-  `chdir` keeps the directory its walk ends at, its `.`, `..` and
-  symbolic links taken (`/tmp/..` is `/`, as is `/proc/self/cwd/..` from
-  `/`).
+  `chdir`, and `fchdir` of a directory opened by a path, keep the
+  directory its walk ends at, its `.`, `..` and symbolic links taken
+  (`/tmp/..` is `/`, as is `/proc/self/cwd/..` from `/`).
 
 - `/proc` lists the files above, and nothing the filesystem has there (with
   `--mount /:/`, none of the host's own entries), and then a directory for every process of the guest, zombies included, as

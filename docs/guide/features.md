@@ -8758,8 +8758,11 @@ one only with an `--allow-net`.
   traced thread, which stops for its tracer there. It goes as it is taken,
   and a call that runs again when no handler runs does so (`ppoll`,
   `pselect6` and `io_pgetevents` wait on), while `epoll_pwait`,
-  `epoll_pwait2` and `io_uring_enter` give `EINTR`. `SIGCONT` takes the pending stop signals away, and a stop signal
-  the pending `SIGCONT`, even one that is then dropped.
+  `epoll_pwait2` and `io_uring_enter` give `EINTR`. One sent while a wait's
+  mask stands in for the thread's own meets that mask: one the own mask blocks
+  and the wait's lets through is dropped, and the wait goes on to its timeout.
+  `SIGCONT` takes the pending stop signals away, and a stop signal the pending
+  `SIGCONT`, even one that is then dropped.
 - A signal sent to a process goes to the thread Linux's `complete_signal`
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose

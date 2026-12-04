@@ -73,12 +73,15 @@ static const char *const masked_names[MASKED] = {
 
 static void alarmed(int number) { (void)number; }
 
+/* How long each masked wait lasts, in milliseconds. */
+static int wait_ms = 200;
+
 static long masked_wait(int which, int ep, unsigned long aio, int ring, const sigset_t *empty) {
-    struct timespec brief = {0, 200000000};
+    struct timespec brief = {wait_ms / 1000, wait_ms % 1000 * 1000000L};
     struct epoll_event event;
     switch (which) {
     case 0: return ppoll(NULL, 0, &brief, empty);
-    case 1: return epoll_pwait(ep, &event, 1, 200, empty);
+    case 1: return epoll_pwait(ep, &event, 1, wait_ms, empty);
     case 2: return syscall(441, ep, &event, 1, &brief, empty, 8);
     case 3: return pselect(0, NULL, NULL, NULL, &brief, empty);
     case 4: {
@@ -94,7 +97,8 @@ static long masked_wait(int which, int ep, unsigned long aio, int ring, const si
     default:
         /* Only the timer's handler ends it: the ignored signal's restart
            waits on. */
-        setitimer(ITIMER_REAL, &(struct itimerval){{0, 0}, {0, 200000}}, NULL);
+        setitimer(ITIMER_REAL,
+                  &(struct itimerval){{0, 0}, {wait_ms / 1000, wait_ms % 1000 * 1000L}}, NULL);
         return sigsuspend(empty);
     }
 }
@@ -310,10 +314,69 @@ static int traced_case(void) {
     return 0;
 }
 
+/* --- ignored-signal-sent-waits -------------------------------------------
+ * The same, but blocked only by the thread's own mask and sent while the wait
+ * stands, by another process (SIGURG, SIGUSR2) or by a child's end (SIGCHLD):
+ * Linux drops it as it is sent (`sig_ignored` reads the wait's mask), so the
+ * wait goes on to its timeout and nothing is pending after it. */
+
+/* Waits until process `pid` sleeps. */
+static void asleep(pid_t pid) {
+    while (state_of(pid) != 'S') usleep(1000);
+}
+
+static void sent_waits(int number) {
+    int ep = epoll_create1(0);
+    unsigned long aio = 0;
+    syscall(SYS_io_setup, 1, &aio);
+    char params[120] = {0};
+    int ring = syscall(425, 4, params);
+    sigset_t one, empty;
+    sigemptyset(&one);
+    sigaddset(&one, number);
+    sigemptyset(&empty);
+    sigprocmask(SIG_BLOCK, &one, NULL);
+    for (int which = 0; which < MASKED; which++) {
+        int go[2];
+        if (pipe(go)) return;
+        pid_t parent = getpid();
+        pid_t child = fork();
+        if (child == 0) {
+            char byte;
+            read(go[0], &byte, 1);
+            asleep(parent);
+            if (number != SIGCHLD) kill(parent, number);
+            _exit(0);
+        }
+        write(go[1], "g", 1);
+        errno = 0;
+        long r = masked_wait(which, ep, aio, ring, &empty);
+        int error = r < 0 ? errno : 0;
+        say("%d %s %ld errno=%d pending=%d", number, masked_names[which], r, error,
+            pending(number));
+        wait_status(child);
+        close(go[0]);
+        close(go[1]);
+    }
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+}
+
+static int sent_case(void) {
+    /* Long enough for the sender to see the wait begin. */
+    wait_ms = 1000;
+    signal(SIGALRM, alarmed);
+    signal(SIGUSR2, SIG_IGN);
+    sent_waits(SIGURG);
+    sent_waits(SIGUSR2);
+    sent_waits(SIGCHLD);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(mode, "ignored-signal-waits")) return waits_case();
     if (!strcmp(mode, "ignored-signal-traced")) return traced_case();
+    if (!strcmp(mode, "ignored-signal-sent-waits")) return sent_case();
     return 2;
 }

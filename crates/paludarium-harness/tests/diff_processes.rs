@@ -881,6 +881,7 @@ mod linux {
         processes_hiwater => ("hiwater", "process"),
         processes_ids => ("ids", "process"),
         processes_ignore_discards => ("ignore-discards", "process"),
+        processes_ignored_signal_sent_waits => ("ignored-signal-sent-waits", "ignored-signals"),
         processes_ignored_signal_traced => ("ignored-signal-traced", "ignored-signals"),
         processes_ignored_signal_wait => ("ignored-signal-wait", "process"),
         processes_ignored_signal_waits => ("ignored-signal-waits", "ignored-signals"),

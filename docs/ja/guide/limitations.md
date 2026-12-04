@@ -788,9 +788,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   残します（Linux は取り消します）。自分の要求にポーリングされるリングは、その要求が終わるまで
   残ります。setup のフラグ `IORING_SETUP_IOPOLL`、`_SQPOLL`、
   `_SQ_AFF`、`_ATTACH_WQ`、`_NO_MMAP`、`_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL`、`_SQ_REWIND` は
-  `EINVAL` です。待つための領域は登録できない（`IORING_REGISTER_MEM_REGION`）ので、
-  `IORING_ENTER_EXT_ARG_REG` で待つと `EFAULT` で失敗します（大きさが `struct io_uring_reg_wait`
-  のものでなければ `EINVAL`）。`io_uring_register` は `IORING_REGISTER_PROBE`、
+  `EINVAL` です。`io_uring_register` は `IORING_REGISTER_PROBE`、
   `IORING_REGISTER_BUFFERS`、`IORING_UNREGISTER_BUFFERS`、`IORING_REGISTER_BUFFERS2`、
   `IORING_REGISTER_BUFFERS_UPDATE`、`IORING_REGISTER_FILES`、
   `IORING_UNREGISTER_FILES`、`IORING_REGISTER_FILES_UPDATE`、
@@ -803,7 +801,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
   `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
   `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK`、
-  `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS` だけです（ほかは `EINVAL`）。
+  `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS`、`IORING_REGISTER_MEM_REGION`
+  だけです（ほかは `EINVAL`）。`IORING_REGISTER_MEM_REGION` は、master と違う 1 点で Linux 7.0
+  に従い、差分テストはそこを比べません。2²⁸ ページ以上のプログラムのメモリーの領域は、7.0 の
+  `kvmalloc` がそのページの配列を断るので `ENOMEM` です。master の `io_pin_pages` は
+  `EOVERFLOW` を返します。
   `IORING_REGISTER_RESIZE_RINGS` は、テストのランナーのカーネルである Linux 7.0 に従います。
   Linux master は違い、差分テストはここを比べません。master は投入キューの配列を書き直します。7.0 は
   新しい配列を 0 のままにするので、そこで待つエントリーは、エントリー 0 として投入
@@ -908,7 +910,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     Linux はどちらもページキャッシュからマップします。
   - `memfd_secret` のページのフォールトは、フォールトしたプロセスの最後のシステムコールの
     ときの `RLIMIT_MEMLOCK` で決めます（システムコールの前は、作ったプロセスのものです）。
-    数えるのは `memfd_secret` のファイルのページと `io_uring` の登録したバッファーとバッファーのリングだけです。
+    数えるのは `memfd_secret` のファイルのページと `io_uring` の登録したバッファー、バッファーのリング、領域だけです。
     Linux のユーザーの `locked_vm` は、`perf` のバッファなども数えます。ページをフォールトのときに数える変更
     （97d34aa65c29「mm/secretmem: properly account locked pages」）のないカーネルは、
     代わりにマッピングをロックしたものとして数えます。上限を超えると `mmap` が `EAGAIN` で、

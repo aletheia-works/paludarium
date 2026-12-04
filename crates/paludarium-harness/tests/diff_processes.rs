@@ -1349,6 +1349,9 @@ mod linux {
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
+        uring_region => ("uring-region", "uring-region"),
+        // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
+        uring_region_memlock => ("uring-region-memlock", "uring-region", root),
         uring_resize => ("uring-resize", "uring-resize"),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),

@@ -6396,7 +6396,7 @@ mod io_uring {
             f.ret(426, &[r.fd, 0, 1, GETEVENTS | 1 << 3, arg, 16]),
             errno(Errno::EINVAL)
         );
-        // An argument in a wait region, which none can be registered for.
+        // An argument in a wait region, which the ring has none of.
         let reg = GETEVENTS | 1 << 3 | 1 << 6;
         assert_eq!(f.ret(426, &[r.fd, 0, 1, reg, 0, 24]), errno(Errno::EINVAL));
         assert_eq!(f.ret(426, &[r.fd, 0, 1, reg, 0, 64]), errno(Errno::EFAULT));
@@ -9492,6 +9492,206 @@ mod io_uring {
         assert_eq!(f.ret(105, &[1000]), 0);
         let user = ring(&mut f);
         assert_eq!(clone(&mut f, user.fd, all(dst.fd), 0), einval);
+    }
+
+    const MEM_REGION: u64 = 34;
+    /// `IORING_MAP_OFF_PARAM_REGION`.
+    const PARAM_REGION: u64 = 0x2000_0000;
+    /// `IORING_ENTER_EXT_ARG | IORING_ENTER_EXT_ARG_REG`, with a wait.
+    const REG_WAIT: u64 = GETEVENTS | 1 << 3 | 1 << 6;
+    const ETIME: Errno = Errno(62);
+    const E2BIG: Errno = Errno(7);
+    /// Where `mem_region` puts its `struct io_uring_mem_region_reg`.
+    const REGION_REG: u64 = DATA + 0x1180;
+
+    /// `IORING_REGISTER_MEM_REGION` of ring `fd` with registration flags
+    /// `flags` and its reserved word `resv`, and the description at `desc`
+    /// of `user_addr`, `size`, `flags`, `id`, `mmap_offset` and a reserved
+    /// word.
+    fn mem_region(
+        f: &mut Fixture,
+        fd: u64,
+        (flags, resv): (u64, u64),
+        desc: u64,
+        d: (u64, u64, u32, u32, u64, u64),
+    ) -> u64 {
+        for (at, value) in [(0, desc), (8, flags), (16, resv), (24, 0)] {
+            f.mem.write_u64(GuestAddr(REGION_REG + at), value).unwrap();
+        }
+        let mut bytes = [0u8; 64];
+        bytes[..8].copy_from_slice(&d.0.to_le_bytes());
+        bytes[8..16].copy_from_slice(&d.1.to_le_bytes());
+        bytes[16..20].copy_from_slice(&d.2.to_le_bytes());
+        bytes[20..24].copy_from_slice(&d.3.to_le_bytes());
+        bytes[24..32].copy_from_slice(&d.4.to_le_bytes());
+        bytes[56..].copy_from_slice(&d.5.to_le_bytes());
+        // A description that cannot be written is the caller's.
+        let _ = f.mem.write(GuestAddr(desc), &bytes);
+        f.ret(427, &[fd, MEM_REGION, REGION_REG, 1])
+    }
+
+    /// A `struct io_uring_reg_wait` at `at`: a timeout of `ts` nanoseconds
+    /// if any, `min_wait_usec`, the flags, and the signal mask's address
+    /// and size.
+    fn reg_wait(f: &mut Fixture, at: u64, ts: u64, min: u32, flags: u32, mask: (u64, u32)) {
+        let mut w = [0u8; 64];
+        w[..8].copy_from_slice(&(ts / 1_000_000_000).to_le_bytes());
+        w[8..16].copy_from_slice(&(ts % 1_000_000_000).to_le_bytes());
+        w[16..20].copy_from_slice(&min.to_le_bytes());
+        w[20..24].copy_from_slice(&flags.to_le_bytes());
+        w[24..32].copy_from_slice(&mask.0.to_le_bytes());
+        w[32..36].copy_from_slice(&mask.1.to_le_bytes());
+        f.mem.write(GuestAddr(at), &w).unwrap();
+    }
+
+    #[test]
+    fn memory_regions_check_their_arguments_as_linux_7_0_does() {
+        let mut f = fixture();
+        let desc = DATA + 0x1100;
+        let (einval, efault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        let r = ring(&mut f);
+        assert_eq!(f.ret(427, &[r.fd, MEM_REGION, 0, 1]), einval);
+        assert_eq!(f.ret(427, &[r.fd, MEM_REGION, desc, 2]), einval);
+        assert_eq!(f.ret(427, &[r.fd, MEM_REGION, 0x10, 1]), efault);
+        let page = (0, 4096, 0, 0, 0, 0);
+        // The registration, then the description, are read.
+        assert_eq!(mem_region(&mut f, r.fd, (0, 0), 0x10, page), efault);
+        assert_eq!(mem_region(&mut f, r.fd, (0, 1), desc, page), einval);
+        assert_eq!(mem_region(&mut f, r.fd, (2, 0), desc, page), einval);
+        // Registered waits only on a ring still disabled.
+        assert_eq!(mem_region(&mut f, r.fd, (1, 0), desc, page), einval);
+        let user = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        for (d, e) in [
+            ((0, 4096, 0, 0, 0, 1), einval),
+            ((0, 4096, 2, 0, 0, 0), einval),
+            ((0, 4096, 1, 0, 0, 0), efault),
+            ((user, 4096, 0, 0, 0, 0), efault),
+            ((0, 0, 0, 0, 0, 0), einval),
+            ((0, 4096, 0, 0, 4096, 0), einval),
+            ((0, 4096, 0, 1, 0, 0), einval),
+            ((0, 1 << 43, 0, 0, 0, 0), errno(E2BIG)),
+            ((0, 100, 0, 0, 0, 0), einval),
+            ((user + 8, 4096, 1, 0, 0, 0), einval),
+            ((u64::MAX - 4095, 8192, 1, 0, 0, 0), errno(EOVERFLOW)),
+            // As many page pointers as `kvmalloc` refuses, for the
+            // program's pages too (Linux master's `io_pin_pages` gives
+            // EOVERFLOW there).
+            ((0, 1 << 40, 0, 0, 0, 0), errno(Errno::ENOMEM)),
+            ((user, 1 << 40, 1, 0, 0, 0), errno(Errno::ENOMEM)),
+            // Memory it cannot pin for writing.
+            ((0x7000_0000_0000, 4096, 1, 0, 0, 0), efault),
+        ] {
+            assert_eq!(mem_region(&mut f, r.fd, (0, 0), desc, d), e, "{d:?}");
+        }
+        // The kernel's pages, at the offset the description gets back,
+        // which a mapping must hold whole.
+        let two = (0, 8192, 0, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, r.fd, (0, 0), desc, two), 0);
+        assert_eq!(f.mem.read_u64(GuestAddr(desc + 24)).unwrap(), PARAM_REGION);
+        assert_eq!(
+            f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, PARAM_REGION]),
+            efault
+        );
+        let at = f.ret(9, &[0, 8192, 3, MAP_SHARED, r.fd, PARAM_REGION]);
+        assert!(at < 1 << 47, "{at:#x}");
+        assert_eq!(f.mem.read_u64(GuestAddr(at + 4096)).unwrap(), 0);
+        // One region a ring, which is no wait region.
+        assert_eq!(mem_region(&mut f, r.fd, (0, 0), desc, page), errno(EBUSY));
+        reg_wait(&mut f, at, 1_000_000, 0, 1, (0, 0));
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, REG_WAIT, 0, 64]), efault);
+        // The program's pages are not mapped through the ring.
+        let other = ring(&mut f);
+        let mine = (user, 4096, 1, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, other.fd, (0, 0), desc, mine), 0);
+        assert_eq!(f.mem.read_u64(GuestAddr(desc + 24)).unwrap(), 0);
+        assert_eq!(
+            f.ret(9, &[0, 4096, 3, MAP_SHARED, other.fd, PARAM_REGION]),
+            errno(Errno::ENOMEM)
+        );
+        // A description it cannot write back frees the region.
+        let third = ring(&mut f);
+        let read_only = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        f.mem.write_u64(GuestAddr(read_only + 8), 4096).unwrap();
+        assert_eq!(f.ret(10, &[read_only, 4096, 1]), 0);
+        for (at, value) in [(0, read_only), (8, 0), (16, 0), (24, 0)] {
+            f.mem.write_u64(GuestAddr(REGION_REG + at), value).unwrap();
+        }
+        assert_eq!(f.ret(427, &[third.fd, MEM_REGION, REGION_REG, 1]), efault);
+        assert_eq!(mem_region(&mut f, third.fd, (0, 0), desc, page), 0);
+    }
+
+    #[test]
+    fn waits_take_their_arguments_from_a_wait_region_as_linux_7_0_does() {
+        let mut f = fixture();
+        let desc = DATA + 0x1100;
+        let (einval, efault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        let r = ring_with(&mut f, R_DISABLED);
+        let user = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let mine = (user, 4096, 1, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, r.fd, (1, 0), desc, mine), 0);
+        assert_eq!(f.ret(427, &[r.fd, 12, 0, 0]), 0);
+        // A timeout of a millisecond, at offset 64.
+        reg_wait(&mut f, user + 64, 1_000_000, 0, 1, (0, 0));
+        let wait =
+            |f: &mut Fixture, at: u64, size: u64| f.ret(426, &[r.fd, 0, 1, REG_WAIT, at, size]);
+        assert_eq!(wait(&mut f, 64, 64), errno(ETIME));
+        // The size, and an offset that is a multiple of 8 within the
+        // region.
+        assert_eq!(wait(&mut f, 64, 24), einval);
+        assert_eq!(wait(&mut f, 68, 64), efault);
+        assert_eq!(wait(&mut f, 4096 - 56, 64), efault);
+        assert_eq!(wait(&mut f, u64::MAX - 7, 64), efault);
+        reg_wait(&mut f, user + 4096 - 64, 1_000_000, 0, 1, (0, 0));
+        assert_eq!(wait(&mut f, 4096 - 64, 64), errno(ETIME));
+        // Its signal mask, whose size must be a mask's.
+        reg_wait(&mut f, user + 192, 1_000_000, 0, 1, (DATA, 4));
+        assert_eq!(wait(&mut f, 192, 64), einval);
+        reg_wait(&mut f, user + 192, 1_000_000, 0, 1, (0x10, 8));
+        assert_eq!(wait(&mut f, 192, 64), efault);
+        // Without a timeout, a completion ends it.
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &nop(7, 0, 0, 0, 0));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, REG_WAIT, 128, 64]), 1);
+        assert_eq!(reap(&mut f, &r), [(7, 0)]);
+        // Its flags are checked even if it waits for nothing.
+        reg_wait(&mut f, user + 128, 0, 0, 2, (0, 0));
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, REG_WAIT, 128, 64]), einval);
+        // The page is pinned: what is mapped there later is not the region.
+        assert_eq!(f.ret(11, &[user, 4096]), 0);
+        assert_eq!(wait(&mut f, 64, 64), errno(ETIME));
+        assert_eq!(f.ret(9, &[user, 4096, 3, 0x32, u64::MAX, 0]), user);
+        assert_eq!(wait(&mut f, 64, 64), errno(ETIME));
+    }
+
+    #[test]
+    fn memory_regions_charge_memlock_as_linux_does() {
+        let mut f = fixture();
+        let desc = DATA + 0x1100;
+        let page = (0, 4096, 0, 0, 0, 0);
+        let enomem = errno(Errno::ENOMEM);
+        // A user without CAP_IPC_LOCK, under RLIMIT_MEMLOCK of two pages.
+        assert_eq!(f.ret(105, &[1000]), 0);
+        f.mem.write_u64(GuestAddr(DATA), 8192).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 8), 8192).unwrap();
+        assert_eq!(f.ret(160, &[8, DATA]), 0);
+        let (a, b) = (ring(&mut f), ring(&mut f));
+        let three = (0, 3 << 12, 0, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, a.fd, (0, 0), desc, three), enomem);
+        assert_eq!(mem_region(&mut f, a.fd, (0, 0), desc, page), 0);
+        let two = (0, 8192, 0, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, b.fd, (0, 0), desc, two), enomem);
+        // A region that fails gives its charge back.
+        let unmapped = (0x7000_0000_0000, 4096, 1, 0, 0, 0);
+        assert_eq!(
+            mem_region(&mut f, b.fd, (0, 0), desc, unmapped),
+            errno(Errno::EFAULT)
+        );
+        let user = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let mine = (user, 4096, 1, 0, 0, 0);
+        assert_eq!(mem_region(&mut f, b.fd, (0, 0), desc, mine), 0);
+        // Both pages are charged.
+        let c = ring(&mut f);
+        assert_eq!(mem_region(&mut f, c.fd, (0, 0), desc, page), enomem);
     }
 
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.

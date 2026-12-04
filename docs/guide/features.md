@@ -2663,6 +2663,37 @@ kernel.
     the range are empty. With `_DST_REPLACE` the buffers the range replaced
     go, the last first, and post their tags.
 
+- `IORING_REGISTER_MEM_REGION` gives a ring its one region of memory, as
+  Linux 7.0's `io_register_mem_region` does, and a wait may take its
+  arguments from it (`IORING_ENTER_EXT_ARG_REG`):
+  - It takes one `struct io_uring_mem_region_reg` (`EINVAL`) for a ring
+    with no region yet (`EBUSY`), read whole with the
+    `struct io_uring_region_desc` it points to (`EFAULT`). Their reserved
+    words must be zero, and their flags at most
+    `IORING_MEM_REGION_REG_WAIT_ARG` and `IORING_MEM_REGION_TYPE_USER`
+    (`EINVAL`); a region for waits needs a ring still disabled
+    (`IORING_SETUP_R_DISABLED`, `EINVAL`), and the program's memory needs
+    an address, which only it has (`EFAULT`). The size must be nonzero,
+    with no offset or ID (`EINVAL`), at most `INT_MAX` pages (`E2BIG`),
+    and the size and address whole pages (`EINVAL`) that end by 2⁶⁴
+    (`EOVERFLOW`).
+  - Its pages charge RLIMIT_MEMLOCK unless the ring's maker had
+    `CAP_IPC_LOCK` (`ENOMEM`), as in Linux 7.0 and master, and go back when
+    the ring goes. The program's pages are pinned for writing (`EFAULT`);
+    otherwise the kernel's pages are new and zero, and the description
+    goes back with `IORING_MAP_OFF_PARAM_REGION` as their offset
+    (`EFAULT`, which frees the region). Only the kernel's pages map through
+    the descriptor, whole (`EFAULT`), and the program's give `ENOMEM`.
+    Either is `ENOMEM` from 2²⁸ pages, as Linux 7.0's `kvmalloc` refuses
+    their array.
+  - A wait with `IORING_ENTER_EXT_ARG | _EXT_ARG_REG` takes the offset of
+    a `struct io_uring_reg_wait` in that region, of that size (`EINVAL`),
+    a multiple of 8 and within a region for waits (`EFAULT`), with no flag
+    but `IORING_REG_WAIT_TS` (`EINVAL`). Its timeout, `min_wait_usec` and
+    signal mask then work as those of `struct io_uring_getevents_arg`, read
+    from the region as the wait starts. The program's pages stay the
+    region's whatever is mapped at their address later.
+
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
   does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a

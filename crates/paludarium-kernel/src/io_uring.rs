@@ -71,6 +71,7 @@ mod futex;
 mod msg_ring;
 mod net;
 mod poll;
+mod region;
 mod register;
 mod resize;
 mod waitid;
@@ -478,6 +479,9 @@ pub(crate) struct Ring {
     files: Mutex<Option<Files>>,
     /// The buffer groups, by ID (`ctx->io_bl_xa`).
     buffer_lists: Mutex<std::collections::BTreeMap<u16, BufferList>>,
+    /// Its region, once `IORING_REGISTER_MEM_REGION` registered it
+    /// (`ctx->param_region`).
+    param_region: Mutex<Option<Arc<region::ParamRegion>>>,
     /// The task work of an `IORING_SETUP_DEFER_TASKRUN` ring, which only
     /// its waits run (`ctx->work_list`).
     local: Mutex<VecDeque<Deferred>>,
@@ -4303,6 +4307,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         buffers: Mutex::default(),
         files: Mutex::default(),
         buffer_lists: Mutex::default(),
+        param_region: Mutex::default(),
         local: Mutex::default(),
         cancels: Mutex::default(),
         timeouts: Mutex::default(),
@@ -4573,7 +4578,13 @@ struct WaitArg {
     timeout: Option<i64>,
 }
 
-fn wait_arg(c: &Context<'_>, flags: u32, argp: u64, argsz: u64) -> Result<WaitArg, Errno> {
+fn wait_arg(
+    c: &Context<'_>,
+    ring: &Ring,
+    flags: u32,
+    argp: u64,
+    argsz: u64,
+) -> Result<WaitArg, Errno> {
     if flags & ENTER_EXT_ARG == 0 {
         return Ok(WaitArg {
             sigmask: argp,
@@ -4582,14 +4593,18 @@ fn wait_arg(c: &Context<'_>, flags: u32, argp: u64, argsz: u64) -> Result<WaitAr
             timeout: None,
         });
     }
-    // A wait region's (`io_get_ext_arg_reg`): `IORING_REGISTER_MEM_REGION`
-    // is not there, so the argument is never in one (`EFAULT`).
+    // The argument is the offset of a `struct io_uring_reg_wait` in the
+    // ring's wait region.
     if flags & ENTER_EXT_ARG_REG != 0 {
-        // struct io_uring_reg_wait.
-        return Err(if argsz != 64 {
-            Errno::EINVAL
-        } else {
-            Errno::EFAULT
+        if argsz != region::REG_WAIT_SIZE {
+            return Err(Errno::EINVAL);
+        }
+        let (sigmask, sigsz, min_time, timeout) = region::wait_arg(ring, argp)?;
+        return Ok(WaitArg {
+            sigmask,
+            sigsz,
+            min_time,
+            timeout,
         });
     }
     // struct io_uring_getevents_arg.
@@ -4636,7 +4651,7 @@ fn wait(
     argp: u64,
     argsz: u64,
 ) -> Result<(), Errno> {
-    let arg = wait_arg(c, flags, argp, argsz)?;
+    let arg = wait_arg(c, ring, flags, argp, argsz)?;
     if ring.flags & SETUP_DEFER_TASKRUN != 0 && ring.others(c.processes.task_ref(c.tid)) {
         return Err(EEXIST);
     }
@@ -4788,8 +4803,9 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// buffers' registrations and status, `IORING_REGISTER_SYNC_CANCEL`, the
 /// ring descriptors' registrations, the personalities, the restrictions,
 /// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
-/// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS` and
-/// `IORING_REGISTER_RESIZE_RINGS`; every other operation gives `EINVAL`.
+/// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS`,
+/// `IORING_REGISTER_RESIZE_RINGS` and `IORING_REGISTER_MEM_REGION`; every
+/// other operation gives `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -4897,13 +4913,16 @@ fn run_registration(
         REGISTER_SYNC_CANCEL if a[2] == 0 || a[3] as u32 != 1 => Err(Errno::EINVAL),
         REGISTER_SYNC_CANCEL => sync_cancel(c, ring, a[2]),
         REGISTER_RING_FDS => register_ring_fds(c, ring, a[2], a[3] as u32),
-        clone::REGISTER_CLONE_BUFFERS | resize::REGISTER_RESIZE_RINGS
+        clone::REGISTER_CLONE_BUFFERS
+        | resize::REGISTER_RESIZE_RINGS
+        | region::REGISTER_MEM_REGION
             if a[2] == 0 || a[3] as u32 != 1 =>
         {
             Err(Errno::EINVAL)
         }
         clone::REGISTER_CLONE_BUFFERS => clone::clone_buffers(c, ring, a[2]),
         resize::REGISTER_RESIZE_RINGS => resize::resize_rings(c, ring, a[2]),
+        region::REGISTER_MEM_REGION => region::register_mem_region(c, ring, a[2]),
         workers::REGISTER_IOWQ_AFF if a[2] == 0 || a[3] as u32 == 0 => Err(Errno::EINVAL),
         workers::REGISTER_IOWQ_AFF => workers::register_affinity(c, a[2], a[3] as u32),
         workers::UNREGISTER_IOWQ_AFF if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),
@@ -5751,7 +5770,8 @@ pub(crate) struct Region {
 /// no address may be asked for (`EINVAL`), and the offset's region picks
 /// the rings, the entries, or the ring of buffers of a group
 /// (`IORING_OFF_PBUF_RING`, the group's ID from bit 16 of the offset)
-/// whose pages the kernel gave (another gives `ENOMEM`).
+/// or the ring's region (`IORING_MAP_OFF_PARAM_REGION`) whose pages the
+/// kernel gave (another gives `ENOMEM`).
 pub(crate) fn region(
     file: &dyn FileHandle,
     addr: u64,
@@ -5782,6 +5802,12 @@ pub(crate) fn region(
                 _ => return Some(Err(Errno::ENOMEM)),
             }
         }
+        region::MAP_OFF_PARAM_REGION => {
+            match region::of(ring).and_then(|region| region.mappable()) {
+                Some((pages, size)) => (pages, Some(size)),
+                None => return Some(Err(Errno::ENOMEM)),
+            }
+        }
         _ => return Some(Err(Errno::ENOMEM)),
     };
     Some(Ok(Region { pages, whole }))
@@ -5790,8 +5816,8 @@ pub(crate) fn region(
 /// `mmap` of a ring descriptor's `region`, as Linux's `io_uring_mmap`: the
 /// mapping shows from the start of the region however far into it the
 /// offset is. A mapping of the rings shows what fits, and past the rings a
-/// page raises `SIGBUS`; one of the entries or of a ring of buffers must
-/// hold them all (`EFAULT`).
+/// page raises `SIGBUS`; one of the entries, of a ring of buffers or of
+/// the ring's region must hold them all (`EFAULT`).
 /// Only a shared mapping is implemented: a private one gives `EINVAL`.
 pub(crate) fn mmap(
     c: &mut Context<'_>,

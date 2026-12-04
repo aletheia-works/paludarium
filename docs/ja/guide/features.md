@@ -2265,6 +2265,31 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     範囲のあいだの場所は空になります。`_DST_REPLACE` では、範囲が置き換えたバッファーが最後の
     ものから順になくなり、そのタグを書きます。
 
+- `IORING_REGISTER_MEM_REGION` は、Linux 7.0 の `io_register_mem_region` と同じく、リングに
+  1 つだけのメモリーの領域を与えます。待つときは、その引数をそこから取れます
+  （`IORING_ENTER_EXT_ARG_REG`）。
+  - `struct io_uring_mem_region_reg` を 1 つ取り（`EINVAL`）、リングにまだ領域がないときだけ使えます
+    （`EBUSY`）。それと、それが指す `struct io_uring_region_desc` を全部読みます（`EFAULT`）。
+    予約した語は 0 で、フラグは `IORING_MEM_REGION_REG_WAIT_ARG` と
+    `IORING_MEM_REGION_TYPE_USER` だけです（`EINVAL`）。待つための領域には、まだ無効なリング
+    （`IORING_SETUP_R_DISABLED`）が要ります（`EINVAL`）。プログラムのメモリーにはアドレスが要り、
+    アドレスはそれだけが持ちます（`EFAULT`）。大きさは 0 でなく、オフセットと ID はなく
+    （`EINVAL`）、`INT_MAX` ページ以下で（`E2BIG`）、大きさとアドレスはページ単位で
+    （`EINVAL`）、2⁶⁴ までに終わります（`EOVERFLOW`）。
+  - そのページは、Linux 7.0 と master と同じく、リングを作ったものに `CAP_IPC_LOCK` がなければ
+    RLIMIT_MEMLOCK を負担させ（`ENOMEM`）、リングがなくなると返します。プログラムのページは
+    書くために固定します（`EFAULT`）。そうでなければカーネルのページは新しく 0 で、記述は
+    `IORING_MAP_OFF_PARAM_REGION` をそのオフセットとして書き戻します（`EFAULT` なら領域を
+    捨てます）。記述子で mapping できるのはカーネルのページだけで、全部を入れなければならず
+    （`EFAULT`）、プログラムのページは `ENOMEM` です。どちらも 2²⁸ ページからは `ENOMEM` です。
+    Linux 7.0 の `kvmalloc` がそのページの配列を断るためです。
+  - `IORING_ENTER_EXT_ARG | _EXT_ARG_REG` で待つときは、その領域の中の
+    `struct io_uring_reg_wait` のオフセットを取ります。大きさはそれと同じで（`EINVAL`）、
+    オフセットは 8 の倍数で、待つための領域の中です（`EFAULT`）。フラグは `IORING_REG_WAIT_TS`
+    だけです（`EINVAL`）。タイムアウト、`min_wait_usec`、シグナルマスクは
+    `struct io_uring_getevents_arg` のものと同じく働き、待ち始めるときに領域から読みます。
+    プログラムのページは、あとでそのアドレスに何を mapping しても領域のものです。
+
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
   なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。

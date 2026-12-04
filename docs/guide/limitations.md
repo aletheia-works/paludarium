@@ -986,10 +986,7 @@ verified.
   own stays until that request ends. The setup flags
   `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ`,
   `_NO_MMAP`, `_REGISTERED_FD_ONLY`, `_HYBRID_IOPOLL` and `_SQ_REWIND`
-  give `EINVAL`. No wait region can be registered (`IORING_REGISTER_MEM_REGION`),
-  so a wait with `IORING_ENTER_EXT_ARG_REG` fails with `EFAULT` (`EINVAL`
-  for a size other than `struct io_uring_reg_wait`'s),
-  and `io_uring_register` has only `IORING_REGISTER_PROBE`,
+  give `EINVAL`, and `io_uring_register` has only `IORING_REGISTER_PROBE`,
   `IORING_REGISTER_BUFFERS`, `IORING_UNREGISTER_BUFFERS`,
   `IORING_REGISTER_BUFFERS2`, `IORING_REGISTER_BUFFERS_UPDATE`,
   `IORING_REGISTER_FILES`, `IORING_UNREGISTER_FILES`,
@@ -1003,8 +1000,13 @@ verified.
   `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC`, `IORING_UNREGISTER_EVENTFD`,
   `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
   `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
-  `IORING_REGISTER_CLONE_BUFFERS` and `IORING_REGISTER_RESIZE_RINGS`
-  (the others give `EINVAL`). `IORING_REGISTER_RESIZE_RINGS` follows Linux
+  `IORING_REGISTER_CLONE_BUFFERS`, `IORING_REGISTER_RESIZE_RINGS` and
+  `IORING_REGISTER_MEM_REGION` (the others give `EINVAL`).
+  `IORING_REGISTER_MEM_REGION` follows Linux 7.0 in one point where master
+  differs, which the differential tests do not compare: a region of the
+  program's memory of 2²⁸ pages or more is `ENOMEM`, as 7.0's `kvmalloc`
+  refuses the array of their pages, where master's `io_pin_pages` gives
+  `EOVERFLOW`. `IORING_REGISTER_RESIZE_RINGS` follows Linux
   7.0, which the test runners' kernel is; Linux master differs, and the
   differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
   the new one zeroed, so an entry waiting there is submitted as entry 0;
@@ -1128,7 +1130,7 @@ verified.
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
-    registered buffers and rings of buffers, where Linux's `locked_vm` of a user also counts
+    registered buffers, rings of buffers and regions, where Linux's `locked_vm` of a user also counts
     `perf`'s buffers and the like.
     Kernels without the change that counts them as they are faulted in
     (97d34aa65c29, "mm/secretmem: properly account locked pages") count

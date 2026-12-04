@@ -1426,7 +1426,11 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_icmp6_hop => ("veth-icmp6-hop", "veth-icmp6-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_icmp6_limit => ("veth-icmp6-limit", "veth-icmp6-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_icmp_hop => ("veth-icmp-hop", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_icmp_limit => ("veth-icmp-limit", "veth-icmp-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_igmp_neighbours => ("veth-igmp-neighbours", "veth-igmp-neighbours", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

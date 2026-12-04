@@ -183,10 +183,11 @@ pub(crate) enum Directory {
     /// `vm`, which has `drop_caches` alone.
     Vm,
     /// `net`, and in it `ipv4`, `ipv6`, their `conf` and a device's
-    /// directory in each.
+    /// directory in each, and IPv6's `icmp`.
     Net,
     Ipv4,
     Ipv6,
+    Icmp6,
     Conf4,
     Conf6,
     Device4(Target),
@@ -203,6 +204,7 @@ impl Directory {
             Self::Net
                 | Self::Ipv4
                 | Self::Ipv6
+                | Self::Icmp6
                 | Self::Conf4
                 | Self::Conf6
                 | Self::Device4(_)
@@ -215,7 +217,10 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
-/// `ipv4/ip_default_ttl`, `ipv6/auto_flowlabels`,
+/// `ipv4/ip_default_ttl`, `ipv6/auto_flowlabels`, ICMP's limits
+/// ([`crate::inet::icmp_limit`]: `ipv4/icmp_msgs_burst`,
+/// `icmp_msgs_per_sec`, `icmp_ratelimit` and `icmp_ratemask`, and
+/// `ipv6/icmp/ratelimit` and `ratemask`),
 /// `ipv4/conf/<device>/forwarding` and `rp_filter`, and
 /// `ipv6/conf/<device>/accept_dad`, `disable_ipv6`, `forwarding` and
 /// `hop_limit`.
@@ -234,6 +239,16 @@ pub(crate) enum Net {
     AutoFlowlabels,
     /// IPv4's `ip_default_ttl`.
     DefaultTtl,
+    /// `icmp_ratelimit`, IPv6's `icmp/ratelimit` where `true`.
+    IcmpRatelimit(bool),
+    /// IPv4's `icmp_ratemask`.
+    IcmpRatemask,
+    /// IPv6's `icmp/ratemask`.
+    IcmpRatemask6,
+    /// IPv4's `icmp_msgs_per_sec`.
+    IcmpPerSecond,
+    /// IPv4's `icmp_msgs_burst`.
+    IcmpBurst,
     Forwarding(Target),
     RpFilter(Target),
     DisableIpv6(Target),
@@ -1090,6 +1105,13 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/fib_multipath_hash_fields" => return Some(Entry::Net(Net::HashFields(true))),
         b"/ipv6/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(true))),
         b"/ipv4/ip_default_ttl" => return Some(Entry::Net(Net::DefaultTtl)),
+        b"/ipv4/icmp_msgs_burst" => return Some(Entry::Net(Net::IcmpBurst)),
+        b"/ipv4/icmp_msgs_per_sec" => return Some(Entry::Net(Net::IcmpPerSecond)),
+        b"/ipv4/icmp_ratelimit" => return Some(Entry::Net(Net::IcmpRatelimit(false))),
+        b"/ipv4/icmp_ratemask" => return Some(Entry::Net(Net::IcmpRatemask)),
+        b"/ipv6/icmp" => return directory(Directory::Icmp6),
+        b"/ipv6/icmp/ratelimit" => return Some(Entry::Net(Net::IcmpRatelimit(true))),
+        b"/ipv6/icmp/ratemask" => return Some(Entry::Net(Net::IcmpRatemask6)),
         b"/ipv4/ip_forward" => return Some(Entry::Net(Net::IpForward)),
         _ => {}
     }
@@ -1244,6 +1266,10 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"fib_multipath_hash_policy", DT_REG),
             (b"fib_multipath_hash_seed", DT_REG),
             (b"fib_multipath_use_neigh", DT_REG),
+            (b"icmp_msgs_burst", DT_REG),
+            (b"icmp_msgs_per_sec", DT_REG),
+            (b"icmp_ratelimit", DT_REG),
+            (b"icmp_ratemask", DT_REG),
             (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
         ],
@@ -1252,7 +1278,9 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"conf", DT_DIR),
             (b"fib_multipath_hash_fields", DT_REG),
             (b"fib_multipath_hash_policy", DT_REG),
+            (b"icmp", DT_DIR),
         ],
+        Directory::Icmp6 => vec![(b"ratelimit", DT_REG), (b"ratemask", DT_REG)],
         Directory::Conf4 | Directory::Conf6 => devices
             .iter()
             .map(|name| (name.as_slice(), DT_DIR))
@@ -1329,7 +1357,7 @@ fn parent(directory: Directory) -> Option<Directory> {
         }
         Directory::Ipv4 | Directory::Ipv6 => Directory::Net,
         Directory::Conf4 => Directory::Ipv4,
-        Directory::Conf6 => Directory::Ipv6,
+        Directory::Conf6 | Directory::Icmp6 => Directory::Ipv6,
         Directory::Device4(_) => Directory::Conf4,
         Directory::Device6(_) => Directory::Conf6,
     })
@@ -1376,6 +1404,10 @@ fn child(
             b"fib_multipath_hash_seed" => Some(Entry::Net(Net::HashSeed)),
             b"fib_multipath_use_neigh" => Some(Entry::Net(Net::UseNeigh)),
             b"ip_default_ttl" => Some(Entry::Net(Net::DefaultTtl)),
+            b"icmp_msgs_burst" => Some(Entry::Net(Net::IcmpBurst)),
+            b"icmp_msgs_per_sec" => Some(Entry::Net(Net::IcmpPerSecond)),
+            b"icmp_ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(false))),
+            b"icmp_ratemask" => Some(Entry::Net(Net::IcmpRatemask)),
             b"ip_forward" => Some(Entry::Net(Net::IpForward)),
             _ => None,
         },
@@ -1384,6 +1416,12 @@ fn child(
             b"conf" => dir(Directory::Conf6),
             b"fib_multipath_hash_fields" => Some(Entry::Net(Net::HashFields(true))),
             b"fib_multipath_hash_policy" => Some(Entry::Net(Net::HashPolicy(true))),
+            b"icmp" => dir(Directory::Icmp6),
+            _ => None,
+        },
+        Directory::Icmp6 => match name {
+            b"ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(true))),
+            b"ratemask" => Some(Entry::Net(Net::IcmpRatemask6)),
             _ => None,
         },
         Directory::Conf4 | Directory::Conf6 => {
@@ -1806,6 +1844,20 @@ fn line(value: i32) -> Vec<u8> {
 
 /// The line a file of `/proc/sys/net` of `network` shows.
 fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
+    if file == Net::IcmpRatemask6 {
+        let mask = network
+            .icmp_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ratemask6;
+        return bitmap_line(&mask);
+    }
+    if let Some(value) = icmp_value(network, file) {
+        return match file {
+            Net::IcmpRatelimit(_) => ms_line(value),
+            _ => line(value),
+        };
+    }
     let addresses = network.addresses();
     let policy = |v6| {
         if v6 {
@@ -1829,6 +1881,60 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
     format!("{value}\n").into_bytes()
 }
 
+/// What one of ICMP's limits of `network` is, where `file` is one.
+fn icmp_value(network: &crate::inet::Network, file: Net) -> Option<i32> {
+    let limits = network
+        .icmp_limits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(match file {
+        Net::IcmpRatelimit(false) => limits.ratelimit4,
+        Net::IcmpRatelimit(true) => limits.ratelimit6,
+        Net::IcmpRatemask => limits.ratemask4,
+        Net::IcmpPerSecond => limits.per_second,
+        Net::IcmpBurst => limits.burst,
+        _ => return None,
+    })
+}
+
+/// The line of a bitmap's bits (`proc_do_large_bitmap`): its runs of set
+/// bits, each as its first and, where longer than one, `-` and its last,
+/// between commas.
+fn bitmap_line(mask: &[u64; 4]) -> Vec<u8> {
+    let set = |bit: usize| mask[bit / 64] & (1 << (bit % 64)) != 0;
+    let mut runs = Vec::new();
+    let mut bit = 0;
+    while bit < 256 {
+        if !set(bit) {
+            bit += 1;
+            continue;
+        }
+        let first = bit;
+        while bit + 1 < 256 && set(bit + 1) {
+            bit += 1;
+        }
+        runs.push(if first == bit {
+            format!("{first}")
+        } else {
+            format!("{first}-{bit}")
+        });
+        bit += 1;
+    }
+    format!("{}\n", runs.join(",")).into_bytes()
+}
+
+/// The line of a time in milliseconds kept as ticks, of a kernel of 1000
+/// a second (`proc_dointvec_ms_jiffies`): a negative one is shown as its
+/// 32 low bits taken as unsigned and negated in 64 bits
+/// (`jiffies_to_msecs` gives an `unsigned int`).
+fn ms_line(value: i32) -> Vec<u8> {
+    if value >= 0 {
+        return line(value);
+    }
+    let shown = 0u64.wrapping_sub(u64::from(value.cast_unsigned()));
+    format!("-{shown}\n").into_bytes()
+}
+
 /// What a file of `/proc/sys/net` of `network`, of an `int`, shows: 0 for a
 /// device it no longer has.
 fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
@@ -1839,7 +1945,12 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashFields(_)
         | Net::UseNeigh
         | Net::AutoFlowlabels
-        | Net::DefaultTtl => Target::All,
+        | Net::DefaultTtl
+        | Net::IcmpRatelimit(_)
+        | Net::IcmpRatemask
+        | Net::IcmpRatemask6
+        | Net::IcmpPerSecond
+        | Net::IcmpBurst => Target::All,
         Net::Forwarding(target)
         | Net::RpFilter(target)
         | Net::DisableIpv6(target)
@@ -1857,6 +1968,11 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::UseNeigh
         | Net::AutoFlowlabels
         | Net::DefaultTtl => 0,
+        Net::IcmpRatelimit(_)
+        | Net::IcmpRatemask
+        | Net::IcmpRatemask6
+        | Net::IcmpPerSecond
+        | Net::IcmpBurst => icmp_value(network, file).unwrap_or(0),
         Net::IpForward | Net::Forwarding(_) => conf4.forwarding,
         Net::RpFilter(_) => conf4.rp_filter,
         Net::DisableIpv6(_) => conf6.disable_ipv6,
@@ -2100,6 +2216,25 @@ struct NetFile {
 }
 
 impl NetFile {
+    /// What a write of `buf` at `position` to one of ICMP's limits sets, as
+    /// `parse` reads it: none past the start (`proc_first_pos_non_zero_ignore`).
+    fn icmp_parsed(
+        &self,
+        buf: &[u8],
+        position: u64,
+        parse: impl Fn(&[u8]) -> Result<(i32, usize), Errno>,
+    ) -> Result<Option<(i32, usize)>, Errno> {
+        if position != 0 {
+            return Ok(None);
+        }
+        parse(buf).map(Some)
+    }
+    fn icmp_limits(&self) -> std::sync::MutexGuard<'_, crate::inet::icmp_limit::Limits> {
+        self.network
+            .icmp_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     /// A write of `buf` at `position` by a writer with `CAP_NET_ADMIN`
     /// over the namespace (`net_admin`) or without, as each handler takes
     /// it: what the write returns.
@@ -2202,6 +2337,60 @@ impl NetFile {
                     .ok_or(Errno::EINVAL)?;
                 self.network.addresses().default_ttl4 = value;
                 Ok(buf.len())
+            }
+            // `proc_dointvec_ms_jiffies` (`icmp_ratelimit`), `proc_dointvec`
+            // (`icmp_ratemask`) and `proc_dointvec_minmax` of 0 or more (the
+            // rest); past the start, nothing is set.
+            Net::IcmpRatelimit(v6) => {
+                let (value, taken) = match self.icmp_parsed(buf, *position, parse_ms) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) => return advance(position, buf.len()),
+                    Err(error) => return Err(error),
+                };
+                let mut limits = self.icmp_limits();
+                if v6 {
+                    limits.ratelimit6 = value;
+                } else {
+                    limits.ratelimit4 = value;
+                }
+                advance(position, taken)
+            }
+            // `proc_do_large_bitmap`: past the start, what it names is
+            // added.
+            Net::IcmpRatemask6 => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let (named, taken) = parse_bitmap(buf)?;
+                let mut limits = self.icmp_limits();
+                for (word, named) in limits.ratemask6.iter_mut().zip(named) {
+                    if *position == 0 {
+                        *word = named;
+                    } else {
+                        *word |= named;
+                    }
+                }
+                advance(position, taken)
+            }
+            Net::IcmpRatemask | Net::IcmpPerSecond | Net::IcmpBurst => {
+                let least = if self.file == Net::IcmpRatemask {
+                    i32::MIN
+                } else {
+                    0
+                };
+                let parse = |buf: &[u8]| parse(buf, Some((least, i32::MAX)));
+                let (value, taken) = match self.icmp_parsed(buf, *position, parse) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) => return advance(position, buf.len()),
+                    Err(error) => return Err(error),
+                };
+                let mut limits = self.icmp_limits();
+                match self.file {
+                    Net::IcmpRatemask => limits.ratemask4 = value,
+                    Net::IcmpPerSecond => limits.per_second = value,
+                    _ => limits.burst = value,
+                }
+                advance(position, taken)
             }
             // `proc_dointvec_minmax`, 1 to 255; past the start, the value
             // as it was.
@@ -2728,6 +2917,101 @@ fn parse(buf: &[u8], bounds: Option<(i32, i32)>) -> Result<(i32, usize), Errno> 
     Ok((value, consumed))
 }
 
+/// The bits of a bitmap of 256 written to a sysctl, as Linux's
+/// `proc_do_large_bitmap` reads them: past any newlines, numbers or ranges
+/// of two (`a-b`), each followed by one character, a comma or newline (or
+/// `-` within a range), and any newlines after it; each number as
+/// `strtoul` of base 0 takes it, with no spaces or sign. The bits and the
+/// bytes taken: of a write past a page less one byte, only so much that
+/// ends where a number does. `EINVAL` for anything else, a bit past 255,
+/// or a range that runs backwards.
+fn parse_bitmap(buf: &[u8]) -> Result<([u64; 4], usize), Errno> {
+    let most = buf.len().min(4095);
+    let cut = buf.len() > most;
+    let text = &buf[..most];
+    let mut at = text.iter().take_while(|&&b| b == b'\n').count();
+    let mut bits = [0u64; 4];
+    // A number at `at` and the character after it, which must be one of
+    // `ends` where there is one (`proc_get_long`).
+    let number = |at: usize, ends: &[u8]| -> Result<(u64, usize, Option<u8>), Errno> {
+        let window = &text[at..text.len().min(at + 21)];
+        if window.is_empty() || window[0] == b'-' {
+            // None left, or a sign, which no bit takes.
+            return Err(Errno::EINVAL);
+        }
+        if !window[0].is_ascii_digit() {
+            return Err(Errno::EINVAL);
+        }
+        let (value, used) = strtoul(window).ok_or(Errno::EINVAL)?;
+        if used == 21 {
+            return Err(Errno::EINVAL);
+        }
+        let after = text.get(at + used).copied();
+        if after.is_some_and(|b| !ends.contains(&b)) {
+            return Err(Errno::EINVAL);
+        }
+        Ok((value, at + used, after))
+    };
+    while at < text.len() {
+        let start = at;
+        // Of a write cut short, what ends too near the cut is left for
+        // the next.
+        let parsed = number(at, b"-,\n");
+        let left = text.len() - parsed.as_ref().map_or(at, |p| p.1);
+        if cut && left <= 1 {
+            at = start;
+            break;
+        }
+        let (first, next, mut after) = parsed?;
+        at = next;
+        if first >= 256 {
+            return Err(Errno::EINVAL);
+        }
+        let mut last = first;
+        if after.is_some() {
+            at += 1;
+        }
+        if after == Some(b'-') {
+            let parsed = number(at, b",\n\0");
+            if cut && parsed.as_ref().map_or(at, |p| p.1) == text.len() {
+                at = start;
+                break;
+            }
+            let (value, next, end) = parsed?;
+            at = next;
+            if value >= 256 || value < first {
+                return Err(Errno::EINVAL);
+            }
+            last = value;
+            after = end;
+            if after.is_some() {
+                at += 1;
+            }
+        }
+        for bit in first..=last {
+            bits[(bit / 64) as usize] |= 1 << (bit % 64);
+        }
+        at += text[at..].iter().take_while(|&&b| b == b'\n').count();
+    }
+    Ok((bits, at))
+}
+
+/// A time in milliseconds written to a sysctl kept as ticks, of a kernel
+/// of 1000 a second (`proc_dointvec_ms_jiffies`): as [`parse`], but its
+/// magnitude cut to 32 bits (`msecs_to_jiffies` takes an `unsigned int`),
+/// and `EINVAL` where that is past `INT_MAX`, for which the ticks would be
+/// too many (`MAX_JIFFY_OFFSET`).
+fn parse_ms(buf: &[u8]) -> Result<(i32, usize), Errno> {
+    let (negative, value, consumed) = scan(buf)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "msecs_to_jiffies takes 32 bits"
+    )]
+    let ms = value as u32;
+    let ms = i32::try_from(ms).map_err(|_| Errno::EINVAL)?;
+    Ok((if negative { -ms } else { ms }, consumed))
+}
+
 /// One `unsigned int` written to a sysctl, as Linux's
 /// `do_proc_douintvec_w` reads it ([`scan`]), whatever comes after it:
 /// `EINVAL` as [`scan`] gives it, for a negative one and for one an
@@ -2812,6 +3096,7 @@ mod tests {
             Directory::Net,
             Directory::Ipv4,
             Directory::Ipv6,
+            Directory::Icmp6,
             Directory::Conf4,
             Directory::Conf6,
             Directory::Device4(Target::All),
@@ -3113,6 +3398,80 @@ mod tests {
                 b"forwarding",
                 b"hop_limit"
             ]
+        );
+    }
+
+    #[test]
+    fn icmp_limits_are_the_namespace_s_and_take_what_their_handlers_take() {
+        let network = Arc::new(crate::inet::Network::isolated(crate::users::first()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let write = |file, text: &[u8], position: u64| {
+            let file = NetFile {
+                file,
+                network: Arc::clone(&network),
+                host: Arc::clone(&host),
+            };
+            file.take(text, &mut { position }, false)
+        };
+        let read = |file| String::from_utf8(net_line(&network, file)).unwrap();
+        let v4 = Net::IcmpRatelimit(false);
+        let v6 = Net::IcmpRatelimit(true);
+        assert_eq!(read(v4), "1000\n");
+        assert_eq!(read(v6), "100\n");
+        assert_eq!(read(Net::IcmpRatemask), "6168\n");
+        assert_eq!(read(Net::IcmpPerSecond), "1000\n");
+        assert_eq!(read(Net::IcmpBurst), "50\n");
+        // Milliseconds as ticks: the magnitude's 32 low bits, `EINVAL` past
+        // `INT_MAX`; a negative one reads back as an unsigned word.
+        assert_eq!(write(v4, b"250\n", 0), Ok(4));
+        assert_eq!(read(v4), "250\n");
+        assert_eq!(read(v6), "100\n");
+        assert_eq!(write(v6, b"4294967297", 0), Ok(10));
+        assert_eq!(read(v6), "1\n");
+        for bad in [&b"2147483648"[..], b"-2147483648", b"x", b""] {
+            assert_eq!(write(v4, bad, 0), Err(Errno::EINVAL), "{bad:?}");
+        }
+        assert_eq!(write(v4, b"-5", 0), Ok(2));
+        assert_eq!(read(v4), "-18446744069414584325\n");
+        // Past the start, nothing is set.
+        assert_eq!(write(v4, b"7", 1), Ok(1));
+        assert_eq!(read(v4), "-18446744069414584325\n");
+        // The mask takes any `int`, the rate and burst 0 or more.
+        assert_eq!(write(Net::IcmpRatemask, b"-1", 0), Ok(2));
+        assert_eq!(read(Net::IcmpRatemask), "-1\n");
+        for file in [Net::IcmpPerSecond, Net::IcmpBurst] {
+            assert_eq!(write(file, b"-1", 0), Err(Errno::EINVAL));
+            assert_eq!(write(file, b"0 ", 0), Ok(2));
+            assert_eq!(read(file), "0\n");
+        }
+        // IPv6's mask: runs of bits, read and written as Linux lists them.
+        let mask = Net::IcmpRatemask6;
+        assert_eq!(read(mask), "0-1,3-127\n");
+        assert_eq!(write(mask, b"1-3,5\n", 0), Ok(6));
+        assert_eq!(read(mask), "1-3,5\n");
+        // Past the start, what it names is added.
+        assert_eq!(write(mask, b"0x10", 6), Ok(4));
+        assert_eq!(read(mask), "1-3,5,16\n");
+        for bad in [&b"256"[..], b"3-1", b"1 ", b"-1", b"1-", b"x", b"2,,3"] {
+            assert_eq!(write(mask, bad, 0), Err(Errno::EINVAL), "{bad:?}");
+        }
+        assert_eq!(read(mask), "1-3,5,16\n");
+        assert_eq!(write(mask, b"\n\n0-255\n", 0), Ok(8));
+        assert_eq!(read(mask), "0-255\n");
+        assert_eq!(write(mask, b"\n", 0), Ok(1));
+        assert_eq!(read(mask), "\n");
+        // Of a write past a page less one byte, as much as ends where a
+        // number does.
+        let mut long = b"1,".repeat(2047);
+        long.extend_from_slice(b"200,7");
+        assert_eq!(write(mask, &long, 0), Ok(4094));
+        assert_eq!(read(mask), "1\n");
+        let other = crate::inet::Network::isolated(crate::users::first());
+        assert_eq!(net_line(&other, Net::IcmpBurst), b"50\n");
+        assert_eq!(
+            lookup(b"/proc/sys/net/ipv6/icmp/ratelimit", Some(&network)),
+            Some(Entry::Net(v6))
         );
     }
 

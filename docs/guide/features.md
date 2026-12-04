@@ -3804,7 +3804,8 @@ kernel.
     filtering). There it is a connection to the listener of that address
     and port, or a datagram for its socket, as on the loopback; a port
     nobody listens on answers with a reset (`ECONNREFUSED`), and a UDP
-    port nobody has with ICMP's port unreachable, which a connected socket
+    port nobody has with ICMP's port unreachable, as many as the peer's
+    limits let go (`/proc/sys/net`, below), which a connected socket
     learns of. Answers come back only where the peer's namespace routes
     the source out through an end whose peer is this one's, which takes
     them in there. To a destination nobody answers ARP for, a connection fails with
@@ -5751,7 +5752,9 @@ kernel.
   `hop_limit`, `ipv4/fib_multipath_hash_seed`,
   `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
   `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
-  `ipv4/ip_default_ttl` and `ipv6/auto_flowlabels`. They and their
+  `ipv4/ip_default_ttl` and `ipv6/auto_flowlabels`, and ICMP's limits:
+  `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
+  `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
   directories belong to the root of the user namespace that owns the
   network namespace; the files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
@@ -5811,6 +5814,33 @@ kernel.
     metric (`ip6_dst_hoplimit`), a new device takes
     `default`'s, and `all`'s, which changes no device's, is what an
     unconnected socket's `IPV6_UNICAST_HOPS` reads.
+  - ICMP's limits hold back the errors a namespace sends out through a
+    veth end of the types their mask names (`icmp_send`, `icmp6_send`): the
+    port unreachable of a datagram to a closed port, and the host
+    unreachable (ICMPv6's address unreachable) of one whose neighbour gave
+    up, which IPv6 sends for each fragment still waiting and IPv4 for a
+    first one alone. Once the namespace's credits run out, a fiftieth of a
+    second on they are filled at `icmp_msgs_per_sec` (1000) a second, for a
+    second at most, up to `icmp_msgs_burst` (50), and each error that goes
+    takes none, one or two of them at random (`icmp_global_allow`,
+    `icmp_global_consume`). An error to an address not the namespace's own
+    takes as well from that address's bucket of its family, which lets six
+    go at once and then one each `icmp_ratelimit` (1000 milliseconds) or
+    IPv6's `icmp/ratelimit` (100), with 0 for no such limit
+    (`inet_peer_xrlim_allow`). One that tells of a packet that came in
+    through the loopback always goes. `icmp_ratemask` names the IPv4 types
+    limited, bit by bit, 0x1818 in a new namespace (destination
+    unreachable, source quench, time exceeded and parameter problem; never
+    fragmentation needed), and IPv6's `icmp/ratemask` the ICMPv6 types,
+    `0-1,3-127` (every error but packet too big), read and written as runs
+    of bits (`proc_do_large_bitmap`: a write past the start adds to them).
+    The two times are kept as the ticks of a kernel of 1000 a second
+    (`proc_dointvec_ms_jiffies`: the magnitude written cut to 32 bits,
+    `EINVAL` past `INT_MAX`, and a negative one read back as its low 32
+    bits negated in 64), and `icmp_msgs_per_sec` and `icmp_msgs_burst`
+    take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
+    kernel's, defaults; Linux master's are 10000 for both of the
+    namespace's.
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 

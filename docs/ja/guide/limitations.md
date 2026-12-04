@@ -138,8 +138,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   拒みます（[設計判断](../design/decisions)）。
 - **デバイスのカウンタの一部**：`/proc/net/dev` とリンクの `IFLA_STATS64`、`IFLA_STATS` が
   数えるのは、UDP のデータグラム、ICMP の port unreachable、ARP、近隣探索の要請とその答え、TCP のセグメントだけです（[機能](./features) を参照）。
-  ICMP の port unreachable は、閉じたポートへのデータグラムのたびに送って数えます。Linux では
-  送る数を制限します（`icmp_ratelimit`、`icmp_msgs_per_sec`、veth のペアの相手ごと）。
   待ち受けのキューが満杯で捨てられる SYN と、何も答えない SYN、その再送は数えません。接続そのものの
   再送（送り直す SYN-ACK を含む）は数えます。待ち受けが答えた後のハンドシェイクも、後で要求が
   捨てられるかどうかにかかわらず数えます。IPv6 が自分から送る MLD の
@@ -1377,11 +1375,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   エニーキャストのアドレスの経路（`RTN_ANYCAST`）を飛ばしますが、Linux は見つけます。その
   アドレスの検索（`RTM_GETROUTE`）はその接頭辞の経路を返し、そこへのパケットはその経路の
   とおりに出ていきますが、Linux は受け取ります。Linux の master のリンク層のグループ
-  （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。ICMP の port unreachable の頻度を
-  抑えないので（`icmpv4_xrlim_allow`、`icmpv6_xrlim_allow`）、相手の閉じたポートへのデータグラムのたびに、
-  接続したソケットの次の送信は `ECONNREFUSED` になり、`IP_RECVERR` か `IPV6_RECVERR` が
-  あればエラーを積みます。近隣があきらめるまで待ったデータグラムごとの host unreachable も
-  抑えません（`icmp_global_allow`）。
+  （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。近隣を待つ間に
+  ソケットが閉じられ、その近隣があきらめたデータグラムの host unreachable は、名前空間の ICMP の
+  クレジットを使いません（`icmp_global_consume`）。Linux はそれでも送り、使います。
   組を通る接続は、端が
   落ちても、消えても、移っても、使っていたアドレスや経路が消えても続きます。Linux では
   パケットが止まります。ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect

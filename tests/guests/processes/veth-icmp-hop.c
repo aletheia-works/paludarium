@@ -803,10 +803,10 @@ static void forget4(int fd, int index, const char *ip, const char *label) {
    fragments, each dropped on its own: one whose first fragments went still
    sends the rest as its neighbour resolves, which va counts, and never
    comes. */
-/* The packets va has sent, from /proc/net/dev. */
-static long va_sent(void) {
+/* The field `field` (from 0) of va's line of /proc/net/dev. */
+static long va_stat(int field) {
     char line[512];
-    long sent = -1;
+    long value = -1;
     FILE *f = fopen("/proc/net/dev", "r");
     while (f && fgets(line, sizeof line, f)) {
         char name[32];
@@ -814,11 +814,13 @@ static long va_sent(void) {
         if (sscanf(line, " %31[^:]: %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", name, &n[0], &n[1], &n[2],
                    &n[3], &n[4], &n[5], &n[6], &n[7], &n[8], &n[9]) == 11 &&
             !strcmp(name, "va"))
-            sent = n[9];
+            value = n[field];
     }
     if (f) fclose(f);
-    return sent;
+    return value;
 }
+/* The packets va has sent. */
+static long va_sent(void) { return va_stat(9); }
 static void burst(int ctl, int far, int r, const char *ip, size_t len, int count) {
     static unsigned char payload[3000];
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -956,7 +958,83 @@ static int unreachable_rows(void) {
     return 0;
 }
 
+/* veth-icmp-limit: ICMP's port unreachable from a namespace goes to one
+   address six at once, then one a second (icmp_ratelimit, 1000 ms by
+   default; inet_peer_xrlim_allow), as va counts the errors it takes in
+   (/proc/net/dev). With icmp_ratelimit 0 the namespace's credits alone
+   hold them back (icmp_msgs_burst, 50, each error taking up to two), which
+   these errors stay under; with icmp_ratemask 0 nothing does. Each end
+   knows the other's link address and IPv6 is off, so that nothing else
+   comes in. */
+static void closed_port(int s, int count, const char *label) {
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "10.0.0.2", &to.sin_addr);
+    long before = va_stat(1);
+    int sent = 0;
+    for (int i = 0; i < count; i++)
+        if (sendto(s, "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1) sent++;
+    usleep(100000);
+    printf("%s: %d sent, va took %ld\n", label, sent, va_stat(1) - before);
+}
+static void show(const char *path) {
+    char value[64] = "";
+    int fd = open(path, O_RDONLY);
+    long n = result(fd < 0 ? fd : read(fd, value, sizeof value - 1));
+    if (n > 0) value[n] = 0;
+    printf("%s: %s", path, n > 0 ? value : "(none)\n");
+    if (fd >= 0) close(fd);
+}
+static int limit_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    int far_events = route_socket(1);
+    int far_ns = open("/proc/self/ns/net", O_RDONLY);
+    sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    show("/proc/sys/net/ipv4/icmp_msgs_burst");
+    show("/proc/sys/net/ipv4/icmp_msgs_per_sec");
+    show("/proc/sys/net/ipv4/icmp_ratelimit");
+    show("/proc/sys/net/ipv4/icmp_ratemask");
+    show("/proc/sys/net/ipv6/icmp/ratelimit");
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
+    address4(ctl, VA, "10.0.0.1", 24, "add va's address");
+    address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    neighbour4(ctl, VA, "10.0.0.2", 0x0b, "vb's link address on va");
+    neighbour4(far, VB, "10.0.0.1", 0x0a, "va's link address on vb");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    closed_port(s, 10, "10 to a closed port");
+    sleep(1);
+    closed_port(s, 3, "a second later, 3 more");
+    printf("setns=%ld\n", result(setns(far_ns, CLONE_NEWNET)));
+    sysctl("/proc/sys/net/ipv4/icmp_ratelimit", "0");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    closed_port(s, 10, "icmp_ratelimit 0: 10 more");
+    printf("setns=%ld\n", result(setns(far_ns, CLONE_NEWNET)));
+    sysctl("/proc/sys/net/ipv4/icmp_ratelimit", "1000");
+    sysctl("/proc/sys/net/ipv4/icmp_ratemask", "0");
+    show("/proc/sys/net/ipv4/icmp_ratelimit");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    closed_port(s, 10, "icmp_ratemask 0: 10 more");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-icmp-limit")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return limit_rows();
+    }
     if (argc >= 2 && !strcmp(argv[1], "veth-unreachable")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return unreachable_rows();
@@ -990,7 +1068,7 @@ int main(int argc, char **argv) {
     sysctl("/proc/sys/net/ipv4/conf/default/rp_filter", "0");
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
     sysctl("/proc/sys/net/ipv4/fib_multipath_hash_seed", "1");
-    /* Linux's alone: here no error is rate limited. */
+    /* No error is rate limited. */
     file("/proc/sys/net/ipv4/icmp_ratemask", "0");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     make_pair(ctl, VC, "vc", VD, "vd", 0x0c);

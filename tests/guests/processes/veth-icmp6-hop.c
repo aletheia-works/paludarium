@@ -18,8 +18,7 @@
    router is solicited, each neighbour is permanent and, a while after the
    links come up, their group reports are done. No flow label is made up
    (auto_flowlabels 0) but in the last rounds, and no error is rate
-   limited (icmp's ratemask); Linux alone has that and
-   router_solicitations. In the last rounds each datagram carries the
+   limited (icmp's ratemask); Linux alone has router_solicitations. In the last rounds each datagram carries the
    auto flow label of its flow's random hash (auto_flowlabels 1, as a
    namespace starts), which policy 0 hashes, and policy 3 with the field:
    so the ports' errors take both hops, as a port's take one each time.
@@ -709,10 +708,10 @@ static void arrived(int t, const char *label) {
    fragments, each dropped on its own: one whose first fragments went still
    sends the rest as its neighbour resolves, which va counts, and never
    comes. */
-/* The packets va has sent, from /proc/net/dev. */
-static long va_sent(void) {
+/* The field `field` (from 0) of va's line of /proc/net/dev. */
+static long va_stat(int field) {
     char line[512];
-    long sent = -1;
+    long value = -1;
     FILE *f = fopen("/proc/net/dev", "r");
     while (f && fgets(line, sizeof line, f)) {
         char name[32];
@@ -720,11 +719,13 @@ static long va_sent(void) {
         if (sscanf(line, " %31[^:]: %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", name, &n[0], &n[1], &n[2],
                    &n[3], &n[4], &n[5], &n[6], &n[7], &n[8], &n[9]) == 11 &&
             !strcmp(name, "va"))
-            sent = n[9];
+            value = n[field];
     }
     if (f) fclose(f);
-    return sent;
+    return value;
 }
+/* The packets va has sent. */
+static long va_sent(void) { return va_stat(9); }
 static void burst(int ctl, int far, int r, const char *ip, size_t len, int count) {
     static unsigned char payload[3000];
     int s = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -844,7 +845,83 @@ static int unreachable_rows(void) {
     return 0;
 }
 
+/* veth-icmp6-limit: ICMPv6's port unreachable from a namespace goes to one
+   address six at once, then one each icmp/ratelimit (100 ms by default;
+   inet_peer_xrlim_allow), up to six again a second later, as va counts
+   the errors it takes in
+   (/proc/net/dev). With icmp/ratelimit 0 the namespace's credits alone
+   hold them back (icmp_msgs_burst, 50, each error taking up to two),
+   which these errors stay under; with a ratemask that leaves out port
+   unreachable's type (1), nothing does. Each end knows the other's link
+   address, nothing checks for duplicates, and the links' group reports
+   are done first, so that nothing else comes in. */
+static void closed_port(int s, int count, const char *label) {
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8::2", &to.sin6_addr);
+    long before = va_stat(1);
+    int sent = 0;
+    for (int i = 0; i < count; i++)
+        if (sendto(s, "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1) sent++;
+    usleep(100000);
+    printf("%s: %d sent, va took %ld\n", label, sent, va_stat(1) - before);
+}
+static void show(const char *path) {
+    char value[64] = "";
+    int fd = open(path, O_RDONLY);
+    long n = result(fd < 0 ? fd : read(fd, value, sizeof value - 1));
+    if (n > 0) value[n] = 0;
+    printf("%s: %s", path, n > 0 ? value : "(none)\n");
+    if (fd >= 0) close(fd);
+}
+static int limit_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    quiet();
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    int far_ns = open("/proc/self/ns/net", O_RDONLY);
+    quiet();
+    show("/proc/sys/net/ipv6/icmp/ratelimit");
+    show("/proc/sys/net/ipv6/icmp/ratemask");
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_carrier(VA, 1, "va's carrier");
+    address6(ctl, VA, "2001:db8::1", 64, "add va's address");
+    address6(far, VB, "2001:db8::2", 64, "add vb's address");
+    neighbour6(ctl, VA, "2001:db8::2", 0x0b, "va's neighbour");
+    neighbour6(far, VB, "2001:db8::1", 0x0a, "vb's neighbour");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    /* The links' group reports are done in a few seconds. */
+    struct timespec reports = {3, 0};
+    nanosleep(&reports, NULL);
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    closed_port(s, 10, "10 to a closed port");
+    sleep(1);
+    closed_port(s, 3, "a second later, 3 more");
+    printf("setns=%ld\n", result(setns(far_ns, CLONE_NEWNET)));
+    sysctl("/proc/sys/net/ipv6/icmp/ratelimit", "0");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    closed_port(s, 10, "ratelimit 0: 10 more");
+    printf("setns=%ld\n", result(setns(far_ns, CLONE_NEWNET)));
+    sysctl("/proc/sys/net/ipv6/icmp/ratelimit", "100");
+    sysctl("/proc/sys/net/ipv6/icmp/ratemask", "0,2-255");
+    show("/proc/sys/net/ipv6/icmp/ratemask");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+    closed_port(s, 10, "ratemask 0,2-255: 10 more");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-icmp6-limit")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return limit_rows();
+    }
     if (argc >= 2 && !strcmp(argv[1], "veth-unreachable6")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return unreachable_rows();
@@ -865,7 +942,7 @@ int main(int argc, char **argv) {
     int ns = open("/proc/self/ns/net", O_RDONLY);
     quiet();
     sysctl("/proc/sys/net/ipv4/fib_multipath_hash_seed", "1");
-    /* Linux's alone: here no error is rate limited. */
+    /* No error is rate limited. */
     file("/proc/sys/net/ipv6/icmp/ratemask", "0");
     make_pair(ctl, VA, "va", VB, "vb", 0x0a);
     make_pair(ctl, VC, "vc", VD, "vd", 0x0c);

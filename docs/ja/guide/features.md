@@ -3225,8 +3225,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     （`fib_validate_source`。逆経路フィルタも使います）に、相手の名前空間に着きます。
     そこではループバックと同じく、そのアドレスとポートで待ち受けるソケットへの接続、または
     そのソケットへのデータグラムです。待ち受けのないポートはリセットで答え
-    （`ECONNREFUSED`）、ソケットのない UDP のポートは ICMP の port unreachable で答え、
-    接続したソケットはそれを知ります。答えが戻るのは、相手の名前空間が送り元への経路を、
+    （`ECONNREFUSED`）、ソケットのない UDP のポートは、相手の制限が通す分だけ ICMP の port
+    unreachable で答え（`/proc/sys/net`、後述）、接続したソケットはそれを知ります。答えが戻るのは、相手の名前空間が送り元への経路を、
     相手側がこの名前空間にある端から出し、こちらの端がそれを受け入れるときだけです。ARP に誰も答えない宛先への
     接続は、ARP があきらめる 3 秒後（1 秒おきの 3 回の問い合わせ、`mcast_probes`）に、
     ループバックを通る ICMP の host unreachable が伝える `EHOSTUNREACH` で失敗し
@@ -4863,7 +4863,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
   `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
-  `ipv6/auto_flowlabels` です。
+  `ipv6/auto_flowlabels`、ICMP の制限の `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
+  `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
   ファイルとディレクトリは、
   ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
   書き込みで開けるのは、root と、その名前空間への `CAP_NET_ADMIN` を持つものです
@@ -4914,6 +4915,26 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     出す IPv6 のパケットのホップ限度で（`ip6_dst_hoplimit`）、
     新しいデバイスは `default` のものを取ります。`all` のものはどのデバイスのものも変えず、
     接続していないソケットの `IPV6_UNICAST_HOPS` が読む値です。
+  - ICMP の制限は、名前空間が veth の端から送るエラーのうち、マスクが示す種類のものを抑えます
+    （`icmp_send`、`icmp6_send`）。閉じたポートへのデータグラムへの port unreachable と、近隣が
+    あきらめたデータグラムへの host unreachable（ICMPv6 では address unreachable）です。後者を
+    IPv6 はまだ待っている断片ごとに、IPv4 は最初の断片にだけ送ります。名前空間のクレジットが
+    尽きると、50 分の 1 秒たってから、たった時間（1 秒まで）の分だけ毎秒 `icmp_msgs_per_sec`
+    （1000）の割合で `icmp_msgs_burst`（50）まで足し、送るエラーはそれぞれ乱数で 0、1、2 を
+    使います（`icmp_global_allow`、`icmp_global_consume`）。名前空間自身のものでないアドレスへの
+    エラーは、そのアドレスのファミリーごとのバケツからも取ります。バケツは一度に 6 つ、その後は
+    `icmp_ratelimit`（1000 ミリ秒）、IPv6 では `icmp/ratelimit`（100 ミリ秒）ごとに 1 つを
+    通し、0 ならこの制限はありません（`inet_peer_xrlim_allow`）。ループバックから入ったパケットについての
+    エラーは常に送ります。`icmp_ratemask` は制限する IPv4 の種類をビットで示し、新しい名前空間
+    では 0x1818 です（destination unreachable、source quench、time exceeded、parameter
+    problem。fragmentation needed は制限しません）。IPv6 の `icmp/ratemask` は ICMPv6 の種類で
+    `0-1,3-127`（packet too big 以外のすべてのエラー）です。ビットの並びとして読み書きします
+    （`proc_do_large_bitmap`。先頭より後への書き込みは加えます）。二つの時間は 1 秒 1000 回の
+    ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`。書いた絶対値は 32 ビットに
+    切り、`INT_MAX` を超えれば `EINVAL`、負の値は下位 32 ビットを 64 ビットで符号反転して読み
+    返します）。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
+    （`proc_dointvec_minmax`）。これらは CI のカーネルである 7.0 の既定値で、Linux の master では
+    名前空間の二つとも 10000 です。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 

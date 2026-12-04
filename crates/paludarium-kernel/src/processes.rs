@@ -174,26 +174,38 @@ impl Entry {
 }
 
 /// A process's autogroup, as Linux's `struct autogroup`: numbered from 1 in
-/// the order they were made, of nice 0 until its `/proc/<pid>/autogroup` is
-/// written. A process's first one is its own, as a program a service
+/// the order the machine made them ([`Autogroups`]), of nice 0 until its
+/// `/proc/<pid>/autogroup` is written. A process's first one is its own, as a program a service
 /// manager's `setsid` started has.
 pub(crate) struct Autogroup {
     pub(crate) id: u64,
     nice: std::sync::atomic::AtomicI32,
 }
 impl Autogroup {
-    fn new() -> Arc<Self> {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        Arc::new(Self {
-            id: MADE.fetch_add(1, Ordering::Relaxed) + 1,
-            nice: std::sync::atomic::AtomicI32::new(0),
-        })
-    }
     pub(crate) fn nice(&self) -> i32 {
         self.nice.load(Ordering::SeqCst)
     }
     pub(crate) fn set_nice(&self, nice: i32) {
         self.nice.store(nice, Ordering::SeqCst);
+    }
+}
+
+/// The machine's autogroups: how many it has made, which numbers the next,
+/// and when a write to a `/proc/<pid>/autogroup` last changed a nice value
+/// (Linux's `next` in `proc_sched_autogroup_set_nice`, less a tenth of a
+/// second), on the host's monotonic clock.
+#[derive(Default)]
+pub(crate) struct Autogroups {
+    made: AtomicU64,
+    pub(crate) last_change: Mutex<Option<u64>>,
+}
+impl Autogroups {
+    /// A new autogroup, numbered after the last one made.
+    fn make(&self) -> Arc<Autogroup> {
+        Arc::new(Autogroup {
+            id: self.made.fetch_add(1, Ordering::Relaxed) + 1,
+            nice: std::sync::atomic::AtomicI32::new(0),
+        })
     }
 }
 
@@ -434,6 +446,8 @@ pub struct Processes {
     reaped_times: Mutex<crate::proc::CpuTimes>,
     /// The same of what they counted on each CPU ([`crate::CpuCounts`]).
     reaped_counts: Mutex<Vec<crate::Counts>>,
+    /// The machine's autogroups.
+    pub(crate) autogroups: Autogroups,
 }
 impl Processes {
     pub(crate) fn new(group: Arc<ThreadGroup>) -> Self {
@@ -442,8 +456,11 @@ impl Processes {
             live: AtomicU64::new(1),
             max: AtomicU64::new(u64::MAX),
         });
+        let autogroups = Autogroups::default();
+        let first_autogroup = autogroups.make();
         Self {
             first: Arc::clone(&space),
+            autogroups,
             open_file_ceiling: AtomicU64::new(u64::MAX),
             serials: Arc::new(Mutex::new({
                 let mut serials = Serials {
@@ -505,7 +522,7 @@ impl Processes {
                     oom: (0, 0),
                     vfork: None,
                     terminal: None,
-                    autogroup: Autogroup::new(),
+                    autogroup: first_autogroup,
                     _task: TaskCharge(Arc::clone(&tasks)),
                     space,
                     held: false,
@@ -738,7 +755,7 @@ impl Processes {
                         DEFAULT_LIMITS,
                         (Dumpable::User, Default::default()),
                         (0, 0),
-                        (None, Autogroup::new()),
+                        (None, self.autogroups.make()),
                     )
                 },
                 |p| {
@@ -1131,7 +1148,7 @@ impl Processes {
         let old = [entry.sid, entry.pgid];
         (entry.sid, entry.pgid) = (caller, caller);
         entry.terminal = None;
-        entry.autogroup = Autogroup::new();
+        entry.autogroup = self.autogroups.make();
         self.free_unused(&entries, &old);
         Ok(caller)
     }

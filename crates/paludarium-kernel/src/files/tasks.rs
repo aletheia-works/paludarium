@@ -1207,9 +1207,6 @@ fn autogroup(
 /// one that got this far, any process's, is `EAGAIN`. The file position
 /// stays where it was.
 fn autogroup_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
-    /// When the last write that got past the checks was, on the host's
-    /// monotonic clock, as Linux's `next` less a tenth of a second.
-    static LAST: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
     let (weak, which) = at_read(c.processes, task);
     let host = std::sync::Arc::clone(c.shared_host);
     Box::new(move |bytes, position| {
@@ -1236,7 +1233,10 @@ fn autogroup_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
             return Err(Errno::EPERM);
         }
         let clock = host.clock(paludarium_host::ClockId::Monotonic)?;
-        let mut last = LAST
+        let mut last = now
+            .processes
+            .autogroups
+            .last_change
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !capable(crate::credentials::CAP_SYS_ADMIN)

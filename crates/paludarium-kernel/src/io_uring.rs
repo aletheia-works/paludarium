@@ -71,6 +71,7 @@ mod futex;
 mod msg_ring;
 mod net;
 mod poll;
+mod query;
 mod region;
 mod register;
 mod resize;
@@ -4809,8 +4810,8 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// ring descriptors' registrations, the personalities, the restrictions,
 /// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
 /// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS`,
-/// `IORING_REGISTER_RESIZE_RINGS` and `IORING_REGISTER_MEM_REGION`; every
-/// other operation gives `EINVAL`.
+/// `IORING_REGISTER_RESIZE_RINGS`, `IORING_REGISTER_MEM_REGION` and
+/// `IORING_REGISTER_QUERY`; every other operation gives `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -4826,13 +4827,14 @@ fn register(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // Descriptor -1 names no ring (`io_uring_register_blind`): of what Linux
-    // takes there, only a task's restrictions are here.
+    // takes there, all but a task's BPF filters are here.
     if a[0] as u32 == u32::MAX {
         return match opcode {
             register::REGISTER_RESTRICTIONS => {
                 register::register_task_restrictions(c, a[2], a[3] as u32)
             }
             REGISTER_SEND_MSG_RING => msg_ring::register_send(c, a[2], a[3] as u32),
+            query::REGISTER_QUERY => query::query(c, a[2], a[3] as u32),
             _ => Err(Errno::EINVAL),
         };
     }
@@ -4928,6 +4930,7 @@ fn run_registration(
         clone::REGISTER_CLONE_BUFFERS => clone::clone_buffers(c, ring, a[2]),
         resize::REGISTER_RESIZE_RINGS => resize::resize_rings(c, ring, a[2]),
         region::REGISTER_MEM_REGION => region::register_mem_region(c, ring, a[2]),
+        query::REGISTER_QUERY => query::query(c, a[2], a[3] as u32),
         workers::REGISTER_IOWQ_AFF if a[2] == 0 || a[3] as u32 == 0 => Err(Errno::EINVAL),
         workers::REGISTER_IOWQ_AFF => workers::register_affinity(c, a[2], a[3] as u32),
         workers::UNREGISTER_IOWQ_AFF if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),

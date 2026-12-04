@@ -808,8 +808,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
   `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
   `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK`、
-  `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS`、`IORING_REGISTER_MEM_REGION`
-  だけです（ほかは `EINVAL`）。`IORING_REGISTER_MEM_REGION` は、master と違う 1 点で Linux 7.0
+  `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS`、`IORING_REGISTER_MEM_REGION`、
+  `IORING_REGISTER_QUERY` だけです（ほかは `EINVAL`）。`IORING_REGISTER_QUERY` は Linux 7.0 が
+  知っているものを答え、ここで `EINVAL` になる上のセットアップのフラグや、ここに登録のない
+  ゼロコピー受信も含みます。master と違うところでは 7.0 に従い、差分テストはそこを比べません。
+  答えの値もカーネルの版とビルドによるので比べず、カーネルが少なくとも 7.0 のものを知っている
+  ことだけを確かめます。ヘッダーの大きさが 1 ページを越えても全部を 0 にします。master は断ります
+  （`E2BIG`）。master の 4 つ目の対象（`IO_URING_QUERY_ZCRX_EVENT`）は `EOPNOTSUPP` です。
+  ゼロコピー受信の答えは、7.0 の登録のフラグ、features、補充リングのヘッダーの大きさです。`IORING_REGISTER_MEM_REGION` は、master と違う 1 点で Linux 7.0
   に従い、差分テストはそこを比べません。2²⁸ ページ以上のプログラムのメモリーの領域は、7.0 の
   `kvmalloc` がそのページの配列を断るので `ENOMEM` です。master の `io_pin_pages` は
   `EOVERFLOW` を返します。
@@ -829,8 +835,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
   猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。リングなし（記述子 -1）では
-  タスクの `IORING_REGISTER_RESTRICTIONS` と `IORING_REGISTER_SEND_MSG_RING` だけがあります。
-  `_QUERY` と `_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
+  タスクの `IORING_REGISTER_RESTRICTIONS`、`IORING_REGISTER_SEND_MSG_RING`、
+  `IORING_REGISTER_QUERY` だけがあります。`_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
   Linux 7.0 とテストを走らせるカーネルと同じく、リングなしの登録を制限しません。Linux master は
   許されていないものをそこで断ります（`EACCES`、4a93427e99a8）。テストを走らせるカーネルが
   追いつけば master に合わせます。`IORING_REGISTER_BUFFERS_UPDATE` は、差分テストを走らせる

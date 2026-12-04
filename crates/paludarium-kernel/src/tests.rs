@@ -9739,6 +9739,180 @@ mod io_uring {
         assert_eq!(mem_region(&mut f, c.fd, (0, 0), desc, page), enomem);
     }
 
+    const QUERY: u64 = 35;
+    const ERANGE: Errno = Errno(34);
+    const EOPNOTSUPP: Errno = Errno(95);
+
+    /// Writes a `struct io_uring_query_hdr` at `at`: the next header, the
+    /// data, the subject, the size, the result and a reserved word.
+    fn query_header(
+        f: &mut Fixture,
+        at: u64,
+        next: u64,
+        data: u64,
+        (op, size, result, resv): (u32, u32, i32, u32),
+    ) {
+        let mut h = [0u8; 40];
+        h[0..8].copy_from_slice(&next.to_le_bytes());
+        h[8..16].copy_from_slice(&data.to_le_bytes());
+        h[16..20].copy_from_slice(&op.to_le_bytes());
+        h[20..24].copy_from_slice(&size.to_le_bytes());
+        h[24..28].copy_from_slice(&result.to_le_bytes());
+        h[36..40].copy_from_slice(&resv.to_le_bytes());
+        f.mem.write(GuestAddr(at), &h).unwrap();
+    }
+
+    /// A header's result and size.
+    fn query_result(f: &Fixture, at: u64) -> (i32, u32) {
+        (u32_at(f, at + 24) as i32, u32_at(f, at + 20))
+    }
+
+    #[test]
+    fn queries_answer_what_linux_7_0_knows() {
+        let mut f = fixture();
+        let page = f.ret(9, &[0, 0x10000, 3, 0x22, u64::MAX, 0]);
+        let (hdr, data) = (page, page + 0x100);
+        let blind = u64::from(u32::MAX);
+        let mut opcodes = Vec::new();
+        for word in [65u32, 38] {
+            opcodes.extend_from_slice(&word.to_le_bytes());
+        }
+        for mask in [(1u64 << 18) - 1, (1 << 21) - 1, 0xff, 0x7f] {
+            opcodes.extend_from_slice(&mask.to_le_bytes());
+        }
+        opcodes.extend_from_slice(&3u32.to_le_bytes());
+        opcodes.extend_from_slice(&0u32.to_le_bytes());
+        // The whole answer, with a ring or without.
+        let r = ring(&mut f);
+        for fd in [blind, r.fd] {
+            f.mem.write(GuestAddr(data), &[0xaa; 48]).unwrap();
+            query_header(&mut f, hdr, 0, data, (0, 48, 0, 0));
+            assert_eq!(f.ret(427, &[fd, QUERY, hdr, 0]), 0);
+            assert_eq!(query_result(&f, hdr), (0, 48));
+            assert_eq!(bytes(&f, data, 48), opcodes);
+        }
+        // As much as the size holds, and zeros past the answer.
+        f.mem.write(GuestAddr(data), &[0xaa; 96]).unwrap();
+        query_header(&mut f, hdr, 0, data, (0, 16, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
+        assert_eq!(query_result(&f, hdr), (0, 16));
+        assert_eq!(bytes(&f, data, 17), [&opcodes[..16], &[0xaa]].concat());
+        query_header(&mut f, hdr, 0, data, (0, 64, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
+        assert_eq!(query_result(&f, hdr), (0, 48));
+        assert_eq!(
+            bytes(&f, data, 65),
+            [&opcodes[..], &[0; 16], &[0xaa]].concat()
+        );
+        // Zero-copy receive, and the rings' header.
+        let zcrx = [
+            &1u64.to_le_bytes()[..],
+            &1u64.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &8u32.to_le_bytes(),
+            &64u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
+        ]
+        .concat();
+        let scq = [&64u64.to_le_bytes()[..], &64u64.to_le_bytes()].concat();
+        for (op, answer) in [(1, zcrx), (2, scq)] {
+            f.mem.write(GuestAddr(data), &[0xaa; 48]).unwrap();
+            query_header(&mut f, hdr, 0, data, (op, 48, 0, 0));
+            assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
+            let len = answer.len();
+            assert_eq!(query_result(&f, hdr), (0, len as u32));
+            let zeros = vec![0; 48 - len];
+            assert_eq!(bytes(&f, data, 48), [&answer[..], &zeros[..]].concat());
+        }
+        // Linux 7.0 zeros the whole size, where master refuses more than a
+        // page (E2BIG).
+        f.mem.write(GuestAddr(data), &[0xaa; 0x3000]).unwrap();
+        query_header(&mut f, hdr, 0, data, (2, 0x2000, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
+        assert_eq!(query_result(&f, hdr), (0, 16));
+        assert!(bytes(&f, data + 16, 0x2000 - 16).iter().all(|&b| b == 0));
+        assert_eq!(bytes(&f, data + 0x2000, 1), [0xaa]);
+    }
+
+    #[test]
+    fn queries_check_their_headers_as_linux_7_0_does() {
+        let mut f = fixture();
+        let page = f.ret(9, &[0, 0x10000, 3, 0x22, u64::MAX, 0]);
+        let (hdr, data) = (page, page + 0x100);
+        let blind = u64::from(u32::MAX);
+        let (einval, efault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        assert_eq!(f.ret(427, &[blind, QUERY, 0, 0]), 0);
+        query_header(&mut f, hdr, 0, data, (0, 48, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 1]), einval);
+        assert_eq!(f.ret(427, &[blind, QUERY, 0x10, 0]), efault);
+        // A header's error is its result, and zeros its data; the next
+        // header is still read. Master's `IO_URING_QUERY_ZCRX_EVENT` (3) is
+        // unknown to 7.0.
+        let next = hdr + 0x40;
+        for (op, size, result, resv, e) in [
+            (3, 16, 0, 0, EOPNOTSUPP),
+            (u32::MAX, 16, 0, 0, EOPNOTSUPP),
+            (0, 16, 0, 1, Errno::EINVAL),
+            (0, 16, -1, 0, Errno::EINVAL),
+            (0, 0, 0, 0, Errno::EINVAL),
+        ] {
+            f.mem.write(GuestAddr(data), &[0xaa; 17]).unwrap();
+            query_header(&mut f, hdr, next, data, (op, size, result, resv));
+            query_header(&mut f, next, 0, data + 0x80, (2, 16, 0, 0));
+            assert_eq!(
+                f.ret(427, &[blind, QUERY, hdr, 0]),
+                0,
+                "{op} {size} {result} {resv}"
+            );
+            assert_eq!(query_result(&f, hdr), (-(e.0), 0));
+            let expect = if size == 0 {
+                [0xaa; 17].to_vec()
+            } else {
+                [&[0; 16][..], &[0xaa]].concat()
+            };
+            assert_eq!(bytes(&f, data, 17), expect);
+            assert_eq!(query_result(&f, next), (0, 16));
+        }
+        // An unknown subject's data is only written; a known one's is read
+        // first, and its header stays as it was.
+        let hole = f.ret(9, &[0, 4096, 0, 0x22, u64::MAX, 0]);
+        query_header(&mut f, hdr, 0, hole, (3, 0, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
+        assert_eq!(query_result(&f, hdr), (-(EOPNOTSUPP.0), 0));
+        query_header(&mut f, hdr, 0, hole, (3, 8, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), efault);
+        query_header(&mut f, hdr, 0, hole, (0, 48, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), efault);
+        assert_eq!(query_result(&f, hdr), (0, 48));
+        // Data it can read but not write.
+        let read_only = f.ret(9, &[0, 4096, 1, 0x22, u64::MAX, 0]);
+        query_header(&mut f, hdr, 0, read_only, (2, 16, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), efault);
+        assert_eq!(query_result(&f, hdr), (0, 16));
+    }
+
+    #[test]
+    fn queries_end_at_the_thousandth_header_as_linux_does() {
+        let mut f = fixture();
+        let headers = f.ret(9, &[0, 0x10000, 3, 0x22, u64::MAX, 0]);
+        let blind = u64::from(u32::MAX);
+        let chain = |f: &mut Fixture, n: u64| {
+            for i in 0..n {
+                let next = if i + 1 < n { headers + 40 * (i + 1) } else { 0 };
+                query_header(f, headers + 40 * i, next, 0, (3, 0, 0, 0));
+            }
+        };
+        chain(&mut f, 999);
+        assert_eq!(f.ret(427, &[blind, QUERY, headers, 0]), 0);
+        assert_eq!(query_result(&f, headers + 40 * 998), (-(EOPNOTSUPP.0), 0));
+        chain(&mut f, 1000);
+        assert_eq!(f.ret(427, &[blind, QUERY, headers, 0]), errno(ERANGE));
+        // A cycle.
+        query_header(&mut f, headers, headers, headers + 0x100, (2, 16, 0, 0));
+        assert_eq!(f.ret(427, &[blind, QUERY, headers, 0]), errno(ERANGE));
+    }
+
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.
     fn poll_add(data: u64, fd: u64, events: u32, flags: u32) -> [u8; 64] {
         let mut e = sqe(6, data);

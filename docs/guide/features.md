@@ -2710,6 +2710,29 @@ kernel.
     the struct's). The program's pages stay the region's whatever is
     mapped at their address later.
 
+- `IORING_REGISTER_QUERY` answers, with a ring or without (descriptor
+  -1), what Linux 7.0 knows, as its `io_query` does:
+  - It takes no count (`EINVAL`) and a chain of
+    `struct io_uring_query_hdr`, each read (`EFAULT`) and then the one its
+    `next_entry` names, until that is zero; the 1000th header ends the
+    chain with `ERANGE`, whether or not another follows.
+  - A header asks of the opcodes (`IO_URING_QUERY_OPCODES`), zero-copy
+    receive (`_ZCRX`) or the rings' header (`_SCQ`); another subject's
+    result is `EOPNOTSUPP`. A known subject's result is `EINVAL` if the
+    header's reserved words or result are not zero or it has no size;
+    else its data must be readable (`EFAULT`) and the result is 0.
+  - The data gets as much of the answer as its size holds, then zeros to
+    the end of its size, all zeros with an error (`EFAULT`); the header
+    gets back its result and the answer's bytes written (`EFAULT`).
+  - The answers are Linux 7.0's, as the ring's features are: 65 request
+    and 38 registration opcodes, the features, setup flags (`IORING_SETUP_IOPOLL`
+    to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and three
+    subjects; `ZCRX_REG_IMPORT`, `IORING_ZCRX_AREA_DMABUF`, two control
+    operations, `ZCRX_FEATURE_RX_PAGE_SIZE` and an 8-byte refill ring
+    header on a 64-byte line; and a 64-byte rings' header on a 64-byte
+    line. What this emulator does not take of them is in the
+    [limitations](./limitations).
+
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
   does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a

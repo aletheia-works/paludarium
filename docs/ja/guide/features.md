@@ -2302,6 +2302,26 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     オフセットだけを通します）。プログラムのページは、あとでそのアドレスに何を mapping しても
     領域のものです。
 
+- `IORING_REGISTER_QUERY` は、リングがあってもなくても（記述子 -1）、Linux 7.0 の `io_query`
+  と同じく、7.0 が知っているものを答えます。
+  - 数は取らず（`EINVAL`）、`struct io_uring_query_hdr` の連鎖を取ります。ヘッダーを 1 つずつ
+    読み（`EFAULT`）、その `next_entry` が指す次のヘッダーへ進み、それが 0 になると終わります。
+    1000 番目のヘッダーは、次があってもなくても、連鎖を `ERANGE` で終えます。
+  - ヘッダーは、オペコード（`IO_URING_QUERY_OPCODES`）、ゼロコピー受信（`_ZCRX`）、
+    リングのヘッダー（`_SCQ`）のどれかを尋ねます。ほかの対象の結果は `EOPNOTSUPP` です。
+    知っている対象では、ヘッダーの予約した語か結果が 0 でないか、大きさがなければ、結果は
+    `EINVAL` です。そうでなければデータが読めなければならず（`EFAULT`）、結果は 0 です。
+  - データには、その大きさに入るだけの答えを書き、大きさの終わりまで 0 を書きます。
+    エラーのときは全部 0 です（`EFAULT`）。ヘッダーには、結果と書いた答えのバイト数を書き
+    戻します（`EFAULT`）。
+  - 答えは、リングの features と同じく Linux 7.0 のものです。リクエストのオペコード 65 個と
+    登録のオペコード 38 個、7.0 が知っている features、セットアップのフラグ
+    （`IORING_SETUP_IOPOLL` から `_SQ_REWIND`）、enter のフラグ、`IOSQE_*` のフラグ、
+    対象 3 つ。`ZCRX_REG_IMPORT`、`IORING_ZCRX_AREA_DMABUF`、制御の操作 2 つ、
+    `ZCRX_FEATURE_RX_PAGE_SIZE`、64 バイトの行に置く 8 バイトの補充リングのヘッダー。
+    64 バイトの行に置く 64 バイトのリングのヘッダー。このエミュレーターが受け付けないものは
+    [制限](./limitations)にあります。
+
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
   なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。

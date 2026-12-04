@@ -1010,8 +1010,18 @@ verified.
   `IORING_REGISTER_EVENTFD`, `_EVENTFD_ASYNC`, `IORING_UNREGISTER_EVENTFD`,
   `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
   `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
-  `IORING_REGISTER_CLONE_BUFFERS`, `IORING_REGISTER_RESIZE_RINGS` and
-  `IORING_REGISTER_MEM_REGION` (the others give `EINVAL`).
+  `IORING_REGISTER_CLONE_BUFFERS`, `IORING_REGISTER_RESIZE_RINGS`,
+  `IORING_REGISTER_MEM_REGION` and `IORING_REGISTER_QUERY` (the others
+  give `EINVAL`). `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
+  including the setup flags above that give `EINVAL` here and zero-copy
+  receive, which has no registration here. It follows 7.0 where master
+  differs, which the differential tests do not compare, nor the answers'
+  values, which depend on the kernel's version and build (they check only
+  that the kernel knows at least 7.0's): a header's size past a page is
+  zeroed whole, where master refuses it (`E2BIG`); master's fourth subject
+  (`IO_URING_QUERY_ZCRX_EVENT`) is `EOPNOTSUPP`; and the zero-copy receive
+  answer has 7.0's registration flags, features and refill ring header
+  size.
   `IORING_REGISTER_MEM_REGION` follows Linux 7.0 in one point where master
   differs, which the differential tests do not compare: a region of the
   program's memory of 2²⁸ pages or more is `ENOMEM`, as 7.0's `kvmalloc`
@@ -1036,9 +1046,9 @@ verified.
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
   an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor
-  -1), only a task's `IORING_REGISTER_RESTRICTIONS` and
-  `IORING_REGISTER_SEND_MSG_RING` are there: `_QUERY` and `_BPF_FILTER`
-  give `EINVAL`, and a task's restrictions have
+  -1), only a task's `IORING_REGISTER_RESTRICTIONS`,
+  `IORING_REGISTER_SEND_MSG_RING` and `IORING_REGISTER_QUERY` are there:
+  `_BPF_FILTER` gives `EINVAL`, and a task's restrictions have
   no BPF filters. Those restrictions do not limit the registrations without
   a ring, as on Linux 7.0 and the test runners' kernel; Linux master
   refuses the ones they do not allow there (`EACCES`, 4a93427e99a8). This

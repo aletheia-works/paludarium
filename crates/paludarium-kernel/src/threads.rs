@@ -1302,7 +1302,12 @@ impl ThreadGroup {
     }
     /// `prepare_signal` of signal `number`, sent to `sent`: a stop signal
     /// takes the pending SIGCONTs away, and SIGCONT the stop signals. Whether
-    /// it is queued, not if it is ignored (`sig_ignored`).
+    /// it is queued, not if it is ignored (`sig_ignored`): the init of a
+    /// nested PID namespace ignores one it has no handler for, as
+    /// `sig_task_ignored` does with SIGNAL_UNKILLABLE, whoever sends it (a
+    /// CPU timer's too). SIGKILL and SIGSTOP pass here, as the kernel's own
+    /// are forced; a sender inside the namespace drops them first
+    /// ([`Self::drops_as_init`]).
     fn prepare(&self, number: i32, sent: Sent) -> bool {
         if !(1..=64).contains(&number) {
             return true;
@@ -1318,7 +1323,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .map_or(0, |action| action.handler);
-        let ignored = signals::ignores(handler, number, false);
+        let ignored = signals::ignores(handler, number, self.targets.unkillable());
         if number == 18 && self.stopped.swap(false, Ordering::SeqCst) {
             self.targets.resume();
             self.inbox_of_process().passed_on();

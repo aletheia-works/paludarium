@@ -988,6 +988,45 @@ fn a_waiting_thread_sees_a_handler_set_after_it_began_waiting() {
     assert!(signals::next_pending(&waiter, true).is_some());
 }
 #[test]
+fn the_init_of_a_nested_pid_namespace_drops_a_kernel_signal_it_has_no_handler_for() {
+    let taken = |group: &ThreadGroup, number: i32| {
+        group
+            .send_process_signal(signals::PendingSignal::user(number, 128))
+            .unwrap();
+        let mut state = ThreadState::default();
+        group.drain_process(&mut state);
+        state.pending.iter().any(|s| s.number == number)
+    };
+    let group = ThreadGroup::default();
+    group.set_unkillable();
+    let inbox = Arc::new(SignalInbox::default());
+    group.set_process_inbox(Arc::clone(&inbox));
+    group.register(1, Arc::clone(&inbox));
+    // A CPU timer's SIGPROF, with no handler, goes as it is sent, so that no
+    // wait of the init's sees it.
+    assert!(!taken(&group, 27));
+    // With a handler it comes.
+    group.set_action(
+        27,
+        SignalAction {
+            handler: 0x1000,
+            ..SignalAction::default()
+        },
+    );
+    assert!(taken(&group, 27));
+    // So does one the init blocks, which it drops when it takes it.
+    inbox.tif().set_blocked(signals::bit(26));
+    group
+        .send_process_signal(signals::PendingSignal::user(26, 128))
+        .unwrap();
+    let mut state = ThreadState {
+        signal_mask: signals::bit(26),
+        ..ThreadState::default()
+    };
+    group.drain_process(&mut state);
+    assert!(group.process_pending_set().0 & signals::bit(26) != 0);
+}
+#[test]
 fn every_thread_learns_of_a_process_signal_another_took() {
     let group = ThreadGroup::default();
     // What is sent here comes from outside the emulator, ignored or not.

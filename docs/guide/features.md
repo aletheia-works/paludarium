@@ -3449,7 +3449,9 @@ kernel.
   freed, even when it is handed out again.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
-  `SIGNAL_UNKILLABLE`); a fault still ends it. One it blocked as it came and
+  `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
+  goes as it is sent, whoever sends it (a CPU timer's `SIGPROF` too), and
+  so ends no wait. One it blocked as it came and
   then lets through, for good or for a wait's mask, ends the wait and goes:
   a call that runs again when no handler runs does so (`ppoll` and
   `pselect6` wait on), and `epoll_pwait` gives `EINTR`. Orphans of the

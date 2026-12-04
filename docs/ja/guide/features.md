@@ -2328,6 +2328,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     64 バイトの行に置く 64 バイトのリングのヘッダー。このエミュレーターが受け付けないものは
     [制限](./limitations)にあります。
 
+- `IORING_REGISTER_NAPI` と `IORING_UNREGISTER_NAPI` は、Linux 7.0 の `io_register_napi` と
+  `io_unregister_napi` と同じく、リングの busy poll の設定を保ちます（ここでは待ちがデバイスを
+  poll することはありません。[制限](./limitations)を見てください）。
+  - どちらも引数を 1 つ取り（`EINVAL`）、それは `struct io_uring_napi` で、登録には必要です。
+    その詰め物と予約した語は 0 でなければなりません（`EINVAL`）。
+  - 登録は、まず前の設定を引数に書き戻します（`EFAULT`）。busy poll の時間、優先するかどうか、
+    追跡で、追跡がなければ 255 です。それから `IO_URING_NAPI_REGISTER_OP` は、動的か静的な追跡
+    （ほかは `EINVAL`）、busy poll の時間、優先するかどうかを取り、ID を忘れます。
+    `IO_URING_NAPI_STATIC_ADD_ID` と `_DEL_ID` には、静的な追跡と、カーネルの CPU の番号より
+    後の ID が要ります（`EINVAL`）。すでにある ID を足すと `EEXIST`、ない ID を除くと `ENOENT`
+    です。ほかの操作は `EINVAL` です。
+  - 登録の解除は、引数が 0 でなければ時間と優先するかどうかを書き戻し（`EFAULT`）、それから
+    それらを消して追跡を止めます。
+
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
   なく（`EBUSY`）、記述子（`EFAULT`）は開いていて（`EBADF`）eventfd です（`EINVAL`）。

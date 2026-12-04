@@ -2741,6 +2741,24 @@ kernel.
     line. What this emulator does not take of them is in the
     [limitations](./limitations).
 
+- `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI` keep a ring's
+  busy-poll settings as Linux 7.0's `io_register_napi` and
+  `io_unregister_napi` do (no wait here polls a device; see the
+  [limitations](./limitations)):
+  - Each takes one argument (`EINVAL`), a `struct io_uring_napi`, which
+    registering needs. Its padding and reserved word must be zero
+    (`EINVAL`).
+  - Registering first writes the settings before it back into the
+    argument (`EFAULT`): the busy-poll time, the preference and the
+    tracking, 255 when none. Then `IO_URING_NAPI_REGISTER_OP` takes dynamic
+    or static tracking (else `EINVAL`), the busy-poll time and the
+    preference, and forgets the IDs. `IO_URING_NAPI_STATIC_ADD_ID` and
+    `_DEL_ID` need static tracking and an ID past the kernel's CPUs
+    (`EINVAL`); adding one already there is `EEXIST`, removing one not
+    there `ENOENT`. Another operation is `EINVAL`.
+  - Unregistering writes back the time and preference, unless the
+    argument is 0 (`EFAULT`), then clears them and stops the tracking.
+
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
   does: one argument (`EINVAL`), none registered yet (`EBUSY`), then a

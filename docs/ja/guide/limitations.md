@@ -810,7 +810,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
   `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK`、
   `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS`、`IORING_REGISTER_MEM_REGION`、
-  `IORING_REGISTER_QUERY` だけです（ほかは `EINVAL`）。`IORING_REGISTER_QUERY` は Linux 7.0 が
+  `IORING_REGISTER_QUERY`、`IORING_REGISTER_NAPI`、`IORING_UNREGISTER_NAPI` だけです（ほかは
+  `EINVAL`）。ここには NAPI デバイスがないので、busy poll の設定はどの待ちも変えません。リングの
+  busy poll の時間は 0 で始まります。Linux は `net.core.busy_poll` で始めますが、それはここに
+  ありません。NAPI ID は、Ubuntu の x86-64 の `NR_CPUS` である 8192 より後でなければなりません。
+  `CONFIG_NET_RX_BUSY_POLL` のないカーネルは `EOPNOTSUPP` を返します。最初の時間とこの境界は
+  システムによるので、差分テストは比べません。master と違うところでは Linux 7.0 に従い、差分
+  テストはそこを比べません。10 ms を越える busy poll の時間はそのまま保ちます。master は 10 ms
+  に切り詰めます。`IORING_REGISTER_QUERY` は Linux 7.0 が
   知っているものを答え、ここで `EINVAL` になる上のセットアップのフラグや、ここに登録のない
   ゼロコピー受信も含みます。master と違うところでは 7.0 に従い、差分テストはそこを比べません。
   答えの値もカーネルの版とビルドによるので比べず、カーネルが少なくとも 7.0 のものを知っている

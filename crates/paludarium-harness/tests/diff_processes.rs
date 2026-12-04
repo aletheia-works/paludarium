@@ -1362,6 +1362,7 @@ mod linux {
         uring_large_entries => ("uring-large-entries", "uring-large"),
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
+        uring_napi => ("uring-napi", "uring-napi"),
         uring_query => ("uring-query", "uring-query"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_region => ("uring-region", "uring-region"),

@@ -69,6 +69,7 @@ mod clone;
 mod fs;
 mod futex;
 mod msg_ring;
+mod napi;
 mod net;
 mod poll;
 mod query;
@@ -483,6 +484,8 @@ pub(crate) struct Ring {
     /// Its region, once `IORING_REGISTER_MEM_REGION` registered it
     /// (`ctx->param_region`).
     param_region: Mutex<Option<Arc<region::ParamRegion>>>,
+    /// Its busy-poll settings (`IORING_REGISTER_NAPI`).
+    napi: Mutex<napi::Napi>,
     /// The task work of an `IORING_SETUP_DEFER_TASKRUN` ring, which only
     /// its waits run (`ctx->work_list`).
     local: Mutex<VecDeque<Deferred>>,
@@ -4309,6 +4312,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         files: Mutex::default(),
         buffer_lists: Mutex::default(),
         param_region: Mutex::default(),
+        napi: Mutex::default(),
         local: Mutex::default(),
         cancels: Mutex::default(),
         timeouts: Mutex::default(),
@@ -4810,8 +4814,10 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// ring descriptors' registrations, the personalities, the restrictions,
 /// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
 /// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS`,
-/// `IORING_REGISTER_RESIZE_RINGS`, `IORING_REGISTER_MEM_REGION` and
-/// `IORING_REGISTER_QUERY`; every other operation gives `EINVAL`.
+/// `IORING_REGISTER_RESIZE_RINGS`, `IORING_REGISTER_MEM_REGION`,
+/// `IORING_REGISTER_QUERY` and the busy-poll settings
+/// (`IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI`); every other
+/// operation gives `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -4931,6 +4937,10 @@ fn run_registration(
         resize::REGISTER_RESIZE_RINGS => resize::resize_rings(c, ring, a[2]),
         region::REGISTER_MEM_REGION => region::register_mem_region(c, ring, a[2]),
         query::REGISTER_QUERY => query::query(c, a[2], a[3] as u32),
+        napi::REGISTER_NAPI if a[2] == 0 || a[3] as u32 != 1 => Err(Errno::EINVAL),
+        napi::REGISTER_NAPI => napi::register(c, ring, a[2]),
+        napi::UNREGISTER_NAPI if a[3] as u32 != 1 => Err(Errno::EINVAL),
+        napi::UNREGISTER_NAPI => napi::unregister(c, ring, a[2]),
         workers::REGISTER_IOWQ_AFF if a[2] == 0 || a[3] as u32 == 0 => Err(Errno::EINVAL),
         workers::REGISTER_IOWQ_AFF => workers::register_affinity(c, a[2], a[3] as u32),
         workers::UNREGISTER_IOWQ_AFF if a[2] != 0 || a[3] as u32 != 0 => Err(Errno::EINVAL),

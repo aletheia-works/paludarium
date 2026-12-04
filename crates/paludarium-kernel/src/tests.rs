@@ -9913,6 +9913,138 @@ mod io_uring {
         assert_eq!(f.ret(427, &[blind, QUERY, headers, 0]), errno(ERANGE));
     }
 
+    const REGISTER_NAPI: u64 = 27;
+    const UNREGISTER_NAPI: u64 = 28;
+
+    /// Writes a `struct io_uring_napi` at `at`: the busy-poll time, the
+    /// preference, the operation, its parameter, a padding byte and the
+    /// reserved word.
+    fn napi_arg(f: &mut Fixture, at: u64, (busy, prefer, op, param): (u32, u8, u8, u32), pad: u8) {
+        let mut a = [0u8; 16];
+        a[0..4].copy_from_slice(&busy.to_le_bytes());
+        a[4] = prefer;
+        a[5] = op;
+        a[7] = pad;
+        a[8..12].copy_from_slice(&param.to_le_bytes());
+        f.mem.write(GuestAddr(at), &a).unwrap();
+    }
+
+    /// The settings an `IORING_(UN)REGISTER_NAPI` gave back: the busy-poll
+    /// time, the preference, the operation byte and the tracking.
+    fn napi_settings(f: &Fixture, at: u64) -> (u32, u8, u8, u32) {
+        let b = bytes(f, at, 16);
+        (u32_at(f, at), b[4], b[5], u32_at(f, at + 8))
+    }
+
+    #[test]
+    fn napi_settings_go_back_as_linux_7_0_gives_them() {
+        let mut f = fixture();
+        let arg = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let r = ring(&mut f);
+        // None yet: no busy-poll time, no tracking (255).
+        napi_arg(&mut f, arg, (50, 1, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (0, 0, 0, 255));
+        napi_arg(&mut f, arg, (70, 0, 0, 1), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (50, 1, 0, 0));
+        // Unregistering gives the time and preference back, not the
+        // tracking, and clears them.
+        napi_arg(&mut f, arg, (0, 1, 1, 1), 0);
+        f.mem.write(GuestAddr(arg + 12), &[0xaa; 4]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (70, 0, 0, 0));
+        assert_eq!(u32_at(&f, arg + 12), 0);
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, 0, 1]), 0);
+        napi_arg(&mut f, arg, (1, 1, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (0, 0, 0, 255));
+        // Linux 7.0 keeps a time past 10 ms, which master cuts to it.
+        napi_arg(&mut f, arg, (20_000, 0, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (20_000, 0, 0, 0));
+        // Each ring has its own.
+        let other = ring(&mut f);
+        napi_arg(&mut f, arg, (0, 0, 0, 0), 0);
+        assert_eq!(f.ret(427, &[other.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (0, 0, 0, 255));
+    }
+
+    #[test]
+    fn napi_arguments_are_checked_as_linux_7_0_does() {
+        let mut f = fixture();
+        let arg = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let read_only = f.ret(9, &[0, 4096, 1, 0x22, u64::MAX, 0]);
+        let hole = f.ret(9, &[0, 4096, 0, 0x22, u64::MAX, 0]);
+        let r = ring(&mut f);
+        let einval = errno(Errno::EINVAL);
+        let efault = errno(Errno::EFAULT);
+        // One argument, and registering needs it.
+        napi_arg(&mut f, arg, (5, 0, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 0]), einval);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 2]), einval);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, 0, 1]), einval);
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, 0, 0]), einval);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, hole, 1]), efault);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, read_only, 1]), efault);
+        // Padding or a reserved word: nothing goes back.
+        napi_arg(&mut f, arg, (5, 0, 0, 0), 1);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), einval);
+        assert_eq!(napi_settings(&f, arg), (5, 0, 0, 0));
+        napi_arg(&mut f, arg, (5, 0, 0, 0), 0);
+        f.mem.write(GuestAddr(arg + 12), &[1, 0, 0, 0]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), einval);
+        assert_eq!(napi_settings(&f, arg), (5, 0, 0, 0));
+        // An unknown tracking or operation: the settings go back first,
+        // and stay.
+        for (op, param) in [(0, 2), (0, 255), (3, 0)] {
+            napi_arg(&mut f, arg, (5, 1, op, param), 0);
+            assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), einval);
+            assert_eq!(napi_settings(&f, arg), (0, 0, 0, 255));
+        }
+        // An unwritable argument stops an unregistration before it clears.
+        napi_arg(&mut f, arg, (9, 1, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, read_only, 1]), efault);
+        napi_arg(&mut f, arg, (0, 0, 0, 0), 0);
+        assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
+        assert_eq!(napi_settings(&f, arg), (9, 1, 0, 0));
+    }
+
+    #[test]
+    fn napi_ids_are_tracked_as_linux_7_0_does() {
+        let mut f = fixture();
+        let arg = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let r = ring(&mut f);
+        let einval = errno(Errno::EINVAL);
+        let napi = |f: &mut Fixture, op: u8, param: u32| {
+            napi_arg(f, arg, (0, 0, op, param), 0);
+            f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1])
+        };
+        // Only static tracking takes IDs.
+        assert_eq!(napi(&mut f, 1, 0x10_0000), einval);
+        assert_eq!(napi(&mut f, 0, 0), 0);
+        assert_eq!(napi(&mut f, 1, 0x10_0000), einval);
+        assert_eq!(napi(&mut f, 2, 0x10_0000), einval);
+        assert_eq!(napi(&mut f, 0, 1), 0);
+        // IDs past `NR_CPUS`, 8192 on Ubuntu's x86-64 kernels.
+        assert_eq!(napi(&mut f, 1, 8192), einval);
+        assert_eq!(napi(&mut f, 2, 0), einval);
+        assert_eq!(napi(&mut f, 1, 8193), 0);
+        assert_eq!(napi(&mut f, 1, 8193), errno(Errno(17)));
+        assert_eq!(napi(&mut f, 2, 8194), errno(Errno(2)));
+        assert_eq!(napi(&mut f, 2, 8193), 0);
+        assert_eq!(napi(&mut f, 2, 8193), errno(Errno(2)));
+        // A registration forgets them.
+        assert_eq!(napi(&mut f, 1, 0x10_0000), 0);
+        assert_eq!(napi(&mut f, 0, 1), 0);
+        assert_eq!(napi(&mut f, 2, 0x10_0000), errno(Errno(2)));
+        // An unregistration stops the tracking, which adding needs.
+        assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, 0, 1]), 0);
+        assert_eq!(napi(&mut f, 1, 0x10_0000), einval);
+    }
+
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.
     fn poll_add(data: u64, fd: u64, events: u32, flags: u32) -> [u8; 64] {
         let mut e = sqe(6, data);

@@ -1013,8 +1013,17 @@ verified.
   `IORING_REGISTER_IOWQ_AFF`, `IORING_UNREGISTER_IOWQ_AFF`,
   `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
   `IORING_REGISTER_CLONE_BUFFERS`, `IORING_REGISTER_RESIZE_RINGS`,
-  `IORING_REGISTER_MEM_REGION` and `IORING_REGISTER_QUERY` (the others
-  give `EINVAL`). `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
+  `IORING_REGISTER_MEM_REGION`, `IORING_REGISTER_QUERY`,
+  `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI` (the others give
+  `EINVAL`). There is no NAPI device here, so the busy-poll settings change
+  no wait. A ring starts with a busy-poll time of 0, where Linux starts
+  with `net.core.busy_poll`, which is not here; a NAPI ID must be past
+  8192, Ubuntu's x86-64 `NR_CPUS`; a kernel without
+  `CONFIG_NET_RX_BUSY_POLL` gives `EOPNOTSUPP`. The differential tests
+  compare neither the first time nor that bound, which depend on the
+  system. The NAPI registrations follow Linux 7.0 where master differs, which the
+  differential tests do not compare: a busy-poll time past 10 ms is kept
+  whole, where master cuts it to 10 ms. `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
   including the setup flags above that give `EINVAL` here and zero-copy
   receive, which has no registration here. It follows 7.0 where master
   differs, which the differential tests do not compare, nor the answers'

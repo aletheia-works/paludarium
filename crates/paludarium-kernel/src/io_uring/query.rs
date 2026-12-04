@@ -147,8 +147,8 @@ fn answer(subject: u32) -> Vec<u8> {
             out.extend_from_slice(&CACHE_LINE.to_le_bytes());
             out.extend_from_slice(&0u64.to_le_bytes());
         }
-        // `IO_URING_QUERY_SCQ`, `struct io_uring_query_scq`: the rings' header, which the
-        // completions follow on the next cache line.
+        // `IO_URING_QUERY_SCQ`, `struct io_uring_query_scq`: the rings'
+        // header, which the completions follow on the next cache line.
         _ => {
             out.extend_from_slice(&CQES.to_le_bytes());
             out.extend_from_slice(&u64::from(CACHE_LINE).to_le_bytes());

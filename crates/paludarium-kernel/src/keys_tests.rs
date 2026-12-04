@@ -704,7 +704,7 @@ fn proc_keys_lists_the_keys_the_reader_may_view() {
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
         [
-            format!("{b:08x} IR-Q---     1 perm 3f010001     0     0 user      b: 0"),
+            format!("{b:08x} IR-Q---     1 expd 3f010001     0     0 user      b: 0"),
             format!("{own:08x} I--Q---     1 perm 3f030000  1000  1000 keyring   _ses: empty"),
         ],
         "{text}"

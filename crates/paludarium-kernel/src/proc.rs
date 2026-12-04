@@ -4424,6 +4424,11 @@ mod generated_tests {
         assert_eq!(entry(b"/proc/8/stat"), None);
         assert_eq!(system_entry(b"/proc/cpuinfo"), Some(SystemEntry::Cpuinfo));
         assert_eq!(system_entry(b"/proc/loadavg"), Some(SystemEntry::Loadavg));
+        assert_eq!(
+            system_entry(b"/proc/key-users"),
+            Some(SystemEntry::KeyUsers)
+        );
+        assert_eq!(system_entry(b"/proc/keys"), Some(SystemEntry::Keys));
         assert_eq!(system_entry(b"/proc/locks"), Some(SystemEntry::Locks));
         assert_eq!(system_entry(b"/proc/meminfo"), Some(SystemEntry::Meminfo));
         assert_eq!(system_entry(b"/proc/stat"), Some(SystemEntry::Stat));

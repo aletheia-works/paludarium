@@ -2007,9 +2007,17 @@ fn revoke(c: &Context<'_>, id: i32) -> Result<u64, Errno> {
         Err(Errno::EACCES) => lookup(c, id, false, false, Need::Perm(SETATTR))?,
         found => found?,
     };
+    let now = now(c);
     let mut state = key.lock();
     if !state.revoked {
         state.revoked = true;
+        // The kernel of the CI runners ends the key's life then, so that
+        // `/proc/keys` says `expd` and the collector unlinks it
+        // `gc_delay` seconds on (Linux master keeps the expiry and notes
+        // the time apart).
+        if state.expiry.is_none_or(|expiry| expiry > now) {
+            state.expiry = Some(now);
+        }
         match key.kind {
             Kind::Keyring => {
                 let links = std::mem::take(&mut state.links);

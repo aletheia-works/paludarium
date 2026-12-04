@@ -1842,8 +1842,15 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
         let Some((target, at)) = jump else {
             return Ok(p);
         };
+        // The rest goes on from the directory itself: the root's own `/`
+        // is the separator, so no `//` hides the names after it.
         let mut next = target?;
-        next.extend_from_slice(&p[at..]);
+        let rest = if next.ends_with(b"/") {
+            &p[at + 1..]
+        } else {
+            &p[at..]
+        };
+        next.extend_from_slice(rest);
         p = next;
     }
     Err(Errno(40)) // ELOOP
@@ -7061,7 +7068,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 return Err(Errno::ENOTDIR);
                             }
                             Some(Followed::File(d)) => d.path,
-                            None => p,
+                            None if Generated::of(&p).kernels() => p,
+                            // The directory itself, its `.`, `..` and links
+                            // taken, as Linux keeps the dentry the walk ends
+                            // at and `getcwd` names it (`d_path`).
+                            None => resolved(c.files, &p).unwrap_or(p),
                         }
                     }
                 }
@@ -7079,6 +7090,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     &stat,
                     crate::permissions::MAY_EXEC,
                 )?;
+            }
+            // The directory, without the slash a path to it may end in,
+            // as `getcwd` names it.
+            let mut p = p;
+            while p.len() > 1 && p.ends_with(b"/") {
+                p.pop();
             }
             // The root keeps its own task, which may be gone and its ID
             // handed out again.

@@ -18143,10 +18143,78 @@ fn dots_in_generated_paths_are_walked_as_on_linux() {
         (b"..", b"/proc/sys"),
         (b"/proc/sys/kernel/..", b"/proc/sys"),
         (b"/proc/thread-self/..", b"/proc/1/task"),
+        (b"/proc/self/cwd/..", b"/proc/1"),
+        (b"/proc/self/cwd/../..", b"/"),
+        (b"/proc/self/cwd/..", b"/"),
+        (b"/proc/self/cwd/.", b"/"),
+        (b"/tmp", b"/tmp"),
+        (b"/proc/self/cwd/..", b"/"),
+        (b"/proc/self/cwd/../tmp/.", b"/tmp"),
+        (b"/proc/self/cwd/../../proc/sys/./kernel/..", b"/proc/sys"),
+        (b"/proc/self/root/proc/self/cwd/..", b"/proc"),
+        (b"/dev/fd/3/..", b"/proc/1"),
     ] {
         let p = s(&mut f, to);
         assert_eq!(f.ret(80, &[p]), 0, "{}", String::from_utf8_lossy(to));
         assert_eq!(cwd(&mut f), at);
+    }
+}
+/// The working directory `chdir` makes is the directory the walk ends at,
+/// as `getcwd` names it: its `.` and `..` taken and its symbolic links
+/// followed, through `/proc/self/cwd` too, and kept below a root of its
+/// own.
+#[test]
+fn a_working_directory_is_named_as_the_walk_ends() {
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let mut f = fixture();
+    for dir in [&b"/tmp/cwd-a"[..], b"/tmp/cwd-a/b"] {
+        let p = s(&mut f, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let target = s(&mut f, b"/tmp/cwd-a/b");
+    f.mem
+        .write(GuestAddr(DATA + 0x800), b"/tmp/cwd-l\0")
+        .unwrap();
+    assert_eq!(f.ret(88, &[target, DATA + 0x800]), 0);
+    for (to, at) in [
+        (&b"/tmp/.."[..], &b"/"[..]),
+        (b"/tmp/./cwd-a/b/..", b"/tmp/cwd-a"),
+        (b"b/.", b"/tmp/cwd-a/b"),
+        (b"/tmp/cwd-l", b"/tmp/cwd-a/b"),
+        (b"/tmp/cwd-l/..", b"/tmp/cwd-a"),
+        (b"/proc/self/cwd/b/../..", b"/tmp"),
+        (b"/proc/self/cwd/..", b"/"),
+        (b"/proc/self/cwd/./tmp//cwd-a/", b"/tmp/cwd-a"),
+        (b"/proc/sys/", b"/proc/sys"),
+        (b"/proc/self/cwd/./kernel/../", b"/proc/sys"),
+        (b"/dev//", b"/dev"),
+    ] {
+        let p = s(&mut f, to);
+        assert_eq!(f.ret(80, &[p]), 0, "{}", String::from_utf8_lossy(to));
+        assert_eq!(cwd(&mut f), at, "{}", String::from_utf8_lossy(to));
+    }
+    let p = s(&mut f, b"/tmp/cwd-a");
+    assert_eq!(f.ret(161, &[p]), 0);
+    for (to, at) in [
+        (&b"/.."[..], &b"/"[..]),
+        (b"/b/../../b", b"/b"),
+        (b"../..", b"/"),
+    ] {
+        let p = s(&mut f, to);
+        assert_eq!(f.ret(80, &[p]), 0, "{}", String::from_utf8_lossy(to));
+        assert_eq!(cwd(&mut f), at, "{}", String::from_utf8_lossy(to));
     }
 }
 /// Under a root the kernel generates, a `..` after a directory below it

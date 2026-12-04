@@ -17419,6 +17419,21 @@ static void cr_generated_dots(void) {
     snprintf(task, sizeof task, "/proc/%d/task", (int)getpid());
     printf(" thread-self/..=%d task=%d\n", thread,
            getcwd(cwd, sizeof cwd) && !strcmp(cwd, task));
+    // Through the working directory's own link: `..` goes on from the
+    // directory it leads to, also from the root.
+    snprintf(task, sizeof task, "/proc/%d", (int)getpid());
+    int self = chdir("/proc/self/cwd/..") ? errno : 0;
+    printf("generated dots: cwd/..=%d pid=%d", self, getcwd(cwd, sizeof cwd) && !strcmp(cwd, task));
+    const char *through[] = {"/proc/self/cwd/../..", "/proc/self/cwd/..",
+                             "/proc/self/cwd/./proc/../proc/sys/", "/proc/self/cwd/../..", 0};
+    for (int i = 0; through[i]; i++) {
+        int to = chdir(through[i]) ? errno : 0;
+        printf(" %s=%d:%s", through[i], to, getcwd(cwd, sizeof cwd) ? cwd : "?");
+    }
+    int back = chdir(before) ? errno : 0;
+    int same = chdir("/proc/self/cwd/.") ? errno : 0;
+    printf(" before=%d cwd/.=%d same=%d\n", back, same,
+           getcwd(cwd, sizeof cwd) && !strcmp(cwd, before));
     if (chdir(before)) _exit(88);
 }
 /* errno of openat(dir, name) for a directory, 0 for success. */

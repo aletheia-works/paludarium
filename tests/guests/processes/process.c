@@ -20181,6 +20181,135 @@ static int proc_mountstats_case(void) {
     rmdir(base);
     return 0;
 }
+/* The proc-schedstat case: /proc/<pid>/schedstat and a thread's, one line
+   as Linux's proc_pid_schedstat writes it, "<run_ns> <wait_ns>
+   <timeslices>": the task's own time on a CPU, which its CPU clock read
+   before and after brackets (the leader's for the process, not its other
+   threads'), and the times it came onto a CPU, one more than its
+   voluntary and involuntary switches while it runs and as many while it
+   sleeps. Any reader may read it (0444), nobody root's too, and an ended
+   child's. Times differ between runs, so the case prints only how they
+   agree. The case runs as root. */
+static int schedst_read(const char *path, unsigned long long v[3]) {
+    char text[256];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n < 0) return -errno;
+    text[n] = 0;
+    char end[4] = "";
+    int got = sscanf(text, "%llu %llu %llu%1[\n]", &v[0], &v[1], &v[2], end);
+    return got == 4 && strlen(text) == (size_t)n && text[n - 1] == '\n' ? 3 : 0;
+}
+/* The voluntary and involuntary switches of `path`'s task, from status. */
+static unsigned long long schedst_switches(const char *path) {
+    char text[4096];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n < 0) return 0;
+    text[n] = 0;
+    unsigned long long total = 0, count;
+    for (char *at = text; (at = strstr(at, "_ctxt_switches:")); at++)
+        if (sscanf(at, "_ctxt_switches: %llu", &count) == 1) total += count;
+    return total;
+}
+static unsigned long long schedst_clock(clockid_t clock) {
+    struct timespec ts;
+    clock_gettime(clock, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+}
+/* Checks `task` ("self", or "self/task/<tid>") against `clock`, its CPU
+   clock, and `running`: whether it is the reader, on a CPU. */
+static void schedst_check(const char *label, const char *task, clockid_t clock, int running) {
+    char path[96], status[96];
+    unsigned long long v[3];
+    snprintf(path, sizeof path, "/proc/%s/schedstat", task);
+    snprintf(status, sizeof status, "/proc/%s/status", task);
+    unsigned long long switched = schedst_switches(status), before = schedst_clock(clock);
+    int got = schedst_read(path, v);
+    unsigned long long after = schedst_clock(clock), switched_after = schedst_switches(status);
+    printf("%s: fields=%d", label, got);
+    if (got == 3)
+        printf(" run=%d slices=%d", before <= v[0] && v[0] <= after,
+               switched + running <= v[2] && v[2] <= switched_after + running);
+    printf("\n");
+}
+static int schedst_ready[2], schedst_go[2];
+static volatile long schedst_tid;
+static void *schedst_thread(void *unused) {
+    (void)unused;
+    schedst_tid = syscall(SYS_gettid);
+    char path[64];
+    snprintf(path, sizeof path, "self/task/%ld", schedst_tid);
+    /* Some time of its own on a CPU, more than the leader's. */
+    for (unsigned long long start = schedst_clock(CLOCK_THREAD_CPUTIME_ID);
+         schedst_clock(CLOCK_THREAD_CPUTIME_ID) - start < 50000000ULL;)
+        ;
+    schedst_check("thread own", path, CLOCK_THREAD_CPUTIME_ID, 1);
+    schedst_check("thread-self", "thread-self", CLOCK_THREAD_CPUTIME_ID, 1);
+    char byte = 'r';
+    if (write(schedst_ready[1], &byte, 1) != 1 || read(schedst_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
+}
+static int proc_schedstat_case(void) {
+    char path[96];
+    unsigned long long v[3];
+    schedst_check("self", "self", CLOCK_THREAD_CPUTIME_ID, 1);
+    struct stat st;
+    printf("mode: %o\n", stat("/proc/self/schedstat", &st) ? 0 : st.st_mode & 07777);
+    if (pipe(schedst_ready) || pipe(schedst_go)) return 80;
+    pthread_t t;
+    if (pthread_create(&t, NULL, schedst_thread, NULL)) return 81;
+    char byte;
+    if (read(schedst_ready[0], &byte, 1) != 1) return 82;
+    fflush(stdout);
+    /* The thread sleeps in read now. The process's is the leader's own. */
+    clockid_t clock;
+    if (pthread_getcpuclockid(t, &clock)) return 83;
+    char task[64];
+    snprintf(task, sizeof task, "self/task/%ld", schedst_tid);
+    schedst_check("process", "self", CLOCK_THREAD_CPUTIME_ID, 1);
+    schedst_check("sleeping thread", task, clock, 0);
+    snprintf(path, sizeof path, "/proc/%s/schedstat", task);
+    printf("thread mode: %o\n", stat(path, &st) ? 0 : st.st_mode & 07777);
+    int listed[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "/proc/%s", i ? task : "self");
+        DIR *dir = opendir(path);
+        for (struct dirent *e; dir && (e = readdir(dir));) listed[i] += !strcmp(e->d_name, "schedstat");
+        if (dir) closedir(dir);
+    }
+    printf("listed process=%d thread=%d\n", listed[0], listed[1]);
+    if (write(schedst_go[1], "g", 1) != 1 || pthread_join(t, NULL)) return 84;
+    /* As nobody, root's. */
+    char parent[64];
+    snprintf(parent, sizeof parent, "/proc/%d/schedstat", (int)getpid());
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid < 0) return 85;
+    if (!kid) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+            _exit(80);
+        printf("nobody root's: fields=%d\n", schedst_read(parent, v));
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("nobody status=%d\n", reaped(kid));
+    /* Ended and not reaped. */
+    fflush(stdout);
+    kid = fork();
+    if (kid < 0) return 86;
+    if (!kid) _exit(0);
+    siginfo_t info;
+    if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 87;
+    snprintf(path, sizeof path, "/proc/%d/schedstat", (int)kid);
+    printf("zombie: fields=%d\n", schedst_read(path, v));
+    printf("status=%d\n", reaped(kid));
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -49802,6 +49931,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();
+    if (!strcmp(mode, "proc-schedstat")) return proc_schedstat_case();
     if (!strcmp(mode, "prctl-memory-merge")) return prctl_memory_merge_case(self);
     if (!strcmp(mode, "prctl-memory-merge-exec")) return prctl_memory_merge_after_exec();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();

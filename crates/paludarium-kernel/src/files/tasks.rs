@@ -417,6 +417,21 @@ fn text(
         TaskEntry::Statm => crate::proc::render_statm(task.memory(), task.code()),
         TaskEntry::Limits => crate::proc::render_limits(&task.view.limits),
         TaskEntry::ArchStatus => crate::proc::render_arch_status(),
+        // The task's own, the leader's for the process. A guest thread is
+        // seen to wait for no CPU, and as nothing preempts it, it comes onto
+        // one at its start and after each time it went to sleep: once more
+        // than those while it runs.
+        TaskEntry::Schedstat => {
+            let group = &task.view.group;
+            let slept = group.last_thread_usage(task.tid).map_or(0, |usage| {
+                usage.switches.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            crate::proc::render_schedstat(
+                group.last_thread_cpu(task.tid).unwrap_or(0),
+                0,
+                slept.saturating_add(u64::from(task.state.0 == 'R')),
+            )
+        }
         TaskEntry::Ksm(stat) => crate::proc::render_ksm(task.memory(), stat),
         // The process's POSIX timers as they are now, each thread numbered
         // as the proc file system it is read through numbers it.
@@ -1568,6 +1583,7 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::Limits
             | TaskEntry::Timers
             | TaskEntry::ArchStatus
+            | TaskEntry::Schedstat
             | TaskEntry::Ksm(_)
             | TaskEntry::Cmdline
             | TaskEntry::Comm
@@ -1960,7 +1976,7 @@ pub(super) fn stat(
         | TaskEntry::Ksm(_)
         | TaskEntry::Mounts(crate::proc::MountTable::Stats) => crate::proc::private_stat(0),
         // 0444, as Linux's.
-        TaskEntry::Wchan => crate::proc::stat(0),
+        TaskEntry::Wchan | TaskEntry::Schedstat => crate::proc::stat(0),
         // 0200, as Linux's.
         TaskEntry::ClearRefs => crate::proc::write_only_stat(),
         // 0600, as Linux's.

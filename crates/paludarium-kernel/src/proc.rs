@@ -133,7 +133,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 48] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 49] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -165,6 +165,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 48] = [
     (b"smaps_rollup", 8),
     (b"pagemap", 8),
     (b"wchan", 8),
+    (b"schedstat", 8),
     (b"cgroup", 8),
     (b"oom_score", 8),
     (b"oom_adj", 8),
@@ -186,7 +187,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 48] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 49] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 50] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -219,6 +220,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 49] = [
     (b"smaps_rollup", 8),
     (b"pagemap", 8),
     (b"wchan", 8),
+    (b"schedstat", 8),
     (b"cgroup", 8),
     (b"oom_score", 8),
     (b"oom_adj", 8),
@@ -300,6 +302,8 @@ pub(crate) enum TaskEntry {
     Personality,
     /// `wchan`, where it waits in the kernel.
     Wchan,
+    /// `schedstat`, its time on and waiting for a CPU ([`render_schedstat`]).
+    Schedstat,
     /// `syscall`, the call it is in.
     Syscall,
     /// `fd`, and one of its links by descriptor number.
@@ -416,6 +420,7 @@ pub(crate) fn task_path(
         b"children" => TaskEntry::Children,
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
+        b"schedstat" => TaskEntry::Schedstat,
         b"syscall" => TaskEntry::Syscall,
         b"mounts" => TaskEntry::Mounts(MountTable::Mounts),
         b"mountinfo" => TaskEntry::Mounts(MountTable::Info),
@@ -474,7 +479,7 @@ pub(crate) fn task_path(
         [b"task", tid, ref rest @ ..] => (Some(thread(tid)?), entry(rest)),
         // The process's own `ns`, `net`, user namespace files, mount tables,
         // `auxv`, `limits`, `statm`, `io`, `personality`, `wchan`,
-        // `syscall`, `mem`, the OOM, core dump, control group, audit and
+        // `schedstat`, `syscall`, `mem`, the OOM, core dump, control group, audit and
         // timer slack files and `children` are here
         // (`/proc/self/mountinfo` and `mounts` are [`mount_table`]'s); the
         // rest of its own directory is `own_entry`'s.
@@ -482,10 +487,10 @@ pub(crate) fn task_path(
         | [
             b"uid_map" | b"gid_map" | b"projid_map" | b"setgroups" | b"mounts" | b"mountinfo"
             | b"mountstats" | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs"
-            | b"personality" | b"wchan" | b"syscall" | b"mem" | b"oom_score" | b"oom_adj"
-            | b"oom_score_adj" | b"coredump_filter" | b"cgroup" | b"loginuid" | b"sessionid"
-            | b"timerslack_ns" | b"timers" | b"arch_status" | b"ksm_merging_pages" | b"ksm_stat"
-            | b"children" | b"timens_offsets",
+            | b"personality" | b"wchan" | b"schedstat" | b"syscall" | b"mem" | b"oom_score"
+            | b"oom_adj" | b"oom_score_adj" | b"coredump_filter" | b"cgroup" | b"loginuid"
+            | b"sessionid" | b"timerslack_ns" | b"timers" | b"arch_status" | b"ksm_merging_pages"
+            | b"ksm_stat" | b"children" | b"timens_offsets",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
@@ -1192,6 +1197,12 @@ fn status_memory_lines(m: &StatusMemory) -> String {
 pub(crate) fn render_arch_status() -> Vec<u8> {
     Vec::new()
 }
+/// `/proc/<pid>/schedstat`, as Linux's `proc_pid_schedstat` writes it: the
+/// task's time on a CPU in nanoseconds (`sum_exec_runtime`), its time
+/// waiting for one (`run_delay`) and the times it came onto one (`pcount`).
+pub(crate) fn render_schedstat(run: u64, wait: u64, arrivals: u64) -> Vec<u8> {
+    format!("{run} {wait} {arrivals}\n").into_bytes()
+}
 /// `/proc/<pid>/ksm_stat` (`stat`) or `ksm_merging_pages`, as Linux's
 /// `proc_pid_ksm_stat` and `proc_pid_ksm_merging_pages` write them. KSM
 /// never merges a page here, so every count is 0, as Linux's are while
@@ -1710,10 +1721,10 @@ fn escape(path: &[u8]) -> String {
 
 /// `mountinfo`, `mounts` or `mountstats` lines for `mounts`, as Linux's
 /// `show_mountinfo`, `show_vfsmnt` and `show_vfsstat` print them, the last
-/// with no statistics, which only NFS has; a mount from start-up has its filesystem
-/// type as its source, so host paths are not shown. Mount points are shown
-/// from `root`, the process's root, and those not under it are left out, as
-/// Linux's `seq_path_root` skips them.
+/// with no statistics, which only NFS has; a mount from start-up has its
+/// filesystem type as its source, so host paths are not shown. Mount points
+/// are shown from `root`, the process's root, and those not under it are
+/// left out, as Linux's `seq_path_root` skips them.
 pub(crate) fn render(mounts: &[MountPoint], table: MountTable, root: &[u8]) -> Vec<u8> {
     let mut out = String::new();
     for mount in mounts {
@@ -3955,6 +3966,10 @@ mod tests {
         assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
     }
     #[test]
+    fn schedstat_is_one_line_of_three_numbers() {
+        assert_eq!(render_schedstat(1_234_567, 0, 3), b"1234567 0 3\n");
+    }
+    #[test]
     fn arch_status_is_empty_without_avx512() {
         // The virtual CPU reports no AVX512F, for which Linux's
         // `proc_pid_arch_status` writes nothing.
@@ -4063,6 +4078,15 @@ mod tests {
             at(8, None, TaskEntry::Personality)
         );
         assert_eq!(path(b"/proc/self/wchan"), at(7, None, TaskEntry::Wchan));
+        // `schedstat` of a process, the reader's own too, and of a thread.
+        assert_eq!(
+            path(b"/proc/self/schedstat"),
+            at(7, None, TaskEntry::Schedstat)
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/schedstat"),
+            at(8, Some(9), TaskEntry::Schedstat)
+        );
         // The OOM files, the reader's own too, and `coredump_filter` of a
         // process but not of a thread.
         assert_eq!(

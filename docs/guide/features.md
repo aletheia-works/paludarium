@@ -4946,7 +4946,7 @@ kernel.
   as the PID of the process reading it and names itself `/proc/self`; then
   `/proc/self/status`, `stat`, `statm`, `cmdline`, `environ`, `auxv`,
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`, `mountstats`,
-  `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `cgroup`, `oom_score`, `oom_adj`,
+  `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `schedstat`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
@@ -5076,7 +5076,7 @@ kernel.
   process's `/proc/<pid>` (0555, owned by its effective IDs) has `status`,
   `stat`, `statm`, `cmdline`, `environ` (0400), `auxv` (0400), `limits`, `personality` (0400),
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
-  `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
+  `schedstat`, `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
   `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `mountstats` (0400), `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
@@ -5102,8 +5102,8 @@ kernel.
   `cmdline` read nothing; its files but its directory are root's, as a
   zombie's are (see limitations), so `environ`, `auxv`, `pagemap` and `mem` are
   `EACCES`, and `ESRCH` for root; `smaps_rollup` is `ESRCH` for any reader
-  (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mountinfo` is
-  `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
+  (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mounts`,
+  `mountinfo` and `mountstats` are `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
   `FDSize` of 0; and `stat` has no sizes or addresses. A zombie process keeps
   its `pid` and `user` links too until it is reaped, as Linux's `pidns_get`
   and `userns_get` take them from its PID and credentials, while its other
@@ -5180,7 +5180,11 @@ kernel.
   `wchan` (0444) reads `0` with no newline, as Linux's `proc_pid_wchan`
   does for a running task and for a reader that may not read the task. The
   `wchan` field of `stat` is something else: 1 for a task that waits, as
-  below.
+  below. `schedstat` (0444, a thread's too), which any reader reads, is one
+  line made when read, as Linux's `proc_pid_schedstat` writes it: the
+  task's own time on a CPU in nanoseconds (the leader's for the process),
+  which its CPU clock gives too, its time waiting for a CPU and the times
+  it came onto one (see limitations).
 
 - `oom_score_adj` and `oom_adj` (0644) and `oom_score` (0444) are of the
   process's `oom_score_adj`, which its threads share, a `fork` child and

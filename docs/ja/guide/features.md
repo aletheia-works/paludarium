@@ -4200,7 +4200,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リンクそのものを開き、読んだプロセスの PID を読み、自分を `/proc/self` と
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`mountstats`、`clear_refs`、`smaps`、`smaps_rollup`、
-  `pagemap`、`wchan`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
+  `pagemap`、`wchan`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
   `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
@@ -4305,7 +4305,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`--mount /:/` ではホストの項目）は並べません。`ps`、`pgrep`、`pidof` が読むのはこれです。ほかのプロセスの `/proc/<pid>`（0555 で、持ち主はその実効 ID）には、
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
-  `cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
+  `schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
   `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`mountstats`（0400）、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
@@ -4328,7 +4328,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   もの（制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は `EACCES`（root には
   `ESRCH`）です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
   `ESRCH` です。`exe`、`cwd`、`root` と
-  ほかの `ns` のリンクは `ENOENT`、`mountinfo` は `EINVAL` です。`statm` はすべて 0、
+  ほかの `ns` のリンクは `ENOENT`、`mounts`、`mountinfo`、`mountstats` は `EINVAL` です。`statm` はすべて 0、
   `status` には `Vm` の行も `Umask` もなく `FDSize` は 0 で、`stat` には大きさもアドレスも
   ありません。ゾンビのプロセスも、Linux の `pidns_get` と `userns_get` が PID と資格情報から
   取るのと同じく、回収されるまで `pid` と `user` のリンクを残し、ほかの `ns` のリンクと
@@ -4393,7 +4393,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   読み手が読めるかを確かめます（`EPERM`）。回収されたタスクは `ESRCH` です。`wchan`
   （0444）は、Linux の `proc_pid_wchan` が動いているタスクと、タスクを読めない読み手に
   返すのと同じく、改行のない `0` を読みます。`stat` の `wchan` の項目は別のもので、
-  下のとおり、待っているタスクは 1 です。
+  下のとおり、待っているタスクは 1 です。`schedstat`（0444。スレッドにもあります）は
+  誰でも読め、Linux の `proc_pid_schedstat` と同じく、読むときに作る 1 行です。
+  タスク自身（プロセスのものはリーダー）が CPU にいた時間をナノ秒で（CPU クロックが示す
+  ものと同じです）、CPU を待った時間、CPU に乗った回数を並べます（制限を参照）。
 
 - `oom_score_adj` と `oom_adj`（0644）、`oom_score`（0444）は、プロセスの `oom_score_adj`
   のものです。これはスレッドが共有し、`fork` の子と `execve` が引き継ぎ、Linux の

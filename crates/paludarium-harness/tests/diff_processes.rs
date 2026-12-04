@@ -1093,6 +1093,8 @@ mod linux {
         processes_proc_owners => ("proc-owners", "process", root),
         // Reads a process's personality and wchan as other users.
         processes_proc_personality_wchan => ("proc-personality-wchan", "process", root),
+        // Reads root's schedstat as another user.
+        processes_proc_schedstat => ("proc-schedstat", "process", root),
         processes_proc_self_link => ("proc-self-link", "process"),
         processes_proc_sizes => ("proc-sizes", "process"),
         processes_proc_stat_counters => ("proc-stat-counters", "process"),

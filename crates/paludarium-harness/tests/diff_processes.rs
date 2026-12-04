@@ -1356,8 +1356,8 @@ mod linux {
         uring_large_entries => ("uring-large-entries", "uring-large"),
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
-        uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_query => ("uring-query", "uring-query"),
+        uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_region => ("uring-region", "uring-region"),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_region_memlock => ("uring-region-memlock", "uring-region", root),

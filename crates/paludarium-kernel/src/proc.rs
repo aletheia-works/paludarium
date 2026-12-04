@@ -133,7 +133,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 51] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 52] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -145,6 +145,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 51] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"sched", 8),
     (b"autogroup", 8),
     (b"timens_offsets", 8),
     (b"comm", 8),
@@ -189,7 +190,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 51] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 52] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 53] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -201,6 +202,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 52] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"sched", 8),
     (b"autogroup", 8),
     (b"timens_offsets", 8),
     (b"comm", 8),
@@ -312,6 +314,8 @@ pub(crate) enum TaskEntry {
     Wchan,
     /// `schedstat`, its time on and waiting for a CPU ([`render_schedstat`]).
     Schedstat,
+    /// `sched`, its scheduling entity ([`render_sched`]).
+    Sched,
     /// `syscall`, the call it is in.
     Syscall,
     /// `fd`, and one of its links by descriptor number.
@@ -431,6 +435,7 @@ pub(crate) fn task_path(
         b"personality" => TaskEntry::Personality,
         b"wchan" => TaskEntry::Wchan,
         b"schedstat" => TaskEntry::Schedstat,
+        b"sched" => TaskEntry::Sched,
         b"syscall" => TaskEntry::Syscall,
         b"mounts" => TaskEntry::Mounts(MountTable::Mounts),
         b"mountinfo" => TaskEntry::Mounts(MountTable::Info),
@@ -488,7 +493,7 @@ pub(crate) fn task_path(
         [b"task", tid] => (Some(thread(tid)?), TaskEntry::Directory),
         [b"task", tid, ref rest @ ..] => (Some(thread(tid)?), entry(rest)),
         // The process's own `ns`, `net`, user namespace files, mount tables,
-        // `auxv`, `limits`, `statm`, `io`, `personality`, `wchan`,
+        // `auxv`, `limits`, `statm`, `io`, `personality`, `wchan`, `sched`,
         // `schedstat`, `syscall`, `mem`, the OOM, core dump, control group,
         // audit, autogroup, live patch and timer slack files and `children`
         // are here (`/proc/self/mountinfo` and `mounts` are
@@ -497,10 +502,11 @@ pub(crate) fn task_path(
         | [
             b"uid_map" | b"gid_map" | b"projid_map" | b"setgroups" | b"mounts" | b"mountinfo"
             | b"mountstats" | b"auxv" | b"limits" | b"statm" | b"io" | b"clear_refs"
-            | b"personality" | b"wchan" | b"schedstat" | b"syscall" | b"mem" | b"oom_score"
-            | b"oom_adj" | b"oom_score_adj" | b"coredump_filter" | b"cgroup" | b"loginuid"
-            | b"sessionid" | b"timerslack_ns" | b"timers" | b"arch_status" | b"ksm_merging_pages"
-            | b"ksm_stat" | b"children" | b"timens_offsets" | b"autogroup" | b"patch_state",
+            | b"personality" | b"wchan" | b"sched" | b"schedstat" | b"syscall" | b"mem"
+            | b"oom_score" | b"oom_adj" | b"oom_score_adj" | b"coredump_filter" | b"cgroup"
+            | b"loginuid" | b"sessionid" | b"timerslack_ns" | b"timers" | b"arch_status"
+            | b"ksm_merging_pages" | b"ksm_stat" | b"children" | b"timens_offsets" | b"autogroup"
+            | b"patch_state",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
@@ -1216,6 +1222,131 @@ pub(crate) fn render_arch_status() -> Vec<u8> {
 /// waiting for one (`run_delay`) and the times it came onto one (`pcount`).
 pub(crate) fn render_schedstat(run: u64, wait: u64, arrivals: u64) -> Vec<u8> {
     format!("{run} {wait} {arrivals}\n").into_bytes()
+}
+/// What `/proc/<pid>/sched` shows of a task ([`render_sched`]).
+pub(crate) struct SchedShow<'a> {
+    pub name: &'a [u8],
+    /// Its ID, as the proc file system it is read through numbers it.
+    pub pid: u32,
+    pub threads: usize,
+    /// Its time on a CPU, in nanoseconds.
+    pub runtime: u64,
+    /// The times it moved to another CPU.
+    pub migrations: u64,
+    /// The times it went to sleep.
+    pub switches: u64,
+    pub nice: i32,
+    pub sched: &'a crate::scheduling::Sched,
+    /// The normal policy's slice when it asked for none.
+    pub base_slice: u64,
+    /// It has an address space (`p->mm`).
+    pub memory: bool,
+    /// The nanoseconds between two reads of the clock.
+    pub clock_delta: u64,
+}
+/// `sched_prio_to_weight`: the load weight of each nice value from -20,
+/// each about 1.25 times the next.
+const PRIO_TO_WEIGHT: [u64; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
+    3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
+    70, 56, 45, 36, 29, 23, 18, 15,
+];
+/// `/proc/<pid>/sched`, as Linux's `proc_sched_show_task` writes it with
+/// schedstats off (`kernel.sched_schedstats` 0, its default), utilization
+/// clamps, `sched_ext` and NUMA balancing built in, on one NUMA node. Its
+/// time on a CPU, migrations, switches (all voluntary, as nothing preempts
+/// a guest thread), load weight (from its nice value, or `SCHED_IDLE`'s
+/// 3, in units of 1/1024), clamps, policy, priority and slice are its
+/// own; nothing schedules it here, so the fair class's `exec_start`,
+/// `vruntime`, load averages and utilization estimate, and the NUMA fault
+/// counts, are 0, a deadline task's runtime is the one it asked for and
+/// its deadline 0 (see the limitations page).
+pub(crate) fn render_sched(task: &SchedShow<'_>) -> Vec<u8> {
+    use crate::scheduling::{SCHED_DEADLINE, SCHED_IDLE, fair_policy, rt_policy};
+    use std::fmt::Write as _;
+    let sched = task.sched;
+    let mut out = String::new();
+    let name = String::from_utf8_lossy(task.name);
+    let _ = writeln!(
+        out,
+        "{} ({}, #threads: {})",
+        name.trim_end_matches('\0'),
+        task.pid,
+        task.threads
+    );
+    out.push_str(&"-".repeat(67));
+    out.push('\n');
+    // Linux's `__PSN`: milliseconds, and the nanoseconds after them.
+    for (label, ns) in [
+        ("se.exec_start", 0),
+        ("se.vruntime", 0),
+        ("se.sum_exec_runtime", task.runtime),
+    ] {
+        let _ = writeln!(
+            out,
+            "{label:<45}:{:>14}.{:06}",
+            ns / 1_000_000,
+            ns % 1_000_000
+        );
+    }
+    let as_i64 = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let nice = usize::try_from(task.nice.clamp(-20, 19) + 20).unwrap_or(20);
+    let weight = if sched.policy == SCHED_IDLE {
+        3
+    } else {
+        PRIO_TO_WEIGHT[nice]
+    } << 10;
+    let prio = if sched.policy == SCHED_DEADLINE {
+        -1
+    } else if rt_policy(sched.policy) {
+        99 - i64::from(sched.priority)
+    } else {
+        120 + i64::from(task.nice)
+    };
+    let mut rows: Vec<(&str, i64)> = vec![
+        ("se.nr_migrations", as_i64(task.migrations)),
+        ("nr_switches", as_i64(task.switches)),
+        ("nr_voluntary_switches", as_i64(task.switches)),
+        ("nr_involuntary_switches", 0),
+        ("se.load.weight", as_i64(weight)),
+        ("se.avg.load_sum", 0),
+        ("se.avg.runnable_sum", 0),
+        ("se.avg.util_sum", 0),
+        ("se.avg.load_avg", 0),
+        ("se.avg.runnable_avg", 0),
+        ("se.avg.util_avg", 0),
+        ("se.avg.last_update_time", 0),
+        ("se.avg.util_est", 0),
+        ("uclamp.min", i64::from(sched.clamps[0].value)),
+        ("uclamp.max", i64::from(sched.clamps[1].value)),
+        ("effective uclamp.min", i64::from(sched.clamps[0].value)),
+        ("effective uclamp.max", i64::from(sched.clamps[1].value)),
+        ("policy", i64::from(sched.policy)),
+        ("prio", prio),
+    ];
+    if sched.policy == SCHED_DEADLINE {
+        rows.push(("dl.runtime", as_i64(sched.runtime)));
+        rows.push(("dl.deadline", 0));
+    } else if fair_policy(sched.policy) {
+        rows.push(("se.slice", as_i64(sched.slice.unwrap_or(task.base_slice))));
+    }
+    rows.push(("ext.enabled", 0));
+    rows.push(("clock-delta", as_i64(task.clock_delta)));
+    if task.memory {
+        rows.push(("mm->numa_scan_seq", 0));
+    }
+    rows.push(("numa_pages_migrated", 0));
+    rows.push(("numa_preferred_nid", -1));
+    rows.push(("total_numa_faults", 0));
+    // Linux's `__PS`.
+    for (label, value) in rows {
+        let _ = writeln!(out, "{label:<45}:{value:>21}");
+    }
+    out.push_str(
+        "current_node=0, numa_group_id=0\n\
+         numa_faults node=0 task_private=0 task_shared=0 group_private=0 group_shared=0\n",
+    );
+    out.into_bytes()
 }
 /// `/proc/<pid>/patch_state`, as Linux's `proc_pid_patch_state` writes it:
 /// `-1` (`KLP_TRANSITION_IDLE`), as no live patch is ever being applied.
@@ -3995,6 +4126,76 @@ mod tests {
         assert_eq!(render_patch_state(), b"-1\n");
     }
     #[test]
+    fn sched_is_written_as_linux_writes_it() {
+        let mut sched = crate::scheduling::Sched::default();
+        let show = |sched: &crate::scheduling::Sched, nice, memory| {
+            String::from_utf8(render_sched(&SchedShow {
+                name: b"cat\0\0",
+                pid: 42,
+                threads: 2,
+                runtime: 12_345_678_901,
+                migrations: 4,
+                switches: 7,
+                nice,
+                sched,
+                base_slice: 3_000_000,
+                memory,
+                clock_delta: 51,
+            }))
+            .unwrap()
+        };
+        let text = show(&sched, 0, true);
+        let wide = |label: &str, value: &str| format!("{label:<45}:{value:>21}\n");
+        assert!(text.starts_with(&format!("cat (42, #threads: 2)\n{}\n", "-".repeat(67))));
+        for line in [
+            format!(
+                "{:<45}:{:>14}.{:06}\n",
+                "se.sum_exec_runtime", 12_345, 678_901
+            ),
+            format!("{:<45}:{:>14}.{:06}\n", "se.vruntime", 0, 0),
+            wide("se.nr_migrations", "4"),
+            wide("nr_switches", "7"),
+            wide("nr_voluntary_switches", "7"),
+            wide("nr_involuntary_switches", "0"),
+            wide("se.load.weight", "1048576"),
+            wide("uclamp.max", "1024"),
+            wide("effective uclamp.min", "0"),
+            wide("policy", "0"),
+            wide("prio", "120"),
+            wide("se.slice", "3000000"),
+            wide("ext.enabled", "0"),
+            wide("clock-delta", "51"),
+            wide("mm->numa_scan_seq", "0"),
+            wide("numa_preferred_nid", "-1"),
+        ] {
+            assert!(text.contains(&line), "{line:?} in {text}");
+        }
+        assert!(text.ends_with(
+            "current_node=0, numa_group_id=0\n\
+             numa_faults node=0 task_private=0 task_shared=0 group_private=0 group_shared=0\n"
+        ));
+        // A nice value weighs as Linux's table says; `SCHED_IDLE` 3.
+        assert!(show(&sched, 5, true).contains(&wide("se.load.weight", "343040")));
+        assert!(show(&sched, 5, true).contains(&wide("prio", "125")));
+        sched.policy = crate::scheduling::SCHED_IDLE;
+        let idle = show(&sched, 0, true);
+        assert!(idle.contains(&wide("se.load.weight", "3072")));
+        assert!(!idle.contains("se.slice"));
+        // A FIFO task has its real-time priority and no slice; a deadline
+        // one its runtime; a task without memory no scan sequence.
+        sched.policy = crate::scheduling::SCHED_FIFO;
+        sched.priority = 10;
+        let fifo = show(&sched, 0, false);
+        assert!(fifo.contains(&wide("prio", "89")));
+        assert!(!fifo.contains("se.slice") && !fifo.contains("numa_scan_seq"));
+        sched.policy = crate::scheduling::SCHED_DEADLINE;
+        sched.runtime = 10_000_000;
+        let deadline = show(&sched, 0, true);
+        assert!(deadline.contains(&wide("dl.runtime", "10000000")));
+        assert!(deadline.contains(&wide("dl.deadline", "0")));
+        assert!(deadline.contains(&wide("prio", "-1")));
+    }
+    #[test]
     fn schedstat_is_one_line_of_three_numbers() {
         assert_eq!(render_schedstat(1_234_567, 0, 3), b"1234567 0 3\n");
     }
@@ -4124,6 +4325,12 @@ mod tests {
         assert_eq!(
             path(b"/proc/8/task/9/patch_state"),
             at(8, Some(9), TaskEntry::PatchState)
+        );
+        // `sched` of a process, the reader's own too, and of a thread.
+        assert_eq!(path(b"/proc/self/sched"), at(7, None, TaskEntry::Sched));
+        assert_eq!(
+            path(b"/proc/8/task/9/sched"),
+            at(8, Some(9), TaskEntry::Sched)
         );
         // `schedstat` of a process, the reader's own too, and of a thread.
         assert_eq!(

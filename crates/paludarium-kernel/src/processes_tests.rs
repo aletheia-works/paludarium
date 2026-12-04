@@ -8663,8 +8663,8 @@ mod proc_names {
             "/proc/partitions",
             "/proc/sys/vm/swappiness",
             "/proc/sys/kernel/planted",
-            "/proc/self/sched",
-            "/proc/1/sched",
+            "/proc/self/stack",
+            "/proc/1/stack",
             "/proc/tty/drivers",
         ] {
             fs.open(f.as_bytes(), 0o102, 0o644)
@@ -8722,8 +8722,8 @@ mod proc_names {
             "/proc/partitions",
             "/proc/sys/vm/swappiness",
             "/proc/sys/kernel/planted",
-            "/proc/self/sched",
-            "/proc/1/sched",
+            "/proc/self/stack",
+            "/proc/1/stack",
             "/proc/tty",
             "/proc/tty/drivers",
             "/proc/plink",
@@ -8796,7 +8796,7 @@ mod proc_names {
             "partitions",
             "plink",
             "tty",
-            "sched",
+            "stack",
             "swappiness",
             "planted",
         ];

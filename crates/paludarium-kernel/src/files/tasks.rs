@@ -1178,6 +1178,62 @@ fn oom_writer(
         Ok((count, position))
     })
 }
+/// `sched` of the task, as Linux's `sched_show` makes it at each read
+/// ([`crate::proc::render_sched`]): of the thread, the leader for the
+/// process, numbered as the proc file system it is read through numbers
+/// it; `ESRCH` once it has been reaped. A write, as Linux's `sched_write`,
+/// clears the schedstats, of which there are none here, takes all that is
+/// written and leaves the position where it was; `ESRCH` once the task has
+/// been reaped.
+fn sched(
+    c: &Context<'_>,
+    task: &Task,
+    (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
+) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
+    let (processes, which) = at_read(c.processes, task);
+    let held = processes.clone();
+    let host = std::sync::Arc::clone(c.shared_host);
+    let seen = crate::proc_mounts::current();
+    let text: crate::proc::Text = std::sync::Arc::new(move || {
+        crate::proc_mounts::viewing(seen.clone(), || {
+            let AtRead {
+                processes, view, ..
+            } = AtRead::find(&processes, which)?;
+            let (_, reader) = crate::proc::caller();
+            let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
+            let group = &task.view.group;
+            let usage = group.last_thread_usage(task.tid);
+            let count = |pick: fn(&crate::Usage) -> &std::sync::atomic::AtomicU64| {
+                usage.as_ref().map_or(0, |usage| {
+                    pick(usage).load(std::sync::atomic::Ordering::SeqCst)
+                })
+            };
+            let monotonic = || host.clock(paludarium_host::ClockId::Monotonic);
+            let (before, after) = (monotonic()?, monotonic()?);
+            Ok(crate::proc::render_sched(&crate::proc::SchedShow {
+                name: &task.public.name,
+                pid: crate::files::shown_number(task.tid).unwrap_or(task.tid),
+                threads: task.threads(),
+                runtime: group.last_thread_cpu(task.tid).unwrap_or(0),
+                migrations: count(|usage| &usage.migrations),
+                switches: count(|usage| &usage.switches),
+                nice: group.nice(task.tid).unwrap_or(0),
+                sched: &group.sched(task.tid),
+                base_slice: crate::syscalls::scheduler_slice(&*host).slice,
+                memory: task.memory().is_some(),
+                clock_delta: after.saturating_sub(before),
+            }))
+        })
+    });
+    std::sync::Arc::new(
+        crate::proc::single_file(text, flags, stat, owner).writing(Box::new(
+            move |bytes, position| {
+                AtRead::find(&held, which)?;
+                Ok((bytes.len(), position))
+            },
+        )),
+    )
+}
 /// `autogroup` of the process, made when it is read, as Linux's
 /// `sched_autogroup_show` makes it: its autogroup's number and nice value;
 /// `ESRCH` once it has been reaped. A write sets that nice value for every
@@ -1687,6 +1743,7 @@ pub(super) fn at_read_file(
         TaskEntry::TimensOffsets => timens_offsets(c, task, (flags, stat, owner)),
         TaskEntry::Children => children(c.processes, task, (flags, stat, owner)),
         TaskEntry::Autogroup => autogroup(c, task, (flags, stat, owner)),
+        TaskEntry::Sched => sched(c, task, (flags, stat, owner)),
         _ if made_at_read(entry) => text_file(c, task, entry, flags, stat, owner),
         _ => return None,
     })
@@ -2072,6 +2129,7 @@ pub(super) fn stat(
         | TaskEntry::CoredumpFilter
         | TaskEntry::TimensOffsets
         | TaskEntry::Autogroup
+        | TaskEntry::Sched
         | TaskEntry::LoginUid => FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(0)

@@ -4241,7 +4241,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リンクそのものを開き、読んだプロセスの PID を読み、自分を `/proc/self` と
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`mountstats`、`clear_refs`、`smaps`、`smaps_rollup`、
-  `pagemap`、`wchan`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
+  `pagemap`、`wchan`、`sched`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
   `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`patch_state`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`autogroup`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
@@ -4351,7 +4351,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`--mount /:/` ではホストの項目）は並べません。`ps`、`pgrep`、`pidof` が読むのはこれです。ほかのプロセスの `/proc/<pid>`（0555 で、持ち主はその実効 ID）には、
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
-  `schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
+  `sched`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
   `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`patch_state`（0400）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`autogroup`、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`mountstats`（0400）、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
@@ -4395,7 +4395,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じで（ダンプできないプロセスのディレクトリ（0555）もそのプロセスのものです）、開くときは Linux の `generic_permission` と同じく、ほかの何よりも先に通常の
   ファイルのモードをその持ち主に対して確かめます（`EACCES`）。書き込むには、`comm`、
   `oom_adj`、`oom_score_adj`、`loginuid`、`coredump_filter`、`uid_map`、`gid_map`、`projid_map`、
-  `setgroups`、`autogroup`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
+  `setgroups`、`sched`、`autogroup`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
   `auxv`、`pagemap`、`mem` を読むには持ち主か `CAP_DAC_OVERRIDE` が要ります。開いたものの `fstat` は、
   このプロセス自身のもの（前述）と同じく持ち主を示します。`statm` と `limits` は、Linux と同じく誰でも読めます。
   `fd` そのものを読むことと中を探すことは、Linux の
@@ -4443,6 +4443,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   誰でも読め、Linux の `proc_pid_schedstat` と同じく、読むときに作る 1 行です。
   タスク自身（プロセスのものはリーダー）が CPU にいた時間をナノ秒で（CPU クロックが示す
   ものと同じです）、CPU を待った時間、CPU に乗った回数を並べます（制限を参照）。
+
+- `sched`（0644。スレッドにもあります）は誰でも読め、読むときに作ります。Linux の
+  `proc_sched_show_task` が、schedstats を切り（`kernel.sched_schedstats` が既定の 0）、
+  使用率の制限（uclamp）、`sched_ext`、NUMA バランシングを組み込んだ、NUMA ノードが 1 つの
+  マシンで書くとおりです。タスクの名前、ID、スレッド数の見出しのあとに、CPU にいた時間、
+  移動の回数、スイッチの回数（プロセスのものはリーダーのもの）、nice 値からの負荷の重み
+  （`SCHED_IDLE` では 3。1/1024 を単位とします）、使用率の制限、ポリシー、優先度、
+  公平なポリシーではスライス、`SCHED_DEADLINE` では実行時間を並べます。公平クラス自身の
+  数値は 0 です（制限を参照）。書き込みは、Linux の `sched_write` と同じく schedstats
+  （ここにはありません）を消し、書いたものをすべて受け取ったと返します。回収された
+  タスクは `ESRCH` です。
 
 - `autogroup`（0644）はプロセスの autogroup のもので、Linux の `sched_autogroup_show` と同じく
   `/autogroup-<n> nice <nice>` と書きます。プロセスは、サービスマネージャーが `setsid` で

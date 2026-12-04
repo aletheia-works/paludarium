@@ -1103,6 +1103,8 @@ mod linux {
         processes_proc_patch_state => ("proc-patch-state", "process", root),
         // Reads a process's personality and wchan as other users.
         processes_proc_personality_wchan => ("proc-personality-wchan", "process", root),
+        // Sets real-time policies, and writes its sched as another user.
+        processes_proc_sched => ("proc-sched", "process", root),
         // Reads root's schedstat as another user.
         processes_proc_schedstat => ("proc-schedstat", "process", root),
         processes_proc_self_link => ("proc-self-link", "process"),

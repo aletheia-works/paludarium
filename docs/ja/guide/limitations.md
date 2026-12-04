@@ -167,7 +167,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
   `vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_memory`、`vm/unprivileged_userfaultfd` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
-  （`stack`、`sched`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
+  （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
   Linux はそれらを見せ、ほかのプロセスの `stack` なども root に見せます。セキュリティー
   モジュールがあると Linux には `attr` があり、AppArmor のもとでは `current` が `unconfined` を
@@ -220,7 +220,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   同じ理由で、`/proc/<pid>/schedstat` は CPU を待った時間を 0 とし、CPU に乗った回数を
   眠った回数（動いている間はそれより 1 多い数）とします。`/proc/<pid>/autogroup` で
   autogroup に設定した nice 値は保って示しますが、ゲストのスレッドはホストがスケジュール
-  するので、どのプロセスが CPU を使える量も変えません。
+  するので、どのプロセスが CPU を使える量も変えません。どのプロセスにもこのファイルが
+  あり、autogroup を有効にした（Ubuntu が起動するとおりの）Linux と同じです。Linux で
+  `ENOENT` になる起動オプション `noautogroup` と `kernel.sched_autogroup_enabled` の 0 は
+  再現しません。同じ理由で、`/proc/<pid>/sched` は、再現しない公平クラスの数値
+  `se.exec_start`、`se.vruntime`、`se.avg.load_sum`、`se.avg.runnable_sum`、
+  `se.avg.util_sum`、`se.avg.load_avg`、`se.avg.runnable_avg`、`se.avg.util_avg`、
+  `se.avg.last_update_time`、`se.avg.util_est` を 0 とし、`nr_involuntary_switches` と
+  NUMA のフォールトの数も 0 とします。デッドラインタスクの `dl.runtime` は残りではなく
+  求めた実行時間、`dl.deadline` は 0 とします。
   数えるページテーブルのバイト数がないので、`status` には `VmPTE` がありません。`VmPin` は、
   登録した io_uring のバッファーのページを、それを登録したアドレス空間に数えます。Linux は
   リングを作った空間に数えます。ほかのプロセスのスレッドが

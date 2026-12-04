@@ -20566,6 +20566,192 @@ static int proc_patch_state_case(void) {
     printf("nobody status=%d\n", reaped(kid));
     return 0;
 }
+/* The proc-sched case: /proc/<pid>/sched, of which it prints only what is
+   the same on every run: the header, the field names in order, whether
+   every field is in Linux's width, and the values the task's attributes
+   give. */
+static char schd_text[8192];
+/* Reads `path` into schd_text: its length, or -errno. */
+static int schd_read(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    int length = 0;
+    for (ssize_t n; (n = read(fd, schd_text + length, sizeof schd_text - 1 - length)) > 0;) length += n;
+    close(fd);
+    schd_text[length] = 0;
+    return length;
+}
+/* The value of field `name` in schd_text, or `missing`. */
+static long long schd_value(const char *name, long long missing) {
+    size_t length = strlen(name);
+    for (char *line = schd_text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
+        if (!strncmp(line, name, length) && line[length] == ' ' && strlen(line) > 46 && line[45] == ':')
+            return strtoll(line + 46, NULL, 10);
+    return missing;
+}
+/* Prints `label`: the header's shape for `pid` and `threads`, the names in
+   order, whether each field line is 67 bytes, and the values `names` (a
+   space-separated list) has. */
+static void schd_show(const char *label, const char *path, long pid, int threads, const char *names) {
+    int length = schd_read(path);
+    printf("%s: read=%d", label, length < 0 ? length : 1);
+    if (length < 0) {
+        printf("\n");
+        return;
+    }
+    char comm[32] = "", header[96];
+    char *end = strchr(schd_text, '\n');
+    if (end && end - schd_text < (long)sizeof header) {
+        memcpy(header, schd_text, end - schd_text);
+        header[end - schd_text] = 0;
+        char *open = strrchr(header, '(');
+        if (open && open > header) memcpy(comm, header, open - header - 1 < 31 ? open - header - 1 : 31);
+        long shown = -1;
+        int count = -1;
+        printf(" header=%d", open && sscanf(open, "(%ld, #threads: %d)", &shown, &count) == 2 &&
+                                     shown == pid && count == threads && comm[0]);
+    }
+    int formed = 1, lines = 0;
+    printf(" names=");
+    for (char *line = end ? end + 1 : schd_text; *line;) {
+        char *next = strchr(line, '\n');
+        size_t width = next ? (size_t)(next - line) : strlen(line);
+        if (lines == 0) formed &= width == 67 && strspn(line, "-") == 67;
+        else if (width > 45 && line[45] == ':') {
+            formed &= width == 67;
+            int name = 45;
+            while (name > 0 && line[name - 1] == ' ') name--;
+            printf("%.*s,", name, line);
+        } else {
+            size_t name = strcspn(line, "= ");
+            printf("%.*s,", (int)name, line);
+        }
+        lines++;
+        if (!next) break;
+        line = next + 1;
+    }
+    printf(" formed=%d", formed);
+    long long switches = schd_value("nr_switches", -1);
+    printf(" switches=%d", switches >= 0 && switches == schd_value("nr_voluntary_switches", -2) +
+                                                              schd_value("nr_involuntary_switches", -2));
+    char wanted[256];
+    snprintf(wanted, sizeof wanted, "%s", names);
+    for (char *name = strtok(wanted, " "); name; name = strtok(NULL, " "))
+        printf(" %s=%lld", name, schd_value(name, -999));
+    long long slice = schd_value("se.slice", -999);
+    printf(" slice=%s\n", slice == -999 ? "none" : slice > 0 ? "some" : "0");
+}
+/* schd_show with the value names as Linux writes them: "effective uclamp.min"
+   has a space, which strtok would split. */
+static void schd_check(const char *label, const char *path, long pid, int threads) {
+    schd_show(label, path, pid, threads, "se.load.weight uclamp.min uclamp.max policy prio ext.enabled");
+    printf("%s: effective=%lld,%lld\n", label, schd_value("effective uclamp.min", -999),
+           schd_value("effective uclamp.max", -999));
+}
+static int schd_go[2], schd_ready[2];
+static void *schd_thread(void *unused) {
+    (void)unused;
+    char path[96];
+    long tid = syscall(SYS_gettid);
+    snprintf(path, sizeof path, "/proc/self/task/%ld/sched", tid);
+    schd_check("thread", path, tid, 2);
+    schd_check("thread-self", "/proc/thread-self/sched", tid, 2);
+    char byte = 'r';
+    if (write(schd_ready[1], &byte, 1) != 1 || read(schd_go[0], &byte, 1) != 1) return NULL;
+    return NULL;
+}
+static int proc_sched_case(void) {
+    char path[96];
+    long pid = getpid();
+    schd_check("self", "/proc/self/sched", pid, 1);
+    struct stat st = {0};
+    int got = stat("/proc/self/sched", &st);
+    printf("mode: stat=%d %o\n", got, st.st_mode & 07777);
+    int fd = open("/proc/self/sched", O_WRONLY);
+    printf("write: %ld\n", fd < 0 ? -errno : (long)write(fd, "0\n", 2));
+    if (fd >= 0) close(fd);
+    printf("nice 5: %d\n", setpriority(PRIO_PROCESS, 0, 5));
+    schd_check("niced", "/proc/self/sched", pid, 1);
+    struct attr a = {.size = sizeof a, .flags = 0x08 | 0x10 | 0x20 | 0x40, .util_min = 100, .util_max = 800};
+    printf("clamps: %ld\n", syscall(SYS_sched_setattr, 0, &a, 0) ? -errno : 0L);
+    schd_check("clamped", "/proc/self/sched", pid, 1);
+    if (pipe(schd_go) || pipe(schd_ready)) return 80;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, schd_thread, NULL)) return 81;
+    char byte;
+    if (read(schd_ready[0], &byte, 1) != 1) return 82;
+    schd_check("leader of two", "/proc/self/sched", pid, 2);
+    if (write(schd_go[1], &byte, 1) != 1 || pthread_join(thread, NULL)) return 83;
+    char parent[64];
+    snprintf(parent, sizeof parent, "/proc/%ld/sched", pid);
+    static const struct {
+        const char *label;
+        int policy, priority;
+    } policies[] = {{"fifo", SCHED_FIFO, 10}, {"rr", SCHED_RR, 1}, {"batch", SCHED_BATCH, 0},
+                    {"idle", SCHED_IDLE, 0}};
+    for (size_t i = 0; i < sizeof policies / sizeof *policies; i++) {
+        fflush(stdout);
+        pid_t kid = fork();
+        if (kid < 0) return 84;
+        if (!kid) {
+            struct sched_param param = {.sched_priority = policies[i].priority};
+            /* The system call: musl's sched_setscheduler is always ENOSYS. */
+            printf("%s: set=%d\n", policies[i].label,
+                   syscall(SYS_sched_setscheduler, 0, policies[i].policy, &param) ? -errno : 0);
+            schd_check(policies[i].label, "/proc/self/sched", getpid(), 1);
+            fflush(stdout);
+            _exit(0);
+        }
+        printf("%s status=%d\n", policies[i].label, reaped(kid));
+    }
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid < 0) return 85;
+    if (!kid) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+            _exit(80);
+        int own = open("/proc/self/sched", O_WRONLY);
+        printf("nobody own write: %ld\n", own < 0 ? -errno : (long)write(own, "1", 1));
+        if (own >= 0) close(own);
+        int other = open(parent, O_WRONLY);
+        printf("nobody root's write: %d\n", other < 0 ? -errno : 0);
+        if (other >= 0) close(other);
+        printf("nobody root's read: %d\n", schd_read(parent) < 0 ? schd_read(parent) : 1);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("nobody status=%d\n", reaped(kid));
+    fflush(stdout);
+    int done[2];
+    if (pipe(done)) return 86;
+    kid = fork();
+    if (kid < 0) return 87;
+    if (!kid) {
+        close(done[0]);
+        _exit(0);
+    }
+    close(done[1]);
+    while (read(done[0], &byte, 1) > 0)
+        ;
+    close(done[0]);
+    char zombie[64];
+    snprintf(zombie, sizeof zombie, "/proc/%d/sched", (int)kid);
+    /* Until it has ended. */
+    for (int i = 0; i < 1000; i++) {
+        char state[64], line[256];
+        snprintf(state, sizeof state, "/proc/%d/stat", (int)kid);
+        FILE *f = fopen(state, "r");
+        int ended = f && fgets(line, sizeof line, f) && strstr(line, ") Z ");
+        if (f) fclose(f);
+        if (ended) break;
+        usleep(1000);
+    }
+    schd_show("zombie", zombie, kid, 1, "policy prio");
+    printf("zombie status=%d\n", reaped(kid));
+    printf("reaped: %d\n", schd_read(zombie));
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -50262,6 +50448,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-schedstat")) return proc_schedstat_case();
     if (!strcmp(mode, "proc-autogroup")) return proc_autogroup_case();
     if (!strcmp(mode, "proc-patch-state")) return proc_patch_state_case();
+    if (!strcmp(mode, "proc-sched")) return proc_sched_case();
     if (!strcmp(mode, "prctl-memory-merge")) return prctl_memory_merge_case(self);
     if (!strcmp(mode, "prctl-memory-merge-exec")) return prctl_memory_merge_after_exec();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();

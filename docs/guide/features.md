@@ -5004,7 +5004,7 @@ kernel.
   as the PID of the process reading it and names itself `/proc/self`; then
   `/proc/self/status`, `stat`, `statm`, `cmdline`, `environ`, `auxv`,
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`, `mountstats`,
-  `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `schedstat`, `cgroup`, `oom_score`, `oom_adj`,
+  `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `sched`, `schedstat`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `patch_state`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `autogroup`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
@@ -5140,7 +5140,7 @@ kernel.
   process's `/proc/<pid>` (0555, owned by its effective IDs) has `status`,
   `stat`, `statm`, `cmdline`, `environ` (0400), `auxv` (0400), `limits`, `personality` (0400),
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
-  `schedstat`, `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
+  `sched`, `schedstat`, `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
   `timers`, `timerslack_ns` (0666), `patch_state` (0400), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `autogroup`, `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `mountstats` (0400), `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
@@ -5192,7 +5192,7 @@ kernel.
   file's mode for that owner before anything else, as Linux's
   `generic_permission` does (`EACCES`): writing needs `CAP_DAC_OVERRIDE`
   but for `comm`, `oom_adj`, `oom_score_adj`, `loginuid`, `coredump_filter`,
-  `uid_map`, `gid_map`, `projid_map`, `setgroups`, `autogroup` and `timens_offsets` (0644) and `timerslack_ns`
+  `uid_map`, `gid_map`, `projid_map`, `setgroups`, `sched`, `autogroup` and `timens_offsets` (0644) and `timerslack_ns`
   (0666), and
   reading `environ`, `auxv`, `pagemap` or `mem` needs the owner or
   `CAP_DAC_OVERRIDE`. `fstat` of an opened one shows the owner as this
@@ -5249,6 +5249,19 @@ kernel.
   task's own time on a CPU in nanoseconds (the leader's for the process),
   which its CPU clock gives too, its time waiting for a CPU and the times
   it came onto one (see limitations).
+
+- `sched` (0644, a thread's too), which any reader reads, is made when
+  read, as Linux's `proc_sched_show_task` writes it with schedstats off
+  (`kernel.sched_schedstats` 0, its default) and utilization clamps,
+  `sched_ext` and NUMA balancing built in, on one NUMA node: a header of
+  the task's name, ID and threads, then its time on a CPU, migrations and
+  switches (the leader's for the process), its load weight from its nice
+  value (`SCHED_IDLE`'s 3 under that policy, in units of 1/1024), its
+  clamps, policy and priority, and its slice under a fair policy or its
+  runtime under `SCHED_DEADLINE`. The fair class's own figures are 0 (see
+  limitations). A write, as Linux's `sched_write`, clears the schedstats,
+  of which there are none, and returns all that was written; `ESRCH` once
+  the task has been reaped.
 
 - `autogroup` (0644) is of the process's autogroup, as Linux's
   `sched_autogroup_show` writes it: `/autogroup-<n> nice <nice>`. A process

@@ -199,7 +199,7 @@ verified.
   (`/proc/interrupts`, `/proc/partitions`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
   `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
   `vm/mmap_min_addr`, `vm/overcommit_memory` and `vm/unprivileged_userfaultfd`, ...) and the other names in
-  the reader's own directory (`stack`, `sched`, `attr`, ...) are `ENOENT`, as in
+  the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
   another process's directory, whatever the filesystem holds there (with
   `--mount /:/`, the host's `/proc`), where Linux shows them, and root
   `stack` and the rest of another's. With a security module Linux has `attr`,
@@ -265,7 +265,17 @@ verified.
   waited for a CPU, and as the times it came onto one those it went to
   sleep, and one more while it runs. The nice value an autogroup's
   `/proc/<pid>/autogroup` sets is kept and shown, but the host schedules the
-  guest's threads, so it gives no process more or less of a CPU.
+  guest's threads, so it gives no process more or less of a CPU. Every
+  process has its file, as on Linux with autogroups on (as Ubuntu boots);
+  the `noautogroup` boot option and `kernel.sched_autogroup_enabled` 0,
+  where Linux's is `ENOENT`, are not modelled. For the same reason
+  `/proc/<pid>/sched` shows 0 as the fair class's figures it does not
+  model: `se.exec_start`, `se.vruntime`, `se.avg.load_sum`,
+  `se.avg.runnable_sum`, `se.avg.util_sum`, `se.avg.load_avg`,
+  `se.avg.runnable_avg`, `se.avg.util_avg`, `se.avg.last_update_time` and
+  `se.avg.util_est`; 0 as `nr_involuntary_switches` and the NUMA fault
+  counts; and for a deadline task its `dl.runtime` as the runtime it asked
+  for, not what is left of it, and its `dl.deadline` as 0.
   `status` has no `VmPTE`, as there are no page tables whose bytes to
   count. Its `VmPin` counts a registered io_uring buffer's pages on the
   address space that registers it, where Linux counts them on the space

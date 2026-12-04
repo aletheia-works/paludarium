@@ -1567,12 +1567,27 @@ impl ThreadGroup {
             .next_deadline(self.suspended.load(Ordering::SeqCst))
     }
     /// Keeps how far the boot-time clock `boot` is ahead of the monotonic
-    /// clock `mono`, read together; if that grew, the host was suspended,
-    /// and every wait looks at the deadlines again.
+    /// clock `mono`, read one after the other; if that grew by 1 ms or
+    /// more, the host was suspended, and every wait looks at the deadlines
+    /// again. Less is taken as the time between the two reads, which would
+    /// otherwise wake the waits for nothing.
     pub(crate) fn note_suspended(&self, mono: u64, boot: u64) {
+        const SKEW: u64 = 1_000_000;
         let suspended = boot.saturating_sub(mono);
-        if self.suspended.fetch_max(suspended, Ordering::SeqCst) < suspended {
-            self.timers_changed();
+        let mut kept = self.suspended.load(Ordering::SeqCst);
+        while suspended >= kept.saturating_add(SKEW) {
+            match self.suspended.compare_exchange(
+                kept,
+                suspended,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.timers_changed();
+                    return;
+                }
+                Err(now) => kept = now,
+            }
         }
     }
     /// While a POSIX timer on a boot-time clock is armed to send a signal,

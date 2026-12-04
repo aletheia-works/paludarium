@@ -1242,7 +1242,7 @@ verified.
     receive buffer, its `truesize` on the CI runner's kernel, while the
     socket's other datagrams take their length, where Linux counts their
     `truesize` too, so a socket may hold more of them before it is full.
-  - Keys have no `/proc/keys`, no `big_key`, `asymmetric`, `encrypted` or `trusted` types, no
+  - Keys have no `big_key`, `asymmetric`, `encrypted` or `trusted` types, no
     Diffie-Hellman, public-key or watch operations (`EOPNOTSUPP`) and no
     `/sbin/request-key` to construct a key. The first process starts with
     no session keyring, where a login gives one, and the kernel's own
@@ -1251,10 +1251,13 @@ verified.
     keys, and keys `kernel.keys.gc_delay` seconds after they expire) is
     done as the next key call begins, not by a worker of its own, and a
     key whose last link goes is gone at once, its quota given back and its
-    owner's `/proc/key-users` line one key shorter, where Linux frees it a
-    little later and counts it there until then; a thread
-    keyring follows only the file-system IDs that `setfsuid`, `setuid`
-    and the like change.
+    owner's `/proc/key-users` line one key shorter and its `/proc/keys`
+    line gone, where Linux frees it a little later and counts it there
+    until then; a thread keyring follows only the file-system IDs that
+    `setfsuid`, `setuid` and the like change. A keyring's usage in
+    `/proc/keys` counts each thread of a process that holds it, where
+    Linux's threads share their credentials until one has a thread
+    keyring, and count once.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

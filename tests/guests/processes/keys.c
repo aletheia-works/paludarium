@@ -677,6 +677,88 @@ static int case_sysctl(void) {
     return 0;
 }
 
+/* keys-proc: /proc/keys as root and as nobody. Serial numbers differ from
+   run to run, so each row names a key this case made, says whether its
+   line was found, and prints the line after the serial; usage is left out
+   for the session keyring, whose count follows the credentials that hold
+   it. The keys' times left are picked to stay in one unit of the line. */
+#define PK_COUNT 9
+static const char *const PK_LABELS[PK_COUNT] = {"session", "user", "logon",  "days", "revoked",
+                                                "expired", "ring",  "other", "hidden"};
+static void pk_show(const char *who, const long *keys) {
+    static char text[1 << 20];
+    int fd = open("/proc/keys", O_RDONLY | O_CLOEXEC);
+    long n = 0, r;
+    while (fd >= 0 && (r = read(fd, text + n, sizeof text - 1 - n)) > 0) n += r;
+    if (fd >= 0) close(fd);
+    text[n] = 0;
+    printf("%s: open=%d\n", who, fd < 0 ? -errno : 0);
+    const char *lines[PK_COUNT] = {0};
+    unsigned long last = 0;
+    int ordered = 1;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        unsigned long serial = strtoul(line, NULL, 16);
+        if (serial <= last) ordered = 0;
+        last = serial;
+        for (int k = 0; k < PK_COUNT; k++)
+            if (keys[k] > 0 && (unsigned long)keys[k] == serial) lines[k] = line;
+    }
+    printf("%s: ordered=%d\n", who, ordered);
+    for (int k = 0; k < PK_COUNT; k++) {
+        const char *line = lines[k];
+        if (!line || strlen(line) < 24)
+            printf("%s %s: none\n", who, PK_LABELS[k]);
+        else if (k == 0)
+            printf("%s %s: [%.7s] [%s]\n", who, PK_LABELS[k], line + 9, line + 23);
+        else
+            printf("%s %s: [%s]\n", who, PK_LABELS[k], line + 9);
+    }
+}
+static int case_proc(void) {
+    start_session();
+    long keys[PK_COUNT];
+    keys[0] = id_of(SESSION, 0);
+    keys[1] = add_key("user", "pk-user", "xyz", 3, SESSION);
+    keys[2] = add_key("logon", "pk:logon", "pq", 2, SESSION);
+    keys[3] = add_key("user", "pk-days", "d", 1, SESSION);
+    keys[4] = add_key("user", "pk-revoked", "rr", 2, SESSION);
+    keys[5] = add_key("user", "pk-expired", "e", 1, SESSION);
+    keys[6] = add_key("keyring", "pk-ring", NULL, 0, SESSION);
+    keys[7] = add_key("user", "pk-other", "oo", 2, keys[6]);
+    keys[8] = add_key("user", "pk-hidden", "h", 1, keys[6]);
+    show("timeout", keyctl(15, keys[1], 90, 0, 0));
+    show("timeout days", keyctl(15, keys[3], 3 * 86400, 0, 0));
+    show("timeout expired", keyctl(15, keys[5], 1, 0, 0));
+    show("revoke", keyctl(3, keys[4], 0, 0, 0));
+    show("setperm other", keyctl(5, keys[7], 0x3f010001, 0, 0));
+    show("setperm logon", keyctl(5, keys[2], 0x3f010001, 0, 0));
+    /* Kept by the process keyring, which the child does not have. */
+    show("link", keyctl(8, keys[6], PROCESS, 0, 0));
+    show("unlink", keyctl(9, keys[6], SESSION, 0, 0));
+    sleep(2);
+    pk_show("root", keys);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(2);
+        pk_show("nobody", keys);
+        start_session();
+        long own[PK_COUNT] = {0};
+        own[0] = id_of(SESSION, 0);
+        own[1] = add_key("user", "pk-own", "abcd", 4, SESSION);
+        pk_show("nobody own", own);
+        pk_show("nobody root's", keys);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self = argc > 2 ? argv[2] : "/keys";
@@ -690,6 +772,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-permissions")) return case_permissions();
     if (!strcmp(mode, "keys-copy-out")) return case_copy_out();
     if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
+    if (!strcmp(mode, "keys-proc")) return case_proc();
     printf("unknown mode %s\n", mode);
     return 2;
 }

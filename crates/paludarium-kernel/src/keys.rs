@@ -321,6 +321,200 @@ impl crate::seq::Records for KeyUsers {
     }
 }
 
+/// `/proc/keys`, opened with `flags`: a line for each key whose owner the
+/// opener's user namespace names and that the opener may view, as
+/// `proc_keys_show` prints it, by serial number. Whether the opener
+/// possesses a key is looked for in the keyrings it had when it opened the
+/// file (`f_cred`), and only for a key whose possessor may view it. A key's
+/// usage is what holds it: the keyrings that link it, each thread whose
+/// keyrings have it, and the registers of a user namespace.
+pub(crate) fn proc_keys(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
+    let rings = keyrings(c);
+    let weak = |ring: &Option<Arc<Key>>| ring.as_ref().map(Arc::downgrade);
+    let records = KeyList {
+        processes: Arc::clone(c.processes),
+        host: Arc::clone(c.shared_host),
+        cred: c.process.credentials.clone(),
+        rings: [
+            weak(&rings.thread),
+            weak(&rings.process),
+            weak(&rings.session),
+        ],
+        default: rings.default,
+    };
+    crate::seq::SeqFile::open(Box::new(records), flags)
+}
+
+struct KeyList {
+    processes: Arc<crate::processes::Processes>,
+    host: Arc<dyn Host>,
+    cred: Credentials,
+    /// The opener's thread, process and session keyrings, which the file
+    /// does not keep.
+    rings: [Option<Weak<Key>>; 3],
+    default: i32,
+}
+
+/// The lines of a read of `/proc/keys`, by serial number, as they were when
+/// it began (`key_serial_lock`): from an index, the key with the first
+/// serial number there or after it.
+struct KeyLines(BTreeMap<u64, Vec<u8>>);
+
+impl crate::seq::Records for KeyLines {
+    fn record(&self, index: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
+        if index > i32::MAX as u64 {
+            return Ok(None);
+        }
+        Ok(self
+            .0
+            .range(index..)
+            .next()
+            .map(|(&serial, line)| (line.clone(), serial + 1)))
+    }
+}
+
+impl KeyList {
+    fn now(&self) -> KeyLines {
+        let keys = &self.processes.keys;
+        let all: Vec<Arc<Key>> = keys
+            .registry()
+            .serials
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let [thread, process, session] = self.rings.clone().map(|ring| ring?.upgrade());
+        let rings = Keyrings {
+            thread,
+            process,
+            session,
+            default: self.default,
+        };
+        // What holds each key before the searches below take it too: not
+        // this list, nor the opener's keyrings just taken.
+        let held_here = |key: &Arc<Key>| {
+            [&rings.thread, &rings.process, &rings.session]
+                .into_iter()
+                .filter(|ring| ring.as_ref().is_some_and(|ring| Arc::ptr_eq(ring, key)))
+                .count()
+        };
+        let usage: Vec<usize> = all
+            .iter()
+            .map(|key| Arc::strong_count(key) - 1 - held_here(key))
+            .collect();
+        let now = self
+            .host
+            .clock(ClockId::Realtime)
+            .map_or(0, |nanos| (nanos / 1_000_000_000) as i64);
+        let user = &self.cred.user;
+        let mut lines = BTreeMap::new();
+        for (key, usage) in all.iter().zip(usage) {
+            let (uid, perm) = {
+                let state = key.lock();
+                (state.uid, state.perm)
+            };
+            if user.id_of(Ids::User, uid).is_none() {
+                continue;
+            }
+            let possessed = perm & possessor(VIEW) != 0
+                && search_rings(
+                    keys,
+                    &rings,
+                    &Search {
+                        cred: &self.cred,
+                        kind: key.kind,
+                        description: &key.description,
+                        target: Some(key),
+                        state_check: false,
+                        skip_expired: false,
+                        check_perm: true,
+                        recurse: true,
+                        too_deep: false,
+                        now,
+                    },
+                )
+                .is_ok();
+            let state = key.lock();
+            if !state.permits(&self.cred, possessed, VIEW) {
+                continue;
+            }
+            lines.insert(key.serial as u64, state.proc_line(key, usage, now, user));
+        }
+        KeyLines(lines)
+    }
+}
+
+impl crate::seq::Records for KeyList {
+    fn record(&self, index: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
+        self.now().record(index)
+    }
+    fn held(&self) -> Option<Box<dyn crate::seq::Records>> {
+        Some(Box::new(self.now()))
+    }
+}
+
+impl State {
+    /// The line of `/proc/keys` of `key`, whose state this is, held by
+    /// `usage` at `now`, its owner and group as `user` names them.
+    fn proc_line(&self, key: &Key, usage: usize, now: i64, user: &crate::users::UserNs) -> Vec<u8> {
+        let expiry = match self.expiry {
+            None => "perm".to_string(),
+            Some(expiry) if now >= expiry => "expd".to_string(),
+            Some(expiry) => {
+                let left = expiry - now;
+                match left {
+                    ..60 => format!("{left}s"),
+                    60..3600 => format!("{}m", left / 60),
+                    3600..86_400 => format!("{}h", left / 3600),
+                    86_400..604_800 => format!("{}d", left / 86_400),
+                    _ => format!("{}w", left / 604_800),
+                }
+            }
+        };
+        let flag = |set: bool, letter: char| if set { letter } else { '-' };
+        // Every key here is instantiated as it is made, none is dead or
+        // under construction by user space.
+        let flags: String = [
+            'I',
+            flag(self.revoked, 'R'),
+            '-',
+            flag(key.in_quota, 'Q'),
+            '-',
+            flag(self.negative.is_some(), 'N'),
+            flag(self.invalidated, 'i'),
+        ]
+        .into_iter()
+        .collect();
+        let name = String::from_utf8_lossy(key.kind.name());
+        let name: String = name.chars().take(9).collect();
+        let mut line = format!(
+            "{:08x} {flags} {usage:5} {expiry:>4} {:08x} {:5} {:5} {name:<9} ",
+            key.serial,
+            self.perm,
+            user.shown(Ids::User, self.uid),
+            user.shown(Ids::Group, self.gid),
+        )
+        .into_bytes();
+        // The type's `describe`: the description and, for a key that is
+        // neither negative nor uninstantiated, its payload's length or the
+        // keys a keyring links.
+        line.extend_from_slice(&key.description);
+        if self.negative.is_none() {
+            match key.kind {
+                Kind::Keyring if self.links.is_empty() => line.extend_from_slice(b": empty"),
+                Kind::Keyring => {
+                    line.extend_from_slice(format!(": {}", self.links.len()).as_bytes())
+                }
+                Kind::User | Kind::Logon => {
+                    line.extend_from_slice(format!(": {}", self.datalen).as_bytes());
+                }
+                Kind::Authority => {}
+            }
+        }
+        line.push(b'\n');
+        line
+    }
+}
+
 impl Keys {
     /// The machine's key sysctls.
     pub(crate) fn limits(&self) -> &Arc<Limits> {
@@ -1129,27 +1323,34 @@ fn user_keyrings(c: &Context<'_>) -> Result<(Arc<Key>, Arc<Key>), Errno> {
     Ok((uid_keyring, session))
 }
 
-/// `get_user_session_keyring_rcu`: the thread's user session keyring if
-/// it has been made.
-fn existing_user_session(c: &Context<'_>) -> Option<Arc<Key>> {
-    let cred = &c.process.credentials;
-    let register = keys(c).space(&cred.user.0, |space| space.register.clone())?;
+/// `get_user_session_keyring_rcu`: the user session keyring of `cred`
+/// if it has been made.
+fn existing_user_session(keys: &Keys, cred: &Credentials, now: i64) -> Option<Arc<Key>> {
+    let register = keys.space(&cred.user.0, |space| space.register.clone())?;
     let uid = cred.user.id_of(Ids::User, cred.uid).unwrap_or(INVALID);
     let name = format!("_uid_ses.{uid}").into_bytes();
-    Keys::keyring_search(&(register, true), cred, Kind::Keyring, &name, false, now(c))
+    Keys::keyring_search(&(register, true), cred, Kind::Keyring, &name, false, now)
         .ok()
         .map(|(keyring, _)| keyring)
 }
 
-/// `search_process_keyrings_rcu`: `s` in the thread's keyrings, in turn,
-/// and in its user session keyring when it has no session keyring. A
-/// thread here never holds a request's authority, so that is all.
+/// `search_process_keyrings_rcu` of the calling thread.
 fn search_process(c: &Context<'_>, s: &Search<'_>) -> Result<KeyRef, Errno> {
-    let rings = keyrings(c);
+    search_rings(keys(c), &keyrings(c), s)
+}
+
+/// `search_cred_keyrings_rcu`: `s` in the keyrings `rings`, in turn, and
+/// in the user session keyring of `s.cred` when they have no session
+/// keyring. A thread here never holds a request's authority, so that is
+/// all.
+fn search_rings(keys: &Keys, rings: &Keyrings, s: &Search<'_>) -> Result<KeyRef, Errno> {
     let mut found: Option<Errno> = None;
     let mut error = Errno::EAGAIN;
     let mut first = true;
-    let session = rings.session.clone().or_else(|| existing_user_session(c));
+    let session = rings
+        .session
+        .clone()
+        .or_else(|| existing_user_session(keys, s.cred, s.now));
     for keyring in [rings.thread.clone(), rings.process.clone(), session].into_iter() {
         let is_first = std::mem::replace(&mut first, false);
         let Some(keyring) = keyring else {

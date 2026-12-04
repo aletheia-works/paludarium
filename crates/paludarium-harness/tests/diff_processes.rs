@@ -614,6 +614,8 @@ mod linux {
         keys_parent => ("keys-parent", "keys", root),
         // Sets up keyrings as root and becomes other users.
         keys_permissions => ("keys-permissions", "keys", root),
+        // Makes keys as root and reads /proc/keys as nobody too.
+        keys_proc => ("keys-proc", "keys", root),
         // Writes root's key sysctls and becomes a user of its own.
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.

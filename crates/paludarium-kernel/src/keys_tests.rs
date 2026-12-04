@@ -661,3 +661,52 @@ fn persistent_keyrings_live_as_long_as_the_sysctl_says() {
     f.advance(2);
     assert_eq!(f.keyctl(&[11, keyring, BUF, 10]), errno(EKEYEXPIRED));
 }
+
+/// `/proc/keys` has a line for each key the reader may view, in serial
+/// order: its flags, usage, time left, permissions, owner and type, and
+/// what the type says of it.
+#[test]
+fn proc_keys_lists_the_keys_the_reader_may_view() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let a = f.add("user", "a", b"xyz", SESSION);
+    assert_eq!(f.keyctl(&[15, a, 90]), 0);
+    // Root's user keyring outlives the session, and so does what it links.
+    let b = f.add("user", "b", b"q", SESSION);
+    assert_eq!(f.keyctl(&[5, b, 0x3f01_0001]), 0);
+    assert_eq!(f.keyctl(&[8, b, USER]), 0);
+    let text = f.read_file("/proc/keys");
+    let reg = b + 1;
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            format!("{session:08x} I--Q---     1 perm 3f130000     0     0 keyring   s: 2"),
+            format!("{a:08x} I--Q---     1   1m 3f010000     0     0 user      a: 3"),
+            format!("{b:08x} I--Q---     2 perm 3f010001     0     0 user      b: 1"),
+            format!("{reg:08x} I--Q---     1 perm 0c030000     0 65534 keyring   .user_reg: 2"),
+            format!(
+                "{:08x} I--Q---     2 perm 1f3f0000     0 65534 keyring   _uid.0: 1",
+                reg + 1
+            ),
+            format!(
+                "{:08x} I--Q---     1 perm 1f3f0000     0 65534 keyring   _uid_ses.0: 1",
+                reg + 2
+            ),
+        ],
+        "{text}"
+    );
+    // A user outside the session sees only what others may view; a revoked
+    // user key has no payload left.
+    assert_eq!(f.keyctl(&[3, b]), 0);
+    f.become_user(1000);
+    let own = f.join(None);
+    let text = f.read_file("/proc/keys");
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            format!("{b:08x} IR-Q---     1 perm 3f010001     0     0 user      b: 0"),
+            format!("{own:08x} I--Q---     1 perm 3f030000  1000  1000 keyring   _ses: empty"),
+        ],
+        "{text}"
+    );
+}

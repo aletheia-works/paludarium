@@ -4231,7 +4231,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   名乗ります。ほかに `/proc/self/status`、`stat`、`statm`、`cmdline`、`environ`、`auxv`、
   `limits`、`personality`、`comm`、`syscall`、`exe`、`cwd`、`root`、`maps`、`numa_maps`、`mem`、`mounts`、`mountinfo`、`mountstats`、`clear_refs`、`smaps`、`smaps_rollup`、
   `pagemap`、`wchan`、`schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、
-  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
+  `coredump_filter`、`io`、`uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`、`patch_state`、`arch_status`、`ksm_merging_pages`、`ksm_stat`、`autogroup`、`timens_offsets`、`fd`、`map_files`、`fdinfo`、`ns`、`task`
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
@@ -4336,12 +4336,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `status`、`stat`、`statm`、`cmdline`、`environ`（0400）、`auxv`（0400）、`limits`、`personality`（0400）、`comm`、
   `syscall`（0400）、`maps`、`numa_maps`、`mem`（0600）、`clear_refs`（0200）、`smaps`、`smaps_rollup`、`pagemap`（0400）、`wchan`、
   `schedstat`、`cgroup`、`oom_score`、`oom_adj`、`oom_score_adj`、`loginuid`、`sessionid`、`coredump_filter`、`io`（0400）、
-  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`mountstats`（0400）、`fd`、`map_files`（0500）、`fdinfo`、
+  `uid_map`、`gid_map`、`projid_map`、`setgroups`、`timers`、`timerslack_ns`（0666）、`patch_state`（0400）、`arch_status`、`ksm_merging_pages`（0400）、`ksm_stat`（0400）、`autogroup`、`timens_offsets`、`exe`、`cwd`、`root`、`mounts`、`mountinfo`、`mountstats`（0400）、`fd`、`map_files`（0500）、`fdinfo`、
   `ns`（0511）、`task` があり、
   Linux の `fs/proc/base.c` と `array.c` が root に見せるとおりに作ります。そこのほかの名前は
   `ENOENT` です。いなかったプロセスや回収されたプロセスのディレクトリも、マウントした
   ホストの `/proc` に何があっても `ENOENT` です。`task` はプロセスのスレッドを並べ、
-  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`mountstats`、`timers`、`timerslack_ns`、`timens_offsets`
+  `/proc/<pid>/task/<tid>`（読むプロセス自身のスレッドも）には `task`、`map_files`、`coredump_filter`、`mountstats`、`autogroup`、`timers`、`timerslack_ns`、`timens_offsets`
   以外の同じファイルと `children` があり、そのスレッドのもの（名前、シグナルのマスク、`Pid` にスレッドの ID、`Tgid` に
   プロセスの ID、スレッド自身の資格情報（プロセスの `status` は `/proc/self/status` も
   含め、Linux の `proc_pid_status` と同じくリーダーのものを示します）、スレッド自身の
@@ -4379,7 +4379,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じで（ダンプできないプロセスのディレクトリ（0555）もそのプロセスのものです）、開くときは Linux の `generic_permission` と同じく、ほかの何よりも先に通常の
   ファイルのモードをその持ち主に対して確かめます（`EACCES`）。書き込むには、`comm`、
   `oom_adj`、`oom_score_adj`、`loginuid`、`coredump_filter`、`uid_map`、`gid_map`、`projid_map`、
-  `setgroups`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
+  `setgroups`、`autogroup`、`timens_offsets`（0644）と `timerslack_ns`（0666）を除いて `CAP_DAC_OVERRIDE` が要り、`environ`、
   `auxv`、`pagemap`、`mem` を読むには持ち主か `CAP_DAC_OVERRIDE` が要ります。開いたものの `fstat` は、
   このプロセス自身のもの（前述）と同じく持ち主を示します。`statm` と `limits` は、Linux と同じく誰でも読めます。
   `fd` そのものを読むことと中を探すことは、Linux の
@@ -4427,6 +4427,19 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   誰でも読め、Linux の `proc_pid_schedstat` と同じく、読むときに作る 1 行です。
   タスク自身（プロセスのものはリーダー）が CPU にいた時間をナノ秒で（CPU クロックが示す
   ものと同じです）、CPU を待った時間、CPU に乗った回数を並べます（制限を参照）。
+
+- `autogroup`（0644）はプロセスの autogroup のもので、Linux の `sched_autogroup_show` と同じく
+  `/autogroup-<n> nice <nice>` と書きます。プロセスは、サービスマネージャーが `setsid` で
+  始めたプログラムと同じく、自分の autogroup で始まります。`setsid` が成功するたびに、
+  それまでのどれよりも後の番号で nice が 0 の新しい autogroup ができます。`fork` は
+  それを共有し、`execve` はそのまま保ちます。書き込みは、Linux の
+  `proc_sched_autogroup_set_nice` と同じく、その autogroup のすべてのプロセスの nice 値を
+  変えます。`kstrtoint` が読むのは最大 12 バイトで、書き込みはその数を返します。-20 から
+  19 の外は `EINVAL`、0 より小さい値には書き手の `RLIMIT_NICE` の余裕か `CAP_SYS_NICE` が
+  要り（`EPERM`）、`CAP_SYS_ADMIN` がなければ、そこまで進んだ最後の書き込み（どのプロセスの
+  ものでも）から 0.1 秒以内の書き込みは `EAGAIN` です。nice 値はスケジュールを何も変えません
+  （制限を参照）。`patch_state`（0400）は、Linux の `proc_pid_patch_state` がライブパッチの
+  移行中でないときと同じく `-1` を読みます。ここで移行中になることはありません。
 
 - `oom_score_adj` と `oom_adj`（0644）、`oom_score`（0444）は、プロセスの `oom_score_adj`
   のものです。これはスレッドが共有し、`fork` の子と `execve` が引き継ぎ、Linux の

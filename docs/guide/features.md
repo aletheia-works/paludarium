@@ -4991,7 +4991,7 @@ kernel.
   `limits`, `personality`, `comm`, `syscall`, `exe`, `cwd`, `root`, `maps`, `numa_maps`, `mem`, `mounts`, `mountinfo`, `mountstats`,
   `clear_refs`, `smaps`, `smaps_rollup`, `pagemap`, `wchan`, `schedstat`, `cgroup`, `oom_score`, `oom_adj`,
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
-  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
+  `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `patch_state`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `autogroup`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
@@ -5121,13 +5121,13 @@ kernel.
   `comm`, `syscall` (0400), `maps`, `numa_maps`, `mem` (0600), `clear_refs` (0200), `smaps`, `smaps_rollup`, `pagemap` (0400), `wchan`,
   `schedstat`, `cgroup`, `oom_score`, `oom_adj`, `oom_score_adj`, `loginuid`, `sessionid`,
   `coredump_filter`, `io` (0400), `uid_map`, `gid_map`, `projid_map`, `setgroups`,
-  `timers`, `timerslack_ns` (0666), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `mountstats` (0400), `fd`, `map_files` (0500), `fdinfo`, `ns`
+  `timers`, `timerslack_ns` (0666), `patch_state` (0400), `arch_status`, `ksm_merging_pages` (0400), `ksm_stat` (0400), `autogroup`, `timens_offsets`, `exe`, `cwd`, `root`, `mounts`, `mountinfo`, `mountstats` (0400), `fd`, `map_files` (0500), `fdinfo`, `ns`
   (0511) and `task`, made as
   `fs/proc/base.c` and `array.c` make them for root; any other name there is
   `ENOENT`, as is the directory of a process that was never there or was
   reaped, whatever a mounted host `/proc` holds. `task` lists the threads of
   the process, and `/proc/<pid>/task/<tid>` (the reader's own threads too)
-  has the same files but `task`, `map_files`, `coredump_filter`, `mountstats`, `timers`, `timerslack_ns` and `timens_offsets`, and
+  has the same files but `task`, `map_files`, `coredump_filter`, `mountstats`, `autogroup`, `timers`, `timerslack_ns` and `timens_offsets`, and
   `children` too, of that thread: its name, its signal masks,
   its ID as `Pid` with the process's as `Tgid`, its own credentials (the
   process's `status`, `/proc/self/status` too, shows the leader's, as Linux's
@@ -5171,7 +5171,7 @@ kernel.
   file's mode for that owner before anything else, as Linux's
   `generic_permission` does (`EACCES`): writing needs `CAP_DAC_OVERRIDE`
   but for `comm`, `oom_adj`, `oom_score_adj`, `loginuid`, `coredump_filter`,
-  `uid_map`, `gid_map`, `projid_map`, `setgroups` and `timens_offsets` (0644) and `timerslack_ns`
+  `uid_map`, `gid_map`, `projid_map`, `setgroups`, `autogroup` and `timens_offsets` (0644) and `timerslack_ns`
   (0666), and
   reading `environ`, `auxv`, `pagemap` or `mem` needs the owner or
   `CAP_DAC_OVERRIDE`. `fstat` of an opened one shows the owner as this
@@ -5228,6 +5228,21 @@ kernel.
   task's own time on a CPU in nanoseconds (the leader's for the process),
   which its CPU clock gives too, its time waiting for a CPU and the times
   it came onto one (see limitations).
+
+- `autogroup` (0644) is of the process's autogroup, as Linux's
+  `sched_autogroup_show` writes it: `/autogroup-<n> nice <nice>`. A process
+  starts in one of its own, as a program a service manager started with
+  `setsid` does; each successful `setsid` makes a new one, numbered after
+  every one before it, of nice 0; `fork` shares it and `execve` keeps it.
+  A write sets its nice value for every process in it, as Linux's
+  `proc_sched_autogroup_set_nice`: `kstrtoint` reads up to 12 bytes of it,
+  which the write returns; a value outside -20 to 19 is `EINVAL`, one below
+  0 needs room in the writer's `RLIMIT_NICE` or `CAP_SYS_NICE` (`EPERM`),
+  and without `CAP_SYS_ADMIN` a write within a tenth of a second of the
+  last that got that far, any process's, is `EAGAIN`. The nice value
+  changes no scheduling (see limitations). `patch_state` (0400) reads `-1`,
+  as Linux's `proc_pid_patch_state` does while no live patch is in
+  transition, and here none ever is.
 
 - `oom_score_adj` and `oom_adj` (0644) and `oom_score` (0444) are of the
   process's `oom_score_adj`, which its threads share, a `fork` child and

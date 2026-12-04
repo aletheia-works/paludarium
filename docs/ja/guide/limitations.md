@@ -218,7 +218,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `status` は、それを `voluntary_ctxt_switches` として示し、`nonvoluntary_ctxt_switches` は
   0 です。`getrusage` と wait の rusage も同じく `ru_nvcsw` に示し、`ru_nivcsw` は 0 です。
   同じ理由で、`/proc/<pid>/schedstat` は CPU を待った時間を 0 とし、CPU に乗った回数を
-  眠った回数（動いている間はそれより 1 多い数）とします。
+  眠った回数（動いている間はそれより 1 多い数）とします。`/proc/<pid>/autogroup` で
+  autogroup に設定した nice 値は保って示しますが、ゲストのスレッドはホストがスケジュール
+  するので、どのプロセスが CPU を使える量も変えません。
   数えるページテーブルのバイト数がないので、`status` には `VmPTE` がありません。`VmPin` は、
   登録した io_uring のバッファーのページを、それを登録したアドレス空間に数えます。Linux は
   リングを作った空間に数えます。ほかのプロセスのスレッドが

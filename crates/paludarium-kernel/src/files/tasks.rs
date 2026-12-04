@@ -417,6 +417,7 @@ fn text(
         TaskEntry::Statm => crate::proc::render_statm(task.memory(), task.code()),
         TaskEntry::Limits => crate::proc::render_limits(&task.view.limits),
         TaskEntry::ArchStatus => crate::proc::render_arch_status(),
+        TaskEntry::PatchState => crate::proc::render_patch_state(),
         // The task's own, the leader's for the process. A guest thread is
         // seen to wait for no CPU, and as nothing preempts it, it comes onto
         // one at its start and after each time it went to sleep: once more
@@ -1177,6 +1178,79 @@ fn oom_writer(
         Ok((count, position))
     })
 }
+/// `autogroup` of the process, made when it is read, as Linux's
+/// `sched_autogroup_show` makes it: its autogroup's number and nice value;
+/// `ESRCH` once it has been reaped. A write sets that nice value for every
+/// process in the autogroup ([`autogroup_writer`]).
+fn autogroup(
+    c: &Context<'_>,
+    task: &Task,
+    (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
+) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
+    let (weak, which) = at_read(c.processes, task);
+    let text: crate::proc::Text = std::sync::Arc::new(move || {
+        let now = AtRead::find(&weak, which)?;
+        let group = now.processes.autogroup(now.pid).ok_or(Errno(3))?;
+        Ok(crate::proc::render_autogroup(group.id, group.nice()))
+    });
+    std::sync::Arc::new(
+        crate::proc::single_file(text, flags, stat, owner).writing(autogroup_writer(c, task)),
+    )
+}
+/// The write operation of `autogroup`, as Linux's `sched_autogroup_write`
+/// and `proc_sched_autogroup_set_nice`: of what is written it takes up to
+/// 12 bytes (`PROC_NUMBUF` less one), which it returns, as `kstrtoint`
+/// reads them with their spaces stripped; `ESRCH` once the process has been
+/// reaped; a nice value outside -20 to 19 is `EINVAL`, and one below 0
+/// needs room in the writer's `RLIMIT_NICE` or `CAP_SYS_NICE` (`EPERM`).
+/// Without `CAP_SYS_ADMIN` a write within a tenth of a second of the last
+/// one that got this far, any process's, is `EAGAIN`. The file position
+/// stays where it was.
+fn autogroup_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
+    /// When the last write that got past the checks was, on the host's
+    /// monotonic clock, as Linux's `next` less a tenth of a second.
+    static LAST: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let (weak, which) = at_read(c.processes, task);
+    let host = std::sync::Arc::clone(c.shared_host);
+    Box::new(move |bytes, position| {
+        let count = bytes.len().min(12);
+        let nice = crate::kstrto::int(crate::kstrto::strstrip(&bytes[..count]), 0)?;
+        let now = AtRead::find(&weak, which)?;
+        if !(-20..=19).contains(&nice) {
+            return Err(Errno::EINVAL);
+        }
+        let (writer_pid, writer_tid) = crate::proc::caller();
+        let capable = |cap| {
+            now.processes
+                .view(writer_pid)
+                .and_then(|writer| writer.group.public(writer_tid))
+                .is_some_and(|writer| writer.credentials.capable(cap))
+        };
+        let nice_limit = now
+            .processes
+            .soft_limit(writer_pid, crate::processes::RLIMIT_NICE);
+        if nice < 0
+            && u64::from(20_i32.abs_diff(nice)) > nice_limit
+            && !capable(crate::credentials::CAP_SYS_NICE)
+        {
+            return Err(Errno::EPERM);
+        }
+        let clock = host.clock(paludarium_host::ClockId::Monotonic)?;
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !capable(crate::credentials::CAP_SYS_ADMIN)
+            && last.is_some_and(|at| clock < at.saturating_add(100_000_000))
+        {
+            return Err(Errno::EAGAIN);
+        }
+        *last = Some(clock);
+        drop(last);
+        let group = now.processes.autogroup(now.pid).ok_or(Errno(3))?;
+        group.set_nice(nice);
+        Ok((count, position))
+    })
+}
 /// `coredump_filter` of the task, as Linux's `proc_coredump_filter_read`
 /// writes it when it is read: the filter bits of its process's address
 /// space in 8 hex digits, or nothing once no thread of it runs there; a
@@ -1586,6 +1660,7 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::Limits
             | TaskEntry::Timers
             | TaskEntry::ArchStatus
+            | TaskEntry::PatchState
             | TaskEntry::Schedstat
             | TaskEntry::Ksm(_)
             | TaskEntry::Cmdline
@@ -1611,6 +1686,7 @@ pub(super) fn at_read_file(
         TaskEntry::TimerSlack => timer_slack(c.processes, task, (flags, stat, owner)),
         TaskEntry::TimensOffsets => timens_offsets(c, task, (flags, stat, owner)),
         TaskEntry::Children => children(c.processes, task, (flags, stat, owner)),
+        TaskEntry::Autogroup => autogroup(c, task, (flags, stat, owner)),
         _ if made_at_read(entry) => text_file(c, task, entry, flags, stat, owner),
         _ => return None,
     })
@@ -1977,6 +2053,7 @@ pub(super) fn stat(
         | TaskEntry::Personality
         | TaskEntry::Syscall
         | TaskEntry::Ksm(_)
+        | TaskEntry::PatchState
         | TaskEntry::Mounts(crate::proc::MountTable::Stats) => crate::proc::private_stat(0),
         // 0444, as Linux's.
         TaskEntry::Wchan | TaskEntry::Schedstat => crate::proc::stat(0),
@@ -1994,6 +2071,7 @@ pub(super) fn stat(
         | TaskEntry::Oom(crate::proc::OomFile::Adj | crate::proc::OomFile::ScoreAdj)
         | TaskEntry::CoredumpFilter
         | TaskEntry::TimensOffsets
+        | TaskEntry::Autogroup
         | TaskEntry::LoginUid => FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(0)
@@ -2090,6 +2168,7 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
                                 | b"map_files"
                                 | b"coredump_filter"
                                 | b"mountstats"
+                                | b"autogroup"
                                 | b"timers"
                                 | b"timerslack_ns"
                                 | b"timens_offsets"

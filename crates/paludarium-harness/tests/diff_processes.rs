@@ -1044,6 +1044,8 @@ mod linux {
         processes_private_file_mapping => ("private-file-mapping", "process"),
         processes_proc_arch_status => ("proc-arch-status", "process"),
         processes_proc_at_read => ("proc-at-read", "process"),
+        // Writes an autogroup's nice value as another user.
+        processes_proc_autogroup => ("proc-autogroup", "process", root),
         processes_proc_block_size => ("proc-block-size", "process"),
         // Makes user namespaces, then becomes an unprivileged user.
         processes_proc_cgroup_ids => ("proc-cgroup-ids", "process", root),
@@ -1093,6 +1095,8 @@ mod linux {
         processes_proc_owner_rename => ("proc-owner-rename", "process", root),
         // Becomes an unprivileged user.
         processes_proc_owners => ("proc-owners", "process", root),
+        // Reads root's patch_state as another user.
+        processes_proc_patch_state => ("proc-patch-state", "process", root),
         // Reads a process's personality and wchan as other users.
         processes_proc_personality_wchan => ("proc-personality-wchan", "process", root),
         // Reads root's schedstat as another user.

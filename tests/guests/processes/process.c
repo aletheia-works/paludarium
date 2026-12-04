@@ -20337,6 +20337,178 @@ static int proc_schedstat_case(void) {
     printf("status=%d\n", reaped(kid));
     return 0;
 }
+/* The proc-autogroup case: /proc/<pid>/autogroup, "/autogroup-<n> nice
+   <nice>" as Linux's proc_sched_autogroup_show_task writes it. A process
+   has one (0644), a thread's directory none. setsid makes a new autogroup,
+   numbered after those before it, of nice 0, which fork shares; a write
+   sets the nice value of every process in it, as kstrtoint reads up to 12
+   bytes, -20 to 19 (EINVAL), below 0 only with CAP_SYS_NICE or room in
+   RLIMIT_NICE (EPERM), and without CAP_SYS_ADMIN not within a tenth of a
+   second of the last (EAGAIN). An ended child still has its line. Numbers
+   differ between runs, so the case prints only how they relate. The case
+   runs as root. */
+static int agrp_read(const char *path, unsigned long *id, int *nice) {
+    char text[128];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n < 0) return -errno;
+    text[n] = 0;
+    char end[2] = "";
+    int got = sscanf(text, "/autogroup-%lu nice %d%1[\n]", id, nice, end);
+    return got == 3 && strchr(text, '\n') == text + n - 1;
+}
+static long agrp_write(const char *path, const char *text, size_t size) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -errno;
+    ssize_t n = write(fd, text, size);
+    int saved = errno;
+    off_t at = lseek(fd, 0, SEEK_CUR);
+    close(fd);
+    if (n < 0) return -saved;
+    return at == 0 ? n : -1000;
+}
+static int proc_autogroup_case(void) {
+    unsigned long first, id, other;
+    int nice, other_nice;
+    printf("self: form=%d\n", agrp_read("/proc/self/autogroup", &first, &nice));
+    struct stat st;
+    printf("mode: %o\n", stat("/proc/self/autogroup", &st) ? 0 : st.st_mode & 07777);
+    char path[96];
+    long tid = syscall(SYS_gettid);
+    snprintf(path, sizeof path, "/proc/self/task/%ld/autogroup", tid);
+    printf("thread: stat=%d\n", stat(path, &st) ? errno : 0);
+    int listed[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, i ? "/proc/self/task/%ld" : "/proc/self", tid);
+        DIR *dir = opendir(path);
+        for (struct dirent *e; dir && (e = readdir(dir));) listed[i] += !strcmp(e->d_name, "autogroup");
+        if (dir) closedir(dir);
+    }
+    printf("listed process=%d thread=%d\n", listed[0], listed[1]);
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid < 0) return 80;
+    if (!kid) {
+        /* A session, and with it an autogroup, of its own. */
+        if (setsid() < 0) _exit(81);
+        agrp_read("/proc/self/autogroup", &id, &nice);
+        printf("setsid: new=%d later=%d nice=%d\n", id != first, id > first, nice);
+        printf("setsid again: %d same=%d\n", setsid() < 0 ? -errno : 0,
+               agrp_read("/proc/self/autogroup", &other, &other_nice) && other == id);
+        const char *path_self = "/proc/self/autogroup";
+        printf("write 5: %ld\n", agrp_write(path_self, "5", 1));
+        agrp_read(path_self, &other, &other_nice);
+        printf("nice=%d\n", other_nice);
+        static const char *const tries[] = {" -3\n", "0x2", "20", "-21", "abc", "", "0000000000004x"};
+        for (size_t i = 0; i < sizeof tries / sizeof *tries; i++) {
+            long r = agrp_write(path_self, tries[i], strlen(tries[i]));
+            agrp_read(path_self, &other, &other_nice);
+            printf("write %zu: %ld nice=%d\n", i, r, other_nice);
+        }
+        unsigned long parent_id;
+        int parent_nice;
+        char parent_path[64];
+        snprintf(parent_path, sizeof parent_path, "/proc/%d/autogroup", (int)getppid());
+        agrp_read(parent_path, &parent_id, &parent_nice);
+        printf("parent's: other=%d\n", parent_id == first);
+        fflush(stdout);
+        /* A child shares it, and a write through it. */
+        pid_t grandchild = fork();
+        if (grandchild < 0) _exit(82);
+        if (!grandchild) {
+            agrp_read("/proc/self/autogroup", &other, &other_nice);
+            printf("child: same=%d nice=%d\n", other == id, other_nice);
+            printf("child write 1: %ld\n", agrp_write("/proc/self/autogroup", "1", 1));
+            fflush(stdout);
+            _exit(0);
+        }
+        printf("child status=%d\n", reaped(grandchild));
+        agrp_read(path_self, &other, &other_nice);
+        printf("after child: nice=%d\n", other_nice);
+        /* As nobody, with no room in RLIMIT_NICE. */
+        fflush(stdout);
+        grandchild = fork();
+        if (grandchild < 0) _exit(83);
+        if (!grandchild) {
+            struct rlimit none = {0, 0};
+            if (setrlimit(RLIMIT_NICE, &none) || setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+                setresuid(65534, 65534, 65534) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+                _exit(80);
+            usleep(250000);
+            printf("nobody -1: %ld\n", agrp_write(path_self, "-1", 2));
+            printf("nobody 7: %ld\n", agrp_write(path_self, "7", 1));
+            printf("nobody 8 at once: %ld\n", agrp_write(path_self, "8", 1));
+            agrp_read(path_self, &other, &other_nice);
+            printf("nobody: nice=%d\n", other_nice);
+            printf("nobody root's: %ld\n", agrp_write(parent_path, "3", 1));
+            fflush(stdout);
+            _exit(0);
+        }
+        printf("nobody status=%d\n", reaped(grandchild));
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("status=%d\n", reaped(kid));
+    unsigned long now;
+    agrp_read("/proc/self/autogroup", &now, &nice);
+    printf("own unchanged=%d\n", now == first);
+    /* Ended and not reaped. */
+    fflush(stdout);
+    kid = fork();
+    if (kid < 0) return 84;
+    if (!kid) _exit(0);
+    siginfo_t info;
+    if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 85;
+    snprintf(path, sizeof path, "/proc/%d/autogroup", (int)kid);
+    printf("zombie: form=%d same=%d\n", agrp_read(path, &id, &nice), id == first);
+    printf("status=%d\n", reaped(kid));
+    printf("reaped: %d\n", agrp_read(path, &id, &nice));
+    return 0;
+}
+/* The proc-patch-state case: /proc/<pid>/patch_state and a thread's, "-1"
+   (KLP_TRANSITION_IDLE) as Linux's proc_pid_patch_state writes it with no
+   live patch in transition: 0400, so nobody reads a dumpable process of
+   its own but not root's. The case runs as root. */
+static void pst_show(const char *label, const char *path) {
+    char text[32];
+    struct stat st = {0};
+    printf("%s: stat=%d", label, stat(path, &st) ? errno : 0);
+    printf(" mode=%o", st.st_mode & 07777);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf(" open=%d\n", errno);
+        return;
+    }
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[n < 0 ? 0 : n] = 0;
+    printf(" read=%zd text=%s", n, text);
+}
+static int proc_patch_state_case(void) {
+    char path[96];
+    pst_show("self", "/proc/self/patch_state");
+    snprintf(path, sizeof path, "/proc/self/task/%ld/patch_state", (long)syscall(SYS_gettid));
+    pst_show("thread", path);
+    pst_show("thread-self", "/proc/thread-self/patch_state");
+    char parent[64];
+    snprintf(parent, sizeof parent, "/proc/%d/patch_state", (int)getpid());
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid < 0) return 80;
+    if (!kid) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) ||
+            prctl(PR_SET_DUMPABLE, 1, 0, 0, 0))
+            _exit(80);
+        pst_show("nobody own", "/proc/self/patch_state");
+        pst_show("nobody root's", parent);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("nobody status=%d\n", reaped(kid));
+    return 0;
+}
 static int pipe_user_pages_case(void) {
     pid_t child = fork();
     if (child == 0) {
@@ -49959,6 +50131,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();
     if (!strcmp(mode, "proc-schedstat")) return proc_schedstat_case();
+    if (!strcmp(mode, "proc-autogroup")) return proc_autogroup_case();
+    if (!strcmp(mode, "proc-patch-state")) return proc_patch_state_case();
     if (!strcmp(mode, "prctl-memory-merge")) return prctl_memory_merge_case(self);
     if (!strcmp(mode, "prctl-memory-merge-exec")) return prctl_memory_merge_after_exec();
     if (!strcmp(mode, "proc-timers")) return proc_timers_case();

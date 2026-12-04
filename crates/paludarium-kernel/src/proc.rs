@@ -133,7 +133,7 @@ pub(crate) fn own_entry(path: &[u8], pid: u32) -> Option<OwnEntry> {
 }
 /// The names in this process's directory, with their `d_type`, in the order
 /// Linux's `tgid_base_stuff` lists them, of the entries paludarium has.
-pub(crate) const OWN_NAMES: [(&[u8], u8); 49] = [
+pub(crate) const OWN_NAMES: [(&[u8], u8); 51] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -145,6 +145,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 49] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"autogroup", 8),
     (b"timens_offsets", 8),
     (b"comm", 8),
     (b"syscall", 8),
@@ -180,6 +181,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 49] = [
     (b"setgroups", 8),
     (b"timers", 8),
     (b"timerslack_ns", 8),
+    (b"patch_state", 8),
     (b"arch_status", 8),
     (b"ksm_merging_pages", 8),
     (b"ksm_stat", 8),
@@ -187,7 +189,7 @@ pub(crate) const OWN_NAMES: [(&[u8], u8); 49] = [
 /// The names in another process's directory, in the same order, with
 /// `children`, which only a thread's directory has, where Linux's
 /// `tid_base_stuff` lists it.
-pub(crate) const TASK_NAMES: [(&[u8], u8); 50] = [
+pub(crate) const TASK_NAMES: [(&[u8], u8); 52] = [
     (b"task", 4),
     (b"fd", 4),
     (b"map_files", 4),
@@ -199,6 +201,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 50] = [
     (b"status", 8),
     (b"personality", 8),
     (b"limits", 8),
+    (b"autogroup", 8),
     (b"timens_offsets", 8),
     (b"comm", 8),
     (b"syscall", 8),
@@ -235,6 +238,7 @@ pub(crate) const TASK_NAMES: [(&[u8], u8); 50] = [
     (b"setgroups", 8),
     (b"timers", 8),
     (b"timerslack_ns", 8),
+    (b"patch_state", 8),
     (b"arch_status", 8),
     (b"ksm_merging_pages", 8),
     (b"ksm_stat", 8),
@@ -292,6 +296,10 @@ pub(crate) enum TaskEntry {
     TimerSlack,
     /// `arch_status`, of its AVX-512 use ([`render_arch_status`]).
     ArchStatus,
+    /// `autogroup`, its process's autogroup, which only a process has.
+    Autogroup,
+    /// `patch_state`, its live patch state ([`render_patch_state`]).
+    PatchState,
     /// `ksm_stat` (`true`) or `ksm_merging_pages`, of the pages KSM merged
     /// in its memory ([`render_ksm`]).
     Ksm(bool),
@@ -415,6 +423,8 @@ pub(crate) fn task_path(
         b"timerslack_ns" => TaskEntry::TimerSlack,
         b"timers" => TaskEntry::Timers,
         b"arch_status" => TaskEntry::ArchStatus,
+        b"autogroup" => TaskEntry::Autogroup,
+        b"patch_state" => TaskEntry::PatchState,
         b"ksm_merging_pages" => TaskEntry::Ksm(false),
         b"ksm_stat" => TaskEntry::Ksm(true),
         b"children" => TaskEntry::Children,
@@ -479,10 +489,10 @@ pub(crate) fn task_path(
         [b"task", tid, ref rest @ ..] => (Some(thread(tid)?), entry(rest)),
         // The process's own `ns`, `net`, user namespace files, mount tables,
         // `auxv`, `limits`, `statm`, `io`, `personality`, `wchan`,
-        // `schedstat`, `syscall`, `mem`, the OOM, core dump, control group, audit and
-        // timer slack files and `children` are here
-        // (`/proc/self/mountinfo` and `mounts` are [`mount_table`]'s); the
-        // rest of its own directory is `own_entry`'s.
+        // `schedstat`, `syscall`, `mem`, the OOM, core dump, control group,
+        // audit, autogroup, live patch and timer slack files and `children`
+        // are here (`/proc/self/mountinfo` and `mounts` are
+        // [`mount_table`]'s); the rest of its own directory is `own_entry`'s.
         [b"ns" | b"net" | b"map_files", ..]
         | [
             b"uid_map" | b"gid_map" | b"projid_map" | b"setgroups" | b"mounts" | b"mountinfo"
@@ -490,19 +500,20 @@ pub(crate) fn task_path(
             | b"personality" | b"wchan" | b"schedstat" | b"syscall" | b"mem" | b"oom_score"
             | b"oom_adj" | b"oom_score_adj" | b"coredump_filter" | b"cgroup" | b"loginuid"
             | b"sessionid" | b"timerslack_ns" | b"timers" | b"arch_status" | b"ksm_merging_pages"
-            | b"ksm_stat" | b"children" | b"timens_offsets",
+            | b"ksm_stat" | b"children" | b"timens_offsets" | b"autogroup" | b"patch_state",
         ] => (None, entry(&parts)),
         _ if pid == own && !own_leader_gone => return None,
         [] => (None, TaskEntry::Directory),
         _ => (None, entry(&parts)),
     };
     // A thread's directory has no `map_files`, `coredump_filter`,
-    // `mountstats`, `timers`, `timerslack_ns` and `timens_offsets`
-    // (`tid_base_stuff`), and only it has `children`.
+    // `mountstats`, `autogroup`, `timers`, `timerslack_ns` and
+    // `timens_offsets` (`tid_base_stuff`), and only it has `children`.
     let entry = match entry {
         TaskEntry::MappedFiles
         | TaskEntry::MappedFile(..)
         | TaskEntry::Mounts(MountTable::Stats)
+        | TaskEntry::Autogroup
         | TaskEntry::CoredumpFilter
         | TaskEntry::Timers
         | TaskEntry::TimerSlack
@@ -1202,6 +1213,16 @@ pub(crate) fn render_arch_status() -> Vec<u8> {
 /// waiting for one (`run_delay`) and the times it came onto one (`pcount`).
 pub(crate) fn render_schedstat(run: u64, wait: u64, arrivals: u64) -> Vec<u8> {
     format!("{run} {wait} {arrivals}\n").into_bytes()
+}
+/// `/proc/<pid>/patch_state`, as Linux's `proc_pid_patch_state` writes it:
+/// `-1` (`KLP_TRANSITION_IDLE`), as no live patch is ever being applied.
+pub(crate) fn render_patch_state() -> Vec<u8> {
+    b"-1\n".to_vec()
+}
+/// `/proc/<pid>/autogroup`, as Linux's `proc_sched_autogroup_show_task`
+/// writes it: the autogroup's number and nice value.
+pub(crate) fn render_autogroup(id: u64, nice: i32) -> Vec<u8> {
+    format!("/autogroup-{id} nice {nice}\n").into_bytes()
 }
 /// `/proc/<pid>/ksm_stat` (`stat`) or `ksm_merging_pages`, as Linux's
 /// `proc_pid_ksm_stat` and `proc_pid_ksm_merging_pages` write them. KSM
@@ -3966,6 +3987,11 @@ mod tests {
         assert_eq!(render_ksm(Some(&mem.view()), true), stat("no"));
     }
     #[test]
+    fn autogroup_and_patch_state_are_written_as_linux_writes_them() {
+        assert_eq!(render_autogroup(12, -3), b"/autogroup-12 nice -3\n");
+        assert_eq!(render_patch_state(), b"-1\n");
+    }
+    #[test]
     fn schedstat_is_one_line_of_three_numbers() {
         assert_eq!(render_schedstat(1_234_567, 0, 3), b"1234567 0 3\n");
     }
@@ -4078,6 +4104,24 @@ mod tests {
             at(8, None, TaskEntry::Personality)
         );
         assert_eq!(path(b"/proc/self/wchan"), at(7, None, TaskEntry::Wchan));
+        // `autogroup` of a process only, the reader's own too, and
+        // `patch_state` of a thread too.
+        assert_eq!(
+            path(b"/proc/self/autogroup"),
+            at(7, None, TaskEntry::Autogroup)
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/autogroup"),
+            at(8, Some(9), TaskEntry::Missing)
+        );
+        assert_eq!(
+            path(b"/proc/self/patch_state"),
+            at(7, None, TaskEntry::PatchState)
+        );
+        assert_eq!(
+            path(b"/proc/8/task/9/patch_state"),
+            at(8, Some(9), TaskEntry::PatchState)
+        );
         // `schedstat` of a process, the reader's own too, and of a thread.
         assert_eq!(
             path(b"/proc/self/schedstat"),

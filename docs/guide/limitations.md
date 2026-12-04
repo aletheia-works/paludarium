@@ -263,7 +263,9 @@ verified.
   and `getrusage` and a wait's rusage as `ru_nvcsw` and 0 as `ru_nivcsw`.
   For the same reason `/proc/<pid>/schedstat` shows 0 as the time a task
   waited for a CPU, and as the times it came onto one those it went to
-  sleep, and one more while it runs.
+  sleep, and one more while it runs. The nice value an autogroup's
+  `/proc/<pid>/autogroup` sets is kept and shown, but the host schedules the
+  guest's threads, so it gives no process more or less of a CPU.
   `status` has no `VmPTE`, as there are no page tables whose bytes to
   count. Its `VmPin` counts a registered io_uring buffer's pages on the
   address space that registers it, where Linux counts them on the space

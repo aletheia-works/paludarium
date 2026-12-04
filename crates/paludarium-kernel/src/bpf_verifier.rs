@@ -37,8 +37,9 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and its
 //!   bounds) is never more than Linux knows, and less in places (the
-//!   low half's own bounds, say): so a jump decided here is decided by
-//!   Linux the same way, and one Linux decides may be walked both ways here.
+//!   low half's bounds after a 64-bit operation, say): so a jump decided
+//!   here is decided by Linux the same way, and one Linux decides may be
+//!   walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -5107,6 +5108,77 @@ mod tests {
                 "{name}: {}",
                 r.line
             );
+        }
+    }
+
+    #[test]
+    fn a_32_bit_jump_s_bounds_are_kept_as_bpf_prog_ranges_has_them() {
+        let word = || ldx(0x18, 2, 10, -8);
+        // The read through R2 is reached only if the last jump is taken.
+        let never = |code: u8, dst: u8, imm: i32| {
+            vec![i(code, dst, 0, 1, imm), exit(), ldx(0x10, 0, 2, 0), exit()]
+        };
+        // A first 32-bit jump of R2 skips `then` and the last jump.
+        let after = |first: Insn, then: Vec<Insn>, last: Vec<Insn>| {
+            let mut first = first;
+            first.off = (then.len() + last.len()) as i16;
+            let mut program = vec![mov(0, 0), word(), first];
+            program.extend(then);
+            program.extend(last);
+            program.push(exit());
+            program
+        };
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "32-bit bound of a word, compared again",
+                after(i(0x26, 2, 0, 0, 100), vec![], never(0x26, 2, 100)),
+            ),
+            (
+                "signed 32-bit bound of a word, compared again",
+                after(i(0x66, 2, 0, 0, 100), vec![], never(0x66, 2, 100)),
+            ),
+            (
+                "32-bit move of a word's bounded low half",
+                after(
+                    i(0x26, 2, 0, 0, 100),
+                    vec![i(0xbc, 2, 2, 0, 0)],
+                    never(0x25, 2, 100),
+                ),
+            ),
+            (
+                "32-bit sum of a word's bounded low half",
+                after(
+                    i(0x26, 2, 0, 0, 100),
+                    vec![i(0x04, 2, 0, 0, 1)],
+                    never(0x26, 2, 101),
+                ),
+            ),
+            (
+                "fill of a word with a bounded low half",
+                after(
+                    i(0x26, 2, 0, 0, 100),
+                    vec![stx_dw(10, 2, -16), ldx(0x18, 3, 10, -16)],
+                    never(0x26, 3, 100),
+                ),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "unsigned 32-bit jump after a signed bound",
+                after(i(0x66, 2, 0, 0, 100), vec![], never(0x26, 2, 100)),
+            ),
+            (
+                "64-bit jump after a 32-bit bound of a word",
+                after(i(0x26, 2, 0, 0, 100), vec![], never(0x25, 2, 100)),
+            ),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
         }
     }
 

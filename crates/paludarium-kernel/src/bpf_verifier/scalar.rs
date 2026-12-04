@@ -15,9 +15,11 @@
 //! - each operation gives Linux's result or less (often nothing at all);
 //! - [`Scalar::tidy`] draws only conclusions Linux draws after each
 //!   operation, in the order it draws them;
-//! - the 32-bit halves are not kept: they come from the 64-bit facts, as
-//!   Linux also derives them, and what a 32-bit jump tells of one is
-//!   kept only as it narrows the register ([`Scalar::holds`]).
+//! - the low half's facts come from the 64-bit ones, as Linux also
+//!   derives them, and from what a 32-bit jump told of it, kept until an
+//!   operation writes the register ([`Half`]); what such a jump tells
+//!   also narrows the register as Linux 7.0 carries it over
+//!   ([`Scalar::holds`]).
 
 /// The width an operation or a comparison works in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -179,9 +181,41 @@ impl Bits {
     }
 }
 
+/// What a 32-bit jump told of a register's low half: its unsigned and
+/// signed intervals, as Linux keeps a register's 32-bit bounds beside the
+/// 64-bit ones. They are kept while the register is copied, spilled and
+/// filled whole, or compared in 64 bits, and forgotten when an operation
+/// writes it (but a 32-bit one, whose result's intervals they are).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+struct Half {
+    umin: u32,
+    umax: u32,
+    smin: i32,
+    smax: i32,
+}
+
+impl Half {
+    const ANY: Half = Half {
+        umin: 0,
+        umax: u32::MAX,
+        smin: i32::MIN,
+        smax: i32::MAX,
+    };
+    /// The intervals of `low`, a scalar of [`Width::W32`].
+    fn of(low: Scalar) -> Half {
+        Half {
+            umin: low.umin as u32,
+            umax: low.umax as u32,
+            smin: low.smin as i32,
+            smax: low.smax as i32,
+        }
+    }
+}
+
 /// A scalar of some width: its known bits, and intervals unsigned and
 /// signed. The facts of a 64-bit register are a `Scalar` of [`Width::W64`];
-/// those of its low half come from them ([`Scalar::low`]).
+/// those of its low half come from them and from `half` ([`Scalar::low`]),
+/// which is [`Half::ANY`] in a scalar of [`Width::W32`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) struct Scalar {
     bits: Bits,
@@ -189,6 +223,7 @@ pub(super) struct Scalar {
     umax: u64,
     smin: i64,
     smax: i64,
+    half: Half,
 }
 
 /// The ways a scalar comparison of two registers can go.
@@ -207,6 +242,7 @@ impl Scalar {
         umax: u64::MAX,
         smin: i64::MIN,
         smax: i64::MAX,
+        half: Half::ANY,
     };
 
     /// Any value of `w`.
@@ -218,6 +254,7 @@ impl Scalar {
             umax: w.max(),
             smin,
             smax,
+            half: Half::ANY,
         }
     }
 
@@ -233,6 +270,7 @@ impl Scalar {
             umax: v,
             smin: w.signed_of(v),
             smax: w.signed_of(v),
+            half: Half::ANY,
         }
     }
 
@@ -255,7 +293,8 @@ impl Scalar {
 
     /// The low half's facts, as a scalar of [`Width::W32`]: its bits, its
     /// unsigned interval when the upper half does not change across the
-    /// 64-bit one, and what these tell.
+    /// 64-bit one, the intervals a 32-bit jump told of it ([`Half`]), and
+    /// what these tell.
     pub(super) fn low(self) -> Scalar {
         let mut low = Scalar::any(Width::W32);
         low.bits = self.bits.cut(Width::W32);
@@ -263,11 +302,16 @@ impl Scalar {
             low.umin = self.umin & 0xffff_ffff;
             low.umax = self.umax & 0xffff_ffff;
         }
+        let half = self.half;
+        low.umin = low.umin.max(u64::from(half.umin));
+        low.umax = low.umax.min(u64::from(half.umax));
+        low.smin = low.smin.max(i64::from(half.smin));
+        low.smax = low.smax.min(i64::from(half.smax));
         low.tidy(Width::W32)
     }
 
     /// The low half zero-extended (`zext_32_to_64`): a 32-bit operation's
-    /// result, or a 32-bit move.
+    /// result, or a 32-bit move, whose low half keeps `low`'s intervals.
     pub(super) fn zero_extended(low: Scalar) -> Scalar {
         Scalar {
             bits: low.bits.cut(Width::W32),
@@ -275,6 +319,7 @@ impl Scalar {
             umax: low.umax,
             smin: low.umin as i64,
             smax: low.umax as i64,
+            half: Half::of(low),
         }
         .tidy(Width::W64)
     }
@@ -295,6 +340,7 @@ impl Scalar {
             umax,
             smin: umin as i64,
             smax: umax as i64,
+            half: Half::ANY,
         }
         .tidy(Width::W64)
     }
@@ -351,6 +397,7 @@ impl Scalar {
                     umax: unsigned(max),
                     smin: min,
                     smax: max,
+                    half: Half::ANY,
                 }
                 .tidy(w);
             }
@@ -369,7 +416,12 @@ impl Scalar {
     /// do not cross the sign; the known bits from the unsigned interval;
     /// the intervals from the bits again. Facts that cannot all hold leave
     /// any value of `w`: a path no value takes is walked all the same.
-    fn tidy(mut self, w: Width) -> Scalar {
+    fn tidy(self, w: Width) -> Scalar {
+        self.tidied(w).unwrap_or(Scalar::any(w))
+    }
+
+    /// [`Scalar::tidy`], or `None` for facts that cannot all hold.
+    fn tidied(mut self, w: Width) -> Option<Scalar> {
         let from_bits = |s: &mut Scalar| {
             s.umin = s.umin.max(s.bits.umin());
             s.umax = s.umax.min(s.bits.umax());
@@ -391,7 +443,7 @@ impl Scalar {
         let empty = self.umin > self.umax
             || self.smin > self.smax
             || self.bits.known & self.bits.unknown != 0;
-        if empty { Scalar::any(w) } else { self }
+        (!empty).then_some(self)
     }
 
     /// An operation of this width with a register of facts `b`. `None`
@@ -410,8 +462,13 @@ impl Scalar {
             Width::W32 => (a.low(), b.low()),
         };
         let r = Scalar::op(op, w, a, b)?;
+        // A 64-bit operation forgets what a jump told of the low half,
+        // even where its result is the operand.
         Some(match w {
-            Width::W64 => r,
+            Width::W64 => Scalar {
+                half: Half::ANY,
+                ..r
+            },
             Width::W32 => Scalar::zero_extended(r),
         })
     }
@@ -611,12 +668,18 @@ impl Scalar {
         let clears = cond == Cond::Clear;
         let a_cleared = clears && lb.known().is_some();
         let b_cleared = clears && !a_cleared && la.known().is_some();
+        // The register keeps what the jump told of its low half, unless
+        // the facts cannot all hold, which leave any value.
         let lift = |r: Scalar, old: Scalar, new: Scalar, cleared: bool| {
-            if new == old && !cleared {
-                r
+            let r = if new == old && !cleared {
+                Some(r)
             } else {
                 r.with_low(new, cleared)
-            }
+            };
+            r.map_or(Scalar::ANY, |r| Scalar {
+                half: Half::of(new),
+                ..r
+            })
         };
         (lift(a, la, na, a_cleared), lift(b, lb, nb, b_cleared))
     }
@@ -628,8 +691,9 @@ impl Scalar {
     /// and a register that is a sign-extended 32-bit value (between
     /// `i32::MIN` and `i32::MAX`) whose low half is not negative is that
     /// half's signed interval. Master's circular intervals keep all of
-    /// this. With `forget`, the intervals are forgotten first.
-    fn with_low(self, low: Scalar, forget: bool) -> Scalar {
+    /// this. With `forget`, the intervals are forgotten first. `None` is
+    /// facts that cannot all hold.
+    fn with_low(self, low: Scalar, forget: bool) -> Option<Scalar> {
         const LOW: u64 = 0xffff_ffff;
         let mut r = if forget {
             Scalar {
@@ -652,7 +716,7 @@ impl Scalar {
             (r.smin, r.smax) = (low.smin, low.smax);
             (r.umin, r.umax) = (low.smin as u64, low.smax as u64);
         }
-        r.tidy(Width::W64)
+        r.tidied(Width::W64)
     }
 
     /// What a comparison `a op b` of scalars of `w` that holds tells of
@@ -673,6 +737,8 @@ impl Scalar {
         }
         let (mut a, mut b) = (a, b);
         match cond {
+            // Each keeps what it knew of its low half: Linux does not
+            // join the two registers' 32-bit bounds in a 64-bit equality.
             Cond::Eq => {
                 let both = Scalar {
                     bits: a.bits.both(b.bits),
@@ -680,8 +746,18 @@ impl Scalar {
                     umax: a.umax.min(b.umax),
                     smin: a.smin.max(b.smin),
                     smax: a.smax.min(b.smax),
+                    half: Half::ANY,
                 };
-                (a, b) = (both, both);
+                (a, b) = (
+                    Scalar {
+                        half: a.half,
+                        ..both
+                    },
+                    Scalar {
+                        half: b.half,
+                        ..both
+                    },
+                );
             }
             Cond::Ne | Cond::Set | Cond::Clear => {}
             // a > b: a is above b's least, b below a's greatest.

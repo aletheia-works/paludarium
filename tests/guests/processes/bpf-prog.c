@@ -3877,6 +3877,17 @@ static int case_ranges(void) {
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("original of a compared byte fill of a 4-byte spill", MOV(0, 0), BYTE, STX_W(10, 2, -16),
          LDX_B(3, 10, -16), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    /* A 32-bit jump's bounds of the low half stay for later 32-bit work. */
+    LOAD("32-bit bound of a word, compared again", MOV(0, 0), WORD, I(0x26, 2, 0, 4, 100),
+         NEVER(0x26, 2, 0, 1, 100), EXIT());
+    LOAD("signed 32-bit bound of a word, compared again", MOV(0, 0), WORD, I(0x66, 2, 0, 4, 100),
+         NEVER(0x66, 2, 0, 1, 100), EXIT());
+    LOAD("32-bit move of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0xbc, 2, 2, 0, 0), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("32-bit sum of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x04, 2, 0, 0, 1), NEVER(0x26, 2, 0, 1, 101), EXIT());
+    LOAD("fill of a word with a bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 6, 100),
+         STX_DW(10, 2, -16), LDX_DW(3, 10, -16), NEVER(0x26, 3, 0, 1, 100), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3915,6 +3926,8 @@ static int case_ranges(void) {
          I(0x07, 3, 0, 0, 1), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("64-bit copy plus 5 beside a 32-bit one", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x04, 3, 0, 0, 5),
          MOV_REG(4, 2), I(0x07, 4, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 4, 0, 1, 105), EXIT());
+    LOAD("unsigned 32-bit jump after a signed bound", MOV(0, 0), WORD, I(0x66, 2, 0, 4, 100),
+         NEVER(0x26, 2, 0, 1, 100), EXIT());
     LOAD("byte spill of a word", MOV(0, 0), WORD, I(0x73, 10, 2, -16, 0), LDX_B(3, 10, -16),
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("4-byte fill of a spill told by a copy plus 0", MOV(0, 0), BYTE, STX_W(10, 2, -16), MOV_REG(3, 2),

@@ -738,31 +738,33 @@ verified.
   that a 32-bit jump tells, as Linux keeps a register's 32-bit bounds,
   for later 32-bit jumps and operations and for copies, spills and fills
   of the whole register, and forgets them when any other operation
-  writes the register, where Linux works out new ones; otherwise it
-  derives them from the 64-bit ones. What such a jump tells also narrows
-  the register as Linux 7.0 carries it over (the low bits, each end
-  moved to the low half's unsigned bounds, and a sign-extended 32-bit
-  value whose low half is not negative bounded by it; master's circular
-  intervals keep all of these). Of the low half too it keeps both the
-  unsigned and the signed bounds, as Linux 7.0 does, where master keeps
-  one circular interval. From `!=` and `BPF_JSET` with a known value it
-  learns what Linux does: a bound that is the value moves off it, a set
-  bit alone is known set, and bits not set are known clear, the bounds
-  made again from the bits. What a jump tells of a register it tells the
-  copies of it that a move, a spill of 8 bytes or a fill made (a 32-bit
-  move of a value below 2^32 and a sign extension of a value whose sign
-  bit is clear too), five at most as master has it (Linux 7.0 tells
-  six), and, moved by the constant, a copy plus or minus one constant of
-  32 bits (in a 32-bit operation, of a value below 2^32), as Linux does:
-  one of a 32-bit operation tells one of a 64-bit operation nothing, nor
-  the other way, and `r += r` makes no copy as in master (7.0 makes
-  one). A narrower spill or fill is a copy, as in Linux, when the value
-  fits in it (a 4-byte fill of a 4-byte spill makes one if the spill was
-  none); where Linux's bounds may say it fits and these do not, it
-  counts among the five but is told nothing. A sign-extending fill is a
-  copy only when the sign bit is clear, as in master (7.0 makes one
-  whenever the value fits). It also prunes no states: a path that
-  reaches a state another was in is not walked again, but its
+  writes the register, where Linux works out new ones, and when a 64-bit
+  `BPF_JSET` that does not hold forgets the register's bounds; otherwise
+  it derives them from the 64-bit ones. What such a jump tells also
+  narrows the register as Linux 7.0 carries it over (the low bits, each
+  end moved to the low half's unsigned bounds, and a sign-extended
+  32-bit value whose low half is not negative bounded by it; master's
+  circular intervals keep all of these). Of the low half too it keeps
+  both the unsigned and the signed bounds, as Linux 7.0 does, where
+  master keeps one circular interval. From `!=` and `BPF_JSET` with a
+  known value it learns what Linux does: a bound that is the value moves
+  off it, a set bit alone is known set, and bits not set are known
+  clear, the bounds made again from the bits. What a jump tells of a
+  register it tells the copies of it that a move, a spill of 8 bytes or
+  a fill made (a 32-bit move of a value below 2^32 and a sign extension
+  of a value whose sign bit is clear too), five at most as master has it
+  (Linux 7.0 tells six), and, moved by the constant, a copy plus or
+  minus one constant of 32 bits (in a 32-bit operation, of a value below
+  2^32), as Linux does: one of a 32-bit operation tells one of a 64-bit
+  operation nothing, nor the other way, and `r += r` makes no copy as in
+  master (7.0 makes one). A narrower spill or fill is a copy, as in
+  Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
+  makes one if the spill was none); where Linux's bounds may say it fits
+  and these do not, it counts among the five but is told nothing. A
+  sign-extending fill is a copy only when the sign bit is clear, as in
+  master (7.0 makes one whenever the value fits). It also prunes no
+  states: a path that reaches a state another was in is not walked
+  again, but its
   instructions are counted all the same, so a program with many branches
   may reach the limits sooner. A lookup's result may be null until a
   64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's

@@ -17,7 +17,8 @@
 //!   operation, in the order it draws them;
 //! - the low half's facts come from the 64-bit ones, as Linux also
 //!   derives them, and from what a 32-bit jump told of it, kept until an
-//!   operation writes the register ([`Half`]); what such a jump tells
+//!   operation writes the register or a `BPF_JSET` that does not hold
+//!   forgets its intervals ([`Half`]); what such a jump tells
 //!   also narrows the register as Linux 7.0 carries it over
 //!   ([`Scalar::holds`]).
 
@@ -184,7 +185,8 @@ impl Bits {
 /// What a 32-bit jump told of a register's low half: its unsigned and
 /// signed intervals, as Linux keeps a register's 32-bit bounds beside the
 /// 64-bit ones. They are kept while the register is copied, spilled and
-/// filled whole, or compared in 64 bits, and forgotten when an operation
+/// filled whole, or compared in 64 bits (but by a `BPF_JSET` that does not
+/// hold, which forgets every interval), and forgotten when an operation
 /// writes it (but a 32-bit one, whose result's intervals they are).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Half {

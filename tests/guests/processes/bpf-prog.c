@@ -3888,6 +3888,15 @@ static int case_ranges(void) {
          I(0x04, 2, 0, 0, 1), NEVER(0x26, 2, 0, 1, 101), EXIT());
     LOAD("fill of a word with a bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 6, 100),
          STX_DW(10, 2, -16), LDX_DW(3, 10, -16), NEVER(0x26, 3, 0, 1, 100), EXIT());
+    /* And a 64-bit operation or a 4-byte fill works its low half out too. */
+    LOAD("64-bit sum of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x07, 2, 0, 0, 1), NEVER(0x26, 2, 0, 1, 101), EXIT());
+    LOAD("64-bit product of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x27, 2, 0, 0, 3), NEVER(0x26, 2, 0, 1, 300), EXIT());
+    LOAD("64-bit or of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x47, 2, 0, 0, 1), NEVER(0x26, 2, 0, 1, 127), EXIT());
+    LOAD("4-byte fill of a word with a bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 6, 100),
+         STX_DW(10, 2, -16), LDX_W(3, 10, -16), NEVER(0x25, 3, 0, 1, 100), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3926,6 +3935,10 @@ static int case_ranges(void) {
          I(0x07, 3, 0, 0, 1), I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("64-bit copy plus 5 beside a 32-bit one", MOV(0, 0), BYTE, MOV_REG(3, 2), I(0x04, 3, 0, 0, 5),
          MOV_REG(4, 2), I(0x07, 4, 0, 0, 5), I(0x25, 3, 0, 4, 100), NEVER(0x25, 4, 0, 1, 105), EXIT());
+    LOAD("64-bit shift right of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x77, 2, 0, 0, 1), NEVER(0x26, 2, 0, 1, 50), EXIT());
+    LOAD("64-bit sum of a word's bounded low half, wrapping", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 5, 100), I(0x07, 2, 0, 0, -1), NEVER(0x26, 2, 0, 1, 99), EXIT());
     LOAD("unsigned 32-bit jump after a signed bound", MOV(0, 0), WORD, I(0x66, 2, 0, 4, 100),
          NEVER(0x26, 2, 0, 1, 100), EXIT());
     LOAD("byte spill of a word", MOV(0, 0), WORD, I(0x73, 10, 2, -16, 0), LDX_B(3, 10, -16),

@@ -370,7 +370,7 @@
 0369 ok 34
 0370 22 div by zero
 0371 13 R3 invalid mem access 'scalar'
-0372 ok 19
+0372 ok 18
 0373 13 R3 invalid mem access 'scalar'
 0374 ok 17
 0375 13 R5 invalid mem access 'scalar'
@@ -978,7 +978,7 @@
 0977 13 R4 invalid mem access 'scalar'
 0978 13 R4 invalid mem access 'scalar'
 0979 ok 14
-0980 ok 33
+0980 ok 23
 0981 ok 15
 0982 13 R5 invalid mem access 'scalar'
 0983 13 R3 invalid mem access 'scalar'
@@ -1665,7 +1665,7 @@
 1664 13 R4 invalid mem access 'scalar'
 1665 ok 15
 1666 13 R5 invalid mem access 'scalar'
-1667 ok 25
+1667 ok 22
 1668 ok 14
 1669 ok 11
 1670 ok 9

@@ -16,10 +16,10 @@
 //! - [`Scalar::tidy`] draws only conclusions Linux draws after each
 //!   operation, in the order it draws them;
 //! - the low half's facts come from the 64-bit ones, as Linux also
-//!   derives them, and from what a 32-bit jump told of it, kept until an
-//!   operation writes the register or a `BPF_JSET` that does not hold
-//!   forgets its intervals ([`Half`]); what such a jump tells
-//!   also narrows the register as Linux 7.0 carries it over
+//!   derives them, and from what a 32-bit jump or operation told of it,
+//!   kept until another operation writes the register or a `BPF_JSET`
+//!   that does not hold forgets its intervals ([`Half`]); what such a
+//!   jump tells also narrows the register as Linux 7.0 carries it over
 //!   ([`Scalar::holds`]).
 
 /// The width an operation or a comparison works in.
@@ -186,8 +186,10 @@ impl Bits {
 /// signed intervals, as Linux keeps a register's 32-bit bounds beside the
 /// 64-bit ones. They are kept while the register is copied, spilled and
 /// filled whole, or compared in 64 bits (but by a `BPF_JSET` that does not
-/// hold, which forgets every interval), and forgotten when an operation
-/// writes it (but a 32-bit one, whose result's intervals they are).
+/// hold, which forgets every interval). An operation that writes it makes
+/// them again: a 32-bit one as its result's, a 4-byte load of the value
+/// as its low half's, a 64-bit one as [`Scalar::half_of`] has them; any
+/// other forgets them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Half {
     umin: u32,
@@ -328,8 +330,12 @@ impl Scalar {
 
     /// A load of `bytes` of this value (1, 2 or 4), zero-extended: its low
     /// bits, and its interval when the bits above do not change across it
-    /// (`coerce_reg_to_size`).
+    /// (`coerce_reg_to_size`). A load of 4 keeps the low half's facts,
+    /// [`Half`] too, as its own.
     pub(super) fn truncated(self, bytes: u32) -> Scalar {
+        if bytes == 4 {
+            return Scalar::zero_extended(self.low());
+        }
         let mask = (1u64 << (bytes * 8)) - 1;
         let (umin, umax) = if self.umin & !mask == self.umax & !mask {
             (self.umin & mask, self.umax & mask)
@@ -464,15 +470,28 @@ impl Scalar {
             Width::W32 => (a.low(), b.low()),
         };
         let r = Scalar::op(op, w, a, b)?;
-        // A 64-bit operation forgets what a jump told of the low half,
-        // even where its result is the operand.
         Some(match w {
             Width::W64 => Scalar {
-                half: Half::ANY,
+                half: Scalar::half_of(op, a, b),
                 ..r
             },
             Width::W32 => Scalar::zero_extended(r),
         })
+    }
+
+    /// The low half's intervals of a 64-bit operation's result, worked out
+    /// in 32 bits beside it as Linux works them out: an addition, a
+    /// subtraction, a product and the bitwise operations, whose low half
+    /// is that operation of the operands' low halves. Of the others, and
+    /// where the result is the operand, the low half comes only from the
+    /// 64-bit result.
+    fn half_of(op: Op, a: Scalar, b: Scalar) -> Half {
+        match op {
+            Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
+                Scalar::op(op, Width::W32, a.low(), b.low()).map_or(Half::ANY, Half::of)
+            }
+            _ => Half::ANY,
+        }
     }
 
     fn op(op: Op, w: Width, a: Scalar, b: Scalar) -> Option<Scalar> {
@@ -916,9 +935,12 @@ mod tests {
     impl Scalar {
         fn holds_value(self, v: u64, w: Width) -> bool {
             let v = v & w.max();
+            let half = self.half;
             v & !self.bits.unknown == self.bits.known
                 && (self.umin..=self.umax).contains(&v)
                 && (self.smin..=self.smax).contains(&w.signed_of(v))
+                && (half.umin..=half.umax).contains(&(v as u32))
+                && (half.smin..=half.smax).contains(&(v as u32 as i32))
         }
     }
 

@@ -727,12 +727,16 @@ verified.
   bits by long multiplication); it keeps the bounds of the low 32 bits
   that a 32-bit jump tells, as Linux keeps a register's 32-bit bounds,
   for later 32-bit jumps and operations and for copies, spills and fills
-  of the whole register, and forgets them when any other operation
-  writes the register, where Linux works out new ones, and when a 64-bit
-  `BPF_JSET` that does not hold forgets the register's bounds; otherwise
-  it derives them from the 64-bit ones. What such a jump tells also
-  narrows the register as Linux 7.0 carries it over (the low bits, each
-  end moved to the low half's unsigned bounds, and a sign-extended
+  of the whole register, and works them out as Linux does when an
+  operation writes the register: a 32-bit operation's are its result's,
+  a 4-byte load of a spilled value's are its low half's, and a 64-bit
+  addition, subtraction, product, `AND`, `OR` or `XOR` works out its
+  result's low half in 32 bits beside it. Any other operation forgets
+  them, where Linux may work out new ones, and so does a 64-bit
+  `BPF_JSET` that does not hold, which forgets the register's bounds;
+  otherwise it derives them from the 64-bit ones. What such a jump tells
+  also narrows the register as Linux 7.0 carries it over (the low bits,
+  each end moved to the low half's unsigned bounds, and a sign-extended
   32-bit value whose low half is not negative bounded by it; master's
   circular intervals keep all of these). Of the low half too it keeps
   both the unsigned and the signed bounds, as Linux 7.0 does, where
@@ -754,8 +758,8 @@ verified.
   sign-extending fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
-  again, but its
-  instructions are counted all the same, so a program with many branches
+  again, but its instructions are counted all the same, so a program
+  with many branches
   may reach the limits sooner. A lookup's result may be null until a
   64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's
   or a map's pointer it equals, tells, or an array's key is one the

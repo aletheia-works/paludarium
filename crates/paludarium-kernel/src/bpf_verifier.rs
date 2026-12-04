@@ -5183,6 +5183,63 @@ mod tests {
     }
 
     #[test]
+    fn a_64_bit_operation_works_out_the_low_half_as_bpf_prog_ranges_has_it() {
+        let word = || ldx(0x18, 2, 10, -8);
+        // The read through R2 is reached only if the last jump is taken.
+        let never = |code: u8, dst: u8, imm: i32| {
+            vec![i(code, dst, 0, 1, imm), exit(), ldx(0x10, 0, 2, 0), exit()]
+        };
+        // A 32-bit jump bounds R2's low half to 100 and skips the rest.
+        let after = |then: Vec<Insn>, last: Vec<Insn>| {
+            let skip = (then.len() + last.len()) as i16;
+            let mut program = vec![mov(0, 0), word(), i(0x26, 2, 0, skip, 100)];
+            program.extend(then);
+            program.extend(last);
+            program.push(exit());
+            program
+        };
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "64-bit sum of a word's bounded low half",
+                after(vec![i(0x07, 2, 0, 0, 1)], never(0x26, 2, 101)),
+            ),
+            (
+                "64-bit product of a word's bounded low half",
+                after(vec![i(0x27, 2, 0, 0, 3)], never(0x26, 2, 300)),
+            ),
+            (
+                "64-bit or of a word's bounded low half",
+                after(vec![i(0x47, 2, 0, 0, 1)], never(0x26, 2, 127)),
+            ),
+            (
+                "4-byte fill of a word with a bounded low half",
+                after(
+                    vec![stx_dw(10, 2, -16), ldx(0x00, 3, 10, -16)],
+                    never(0x25, 3, 100),
+                ),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused: Vec<(&str, Vec<Insn>)> = vec![
+            (
+                "64-bit shift right of a word's bounded low half",
+                after(vec![i(0x77, 2, 0, 0, 1)], never(0x26, 2, 50)),
+            ),
+            (
+                "64-bit sum of a word's bounded low half, wrapping",
+                after(vec![i(0x07, 2, 0, 0, -1)], never(0x26, 2, 99)),
+            ),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
         // A 64-bit constant counts once.

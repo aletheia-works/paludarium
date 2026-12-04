@@ -883,6 +883,7 @@ mod linux {
         processes_ignore_discards => ("ignore-discards", "process"),
         processes_ignored_signal_traced => ("ignored-signal-traced", "ignored-signals"),
         processes_ignored_signal_wait => ("ignored-signal-wait", "process"),
+        processes_ignored_signal_waited => ("ignored-signal-waited", "ignored-signals"),
         processes_ignored_signal_waits => ("ignored-signal-waits", "ignored-signals"),
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

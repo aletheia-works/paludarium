@@ -129,6 +129,67 @@ static int waits_case(void) {
     return 0;
 }
 
+/* --- ignored-signal-waited -------------------------------------------------
+ * The same signals sent by another process while `sigtimedwait` waits, which
+ * keeps the thread's own mask aside (Linux's `real_blocked`) and blocks no
+ * signal it waits for meanwhile: one it waits for that the own mask blocks is
+ * kept and taken; one it waits for that the own mask lets through is dropped
+ * as it is sent; one it does not wait for that the own mask blocks stays
+ * pending. */
+
+static long state_of(pid_t pid);
+
+static void waited_row(int number, int waited, int own) {
+    sigset_t one, set, before;
+    sigemptyset(&one);
+    sigaddset(&one, number);
+    sigemptyset(&set);
+    sigaddset(&set, waited ? number : SIGUSR1);
+    sigprocmask(own ? SIG_BLOCK : SIG_UNBLOCK, &one, &before);
+    int go[2];
+    if (pipe(go)) return;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        char byte;
+        read(go[0], &byte, 1);
+        while (state_of(parent) != 'S') usleep(1000);
+        kill(parent, number);
+        _exit(0);
+    }
+    write(go[1], "g", 1);
+    struct timespec second = {1, 0};
+    errno = 0;
+    int r = sigtimedwait(&set, NULL, &second);
+    int error = r < 0 ? errno : 0;
+    say("%d waited=%d own=%d %d errno=%d pending=%d", number, waited, own, r, error,
+        pending(number));
+    int status;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    close(go[0]);
+    close(go[1]);
+    /* Takes one left pending away before the next row. */
+    sigset_t left;
+    sigemptyset(&left);
+    sigaddset(&left, number);
+    struct timespec none = {0, 0};
+    while (sigtimedwait(&left, NULL, &none) == number) {}
+    sigprocmask(SIG_SETMASK, &before, NULL);
+}
+
+static int waited_case(void) {
+    signal(SIGUSR2, SIG_IGN);
+    /* SIGCHLD from the senders' ends is not one any row asks about. */
+    signal(SIGCHLD, SIG_IGN);
+    int numbers[] = {SIGURG, SIGUSR2};
+    for (int i = 0; i < 2; i++) {
+        waited_row(numbers[i], 1, 1);
+        waited_row(numbers[i], 1, 0);
+        waited_row(numbers[i], 0, 1);
+    }
+    return 0;
+}
+
 /* --- ignored-signal-traced -----------------------------------------------
  * A traced child, which Linux queues an ignored signal for, in each wait no
  * mask changes: SIGURG stops it in the wait for its tracer, which shows rax,
@@ -313,6 +374,7 @@ static int traced_case(void) {
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!strcmp(mode, "ignored-signal-waited")) return waited_case();
     if (!strcmp(mode, "ignored-signal-waits")) return waits_case();
     if (!strcmp(mode, "ignored-signal-traced")) return traced_case();
     return 2;

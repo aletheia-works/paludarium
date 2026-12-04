@@ -5279,6 +5279,79 @@ mod tests {
     }
 
     #[test]
+    fn a_64_bit_conversion_s_low_half_is_as_bpf_prog_ranges_has_it() {
+        let word = || ldx(0x18, 2, 10, -8);
+        // The read through R2 is reached only if the last jump is taken.
+        let never = |code: u8, dst: u8, imm: i32| {
+            vec![i(code, dst, 0, 1, imm), exit(), ldx(0x10, 0, 2, 0), exit()]
+        };
+        // A 32-bit jump bounds R2's low half to `bound` and skips the rest.
+        let after = |bound: i32, then: Vec<Insn>, last: Vec<Insn>| {
+            let skip = (then.len() + last.len()) as i16;
+            let mut program = vec![mov(0, 0), word(), i(0x26, 2, 0, skip, bound)];
+            program.extend(then);
+            program.extend(last);
+            program.push(exit());
+            program
+        };
+        let taken: Vec<(&str, Vec<Insn>)> = vec![
+            // 0 - x in 32 bits: from -100 to 0.
+            (
+                "64-bit negation",
+                after(100, vec![i(0x87, 2, 0, 0, 0)], never(0x66, 2, 0)),
+            ),
+            (
+                "conversion to little-endian of 32 bits",
+                after(100, vec![i(0xd4, 2, 0, 0, 32)], never(0x25, 2, 100)),
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused: Vec<(&str, Vec<Insn>)> = vec![
+            // Up to 200 is outside a byte's signed range: any byte's value.
+            (
+                "64-bit sign-extending move of a byte, beyond its range",
+                after(200, vec![i(0xbf, 2, 2, 8, 0)], never(0x25, 2, 100)),
+            ),
+            // Master keeps a low half that is within the size's signed
+            // range, which the extension does not change; Linux 7.0 leaves
+            // any value of the range, and refuses these, so they are
+            // refused here.
+            (
+                "64-bit sign-extending move of a byte",
+                after(100, vec![i(0xbf, 2, 2, 8, 0)], never(0x25, 2, 100)),
+            ),
+            (
+                "64-bit sign-extending move of 32 bits",
+                after(100, vec![i(0xbf, 2, 2, 32, 0)], never(0x25, 2, 100)),
+            ),
+            (
+                "sign-extending byte load of a spilled word",
+                after(
+                    100,
+                    vec![stx_dw(10, 2, -16), i(0x91, 2, 10, -16, 0)],
+                    never(0x25, 2, 100),
+                ),
+            ),
+            // Linux forgets a 64-bit quotient's low half.
+            (
+                "64-bit division",
+                after(100, vec![i(0x37, 2, 0, 0, 2)], never(0x26, 2, 50)),
+            ),
+            (
+                "64-bit negation, one less",
+                after(100, vec![i(0x87, 2, 0, 0, 0)], never(0x66, 2, -1)),
+            ),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
         // A 64-bit constant counts once.

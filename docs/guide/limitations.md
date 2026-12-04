@@ -727,6 +727,11 @@ verified.
   from them, a sign-extending move or load as an interval that stays on
   one side of the sign or else any value of the size's signed range, and
   a shift by a register only of a known amount below the width. Master
+  also keeps, in a 64-bit sign extension, a low half whose signed bounds
+  are within the size's signed range, since the extension does not
+  change it, and the value's signed bounds from it; Linux 7.0, which the
+  differential tests compare with, leaves any value of the range there,
+  so this comes here once the test machines' kernel has it. Master
   also keeps a stride of a scalar (the step its values are apart, and
   their remainder by it); none is kept here. Master also keeps one
   circular interval for both signs, so where the unsigned and signed
@@ -742,8 +747,12 @@ verified.
   a 4-byte load of a spilled value's are its low half's, and a 64-bit
   addition, subtraction, product, `AND`, `OR`, `XOR` or left shift by a
   constant below 32 works out its result's low half in 32 bits beside
-  it (a right shift forgets them, as Linux does, since its low half
-  takes bits of the upper half). Any other operation forgets them,
+  it, a negation as 0 minus the value; a byte swap that leaves the value
+  or its low 32 bits as they were keeps them. A right shift forgets
+  them, as Linux does, since its low half takes bits of the upper half,
+  and so do a 64-bit division, remainder and sign extension and a byte
+  swap that moves the bytes, as in Linux, which makes them again only
+  from the 64-bit facts there. Any other operation forgets them,
   where Linux may work out new ones, and so does a 64-bit
   `BPF_JSET` that does not hold, which forgets the register's bounds;
   otherwise it derives them from the 64-bit ones. What such a jump tells
@@ -771,8 +780,7 @@ verified.
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program
-  with many branches
-  may reach the limits sooner. A lookup's result may be null until a
+  with many branches may reach the limits sooner. A lookup's result may be null until a
   64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's
   or a map's pointer it equals, tells, or an array's key is one the
   stack holds ([System calls](./features#system-calls)). Linux 7.0 also

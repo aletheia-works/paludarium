@@ -3903,6 +3903,10 @@ static int case_ranges(void) {
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 24), NEVER(0x26, 2, 0, 1, 100 << 24), EXIT());
     LOAD("64-bit shift left by 32 of a word's bounded low half", MOV(0, 0), WORD,
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 32), NEVER(0x26, 2, 0, 1, 0), EXIT());
+    LOAD("64-bit negation of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x87, 2, 0, 0, 0), NEVER(0x66, 2, 0, 1, 0), EXIT());
+    LOAD("conversion to little-endian of 32 bits of a word's bounded low half", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 5, 100), I(0xd4, 2, 0, 0, 32), NEVER(0x25, 2, 0, 1, 100), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -3950,6 +3954,12 @@ static int case_ranges(void) {
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 25), NEVER(0x26, 2, 0, 1, (int)(100u << 25)), EXIT());
     LOAD("64-bit shift left by 2 of a word's bounded low half, one less", MOV(0, 0), WORD,
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 2), NEVER(0x26, 2, 0, 1, 399), EXIT());
+    LOAD("64-bit negation of a word's bounded low half, one less", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 5, 100), I(0x87, 2, 0, 0, 0), NEVER(0x66, 2, 0, 1, -1), EXIT());
+    LOAD("64-bit division of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x37, 2, 0, 0, 2), NEVER(0x26, 2, 0, 1, 50), EXIT());
+    LOAD("64-bit sign-extending move of a byte beyond its range", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 5, 200), I(0xbf, 2, 2, 8, 0), NEVER(0x25, 2, 0, 1, 100), EXIT());
     LOAD("unsigned 32-bit jump after a signed bound", MOV(0, 0), WORD, I(0x66, 2, 0, 4, 100),
          NEVER(0x26, 2, 0, 1, 100), EXIT());
     LOAD("byte spill of a word", MOV(0, 0), WORD, I(0x73, 10, 2, -16, 0), LDX_B(3, 10, -16),

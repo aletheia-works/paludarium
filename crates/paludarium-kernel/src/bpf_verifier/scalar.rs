@@ -1066,6 +1066,43 @@ mod tests {
         }
     }
 
+    /// A 64-bit sign extension, a negation as 0 - x and a byte swap keep
+    /// facts, the low half's intervals included, that hold the value,
+    /// from an operand whose low half's intervals a 32-bit jump may have
+    /// told.
+    #[test]
+    fn a_conversion_s_low_half_holds_every_value() {
+        let mut rng = Rng(11);
+        for _ in 0..20_000 {
+            let x = rng.edgy();
+            let mut a = around(&mut rng, x);
+            a.half = Half::of(around(&mut rng, x & u64::from(u32::MAX)).low());
+            for bytes in [1, 2, 4] {
+                let shift = 64 - 8 * bytes;
+                let v = ((x << shift) as i64 >> shift) as u64;
+                let r = a.sign_extended(bytes, Width::W64);
+                assert!(
+                    r.holds_value(v, Width::W64),
+                    "{bytes} {a:?} {x:#x} -> {r:?}"
+                );
+            }
+            let neg = Scalar::binary(Op::Sub, Width::W64, Scalar::exact(0), a).unwrap();
+            assert!(
+                neg.holds_value(x.wrapping_neg(), Width::W64),
+                "{a:?} {x:#x} -> {neg:?}"
+            );
+            for size in [16, 32, 64] {
+                let v = match size {
+                    16 => x & 0xffff,
+                    32 => x & 0xffff_ffff,
+                    _ => x,
+                };
+                let r = a.byte_swapped(size, false);
+                assert!(r.holds_value(v, Width::W64), "{size} {a:?} {x:#x} -> {r:?}");
+            }
+        }
+    }
+
     /// Every operation's facts hold its result, a decided comparison goes
     /// that way, and each side's facts hold the values that take it.
     #[test]

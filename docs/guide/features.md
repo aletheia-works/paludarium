@@ -7166,9 +7166,10 @@ kernel.
   equality makes them one, and `!=` or `BPF_JSET` with a known value
   narrows the other operand's bounds or bits; a 32-bit jump narrows the
   low halves, kept for later 32-bit work and worked out again by 32-bit
-  operations and 64-bit sums, differences, products, bitwise operations
-  and left shifts by a constant below 32, and the registers as far as
-  the low halves bound them;
+  operations and 64-bit sums, differences, products, bitwise operations,
+  left shifts by a constant below 32 and negations, kept by byte swaps
+  that leave the low half as it was, and the registers as far as the
+  low halves bound them;
   what a jump tells of a register it tells the copies of it that a move,
   a spill or a fill made, and those plus a constant, moved by it). A
   conditional jump these facts decide goes one way; any other is walked

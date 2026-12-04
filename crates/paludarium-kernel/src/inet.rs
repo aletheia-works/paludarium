@@ -1769,6 +1769,10 @@ impl Network {
         let new = unreached.len() - 1;
         for (queued, &size) in sizes.iter().enumerate() {
             unreached[new].sizes.push(size);
+            // One that waits again has lost its first fragments already.
+            if queued < unreached[new].out.lost {
+                continue;
+            }
             while waiting + size > UNRESOLVED_BYTES {
                 let Some(oldest) = unreached.iter_mut().enumerate().find_map(|(at, u)| {
                     let waits = if at == new { queued } else { u.sizes.len() };

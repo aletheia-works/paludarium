@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -761,14 +762,16 @@ static int case_proc(void) {
 
 /* keys-proc-threads: the session keyring's usage in /proc/keys counts the
    credentials that hold it. Threads share their maker's until one changes
-   its own, and a thread with a thread keyring gives each thread it makes
-   credentials of their own. No step frees credentials, whose keys Linux
-   lets go of only after an RCU grace period. */
+   its own (setuid or a capability prctl that sets something does; a
+   setresuid that changes nothing or a prctl that only reads does not),
+   and a thread with a thread keyring gives each thread it makes
+   credentials of their own. No step frees credentials, whose
+   keys Linux lets go of only after an RCU grace period. */
 struct pt_worker {
     int command[2], done[2];
     pthread_t thread;
 };
-static struct pt_worker pt_workers[3];
+static struct pt_worker pt_workers[4];
 static long pt_session;
 static void *pt_work(void *arg);
 static void pt_start(struct pt_worker *w) {
@@ -782,14 +785,23 @@ static void *pt_work(void *arg) {
     char c;
     while (read(w->command[0], &c, 1) == 1 && c != 'q') {
         long r = 0;
-        if (c == 's')
-            /* setresuid that changes nothing still commits credentials;
-               glibc's wrapper would change every thread's. */
+        if (c == 'n')
+            /* setresuid that changes nothing is a no-op. The raw calls
+               change only this thread; glibc's wrappers change all. */
             r = e(syscall(SYS_setresuid, -1, -1, -1));
+        else if (c == 's')
+            /* setuid commits credentials even when the ID stays. */
+            r = e(syscall(SYS_setuid, getuid()));
         else if (c == 't')
             r = id_of(THREAD, 1) > 0 ? 0 : -1;
         else if (c == 'c')
             pt_start(&pt_workers[2]);
+        else if (c == 'i')
+            /* PR_CAP_AMBIENT_IS_SET only reads. */
+            r = e(prctl(47, 1, 0, 0, 0)) < 0 ? -1 : 0;
+        else if (c == 'k')
+            /* PR_SET_KEEPCAPS commits credentials. */
+            r = e(prctl(8, 0, 0, 0, 0));
         if (write(w->done[1], r ? "e" : "o", 1) != 1) break;
     }
     return NULL;
@@ -820,13 +832,21 @@ static int case_proc_threads(void) {
     pt_start(&pt_workers[0]);
     pt_start(&pt_workers[1]);
     pt_usage("two threads");
-    pt_ask("a setresuid", &pt_workers[0], 's');
+    pt_ask("a setresuid no-op", &pt_workers[0], 'n');
+    pt_usage("a shares");
+    pt_ask("a setuid", &pt_workers[0], 's');
     pt_usage("a own");
     pt_ask("b thread keyring", &pt_workers[1], 't');
     pt_usage("b own");
     pt_ask("b makes c", &pt_workers[1], 'c');
     pt_usage("c own");
-    for (int k = 2; k >= 0; k--) {
+    pt_start(&pt_workers[3]);
+    pt_usage("d shares");
+    pt_ask("d ambient is set", &pt_workers[3], 'i');
+    pt_usage("d reads");
+    pt_ask("d keepcaps", &pt_workers[3], 'k');
+    pt_usage("d own");
+    for (int k = 3; k >= 0; k--) {
         if (write(pt_workers[k].command[1], "q", 1) != 1) return 1;
         pthread_join(pt_workers[k].thread, NULL);
     }

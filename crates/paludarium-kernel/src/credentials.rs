@@ -885,6 +885,16 @@ fn commit(c: &mut Context<'_>, new: Credentials) {
     c.process.credentials = new;
 }
 
+/// [`set`], but a change that leaves every ID as it was is no commit at
+/// all, as `setresuid` and `setresgid` check for a no-op first: the thread
+/// keeps the credentials it shares.
+fn set_unless_same(c: &mut Context<'_>, change: Result<Credentials, Errno>) -> Outcome {
+    match change {
+        Ok(new) if new == c.process.credentials => ok(0),
+        change => set(c, change),
+    }
+}
+
 fn set(c: &mut Context<'_>, change: Result<Credentials, Errno>) -> Outcome {
     match change {
         Ok(new) => {
@@ -969,11 +979,11 @@ pub(crate) fn sys_setregid(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 pub(crate) fn sys_setresuid(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let change = uids::<3>(c, a).and_then(|[r, e, s]| c.process.credentials.setresuid(r, e, s));
-    set(c, change)
+    set_unless_same(c, change)
 }
 pub(crate) fn sys_setresgid(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let change = gids::<3>(c, a).and_then(|[r, e, s]| c.process.credentials.setresgid(r, e, s));
-    set(c, change)
+    set_unless_same(c, change)
 }
 /// `getresuid` and `getresgid`: the three IDs, each written in turn.
 fn write_three(c: &mut Context<'_>, a: [u64; 6], ids: [u32; 3]) -> Outcome {

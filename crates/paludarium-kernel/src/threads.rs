@@ -2274,9 +2274,11 @@ impl ThreadGroup {
     /// are no longer the ones it shared.
     pub(crate) fn own_keyrings(&self, tid: u32) {
         let mut tasks = self.tasks();
-        let task = tasks.entry(tid);
-        let own = task.keyrings.as_ref().map(crate::keys::Keyrings::own);
-        let old = own.and_then(|own| task.keyrings.replace(own));
+        // A thread with no record has no keyrings to copy; make none.
+        let old = tasks.by_tid.get_mut(&tid).and_then(|task| {
+            let own = task.keyrings.as_ref().map(crate::keys::Keyrings::own)?;
+            task.keyrings.replace(own)
+        });
         drop(tasks);
         drop(old);
     }

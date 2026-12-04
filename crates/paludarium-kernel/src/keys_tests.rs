@@ -729,6 +729,10 @@ fn threads_that_share_credentials_hold_a_keyring_once() {
     let group = &f.kernel.group;
     group.set_keyrings(2, group.keyrings(1).for_thread(|| None));
     assert_eq!(usage(&mut f), 1);
+    // ...through a setresuid that changes nothing...
+    let none = u64::from(u32::MAX);
+    assert_eq!(f.ret(117, &[none, none, none]), 0);
+    assert_eq!(usage(&mut f), 1);
     // ...until either changes them.
     f.kernel.group.own_keyrings(2);
     assert_eq!(usage(&mut f), 2);

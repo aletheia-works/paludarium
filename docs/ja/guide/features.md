@@ -4976,6 +4976,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - `/proc/swaps` と `/proc/cgroups` は見出しの行だけです。スワップはなく、エミュレーターには
     コントローラーをひとつも組み込まずにビルドしたカーネルと同じく、cgroup のコントローラーが
     まったくありません（cgroup はバージョン 2 のルートだけです）。
+  - `/proc/partitions` と `/proc/diskstats` は空です。ディスクはなく、Linux は
+    `/proc/partitions` の見出しの行も最初のディスクの前にしか出力しません。
 
 - `/proc/stat` は Linux の `show_stat` と同じ形式です。
   - `cpu` の行と、`sched_getaffinity` が返す CPU ごとの行は、すべてのスレッドが使った CPU 時間を

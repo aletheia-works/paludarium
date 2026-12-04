@@ -25824,7 +25824,7 @@ static int proc_oom_case(void) {
 }
 
 /* The proc-system case: /proc's version, cmdline, filesystems, devices,
-   misc, swaps and cgroups. What they hold differs from machine to machine,
+   misc, swaps, cgroups, partitions and diskstats. What they hold differs from machine to machine,
    so their format is checked, and what other calls say of the same things:
    uname's names in version, sysfs's types in filesystems, /dev's devices'
    numbers in devices and misc. */
@@ -25865,6 +25865,39 @@ static int psys_numbered(const char *text, int skip, int any_order, const char *
         if (found && value == number && !strcmp(line + 4, name)) *found = 1;
     }
     return ok;
+}
+/* Whether `text` is lines of partitions (a header and a blank line before
+   the first: major in 4 columns, two spaces, minor in 7, a space, the size
+   in 10 and the name) or, with `stats`, of diskstats (major in 4, minor in
+   7, the name and 17 numbers): empty with no disk. */
+static int psys_disks(char *text, int stats) {
+    const char *head = "major minor  #blocks  name\n\n";
+    if (!stats && *text) {
+        if (strncmp(text, head, strlen(head))) return 0;
+        text += strlen(head);
+    }
+    for (char *line = text, *end; *line; line = end + 1) {
+        if (!(end = strchr(line, '\n'))) return 0;
+        *end = 0;
+        unsigned major, minor;
+        unsigned long long numbers[17];
+        char name[64];
+        int used = 0;
+        if (stats) {
+            if (sscanf(line, "%4u %7u %63s%n", &major, &minor, name, &used) != 3 || line[4] != ' ') return 0;
+            char *rest = line + used;
+            for (int i = 0; i < 17; i++) {
+                int more = 0;
+                if (sscanf(rest, " %llu%n", &numbers[i], &more) != 1) return 0;
+                rest += more;
+            }
+            if (*rest) return 0;
+        } else if (sscanf(line, "%4u  %7u %10llu %63s%n", &major, &minor, &numbers[0], name, &used) != 4 ||
+                   line[4] != ' ' || line[5] != ' ' || line[used]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 static int proc_system_case(void) {
     long n;
@@ -25945,12 +25978,20 @@ static int proc_system_case(void) {
     }
     printf("cgroups header=%d fields=%d\n", header, fields);
     psys_stat("/proc/cgroups", n);
+    /* partitions and diskstats: a line for each disk, if any. */
+    n = proc_read("/proc/partitions", psys_text, sizeof psys_text);
+    printf("partitions formed=%d\n", n >= 0 && psys_disks(psys_text, 0));
+    psys_stat("/proc/partitions", n);
+    n = proc_read("/proc/diskstats", psys_text, sizeof psys_text);
+    printf("diskstats formed=%d\n", n >= 0 && psys_disks(psys_text, 1));
+    psys_stat("/proc/diskstats", n);
     /* /proc lists them all, as regular files. */
-    const char *names_[] = {"cgroups", "cmdline", "cpuinfo", "devices", "filesystems", "misc", "swaps", "version"};
+    const char *names_[] = {"cgroups", "cmdline",    "cpuinfo", "devices", "diskstats",
+                            "filesystems", "misc", "partitions", "swaps", "version"};
     int listed = 0;
     DIR *proc = opendir("/proc");
     for (struct dirent *e; proc && (e = readdir(proc));)
-        for (int i = 0; i < 8; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
+        for (int i = 0; i < 10; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
     if (proc) closedir(proc);
     printf("listed=%d\n", listed);
     /* Past one, as past any file. An open for writing is checked against

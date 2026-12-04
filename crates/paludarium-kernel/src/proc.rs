@@ -543,6 +543,14 @@ pub(crate) enum SystemEntry {
     Cmdline,
     /// `/proc/devices` ([`render_devices`]).
     Devices,
+    /// `/proc/diskstats` and `/proc/partitions`, which Linux's
+    /// `diskstats_show` and `show_partition` fill with a line for every
+    /// disk, `/proc/partitions` with its header before the first. There
+    /// are no disks here, so both are empty, as Linux's are when none is
+    /// registered: its header too is printed only if a first disk is found
+    /// (`show_partition_start`).
+    Diskstats,
+    Partitions,
     /// `/proc/filesystems` ([`render_filesystems`]).
     Filesystems,
     /// `/proc/misc` ([`render_misc`]).
@@ -574,8 +582,10 @@ pub(crate) fn system_entry(path: &[u8]) -> Option<SystemEntry> {
         b"/proc/cmdline" => Some(SystemEntry::Cmdline),
         b"/proc/cpuinfo" => Some(SystemEntry::Cpuinfo),
         b"/proc/devices" => Some(SystemEntry::Devices),
+        b"/proc/diskstats" => Some(SystemEntry::Diskstats),
         b"/proc/filesystems" => Some(SystemEntry::Filesystems),
         b"/proc/misc" => Some(SystemEntry::Misc),
+        b"/proc/partitions" => Some(SystemEntry::Partitions),
         b"/proc/swaps" => Some(SystemEntry::Swaps),
         b"/proc/version" => Some(SystemEntry::Version),
         b"/proc/loadavg" => Some(SystemEntry::Loadavg),
@@ -4692,6 +4702,15 @@ mod generated_tests {
             system_entry(b"/proc/filesystems"),
             Some(SystemEntry::Filesystems)
         );
+        assert_eq!(
+            system_entry(b"/proc/diskstats"),
+            Some(SystemEntry::Diskstats)
+        );
+        assert_eq!(
+            system_entry(b"/proc/partitions"),
+            Some(SystemEntry::Partitions)
+        );
+        assert_eq!(system_entry(b"/proc/self/partitions"), None);
         assert_eq!(system_entry(b"/proc/misc"), Some(SystemEntry::Misc));
         assert_eq!(system_entry(b"/proc/swaps"), Some(SystemEntry::Swaps));
         assert_eq!(system_entry(b"/proc/version"), Some(SystemEntry::Version));

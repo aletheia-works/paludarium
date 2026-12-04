@@ -8660,7 +8660,7 @@ mod proc_names {
             fs.mkdir(d.as_bytes(), 0o755).unwrap();
         }
         for f in [
-            "/proc/partitions",
+            "/proc/interrupts",
             "/proc/sys/vm/swappiness",
             "/proc/sys/kernel/planted",
             "/proc/self/stack",
@@ -8719,7 +8719,7 @@ mod proc_names {
         let (mut k, mut t, m) = planted();
         m.write(GuestAddr(OTHER), b"user.x\0").unwrap();
         for path in [
-            "/proc/partitions",
+            "/proc/interrupts",
             "/proc/sys/vm/swappiness",
             "/proc/sys/kernel/planted",
             "/proc/self/stack",
@@ -8727,7 +8727,7 @@ mod proc_names {
             "/proc/tty",
             "/proc/tty/drivers",
             "/proc/plink",
-            "/proc/partitions/x",
+            "/proc/interrupts/x",
         ] {
             let k = &mut k;
             let t = &mut t;
@@ -8750,7 +8750,7 @@ mod proc_names {
         }
         m.write(GuestAddr(OTHER), b"/proc/renamed\0").unwrap();
         for path in [
-            "/proc/partitions",
+            "/proc/interrupts",
             "/proc/newdir",
             "/proc/self/newdir",
             "/proc/sys/newdir",
@@ -8793,7 +8793,7 @@ mod proc_names {
     fn a_listing_of_proc_has_only_what_paludarium_makes() {
         let (mut k, mut t, m) = planted();
         let planted = [
-            "partitions",
+            "interrupts",
             "plink",
             "tty",
             "stack",

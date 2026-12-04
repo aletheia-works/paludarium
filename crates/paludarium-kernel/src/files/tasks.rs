@@ -2241,7 +2241,7 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
 }
 
 /// The names /proc generates at its top, with their types.
-const ROOT_NAMES: [(&[u8], u8); 21] = [
+const ROOT_NAMES: [(&[u8], u8); 23] = [
     (b"self", DT_LNK),
     (b"thread-self", DT_LNK),
     (b"mounts", DT_LNK),
@@ -2250,6 +2250,7 @@ const ROOT_NAMES: [(&[u8], u8); 21] = [
     (b"cmdline", DT_REG),
     (b"cpuinfo", DT_REG),
     (b"devices", DT_REG),
+    (b"diskstats", DT_REG),
     (b"filesystems", DT_REG),
     (b"key-users", DT_REG),
     (b"keys", DT_REG),
@@ -2257,6 +2258,7 @@ const ROOT_NAMES: [(&[u8], u8); 21] = [
     (b"locks", DT_REG),
     (b"meminfo", DT_REG),
     (b"misc", DT_REG),
+    (b"partitions", DT_REG),
     (b"stat", DT_REG),
     (b"swaps", DT_REG),
     (b"uptime", DT_REG),

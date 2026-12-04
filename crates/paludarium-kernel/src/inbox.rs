@@ -863,6 +863,10 @@ mod signals_time_tests {
         let other = Arc::new(Tif::default());
         Targets::default().add(3, &other);
         assert!(!other.drops_unhandled(10, false));
+        // A traced thread keeps it for its tracer, so it counts.
+        two.tif().set_traced(true);
+        two.send_thread(10, 0).unwrap();
+        assert_eq!(one.others_arrivals(), 5);
     }
 
     #[test]

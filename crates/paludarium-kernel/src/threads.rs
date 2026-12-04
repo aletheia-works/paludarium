@@ -427,19 +427,23 @@ impl ThreadGroup {
         self.targets.unkillable()
     }
     /// Whether the init of a nested PID namespace drops signal `number`
-    /// (1 to 64) as it is sent, as Linux's `sig_task_ignored` with
-    /// SIGNAL_UNKILLABLE: it has no handler for it, the receiving thread
-    /// does not block it (`blocked`), and it is not SIGKILL or SIGSTOP
-    /// `forced`, from outside the namespace or by the kernel.
-    pub(crate) fn drops_as_init(&self, number: i32, forced: bool, blocked: u64) -> bool {
+    /// (1 to 64) as it is sent to thread `tid`, as Linux's `sig_ignored`
+    /// with SIGNAL_UNKILLABLE: it has no handler for it, the receiving
+    /// thread does not block it (`blocked`) and is not traced but for
+    /// SIGKILL (a tracer sees the others first, and the signal goes only as
+    /// the thread takes it), and it is not SIGKILL or SIGSTOP `forced`,
+    /// from outside the namespace or by the kernel.
+    pub(crate) fn drops_as_init(&self, number: i32, forced: bool, tid: u32, blocked: u64) -> bool {
         let handled = self
             .shared_actions()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&number)
             .is_some_and(|action| action.handler != 0);
+        let traced = number != 9 && self.targets.find(tid).is_some_and(|tif| tif.traced());
         self.unkillable()
             && !handled
+            && !traced
             && blocked & (1u64 << (number - 1)) == 0
             && !(forced && matches!(number, 9 | 19))
     }
@@ -2658,7 +2662,7 @@ impl ThreadGroup {
             .cloned()
             .ok_or(Errno(3))?;
         if number == 0
-            || self.drops_as_init(number, false, self.blocked(tid))
+            || self.drops_as_init(number, false, tid, self.blocked(tid))
             || !self.prepare(number, Sent::Thread(tid))
         {
             return Ok(());

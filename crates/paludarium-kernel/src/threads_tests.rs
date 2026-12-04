@@ -1042,6 +1042,32 @@ fn the_init_of_a_nested_pid_namespace_drops_a_kernel_signal_it_has_no_handler_fo
     assert!(group.process_pending_set().0 & signals::bit(26) != 0);
 }
 #[test]
+fn the_init_of_a_nested_pid_namespace_keeps_a_traced_threads_signals_for_its_tracer() {
+    let group = ThreadGroup::default();
+    group.set_unkillable();
+    let inbox = Arc::new(SignalInbox::default());
+    group.set_process_inbox(Arc::clone(&inbox));
+    group.register(1, Arc::clone(&inbox));
+    let mut state = ThreadState::default();
+    state.seat.take(inbox.tif(), 0);
+    inbox.drain(&mut state);
+    // Untraced, SIGUSR1 from inside the namespace goes as it is sent.
+    assert!(group.drops_as_init(10, false, 1, 0));
+    group.send(1, 10, 1, 0).unwrap();
+    inbox.drain(&mut state);
+    assert!(state.pending.iter().all(|s| s.number != 10));
+    // Traced, it is kept for the tracer to see, from any sender; SIGKILL
+    // from inside still goes.
+    inbox.tif().set_traced(true);
+    assert!(!inbox.tif().drops_unhandled(10, false));
+    assert!(!group.drops_as_init(10, false, 1, 0));
+    assert!(!group.drops_as_init(19, false, 1, 0));
+    assert!(group.drops_as_init(9, false, 1, 0));
+    group.send(1, 10, 1, 0).unwrap();
+    inbox.drain(&mut state);
+    assert!(state.pending.iter().any(|s| s.number == 10));
+}
+#[test]
 fn every_thread_learns_of_a_process_signal_another_took() {
     let group = ThreadGroup::default();
     // What is sent here comes from outside the emulator, ignored or not.

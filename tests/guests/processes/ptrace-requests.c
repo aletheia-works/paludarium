@@ -1,12 +1,13 @@
 /* More ptrace requests, compared with native Linux on x86-64: the pending
  * signals and the mask of a stopped tracee, PTRACE_LISTEN, the stops
  * SECCOMP_RET_TRACE makes, and PTRACE_ARCH_PRCTL and the rseq
- * registration, and the requests' copy-outs into a buffer that runs into
- * an unmapped page. No address or PID is printed, only whether it is the
+ * registration, the requests' copy-outs into a buffer that runs into
+ * an unmapped page, and the signals a traced nested init keeps. No address or PID is printed, only whether it is the
  * one expected. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -792,6 +793,53 @@ static int copy_out_case(void) {
     return 0;
 }
 
+/* --- ptrace-init-signals ---------------------------------------------- */
+
+/* The init of a nested PID namespace drops a signal it has no handler for as
+ * it is sent, but a traced one keeps it for its tracer, which sees a stop for
+ * each; resumed with it, the init then drops it as it takes it. SIGKILL from
+ * inside the namespace still goes. The init is a child's child in a user and
+ * PID namespace of its own, traced by that child, so no root is needed. */
+static int init_signals_case(void) {
+    fflush(stdout);
+    pid_t outer = fork();
+    if (outer == 0) {
+        if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) _exit(90);
+        pid_t init = fork();
+        if (init == 0) {
+            if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(91);
+            pid_t self = getpid();
+            kill(self, SIGUSR1);
+            syscall(SYS_tgkill, self, self, SIGUSR2);
+            siginfo_t info;
+            memset(&info, 0, sizeof info);
+            info.si_signo = SIGHUP;
+            info.si_code = SI_QUEUE;
+            syscall(SYS_rt_sigqueueinfo, self, SIGHUP, &info);
+            kill(self, SIGKILL);
+            _exit(self == 1 ? 7 : 92);
+        }
+        for (;;) {
+            int status = 0;
+            if (waitpid(init, &status, 0) != init) _exit(93);
+            if (WIFSTOPPED(status)) {
+                printf("stop %d\n", WSTOPSIG(status));
+                ptrace(PTRACE_CONT, init, 0, WSTOPSIG(status));
+                continue;
+            }
+            printf("init %s %d\n", WIFEXITED(status) ? "exited" : "killed",
+                   WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+            break;
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(outer, &status, 0);
+    printf("outer %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 99;
     const char *mode = argv[1];
@@ -808,6 +856,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-selectors")) code = selectors_case();
     if (!strcmp(mode, "ptrace-suspend-seccomp")) code = suspend_seccomp_case();
     if (!strcmp(mode, "ptrace-copy-out")) code = copy_out_case();
+    if (!strcmp(mode, "ptrace-init-signals")) code = init_signals_case();
     fflush(stdout);
     return code;
 }

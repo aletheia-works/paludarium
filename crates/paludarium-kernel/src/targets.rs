@@ -79,11 +79,15 @@ impl Tif {
     /// signal `number` as it is sent when it has no handler for it, as
     /// Linux's `sig_task_ignored` with SIGNAL_UNKILLABLE does: all but
     /// SIGKILL and SIGSTOP, which its signal work takes (as
-    /// `checkpoint_once` checks), and one the kernel forces for a fault
+    /// `checkpoint_once` checks), one the kernel forces for a fault
     /// (`synchronous`), for which `force_sig_info_to_task` clears
-    /// SIGNAL_UNKILLABLE.
+    /// SIGNAL_UNKILLABLE, and every one while the thread is traced, as
+    /// `sig_ignored` keeps those for the tracer to see.
     pub(crate) fn drops_unhandled(&self, number: i32, synchronous: bool) -> bool {
-        self.unkillable.load(Ordering::SeqCst) && !synchronous && !matches!(number, 9 | 19)
+        self.unkillable.load(Ordering::SeqCst)
+            && !synchronous
+            && !matches!(number, 9 | 19)
+            && !self.traced()
     }
     /// Whether Linux's `__send_signal_locked` queues signal `number` sent to
     /// this thread alone, and so wakes the process's signal files

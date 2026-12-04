@@ -1345,7 +1345,10 @@ impl Processes {
                     // the init of one drops what it has no handler for.
                     let from = child.space.number(pid);
                     let blocked = child.group.blocked(child_pid);
-                    if !child.group.drops_as_init(number, from == 0, blocked) {
+                    if !child
+                        .group
+                        .drops_as_init(number, from == 0, child_pid, blocked)
+                    {
                         let _ = child.group.send_process_from(number, from, ids.uid);
                     }
                 }
@@ -2739,8 +2742,11 @@ impl Processes {
         // The init of a nested PID namespace drops what it has no handler
         // for, as the receiving thread (the leader for its process) blocks
         // it or not; a signal it blocked it drops when it takes it.
-        let blocked = entry.group.blocked(thread.unwrap_or(named));
-        if (1..=64).contains(&number) && entry.group.drops_as_init(number, forced, blocked) {
+        let receiver = thread.unwrap_or(named);
+        let blocked = entry.group.blocked(receiver);
+        if (1..=64).contains(&number)
+            && entry.group.drops_as_init(number, forced, receiver, blocked)
+        {
             return Ok(());
         }
         let send = |group: &ThreadGroup| match thread {

@@ -1993,7 +1993,10 @@ fn send_signal(c: &mut Context<'_>, target: u64, signal: signals::PendingSignal)
         return err(Errno(3));
     }
     // The init of a nested PID namespace drops what it has no handler for.
-    if number == 0 || c.group.drops_as_init(number, false, c.process.signal_mask) {
+    if number == 0
+        || c.group
+            .drops_as_init(number, false, c.tid, c.process.signal_mask)
+    {
         return ok(0);
     }
     let signal = signals::PendingSignal {

@@ -1295,6 +1295,7 @@ mod linux {
         ptrace_held => ("ptrace-held", "ptrace-syscalls"),
         ptrace_hw_breakpoint => ("ptrace-hw-breakpoint", "single-step"),
         ptrace_hw_implicit => ("ptrace-hw-implicit", "single-step"),
+        ptrace_init_signals => ("ptrace-init-signals", "ptrace-requests"),
         ptrace_listen => ("ptrace-listen", "ptrace-requests"),
         ptrace_memory => ("ptrace-memory", "ptrace"),
         ptrace_regs => ("ptrace-regs", "ptrace"),

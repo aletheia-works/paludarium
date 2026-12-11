@@ -2443,6 +2443,9 @@ pub(crate) fn read_guest(
     c.mem
         .write(GuestAddr(at), &records[..shown])
         .map_err(|_| Errno::EFAULT)?;
+    if records.len() > writable {
+        crate::inotify::copy_faulted(c, at, writable);
+    }
     result
 }
 

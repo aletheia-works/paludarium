@@ -1260,3 +1260,39 @@ fn a_superblock_that_goes_takes_the_marks_on_it_and_its_files() {
     assert_eq!(f.read(fan, 4096).unwrap_err(), errno(Errno::EAGAIN));
     assert_eq!(f.kernel.files.caches.notify.fan.marks_count(), 1);
 }
+
+#[test]
+fn a_read_whose_copy_faults_counts_one_page_fault() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    f.touch("/tmp/f");
+    let fan = f.init(NONBLOCK, 0);
+    assert_eq!(f.mark(fan, ADD, CLOSE_WRITE, "/tmp/f"), 0);
+    let counted = |f: &Fixture| {
+        f.thread
+            .state
+            .cpu
+            .used
+            .unfinished_kernel_faults
+            .load(SeqCst)
+    };
+    // The page after the fixture's mapping is not mapped: the copy of the
+    // first event faults there once, as Linux's does.
+    f.touch("/tmp/f");
+    let before = counted(&f);
+    assert_eq!(f.ret(0, &[fan, DATA + 0x10000, 4096]), errno(Errno::EFAULT));
+    assert_eq!(counted(&f) - before, 1);
+    // An address past the user half fails `access_ok` and faults nothing.
+    f.touch("/tmp/f");
+    let before = counted(&f);
+    assert_eq!(
+        f.ret(0, &[fan, (-4096i64) as u64, 4096]),
+        errno(Errno::EFAULT)
+    );
+    assert_eq!(counted(&f), before);
+    // With no event, nothing is copied: EAGAIN, and no fault.
+    assert_eq!(f.read(fan, 4096).map(|seen| seen.len()), Ok(1));
+    let before = counted(&f);
+    assert_eq!(f.ret(0, &[fan, DATA + 0x10000, 4096]), errno(Errno::EAGAIN));
+    assert_eq!(counted(&f), before);
+}

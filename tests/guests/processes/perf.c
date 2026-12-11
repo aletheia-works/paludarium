@@ -32,6 +32,8 @@
 #include <sched.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -1000,6 +1002,35 @@ static void efault_row(const char *what, int write_from, void *at) {
     close(pipes[1]);
 }
 
+/* epoll_wait of `ready` ready events (1 or 2) into `at`, and what it
+   counts: its store of an event that faults (the mask, or the data after
+   it) is the kernel's fault, counted once. */
+static void epoll_row(const char *what, int ready, void *at) {
+    int ep = epoll_create1(0), fds[2] = {-1, -1};
+    if (ep < 0) return;
+    for (int i = 0; i < ready; i++) {
+        fds[i] = eventfd(1, 0);
+        struct epoll_event event = {.events = EPOLLIN, .data.u64 = (uint64_t)i};
+        if (fds[i] < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, fds[i], &event) != 0) return;
+    }
+    struct rusage was, now;
+    memset(&was, 0, sizeof was);
+    memset(&now, 0, sizeof now);
+    touch_frames();
+    int faults = open_software(2, EXCLUDE_USER | EXCLUDE_HV), minor = open_software(5, EXCLUDE_USER | EXCLUDE_HV);
+    getrusage(RUSAGE_THREAD, &was);
+    long got = TRY(epoll_wait(ep, at, 2, 0));
+    getrusage(RUSAGE_THREAD, &now);
+    uint64_t counts[2] = {(uint64_t)-1, (uint64_t)-1};
+    if (read(faults, &counts[0], 8) != 8 || read(minor, &counts[1], 8) != 8) counts[0] = counts[1] = (uint64_t)-1;
+    say("%s: %ld minflt %ld kernel page-faults %ld minor-faults %ld", what, got, now.ru_minflt - was.ru_minflt,
+        (long)counts[0], (long)counts[1]);
+    close(faults);
+    close(minor);
+    for (int i = 0; i < ready; i++) close(fds[i]);
+    close(ep);
+}
+
 /* Faults that end in a signal: Linux counts page-faults as a fault of a
    user address starts (do_user_addr_fault), the vsyscall page's among
    them, and no min_flt or minor-faults for one that ends in an error
@@ -1058,6 +1089,19 @@ static int case_fault_signals(void) {
     efault_row("read(2) into unmapped", 0, gone);
     efault_row("read(2) into read-only", 0, read_only);
     efault_row("read(2) into a kernel address", 0, (void *)-4096L);
+    /* So does epoll_wait's store of an event that faults
+       (epoll_put_uevent), the events before it stored; with none ready it
+       stores nothing. A page written first, then the one after it gone. */
+    char *edge = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (edge == MAP_FAILED) return 1;
+    memset(edge, 0, PAGE);
+    munmap(edge + PAGE, PAGE);
+    epoll_row("epoll_wait none ready into unmapped", 0, gone);
+    epoll_row("epoll_wait into unmapped", 1, gone);
+    epoll_row("epoll_wait into read-only", 1, read_only);
+    epoll_row("epoll_wait second event unmapped", 2, edge + PAGE - 12);
+    epoll_row("epoll_wait data unmapped", 1, edge + PAGE - 8);
+    epoll_row("epoll_wait into a kernel address", 1, (void *)-4096L);
     return 0;
 }
 

@@ -7344,9 +7344,11 @@ kernel.
   cannot be used with different pointers", `EINVAL`). Besides the map
   helpers, a program may call `bpf_skb_load_bytes` and
   `bpf_skb_load_bytes_relative`, with the context, an offset, a buffer on
-  the stack or in a writable map value and its size, a constant from 1 to
-  2^29 - 1 within the buffer (each with Linux's line, `EACCES`, or `EINVAL`
-  for a buffer past the frame); `bpf_get_socket_cookie` and
+  the stack or in a writable map value and its size, from 1 to 2^29 - 1
+  and, if the verifier does not know it, the buffer holding its greatest
+  value, whose bytes are then all unknown (each with Linux 7.0's line,
+  `EACCES`, or `EINVAL` for a buffer past the frame; master adds lines of
+  advice after it); `bpf_get_socket_cookie` and
   `bpf_get_socket_uid` of the context, `bpf_get_netns_cookie` of the
   context or 0 ("R1 type=%s expected=ctx", `EACCES`); and the helpers of
   no arguments: `bpf_ktime_get_ns`, `bpf_ktime_get_boot_ns`,

@@ -6196,9 +6196,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   使えません（"same insn cannot be used with different pointers"、`EINVAL`）。マップの
   ヘルパーのほかに呼べるのは次のものです。`bpf_skb_load_bytes` と
   `bpf_skb_load_bytes_relative` には、コンテキスト、オフセット、スタックか書き込めるマップの
-  値にあるバッファ、そしてその大きさを渡します。大きさは 1 から 2^29 - 1 の定数で、バッファに
-  収まらなければなりません（どれも Linux の行で `EACCES`、フレームの先に出るバッファは
-  `EINVAL`）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
+  値にあるバッファ、そしてその大きさを渡します。大きさは 1 から 2^29 - 1 で、バッファに
+  収まらなければなりません。検証器が値を知らない大きさは、取りうる最大の値がバッファに
+  収まればよく、そのときバッファのバイトはすべて不明になります（どれも Linux 7.0 の行で
+  `EACCES`、フレームの先に出るバッファは `EINVAL`。master はその後に助言の行を足します）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
   `bpf_get_netns_cookie` にはコンテキストか 0 を渡します（"R1 type=%s expected=ctx"、
   `EACCES`）。引数のないヘルパーは、`bpf_ktime_get_ns`、`bpf_ktime_get_boot_ns`、
   `bpf_ktime_get_coarse_ns`、`bpf_ktime_get_tai_ns`、`bpf_get_prandom_u32`、

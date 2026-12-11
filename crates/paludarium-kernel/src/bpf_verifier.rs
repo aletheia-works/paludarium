@@ -57,9 +57,8 @@
 //!   `bpf_get_socket_uid`, `bpf_get_netns_cookie` and those of no
 //!   arguments (the clocks, `bpf_get_prandom_u32`, the processor and NUMA
 //!   node, the current task's IDs), the map helpers of maps of maps,
-//!   queues, stacks and bloom filters, a helper's size argument whose value
-//!   is not known here, `bpf_get_netns_cookie` of a scalar not known to be
-//!   0, kfuncs, the context's socket pointer
+//!   queues, stacks and bloom filters, `bpf_get_netns_cookie` of a scalar
+//!   not known to be 0, kfuncs, the context's socket pointer
 //!   (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
@@ -2325,7 +2324,9 @@ impl Walk {
     /// The arguments of `bpf_skb_load_bytes(ctx, offset, to, len)` and of
     /// `bpf_skb_load_bytes_relative`, which adds `start_header`: `to` is
     /// `ARG_PTR_TO_UNINIT_MEM` and `len` its `ARG_CONST_SIZE`, whose bytes
-    /// the helper writes.
+    /// the helper writes. A length the verifier does not know is taken by
+    /// its bounds: none may be negative or 0, and the memory must hold the
+    /// greatest, all of whose bytes the helper may have written.
     fn load_bytes(&mut self, s: &mut State, relative: bool) -> Checked<()> {
         ctx_arg(s, 1, false)?;
         read_ok(s, 2)?;
@@ -2336,23 +2337,24 @@ impl Walk {
         }
         // check_reg_type and check_mem_size_reg of the size.
         read_ok(s, 4)?;
-        let len = match s.regs[4] {
-            Reg::Scalar(len, _) => match len.known() {
-                Some(len) => len,
-                None => return gap("helper sizes the verifier does not know"),
-            },
+        let (least, len, smin) = match s.regs[4] {
+            Reg::Scalar(len, _) => len.bounds(),
             reg => {
                 return refuse(EACCES, format!("R4 type={} expected=scalar", reg_name(reg)));
             }
         };
-        if (len as i64) < 0 {
+        if smin < 0 {
             return refuse(
                 EACCES,
                 "R4 min value is negative, either use unsigned or 'var &= const'",
             );
         }
-        if len == 0 {
-            return refuse(EACCES, "R4 invalid zero-sized read: u64=[0,0]");
+        if least == 0 {
+            // Linux prints the bounds as signed numbers.
+            return refuse(
+                EACCES,
+                format!("R4 invalid zero-sized read: u64=[0,{}]", len as i64),
+            );
         }
         if len >= MAX_VAR_SIZE {
             return refuse(
@@ -7103,6 +7105,105 @@ mod tests {
                 exit(),
             ]),
             (EACCES, "R5 !read_ok".into())
+        );
+    }
+
+    #[test]
+    fn a_length_not_known_is_taken_by_its_bounds() {
+        // bpf_skb_load_bytes(ctx, 0, fp + to, len) where len is a random
+        // number as `bound` leaves it, after `before`, then `after`.
+        let load = |before: &[Insn], bound: &[Insn], to: i32, after: &[Insn]| {
+            let mut p = vec![mov_reg(6, 1)];
+            p.extend_from_slice(before);
+            p.extend([call(7), mov_reg(4, 0)]);
+            p.extend_from_slice(bound);
+            p.extend([
+                mov_reg(1, 6),
+                mov(2, 0),
+                mov_reg(3, 10),
+                i(0x07, 3, 0, 0, to),
+                call(26),
+            ]);
+            p.extend_from_slice(after);
+            p
+        };
+        let and = |mask| i(0x57, 4, 0, 0, mask);
+        let plus_one = i(0x07, 4, 0, 0, 1);
+        let read = [ldx(size::DW, 0, 10, -16), exit()];
+        ok(&load(&[], &[and(15), plus_one], -16, &read));
+        ok(&load(&[], &[and(7), plus_one], -8, &read[1..]));
+        // Each byte up to the greatest length is unknown after the call,
+        // past the least too; a byte past the greatest keeps its zero.
+        let zero = |off| [i(0x7a, 10, 0, off, 0)];
+        let zero_at = |off| {
+            [
+                ldx(size::DW, 5, 10, off),
+                i(0x15, 5, 0, 1, 0),
+                ldx(size::W, 0, 5, 0),
+                mov(0, 0),
+                exit(),
+            ]
+        };
+        ok(&load(&zero(-24), &[and(15), plus_one], -16, &zero_at(-24)));
+        assert_eq!(
+            refused(&load(&zero(-8), &[and(15), plus_one], -16, &zero_at(-8))),
+            (EACCES, "R5 invalid mem access 'scalar'".into())
+        );
+        assert_eq!(
+            refused(&load(&[], &[and(15)], -16, &read)),
+            (EACCES, "R4 invalid zero-sized read: u64=[0,15]".into())
+        );
+        assert_eq!(
+            refused(&load(&[], &[], -16, &read)),
+            (
+                EACCES,
+                "R4 min value is negative, either use unsigned or 'var &= const'".into()
+            )
+        );
+        assert_eq!(
+            refused(&load(&[], &[and((1 << 29) - 1), plus_one], -16, &read)),
+            (
+                EACCES,
+                "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'".into()
+            )
+        );
+        assert_eq!(
+            refused(&load(&[], &[and(15), plus_one], -8, &read)),
+            (
+                Errno::EINVAL,
+                "invalid write to stack R3 off=-8 size=16".into()
+            )
+        );
+        // Into a value of 8 bytes.
+        let value = |mask| {
+            let mut p = vec![mov_reg(6, 1), i(0x62, 10, 0, -4, 0)];
+            p.extend(ld_map(1, 3));
+            p.extend([
+                mov_reg(2, 10),
+                i(0x07, 2, 0, 0, -4),
+                call(1),
+                i(0x15, 0, 0, 9, 0),
+                mov_reg(7, 0),
+                call(7),
+                mov_reg(4, 0),
+                and(mask),
+                plus_one,
+                mov_reg(3, 7),
+                mov_reg(1, 6),
+                mov(2, 0),
+                call(26),
+                mov(0, 0),
+                exit(),
+            ]);
+            p
+        };
+        ok(&value(7));
+        assert_eq!(
+            refused(&value(15)),
+            (
+                EACCES,
+                "invalid access to map value, value_size=8 off=0 size=16\nR3 min value is outside of the allowed memory range".into()
+            )
         );
     }
 

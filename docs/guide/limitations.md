@@ -706,10 +706,10 @@ verified.
   Linux gives a socket filter other than those
   [Features](./features) lists (`bpf_tail_call`, `bpf_perf_event_output`,
   `bpf_trace_printk`, the ring buffer, spin locks and the rest), the map
-  helpers of maps of maps, queues, stacks and bloom filters, a helper's
-  size whose value the verifier does not know, `bpf_get_netns_cookie` of
-  a scalar it does not know is 0, kfuncs, the context's socket
-  (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
+  helpers of maps of maps, queues, stacks and bloom filters,
+  `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
+  context's socket (`__sk_buff.sk`) and a map's own fields (`struct
+  bpf_map`), maps from
   `fd_array` and maps made with `excl_prog_hash`, `BPF_LD_IMM64` of BTF
   IDs and of functions (and so callbacks), `may_goto`, indirect jumps, a
   pointer with a variable offset, and `BPF_F_TEST_REG_INVARIANTS` with a

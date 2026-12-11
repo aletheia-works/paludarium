@@ -2463,8 +2463,9 @@ struct State {
     anycast6: Vec<crate::anycast::Member>,
     /// The errors `MSG_ERRQUEUE` reads (`sk_error_queue`), the oldest first.
     errors: VecDeque<QueuedError>,
-    /// What the inbox takes of `SO_RCVBUF`, as Linux's `sk_rmem_alloc`.
-    inbox_size: usize,
+    /// What the inbox and the error queue take of `SO_RCVBUF`, as Linux's
+    /// `sk_rmem_alloc`.
+    rmem: usize,
     /// How many datagrams and queries have come, which orders them.
     received: u64,
     /// The socket filter and its lock (`sk_filter`, `SOCK_FILTER_LOCKED`).
@@ -2548,6 +2549,11 @@ struct QueuedError {
     device: u32,
     /// What it holds of the payload of the packet it tells of.
     bytes: Vec<u8>,
+    /// What it takes of the receive buffer, as x86-64 Linux 7.0 counts the
+    /// `truesize` of its `sk_buff`: a clone of the ICMP packet's, or a
+    /// local one's, of an IP header's bytes (`ip_local_error`,
+    /// `ipv6_local_error`).
+    size: usize,
 }
 impl QueuedError {
     /// Whether it is an ICMP error, which `sk_err` follows
@@ -3423,6 +3429,7 @@ impl InetSocket {
     fn take_queued_error(&self) -> Option<QueuedError> {
         let mut s = self.lock();
         let error = s.errors.pop_front()?;
+        s.rmem -= error.size;
         match s.errors.front().filter(|next| next.icmp()) {
             Some(next) => s.error = Some(next.errno),
             None if error.icmp() => s.error = None,
@@ -3470,21 +3477,29 @@ impl InetSocket {
                 Unreachable::Port => (if v4 { 3 } else { 4 }, to.ip()),
                 Unreachable::Host(from) => (if v4 { 1 } else { 3 }, from),
             };
-            s.errors.push_back(QueuedError {
-                origin: if v4 {
-                    ErrorOrigin::Icmp
-                } else {
-                    ErrorOrigin::Icmp6
+            let kept = &bytes[..bytes.len().min(icmp_room(v4))];
+            // The error is still the pending one where the queue has no
+            // room for it.
+            queue_error(
+                &mut s,
+                &options,
+                QueuedError {
+                    origin: if v4 {
+                        ErrorOrigin::Icmp
+                    } else {
+                        ErrorOrigin::Icmp6
+                    },
+                    errno,
+                    kind: if v4 { 3 } else { 1 },
+                    code,
+                    info: 0,
+                    to,
+                    offender: Some(offender),
+                    device,
+                    bytes: kept.to_vec(),
+                    size: icmp_truesize(kept.len(), v4),
                 },
-                errno,
-                kind: if v4 { 3 } else { 1 },
-                code,
-                info: 0,
-                to,
-                offender: Some(offender),
-                device,
-                bytes: bytes[..bytes.len().min(icmp_room(v4))].to_vec(),
-            });
+            );
         } else if !to_peer || errno != ECONNREFUSED {
             return;
         }
@@ -3590,7 +3605,8 @@ impl InetSocket {
     /// its family (`ip_local_error`, `ipv6_local_error`), an IPv4 route's
     /// MTU being at most 65535 (`ipv4_mtu`). Its port is an IPv4 one's
     /// connected peer's, 0 for none, and an IPv6 one's own. It is no
-    /// pending error. Whether one was queued.
+    /// pending error. Whether one was queued: not where the receive buffer
+    /// has no room for it ([`queue_error`]).
     fn too_long(s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
         let v4 = to.is_ipv4();
         if !(if v4 {
@@ -3605,18 +3621,22 @@ impl InetSocket {
         } else {
             to.port()
         };
-        s.errors.push_back(QueuedError {
-            origin: ErrorOrigin::Local,
-            errno: EMSGSIZE,
-            kind: 0,
-            code: 0,
-            info: u32::try_from(if v4 { mtu.min(65_535) } else { mtu }).unwrap_or(u32::MAX),
-            to: SocketAddr::new(to.ip(), port),
-            offender: None,
-            device: 0,
-            bytes: Vec::new(),
-        });
-        true
+        queue_error(
+            s,
+            options,
+            QueuedError {
+                origin: ErrorOrigin::Local,
+                errno: EMSGSIZE,
+                kind: 0,
+                code: 0,
+                info: u32::try_from(if v4 { mtu.min(65_535) } else { mtu }).unwrap_or(u32::MAX),
+                to: SocketAddr::new(to.ip(), port),
+                offender: None,
+                device: 0,
+                bytes: Vec::new(),
+                size: crate::skb::truesize(if v4 { 20 } else { 40 }),
+            },
+        )
     }
     /// The ports of this socket's protocol, without the holds in
     /// `TIME_WAIT` that have ended.
@@ -4777,13 +4797,13 @@ impl InetSocket {
         // `SO_RCVBUF` stays under half of `INT_MAX` without
         // `SO_RCVBUFFORCE`, which is not taken here, so only the first
         // clause drops for now.
-        if s.inbox_size + size > limit && (s.inbox_size > 0 || limit > (i32::MAX >> 1) as usize) {
+        if s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize) {
             s.drops = s.drops.wrapping_add(1);
             return;
         }
         let seq = s.received;
         s.received += 1;
-        s.inbox_size += size;
+        s.rmem += size;
         s.inbox.push_back(Datagram {
             from,
             seq,
@@ -4957,7 +4977,7 @@ impl InetSocket {
                 s.queries.pop_front();
             } else {
                 if let Some(datagram) = s.inbox.pop_front() {
-                    s.inbox_size -= datagram.size;
+                    s.rmem -= datagram.size;
                 }
             }
         }
@@ -6480,7 +6500,8 @@ pub(crate) struct Full {
     pub(crate) priority: u32,
     /// The guest bound its port (`SOCK_BINDPORT_LOCK`).
     pub(crate) port_locked: bool,
-    /// The memory its unread datagrams take (`sk_rmem_alloc`).
+    /// The memory its unread datagrams and queued errors take
+    /// (`sk_rmem_alloc`).
     pub(crate) received: u32,
     /// What it dropped (`sk_drops`): a listener's dropped handshakes.
     pub(crate) drops: u32,
@@ -6590,8 +6611,8 @@ impl InetSocket {
                 device: options.device,
                 cookie: self.cookie(),
                 timer: (0, 0, None),
-                queues: (s.inbox_size as u32, 0),
-                full: Some(full(shutdown(s.read_shut, s.write_shut), s.inbox_size)),
+                queues: (s.rmem as u32, 0),
+                full: Some(full(shutdown(s.read_shut, s.write_shut), s.rmem)),
             }];
         }
         let unbound = || SocketAddr::new(self.unspecified(), 0);
@@ -7339,6 +7360,35 @@ pub(crate) fn connect_raw(
 const fn icmp_room(v4: bool) -> usize {
     if v4 { 576 - 28 - 28 } else { 1280 - 48 - 48 }
 }
+/// What the ICMP error that holds `kept` bytes of a UDP datagram's payload
+/// takes of the receive buffer it is queued on, as x86-64 Linux 7.0 counts
+/// its `truesize`: that of the packet `icmp_send` (or `icmp6_send`) made,
+/// which quotes the datagram's IP and UDP headers before the bytes, and
+/// whose own ICMP header is as long as a UDP one ([`truesize`]).
+fn icmp_truesize(kept: usize, v4: bool) -> usize {
+    truesize(if v4 { 28 } else { 48 } + kept, v4)
+}
+/// Queues `error` on the socket's error queue where the receive buffer has
+/// room for it, which it then takes (`sock_queue_err_skb`): not where it
+/// would fill `SO_RCVBUF`, nor reach it, however empty the buffer is.
+/// Whether it was queued; one that was not is dropped, and counted
+/// nowhere.
+fn queue_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
+    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
+    if s.rmem + error.size >= limit {
+        return false;
+    }
+    s.rmem += error.size;
+    s.errors.push_back(error);
+    true
+}
+/// Empties the socket's error queue, giving back what its errors took of
+/// the receive buffer (`skb_errqueue_purge`).
+fn clear_errors(s: &mut State) {
+    for error in s.errors.drain(..) {
+        s.rmem -= error.size;
+    }
+}
 /// A receive of `MSG_ERRQUEUE` into `segments` (`ip_recv_error`,
 /// `ipv6_recv_error`), of a socket of either protocol: the first queued
 /// error, or `EAGAIN` at once for none, whose payload it copies as far as
@@ -7934,7 +7984,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let value = option4_int(c, at, len)?;
             socket.options().receive_errors = value != 0;
             if value == 0 {
-                socket.lock().errors.clear();
+                clear_errors(&mut socket.lock());
             }
         }
         (41, 25) if socket.family == Family::V6 => {
@@ -7944,7 +7994,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             }
             socket.options().receive_errors6 = value != 0;
             if value == 0 {
-                socket.lock().errors.clear();
+                clear_errors(&mut socket.lock());
             }
         }
         // `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
@@ -8901,6 +8951,7 @@ mod tests {
             offender: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 5))),
             device: 1,
             bytes: Vec::new(),
+            size: 960,
         };
         let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         expected.extend([2, 0, 0, 0, 127, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -9305,5 +9356,40 @@ mod tests {
             assert_eq!(truesize(len, false), ipv6, "IPv6, {len} bytes");
         }
         assert_eq!(truesize(65527, false), 67400);
+    }
+
+    #[test]
+    fn an_error_that_would_fill_the_receive_buffer_is_dropped() {
+        // ICMP's errors for 3 bytes, and for as many as they hold.
+        assert_eq!(icmp_truesize(3, true), 960);
+        assert_eq!(icmp_truesize(icmp_room(true), true), 1280);
+        assert_eq!(icmp_truesize(3, false), 960);
+        assert_eq!(icmp_truesize(icmp_room(false), false), 2304);
+        let options = Options {
+            receive_buffer: 4608,
+            ..Options::default()
+        };
+        let error = |size| QueuedError {
+            origin: ErrorOrigin::Icmp6,
+            errno: ECONNREFUSED,
+            kind: 1,
+            code: 4,
+            info: 0,
+            to: SocketAddr::from(([0; 16], 9)),
+            offender: None,
+            device: 0,
+            bytes: Vec::new(),
+            size,
+        };
+        let mut s = State::default();
+        assert!(queue_error(&mut s, &options, error(2304)));
+        // Reaching `SO_RCVBUF` is no room either.
+        assert!(!queue_error(&mut s, &options, error(2304)));
+        assert!(queue_error(&mut s, &options, error(2303)));
+        assert_eq!((s.errors.len(), s.rmem), (2, 4607));
+        clear_errors(&mut s);
+        assert_eq!((s.errors.len(), s.rmem), (0, 0));
+        // An empty buffer takes none that fills it.
+        assert!(!queue_error(&mut s, &options, error(4608)));
     }
 }

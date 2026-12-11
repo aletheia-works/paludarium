@@ -1264,8 +1264,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
   エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
   ローカルの `EMSGSIZE` だけです。`MSG_ZEROCOPY` とタイムスタンプの通知は積まず、`IP_RECVERR_RFC4884` は
-  `ENOPROTOOPT` です。積んだエラーは `SO_RCVBUF` を使いません。Linux は数えて、収まらない
-  ものを捨てます。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
+  `ENOPROTOOPT` です。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
   伴います。Linux は、ソケットが求めていれば、タイムスタンプと、エラーのパケット自身の TTL、
   サービス種別、`in_pktinfo`、IPv6 のオプションも加えます。IPv6 の名前のフロー情報は、
   `IPV6_FLOWINFO_SEND` があっても 0 です。

@@ -1560,8 +1560,7 @@ verified.
   port unreachable and host unreachable (ICMPv6's address unreachable),
   the ICMP errors made here, and a local `EMSGSIZE`. `MSG_ZEROCOPY`'s and
   the timestamps' notices are never queued, and `IP_RECVERR_RFC4884` is
-  `ENOPROTOOPT`. A queued error takes nothing of `SO_RCVBUF`, where Linux
-  counts it and drops one that does not fit. A message from the queue
+  `ENOPROTOOPT`. A message from the queue
   brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
   its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6

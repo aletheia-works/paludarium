@@ -26,8 +26,9 @@
    access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
-   helpers of a socket filter: bpf_skb_load_bytes and its relative form,
-   the socket's cookie and owner, the network namespace's cookie, and
+   helpers of a socket filter: bpf_skb_load_bytes and its relative form
+   (with a length known, or only bounded, which leaves every byte it may
+   reach unknown), the socket's cookie and owner, the network namespace's cookie, and
    those of no arguments; then helpers a socket filter may not call, and
    an instruction reached through the context on one path and the stack
    on another.
@@ -619,6 +620,19 @@ static int case_context(void) {
               MOV_REG(3, 0), MOV_REG(1, 6), MOV(2, 0), MOV(4, 8), CALL(LOAD_BYTES), MOV(0, 0), EXIT());
     LOAD_MAPS("load bytes relative", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 8), MOV(5, 1),
               CALL(LOAD_BYTES_RELATIVE), EXIT());
+    /* A random length: R4 = random & mask, plus one if asked. */
+#define RANDOM_LEN(mask, plus) MOV_REG(6, 1), CALL(7), MOV_REG(4, 0), I(0x57, 4, 0, 0, mask), ADD(4, plus), MOV_REG(1, 6)
+#define LOAD_TO(off) MOV(2, 0), MOV_REG(3, 10), ADD(3, off), CALL(LOAD_BYTES)
+/* A zero read back from fp + off, or a read through it if it may not be 0. */
+#define ZERO_AT(off) LDX_DW(5, 10, off), JEQ(5, 0, 1), LDX_W(0, 5, 0), MOV(0, 0), EXIT()
+    LOAD_MAPS("load 1 to 16 bytes", RANDOM_LEN(15, 1), LOAD_TO(-16), LDX_DW(0, 10, -16), EXIT());
+    LOAD_MAPS("load 1 to 16 bytes, a zero past them", ST_DW(10, -24, 0), RANDOM_LEN(15, 1), LOAD_TO(-16),
+              ZERO_AT(-24));
+    LOAD_MAPS("load 1 to 8 bytes into a value", MOV_REG(6, 1), KEY4(array), CALL(LOOKUP), JEQ(0, 0, 9),
+              MOV_REG(7, 0), CALL(7), MOV_REG(4, 0), I(0x57, 4, 0, 0, 7), ADD(4, 1), MOV_REG(3, 7),
+              MOV_REG(1, 6), MOV(2, 0), CALL(LOAD_BYTES), MOV(0, 0), EXIT());
+    LOAD_MAPS("load 1 to 8 bytes relative", RANDOM_LEN(7, 1), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              MOV(5, 1), CALL(LOAD_BYTES_RELATIVE), EXIT());
     LOAD_MAPS("socket cookie and uid", MOV_REG(6, 1), CALL(SOCKET_COOKIE), MOV_REG(1, 6),
               CALL(SOCKET_UID), EXIT());
     LOAD_MAPS("netns cookie", CALL(NETNS_COOKIE), MOV(1, 0), CALL(NETNS_COOKIE), EXIT());
@@ -648,6 +662,19 @@ static int case_context(void) {
               CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("load 2^29 bytes", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 1 << 29),
               CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("load 1 to 16 bytes, a zero within them", ST_DW(10, -8, 0), RANDOM_LEN(15, 1), LOAD_TO(-16),
+              ZERO_AT(-8));
+    LOAD_MAPS("load 0 to 15 bytes", RANDOM_LEN(15, 0), LOAD_TO(-16), EXIT());
+    LOAD_MAPS("load a random number of bytes", MOV_REG(6, 1), CALL(7), MOV_REG(4, 0), MOV_REG(1, 6),
+              LOAD_TO(-16), EXIT());
+    LOAD_MAPS("load 1 to 2^29 bytes", RANDOM_LEN((1 << 29) - 1, 1), LOAD_TO(-16), EXIT());
+    LOAD_MAPS("load 1 to 16 bytes past the frame", RANDOM_LEN(15, 1), LOAD_TO(-8), EXIT());
+    LOAD_MAPS("load 1 to 16 bytes into a value", MOV_REG(6, 1), KEY4(array), CALL(LOOKUP), JEQ(0, 0, 9),
+              MOV_REG(7, 0), CALL(7), MOV_REG(4, 0), I(0x57, 4, 0, 0, 15), ADD(4, 1), MOV_REG(3, 7),
+              MOV_REG(1, 6), MOV(2, 0), CALL(LOAD_BYTES), MOV(0, 0), EXIT());
+#undef RANDOM_LEN
+#undef LOAD_TO
+#undef ZERO_AT
     LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("size not a scalar", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
               CALL(LOAD_BYTES), EXIT());

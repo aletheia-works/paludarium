@@ -296,6 +296,11 @@ impl Scalar {
         (self.bits.known, self.bits.unknown)
     }
 
+    /// The least and greatest values, unsigned, and the least signed.
+    pub(super) fn bounds(self) -> (u64, u64, i64) {
+        (self.umin, self.umax, self.smin)
+    }
+
     /// The low half's facts, as a scalar of [`Width::W32`]: its bits, its
     /// unsigned interval when the upper half does not change across the
     /// 64-bit one, the intervals a 32-bit jump told of it ([`Half`]), and

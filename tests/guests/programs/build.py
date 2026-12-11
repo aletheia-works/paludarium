@@ -17,6 +17,7 @@ from evidence import (
     guest_policy,
     license_file_name,
     record_source_after,
+    ripgrep_policy,
     snapshot,
     static_elf,
 )
@@ -95,7 +96,7 @@ def build(directory):
     ripgrep = source / "ripgrep"
     coreutils = source / "coreutils"
     try:
-        # cargo-deny 0.20.2 graph/config arguments are top-level options,
+        # cargo-deny's graph/config arguments are top-level options,
         # before `check`. Validate parsing before downloading/building guests.
         command(
             [
@@ -192,6 +193,14 @@ def build(directory):
                 coreutils_metadata, lock["coreutils_license_exceptions"], directory
             ),
         }
+        # ripgrep keeps the root policy with only its approved advisory
+        # exceptions; it needs no license exception.
+        ripgrep_config = directory / "ripgrep-deny.toml"
+        ripgrep_config.write_bytes(ripgrep_policy(root_policy, lock["ripgrep_advisory_exceptions"]))
+        receipt["ripgrep_advisory_policy"] = {
+            "advisories": lock["ripgrep_advisory_exceptions"],
+            "guest_config_sha256": digest(ripgrep_config),
+        }
         primer = directory / "empty-primer.rkyv.zst"
         primer.write_bytes(b"")
         cargo = ["cargo", "+" + lock["toolchain"]]
@@ -201,12 +210,11 @@ def build(directory):
         ).strip()
         receipt["cargo"] = subprocess.check_output([*cargo, "--version"], text=True).strip()
         # Audit every guest before any cross-compilation can fail on the host
-        # linker; every advisory category remains mandatory. ripgrep needs no
-        # license exception, so it is held to the root policy itself.
+        # linker; every advisory category remains mandatory.
         for name, manifest, config in [
             ("probe", HERE / "probe/Cargo.toml", ROOT / "deny.toml"),
             ("aube", upstream / "Cargo.toml", guest_config),
-            ("ripgrep", ripgrep / "Cargo.toml", ROOT / "deny.toml"),
+            ("ripgrep", ripgrep / "Cargo.toml", ripgrep_config),
             ("coreutils", coreutils / "Cargo.toml", coreutils_config),
         ]:
             command(

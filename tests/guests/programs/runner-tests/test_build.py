@@ -152,7 +152,7 @@ class BuildIntegration(unittest.TestCase):
         self.assertTrue(all("--locked" in args for args in aube_commands))
         ripgrep_commands = [args for args in commands if str(self.ripgrep / "Cargo.toml") in args]
         self.assertEqual(len(ripgrep_commands), 2)
-        self.assertIn(str(HERE.parents[2] / "deny.toml"), ripgrep_commands[0])
+        self.assertIn(str(self.directory / "ripgrep-deny.toml"), ripgrep_commands[0])
         self.assertEqual(receipt["audits"], {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0})
         self.assertEqual(receipt["ripgrep_source_before"], evidence.snapshot(self.ripgrep))
         self.assertEqual(receipt["coreutils_source_before"], evidence.snapshot(self.coreutils))
@@ -198,6 +198,16 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(
             receipt["coreutils_license_policy"]["advisories"],
             evidence.COREUTILS_ADVISORY_EXCEPTIONS,
+        )
+        # ripgrep gets the root policy and its own advisory exceptions only.
+        ripgrep = evidence.advisory_ignore(evidence.RIPGREP_ADVISORY_EXCEPTIONS)
+        self.assertEqual(
+            (self.directory / "ripgrep-deny.toml").read_bytes(),
+            root.replace(evidence.ROOT_IGNORE, ripgrep),
+        )
+        self.assertEqual(
+            receipt["ripgrep_advisory_policy"]["advisories"],
+            evidence.RIPGREP_ADVISORY_EXCEPTIONS,
         )
 
     def test_audit_failure_propagates_before_any_build(self):

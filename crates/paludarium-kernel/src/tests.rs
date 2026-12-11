@@ -11242,6 +11242,66 @@ mod io_uring {
         assert_eq!(f.ret(427, &[r.fd, 9, 0, 0]), errno(EBUSY));
     }
 
+    #[test]
+    fn a_link_handed_to_an_io_wq_worker_keeps_the_credentials_of_then() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        const ASYNC: u8 = 1 << 4;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem.write(GuestAddr(DATA), b"/a\0").unwrap();
+        let file = f.ret(2, &[DATA, 0o102, 0o600]);
+        assert_eq!(f.ret(3, &[file]), 0);
+        f.mem.write(GuestAddr(DATA + 0x100), b"/\0").unwrap();
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        let (read2, write2) = a_pipe(&mut f, DATA + 0x340);
+        let root = f.thread.state.credentials.clone();
+        let tagged = |mut e: [u8; 64], data: u64, flags: u8| {
+            e[1] = flags;
+            e[32..40].copy_from_slice(&data.to_le_bytes());
+            e
+        };
+        let open = tagged(fs(18, -100, 0, DATA, 0, 0), 2, 0);
+        // The open of a root-only file after a wait in which the thread
+        // became another user: as that user, unless its link was handed to
+        // an io-wq worker as it was submitted (IOSQE_ASYNC, IOSQE_IO_DRAIN).
+        for (flags, refused) in [(LINK, true), (LINK | ASYNC, false), (LINK | DRAIN, false)] {
+            let head = tagged(poll_add(1, read, 1, 0), 1, flags);
+            assert_eq!(batch(&mut f, &r, &[head, open]), []);
+            f.thread.state.credentials.fsuid = 1000;
+            f.thread.state.credentials.effective = 0;
+            assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+            let done = reap(&mut f, &r);
+            f.thread.state.credentials = root.clone();
+            assert_eq!(done[0], (1, 1), "{flags:#x}");
+            assert_eq!(done[1].0, 2);
+            assert_eq!(done[1].1 == EACCES, refused, "{flags:#x}");
+            if done[1].1 > 0 {
+                assert_eq!(f.ret(3, &[done[1].1 as u64]), 0);
+            }
+            assert_eq!(f.ret(0, &[read, DATA + 0x800, 8]), 1);
+        }
+        // So is the rest of a link after a request whose operation is
+        // handed to one (IORING_OP_STATX), as that request is issued.
+        let statx = tagged(fs(21, -100, DATA + 0x400, DATA + 0x100, 0x7ff, 0), 2, LINK);
+        let entries = [
+            tagged(poll_add(1, read, 1, 0), 1, LINK),
+            statx,
+            tagged(poll_add(3, read2, 1, 0), 3, LINK),
+            tagged(open, 4, 0),
+        ];
+        assert_eq!(batch(&mut f, &r, &entries), []);
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, 0)]);
+        f.thread.state.credentials.fsuid = 1000;
+        f.thread.state.credentials.effective = 0;
+        assert_eq!(f.ret(1, &[write2, DATA, 1]), 1);
+        let done = reap(&mut f, &r);
+        f.thread.state.credentials = root.clone();
+        assert_eq!(done[0], (3, 1));
+        assert!(done[1].0 == 4 && done[1].1 > 0, "{done:?}");
+    }
+
     /// Submits `entries` at once with no wait.
     fn submit_only(f: &mut Fixture, r: &Ring, entries: &[[u8; 64]]) {
         for e in entries {

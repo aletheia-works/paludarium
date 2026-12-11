@@ -2247,6 +2247,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   続くときも含めてその資格情報で実行し（`override_creds`）、
   `IORING_UNREGISTER_PERSONALITY` の後も保ちます。
 
+- パーソナリティのない要求は、待った後も含めて、実行するときのスレッドの資格情報で実行します。
+  ただし Linux 7.0 が発行するときに io-wq のワーカーへ渡す要求（`io_queue_iowq`）は別です。
+  `IOSQE_ASYNC` の要求、`IOSQE_IO_DRAIN` を持つリンクの要求、いつもワーカーへ渡す操作の要求
+  （`IORING_OP_FSYNC`、`_FALLOCATE`、`_SYNC_FILE_RANGE`、`_FTRUNCATE`、`_STATX`、
+  `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、xattr の要求、`_MADVISE`、
+  `_SPLICE`、`_TEE`、`_SHUTDOWN`、`O_CREAT`・`O_TRUNC`・`O_TMPFILE` 付きの `_OPENAT` と
+  `_OPENAT2`、`POSIX_FADV_NORMAL`・`_RANDOM`・`_SEQUENTIAL` 以外の助言の `_FADVISE`）です。
+  その要求とリンクの残りは、そのときのスレッドの資格情報を保ち、待った後も含めて、
+  パーソナリティと同じくそれで実行します（`io_prep_async_link`）。
+
 - `IORING_REGISTER_RING_FDS` は、Linux の `io_ringfd_register` と同じく、呼んだスレッドの
   ためにリングの記述子を登録します。1 から 16 個の `struct io_uring_rsrc_update`（`EINVAL`）は、
   それぞれ予約した欄が 0 で（`EINVAL`）、リングの記述子（`EBADF`、`EOPNOTSUPP`）と 16 個の

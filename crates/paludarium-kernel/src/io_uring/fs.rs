@@ -146,6 +146,25 @@ enum Op {
     },
 }
 
+/// Whether the request's `prep` hands it to an io-wq worker
+/// (`REQ_F_FORCE_ASYNC`), as Linux 7.0's does: the path requests, `statx`,
+/// `fallocate`, `sync_file_range`, `ftruncate`, the xattr requests,
+/// `madvise`, an `fadvise` but of `POSIX_FADV_NORMAL`, `_RANDOM` and
+/// `_SEQUENTIAL`, and an open with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`.
+pub(super) fn forces_async(opcode: u8, fs: &Fs) -> bool {
+    match (&fs.op, opcode) {
+        (Op::Open { flags, .. }, _) => flags & (O_CREAT | O_TRUNC | O_TMPFILE) != 0,
+        (Op::File { a, .. }, OP_FADVISE) => a[2] > 2,
+        (
+            _,
+            OP_STATX | OP_FALLOCATE | OP_SYNC_FILE_RANGE | OP_FTRUNCATE | OP_RENAMEAT | OP_UNLINKAT
+            | OP_MKDIRAT | OP_SYMLINKAT | OP_LINKAT | OP_FSETXATTR | OP_SETXATTR | OP_FGETXATTR
+            | OP_GETXATTR | OP_MADVISE,
+        ) => true,
+        _ => false,
+    }
+}
+
 /// The operations' `prep`, but for what they read of the caller's memory.
 pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
     let fixed = flags & IOSQE_FIXED_FILE != 0;

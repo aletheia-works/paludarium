@@ -2636,6 +2636,19 @@ kernel.
   goes on after a wait (`override_creds`), and keeps them after
   `IORING_UNREGISTER_PERSONALITY`.
 
+- A request without a personality runs with the credentials the thread
+  has as it runs, again after a wait, but for one that Linux 7.0 hands to
+  an io-wq worker as it is issued (`io_queue_iowq`): one with
+  `IOSQE_ASYNC`, one of a link that has `IOSQE_IO_DRAIN`, and one whose
+  operation is always handed to one (`IORING_OP_FSYNC`, `_FALLOCATE`,
+  `_SYNC_FILE_RANGE`, `_FTRUNCATE`, `_STATX`, `_RENAMEAT`, `_UNLINKAT`,
+  `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, the xattr requests, `_MADVISE`,
+  `_SPLICE`, `_TEE`, `_SHUTDOWN`, an `_OPENAT` or `_OPENAT2` with
+  `O_CREAT`, `O_TRUNC` or `O_TMPFILE`, and an `_FADVISE` of other advice
+  than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
+  the rest of its link keep the thread's credentials of then, and run with
+  them, again after a wait, as with a personality (`io_prep_async_link`).
+
 - `IORING_REGISTER_RING_FDS` registers ring descriptors for the calling
   thread, as Linux's `io_ringfd_register` does: 1 to 16 `struct
   io_uring_rsrc_update`s (`EINVAL`), each with no reserved field

@@ -279,9 +279,10 @@ const IOSQE_FIXED_FILE: u8 = 1 << 0;
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
 const IOSQE_IO_LINK: u8 = 1 << 2;
 const IOSQE_IO_HARDLINK: u8 = 1 << 3;
+const IOSQE_ASYNC: u8 = 1 << 4;
 const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
-const SQE_COMMON_FLAGS: u8 = 1 | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | 1 << 4;
+const SQE_COMMON_FLAGS: u8 = 1 | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_ASYNC;
 const SQE_VALID_FLAGS: u8 =
     SQE_COMMON_FLAGS | IOSQE_BUFFER_SELECT | IOSQE_IO_DRAIN | IOSQE_CQE_SKIP_SUCCESS;
 const LINK_FLAGS: u8 = IOSQE_IO_LINK | IOSQE_IO_HARDLINK;
@@ -1087,7 +1088,8 @@ struct Request {
     failed: Option<Errno>,
     /// The timeout linked to it, once it was issued (`REQ_F_LINK_TIMEOUT`).
     ltimeout: Option<u64>,
-    /// Its personality, which it runs with (`REQ_F_CREDS`).
+    /// Its personality, or the credentials it was handed to an io-wq
+    /// worker with, which it runs with (`REQ_F_CREDS`).
     credentials: Option<Arc<dyn register::Personality>>,
     /// A zero-copy send's notification, once its preparation made it
     /// (`zc->notif`): its result.
@@ -2850,6 +2852,35 @@ fn has_link_timeout(chain: &[Request]) -> bool {
         .is_some_and(|r| r.opcode == timeout::OP_LINK_TIMEOUT && r.failed.is_none())
 }
 
+/// Whether Linux 7.0 hands `request` to an io-wq worker as it is issued
+/// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, in a link
+/// with `IOSQE_IO_DRAIN` (`io_init_drain`), or as its operation's `prep`
+/// asks.
+fn forces_async(request: &Request, chain: &[Request]) -> bool {
+    request.flags & IOSQE_ASYNC != 0
+        || std::iter::once(request)
+            .chain(chain)
+            .any(|r| r.flags & IOSQE_IO_DRAIN != 0)
+        || matches!(
+            request.opcode,
+            OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
+        )
+        || matches!(&request.work, Work::Fs(fs) if fs::forces_async(request.opcode, fs))
+}
+
+/// `io_prep_async_link`: a request handed to an io-wq worker, and the rest
+/// of its link, keep the thread's credentials of then, unless they have a
+/// personality or kept some already, and run with them, as a personality.
+fn keep_credentials(c: &Context<'_>, request: &mut Request, chain: &mut [Request]) {
+    let mut now: Option<Arc<dyn register::Personality>> = None;
+    for r in std::iter::once(request).chain(chain.iter_mut()) {
+        if r.credentials.is_none() {
+            let now = now.get_or_insert_with(|| Arc::new(c.process.credentials.clone()));
+            r.credentials = Some(Arc::clone(now));
+        }
+    }
+}
+
 /// Runs the first request of a link (`io_issue_sqe`): its completion goes
 /// in the batch, or for an `IORING_NOP_TW` in task work with the
 /// registered files it found; a transfer that would wait waits for its
@@ -2869,6 +2900,9 @@ fn issue_link(
         mark
     };
     let mut request = chain.remove(0);
+    if forces_async(&request, &chain) {
+        keep_credentials(c, &mut request, &mut chain);
+    }
     // Its linked timeout starts as it is issued (`__io_prep_linked_timeout`).
     if has_link_timeout(&chain) {
         let link = chain.remove(0);

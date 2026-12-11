@@ -12726,6 +12726,116 @@ static int io_uring_personality_case(void) {
     return 0;
 }
 
+/* The credentials a request without a personality runs with: those of the
+   thread as the request runs, but those of when Linux handed its link to an
+   io-wq worker (IOSQE_ASYNC, IOSQE_IO_DRAIN, or an operation whose prep asks
+   for one, such as IORING_OP_OPENAT with O_CREAT). Each link waits on a
+   pipe while the thread's effective user changes, and the owner of what it
+   creates shows whose credentials made it. Runs as root, in a child. */
+static void uac_owner(const char *label, const char *name) {
+    struct stat st;
+    if (stat(name, &st))
+        printf("%s-owner: %d\n", label, -errno);
+    else
+        printf("%s-owner: %u\n", label, (unsigned)st.st_uid);
+}
+
+static void uac_euid(unsigned euid) {
+    if (syscall(SYS_setresuid, -1, 0, -1) || syscall(SYS_setresuid, -1, euid, -1)) _exit(90);
+}
+
+static unsigned char *uac_poll(struct uring *u, unsigned long data, int fd, unsigned char flags) {
+    unsigned char *sqe = unet_push(u, 6, data, fd, 0, 0, 0, POLLIN, 0);
+    sqe[1] = flags;
+    return sqe;
+}
+
+static void uac_mkdir(struct uring *u, unsigned long data, const char *name, unsigned short id) {
+    unsigned char *sqe = unet_push(u, 37, data, AT_FDCWD, 0, (unsigned long)name, 0755, 0, 0);
+    memcpy(sqe + 42, &id, 2);
+}
+
+/* A wait on a pipe linked to a mkdirat of `name`, with the wait's `flags`
+   and the mkdirat's personality `id`; the pipe is written as user 1000. */
+static int uac_link(const char *label, unsigned char flags, unsigned short id, const char *name) {
+    struct uring u;
+    int p[2];
+    char c;
+    if (uring_open(&u, 4) || pipe(p)) return 1;
+    if (id) uring_show("personality", ures_register(&u, 9, NULL, 0));
+    uac_poll(&u, 1, p[0], 4 | flags);
+    uac_mkdir(&u, 2, name, id);
+    uring_show(label, uring_enter(u.fd, 2, 0, 1, NULL, 0));
+    uac_euid(1000);
+    if (write(p[1], "x", 1) != 1) return 2;
+    unet_run(&u, 0, 2, label, 0);
+    uac_euid(0);
+    uac_owner(label, name);
+    if (read(p[0], &c, 1) != 1) return 3;
+    close(p[0]);
+    close(p[1]);
+    close(u.fd);
+    return 0;
+}
+
+static int io_uring_async_credentials_case(void) {
+    char dir[] = "/tmp/uring-async-credentials-XXXXXX";
+    if (!mkdtemp(dir) || chmod(dir, 0777)) return 80;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (chdir(dir)) _exit(81);
+        if (uac_link("plain", 0, 0, "plain")) _exit(82);
+        if (uac_link("async", 1 << 4, 0, "async")) _exit(83);
+        if (uac_link("drain", 1 << 1, 0, "drain")) _exit(84);
+        if (uac_link("personality", 0, 1, "personality")) _exit(85);
+
+        /* An open with O_CREAT in the middle of a link, run as user 1000,
+           hands the rest of the link to a worker with that user's
+           credentials: the mkdirat after a second wait, as user 2000, is
+           still user 1000's. Without O_CREAT, it is user 2000's. */
+        for (int create = 1; create >= 0; create--) {
+            const char *label = create ? "forced" : "unforced";
+            struct uring u;
+            int p[2], q[2];
+            if (uring_open(&u, 8) || pipe(p) || pipe(q)) _exit(86);
+            uac_poll(&u, 1, p[0], 4);
+            unsigned char *sqe = unet_push(&u, 18, 2, AT_FDCWD, 0, (unsigned long)"file", 0644,
+                                           create ? O_CREAT | O_RDONLY : O_RDONLY, 0);
+            sqe[1] = 4;
+            uac_poll(&u, 3, q[0], 4);
+            uac_mkdir(&u, 4, label, 0);
+            uring_show(label, uring_enter(u.fd, 4, 0, 1, NULL, 0));
+            uac_euid(1000);
+            if (write(p[1], "x", 1) != 1) _exit(87);
+            int fd = unet_run(&u, 0, 2, label, 1);
+            if (fd > 0) close(fd);
+            uac_euid(2000);
+            if (write(q[1], "x", 1) != 1) _exit(88);
+            unet_run(&u, 0, 2, label, 0);
+            uac_euid(0);
+            uac_owner(label, label);
+            close(p[0]);
+            close(p[1]);
+            close(q[0]);
+            close(q[1]);
+            close(u.fd);
+        }
+        uac_owner("file", "file");
+        unlink("file");
+        static const char *const made[] = {"plain", "async", "drain", "personality", "forced",
+                                           "unforced"};
+        for (unsigned i = 0; i < sizeof made / sizeof *made; i++) rmdir(made[i]);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("child: %d\n", status);
+    rmdir(dir);
+    return 0;
+}
+
 /* io_uring's polls: IORING_OP_POLL_ADD and _POLL_REMOVE. */
 static unsigned char *up_add(struct uring *u, unsigned long data, int fd, unsigned events,
                              unsigned flags) {
@@ -50754,6 +50864,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-min-wait")) return io_uring_min_wait_case();
     if (!strcmp(mode, "io-uring-restrictions")) return io_uring_restrictions_case();
     if (!strcmp(mode, "io-uring-personality")) return io_uring_personality_case();
+    if (!strcmp(mode, "io-uring-async-credentials")) return io_uring_async_credentials_case();
     if (!strcmp(mode, "io-uring-poll-add")) return io_uring_poll_add_case();
     if (!strcmp(mode, "io-uring-fs")) return io_uring_fs_case();
     if (!strcmp(mode, "io-uring-message")) return io_uring_message_case();

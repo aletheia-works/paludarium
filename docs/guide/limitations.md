@@ -1072,6 +1072,15 @@ verified.
   mask is read up to the size of one for the online CPUs, where Linux reads
   up to the size of one for every CPU that may be added (`nr_cpu_ids`), so
   a long mask that runs past its mapping may fault there and not here.
+  `IOSQE_IO_DRAIN` does not hold a request until the requests before it
+  complete: it runs as it is submitted. The requests submitted after a
+  drained one, which Linux also hands to an io-wq worker until the drain
+  ends, run with the credentials of when they run, and so do those that
+  Linux hands to one because a try that may not wait would have waited
+  (an open whose path is not in the dentry cache, a read of a regular
+  file whose pages are not in memory): here that try does not wait. Only
+  the rest of such a request's link sees the difference, if it waits and
+  the thread's credentials change meanwhile.
   An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as those of

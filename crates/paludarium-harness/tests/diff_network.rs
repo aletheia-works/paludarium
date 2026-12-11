@@ -262,6 +262,10 @@ mod linux {
         case("udp-rcvbuf");
     }
     #[test]
+    fn network_udp_rmem_hold() {
+        case("udp-rmem-hold");
+    }
+    #[test]
     fn network_listen_fork() {
         case("listen-fork");
     }

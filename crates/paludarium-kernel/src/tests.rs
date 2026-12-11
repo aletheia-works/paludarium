@@ -20042,7 +20042,7 @@ mod vma_names {
 }
 
 #[test]
-fn a_sampling_clock_ends_each_run_about_when_it_is_to_fire() {
+fn a_sampling_clock_ends_each_run_about_halfway_to_when_it_is_to_fire() {
     let host = Arc::new(RecordingHost::new());
     let mut kernel = Kernel::new(host.clone());
     // No clock samples the thread: the whole budget.
@@ -20055,7 +20055,8 @@ fn a_sampling_clock_ends_each_run_about_when_it_is_to_fire() {
     host.set_clock(paludarium_host::ClockId::Monotonic, 1_010_000);
     kernel.pace.ran(&*host);
     assert_eq!(kernel.pace.rate, Some((PACE_FLOOR, 10_000)));
-    assert_eq!(kernel.run_budget(100_000), 25_000);
+    // Halfway to it: 25 us of 500 instructions a microsecond.
+    assert_eq!(kernel.run_budget(100_000), 12_500);
     // A clock that has not moved keeps the rate.
     kernel.pace.ran(&*host);
     assert_eq!(kernel.pace.rate, Some((PACE_FLOOR, 10_000)));
@@ -20074,7 +20075,7 @@ fn a_sampling_clock_ends_each_run_about_when_it_is_to_fire() {
     assert_eq!(kernel.pace.rate, Some((PACE_FLOOR, 10_000)));
     // Nor does a run cut short, as one with the trap flag.
     kernel.pace.due = Some(50_000);
-    assert_eq!(kernel.run_budget(100_000), 25_000);
+    assert_eq!(kernel.run_budget(100_000), 12_500);
     kernel.run_cut_short();
     host.set_clock(paludarium_host::ClockId::Monotonic, 2_000_100);
     kernel.pace.ran(&*host);

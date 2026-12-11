@@ -45,6 +45,7 @@ GUESTS = {
 # evidence.py list that both hold the exceptions.
 GUEST_ADVISORIES = {
     "aube": ("guest_advisory_exceptions", "ADVISORY_EXCEPTIONS"),
+    "ripgrep": ("ripgrep_advisory_exceptions", "RIPGREP_ADVISORY_EXCEPTIONS"),
     "coreutils": ("coreutils_advisory_exceptions", "COREUTILS_ADVISORY_EXCEPTIONS"),
 }
 # What a guest's bump must also check, beyond its build, audit and tests.
@@ -437,8 +438,10 @@ def self_test():
         ]
         # coreutils's: a yanked crate version, which has no advisory ID.
         yanked = [{"crate": "yanked@0.1.0", "reason": "is yanked"}]
+        # ripgrep's: an advisory whose crate its next release no longer locks.
+        searched = [{"id": "RUSTSEC-0000-0003", "crate": "rg-dep@3.0.0", "reason": "fixed"}]
 
-        def write_advisories(exceptions, coreutils=()):
+        def write_advisories(exceptions, coreutils=(), ripgrep=()):
             (ROOT / SOURCE_LOCK).write_text(
                 "{\n"
                 + guest_line("aube", "v2.8.1", "a" * 40, "b" * 64)
@@ -450,6 +453,8 @@ def self_test():
                 + json_exceptions(exceptions)
                 + ',\n  "coreutils_advisory_exceptions": '
                 + json_exceptions(list(coreutils))
+                + ',\n  "ripgrep_advisory_exceptions": '
+                + json_exceptions(list(ripgrep))
                 + "\n}\n"
             )
             (ROOT / EVIDENCE).parent.mkdir(parents=True, exist_ok=True)
@@ -457,10 +462,11 @@ def self_test():
                 "# before\n"
                 + python_exceptions("ADVISORY_EXCEPTIONS", exceptions)
                 + python_exceptions("COREUTILS_ADVISORY_EXCEPTIONS", list(coreutils))
+                + python_exceptions("RIPGREP_ADVISORY_EXCEPTIONS", list(ripgrep))
                 + "AFTER = 1\n"
             )
 
-        write_advisories(advisories, yanked)
+        write_advisories(advisories, yanked, searched)
         for page in FEATURE_PAGES:
             (ROOT / page).parent.mkdir(parents=True, exist_ok=True)
             (ROOT / page).write_text(
@@ -502,6 +508,7 @@ def self_test():
             == "# before\n"
             + python_exceptions("ADVISORY_EXCEPTIONS", advisories[:1])
             + python_exceptions("COREUTILS_ADVISORY_EXCEPTIONS", yanked)
+            + python_exceptions("RIPGREP_ADVISORY_EXCEPTIONS", searched)
             + "AFTER = 1\n"
         ), evidence
         assert locks["coreutils_advisory_exceptions"] == yanked, locks
@@ -509,12 +516,16 @@ def self_test():
         assert "RUSTSEC-0000-0001" not in body, body
         for page in FEATURE_PAGES:
             assert "(v2.10.0)" in (ROOT / page).read_text()
-        # ripgrep has no advisory exceptions: aube's stay, though ripgrep's
-        # Cargo.lock lacks the crate.
+        # ripgrep's own exception goes; aube's stay, though ripgrep's
+        # Cargo.lock lacks their crate.
         LOCK = b"version = 4\n"
-        title, _ = bump_guest("ripgrep", aube_get("15.10.0"))
+        title, body = bump_guest("ripgrep", aube_get("15.10.0"))
         assert title == "chore(guests): bump ripgrep to 15.10.0", title
+        assert "RUSTSEC-0000-0003" in body and "rg-dep@3.0.0" in body, body
         locks = json.loads((ROOT / SOURCE_LOCK).read_text())
+        assert locks["ripgrep_advisory_exceptions"] == [], locks
+        assert locks["guest_advisory_exceptions"] == advisories[:1], locks
+        assert "RIPGREP_ADVISORY_EXCEPTIONS = []\n" in (ROOT / EVIDENCE).read_text()
         assert locks["ripgrep"]["tag"] == "15.10.0" and locks["aube"] == lock, locks
         for page in FEATURE_PAGES:
             text = (ROOT / page).read_text()

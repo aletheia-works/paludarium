@@ -17,6 +17,7 @@ from evidence import (
     LICENSE_EXCEPTIONS,
     LICENSE_SUFFIX,
     REGISTRY,
+    RIPGREP_ADVISORY_EXCEPTIONS,
     ROOT_IGNORE,
     advisory_ignore,
     coreutils_policy,
@@ -26,6 +27,7 @@ from evidence import (
     license_file_name,
     policy_receipt_valid,
     record_source_after,
+    ripgrep_policy,
     snapshot,
 )
 
@@ -126,6 +128,24 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             utils_policy(b"")
 
+    def test_ripgrep_policy_adds_only_its_advisory_exceptions(self):
+        lock = json_source_lock()
+        self.assertEqual(lock["ripgrep_advisory_exceptions"], RIPGREP_ADVISORY_EXCEPTIONS)
+        config = ripgrep_policy(EMPTY, RIPGREP_ADVISORY_EXCEPTIONS)
+        self.assertEqual(config, b"[advisories]\n" + advisory_ignore(RIPGREP_ADVISORY_EXCEPTIONS))
+        self.assertNotIn("licenses", tomllib.loads(config.decode()))
+        self.assertEqual(parsed_ignores(config), ignored(RIPGREP_ADVISORY_EXCEPTIONS))
+        for advisories in (
+            [*RIPGREP_ADVISORY_EXCEPTIONS, OTHER_ADVISORY],
+            RIPGREP_ADVISORY_EXCEPTIONS[:-1],
+        ):
+            if advisories == RIPGREP_ADVISORY_EXCEPTIONS:
+                continue
+            with self.subTest(advisories=advisories), self.assertRaises(ValueError):
+                ripgrep_policy(EMPTY, advisories)
+        with self.assertRaises(ValueError):
+            ripgrep_policy(b"", RIPGREP_ADVISORY_EXCEPTIONS)
+
     def test_root_policy_lacking_one_empty_ignore_list_rejected(self):
         for root in (b"", EMPTY + EMPTY, b'[advisories]\nignore = ["RUSTSEC-0000-0000"]\n'):
             with self.assertRaises(ValueError):
@@ -193,8 +213,14 @@ class PolicyTests(unittest.TestCase):
                     "source": REGISTRY,
                     "sha256": digest(license_file),
                 }
+            ripgrep_config = directory / "ripgrep-deny.toml"
+            ripgrep_config.write_bytes(ripgrep_policy(root, RIPGREP_ADVISORY_EXCEPTIONS))
             receipt = {
                 "audits": {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0},
+                "ripgrep_advisory_policy": {
+                    "advisories": copy.deepcopy(RIPGREP_ADVISORY_EXCEPTIONS),
+                    "guest_config_sha256": digest(ripgrep_config),
+                },
                 "coreutils_license_policy": {
                     "exceptions": copy.deepcopy(COREUTILS_LICENSE_EXCEPTIONS),
                     "advisories": copy.deepcopy(COREUTILS_ADVISORY_EXCEPTIONS),
@@ -275,6 +301,21 @@ class PolicyTests(unittest.TestCase):
             receipt["audits"]["coreutils"] = 4
             with self.assertRaises(ValueError):
                 policy_receipt_valid(directory, receipt, root)
+            receipt["audits"]["coreutils"] = 0
+            ripgrep = receipt["ripgrep_advisory_policy"]
+            ripgrep_config.write_bytes(root)
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            ripgrep_config.write_bytes(ripgrep_policy(root, RIPGREP_ADVISORY_EXCEPTIONS))
+            ripgrep["advisories"] = [*RIPGREP_ADVISORY_EXCEPTIONS, OTHER_ADVISORY]
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            ripgrep["advisories"] = copy.deepcopy(RIPGREP_ADVISORY_EXCEPTIONS)
+            ripgrep["guest_config_sha256"] = "0" * 64
+            with self.assertRaises(ValueError):
+                policy_receipt_valid(directory, receipt, root)
+            ripgrep["guest_config_sha256"] = digest(ripgrep_config)
+            policy_receipt_valid(directory, receipt, root)
 
     def test_failure_still_records_source_after(self):
         with tempfile.TemporaryDirectory() as temporary:

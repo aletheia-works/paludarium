@@ -395,7 +395,11 @@ verified.
   - The DNS stub answers only `A` and `AAAA`, and ignores EDNS, so a
     datagram answer holds at most 512 bytes; a name the host cannot resolve
     is `SERVFAIL`. A TCP connection to port 53 always reaches the stub, never
-    a real DNS server.
+    a real DNS server. A datagram answer takes nothing of the socket's
+    `SO_RCVBUF`, where Linux counts what it takes as any datagram's: it is
+    never dropped for a full buffer, leaves its room to the datagrams and
+    errors that come while it waits, is not in `sock_diag`'s or
+    `/proc/net/udp`'s queue, and gives nothing back when it is read.
   - Before a connection through the host is open, `getsockname` gives the
     address the socket is bound to, or the unspecified one with port 0,
     where Linux gives the port it took; a port the socket bound does not

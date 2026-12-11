@@ -886,6 +886,106 @@ static int recverr_rows(void) {
     return 0;
 }
 
+/* ip-recverr-rcvbuf: what the error queue takes of SO_RCVBUF, in a
+   network namespace of its own with lo up (so as root), whose ICMP
+   credits (a burst of 50, of which an error takes at most 2) let the 10
+   ICMP errors here all go: a refusal is the pending error, which the next
+   send gives instead of sending, so every other send makes one. A queued
+   error takes the truesize of its
+   sk_buff, a clone of the ICMP packet's or a local one's of an IP
+   header's bytes, from the buffer datagrams take too (sk_rmem_alloc), and
+   one that would fill it is dropped, the queue empty or not
+   (sock_queue_err_skb). A dropped ICMP error is still the pending one. */
+static void drained(int s, const char *label) {
+    char data[2048], control[256];
+    int n = 0;
+    long r;
+    for (;;) {
+        struct iovec iov = {data, sizeof data};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                           .msg_controllen = sizeof control};
+        r = result(recvmsg(s, &m, MSG_ERRQUEUE));
+        if (r < 0) break;
+        n++;
+    }
+    printf("  %s: queued=%d then %ld\n", label, n, r);
+}
+/* A datagram socket of `family` with the smallest SO_RCVBUF, asking for
+   its family's errors. */
+static int small_buffer(int family) {
+    int s = socket(family, SOCK_DGRAM, 0);
+    int zero = 0, size = -1;
+    socklen_t len = sizeof size;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &zero, sizeof zero);
+    getsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, &len);
+    printf("  SO_RCVBUF=%d\n", size);
+    if (family == AF_INET) {
+        on(s, IPPROTO_IP, IP_RECVERR);
+    } else {
+        on(s, IPPROTO_IPV6, IPV6_RECVERR);
+    }
+    return s;
+}
+/* Sends `n` bytes from `s` to port 9 of `ip`, `times` times. */
+static void sent_to_nine(int s, int family, const char *ip, size_t n, int times) {
+    printf("  %zu bytes to %s:9, %d times: sent", n, ip, times);
+    for (int i = 0; i < times; i++) printf(" %ld", send_to(s, family, ip, 9, n));
+    printf("\n");
+}
+static int recverr_rcvbuf_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    printf("IPv4\n");
+    int s = small_buffer(AF_INET);
+    sent_to_nine(s, AF_INET, "127.0.0.1", 3, 5);
+    pending(s, "refused");
+    drained(s, "MSG_ERRQUEUE");
+    pending(s, "drained");
+    sent_to_nine(s, AF_INET, "127.0.0.1", 1000, 3);
+    pending(s, "refused");
+    drained(s, "MSG_ERRQUEUE");
+    sent_to_nine(s, AF_INET, "127.0.0.1", 65508, 5);
+    drained(s, "too long");
+    close(s);
+
+    printf("IPv6\n");
+    s = small_buffer(AF_INET6);
+    sent_to_nine(s, AF_INET6, "::1", 2000, 1);
+    pending(s, "refused");
+    drained(s, "MSG_ERRQUEUE");
+    sent_to_nine(s, AF_INET6, "::1", 65528, 5);
+    drained(s, "too long");
+    close(s);
+
+    printf("with datagrams\n");
+    s = small_buffer(AF_INET);
+    struct sockaddr_in at = {.sin_family = AF_INET};
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    printf("  bind=%ld\n", result(bind(s, (struct sockaddr *)&at, sizeof at)));
+    socklen_t alen = sizeof at;
+    getsockname(s, (struct sockaddr *)&at, &alen);
+    int o = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("  a datagram: sent=%ld\n", result(sendto(o, "abc", 3, 0, (struct sockaddr *)&at, sizeof at)));
+    sent_to_nine(s, AF_INET, "127.0.0.1", 3, 3);
+    drained(s, "after a datagram");
+    plain_recv(s, "the datagram");
+    sent_to_nine(s, AF_INET, "127.0.0.1", 3, 3);
+    printf("  then a datagram: sent=%ld\n",
+           result(sendto(o, "abc", 3, 0, (struct sockaddr *)&at, sizeof at)));
+    drained(s, "before a datagram");
+    plain_recv(s, "the datagram");
+    close(o);
+    close(s);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -893,6 +993,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
+    if (!strcmp(argv[1], "ip-recverr-rcvbuf")) return recverr_rcvbuf_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

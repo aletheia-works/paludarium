@@ -1563,9 +1563,17 @@ verified.
   port unreachable and host unreachable (ICMPv6's address unreachable),
   the ICMP errors made here, and a local `EMSGSIZE`. `MSG_ZEROCOPY`'s and
   the timestamps' notices are never queued, and `IP_RECVERR_RFC4884` is
-  `ENOPROTOOPT`. A queued error takes nothing of `SO_RCVBUF`, where Linux
-  counts it and drops one that does not fit. A message from the queue
-  brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
+  `ENOPROTOOPT`. An ICMP error holds up to 520 bytes of an IPv4
+  datagram's payload, or 1,184 of an IPv6 one's, and takes of `SO_RCVBUF`
+  for them, whatever the datagram's fragments and the route's MTU: Linux
+  quotes only a datagram's first fragment, and of IPv4 no more than a
+  route's MTU under 576 bytes lets in, so there what a message from the
+  queue holds and what the error takes of the buffer differ. A datagram
+  read gives back what it took of `SO_RCVBUF` at once, where Linux holds
+  it back, up to a quarter of `SO_RCVBUF`, while more datagrams wait
+  (`udp_rmem_release`): an error or a datagram that comes then may be
+  queued here where Linux drops it, and `sock_diag`'s memory reads less.
+  A message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
   its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
   name's flow information is 0 with `IPV6_FLOWINFO_SEND` too.

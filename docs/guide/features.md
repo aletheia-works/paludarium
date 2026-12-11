@@ -8320,7 +8320,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     error came from, which a local error has none of. The pending error
     then becomes the next queued ICMP error's, or none (`sock_dequeue_err_skb`).
     A queued error is `POLLERR`, and turning either option off empties the
-    queue. A datagram's
+    queue. A queued error takes of the receive buffer, with the datagrams,
+    what x86-64 Linux 7.0 counts as its `sk_buff`'s `truesize` (the ICMP
+    packet's, or a local error's of an IP header's bytes), until it is
+    taken; one that would fill `SO_RCVBUF` is dropped, the queue empty or
+    not, though an ICMP one still becomes the pending error
+    (`sock_queue_err_skb`). A datagram's
     `sendmsg` reads its control messages as `udp_sendmsg` and
     `udpv6_sendmsg` do, after the address's checks and the socket's port:
     each message's length as `CMSG_OK` checks it and `SOL_UDP`'s
@@ -8606,9 +8611,9 @@ one only with an `--allow-net`.
   IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
   (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
   receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
-  `truesize`, and one that would take it past `SO_RCVBUF` while another
-  waits is dropped, as `__udp_enqueue_schedule_skb` drops it; an empty
-  buffer takes one of any size. Where no socket takes it, the loopback's
+  `truesize`, and one that would take it past `SO_RCVBUF` while another, or
+  a queued error, takes of it is dropped, as `__udp_enqueue_schedule_skb`
+  drops it; an empty buffer takes one of any size. Where no socket takes it, the loopback's
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.

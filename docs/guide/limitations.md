@@ -394,7 +394,11 @@ verified.
   - The DNS stub answers only `A` and `AAAA`, and ignores EDNS, so a
     datagram answer holds at most 512 bytes; a name the host cannot resolve
     is `SERVFAIL`. A TCP connection to port 53 always reaches the stub, never
-    a real DNS server.
+    a real DNS server. A datagram answer takes nothing of the socket's
+    `SO_RCVBUF`, where Linux counts what it takes as any datagram's: it is
+    never dropped for a full buffer, leaves its room to the datagrams and
+    errors that come while it waits, is not in `sock_diag`'s or
+    `/proc/net/udp`'s queue, and gives nothing back when it is read.
   - Before a connection through the host is open, `getsockname` gives the
     address the socket is bound to, or the unspecified one with port 0,
     where Linux gives the port it took; a port the socket bound does not
@@ -1579,12 +1583,7 @@ verified.
   for them, whatever the datagram's fragments and the route's MTU: Linux
   quotes only a datagram's first fragment, and of IPv4 no more than a
   route's MTU under 576 bytes lets in, so there what a message from the
-  queue holds and what the error takes of the buffer differ. A datagram
-  read gives back what it took of `SO_RCVBUF` at once, where Linux holds
-  it back, up to a quarter of `SO_RCVBUF`, while more datagrams wait
-  (`udp_rmem_release`): an error or a datagram that comes then may be
-  queued here where Linux drops it, and `sock_diag`'s memory reads less.
-  A message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
+  queue holds and what the error takes of the buffer differ. A message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
   its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
   name's flow information is 0 with `IPV6_FLOWINFO_SEND` too.

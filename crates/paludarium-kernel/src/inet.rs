@@ -2466,6 +2466,13 @@ struct State {
     /// What the inbox and the error queue take of `SO_RCVBUF`, as Linux's
     /// `sk_rmem_alloc`.
     rmem: usize,
+    /// What read datagrams took of `rmem` that is not yet given back
+    /// (`forward_deficit`; see [`release`]).
+    deficit: usize,
+    /// How many of the inbox's first datagrams wait in Linux's
+    /// `reader_queue`, which reads take from; those that came since wait
+    /// in `sk_receive_queue` until they are moved over ([`refill`]).
+    reader: usize,
     /// How many datagrams and queries have come, which orders them.
     received: u64,
     /// The socket filter and its lock (`sk_filter`, `SOCK_FILTER_LOCKED`).
@@ -4948,11 +4955,15 @@ impl InetSocket {
     /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`.
     fn receive_datagram(&self, buf: &mut [u8], peek: bool, waits: bool) -> Result<Received, Errno> {
         // The options' lock comes before the state's.
-        let stamped = self.options().timestamps.wanted();
+        let (stamped, receive_buffer) = {
+            let options = self.options();
+            (options.timestamps.wanted(), options.receive_buffer)
+        };
         let mut s = self.lock();
         if let Some(error) = s.error.take() {
             return Err(error);
         }
+        refill(&mut s);
         let Some((
             Datagram {
                 from,
@@ -4976,9 +4987,7 @@ impl InetSocket {
             if answer {
                 s.queries.pop_front();
             } else {
-                if let Some(datagram) = s.inbox.pop_front() {
-                    s.rmem -= datagram.size;
-                }
+                take(&mut s, receive_buffer);
             }
         }
         let n = buf.len().min(bytes.len());
@@ -5002,9 +5011,12 @@ impl InetSocket {
     fn answer(&self, query: &Query) -> Option<Vec<u8>> {
         answer(&self.network, self.host.as_ref(), query, UDP_ANSWER)
     }
-    /// The first datagram's length, for `FIONREAD` (`first_packet_length`).
+    /// The first datagram's length, for `FIONREAD` (`first_packet_length`),
+    /// which moves those that have come to the reader's queue when it is
+    /// empty.
     fn next_datagram(&self) -> usize {
-        let s = self.lock();
+        let mut s = self.lock();
+        refill(&mut s);
         self.first_datagram(&s)
             .map_or(0, |(datagram, _)| datagram.bytes.len())
     }
@@ -6266,7 +6278,14 @@ impl FileHandle for InetSocket {
     /// A UDP socket is writable, and readable once an answer is ready.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         if self.datagram {
-            let s = self.lock();
+            let nonblocking = self.nonblocking();
+            let mut s = self.lock();
+            // `udp_poll` of a blocking socket not shut for reading looks at
+            // the first datagram (`first_packet_length`), which moves those
+            // that have come to an empty reader's queue.
+            if !nonblocking && !s.read_shut {
+                refill(&mut s);
+            }
             // `datagram_poll`: shut for reading is readable and read-hung-up,
             // and hung up once shut both ways.
             let ready = self.first_datagram(&s).is_some() || s.read_shut;
@@ -6611,7 +6630,8 @@ impl InetSocket {
                 device: options.device,
                 cookie: self.cookie(),
                 timer: (0, 0, None),
-                queues: (s.rmem as u32, 0),
+                // Less what reads hold back (`udp_rqueue_get`).
+                queues: ((s.rmem - s.deficit) as u32, 0),
                 full: Some(full(shutdown(s.read_shut, s.write_shut), s.rmem)),
             }];
         }
@@ -7367,6 +7387,40 @@ const fn icmp_room(v4: bool) -> usize {
 /// whose own ICMP header is as long as a UDP one ([`truesize`]).
 fn icmp_truesize(kept: usize, v4: bool) -> usize {
     truesize(if v4 { 28 } else { 48 } + kept, v4)
+}
+/// Moves the datagrams that have come to the reader's queue once it is
+/// empty, as a read, `FIONREAD` or a blocking socket's poll does in Linux
+/// (`skb_queue_splice_tail_init`).
+fn refill(s: &mut State) {
+    if s.reader == 0 {
+        s.reader = s.inbox.len();
+    }
+}
+/// Gives back what a datagram taken from the reader's queue took of the
+/// receive buffer, as Linux's `udp_rmem_release`: it is held back while
+/// all that is held stays under a quarter of `SO_RCVBUF` (the
+/// `forward_threshold` that setting it gives) and another datagram waits
+/// in that queue; otherwise all of it goes back at once, and the
+/// datagrams that came meanwhile join the queue. What is held still
+/// counts against the buffer for the datagrams and errors that come.
+fn release(s: &mut State, size: usize, receive_buffer: i32) {
+    s.deficit += size;
+    let threshold = usize::try_from(receive_buffer >> 2).unwrap_or(0);
+    if s.deficit < threshold && s.reader > 0 {
+        return;
+    }
+    s.rmem -= s.deficit;
+    s.deficit = 0;
+    s.reader = s.inbox.len();
+}
+/// Takes the first datagram from the reader's queue, giving back what it
+/// took of the receive buffer as Linux does ([`release`]).
+fn take(s: &mut State, receive_buffer: i32) -> Option<Datagram> {
+    refill(s);
+    let datagram = s.inbox.pop_front()?;
+    s.reader -= 1;
+    release(s, datagram.size, receive_buffer);
+    Some(datagram)
 }
 /// Queues `error` on the socket's error queue where the receive buffer has
 /// room for it, which it then takes (`sock_queue_err_skb`): not where it
@@ -9391,5 +9445,65 @@ mod tests {
         assert_eq!((s.errors.len(), s.rmem), (0, 0));
         // An empty buffer takes none that fills it.
         assert!(!queue_error(&mut s, &options, error(4608)));
+    }
+
+    #[test]
+    fn a_read_holds_back_what_it_took_as_linux_does() {
+        // Datagrams of 1000 bytes, which take 2304 bytes each.
+        fn arrive(s: &mut State, n: usize) {
+            for _ in 0..n {
+                s.rmem += 2304;
+                s.inbox.push_back(Datagram {
+                    from: SocketAddr::from(([127, 0, 0, 1], 9)),
+                    seq: 0,
+                    came: None,
+                    ttl: 64,
+                    tos: 0,
+                    arrival: Arrival {
+                        to: SocketAddr::from(([127, 0, 0, 1], 9)),
+                        device: 1,
+                        answering: None,
+                    },
+                    bytes: Vec::new(),
+                    size: 2304,
+                });
+            }
+        }
+        let held = |s: &State| (s.rmem, s.deficit, s.reader, s.inbox.len());
+        // `SO_RCVBUF` 32768 holds back under 8192.
+        let mut s = State::default();
+        arrive(&mut s, 2);
+        assert!(take(&mut s, 32768).is_some());
+        assert_eq!(held(&s), (4608, 2304, 1, 1));
+        // Those that come now wait outside the reader's queue, so the next
+        // read empties it and gives all back, under the threshold.
+        arrive(&mut s, 12);
+        take(&mut s, 32768);
+        assert_eq!(held(&s), (27648, 0, 12, 12));
+        for _ in 0..3 {
+            take(&mut s, 32768);
+        }
+        assert_eq!(held(&s), (27648, 6912, 9, 9));
+        // Reaching the threshold gives all back.
+        take(&mut s, 32768);
+        assert_eq!(held(&s), (18432, 0, 8, 8));
+        // Held under a quarter of `SO_RCVBUF`, but not at it.
+        let mut s = State::default();
+        arrive(&mut s, 3);
+        take(&mut s, 9220);
+        assert_eq!(held(&s), (6912, 2304, 2, 2));
+        let mut s = State::default();
+        arrive(&mut s, 3);
+        take(&mut s, 9216);
+        assert_eq!(held(&s), (4608, 0, 2, 2));
+        // A refill moves nothing while the reader's queue has some.
+        refill(&mut s);
+        arrive(&mut s, 1);
+        refill(&mut s);
+        assert_eq!(s.reader, 2);
+        // An empty queue takes nothing and holds nothing.
+        let mut s = State::default();
+        assert!(take(&mut s, 32768).is_none());
+        assert_eq!(held(&s), (0, 0, 0, 0));
     }
 }

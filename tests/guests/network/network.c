@@ -1519,6 +1519,31 @@ static void metrics(void) {
     close(l);
 }
 
+/* udp-rmem-hold's: `n` datagrams of 1000 bytes from `s` to `at`, the
+   first byte of each its tag, from `*tag` on. */
+static void hold_burst(int s, const struct sockaddr_storage *at, socklen_t len, int *tag, int n) {
+    static char data[1000];
+    for (int i = 0; i < n; i++) {
+        data[0] = (char)(*tag)++;
+        sendto(s, data, sizeof data, 0, (const struct sockaddr *)at, len);
+    }
+    usleep(2000);
+}
+/* Reads `n` datagrams from `r`, or all that wait when `n` is negative,
+   printing their tags, or the error that ends them. */
+static void hold_read(int r, int n, const char *label) {
+    char data[1000];
+    printf("  %s:", label);
+    for (int i = 0; n < 0 || i < n; i++) {
+        if (recv(r, data, sizeof data, MSG_DONTWAIT) < 0) {
+            printf(" -%d", errno);
+            break;
+        }
+        printf(" %d", (unsigned char)data[0]);
+    }
+    printf("\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 99;
     const char *mode = argv[1];
@@ -3468,6 +3493,86 @@ int main(int argc, char **argv) {
                     close(r);
                     close(s);
                 }
+        return 0;
+    }
+    if (!strcmp(mode, "udp-rmem-hold")) {
+        /* What a read gives back of a UDP socket's receive buffer
+           (udp_rmem_release): it holds back what it took while all it holds
+           stays under a quarter of SO_RCVBUF and another datagram waits in
+           the reader's queue, which takes all that has come when a read,
+           or a blocking socket's poll, finds it empty. What is held still
+           fills the buffer, so a datagram that comes then may be dropped.
+           Datagrams of 1000 bytes take 2304 bytes each, whatever the small
+           head's size, so the tags that come are the same on every
+           kernel. Each row ends with the queue read empty, which gives all
+           back. */
+        for (int v6 = 0; v6 < 2; v6++) {
+            int family = v6 ? AF_INET6 : AF_INET;
+            int r = socket(family, SOCK_DGRAM, 0), s = socket(family, SOCK_DGRAM, 0);
+            struct sockaddr_storage at = {0};
+            socklen_t len;
+            if (v6) {
+                struct sockaddr_in6 *a = (void *)&at;
+                a->sin6_family = AF_INET6;
+                a->sin6_addr = in6addr_loopback;
+                len = sizeof *a;
+            } else {
+                struct sockaddr_in *a = (void *)&at;
+                a->sin_family = AF_INET;
+                a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                len = sizeof *a;
+            }
+            bind(r, (void *)&at, len);
+            getsockname(r, (void *)&at, &len);
+            int tag = 0, buffer = 8192, got = 0;
+            socklen_t glen = sizeof got;
+            setsockopt(r, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer);
+            getsockopt(r, SOL_SOCKET, SO_RCVBUF, &got, &glen);
+            printf("v6=%d rcvbuf=%d\n", v6, got);
+            /* 16384 bytes take 7; a read holds 2304 back, under 4096, so
+               the next is dropped; the second read gives 4608 back. */
+            hold_burst(s, &at, len, &tag, 8);
+            hold_read(r, 1, "full, read");
+            hold_burst(s, &at, len, &tag, 1);
+            hold_read(r, 1, "read");
+            hold_burst(s, &at, len, &tag, 3);
+            hold_read(r, -1, "rest");
+            /* 32768 bytes hold back under 8192. The datagrams that come
+               after a read wait outside the reader's queue, so the next
+               read empties it and gives all back. */
+            buffer = 16384;
+            setsockopt(r, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer);
+            getsockopt(r, SOL_SOCKET, SO_RCVBUF, &got, &glen);
+            printf("  rcvbuf=%d\n", got);
+            hold_burst(s, &at, len, &tag, 2);
+            hold_read(r, 1, "two, read");
+            hold_burst(s, &at, len, &tag, 13);
+            hold_read(r, 1, "full, read");
+            hold_burst(s, &at, len, &tag, 3);
+            hold_read(r, 3, "three held");
+            hold_burst(s, &at, len, &tag, 1);
+            hold_read(r, 1, "fourth");
+            hold_burst(s, &at, len, &tag, 5);
+            hold_read(r, -1, "rest");
+            /* A blocking socket's poll moves the first datagram to the
+               reader's queue, so reading it empties that queue and gives
+               all back; a nonblocking socket's does not. */
+            buffer = 8192;
+            setsockopt(r, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer);
+            for (int nonblocking = 0; nonblocking < 2; nonblocking++) {
+                if (nonblocking) fcntl(r, F_SETFL, fcntl(r, F_GETFL) | O_NONBLOCK);
+                hold_burst(s, &at, len, &tag, 1);
+                struct pollfd p = {.fd = r, .events = POLLIN};
+                int polled = poll(&p, 1, 0);
+                printf("  nonblocking=%d poll=%d revents=%#x\n", nonblocking, polled, p.revents);
+                hold_burst(s, &at, len, &tag, 7);
+                hold_read(r, 1, "read");
+                hold_burst(s, &at, len, &tag, 2);
+                hold_read(r, -1, "rest");
+            }
+            close(r);
+            close(s);
+        }
         return 0;
     }
     if (!strcmp(mode, "tcp-timestamp")) {

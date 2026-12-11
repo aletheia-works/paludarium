@@ -10414,25 +10414,42 @@ impl AddressSpace {
     }
     /// Checks a syscall buffer's read permission before allocating a copy.
     pub fn check_read(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
-        self.check_access(addr, len, Access::Read)
+        self.check_access(addr, len, Access::Read, false)
     }
     /// Checks a stack allocation's write permission without changing bytes.
     pub fn check_write(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
-        self.check_access(addr, len, Access::Write)
+        self.check_access(addr, len, Access::Write, false)
     }
-    fn check_access(&self, addr: GuestAddr, len: usize, access: Access) -> Result<(), Fault> {
+    /// [`Self::check_write`] in place of a copy into the bytes that a
+    /// system call makes no further: a fault there that fails counts as the
+    /// copy's would, where a check alone counts none.
+    pub fn check_write_as_copy(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
+        self.check_access(addr, len, Access::Write, true)
+    }
+    fn check_access(
+        &self,
+        addr: GuestAddr,
+        len: usize,
+        access: Access,
+        counted: bool,
+    ) -> Result<(), Fault> {
         let mut retry = None;
         loop {
             let result = {
                 let data = self.locked();
                 data.check(&data.read_directory(), addr, len, access, false)
             };
+            let resolve =
+                |fault: &Fault, retry: &mut _| faults::resolve(|| self.view(), fault, retry);
             match result {
-                // A check is no copy: it counts no fault that fails.
+                // A check is no copy: it counts no fault that fails, but for
+                // one in place of a copy.
                 Err(fault)
-                    if faults::uncounted(|| {
-                        faults::resolve(|| self.view(), &fault, &mut retry)
-                    }) => {}
+                    if if counted {
+                        resolve(&fault, &mut retry)
+                    } else {
+                        faults::uncounted(|| resolve(&fault, &mut retry))
+                    } => {}
                 result => return result,
             }
         }

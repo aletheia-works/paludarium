@@ -14950,6 +14950,47 @@ mod inotify {
         );
     }
     #[test]
+    fn a_read_whose_copy_faults_counts_one_page_fault() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut f = fixture();
+        let fd = f.ret(INIT1, &[IN_NONBLOCK]);
+        let dir = put(&f, DATA, b"/tmp");
+        f.ret(ADD, &[fd, dir, 0x100]);
+        let create = |f: &mut Fixture, name: &[u8]| {
+            let path = put(f, DATA + 0x40, &[b"/tmp/", name].concat());
+            let d = f.ret(2, &[path, 0o101, 0o600]);
+            assert_eq!(f.ret(3, &[d]), 0);
+        };
+        let counted = |f: &Fixture| {
+            f.thread
+                .state
+                .cpu
+                .used
+                .unfinished_kernel_faults
+                .load(SeqCst)
+        };
+        // The second record reaches the unmapped page after DATA + 0x2000:
+        // its copy faults there once, as Linux's does with a fast short
+        // `rep movsb`.
+        create(&mut f, b"a");
+        create(&mut f, b"b");
+        let before = counted(&f);
+        assert_eq!(
+            f.ret(0, &[fd, DATA + 0x2000 - 40, 96]),
+            errno(Errno::EFAULT)
+        );
+        assert_eq!(counted(&f) - before, 1);
+        // An address past the user half fails `access_ok`: no fault.
+        let before = counted(&f);
+        assert_eq!(f.ret(0, &[fd, (-4096i64) as u64, 64]), errno(Errno::EFAULT));
+        assert_eq!(counted(&f), before);
+        // Nothing to copy: EAGAIN, and no fault either.
+        events(&mut f, fd);
+        let before = counted(&f);
+        assert_eq!(f.ret(0, &[fd, DATA + 0x2000, 64]), errno(Errno::EAGAIN));
+        assert_eq!(counted(&f), before);
+    }
+    #[test]
     fn a_read_that_meets_an_unwritable_page_takes_the_record_there() {
         let mut f = fixture();
         let fd = f.ret(INIT1, &[IN_NONBLOCK]);
@@ -20665,4 +20706,53 @@ fn a_new_mode_of_dev_is_searched_and_shown_by_an_open_dev() {
     assert_eq!(f.ret(257, &[opened, relative, 2, 0]), errno(Errno::EACCES));
     assert_eq!(f.ret(4, &[relative, out]), errno(Errno::EACCES));
     assert_eq!(f.ret(81, &[opened]), errno(Errno::EACCES));
+}
+
+/// `epoll_wait`'s store of an event that faults (`epoll_put_uevent`'s
+/// `unsafe_put_user` of its mask, or of its data after it) counts once in
+/// `page-faults`, as `do_user_addr_fault` counts it as it starts; with no
+/// event ready, or past the user half (`access_ok`), nothing is stored and
+/// nothing counts.
+#[test]
+fn an_epoll_wait_whose_store_faults_counts_one_page_fault() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let counted = |f: &Fixture| {
+        f.thread
+            .state
+            .cpu
+            .used
+            .unfinished_kernel_faults
+            .load(SeqCst)
+    };
+    let epfd = f.ret(291, &[0]);
+    let end = DATA + 0x2000;
+    let wait = |f: &mut Fixture, at: u64| {
+        let before = counted(f);
+        let got = f.ret(232, &[epfd, at, 2, 0]);
+        (got, counted(f) - before)
+    };
+    // None ready: nothing stored.
+    assert_eq!(wait(&mut f, end), (0, 0));
+    for data in [7u64, 8] {
+        let fd = f.ret(290, &[1, 0]);
+        f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(DATA + 4), &data.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(233, &[epfd, 1, fd, DATA]), 0);
+    }
+    // The first event's mask faults.
+    assert_eq!(wait(&mut f, end), (errno(Errno::EFAULT), 1));
+    // The second event's room is past the mapping: one stored, and its
+    // mask's store faults.
+    assert_eq!(wait(&mut f, end - 12), (1, 1));
+    // The first event's mask fits and its data does not.
+    f.mem.write(GuestAddr(end - 8), &[0; 8]).unwrap();
+    assert_eq!(wait(&mut f, end - 8), (errno(Errno::EFAULT), 1));
+    let mut mask = [0; 4];
+    f.mem.read(GuestAddr(end - 8), &mut mask).unwrap();
+    assert_eq!(u32::from_le_bytes(mask), 1);
+    // Past the user half: `access_ok` fails first.
+    assert_eq!(wait(&mut f, (-4096i64) as u64), (errno(Errno::EFAULT), 0));
 }

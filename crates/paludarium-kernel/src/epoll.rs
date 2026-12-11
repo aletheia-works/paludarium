@@ -377,20 +377,32 @@ pub(crate) fn control(
 /// there is mapped room to copy it, so that one that cannot be copied stays
 /// ready, with its mask written if those bytes are mapped. That gives
 /// `EFAULT` when it is the first, and otherwise the ones before it; `None`
-/// when none is ready.
+/// when none is ready. For `epoll_wait`, the store that faults (of the mask,
+/// or of the data after it, each one access) counts in `page-faults`, as
+/// `do_user_addr_fault` counts it as it starts.
 fn write_events(
     c: &Context<'_>,
     epoll: &EpollInstance,
     at: u64,
     max: usize,
+    count_fault: bool,
 ) -> Result<Option<u64>, Errno> {
     let (events, faulted) = epoll.collect_within(max, writable_slots(c, at, max));
     if let Some(mask) = faulted {
         let slot = GuestAddr(at.wrapping_add(events.len() as u64 * 12));
-        if c.mem.check_write(slot, 4).is_ok() {
+        let mask_fits = c.mem.check_write(slot, 4).is_ok();
+        if mask_fits {
             c.mem
                 .write(slot, &mask.to_le_bytes())
                 .map_err(|_| Errno::EFAULT)?;
+        }
+        if count_fault {
+            let (store, len) = if mask_fits {
+                (GuestAddr(slot.0.wrapping_add(4)), 8)
+            } else {
+                (slot, 4)
+            };
+            let _ = c.mem.check_write_as_copy(store, len);
         }
         if events.is_empty() {
             return Err(Errno::EFAULT);
@@ -452,7 +464,7 @@ pub(crate) fn send_events(
     if epoll.poll().0 & IN == 0 {
         return Ok(None);
     }
-    write_events(c, epoll, at, max as usize)
+    write_events(c, epoll, at, max as usize, false)
 }
 
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
@@ -541,7 +553,7 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 let ticket = c.files.readiness.token.value();
                 // A signal file's edge wakes the wait as the signal is sent.
                 crate::signalfd::waiting(c);
-                if let Some(count) = write_events(c, epoll, a[1], max as usize)? {
+                if let Some(count) = write_events(c, epoll, a[1], max as usize, true)? {
                     return Ok(count);
                 }
                 if deadline.is_some_and(|end| {

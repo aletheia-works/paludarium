@@ -1526,7 +1526,20 @@ pub(crate) fn read_guest(
     c.mem
         .write(GuestAddr(at), &records[..shown])
         .map_err(|_| Errno::EFAULT)?;
+    if records.len() > writable {
+        copy_faulted(c, at, writable);
+    }
     result
+}
+
+/// The copy of a read's records into `at` faulted past the first `writable`
+/// bytes: its fault counts in `page-faults`, as `do_user_addr_fault` counts
+/// it as it starts, once, as with the fast short `rep movsb` of Linux's
+/// `copy_to_user`.
+pub(crate) fn copy_faulted(c: &Context<'_>, at: u64, writable: usize) {
+    let _ = c
+        .mem
+        .check_write_as_copy(GuestAddr(at.wrapping_add(writable as u64)), 1);
 }
 
 /// How many of the `len` bytes at `at` the guest can write, from the start.

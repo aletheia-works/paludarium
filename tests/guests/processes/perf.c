@@ -2943,7 +2943,7 @@ static void see_clock_sample(const uint64_t *record, void *with) {
 /* cpu-clock every 1 ms, for 200 ms of the thread's time: each sample is
    taken as its hrtimer interrupts the loop, so none has the instruction
    and registers of the one before. The emulator takes them at its
-   checkpoints, which come about as often as the period while the clock
+   checkpoints, which come at least about twice a period while the clock
    samples, but those of a system call's time share one: at most a third
    may (most did with runs of 100,000 instructions). The period is long
    enough to be more than the 5,000 instructions a paced run has at least,

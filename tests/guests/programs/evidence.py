@@ -35,16 +35,99 @@ COREUTILS_LICENSE_SUFFIX = (
 # from both when a release's Cargo.lock no longer has its crate.
 # pin-project-lite 0.2.15 to 0.2.18 were yanked on 2026-12-02; the user allowed
 # the yanked 0.2.17 in aube and coreutils on 2026-12-03 until they lock 0.2.19.
+# serde, serde_core and serde_derive 1.0.229 were yanked later; they stay
+# allowed the same way until aube, ripgrep and coreutils lock 1.0.230.
+# serde_json 1.0.151 (coreutils) and 1.0.154 (aube, ripgrep) have three advisories
+# filed on 2026-12-06; the user allowed them on 2026-12-11 until each locks 1.0.157.
 ADVISORY_EXCEPTIONS = [
     {
-        "crate": "pin-project-lite@0.2.17",
-        "reason": "is yanked; locked through tokio",
+        "crate": "serde@1.0.229",
+        "reason": "is yanked",
+    },
+    {
+        "crate": "serde_core@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "crate": "serde_derive@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "id": "RUSTSEC-2026-0649",
+        "crate": "serde_json@1.0.154",
+        "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0650",
+        "crate": "serde_json@1.0.154",
+        "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0659",
+        "crate": "serde_json@1.0.154",
+        "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156",
     },
 ]
 COREUTILS_ADVISORY_EXCEPTIONS = [
     {
         "crate": "pin-project-lite@0.2.17",
         "reason": "is yanked; locked through tokio",
+    },
+    {
+        "crate": "serde@1.0.229",
+        "reason": "is yanked",
+    },
+    {
+        "crate": "serde_core@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "crate": "serde_derive@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "id": "RUSTSEC-2026-0649",
+        "crate": "serde_json@1.0.151",
+        "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0650",
+        "crate": "serde_json@1.0.151",
+        "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0659",
+        "crate": "serde_json@1.0.151",
+        "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156",
+    },
+]
+RIPGREP_ADVISORY_EXCEPTIONS = [
+    {
+        "crate": "serde@1.0.229",
+        "reason": "is yanked",
+    },
+    {
+        "crate": "serde_core@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "crate": "serde_derive@1.0.229",
+        "reason": "is yanked; locked through serde",
+    },
+    {
+        "id": "RUSTSEC-2026-0649",
+        "crate": "serde_json@1.0.154",
+        "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0650",
+        "crate": "serde_json@1.0.154",
+        "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157",
+    },
+    {
+        "id": "RUSTSEC-2026-0659",
+        "crate": "serde_json@1.0.154",
+        "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156",
     },
 ]
 # The root policy's empty advisory ignore list, which the guest policy fills.
@@ -93,6 +176,16 @@ def coreutils_policy(root_bytes, exceptions, advisories):
     return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories)) + COREUTILS_LICENSE_SUFFIX
 
 
+def ripgrep_policy(root_bytes, advisories):
+    """The root policy with ripgrep's approved advisory exceptions, and nothing
+    else: ripgrep needs no license exception."""
+    if advisories != RIPGREP_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved ripgrep advisory exception")
+    if root_bytes.count(ROOT_IGNORE) != 1:
+        raise ValueError("root policy lacks one empty advisory ignore list")
+    return root_bytes.replace(ROOT_IGNORE, advisory_ignore(advisories))
+
+
 def license_file_name(exception):
     name, version = exception["crate"].split("@")
     return f"{name}-{version}-{exception['allow'][0]}.txt"
@@ -138,6 +231,14 @@ def policy_receipt_valid(directory, receipt, root_bytes):
             raise ValueError("license text hash differs")
         if retained["source"] != REGISTRY:
             raise ValueError("license exception crate is not from crates.io")
+    ripgrep = receipt["ripgrep_advisory_policy"]
+    if ripgrep["advisories"] != RIPGREP_ADVISORY_EXCEPTIONS:
+        raise ValueError("unapproved ripgrep advisory exception")
+    config = directory / "ripgrep-deny.toml"
+    if config.read_bytes() != ripgrep_policy(root_bytes, ripgrep["advisories"]):
+        raise ValueError("ripgrep config does not inherit exact root policy")
+    if digest(config) != ripgrep["guest_config_sha256"]:
+        raise ValueError("ripgrep config hash differs")
     if receipt["audits"] != {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0}:
         raise ValueError("full guest dependency audits did not pass")
 

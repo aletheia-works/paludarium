@@ -51,6 +51,7 @@ jobs:
             target/guests/programs/*-dependencies.log
             target/guests/programs/aube-deny.toml
             target/guests/programs/coreutils-deny.toml
+            target/guests/programs/ripgrep-deny.toml
             target/guests/programs/licenses/
             target/wasm/native/
             packages/paludarium-wasm/paludarium.wasm

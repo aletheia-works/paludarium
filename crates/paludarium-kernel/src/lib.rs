@@ -1921,10 +1921,11 @@ impl Kernel {
 
     /// The instructions the thread is to run before its next checkpoint, at
     /// most `budget`. While a sampling `cpu-clock` or `task-clock` counts
-    /// it, the run ends about when the first of them is to fire, at the
-    /// rate the thread ran its last whole run at, so that each checkpoint
-    /// has about one sample of each, with its own registers. It is not an
-    /// interrupt: a run is at least [`PACE_FLOOR`] instructions.
+    /// it, the run ends about halfway to when the first of them is to fire,
+    /// at the rate the thread ran its last whole run at, so that each
+    /// checkpoint has at most about one sample of each, with its own
+    /// registers, though a run goes up to twice as slowly as the last. It
+    /// is not an interrupt: a run is at least [`PACE_FLOOR`] instructions.
     pub fn run_budget(&mut self, budget: u64) -> u64 {
         // A run not paced tells nothing of the rate.
         let Some(due) = self.pace.due else {
@@ -1933,7 +1934,7 @@ impl Kernel {
         };
         let n = match self.pace.rate {
             Some((instructions, ns)) => {
-                let n = u128::from(due) * u128::from(instructions) / u128::from(ns.max(1));
+                let n = u128::from(due) * u128::from(instructions) / (2 * u128::from(ns.max(1)));
                 u64::try_from(n).unwrap_or(u64::MAX)
             }
             None => PACE_FLOOR,

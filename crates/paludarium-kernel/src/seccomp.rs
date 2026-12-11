@@ -131,14 +131,20 @@ pub(crate) struct Filter {
 }
 
 impl Filter {
-    /// A filter of `program` on top of `prev`, which it keeps a user of.
-    fn new(program: Box<[Op]>, prev: Option<Arc<Filter>>, log: bool) -> Self {
+    /// A filter of `program`, given as `insns`, on top of `prev`, which it
+    /// keeps a user of.
+    fn new(
+        program: Box<[Op]>,
+        insns: Box<[SockFilter]>,
+        prev: Option<Arc<Filter>>,
+        log: bool,
+    ) -> Self {
         if let Some(prev) = &prev {
             prev.users.fetch_add(1, Ordering::SeqCst);
         }
         Self {
             program,
-            insns: Box::default(),
+            insns,
             prev,
             log,
             users: AtomicUsize::new(0),
@@ -736,8 +742,7 @@ fn attach(
         }
         return Ok((u64::from(c.group.namespaces(c.tid).pid.number(tid)), None));
     }
-    let mut filter = Filter::new(program, own.filter.clone(), flags & FLAG_LOG != 0);
-    filter.insns = insns;
+    let mut filter = Filter::new(program, insns, own.filter.clone(), flags & FLAG_LOG != 0);
     if flags & FLAG_NEW_LISTENER != 0
         && let Some((files, host)) = c.files.as_ref()
     {
@@ -1447,7 +1452,7 @@ mod tests {
         let program = prepare(insns)?;
         let state = Seccomp {
             mode: MODE_FILTER,
-            filter: Some(Arc::new(Filter::new(program, None, false))),
+            filter: Some(Arc::new(Filter::new(program, insns.into(), None, false))),
         };
         let mut data = [0u8; 64];
         data[0..4].copy_from_slice(&number.to_le_bytes());
@@ -1549,8 +1554,10 @@ mod tests {
     #[test]
     fn the_lowest_action_of_all_filters_decides() {
         let make = |ret: u32, prev: Option<Arc<Filter>>| {
+            let insns = [insn(0x06, 0, 0, ret)];
             Some(Arc::new(Filter::new(
-                prepare(&[insn(0x06, 0, 0, ret)]).unwrap(),
+                prepare(&insns).unwrap(),
+                insns.into(),
                 prev,
                 false,
             )))
@@ -1597,9 +1604,12 @@ mod tests {
     #[test]
     fn a_tracer_reads_filters_oldest_first_as_given() {
         let make = |insns: &[SockFilter], prev: Option<Arc<Filter>>, log: bool| {
-            let mut filter = Filter::new(prepare(insns).unwrap(), prev, log);
-            filter.insns = insns.into();
-            Some(Arc::new(filter))
+            Some(Arc::new(Filter::new(
+                prepare(insns).unwrap(),
+                insns.into(),
+                prev,
+                log,
+            )))
         };
         let older = make(
             &[insn(0x20, 0, 0, 0), insn(0x06, 0, 0, RET_ALLOW)],

@@ -17478,6 +17478,8 @@ static void cr_renamed_dirs(void) {
     snprintf(through, sizeof through, "%s/b", l);
     int fds[] = {open(through, O_RDONLY | O_DIRECTORY), open(dotted, O_RDONLY | O_DIRECTORY),
                  open(b, O_PATH | O_DIRECTORY), open(a, O_RDONLY | O_DIRECTORY)};
+    for (int i = 0; i < 4; i++)
+        if (fds[i] < 0) _exit(87);
     const char *want[] = {cb, cb, cb, c};
     if (chdir(b)) _exit(87);
     // The rename is another process's.

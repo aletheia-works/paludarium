@@ -1264,7 +1264,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
   エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
   ローカルの `EMSGSIZE` だけです。`MSG_ZEROCOPY` とタイムスタンプの通知は積まず、`IP_RECVERR_RFC4884` は
-  `ENOPROTOOPT` です。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
+  `ENOPROTOOPT` です。ICMP のエラーは、データグラムのフラグメントと経路の MTU に
+  かかわらず、IPv4 のデータグラムのペイロードを 520 バイトまで、IPv6 のものを 1,184 バイトまで
+  持ち、その分を `SO_RCVBUF` から取ります。Linux はデータグラムの最初のフラグメントだけを
+  引用し、IPv4 では 576 バイト未満の経路の MTU に入る分しか引用しないので、そこでは
+  キューからのメッセージが持つものと、エラーがバッファから取る分が異なります。読んだ
+  データグラムは取っていた `SO_RCVBUF` の分をすぐ返します。Linux は、ほかのデータグラムが
+  待っている間、`SO_RCVBUF` の 4 分の 1 までを返さずにおきます（`udp_rmem_release`）。
+  そのときに来たエラーやデータグラムは、Linux が捨てるところでもここでは積まれることがあり、
+  `sock_diag` のメモリは少なく出ます。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
   伴います。Linux は、ソケットが求めていれば、タイムスタンプと、エラーのパケット自身の TTL、
   サービス種別、`in_pktinfo`、IPv6 のオプションも加えます。IPv6 の名前のフロー情報は、
   `IPV6_FLOWINFO_SEND` があっても 0 です。

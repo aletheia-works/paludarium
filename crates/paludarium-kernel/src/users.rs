@@ -507,11 +507,15 @@ impl std::ops::Deref for UserNs {
 /// shows the namespace as it is then, one line for each extent, its IDs as
 /// the opener's namespace sees them (`seq_user_ns`); it takes one write at
 /// its start, checked with the opener's credentials, as Linux's
-/// `file->f_cred`.
+/// `file->f_cred`, and, for the capability a map of more than the
+/// writer's own ID needs, also with those of the thread that writes
+/// (`writer`, Linux's `ns_capable` in `new_idmap_permitted`), the opener's
+/// if it gives none.
 pub(crate) fn map_file(
     namespace: Arc<Namespace>,
     ids: Option<Ids>,
     opener: Credentials,
+    writer: Box<dyn Fn() -> Option<Credentials> + Send + Sync>,
     (flags, stat, owner): (u32, paludarium_host::FileStat, crate::proc::Owner),
 ) -> crate::seq::SeqFile {
     let (shown, reader) = (Arc::clone(&namespace), opener.user.clone());
@@ -529,7 +533,10 @@ pub(crate) fn map_file(
                 return Err(Errno::EINVAL);
             }
             match ids {
-                Some(ids) => namespace.write_map(ids, buf, &opener, &opener)?,
+                Some(ids) => {
+                    let writer = writer().unwrap_or_else(|| opener.clone());
+                    namespace.write_map(ids, buf, &opener, &writer)?;
+                }
                 None => namespace.write_setgroups(buf)?,
             }
             Ok((buf.len(), buf.len() as u64))

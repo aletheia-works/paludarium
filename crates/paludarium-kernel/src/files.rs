@@ -9564,7 +9564,17 @@ fn open_path(
                 crate::proc::TaskEntry::IdMap(ids) => Some(ids),
                 _ => None,
             };
-            let file = crate::users::map_file(task.user(), ids, creds.clone(), at_read);
+            // The thread that writes, whose credentials Linux's
+            // `new_idmap_permitted` asks too, beside the opener's.
+            let processes = Arc::downgrade(c.processes);
+            let writer = Box::new(move || {
+                let (pid, tid) = crate::proc::caller();
+                let processes = processes.upgrade()?;
+                let process = processes.view(pid)?;
+                let thread = process.group.public(tid)?;
+                Some(thread.credentials.clone())
+            });
+            let file = crate::users::map_file(task.user(), ids, creds.clone(), writer, at_read);
             return Ok((Arc::new(file), p.to_vec()));
         }
         if let (crate::proc::TaskEntry::Mounts(table), Some(view)) = (path.entry, mount_view) {

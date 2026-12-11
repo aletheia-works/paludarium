@@ -3535,10 +3535,12 @@ kernel.
   namespace, the lower IDs as the reader's namespace has them (its parent's
   for its own), and take one write of up to 340 lines of three numbers, in
   Linux's order and with its checks (`proc_uid_map_write`, `map_write`,
-  `new_idmap_permitted`): from a thread of the namespace or its parent that
-  has `CAP_SYS_ADMIN` in it, its owner may map its own effective ID alone
-  (a group only once `setgroups` is denied), and anything else needs
-  `CAP_SETUID` or `CAP_SETGID` in the parent; mapping the parent's root needs
+  `new_idmap_permitted`), with the credentials the file was opened with
+  (`file->f_cred`): opened in the namespace or its parent with
+  `CAP_SYS_ADMIN` in it, its owner may map its own effective ID alone (a
+  group only once `setgroups` is denied), and anything else needs
+  `CAP_SETUID` or `CAP_SETGID` in the parent, of the opener and also of the
+  thread that writes; mapping the parent's root needs the opener's
   `CAP_SETFCAP`. `/proc/<pid>/setgroups` reads `allow` or `deny`, which
   may be written before the gid map; `setgroups` needs it allowed and the
   gid map written. Each of these files reads the user namespace the task

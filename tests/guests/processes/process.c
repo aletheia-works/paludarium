@@ -38401,6 +38401,50 @@ int main(int argc, char **argv) {
         fflush(stdout);
         if (write(mapped[1], "x", 1) != 1) return 95;
         result("inner", reaped(inner));
+        /* A map of more than one ID needs CAP_SETUID of the thread that
+           writes it as well as of the opener (new_idmap_permitted): root
+           opens a new namespace's map, then gives up its capabilities and
+           writes. */
+        fflush(stdout);
+        pid_t writer = child();
+        if (writer == 0) {
+            int made[2], done[2];
+            if (pipe(made) || pipe(done)) _exit(80);
+            pid_t target = fork();
+            if (target == 0) {
+                char b;
+                close(made[0]);
+                close(done[1]);
+                if (syscall(SYS_unshare, CLONE_NEWUSER)) _exit(81);
+                if (write(made[1], "x", 1) != 1 || read(done[0], &b, 1) != 1) _exit(82);
+                _exit(0);
+            }
+            /* Only the target holds these ends, so a read sees it end. */
+            close(made[1]);
+            close(done[0]);
+            char b;
+            if (target < 0 || read(made[0], &b, 1) != 1) _exit(83);
+            char map_path[64];
+            snprintf(map_path, sizeof map_path, "/proc/%d/uid_map", target);
+            int map_fd = open(map_path, O_WRONLY);
+            if (map_fd < 0) _exit(84);
+            struct {
+                unsigned version;
+                int pid;
+            } header = {0x20080522, 0};
+            unsigned data[6] = {0};
+            if (syscall(SYS_capset, &header, data)) _exit(85);
+            errno = 0;
+            long dropped = write(map_fd, "0 3000 2\n", 9);
+            printf("dropped: write=%ld errno=%d\n", dropped, errno);
+            fflush(stdout);
+            close(map_fd);
+            if (write(done[1], "x", 1) != 1) _exit(86);
+            int status;
+            waitpid(target, &status, 0);
+            _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 87);
+        }
+        result("writer", reaped(writer));
         for (int i = 0; i < 3; i++) unlink(names[i]);
         rmdir(dir);
         return 0;

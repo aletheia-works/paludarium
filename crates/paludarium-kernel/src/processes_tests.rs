@@ -7355,6 +7355,34 @@ mod user_namespaces {
         );
     }
     #[test]
+    fn a_map_of_many_ids_needs_its_writers_capability_as_well_as_its_openers() {
+        let (mut k, mut t, m) = user();
+        t.state.credentials = crate::credentials::Credentials::default();
+        // Root opens the maps of two children in new user namespaces.
+        let mut fds = Vec::new();
+        for _ in 0..2 {
+            let pid = syscall(&mut k, &mut t, &m, 56, [NEWUSER | 17, 0, 0, 0, 0, 0]);
+            assert!(pid < 1 << 20);
+            k.take_child().unwrap();
+            path(&m, DATA, &format!("/proc/{pid}/uid_map"));
+            let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 1, 0, 0, 0, 0]);
+            assert!(fd < 1024);
+            fds.push(fd);
+        }
+        let map = b"0 1000 10";
+        m.write(GuestAddr(DATA + 0x800), map).unwrap();
+        let write = |k: &mut Kernel, t: &mut Thread, fd: u64| {
+            syscall(k, t, &m, 1, [fd, DATA + 0x800, map.len() as u64, 0, 0, 0])
+        };
+        // Root, which still has CAP_SETUID, writes the first.
+        assert_eq!(write(&mut k, &mut t, fds[0]), map.len() as u64);
+        // As Linux's `new_idmap_permitted` asks `ns_capable` of the thread
+        // that writes beside `file_ns_capable` of the opener, the second
+        // fails once root has given up its capabilities.
+        assert_eq!(syscall(&mut k, &mut t, &m, 105, [1000, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(write(&mut k, &mut t, fds[1]), e(Errno::EPERM));
+    }
+    #[test]
     fn another_user_namespace_sees_through_its_own() {
         let (mut k, mut t, m) = user();
         // A child makes one with a new UTS namespace, which it owns.

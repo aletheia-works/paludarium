@@ -54,7 +54,7 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/paludarium bin/paludarium
           cat > bin/interpreter <<'SH'
           #!/bin/sh
-          exec "$(dirname "$0")/paludarium" "$@"
+          exec "$(dirname "$0")/paludarium" --no-jit "$@"
           SH
           cat > bin/jit <<'SH'
           #!/bin/sh

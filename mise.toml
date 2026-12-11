@@ -77,8 +77,8 @@ PALUDARIUM_TEST_NODE="${PALUDARIUM_TEST_NODE:-$(command -v node)}" cargo test --
 
 [tasks."test:diff"]
 description = "Differential tests against native Linux (x86-64 Linux only; elsewhere use `mise run linux-dev -- ...`)"
-# diff_events and diff_threads run the emulator's binary, so it is
-# built first. One command, which mise-tasks/linux-dev-compare.py reads.
+# diff_events and diff_threads run the emulator's binary, with --no-jit, so
+# it is built first. One command, which mise-tasks/linux-dev-compare.py reads.
 run = "cargo build --locked -p paludarium && cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture"
 
 [tasks."test:diff:jit"]

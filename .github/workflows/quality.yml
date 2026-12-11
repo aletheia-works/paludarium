@@ -420,7 +420,7 @@ jobs:
       # Builds the guests from source, runs each natively and under the
       # emulator, compares stdout/stderr/exit status and prints the run times.
       # diff_events and diff_threads run the emulator's binary,
-      # target/debug/paludarium, as a program.
+      # target/debug/paludarium, as a program, with --no-jit.
       - name: Build the emulator's binary
         run: cargo build --locked -p paludarium
       - run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files --test diff_jit -- --nocapture

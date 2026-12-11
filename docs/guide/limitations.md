@@ -2067,8 +2067,8 @@ verified.
   a crash handler (systemd-coredump, apport) is not modelled.
 - **Memory limit**: a write beyond the limit ends the process that made it,
   where Linux's OOM killer picks the process using the most memory.
-- **The native JIT**: it is experimental and off unless `--jit` asks for it,
-  and only Linux on x86-64 hosts has it; the other native builds use the
+- **The native JIT**: only Linux on x86-64 hosts has it, where it is on
+  unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the
   start of a block ([Architecture](../design/architecture#the-native-jit)).
 - **The WebAssembly build with stable Rust**: it needs a nightly Rust. The

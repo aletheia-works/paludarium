@@ -380,7 +380,7 @@ jobs:
           uname -a > target/encodings-guests/uname.txt
           lscpu > target/encodings-guests/cpu.txt
       # diff_events and diff_threads run the emulator's binary,
-      # target/debug/paludarium, as a program.
+      # target/debug/paludarium, as a program, with --no-jit.
       - name: Build the emulator's binary
         run: cargo build --locked -p paludarium
       # Builds the guests from source, runs each natively and under the

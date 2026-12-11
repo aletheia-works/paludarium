@@ -125,8 +125,8 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   動き、ほかはすべて `mise run test:diff` と、`ci.yml` と `quality.yml` の
   `differential` ジョブと、`mise run test:diff:jit` と `ci.yml` の `differential-jit`
   ジョブにあります。`diff_events` と `diff_threads` はエミュレーターのバイナリーを動かすので、
-  そのジョブは先にそれをビルドします（`cargo build -p paludarium`）。JIT ありでは
-  `--jit=N` で動かし、バックグラウンドでコンパイルします。ハーネス自身のゲストは、
+  そのジョブは先にそれをビルドします（`cargo build -p paludarium`）。`--no-jit` で動かし、
+  JIT ありでは `--jit=N` で動かして、バックグラウンドでコンパイルします。ハーネス自身のゲストは、
   コードができるのを待ちます。ここでもコンパイルするのは JIT 自身のスレッドなので、
   ゲストのスレッドの CPU 時間にコンパイルの時間は入りません。
 

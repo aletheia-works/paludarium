@@ -167,7 +167,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
   `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
-  `vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_memory`、`vm/unprivileged_userfaultfd` 以外など）と、
+  `vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、`vm/overcommit_ratio`、`vm/unprivileged_userfaultfd` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
   （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
@@ -187,7 +187,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`CONFIG_LSM_MMAP_MIN_ADDR`）付きでビルドした Linux は、その下限より下にマッピングを
   置きません。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
   だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
-  `CommitLimit`。ここには `vm.overcommit_ratio` も `vm.overcommit_kbytes` もないので、ratio の既定値 50 が決めるメモリーの半分に固定）を
+  `CommitLimit`。`vm.overcommit_ratio` と `vm.overcommit_kbytes` が決めます）を
   超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と
   違って `ENOMEM` になりません。`io` は、Linux の `kernel_write` が
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、

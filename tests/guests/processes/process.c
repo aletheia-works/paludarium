@@ -35263,11 +35263,14 @@ static int oc_vma_flag(void *at, const char *name) {
     }
     return -1;
 }
-/* The overcommit-sysctl case: /proc/sys/vm/overcommit_memory. Its value
-   differs from machine to machine, so its form shows, its file, and what
-   it changes: MAP_NORESERVE takes a private writable mapping out of the
-   charge ("nr", no "ac") unless the value is 2. Someone other than root may
-   not open it to write. */
+/* The overcommit-sysctl case: /proc/sys/vm/overcommit_memory,
+   overcommit_ratio and overcommit_kbytes. Their values differ from machine
+   to machine, so their form shows, their files, and what they change:
+   MAP_NORESERVE takes a private writable mapping out of the charge ("nr",
+   no "ac") unless overcommit_memory is 2, and /proc/meminfo's CommitLimit
+   is overcommit_kbytes, or while that is 0 overcommit_ratio hundredths of
+   memory less huge pages, in pages, and the swap. Nothing is written to
+   them, and someone other than root may not open them to write. */
 static int overcommit_sysctl_case(void) {
     const char *file = "/proc/sys/vm/overcommit_memory";
     char buf[64];
@@ -35286,14 +35289,34 @@ static int overcommit_sysctl_case(void) {
     int nr = oc_vma_flag(at, "nr"), ac = oc_vma_flag(at, "ac");
     printf("noreserve: follows=%d\n", nr == (value != 2) && ac == (value == 2));
     munmap(at, 4096);
+    const char *limits[] = {"/proc/sys/vm/overcommit_ratio", "/proc/sys/vm/overcommit_kbytes"};
+    long long ratio = -1, kbytes = -1;
+    for (int i = 0; i < 2; i++) {
+        long long *read_value = i ? &kbytes : &ratio;
+        printf("%s: formed=%d\n", limits[i] + 13, sl_number(limits[i], buf, sizeof buf, read_value));
+        r = stat(limits[i], &st);
+        printf("stat=%d mode=%o uid=%u size=%lld\n", r, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid,
+               (long long)st.st_size);
+    }
+    /* vm_commit_limit in pages of 4 KiB, shown in KiB. */
+    unsigned long long pages = (unsigned long long)meminfo_kb("MemTotal") >> 2;
+    long huge = meminfo_kb("Hugetlb");
+    unsigned long long allowed = kbytes ? (unsigned long long)kbytes >> 2
+                                        : (pages - (huge > 0 ? (unsigned long long)huge >> 2 : 0)) *
+                                              (unsigned long long)ratio / 100;
+    unsigned long long expected = (allowed << 2) + (unsigned long long)meminfo_kb("SwapTotal");
+    printf("commit-limit: follows=%d\n", (unsigned long long)meminfo_kb("CommitLimit") == expected);
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(2);
-        int fd = open(file, O_WRONLY | O_CLOEXEC);
-        printf("not root: write=%d\n", fd < 0 ? -errno : 0);
-        if (fd >= 0) close(fd);
+        const char *files[] = {file, limits[0], limits[1]};
+        for (int i = 0; i < 3; i++) {
+            int fd = open(files[i], O_WRONLY | O_CLOEXEC);
+            printf("not root: %s write=%d\n", files[i] + 13, fd < 0 ? -errno : 0);
+            if (fd >= 0) close(fd);
+        }
         fflush(stdout);
         _exit(0);
     }

@@ -869,10 +869,11 @@ pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize) -> MemoryInUs
 /// GPU lines later kernels add, and the
 /// memory `sysinfo` reports, all of it free, and what `used` counts; no
 /// swap, no huge pages and nothing those features hold. The commit limit is
-/// half of memory, as `vm.overcommit_ratio`'s 50 makes it with no swap. The
+/// `commit_limit` pages ([`crate::sysctl::Machine::commit_limit`]), shown in
+/// KiB as Linux's `K` shows pages, wrapping as it does. The
 /// direct map covers memory with 2 MiB pages but for its first 2 MiB, and
 /// has no `DirectMap1G` line, as the CPU has no 1 GiB pages (no `pdpe1gb`).
-pub(crate) fn render_meminfo(total: u64, used: &MemoryInUse) -> Vec<u8> {
+pub(crate) fn render_meminfo(total: u64, commit_limit: u64, used: &MemoryInUse) -> Vec<u8> {
     fn line(out: &mut String, name: &str, value: u64) {
         out.push_str(&format!("{:<16}{value:>8} kB\n", format!("{name}:")));
     }
@@ -915,7 +916,7 @@ pub(crate) fn render_meminfo(total: u64, used: &MemoryInUse) -> Vec<u8> {
     ] {
         line(&mut out, name, value);
     }
-    line(&mut out, "CommitLimit", kb / 2);
+    line(&mut out, "CommitLimit", commit_limit.wrapping_shl(2));
     line(&mut out, "Committed_AS", used.committed);
     // The vmalloc area of 4-level paging: 32 TiB less a byte.
     line(&mut out, "VmallocTotal", ((32u64 << 40) - 1) >> 10);
@@ -4935,7 +4936,7 @@ mod generated_tests {
             format!("{:3} userfaultfd\n", crate::devices::USERFAULTFD_MINOR).into_bytes()
         );
         assert_eq!(
-            String::from_utf8(render_meminfo(4 << 30, &MemoryInUse::default())).unwrap(),
+            String::from_utf8(render_meminfo(4 << 30, 1 << 19, &MemoryInUse::default())).unwrap(),
             "MemTotal:        4194304 kB\n\
              MemFree:         4194304 kB\n\
              MemAvailable:    4194304 kB\n\

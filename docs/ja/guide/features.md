@@ -4900,7 +4900,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
 
 - `/proc/sys/vm` にあるのは `drop_caches`、`max_map_count`、`mmap_min_addr`、
-  `overcommit_memory`、`unprivileged_userfaultfd` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
+  `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
   違います。`mmap_min_addr` はマシン全体のもので、最初は 65536、root のモード 0644 の
   ファイルです。`unsigned long` を受け取り（`proc_doulongvec_minmax`、`-` は `EINVAL`）、
   `mmap_min_addr_handler` と同じく、`CAP_SYS_RAWIO` のない書き手は書けません（何より先に
@@ -4916,6 +4916,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   2（`OVERCOMMIT_NEVER`）では、`do_mmap` と同じく `MAP_NORESERVE` がマッピングを
   勘定から外さなくなります（`VmFlags` は `nr` ではなく `ac`）。ただし上限は守りません
   （[制限](./limitations) を参照）。
+  `overcommit_ratio`（初めは 50）と `overcommit_kbytes`（初めは 0）もマシンのもので、
+  Linux の `mm/util.c` と同じく root のモード 0644 のファイルです。ratio は `int` なら何でも
+  受け付け（`proc_dointvec`）、kbytes は `unsigned long` なら何でも受け付けます
+  （`proc_doulongvec_minmax`、`-` は `EINVAL`）。どちらかへの書き込みが通ると、空の書き込みや
+  先頭より後ろへの書き込みでも、もう一方は 0 になります。この 2 つがコミットの上限を決め、
+  `/proc/meminfo` は `CommitLimit` として示します。`overcommit_kbytes` が 0 でなければそれを
+  ページに切り捨てたもの、0 ならメモリーのページ数の `overcommit_ratio` / 100 です（負の
+  ratio は Linux の `unsigned long` と同じく折り返します）。足すスワップはありません。
   `unprivileged_userfaultfd` は
   マシンのもので、初めは 0、root のモード 0644 のファイルで、書くために開けるのは root
   だけです。0 か 1 を受け付けます（`proc_dointvec_minmax`、ほかは `EINVAL`）。Linux の `fs/drop_caches.c` と同じく、このファイルは root の
@@ -5050,7 +5058,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   一度だけ）、ロックしたページ、タスクのカーネルスタック、オーバーコミットに数える
   メモリーを数えます（制限を参照）。スワップも huge page もありません。行は、zswap、メモリー障害、transparent huge
   page、CMA、unaccepted memory を組み込んだ x86-64 の Linux 7.0 のものに、その後のカーネルが加えた GPU の行を足したもので（どれも 0）、コミットの
-  上限はメモリーの半分（`vm.overcommit_ratio` の 50）、vmalloc の領域は 4 段のページングの
+  上限は `vm.overcommit_ratio` と `vm.overcommit_kbytes` が決めるもの（初めはメモリーの半分）、vmalloc の領域は 4 段のページングの
   もの、ダイレクトマップは最初の 2 MiB のほかを 2 MiB のページで覆い、CPU に `pdpe1gb` が
   ないので `DirectMap1G` はありません。起動からの時間は単調時計の値で、アイドルの
   時間は数えません。

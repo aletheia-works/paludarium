@@ -22,11 +22,10 @@
 //! frames its `rbp` chain leads to. While a clock samples a thread, the
 //! thread's runs end about halfway to when the clock is to fire
 //! ([`clock_due`]), so that its checkpoints take at most about one sample
-//! each. An occurrence in the
-//! thread's own code and the passing of its time are samples of user mode;
-//! a fault in a system call, a switch and a migration are of the kernel,
-//! whose address and frames are not known here (0, and no frames after
-//! `PERF_CONTEXT_KERNEL`).
+//! each. An occurrence in the thread's own code and the passing of its time
+//! are samples of user mode; a fault in a system call, a switch and a
+//! migration are of the kernel, whose address and frames are not known here
+//! (0, and no frames after `PERF_CONTEXT_KERNEL`).
 use super::{Counter, Event, Events, bit, lock};
 use crate::fasync::{Reason, Registration};
 use crate::namespaces::Namespace;
@@ -671,7 +670,7 @@ pub(crate) fn samples_faults(
 
 /// The nanoseconds of thread `tid`'s time, on `cpu`, until the first
 /// enabled sampling `cpu-clock` or `task-clock` that counts it fires, of
-/// those that sample its own code: its next checkpoint is to come by then
+/// those that sample its own code: its runs end about halfway to then
 /// ([`crate::Kernel::run_budget`]).
 pub(crate) fn clock_due(
     events: &Events,

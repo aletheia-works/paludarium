@@ -589,9 +589,11 @@ verified.
   thread's runs end about halfway to when the clock is to fire next, at the
   rate its last run went at, and run at least 5,000 instructions, so that
   its samples come at most about one at each checkpoint, with their own
-  registers, though a run goes up to twice as slowly as the last. That is
-  not an interrupt: a sample comes as much later as that estimate is off,
-  and two can still share a checkpoint. `freq` follows the rate at those
+  registers, though a run goes up to twice as slowly as the last. Such a
+  thread so stops at a checkpoint about twice a period or more, which costs
+  it time that a thread no clock samples does not spend. That is not an
+  interrupt: a sample comes as much later as that estimate is off, and two
+  can still share a checkpoint. `freq` follows the rate at those
   points, not at each tick. A `cpu-clock` or `task-clock` event is throttled at
   `perf_event_max_sample_rate` over `HZ` (1000) interrupts in a tick, as
   Linux's hrtimer events are, the ticks being those of its own count, and

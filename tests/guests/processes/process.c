@@ -29113,7 +29113,9 @@ static int psc_state(const char *stat, char want) {
     }
     return 1;
 }
-static volatile int psc_spin;
+/* The child's loop count, shared so the parent can see it has left the
+   write that told it so before stopping it. */
+static volatile int *psc_spin;
 static int psc_pipe[2];
 static void *psc_thread(void *unused) {
     (void)unused;
@@ -29147,13 +29149,15 @@ static int proc_syscall_case(void) {
     /* A child asleep in read, then running, then stopped. */
     int ready[2], go[2];
     if (pipe(ready) || pipe(go)) return 83;
+    psc_spin = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (psc_spin == MAP_FAILED) return 83;
     fflush(stdout);
     pid_t kid = fork();
     if (kid < 0) return 84;
     if (!kid) {
         read(go[0], psc_buffer, 1);
         write(ready[1], "r", 1);
-        for (;;) psc_spin++;
+        for (;;) (*psc_spin)++;
     }
     snprintf(state, sizeof state, "/proc/%d/stat", (int)kid);
     snprintf(path, sizeof path, "/proc/%d/syscall", (int)kid);
@@ -29178,6 +29182,9 @@ static int proc_syscall_case(void) {
     write(go[1], "g", 1);
     char byte;
     if (read(ready[0], &byte, 1) != 1) return 88;
+    /* Its loop has begun, so the write is behind it. */
+    for (int i = 0; i < 5000 && !*psc_spin; i++) usleep(1000);
+    if (!*psc_spin) return 88;
     if (psc_state(state, 'R')) return 89;
     psc_path("child running", path);
     /* Stopped from its loop: an entry that was no call. */

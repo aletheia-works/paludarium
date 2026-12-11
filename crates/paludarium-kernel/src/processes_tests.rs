@@ -8847,7 +8847,9 @@ mod proc_names {
                 "drop_caches",
                 "max_map_count",
                 "mmap_min_addr",
+                "overcommit_kbytes",
                 "overcommit_memory",
+                "overcommit_ratio",
                 "unprivileged_userfaultfd"
             ]
         );

@@ -11794,7 +11794,9 @@ fn system_file(
         crate::proc::SystemEntry::Meminfo => {
             let (memories, threads) = c.processes.memories();
             let used = crate::proc::memory_in_use(&memories, threads);
-            crate::proc::render_meminfo(crate::syscalls::SYSINFO_RAM, &used)
+            let ram = crate::syscalls::SYSINFO_RAM;
+            let limit = c.processes.sysctls.commit_limit(ram / 4096);
+            crate::proc::render_meminfo(ram, limit, &used)
         }
         crate::proc::SystemEntry::Stat => {
             let forks = c.processes.forks();

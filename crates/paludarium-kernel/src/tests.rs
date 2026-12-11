@@ -1738,6 +1738,91 @@ fn overcommit_memory_is_read_back_and_strict_keeps_the_charge() {
         assert_eq!(mapped(&mut f), flags, "overcommit_memory {}", value - b'0');
     }
 }
+/// `vm.overcommit_ratio` (50 at first, any `int`) and `vm.overcommit_kbytes`
+/// (0, any `unsigned long`): a write to either that goes through, empty or
+/// past the start too, sets the other to 0, as `overcommit_ratio_handler` and
+/// `overcommit_kbytes_handler` do, and `/proc/meminfo`'s `CommitLimit`
+/// follows them (`vm_commit_limit`).
+#[test]
+fn overcommit_ratio_and_kbytes_give_the_commit_limit() {
+    let mut f = fixture();
+    let (ratio, kbytes, meminfo, buf) = (DATA, DATA + 0x40, DATA + 0x80, DATA + 0x100);
+    f.mem
+        .write(GuestAddr(ratio), b"/proc/sys/vm/overcommit_ratio\0")
+        .unwrap();
+    f.mem
+        .write(GuestAddr(kbytes), b"/proc/sys/vm/overcommit_kbytes\0")
+        .unwrap();
+    f.mem.write(GuestAddr(meminfo), b"/proc/meminfo\0").unwrap();
+    let read = |f: &mut Fixture, path: u64| {
+        let fd = f.ret(2, &[path, 0, 0]);
+        let n = f.ret(0, &[fd, buf, 4096]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let mut text = vec![0u8; n as usize];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        String::from_utf8(text).unwrap()
+    };
+    let limit = |f: &mut Fixture| {
+        let text = read(f, meminfo);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("CommitLimit:"))
+            .unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // Writes `parts` one after another to one open file of `path`.
+    let write = |f: &mut Fixture, path: u64, parts: &[&[u8]]| {
+        let fd = f.ret(2, &[path, 1, 0]);
+        let results: Vec<u64> = parts
+            .iter()
+            .map(|text| {
+                f.mem.write(GuestAddr(buf + 0x800), text).unwrap();
+                f.ret(1, &[fd, buf + 0x800, text.len() as u64])
+            })
+            .collect();
+        assert_eq!(f.ret(3, &[fd]), 0);
+        results
+    };
+    let pages = syscalls::SYSINFO_RAM / 4096;
+    assert_eq!(read(&mut f, ratio), "50\n");
+    assert_eq!(read(&mut f, kbytes), "0\n");
+    assert_eq!(limit(&mut f), pages / 2 * 4);
+    // `overcommit_kbytes` takes KiB, cut to pages, and the ratio is 0.
+    assert_eq!(write(&mut f, kbytes, &[b"4099\n"]), [5]);
+    assert_eq!(read(&mut f, ratio), "0\n");
+    assert_eq!(read(&mut f, kbytes), "4099\n");
+    assert_eq!(limit(&mut f), 4096);
+    for bad in [&b"-1\n"[..], b"x\n", b" \n", b"18446744073709551616\n"] {
+        assert_eq!(write(&mut f, kbytes, &[bad]), [errno(Errno::EINVAL)]);
+    }
+    // A failed write to the ratio leaves both.
+    for bad in [&b"2147483648\n"[..], b"x\n"] {
+        assert_eq!(write(&mut f, ratio, &[bad]), [errno(Errno::EINVAL)]);
+    }
+    assert_eq!(read(&mut f, kbytes), "4099\n");
+    // A ratio that goes through sets the kilobytes to 0; any `int` goes.
+    assert_eq!(write(&mut f, ratio, &[b"200\n"]), [4]);
+    assert_eq!(read(&mut f, kbytes), "0\n");
+    assert_eq!(limit(&mut f), pages * 2 * 4);
+    assert_eq!(write(&mut f, ratio, &[b"-100\n"]), [5]);
+    assert_eq!(read(&mut f, ratio), "-100\n");
+    // A negative ratio is a huge unsigned one, and the product wraps.
+    let wrapped = pages.wrapping_mul(-100_i64 as u64) / 100;
+    assert_eq!(limit(&mut f), wrapped.wrapping_shl(2));
+    // An empty write, or one past the start, changes nothing but still
+    // sets the other to 0.
+    assert_eq!(write(&mut f, kbytes, &[b"8\n", b"16\n"]), [2, 3]);
+    assert_eq!(read(&mut f, kbytes), "8\n");
+    assert_eq!(read(&mut f, ratio), "0\n");
+    assert_eq!(write(&mut f, ratio, &[b""]), [0]);
+    assert_eq!(read(&mut f, ratio), "0\n");
+    assert_eq!(read(&mut f, kbytes), "0\n");
+    assert_eq!(limit(&mut f), 0);
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

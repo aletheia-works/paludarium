@@ -200,7 +200,7 @@ verified.
   system files are made (see [features](./features)). The other system files
   (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
   `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
-  `vm/mmap_min_addr`, `vm/overcommit_memory` and `vm/unprivileged_userfaultfd`, ...) and the other names in
+  `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio` and `vm/unprivileged_userfaultfd`, ...) and the other names in
   the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
   another process's directory, whatever the filesystem holds there (with
   `--mount /:/`, the host's `/proc`), where Linux shows them, and root
@@ -222,9 +222,8 @@ verified.
   `vm/overcommit_memory` is kept and read
   back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
   at 2 a mapping or growth past the commit limit (`CommitLimit` in
-  `/proc/meminfo`, fixed at half of memory as `vm.overcommit_ratio`'s
-  default 50 gives it, as neither that nor `vm.overcommit_kbytes` is
-  here) is not `ENOMEM`, nor at 0 one larger than memory and
+  `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`
+  give) is not `ENOMEM`, nor at 0 one larger than memory and
   swap together, as it is on Linux.
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each

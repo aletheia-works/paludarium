@@ -5812,7 +5812,8 @@ kernel.
   share what it has seen, and a poll of an epoll that watches it is one too.
 
 - `/proc/sys/vm` has `drop_caches`, `max_map_count`, `mmap_min_addr`,
-  `overcommit_memory` and `unprivileged_userfaultfd` alone, so its listing differs from Linux's,
+  `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio` and
+  `unprivileged_userfaultfd` alone, so its listing differs from Linux's,
   which has the rest of the `vm` sysctls too. `mmap_min_addr` is the
   machine's, 65536 at first, root's of mode 0644: an `unsigned long`
   (`proc_doulongvec_minmax`, `EINVAL` for a `-`), which a writer without
@@ -5831,7 +5832,16 @@ kernel.
   which it reads back; at 2 (`OVERCOMMIT_NEVER`) `MAP_NORESERVE` no longer
   takes a mapping out of the charge (`VmFlags` shows `ac`, not `nr`), as
   `do_mmap` has it, though no limit is kept (see
-  [limitations](./limitations)). `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
+  [limitations](./limitations)). `overcommit_ratio` (50 at first) and
+  `overcommit_kbytes` (0) are the machine's too, root's of mode 0644, as
+  Linux's `mm/util.c` has them: the ratio takes any `int` (`proc_dointvec`),
+  the kilobytes any `unsigned long` (`proc_doulongvec_minmax`, `EINVAL` for
+  a `-`), and a write to either that goes through, an empty one or one past
+  the start too, sets the other to 0. They give the commit limit, which
+  `/proc/meminfo` shows as `CommitLimit`: `overcommit_kbytes` cut to pages
+  while it is not 0, else `overcommit_ratio` hundredths of memory in pages
+  (a negative ratio wraps, as Linux's `unsigned long` does), with no swap
+  to add. `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
   mode 0644, which only root opens to write, and takes 0 or 1
   (`proc_dointvec_minmax`, else `EINVAL`). As Linux's
   `fs/drop_caches.c` has it, the file is root's, of mode 0200: no one may
@@ -5995,8 +6005,9 @@ kernel.
   counted as used (see limitations), no swap and no huge pages, in Linux
   7.0's lines for an
   x86-64 machine built with zswap, memory failure, transparent huge pages,
-  CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit of half the memory
-  (`vm.overcommit_ratio` 50), the vmalloc area of 4-level paging, and a
+  CMA and unaccepted memory, with the GPU lines later kernels add (each 0), a commit limit
+  that `vm.overcommit_ratio` and `vm.overcommit_kbytes` give (half the
+  memory at first), the vmalloc area of 4-level paging, and a
   direct map of 2 MiB pages but for the first 2 MiB, with no `DirectMap1G`
   as the CPU has no `pdpe1gb`; and the monotonic clock's
   uptime with no idle time.

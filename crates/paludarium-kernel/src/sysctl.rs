@@ -115,7 +115,12 @@
 //! ones are, 0 or 1 (`proc_dointvec_minmax`), which lets [`crate::userfaultfd`]
 //! take the kernel's faults for anyone; `overcommit_memory`, the machine's
 //! too, 0 to 2 (`proc_dointvec_minmax`), at 2 of which `MAP_NORESERVE` no
-//! longer takes a mapping out of the charge, though no limit is kept; and
+//! longer takes a mapping out of the charge, though no limit is kept;
+//! `overcommit_ratio` (50 at first, any `int`, `proc_dointvec`) and
+//! `overcommit_kbytes` (0, `proc_doulongvec_minmax`), the machine's too,
+//! which give `/proc/meminfo`'s `CommitLimit` ([`Machine::commit_limit`])
+//! and of which a write that goes through, empty or past the start too,
+//! sets the other to 0; and
 //! `drop_caches`, as
 //! `fs/drop_caches.c` has it:
 //! root's, of mode 0200, which no one opens to read (`EACCES`) and only root
@@ -540,6 +545,12 @@ pub(crate) enum Kernel {
     /// `/proc/sys/vm/overcommit_memory` (`mm/util.c`), the machine's `int`:
     /// how the machine would charge memory against overcommit.
     OvercommitMemory,
+    /// `/proc/sys/vm/overcommit_ratio` and `overcommit_kbytes`
+    /// (`mm/util.c`), the machine's `int` and `unsigned long`: the share of
+    /// memory, or the KiB, that the commit limit is ([`Machine::commit_limit`]).
+    /// A write to either that goes through sets the other to 0.
+    OvercommitRatio,
+    OvercommitKbytes,
     /// `kernel.yama.ptrace_scope`, the machine's, under
     /// `/proc/sys/kernel/yama`.
     PtraceScope,
@@ -731,6 +742,8 @@ impl Kernel {
                 | Self::DirNotifyEnable
                 | Self::UnprivilegedUserfaultfd
                 | Self::OvercommitMemory
+                | Self::OvercommitRatio
+                | Self::OvercommitKbytes
                 | Self::PtraceScope
                 | Self::NrOpen
                 | Self::PipeMaxSize
@@ -760,6 +773,9 @@ pub(crate) struct Machine {
     unprivileged_userfaultfd: AtomicI32,
     /// `vm.overcommit_memory`, 0 at first (`OVERCOMMIT_GUESS`).
     overcommit_memory: AtomicI32,
+    /// `vm.overcommit_ratio`, 50 at first, and `vm.overcommit_kbytes`, 0.
+    overcommit_ratio: AtomicI32,
+    overcommit_kbytes: AtomicU64,
     ptrace_scope: AtomicI32,
     drop_caches: AtomicI32,
     leases_enable: AtomicI32,
@@ -794,6 +810,8 @@ impl Default for Machine {
             unprivileged_bpf_disabled: AtomicI32::new(crate::bpf::UNPRIVILEGED_DISABLED),
             unprivileged_userfaultfd: AtomicI32::new(0),
             overcommit_memory: AtomicI32::new(0),
+            overcommit_ratio: AtomicI32::new(50),
+            overcommit_kbytes: AtomicU64::new(0),
             ptrace_scope: AtomicI32::new(YAMA_SCOPE_RELATIONAL),
             drop_caches: AtomicI32::new(0),
             leases_enable: AtomicI32::new(1),
@@ -892,6 +910,21 @@ impl Machine {
     pub(crate) fn strict_overcommit(&self) -> bool {
         self.overcommit_memory.load(Ordering::SeqCst) == 2
     }
+    /// The commit limit of a machine of `pages` pages of memory, no swap
+    /// and no huge pages, in pages (`vm_commit_limit`): `overcommit_kbytes`
+    /// in pages while it is not 0, else `overcommit_ratio` hundredths of
+    /// memory. A negative ratio, which the file takes, is a huge unsigned
+    /// one, so the product wraps as Linux's `unsigned long` does.
+    pub(crate) fn commit_limit(&self, pages: u64) -> u64 {
+        match self.overcommit_kbytes.load(Ordering::SeqCst) {
+            0 => {
+                let ratio = i64::from(self.overcommit_ratio.load(Ordering::SeqCst)) as u64;
+                pages.wrapping_mul(ratio) / 100
+            }
+            // Pages of 4 KiB (`PAGE_SHIFT - 10`).
+            kbytes => kbytes >> 2,
+        }
+    }
     /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
     /// in only an ancestor, a ptracer the target named or one with
     /// `CAP_SYS_PTRACE` in its user namespace, 2 only the last, and 3 no one
@@ -912,6 +945,10 @@ impl Machine {
             Kernel::MmapMinAddr => {
                 return format!("{}\n", self.mmap_min_addr.load(Ordering::SeqCst)).into_bytes();
             }
+            Kernel::OvercommitKbytes => {
+                let kbytes = self.overcommit_kbytes.load(Ordering::SeqCst);
+                return format!("{kbytes}\n").into_bytes();
+            }
             _ => {}
         }
         line(match file {
@@ -919,6 +956,7 @@ impl Machine {
             Kernel::PtraceScope => self.ptrace_scope(),
             Kernel::UnprivilegedUserfaultfd => self.unprivileged_userfaultfd.load(Ordering::SeqCst),
             Kernel::OvercommitMemory => self.overcommit_memory.load(Ordering::SeqCst),
+            Kernel::OvercommitRatio => self.overcommit_ratio.load(Ordering::SeqCst),
             Kernel::PerfCpuTimeMaxPercent => self.perf_cpu_time_max_percent.load(Ordering::SeqCst),
             Kernel::PerfEventMaxSampleRate => {
                 self.perf_event_max_sample_rate.load(Ordering::SeqCst)
@@ -943,6 +981,8 @@ impl Machine {
             Kernel::LeasesEnable => Some(&self.leases_enable),
             Kernel::LeaseBreakTime => Some(&self.lease_break_time),
             Kernel::DirNotifyEnable => Some(&self.dir_notify_enable),
+            // `overcommit_ratio_handler`, which `Value::touched` follows.
+            Kernel::OvercommitRatio => Some(&self.overcommit_ratio),
             _ => None,
         } {
             let (value, consumed) = parse(buf, None)?;
@@ -975,6 +1015,16 @@ impl Machine {
                     return Err(Errno::EINVAL);
                 }
                 self.mmap_min_addr.store(value, Ordering::SeqCst);
+                return Ok(consumed);
+            }
+            // `overcommit_kbytes_handler`: `proc_doulongvec_minmax` with no
+            // bounds, which `Value::touched` follows.
+            Kernel::OvercommitKbytes => {
+                let (negative, value, consumed) = scan(buf)?;
+                if negative {
+                    return Err(Errno::EINVAL);
+                }
+                self.overcommit_kbytes.store(value, Ordering::SeqCst);
                 return Ok(consumed);
             }
             // `proc_doulongvec_minmax` with no bounds.
@@ -1184,7 +1234,9 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/vm/drop_caches" => Some(Entry::DropCaches),
         b"/vm/max_map_count" => Some(Entry::Constant(Constant::MaxMapCount)),
         b"/vm/mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
+        b"/vm/overcommit_kbytes" => Some(Entry::Kernel(Kernel::OvercommitKbytes)),
         b"/vm/overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
+        b"/vm/overcommit_ratio" => Some(Entry::Kernel(Kernel::OvercommitRatio)),
         b"/vm/unprivileged_userfaultfd" => Some(Entry::Kernel(Kernel::UnprivilegedUserfaultfd)),
         _ => {
             if let Some(rest) = rest.strip_prefix(b"/net")
@@ -1256,7 +1308,9 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"drop_caches", DT_REG),
             (b"max_map_count", DT_REG),
             (b"mmap_min_addr", DT_REG),
+            (b"overcommit_kbytes", DT_REG),
             (b"overcommit_memory", DT_REG),
+            (b"overcommit_ratio", DT_REG),
             (b"unprivileged_userfaultfd", DT_REG),
         ],
         Directory::Net => vec![(b"ipv4", DT_DIR), (b"ipv6", DT_DIR)],
@@ -1388,7 +1442,9 @@ fn child(
             b"drop_caches" => Some(Entry::DropCaches),
             b"max_map_count" => Some(Entry::Constant(Constant::MaxMapCount)),
             b"mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
+            b"overcommit_kbytes" => Some(Entry::Kernel(Kernel::OvercommitKbytes)),
             b"overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
+            b"overcommit_ratio" => Some(Entry::Kernel(Kernel::OvercommitRatio)),
             b"unprivileged_userfaultfd" => Some(Entry::Kernel(Kernel::UnprivilegedUserfaultfd)),
             _ => None,
         },
@@ -1559,6 +1615,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::DirNotifyEnable
         | Kernel::UnprivilegedUserfaultfd
         | Kernel::OvercommitMemory
+        | Kernel::OvercommitRatio
+        | Kernel::OvercommitKbytes
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
@@ -1649,6 +1707,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::DirNotifyEnable
         | Kernel::UnprivilegedUserfaultfd
         | Kernel::OvercommitMemory
+        | Kernel::OvercommitRatio
+        | Kernel::OvercommitKbytes
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
@@ -2543,9 +2603,21 @@ impl Value {
     ///   ([`crate::fanotify::Registry::evict`]). 1 drops the page cache, of
     ///   which nothing here shows; 4 only quiets the kernel log's line,
     ///   which there is none of here.
+    /// - `vm.overcommit_ratio` sets `vm.overcommit_kbytes` to 0, and the
+    ///   other way around.
     fn touched(&self) {
         match self {
             Self::Kernel(ipc, Kernel::ShmRmidForced) => ipc.shm.remove_orphans(),
+            // `overcommit_ratio_handler` and `overcommit_kbytes_handler`:
+            // once `proc_dointvec` or `proc_doulongvec_minmax` returns 0,
+            // the other is 0, also after an empty write or one past the
+            // start, which change nothing else.
+            Self::Machine(machine, Kernel::OvercommitRatio) => {
+                machine.overcommit_kbytes.store(0, Ordering::SeqCst);
+            }
+            Self::Machine(machine, Kernel::OvercommitKbytes) => {
+                machine.overcommit_ratio.store(0, Ordering::SeqCst);
+            }
             Self::DropCaches(machine, caches) if machine.drop_caches() & 2 != 0 => {
                 let notify = &caches.notify;
                 notify
@@ -3208,7 +3280,7 @@ mod tests {
             lookup(b"/proc/sys/vm/drop_caches", None),
             Some(Entry::DropCaches)
         );
-        assert_eq!(entries_of(Directory::Vm, None).len(), 7);
+        assert_eq!(entries_of(Directory::Vm, None).len(), 9);
         assert_eq!(
             lookup(b"/proc/sys/vm/overcommit_memory", None),
             Some(Entry::Kernel(Kernel::OvercommitMemory))

@@ -268,6 +268,22 @@ many of main's `differential-jit` jobs show as cancelled. A cancelled job did
 not finish its comparison, so it is neither a pass nor a failure: the count
 skips cancelled jobs and reads the runs that finished.
 
+The record so far, read on 2026-12-12 from main's runs since 2026-11-22. The
+last failure that counts is the `differential-jit` job of run 45014446165 on
+2026-11-22 (`processes_proc_stat_counts`, fixed by #923); the `differential`
+job of that run passed. Since then every `differential-jit` job on main that
+finished has passed, and so has the `jit` run of every night's Debian
+comparison but the 2026-11-28 one, which failed on `python-pty` as that
+night's `interpreter` run did, so it does not count. The `jit_native` fuzz
+target found nothing on any of those nights, and no open `type: bug` issue is
+about the JIT. Neither `ci.yml` nor the nightly workflow ran on main from
+2026-12-05 to 2026-12-11. Those days show nothing, so they are not counted
+as passing: about 12.6 days of
+passing runs came before the gap, up to the `differential-jit` job of run
+47459537514 on 2026-12-05, and the runs on main started again on 2026-12-11.
+No night has run since 2026-12-05. So the first three criteria do not hold
+yet.
+
 The last criterion holds. With three rounds, the case that tripped changed
 from runner to runner (aube's `list` by 3% on an Intel Xeon 6973P-C; probe's
 `fs-basic`, probe's `tokio-timer` and ripgrep's `parallel` case by 1–4% on an

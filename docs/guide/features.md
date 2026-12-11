@@ -3590,12 +3590,10 @@ kernel.
   goes as it is sent, whoever sends it: a CPU timer's `SIGPROF` and
   `SIGXCPU`, and the kernel's `SIGPIPE`, `SIGXFSZ`, `SIGIO`, `SIGURG` and
   parent death signal too. It so ends no wait, and one it blocks stays
-  pending. A traced
-  init keeps them for its tracer, all but a SIGKILL from inside, and the
-  tracer sees a stop for each; resumed with one, the init drops it as it
-  takes it. One it blocked as it came and then lets through, for good or
-  for a wait's mask, ends the wait and goes:
-  a call that runs again when no handler runs does so (`ppoll` and
+  pending. A traced init keeps them for its tracer, all but a SIGKILL from
+  inside, and the tracer sees a stop for each; resumed with one, the init
+  drops it as it takes it. One it blocked as it came and then lets through,
+  for good or for a wait's mask, ends the wait and goes: a call that runs again when no handler runs does so (`ppoll` and
   `pselect6` wait on), and `epoll_pwait` gives `EINTR`. Orphans of the
   namespace come to it, or to a child subreaper within the namespace. When
   it exits, every other process of the namespace gets SIGKILL and none may

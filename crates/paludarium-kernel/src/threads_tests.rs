@@ -1017,8 +1017,9 @@ fn the_init_of_a_nested_pid_namespace_drops_a_kernel_signal_it_has_no_handler_fo
     let inbox = Arc::new(SignalInbox::default());
     group.set_process_inbox(Arc::clone(&inbox));
     group.register(1, Arc::clone(&inbox));
-    // A CPU timer's SIGPROF, with no handler, goes as it is sent, so that no
-    // wait of the init's sees it.
+    // SIGPROF, with no handler, goes as it is sent, so that no wait of the
+    // init's sees it. It is sent here as a process signal, which goes through
+    // the same check as a CPU timer's, not through the timers themselves.
     assert!(!taken(&group, 27));
     // With a handler it comes.
     group.set_action(

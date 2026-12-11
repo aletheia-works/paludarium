@@ -2996,10 +2996,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `gid_map`（と後述の `projid_map`）は、タスクのユーザーの名前空間の範囲を、下の ID を読み手の名前空間のもの
   （自分の名前空間なら親のもの）で読みます。書き込みは、3 つの数の行を 340 行までの 1 回だけで、
   確かめる中身と順番は Linux の `proc_uid_map_write`・`map_write`・`new_idmap_permitted` と
-  同じです。その名前空間かその親の、中で `CAP_SYS_ADMIN` を持つスレッドから書き、持ち主は
+  同じで、ファイルを開いたときの資格情報（`file->f_cred`）で確かめます。その名前空間かその親で、
+  中での `CAP_SYS_ADMIN` を持って開いたものに書け、持ち主は
   自分の実効 ID だけを対応させられます（グループは `setgroups` を `deny` にしてから）。
-  ほかの対応には親での `CAP_SETUID` か `CAP_SETGID` が、親のルートの対応には
-  `CAP_SETFCAP` が要ります。`/proc/<pid>/setgroups` は `allow` か `deny` を読み、gid の
+  ほかの対応には親での `CAP_SETUID` か `CAP_SETGID` が、開いた側にも書き込むスレッドにも要り、
+  親のルートの対応には開いた側の `CAP_SETFCAP` が要ります。`/proc/<pid>/setgroups` は `allow` か `deny` を読み、gid の
   対応表より前に書けます。`setgroups` には、それが `allow` で gid の対応表があることが要ります。
   これらのファイルは、開いたときにタスクがいたユーザーの名前空間を（`proc_id_map_open`）、
   先頭から読むたびにそのときの中身で、範囲ごとに 1 行ずつ読みます。書き込みは先頭からでなければ

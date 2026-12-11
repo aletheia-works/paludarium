@@ -1673,9 +1673,7 @@ verified.
   descriptor does not hold (a program exec runs) is opened again by the path
   it had, which fails once it is gone.
 - **Namespaces**: a user namespace has no
-  `user.max_*` limits; its map files check a write with the credentials
-  the file was opened with, where Linux also takes the writer's for the
-  `CAP_SETUID` and `CAP_SETGID` it needs in the parent; and the `/proc` files
+  `user.max_*` limits, and the `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
   where Linux gives them to root of the process's own when it maps one. A network
   namespace has no interface but its loopback and the veth ends requests

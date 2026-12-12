@@ -116,6 +116,7 @@ fn mremap_moves_a_page_it_holds() {
                 keep_old: false,
                 new_addr: GuestAddr(0x4000_0000),
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap();

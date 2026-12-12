@@ -5860,8 +5860,24 @@ kernel.
   of mode 0644, and takes 0 to 2 (`proc_dointvec_minmax`, else `EINVAL`),
   which it reads back; at 2 (`OVERCOMMIT_NEVER`) `MAP_NORESERVE` no longer
   takes a mapping out of the charge (`VmFlags` shows `ac`, not `nr`), as
-  `do_mmap` has it, though no limit is kept (see
-  [limitations](./limitations)). `overcommit_ratio` (50 at first) and
+  `do_mmap` has it. It bounds what is charged against overcommit, as
+  Linux's `__vm_enough_memory` decides: at 1 anything; at 0 no one request
+  of more pages than memory (4 GiB, with no swap); at 2 only what keeps the
+  pages charged (`Committed_AS`) below the commit limit, less 8 MiB
+  without `CAP_SYS_ADMIN` and less the smaller of a 32nd of the process's
+  pages and 128 MiB, the reserves. A request refused is `ENOMEM` and
+  changes nothing. Private memory that may be written is charged when
+  `mmap` makes it, less the charged pages a fixed mapping replaces, when
+  `mprotect` makes it writable (VMA by VMA, those before the VMA refused
+  keeping their new protection), when the break grows (`brk` then stays
+  where it was) and when `mremap` grows or moves it (by what the sizes
+  differ by, even in a move that shrinks it, or by the whole new size with
+  `MREMAP_DONTUNMAP`); a `fork` charges each charged VMA it copies, not
+  those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
+  are charged whole as they are made. Neither `MAP_NORESERVE` nor
+  `SHM_NORESERVE` charges, unless overcommit is strict, and droppable
+  memory never does (see [limitations](./limitations)).
+  `overcommit_ratio` (50 at first) and
   `overcommit_kbytes` (0) are the machine's too, root's of mode 0644, as
   Linux's `mm/util.c` has them: the ratio takes any `int` (`proc_dointvec`),
   the kilobytes any `unsigned long` (`proc_doulongvec_minmax`, `EINVAL` for

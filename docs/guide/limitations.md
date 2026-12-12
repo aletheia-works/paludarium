@@ -231,12 +231,18 @@ verified.
   dumpable as root writes no core. `vm/mmap_min_addr` is wholly what was
   written, where a Linux built with a security module's floor
   (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
-  `vm/overcommit_memory` is kept and read
-  back, and at 2 only `MAP_NORESERVE` follows it: no mode bounds memory, so
-  at 2 a mapping or growth past the commit limit (`CommitLimit` in
-  `/proc/meminfo`, which `vm.overcommit_ratio` and `vm.overcommit_kbytes`
-  give) is not `ENOMEM`, nor at 0 one larger than memory and
-  swap together, as it is on Linux.
+  `vm/overcommit_memory` bounds what is charged as Linux's
+  `__vm_enough_memory` does (see [features](./features)), with these
+  differences. Strict overcommit (2) counts only what `Committed_AS` counts:
+  shared anonymous memory and System V shared memory are charged when made,
+  each request on its own, but not counted afterwards, so later requests do
+  not see them. Nothing is charged for what `execve` maps, a stack that
+  grows down, or the pages a tmpfs or memfd file is given as it is written,
+  where Linux charges these too. `vm/user_reserve_kbytes` and
+  `vm/admin_reserve_kbytes` are no files: their values are those Linux sets
+  at boot for this machine's 4 GiB, 128 MiB and 8 MiB. The differential
+  tests compare only 0, the mode the machine starts in, as their native run
+  cannot write the sysctl; 1 and 2 are checked by unit tests only.
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`

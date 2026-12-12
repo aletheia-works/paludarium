@@ -2992,6 +2992,23 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     {
         crate::userfaultfd::unmap(&c.mem.view(), at.0, end, &mut events);
     }
+    // MAP_NORESERVE counts unless overcommit is strict
+    // (`vm.overcommit_memory` 2, `do_mmap`).
+    let no_reserve = flags & MAP_NORESERVE != 0 && !c.processes.sysctls.strict_overcommit();
+    // What the mapping charges against overcommit: private memory that may
+    // be written (`accountable_mapping`), and shared anonymous memory as
+    // its file is made (`shmem_zero_setup`), but neither with
+    // MAP_NORESERVE, nor droppable memory, which has `VM_NORESERVE` too.
+    let shared = flags & MAP_SHARED != 0;
+    let charge = if no_reserve || droppable {
+        None
+    } else if !shared && prot.contains(Prot::WRITE) {
+        Some(paludarium_mmu::Charge::Private(overcommit(c)))
+    } else if shared && file.is_none() {
+        Some(paludarium_mmu::Charge::Shared(overcommit(c)))
+    } else {
+        None
+    };
     // What the mapping shows is made first, outside the address space's
     // lock, as it may read the file. The mapping and what it shows then go
     // in under one hold of the lock, so that no other thread sees the
@@ -3026,7 +3043,7 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // A private mapping shows the file's page cache until it writes a
         // page, which copies it.
         (Some(file), Some(d)) => file_cache(c, d, file).and_then(|cache| {
-            c.mem.map_backed(
+            c.mem.map_charged(
                 placement,
                 len,
                 prot,
@@ -3035,13 +3052,16 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                     pages: &cache.map_private(file, crate::files::mapped_name(c, d)),
                     offset,
                 },
+                charge,
             )
         }),
-        _ if flags & MAP_SHARED != 0 => {
+        _ if shared => {
             c.mem
-                .map_backed(placement, len, prot, kind, Backing::SharedAnonymous)
+                .map_charged(placement, len, prot, kind, Backing::SharedAnonymous, charge)
         }
-        _ => c.mem.map_backed(placement, len, prot, kind, Backing::None),
+        _ => c
+            .mem
+            .map_charged(placement, len, prot, kind, Backing::None, charge),
     };
     match result {
         Ok(a) => {
@@ -3054,9 +3074,6 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             {
                 c.mem.lock_new(a, end, lock);
             }
-            // MAP_NORESERVE counts unless overcommit is strict
-            // (`vm.overcommit_memory` 2, `do_mmap`).
-            let no_reserve = flags & MAP_NORESERVE != 0 && !c.processes.sysctls.strict_overcommit();
             if no_reserve || flags & MAP_STACK != 0 {
                 c.mem.flag_new(a, end, no_reserve, flags & MAP_STACK != 0);
             }
@@ -4228,7 +4245,17 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
         })
         .map(|m| (m.start.0.max(start), m.end().min(end)))
         .collect();
-    match c.mem.protect_shared(GuestAddr(start), end - start, prot) {
+    // Private memory that becomes writable charges against overcommit
+    // (`mprotect_fixup`).
+    let charge = if prot.contains(Prot::WRITE) {
+        overcommit(c)
+    } else {
+        paludarium_mmu::Overcommit::Always
+    };
+    match c
+        .mem
+        .protect_charged(GuestAddr(start), end - start, prot, charge)
+    {
         Ok(()) => {
             crate::perf::reprotected(c, start, end, before);
             if prot.contains(Prot::WRITE) {
@@ -4417,6 +4444,7 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         keep_old: flags & MREMAP_DONTUNMAP != 0,
         new_addr: GuestAddr(new_addr),
         low: c.process.credentials.may_map_low(),
+        overcommit: overcommit(c),
     };
     let keep_old = how.keep_old;
     // A locked VMA that grows must fit under RLIMIT_MEMLOCK
@@ -4608,6 +4636,15 @@ fn sys_munmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
 }
 
+/// What overcommit lets the calling process's address space charge now
+/// ([`crate::processes::Processes::overcommit`]), `CAP_SYS_ADMIN` over the
+/// machine sparing it the administrator's reserve.
+pub(crate) fn overcommit(c: &Context<'_>) -> paludarium_mmu::Overcommit {
+    const CAP_SYS_ADMIN: u64 = 1 << 21;
+    let admin = c.process.credentials.capable(CAP_SYS_ADMIN);
+    c.processes.overcommit(c.mem, admin)
+}
+
 fn sys_brk(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     // brk(0) and invalid requests return the current break.
     let old = c.mem.set_break_shared(GuestAddr(0)).0;
@@ -4621,6 +4658,11 @@ fn sys_brk(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     // Nor does it grow in a space of more VMAs than `vm.max_map_count`,
     // whether it would make a VMA or grow one (`do_brk_flags`).
     if grows > 0 && c.mem.too_many_maps() {
+        return ok(old);
+    }
+    // Nor past what overcommit allows the pages it grows by
+    // (`do_brk_flags`).
+    if grows > 0 && !overcommit(c).take(grows >> 12) {
         return ok(old);
     }
     // A break that shrinks unmaps the pages above it (`UFFD_EVENT_UNMAP`).

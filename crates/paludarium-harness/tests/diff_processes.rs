@@ -973,6 +973,7 @@ mod linux {
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),
+        processes_overcommit_guess => ("overcommit-guess", "process"),
         processes_maxrss => ("maxrss", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_mctp_sockets => ("mctp-sockets", "process", root),

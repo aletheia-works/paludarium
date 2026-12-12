@@ -595,6 +595,47 @@ impl Processes {
         }
         (out, threads)
     }
+    /// What overcommit lets the address space `mem` charge now, by
+    /// `vm.overcommit_memory`, as Linux's `__vm_enough_memory` decides: 1
+    /// anything; 0 no one request of more pages than the machine's memory
+    /// (it has no swap); 2 only pages that keep what is charged
+    /// ([`crate::proc::committed_pages`], `Committed_AS`) below the commit
+    /// limit, less `admin_reserve_kbytes` without `CAP_SYS_ADMIN` (`admin`)
+    /// and the smaller of a 32nd of the space's pages and
+    /// `user_reserve_kbytes`.
+    pub(crate) fn overcommit(
+        &self,
+        mem: &paludarium_mmu::AddressSpace,
+        admin: bool,
+    ) -> paludarium_mmu::Overcommit {
+        use paludarium_mmu::Overcommit;
+        // The reserves as Linux sets them at boot (`init_admin_reserve`,
+        // `init_user_reserve`): a 32nd of the free memory, all of it here,
+        // up to 8 MiB and 128 MiB, in pages.
+        const ADMIN_RESERVE: i64 = 8 << 8;
+        const USER_RESERVE: i64 = 128 << 8;
+        let ram = crate::syscalls::SYSINFO_RAM / 4096;
+        match self.sysctls.overcommit_memory() {
+            1 => Overcommit::Always,
+            2 => {
+                let (memories, _) = self.memories();
+                let committed =
+                    i64::try_from(crate::proc::committed_pages(&memories)).unwrap_or(i64::MAX);
+                // `long allowed = vm_commit_limit()`, which a huge ratio
+                // wraps.
+                let mut allowed = self.sysctls.commit_limit(ram) as i64;
+                if !admin {
+                    allowed = allowed.wrapping_sub(ADMIN_RESERVE);
+                }
+                let total = i64::try_from(mem.size_pages().1).unwrap_or(i64::MAX);
+                allowed = allowed.wrapping_sub((total / 32).min(USER_RESERVE));
+                Overcommit::Never {
+                    room: allowed.saturating_sub(committed),
+                }
+            }
+            _ => Overcommit::Guess { pages: ram },
+        }
+    }
     /// The IDs handed out in turn, the first process's included, for
     /// `/proc/stat`'s `processes`.
     pub(crate) fn forks(&self) -> u32 {
@@ -4341,6 +4382,30 @@ impl Kernel {
         events.deliver(&mut c);
         Ok(number)
     }
+    /// Refuses a `fork` (`ENOMEM`) whose copy of `mem` overcommit does not
+    /// allow, as Linux's `dup_mmap` charges each VMA it copies that is
+    /// charged ([`crate::processes::Processes::overcommit`]), not those of
+    /// `MADV_DONTFORK`, before it copies the VMA.
+    fn fork_charge(&self, parent: &Thread, mem: &AddressSpace) -> Result<(), Errno> {
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
+        use paludarium_mmu::{Overcommit, vm};
+        let admin = parent.state.credentials.capable(CAP_SYS_ADMIN);
+        let mut overcommit = self.processes.overcommit(mem, admin);
+        if overcommit == Overcommit::Always {
+            return Ok(());
+        }
+        let view = mem.view();
+        let mut next = 0;
+        while let Some(vma) = view.vma_from(next) {
+            if vma.flags & (vm::ACCOUNT | vm::DONTCOPY) == vm::ACCOUNT
+                && !overcommit.take((vma.end - vma.start) / 4096)
+            {
+                return Err(Errno::ENOMEM);
+            }
+            next = vma.end;
+        }
+        Ok(())
+    }
     fn clone_process(
         &mut self,
         parent: &Thread,
@@ -4407,6 +4472,7 @@ impl Kernel {
         // copy_mm, before copy_namespaces: `dup_mm` fails with `ENOMEM` when a
         // pinned page's copy finds no room.
         let child_mem = if flags & 0x100 == 0 {
+            self.fork_charge(parent, mem)?;
             Some(Arc::new(mem.fork()?))
         } else {
             None

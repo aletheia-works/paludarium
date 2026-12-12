@@ -179,10 +179,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   関数がありません。`hostname` と `domainname` をいくつか見張る epoll 自身のポーリングは、
   用意のできたものが 1 つ見つかるまで、記述子の番号の順に見ます。Linux は変わった順に見るので、
   いくつか変わっていると、見たことになるものが違うことがあります。`vm/max_map_count` が縛るのは
-  `mmap`、`shmat`、`brk`、`mprotect`、`pkey_mprotect`、`munmap` と、一部の `mremap` だけです。`madvise`、`mlock`、
-  `mseal`、`mbind`、`prctl(PR_SET_VMA)`、`userfaultfd` の登録が分ける VMA は、これを超えても
-  分けます。Linux の `split_vma` はそれを断ります（`ENOMEM`）。`mremap` の移動は、作るかもしれない
-  VMA の余地を先に確かめますが、Linux 7.0 とそれより後のカーネルがどちらも求める分だけです。
+  `mmap`、`shmat`、`brk`、`mprotect`、`pkey_mprotect`、`munmap` と、一部の `mremap` だけです。
+  `madvise`、`mlock`、`mseal`、`mbind`、`prctl(PR_SET_VMA)`、`userfaultfd` の登録が分ける
+  VMA は、これを超えても分けます。Linux の `split_vma` はそれを断ります（`ENOMEM`）。
+  `mremap` の移動は、作るかもしれない VMA の余地を先に確かめますが、Linux 7.0 とそれより後の
+  カーネルがどちらも求める分だけです。
   固定の行き先を先にアンマップするときは上限より 3 少ない数以上、ほかは 1 少ない数以上で
   `ENOMEM` にします。7.0 はそれぞれ 5 と 3 少ない数で断ります。
   1 つの VMA を 2 回分ける `mprotect` で 2 回目の分割だけを断られたときは、その VMA を
@@ -193,11 +194,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `core` はどちらでもないので、root としてダンプできるプロセスはコアを書きません。
   `vm/mmap_min_addr` は書いた値そのままです。セキュリティーモジュールの下限
   （`CONFIG_LSM_MMAP_MIN_ADDR`）付きでビルドした Linux は、その下限より下にマッピングを
-  置きません。`vm/overcommit_memory` は値を持って読み返し、2 で従うのは `MAP_NORESERVE`
-  だけです。どのモードもメモリーを縛らないので、2 でコミットの上限（`/proc/meminfo` の
-  `CommitLimit`。`vm.overcommit_ratio` と `vm.overcommit_kbytes` が決めます）を
-  超えるマッピングや伸びも、0 でメモリーとスワップを合わせたより大きなものも、Linux と
-  違って `ENOMEM` になりません。`io` は、Linux の `kernel_write` が
+  置きません。`vm/overcommit_memory` は Linux の `__vm_enough_memory` と同じく勘定するものを
+  縛ります（[機能](./features)を参照）が、次の点が違います。厳密なオーバーコミット（2）が
+  数えるのは `Committed_AS` が数えるものだけです。共有の無名メモリーと System V の共有
+  メモリーは、作るときにその要求だけで勘定しますが、そのあとは数えないので、後の要求からは
+  見えません。`execve` がマップするもの、下へ伸びるスタック、tmpfs や memfd のファイルが
+  書かれるときに得るページは勘定しません。Linux はこれらも勘定します。
+  `vm/user_reserve_kbytes` と `vm/admin_reserve_kbytes` のファイルはなく、値はこのマシンの
+  4 GiB に Linux が起動時に決めるもの、128 MiB と 8 MiB です。差分テストが比べるのは
+  マシンが始まるときのモード 0 だけです。ネイティブの実行はこの sysctl を書けないので、
+  1 と 2 は単体テストでだけ確かめています。`io` は、Linux の `kernel_write` が
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
   `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
   行いません。また、Linux がファイルの操作の前でも中でも返す errno

@@ -909,9 +909,14 @@ impl Machine {
         self.unprivileged_userfaultfd.load(Ordering::SeqCst) != 0
     }
     /// Whether overcommit is strict (`OVERCOMMIT_NEVER`, 2), which takes
-    /// `MAP_NORESERVE` from a mapping (`do_mmap`). Its limit is not kept.
+    /// `MAP_NORESERVE` from a mapping (`do_mmap`).
     pub(crate) fn strict_overcommit(&self) -> bool {
-        self.overcommit_memory.load(Ordering::SeqCst) == 2
+        self.overcommit_memory() == 2
+    }
+    /// `vm.overcommit_memory`: how memory is charged against overcommit
+    /// ([`crate::processes::Processes::overcommit`]).
+    pub(crate) fn overcommit_memory(&self) -> i32 {
+        self.overcommit_memory.load(Ordering::SeqCst)
     }
     /// The commit limit of a machine of `pages` pages of memory, no swap
     /// and no huge pages, in pages (`vm_commit_limit`): `overcommit_kbytes`

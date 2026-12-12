@@ -211,8 +211,15 @@ verified.
   of `hostname` and `domainname` polls them by descriptor number until one is
   ready, where Linux does in the order they changed, so that of several that
   changed another may be the one it has seen.
-  `vm/max_map_count` is of mode 0444 and bounds nothing, where Linux's is
-  root's to write (0644) and makes a mapping past it `ENOMEM`.
+  `vm/max_map_count` bounds only `mmap`, `shmat`, `brk`, `mprotect`,
+  `pkey_mprotect` and `munmap`: a VMA that `madvise`, `mlock`, `mseal`,
+  `mbind`, `prctl(PR_SET_VMA)` or a `userfaultfd` registration splits is
+  split past it, where Linux's `split_vma` refuses that (`ENOMEM`), and
+  `mremap` does not first ask for room for the VMAs it may make, as Linux
+  does, by a margin that differs between Linux 7.0 and later. An `mprotect`
+  that splits one VMA twice, of which only the second split is refused,
+  leaves that VMA whole, where Linux keeps the first split: two VMAs that
+  are alike, which the mappings here cannot tell from one.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left

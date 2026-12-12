@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -36,6 +36,14 @@ pub const MMAP_MIN_ADDR: u64 = 0x10000;
 /// at as it places a mapping, moves one or grows a stack, and its sysctl
 /// sets ([`AddressSpace::with_min_addr`]).
 pub type MinAddr = Arc<AtomicU64>;
+
+/// `vm.max_map_count` at first (`DEFAULT_MAX_MAP_COUNT`): `USHRT_MAX` less
+/// the margin an ELF core keeps (`MAPCOUNT_ELF_CORE_MARGIN`).
+pub const DEFAULT_MAX_MAP_COUNT: i32 = u16::MAX as i32 - 5;
+
+/// A machine's `vm.max_map_count`, how many VMAs each of its address spaces
+/// may have, which its sysctl sets ([`AddressSpace::with_max_map_count`]).
+pub type MaxMapCount = Arc<AtomicI32>;
 /// Where `MAP_32BIT` looks for room, from the lowest address up
 /// (`find_start_end`, without its random start).
 const LOW_AREA: std::ops::Range<u64> = 0x4000_0000..0x8000_0000;
@@ -3411,6 +3419,8 @@ struct AddressSpaceData {
     meter: Option<Arc<MemoryMeter>>,
     /// The machine's `vm.mmap_min_addr`; shared as the meter is.
     min_addr: MinAddr,
+    /// The machine's `vm.max_map_count`; shared as the meter is.
+    max_map_count: MaxMapCount,
     /// A write found no room under the meter since the last
     /// [`AddressSpace::take_out_of_memory`], which reads it without the
     /// locks.
@@ -3544,6 +3554,7 @@ impl AddressSpaceData {
             bottom_up: None,
             meter: None,
             min_addr: Arc::new(AtomicU64::new(MMAP_MIN_ADDR)),
+            max_map_count: Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT)),
             out_of_memory: Arc::default(),
             resident: AtomicU64::new(0),
             peak_resident: 0,
@@ -4591,6 +4602,7 @@ impl AddressSpaceData {
         let mut copy = Self::new();
         copy.meter = self.meter.clone();
         copy.min_addr = Arc::clone(&self.min_addr);
+        copy.max_map_count = Arc::clone(&self.max_map_count);
         copy.mappings = self.mappings.clone();
         copy.anon_names = self.anon_names.clone();
         copy.dump_filter = self.dump_filter;
@@ -6314,10 +6326,20 @@ impl AddressSpaceData {
     }
 
     /// Unmaps `[addr, addr+len)`. Unmapped holes inside the range are fine;
-    /// a sealed mapping in it is EPERM, and nothing is unmapped
+    /// a hole in one VMA of a space with `vm.max_map_count` VMAs is ENOMEM,
+    /// and before that a sealed mapping in it EPERM, and nothing is unmapped
     /// (`vms_gather_munmap_vmas`).
     pub fn unmap(&mut self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
+        // A hole in one VMA leaves two of it, which `vm.max_map_count` must
+        // leave room for first (`vms_gather_munmap_vmas`).
+        if self
+            .region_at(addr.0)
+            .is_some_and(|(start, last)| start < addr.0 && end < last)
+            && self.vmas_at_least(self.max_map_count())
+        {
+            return Err(Errno::ENOMEM);
+        }
         // VMA by VMA, a sealed one is `EPERM` and one that may not be split
         // where the range ends in it `EINVAL`.
         for m in self.mappings_in(addr.0, end) {
@@ -6610,6 +6632,33 @@ impl AddressSpaceData {
                     || self.mapping_at(page).is_some_and(|m| {
                         matches!(m.kind, MappingKind::File | MappingKind::ElfSegment)
                     }))
+    }
+
+    /// The machine's `vm.max_map_count` now.
+    fn max_map_count(&self) -> i64 {
+        i64::from(self.max_map_count.load(Ordering::SeqCst))
+    }
+
+    /// How many Linux VMAs its mappings make ([`Self::region_at`]): one for
+    /// each mapping that does not merge with the one just below it.
+    fn vma_count(&self) -> u64 {
+        let mut count = 0;
+        let mut below: Option<&Mapping> = None;
+        for m in self.mappings.values() {
+            if !below.is_some_and(|b| b.end() == m.start.0 && self.mergeable(b, m)) {
+                count += 1;
+            }
+            below = Some(m);
+        }
+        count
+    }
+
+    /// Whether it has `n` VMAs or more. They are never more than its
+    /// mappings, which are counted first so that a space far below
+    /// `vm.max_map_count` is not walked.
+    fn vmas_at_least(&self, n: i64) -> bool {
+        i64::try_from(self.mappings.len()).is_ok_and(|len| len >= n)
+            && i64::try_from(self.vma_count()).is_ok_and(|count| count >= n)
     }
 
     /// The `[start, end)` of the Linux VMA holding `addr`: the mapping there
@@ -7201,8 +7250,15 @@ impl AddressSpaceData {
 
     /// The mappings that overlap `[start, end)`.
     fn mappings_in(&self, start: u64, end: u64) -> Vec<Mapping> {
+        // From the one that holds `start`, or the first after it: those
+        // wholly below, which may be many, are not looked at.
+        let from = self
+            .mappings
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&at, _)| at);
         self.mappings
-            .range(..end)
+            .range(from..end)
             .filter(|(_, m)| m.end() > start)
             .map(|(_, m)| *m)
             .collect()
@@ -8761,13 +8817,20 @@ impl AddressSpaceData {
     }
 
     /// Changes the protection of `[addr, addr+len)`; every page must be
-    /// mapped (`ENOMEM` otherwise, as on Linux).
+    /// mapped (`ENOMEM` otherwise, as on Linux), and a VMA is not split past
+    /// `vm.max_map_count` ([`Self::protect_splits`]).
     pub fn protect(&mut self, addr: GuestAddr, len: u64, prot: Prot) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
-        // The mappings must cover the range without holes.
+        // The mappings must cover the range without holes. Those wholly
+        // below it are not looked at, as there may be many.
         let mut covered = addr.0;
         let mut denied = None;
-        for (_, m) in self.mappings.range(..end) {
+        let from = self
+            .mappings
+            .range(..=addr.0)
+            .next_back()
+            .map_or(addr.0, |(&start, _)| start);
+        for (_, m) in self.mappings.range(from..end) {
             if m.end() <= covered {
                 continue;
             }
@@ -8822,44 +8885,19 @@ impl AddressSpaceData {
         // a mapping that refuses the protection.
         let incomplete = covered < end;
         let end = end.min(covered);
+        self.protect_splits(addr.0, end, prot)?;
         self.split_unmergeable_shared(addr.0, prot);
         self.split_unmergeable_shared(end, prot);
         self.split_at(addr.0);
         self.split_at(end);
         self.bump_code_generation();
-        let shared: Vec<bool> = self
+        let protected: Vec<Mapping> = self
             .mappings
             .range(addr.0..end)
-            .map(|(&start, _)| self.shared_at(start).is_some())
+            .map(|(_, m)| self.protected(m, prot))
             .collect();
-        // Anonymous memory of a Linux VMA without an `anon_vma`: no piece of
-        // the VMA it is part of was written.
-        let anonymous: Vec<bool> = self
-            .mappings
-            .range(addr.0..end)
-            .map(|(&start, m)| {
-                matches!(
-                    m.kind,
-                    MappingKind::Anonymous | MappingKind::Stack | MappingKind::Heap
-                ) && self.backing_at(start).is_none()
-                    && !self.core_state(start).0.written
-            })
-            .collect();
-        for (((_, m), shared), anonymous) in self
-            .mappings
-            .range_mut(addr.0..end)
-            .zip(shared)
-            .zip(anonymous)
-        {
-            m.prot = prot;
-            // Linux's `mprotect_fixup` charges private memory that becomes
-            // writable, and gives back the charge of anonymous memory that
-            // stops being writable before any page of it was written.
-            if prot.contains(Prot::WRITE) {
-                m.account |= !shared && !m.no_reserve;
-            } else if anonymous && !shared {
-                m.account = false;
-            }
+        for ((_, m), protected) in self.mappings.range_mut(addr.0..end).zip(protected) {
+            *m = protected;
         }
         self.for_populated(addr.0, end, |entry| {
             if let Some(page) = entry {
@@ -8873,6 +8911,97 @@ impl AddressSpaceData {
         } else {
             Ok(())
         }
+    }
+
+    /// `m` with the protection `prot`, as Linux's `mprotect_fixup` gives it:
+    /// private memory that becomes writable is charged, and anonymous memory
+    /// that stops being writable before any page of its VMA was written
+    /// (it has no `anon_vma`) gives back its charge.
+    fn protected(&self, m: &Mapping, prot: Prot) -> Mapping {
+        let start = m.start.0;
+        let shared = self.shared_at(start).is_some();
+        let anonymous = matches!(
+            m.kind,
+            MappingKind::Anonymous | MappingKind::Stack | MappingKind::Heap
+        ) && self.backing_at(start).is_none()
+            && !self.core_state(start).0.written;
+        let mut m = *m;
+        m.prot = prot;
+        if prot.contains(Prot::WRITE) {
+            m.account |= !shared && !m.no_reserve;
+        } else if anonymous && !shared {
+            m.account = false;
+        }
+        m
+    }
+
+    /// Refuses a protection `prot` of `[start, end)`, all of it mapped, that
+    /// would split a VMA past `vm.max_map_count` (`ENOMEM`), as Linux's
+    /// `vma_modify` splits a VMA it neither merges with a neighbour nor
+    /// changes whole, and `split_vma` refuses that when the space has as
+    /// many VMAs as the limit. The first VMA is split where the range starts
+    /// in it, unless the range takes its end and that part then merges with
+    /// the next VMA; the last where the range ends in it, unless the range
+    /// takes its start and that part then merges with the one before, as
+    /// changed. A VMA that already has `prot` is left as it is. When only the
+    /// last VMA's split is refused, Linux has changed the VMAs before it,
+    /// and so is this done here; when both splits are of one VMA, Linux keeps
+    /// the first, of two parts that are alike, which the mappings here cannot
+    /// tell from one VMA.
+    fn protect_splits(&mut self, start: u64, end: u64, prot: Prot) -> Result<(), Errno> {
+        let max = self.max_map_count();
+        // Each split adds one VMA: none is refused far below the limit.
+        if !self.vmas_at_least(max - 1) {
+            return Ok(());
+        }
+        let (Some((first, first_end)), Some((last, last_end))) =
+            (self.region_at(start), self.region_at(end - 1))
+        else {
+            return Ok(());
+        };
+        let changes = |at: u64| self.mapping_at(at).is_some_and(|m| m.prot != prot);
+        let merges_next = || {
+            let tail = self
+                .mappings
+                .range(..first_end)
+                .next_back()
+                .map(|(_, m)| *m);
+            match (tail, self.mappings.get(&first_end)) {
+                (Some(tail), Some(next)) => self.mergeable(&self.protected(&tail, prot), next),
+                _ => false,
+            }
+        };
+        let split_first = first < start && changes(first) && !(end >= first_end && merges_next());
+        let count = i64::try_from(self.vma_count()).unwrap_or(i64::MAX);
+        if split_first && count >= max {
+            return Err(Errno::ENOMEM);
+        }
+        let merges_prev = || {
+            let prev = self.mappings.range(..last).next_back().map(|(_, m)| *m);
+            let (Some(prev), Some(head)) = (prev, self.mapping_at(last)) else {
+                return false;
+            };
+            let prev = if last > start {
+                self.protected(&prev, prot)
+            } else {
+                prev
+            };
+            prev.end() == last && self.mergeable(&prev, &self.protected(head, prot))
+        };
+        let split_last = last_end > end && changes(last) && !(last >= start && merges_prev());
+        if !split_last {
+            return Ok(());
+        }
+        let count = if last > start {
+            self.protect(GuestAddr(start), last - start, prot)?;
+            i64::try_from(self.vma_count()).unwrap_or(i64::MAX)
+        } else {
+            count + i64::from(split_first)
+        };
+        if count >= max {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
     }
 
     /// Drops the contents of the private pages in `[addr, addr+len)`
@@ -9854,6 +9983,30 @@ impl AddressSpace {
     pub fn min_addr(&self) -> u64 {
         self.locked().min_addr()
     }
+    /// Looks at `max_map_count` as the machine's `vm.max_map_count`, and so
+    /// do the spaces forked from it.
+    #[must_use]
+    pub fn with_max_map_count(self, max_map_count: MaxMapCount) -> Self {
+        self.data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_map_count = max_map_count;
+        self
+    }
+    /// Whether it has more VMAs than `vm.max_map_count`, so that no new
+    /// mapping is made (`ENOMEM`), as `do_mmap` and `do_brk_flags` refuse
+    /// one whatever it would merge with.
+    #[must_use]
+    pub fn too_many_maps(&self) -> bool {
+        let data = self.locked();
+        data.vmas_at_least(data.max_map_count() + 1)
+    }
+    /// How many VMAs it has, as `/proc/<pid>/maps` lists them (Linux's
+    /// `map_count`).
+    #[must_use]
+    pub fn map_count(&self) -> u64 {
+        self.locked().vma_count()
+    }
     /// The meter this space's frames are charged to.
     #[must_use]
     pub fn memory_meter(&self) -> Option<Arc<MemoryMeter>> {
@@ -10204,6 +10357,11 @@ impl AddressSpace {
             .copied()
             .collect::<Vec<_>>()
             .into_iter()
+    }
+    /// The mappings that `[start, end)` reaches into, in address order.
+    #[must_use]
+    pub fn mappings_in(&self, start: u64, end: u64) -> Vec<Mapping> {
+        self.locked().mappings_in(start, end)
     }
     pub fn set_mmap_top(&mut self, top: GuestAddr) {
         self.locked().set_mmap_top(top);
@@ -11756,6 +11914,112 @@ mod tests {
             .unwrap();
         assert!(!space.refuses_gup(at.0, at.0 + PAGE_SIZE));
         assert_eq!(space.view().read_pages(at.0, &mut [0u8; 8]), Some(8));
+    }
+
+    #[test]
+    fn max_map_count_bounds_splits_holes_and_new_mappings() {
+        let max = Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT));
+        let mut space = AddressSpace::new().with_max_map_count(Arc::clone(&max));
+        let set = |n: i32| max.store(n, Ordering::SeqCst);
+        let page = |n: u64| GuestAddr(0x10_0000 + n * PAGE_SIZE);
+        let prot_at = |space: &AddressSpace, at: GuestAddr| {
+            space
+                .mappings()
+                .find(|m| m.start.0 <= at.0 && at.0 < m.end())
+                .map(|m| m.prot)
+        };
+        space
+            .map(
+                Some(page(0)),
+                16 * PAGE_SIZE,
+                Prot::NONE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        assert_eq!(space.map_count(), 1);
+        // A protection in the middle splits twice: room for both.
+        set(3);
+        space.protect(page(1), PAGE_SIZE, Prot::READ).unwrap();
+        assert_eq!(space.map_count(), 3);
+        // At the limit the first split is refused, and nothing changes.
+        assert_eq!(
+            space.protect(page(3), PAGE_SIZE, Prot::READ),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(prot_at(&space, page(3)), Some(Prot::NONE));
+        // Room for one but not the second: refused too.
+        set(4);
+        assert_eq!(
+            space.protect(page(3), PAGE_SIZE, Prot::READ),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 3);
+        // The same protection again splits nothing, nor does a part that
+        // merges with the VMA before it, even at the limit.
+        set(3);
+        space.protect(page(1), PAGE_SIZE, Prot::READ).unwrap();
+        space.protect(page(2), 2 * PAGE_SIZE, Prot::READ).unwrap();
+        assert_eq!(space.map_count(), 3);
+        assert_eq!(prot_at(&space, page(3)), Some(Prot::READ));
+        // A tail that merges with no VMA after it is split from its VMA.
+        assert_eq!(
+            space.protect(page(12), 4 * PAGE_SIZE, Prot::READ),
+            Err(Errno::ENOMEM)
+        );
+        // The first VMA is split where the range starts in it; the last,
+        // whose start then merges with that part, is not.
+        set(4);
+        space
+            .protect(page(3), 5 * PAGE_SIZE, Prot::READ_WRITE)
+            .unwrap();
+        assert_eq!(space.map_count(), 4);
+        assert_eq!(prot_at(&space, page(2)), Some(Prot::READ));
+        assert_eq!(prot_at(&space, page(7)), Some(Prot::READ_WRITE));
+        assert_eq!(prot_at(&space, page(8)), Some(Prot::NONE));
+
+        // A last VMA that is split past the limit: the VMAs before it have
+        // their new protection, as Linux changed them first.
+        let mut space = AddressSpace::new().with_max_map_count(Arc::clone(&max));
+        space
+            .map(
+                Some(page(0)),
+                4 * PAGE_SIZE,
+                Prot::NONE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        space
+            .map(Some(page(4)), 8 * PAGE_SIZE, Prot::NONE, MappingKind::Heap)
+            .unwrap();
+        assert_eq!(space.map_count(), 2);
+        set(3);
+        assert_eq!(
+            space.protect(page(2), 6 * PAGE_SIZE, Prot::READ),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 3);
+        assert_eq!(prot_at(&space, page(1)), Some(Prot::NONE));
+        assert_eq!(prot_at(&space, page(3)), Some(Prot::READ));
+        assert_eq!(prot_at(&space, page(4)), Some(Prot::NONE));
+
+        // A hole in one VMA needs room for its two parts; an unmap at a
+        // VMA's end does not.
+        assert_eq!(space.unmap(page(6), PAGE_SIZE), Err(Errno::ENOMEM));
+        assert_eq!(prot_at(&space, page(6)), Some(Prot::NONE));
+        space.unmap(page(10), 2 * PAGE_SIZE).unwrap();
+        assert_eq!(space.map_count(), 3);
+        set(4);
+        space.unmap(page(6), PAGE_SIZE).unwrap();
+        assert_eq!(space.map_count(), 4);
+
+        // A new mapping is refused only past the limit.
+        assert!(!space.too_many_maps());
+        set(3);
+        assert!(space.too_many_maps());
+        // A fork shares the limit.
+        let child = space.fork().unwrap();
+        set(4);
+        assert!(!child.too_many_maps());
     }
 
     #[test]

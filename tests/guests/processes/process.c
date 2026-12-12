@@ -35436,6 +35436,130 @@ static int overcommit_sysctl_case(void) {
     return 0;
 }
 
+/* The VMAs of this process as /proc/self/maps lists them, but for
+   [vsyscall], which is no VMA (Linux's gate area): -1 when it cannot be
+   read whole. Nothing is mapped to read it. */
+static long mmc_count(void) {
+    static char text[1 << 18];
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t length = 0;
+    ssize_t n;
+    while (length < sizeof text - 1 && (n = read(fd, text + length, sizeof text - 1 - length)) > 0)
+        length += (size_t)n;
+    close(fd);
+    if (length >= sizeof text - 1) return -1;
+    text[length] = 0;
+    long count = 0;
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        if (!end) break;
+        *end = 0;
+        if (!strstr(line, "[vsyscall]")) count++;
+        line = end + 1;
+    }
+    return count;
+}
+
+/* The max-map-count case: vm.max_map_count bounds the VMAs of a space.
+   The limit is the machine's and is not written. The count starts from
+   /proc/self/maps, as the vDSO's and the loader's mappings differ from
+   machine to machine, and only whether each refusal came at the step it
+   was expected at shows. A region of no access is split page by page with
+   mprotect, two VMAs at a time, until a split is refused: with as many VMAs
+   as the limit (an odd distance to it is made even first, so that the
+   refused split is the first of its step). There a hole in one VMA is
+   refused too, by munmap and by a fixed mmap over it, and a new mapping is
+   not; with one more, a new mapping and a larger break are refused, which
+   room made again allows. */
+static int max_map_count_case(void) {
+    const char *path = "/proc/sys/vm/max_map_count";
+    char buf[64];
+    long long max = 0;
+    int formed = sl_number(path, buf, sizeof buf, &max);
+    struct stat st;
+    int r = stat(path, &st);
+    printf("max_map_count: formed=%d stat=%d mode=%o uid=%u\n", formed, r, (unsigned)(st.st_mode & 07777),
+           (unsigned)st.st_uid);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
+            _exit(2);
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        printf("not root: open=%d\n", fd < 0 ? -errno : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("child status=%x\n", status);
+    /* Each step is a system call: a limit far past Linux's default would
+       take too long. */
+    int usable = formed == 1 && max >= 64 && max <= (1 << 22);
+    printf("max_map_count: usable=%d\n", usable);
+    if (!usable) return 0;
+    fflush(stdout);
+    const long page = 4096;
+    const long pages = (long)max + 64;
+    /* 32 pages more, unmapped again below the region, so that no mapping
+       is next to it there. */
+    char *base = mmap(NULL, (size_t)(pages + 32) * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        printf("reserve: %d\n", -errno);
+        return 0;
+    }
+    char *region = base + 32 * page;
+    if (munmap(base, (size_t)(32 * page))) return 70;
+    long count = mmc_count();
+    if (count < 1 || count >= max) {
+        printf("count: usable=0\n");
+        return 0;
+    }
+    /* One split, of the region's first page from the rest. */
+    if ((max - count) & 1) {
+        if (mprotect(region, (size_t)page, PROT_READ)) return 71;
+        count++;
+    }
+    long expected = (max - count) / 2 + 1, refused = 0;
+    int error = 0;
+    for (long step = 1; 2 * step + 8 < pages; step++) {
+        if (mprotect(region + 2 * step * page, (size_t)page, PROT_READ)) {
+            refused = step;
+            error = errno;
+            break;
+        }
+    }
+    /* As many VMAs as the limit. */
+    char *tail = region + (pages - 8) * page;
+    int hole = munmap(tail, (size_t)page) ? -errno : 0;
+    void *over = mmap(tail, (size_t)page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    int over_error = over == MAP_FAILED ? errno : 0;
+    char *extra = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    int extra_error = extra == MAP_FAILED ? errno : 0;
+    /* One more. */
+    void *past = mmap(region - 16 * page, (size_t)page, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    int past_error = past == MAP_FAILED ? errno : 0;
+    long brk_now = syscall(SYS_brk, 0);
+    long brk_past = syscall(SYS_brk, brk_now + 2 * page);
+    int extra_hole = extra == MAP_FAILED ? 1 : munmap(extra + page, (size_t)page) ? -errno : 0;
+    /* Room again: as many as the limit. */
+    int extra_gone = extra == MAP_FAILED ? 1 : munmap(extra, (size_t)(3 * page)) ? -errno : 0;
+    long brk_at = syscall(SYS_brk, brk_now + 2 * page);
+    long brk_back = syscall(SYS_brk, brk_now);
+    munmap(region, (size_t)pages * page);
+    printf("mprotect: refused-at-expected=%d errno=%d\n", refused == expected, error);
+    printf("at the limit: munmap-hole=%d mmap-over-hole=%d new-mapping=%d\n", hole,
+           over == MAP_FAILED ? -over_error : 0, extra == MAP_FAILED ? -extra_error : 0);
+    printf("past the limit: new-mapping=%d brk-stays=%d munmap-hole=%d\n", past == MAP_FAILED ? -past_error : 0,
+           brk_past == brk_now, extra_hole);
+    printf("again at the limit: munmap-whole=%d brk-grows=%d brk-back=%d\n", extra_gone,
+           brk_at == brk_now + 2 * page, brk_back == brk_now);
+    return 0;
+}
+
 /* The low-segment case: a program whose one segment is at 0x1000, below
    vm.mmap_min_addr, run from a memfd. With CAP_SYS_RAWIO (root) it is
    mapped and runs (exit 42); without it the segment's mapping is refused
@@ -50717,6 +50841,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
+    if (!strcmp(mode, "max-map-count")) return max_map_count_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();

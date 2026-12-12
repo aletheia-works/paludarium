@@ -611,6 +611,11 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
             return Err(Errno::EINVAL);
         }
     }
+    // `do_mmap` makes no mapping in a space of more VMAs than
+    // `vm.max_map_count`.
+    if c.mem.too_many_maps() {
+        return Err(ENOMEM);
+    }
     let prot = crate::syscalls::read_implies_exec(c.process, prot);
     let huge = attachment.huge;
     let placement = if fixed {

@@ -524,14 +524,13 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let beneath = flags & MOVE_MOUNT_BENEATH != 0;
-    c.files
-        .relocate(c.processes, crate::files::Relocation::Move, |paths| {
-            if beneath {
-                namespaced.move_mount_beneath(&from, follow_from, &to, follow_to, paths)
-            } else {
-                namespaced.move_mount_following(&from, follow_from, &to, follow_to, paths)
-            }
-        })?;
+    c.files.relocate(crate::files::Relocation::Move, |paths| {
+        if beneath {
+            namespaced.move_mount_beneath(&from, follow_from, &to, follow_to, paths)
+        } else {
+            namespaced.move_mount_following(&from, follow_from, &to, follow_to, paths)
+        }
+    })?;
     Ok(0)
 }
 
@@ -780,10 +779,9 @@ fn move_mount(
         return Err(Errno::EINVAL);
     }
     let namespaced = c.files.namespaced();
-    c.files
-        .relocate(c.processes, crate::files::Relocation::Move, |paths| {
-            namespaced.move_mount(&source, target, paths)
-        })?;
+    c.files.relocate(crate::files::Relocation::Move, |paths| {
+        namespaced.move_mount(&source, target, paths)
+    })?;
     Ok(0)
 }
 
@@ -813,10 +811,9 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
     };
     let root = c.files.root();
     let namespaced = c.files.namespaced();
-    c.files
-        .relocate(c.processes, crate::files::Relocation::Pivot, |paths| {
-            namespaced.pivot_root(&new, &put_old, &root, paths)
-        })?;
+    c.files.relocate(crate::files::Relocation::Pivot, |paths| {
+        namespaced.pivot_root(&new, &put_old, &root, paths)
+    })?;
     Ok(0)
 }
 

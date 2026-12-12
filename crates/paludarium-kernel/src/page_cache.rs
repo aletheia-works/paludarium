@@ -64,6 +64,16 @@ pub(crate) struct PageCaches {
     /// exec opens), by their file, which renames move as they move a
     /// description's, and which keep a removed file there too.
     kept: Mutex<Vec<(Key, Weak<Mutex<Place>>)>>,
+    /// Every working directory and root of the machine, each once (the
+    /// tasks that share one with `CLONE_FS` share its entry), listed as it
+    /// is made, so that a rename or a mount's move finds a copy that its
+    /// process does not show yet.
+    fs_structs: Mutex<Vec<crate::files::FilesView>>,
+    /// The order of their changes. A rename or a mount's move holds it to
+    /// write while it finds them and moves them; `chdir`, `chroot` and a
+    /// copy hold it to read while they look a path up and set it. On Linux
+    /// each `fs_struct` holds a dentry, which a rename moves, not a path.
+    paths: std::sync::RwLock<()>,
 }
 
 /// A hold on a file a process keeps without a description (a working
@@ -255,6 +265,35 @@ impl Drop for ReadAccess {
 }
 
 impl PageCaches {
+    /// Lists the working directory and root `view` shows
+    /// ([`Self::fs_structs`]).
+    pub(crate) fn add_fs_struct(&self, view: crate::files::FilesView) {
+        let mut all = self
+            .fs_structs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        all.retain(crate::files::FilesView::alive);
+        all.push(view);
+    }
+    /// The working directories and roots there are now.
+    pub(crate) fn fs_structs(&self) -> Vec<crate::files::FilesView> {
+        let mut all = self
+            .fs_structs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        all.retain(crate::files::FilesView::alive);
+        all.clone()
+    }
+    /// Held by a rename or a mount's move that changes the paths of
+    /// working directories and roots.
+    pub(crate) fn moving_paths(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.paths.write().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Held while a working directory or a root is looked up and set, or
+    /// copied.
+    pub(crate) fn setting_path(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.paths.read().unwrap_or_else(PoisonError::into_inner)
+    }
     /// The place of an open of file `key` the kernel keeps itself, at
     /// `path` in `fs`, which renames and removals move from now on, and
     /// which holds the file while it lasts.

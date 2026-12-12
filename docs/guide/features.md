@@ -7319,7 +7319,30 @@ kernel.
   equal (`mark_ptr_not_null_reg`). A value is read and written within its
   size ("invalid access to map value", `EACCES`), not written when the
   map has `BPF_F_RDONLY_PROG` and not read when it has
-  `BPF_F_WRONLY_PROG` (`EACCES`). The program keeps the maps it uses.
+  `BPF_F_WRONLY_PROG` (`EACCES`). A value's pointer may also be moved by
+  a scalar whose value the verifier does not know, added or subtracted,
+  whose least value is above -2^29 and below 2^29 ("math between
+  map_value pointer and register with unbounded min value is not
+  allowed", "value %lld makes map_value pointer be out of bounds",
+  `EINVAL`). An access through it, or a helper's argument, must then be
+  within the value at every offset the pointer may have: none below its
+  start ("R%d min value is negative, either use unsigned index or do a if
+  (index >=0) check.", or "R%d min value is outside of the allowed memory
+  range" after the "invalid access to map value" line), a greatest offset
+  below 2^29 ("R%d unbounded memory access, make sure to bounds check any
+  such access"), and none past its end ("R%d max value is outside of the
+  allowed memory range"), all `EACCES`; with strict alignment, the
+  offset's known bits must align it. Master adds lines of advice after
+  these. 7.0 keeps the fixed offset apart from the variable one, whose
+  greatest value, unsigned, it takes: so an offset that may be negative
+  has none below 2^29, and 7.0 refuses its access even where a fixed one
+  keeps every offset in the value, which master, keeping one offset,
+  takes. Where the fixed offset and the least variable one together
+  reach 2^29, master refuses the operation ("map_value pointer offset
+  %lld is not allowed", `EINVAL`), which 7.0 takes. Here the verifier
+  refuses both, as the kernel that refuses does. Such a pointer is not 0
+  where its whole offset is within 2^29 of 0, as master asks; 7.0 asks it
+  of no value's pointer. The program keeps the maps it uses.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks

@@ -63,7 +63,7 @@
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
 //!   back-edge (Linux takes a bounded loop from a privileged loader), a
-//!   pointer with a variable offset, and
+//!   stack's or the context's pointer with a variable offset, and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -1149,8 +1149,11 @@ enum Ptr {
     Stack(u8),
     /// `CONST_PTR_TO_MAP`, the map of an index into `used_maps`.
     Map(u8),
-    /// `PTR_TO_MAP_VALUE`, into a value of the map.
-    Value(u8),
+    /// `PTR_TO_MAP_VALUE`, into a value of the map, at the register's
+    /// fixed offset plus a variable one (`var_off` and the bounds), which
+    /// a scalar the verifier does not know moved it by ([`FIXED`] where
+    /// none did).
+    Value(u8, Scalar),
     /// `PTR_TO_MAP_VALUE | PTR_MAYBE_NULL`, a lookup's result before the
     /// program compares it with 0, with the ID every copy of it shares.
     MaybeNull(u8, u32),
@@ -1163,7 +1166,7 @@ impl Ptr {
             Ptr::Ctx => "ctx",
             Ptr::Stack(_) => "fp",
             Ptr::Map(_) => "map_ptr",
-            Ptr::Value(_) => "map_value",
+            Ptr::Value(..) => "map_value",
             Ptr::MaybeNull(..) => "map_value_or_null",
         }
     }
@@ -1171,6 +1174,9 @@ impl Ptr {
 
 /// A scalar the verifier knows nothing of.
 const UNKNOWN: Reg = Reg::Scalar(Scalar::ANY, Link::NONE);
+
+/// The variable offset of a pointer that no unknown scalar moved: 0.
+const FIXED: Scalar = Scalar::ZERO;
 
 /// The scalar `v`.
 fn value(v: u64) -> Reg {
@@ -1460,7 +1466,7 @@ impl State {
                 *reg = if null {
                     value(0)
                 } else {
-                    Reg::Ptr(Ptr::Value(map), 0)
+                    Reg::Ptr(Ptr::Value(map, FIXED), 0)
                 };
             }
         };
@@ -1774,7 +1780,7 @@ impl Walk {
                             let s = if on_target { &mut other } else { &mut state };
                             let reg = &mut s.regs[usize::from(r)];
                             if let Reg::Ptr(Ptr::MaybeNull(map, _), base) = *reg {
-                                *reg = Reg::Ptr(Ptr::Value(map), base);
+                                *reg = Reg::Ptr(Ptr::Value(map, FIXED), base);
                             }
                         }
                     }
@@ -1861,7 +1867,7 @@ impl Walk {
                 s.regs[usize::from(insn.dst)] = match self.loads.get(&i) {
                     None => value(high << 32 | low),
                     Some(&(map, None)) => Reg::Ptr(Ptr::Map(map), 0),
-                    Some(&(map, Some(off))) => Reg::Ptr(Ptr::Value(map), off as i32),
+                    Some(&(map, Some(off))) => Reg::Ptr(Ptr::Value(map, FIXED), off as i32),
                 };
                 Ok(Step::Next(i + 2))
             }
@@ -2096,16 +2102,30 @@ impl Walk {
                 }
                 refuse(EACCES, format!("R{ptr} invalid mem access '{}'", p.name()))
             }
-            Reg::Ptr(Ptr::Value(map), base) => {
+            Reg::Ptr(Ptr::Value(map, var), base) => {
                 let total = i64::from(base) + i64::from(off);
-                if options.strict_alignment && bytes > 1 && total % bytes != 0 {
-                    return refuse(
-                        EACCES,
-                        format!("misaligned value access off 0+{base}+{off} size {bytes}"),
-                    );
+                // check_generic_ptr_alignment: the known bits of the
+                // variable offset plus the fixed ones.
+                if options.strict_alignment && bytes > 1 {
+                    let at = Scalar::moved(Op::Add, var, Scalar::exact(total as u64))
+                        .unwrap_or(Scalar::ANY);
+                    let (known, unknown) = at.bits();
+                    if (known | unknown) & (bytes as u64 - 1) != 0 {
+                        let var = match var.known() {
+                            Some(v) => known_value(v),
+                            None => {
+                                let (known, unknown) = var.bits();
+                                format!("({known:#x}; {unknown:#x})")
+                            }
+                        };
+                        return refuse(
+                            EACCES,
+                            format!("misaligned value access off {var}+{base}+{off} size {bytes}"),
+                        );
+                    }
                 }
                 let write = value.is_some();
-                self.value_access(ptr, map, total, bytes, write)?;
+                self.value_access(ptr, map, var, total, bytes, write)?;
                 Ok(UNKNOWN)
             }
             Reg::Scalar(scalar, _) => {
@@ -2141,10 +2161,23 @@ impl Walk {
 
 impl Walk {
     /// `check_map_access_type` and `check_map_access` of `bytes` at `off`
-    /// in a value of the map through the register `r`: what
-    /// `BPF_F_RDONLY_PROG` and `BPF_F_WRONLY_PROG` forbid, and the value's
-    /// bounds, for which `check_mem_region_access` writes a second line.
-    fn value_access(&self, r: u8, map: u8, off: i64, bytes: i64, write: bool) -> Checked<()> {
+    /// plus the variable offset `var` in a value of the map through the
+    /// register `r`: what `BPF_F_RDONLY_PROG` and `BPF_F_WRONLY_PROG`
+    /// forbid, and the value's bounds, which the least and the greatest
+    /// offset must keep (`check_mem_region_access`, with a second line).
+    /// A variable offset that may be negative has no greatest one within
+    /// `BPF_MAX_VAR_OFF`, unsigned, so 7.0 takes no access of it where
+    /// master, which keeps one offset, may: as where the two decide
+    /// differently, it does as 7.0.
+    fn value_access(
+        &self,
+        r: u8,
+        map: u8,
+        var: Scalar,
+        off: i64,
+        bytes: i64,
+        write: bool,
+    ) -> Checked<()> {
         let shape = self.maps[usize::from(map)];
         let size = i64::from(shape.value_size);
         if write && shape.flags & F_RDONLY_PROG != 0 {
@@ -2159,13 +2192,40 @@ impl Walk {
                 format!("read from map forbidden, value_size={size} off={off} size={bytes}"),
             );
         }
-        if off < 0 || off + bytes > size {
+        let outside = |at: i64, end: &str| {
+            refuse(
+                EACCES,
+                format!(
+                    "invalid access to map value, value_size={size} off={at} size={bytes}\nR{r} {end} value is outside of the allowed memory range"
+                ),
+            )
+        };
+        let (_, umax, smin) = var.bounds();
+        if smin < 0
+            && off
+                .checked_add(smin)
+                .is_none_or(|least| least < 0 || i32::try_from(least).is_err())
+        {
             return refuse(
                 EACCES,
                 format!(
-                    "invalid access to map value, value_size={size} off={off} size={bytes}\nR{r} min value is outside of the allowed memory range"
+                    "R{r} min value is negative, either use unsigned index or do a if (index >=0) check."
                 ),
             );
+        }
+        let least = off + smin;
+        if least < 0 || least + bytes > size {
+            return outside(least, "min");
+        }
+        if umax >= MAX_VAR_OFF as u64 {
+            return refuse(
+                EACCES,
+                format!("R{r} unbounded memory access, make sure to bounds check any such access"),
+            );
+        }
+        let most = off + umax as i64;
+        if most + bytes > size {
+            return outside(most, "max");
         }
         Ok(())
     }
@@ -2196,8 +2256,8 @@ impl Walk {
                 self.deepen(subprog, -base);
                 Ok(())
             }
-            Reg::Ptr(Ptr::Value(map), base) => {
-                self.value_access(r, map, i64::from(base), bytes, false)
+            Reg::Ptr(Ptr::Value(map, var), base) => {
+                self.value_access(r, map, var, i64::from(base), bytes, false)
             }
             reg => memory_type(r, reg),
         }
@@ -2312,7 +2372,7 @@ impl Walk {
                 .or_insert(Some(map));
             // An element of a key in range is there.
             if key.is_some_and(|key| (0..i64::from(shape.max_entries)).contains(&(key as i64))) {
-                return Ok(Reg::Ptr(Ptr::Value(map), 0));
+                return Ok(Reg::Ptr(Ptr::Value(map, FIXED), 0));
             }
             self.ids += 1;
             Reg::Ptr(Ptr::MaybeNull(map, self.ids), 0)
@@ -2332,7 +2392,7 @@ impl Walk {
         read_ok(s, 2)?;
         read_ok(s, 3)?;
         let to = s.regs[3];
-        if !matches!(to, Reg::Ptr(Ptr::Stack(_) | Ptr::Value(_), _)) {
+        if !matches!(to, Reg::Ptr(Ptr::Stack(_) | Ptr::Value(..), _)) {
             return memory_type(3, to);
         }
         // check_reg_type and check_mem_size_reg of the size.
@@ -2382,8 +2442,8 @@ impl Walk {
                 }
                 Some((frame, base))
             }
-            Reg::Ptr(Ptr::Value(map), base) => {
-                self.value_access(3, map, i64::from(base), len, true)?;
+            Reg::Ptr(Ptr::Value(map, var), base) => {
+                self.value_access(3, map, var, i64::from(base), len, true)?;
                 None
             }
             _ => unreachable!("the type is checked above"),
@@ -3069,12 +3129,8 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                         );
                     }
                 }
-                (Reg::Scalar(v, _), Reg::Ptr(p, off)) => {
-                    pointer_math(insn, p, off, v.known(), true)?
-                }
-                (Reg::Ptr(p, off), Reg::Scalar(v, _)) => {
-                    pointer_math(insn, p, off, v.known(), false)?
-                }
+                (Reg::Scalar(v, _), Reg::Ptr(p, off)) => pointer_math(insn, p, off, v, true)?,
+                (Reg::Ptr(p, off), Reg::Scalar(v, _)) => pointer_math(insn, p, off, v, false)?,
                 (Reg::Scalar(a, link), Reg::Scalar(b, _)) => match scalar_math(insn, a, b) {
                     Reg::Scalar(v, _) if matches!(op, alu::ADD | alu::SUB) => {
                         Reg::Scalar(v, added(insn, link, a, b))
@@ -3134,12 +3190,15 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
 
 /// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
 /// destination when `scalar_is_dst`), for a privileged loader, refusing
-/// what 7.0 refuses.
+/// what 7.0 or master refuses. A known scalar moves the fixed offset; one
+/// the verifier does not know moves a value's variable offset, by the
+/// facts [`Scalar::moved`] has of the operation (a pointer on the stack
+/// or to the context is not followed so).
 fn pointer_math(
     insn: Insn,
     ptr: Ptr,
     base: i32,
-    scalar: Option<u64>,
+    scalar: Scalar,
     scalar_is_dst: bool,
 ) -> Checked<Reg> {
     let op = insn.op();
@@ -3163,36 +3222,37 @@ fn pointer_math(
         );
     }
     if let Ptr::Map(_) = ptr
-        && !(scalar == Some(0) && op == alu::ADD)
+        && !(scalar.known() == Some(0) && op == alu::ADD)
     {
         return refuse(
             EACCES,
             format!("R{dst} pointer arithmetic on {} prohibited", ptr.name()),
         );
     }
-    // check_reg_sane_offset of the scalar, then of the pointer.
-    let Some(value) = scalar else {
-        return gap("pointers with a variable offset");
+    let var = match ptr {
+        Ptr::Value(_, var) => var,
+        _ if scalar.known().is_none() => return gap("pointers with a variable offset"),
+        _ => FIXED,
     };
-    let value = value as i64;
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&value) {
-        return refuse(
-            Errno::EINVAL,
-            format!(
-                "math between {} pointer and {value} is not allowed",
-                ptr.name()
-            ),
-        );
+    // check_reg_sane_offset of the scalar, then of the pointer.
+    match scalar.known() {
+        Some(value) => {
+            let value = value as i64;
+            if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&value) {
+                return refuse(
+                    Errno::EINVAL,
+                    format!(
+                        "math between {} pointer and {value} is not allowed",
+                        ptr.name()
+                    ),
+                );
+            }
+        }
+        None => var_sane(ptr, scalar.signed().0)?,
     }
-    let base64 = i64::from(base);
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&base64) {
-        return refuse(
-            Errno::EINVAL,
-            format!("{} pointer offset {base} is not allowed", ptr.name()),
-        );
-    }
-    let off = match op {
-        alu::ADD => base64 + value,
+    sane_pointer(ptr, base, var)?;
+    let sub = match op {
+        alu::ADD => false,
         alu::SUB => {
             if scalar_is_dst {
                 return refuse(
@@ -3206,7 +3266,7 @@ fn pointer_math(
                     format!("R{dst} subtraction from stack pointer prohibited"),
                 );
             }
-            base64 - value
+            true
         }
         alu::AND | alu::OR | alu::XOR => {
             return refuse(
@@ -3227,13 +3287,105 @@ fn pointer_math(
             );
         }
     };
+    let (ptr, off) = match (scalar.known(), ptr) {
+        (Some(value), _) => {
+            let value = value as i64;
+            let off = i64::from(base) + if sub { -value } else { value };
+            (ptr, off)
+        }
+        (None, Ptr::Value(map, var)) => {
+            let how = if sub { Op::Sub } else { Op::Add };
+            let moved = Scalar::moved(how, var, scalar).unwrap_or(Scalar::ANY);
+            (Ptr::Value(map, moved), i64::from(base))
+        }
+        (None, _) => unreachable!("only a value's pointer has a variable offset"),
+    };
     if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
         return refuse(
             Errno::EINVAL,
             format!("{} pointer offset {off} is not allowed", ptr.name()),
         );
     }
-    Ok(Reg::Ptr(ptr, off as i32))
+    let off = off as i32;
+    let var = match ptr {
+        Ptr::Value(_, var) => var,
+        _ => FIXED,
+    };
+    sane_pointer(ptr, off, var)?;
+    Ok(Reg::Ptr(ptr, off))
+}
+
+/// 7.0's `check_reg_sane_offset` of the least value `smin` of a scalar
+/// the verifier does not know, or of a pointer's variable offset: it must
+/// have a bound, within `BPF_MAX_VAR_OFF` of 0.
+fn var_sane(ptr: Ptr, smin: i64) -> Checked<()> {
+    if smin == i64::MIN {
+        return refuse(
+            Errno::EINVAL,
+            format!(
+                "math between {} pointer and register with unbounded min value is not allowed",
+                ptr.name()
+            ),
+        );
+    }
+    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&smin) {
+        return refuse(
+            Errno::EINVAL,
+            format!("value {smin} makes {} pointer be out of bounds", ptr.name()),
+        );
+    }
+    Ok(())
+}
+
+/// `check_reg_sane_offset` of a pointer at the fixed offset `off` plus
+/// `var`: 7.0's of the fixed offset, then of the variable one, and then
+/// master's of their sum, as master keeps one offset (where only master
+/// refuses, with its line).
+fn sane_pointer(ptr: Ptr, off: i32, var: Scalar) -> Checked<()> {
+    let off = i64::from(off);
+    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
+        return refuse(
+            Errno::EINVAL,
+            format!("{} pointer offset {off} is not allowed", ptr.name()),
+        );
+    }
+    if let Some(v) = var.known() {
+        let v = v as i64;
+        if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&v) {
+            return refuse(
+                Errno::EINVAL,
+                format!("math between {} pointer and {v} is not allowed", ptr.name()),
+            );
+        }
+        return Ok(());
+    }
+    let smin = var.signed().0;
+    var_sane(ptr, smin)?;
+    let least = off + smin;
+    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&least) {
+        return refuse(
+            Errno::EINVAL,
+            format!("{} pointer offset {least} is not allowed", ptr.name()),
+        );
+    }
+    Ok(())
+}
+
+/// `reg_not_null` of a pointer here: a value's or a map's. Master also
+/// asks that the bounds of the whole offset be within `BPF_MAX_VAR_OFF`
+/// of 0, as a variable one may wrap it to 0, where 7.0 does not; as where
+/// the two decide differently, it does as master, which walks both ways
+/// of the jump and learns nothing from it.
+fn not_null(reg: Reg) -> bool {
+    match reg {
+        Reg::Ptr(Ptr::Map(_), _) => true,
+        Reg::Ptr(Ptr::Value(_, var), off) => {
+            let (smin, smax) = var.signed();
+            let off = i64::from(off);
+            off.saturating_add(smin) > -MAX_VAR_OFF && off.saturating_add(smax) < MAX_VAR_OFF
+        }
+        _ => false,
+    }
 }
 
 /// An operation of two scalars: of two known values, the value, where
@@ -3355,12 +3507,13 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                     })
                 }
                 // is_branch_taken: a pointer that cannot be null
-                // (reg_not_null, of a value's or a map's here) is not 0.
-                // Master predicts no 32-bit comparison of one
-                // (e51179a4e098), as its low half may be 0.
-                (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), zero @ Reg::Scalar(..))
-                | (zero @ Reg::Scalar(..), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
-                    if is_zero(zero)
+                // ([`not_null`]) is not 0. Master predicts no 32-bit
+                // comparison of one (e51179a4e098), as its low half may be
+                // 0.
+                (p @ Reg::Ptr(..), zero @ Reg::Scalar(..))
+                | (zero @ Reg::Scalar(..), p @ Reg::Ptr(..))
+                    if not_null(p)
+                        && is_zero(zero)
                         && insn.class() == class::JMP
                         && matches!(op, jmp::JEQ | jmp::JNE) =>
                 {
@@ -3377,15 +3530,17 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                     Ok(Step::Branch(i + 1, target, Learn::Null(id, op == jmp::JEQ)))
                 }
                 // A 64-bit comparison of a lookup's result with a pointer
-                // that cannot be null (reg_not_null, a value's or a map's
-                // here) tells it is not null where they are equal. 7.0
+                // that cannot be null ([`not_null`]) tells it is not null
+                // where they are equal. 7.0
                 // also learns it from any other pointer, such as the
                 // stack's, and master from a register known to be 0;
                 // as where the two decide differently, it does as the one
                 // that refuses, which learns nothing.
-                (Reg::Ptr(Ptr::MaybeNull(..), _), Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _))
-                | (Reg::Ptr(Ptr::Value(_) | Ptr::Map(_), _), Reg::Ptr(Ptr::MaybeNull(..), _))
-                    if insn.class() == class::JMP && matches!(op, jmp::JEQ | jmp::JNE) =>
+                (Reg::Ptr(Ptr::MaybeNull(..), _), p @ Reg::Ptr(..))
+                | (p @ Reg::Ptr(..), Reg::Ptr(Ptr::MaybeNull(..), _))
+                    if not_null(p)
+                        && insn.class() == class::JMP
+                        && matches!(op, jmp::JEQ | jmp::JNE) =>
                 {
                     let r = if matches!(a, Reg::Ptr(Ptr::MaybeNull(..), _)) {
                         insn.dst
@@ -7204,6 +7359,180 @@ mod tests {
                 EACCES,
                 "invalid access to map value, value_size=8 off=0 size=16\nR3 min value is outside of the allowed memory range".into()
             )
+        );
+    }
+
+    #[test]
+    fn a_value_s_pointer_moved_by_an_unknown_scalar_keeps_its_bounds() {
+        // r6 = the 8-byte value of map 3 (`fixed` past its start); r1 = a
+        // random number as `index` leaves it; r6 += r1; then `then`.
+        let moved = |fixed: i32, index: &[Insn], then: &[Insn]| {
+            let mut p = lookup(3);
+            p.extend([
+                mov_reg(6, 0),
+                i(0x07, 6, 0, 0, fixed),
+                call(7),
+                mov_reg(1, 0),
+            ]);
+            p.extend_from_slice(index);
+            p.push(i(0x0f, 6, 1, 0, 0));
+            p.extend_from_slice(then);
+            p
+        };
+        let and = |mask| i(0x57, 1, 0, 0, mask);
+        let low = i(0xbc, 1, 1, 0, 0);
+        let byte = [ldx(size::B, 0, 6, 0), exit()];
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        let eacces = |line: &str| (EACCES, line.to_string());
+        ok(&moved(0, &[and(7)], &byte));
+        ok(&moved(
+            1,
+            &[and(3)],
+            &[i(0x0f, 6, 1, 0, 0), ldx(size::B, 0, 6, 0), exit()],
+        ));
+        // A store, and an index added to the pointer (scalar += pointer).
+        ok(&moved(
+            0,
+            &[and(7)],
+            &[i(0x72, 6, 0, 0, 1), mov(0, 0), exit()],
+        ));
+        let mut added = lookup(3);
+        added.extend([
+            mov_reg(6, 0),
+            call(7),
+            mov_reg(1, 0),
+            and(7),
+            i(0x0f, 1, 6, 0, 0),
+            ldx(size::B, 0, 1, 0),
+            exit(),
+        ]);
+        ok(&added);
+        // Every offset the index may give must keep the access in the value.
+        assert_eq!(
+            refused(&moved(0, &[and(7)], &[ldx(size::H, 0, 6, 0), exit()])),
+            eacces(
+                "invalid access to map value, value_size=8 off=7 size=2\nR6 max value is outside of the allowed memory range"
+            )
+        );
+        assert_eq!(
+            refused(&moved(4, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),
+            eacces(
+                "invalid access to map value, value_size=8 off=-4 size=1\nR6 min value is outside of the allowed memory range"
+            )
+        );
+        assert_eq!(
+            refused(&moved(0, &[low], &byte)),
+            eacces("R6 unbounded memory access, make sure to bounds check any such access")
+        );
+        // An index that may be negative: refused before the access, or
+        // as 7.0 refuses it, with no greatest offset unsigned (master,
+        // with one offset, takes the second).
+        assert_eq!(
+            refused(&moved(0, &[and(7), i(0x07, 1, 0, 0, -4)], &byte)),
+            eacces(
+                "R6 min value is negative, either use unsigned index or do a if (index >=0) check."
+            )
+        );
+        assert_eq!(
+            refused(&moved(4, &[and(7), i(0x07, 1, 0, 0, -4)], &byte)),
+            eacces("R6 unbounded memory access, make sure to bounds check any such access")
+        );
+        // The checks of the scalar and of the pointer it moves.
+        assert_eq!(
+            refused(&moved(0, &[i(0x67, 1, 0, 0, 32)], &byte)),
+            einval(
+                "math between map_value pointer and register with unbounded min value is not allowed"
+            )
+        );
+        assert_eq!(
+            refused(&moved(0, &[low, i(0x07, 1, 0, 0, 1 << 29)], &byte)),
+            einval("value 536870912 makes map_value pointer be out of bounds")
+        );
+        // A fixed offset and the least variable one within the bounds
+        // apart, but not together: 7.0 takes it, master refuses it.
+        assert_eq!(
+            refused(&moved(
+                (1 << 29) - 8,
+                &[and(7), i(0x07, 1, 0, 0, 8)],
+                &[mov(0, 0), exit()]
+            )),
+            einval("map_value pointer offset 536870912 is not allowed")
+        );
+        // Subtracting an index leaves 7.0 no unsigned bounds.
+        assert_eq!(
+            refused(&moved(
+                7,
+                &[and(7)],
+                &[
+                    i(0x1f, 6, 1, 0, 0),
+                    i(0x1f, 6, 1, 0, 0),
+                    ldx(size::B, 0, 6, 0),
+                    exit()
+                ]
+            )),
+            eacces(
+                "R6 min value is negative, either use unsigned index or do a if (index >=0) check."
+            )
+        );
+        // A helper's argument: the key of map 3 is 4 bytes.
+        let key = |mask| {
+            moved(
+                0,
+                &[and(mask)],
+                &[
+                    mov_reg(2, 6),
+                    i(0x18, 1, 1, 0, 3),
+                    i(0, 0, 0, 0, 0),
+                    call(1),
+                    mov(0, 0),
+                    exit(),
+                ],
+            )
+        };
+        ok(&key(4));
+        assert_eq!(
+            refused(&key(7)),
+            eacces(
+                "invalid access to map value, value_size=8 off=7 size=4\nR2 max value is outside of the allowed memory range"
+            )
+        );
+        // A pointer within the bounds is not null, so the jump goes one
+        // way; past them, master walks both, as here.
+        let null = |index: &[Insn]| {
+            moved(
+                0,
+                index,
+                &[
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    ldx(size::DW, 0, 9, 0),
+                    exit(),
+                ],
+            )
+        };
+        ok(&null(&[and(7)]));
+        assert_eq!(refused(&null(&[low])), eacces("R9 !read_ok"));
+        // Strict alignment, of the known bits.
+        let strict = Options {
+            strict_alignment: true,
+            ..Options::default()
+        };
+        let word = |mask| moved(0, &[and(mask)], &[ldx(size::W, 0, 6, 0), exit()]);
+        verify(&word(4), strict).expect("refused");
+        let r = verify(&word(6), strict).expect_err("accepted");
+        assert_eq!(r.line, "misaligned value access off (0x0; 0x6)+0+0 size 4");
+        // The stack's and the context's pointers are not followed so.
+        let stack = [
+            mov_reg(6, 10),
+            call(7),
+            i(0x57, 0, 0, 0, 7),
+            i(0x0f, 6, 0, 0, 0),
+            exit(),
+        ];
+        assert_eq!(
+            refused(&stack),
+            einval("paludarium: pointers with a variable offset are not verified yet")
         );
     }
 

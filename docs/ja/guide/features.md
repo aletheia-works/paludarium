@@ -6173,7 +6173,26 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   64 ビットの `BPF_JEQ` か `BPF_JNE` で比べると、二つが等しい側では、そのレジスタが値への
   ポインタになります（`mark_ptr_not_null_reg`）。写しはそのままです。値の読み書きはその大きさに
   収まり（"invalid access to map value"、`EACCES`）、マップが `BPF_F_RDONLY_PROG` なら書けず、
-  `BPF_F_WRONLY_PROG` なら読めません（`EACCES`）。プログラムは使うマップを持ち続けます。
+  `BPF_F_WRONLY_PROG` なら読めません（`EACCES`）。値へのポインタは、検証器が値を知らない
+  スカラーを足すか引いて動かすこともできます。そのスカラーの最小値は -2^29 より大きく 2^29 未満
+  でなければなりません（"math between map_value pointer and register with unbounded min value
+  is not allowed"、"value %lld makes map_value pointer be out of bounds"、`EINVAL`）。そうした
+  ポインタを通した読み書きやヘルパーの引数は、ポインタが取りうるどのオフセットでも値に収まる
+  必要があります。値の先頭より前はなく（"R%d min value is negative, either use unsigned index
+  or do a if (index >=0) check."、または "invalid access to map value" の行に続く "R%d min value
+  is outside of the allowed memory range"）、最大のオフセットは 2^29 未満で（"R%d unbounded
+  memory access, make sure to bounds check any such access"）、値の終わりを越えません
+  （"R%d max value is outside of the allowed memory range"）。いずれも `EACCES` です。厳密な
+  アラインメントでは、オフセットのわかっているビットで揃っていなければなりません。master は
+  これらの行のあとに助言の行を加えます。7.0 は固定のオフセットを変わるオフセットと分けて持ち、
+  後者の符号なしの最大値を使います。そのため、負になりうるオフセットには 2^29 未満の最大値が
+  なく、固定のオフセットでどのオフセットも値に収まる場合でも 7.0 はその読み書きを断ります。
+  オフセットを一つにまとめて持つ master はそれを受け入れます。固定のオフセットと変わるオフセットの
+  最小値の和が 2^29 に届くと、master はその演算を断ります（"map_value pointer offset %lld is not
+  allowed"、`EINVAL`）。7.0 は受け入れます。ここの検証器は、断るほうのカーネルに合わせて
+  どちらも断ります。そうしたポインタは、オフセット全体が 0 から 2^29 の内にあるとき 0 でないと
+  わかります。master がそう求めるためで、7.0 は値へのポインタにそれを求めません。プログラムは
+  使うマップを持ち続けます。
 
 - `BPF_ATOMIC` の読み出し・変更・書き込みの演算は、スタックかマップの値の 4 バイトか
   8 バイトを一度に変えます。確かめ方は Linux の `check_atomic` と同じです。加算、OR、AND、

@@ -5352,6 +5352,81 @@ fn pipe_write(
     }
     Some(written)
 }
+/// A file whose read takes what it gives before it copies it out, so that
+/// a copy that faults loses it.
+#[derive(Clone, Copy)]
+enum Taken {
+    /// A signal file's signals, a record at a time.
+    Signals,
+    /// An eventfd's count.
+    Count,
+    /// A timerfd's expirations.
+    Ticks,
+}
+/// What kind of [`Taken`] file `file` is, if any.
+fn taken_first(file: &Arc<dyn FileHandle>) -> Option<Taken> {
+    let any = file.as_any()?;
+    if any.is::<crate::signalfd::SignalFile>() {
+        Some(Taken::Signals)
+    } else if any.is::<crate::events::EventCounter>() {
+        Some(Taken::Count)
+    } else if any.is::<crate::timerfd::TimerFile>() {
+        Some(Taken::Ticks)
+    } else {
+        None
+    }
+}
+/// `read(2)` of a [`Taken`] file into the guest's `len` bytes at `at`,
+/// which `access_ok` has passed. Each takes what it reads first and then
+/// copies it out up to the page it cannot write, whose fault counts as the
+/// copy's:
+/// - a signal file takes its records one at a time, the one that meets
+///   that page the last, and gives the bytes of the whole records before
+///   it, or `EFAULT` for none;
+/// - an eventfd takes its count and is `EFAULT` once its 8 bytes do not all
+///   fit;
+/// - a timerfd takes its expirations and gives the bytes it copied of
+///   their 8, or `EFAULT` for none.
+fn read_taken(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    kind: Taken,
+    at: u64,
+    len: usize,
+) -> Result<u64, Errno> {
+    let writable = crate::inotify::writable(c, at, len);
+    let size = match kind {
+        Taken::Signals if writable < len => {
+            let record = crate::signalfd::RECORD;
+            (len / record).min(writable / record + 1) * record
+        }
+        Taken::Signals => len,
+        Taken::Count | Taken::Ticks => len.min(8),
+    };
+    let mut b = buffer(size)?;
+    if file.flags() & 3 == 1 {
+        return Err(Errno::EBADF);
+    }
+    access_permission(c, file)?;
+    let count = read_blocking(c, file, &mut b)?;
+    let shown = count.min(writable);
+    c.mem
+        .write(GuestAddr(at), &b[..shown])
+        .map_err(|_| Errno::EFAULT)?;
+    if count <= writable {
+        return Ok(count as u64);
+    }
+    crate::inotify::copy_faulted(c, at, writable);
+    let given = match kind {
+        Taken::Signals => writable / crate::signalfd::RECORD * crate::signalfd::RECORD,
+        Taken::Count => 0,
+        Taken::Ticks => writable,
+    };
+    if given == 0 {
+        return Err(Errno::EFAULT);
+    }
+    Ok(given as u64)
+}
 /// A read that waits while a blocking file has nothing to give yet.
 fn read_blocking(
     c: &mut Context<'_>,
@@ -6685,6 +6760,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::perf::read_guest(c, event, a[1], len).map(|n| n as u64);
+            }
+            // A signal file, an eventfd and a timerfd take what they read
+            // before they copy it out.
+            if n == 0
+                && let Some(d) = &d
+                && let Some(kind) = taken_first(&d.file)
+            {
+                crate::sockets::access_ok_u64(a[1], a[2])?;
+                return read_taken(c, &d.file, kind, a[1], len);
             }
             // A fanotify group takes responses to its permission events.
             if n == 1

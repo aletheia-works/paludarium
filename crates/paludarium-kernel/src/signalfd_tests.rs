@@ -390,3 +390,112 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
         ]
     );
 }
+
+/// A read of a signal file, an eventfd or a timerfd whose copy meets a page
+/// the guest cannot write takes what it reads first, as Linux's
+/// `signalfd_read_iter`, `eventfd_read` and `timerfd_read_iter` do: the
+/// bytes before that page are written, the copy's fault counts once, and
+/// what was taken is gone. An address past the user half fails `access_ok`
+/// before anything is taken.
+#[test]
+fn a_read_whose_copy_faults_takes_what_it_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const EVENTFD2: u64 = 290;
+    const TIMERFD_CREATE: u64 = 283;
+    const TIMERFD_SETTIME: u64 = 286;
+    const EFAULT: i64 = -14;
+    const EAGAIN: i64 = -11;
+    // The page after the mapping is not mapped.
+    let edge = DATA + SIZE;
+    let kernel = (-4096i64) as u64;
+    let mut e = Env::new();
+    let counted = |e: &Env| e.t.state.cpu.used.unfinished_kernel_faults.load(SeqCst);
+    let pending = |e: &mut Env| {
+        assert_eq!(e.call(RT_SIGPENDING, [PENDING, 8, 0, 0, 0, 0]), 0);
+        u64::from_le_bytes(e.get(PENDING, 8).try_into().unwrap())
+    };
+    let raise = |e: &mut Env, signal: u32| {
+        let pid = e.call(GETPID, [0; 6]) as u64;
+        assert_eq!(e.call(KILL, [pid, u64::from(signal), 0, 0, 0, 0]), 0);
+    };
+    e.set(&[SIGUSR1, SIGUSR2]);
+    e.block();
+    let fd = e.signalfd(-1, SFD_NONBLOCK);
+    let usr1 = 1u64 << (SIGUSR1 - 1);
+
+    // Two records, the second of which meets the page: the first is given,
+    // the second taken with its first 64 bytes written.
+    raise(&mut e, SIGUSR1);
+    raise(&mut e, SIGUSR2);
+    let at = edge - RECORD as u64 - 64;
+    let before = counted(&e);
+    assert_eq!(
+        e.call(READ, [fd as u64, at, 2 * RECORD as u64, 0, 0, 0]),
+        128
+    );
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!((e.word(at), e.word(at + RECORD as u64)), (SIGUSR1, SIGUSR2));
+    assert_eq!(pending(&mut e), 0);
+    // One record that meets it: EFAULT, and the signal is gone.
+    raise(&mut e, SIGUSR1);
+    let before = counted(&e);
+    assert_eq!(e.call(READ, [fd as u64, edge - 64, 128, 0, 0, 0]), EFAULT);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!((e.word(edge - 64), pending(&mut e)), (SIGUSR1, 0));
+    // So with no byte that can be written.
+    raise(&mut e, SIGUSR1);
+    assert_eq!(e.call(READ, [fd as u64, edge, 128, 0, 0, 0]), EFAULT);
+    assert_eq!(pending(&mut e), 0);
+    // Nothing to take: EAGAIN, and no fault.
+    let before = counted(&e);
+    assert_eq!(e.call(READ, [fd as u64, edge, 128, 0, 0, 0]), EAGAIN);
+    assert_eq!(counted(&e), before);
+    // A buffer too short for a record is EINVAL, with the signal kept.
+    raise(&mut e, SIGUSR1);
+    assert_eq!(e.call(READ, [fd as u64, edge - 64, 64, 0, 0, 0]), -22);
+    // A kernel address fails `access_ok`: nothing taken, no fault.
+    let before = counted(&e);
+    assert_eq!(e.call(READ, [fd as u64, kernel, 128, 0, 0, 0]), EFAULT);
+    assert_eq!((counted(&e), pending(&mut e)), (before, usr1));
+    assert_eq!(e.call(READ, [fd as u64, BUFFER, 128, 0, 0, 0]), 128);
+
+    // An eventfd's count is taken, and the read is EFAULT once its 8 bytes
+    // do not all fit; the 4 that do are written.
+    let counter = e.call(EVENTFD2, [0, O_NONBLOCK, 0, 0, 0, 0]) as u64;
+    e.put(BUFFER, &5u64.to_le_bytes());
+    assert_eq!(e.call(WRITE, [counter, BUFFER, 8, 0, 0, 0]), 8);
+    let before = counted(&e);
+    assert_eq!(e.call(READ, [counter, edge - 4, 8, 0, 0, 0]), EFAULT);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!(e.word(edge - 4), 5);
+    assert_eq!(e.call(READ, [counter, BUFFER, 8, 0, 0, 0]), EAGAIN);
+    // A kernel address takes nothing.
+    assert_eq!(e.call(WRITE, [counter, BUFFER, 8, 0, 0, 0]), 8);
+    assert_eq!(e.call(READ, [counter, kernel, 8, 0, 0, 0]), EFAULT);
+    assert_eq!(e.call(READ, [counter, BUFFER, 8, 0, 0, 0]), 8);
+
+    // A timerfd's expirations are taken, and the read gives the bytes it
+    // copied, or EFAULT for none.
+    let timer = e.call(TIMERFD_CREATE, [0, O_NONBLOCK, 0, 0, 0, 0]) as u64;
+    let expire = |e: &mut Env| {
+        // Once, at 1 ns of the real-time clock: already past.
+        let spec: Vec<u8> = [0u64, 0, 0, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        e.put(INFO, &spec);
+        assert_eq!(e.call(TIMERFD_SETTIME, [timer, 1, INFO, 0, 0, 0]), 0);
+    };
+    expire(&mut e);
+    let before = counted(&e);
+    assert_eq!(e.call(READ, [timer, edge - 4, 8, 0, 0, 0]), 4);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!(e.word(edge - 4), 1);
+    assert_eq!(e.call(READ, [timer, BUFFER, 8, 0, 0, 0]), EAGAIN);
+    expire(&mut e);
+    assert_eq!(e.call(READ, [timer, edge, 8, 0, 0, 0]), EFAULT);
+    assert_eq!(e.call(READ, [timer, BUFFER, 8, 0, 0, 0]), EAGAIN);
+    expire(&mut e);
+    assert_eq!(e.call(READ, [timer, kernel, 8, 0, 0, 0]), EFAULT);
+    assert_eq!(e.call(READ, [timer, BUFFER, 8, 0, 0, 0]), 8);
+}

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// `sizeof(struct signalfd_siginfo)`.
-const RECORD: usize = 128;
+pub(crate) const RECORD: usize = 128;
 /// SIGKILL and SIGSTOP, which a signal file never takes.
 const UNTAKEABLE: u64 = 1 << 8 | 1 << 18;
 

@@ -215,9 +215,11 @@ verified.
   `vm/max_map_count` bounds only `mmap`, `shmat`, `brk`, `mprotect`,
   `pkey_mprotect` and `munmap`: a VMA that `madvise`, `mlock`, `mseal`,
   `mbind`, `prctl(PR_SET_VMA)` or a `userfaultfd` registration splits is
-  split past it, where Linux's `split_vma` refuses that (`ENOMEM`), and
-  `mremap` does not first ask for room for the VMAs it may make, as Linux
-  does, by a margin that differs between Linux 7.0 and later. An `mprotect`
+  split past it, where Linux's `split_vma` refuses that (`ENOMEM`). A move
+  by `mremap` asks first for room for the VMAs it may make only as much as
+  Linux 7.0 and later kernels both do: it is `ENOMEM` with 3 VMAs fewer
+  than the limit or more when it unmaps a fixed target first, else with 1,
+  where 7.0 refuses it with 5 and 3 fewer. An `mprotect`
   that splits one VMA twice, of which only the second split is refused,
   leaves that VMA whole, where Linux keeps the first split: two VMAs that
   are alike, which the mappings here cannot tell from one.

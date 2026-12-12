@@ -6340,6 +6340,13 @@ impl AddressSpaceData {
         {
             return Err(Errno::ENOMEM);
         }
+        self.unmap_counted(addr, len)
+    }
+
+    /// [`Self::unmap`] past the check of `vm.max_map_count`, which a move by
+    /// `mremap` asked for before it began ([`Self::remap`]).
+    fn unmap_counted(&mut self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
+        let end = checked_range(addr, len)?;
         // VMA by VMA, a sealed one is `EPERM` and one that may not be split
         // where the range ends in it `EINVAL`.
         for m in self.mappings_in(addr.0, end) {
@@ -6772,7 +6779,7 @@ impl AddressSpaceData {
             // `move_vma` keeps the peak it had before: the moved pages
             // counted twice for a moment are not a peak.
             let peak = self.peak_size;
-            let unmapped = self.unmap(GuestAddr(old), old_len);
+            let unmapped = self.unmap_counted(GuestAddr(old), old_len);
             debug_assert!(unmapped.is_ok(), "{unmapped:?}");
             self.peak_size = peak;
         }
@@ -6954,6 +6961,9 @@ impl AddressSpaceData {
         let moves = |length: u64| source.as_ref().is_none_or(|source| source.moves(length));
         let old_end = addr.0 + old_len;
         if let Some(hint) = new_addr {
+            // Room for the VMAs the move may make, unmapping the target
+            // first with `MREMAP_FIXED` ([`Self::move_room`]).
+            self.move_room(if how.fixed { 3 } else { 1 })?;
             let to = if how.fixed {
                 self.unmap(GuestAddr(hint), new_len)?;
                 hint
@@ -7016,12 +7026,26 @@ impl AddressSpaceData {
         if !how.may_move {
             return Err(Errno::ENOMEM);
         }
+        self.move_room(1)?;
         let to = free_for(self, new_len, false).ok_or(Errno::ENOMEM)?;
         if !moves(new_len) {
             return Err(Errno::EINVAL);
         }
         self.move_region(addr.0, old_len, to, new_len, false);
         Ok(GuestAddr(to))
+    }
+
+    /// Refuses a move by `mremap` (`ENOMEM`) in a space with `margin` VMAs
+    /// fewer than `vm.max_map_count` or more, before anything changes: the
+    /// room for the VMAs the move may make. Linux 7.0 asks for more room
+    /// (`prep_move_vma`, `mremap_to`) than later kernels
+    /// (`__check_map_count_against_split`); this asks only for what both
+    /// ask for: 3 fewer when the target is unmapped first, else 1.
+    fn move_room(&self, margin: i64) -> Result<(), Errno> {
+        if self.vmas_at_least(self.max_map_count() - margin) {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
     }
 
     /// `mseal(addr, len)` of a range that every page of which is mapped
@@ -12020,6 +12044,40 @@ mod tests {
         let child = space.fork().unwrap();
         set(4);
         assert!(!child.too_many_maps());
+
+        // A move by `mremap` asks for room first: 1 VMA fewer than the
+        // limit, 3 when it unmaps a fixed target first.
+        let how = |fixed: bool| Remap {
+            may_move: true,
+            fixed,
+            keep_old: false,
+            new_addr: GuestAddr(if fixed { 0x20_0000 } else { 0 }),
+            low: false,
+        };
+        assert_eq!(space.map_count(), 4);
+        set(5);
+        assert_eq!(
+            space.remap_shared(page(0), PAGE_SIZE, 2 * PAGE_SIZE, how(false)),
+            Err(Errno::ENOMEM)
+        );
+        set(7);
+        assert_eq!(
+            space.remap_shared(page(0), PAGE_SIZE, PAGE_SIZE, how(true)),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(prot_at(&space, page(0)), Some(Prot::NONE));
+        set(8);
+        assert_eq!(
+            space.remap_shared(page(0), PAGE_SIZE, PAGE_SIZE, how(true)),
+            Ok(GuestAddr(0x20_0000))
+        );
+        set(5);
+        assert_eq!(
+            space
+                .remap_shared(GuestAddr(0x20_0000), PAGE_SIZE, 2 * PAGE_SIZE, how(false))
+                .map(|_| ()),
+            Ok(())
+        );
     }
 
     #[test]

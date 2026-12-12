@@ -4939,6 +4939,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `do_mmap` と `do_brk_flags` が断るのと同じです。これと同じ数なら、VMA を丸ごと変えも隣と
   併合もせずに分ける `mprotect` と、1 つの VMA に穴を開ける `munmap` や固定の `mmap` が
   `ENOMEM` になります。`split_vma` と `vms_gather_munmap_vmas` が断るのと同じです。
+  これに近いときの `mremap` の移動も同じです（[制限](./limitations)を参照）。
   `mprotect` が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は
   新しい保護のままです。
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。

@@ -5849,7 +5849,8 @@ kernel.
   and `do_brk_flags` refuse them; with as many, an `mprotect` that splits a
   VMA it neither changes whole nor merges with a neighbour, and a `munmap`
   or a fixed `mmap` that cuts a hole in one VMA, are `ENOMEM`, as
-  `split_vma` and `vms_gather_munmap_vmas` refuse them. When an `mprotect`
+  `split_vma` and `vms_gather_munmap_vmas` refuse them, and so is a move by
+  `mremap` close to it (see [limitations](./limitations)). When an `mprotect`
   is refused the split of the last VMA it reaches, the VMAs before it keep
   their new protection, as on Linux. `overcommit_memory` is the machine's, 0 at first, root's
   of mode 0644, and takes 0 to 2 (`proc_dointvec_minmax`, else `EINVAL`),

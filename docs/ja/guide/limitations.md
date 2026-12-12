@@ -181,8 +181,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   いくつか変わっていると、見たことになるものが違うことがあります。`vm/max_map_count` が縛るのは
   `mmap`、`shmat`、`brk`、`mprotect`、`pkey_mprotect`、`munmap` だけです。`madvise`、`mlock`、
   `mseal`、`mbind`、`prctl(PR_SET_VMA)`、`userfaultfd` の登録が分ける VMA は、これを超えても
-  分けます。Linux の `split_vma` はそれを断ります（`ENOMEM`）。また `mremap` は、Linux のように
-  作るかもしれない VMA の余地を先に確かめません。その余裕は Linux 7.0 とそれより後で違います。
+  分けます。Linux の `split_vma` はそれを断ります（`ENOMEM`）。`mremap` の移動は、作るかもしれない
+  VMA の余地を先に確かめますが、Linux 7.0 とそれより後のカーネルがどちらも求める分だけです。
+  固定の行き先を先にアンマップするときは上限より 3 少ない数以上、ほかは 1 少ない数以上で
+  `ENOMEM` にします。7.0 はそれぞれ 5 と 3 少ない数で断ります。
   1 つの VMA を 2 回分ける `mprotect` で 2 回目の分割だけを断られたときは、その VMA を
   分けないままにします。Linux は 1 回目の分割を残し、同じ 2 つの VMA になりますが、ここの
   マッピングはそれを 1 つの VMA と区別できません。

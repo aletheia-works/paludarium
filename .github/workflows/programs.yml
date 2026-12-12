@@ -39,7 +39,7 @@ jobs:
           args: toolchain install $RUST_TOOLCHAIN --profile minimal
       - shell: bash
         run: bash scripts/rustup-retry.sh target add x86_64-unknown-linux-musl --toolchain "$RUST_TOOLCHAIN"
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           install_args: cargo-deny
           cache: false

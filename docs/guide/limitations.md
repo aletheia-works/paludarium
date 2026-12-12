@@ -1133,10 +1133,14 @@ verified.
   the kernel the differential tests run on, does; Linux master reads the
   tag first and takes that flag's `struct io_uring_regbuf_desc`s. This
   follows master once the test runners' kernel does. A process's
-  whole exit cancels the requests its threads submitted that wait for
-  their files, as Linux master's `io_task_group_exiting` does. Linux 7.0,
-  the kernel the differential tests run on, cancels them only once their
-  files are ready, as for a thread that exits alone. A huge page of a
+  whole exit leaves the requests its threads submitted that wait for their
+  files waiting, as Linux 7.0, the kernel the differential tests run on,
+  does for a thread that exits alone: they fail with `ECANCELED` once their
+  files are ready, and a link's next request that still waits to run fails
+  with `EFAULT`, as an exiting thread's does. Linux master cancels them at
+  once in that exit (`io_task_group_exiting`), running a link's next
+  request before the thread is exiting. This follows master once the test
+  runners' kernel does. A huge page of a
   registered buffer charges RLIMIT_MEMLOCK for each of its 4 KiB pages, where
   Linux charges it once. A ring maps only shared (`MAP_PRIVATE` gives
   `EINVAL`). An offset that no region of a ring has gives its mapping

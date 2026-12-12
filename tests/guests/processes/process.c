@@ -11391,9 +11391,9 @@ static int io_uring_cancel_case(void) {
 /* io_uring requests whose submitter goes: a read of a thread that exits
    alone waits on, and fails with ECANCELED once its pipe is ready, the
    bytes left in the pipe (io_fallback_tw); one of a process that exits
-   does the same by then. execve cancels the thread's reads at once
-   (io_uring_task_cancel). A ring that closes lets go of the files its
-   waiting reads hold. */
+   does the same, and its timeout expires (Linux 7.0). execve cancels the
+   thread's reads at once (io_uring_task_cancel). A ring that closes lets
+   go of the files its waiting reads hold. */
 struct ue_thread {
     struct uring *u;
     int fd;
@@ -11442,9 +11442,29 @@ static int io_uring_exit_case(const char *self) {
     int status;
     waitpid(child, &status, 0);
     printf("child: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    uring_reap(&u, "process-exited");
     printf("write: %ld\n", (long)write(b[1], "cd", 2));
     ue_reap(&u, "process-ready");
     printf("read: %ld\n", (long)read(b[0], more, sizeof more));
+
+    /* A process that exits leaves its timeout, which expires: nothing comes
+       before it is reaped, ETIME after. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        static struct timespec ts = {2, 0};
+        unsigned char *sqe = uring_push(&u, 11, 4);
+        unsigned long addr = (unsigned long)&ts;
+        unsigned len = 1;
+        memcpy(sqe + 16, &addr, 8);
+        memcpy(sqe + 24, &len, 4);
+        _exit(uring_enter(u.fd, 1, 0, 0, NULL, 0) == 1 ? 0 : 1);
+    }
+    waitpid(child, &status, 0);
+    printf("child: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    uring_reap(&u, "timeout-exited");
+    uring_show("timeout-wait", uring_enter(u.fd, 0, 1, 1, NULL, 0));
+    uring_reap(&u, "timeout-expired");
 
     /* execve cancels the read at once. */
     fflush(stdout);

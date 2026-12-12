@@ -3442,9 +3442,8 @@ pub(crate) fn next_deadline(c: &Context<'_>) -> Option<u64> {
 
 /// Cancels the requests the thread `inbox` belongs to submitted that wait
 /// for their files, as it calls `execve` (`io_uring_task_cancel`, all of
-/// them) or its whole process exits (Linux master's
-/// `io_task_group_exiting`), with `all`; or, as it exits alone
-/// (`io_uring_files_cancel`), those that wait for a ring
+/// them), with `all`; or, as it exits (`io_uring_files_cancel`), alone or
+/// in its whole process's exit, those that wait for a ring
 /// ([`Hashed::tracked`]): each leaves its wait and fails with `ECANCELED`
 /// as its task work runs ([`Deferred::Poll`]).
 pub(crate) fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
@@ -3512,15 +3511,16 @@ pub(crate) fn exec_task(c: &mut Context<'_>) {
     c.inbox.task_work().context = None;
 }
 
-/// `io_uring_cancel_generic` with `cancel_all`, which `execve` and a whole
-/// process's exit run (Linux master's `io_task_group_exiting`) while the
-/// thread still runs: as it loops, the task work of the
+/// `io_uring_cancel_generic` with `cancel_all`, which `execve` runs while
+/// the thread still runs (Linux 7.0 runs it for no exit; Linux master's
+/// `io_task_group_exiting` runs it for a whole process's): as it loops,
+/// the task work of the
 /// `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
 /// (`io_run_local_work`), the requests it submitted that wait are
 /// cancelled ([`cancel_task`]), its own task work runs, and the rings'
 /// again. Its registered ring descriptors go first (`__io_uring_cancel`'s
 /// `io_uring_unreg_ringfd`).
-pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
+fn cancel_all_task(c: &mut Context<'_>) {
     unregister_all_rings(c.inbox);
     let own: Vec<Arc<dyn FileHandle>> = live_rings(&c.processes.io_uring)
         .into_iter()
@@ -3555,11 +3555,11 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
 /// The thread `inbox` belongs to exits (`do_exit`, `PF_EXITING`): its
 /// registered ring descriptors go (`io_uring_unreg_ringfd`), and the task
 /// work it still has runs as an exiting task's does ([`run_terminated`]),
-/// as will any added later. A whole process's exit ran
-/// [`cancel_all_task`] first; a thread that exits alone cancels the
-/// requests it submitted that wait for a ring (`io_uring_files_cancel`,
-/// [`cancel_task`] without `all`) and its futex waits, and its other
-/// requests wait on, and fail once their files are ready. Here the thread
+/// as will any added later. As Linux 7.0's, a thread that exits, alone
+/// or in its whole process's exit, cancels the requests it submitted that
+/// wait for a ring (`io_uring_files_cancel`, [`cancel_task`] without
+/// `all`) and its futex waits, and its other requests wait on, and fail
+/// once their files are ready; its timeouts expire as they would. Here the thread
 /// waits for a ring another holds, as Linux's `exit_task_work` takes
 /// `uring_lock` in the thread that exits: no worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {

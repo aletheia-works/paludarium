@@ -7898,51 +7898,48 @@ mod io_uring {
         reap(f, r)
     }
 
+    /// A thread's exit, alone or in its whole process's exit, leaves its
+    /// reads waiting until their files are ready, as Linux 7.0 does (Linux
+    /// master's `io_task_group_exiting` cancels them at a whole process's
+    /// exit).
     #[test]
-    fn a_process_that_exits_cancels_its_reads_and_a_thread_does_not() {
+    fn an_exit_leaves_its_reads_waiting() {
         let mut f = fixture();
         let r = ring(&mut f);
         let (ends, buf) = (DATA + 0x300, DATA + 0x800);
         assert_eq!(f.ret(293, &[ends, 0]), 0);
         let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
-        // The whole process's exit cancels the read at once, as Linux
-        // master's `io_task_group_exiting` does (Linux 7.0 waits for the
-        // pipe, as for a thread).
-        assert_eq!(
-            child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), true),
-            [(1, -125)]
-        );
-        // A thread's own exit leaves it waiting, until the pipe is ready.
-        assert_eq!(
-            child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), false),
-            []
-        );
+        for group in [true, false] {
+            assert_eq!(
+                child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), group),
+                []
+            );
+        }
         f.mem.write(GuestAddr(DATA), b"ab").unwrap();
         assert_eq!(f.ret(1, &[write, DATA, 2]), 2);
-        assert_eq!(reap(&mut f, &r), [(1, -125)]);
+        assert_eq!(reap(&mut f, &r), [(1, -125), (1, -125)]);
         assert_eq!(f.ret(0, &[read, buf, 8]), 2);
     }
 
+    /// A thread's exit, alone or in its whole process's exit, leaves the
+    /// requests it drained held back, as Linux 7.0 does: once the request
+    /// before them completes, they run as an exited thread's task work
+    /// (`EFAULT`).
     #[test]
-    fn a_process_that_exits_cancels_the_requests_it_drained() {
+    fn an_exit_leaves_the_requests_it_drained_held_back() {
         const DRAIN: u8 = 1 << 1;
         let mut f = fixture();
         let r = ring(&mut f);
         let (read, write) = a_pipe(&mut f, DATA + 0x300);
         let mut drained = nop(2, 0, 0, 0, 0);
         drained[1] = DRAIN;
-        // Held back behind the parent's poll: the whole process's exit
-        // cancels it (`io_cancel_defer_files`).
+        // Held back behind the parent's poll.
         submit_only(&mut f, &r, &[poll_add(1, read, 1, 0)]);
-        assert_eq!(
-            child_submits_and_exits(&mut f, &r, &drained, true),
-            [(2, -125)]
-        );
-        // A thread's own exit leaves it held back, until the poll completes;
-        // then it runs as an exited thread's task work (`EFAULT`).
-        assert_eq!(child_submits_and_exits(&mut f, &r, &drained, false), []);
+        for group in [true, false] {
+            assert_eq!(child_submits_and_exits(&mut f, &r, &drained, group), []);
+        }
         assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
-        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14)]);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14), (2, -14)]);
     }
 
     /// A thread that exits alone cancels its polls of rings, which took a
@@ -8582,6 +8579,23 @@ mod io_uring {
         at_time(f, now);
         assert_eq!(f.ret(39, &[]), 1);
         reap(f, r)
+    }
+
+    /// A thread's exit, alone or in its whole process's exit, leaves its
+    /// timeouts to expire, as Linux 7.0 does (`io_kill_timeouts` matches
+    /// only tracked requests, and Linux master's `io_task_group_exiting`
+    /// keeps them too).
+    #[test]
+    fn an_exit_leaves_its_timeouts_to_expire() {
+        let mut f = fixture();
+        at_time(&f, 0);
+        let r = ring(&mut f);
+        for group in [true, false] {
+            let e = timeout(&f, TIMEOUT, 1, DATA + 0x100, SECOND, 0, 0);
+            assert_eq!(child_submits_and_exits(&mut f, &r, &e, group), []);
+        }
+        assert_eq!(later(&mut f, &r, SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, SECOND), [(1, -62), (1, -62)]);
     }
 
     #[test]
@@ -12151,23 +12165,24 @@ mod io_uring {
         (reap(f, r), (pid, grandchild, grandthread, grandmemory))
     }
 
-    /// `execve` or a whole process's exit cancels a thread's waitid
-    /// requests (`io_waitid_remove_all` with `cancel_all`); a thread that
-    /// exits alone leaves them waiting, as Linux 7.0 does not track them as
-    /// inflight. A child that then changes has its task work fail it with
-    /// ECANCELED, as Linux master's `io_waitid_cb` does for an exited task's
-    /// (7.0 looks from a kernel worker).
+    /// A thread's exit, alone or in its whole process's exit, leaves its
+    /// waitid requests waiting, as Linux 7.0 does not track them as
+    /// inflight (`execve`, and Linux master's `io_task_group_exiting`,
+    /// cancel them: `io_waitid_remove_all` with `cancel_all`). A child that
+    /// then changes has its task work fail it with ECANCELED, as Linux
+    /// master's `io_waitid_cb` does for an exited task's (7.0 looks from a
+    /// kernel worker).
     #[test]
-    fn a_process_that_exits_cancels_its_waitid_requests_and_a_thread_does_not() {
+    fn an_exit_leaves_its_waitid_requests_waiting() {
         let mut f = fixture();
         let r = ring(&mut f);
-        let (done, _grandchild) = child_waits_and_exits(&mut f, &r, true);
-        assert_eq!(done, [(1, -125)]);
-        let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, false);
-        assert_eq!(done, []);
-        end(&mut grandchild, 0);
-        f.ret(39, &[]);
-        assert_eq!(reap(&mut f, &r), [(1, -125)]);
+        for group in [true, false] {
+            let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, group);
+            assert_eq!(done, []);
+            end(&mut grandchild, 0);
+            f.ret(39, &[]);
+            assert_eq!(reap(&mut f, &r), [(1, -125)]);
+        }
     }
 
     #[test]

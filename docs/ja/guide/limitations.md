@@ -179,7 +179,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   関数がありません。`hostname` と `domainname` をいくつか見張る epoll 自身のポーリングは、
   用意のできたものが 1 つ見つかるまで、記述子の番号の順に見ます。Linux は変わった順に見るので、
   いくつか変わっていると、見たことになるものが違うことがあります。`vm/max_map_count` が縛るのは
-  `mmap`、`shmat`、`brk`、`mprotect`、`pkey_mprotect`、`munmap` だけです。`madvise`、`mlock`、
+  `mmap`、`shmat`、`brk`、`mprotect`、`pkey_mprotect`、`munmap` と、一部の `mremap` だけです。`madvise`、`mlock`、
   `mseal`、`mbind`、`prctl(PR_SET_VMA)`、`userfaultfd` の登録が分ける VMA は、これを超えても
   分けます。Linux の `split_vma` はそれを断ります（`ENOMEM`）。`mremap` の移動は、作るかもしれない
   VMA の余地を先に確かめますが、Linux 7.0 とそれより後のカーネルがどちらも求める分だけです。

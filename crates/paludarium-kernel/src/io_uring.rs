@@ -474,6 +474,9 @@ pub(crate) struct Ring {
     /// submit at once take entries one after another, never the same ones.
     submitting: Mutex<()>,
     state: Mutex<State>,
+    /// How many of its requests live (`ctx->nr_req_allocated`): taken
+    /// from the queue and not yet gone ([`Live`]).
+    live: Arc<std::sync::atomic::AtomicUsize>,
     /// Who its registered buffers charge (`ctx->user`): the user that made
     /// it, unless it had `CAP_IPC_LOCK`.
     charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
@@ -669,6 +672,9 @@ enum Deferred {
     /// `io_waitid_cb`: a waitid request whose child changed looks again
     /// ([`waitid::run`]).
     Waitid(u64),
+    /// `io_req_task_cancel`: a link `IOSQE_IO_DRAIN` held back fails with
+    /// `ECANCELED` ([`cancel_held_back`]).
+    Cancelled(Vec<Request>),
 }
 
 /// The requests of a ring that wait for their files (`ctx->cancel_table`),
@@ -1060,6 +1066,16 @@ struct State {
     /// A request asked to skip its completion: `IOSQE_IO_DRAIN` is
     /// `EOPNOTSUPP` from then on.
     drain_disabled: bool,
+    /// A request with `IOSQE_IO_DRAIN` came (`ctx->drain_active`): every
+    /// link from then on is held back ([`hold_back`]), until one without
+    /// it finds nothing held back and nothing else to wait for.
+    drain_active: bool,
+    /// A request in the middle of a link had `IOSQE_IO_DRAIN`
+    /// (`ctx->drain_next`): its link's first request drains, and so does
+    /// the first request after the link.
+    drain_next: bool,
+    /// The links held back, in the order they came (`ctx->defer_list`).
+    held_back: VecDeque<HeldBack>,
     /// While a submission runs, the completions of its requests, which
     /// Linux posts once it has issued them all (`compl_reqs`,
     /// `io_submit_flush_completions`); a registered file's tag goes in at
@@ -1095,6 +1111,33 @@ struct Request {
     /// (`zc->notif`): its result.
     notif: Option<i32>,
     work: Work,
+    _live: Live,
+}
+
+/// Counts a request among its ring's live requests ([`Ring::live`]) for as
+/// long as it lives.
+struct Live(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Live {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A link `IOSQE_IO_DRAIN` holds back (`struct io_defer_entry`), and the
+/// thread that submitted it, whose task work it goes on as, and that
+/// thread's readiness hub.
+struct HeldBack {
+    chain: Vec<Request>,
+    inbox: Arc<crate::SignalInbox>,
+    hub: Arc<crate::events::ReadinessHub>,
 }
 
 enum Work {
@@ -1386,6 +1429,26 @@ impl Ring {
         next
     }
 
+    /// Lets go of the links held back that may go on now
+    /// (`io_queue_deferred`), in order: the first once no other request
+    /// of the ring lives, and each after it at once while neither it nor
+    /// one before it drains; one that drains waits for every request
+    /// before it, those let go of now too, to be gone.
+    fn release(&self, state: &mut State) -> Vec<HeldBack> {
+        let mut released = Vec::new();
+        let mut drains = false;
+        while let Some(front) = state.held_back.front() {
+            drains |= front.chain[0].flags & IOSQE_IO_DRAIN != 0;
+            let held: usize = state.held_back.iter().map(|h| h.chain.len()).sum();
+            let others = self.live.load(std::sync::atomic::Ordering::SeqCst) != held;
+            if (drains || released.is_empty()) && others {
+                break;
+            }
+            released.extend(state.held_back.pop_front());
+        }
+        released
+    }
+
     /// Tells the registered eventfd (`io_eventfd_signal`), unless the
     /// program set `IORING_CQ_EVENTFD_DISABLED` or it was registered with
     /// `IORING_REGISTER_EVENTFD_ASYNC`. With the completion queue's tail,
@@ -1568,10 +1631,18 @@ impl Ring {
     /// Linux's `io_init_req` and the operation's `prep`: the checks of the
     /// entry, then its operation's own.
     ///
-    /// `too_wide` is a 128-byte operation that has no room ([`submit`]).
-    fn prepare(&self, state: &mut State, sqe: &[u8], too_wide: bool) -> Request {
+    /// `too_wide` is a 128-byte operation that has no room ([`submit`]);
+    /// `head` is the first request of the link it joins, if any.
+    fn prepare(
+        &self,
+        state: &mut State,
+        sqe: &[u8],
+        too_wide: bool,
+        head: Option<&mut Request>,
+    ) -> Request {
         let opcode = sqe[0];
         let flags = sqe[1];
+        let in_link = head.is_some();
         let mut request = Request {
             user_data: u64_at(sqe, 32),
             opcode,
@@ -1581,6 +1652,7 @@ impl Ring {
             credentials: None,
             notif: None,
             work: Work::None,
+            _live: Live::new(&self.live),
         };
         let fail = |mut request: Request, e: Errno| {
             request.failed = Some(e);
@@ -1613,12 +1685,27 @@ impl Ring {
             if flags & IOSQE_CQE_SKIP_SUCCESS != 0 {
                 state.drain_disabled = true;
             }
-            if flags & IOSQE_IO_DRAIN != 0 && state.drain_disabled {
-                return fail(request, EOPNOTSUPP);
+            if flags & IOSQE_IO_DRAIN != 0 {
+                if state.drain_disabled {
+                    return fail(request, EOPNOTSUPP);
+                }
+                // In the middle of a link, the link drains as a whole, and
+                // so does what comes after it.
+                state.drain_active = true;
+                if let Some(head) = head {
+                    head.flags |= IOSQE_IO_DRAIN;
+                    state.drain_next = true;
+                }
             }
         }
         if !self.allows_request(opcode, flags) {
             return fail(request, Errno::EACCES);
+        }
+        // The first request after a link that drained drains too.
+        if state.drain_next && !in_link {
+            state.drain_next = false;
+            state.drain_active = true;
+            request.flags |= IOSQE_IO_DRAIN;
         }
         let transfer = matches!(
             opcode,
@@ -2841,7 +2928,100 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
         ring.complete(notify(done, &head, true));
         return;
     }
+    if ring.state().drain_active {
+        hold_back(c, file, ring, chain);
+        return;
+    }
     issue_link(c, file, ring, chain, Vec::new());
+}
+
+/// Holds a link back while `IOSQE_IO_DRAIN` is in force (`io_drain_req`):
+/// it keeps the thread's credentials of now ([`keep_credentials`]) and
+/// goes last among the links held back, then those that may go on do
+/// ([`Ring::release`]). Once a link without the flag finds none held back
+/// any more, draining ends.
+fn hold_back(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    ring: &Ring,
+    mut chain: Vec<Request>,
+) {
+    let drains = chain[0].flags & IOSQE_IO_DRAIN != 0;
+    if let Some((request, rest)) = chain.split_first_mut() {
+        keep_credentials(c, request, rest);
+    }
+    let released = {
+        let mut state = ring.state();
+        state.held_back.push_back(HeldBack {
+            chain,
+            inbox: Arc::clone(c.inbox),
+            hub: Arc::clone(&c.files.readiness),
+        });
+        let released = ring.release(&mut state);
+        if !drains && state.held_back.is_empty() {
+            state.drain_active = false;
+        }
+        released
+    };
+    go_on(&c.processes.io_uring, file, ring, Some(c.inbox), released);
+}
+
+/// Adds the task work the links let go of go on with
+/// (`io_req_task_queue`), each as task work of the thread that submitted
+/// it, which another thread's work wakes.
+fn go_on(
+    polls: &Polls,
+    file: &Arc<dyn FileHandle>,
+    ring: &Ring,
+    own: Option<&Arc<crate::SignalInbox>>,
+    released: Vec<HeldBack>,
+) {
+    for held in released {
+        let hub = (!own.is_some_and(|own| Arc::ptr_eq(own, &held.inbox))).then_some(&*held.hub);
+        add_work(
+            polls,
+            file,
+            ring,
+            &held.inbox,
+            hub,
+            Deferred::Submit(held.chain, Vec::new()),
+        );
+    }
+}
+
+/// `io_cancel_defer_files` with `cancel_all`, as the thread `inbox`
+/// belongs to calls `execve` or its process exits: on each ring, the links
+/// held back up to the last the thread submitted, those of other threads
+/// before it too, fail with `ECANCELED` as task work of the threads that
+/// submitted them.
+fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
+    for file in live_rings(polls) {
+        let Ok(ring) = downcast(&file) else {
+            continue;
+        };
+        let cut: Vec<HeldBack> = {
+            let mut state = ring.state();
+            let Some(last) = state
+                .held_back
+                .iter()
+                .rposition(|held| Arc::ptr_eq(&held.inbox, inbox))
+            else {
+                continue;
+            };
+            state.held_back.drain(..=last).collect()
+        };
+        for held in cut {
+            let hub = (!Arc::ptr_eq(&held.inbox, inbox)).then_some(&*held.hub);
+            add_work(
+                polls,
+                &file,
+                ring,
+                &held.inbox,
+                hub,
+                Deferred::Cancelled(held.chain),
+            );
+        }
+    }
 }
 
 /// Whether the request before `chain` in its link has a linked timeout
@@ -3163,7 +3343,7 @@ fn run_fallback(polls: &Polls) {
             };
             match ring.try_submitting() {
                 Some(_submitting) => {
-                    run_terminated(polls, ring, work);
+                    run_terminated(polls, &file, ring, work);
                     ran = true;
                 }
                 None => busy.push((weak, work)),
@@ -3346,6 +3526,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
         }
     };
     run_own(c);
+    cancel_held_back(&c.processes.io_uring, c.inbox);
     cancel_task(&c.processes.io_uring, c.inbox);
     timeout::kill(&c.processes.io_uring, c.inbox);
     futex::kill(&c.processes.io_uring, c.inbox);
@@ -3378,7 +3559,7 @@ pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
             && let Ok(ring) = downcast(&file)
         {
             let _submitting = ring.submitting();
-            run_terminated(polls, ring, work);
+            run_terminated(polls, &file, ring, work);
         }
     }
 }
@@ -3390,7 +3571,7 @@ pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
 /// or one that found its file ready with `EFAULT` (`io_req_task_submit`),
 /// and the rest completes as it would. What it leaves runs so too. The
 /// ring's lock is held.
-fn run_terminated(polls: &Polls, ring: &Ring, work: Deferred) {
+fn run_terminated(polls: &Polls, file: &Arc<dyn FileHandle>, ring: &Ring, work: Deferred) {
     let mut pending = vec![work];
     while !pending.is_empty() {
         ring.begin();
@@ -3443,9 +3624,12 @@ fn run_terminated(polls: &Polls, ring: &Ring, work: Deferred) {
                         ring.complete(finish(done, flags, failed, rest));
                     }
                 }
+                Deferred::Cancelled(chain) => fail_request(ring, chain, ECANCELED),
             }
         }
         pending = ring.end();
+        let released = ring.release(&mut ring.state());
+        go_on(polls, file, ring, None, released);
     }
 }
 
@@ -3862,6 +4046,7 @@ fn run_deferred(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wo
                 run_deferred(c, file, ring, work);
             }
         }
+        Deferred::Cancelled(chain) => fail_request(ring, chain, ECANCELED),
     }
 }
 
@@ -3932,6 +4117,9 @@ fn flush_batch(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring) {
     for work in next {
         queue(c, file, ring, work);
     }
+    // Then the links held back that its requests were the last to hold up.
+    let released = ring.release(&mut ring.state());
+    go_on(&c.processes.io_uring, file, ring, Some(c.inbox), released);
 }
 
 /// Whether the thread has task work to run as it returns to its program
@@ -4110,7 +4298,7 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
                 left -= 1;
             }
         }
-        let mut request = ring.prepare(&mut ring.state(), &sqe, too_wide);
+        let mut request = ring.prepare(&mut ring.state(), &sqe, too_wide, chain.first_mut());
         if request.failed.is_none() {
             prepare_memory(c, ring, &mut request, u64_at(&sqe, 16));
         }
@@ -4348,6 +4536,7 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         personalities: Mutex::default(),
         submitting: Mutex::default(),
         state: Mutex::default(),
+        live: Arc::default(),
         charged: (!c.process.credentials.capable(CAP_IPC_LOCK)).then(|| {
             (
                 Arc::clone(&c.processes.secret_pages),

@@ -7923,6 +7923,28 @@ mod io_uring {
         assert_eq!(f.ret(0, &[read, buf, 8]), 2);
     }
 
+    #[test]
+    fn a_process_that_exits_cancels_the_requests_it_drained() {
+        const DRAIN: u8 = 1 << 1;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        let mut drained = nop(2, 0, 0, 0, 0);
+        drained[1] = DRAIN;
+        // Held back behind the parent's poll: the whole process's exit
+        // cancels it (`io_cancel_defer_files`).
+        submit_only(&mut f, &r, &[poll_add(1, read, 1, 0)]);
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &drained, true),
+            [(2, -125)]
+        );
+        // A thread's own exit leaves it held back, until the poll completes;
+        // then it runs as an exited thread's task work (`EFAULT`).
+        assert_eq!(child_submits_and_exits(&mut f, &r, &drained, false), []);
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14)]);
+    }
+
     /// A thread whose call queues an exited thread's work does not wait for
     /// a ring another thread holds, which may wait for a page it is to fill:
     /// Linux's worker runs the work (`io_fallback_req_func`).
@@ -11385,6 +11407,60 @@ mod io_uring {
         f.thread.state.credentials = root.clone();
         assert_eq!(done[0], (3, 1));
         assert!(done[1].0 == 4 && done[1].1 > 0, "{done:?}");
+    }
+
+    #[test]
+    fn a_drain_waits_for_the_requests_before_it_and_holds_back_those_after() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        let tagged = |mut e: [u8; 64], flags: u8| {
+            e[1] = flags;
+            e
+        };
+        // A drained request starts once the poll before it completes, and
+        // the request after it once it completes.
+        let entries = [
+            poll_add(1, read, 1, 0),
+            tagged(nop(2, 0, 0, 0, 0), DRAIN),
+            nop(3, 0, 0, 0, 0),
+        ];
+        submit_only(&mut f, &r, &entries);
+        assert_eq!(reap(&mut f, &r), []);
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, 0), (3, 0)]);
+        assert_eq!(f.ret(0, &[read, DATA + 0x800, 8]), 1);
+        // Draining ends with a request that finds nothing to wait for.
+        assert_eq!(batch(&mut f, &r, &[nop(4, 0, 0, 0, 0)]), [(4, 0)]);
+        submit_only(&mut f, &r, &[poll_add(5, read, 1, 0), nop(6, 0, 0, 0, 0)]);
+        assert_eq!(reap(&mut f, &r), [(6, 0)]);
+        // A drain in the middle of a link drains the link as a whole.
+        let entries = [
+            tagged(nop(7, 0, 0, 0, 0), LINK),
+            tagged(nop(8, 0, 0, 0, 0), DRAIN),
+        ];
+        submit_only(&mut f, &r, &entries);
+        assert_eq!(reap(&mut f, &r), []);
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), [(5, 1), (7, 0), (8, 0)]);
+        assert_eq!(f.ret(0, &[read, DATA + 0x800, 8]), 1);
+        // A request held back keeps the credentials of its submission.
+        f.mem.write(GuestAddr(DATA), b"/a\0").unwrap();
+        let file = f.ret(2, &[DATA, 0o102, 0o600]);
+        assert_eq!(f.ret(3, &[file]), 0);
+        let root = f.thread.state.credentials.clone();
+        let mut open = tagged(fs(18, -100, 0, DATA, 0, 0), DRAIN);
+        open[32..40].copy_from_slice(&10_u64.to_le_bytes());
+        submit_only(&mut f, &r, &[poll_add(9, read, 1, 0), open]);
+        f.thread.state.credentials.fsuid = 1000;
+        f.thread.state.credentials.effective = 0;
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        let done = reap(&mut f, &r);
+        f.thread.state.credentials = root;
+        assert_eq!(done[0], (9, 1));
+        assert!(done[1].0 == 10 && done[1].1 > 0, "{done:?}");
     }
 
     /// Submits `entries` at once with no wait.

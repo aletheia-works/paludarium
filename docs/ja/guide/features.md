@@ -1851,7 +1851,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   でも同じです。`RWF_NOWAIT` なら代わりに `EAGAIN` で終わります。`FMODE_NOWAIT` を持たない
   疑似端末は先にポーリングされ、端末の準備ができていなければ読み書きは待ちます
   （`io_file_supports_nowait`）。カノニカルモードの読み出しは 1 行そろうまで待ちます。
-  `O_NONBLOCK` ならすぐに `EAGAIN` で終わり（`REQ_F_NOWAIT`）、`RWF_NOWAIT` は `EOPNOTSUPP` です。
+  ポーリングがエラーかハングアップだけを返すときは転送を進めるので、スレーブが閉じた後の
+  マスターの読み出しは `EIO` で終わります。
+  `O_NONBLOCK` でも待つのは変わらず（`io_file_get_flags`）、`RWF_NOWAIT` は `EOPNOTSUPP` です。
   待つ転送のリンクの残りはそれを待ちます。
   どの転送でも、求めたより少ないバイトしか動かさなければ、完了はその数でもリンクを失敗させます
   （`__io_complete_rw_common`）。

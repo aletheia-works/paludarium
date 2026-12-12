@@ -2319,13 +2319,12 @@ const POLL_UNMASK: u32 = 0x8 | 0x10 | 0x20 | 0x2000;
 /// (`io_queue_async` arming a poll): `EAGAIN` from a file that can be
 /// polled, such as a pipe, a socket, an eventfd or a pseudo-terminal, unless
 /// it asked for `RWF_NOWAIT` (`REQ_F_NOWAIT`). `O_NONBLOCK` does not stop
-/// it for a file that supports `FMODE_NOWAIT` (`REQ_F_SUPPORT_NOWAIT`), as
-/// every such file but a pseudo-terminal does.
+/// it: it makes any file `REQ_F_SUPPORT_NOWAIT` (`io_file_get_flags`), so
+/// `io_rw_init_file` never sets `REQ_F_NOWAIT` for it.
 fn waits_for(transfer: &Transfer, file: &Arc<dyn FileHandle>, result: &Result<u64, Errno>) -> bool {
     *result == Err(Errno::EAGAIN)
         && transfer.rw_flags & RWF_NOWAIT == 0
         && !crate::files::aio_positioned(file)
-        && !crate::pty::nonblocking(file)
         && file.readiness().is_ok()
 }
 
@@ -2352,7 +2351,9 @@ fn issue(
     }
     // A pseudo-terminal, without `FMODE_NOWAIT`, is polled first: the
     // transfer waits for it unless it is ready (`io_file_supports_nowait`),
-    // and then runs as its read or write does.
+    // and then runs as its read or write does. With `O_NONBLOCK` Linux
+    // skips the poll (`REQ_F_SUPPORT_NOWAIT`), and the transfer's own
+    // `EAGAIN` makes it wait just the same.
     if crate::pty::ready_to_try(file, transfer.write) == Some(false) {
         return Err(Errno::EAGAIN);
     }

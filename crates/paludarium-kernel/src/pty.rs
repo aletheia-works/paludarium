@@ -1637,18 +1637,16 @@ impl Side<'_> {
 /// Whether io_uring's try of a transfer of a pseudo-terminal's `file` that
 /// may not wait goes on: a terminal has no `FMODE_NOWAIT`, so the try first
 /// polls it for `EPOLLIN`, or `EPOLLOUT` to `write`, and gives `EAGAIN`
-/// without it (`io_file_supports_nowait`). `None` for any other file.
+/// without it (`io_file_supports_nowait`). A poll that reports only
+/// `EPOLLERR`, `EPOLLHUP`, `EPOLLNVAL` or `EPOLLRDHUP` (`IO_POLL_UNMASK`),
+/// as a master's whose slave closed, wakes the request's poll at once each
+/// time it is armed, until its `APOLL_MAX_RETRY` tries are spent and io-wq
+/// issues it blocking: it goes on, and ends as a plain transfer would.
+/// `None` for any other file.
 pub(crate) fn ready_to_try(file: &Arc<dyn FileHandle>, write: bool) -> Option<bool> {
     side(file)?;
-    let wanted = if write { OUT } else { IN };
+    let wanted = (if write { OUT } else { IN }) | 0x8 | 0x10 | 0x20 | 0x2000;
     Some(file.readiness().is_ok_and(|(mask, ..)| mask & wanted != 0))
-}
-
-/// Whether `file` is a pseudo-terminal's that does not block, whose
-/// io_uring transfers, as for a file without `FMODE_NOWAIT`, do not wait
-/// for it (`REQ_F_NOWAIT`, `io_rw_init_file`).
-pub(crate) fn nonblocking(file: &Arc<dyn FileHandle>) -> bool {
-    side(file).is_some_and(|side| side.flags() & NONBLOCK != 0)
 }
 
 /// Whether `file` is a pseudo-terminal's, which has `fasync`.

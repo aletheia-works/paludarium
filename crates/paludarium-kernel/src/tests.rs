@@ -10405,14 +10405,24 @@ mod io_uring {
         submit_only(&mut f, &r, &[rw(WRITE, slave, HERE, text, 1)]);
         assert_eq!(reap(&mut f, &r), [(1, 1)]);
         assert_eq!(f.ret(0, &[master, buf, 8]), 1);
-        // RWF_NOWAIT is refused; O_NONBLOCK ends at once.
+        // RWF_NOWAIT is refused; with O_NONBLOCK a read still waits.
         let mut nowait = rw(READ, master, HERE, buf, 8);
         nowait[28..32].copy_from_slice(&8u32.to_le_bytes());
         submit_only(&mut f, &r, &[nowait]);
         assert_eq!(reap(&mut f, &r), [(1, -95)]);
         assert_eq!(f.ret(72, &[master, 4, 0o4000]), 0);
         submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
-        assert_eq!(reap(&mut f, &r), [(1, -11)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"z").unwrap();
+        assert_eq!(f.ret(1, &[slave, text, 1]), 1);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        // A master whose slave closed polls as HUP alone, and its read
+        // ends with EIO rather than waiting.
+        assert_eq!(f.ret(72, &[master, 4, 0]), 0);
+        assert_eq!(f.ret(3, &[slave]), 0);
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), [(1, -5)]);
     }
 
     #[test]

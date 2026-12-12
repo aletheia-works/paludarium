@@ -124,6 +124,7 @@ static void wait_one(struct ring *r) {
 
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "uring-pty")) return 99;
+    setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(20);
     struct ring r;
     if (setup(&r)) return 82;
@@ -154,14 +155,24 @@ int main(int argc, char **argv) {
     /* RWF_NOWAIT is refused, as for preadv2. */
     submit(&r, "nowait", transfer(IORING_OP_READ, master, buf, sizeof buf, 3, RWF_NOWAIT));
 
-    /* O_NONBLOCK ends a read at once. */
+    /* O_NONBLOCK does not stop a read from waiting (io_file_get_flags). */
     int flags = fcntl(master, F_GETFL);
     if (fcntl(master, F_SETFL, flags | O_NONBLOCK)) return 90;
     submit(&r, "nonblock", transfer(IORING_OP_READ, master, buf, sizeof buf, 4, 0));
+    if (write(slave, "z", 1) != 1) return 93;
+    wait_one(&r);
     if (fcntl(master, F_SETFL, flags)) return 91;
 
     /* The slave's write has room, and its bytes reach the master. */
     submit(&r, "slave-write", transfer(IORING_OP_WRITE, slave, "x", 1, 5, 0));
     printf("  master=%ld\n", (long)read(master, buf, sizeof buf));
+
+    /* A master whose slave closed polls as HUP alone, and its read ends
+       with EIO. Linux reaches it through io-wq once the poll's retries are
+       spent, so the row waits rather than reaping at once. */
+    if (close(slave)) return 92;
+    push(&r, transfer(IORING_OP_READ, master, buf, sizeof buf, 6, 0));
+    printf("hung-up submitted=%ld\n", enter(&r, 1, 1));
+    reap(&r, "  then");
     return 0;
 }

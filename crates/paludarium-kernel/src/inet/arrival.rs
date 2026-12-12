@@ -60,8 +60,9 @@ pub(super) struct Sent {
     /// (`skb_set_owner_w`), else for IPv6 the flow's hash, which the auto
     /// flow label takes (`ip6_make_flowlabel`), else 0.
     pub(super) hash: u32,
-    /// Whether it carries the auto flow label of its hash (IPv6's
-    /// `auto_flowlabels` of 1 or 3, `ip6_make_flowlabel`), else none.
+    /// Whether it carries the auto flow label of its hash, as IPv6's
+    /// `auto_flowlabels` and its socket's `IPV6_AUTOFLOWLABEL` say
+    /// (`ip6_make_flowlabel`), else none.
     pub(super) labelled: bool,
     /// `sk_priority`.
     pub(super) priority: u32,
@@ -541,19 +542,20 @@ impl Listening {
 }
 
 impl super::Network {
-    /// Whether the packets that come `way` carry an auto flow label, as
-    /// the namespace they come from has `auto_flowlabels`
-    /// ([`super::Network::auto_labels`]): this one through the loopback,
-    /// else the one of the veth end's peer.
-    pub(super) fn labelled_from(&self, way: Way) -> bool {
+    /// Whether the packets that come `way` from a socket whose
+    /// `IPV6_AUTOFLOWLABEL` is `own` carry an auto flow label, as the
+    /// namespace they come from has `auto_flowlabels`
+    /// ([`super::Network::labels`]): this one through the loopback, else
+    /// the one of the veth end's peer.
+    pub(super) fn labelled_from(&self, way: Way, own: Option<bool>) -> bool {
         let Way::Veth { index, .. } = way else {
-            return self.auto_labels();
+            return self.labels(own);
         };
         self.devices()
             .by_index(index.cast_signed())
             .and_then(|d| d.veth.as_ref()?.peer.clone())
             .and_then(|peer| peer.network.upgrade())
-            .map_or_else(|| self.auto_labels(), |peer| peer.auto_labels())
+            .map_or_else(|| self.labels(own), |peer| peer.labels(own))
     }
     /// The Ethernet address and MTU of the peer of its veth end `index`.
     fn peer_link(&self, index: i32) -> ([u8; 6], usize) {

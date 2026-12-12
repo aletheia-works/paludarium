@@ -2005,11 +2005,24 @@ impl Network {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
-    /// Whether a socket's IPv6 packets carry an auto flow label: where
-    /// `auto_flowlabels` is 1 or 3, as a socket that has not set
-    /// `IPV6_AUTOFLOWLABEL` takes it (`ip6_default_np_autolabel`).
-    fn auto_labels(&self) -> bool {
-        matches!(self.addresses().auto_flowlabels6, 1 | 3)
+    /// The `IPV6_AUTOFLOWLABEL` of a socket that has set it to `own`, or
+    /// none: while none, on where `auto_flowlabels` is 1 or 3
+    /// (`ip6_default_np_autolabel`).
+    fn auto_label(&self, own: Option<bool>) -> bool {
+        let sysctl = self.addresses().auto_flowlabels6;
+        own.unwrap_or(matches!(sysctl, 1 | 3))
+    }
+    /// Whether the IPv6 packets of a socket whose `IPV6_AUTOFLOWLABEL` is
+    /// `own` carry an auto flow label: never where `auto_flowlabels` is 0,
+    /// always where it is 3, else as the socket's [`Self::auto_label`]
+    /// (`ip6_make_flowlabel`).
+    fn labels(&self, own: Option<bool>) -> bool {
+        let sysctl = self.addresses().auto_flowlabels6;
+        match sysctl {
+            0 => false,
+            3 => true,
+            _ => own.unwrap_or(sysctl == 1),
+        }
     }
     /// The loopback's addresses at the host's monotonic `now`, which a
     /// socket uses: what has run out by then goes first, as Linux's work
@@ -3059,6 +3072,11 @@ struct Options {
     /// pending error of a socket not connected too.
     receive_errors: bool,
     receive_errors6: bool,
+    /// `IPV6_AUTOFLOWLABEL`, once set (`autoflowlabel_set`): whether what
+    /// the socket sends to an IPv6 address carries an auto flow label;
+    /// while none, as the namespace's `auto_flowlabels` says
+    /// ([`Network::labels`]).
+    auto_label: Option<bool>,
 }
 impl Options {
     /// The device a datagram to the IPv6 address `to` goes out through, of
@@ -3134,6 +3152,7 @@ impl Default for Options {
             receive_destination6: false,
             receive_errors: false,
             receive_errors6: false,
+            auto_label: None,
         }
     }
 }
@@ -4863,7 +4882,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        sent.labelled = self.network.auto_labels();
+        sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out, metric);
         // sendmsg's control messages over the socket's own.
         let v6 = to.is_ipv6();
@@ -5411,7 +5430,7 @@ impl InetSocket {
         // with its next try.
         let (answered, names) = client.map_or((true, None), |client| {
             let s = client.lock();
-            let answered = client.answer_kept(&s, (from, to), theirs.receive_buffer);
+            let answered = client.answer_kept(&s, (from, to), &theirs);
             (answered, s.names)
         });
         let mut state = listener.lock();
@@ -5630,7 +5649,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        sent.labelled = self.network.labelled_from(way);
+        sent.labelled = self.network.labelled_from(way, None);
         let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
         let wscale = window.2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
@@ -5680,9 +5699,14 @@ impl InetSocket {
         }
     }
     /// Whether this connecting socket's filter keeps the SYN-ACK that comes
-    /// from `to` to it at `from`, from a listener of receive buffer
-    /// `rcvbuf`; `s` is its state.
-    fn answer_kept(&self, s: &State, (from, to): (SocketAddr, SocketAddr), rcvbuf: i32) -> bool {
+    /// from `to` to it at `from`, from a listener of options `theirs`;
+    /// `s` is its state.
+    fn answer_kept(
+        &self,
+        s: &State,
+        (from, to): (SocketAddr, SocketAddr),
+        theirs: &Options,
+    ) -> bool {
         let (Some(filter), Some(names)) = (&s.filtering.filter, s.names) else {
             return true;
         };
@@ -5693,8 +5717,8 @@ impl InetSocket {
         let way = self.network.way(from.ip(), to, self.now());
         let hash = u32::from_le_bytes(self.random()).max(1);
         let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
-        sent.labelled = self.network.labelled_from(way);
-        let window = arrival::syn_window(rcvbuf, way, from.is_ipv4());
+        sent.labelled = self.network.labelled_from(way, theirs.auto_label);
+        let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
@@ -5764,7 +5788,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        sent.labelled = self.network.auto_labels();
+        sent.labelled = self.network.labels(options.auto_label);
         let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
@@ -5991,7 +6015,7 @@ impl InetSocket {
         // SYN it drops is tried again as one a full queue dropped; so is one
         // whose answer the client's filter drops.
         let taken = kept && listen.has_room();
-        let arrived = taken && self.answer_kept(s, (from, to), theirs.receive_buffer);
+        let arrived = taken && self.answer_kept(s, (from, to), &theirs);
         let mut open = false;
         if arrived {
             // The listener's answer goes back out through the loopback.
@@ -8107,6 +8131,12 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 options.multicast_all6 = value != 0;
             }
         }
+        // `IPV6_AUTOFLOWLABEL`, of any length: of fewer bytes than an
+        // `int`, or of none, it is 0.
+        (41, 70) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            socket.options().auto_label = Some(value != 0);
+        }
         // `IPV6_ADD_MEMBERSHIP` and `IPV6_DROP_MEMBERSHIP`: an `ipv6_mreq`
         // (`EINVAL` for less), not of TCP (`EPROTO`).
         (41, 20 | 21) if socket.family == Family::V6 => {
@@ -8636,6 +8666,10 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (41, 18) if socket.family == Family::V6 => i32::from(options.multicast_hops),
                 (41, 19) if socket.family == Family::V6 => i32::from(options.multicast_loop6),
                 (41, 29) if socket.family == Family::V6 => i32::from(options.multicast_all6),
+                // `IPV6_AUTOFLOWLABEL`: while unset, as `auto_flowlabels`.
+                (41, 70) if socket.family == Family::V6 => {
+                    i32::from(socket.network.auto_label(options.auto_label))
+                }
                 (41, 76) if socket.family == Family::V6 => {
                     i32::from_le_bytes(options.unicast_device.to_be_bytes())
                 }
@@ -9445,6 +9479,32 @@ mod tests {
         assert_eq!((s.errors.len(), s.rmem), (0, 0));
         // An empty buffer takes none that fills it.
         assert!(!queue_error(&mut s, &options, error(4608)));
+    }
+
+    #[test]
+    fn a_socket_takes_auto_flow_labels_as_linux_does() {
+        let network = Network::new(NetworkPolicy::default());
+        // By `auto_flowlabels` 0 to 3: what a socket that has not set
+        // `IPV6_AUTOFLOWLABEL` reads of it, and whether its packets, one
+        // that set it to 1 and one that set it to 0 carry a label.
+        let rows = [
+            (0, false, [false, false, false]),
+            (1, true, [true, true, false]),
+            (2, false, [false, true, false]),
+            (3, true, [true, true, true]),
+        ];
+        for (sysctl, unset, labelled) in rows {
+            network.addresses().auto_flowlabels6 = sysctl;
+            assert_eq!(network.auto_label(None), unset, "{sysctl}");
+            assert!(network.auto_label(Some(true)), "{sysctl}");
+            assert!(!network.auto_label(Some(false)), "{sysctl}");
+            let got = [None, Some(true), Some(false)].map(|own| network.labels(own));
+            assert_eq!(got, labelled, "{sysctl}");
+            assert_eq!(
+                network.labelled_from(arrival::Way::Loopback, None),
+                labelled[0]
+            );
+        }
     }
 
     #[test]

@@ -986,6 +986,142 @@ static int recverr_rcvbuf_rows(void) {
     return 0;
 }
 
+/* IPV6_AUTOFLOWLABEL (70): whether an IPv6 socket's packets carry an auto
+   flow label. While unset it reads as net.ipv6.auto_flowlabels says, 1 at 1
+   and 3 (ip6_default_np_autolabel); of any length, it sets 0 from fewer
+   bytes than an int's or none (do_ipv6_setsockopt). A packet carries the
+   label never at 0, always at 3, else as the socket's option
+   (ip6_make_flowlabel); an accepted socket has its listener's. The labels
+   are random, so only whether a datagram has one is printed: a classic
+   filter on the receiver reads it in the IPv6 header (SKF_NET_OFF) and
+   keeps one byte of a labelled datagram's two. The sysctl is written only
+   in the namespace this case makes. */
+#define IPV6_AUTOFLOWLABEL_ 70
+struct sf {
+    unsigned short code;
+    unsigned char jt, jf;
+    unsigned k;
+};
+struct fprog {
+    unsigned short len;
+    const struct sf *filter;
+};
+static long flowlabels(int value) {
+    int fd = open("/proc/sys/net/ipv6/auto_flowlabels", O_WRONLY);
+    if (fd < 0) return -errno;
+    char text[4];
+    int n = snprintf(text, sizeof text, "%d\n", value);
+    long r = result(write(fd, text, (size_t)n));
+    close(fd);
+    return r;
+}
+/* Whether the datagram `s` sends to `r` has a flow label: 1 or 0, else the
+   error. */
+static long labelled(int s, int r) {
+    struct sockaddr_in6 at;
+    socklen_t alen = sizeof at;
+    getsockname(r, (struct sockaddr *)&at, &alen);
+    long sent = result(sendto(s, "ab", 2, 0, (struct sockaddr *)&at, alen));
+    if (sent < 0) return sent;
+    char b[4];
+    long n = result(recv(r, b, sizeof b, MSG_DONTWAIT));
+    return n == 1 ? 1 : n == 2 ? 0 : n < 0 ? n : 100 + n;
+}
+static void sized_label(int s, const void *value, socklen_t len, const char *label) {
+    long set = result(setsockopt(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, value, len));
+    printf("  %s: set=%ld get=%d\n", label, set, got(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+}
+static int accepted(int listener) {
+    struct sockaddr_in6 at;
+    socklen_t alen = sizeof at;
+    getsockname(listener, (struct sockaddr *)&at, &alen);
+    int c = socket(AF_INET6, SOCK_STREAM, 0);
+    connect(c, (struct sockaddr *)&at, alen);
+    int a = accept(listener, NULL, NULL);
+    close(c);
+    return a;
+}
+static int autoflowlabel_rows(void) {
+    long unshared = result(unshare(CLONE_NEWNET));
+    printf("unshare=%ld\n", unshared);
+    /* Never the sysctl of the namespace it started in. */
+    if (unshared < 0) return 0;
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    long v4 = result(setsockopt(u, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &(int){1}, sizeof(int)));
+    printf("IPv4: set=%ld get=%d\n", v4, got(u, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+    close(u);
+
+    int r = bound(AF_INET6, "::1");
+    struct sf f[] = {{0x20, 0, 0, (unsigned)-0x100000},
+                     {0x54, 0, 0, 0xfffff},
+                     {0x15, 1, 0, 0},
+                     {0x06, 0, 0, 9},
+                     {0x06, 0, 0, 0xffff}};
+    struct fprog p = {5, f};
+    printf("filter=%ld\n", result(setsockopt(r, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof p)));
+    int one = 1, zero = 0;
+    for (int v = 0; v <= 3; v++) {
+        printf("auto_flowlabels=%d: write=%ld\n", v, flowlabels(v));
+        int s = socket(AF_INET6, SOCK_DGRAM, 0);
+        int value = got(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_);
+        printf("  unset: get=%d labelled=%ld\n", value, labelled(s, r));
+        long set = result(setsockopt(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &one, sizeof one));
+        value = got(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_);
+        printf("  1: set=%ld get=%d labelled=%ld\n", set, value, labelled(s, r));
+        set = result(setsockopt(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &zero, sizeof zero));
+        value = got(s, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_);
+        printf("  0: set=%ld get=%d labelled=%ld\n", set, value, labelled(s, r));
+        close(s);
+    }
+
+    printf("sizes, at 1: write=%ld\n", flowlabels(1));
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    unsigned char bytes[8] = {1, 1, 1, 1, 0, 0, 0, 0};
+    sized_label(s, bytes, 8, "8 bytes of 1");
+    sized_label(s, bytes, 3, "3 bytes");
+    sized_label(s, bytes, 4, "4 bytes of 1");
+    sized_label(s, bytes, 1, "1 byte");
+    sized_label(s, bytes, 4, "4 bytes of 1");
+    sized_label(s, NULL, 4, "none, 4 bytes");
+    sized_label(s, bytes, 4, "4 bytes of 1");
+    sized_label(s, bytes, 0, "0 bytes");
+    sized_label(s, bytes, 4, "4 bytes of 1");
+    sized_label(s, bytes, (socklen_t)-1, "-1 bytes");
+    sized_label(s, (const void *)8, 4, "unreadable");
+    close(s);
+
+    printf("stream\n");
+    int l = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    bind(l, (struct sockaddr *)&any, sizeof any);
+    listen(l, 4);
+    int a = accepted(l);
+    printf("  unset listener's: get=%d\n", got(a, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+    long wrote = flowlabels(2);
+    printf("  at 2: write=%ld get=%d\n", wrote, got(a, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+    printf("  listener 1: set=%ld\n",
+           result(setsockopt(l, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &one, sizeof one)));
+    int b = accepted(l);
+    printf("  its: get=%d\n", got(b, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+    wrote = flowlabels(1);
+    printf("  at 1: write=%ld listener 0: set=%ld\n", wrote,
+           result(setsockopt(l, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &zero, sizeof zero)));
+    int c = accepted(l);
+    int its = got(c, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_);
+    printf("  its: get=%d, the first's: get=%d\n", its, got(a, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_));
+    close(a);
+    close(b);
+    close(c);
+    close(l);
+    close(r);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -994,6 +1130,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
     if (!strcmp(argv[1], "ip-recverr-rcvbuf")) return recverr_rcvbuf_rows();
+    if (!strcmp(argv[1], "ip-autoflowlabel")) return autoflowlabel_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

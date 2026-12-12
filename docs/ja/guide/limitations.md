@@ -1396,8 +1396,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引き直すとほかのホップに移ります（`ip6_ecmp_set_mp_hash`、`sk_rethink_txhash`）。
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
   ソケットは自分のフローラベルを設定できず（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
-  `ENOPROTOOPT`）、自動のものを付けるかも選べない（`IPV6_AUTOFLOWLABEL`）ので、
-  `net.ipv6.auto_flowlabels` が 2 のときはどれも付けません。まだ自分のポートのない接続は、
+  `ENOPROTOOPT`）、connect したソケットのフィルターが見るセグメントは、送ったソケットの設定によらず、
+  その名前空間の `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じく自動のものを持ちます。
+  まだ自分のポートのない接続は、
   Linux と同じく乱数の
   送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ
   ものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、

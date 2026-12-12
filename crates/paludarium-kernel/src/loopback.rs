@@ -125,13 +125,14 @@ pub(crate) struct Names {
     pub(crate) first: [u32; 2],
     pub(crate) stamps: [u32; 2],
 }
-/// What a side's segments go with, which a filter sees: its `SO_PRIORITY`
-/// and `IP_TOS`, the owner and group of the socket, and its
+/// What a side's segments go with, which a filter sees: its `SO_PRIORITY`,
+/// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket, and its
 /// `IPV6_AUTOFLOWLABEL` once set.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Sender {
     pub(crate) priority: u32,
     pub(crate) tos: u8,
+    pub(crate) tclass: u8,
     pub(crate) ids: (u32, u32),
     pub(crate) auto_label: Option<bool>,
 }

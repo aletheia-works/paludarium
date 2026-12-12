@@ -71,8 +71,8 @@ pub(super) struct Sent {
     pub(super) ids: (u32, u32),
     /// Its time to live, or hop limit.
     pub(super) ttl: u8,
-    /// An IPv6 packet's traffic class: 0, or what `IPV6_TCLASS` gave
-    /// sendmsg (an IPv4 one's is [`Self::tos`]).
+    /// An IPv6 packet's traffic class: its socket's `IPV6_TCLASS`, or what
+    /// that control message gave sendmsg (an IPv4 one's is [`Self::tos`]).
     pub(super) tclass: u8,
 }
 
@@ -439,6 +439,7 @@ impl Tap for Listening {
             let sender = link.sender(self.from);
             sent.priority = sender.priority;
             sent.tos = sender.tos;
+            sent.tclass = sender.tclass;
             sent.ids = sender.ids;
             // The sending socket's auto flow label, as its namespace's
             // `auto_flowlabels` is now (`ip6_xmit`, `ip6_make_flowlabel`).

@@ -1615,7 +1615,7 @@ verified.
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_MINTTL`, `IP_RECVOPTS`, `IPV6_TCLASS` and every UDP one. A
+  `IP_MINTTL`, `IP_RECVOPTS` and every UDP one. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
@@ -1739,11 +1739,11 @@ verified.
   `sk_rethink_txhash`), but here a connection's path is settled as it
   opens, so a hop whose answers do not come back fails it. A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
-  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of its own yet hashes a random source
-  port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
-  in each of its lookups, where Linux's IPv4 one draws a new one at each
-  (`ip_route_connect`, `ip_route_newports`); IPv6's looks its route up
-  once (`tcp_v6_connect`). A UDP
+  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
+  its own yet hashes a random source port, as on Linux
+  (`FLOWI_FLAG_ANY_SPORT`): one in each of its lookups, where Linux's IPv4
+  one draws a new one at each (`ip_route_connect`, `ip_route_newports`);
+  IPv6's looks its route up once (`tcp_v6_connect`). A UDP
   connect whose route fails puts the socket's device back, as Linux
   master does since "ipv6: fix device binding after failed datagram
   connect"; a CI kernel without that fix keeps the device the scope ID

@@ -1167,6 +1167,150 @@ static int autoflowlabel_rows(void) {
     return 0;
 }
 
+/* ip-tclass: IPV6_TCLASS (do_ipv6_setsockopt), in a network namespace of
+   its own (so as root): an int from -1, which is 0, to 0xff, else EINVAL,
+   as is one of fewer bytes; a stream socket keeps its own two bits of ECN.
+   A datagram goes with it unless a control message gives another
+   (ipcm6_init_sk), which IPV6_RECVTCLASS shows; and a connected socket's
+   filter sees its peer's segments go with the peer's, set once connected
+   (ip6_xmit). */
+static void tclass_set(int s, int value, socklen_t len, const char *label) {
+    long set = result(setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &value, len));
+    printf("  %s: set=%ld get=%d\n", label, set, got(s, IPPROTO_IPV6, IPV6_TCLASS));
+}
+/* The traffic classes NETLINK_SOCK_DIAG gives (INET_DIAG_TCLASS) of the
+   namespace's IPv6 UDP sockets, sorted. */
+static int by_value(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static void diag_tclass(const char *label) {
+    int nl = socket(AF_NETLINK, SOCK_DGRAM, 4);
+    struct {
+        unsigned len;
+        unsigned short type, flags;
+        unsigned seq, pid;
+        unsigned char family, protocol, ext, pad;
+        unsigned states;
+        unsigned char id[48];
+    } q = {.len = sizeof q, .type = 20, .flags = 1 | 0x300, .seq = 1,
+           .family = AF_INET6, .protocol = IPPROTO_UDP, .ext = 1 << 5, .states = ~0u};
+    struct {
+        unsigned short family, pad;
+        unsigned pid, groups;
+    } kernel = {.family = AF_NETLINK};
+    long sent = result(sendto(nl, &q, sizeof q, 0, (struct sockaddr *)&kernel, sizeof kernel));
+    printf("  %s: send=%ld", label, sent);
+    static unsigned char buf[16384];
+    int classes[16], count = 0;
+    for (int done = 0; !done && sent > 0;) {
+        struct pollfd p = {nl, POLLIN, 0};
+        long n = poll(&p, 1, 2000) > 0 ? recv(nl, buf, sizeof buf, 0) : -1;
+        if (n <= 0) {
+            printf(" no answer");
+            break;
+        }
+        for (long at = 0; at + 16 <= n && !done;) {
+            unsigned len, alen;
+            unsigned short type, atype;
+            memcpy(&len, buf + at, 4);
+            memcpy(&type, buf + at + 4, 2);
+            if (len < 16 || at + len > n) break;
+            if (type == 2 || type == 3) {
+                done = 1;
+                break;
+            }
+            /* After inet_diag_msg (72 bytes), its attributes. */
+            for (unsigned a = 16 + 72; a + 4 <= len; a += (alen + 3) & ~3u) {
+                memcpy(&alen, buf + at + a, 2);
+                alen &= 0xffff;
+                memcpy(&atype, buf + at + a + 2, 2);
+                if (alen < 4) break;
+                if (atype == 6 && count < 16) classes[count++] = buf[at + a + 4];
+            }
+            at += (len + 3) & ~3u;
+        }
+    }
+    qsort(classes, (size_t)count, sizeof classes[0], by_value);
+    for (int i = 0; i < count; i++) printf(" tclass=%#x", classes[i]);
+    printf("\n");
+    close(nl);
+}
+static int tclass_rows(void) {
+    long unshared = result(unshare(CLONE_NEWNET));
+    printf("unshare=%ld\n", unshared);
+    if (unshared < 0) return 0;
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    const int types[] = {SOCK_DGRAM, SOCK_STREAM};
+    for (int t = 0; t < 2; t++) {
+        printf("%s\n", t ? "stream" : "datagram");
+        int s = socket(AF_INET6, types[t], 0);
+        printf("  unset: get=%d\n", got(s, IPPROTO_IPV6, IPV6_TCLASS));
+        tclass_set(s, 0x1f, sizeof(int), "0x1f");
+        tclass_set(s, 0xff, sizeof(int), "0xff");
+        tclass_set(s, 0x100, sizeof(int), "0x100");
+        tclass_set(s, -2, sizeof(int), "-2");
+        tclass_set(s, 0x28, 3, "0x28 in 3 bytes");
+        tclass_set(s, -1, sizeof(int), "-1");
+        tclass_set(s, 0x28, sizeof(int), "0x28");
+        close(s);
+    }
+
+    printf("datagrams\n");
+    int r = bound(AF_INET6, "::1");
+    int one = 1;
+    setsockopt(r, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
+    int s = bound(AF_INET6, "::1");
+    received(s, r, 64, "unset");
+    tclass_set(s, 0xb8, sizeof(int), "0xb8");
+    received(s, r, 64, "0xb8");
+    diag_tclass("diag");
+    close(s);
+    close(r);
+
+    /* Drops a segment whose traffic class is not 0xb8. */
+    printf("segments\n");
+    const struct sf only[] = {{0x20, 0, 0, (unsigned)-0x100000},
+                              {0x54, 0, 0, 0x0ff00000},
+                              {0x15, 0, 1, 0x0b800000},
+                              {0x06, 0, 0, 0xffff},
+                              {0x06, 0, 0, 0}};
+    const int classes[] = {-1, 0xb8, 0x28};
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    for (int i = 0; i < 3; i++) {
+        int listener = socket(AF_INET6, SOCK_STREAM, 0);
+        bind(listener, (struct sockaddr *)&any, sizeof any);
+        listen(listener, 1);
+        struct sockaddr_in6 at;
+        socklen_t alen = sizeof at;
+        getsockname(listener, (struct sockaddr *)&at, &alen);
+        int sender = socket(AF_INET6, SOCK_STREAM, 0);
+        long connected = result(connect(sender, (struct sockaddr *)&at, alen));
+        int receiver = accept(listener, NULL, NULL);
+        struct fprog fp = {5, only};
+        long attached = result(setsockopt(receiver, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof fp));
+        long set = 0;
+        if (classes[i] >= 0)
+            set = result(setsockopt(sender, IPPROTO_IPV6, IPV6_TCLASS, &classes[i],
+                                    sizeof classes[i]));
+        long written = result(write(sender, "x", 1));
+        struct pollfd p = {receiver, POLLIN, 0};
+        int ready = poll(&p, 1, 2000);
+        char byte;
+        long n = ready > 0 ? result(recv(receiver, &byte, 1, MSG_DONTWAIT)) : 0;
+        printf("  class %#x: connect=%ld filter=%ld set=%ld sent=%ld %s\n", classes[i],
+               connected, attached, set, written, n == 1 ? "got" : "none");
+        close(sender);
+        close(receiver);
+        close(listener);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1176,6 +1320,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
     if (!strcmp(argv[1], "ip-recverr-rcvbuf")) return recverr_rcvbuf_rows();
     if (!strcmp(argv[1], "ip-autoflowlabel")) return autoflowlabel_rows();
+    if (!strcmp(argv[1], "ip-tclass")) return tclass_rows();
     if (strcmp(argv[1], "ip-options")) return 99;
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     options(AF_INET, SOCK_DGRAM, "IPv4 datagram");

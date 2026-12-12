@@ -611,6 +611,8 @@ mod linux {
         // Makes a network namespace (so as root), whose ICMP credits it has
         // alone.
         ip_recverr_rcvbuf => ("ip-recverr-rcvbuf", "ip-options", root),
+        // Makes a network namespace (so as root) for its connections.
+        ip_tclass => ("ip-tclass", "ip-options", root),
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),

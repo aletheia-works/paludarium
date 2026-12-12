@@ -1307,7 +1307,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_MINTTL`、`IP_RECVOPTS`、`IPV6_TCLASS`、UDP のものすべてなど）です。
+  オプション（`IP_MINTTL`、`IP_RECVOPTS`、UDP のものすべてなど）です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK`、
@@ -1413,11 +1413,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引き直すとほかのホップに移ります（`ip6_ecmp_set_mp_hash`、`sk_rethink_txhash`）。
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
   ソケットは自分のフローラベルを設定できません（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
-  `ENOPROTOOPT`）。
-  まだ自分のポートのない接続は、
-  Linux と同じく乱数の
-  送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ
-  ものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
+  `ENOPROTOOPT`）。まだ自分のポートのない接続は、Linux と同じく乱数の送り元ポートを
+  ハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
   `ip_route_newports`）。IPv6 は経路を一度だけ引きます（`tcp_v6_connect`）。
   経路のない UDP の connect は、Linux master が "ipv6: fix device binding after failed
   datagram connect" からするように、ソケットのデバイスを元に戻します。その修正のない

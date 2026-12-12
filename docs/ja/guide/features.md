@@ -6412,7 +6412,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     なければ `net.ipv4.ip_default_ttl` の TTL と、接続したソケットなら `connect` が決める乱数から
     続く ID（ほかは乱数）が入ります。IPv6 のヘッダには `IPV6_UNICAST_HOPS`、なければ経路の
     `hoplimit` のメトリック、それもなければ出ていくデバイスの `hop_limit` のホップ限度（グループへの
-    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）と、`net.ipv6.auto_flowlabels` とソケットの `IPV6_AUTOFLOWLABEL` が付けるときはデータグラムのハッシュから作る自動の
+    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）、`IPV6_TCLASS` の
+    トラフィッククラスと、`net.ipv6.auto_flowlabels` とソケットの `IPV6_AUTOFLOWLABEL` が付けるときはデータグラムのハッシュから作る自動の
     フローラベルが入ります。フィルターから見た TCP のセグメントのものは 64 です。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。
@@ -7067,12 +7068,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、`IP_RECVORIGDSTADDR`、
-    `IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
-    （`do_ipv6_getsockopt`）。`IP_RECVTTL` が
+    （`do_ipv6_getsockopt`）。`IPV6_TCLASS` は `int` で -1（0 になります）から 255 を取り、
+    それより少ないバイトは `EINVAL` で、TCP は自分の ECN の 2 ビットを残します。IPv6 の
+    ソケットのデータグラムとセグメントはそれを伴い、`sock_diag` もそれを示します
+    （`INET_DIAG_TCLASS`）。`IP_RECVTTL` が
     あると IPv4 のアドレスからのデータグラムは（IPv6 のソケットへも）TTL（`IP_TTL`）を、
     `IPV6_RECVHOPLIMIT` があると IPv6 のアドレスからのものはホップ限度（`IPV6_HOPLIMIT`）を、
     それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に

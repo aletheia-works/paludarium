@@ -7614,7 +7614,8 @@ kernel.
     random one); the IPv6 header the hop limit of `IPV6_UNICAST_HOPS`, else
     of its route's `hoplimit` metric, else its output device's
     `hop_limit` (a datagram to a group takes `IP_MULTICAST_TTL` or
-    `IPV6_MULTICAST_HOPS`, whatever its route), and the
+    `IPV6_MULTICAST_HOPS`, whatever its route), the traffic class of
+    `IPV6_TCLASS`, and the
     auto flow label of the datagram's hash, where `net.ipv6.auto_flowlabels`
     and the socket's `IPV6_AUTOFLOWLABEL` give one. A TCP segment's, as a filter sees it, is 64. The UDP
     checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
@@ -8376,7 +8377,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_PKTINFO`,
-    `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
+    `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
     `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
     defaults and range
@@ -8384,7 +8385,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
     `hoplimit` metric, or else the `hop_limit` of its device, and else
-    `all`'s (`do_ipv6_getsockopt`). With
+    `all`'s (`do_ipv6_getsockopt`); `IPV6_TCLASS` takes -1 (which is 0)
+    to 255 of an `int`, `EINVAL` for fewer bytes, and TCP keeps its own
+    two bits of ECN; an IPv6 socket's datagrams and segments go with it,
+    as `sock_diag` shows it (`INET_DIAG_TCLASS`). With
     `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after

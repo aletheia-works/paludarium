@@ -5116,3 +5116,55 @@ fn integration_recv_copies_out_up_to_the_fault() {
         assert_eq!(f.ret(45, [b, end - 4, 0x7fff_f000, 0, 0, 0]), 2);
     }
 }
+/// `read` and `readv` of an AF_UNIX socket are its recv (`sock_read_iter`):
+/// they copy out up to the page that faults, a stream keeping the send it
+/// faults in and giving the sends before it, a datagram lost.
+#[test]
+fn integration_socket_read_and_readv_copy_out_up_to_the_fault() {
+    let mut f = Fixture::new();
+    let end = DATA + 0x4000;
+    let vector = BYTES;
+    let eagain = Errno::EAGAIN.to_syscall_return();
+    for (kind, kept) in [(1, true), (2, false), (5, false)] {
+        let (a, b) = pair(&mut f, 53, [1, kind | 0o4000, 0, DATA, 0, 0]);
+        f.mem.write(GuestAddr(SEND), b"abcdefgh").unwrap();
+        // read: the bytes up to the page, then EFAULT.
+        assert_eq!(f.ret(1, [a, SEND, 8, 0, 0, 0]), 8);
+        assert_eq!(
+            f.ret(0, [b, end - 4, 8, 0, 0, 0]),
+            Errno::EFAULT.to_syscall_return()
+        );
+        let mut wrote = [0; 4];
+        f.mem.read(GuestAddr(end - 4), &mut wrote).unwrap();
+        assert_eq!(&wrote, b"abcd");
+        assert_eq!(
+            f.ret(0, [b, RECEIVE, 16, 0, 0, 0]),
+            if kept { 8 } else { eagain }
+        );
+        // readv: 2 bytes, then 4 before the page.
+        let iov: Vec<u8> = [RECEIVE, 2, end - 4, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        f.mem.write(GuestAddr(vector), &iov).unwrap();
+        assert_eq!(f.ret(1, [a, SEND, 8, 0, 0, 0]), 8);
+        assert_eq!(
+            f.ret(19, [b, vector, 2, 0, 0, 0]),
+            Errno::EFAULT.to_syscall_return()
+        );
+        f.mem.read(GuestAddr(end - 4), &mut wrote).unwrap();
+        assert_eq!(&wrote, b"cdef");
+        assert_eq!(
+            f.ret(0, [b, RECEIVE, 16, 0, 0, 0]),
+            if kept { 8 } else { eagain }
+        );
+        // A stream gives the send before the one that faults.
+        assert_eq!(f.ret(1, [a, SEND, 1, 0, 0, 0]), 1);
+        assert_eq!(f.ret(1, [a, SEND, 8, 0, 0, 0]), 8);
+        assert_eq!(f.ret(19, [b, vector, 2, 0, 0, 0]), 1);
+        assert_eq!(f.ret(0, [b, RECEIVE, 16, 0, 0, 0]), 8);
+        // Data shorter than the room is copied whole.
+        assert_eq!(f.ret(1, [a, SEND, 3, 0, 0, 0]), 3);
+        assert_eq!(f.ret(19, [b, vector, 2, 0, 0, 0]), 3);
+    }
+}

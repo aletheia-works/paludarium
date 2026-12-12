@@ -2189,8 +2189,12 @@ kernel.
 
 - A request's submitter or ring may go before it completes, as in Linux's
   `io_uring_cancel_generic`, `tw.c` and `io_ring_ctx_wait_and_kill`.
-  - A thread that exits alone leaves the requests it submitted waiting.
-    Once a file is ready, its request fails with `ECANCELED` as Linux's
+  - A thread that exits alone cancels the requests it submitted that wait
+    for a ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
+    7.0's `io_uring_files_cancel`): a poll of a ring, one-shot or
+    multishot, completes with `ECANCELED` and no `IORING_CQE_F_MORE` before
+    the thread is gone. It leaves the others waiting. Once a file is ready,
+    its request fails with `ECANCELED` as Linux's
     `io_fallback_tw` runs the work of a thread that is gone, and the bytes
     stay in the file. Task work the thread still has as it exits runs so
     too: a request whose file became ready fails with `ECANCELED`, a

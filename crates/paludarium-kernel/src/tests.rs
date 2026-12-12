@@ -7945,6 +7945,34 @@ mod io_uring {
         assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14)]);
     }
 
+    /// A thread that exits alone cancels its polls of rings, which took a
+    /// ring by its descriptor (`REQ_F_INFLIGHT`, `io_uring_files_cancel`),
+    /// and leaves its others waiting, as Linux 7.0 does.
+    #[test]
+    fn a_thread_that_exits_alone_cancels_its_polls_of_rings() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let other = ring(&mut f);
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &poll_add(1, other.fd, 1, 0), false),
+            [(1, -125)]
+        );
+        // A multishot poll of a ring goes too, with no more to come.
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &poll_add(2, other.fd, 1, 1), false),
+            [(2, -125)]
+        );
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &poll_add(3, read, 1, 0), false),
+            []
+        );
+        f.mem.write(GuestAddr(DATA), b"a").unwrap();
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(3, -125)]);
+    }
+
     /// A thread whose call queues an exited thread's work does not wait for
     /// a ring another thread holds, which may wait for a page it is to fill:
     /// Linux's worker runs the work (`io_fallback_req_func`).

@@ -260,6 +260,7 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
         user_data: request.user_data,
         opcode: request.opcode,
         file: 0,
+        tracked: false,
         cancelled: false,
         seq: None,
     };

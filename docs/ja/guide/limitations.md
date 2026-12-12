@@ -169,7 +169,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
   `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
-  `vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、`vm/overcommit_ratio`、`vm/unprivileged_userfaultfd` 以外など）と、
+  `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
+  `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
   （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
@@ -200,9 +201,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   数えるのは `Committed_AS` が数えるものだけです。共有の無名メモリーと System V の共有
   メモリーは、作るときにその要求だけで勘定しますが、そのあとは数えないので、後の要求からは
   見えません。`execve` がマップするもの、下へ伸びるスタック、tmpfs や memfd のファイルが
-  書かれるときに得るページは勘定しません。Linux はこれらも勘定します。
-  `vm/user_reserve_kbytes` と `vm/admin_reserve_kbytes` のファイルはなく、値はこのマシンの
-  4 GiB に Linux が起動時に決めるもの、128 MiB と 8 MiB です。差分テストが比べるのは
+  書かれるときに得るページは勘定しません。Linux はこれらも勘定します。差分テストが比べるのは
   マシンが始まるときのモード 0 だけです。ネイティブの実行はこの sysctl を書けないので、
   1 と 2 は単体テストでだけ確かめています。`io` は、Linux の `kernel_write` が
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、

@@ -609,11 +609,6 @@ impl Processes {
         admin: bool,
     ) -> paludarium_mmu::Overcommit {
         use paludarium_mmu::Overcommit;
-        // The reserves as Linux sets them at boot (`init_admin_reserve`,
-        // `init_user_reserve`): a 32nd of the free memory, all of it here,
-        // up to 8 MiB and 128 MiB, in pages.
-        const ADMIN_RESERVE: i64 = 8 << 8;
-        const USER_RESERVE: i64 = 128 << 8;
         let ram = crate::syscalls::SYSINFO_RAM / 4096;
         match self.sysctls.overcommit_memory() {
             1 => Overcommit::Always,
@@ -624,11 +619,17 @@ impl Processes {
                 // `long allowed = vm_commit_limit()`, which a huge ratio
                 // wraps.
                 let mut allowed = self.sysctls.commit_limit(ram) as i64;
+                // `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes` in
+                // pages: the admin one an `unsigned long` that a huge value
+                // wraps, the user one a `long`, which a shifted `unsigned
+                // long` always fits.
+                let (user_reserve, admin_reserve) = self.sysctls.reserves();
                 if !admin {
-                    allowed = allowed.wrapping_sub(ADMIN_RESERVE);
+                    allowed = allowed.wrapping_sub(admin_reserve as i64);
                 }
                 let total = i64::try_from(mem.size_pages().1).unwrap_or(i64::MAX);
-                allowed = allowed.wrapping_sub((total / 32).min(USER_RESERVE));
+                let user_reserve = i64::try_from(user_reserve).unwrap_or(i64::MAX);
+                allowed = allowed.wrapping_sub((total / 32).min(user_reserve));
                 Overcommit::Never {
                     room: allowed.saturating_sub(committed),
                 }

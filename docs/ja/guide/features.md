@@ -4925,8 +4925,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ポーリングが、`POLLOUT` のない `POLLIN`、`POLLRDNORM`、`POLLERR`、`POLLPRI` を返します。
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
 
-- `/proc/sys/vm` にあるのは `drop_caches`、`max_map_count`、`mmap_min_addr`、
-  `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
+- `/proc/sys/vm` にあるのは `admin_reserve_kbytes`、`drop_caches`、`max_map_count`、`mmap_min_addr`、
+  `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd`、
+  `user_reserve_kbytes` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
   違います。`mmap_min_addr` はマシン全体のもので、最初は 65536、root のモード 0644 の
   ファイルです。`unsigned long` を受け取り（`proc_doulongvec_minmax`、`-` は `EINVAL`）、
   `mmap_min_addr_handler` と同じく、`CAP_SYS_RAWIO` のない書き手は書けません（何より先に
@@ -4952,8 +4953,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   オーバーコミットに勘定するものは、Linux の `__vm_enough_memory` と同じく縛ります。
   1 では何でも通し、0 ではメモリー（4 GiB。スワップはありません）より多いページの要求を
   一つでも断り、2 では勘定したページ（`Committed_AS`）がコミットの上限から予約を引いた
-  ものを下回るものだけを通します。予約は `CAP_SYS_ADMIN` がなければ 8 MiB と、プロセスの
-  ページの 32 分の 1 と 128 MiB の小さいほうです。断った要求は `ENOMEM` で、何も変えません。
+  ものを下回るものだけを通します。予約は `CAP_SYS_ADMIN` がなければ `admin_reserve_kbytes` と、
+  プロセスのページの 32 分の 1 と `user_reserve_kbytes` の小さいほうです。断った要求は `ENOMEM` で、
+  何も変えません。
   書き込めるプライベートなメモリーは、`mmap` が作るとき（固定のマッピングは、置き換える
   勘定済みのページを引きます）、`mprotect` が書き込めるようにするとき（VMA ごとで、断った
   VMA より前のものは新しい保護のままです）、ブレークが伸びるとき（`brk` は元のまま）、
@@ -4971,6 +4973,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `/proc/meminfo` は `CommitLimit` として示します。`overcommit_kbytes` が 0 でなければそれを
   ページに切り捨てたもの、0 ならメモリーのページ数の `overcommit_ratio` / 100 です（負の
   ratio は Linux の `unsigned long` と同じく折り返します）。足すスワップはありません。
+  `user_reserve_kbytes`（初めは 131072）と `admin_reserve_kbytes`（初めは 8192）もマシンのもので、
+  root のモード 0644 のファイルです。`unsigned long` なら何でも受け付けます
+  （`proc_doulongvec_minmax`、`-` は `EINVAL`）。初めの値は、Linux の `init_user_reserve` と
+  `init_admin_reserve` がすべて空いた 4 GiB に決めるもの、その 32 分の 1 で、上限は 128 MiB と
+  8 MiB です。厳密なオーバーコミットは、これをページに切り捨てて使います。
   `unprivileged_userfaultfd` は
   マシンのもので、初めは 0、root のモード 0644 のファイルで、書くために開けるのは root
   だけです。0 か 1 を受け付けます（`proc_dointvec_minmax`、ほかは `EINVAL`）。Linux の `fs/drop_caches.c` と同じく、このファイルは root の

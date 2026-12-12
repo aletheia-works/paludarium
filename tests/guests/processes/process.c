@@ -35443,8 +35443,9 @@ static int oc_vma_flag(void *at, const char *name) {
     return -1;
 }
 /* The overcommit-sysctl case: /proc/sys/vm/overcommit_memory,
-   overcommit_ratio and overcommit_kbytes. Their values differ from machine
-   to machine, so their form shows, their files, and what they change:
+   overcommit_ratio, overcommit_kbytes, user_reserve_kbytes and
+   admin_reserve_kbytes. Their values differ from machine to machine, so
+   their form shows, their files, and what they change:
    MAP_NORESERVE takes a private writable mapping out of the charge ("nr",
    no "ac") unless overcommit_memory is 2, and /proc/meminfo's CommitLimit
    is overcommit_kbytes, or while that is 0 overcommit_ratio hundredths of
@@ -35485,13 +35486,21 @@ static int overcommit_sysctl_case(void) {
                                               (unsigned long long)ratio / 100;
     unsigned long long expected = (allowed << 2) + (unsigned long long)meminfo_kb("SwapTotal");
     printf("commit-limit: follows=%d\n", (unsigned long long)meminfo_kb("CommitLimit") == expected);
+    const char *reserves[] = {"/proc/sys/vm/user_reserve_kbytes", "/proc/sys/vm/admin_reserve_kbytes"};
+    for (int i = 0; i < 2; i++) {
+        long long reserve = -1;
+        printf("%s: formed=%d\n", reserves[i] + 13, sl_number(reserves[i], buf, sizeof buf, &reserve));
+        r = stat(reserves[i], &st);
+        printf("stat=%d mode=%o uid=%u size=%lld\n", r, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid,
+               (long long)st.st_size);
+    }
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(2);
-        const char *files[] = {file, limits[0], limits[1]};
-        for (int i = 0; i < 3; i++) {
+        const char *files[] = {file, limits[0], limits[1], reserves[0], reserves[1]};
+        for (int i = 0; i < 5; i++) {
             int fd = open(files[i], O_WRONLY | O_CLOEXEC);
             printf("not root: %s write=%d\n", files[i] + 13, fd < 0 ? -errno : 0);
             if (fd >= 0) close(fd);

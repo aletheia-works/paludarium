@@ -6213,6 +6213,40 @@ mod shm {
             syscall(&mut k, &mut t, &m, 9, [most, 4096, 3, 0x32, u64::MAX, 0]),
             most
         );
+        // The reserves are `vm.user_reserve_kbytes`, of which the space
+        // keeps the smaller of it and a 32nd of its pages, and
+        // `vm.admin_reserve_kbytes`, which only whoever lacks
+        // CAP_SYS_ADMIN keeps.
+        use paludarium_mmu::Overcommit;
+        let room = |k: &Kernel, admin: bool| match k.processes.overcommit(&m, admin) {
+            Overcommit::Never { room } => room,
+            other => panic!("{other:?}"),
+        };
+        let total = i64::try_from(m.size_pages().1).unwrap();
+        assert!(total >= 32, "{total}");
+        assert_eq!(room(&k, true), 1 - (total / 32).min(32768));
+        assert_eq!(room(&k, false), 1 - (total / 32).min(32768) - 2048);
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "../vm/user_reserve_kbytes", b"0"),
+            1
+        );
+        assert_eq!(room(&k, true), 1);
+        assert_eq!(room(&k, false), 1 - 2048);
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "../vm/admin_reserve_kbytes", b"4"),
+            1
+        );
+        assert_eq!(room(&k, false), 0);
+        // KiB that are not a whole page reserve nothing more.
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "../vm/user_reserve_kbytes", b"7"),
+            1
+        );
+        assert_eq!(room(&k, true), 1 - 1);
+        assert_eq!(
+            read_proc(&mut k, &mut t, &m, "/proc/sys/vm/user_reserve_kbytes"),
+            "7\n"
+        );
         unmap(&mut k, &mut t, most, (limit - before - 1) * 4096);
         mode(&mut k, &mut t, b"0");
     }
@@ -9032,13 +9066,15 @@ mod proc_names {
             [
                 ".",
                 "..",
+                "admin_reserve_kbytes",
                 "drop_caches",
                 "max_map_count",
                 "mmap_min_addr",
                 "overcommit_kbytes",
                 "overcommit_memory",
                 "overcommit_ratio",
-                "unprivileged_userfaultfd"
+                "unprivileged_userfaultfd",
+                "user_reserve_kbytes"
             ]
         );
     }

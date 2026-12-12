@@ -203,7 +203,8 @@ verified.
   system files are made (see [features](./features)). The other system files
   (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
   `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
-  `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio` and `vm/unprivileged_userfaultfd`, ...) and the other names in
+  `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
+  `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the other names in
   the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
   another process's directory, whatever the filesystem holds there (with
   `--mount /:/`, the host's `/proc`), where Linux shows them, and root
@@ -239,11 +240,9 @@ verified.
   each request on its own, but not counted afterwards, so later requests do
   not see them. Nothing is charged for what `execve` maps, a stack that
   grows down, or the pages a tmpfs or memfd file is given as it is written,
-  where Linux charges these too. `vm/user_reserve_kbytes` and
-  `vm/admin_reserve_kbytes` are no files: their values are those Linux sets
-  at boot for this machine's 4 GiB, 128 MiB and 8 MiB. The differential
-  tests compare only 0, the mode the machine starts in, as their native run
-  cannot write the sysctl; 1 and 2 are checked by unit tests only.
+  where Linux charges these too. The differential tests compare only 0, the
+  mode the machine starts in, as their native run cannot write the sysctl;
+  1 and 2 are checked by unit tests only.
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`

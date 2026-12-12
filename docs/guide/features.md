@@ -5831,9 +5831,9 @@ kernel.
   `POLLRDNORM`, `POLLERR` and `POLLPRI` and no `POLLOUT`. A `dup` and a child
   share what it has seen, and a poll of an epoll that watches it is one too.
 
-- `/proc/sys/vm` has `drop_caches`, `max_map_count`, `mmap_min_addr`,
-  `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio` and
-  `unprivileged_userfaultfd` alone, so its listing differs from Linux's,
+- `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
+  `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,
+  `unprivileged_userfaultfd` and `user_reserve_kbytes` alone, so its listing differs from Linux's,
   which has the rest of the `vm` sysctls too. `mmap_min_addr` is the
   machine's, 65536 at first, root's of mode 0644: an `unsigned long`
   (`proc_doulongvec_minmax`, `EINVAL` for a `-`), which a writer without
@@ -5863,9 +5863,9 @@ kernel.
   `do_mmap` has it. It bounds what is charged against overcommit, as
   Linux's `__vm_enough_memory` decides: at 1 anything; at 0 no one request
   of more pages than memory (4 GiB, with no swap); at 2 only what keeps the
-  pages charged (`Committed_AS`) below the commit limit, less 8 MiB
-  without `CAP_SYS_ADMIN` and less the smaller of a 32nd of the process's
-  pages and 128 MiB, the reserves. A request refused is `ENOMEM` and
+  pages charged (`Committed_AS`) below the commit limit, less the reserves:
+  `admin_reserve_kbytes` without `CAP_SYS_ADMIN`, and the smaller of a 32nd
+  of the process's pages and `user_reserve_kbytes`. A request refused is `ENOMEM` and
   changes nothing. Private memory that may be written is charged when
   `mmap` makes it, less the charged pages a fixed mapping replaces, when
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
@@ -5886,7 +5886,12 @@ kernel.
   `/proc/meminfo` shows as `CommitLimit`: `overcommit_kbytes` cut to pages
   while it is not 0, else `overcommit_ratio` hundredths of memory in pages
   (a negative ratio wraps, as Linux's `unsigned long` does), with no swap
-  to add. `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
+  to add. `user_reserve_kbytes` (131072 at first) and `admin_reserve_kbytes`
+  (8192) are the machine's too, root's of mode 0644, any `unsigned long`
+  (`proc_doulongvec_minmax`, `EINVAL` for a `-`), at first what Linux's
+  `init_user_reserve` and `init_admin_reserve` give 4 GiB all free: a 32nd
+  of it, up to 128 MiB and 8 MiB. Strict overcommit reads them cut to
+  pages. `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
   mode 0644, which only root opens to write, and takes 0 or 1
   (`proc_dointvec_minmax`, else `EINVAL`). As Linux's
   `fs/drop_caches.c` has it, the file is root's, of mode 0200: no one may

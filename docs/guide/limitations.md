@@ -1622,7 +1622,7 @@ verified.
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_MINTTL`, `IP_RECVOPTS`, `IPV6_TCLASS` and every UDP one. A
+  `IP_RECVOPTS`, `IPV6_TCLASS` and every UDP one. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

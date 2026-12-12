@@ -3049,6 +3049,11 @@ struct Options {
     /// namespace's `ip_default_ttl` and the output device's `hop_limit`.
     unicast_ttl: i32,
     unicast_hops: i32,
+    /// `IP_MINTTL` (`min_ttl`) and `IPV6_MINHOPCOUNT` (`min_hopcount`): the
+    /// least TTL or hop limit of the TCP segments the socket takes, 0 for
+    /// any.
+    min_ttl: u8,
+    min_hopcount: u8,
     /// `IP_RECVTTL` and `IPV6_RECVHOPLIMIT`: a datagram comes with its TTL
     /// (`IP_TTL`), or an IPv6 one with its hop limit (`IPV6_HOPLIMIT`).
     receive_ttl: bool,
@@ -3142,6 +3147,8 @@ impl Default for Options {
             timestamps: Timestamps::default(),
             unicast_ttl: -1,
             unicast_hops: -1,
+            min_ttl: 0,
+            min_hopcount: 0,
             receive_ttl: false,
             receive_hops: false,
             receive_tos: false,
@@ -4005,7 +4012,7 @@ impl InetSocket {
                     s.counts = Counts::new(self.now(), &options);
                     s.connection = Connection::Connecting;
                     if let Some((link, side)) = Self::joined(&s) {
-                        link.set_sender(side, self.sender(&options));
+                        link.set_sender(side, self.sender(&options, Self::ends(&s)));
                         link.set_user_timeout(side, options.user_timeout as u32);
                         if s.filtering.filter.is_some() {
                             self.tapped(&options, &s);
@@ -5415,24 +5422,37 @@ impl InetSocket {
         // The SYN sent again is the client's, with a new flow hash, as
         // `tcp_write_timeout` takes one for each retransmission
         // (`sk_rethink_txhash`).
-        let kept = client.is_none_or(|client| {
-            let options = *client.options();
-            let (hash, names) = {
-                let mut s = client.lock();
-                s.txhash = u32::from_le_bytes(client.random()).max(1);
-                let filtered = s.filtering.filter.is_some();
-                (s.txhash, client.names(&mut s, &listener, filtered))
-            };
-            client.syn_kept(&listener, there, (from, to, veth), &options, (hash, names))
-        });
         let theirs = *listener.options();
+        let ttls = client.map(|client| {
+            let options = *client.options();
+            (
+                options,
+                Self::shake_ttls(client, &listener, (from, to), (&options, &theirs)),
+            )
+        });
+        let kept = client
+            .zip(ttls)
+            .is_none_or(|(client, (options, (ttl, _, least)))| {
+                let (hash, names) = {
+                    let mut s = client.lock();
+                    s.txhash = u32::from_le_bytes(client.random()).max(1);
+                    let filtered = s.filtering.filter.is_some();
+                    (s.txhash, client.names(&mut s, &listener, filtered))
+                };
+                ttl >= least[1]
+                    && client.syn_kept(&listener, there, (from, to, veth), &options, (hash, names))
+            });
         // The client's filter may drop the answer, which then comes again
         // with its next try.
-        let (answered, names) = client.map_or((true, None), |client| {
-            let s = client.lock();
-            let answered = client.answer_kept(&s, (from, to), &theirs);
-            (answered, s.names)
-        });
+        let (answered, names) =
+            client
+                .zip(ttls)
+                .map_or((true, None), |(client, (_, (_, ttl, least)))| {
+                    let s = client.lock();
+                    let answered =
+                        ttl >= least[0] && client.answer_kept(&s, (from, to), (&theirs, ttl));
+                    (answered, s.names)
+                });
         let mut state = listener.lock();
         let locked = state.port_locked;
         let filtering = state.filtering.clone();
@@ -5558,7 +5578,7 @@ impl InetSocket {
         if options.user_timeout > 0 {
             joined.set_user_timeout(1, options.user_timeout as u32);
         }
-        joined.set_sender(1, self.sender(&options));
+        joined.set_sender(1, child.sender(&options, Some((to.ip(), from))));
         let own_link = Arc::new(OnceLock::new());
         let _ = own_link.set(Arc::clone(&joined));
         self.ports().hold(Binding {
@@ -5702,14 +5722,42 @@ impl InetSocket {
             ..filter
         }
     }
+    /// The TTL, or hop limit, of the SYN `client` of `options` sends from
+    /// `from` to `listener` at `to`, of options `theirs`, and of its answer;
+    /// and the least each side takes, the client's first (`IP_MINTTL`,
+    /// `IPV6_MINHOPCOUNT`): each drops what comes with less, before its
+    /// filter looks (`tcp_v4_rcv`, `tcp_v6_rcv`).
+    fn shake_ttls(
+        client: &InetSocket,
+        listener: &InetSocket,
+        (from, to): (SocketAddr, SocketAddr),
+        (options, theirs): (&Options, &Options),
+    ) -> (u8, u8, [u8; 2]) {
+        let (from, to) = (
+            SocketAddr::new(plain(from.ip()), from.port()),
+            SocketAddr::new(plain(to.ip()), to.port()),
+        );
+        let least = |options: &Options| {
+            if to.is_ipv4() {
+                options.min_ttl
+            } else {
+                options.min_hopcount
+            }
+        };
+        (
+            client.segment_ttl(options, from.ip(), to),
+            listener.segment_ttl(theirs, to.ip(), from),
+            [least(options), least(theirs)],
+        )
+    }
     /// Whether this connecting socket's filter keeps the SYN-ACK that comes
-    /// from `to` to it at `from`, from a listener of options `theirs`;
-    /// `s` is its state.
+    /// from `to` to it at `from`, from a listener of options `theirs`, with
+    /// the TTL `ttl`; `s` is its state.
     fn answer_kept(
         &self,
         s: &State,
         (from, to): (SocketAddr, SocketAddr),
-        theirs: &Options,
+        (theirs, ttl): (&Options, u8),
     ) -> bool {
         let (Some(filter), Some(names)) = (&s.filtering.filter, s.names) else {
             return true;
@@ -5722,6 +5770,7 @@ impl InetSocket {
         let hash = u32::from_le_bytes(self.random()).max(1);
         let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
+        sent.ttl = ttl;
         let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
@@ -5731,11 +5780,25 @@ impl InetSocket {
     fn joins(&self, options: &Options, s: &State) {
         if let Some((link, side)) = Self::joined(s) {
             link.set_user_timeout(side, options.user_timeout as u32);
-            link.set_sender(side, self.sender(options));
+            link.set_sender(side, self.sender(options, Self::ends(s)));
         }
     }
-    /// What its segments go with.
-    fn sender(&self, options: &Options) -> crate::loopback::Sender {
+    /// What its segments go with, from `own` to `peer` where it knows
+    /// them.
+    fn sender(
+        &self,
+        options: &Options,
+        ends: Option<(IpAddr, SocketAddr)>,
+    ) -> crate::loopback::Sender {
+        let (ttl, least) = ends.map_or((arrival::HOPS, 0), |(own, peer)| {
+            let peer = SocketAddr::new(plain(peer.ip()), peer.port());
+            let least = if peer.is_ipv4() {
+                options.min_ttl
+            } else {
+                options.min_hopcount
+            };
+            (self.segment_ttl(options, plain(own), peer), least)
+        });
         crate::loopback::Sender {
             priority: options.priority as u32,
             tos: options.type_of_service as u8,
@@ -5744,7 +5807,36 @@ impl InetSocket {
                 self.gid.load(Ordering::SeqCst),
             ),
             auto_label: options.auto_label,
+            ttl,
+            least,
         }
+    }
+    /// The TTL, or hop limit, of the segments this socket of `options`
+    /// sends from `own` to `peer` (`ip_queue_xmit`, `ip6_xmit`), as
+    /// [`Self::unicast_ttl`] has it of the route there.
+    fn segment_ttl(&self, options: &Options, own: IpAddr, peer: SocketAddr) -> u8 {
+        let now = self.now();
+        let (out, metric) = match self.network.way(own, peer, now) {
+            arrival::Way::Loopback | arrival::Way::Looped { .. } => {
+                (crate::netdev::LOOPBACK_INDEX, 0)
+            }
+            arrival::Way::Veth { .. } => {
+                let out = self.network.arrival_device(SocketAddr::new(own, 0), now);
+                let metric = self.network.hop_metric(
+                    peer,
+                    Some(own),
+                    (options.device, false),
+                    crate::multipath::Flow::default(),
+                    now,
+                );
+                (out.cast_signed(), metric)
+            }
+        };
+        self.unicast_ttl(options, peer.is_ipv6(), out, metric)
+    }
+    /// Its own address and its peer's, where its state `s` has both.
+    fn ends(s: &State) -> Option<(IpAddr, SocketAddr)> {
+        Some((s.bound?.ip(), s.stream.as_ref()?.peer()))
     }
     /// Whether the listener's filter keeps the SYN of a connection from
     /// this socket at `from` to it at `to`, in the namespace `there`, out
@@ -5794,6 +5886,7 @@ impl InetSocket {
             ids,
         );
         sent.labelled = self.network.labels(options.auto_label);
+        sent.ttl = self.segment_ttl(options, from.ip(), to);
         let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
@@ -5997,14 +6090,19 @@ impl InetSocket {
         s.names = None;
         let filtered = s.filtering.filter.is_some();
         let names = self.names(s, &listener, filtered);
-        let kept = self.syn_kept(
-            &listener,
-            there,
-            (from, to, veth),
-            options,
-            (s.txhash, names),
-        );
         let theirs = *listener.options();
+        // Each side drops what comes with less TTL than it takes, before its
+        // filter looks ([`Self::knock`]).
+        let (ttl, answer_ttl, least) =
+            Self::shake_ttls(self, &listener, (from, to), (options, &theirs));
+        let kept = ttl >= least[1]
+            && self.syn_kept(
+                &listener,
+                there,
+                (from, to, veth),
+                options,
+                (s.txhash, names),
+            );
         let mut state = listener.lock();
         let locked = state.port_locked;
         let filtering = state.filtering.clone();
@@ -6020,7 +6118,9 @@ impl InetSocket {
         // SYN it drops is tried again as one a full queue dropped; so is one
         // whose answer the client's filter drops.
         let taken = kept && listen.has_room();
-        let arrived = taken && self.answer_kept(s, (from, to), &theirs);
+        let arrived = taken
+            && answer_ttl >= least[0]
+            && self.answer_kept(s, (from, to), (&theirs, answer_ttl));
         let mut open = false;
         if arrived {
             // The listener's answer goes back out through the loopback.
@@ -8033,7 +8133,20 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             if (len as u32 as i32) < 1 || value != -1 && !(1..=255).contains(&value) {
                 return Err(Errno::EINVAL);
             }
-            socket.options().unicast_ttl = value;
+            let mut options = socket.options();
+            options.unicast_ttl = value;
+            socket.joins(&options, &socket.lock());
+        }
+        // `IP_MINTTL`: 0 to 255, of one byte too, but not of none; a TCP
+        // socket drops the segments of less TTL that come to it.
+        (0, 21) => {
+            let value = option4_int(c, at, len)?;
+            if (len as u32 as i32) < 1 || !(0..=255).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            options.min_ttl = value as u8;
+            socket.joins(&options, &socket.lock());
         }
         // `IP_RECVTTL`, which TCP takes and never uses.
         (0, 12) => {
@@ -8046,7 +8159,20 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             if (len as u32 as i32) < 4 || !(-1..=255).contains(&value) {
                 return Err(Errno::EINVAL);
             }
-            socket.options().unicast_hops = value;
+            let mut options = socket.options();
+            options.unicast_hops = value;
+            socket.joins(&options, &socket.lock());
+        }
+        // `IPV6_MINHOPCOUNT`: 0 to 255, of an `int`; as `IP_MINTTL`, of the
+        // hop limit.
+        (41, 73) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 || !(0..=255).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            options.min_hopcount = value as u8;
+            socket.joins(&options, &socket.lock());
         }
         // `IP_RECVTOS`.
         (0, 13) => {
@@ -8623,6 +8749,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     i32::from(socket.network.addresses().default_ttl4)
                 }
                 (0, 2) => options.unicast_ttl,
+                (0, 21) => i32::from(options.min_ttl),
+                (41, 73) if socket.family == Family::V6 => i32::from(options.min_hopcount),
                 (0, 12) => i32::from(options.receive_ttl),
                 // `IPV6_UNICAST_HOPS`: while none, the `hop_limit` of the
                 // device of the route a connected socket keeps, else

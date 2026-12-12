@@ -558,6 +558,9 @@ pub(crate) struct Flows {
     /// whose socket has gone with no hold left, which answers with a reset.
     taps: [Option<Arc<dyn Tap>>; 2],
     behind: [VecDeque<u8>; 2],
+    /// Whether what comes to each side has less TTL, or hop limit, than its
+    /// socket takes (`IP_MINTTL`, `IPV6_MINHOPCOUNT`).
+    short: [bool; 2],
     dead: [bool; 2],
     request: Request,
     /// When the client last challenged a SYN-ACK (`last_oow_ack_time`).
@@ -612,6 +615,7 @@ impl Flows {
             burst: 0,
             taps: [None, None],
             behind: Default::default(),
+            short: [false; 2],
             dead: [false; 2],
             request: Request::Never,
             challenged: None,
@@ -777,7 +781,9 @@ impl Flows {
     pub(crate) fn handshake(&mut self, now: u64) {
         self.advance(now);
         let mut packet = self.bare(0);
-        if self.passes(&mut packet) {
+        // The request takes it with no regard to its TTL
+        // (`tcp_v4_rcv`'s `TCP_NEW_SYN_RECV`).
+        if self.passes(&mut packet, false) {
             return;
         }
         self.sides[1].counts.segs_in = 1;
@@ -856,9 +862,15 @@ impl Flows {
     pub(crate) fn over(&self) -> bool {
         self.dead != [false; 2]
     }
-    /// Whether a socket has a filter.
+    /// Whether a socket has a filter, or takes too little of what comes.
     pub(crate) fn tapped(&self) -> bool {
-        self.taps.iter().any(Option::is_some)
+        self.taps.iter().any(Option::is_some) || self.short.contains(&true)
+    }
+    /// Whether what comes to each side has less TTL than it takes, from now
+    /// on.
+    pub(crate) fn set_short(&mut self, short: [bool; 2], now: u64) {
+        self.advance(now);
+        self.short = short;
     }
     /// `side`'s filter is now `tap`.
     pub(crate) fn tap(&mut self, side: usize, tap: Option<Arc<dyn Tap>>, now: u64) {
@@ -942,7 +954,7 @@ impl Flows {
         let mut packet = self.bare(side);
         packet.reset = true;
         self.sent[side].push(packet.tcp_len());
-        let heard = self.passes(&mut packet);
+        let heard = self.passes(&mut packet, true);
         self.stop(side);
         if heard {
             if side == 0 && matches!(self.request, Request::Waits { .. }) {
@@ -1409,7 +1421,8 @@ impl Flows {
     /// call runs.
     fn deliver(&mut self) {
         while let Some(mut packet) = self.wire.pop_front() {
-            if !self.passes(&mut packet) || !self.opens(&packet) || self.unheard(&packet) {
+            let least = packet.to == 0 || !matches!(self.request, Request::Waits { .. });
+            if !self.passes(&mut packet, least) || !self.opens(&packet) || self.unheard(&packet) {
                 continue;
             }
             if packet.syn {
@@ -1445,17 +1458,21 @@ impl Flows {
         self.deliver();
     }
     /// Runs the filter of the side `packet` comes to, which may cut it;
-    /// whether it keeps it (`tcp_filter`).
-    fn passes(&mut self, packet: &mut Packet) -> bool {
+    /// whether it keeps it (`tcp_filter`). Where `least` says, one of less
+    /// TTL than the side takes is dropped before (`IP_MINTTL`).
+    fn passes(&mut self, packet: &mut Packet, least: bool) -> bool {
         let (to, from) = (packet.to, 1 - packet.to);
-        let Some(tap) = &self.taps[to] else {
-            return true;
-        };
         let (s, peer) = (&self.sides[from], &self.sides[to]);
-        // `TIME_WAIT` has no filter.
+        // `TIME_WAIT` has no filter, nor least TTL.
         if peer.closed && peer.fin_sent && peer.una == peer.next {
             return true;
         }
+        if least && self.short[to] {
+            return false;
+        }
+        let Some(tap) = &self.taps[to] else {
+            return true;
+        };
         // Until it grows, whole segments (`tcp_select_initial_window`): the
         // client's of the SYN's MSS, the server's less the timestamps.
         let segment = s.advertised + if from == 0 { HEADER - TCP_HEADER } else { 0 };

@@ -7079,13 +7079,23 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
-    `IP_TOS`、`IP_TTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、`IP_RECVORIGDSTADDR`、
-    `IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
+    `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_MINHOPCOUNT`、
+    `IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
-    （`do_ipv6_getsockopt`）。`IP_RECVTTL` が
+    （`do_ipv6_getsockopt`）。`IP_MINTTL` は 0 から 255 を 1 バイトでも、`IPV6_MINHOPCOUNT` は
+    `int` で 0 から 255 を取ります。TCP のソケットは、それより低い TTL の、IPv6 のものはそれより
+    低いホップ限度のセグメントを捨てます（`tcp_v4_rcv`、`tcp_v6_rcv`）。IPv6 のソケットの IPv4 の
+    接続は `IP_MINTTL` に従います。リスナーはそうした SYN を、クライアントはそうした SYN-ACK を
+    捨てるので、接続は SYN を送り直しながら待ちます。接続したソケットはデータも確認応答も
+    捨て、受け取るようになれば送り直されたものが届きます。Linux 7.0 と同じく、ハンドシェイクの
+    最後の確認応答は TTL によらず受け取ります（のちのカーネルはリスナーのもので確かめます）。
+    受け入れたソケットはリスナーのものを引き継ぎます。セグメントの TTL はソケットの `IP_TTL` か
+    `IPV6_UNICAST_HOPS`、なければ経路の `hoplimit` のメトリック、ほかは名前空間かデバイスの
+    既定値で、ソケットのフィルターもそれを読みます。`IP_RECVTTL` が
     あると IPv4 のアドレスからのデータグラムは（IPv6 のソケットへも）TTL（`IP_TTL`）を、
     `IPV6_RECVHOPLIMIT` があると IPv6 のアドレスからのものはホップ限度（`IPV6_HOPLIMIT`）を、
     それぞれ `int` でタイムスタンプのあとに伴い、`put_cmsg` と同じく制御バッファに収まる分に

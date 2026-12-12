@@ -8391,8 +8391,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `IP_TOS`, `IP_TTL`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_PKTINFO`,
-    `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
+    only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
+    `IPV6_MINHOPCOUNT`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
     `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
     defaults and range
@@ -8400,7 +8401,19 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
     `hoplimit` metric, or else the `hop_limit` of its device, and else
-    `all`'s (`do_ipv6_getsockopt`). With
+    `all`'s (`do_ipv6_getsockopt`). `IP_MINTTL` takes 0 to 255, of one
+    byte too, and `IPV6_MINHOPCOUNT` 0 to 255 of an `int`: a TCP socket
+    drops the segments that come to it with a lower TTL, or an IPv6 one
+    with a lower hop limit (`tcp_v4_rcv`, `tcp_v6_rcv`), an IPv6 socket's
+    IPv4 connections by `IP_MINTTL`. A listener drops such a SYN and a
+    client such a SYN-ACK, so the connection waits as the SYN is sent
+    again; a connected socket drops data and acknowledgements alike, which
+    come again once it takes them. As in Linux 7.0, the last
+    acknowledgement of a handshake is taken whatever its TTL; later
+    kernels check the listener's. An accepted socket has its listener's.
+    A segment goes with its socket's `IP_TTL` or `IPV6_UNICAST_HOPS`, else
+    its route's `hoplimit` metric, else the namespace's or device's default,
+    which a socket filter reads too. With
     `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after

@@ -440,6 +440,7 @@ impl Tap for Listening {
             sent.priority = sender.priority;
             sent.tos = sender.tos;
             sent.ids = sender.ids;
+            sent.ttl = sender.ttl;
             // The sending socket's auto flow label, as its namespace's
             // `auto_flowlabels` is now (`ip6_xmit`, `ip6_make_flowlabel`).
             if let Some(network) = self.network.upgrade() {

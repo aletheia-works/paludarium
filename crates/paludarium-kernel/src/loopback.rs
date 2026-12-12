@@ -126,14 +126,31 @@ pub(crate) struct Names {
     pub(crate) stamps: [u32; 2],
 }
 /// What a side's segments go with, which a filter sees: its `SO_PRIORITY`
-/// and `IP_TOS`, the owner and group of the socket, and its
-/// `IPV6_AUTOFLOWLABEL` once set.
-#[derive(Clone, Copy, Debug, Default)]
+/// and `IP_TOS`, the owner and group of the socket, its
+/// `IPV6_AUTOFLOWLABEL` once set, and their TTL or hop limit; and the
+/// least TTL or hop limit of the segments it takes (`IP_MINTTL`,
+/// `IPV6_MINHOPCOUNT`), 0 for any.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Sender {
     pub(crate) priority: u32,
     pub(crate) tos: u8,
     pub(crate) ids: (u32, u32),
     pub(crate) auto_label: Option<bool>,
+    pub(crate) ttl: u8,
+    pub(crate) least: u8,
+}
+impl Default for Sender {
+    /// Until its socket says, Linux's default TTL, and any taken.
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            tos: 0,
+            ids: (0, 0),
+            auto_label: None,
+            ttl: 64,
+            least: 0,
+        }
+    }
 }
 impl Names {
     /// Random ones, from `host`.
@@ -542,6 +559,8 @@ impl Link {
         *self.senders[side]
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = sender;
+        let short = [0, 1].map(|to| self.sender(1 - to).ttl < self.sender(to).least);
+        self.with_flows(|flows, now| flows.set_short(short, now));
     }
     pub(crate) fn sender(&self, side: usize) -> Sender {
         *self.senders[side]

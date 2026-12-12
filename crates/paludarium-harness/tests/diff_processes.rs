@@ -603,6 +603,9 @@ mod linux {
         ip_autoflowlabel => ("ip-autoflowlabel", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_cmsg => ("ip-cmsg", "ip-options", root),
+        // Connects on the loopback of a network namespace of its own (so as
+        // root).
+        ip_minttl => ("ip-minttl", "ip-minttl", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_options => ("ip-options", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

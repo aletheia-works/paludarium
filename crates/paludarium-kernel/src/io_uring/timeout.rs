@@ -761,8 +761,9 @@ pub(super) fn remove(c: &Context<'_>, ring: &Ring, remove: &Remove) -> Result<u6
     Ok(0)
 }
 
-/// `io_kill_timeouts`, as the thread of `inbox` calls `execve` or its
-/// process exits: its timeouts fail with `ECANCELED`.
+/// `io_kill_timeouts`, as the thread of `inbox` calls `execve`: its
+/// timeouts fail with `ECANCELED`. Its exit, alone or in its whole
+/// process's, leaves them to expire, as Linux 7.0 does.
 pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {

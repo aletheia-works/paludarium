@@ -3511,10 +3511,8 @@ pub(crate) fn exec_task(c: &mut Context<'_>) {
     c.inbox.task_work().context = None;
 }
 
-/// `io_uring_cancel_generic` with `cancel_all`, which `execve` runs while
-/// the thread still runs (Linux 7.0 runs it for no exit; Linux master's
-/// `io_task_group_exiting` runs it for a whole process's): as it loops,
-/// the task work of the
+/// `io_uring_cancel_generic` with `cancel_all`, which only `execve` runs,
+/// while the thread still runs: as it loops, the task work of the
 /// `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
 /// (`io_run_local_work`), the requests it submitted that wait are
 /// cancelled ([`cancel_task`]), its own task work runs, and the rings'

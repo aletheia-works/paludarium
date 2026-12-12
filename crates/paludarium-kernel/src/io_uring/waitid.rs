@@ -373,10 +373,10 @@ pub(super) fn cancel_one(
 }
 
 /// `io_waitid_remove_all` with `cancel_all`, as the thread of the context
-/// calls `execve` or its whole process exits: its waitid requests leave
-/// their rings and fail with `ECANCELED`, and those whose look is queued
-/// fail as it runs. A thread that exits alone leaves them waiting: 7.0
-/// does not track them as inflight.
+/// calls `execve`: its waitid requests leave their rings and fail with
+/// `ECANCELED`, and those whose look is queued fail as it runs. Its exit,
+/// alone or in its whole process's, leaves them waiting: 7.0 does not
+/// track them as inflight.
 pub(super) fn kill(c: &Context<'_>) {
     let polls = &c.processes.io_uring;
     changed(polls);

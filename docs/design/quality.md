@@ -437,15 +437,26 @@ soft-dirty bit again.
 
 ### How speed is measured
 
-In a Node.js Worker, the whole probe program runs ten times with and ten times
-without the JIT, alternating in a fixed order. Every run uses a new Session and
-includes the JIT's translation time. A one-sided exact sign-flip test over 1024
-permutations must give p < 0.05, and the JIT must be faster on average. No
-outliers are dropped and nothing is measured again until it passes.
+In a Node.js Worker, the whole probe program runs forty times with and forty
+times without the JIT, in pairs, in a fixed order that starts each pair with
+either mode equally often. Every run uses a new Session and includes the JIT's
+translation time. A one-sided sign-flip test over the pairs' differences must
+give p < 0.05, and the JIT must be faster on average. The test draws 65,536
+sign flips from a fixed seed, so the same runs always give the same p, and
+counts the observed signs as one more draw: p = (extreme + 1) / 65,537, which
+is never smaller than the exact p on average. No outliers are dropped and
+nothing is measured again until it passes.
 
-Before the first release (Node.js 26.12.0), the mean was 5.75 s without the JIT
-and 4.55 s with it (about 21 % faster), with p = 1/1024. No speed-up is claimed
-for other CPUs or browsers.
+There were ten pairs until 0.20.0. With ten, one or two slow runs with the JIT
+were enough to fail the check: at the JIT's usual margin of about 7 %, it failed
+in 4 of 36 runs on one machine, and in the 0.20.0 run on CI. Forty pairs keep the
+same test and threshold. Resampled from those runs, they fail at that margin in
+under 1 % of runs instead of about 12 %. They also pass less often when the JIT
+is slower on average: 0.5 % of runs instead of 7.6 %, when it is 1 % slower.
+
+Before the first release (Node.js 26.12.0), with ten pairs, the mean was 5.75 s
+without the JIT and 4.55 s with it (about 21 % faster), with p = 1/1024. No
+speed-up is claimed for other CPUs or browsers.
 
 ### Comparing a native JIT change
 

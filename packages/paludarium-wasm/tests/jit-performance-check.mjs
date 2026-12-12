@@ -14,7 +14,7 @@ const oracle = JSON.parse(oracleBytes);
 const probe = await readFile(resolve(guests, "probe"));
 if (!oracle.native_complete || hash(probe) !== oracle.binary_hashes.probe) throw Error("Fresh native probe identity mismatch");
 await mkdir(output, { recursive: true });
-const report = { schema: 1, seed: PERFORMANCE_SEED, schedule: schedule(), warmupPerMode: 1,
+const report = { schema: 2, seed: PERFORMANCE_SEED, schedule: schedule(), warmupPerMode: 1,
   moduleSha256: hash(moduleBytes), oracleSha256: hash(oracleBytes), probeSha256: hash(probe),
   head: process.env.GITHUB_SHA ?? execFileSync("jj", ["--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"], { encoding: "utf8" }).trim(),
   tools: { node: process.version, v8: process.versions.v8 }, machine: { platform: platform(), arch: arch(), cpus: cpus() },

@@ -486,8 +486,10 @@ def wasm(label, documents, digests):
 def performance(document, head):
     result = document.get("result") or {}
     rows = document.get("rows") or []
+    # Schema 2: forty pairs, eighty observations (jit-performance.mjs).
     ok = (
-        document.get("head") == head
+        document.get("schema") == 2
+        and document.get("head") == head
         and document.get("complete") is True
         and document.get("passed") is True
         and document.get("warmupsPassed") is True
@@ -495,7 +497,7 @@ def performance(document, head):
         and isinstance(result.get("p"), (int, float))
         and result["p"] < 0.05
         and result.get("meanJit", 1) < result.get("meanInterpreter", 0)
-        and len(rows) == 20
+        and len(rows) == 80
         and all(r.get("exit") == 0 and r.get("pass") is True for r in rows)
     )
     return dict(

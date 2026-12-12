@@ -1,13 +1,21 @@
-// Fixed ten paired observations; no retries, exclusions, or post-hoc ordering.
+// Fixed forty paired observations; no retries, exclusions, or post-hoc ordering.
 import { createPaludarium } from "../index.mjs";
 import { compare, observeProgram } from "./wasm-programs.mjs";
 export const PERFORMANCE_SEED = 0x14c9;
+export const PAIRS = 40;
+// Sign flips drawn for p: 2^40 are too many to enumerate.
+export const SIGN_FLIPS = 65536;
+// xorshift32, also the schedule's shuffle; a state of 0 would stay 0.
+function next(state) {
+  state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+  return state >>> 0;
+}
 export function schedule() {
-  const order = [false, false, false, false, false, true, true, true, true, true];
+  const order = Array.from({ length: PAIRS }, (_, i) => i >= PAIRS / 2);
   let state = PERFORMANCE_SEED;
   for (let i = order.length - 1; i > 0; i--) {
-    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
-    const j = (state >>> 0) % (i + 1);
+    state = next(state);
+    const j = state % (i + 1);
     [order[i], order[j]] = [order[j], order[i]];
   }
   return order.map((first, pair) => ({ pair, modes: [first, !first] }));
@@ -19,10 +27,10 @@ export function validateSchedule(rows) {
   }
 }
 export function evaluate(rows) {
-  if (rows.length !== 20) throw new Error("Exactly twenty observations required");
+  if (rows.length !== 2 * PAIRS) throw new Error("Exactly eighty observations required");
   const pairs = new Map();
   for (const row of rows) {
-    if (!Number.isInteger(row.pair) || row.pair < 0 || row.pair >= 10 || typeof row.jit !== "boolean"
+    if (!Number.isInteger(row.pair) || row.pair < 0 || row.pair >= PAIRS || typeof row.jit !== "boolean"
         || !Number.isFinite(row.seconds) || row.seconds <= 0 || row.seconds > 30
         || row.pass !== true || row.timed_out !== false || row.exit !== 0 || !Array.isArray(row.errors) || row.errors.length
         || (row.jit && (!row.statistics || BigInt(row.statistics.executedBlocks) <= 0n
@@ -32,21 +40,29 @@ export function evaluate(rows) {
     if (Object.hasOwn(pair, key)) throw new Error("Duplicate performance observation");
     pair[key] = row.seconds; pairs.set(row.pair, pair);
   }
-  const differences = Array.from({ length: 10 }, (_, i) => {
+  const differences = Array.from({ length: PAIRS }, (_, i) => {
     const pair = pairs.get(i);
     if (!pair || !Object.hasOwn(pair, "jit") || !Object.hasOwn(pair, "interpreter")) throw new Error("Missing pair");
     return pair.interpreter - pair.jit;
   });
   const observed = differences.reduce((sum, value) => sum + value, 0);
-  let extreme = 0;
-  for (let mask = 0; mask < 1024; mask++) {
-    const permuted = differences.reduce((sum, value, i) => sum + ((mask & (1 << i)) ? value : -value), 0);
+  // One-sided sign-flip test over seeded random flips. Counting the observed
+  // signs as one more draw, p = (extreme + 1) / (SIGN_FLIPS + 1) is never
+  // below the exact p's expectation, and the same rows always give the same p.
+  let extreme = 0, state = PERFORMANCE_SEED;
+  for (let draw = 0; draw < SIGN_FLIPS; draw++) {
+    let permuted = 0, bits = 0;
+    for (let i = 0; i < PAIRS; i++) {
+      if (i % 32 === 0) bits = state = next(state);
+      permuted += (bits >>> (i % 32)) & 1 ? differences[i] : -differences[i];
+    }
     // Include ties in the one-sided tail; zero differences yield p=1.
     if (permuted >= observed) extreme++;
   }
-  const mean = jit => rows.filter(row => row.jit === jit).reduce((sum, row) => sum + row.seconds, 0) / 10;
+  const p = (extreme + 1) / (SIGN_FLIPS + 1);
+  const mean = jit => rows.filter(row => row.jit === jit).reduce((sum, row) => sum + row.seconds, 0) / PAIRS;
   return { meanInterpreter: mean(false), meanJit: mean(true), differences,
-    signFlips: 1024, extreme, p: extreme / 1024, pass: mean(true) < mean(false) && extreme / 1024 < 0.05 };
+    signFlips: SIGN_FLIPS, extreme, p, pass: mean(true) < mean(false) && p < 0.05 };
 }
 export async function measure({ wasmUrl, probe, oracle, onObservation }) {
   const rows = [], warmups = [];

@@ -1,18 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { evaluate, schedule, validateSchedule } from "./jit-performance.mjs";
+import { evaluate, PAIRS, schedule, SIGN_FLIPS, validateSchedule } from "./jit-performance.mjs";
 function rows(off = 2, on = 1) {
-  return Array.from({ length: 10 }, (_, pair) => [false, true].map(jit => ({ pair, jit,
+  return Array.from({ length: PAIRS }, (_, pair) => [false, true].map(jit => ({ pair, jit,
     seconds: jit ? on : off, pass: true, timed_out: false, exit: 0, errors: [],
     statistics: { executedBlocks: "1", executedInstructions: "2" } }))).flat();
 }
 test("performance schedule is deterministic and balanced", () => {
   assert.deepEqual(schedule(), schedule());
-  assert.equal(schedule().filter(pair => pair.modes[0]).length, 5);
+  assert.equal(schedule().length, 40);
+  assert.equal(schedule().filter(pair => pair.modes[0]).length, 20);
   assert.ok(schedule().every(pair => pair.modes[0] !== pair.modes[1]));
 });
-test("exact all-positive tail is one of1024", () => {
-  assert.equal(evaluate(rows()).p, 1 / 1024); assert.equal(evaluate(rows()).pass, true);
+test("all-positive differences give the smallest p", () => {
+  assert.equal(evaluate(rows()).p, 1 / (SIGN_FLIPS + 1)); assert.equal(evaluate(rows()).pass, true);
 });
 test("ties and all-negative results cannot pass", () => {
   assert.equal(evaluate(rows(1, 1)).p, 1); assert.equal(evaluate(rows(1, 2)).pass, false);
@@ -37,11 +38,17 @@ test("frozen execution order cannot be exchanged", () => {
  [planned[0],planned[1]]=[planned[1],planned[0]];
  assert.throws(()=>validateSchedule(planned));
 });
-test("mixed signs agree with independent Cartesian oracle", () => {
- const sample=rows(); const differences=[1,-1,2,-2,0,1,0,-1,2,1];
- for(let i=0;i<10;i++) {sample[2*i].seconds=5+differences[i];sample[2*i+1].seconds=5;}
+test("mixed signs agree with an independent Cartesian oracle", () => {
+ // Ten nonzero differences among forty: the zero ones flip to zero, so the
+ // exact p over the ten is what the random flips estimate.
+ const sample=rows(); const differences=[1,-1,2,-2,0,1,0,-1,2,1,3];
+ for(let i=0;i<PAIRS;i++) {sample[2*i].seconds=5+(differences[i]??0);sample[2*i+1].seconds=5;}
  let sums=[0];
  for(const difference of differences) sums=sums.flatMap(sum=>[sum-difference,sum+difference]);
  const observed=differences.reduce((a,b)=>a+b,0);
- assert.equal(evaluate(sample).p,sums.filter(sum=>sum>=observed).length/sums.length);
+ const exact=sums.filter(sum=>sum>=observed).length/sums.length;
+ const {p}=evaluate(sample);
+ // Five standard errors of the estimate, about 0.01.
+ assert.ok(Math.abs(p-exact)<5*Math.sqrt(exact*(1-exact)/SIGN_FLIPS)+1/SIGN_FLIPS,`${p} ${exact}`);
+ assert.equal(evaluate(sample).p,p);
 });

@@ -18200,6 +18200,51 @@ fn a_copy_not_shown_yet_moves_with_a_rename_and_a_move() {
     assert_eq!(copy.view().cwd().unwrap(), b"/tmp/l/n/d");
 }
 
+/// A rename moves the working directory of a process in another mount
+/// namespace too when its path to the renamed directory is another one
+/// there, as on a mount moved elsewhere in the renamer's namespace: Linux's
+/// `d_move` moves the dentry its `fs_struct` holds.
+#[test]
+fn a_rename_moves_a_working_directory_in_another_mount_namespace() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/q"[..]),
+        (0x60, b"/tmp/q/m"),
+        (0x80, b"/tmp/q/n"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let m = put(&mut f, 0x60, b"/tmp/q/m");
+    assert_eq!(f.ret(165, &[none, m, tmpfs, 0, 0]), 0);
+    let d = put(&mut f, 0xa0, b"/tmp/q/m/d");
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    assert_eq!(f.ret(80, &[d]), 0);
+    let other = f.kernel.files.for_clone(false, false).unwrap();
+    let (home, root) = (put(&mut f, 0xc0, b"/tmp"), put(&mut f, 0xd0, b"/"));
+    assert_eq!(f.ret(80, &[home]), 0);
+    // In a mount namespace of its own, whose mounts are private, the mount
+    // is at /tmp/q/n.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let n = put(&mut f, 0x80, b"/tmp/q/n");
+    assert_eq!(f.ret(165, &[m, n, 0, 8192, 0]), 0);
+    let (from, to) = (
+        put(&mut f, 0xe0, b"/tmp/q/n/d"),
+        put(&mut f, 0x100, b"/tmp/q/n/e"),
+    );
+    assert_eq!(f.ret(82, &[from, to]), 0);
+    assert_eq!(other.view().cwd().unwrap(), b"/tmp/q/m/e");
+    // Back again, with the name as it is in both namespaces.
+    let (back, here) = (
+        put(&mut f, 0x120, b"/tmp/q/n/e"),
+        put(&mut f, 0x140, b"/tmp/q/n/d"),
+    );
+    assert_eq!(f.ret(82, &[back, here]), 0);
+    assert_eq!(other.view().cwd().unwrap(), b"/tmp/q/m/d");
+}
+
 /// A path from a directory's descriptor on a tmpfs mount starts at that
 /// directory, by the path it was opened at, not its path in the tmpfs.
 #[test]

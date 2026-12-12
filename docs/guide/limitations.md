@@ -50,11 +50,12 @@ verified.
   `/proc/<pid>/exe`, where Linux's `d_move` moves them in each.
 - **A working directory reached through another path**: a rename moves
   every process's working directory (and root) at the renamed name or
-  below it, but one reached through another path to the same directory (a
-  bind mount of it or of a directory above it, or its path in another
-  mount namespace where the renamed name is elsewhere) stays at the old
-  path for `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's
-  `d_move` moves it too. Open descriptors move for every process.
+  below it, and in another mount namespace one at or below any path where
+  a mount there shows the renamed file. In the renamer's own mount
+  namespace, one reached through another path to the same directory (a
+  bind mount of it or of a directory above it) stays at the old path for
+  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
+  moves it too. Open descriptors move for every process.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

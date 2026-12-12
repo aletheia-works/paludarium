@@ -582,16 +582,30 @@ impl Entry {
     }
     /// Whether it shows the same file system as `other`.
     fn same_files(&self, other: &Self) -> bool {
-        match (&self.backing, &other.backing) {
-            (Backing::Memory(a), Backing::Memory(b)) => Arc::ptr_eq(a, b),
-            (Backing::Generated(a), Backing::Generated(b)) => {
+        self.backing.same_files(&other.backing)
+    }
+}
+impl Backing {
+    /// Whether it is the same file system as `other`.
+    fn same_files(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Memory(a), Self::Memory(b)) => Arc::ptr_eq(a, b),
+            (Self::Generated(a), Self::Generated(b)) => {
                 a.0.kind == b.0.kind && a.0.device == b.0.device
             }
-            (Backing::Memory(_) | Backing::Generated(_), _)
-            | (_, Backing::Memory(_) | Backing::Generated(_)) => false,
+            (Self::Memory(_) | Self::Generated(_), _)
+            | (_, Self::Memory(_) | Self::Generated(_)) => false,
             _ => true,
         }
     }
+}
+/// Where a file is in its file system ([`NamespacedFs::place_of`]), which
+/// another table may show at other paths
+/// ([`NamespacedFs::paths_showing`]).
+#[derive(Clone)]
+pub struct Place {
+    backing: Backing,
+    path: Vec<u8>,
 }
 
 /// Where `statmount` and `listmount` look from ([`NamespacedFs::reaches`]):
@@ -1501,6 +1515,36 @@ impl NamespacedFs {
         let entries = self.table.snapshot();
         let e = entries.iter().find(|e| e.id() == id && !e.hidden)?;
         Some(self.target_entry(&entries, e, true))
+    }
+    /// Where the file at the resolved `path` is in its file system: its
+    /// last name is not followed, nor a mount on it entered, and it may be
+    /// missing, as for a name a rename gives or takes (Linux's dentry in
+    /// its parent's mount).
+    pub fn place_of(&self, path: &[u8]) -> Result<Place, Errno> {
+        let entries = self.table.snapshot();
+        let loc = self.walk_keeping(&entries, path, false, true, false)?;
+        let e = self.entry(&entries, &loc);
+        Ok(Place {
+            backing: e.backing.clone(),
+            path: e.inside(&loc.path),
+        })
+    }
+    /// Each path from the machine's root at which a mount of this table
+    /// shows `old`, with the path at which the same mount shows `new` (a
+    /// place on the same file system), if it does. A path may lead to
+    /// another file, as through a mount another covers.
+    #[must_use]
+    pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let entries = self.table.snapshot();
+        let through = |e: &Entry, at: &Place| {
+            (e.backing.same_files(&at.backing) && within(&at.path, &e.root))
+                .then(|| joined(&e.point, &relative(&e.root, &at.path)))
+        };
+        entries
+            .iter()
+            .filter(|e| !e.hidden)
+            .filter_map(|e| Some((through(e, old)?, through(e, new))))
+            .collect()
     }
     fn target_entry(&self, entries: &[Entry], e: &Entry, root: bool) -> Target {
         let id = e.id();

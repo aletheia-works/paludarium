@@ -639,19 +639,30 @@ impl Files {
     /// The roots and working directories of other processes that a rename
     /// of `old` to `new` (both swapped if `exchange`) moves, found before
     /// it: Linux's `d_move` moves the dentry each `fs_struct` holds,
-    /// whoever renames it. One under either name moves in every mount
-    /// namespace where that name is the same file. The caller holds
+    /// whoever renames it. One under either name moves in this mount
+    /// namespace, and in another one under a path at which a mount there
+    /// shows that name's file. The caller holds
     /// [`crate::page_cache::PageCaches::moving_paths`] until
     /// [`Renaming::apply`] has moved them, once the rename is made.
     pub(crate) fn renaming(&self, old: &[u8], new: &[u8], exchange: bool) -> Renaming {
         let machine = self.machine_fs();
+        let ours = self.namespaced();
         let key = |fs: &dyn FileSystem, path: &[u8]| {
             let stat = fs.metadata(path, false).ok()?;
             Some((fs.device(path), stat.inode))
         };
-        let names: Vec<(&[u8], _)> = std::iter::once(old)
-            .chain(exchange.then_some(new))
-            .map(|name| (name, key(&*machine, name)))
+        // Each name that moves, where it goes, its file, and where that is
+        // in its file system and where it goes there.
+        let names: Vec<_> = std::iter::once((old, new))
+            .chain(exchange.then_some((new, old)))
+            .map(|(from, to)| {
+                (
+                    from,
+                    to,
+                    key(&*machine, from),
+                    ours.place_of(from).ok().zip(ours.place_of(to).ok()),
+                )
+            })
             .collect();
         let own = Arc::as_ptr(&self.cwd).addr();
         let mut views = Vec::new();
@@ -664,24 +675,34 @@ impl Files {
             else {
                 continue;
             };
-            let theirs = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-            let moves = names.iter().any(|(name, at)| {
+            let (theirs, namespaced) = {
+                let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
+            };
+            let mut moves = Vec::new();
+            for (from, to, at, places) in &names {
+                if Arc::ptr_eq(namespaced.table(), ours.table()) {
+                    moves.push((from.to_vec(), to.to_vec()));
+                } else if let (Some(at), Some((from, to))) = (at, places) {
+                    moves.extend(
+                        namespaced
+                            .paths_showing(from, to)
+                            .into_iter()
+                            .filter_map(|(from, to)| Some((from, to?)))
+                            .filter(|(from, _)| key(&*theirs, from).as_ref() == Some(at)),
+                    );
+                }
+            }
+            moves.retain(|(from, to)| {
                 [&root, &cwd]
                     .iter()
-                    .any(|p| renamed_path(p, name, name, false).is_some())
-                    && (Arc::ptr_eq(&theirs, &machine)
-                        || at.is_some() && key(&*theirs, name) == *at)
+                    .any(|p| renamed_path(p, from, to, false).is_some())
             });
-            if moves {
-                views.push(view);
+            if !moves.is_empty() {
+                views.push((view, moves));
             }
         }
-        Renaming {
-            views,
-            old: old.to_vec(),
-            new: new.to_vec(),
-            exchange,
-        }
+        Renaming { views }
     }
     /// This process's files as [`FilesView`] shows them to others.
     pub(crate) fn view(&self) -> FilesView {
@@ -11161,19 +11182,23 @@ fn renamed_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<
     under(old, new).or_else(|| exchange.then(|| under(new, old)).flatten())
 }
 /// The roots and working directories of other processes that a rename
-/// moves ([`Files::renaming`]).
+/// moves ([`Files::renaming`]), each with the paths, from the machine's
+/// root as its mount namespace shows them, that move and where to.
 pub(crate) struct Renaming {
-    views: Vec<FilesView>,
-    old: Vec<u8>,
-    new: Vec<u8>,
-    exchange: bool,
+    views: Vec<(FilesView, Vec<Move>)>,
 }
+/// A path, from the machine's root, that a rename moves, and where to.
+type Move = (Vec<u8>, Vec<u8>);
 impl Renaming {
     /// Moves them, once the rename is made: each keeps its holds, as the
     /// files and mounts they are on stay the same.
     pub(crate) fn apply(self) {
-        let moved = |p: &[u8]| renamed_path(p, &self.old, &self.new, self.exchange);
-        for view in &self.views {
+        for (view, moves) in &self.views {
+            let moved = |p: &[u8]| {
+                moves
+                    .iter()
+                    .find_map(|(from, to)| renamed_path(p, from, to, false))
+            };
             let (Some(space), Some(root), Some(cwd)) = (
                 view.space.upgrade(),
                 view.root.upgrade(),

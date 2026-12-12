@@ -1525,3 +1525,50 @@ fn a_table_that_goes_takes_out_every_mount() {
     assert!(changes.iter().all(|(_, change)| *change == Detach));
     assert_eq!(changes.len(), 1 + fs.mounts().len());
 }
+
+/// A rename in one mount namespace moves the mounts below the renamed
+/// directory in another namespace's table too, each at its path there, as
+/// Linux's mounts are on the renamed dentry: in a copy, and with the
+/// directory exchanged.
+#[test]
+fn a_rename_moves_the_mounts_below_it_in_every_table() {
+    let (lower, fs) = machine();
+    fs.mount(b"/tmp/m/under", tmpfs(0)).unwrap();
+    fs.open(b"/tmp/m/under/x", 66, 0o600).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    copy.rename(b"/tmp/m", b"/tmp/p").unwrap();
+    for each in [&fs, &copy] {
+        assert!(each.metadata(b"/tmp/p/under/x", true).is_ok());
+        assert!(each.mounts().iter().any(|m| m.path == b"/tmp/p/under"));
+        assert!(!each.mounts().iter().any(|m| m.path == b"/tmp/m/under"));
+    }
+    fs.mkdir(b"/tmp/q", 0o755).unwrap();
+    fs.rename_with(b"/tmp/p", b"/tmp/q", 2).unwrap();
+    for each in [&fs, &copy] {
+        assert!(each.metadata(b"/tmp/q/under/x", true).is_ok());
+        assert!(each.mounts().iter().any(|m| m.path == b"/tmp/q/under"));
+    }
+}
+
+/// A rename in one mount namespace of a bind mount's source, or of a
+/// directory above it, keeps the bind mount in another namespace on the
+/// same directory, as Linux's mount holds its root dentry.
+#[test]
+fn a_rename_keeps_a_bind_mount_of_another_table_on_its_source() {
+    let (lower, fs) = machine();
+    fs.mkdir(b"/tmp/m/s", 0o755).unwrap();
+    fs.mkdir(b"/tmp/b", 0o755).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    copy.bind(b"/tmp/m/s", b"/tmp/b", false).unwrap();
+    fs.rename(b"/tmp/m/s", b"/tmp/m/t").unwrap();
+    fs.open(b"/tmp/m/t/x", 66, 0o600).unwrap();
+    assert!(copy.metadata(b"/tmp/b/x", true).is_ok());
+    let line = copy.mounts().pop().unwrap();
+    assert_eq!(
+        (&line.path[..], &line.root[..]),
+        (&b"/tmp/b"[..], &b"/tmp/m/t"[..])
+    );
+    fs.rename(b"/tmp/m", b"/tmp/n").unwrap();
+    assert!(copy.metadata(b"/tmp/b/x", true).is_ok());
+    assert_eq!(copy.mounts().pop().unwrap().root, b"/tmp/n/t");
+}

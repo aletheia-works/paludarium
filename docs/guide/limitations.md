@@ -1546,9 +1546,7 @@ verified.
   and working directories along, but an open descriptor keeps the path it
   was opened at for what it does by path (`fchdir`, a lookup from it).
   Mounts are kept by their mount
-  points' paths: a rename moves the mounts below the directory in the
-  caller's namespace only, so another namespace's copies stay at the old
-  path, and `rmdir` of a directory that is a mount point in another
+  points' paths: `rmdir` of a directory that is a mount point in another
   namespace leaves that mount there, where Linux detaches it. A detached
   mount's open files keep working, but a working directory or a descriptor
   in it is used by its path, which no longer leads there. For the same
@@ -1557,8 +1555,7 @@ verified.
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
   finds those of the mount it entered. A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
-  path: a rename in another namespace leaves it at the old path, and when
-  its source is removed it shows nothing, where Linux keeps the deleted
+  path: when its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks

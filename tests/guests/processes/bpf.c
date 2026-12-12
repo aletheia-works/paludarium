@@ -375,6 +375,19 @@ static int case_calls(void) {
     q.info.bpf_fd = (uint32_t)named;
     q.bytes[20] = 1;
     say("info with more %ld", bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q));
+    /* A SHA-256 asked of a hash, which has none: 96 bytes take the whole
+       hash pointer, and Linux 7.0 and master both refuse it. */
+    struct {
+        struct map_info mi;
+        uint64_t hash;
+    } wide;
+    uint8_t sha[32];
+    memset(&wide, 0, sizeof wide);
+    wide.hash = (uintptr_t)sha;
+    q.bytes[20] = 0;
+    q.info.info_len = sizeof wide;
+    q.info.info = (uintptr_t)&wide;
+    say("info with a hash %ld len %zu", bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q), sizeof wide);
     close(named);
     close(readonly);
     close(writeonly);

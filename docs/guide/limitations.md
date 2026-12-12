@@ -874,7 +874,13 @@ verified.
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they
   start at 1 and do not see the host's maps. A map's SHA-256
-  (`bpf_map_info.hash`) is `EINVAL`.
+  (`bpf_map_info.hash`) is `EINVAL`. Where `BPF_OBJ_GET_INFO_BY_FD`'s
+  checks differ between 7.0 and master, they are those of the kernel that
+  refuses. Bytes past `hash_size` (from 100) that are not 0 are `E2BIG`,
+  as on master; 7.0 checks only from the end of its structure's padding
+  (104). A length that takes part of `hash` (from 89 to 95 bytes) reads
+  that part in, as 7.0 does, so a part that is not 0 asks for a SHA-256
+  and is `EINVAL`; master reads `hash` only whole and takes it.
 - **Virtual CPUs**: a thread that has registered `rseq` runs on a virtual
   CPU, not on a CPU of the host's, so the CPU its area and `getcpu` show is
   not where the host runs it, and `/proc/<pid>/stat` shows CPU 0. Its

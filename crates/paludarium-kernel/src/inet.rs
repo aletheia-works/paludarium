@@ -5725,6 +5725,8 @@ impl InetSocket {
         let hash = u32::from_le_bytes(self.random()).max(1);
         let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
+        // The listener's traffic class (`tcp_v6_send_synack`).
+        sent.tclass = theirs.traffic_class;
         let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);

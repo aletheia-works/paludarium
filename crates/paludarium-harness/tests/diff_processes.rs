@@ -1399,6 +1399,7 @@ mod linux {
         uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
+        uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),
         uring_waitid => ("uring-waitid", "uring-waitid"),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

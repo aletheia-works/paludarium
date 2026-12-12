@@ -700,6 +700,10 @@ struct Hashed {
     user_data: u64,
     opcode: u8,
     file: usize,
+    /// Its file is a ring, taken by its descriptor (`REQ_F_INFLIGHT`,
+    /// `io_file_get_normal`), which the exit of its thread alone cancels it
+    /// for too.
+    tracked: bool,
     cancelled: bool,
     seq: Option<u32>,
 }
@@ -2171,7 +2175,12 @@ fn fget(c: &Context<'_>, fd: i32) -> Result<crate::files::Descriptor, Errno> {
 
 /// Whether `d` is a ring, which none may register (`io_is_uring_fops`).
 fn is_ring(d: &crate::files::Descriptor) -> bool {
-    d.file.as_any().is_some_and(|v| v.is::<Ring>())
+    is_ring_file(&d.file)
+}
+
+/// Whether `file` is a ring (`io_is_uring_fops`).
+fn is_ring_file(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|v| v.is::<Ring>())
 }
 
 /// Linux's `io_read` and `io_write`, run inline, and the completion's
@@ -3434,26 +3443,32 @@ pub(crate) fn next_deadline(c: &Context<'_>) -> Option<u64> {
 /// Cancels the requests the thread `inbox` belongs to submitted that wait
 /// for their files, as it calls `execve` (`io_uring_task_cancel`, all of
 /// them) or its whole process exits (Linux master's
-/// `io_task_group_exiting`): each leaves its wait and fails with
-/// `ECANCELED` as its task work runs ([`Deferred::Poll`]).
-pub(crate) fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
-    // Every request of the thread in a ring's cancel table is cancelled
+/// `io_task_group_exiting`), with `all`; or, as it exits alone
+/// (`io_uring_files_cancel`), those that wait for a ring
+/// ([`Hashed::tracked`]): each leaves its wait and fails with `ECANCELED`
+/// as its task work runs ([`Deferred::Poll`]).
+pub(crate) fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
+    // Every such request of the thread in a ring's cancel table is cancelled
     // (`io_poll_remove_all`), one whose file became ready too: its task work,
     // queued already, fails it.
     let owner = Arc::as_ptr(inbox) as usize;
+    let mut found = Vec::new();
     for file in live_rings(polls) {
         if let Ok(ring) = downcast(&file) {
             let mut cancels = ring.cancels.lock().unwrap_or_else(PoisonError::into_inner);
-            for hashed in cancels.hashed.iter_mut().filter(|h| h.inbox == owner) {
+            let matched = |h: &&mut Hashed| h.inbox == owner && (all || h.tracked);
+            for hashed in cancels.hashed.iter_mut().filter(matched) {
                 hashed.cancelled = true;
+                found.push((std::ptr::from_ref(ring).cast::<()>(), hashed.id));
             }
         }
     }
     let cancelled: Vec<Armed> = {
         let mut armed = polls.armed.lock().unwrap_or_else(PoisonError::into_inner);
-        let (cancelled, kept) = std::mem::take(&mut *armed)
-            .into_iter()
-            .partition(|a| Arc::ptr_eq(&a.inbox, inbox) && !a.queued());
+        let (cancelled, kept) = std::mem::take(&mut *armed).into_iter().partition(|a| {
+            let ring = a.ring.as_ptr().cast::<()>();
+            Arc::ptr_eq(&a.inbox, inbox) && !a.queued() && (all || found.contains(&(ring, a.id)))
+        });
         *armed = kept;
         polls
             .count
@@ -3527,7 +3542,7 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
     };
     run_own(c);
     cancel_held_back(&c.processes.io_uring, c.inbox);
-    cancel_task(&c.processes.io_uring, c.inbox);
+    cancel_task(&c.processes.io_uring, c.inbox, true);
     timeout::kill(&c.processes.io_uring, c.inbox);
     futex::kill(&c.processes.io_uring, c.inbox);
     waitid::kill(c);
@@ -3541,12 +3556,15 @@ pub(crate) fn cancel_all_task(c: &mut Context<'_>) {
 /// registered ring descriptors go (`io_uring_unreg_ringfd`), and the task
 /// work it still has runs as an exiting task's does ([`run_terminated`]),
 /// as will any added later. A whole process's exit ran
-/// [`cancel_all_task`] first; a request of a thread that exits alone waits
-/// on, and fails once its file is ready. Here the thread waits for a ring
-/// another holds, as Linux's `exit_task_work` takes `uring_lock` in the
-/// thread that exits: no worker runs this work.
+/// [`cancel_all_task`] first; a thread that exits alone cancels the
+/// requests it submitted that wait for a ring (`io_uring_files_cancel`,
+/// [`cancel_task`] without `all`) and its futex waits, and its other
+/// requests wait on, and fail once their files are ready. Here the thread
+/// waits for a ring another holds, as Linux's `exit_task_work` takes
+/// `uring_lock` in the thread that exits: no worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
     unregister_all_rings(inbox);
+    cancel_task(polls, inbox, false);
     futex::kill(polls, inbox);
     let work = {
         let mut task_work = inbox.task_work();
@@ -3750,6 +3768,7 @@ impl Ring {
             user_data: request.user_data,
             opcode: request.opcode,
             file: file_identity(file),
+            tracked: is_ring_file(file),
             cancelled: false,
             seq: None,
         });

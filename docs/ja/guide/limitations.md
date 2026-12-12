@@ -836,9 +836,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   取り消しは、ファイルを待つ要求と同じです（Linux はワーカーに割り込みます）。ソケットへの
   splice は、途中からそこで待つことがあります。タイムアウトの期限は、そのプロセスが走れるチェックポイントで
   来ます。すべてのスレッドが `nanosleep` で眠るあいだに期限が来たものは、眠りが終わるときに
-  完了します（Linux のタイマーはその時点で完了させます）。単独で終了するスレッドは、リングを待つポーリングを
-  残します（Linux は取り消します）。自分の要求にポーリングされるリングは、その要求が終わるまで
-  残ります。setup のフラグ `IORING_SETUP_IOPOLL`、`_SQPOLL`、
+  完了します（Linux のタイマーはその時点で完了させます）。自分の要求にポーリングされるリングは、
+  その要求が終わるまで残ります。setup のフラグ `IORING_SETUP_IOPOLL`、`_SQPOLL`、
   `_SQ_AFF`、`_ATTACH_WQ`、`_NO_MMAP`、`_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL`、`_SQ_REWIND` は
   `EINVAL` です。`io_uring_register` は `IORING_REGISTER_PROBE`、
   `IORING_REGISTER_BUFFERS`、`IORING_UNREGISTER_BUFFERS`、`IORING_REGISTER_BUFFERS2`、

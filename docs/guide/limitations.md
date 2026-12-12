@@ -1050,9 +1050,8 @@ verified.
   of it. A timeout expires at
   the checkpoints where its process can run: one due while every thread
   sleeps in `nanosleep` completes as the sleep ends, where Linux's timer
-  completes it then. A thread that exits alone leaves its polls of rings
-  waiting, where Linux cancels them, and a ring polled by a request of its
-  own stays until that request ends. The setup flags
+  completes it then. A ring polled by a request of its own stays until
+  that request ends. The setup flags
   `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ`,
   `_NO_MMAP`, `_REGISTERED_FD_ONLY`, `_HYBRID_IOPOLL` and `_SQ_REWIND`
   give `EINVAL`, and `io_uring_register` has only `IORING_REGISTER_PROBE`,

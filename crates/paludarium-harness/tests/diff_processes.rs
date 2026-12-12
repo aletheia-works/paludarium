@@ -520,6 +520,7 @@ mod linux {
         copy_out_structs => ("copy-out-structs", "copy-out"),
         copy_out_sys => ("copy-out-sys", "copy-out"),
         copy_out_taken => ("copy-out-taken", "copy-out"),
+        copy_out_taken_vector => ("copy-out-taken-vector", "copy-out"),
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         dnotify_calls => ("dnotify-calls", "inotify"),

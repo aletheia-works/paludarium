@@ -5121,6 +5121,14 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let pipe = crate::sockets::pipe(&file).is_some();
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+    // A signal file, an eventfd and a timerfd read into the buffers in turn,
+    // as into one, taking what they read first.
+    if let Some(kind) = taken_first(&file)
+        && segments.iter().any(|&(_, length)| length > 0)
+    {
+        let flags = rw_flags(&file, flags, false)?;
+        return read_taken(c, &file, kind, &segments, flags & RWF_NOWAIT != 0);
+    }
     // A regular file's read copies out up to the page that faults.
     let partial = !pipe && !writable(c, &segments);
     if partial && !copies_in_part(&file, &file.stat()?) {
@@ -5412,6 +5420,7 @@ fn pipe_write(
     }
     Some(written)
 }
+
 /// A file whose read takes what it gives before it copies it out, so that
 /// a copy that faults loses it.
 #[derive(Clone, Copy)]
@@ -5436,8 +5445,9 @@ fn taken_first(file: &Arc<dyn FileHandle>) -> Option<Taken> {
         None
     }
 }
-/// `read(2)` of a [`Taken`] file into the guest's `len` bytes at `at`,
-/// which `access_ok` has passed. Each takes what it reads first and then
+/// `read(2)` and `readv(2)` of a [`Taken`] file into the guest's buffers
+/// `segments`, which `access_ok` has passed, in turn as one; with `nowait`
+/// (`RWF_NOWAIT`) it does not wait. Each takes what it reads first and then
 /// copies it out up to the page it cannot write, whose fault counts as the
 /// copy's:
 /// - a signal file takes its records one at a time, the one that meets
@@ -5451,12 +5461,24 @@ fn read_taken(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     kind: Taken,
-    at: u64,
-    len: usize,
+    segments: &[(u64, usize)],
+    nowait: bool,
 ) -> Result<u64, Errno> {
-    let writable = crate::inotify::writable(c, at, len);
+    let len = segments.iter().map(|&(_, length)| length).sum::<usize>();
+    // The bytes that can be written, in order, and the address of the
+    // first that cannot.
+    let mut writable = 0;
+    let mut fault = None;
+    for &(base, length) in segments {
+        let fits = crate::inotify::writable(c, base, length);
+        writable += fits;
+        if fits < length {
+            fault = Some(base.wrapping_add(fits as u64));
+            break;
+        }
+    }
     let size = match kind {
-        Taken::Signals if writable < len => {
+        Taken::Signals if fault.is_some() => {
             let record = crate::signalfd::RECORD;
             (len / record).min(writable / record + 1) * record
         }
@@ -5468,15 +5490,12 @@ fn read_taken(
         return Err(Errno::EBADF);
     }
     access_permission(c, file)?;
-    let count = read_blocking(c, file, &mut b)?;
-    let shown = count.min(writable);
-    c.mem
-        .write(GuestAddr(at), &b[..shown])
-        .map_err(|_| Errno::EFAULT)?;
-    if count <= writable {
+    let count = read_waiting(c, file, &mut b, nowait)?;
+    scatter(c, segments, &b[..count.min(writable)])?;
+    let Some(fault) = fault.filter(|_| count > writable) else {
         return Ok(count as u64);
-    }
-    crate::inotify::copy_faulted(c, at, writable);
+    };
+    crate::inotify::copy_faulted(c, fault, 0);
     let given = match kind {
         Taken::Signals => writable / crate::signalfd::RECORD * crate::signalfd::RECORD,
         Taken::Count => 0,
@@ -6828,7 +6847,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(kind) = taken_first(&d.file)
             {
                 crate::sockets::access_ok_u64(a[1], a[2])?;
-                return read_taken(c, &d.file, kind, a[1], len);
+                return read_taken(c, &d.file, kind, &[(a[1], len)], false);
             }
             // A fanotify group takes responses to its permission events.
             if n == 1

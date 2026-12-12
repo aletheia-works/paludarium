@@ -346,6 +346,67 @@ static int case_taken(void) {
     return 0;
 }
 
+/* readv of a signal file, an eventfd and a timerfd: the buffers in turn as
+ * one, what is taken copied out up to the page that faults, a record or a
+ * count across two buffers too. */
+static int case_taken_vector(void) {
+    char *end = edge(), buf[256];
+    char *kernel = (char *)-4096L;
+    sigset_t set, pending;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    if (sigprocmask(SIG_BLOCK, &set, NULL)) return 87;
+    int sfd = signalfd(-1, &set, SFD_NONBLOCK);
+    if (sfd < 0) return 88;
+    raise(SIGUSR1);
+    raise(SIGUSR2);
+    struct iovec split[2] = {{buf, 100}, {end - 92, 156}};
+    long r = result(readv(sfd, split, 2));
+    printf("signalfd split=%ld first=%d second=%d left=%d\n", r, *(int *)buf == SIGUSR1,
+           *(int *)(end - 64) == SIGUSR2, LEFT());
+    raise(SIGUSR1);
+    struct iovec none[1] = {{end, 128}};
+    r = result(readv(sfd, none, 1));
+    printf("signalfd none=%ld left=%d\n", r, LEFT());
+    printf("signalfd empty=%ld\n", result(readv(sfd, none, 1)));
+    raise(SIGUSR1);
+    struct iovec kernel_part[2] = {{buf, 128}, {kernel, 128}};
+    r = result(readv(sfd, kernel_part, 2));
+    printf("signalfd kernel=%ld left=%d\n", r, LEFT());
+    printf("signalfd after=%ld\n", result(read(sfd, buf, 128)));
+    close(sfd);
+
+    uint64_t value = 0;
+    int efd = eventfd(5, EFD_NONBLOCK);
+    if (efd < 0) return 89;
+    memset(buf, 0xaa, 8);
+    struct iovec count[2] = {{buf, 4}, {end - 2, 4}};
+    r = result(readv(efd, count, 2));
+    printf("eventfd part=%ld wrote=%d next=%ld\n", r, *(uint32_t *)buf == 5,
+           result(read(efd, &value, 8)));
+    value = 7;
+    if (write(efd, &value, 8) != 8) return 90;
+    struct iovec whole[2] = {{buf, 3}, {buf + 64, 5}};
+    r = result(readv(efd, whole, 2));
+    memcpy(&value, buf, 3);
+    memcpy((char *)&value + 3, buf + 64, 5);
+    printf("eventfd whole=%ld value=%llu\n", r, (unsigned long long)value);
+    close(efd);
+
+    int tfd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    if (tfd < 0) return 92;
+    struct itimerspec past = {{0, 0}, {0, 1}};
+    struct pollfd p = {tfd, POLLIN, 0};
+    if (EXPIRE()) return 93;
+    struct iovec ticks[2] = {{buf, 2}, {end - 2, 6}};
+    r = result(readv(tfd, ticks, 2));
+    printf("timerfd part=%ld wrote=%d next=%ld\n", r, buf[0] == 1 && buf[1] == 0,
+           result(read(tfd, &value, 8)));
+    close(tfd);
+    return 0;
+}
+
 /* getsockopt as sk_getsockopt: the value up to the page that faults, then
  * EFAULT with *len as it was. */
 static int case_getsockopt(void) {
@@ -1279,6 +1340,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
     if (!strcmp(mode, "copy-out-taken")) return case_taken();
+    if (!strcmp(mode, "copy-out-taken-vector")) return case_taken_vector();
     if (!strcmp(mode, "copy-out-sys")) return case_sys();
     if (!strcmp(mode, "copy-out-tty")) return case_tty();
     if (!strcmp(mode, "copy-out-inet")) return case_inet();

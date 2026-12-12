@@ -199,8 +199,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
   `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
   行いません。また、Linux がファイルの操作の前でも中でも返す errno
-  （`EINVAL`、`EFAULT`。eventfd に小さすぎるバッファを渡したときなど）で失敗した読み書きは、
-  前で断られたものとして数えません。
+  （`EINVAL`、`EFAULT`。eventfd に小さすぎるバッファを渡したときや、inotify、fanotify、
+  シグナルファイル、eventfd、timerfd の読み出しが読んだものを取ってから書き出しでフォルトしたとき
+  など）で失敗した読み書きは、前で断られたものとして `syscr` に数えません。Linux は数えます。
   CPU 時間のユーザー時間とシステム時間への分け方は近似です。Linux は、タスクをユーザーモードか
   カーネルモードで見つけたティックから比を取り、正確な実行時間に合わせて分けます
   （`cputime_adjust`）。`VIRT_CPU_ACCOUNTING_GEN` では、カーネルに入ってから出るまでの時間で
@@ -429,11 +430,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通知、`UFFDIO_API` の返答、`listmount` の ID、`statmount` の文字列とそのあとの構造体（文字列で
   フォールトすると構造体は書きません）、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
   も同じで、そのあと `EFAULT` になります。読み込みの形式より小さいバッファーは、バッファーを
-  見る前に `ENOSPC` です。シグナルファイル、eventfd、timerfd の `read` は、Linux と同じく読んだものを
-  取ってから書き出すので、そのページにかかったものは失われます。シグナルファイルはフォルトした
-  レコードの前の丸ごとのレコードを、timerfd はカウントのうち写せたバイトを返し、どちらも何もなければ
-  `EFAULT` です。eventfd は `EFAULT` です。これらの `readv` は今も丸ごと書くか何も書かないかで、
-  フォルトするときは何も取りません。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
+  見る前に `ENOSPC` です。シグナルファイル、eventfd、timerfd の `read` と `readv` は、Linux と同じく
+  読んだものを取ってから書き出し（`readv` はバッファーを順に一つのものとして扱います）、そのページに
+  かかったものは失われます。シグナルファイルはフォルトしたレコードの前の丸ごとのレコードを、timerfd は
+  カウントのうち写せたバイトを返し、どちらも何もなければ `EFAULT` です。eventfd は `EFAULT` です。
+  Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
   `mq_timedreceive` の優先度、`io_setup` のコンテキスト、`lsm_list_modules` の ID、
   `UFFDIO_REGISTER` の ioctl は、Linux でもここでも丸ごと書くか何も書かないかです。パイプと
   通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
@@ -485,8 +486,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   コピーの前にバッファを確かめるシステムコール（一部のソケットの呼び出しなど）がそこで
   `EFAULT` になるときは `page-faults` を数えませんが、Linux はコピーのフォルトを一つ数えます。
   失敗したコピーは Linux と同じく一つ数え、inotify、fanotify、シグナルファイル、eventfd、timerfd の
-  読み出しと `epoll_wait` も
-  そこで失敗すれば一つ数えます。この読み出しは一つと数えますが、Linux の `copy_to_user` は
+  読み出しと `epoll_wait` もそこで失敗すれば一つ数えます。この読み出しは一つと数えますが、Linux の `copy_to_user` は
   速い短い `rep movsb`（FSRM）のない CPU ではフォルトしたところから 1 バイトずつやり直すので、
   二つ数えることがあります。
   コンテキストスイッチはスレッドが眠ることで、プリエンプションは数えません（`rseq` のスレッドが

@@ -596,6 +596,9 @@ mod linux {
         int3 => ("int3", "single-step"),
         invalid_clone => ("invalid-clone", "process"),
         invalid_wait => ("invalid-wait", "process"),
+        // Writes net.ipv6.auto_flowlabels in a network namespace of its
+        // own (so as root).
+        ip_autoflowlabel => ("ip-autoflowlabel", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_cmsg => ("ip-cmsg", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

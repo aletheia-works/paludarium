@@ -3510,7 +3510,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     は、それが知らせるデータグラムで経路を引き当て（`icmp6_send`）、IPv4 のものと同じく
     ハッシュします。ポリシー 1 では connect されたソケットのフローのハッシュで、ポリシー 3
     では内側のハッシュなしで混ぜます。そのフローラベルはデータグラムのもので、
-    `net.ipv6.auto_flowlabels` が自動のものを付けるとき（1 か 3）はそれ、ほかはなしです。
+    `net.ipv6.auto_flowlabels` と送ったソケットの `IPV6_AUTOFLOWLABEL` が自動のものを付けるときはそれ、ほかはなしです。
     ヘッダのとおりに取りますが、ポリシー 3 ではマシンのバイト順です
     （`ip6_multipath_l3_keys`、`skb_flow_dissect_flow_keys`）。答えは自分の引き当てで選ばれる
     端を通って返ります。
@@ -5013,9 +5013,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     （送り元、宛先、プロトコル）です。`fib_multipath_use_neigh` は同じように 0 か 1 を取り
     （`proc_dou8vec_minmax`）、新しい名前空間では 0 です。`auto_flowlabels` は 0 から 3 を取り、
     新しい名前空間では 1 です（`IP6_DEFAULT_AUTO_FLOW_LABELS`）。フィルターが見る
-    IPv6 の UDP のデータグラムと TCP のセグメントは、送り手の名前空間のものが 1 か 3 のときは、
-    `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じくハッシュから作る自動のフローラベルを
-    持ち（`ip6_make_flowlabel`）、0 と 2 では持ちません。
+    IPv6 の UDP のデータグラムと TCP のセグメントは、送ったソケットの `IPV6_AUTOFLOWLABEL` が
+    オンのとき、また 3 ではそれによらず、ハッシュから作る自動のフローラベルを持ち、0 では持ちません
+    （`ip6_make_flowlabel`）。このオプションは IPv6 のソケットだけのもので、設定するまでは名前空間の
+    `auto_flowlabels` のとおり 1 と 3 でオンと読めます（`ip6_default_np_autolabel`）。`int` より
+    少ないバイトか、値なしで設定するとオフになり、accept したソケットは待ち受けのものを持ちます。
   - `ip_default_ttl` は 1 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 64
     （`IPDEFTTL`）です。`IP_TTL` のないソケットが、`hoplimit` のメトリックのない経路で送る IPv4 の
     パケットの TTL で（`ip4_dst_hoplimit`）、そのソケットの `IP_TTL` が経路によらず読む値です。
@@ -6385,7 +6387,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     なければ `net.ipv4.ip_default_ttl` の TTL と、接続したソケットなら `connect` が決める乱数から
     続く ID（ほかは乱数）が入ります。IPv6 のヘッダには `IPV6_UNICAST_HOPS`、なければ経路の
     `hoplimit` のメトリック、それもなければ出ていくデバイスの `hop_limit` のホップ限度（グループへの
-    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）と、`net.ipv6.auto_flowlabels` が付けるときはデータグラムのハッシュから作る自動の
+    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）と、`net.ipv6.auto_flowlabels` とソケットの `IPV6_AUTOFLOWLABEL` が付けるときはデータグラムのハッシュから作る自動の
     フローラベルが入ります。フィルターから見た TCP のセグメントのものは 64 です。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。

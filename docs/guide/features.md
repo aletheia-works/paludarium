@@ -4152,8 +4152,8 @@ kernel.
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
     is: under policy 1 by the flow hash of a connected socket, and under
     policy 3 mixed with no inner hash. Its flow label is the datagram's,
-    the auto one where `net.ipv6.auto_flowlabels` gives one (1 or 3), else
-    none, as its header has it, but under policy 3 in the machine's order
+    the auto one where `net.ipv6.auto_flowlabels` and the sending socket's
+    `IPV6_AUTOFLOWLABEL` give one, else none, as its header has it, but under policy 3 in the machine's order
     (`ip6_multipath_l3_keys`, `skb_flow_dissect_flow_keys`). An answer goes
     back by a lookup of its own, through whichever end that takes: the one
     its listener is bound to, or to a link-local address the one the packet
@@ -5935,9 +5935,12 @@ kernel.
     in a new namespace, and `auto_flowlabels` 0 to 3, 1 in a new namespace
     (`IP6_DEFAULT_AUTO_FLOW_LABELS`): an IPv6 UDP datagram and a TCP
     segment, as a filter sees them, carry the auto flow label of their hash
-    where the sender's namespace has 1 or 3, as a socket that has not set
-    `IPV6_AUTOFLOWLABEL` takes it (`ip6_make_flowlabel`), and none at 0
-    and 2.
+    where the sending socket's `IPV6_AUTOFLOWLABEL` is on, and at 3
+    whatever it is, but none at 0 (`ip6_make_flowlabel`). That option, of
+    an IPv6 socket alone, reads while unset as its namespace's
+    `auto_flowlabels` says, on at 1 and 3 (`ip6_default_np_autolabel`);
+    set from fewer bytes than an `int`'s, or from none, it is off, and an
+    accepted socket has its listener's.
   - `ip_default_ttl` takes 1 to 255 (`proc_dou8vec_minmax`), 64
     (`IPDEFTTL`) in every new namespace; it is the TTL of an IPv4 packet
     whose socket has no `IP_TTL` and whose route has no `hoplimit` metric
@@ -7584,7 +7587,7 @@ kernel.
     `hop_limit` (a datagram to a group takes `IP_MULTICAST_TTL` or
     `IPV6_MULTICAST_HOPS`, whatever its route), and the
     auto flow label of the datagram's hash, where `net.ipv6.auto_flowlabels`
-    gives one. A TCP segment's, as a filter sees it, is 64. The UDP
+    and the socket's `IPV6_AUTOFLOWLABEL` give one. A TCP segment's, as a filter sees it, is 64. The UDP
     checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
     that goes in fragments.
   - The context's `len` is the UDP header's and the payload's; `protocol`

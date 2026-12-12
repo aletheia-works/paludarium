@@ -7393,8 +7393,17 @@ kernel.
   unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
   does not; the verifier does as 7.0, the kernel that refuses. The stack
   is as deep as the least byte. Master names the register, offset and
-  size in other words. Such a pointer passed to a helper, used by an
-  atomic operation, or stored through over a spill is not verified yet.
+  size in other words. Such a pointer may be passed to a helper as the
+  map helpers' key or value or as where `bpf_skb_load_bytes` writes, with
+  the same bounds of each byte the helper may reach (the length's
+  greatest, for a length the verifier does not know). The verifier then
+  knows no key there, so even a lookup in an array may give NULL, and
+  the helper's writes leave every byte they may reach one the verifier
+  does not know, and a spill any of them touches a scalar it does not
+  know; master keeps a narrower spill whose spilled bytes are not
+  touched, and the verifier does as 7.0, which knows less. Such a pointer
+  used by an atomic operation, or stored through over a spill, is not
+  verified yet.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks
@@ -7431,8 +7440,9 @@ kernel.
   checks of a value's pointer, but no access or helper then takes it
   ("variable ctx access var_off=%s disallowed", `EACCES`). 7.0 checks the
   fixed offset before the variable one, and master the variable one
-  first, so their lines may differ; the verifier prints 7.0's. An instruction that loads or stores through the context
-  on one path may not through another pointer on another ("same insn
+  first, so their lines may differ; the verifier prints 7.0's. An
+  instruction that loads or stores through the context on one path may
+  not through another pointer on another ("same insn
   cannot be used with different pointers", `EINVAL`). Besides the map
   helpers, a program may call `bpf_skb_load_bytes` and
   `bpf_skb_load_bytes_relative`, with the context, an offset, a buffer on

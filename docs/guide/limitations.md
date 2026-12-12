@@ -739,8 +739,7 @@ verified.
   bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
   `may_goto`, indirect jumps, a stack's pointer with a variable offset
-  passed to a helper, used by an atomic operation or stored through over
-  a spill, and
+  used by an atomic operation or stored through over a spill, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader), once the shape's other

@@ -23,10 +23,10 @@
    a pointer that cannot be null compared with 0, a lookup's result
    compared with one (a value's, the map's), which tells where they are
    equal, a value's, the stack's or the context's pointer moved by an
-   index the verifier knows only the bounds of (refused ones by their
-   errno alone), and the
-   bounds and
-   access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
+   index the verifier knows only the bounds of, and the stack's passed so
+   to the map helpers and bpf_skb_load_bytes, which leaves every byte it
+   may write unknown (refused ones by their errno alone), and the bounds
+   and access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -570,6 +570,18 @@ static int case_maps(void) {
     LOAD_MAPS("stack zeros at an index", STACK_INDEXED(-15, 3), ST_B(10, -15, 0), ST_B(10, -14, 0),
               ST_B(10, -13, 0), ST_B(10, -12, 0), LDX_B(0, 6, 0), I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(),
               LDX_DW(0, 9, 0), EXIT());
+    /* The stack's pointer moved so as a lookup's key, and as where
+       bpf_skb_load_bytes writes: the zeros it may write over are bytes
+       the program does not know after it (the read at fp-13 would take
+       the jump to R9), the one at fp-12 is not. R7 keeps the context. */
+#define STACK_LOADED(mask) MOV_REG(7, 1), ST_B(10, -15, 0), ST_B(10, -14, 0), ST_B(10, -13, 0), \
+                           ST_B(10, -12, 0), STACK_INDEXED(-16, mask), MOV_REG(1, 7), MOV(2, 0), \
+                           MOV_REG(3, 6), MOV(4, 1), CALL(LOAD_BYTES)
+#define ZERO_AT(off) LDX_B(0, 10, off), I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(), LDX_DW(0, 9, 0), EXIT()
+    LOAD_MAPS("stack key at an index", STACK_INDEXED(-16, 7), MOV_REG(2, 6), LD_MAP(1, hash),
+              CALL(LOOKUP), MOV(0, 0), EXIT());
+    LOAD_MAPS("stack bytes loaded at an index", STACK_LOADED(7), MOV(0, 0), EXIT());
+    LOAD_MAPS("stack zero kept past bytes loaded at an index", STACK_LOADED(3), ZERO_AT(-12));
     /* The context's pointer moved so, which nothing then takes. */
 #define CTX_INDEXED MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 7), I(0x0f, 6, 0, 0, 0)
     LOAD_MAPS("context at an index", CTX_INDEXED, MOV(0, 0), EXIT());
@@ -663,6 +675,18 @@ static int case_maps(void) {
     VERDICT("stack index below the stack", STACK_INDEXED(-512, 7), LDX_B(0, 6, -8), EXIT());
     VERDICT("stack index past the frame pointer", STACK_INDEXED(-4, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
     VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
+    /* A zero bpf_skb_load_bytes may have written over at an index, a
+       spill of the context it may have written over (the fill is a
+       scalar), and a stack index past the frame pointer as a key and as
+       where the helper writes. */
+    VERDICT("stack zero gone under bytes loaded at an index", STACK_LOADED(3), ZERO_AT(-13));
+    VERDICT("stack spill gone under bytes loaded at an index", MOV_REG(7, 1), STX_DW(10, 7, -16),
+            STACK_INDEXED(-16, 7), MOV_REG(1, 7), MOV(2, 0), MOV_REG(3, 6), MOV(4, 1), CALL(LOAD_BYTES),
+            LDX_DW(1, 10, -16), LDX_W(0, 1, 0), EXIT());
+    VERDICT("stack key at an index past the frame pointer", STACK_INDEXED(-8, 7), MOV_REG(2, 6),
+            LD_MAP(1, hash), CALL(LOOKUP), MOV(0, 0), EXIT());
+    VERDICT("stack bytes loaded at an index past the frame pointer", MOV_REG(7, 1), STACK_INDEXED(-4, 7),
+            MOV_REG(1, 7), MOV(2, 0), MOV_REG(3, 6), MOV(4, 1), CALL(LOAD_BYTES), MOV(0, 0), EXIT());
     /* The context at an index read, passed to a helper, and loaded from
        with BPF_LD_ABS. */
     VERDICT("context read at an index", CTX_INDEXED, LDX_W(0, 6, 0), EXIT());
@@ -671,6 +695,8 @@ static int case_maps(void) {
     VERDICT("context at an index for BPF_LD_ABS", CTX_INDEXED, I(0x20, 0, 0, 0, 0), EXIT());
 #undef VERDICT
 #undef CTX_INDEXED
+#undef ZERO_AT
+#undef STACK_LOADED
 #undef STACK_INDEXED
 #undef INDEXED
     return 0;

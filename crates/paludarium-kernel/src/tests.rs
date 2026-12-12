@@ -18119,6 +18119,87 @@ fn a_move_and_pivot_root_take_the_working_directory_along() {
     assert!(info.contains(" / / rw,relatime - tmpfs none "), "{info}");
 }
 
+/// Under `chroot`, a moved mount takes the working directory in it along
+/// too, and one outside the root stays outside it.
+#[test]
+fn a_move_takes_a_chrooted_working_directory_along() {
+    let mut f = fixture();
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/j"[..]),
+        (0x60, b"/tmp/j/m"),
+        (0x80, b"/tmp/j/n"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let m = put(&mut f, 0x60, b"/tmp/j/m");
+    assert_eq!(f.ret(165, &[none, m, tmpfs, 0, 0]), 0);
+    let d = put(&mut f, 0xa0, b"/tmp/j/m/d");
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    let tmp = put(&mut f, 0xc0, b"/tmp");
+    assert_eq!(f.ret(80, &[tmp]), 0);
+    let j = put(&mut f, 0x40, b"/tmp/j");
+    assert_eq!(f.ret(161, &[j]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/tmp");
+    let r#move = 8192;
+    let (inner_m, inner_n) = (put(&mut f, 0xe0, b"/m"), put(&mut f, 0x100, b"/n"));
+    assert_eq!(f.ret(165, &[inner_m, inner_n, 0, r#move, 0]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/tmp");
+    let inside = put(&mut f, 0x120, b"/n/d");
+    assert_eq!(f.ret(80, &[inside]), 0);
+    assert_eq!(cwd(&mut f), b"/n/d");
+    assert_eq!(f.ret(165, &[inner_n, inner_m, 0, r#move, 0]), 0);
+    assert_eq!(cwd(&mut f), b"/m/d");
+    let dot = put(&mut f, 0x140, b".");
+    let mut st = [0u8; 144];
+    assert_eq!(f.ret(4, &[dot, DATA + 0x800]), 0);
+    f.mem.read(GuestAddr(DATA + 0x800), &mut st).unwrap();
+    assert_eq!(
+        st[24..28],
+        0o040_755u32.to_le_bytes()[..],
+        "a lookup of . finds d"
+    );
+}
+
+/// A copy of the working directory and root that no process shows yet, as
+/// a child's between `fork` and its start, moves with a rename and a
+/// mount's move too.
+#[test]
+fn a_copy_not_shown_yet_moves_with_a_rename_and_a_move() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/k"[..]),
+        (0x60, b"/tmp/k/m"),
+        (0x80, b"/tmp/k/n"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let m = put(&mut f, 0x60, b"/tmp/k/m");
+    assert_eq!(f.ret(165, &[none, m, tmpfs, 0, 0]), 0);
+    let d = put(&mut f, 0xa0, b"/tmp/k/m/d");
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    assert_eq!(f.ret(80, &[d]), 0);
+    let copy = f.kernel.files.for_clone(false, false).unwrap();
+    let home = put(&mut f, 0xc0, b"/tmp");
+    assert_eq!(f.ret(80, &[home]), 0);
+    let n = put(&mut f, 0x80, b"/tmp/k/n");
+    assert_eq!(f.ret(165, &[m, n, 0, 8192, 0]), 0);
+    assert_eq!(copy.view().cwd().unwrap(), b"/tmp/k/n/d");
+    let (k, l) = (put(&mut f, 0x40, b"/tmp/k"), put(&mut f, 0xe0, b"/tmp/l"));
+    assert_eq!(f.ret(82, &[k, l]), 0);
+    assert_eq!(copy.view().cwd().unwrap(), b"/tmp/l/n/d");
+}
+
 /// A path from a directory's descriptor on a tmpfs mount starts at that
 /// directory, by the path it was opened at, not its path in the tmpfs.
 #[test]

@@ -366,7 +366,7 @@ impl Default for Files {
         let dev_names = device_names(None);
         let first_mounts = first_table(&lower, None, &dev_names);
         released_to_notifiers(&first_mounts, &caches);
-        Self {
+        let files = Self {
             readiness: Arc::default(),
             terminal_size: None,
             network: None,
@@ -395,7 +395,9 @@ impl Default for Files {
             caches,
             host: None,
             opener: Opener::default(),
-        }
+        };
+        files.caches.add_fs_struct(files.view());
+        files
     }
 }
 /// A root other than the machine's: the directory, a resolved path from the
@@ -424,6 +426,10 @@ pub(crate) struct FilesView {
     table: u64,
 }
 impl FilesView {
+    /// Whether the working directory it shows is still there.
+    pub(crate) fn alive(&self) -> bool {
+        self.cwd.strong_count() > 0
+    }
     /// Whose descriptors these are, as [`Holder::of`] tells this
     /// process's: the file system its root sees and the number of its table,
     /// with `pid`, the process's ID as the reader names it. `None` once the
@@ -540,8 +546,9 @@ pub(crate) enum Relocation {
 }
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both
-    /// from the machine's root, with their holds on the mounts there, as
-    /// `how` says; a working directory not under the root is the root.
+    /// from the machine's root, as the working directory is kept (a path
+    /// from the machine's root, under the root or not), with their holds on
+    /// the mounts there as `how` says.
     fn relocate(
         &self,
         caches: &Arc<crate::page_cache::PageCaches>,
@@ -567,28 +574,24 @@ impl FilesView {
         };
         // A move leaves each on the mount it was on, which its hold names
         // already; its new path may not, as the topmost mount there can be
-        // another (one moved beneath). A working directory left outside the
-        // root is put on the root.
-        let inside = seen_from(&root, cwd);
-        let root_stays = how == Relocation::Move;
-        let cwd_stays = root_stays && inside.is_some();
-        let cwd = inside.unwrap_or_else(|| b"/".to_vec());
-        if let Some(pin) = self.root_pin.upgrade().filter(|_| !root_stays) {
+        // another (one moved beneath).
+        let stays = how == Relocation::Move;
+        if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }
         *root_cell.lock().unwrap_or_else(PoisonError::into_inner) = (root != b"/").then(|| Root {
             path: root,
             fs: Arc::clone(&fs),
         });
-        if let Some(home) = self.home.upgrade().filter(|_| !cwd_stays) {
-            let hold = caches.hold(&*fs, &cwd);
+        if let Some(home) = self.home.upgrade().filter(|_| !stays) {
+            let hold = caches.hold(&*machine, cwd);
             let last = std::mem::replace(
                 &mut *home.lock().unwrap_or_else(PoisonError::into_inner),
                 hold,
             );
             drop(last);
         }
-        *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) = cwd;
+        *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) = cwd.to_vec();
     }
 }
 impl Files {
@@ -601,19 +604,12 @@ impl Files {
     /// each keeps ([`Relocation`]).
     pub(crate) fn relocate(
         &self,
-        processes: &crate::processes::Processes,
         how: Relocation,
         place: impl FnOnce(&[Vec<u8>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
+        let _moving = self.caches.moving_paths();
         let table = self.mount_table();
-        let mut views = vec![self.view()];
-        for pid in processes.pids() {
-            if let Some(group) = processes.group_of(pid) {
-                for (tid, _) in group.threads() {
-                    views.extend(group.public(tid).map(|public| public.files));
-                }
-            }
-        }
+        let mut views = self.caches.fs_structs();
         let mut seen = BTreeSet::new();
         views.retain(|v| {
             v.space.upgrade().is_some_and(|space| {
@@ -629,17 +625,8 @@ impl Files {
         });
         let mut paths = Vec::with_capacity(views.len() * 2);
         for v in &views {
-            let root = v.root().unwrap_or_else(|| b"/".to_vec());
-            let cwd = v.cwd().unwrap_or_else(|| b"/".to_vec());
-            let at = if cwd == b"/" {
-                root.clone()
-            } else if root == b"/" {
-                cwd
-            } else {
-                [&root[..], &cwd[..]].concat()
-            };
-            paths.push(root);
-            paths.push(at);
+            paths.push(v.root().unwrap_or_else(|| b"/".to_vec()));
+            paths.push(v.cwd().unwrap_or_else(|| b"/".to_vec()));
         }
         let placed = place(&paths)?;
         for (v, pair) in views.iter().zip(placed.chunks(2)) {
@@ -650,17 +637,13 @@ impl Files {
         Ok(())
     }
     /// The roots and working directories of other processes that a rename
-    /// of `old` to `new` (both swapped if `exchange`) moves, found before it: Linux's `d_move` moves the
-    /// dentry each `fs_struct` holds, whoever renames it. One under either
-    /// name moves in every mount namespace where that name is the same
-    /// file. [`Renaming::apply`] moves them once the rename is made.
-    pub(crate) fn renaming(
-        &self,
-        processes: &crate::processes::Processes,
-        old: &[u8],
-        new: &[u8],
-        exchange: bool,
-    ) -> Renaming {
+    /// of `old` to `new` (both swapped if `exchange`) moves, found before
+    /// it: Linux's `d_move` moves the dentry each `fs_struct` holds,
+    /// whoever renames it. One under either name moves in every mount
+    /// namespace where that name is the same file. The caller holds
+    /// [`crate::page_cache::PageCaches::moving_paths`] until
+    /// [`Renaming::apply`] has moved them, once the rename is made.
+    pub(crate) fn renaming(&self, old: &[u8], new: &[u8], exchange: bool) -> Renaming {
         let machine = self.machine_fs();
         let key = |fs: &dyn FileSystem, path: &[u8]| {
             let stat = fs.metadata(path, false).ok()?;
@@ -670,36 +653,27 @@ impl Files {
             .chain(exchange.then_some(new))
             .map(|name| (name, key(&*machine, name)))
             .collect();
-        let mut seen = BTreeSet::from([Arc::as_ptr(&self.cwd).addr()]);
+        let own = Arc::as_ptr(&self.cwd).addr();
         let mut views = Vec::new();
-        for pid in processes.pids() {
-            let Some(group) = processes.group_of(pid) else {
+        for view in self.caches.fs_structs() {
+            if view.cwd.as_ptr().addr() == own {
+                continue;
+            }
+            let (Some(space), Some(root), Some(cwd)) =
+                (view.space.upgrade(), view.root(), view.cwd())
+            else {
                 continue;
             };
-            for (tid, _) in group.threads() {
-                let Some(view) = group.public(tid).map(|public| public.files) else {
-                    continue;
-                };
-                if !seen.insert(view.cwd.as_ptr().addr()) {
-                    continue;
-                }
-                let (Some(space), Some(root), Some(cwd)) =
-                    (view.space.upgrade(), view.root(), view.cwd())
-                else {
-                    continue;
-                };
-                let theirs =
-                    Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-                let moves = names.iter().any(|(name, at)| {
-                    [&root, &cwd]
-                        .iter()
-                        .any(|p| renamed_path(p, name, name, false).is_some())
-                        && (Arc::ptr_eq(&theirs, &machine)
-                            || at.is_some() && key(&*theirs, name) == *at)
-                });
-                if moves {
-                    views.push(view);
-                }
+            let theirs = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
+            let moves = names.iter().any(|(name, at)| {
+                [&root, &cwd]
+                    .iter()
+                    .any(|p| renamed_path(p, name, name, false).is_some())
+                    && (Arc::ptr_eq(&theirs, &machine)
+                        || at.is_some() && key(&*theirs, name) == *at)
+            });
+            if moves {
+                views.push(view);
             }
         }
         Renaming {
@@ -808,6 +782,7 @@ impl Files {
     /// paths, now on that table's mounts, as `copy_mnt_ns` and
     /// `mntns_install` move `fs->root` and `fs->pwd`.
     pub(crate) fn set_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
+        let _setting = self.caches.setting_path();
         {
             let mut space = self.space.lock().unwrap_or_else(PoisonError::into_inner);
             let lower = Arc::clone(&space.lower);
@@ -855,6 +830,8 @@ impl Files {
         Ok(())
     }
     pub(crate) fn set_current_directory(&mut self, path: &[u8]) -> Result<(), Errno> {
+        let caches = Arc::clone(&self.caches);
+        let _setting = caches.setting_path();
         let path = paludarium_vfs::normalize_path(path)?;
         if self.fs().metadata(&path, true)?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
@@ -1669,6 +1646,7 @@ impl Files {
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {
+        let _setting = self.caches.setting_path();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.change_directory(b"/".to_vec());
@@ -1723,6 +1701,7 @@ impl Files {
             child.reserved = Arc::default();
         }
         if !share_fs {
+            let _setting = self.caches.setting_path();
             child.cwd = Arc::new(Mutex::new(
                 self.cwd
                     .lock()
@@ -1767,6 +1746,7 @@ impl Files {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
             ));
+            self.caches.add_fs_struct(child.view());
         }
         child
     }
@@ -7236,6 +7216,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(p.len() as u64)
         }
         80 | 81 => {
+            // Looked up and set with no rename between
+            // ([`crate::page_cache::PageCaches::setting_path`]).
+            let caches = Arc::clone(&c.files.caches);
+            let _setting = caches.setting_path();
             // A directory the kernel generates, through a bind mount of
             // it: the working directory is the mount's place, as `getcwd`
             // names it, and paths from it lead there again.
@@ -7335,6 +7319,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         161 => {
+            let caches = Arc::clone(&c.files.caches);
+            let _setting = caches.setting_path();
             // chroot(path), as Linux's: the directory the path names, its
             // links followed (ENOENT, ENOTDIR, ELOOP, EACCES on the way),
             // then search permission on it (EACCES), then CAP_SYS_CHROOT in
@@ -7402,6 +7388,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::EPERM);
             }
             let flags = flags as u32;
+            // Its names are looked up, and the working directories and roots
+            // it moves found and moved, with no other change of one between.
+            let caches = Arc::clone(&c.files.caches);
+            let _moving = caches.moving_paths();
             let ((old_dir, old_raw), (new_dir, new_raw)) = if n == 82 {
                 (
                     ((-100i32) as u64, name_path(c, a[0])?),
@@ -7452,7 +7442,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::landlock::refer(c, &old_path, &new_path, true, flags)?;
             }
-            let others = c.files.renaming(c.processes, &old, &new, flags == 2);
+            let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
             // The paths of descriptors and the working directory under a
             // name that moved; an exchange moves both names.

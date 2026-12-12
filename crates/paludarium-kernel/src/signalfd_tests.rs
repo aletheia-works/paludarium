@@ -499,3 +499,111 @@ fn a_read_whose_copy_faults_takes_what_it_read() {
     assert_eq!(e.call(READ, [timer, kernel, 8, 0, 0, 0]), EFAULT);
     assert_eq!(e.call(READ, [timer, BUFFER, 8, 0, 0, 0]), 8);
 }
+
+/// `readv` of a signal file, an eventfd and a timerfd reads into its
+/// buffers in turn as into one, as their `read_iter` does: what it takes
+/// is copied out up to the page the guest cannot write, a record or a count
+/// across two buffers too, and the rest is lost as with `read`.
+#[test]
+fn a_readv_whose_copy_faults_takes_what_it_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const READV: u64 = 19;
+    const PREADV2: u64 = 327;
+    const EVENTFD2: u64 = 290;
+    const TIMERFD_CREATE: u64 = 283;
+    const TIMERFD_SETTIME: u64 = 286;
+    const EFAULT: i64 = -14;
+    const EAGAIN: i64 = -11;
+    const RWF_NOWAIT: u64 = 8;
+    const VECTOR: u64 = INFO + 0x80;
+    // The page after the mapping is not mapped.
+    let edge = DATA + SIZE;
+    let mut e = Env::new();
+    let counted = |e: &Env| e.t.state.cpu.used.unfinished_kernel_faults.load(SeqCst);
+    let vector = |e: &mut Env, buffers: &[(u64, u64)]| {
+        let bytes: Vec<u8> = buffers
+            .iter()
+            .flat_map(|&(base, length)| [base, length])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        e.put(VECTOR, &bytes);
+        buffers.len() as u64
+    };
+    let pending = |e: &mut Env| {
+        assert_eq!(e.call(RT_SIGPENDING, [PENDING, 8, 0, 0, 0, 0]), 0);
+        u64::from_le_bytes(e.get(PENDING, 8).try_into().unwrap())
+    };
+    let raise = |e: &mut Env, signal: u32| {
+        let pid = e.call(GETPID, [0; 6]) as u64;
+        assert_eq!(e.call(KILL, [pid, u64::from(signal), 0, 0, 0, 0]), 0);
+    };
+    e.set(&[SIGUSR1, SIGUSR2]);
+    e.block();
+    let fd = e.signalfd(-1, SFD_NONBLOCK) as u64;
+
+    // Two records in 100 bytes and then 156 before the page: the first,
+    // across both buffers, is given, the second taken with 64 bytes written.
+    raise(&mut e, SIGUSR1);
+    raise(&mut e, SIGUSR2);
+    let n = vector(&mut e, &[(BUFFER, 100), (edge - 92, 156)]);
+    let before = counted(&e);
+    assert_eq!(e.call(READV, [fd, VECTOR, n, 0, 0, 0]), 128);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!((e.word(BUFFER), e.word(edge - 64)), (SIGUSR1, SIGUSR2));
+    assert_eq!(pending(&mut e), 0);
+    // A record whose buffer cannot be written at all is taken: EFAULT.
+    raise(&mut e, SIGUSR1);
+    let n = vector(&mut e, &[(edge, 128)]);
+    assert_eq!(e.call(READV, [fd, VECTOR, n, 0, 0, 0]), EFAULT);
+    assert_eq!(pending(&mut e), 0);
+    // Nothing to take: EAGAIN, and no fault.
+    let before = counted(&e);
+    assert_eq!(e.call(READV, [fd, VECTOR, n, 0, 0, 0]), EAGAIN);
+    assert_eq!(counted(&e), before);
+
+    // An eventfd's count across 4 bytes and 4 of which 2 can be written:
+    // taken, and EFAULT.
+    let counter = e.call(EVENTFD2, [0, O_NONBLOCK, 0, 0, 0, 0]) as u64;
+    e.put(BUFFER, &5u64.to_le_bytes());
+    assert_eq!(e.call(WRITE, [counter, BUFFER, 8, 0, 0, 0]), 8);
+    e.put(BUFFER, &[0xff; 8]);
+    let n = vector(&mut e, &[(BUFFER, 4), (edge - 2, 4)]);
+    let before = counted(&e);
+    assert_eq!(e.call(READV, [counter, VECTOR, n, 0, 0, 0]), EFAULT);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!(e.get(BUFFER, 4), 5u32.to_le_bytes());
+    assert_eq!(e.call(READ, [counter, BUFFER, 8, 0, 0, 0]), EAGAIN);
+    // A buffer that can be written in whole reads as `read` does.
+    assert_eq!(e.call(WRITE, [counter, BUFFER, 8, 0, 0, 0]), 8);
+    let n = vector(&mut e, &[(BUFFER + 64, 3), (BUFFER + 128, 5)]);
+    assert_eq!(e.call(READV, [counter, VECTOR, n, 0, 0, 0]), 8);
+    assert_eq!(e.call(READ, [counter, BUFFER, 8, 0, 0, 0]), EAGAIN);
+
+    // A timerfd's expirations across 2 bytes and 6 of which 2 can be
+    // written: taken, and the 4 bytes copied given.
+    let timer = e.call(TIMERFD_CREATE, [0, O_NONBLOCK, 0, 0, 0, 0]) as u64;
+    // Once, at 1 ns of the real-time clock: already past.
+    let spec: Vec<u8> = [0u64, 0, 0, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.put(INFO, &spec);
+    assert_eq!(e.call(TIMERFD_SETTIME, [timer, 1, INFO, 0, 0, 0]), 0);
+    let n = vector(&mut e, &[(BUFFER, 2), (edge - 2, 6)]);
+    let before = counted(&e);
+    assert_eq!(e.call(READV, [timer, VECTOR, n, 0, 0, 0]), 4);
+    assert_eq!(counted(&e) - before, 1);
+    assert_eq!(e.get(BUFFER, 2), [1, 0]);
+    assert_eq!(e.call(READ, [timer, BUFFER, 8, 0, 0, 0]), EAGAIN);
+
+    // `RWF_NOWAIT` does not wait on a blocking eventfd.
+    let blocking = e.call(EVENTFD2, [0, 0, 0, 0, 0, 0]) as u64;
+    let n = vector(&mut e, &[(BUFFER, 8)]);
+    assert_eq!(
+        e.call(
+            PREADV2,
+            [blocking, VECTOR, n, u64::MAX, u64::MAX, RWF_NOWAIT]
+        ),
+        EAGAIN
+    );
+}

@@ -240,8 +240,10 @@ verified.
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
   listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
-  (`EINVAL`, `EFAULT`: an eventfd's too small a buffer) is taken as refused
-  before it, so not counted.
+  (`EINVAL`, `EFAULT`: an eventfd's too small a buffer, or a read of
+  inotify, fanotify, a signal file, an eventfd or a timerfd whose copy
+  faults after it took what it read) is taken as refused before it, so not
+  counted in `syscr`, where Linux counts it.
   The split of CPU time into user and system time is approximated. Linux
   takes it from the ticks that found a task in user or kernel mode, scaled
   to the precise runtime (`cputime_adjust`), or with
@@ -517,12 +519,12 @@ verified.
   unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
   and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
   than the read format, before the buffer is looked at.
-  A `read` of a signal file, an eventfd or a timerfd takes what it reads
-  before it copies it out, as Linux's does, so what meets that page is
-  lost: a signal file gives the whole records before the one that faults,
-  a timerfd the bytes of its count it copied, each `EFAULT` for none, and
-  an eventfd is `EFAULT`. Their `readv` still writes whole or not at all,
-  and takes nothing when it faults.
+  A `read` or `readv` of a signal file, an eventfd or a timerfd takes what
+  it reads before it copies it out, as Linux's does, `readv` into its
+  buffers in turn as into one, so what meets that page is lost: a signal
+  file gives the whole records before the one that faults, a timerfd the
+  bytes of its count it copied, each `EFAULT` for none, and an eventfd is
+  `EFAULT`.
   The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there

@@ -5109,6 +5109,12 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         let flags = rw_flags(&file, flags, false)?;
         return read_taken(c, &file, kind, &segments, flags & RWF_NOWAIT != 0);
     }
+    // So does an AF_UNIX socket, as its recvmsg.
+    if is_unix_socket(&file) && segments.iter().any(|&(_, length)| length > 0) {
+        let flags = rw_flags(&file, flags, false)?;
+        access_permission(c, &file)?;
+        return crate::sockets::read_guest(c, &file, &segments, flags & RWF_NOWAIT != 0);
+    }
     // A regular file's read copies out up to the page that faults.
     let partial = !pipe && !writable(c, &segments);
     if partial && !copies_in_part(&file, &file.stat()?) {
@@ -5485,6 +5491,11 @@ fn read_taken(
         return Err(Errno::EFAULT);
     }
     Ok(given as u64)
+}
+/// Whether `file` is an AF_UNIX socket, which a pipe is not.
+fn is_unix_socket(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any()
+        .is_some_and(|any| any.is::<crate::sockets::SocketPairEnd>())
 }
 /// A read that waits while a blocking file has nothing to give yet.
 fn read_blocking(
@@ -6855,6 +6866,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     pipe_write(c, &d.file, memory, len, false, false)
                 };
                 return done.unwrap_or(Err(Errno::EBADF));
+            }
+            // An AF_UNIX socket's read is its recv, copied out up to the
+            // page that faults.
+            if n == 0
+                && let Some(d) = &d
+                && is_unix_socket(&d.file)
+            {
+                if d.file.flags() & 3 == 1 {
+                    return Err(Errno::EBADF);
+                }
+                crate::sockets::access_ok_u64(a[1], a[2])?;
+                access_permission(c, &d.file)?;
+                return crate::sockets::read_guest(c, &d.file, &[(a[1], len)], false);
             }
             let len = if n == 1 {
                 c.mem

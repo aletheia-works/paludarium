@@ -573,6 +573,45 @@ static void rest(int fd, const char *name, long r, const char *at, const char *w
            next);
 }
 
+/* read(2) and readv(2) of each AF_UNIX kind into buffers that run into the
+ * page: they are its recv (sock_read_iter), so a stream gives the sends
+ * before the one the fault lands in, which stays, and a datagram or packet
+ * is taken. */
+static int case_socket_read(void) {
+    char *end = edge(), head[2];
+    int s[2], d[2], q[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) || socketpair(AF_UNIX, SOCK_DGRAM, 0, d) ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET, 0, q))
+        return 110;
+    struct iovec two[2] = {{head, sizeof head}, {end - 4, 8}};
+    const char *names[3] = {"stream", "datagram", "packet"};
+    int ends[3] = {s[0], d[0], q[0]}, readers[3] = {s[1], d[1], q[1]};
+    char label[32];
+    for (int i = 0; i < 3; i++) {
+        send(ends[i], "abcdefgh", 8, 0);
+        snprintf(label, sizeof label, "%s read", names[i]);
+        rest(readers[i], label, result(read(readers[i], end - 4, 8)), end - 4, "abcdefgh", 4);
+        memset(end - 16, 0xaa, 16);
+        send(ends[i], "abcdefgh", 8, 0);
+        snprintf(label, sizeof label, "%s readv", names[i]);
+        long r = result(readv(readers[i], two, 2));
+        rest(readers[i], label, r, end - 4, "cdef", 4);
+        memset(end - 16, 0xaa, 16);
+        send(ends[i], "x", 1, 0);
+        send(ends[i], "abcdefgh", 8, 0);
+        snprintf(label, sizeof label, "%s readv-second", names[i]);
+        r = result(readv(readers[i], two, 2));
+        rest(readers[i], label, r, head, "x", 1);
+        memset(end - 16, 0xaa, 16);
+        send(ends[i], "abc", 3, 0);
+        snprintf(label, sizeof label, "%s readv-short", names[i]);
+        r = result(readv(readers[i], two, 2));
+        rest(readers[i], label, r, end - 4, "c", 1);
+        memset(end - 16, 0xaa, 16);
+    }
+    return 0;
+}
+
 /* recv(2) of each AF_UNIX kind into a buffer that runs into the page. A
  * stream copies send by send: the one the fault lands in writes its bytes
  * up to it but stays, and the call gives what came before (EFAULT for
@@ -1337,6 +1376,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recv")) return case_recv();
     if (!strcmp(mode, "copy-out-recvmmsg")) return case_recvmmsg();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
+    if (!strcmp(mode, "copy-out-socket-read")) return case_socket_read();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
     if (!strcmp(mode, "copy-out-taken")) return case_taken();

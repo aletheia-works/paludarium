@@ -515,6 +515,7 @@ mod linux {
         copy_out_seccomp => ("copy-out-seccomp", "copy-out-security"),
         copy_out_sem => ("copy-out-sem", "copy-out-ipc"),
         copy_out_shm => ("copy-out-shm", "copy-out-ipc"),
+        copy_out_socket_read => ("copy-out-socket-read", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
         copy_out_structs => ("copy-out-structs", "copy-out"),

@@ -497,8 +497,9 @@ verified.
 - **Copy-outs that run into an unmapped page, in part**: `process_vm_readv`,
   inotify's reads, `getrandom`, `readlink`, `getdents`, `getdents64`,
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
-  deletes and batches, AF_UNIX sockets' `getsockopt`, the data, addresses
-  and control messages of their `recv`, `recvfrom` and `recvmsg`, inet
+  deletes and batches, AF_UNIX sockets' `getsockopt`, the data of their
+  `read` and `readv`, the data, addresses and control messages of their
+  `recv`, `recvfrom` and `recvmsg`, inet
   sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
   node mask (its zeros past the machine's nodes first),
   the statuses of `move_pages` without nodes (16 at a time), and the lock
@@ -569,8 +570,7 @@ verified.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
-  whole send. `read` and `readv` of an AF_UNIX socket copy out whole or not
-  at all. TCP data waiting to be read counts as one segment, as loopback's
+  whole send. TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
   one the fault is in.

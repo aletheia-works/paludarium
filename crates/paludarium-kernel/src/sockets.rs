@@ -2335,6 +2335,26 @@ pub(crate) fn read(
     let received = receive_with(c, file, socket, buf, flags, false, usize::MAX)?;
     Ok(received.count)
 }
+/// [`read`] into the guest's buffers `segments`, in turn, as `read` and
+/// `readv` of a socket are its recvmsg (`sock_read_iter`): what it takes
+/// is copied out up to the page that faults, as [`receive_from_file`]'s.
+pub(crate) fn read_guest(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let socket = as_socket(file)?;
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let room = room_of(c, segments);
+    let mut bytes = read_buffer(total, room)?;
+    let received = receive_with(c, file, socket, &mut bytes, flags, false, room)?;
+    copied_out(c, segments, &bytes, &received)?;
+    // Closed here, outside the socket's lock.
+    drop(received.passed);
+    Ok(received.count as u64)
+}
 /// `sendmsg(fd, msg, flags)` on a socket pair, with `SCM_RIGHTS` and
 /// `SCM_CREDENTIALS`. Of the
 /// flags `MSG_NOSIGNAL`, `MSG_DONTWAIT` and, on a stream, `MSG_OOB` act

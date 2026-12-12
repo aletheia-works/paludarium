@@ -2999,7 +2999,8 @@ fn go_on(
 }
 
 /// `io_cancel_defer_files` with `cancel_all`, as the thread `inbox`
-/// belongs to calls `execve` or its process exits: on each ring, the links
+/// belongs to calls `execve` (its exit, alone or in its whole process's,
+/// leaves them held back, as Linux 7.0 does): on each ring, the links
 /// held back up to the last the thread submitted, those of other threads
 /// before it too, fail with `ECANCELED` as task work of the threads that
 /// submitted them.

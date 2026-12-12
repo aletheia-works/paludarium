@@ -35479,6 +35479,111 @@ static int overcommit_sysctl_case(void) {
     return 0;
 }
 
+/* The overcommit-guess case: what vm.overcommit_memory refuses. At 0, as
+   the machine starts, overcommit refuses one request of more pages than its
+   memory and swap, which sysinfo gives; at 1 nothing; at 2 also what
+   MAP_NORESERVE and SHM_NORESERVE ask for, which are not charged
+   otherwise. What is charged is private memory that may be written, shared
+   anonymous memory and System V shared memory: an mmap, an mprotect that
+   makes memory writable, a break and an mremap that grow it, and an
+   shmget. The sizes and the mode differ from machine to machine, so each
+   request shows only whether it was refused as its mode has it, and the
+   errno when not. Nothing is written to the sysctl. */
+static void og_row(const char *name, int result, int refused) {
+    int expected = refused ? -ENOMEM : 0;
+    if (result == expected)
+        printf("%s: follows=1\n", name);
+    else
+        printf("%s: follows=0 result=%d\n", name, result);
+}
+
+static int overcommit_guess_case(void) {
+    char buf[64];
+    long long mode = -1;
+    sl_number("/proc/sys/vm/overcommit_memory", buf, sizeof buf, &mode);
+    printf("overcommit_memory: in-range=%d\n", mode >= 0 && mode <= 2);
+    struct sysinfo info;
+    if (sysinfo(&info)) {
+        printf("sysinfo: errno=%d\n", errno);
+        return 1;
+    }
+    /* One page more than memory and swap, which no mode but 1 lets one
+       request take, and a size any mode lets it. */
+    size_t over = ((size_t)info.totalram + (size_t)info.totalswap) * info.mem_unit + 4096;
+    size_t normal = 1 << 20;
+    int guarded = mode != 1, strict = mode == 2;
+    int rw = PROT_READ | PROT_WRITE, private = MAP_PRIVATE | MAP_ANONYMOUS, shared = MAP_SHARED | MAP_ANONYMOUS;
+    struct {
+        const char *name;
+        size_t len;
+        int prot, flags, refused;
+    } rows[] = {
+        {"mmap private-over", over, rw, private, guarded},
+        {"mmap private-normal", normal, rw, private, 0},
+        {"mmap noreserve-over", over, rw, private | MAP_NORESERVE, strict},
+        {"mmap read-only-over", over, PROT_READ, private, 0},
+        {"mmap shared-over", over, rw, shared, guarded},
+        {"mmap shared-noreserve-over", over, rw, shared | MAP_NORESERVE, strict},
+        {"mmap shared-normal", normal, rw, shared, 0},
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        void *at = mmap(NULL, rows[i].len, rows[i].prot, rows[i].flags, -1, 0);
+        og_row(rows[i].name, at == MAP_FAILED ? -errno : 0, rows[i].refused);
+        if (at != MAP_FAILED) munmap(at, rows[i].len);
+    }
+    /* Memory that is not written becomes writable: charged then. */
+    char *read_only = mmap(NULL, over, PROT_READ, private, -1, 0);
+    if (read_only == MAP_FAILED) {
+        printf("read-only: errno=%d\n", errno);
+        return 1;
+    }
+    og_row("mprotect over", mprotect(read_only, over, rw) ? -errno : 0, guarded);
+    munmap(read_only, over);
+    read_only = mmap(NULL, normal, PROT_READ, private, -1, 0);
+    if (read_only == MAP_FAILED) {
+        printf("read-only: errno=%d\n", errno);
+        return 1;
+    }
+    og_row("mprotect normal", mprotect(read_only, normal, rw) ? -errno : 0, 0);
+    munmap(read_only, normal);
+    /* A break that would grow past it stays where it was. */
+    unsigned long brk = (unsigned long)syscall(SYS_brk, 0);
+    unsigned long grown = (unsigned long)syscall(SYS_brk, brk + over);
+    og_row("brk over", grown == brk ? -ENOMEM : 0, guarded);
+    syscall(SYS_brk, brk);
+    grown = (unsigned long)syscall(SYS_brk, brk + normal);
+    og_row("brk normal", grown == brk + normal ? 0 : -ENOMEM, 0);
+    syscall(SYS_brk, brk);
+    /* Charged memory that grows by more. */
+    size_t sizes[] = {over + 4096, normal};
+    for (int i = 0; i < 2; i++) {
+        char *page = mmap(NULL, 4096, rw, private, -1, 0);
+        if (page == MAP_FAILED) {
+            printf("page: errno=%d\n", errno);
+            return 1;
+        }
+        void *moved = mremap(page, 4096, sizes[i], MREMAP_MAYMOVE);
+        og_row(i ? "mremap normal" : "mremap over", moved == MAP_FAILED ? -errno : 0, !i && guarded);
+        munmap(moved == MAP_FAILED ? (void *)page : moved, moved == MAP_FAILED ? 4096 : sizes[i]);
+    }
+    /* A segment of System V shared memory. */
+    struct {
+        const char *name;
+        size_t len;
+        int flags, refused;
+    } segments[] = {
+        {"shmget over", over, 0600, guarded},
+        {"shmget over-noreserve", over, 0600 | SHM_NORESERVE, strict},
+        {"shmget normal", normal, 0600, 0},
+    };
+    for (int i = 0; i < 3; i++) {
+        int id = shmget(IPC_PRIVATE, segments[i].len, segments[i].flags);
+        og_row(segments[i].name, id < 0 ? -errno : 0, segments[i].refused);
+        if (id >= 0) shmctl(id, IPC_RMID, NULL);
+    }
+    return 0;
+}
+
 /* The VMAs of this process as /proc/self/maps lists them, but for
    [vsyscall], which is no VMA (Linux's gate area): -1 when it cannot be
    read whole. Nothing is mapped to read it. */
@@ -50885,6 +50990,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "max-map-count")) return max_map_count_case();
+    if (!strcmp(mode, "overcommit-guess")) return overcommit_guess_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();

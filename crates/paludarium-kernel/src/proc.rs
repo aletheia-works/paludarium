@@ -827,6 +827,29 @@ pub(crate) struct MemoryInUse {
     /// (`Committed_AS`: `vm_committed_as`).
     pub committed: u64,
 }
+/// The pages of `vma` charged against overcommit (`VM_ACCOUNT`).
+fn charged_pages(vma: &Vma) -> u64 {
+    if vma.flags & vm::ACCOUNT == 0 {
+        return 0;
+    }
+    (vma.end - vma.start) / 4096
+}
+/// The pages the address spaces `memories` charge against overcommit,
+/// each space once: `Committed_AS` ([`memory_in_use`]), which a strict
+/// overcommit keeps below its limit
+/// ([`crate::processes::Processes::overcommit`]). Shared memory's charges
+/// are not among them.
+pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
+    let mut committed = 0u64;
+    for memory in memories {
+        let mut next = 0;
+        while let Some(vma) = memory.vma_from(next) {
+            committed = committed.saturating_add(charged_pages(&vma));
+            next = vma.end;
+        }
+    }
+    committed
+}
 /// [`MemoryInUse`] of the address spaces `memories`, each once, and `tasks`
 /// tasks that have not ended (a zombie's kernel stack is freed). A page several spaces map counts once, as each space's share
 /// of it (`Pss`) adds up to the whole page, but a locked page counts in
@@ -847,9 +870,7 @@ pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize) -> MemoryInUs
             if vma.flags & vm::LOCKED != 0 {
                 locked = locked.saturating_add(usage.resident);
             }
-            if vma.flags & vm::ACCOUNT != 0 {
-                committed = committed.saturating_add((vma.end - vma.start) / PAGE);
-            }
+            committed = committed.saturating_add(charged_pages(&vma));
             next = vma.end;
         }
     }

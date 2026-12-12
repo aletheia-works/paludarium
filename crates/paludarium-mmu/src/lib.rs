@@ -44,6 +44,56 @@ pub const DEFAULT_MAX_MAP_COUNT: i32 = u16::MAX as i32 - 5;
 /// A machine's `vm.max_map_count`, how many VMAs each of its address spaces
 /// may have, which its sysctl sets ([`AddressSpace::with_max_map_count`]).
 pub type MaxMapCount = Arc<AtomicI32>;
+
+/// What overcommit lets memory charged to it take, as Linux's
+/// `__vm_enough_memory` decides by `vm.overcommit_memory`: anything (1,
+/// `OVERCOMMIT_ALWAYS`); no one request of more pages than the machine's
+/// memory and swap (0, `OVERCOMMIT_GUESS`); or, kept strictly (2,
+/// `OVERCOMMIT_NEVER`), only while the pages charged stay below the commit
+/// limit less the reserves, of which `room` pages are left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overcommit {
+    #[default]
+    Always,
+    Guess {
+        pages: u64,
+    },
+    Never {
+        room: i64,
+    },
+}
+
+impl Overcommit {
+    /// Whether a charge of `pages` is allowed, which then takes them from
+    /// what a strict overcommit leaves, as a charge that succeeds stays
+    /// counted in `vm_committed_as`. A strict one refuses even no pages
+    /// once nothing is left, as Linux's does.
+    pub fn take(&mut self, pages: u64) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Guess { pages: total } => pages <= *total,
+            Self::Never { room } => {
+                let pages = i64::try_from(pages).unwrap_or(i64::MAX);
+                if pages < *room {
+                    *room -= pages;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// What a new mapping charges against overcommit ([`AddressSpace::map_charged`]):
+/// private memory that may be written charges its pages less those of the
+/// charged mappings it replaces (`__mmap_setup`); shared anonymous memory
+/// charges all of them, as its file does (`shmem_acct_size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    Private(Overcommit),
+    Shared(Overcommit),
+}
 /// Where `MAP_32BIT` looks for room, from the lowest address up
 /// (`find_start_end`, without its random start).
 const LOW_AREA: std::ops::Range<u64> = 0x4000_0000..0x8000_0000;
@@ -2844,6 +2894,9 @@ pub struct Remap {
     pub new_addr: GuestAddr,
     /// Whether the move may go below `vm.mmap_min_addr` (`cap_mmap_addr`).
     pub low: bool,
+    /// What overcommit lets a charged mapping that grows or moves charge
+    /// ([`AddressSpaceData::remap`]).
+    pub overcommit: Overcommit,
 }
 
 /// How many pages the [`Tlb`] remembers. An entry holds the bytes of its
@@ -6330,6 +6383,15 @@ impl AddressSpaceData {
     /// and before that a sealed mapping in it EPERM, and nothing is unmapped
     /// (`vms_gather_munmap_vmas`).
     pub fn unmap(&mut self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
+        self.unmap_refused(addr, len)?;
+        self.unmap_counted(addr, len)
+    }
+
+    /// What [`Self::unmap`] of `[addr, addr+len)` would refuse, with
+    /// nothing changed: a fixed `mmap` asks this before its charge against
+    /// overcommit, as Linux gathers what it unmaps first
+    /// (`vms_gather_munmap_vmas`) and puts it back when the charge fails.
+    fn unmap_refused(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         // A hole in one VMA leaves two of it, which `vm.max_map_count` must
         // leave room for first (`vms_gather_munmap_vmas`).
@@ -6340,26 +6402,42 @@ impl AddressSpaceData {
         {
             return Err(Errno::ENOMEM);
         }
-        self.unmap_counted(addr, len)
+        self.unmap_checks(addr.0, end)
+    }
+
+    /// VMA by VMA, a sealed one is `EPERM` and one that may not be split
+    /// where the range ends in it `EINVAL`.
+    fn unmap_checks(&self, start: u64, end: u64) -> Result<(), Errno> {
+        for m in self.mappings_in(start, end) {
+            if m.sealed {
+                return Err(Errno::EPERM);
+            }
+            if self.splits_refused(&m, start, end) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::unmap`] past the check of `vm.max_map_count`, which a move by
     /// `mremap` asked for before it began ([`Self::remap`]).
     fn unmap_counted(&mut self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
-        // VMA by VMA, a sealed one is `EPERM` and one that may not be split
-        // where the range ends in it `EINVAL`.
-        for m in self.mappings_in(addr.0, end) {
-            if m.sealed {
-                return Err(Errno::EPERM);
-            }
-            if self.splits_refused(&m, addr.0, end) {
-                return Err(Errno::EINVAL);
-            }
-        }
+        self.unmap_checks(addr.0, end)?;
         self.note_peak_size(addr.0, end);
         self.remove(addr.0, end);
         Ok(())
+    }
+
+    /// The pages of `[start, end)` charged against overcommit
+    /// ([`Mapping::account`]): what a fixed mapping that replaces them
+    /// no longer charges again (`vms->nr_accounted`).
+    fn charged_pages_in(&self, start: u64, end: u64) -> u64 {
+        self.mappings_in(start, end)
+            .iter()
+            .filter(|m| m.account && self.shared_at(m.start.0).is_none())
+            .map(|m| (m.end().min(end) - m.start.0.max(start)) / PAGE_SIZE)
+            .sum()
     }
 
     /// How many pages its mappings take (Linux's `total_vm`).
@@ -6959,6 +7037,20 @@ impl AddressSpaceData {
         // free and what a shrink drops is gone, as Linux's `move_vma` asks
         // it after moving the pages, and moves them back.
         let moves = |length: u64| source.as_ref().is_none_or(|source| source.moves(length));
+        // A move or growth of charged memory charges against overcommit
+        // (`vrm_calc_charge`), refused with `ENOMEM`.
+        let delta = old_len.abs_diff(new_len) / PAGE_SIZE;
+        let charged = self
+            .mapping_at(addr.0)
+            .is_some_and(|m| m.account && self.shared_at(addr.0).is_none());
+        let mut overcommit = how.overcommit;
+        let mut charge = |pages: u64| {
+            if !charged || overcommit.take(pages) {
+                Ok(())
+            } else {
+                Err(Errno::ENOMEM)
+            }
+        };
         let old_end = addr.0 + old_len;
         if let Some(hint) = new_addr {
             // Room for the VMAs the move may make, unmapping the target
@@ -6985,6 +7077,14 @@ impl AddressSpaceData {
             if self.refuses_split(addr.0) || self.refuses_split(addr.0 + kept) {
                 return Err(Errno::EINVAL);
             }
+            // `MREMAP_DONTUNMAP` charges the whole new range, any other
+            // move what the sizes differ by, even once a shrink has taken
+            // it (`vrm_calc_charge`).
+            charge(if how.keep_old {
+                new_len / PAGE_SIZE
+            } else {
+                delta
+            })?;
             if !moves(new_len) {
                 return Err(Errno::EINVAL);
             }
@@ -7000,6 +7100,7 @@ impl AddressSpaceData {
             && let Some(new_end) = new_end
             && !self.overlaps(old_end, new_end)
         {
+            charge(delta)?;
             let last = *self.mapping_at(old_end - 1).ok_or(Errno::EFAULT)?;
             self.mappings.insert(
                 old_end,
@@ -7028,6 +7129,7 @@ impl AddressSpaceData {
         }
         self.move_room(1)?;
         let to = free_for(self, new_len, false).ok_or(Errno::ENOMEM)?;
+        charge(delta)?;
         if !moves(new_len) {
             return Err(Errno::EINVAL);
         }
@@ -8844,6 +8946,18 @@ impl AddressSpaceData {
     /// mapped (`ENOMEM` otherwise, as on Linux), and a VMA is not split past
     /// `vm.max_map_count` ([`Self::protect_splits`]).
     pub fn protect(&mut self, addr: GuestAddr, len: u64, prot: Prot) -> Result<(), Errno> {
+        self.protect_charged(addr, len, prot, Overcommit::Always)
+    }
+
+    /// [`Self::protect`] with what `overcommit` lets the private memory
+    /// that becomes writable charge ([`Self::protect_charge`]).
+    pub fn protect_charged(
+        &mut self,
+        addr: GuestAddr,
+        len: u64,
+        prot: Prot,
+        overcommit: Overcommit,
+    ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         // The mappings must cover the range without holes. Those wholly
         // below it are not looked at, as there may be many.
@@ -8909,6 +9023,16 @@ impl AddressSpaceData {
         // a mapping that refuses the protection.
         let incomplete = covered < end;
         let end = end.min(covered);
+        if let Some(refused) = self.protect_charge(addr.0, end, prot, overcommit) {
+            // The VMAs before the one refused have their protection. The
+            // loop above let every one of them through, so only a split
+            // that `vm.max_map_count` refuses can stop that, which is
+            // `ENOMEM` too, as Linux's is for an earlier VMA.
+            if refused > addr.0 {
+                self.protect(addr, refused - addr.0, prot)?;
+            }
+            return Err(Errno::ENOMEM);
+        }
         self.protect_splits(addr.0, end, prot)?;
         self.split_unmergeable_shared(addr.0, prot);
         self.split_unmergeable_shared(end, prot);
@@ -8935,6 +9059,39 @@ impl AddressSpaceData {
         } else {
             Ok(())
         }
+    }
+
+    /// Where a protection `prot` of `[start, end)`, all of it mapped, is
+    /// refused by overcommit: the start of the first VMA whose private
+    /// memory that becomes writable charges pages that `overcommit` does
+    /// not allow, as Linux's `mprotect_fixup` charges VMA by VMA before it
+    /// splits one, having changed those before it.
+    fn protect_charge(
+        &self,
+        start: u64,
+        end: u64,
+        prot: Prot,
+        mut overcommit: Overcommit,
+    ) -> Option<u64> {
+        if overcommit == Overcommit::Always || !prot.contains(Prot::WRITE) {
+            return None;
+        }
+        let mut at = start;
+        while at < end {
+            let (_, region_end) = self.region_at(at)?;
+            let stop = region_end.min(end);
+            let pages: u64 = self
+                .mappings_in(at, stop)
+                .iter()
+                .filter(|m| !m.account && self.protected(m, prot).account)
+                .map(|m| (m.end().min(stop) - m.start.0.max(at)) / PAGE_SIZE)
+                .sum();
+            if pages > 0 && !overcommit.take(pages) {
+                return Some(at);
+            }
+            at = stop;
+        }
+        None
     }
 
     /// `m` with the protection `prot`, as Linux's `mprotect_fixup` gives it:
@@ -10099,7 +10256,47 @@ impl AddressSpace {
         kind: MappingKind,
         backing: Backing<'_>,
     ) -> Result<GuestAddr, Errno> {
+        self.map_charged(placement, len, prot, kind, backing, None)
+    }
+    /// [`Self::map_backed`] of memory that `charge` charges against
+    /// overcommit, which refuses it (`ENOMEM`) before anything changes: a
+    /// fixed mapping once what it replaces could be unmapped, as Linux
+    /// charges in `__mmap_setup` after `vms_gather_munmap_vmas`, and
+    /// shared anonymous memory as its file is made (`shmem_zero_setup`).
+    pub fn map_charged(
+        &self,
+        placement: Placement,
+        len: u64,
+        prot: Prot,
+        kind: MappingKind,
+        backing: Backing<'_>,
+        charge: Option<Charge>,
+    ) -> Result<GuestAddr, Errno> {
         let mut data = self.locked();
+        if let Some(charge) = charge {
+            let pages = GuestAddr(len)
+                .page_align_up()
+                .map_or(u64::MAX, |len| len.0 / PAGE_SIZE);
+            let replaced = match placement {
+                Placement::Replacing(at) => {
+                    data.unmap_refused(at, len)?;
+                    let end = at.0.saturating_add(pages.saturating_mul(PAGE_SIZE));
+                    data.charged_pages_in(at.0, end)
+                }
+                _ => 0,
+            };
+            let allowed = match charge {
+                // `charged` pages, asked for only when there are some.
+                Charge::Private(mut overcommit) => {
+                    let charged = pages.saturating_sub(replaced);
+                    charged == 0 || overcommit.take(charged)
+                }
+                Charge::Shared(mut overcommit) => overcommit.take(pages),
+            };
+            if !allowed {
+                return Err(Errno::ENOMEM);
+            }
+        }
         let at = match placement {
             Placement::Replacing(at) => {
                 data.unmap(at, len)?;
@@ -11178,8 +11375,18 @@ impl AddressSpace {
         self.locked().covers(addr, len)
     }
     pub fn protect_shared(&self, addr: GuestAddr, len: u64, prot: Prot) -> Result<(), Errno> {
+        self.protect_charged(addr, len, prot, Overcommit::Always)
+    }
+    /// See [`AddressSpaceData::protect_charged`].
+    pub fn protect_charged(
+        &self,
+        addr: GuestAddr,
+        len: u64,
+        prot: Prot,
+        overcommit: Overcommit,
+    ) -> Result<(), Errno> {
         let mut data = self.locked();
-        let result = data.protect(addr, len, prot);
+        let result = data.protect_charged(addr, len, prot, overcommit);
         data.merged(addr.0, addr.0.saturating_add(len));
         result
     }
@@ -11941,6 +12148,94 @@ mod tests {
     }
 
     #[test]
+    fn overcommit_charges_writable_private_memory_as_linux_does() {
+        let page = |n: u64| GuestAddr(0x10_0000 + n * PAGE_SIZE);
+        let space = AddressSpace::new();
+        let prot_at = |at: GuestAddr| {
+            space
+                .mappings()
+                .find(|m| m.start.0 <= at.0 && at.0 < m.end())
+                .map(|m| m.prot)
+        };
+        // What one request may take: no more than memory when guessing,
+        // and below what is left when strict, which a charge then takes.
+        let mut guess = Overcommit::Guess { pages: 4 };
+        assert!(guess.take(4) && guess.take(4) && !guess.take(5));
+        let mut never = Overcommit::Never { room: 4 };
+        assert!(never.take(3) && !never.take(1));
+        assert!(!Overcommit::Never { room: 0 }.take(0));
+        // Two VMAs of no access, which do not merge as one is a file's.
+        space
+            .map_shared(
+                Some(page(0)),
+                2 * PAGE_SIZE,
+                Prot::NONE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        space
+            .map_shared(Some(page(2)), 3 * PAGE_SIZE, Prot::NONE, MappingKind::File)
+            .unwrap();
+        // Room for the first: it becomes writable, the second does not.
+        assert_eq!(
+            space.protect_charged(
+                page(0),
+                5 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                Overcommit::Never { room: 4 }
+            ),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(prot_at(page(1)), Some(Prot::READ_WRITE));
+        assert_eq!(prot_at(page(2)), Some(Prot::NONE));
+        // What is charged already is not charged again.
+        space
+            .protect_charged(
+                page(0),
+                5 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                Overcommit::Never { room: 4 },
+            )
+            .unwrap();
+        // A grown or moved mapping charges what it adds, one that leaves
+        // the old range mapped its whole new size, and a shrink that moves
+        // what it drops.
+        let remap = |at: u64, old: u64, new: u64, fixed: Option<u64>, keep_old: bool, room: i64| {
+            space.remap_shared(
+                page(at),
+                old * PAGE_SIZE,
+                new * PAGE_SIZE,
+                Remap {
+                    may_move: true,
+                    fixed: fixed.is_some() && !keep_old,
+                    keep_old,
+                    new_addr: fixed.map_or(GuestAddr(0), page),
+                    low: false,
+                    overcommit: Overcommit::Never { room },
+                },
+            )
+        };
+        assert_eq!(remap(0, 2, 4, None, false, 2), Err(Errno::ENOMEM));
+        // It cannot grow in place, and moves.
+        let at = (remap(0, 2, 4, None, false, 3).unwrap().0 - page(0).0) / PAGE_SIZE;
+        assert_eq!(remap(at, 1, 1, Some(64), true, 1), Err(Errno::ENOMEM));
+        assert_eq!(remap(at, 1, 1, Some(64), true, 2), Ok(page(64)));
+        assert_eq!(remap(64, 1, 1, Some(80), false, 0), Err(Errno::ENOMEM));
+        assert_eq!(remap(at, 3, 1, Some(80), false, 2), Err(Errno::ENOMEM));
+        assert_eq!(remap(at, 3, 1, Some(80), false, 3), Ok(page(80)));
+        // Memory no one may write is not charged.
+        space
+            .map_shared(
+                Some(page(96)),
+                PAGE_SIZE,
+                Prot::READ,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        assert_eq!(remap(96, 1, 8, None, false, 0), Ok(page(96)));
+    }
+
+    #[test]
     fn max_map_count_bounds_splits_holes_and_new_mappings() {
         let max = Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT));
         let mut space = AddressSpace::new().with_max_map_count(Arc::clone(&max));
@@ -12053,6 +12348,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(if fixed { 0x20_0000 } else { 0 }),
             low: false,
+            overcommit: Overcommit::Always,
         };
         assert_eq!(space.map_count(), 4);
         set(5);
@@ -12168,6 +12464,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(0),
             low: false,
+            overcommit: Overcommit::Always,
         };
         assert_eq!(
             space.remap_shared(at(1), PAGE_SIZE, 2 * PAGE_SIZE, grow),
@@ -12292,6 +12589,7 @@ mod tests {
             keep_old: true,
             new_addr: GuestAddr(0x90000),
             low: false,
+            overcommit: Overcommit::Always,
         };
         space
             .remap_shared(GuestAddr(0x50000), 3 * PAGE_SIZE, 3 * PAGE_SIZE, how)
@@ -12417,6 +12715,7 @@ mod tests {
             keep_old: true,
             new_addr: GuestAddr(0x90000),
             low: false,
+            overcommit: Overcommit::Always,
         };
         let to = moving
             .remap_shared(GuestAddr(0x80000), 2 * PAGE_SIZE, 2 * PAGE_SIZE, how)
@@ -12493,6 +12792,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(to),
             low: false,
+            overcommit: Overcommit::Always,
         };
         // The sealed page is a VMA of its own, so the range runs past the
         // first one (EFAULT, as Linux's `vma_lookup` finds the first).
@@ -13372,6 +13672,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(0),
             low: false,
+            overcommit: Overcommit::Always,
         };
         assert_eq!(
             space.remap_shared(at, len, 2 * PAGE_SIZE, stay),
@@ -13383,6 +13684,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(end + 16 * PAGE_SIZE),
             low: false,
+            overcommit: Overcommit::Always,
         };
         assert_eq!(
             space.remap_shared(mid, PAGE_SIZE, PAGE_SIZE, away),
@@ -13950,6 +14252,7 @@ mod tests {
             keep_old: false,
             new_addr: GuestAddr(0),
             low: false,
+            overcommit: Overcommit::Always,
         };
         let to = space
             .remap_shared(GuestAddr(big.0 + page(2)), page(2), page(3), how)
@@ -14164,6 +14467,7 @@ mod tests {
         keep_old: false,
         new_addr: GuestAddr(0),
         low: false,
+        overcommit: Overcommit::Always,
     };
 
     #[test]

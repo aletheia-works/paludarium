@@ -6099,6 +6099,125 @@ mod shm {
     }
 
     #[test]
+    fn overcommit_refuses_what_its_mode_does_not_allow() {
+        let (mut k, mut t, mut m) = setup();
+        m.set_initial_break(GuestAddr(0x20_0000));
+        let enomem = e(Errno::ENOMEM);
+        let mode = |k: &mut Kernel, t: &mut Thread, value: &[u8]| {
+            assert_eq!(
+                write_kernel(k, t, &m, "../vm/overcommit_memory", value),
+                value.len() as u64
+            );
+        };
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, and with
+        // MAP_NORESERVE; MAP_SHARED | MAP_ANONYMOUS.
+        let map = |k: &mut Kernel, t: &mut Thread, len: u64, prot: u64, flags: u64| {
+            syscall(k, t, &m, 9, [0, len, prot, flags, u64::MAX, 0])
+        };
+        let unmap = |k: &mut Kernel, t: &mut Thread, at: u64, len: u64| {
+            assert_eq!(syscall(k, t, &m, 11, [at, len, 0, 0, 0, 0]), 0);
+        };
+        let committed = |k: &mut Kernel, t: &mut Thread| -> u64 {
+            let meminfo = read_proc(k, t, &m, "/proc/meminfo");
+            let line = meminfo
+                .lines()
+                .find(|l| l.starts_with("Committed_AS:"))
+                .unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        let (private, no_reserve, shared) = (0x22, 0x4022, 0x21);
+        // 0, the machine's memory of 4 GiB and no swap: one request of
+        // more is refused, whatever was charged before.
+        let ram = 4 << 30;
+        let over = ram + 4096;
+        // The space counts once a mapping has published it.
+        let page = map(&mut k, &mut t, 4096, 1, private);
+        unmap(&mut k, &mut t, page, 4096);
+        let base = committed(&mut k, &mut t);
+        assert_eq!(base, 4);
+        assert_eq!(map(&mut k, &mut t, over, 3, private), enomem);
+        assert_eq!(map(&mut k, &mut t, over, 3, shared), enomem);
+        let at = map(&mut k, &mut t, ram, 3, private);
+        assert_eq!(at & 4095, 0);
+        assert_eq!(committed(&mut k, &mut t), base + (ram >> 10));
+        unmap(&mut k, &mut t, at, ram);
+        assert_eq!(committed(&mut k, &mut t), base);
+        // Not charged: MAP_NORESERVE, memory that is not written, or
+        // shared memory that asks for no reserve.
+        let at = map(&mut k, &mut t, over, 3, no_reserve);
+        unmap(&mut k, &mut t, at, over);
+        let at = map(&mut k, &mut t, over, 3, shared | 0x4000);
+        unmap(&mut k, &mut t, at, over);
+        let read_only = map(&mut k, &mut t, over, 1, private);
+        assert_eq!(read_only & 4095, 0);
+        // Written, it is charged.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 10, [read_only, over, 3, 0, 0, 0]),
+            enomem
+        );
+        assert_eq!(committed(&mut k, &mut t), base);
+        unmap(&mut k, &mut t, read_only, over);
+        // The break that grows, and charged memory that grows.
+        let brk = syscall(&mut k, &mut t, &m, 12, [0; 6]);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 12, [brk + over, 0, 0, 0, 0, 0]),
+            brk
+        );
+        let page = map(&mut k, &mut t, 4096, 3, private);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 25, [page, 4096, over + 4096, 1, 0, 0]),
+            enomem
+        );
+        // A segment of shared memory, unless it reserves nothing.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 29, [0, over, 0o600, 0, 0, 0]),
+            enomem
+        );
+        let id = syscall(&mut k, &mut t, &m, 29, [0, over, 0o10600, 0, 0, 0]);
+        assert!(id < 1 << 31);
+        assert_eq!(syscall(&mut k, &mut t, &m, 31, [id, 0, 0, 0, 0, 0]), 0);
+        // 1: anything.
+        mode(&mut k, &mut t, b"1");
+        let at = map(&mut k, &mut t, over, 3, private);
+        assert_eq!(at & 4095, 0);
+        unmap(&mut k, &mut t, at, over);
+        // 2: below the commit limit, less the reserve of a 32nd of the
+        // space's pages. Root keeps the administrator's.
+        mode(&mut k, &mut t, b"2");
+        let before = committed(&mut k, &mut t) / 4;
+        let limit = 64;
+        let kbytes = format!("{}", limit * 4);
+        assert_eq!(
+            write_kernel(
+                &mut k,
+                &mut t,
+                &m,
+                "../vm/overcommit_kbytes",
+                kbytes.as_bytes()
+            ),
+            kbytes.len() as u64
+        );
+        // MAP_NORESERVE is charged too when overcommit is strict.
+        assert_eq!(
+            map(&mut k, &mut t, (limit - before) * 4096, 3, no_reserve),
+            enomem
+        );
+        let most = map(&mut k, &mut t, (limit - before - 1) * 4096, 3, no_reserve);
+        assert_eq!(most & 4095, 0);
+        assert_eq!(committed(&mut k, &mut t) / 4, limit - 1);
+        // Nothing more, not even through a fork.
+        assert_eq!(map(&mut k, &mut t, 4096, 3, private), enomem);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), enomem);
+        // A fixed mapping charges only what it adds.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 9, [most, 4096, 3, 0x32, u64::MAX, 0]),
+            most
+        );
+        unmap(&mut k, &mut t, most, (limit - before - 1) * 4096);
+        mode(&mut k, &mut t, b"0");
+    }
+
+    #[test]
     fn nr_open_and_pipe_max_size_bound_tables_limits_and_pipes() {
         let (mut k, mut t, m) = setup();
         assert_eq!(

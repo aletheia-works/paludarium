@@ -953,6 +953,7 @@ fn a_userfaultfd_poison_raises_a_bus_error_until_a_discard() {
                 keep_old: false,
                 new_addr: GuestAddr(0xa0000),
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap();
@@ -2001,6 +2002,7 @@ fn a_child_and_a_moved_mapping_keep_the_registrations_whose_events_they_give() {
                 keep_old: false,
                 new_addr: GuestAddr(0xa0000),
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap();
@@ -2028,6 +2030,7 @@ fn a_child_and_a_moved_mapping_keep_the_registrations_whose_events_they_give() {
                 keep_old: false,
                 new_addr: a,
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap();
@@ -2771,6 +2774,7 @@ fn a_moved_mapping_of_a_huge_file_goes_at_its_offset_past_a_boundary() {
                 keep_old: true,
                 new_addr: GuestAddr(0),
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap()
@@ -2819,6 +2823,7 @@ fn a_moved_mapping_of_a_huge_file_goes_at_its_offset_past_a_boundary() {
                 keep_old: false,
                 new_addr: GuestAddr(0),
                 low: false,
+                overcommit: Overcommit::Always,
             },
         )
         .unwrap();
@@ -2957,6 +2962,7 @@ fn memory_moved_once_written_keeps_its_page_offset() {
             keep_old: false,
             new_addr: GuestAddr(to + PAGE_SIZE),
             low: false,
+            overcommit: Overcommit::Always,
         };
         mem.remap_shared(GuestAddr(at), PAGE_SIZE, PAGE_SIZE, how)
             .unwrap();

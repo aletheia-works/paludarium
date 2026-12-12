@@ -459,6 +459,9 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
     let owner = ipc::capable(c, CAP_IPC_OWNER);
     let shm = segments(c);
     let creator = c.group.shm_creator(c.tid, &shm);
+    // What overcommit allows a new segment, found before the table is held
+    // as it may look at every address space.
+    let mut overcommit = crate::syscalls::overcommit(c);
     let mut table = shm.lock();
     if key != IPC_PRIVATE {
         if let Some(segment) = table
@@ -509,6 +512,13 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
         if flag & SHM_NORESERVE == 0 {
             return Err(ENOMEM);
         }
+    } else if (flag & SHM_NORESERVE == 0 || c.processes.sysctls.strict_overcommit())
+        && !overcommit.take(pages)
+    {
+        // Its file charges its pages against overcommit, but not with
+        // SHM_NORESERVE unless overcommit is strict (`newseg`,
+        // `shmem_acct_size`).
+        return Err(ENOMEM);
     }
     let table = &mut *table;
     let id = table

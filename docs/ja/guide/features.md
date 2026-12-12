@@ -4948,7 +4948,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。
   0 から 2 を受け付け（`proc_dointvec_minmax`、ほかは `EINVAL`）、書いた値を読み返します。
   2（`OVERCOMMIT_NEVER`）では、`do_mmap` と同じく `MAP_NORESERVE` がマッピングを
-  勘定から外さなくなります（`VmFlags` は `nr` ではなく `ac`）。ただし上限は守りません
+  勘定から外さなくなります（`VmFlags` は `nr` ではなく `ac`）。
+  オーバーコミットに勘定するものは、Linux の `__vm_enough_memory` と同じく縛ります。
+  1 では何でも通し、0 ではメモリー（4 GiB。スワップはありません）より多いページの要求を
+  一つでも断り、2 では勘定したページ（`Committed_AS`）がコミットの上限から予約を引いた
+  ものを下回るものだけを通します。予約は `CAP_SYS_ADMIN` がなければ 8 MiB と、プロセスの
+  ページの 32 分の 1 と 128 MiB の小さいほうです。断った要求は `ENOMEM` で、何も変えません。
+  書き込めるプライベートなメモリーは、`mmap` が作るとき（固定のマッピングは、置き換える
+  勘定済みのページを引きます）、`mprotect` が書き込めるようにするとき（VMA ごとで、断った
+  VMA より前のものは新しい保護のままです）、ブレークが伸びるとき（`brk` は元のまま）、
+  `mremap` が伸ばすか動かすとき（大きさの差の分で、縮めて動かすときもそうです。
+  `MREMAP_DONTUNMAP` では新しい大きさの全部）に勘定します。`fork` は写す勘定済みの VMA を
+  勘定し、`MADV_DONTFORK` のものは勘定しません。共有の無名メモリーと System V の
+  セグメントは、作るときに全部を勘定します。`MAP_NORESERVE` と `SHM_NORESERVE` は、
+  オーバーコミットが厳密でなければ勘定せず、捨てられるメモリーは勘定しません
   （[制限](./limitations) を参照）。
   `overcommit_ratio`（初めは 50）と `overcommit_kbytes`（初めは 0）もマシンのもので、
   Linux の `mm/util.c` と同じく root のモード 0644 のファイルです。ratio は `int` なら何でも

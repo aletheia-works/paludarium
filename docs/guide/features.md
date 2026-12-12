@@ -5940,7 +5940,9 @@ kernel.
     an IPv6 socket alone, reads while unset as its namespace's
     `auto_flowlabels` says, on at 1 and 3 (`ip6_default_np_autolabel`);
     set from fewer bytes than an `int`'s, or from none, it is off, and an
-    accepted socket has its listener's.
+    accepted socket has its listener's. A connected socket's filter sees
+    its peer's segments labelled as the peer's option is when each goes,
+    and its namespace's `auto_flowlabels` then (`ip6_xmit`).
   - `ip_default_ttl` takes 1 to 255 (`proc_dou8vec_minmax`), 64
     (`IPDEFTTL`) in every new namespace; it is the TTL of an IPv4 packet
     whose socket has no `IP_TTL` and whose route has no `hoplimit` metric

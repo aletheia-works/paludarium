@@ -5018,6 +5018,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     （`ip6_make_flowlabel`）。このオプションは IPv6 のソケットだけのもので、設定するまでは名前空間の
     `auto_flowlabels` のとおり 1 と 3 でオンと読めます（`ip6_default_np_autolabel`）。`int` より
     少ないバイトか、値なしで設定するとオフになり、accept したソケットは待ち受けのものを持ちます。
+    connect したソケットのフィルターが見る相手のセグメントは、それぞれを送るときの相手のオプションと
+    その名前空間の `auto_flowlabels` のとおりにラベルを持ちます（`ip6_xmit`）。
   - `ip_default_ttl` は 1 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 64
     （`IPDEFTTL`）です。`IP_TTL` のないソケットが、`hoplimit` のメトリックのない経路で送る IPv4 の
     パケットの TTL で（`ip4_dst_hoplimit`）、そのソケットの `IP_TTL` が経路によらず読む値です。

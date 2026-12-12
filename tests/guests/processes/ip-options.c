@@ -991,7 +991,9 @@ static int recverr_rcvbuf_rows(void) {
    and 3 (ip6_default_np_autolabel); of any length, it sets 0 from fewer
    bytes than an int's or none (do_ipv6_setsockopt). A packet carries the
    label never at 0, always at 3, else as the socket's option
-   (ip6_make_flowlabel); an accepted socket has its listener's. The labels
+   (ip6_make_flowlabel); an accepted socket has its listener's, and a
+   connected one's filter sees its peer's segments labelled as the peer's
+   option says. The labels
    are random, so only whether a datagram has one is printed: a classic
    filter on the receiver reads it in the IPv6 header (SKF_NET_OFF) and
    keeps one byte of a labelled datagram's two. The sysctl is written only
@@ -1119,6 +1121,49 @@ static int autoflowlabel_rows(void) {
     close(c);
     close(l);
     close(r);
+
+    /* A connected socket's filter sees its peer's segments labelled as the
+       peer's own option says (ip6_xmit), set here once connected: one that
+       drops labelled ones lets the byte through, or none comes within 2 s,
+       as each retransmission is labelled too. */
+    printf("segments\n");
+    const struct sf drop[] = {{0x20, 0, 0, (unsigned)-0x100000},
+                              {0x54, 0, 0, 0xfffff},
+                              {0x15, 0, 1, 0},
+                              {0x06, 0, 0, 0xffff},
+                              {0x06, 0, 0, 0}};
+    const struct {
+        int sysctl, option;
+    } rows[] = {{1, 0}, {1, 1}, {2, -1}, {2, 1}};
+    for (int i = 0; i < 4; i++) {
+        long wrote = flowlabels(rows[i].sysctl);
+        int listener = socket(AF_INET6, SOCK_STREAM, 0);
+        bind(listener, (struct sockaddr *)&any, sizeof any);
+        listen(listener, 1);
+        struct sockaddr_in6 at;
+        socklen_t alen = sizeof at;
+        getsockname(listener, (struct sockaddr *)&at, &alen);
+        int sender = socket(AF_INET6, SOCK_STREAM, 0);
+        long connected = result(connect(sender, (struct sockaddr *)&at, alen));
+        int receiver = accept(listener, NULL, NULL);
+        struct fprog dp = {5, drop};
+        long attached = result(setsockopt(receiver, SOL_SOCKET, SO_ATTACH_FILTER, &dp, sizeof dp));
+        long set = 0;
+        if (rows[i].option >= 0)
+            set = result(setsockopt(sender, IPPROTO_IPV6, IPV6_AUTOFLOWLABEL_, &rows[i].option,
+                                    sizeof rows[i].option));
+        long written = result(write(sender, "x", 1));
+        struct pollfd p = {receiver, POLLIN, 0};
+        int ready = poll(&p, 1, 2000);
+        char byte;
+        long got = ready > 0 ? result(recv(receiver, &byte, 1, MSG_DONTWAIT)) : 0;
+        printf("  at %d, option %d: write=%ld connect=%ld filter=%ld set=%ld sent=%ld %s\n",
+               rows[i].sysctl, rows[i].option, wrote, connected, attached, set, written,
+               got == 1 ? "got" : "none");
+        close(sender);
+        close(receiver);
+        close(listener);
+    }
     return 0;
 }
 

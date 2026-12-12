@@ -12,6 +12,8 @@ Organization settings, including the allowed GitHub Actions, live in
 |---|---|
 | Repository (About: description, homepage and topics; merge methods, features) | `main.tf` |
 | Vulnerability alerts | `main.tf` |
+| Secret scanning and push protection | `main.tf` |
+| Dependabot security updates | `main.tf` |
 | Branch ruleset for `main`, with the required status checks | `main.tf` |
 | Issue/PR labels | `main.tf` |
 | `release` environment and its `main` branch policy | `release.tf` |

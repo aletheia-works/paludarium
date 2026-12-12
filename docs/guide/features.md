@@ -5595,7 +5595,9 @@ kernel.
   `syscr` and `syscw`, how many of them ran: a call that failed in the
   file's own read or write counts, one refused before it does not, as
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
-  counts even a bad descriptor, `pread64` not a file without a position).
+  counts even a bad descriptor, `pread64` not a file without a position;
+  `EFAULT` is refused before it only for a buffer outside user memory, as
+  `access_ok`, and a copy that faults in a page of user memory fails in it).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
   count nothing, as on Linux. Exec's own reads of the files it runs count
   for the thread that ran it, each as Linux's `kernel_read` counts one: the

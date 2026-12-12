@@ -28547,6 +28547,31 @@ static void *pio_thread(void *unused) {
     (void)!read(pio_go[0], &byte, 1);
     return NULL;
 }
+/* A read or write whose copy faults in user memory fails in the file's own
+   read or write, so vfs_read and vfs_write count it; one whose buffer is
+   outside user memory (access_ok) is refused before, and is not counted. */
+static int proc_io_faults_case(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED || munmap(map + page, page)) return 80;
+    char *hole = map + page, *kernel = (char *)-4096L;
+    int z = open("/dev/zero", O_RDONLY), p[2], m = memfd_create("piof", 0);
+    if (z < 0 || m < 0 || pipe2(p, O_NONBLOCK) || write(m, "0123456789", 10) != 10) return 81;
+    struct pio a, b;
+    if (pio_read("/proc/self/io", &a)) return 82;
+    long r[6];
+    r[0] = read(z, hole, 8) < 0 ? -errno : 0;
+    r[1] = pread(m, hole, 8, 0) < 0 ? -errno : 0;
+    r[2] = write(p[1], hole, 8) < 0 ? -errno : 0;
+    r[3] = read(z, kernel, 8) < 0 ? -errno : 0;
+    r[4] = pread(m, kernel, 8, 0) < 0 ? -errno : 0;
+    r[5] = write(p[1], kernel, 8) < 0 ? -errno : 0;
+    if (pio_read("/proc/self/io", &b)) return 83;
+    printf("faults: user=%ld/%ld/%ld kernel=%ld/%ld/%ld\n", r[0], r[1], r[2], r[3], r[4], r[5]);
+    printf("counted: rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", b.v[0] - a.v[0] - a.bytes,
+           b.v[1] - a.v[1], b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
+    return 0;
+}
 static int proc_io_case(void) {
     /* Its own counts across calls that count and calls that do not: the
        read of the first snapshot counts too, once, with its bytes. */
@@ -51023,6 +51048,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-other-pagemap")) return proc_other_pagemap_case();
     if (!strcmp(mode, "proc-owner-rename")) return proc_owner_rename_case();
     if (!strcmp(mode, "proc-io")) return proc_io_case();
+    if (!strcmp(mode, "proc-io-faults")) return proc_io_faults_case();
     if (!strcmp(mode, "proc-personality-wchan")) return proc_personality_wchan_case();
     if (!strcmp(mode, "proc-syscall")) return proc_syscall_case();
     if (!strcmp(mode, "proc-at-read")) return proc_at_read_case(self);

@@ -4725,7 +4725,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   動かしたバイト数、`syscr` と `syscw` はその呼び出しの数です。Linux の `vfs_read`、
   `do_readv`、`do_preadv` がそれぞれ決めるとおり、ファイル自身の読み書きで失敗した
   呼び出しは数え、その前に断られたものは数えません（`readv` は不正なディスクリプタも
-  数え、`pread64` は位置のないファイルを数えません）。`splice`、`tee`、`vmsplice`、
+  数え、`pread64` は位置のないファイルを数えません。`EFAULT` は、`access_ok` と同じく
+  ユーザーのメモリーの外のバッファーのときだけ前に断られ、ユーザーのメモリーのページで
+  フォルトするコピーはファイルの読み書きの中で失敗します）。`splice`、`tee`、`vmsplice`、
   `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
   ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
   スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、

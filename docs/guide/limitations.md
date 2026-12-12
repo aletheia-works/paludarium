@@ -242,10 +242,11 @@ verified.
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
   listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
-  (`EINVAL`, `EFAULT`: an eventfd's too small a buffer, or a read of
-  inotify, fanotify, a signal file, an eventfd or a timerfd whose copy
-  faults after it took what it read) is taken as refused before it, so not
-  counted in `syscr`, where Linux counts it.
+  (`EINVAL`: an eventfd's too small a buffer) is taken as refused before
+  it, so not counted, where Linux counts it. `preadv` and `pwritev` (and
+  `preadv2` and `pwritev2` at an offset) with a negative position are not
+  counted, as Linux 7.0 refuses them before the descriptor; Linux master
+  counts them once the descriptor is open.
   The split of CPU time into user and system time is approximated. Linux
   takes it from the ticks that found a task in user or kernel mode, scaled
   to the precise runtime (`cputime_adjust`), or with

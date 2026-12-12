@@ -250,6 +250,19 @@ impl Scalar {
         half: Half::ANY,
     };
 
+    /// The value 0, as [`Scalar::exact`] has it.
+    pub(super) const ZERO: Scalar = Scalar {
+        bits: Bits {
+            known: 0,
+            unknown: 0,
+        },
+        umin: 0,
+        umax: 0,
+        smin: 0,
+        smax: 0,
+        half: Half::ANY,
+    };
+
     /// Any value of `w`.
     fn any(w: Width) -> Scalar {
         let (smin, smax) = w.signed();
@@ -299,6 +312,26 @@ impl Scalar {
     /// The least and greatest values, unsigned, and the least signed.
     pub(super) fn bounds(self) -> (u64, u64, i64) {
         (self.umin, self.umax, self.smin)
+    }
+
+    /// The least and greatest values, signed.
+    pub(super) fn signed(self) -> (i64, i64) {
+        (self.smin, self.smax)
+    }
+
+    /// A pointer's variable offset `a` moved by an addition or a
+    /// subtraction of `b`, in 64 bits: the facts of the 64-bit operation,
+    /// with a low half known only from them, as Linux keeps no 32-bit
+    /// intervals of a pointer. `None` for any other operation.
+    pub(super) fn moved(op: Op, a: Scalar, b: Scalar) -> Option<Scalar> {
+        if !matches!(op, Op::Add | Op::Sub) {
+            return None;
+        }
+        let r = Scalar::op(op, Width::W64, a, b)?;
+        Some(Scalar {
+            half: Half::ANY,
+            ..r
+        })
     }
 
     /// The low half's facts, as a scalar of [`Width::W32`]: its bits, its

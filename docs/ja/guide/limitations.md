@@ -604,7 +604,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
   ソケット（`__sk_buff.sk`）とマップ自身のフィールド（`struct bpf_map`）、`fd_array` からの
   マップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
-  コールバックも）、`may_goto`、間接ジャンプ、オフセットの決まらないポインタ、条件ジャンプのある
+  コールバックも）、`may_goto`、間接ジャンプ、オフセットの決まらないスタックかコンテキストへの
+  ポインタ、条件ジャンプのある
   プログラムの
   `BPF_F_TEST_REG_INVARIANTS` です。後ろ向きの辺は Linux の行（"back-edge from insn %d to
   %d"）で断ります。Linux は特権のある読み込み手からの有限のループを受け入れます。断るのは形のほかの

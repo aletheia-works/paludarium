@@ -22,7 +22,8 @@
    whole of an 8-byte one, in range or not, and keys it does not know),
    a pointer that cannot be null compared with 0, a lookup's result
    compared with one (a value's, the map's), which tells where they are
-   equal, and the bounds and
+   equal, a value's pointer moved by an index the verifier knows only the
+   bounds of (refused ones by their errno alone), and the bounds and
    access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
@@ -345,6 +346,17 @@ static void run(const char *name, struct prog_attr p) {
     close((int)fd);
 }
 
+/* A refusal's errno alone, where master's log adds lines after 7.0's. */
+static void verdict(const char *name, struct prog_attr p) {
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    if (fd < 0) {
+        say("%s: %ld", name, fd);
+        return;
+    }
+    say("%s: loaded", name);
+    close((int)fd);
+}
+
 #define LOAD(name, ...)                                         \
     do {                                                        \
         static const struct insn insns[] = {__VA_ARGS__};       \
@@ -533,6 +545,17 @@ static int case_maps(void) {
               EXIT(), LDX_DW(0, 0, 0), EXIT());
     LOAD_MAPS("map is not 0", LD_MAP(1, array), JEQ(1, 0, 2), MOV(0, 0), EXIT(), LDX_DW(0, 10, 8),
               EXIT());
+    /* A value's pointer moved by a random index that a mask bounds: every
+       place it may point to is in the value, and it is not 0. */
+#define INDEXED(mask) KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0x57, 0, 0, 0, mask), \
+                      I(0x0f, 6, 0, 0, 0)
+    LOAD_MAPS("read at an index", INDEXED(7), LDX_B(0, 6, 0), EXIT());
+    LOAD_MAPS("write at an index", INDEXED(7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
+    LOAD_MAPS("index past a fixed offset", INDEXED(3), ADD(6, 4), LDX_B(0, 6, 0), EXIT());
+    LOAD_MAPS("key at an index", INDEXED(4), MOV_REG(2, 6), LD_MAP(1, array), CALL(LOOKUP), MOV(0, 0),
+              EXIT());
+    LOAD_MAPS("indexed value is not 0", INDEXED(7), JEQ(6, 0, 2), MOV(0, 0), EXIT(), LDX_DW(0, 10, 8),
+              EXIT());
     /* A hash's lookup in R6 equal to a pointer that cannot be null is not
        null either: the jump skips the read through R6 if they are not
        equal. */
@@ -599,6 +622,25 @@ static int case_maps(void) {
     LOAD_MAPS("value past its end", LD_VALUE(1, array, 8), MOV(0, 0), EXIT());
     LOAD_MAPS("value of two elements", LD_VALUE(1, pair, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("value of a hash", LD_VALUE(1, hash, 0), MOV(0, 0), EXIT());
+    /* An index that may take the access past the value, has no bound, or
+       may be negative, and one too great to move a pointer by: refused,
+       with master's log adding lines after 7.0's. */
+#define VERDICT(name, ...)                                      \
+    do {                                                        \
+        struct insn insns[] = {__VA_ARGS__};                    \
+        verdict(name, attr(insns, COUNT(insns)));               \
+    } while (0)
+    VERDICT("read past the value at an index", INDEXED(7), LDX_H(0, 6, 0), EXIT());
+    VERDICT("index of 32 bits", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0xbc, 0, 0, 0, 0),
+            I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
+    VERDICT("index of no lower bound", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7),
+            I(0x67, 0, 0, 0, 32), I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
+    VERDICT("index that may be negative", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7),
+            I(0x57, 0, 0, 0, 7), ADD(0, -4), I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
+    VERDICT("index too great", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0xbc, 0, 0, 0, 0),
+            ADD(0, 1 << 29), I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
+#undef VERDICT
+#undef INDEXED
     return 0;
 }
 

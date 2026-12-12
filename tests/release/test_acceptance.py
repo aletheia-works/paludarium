@@ -140,7 +140,7 @@ class World:
             if environment == "node":
                 members["performance/observations.json"] = encode(
                     {
-                        "schema": 1,
+                        "schema": 2,
                         "head": HEAD,
                         "moduleSha256": MODULE,
                         "oracleSha256": oracle_sha,
@@ -156,12 +156,12 @@ class World:
                                 "pair": i // 2,
                                 "jit": bool(i % 2),
                             }
-                            for i in range(20)
+                            for i in range(80)
                         ],
                         "result": {
                             "meanInterpreter": 4.5277,
                             "meanJit": 3.6349,
-                            "p": 1 / 1024,
+                            "p": 1 / 65537,
                             "pass": True,
                         },
                     }
@@ -307,7 +307,7 @@ class AcceptanceTests(unittest.TestCase):
         ):
             self.assertNotIn(key, document)
         self.assertFalse([key for key in document if key.endswith("_basis")])
-        self.assertEqual(document["evidence"]["performance"]["result"]["p"], 1 / 1024)
+        self.assertEqual(document["evidence"]["performance"]["result"]["p"], 1 / 65537)
         self.assertIs(document["published"], False)
 
     def test_purpose_workflow_missing(self):
@@ -366,11 +366,24 @@ class AcceptanceTests(unittest.TestCase):
     def test_fr83_not_passed(self):
         def failed(document):
             document.update(passed=False)
-            document["result"].update(p=529 / 1024, meanJit=5.4987, meanInterpreter=5.4972)
+            document["result"].update(p=33859 / 65537, meanJit=5.4987, meanInterpreter=5.4972)
             document["result"]["pass"] = False
 
         self.world.edit(A.FULL_QUALITY, "wasm-node", "performance/observations.json", failed)
         self.rejected("performance not met by performance")
+
+    def test_performance_needs_schema_2_and_eighty_rows(self):
+        # Ten pairs under schema 1 were the check before it took forty.
+        for change in (
+            lambda document: document.update(schema=1),
+            lambda document: document.update(rows=document["rows"][:20]),
+        ):
+            with self.subTest(change=change):
+                self.setUp()
+                self.world.edit(
+                    A.FULL_QUALITY, "wasm-node", "performance/observations.json", change
+                )
+                self.rejected("performance not met by performance")
 
     def test_duplicate_purpose_runs(self):
         second = dict(copy.deepcopy(self.world.runs[A.CI]), id=999, event="workflow_dispatch")

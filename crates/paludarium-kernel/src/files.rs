@@ -639,9 +639,10 @@ impl Files {
     /// The roots and working directories of other processes that a rename
     /// of `old` to `new` (both swapped if `exchange`) moves, found before
     /// it: Linux's `d_move` moves the dentry each `fs_struct` holds,
-    /// whoever renames it. One under either name moves in this mount
-    /// namespace, and in another one under a path at which a mount there
-    /// shows that name's file. The caller holds
+    /// whoever renames it. One under either name moves, and so does one,
+    /// in this mount namespace or another, under a path at which a mount
+    /// there shows that name's file (a bind mount of it or of a directory
+    /// above it, or the mount at another place). The caller holds
     /// [`crate::page_cache::PageCaches::moving_paths`] until
     /// [`Renaming::apply`] has moved them, once the rename is made.
     pub(crate) fn renaming(&self, old: &[u8], new: &[u8], exchange: bool) -> Renaming {
@@ -683,7 +684,8 @@ impl Files {
             for (from, to, at, places) in &names {
                 if Arc::ptr_eq(namespaced.table(), ours.table()) {
                     moves.push((from.to_vec(), to.to_vec()));
-                } else if let (Some(at), Some((from, to))) = (at, places) {
+                }
+                if let (Some(at), Some((from, to))) = (at, places) {
                     moves.extend(
                         namespaced
                             .paths_showing(from, to)

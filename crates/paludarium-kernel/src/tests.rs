@@ -18245,6 +18245,102 @@ fn a_rename_moves_a_working_directory_in_another_mount_namespace() {
     assert_eq!(other.view().cwd().unwrap(), b"/tmp/q/m/d");
 }
 
+/// `RENAME_EXCHANGE` swaps the working directories of processes in another
+/// mount namespace under both names, each at its path there.
+#[test]
+fn an_exchange_swaps_working_directories_in_another_mount_namespace() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/r"[..]),
+        (0x60, b"/tmp/r/m"),
+        (0x80, b"/tmp/r/n"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let m = put(&mut f, 0x60, b"/tmp/r/m");
+    assert_eq!(f.ret(165, &[none, m, tmpfs, 0, 0]), 0);
+    let (d, e) = (
+        put(&mut f, 0xa0, b"/tmp/r/m/d"),
+        put(&mut f, 0xc0, b"/tmp/r/m/e"),
+    );
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    assert_eq!(f.ret(83, &[e, 0o755]), 0);
+    assert_eq!(f.ret(80, &[d]), 0);
+    let at_d = f.kernel.files.for_clone(false, false).unwrap();
+    assert_eq!(f.ret(80, &[e]), 0);
+    let at_e = f.kernel.files.for_clone(false, false).unwrap();
+    let (home, root) = (put(&mut f, 0xe0, b"/tmp"), put(&mut f, 0xf0, b"/"));
+    assert_eq!(f.ret(80, &[home]), 0);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let n = put(&mut f, 0x80, b"/tmp/r/n");
+    assert_eq!(f.ret(165, &[m, n, 0, 8192, 0]), 0);
+    let (nd, ne) = (
+        put(&mut f, 0x100, b"/tmp/r/n/d"),
+        put(&mut f, 0x120, b"/tmp/r/n/e"),
+    );
+    let here = (-100i64) as u64;
+    assert_eq!(f.ret(316, &[here, nd, here, ne, 2]), 0);
+    assert_eq!(at_d.view().cwd().unwrap(), b"/tmp/r/m/e");
+    assert_eq!(at_e.view().cwd().unwrap(), b"/tmp/r/m/d");
+}
+
+/// A rename moves the working directory of a process that reached the
+/// renamed directory through a bind mount of a directory above it, in the
+/// same mount namespace, both on a tmpfs and on the machine's own files;
+/// one at the root of a bind mount of the renamed directory itself keeps
+/// its path, as Linux's `d_move` leaves the mount on its moved root.
+#[test]
+fn a_rename_moves_a_working_directory_reached_through_a_bind_mount() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/b"[..]),
+        (0x60, b"/tmp/b/x"),
+        (0x80, b"/tmp/b/y"),
+        (0xa0, b"/tmp/b/w"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let (x, y, w) = (
+        put(&mut f, 0x60, b"/tmp/b/x"),
+        put(&mut f, 0x80, b"/tmp/b/y"),
+        put(&mut f, 0xa0, b"/tmp/b/w"),
+    );
+    let (d, e) = (
+        put(&mut f, 0xc0, b"/tmp/b/x/d"),
+        put(&mut f, 0xe0, b"/tmp/b/x/e"),
+    );
+    let home = put(&mut f, 0x100, b"/tmp");
+    let through = put(&mut f, 0x120, b"/tmp/b/y/d");
+    for on_tmpfs in [false, true] {
+        if on_tmpfs {
+            assert_eq!(f.ret(165, &[none, x, tmpfs, 0, 0]), 0);
+        }
+        assert_eq!(f.ret(83, &[d, 0o755]), 0);
+        assert_eq!(f.ret(165, &[x, y, 0, 4096, 0]), 0);
+        assert_eq!(f.ret(165, &[d, w, 0, 4096, 0]), 0);
+        assert_eq!(f.ret(80, &[through]), 0);
+        let above = f.kernel.files.for_clone(false, false).unwrap();
+        assert_eq!(f.ret(80, &[w]), 0);
+        let itself = f.kernel.files.for_clone(false, false).unwrap();
+        assert_eq!(f.ret(80, &[home]), 0);
+        assert_eq!(f.ret(82, &[d, e]), 0);
+        assert_eq!(above.view().cwd().unwrap(), b"/tmp/b/y/e", "{on_tmpfs}");
+        assert_eq!(itself.view().cwd().unwrap(), b"/tmp/b/w", "{on_tmpfs}");
+        drop((above, itself));
+        assert_eq!(f.ret(166, &[w, 0]), 0);
+        assert_eq!(f.ret(166, &[y, 0]), 0);
+        assert_eq!(f.ret(84, &[e]), 0);
+        if on_tmpfs {
+            assert_eq!(f.ret(166, &[x, 0]), 0);
+        }
+    }
+}
+
 /// A path from a directory's descriptor on a tmpfs mount starts at that
 /// directory, by the path it was opened at, not its path in the tmpfs.
 #[test]

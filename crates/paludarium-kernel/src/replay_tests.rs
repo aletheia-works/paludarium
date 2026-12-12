@@ -413,6 +413,17 @@ mod bpf {
         q[20] = 1;
         let r = g.bpf(OBJ_GET_INFO_BY_FD, &q);
         g.say(format!("info with more {r}"));
+        // A SHA-256 asked of a hash, which has none: 96 bytes take the
+        // whole hash pointer.
+        let sha = g.alloc(32);
+        let mut wide = [0u8; 96];
+        put64(&mut wide, 88, sha);
+        let wide = g.put(&wide);
+        q[20] = 0;
+        put32(&mut q, 4, 96);
+        put64(&mut q, 8, wide);
+        let r = g.bpf(OBJ_GET_INFO_BY_FD, &q);
+        g.say(format!("info with a hash {r} len 96"));
         for fd in [named, readonly, writeonly, map] {
             g.close(fd);
         }
@@ -466,6 +477,7 @@ short info 0 len 8 type 1 key 0
 info of no fd -77
 info of a file -22
 info with more -22
+info with a hash -22 len 96
 ",
         );
     }

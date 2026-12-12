@@ -9024,7 +9024,10 @@ impl AddressSpaceData {
         let incomplete = covered < end;
         let end = end.min(covered);
         if let Some(refused) = self.protect_charge(addr.0, end, prot, overcommit) {
-            // The VMAs before the one refused have their protection.
+            // The VMAs before the one refused have their protection. The
+            // loop above let every one of them through, so only a split
+            // that `vm.max_map_count` refuses can stop that, which is
+            // `ENOMEM` too, as Linux's is for an earlier VMA.
             if refused > addr.0 {
                 self.protect(addr, refused - addr.0, prot)?;
             }

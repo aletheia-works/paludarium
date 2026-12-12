@@ -83,6 +83,26 @@ static int records(int fd, int count, pid_t expected) {
     return (int)n;
 }
 
+/* Queues `number` to this process with `code` and a union whose first
+   words are 4321, 1000 and 9, then reads it from `fd` and prints the
+   fields each layout fills: a kill's ssi_pid and ssi_uid, a poll's
+   ssi_band and ssi_fd. */
+static void queued_layout(int fd, int number, int code) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = number;
+    info.si_code = code;
+    int words[3] = {4321, 1000, 9};
+    memcpy((char *)&info + 16, words, sizeof words);
+    long sent = TRY(syscall(SYS_rt_sigqueueinfo, getpid(), number, &info));
+    struct signalfd_siginfo s;
+    memset(&s, 0, sizeof s);
+    long n = TRY(read(fd, &s, sizeof s));
+    say("queued %s code %d sent %ld read %ld pid %u uid %u band %ld fd %d",
+        number == SIGUSR1 ? "usr1" : "rt", code, sent, n, s.ssi_pid, s.ssi_uid, (long)s.ssi_band,
+        s.ssi_fd);
+}
+
 static int case_calls(void) {
     sigset_t usr1 = set_of(1, SIGUSR1);
     say("size 4 %ld", raw_signalfd4(-1, &usr1, 4, 0));
@@ -150,6 +170,12 @@ static int case_calls(void) {
     /* SIGUSR1 is not in the mask, so another file takes it. */
     int second = signalfd(-1, &usr1, SFD_NONBLOCK);
     records(second, 1, getpid());
+    /* Codes up to NSIGPOLL of a signal without codes of its own are a
+       poll's; past it, a kill's. */
+    queued_layout(second, SIGUSR1, 1);
+    queued_layout(second, SIGUSR1, 6);
+    queued_layout(second, SIGUSR1, 7);
+    queued_layout(fd, SIGRTMIN + 1, 3);
     close(second);
     close(fd);
     return 0;

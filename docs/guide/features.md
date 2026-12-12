@@ -7788,7 +7788,10 @@ kernel.
   each with the fields Linux copies for that kind of signal: the sender's
   process and user for `kill` and `sigqueue` (with the value), the child's
   process, status and CPU time for `SIGCHLD`, a timer's ID, overrun and
-  value, and a fault's address. It waits for the first unless the file is
+  value, a fault's address, and the band and descriptor of a poll, which
+  is also what Linux's `siginfo_layout` makes of a code from 1 to
+  `NSIGPOLL` (6) that the signal has no meaning of its own for, such as a
+  `SIGUSR1` queued with code 1. It waits for the first unless the file is
   non-blocking, and a signal that can be delivered ends the wait (`EINTR`,
   which `SA_RESTART` restarts). `poll`, `select` and `epoll` see the file
   readable while one of its signals is pending for the calling thread, as

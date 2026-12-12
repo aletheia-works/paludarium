@@ -456,6 +456,36 @@ static void handler(int signal) {
     caught++;
 }
 
+/* Whether `pid` is asleep in the system call `number`, as the first field
+   of its /proc/<pid>/syscall tells: "running" while it runs, and nothing
+   once it has gone. */
+static int asleep_in(pid_t pid, long number) {
+    char path[64], text[64];
+    snprintf(path, sizeof path, "/proc/%d/syscall", (int)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    char *end;
+    return strtol(text, &end, 10) == number && end != text && *end == ' ';
+}
+
+/* Waits, up to 5 s, until `pid` is asleep in mq_timedreceive. */
+static void wait_receiving(pid_t pid) {
+    for (int i = 0; i < 5000 && !asleep_in(pid, SYS_mq_timedreceive); i++) pause_ms(1);
+}
+
+/* Waits, up to 5 s, until `pid` has ended, leaving it to be reaped. */
+static void wait_ended(pid_t pid) {
+    for (int i = 0; i < 5000; i++) {
+        siginfo_t info = {0};
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid) return;
+        pause_ms(1);
+    }
+}
+
 /* Blocking sends and receives across processes, their timeouts and
    signals. */
 static int wait_case(void) {
@@ -538,8 +568,9 @@ static int wait_case(void) {
             _exit(0);
         }
         if (read(ready[0], &byte, 1) != 1) return 15;
-        /* Long enough for the child to be waiting. */
-        pause_ms(300);
+        /* A signal before the call would run the handler first, and the
+           call would then wait for "late": signal only once it waits. */
+        wait_receiving(pid);
         if (restart == 2) {
             kill(pid, SIGSTOP);
             pause_ms(50);
@@ -547,6 +578,10 @@ static int wait_case(void) {
         } else {
             kill(pid, SIGUSR1);
         }
+        /* "late" sent before the interrupted wait has ended would still be
+           handed to it: send it once that child, which ends right after,
+           has ended. Waits that go on take "late" whenever it comes. */
+        if (restart == 0) wait_ended(pid);
         pause_ms(100);
         q_send(q, "late", 4, 1, NULL);
         say("interrupt-%d: status=%d", restart, wait_child(pid));

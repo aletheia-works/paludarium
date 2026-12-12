@@ -7371,6 +7371,24 @@ kernel.
   where its whole offset is within 2^29 of 0, as master asks; 7.0 asks it
   of no value's pointer. The program keeps the maps it uses.
 
+- The stack's pointer may be moved the same way, by a scalar the
+  verifier does not know added to it, with the same checks of the
+  scalar ("math between fp pointer and ..."). A load or a store through
+  it may reach any byte from the least offset to the greatest: with the
+  offset's greatest and least values each within 2^29 of 0 ("invalid
+  unbounded variable-offset read from stack R%d", or "write to"), every
+  byte within the 512 bytes ("invalid variable-offset read from stack
+  R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
+  pointer), and aligned by the offset's known bits ("misaligned stack
+  access off %s+%d+%d size %d", `EACCES`). Such a store leaves each of
+  those bytes one the verifier does not know, or 0 where it was 0 and the
+  store writes 0, and such a load is 0 where every byte was 0, and
+  unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
+  does not; the verifier does as 7.0, the kernel that refuses. The stack
+  is as deep as the least byte. Master names the register, offset and
+  size in other words. Such a pointer passed to a helper, used by an
+  atomic operation, or stored through over a spill is not verified yet.
+
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks
   them: add, or, and and xor, each with or without `BPF_FETCH`,

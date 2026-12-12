@@ -507,6 +507,12 @@ verified.
   unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
   and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
   than the read format, before the buffer is looked at.
+  A `read` of a signal file, an eventfd or a timerfd takes what it reads
+  before it copies it out, as Linux's does, so what meets that page is
+  lost: a signal file gives the whole records before the one that faults,
+  a timerfd the bytes of its count it copied, each `EFAULT` for none, and
+  an eventfd is `EFAULT`. Their `readv` still writes whole or not at all,
+  and takes nothing when it faults.
   The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
@@ -575,10 +581,11 @@ verified.
   system call that checks its buffer before it copies (some socket calls,
   among others) and fails with `EFAULT` there counts no `page-faults`,
   where Linux's copy counts one; a copy that fails counts one, as on
-  Linux, and so do inotify's and fanotify's reads and `epoll_wait` when
-  they fail there. The reads count one where Linux's `copy_to_user` can
-  count two: on a CPU without fast short `rep movsb` (FSRM), it tries the
-  bytes from the fault again one at a time. A
+  Linux, and so do the reads of inotify, fanotify, signal files, eventfds
+  and timerfds and `epoll_wait` when they fail there. The reads count one
+  where Linux's `copy_to_user` can count two: on a CPU without fast short
+  `rep movsb` (FSRM), it tries the bytes from the fault again one at a
+  time. A
   context switch is a sleep of the thread, not a preemption (but for a
   thread with `rseq` that gives its virtual CPU to another); and a thread
   without `rseq` moves to another CPU only when a new CPU mask changes the

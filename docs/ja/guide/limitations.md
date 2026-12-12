@@ -423,7 +423,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通知、`UFFDIO_API` の返答、`listmount` の ID、`statmount` の文字列とそのあとの構造体（文字列で
   フォールトすると構造体は書きません）、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
   も同じで、そのあと `EFAULT` になります。読み込みの形式より小さいバッファーは、バッファーを
-  見る前に `ENOSPC` です。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
+  見る前に `ENOSPC` です。シグナルファイル、eventfd、timerfd の `read` は、Linux と同じく読んだものを
+  取ってから書き出すので、そのページにかかったものは失われます。シグナルファイルはフォルトした
+  レコードの前の丸ごとのレコードを、timerfd はカウントのうち写せたバイトを返し、どちらも何もなければ
+  `EFAULT` です。eventfd は `EFAULT` です。これらの `readv` は今も丸ごと書くか何も書かないかで、
+  フォルトするときは何も取りません。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の型、
   `mq_timedreceive` の優先度、`io_setup` のコンテキスト、`lsm_list_modules` の ID、
   `UFFDIO_REGISTER` の ioctl は、Linux でもここでも丸ごと書くか何も書かないかです。パイプと
   通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
@@ -474,7 +478,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   CPU のイベントは、そこでのすべてのスレッドのものを、同じ制限のもとで数えます。
   コピーの前にバッファを確かめるシステムコール（一部のソケットの呼び出しなど）がそこで
   `EFAULT` になるときは `page-faults` を数えませんが、Linux はコピーのフォルトを一つ数えます。
-  失敗したコピーは Linux と同じく一つ数え、inotify や fanotify の読み出しと `epoll_wait` も
+  失敗したコピーは Linux と同じく一つ数え、inotify、fanotify、シグナルファイル、eventfd、timerfd の
+  読み出しと `epoll_wait` も
   そこで失敗すれば一つ数えます。この読み出しは一つと数えますが、Linux の `copy_to_user` は
   速い短い `rep movsb`（FSRM）のない CPU ではフォルトしたところから 1 バイトずつやり直すので、
   二つ数えることがあります。

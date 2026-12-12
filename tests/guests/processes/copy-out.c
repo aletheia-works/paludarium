@@ -15,10 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -263,6 +265,84 @@ static int case_read(void) {
     pos = lseek(proc, 0, SEEK_CUR);
     printf("cmdline part=%ld pos=%ld\n", line, pos);
     close(proc);
+    return 0;
+}
+
+/* A signal file, an eventfd and a timerfd take what they read before they
+ * copy it out: the bytes before the fault are written, and what was taken
+ * is gone. A signal file gives the whole records before the one that
+ * faults, a timerfd the bytes it copied, an eventfd EFAULT. An address past
+ * the user half fails access_ok before anything is taken. */
+static int case_taken(void) {
+    char *end = edge(), buf[256];
+    char *kernel = (char *)-4096L;
+    sigset_t set, pending;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    if (sigprocmask(SIG_BLOCK, &set, NULL)) return 87;
+    int sfd = signalfd(-1, &set, SFD_NONBLOCK);
+    if (sfd < 0) return 88;
+#define LEFT() (sigpending(&pending), sigismember(&pending, SIGUSR1) + sigismember(&pending, SIGUSR2))
+    raise(SIGUSR1);
+    raise(SIGUSR2);
+    long r = result(read(sfd, end - 192, 256));
+    int first = *(int *)(end - 192), second = *(int *)(end - 64);
+    printf("signalfd split=%ld first=%d second=%d left=%d\n", r, first == SIGUSR1,
+           second == SIGUSR2, LEFT());
+    memset(end - 192, 0xaa, 192);
+    raise(SIGUSR1);
+    r = result(read(sfd, end - 64, 128));
+    printf("signalfd part=%ld wrote=%d left=%d\n", r, *(int *)(end - 64) == SIGUSR1, LEFT());
+    raise(SIGUSR1);
+    r = result(read(sfd, end, 128));
+    printf("signalfd none=%ld left=%d\n", r, LEFT());
+    printf("signalfd empty=%ld\n", result(read(sfd, end, 128)));
+    raise(SIGUSR1);
+    r = result(read(sfd, kernel, 128));
+    printf("signalfd kernel=%ld left=%d\n", r, LEFT());
+    printf("signalfd after=%ld\n", result(read(sfd, buf, 128)));
+    close(sfd);
+
+    uint64_t value = 0;
+    int efd = eventfd(5, EFD_NONBLOCK);
+    if (efd < 0) return 89;
+    r = result(read(efd, end - 4, 8));
+    printf("eventfd part=%ld wrote=%d next=%ld\n", r, *(uint32_t *)(end - 4) == 5,
+           result(read(efd, &value, 8)));
+    value = 2;
+    if (write(efd, &value, 8) != 8) return 90;
+    r = result(read(efd, kernel, 8));
+    long next = result(read(efd, &value, 8));
+    printf("eventfd kernel=%ld next=%ld value=%llu\n", r, next, (unsigned long long)value);
+    close(efd);
+    efd = eventfd(3, EFD_NONBLOCK | EFD_SEMAPHORE);
+    if (efd < 0) return 91;
+    r = result(read(efd, end, 8));
+    next = result(read(efd, &value, 8));
+    printf("semaphore none=%ld next=%ld value=%llu", r, next, (unsigned long long)value);
+    next = result(read(efd, &value, 8));
+    printf(" then=%ld\n", next);
+    close(efd);
+
+    int tfd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
+    if (tfd < 0) return 92;
+    /* Once, at 1 ns of the real-time clock, long past: wait until the
+     * expiry is counted. */
+    struct itimerspec past = {{0, 0}, {0, 1}};
+    struct pollfd p = {tfd, POLLIN, 0};
+#define EXPIRE() (timerfd_settime(tfd, TFD_TIMER_ABSTIME, &past, NULL) || poll(&p, 1, -1) != 1)
+    if (EXPIRE()) return 93;
+    r = result(read(tfd, end - 4, 8));
+    printf("timerfd part=%ld wrote=%d next=%ld\n", r, *(uint32_t *)(end - 4) == 1,
+           result(read(tfd, &value, 8)));
+    if (EXPIRE()) return 94;
+    r = result(read(tfd, end, 8));
+    printf("timerfd none=%ld next=%ld\n", r, result(read(tfd, &value, 8)));
+    if (EXPIRE()) return 95;
+    r = result(read(tfd, kernel, 8));
+    printf("timerfd kernel=%ld next=%ld\n", r, result(read(tfd, &value, 8)));
+    close(tfd);
     return 0;
 }
 
@@ -1198,6 +1278,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
+    if (!strcmp(mode, "copy-out-taken")) return case_taken();
     if (!strcmp(mode, "copy-out-sys")) return case_sys();
     if (!strcmp(mode, "copy-out-tty")) return case_tty();
     if (!strcmp(mode, "copy-out-inet")) return case_inet();

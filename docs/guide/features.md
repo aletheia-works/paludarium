@@ -2189,8 +2189,9 @@ kernel.
 
 - A request's submitter or ring may go before it completes, as in Linux's
   `io_uring_cancel_generic`, `tw.c` and `io_ring_ctx_wait_and_kill`.
-  - A thread that exits alone cancels the requests it submitted that wait
-    for a ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
+  - A thread that exits, alone or in its whole process's exit (`exit_group`
+    or a fatal signal), cancels the requests it submitted that wait for a
+    ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
     7.0's `io_uring_files_cancel`): a poll of a ring, one-shot or
     multishot, completes with `ECANCELED` and no `IORING_CQE_F_MORE` before
     the thread is gone. It leaves the others waiting. Once a file is ready,
@@ -2211,11 +2212,6 @@ kernel.
     request whose file became ready there goes on. Then the requests are
     cancelled, and its task work and theirs run, so each completes with
     `ECANCELED` before the new program runs.
-  - A whole process's exit (`exit_group` or a fatal signal) cancels the
-    requests its threads submitted in the same way, after the exit event
-    of ptrace and before the thread is exiting, as Linux master's
-    `io_task_group_exiting` asks: a link's next request still waiting to
-    run then runs as usual.
   - A ring whose last descriptor and mapping close lets go of its waiting
     requests and the files they hold, as Linux master does before `close`
     returns, so a pipe whose only reader was such a request takes no more
@@ -2309,7 +2305,8 @@ kernel.
   (`EFAULT`, `EINVAL` for a negative one), or is in the entry with
   `IORING_TIMEOUT_IMMEDIATE_ARG`. A cancellation finds the timeouts after
   the requests that wait for their files, but none by a file, and no linked
-  one. `execve` and a whole process's exit cancel the thread's.
+  one. `execve` cancels the thread's; its exit, alone or in its whole
+  process's, leaves them to expire, as Linux 7.0 does.
 
 - The file requests run as the calls they stand for, as Linux's do. Their
   entries are checked as Linux checks them (`EINVAL`, `EBADF` for
@@ -2508,9 +2505,9 @@ kernel.
     is queued; that look then fails it instead of waiting again. A
     cancelled request writes the siginfo of none and completes with
     `ECANCELED`, failing its link.
-  - A thread's `execve`, or its process's exit, cancels its requests so
-    too. A thread that exits alone leaves them waiting, as Linux 7.0 does
-    not track them as inflight.
+  - A thread's `execve` cancels its requests so too. Its exit, alone or in
+    its whole process's, leaves them waiting, as Linux 7.0 does not track
+    them as inflight.
 
 - `IORING_OP_URING_CMD` and `_URING_CMD128` run a socket's commands as
   Linux 7.0's `io_uring_cmd` and `io_uring_cmd_sock` do (see the
@@ -2665,9 +2662,10 @@ kernel.
   of them, or one before them, drains (`io_queue_deferred`). A multishot
   request holds a drain back for as long as it goes on. Draining ends when
   a link without the flag finds nothing held back once it may go on. An
-  `execve` or a whole process's exit cancels the links held back up to the
-  last one its thread submitted, with `ECANCELED`
-  (`io_cancel_defer_files`).
+  `execve` cancels the links held back up to the last one its thread
+  submitted, with `ECANCELED` (`io_cancel_defer_files`); its thread's exit,
+  alone or in its whole process's, leaves them held back, as Linux 7.0
+  does.
 
 - `IORING_REGISTER_RING_FDS` registers ring descriptors for the calling
   thread, as Linux's `io_ringfd_register` does: 1 to 16 `struct

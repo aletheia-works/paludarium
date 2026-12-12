@@ -9246,6 +9246,66 @@ mod id_reuse {
         );
         drop((other, om));
     }
+    /// Another process's rename moves a working directory and a root under
+    /// the name, as `d_move` moves the dentry its `fs_struct` holds; an
+    /// exchange moves those under either name.
+    #[test]
+    fn another_process_s_rename_moves_a_working_directory_and_a_root() {
+        let (mut k, mut t, m) = setup();
+        for dir in ["/tmp/rn-a", "/tmp/rn-a/b", "/tmp/rn-x"] {
+            put_path(&m, dir);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 83, [DATA, 0o755, 0, 0, 0, 0]),
+                0
+            );
+        }
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        put_path(&cm, "/tmp/rn-a/b");
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        put_path(&rm, "/tmp/rn-a");
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        put_path(&rm, "/b");
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        let rename = |k: &mut Kernel, t: &mut Thread, from: &str, to: &str, flags: u64| {
+            put_path(&m, from);
+            m.write(GuestAddr(DATA + 0x400), format!("{to}\0").as_bytes())
+                .unwrap();
+            let (cwd, new) = (AT_FDCWD, DATA + 0x400);
+            assert_eq!(syscall(k, t, &m, 316, [cwd, DATA, cwd, new, flags, 0]), 0);
+        };
+        let getcwd = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace| {
+            let n = syscall(k, t, m, 79, [DATA + 0x800, 64, 0, 0, 0, 0]);
+            assert!(n < 64, "{}", n as i64);
+            let mut cwd = vec![0; n as usize - 1];
+            m.read(GuestAddr(DATA + 0x800), &mut cwd).unwrap();
+            String::from_utf8(cwd).unwrap()
+        };
+        let rooted = rt.tid;
+        let root = |k: &mut Kernel, t: &mut Thread| {
+            put_path(&m, &format!("/proc/{rooted}/root"));
+            let n = syscall(k, t, &m, 89, [DATA, DATA + 0x800, 64, 0, 0, 0]);
+            assert!(n < 64, "{}", n as i64);
+            let mut at = vec![0; n as usize];
+            m.read(GuestAddr(DATA + 0x800), &mut at).unwrap();
+            String::from_utf8(at).unwrap()
+        };
+        rename(&mut k, &mut t, "/tmp/rn-a", "/tmp/rn-c", 0);
+        assert_eq!(getcwd(&mut c, &mut ct, &cm), "/tmp/rn-c/b");
+        assert_eq!(root(&mut k, &mut t), "/tmp/rn-c");
+        assert_eq!(getcwd(&mut r, &mut rt, &rm), "/b");
+        rename(&mut k, &mut t, "/tmp/rn-c", "/tmp/rn-x", 2);
+        assert_eq!(getcwd(&mut c, &mut ct, &cm), "/tmp/rn-x/b");
+        assert_eq!(root(&mut k, &mut t), "/tmp/rn-x");
+        // The chrooted process's lookups follow its root and directory.
+        put_path(&rm, "/b/..");
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(getcwd(&mut r, &mut rt, &rm), "/");
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(ct.tid));
+        finish(&mut r, &rt, &rm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, u64::from(rt.tid));
+    }
     /// Below a process's directory, only its `task` is searched as the
     /// directory itself is (`proc_pid_permission`); the thread's directory,
     /// `fd` and the rest let the walk in, find no name, and lead up.

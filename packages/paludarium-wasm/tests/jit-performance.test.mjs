@@ -39,8 +39,8 @@ test("frozen execution order cannot be exchanged", () => {
  assert.throws(()=>validateSchedule(planned));
 });
 test("mixed signs agree with an independent Cartesian oracle", () => {
- // Ten nonzero differences among forty: the zero ones flip to zero, so the
- // exact p over the ten is what the random flips estimate.
+ // Nine nonzero differences among forty: the zero ones flip to zero, so the
+ // exact p over the first eleven is what the random flips estimate.
  const sample=rows(); const differences=[1,-1,2,-2,0,1,0,-1,2,1,3];
  for(let i=0;i<PAIRS;i++) {sample[2*i].seconds=5+(differences[i]??0);sample[2*i+1].seconds=5;}
  let sums=[0];

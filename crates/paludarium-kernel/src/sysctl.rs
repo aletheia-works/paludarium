@@ -73,7 +73,6 @@
 //! `kernel/seccomp.c`; and `kernel/random` the files of
 //! `drivers/char/random.c`, of which `urandom_min_reseed_secs` and
 //! `write_wakeup_threshold` are of mode 0644 and take a write to no effect.
-//! `/proc/sys/vm/max_map_count` is one too, which nothing here enforces.
 //!
 //! `/proc/sys/fs/nr_open` and `/proc/sys/fs/pipe-max-size` are the
 //! machine's `unsigned int`s (`proc_douintvec_minmax`), root's of mode 0644:
@@ -98,7 +97,10 @@
 //! which nothing is mapped without a fixed address, nor with one without
 //! `CAP_SYS_RAWIO` ([`paludarium_mmu::MinAddr`]); a write needs
 //! `CAP_SYS_RAWIO` (`EPERM`, before anything else), as
-//! `mmap_min_addr_handler` asks.
+//! `mmap_min_addr_handler` asks. `/proc/sys/vm/max_map_count` is the
+//! machine's `int` from 0 (`proc_dointvec_minmax`), root's of mode 0644,
+//! 65530 at first: how many VMAs every address space may have
+//! ([`paludarium_mmu::MaxMapCount`]).
 //!
 //! `/proc/sys/kernel` also shows the names of the UTS namespace of who
 //! reads or writes ([`Uts`]), as `kernel/utsname_sysctl.c` has them: strings
@@ -572,6 +574,10 @@ pub(crate) enum Kernel {
     /// `unsigned long`, which every address space looks at
     /// ([`paludarium_mmu::MinAddr`]).
     MmapMinAddr,
+    /// `/proc/sys/vm/max_map_count` (`mm/mmap.c`), the machine's `int`: how
+    /// many VMAs every address space may have
+    /// ([`paludarium_mmu::MaxMapCount`]).
+    MaxMapCount,
 }
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
@@ -623,11 +629,9 @@ const KERNEL: [(&[u8], Entry); 26] = [
 /// A file of `/proc/sys/kernel` that no write changes: the machine's
 /// `cap_last_cap` and `ngroups_max` (`kernel/sysctl.c`), seccomp's
 /// `actions_avail` (`kernel/seccomp.c`) and the files of `kernel/random`
-/// (`drivers/char/random.c`); and the machine's `vm.max_map_count`
-/// (`mm/mmap.c`), which nothing here enforces and no one writes.
+/// (`drivers/char/random.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Constant {
-    MaxMapCount,
     CapLastCap,
     NgroupsMax,
     ActionsAvail,
@@ -654,9 +658,6 @@ const RANDOM: [(&[u8], Constant); 6] = [
 /// `entropy_avail` and `write_wakeup_threshold` too: a pool that is ready,
 /// as each is once a machine has booted (`POOL_READY_BITS`).
 const POOL_BITS: i32 = 256;
-
-/// `vm.max_map_count` (`DEFAULT_MAX_MAP_COUNT`).
-const MAX_MAP_COUNT: i32 = u16::MAX as i32 - 5;
 
 /// `fs.nr_open` at first, and the least and most a write may set it to
 /// (`sysctl_nr_open`, `sysctl_nr_open_min`, `sysctl_nr_open_max`): 2^20,
@@ -685,9 +686,6 @@ impl Constant {
             Self::EntropyAvail | Self::Poolsize | Self::WriteWakeupThreshold => POOL_BITS,
             // `CRNG_RESEED_INTERVAL / HZ`.
             Self::UrandomMinReseedSecs => 60,
-            // `DEFAULT_MAX_MAP_COUNT`: `USHRT_MAX` less the margin an ELF
-            // core keeps (`MAPCOUNT_ELF_CORE_MARGIN`).
-            Self::MaxMapCount => MAX_MAP_COUNT,
             Self::ActionsAvail | Self::BootId | Self::Uuid => return None,
         })
     }
@@ -751,6 +749,7 @@ impl Kernel {
                 | Self::PipeUserPagesSoft
                 | Self::SuidDumpable
                 | Self::MmapMinAddr
+                | Self::MaxMapCount
         )
     }
     /// Whether it is one of the IPC namespace's next IDs.
@@ -793,6 +792,9 @@ pub(crate) struct Machine {
     /// `vm.mmap_min_addr`, which each address space of the machine shares
     /// ([`paludarium_mmu::AddressSpace::with_min_addr`]).
     pub(crate) mmap_min_addr: paludarium_mmu::MinAddr,
+    /// `vm.max_map_count`, which each address space of the machine shares
+    /// ([`paludarium_mmu::AddressSpace::with_max_map_count`]).
+    pub(crate) max_map_count: paludarium_mmu::MaxMapCount,
     /// `kernel.random.boot_id` once drawn (`sysctl_bootid`).
     boot_id: std::sync::OnceLock<[u8; 16]>,
     /// How often `kernel.hostname` and `kernel.domainname` changed, in any
@@ -822,6 +824,7 @@ impl Default for Machine {
             pipe_pages: Arc::default(),
             suid_dumpable: AtomicI32::new(0),
             mmap_min_addr: Arc::new(AtomicU64::new(paludarium_mmu::MMAP_MIN_ADDR)),
+            max_map_count: Arc::new(AtomicI32::new(paludarium_mmu::DEFAULT_MAX_MAP_COUNT)),
             boot_id: std::sync::OnceLock::new(),
             uts_events: Default::default(),
         }
@@ -957,6 +960,7 @@ impl Machine {
             Kernel::UnprivilegedUserfaultfd => self.unprivileged_userfaultfd.load(Ordering::SeqCst),
             Kernel::OvercommitMemory => self.overcommit_memory.load(Ordering::SeqCst),
             Kernel::OvercommitRatio => self.overcommit_ratio.load(Ordering::SeqCst),
+            Kernel::MaxMapCount => self.max_map_count.load(Ordering::SeqCst),
             Kernel::PerfCpuTimeMaxPercent => self.perf_cpu_time_max_percent.load(Ordering::SeqCst),
             Kernel::PerfEventMaxSampleRate => {
                 self.perf_event_max_sample_rate.load(Ordering::SeqCst)
@@ -1103,6 +1107,12 @@ impl Machine {
                 self.overcommit_memory.store(value, Ordering::SeqCst);
                 return Ok(consumed);
             }
+            // `proc_dointvec_minmax` from 0.
+            Kernel::MaxMapCount => {
+                let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
+                self.max_map_count.store(value, Ordering::SeqCst);
+                return Ok(consumed);
+            }
             _ => {}
         }
         // `bpf_unpriv_handler`.
@@ -1232,7 +1242,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/kernel/seccomp/actions_avail" => Some(Entry::Constant(Constant::ActionsAvail)),
         b"/vm" => Some(Entry::Directory(Directory::Vm)),
         b"/vm/drop_caches" => Some(Entry::DropCaches),
-        b"/vm/max_map_count" => Some(Entry::Constant(Constant::MaxMapCount)),
+        b"/vm/max_map_count" => Some(Entry::Kernel(Kernel::MaxMapCount)),
         b"/vm/mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
         b"/vm/overcommit_kbytes" => Some(Entry::Kernel(Kernel::OvercommitKbytes)),
         b"/vm/overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
@@ -1440,7 +1450,7 @@ fn child(
         },
         Directory::Vm => match name {
             b"drop_caches" => Some(Entry::DropCaches),
-            b"max_map_count" => Some(Entry::Constant(Constant::MaxMapCount)),
+            b"max_map_count" => Some(Entry::Kernel(Kernel::MaxMapCount)),
             b"mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
             b"overcommit_kbytes" => Some(Entry::Kernel(Kernel::OvercommitKbytes)),
             b"overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
@@ -1623,7 +1633,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::PipeUserPagesHard
         | Kernel::PipeUserPagesSoft
         | Kernel::SuidDumpable
-        | Kernel::MmapMinAddr => Vec::new(),
+        | Kernel::MmapMinAddr
+        | Kernel::MaxMapCount => Vec::new(),
     }
 }
 
@@ -1715,7 +1726,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::PipeUserPagesHard
         | Kernel::PipeUserPagesSoft
         | Kernel::SuidDumpable
-        | Kernel::MmapMinAddr => Err(Errno::EINVAL),
+        | Kernel::MmapMinAddr
+        | Kernel::MaxMapCount => Err(Errno::EINVAL),
     }
 }
 
@@ -3287,7 +3299,7 @@ mod tests {
         );
         assert_eq!(
             lookup(b"/proc/sys/vm/max_map_count", None),
-            Some(Entry::Constant(Constant::MaxMapCount))
+            Some(Entry::Kernel(Kernel::MaxMapCount))
         );
         assert_eq!(entries_of(Directory::Kernel, None).len(), 32);
         assert_eq!(
@@ -3659,9 +3671,21 @@ mod tests {
             );
         }
         assert_eq!(read(Kernel::PipeUserPagesSoft), "5\n");
-        // `vm.max_map_count` reads `DEFAULT_MAX_MAP_COUNT`, of mode 0444.
-        assert_eq!(Constant::MaxMapCount.int(), Some(65530));
-        assert!(!Constant::MaxMapCount.writable());
+        // `vm.max_map_count`: `DEFAULT_MAX_MAP_COUNT` at first, then any
+        // `int` from 0 (`proc_dointvec_minmax`).
+        assert_eq!(read(Kernel::MaxMapCount), "65530\n");
+        assert_eq!(machine.write(Kernel::MaxMapCount, b"0\n"), Ok(2));
+        assert_eq!(read(Kernel::MaxMapCount), "0\n");
+        assert_eq!(machine.write(Kernel::MaxMapCount, b"2147483647"), Ok(10));
+        for bad in [&b"-1"[..], b"x", b"2147483648"] {
+            assert_eq!(
+                machine.write(Kernel::MaxMapCount, bad),
+                Err(Errno::EINVAL),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(read(Kernel::MaxMapCount), "2147483647\n");
+        assert_eq!(machine.max_map_count.load(Ordering::SeqCst), i32::MAX);
     }
 
     #[test]

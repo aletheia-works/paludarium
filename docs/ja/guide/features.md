@@ -4920,8 +4920,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   従います。プログラムかインタープリターのセグメントの最初のページがこれより下にあると、
   新しい資格情報に `CAP_SYS_RAWIO` がなければマップせず、exec の引き返せない点の後なので、
   Linux の `elf_map` が `EPERM` を受けるのと同じく、プロセスは `SIGSEGV` で終わります。`max_map_count` は
-  マシンの 65530（`DEFAULT_MAX_MAP_COUNT`）で、root のモード 0444 のファイルです。ここでは
-  プロセスのマッピングをこれで縛らないので、誰も書くために開けません（`EACCES`）。
+  マシンのもので、初めは 65530（`DEFAULT_MAX_MAP_COUNT`）、root のモード 0644 のファイルです。
+  0 以上の `int` を受け付け（`proc_dointvec_minmax`、ほかは `EINVAL`）、マシンのどのアドレス空間も
+  持てる VMA（`/proc/<pid>/maps` に並ぶもの）の数です。これより多いと、新しいマッピング
+  （`mmap`、`shmat`）は `ENOMEM` になり、ブレークも伸びません（`brk` は元のブレークを返します）。
+  `do_mmap` と `do_brk_flags` が断るのと同じです。これと同じ数なら、VMA を丸ごと変えも隣と
+  併合もせずに分ける `mprotect` と、1 つの VMA に穴を開ける `munmap` や固定の `mmap` が
+  `ENOMEM` になります。`split_vma` と `vms_gather_munmap_vmas` が断るのと同じです。
+  `mprotect` が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は
+  新しい保護のままです。
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。
   0 から 2 を受け付け（`proc_dointvec_minmax`、ほかは `EINVAL`）、書いた値を読み返します。
   2（`OVERCOMMIT_NEVER`）では、`do_mmap` と同じく `MAP_NORESERVE` がマッピングを

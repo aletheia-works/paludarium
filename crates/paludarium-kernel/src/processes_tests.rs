@@ -6025,6 +6025,79 @@ mod shm {
         );
     }
 
+    /// `vm.max_map_count`, as `mm/mmap.c` has it: 65530 at first, any
+    /// `int` from 0. A space of more VMAs makes no new mapping (`do_mmap`)
+    /// and its break does not grow (`do_brk_flags`); one of as many cuts no
+    /// hole in a VMA (`vms_gather_munmap_vmas`) and splits none for a
+    /// protection (`split_vma`).
+    #[test]
+    fn max_map_count_bounds_mappings_breaks_holes_and_splits() {
+        let (mut k, mut t, m) = setup();
+        let mut m = m.with_max_map_count(k.max_map_count());
+        m.set_initial_break(GuestAddr(0x20_0000));
+        let name = "../vm/max_map_count";
+        assert_eq!(
+            read_proc(&mut k, &mut t, &m, "/proc/sys/vm/max_map_count"),
+            "65530\n"
+        );
+        for bad in [&b"-1"[..], b"x", b"2147483648"] {
+            assert_eq!(
+                write_kernel(&mut k, &mut t, &m, name, bad),
+                e(Errno::EINVAL)
+            );
+        }
+        let map = |k: &mut Kernel, t: &mut Thread, len: u64, prot: u64| {
+            syscall(k, t, &m, 9, [0, len, prot, 0x22, u64::MAX, 0])
+        };
+        // Read-write and read-only, so that they do not merge.
+        let at = map(&mut k, &mut t, 3 * 4096, 3);
+        assert_eq!(at & 4095, 0);
+        let count = m.map_count();
+        let limit = format!("{count}\n");
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, name, limit.as_bytes()),
+            limit.len() as u64
+        );
+        assert_eq!(
+            read_proc(&mut k, &mut t, &m, "/proc/sys/vm/max_map_count"),
+            limit
+        );
+        // As many as the limit: no hole, no split, but a new mapping.
+        let enomem = e(Errno::ENOMEM);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 11, [at + 4096, 4096, 0, 0, 0, 0]),
+            enomem
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 10, [at + 4096, 4096, 1, 0, 0, 0]),
+            enomem
+        );
+        let second = map(&mut k, &mut t, 4096, 1);
+        assert_eq!(second & 4095, 0);
+        assert_eq!(m.map_count(), count + 1);
+        // More than the limit: no new mapping, and the break stays.
+        assert_eq!(map(&mut k, &mut t, 4096, 1), enomem);
+        let brk = syscall(&mut k, &mut t, &m, 12, [0; 6]);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 12, [brk + 8192, 0, 0, 0, 0, 0]),
+            brk
+        );
+        // A whole VMA unmapped: room again.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 11, [second, 4096, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 12, [brk + 8192, 0, 0, 0, 0, 0]),
+            brk + 8192
+        );
+        assert_eq!(write_kernel(&mut k, &mut t, &m, name, b"65530"), 5);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 11, [at + 4096, 4096, 0, 0, 0, 0]),
+            0
+        );
+    }
+
     #[test]
     fn nr_open_and_pipe_max_size_bound_tables_limits_and_pipes() {
         let (mut k, mut t, m) = setup();
@@ -6035,10 +6108,6 @@ mod shm {
         assert_eq!(
             read_proc(&mut k, &mut t, &m, "/proc/sys/vm/max_map_count"),
             "65530\n"
-        );
-        assert_eq!(
-            write_kernel(&mut k, &mut t, &m, "../vm/max_map_count", b"1"),
-            e(Errno::EACCES)
         );
         // A hard RLIMIT_NOFILE past `nr_open` is `EPERM` (`do_prlimit`).
         assert_eq!(

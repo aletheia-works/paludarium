@@ -2789,6 +2789,11 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if len == 0 || ((huge.is_none() || huge_file) && !kinds.contains(&(flags & MAP_TYPE))) {
         return err(Errno::EINVAL);
     }
+    // `do_mmap` makes no mapping in a space of more VMAs than
+    // `vm.max_map_count`, before it places one or asks its file.
+    if c.mem.too_many_maps() {
+        return err(Errno::ENOMEM);
+    }
     let droppable = flags & MAP_TYPE == MAP_DROPPABLE;
     // `MAP_SHARED_VALIDATE` refuses a flag it does not know; `MAP_SHARED`
     // drops it.
@@ -4214,11 +4219,10 @@ fn mprotect_with_key(c: &mut Context<'_>, a: [u64; 6], allocated: bool) -> Outco
     // it is locked on fault (`populate_vma_page_range` does nothing then).
     let copied: Vec<(u64, u64)> = c
         .mem
-        .mappings()
+        .mappings_in(start, end)
+        .into_iter()
         .filter(|m| {
-            m.start.0 < end
-                && m.end() > start
-                && m.locked == Some(paludarium_mmu::Lock::Populated)
+            m.locked == Some(paludarium_mmu::Lock::Populated)
                 && !m.prot.contains(Prot::WRITE)
                 && c.mem.shared_offset(m.start).is_none()
         })
@@ -4612,6 +4616,11 @@ fn sys_brk(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let grows =
         (a[0].saturating_add(4095) & !4095).saturating_sub(old.saturating_add(4095) & !4095);
     if grows > 0 && c.mem.future_lock().is_some() && !lock_fits(c, grows >> 12) {
+        return ok(old);
+    }
+    // Nor does it grow in a space of more VMAs than `vm.max_map_count`,
+    // whether it would make a VMA or grow one (`do_brk_flags`).
+    if grows > 0 && c.mem.too_many_maps() {
         return ok(old);
     }
     // A break that shrinks unmaps the pages above it (`UFFD_EVENT_UNMAP`).

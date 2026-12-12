@@ -5875,7 +5875,8 @@ impl Kernel {
             Some(meter) => AddressSpace::new().with_memory_meter(meter),
             None => AddressSpace::new(),
         }
-        .with_min_addr(Arc::clone(&self.processes.sysctls.mmap_min_addr));
+        .with_min_addr(Arc::clone(&self.processes.sysctls.mmap_min_addr))
+        .with_max_map_count(Arc::clone(&self.processes.sysctls.max_map_count));
         // `mm_init` takes the core dump filter from the old `mm`.
         memory.set_dump_filter(mem.dump_filter());
         // And `PR_SET_THP_DISABLE`'s flags (`MMF_INIT_LEGACY_MASK`).

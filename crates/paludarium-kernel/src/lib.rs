@@ -1489,6 +1489,12 @@ impl Kernel {
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
     }
+    /// The machine's `vm.max_map_count`, which the first program's address
+    /// space looks at as every later one does
+    /// ([`paludarium_mmu::AddressSpace::with_max_map_count`]).
+    pub fn max_map_count(&self) -> paludarium_mmu::MaxMapCount {
+        Arc::clone(&self.processes.sysctls.max_map_count)
+    }
     /// Counts the first program's reads of its ELF interpreter, at `path`,
     /// for the first thread, as an exec counts them in `/proc/<pid>/io`: its
     /// ELF header, then its program headers.

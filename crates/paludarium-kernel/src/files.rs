@@ -649,6 +649,66 @@ impl Files {
         }
         Ok(())
     }
+    /// The roots and working directories of other processes that a rename
+    /// of `old` to `new` (both swapped if `exchange`) moves, found before it: Linux's `d_move` moves the
+    /// dentry each `fs_struct` holds, whoever renames it. One under either
+    /// name moves in every mount namespace where that name is the same
+    /// file. [`Renaming::apply`] moves them once the rename is made.
+    pub(crate) fn renaming(
+        &self,
+        processes: &crate::processes::Processes,
+        old: &[u8],
+        new: &[u8],
+        exchange: bool,
+    ) -> Renaming {
+        let machine = self.machine_fs();
+        let key = |fs: &dyn FileSystem, path: &[u8]| {
+            let stat = fs.metadata(path, false).ok()?;
+            Some((fs.device(path), stat.inode))
+        };
+        let names: Vec<(&[u8], _)> = std::iter::once(old)
+            .chain(exchange.then_some(new))
+            .map(|name| (name, key(&*machine, name)))
+            .collect();
+        let mut seen = BTreeSet::from([Arc::as_ptr(&self.cwd).addr()]);
+        let mut views = Vec::new();
+        for pid in processes.pids() {
+            let Some(group) = processes.group_of(pid) else {
+                continue;
+            };
+            for (tid, _) in group.threads() {
+                let Some(view) = group.public(tid).map(|public| public.files) else {
+                    continue;
+                };
+                if !seen.insert(view.cwd.as_ptr().addr()) {
+                    continue;
+                }
+                let (Some(space), Some(root), Some(cwd)) =
+                    (view.space.upgrade(), view.root(), view.cwd())
+                else {
+                    continue;
+                };
+                let theirs =
+                    Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
+                let moves = names.iter().any(|(name, at)| {
+                    [&root, &cwd]
+                        .iter()
+                        .any(|p| renamed_path(p, name, name, false).is_some())
+                        && (Arc::ptr_eq(&theirs, &machine)
+                            || at.is_some() && key(&*theirs, name) == *at)
+                });
+                if moves {
+                    views.push(view);
+                }
+            }
+        }
+        Renaming {
+            views,
+            old: old.to_vec(),
+            new: new.to_vec(),
+            exchange,
+        }
+    }
     /// This process's files as [`FilesView`] shows them to others.
     pub(crate) fn view(&self) -> FilesView {
         FilesView {
@@ -7289,21 +7349,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::landlock::refer(c, &old_path, &new_path, true, flags)?;
             }
+            let others = c.files.renaming(c.processes, &old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
             // The paths of descriptors and the working directory under a
             // name that moved; an exchange moves both names.
-            let moved = |p: &[u8]| -> Option<Vec<u8>> {
-                let under = |from: &[u8], to: &[u8]| {
-                    (p == from || p.starts_with(from) && p.get(from.len()) == Some(&b'/')).then(
-                        || {
-                            let mut q = to.to_vec();
-                            q.extend_from_slice(&p[from.len()..]);
-                            q
-                        },
-                    )
-                };
-                under(&old, &new).or_else(|| (flags == 2).then(|| under(&new, &old)).flatten())
-            };
+            let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);
             for d in c
                 .files
                 .fds
@@ -7324,6 +7374,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(p) = moved(&c.files.root()) {
                 c.files.set_root(p)?;
             }
+            others.apply();
             Ok(0)
         }
         83 | 258 => {
@@ -11005,6 +11056,53 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
             path
         }),
     })
+}
+/// Where `p` is after a rename of `old` to `new` moved it, if it is at
+/// `old` or under it; with `exchange`, one at `new` or under it moves to
+/// `old`.
+fn renamed_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8>> {
+    let under = |from: &[u8], to: &[u8]| {
+        let rest = p.strip_prefix(from)?;
+        (rest.is_empty() || rest.starts_with(b"/")).then(|| [to, rest].concat())
+    };
+    under(old, new).or_else(|| exchange.then(|| under(new, old)).flatten())
+}
+/// The roots and working directories of other processes that a rename
+/// moves ([`Files::renaming`]).
+pub(crate) struct Renaming {
+    views: Vec<FilesView>,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    exchange: bool,
+}
+impl Renaming {
+    /// Moves them, once the rename is made: each keeps its holds, as the
+    /// files and mounts they are on stay the same.
+    pub(crate) fn apply(self) {
+        let moved = |p: &[u8]| renamed_path(p, &self.old, &self.new, self.exchange);
+        for view in &self.views {
+            let (Some(space), Some(root), Some(cwd)) = (
+                view.space.upgrade(),
+                view.root.upgrade(),
+                view.cwd.upgrade(),
+            ) else {
+                continue;
+            };
+            {
+                let mut cwd = cwd.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(p) = moved(&cwd) {
+                    *cwd = p;
+                }
+            }
+            let at = view.root().and_then(|at| moved(&at));
+            let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
+            if let Some((path, fs)) =
+                at.and_then(|path| Some((path.clone(), machine.rooted(&path)?)))
+            {
+                *root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root { path, fs });
+            }
+        }
+    }
 }
 /// `path`, from the machine's root, as a path from `root`, a resolved path
 /// from there: `None` when it is not under `root`.

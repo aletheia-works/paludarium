@@ -17568,8 +17568,8 @@ static void cr_generated_dots(void) {
 /* A directory opened is named where a rename moved it, by itself or with
    a directory above it, also when the rename is another process's and
    when it was opened through a symbolic link, and so is the working
-   directory after this process's own rename: /proc/self/fd links,
-   getcwd after fchdir and getcwd name the new place. Only
+   directory after this process's own rename or another's: /proc/self/fd
+   links, getcwd after fchdir and getcwd name the new place. Only
    comparisons are printed, as the base's name is random. */
 static void cr_renamed_dirs(void) {
     char base[] = "/tmp/paludarium-renamed-XXXXXX", before[256];
@@ -17597,9 +17597,7 @@ static void cr_renamed_dirs(void) {
     if (child == 0) _exit(rename(a, c) ? 1 : 0);
     int moved = reaped(child);
     char cwd[300], link[64], at[300];
-    // This process's working directory is left out: another process's
-    // rename does not move it here (docs/guide/limitations.md).
-    printf("renamed dirs: moved=%d", moved);
+    printf("renamed dirs: moved=%d cwd=%d", moved, getcwd(cwd, sizeof cwd) && !strcmp(cwd, cb));
     for (int i = 0; i < 4; i++) {
         snprintf(link, sizeof link, "/proc/self/fd/%d", fds[i]);
         ssize_t n = readlink(link, at, sizeof at - 1);
@@ -17624,6 +17622,47 @@ static void cr_renamed_dirs(void) {
     unlink(l);
     rmdir(eb);
     rmdir(e);
+    rmdir(base);
+}
+/* A child's working directory moves with this process's rename of the
+   directory above it: the child is in it before the rename (it says so
+   on a pipe) and looks after it (told on another), and /proc/<pid>/cwd
+   names the new place in between. Only comparisons are printed, as the
+   base's name is random. */
+static void cr_renamed_cwd(void) {
+    char base[] = "/tmp/paludarium-renamed-cwd-XXXXXX";
+    if (!mkdtemp(base)) return;
+    char a[300], b[300], c[300], cb[300];
+    snprintf(a, sizeof a, "%s/a", base);
+    snprintf(b, sizeof b, "%s/a/b", base);
+    snprintf(c, sizeof c, "%s/c", base);
+    snprintf(cb, sizeof cb, "%s/c/b", base);
+    int ready[2], done[2];
+    if (mkdir(a, 0755) || mkdir(b, 0755) || pipe(ready) || pipe(done)) _exit(87);
+    pid_t child = fork();
+    if (child == 0) {
+        close(ready[0]);
+        close(done[1]);
+        char byte = chdir(b) ? 1 : 0, cwd[300];
+        if (write(ready[1], &byte, 1) != 1 || read(done[0], &byte, 1) != 1) _exit(2);
+        _exit(getcwd(cwd, sizeof cwd) && !strcmp(cwd, cb) ? 0 : 1);
+    }
+    close(ready[1]);
+    close(done[0]);
+    char byte = 1, link[64], at[300];
+    int in = read(ready[0], &byte, 1) == 1 && byte == 0;
+    int moved = in && rename(a, c) == 0;
+    snprintf(link, sizeof link, "/proc/%d/cwd", (int)child);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    if (n >= 0) at[n] = 0;
+    int named = n >= 0 && !strcmp(at, cb);
+    if (write(done[1], &byte, 1) != 1) _exit(87);
+    close(ready[0]);
+    close(done[1]);
+    printf("renamed cwd: in=%d moved=%d proc=%d ", in, moved, named);
+    result("child", reaped(child));
+    rmdir(cb);
+    rmdir(c);
     rmdir(base);
 }
 /* errno of openat(dir, name) for a directory, 0 for success. */
@@ -17918,6 +17957,7 @@ static int chroot_case(const char *self) {
     cr_generated_up_at("/dev", "/pts/../../null", "/null/../../null");
     cr_generated_dots();
     cr_renamed_dirs();
+    cr_renamed_cwd();
     cr_generated("/proc/self", "/status", "/null");
     cr_generated("/proc/thread-self", "/status", "/null");
     cr_task_roots();

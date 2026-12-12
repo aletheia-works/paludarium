@@ -17249,10 +17249,12 @@ static int time_set_case(void) {
         pause();
         _exit(0);
     }
-    const char *names[] = {"self", "own-thread", "by-pid", "other", "other-thread", "gone", "fd"};
+    /* fd 1000 is not open. */
+    const char *names[] = {"self",         "own-thread", "by-pid", "other",
+                           "other-thread", "gone",       "fd",     "closed-fd"};
     long ids[] = {(int)(~0u << 3 | 2), (int)(~0u << 3 | 4), (int)(~(unsigned)getpid() << 3 | 1),
                   (int)(~(unsigned)other << 3 | 2), (int)(~(unsigned)other << 3 | 4 | 2), 0,
-                  (int)(~0u << 3 | 3)};
+                  (int)(~0u << 3 | 3), (int)(~1000u << 3 | 3)};
     printf("clock_settime-cpu");
     for (unsigned i = 0; i < sizeof ids / sizeof *ids; i++) {
         /* The other process is gone once killed and reaped. */

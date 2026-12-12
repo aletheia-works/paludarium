@@ -449,7 +449,7 @@ nothing is measured again until it passes.
 
 There were ten pairs until 0.20.0. With ten, one or two slow runs with the JIT
 were enough to fail the check: at the JIT's usual margin of about 7 %, it failed
-in 4 of 36 runs on one machine, and in the 0.20.0 run on CI. Forty pairs keep the
+in 4 of 35 runs on one machine, and in the 0.20.0 run on CI. Forty pairs keep the
 same test and threshold. Resampled from those runs, they fail at that margin in
 under 1 % of runs instead of about 12 %. They also pass less often when the JIT
 is slower on average: 0.5 % of runs instead of 7.6 %, when it is 1 % slower.

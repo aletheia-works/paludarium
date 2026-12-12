@@ -908,8 +908,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux 7.0 と同じく `ENOMEM` です。Linux master の `io_uring_get_unmapped_area` は `EINVAL` を
   返します。テストを走らせるカーネルが追いつけば master に合わせます。
   報告する機能は Linux 7.0 のもの（`IORING_FEAT_NO_IOWAIT` まで）です。`IORING_RSRC_UPDATE_EXTENDED`
-  がないので、master の `IORING_FEAT_REGBUF_TYPES` は報告しません。疑似端末の読み出しは、パイプの読み出しのように
-  ファイルを待つのではなく、`io_uring_enter` の中で待ちます。
+  がないので、master の `IORING_FEAT_REGBUF_TYPES` は報告しません。
   読めないファイル（epoll のインスタンス、リング）は、Linux が先に準備を待つところで、すぐに
   `EINVAL` で失敗します。`IORING_ASYNC_CANCEL_OP` と `IORING_OP_LAST` 以降の操作を持つ
   `IORING_OP_ASYNC_CANCEL` は、差分テストを走らせるカーネルである Linux 7.0 と同じく要求を

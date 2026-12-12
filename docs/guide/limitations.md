@@ -1145,8 +1145,7 @@ verified.
   master once the test runners' kernel does.
   The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
   master's `IORING_FEAT_REGBUF_TYPES` is not, as
-  `IORING_RSRC_UPDATE_EXTENDED` is not here. A pseudo-terminal's read waits in
-  `io_uring_enter` instead of waiting for its file as a pipe's read does. A file that is never read (an epoll instance, a ring)
+  `IORING_RSRC_UPDATE_EXTENDED` is not here. A file that is never read (an epoll instance, a ring)
   fails with `EINVAL` at once, where Linux first waits for it to be ready.
   An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux

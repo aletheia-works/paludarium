@@ -10363,6 +10363,58 @@ mod io_uring {
 
     const MULTI: u32 = 1;
 
+    /// A pseudo-terminal's read or write waits for its file as a pipe's
+    /// does: it has no `FMODE_NOWAIT`, so io_uring polls it first
+    /// (`io_file_supports_nowait`). One that does not block completes with
+    /// `EAGAIN`, and `RWF_NOWAIT` is `EOPNOTSUPP`.
+    #[test]
+    fn a_terminals_transfers_wait_for_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (buf, text) = (DATA + 0x800, DATA + 0x900);
+        f.mem.write(GuestAddr(DATA), b"/dev/ptmx\0").unwrap();
+        let master = f.ret(2, &[DATA, 0o2 | 0o400, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &0u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(16, &[master, 0x4004_5431, DATA + 0x100]), 0);
+        let slave = f.ret(16, &[master, 0x5441, 0o2 | 0o400]);
+        assert!((slave as i64) >= 0);
+        // The master's read waits for the slave's output.
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"hi").unwrap();
+        assert_eq!(f.ret(1, &[slave, text, 2]), 2);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(bytes(&f, buf, 2), b"hi");
+        // A canonical slave's read waits for a whole line.
+        submit_only(&mut f, &r, &[rw(READ, slave, HERE, buf, 8)]);
+        f.mem.write(GuestAddr(text), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[master, text, 2]), 2);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"\n").unwrap();
+        assert_eq!(f.ret(1, &[master, text, 1]), 1);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 3)]);
+        // Its echo is the master's to read; a write has room at once.
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), [(1, 4)]);
+        f.mem.write(GuestAddr(text), b"x").unwrap();
+        submit_only(&mut f, &r, &[rw(WRITE, slave, HERE, text, 1)]);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        assert_eq!(f.ret(0, &[master, buf, 8]), 1);
+        // RWF_NOWAIT is refused; O_NONBLOCK ends at once.
+        let mut nowait = rw(READ, master, HERE, buf, 8);
+        nowait[28..32].copy_from_slice(&8u32.to_le_bytes());
+        submit_only(&mut f, &r, &[nowait]);
+        assert_eq!(reap(&mut f, &r), [(1, -95)]);
+        assert_eq!(f.ret(72, &[master, 4, 0o4000]), 0);
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), [(1, -11)]);
+    }
+
     #[test]
     fn polls_are_prepared_as_linux_does() {
         let mut f = fixture();

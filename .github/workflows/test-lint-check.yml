@@ -29,7 +29,7 @@ jobs:
         # Retried: static.rust-lang.org downloads sometimes fail on CI. mise then
         # finds the toolchain of rust-toolchain.toml already installed.
         uses: ./.github/actions/rust-toolchain
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           install: true
           cache: false

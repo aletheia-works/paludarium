@@ -34515,11 +34515,14 @@ static int msg_case(void) {
             printf("sent-other=%ld sent-wanted=%ld\n", sent_other, sent_wanted);
             fflush(stdout);
         }
-        usleep(100000);
+        /* A signal before the call would run the handler first, and the
+           call would then wait on: signal only once it waits in msgrcv. */
+        sch_in_call(waiter, "70 ");
         kill(waiter, SIGUSR1);
     }
     if (read(ready[0], &byte, 1) != 1) return 15;
-    usleep(100000);
+    /* A removal before the call would make it EINVAL, not EIDRM. */
+    sch_in_call(waiter, "70 ");
     /* The other message is still there, for no one. The removal wakes
        the waiter, which prints at once, so this side prints what it has
        first and the removal's result only once the waiter is gone. */

@@ -1375,6 +1375,7 @@ mod linux {
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_cmd => ("uring-cmd", "uring-cmd", root),
+        uring_drain => ("uring-drain", "uring-drain"),
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
         uring_futex => ("uring-futex", "uring-futex"),

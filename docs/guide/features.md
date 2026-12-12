@@ -2648,6 +2648,22 @@ kernel.
   than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
   the rest of its link keep the thread's credentials of then, and run with
   them, again after a wait, as with a personality (`io_prep_async_link`).
+  So does a link submitted while `IOSQE_IO_DRAIN` holds requests back,
+  with the credentials of its submission.
+
+- `IOSQE_IO_DRAIN` holds a request back until every request submitted
+  before it has completed, and the requests submitted after it until it
+  has (`io_drain_req`). On a request in the middle of a link, the whole
+  link drains, and so does the first request after the link. While a drain
+  is in force, every link submitted is held back, in order, and goes on as
+  task work of the thread that submitted it: the first once no other
+  request of the ring is in flight, and those after it at once unless one
+  of them, or one before them, drains (`io_queue_deferred`). A multishot
+  request holds a drain back for as long as it goes on. Draining ends when
+  a link without the flag finds nothing held back once it may go on. An
+  `execve` or a whole process's exit cancels the links held back up to the
+  last one its thread submitted, with `ECANCELED`
+  (`io_cancel_defer_files`).
 
 - `IORING_REGISTER_RING_FDS` registers ring descriptors for the calling
   thread, as Linux's `io_ringfd_register` does: 1 to 16 `struct

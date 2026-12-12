@@ -62,8 +62,10 @@
 //!   (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
-//!   back-edge (Linux takes a bounded loop from a privileged loader), a
-//!   stack's or the context's pointer with a variable offset, and
+//!   back-edge (Linux takes a bounded loop from a privileged loader), the
+//!   context's pointer with a variable offset, the stack's passed to a
+//!   helper, used by an atomic operation or stored through over a spill,
+//!   and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -1145,8 +1147,9 @@ enum Ptr {
     /// `PTR_TO_CTX`, the `struct __sk_buff` R1 starts with.
     Ctx,
     /// `PTR_TO_STACK`, from the frame pointer of the frame of this number
-    /// (`frameno`, 0 the main program's).
-    Stack(u8),
+    /// (`frameno`, 0 the main program's), at the register's fixed offset
+    /// plus a variable one, as [`Ptr::Value`]'s.
+    Stack(u8, Scalar),
     /// `CONST_PTR_TO_MAP`, the map of an index into `used_maps`.
     Map(u8),
     /// `PTR_TO_MAP_VALUE`, into a value of the map, at the register's
@@ -1164,7 +1167,7 @@ impl Ptr {
     fn name(self) -> &'static str {
         match self {
             Ptr::Ctx => "ctx",
-            Ptr::Stack(_) => "fp",
+            Ptr::Stack(..) => "fp",
             Ptr::Map(_) => "map_ptr",
             Ptr::Value(..) => "map_value",
             Ptr::MaybeNull(..) => "map_value_or_null",
@@ -1718,7 +1721,7 @@ impl Walk {
     fn run(&mut self, insns: &[Insn], options: Options) -> Checked<()> {
         let mut regs = [Reg::NotInit; REGS];
         regs[1] = Reg::Ptr(Ptr::Ctx, 0);
-        regs[FP] = Reg::Ptr(Ptr::Stack(0), 0);
+        regs[FP] = Reg::Ptr(Ptr::Stack(0, FIXED), 0);
         let mut state = State {
             insn: 0,
             regs,
@@ -1893,7 +1896,8 @@ impl Walk {
         read_ok(s, insn.dst)?;
         // A scalar spilled from a slot's start is a copy of it, if the
         // spill holds all its value.
-        if let Reg::Ptr(Ptr::Stack(_), base) = s.regs[usize::from(insn.dst)]
+        if let Reg::Ptr(Ptr::Stack(_, var), base) = s.regs[usize::from(insn.dst)]
+            && var.known() == Some(0)
             && (i64::from(base) + i64::from(insn.off)) % 8 == 0
         {
             let bits = match insn.size() {
@@ -1994,6 +1998,11 @@ impl Walk {
         if ctx(s, insn.dst) {
             return not_allowed("stores into", insn.dst);
         }
+        if let Reg::Ptr(Ptr::Stack(_, var), _) = s.regs[usize::from(insn.dst)]
+            && var.known().is_none()
+        {
+            return gap("atomic operations on the stack at a variable offset");
+        }
         if let Some(r) = old {
             write_ok(r)?;
             s.regs[usize::from(r)] = UNKNOWN;
@@ -2032,7 +2041,61 @@ impl Walk {
         };
         let reg = s.regs[usize::from(ptr)];
         match reg {
-            Reg::Ptr(Ptr::Stack(frame), base) => {
+            Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
+                let total = i64::from(base) + i64::from(off);
+                // check_ptr_alignment: stack accesses are always strict.
+                if bytes > 1 {
+                    let at = Scalar::moved(Op::Add, var, Scalar::exact(total as u64))
+                        .unwrap_or(Scalar::ANY);
+                    let (known, unknown) = at.bits();
+                    if (known | unknown) & (bytes as u64 - 1) != 0 {
+                        return refuse(
+                            EACCES,
+                            format!(
+                                "misaligned stack access off {}+{base}+{off} size {bytes}",
+                                tnum(var)
+                            ),
+                        );
+                    }
+                }
+                let what = if value.is_some() {
+                    " write to"
+                } else {
+                    " read from"
+                };
+                // check_stack_access_within_bounds.
+                let (smin, smax) = var.signed();
+                if smax >= MAX_VAR_OFF || smin <= -MAX_VAR_OFF {
+                    return refuse(
+                        EACCES,
+                        format!("invalid unbounded variable-offset{what} stack R{ptr}"),
+                    );
+                }
+                let (least, end) = (smin + total, smax + total + bytes);
+                let invalid = || {
+                    format!(
+                        "invalid variable-offset{what} stack R{ptr} var_off={} off={total} size={bytes}",
+                        tnum(var)
+                    )
+                };
+                if !(-MAX_STACK..=-1).contains(&least) {
+                    return refuse(EACCES, invalid());
+                }
+                if end > 0 {
+                    return refuse(Errno::EINVAL, invalid());
+                }
+                let (stack, subprog) = s.stack_of(frame);
+                self.deepen(subprog, -least);
+                match value {
+                    Some(value) => {
+                        stack_write_var(stack, least, end, value)?;
+                        Ok(Reg::NotInit)
+                    }
+                    None => Ok(stack_read_var(stack, least, end)),
+                }
+            }
+            Reg::Ptr(Ptr::Stack(frame, var), base) => {
+                let base = base + var.known().unwrap_or(0) as i32;
                 let total = i64::from(base) + i64::from(off);
                 // check_ptr_alignment: stack accesses are always strict.
                 if bytes > 1 && total % bytes != 0 {
@@ -2111,16 +2174,12 @@ impl Walk {
                         .unwrap_or(Scalar::ANY);
                     let (known, unknown) = at.bits();
                     if (known | unknown) & (bytes as u64 - 1) != 0 {
-                        let var = match var.known() {
-                            Some(v) => known_value(v),
-                            None => {
-                                let (known, unknown) = var.bits();
-                                format!("({known:#x}; {unknown:#x})")
-                            }
-                        };
                         return refuse(
                             EACCES,
-                            format!("misaligned value access off {var}+{base}+{off} size {bytes}"),
+                            format!(
+                                "misaligned value access off {}+{base}+{off} size {bytes}",
+                                tnum(var)
+                            ),
                         );
                     }
                 }
@@ -2236,8 +2295,11 @@ impl Walk {
         read_ok(s, r)?;
         let bytes = i64::from(bytes);
         match s.regs[usize::from(r)] {
-            Reg::Ptr(Ptr::Stack(frame), base) => {
-                let base = i64::from(base);
+            Reg::Ptr(Ptr::Stack(_, var), _) if var.known().is_none() => {
+                gap("helpers' stack arguments at a variable offset")
+            }
+            Reg::Ptr(Ptr::Stack(frame, var), base) => {
+                let base = i64::from(base) + var.known().unwrap_or(0) as i64;
                 // check_stack_range_initialized: a privileged loader may
                 // pass bytes it never wrote.
                 if !(-MAX_STACK..=-1).contains(&base) {
@@ -2345,7 +2407,7 @@ impl Walk {
         // not one of BPF_F_INNER_MAP, whose size need not be the size of
         // the array it stands for (master's 53040a81ae57).
         let key = match s.regs[2] {
-            Reg::Ptr(Ptr::Stack(frame), at)
+            Reg::Ptr(Ptr::Stack(frame, FIXED), at)
                 if shape.kind == map_type::ARRAY && shape.flags & F_INNER_MAP == 0 =>
             {
                 constant_key(s.stack_of(frame).0, i64::from(at), shape.key_size)
@@ -2392,7 +2454,7 @@ impl Walk {
         read_ok(s, 2)?;
         read_ok(s, 3)?;
         let to = s.regs[3];
-        if !matches!(to, Reg::Ptr(Ptr::Stack(_) | Ptr::Value(..), _)) {
+        if !matches!(to, Reg::Ptr(Ptr::Stack(..) | Ptr::Value(..), _)) {
             return memory_type(3, to);
         }
         // check_reg_type and check_mem_size_reg of the size.
@@ -2425,9 +2487,12 @@ impl Walk {
         let len = len as i64;
         // check_helper_mem_access of a write.
         let written = match to {
-            Reg::Ptr(Ptr::Stack(frame), base) => {
+            Reg::Ptr(Ptr::Stack(_, var), _) if var.known().is_none() => {
+                return gap("helpers' stack arguments at a variable offset");
+            }
+            Reg::Ptr(Ptr::Stack(frame, var), base) => {
                 // check_stack_access_within_bounds.
-                let base = i64::from(base);
+                let base = i64::from(base) + var.known().unwrap_or(0) as i64;
                 if !(-MAX_STACK..=-1).contains(&base) {
                     return refuse(
                         EACCES,
@@ -2571,7 +2636,7 @@ impl Walk {
         }
         let mut regs = [Reg::NotInit; REGS];
         regs[1..=5].copy_from_slice(&s.regs[1..=5]);
-        regs[FP] = Reg::Ptr(Ptr::Stack(frame as u8 + 1), 0);
+        regs[FP] = Reg::Ptr(Ptr::Stack(frame as u8 + 1, FIXED), 0);
         let mut caller = std::mem::replace(&mut s.regs, regs);
         caller[0..=5].fill(Reg::NotInit);
         // The arguments keep their subreg_def, which a read in the callee
@@ -2829,7 +2894,7 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
         Store::Reg(Reg::Ptr(..)) if bytes != 8 => {
             return refuse(EACCES, "invalid size of register spill");
         }
-        Store::Reg(Reg::Ptr(Ptr::Stack(_), _)) if caller => {
+        Store::Reg(Reg::Ptr(Ptr::Stack(..), _)) if caller => {
             return refuse(
                 Errno::EINVAL,
                 "cannot spill pointers to stack into stack frame of the caller",
@@ -2877,6 +2942,51 @@ fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
         return None;
     }
     value
+}
+
+/// `tnum_strn` of a variable offset: the value if it is known, else its
+/// known bits and its unknown ones.
+fn tnum(var: Scalar) -> String {
+    match var.known() {
+        Some(v) => known_value(v),
+        None => {
+            let (known, unknown) = var.bits();
+            format!("({known:#x}; {unknown:#x})")
+        }
+    }
+}
+
+/// `check_stack_write_var_off` of the bytes from `least` to `end`, any of
+/// which the store may write, for a privileged loader, which may write
+/// over bytes never written. Each is left a byte the program does not
+/// know (`STACK_MISC`), or one of 0 if it was and the store writes 0.
+/// 7.0 leaves the rest of a spill it writes over a spill with no register
+/// in it, where master makes them bytes; a store over a spill is not
+/// verified yet.
+fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) -> Checked<()> {
+    let zero = matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
+    for at in least..end {
+        let slot = &mut stack[((-at - 1) / 8) as usize];
+        match slot {
+            Slot::Bytes(zeros) => {
+                if !zero {
+                    *zeros &= !slot_byte(at);
+                }
+            }
+            _ => return gap("stores at a variable offset over a spilled register"),
+        }
+    }
+    Ok(())
+}
+
+/// `check_stack_read_var_off` of the bytes from `least` to `end`, for a
+/// privileged loader, which may read bytes never written and spills: 0 if
+/// every one is `STACK_ZERO`, and unknown if not. Master also takes a
+/// spill of 0 as bytes of 0, where 7.0 does not: as where the two decide
+/// differently, it does as the one that refuses.
+fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
+    let zero = (least..end).all(|at| stack[((-at - 1) / 8) as usize].zeros() & slot_byte(at) != 0);
+    if zero { value(0) } else { UNKNOWN }
 }
 
 /// `check_stack_read_fixed_off` of `bytes` at `at`, for a privileged
@@ -3191,9 +3301,9 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
 /// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
 /// destination when `scalar_is_dst`), for a privileged loader, refusing
 /// what 7.0 or master refuses. A known scalar moves the fixed offset; one
-/// the verifier does not know moves a value's variable offset, by the
-/// facts [`Scalar::moved`] has of the operation (a pointer on the stack
-/// or to the context is not followed so).
+/// the verifier does not know moves a value's or a stack's variable
+/// offset, by the facts [`Scalar::moved`] has of the operation (a pointer
+/// to the context is not followed so).
 fn pointer_math(
     insn: Insn,
     ptr: Ptr,
@@ -3230,7 +3340,7 @@ fn pointer_math(
         );
     }
     let var = match ptr {
-        Ptr::Value(_, var) => var,
+        Ptr::Value(_, var) | Ptr::Stack(_, var) => var,
         _ if scalar.known().is_none() => return gap("pointers with a variable offset"),
         _ => FIXED,
     };
@@ -3260,7 +3370,7 @@ fn pointer_math(
                     format!("R{dst} tried to subtract pointer from scalar"),
                 );
             }
-            if matches!(ptr, Ptr::Stack(_)) {
+            if matches!(ptr, Ptr::Stack(..)) {
                 return refuse(
                     EACCES,
                     format!("R{dst} subtraction from stack pointer prohibited"),
@@ -3298,7 +3408,12 @@ fn pointer_math(
             let moved = Scalar::moved(how, var, scalar).unwrap_or(Scalar::ANY);
             (Ptr::Value(map, moved), i64::from(base))
         }
-        (None, _) => unreachable!("only a value's pointer has a variable offset"),
+        // Only ADD: a stack pointer's subtraction was refused.
+        (None, Ptr::Stack(frame, var)) => {
+            let moved = Scalar::moved(Op::Add, var, scalar).unwrap_or(Scalar::ANY);
+            (Ptr::Stack(frame, moved), i64::from(base))
+        }
+        (None, _) => unreachable!("only a value's or a stack's pointer has a variable offset"),
     };
     if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
         return refuse(
@@ -3308,7 +3423,7 @@ fn pointer_math(
     }
     let off = off as i32;
     let var = match ptr {
-        Ptr::Value(_, var) => var,
+        Ptr::Value(_, var) | Ptr::Stack(_, var) => var,
         _ => FIXED,
     };
     sane_pointer(ptr, off, var)?;
@@ -3635,7 +3750,7 @@ fn helper_params(id: i32) -> Option<u8> {
 /// goes back to its caller, after the call.
 fn func_exit(s: &mut State) -> Checked<Step> {
     let r0 = s.regs[0];
-    if let Reg::Ptr(Ptr::Stack(_), _) = r0 {
+    if let Reg::Ptr(Ptr::Stack(..), _) = r0 {
         return refuse(Errno::EINVAL, "cannot return stack pointer to the caller");
     }
     // Walk::jmp_op comes here only from a callee.
@@ -5907,12 +6022,8 @@ mod tests {
             i(0x85, 0, 0, 0, 1),
             exit(),
         ]);
-        gap(&[
-            mov(1, -8),
-            ldx(0x18, 0, 10, -8),
-            i(0x0f, 0, 10, 0, 0),
-            exit(),
-        ]);
+        // The context's pointer moved by a scalar the verifier does not know.
+        gap(&[ldx(0x18, 0, 10, -8), i(0x0f, 0, 1, 0, 0), exit()]);
     }
 
     #[test]
@@ -7522,17 +7633,164 @@ mod tests {
         verify(&word(4), strict).expect("refused");
         let r = verify(&word(6), strict).expect_err("accepted");
         assert_eq!(r.line, "misaligned value access off (0x0; 0x6)+0+0 size 4");
-        // The stack's and the context's pointers are not followed so.
-        let stack = [
-            mov_reg(6, 10),
+        // The context's pointer is not followed so.
+        let ctx = [
+            mov_reg(6, 1),
             call(7),
             i(0x57, 0, 0, 0, 7),
             i(0x0f, 6, 0, 0, 0),
             exit(),
         ];
         assert_eq!(
-            refused(&stack),
+            refused(&ctx),
             einval("paludarium: pointers with a variable offset are not verified yet")
+        );
+    }
+
+    #[test]
+    fn a_stack_s_pointer_moved_by_an_unknown_scalar_reaches_each_byte_it_may() {
+        // r6 = fp + `fixed`; r0 = a random number as `index` leaves it;
+        // r6 += r0; then `then`.
+        let moved = |fixed: i32, index: &[Insn], then: &[Insn]| {
+            let mut p = vec![mov_reg(6, 10), i(0x07, 6, 0, 0, fixed), call(7)];
+            p.extend_from_slice(index);
+            p.push(i(0x0f, 6, 0, 0, 0));
+            p.extend_from_slice(then);
+            p
+        };
+        let and = |mask| i(0x57, 0, 0, 0, mask);
+        let byte = [ldx(size::B, 0, 6, 0), exit()];
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        let eacces = |line: &str| (EACCES, line.to_string());
+        let gap = |what: &str| einval(&format!("paludarium: {what} are not verified yet"));
+        // A privileged loader may read bytes never written, and write any.
+        ok(&moved(-16, &[and(7)], &byte));
+        ok(&moved(
+            -16,
+            &[and(7)],
+            &[i(0x72, 6, 0, 0, 1), mov(0, 0), exit()],
+        ));
+        // An index that may be negative, as the bytes stay in the stack.
+        ok(&moved(-16, &[and(7), i(0x07, 0, 0, 0, -4)], &byte));
+        // A read is 0 if every byte it may take is STACK_ZERO: here the
+        // bytes from fp-15 to fp-12, which stores of 0 that are no spills
+        // make; a store of 0 at the index keeps them so, one of 1 does not.
+        let zeros = |n: i16, store: Option<i32>| {
+            let mut then: Vec<Insn> = (0..n).map(|k| i(0x72, 10, 0, -15 + k, 0)).collect();
+            if let Some(imm) = store {
+                then.push(i(0x72, 6, 0, 0, imm));
+            }
+            then.extend([
+                ldx(size::B, 0, 6, 0),
+                i(0x55, 0, 0, 2, 0),
+                mov(0, 0),
+                exit(),
+                ldx(size::DW, 0, 9, 0),
+                exit(),
+            ]);
+            moved(-15, &[and(3)], &then)
+        };
+        ok(&zeros(4, None));
+        ok(&zeros(4, Some(0)));
+        assert_eq!(refused(&zeros(3, None)), eacces("R9 !read_ok"));
+        assert_eq!(refused(&zeros(4, Some(1))), eacces("R9 !read_ok"));
+        // A spill of 0 is no STACK_ZERO to 7.0 (master takes it as one).
+        let spilled = moved(
+            -16,
+            &[and(7)],
+            &[
+                mov(1, 0),
+                i(0x7b, 10, 1, -16, 0),
+                ldx(size::B, 0, 6, 0),
+                i(0x55, 0, 0, 2, 0),
+                mov(0, 0),
+                exit(),
+                ldx(size::DW, 0, 9, 0),
+                exit(),
+            ],
+        );
+        assert_eq!(refused(&spilled), eacces("R9 !read_ok"));
+        // The stack is as deep as the least byte the index may reach.
+        let (_, depth) = rewritten(&moved(-40, &[and(7)], &byte), Options::default());
+        assert_eq!(depth[0], 40);
+        // Every byte the index may reach must be in the stack.
+        assert_eq!(
+            refused(&moved(-16, &[i(0xbc, 0, 0, 0, 0)], &byte)),
+            eacces("invalid unbounded variable-offset read from stack R6")
+        );
+        assert_eq!(
+            refused(&moved(-512, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),
+            eacces("invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-520 size=1")
+        );
+        assert_eq!(
+            refused(&moved(-4, &[and(7)], &byte)),
+            einval("invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-4 size=1")
+        );
+        assert_eq!(
+            refused(&moved(
+                -4,
+                &[and(7)],
+                &[i(0x72, 6, 0, 0, 1), mov(0, 0), exit()]
+            )),
+            einval("invalid variable-offset write to stack R6 var_off=(0x0; 0x7) off=-4 size=1")
+        );
+        // Stack accesses are always strictly aligned, by the known bits.
+        ok(&moved(-16, &[and(4)], &[ldx(size::W, 0, 6, 0), exit()]));
+        assert_eq!(
+            refused(&moved(-16, &[and(7)], &[ldx(size::W, 0, 6, 0), exit()])),
+            eacces("misaligned stack access off (0x0; 0x7)+-16+0 size 4")
+        );
+        // The checks of the scalar, and a stack pointer's subtraction.
+        assert_eq!(
+            refused(&moved(-16, &[i(0x67, 0, 0, 0, 32)], &byte)),
+            einval("math between fp pointer and register with unbounded min value is not allowed")
+        );
+        let mut sub = moved(-16, &[and(7)], &byte);
+        sub[4] = i(0x1f, 6, 0, 0, 0);
+        assert_eq!(
+            refused(&sub),
+            eacces("R6 subtraction from stack pointer prohibited")
+        );
+        // What is not verified yet: a helper's argument, an atomic
+        // operation, and a store over a spill.
+        let key = moved(
+            -16,
+            &[and(7)],
+            &[
+                mov_reg(2, 6),
+                i(0x18, 1, 1, 0, 3),
+                i(0, 0, 0, 0, 0),
+                call(1),
+                mov(0, 0),
+                exit(),
+            ],
+        );
+        assert_eq!(
+            refused(&key),
+            gap("helpers' stack arguments at a variable offset")
+        );
+        let atomic = moved(
+            -16,
+            &[and(8)],
+            &[mov(1, 1), i(0xdb, 6, 1, 0, 0), mov(0, 0), exit()],
+        );
+        assert_eq!(
+            refused(&atomic),
+            gap("atomic operations on the stack at a variable offset")
+        );
+        let over = moved(
+            -16,
+            &[and(7)],
+            &[
+                i(0x7b, 10, 6, -16, 0),
+                i(0x72, 6, 0, 0, 1),
+                mov(0, 0),
+                exit(),
+            ],
+        );
+        assert_eq!(
+            refused(&over),
+            gap("stores at a variable offset over a spilled register")
         );
     }
 

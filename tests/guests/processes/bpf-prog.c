@@ -22,8 +22,9 @@
    whole of an 8-byte one, in range or not, and keys it does not know),
    a pointer that cannot be null compared with 0, a lookup's result
    compared with one (a value's, the map's), which tells where they are
-   equal, a value's pointer moved by an index the verifier knows only the
-   bounds of (refused ones by their errno alone), and the bounds and
+   equal, a value's or the stack's pointer moved by an index the verifier
+   knows only the bounds of (refused ones by their errno alone), and the
+   bounds and
    access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
@@ -556,6 +557,18 @@ static int case_maps(void) {
               EXIT());
     LOAD_MAPS("indexed value is not 0", INDEXED(7), JEQ(6, 0, 2), MOV(0, 0), EXIT(), LDX_DW(0, 10, 8),
               EXIT());
+    /* The stack's pointer moved so: bytes never written may be read, and
+       a read of bytes that stores of 0 made, none of them a spill, is 0,
+       so the jump skips the read of R9. */
+#define STACK_INDEXED(fixed, mask) MOV_REG(6, 10), ADD(6, fixed), CALL(7), I(0x57, 0, 0, 0, mask), \
+                                   I(0x0f, 6, 0, 0, 0)
+    LOAD_MAPS("stack read at an index", STACK_INDEXED(-16, 7), LDX_B(0, 6, 0), EXIT());
+    LOAD_MAPS("stack write at an index", STACK_INDEXED(-16, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
+    LOAD_MAPS("stack index that may be negative", MOV_REG(6, 10), ADD(6, -16), CALL(7), I(0x57, 0, 0, 0, 7),
+              ADD(0, -4), I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
+    LOAD_MAPS("stack zeros at an index", STACK_INDEXED(-15, 3), ST_B(10, -15, 0), ST_B(10, -14, 0),
+              ST_B(10, -13, 0), ST_B(10, -12, 0), LDX_B(0, 6, 0), I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(),
+              LDX_DW(0, 9, 0), EXIT());
     /* A hash's lookup in R6 equal to a pointer that cannot be null is not
        null either: the jump skips the read through R6 if they are not
        equal. */
@@ -639,7 +652,15 @@ static int case_maps(void) {
             I(0x57, 0, 0, 0, 7), ADD(0, -4), I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
     VERDICT("index too great", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0xbc, 0, 0, 0, 0),
             ADD(0, 1 << 29), I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
+    /* A stack index of 32 bits, or one that may reach below the stack or
+       past the frame pointer, or that does not keep a word aligned. */
+    VERDICT("stack index of 32 bits", MOV_REG(6, 10), ADD(6, -16), CALL(7), I(0xbc, 0, 0, 0, 0),
+            I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
+    VERDICT("stack index below the stack", STACK_INDEXED(-512, 7), LDX_B(0, 6, -8), EXIT());
+    VERDICT("stack index past the frame pointer", STACK_INDEXED(-4, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
+    VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
 #undef VERDICT
+#undef STACK_INDEXED
 #undef INDEXED
     return 0;
 }

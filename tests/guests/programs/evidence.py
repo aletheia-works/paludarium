@@ -34,7 +34,8 @@ COREUTILS_LICENSE_SUFFIX = (
 # yanked. source-lock.json lists the same; scripts/bump-pins.py drops an entry
 # from both when a release's Cargo.lock no longer has its crate.
 # pin-project-lite 0.2.15 to 0.2.18 were yanked on 2026-12-02; the user allowed
-# the yanked 0.2.17 in aube and coreutils on 2026-12-03 until they lock 0.2.19.
+# the yanked 0.2.17 on 2026-12-03 until it is no longer locked. Only coreutils
+# still locks it (aube dropped it at v2.11.3).
 # serde, serde_core and serde_derive 1.0.229 were yanked later; they stay
 # allowed the same way until aube, ripgrep and coreutils lock 1.0.230.
 # serde_json 1.0.151 (coreutils) and 1.0.154 (aube, ripgrep) have three advisories

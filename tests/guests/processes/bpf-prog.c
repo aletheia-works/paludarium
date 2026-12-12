@@ -28,10 +28,10 @@
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
    (with a length known, or only bounded, which leaves every byte it may
-   reach unknown), the socket's cookie and owner, the network namespace's cookie, and
-   those of no arguments; then helpers a socket filter may not call, and
-   an instruction reached through the context on one path and the stack
-   on another.
+   reach unknown), the socket's cookie and owner, the network
+   namespace's cookie, and those of no arguments; then helpers a socket
+   filter may not call, and an instruction reached through the context
+   on one path and the stack on another.
    bpf-prog-attach: socket filters attached to AF_UNIX sockets with
    SO_ATTACH_BPF and run on what they receive: the options' errors
    (SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_GET_FILTER,

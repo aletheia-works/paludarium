@@ -7420,7 +7420,11 @@ kernel.
   are not a socket filter's ("invalid bpf_context access off=%d size=%d",
   `EACCES`). Only the context as it came may be read through or passed to
   a helper ("dereference of modified ctx ptr R%d off=%d disallowed",
-  `EACCES`), and an instruction that loads or stores through the context
+  `EACCES`). A scalar the verifier does not know may move it, with the
+  checks of a value's pointer, but no access or helper then takes it
+  ("variable ctx access var_off=%s disallowed", `EACCES`). 7.0 checks the
+  fixed offset before the variable one, and master the variable one
+  first, so their lines may differ; the verifier prints 7.0's. An instruction that loads or stores through the context
   on one path may not through another pointer on another ("same insn
   cannot be used with different pointers", `EINVAL`). Besides the map
   helpers, a program may call `bpf_skb_load_bytes` and

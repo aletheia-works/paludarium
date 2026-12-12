@@ -62,10 +62,9 @@
 //!   (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
-//!   back-edge (Linux takes a bounded loop from a privileged loader), the
-//!   context's pointer with a variable offset, the stack's passed to a
-//!   helper, used by an atomic operation or stored through over a spill,
-//!   and
+//!   back-edge (Linux takes a bounded loop from a privileged loader), a
+//!   stack's pointer with a variable offset passed to a helper, used by
+//!   an atomic operation or stored through over a spill, and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -1144,8 +1143,10 @@ const LINKED_REGS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ptr {
-    /// `PTR_TO_CTX`, the `struct __sk_buff` R1 starts with.
-    Ctx,
+    /// `PTR_TO_CTX`, the `struct __sk_buff` R1 starts with, at the
+    /// register's fixed offset plus a variable one, as [`Ptr::Value`]'s,
+    /// which no access or helper takes.
+    Ctx(Scalar),
     /// `PTR_TO_STACK`, from the frame pointer of the frame of this number
     /// (`frameno`, 0 the main program's), at the register's fixed offset
     /// plus a variable one, as [`Ptr::Value`]'s.
@@ -1166,7 +1167,7 @@ impl Ptr {
     /// `reg_type_str`.
     fn name(self) -> &'static str {
         match self {
-            Ptr::Ctx => "ctx",
+            Ptr::Ctx(_) => "ctx",
             Ptr::Stack(..) => "fp",
             Ptr::Map(_) => "map_ptr",
             Ptr::Value(..) => "map_value",
@@ -1720,7 +1721,7 @@ impl Walk {
     /// first and the jumps' targets after, last pushed first.
     fn run(&mut self, insns: &[Insn], options: Options) -> Checked<()> {
         let mut regs = [Reg::NotInit; REGS];
-        regs[1] = Reg::Ptr(Ptr::Ctx, 0);
+        regs[1] = Reg::Ptr(Ptr::Ctx(FIXED), 0);
         regs[FP] = Reg::Ptr(Ptr::Stack(0, FIXED), 0);
         let mut state = State {
             insn: 0,
@@ -1941,11 +1942,14 @@ impl Walk {
             strict_alignment: true,
             ..options
         };
-        let ctx = |s: &State, r: u8| matches!(s.regs[usize::from(r)], Reg::Ptr(Ptr::Ctx, _));
+        let ctx = |s: &State, r: u8| matches!(s.regs[usize::from(r)], Reg::Ptr(Ptr::Ctx(_), _));
         let not_allowed = |what: &str, r: u8| {
             refuse(
                 EACCES,
-                format!("BPF_ATOMIC {what} R{r} {} is not allowed", Ptr::Ctx.name()),
+                format!(
+                    "BPF_ATOMIC {what} R{r} {} is not allowed",
+                    Ptr::Ctx(FIXED).name()
+                ),
             )
         };
         match insn.imm {
@@ -2133,16 +2137,25 @@ impl Walk {
                     None => stack_read(stack, total, bytes, fresh),
                 }
             }
-            Reg::Ptr(Ptr::Ctx, base) => {
-                // check_ptr_alignment, check_ptr_off_reg, check_ctx_access.
+            Reg::Ptr(Ptr::Ctx(var), base) => {
+                // check_ptr_alignment, of the variable offset's known bits
+                // plus the fixed ones, check_ptr_off_reg, check_ctx_access.
                 let total = i64::from(base) + i64::from(off);
-                if options.strict_alignment && bytes > 1 && total % bytes != 0 {
-                    return refuse(
-                        EACCES,
-                        format!("misaligned context access off 0+{base}+{off} size {bytes}"),
-                    );
+                if options.strict_alignment && bytes > 1 {
+                    let at = Scalar::moved(Op::Add, var, Scalar::exact(total as u64))
+                        .unwrap_or(Scalar::ANY);
+                    let (known, unknown) = at.bits();
+                    if (known | unknown) & (bytes as u64 - 1) != 0 {
+                        return refuse(
+                            EACCES,
+                            format!(
+                                "misaligned context access off {}+{base}+{off} size {bytes}",
+                                tnum(var)
+                            ),
+                        );
+                    }
                 }
-                ctx_offset(ptr, base)?;
+                ctx_offset(ptr, base, var)?;
                 match context_field(total, bytes, value.is_some()) {
                     None => refuse(
                         EACCES,
@@ -2592,7 +2605,7 @@ impl Walk {
     /// through: an instruction may not go through the context on one path
     /// and another pointer on another.
     fn same_pointers(&mut self, i: usize, pointer: Reg) -> Checked<()> {
-        let ctx = matches!(pointer, Reg::Ptr(Ptr::Ctx, _));
+        let ctx = matches!(pointer, Reg::Ptr(Ptr::Ctx(_), _));
         match self.through_ctx.insert(i, ctx) {
             Some(before) if before != ctx => refuse(
                 Errno::EINVAL,
@@ -2777,8 +2790,10 @@ fn known_value(v: u64) -> String {
     }
 }
 
-/// `__check_ptr_off_reg` of the context in `r`, whose offset must be 0.
-fn ctx_offset(r: u8, off: i32) -> Checked<()> {
+/// `__check_ptr_off_reg` of the context in `r`, whose offset must be 0:
+/// 7.0 checks the fixed offset `off` before the variable one `var`, where
+/// master, with one offset, checks first that it is known.
+fn ctx_offset(r: u8, off: i32, var: Scalar) -> Checked<()> {
     if off < 0 {
         return refuse(
             EACCES,
@@ -2789,6 +2804,12 @@ fn ctx_offset(r: u8, off: i32) -> Checked<()> {
         return refuse(
             EACCES,
             format!("dereference of modified ctx ptr R{r} off={off} disallowed"),
+        );
+    }
+    if var.known() != Some(0) {
+        return refuse(
+            EACCES,
+            format!("variable ctx access var_off={} disallowed", tnum(var)),
         );
     }
     Ok(())
@@ -2802,7 +2823,7 @@ fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
         reg if nullable && is_zero(reg) => Ok(()),
         // Linux may know it is 0.
         Reg::Scalar(..) if nullable => gap("helper arguments the verifier does not know are 0"),
-        Reg::Ptr(Ptr::Ctx, off) => ctx_offset(r, off),
+        Reg::Ptr(Ptr::Ctx(var), off) => ctx_offset(r, off, var),
         reg => refuse(EACCES, format!("R{r} type={} expected=ctx", reg_name(reg))),
     }
 }
@@ -2830,7 +2851,7 @@ fn ld_abs(s: &mut State, insn: Insn) -> Checked<()> {
     read_ok(s, CTX)?;
     // check_resource_leak: no helper that takes a reference or a lock is
     // verified yet, so none is held.
-    let Reg::Ptr(Ptr::Ctx, off) = s.regs[usize::from(CTX)] else {
+    let Reg::Ptr(Ptr::Ctx(var), off) = s.regs[usize::from(CTX)] else {
         return refuse(
             Errno::EINVAL,
             "at the time of BPF_LD_ABS|IND R6 != pointer to skb",
@@ -2840,7 +2861,7 @@ fn ld_abs(s: &mut State, insn: Insn) -> Checked<()> {
         read_ok(s, insn.src)?;
     }
     // check_ptr_off_reg.
-    ctx_offset(CTX, off)?;
+    ctx_offset(CTX, off, var)?;
     s.regs[1..=5].fill(Reg::NotInit);
     s.regs[0] = UNKNOWN;
     Ok(())
@@ -3301,9 +3322,8 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
 /// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
 /// destination when `scalar_is_dst`), for a privileged loader, refusing
 /// what 7.0 or master refuses. A known scalar moves the fixed offset; one
-/// the verifier does not know moves a value's or a stack's variable
-/// offset, by the facts [`Scalar::moved`] has of the operation (a pointer
-/// to the context is not followed so).
+/// the verifier does not know moves a value's, a stack's or the context's
+/// variable offset, by the facts [`Scalar::moved`] has of the operation.
 fn pointer_math(
     insn: Insn,
     ptr: Ptr,
@@ -3340,8 +3360,7 @@ fn pointer_math(
         );
     }
     let var = match ptr {
-        Ptr::Value(_, var) | Ptr::Stack(_, var) => var,
-        _ if scalar.known().is_none() => return gap("pointers with a variable offset"),
+        Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
         _ => FIXED,
     };
     // check_reg_sane_offset of the scalar, then of the pointer.
@@ -3413,7 +3432,12 @@ fn pointer_math(
             let moved = Scalar::moved(Op::Add, var, scalar).unwrap_or(Scalar::ANY);
             (Ptr::Stack(frame, moved), i64::from(base))
         }
-        (None, _) => unreachable!("only a value's or a stack's pointer has a variable offset"),
+        (None, Ptr::Ctx(var)) => {
+            let how = if sub { Op::Sub } else { Op::Add };
+            let moved = Scalar::moved(how, var, scalar).unwrap_or(Scalar::ANY);
+            (Ptr::Ctx(moved), i64::from(base))
+        }
+        (None, _) => unreachable!("a map's pointer moves only by a known 0"),
     };
     if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
         return refuse(
@@ -3423,7 +3447,7 @@ fn pointer_math(
     }
     let off = off as i32;
     let var = match ptr {
-        Ptr::Value(_, var) | Ptr::Stack(_, var) => var,
+        Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
         _ => FIXED,
     };
     sane_pointer(ptr, off, var)?;
@@ -6022,8 +6046,6 @@ mod tests {
             i(0x85, 0, 0, 0, 1),
             exit(),
         ]);
-        // The context's pointer moved by a scalar the verifier does not know.
-        gap(&[ldx(0x18, 0, 10, -8), i(0x0f, 0, 1, 0, 0), exit()]);
     }
 
     #[test]
@@ -7633,17 +7655,71 @@ mod tests {
         verify(&word(4), strict).expect("refused");
         let r = verify(&word(6), strict).expect_err("accepted");
         assert_eq!(r.line, "misaligned value access off (0x0; 0x6)+0+0 size 4");
-        // The context's pointer is not followed so.
-        let ctx = [
-            mov_reg(6, 1),
-            call(7),
-            i(0x57, 0, 0, 0, 7),
-            i(0x0f, 6, 0, 0, 0),
-            exit(),
-        ];
+    }
+
+    #[test]
+    fn a_context_s_pointer_moved_by_an_unknown_scalar_is_taken_by_nothing() {
+        // r6 = the context; r0 = a random number as `index` leaves it;
+        // r6 += r0; then `then`.
+        let moved = |index: &[Insn], then: &[Insn]| {
+            let mut p = vec![mov_reg(6, 1), call(7)];
+            p.extend_from_slice(index);
+            p.push(i(0x0f, 6, 0, 0, 0));
+            p.extend_from_slice(then);
+            p
+        };
+        let and = i(0x57, 0, 0, 0, 7);
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        let eacces = |line: &str| (EACCES, line.to_string());
+        let variable = eacces("variable ctx access var_off=(0x0; 0x7) disallowed");
+        // The arithmetic is taken; an access, a helper or BPF_LD_ABS is not.
+        ok(&moved(&[and], &[mov(0, 0), exit()]));
         assert_eq!(
-            refused(&ctx),
-            einval("paludarium: pointers with a variable offset are not verified yet")
+            refused(&moved(&[and], &[ldx(size::W, 0, 6, 0), exit()])),
+            variable
+        );
+        assert_eq!(
+            refused(&moved(
+                &[and],
+                &[
+                    mov_reg(1, 6),
+                    mov(2, 0),
+                    mov_reg(3, 10),
+                    i(0x07, 3, 0, 0, -8),
+                    mov(4, 4),
+                    call(26),
+                    exit()
+                ]
+            )),
+            variable
+        );
+        assert_eq!(
+            refused(&moved(&[and], &[i(0x20, 0, 0, 0, 0), exit()])),
+            variable
+        );
+        // 7.0 checks the fixed offset first (master the variable one).
+        assert_eq!(
+            refused(&moved(
+                &[and],
+                &[i(0x07, 6, 0, 0, 4), ldx(size::W, 0, 6, 0), exit()]
+            )),
+            eacces("dereference of modified ctx ptr R6 off=4 disallowed")
+        );
+        // Strict alignment, of the known bits, comes first.
+        let strict = Options {
+            strict_alignment: true,
+            ..Options::default()
+        };
+        let r =
+            verify(&moved(&[and], &[ldx(size::W, 0, 6, 0), exit()]), strict).expect_err("accepted");
+        assert_eq!(
+            r.line,
+            "misaligned context access off (0x0; 0x7)+0+0 size 4"
+        );
+        // The scalar's checks.
+        assert_eq!(
+            refused(&moved(&[i(0x67, 0, 0, 0, 32)], &[mov(0, 0), exit()])),
+            einval("math between ctx pointer and register with unbounded min value is not allowed")
         );
     }
 

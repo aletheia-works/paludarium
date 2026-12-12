@@ -22,8 +22,9 @@
    whole of an 8-byte one, in range or not, and keys it does not know),
    a pointer that cannot be null compared with 0, a lookup's result
    compared with one (a value's, the map's), which tells where they are
-   equal, a value's or the stack's pointer moved by an index the verifier
-   knows only the bounds of (refused ones by their errno alone), and the
+   equal, a value's, the stack's or the context's pointer moved by an
+   index the verifier knows only the bounds of (refused ones by their
+   errno alone), and the
    bounds and
    access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
@@ -569,6 +570,9 @@ static int case_maps(void) {
     LOAD_MAPS("stack zeros at an index", STACK_INDEXED(-15, 3), ST_B(10, -15, 0), ST_B(10, -14, 0),
               ST_B(10, -13, 0), ST_B(10, -12, 0), LDX_B(0, 6, 0), I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(),
               LDX_DW(0, 9, 0), EXIT());
+    /* The context's pointer moved so, which nothing then takes. */
+#define CTX_INDEXED MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 7), I(0x0f, 6, 0, 0, 0)
+    LOAD_MAPS("context at an index", CTX_INDEXED, MOV(0, 0), EXIT());
     /* A hash's lookup in R6 equal to a pointer that cannot be null is not
        null either: the jump skips the read through R6 if they are not
        equal. */
@@ -659,7 +663,14 @@ static int case_maps(void) {
     VERDICT("stack index below the stack", STACK_INDEXED(-512, 7), LDX_B(0, 6, -8), EXIT());
     VERDICT("stack index past the frame pointer", STACK_INDEXED(-4, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
     VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
+    /* The context at an index read, passed to a helper, and loaded from
+       with BPF_LD_ABS. */
+    VERDICT("context read at an index", CTX_INDEXED, LDX_W(0, 6, 0), EXIT());
+    VERDICT("context at an index to a helper", CTX_INDEXED, MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10),
+            ADD(3, -8), MOV(4, 4), CALL(26), EXIT());
+    VERDICT("context at an index for BPF_LD_ABS", CTX_INDEXED, I(0x20, 0, 0, 0, 0), EXIT());
 #undef VERDICT
+#undef CTX_INDEXED
 #undef STACK_INDEXED
 #undef INDEXED
     return 0;

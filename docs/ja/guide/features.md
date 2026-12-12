@@ -6256,6 +6256,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `flow_keys` はソケットフィルターのものではありません（"invalid bpf_context access off=%d
   size=%d"、`EACCES`）。読み書きやヘルパーへの受け渡しに使えるのは、受け取ったままの
   コンテキストだけです（"dereference of modified ctx ptr R%d off=%d disallowed"、`EACCES`）。
+  検証器が値を知らないスカラーでも、値へのポインタと同じ検査のもとで動かせますが、そのあとは
+  読み書きにもヘルパーにも使えません（"variable ctx access var_off=%s disallowed"、`EACCES`）。
+  7.0 は固定のオフセットを変わるオフセットより先に確かめ、master は変わるオフセットを先に
+  確かめるため、行が違うことがあります。検証器は 7.0 の行を出します。
   ある経路でコンテキストを通して読み書きする命令は、別の経路でほかのポインタを通しては
   使えません（"same insn cannot be used with different pointers"、`EINVAL`）。マップの
   ヘルパーのほかに呼べるのは次のものです。`bpf_skb_load_bytes` と

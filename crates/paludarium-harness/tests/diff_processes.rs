@@ -904,6 +904,7 @@ mod linux {
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
+        processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),
         processes_io_uring => ("io-uring", "process"),
         // Changes its effective user (CAP_SETUID).

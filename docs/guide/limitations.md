@@ -1996,10 +1996,8 @@ verified.
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task
-  that has its ID since, where Linux still shows the number it had; and a
-  queued signal (`rt_sigqueueinfo`) from
-  outside the receiver's namespace has its `si_pid` cleared whatever its
-  `si_code`. A namespace file has none of the `NS_GET_*` `ioctl` requests,
+  that has its ID since, where Linux still shows the number it had. A
+  namespace file has none of the `NS_GET_*` `ioctl` requests,
   and the numbers of new namespaces are not Linux's, which reuses freed
   ones.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:

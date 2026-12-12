@@ -8219,7 +8219,12 @@ kernel.
   thread signalling itself may give a `si_code` that the kernel, `kill` or
   `tkill` would give (`EPERM`, checked before the target), and a `si_code`
   whose layout Linux does not know must leave the rest of the siginfo zero
-  (`E2BIG`).
+  (`E2BIG`). From outside the receiver's PID namespace, a siginfo whose
+  layout names the sender (`SI_QUEUE` and the other codes a process gives)
+  has its `si_pid` cleared, and is forced, so its SIGKILL or SIGSTOP
+  reaches a nested init; a POSIX timer's (`SI_TIMER`) or `SI_SIGIO`'s,
+  which hold other fields there, keeps those bytes and is not forced, so
+  the init drops its SIGKILL.
 
 - Resource limits start at Linux's defaults (`RLIMIT_NOFILE` 1024/4096,
   `RLIMIT_STACK` 8 MiB/unlimited, ...), are inherited on `fork` and can be

@@ -2766,18 +2766,23 @@ impl Processes {
         }
         // `si_pid` is the sender as the receiver's PID namespace numbers it,
         // 0 from outside it, as Linux's `send_signal_locked` gives it; a
-        // signal from outside, or from the kernel, is forced.
+        // signal from outside, or from the kernel, is forced. A siginfo whose
+        // layout has no sender there (a queued `SI_TIMER` or `SI_SIGIO`) is
+        // neither: it keeps those bytes, and only the kernel forces it.
         let mut signal = signal;
         let mut forced = signal.code == signals::SI_KERNEL;
         if let Some(sender) = signal.sender {
             let number = entry.space.number(sender);
-            forced |= number == 0;
             signal.sender = Some(number);
-            // A queued siginfo keeps its own `si_pid`, but not from outside.
-            if number == 0
-                && let Some(queued) = signal.queued.as_mut()
-            {
-                queued[16..20].fill(0);
+            if signals::names_sender(signal.number, signal.code) {
+                forced |= number == 0;
+                // A queued siginfo keeps its own `si_pid`, but not from
+                // outside.
+                if number == 0
+                    && let Some(queued) = signal.queued.as_mut()
+                {
+                    queued[16..20].fill(0);
+                }
             }
         }
         // The init of a nested PID namespace drops what it has no handler

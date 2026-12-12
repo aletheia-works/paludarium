@@ -6923,7 +6923,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リアルタイムシグナルは送った数だけ届きます。Linux と同じく、カーネルや `kill`、
   `tkill` が付ける `si_code` を付けられるのは、自分自身に送るスレッドだけです（相手を
   探す前に `EPERM`）。Linux が形を知らない `si_code` では、siginfo の残りを 0 にして
-  おく必要があります（`E2BIG`）。
+  おく必要があります（`E2BIG`）。受け手の PID 名前空間の外からは、送り手を表す形の
+  siginfo（`SI_QUEUE` など、プロセスが付けるコード）は `si_pid` を 0 にし、強制して
+  送ります。そのため SIGKILL や SIGSTOP は入れ子の init に届きます。POSIX タイマーの
+  もの（`SI_TIMER`）や `SI_SIGIO` のものは、そこにほかのフィールドを持つので、その
+  バイトをそのまま残し、強制しません。そのため init はその SIGKILL を捨てます。
 
 - 資源の上限は Linux の既定値（`RLIMIT_NOFILE` は 1024／4096、`RLIMIT_STACK` は
   8 MiB／無制限など）から始まり、`fork` で受け継がれ、読み書きできます。ハードの

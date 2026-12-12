@@ -364,6 +364,38 @@ pub(crate) const SI_TKILL: i32 = -6;
 /// `si_code` of a signal the kernel sends itself (`SEND_SIG_PRIV`), which
 /// carries no sender: `si_pid` and `si_uid` stay 0.
 pub(crate) const SI_KERNEL: i32 = 0x80;
+/// Whether a siginfo of `code` for signal `number` names its sender in
+/// `si_pid` and `si_uid`, as Linux lays it out: `SI_USER`, the other codes
+/// a process gives (`SI_QUEUE`, `SI_TKILL`, ...), `SI_KERNEL` and above,
+/// and SIGCHLD's child codes do. A POSIX timer's (`SI_TIMER`) holds its
+/// timer and overrun there instead, `SI_SIGIO` and the poll codes (1 to
+/// `NSIGPOLL` of any other signal) a band and descriptor, and the codes of
+/// the fault signals (SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV), SIGPOLL
+/// and SIGSYS, up to each one's last, their own fields.
+pub(crate) fn names_sender(number: i32, code: i32) -> bool {
+    const SI_SIGIO: i32 = -5;
+    if code <= 0 {
+        return code != SI_TIMER && code != SI_SIGIO;
+    }
+    if code >= SI_KERNEL {
+        return true;
+    }
+    let last = match number {
+        4 => 11,  // SIGILL
+        5 => 6,   // SIGTRAP
+        7 => 5,   // SIGBUS
+        8 => 15,  // SIGFPE
+        11 => 10, // SIGSEGV
+        17 => 6,  // SIGCHLD
+        29 => 6,  // SIGPOLL
+        31 => 2,  // SIGSYS
+        _ => 0,
+    };
+    if code <= last {
+        return number == 17;
+    }
+    code > 6
+}
 /// SIGBUS's `BUS_MCEERR_AR`: a memory error consumed by the access.
 pub(crate) const BUS_MCEERR_AR: i32 = 4;
 /// The 128-byte `siginfo_t` of `signal`, as Linux fills it for the frame and
@@ -1014,6 +1046,37 @@ pub(crate) fn expire_timer(process: &mut ThreadState, now: u64, queues: impl FnO
 #[cfg(test)]
 mod fatal_tests {
     use super::*;
+
+    /// The codes whose siginfo names its sender, by signal.
+    #[test]
+    fn a_siginfo_names_its_sender_by_its_layout() {
+        // What a process gives: all but a timer's and SI_SIGIO.
+        for code in [0, -1, -3, -4, -6, -7, -60] {
+            assert!(names_sender(10, code), "{code}");
+        }
+        assert!(!names_sender(10, SI_TIMER));
+        assert!(!names_sender(10, -5));
+        // SI_KERNEL and above.
+        assert!(names_sender(10, SI_KERNEL));
+        assert!(names_sender(11, 0x100));
+        // A fault signal's codes up to its last, then the poll codes, then
+        // none.
+        for (number, last) in [(4, 11), (5, 6), (7, 5), (8, 15), (11, 10), (29, 6), (31, 2)] {
+            for code in 1..=last {
+                assert!(!names_sender(number, code), "{number} {code}");
+            }
+            assert_eq!(names_sender(number, last + 1), last + 1 > 6, "{number}");
+        }
+        // SIGCHLD's child codes name the child.
+        for code in 1..=6 {
+            assert!(names_sender(17, code), "{code}");
+        }
+        // Any other signal: poll codes up to NSIGPOLL.
+        assert!(!names_sender(10, 1));
+        assert!(!names_sender(40, 6));
+        assert!(names_sender(10, 7));
+        assert!(names_sender(17, 7));
+    }
 
     /// `SIG_IGN` ignores every signal it can be set for, the default only
     /// SIGCHLD, SIGCONT, SIGURG and SIGWINCH, or every signal when the

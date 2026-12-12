@@ -7065,6 +7065,58 @@ mod pid_namespaces {
         assert_eq!(kill(&mut k, &mut t, &m, u64::from(ct.tid), 10), 0);
         assert_eq!(info(&mut c, &mut ct, &cm), 0);
     }
+    /// A queued siginfo from outside the receiver's namespace loses its
+    /// `si_pid`, and is forced, only where its layout names the sender: an
+    /// `SI_TIMER` or `SI_SIGIO` one keeps those bytes, and its SIGKILL
+    /// does not reach the init, which an `SI_QUEUE` one ends.
+    #[test]
+    fn a_queued_siginfo_from_outside_loses_only_a_sender_it_names() {
+        let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();
+        let init = u64::from(it.tid);
+        let queue = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, number: u64, code: i32| {
+            let mut b = [0u8; 128];
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[16..20].copy_from_slice(&99u32.to_le_bytes());
+            m.write(GuestAddr(DATA + 256), &b).unwrap();
+            syscall(k, t, m, 129, [init, number, DATA + 256, 0, 0, 0])
+        };
+        // Signal 34, blocked, so the init keeps each one to be taken.
+        const RT: u64 = 1 << 33;
+        im.write_u64(GuestAddr(DATA + 512), RT).unwrap();
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 14, [0, DATA + 512, 0, 8, 0, 0]),
+            0
+        );
+        for (code, pid) in [(-1, 0u32), (-2, 99), (-5, 99)] {
+            assert_eq!(queue(&mut k, &mut t, &m, 34, code), 0, "{code}");
+            im.write(GuestAddr(DATA), &[RT, 0, 0].map(u64::to_le_bytes).concat())
+                .unwrap();
+            assert_eq!(
+                syscall(
+                    &mut i,
+                    &mut it,
+                    &im,
+                    128,
+                    [DATA, DATA + 64, DATA + 8, 8, 0, 0]
+                ),
+                34
+            );
+            let mut info = [0u8; 128];
+            im.read(GuestAddr(DATA + 64), &mut info).unwrap();
+            assert_eq!(info[8..12], code.to_le_bytes(), "{code}");
+            assert_eq!(info[16..20], pid.to_le_bytes(), "{code}");
+        }
+        // SIGKILL as a timer's or a poll's is not forced: the init drops it.
+        for code in [-2, -5] {
+            assert_eq!(queue(&mut k, &mut t, &m, 9, code), 0, "{code}");
+            assert_eq!(i.checkpoint(&mut it, &im), Next::Resume, "{code}");
+        }
+        assert_eq!(queue(&mut k, &mut t, &m, 9, -1), 0);
+        assert_eq!(
+            i.checkpoint(&mut it, &im),
+            Next::Exit(ExitStatus::Signaled(9))
+        );
+    }
     #[test]
     fn the_exit_of_the_init_ends_the_namespace() {
         let ((mut k, mut t, m), (mut i, mut it, im)) = namespace();

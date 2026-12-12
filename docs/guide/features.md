@@ -6738,7 +6738,11 @@ kernel.
   clocks give `EOPNOTSUPP`, or `EINVAL` for unknown ones). `settimeofday` and
   `clock_settime` (only on `CLOCK_REALTIME`, or `EINVAL`) check the time as
   Linux does, `EINVAL` past 30 years short of `KTIME_MAX`, and then give
-  `EPERM`.
+  `EPERM`. On a CPU clock (a negative clock ID) `clock_settime` reads the
+  time first (`EFAULT`), then looks for the task the clock names (`EINVAL`
+  when there is none) and gives `EPERM`, as no CPU clock can be set; a
+  dynamic clock (`CLOCKFD`) reads the time and gives `EINVAL`, as no file
+  here is one.
 
 - `sysinfo` reports a fixed 4 GiB of free memory and no swap, without
   revealing the host's; the uptime is the monotonic clock's, rounded up to

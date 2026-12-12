@@ -5687,7 +5687,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   見る前に構造体を読みます（ほかの時計は `EOPNOTSUPP`、知らない時計は `EINVAL`）。
   `settimeofday` と `clock_settime`（`CLOCK_REALTIME` だけで、ほかは `EINVAL`）は、Linux と
   同じく時刻を確かめ（`KTIME_MAX` の 30 年前より先は `EINVAL`）、そのうえで `EPERM` を
-  返します。
+  返します。CPU 時計（負の時計 ID）での `clock_settime` は、まず時刻を読み（`EFAULT`）、
+  時計が表すタスクを探して（なければ `EINVAL`）、CPU 時計は設定できないので `EPERM` を
+  返します。動的な時計（`CLOCKFD`）では時刻を読んでから `EINVAL` を返します。ここには
+  動的な時計のファイルがないためです。
 
 - `sysinfo` は、空きが 4 GiB でスワップのない固定のメモリを返し、ホストのメモリは
   見せません。起動からの時間は単調時計の値で、Linux と同じく秒単位に切り上げます。

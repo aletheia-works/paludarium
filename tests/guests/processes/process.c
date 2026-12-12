@@ -17241,6 +17241,30 @@ static int time_set_case(void) {
            ts_call(SYS_clock_settime, CLOCK_REALTIME, (long)&late));
     clock_gettime(CLOCK_REALTIME, &ts);
     printf("clock_settime now=%ld\n", ts_call(SYS_clock_settime, CLOCK_REALTIME, (long)&ts));
+    /* A CPU clock (a negative ID: ~pid << 3, bit 2 for a thread's, the low
+       bits which time) reads the time first, then names its task, and is
+       never set; a dynamic clock (~fd << 3 | 3) reads it too. */
+    pid_t other = fork();
+    if (other == 0) {
+        pause();
+        _exit(0);
+    }
+    const char *names[] = {"self", "own-thread", "by-pid", "other", "other-thread", "gone", "fd"};
+    long ids[] = {(int)(~0u << 3 | 2), (int)(~0u << 3 | 4), (int)(~(unsigned)getpid() << 3 | 1),
+                  (int)(~(unsigned)other << 3 | 2), (int)(~(unsigned)other << 3 | 4 | 2), 0,
+                  (int)(~0u << 3 | 3)};
+    printf("clock_settime-cpu");
+    for (unsigned i = 0; i < sizeof ids / sizeof *ids; i++) {
+        /* The other process is gone once killed and reaped. */
+        if (i == 5) {
+            kill(other, SIGKILL);
+            waitpid(other, NULL, 0);
+            ids[i] = (int)(~(unsigned)other << 3 | 2);
+        }
+        printf(" %s=%ld,%ld", names[i], ts_call(SYS_clock_settime, ids[i], 8),
+               ts_call(SYS_clock_settime, ids[i], (long)&wide));
+    }
+    printf("\n");
     /* settimeofday. */
     struct timeval tv, bad = {0, 1000000};
     struct timezone tz = {0, 0};

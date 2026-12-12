@@ -1278,9 +1278,8 @@ verified.
     while the host leaves it as it is. Where the host's sandbox refuses
     even that read (Docker's default seccomp profile without
     `CAP_SYS_TIME`), a native `adjtimex` gives `EPERM`, while here it reads
-    the state Linux starts with. `clock_settime` on a CPU clock named by a negative clock ID gives
-    `EINVAL` without reading the time, where Linux reads it, finds the task
-    and gives `EPERM`, and the auxiliary clocks (`CLOCK_AUX`) are not there.
+    the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) are not
+    there.
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without

@@ -1358,6 +1358,22 @@ fn setting_the_time_is_refused_after_linux_checks() {
     assert_eq!(f.ret(227, &[0, DATA]), errno(Errno::EINVAL));
     set(&mut f, [8_277_292_035, 999_999_999]);
     assert_eq!(f.ret(227, &[0, DATA]), errno(Errno::EPERM));
+    // A CPU clock reads the time first, then names its task, and is never
+    // set: EPERM whatever the time, EINVAL with no such task. A dynamic
+    // clock (CLOCKFD) reads it too, and no file here is one.
+    let pid = f.ret(39, &[]) as u32;
+    set(&mut f, [5, 1_000_000_000]);
+    for (id, named) in [
+        (cpu_clock_id(0, false, 2), errno(Errno::EPERM)),
+        (cpu_clock_id(0, true, 0), errno(Errno::EPERM)),
+        (cpu_clock_id(pid, false, 1), errno(Errno::EPERM)),
+        (cpu_clock_id(pid, true, 2), errno(Errno::EPERM)),
+        (cpu_clock_id(99_999, false, 2), errno(Errno::EINVAL)),
+        (cpu_clock_id(0, false, 3), errno(Errno::EINVAL)),
+    ] {
+        assert_eq!(f.ret(227, &[id, 1]), errno(Errno::EFAULT), "{id:#x}");
+        assert_eq!(f.ret(227, &[id, DATA]), named, "{id:#x}");
+    }
 }
 /// iopl, ioperm and acct check their arguments as Linux does, then refuse
 /// what would need the host: ports even to root, accounting to a file.

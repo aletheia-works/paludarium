@@ -10363,6 +10363,68 @@ mod io_uring {
 
     const MULTI: u32 = 1;
 
+    /// A pseudo-terminal's read or write waits for its file as a pipe's
+    /// does: it has no `FMODE_NOWAIT`, so io_uring polls it first
+    /// (`io_file_supports_nowait`). One that does not block completes with
+    /// `EAGAIN`, and `RWF_NOWAIT` is `EOPNOTSUPP`.
+    #[test]
+    fn a_terminals_transfers_wait_for_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (buf, text) = (DATA + 0x800, DATA + 0x900);
+        f.mem.write(GuestAddr(DATA), b"/dev/ptmx\0").unwrap();
+        let master = f.ret(2, &[DATA, 0o2 | 0o400, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &0u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(16, &[master, 0x4004_5431, DATA + 0x100]), 0);
+        let slave = f.ret(16, &[master, 0x5441, 0o2 | 0o400]);
+        assert!((slave as i64) >= 0);
+        // The master's read waits for the slave's output.
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"hi").unwrap();
+        assert_eq!(f.ret(1, &[slave, text, 2]), 2);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(bytes(&f, buf, 2), b"hi");
+        // A canonical slave's read waits for a whole line.
+        submit_only(&mut f, &r, &[rw(READ, slave, HERE, buf, 8)]);
+        f.mem.write(GuestAddr(text), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[master, text, 2]), 2);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"\n").unwrap();
+        assert_eq!(f.ret(1, &[master, text, 1]), 1);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 3)]);
+        // Its echo is the master's to read; a write has room at once.
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), [(1, 4)]);
+        f.mem.write(GuestAddr(text), b"x").unwrap();
+        submit_only(&mut f, &r, &[rw(WRITE, slave, HERE, text, 1)]);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        assert_eq!(f.ret(0, &[master, buf, 8]), 1);
+        // RWF_NOWAIT is refused; with O_NONBLOCK a read still waits.
+        let mut nowait = rw(READ, master, HERE, buf, 8);
+        nowait[28..32].copy_from_slice(&8u32.to_le_bytes());
+        submit_only(&mut f, &r, &[nowait]);
+        assert_eq!(reap(&mut f, &r), [(1, -95)]);
+        assert_eq!(f.ret(72, &[master, 4, 0o4000]), 0);
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(text), b"z").unwrap();
+        assert_eq!(f.ret(1, &[slave, text, 1]), 1);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        // A master whose slave closed polls as HUP alone, and its read
+        // ends with EIO rather than waiting.
+        assert_eq!(f.ret(72, &[master, 4, 0]), 0);
+        assert_eq!(f.ret(3, &[slave]), 0);
+        submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), [(1, -5)]);
+    }
+
     #[test]
     fn polls_are_prepared_as_linux_does() {
         let mut f = fixture();
@@ -18243,6 +18305,102 @@ fn a_rename_moves_a_working_directory_in_another_mount_namespace() {
     );
     assert_eq!(f.ret(82, &[back, here]), 0);
     assert_eq!(other.view().cwd().unwrap(), b"/tmp/q/m/d");
+}
+
+/// `RENAME_EXCHANGE` swaps the working directories of processes in another
+/// mount namespace under both names, each at its path there.
+#[test]
+fn an_exchange_swaps_working_directories_in_another_mount_namespace() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/r"[..]),
+        (0x60, b"/tmp/r/m"),
+        (0x80, b"/tmp/r/n"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let m = put(&mut f, 0x60, b"/tmp/r/m");
+    assert_eq!(f.ret(165, &[none, m, tmpfs, 0, 0]), 0);
+    let (d, e) = (
+        put(&mut f, 0xa0, b"/tmp/r/m/d"),
+        put(&mut f, 0xc0, b"/tmp/r/m/e"),
+    );
+    assert_eq!(f.ret(83, &[d, 0o755]), 0);
+    assert_eq!(f.ret(83, &[e, 0o755]), 0);
+    assert_eq!(f.ret(80, &[d]), 0);
+    let at_d = f.kernel.files.for_clone(false, false).unwrap();
+    assert_eq!(f.ret(80, &[e]), 0);
+    let at_e = f.kernel.files.for_clone(false, false).unwrap();
+    let (home, root) = (put(&mut f, 0xe0, b"/tmp"), put(&mut f, 0xf0, b"/"));
+    assert_eq!(f.ret(80, &[home]), 0);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let n = put(&mut f, 0x80, b"/tmp/r/n");
+    assert_eq!(f.ret(165, &[m, n, 0, 8192, 0]), 0);
+    let (nd, ne) = (
+        put(&mut f, 0x100, b"/tmp/r/n/d"),
+        put(&mut f, 0x120, b"/tmp/r/n/e"),
+    );
+    let here = (-100i64) as u64;
+    assert_eq!(f.ret(316, &[here, nd, here, ne, 2]), 0);
+    assert_eq!(at_d.view().cwd().unwrap(), b"/tmp/r/m/e");
+    assert_eq!(at_e.view().cwd().unwrap(), b"/tmp/r/m/d");
+}
+
+/// A rename moves the working directory of a process that reached the
+/// renamed directory through a bind mount of a directory above it, in the
+/// same mount namespace, both on a tmpfs and on the machine's own files;
+/// one at the root of a bind mount of the renamed directory itself keeps
+/// its path, as Linux's `d_move` leaves the mount on its moved root.
+#[test]
+fn a_rename_moves_a_working_directory_reached_through_a_bind_mount() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    for (at, dir) in [
+        (0x40, &b"/tmp/b"[..]),
+        (0x60, b"/tmp/b/x"),
+        (0x80, b"/tmp/b/y"),
+        (0xa0, b"/tmp/b/w"),
+    ] {
+        let p = put(&mut f, at, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let (x, y, w) = (
+        put(&mut f, 0x60, b"/tmp/b/x"),
+        put(&mut f, 0x80, b"/tmp/b/y"),
+        put(&mut f, 0xa0, b"/tmp/b/w"),
+    );
+    let (d, e) = (
+        put(&mut f, 0xc0, b"/tmp/b/x/d"),
+        put(&mut f, 0xe0, b"/tmp/b/x/e"),
+    );
+    let home = put(&mut f, 0x100, b"/tmp");
+    let through = put(&mut f, 0x120, b"/tmp/b/y/d");
+    for on_tmpfs in [false, true] {
+        if on_tmpfs {
+            assert_eq!(f.ret(165, &[none, x, tmpfs, 0, 0]), 0);
+        }
+        assert_eq!(f.ret(83, &[d, 0o755]), 0);
+        assert_eq!(f.ret(165, &[x, y, 0, 4096, 0]), 0);
+        assert_eq!(f.ret(165, &[d, w, 0, 4096, 0]), 0);
+        assert_eq!(f.ret(80, &[through]), 0);
+        let above = f.kernel.files.for_clone(false, false).unwrap();
+        assert_eq!(f.ret(80, &[w]), 0);
+        let itself = f.kernel.files.for_clone(false, false).unwrap();
+        assert_eq!(f.ret(80, &[home]), 0);
+        assert_eq!(f.ret(82, &[d, e]), 0);
+        assert_eq!(above.view().cwd().unwrap(), b"/tmp/b/y/e", "{on_tmpfs}");
+        assert_eq!(itself.view().cwd().unwrap(), b"/tmp/b/w", "{on_tmpfs}");
+        drop((above, itself));
+        assert_eq!(f.ret(166, &[w, 0]), 0);
+        assert_eq!(f.ret(166, &[y, 0]), 0);
+        assert_eq!(f.ret(84, &[e]), 0);
+        if on_tmpfs {
+            assert_eq!(f.ret(166, &[x, 0]), 0);
+        }
+    }
 }
 
 /// A path from a directory's descriptor on a tmpfs mount starts at that

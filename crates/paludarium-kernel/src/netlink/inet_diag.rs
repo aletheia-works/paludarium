@@ -358,7 +358,7 @@ impl NetlinkSocket {
         }
         if entry.v6 {
             if ext & bit(INET_DIAG_TCLASS) != 0 {
-                attribute(&mut out, INET_DIAG_TCLASS, &[0]);
+                attribute(&mut out, INET_DIAG_TCLASS, &[full.traffic_class]);
             }
             if matches!(entry.state, TCP_LISTEN | TCP_CLOSE) {
                 attribute(&mut out, INET_DIAG_SKV6ONLY, &[u8::from(full.v6_only)]);

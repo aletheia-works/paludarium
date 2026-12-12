@@ -657,6 +657,9 @@ pub type ReleaseHook = Arc<dyn Fn(u64) + Send + Sync>;
 /// may run while a table is being changed, so it must not use one.
 pub type SuperblockHook = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Mounts by ID, each with a new path (a mount point or a root).
+type MountPaths = Vec<(u64, Vec<u8>)>;
+
 /// One mount namespace's mounts.
 pub struct MountTable {
     entries: RwLock<Arc<Vec<Entry>>>,
@@ -1378,8 +1381,11 @@ impl NamespacedFs {
     }
     /// Moves the mounts below `old` in the mount `id` to below `new`, as
     /// a rename moves the dentries they are on.
-    fn moved(&self, id: u64, old: &[u8], new: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        let entries = self.table.snapshot();
+    fn moved(&self, id: u64, old: &[u8], new: &[u8]) -> MountPaths {
+        Self::moved_in(&self.table.snapshot(), id, old, new)
+    }
+    /// [`Self::moved`] among `entries`, a table's.
+    fn moved_in(entries: &[Entry], id: u64, old: &[u8], new: &[u8]) -> MountPaths {
         let below = |p: &[u8]| p.len() > old.len() && within(p, old) && old != b"/";
         let mut out = Vec::new();
         for e in entries.iter().filter(|e| e.runtime()) {
@@ -1388,7 +1394,7 @@ impl NamespacedFs {
             }
             // The mount of the topmost of its ancestors still below `old`.
             let mut at = e;
-            while let Some(i) = Self::runtime_index(&entries, at.parent)
+            while let Some(i) = Self::runtime_index(entries, at.parent)
                 && below(&entries[i].point)
             {
                 at = &entries[i];
@@ -1398,6 +1404,70 @@ impl NamespacedFs {
             }
         }
         out
+    }
+    /// What a rename of `a` to `b` (both swapped with `swap`), paths in
+    /// the file system of `on`, changes in `entries`, another table's:
+    /// each mount below the renamed directory where a mount there shows it
+    /// moves along, and each mount whose root is the directory or below it
+    /// keeps it, as Linux's mounts are on their dentries.
+    fn followed(
+        entries: &[Entry],
+        on: &Entry,
+        a: &[u8],
+        b: &[u8],
+        swap: bool,
+    ) -> (MountPaths, MountPaths) {
+        let mut moves = Vec::new();
+        let mut roots = Vec::new();
+        for m in entries.iter().filter(|m| !m.hidden && m.same_files(on)) {
+            let at = |p: &[u8]| within(p, &m.root).then(|| joined(&m.point, &relative(&m.root, p)));
+            if let (Some(from), Some(to)) = (at(a), at(b)) {
+                moves.extend(Self::moved_in(entries, m.id(), &from, &to));
+                if swap {
+                    moves.extend(Self::moved_in(entries, m.id(), &to, &from));
+                }
+            }
+            if !m.runtime() {
+                continue;
+            }
+            let renamed = |old: &[u8], new: &[u8]| {
+                (old != b"/" && within(&m.root, old)).then(|| joined(new, &relative(old, &m.root)))
+            };
+            if let Some(root) = renamed(a, b).or_else(|| swap.then(|| renamed(b, a)).flatten()) {
+                roots.push((m.id(), root));
+            }
+        }
+        (moves, roots)
+    }
+    /// Has every other table's mounts on the files of `on` follow a rename
+    /// of `a` to `b` there (both swapped with `swap`) ([`Self::followed`]).
+    /// Locks are taken in one order: the kernel's paths lock, which the
+    /// caller of a rename holds; the list of tables, only while `tables`
+    /// reads it; then each table's own, one at a time, once the renaming
+    /// table's is let go. None is taken inside another the other way round.
+    fn followed_elsewhere(&self, on: &Entry, a: &[u8], b: &[u8], swap: bool) -> Result<(), Errno> {
+        for table in self.table.numbers.tables() {
+            let table = table.shared();
+            if Arc::ptr_eq(&table, &self.table) {
+                continue;
+            }
+            let (moves, roots) = Self::followed(&table.snapshot(), on, a, b, swap);
+            if moves.is_empty() && roots.is_empty() {
+                continue;
+            }
+            table.update(|entries| {
+                for e in entries.iter_mut() {
+                    if let Some((_, point)) = moves.iter().find(|(id, _)| *id == e.id()) {
+                        e.point.clone_from(point);
+                    }
+                    if let Some((_, root)) = roots.iter().find(|(id, _)| *id == e.id()) {
+                        e.root.clone_from(root);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
     /// Whether taking mount `e` away would leave the lower filesystem's
     /// own mount showing (see [`Target::boot`]): one from start-up not yet
@@ -3388,10 +3458,15 @@ impl HostFs for NamespacedFs {
     /// directory move with it, and a bind mount of a file it renames
     /// keeps showing that file, as a mount holds its root's dentry.
     fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
-            return out;
-        }
         const EXCHANGE: u32 = 2;
+        if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
+            out?;
+            // Straight through on the lower filesystem, from the root.
+            let (a, b) = (joined(&self.root, old), joined(&self.root, new));
+            let entries = self.table.snapshot();
+            let on = entries[self.table.boot_index(&entries, &a)].clone();
+            return self.followed_elsewhere(&on, &a, &b, flags & EXCHANGE != 0);
+        }
         let entries = self.table.snapshot();
         self.trailing_directory(&entries, old)?;
         if flags & EXCHANGE != 0 {
@@ -3440,7 +3515,7 @@ impl HostFs for NamespacedFs {
                 Ok(())
             })?;
         }
-        Ok(())
+        self.followed_elsewhere(&on, &a, &b, flags & EXCHANGE != 0)
     }
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.read_dir(path)) {

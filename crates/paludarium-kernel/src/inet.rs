@@ -3010,6 +3010,8 @@ struct Options {
     quick_ack: bool,
     user_timeout: i32,
     type_of_service: i32,
+    /// `IPV6_TCLASS`: the traffic class of what an IPv6 socket sends.
+    traffic_class: u8,
     v6_only: bool,
     /// The device the socket is bound to (`sk_bound_dev_if`), which a
     /// link-local address's scope ID gives, or 0.
@@ -3131,6 +3133,7 @@ impl Default for Options {
             quick_ack: true,
             user_timeout: 0,
             type_of_service: 0,
+            traffic_class: 0,
             v6_only: false,
             device: 0,
             multicast_device: 0,
@@ -4897,7 +4900,7 @@ impl InetSocket {
             sent.ttl = ttl;
         }
         if v6 {
-            sent.tclass = control.tclass.unwrap_or(0);
+            sent.tclass = control.tclass.unwrap_or(options.traffic_class);
         } else if let Some(tos) = control.tos {
             sent.tos = tos;
             sent.priority = tos_priority(i32::from(tos)) as u32;
@@ -5669,9 +5672,9 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        sent.labelled = self
-            .network
-            .labelled_from(way, link.sender(1 - side).auto_label);
+        let theirs = link.sender(1 - side);
+        sent.labelled = self.network.labelled_from(way, theirs.auto_label);
+        sent.tclass = theirs.tclass;
         let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
         let wscale = window.2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
@@ -5771,6 +5774,8 @@ impl InetSocket {
         let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;
+        // The listener's traffic class (`tcp_v6_send_synack`).
+        sent.tclass = theirs.traffic_class;
         let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
@@ -5802,6 +5807,7 @@ impl InetSocket {
         crate::loopback::Sender {
             priority: options.priority as u32,
             tos: options.type_of_service as u8,
+            tclass: options.traffic_class,
             ids: (
                 self.uid.load(Ordering::SeqCst),
                 self.gid.load(Ordering::SeqCst),
@@ -5887,6 +5893,7 @@ impl InetSocket {
         );
         sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.segment_ttl(options, from.ip(), to);
+        sent.tclass = options.traffic_class;
         let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
@@ -6641,6 +6648,8 @@ pub(crate) struct Full {
     pub(crate) inode: u64,
     pub(crate) shutdown: u8,
     pub(crate) type_of_service: u8,
+    /// `IPV6_TCLASS`.
+    pub(crate) traffic_class: u8,
     pub(crate) v6_only: bool,
     /// `IP_MULTICAST_LOOP` and `IP_MULTICAST_ALL`.
     pub(crate) multicast_loop: bool,
@@ -6728,6 +6737,7 @@ impl InetSocket {
             },
             shutdown,
             type_of_service: options.type_of_service as u8,
+            traffic_class: options.traffic_class,
             v6_only: options.v6_only,
             multicast_loop: options.multicast_loop,
             multicast_all: options.multicast_all,
@@ -7753,7 +7763,8 @@ fn receive(
 /// (`__sock_cmsg_send`) and their own level's and pass over others'.
 /// `IP_TTL`, `IP_TOS`, `IPV6_HOPLIMIT` (and RFC 2292's) and `IPV6_TCLASS`
 /// are taken: a hop limit of -1 is the socket's, but a traffic class of -1
-/// goes as 0xff, and with no `IPV6_TCLASS` a datagram goes with 0. The
+/// goes as 0xff, and with no `IPV6_TCLASS` a datagram goes with its
+/// socket's (`ipcm6_init_sk`). The
 /// other types Linux knows are checked as Linux checks their lengths and do
 /// nothing more here, and one it knows not is `EINVAL`.
 #[derive(Clone, Copy, Default)]
@@ -7931,6 +7942,17 @@ fn option6_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
         4.. if at != 0 => option_int(c, at, len),
         _ => Ok(0),
     }
+}
+/// The traffic class `IPV6_TCLASS` sets, of the `value` of `len` bytes, on a
+/// socket of class `own`, TCP or not: -1 is 0, and TCP keeps its own two
+/// bits of ECN; `EINVAL` for fewer bytes than an `int` or a value out of
+/// -1 to 0xff.
+fn traffic_class(value: i32, len: u64, tcp: bool, own: u8) -> Result<u8, Errno> {
+    if (len as u32 as i32) < 4 || !(-1..=0xff).contains(&value) {
+        return Err(Errno::EINVAL);
+    }
+    let value = value.max(0) as u8;
+    Ok(if tcp { (value & !3) | (own & 3) } else { value })
 }
 /// The `int` `do_ip_setsockopt` reads before it looks at the option: of one
 /// byte, of fewer than 4, and 0 for none.
@@ -8270,6 +8292,20 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let mut options = socket.options();
             options.auto_label = Some(value != 0);
             socket.joins(&options, &socket.lock());
+        }
+        // `IPV6_TCLASS`: an `int` from -1, which is 0, to 0xff; TCP keeps
+        // its own two bits of ECN. A connection's segments take it from
+        // then on.
+        (41, 67) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            let mut options = socket.options();
+            let value = traffic_class(value, len, !socket.datagram, options.traffic_class)?;
+            if options.traffic_class != value {
+                options.traffic_class = value;
+                let mut s = socket.lock();
+                s.kept6 = None;
+                socket.joins(&options, &s);
+            }
         }
         // `IPV6_ADD_MEMBERSHIP` and `IPV6_DROP_MEMBERSHIP`: an `ipv6_mreq`
         // (`EINVAL` for less), not of TCP (`EPROTO`).
@@ -8802,6 +8838,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (41, 18) if socket.family == Family::V6 => i32::from(options.multicast_hops),
                 (41, 19) if socket.family == Family::V6 => i32::from(options.multicast_loop6),
                 (41, 29) if socket.family == Family::V6 => i32::from(options.multicast_all6),
+                (41, 67) if socket.family == Family::V6 => i32::from(options.traffic_class),
                 // `IPV6_AUTOFLOWLABEL`: while unset, as `auto_flowlabels`.
                 (41, 70) if socket.family == Family::V6 => {
                     i32::from(socket.network.auto_label(options.auto_label))
@@ -9641,6 +9678,24 @@ mod tests {
                 labelled[0]
             );
         }
+    }
+
+    #[test]
+    fn ipv6_tclass_takes_what_linux_takes() {
+        // -1 is 0; out of -1 to 0xff, or of fewer bytes, it is `EINVAL`.
+        for (value, len, got) in [
+            (-1, 4, Ok(0)),
+            (0x1f, 4, Ok(0x1f)),
+            (0xff, 8, Ok(0xff)),
+            (-2, 4, Err(Errno::EINVAL)),
+            (0x100, 4, Err(Errno::EINVAL)),
+            (0, 3, Err(Errno::EINVAL)),
+        ] {
+            assert_eq!(traffic_class(value, len, false, 0), got, "{value} {len}");
+        }
+        // TCP keeps its own ECN bits.
+        assert_eq!(traffic_class(0xff, 4, true, 0), Ok(0xfc));
+        assert_eq!(traffic_class(0x10, 4, true, 2), Ok(0x12));
     }
 
     #[test]

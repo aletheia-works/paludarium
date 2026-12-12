@@ -700,11 +700,19 @@ fn sys_settimeofday(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 }
 
 /// `clock_settime(clock, tp)`: only `CLOCK_REALTIME` can be set, as on
-/// Linux, and the time is then checked as `settimeofday`'s; the other
-/// clocks give `EINVAL` before the time is read.
+/// Linux, and the time is then checked as `settimeofday`'s. A CPU clock
+/// (a negative ID) reads the time too, then gives `EINVAL` when it names
+/// no task ([`cpu_clock`]) and else `EPERM`, as no CPU clock can be set;
+/// a dynamic clock (`CLOCKFD`) reads it and gives `EINVAL`, as no file
+/// here is one. The other clocks give `EINVAL` before the time is read.
 fn sys_clock_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
-        if a[0] as u32 != 0 {
+        let id = a[0] as u32 as i32;
+        if id < 0 {
+            read_words::<2>(c.mem, a[1])?;
+            return Err(cpu_clock(c, id, false).map_or_else(|e| e, |_| Errno::EPERM));
+        }
+        if id != 0 {
             return Err(Errno::EINVAL);
         }
         let [seconds, nanos] = read_words::<2>(c.mem, a[1])?;

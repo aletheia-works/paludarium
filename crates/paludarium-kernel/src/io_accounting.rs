@@ -40,7 +40,8 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// there or not. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
 /// such operation or a bad position (`EINVAL`), or a buffer outside user
-/// memory (`EFAULT`); in `pread64` and `pwrite64` also a file with no
+/// memory (`EFAULT`, `access_ok`: any other is the copy's, in the file's
+/// operation, so it counts); in `pread64` and `pwrite64` also a file with no
 /// position (`ESPIPE`); in `preadv` and `pwritev` (and `preadv2`'s and
 /// `pwritev2`'s other than at -1) only a negative position, as `do_preadv`
 /// counts even a bad descriptor; `readv` and `writev` always count. Only the
@@ -56,8 +57,13 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64) -> Option<Io> {
     const EXDEV: Errno = Errno(18);
     const ETXTBSY: Errno = Errno(26);
     const EFBIG: Errno = Errno(27);
-    let plain = [Errno::EBADF, Errno::EINVAL, Errno::EFAULT];
-    let positioned = [Errno::EBADF, Errno::EINVAL, Errno::EFAULT, Errno::ESPIPE];
+    // `vfs_read` and `vfs_write` give EFAULT first only for a buffer outside
+    // user memory; a page the copy cannot reach faults in the file's
+    // operation, which counts.
+    let outside = crate::sockets::access_ok_u64(a[1], a[2]).is_err();
+    let before_file = |early: &[Errno]| refused(early) || outside && error == Some(Errno::EFAULT);
+    let plain = [Errno::EBADF, Errno::EINVAL];
+    let positioned = [Errno::EBADF, Errno::EINVAL, Errno::ESPIPE];
     let position = a[3] as i64;
     let read = |counts: bool| {
         counts.then_some(Io {
@@ -82,10 +88,10 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64) -> Option<Io> {
         })
     };
     match n {
-        0 => read(!refused(&plain)),
-        1 => write(!refused(&plain)),
-        17 => read(!refused(&positioned)),
-        18 => write(!refused(&positioned)),
+        0 => read(!before_file(&plain)),
+        1 => write(!before_file(&plain)),
+        17 => read(!before_file(&positioned)),
+        18 => write(!before_file(&positioned)),
         19 => read(true),
         20 => write(true),
         295 => read(position >= 0),
@@ -153,12 +159,23 @@ mod tests {
         // An empty read, and one that failed in the file, still count.
         assert_eq!(counted(0, [0; 6], 0).unwrap().syscr, 1);
         assert_eq!(counted(0, [0; 6], failed(Errno::EAGAIN)).unwrap().rchar, 0);
+        // A copy that faults in user memory fails in the file's operation.
+        let user = [0, 0x60_0000, 8, 0, 0, 0];
+        assert_eq!(counted(0, user, failed(Errno::EFAULT)).unwrap().syscr, 1);
+        assert_eq!(counted(1, user, failed(Errno::EFAULT)).unwrap().syscw, 1);
+        assert_eq!(counted(17, user, failed(Errno::EFAULT)).unwrap().syscr, 1);
+        assert_eq!(counted(18, user, failed(Errno::EFAULT)).unwrap().syscw, 1);
         assert_eq!(counted(39, [0; 6], 0), None);
     }
 
     #[test]
     fn calls_refused_before_the_file_do_not_count() {
         assert_eq!(counted(0, [0; 6], failed(Errno::EBADF)), None);
+        // EFAULT only for a buffer outside user memory, as `access_ok`.
+        let kernel = [0, (-4096_i64) as u64, 8, 0, 0, 0];
+        for n in [0, 1, 17, 18] {
+            assert_eq!(counted(n, kernel, failed(Errno::EFAULT)), None);
+        }
         assert_eq!(counted(17, [0; 6], failed(Errno::ESPIPE)), None);
         // readv counts a bad descriptor; preadv one without a position.
         assert!(counted(19, [0; 6], failed(Errno::EBADF)).is_some());

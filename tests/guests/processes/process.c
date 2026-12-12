@@ -17241,6 +17241,32 @@ static int time_set_case(void) {
            ts_call(SYS_clock_settime, CLOCK_REALTIME, (long)&late));
     clock_gettime(CLOCK_REALTIME, &ts);
     printf("clock_settime now=%ld\n", ts_call(SYS_clock_settime, CLOCK_REALTIME, (long)&ts));
+    /* A CPU clock (a negative ID: ~pid << 3, bit 2 for a thread's, the low
+       bits which time) reads the time first, then names its task, and is
+       never set; a dynamic clock (~fd << 3 | 3) reads it too. */
+    pid_t other = fork();
+    if (other == 0) {
+        pause();
+        _exit(0);
+    }
+    /* fd 1000 is not open. */
+    const char *names[] = {"self",         "own-thread", "by-pid", "other",
+                           "other-thread", "gone",       "fd",     "closed-fd"};
+    long ids[] = {(int)(~0u << 3 | 2), (int)(~0u << 3 | 4), (int)(~(unsigned)getpid() << 3 | 1),
+                  (int)(~(unsigned)other << 3 | 2), (int)(~(unsigned)other << 3 | 4 | 2), 0,
+                  (int)(~0u << 3 | 3), (int)(~1000u << 3 | 3)};
+    printf("clock_settime-cpu");
+    for (unsigned i = 0; i < sizeof ids / sizeof *ids; i++) {
+        /* The other process is gone once killed and reaped. */
+        if (i == 5) {
+            kill(other, SIGKILL);
+            waitpid(other, NULL, 0);
+            ids[i] = (int)(~(unsigned)other << 3 | 2);
+        }
+        printf(" %s=%ld,%ld", names[i], ts_call(SYS_clock_settime, ids[i], 8),
+               ts_call(SYS_clock_settime, ids[i], (long)&wide));
+    }
+    printf("\n");
     /* settimeofday. */
     struct timeval tv, bad = {0, 1000000};
     struct timezone tz = {0, 0};
@@ -28547,6 +28573,31 @@ static void *pio_thread(void *unused) {
     (void)!read(pio_go[0], &byte, 1);
     return NULL;
 }
+/* A read or write whose copy faults in user memory fails in the file's own
+   read or write, so vfs_read and vfs_write count it; one whose buffer is
+   outside user memory (access_ok) is refused before, and is not counted. */
+static int proc_io_faults_case(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED || munmap(map + page, page)) return 80;
+    char *hole = map + page, *kernel = (char *)-4096L;
+    int z = open("/dev/zero", O_RDONLY), p[2], m = memfd_create("piof", 0);
+    if (z < 0 || m < 0 || pipe2(p, O_NONBLOCK) || write(m, "0123456789", 10) != 10) return 81;
+    struct pio a, b;
+    if (pio_read("/proc/self/io", &a)) return 82;
+    long r[6];
+    r[0] = read(z, hole, 8) < 0 ? -errno : 0;
+    r[1] = pread(m, hole, 8, 0) < 0 ? -errno : 0;
+    r[2] = write(p[1], hole, 8) < 0 ? -errno : 0;
+    r[3] = read(z, kernel, 8) < 0 ? -errno : 0;
+    r[4] = pread(m, kernel, 8, 0) < 0 ? -errno : 0;
+    r[5] = write(p[1], kernel, 8) < 0 ? -errno : 0;
+    if (pio_read("/proc/self/io", &b)) return 83;
+    printf("faults: user=%ld/%ld/%ld kernel=%ld/%ld/%ld\n", r[0], r[1], r[2], r[3], r[4], r[5]);
+    printf("counted: rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", b.v[0] - a.v[0] - a.bytes,
+           b.v[1] - a.v[1], b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
+    return 0;
+}
 static int proc_io_case(void) {
     /* Its own counts across calls that count and calls that do not: the
        read of the first snapshot counts too, once, with its bytes. */
@@ -35417,8 +35468,9 @@ static int oc_vma_flag(void *at, const char *name) {
     return -1;
 }
 /* The overcommit-sysctl case: /proc/sys/vm/overcommit_memory,
-   overcommit_ratio and overcommit_kbytes. Their values differ from machine
-   to machine, so their form shows, their files, and what they change:
+   overcommit_ratio, overcommit_kbytes, user_reserve_kbytes and
+   admin_reserve_kbytes. Their values differ from machine to machine, so
+   their form shows, their files, and what they change:
    MAP_NORESERVE takes a private writable mapping out of the charge ("nr",
    no "ac") unless overcommit_memory is 2, and /proc/meminfo's CommitLimit
    is overcommit_kbytes, or while that is 0 overcommit_ratio hundredths of
@@ -35459,13 +35511,21 @@ static int overcommit_sysctl_case(void) {
                                               (unsigned long long)ratio / 100;
     unsigned long long expected = (allowed << 2) + (unsigned long long)meminfo_kb("SwapTotal");
     printf("commit-limit: follows=%d\n", (unsigned long long)meminfo_kb("CommitLimit") == expected);
+    const char *reserves[] = {"/proc/sys/vm/user_reserve_kbytes", "/proc/sys/vm/admin_reserve_kbytes"};
+    for (int i = 0; i < 2; i++) {
+        long long reserve = -1;
+        printf("%s: formed=%d\n", reserves[i] + 13, sl_number(reserves[i], buf, sizeof buf, &reserve));
+        r = stat(reserves[i], &st);
+        printf("stat=%d mode=%o uid=%u size=%lld\n", r, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid,
+               (long long)st.st_size);
+    }
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(2);
-        const char *files[] = {file, limits[0], limits[1]};
-        for (int i = 0; i < 3; i++) {
+        const char *files[] = {file, limits[0], limits[1], reserves[0], reserves[1]};
+        for (int i = 0; i < 5; i++) {
             int fd = open(files[i], O_WRONLY | O_CLOEXEC);
             printf("not root: %s write=%d\n", files[i] + 13, fd < 0 ? -errno : 0);
             if (fd >= 0) close(fd);
@@ -51129,6 +51189,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-other-pagemap")) return proc_other_pagemap_case();
     if (!strcmp(mode, "proc-owner-rename")) return proc_owner_rename_case();
     if (!strcmp(mode, "proc-io")) return proc_io_case();
+    if (!strcmp(mode, "proc-io-faults")) return proc_io_faults_case();
     if (!strcmp(mode, "proc-personality-wchan")) return proc_personality_wchan_case();
     if (!strcmp(mode, "proc-syscall")) return proc_syscall_case();
     if (!strcmp(mode, "proc-at-read")) return proc_at_read_case(self);

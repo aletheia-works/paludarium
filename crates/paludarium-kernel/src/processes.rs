@@ -609,11 +609,6 @@ impl Processes {
         admin: bool,
     ) -> paludarium_mmu::Overcommit {
         use paludarium_mmu::Overcommit;
-        // The reserves as Linux sets them at boot (`init_admin_reserve`,
-        // `init_user_reserve`): a 32nd of the free memory, all of it here,
-        // up to 8 MiB and 128 MiB, in pages.
-        const ADMIN_RESERVE: i64 = 8 << 8;
-        const USER_RESERVE: i64 = 128 << 8;
         let ram = crate::syscalls::SYSINFO_RAM / 4096;
         match self.sysctls.overcommit_memory() {
             1 => Overcommit::Always,
@@ -624,11 +619,17 @@ impl Processes {
                 // `long allowed = vm_commit_limit()`, which a huge ratio
                 // wraps.
                 let mut allowed = self.sysctls.commit_limit(ram) as i64;
+                // `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes` in
+                // pages: the admin one an `unsigned long` that a huge value
+                // wraps, the user one a `long`, which a shifted `unsigned
+                // long` always fits.
+                let (user_reserve, admin_reserve) = self.sysctls.reserves();
                 if !admin {
-                    allowed = allowed.wrapping_sub(ADMIN_RESERVE);
+                    allowed = allowed.wrapping_sub(admin_reserve as i64);
                 }
                 let total = i64::try_from(mem.size_pages().1).unwrap_or(i64::MAX);
-                allowed = allowed.wrapping_sub((total / 32).min(USER_RESERVE));
+                let user_reserve = i64::try_from(user_reserve).unwrap_or(i64::MAX);
+                allowed = allowed.wrapping_sub((total / 32).min(user_reserve));
                 Overcommit::Never {
                     room: allowed.saturating_sub(committed),
                 }
@@ -2766,18 +2767,23 @@ impl Processes {
         }
         // `si_pid` is the sender as the receiver's PID namespace numbers it,
         // 0 from outside it, as Linux's `send_signal_locked` gives it; a
-        // signal from outside, or from the kernel, is forced.
+        // signal from outside, or from the kernel, is forced. A siginfo whose
+        // layout has no sender there (a queued `SI_TIMER` or `SI_SIGIO`) is
+        // neither: it keeps those bytes, and only the kernel forces it.
         let mut signal = signal;
         let mut forced = signal.code == signals::SI_KERNEL;
         if let Some(sender) = signal.sender {
             let number = entry.space.number(sender);
-            forced |= number == 0;
             signal.sender = Some(number);
-            // A queued siginfo keeps its own `si_pid`, but not from outside.
-            if number == 0
-                && let Some(queued) = signal.queued.as_mut()
-            {
-                queued[16..20].fill(0);
+            if signals::names_sender(signal.number, signal.code) {
+                forced |= number == 0;
+                // A queued siginfo keeps its own `si_pid`, but not from
+                // outside.
+                if number == 0
+                    && let Some(queued) = signal.queued.as_mut()
+                {
+                    queued[16..20].fill(0);
+                }
             }
         }
         // The init of a nested PID namespace drops what it has no handler

@@ -116,13 +116,17 @@
 //! `/proc/sys/vm` has `unprivileged_userfaultfd`, the machine's as the perf
 //! ones are, 0 or 1 (`proc_dointvec_minmax`), which lets [`crate::userfaultfd`]
 //! take the kernel's faults for anyone; `overcommit_memory`, the machine's
-//! too, 0 to 2 (`proc_dointvec_minmax`), at 2 of which `MAP_NORESERVE` no
-//! longer takes a mapping out of the charge, though no limit is kept;
+//! too, 0 to 2 (`proc_dointvec_minmax`), which says what memory a request
+//! may charge ([`crate::processes::Processes::overcommit`]);
 //! `overcommit_ratio` (50 at first, any `int`, `proc_dointvec`) and
 //! `overcommit_kbytes` (0, `proc_doulongvec_minmax`), the machine's too,
 //! which give `/proc/meminfo`'s `CommitLimit` ([`Machine::commit_limit`])
 //! and of which a write that goes through, empty or past the start too,
-//! sets the other to 0; and
+//! sets the other to 0; `user_reserve_kbytes` and `admin_reserve_kbytes`,
+//! the machine's `unsigned long`s (`proc_doulongvec_minmax`), root's of
+//! mode 0644, 131072 and 8192 at first as `init_user_reserve` and
+//! `init_admin_reserve` set them for 4 GiB all free, which strict
+//! overcommit keeps from a request ([`Machine::reserves`]); and
 //! `drop_caches`, as
 //! `fs/drop_caches.c` has it:
 //! root's, of mode 0200, which no one opens to read (`EACCES`) and only root
@@ -553,6 +557,12 @@ pub(crate) enum Kernel {
     /// A write to either that goes through sets the other to 0.
     OvercommitRatio,
     OvercommitKbytes,
+    /// `/proc/sys/vm/user_reserve_kbytes` and `admin_reserve_kbytes`
+    /// (`mm/util.c`), the machine's `unsigned long`s: the KiB that strict
+    /// overcommit keeps for the rest of a process's memory and for
+    /// whoever has `CAP_SYS_ADMIN` ([`Machine::reserves`]).
+    UserReserveKbytes,
+    AdminReserveKbytes,
     /// `kernel.yama.ptrace_scope`, the machine's, under
     /// `/proc/sys/kernel/yama`.
     PtraceScope,
@@ -742,6 +752,8 @@ impl Kernel {
                 | Self::OvercommitMemory
                 | Self::OvercommitRatio
                 | Self::OvercommitKbytes
+                | Self::UserReserveKbytes
+                | Self::AdminReserveKbytes
                 | Self::PtraceScope
                 | Self::NrOpen
                 | Self::PipeMaxSize
@@ -757,6 +769,13 @@ impl Kernel {
         matches!(self, Self::MsgNextId | Self::SemNextId | Self::ShmNextId)
     }
 }
+
+/// `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes` at first, as
+/// `init_user_reserve` and `init_admin_reserve` set them: a 32nd of the free
+/// memory, all 4 GiB of it here ([`crate::syscalls::SYSINFO_RAM`]), up to
+/// 128 MiB and 8 MiB, in KiB.
+const USER_RESERVE_KBYTES: u64 = 128 << 10;
+const ADMIN_RESERVE_KBYTES: u64 = 8 << 10;
 
 /// The machine's `kernel.perf_cpu_time_max_percent`,
 /// `kernel.perf_event_max_sample_rate`, `kernel.perf_event_mlock_kb`,
@@ -775,6 +794,9 @@ pub(crate) struct Machine {
     /// `vm.overcommit_ratio`, 50 at first, and `vm.overcommit_kbytes`, 0.
     overcommit_ratio: AtomicI32,
     overcommit_kbytes: AtomicU64,
+    /// `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes`.
+    user_reserve_kbytes: AtomicU64,
+    admin_reserve_kbytes: AtomicU64,
     ptrace_scope: AtomicI32,
     drop_caches: AtomicI32,
     leases_enable: AtomicI32,
@@ -814,6 +836,8 @@ impl Default for Machine {
             overcommit_memory: AtomicI32::new(0),
             overcommit_ratio: AtomicI32::new(50),
             overcommit_kbytes: AtomicU64::new(0),
+            user_reserve_kbytes: AtomicU64::new(USER_RESERVE_KBYTES),
+            admin_reserve_kbytes: AtomicU64::new(ADMIN_RESERVE_KBYTES),
             ptrace_scope: AtomicI32::new(YAMA_SCOPE_RELATIONAL),
             drop_caches: AtomicI32::new(0),
             leases_enable: AtomicI32::new(1),
@@ -933,12 +957,28 @@ impl Machine {
             kbytes => kbytes >> 2,
         }
     }
+    /// `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes` in pages of
+    /// 4 KiB, as `__vm_enough_memory` shifts them.
+    pub(crate) fn reserves(&self) -> (u64, u64) {
+        (
+            self.user_reserve_kbytes.load(Ordering::SeqCst) >> 2,
+            self.admin_reserve_kbytes.load(Ordering::SeqCst) >> 2,
+        )
+    }
     /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
     /// in only an ancestor, a ptracer the target named or one with
     /// `CAP_SYS_PTRACE` in its user namespace, 2 only the last, and 3 no one
     /// (`yama_ptrace_access_check`, `yama_ptrace_traceme`).
     pub(crate) fn ptrace_scope(&self) -> i32 {
         self.ptrace_scope.load(Ordering::SeqCst)
+    }
+    /// The value behind `user_reserve_kbytes` or `admin_reserve_kbytes`.
+    fn reserve_kbytes(&self, file: Kernel) -> &AtomicU64 {
+        if file == Kernel::AdminReserveKbytes {
+            &self.admin_reserve_kbytes
+        } else {
+            &self.user_reserve_kbytes
+        }
     }
     fn line(&self, file: Kernel) -> Vec<u8> {
         match file {
@@ -955,6 +995,10 @@ impl Machine {
             }
             Kernel::OvercommitKbytes => {
                 let kbytes = self.overcommit_kbytes.load(Ordering::SeqCst);
+                return format!("{kbytes}\n").into_bytes();
+            }
+            Kernel::UserReserveKbytes | Kernel::AdminReserveKbytes => {
+                let kbytes = self.reserve_kbytes(file).load(Ordering::SeqCst);
                 return format!("{kbytes}\n").into_bytes();
             }
             _ => {}
@@ -1034,6 +1078,15 @@ impl Machine {
                     return Err(Errno::EINVAL);
                 }
                 self.overcommit_kbytes.store(value, Ordering::SeqCst);
+                return Ok(consumed);
+            }
+            // `proc_doulongvec_minmax` with no bounds.
+            Kernel::UserReserveKbytes | Kernel::AdminReserveKbytes => {
+                let (negative, value, consumed) = scan(buf)?;
+                if negative {
+                    return Err(Errno::EINVAL);
+                }
+                self.reserve_kbytes(file).store(value, Ordering::SeqCst);
                 return Ok(consumed);
             }
             // `proc_doulongvec_minmax` with no bounds.
@@ -1246,6 +1299,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/kernel/seccomp" => Some(Entry::Directory(Directory::Seccomp)),
         b"/kernel/seccomp/actions_avail" => Some(Entry::Constant(Constant::ActionsAvail)),
         b"/vm" => Some(Entry::Directory(Directory::Vm)),
+        b"/vm/admin_reserve_kbytes" => Some(Entry::Kernel(Kernel::AdminReserveKbytes)),
         b"/vm/drop_caches" => Some(Entry::DropCaches),
         b"/vm/max_map_count" => Some(Entry::Kernel(Kernel::MaxMapCount)),
         b"/vm/mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
@@ -1253,6 +1307,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/vm/overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
         b"/vm/overcommit_ratio" => Some(Entry::Kernel(Kernel::OvercommitRatio)),
         b"/vm/unprivileged_userfaultfd" => Some(Entry::Kernel(Kernel::UnprivilegedUserfaultfd)),
+        b"/vm/user_reserve_kbytes" => Some(Entry::Kernel(Kernel::UserReserveKbytes)),
         _ => {
             if let Some(rest) = rest.strip_prefix(b"/net")
                 && (rest.is_empty() || rest.starts_with(b"/"))
@@ -1320,6 +1375,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"vm", DT_DIR),
         ],
         Directory::Vm => vec![
+            (b"admin_reserve_kbytes", DT_REG),
             (b"drop_caches", DT_REG),
             (b"max_map_count", DT_REG),
             (b"mmap_min_addr", DT_REG),
@@ -1327,6 +1383,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"overcommit_memory", DT_REG),
             (b"overcommit_ratio", DT_REG),
             (b"unprivileged_userfaultfd", DT_REG),
+            (b"user_reserve_kbytes", DT_REG),
         ],
         Directory::Net => vec![(b"ipv4", DT_DIR), (b"ipv6", DT_DIR)],
         Directory::Ipv4 => vec![
@@ -1454,6 +1511,7 @@ fn child(
             _ => None,
         },
         Directory::Vm => match name {
+            b"admin_reserve_kbytes" => Some(Entry::Kernel(Kernel::AdminReserveKbytes)),
             b"drop_caches" => Some(Entry::DropCaches),
             b"max_map_count" => Some(Entry::Kernel(Kernel::MaxMapCount)),
             b"mmap_min_addr" => Some(Entry::Kernel(Kernel::MmapMinAddr)),
@@ -1461,6 +1519,7 @@ fn child(
             b"overcommit_memory" => Some(Entry::Kernel(Kernel::OvercommitMemory)),
             b"overcommit_ratio" => Some(Entry::Kernel(Kernel::OvercommitRatio)),
             b"unprivileged_userfaultfd" => Some(Entry::Kernel(Kernel::UnprivilegedUserfaultfd)),
+            b"user_reserve_kbytes" => Some(Entry::Kernel(Kernel::UserReserveKbytes)),
             _ => None,
         },
         Directory::Net => match name {
@@ -1632,6 +1691,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::OvercommitMemory
         | Kernel::OvercommitRatio
         | Kernel::OvercommitKbytes
+        | Kernel::UserReserveKbytes
+        | Kernel::AdminReserveKbytes
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
@@ -1725,6 +1786,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::OvercommitMemory
         | Kernel::OvercommitRatio
         | Kernel::OvercommitKbytes
+        | Kernel::UserReserveKbytes
+        | Kernel::AdminReserveKbytes
         | Kernel::PtraceScope
         | Kernel::NrOpen
         | Kernel::PipeMaxSize
@@ -3297,7 +3360,15 @@ mod tests {
             lookup(b"/proc/sys/vm/drop_caches", None),
             Some(Entry::DropCaches)
         );
-        assert_eq!(entries_of(Directory::Vm, None).len(), 9);
+        assert_eq!(entries_of(Directory::Vm, None).len(), 11);
+        assert_eq!(
+            lookup(b"/proc/sys/vm/user_reserve_kbytes", None),
+            Some(Entry::Kernel(Kernel::UserReserveKbytes))
+        );
+        assert_eq!(
+            lookup(b"/proc/sys/vm/admin_reserve_kbytes", None),
+            Some(Entry::Kernel(Kernel::AdminReserveKbytes))
+        );
         assert_eq!(
             lookup(b"/proc/sys/vm/overcommit_memory", None),
             Some(Entry::Kernel(Kernel::OvercommitMemory))
@@ -3691,6 +3762,27 @@ mod tests {
         }
         assert_eq!(read(Kernel::MaxMapCount), "2147483647\n");
         assert_eq!(machine.max_map_count.load(Ordering::SeqCst), i32::MAX);
+        // `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes`: any
+        // `unsigned long` (`proc_doulongvec_minmax`), 128 MiB and 8 MiB in
+        // KiB at first, read as pages.
+        assert_eq!(read(Kernel::UserReserveKbytes), "131072\n");
+        assert_eq!(read(Kernel::AdminReserveKbytes), "8192\n");
+        assert_eq!(machine.reserves(), (32768, 2048));
+        assert_eq!(machine.write(Kernel::UserReserveKbytes, b"7\n"), Ok(2));
+        assert_eq!(
+            machine.write(Kernel::AdminReserveKbytes, b"18446744073709551615"),
+            Ok(20)
+        );
+        assert_eq!(machine.reserves(), (1, u64::MAX >> 2));
+        for bad in [&b"-1"[..], b"x", b"18446744073709551616"] {
+            assert_eq!(
+                machine.write(Kernel::UserReserveKbytes, bad),
+                Err(Errno::EINVAL),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(read(Kernel::UserReserveKbytes), "7\n");
+        assert_eq!(read(Kernel::AdminReserveKbytes), "18446744073709551615\n");
     }
 
     #[test]

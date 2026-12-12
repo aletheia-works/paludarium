@@ -615,6 +615,8 @@ mod linux {
         // Makes a network namespace (so as root), whose ICMP credits it has
         // alone.
         ip_recverr_rcvbuf => ("ip-recverr-rcvbuf", "ip-options", root),
+        // Makes a network namespace (so as root) for its connections.
+        ip_tclass => ("ip-tclass", "ip-options", root),
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
@@ -907,6 +909,7 @@ mod linux {
         processes_ignored_start => ("ignored-start", "ignored-start"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_inet_diag => ("inet-diag", "process", root),
+        processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),
         processes_io_uring => ("io-uring", "process"),
         // Changes its effective user (CAP_SETUID).
@@ -1093,6 +1096,7 @@ mod linux {
         // Reads a process's maps, descriptors, auxv, pagemap or io as other users, or makes it
         // another user's.
         processes_proc_io => ("proc-io", "process", root),
+        processes_proc_io_faults => ("proc-io-faults", "process"),
         // Reads a process's files as nobody, while it runs and as a zombie, which are root's.
         processes_proc_ksm => ("proc-ksm", "process", root),
         processes_proc_links => ("proc-links", "process"),
@@ -1394,6 +1398,7 @@ mod linux {
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_napi => ("uring-napi", "uring-napi"),
+        uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_region => ("uring-region", "uring-region"),

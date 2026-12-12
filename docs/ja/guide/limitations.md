@@ -42,12 +42,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイルの名前を変えても、別のマウント名前空間で開かれたものと、この名前空間に別に入った
   （`unshare` と `setns` はそのつど分かれます）プロセスが開いたものの名前は、マップ、コアの
   `NT_FILE` ノート、`/proc/<pid>/exe` では動きません。Linux の `d_move` はどれも動かします。
-- **別のパスから入った作業ディレクトリ**：名前変更は、変えた名前とその下にあるどのプロセスの
-  作業ディレクトリ（とルート）も動かします。別のマウント名前空間では、そこのマウントが変えた
-  ファイルを見せるどのパスとその下にあるものも動かします。ただ、名前を変えたプロセスと同じ
-  マウント名前空間で、同じディレクトリへの別のパス（それかその上のディレクトリのバインド
-  マウント）から入ったものは、`getcwd`、`/proc/<pid>/cwd`、そこからの探索で古いパスのままです。
-  Linux の `d_move` はそれも動かします。開いたディスクリプタはどのプロセスでも動きます。
+- **マウントのルートの外へ動いた作業ディレクトリ**：名前変更は、どのマウント名前空間でも、
+  マウントが変えたファイルを見せるパスとその下にある、どのプロセスの作業ディレクトリ（と
+  ルート）も動かします。新しい名前がルートの下にないマウント（バインドマウントか、別の
+  マウント名前空間でのマウント）から入ったものは、`getcwd`、`/proc/<pid>/cwd`、そこからの
+  探索で古いパスのままです。Linux の `d_move` はそれもそのマウントの外へ動かします。開いた
+  ディスクリプタはどのプロセスでも動きます。
 - **vDSO の一部**：その関数はシステムコールを呼びます。Linux の vDSO がそうするのは、
   ユーザー空間から読める時計がないときだけです。そのため、Linux の速い経路ならシステム
   コールを呼ばないところでも、seccomp のフィルター、ptrace のトレーサーのシステムコール
@@ -169,7 +169,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
   `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
-  `vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、`vm/overcommit_ratio`、`vm/unprivileged_userfaultfd` 以外など）と、
+  `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
+  `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
   （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
@@ -200,17 +201,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   数えるのは `Committed_AS` が数えるものだけです。共有の無名メモリーと System V の共有
   メモリーは、作るときにその要求だけで勘定しますが、そのあとは数えないので、後の要求からは
   見えません。`execve` がマップするもの、下へ伸びるスタック、tmpfs や memfd のファイルが
-  書かれるときに得るページは勘定しません。Linux はこれらも勘定します。
-  `vm/user_reserve_kbytes` と `vm/admin_reserve_kbytes` のファイルはなく、値はこのマシンの
-  4 GiB に Linux が起動時に決めるもの、128 MiB と 8 MiB です。差分テストが比べるのは
+  書かれるときに得るページは勘定しません。Linux はこれらも勘定します。差分テストが比べるのは
   マシンが始まるときのモード 0 だけです。ネイティブの実行はこの sysctl を書けないので、
   1 と 2 は単体テストでだけ確かめています。`io` は、Linux の `kernel_write` が
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
   `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
   行いません。また、Linux がファイルの操作の前でも中でも返す errno
-  （`EINVAL`、`EFAULT`。eventfd に小さすぎるバッファを渡したときや、inotify、fanotify、
-  シグナルファイル、eventfd、timerfd の読み出しが読んだものを取ってから書き出しでフォルトしたとき
-  など）で失敗した読み書きは、前で断られたものとして `syscr` に数えません。Linux は数えます。
+  （`EINVAL`。eventfd に小さすぎるバッファを渡したときなど）で失敗した読み書きは、前で
+  断られたものとして数えません。Linux は数えます。負の位置を渡した `preadv` と `pwritev`
+  （位置を指定した `preadv2` と `pwritev2` も）は、Linux 7.0 がディスクリプタより前に断るのと
+  同じく数えません。Linux master はディスクリプタが開いていれば数えます。
   CPU 時間のユーザー時間とシステム時間への分け方は近似です。Linux は、タスクをユーザーモードか
   カーネルモードで見つけたティックから比を取り、正確な実行時間に合わせて分けます
   （`cputime_adjust`）。`VIRT_CPU_ACCOUNTING_GEN` では、カーネルに入ってから出るまでの時間で
@@ -614,7 +614,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ソケット（`__sk_buff.sk`）とマップ自身のフィールド（`struct bpf_map`）、`fd_array` からの
   マップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
   コールバックも）、`may_goto`、間接ジャンプ、
-  オフセットの決まらないスタックへのポインタのうちヘルパーに渡すもの、アトミック演算に使うもの、
+  オフセットの決まらないスタックへのポインタのうちアトミック演算に使うもの、
   スピルの上に書くもの、条件ジャンプのある
   プログラムの
   `BPF_F_TEST_REG_INVARIANTS` です。後ろ向きの辺は Linux の行（"back-edge from insn %d to
@@ -915,8 +915,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux 7.0 と同じく `ENOMEM` です。Linux master の `io_uring_get_unmapped_area` は `EINVAL` を
   返します。テストを走らせるカーネルが追いつけば master に合わせます。
   報告する機能は Linux 7.0 のもの（`IORING_FEAT_NO_IOWAIT` まで）です。`IORING_RSRC_UPDATE_EXTENDED`
-  がないので、master の `IORING_FEAT_REGBUF_TYPES` は報告しません。疑似端末の読み出しは、パイプの読み出しのように
-  ファイルを待つのではなく、`io_uring_enter` の中で待ちます。
+  がないので、master の `IORING_FEAT_REGBUF_TYPES` は報告しません。
   読めないファイル（epoll のインスタンス、リング）は、Linux が先に準備を待つところで、すぐに
   `EINVAL` で失敗します。`IORING_ASYNC_CANCEL_OP` と `IORING_OP_LAST` 以降の操作を持つ
   `IORING_OP_ASYNC_CANCEL` は、差分テストを走らせるカーネルである Linux 7.0 と同じく要求を
@@ -1022,9 +1021,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ティックを数マイクロ秒動かします）、二つの読み取りは異なります。そのためネイティブでの
     実行との比較は、ホストが状態を変えない間だけ一致します。ホストのサンドボックスがその読み取りも
     拒む場合（`CAP_SYS_TIME` のない Docker の既定の seccomp プロファイル）、ネイティブの
-    `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。負の時計 ID で表す CPU 時計での `clock_settime` は、時刻を読まずに `EINVAL` を
-    返します。Linux は時刻を読み、タスクを探して `EPERM` を返します。補助の時計
-    （`CLOCK_AUX`）もありません。
+    `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。補助の
+    時計（`CLOCK_AUX`）はありません。
   - ホストの I/O ポートは使えません。レベル 0 を超える `iopl` と、ポートを使えるようにする
     `ioperm` は、`CAP_SYS_RAWIO` を持つ呼び出し元にも、ポートへのアクセスをロックダウンした
     カーネルと同じく `EPERM` を返します。ロックダウンのない Linux は許します。プロセス
@@ -1246,17 +1244,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux はアンマウントします。移動と `pivot_root` は
   ルートと作業ディレクトリーを一緒に動かしますが、開いたディスクリプタは、パスで行う
   こと（`fchdir`、そこからの探索）には開いたときのパスを使います。マウントは
-  マウントポイントのパスで持つので、名前の変更がディレクトリの下のマウントを動かすのは
-  呼び出し元の名前空間の中だけで、ほかの名前空間の写しは古いパスに残り、ほかの名前空間で
-  マウントポイントになっているディレクトリの `rmdir` はそのマウントを残します。Linux では
+  マウントポイントのパスで持つので、ほかの名前空間でマウントポイントになっている
+  ディレクトリの `rmdir` はそのマウントを残します。Linux では
   外れます。外したマウントの開いたファイルは使えますが、その中の作業ディレクトリや
   ディスクリプタはパスで使うので、もうそこにはたどり着きません。同じ理由で、上にマウントを
   重ねる前に入った作業ディレクトリや、ほかのマウントの下に移した（`MOVE_MOUNT_BENEATH`）
   マウントの中の作業ディレクトリからの探索は、上のマウントのファイルを見つけます。Linux は
   入ったときのマウントのファイルを見つけます。マウント ID は 21 からの
   空いているいちばん小さいもので、ルートの親は 1 と表示します。バインドマウントは
-  ソースをパスで持つので、ほかの名前空間での名前の変更では古いパスのままで、ソースを
-  消すと何も見えなくなります。Linux は消えた
+  ソースをパスで持つので、ソースを消すと何も見えなくなります。Linux は消えた
   ディレクトリを持ち続け、mountinfo に `//deleted` と付けます。ディスクリプタのマウント
   ID（`AT_EMPTY_PATH` 付きの `statx`、fdinfo）は、それを開いたパスから求めます。
   fanotify のマウントへのマーク（`FAN_MARK_MOUNT`）にとってのディスクリプタのイベントの
@@ -1314,7 +1310,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_RECVOPTS`、`IPV6_TCLASS`、UDP のものすべてなど）です。
+  オプション（`IP_RECVOPTS`、UDP のものすべてなど）です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK`、
@@ -1420,11 +1416,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引き直すとほかのホップに移ります（`ip6_ecmp_set_mp_hash`、`sk_rethink_txhash`）。
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
   ソケットは自分のフローラベルを設定できません（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
-  `ENOPROTOOPT`）。
-  まだ自分のポートのない接続は、
-  Linux と同じく乱数の
-  送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ
-  ものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
+  `ENOPROTOOPT`）。まだ自分のポートのない接続は、Linux と同じく乱数の送り元ポートを
+  ハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じものを使いますが、Linux の IPv4 は引き当てごとに新しく引きます（`ip_route_connect`、
   `ip_route_newports`）。IPv6 は経路を一度だけ引きます（`tcp_v6_connect`）。
   経路のない UDP の connect は、Linux master が "ipv6: fix device binding after failed
   datagram connect" からするように、ソケットのデバイスを元に戻します。その修正のない
@@ -1625,8 +1618,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   よらず、Linux の最大の 4194304 から始まります。ソケットの資格情報（`SCM_CREDENTIALS`、
   `SO_PEERCRED`）や fanotify のイベントが取っておいたタスクの番号は、入れ子の名前空間では、
   タスクがいなくなると 0 か、その後にその ID を持ったタスクの番号になります。Linux では
-  持っていた番号のままです。受け手の名前空間の外から積んだシグナル（`rt_sigqueueinfo`）は、`si_code`
-  によらず `si_pid` を 0 にします。名前空間のファイルは `NS_GET_*` の `ioctl` を持たず、
+  持っていた番号のままです。名前空間のファイルは `NS_GET_*` の `ioctl` を持たず、
   新しい名前空間の番号は、空いた番号を使い回す Linux のものとは違います。
 - **Linux と macOS 以外のホストでマウントしたディレクトリのファイル**：`SEEK_DATA`
   や `SEEK_HOLE` の `lseek` はファイル全体をデータとして扱います。Linux では穴を

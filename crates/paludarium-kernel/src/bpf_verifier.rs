@@ -63,8 +63,8 @@
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
 //!   back-edge (Linux takes a bounded loop from a privileged loader), a
-//!   stack's pointer with a variable offset passed to a helper, used by
-//!   an atomic operation or stored through over a spill, and
+//!   stack's pointer with a variable offset used by an atomic operation
+//!   or stored through over a spill, and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -2062,32 +2062,7 @@ impl Walk {
                         );
                     }
                 }
-                let what = if value.is_some() {
-                    " write to"
-                } else {
-                    " read from"
-                };
-                // check_stack_access_within_bounds.
-                let (smin, smax) = var.signed();
-                if smax >= MAX_VAR_OFF || smin <= -MAX_VAR_OFF {
-                    return refuse(
-                        EACCES,
-                        format!("invalid unbounded variable-offset{what} stack R{ptr}"),
-                    );
-                }
-                let (least, end) = (smin + total, smax + total + bytes);
-                let invalid = || {
-                    format!(
-                        "invalid variable-offset{what} stack R{ptr} var_off={} off={total} size={bytes}",
-                        tnum(var)
-                    )
-                };
-                if !(-MAX_STACK..=-1).contains(&least) {
-                    return refuse(EACCES, invalid());
-                }
-                if end > 0 {
-                    return refuse(Errno::EINVAL, invalid());
-                }
+                let (least, end) = var_stack_bounds(ptr, var, total, bytes, value.is_some())?;
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -least);
                 match value {
@@ -2303,18 +2278,22 @@ impl Walk {
     }
 
     /// `check_helper_mem_access` of a helper's argument in `r`, which
-    /// reads `bytes`: a fixed place on the stack, or in a map's value.
+    /// reads `bytes`: on the stack, or in a map's value.
     fn helper_read(&mut self, s: &mut State, r: u8, bytes: u32) -> Checked<()> {
         read_ok(s, r)?;
         let bytes = i64::from(bytes);
         match s.regs[usize::from(r)] {
-            Reg::Ptr(Ptr::Stack(_, var), _) if var.known().is_none() => {
-                gap("helpers' stack arguments at a variable offset")
+            // check_stack_range_initialized: a privileged loader may pass
+            // bytes it never wrote, and spills, at any offset the pointer
+            // may have.
+            Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
+                let (least, _) = var_stack_bounds(r, var, i64::from(base), bytes, false)?;
+                let subprog = s.stack_of(frame).1;
+                self.deepen(subprog, -least);
+                Ok(())
             }
             Reg::Ptr(Ptr::Stack(frame, var), base) => {
                 let base = i64::from(base) + var.known().unwrap_or(0) as i64;
-                // check_stack_range_initialized: a privileged loader may
-                // pass bytes it never wrote.
                 if !(-MAX_STACK..=-1).contains(&base) {
                     return refuse(
                         EACCES,
@@ -2500,8 +2479,15 @@ impl Walk {
         let len = len as i64;
         // check_helper_mem_access of a write.
         let written = match to {
-            Reg::Ptr(Ptr::Stack(_, var), _) if var.known().is_none() => {
-                return gap("helpers' stack arguments at a variable offset");
+            // A variable offset drops the raw mode: each byte the helper
+            // may write is checked as one it reads, and is left one the
+            // program does not know (clobber).
+            Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
+                let (least, end) = var_stack_bounds(3, var, i64::from(base), len, true)?;
+                let (stack, subprog) = s.stack_of(frame);
+                self.deepen(subprog, -least);
+                stack_clobber(stack, least, end);
+                None
             }
             Reg::Ptr(Ptr::Stack(frame, var), base) => {
                 // check_stack_access_within_bounds.
@@ -2974,6 +2960,58 @@ fn tnum(var: Scalar) -> String {
             let (known, unknown) = var.bits();
             format!("({known:#x}; {unknown:#x})")
         }
+    }
+}
+
+/// `check_stack_access_within_bounds` of `bytes` at the pointer in `ptr`
+/// plus `total`, moved by `var`, which the verifier does not know: the
+/// bytes from its least offset to past its greatest, which must be in the
+/// stack. `write` says what the lines call the access.
+fn var_stack_bounds(
+    ptr: u8,
+    var: Scalar,
+    total: i64,
+    bytes: i64,
+    write: bool,
+) -> Checked<(i64, i64)> {
+    let what = if write { " write to" } else { " read from" };
+    let (smin, smax) = var.signed();
+    if smax >= MAX_VAR_OFF || smin <= -MAX_VAR_OFF {
+        return refuse(
+            EACCES,
+            format!("invalid unbounded variable-offset{what} stack R{ptr}"),
+        );
+    }
+    let (least, end) = (smin + total, smax + total + bytes);
+    let invalid = || {
+        format!(
+            "invalid variable-offset{what} stack R{ptr} var_off={} off={total} size={bytes}",
+            tnum(var)
+        )
+    };
+    if !(-MAX_STACK..=-1).contains(&least) {
+        return refuse(EACCES, invalid());
+    }
+    if end > 0 {
+        return refuse(Errno::EINVAL, invalid());
+    }
+    Ok((least, end))
+}
+
+/// `check_stack_range_initialized`'s clobber of the bytes from `least` to
+/// `end`, which a helper may write at a variable offset: each is left a
+/// byte the program does not know (`STACK_MISC`), and a spill any of them
+/// touches is scrubbed whole, as 7.0 does. Master scrubs a narrower spill
+/// only where its `STACK_SPILL` bytes are touched, and keeps it otherwise;
+/// as where the two decide differently, it does as the one that knows
+/// less.
+fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
+    for at in least..end {
+        let slot = &mut stack[((-at - 1) / 8) as usize];
+        *slot = match *slot {
+            Slot::Bytes(zeros) => Slot::Bytes(zeros & !slot_byte(at)),
+            Slot::Spill(_) | Slot::Narrow { .. } => Slot::Bytes(0),
+        };
     }
 }
 
@@ -7827,24 +7865,8 @@ mod tests {
             refused(&sub),
             eacces("R6 subtraction from stack pointer prohibited")
         );
-        // What is not verified yet: a helper's argument, an atomic
-        // operation, and a store over a spill.
-        let key = moved(
-            -16,
-            &[and(7)],
-            &[
-                mov_reg(2, 6),
-                i(0x18, 1, 1, 0, 3),
-                i(0, 0, 0, 0, 0),
-                call(1),
-                mov(0, 0),
-                exit(),
-            ],
-        );
-        assert_eq!(
-            refused(&key),
-            gap("helpers' stack arguments at a variable offset")
-        );
+        // What is not verified yet: an atomic operation, and a store over
+        // a spill.
         let atomic = moved(
             -16,
             &[and(8)],
@@ -7867,6 +7889,119 @@ mod tests {
         assert_eq!(
             refused(&over),
             gap("stores at a variable offset over a spilled register")
+        );
+    }
+
+    #[test]
+    fn a_stack_s_pointer_at_a_variable_offset_goes_to_a_helper() {
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        let eacces = |line: &str| (EACCES, line.to_string());
+        // r6 = fp + `fixed` + a random number and `mask`; a lookup of the
+        // key at r6 in the map of `fd`; then `then`.
+        let lookup = |fixed: i32, mask: i32, fd: i32, then: &[Insn]| {
+            let mut p = vec![
+                mov_reg(6, 10),
+                i(0x07, 6, 0, 0, fixed),
+                call(7),
+                i(0x57, 0, 0, 0, mask),
+                i(0x0f, 6, 0, 0, 0),
+                mov_reg(2, 6),
+            ];
+            p.extend(ld_map(1, fd));
+            p.push(call(1));
+            p.extend_from_slice(then);
+            p
+        };
+        let done = [mov(0, 0), exit()];
+        // Every byte the key may take is read, from anything a privileged
+        // loader may pass.
+        ok(&lookup(-16, 7, 4, &done));
+        let (_, depth) = rewritten(&lookup(-40, 7, 4, &done), Options::default());
+        assert_eq!(depth[0], 40);
+        // The verifier knows no key at a variable offset
+        // (get_constant_map_key), so even a lookup in an array of keys all
+        // 0 may give NULL.
+        let mut zeros = vec![i(0x7a, 10, 0, -16, 0), i(0x7a, 10, 0, -8, 0)];
+        zeros.extend(lookup(-16, 4, 10, &[ldx(size::DW, 0, 0, 0), exit()]));
+        assert_eq!(
+            refused(&zeros),
+            eacces("R0 invalid mem access 'map_value_or_null'")
+        );
+        // check_stack_access_within_bounds of every offset it may have.
+        assert_eq!(
+            refused(&lookup(-8, 7, 4, &done)),
+            einval("invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-8 size=8")
+        );
+        assert_eq!(
+            refused(&lookup(-516, 7, 4, &done)),
+            eacces("invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-516 size=8")
+        );
+        let mut unbounded = lookup(-16, 7, 4, &done);
+        unbounded[3] = i(0xbc, 0, 0, 0, 0);
+        assert_eq!(
+            refused(&unbounded),
+            eacces("invalid unbounded variable-offset read from stack R2")
+        );
+
+        // bpf_skb_load_bytes(ctx, 0, fp + `fixed` + a random number and
+        // `mask`, 1) after `before`, then `then`; R7 keeps the context.
+        let load = |before: &[Insn], fixed: i32, mask: i32, then: &[Insn]| {
+            let mut p = vec![mov_reg(7, 1)];
+            p.extend_from_slice(before);
+            p.extend([
+                mov_reg(6, 10),
+                i(0x07, 6, 0, 0, fixed),
+                call(7),
+                i(0x57, 0, 0, 0, mask),
+                i(0x0f, 6, 0, 0, 0),
+                mov_reg(1, 7),
+                mov(2, 0),
+                mov_reg(3, 6),
+                mov(4, 1),
+                call(26),
+            ]);
+            p.extend_from_slice(then);
+            p
+        };
+        ok(&load(&[], -16, 7, &done));
+        // Each byte the helper may write is one the program does not know
+        // after the call: the zeros at fp-15 to fp-13 are gone, the one at
+        // fp-12 is not.
+        let zeros: Vec<Insn> = (-15..=-12).map(|off| i(0x72, 10, 0, off, 0)).collect();
+        let zero_at = |off| {
+            [
+                ldx(size::B, 0, 10, off),
+                i(0x55, 0, 0, 2, 0),
+                mov(0, 0),
+                exit(),
+                ldx(size::DW, 0, 9, 0),
+                exit(),
+            ]
+        };
+        ok(&load(&zeros, -16, 3, &zero_at(-12)));
+        assert_eq!(
+            refused(&load(&zeros, -16, 3, &zero_at(-13))),
+            eacces("R9 !read_ok")
+        );
+        // A spill any of them touches is scrubbed whole: the context
+        // spilled at fp-16 comes back a scalar, and one at fp-24 stays.
+        let spill = |at: i16| {
+            load(
+                &[stx_dw(10, 7, at)],
+                -16,
+                7,
+                &[ldx(size::DW, 1, 10, at), ldx(size::W, 0, 1, 0), exit()],
+            )
+        };
+        ok(&spill(-24));
+        assert_eq!(
+            refused(&spill(-16)),
+            eacces("R1 invalid mem access 'scalar'")
+        );
+        // The bounds are checked as a write's.
+        assert_eq!(
+            refused(&load(&[], -4, 7, &done)),
+            einval("invalid variable-offset write to stack R3 var_off=(0x0; 0x7) off=-4 size=1")
         );
     }
 

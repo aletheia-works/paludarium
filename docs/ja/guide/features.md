@@ -1848,7 +1848,13 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - ファイルを待つことになる転送は、Linux の `io_arm_poll_handler` と同じく待ちます。読むものの
   ないパイプ、ソケット、eventfd の読み出しと、いっぱいのパイプへの書き込みで、`O_NONBLOCK`
-  でも同じです。`RWF_NOWAIT` なら代わりに `EAGAIN` で終わります。リンクの残りはそれを待ちます。
+  でも同じです。`RWF_NOWAIT` なら代わりに `EAGAIN` で終わります。`FMODE_NOWAIT` を持たない
+  疑似端末は先にポーリングされ、端末の準備ができていなければ読み書きは待ちます
+  （`io_file_supports_nowait`）。カノニカルモードの読み出しは 1 行そろうまで待ちます。
+  ポーリングがエラーかハングアップだけを返すときは転送を進めるので、スレーブが閉じた後の
+  マスターの読み出しは `EIO` で終わります。
+  `O_NONBLOCK` でも待つのは変わらず（`io_file_get_flags`）、`RWF_NOWAIT` は `EOPNOTSUPP` です。
+  待つ転送のリンクの残りはそれを待ちます。
   どの転送でも、求めたより少ないバイトしか動かさなければ、完了はその数でもリンクを失敗させます
   （`__io_complete_rw_common`）。
   - ファイルの準備ができると、要求は投入したスレッドのタスクワークとしてもう一度実行されます
@@ -4725,7 +4731,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   動かしたバイト数、`syscr` と `syscw` はその呼び出しの数です。Linux の `vfs_read`、
   `do_readv`、`do_preadv` がそれぞれ決めるとおり、ファイル自身の読み書きで失敗した
   呼び出しは数え、その前に断られたものは数えません（`readv` は不正なディスクリプタも
-  数え、`pread64` は位置のないファイルを数えません）。`splice`、`tee`、`vmsplice`、
+  数え、`pread64` は位置のないファイルを数えません。`EFAULT` は、`access_ok` と同じく
+  ユーザーのメモリーの外のバッファーのときだけ前に断られ、ユーザーのメモリーのページで
+  フォルトするコピーはファイルの読み書きの中で失敗します）。`splice`、`tee`、`vmsplice`、
   `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
   ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
   スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、
@@ -4925,8 +4933,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ポーリングが、`POLLOUT` のない `POLLIN`、`POLLRDNORM`、`POLLERR`、`POLLPRI` を返します。
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
 
-- `/proc/sys/vm` にあるのは `drop_caches`、`max_map_count`、`mmap_min_addr`、
-  `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
+- `/proc/sys/vm` にあるのは `admin_reserve_kbytes`、`drop_caches`、`max_map_count`、`mmap_min_addr`、
+  `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd`、
+  `user_reserve_kbytes` だけなので、ほかの `vm` の sysctl もある Linux とは一覧が
   違います。`mmap_min_addr` はマシン全体のもので、最初は 65536、root のモード 0644 の
   ファイルです。`unsigned long` を受け取り（`proc_doulongvec_minmax`、`-` は `EINVAL`）、
   `mmap_min_addr_handler` と同じく、`CAP_SYS_RAWIO` のない書き手は書けません（何より先に
@@ -4952,8 +4961,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   オーバーコミットに勘定するものは、Linux の `__vm_enough_memory` と同じく縛ります。
   1 では何でも通し、0 ではメモリー（4 GiB。スワップはありません）より多いページの要求を
   一つでも断り、2 では勘定したページ（`Committed_AS`）がコミットの上限から予約を引いた
-  ものを下回るものだけを通します。予約は `CAP_SYS_ADMIN` がなければ 8 MiB と、プロセスの
-  ページの 32 分の 1 と 128 MiB の小さいほうです。断った要求は `ENOMEM` で、何も変えません。
+  ものを下回るものだけを通します。予約は `CAP_SYS_ADMIN` がなければ `admin_reserve_kbytes` と、
+  プロセスのページの 32 分の 1 と `user_reserve_kbytes` の小さいほうです。断った要求は `ENOMEM` で、
+  何も変えません。
   書き込めるプライベートなメモリーは、`mmap` が作るとき（固定のマッピングは、置き換える
   勘定済みのページを引きます）、`mprotect` が書き込めるようにするとき（VMA ごとで、断った
   VMA より前のものは新しい保護のままです）、ブレークが伸びるとき（`brk` は元のまま）、
@@ -4971,6 +4981,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `/proc/meminfo` は `CommitLimit` として示します。`overcommit_kbytes` が 0 でなければそれを
   ページに切り捨てたもの、0 ならメモリーのページ数の `overcommit_ratio` / 100 です（負の
   ratio は Linux の `unsigned long` と同じく折り返します）。足すスワップはありません。
+  `user_reserve_kbytes`（初めは 131072）と `admin_reserve_kbytes`（初めは 8192）もマシンのもので、
+  root のモード 0644 のファイルです。`unsigned long` なら何でも受け付けます
+  （`proc_doulongvec_minmax`、`-` は `EINVAL`）。初めの値は、Linux の `init_user_reserve` と
+  `init_admin_reserve` がすべて空いた 4 GiB に決めるもの、その 32 分の 1 で、上限は 128 MiB と
+  8 MiB です。厳密なオーバーコミットは、これをページに切り捨てて使います。
   `unprivileged_userfaultfd` は
   マシンのもので、初めは 0、root のモード 0644 のファイルで、書くために開けるのは root
   だけです。0 か 1 を受け付けます（`proc_dointvec_minmax`、ほかは `EINVAL`）。Linux の `fs/drop_caches.c` と同じく、このファイルは root の
@@ -5687,7 +5702,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   見る前に構造体を読みます（ほかの時計は `EOPNOTSUPP`、知らない時計は `EINVAL`）。
   `settimeofday` と `clock_settime`（`CLOCK_REALTIME` だけで、ほかは `EINVAL`）は、Linux と
   同じく時刻を確かめ（`KTIME_MAX` の 30 年前より先は `EINVAL`）、そのうえで `EPERM` を
-  返します。
+  返します。CPU 時計（負の時計 ID）での `clock_settime` は、まず時刻を読み（`EFAULT`）、
+  時計が表すタスクを探して（なければ `EINVAL`）、CPU 時計は設定できないので `EPERM` を
+  返します。動的な時計（`CLOCKFD`）では時刻を読んでから `EINVAL` を返します。ここには
+  動的な時計のファイルがないためです。
 
 - `sysinfo` は、空きが 4 GiB でスワップのない固定のメモリを返し、ホストのメモリは
   見せません。起動からの時間は単調時計の値で、Linux と同じく秒単位に切り上げます。
@@ -6246,8 +6264,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   そうしたロードは、どのバイトも 0 なら 0、そうでなければわからない値です。master はここで
   スピルした 0 もゼロとして扱いますが、7.0 は扱いません。検証器は断るほうのカーネルである 7.0 に
   合わせます。スタックの深さは最小のバイトまでです。master はレジスタとオフセットと大きさを
-  別の言い方で示します。そうしたポインタをヘルパーに渡すこと、アトミック演算に使うこと、
-  スピルの上に書くことはまだ検証しません。
+  別の言い方で示します。そうしたポインタは、マップのヘルパーのキーや値として、また
+  `bpf_skb_load_bytes` が書き込む先としてヘルパーに渡せます。ヘルパーが届きうるどのバイトにも
+  同じ範囲の検査をします（検証器が知らない長さなら、その最大値で確かめます）。このとき検証器は
+  そこにあるキーを知らないので、配列の検索も NULL を返しうるとみます。ヘルパーの書き込みは、
+  届きうるどのバイトも検証器の知らないものにし、そのどれかが触れるスピルを値のわからない
+  スカラーにします。master はスピルしたバイトに触れない狭いスピルを残しますが、検証器は
+  知ることの少ない 7.0 に合わせます。そうしたポインタをアトミック演算に使うこと、スピルの上に
+  書くことはまだ検証しません。
 
 - `BPF_ATOMIC` の読み出し・変更・書き込みの演算は、スタックかマップの値の 4 バイトか
   8 バイトを一度に変えます。確かめ方は Linux の `check_atomic` と同じです。加算、OR、AND、
@@ -6425,7 +6449,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     なければ `net.ipv4.ip_default_ttl` の TTL と、接続したソケットなら `connect` が決める乱数から
     続く ID（ほかは乱数）が入ります。IPv6 のヘッダには `IPV6_UNICAST_HOPS`、なければ経路の
     `hoplimit` のメトリック、それもなければ出ていくデバイスの `hop_limit` のホップ限度（グループへの
-    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）と、`net.ipv6.auto_flowlabels` とソケットの `IPV6_AUTOFLOWLABEL` が付けるときはデータグラムのハッシュから作る自動の
+    データグラムは経路によらず `IP_MULTICAST_TTL` か `IPV6_MULTICAST_HOPS`）、`IPV6_TCLASS` の
+    トラフィッククラスと、`net.ipv6.auto_flowlabels` とソケットの `IPV6_AUTOFLOWLABEL` が付けるときはデータグラムのハッシュから作る自動の
     フローラベルが入ります。フィルターから見た TCP のセグメントのものは 64 です。UDP のチェックサムは、
     残りをデバイスが計算する擬似ヘッダの分だけ（`CHECKSUM_PARTIAL`）で、フラグメントに
     分けて送るデータグラムでは全体のものです。
@@ -6540,7 +6565,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `struct signalfd_siginfo` を返し（1 つも入らなければ `EINVAL`）、それぞれに
   Linux がシグナルの種類ごとに写す欄を入れます。`kill` と `sigqueue` なら送り手の
   プロセスとユーザー（と値）、`SIGCHLD` なら子のプロセス・状態・CPU 時間、タイマー
-  なら ID・オーバーラン・値、フォールトならアドレスです。非ブロッキングでなければ
+  なら ID・オーバーラン・値、フォールトならアドレス、ポーリングなら帯域と
+  ディスクリプタです。シグナル自身に意味のない 1 から `NSIGPOLL`（6）までの
+  コード（コード 1 でキューに入れた `SIGUSR1` など）も、Linux の
+  `siginfo_layout` と同じくポーリングとして読みます。非ブロッキングでなければ
   最初の 1 つを待ち、配送できるシグナルが来るとその待ちは終わります（`EINTR` で、
   `SA_RESTART` なら再開します）。`poll`・`select`・`epoll` は、呼んだスレッドに
   マスクのシグナルが保留されている間、Linux と同じく読めると見ます。そのため
@@ -6920,7 +6948,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   リアルタイムシグナルは送った数だけ届きます。Linux と同じく、カーネルや `kill`、
   `tkill` が付ける `si_code` を付けられるのは、自分自身に送るスレッドだけです（相手を
   探す前に `EPERM`）。Linux が形を知らない `si_code` では、siginfo の残りを 0 にして
-  おく必要があります（`E2BIG`）。
+  おく必要があります（`E2BIG`）。受け手の PID 名前空間の外からは、送り手を表す形の
+  siginfo（`SI_QUEUE` など、プロセスが付けるコード）は `si_pid` を 0 にし、強制して
+  送ります。そのため SIGKILL や SIGSTOP は入れ子の init に届きます。POSIX タイマーの
+  もの（`SI_TIMER`）や `SI_SIGIO` のものは、そこにほかのフィールドを持つので、その
+  バイトをそのまま残し、強制しません。そのため init はその SIGKILL を捨てます。
 
 - 資源の上限は Linux の既定値（`RLIMIT_NOFILE` は 1024／4096、`RLIMIT_STACK` は
   8 MiB／無制限など）から始まり、`fork` で受け継がれ、読み書きできます。ハードの
@@ -7081,12 +7113,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_MINHOPCOUNT`、
-    `IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
-    （`do_ipv6_getsockopt`）。`IP_MINTTL` は 0 から 255 を 1 バイトでも、`IPV6_MINHOPCOUNT` は
+    （`do_ipv6_getsockopt`）。`IPV6_TCLASS` は `int` で -1（0 になります）から 255 を取り、
+    それより少ないバイトは `EINVAL` で、TCP は自分の ECN の 2 ビットを残します。IPv6 の
+    ソケットのデータグラムとセグメントはそれを伴い、`sock_diag` もそれを示します
+    （`INET_DIAG_TCLASS`）。`IP_MINTTL` は 0 から 255 を 1 バイトでも、`IPV6_MINHOPCOUNT` は
     `int` で 0 から 255 を取ります。TCP のソケットは、それより低い TTL の、IPv6 のものはそれより
     低いホップ限度のセグメントを捨てます（`tcp_v4_rcv`、`tcp_v6_rcv`）。IPv6 のソケットの IPv4 の
     接続は `IP_MINTTL` に従います。リスナーはそうした SYN を、クライアントはそうした SYN-ACK を

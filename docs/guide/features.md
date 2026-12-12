@@ -2129,10 +2129,16 @@ kernel.
 - A transfer that would wait for its file waits, as Linux's
   `io_arm_poll_handler` makes it: a read of a pipe, a socket or an eventfd
   with nothing to read, or a write to a full pipe, even with `O_NONBLOCK`.
-  `RWF_NOWAIT` ends it with `EAGAIN` instead. The rest of its link waits
-  for it. As with any transfer, one that moves fewer bytes than it asked
-  for fails its link (`__io_complete_rw_common`), though its completion
-  has the count.
+  `RWF_NOWAIT` ends it with `EAGAIN` instead. A pseudo-terminal, which has
+  no `FMODE_NOWAIT`, is polled first, and its read or write waits unless
+  the terminal is ready (`io_file_supports_nowait`): a canonical read waits
+  for a whole line. A poll that reports only an error or a hang-up lets
+  the transfer go on, so a master's read after its slave closed ends with
+  `EIO`. `O_NONBLOCK` does not stop it from waiting (`io_file_get_flags`),
+  and `RWF_NOWAIT` is `EOPNOTSUPP`. The rest of a waiting transfer's link
+  waits for it. As with any transfer, one that moves fewer bytes than it
+  asked for fails its link (`__io_complete_rw_common`), though its
+  completion has the count.
   - Once the file is ready, the request runs again as task work of the
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
@@ -5595,7 +5601,9 @@ kernel.
   `syscr` and `syscw`, how many of them ran: a call that failed in the
   file's own read or write counts, one refused before it does not, as
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
-  counts even a bad descriptor, `pread64` not a file without a position).
+  counts even a bad descriptor, `pread64` not a file without a position;
+  `EFAULT` is refused before it only for a buffer outside user memory, as
+  `access_ok`, and a copy that faults in a page of user memory fails in it).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
   count nothing, as on Linux. Exec's own reads of the files it runs count
   for the thread that ran it, each as Linux's `kernel_read` counts one: the
@@ -5831,9 +5839,9 @@ kernel.
   `POLLRDNORM`, `POLLERR` and `POLLPRI` and no `POLLOUT`. A `dup` and a child
   share what it has seen, and a poll of an epoll that watches it is one too.
 
-- `/proc/sys/vm` has `drop_caches`, `max_map_count`, `mmap_min_addr`,
-  `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio` and
-  `unprivileged_userfaultfd` alone, so its listing differs from Linux's,
+- `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
+  `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,
+  `unprivileged_userfaultfd` and `user_reserve_kbytes` alone, so its listing differs from Linux's,
   which has the rest of the `vm` sysctls too. `mmap_min_addr` is the
   machine's, 65536 at first, root's of mode 0644: an `unsigned long`
   (`proc_doulongvec_minmax`, `EINVAL` for a `-`), which a writer without
@@ -5863,9 +5871,9 @@ kernel.
   `do_mmap` has it. It bounds what is charged against overcommit, as
   Linux's `__vm_enough_memory` decides: at 1 anything; at 0 no one request
   of more pages than memory (4 GiB, with no swap); at 2 only what keeps the
-  pages charged (`Committed_AS`) below the commit limit, less 8 MiB
-  without `CAP_SYS_ADMIN` and less the smaller of a 32nd of the process's
-  pages and 128 MiB, the reserves. A request refused is `ENOMEM` and
+  pages charged (`Committed_AS`) below the commit limit, less the reserves:
+  `admin_reserve_kbytes` without `CAP_SYS_ADMIN`, and the smaller of a 32nd
+  of the process's pages and `user_reserve_kbytes`. A request refused is `ENOMEM` and
   changes nothing. Private memory that may be written is charged when
   `mmap` makes it, less the charged pages a fixed mapping replaces, when
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
@@ -5886,7 +5894,12 @@ kernel.
   `/proc/meminfo` shows as `CommitLimit`: `overcommit_kbytes` cut to pages
   while it is not 0, else `overcommit_ratio` hundredths of memory in pages
   (a negative ratio wraps, as Linux's `unsigned long` does), with no swap
-  to add. `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
+  to add. `user_reserve_kbytes` (131072 at first) and `admin_reserve_kbytes`
+  (8192) are the machine's too, root's of mode 0644, any `unsigned long`
+  (`proc_doulongvec_minmax`, `EINVAL` for a `-`), at first what Linux's
+  `init_user_reserve` and `init_admin_reserve` give 4 GiB all free: a 32nd
+  of it, up to 128 MiB and 8 MiB. Strict overcommit reads them cut to
+  pages. `unprivileged_userfaultfd` is the machine's, 0 at first, root's of
   mode 0644, which only root opens to write, and takes 0 or 1
   (`proc_dointvec_minmax`, else `EINVAL`). As Linux's
   `fs/drop_caches.c` has it, the file is root's, of mode 0200: no one may
@@ -6738,7 +6751,11 @@ kernel.
   clocks give `EOPNOTSUPP`, or `EINVAL` for unknown ones). `settimeofday` and
   `clock_settime` (only on `CLOCK_REALTIME`, or `EINVAL`) check the time as
   Linux does, `EINVAL` past 30 years short of `KTIME_MAX`, and then give
-  `EPERM`.
+  `EPERM`. On a CPU clock (a negative clock ID) `clock_settime` reads the
+  time first (`EFAULT`), then looks for the task the clock names (`EINVAL`
+  when there is none) and gives `EPERM`, as no CPU clock can be set; a
+  dynamic clock (`CLOCKFD`) reads the time and gives `EINVAL`, as no file
+  here is one.
 
 - `sysinfo` reports a fixed 4 GiB of free memory and no swap, without
   revealing the host's; the uptime is the monotonic clock's, rounded up to
@@ -7409,8 +7426,17 @@ kernel.
   unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
   does not; the verifier does as 7.0, the kernel that refuses. The stack
   is as deep as the least byte. Master names the register, offset and
-  size in other words. Such a pointer passed to a helper, used by an
-  atomic operation, or stored through over a spill is not verified yet.
+  size in other words. Such a pointer may be passed to a helper as the
+  map helpers' key or value or as where `bpf_skb_load_bytes` writes, with
+  the same bounds of each byte the helper may reach (the length's
+  greatest, for a length the verifier does not know). The verifier then
+  knows no key there, so even a lookup in an array may give NULL, and
+  the helper's writes leave every byte they may reach one the verifier
+  does not know, and a spill any of them touches a scalar it does not
+  know; master keeps a narrower spill whose spilled bytes are not
+  touched, and the verifier does as 7.0, which knows less. Such a pointer
+  used by an atomic operation, or stored through over a spill, is not
+  verified yet.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks
@@ -7447,8 +7473,9 @@ kernel.
   checks of a value's pointer, but no access or helper then takes it
   ("variable ctx access var_off=%s disallowed", `EACCES`). 7.0 checks the
   fixed offset before the variable one, and master the variable one
-  first, so their lines may differ; the verifier prints 7.0's. An instruction that loads or stores through the context
-  on one path may not through another pointer on another ("same insn
+  first, so their lines may differ; the verifier prints 7.0's. An
+  instruction that loads or stores through the context on one path may
+  not through another pointer on another ("same insn
   cannot be used with different pointers", `EINVAL`). Besides the map
   helpers, a program may call `bpf_skb_load_bytes` and
   `bpf_skb_load_bytes_relative`, with the context, an offset, a buffer on
@@ -7630,7 +7657,8 @@ kernel.
     random one); the IPv6 header the hop limit of `IPV6_UNICAST_HOPS`, else
     of its route's `hoplimit` metric, else its output device's
     `hop_limit` (a datagram to a group takes `IP_MULTICAST_TTL` or
-    `IPV6_MULTICAST_HOPS`, whatever its route), and the
+    `IPV6_MULTICAST_HOPS`, whatever its route), the traffic class of
+    `IPV6_TCLASS`, and the
     auto flow label of the datagram's hash, where `net.ipv6.auto_flowlabels`
     and the socket's `IPV6_AUTOFLOWLABEL` give one. A TCP segment's, as a filter sees it, is 64. The UDP
     checksum is the pseudo-header's, as the device takes the rest (`CHECKSUM_PARTIAL`), or the whole one for a datagram
@@ -7784,7 +7812,10 @@ kernel.
   each with the fields Linux copies for that kind of signal: the sender's
   process and user for `kill` and `sigqueue` (with the value), the child's
   process, status and CPU time for `SIGCHLD`, a timer's ID, overrun and
-  value, and a fault's address. It waits for the first unless the file is
+  value, a fault's address, and the band and descriptor of a poll, which
+  is also what Linux's `siginfo_layout` makes of a code from 1 to
+  `NSIGPOLL` (6) that the signal has no meaning of its own for, such as a
+  `SIGUSR1` queued with code 1. It waits for the first unless the file is
   non-blocking, and a signal that can be delivered ends the wait (`EINTR`,
   which `SA_RESTART` restarts). `poll`, `select` and `epoll` see the file
   readable while one of its signals is pending for the calling thread, as
@@ -8215,7 +8246,12 @@ kernel.
   thread signalling itself may give a `si_code` that the kernel, `kill` or
   `tkill` would give (`EPERM`, checked before the target), and a `si_code`
   whose layout Linux does not know must leave the rest of the siginfo zero
-  (`E2BIG`).
+  (`E2BIG`). From outside the receiver's PID namespace, a siginfo whose
+  layout names the sender (`SI_QUEUE` and the other codes a process gives)
+  has its `si_pid` cleared, and is forced, so its SIGKILL or SIGSTOP
+  reaches a nested init; a POSIX timer's (`SI_TIMER`) or `SI_SIGIO`'s,
+  which hold other fields there, keeps those bytes and is not forced, so
+  the init drops its SIGKILL.
 
 - Resource limits start at Linux's defaults (`RLIMIT_NOFILE` 1024/4096,
   `RLIMIT_STACK` 8 MiB/unlimited, ...), are inherited on `fork` and can be
@@ -8393,7 +8429,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
-    `IPV6_MINHOPCOUNT`,
+    `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
     `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
     defaults and range
@@ -8401,14 +8437,17 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
     `hoplimit` metric, or else the `hop_limit` of its device, and else
-    `all`'s (`do_ipv6_getsockopt`). `IP_MINTTL` takes 0 to 255, of one
-    byte too, and `IPV6_MINHOPCOUNT` 0 to 255 of an `int`: a TCP socket
-    drops the segments that come to it with a lower TTL, or an IPv6 one
-    with a lower hop limit (`tcp_v4_rcv`, `tcp_v6_rcv`), an IPv6 socket's
-    IPv4 connections by `IP_MINTTL`. A listener drops such a SYN and a
-    client such a SYN-ACK, so the connection waits as the SYN is sent
-    again; a connected socket drops data and acknowledgements alike, which
-    come again once it takes them. As in Linux 7.0, the last
+    `all`'s (`do_ipv6_getsockopt`); `IPV6_TCLASS` takes -1 (which is 0)
+    to 255 of an `int`, `EINVAL` for fewer bytes, and TCP keeps its own
+    two bits of ECN; an IPv6 socket's datagrams and segments go with it,
+    as `sock_diag` shows it (`INET_DIAG_TCLASS`). `IP_MINTTL` takes 0 to
+    255, of one byte too, and `IPV6_MINHOPCOUNT` 0 to 255 of an `int`: a
+    TCP socket drops the segments that come to it with a lower TTL, or an
+    IPv6 one with a lower hop limit (`tcp_v4_rcv`, `tcp_v6_rcv`), an IPv6
+    socket's IPv4 connections by `IP_MINTTL`. A listener drops such a SYN
+    and a client such a SYN-ACK, so the connection waits as the SYN is
+    sent again; a connected socket drops data and acknowledgements alike,
+    which come again once it takes them. As in Linux 7.0, the last
     acknowledgement of a handshake is taken whatever its TTL; later
     kernels check the listener's. An accepted socket has its listener's.
     A segment goes with its socket's `IP_TTL` or `IPV6_UNICAST_HOPS`, else

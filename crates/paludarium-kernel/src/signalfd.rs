@@ -321,13 +321,15 @@ fn layout(number: i32, code: i32) -> Layout {
     const SI_TIMER: i32 = -2;
     const SI_SIGIO: i32 = -5;
     if code > SI_USER && code < SI_KERNEL {
-        // The signals whose codes Linux defines, with the highest of them.
+        // The signals whose codes Linux defines, with the highest of them
+        // (as in `processes::known_layout`); any other code up to NSIGPOLL,
+        // on any signal, is a poll's.
         match (number, code) {
             (7, 4 | 5) => Layout::MemoryError,
             (4, ..=11) | (8, ..=15) | (11, ..=10) | (7, ..=5) | (5, ..=6) => Layout::Fault,
             (17, ..=6) => Layout::Child,
-            (29, ..=6) => Layout::Poll,
             (31, ..=2) => Layout::Sys,
+            (_, ..=6) => Layout::Poll,
             _ => Layout::Kill,
         }
     } else if code == SI_TIMER {
@@ -491,6 +493,30 @@ mod tests {
         assert_eq!((field(&poll, 28), field(&poll, 20)), (1, 4));
         let kernel = siginfo(&info(11, 0x80, &[(16, 5)]));
         assert_eq!(field(&kernel, 72), 0);
+    }
+    #[test]
+    fn codes_up_to_nsigpoll_without_their_own_meaning_are_poll_records() {
+        // SIGUSR1, a real-time signal, SIGBUS past BUS_MCEERR_AO and SIGSYS
+        // past SYS_SECCOMP: codes 1 to NSIGPOLL read si_band and si_fd.
+        for (number, code) in [(10, 1), (10, 6), (40, 3), (7, 6), (31, 3)] {
+            let record = siginfo(&info(number, code, &[(16, 9), (20, 1000), (24, 4)]));
+            assert_eq!(
+                (
+                    field(&record, 12),
+                    field(&record, 16),
+                    field(&record, 28),
+                    field(&record, 20),
+                ),
+                (0, 0, 9, 4),
+                "signal {number} code {code}"
+            );
+        }
+        // Past NSIGPOLL they are a kill's record.
+        let kill = siginfo(&info(10, 7, &[(16, 9), (20, 1000)]));
+        assert_eq!(
+            (field(&kill, 12), field(&kill, 16), field(&kill, 28)),
+            (9, 1000, 0)
+        );
     }
     #[test]
     fn readiness_follows_the_view() {

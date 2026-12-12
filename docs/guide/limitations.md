@@ -48,14 +48,13 @@ verified.
   mount namespace, or by a process that entered this one apart (`unshare`
   and `setns` each begin anew), in the maps, a core's `NT_FILE` note and
   `/proc/<pid>/exe`, where Linux's `d_move` moves them in each.
-- **A working directory reached through another path**: a rename moves
-  every process's working directory (and root) at the renamed name or
-  below it, and in another mount namespace one at or below any path where
-  a mount there shows the renamed file. In the renamer's own mount
-  namespace, one reached through another path to the same directory (a
-  bind mount of it or of a directory above it) stays at the old path for
-  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
-  moves it too. Open descriptors move for every process.
+- **A working directory moved out of its mount's root**: a rename moves
+  every process's working directory (and root) at or below any path where
+  a mount, in any mount namespace, shows the renamed file. One reached
+  through a mount whose root the new name is not under (a bind mount, or
+  the mount in another mount namespace) stays at the old path for `getcwd`, `/proc/<pid>/cwd` and lookups from it, where
+  Linux's `d_move` moves it out of that mount too. Open descriptors move
+  for every process.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
@@ -203,7 +202,8 @@ verified.
   system files are made (see [features](./features)). The other system files
   (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
   `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
-  `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio` and `vm/unprivileged_userfaultfd`, ...) and the other names in
+  `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
+  `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the other names in
   the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
   another process's directory, whatever the filesystem holds there (with
   `--mount /:/`, the host's `/proc`), where Linux shows them, and root
@@ -239,20 +239,19 @@ verified.
   each request on its own, but not counted afterwards, so later requests do
   not see them. Nothing is charged for what `execve` maps, a stack that
   grows down, or the pages a tmpfs or memfd file is given as it is written,
-  where Linux charges these too. `vm/user_reserve_kbytes` and
-  `vm/admin_reserve_kbytes` are no files: their values are those Linux sets
-  at boot for this machine's 4 GiB, 128 MiB and 8 MiB. The differential
-  tests compare only 0, the mode the machine starts in, as their native run
-  cannot write the sysctl; 1 and 2 are checked by unit tests only.
+  where Linux charges these too. The differential tests compare only 0, the
+  mode the machine starts in, as their native run cannot write the sysctl;
+  1 and 2 are checked by unit tests only.
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
   listener denies, where Linux makes none from that one on, and a read or write that
   fails with an errno Linux gives both before and in the file's operation
-  (`EINVAL`, `EFAULT`: an eventfd's too small a buffer, or a read of
-  inotify, fanotify, a signal file, an eventfd or a timerfd whose copy
-  faults after it took what it read) is taken as refused before it, so not
-  counted in `syscr`, where Linux counts it.
+  (`EINVAL`: an eventfd's too small a buffer) is taken as refused before
+  it, so not counted, where Linux counts it. `preadv` and `pwritev` (and
+  `preadv2` and `pwritev2` at an offset) with a negative position are not
+  counted, as Linux 7.0 refuses them before the descriptor; Linux master
+  counts them once the descriptor is open.
   The split of CPU time into user and system time is approximated. Linux
   takes it from the ticks that found a task in user or kernel mode, scaled
   to the precise runtime (`cputime_adjust`), or with
@@ -746,8 +745,7 @@ verified.
   bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
   `may_goto`, indirect jumps, a stack's pointer with a variable offset
-  passed to a helper, used by an atomic operation or stored through over
-  a spill, and
+  used by an atomic operation or stored through over a spill, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader), once the shape's other
@@ -1152,8 +1150,7 @@ verified.
   master once the test runners' kernel does.
   The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
   master's `IORING_FEAT_REGBUF_TYPES` is not, as
-  `IORING_RSRC_UPDATE_EXTENDED` is not here. A pseudo-terminal's read waits in
-  `io_uring_enter` instead of waiting for its file as a pipe's read does. A file that is never read (an epoll instance, a ring)
+  `IORING_RSRC_UPDATE_EXTENDED` is not here. A file that is never read (an epoll instance, a ring)
   fails with `EINVAL` at once, where Linux first waits for it to be ready.
   An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
@@ -1279,9 +1276,8 @@ verified.
     while the host leaves it as it is. Where the host's sandbox refuses
     even that read (Docker's default seccomp profile without
     `CAP_SYS_TIME`), a native `adjtimex` gives `EPERM`, while here it reads
-    the state Linux starts with. `clock_settime` on a CPU clock named by a negative clock ID gives
-    `EINVAL` without reading the time, where Linux reads it, finds the task
-    and gives `EPERM`, and the auxiliary clocks (`CLOCK_AUX`) are not there.
+    the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) are not
+    there.
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without
@@ -1547,9 +1543,7 @@ verified.
   and working directories along, but an open descriptor keeps the path it
   was opened at for what it does by path (`fchdir`, a lookup from it).
   Mounts are kept by their mount
-  points' paths: a rename moves the mounts below the directory in the
-  caller's namespace only, so another namespace's copies stay at the old
-  path, and `rmdir` of a directory that is a mount point in another
+  points' paths: `rmdir` of a directory that is a mount point in another
   namespace leaves that mount there, where Linux detaches it. A detached
   mount's open files keep working, but a working directory or a descriptor
   in it is used by its path, which no longer leads there. For the same
@@ -1558,8 +1552,7 @@ verified.
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
   finds those of the mount it entered. A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
-  path: a rename in another namespace leaves it at the old path, and when
-  its source is removed it shows nothing, where Linux keeps the deleted
+  path: when its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks
@@ -1622,7 +1615,7 @@ verified.
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RECVOPTS`, `IPV6_TCLASS` and every UDP one. A
+  `IP_RECVOPTS` and every UDP one. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
@@ -1746,11 +1739,11 @@ verified.
   `sk_rethink_txhash`), but here a connection's path is settled as it
   opens, so a hop whose answers do not come back fails it. A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
-  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of its own yet hashes a random source
-  port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
-  in each of its lookups, where Linux's IPv4 one draws a new one at each
-  (`ip_route_connect`, `ip_route_newports`); IPv6's looks its route up
-  once (`tcp_v6_connect`). A UDP
+  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
+  its own yet hashes a random source port, as on Linux
+  (`FLOWI_FLAG_ANY_SPORT`): one in each of its lookups, where Linux's IPv4
+  one draws a new one at each (`ip_route_connect`, `ip_route_newports`);
+  IPv6's looks its route up once (`tcp_v6_connect`). A UDP
   connect whose route fails puts the socket's device back, as Linux
   master does since "ipv6: fix device binding after failed datagram
   connect"; a CI kernel without that fix keeps the device the scope ID
@@ -1997,10 +1990,8 @@ verified.
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task
-  that has its ID since, where Linux still shows the number it had; and a
-  queued signal (`rt_sigqueueinfo`) from
-  outside the receiver's namespace has its `si_pid` cleared whatever its
-  `si_code`. A namespace file has none of the `NS_GET_*` `ioctl` requests,
+  that has its ID since, where Linux still shows the number it had. A
+  namespace file has none of the `NS_GET_*` `ioctl` requests,
   and the numbers of new namespaces are not Linux's, which reuses freed
   ones.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:

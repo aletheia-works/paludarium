@@ -5649,17 +5649,21 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        sent.labelled = self.network.labelled_from(way, None);
+        sent.labelled = self
+            .network
+            .labelled_from(way, link.sender(1 - side).auto_label);
         let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
         let wscale = window.2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
+        let network = Arc::downgrade(&self.network);
         link.set_tap(
             side,
             Some(move |stream, link, names| {
                 Arc::new(arrival::Listening {
                     filter,
                     sent,
+                    network,
                     way,
                     from: 1 - side,
                     stream,
@@ -5739,6 +5743,7 @@ impl InetSocket {
                 self.uid.load(Ordering::SeqCst),
                 self.gid.load(Ordering::SeqCst),
             ),
+            auto_label: options.auto_label,
         }
     }
     /// Whether the listener's filter keeps the SYN of a connection from
@@ -8133,9 +8138,12 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         // `IPV6_AUTOFLOWLABEL`, of any length: of fewer bytes than an
         // `int`, or of none, it is 0.
+        // A connection's segments take it from then on.
         (41, 70) if socket.family == Family::V6 => {
             let value = option6_int(c, at, len)?;
-            socket.options().auto_label = Some(value != 0);
+            let mut options = socket.options();
+            options.auto_label = Some(value != 0);
+            socket.joins(&options, &socket.lock());
         }
         // `IPV6_ADD_MEMBERSHIP` and `IPV6_DROP_MEMBERSHIP`: an `ipv6_mreq`
         // (`EINVAL` for less), not of TCP (`EPROTO`).

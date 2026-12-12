@@ -1412,9 +1412,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   取ります。Linux 7.2 からは接続ごとの乱数のハッシュで取り、セグメントの再送がハッシュを
   引き直すとほかのホップに移ります（`ip6_ecmp_set_mp_hash`、`sk_rethink_txhash`）。
   ここでは接続の道筋は開くときに決まるので、答えの返らないホップの接続は失敗します。
-  ソケットは自分のフローラベルを設定できず（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
-  `ENOPROTOOPT`）、connect したソケットのフィルターが見るセグメントは、送ったソケットの設定によらず、
-  その名前空間の `IPV6_AUTOFLOWLABEL` を設定していないソケットと同じく自動のものを持ちます。
+  ソケットは自分のフローラベルを設定できません（`IPV6_FLOWINFO_SEND` と `IPV6_FLOWLABEL_MGR` は
+  `ENOPROTOOPT`）。
   まだ自分のポートのない接続は、
   Linux と同じく乱数の
   送り元ポートをハッシュします（`FLOWI_FLAG_ANY_SPORT`）。ここではどの引き当てでも同じ

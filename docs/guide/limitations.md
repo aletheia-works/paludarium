@@ -1738,10 +1738,7 @@ verified.
   `sk_rethink_txhash`), but here a connection's path is settled as it
   opens, so a hop whose answers do not come back fails it. A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
-  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`), and the segments a connected
-  socket's filter sees carry the auto one as their namespace's sockets
-  that have not set `IPV6_AUTOFLOWLABEL` would, whatever the socket that
-  sends them set. A connection with no port of its own yet hashes a random source
+  `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of its own yet hashes a random source
   port, as on Linux (`FLOWI_FLAG_ANY_SPORT`): one
   in each of its lookups, where Linux's IPv4 one draws a new one at each
   (`ip_route_connect`, `ip_route_newports`); IPv6's looks its route up

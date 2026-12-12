@@ -400,6 +400,9 @@ pub(super) struct Listening {
     pub(super) filter: Filter,
     /// What is the same of every segment: the addresses and hash.
     pub(super) sent: Sent,
+    /// The namespace of the socket it comes to, whose way tells the one
+    /// it comes from.
+    pub(super) network: Weak<super::Network>,
     pub(super) way: Way,
     /// The side that sends, its stream, and the window scale it offers.
     pub(super) from: usize,
@@ -437,6 +440,11 @@ impl Tap for Listening {
             sent.priority = sender.priority;
             sent.tos = sender.tos;
             sent.ids = sender.ids;
+            // The sending socket's auto flow label, as its namespace's
+            // `auto_flowlabels` is now (`ip6_xmit`, `ip6_make_flowlabel`).
+            if let Some(network) = self.network.upgrade() {
+                sent.labelled = network.labelled_from(self.way, sender.auto_label);
+            }
         }
         // `ip_select_ident_segs`.
         let step = segments.max(1) as u16;

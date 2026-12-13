@@ -181,6 +181,21 @@ static ssize_t nl_ext_recvmsg(int fd, struct msghdr *msg, int flags) {
 static void result(const char *name, long value) { printf("%s=%ld\n", name, value); }
 static pid_t child(void) { return syscall(SYS_fork); }
 
+/* pidfd_send_signal of SIGUSR2 with SI_USER from a thread that does not lead
+   its process, to the pidfd at `arg` or PIDFD_SELF_THREAD_GROUP: 1 if both
+   give EPERM, as the code goes only to the caller's own thread. */
+static void *pidfd_info_thread(void *arg) {
+    siginfo_t given;
+    memset(&given, 0, sizeof given);
+    given.si_signo = SIGUSR2;
+    given.si_code = SI_USER;
+    errno = 0;
+    int own = syscall(SYS_pidfd_send_signal, *(int *)arg, SIGUSR2, &given, 0) == -1 && errno == EPERM;
+    errno = 0;
+    int group = syscall(SYS_pidfd_send_signal, -10001L, SIGUSR2, &given, 0) == -1 && errno == EPERM;
+    return (void *)(long)(own && group);
+}
+
 /* The namespaces case. Natively every change happens in a child that has
    unshared first, so the host's own namespaces stay as they are. */
 #define NS_NEWTIME 0x80
@@ -48661,6 +48676,55 @@ int main(int argc, char **argv) {
         errno = 0;
         result("other-negative", syscall(SYS_pidfd_send_signal, -20000L, SIGUSR1, NULL, 0) == -1 &&
                                      errno == EBADF);
+        /* A siginfo goes as rt_sigqueueinfo's does, as given: si_signo
+           must be the signal, and a code kill, tkill or the kernel would
+           give goes only to the caller's own thread (EPERM). */
+        siginfo_t given;
+        pid_t sender = child();
+        if (sender == 0) {
+            int pidfd = syscall(SYS_pidfd_open, getppid(), 0);
+            if (pidfd < 0) _exit(90);
+            memset(&given, 0, sizeof given);
+            given.si_signo = SIGUSR1;
+            given.si_code = SI_USER;
+            errno = 0;
+            if (syscall(SYS_pidfd_send_signal, pidfd, SIGUSR1, &given, 0) != -1 || errno != EPERM)
+                _exit(91);
+            given.si_code = SI_QUEUE;
+            given.si_pid = 4321;
+            given.si_value.sival_int = 55;
+            if (syscall(SYS_pidfd_send_signal, pidfd, SIGUSR1, &given, 0)) _exit(92);
+            _exit(0);
+        }
+        if (sigwaitinfo(&usr, &info) != SIGUSR1) return 122;
+        result("info-other", info.si_code == SI_QUEUE && info.si_pid == 4321 &&
+                                 info.si_value.sival_int == 55);
+        int sent = 0;
+        waitpid(sender, &sent, 0);
+        result("info-other-status", sent);
+        int own = syscall(SYS_pidfd_open, getpid(), 0);
+        memset(&given, 0, sizeof given);
+        given.si_signo = SIGUSR2;
+        given.si_code = SI_USER;
+        result("info-self", syscall(SYS_pidfd_send_signal, own, SIGUSR2, &given, 0));
+        if (sigwaitinfo(&usr2, &info) != SIGUSR2) return 123;
+        result("info-self-code", info.si_code);
+        given.si_code = SI_TKILL;
+        result("info-self-thread", syscall(SYS_pidfd_send_signal, -10000L, SIGUSR2, &given, 0));
+        if (sigwaitinfo(&usr2, &info) != SIGUSR2) return 124;
+        result("info-self-thread-code", info.si_code);
+        errno = 0;
+        result("info-signo", syscall(SYS_pidfd_send_signal, own, SIGUSR1, &given, 0) == -1 &&
+                                 errno == EINVAL);
+        errno = 0;
+        result("info-fault", syscall(SYS_pidfd_send_signal, own, SIGUSR2, (void *)8, 0) == -1 &&
+                                 errno == EFAULT);
+        pthread_t thread;
+        void *refused = NULL;
+        if (pthread_create(&thread, NULL, pidfd_info_thread, &own) || pthread_join(thread, &refused))
+            return 125;
+        result("info-other-thread", (long)refused);
+        close(own);
         int ready[2], seen[2];
         if (pipe(ready) || pipe(seen)) return 84;
         pid_t parent = child();

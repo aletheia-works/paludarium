@@ -4359,6 +4359,121 @@ mod queued_signals {
             );
         }
     }
+    /// [`info`] for pidfd_send_signal, which reads `si_signo` too.
+    fn info_for(m: &AddressSpace, signo: i32, code: i32, value: u64, tail: u8) {
+        info(m, code, value, tail);
+        m.write(GuestAddr(DATA + 256), &signo.to_le_bytes())
+            .unwrap();
+    }
+    #[test]
+    fn pidfd_send_signal_sends_a_siginfo_as_given() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pidfd = syscall(&mut c, &mut ct, &cm, 434, [1, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024, "{pidfd:#x}");
+        info_for(&cm, 10, -1, 0x55, 0);
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 424, [pidfd, 10, DATA + 256, 0, 0, 0]),
+            0
+        );
+        let (number, got) = take(&mut k, &mut t, &m, USR1);
+        assert_eq!(number, 10);
+        assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), -1);
+        assert_eq!(u32::from_le_bytes(got[16..20].try_into().unwrap()), 99);
+        assert_eq!(word(&got, 24), 0x55);
+        // To itself, by its own pidfd and each sentinel, any code goes.
+        let own = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        for pidfd in [own, -10000i64 as u64, -10001i64 as u64] {
+            info_for(&m, 10, 0, 7, 0);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 424, [pidfd, 10, DATA + 256, 0, 0, 0]),
+                0
+            );
+            let (number, got) = take(&mut k, &mut t, &m, USR1);
+            assert_eq!((number, word(&got, 24)), (10, 7));
+            assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), 0);
+        }
+    }
+    #[test]
+    fn pidfd_send_signal_checks_a_siginfo_in_linuxs_order() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pidfd = syscall(&mut c, &mut ct, &cm, 434, [1, 0, 0, 0, 0, 0]);
+        let send = |c: &mut Kernel, ct: &mut Thread, number: u64, at: u64| {
+            syscall(c, ct, &cm, 424, [pidfd, number, at, 0, 0, 0])
+        };
+        // Unreadable: EFAULT, before the signal number is looked at.
+        assert_eq!(
+            send(&mut c, &mut ct, 99, 8),
+            Errno::EFAULT.to_syscall_return()
+        );
+        // An unknown layout's tail, for the signal si_signo names: E2BIG.
+        info_for(&cm, 10, -8, 0, 1);
+        assert_eq!(
+            send(&mut c, &mut ct, 12, DATA + 256),
+            Errno(7).to_syscall_return()
+        );
+        // si_signo must be the signal, before the code is looked at.
+        info_for(&cm, 12, 0, 0, 0);
+        let einval = Errno::EINVAL.to_syscall_return();
+        assert_eq!(send(&mut c, &mut ct, 10, DATA + 256), einval);
+        // A code kill, tkill or the kernel would give: only to itself.
+        let eperm = Errno(1).to_syscall_return();
+        for code in [0, 0x80, 1, -6] {
+            info_for(&cm, 10, code, 0, 0);
+            assert_eq!(send(&mut c, &mut ct, 10, DATA + 256), eperm, "{code}");
+        }
+        // Even with a signal number no signal has.
+        info_for(&cm, 65, 0, 0, 0);
+        assert_eq!(send(&mut c, &mut ct, 65, DATA + 256), eperm);
+        info_for(&cm, 65, -1, 0, 0);
+        assert_eq!(send(&mut c, &mut ct, 65, DATA + 256), einval);
+        // Signal 0 checks only.
+        info_for(&cm, 0, -1, 0, 0);
+        assert_eq!(send(&mut c, &mut ct, 0, DATA + 256), 0);
+    }
+    #[test]
+    fn only_the_leader_gives_its_process_a_kill_code_by_pidfd() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        let own = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        syscall(&mut k, &mut t, &m, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        // task_pid(current) is the other thread's, not the process's.
+        info_for(&m, 10, 0, 0, 0);
+        let eperm = Errno(1).to_syscall_return();
+        for pidfd in [own, -10001i64 as u64] {
+            assert_eq!(
+                syscall(
+                    &mut other,
+                    &mut ot,
+                    &m,
+                    424,
+                    [pidfd, 10, DATA + 256, 0, 0, 0]
+                ),
+                eperm
+            );
+        }
+        assert_eq!(
+            syscall(
+                &mut other,
+                &mut ot,
+                &m,
+                424,
+                [-10000i64 as u64, 10, DATA + 256, 0, 0, 0]
+            ),
+            0
+        );
+        // SI_QUEUE goes from it to the process.
+        info_for(&m, 10, -1, 3, 0);
+        assert_eq!(
+            syscall(&mut other, &mut ot, &m, 424, [own, 10, DATA + 256, 0, 0, 0]),
+            0
+        );
+        let (number, got) = take(&mut k, &mut t, &m, USR1);
+        assert_eq!((number, word(&got, 24)), (10, 3));
+    }
 }
 mod signal_driven_io {
     use super::*;

@@ -8403,12 +8403,16 @@ kernel.
   once it is reaped; an automatically reaped child shows both at once), so
   `epoll` can wait for it; `waitid(P_PIDFD)` on a nonblocking one gives
   `EAGAIN`.
-  `pidfd_send_signal` takes no siginfo and no scope flags, and `PIDFD_THREAD`
-  still names the whole process, though `F_GETFL` shows it as `O_EXCL` as
-  on Linux. It takes Linux's sentinels for no pidfd:
-  `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as `tkill`
-  does (`SI_TKILL`), and `PIDFD_SELF_THREAD_GROUP` (-10001) to its process,
-  as `kill` does.
+  `pidfd_send_signal` takes no scope flags, and `PIDFD_THREAD` still names
+  the whole process, though `F_GETFL` shows it as `O_EXCL` as on Linux. It
+  takes Linux's sentinels for no pidfd: `PIDFD_SELF_THREAD` (-10000) sends
+  to the calling thread, as `tkill` does (`SI_TKILL`), and
+  `PIDFD_SELF_THREAD_GROUP` (-10001) to its process, as `kill` does. A
+  siginfo goes as `rt_sigqueueinfo`'s does, as Linux's
+  `do_pidfd_send_signal` takes it: its `si_signo` must be the signal
+  (`EINVAL`), and a `si_code` that `kill`, `tkill` or the kernel would give
+  goes only to the caller's own thread (`EPERM`): `PIDFD_SELF_THREAD`, or a
+  pidfd or `PIDFD_SELF_THREAD_GROUP` of the process the caller leads.
 
 - Invalid pointers return `EFAULT`.
 

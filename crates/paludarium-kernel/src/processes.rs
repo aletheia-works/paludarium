@@ -3461,7 +3461,7 @@ impl Kernel {
             101 => self.ptrace(thread, mem, a),
             247 => self.waitid(thread, mem, a),
             434 => self.pidfd_open(thread, a),
-            424 => self.pidfd_send_signal(thread, a),
+            424 => self.pidfd_send_signal(thread, mem, a),
             312 => self.kcmp(thread, mem, a),
             274 => self.get_robust_list(thread, mem, a),
             310 | 311 => self.process_vm(thread, mem, a, n == 311),
@@ -5451,12 +5451,24 @@ impl Kernel {
             .map(|()| 0)
     }
     /// `pidfd_send_signal(pidfd, sig, info, flags)`, as `kill` on the
-    /// pidfd's process; a siginfo and the scope flags are not supported
-    /// (`EINVAL`). `PIDFD_SELF_THREAD` (-10000) names the calling thread,
-    /// which takes the signal as from `tkill`, and `PIDFD_SELF_THREAD_GROUP`
-    /// (-10001) its process, as Linux master's sentinels do; any other
-    /// number must be a pidfd (`EBADF`).
-    fn pidfd_send_signal(&self, thread: &Thread, a: [u64; 6]) -> Result<u64, Errno> {
+    /// pidfd's process; the scope flags are not supported (`EINVAL`).
+    /// `PIDFD_SELF_THREAD` (-10000) names the calling thread, which takes
+    /// the signal as from `tkill`, and `PIDFD_SELF_THREAD_GROUP` (-10001)
+    /// its process, as Linux master's sentinels do; any other number must be
+    /// a pidfd (`EBADF`).
+    ///
+    /// A siginfo goes as `rt_sigqueueinfo`'s does, as Linux's
+    /// `do_pidfd_send_signal` takes it: read whole, `si_signo` included
+    /// ([`user_siginfo`]), which must be `sig` (`EINVAL`), and a `si_code`
+    /// that `kill` or `tkill` would give only to the calling thread itself
+    /// (`EPERM`): `PIDFD_SELF_THREAD`, or a pidfd or `PIDFD_SELF_THREAD_GROUP`
+    /// whose process the caller leads.
+    fn pidfd_send_signal(
+        &self,
+        thread: &Thread,
+        mem: &AddressSpace,
+        a: [u64; 6],
+    ) -> Result<u64, Errno> {
         const PIDFD_SELF_THREAD: i32 = -10000;
         const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
         if a[3] as u32 != 0 {
@@ -5476,12 +5488,36 @@ impl Kernel {
             }
         };
         let number = a[1] as i32;
-        if !(0..=64).contains(&number) || a[2] != 0 {
+        let given = if a[2] == 0 {
+            None
+        } else {
+            let signal = user_siginfo(mem, a[2])?;
+            if signal.number != number {
+                return Err(Errno::EINVAL);
+            }
+            if impersonates(signal.code) && target.is_some_and(|pid| pid != thread.tid) {
+                return Err(Errno(1));
+            }
+            Some(signal)
+        };
+        if !(0..=64).contains(&number) {
             return Err(Errno::EINVAL);
         }
         let sender = thread.state.credentials.task_ids();
         let Some(pid) = target else {
             // The thread itself, which may always signal itself.
+            if let Some(signal) = given {
+                return self
+                    .processes
+                    .queue_thread(
+                        self.process.pid,
+                        sender,
+                        self.process.pid,
+                        thread.tid,
+                        signal,
+                    )
+                    .map(|()| 0);
+            }
             let own = self.pid_space(thread.tid).number(self.process.pid);
             return self
                 .group
@@ -5494,6 +5530,12 @@ impl Kernel {
             .may_signal(self.process.pid, sender.clone(), pid, number)?;
         if exited {
             return Ok(0);
+        }
+        if let Some(signal) = given {
+            return self
+                .processes
+                .queue(self.process.pid, sender, pid, signal)
+                .map(|()| 0);
         }
         self.processes
             .signal(
@@ -6914,9 +6956,28 @@ fn queued_siginfo(
     addr: u64,
     number: i32,
 ) -> Result<signals::PendingSignal, Errno> {
+    read_siginfo(mem, addr, Some(number))
+}
+
+/// The siginfo at `addr` as it is, for the signal its `si_signo` names, as
+/// Linux's `copy_siginfo_from_user` takes it (`pidfd_send_signal`): the
+/// same as [`queued_siginfo`] for that signal.
+fn user_siginfo(mem: &AddressSpace, addr: u64) -> Result<signals::PendingSignal, Errno> {
+    read_siginfo(mem, addr, None)
+}
+
+/// The siginfo at `addr`, for signal `number` or, without one, the signal
+/// its `si_signo` names.
+fn read_siginfo(
+    mem: &AddressSpace,
+    addr: u64,
+    number: Option<i32>,
+) -> Result<signals::PendingSignal, Errno> {
     let mut queued = [0u8; 48];
     mem.read(GuestAddr(addr), &mut queued)
         .map_err(|_| Errno::EFAULT)?;
+    let number =
+        number.unwrap_or_else(|| i32::from_le_bytes([queued[0], queued[1], queued[2], queued[3]]));
     let code = i32::from_le_bytes([queued[8], queued[9], queued[10], queued[11]]);
     if !known_layout(number, code) {
         let mut rest = [0u8; 80];

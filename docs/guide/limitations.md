@@ -965,10 +965,14 @@ verified.
   none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
   socket's `SOCKET_URING_OP_TX_TIMESTAMP` with 32-byte completions is
   `EOPNOTSUPP`, where Linux 7.0 posts the transmit timestamps of the
-  socket's error queue. A socket command with `IORING_URING_CMD_MULTISHOT`
-  that succeeds completes with its result, where Linux 7.0 posts nothing
-  and keeps the request. The differential tests
-  compare neither. Zero-copy receive is not here either:
+  socket's error queue. The differential tests do not compare it. A socket
+  command with `IORING_URING_CMD_MULTISHOT` that succeeds completes with
+  its result, as in Linux master since 360941242f09. In Linux 7.0, it posts
+  nothing and keeps the request, which can never complete or be cancelled,
+  so the request and its file leak. This is an exception to following
+  7.0, so as not to copy a kernel leak that master fixed for the stable
+  kernels too. The differential tests do not compare it, as the runners'
+  kernel may or may not carry the fix. Zero-copy receive is not here either:
   `IORING_OP_RECV_ZC` is `EOPNOTSUPP`, and `IORING_REGISTER_ZCRX_IFQ` and
   `_ZCRX_CTRL` are `EINVAL`, where Linux 7.0 receives into the program's
   memory from the queue of a network device that splits headers. A

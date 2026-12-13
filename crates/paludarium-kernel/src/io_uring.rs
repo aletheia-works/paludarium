@@ -2328,13 +2328,6 @@ fn waits_for(transfer: &Transfer, file: &Arc<dyn FileHandle>, result: &Result<u6
         && file.readiness().is_ok()
 }
 
-/// The rest of `io_read` and `io_write`: `io_rw_init_file` (the access
-/// mode, `EBADF`; the flags, `kiocb_set_rw_flags`; polled I/O, `EINVAL` on
-/// a ring without `IORING_SETUP_IOPOLL`; protection information, `EINVAL`),
-/// then the transfer of `segments` ([`crate::files::ring_transfer`]). Once
-/// the file's own read or write ran, its watches hear of it as
-/// `io_req_io_end` tells them: `IN_ACCESS` for a read that did not fail,
-/// `IN_MODIFY` for any write, no bytes too.
 /// Whether a transfer of `file` waits before it is tried, as Linux's
 /// `io_file_supports_nowait` makes one of a file without `FMODE_NOWAIT`
 /// that can be polled: a pseudo-terminal, an epoll instance, a ring or a
@@ -2366,6 +2359,13 @@ fn polled_first(file: &Arc<dyn FileHandle>, write: bool) -> bool {
     polled && file.readiness().is_ok_and(|(mask, ..)| mask & wanted == 0)
 }
 
+/// The rest of `io_read` and `io_write`: `io_rw_init_file` (the access
+/// mode, `EBADF`; the flags, `kiocb_set_rw_flags`; polled I/O, `EINVAL` on
+/// a ring without `IORING_SETUP_IOPOLL`; protection information, `EINVAL`),
+/// then the transfer of `segments` ([`crate::files::ring_transfer`]). Once
+/// the file's own read or write ran, its watches hear of it as
+/// `io_req_io_end` tells them: `IN_ACCESS` for a read that did not fail,
+/// `IN_MODIFY` for any write, no bytes too.
 fn issue(
     c: &mut Context<'_>,
     transfer: &Transfer,

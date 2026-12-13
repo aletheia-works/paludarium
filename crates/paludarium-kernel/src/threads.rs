@@ -3513,8 +3513,10 @@ impl Kernel {
                         .and_then(|tid| space.task(tid))
                         .ok_or(Errno(3))
                         .and_then(|tid| {
-                            self.group
-                                .send(tid, number as i32, own, thread.state.credentials.uid)
+                            self.group.send(tid, number as i32, own, {
+                                let ids = &thread.state.credentials;
+                                ids.user.kill_uid(ids.uid)
+                            })
                         })
                         .map(|()| 0)
                 }

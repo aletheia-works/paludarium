@@ -8239,6 +8239,11 @@ kernel.
   `si_uid`, as `tkill` and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the
   parent's PID and the real user ID of its thread that exited, which needs
   the same permission of that thread over the thread that set the signal.
+  For a receiver of another user namespace, the `si_uid` of `kill`,
+  `tkill`, `tgkill` and `pidfd_send_signal` is the ID the sender's
+  namespace shows, read in that namespace again, as Linux's
+  `send_signal_locked` does: a sender whose own ID its namespace does not
+  map yet (before its `uid_map`) gives the overflow ID.
 
 - `rt_sigqueueinfo` (behind `sigqueue`) sends a process the caller's siginfo
   as it is, and `rt_tgsigqueueinfo` sends it to one thread, so the signal
@@ -8251,7 +8256,10 @@ kernel.
   has its `si_pid` cleared, and is forced, so its SIGKILL or SIGSTOP
   reaches a nested init; a POSIX timer's (`SI_TIMER`) or `SI_SIGIO`'s,
   which hold other fields there, keeps those bytes and is not forced, so
-  the init drops its SIGKILL.
+  the init drops its SIGKILL. For a receiver of another user namespace, a
+  siginfo whose layout names the sender has its `si_uid` read in the
+  sender's namespace and given as the receiver's shows it, the overflow
+  ID for one it does not map.
 
 - Resource limits start at Linux's defaults (`RLIMIT_NOFILE` 1024/4096,
   `RLIMIT_STACK` 8 MiB/unlimited, ...), are inherited on `fork` and can be

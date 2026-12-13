@@ -2474,7 +2474,7 @@ impl Processes {
         if pids.is_empty() {
             return Err(Errno(3));
         }
-        let signal = Self::from_process(number, caller, sender.uid);
+        let signal = Self::from_process(number, caller, sender.user.kill_uid(sender.uid));
         let (mut last, mut delivered) = (Ok(()), false);
         for (pid, named) in pids {
             let result = Self::check_kill(&entries, caller, &sender, pid, named, number)
@@ -2648,6 +2648,33 @@ impl Processes {
             Self::from_process(number, caller, uid),
         )
     }
+    /// The user namespace of thread `tid` of process `pid`.
+    fn user_of(entries: &BTreeMap<u32, Entry>, pid: u32, tid: u32) -> crate::users::UserNs {
+        entries
+            .get(&pid)
+            .map(|entry| entry.group.task_ids(pid, tid).user)
+            .unwrap_or_default()
+    }
+    /// The siginfo of queued `signal` as a receiver in user namespace
+    /// `receiver` sees it, as Linux's `send_signal_locked` rewrites it: when
+    /// its layout has a sender and `sender`, the sender's namespace, is
+    /// another, `si_uid` is read in the sender's (`make_kuid`) and shown in
+    /// the receiver's (`from_kuid_munged`, the overflow ID for one it does
+    /// not map).
+    fn queued_uid(
+        signal: signals::PendingSignal,
+        sender: &crate::users::UserNs,
+        receiver: &crate::users::UserNs,
+    ) -> Option<[u8; 48]> {
+        let mut queued = signal.queued?;
+        if sender != receiver && signals::names_sender(signal.number, signal.code) {
+            let ids = crate::users::Ids::User;
+            let uid = u32::from_le_bytes([queued[20], queued[21], queued[22], queued[23]]);
+            let kernel = sender.kernel_of(ids, uid).unwrap_or(crate::users::INVALID);
+            queued[20..24].copy_from_slice(&receiver.shown(ids, kernel).to_le_bytes());
+        }
+        Some(queued)
+    }
     /// `rt_sigqueueinfo` of `signal` to `pid`, which a thread's ID also
     /// names, as `kill` finds it.
     fn queue(
@@ -2666,9 +2693,11 @@ impl Processes {
             .map(|(&key, _)| key)
             .ok_or(Errno(3))?;
         Self::check_kill(&entries, caller, &sender, found, pid, signal.number)?;
+        let receiver = Self::user_of(&entries, found, pid);
         // The sender only decides whether the receiver sees it (`deliver`).
         let signal = signals::PendingSignal {
             sender: Some(caller),
+            queued: Self::queued_uid(signal, &sender.user, &receiver),
             ..signal
         };
         self.send_named(&mut entries, (found, pid), None, signal)
@@ -2690,8 +2719,10 @@ impl Processes {
             return Err(Errno(3));
         }
         Self::check_kill(&entries, caller, &sender, tgid, tid, signal.number)?;
+        let receiver = Self::user_of(&entries, tgid, tid);
         let signal = signals::PendingSignal {
             sender: Some(caller),
+            queued: Self::queued_uid(signal, &sender.user, &receiver),
             ..signal
         };
         self.send(&mut entries, tgid, Some(tid), signal)
@@ -5443,7 +5474,7 @@ impl Kernel {
             let own = self.pid_space(thread.tid).number(self.process.pid);
             return self
                 .group
-                .send(thread.tid, number, own, sender.uid)
+                .send(thread.tid, number, own, sender.user.kill_uid(sender.uid))
                 .map(|()| 0);
         };
         // A zombie takes the signal and drops it; a reaped process is gone.
@@ -5454,7 +5485,12 @@ impl Kernel {
             return Ok(0);
         }
         self.processes
-            .signal(self.process.pid, sender.uid, pid, number)
+            .signal(
+                self.process.pid,
+                sender.user.kill_uid(sender.uid),
+                pid,
+                number,
+            )
             .map(|()| 0)
     }
     /// Waits for fanotify's answers to exec's permission events of

@@ -7704,6 +7704,71 @@ mod user_namespaces {
             e(Errno::EINVAL)
         );
     }
+    #[test]
+    fn a_signal_from_another_user_namespace_names_its_sender_as_the_receiver_sees_it() {
+        let (mut k, mut t, m) = user();
+        let parent = syscall(&mut k, &mut t, &m, 39, [0; 6]);
+        let pid = syscall(&mut k, &mut t, &m, 56, [NEWUSER | 17, 0, 0, 0, 0, 0]);
+        assert!(pid < 1 << 20);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // SIGUSR1, blocked on both sides, so each one is kept to be taken.
+        const USR1: u64 = 1 << 9;
+        for (k, t, m) in [(&mut k, &mut t, &m), (&mut c, &mut ct, &cm)] {
+            m.write_u64(GuestAddr(DATA + 512), USR1).unwrap();
+            assert_eq!(syscall(k, t, m, 14, [0, DATA + 512, 0, 8, 0, 0]), 0);
+        }
+        let queue =
+            |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, to: u64, code: i32, uid: u32| {
+                let mut b = [0u8; 128];
+                b[8..12].copy_from_slice(&code.to_le_bytes());
+                b[20..24].copy_from_slice(&uid.to_le_bytes());
+                m.write(GuestAddr(DATA + 256), &b).unwrap();
+                syscall(k, t, m, 129, [to, 10, DATA + 256, 0, 0, 0])
+            };
+        let take = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace| {
+            m.write(
+                GuestAddr(DATA),
+                &[USR1, 0, 0].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+            assert_eq!(
+                syscall(k, t, m, 128, [DATA, DATA + 64, DATA + 8, 8, 0, 0]),
+                10
+            );
+            let mut info = [0u8; 128];
+            m.read(GuestAddr(DATA + 64), &mut info).unwrap();
+            u32::from_le_bytes(info[20..24].try_into().unwrap())
+        };
+        // Before its maps, the child's own ID is the overflow ID, which
+        // names nobody outside.
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 62, [parent, 10, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(take(&mut k, &mut t, &m), 65534);
+        let map = format!("/proc/{pid}/uid_map");
+        assert_eq!(write(&mut k, &mut t, &m, &map, b"0 1000 1"), 8);
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 62, [parent, 10, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(take(&mut k, &mut t, &m), 1000);
+        // A queued `si_uid` is read in the sender's namespace, the overflow
+        // ID for one the receiver's does not map; a timer's layout has none,
+        // and keeps its bytes.
+        for (code, uid, seen) in [(-1, 0, 1000), (-1, 5, 65534), (-2, 5, 5)] {
+            assert_eq!(queue(&mut c, &mut ct, &cm, parent, code, uid), 0);
+            assert_eq!(take(&mut k, &mut t, &m), seen, "{code} {uid}");
+        }
+        for (uid, seen) in [(1000, 0), (7, 65534)] {
+            assert_eq!(queue(&mut k, &mut t, &m, pid, -1, uid), 0);
+            assert_eq!(take(&mut c, &mut ct, &cm), seen, "{uid}");
+        }
+        // In one namespace, the bytes stay as they are.
+        assert_eq!(queue(&mut k, &mut t, &m, parent, -1, 7), 0);
+        assert_eq!(take(&mut k, &mut t, &m), 7);
+    }
 }
 mod sem {
     use super::*;

@@ -188,6 +188,16 @@ impl Namespace {
     pub(crate) fn shown(&self, ids: Ids, kernel: u32) -> u32 {
         self.id_of(ids, kernel).unwrap_or(OVERFLOW)
     }
+    /// The kernel user ID that the `si_uid` of a `kill` from a thread here,
+    /// of real user ID `kernel`, names for its receiver: the ID as this
+    /// namespace shows it, read here again, [`INVALID`] for one it does not
+    /// map. Linux's `prepare_kill_siginfo` writes the ID as the sender's
+    /// namespace shows it, which `send_signal_locked` reads in that
+    /// namespace for a receiver of another.
+    pub(crate) fn kill_uid(&self, kernel: u32) -> u32 {
+        self.kernel_of(Ids::User, self.shown(Ids::User, kernel))
+            .unwrap_or(INVALID)
+    }
     /// The kernel ID that `id` here names (`make_kuid`): `None` for `-1` and
     /// for an ID the namespace does not map.
     pub(crate) fn kernel_of(&self, ids: Ids, id: u32) -> Option<u32> {

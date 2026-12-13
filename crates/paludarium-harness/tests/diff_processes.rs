@@ -1217,6 +1217,7 @@ mod linux {
         processes_signal_restart => ("signal-restart", "process"),
         processes_signal_sender => ("signal-sender", "process"),
         processes_signal_threads => ("signal-threads", "signal-threads"),
+        processes_signal_userns => ("signal-userns", "signal-userns"),
         processes_sigqueue => ("sigqueue", "process"),
         processes_sigsuspend => ("sigsuspend", "process"),
         processes_sigsuspend_stop => ("sigsuspend-stop", "process"),

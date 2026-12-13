@@ -6942,6 +6942,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   シグナルの `si_pid` と `si_uid` は送り主の PID と実ユーザー ID に（`tkill` と `tgkill`
   も同じです）、`PR_SET_PDEATHSIG` のシグナルでは親の PID と、終わった親のスレッドの実ユーザー ID に
   なります。このシグナルにも、終わったスレッドからシグナルを設定したスレッドへの同じ許可が要ります。
+  受け手が別のユーザーの名前空間にいるときは、`kill`・`tkill`・`tgkill`・
+  `pidfd_send_signal` の `si_uid` は、Linux の `send_signal_locked` と同じく、送り手の
+  名前空間が見せる ID をその名前空間でもう一度読んだものです。そのため自分の ID が
+  まだ対応していない（`uid_map` を書く前の）送り手からは、オーバーフロー ID になります。
 
 - `rt_sigqueueinfo`（`sigqueue` の中身）は、呼び出し元の siginfo をそのままプロセスに
   送り、`rt_tgsigqueueinfo` は 1 つのスレッドに送ります。そのためシグナルは値を運び、
@@ -6953,6 +6957,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   送ります。そのため SIGKILL や SIGSTOP は入れ子の init に届きます。POSIX タイマーの
   もの（`SI_TIMER`）や `SI_SIGIO` のものは、そこにほかのフィールドを持つので、その
   バイトをそのまま残し、強制しません。そのため init はその SIGKILL を捨てます。
+  受け手が別のユーザーの名前空間にいるときは、送り手を表す形の siginfo の `si_uid` を
+  送り手の名前空間で読み、受け手の名前空間で見える ID にします。対応がなければ
+  オーバーフロー ID です。
 
 - 資源の上限は Linux の既定値（`RLIMIT_NOFILE` は 1024／4096、`RLIMIT_STACK` は
   8 MiB／無制限など）から始まり、`fork` で受け継がれ、読み書きできます。ハードの

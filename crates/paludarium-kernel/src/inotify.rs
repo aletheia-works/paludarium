@@ -1544,7 +1544,19 @@ pub(crate) fn copy_faulted(c: &Context<'_>, at: u64, writable: usize) {
 
 /// How many of the `len` bytes at `at` the guest can write, from the start.
 pub(crate) fn writable(c: &Context<'_>, at: u64, len: usize) -> usize {
-    let fits = |n: usize| n == 0 || c.mem.check_write(GuestAddr(at), n).is_ok();
+    accessible(at, len, |n| {
+        n == 0 || c.mem.check_write(GuestAddr(at), n).is_ok()
+    })
+}
+/// How many of the `len` bytes at `at` the guest can read, from the start.
+pub(crate) fn readable(c: &Context<'_>, at: u64, len: usize) -> usize {
+    accessible(at, len, |n| {
+        n == 0 || c.mem.check_read(GuestAddr(at), n).is_ok()
+    })
+}
+/// How many of the `len` bytes at `at` pass `fits`, which tells whether
+/// the first `n` of them do, from the start.
+fn accessible(at: u64, len: usize, fits: impl Fn(usize) -> bool) -> usize {
     if fits(len) {
         return len;
     }

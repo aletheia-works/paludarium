@@ -5236,6 +5236,22 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         .unwrap_or(Err(Errno::EBADF))?;
         return sync_written(&file, flags, written);
     }
+    // An AF_UNIX stream sends the parts before the page that faults.
+    if crate::sockets::endpoint(&file).is_some_and(|s| s.sends_in_parts()) {
+        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+        if segments.iter().all(|&(_, length)| length == 0) && flags != 0 {
+            return Ok(0);
+        }
+        let flags = rw_flags(&file, flags, true)?;
+        let written = crate::sockets::write_guest(
+            c,
+            &file,
+            &segments,
+            flags & RWF_NOSIGNAL != 0,
+            flags & RWF_NOWAIT != 0,
+        )?;
+        return sync_written(&file, flags, written);
+    }
     let segments = iovecs(c, a[1], a[2], false)?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let mut bytes = Vec::new();
@@ -6900,6 +6916,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 access_permission(c, &d.file)?;
                 return crate::sockets::read_guest(c, &d.file, &[(a[1], len)], false);
+            }
+            // An AF_UNIX stream's write sends the parts before the page
+            // that faults.
+            if n == 1
+                && let Some(d) = &d
+                && crate::sockets::endpoint(&d.file).is_some_and(|s| s.sends_in_parts())
+            {
+                crate::sockets::access_ok_u64(a[1], a[2])?;
+                return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
             }
             let len = if n == 1 {
                 c.mem

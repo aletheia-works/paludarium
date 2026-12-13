@@ -901,7 +901,12 @@ kernel.
   send buffer less 64 bytes: the doubled value `SO_SNDBUF` sets and reads
   back, so `SO_SNDBUF` 10000 makes parts of 9936 bytes. The descriptors go with the
   first part, so a read that takes them ends there, and each part signals
-  the `O_ASYNC` owner. Datagram and packet messages go whole. Each part,
+  the `O_ASYNC` owner. Datagram and packet messages go whole. Each part is
+  copied in as it goes, so a `write`, `writev`, `send`, `sendto` or
+  `sendmsg` whose buffer runs into a page that cannot be read sends the
+  parts before the one the fault is in and gives their bytes, or `EFAULT`
+  for none, before it looks at the peer; a datagram or packet message that
+  faults is `EFAULT` and does not go. Each part,
   and an out-of-band byte, takes of the sender's send buffer what x86-64
   Linux 7.0 counts as its `truesize` (a head of up to 3776 bytes, the rest
   in whole pages) until it is read whole, as a datagram does: parts go

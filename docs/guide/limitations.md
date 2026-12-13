@@ -574,10 +574,7 @@ verified.
   `put_user` does. Other kinds of file, and most other calls, write their
   output whole or not at all, so one that faults leaves the part before the
   fault unwritten, where Linux has written it.
-- **A socket read that faults**: Linux keeps a large AF_UNIX stream send
-  in several buffers (`unix_stream_sendmsg`), and a read that faults in one
-  takes those before it; here a send is one, so the read stops before the
-  whole send. TCP data waiting to be read counts as one segment, as loopback's
+- **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
   one the fault is in.

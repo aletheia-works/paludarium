@@ -2239,6 +2239,52 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
     }
     Ok(())
 }
+/// The bytes of `segments`, in order, as a send copies them in: up to the
+/// first page that cannot be read, and whether one could not. Only a stream
+/// sends what it copied before the fault ([`SocketPairEnd::send_copied`]);
+/// any other socket's send is EFAULT.
+fn copied_in(
+    c: &Context<'_>,
+    socket: &SocketPairEnd,
+    segments: &[(u64, usize)],
+) -> Result<(Vec<u8>, bool), Errno> {
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
+    for &(base, len) in segments {
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        if c.mem.read(GuestAddr(base), &mut bytes[start..]).is_ok() {
+            continue;
+        }
+        if !socket.sends_in_parts() {
+            return Err(Errno::EFAULT);
+        }
+        bytes.truncate(start + crate::inotify::readable(c, base, len));
+        c.mem
+            .read(GuestAddr(base), &mut bytes[start..])
+            .map_err(|_| Errno::EFAULT)?;
+        return Ok((bytes, true));
+    }
+    Ok((bytes, false))
+}
+/// A `write` or `writev` of an AF_UNIX stream from `segments`: the parts
+/// before the page that faults go ([`copied_in`]), with the writer's
+/// credentials.
+pub(crate) fn write_guest(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    nosignal: bool,
+    dontwait: bool,
+) -> Result<u64, Errno> {
+    let socket = as_socket(file)?;
+    let (bytes, faulted) = copied_in(c, socket, segments)?;
+    let sender = Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials);
+    crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
+        socket.send_copied(None, b, &mut Passed::new(), sender, faulted)
+    })
+}
 /// `sendto(fd, buf, len, flags, addr, addrlen)` on a socket pair: sendmsg
 /// with one buffer and no control messages. As `move_addr_to_kernel`, an
 /// address longer than `sockaddr_storage`'s 128 bytes, or negative, is EINVAL
@@ -2266,15 +2312,7 @@ fn send_to_file(
     let lookup = !address.is_empty() && check_address(socket, &address, len)?;
     socket.check_out_of_band_send(a[3], false, len)?;
     socket.check_datagram_send(len)?;
-    c.mem
-        .check_read(GuestAddr(a[1]), len)
-        .map_err(|_| Errno::EFAULT)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(len, 0);
-    c.mem
-        .read(GuestAddr(a[1]), &mut bytes)
-        .map_err(|_| Errno::EFAULT)?;
+    let (bytes, faulted) = copied_in(c, socket, &[(a[1], len)])?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2291,7 +2329,7 @@ fn send_to_file(
         &file,
         socket,
         to.as_ref(),
-        &bytes,
+        (&bytes, faulted),
         a[3],
         &mut Passed::new(),
         sender,
@@ -2392,15 +2430,7 @@ fn send_message_file(
     let lookup = header.name.is_some() && check_address(socket, &address, total)?;
     socket.check_out_of_band_send(a[2], false, total)?;
     socket.check_datagram_send(total)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-    for &(base, len) in &header.iov {
-        let start = bytes.len();
-        bytes.resize(start + len, 0);
-        c.mem
-            .read(GuestAddr(base), &mut bytes[start..])
-            .map_err(|_| Errno::EFAULT)?;
-    }
+    let (bytes, faulted) = copied_in(c, socket, &header.iov)?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2420,7 +2450,7 @@ fn send_message_file(
         &file,
         socket,
         to.as_ref(),
-        &bytes,
+        (&bytes, faulted),
         a[2],
         &mut passed,
         sender,
@@ -2478,22 +2508,26 @@ fn receive_message_file(
 /// the last one out of band, as Linux's `unix_stream_sendmsg` and
 /// `queue_oob`; the descriptors go with the first part sent, and every part
 /// carries `sender`'s credentials. A datagram goes `to` the socket an
-/// address named, if any.
+/// address named, if any. Bytes whose copy faulted send the parts before
+/// the fault ([`copied_in`]), and so never reach an out-of-band byte.
 #[expect(clippy::too_many_arguments, reason = "sendmsg's own parts")]
 fn send_bytes(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &SocketPairEnd,
     to: Option<&Arc<crate::unix::UnixSocket>>,
-    bytes: &[u8],
+    (bytes, faulted): (&[u8], bool),
     flags: u64,
     passed: &mut Passed,
     sender: Sender,
 ) -> Result<u64, Errno> {
     let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
-    let Some((&last, data)) = bytes.split_last().filter(|_| flags & MSG_OOB != 0) else {
+    let Some((&last, data)) = bytes
+        .split_last()
+        .filter(|_| flags & MSG_OOB != 0 && !faulted)
+    else {
         return crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
-            socket.send_to(to, b, passed, sender)
+            socket.send_copied(to, b, passed, sender, faulted)
         });
     };
     let sent = if data.is_empty() {
@@ -4619,6 +4653,10 @@ impl SocketPairEnd {
     fn is_pipe(&self) -> bool {
         self.pair.pipe.load(Ordering::SeqCst)
     }
+    /// Whether this is an AF_UNIX stream's end, which sends in parts.
+    pub(crate) fn sends_in_parts(&self) -> bool {
+        !self.is_pipe() && !self.pair.messages()
+    }
     /// The signals side `side` owes for `reason`: to its owner if it is
     /// open with `O_ASYNC`, and for a pipe to the owner of each description
     /// of it that is.
@@ -5559,6 +5597,20 @@ impl SocketPairEnd {
         passed: &mut Passed,
         sender: Sender,
     ) -> Result<usize, Errno> {
+        self.send_copied(to, buf, passed, sender, false)
+    }
+    /// [`Self::send_to`] of the bytes a stream's copy-in took before the
+    /// page that faults, when `faulted`: as Linux's `unix_stream_sendmsg`
+    /// copies each part in as it sends it, the parts before the one the
+    /// fault is in go, and with none of them the send is EFAULT.
+    pub(crate) fn send_copied(
+        &self,
+        to: Option<&Arc<crate::unix::UnixSocket>>,
+        buf: &[u8],
+        passed: &mut Passed,
+        sender: Sender,
+        faulted: bool,
+    ) -> Result<usize, Errno> {
         if self.unconnected.load(Ordering::SeqCst) {
             return Err(Errno(107));
         }
@@ -5574,7 +5626,7 @@ impl SocketPairEnd {
         let part = self.part_size();
         let sockets = passed.iter().any(|d| socket_end(&d.file).is_some());
         let before = passed.len();
-        let result = self.send_data(buf, passed, sender, part);
+        let result = self.send_data(buf, passed, sender, part, faulted);
         if sockets && passed.len() < before {
             in_flight(&self.pair);
         }
@@ -5783,13 +5835,15 @@ impl SocketPairEnd {
     /// Sends `buf`, a stream's in parts of at most `part` bytes, the
     /// descriptors with the first, as Linux's `unix_stream_sendmsg` does;
     /// with the count, whether a read of the stream waited, which the send
-    /// ends ([`wait_data`]).
+    /// ends ([`wait_data`]). A stream's `buf` that is `faulted` ends with
+    /// the bytes copied of the part the fault is in, which does not go.
     fn send_data(
         &self,
         buf: &[u8],
         passed: &mut Passed,
         sender: Sender,
         part: usize,
+        faulted: bool,
     ) -> Result<(usize, bool), Errno> {
         let from = self.unix().map(|socket| socket.address());
         let mut sides = self
@@ -5931,12 +5985,31 @@ impl SocketPairEnd {
             self.pair.hub.changed();
             return Ok((buf.len(), false));
         }
+        // The whole parts before the one the copy faults in.
+        let whole = if faulted {
+            buf.len() / part * part
+        } else {
+            buf.len()
+        };
+        let room = self.sent.load(Ordering::SeqCst) < self.send_buffer();
+        // A first part that faults ends the send before it looks at the
+        // peer, as unix_stream_sendmsg copies a part in before it does.
+        if whole == 0 && faulted && !sides[self.side].write_shutdown && room {
+            return Err(Errno::EFAULT);
+        }
         if sides[self.side].write_shutdown
             || sides[1 - self.side].closed
             || sides[1 - self.side].read_shutdown
         {
             return Err(Errno(32));
         }
+        // With no room for it, the faulting part waits for room as any
+        // part does.
+        if whole == 0 && faulted {
+            NO_ROOM.set(true);
+            return Err(Errno::EAGAIN);
+        }
+        let buf = &buf[..whole];
         let peer = &mut sides[1 - self.side];
         // A pipe takes what its capacity has room for. A stream socket
         // sends part by part while its send buffer has room, as Linux's

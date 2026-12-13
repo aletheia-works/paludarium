@@ -5168,3 +5168,55 @@ fn integration_socket_read_and_readv_copy_out_up_to_the_fault() {
         assert_eq!(f.ret(19, [b, vector, 2, 0, 0, 0]), 3);
     }
 }
+
+#[test]
+fn integration_stream_send_from_a_faulting_buffer_sends_the_parts_before_it() {
+    let mut f = Fixture::new();
+    let end = DATA + 0x4000;
+    let efault = Errno::EFAULT.to_syscall_return();
+    let eagain = Errno::EAGAIN.to_syscall_return();
+    let src = DATA + 0x1000;
+    f.mem.write(GuestAddr(src), &[7u8; 8064]).unwrap();
+    let (a, b) = pair(&mut f, 53, [1, 1 | 0o4000, 0, DATA, 0, 0]);
+    // SO_SNDBUF 4096 is kept doubled: parts of 8192 / 2 - 64 bytes.
+    f.mem
+        .write(GuestAddr(BYTES), &4096u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [a, 1, 7, BYTES, 4, 0]), 0);
+    // A read that faults in the second part takes the first.
+    assert_eq!(f.ret(1, [a, src, 8064, 0, 0, 0]), 8064);
+    assert_eq!(f.ret(0, [b, end - 6000, 8064, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 4032);
+    // write, sendto and writev whose buffer faults in the second part send
+    // the first; the reader finds only it.
+    assert_eq!(f.ret(1, [a, end - 6000, 8064, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), eagain);
+    assert_eq!(f.ret(44, [a, end - 6000, 8064, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 4032);
+    let iov: Vec<u8> = [src, 100, end - 5000, 8000]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let vector = DATA + 0x3000;
+    f.mem.write(GuestAddr(vector), &iov).unwrap();
+    assert_eq!(f.ret(20, [a, vector, 2, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 4032);
+    let header: Vec<u8> = [0, 0, vector, 2, 0, 0, 0]
+        .iter()
+        .flat_map(|v: &u64| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(vector + 0x100), &header).unwrap();
+    assert_eq!(f.ret(46, [a, vector + 0x100, 0, 0, 0, 0]), 4032);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 4032);
+    // One that faults in the first part sends nothing.
+    assert_eq!(f.ret(1, [a, end - 100, 8064, 0, 0, 0]), efault);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), eagain);
+    // It faults before it finds the peer gone, so no EPIPE.
+    assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.ret(1, [a, end - 100, 8064, 0, 0, 0]), efault);
+    // A datagram is whole or not at all.
+    let (c, d) = pair(&mut f, 53, [1, 2 | 0o4000, 0, DATA, 0, 0]);
+    assert_eq!(f.ret(1, [c, end - 100, 200, 0, 0, 0]), efault);
+    assert_eq!(f.ret(0, [d, src, 8064, 0, 0, 0]), eagain);
+}

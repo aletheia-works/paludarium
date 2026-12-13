@@ -612,6 +612,59 @@ static int case_socket_read(void) {
     return 0;
 }
 
+/* What the reader of a stream finds, all of it, without waiting. */
+static long drained(int fd) {
+    static char sink[16384];
+    long total = 0, r;
+    while ((r = recv(fd, sink, sizeof sink, MSG_DONTWAIT)) > 0) total += r;
+    return total;
+}
+
+/* write, send, writev and sendmsg on an AF_UNIX stream from a buffer that
+ * runs into an unmapped page. Linux's unix_stream_sendmsg copies each part
+ * in as it sends it, so the parts before the one the fault lands in go and
+ * the call gives their bytes, or EFAULT for none, before it looks at the
+ * peer. SO_SNDBUF 4096 makes the parts 4032 bytes. A datagram is whole or
+ * not at all. A read that faults in the second part takes the first. */
+static int case_socket_send(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *map = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED || munmap(map + 2 * page, page)) return 110;
+    memset(map, 'x', 2 * page);
+    char *end = map + 2 * page, *second = end - 6000, *first = end - 100;
+    static char whole[8064];
+    memset(whole, 'y', sizeof whole);
+    int s[2], d[2], size = 4096;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s) ||
+        socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, d) ||
+        setsockopt(s[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size))
+        return 111;
+    long r = result(write(s[0], whole, sizeof whole));
+    long got = result(read(s[1], second, sizeof whole));
+    printf("read: sent=%ld got=%ld rest=%ld\n", r, got, drained(s[1]));
+    printf("write: second=%ld", result(write(s[0], second, sizeof whole)));
+    printf(" got=%ld", drained(s[1]));
+    printf(" first=%ld", result(write(s[0], first, sizeof whole)));
+    printf(" got=%ld\n", drained(s[1]));
+    printf("send: second=%ld", result(send(s[0], second, sizeof whole, 0)));
+    printf(" got=%ld\n", drained(s[1]));
+    struct iovec two[2] = {{whole, 100}, {end - 5000, 8000}};
+    printf("writev: second=%ld", result(writev(s[0], two, 2)));
+    printf(" got=%ld\n", drained(s[1]));
+    struct msghdr message = {.msg_iov = two, .msg_iovlen = 2};
+    printf("sendmsg: second=%ld", result(sendmsg(s[0], &message, 0)));
+    printf(" got=%ld\n", drained(s[1]));
+    close(s[1]);
+    printf("closed: first=%ld\n", result(send(s[0], first, sizeof whole, MSG_NOSIGNAL)));
+    printf("datagram: first=%ld", result(write(d[0], first, 200)));
+    printf(" got=%ld\n", drained(d[1]));
+    close(s[0]);
+    close(d[0]);
+    close(d[1]);
+    munmap(map, 2 * page);
+    return 0;
+}
+
 /* recv(2) of each AF_UNIX kind into a buffer that runs into the page. A
  * stream copies send by send: the one the fault lands in writes its bytes
  * up to it but stays, and the call gives what came before (EFAULT for
@@ -1377,6 +1430,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmmsg")) return case_recvmmsg();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socket-read")) return case_socket_read();
+    if (!strcmp(mode, "copy-out-socket-send")) return case_socket_send();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
     if (!strcmp(mode, "copy-out-taken")) return case_taken();

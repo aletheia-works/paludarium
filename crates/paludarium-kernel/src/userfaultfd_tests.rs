@@ -1756,7 +1756,7 @@ fn a_pin_waits_for_a_userfaultfd_with_its_earlier_pages_pinned() {
             pid: kernel.process.pid,
         });
         let _faults = KernelFaults::enter(&thread.state);
-        let _copies = KernelCopies::install(copies, 0, false);
+        let _copies = KernelCopies::install(copies, 0, (false, false));
         mem.pin(GuestAddr(AREA), 3 * PAGE as usize)
     };
     let pinned = served_by(&mut f, fd, pin, |call, mem, address| {

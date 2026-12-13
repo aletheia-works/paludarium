@@ -8364,11 +8364,19 @@ impl AddressSpaceData {
     /// `addr` is below `vm.mmap_min_addr` (`EPERM`), when a mapping below that
     /// does not grow down and can be accessed ends less than
     /// [`STACK_GUARD_GAP`] under `addr`, when the VMA would then be larger
-    /// than `stack_limit` (`RLIMIT_STACK`), or when it is locked and its new
-    /// pages would take the locked ones past `lock_limit` pages
-    /// (`acct_stack_growth`). Whether it grew: an address something already
-    /// maps is not grown to.
-    fn grow_down(&mut self, addr: u64, stack_limit: u64, lock_limit: u64) -> bool {
+    /// than `stack_limit` (`RLIMIT_STACK`), when it is locked and its new
+    /// pages would take the locked ones past `lock_limit` pages, or when
+    /// it is charged against overcommit (`VM_ACCOUNT`) and `overcommit` does
+    /// not allow its new pages, the last test (`acct_stack_growth`, as
+    /// master weighs them: v7.0 weighs those of any VMA).
+    /// Whether it grew: an address something already maps is not grown to.
+    fn grow_down(
+        &mut self,
+        addr: u64,
+        stack_limit: u64,
+        lock_limit: u64,
+        mut overcommit: Overcommit,
+    ) -> bool {
         let addr = addr & !(PAGE_SIZE - 1);
         if self.mapping_at(addr).is_some() {
             return false;
@@ -8392,6 +8400,7 @@ impl AddressSpaceData {
         let grow = (next.start.0 - addr) / PAGE_SIZE;
         if end - addr > stack_limit
             || next.locked.is_some() && self.locked_pages().saturating_add(grow) > lock_limit
+            || next.account && !overcommit.take(grow)
         {
             return false;
         }
@@ -9605,8 +9614,14 @@ impl MemoryView {
         Some(f(&mut guard))
     }
     /// [`AddressSpace::grow_down`], if the space still lives.
-    pub fn grow_down(&self, addr: GuestAddr, stack_limit: u64, lock_limit: u64) -> bool {
-        self.with_guard(|data| data.grow_down(addr.0, stack_limit, lock_limit))
+    pub fn grow_down(
+        &self,
+        addr: GuestAddr,
+        stack_limit: u64,
+        lock_limit: u64,
+        overcommit: Overcommit,
+    ) -> bool {
+        self.with_guard(|data| data.grow_down(addr.0, stack_limit, lock_limit, overcommit))
             .unwrap_or(false)
     }
     /// [`AddressSpace::userfault_for`], if the space still lives.
@@ -11256,8 +11271,15 @@ impl AddressSpace {
     /// Extends the mapping above `addr` down to it when it grows down and
     /// may, as Linux's page fault does (see [`AddressSpaceData::grow_down`]):
     /// whether it grew.
-    pub fn grow_down(&self, addr: GuestAddr, stack_limit: u64, lock_limit: u64) -> bool {
-        self.locked().grow_down(addr.0, stack_limit, lock_limit)
+    pub fn grow_down(
+        &self,
+        addr: GuestAddr,
+        stack_limit: u64,
+        lock_limit: u64,
+        overcommit: Overcommit,
+    ) -> bool {
+        self.locked()
+            .grow_down(addr.0, stack_limit, lock_limit, overcommit)
     }
     /// See [`AddressSpaceData::drop_new`].
     pub fn drop_new(&self, addr: GuestAddr, end: u64) {

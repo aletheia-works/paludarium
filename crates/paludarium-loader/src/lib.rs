@@ -514,8 +514,14 @@ impl StackWriter<'_> {
         self.sp = self.sp.checked_sub(len).ok_or(LoadError::TooLarge)?;
         // What goes below the mapping grows it, as Linux's
         // `create_elf_tables` extends the stack's VMA to the pointers it
-        // writes (`find_extend_vma_locked`).
-        self.mem.grow_down(GuestAddr(self.sp), self.limit, u64::MAX);
+        // writes (`find_extend_vma_locked`). What the new image charges
+        // against overcommit the kernel weighs once it has loaded.
+        self.mem.grow_down(
+            GuestAddr(self.sp),
+            self.limit,
+            u64::MAX,
+            paludarium_mmu::Overcommit::Always,
+        );
         self.mem
             .write(GuestAddr(self.sp), data)
             .map_err(|_| LoadError::TooLarge)?;
@@ -526,6 +532,30 @@ impl StackWriter<'_> {
         self.push_bytes(&[0])?;
         self.push_bytes(s)
     }
+}
+
+/// The pages of the stack that the argument and environment strings and
+/// `execfn` take, from a word under its top down, as Linux's `copy_strings`
+/// fills them: `bprm_mm_init`'s first page, then one more as each is reached
+/// (`get_arg_page`).
+///
+/// # Errors
+///
+/// [`LoadError::TooLarge`] when they do not fit under the top.
+pub fn argument_pages(start: &StartInfo<'_>) -> Result<u64, LoadError> {
+    let held: u64 = start
+        .argv
+        .iter()
+        .chain(start.envp)
+        .map(Vec::as_slice)
+        .chain([start.execfn])
+        .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
+        .fold(0u64, u64::saturating_add);
+    let bottom = (STACK_TOP - 8)
+        .checked_sub(held)
+        .ok_or(LoadError::TooLarge)?
+        & !(PAGE_SIZE - 1);
+    Ok((STACK_TOP - bottom) / PAGE_SIZE)
 }
 
 /// Builds the initial stack. Returns the 16-byte aligned stack pointer,
@@ -545,22 +575,10 @@ fn build_stack(
     if strings > MAX_ARG_BYTES {
         return Err(LoadError::TooLarge);
     }
-    // The pages that hold the strings, from a word under the top down, and
-    // `STACK_EXPAND` more within `RLIMIT_STACK`: Linux's `setup_arg_pages`
-    // expands the VMA it copied the strings to this far, and no less.
-    let held: u64 = start
-        .argv
-        .iter()
-        .chain(start.envp)
-        .map(Vec::as_slice)
-        .chain([start.execfn])
-        .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
-        .fold(0u64, u64::saturating_add);
-    let strings_bottom = (STACK_TOP - 8)
-        .checked_sub(held)
-        .ok_or(LoadError::TooLarge)?
-        & !(PAGE_SIZE - 1);
-    let strings_size = STACK_TOP - strings_bottom;
+    // The pages that hold the strings and `STACK_EXPAND` more within
+    // `RLIMIT_STACK`: Linux's `setup_arg_pages` expands the VMA it copied
+    // the strings to this far, and no less.
+    let strings_size = argument_pages(start)? * PAGE_SIZE;
     let size = strings_size
         .max((start.stack_limit & !(PAGE_SIZE - 1)).min(strings_size.saturating_add(STACK_EXPAND)));
     mem.map(

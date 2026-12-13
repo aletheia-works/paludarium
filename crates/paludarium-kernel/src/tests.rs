@@ -5919,6 +5919,98 @@ mod mprotect_order {
         assert_eq!(&got, b"grown");
     }
 
+    /// A mapping that grows down is charged as its VMA is (`VM_ACCOUNT`):
+    /// a strict overcommit that has no room for its new pages refuses them,
+    /// the last test of `acct_stack_growth`, and the fault is the signal's.
+    #[test]
+    fn a_strict_overcommit_refuses_what_a_stack_grows_by() {
+        const MAP_GROWSDOWN: u64 = 0x100;
+        let mut f = fixture();
+        let at = 0x60_0000;
+        let flags = 0x02 | 0x10 | 0x20 | MAP_GROWSDOWN;
+        assert_eq!(f.ret(9, &[at, 0x1000, 3, flags, u64::MAX, 0]), at);
+        let set = |f: &mut Fixture, path: &[u8], value: &[u8]| {
+            f.mem.write(GuestAddr(DATA), path).unwrap();
+            let fd = f.ret(2, &[DATA, 1, 0]);
+            f.mem.write(GuestAddr(DATA + 0x200), value).unwrap();
+            let n = value.len() as u64;
+            assert_eq!(f.ret(1, &[fd, DATA + 0x200, n]), n);
+            assert_eq!(f.ret(3, &[fd]), 0);
+        };
+        set(&mut f, b"/proc/sys/vm/overcommit_memory\0", b"2");
+        set(&mut f, b"/proc/sys/vm/user_reserve_kbytes\0", b"0");
+        // Room for two pages: one more is taken, as the room stays above it.
+        let committed = f.kernel.processes.committed_pages();
+        let kbytes = format!("{}", (committed + 2) * 4);
+        set(
+            &mut f,
+            b"/proc/sys/vm/overcommit_kbytes\0",
+            kbytes.as_bytes(),
+        );
+        let fault = |addr| ExitReason::PageFault {
+            rip: GuestAddr(0x1234),
+            addr: GuestAddr(addr),
+            write: true,
+            fetch: false,
+            mapped: false,
+            present: false,
+        };
+        assert_eq!(
+            f.kernel.handle(&mut f.thread, &f.mem, fault(at - 8)),
+            Next::Resume
+        );
+        assert_eq!(
+            f.mem.vma_at(GuestAddr(at)),
+            Some((GuestAddr(at - 0x1000), 0x2000))
+        );
+        assert_eq!(f.kernel.processes.committed_pages(), committed + 1);
+        // Then none: the VMA stays, and the fault is SIGSEGV.
+        assert_eq!(
+            f.kernel.handle(&mut f.thread, &f.mem, fault(at - 0x1008)),
+            Next::Exit(ExitStatus::Signaled(signal::SIGSEGV))
+        );
+        assert_eq!(
+            f.mem.vma_at(GuestAddr(at)),
+            Some((GuestAddr(at - 0x1000), 0x2000))
+        );
+    }
+
+    /// Overcommit that is not strict (0, the default, and 1) lets a stack
+    /// grow whatever the commit limit is.
+    #[test]
+    fn an_overcommit_that_is_not_strict_lets_a_stack_grow() {
+        const MAP_GROWSDOWN: u64 = 0x100;
+        for mode in [b"0", b"1"] {
+            let mut f = fixture();
+            let at = 0x60_0000;
+            let flags = 0x02 | 0x10 | 0x20 | MAP_GROWSDOWN;
+            assert_eq!(f.ret(9, &[at, 0x1000, 3, flags, u64::MAX, 0]), at);
+            for (path, value) in [
+                (&b"/proc/sys/vm/overcommit_kbytes\0"[..], &b"4"[..]),
+                (b"/proc/sys/vm/overcommit_memory\0", mode),
+            ] {
+                f.mem.write(GuestAddr(DATA), path).unwrap();
+                let fd = f.ret(2, &[DATA, 1, 0]);
+                f.mem.write(GuestAddr(DATA + 0x200), value).unwrap();
+                assert_eq!(f.ret(1, &[fd, DATA + 0x200, 1]), 1);
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            let fault = ExitReason::PageFault {
+                rip: GuestAddr(0x1234),
+                addr: GuestAddr(at - 0x3ff8),
+                write: true,
+                fetch: false,
+                mapped: false,
+                present: false,
+            };
+            assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, fault), Next::Resume);
+            assert_eq!(
+                f.mem.vma_at(GuestAddr(at)),
+                Some((GuestAddr(at - 0x4000), 0x5000))
+            );
+        }
+    }
+
     #[test]
     fn a_map_growsdown_mapping_grows_down_at_a_fault() {
         const MAP_GROWSDOWN: u64 = 0x100;

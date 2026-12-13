@@ -241,9 +241,16 @@ verified.
   (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
   `vm/overcommit_memory` bounds what is charged as Linux's
   `__vm_enough_memory` does (see [features](./features)), with these
-  differences. What `execve` maps and a stack that grows down count in
-  `Committed_AS`, but a strict overcommit (2) refuses neither, where
-  Linux's exec then fails and its stack does not grow (`SIGSEGV`). A strict overcommit counts the
+  differences. `execve` weighs the new image's charges once it has loaded
+  it, after its strings, and those past the point of no return VMA by VMA
+  in address order, where Linux weighs them as it maps each, in its own
+  order: an exec at the very edge of the limit may be refused at another
+  of them, which ends it by `SIGSEGV` all the same. A mapping that grows
+  down has its new pages weighed only when it is charged (`VM_ACCOUNT`),
+  as master does since a fix marked for the stable kernels (b1ee87802111),
+  where v7.0 weighs those of one that is not (`MAP_NORESERVE`) too, adds
+  them to `Committed_AS` and never takes them off: that leak is the
+  kernel's bug, which is not copied. A strict overcommit counts the
   pages a tmpfs or memfd file takes in (`shmem_acct_blocks`) but never
   refuses one, where Linux's write gives `ENOSPC` and its fault `SIGBUS`
   past what is left: what is left is counted over every address space

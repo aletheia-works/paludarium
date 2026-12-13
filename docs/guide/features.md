@@ -5908,7 +5908,15 @@ kernel.
   fault or a long symbolic link takes it in, and give it back as a
   truncation, a hole punched or the file's end frees it
   (`shmem_acct_blocks`), so `Committed_AS` and a strict overcommit count
-  them (see [limitations](./limitations)).
+  them (see [limitations](./limitations)). A mapping that grows down has
+  its new pages weighed last (`acct_stack_growth`) when it is charged, as
+  master weighs them (see [limitations](./limitations)): a growth refused
+  leaves the fault to `SIGSEGV`. `execve` charges the
+  new image while the old one is still charged up to its point of no
+  return: the stack's first page (`ENOMEM`), then each page more its
+  strings take (`E2BIG`); past it, the old image is given back unless
+  another process (a `vfork` parent) still uses it, and the stack's 128 KiB,
+  the segments and the heap refused end the process by `SIGSEGV`.
   `overcommit_ratio` (50 at first) and
   `overcommit_kbytes` (0) are the machine's too, root's of mode 0644, as
   Linux's `mm/util.c` has them: the ratio takes any `int` (`proc_dointvec`),

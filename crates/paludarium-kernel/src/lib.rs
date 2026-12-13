@@ -982,16 +982,20 @@ impl paludarium_mmu::faults::Sink for Usage {
 const FAULT_ADDRESSES: usize = 4096;
 
 /// While it lives, the calling host thread's kernel accesses that fault are
-/// resolved by a [`userfaultfd::KernelCopies`], with the call's signal mask
-/// and `CAP_IPC_LOCK`; then by what was there.
+/// resolved by a [`userfaultfd::KernelCopies`], with the call's signal mask,
+/// `CAP_IPC_LOCK` and `CAP_SYS_ADMIN`; then by what was there.
 struct KernelCopies {
     resolver: Option<Arc<dyn paludarium_mmu::faults::Resolver>>,
-    call: (u64, bool),
+    call: (u64, bool, bool),
 }
 impl KernelCopies {
-    fn install(copies: Arc<userfaultfd::KernelCopies>, mask: u64, ipc_lock: bool) -> Self {
+    fn install(
+        copies: Arc<userfaultfd::KernelCopies>,
+        mask: u64,
+        (ipc_lock, sys_admin): (bool, bool),
+    ) -> Self {
         Self {
-            call: userfaultfd::enter_call(mask, ipc_lock),
+            call: userfaultfd::enter_call(mask, ipc_lock, sys_admin),
             resolver: paludarium_mmu::faults::set_resolver(Some(copies)),
         }
     }
@@ -1934,7 +1938,10 @@ impl Kernel {
         KernelCopies::install(
             copies,
             thread.state.signal_mask,
-            thread.state.credentials.capable(1 << 14),
+            (
+                thread.state.credentials.capable(1 << 14),
+                thread.state.credentials.capable(1 << 21),
+            ),
         )
     }
 
@@ -2234,7 +2241,7 @@ impl Kernel {
                 return self.terminate(thread, signal::SIGSEGV);
             }
             let stepped = self.ptrace_handler_entering(thread);
-            let limits = self.stack_limits(thread);
+            let limits = self.stack_limits(thread, mem);
             if signals::install(
                 &mut thread.state,
                 &mut thread.cpu,
@@ -2369,21 +2376,28 @@ impl Kernel {
         }
     }
 
-    /// What a mapping that grows down may grow to for `thread`
-    /// ([`AddressSpace::grow_down`]): its RLIMIT_STACK in bytes, and the
-    /// pages it may have locked, its RLIMIT_MEMLOCK unless it has
-    /// `CAP_IPC_LOCK`.
-    fn stack_limits(&self, thread: &Thread) -> (u64, u64) {
+    /// What a mapping that grows down in `mem` may grow to for `thread`
+    /// ([`AddressSpace::grow_down`]): its RLIMIT_STACK in bytes, the pages
+    /// it may have locked, its RLIMIT_MEMLOCK unless it has
+    /// `CAP_IPC_LOCK`, and what overcommit allows it to charge, weighed
+    /// before the space is locked to grow.
+    fn stack_limits(
+        &self,
+        thread: &Thread,
+        mem: &AddressSpace,
+    ) -> (u64, u64, paludarium_mmu::Overcommit) {
         const RLIMIT_STACK: usize = 3;
         const RLIMIT_MEMLOCK: usize = 8;
         const CAP_IPC_LOCK: u64 = 1 << 14;
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
         let stack = self.processes.soft_limit(self.process.pid, RLIMIT_STACK);
         let lock = if thread.state.credentials.capable(CAP_IPC_LOCK) {
             u64::MAX
         } else {
             self.processes.soft_limit(self.process.pid, RLIMIT_MEMLOCK) >> 12
         };
-        (stack, lock)
+        let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
+        (stack, lock, self.processes.overcommit(mem, admin))
     }
 
     /// Handles a stop of `thread` (W3, W4).
@@ -2457,8 +2471,9 @@ impl Kernel {
             ..
         } = reason
             && {
-                let (stack, lock) = self.stack_limits(thread);
-                mem.grow_down(addr, stack, lock) || Self::accessible(mem, addr, write, fetch)
+                let (stack, lock, overcommit) = self.stack_limits(thread, mem);
+                mem.grow_down(addr, stack, lock, overcommit)
+                    || Self::accessible(mem, addr, write, fetch)
             }
         {
             thread.cpu.rip = rip;

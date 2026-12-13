@@ -614,12 +614,27 @@ impl Processes {
         mem: &paludarium_mmu::AddressSpace,
         admin: bool,
     ) -> paludarium_mmu::Overcommit {
+        self.overcommit_of(mem.size_pages().1, admin)
+    }
+    /// [`Self::overcommit`] for an address space of `total` pages
+    /// (`total_vm`).
+    pub(crate) fn overcommit_of(&self, total: u64, admin: bool) -> paludarium_mmu::Overcommit {
+        self.overcommit_counted(total, admin, || self.committed_pages())
+    }
+    /// [`Self::overcommit_of`] with `committed` pages charged
+    /// (`Committed_AS`), asked only by a strict overcommit.
+    pub(crate) fn overcommit_counted(
+        &self,
+        total: u64,
+        admin: bool,
+        committed: impl FnOnce() -> u64,
+    ) -> paludarium_mmu::Overcommit {
         use paludarium_mmu::Overcommit;
         let ram = crate::syscalls::SYSINFO_RAM / 4096;
         match self.sysctls.overcommit_memory() {
             1 => Overcommit::Always,
             2 => {
-                let committed = i64::try_from(self.committed_pages()).unwrap_or(i64::MAX);
+                let committed = i64::try_from(committed()).unwrap_or(i64::MAX);
                 // `long allowed = vm_commit_limit()`, which a huge ratio
                 // wraps.
                 let mut allowed = self.sysctls.commit_limit(ram) as i64;
@@ -631,7 +646,7 @@ impl Processes {
                 if !admin {
                     allowed = allowed.wrapping_sub(admin_reserve as i64);
                 }
-                let total = i64::try_from(mem.size_pages().1).unwrap_or(i64::MAX);
+                let total = i64::try_from(total).unwrap_or(i64::MAX);
                 let user_reserve = i64::try_from(user_reserve).unwrap_or(i64::MAX);
                 allowed = allowed.wrapping_sub((total / 32).min(user_reserve));
                 Overcommit::Never {
@@ -640,6 +655,25 @@ impl Processes {
             }
             _ => Overcommit::Guess { pages: ram },
         }
+    }
+    /// Whether a process other than `pid` uses the address space
+    /// `identity` names ([`paludarium_mmu::MemoryView::identity`]), as a
+    /// `vfork` parent does: then an exec of `pid` does not free it
+    /// (`mmput` of an `mm` with other users).
+    pub(crate) fn memory_shared(&self, pid: u32, identity: usize) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .iter()
+            .filter(|&(&other, entry)| other != pid && entry.status.is_none())
+            .any(|(_, entry)| {
+                entry.group.threads().iter().any(|&(tid, _)| {
+                    entry
+                        .group
+                        .public(tid)
+                        .and_then(|public| public.memory)
+                        .is_some_and(|view| view.identity() == identity)
+                })
+            })
     }
     /// The pages charged against overcommit (`Committed_AS`) now
     /// ([`Self::committed_pages_of`] of every address space).
@@ -6133,6 +6167,33 @@ impl Kernel {
         if personality & crate::syscalls::ADDR_COMPAT_LAYOUT != 0 {
             memory.set_bottom_up(Some(GuestAddr(TASK_UNMAPPED_BASE)));
         }
+        // What overcommit lets the new image charge before the point of no
+        // return, the old one still counted: the stack's first page, which
+        // `bprm_mm_init` inserts (ENOMEM), then each page `copy_strings`
+        // grows it by (`get_arg_page`, E2BIG), each weighed with the new
+        // space's `total_vm` as it then is. Strings too many for the stack
+        // are the loader's E2BIG.
+        if let Ok(strings) = paludarium_loader::argument_pages(&start) {
+            const CAP_SYS_ADMIN: u64 = 1 << 21;
+            let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
+            let committed = std::cell::OnceCell::new();
+            let refused = (0..strings.max(1)).find(|&taken| {
+                let committed = || {
+                    committed
+                        .get_or_init(|| self.processes.committed_pages())
+                        .saturating_add(taken)
+                };
+                !self
+                    .processes
+                    .overcommit_counted(taken, admin, committed)
+                    .take(1)
+            });
+            if let Some(taken) = refused {
+                let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
+                self.settle(thread, mem, gathering, opens, exe)?;
+                return Err(if taken == 0 { Errno::ENOMEM } else { Errno(7) });
+            }
+        }
         // The loader reads the files whole, which is no open of the guest's:
         // exec's own are told of as Linux makes them.
         let report = reported_open();
@@ -6231,6 +6292,69 @@ impl Kernel {
                 paludarium_mmu::MappingKind::Anonymous,
             );
         }
+        // Past the point of no return, the rest of what the new image
+        // charges: `exec_mmap` has let go of the old space, uncharged unless
+        // another process still uses it, and the new credentials weigh the
+        // stack's expansion (`setup_arg_pages`), the segments, the heap and
+        // what `create_elf_tables` grows, each VMA with the space's
+        // `total_vm` before it. One overcommit refuses ends the process by
+        // SIGSEGV.
+        let overcommitted = {
+            const CAP_SYS_ADMIN: u64 = 1 << 21;
+            let admin = credentials.capable(CAP_SYS_ADMIN);
+            let strings = paludarium_loader::argument_pages(&start)
+                .unwrap_or(1)
+                .max(1);
+            let new = memory.view();
+            let old = mem.view();
+            // What is charged once the old space is let go, the strings'
+            // pages with it: asked only by a strict overcommit.
+            let base = std::cell::OnceCell::new();
+            let base = || {
+                *base.get_or_init(|| {
+                    let all = self.processes.committed_pages().saturating_add(strings);
+                    if self
+                        .processes
+                        .memory_shared(self.process.pid, old.identity())
+                    {
+                        all
+                    } else {
+                        all.saturating_sub(crate::proc::committed_pages(std::slice::from_ref(&old)))
+                    }
+                })
+            };
+            let (mut total, mut taken) = (strings, 0u64);
+            let mut next = 0;
+            let mut refused = false;
+            while let Some((start, end, charged)) = new.vma_from(next).map(|vma| {
+                (
+                    vma.start,
+                    vma.end,
+                    vma.flags & paludarium_mmu::vm::ACCOUNT != 0,
+                )
+            }) {
+                next = end;
+                let mut pages = (end - start) / 4096;
+                // The pages the strings took are charged already.
+                if start < paludarium_loader::STACK_TOP && end >= paludarium_loader::STACK_TOP {
+                    pages = pages.saturating_sub(strings);
+                }
+                if charged && pages > 0 {
+                    let committed = || base().saturating_add(taken);
+                    if !self
+                        .processes
+                        .overcommit_counted(total, admin, committed)
+                        .take(pages)
+                    {
+                        refused = true;
+                        break;
+                    }
+                    taken = taken.saturating_add(pages);
+                }
+                total = total.saturating_add(pages);
+            }
+            refused
+        };
         // All validation precedes retirement. Old siblings must stop touching
         // their image and shared descriptors before the replacement is visible.
         self.group.begin_exec(thread.tid)?;
@@ -6367,7 +6491,7 @@ impl Kernel {
         self.group.keep_peak(mem.resident_pages().0);
         self.exec_memory = Some(Arc::new(memory));
         self.release_vfork();
-        Ok((closed, image.fails || copy_failed))
+        Ok((closed, image.fails || copy_failed || overcommitted))
     }
 }
 /// What an exec that loaded its program gives: the descriptors it closed,

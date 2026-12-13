@@ -6470,6 +6470,182 @@ mod shm {
         mode(&mut k, &mut t, b"0");
     }
 
+    /// A strict overcommit refuses an exec as Linux's does. Before the point
+    /// of no return, with the old image still charged: the stack's first
+    /// page (`bprm_mm_init`'s `insert_vm_struct`, ENOMEM), then each page
+    /// more the strings take (`get_arg_page`, E2BIG). After it, the old
+    /// image let go: the rest of the new one, which ends the process by
+    /// SIGSEGV.
+    #[test]
+    fn a_strict_overcommit_refuses_an_exec_as_linux_does() {
+        let (mut k, mut t, m) = exec_setup();
+        // Pages for an argument of two stack pages and its pointers.
+        let args = 0x50_0000;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 9, [args, 0x3000, 3, 0x32, u64::MAX, 0]),
+            args
+        );
+        m.write(GuestAddr(args + 0x100), &[b'x'; 5000]).unwrap();
+        m.write_u64(GuestAddr(args), args + 0x100).unwrap();
+        for (name, value) in [("overcommit_memory", "2"), ("user_reserve_kbytes", "0")] {
+            let name = format!("../vm/{name}");
+            assert_eq!(write_kernel(&mut k, &mut t, &m, &name, value.as_bytes()), 1);
+        }
+        let room = |k: &mut Kernel, t: &mut Thread, pages: u64| {
+            let kbytes = format!("{}", (k.processes.committed_pages() + pages) * 4);
+            let n = kbytes.len() as u64;
+            assert_eq!(
+                write_kernel(k, t, &m, "../vm/overcommit_kbytes", kbytes.as_bytes()),
+                n
+            );
+        };
+        // Room for no page: the stack's first is refused.
+        room(&mut k, &mut t, 1);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]),
+            e(Errno::ENOMEM)
+        );
+        // Room for one: the second page of the strings is refused.
+        room(&mut k, &mut t, 2);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 59, [DATA, args, 0, 0, 0, 0]),
+            e(Errno(7))
+        );
+        assert!(k.take_exec_memory().is_none());
+        // Room for the strings and for what the old image gives back, but not
+        // for the 128 KiB the stack then takes: SIGSEGV.
+        let old = crate::proc::committed_pages(&[m.view()]);
+        assert!(old < 32, "{old}");
+        room(&mut k, &mut t, 2);
+        t.cpu.gpr[reg::RAX] = 59;
+        t.cpu.gpr[reg::RDI] = DATA;
+        t.cpu.gpr[reg::RSI] = 0;
+        t.cpu.gpr[reg::RDX] = 0;
+        let rip = t.cpu.rip;
+        assert_eq!(
+            k.handle(&mut t, &m, ExitReason::Syscall { rip }),
+            Next::Exit(ExitStatus::Signaled(crate::signal::SIGSEGV))
+        );
+    }
+
+    /// Past the point of no return the old image's charge is given back
+    /// only when no other process uses its space (`mmput`): not for a child
+    /// that shares its parent's (`CLONE_VM`, as `vfork` does), whose exec
+    /// then has room only for what the old image did not take.
+    #[test]
+    fn an_exec_gives_back_the_old_image_only_when_nothing_else_uses_it() {
+        let run = |shared: bool| {
+            let (mut k, mut t, m) = exec_setup();
+            // 64 pages charged in the old image.
+            let old = syscall(&mut k, &mut t, &m, 9, [0, 64 << 12, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(old & 4095, 0);
+            for (name, value) in [("overcommit_memory", "2"), ("user_reserve_kbytes", "0")] {
+                let name = format!("../vm/{name}");
+                assert_eq!(write_kernel(&mut k, &mut t, &m, &name, value.as_bytes()), 1);
+            }
+            // The parent lives on, its space the child's.
+            let mut _parent = None;
+            let (mut k, mut t) = if shared {
+                // CLONE_VM | SIGCHLD.
+                let pid = syscall(&mut k, &mut t, &m, 56, [0x100 | 17, 0, 0, 0, 0, 0]);
+                assert!(pid < 1 << 20);
+                let child = k.take_child().unwrap();
+                _parent = Some((k, t));
+                child
+            } else {
+                (Box::new(k), t)
+            };
+            // Room for the strings' page and one more.
+            let kbytes = format!("{}", (k.processes.committed_pages() + 2) * 4);
+            let n = kbytes.len() as u64;
+            assert_eq!(
+                write_kernel(
+                    &mut k,
+                    &mut t,
+                    &m,
+                    "../vm/overcommit_kbytes",
+                    kbytes.as_bytes()
+                ),
+                n
+            );
+            t.cpu.gpr[reg::RAX] = 59;
+            t.cpu.gpr[reg::RDI] = DATA;
+            t.cpu.gpr[reg::RSI] = 0;
+            t.cpu.gpr[reg::RDX] = 0;
+            let rip = t.cpu.rip;
+            k.handle(&mut t, &m, ExitReason::Syscall { rip })
+        };
+        // Its own space: the 64 pages back make room for the new image.
+        assert_ne!(
+            run(false),
+            Next::Exit(ExitStatus::Signaled(crate::signal::SIGSEGV))
+        );
+        // A shared one: they stay charged, and the stack's 128 KiB is refused.
+        assert_eq!(
+            run(true),
+            Next::Exit(ExitStatus::Signaled(crate::signal::SIGSEGV))
+        );
+    }
+
+    /// Overcommit that is not strict (0, the default, and 1) lets an exec
+    /// through whatever the commit limit is, as the stack's growth.
+    #[test]
+    fn an_overcommit_that_is_not_strict_lets_an_exec_through() {
+        for mode in [b"0", b"1"] {
+            let (mut k, mut t, m) = exec_setup();
+            let page = syscall(&mut k, &mut t, &m, 9, [0, 4096, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(page & 4095, 0);
+            assert_eq!(
+                write_kernel(&mut k, &mut t, &m, "../vm/overcommit_kbytes", b"4"),
+                1
+            );
+            assert_eq!(
+                write_kernel(&mut k, &mut t, &m, "../vm/overcommit_memory", mode),
+                1
+            );
+            assert_eq!(syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+            let em = k.take_exec_memory().unwrap();
+            let stack = em
+                .view()
+                .vma_from(paludarium_loader::STACK_TOP - 1)
+                .unwrap();
+            assert_eq!(stack.end - stack.start, 33 * 4096);
+        }
+    }
+
+    /// With room enough, the exec goes through and its image is charged.
+    #[test]
+    fn a_strict_overcommit_lets_an_exec_with_room_through() {
+        let (mut k, mut t, m) = exec_setup();
+        let page = syscall(&mut k, &mut t, &m, 9, [0, 4096, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(page & 4095, 0);
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "../vm/overcommit_memory", b"2"),
+            1
+        );
+        let kbytes = format!("{}", (k.processes.committed_pages() + 4096) * 4);
+        let n = kbytes.len() as u64;
+        assert_eq!(
+            write_kernel(
+                &mut k,
+                &mut t,
+                &m,
+                "../vm/overcommit_kbytes",
+                kbytes.as_bytes()
+            ),
+            n
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        let em = k.take_exec_memory().unwrap();
+        // The stack: a page of strings and 128 KiB, charged.
+        let stack = em
+            .view()
+            .vma_from(paludarium_loader::STACK_TOP - 1)
+            .unwrap();
+        assert_eq!(stack.end - stack.start, 33 * 4096);
+        assert!(stack.flags & paludarium_mmu::vm::ACCOUNT != 0);
+    }
+
     #[test]
     fn nr_open_and_pipe_max_size_bound_tables_limits_and_pipes() {
         let (mut k, mut t, m) = setup();

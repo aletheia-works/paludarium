@@ -522,23 +522,48 @@ fn a_mapping_that_grows_down_grows_as_linux_expand_downwards_does() {
         )
         .unwrap();
     // Not before it is marked.
-    assert!(!m.grow_down(GuestAddr(top - 1), u64::MAX, u64::MAX));
+    assert!(!m.grow_down(GuestAddr(top - 1), u64::MAX, u64::MAX, Overcommit::Always));
     m.grow_new_down(at, top + 2 * PAGE_SIZE);
     let start = |m: &AddressSpace| m.vma_at(GuestAddr(top)).unwrap().0.0;
     // An access anywhere below takes the pages from its own up.
-    assert!(m.grow_down(GuestAddr(top - 3 * PAGE_SIZE + 5), u64::MAX, u64::MAX));
+    assert!(m.grow_down(
+        GuestAddr(top - 3 * PAGE_SIZE + 5),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     assert_eq!(start(&m), top - 3 * PAGE_SIZE);
     m.write(GuestAddr(top - 3 * PAGE_SIZE), &[7]).unwrap();
     assert!(m.view().vma_from(top).unwrap().flags & vm::GROWSDOWN != 0);
     // Within it, nothing grows, a guard page included.
-    assert!(!m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, u64::MAX));
+    assert!(!m.grow_down(
+        GuestAddr(top - PAGE_SIZE),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     m.guard(GuestAddr(top - PAGE_SIZE), top, true).unwrap();
-    assert!(!m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, u64::MAX));
+    assert!(!m.grow_down(
+        GuestAddr(top - PAGE_SIZE),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     m.guard(GuestAddr(top - PAGE_SIZE), top, false).unwrap();
     // RLIMIT_STACK bounds the whole VMA, 5 pages here.
     let low = top - 3 * PAGE_SIZE;
-    assert!(!m.grow_down(GuestAddr(low - 2 * PAGE_SIZE), 6 * PAGE_SIZE, u64::MAX));
-    assert!(m.grow_down(GuestAddr(low - PAGE_SIZE), 6 * PAGE_SIZE, u64::MAX));
+    assert!(!m.grow_down(
+        GuestAddr(low - 2 * PAGE_SIZE),
+        6 * PAGE_SIZE,
+        u64::MAX,
+        Overcommit::Always
+    ));
+    assert!(m.grow_down(
+        GuestAddr(low - PAGE_SIZE),
+        6 * PAGE_SIZE,
+        u64::MAX,
+        Overcommit::Always
+    ));
     let low = low - PAGE_SIZE;
     // A mapping below that can be accessed keeps the guard gap free.
     let other = low - STACK_GUARD_GAP - PAGE_SIZE;
@@ -549,10 +574,20 @@ fn a_mapping_that_grows_down_grows_as_linux_expand_downwards_does() {
         MappingKind::Anonymous,
     )
     .unwrap();
-    assert!(!m.grow_down(GuestAddr(low - PAGE_SIZE), u64::MAX, u64::MAX));
+    assert!(!m.grow_down(
+        GuestAddr(low - PAGE_SIZE),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     m.protect_shared(GuestAddr(other), PAGE_SIZE, Prot::NONE)
         .unwrap();
-    assert!(m.grow_down(GuestAddr(low - PAGE_SIZE), u64::MAX, u64::MAX));
+    assert!(m.grow_down(
+        GuestAddr(low - PAGE_SIZE),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     // A hint in the gap is not taken, and the search leaves the gap free.
     let gap_start = low - PAGE_SIZE - STACK_GUARD_GAP;
     let hinted = m
@@ -591,7 +626,12 @@ fn a_mapping_that_grows_down_grows_as_linux_expand_downwards_does() {
         MappingKind::Stack,
     )
     .unwrap();
-    assert!(!low.grow_down(GuestAddr(MMAP_MIN_ADDR - 1), u64::MAX, u64::MAX));
+    assert!(!low.grow_down(
+        GuestAddr(MMAP_MIN_ADDR - 1),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
 }
 
 #[test]
@@ -609,14 +649,29 @@ fn spaces_follow_their_machine_s_mmap_min_addr() {
             MappingKind::Stack,
         )
         .unwrap();
-    assert!(!space.grow_down(GuestAddr(MMAP_MIN_ADDR - 1), u64::MAX, u64::MAX));
+    assert!(!space.grow_down(
+        GuestAddr(MMAP_MIN_ADDR - 1),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     // Lowered, a stack grows below the old bound, in the space and in its
     // fork, which shares the value.
     min.store(PAGE_SIZE, Ordering::SeqCst);
     let fork = space.fork().unwrap();
     assert_eq!(fork.min_addr(), PAGE_SIZE);
-    assert!(space.grow_down(GuestAddr(MMAP_MIN_ADDR - 1), u64::MAX, u64::MAX));
-    assert!(!space.grow_down(GuestAddr(PAGE_SIZE - 1), u64::MAX, u64::MAX));
+    assert!(space.grow_down(
+        GuestAddr(MMAP_MIN_ADDR - 1),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
+    assert!(!space.grow_down(
+        GuestAddr(PAGE_SIZE - 1),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Always
+    ));
     // Raised, nothing without a fixed address goes below it, from the
     // bottom up or in the first 2 GiB (`MAP_32BIT`).
     min.store(0x5000_0000, Ordering::SeqCst);
@@ -627,6 +682,63 @@ fn spaces_follow_their_machine_s_mmap_min_addr() {
     assert_eq!(found.0, 0x5000_0000);
     // Another space keeps its own.
     assert_eq!(AddressSpace::new().min_addr(), MMAP_MIN_ADDR);
+}
+
+#[test]
+fn a_charged_mapping_grows_down_only_by_what_overcommit_allows() {
+    let m = AddressSpace::new();
+    let top = 0x4000_0000;
+    let at = m
+        .map_shared(
+            Some(GuestAddr(top)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    m.grow_new_down(at, top + PAGE_SIZE);
+    // Two new pages, which a strict overcommit with room for two refuses,
+    // as its room must stay above what it takes.
+    let low = top - 2 * PAGE_SIZE;
+    assert!(!m.grow_down(
+        GuestAddr(low),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Never { room: 2 }
+    ));
+    assert!(!m.grow_down(
+        GuestAddr(low),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Guess { pages: 1 }
+    ));
+    assert_eq!(m.vma_at(GuestAddr(top)).unwrap().0.0, top);
+    assert!(m.grow_down(
+        GuestAddr(low),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Never { room: 3 }
+    ));
+    assert_eq!(m.vma_at(GuestAddr(top)).unwrap().0.0, low);
+    // One `MAP_NORESERVE` takes out of the charge is not weighed, as
+    // master's `acct_stack_growth` weighs only a charged one.
+    let other = 0x3000_0000;
+    let at = m
+        .map_shared(
+            Some(GuestAddr(other)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    m.grow_new_down(at, other + PAGE_SIZE);
+    m.flag_new(at, other + PAGE_SIZE, true, false);
+    assert!(m.grow_down(
+        GuestAddr(other - PAGE_SIZE),
+        u64::MAX,
+        u64::MAX,
+        Overcommit::Never { room: 0 }
+    ));
 }
 
 #[test]
@@ -643,8 +755,8 @@ fn a_locked_mapping_grows_down_within_the_lock_limit() {
         .unwrap();
     m.grow_new_down(at, top + PAGE_SIZE);
     m.lock(at, top + PAGE_SIZE, Some(Lock::OnFault)).unwrap();
-    assert!(!m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, 1));
-    assert!(m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, 2));
+    assert!(!m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, 1, Overcommit::Always));
+    assert!(m.grow_down(GuestAddr(top - PAGE_SIZE), u64::MAX, 2, Overcommit::Always));
     assert_eq!(m.locked_pages(), 2);
 }
 

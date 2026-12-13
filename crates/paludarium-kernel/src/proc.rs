@@ -824,7 +824,8 @@ pub(crate) struct MemoryInUse {
     /// The tasks' kernel stacks (`KernelStack`).
     pub kernel_stacks: u64,
     /// The private writable memory charged against overcommit
-    /// (`Committed_AS`: `vm_committed_as`).
+    /// (`Committed_AS`: `vm_committed_as`), to which `/proc/meminfo` adds
+    /// what shared memory charges while it lives.
     pub committed: u64,
 }
 /// The pages of `vma` charged against overcommit (`VM_ACCOUNT`).
@@ -838,7 +839,8 @@ fn charged_pages(vma: &Vma) -> u64 {
 /// each space once: `Committed_AS` ([`memory_in_use`]), which a strict
 /// overcommit keeps below its limit
 /// ([`crate::processes::Processes::overcommit`]). Shared memory's charges
-/// are not among them.
+/// are not among them, but kept apart while it lives
+/// ([`crate::processes::Processes::committed_pages`]).
 pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
     let mut committed = 0u64;
     for memory in memories {

@@ -3005,7 +3005,8 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let no_reserve = flags & MAP_NORESERVE != 0 && !c.processes.sysctls.strict_overcommit();
     // What the mapping charges against overcommit: private memory that may
     // be written (`accountable_mapping`), and shared anonymous memory as
-    // its file is made (`shmem_zero_setup`), but neither with
+    // its file is made (`shmem_zero_setup`), for as long as the file
+    // lives, but neither with
     // MAP_NORESERVE, nor droppable memory, which has `VM_NORESERVE` too.
     let shared = flags & MAP_SHARED != 0;
     let charge = if no_reserve || droppable {
@@ -3013,7 +3014,10 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     } else if !shared && prot.contains(Prot::WRITE) {
         Some(paludarium_mmu::Charge::Private(overcommit(c)))
     } else if shared && file.is_none() {
-        Some(paludarium_mmu::Charge::Shared(overcommit(c)))
+        Some(paludarium_mmu::Charge::Shared {
+            overcommit: overcommit(c),
+            charges: c.processes.shmem_charges.clone(),
+        })
     } else {
         None
     };

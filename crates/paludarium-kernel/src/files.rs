@@ -12035,7 +12035,11 @@ fn system_file(
         }
         crate::proc::SystemEntry::Meminfo => {
             let (memories, threads) = c.processes.memories();
-            let used = crate::proc::memory_in_use(&memories, threads);
+            let mut used = crate::proc::memory_in_use(&memories, threads);
+            // What shared memory charges while it lives counts too.
+            used.committed = used
+                .committed
+                .saturating_add(c.processes.shmem_charges.pages().saturating_mul(4));
             let ram = crate::syscalls::SYSINFO_RAM;
             let limit = c.processes.sysctls.commit_limit(ram / 4096);
             crate::proc::render_meminfo(ram, limit, &used)

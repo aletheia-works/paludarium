@@ -234,12 +234,13 @@ verified.
   (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
   `vm/overcommit_memory` bounds what is charged as Linux's
   `__vm_enough_memory` does (see [features](./features)), with these
-  differences. Strict overcommit (2) counts only what `Committed_AS` counts:
-  shared anonymous memory and System V shared memory are charged when made,
-  each request on its own, but not counted afterwards, so later requests do
-  not see them. Nothing is charged for what `execve` maps, a stack that
-  grows down, or the pages a tmpfs or memfd file is given as it is written,
-  where Linux charges these too. The differential tests compare only 0, the
+  differences. Nothing is charged for what `execve` maps, a stack that
+  grows down, or the pages a tmpfs or memfd file is given as it is written
+  (`shmem_acct_blocks`), where Linux charges these too, so neither
+  `Committed_AS` nor a strict overcommit (2) counts them. A page that is
+  pinned (`FOLL_LONGTERM`) keeps the charge of the shared memory it is of
+  until it is unpinned, where Linux gives the charge back as the memory's
+  file goes. The differential tests compare only 0, the
   mode the machine starts in, as their native run cannot write the sysctl;
   1 and 2 are checked by unit tests only.
   `io` does not count what Linux's
@@ -326,8 +327,9 @@ verified.
   `Cached`, so a page of tmpfs, a memfd or a file that nothing maps counts
   nowhere), the pages of locked mappings (`Mlocked`, in each space that
   locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
-  private writable memory charged against overcommit (`Committed_AS`,
-  without shared anonymous memory or shmem files); the page lists
+  memory charged against overcommit (`Committed_AS`: private writable
+  memory, and shared anonymous and System V shared memory while they live,
+  but not the pages a tmpfs or memfd file is given); the page lists
   (`Active`, `Inactive` and the rest), slab, page tables and dirty or
   writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the

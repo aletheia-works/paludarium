@@ -512,12 +512,12 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
         if flag & SHM_NORESERVE == 0 {
             return Err(ENOMEM);
         }
-    } else if (flag & SHM_NORESERVE == 0 || c.processes.sysctls.strict_overcommit())
-        && !overcommit.take(pages)
-    {
-        // Its file charges its pages against overcommit, but not with
-        // SHM_NORESERVE unless overcommit is strict (`newseg`,
-        // `shmem_acct_size`).
+    }
+    // Its file charges its pages against overcommit while it lives, but not
+    // with SHM_NORESERVE unless overcommit is strict (`newseg`,
+    // `shmem_acct_size`).
+    let charged = !huge && (flag & SHM_NORESERVE == 0 || c.processes.sysctls.strict_overcommit());
+    if charged && !overcommit.take(pages) {
         return Err(ENOMEM);
     }
     let table = &mut *table;
@@ -525,6 +525,11 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
         .ids
         .allocate(&table.segments, limits.mni.max(0) as usize)?;
     let name = format!("/SYSV{:08x} (deleted)", key as u32);
+    let memory = if charged {
+        SharedPages::new().charged(&c.processes.shmem_charges, pages)
+    } else {
+        SharedPages::new()
+    };
     table.segments.insert(
         ipc::index(id),
         Segment {
@@ -537,7 +542,7 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
             ctime: ipc::now(c),
             cpid: c.pid_space().keep(c.process.pid),
             lpid: KeptPid::default(),
-            memory: SharedPages::new(),
+            memory,
             name: name.into_bytes().into(),
             attachments: Vec::new(),
             locker: None,

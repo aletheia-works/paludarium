@@ -88,11 +88,45 @@ impl Overcommit {
 /// What a new mapping charges against overcommit ([`AddressSpace::map_charged`]):
 /// private memory that may be written charges its pages less those of the
 /// charged mappings it replaces (`__mmap_setup`); shared anonymous memory
-/// charges all of them, as its file does (`shmem_acct_size`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// charges all of them, as its file does (`shmem_acct_size`), and keeps
+/// them in `charges` while the memory lives.
+#[derive(Clone, Debug)]
 pub enum Charge {
     Private(Overcommit),
-    Shared(Overcommit),
+    Shared {
+        overcommit: Overcommit,
+        charges: ShmemCharges,
+    },
+}
+
+/// The pages a machine's shmem files charge against overcommit for as long
+/// as they live, which Linux counts in `vm_committed_as`: what
+/// `shmem_acct_size` charges as a file is made, given back by
+/// `shmem_unacct_size` as its inode is evicted
+/// ([`SharedPages::charged`]).
+#[derive(Clone, Debug, Default)]
+pub struct ShmemCharges(Arc<AtomicU64>);
+
+impl ShmemCharges {
+    /// The pages charged now.
+    #[must_use]
+    pub fn pages(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The pages one shmem file charges, given back when the last clone of its
+/// [`SharedPages`] goes.
+#[derive(Debug)]
+struct ShmemCharge {
+    pages: u64,
+    charges: ShmemCharges,
+}
+
+impl Drop for ShmemCharge {
+    fn drop(&mut self) {
+        self.charges.0.fetch_sub(self.pages, Ordering::Relaxed);
+    }
 }
 /// Where `MAP_32BIT` looks for room, from the lowest address up
 /// (`find_start_end`, without its random start).
@@ -2327,6 +2361,9 @@ pub struct SharedPages {
     /// The file of a page cache, which a page without contents is read
     /// from and whose end a mapping cannot reach past.
     source: Option<Arc<dyn PageSource>>,
+    /// What the memory charges against overcommit while it lives
+    /// ([`Self::charged`]).
+    _charge: Option<Arc<ShmemCharge>>,
 }
 
 impl Default for SharedPages {
@@ -2349,6 +2386,21 @@ impl SharedPages {
             watchers: Arc::default(),
             _owner: None,
             source: None,
+            _charge: None,
+        }
+    }
+    /// The same memory, charging `pages` to `charges` until the last of its
+    /// clones goes, as a shmem file's charge lasts until its inode is
+    /// evicted. Memory is charged once, as it is made.
+    #[must_use]
+    pub fn charged(&self, charges: &ShmemCharges, pages: u64) -> Self {
+        charges.0.fetch_add(pages, Ordering::Relaxed);
+        SharedPages {
+            _charge: Some(Arc::new(ShmemCharge {
+                pages,
+                charges: charges.clone(),
+            })),
+            ..self.clone()
         }
     }
     /// The same memory, keeping `owner` alive while the clone lives.
@@ -3764,7 +3816,13 @@ impl AddressSpaceData {
         }
     }
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
-    fn mark_shared(&mut self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
+    /// Its file charges `charge`'s pages to its charges while it lives.
+    fn mark_shared(
+        &mut self,
+        addr: GuestAddr,
+        len: u64,
+        charge: Option<(ShmemCharges, u64)>,
+    ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         if !self
             .mappings
@@ -3793,12 +3851,16 @@ impl AddressSpaceData {
             .filter(|(page, _)| *page >= addr.0 && *page < end)
             .map(|(page, frame)| (page - addr.0, frame))
             .collect();
+        let mut pages = SharedPages::with_frames(frames);
+        if let Some((charges, charged)) = charge {
+            pages = pages.charged(&charges, charged);
+        }
         self.shared.insert(
             addr.0,
             SharedMapping {
                 end,
                 shift: 0u64.wrapping_sub(addr.0),
-                pages: SharedPages::with_frames(frames),
+                pages,
                 may_write: true,
                 vm_shared: true,
             },
@@ -10217,7 +10279,7 @@ impl AddressSpace {
     }
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
     pub fn mark_shared(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
-        self.locked().mark_shared(addr, len)
+        self.locked().mark_shared(addr, len, None)
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
     /// key `offset` on, a file's page cache from that file offset, as a
@@ -10273,6 +10335,8 @@ impl AddressSpace {
         charge: Option<Charge>,
     ) -> Result<GuestAddr, Errno> {
         let mut data = self.locked();
+        // What shared anonymous memory's file charges while it lives.
+        let mut shmem = None;
         if let Some(charge) = charge {
             let pages = GuestAddr(len)
                 .page_align_up()
@@ -10291,7 +10355,13 @@ impl AddressSpace {
                     let charged = pages.saturating_sub(replaced);
                     charged == 0 || overcommit.take(charged)
                 }
-                Charge::Shared(mut overcommit) => overcommit.take(pages),
+                Charge::Shared {
+                    mut overcommit,
+                    charges,
+                } => {
+                    shmem = Some((charges, pages));
+                    overcommit.take(pages)
+                }
             };
             if !allowed {
                 return Err(Errno::ENOMEM);
@@ -10357,7 +10427,7 @@ impl AddressSpace {
         };
         let attached = match backing {
             Backing::None => Ok(()),
-            Backing::SharedAnonymous => data.mark_shared(at, len),
+            Backing::SharedAnonymous => data.mark_shared(at, len, shmem),
             Backing::Shared {
                 pages,
                 offset,
@@ -12145,6 +12215,49 @@ mod tests {
             .unwrap();
         assert!(!space.refuses_gup(at.0, at.0 + PAGE_SIZE));
         assert_eq!(space.view().read_pages(at.0, &mut [0u8; 8]), Some(8));
+    }
+
+    #[test]
+    fn shared_anonymous_memory_stays_charged_while_a_mapping_lives() {
+        let charges = ShmemCharges::default();
+        let mut space = AddressSpace::new();
+        let charge = |room: i64| {
+            Some(Charge::Shared {
+                overcommit: Overcommit::Never { room },
+                charges: charges.clone(),
+            })
+        };
+        let map = |room: i64| {
+            space.map_charged(
+                Placement::Near(None),
+                3 * PAGE_SIZE - 1,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+                Backing::SharedAnonymous,
+                charge(room),
+            )
+        };
+        // Refused, nothing is charged; taken, its whole pages are.
+        assert_eq!(map(3), Err(Errno::ENOMEM));
+        assert_eq!(charges.pages(), 0);
+        let at = map(4).unwrap();
+        assert_eq!(charges.pages(), 3);
+        // A child's copy keeps the memory, and its charge, alive after the
+        // parent's mapping is gone, as both share its file.
+        let mut child = space.fork().unwrap();
+        space.unmap(at, 3 * PAGE_SIZE).unwrap();
+        assert_eq!(charges.pages(), 3);
+        child.unmap(at, PAGE_SIZE).unwrap();
+        assert_eq!(charges.pages(), 3);
+        drop(child);
+        assert_eq!(charges.pages(), 0);
+        // Memory made apart from a mapping charges as it is made.
+        let pages = SharedPages::new().charged(&charges, 5);
+        let clone = pages.with_owner(Arc::new(()));
+        drop(pages);
+        assert_eq!(charges.pages(), 5);
+        drop(clone);
+        assert_eq!(charges.pages(), 0);
     }
 
     #[test]

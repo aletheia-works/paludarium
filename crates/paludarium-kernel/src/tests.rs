@@ -1823,6 +1823,101 @@ fn overcommit_ratio_and_kbytes_give_the_commit_limit() {
     assert_eq!(read(&mut f, kbytes), "0\n");
     assert_eq!(limit(&mut f), 0);
 }
+/// Shared anonymous memory and System V shared memory charge their pages
+/// against overcommit while their file lives, as `shmem_acct_size` charges
+/// them and `shmem_unacct_size` gives them back as the inode goes:
+/// `Committed_AS` counts them until the last mapping is gone, or the
+/// segment is removed and detached, and a strict overcommit counts them
+/// against what is left. `MAP_NORESERVE` and `SHM_NORESERVE` charge
+/// nothing, unless overcommit is strict.
+#[test]
+fn shared_memory_stays_charged_while_it_lives() {
+    const MAP_SHARED_ANONYMOUS: u64 = 0x21;
+    const MAP_NORESERVE: u64 = 0x4000;
+    const SHM_NORESERVE: u64 = 0o10000;
+    const CREATE: u64 = 0o1000 | 0o600;
+    let (meminfo, overcommit, buf) = (DATA, DATA + 0x40, DATA + 0x100);
+    let mut f = fixture();
+    f.mem.write(GuestAddr(meminfo), b"/proc/meminfo\0").unwrap();
+    f.mem
+        .write(GuestAddr(overcommit), b"/proc/sys/vm/overcommit_memory\0")
+        .unwrap();
+    // `Committed_AS` in KiB.
+    let committed = |f: &mut Fixture| {
+        let fd = f.ret(2, &[meminfo, 0, 0]);
+        let n = f.ret(0, &[fd, buf, 4096]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let mut text = vec![0u8; n as usize];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("Committed_AS:"))
+            .unwrap()
+            .to_owned();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let mmap = |f: &mut Fixture, pages: u64, flags: u64| {
+        f.ret(
+            syscalls::nr::MMAP,
+            &[0, pages * 4096, 3, flags, u64::MAX, 0],
+        )
+    };
+    // The fixture's space is published by its first system call, so the
+    // count starts from a second read.
+    committed(&mut f);
+    let start = committed(&mut f);
+    // A shared mapping's pages count, but not as the mapping's own charge.
+    let shared = mmap(&mut f, 64, MAP_SHARED_ANONYMOUS);
+    let flags = f.mem.view().vma_from(shared).unwrap().flags;
+    assert_eq!(flags & paludarium_mmu::vm::ACCOUNT, 0);
+    assert_eq!(committed(&mut f), start + 64 * 4);
+    let unreserved = mmap(&mut f, 16, MAP_SHARED_ANONYMOUS | MAP_NORESERVE);
+    assert_eq!(committed(&mut f), start + 64 * 4);
+    assert_eq!(f.ret(syscalls::nr::MUNMAP, &[unreserved, 16 * 4096]), 0);
+    // Part of it unmapped, the file still lives, and its charge with it.
+    assert_eq!(f.ret(syscalls::nr::MUNMAP, &[shared, 32 * 4096]), 0);
+    assert_eq!(committed(&mut f), start + 64 * 4);
+    assert_eq!(
+        f.ret(syscalls::nr::MUNMAP, &[shared + 32 * 4096, 32 * 4096]),
+        0
+    );
+    assert_eq!(committed(&mut f), start);
+    // A segment counts from `shmget` until it is removed and detached.
+    let segment = f.ret(29, &[0, 32 * 4096, CREATE]);
+    assert_eq!(committed(&mut f), start + 32 * 4);
+    let unreserved = f.ret(29, &[0, 8 * 4096, CREATE | SHM_NORESERVE]);
+    assert_eq!(committed(&mut f), start + 32 * 4);
+    let at = f.ret(30, &[segment, 0, 0]);
+    assert_eq!(f.ret(31, &[segment, 0, 0]), 0);
+    assert_eq!(committed(&mut f), start + 32 * 4);
+    assert_eq!(f.ret(67, &[at]), 0);
+    assert_eq!(committed(&mut f), start);
+    assert_eq!(f.ret(31, &[unreserved, 0, 0]), 0);
+    // A strict overcommit leaves less room by what a segment charges, and
+    // SHM_NORESERVE charges too.
+    f.mem.write(GuestAddr(buf), b"2").unwrap();
+    let fd = f.ret(2, &[overcommit, 1, 0]);
+    assert_eq!(f.ret(1, &[fd, buf, 1]), 1);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let room = |f: &mut Fixture| match f.kernel.processes.overcommit(&f.mem, true) {
+        paludarium_mmu::Overcommit::Never { room } => room,
+        other => panic!("{other:?}"),
+    };
+    let before = room(&mut f);
+    let segment = f.ret(29, &[0, 16 * 4096, CREATE]);
+    assert_eq!(room(&mut f), before - 16);
+    let unreserved = f.ret(29, &[0, 4 * 4096, CREATE | SHM_NORESERVE]);
+    assert_eq!(room(&mut f), before - 20);
+    for id in [segment, unreserved] {
+        assert_eq!(f.ret(31, &[id, 0, 0]), 0);
+    }
+    assert_eq!(room(&mut f), before);
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

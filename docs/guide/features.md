@@ -5882,7 +5882,10 @@ kernel.
   differ by, even in a move that shrinks it, or by the whole new size with
   `MREMAP_DONTUNMAP`); a `fork` charges each charged VMA it copies, not
   those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
-  are charged whole as they are made. Neither `MAP_NORESERVE` nor
+  are charged whole as they are made, and stay charged (in `Committed_AS`
+  too) as long as their file lives: until the last mapping of the memory,
+  a child's included, is gone, or the segment is removed and no longer
+  attached. Neither `MAP_NORESERVE` nor
   `SHM_NORESERVE` charges, unless overcommit is strict, and droppable
   memory never does (see [limitations](./limitations)).
   `overcommit_ratio` (50 at first) and

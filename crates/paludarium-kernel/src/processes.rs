@@ -430,6 +430,10 @@ pub struct Processes {
     /// The `memfd_secret` pages each user has (Linux's `locked_vm` of its
     /// `user_struct`).
     pub(crate) secret_pages: Arc<crate::memfd::SecretPages>,
+    /// The pages that shared anonymous memory and System V shared memory
+    /// charge against overcommit while they live, which `Committed_AS`
+    /// counts.
+    pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
     /// The machine's keys and keyrings.
     pub(crate) keys: crate::keys::Keys,
     /// The traced tasks ([`crate::ptrace`]).
@@ -479,6 +483,7 @@ impl Processes {
             cpus: Arc::default(),
             mqueue_charges: Arc::default(),
             secret_pages: Arc::default(),
+            shmem_charges: paludarium_mmu::ShmemCharges::default(),
             keys: crate::keys::Keys::default(),
             mqueue_mount: group.namespaces(1).ipc.mq.clone(),
             kcmp_cookies: std::sync::OnceLock::new(),
@@ -599,7 +604,7 @@ impl Processes {
     /// `vm.overcommit_memory`, as Linux's `__vm_enough_memory` decides: 1
     /// anything; 0 no one request of more pages than the machine's memory
     /// (it has no swap); 2 only pages that keep what is charged
-    /// ([`crate::proc::committed_pages`], `Committed_AS`) below the commit
+    /// ([`Self::committed_pages`], `Committed_AS`) below the commit
     /// limit, less `admin_reserve_kbytes` without `CAP_SYS_ADMIN` (`admin`)
     /// and the smaller of a 32nd of the space's pages and
     /// `user_reserve_kbytes`.
@@ -613,9 +618,7 @@ impl Processes {
         match self.sysctls.overcommit_memory() {
             1 => Overcommit::Always,
             2 => {
-                let (memories, _) = self.memories();
-                let committed =
-                    i64::try_from(crate::proc::committed_pages(&memories)).unwrap_or(i64::MAX);
+                let committed = i64::try_from(self.committed_pages()).unwrap_or(i64::MAX);
                 // `long allowed = vm_commit_limit()`, which a huge ratio
                 // wraps.
                 let mut allowed = self.sysctls.commit_limit(ram) as i64;
@@ -636,6 +639,14 @@ impl Processes {
             }
             _ => Overcommit::Guess { pages: ram },
         }
+    }
+    /// The pages charged against overcommit (`Committed_AS`): those of the
+    /// address spaces' private writable memory
+    /// ([`crate::proc::committed_pages`]) and those that shared memory
+    /// keeps while it lives ([`Self::shmem_charges`]).
+    pub(crate) fn committed_pages(&self) -> u64 {
+        let (memories, _) = self.memories();
+        crate::proc::committed_pages(&memories).saturating_add(self.shmem_charges.pages())
     }
     /// The IDs handed out in turn, the first process's included, for
     /// `/proc/stat`'s `processes`.

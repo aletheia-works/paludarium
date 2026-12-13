@@ -4970,7 +4970,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `mremap` が伸ばすか動かすとき（大きさの差の分で、縮めて動かすときもそうです。
   `MREMAP_DONTUNMAP` では新しい大きさの全部）に勘定します。`fork` は写す勘定済みの VMA を
   勘定し、`MADV_DONTFORK` のものは勘定しません。共有の無名メモリーと System V の
-  セグメントは、作るときに全部を勘定します。`MAP_NORESERVE` と `SHM_NORESERVE` は、
+  セグメントは、作るときに全部を勘定し、そのファイルが生きている間、つまりメモリーの最後の
+  マッピング（子のものも含みます）がなくなるか、セグメントを消してどこにもアタッチされなく
+  なるまで勘定したままです（`Committed_AS` にも入ります）。`MAP_NORESERVE` と `SHM_NORESERVE` は、
   オーバーコミットが厳密でなければ勘定せず、捨てられるメモリーは勘定しません
   （[制限](./limitations) を参照）。
   `overcommit_ratio`（初めは 50）と `overcommit_kbytes`（初めは 0）もマシンのもので、

@@ -623,8 +623,8 @@ static long drained(int fd) {
 /* write, send, writev and sendmsg on an AF_UNIX stream from a buffer that
  * runs into an unmapped page. Linux's unix_stream_sendmsg copies each part
  * in as it sends it, so the parts before the one the fault lands in go and
- * the call gives their bytes, or EFAULT for none, before it looks at the
- * peer. SO_SNDBUF 4096 makes the parts 4032 bytes. A datagram is whole or
+ * the call gives their bytes, or EFAULT for none; a peer that closed has
+ * shut this end's sending down, EPIPE before any copy. SO_SNDBUF 4096 makes the parts 4032 bytes. A datagram is whole or
  * not at all. A read that faults in the second part takes the first. */
 static int case_socket_send(void) {
     long page = sysconf(_SC_PAGESIZE);

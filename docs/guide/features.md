@@ -905,7 +905,8 @@ kernel.
   copied in as it goes, so a `write`, `writev`, `send`, `sendto` or
   `sendmsg` whose buffer runs into a page that cannot be read sends the
   parts before the one the fault is in and gives their bytes, or `EFAULT`
-  for none, before it looks at the peer; a datagram or packet message that
+  for none (a peer that closed or shut its reading down is `EPIPE` before
+  any copy); a datagram or packet message that
   faults is `EFAULT` and does not go. Each part,
   and an out-of-band byte, takes of the sender's send buffer what x86-64
   Linux 7.0 counts as its `truesize` (a head of up to 3776 bytes, the rest

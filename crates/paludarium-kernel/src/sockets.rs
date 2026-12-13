@@ -5991,21 +5991,20 @@ impl SocketPairEnd {
         } else {
             buf.len()
         };
-        let room = self.sent.load(Ordering::SeqCst) < self.send_buffer();
-        // A first part that faults ends the send before it looks at the
-        // peer, as unix_stream_sendmsg copies a part in before it does.
-        if whole == 0 && faulted && !sides[self.side].write_shutdown && room {
-            return Err(Errno::EFAULT);
-        }
+        // A peer that closed or shut its reading down shut this end's
+        // sending down, which unix_stream_sendmsg checks before any copy.
         if sides[self.side].write_shutdown
             || sides[1 - self.side].closed
             || sides[1 - self.side].read_shutdown
         {
             return Err(Errno(32));
         }
-        // With no room for it, the faulting part waits for room as any
-        // part does.
+        // A first part that faults ends the send once it has room, as any
+        // part waits for room before it is copied in.
         if whole == 0 && faulted {
+            if self.sent.load(Ordering::SeqCst) < self.send_buffer() {
+                return Err(Errno::EFAULT);
+            }
             NO_ROOM.set(true);
             return Err(Errno::EAGAIN);
         }

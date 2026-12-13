@@ -5212,9 +5212,14 @@ fn integration_stream_send_from_a_faulting_buffer_sends_the_parts_before_it() {
     // One that faults in the first part sends nothing.
     assert_eq!(f.ret(1, [a, end - 100, 8064, 0, 0, 0]), efault);
     assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), eagain);
-    // It faults before it finds the peer gone, so no EPIPE.
+    // A peer that closed shut this end's sending down, which a send finds
+    // before it copies anything.
     assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(f.ret(1, [a, end - 100, 8064, 0, 0, 0]), efault);
+    let nosignal = 0x4000;
+    assert_eq!(
+        f.ret(44, [a, end - 100, 8064, nosignal, 0, 0]),
+        Errno::EPIPE.to_syscall_return()
+    );
     // A datagram is whole or not at all.
     let (c, d) = pair(&mut f, 53, [1, 2 | 0o4000, 0, DATA, 0, 0]);
     assert_eq!(f.ret(1, [c, end - 100, 200, 0, 0, 0]), efault);

@@ -63,9 +63,15 @@ pub(crate) fn open(
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
     let description = join(c, key, node, flags)?;
-    if let Some(closing) =
-        crate::inotify::Closing::opened(&c.files.caches, &c.files.fs(), path, key.0, node, flags)
-    {
+    if let Some(closing) = crate::inotify::Closing::opened(
+        &c.files.caches,
+        &c.files.fs(),
+        &c.files.namespaced(),
+        path,
+        key.0,
+        node,
+        flags,
+    ) {
         description.notify_close(closing);
     }
     Ok(description)

@@ -63,12 +63,19 @@ pub(crate) struct PageCaches {
     /// ([`crate::inotify::Closing`]: a FIFO opened by its path, the files
     /// exec opens), by their file, which renames move as they move a
     /// description's, and which keep a removed file there too.
-    kept: Mutex<Vec<(Key, Weak<Mutex<Place>>)>>,
+    /// Each with the mount namespace's view it was opened in, if one.
+    kept: Mutex<Vec<Kept>>,
     /// Every working directory and root of the machine, each once (the
     /// tasks that share one with `CLONE_FS` share its entry), listed as it
     /// is made, so that a rename or a mount's move finds a copy that its
     /// process does not show yet.
     fs_structs: Mutex<Vec<crate::files::FilesView>>,
+    /// Each mount namespace's table's view of the machine's files, which
+    /// its processes open files in (the `whole` of their descriptions),
+    /// listed as it is made, so that a rename in one finds where the files
+    /// it moves are in each other, as Linux's `d_move` moves the one dentry
+    /// every mount of it shows.
+    spaces: Mutex<Vec<Weak<paludarium_vfs::NamespacedFs>>>,
     /// The order of their changes. A rename or a mount's move holds it to
     /// write while it finds them and moves them; `chdir`, `chroot` and a
     /// copy hold it to read while they look a path up and set it. On Linux
@@ -161,11 +168,32 @@ impl Place {
     }
 }
 
-/// The places a rename looked at, and its two entries.
+/// A rename's two entries, as one file system shows them: where each place
+/// of it at the first or below it goes, and the other way round for an
+/// exchange.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A place the kernel keeps itself: its file, the place, and the mount
+/// namespace's view it was opened in, if one.
+type Kept = (
+    Key,
+    Weak<Mutex<Place>>,
+    Option<Weak<paludarium_vfs::NamespacedFs>>,
+);
+
+/// What a place was opened in: a description's file system whole, or, for
+/// one the kernel keeps itself, the mount namespace view it was opened in
+/// while that lasts.
+enum Opened {
+    Description(Arc<dyn FileSystem>),
+    Kept(Option<Arc<paludarium_vfs::NamespacedFs>>),
+}
+
+/// The places a rename looked at, each with the index in `entries` of the
+/// rename's entries as the file system it was opened in shows them.
 struct Moving {
-    places: Vec<Arc<Mutex<Place>>>,
-    old: Vec<u8>,
-    new: Vec<u8>,
+    places: Vec<(Arc<Mutex<Place>>, usize)>,
+    entries: Vec<Entries>,
 }
 
 /// `path` with `prefix` taken off its front, where `prefix` is `path` or one
@@ -275,6 +303,23 @@ impl PageCaches {
         all.retain(crate::files::FilesView::alive);
         all.push(view);
     }
+    /// Lists a mount namespace's table's view ([`Self::spaces`]).
+    pub(crate) fn add_space(&self, namespaced: &Arc<paludarium_vfs::NamespacedFs>) {
+        let mut spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        spaces.retain(|namespaced| namespaced.strong_count() != 0);
+        spaces.push(Arc::downgrade(namespaced));
+    }
+    /// The table's view that file system `whole` is, if it is one.
+    fn namespaced_of(
+        &self,
+        whole: &Arc<dyn FileSystem>,
+    ) -> Option<Arc<paludarium_vfs::NamespacedFs>> {
+        let spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        spaces
+            .iter()
+            .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
+            .and_then(Weak::upgrade)
+    }
     /// The working directories and roots there are now.
     pub(crate) fn fs_structs(&self) -> Vec<crate::files::FilesView> {
         let mut all = self
@@ -295,11 +340,13 @@ impl PageCaches {
         self.paths.read().unwrap_or_else(PoisonError::into_inner)
     }
     /// The place of an open of file `key` the kernel keeps itself, at
-    /// `path` in `fs`, which renames and removals move from now on, and
-    /// which holds the file while it lasts.
+    /// `path` in `fs`, a root of mount namespace view `whole`, which renames
+    /// and removals move from now on, and which holds the file while it
+    /// lasts.
     pub(crate) fn keep_place(
         &self,
         fs: &Arc<dyn FileSystem>,
+        whole: &Arc<paludarium_vfs::NamespacedFs>,
         key: Key,
         path: &[u8],
     ) -> Arc<Mutex<Place>> {
@@ -309,9 +356,9 @@ impl PageCaches {
         // Those let go are dropped here too, not only at a rename, once
         // there are many.
         if kept.len() >= 64 && kept.len().is_power_of_two() {
-            kept.retain(|(_, place)| place.strong_count() != 0);
+            kept.retain(|(_, place, _)| place.strong_count() != 0);
         }
-        kept.push((key, Arc::downgrade(&place)));
+        kept.push((key, Arc::downgrade(&place), Some(Arc::downgrade(whole))));
         drop(kept);
         place
     }
@@ -323,7 +370,7 @@ impl PageCaches {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|(known, place)| *known == key && place.strong_count() != 0);
+            .any(|(known, place, _)| *known == key && place.strong_count() != 0);
         kept || self.held_otherwise(key)
     }
     fn held_otherwise(&self, key: Key) -> bool {
@@ -353,33 +400,47 @@ impl PageCaches {
                 .is_some_and(|&count| count < 0)
     }
     /// The places of the open descriptions of the machine's files in `whole`,
-    /// through whichever root of it they were opened, each once (a reopen
-    /// shares its description's), and each resolved the first time a change
-    /// of names looks at it, before the change, from the root it was opened
-    /// from.
+    /// and those the kernel keeps itself ([`Self::all_places`]).
     fn places(&self, whole: &Arc<dyn FileSystem>) -> Vec<Arc<Mutex<Place>>> {
+        self.all_places()
+            .into_iter()
+            .filter(|(_, of)| match of {
+                Opened::Description(of) => Arc::ptr_eq(of, whole),
+                Opened::Kept(_) => true,
+            })
+            .map(|(place, _)| place)
+            .collect()
+    }
+    /// The places of the open descriptions of the machine's files and of
+    /// those the kernel keeps itself, each with what it was opened in,
+    /// through whichever root of it, each once (a reopen shares its
+    /// description's), and each resolved the first time a change of names
+    /// looks at it, before the change, from the root it was opened from.
+    fn all_places(&self) -> Vec<(Arc<Mutex<Place>>, Opened)> {
         let mut places: Vec<_> = {
             let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
             opens
                 .values()
                 .filter_map(|(_, device, _)| match device {
-                    Device::Mount(_, _, place, _, of) if Arc::ptr_eq(of, whole) => {
-                        Some(Arc::clone(place))
+                    Device::Mount(_, _, place, _, of) => {
+                        Some((Arc::clone(place), Opened::Description(Arc::clone(of))))
                     }
-                    _ => None,
+                    Device::Fixed(_) => None,
                 })
                 .collect()
         };
-        // The kernel's own opens are of the machine's one file system.
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            kept.retain(|(_, place)| place.strong_count() != 0);
-            places.extend(kept.iter().filter_map(|(_, place)| place.upgrade()));
+            kept.retain(|(_, place, _)| place.strong_count() != 0);
+            places.extend(kept.iter().filter_map(|(_, place, whole)| {
+                let whole = whole.as_ref().and_then(Weak::upgrade);
+                Some((place.upgrade()?, Opened::Kept(whole)))
+            }));
         }
         // `renamed` moves a place it sees twice twice.
-        places.sort_by_key(|place| Arc::as_ptr(place).addr());
-        places.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        for place in &places {
+        places.sort_by_key(|(place, _)| Arc::as_ptr(place).addr());
+        places.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
+        for (place, _) in &places {
             place
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -388,7 +449,12 @@ impl PageCaches {
         places
     }
     /// What a rename from `old` to `new` in `fs`, a root of `whole`, will
-    /// move, unless it names one file twice and so does nothing.
+    /// move, unless it names one file twice and so does nothing. A place
+    /// opened in another mount namespace's file system moves where a mount
+    /// there shows the renamed file (the same file, by its key, before the
+    /// rename), as Linux's `d_move` moves the dentry each mount shows.
+    /// Locks are taken one at a time: the list of opens, the kernel's own
+    /// places, the list of spaces, a table's (to read), then each place's.
     fn before_rename(
         &self,
         fs: &Arc<dyn FileSystem>,
@@ -396,16 +462,80 @@ impl PageCaches {
         old: &[u8],
         new: &[u8],
     ) -> Option<Moving> {
-        let mut places = self.places(whole);
-        if places.is_empty() {
+        let all = self.all_places();
+        if all.is_empty() {
             return None;
         }
         let (old_entry, new_entry) = (entry_path(&**fs, old)?, entry_path(&**fs, new)?);
+        let key = |fs: &dyn FileSystem, path: &[u8]| {
+            let stat = fs.metadata(path, false).ok()?;
+            Some((fs.device(path), stat.inode))
+        };
+        let here = self.namespaced_of(whole);
+        // Where the renamed file is in this mount namespace, and the file.
+        let ours = here.as_ref().and_then(|namespaced| {
+            let places = namespaced
+                .place_of(&old_entry)
+                .ok()
+                .zip(namespaced.place_of(&new_entry).ok())?;
+            Some((places, key(&**fs, &old_entry)?))
+        });
+        // The entries as a namespace's mounts show the renamed file (the
+        // same file, by its key, before the rename).
+        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Entries {
+            let Some(((from, to), file)) = &ours else {
+                return Vec::new();
+            };
+            theirs
+                .paths_showing(from, to)
+                .into_iter()
+                .filter_map(|(from, to)| Some((from, to?)))
+                .filter(|(from, _)| key(theirs, from).as_ref() == Some(file))
+                .collect()
+        };
+        // This namespace's: the entries, then where another mount here (a
+        // bind mount) shows them.
+        let mut entries = vec![
+            std::iter::once((old_entry.clone(), new_entry.clone()))
+                .chain(here.as_deref().map(shown).unwrap_or_default())
+                .collect::<Entries>(),
+        ];
+        // Each other namespace's view looked at, by address, and the index
+        // of its entries.
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let mut places = Vec::new();
+        let here = here.map_or(0, |here| Arc::as_ptr(&here).cast::<()>().addr());
+        for (place, of) in all {
+            // The view of the mount namespace the place was opened in, if
+            // another: a kept place of none, or of one that has ended,
+            // moves as this one's do.
+            let theirs = match of {
+                Opened::Description(of) if !Arc::ptr_eq(&of, whole) => self.namespaced_of(&of),
+                Opened::Kept(Some(of)) if Arc::as_ptr(&of).cast::<()>().addr() != here => Some(of),
+                _ => None,
+            };
+            let index = match theirs {
+                Some(theirs) => {
+                    let at = Arc::as_ptr(&theirs).cast::<()>().addr();
+                    if let Some(&(_, index)) = seen.iter().find(|(seen, _)| *seen == at) {
+                        index
+                    } else {
+                        entries.push(shown(&theirs));
+                        seen.push((at, entries.len() - 1));
+                        entries.len() - 1
+                    }
+                }
+                None => 0,
+            };
+            places.push((place, index));
+        }
         // Only the descriptions at either name or below them can move, and
         // most renames have none: those look at no more files.
-        places.retain(|place| {
+        places.retain(|(place, index)| {
             let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            below(&place.path, &old_entry).is_some() || below(&place.path, &new_entry).is_some()
+            entries[*index].iter().any(|(old, new)| {
+                below(&place.path, old).is_some() || below(&place.path, new).is_some()
+            })
         });
         if places.is_empty() {
             return None;
@@ -416,33 +546,35 @@ impl PageCaches {
         {
             return None;
         }
-        Some(Moving {
-            old: old_entry,
-            new: new_entry,
-            places,
-        })
+        Some(Moving { places, entries })
     }
     /// `d_move` (`d_exchange` with `RENAME_EXCHANGE`) of the descriptions
-    /// at `old` and below it to `new`; one at `new` that the rename
+    /// at the old entry and below it to the new one, as the file system
+    /// each was opened in shows them; one at the new entry that the rename
     /// replaced is unlinked, keeping its name.
-    fn renamed(Moving { places, old, new }: &Moving, exchange: bool) {
-        for place in places {
+    fn renamed(Moving { places, entries }: &Moving, exchange: bool) {
+        for (place, index) in places {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
             // An unlinked dentry is no entry of its own any more, though one
             // of a directory above it may move.
             let moves = |rest: &[u8], unlinked: bool| !(unlinked && rest.is_empty());
-            if let Some(rest) = below(&place.path, old)
-                && moves(rest, place.unlinked)
-            {
-                place.path = [&new[..], rest].concat();
-            } else if let Some(rest) = below(&place.path, new) {
-                if exchange {
-                    if moves(rest, place.unlinked) {
-                        place.path = [&old[..], rest].concat();
+            for (old, new) in &entries[*index] {
+                if let Some(rest) = below(&place.path, old)
+                    && moves(rest, place.unlinked)
+                {
+                    place.path = [&new[..], rest].concat();
+                } else if let Some(rest) = below(&place.path, new) {
+                    if exchange {
+                        if moves(rest, place.unlinked) {
+                            place.path = [&old[..], rest].concat();
+                        }
+                    } else if rest.is_empty() {
+                        place.unlinked = true;
                     }
-                } else if rest.is_empty() {
-                    place.unlinked = true;
+                } else {
+                    continue;
                 }
+                break;
             }
         }
     }

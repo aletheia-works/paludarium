@@ -299,6 +299,7 @@ impl Space {
         caches: &Arc<crate::page_cache::PageCaches>,
     ) -> Self {
         let namespaced = Arc::new(paludarium_vfs::NamespacedFs::new(Arc::clone(&lower), table));
+        caches.add_space(&namespaced);
         let machine = Arc::new(crate::page_cache::CoherentFs::new(
             Arc::clone(&namespaced) as Arc<dyn FileSystem>,
             Arc::clone(caches),

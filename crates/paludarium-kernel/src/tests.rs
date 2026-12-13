@@ -20486,6 +20486,98 @@ mod mapping_names {
             assert_eq!(name(&f, at).as_deref(), Some(&b"/jail/last (deleted)"[..]));
         }
     }
+
+    #[test]
+    fn a_rename_in_another_mount_namespace_moves_the_name_too() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        // mkdir("/dir"), then a shared mapping of "/dir/file".
+        let dir = path(&f, 0, b"/dir");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        let file = path(&f, 1, b"/dir/file");
+        let fd = f.ret(2, &[file, 0o102, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        // unshare(CLONE_NEWNS): the renames below are made in a mount
+        // namespace of its own, which the file was not opened in.
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        let moved = path(&f, 2, b"/dir/moved");
+        assert_eq!(f.ret(82, &[file, moved]), 0);
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/dir/moved"[..]));
+        let top = path(&f, 3, b"/top");
+        assert_eq!(f.ret(82, &[dir, top]), 0);
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/top/moved"[..]));
+        // A bind mount of "/top" at "/alias" there only, and a rename
+        // through it: the name is where the file is in its own namespace.
+        let alias = path(&f, 4, b"/alias");
+        assert_eq!(f.ret(83, &[alias, 0o755]), 0);
+        assert_eq!(f.ret(165, &[top, alias, 0, 0x1000, 0]), 0);
+        let (from, to) = (path(&f, 5, b"/alias/moved"), path(&f, 6, b"/alias/last"));
+        assert_eq!(f.ret(82, &[from, to]), 0);
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/top/last"[..]));
+        // One mapped through the bind mount there, and renamed through
+        // "/top": its name is where the bind mount shows it.
+        let second = path(&f, 8, b"/alias/second");
+        let fd = f.ret(2, &[second, 0o102, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let through = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(through < 1 << 47, "{through:#x}");
+        let (from, to) = (path(&f, 9, b"/top/second"), path(&f, 10, b"/top/third"));
+        assert_eq!(f.ret(82, &[from, to]), 0);
+        assert_eq!(name(&f, through).as_deref(), Some(&b"/alias/third"[..]));
+        // /proc/self/maps, opened before chroot("/top") and read after it,
+        // names it from the reader's root at the read, as `d_path` does.
+        let maps = path(&f, 7, b"/proc/self/maps");
+        let fd = f.ret(2, &[maps, 0]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(161, &[top]), 0);
+        let n = f.ret(0, &[fd, DATA + 0x1000, 0x1000]);
+        assert!(n < 0x1000, "{n:#x}");
+        let mut buf = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+        let listing = String::from_utf8_lossy(&buf);
+        let line = listing
+            .lines()
+            .find(|l| l.starts_with(&format!("{at:08x}-")))
+            .unwrap_or_default();
+        assert!(line.ends_with(" /last"), "{listing}");
+    }
+
+    #[test]
+    fn a_rename_in_another_mount_namespace_moves_a_programs_name_too() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        // A program at "/dir/prog", named as exec names it
+        // (`/proc/<pid>/exe`), in the first mount namespace.
+        let dir = path(&f, 0, b"/dir");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        let prog = path(&f, 1, b"/dir/prog");
+        let fd = f.ret(2, &[prog, 0o101, 0o755]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let name = crate::program_name::ProgramName::of(&f.kernel.files, b"/dir/prog");
+        assert_eq!(name.get(), b"/dir/prog");
+        // unshare(CLONE_NEWNS), a bind mount of "/dir" at "/alias" there
+        // only, and a rename through it.
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        let alias = path(&f, 2, b"/alias");
+        assert_eq!(f.ret(83, &[alias, 0o755]), 0);
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        let (from, to) = (path(&f, 3, b"/alias/prog"), path(&f, 4, b"/alias/last"));
+        assert_eq!(f.ret(82, &[from, to]), 0);
+        assert_eq!(name.get(), b"/dir/last");
+    }
 }
 
 mod vma_names {

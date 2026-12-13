@@ -174,6 +174,7 @@ impl Closing {
     pub(crate) fn opened(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
+        whole: &Arc<paludarium_vfs::NamespacedFs>,
         path: &[u8],
         device: u64,
         node: &FileStat,
@@ -182,18 +183,19 @@ impl Closing {
         if !reported_open() {
             return None;
         }
-        Some(Self::open(caches, fs, path, device, node, flags))
+        Some(Self::open(caches, fs, whole, path, device, node, flags))
     }
     /// [`opened`](Self::opened), for an open known to be the guest's.
     pub(crate) fn open(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
+        whole: &Arc<paludarium_vfs::NamespacedFs>,
         path: &[u8],
         device: u64,
         node: &FileStat,
         flags: u32,
     ) -> Self {
-        let place = caches.keep_place(fs, (device, node.inode), path);
+        let place = caches.keep_place(fs, whole, (device, node.inode), path);
         Self::open_at(caches, fs, place, device, node, flags)
     }
     /// Another open of this file's dentry, as through `/proc/self/fd`, with
@@ -247,11 +249,12 @@ impl Closing {
     pub(crate) fn exec(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
+        whole: &Arc<paludarium_vfs::NamespacedFs>,
         path: &[u8],
         device: u64,
         node: &FileStat,
     ) -> Self {
-        let place = caches.keep_place(fs, (device, node.inode), path);
+        let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
         closing.ask_exec();
         closing

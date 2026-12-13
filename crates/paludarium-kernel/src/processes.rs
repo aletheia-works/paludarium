@@ -6533,6 +6533,7 @@ fn exec_opened(
     Some(crate::inotify::Closing::exec(
         &files.caches,
         &files.fs(),
+        &files.namespaced(),
         &path,
         device,
         &node,

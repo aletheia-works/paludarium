@@ -5771,6 +5771,12 @@ impl InetSocket {
         );
         let way = self.network.way(from.ip(), to, self.now());
         let hash = u32::from_le_bytes(self.random()).max(1);
+        // The listener answers in the softirq that the SYN raised, which
+        // the connecting task runs as it sends (`__local_bh_enable_ip`).
+        let ids = (
+            self.uid.load(Ordering::SeqCst),
+            self.gid.load(Ordering::SeqCst),
+        );
         // The listener's `IP_TOS`, traffic class and `SO_PRIORITY`
         // (`tcp_v4_send_synack`, `tcp_v6_send_synack`).
         let mut sent = arrival::Sent::new(
@@ -5780,7 +5786,7 @@ impl InetSocket {
             None,
             hash,
             theirs.priority as u32,
-            (0, 0),
+            ids,
         );
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;

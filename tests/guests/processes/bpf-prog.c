@@ -3508,6 +3508,28 @@ static void seg_family(int family) {
         close(c);
         close(m);
     }
+    /* The task the client's filter sees the SYN-ACK in: the connecting
+       one, which runs the softirq its SYN raises, as nobody here. The
+       filter keeps what bpf_get_current_uid_gid gave the first segment. */
+    int m = map(2, 4, 16, 1, 0);
+    int first = PROGRAM(KEY4(m), CALL(LOOKUP), JEQ(0, 0, 7), MOV_REG(7, 0), LDX_W(1, 7, 8), JEQ(1, 0, 1),
+                        I(0x05, 0, 0, 3, 0), CALL(15), STX_DW(7, 0, 0), ST_W(7, 8, 1), MOV(0, -1), EXIT());
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        c = socket(family, SOCK_STREAM, 0);
+        if (attach(c, first) || connect(c, (struct sockaddr *)&kat, klen)) _exit(2);
+        _exit(0);
+    }
+    int status = 0;
+    say("%s uid_gid child %d", f, waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    uint32_t ids[4] = {0};
+    long found = value0(m, ids);
+    say("%s uid_gid of a SYN-ACK lookup %ld: %u %u %u", f, found, ids[0], ids[1], ids[2]);
+    s = accept(k, NULL, NULL);
+    close(s);
+    close(first);
+    close(m);
     close(k);
     /* A locked filter, and what comes whole. */
     seg_pair(family, l, &at, len, &c, &s);

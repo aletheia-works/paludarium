@@ -20551,6 +20551,54 @@ mod mapping_names {
     }
 
     #[test]
+    fn an_exchange_or_a_replacing_rename_in_another_mount_namespace_moves_the_names() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        let map = |f: &mut Fixture, file: u64| {
+            let fd = f.ret(2, &[file, 0o102, 0o644]);
+            assert!(fd < 1 << 32, "{fd:#x}");
+            assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+            let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+            assert!(at < 1 << 47, "{at:#x}");
+            at
+        };
+        // Shared mappings of "/dir/a", "/dir/b" and "/dir/c" in the first
+        // mount namespace.
+        let dir = path(&f, 0, b"/dir");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        let (a, b, c) = (
+            path(&f, 1, b"/dir/a"),
+            path(&f, 2, b"/dir/b"),
+            path(&f, 3, b"/dir/c"),
+        );
+        let (a, b, c) = (map(&mut f, a), map(&mut f, b), map(&mut f, c));
+        // unshare(CLONE_NEWNS) and a bind mount of "/dir" at "/alias"
+        // there only.
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        let alias = path(&f, 4, b"/alias");
+        assert_eq!(f.ret(83, &[alias, 0o755]), 0);
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        // renameat2(AT_FDCWD, "/alias/a", AT_FDCWD, "/alias/b",
+        // RENAME_EXCHANGE): each name goes to the other's.
+        let (from, to) = (path(&f, 5, b"/alias/a"), path(&f, 6, b"/alias/b"));
+        let cwd = -100i64 as u64;
+        assert_eq!(f.ret(316, &[cwd, from, cwd, to, 2]), 0);
+        assert_eq!(name(&f, a).as_deref(), Some(&b"/dir/b"[..]));
+        assert_eq!(name(&f, b).as_deref(), Some(&b"/dir/a"[..]));
+        // rename("/alias/a", "/alias/c"): the file now at "a" takes "c",
+        // and the one it replaces keeps that name, marked.
+        let over = path(&f, 7, b"/alias/c");
+        assert_eq!(f.ret(82, &[from, over]), 0);
+        assert_eq!(name(&f, b).as_deref(), Some(&b"/dir/c"[..]));
+        assert_eq!(name(&f, c).as_deref(), Some(&b"/dir/c (deleted)"[..]));
+        assert_eq!(name(&f, a).as_deref(), Some(&b"/dir/b"[..]));
+    }
+
+    #[test]
     fn a_rename_in_another_mount_namespace_moves_a_programs_name_too() {
         let mut f = fixture();
         let path = |f: &Fixture, n: u64, p: &[u8]| {

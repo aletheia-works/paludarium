@@ -7711,8 +7711,9 @@ kernel.
   - The SYN-ACK that answers is the client's filter's to keep: dropped, the
     client goes on trying. It goes with the listener's `IP_TOS`, or its
     `IPV6_TCLASS`, and its `SO_PRIORITY` (`tcp_v4_send_synack`,
-    `tcp_v6_send_synack`). The connection goes on from the sequence numbers
-    and timestamps of the two.
+    `tcp_v6_send_synack`), and its `gso_segs` is 0, as `tcp_make_synack`
+    makes it apart from `__tcp_transmit_skb`, sent again too. The
+    connection goes on from the sequence numbers and timestamps of the two.
   - The handshake's last acknowledgement is the listener's again. Dropped,
     the client is connected and the listener has a request (`SYN_RECV` to
     `sock_diag`), with nothing to accept: the SYN-ACK goes again after 1

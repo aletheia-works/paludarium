@@ -206,10 +206,20 @@ impl Sent {
         shake: Shake,
         host: &Arc<dyn paludarium_host::Host>,
     ) -> bool {
+        // A SYN counts as one segment (`__tcp_transmit_skb`); a SYN-ACK,
+        // which `tcp_make_synack` makes apart from it, as none.
+        let segments = u32::from(shake.ack.is_none());
         let data = self.syn(window, shake);
         let len = data.len();
-        self.run(filter, &data, (TCP, len, true), (len, (1, 0)), way, host)
-            .is_some()
+        self.run(
+            filter,
+            &data,
+            (TCP, len, true),
+            (len, (segments, 0)),
+            way,
+            host,
+        )
+        .is_some()
     }
 
     /// Runs `filter` on the transport header and payload `data`, of
@@ -431,6 +441,8 @@ impl Tap for Listening {
             Segment {
                 reset: true, at: 0, ..
             } => 0,
+            // A SYN-ACK sent again is `tcp_make_synack`'s too.
+            Segment { syn: true, .. } => 0,
             _ => segment.segments,
         };
         let size = if segments > 1 { segment.mss } else { 0 };

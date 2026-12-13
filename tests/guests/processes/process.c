@@ -35,6 +35,7 @@
 #include <sys/timex.h>
 #include <time.h>
 #include <utime.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/msg.h>
 #include <sys/mount.h>
@@ -28616,6 +28617,43 @@ static int proc_io_faults_case(void) {
     printf("faults: user=%ld/%ld/%ld kernel=%ld/%ld/%ld\n", r[0], r[1], r[2], r[3], r[4], r[5]);
     printf("counted: rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", b.v[0] - a.v[0] - a.bytes,
            b.v[1] - a.v[1], b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
+
+    /* Files that take what they read before the copy faults, and an
+       eventfd's own EINVAL for too small a buffer or too large a value:
+       each fails in the file's operation, so each counts. */
+    char dir[] = "/tmp/piofXXXXXX", made[64];
+    int e = eventfd(3, EFD_NONBLOCK), in = inotify_init1(IN_NONBLOCK);
+    int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    if (e < 0 || in < 0 || t < 0 || !mkdtemp(dir) || sigprocmask(SIG_BLOCK, &usr1, NULL)) return 84;
+    int s = signalfd(-1, &usr1, SFD_NONBLOCK);
+    struct itimerspec soon = {{0, 0}, {0, 1}};
+    snprintf(made, sizeof made, "%s/f", dir);
+    if (s < 0 || inotify_add_watch(in, dir, IN_CREATE) < 0 || timerfd_settime(t, 0, &soon, NULL)) return 85;
+    int f = open(made, O_CREAT | O_WRONLY, 0600);
+    struct timespec wait = {0, 20000000};
+    if (f < 0 || raise(SIGUSR1) || nanosleep(&wait, NULL)) return 86;
+    char small[4] = "";
+    uint64_t most = UINT64_MAX;
+    if (pio_read("/proc/self/io", &a)) return 87;
+    long q[7];
+    q[0] = read(in, hole, 256) < 0 ? -errno : 0;
+    q[1] = read(s, hole, 128) < 0 ? -errno : 0;
+    q[2] = read(e, hole, 8) < 0 ? -errno : 0;
+    q[3] = read(t, hole, 8) < 0 ? -errno : 0;
+    q[4] = read(e, small, 4) < 0 ? -errno : 0;
+    q[5] = write(e, small, 4) < 0 ? -errno : 0;
+    q[6] = write(e, &most, 8) < 0 ? -errno : 0;
+    if (pio_read("/proc/self/io", &b)) return 88;
+    printf("files: inotify=%ld signalfd=%ld eventfd=%ld timerfd=%ld\n", q[0], q[1], q[2], q[3]);
+    printf("eventfd: read=%ld write=%ld most=%ld\n", q[4], q[5], q[6]);
+    printf("counted: rchar=%lld wchar=%lld syscr=%lld syscw=%lld\n", b.v[0] - a.v[0] - a.bytes,
+           b.v[1] - a.v[1], b.v[2] - a.v[2] - 1, b.v[3] - a.v[3]);
+    close(f);
+    unlink(made);
+    rmdir(dir);
     return 0;
 }
 static int proc_io_case(void) {

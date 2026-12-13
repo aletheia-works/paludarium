@@ -252,10 +252,7 @@ verified.
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
-  listener denies, where Linux makes none from that one on, and a read or write that
-  fails with an errno Linux gives both before and in the file's operation
-  (`EINVAL`: an eventfd's too small a buffer) is taken as refused before
-  it, so not counted, where Linux counts it. `preadv` and `pwritev` (and
+  listener denies, where Linux makes none from that one on. `preadv` and `pwritev` (and
   `preadv2` and `pwritev2` at an offset) with a negative position are not
   counted, as Linux 7.0 refuses them before the descriptor; Linux master
   counts them once the descriptor is open.

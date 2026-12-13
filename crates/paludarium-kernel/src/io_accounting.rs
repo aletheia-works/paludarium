@@ -28,7 +28,16 @@ impl Io {
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
 /// thread ([`counted`]).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
-    if let Some(io) = counted(n, a, ret) {
+    // An eventfd refuses too small a buffer or too large a value in its own
+    // read and write, past every check `vfs_read` and `vfs_write` make.
+    let in_file = n <= 1
+        && ret == Errno::EINVAL.to_syscall_return()
+        && c.files.descriptor(a[0]).is_ok_and(|d| {
+            d.file
+                .as_any()
+                .is_some_and(|any| any.is::<crate::events::EventCounter>())
+        });
+    if let Some(io) = counted(n, a, ret, in_file) {
         c.group.account_io(c.tid, io);
     }
 }
@@ -37,23 +46,24 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// as Linux's `vfs_read`, `vfs_write`, `do_readv`, `do_preadv`,
 /// `do_sendfile` and `vfs_copy_file_range` add them: the bytes it moved,
 /// and the call itself once it reached the file's read or write, failing
-/// there or not. A call refused before that is not counted: in `read` and
+/// there or not; `einval_in_file` says that an `EINVAL` came from the
+/// file's operation. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
 /// such operation or a bad position (`EINVAL`), or a buffer outside user
 /// memory (`EFAULT`, `access_ok`: any other is the copy's, in the file's
 /// operation, so it counts); in `pread64` and `pwrite64` also a file with no
 /// position (`ESPIPE`); in `preadv` and `pwritev` (and `preadv2`'s and
 /// `pwritev2`'s other than at -1) only a negative position, as `do_preadv`
-/// counts even a bad descriptor; `readv` and `writev` always count. Only the
-/// errno tells where a failure came from here, so one that Linux gives both
-/// before and in the file's operation (an eventfd's `EINVAL` for too small a
-/// buffer) is taken as the early one. `splice`, `tee`, `vmsplice`, sockets'
+/// counts even a bad descriptor; `readv` and `writev` always count.
+/// `splice`, `tee`, `vmsplice`, sockets'
 /// `recv` and `send` families and `io_uring` count nothing, as on Linux.
-pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64) -> Option<Io> {
+pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Option<Io> {
     let value = ret as i64;
     let error = (-4095..0).contains(&value).then(|| Errno(-value as i32));
     let moved = if value > 0 { value as u64 } else { 0 };
-    let refused = |early: &[Errno]| error.is_some_and(|e| early.contains(&e));
+    let refused = |early: &[Errno]| {
+        error.is_some_and(|e| early.contains(&e) && !(einval_in_file && e == Errno::EINVAL))
+    };
     const EXDEV: Errno = Errno(18);
     const ETXTBSY: Errno = Errno(26);
     const EFBIG: Errno = Errno(27);
@@ -144,50 +154,90 @@ mod tests {
 
     #[test]
     fn reads_and_writes_count_their_bytes_and_themselves() {
-        let read = counted(0, [0; 6], 10).unwrap();
+        let read = counted(0, [0; 6], 10, false).unwrap();
         assert_eq!(
             (read.rchar, read.syscr, read.wchar, read.syscw),
             (10, 1, 0, 0)
         );
-        let write = counted(20, [0; 6], 7).unwrap();
+        let write = counted(20, [0; 6], 7, false).unwrap();
         assert_eq!((write.wchar, write.syscw, write.rchar), (7, 1, 0));
-        let both = counted(40, [0; 6], 6).unwrap();
+        let both = counted(40, [0; 6], 6, false).unwrap();
         assert_eq!(
             (both.rchar, both.wchar, both.syscr, both.syscw),
             (6, 6, 1, 1)
         );
         // An empty read, and one that failed in the file, still count.
-        assert_eq!(counted(0, [0; 6], 0).unwrap().syscr, 1);
-        assert_eq!(counted(0, [0; 6], failed(Errno::EAGAIN)).unwrap().rchar, 0);
+        assert_eq!(counted(0, [0; 6], 0, false).unwrap().syscr, 1);
+        assert_eq!(
+            counted(0, [0; 6], failed(Errno::EAGAIN), false)
+                .unwrap()
+                .rchar,
+            0
+        );
         // A copy that faults in user memory fails in the file's operation.
         let user = [0, 0x60_0000, 8, 0, 0, 0];
-        assert_eq!(counted(0, user, failed(Errno::EFAULT)).unwrap().syscr, 1);
-        assert_eq!(counted(1, user, failed(Errno::EFAULT)).unwrap().syscw, 1);
-        assert_eq!(counted(17, user, failed(Errno::EFAULT)).unwrap().syscr, 1);
-        assert_eq!(counted(18, user, failed(Errno::EFAULT)).unwrap().syscw, 1);
-        assert_eq!(counted(39, [0; 6], 0), None);
+        assert_eq!(
+            counted(0, user, failed(Errno::EFAULT), false)
+                .unwrap()
+                .syscr,
+            1
+        );
+        assert_eq!(
+            counted(1, user, failed(Errno::EFAULT), false)
+                .unwrap()
+                .syscw,
+            1
+        );
+        assert_eq!(
+            counted(17, user, failed(Errno::EFAULT), false)
+                .unwrap()
+                .syscr,
+            1
+        );
+        assert_eq!(
+            counted(18, user, failed(Errno::EFAULT), false)
+                .unwrap()
+                .syscw,
+            1
+        );
+        assert_eq!(counted(39, [0; 6], 0, false), None);
+        // An eventfd's own EINVAL is the file's.
+        let small = [0, 0x60_0000, 4, 0, 0, 0];
+        assert_eq!(counted(0, small, failed(Errno::EINVAL), false), None);
+        assert_eq!(
+            counted(0, small, failed(Errno::EINVAL), true)
+                .unwrap()
+                .syscr,
+            1
+        );
+        assert_eq!(
+            counted(1, small, failed(Errno::EINVAL), true)
+                .unwrap()
+                .syscw,
+            1
+        );
     }
 
     #[test]
     fn calls_refused_before_the_file_do_not_count() {
-        assert_eq!(counted(0, [0; 6], failed(Errno::EBADF)), None);
+        assert_eq!(counted(0, [0; 6], failed(Errno::EBADF), false), None);
         // EFAULT only for a buffer outside user memory, as `access_ok`.
         let kernel = [0, (-4096_i64) as u64, 8, 0, 0, 0];
         for n in [0, 1, 17, 18] {
-            assert_eq!(counted(n, kernel, failed(Errno::EFAULT)), None);
+            assert_eq!(counted(n, kernel, failed(Errno::EFAULT), false), None);
         }
-        assert_eq!(counted(17, [0; 6], failed(Errno::ESPIPE)), None);
+        assert_eq!(counted(17, [0; 6], failed(Errno::ESPIPE), false), None);
         // readv counts a bad descriptor; preadv one without a position.
-        assert!(counted(19, [0; 6], failed(Errno::EBADF)).is_some());
-        assert!(counted(295, [0; 6], failed(Errno::ESPIPE)).is_some());
+        assert!(counted(19, [0; 6], failed(Errno::EBADF), false).is_some());
+        assert!(counted(295, [0; 6], failed(Errno::ESPIPE), false).is_some());
         let negative = [0, 0, 0, (-2_i64) as u64, 0, 0];
-        assert_eq!(counted(295, negative, failed(Errno::EINVAL)), None);
-        assert_eq!(counted(327, negative, failed(Errno::EINVAL)), None);
+        assert_eq!(counted(295, negative, failed(Errno::EINVAL), false), None);
+        assert_eq!(counted(327, negative, failed(Errno::EINVAL), false), None);
         let current = [0, 0, 0, u64::MAX, 0, 0];
-        assert!(counted(327, current, 3).is_some());
+        assert!(counted(327, current, 3, false).is_some());
         // copy_file_range of nothing returns before it counts.
-        assert_eq!(counted(326, [0; 6], 0), None);
-        assert!(counted(326, [0, 0, 0, 0, 5, 0], 0).is_some());
+        assert_eq!(counted(326, [0; 6], 0, false), None);
+        assert!(counted(326, [0, 0, 0, 0, 5, 0], 0, false).is_some());
     }
 
     #[test]

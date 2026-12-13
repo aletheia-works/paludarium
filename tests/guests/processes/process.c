@@ -4898,6 +4898,67 @@ static void maps_listing(void) {
     close(fd);
 }
 
+/* The `[stack]` VMA's size in pages, and whether it holds `addr`. */
+static long stack_vma_pages(unsigned long addr, int *holds) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    char line[512];
+    long pages = -1;
+    *holds = 0;
+    while (maps && fgets(line, sizeof line, maps)) {
+        unsigned long start, end;
+        if (strstr(line, "[stack]") && sscanf(line, "%lx-%lx", &start, &end) == 2) {
+            pages = (long)((end - start) / 4096);
+            *holds = addr >= start && addr < end;
+        }
+    }
+    if (maps) fclose(maps);
+    return pages;
+}
+
+/* `VmStk` of /proc/self/status, in pages. */
+static long stack_vm_pages(void) {
+    FILE *status = fopen("/proc/self/status", "r");
+    char line[256];
+    long kb = -1;
+    while (status && fgets(line, sizeof line, status))
+        if (sscanf(line, "VmStk: %ld kB", &kb) == 1) break;
+    if (status) fclose(status);
+    return kb < 0 ? -1 : kb / 4;
+}
+
+/* Writes a byte `depth` bytes below the caller's frame: its address. */
+static __attribute__((noinline)) unsigned long stack_touch(size_t depth) {
+    volatile char *at = (volatile char *)__builtin_frame_address(0) - depth;
+    *at = 1;
+    return (unsigned long)at;
+}
+
+/* The stack an exec makes (fs/exec.c `setup_arg_pages`, v7.0): the pages that
+   hold the strings and `stack_expand`, 128 KiB more, so 1 + 32 = 33 pages for
+   these few, not the 2048 of an 8 MiB `RLIMIT_STACK`; it then grows down to a
+   byte written 512 KiB under it. By the time it is read, the C library's start
+   and `main` have grown it by a number of pages that varies with the
+   randomised start of the stack (`arch_align_stack`), 14 more in the emulator,
+   so only a bound is shown: 256 pages, past 33 and that growth with room to
+   spare, an eighth of the 2048 it must not reach. */
+static int stack_vma_cases(const char *self) {
+    char *arguments[] = {(char *)self, "stack-vma-exec", (char *)self, NULL};
+    char *environment[] = {"A=1", NULL};
+    fflush(stdout);
+    execve(self, arguments, environment);
+    return 80;
+}
+
+static int stack_vma_exec(void) {
+    int holds;
+    long pages = stack_vma_pages(0, &holds);
+    printf("stack small=%d vmstk-matches=%d\n", pages > 0 && pages < 256, stack_vm_pages() == pages);
+    unsigned long at = stack_touch(512 * 1024);
+    long grown = stack_vma_pages(at, &holds);
+    printf("grown holds=%d more=%d vmstk-matches=%d\n", holds, grown > pages + 64, stack_vm_pages() == grown);
+    return 0;
+}
+
 /* After an exec, a descriptor still open reads the old image's lines, of
    which nothing is left once no thread uses it. */
 static int maps_after_exec(const char *number) {
@@ -51813,6 +51874,8 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "proc-maps")) return maps_cases(argv[2]);
     if (!strcmp(mode, "proc-maps-after-exec")) return maps_after_exec(argv[2]);
+    if (!strcmp(mode, "stack-vma")) return stack_vma_cases(self);
+    if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);

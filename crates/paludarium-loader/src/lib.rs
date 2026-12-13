@@ -24,11 +24,17 @@ pub const STATIC_PIE_BASE: u64 = 0x5555_5555_4000;
 /// Exclusive top of the initial stack.
 pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
 
-/// Size of the initial stack mapping: 8 MiB.
+/// The default `RLIMIT_STACK`, 8 MiB (`_STK_LIM`).
 pub const STACK_SIZE: u64 = 8 << 20;
 
+/// What the initial stack's mapping takes past the pages that hold the
+/// argument and environment strings, as Linux's `setup_arg_pages` expands
+/// it: 128 KiB, within `RLIMIT_STACK`. It grows down from there as the
+/// program uses it.
+pub const STACK_EXPAND: u64 = 128 << 10;
+
 /// Space reserved for argument and environment strings: a quarter of the
-/// stack, as Linux does.
+/// default stack limit, as Linux does.
 pub const MAX_ARG_BYTES: u64 = STACK_SIZE / 4;
 
 /// Values of the auxiliary vector entries the loader writes.
@@ -169,6 +175,10 @@ pub struct StartInfo<'a> {
     /// `mmap_min_addr` (`CAP_SYS_RAWIO`), as a segment below it then is
     /// ([`AddressSpace::min_addr`]).
     pub map_low: bool,
+    /// The `RLIMIT_STACK` soft limit the program starts with, which bounds
+    /// its stack's mapping ([`STACK_EXPAND`]) and how far the mapping
+    /// grows while the stack is built.
+    pub stack_limit: u64,
 }
 
 fn prot_of(flags: u32) -> Prot {
@@ -494,12 +504,18 @@ fn phdr_address(info: &ElfInfo, base: u64) -> u64 {
 struct StackWriter<'a> {
     mem: &'a AddressSpace,
     sp: u64,
+    /// `RLIMIT_STACK`, which bounds the mapping's growth.
+    limit: u64,
 }
 
 impl StackWriter<'_> {
     fn push_bytes(&mut self, data: &[u8]) -> Result<u64, LoadError> {
         let len = u64::try_from(data.len()).map_err(|_| LoadError::TooLarge)?;
         self.sp = self.sp.checked_sub(len).ok_or(LoadError::TooLarge)?;
+        // What goes below the mapping grows it, as Linux's
+        // `create_elf_tables` extends the stack's VMA to the pointers it
+        // writes (`find_extend_vma_locked`).
+        self.mem.grow_down(GuestAddr(self.sp), self.limit, u64::MAX);
         self.mem
             .write(GuestAddr(self.sp), data)
             .map_err(|_| LoadError::TooLarge)?;
@@ -529,10 +545,27 @@ fn build_stack(
     if strings > MAX_ARG_BYTES {
         return Err(LoadError::TooLarge);
     }
-    let bottom = STACK_TOP - STACK_SIZE;
+    // The pages that hold the strings, from a word under the top down, and
+    // `STACK_EXPAND` more within `RLIMIT_STACK`: Linux's `setup_arg_pages`
+    // expands the VMA it copied the strings to this far, and no less.
+    let held: u64 = start
+        .argv
+        .iter()
+        .chain(start.envp)
+        .map(Vec::as_slice)
+        .chain([start.execfn])
+        .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
+        .fold(0u64, u64::saturating_add);
+    let strings_bottom = (STACK_TOP - 8)
+        .checked_sub(held)
+        .ok_or(LoadError::TooLarge)?
+        & !(PAGE_SIZE - 1);
+    let strings_size = STACK_TOP - strings_bottom;
+    let size = strings_size
+        .max((start.stack_limit & !(PAGE_SIZE - 1)).min(strings_size.saturating_add(STACK_EXPAND)));
     mem.map(
-        Some(GuestAddr(bottom)),
-        STACK_SIZE,
+        Some(GuestAddr(STACK_TOP - size)),
+        size,
         Prot::READ_WRITE,
         MappingKind::Stack,
     )
@@ -541,6 +574,7 @@ fn build_stack(
     let mut w = StackWriter {
         mem,
         sp: STACK_TOP - 8,
+        limit: start.stack_limit,
     };
     let execfn = w.push_string(start.execfn)?;
     let mut env_ptrs = Vec::with_capacity(start.envp.len());

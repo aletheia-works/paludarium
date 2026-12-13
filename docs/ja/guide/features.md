@@ -1747,8 +1747,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ところへは伸びず、そのアクセスは `SIGSEGV` になります。その下の gap には、ヒントでも、
   `mmap` が空きを探すときでも、マッピングを置きません。ファイルのマッピング
   （`/dev/zero` も含みます）と共有メモリは下に伸ばせません（`EINVAL`）。メインの
-  スタックの VMA は 8 MiB から始まるので、それより大きい `RLIMIT_STACK` ではそれを
-  超えて伸びます。
+  スタックの VMA は、`execve` のあと Linux の `setup_arg_pages` が残す大きさで始まります。
+  引数と環境変数の文字列を持つページと、さらに 128 KiB です（プログラムが始まるときの
+  `RLIMIT_STACK` の範囲内）。そこから伸びます。
 
 - `mmap` がヒントなしで置く、2 MiB の倍数のプライベートな anonymous メモリは、Linux の
   `thp_get_unmapped_area_vmflags` と同じく 2 MiB の境目に置きます。`mmap` が 2 MiB 多く

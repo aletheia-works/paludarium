@@ -42,8 +42,6 @@ verified.
   makes no access, and a real CPU may fault (an AMD EPYC does, and exits with
   `SIGSEGV`). A fault on a later byte also leaves the earlier ones written, which
   has not been compared with a real CPU.
-- **`/proc/self/maps`, in part**: the stack's VMA has its full size from the
-  start, where Linux's grows as it is used.
 - **A working directory or a file's name moved out of its mount's root**:
   a rename moves every process's working directory (and root), and the
   names of open and mapped files (in the maps, a core's `NT_FILE` note and
@@ -232,9 +230,9 @@ verified.
   (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
   `vm/overcommit_memory` bounds what is charged as Linux's
   `__vm_enough_memory` does (see [features](./features)), with these
-  differences. Nothing is charged for what `execve` maps or a stack that
-  grows down, where Linux charges these too, so neither `Committed_AS` nor
-  a strict overcommit (2) counts them. A strict overcommit counts the
+  differences. What `execve` maps and a stack that grows down count in
+  `Committed_AS`, but a strict overcommit (2) refuses neither, where
+  Linux's exec then fails and its stack does not grow (`SIGSEGV`). A strict overcommit counts the
   pages a tmpfs or memfd file takes in (`shmem_acct_blocks`) but never
   refuses one, where Linux's write gives `ENOSPC` and its fault `SIGBUS`
   past what is left: what is left is counted over every address space

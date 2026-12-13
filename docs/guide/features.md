@@ -2000,7 +2000,9 @@ kernel.
   `SIGSEGV`. No mapping is placed within that gap below it, whether at a hint
   or where `mmap` looks for room. A file's mapping, `/dev/zero`'s included,
   and shared memory cannot grow down (`EINVAL`). The main stack's VMA starts
-  at 8 MiB, so with a larger `RLIMIT_STACK` it grows past that.
+  as Linux's `setup_arg_pages` leaves it after `execve`: the pages that hold
+  the argument and environment strings and 128 KiB more, within the
+  `RLIMIT_STACK` the program starts with, and grows from there.
 
 - Private anonymous memory of whole 2 MiB that `mmap` places without a
   hint goes at a 2 MiB boundary, as Linux's `thp_get_unmapped_area_vmflags`

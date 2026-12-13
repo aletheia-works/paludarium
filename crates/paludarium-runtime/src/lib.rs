@@ -446,6 +446,8 @@ impl Session {
             program: Some(&program),
             // As root, it has CAP_SYS_RAWIO.
             map_low: true,
+            // It starts with the default RLIMIT_STACK.
+            stack_limit: paludarium_loader::STACK_SIZE,
         };
         let mut mem = match self.config.limits.memory {
             Some(max) => AddressSpace::new().with_memory_meter(Arc::new(MemoryMeter::new(max))),

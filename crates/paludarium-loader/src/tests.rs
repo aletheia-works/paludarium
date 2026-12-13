@@ -72,6 +72,7 @@ fn start<'a>(argv: &'a [Vec<u8>], envp: &'a [Vec<u8>]) -> StartInfo<'a> {
         secure: true,
         program: None,
         map_low: false,
+        stack_limit: STACK_SIZE,
     }
 }
 
@@ -742,4 +743,35 @@ fn the_code_and_data_ranges_are_load_elf_binarys() {
         ..info
     };
     assert_eq!(data_range(&none, 7), (7, 7));
+}
+
+/// The stack's mapping is the pages that hold the strings and 128 KiB more,
+/// within `RLIMIT_STACK`, as Linux's `setup_arg_pages` expands it; it holds
+/// all that is pushed below the strings.
+#[test]
+fn the_stack_mapping_takes_the_strings_and_128_kib() {
+    let stack = |start: &StartInfo<'_>| {
+        let mut mem = AddressSpace::new();
+        let image = load_bytes(&simple_exec(), start, &mut mem).unwrap();
+        let (vma, len) = mem.vma_at(GuestAddr(STACK_TOP - 1)).unwrap();
+        assert_eq!(vma.0 + len, STACK_TOP);
+        assert!(image.initial_stack_pointer.0 >= vma.0);
+        len / PAGE_SIZE
+    };
+    let argv = [b"prog".to_vec()];
+    assert_eq!(stack(&start(&argv, &[])), 1 + 32);
+    // Strings over two pages from a word under the top take three.
+    let env = [vec![b'e'; 8200]];
+    assert_eq!(stack(&start(&argv, &env)), 3 + 32);
+    // A smaller limit takes from the 128 KiB, but never the strings' pages.
+    let low = StartInfo {
+        stack_limit: 16 * PAGE_SIZE + 100,
+        ..start(&argv, &env)
+    };
+    assert_eq!(stack(&low), 16);
+    let lowest = StartInfo {
+        stack_limit: PAGE_SIZE,
+        ..start(&argv, &env)
+    };
+    assert_eq!(stack(&lowest), 3);
 }

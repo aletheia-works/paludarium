@@ -6038,6 +6038,15 @@ impl Kernel {
             secure,
             program: Some(&program_keep),
             map_low: credentials.may_map_low(),
+            // `bprm->rlim_stack`, which a secure exec lowers to `_STK_LIM`.
+            stack_limit: {
+                let limit = self.processes.soft_limit(self.process.pid, 3);
+                if secure {
+                    limit.min(paludarium_loader::STACK_SIZE)
+                } else {
+                    limit
+                }
+            },
         };
         let mut memory = match mem.memory_meter() {
             Some(meter) => AddressSpace::new().with_memory_meter(meter),

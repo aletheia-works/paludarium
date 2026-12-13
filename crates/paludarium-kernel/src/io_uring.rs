@@ -60,7 +60,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use paludarium_host::{FileHandle, FileStat};
-use paludarium_mmu::{PageSource, SharedPages};
+use paludarium_mmu::{PageSource, Pinned, SharedPages};
 use paludarium_types::{Errno, GuestAddr};
 
 use crate::syscalls::{Context, Outcome, err, ok};
@@ -822,11 +822,12 @@ struct BufferRing {
 }
 
 /// Where a ring of buffers is: pages the kernel gave, of a size
-/// (`IOU_PBUF_RING_MMAP`), or the program's memory at an address, which
-/// is read and written through its mappings at each use.
+/// (`IOU_PBUF_RING_MMAP`), or the program's pages, which the ring pinned
+/// as it was registered (`io_region_pin_pages`) and uses whatever is
+/// mapped there later, unmapped too.
 enum RingMemory {
     Kernel(SharedPages, u64),
-    User(u64),
+    User(Pinned),
 }
 
 impl Drop for BufferRing {
@@ -838,30 +839,20 @@ impl Drop for BufferRing {
 }
 
 impl BufferRing {
-    fn load(&self, c: &Context<'_>, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
+    fn load(&self, _c: &Context<'_>, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
         match &self.memory {
-            RingMemory::Kernel(pages, _) => {
-                pages.load(at, bytes);
-                Ok(())
-            }
-            RingMemory::User(addr) => c
-                .mem
-                .read(GuestAddr(addr + at), bytes)
-                .map_err(|_| Errno::EFAULT),
+            RingMemory::Kernel(pages, _) => pages.load(at, bytes),
+            RingMemory::User(pinned) => pinned.read(at as usize, bytes),
         }
+        Ok(())
     }
 
-    fn store(&self, c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+    fn store(&self, _c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
         match &self.memory {
-            RingMemory::Kernel(pages, _) => {
-                pages.store(at, bytes);
-                Ok(())
-            }
-            RingMemory::User(addr) => c
-                .mem
-                .write(GuestAddr(addr + at), bytes)
-                .map_err(|_| Errno::EFAULT),
+            RingMemory::Kernel(pages, _) => pages.store(at, bytes),
+            RingMemory::User(pinned) => pinned.write(at as usize, bytes),
         }
+        Ok(())
     }
 
     /// The tail the program moved to.
@@ -5788,10 +5779,15 @@ fn register_buffers_update(
 /// `EINVAL`; a group of buffers, or a ring, there already is `EEXIST`,
 /// though an empty group goes. Then its pages, as `io_create_region` makes
 /// them: without `IOU_PBUF_RING_MMAP` the ring is at `ring_addr`, which
-/// must be set (`EFAULT`), on a page (`EINVAL`), not wrap (`EOVERFLOW`) and
-/// be writable (`EFAULT`, `io_pin_pages`); with it, the address is not
-/// looked at and the kernel gives zeroed pages. They charge the ring's
-/// user, as registered buffers do (`ENOMEM`).
+/// must be set (`EFAULT`), on a page (`EINVAL`) and not wrap
+/// (`EOVERFLOW`), and its pages are pinned for writing (`io_pin_pages`,
+/// [`paludarium_mmu::AddressSpace::pin`], `EFAULT`), so the ring stays
+/// once the program unmaps them; with it, the address is not looked at and
+/// the kernel gives zeroed pages. They charge the ring's user, as
+/// registered buffers do (`ENOMEM`), as `io_create_region` charges them in
+/// Linux 7.0 (master charges none). The pages are pinned with the groups
+/// unlocked, as a fault there may wait for a thread that fills it, and the
+/// group is looked for again before the ring goes in.
 fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
     let mut reg = [0; 40];
     c.mem
@@ -5808,16 +5804,18 @@ fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64,
     {
         return Err(Errno::EINVAL);
     }
-    let mut lists = ring
-        .buffer_lists
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    match lists.get(&bgid) {
-        Some(BufferList::Provided(list)) if list.is_empty() => {
-            lists.remove(&bgid);
-        }
-        Some(_) => return Err(EEXIST),
-        None => {}
+    let taken = |lists: &std::collections::BTreeMap<u16, BufferList>| match lists.get(&bgid) {
+        Some(BufferList::Provided(list)) => !list.is_empty(),
+        Some(BufferList::Ring(_)) => true,
+        None => false,
+    };
+    if taken(
+        &ring
+            .buffer_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    ) {
+        return Err(EEXIST);
     }
     let size = (16 * u64::from(entries)).next_multiple_of(4096);
     let user_addr = if flags & PBUF_RING_MMAP == 0 {
@@ -5841,20 +5839,26 @@ fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64,
     {
         return Err(Errno::ENOMEM);
     }
+    // Made now, it gives the charge back if what follows fails.
     let mut buffers = BufferRing {
-        memory: RingMemory::User(user_addr),
+        memory: RingMemory::Kernel(SharedPages::new(), 0),
         mask: (entries - 1) as u16,
         head: 0,
         incremental: flags & PBUF_RING_INC != 0,
         charged: ring.charged.clone(),
         pages,
     };
-    if user_addr != 0 {
-        c.mem
-            .check_write(GuestAddr(user_addr), size as usize)
-            .map_err(|_| Errno::EFAULT)?;
+    buffers.memory = if user_addr != 0 {
+        RingMemory::User(c.mem.pin(GuestAddr(user_addr), size as usize)?)
     } else {
-        buffers.memory = RingMemory::Kernel(ring_pages(c, size)?, size);
+        RingMemory::Kernel(ring_pages(c, size)?, size)
+    };
+    let mut lists = ring
+        .buffer_lists
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if taken(&lists) {
+        return Err(EEXIST);
     }
     lists.insert(bgid, BufferList::Ring(buffers));
     Ok(0)

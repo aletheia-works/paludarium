@@ -2940,10 +2940,13 @@ kernel.
     count of entries not a power of two below 65536 is `EINVAL`, and a ring,
     or a group with buffers, there already is `EEXIST`. The ring is in the
     program's memory, page-aligned (`EINVAL`), not wrapping (`EOVERFLOW`) and
-    writable (`EFAULT`), or with `IOU_PBUF_RING_MMAP` in pages the kernel
-    gives, which `mmap` of the ring's descriptor at `IORING_OFF_PBUF_RING`
-    and the group's ID shows (`ENOMEM` for a group without them). Its pages
-    charge RLIMIT_MEMLOCK as registered buffers do.
+    pinned for writing (`EFAULT`, `io_pin_pages`), or with
+    `IOU_PBUF_RING_MMAP` in pages the kernel gives, which `mmap` of the
+    ring's descriptor at `IORING_OFF_PBUF_RING` and the group's ID shows
+    (`ENOMEM` for a group without them). The pinned pages stay the ring's
+    once the program unmaps them or maps something else there, as on Linux.
+    Its pages charge RLIMIT_MEMLOCK as registered buffers do, as Linux 7.0's
+    `io_create_region` charges them (master charges none), and not `VmPin`.
     `IORING_UNREGISTER_PBUF_RING` takes it away (`ENOENT`, `EINVAL` for
     provided buffers), and `IORING_REGISTER_PBUF_STATUS` gives its head.
   - A read takes the buffer at a ring's head unless the tail is there. A

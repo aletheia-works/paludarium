@@ -7933,6 +7933,59 @@ mod io_uring {
     }
 
     #[test]
+    fn a_ring_in_the_programs_memory_keeps_its_pages_once_unmapped() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let buf = DATA + 0x800;
+        let fd = file(&mut f, b"/c\0", b"abcdefghij");
+        let page = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(pbuf(&mut f, &r, page, 4, 1, 0), 0);
+        entry(&f, page, 0, buf, 4, 5);
+        entry(&f, page, 1, buf + 4, 4, 6);
+        tail(&f, page, 2);
+        // Unmapped, the ring still has its buffers, as Linux pinned them,
+        // though the address is no longer mapped.
+        assert_eq!(f.ret(11, &[page, 4096]), 0);
+        assert_eq!(f.ret(27, &[page, 4096, DATA + 0x700]), errno(Errno::ENOMEM));
+        assert_eq!(
+            one_flags(&mut f, &r, &select(READ, fd, 0, 0, 1)),
+            (4, BUFFER | 5 << 16)
+        );
+        assert_eq!(bytes(&f, buf, 4), b"abcd");
+        // What is mapped there later is not the ring: its zeros add none.
+        let again = f.ret(9, &[page, 4096, 3, 0x32, u64::MAX, 0]);
+        assert_eq!(again, page);
+        assert_eq!(
+            one_flags(&mut f, &r, &select(READ, fd, 4, 0, 1)),
+            (4, BUFFER | 6 << 16)
+        );
+        assert_eq!(bytes(&f, buf + 4, 4), b"efgh");
+        assert_eq!(
+            one_flags(&mut f, &r, &select(READ, fd, 8, 0, 1)),
+            (ENOBUFS, 0)
+        );
+        assert_eq!(head(&mut f, &r, 1), 2);
+        // An incremental ring's entries are written in its own pages.
+        let inc = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(pbuf(&mut f, &r, inc, 4, 2, 2), 0);
+        entry(&f, inc, 0, buf, 8, 7);
+        tail(&f, inc, 1);
+        assert_eq!(f.ret(11, &[inc, 4096]), 0);
+        assert_eq!(
+            one_flags(&mut f, &r, &select(READ, fd, 0, 3, 2)),
+            (3, BUFFER | BUF_MORE | 7 << 16)
+        );
+        assert_eq!(
+            one_flags(&mut f, &r, &select(READ, fd, 3, 5, 2)),
+            (5, BUFFER | 7 << 16)
+        );
+        assert_eq!(bytes(&f, buf, 8), b"abcdefgh");
+        // A page that cannot be pinned for writing cannot hold a ring.
+        let ro = f.ret(9, &[0, 4096, 1, 0x22, u64::MAX, 0]);
+        assert_eq!(pbuf(&mut f, &r, ro, 2, 3, 0), errno(Errno::EFAULT));
+    }
+
+    #[test]
     fn a_read_that_would_wait_goes_on_once_its_pipe_is_ready() {
         let mut f = fixture();
         let r = ring(&mut f);

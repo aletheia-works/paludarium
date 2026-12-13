@@ -2486,10 +2486,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     リングを登録します。予約バイト、未知のフラグ、65536 未満の 2 の累乗でないエントリー数は
     `EINVAL`、そこにリングかバッファーのあるグループがあれば `EEXIST` です。リングは
     プログラムのメモリにあり、ページ境界にあって（`EINVAL`）、一周せず（`EOVERFLOW`）、
-    書き込めること（`EFAULT`）が要ります。`IOU_PBUF_RING_MMAP` ではカーネルがページを用意し、
-    リングの記述子を `IORING_OFF_PBUF_RING` とグループの ID のオフセットで `mmap` すると
-    見えます（そのページのないグループは `ENOMEM`）。そのページは、登録バッファーと同じく
-    RLIMIT_MEMLOCK に数えます。`IORING_UNREGISTER_PBUF_RING` はリングを外し（`ENOENT`。
+    書き込み用に固定できること（`EFAULT`、`io_pin_pages`）が要ります。`IOU_PBUF_RING_MMAP`
+    ではカーネルがページを用意し、リングの記述子を `IORING_OFF_PBUF_RING` とグループの ID の
+    オフセットで `mmap` すると見えます（そのページのないグループは `ENOMEM`）。固定したページは、
+    Linux と同じく、プログラムがマッピングを外したりそこに別のものをマップしたりしても
+    リングのものです。そのページは、登録バッファーと同じく、Linux 7.0 の `io_create_region` が
+    数えるとおり RLIMIT_MEMLOCK に数え（master は数えません）、`VmPin` には数えません。`IORING_UNREGISTER_PBUF_RING` はリングを外し（`ENOENT`。
     提供バッファーなら `EINVAL`）、`IORING_REGISTER_PBUF_STATUS` はその head を返します。
   - 読み出しは、tail がそこになければリングの head のバッファーを取ります。通常のファイルの
     ようにポーリングできないファイルは、読み出しが選んだ時点でバッファーを使い、読み出しが

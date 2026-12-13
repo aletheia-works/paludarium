@@ -155,10 +155,12 @@ static int queued_init(int go, int back) {
     return 7;
 }
 
-/* What the init answers to a byte: alive, gone (end of file) or none. */
+/* What the init answers to a byte: alive, gone or none. An init already
+ * gone when the byte is written leaves the pipe no reader (EPIPE); one that
+ * goes after it closes its end (end of file): which comes first is a race. */
 static const char *ask(int go, int back) {
     char byte = 'k';
-    if (write(go, &byte, 1) != 1) return "unwritten";
+    if (write(go, &byte, 1) != 1) return errno == EPIPE ? "gone" : "unwritten";
     struct pollfd answer = {back, POLLIN, 0};
     if (poll(&answer, 1, 5000) != 1) return "none";
     ssize_t n = read(back, &byte, 1);

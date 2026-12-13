@@ -53,14 +53,6 @@ verified.
   mount namespace) stays at the old path, for `getcwd`, `/proc/<pid>/cwd`
   and lookups from it and in those names, where Linux's `d_move` moves it
   out of that mount too.
-- **A file's name removed through another path**: an `unlink` or `rmdir`
-  marks `(deleted)` on the names of open and mapped files (in
-  `/proc/<pid>/fd`, the maps, a core's `NT_FILE` note and
-  `/proc/<pid>/exe`) only where they are the removed path as the removing
-  process's mount namespace shows it. One opened through a bind mount or in
-  another mount namespace shows `(deleted)` only once nothing links the
-  file, where Linux's `d_delete` marks the dentry they share with the
-  removed name, even while another hard link remains.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

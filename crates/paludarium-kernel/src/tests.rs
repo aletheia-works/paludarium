@@ -20709,6 +20709,90 @@ mod mapping_names {
     }
 
     #[test]
+    fn a_name_removed_through_another_path_is_marked_where_it_was_opened() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        let map = |f: &mut Fixture, file: u64| {
+            let fd = f.ret(2, &[file, 0o102, 0o644]);
+            assert!(fd < 1 << 32, "{fd:#x}");
+            assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+            let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+            assert!(at < 1 << 47, "{at:#x}");
+            (fd, at)
+        };
+        // readlink("/proc/self/fd/<fd>").
+        let link = |f: &mut Fixture, fd: u64| {
+            let proc = path(f, 14, format!("/proc/self/fd/{fd}").as_bytes());
+            let n = f.ret(89, &[proc, DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            let mut buf = vec![0; n as usize];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+            buf
+        };
+        // In the first mount namespace: "/dir/file", "/dir/other" and
+        // "/dir/kept" mapped, each with a second hard link, so that no
+        // removal below leaves one of them with no link; and the
+        // directory "/dir/sub" open.
+        let dir = path(&f, 0, b"/dir");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        let mut mapped = Vec::new();
+        for (n, (name, hard)) in [
+            (&b"/dir/file"[..], &b"/dir/file-hard"[..]),
+            (b"/dir/other", b"/dir/other-hard"),
+            (b"/dir/kept", b"/dir/kept-hard"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = 2 * n as u64;
+            let (name, hard) = (path(&f, n + 1, name), path(&f, n + 2, hard));
+            let (fd, at) = map(&mut f, name);
+            assert_eq!(f.ret(86, &[name, hard]), 0);
+            mapped.push((fd, at));
+        }
+        let [(file_fd, file), (other_fd, other), (_, kept)] = mapped[..] else {
+            unreachable!()
+        };
+        let sub = path(&f, 7, b"/dir/sub");
+        assert_eq!(f.ret(83, &[sub, 0o755]), 0);
+        let sub_fd = f.ret(2, &[sub, 0o200000]);
+        assert!(sub_fd < 1 << 32, "{sub_fd:#x}");
+        // A bind mount of "/dir" at "/alias" here: unlink("/alias/file")
+        // removes the entry the mapping was opened by, as `d_delete`
+        // marks the dentry both mounts show.
+        let alias = path(&f, 8, b"/alias");
+        assert_eq!(f.ret(83, &[alias, 0o755]), 0);
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        let gone = path(&f, 9, b"/alias/file");
+        assert_eq!(f.ret(87, &[gone]), 0);
+        assert_eq!(name(&f, file).as_deref(), Some(&b"/dir/file (deleted)"[..]));
+        assert_eq!(link(&mut f, file_fd), b"/dir/file (deleted)");
+        // unshare(CLONE_NEWNS): "/dir/other" removed in a namespace of its
+        // own, which it was not opened in, and "/dir/sub" removed there
+        // through its copy of the bind mount.
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        let gone = path(&f, 10, b"/dir/other");
+        assert_eq!(f.ret(87, &[gone]), 0);
+        assert_eq!(
+            name(&f, other).as_deref(),
+            Some(&b"/dir/other (deleted)"[..])
+        );
+        assert_eq!(link(&mut f, other_fd), b"/dir/other (deleted)");
+        let gone = path(&f, 11, b"/alias/sub");
+        assert_eq!(f.ret(84, &[gone]), 0);
+        assert_eq!(link(&mut f, sub_fd), b"/dir/sub (deleted)");
+        // A hard link of "/dir/kept" removed there is another dentry: the
+        // name it was opened by stays, unmarked.
+        let gone = path(&f, 12, b"/alias/kept-hard");
+        assert_eq!(f.ret(87, &[gone]), 0);
+        assert_eq!(name(&f, kept).as_deref(), Some(&b"/dir/kept"[..]));
+    }
+
+    #[test]
     fn a_rename_in_another_mount_namespace_moves_a_programs_name_too() {
         let mut f = fixture();
         let path = |f: &Fixture, n: u64, p: &[u8]| {

@@ -6250,7 +6250,8 @@ kernel.
   the name in Linux's column: the file's path, with a newline in it as
   `\012`, where renames of it or of a directory above it have moved it
   (`d_move`), followed by a space and `(deleted)` once the name it has is
-  removed, `/memfd:<name> (deleted)`,
+  removed through any mount, in any mount namespace (`d_delete`),
+  `/memfd:<name> (deleted)`,
   `/dev/zero (deleted)` for shared anonymous memory, `[heap]` or `[stack]`.
   A program's segments and its interpreter's are named as
   `/proc/self/exe` names the program, as Linux's `d_path` of the file:

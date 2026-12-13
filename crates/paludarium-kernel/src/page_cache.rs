@@ -399,18 +399,6 @@ impl PageCaches {
                 .get(&key)
                 .is_some_and(|&count| count < 0)
     }
-    /// The places of the open descriptions of the machine's files in `whole`,
-    /// and those the kernel keeps itself ([`Self::all_places`]).
-    fn places(&self, whole: &Arc<dyn FileSystem>) -> Vec<Arc<Mutex<Place>>> {
-        self.all_places()
-            .into_iter()
-            .filter(|(_, of)| match of {
-                Opened::Description(of) => Arc::ptr_eq(of, whole),
-                Opened::Kept(_) => true,
-            })
-            .map(|(place, _)| place)
-            .collect()
-    }
     /// The places of the open descriptions of the machine's files and of
     /// those the kernel keeps itself, each with what it was opened in,
     /// through whichever root of it, each once (a reopen shares its
@@ -447,6 +435,50 @@ impl PageCaches {
                 .resolve();
         }
         places
+    }
+    /// Each of the places `all` with the index in `entries` of what a change
+    /// of names in `whole` is as the mount namespace it was opened in shows
+    /// it: 0, this one's, for a place opened in `whole`, a kept place of
+    /// none or of one that has ended, and one of no listed view; for a place
+    /// of another namespace's view, `shown` of that view, pushed the first
+    /// time the view is seen.
+    fn by_view<E>(
+        &self,
+        all: Vec<(Arc<Mutex<Place>>, Opened)>,
+        whole: &Arc<dyn FileSystem>,
+        here: Option<&Arc<paludarium_vfs::NamespacedFs>>,
+        entries: &mut Vec<E>,
+        shown: impl Fn(&paludarium_vfs::NamespacedFs) -> E,
+    ) -> Vec<(Arc<Mutex<Place>>, usize)> {
+        // Each other namespace's view looked at, by address, and the index
+        // of its entries.
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        let here = here.map_or(0, |here| Arc::as_ptr(here).cast::<()>().addr());
+        all.into_iter()
+            .map(|(place, of)| {
+                let theirs = match of {
+                    Opened::Description(of) if !Arc::ptr_eq(&of, whole) => self.namespaced_of(&of),
+                    Opened::Kept(Some(of)) if Arc::as_ptr(&of).cast::<()>().addr() != here => {
+                        Some(of)
+                    }
+                    _ => None,
+                };
+                let index = match theirs {
+                    Some(theirs) => {
+                        let at = Arc::as_ptr(&theirs).cast::<()>().addr();
+                        if let Some(&(_, index)) = seen.iter().find(|(seen, _)| *seen == at) {
+                            index
+                        } else {
+                            entries.push(shown(&theirs));
+                            seen.push((at, entries.len() - 1));
+                            entries.len() - 1
+                        }
+                    }
+                    None => 0,
+                };
+                (place, index)
+            })
+            .collect()
     }
     /// What a rename from `old` to `new` in `fs`, a root of `whole`, will
     /// move, unless it names one file twice and so does nothing. A place
@@ -500,35 +532,7 @@ impl PageCaches {
                 .chain(here.as_deref().map(shown).unwrap_or_default())
                 .collect::<Entries>(),
         ];
-        // Each other namespace's view looked at, by address, and the index
-        // of its entries.
-        let mut seen: Vec<(usize, usize)> = Vec::new();
-        let mut places = Vec::new();
-        let here = here.map_or(0, |here| Arc::as_ptr(&here).cast::<()>().addr());
-        for (place, of) in all {
-            // The view of the mount namespace the place was opened in, if
-            // another: a kept place of none, or of one that has ended,
-            // moves as this one's do.
-            let theirs = match of {
-                Opened::Description(of) if !Arc::ptr_eq(&of, whole) => self.namespaced_of(&of),
-                Opened::Kept(Some(of)) if Arc::as_ptr(&of).cast::<()>().addr() != here => Some(of),
-                _ => None,
-            };
-            let index = match theirs {
-                Some(theirs) => {
-                    let at = Arc::as_ptr(&theirs).cast::<()>().addr();
-                    if let Some(&(_, index)) = seen.iter().find(|(seen, _)| *seen == at) {
-                        index
-                    } else {
-                        entries.push(shown(&theirs));
-                        seen.push((at, entries.len() - 1));
-                        entries.len() - 1
-                    }
-                }
-                None => 0,
-            };
-            places.push((place, index));
-        }
+        let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
         // Only the descriptions at either name or below them can move, and
         // most renames have none: those look at no more files.
         places.retain(|(place, index)| {
@@ -547,6 +551,62 @@ impl PageCaches {
             return None;
         }
         Some(Moving { places, entries })
+    }
+    /// The places an unlink or `rmdir` of `path` in `fs`, a root of
+    /// `whole`, removes the name of: those at the removed entry as the
+    /// mount namespace each was opened in shows it, at each path where a
+    /// mount there shows that entry (the same file system and path in it,
+    /// and still the same file), as Linux's `d_delete` unhashes the one
+    /// dentry every mount shows. A place opened by another hard link of
+    /// the file is another dentry, and keeps its name. Locks are taken as
+    /// [`Self::before_rename`] takes them.
+    fn before_unlink(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        whole: &Arc<dyn FileSystem>,
+        path: &[u8],
+    ) -> Vec<Arc<Mutex<Place>>> {
+        let all = self.all_places();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let Some(entry) = entry_path(&**fs, path) else {
+            return Vec::new();
+        };
+        let key = |fs: &dyn FileSystem, path: &[u8]| {
+            let stat = fs.metadata(path, false).ok()?;
+            Some((fs.device(path), stat.inode))
+        };
+        let here = self.namespaced_of(whole);
+        // Where the removed entry is in this mount namespace, and its file.
+        let ours = here
+            .as_ref()
+            .and_then(|namespaced| Some((namespaced.place_of(&entry).ok()?, key(&**fs, &entry)?)));
+        // The paths at which a namespace's mounts show the removed entry.
+        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Vec<Vec<u8>> {
+            let Some((at, file)) = &ours else {
+                return Vec::new();
+            };
+            theirs
+                .paths_showing(at, at)
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| key(theirs, path).as_ref() == Some(file))
+                .collect()
+        };
+        // This namespace's: the entry, then where another mount here (a
+        // bind mount) shows it.
+        let mut entries = vec![
+            std::iter::once(entry)
+                .chain(here.as_deref().map(shown).unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ];
+        let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
+        places.retain(|(place, index)| {
+            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            entries[*index].contains(&place.path)
+        });
+        places.into_iter().map(|(place, _)| place).collect()
     }
     /// `d_move` (`d_exchange` with `RENAME_EXCHANGE`) of the descriptions
     /// at the old entry and below it to the new one, as the file system
@@ -1823,19 +1883,14 @@ impl HostFs for CoherentFs {
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         let notify = &self.caches.notify;
         let removed = notify.before_removal(&*self.inner, path);
-        let places = self.caches.places(&self.whole);
-        let entry = (!places.is_empty())
-            .then(|| entry_path(&*self.inner, path))
-            .flatten();
+        let places = self.caches.before_unlink(&self.inner, &self.whole, path);
         self.inner.unlink(path, directory)?;
         // `d_delete`: an open description's dentry stays, unhashed.
-        if let Some(entry) = entry {
-            for place in &places {
-                let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-                if place.path == entry {
-                    place.unlinked = true;
-                }
-            }
+        for place in &places {
+            place
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unlinked = true;
         }
         if let Some(removed) = removed {
             notify.unlinked(&removed, directory, &|key| self.caches.held(key));

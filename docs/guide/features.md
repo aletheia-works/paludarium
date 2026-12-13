@@ -8455,14 +8455,21 @@ kernel.
   once it is reaped; an automatically reaped child shows both at once), so
   `epoll` can wait for it; `waitid(P_PIDFD)` on a nonblocking one gives
   `EAGAIN`.
-  `PIDFD_THREAD` still names the whole process, though `F_GETFL` shows it
-  as `O_EXCL` as on Linux. `pidfd_send_signal` takes Linux's sentinels for
-  no pidfd: `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as
+  With `PIDFD_THREAD`, which `F_GETFL` shows as `O_EXCL` as on Linux,
+  `pidfd_open` takes any thread, and the pidfd names that thread alone:
+  without it, a thread that does not lead its process is `ENOENT`. Such a
+  thread's pidfd is readable and hung up at once when the thread exits,
+  `pidfd_send_signal` sends to that thread as `tkill` does, `setns` takes
+  its namespaces, `pidfd_getfd` takes a descriptor of its process, as
+  Linux's finds the task by its own ID, and `waitid(P_PIDFD)` finds no
+  child in it (`ECHILD`), nor `process_madvise` or `process_mrelease` a
+  process (`ESRCH`), as Linux's `pidfd_get_task` finds none. `pidfd_send_signal`
+  takes Linux's sentinels for no pidfd: `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as
   `tkill` does (`SI_TKILL`), and `PIDFD_SELF_THREAD_GROUP` (-10001) to its
   process, as `kill` does. One scope flag may take the place of that scope
   (`EINVAL` for an unknown flag or two, before the pidfd is looked at):
-  `PIDFD_SIGNAL_THREAD` sends to the thread the ID names (a pidfd's
-  process's leader) as `tkill` does, `PIDFD_SIGNAL_THREAD_GROUP` to its
+  `PIDFD_SIGNAL_THREAD` sends to the thread the ID names (a process's
+  pidfd's leader) as `tkill` does, `PIDFD_SIGNAL_THREAD_GROUP` to its
   process as `kill` does, and `PIDFD_SIGNAL_PROCESS_GROUP` to each process
   of the group that ID leads (`ESRCH` when it leads none). A siginfo goes
   as `rt_sigqueueinfo`'s does, as Linux's `do_pidfd_send_signal` takes it:

@@ -1084,9 +1084,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     呼び出しを通します。名前空間のファイルには nsfs のハンドルがない（`EOPNOTSUPP`。
     Linux 6.18 は型 `FILEID_NSFS` のハンドルを返します）ので、nsfs では何も読み解けません
     （`ESTALE`）。pidfs のハンドルは、pidfd を一度も持たなかったプロセスも開きます。
-    Linux は `ESTALE` を返します。`PIDFD_THREAD` の pidfd の inode はプロセス全体のものです。
+    Linux は `ESTALE` を返します。プロセスの先頭でないスレッドの pidfd のハンドルは何も
+    開きません（`ESTALE`）。Linux はスレッドが生きている間は開きます。
     `O_EXCL` を付けてハンドルから開いた pidfd には、CI の Linux 7.0 と同じく `PIDFD_THREAD`
     が残りません。Linux 7.2 以降は残します。
+  - `wait4` と `waitid` は、子プロセスの先頭でないスレッドを ID やスレッドの pidfd で指しても、
+    `__WALL` や `__WCLONE` を付けても子として見つけません（`ECHILD`）。どちらかを付けると、
+    Linux はそのスレッドを子として待ちます。`WNOHANG` では出来事なしを返し、付けなければ
+    スレッドがなくなるまで待ちます。
+  - pidfd は pidfs の `ioctl` の要求をどれも受け付けません（`ENOTTY`）。`PIDFD_GET_INFO`、
+    そのタスクの名前空間を開く `PIDFD_GET_*_NAMESPACE` の要求、`FS_IOC_GETVERSION` です。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。

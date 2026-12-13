@@ -214,6 +214,19 @@ static void *pidfd_scope_thread(void *arg) {
     return (void *)(long)seen;
 }
 
+/* A thread for its own pidfd: it writes its ID to the pipe at `arg`, then
+   waits for SIGUSR2 and returns its si_code. */
+static void *pidfd_target_thread(void *arg) {
+    sigset_t usr2;
+    siginfo_t info;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pid_t tid = gettid();
+    if (write(*(int *)arg, &tid, sizeof tid) != sizeof tid) return (void *)-1L;
+    if (sigwaitinfo(&usr2, &info) != SIGUSR2) return (void *)-2L;
+    return (void *)(long)info.si_code;
+}
+
 /* The namespaces case. Natively every change happens in a child that has
    unshared first, so the host's own namespaces stay as they are. */
 #define NS_NEWTIME 0x80
@@ -49191,6 +49204,38 @@ int main(int argc, char **argv) {
         result("scope-group-not-own", sigismember(&pending, SIGUSR1));
         close(member_fd);
         close(leader_fd);
+        /* PIDFD_THREAD (O_EXCL) opens a thread that does not lead its
+           process, which a pidfd then names alone: a signal goes to it as
+           from tkill, pidfd_getfd takes a descriptor of its process, and
+           the pidfd is readable and hung up once the thread is gone. */
+        int tids[2];
+        if (pipe(tids)) return 133;
+        pthread_t target;
+        if (pthread_create(&target, NULL, pidfd_target_thread, &tids[1])) return 134;
+        pid_t tid = 0;
+        if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 135;
+        errno = 0;
+        result("thread-pidfd-leader-only", syscall(SYS_pidfd_open, tid, 0) == -1 && errno == ENOENT);
+        int tfd = syscall(SYS_pidfd_open, tid, O_EXCL);
+        if (tfd < 0) return 136;
+        struct pollfd watch = {tfd, POLLIN, 0};
+        result("thread-pidfd-alive", poll(&watch, 1, 0));
+        int copy = syscall(438, tfd, tfd, 0);
+        result("thread-pidfd-getfd", copy >= 0);
+        if (copy >= 0) close(copy);
+        result("thread-pidfd-signal", syscall(SYS_pidfd_send_signal, tfd, SIGUSR2, NULL, 0));
+        watch.revents = 0;
+        result("thread-pidfd-exit", poll(&watch, 1, -1));
+        result("thread-pidfd-exit-events", watch.revents);
+        void *code = NULL;
+        if (pthread_join(target, &code)) return 137;
+        result("thread-pidfd-code", (long)code);
+        sigpending(&pending);
+        result("thread-pidfd-not-own", sigismember(&pending, SIGUSR2));
+        errno = 0;
+        result("thread-pidfd-gone", syscall(SYS_pidfd_send_signal, tfd, SIGUSR2, NULL, 0) == -1 &&
+                                        errno == ESRCH);
+        close(tfd);
         close(own);
         int ready[2], seen[2];
         if (pipe(ready) || pipe(seen)) return 84;

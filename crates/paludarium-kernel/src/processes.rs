@@ -2432,6 +2432,23 @@ impl Processes {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.get(&pid).map(|entry| entry.status.is_some())
     }
+    /// The process of task `tid`: a process (a zombie too) or a live thread
+    /// of one; `None` once it is gone.
+    fn process_of_task(&self, tid: u32) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        process_of(&entries, tid)
+    }
+    /// Whether task `tid` has exited, as a pidfd sees it: a process as
+    /// [`Self::exited`], a thread that does not lead its process never, as
+    /// it is gone (`None`) once it exits, which Linux's `release_task` does
+    /// at once for an untraced one.
+    fn task_exited(&self, tid: u32) -> Option<bool> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        match entries.get(&tid) {
+            Some(entry) => Some(entry.status.is_some()),
+            None => process_of(&entries, tid).map(|_| false),
+        }
+    }
     /// Whether `process_mrelease` finds the memory of process `pid` on its
     /// way to be freed, as Linux's `task_will_free_mem` does: it is dying
     /// ([`ThreadGroup::will_free_memory`]), and so is every other live
@@ -3299,7 +3316,7 @@ impl paludarium_host::FileHandle for PidFd {
         // POLLIN | POLLRDNORM after the exit, with POLLHUP after the reaping;
         // a child reaped automatically has both from its exit, as in Linux's
         // pidfd_poll once the task is gone.
-        Ok(match self.processes.exited(self.target()) {
+        Ok(match self.processes.task_exited(self.target()) {
             Some(false) => (0, 0, 0),
             Some(true) => (0x41, 1, 0),
             None => (0x51, 2, 0),
@@ -4345,14 +4362,18 @@ impl Kernel {
                 if flags == 0 || flags & !ns::ALL != 0 {
                     return Err(Errno::EINVAL);
                 }
+                // The task it names, a thread with `PIDFD_THREAD`, as Linux's
+                // `pid_task` finds it, and that task's namespaces.
+                let task = pidfd.target();
+                let pid = self.processes.process_of_task(task).ok_or(Errno(3))?;
                 let view = self
                     .processes
-                    .view(pidfd.target())
+                    .view(pid)
                     .filter(|view| !view.zombie)
                     .ok_or(Errno(3))?; // ESRCH
                 // ptrace_may_access with the real IDs.
-                let target = view.group.task_ids(pidfd.target(), pidfd.target());
-                if pidfd.target() != self.process.pid
+                let target = view.group.task_ids(pid, task);
+                if pid != self.process.pid
                     && !thread.state.credentials.may_read_ids(
                         &target,
                         (view.dumpable.user(), &view.exec_user),
@@ -4361,7 +4382,7 @@ impl Kernel {
                 {
                     return Err(Errno::EPERM);
                 }
-                (flags, Ok(view.group.namespaces(pidfd.target())))
+                (flags, Ok(view.group.namespaces(task)))
             } else {
                 return Err(Errno::EINVAL);
             };
@@ -5131,13 +5152,22 @@ impl Kernel {
             .and_then(|any| any.downcast_ref::<PidFd>())
             .ok_or(Errno::EBADF)?;
         let target = a[1] as u32;
-        let descriptor = if pidfd.target() == self.process.pid {
+        // The task it names, a thread with `PIDFD_THREAD`, as Linux's
+        // `pidfd_getfd` finds it (`PIDTYPE_PID`), whose process's table the
+        // descriptor comes from.
+        let task = pidfd.target();
+        let esrch = Errno(3);
+        let pid = if task == thread.tid || self.group.has_member(task) {
+            self.process.pid
+        } else {
+            self.processes.process_of_task(task).ok_or(esrch)?
+        };
+        let descriptor = if pid == self.process.pid {
             self.files.descriptor(u64::from(target))?
         } else {
-            let esrch = Errno(3);
-            let view = self.processes.view(pidfd.target()).ok_or(esrch)?;
-            let public = view.group.public(pidfd.target()).ok_or(esrch)?;
-            if !self.may_attach(thread, pidfd.target(), &view, &public) {
+            let view = self.processes.view(pid).ok_or(esrch)?;
+            let public = view.group.public(task).ok_or(esrch)?;
+            if !self.may_attach(thread, pid, &view, &public) {
                 return Err(Errno::EPERM);
             }
             if view.zombie {
@@ -5453,9 +5483,11 @@ impl Kernel {
             .ok_or(Errno::EINVAL)?;
         crate::mempolicy::move_pages(mem, &target, a[1], a[2], a[3], a[4])
     }
-    /// `pidfd_open(pid, flags)`: a close-on-exec pidfd for a process.
-    /// `PIDFD_THREAD` is accepted, and shows in `F_GETFL` as `O_EXCL` as on
-    /// Linux, but still names the whole process.
+    /// `pidfd_open(pid, flags)`: a close-on-exec pidfd for a process, as
+    /// Linux's `pidfd_prepare` makes one. With `PIDFD_THREAD`, which shows
+    /// in `F_GETFL` as `O_EXCL` as on Linux, it is a thread's: any thread,
+    /// which it then names alone; without, `pid` must lead its process
+    /// (`ENOENT`).
     fn pidfd_open(&mut self, thread: &Thread, a: [u64; 6]) -> Result<u64, Errno> {
         let flags = u64::from(a[1] as u32);
         if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 || a[0] as i32 <= 0 {
@@ -5463,10 +5495,7 @@ impl Kernel {
         }
         let pid = Self::named(&self.pid_space(thread.tid), a[0] as u32);
         match self.processes.pidfd_target(pid) {
-            Err(e) if e == Errno::ENOENT && flags & PIDFD_THREAD != 0 => {
-                // A pidfd for one thread of another process is not supported.
-                return Err(Errno::EINVAL);
-            }
+            Err(e) if e == Errno::ENOENT && flags & PIDFD_THREAD != 0 => {}
             result => result?,
         }
         let pidfd = Arc::new(PidFd {
@@ -5572,7 +5601,12 @@ impl Kernel {
                     .as_any()
                     .and_then(|any| any.downcast_ref::<PidFd>())
                     .ok_or(Errno::EBADF)?;
-                (pidfd.target(), PIDFD_SIGNAL_THREAD_GROUP)
+                let scope = if pidfd.flags() & PIDFD_THREAD as u32 == 0 {
+                    PIDFD_SIGNAL_THREAD_GROUP
+                } else {
+                    PIDFD_SIGNAL_THREAD
+                };
+                (pidfd.target(), scope)
             }
         };
         let scope = if flags == 0 { scope } else { flags };
@@ -5604,10 +5638,13 @@ impl Kernel {
                 .signal_process_group(caller, sender, pid, signal)
                 .map(|()| 0);
         }
-        // A thread of the caller's own process names it, any other ID a
-        // process (its leader).
-        let own = pid == thread.tid || self.group.has_member(pid);
-        let process = if own { caller } else { pid };
+        // The process of the task the ID names: a thread of the caller's own
+        // process names it, as does any other process's thread.
+        let process = if pid == thread.tid || self.group.has_member(pid) {
+            caller
+        } else {
+            self.processes.process_of_task(pid).ok_or(Errno(3))?
+        };
         if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() {
             // The thread itself, which may always signal itself.
             let own = self.pid_space(thread.tid).number(caller);

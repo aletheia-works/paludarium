@@ -7117,14 +7117,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   プロセスの ID を配るたびに別のものです。`fstatfs` は
   pidfs（`PID_FS_MAGIC`）を返します。pidfd は、そのプロセスが終わると読めるようになり（回収されると
   切断も示します。自動で回収された子では両方を同時に示します）、`epoll` で待てます。ノンブロッキングの pidfd での
-  `waitid(P_PIDFD)` は `EAGAIN` を返します。`PIDFD_THREAD` を付けてもプロセス全体を
-  指します。ただし `F_GETFL` には Linux と同じく `O_EXCL` として表れます。
+  `waitid(P_PIDFD)` は `EAGAIN` を返します。`PIDFD_THREAD`（`F_GETFL` には Linux と同じく
+  `O_EXCL` として表れます）を付けると、`pidfd_open` はどのスレッドも受け付け、その pidfd は
+  そのスレッドだけを指します。付けなければ、プロセスの先頭でないスレッドは `ENOENT` です。
+  そのようなスレッドの pidfd は、スレッドが終わるとすぐに読めるようになり切断も示します。
+  `pidfd_send_signal` はそのスレッドに `tkill` と同じく送り、`setns` はその名前空間を使います。
+  `pidfd_getfd` は、Linux がタスクをその ID で探すのと同じく、そのプロセスの記述子を取り出します。
+  `waitid(P_PIDFD)` はそこに子を見つけず（`ECHILD`）、Linux の `pidfd_get_task` と同じく
+  `process_madvise`・`process_mrelease` もプロセスを見つけません（`ESRCH`）。
   `pidfd_send_signal` は pidfd の代わりに Linux の特別な値も受け付けます。
   `PIDFD_SELF_THREAD`（-10000）は呼んだスレッドに `tkill` と同じく（`SI_TKILL`）、
   `PIDFD_SELF_THREAD_GROUP`（-10001）はそのプロセスに `kill` と同じく送ります。
   範囲のフラグを 1 つ付けると、その範囲に置き換わります（知らないフラグや 2 つ以上は、
   pidfd を調べる前に `EINVAL`）。`PIDFD_SIGNAL_THREAD` は ID が指すスレッド
-  （pidfd ならそのプロセスの先頭のスレッド）に `tkill` と同じく、
+  （プロセスの pidfd ならその先頭のスレッド）に `tkill` と同じく、
   `PIDFD_SIGNAL_THREAD_GROUP` はそのプロセスに `kill` と同じく、
   `PIDFD_SIGNAL_PROCESS_GROUP` はその ID が率いるプロセスグループの各プロセスに送ります
   （率いるグループがなければ `ESRCH`）。siginfo を渡すと、Linux の

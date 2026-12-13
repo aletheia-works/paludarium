@@ -1354,9 +1354,18 @@ verified.
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
     opens a process that never had a pidfd, where Linux gives `ESTALE`, and
-    a pidfd with `PIDFD_THREAD` has the inode of its whole process. A pidfd
+    the handle of a pidfd of a thread that does not lead its process opens
+    nothing (`ESTALE`), where Linux opens it while the thread lives. A pidfd
     opened from a handle with `O_EXCL` does not keep `PIDFD_THREAD`, as on
     the CI runners' Linux 7.0, where Linux 7.2 and later keep it.
+  - `wait4` and `waitid` find no child in a thread of a child that does not
+    lead it, named by its ID or its thread's pidfd, even with `__WALL` or
+    `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
+    child: with `WNOHANG` it reports no event, and without, it waits until
+    the thread is gone.
+  - A pidfd takes none of pidfs's `ioctl` requests (`ENOTTY`):
+    `PIDFD_GET_INFO`, the `PIDFD_GET_*_NAMESPACE` requests that open a
+    namespace of its task, and `FS_IOC_GETVERSION`.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:

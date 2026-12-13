@@ -4578,6 +4578,76 @@ mod queued_signals {
             Errno(3).to_syscall_return()
         );
     }
+    /// `poll` of `fd` for POLLIN with no wait: its revents.
+    fn polled(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> u64 {
+        m.write_u64(GuestAddr(DATA + 768), fd | 1 << 32).unwrap();
+        syscall(k, t, m, 7, [DATA + 768, 1, 0, 0, 0, 0]);
+        m.read_u64(GuestAddr(DATA + 768)).unwrap() >> 48
+    }
+    #[test]
+    fn a_thread_pidfd_names_the_thread_alone() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        syscall(&mut k, &mut t, &m, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        let tid = u64::from(ot.tid);
+        // Only PIDFD_THREAD (O_EXCL) opens a thread that does not lead.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 434, [tid, 0, 0, 0, 0, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [tid, 0x80, 0, 0, 0, 0]);
+        assert!(pidfd < 1024, "{pidfd:#x}");
+        assert_eq!(polled(&mut k, &mut t, &m, pidfd), 0);
+        // A signal goes to that thread, as from tkill, not to the process.
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [pidfd, 10, 0, 0, 0, 0]), 0);
+        assert!(k.group.take_process_signal(USR1).is_none());
+        let (number, got) = take(&mut other, &mut ot, &m, USR1);
+        assert_eq!((number, word(&got, 8) as i32), (10, -6));
+        // With the thread group's flag, to its process.
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [pidfd, 10, 0, 2, 0, 0]), 0);
+        assert!(k.group.take_process_signal(USR1).is_some());
+        // pidfd_getfd takes a descriptor of its process, as Linux's finds
+        // the task by its own ID; waitid finds no child there.
+        let esrch = Errno(3).to_syscall_return();
+        let got = syscall(&mut k, &mut t, &m, 438, [pidfd, pidfd, 0, 0, 0, 0]);
+        assert!(got < 1024, "{got:#x}");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 247, [3, pidfd, DATA + 1024, 5, 0, 0]),
+            Errno(10).to_syscall_return()
+        );
+        // Its namespaces are the thread's.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 308, [pidfd, 0x0400_0000, 0, 0, 0, 0]),
+            0
+        );
+        // Gone at once with its exit: readable and hung up, and no longer
+        // there to signal.
+        other.finish_thread(&ot, &m);
+        assert_eq!(polled(&mut k, &mut t, &m, pidfd), 0x11);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [pidfd, 10, 0, 0, 0, 0]),
+            esrch
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 308, [pidfd, 0x0400_0000, 0, 0, 0, 0]),
+            esrch
+        );
+    }
+    #[test]
+    fn a_thread_pidfd_of_the_leader_is_its_process_s_until_the_process_ends() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        let tid = u64::from(t.tid);
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [tid, 0x80, 0, 0, 0, 0]);
+        assert!(pidfd < 1024, "{pidfd:#x}");
+        // It sends to the leader thread, as from tkill.
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [pidfd, 10, 0, 0, 0, 0]), 0);
+        assert!(k.group.take_process_signal(USR1).is_none());
+        let (number, got) = take(&mut k, &mut t, &m, USR1);
+        assert_eq!((number, word(&got, 8) as i32), (10, -6));
+        assert_eq!(polled(&mut k, &mut t, &m, pidfd), 0);
+    }
 }
 mod signal_driven_io {
     use super::*;

@@ -7758,7 +7758,11 @@ kernel.
   socket's owner: the SYN, the SYN-ACK and the handshake's last
   acknowledgement as the connecting task (the SYN-ACK comes while
   `connect` holds the socket, and `release_sock` answers it), and data as
-  the task that wrote it.
+  the task that wrote it. The socket a filter runs for (`skb->sk`, which
+  `bpf_get_socket_cookie` and `bpf_get_socket_uid` ask about) is the one
+  whose filter it is: the listener for the SYN and for the last
+  acknowledgement while the connection is a request
+  (`TCP_NEW_SYN_RECV`), and the connection for what comes after.
   - The SYN-ACK that answers is the client's filter's to keep: dropped, the
     client goes on trying. It goes with the listener's `IP_TOS`, or its
     `IPV6_TCLASS`, and its `SO_PRIORITY` (`tcp_v4_send_synack`,

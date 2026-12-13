@@ -66,9 +66,10 @@ pub(super) struct Sent {
     pub(super) labelled: bool,
     /// `sk_priority`.
     pub(super) priority: u32,
-    /// The sending task's real user and group IDs: the receive runs in
-    /// its context, in the softirq that the send raises. A TCP segment that
-    /// a timer sends has its socket's owner's ([`crate::proc::caller_ids`]).
+    /// The real user and group IDs of the task that sends it: the receive
+    /// runs in that task, in the softirq that the send raises
+    /// ([`crate::proc::caller_ids`]). A TCP segment that a timer sends runs
+    /// in no task's call, so it has its socket owner's IDs.
     pub(super) ids: (u32, u32),
     /// Its time to live, or hop limit.
     pub(super) ttl: u8,
@@ -409,6 +410,9 @@ impl Sent {
 /// it passes.
 pub(super) struct Listening {
     pub(super) filter: Filter,
+    /// The listener of a request, whose filter's socket (`skb->sk`) it is
+    /// for what comes before it opens (`sk_filter_trim_cap`).
+    pub(super) listener: Option<crate::bpf_prog::FilterSocket>,
     /// What is the same of every segment: the addresses and hash.
     pub(super) sent: Sent,
     /// The namespace of the socket it comes to, whose way tells the one
@@ -466,8 +470,19 @@ impl Tap for Listening {
         // `ip_select_ident_segs`.
         let step = segments.max(1) as u16;
         sent.id = Some(self.id.fetch_add(step, Ordering::Relaxed));
+        let request;
+        let filter = match &self.listener {
+            Some(listener) if segment.request => {
+                request = Filter {
+                    socket: listener.clone(),
+                    ..self.filter.clone()
+                };
+                &request
+            }
+            _ => &self.filter,
+        };
         let kept = sent.run(
-            &self.filter,
+            filter,
             &data,
             (TCP, header, true),
             (header, (segments, size)),

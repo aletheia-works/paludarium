@@ -599,9 +599,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   データグラムかパケットのソケット、UDP のソケット、ループバックか veth ペアをまたぐ
   ハンドシェイクと接続のセグメントでだけ動きます。クライアントのフィルターが SYN-ACK を捨てた
   ハンドシェイクは、待ち受けソケットに要求を残さないので、SYN-ACK はクライアントの SYN と
-  一緒にだけもう一度来ます。要求は、その SYN の後にキューがいっぱいになっていても接続になります。
-  要求の間にフィルターがソケットについて尋ねるもの（`bpf_get_socket_cookie`）は接続のもので、
-  Linux では待ち受けソケットのものです。届いた後に
+  一緒にだけもう一度来ます。要求は、その SYN の後にキューがいっぱいになっていても接続になります。届いた後に
   もう一度送られたデータは、前にフィルターが見ていなければ 0 に見えます。TCP のタイマーが
   送るもの（送り直すセグメントや SYN-ACK、遅らせた確認応答、プローブ）と、すぐそれに答える
   ものでは、`bpf_get_current_uid_gid` はソケットの持ち主のユーザーとグループを返します。Linux
@@ -1345,6 +1343,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない
   Linux と同じです。SELinux のある Linux は送り手や相手のコンテキストを渡し、
   AppArmor のある Linux は `SO_PEERSEC` で相手のラベルを渡します。
+  `SO_COOKIE` の `getsockopt` は `ENOPROTOOPT` です。Linux はソケットの cookie
+  （`sock_gen_cookie`。`sock_diag` と `bpf_get_socket_cookie` が渡すもの）を渡します。
   `SO_RCVTIMEO` と `SO_SNDTIMEO` は 1000 Hz の刻みに丸めます。
   Linux は自分の `CONFIG_HZ` に丸めます。
   ここではケーパビリティを確かめないので、`CAP_NET_ADMIN` の要るオプション

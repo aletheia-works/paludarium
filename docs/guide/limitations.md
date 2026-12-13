@@ -726,9 +726,7 @@ verified.
   connection on the loopback or across a veth pair. A handshake whose SYN-ACK
   the client's filter drops leaves no request with the listener, whose
   SYN-ACK so comes again only with the client's SYN; a request that opens is
-  taken though the queue has filled up since its SYN; what a filter asks of
-  the socket (`bpf_get_socket_cookie`) is the connection's while that is a
-  request, where Linux's is the listener's; and data
+  taken though the queue has filled up since its SYN; and data
   that goes again after it has come, where no filter saw it before, reads
   as zeros. What a TCP timer sends (a segment or SYN-ACK sent again, a
   delayed acknowledgement, a probe), and what answers it at once, gives
@@ -1658,7 +1656,10 @@ verified.
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
-  with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
+  with AppArmor `SO_PEERSEC` gives the peer's label. `getsockopt` of
+  `SO_COOKIE` is `ENOPROTOOPT`, where Linux gives the socket's cookie
+  (`sock_gen_cookie`), the one `sock_diag` and `bpf_get_socket_cookie`
+  give. `SO_RCVTIMEO` and
   `SO_SNDTIMEO` round to a 1000 Hz tick, where Linux rounds to its own
   `CONFIG_HZ`.
   Capabilities are not checked here, so the options that need

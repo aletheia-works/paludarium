@@ -126,8 +126,9 @@ pub(crate) struct Names {
     pub(crate) stamps: [u32; 2],
 }
 /// What a side's segments go with, which a filter sees: its `SO_PRIORITY`,
-/// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket (the IDs
-/// of what its timers send; a call's go as its task's), its
+/// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket (which a
+/// segment sent by a timer gives as its IDs; one sent in a call gives its
+/// task's), its
 /// `IPV6_AUTOFLOWLABEL` once set, and their TTL or hop limit; and the
 /// least TTL or hop limit of the segments it takes (`IP_MINTTL`,
 /// `IPV6_MINHOPCOUNT`), 0 for any.

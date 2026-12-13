@@ -3589,6 +3589,37 @@ static void seg_family(int family) {
     close(ml);
     close(mc);
     close(k);
+    /* The socket a filter runs for: the listener's filter sees the SYN
+       and, while the connection is a request, its last acknowledgement
+       as the listener; the data after it as the connection, which has the
+       listener's filter and a cookie of its own. The filter keeps
+       bpf_get_socket_cookie of the first three segments at 8, 16 and 24,
+       and their count at 0. Cookies differ from boot to boot, so only how
+       they compare is printed. */
+    k = tcp_listener(family, &kat, &klen);
+    ml = map(2, 4, 32, 1, 0);
+    three[0] = PROGRAM(MOV_REG(6, 1), KEY4(ml), CALL(LOOKUP), JEQ(0, 0, 15), MOV_REG(7, 0), MOV_REG(1, 6),
+                       CALL(46), LDX_W(1, 7, 0), JEQ(1, 0, 3), JEQ(1, 1, 4), JEQ(1, 2, 5), I(0x05, 0, 0, 7, 0),
+                       STX_DW(7, 0, 8), I(0x05, 0, 0, 3, 0), STX_DW(7, 0, 16), I(0x05, 0, 0, 1, 0),
+                       STX_DW(7, 0, 24), ADD(1, 1), STX_W(7, 1, 0), MOV(0, -1), EXIT());
+    say("%s cookie attach %d", f, attach(k, three[0]));
+    child = fork();
+    if (child == 0) {
+        c = socket(family, SOCK_STREAM, 0);
+        if (connect(c, (struct sockaddr *)&kat, klen) || write(c, "x", 1) != 1) _exit(1);
+        _exit(0);
+    }
+    say("%s cookie child %d", f, waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    s = accept(k, NULL, NULL);
+    uint64_t cookies[4] = {0};
+    found = value0(ml, cookies);
+    say("%s cookie lookup %ld: count %u SYN and last ACK the same %d data another %d zero %d", f, found,
+        (uint32_t)cookies[0], cookies[1] == cookies[2], cookies[3] != cookies[1],
+        !cookies[1] || !cookies[2] || !cookies[3]);
+    close(s);
+    close(three[0]);
+    close(ml);
+    close(k);
     /* A locked filter, and what comes whole. */
     seg_pair(family, l, &at, len, &c, &s);
     int lock = 1;

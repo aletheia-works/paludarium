@@ -6522,6 +6522,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ヘルパーは、ソケットの持ち主ではなく、それを送った呼び出しのタスクとして動きます。SYN、
   SYN-ACK とハンドシェイクの最後の確認応答は接続するタスク（SYN-ACK は `connect` がソケットを
   持っている間に届き、`release_sock` がそれに答えます）、データは書いたタスクです。
+  フィルターが動く対象のソケット（`skb->sk`。`bpf_get_socket_cookie` と
+  `bpf_get_socket_uid` が尋ねるもの）は、そのフィルターを持つソケットです。SYN と、接続が
+  要求（`TCP_NEW_SYN_RECV`）の間の最後の確認応答では待ち受けソケット、その後に届くものでは
+  接続です。
   - 答えの SYN-ACK を残すかどうかは、クライアントのフィルターが決めます。捨てると、クライアントは
     試し続けます。SYN-ACK は待ち受けソケットの `IP_TOS` か `IPV6_TCLASS` と、その `SO_PRIORITY`
     を伴います（`tcp_v4_send_synack`、`tcp_v6_send_synack`）。`tcp_make_synack` が

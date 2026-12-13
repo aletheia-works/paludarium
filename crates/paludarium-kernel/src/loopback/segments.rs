@@ -207,6 +207,9 @@ pub(crate) struct Segment<'a> {
     /// The real user and group IDs of the task whose call sent it; none
     /// for a timer's, which goes as its socket's owner.
     pub(crate) ids: Option<(u32, u32)>,
+    /// It comes to the server's side while that is a request, whose
+    /// filter runs as its listener (`tcp_v4_rcv`'s `TCP_NEW_SYN_RECV`).
+    pub(crate) request: bool,
 }
 
 /// The filter of a socket, which its segments pass as they come
@@ -1525,6 +1528,7 @@ impl Flows {
             moved: self.moved[to],
             behind: &self.behind[to],
             ids: packet.ids,
+            request: !least,
         };
         let Some(kept) = tap.keep(&segment) else {
             return false;

@@ -4018,7 +4018,7 @@ impl InetSocket {
                         link.set_sender(side, self.sender(&options, Self::ends(&s)));
                         link.set_user_timeout(side, options.user_timeout as u32);
                         if s.filtering.filter.is_some() {
-                            self.tapped(&options, &s);
+                            self.tapped(&options, &s, None);
                         }
                     }
                     // The stub's own stream is open at once.
@@ -5605,7 +5605,7 @@ impl InetSocket {
         // The listener's filter sees the handshake's last acknowledgement.
         let filtered = s.filtering.filter.is_some();
         if filtered {
-            child.tapped(&options, &s);
+            child.tapped(&options, &s, Some(self));
         }
         drop(s);
         let open = !filtered || joined.handshake(self.request_notify());
@@ -5632,8 +5632,9 @@ impl InetSocket {
         }
     }
     /// Has the segments that come to this connected socket, whose state is
-    /// `s`, pass its filter from now on (`tcp_filter`).
-    fn tapped(&self, options: &Options, s: &State) {
+    /// `s`, pass its filter from now on (`tcp_filter`); for a request, as
+    /// its `listener`'s until it opens.
+    fn tapped(&self, options: &Options, s: &State, listener: Option<&InetSocket>) {
         let Some((link, side)) = Self::joined(s) else {
             return;
         };
@@ -5680,11 +5681,13 @@ impl InetSocket {
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
         let network = Arc::downgrade(&self.network);
+        let listener = listener.map(|l| crate::bpf_prog::FilterSocket::Inet(Weak::clone(&l.this)));
         link.set_tap(
             side,
             Some(move |stream, link, names| {
                 Arc::new(arrival::Listening {
                     filter,
+                    listener,
                     sent,
                     network,
                     way,
@@ -5711,12 +5714,12 @@ impl InetSocket {
                 let mut of = child.lock();
                 if Self::joined(&of).is_some_and(|(link, _)| link.requested().0) {
                     of.filtering.filter = s.filtering.filter.clone().map(|f| child.own_filter(f));
-                    child.tapped(&options, &of);
+                    child.tapped(&options, &of, Some(self));
                 }
             }
         }
         self.joins(&options, &s);
-        self.tapped(&options, &s);
+        self.tapped(&options, &s, None);
     }
     /// A filter of its listener's, as its own.
     fn own_filter(&self, filter: crate::sockets::Filter) -> crate::sockets::Filter {

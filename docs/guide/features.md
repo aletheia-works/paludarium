@@ -2138,7 +2138,14 @@ kernel.
   and `RWF_NOWAIT` is `EOPNOTSUPP`. The rest of a waiting transfer's link
   waits for it. As with any transfer, one that moves fewer bytes than it
   asked for fails its link (`__io_complete_rw_common`), though its
-  completion has the count.
+  completion has the count. An epoll instance, a ring and a pidfd, which
+  have no `FMODE_NOWAIT` and neither a read nor a write, are polled first
+  the same way: their transfer waits until the file is ready (an event, a
+  completion, the process's exit; a ring's write has room at once), then
+  fails with `EINVAL`. One that never becomes ready, such as an epoll
+  instance's write, waits until it is cancelled. With `O_NONBLOCK` it fails
+  at once, as does a write to a signalfd or a timerfd, which have
+  `FMODE_NOWAIT`.
   - Once the file is ready, the request runs again as task work of the
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready

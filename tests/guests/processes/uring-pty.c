@@ -1,10 +1,11 @@
 /* A pseudo-terminal's io_uring read or write waits for its file as a
  * pipe's does: a terminal has no FMODE_NOWAIT, so the request polls it first
  * and waits unless it is ready (io_file_supports_nowait). A canonical read
- * waits for a whole line. RWF_NOWAIT is EOPNOTSUPP, and a terminal opened
- * O_NONBLOCK completes with EAGAIN at once (REQ_F_NOWAIT). A request still
- * waiting is seen by reading the completion queue, which does not wait; each
- * one that comes is waited for with io_uring_enter. */
+ * waits for a whole line. RWF_NOWAIT is EOPNOTSUPP, and O_NONBLOCK does not
+ * stop a read from waiting (io_file_get_flags). A master's read after its
+ * slave closed ends with EIO. A request still waiting is seen by reading the
+ * completion queue, which does not wait; each one that comes is waited for
+ * with io_uring_enter. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

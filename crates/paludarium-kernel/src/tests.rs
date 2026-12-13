@@ -6646,12 +6646,10 @@ mod io_uring {
         let mut prio = rw(FSYNC, fd, 0, 0, 0);
         prio[2] = 1;
         assert_eq!(one(&mut f, &r, &prio), -22);
-        // A directory reads EISDIR, an epoll instance nothing.
+        // A directory reads EISDIR.
         f.mem.write(GuestAddr(DATA), b"/\0").unwrap();
         let dir = f.ret(2, &[DATA, 0o200000, 0]);
         assert_eq!(one(&mut f, &r, &rw(READ, dir, 0, buf, 1)), -21);
-        let epfd = f.ret(291, &[0]);
-        assert_eq!(one(&mut f, &r, &rw(READ, epfd, 0, buf, 1)), -22);
         // An empty pipe waits: the read goes on as the write's call
         // returns, as task work.
         assert_eq!(f.ret(22, &[DATA + 0x500]), 0);
@@ -10437,6 +10435,41 @@ mod io_uring {
         assert_eq!(f.ret(3, &[slave]), 0);
         submit_only(&mut f, &r, &[rw(READ, master, HERE, buf, 8)]);
         assert_eq!(reap(&mut f, &r), [(1, -5)]);
+    }
+
+    #[test]
+    fn files_without_a_transfer_fail_once_they_are_ready() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let buf = DATA + 0x800;
+        // An epoll instance's read waits until it has an event, then fails.
+        let epfd = f.ret(291, &[0]);
+        submit_only(&mut f, &r, &[rw(READ, epfd, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        let counter = f.ret(290, &[1, 0]);
+        f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 4), 7).unwrap();
+        assert_eq!(f.ret(233, &[epfd, 1, counter, DATA]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, -22)]);
+        // Its write, never ready, waits until it is cancelled.
+        let idle = f.ret(291, &[0]);
+        submit_only(&mut f, &r, &[rw(WRITE, idle, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        assert_eq!(
+            batch(&mut f, &r, &[cancel(9, 1, 0, 0)]),
+            [(9, 0), (1, -125)]
+        );
+        // With O_NONBLOCK it is not polled first, and fails at once.
+        assert_eq!(f.ret(72, &[idle, 4, 0o4000]), 0);
+        assert_eq!(one(&mut f, &r, &rw(READ, idle, HERE, buf, 8)), -22);
+        // A ring's read waits for a completion; its write has room.
+        let other = ring(&mut f);
+        submit_only(&mut f, &r, &[rw(READ, other.fd, HERE, buf, 8)]);
+        assert_eq!(reap(&mut f, &r), []);
+        submit_only(&mut f, &other, &[sqe(0, 3)]);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, -22)]);
+        assert_eq!(one(&mut f, &r, &rw(WRITE, other.fd, HERE, buf, 8)), -22);
     }
 
     #[test]

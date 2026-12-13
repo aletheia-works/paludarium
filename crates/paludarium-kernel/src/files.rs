@@ -4929,7 +4929,8 @@ pub(crate) fn ring_transfer(
 /// `io_write` look for them: a directory's `read` is `EISDIR`, and an
 /// epoll instance, an io_uring ring, a pidfd and a secret memfd have
 /// neither (`EINVAL`); an inotify instance, a signalfd and a timerfd only
-/// read.
+/// read. The epoll instance, the ring and the pidfd get here only once
+/// they are ready, as `io_uring`'s `polled_first` waits for them first.
 fn ring_operation(file: &Arc<dyn FileHandle>, write: bool) -> Result<(), Errno> {
     if !write && file.stat()?.mode & S_IFMT == 0o040000 {
         return Err(Errno::EISDIR);

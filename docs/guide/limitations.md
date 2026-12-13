@@ -752,8 +752,7 @@ verified.
   context's socket (`__sk_buff.sk`) and a map's own fields (`struct
   bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
-  `may_goto`, indirect jumps, a stack's pointer with a variable offset
-  stored through over a spill, and
+  `may_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader), once the shape's other
@@ -837,6 +836,11 @@ verified.
   stack is known where Linux knows it (zeros stored, a scalar spilled
   read from its start, an atomic's old value), but not one of zeros and
   a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
+  A store at a variable offset over a spill leaves the spill's other
+  bytes as Linux 7.0 does, with no register in them, and refuses a read
+  that 7.0 refuses of them, where master has made the whole slot bytes
+  it does not know and takes the read
+  ([System calls](./features#system-calls)).
   Where master and the test machines' Linux 7.0 decide differently, it
   refuses: master takes a larger stack where its JIT can, makes a number
   of a pointer that any operator is applied to, and takes an exit for

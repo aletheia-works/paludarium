@@ -7452,8 +7452,16 @@ kernel.
   stack pointer cannot be passed into helper function; var_off=%s off=%d
   size=%d" (`EACCES`), with 7.0's offset, the fixed part and the
   instruction's; master counts the fixed part in `var_off` and adds lines
-  after it. A store through such a pointer over a spill is not verified
-  yet.
+  after it. A store through such a pointer over a spill takes the
+  spill's register, unless it stores 0 over a spill of 0: 7.0 leaves the
+  spill's bytes the store cannot reach as they were, with no register in
+  them, and refuses a fill of the slot while its lowest byte is one of
+  them ("invalid size of register fill", `EACCES`), and otherwise a read
+  of one of them ("invalid read from stack off %d+%d size %d"; through a
+  helper or at a variable offset "invalid read from stack R%d off %d+%d
+  size %d" or "var_off %s+%d size %d"; `EACCES`). Master makes the whole
+  slot bytes it does not know, zeros too, and takes those reads. The
+  verifier refuses as 7.0, and forgets the zeros as master.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks

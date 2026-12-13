@@ -2328,6 +2328,37 @@ fn waits_for(transfer: &Transfer, file: &Arc<dyn FileHandle>, result: &Result<u6
         && file.readiness().is_ok()
 }
 
+/// Whether a transfer of `file` waits before it is tried, as Linux's
+/// `io_file_supports_nowait` makes one of a file without `FMODE_NOWAIT`
+/// that can be polled: a pseudo-terminal, an epoll instance, a ring or a
+/// pidfd is polled for `EPOLLIN`, or `EPOLLOUT` to write, and waits without
+/// it. Then it runs as its read or write does: a terminal's moves bytes,
+/// and the others', which have neither, fail with `EINVAL` only once the
+/// file is ready. A poll that reports only `IO_POLL_UNMASK` bits, as a
+/// master's whose slave closed or a reaped process's pidfd, wakes the
+/// request's poll each time it is armed until its `APOLL_MAX_RETRY` tries
+/// are spent and io-wq issues it blocking, so it goes on too. `O_NONBLOCK`
+/// makes any file `REQ_F_SUPPORT_NOWAIT` (`io_file_get_flags`), which skips
+/// the poll: a terminal's own `EAGAIN` makes it wait just the same, and the
+/// others fail at once.
+fn polled_first(file: &Arc<dyn FileHandle>, write: bool) -> bool {
+    if file.flags() & crate::events::NONBLOCK != 0 {
+        return false;
+    }
+    let polled = crate::pty::is_terminal(file)
+        || file.as_any().is_some_and(|any| {
+            any.is::<crate::epoll::EpollInstance>()
+                || any.is::<Ring>()
+                || any.is::<crate::processes::PidFd>()
+        });
+    let wanted = if write {
+        crate::events::OUT
+    } else {
+        crate::events::IN
+    } | POLL_UNMASK;
+    polled && file.readiness().is_ok_and(|(mask, ..)| mask & wanted == 0)
+}
+
 /// The rest of `io_read` and `io_write`: `io_rw_init_file` (the access
 /// mode, `EBADF`; the flags, `kiocb_set_rw_flags`; polled I/O, `EINVAL` on
 /// a ring without `IORING_SETUP_IOPOLL`; protection information, `EINVAL`),
@@ -2349,12 +2380,7 @@ fn issue(
     if flags & RWF_HIPRI != 0 || transfer.metadata {
         return Err(Errno::EINVAL);
     }
-    // A pseudo-terminal, without `FMODE_NOWAIT`, is polled first: the
-    // transfer waits for it unless it is ready (`io_file_supports_nowait`),
-    // and then runs as its read or write does. With `O_NONBLOCK` Linux
-    // skips the poll (`REQ_F_SUPPORT_NOWAIT`), and the transfer's own
-    // `EAGAIN` makes it wait just the same.
-    if crate::pty::ready_to_try(file, transfer.write) == Some(false) {
+    if polled_first(file, transfer.write) {
         return Err(Errno::EAGAIN);
     }
     let result =

@@ -96,8 +96,8 @@ jobs:
           node-version: 'latest'
       - name: Latest independently pinned npm CLI
         run: |
-          npm install --global npm@12.2.0
-          test "$(npm --version)" = 12.2.0
+          npm install --global npm@12.2.3
+          test "$(npm --version)" = 12.2.3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wasm-acceptance-inputs

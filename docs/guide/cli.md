@@ -33,13 +33,14 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
 - `--mount HOST:GUEST` (or `--mount=HOST:GUEST`) shows one host directory to
   the guest at the absolute guest path `GUEST`. Repeat it for more. The guest
   cannot leave the directory through `..` or symbolic links.
-- `--jit` (or `--jit=N`) turns on the native JIT, which is experimental.
-  A block of instructions that has run `N` times (300 without `=N`, at most
-  65535) is compiled to host code with Cranelift on a thread of its own, and
-  runs as host code once it is ready; the interpreter runs everything else
-  ([Architecture](../design/architecture#the-native-jit)). Only Linux on
-  x86-64 hosts has it: elsewhere `--jit` stops with an error. Without
-  `--jit` the JIT is off.
+- The native JIT is on by default where the host has it, which only Linux
+  on x86-64 hosts does. A block of instructions that has run `N` times (300
+  by default) is compiled to host code with Cranelift on a thread of its own,
+  and runs as host code once it is ready; the interpreter runs everything
+  else ([Architecture](../design/architecture#the-native-jit)). On other
+  hosts the interpreter runs the guest.
+- `--jit=N` sets `N`, at most 65535. `--jit` alone changes nothing where the
+  host has the JIT; elsewhere `--jit` and `--jit=N` stop with an error.
 - `--no-jit` turns the native JIT off, even with `--jit`.
 - `--report-enosys` lists, after the run, the system calls the guest called
   that paludarium does not implement (they returned `ENOSYS`), by number.

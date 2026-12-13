@@ -132,8 +132,8 @@ CI run produces them afresh on an x86-64 Linux runner.
   the `differential` jobs of `ci.yml` and `quality.yml`, and in
   `mise run test:diff:jit` and the `differential-jit` job of `ci.yml`.
   `diff_events` and `diff_threads` run the emulator's binary, which those
-  jobs build first (`cargo build -p paludarium`); with the JIT it runs with
-  `--jit=N`, which compiles in the background. The harness's own guests wait
+  jobs build first (`cargo build -p paludarium`); it runs with `--no-jit`,
+  and with the JIT with `--jit=N`, which compiles in the background. The harness's own guests wait
   for their code, which the JIT's own thread compiles there too, so that a
   guest thread's CPU time has no compiling in it.
 

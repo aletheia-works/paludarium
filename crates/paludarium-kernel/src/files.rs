@@ -698,7 +698,10 @@ impl Files {
                         namespaced
                             .paths_showing(from, to)
                             .into_iter()
-                            .filter_map(|(from, to)| Some((from, to?)))
+                            .filter_map(|(from, to)| match to {
+                                paludarium_vfs::Shown::At(to) => Some((from, to)),
+                                paludarium_vfs::Shown::Out(_) => None,
+                            })
                             .filter(|(from, _)| key(&*theirs, from).as_ref() == Some(at)),
                     );
                 }
@@ -4942,7 +4945,8 @@ pub(crate) fn ring_transfer(
 /// `io_write` look for them: a directory's `read` is `EISDIR`, and an
 /// epoll instance, an io_uring ring, a pidfd and a secret memfd have
 /// neither (`EINVAL`); an inotify instance, a signalfd and a timerfd only
-/// read.
+/// read. The epoll instance, the ring and the pidfd get here only once
+/// they are ready, as `io_uring`'s `polled_first` waits for them first.
 fn ring_operation(file: &Arc<dyn FileHandle>, write: bool) -> Result<(), Errno> {
     if !write && file.stat()?.mode & S_IFMT == 0o040000 {
         return Err(Errno::EISDIR);
@@ -6628,6 +6632,7 @@ mod mtime_tests {
 }
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
+    crate::io_accounting::forget_lookup();
     let result = run(c, n, a);
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
@@ -6825,6 +6830,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         0 | 1 => {
             let requested = usize::try_from(a[2].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
             let d = Some(c.files.descriptor(a[0])?);
+            if let Some(d) = &d {
+                crate::io_accounting::looked_up(&d.file);
+            }
             if let Some(d) = &d
                 && (cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file))
             {
@@ -8278,6 +8286,12 @@ impl FileHandle for PathOnly {
         match &self.file {
             Shown::File(file) => file.dentry_path(),
             Shown::Stat(_) => None,
+        }
+    }
+    fn out_of_mount(&self) -> bool {
+        match &self.file {
+            Shown::File(file) => file.out_of_mount(),
+            Shown::Stat(_) => false,
         }
     }
     fn file_system(&self) -> Option<u64> {
@@ -11227,6 +11241,17 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         // The descriptor of a symbolic link itself names the link.
         _ if any.is_some_and(|v| v.is::<LinkPath>()) => {
             paludarium_vfs::normalize_path(&d.path).unwrap_or_else(|_| d.path.clone())
+        }
+        // Out of the root of the mount it was opened through: `d_path`
+        // stops at the file system's root, short of the mount's, and names
+        // it `/`.
+        _ if d.file.out_of_mount() => {
+            let unlinked = d.file.dentry_path().is_some_and(|(_, unlinked)| unlinked);
+            if unlinked || stat.links == 0 {
+                b"/ (deleted)".to_vec()
+            } else {
+                b"/".to_vec()
+            }
         }
         _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {
             let mut path = opened_path(d);

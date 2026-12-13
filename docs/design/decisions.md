@@ -227,10 +227,12 @@ it. It is off by default until those criteria hold.
 
 ### When the native JIT is turned on by default
 
-On Linux x86-64 hosts the native JIT is to be on by default, with `--no-jit`
-to turn it off, once all of the following hold. Other hosts and the
-WebAssembly package keep the behaviour they have. Each criterion is read off
-CI's own records, so anyone can check it:
+On Linux x86-64 hosts the native JIT is on by default, with `--no-jit` to
+turn it off. It was turned on on 2026-12-13, when the following held but
+for one night of the second (the record below says why it did not wait), and
+`--jit` is still accepted there, so that scripts that pass it keep working. Other
+hosts and the WebAssembly package keep the behaviour they had. Each
+criterion is read off CI's own records, so anyone can check it:
 
 1. **Correctness on main, 14 days in a row.** Every run of the
    `differential-jit` job on main passed (`ci.yml`, which runs on each push to
@@ -271,22 +273,23 @@ Days on which no workflow ran on main are skipped the same way: they are not
 counted as passing, they do not start the count again, and the days on either
 side join into one count (decided on 2026-12-11).
 
-The record so far, read on 2026-12-11 from main's runs since 2026-11-22. The
-last failure that counts is the `differential-jit` job of run 45014446165 on
+The record, read on 2026-12-13 from main's runs since 2026-11-22. The last
+failure that counts is the `differential-jit` job of run 45014446165 on
 2026-11-22 (`processes_proc_stat_counts`, fixed by #923); the `differential`
 job of that run passed. Since then every `differential-jit` job on main that
-finished has passed. Twelve nights have run since: the `jit` run of the Debian
-comparison passed on 11 of them, and failed on 2026-11-28 on `python-pty` as
+finished has passed: about 12.6 days up to the job of run 47459537514 on
+2026-12-05, then 21 jobs from run 48796264884 on 2026-12-11 to run
+49078744860 on 2026-12-13, about 1.7 days more, so about 14.3 days in all.
+Neither `ci.yml` nor the nightly workflow ran on main from 2026-12-05 to
+2026-12-11, so those days are skipped, and the nightly schedule did not fire
+again until 2026-12-13. Thirteen nights have run: the `jit` run of the Debian
+comparison passed on 12 of them, and failed on 2026-11-28 on `python-pty` as
 that night's `interpreter` run did, so that night does not count; the
-`jit_native` fuzz target found nothing on all 12. No open `type: bug` issue is
-about the JIT. Neither `ci.yml` nor the nightly workflow ran on main from
-2026-12-05 to 2026-12-11, so those days are skipped. About 12.6 days of
-passing runs came before the gap, up to the `differential-jit` job of run
-47459537514 on 2026-12-05, and the count goes on from the runs on main that
-started again on 2026-12-11. If every run passes, it reaches 14 days late on
-2026-12-12 (UTC). No night has run since 2026-12-05, so 12 of criterion 2's 14
-nights are shown and two more are needed. So the first three criteria do not
-hold yet.
+`jit_native` fuzz target found nothing on all 13. No open `type: bug` issue is
+about the JIT. So the first, third and fourth criteria held, and the second
+was one night short of its 14. It was decided on 2026-12-13 not to wait for
+the fourteenth night: 14 days of differential runs and 13 nights had found
+nothing the JIT caused, and `--no-jit` turns it off again.
 
 The last criterion holds. With three rounds, the case that tripped changed
 from runner to runner (aube's `list` by 3% on an Intel Xeon 6973P-C; probe's

@@ -124,7 +124,7 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Fixed tools for publishing verified artifacts
         run: |
-          npm install --prefix target/release-evidence/tools --ignore-scripts npm@12.2.0
+          npm install --prefix target/release-evidence/tools --ignore-scripts npm@12.2.3
           bash scripts/rustup-retry.sh toolchain install "$(bash scripts/rust-toolchain.sh)" --profile minimal
       - name: Publish in dependency order and verify registry digests
         env:

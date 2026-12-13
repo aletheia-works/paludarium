@@ -52,6 +52,44 @@ fn guest_signal_becomes_128_plus_signal() {
     );
 }
 
+/// The native JIT is on by default where the host has it: a loop run often
+/// enough gets compiled, which `PALUDARIUM_JIT_STATS` reports. `--jit` is
+/// still accepted, and `--no-jit` turns the JIT off. Elsewhere the
+/// interpreter runs the guest, and only an explicit `--jit` is an error.
+#[test]
+fn the_native_jit_is_on_unless_no_jit_turns_it_off() {
+    // mov ecx, 10000000; dec ecx; jnz -4; mov eax, 231; xor edi, edi; syscall
+    let path = write_guest(
+        "loop",
+        &[
+            0xb9, 0x80, 0x96, 0x98, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xb8, 231, 0, 0, 0, 0x31, 0xff,
+            0x0f, 0x05,
+        ],
+        b"",
+    );
+    let jit = cfg!(all(target_arch = "x86_64", target_os = "linux"));
+    for (flags, compiled, code) in [
+        (&[][..], jit, 0),
+        (&["--jit"][..], jit, if jit { 0 } else { 70 }),
+        (&["--no-jit"][..], false, 0),
+        (&["--jit", "--no-jit"][..], false, 0),
+    ] {
+        let out = binary()
+            .env("PALUDARIUM_JIT_STATS", "1")
+            .args(flags)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{flags:?}: {stderr}");
+        assert_eq!(
+            stderr.contains("paludarium: jit: "),
+            compiled,
+            "{flags:?}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn usage_errors_exit_with_two() {
     assert_eq!(binary().output().unwrap().status.code(), Some(2));

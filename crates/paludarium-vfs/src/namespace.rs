@@ -608,6 +608,30 @@ pub struct Place {
     path: Vec<u8>,
 }
 
+/// What a mount shows of a place a rename moves a file to
+/// ([`NamespacedFs::paths_showing`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// The path at which it shows it.
+    At(Vec<u8>),
+    /// None: the place is not under the mount's root, out of which Linux's
+    /// `d_move` moves the dentry, and `d_path` names it `/` until a rename
+    /// brings it back.
+    Out(Escape),
+}
+
+/// A file a rename moved out of the root of the mount that showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Escape {
+    /// Where the mount is.
+    pub point: Vec<u8>,
+    /// Where another mount of the table shows the mount's root, if one does.
+    pub root: Option<Vec<u8>>,
+    /// Where another mount shows the file, if one does: the one that shows
+    /// the mount's root, if that one shows it too.
+    pub at: Option<Vec<u8>>,
+}
+
 /// Where `statmount` and `listmount` look from ([`NamespacedFs::reaches`]):
 /// a path, as a process's root, or the root of the mount with that unique
 /// ID.
@@ -1600,20 +1624,44 @@ impl NamespacedFs {
         })
     }
     /// Each path from the machine's root at which a mount of this table
-    /// shows `old`, with the path at which the same mount shows `new` (a
-    /// place on the same file system), if it does. A path may lead to
+    /// shows `old`, with what the same mount shows of `new` (a place on the
+    /// same file system): the path there, or, where `new` is not under the
+    /// mount's root, where the file goes out of it. A path may lead to
     /// another file, as through a mount another covers.
     #[must_use]
-    pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Shown)> {
         let entries = self.table.snapshot();
+        let entries: Vec<&Entry> = entries.iter().filter(|e| !e.hidden).collect();
         let through = |e: &Entry, at: &Place| {
             (e.backing.same_files(&at.backing) && within(&at.path, &e.root))
                 .then(|| joined(&e.point, &relative(&e.root, &at.path)))
         };
         entries
             .iter()
-            .filter(|e| !e.hidden)
-            .filter_map(|e| Some((through(e, old)?, through(e, new))))
+            .filter_map(|e| {
+                let from = through(e, old)?;
+                let shown = through(e, new).map_or_else(
+                    || {
+                        let root = Place {
+                            backing: e.backing.clone(),
+                            path: e.root.clone(),
+                        };
+                        // Another mount that shows the file where it goes,
+                        // the mount's root too if one does.
+                        let other = entries
+                            .iter()
+                            .filter_map(|other| Some((through(other, new)?, through(other, &root))))
+                            .min_by_key(|(_, root)| root.is_none());
+                        Shown::Out(Escape {
+                            point: e.point.clone(),
+                            root: other.as_ref().and_then(|(_, root)| root.clone()),
+                            at: other.map(|(at, _)| at),
+                        })
+                    },
+                    Shown::At,
+                );
+                Some((from, shown))
+            })
             .collect()
     }
     fn target_entry(&self, entries: &[Entry], e: &Entry, root: bool) -> Target {

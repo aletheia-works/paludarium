@@ -2146,7 +2146,14 @@ kernel.
   and `RWF_NOWAIT` is `EOPNOTSUPP`. The rest of a waiting transfer's link
   waits for it. As with any transfer, one that moves fewer bytes than it
   asked for fails its link (`__io_complete_rw_common`), though its
-  completion has the count.
+  completion has the count. An epoll instance, a ring and a pidfd, which
+  have no `FMODE_NOWAIT` and neither a read nor a write, are polled first
+  the same way: their transfer waits until the file is ready (an event, a
+  completion, the process's exit; a ring's write has room at once), then
+  fails with `EINVAL`. One that never becomes ready, such as an epoll
+  instance's write, waits until it is cancelled. With `O_NONBLOCK` it fails
+  at once, as does a write to a signalfd or a timerfd, which have
+  `FMODE_NOWAIT`.
   - Once the file is ready, the request runs again as task work of the
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
@@ -6265,7 +6272,9 @@ kernel.
   device as glibc's `major` and `minor` take it apart), and
   the name in Linux's column: the file's path, with a newline in it as
   `\012`, where renames of it or of a directory above it have moved it
-  (`d_move`), followed by a space and `(deleted)` once the name it has is
+  (`d_move`), or `/` while a rename through another mount has moved it out
+  of the root of the mount it was opened through (`d_path` stops at the
+  file system's root), followed by a space and `(deleted)` once the name it has is
   removed through any mount, in any mount namespace (`d_delete`),
   `/memfd:<name> (deleted)`,
   `/dev/zero (deleted)` for shared anonymous memory, `[heap]` or `[stack]`.
@@ -6432,6 +6441,7 @@ kernel.
   and `stat` follows it to the file. `readlink` gives Linux's names: the
   file's path with `.`, `..` and symbolic links resolved, where renames of
   it or of a directory above it, by any process, have moved it (`d_move`),
+  or `/` while that is out of the root of the mount it was opened through,
   also when it was opened through a symbolic link (`/proc/<pid>/…`
   for this process's entries, `/proc` for procfs's root), followed by a space and `(deleted)` once
   nothing names it, `pipe:[<inode>]`, `socket:[<inode>]`,
@@ -7733,8 +7743,10 @@ kernel.
     client goes on trying. It goes with the listener's `IP_TOS`, or its
     `IPV6_TCLASS`, and its `SO_PRIORITY` (`tcp_v4_send_synack`,
     `tcp_v6_send_synack`), and its `gso_segs` is 0, as `tcp_make_synack`
-    makes it apart from `__tcp_transmit_skb`, sent again too. The
-    connection goes on from the sequence numbers and timestamps of the two.
+    makes it apart from `__tcp_transmit_skb`, sent again too. The first's
+    helpers run as the connecting task, which runs the softirq its SYN
+    raises. The connection goes on from the sequence numbers and
+    timestamps of the two.
   - The handshake's last acknowledgement is the listener's again. Dropped,
     the client is connected and the listener has a request (`SYN_RECV` to
     `sock_diag`), with nothing to accept: the SYN-ACK goes again after 1

@@ -76,6 +76,12 @@ pub trait FileHandle: Send + Sync {
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         None
     }
+    /// Whether a rename moved the file out of the root of the mount the
+    /// description was opened through, which Linux's `d_path` names `/`
+    /// ([`Self::dentry_path`] gives that name).
+    fn out_of_mount(&self) -> bool {
+        false
+    }
     /// Tells the kernel's inotify watches of `mask` on this open file
     /// itself (`fsnotify_file`), for a handle that knows where its file is
     /// now; false leaves it to the caller.

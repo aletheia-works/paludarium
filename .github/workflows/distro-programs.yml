@@ -51,13 +51,17 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl -p paludarium
           mkdir -p target/distro-bin
           cp target/x86_64-unknown-linux-musl/release/paludarium target/distro-bin/paludarium-real
+          # The interpreter run turns the JIT off, which is on by default.
           if [ "$MODE" = jit ]; then
             cat > target/distro-bin/paludarium <<'SH'
           #!/bin/sh
           exec /usr/local/bin/paludarium-real --jit "$@"
           SH
           else
-            cp target/distro-bin/paludarium-real target/distro-bin/paludarium
+            cat > target/distro-bin/paludarium <<'SH'
+          #!/bin/sh
+          exec /usr/local/bin/paludarium-real --no-jit "$@"
+          SH
           fi
           chmod +x target/distro-bin/*
       - name: Build the Debian image

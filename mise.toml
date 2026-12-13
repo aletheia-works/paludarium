@@ -3,7 +3,7 @@
 # files under mise-tasks/ (`mise run wasm:build` runs mise-tasks/wasm/build.sh).
 # The Rust toolchain itself is the nightly pinned in rust-toolchain.toml.
 
-min_version = "2026.10.15"
+min_version = "2026.12.7"
 
 [env]
 # `paludarium` after `mise run build`.
@@ -32,7 +32,8 @@ cargo-deny = "latest"
 # The npm package, its tests and the documentation site.
 node = "latest"
 # The JSR publication of the npm package (deno publish). Pinned as CI pins it:
-# later Deno rewrites the Wasm's import module names (denoland/deno#37171).
+# Deno 2.8.2 and later rewrite the Wasm's import module names (denoland/deno#37171,
+# still open and still reproduced with Deno 2.9.9 on 2026-12-14).
 deno = "2.8.1"
 bun = "latest"
 # Release and test scripts.
@@ -77,8 +78,8 @@ PALUDARIUM_TEST_NODE="${PALUDARIUM_TEST_NODE:-$(command -v node)}" cargo test --
 
 [tasks."test:diff"]
 description = "Differential tests against native Linux (x86-64 Linux only; elsewhere use `mise run linux-dev -- ...`)"
-# diff_events and diff_threads run the emulator's binary, so it is
-# built first. One command, which mise-tasks/linux-dev-compare.py reads.
+# diff_events and diff_threads run the emulator's binary, with --no-jit, so
+# it is built first. One command, which mise-tasks/linux-dev-compare.py reads.
 run = "cargo build --locked -p paludarium && cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture"
 
 [tasks."test:diff:jit"]

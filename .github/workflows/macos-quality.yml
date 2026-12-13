@@ -51,7 +51,7 @@ jobs:
         with:
           name: macos-native-first
           path: target
-      - run: python3 -m pip install 'coverage==7.16.2'
+      - run: python3 -m pip install 'coverage==7.18.0'
       - name: Python comparison boundary regressions and defined coverage scope
         run: python3 -m coverage run --data-file=target/macos-python.coverage --include='tests/guests/macos/settings.py,tests/guests/macos/oracle.py,tests/guests/macos/host_comparison.py' -m unittest discover -s tests/guests/macos/runner-tests -p 'test_*.py'
       - uses: ./.github/actions/rust-toolchain

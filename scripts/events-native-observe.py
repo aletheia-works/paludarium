@@ -13,8 +13,9 @@ from pathlib import Path
 
 # `PALUDARIUM_TEST_JIT=N` (`mise run test:diff:jit`) runs the emulator with
 # its native JIT (`--jit=N`), which the command compiles in the background,
-# while the harness compiles on the running thread.
-JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit() else []
+# while the harness compiles on the running thread. Without it the
+# interpreter runs every case (`--no-jit`), as it does in the harness.
+JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit() else ["--no-jit"]
 
 
 # Cases whose stdout is a pipe with no reader left, natively and emulated.

@@ -143,6 +143,17 @@ pub(crate) struct Place {
     /// The file system that resolves the path, until it has.
     unresolved: Option<Arc<dyn FileSystem>>,
     unlinked: bool,
+    /// Where it was named from once a rename through another mount moved
+    /// it out of the root of the mount it was opened through, which Linux's
+    /// `d_path` names `/` until a rename brings it back. `path` goes on
+    /// where another mount shows it, if one does.
+    out: Option<Out>,
+}
+/// The mount a place left: where it is, and where another mount shows its
+/// root, which a place that comes back under is at the mount again.
+struct Out {
+    point: Vec<u8>,
+    root: Option<Vec<u8>>,
 }
 impl Place {
     /// The place of an open of `path` in `fs`.
@@ -151,12 +162,54 @@ impl Place {
             path: path.to_vec(),
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
+            out: None,
         }
     }
     /// Where the file is now, and whether that name was taken away.
     pub(crate) fn at(place: &Mutex<Self>) -> (Vec<u8>, bool) {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
         (place.path.clone(), place.unlinked)
+    }
+    /// Its name as Linux's `d_path` gives it, and whether that name was
+    /// taken away: where the file is now, or `/` while it is out of its
+    /// mount's root.
+    pub(crate) fn name(place: &Mutex<Self>) -> (Vec<u8>, bool) {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.resolve();
+        let name = if place.out.is_some() {
+            b"/".to_vec()
+        } else {
+            place.path.clone()
+        };
+        (name, place.unlinked)
+    }
+    /// Whether a rename moved it out of the root of its mount.
+    pub(crate) fn is_out(place: &Mutex<Self>) -> bool {
+        place
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .out
+            .is_some()
+    }
+    /// Moves it, with `rest` below where it was, to what a mount shows of
+    /// where the rename takes that.
+    fn moved(&mut self, to: &paludarium_vfs::Shown, rest: &[u8]) {
+        match to {
+            paludarium_vfs::Shown::At(new) => self.path = [&new[..], rest].concat(),
+            paludarium_vfs::Shown::Out(out) => {
+                if let Some(at) = &out.at {
+                    self.path = [&at[..], rest].concat();
+                }
+                // One already out stays out of the mount it was opened
+                // through.
+                if self.out.is_none() {
+                    self.out = Some(Out {
+                        point: out.point.clone(),
+                        root: out.root.clone(),
+                    });
+                }
+            }
+        }
     }
     /// Resolves the symbolic links of the path, the first time.
     fn resolve(&mut self) {
@@ -169,9 +222,14 @@ impl Place {
 }
 
 /// A rename's two entries, as one file system shows them: where each place
-/// of it at the first or below it goes, and the other way round for an
-/// exchange.
-type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+/// at the first or below it goes (`forward`), and where each at the second
+/// or below it goes for an exchange, or is unlinked by any other rename
+/// (`backward`).
+#[derive(Default)]
+struct Entries {
+    forward: Vec<(Vec<u8>, paludarium_vfs::Shown)>,
+    backward: Vec<(Vec<u8>, paludarium_vfs::Shown)>,
+}
 
 /// A place the kernel keeps itself: its file, the place, and the mount
 /// namespace's view it was opened in, if one.
@@ -504,41 +562,58 @@ impl PageCaches {
             Some((fs.device(path), stat.inode))
         };
         let here = self.namespaced_of(whole);
-        // Where the renamed file is in this mount namespace, and the file.
+        // Where the renamed entries are in this mount namespace, and the
+        // file at each (none at a new name the rename makes).
         let ours = here.as_ref().and_then(|namespaced| {
             let places = namespaced
                 .place_of(&old_entry)
                 .ok()
                 .zip(namespaced.place_of(&new_entry).ok())?;
-            Some((places, key(&**fs, &old_entry)?))
+            Some((places, key(&**fs, &old_entry)?, key(&**fs, &new_entry)))
         });
-        // The entries as a namespace's mounts show the renamed file (the
+        // The entries as a namespace's mounts show the renamed files (the
         // same file, by its key, before the rename).
         let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Entries {
-            let Some(((from, to), file)) = &ours else {
-                return Vec::new();
+            let Some(((from, to), old_file, new_file)) = &ours else {
+                return Entries::default();
             };
-            theirs
-                .paths_showing(from, to)
-                .into_iter()
-                .filter_map(|(from, to)| Some((from, to?)))
-                .filter(|(from, _)| key(theirs, from).as_ref() == Some(file))
-                .collect()
+            let showing = |from, to, file: &Option<Key>| -> Vec<_> {
+                theirs
+                    .paths_showing(from, to)
+                    .into_iter()
+                    .filter(|(at, _)| file.is_some() && key(theirs, at) == *file)
+                    .collect()
+            };
+            Entries {
+                forward: showing(from, to, &Some(*old_file)),
+                backward: showing(to, from, new_file),
+            }
         };
         // This namespace's: the entries, then where another mount here (a
         // bind mount) shows them.
-        let mut entries = vec![
-            std::iter::once((old_entry.clone(), new_entry.clone()))
-                .chain(here.as_deref().map(shown).unwrap_or_default())
-                .collect::<Entries>(),
-        ];
+        let mut entries = vec![{
+            let theirs = here.as_deref().map(shown).unwrap_or_default();
+            let at = |path: &Vec<u8>| paludarium_vfs::Shown::At(path.clone());
+            Entries {
+                forward: std::iter::once((old_entry.clone(), at(&new_entry)))
+                    .chain(theirs.forward)
+                    .collect(),
+                backward: std::iter::once((new_entry.clone(), at(&old_entry)))
+                    .chain(theirs.backward)
+                    .collect(),
+            }
+        }];
         let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
-        // Only the descriptions at either name or below them can move, and
-        // most renames have none: those look at no more files.
+        // Only the descriptions at either name or below them can move (or
+        // come back under the root of the mount they left, when that
+        // moves), and most renames have none: those look at no more files.
         places.retain(|(place, index)| {
             let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            entries[*index].iter().any(|(old, new)| {
-                below(&place.path, old).is_some() || below(&place.path, new).is_some()
+            let root = place.out.as_ref().and_then(|out| out.root.as_deref());
+            let Entries { forward, backward } = &entries[*index];
+            forward.iter().chain(backward).any(|(at, _)| {
+                below(&place.path, at).is_some()
+                    || root.is_some_and(|root| below(root, at).is_some())
             })
         });
         if places.is_empty() {
@@ -610,31 +685,67 @@ impl PageCaches {
     }
     /// `d_move` (`d_exchange` with `RENAME_EXCHANGE`) of the descriptions
     /// at the old entry and below it to the new one, as the file system
-    /// each was opened in shows them; one at the new entry that the rename
-    /// replaced is unlinked, keeping its name.
+    /// each was opened in shows them, out of the root of the mount it was
+    /// opened through where that does not show the new one; one at the new
+    /// entry that the rename replaced is unlinked, keeping its name. One
+    /// out of its mount that comes back under its root is at it again.
     fn renamed(Moving { places, entries }: &Moving, exchange: bool) {
+        use paludarium_vfs::Shown;
         for (place, index) in places {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            let Entries { forward, backward } = &entries[*index];
             // An unlinked dentry is no entry of its own any more, though one
             // of a directory above it may move.
             let moves = |rest: &[u8], unlinked: bool| !(unlinked && rest.is_empty());
-            for (old, new) in &entries[*index] {
-                if let Some(rest) = below(&place.path, old)
-                    && moves(rest, place.unlinked)
-                {
-                    place.path = [&new[..], rest].concat();
-                } else if let Some(rest) = below(&place.path, new) {
-                    if exchange {
-                        if moves(rest, place.unlinked) {
-                            place.path = [&old[..], rest].concat();
-                        }
-                    } else if rest.is_empty() {
-                        place.unlinked = true;
+            let first = |list: &[(Vec<u8>, Shown)], path: &[u8]| {
+                list.iter()
+                    .find_map(|(at, to)| Some((below(path, at)?.to_vec(), to.clone())))
+            };
+            if let Some((rest, to)) = first(forward, &place.path)
+                && moves(&rest, place.unlinked)
+            {
+                place.moved(&to, &rest);
+            } else if let Some((rest, to)) = first(backward, &place.path) {
+                if exchange {
+                    if moves(&rest, place.unlinked) {
+                        place.moved(&to, &rest);
                     }
-                } else {
-                    continue;
+                } else if rest.is_empty() {
+                    place.unlinked = true;
                 }
-                break;
+            }
+            // The root of the mount it left moves as a directory, and the
+            // place is at the mount again once under it.
+            let path = place.path.clone();
+            if let Some(out) = &mut place.out
+                && let Some(root) = &out.root
+            {
+                let list = if exchange { &backward[..] } else { &[] };
+                // A root moved where the mount that showed it does not is
+                // followed through another that shows it there; with none,
+                // no path reaches it, and the place stays out.
+                out.root = match first(forward, root).or_else(|| first(list, root)) {
+                    Some((rest, Shown::At(new))) => Some([&new[..], &rest[..]].concat()),
+                    Some((rest, Shown::Out(paludarium_vfs::Escape { at, .. }))) => {
+                        at.map(|at| [&at[..], &rest[..]].concat())
+                    }
+                    None => out.root.take(),
+                };
+            }
+            let back = place.out.as_ref().and_then(|out| {
+                let rest = below(&path, out.root.as_deref()?)?;
+                let rest = if rest.is_empty() { b"/" } else { rest };
+                Some(if out.point == b"/" {
+                    rest.to_vec()
+                } else if rest == b"/" {
+                    out.point.clone()
+                } else {
+                    [&out.point[..], rest].concat()
+                })
+            });
+            if let Some(at) = back {
+                place.path = at;
+                place.out = None;
             }
         }
     }
@@ -1522,9 +1633,13 @@ impl FileHandle for CoherentFile {
         let Device::Mount(_, _, place, ..) = &self.device else {
             return None;
         };
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.resolve();
-        Some((place.path.clone(), place.unlinked))
+        Some(Place::name(place))
+    }
+    fn out_of_mount(&self) -> bool {
+        match &self.device {
+            Device::Mount(_, _, place, ..) => Place::is_out(place),
+            Device::Fixed(_) => false,
+        }
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         self.write_back();

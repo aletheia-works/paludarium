@@ -3,7 +3,7 @@
 A user-mode x86-64 Linux emulator in Rust. It runs statically linked x86-64
 Linux programs, and those on musl's or glibc's dynamic linker, unchanged on
 Linux, macOS and Windows, and in WebAssembly (Node.js and browsers), with a JIT for
-WebAssembly.
+WebAssembly and, on x86-64 Linux, a native one.
 
 **Documentation: <https://aletheia-works.github.io/paludarium/>**
 ([日本語](https://aletheia-works.github.io/paludarium/ja/)): what paludarium

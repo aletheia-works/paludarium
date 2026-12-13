@@ -1000,8 +1000,10 @@ mod linux {
         processes_modify_ldt => ("modify-ldt", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_monitor => ("monitor", "process", root),
+        processes_mount_escape => ("mount-escape", "process"),
         // Runs a program of another user's on its own mounts.
         processes_mount_flags => ("mount-flags", "process", root),
+        processes_mount_names => ("mount-names", "process"),
         processes_mounts => ("mounts", "process"),
         processes_moves => ("moves", "process"),
         processes_mprotect_checks => ("mprotect-checks", "process"),
@@ -1392,6 +1394,7 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_cmd => ("uring-cmd", "uring-cmd", root),
         uring_drain => ("uring-drain", "uring-drain"),
+        uring_einval => ("uring-einval", "uring-einval"),
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
         uring_futex => ("uring-futex", "uring-futex"),

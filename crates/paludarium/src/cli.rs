@@ -3,9 +3,10 @@
 //! ```text
 //! paludarium [options] <program> [args...]
 //!   --env KEY=VALUE   add a guest environment variable (repeatable)
-//!   --no-jit          accepted; the JIT is off unless --jit asks for it
+//!   --no-jit          run every block in the interpreter
 //!   --jit[=N]         compile blocks run N times (300 by default) to host
-//!                     code (experimental; Linux x86-64 hosts only)
+//!                     code; the JIT is on without it where the host has
+//!                     one (Linux x86-64), and elsewhere --jit is an error
 //!   --mount HOST:GUEST expose one explicit host directory (repeatable)
 //!   --report-enosys   list the unimplemented system calls the guest called
 //!   --max-tasks N     at most N threads and unreaped processes (EAGAIN)
@@ -55,8 +56,10 @@ pub struct Invocation {
     /// Arguments after the program.
     pub args: Vec<OsString>,
     pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `--no-jit`: run without the native JIT, even with `--jit`.
     pub no_jit: bool,
-    /// `--jit[=N]`: compile the blocks run this many times.
+    /// `--jit[=N]`: compile the blocks run this many times. The JIT is on
+    /// without it where the host has one, at the default threshold.
     pub jit: Option<u16>,
     pub mounts: Vec<Mount>,
     /// List the unimplemented system calls the guest called, after the run.
@@ -500,15 +503,19 @@ pub fn main_with(
     config.limits = invocation.limits;
     config.network = invocation.network;
     config.jit = false;
+    // The JIT is on unless --no-jit turns it off. Where the host has none,
+    // the interpreter runs the guest, but an explicit --jit is an error.
+    let threshold = invocation
+        .jit
+        .unwrap_or(paludarium_jit_native::DEFAULT_THRESHOLD);
     let session = match Session::new(config, host) {
-        Ok(session) => match invocation.jit.filter(|_| !invocation.no_jit) {
-            Some(threshold) => match paludarium_jit_native::compiler(threshold) {
-                Some(compiler) => session.with_compiler(compiler),
-                None => {
-                    let _ = writeln!(stderr, "paludarium: --jit: this host has no JIT");
-                    return EXIT_EMULATOR_ERROR;
-                }
-            },
+        Ok(session) if invocation.no_jit => session,
+        Ok(session) => match paludarium_jit_native::compiler(threshold) {
+            Some(compiler) => session.with_compiler(compiler),
+            None if invocation.jit.is_some() => {
+                let _ = writeln!(stderr, "paludarium: --jit: this host has no JIT");
+                return EXIT_EMULATOR_ERROR;
+            }
             None => session,
         },
         Err(e) => {

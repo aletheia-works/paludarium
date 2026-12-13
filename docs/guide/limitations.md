@@ -42,15 +42,26 @@ verified.
   makes no access, and a real CPU may fault (an AMD EPYC does, and exits with
   `SIGSEGV`). A fault on a later byte also leaves the earlier ones written, which
   has not been compared with a real CPU.
-- **A working directory or a file's name moved out of its mount's root**:
-  a rename moves every process's working directory (and root), and the
-  names of open and mapped files (in the maps, a core's `NT_FILE` note and
-  `/proc/<pid>/exe`), at or below any path where a mount, in any mount
-  namespace, shows the renamed file. One reached through a mount whose
-  root the new name is not under (a bind mount, or the mount in another
-  mount namespace) stays at the old path, for `getcwd`, `/proc/<pid>/cwd`
-  and lookups from it and in those names, where Linux's `d_move` moves it
-  out of that mount too.
+- **A working directory moved out of its mount's root**: a rename moves
+  every process's working directory (and root) at or below any path where
+  a mount, in any mount namespace, shows the renamed file. One reached
+  through a mount whose root the new name is not under (a bind mount, or
+  the mount in another mount namespace) stays at the old path, for
+  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
+  moves it out of that mount too.
+- **A file out of its mount's root coming back under it**: a file a rename
+  moved out of the root of the mount it was opened through is named `/`
+  until a rename brings it back under that root, which is followed by its
+  path where a mount shows it. Where no mount in the namespace shows the
+  mount's root (a rename moved it out of every mount there), or none shows
+  the root and the file together, a file that comes back under it keeps the
+  name `/`, where Linux's `d_path` names it from the mount again.
+- **Names through a mount namespace its last process left**: once the last
+  process leaves a mount namespace (and nothing else holds it), Linux frees
+  it and detaches its mounts, so a file still open or mapped through one is
+  named from that mount's root (`/again` for `/alias/again` through a bind
+  mount at `/alias`). Here the mounts stay attached, and the file keeps its
+  full path.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
@@ -963,10 +974,14 @@ verified.
   none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
   socket's `SOCKET_URING_OP_TX_TIMESTAMP` with 32-byte completions is
   `EOPNOTSUPP`, where Linux 7.0 posts the transmit timestamps of the
-  socket's error queue. A socket command with `IORING_URING_CMD_MULTISHOT`
-  that succeeds completes with its result, where Linux 7.0 posts nothing
-  and keeps the request. The differential tests
-  compare neither. Zero-copy receive is not here either:
+  socket's error queue. The differential tests do not compare it. A socket
+  command with `IORING_URING_CMD_MULTISHOT` that succeeds completes with
+  its result, as in Linux master since 360941242f09. In Linux 7.0, it posts
+  nothing and keeps the request, which can never complete or be cancelled,
+  so the request and its file leak. This is an exception to following
+  7.0, so as not to copy a kernel leak that master fixed for the stable
+  kernels too. The differential tests do not compare it, as the runners'
+  kernel may or may not carry the fix. Zero-copy receive is not here either:
   `IORING_OP_RECV_ZC` is `EOPNOTSUPP`, and `IORING_REGISTER_ZCRX_IFQ` and
   `_ZCRX_CTRL` are `EINVAL`, where Linux 7.0 receives into the program's
   memory from the queue of a network device that splits headers. A
@@ -1157,8 +1172,7 @@ verified.
   master once the test runners' kernel does.
   The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
   master's `IORING_FEAT_REGBUF_TYPES` is not, as
-  `IORING_RSRC_UPDATE_EXTENDED` is not here. A file that is never read (an epoll instance, a ring)
-  fails with `EINVAL` at once, where Linux first waits for it to be ready.
+  `IORING_RSRC_UPDATE_EXTENDED` is not here.
   An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
   7.0, the kernel the differential tests run on; Linux master's
@@ -2065,8 +2079,8 @@ verified.
   a crash handler (systemd-coredump, apport) is not modelled.
 - **Memory limit**: a write beyond the limit ends the process that made it,
   where Linux's OOM killer picks the process using the most memory.
-- **The native JIT**: it is experimental and off unless `--jit` asks for it,
-  and only Linux on x86-64 hosts has it; the other native builds use the
+- **The native JIT**: only Linux on x86-64 hosts has it, where it is on
+  unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the
   start of a block ([Architecture](../design/architecture#the-native-jit)).
 - **The WebAssembly build with stable Rust**: it needs a nightly Rust. The

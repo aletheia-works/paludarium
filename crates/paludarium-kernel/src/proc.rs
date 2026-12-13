@@ -823,9 +823,9 @@ pub(crate) struct MemoryInUse {
     pub locked: u64,
     /// The tasks' kernel stacks (`KernelStack`).
     pub kernel_stacks: u64,
-    /// The private writable memory charged against overcommit
-    /// (`Committed_AS`: `vm_committed_as`), to which `/proc/meminfo` adds
-    /// what shared memory charges while it lives.
+    /// The memory charged against overcommit (`Committed_AS`:
+    /// `vm_committed_as`), as
+    /// [`crate::processes::Processes::committed_pages_of`] counts it.
     pub committed: u64,
 }
 /// The pages of `vma` charged against overcommit (`VM_ACCOUNT`).
@@ -840,7 +840,7 @@ fn charged_pages(vma: &Vma) -> u64 {
 /// overcommit keeps below its limit
 /// ([`crate::processes::Processes::overcommit`]). Shared memory's charges
 /// are not among them, but kept apart while it lives
-/// ([`crate::processes::Processes::committed_pages`]).
+/// ([`crate::processes::Processes::committed_pages_of`]).
 pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
     let mut committed = 0u64;
     for memory in memories {
@@ -852,15 +852,16 @@ pub(crate) fn committed_pages(memories: &[MemoryView]) -> u64 {
     }
     committed
 }
-/// [`MemoryInUse`] of the address spaces `memories`, each once, and `tasks`
-/// tasks that have not ended (a zombie's kernel stack is freed). A page several spaces map counts once, as each space's share
+/// [`MemoryInUse`] of the address spaces `memories`, each once, `tasks`
+/// tasks that have not ended (a zombie's kernel stack is freed) and
+/// `committed` pages charged against overcommit
+/// ([`crate::processes::Processes::committed_pages_of`]). A page several spaces map counts once, as each space's share
 /// of it (`Pss`) adds up to the whole page, but a locked page counts in
 /// each space that locks it; a task's kernel stack is x86-64's
 /// `THREAD_SIZE`, 16 KiB.
-pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize) -> MemoryInUse {
+pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize, committed: u64) -> MemoryInUse {
     const PAGE: u64 = 4096;
     let (mut anonymous, mut file, mut shmem, mut locked) = (0u64, 0u64, 0u64, 0u64);
-    let mut committed = 0u64;
     for memory in memories {
         let mut next = 0;
         while let Some(vma) = memory.vma_from(next) {
@@ -872,7 +873,6 @@ pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize) -> MemoryInUs
             if vma.flags & vm::LOCKED != 0 {
                 locked = locked.saturating_add(usage.resident);
             }
-            committed = committed.saturating_add(charged_pages(&vma));
             next = vma.end;
         }
     }
@@ -3355,7 +3355,8 @@ mod tests {
         // A page only read is the zero page, which counts nowhere.
         mem.read(GuestAddr(0x12000), &mut [0]).unwrap();
         let child = mem.fork().unwrap();
-        let shared = memory_in_use(&[mem.view(), child.view()], 3);
+        let spaces = [mem.view(), child.view()];
+        let shared = memory_in_use(&spaces, 3, committed_pages(&spaces));
         assert_eq!(
             shared,
             MemoryInUse {
@@ -3367,7 +3368,7 @@ mod tests {
         );
         // Once the child writes one, each has a page of its own.
         child.write(GuestAddr(0x10000), b"y").unwrap();
-        let apart = memory_in_use(&[mem.view(), child.view()], 3);
+        let apart = memory_in_use(&spaces, 3, 0);
         assert_eq!(apart.anonymous, 12);
         // A locked range counts its pages whole, the one it shares too.
         child
@@ -3377,10 +3378,13 @@ mod tests {
                 Some(paludarium_mmu::Lock::OnFault),
             )
             .unwrap();
-        let locked = memory_in_use(&[mem.view(), child.view()], 3);
+        let locked = memory_in_use(&spaces, 3, committed_pages(&spaces));
         assert_eq!((locked.locked, locked.committed), (8, 40));
         // No space and no task hold nothing.
-        assert_eq!(memory_in_use(&[], 0), MemoryInUse::default());
+        assert_eq!(
+            memory_in_use(&[], 0, committed_pages(&[])),
+            MemoryInUse::default()
+        );
     }
 
     #[test]

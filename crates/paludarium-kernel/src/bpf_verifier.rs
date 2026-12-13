@@ -63,8 +63,8 @@
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
 //!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
 //!   back-edge (Linux takes a bounded loop from a privileged loader), a
-//!   stack's pointer with a variable offset used by an atomic operation
-//!   or stored through over a spill, and
+//!   stack's pointer with a variable offset stored through over a spill,
+//!   and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -2002,13 +2002,28 @@ impl Walk {
         if ctx(s, insn.dst) {
             return not_allowed("stores into", insn.dst);
         }
-        if let Reg::Ptr(Ptr::Stack(_, var), _) = s.regs[usize::from(insn.dst)]
-            && var.known().is_none()
-        {
-            return gap("atomic operations on the stack at a variable offset");
-        }
         if let Some(r) = old {
             write_ok(r)?;
+        }
+        // The first read goes to no register, which the stack refuses at a
+        // variable offset (check_stack_read), once the alignment and the
+        // bounds pass.
+        if let Reg::Ptr(Ptr::Stack(_, var), base) = s.regs[usize::from(insn.dst)]
+            && var.known().is_none()
+        {
+            self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
+            let size = if insn.size() == size::W { 4 } else { 8 };
+            return refuse(
+                EACCES,
+                format!(
+                    "variable offset stack pointer cannot be passed into helper function; \
+                     var_off={} off={} size={size}",
+                    tnum(var),
+                    i64::from(base) + i64::from(insn.off)
+                ),
+            );
+        }
+        if let Some(r) = old {
             s.regs[usize::from(r)] = UNKNOWN;
         }
         let value = self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
@@ -7865,17 +7880,42 @@ mod tests {
             refused(&sub),
             eacces("R6 subtraction from stack pointer prohibited")
         );
-        // What is not verified yet: an atomic operation, and a store over
-        // a spill.
-        let atomic = moved(
-            -16,
-            &[and(8)],
-            &[mov(1, 1), i(0xdb, 6, 1, 0, 0), mov(0, 0), exit()],
+        // An atomic operation's first read goes to no register, which is
+        // refused, after the alignment and the bounds.
+        let atomic = |mask: i32, off: i16, op: i32| {
+            moved(
+                -16,
+                &[and(mask)],
+                &[mov(1, 1), i(0xdb, 6, 1, off, op), mov(0, 0), exit()],
+            )
+        };
+        assert_eq!(
+            refused(&atomic(8, 0, 0)),
+            eacces(
+                "variable offset stack pointer cannot be passed into helper function; \
+                 var_off=(0x0; 0x8) off=-16 size=8"
+            )
         );
         assert_eq!(
-            refused(&atomic),
-            gap("atomic operations on the stack at a variable offset")
+            refused(&atomic(8, -8, 0x01)),
+            eacces(
+                "variable offset stack pointer cannot be passed into helper function; \
+                 var_off=(0x0; 0x8) off=-24 size=8"
+            )
         );
+        assert_eq!(
+            refused(&atomic(4, 0, 0)),
+            eacces("misaligned stack access off (0x0; 0x4)+-16+0 size 8")
+        );
+        assert_eq!(
+            refused(&atomic(8, 8, 0)),
+            einval("invalid variable-offset read from stack R6 var_off=(0x0; 0x8) off=-8 size=8")
+        );
+        // The fetched register is checked for a write first.
+        let mut fp = atomic(8, 0, 0x01);
+        fp[6] = i(0xdb, 6, 10, 0, 0x01);
+        assert_eq!(refused(&fp), eacces("frame pointer is read only"));
+        // What is not verified yet: a store over a spill.
         let over = moved(
             -16,
             &[and(7)],

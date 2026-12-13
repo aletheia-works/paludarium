@@ -25,7 +25,8 @@
    equal, a value's, the stack's or the context's pointer moved by an
    index the verifier knows only the bounds of, and the stack's passed so
    to the map helpers and bpf_skb_load_bytes, which leaves every byte it
-   may write unknown (refused ones by their errno alone), and the bounds
+   may write unknown, but not to an atomic operation (refused ones by
+   their errno alone), and the bounds
    and access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
@@ -669,12 +670,16 @@ static int case_maps(void) {
     VERDICT("index too great", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0xbc, 0, 0, 0, 0),
             ADD(0, 1 << 29), I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
     /* A stack index of 32 bits, or one that may reach below the stack or
-       past the frame pointer, or that does not keep a word aligned. */
+       past the frame pointer, or that does not keep a word aligned, and
+       an atomic operation at a stack index, whose read goes to no
+       register. */
     VERDICT("stack index of 32 bits", MOV_REG(6, 10), ADD(6, -16), CALL(7), I(0xbc, 0, 0, 0, 0),
             I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
     VERDICT("stack index below the stack", STACK_INDEXED(-512, 7), LDX_B(0, 6, -8), EXIT());
     VERDICT("stack index past the frame pointer", STACK_INDEXED(-4, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
     VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
+    VERDICT("stack atomic add at an index", STACK_INDEXED(-16, 8), MOV(1, 1), I(0xdb, 6, 1, 0, 0), MOV(0, 0),
+            EXIT());
     /* A zero bpf_skb_load_bytes may have written over at an index, a
        spill of the context it may have written over (the fill is a
        scalar), and a stack index past the frame pointer as a key and as

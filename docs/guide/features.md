@@ -7434,9 +7434,14 @@ kernel.
   the helper's writes leave every byte they may reach one the verifier
   does not know, and a spill any of them touches a scalar it does not
   know; master keeps a narrower spill whose spilled bytes are not
-  touched, and the verifier does as 7.0, which knows less. Such a pointer
-  used by an atomic operation, or stored through over a spill, is not
-  verified yet.
+  touched, and the verifier does as 7.0, which knows less. An atomic
+  operation through such a pointer is refused once its alignment and
+  bounds pass, as its first read goes to no register: "variable offset
+  stack pointer cannot be passed into helper function; var_off=%s off=%d
+  size=%d" (`EACCES`), with 7.0's offset, the fixed part and the
+  instruction's; master counts the fixed part in `var_off` and adds lines
+  after it. A store through such a pointer over a spill is not verified
+  yet.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks

@@ -197,6 +197,23 @@ static void *pidfd_info_thread(void *arg) {
     return (void *)(long)(own && group);
 }
 
+/* Scope flags from a thread that does not lead its process: the pidfd at
+   `arg` with PIDFD_SIGNAL_THREAD (1) sends SIGUSR2 to the leader alone, so
+   this thread does not see it pending, and PIDFD_SELF_THREAD with
+   PIDFD_SIGNAL_THREAD_GROUP (2) SIGUSR1 to the process, which it does: bit 0
+   and bit 1 for each that went so. */
+static void *pidfd_scope_thread(void *arg) {
+    sigset_t pending;
+    int seen = 0;
+    if (syscall(SYS_pidfd_send_signal, *(int *)arg, SIGUSR2, NULL, 1)) return (void *)-1L;
+    sigpending(&pending);
+    seen |= !sigismember(&pending, SIGUSR2);
+    if (syscall(SYS_pidfd_send_signal, -10000L, SIGUSR1, NULL, 2)) return (void *)-2L;
+    sigpending(&pending);
+    seen |= sigismember(&pending, SIGUSR1) << 1;
+    return (void *)(long)seen;
+}
+
 /* The namespaces case. Natively every change happens in a child that has
    unshared first, so the host's own namespaces stay as they are. */
 #define NS_NEWTIME 0x80
@@ -48891,6 +48908,70 @@ int main(int argc, char **argv) {
         if (pthread_create(&thread, NULL, pidfd_info_thread, &own) || pthread_join(thread, &refused))
             return 125;
         result("info-other-thread", (long)refused);
+        /* One scope flag may take the place of the pidfd's scope:
+           PIDFD_SIGNAL_THREAD (1), PIDFD_SIGNAL_THREAD_GROUP (2) or
+           PIDFD_SIGNAL_PROCESS_GROUP (4); others, or two, are EINVAL. */
+        errno = 0;
+        result("scope-unknown", syscall(SYS_pidfd_send_signal, own, SIGUSR1, NULL, 8) == -1 &&
+                                    errno == EINVAL);
+        errno = 0;
+        result("scope-two", syscall(SYS_pidfd_send_signal, own, SIGUSR1, NULL, 3) == -1 &&
+                                errno == EINVAL);
+        result("scope-thread", syscall(SYS_pidfd_send_signal, own, SIGUSR2, NULL, 1));
+        if (sigwaitinfo(&usr2, &info) != SIGUSR2) return 126;
+        result("scope-thread-code", info.si_code);
+        void *scoped = NULL;
+        if (pthread_create(&thread, NULL, pidfd_scope_thread, &own) || pthread_join(thread, &scoped))
+            return 127;
+        result("scope-other-thread", (long)scoped);
+        if (sigwaitinfo(&usr2, &info) != SIGUSR2) return 128;
+        result("scope-other-thread-code", info.si_code);
+        if (sigwaitinfo(&usr, &info) != SIGUSR1) return 129;
+        result("scope-other-process-code", info.si_code);
+        /* A code kill would give goes to no process group, the caller's
+           own included. */
+        given.si_signo = SIGUSR1;
+        given.si_code = SI_USER;
+        errno = 0;
+        result("scope-group-info", syscall(SYS_pidfd_send_signal, own, SIGUSR1, &given, 4) == -1 &&
+                                       errno == EPERM);
+        /* PIDFD_SIGNAL_PROCESS_GROUP sends to each process of the group the
+           pidfd's process leads, and an ID that leads none is ESRCH. A child
+           leads a group of its own with its child in it, and tells its
+           child's ID once both are there. */
+        int members[2];
+        if (pipe(members)) return 130;
+        pid_t top = getpid();
+        pid_t leader = child();
+        if (leader == 0) {
+            if (setpgid(0, 0)) _exit(93);
+            pid_t member = child();
+            if (member == 0) {
+                if (sigwaitinfo(&usr, &info) != SIGUSR1) _exit(94);
+                _exit(info.si_code == SI_USER && info.si_pid == top ? 0 : 95);
+            }
+            if (write(members[1], &member, sizeof member) != sizeof member) _exit(96);
+            if (sigwaitinfo(&usr, &info) != SIGUSR1) _exit(97);
+            int status = -1;
+            waitpid(member, &status, 0);
+            _exit(info.si_code == SI_USER && info.si_pid == top && status == 0 ? 0 : 98);
+        }
+        pid_t member = 0;
+        if (read(members[0], &member, sizeof member) != sizeof member) return 131;
+        int member_fd = syscall(SYS_pidfd_open, member, 0), leader_fd = syscall(SYS_pidfd_open, leader, 0);
+        if (member_fd < 0 || leader_fd < 0) return 132;
+        errno = 0;
+        result("scope-group-none", syscall(SYS_pidfd_send_signal, member_fd, SIGUSR1, NULL, 4) == -1 &&
+                                       errno == ESRCH);
+        result("scope-group", syscall(SYS_pidfd_send_signal, leader_fd, SIGUSR1, NULL, 4));
+        int grouped = -1;
+        waitpid(leader, &grouped, 0);
+        result("scope-group-status", grouped);
+        sigset_t pending;
+        sigpending(&pending);
+        result("scope-group-not-own", sigismember(&pending, SIGUSR1));
+        close(member_fd);
+        close(leader_fd);
         close(own);
         int ready[2], seen[2];
         if (pipe(ready) || pipe(seen)) return 84;

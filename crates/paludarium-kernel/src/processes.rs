@@ -2745,6 +2745,42 @@ impl Processes {
         };
         self.send(&mut entries, tgid, Some(tid), signal)
     }
+    /// `pidfd_send_signal`'s `PIDFD_SIGNAL_PROCESS_GROUP` of `signal` from
+    /// `caller`, as Linux's `kill_pgrp_info`: to each process of group
+    /// `pgid`, zombies included, each seeing the sender's user ID as its
+    /// own user namespace does. With none it is `ESRCH`; otherwise it
+    /// succeeds if any took the signal, and reports the last error if none
+    /// did.
+    fn signal_process_group(
+        &self,
+        caller: u32,
+        sender: TaskIds,
+        pgid: u32,
+        signal: signals::PendingSignal,
+    ) -> Result<(), Errno> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let pids: Vec<u32> = entries
+            .iter()
+            .filter(|(_, entry)| entry.pgid == pgid)
+            .map(|(&pid, _)| pid)
+            .collect();
+        let (mut last, mut delivered) = (Err(Errno(3)), false);
+        for pid in pids {
+            let result = Self::check_kill(&entries, caller, &sender, pid, pid, signal.number)
+                .and_then(|()| {
+                    let receiver = Self::user_of(&entries, pid, pid);
+                    let signal = signals::PendingSignal {
+                        sender: Some(caller),
+                        queued: Self::queued_uid(signal, &sender.user, &receiver),
+                        ..signal
+                    };
+                    self.send(&mut entries, pid, None, signal)
+                });
+            delivered |= result.is_ok();
+            last = result;
+        }
+        if delivered { Ok(()) } else { last }
+    }
     /// [`Self::deliver`] for a process's `kill` or queued signal, which wakes
     /// the waits for a child: the signal may interrupt one, or, a SIGCONT,
     /// resume a stopped child.
@@ -5457,19 +5493,22 @@ impl Kernel {
             )
             .map(|()| 0)
     }
-    /// `pidfd_send_signal(pidfd, sig, info, flags)`, as `kill` on the
-    /// pidfd's process; the scope flags are not supported (`EINVAL`).
-    /// `PIDFD_SELF_THREAD` (-10000) names the calling thread, which takes
-    /// the signal as from `tkill`, and `PIDFD_SELF_THREAD_GROUP` (-10001)
-    /// its process, as Linux master's sentinels do; any other number must be
-    /// a pidfd (`EBADF`).
+    /// `pidfd_send_signal(pidfd, sig, info, flags)`, as Linux's
+    /// `do_pidfd_send_signal`. `PIDFD_SELF_THREAD` (-10000) names the
+    /// calling thread, `PIDFD_SELF_THREAD_GROUP` (-10001) its process, and
+    /// any other number must be a pidfd (`EBADF`), which names its process.
+    /// One scope flag may take the place of that scope (`EINVAL` for an
+    /// unknown flag or more than one): `PIDFD_SIGNAL_THREAD` sends to the
+    /// thread the ID names, as `tkill` (`SI_TKILL`), `PIDFD_SIGNAL_THREAD_GROUP`
+    /// to its process, as `kill`, and `PIDFD_SIGNAL_PROCESS_GROUP` to each
+    /// process of the group the ID leads, as `kill` of its negative.
     ///
-    /// A siginfo goes as `rt_sigqueueinfo`'s does, as Linux's
-    /// `do_pidfd_send_signal` takes it: read whole, `si_signo` included
-    /// ([`user_siginfo`]), which must be `sig` (`EINVAL`), and a `si_code`
-    /// that `kill` or `tkill` would give only to the calling thread itself
-    /// (`EPERM`): `PIDFD_SELF_THREAD`, or a pidfd or `PIDFD_SELF_THREAD_GROUP`
-    /// whose process the caller leads.
+    /// A siginfo goes as `rt_sigqueueinfo`'s does: read whole, `si_signo`
+    /// included ([`user_siginfo`]), which must be `sig` (`EINVAL`), and a
+    /// `si_code` that `kill` or `tkill` would give only to the calling
+    /// thread itself (`EPERM`): `PIDFD_SELF_THREAD`, or a pidfd or
+    /// `PIDFD_SELF_THREAD_GROUP` whose process the caller leads, never to a
+    /// process group.
     fn pidfd_send_signal(
         &self,
         thread: &Thread,
@@ -5478,12 +5517,20 @@ impl Kernel {
     ) -> Result<u64, Errno> {
         const PIDFD_SELF_THREAD: i32 = -10000;
         const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
-        if a[3] as u32 != 0 {
+        const PIDFD_SIGNAL_THREAD: u32 = 1;
+        const PIDFD_SIGNAL_THREAD_GROUP: u32 = 2;
+        const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 4;
+        let flags = a[3] as u32;
+        if flags & !(PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP)
+            != 0
+            || flags.count_ones() > 1
+        {
             return Err(Errno::EINVAL);
         }
-        let target = match a[0] as i32 {
-            PIDFD_SELF_THREAD => None,
-            PIDFD_SELF_THREAD_GROUP => Some(self.process.pid),
+        // The ID the pidfd names, and the scope it names it in.
+        let (pid, scope) = match a[0] as i32 {
+            PIDFD_SELF_THREAD => (thread.tid, PIDFD_SIGNAL_THREAD),
+            PIDFD_SELF_THREAD_GROUP => (self.process.pid, PIDFD_SIGNAL_THREAD_GROUP),
             _ => {
                 let d = self.files.descriptor(u64::from(a[0] as u32))?;
                 let pidfd = d
@@ -5491,9 +5538,10 @@ impl Kernel {
                     .as_any()
                     .and_then(|any| any.downcast_ref::<PidFd>())
                     .ok_or(Errno::EBADF)?;
-                Some(pidfd.target())
+                (pidfd.target(), PIDFD_SIGNAL_THREAD_GROUP)
             }
         };
+        let scope = if flags == 0 { scope } else { flags };
         let number = a[1] as i32;
         let given = if a[2] == 0 {
             None
@@ -5502,8 +5550,10 @@ impl Kernel {
             if signal.number != number {
                 return Err(Errno::EINVAL);
             }
-            if impersonates(signal.code) && target.is_some_and(|pid| pid != thread.tid) {
-                return Err(Errno(1));
+            if impersonates(signal.code)
+                && (pid != thread.tid || scope == PIDFD_SIGNAL_PROCESS_GROUP)
+            {
+                return Err(Errno::EPERM);
             }
             Some(signal)
         };
@@ -5511,46 +5561,49 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let sender = thread.state.credentials.task_ids();
-        let Some(pid) = target else {
-            // The thread itself, which may always signal itself.
-            if let Some(signal) = given {
-                return self
-                    .processes
-                    .queue_thread(
-                        self.process.pid,
-                        sender,
-                        self.process.pid,
-                        thread.tid,
-                        signal,
-                    )
-                    .map(|()| 0);
-            }
-            let own = self.pid_space(thread.tid).number(self.process.pid);
+        let uid = sender.user.kill_uid(sender.uid);
+        let caller = self.process.pid;
+        if scope == PIDFD_SIGNAL_PROCESS_GROUP {
+            let signal = given.unwrap_or_else(|| Processes::from_process(number, caller, uid));
             return self
-                .group
-                .send(thread.tid, number, own, sender.user.kill_uid(sender.uid))
+                .processes
+                .signal_process_group(caller, sender, pid, signal)
                 .map(|()| 0);
-        };
+        }
+        // A thread of the caller's own process names it, any other ID a
+        // process (its leader).
+        let own = pid == thread.tid || self.group.has_member(pid);
+        let process = if own { caller } else { pid };
+        if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() {
+            // The thread itself, which may always signal itself.
+            let own = self.pid_space(thread.tid).number(caller);
+            return self.group.send(thread.tid, number, own, uid).map(|()| 0);
+        }
         // A zombie takes the signal and drops it; a reaped process is gone.
-        let exited = self.processes.exited(pid).ok_or(Errno(3))?;
+        let exited = self.processes.exited(process).ok_or(Errno(3))?;
         self.processes
-            .may_signal(self.process.pid, sender.clone(), pid, number)?;
+            .may_signal(caller, sender.clone(), process, number)?;
         if exited {
             return Ok(0);
+        }
+        if scope == PIDFD_SIGNAL_THREAD {
+            let signal = given.unwrap_or(signals::PendingSignal {
+                sender_uid: Some(uid),
+                ..signals::PendingSignal::thread(number, signals::SI_TKILL)
+            });
+            return self
+                .processes
+                .queue_thread(caller, sender, process, pid, signal)
+                .map(|()| 0);
         }
         if let Some(signal) = given {
             return self
                 .processes
-                .queue(self.process.pid, sender, pid, signal)
+                .queue(caller, sender, process, signal)
                 .map(|()| 0);
         }
         self.processes
-            .signal(
-                self.process.pid,
-                sender.user.kill_uid(sender.uid),
-                pid,
-                number,
-            )
+            .signal(caller, uid, process, number)
             .map(|()| 0)
     }
     /// Waits for fanotify's answers to exec's permission events of

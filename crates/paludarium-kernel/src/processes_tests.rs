@@ -4474,6 +4474,110 @@ mod queued_signals {
         let (number, got) = take(&mut k, &mut t, &m, USR1);
         assert_eq!((number, word(&got, 24)), (10, 3));
     }
+    #[test]
+    fn pidfd_send_signal_takes_one_known_scope_flag_before_the_pidfd() {
+        let (mut k, mut t, m) = setup();
+        let einval = Errno::EINVAL.to_syscall_return();
+        for flags in [8, 3, 6, 1 << 31] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 424, [999, 0, 0, flags, 0, 0]),
+                einval
+            );
+        }
+        let ebadf = Errno::EBADF.to_syscall_return();
+        for flags in [0, 1, 2, 4] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 424, [999, 0, 0, flags, 0, 0]),
+                ebadf
+            );
+        }
+    }
+    #[test]
+    fn a_scope_flag_sends_to_the_thread_or_the_process_the_id_names() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        let own = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        syscall(&mut k, &mut t, &m, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        // The process's pidfd, as a thread's, names its leader: SI_TKILL to
+        // that thread alone, and so does PIDFD_SELF_THREAD_GROUP.
+        for pidfd in [own, -10001i64 as u64] {
+            assert_eq!(
+                syscall(&mut other, &mut ot, &m, 424, [pidfd, 10, 0, 1, 0, 0]),
+                0
+            );
+            assert!(k.group.take_process_signal(USR1).is_none());
+            let (number, got) = take(&mut k, &mut t, &m, USR1);
+            assert_eq!((number, word(&got, 8) as i32), (10, -6));
+        }
+        // PIDFD_SELF_THREAD with the thread group's flag names its process,
+        // as kill does (SI_USER).
+        assert_eq!(
+            syscall(
+                &mut other,
+                &mut ot,
+                &m,
+                424,
+                [-10000i64 as u64, 10, 0, 2, 0, 0]
+            ),
+            0
+        );
+        let signal = k.group.take_process_signal(USR1).unwrap();
+        assert_eq!((signal.number, signal.code), (10, 0));
+        // And a reserved code to it is the caller's own: allowed.
+        info_for(&m, 10, 0, 0, 0);
+        assert_eq!(
+            syscall(
+                &mut other,
+                &mut ot,
+                &m,
+                424,
+                [-10000i64 as u64, 10, DATA + 256, 2, 0, 0]
+            ),
+            0
+        );
+        assert!(k.group.take_process_signal(USR1).is_some());
+    }
+    #[test]
+    fn the_process_group_flag_sends_to_the_group_the_id_leads() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m, USR1);
+        let own = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        // A reserved code goes to no process group, not even one's own.
+        info_for(&m, 10, 0, 0, 0);
+        let eperm = Errno::EPERM.to_syscall_return();
+        for pidfd in [own, -10000i64 as u64, -10001i64 as u64] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 424, [pidfd, 10, DATA + 256, 4, 0, 0]),
+                eperm
+            );
+        }
+        // Once the process leads a group, the group takes SI_USER or SI_QUEUE.
+        assert_eq!(syscall(&mut k, &mut t, &m, 109, [0; 6]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [own, 10, 0, 4, 0, 0]), 0);
+        let signal = k.group.take_process_signal(USR1).unwrap();
+        assert_eq!((signal.number, signal.code), (10, 0));
+        info_for(&m, 10, -1, 7, 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [own, 10, DATA + 256, 4, 0, 0]),
+            0
+        );
+        let (number, got) = take(&mut k, &mut t, &m, USR1);
+        assert_eq!((number, word(&got, 24)), (10, 7));
+        // Another thread's ID leads no group.
+        syscall(&mut k, &mut t, &m, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        assert_eq!(
+            syscall(
+                &mut other,
+                &mut ot,
+                &m,
+                424,
+                [-10000i64 as u64, 10, 0, 4, 0, 0]
+            ),
+            Errno(3).to_syscall_return()
+        );
+    }
 }
 mod signal_driven_io {
     use super::*;

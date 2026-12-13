@@ -18327,6 +18327,22 @@ static int me_rename(const char *from, const char *to) {
     printf("rename %s errno=%d\n", from, errno);
     return 1;
 }
+/* `from` renamed to `to` by a child that unshares its mount namespace. */
+static int me_apart(const char *from, const char *to) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWNS)) {
+            printf("unshare errno=%d\n", errno);
+            fflush(stdout);
+            _exit(70);
+        }
+        int failed = me_rename(from, to);
+        fflush(stdout);
+        _exit(failed);
+    }
+    return child < 0 || reaped(child);
+}
 static int me_inner(void) {
     char path[256], other[256];
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
@@ -18358,16 +18374,14 @@ static int me_inner(void) {
     me_path(path, "other/gone");
     if (unlink(path)) return 68;
     me_names("removed outside it", map, fd);
-    /* Opened here, moved out from another mount namespace. */
+    /* Opened here, moved by a child in a mount namespace of its own. This
+       one keeps its reader, so its mounts stay attached (a namespace whose
+       last process left would detach them). */
     fd = me_open("alias/next", &map);
     if (fd < 0) return 69;
-    if (syscall(SYS_unshare, CLONE_NEWNS)) {
-        printf("unshare errno=%d\n", errno);
-        return 70;
-    }
-    if (me_rename("dir/next", "other/next")) return 71;
+    if (me_apart("dir/next", "other/next")) return 71;
     me_names("moved out from another namespace", map, fd);
-    if (me_rename("other/next", "dir/again")) return 72;
+    if (me_apart("other/next", "dir/again")) return 72;
     me_names("moved back from another namespace", map, fd);
     /* Out once more, read from a root (chroot) where the file is: the walk
        up through the bind mount never reaches that root. The maps and the

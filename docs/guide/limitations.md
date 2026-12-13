@@ -58,6 +58,12 @@ verified.
   mount's root (a rename moved it out of every mount there), or none shows
   the root and the file together, a file that comes back under it keeps the
   name `/`, where Linux's `d_path` names it from the mount again.
+- **Names through a mount namespace its last process left**: once the last
+  process leaves a mount namespace (and nothing else holds it), Linux frees
+  it and detaches its mounts, so a file still open or mapped through one is
+  named from that mount's root (`/again` for `/alias/again` through a bind
+  mount at `/alias`). Here the mounts stay attached, and the file keeps its
+  full path.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

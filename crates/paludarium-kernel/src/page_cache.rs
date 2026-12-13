@@ -718,26 +718,34 @@ impl PageCaches {
             // place is at the mount again once under it.
             let path = place.path.clone();
             if let Some(out) = &mut place.out
-                && let Some(root) = &mut out.root
+                && let Some(root) = &out.root
             {
                 let list = if exchange { &backward[..] } else { &[] };
-                if let Some((rest, Shown::At(new))) =
-                    first(forward, root).or_else(|| first(list, root))
-                {
-                    *root = [&new[..], &rest[..]].concat();
-                }
-                if let Some(rest) = below(&path, root) {
-                    let rest = if rest.is_empty() { b"/" } else { rest };
-                    let at = if out.point == b"/" {
-                        rest.to_vec()
-                    } else if rest == b"/" {
-                        out.point.clone()
-                    } else {
-                        [&out.point[..], rest].concat()
-                    };
-                    place.path = at;
-                    place.out = None;
-                }
+                // A root moved where the mount that showed it does not is
+                // followed through another that shows it there; with none,
+                // no path reaches it, and the place stays out.
+                out.root = match first(forward, root).or_else(|| first(list, root)) {
+                    Some((rest, Shown::At(new))) => Some([&new[..], &rest[..]].concat()),
+                    Some((rest, Shown::Out(paludarium_vfs::Escape { at, .. }))) => {
+                        at.map(|at| [&at[..], &rest[..]].concat())
+                    }
+                    None => out.root.take(),
+                };
+            }
+            let back = place.out.as_ref().and_then(|out| {
+                let rest = below(&path, out.root.as_deref()?)?;
+                let rest = if rest.is_empty() { b"/" } else { rest };
+                Some(if out.point == b"/" {
+                    rest.to_vec()
+                } else if rest == b"/" {
+                    out.point.clone()
+                } else {
+                    [&out.point[..], rest].concat()
+                })
+            });
+            if let Some(at) = back {
+                place.path = at;
+                place.out = None;
             }
         }
     }

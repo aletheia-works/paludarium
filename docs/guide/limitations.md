@@ -51,6 +51,13 @@ verified.
   the mount in another mount namespace) stays at the old path, for
   `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
   moves it out of that mount too.
+- **A file out of its mount's root coming back under it**: a file a rename
+  moved out of the root of the mount it was opened through is named `/`
+  until a rename brings it back under that root, which is followed by its
+  path where a mount shows it. Where no mount in the namespace shows the
+  mount's root (a rename moved it out of every mount there), or none shows
+  the root and the file together, a file that comes back under it keeps the
+  name `/`, where Linux's `d_path` names it from the mount again.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

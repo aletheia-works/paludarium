@@ -714,7 +714,14 @@ verified.
   the socket (`bpf_get_socket_cookie`) is the connection's while that is a
   request, where Linux's is the listener's; and data
   that goes again after it has come, where no filter saw it before, reads
-  as zeros. A connection the host made has no segments here, and its filter
+  as zeros. What a TCP timer sends (a segment or SYN-ACK sent again, a
+  delayed acknowledgement, a probe), and what answers it at once, gives
+  `bpf_get_current_uid_gid` its socket owner's user and group, where
+  Linux's are those of whichever task the timer's softirq comes in; and
+  data that an acknowledgement lets go has the IDs of the call that took
+  the acknowledgement in, as on Linux only while the sending socket is in
+  no call of its own (otherwise Linux's are those of the task whose call
+  releases the socket). A connection the host made has no segments here, and its filter
   never runs. On a UDP socket no
   filter runs on the DNS stub's answers, which come through no device
   here; a datagram that Linux sends in fragments across a veth pair comes

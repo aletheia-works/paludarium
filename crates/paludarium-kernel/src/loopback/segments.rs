@@ -147,6 +147,9 @@ struct Packet {
     /// A reset of a socket gone, which carries no option
     /// (`tcp_v4_send_reset`).
     optionless: bool,
+    /// The real user and group IDs of the task whose call sent it, which
+    /// runs the softirq that takes it in; none for a timer's.
+    ids: Option<(u32, u32)>,
 }
 
 /// A SYN's TCP header (`tcp_syn_options`: MSS, SACK permitted, timestamps
@@ -201,6 +204,9 @@ pub(crate) struct Segment<'a> {
     /// them, for a segment sent again.
     pub(crate) moved: u64,
     pub(crate) behind: &'a VecDeque<u8>,
+    /// The real user and group IDs of the task whose call sent it; none
+    /// for a timer's, which goes as its socket's owner.
+    pub(crate) ids: Option<(u32, u32)>,
 }
 
 /// The filter of a socket, which its segments pass as they come
@@ -568,6 +574,9 @@ pub(crate) struct Flows {
     verdicts: [Option<Verdict>; 2],
     /// No clock runs, so nothing may wait for a timer.
     timeless: bool,
+    /// A timer runs, in no task's call: what it sends, and what that
+    /// brings, has no caller's IDs.
+    timed: bool,
     /// The data that has come to each side and is to be moved there, with
     /// when it came; what has been moved, and when the peer's end came.
     arrivals: [VecDeque<(u64, u64)>; 2],
@@ -621,6 +630,7 @@ impl Flows {
             challenged: None,
             verdicts: [None; 2],
             timeless: now.is_none(),
+            timed: false,
             arrivals: Default::default(),
             moved: [0; 2],
             end_at: [None; 2],
@@ -841,6 +851,7 @@ impl Flows {
             echo: s.recent,
             sacks: None,
             optionless: false,
+            ids: self.ids(),
         }
     }
     /// Whether something one side sent is lost and will be sent again.
@@ -1047,12 +1058,14 @@ impl Flows {
         }
         while let Some((at, side, timer)) = self.due().filter(|&(at, ..)| at <= now) {
             self.now = self.now.max(at);
+            self.timed = true;
             match timer {
                 0 => self.retransmit_timer(side),
                 1 => self.acknowledge_late(side),
                 _ => self.request_timer(),
             }
             self.deliver();
+            self.timed = false;
         }
         self.now = now;
     }
@@ -1382,6 +1395,7 @@ impl Flows {
     /// A segment with an acknowledgement goes out (`__tcp_transmit_skb`).
     fn send(&mut self, side: usize, (len, segments): (u32, u32), end: u64, flags: (bool, bool)) {
         let now = self.now;
+        let ids = self.ids();
         let s = &mut self.sides[side];
         let sacks = s.sacks();
         s.acknowledged();
@@ -1408,9 +1422,19 @@ impl Flows {
             echo: s.recent,
             sacks,
             optionless: false,
+            ids,
         };
         self.sent[side].push(packet.tcp_len());
         self.wire.push_back(packet);
+    }
+    /// The real user and group IDs of the task whose call sends now: none
+    /// as a timer runs.
+    fn ids(&self) -> Option<(u32, u32)> {
+        if self.timed {
+            None
+        } else {
+            crate::proc::caller_ids()
+        }
     }
     /// `tcp_send_ack`.
     fn send_ack(&mut self, side: usize) {
@@ -1500,6 +1524,7 @@ impl Flows {
             sacks: packet.sacks.as_deref().unwrap_or_default(),
             moved: self.moved[to],
             behind: &self.behind[to],
+            ids: packet.ids,
         };
         let Some(kept) = tap.keep(&segment) else {
             return false;
@@ -1587,6 +1612,7 @@ impl Flows {
             echo: 0,
             sacks: None,
             optionless: true,
+            ids: self.ids(),
         };
         self.sent[side].push(packet.tcp_len());
         self.wire.push_back(packet);

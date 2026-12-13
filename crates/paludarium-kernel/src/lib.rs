@@ -1701,6 +1701,10 @@ impl Kernel {
             thread.tid,
             thread.state.cpu.on.map_or(0, |(cpu, _)| cpu),
         );
+        proc::enter_ids(Some((
+            thread.state.credentials.uid,
+            thread.state.credentials.gid,
+        )));
         signalfd::observe(&thread.state, &self.inbox, &self.group);
         let mut ctx = syscalls::Context {
             number,
@@ -1757,6 +1761,10 @@ impl Kernel {
             thread.tid,
             thread.state.cpu.on.map_or(0, |(cpu, _)| cpu),
         );
+        proc::enter_ids(Some((
+            thread.state.credentials.uid,
+            thread.state.credentials.gid,
+        )));
         signalfd::observe(&thread.state, &self.inbox, &self.group);
         let mut ctx = syscalls::Context {
             number: 0,
@@ -2934,6 +2942,10 @@ impl Kernel {
             thread.tid,
             thread.state.cpu.on.map_or(0, |(cpu, _)| cpu),
         );
+        proc::enter_ids(Some((
+            thread.state.credentials.uid,
+            thread.state.credentials.gid,
+        )));
         // A rename through `comm` comes before what the call does, as
         // Linux's takes effect when it is written.
         if let Some(name) = self.group.take_rename(thread.tid) {

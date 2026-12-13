@@ -5773,10 +5773,10 @@ impl InetSocket {
         let hash = u32::from_le_bytes(self.random()).max(1);
         // The listener answers in the softirq that the SYN raised, which
         // the connecting task runs as it sends (`__local_bh_enable_ip`).
-        let ids = (
+        let ids = crate::proc::caller_ids().unwrap_or((
             self.uid.load(Ordering::SeqCst),
             self.gid.load(Ordering::SeqCst),
-        );
+        ));
         // The listener's `IP_TOS`, traffic class and `SO_PRIORITY`
         // (`tcp_v4_send_synack`, `tcp_v6_send_synack`).
         let mut sent = arrival::Sent::new(
@@ -5893,10 +5893,12 @@ impl InetSocket {
             SocketAddr::new(plain(from.ip()), from.port()),
             SocketAddr::new(plain(to.ip()), to.port()),
         );
-        let ids = (
+        // The SYN comes to the listener in the softirq that the connecting
+        // task runs as it sends.
+        let ids = crate::proc::caller_ids().unwrap_or((
             self.uid.load(Ordering::SeqCst),
             self.gid.load(Ordering::SeqCst),
-        );
+        ));
         let mut sent = arrival::Sent::new(
             from,
             to,

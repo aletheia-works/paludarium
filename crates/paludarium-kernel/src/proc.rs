@@ -2117,6 +2117,23 @@ pub(crate) fn caller() -> (u32, u32) {
 fn caller_cpu() -> u32 {
     CALLER.with(std::cell::Cell::get).2
 }
+thread_local! {
+    /// The real user and group IDs of the task whose system call runs on
+    /// this host thread, which a filter's `bpf_get_current_uid_gid` gives
+    /// for what the call's softirq takes in; none on a thread that runs
+    /// no task's call.
+    static IDS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+/// Records, as a system call starts, the real user and group IDs `ids` of
+/// its task; `None` as a timer runs, in no task's call.
+pub(crate) fn enter_ids(ids: Option<(u32, u32)>) {
+    IDS.with(|cell| cell.set(ids));
+}
+/// The real user and group IDs of the system call running
+/// ([`enter_ids`]), if one runs.
+pub(crate) fn caller_ids() -> Option<(u32, u32)> {
+    IDS.with(std::cell::Cell::get)
+}
 
 /// A file of `/proc` whose contents were fixed when it was opened: of size
 /// 0, as Linux's are, and read to the end of its content.

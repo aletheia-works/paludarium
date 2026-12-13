@@ -7733,15 +7733,17 @@ kernel.
   sent again draws anew (`sk_rethink_txhash`), and `SKF_AD_PAY_OFFSET`
   40; a SYN sent again is the connecting socket's, with its options. An accepted socket
   takes the listener's filter and its lock, as `sk_clone_lock` copies
-  them.
+  them. A segment's helpers run as the task whose call sent it, not as its
+  socket's owner: the SYN, the SYN-ACK and the handshake's last
+  acknowledgement as the connecting task (the SYN-ACK comes while
+  `connect` holds the socket, and `release_sock` answers it), and data as
+  the task that wrote it.
   - The SYN-ACK that answers is the client's filter's to keep: dropped, the
     client goes on trying. It goes with the listener's `IP_TOS`, or its
     `IPV6_TCLASS`, and its `SO_PRIORITY` (`tcp_v4_send_synack`,
     `tcp_v6_send_synack`), and its `gso_segs` is 0, as `tcp_make_synack`
-    makes it apart from `__tcp_transmit_skb`, sent again too. The first's
-    helpers run as the connecting task, which runs the softirq its SYN
-    raises. The connection goes on from the sequence numbers and
-    timestamps of the two.
+    makes it apart from `__tcp_transmit_skb`, sent again too. The
+    connection goes on from the sequence numbers and timestamps of the two.
   - The handshake's last acknowledgement is the listener's again. Dropped,
     the client is connected and the listener has a request (`SYN_RECV` to
     `sock_diag`), with nothing to accept: the SYN-ACK goes again after 1

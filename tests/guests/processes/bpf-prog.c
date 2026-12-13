@@ -3531,6 +3531,44 @@ static void seg_family(int family) {
     close(first);
     close(m);
     close(k);
+    /* The task, not the socket's owner: a client made as root connects
+       and writes as nobody. The listener's filter sees the SYN, the
+       handshake's last acknowledgement and the first data in that task,
+       and the client's the SYN-ACK. The filter keeps
+       bpf_get_current_uid_gid of the first three segments at 8, 16 and
+       24, and their count at 0. */
+    k = tcp_listener(family, &kat, &klen);
+    int ml = map(2, 4, 32, 1, 0), mc = map(2, 4, 32, 1, 0);
+    int three[2];
+    for (int i = 0; i < 2; i++)
+        three[i] = PROGRAM(KEY4(i ? mc : ml), CALL(LOOKUP), JEQ(0, 0, 14), MOV_REG(7, 0), CALL(15),
+                           LDX_W(1, 7, 0), JEQ(1, 0, 3), JEQ(1, 1, 4), JEQ(1, 2, 5), I(0x05, 0, 0, 7, 0),
+                           STX_DW(7, 0, 8), I(0x05, 0, 0, 3, 0), STX_DW(7, 0, 16), I(0x05, 0, 0, 1, 0),
+                           STX_DW(7, 0, 24), ADD(1, 1), STX_W(7, 1, 0), MOV(0, -1), EXIT());
+    say("%s owner's attach %d", f, attach(k, three[0]));
+    child = fork();
+    if (child == 0) {
+        c = socket(family, SOCK_STREAM, 0);
+        if (attach(c, three[1])) _exit(1);
+        if (setgid(65534) || setuid(65534)) _exit(2);
+        if (connect(c, (struct sockaddr *)&kat, klen) || write(c, "x", 1) != 1) _exit(3);
+        _exit(0);
+    }
+    say("%s owner's child %d", f, waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    uint32_t seen[8] = {0};
+    found = value0(ml, seen);
+    say("%s owner's listener lookup %ld: count %u SYN %u %u last ACK %u %u data %u %u", f, found, seen[0], seen[2],
+        seen[3], seen[4], seen[5], seen[6], seen[7]);
+    memset(seen, 0, sizeof seen);
+    found = value0(mc, seen);
+    say("%s owner's client lookup %ld: SYN-ACK %u %u", f, found, seen[2], seen[3]);
+    s = accept(k, NULL, NULL);
+    close(s);
+    close(three[0]);
+    close(three[1]);
+    close(ml);
+    close(mc);
+    close(k);
     /* A locked filter, and what comes whole. */
     seg_pair(family, l, &at, len, &c, &s);
     int lock = 1;

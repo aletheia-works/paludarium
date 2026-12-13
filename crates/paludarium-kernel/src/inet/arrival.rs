@@ -67,7 +67,8 @@ pub(super) struct Sent {
     /// `sk_priority`.
     pub(super) priority: u32,
     /// The sending task's real user and group IDs: the receive runs in
-    /// its context, in the softirq that the send raises.
+    /// its context, in the softirq that the send raises. A TCP segment that
+    /// a timer sends has its socket's owner's ([`crate::proc::caller_ids`]).
     pub(super) ids: (u32, u32),
     /// Its time to live, or hop limit.
     pub(super) ttl: u8,
@@ -452,7 +453,9 @@ impl Tap for Listening {
             sent.priority = sender.priority;
             sent.tos = sender.tos;
             sent.tclass = sender.tclass;
-            sent.ids = sender.ids;
+            // The task whose call sent it, or for a timer's the socket's
+            // owner.
+            sent.ids = segment.ids.unwrap_or(sender.ids);
             sent.ttl = sender.ttl;
             // The sending socket's auto flow label, as its namespace's
             // `auto_flowlabels` is now (`ip6_xmit`, `ip6_make_flowlabel`).

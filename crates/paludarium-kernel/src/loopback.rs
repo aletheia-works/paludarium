@@ -126,7 +126,8 @@ pub(crate) struct Names {
     pub(crate) stamps: [u32; 2],
 }
 /// What a side's segments go with, which a filter sees: its `SO_PRIORITY`,
-/// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket, its
+/// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket (the IDs
+/// of what its timers send; a call's go as its task's), its
 /// `IPV6_AUTOFLOWLABEL` once set, and their TTL or hop limit; and the
 /// least TTL or hop limit of the segments it takes (`IP_MINTTL`,
 /// `IPV6_MINHOPCOUNT`), 0 for any.
@@ -479,7 +480,12 @@ impl Due for Link {
             let _flows = self.flows();
             self.armed.store(NEVER, Ordering::SeqCst);
         }
+        // A timer runs in no task's call: what it sends goes as its
+        // socket's owner.
+        let ids = crate::proc::caller_ids();
+        crate::proc::enter_ids(None);
         self.pump();
+        crate::proc::enter_ids(ids);
     }
 }
 impl Drop for Link {

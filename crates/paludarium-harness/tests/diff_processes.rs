@@ -1002,6 +1002,7 @@ mod linux {
         processes_monitor => ("monitor", "process", root),
         // Runs a program of another user's on its own mounts.
         processes_mount_flags => ("mount-flags", "process", root),
+        processes_mount_names => ("mount-names", "process"),
         processes_mounts => ("mounts", "process"),
         processes_moves => ("moves", "process"),
         processes_mprotect_checks => ("mprotect-checks", "process"),

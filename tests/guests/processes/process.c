@@ -18332,6 +18332,135 @@ static int mounts_case(const char *self) {
     return 0;
 }
 
+/* The mount-names case: in a mount namespace of a user namespace of its
+   own, a mapped file's name in /proc/self/maps and an open description's
+   in /proc/self/fd move with a rename and get " (deleted)" with an unlink
+   or rmdir, done through a bind mount of the directory or from another
+   mount namespace, as Linux's d_move and d_delete of the one dentry give
+   them; a hard link removed elsewhere leaves the name. Names are printed
+   relative to the case's own directory, nothing of the machine's. */
+static char mn_base[] = "/tmp/paludarium-mount-names-XXXXXX";
+static void mn_path(char *out, const char *name) { snprintf(out, 256, "%s/%s", mn_base, name); }
+/* `name` without the case's directory in front, or "elsewhere". */
+static const char *mn_relative(const char *name) {
+    size_t n = strlen(mn_base);
+    return strncmp(name, mn_base, n) || name[n] != '/' ? "elsewhere" : name + n + 1;
+}
+static void mn_mapped(const char *what, void *at) {
+    char seen[4096];
+    rn_maps_name((uintptr_t)at, seen, sizeof seen);
+    printf("%s mapped: %s\n", what, seen[0] ? mn_relative(seen) : "none");
+}
+static void mn_open(const char *what, int fd) {
+    char link[64], seen[4096] = {0};
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    long n = readlink(link, seen, sizeof seen - 1);
+    printf("%s open: %s\n", what, n < 0 ? "none" : mn_relative(seen));
+}
+static void *mn_map(const char *name) {
+    char path[256];
+    mn_path(path, name);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0 || ftruncate(fd, 4096)) return MAP_FAILED;
+    void *map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    return map;
+}
+static int mn_do(const char *what, long r) {
+    if (r) printf("%s errno=%d\n", what, errno);
+    return r != 0;
+}
+static int mn_inner(void) {
+    char path[256], other[256];
+    if (mn_do("private", mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))) return 60;
+    const char *dirs[] = {"dir", "alias", "dir/sub"};
+    for (unsigned i = 0; i < 3; i++) {
+        mn_path(path, dirs[i]);
+        if (mn_do(dirs[i], mkdir(path, 0755))) return 61;
+    }
+    const char *names[] = {"dir/a", "dir/b", "dir/c", "dir/d", "dir/file", "dir/other", "dir/kept"};
+    void *maps[7];
+    for (unsigned i = 0; i < 7; i++)
+        if ((maps[i] = mn_map(names[i])) == MAP_FAILED) return 62;
+    mn_path(path, "dir/kept");
+    mn_path(other, "dir/kept-hard");
+    if (mn_do("link", link(path, other))) return 63;
+    mn_path(path, "dir/file");
+    int file = open(path, O_RDONLY);
+    mn_path(path, "dir/sub");
+    int sub = open(path, O_RDONLY | O_DIRECTORY);
+    if (file < 0 || sub < 0) return 64;
+    mn_path(path, "dir");
+    mn_path(other, "alias");
+    if (mn_do("bind", mount(path, other, NULL, MS_BIND, NULL))) return 65;
+    /* Through the bind mount, in this namespace. */
+    mn_path(path, "alias/a");
+    mn_path(other, "alias/a2");
+    if (mn_do("rename", rename(path, other))) return 66;
+    mn_mapped("renamed through the bind", maps[0]);
+    mn_path(path, "alias/file");
+    if (mn_do("unlink", unlink(path))) return 67;
+    mn_mapped("removed through the bind", maps[4]);
+    mn_open("removed through the bind", file);
+    /* From another mount namespace, a copy of this one. */
+    if (mn_do("unshare", syscall(SYS_unshare, CLONE_NEWNS))) return 68;
+    mn_path(path, "dir/a2");
+    mn_path(other, "dir/b");
+    if (mn_do("exchange", syscall(SYS_renameat2, AT_FDCWD, path, AT_FDCWD, other, 2))) return 69;
+    mn_mapped("exchanged a", maps[0]);
+    mn_mapped("exchanged b", maps[1]);
+    mn_path(path, "alias/c");
+    mn_path(other, "alias/d");
+    if (mn_do("replace", rename(path, other))) return 70;
+    mn_mapped("renamed over", maps[2]);
+    mn_mapped("replaced", maps[3]);
+    mn_path(path, "dir/other");
+    if (mn_do("unlink other", unlink(path))) return 71;
+    mn_mapped("removed in another namespace", maps[5]);
+    mn_path(path, "alias/sub");
+    if (mn_do("rmdir", rmdir(path))) return 72;
+    mn_open("directory removed through the bind", sub);
+    mn_path(path, "alias/kept-hard");
+    if (mn_do("unlink hard", unlink(path))) return 73;
+    mn_mapped("another link removed", maps[6]);
+    fflush(stdout);
+    return 0;
+}
+static int mount_names_case(void) {
+    if (!mkdtemp(mn_base)) return 80;
+    chmod(mn_base, 0755);
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) {
+            printf("unshare errno=%d\n", errno);
+            _exit(90);
+        }
+        char map[64];
+        snprintf(map, sizeof map, "0 %d 1", (int)uid);
+        int setgroups = mt_write("/proc/self/setgroups", "deny");
+        int uids = mt_write("/proc/self/uid_map", map);
+        snprintf(map, sizeof map, "0 %d 1", (int)gid);
+        printf("maps=%d %d %d\n", setgroups, uids, mt_write("/proc/self/gid_map", map));
+        _exit(mn_inner());
+    }
+    printf("status=%d\n", reaped(child));
+    const char *files[] = {"dir/a2", "dir/b", "dir/d", "dir/kept"};
+    char path[256];
+    for (unsigned i = 0; i < 4; i++) {
+        mn_path(path, files[i]);
+        unlink(path);
+    }
+    mn_path(path, "dir");
+    rmdir(path);
+    mn_path(path, "alias");
+    rmdir(path);
+    printf("cleaned=%d\n", rmdir(mn_base) == 0);
+    return 0;
+}
 /* The binds case: bind mounts in a mount namespace of a user namespace of
    its own, where the caller is root. Only errno values and comparisons are
    printed, nothing of the machine's own mount table. */
@@ -51840,6 +51969,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "exec-names-child")) return exec_names_child();
     if (!strcmp(mode, "rename-names")) return rename_names_case();
     if (!strcmp(mode, "rename-names-child")) return rename_names_child();
+    if (!strcmp(mode, "mount-names")) return mount_names_case();
     if (!strcmp(mode, "vma-names")) return vma_names_case();
     if (!strcmp(mode, "path-flags")) return path_flags_case(self);
     if (!strcmp(mode, "chroot-names")) return chroot_names_case();

@@ -5771,10 +5771,19 @@ impl InetSocket {
         );
         let way = self.network.way(from.ip(), to, self.now());
         let hash = u32::from_le_bytes(self.random()).max(1);
-        let mut sent = arrival::Sent::new(to, from, 0, None, hash, 0, (0, 0));
+        // The listener's `IP_TOS`, traffic class and `SO_PRIORITY`
+        // (`tcp_v4_send_synack`, `tcp_v6_send_synack`).
+        let mut sent = arrival::Sent::new(
+            to,
+            from,
+            theirs.type_of_service as u8,
+            None,
+            hash,
+            theirs.priority as u32,
+            (0, 0),
+        );
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;
-        // The listener's traffic class (`tcp_v6_send_synack`).
         sent.tclass = theirs.traffic_class;
         let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
         let now = self.now().unwrap_or(0) / 1000;

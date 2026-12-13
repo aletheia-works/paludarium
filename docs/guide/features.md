@@ -7695,7 +7695,9 @@ kernel.
   takes the listener's filter and its lock, as `sk_clone_lock` copies
   them.
   - The SYN-ACK that answers is the client's filter's to keep: dropped, the
-    client goes on trying. The connection goes on from the sequence numbers
+    client goes on trying. It goes with the listener's `IP_TOS`, or its
+    `IPV6_TCLASS`, and its `SO_PRIORITY` (`tcp_v4_send_synack`,
+    `tcp_v6_send_synack`). The connection goes on from the sequence numbers
     and timestamps of the two.
   - The handshake's last acknowledgement is the listener's again. Dropped,
     the client is connected and the listener has a request (`SYN_RECV` to

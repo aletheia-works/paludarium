@@ -3435,6 +3435,36 @@ static void seg_family(int family) {
         close(m);
         close(c);
     }
+    /* A SYN-ACK goes with its listener's type of service, or traffic
+       class, and priority (tcp_v4_send_synack, tcp_v6_send_synack): once
+       connected, what the client's filter saw last is the SYN-ACK. */
+    struct sockaddr_storage kat;
+    socklen_t klen;
+    int k = tcp_listener(family, &kat, &klen);
+    int tos = 0xb0, priority = 5;
+    /* The type of service first: it sets the priority too. */
+    int set_tos = setsockopt(k, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? 67 : 1, &tos, sizeof tos) ? -errno : 0;
+    int set_priority = setsockopt(k, SOL_SOCKET, SO_PRIORITY, &priority, sizeof priority) ? -errno : 0;
+    say("%s SYN-ACK listener %d %d", f, set_tos, set_priority);
+    for (int headers = 0; headers < 2; headers++) {
+        int m = map(2, 4, headers ? 72 : 64, 1, 0);
+        snprintf(name, sizeof name, "%s %s of a SYN-ACK", f, headers ? "headers" : "fields");
+        c = socket(family, SOCK_STREAM, 0);
+        say("%s attach %d", name, attach(c, headers ? headers_filter(m, 1, 2) : fields_filter(m)));
+        say("%s connect %d", name, connect(c, (struct sockaddr *)&kat, klen) ? -errno : 0);
+        if (headers) {
+            say_headers(name, m, 2, 0, v6);
+        } else {
+            uint32_t v[16] = {0};
+            long r = value0(m, v);
+            say("%s lookup %ld: priority %u", name, r, v[8]);
+        }
+        s = accept(k, NULL, NULL);
+        close(s);
+        close(c);
+        close(m);
+    }
+    close(k);
     /* A locked filter, and what comes whole. */
     seg_pair(family, l, &at, len, &c, &s);
     int lock = 1;

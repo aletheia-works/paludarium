@@ -1421,6 +1421,10 @@ impl Flows {
     /// call runs.
     fn deliver(&mut self) {
         while let Some(mut packet) = self.wire.pop_front() {
+            // While the request waits, the server's side has no socket of
+            // its own yet: the first segment to it, which `opens` it, is the
+            // handshake's last acknowledgement (data with it, maybe), taken
+            // with no regard to its TTL (`tcp_v4_rcv`'s `TCP_NEW_SYN_RECV`).
             let least = packet.to == 0 || !matches!(self.request, Request::Waits { .. });
             if !self.passes(&mut packet, least) || !self.opens(&packet) || self.unheard(&packet) {
                 continue;

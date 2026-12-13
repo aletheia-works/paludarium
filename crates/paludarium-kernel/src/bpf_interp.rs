@@ -70,6 +70,9 @@ const CONTEXT: u64 = 1;
 const MAPS: u64 = 2;
 /// The values the program reached, from this region on.
 const VALUES: u64 = MAPS + 64;
+/// The maps the program reached through maps of maps, from this region
+/// on, below the callees' stacks; a value's region is below it.
+const INNER_MAPS: u64 = REGIONS / 2;
 /// The regions an address can name: the bits between the top byte and the
 /// offset.
 const REGIONS: u64 = 1 << 24;
@@ -313,6 +316,7 @@ struct Machine<'a, 'k> {
     callers: Vec<(usize, [u64; 5])>,
     context: [u8; CONTEXT_WITH_TAIL],
     values: Vec<ValueRef>,
+    inner_maps: Vec<Arc<Map>>,
 }
 
 /// Runs `program` on `packet` and gives `R0` when it exits, which a socket
@@ -371,6 +375,7 @@ pub(crate) fn run_with_cb(
         callers: Vec::new(),
         context,
         values: Vec::new(),
+        inner_maps: Vec::new(),
     };
     m.regs[1] = address(CONTEXT, 0);
     m.regs[10] = address(STACK, STACK_SIZE as u64);
@@ -667,10 +672,27 @@ impl Machine<'_, '_> {
             }
         };
         let region = VALUES + i as u64;
-        if region >= CALLEES {
+        if region >= INNER_MAPS {
             return Err(Fault);
         }
         Ok(address(region, offset))
+    }
+
+    /// The address of `map`, a map a map of maps holds, in a region of its
+    /// own unless the program reached that map before.
+    fn inner_map(&mut self, map: Arc<Map>) -> Result<u64, Fault> {
+        let i = match self.inner_maps.iter().position(|m| Arc::ptr_eq(m, &map)) {
+            Some(i) => i,
+            None => {
+                self.inner_maps.push(map);
+                self.inner_maps.len() - 1
+            }
+        };
+        let region = INNER_MAPS + i as u64;
+        if region >= CALLEES {
+            return Err(Fault);
+        }
+        Ok(address(region, 0))
     }
 
     /// The region `at` is in and the offset, for `len` bytes there.
@@ -713,7 +735,7 @@ impl Machine<'_, '_> {
                 device[at..at + 2].copy_from_slice(&kind.to_le_bytes());
                 out.copy_from_slice(device.get(offset..end).ok_or(Fault)?);
             }
-            r if (VALUES..CALLEES).contains(&r) => {
+            r if (VALUES..INNER_MAPS).contains(&r) => {
                 let value = self.values.get((r - VALUES) as usize).ok_or(Fault)?;
                 value.read(offset, out).map_err(|_| Fault)?;
             }
@@ -738,7 +760,7 @@ impl Machine<'_, '_> {
             CONTEXT if offset >= CB.start && end <= CB.end => {
                 self.context[offset..end].copy_from_slice(bytes)
             }
-            r if (VALUES..CALLEES).contains(&r) => {
+            r if (VALUES..INNER_MAPS).contains(&r) => {
                 let value = self.values.get((r - VALUES) as usize).ok_or(Fault)?;
                 value.write(offset, bytes).map_err(|_| Fault)?;
             }
@@ -815,7 +837,7 @@ impl Machine<'_, '_> {
             let new = change(old).ok_or(Fault)?;
             place.copy_from_slice(&new.to_le_bytes()[..size]);
             old
-        } else if (VALUES..PACKET).contains(&region) {
+        } else if (VALUES..INNER_MAPS).contains(&region) {
             let value = self.values.get((region - VALUES) as usize).ok_or(Fault)?;
             let mut known = true;
             let before = value
@@ -851,18 +873,20 @@ impl Machine<'_, '_> {
         Ok(out)
     }
 
-    /// The map `R1` points at.
+    /// The map `R1` points at: one the program uses, or one a map of
+    /// maps holds.
     fn map(&self) -> Result<Arc<Map>, Fault> {
         let at = self.regs[1];
         let (region, offset) = self.place(at, 0)?;
-        if offset != 0 || !(MAPS..VALUES).contains(&region) {
-            return Err(Fault);
-        }
-        self.program
-            .maps
-            .get((region - MAPS) as usize)
-            .cloned()
-            .ok_or(Fault)
+        let map = match region {
+            _ if offset != 0 => None,
+            r if (MAPS..VALUES).contains(&r) => self.program.maps.get((r - MAPS) as usize),
+            r if (INNER_MAPS..CALLEES).contains(&r) => {
+                self.inner_maps.get((r - INNER_MAPS) as usize)
+            }
+            _ => None,
+        };
+        map.cloned().ok_or(Fault)
     }
 
     /// `R1` is the context.
@@ -882,9 +906,19 @@ impl Machine<'_, '_> {
             func::MAP_LOOKUP_ELEM => {
                 let map = self.map()?;
                 let key = self.bytes(r2, map.meta().key_size as usize)?;
-                match map.prog_lookup(&key) {
-                    Some(value) => self.value(value, 0)?,
-                    None => 0,
+                if matches!(
+                    map.meta().kind,
+                    crate::bpf::TYPE_ARRAY_OF_MAPS | crate::bpf::TYPE_HASH_OF_MAPS
+                ) {
+                    match map.prog_inner(&key) {
+                        Some(inner) => self.inner_map(inner)?,
+                        None => 0,
+                    }
+                } else {
+                    match map.prog_lookup(&key) {
+                        Some(value) => self.value(value, 0)?,
+                        None => 0,
+                    }
                 }
             }
             func::MAP_UPDATE_ELEM => {

@@ -757,8 +757,7 @@ verified.
   so that libbpf and bpftool take the helper as missing): the helpers
   Linux gives a socket filter other than those
   [Features](./features) lists (`bpf_tail_call`, `bpf_perf_event_output`,
-  `bpf_trace_printk`, the ring buffer, spin locks and the rest), lookups
-  in maps of maps,
+  `bpf_trace_printk`, the ring buffer, spin locks and the rest),
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`) and a map's own fields (`struct
   bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,
@@ -850,8 +849,8 @@ verified.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
-  other bytes with no register in them and refuses reads of them
-  ([System calls](./features#system-calls)).
+  other bytes with no register in them and refuses reads of them, which
+  the verifier does not do ([System calls](./features#system-calls)).
   Where master and the test machines' Linux 7.0 decide differently, it
   refuses: master takes a larger stack where its JIT can, makes a number
   of a pointer that any operator is applied to, and takes an exit for

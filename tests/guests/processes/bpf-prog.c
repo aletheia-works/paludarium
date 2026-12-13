@@ -28,8 +28,10 @@
    may write unknown; the stack's so moved given to an atomic operation,
    which is refused, and stored through over a spill, which scrubs the
    slot whole as master does; a queue's, a stack's and a bloom filter's
-   push, pop and peek, and the helpers their types refuse; and the bounds and
-   access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value. Rows of
+   push, pop and peek, and the helpers their types refuse; a lookup in a
+   map of maps, whose result is a map once it is checked for null; and
+   the bounds and access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a
+   value. Rows of
    refusals whose log 7.0 and master print differently give the errno
    alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
@@ -134,7 +136,8 @@
    socket (its owner, also where the network namespace's user namespace
    maps no root and once it does, and a cookie that each run has its own
    of); a queue's, a stack's and a bloom filter's push, pop and peek;
-   cb[] through repeated runs and a map that counts them; a packet in
+   cb[] through repeated runs and a map that counts them; a map of maps'
+   lookup, and one in the map it gives; a packet in
    pages, with data_end and without; a packet and a context copied out to
    memory that ends in an unmapped page; and the checks of the call and of its
    context, in their order. Not printed: the time a run took, and what
@@ -742,6 +745,23 @@ static int case_maps(void) {
     VERDICT("context at an index to a helper", CTX_INDEXED, MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10),
             ADD(3, -8), MOV(4, 4), CALL(26), EXIT());
     VERDICT("context at an index for BPF_LD_ABS", CTX_INDEXED, I(0x20, 0, 0, 0, 0), EXIT());
+    /* A map of maps' lookup, whose result is a map once it is checked
+       for null: looked up in, and before the check read and moved (7.0
+       and master name its type differently). */
+    {
+        int inner = map(2, 4, 8, 1, 0);
+        uint32_t of[32] = {12, 4, 4, 2, 0, (uint32_t)inner};
+        int outer = (int)bpf(0, of, sizeof of);
+        say("map of maps %d", inner > 0 && outer > 0);
+        LOAD_MAPS("lookup in a map a map of maps holds", KEY4(outer), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(1, 0),
+                  MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), LDX_DW(0, 0, 0), EXIT());
+        VERDICT("map of maps result read before its null check", KEY4(outer), CALL(LOOKUP), LDX_W(0, 0, 0),
+                EXIT());
+        VERDICT("map of maps result moved before its null check", KEY4(outer), CALL(LOOKUP), ADD(0, 8),
+                MOV(0, 0), EXIT());
+        close(outer);
+        close(inner);
+    }
 #undef VERDICT
 #undef VALUE_AT
 #undef CTX_INDEXED
@@ -3888,6 +3908,30 @@ static int case_testrun(void) {
     uint64_t runs = 0;
     r = value0(rm, &runs);
     say("runs lookup %ld %llu", r, (unsigned long long)runs);
+    /* A map of maps gives the map at a key, whose value the program then
+       writes, and null at a key with none. */
+    {
+        int inner = map(2, 4, 8, 1, 0);
+        uint32_t of[32] = {12, 4, 4, 2, 0, (uint32_t)inner};
+        int outer = (int)bpf(0, of, sizeof of);
+        uint32_t key = 0, held = (uint32_t)inner;
+        uint64_t u[4] = {(uint32_t)outer, (uintptr_t)&key, (uintptr_t)&held, 0};
+        say("map of maps %d update %ld", inner > 0 && outer > 0, bpf(2, u, sizeof u));
+#define WRITE_INNER(k)                                                                                  \
+    ST_W(10, -4, k), LD_MAP(1, outer), MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), JEQ(0, 0, 8), MOV_REG(1, 0), \
+        ST_W(10, -8, 0), MOV_REG(2, 10), ADD(2, -8), CALL(LOOKUP), ST_DW(0, 0, 41), MOV(0, 1), EXIT(),   \
+        MOV(0, 7), EXIT()
+        t = run_of(PROGRAM(WRITE_INNER(0)), 64);
+        test_run("map of maps write", &t);
+        uint64_t written = 0;
+        r = value0(inner, &written);
+        say("map of maps value %ld %llu", r, (unsigned long long)written);
+        t = run_of(PROGRAM(WRITE_INNER(1)), 64);
+        test_run("map of maps key with none", &t);
+#undef WRITE_INNER
+        close(outer);
+        close(inner);
+    }
 
     /* A packet in pages past its linear part, a page less the headroom and
        tailroom Linux keeps. */

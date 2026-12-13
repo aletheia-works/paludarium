@@ -7402,7 +7402,12 @@ kernel.
   arguments, a helper the map's type does not take is "cannot pass
   map_type %d into func %s#%d" (`EINVAL`): pop takes a queue or a stack,
   push and peek a bloom filter too, and a map of maps takes only the
-  lookup. A queue's, a stack's or a bloom filter's key has no bytes, so
+  lookup, which gives the map at the key or null. Once a comparison with
+  0 tells it is not null, the result is a map like the map of maps' inner
+  map (`inner_map_meta`: its type, sizes and flags), which the map helpers
+  take as any map; before that, reading through it or adding to it is
+  refused with its type named `map_ptr_or_null`, as master names it (the
+  v7.0 tag names it `map_value_or_null`). A queue's, a stack's or a bloom filter's key has no bytes, so
   its lookup, update or delete is "invalid zero-sized read" (`EACCES`)
   before that. A lookup's result may be null: nothing may be read or
   written through it, nor added to it, until a 64-bit `BPF_JEQ` or `BPF_JNE` compares it with 0, which
@@ -7482,7 +7487,7 @@ kernel.
   test machines' Linux (Ubuntu's 7.0, which has master's fix) do, unless
   it stores 0 over a spill of 0, which keeps the spill. The v7.0 tag
   leaves the spill's bytes the store cannot reach as they were, with no
-  register in them, and refuses reads of them.
+  register in them, and refuses reads of them; the verifier does not.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks

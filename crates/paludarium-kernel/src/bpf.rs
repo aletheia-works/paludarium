@@ -402,6 +402,8 @@ struct Template {
     value_size: u32,
     max_entries: u32,
     flags: u32,
+    /// An array's `bypass_spec_v1`, which only an array's meta copies.
+    bypass_spec: bool,
 }
 
 impl Template {
@@ -412,6 +414,7 @@ impl Template {
             value_size: map.value_size,
             max_entries: map.max_entries,
             flags: map.flags,
+            bypass_spec: map.bypass_spec && map.kind == TYPE_ARRAY,
         }
     }
     /// The template type's `map_meta_equal`: `bpf_map_meta_equal`'s type,
@@ -1237,6 +1240,14 @@ pub(crate) fn program_map(
         flags: map.flags,
         exclusive: map.exclusive,
         bypass_spec: map.bypass_spec,
+        inner: map.inner.map(|t| crate::bpf_verifier::InnerShape {
+            kind: t.kind,
+            key_size: t.key_size,
+            value_size: t.value_size,
+            max_entries: t.max_entries,
+            flags: t.flags,
+            bypass_spec: t.bypass_spec,
+        }),
     };
     Ok((map, shape))
 }
@@ -1811,10 +1822,6 @@ pub(crate) struct Meta {
 /// are `EINVAL` here. The verifier also makes every key and value the
 /// map's size; one that is not is `EFAULT` (none for a lookup), so that a
 /// mistake there fails the call rather than the emulator.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "BPF programs call them once they run")
-)]
 impl Map {
     pub(crate) fn meta(&self) -> Meta {
         Meta {

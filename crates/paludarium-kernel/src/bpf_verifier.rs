@@ -283,6 +283,55 @@ pub(crate) struct MapShape {
     /// `bypass_spec_v1`: made by a loader with `CAP_PERFMON`, so an
     /// array's inlined lookup has no index mask.
     pub(crate) bypass_spec: bool,
+    /// A map of maps' `inner_map_meta`: what the maps it holds are like.
+    pub(crate) inner: Option<InnerShape>,
+}
+
+/// A map of maps' `inner_map_meta`, as `bpf_map_meta_alloc` copies it
+/// from the map of `inner_map_fd`: its type, sizes and flags, and for an
+/// array `bypass_spec_v1` too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InnerShape {
+    pub(crate) kind: u32,
+    pub(crate) key_size: u32,
+    pub(crate) value_size: u32,
+    pub(crate) max_entries: u32,
+    pub(crate) flags: u32,
+    pub(crate) bypass_spec: bool,
+}
+
+/// The index past `used_maps` from which a map's index stands for the
+/// `inner_map_meta` of the map that many below it: the map a lookup in a
+/// map of maps gives.
+const INNER: u8 = MAX_USED_MAPS as u8;
+
+/// The bit of a lookup's result ([`Ptr::MaybeNull`]) that makes it a map
+/// of maps', which is the map of the index in the other bits once it is
+/// not null.
+const MAP_OF_MAPS: u8 = 0x80;
+
+/// The shape of the map of index `map`: one of `maps`, or the
+/// `inner_map_meta` of one ([`INNER`]).
+fn shape_of(maps: &[MapShape], map: u8) -> MapShape {
+    if map < INNER {
+        return maps[usize::from(map)];
+    }
+    let outer = maps[usize::from(map - INNER)];
+    // Only a map of maps' lookup gives such an index.
+    let Some(inner) = outer.inner else {
+        return outer;
+    };
+    MapShape {
+        id: outer.id,
+        kind: inner.kind,
+        key_size: inner.key_size,
+        value_size: inner.value_size,
+        max_entries: inner.max_entries,
+        flags: inner.flags,
+        exclusive: false,
+        bypass_spec: inner.bypass_spec,
+        inner: None,
+    }
 }
 
 /// `__bpf_map_get` of a descriptor: the map's shape, or `EBADF` for no
@@ -1152,7 +1201,8 @@ enum Ptr {
     /// (`frameno`, 0 the main program's), at the register's fixed offset
     /// plus a variable one, as [`Ptr::Value`]'s.
     Stack(u8, Scalar),
-    /// `CONST_PTR_TO_MAP`, the map of an index into `used_maps`.
+    /// `CONST_PTR_TO_MAP`, the map of an index into `used_maps`, or from
+    /// [`INNER`] on the `inner_map_meta` of one.
     Map(u8),
     /// `PTR_TO_MAP_VALUE`, into a value of the map, at the register's
     /// fixed offset plus a variable one (`var_off` and the bounds), which
@@ -1160,7 +1210,9 @@ enum Ptr {
     /// none did).
     Value(u8, Scalar),
     /// `PTR_TO_MAP_VALUE | PTR_MAYBE_NULL`, a lookup's result before the
-    /// program compares it with 0, with the ID every copy of it shares.
+    /// program compares it with 0, with the ID every copy of it shares; with
+    /// [`MAP_OF_MAPS`], a map of maps' lookup's,
+    /// `CONST_PTR_TO_MAP | PTR_MAYBE_NULL` of the map of the other bits.
     MaybeNull(u8, u32),
 }
 
@@ -1172,7 +1224,17 @@ impl Ptr {
             Ptr::Stack(..) => "fp",
             Ptr::Map(_) => "map_ptr",
             Ptr::Value(..) => "map_value",
+            Ptr::MaybeNull(map, _) if map & MAP_OF_MAPS != 0 => "map_ptr_or_null",
             Ptr::MaybeNull(..) => "map_value_or_null",
+        }
+    }
+    /// `mark_ptr_not_null_reg` of a lookup's result of `map`: a pointer to
+    /// a value, or to the map a map of maps holds.
+    fn not_null(map: u8) -> Ptr {
+        if map & MAP_OF_MAPS != 0 {
+            Ptr::Map(map & !MAP_OF_MAPS)
+        } else {
+            Ptr::Value(map, FIXED)
         }
     }
 }
@@ -1471,7 +1533,7 @@ impl State {
                 *reg = if null {
                     value(0)
                 } else {
-                    Reg::Ptr(Ptr::Value(map, FIXED), 0)
+                    Reg::Ptr(Ptr::not_null(map), 0)
                 };
             }
         };
@@ -1785,7 +1847,7 @@ impl Walk {
                             let s = if on_target { &mut other } else { &mut state };
                             let reg = &mut s.regs[usize::from(r)];
                             if let Reg::Ptr(Ptr::MaybeNull(map, _), base) = *reg {
-                                *reg = Reg::Ptr(Ptr::Value(map, FIXED), base);
+                                *reg = Reg::Ptr(Ptr::not_null(map), base);
                             }
                         }
                     }
@@ -2241,7 +2303,7 @@ impl Walk {
         bytes: i64,
         write: bool,
     ) -> Checked<()> {
-        let shape = self.maps[usize::from(map)];
+        let shape = shape_of(&self.maps, map);
         let size = i64::from(shape.value_size);
         if write && shape.flags & F_RDONLY_PROG != 0 {
             return refuse(
@@ -2415,11 +2477,8 @@ impl Walk {
     /// check refuses before `check_map_func_compatibility` would.
     fn map_helper(&mut self, s: &mut State, id: i32) -> Checked<Reg> {
         let map = Self::map_arg(s)?;
-        let shape = self.maps[usize::from(map)];
+        let shape = shape_of(&self.maps, map);
         let of_maps = matches!(shape.kind, map_type::ARRAY_OF_MAPS | map_type::HASH_OF_MAPS);
-        if of_maps && id == func::MAP_LOOKUP_ELEM {
-            return gap("lookups in maps of maps");
-        }
         // ARG_PTR_TO_MAP_KEY, and ARG_PTR_TO_MAP_VALUE and ARG_ANYTHING.
         self.helper_read(s, 2, shape.key_size)?;
         // can_elide_value_nullness: an array's (no per-CPU ones here), but
@@ -2443,7 +2502,7 @@ impl Walk {
         }
         // check_map_func_compatibility: a map of maps' only helper here is
         // the lookup.
-        if of_maps {
+        if of_maps && id != func::MAP_LOOKUP_ELEM {
             return incompatible(shape.kind, id);
         }
         Ok(if id == func::MAP_LOOKUP_ELEM {
@@ -2456,6 +2515,18 @@ impl Walk {
                     }
                 })
                 .or_insert(Some(map));
+            // A map of maps' gives the map at the key, or null: master's
+            // CONST_PTR_TO_MAP | PTR_MAYBE_NULL of its inner_map_meta
+            // (refine_map_lookup_value), where 7.0 keeps
+            // PTR_TO_MAP_VALUE_OR_NULL until the null check makes it the
+            // same map; as in bpf, it does as master.
+            if of_maps {
+                self.ids += 1;
+                return Ok(Reg::Ptr(
+                    Ptr::MaybeNull((map + INNER) | MAP_OF_MAPS, self.ids),
+                    0,
+                ));
+            }
             // An element of a key in range is there.
             if key.is_some_and(|key| (0..i64::from(shape.max_entries)).contains(&(key as i64))) {
                 return Ok(Reg::Ptr(Ptr::Value(map, FIXED), 0));
@@ -2477,7 +2548,7 @@ impl Walk {
     /// and peek a bloom filter's too.
     fn queue_helper(&mut self, s: &mut State, id: i32) -> Checked<()> {
         let map = Self::map_arg(s)?;
-        let shape = self.maps[usize::from(map)];
+        let shape = shape_of(&self.maps, map);
         let bytes = i64::from(shape.value_size);
         let written = if id == func::MAP_PUSH_ELEM {
             self.helper_read(s, 2, shape.value_size)?;
@@ -4009,7 +4080,8 @@ mod tests {
     /// value with 4-byte keys, 4 a hash with 8-byte keys and values, 5 a
     /// read-only array, 6 a queue, 8 a bloom filter of 4-byte values, 10 an
     /// array of four, 11 the same with `BPF_F_INNER_MAP`, 12 an array of
-    /// maps; any other is no map.
+    /// maps of arrays like 10, 13 a hash of maps of read-only hashes like
+    /// 4; any other is no map.
     fn maps(fd: i32) -> Result<MapShape, Errno> {
         let shape = |id, kind, key_size, value_size, max_entries, flags| MapShape {
             id,
@@ -4020,6 +4092,18 @@ mod tests {
             flags,
             exclusive: false,
             bypass_spec: kind == map_type::ARRAY,
+            inner: None,
+        };
+        let of = |shape: MapShape, inner: MapShape| MapShape {
+            inner: Some(InnerShape {
+                kind: inner.kind,
+                key_size: inner.key_size,
+                value_size: inner.value_size,
+                max_entries: inner.max_entries,
+                flags: inner.flags,
+                bypass_spec: inner.bypass_spec,
+            }),
+            ..shape
         };
         match fd {
             3 => Ok(shape(30, map_type::ARRAY, 4, 8, 1, 0)),
@@ -4029,7 +4113,14 @@ mod tests {
             8 => Ok(shape(80, map_type::BLOOM_FILTER, 0, 4, 8, 0)),
             10 => Ok(shape(100, map_type::ARRAY, 4, 8, 4, 0)),
             11 => Ok(shape(110, map_type::ARRAY, 4, 8, 4, F_INNER_MAP)),
-            12 => Ok(shape(120, map_type::ARRAY_OF_MAPS, 4, 4, 2, 0)),
+            12 => Ok(of(
+                shape(120, map_type::ARRAY_OF_MAPS, 4, 4, 2, 0),
+                shape(0, map_type::ARRAY, 4, 8, 4, 0),
+            )),
+            13 => Ok(of(
+                shape(130, map_type::HASH_OF_MAPS, 4, 4, 2, 0),
+                shape(0, map_type::HASH, 8, 8, 16, F_RDONLY_PROG),
+            )),
             7 => Err(Errno::EINVAL),
             _ => Err(Errno::EBADF),
         }
@@ -6171,8 +6262,79 @@ mod tests {
         ]);
         // The context's socket.
         gap(&[ldx(0x18, 0, 1, 168), exit()]);
-        // A lookup in a map of maps.
-        gap(&[lookup(12), vec![exit()]].concat());
+        // The fields of a map a map of maps holds.
+        gap(&[
+            lookup(12),
+            vec![
+                i(0x15, 0, 0, 1, 0),
+                ldx(size::W, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ]
+        .concat());
+    }
+
+    #[test]
+    fn a_map_of_maps_lookup_gives_a_map_of_its_inner_map_s_shape() {
+        let eacces = |line: &str| (EACCES, line.to_string());
+        // `then` after a lookup in the map of maps `fd` and its null
+        // check, with R1 the map it gave and R2 fp-16, where 8 bytes of 0
+        // are: a 4-byte spill of 0, which an array's key may be, over a
+        // store of 0.
+        let inner = |fd: i32, then: &[Insn]| {
+            let mut p = vec![i(0x62, 10, 0, -12, 0), i(0x62, 10, 0, -16, 0)];
+            p.extend(lookup(fd));
+            p.extend([
+                i(0x15, 0, 0, then.len() as i16 + 3, 0),
+                mov_reg(1, 0),
+                mov_reg(2, 10),
+            ]);
+            p.extend_from_slice(&[&[i(0x07, 2, 0, 0, -16)], then].concat());
+            p.extend([mov(0, 0), exit()]);
+            p
+        };
+        // An array's lookup of a key in range gives its value, as the
+        // array of maps holds arrays of four 8-byte values.
+        let array = inner(12, &[call(1), ldx(size::DW, 0, 0, 0)]);
+        let v = verify(&array, Options::default()).unwrap();
+        // array_of_map_gen_lookup with the index mask (11 for the call),
+        // and array_map_gen_lookup without (7).
+        assert_eq!(v.len, array.len() + 10 + 6);
+        // A hash's may be null, and the hash of maps holds read-only ones.
+        assert_eq!(
+            refused(&inner(13, &[call(1), ldx(size::DW, 0, 0, 0)])),
+            eacces("R0 invalid mem access 'map_value_or_null'")
+        );
+        ok(&inner(13, &[call(1)]));
+        assert_eq!(
+            refused(&inner(13, &[mov_reg(3, 2), mov(4, 0), call(2)])),
+            eacces("write into map forbidden")
+        );
+        // Before its null check, the result is no map, nor moved.
+        let unchecked = |then: &[Insn]| [lookup(12), then.to_vec(), vec![exit()]].concat();
+        assert_eq!(
+            refused(&unchecked(&[ldx(size::W, 0, 0, 0)])),
+            eacces("R0 invalid mem access 'map_ptr_or_null'")
+        );
+        assert_eq!(
+            refused(&unchecked(&[i(0x07, 0, 0, 0, 8)])),
+            eacces("R0 pointer arithmetic on map_ptr_or_null prohibited, null-check it first")
+        );
+        assert_eq!(
+            refused(&unchecked(&[
+                mov_reg(1, 0),
+                mov_reg(2, 10),
+                i(0x07, 2, 0, 0, -4),
+                call(1)
+            ])),
+            eacces("R1 type=map_ptr_or_null expected=map_ptr")
+        );
+        // After it, the map is no number.
+        assert_eq!(
+            refused(&inner(12, &[i(0x07, 1, 0, 0, 8)])),
+            eacces("R1 pointer arithmetic on map_ptr prohibited")
+        );
     }
 
     #[test]
@@ -8089,22 +8251,31 @@ mod tests {
             1,
             &[i(0x07, 6, 0, 0, 4), ldx(size::B, 0, 6, 0)],
         ));
-        // A spill of 0 keeps the bytes 0 is stored over, but not a narrower
-        // one with a byte past it written.
+        // A spill of 0 keeps the bytes 0 is stored over, so a fill of it is
+        // 0 still, which a value's pointer may be moved by; a narrower one
+        // with a byte past it written is scrubbed, and its fill is no
+        // number the verifier knows.
+        let moved_by = |width: u8| {
+            [
+                fill(width, -16),
+                i(0x18, 1, 2, 0, 3),
+                i(0, 0, 0, 0, 0),
+                i(0x0f, 1, 0, 0, 0),
+                ldx(size::DW, 0, 1, 0),
+            ]
+        };
         ok(&over(
             i(0x7a, 10, 0, -16, 0),
             -16,
             7,
             0,
-            &[fill(size::DW, -16)],
+            &moved_by(size::DW),
         ));
-        ok(&over(
-            i(0x62, 10, 0, -16, 0),
-            -16,
-            7,
-            0,
-            &[fill(size::W, -16)],
-        ));
+        ok(&over(i(0x62, 10, 0, -16, 0), -16, 3, 0, &moved_by(size::W)));
+        assert_eq!(
+            refused(&over(i(0x62, 10, 0, -16, 0), -16, 7, 0, &moved_by(size::W))).0,
+            EACCES
+        );
     }
 
     #[test]

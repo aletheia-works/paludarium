@@ -27,7 +27,8 @@
 //! A rewrite whose jumps no longer reach in 16 bits is `ENOMEM`, with
 //! the original instruction's index in the log (`bpf_patch_insn_data`).
 use super::{
-    Checked, F_INNER_MAP, Insn, MapShape, alu, class, def32, func, jmp, map_type, mode, size,
+    Checked, F_INNER_MAP, Insn, MapShape, alu, class, def32, func, jmp, map_type, mode, shape_of,
+    size,
 };
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
@@ -204,7 +205,7 @@ fn misc_fixup(f: &Facts<'_>, i: usize) -> Option<usize> {
         class::JMP if insn.op() == jmp::CALL && insn.src == 0 => match insn.imm {
             func::GET_SMP_PROCESSOR_ID => Some(3),
             func::MAP_LOOKUP_ELEM => {
-                let map = &f.maps[usize::from(f.lookups.get(&i).copied().flatten()?)];
+                let map = shape_of(f.maps, f.lookups.get(&i).copied().flatten()?);
                 match map.kind {
                     // array_map_gen_lookup, which an inner map has none of.
                     map_type::ARRAY if map.flags & F_INNER_MAP == 0 => {
@@ -213,6 +214,9 @@ fn misc_fixup(f: &Facts<'_>, i: usize) -> Option<usize> {
                     // htab_map_gen_lookup, htab_lru_map_gen_lookup.
                     map_type::HASH => Some(3),
                     map_type::LRU_HASH => Some(6),
+                    // array_of_map_gen_lookup, htab_of_map_gen_lookup.
+                    map_type::ARRAY_OF_MAPS => Some(if map.bypass_spec { 10 } else { 11 }),
+                    map_type::HASH_OF_MAPS => Some(4),
                     _ => None,
                 }
             }

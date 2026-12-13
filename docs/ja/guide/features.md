@@ -6283,14 +6283,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   どのレジスタにも入らないので、アラインメントと範囲の検査を通った後に断ります（"variable offset
   stack pointer cannot be passed into helper function; var_off=%s off=%d size=%d"、
   `EACCES`）。オフセットは 7.0 と同じく固定部分と命令のオフセットの和です。master は固定部分を
-  `var_off` に含め、その後に行を足します。そうしたポインタでスピルの上に書くと、0 のスピルに
-  0 を書くとき以外は、スピルしたレジスタがなくなります。7.0 はストアの届かないスピルのバイトを
-  レジスタのないまま残し、スロットの最も低いバイトがそれである間はそのスロットのフィルを
-  （"invalid size of register fill"、`EACCES`）、そうでなければそれらのバイトの読み出しを
-  （"invalid read from stack off %d+%d size %d"。ヘルパーやオフセットの決まらない読み出しでは
-  "invalid read from stack R%d off %d+%d size %d" か "var_off %s+%d size %d"。`EACCES`）
-  断ります。master はスロット全体を知らないバイトにし（0 も含めて）、それらの読み出しを
-  受け入れます。検証器は 7.0 と同じく断り、master と同じく 0 を忘れます。
+  `var_off` に含め、その後に行を足します。そうしたポインタでスピルの上に書くと、master や
+  テストのマシンの Linux（master の修正が入った Ubuntu の 7.0）と同じく、スロット全体を
+  プログラムの知らないバイトにします（0 も含めて）。0 のスピルに 0 を書くときはスピルが
+  残ります。v7.0 のタグは、ストアの届かないスピルのバイトをレジスタのないまま残し、それらの
+  読み出しを断ります。
 
 - `BPF_ATOMIC` の読み出し・変更・書き込みの演算は、スタックかマップの値の 4 バイトか
   8 バイトを一度に変えます。確かめ方は Linux の `check_atomic` と同じです。加算、OR、AND、

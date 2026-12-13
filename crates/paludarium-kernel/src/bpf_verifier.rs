@@ -1216,9 +1216,7 @@ fn reg_name(reg: Reg) -> &'static str {
 /// which a store of 0 that is no spill makes: byte `i` is the one `i + 1`
 /// below the slot's top. A narrower spill keeps the register's whole value,
 /// as Linux does, and is one of its copies (`link`) when the value fits in
-/// it. A husk is what 7.0 leaves of a spill that a store at a variable
-/// offset writes over: the `STACK_SPILL` bytes it did not write, with no
-/// register in them, which a read may not take ([`stack_write_var`]).
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Bytes(u8),
@@ -1228,10 +1226,6 @@ enum Slot {
         size: u8,
         zeros: u8,
         link: Link,
-    },
-    Husk {
-        spilled: u8,
-        zeros: u8,
     },
 }
 
@@ -1244,13 +1238,12 @@ impl Slot {
             Slot::Bytes(_) => 0,
             Slot::Spill(_) => 0xff,
             Slot::Narrow { size, .. } => spill_bytes(size),
-            Slot::Husk { spilled, .. } => spilled,
         }
     }
     /// The bytes that are `STACK_ZERO`.
     fn zeros(self) -> u8 {
         match self {
-            Slot::Bytes(zeros) | Slot::Narrow { zeros, .. } | Slot::Husk { zeros, .. } => zeros,
+            Slot::Bytes(zeros) | Slot::Narrow { zeros, .. } => zeros,
             Slot::Spill(_) => 0,
         }
     }
@@ -1261,20 +1254,6 @@ impl Slot {
 fn spill_bytes(size: u8) -> u8 {
     (0xff_u16 << (8 - size)) as u8
 }
-
-/// A slot of the `STACK_SPILL` bytes `spilled` with no register in them,
-/// and bytes otherwise: bytes alone if none are left.
-fn husk(spilled: u8, zeros: u8) -> Slot {
-    if spilled == 0 {
-        Slot::Bytes(zeros)
-    } else {
-        Slot::Husk { spilled, zeros }
-    }
-}
-
-/// `slot_type[7]`, the byte at a slot's lowest address, whose
-/// `STACK_SPILL` makes the slot a spill's (`is_spilled_reg`).
-const SLOT_BOTTOM: u8 = 0x80;
 
 /// The bit of the byte at `at` in its slot's `slot_type`.
 fn slot_byte(at: i64) -> u8 {
@@ -2107,10 +2086,7 @@ impl Walk {
                         stack_write_var(stack, least, end, value);
                         Ok(Reg::NotInit)
                     }
-                    None => {
-                        husk_read(stack, ptr, least, end, bytes, Some(var))?;
-                        Ok(stack_read_var(stack, least, end))
-                    }
+                    None => Ok(stack_read_var(stack, least, end)),
                 }
             }
             Reg::Ptr(Ptr::Stack(frame, var), base) => {
@@ -2332,9 +2308,8 @@ impl Walk {
             // bytes it never wrote, and spills, at any offset the pointer
             // may have.
             Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
-                let (least, end) = var_stack_bounds(r, var, i64::from(base), bytes, false)?;
-                let (stack, subprog) = s.stack_of(frame);
-                husk_read(stack, r, least, end, bytes, Some(var))?;
+                let (least, _) = var_stack_bounds(r, var, i64::from(base), bytes, false)?;
+                let subprog = s.stack_of(frame).1;
                 self.deepen(subprog, -least);
                 Ok(())
             }
@@ -2352,8 +2327,7 @@ impl Walk {
                         format!("invalid read from stack R{r} off={base} size={bytes}"),
                     );
                 }
-                let (stack, subprog) = s.stack_of(frame);
-                husk_read(stack, r, base, base + bytes, bytes, None)?;
+                let subprog = s.stack_of(frame).1;
                 self.deepen(subprog, -base);
                 Ok(())
             }
@@ -2541,7 +2515,6 @@ impl Walk {
             Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
                 let (least, end) = var_stack_bounds(r, var, i64::from(base), bytes, true)?;
                 let (stack, subprog) = s.stack_of(frame);
-                husk_read(stack, r, least, end, bytes, Some(var))?;
                 self.deepen(subprog, -least);
                 stack_clobber(stack, least, end);
                 Ok(None)
@@ -3018,19 +2991,12 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
         Store::Imm(imm) if aligned => spill(Scalar::exact(i64::from(imm) as u64), Link::NONE),
         _ => {
             // A spill is scrubbed whole (scrub_spilled_slot: its STACK_ZERO
-            // bytes too), then the bytes stored are marked. 7.0 scrubs only
-            // a slot whose lowest byte is STACK_SPILL (is_stack_slot_special),
-            // so a husk's other bytes stay as they are.
+            // bytes too), then the bytes stored are marked.
+            let kept = if old.spilled() != 0 { 0 } else { old.zeros() };
             let marked = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
             let zero =
                 matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
-            let mark = |kept: u8| if zero { kept | marked } else { kept & !marked };
-            match old {
-                Slot::Husk { spilled, zeros } if spilled & SLOT_BOTTOM == 0 => {
-                    husk(spilled & !marked, mark(zeros))
-                }
-                _ => Slot::Bytes(mark(if old.spilled() != 0 { 0 } else { old.zeros() })),
-            }
+            Slot::Bytes(if zero { kept | marked } else { kept & !marked })
         }
     };
     stack[slot] = stored;
@@ -3135,7 +3101,7 @@ fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
         let slot = &mut stack[((-at - 1) / 8) as usize];
         *slot = match *slot {
             Slot::Bytes(zeros) => Slot::Bytes(zeros & !slot_byte(at)),
-            Slot::Spill(_) | Slot::Narrow { .. } | Slot::Husk { .. } => Slot::Bytes(0),
+            Slot::Spill(_) | Slot::Narrow { .. } => Slot::Bytes(0),
         };
     }
 }
@@ -3144,12 +3110,10 @@ fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
 /// which the store may write, for a privileged loader, which may write
 /// over bytes never written and spills. Each is left a byte the program
 /// does not know (`STACK_MISC`), or one of 0 if it was and the store
-/// writes 0; a spill of 0 keeps the bytes of it 0 is written over. A
-/// spill written over otherwise loses its register: 7.0 leaves the
-/// spill's bytes the store does not reach `STACK_SPILL` (a husk), where
-/// master scrubs the slot whole, its `STACK_ZERO` bytes too. As where the
-/// two decide differently, it keeps 7.0's husk, which a read may not
-/// take, and master's lost zeros.
+/// writes 0. A spill of 0 keeps the bytes of it 0 is written over; a spill
+/// written over otherwise is scrubbed whole first, its `STACK_ZERO` bytes
+/// too, as master and the runners' kernel (Ubuntu's 7.0) do. The v7.0 tag
+/// leaves its other bytes `STACK_SPILL` with no register in them.
 fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
     let zero = matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
     for at in least..end {
@@ -3159,49 +3123,11 @@ fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
             Slot::Spill(Reg::Scalar(v, _)) | Slot::Narrow { value: v, .. } => v.known() == Some(0),
             _ => false,
         };
-        let marked = |zeros: u8| if zero { zeros } else { zeros & !byte };
         *slot = match *slot {
-            Slot::Bytes(zeros) => Slot::Bytes(marked(zeros)),
-            Slot::Husk { spilled, zeros } => husk(spilled & !byte, marked(zeros)),
+            Slot::Bytes(zeros) => Slot::Bytes(if zero { zeros } else { zeros & !byte }),
             old if zero && spill_of_zero && old.spilled() & byte != 0 => old,
-            old => husk(old.spilled() & !byte, 0),
+            _ => Slot::Bytes(0),
         };
-    }
-}
-
-/// `check_stack_range_initialized` of the bytes from `least` to `end`,
-/// which a read of `bytes` through the pointer in `r` (moved by `var`, if
-/// the verifier does not know it) may take: 7.0 takes a byte of a husk
-/// only while the slot's lowest byte is `STACK_SPILL` (`is_spilled_reg`),
-/// and master takes it as it scrubbed it.
-fn husk_read(
-    stack: &Stack,
-    r: u8,
-    least: i64,
-    end: i64,
-    bytes: i64,
-    var: Option<Scalar>,
-) -> Checked<()> {
-    let taken = |at: i64| match stack[((-at - 1) / 8) as usize] {
-        Slot::Husk { spilled, .. } => spilled & SLOT_BOTTOM != 0 || spilled & slot_byte(at) == 0,
-        _ => true,
-    };
-    match (least..end).find(|&at| !taken(at)) {
-        None => Ok(()),
-        Some(at) => refuse(
-            EACCES,
-            match var {
-                Some(var) => format!(
-                    "invalid read from stack R{r} var_off {}+{} size {bytes}",
-                    tnum(var),
-                    at - least
-                ),
-                None => format!(
-                    "invalid read from stack R{r} off {least}+{} size {bytes}",
-                    at - least
-                ),
-            },
-        ),
     }
 }
 
@@ -3238,20 +3164,6 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
     let known = |known: bool| Ok(if known { value(0) } else { UNKNOWN });
     let held = match slot {
         Slot::Bytes(zeros) => return known(zeros & read == read),
-        // A husk is no spill of a scalar: 7.0 refuses a fill of it, and
-        // its bytes otherwise.
-        Slot::Husk { spilled, .. } if spilled & SLOT_BOTTOM != 0 => {
-            return refuse(EACCES, "invalid size of register fill");
-        }
-        Slot::Husk { spilled, zeros } => {
-            if let Some(i) = (0..bytes).find(|i| spilled & slot_byte(at + i) != 0) {
-                return refuse(
-                    EACCES,
-                    format!("invalid read from stack off {at}+{i} size {bytes}"),
-                );
-            }
-            return known(zeros & read == read);
-        }
         Slot::Spill(reg @ Reg::Ptr(..)) => {
             if bytes != 8 {
                 return refuse(EACCES, "invalid size of register fill");
@@ -8162,60 +8074,20 @@ mod tests {
         };
         let pointer = i(0x7b, 10, 6, -16, 0);
         let fill = |width: u8, off: i16| ldx(width, 0, 10, off);
-        // Over the whole slot, every byte is one the program does not know.
-        ok(&over(pointer, -16, 7, 1, &[fill(size::DW, -16)]));
-        // Over its lowest bytes, 7.0 leaves the others STACK_SPILL with no
-        // register: a read may take the bytes written, and not those.
-        ok(&over(pointer, -16, 3, 1, &[fill(size::W, -16)]));
-        assert_eq!(
-            refused(&over(pointer, -16, 3, 1, &[fill(size::DW, -16)])),
-            eacces("invalid read from stack off -16+4 size 8")
-        );
-        assert_eq!(
-            refused(&over(pointer, -16, 3, 1, &[fill(size::W, -12)])),
-            eacces("invalid read from stack off -12+0 size 4")
-        );
-        assert_eq!(
-            refused(&over(
-                pointer,
-                -16,
-                3,
-                1,
-                &[i(0x07, 6, 0, 0, 4), ldx(size::B, 0, 6, 0)]
-            )),
-            eacces("invalid read from stack R6 var_off (0x0; 0x3)+0 size 1")
-        );
-        // A store of bytes there leaves the rest as they are.
-        assert_eq!(
-            refused(&over(
-                pointer,
-                -16,
-                3,
-                1,
-                &[i(0x72, 10, 0, -11, 0), fill(size::W, -12)]
-            )),
-            eacces("invalid read from stack off -12+0 size 4")
-        );
-        // Over its highest bytes, the slot's lowest byte is STACK_SPILL
-        // still: a fill of it is refused, and a read at an index takes it.
-        assert_eq!(
-            refused(&over(pointer, -12, 3, 1, &[fill(size::W, -16)])),
-            eacces("invalid size of register fill")
-        );
+        // A spill written over is scrubbed whole, as master and the
+        // runners' kernel do: every byte of it is one the program does not
+        // know, whichever bytes the store reaches.
+        for (fixed, mask) in [(-16, 7), (-16, 3), (-12, 3)] {
+            for then in [fill(size::DW, -16), fill(size::W, -16), fill(size::W, -12)] {
+                ok(&over(pointer, fixed, mask, 1, &[then]));
+            }
+        }
         ok(&over(
             pointer,
-            -12,
+            -16,
             3,
             1,
-            &[i(0x07, 6, 0, 0, -4), ldx(size::B, 0, 6, 0)],
-        ));
-        // A store of bytes there scrubs the slot whole.
-        ok(&over(
-            pointer,
-            -12,
-            3,
-            1,
-            &[i(0x72, 10, 0, -15, 0), fill(size::DW, -16)],
+            &[i(0x07, 6, 0, 0, 4), ldx(size::B, 0, 6, 0)],
         ));
         // A spill of 0 keeps the bytes 0 is stored over, but not a narrower
         // one with a byte past it written.
@@ -8226,26 +8098,13 @@ mod tests {
             0,
             &[fill(size::DW, -16)],
         ));
-        assert_eq!(
-            refused(&over(
-                i(0x7a, 10, 0, -16, 1),
-                -16,
-                3,
-                0,
-                &[fill(size::DW, -16)]
-            )),
-            eacces("invalid read from stack off -16+4 size 8")
-        );
-        assert_eq!(
-            refused(&over(
-                i(0x62, 10, 0, -16, 0),
-                -16,
-                7,
-                0,
-                &[fill(size::W, -16)]
-            )),
-            eacces("invalid size of register fill")
-        );
+        ok(&over(
+            i(0x62, 10, 0, -16, 0),
+            -16,
+            7,
+            0,
+            &[fill(size::W, -16)],
+        ));
     }
 
     #[test]

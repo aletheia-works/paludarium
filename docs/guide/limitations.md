@@ -836,10 +836,10 @@ verified.
   stack is known where Linux knows it (zeros stored, a scalar spilled
   read from its start, an atomic's old value), but not one of zeros and
   a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
-  A store at a variable offset over a spill leaves the spill's other
-  bytes as Linux 7.0 does, with no register in them, and refuses a read
-  that 7.0 refuses of them, where master has made the whole slot bytes
-  it does not know and takes the read
+  A store at a variable offset over a spill makes the whole slot bytes
+  it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
+  which has master's fix) do, where the v7.0 tag leaves the spill's
+  other bytes with no register in them and refuses reads of them
   ([System calls](./features#system-calls)).
   Where master and the test machines' Linux 7.0 decide differently, it
   refuses: master takes a larger stack where its JIT can, makes a number

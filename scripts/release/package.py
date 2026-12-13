@@ -462,7 +462,7 @@ def package_check(root):
                 "PALUDARIUM_RELEASE_NPM",
                 str(
                     Path.home()
-                    / ".local/share/mise/installs/npm-npm/12.2.0/node_modules/.mise/npm@12.2.0/node_modules/npm/bin/npm-cli.js"
+                    / ".local/share/mise/installs/npm-npm/12.2.3/node_modules/.mise/npm@12.2.3/node_modules/npm/bin/npm-cli.js"
                 ),
             )
         )

@@ -43,7 +43,7 @@ test("same-source control packs, imports and runs real hello with natural cleanu
   }
   assert.equal(candidates.length,1,"select exactly one real project npm CLI");
   const run=(command,args,cwd=root)=>execFileSync(command,args,{cwd,encoding:"utf8",timeout:60000,killSignal:"SIGKILL",env:{...process.env,PATH:dirname(process.execPath)+":"+process.env.PATH}});
-  assert.equal(run(process.execPath,[candidates[0],"--version"]).trim(),"12.2.0");
+  assert.equal(run(process.execPath,[candidates[0],"--version"]).trim(),"12.2.3");
   const packed=JSON.parse(run(process.execPath,[candidates[0],"pack","--json","--ignore-scripts","--pack-destination",work,"--cache",resolve(root,"target/jit-v2-npm-cache")],staged));
   const reports=Array.isArray(packed)?packed:Object.values(packed); assert.equal(reports.length,1);
   assert.ok(reports[0].files.some(x=>x.path==="jit-support.mjs"));

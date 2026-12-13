@@ -32,7 +32,7 @@ atomic-wait support.
 ## Non-publishing checks
 
 Use the real executable of the latest Python release and project-local
-coverage 7.16.2:
+coverage 7.18.0:
 
 ```sh
 python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v

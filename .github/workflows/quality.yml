@@ -104,7 +104,7 @@ jobs:
         with:
           name: windows-native-first
           path: target
-      - run: python3 -m pip install 'coverage==7.16.2'
+      - run: python3 -m pip install 'coverage==7.18.0'
       - name: Python comparison boundary regressions and defined coverage scope
         run: python3 -m coverage run --data-file=target/windows-python.coverage --include='tests/guests/windows/settings.py,tests/guests/windows/oracle.py,tests/guests/windows/host_comparison.py,tests/guests/windows/fixture.py,tests/guests/windows/operation.py,tests/guests/windows/runner.py,tests/guests/windows/windows_job.py' -m unittest discover -s tests/guests/windows/runner-tests -p 'test_*.py'
       - uses: ./.github/actions/rust-toolchain
@@ -761,8 +761,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 'latest'
-      - run: python3 -m pip install 'coverage==7.16.2'
-      - run: npm install --global npm@12.2.0
+      - run: python3 -m pip install 'coverage==7.18.0'
+      - run: npm install --global npm@12.2.3
       - uses: ./.github/actions/rust-toolchain
         with:
           args: toolchain install $RUST_TOOLCHAIN --profile minimal --component rust-src

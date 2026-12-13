@@ -34,8 +34,8 @@ jobs:
       - name: Fixed project-local verification tools
         run: |
           python -m venv .venv-release
-          .venv-release/bin/python -m pip install coverage==7.16.2
-          npm install --prefix target/release-evidence/tools --ignore-scripts npm@12.2.0
+          .venv-release/bin/python -m pip install coverage==7.18.0
+          npm install --prefix target/release-evidence/tools --ignore-scripts npm@12.2.3
           bash scripts/rustup-retry.sh toolchain install "$(bash scripts/rust-toolchain.sh)" --profile minimal --component rust-src --target wasm32-unknown-unknown
           bash scripts/rustup-retry.sh toolchain install "$(bash scripts/rust-toolchain.sh --rust-version)" --profile minimal
       - name: Release unit and mock integration tests

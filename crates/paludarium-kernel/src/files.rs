@@ -186,6 +186,9 @@ pub struct Files {
     /// What keeps the root's mount in use, shared with the root, and let go
     /// of with the working directory.
     root_pin: Arc<Mutex<Option<paludarium_vfs::MountPin>>>,
+    /// The mounts the working directory and the root left, shared with
+    /// them ([`Left`]).
+    left: Arc<Mutex<Lefts>>,
     /// The page caches of the files mapped shared, which `fs` keeps its
     /// files in step with; one for the whole machine.
     pub(crate) caches: Arc<crate::page_cache::PageCaches>,
@@ -400,6 +403,7 @@ impl Default for Files {
             umask: Arc::new(AtomicU32::new(0o022)),
             root: Arc::default(),
             root_pin: Arc::default(),
+            left: Arc::default(),
             caches,
             host: None,
             opener: Opener::default(),
@@ -415,6 +419,24 @@ pub(crate) struct Root {
     path: Vec<u8>,
     fs: Arc<dyn FileSystem>,
 }
+/// The mount a working directory or a root left, once a rename through
+/// another mount moved it out of the root of the mount it was entered
+/// through, which Linux's `d_path` then names `/` and from which `..` is
+/// `ENOENT` (`path_connected`), until a rename brings it back: where the
+/// mount is, and where another mount shows the mount's root, under which
+/// it is at the mount again. Its path goes on where another mount shows
+/// it, if one does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Left {
+    point: Vec<u8>,
+    root: Option<Vec<u8>>,
+}
+/// The mounts the working directory and the root left ([`Left`]).
+#[derive(Clone, Default)]
+struct Lefts {
+    cwd: Option<Left>,
+    root: Option<Left>,
+}
 /// What another process's `/proc/<pid>` shows of a process's files: its
 /// current directory, root, mounts, umask and descriptor table, as long as
 /// they last.
@@ -425,6 +447,7 @@ pub(crate) struct FilesView {
     /// The holds of the root and the working directory on their mounts,
     /// which a move of them takes along ([`Files::relocate`]).
     root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
+    left: std::sync::Weak<Mutex<Lefts>>,
     home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
@@ -453,6 +476,18 @@ impl FilesView {
             fs,
             pid,
             table: self.table,
+        })
+    }
+    /// Whether the working directory, or with `root` the root, left its
+    /// mount ([`Left`]).
+    pub(crate) fn left(&self, root: bool) -> bool {
+        self.left.upgrade().is_some_and(|left| {
+            let left = left.lock().unwrap_or_else(PoisonError::into_inner);
+            if root {
+                left.root.is_some()
+            } else {
+                left.cwd.is_some()
+            }
         })
     }
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
@@ -644,13 +679,15 @@ impl Files {
         }
         Ok(())
     }
-    /// The roots and working directories of other processes that a rename
-    /// of `old` to `new` (both swapped if `exchange`) moves, found before
-    /// it: Linux's `d_move` moves the dentry each `fs_struct` holds,
-    /// whoever renames it. One under either name moves, and so does one,
-    /// in this mount namespace or another, under a path at which a mount
-    /// there shows that name's file (a bind mount of it or of a directory
-    /// above it, or the mount at another place). The caller holds
+    /// The roots and working directories of every process, this one too,
+    /// that a rename of `old` to `new` (both swapped if `exchange`) moves,
+    /// found before it: Linux's `d_move` moves the dentry each `fs_struct`
+    /// holds, whoever renames it. One under either name moves, and so does
+    /// one, in this mount namespace or another, under a path at which a
+    /// mount there shows that name's file (a bind mount of it or of a
+    /// directory above it, or the mount at another place), out of that
+    /// mount if the new name is not under its root ([`Left`]). The caller
+    /// holds
     /// [`crate::page_cache::PageCaches::moving_paths`] until
     /// [`Renaming::apply`] has moved them, once the rename is made.
     pub(crate) fn renaming(&self, old: &[u8], new: &[u8], exchange: bool) -> Renaming {
@@ -673,17 +710,17 @@ impl Files {
                 )
             })
             .collect();
-        let own = Arc::as_ptr(&self.cwd).addr();
         let mut views = Vec::new();
         for view in self.caches.fs_structs() {
-            if view.cwd.as_ptr().addr() == own {
-                continue;
-            }
-            let (Some(space), Some(root), Some(cwd)) =
-                (view.space.upgrade(), view.root(), view.cwd())
-            else {
+            let (Some(space), Some(root), Some(cwd), Some(left)) = (
+                view.space.upgrade(),
+                view.root(),
+                view.cwd(),
+                view.left.upgrade(),
+            ) else {
                 continue;
             };
+            let left = left.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let (theirs, namespaced) = {
                 let space = space.lock().unwrap_or_else(PoisonError::into_inner);
                 (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
@@ -691,26 +728,27 @@ impl Files {
             let mut moves = Vec::new();
             for (from, to, at, places) in &names {
                 if Arc::ptr_eq(namespaced.table(), ours.table()) {
-                    moves.push((from.to_vec(), to.to_vec()));
+                    moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
                 }
                 if let (Some(at), Some((from, to))) = (at, places) {
                     moves.extend(
                         namespaced
                             .paths_showing(from, to)
                             .into_iter()
-                            .filter_map(|(from, to)| match to {
-                                paludarium_vfs::Shown::At(to) => Some((from, to)),
-                                paludarium_vfs::Shown::Out(_) => None,
-                            })
                             .filter(|(from, _)| key(&*theirs, from).as_ref() == Some(at)),
                     );
                 }
             }
-            moves.retain(|(from, to)| {
-                [&root, &cwd]
-                    .iter()
-                    .any(|p| renamed_path(p, from, to, false).is_some())
-            });
+            // Those that move one of them, or where another mount shows the
+            // root of a mount one of them left.
+            let roots = [&left.cwd, &left.root]
+                .into_iter()
+                .filter_map(|left| left.as_ref()?.root.as_ref());
+            let paths: Vec<&[u8]> = [&root[..], &cwd[..]]
+                .into_iter()
+                .chain(roots.map(|root| &root[..]))
+                .collect();
+            moves.retain(|(from, _)| paths.iter().any(|p| below(p, from).is_some()));
             if !moves.is_empty() {
                 views.push((view, moves));
             }
@@ -723,6 +761,7 @@ impl Files {
             cwd: Arc::downgrade(&self.cwd),
             root: Arc::downgrade(&self.root),
             root_pin: Arc::downgrade(&self.root_pin),
+            left: Arc::downgrade(&self.left),
             home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
@@ -822,6 +861,12 @@ impl Files {
     /// `mntns_install` move `fs->root` and `fs->pwd`.
     pub(crate) fn set_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
         let _setting = self.caches.setting_path();
+        // Each stays out of the copy of the mount it left.
+        let left = self
+            .left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         {
             let mut space = self.space.lock().unwrap_or_else(PoisonError::into_inner);
             let lower = Arc::clone(&space.lower);
@@ -837,6 +882,7 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         self.change_directory(cwd);
+        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
     }
     /// The process's root, a resolved path from the machine's root: `/`
     /// unless `chroot` moved it.
@@ -879,10 +925,24 @@ impl Files {
         Ok(())
     }
     /// Makes the directory at `path` the working directory, holding its
-    /// file instead of the last one (`set_fs_pwd`).
+    /// file instead of the last one (`set_fs_pwd`): out of the mount the
+    /// last one or the root left if it is under that one ([`Left`]), as
+    /// a walk from there stays on that mount.
     fn change_directory(&self, path: Vec<u8>) {
         let home = self.caches.hold(&*self.fs(), &path);
-        *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = path;
+        let root = self.root();
+        // Locked as [`Renaming::apply`] locks them.
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
+        left.cwd = if left.cwd.is_some() && below(&path, &cwd).is_some() {
+            left.cwd.take()
+        } else if left.root.is_some() && below(&path, &root).is_some() {
+            left.root.clone()
+        } else {
+            None
+        };
+        *cwd = path;
+        drop((cwd, left));
         let last = std::mem::replace(
             &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
             home,
@@ -1606,7 +1666,15 @@ impl Files {
             .split(|&b| b == b'/')
             .find(|name| !name.is_empty() && *name != b".")
             .is_some_and(|name| name != b"..");
+        let left = self
+            .left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if p.first() == Some(&b'/') {
+            if left.root.is_some() && disconnected(&p, true) {
+                return Err(Errno::ENOENT);
+            }
             if root == b"/" {
                 return Ok(p);
             }
@@ -1631,6 +1699,16 @@ impl Files {
             if self.cwd_task_gone() {
                 walk_gone_or(&cwd, &p, cwd == root, named)?;
             }
+            if let Some(out) = &left.cwd {
+                let at_root = cwd == root
+                    && left
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| root.point == out.point);
+                if disconnected(&p, at_root) {
+                    return Err(Errno::ENOENT);
+                }
+            }
             cwd
         } else {
             let d = self.descriptor(dir)?;
@@ -1642,6 +1720,9 @@ impl Files {
             if proc_task_gone(&d) {
                 let at = d.shown.as_deref().unwrap_or(&d.path);
                 walk_gone_or(at, &p, at == root, named)?;
+            }
+            if d.file.out_of_mount() && disconnected(&p, false) {
+                return Err(Errno::ENOENT);
             }
             // One opened through a mount of a generated directory goes on
             // from where that mount shows it, through the mount again.
@@ -1688,6 +1769,10 @@ impl Files {
         let _setting = self.caches.setting_path();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root = None;
         self.change_directory(b"/".to_vec());
         self.set_cwd_task(None);
         self.set_root_task(None);
@@ -1775,6 +1860,12 @@ impl Files {
             ));
             child.root_pin = Arc::new(Mutex::new(
                 self.root_pin
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ));
+            child.left = Arc::new(Mutex::new(
+                self.left
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
@@ -2647,7 +2738,7 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
             // Only a link is checked: another file is `EINVAL`.
             Some(target) => {
                 tasks::check(c, &task, path.entry)?;
-                from_reader(c, target?)
+                link_name(c, target?, tasks::left(&task, path.entry))
             }
             None if path.entry == crate::proc::TaskEntry::Missing => {
                 return Err(Errno::ENOENT);
@@ -2661,7 +2752,7 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         target.to_vec()
     } else if let Some(entry) = own_entry(c, &p) {
         if let Some(target) = own_link(c, entry) {
-            from_reader(c, target)
+            link_name(c, target, own_left(c, entry))
         } else {
             let crate::proc::OwnEntry::Descriptor(n) = entry else {
                 return Err(Errno::EINVAL);
@@ -7287,7 +7378,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         79 => {
             // From the process's root, as Linux's `prepend_path` gives it,
             // or from the machine's, marked unreachable, when the working
-            // directory is not under the root.
+            // directory is not under the root; `/`, marked unreachable, when
+            // it left its mount and is not under a root that left it too
+            // ([`Left`]), as the walk up from it ends at the root of its file
+            // system.
             if c.files.cwd_unlinked() {
                 return Err(Errno::ENOENT);
             }
@@ -7297,9 +7391,26 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let mut p = match c.files.seen_from_root(&cwd) {
-                Some(shown) => shown,
-                None => [&b"(unreachable)"[..], &cwd].concat(),
+            let left = c
+                .files
+                .left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let shown = c.files.seen_from_root(&cwd);
+            let mut p = match (&left.cwd, shown) {
+                (Some(out), Some(shown))
+                    if left
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| root.point == out.point) =>
+                {
+                    shown
+                }
+                (Some(_), _) => b"(unreachable)/".to_vec(),
+                // Under a root that left its mount, only one that left it too.
+                (None, Some(shown)) if left.root.is_none() => shown,
+                (None, _) => [&b"(unreachable)"[..], &cwd].concat(),
             };
             p.push(0);
             if a[1] < p.len() as u64 {
@@ -7465,6 +7576,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             };
             let task = held_task(c, &root);
             c.files.set_root(root)?;
+            c.files
+                .left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .root = None;
             c.files.set_root_task(task);
             Ok(0)
         }
@@ -7537,8 +7653,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
-            // The paths of descriptors and the working directory under a
-            // name that moved; an exchange moves both names.
+            // The paths of descriptors under a name that moved; an exchange
+            // moves both names.
             let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);
             for d in c
                 .files
@@ -7551,15 +7667,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     d.path = p;
                 }
             }
-            let mut cwd = c.files.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(p) = moved(&cwd) {
-                *cwd = p;
-            }
-            drop(cwd);
-            // The root, as its dentry moves with the rename.
-            if let Some(p) = moved(&c.files.root()) {
-                c.files.set_root(p)?;
-            }
+            // The working directories and roots, this process's too, as
+            // their dentries move with the rename.
             others.apply();
             Ok(0)
         }
@@ -9536,13 +9645,23 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
                 .map_err(|_| Errno::ENOENT)?;
             return link_target(&Holder::of(c), &d);
         }
-        Some(entry) => return own_link(c, entry).ok_or(Errno::ENOENT),
+        Some(entry) => {
+            let target = own_link(c, entry).ok_or(Errno::ENOENT)?;
+            return Ok(if own_left(c, entry) {
+                b"/".to_vec()
+            } else {
+                target
+            });
+        }
         None => {}
     }
     let task_path = task_path(c, path).ok_or(Errno::ENOENT)?;
     let task = tasks::find(c, &task_path)?;
     let target = tasks::link(&task, task_path.entry).ok_or(Errno::ENOENT)?;
     tasks::check(c, &task, task_path.entry)?;
+    if tasks::left(&task, task_path.entry) {
+        return target.map(|_| b"/".to_vec());
+    }
     target
 }
 /// The file that opening guest path `p` gives, and the path its descriptor
@@ -11270,43 +11389,127 @@ fn renamed_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<
     };
     under(old, new).or_else(|| exchange.then(|| under(new, old)).flatten())
 }
-/// The roots and working directories of other processes that a rename
-/// moves ([`Files::renaming`]), each with the paths, from the machine's
-/// root as its mount namespace shows them, that move and where to.
+/// Whether the walk of `p` goes up with `..` from a directory that left
+/// the root of its mount ([`Left`]), or from one below it, which Linux's
+/// `follow_dotdot` refuses with `ENOENT` (`path_connected`): from any but
+/// the process's root, where `at_root`, as `..` stays there.
+fn disconnected(p: &[u8], at_root: bool) -> bool {
+    let mut depth = 0usize;
+    for name in p.split(|&b| b == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." if depth == 0 && at_root => {}
+            b".." => return true,
+            _ => depth += 1,
+        }
+    }
+    false
+}
+/// `path` with `prefix` taken off its front, where `prefix` is `path` or
+/// one of the directories above it.
+fn below<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let rest = path.strip_prefix(prefix)?;
+    (rest.is_empty() || rest.first() == Some(&b'/')).then_some(rest)
+}
+/// `rest`, a path below a directory or empty, below `at`.
+fn under(at: &[u8], rest: &[u8]) -> Vec<u8> {
+    if at == b"/" && !rest.is_empty() {
+        rest.to_vec()
+    } else {
+        [at, rest].concat()
+    }
+}
+/// The roots and working directories of processes that a rename moves
+/// ([`Files::renaming`]), each with the paths, from the machine's root as
+/// its mount namespace shows them, that move, and what the mount there
+/// shows of where to.
 pub(crate) struct Renaming {
     views: Vec<(FilesView, Vec<Move>)>,
 }
-/// A path, from the machine's root, that a rename moves, and where to.
-type Move = (Vec<u8>, Vec<u8>);
+/// A path, from the machine's root, that a rename moves, and what a mount
+/// shows of where to.
+type Move = (Vec<u8>, paludarium_vfs::Shown);
+/// Moves `path`, a working directory or a root, as the first of `moves`
+/// under which it is takes it, into or out of the mount it was entered
+/// through as `left` says: out of it once it is not under its root, where
+/// another mount shows it, and back at the mount once a rename brings it
+/// under that root again. `false` if no move takes it.
+fn follow(path: &mut Vec<u8>, left: &mut Option<Left>, moves: &[Move]) -> bool {
+    use paludarium_vfs::Shown;
+    // Where another mount shows the root of the mount it left goes along.
+    if let Some(Left {
+        root: Some(root), ..
+    }) = left
+        && let Some(new) = moves.iter().find_map(|(from, to)| match to {
+            Shown::At(to) => Some(under(to, below(root, from)?)),
+            Shown::Out(_) => None,
+        })
+    {
+        *root = new;
+    }
+    let Some((rest, to)) = moves
+        .iter()
+        .find_map(|(from, to)| Some((below(path, from)?.to_vec(), to)))
+    else {
+        return false;
+    };
+    match to {
+        Shown::At(new) => *path = under(new, &rest),
+        Shown::Out(out) => {
+            if let Some(at) = &out.at {
+                *path = under(at, &rest);
+            }
+            // One already out stays out of the mount it was entered
+            // through.
+            if left.is_none() {
+                *left = Some(Left {
+                    point: out.point.clone(),
+                    root: out.root.clone(),
+                });
+            }
+        }
+    }
+    if let Some(Left {
+        point,
+        root: Some(root),
+    }) = left
+        && let Some(rest) = below(path, root)
+    {
+        *path = under(point, rest);
+        *left = None;
+    }
+    true
+}
 impl Renaming {
     /// Moves them, once the rename is made: each keeps its holds, as the
     /// files and mounts they are on stay the same.
     pub(crate) fn apply(self) {
         for (view, moves) in &self.views {
-            let moved = |p: &[u8]| {
-                moves
-                    .iter()
-                    .find_map(|(from, to)| renamed_path(p, from, to, false))
-            };
-            let (Some(space), Some(root), Some(cwd)) = (
+            let (Some(space), Some(root), Some(cwd), Some(left)) = (
                 view.space.upgrade(),
                 view.root.upgrade(),
                 view.cwd.upgrade(),
+                view.left.upgrade(),
             ) else {
                 continue;
             };
-            {
-                let mut cwd = cwd.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(p) = moved(&cwd) {
-                    *cwd = p;
-                }
+            let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+            follow(
+                &mut cwd.lock().unwrap_or_else(PoisonError::into_inner),
+                &mut left.cwd,
+                moves,
+            );
+            let Some(mut at) = view.root() else {
+                continue;
+            };
+            if !follow(&mut at, &mut left.root, moves) {
+                continue;
             }
-            let at = view.root().and_then(|at| moved(&at));
             let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-            if let Some((path, fs)) =
-                at.and_then(|path| Some((path.clone(), machine.rooted(&path)?)))
-            {
-                *root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root { path, fs });
+            if at == b"/" {
+                *root.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            } else if let Some(fs) = machine.rooted(&at) {
+                *root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root { path: at, fs });
             }
         }
     }
@@ -11935,6 +12138,26 @@ fn own_entries() -> Vec<paludarium_host::DirectoryEntry> {
             kind,
         })
         .collect()
+}
+/// What `readlink` reads of a link of a process's `/proc` directory that
+/// leads to `target`: `/` for a working directory or a root that `left`
+/// its mount, as Linux's `d_path` names one ([`Left`]).
+fn link_name(c: &Context<'_>, target: Vec<u8>, left: bool) -> Vec<u8> {
+    if left {
+        b"/".to_vec()
+    } else {
+        from_reader(c, target)
+    }
+}
+/// Whether this process's `cwd` or `root` `entry` left its mount
+/// ([`Left`]).
+fn own_left(c: &Context<'_>, entry: crate::proc::OwnEntry) -> bool {
+    let left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
+    match entry {
+        crate::proc::OwnEntry::Cwd => left.cwd.is_some(),
+        crate::proc::OwnEntry::Root => left.root.is_some(),
+        _ => false,
+    }
 }
 /// A `/proc` link's path as the reader reads it, as Linux's `d_path` gives
 /// it: from the reader's root when it is under it, else from the machine's

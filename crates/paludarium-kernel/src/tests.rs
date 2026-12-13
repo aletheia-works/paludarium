@@ -21170,6 +21170,178 @@ mod mapping_names {
     }
 
     #[test]
+    fn a_working_directory_moved_out_of_the_root_of_its_mount_is_unreachable() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        let read = |f: &Fixture, n: u64| {
+            let mut buf = vec![0; n as usize];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+            buf
+        };
+        let getcwd = |f: &mut Fixture| {
+            let n = f.ret(79, &[DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            read(f, n)
+        };
+        // readlinkat(fds, entry), of a `/proc/self` opened before.
+        let link = |f: &mut Fixture, dir: u64, entry: &[u8]| {
+            let entry = path(f, 14, entry);
+            let n = f.ret(267, &[dir, entry, DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            read(f, n)
+        };
+        let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+            let (from, to) = (path(f, 12, from), path(f, 13, to));
+            assert_eq!(f.ret(82, &[from, to]), 0);
+        };
+        // stat(p).
+        let stat = |f: &mut Fixture, p: &[u8]| {
+            let p = path(f, 11, p);
+            f.ret(4, &[p, DATA + 0x1200])
+        };
+        let enoent = Errno::ENOENT.to_syscall_return();
+        // "/dir" bound at "/alias", "/other" beside it, and the working
+        // directory "/alias/sub".
+        for (n, name) in [
+            &b"/dir"[..],
+            b"/alias",
+            b"/other",
+            b"/dir/sub",
+            b"/dir/root",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = path(&f, n as u64, name);
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        let (dir, alias) = (path(&f, 0, b"/dir"), path(&f, 1, b"/alias"));
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        let own = path(&f, 5, b"/proc/self");
+        let own = f.ret(2, &[own, 0o200000, 0]);
+        assert!(own < 1 << 32, "{own:#x}");
+        let sub = path(&f, 6, b"/alias/sub");
+        assert_eq!(f.ret(80, &[sub]), 0);
+        // Moved through the first mount out of "/dir", the bind mount's
+        // root: `prepend_path` reaches the file system's root short of the
+        // mount's, so `getcwd` is "(unreachable)/" and `cwd` reads "/".
+        rename(&mut f, b"/dir/sub", b"/other/sub");
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/");
+        // Names in it are found where it now is; `..` from it, or from below
+        // it, is `ENOENT` (`path_connected`).
+        let file = path(&f, 7, b"file");
+        let fd = f.ret(2, &[file, 0o101, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(stat(&mut f, b"/other/sub/file"), 0);
+        assert_eq!(stat(&mut f, b"."), 0);
+        assert_eq!(stat(&mut f, b".."), enoent);
+        let below = path(&f, 8, b"below");
+        assert_eq!(f.ret(83, &[below, 0o755]), 0);
+        assert_eq!(stat(&mut f, b"below/.."), enoent);
+        // Moved on outside it, it stays unreachable; back under it, it is
+        // at the bind mount again.
+        rename(&mut f, b"/other/sub", b"/other/moved");
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
+        assert_eq!(stat(&mut f, b"file"), 0);
+        rename(&mut f, b"/other/moved", b"/dir/back");
+        assert_eq!(getcwd(&mut f), b"/alias/back\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/alias/back");
+        assert_eq!(stat(&mut f, b"../root"), 0);
+        // A root, chroot("/alias/root"), with the working directory there,
+        // moved out: names from the root are as they were, `/proc/self/root`
+        // reads "/", and `..` stays at the root but is `ENOENT` below it.
+        // The rename goes through the machine's root, opened before.
+        let base = path(&f, 9, b"/");
+        let base = f.ret(2, &[base, 0o200000, 0]);
+        assert!(base < 1 << 32, "{base:#x}");
+        let root = path(&f, 9, b"/alias/root");
+        assert_eq!(f.ret(80, &[root]), 0);
+        assert_eq!(f.ret(161, &[root]), 0);
+        let top = path(&f, 10, b"/top");
+        assert_eq!(f.ret(83, &[top, 0o755]), 0);
+        let (from, to) = (path(&f, 12, b"dir/root"), path(&f, 13, b"other/root"));
+        assert_eq!(f.ret(264, &[base, from, base, to]), 0);
+        assert_eq!(getcwd(&mut f), b"/\0");
+        assert_eq!(link(&mut f, own, b"root"), b"/");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/");
+        assert_eq!(stat(&mut f, b"/top"), 0);
+        assert_eq!(stat(&mut f, b"/.."), 0);
+        assert_eq!(stat(&mut f, b".."), 0);
+        assert_eq!(stat(&mut f, b"/top/.."), enoent);
+        // A working directory below it is reachable from it.
+        assert_eq!(f.ret(80, &[top]), 0);
+        assert_eq!(getcwd(&mut f), b"/top\0");
+        assert_eq!(stat(&mut f, b".."), enoent);
+    }
+
+    #[test]
+    fn a_renamed_root_of_a_bind_mount_keeps_the_mounts_name() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        // readlink("/proc/self/fd/<fd>").
+        let link = |f: &mut Fixture, fd: u64| {
+            let proc = path(f, 14, format!("/proc/self/fd/{fd}").as_bytes());
+            let n = f.ret(89, &[proc, DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            let mut buf = vec![0; n as usize];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+            buf
+        };
+        // "/dir/file" bound at "/alias", "/dir/sub" at "/place", and
+        // "/other" beside them.
+        for (n, name) in [&b"/dir"[..], b"/other", b"/dir/sub", b"/place"]
+            .into_iter()
+            .enumerate()
+        {
+            let at = path(&f, n as u64, name);
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        for name in [&b"/dir/file"[..], b"/alias"] {
+            let at = path(&f, 4, name);
+            let fd = f.ret(2, &[at, 0o102, 0o755]);
+            assert!(fd < 1 << 32, "{fd:#x}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let (file, alias) = (path(&f, 5, b"/dir/file"), path(&f, 6, b"/alias"));
+        assert_eq!(f.ret(165, &[file, alias, 0, 0x1000, 0]), 0);
+        let (sub, place) = (path(&f, 7, b"/dir/sub"), path(&f, 8, b"/place"));
+        assert_eq!(f.ret(165, &[sub, place, 0, 0x1000, 0]), 0);
+        // The file mapped, opened and named as a program through its bind
+        // mount, and the directory opened through its own.
+        let fd = f.ret(2, &[alias, 2, 0]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        let program = crate::program_name::ProgramName::of(&f.kernel.files, b"/alias");
+        let dir = f.ret(2, &[place, 0o200000, 0]);
+        assert!(dir < 1 << 32, "{dir:#x}");
+        // Each moved through the first mount out of where the bind mount
+        // was made: the mount goes with its root, as Linux's `d_move` leaves
+        // it there, so `d_path` still names them by the mount.
+        for (from, to) in [
+            (&b"/dir/file"[..], &b"/other/file"[..]),
+            (b"/dir/sub", b"/other/sub"),
+        ] {
+            let (from, to) = (path(&f, 12, from), path(&f, 13, to));
+            assert_eq!(f.ret(82, &[from, to]), 0);
+        }
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias"[..]));
+        assert_eq!(link(&mut f, fd), b"/alias");
+        assert_eq!(program.get(), b"/alias");
+        assert_eq!(link(&mut f, dir), b"/place");
+    }
+
+    #[test]
     fn a_rename_in_another_mount_namespace_moves_a_programs_name_too() {
         let mut f = fixture();
         let path = |f: &Fixture, n: u64, p: &[u8]| {

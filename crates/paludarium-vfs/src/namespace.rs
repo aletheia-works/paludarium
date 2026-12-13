@@ -1626,7 +1626,9 @@ impl NamespacedFs {
     /// Each path from the machine's root at which a mount of this table
     /// shows `old`, with what the same mount shows of `new` (a place on the
     /// same file system): the path there, or, where `new` is not under the
-    /// mount's root, where the file goes out of it. A path may lead to
+    /// mount's root, where the file goes out of it. A mount whose root is
+    /// `old` goes with it and keeps showing it where it is, as Linux's
+    /// `d_move` leaves a mount on its moved root. A path may lead to
     /// another file, as through a mount another covers.
     #[must_use]
     pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Shown)> {
@@ -1640,6 +1642,9 @@ impl NamespacedFs {
             .iter()
             .filter_map(|e| {
                 let from = through(e, old)?;
+                if old.path == e.root {
+                    return Some((from.clone(), Shown::At(from)));
+                }
                 let shown = through(e, new).map_or_else(
                     || {
                         let root = Place {

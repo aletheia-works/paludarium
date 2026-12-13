@@ -3076,7 +3076,10 @@ kernel.
   The working directory stays where it was, and from one outside the
   root a path goes anywhere, as on Linux. `getcwd` gives a working directory
   from the root, or, when it is not under the root, its path from the
-  machine's root after `(unreachable)`. A child of `fork` keeps the root, a
+  machine's root after `(unreachable)`; one that a rename through another
+  mount moved out of the root of the mount it was entered through is
+  `(unreachable)/`, as Linux's walk up from it ends at its file system's
+  root, unless it is under a root that left that mount with it. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. `/proc`, `/dev` and the directories in
   them (`/dev/pts`, `/proc/sys`) may be the root, as any directory may on
@@ -5224,6 +5227,11 @@ kernel.
   unmarked; `maps` and `smaps` name a mapped file the same way, from the
   root of whoever reads them at each read, so a descriptor opened before a
   `chroot` or passed to another process names it from the reader's root.
+  A working directory or root that a rename through another mount moved
+  out of the root of the mount it was entered through reads `/` until a
+  rename brings it back under that root, and is found where another mount
+  shows it; `..` from it, or from a directory below it, is `ENOENT` but at
+  the process's root, where it stays, as Linux's `path_connected` refuses.
   `smaps_rollup` is what `smaps` counts of every VMA summed under one line,
   from the first VMA's start to the last one's end with no flags, file or
   name but `[rollup]`, as Linux's `show_smaps_rollup` makes it: `Pss` is
@@ -6291,7 +6299,9 @@ kernel.
   `/dev/zero (deleted)` for shared anonymous memory, `[heap]` or `[stack]`.
   A program's segments and its interpreter's are named as
   `/proc/self/exe` names the program, as Linux's `d_path` of the file:
-  by its path with symbolic links resolved, moved by renames, and
+  by its path with symbolic links resolved, moved by renames, `/` while a
+  rename through another mount holds it out of the root of the mount it
+  was opened through, and
   `(deleted)` once that name is removed. A core's `NT_FILE` note names
   them all the same way. A rename moves a name whichever root (`chroot`) it
   is made under, and a name under the reader's root, or the dumping
@@ -8369,7 +8379,9 @@ kernel.
     signal (`NT_SIGINFO`), the auxiliary vector its exec saved (Linux's
     `saved_auxv`, whatever the program did to its stack), the mapped files
     (`NT_FILE`:
-    each VMA that maps a file, where renames have moved it, followed by
+    each VMA that maps a file, where renames have moved it (`/` while one
+    through another mount holds it out of the root of the mount it was
+    opened through), followed by
     `(deleted)` once the name it has is removed, as in `/proc/<pid>/maps`,
     from the process's root when it is under it, and shared anonymous
     memory as `/dev/zero (deleted)`, as Linux names it) and the memory. It

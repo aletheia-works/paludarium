@@ -18371,14 +18371,16 @@ static int mt_inner(const char *self) {
    system's root short of the bind mount's), "/ (deleted)" once removed,
    and at the bind mount again once a rename brings it back under its
    root; also when the rename is made from another mount namespace, and
-   for a reader whose root (chroot) is where the file is. Names
-   are printed relative to the case's own directory, nothing of the
-   machine's. */
+   for a reader whose root (chroot) is where the file is. A working
+   directory and a root moved out the same way: getcwd is "(unreachable)/"
+   and the cwd link "/", `..` is ENOENT (path_connected) but at the root,
+   and names in it are found. Names are printed relative to the case's own
+   directory, nothing of the machine's. */
 static char me_base[] = "/tmp/paludarium-mount-escape-XXXXXX";
 static void me_path(char *out, const char *name) { snprintf(out, 256, "%s/%s", me_base, name); }
 static const char *me_relative(const char *name) {
     size_t n = strlen(me_base);
-    if (!strcmp(name, "/") || !strcmp(name, "/ (deleted)")) return name;
+    if (!strcmp(name, "/") || !strcmp(name, "/ (deleted)") || !strcmp(name, "(unreachable)/")) return name;
     return strncmp(name, me_base, n) || name[n] != '/' ? "elsewhere" : name + n + 1;
 }
 static void me_names(const char *what, void *at, int fd) {
@@ -18421,6 +18423,67 @@ static int me_apart(const char *from, const char *to) {
     }
     return child < 0 || reaped(child);
 }
+/* getcwd as the system call gives it (glibc's refuses "(unreachable)"),
+   the cwd link, whether "file" is found from it, and stat("..")'s errno. */
+static void me_where(const char *what) {
+    char cwd[4096] = {0}, linked[4096] = {0};
+    long got = syscall(SYS_getcwd, cwd, sizeof cwd);
+    long n = readlink("/proc/self/cwd", linked, sizeof linked - 1);
+    struct stat st;
+    int file = stat("file", &st) == 0;
+    int up = stat("..", &st) ? errno : 0;
+    printf("%s: getcwd %s, cwd %s, file=%d up=%d\n", what, got < 0 ? "none" : me_relative(cwd),
+           n < 0 ? "none" : me_relative(linked), file, up);
+}
+/* The working directory and then the root moved out of the bind mount, in
+   a child so the chroot leaves the rest alone. */
+static int me_cwd_child(void) {
+    char path[256];
+    const char *dirs[] = {"dir/sub", "dir/root"};
+    for (unsigned i = 0; i < 2; i++) {
+        me_path(path, dirs[i]);
+        if (mkdir(path, 0755)) return 1;
+    }
+    me_path(path, "alias/sub");
+    if (chdir(path)) return 2;
+    int file = open("file", O_WRONLY | O_CREAT, 0644);
+    if (file < 0 || close(file) || mkdir("below", 0755)) return 3;
+    me_where("working directory under the bind");
+    if (me_rename("dir/sub", "other/sub")) return 4;
+    me_where("working directory moved out");
+    struct stat st;
+    printf("below/..: %d\n", stat("below/..", &st) ? errno : 0);
+    if (me_rename("other/sub", "other/moved")) return 5;
+    me_where("working directory moved on outside");
+    if (me_rename("other/moved", "dir/back")) return 6;
+    me_where("working directory moved back");
+    if (me_apart("dir/back", "other/apart")) return 7;
+    me_where("working directory moved out from another namespace");
+    if (me_apart("other/apart", "dir/home")) return 8;
+    me_where("working directory moved back from another namespace");
+    /* The root, with the working directory there, moved out through a
+       directory opened before, as the root shows nothing else. */
+    int own = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    int base = open(me_base, O_RDONLY | O_DIRECTORY);
+    me_path(path, "alias/root");
+    if (own < 0 || base < 0 || chdir(path) || chroot(".") || mkdir("/top", 0755)) return 9;
+    if (renameat(base, "dir/root", base, "other/root")) return 10;
+    char cwd[4096] = {0}, root[4096] = {0}, linked[4096] = {0};
+    long got = syscall(SYS_getcwd, cwd, sizeof cwd);
+    long n = readlinkat(own, "root", root, sizeof root - 1);
+    long m = readlinkat(own, "cwd", linked, sizeof linked - 1);
+    printf("root moved out: getcwd %s, root %s, cwd %s\n", got < 0 ? "none" : cwd, n < 0 ? "none" : root,
+           m < 0 ? "none" : linked);
+    printf("root moved out: /top=%d /..=%d ..=%d", stat("/top", &st) ? errno : 0, stat("/..", &st) ? errno : 0,
+           stat("..", &st) ? errno : 0);
+    printf(" /top/..=%d\n", stat("/top/..", &st) ? errno : 0);
+    if (chdir("/top")) return 11;
+    memset(cwd, 0, sizeof cwd);
+    got = syscall(SYS_getcwd, cwd, sizeof cwd);
+    printf("below the root: getcwd %s, ..=%d\n", got < 0 ? "none" : cwd, stat("..", &st) ? errno : 0);
+    fflush(stdout);
+    return 0;
+}
 static int me_inner(void) {
     char path[256], other[256];
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
@@ -18461,6 +18524,14 @@ static int me_inner(void) {
     me_names("moved out from another namespace", map, fd);
     if (me_apart("other/next", "dir/again")) return 72;
     me_names("moved back from another namespace", map, fd);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) _exit(me_cwd_child());
+    int status = child < 0 ? -1 : reaped(child);
+    if (status) {
+        printf("working directory status=%d\n", status);
+        return 75;
+    }
     /* Out once more, read from a root (chroot) where the file is: the walk
        up through the bind mount never reaches that root. The maps and the
        fd directory are opened before, as that root has no /proc. */
@@ -18514,6 +18585,11 @@ static int mount_escape_case(void) {
     char path[256];
     me_path(path, "other/again");
     unlink(path);
+    const char *gone[] = {"dir/home/file", "dir/home/below", "dir/home", "other/root/top", "other/root"};
+    for (unsigned i = 0; i < 5; i++) {
+        me_path(path, gone[i]);
+        if (unlink(path)) rmdir(path);
+    }
     const char *dirs[] = {"dir", "alias", "other"};
     for (unsigned i = 0; i < 3; i++) {
         me_path(path, dirs[i]);

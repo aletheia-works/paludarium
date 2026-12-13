@@ -1922,6 +1922,15 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
     };
     Some(target.ok_or(Errno::ENOENT))
 }
+/// Whether the task's working directory, for `cwd`, or its root, for
+/// `root`, left its mount, which `readlink` then reads as `/`.
+pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
+    match entry {
+        TaskEntry::Cwd => task.public.files.left(false),
+        TaskEntry::Root => task.public.files.left(true),
+        _ => false,
+    }
+}
 /// The namespace a link of the task's `ns` names; none once it has ended,
 /// as Linux's task then has no `nsproxy`, and none for `pid_for_children`
 /// while that PID namespace has no init yet (`pidns_for_children_get`). A

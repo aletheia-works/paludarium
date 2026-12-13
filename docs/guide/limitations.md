@@ -42,13 +42,16 @@ verified.
   makes no access, and a real CPU may fault (an AMD EPYC does, and exits with
   `SIGSEGV`). A fault on a later byte also leaves the earlier ones written, which
   has not been compared with a real CPU.
-- **A working directory moved out of its mount's root**: a rename moves
-  every process's working directory (and root) at or below any path where
-  a mount, in any mount namespace, shows the renamed file. One reached
-  through a mount whose root the new name is not under (a bind mount, or
-  the mount in another mount namespace) stays at the old path, for
-  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
-  moves it out of that mount too.
+- **A working directory moved out of its mount's root**: a working
+  directory or root that a rename moved out of the root of the mount it was
+  entered through is found where another mount in its namespace shows it.
+  Where none does, it stays at the old path for lookups, where Linux's
+  `d_move` keeps its files reachable. A descriptor opened from it is named
+  by that other mount's path, not `/`, and so is a working directory that
+  `fchdir` enters through a descriptor moved out of its mount. Only a `..`
+  written in the path is refused: one in a symbolic link's target there
+  goes up, where Linux refuses it too, and one within a mount on a
+  directory below it is refused, where Linux goes up in that mount.
 - **A file out of its mount's root coming back under it**: a file a rename
   moved out of the root of the mount it was opened through is named `/`
   until a rename brings it back under that root, which is followed by its

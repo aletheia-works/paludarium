@@ -6215,7 +6215,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。
   `BPF_F_RDONLY_PROG` を付けて作ったマップの更新と削除は "write into map forbidden"
-  （`EACCES`）です。検索の結果は null かもしれません。64 ビットの `BPF_JEQ` か `BPF_JNE` で
+  （`EACCES`）です。`bpf_map_push_elem` も呼べ、これは値を読みます。`bpf_map_pop_elem` と
+  `bpf_map_peek_elem` も呼べ、検証器は Linux と同じく、ブルームフィルタの peek も含めて値を
+  書くものとみます。値は一度も書いていないスタックでもよく、呼び出しの後、そのバイトと、それが
+  触れるスピルは、プログラムの知らないバイトになります。`BPF_F_RDONLY_PROG` を付けて作った
+  マップへの push と pop は "write into map forbidden"（`EACCES`）です。引数を確かめた後、
+  マップの型が受け付けないヘルパーは "cannot pass map_type %d into func %s#%d"（`EINVAL`）です。
+  pop はキューとスタック、push と peek はブルームフィルタも受け付け、マップのマップは検索だけを
+  受け付けます。キュー、スタック、ブルームフィルタのキーは 0 バイトなので、その検索、更新、
+  削除はそれより前に "invalid zero-sized read"（`EACCES`）です。検索の結果は null かもしれません。64 ビットの `BPF_JEQ` か `BPF_JNE` で
   0 と比べるまで、それを通した読み書きもオフセットの足し算もできません。比べると、その結果と、レジスタや
   スタックにあるそのすべての写しが、一方では値へのポインタ、もう一方では 0 になります
   （"R%d invalid mem access 'map_value_or_null'"、`EACCES`）。配列の要素は、Linux の

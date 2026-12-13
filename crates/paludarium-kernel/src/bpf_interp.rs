@@ -114,6 +114,9 @@ mod func {
     pub const GET_SOCKET_UID: i32 = 47;
     pub const SKB_LOAD_BYTES_RELATIVE: i32 = 68;
     pub const GET_NETNS_COOKIE: i32 = 122;
+    pub const MAP_PUSH_ELEM: i32 = 87;
+    pub const MAP_POP_ELEM: i32 = 88;
+    pub const MAP_PEEK_ELEM: i32 = 89;
     pub const KTIME_GET_BOOT_NS: i32 = 125;
     pub const KTIME_GET_COARSE_NS: i32 = 160;
     pub const KTIME_GET_TAI_NS: i32 = 208;
@@ -895,6 +898,27 @@ impl Machine<'_, '_> {
                 let map = self.map()?;
                 let key = self.bytes(r2, map.meta().key_size as usize)?;
                 map.prog_delete(&key).map_or_else(error, |()| 0)
+            }
+            func::MAP_PUSH_ELEM => {
+                let map = self.map()?;
+                let value = self.bytes(r2, map.meta().value_size as usize)?;
+                map.push(&value, r3).map_or_else(error, |()| 0)
+            }
+            func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => {
+                let map = self.map()?;
+                let meta = map.meta();
+                // A bloom filter's peek reads the value; a queue's or a
+                // stack's writes it, zeros for none.
+                let mut value = self.bytes(r2, meta.value_size as usize)?;
+                let result = if id == func::MAP_POP_ELEM {
+                    map.pop_into(&mut value)
+                } else {
+                    map.peek(&mut value)
+                };
+                if meta.kind != crate::bpf::TYPE_BLOOM_FILTER {
+                    self.write(r2, &value)?;
+                }
+                result.map_or_else(error, |()| 0)
             }
             func::KTIME_GET_NS => self.kernel.clock(Clock::Monotonic),
             func::KTIME_GET_BOOT_NS => self.kernel.clock(Clock::Boot),

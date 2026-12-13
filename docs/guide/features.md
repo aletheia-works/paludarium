@@ -7365,7 +7365,18 @@ kernel.
   and value on the stack or in a map's value, their sizes within it; R1 to
   R5 are gone after a call, and R0 is its result. An update or delete of
   a map made with `BPF_F_RDONLY_PROG` is "write into map forbidden"
-  (`EACCES`). A lookup's result may be null: nothing may be read or
+  (`EACCES`). It may call `bpf_map_push_elem`, which reads the value, and
+  `bpf_map_pop_elem` and `bpf_map_peek_elem`, which the verifier takes as
+  writing it, even a bloom filter's peek, as Linux does: the value may be
+  stack never written, and the bytes, and a spill they touch, are then
+  bytes the program does not know. A push or pop of a map made with
+  `BPF_F_RDONLY_PROG` is "write into map forbidden" (`EACCES`). After the
+  arguments, a helper the map's type does not take is "cannot pass
+  map_type %d into func %s#%d" (`EINVAL`): pop takes a queue or a stack,
+  push and peek a bloom filter too, and a map of maps takes only the
+  lookup. A queue's, a stack's or a bloom filter's key has no bytes, so
+  its lookup, update or delete is "invalid zero-sized read" (`EACCES`)
+  before that. A lookup's result may be null: nothing may be read or
   written through it, nor added to it, until a 64-bit `BPF_JEQ` or `BPF_JNE` compares it with 0, which
   makes it, and every copy of it in a register or on the stack, a pointer
   to the value on one side and 0 on the other ("R%d invalid mem access

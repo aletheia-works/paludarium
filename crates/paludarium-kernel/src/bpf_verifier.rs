@@ -52,12 +52,13 @@
 //! - Rejected outright, with a line of the emulator's own ("paludarium:
 //!   ..."; a helper call's starts "unknown func", which tells libbpf and
 //!   bpftool the helper is not there): the helpers a socket filter may
-//!   call other than the map helpers, `bpf_skb_load_bytes`,
+//!   call other than the map helpers (push, pop and peek too),
+//!   `bpf_skb_load_bytes`,
 //!   `bpf_skb_load_bytes_relative`, `bpf_get_socket_cookie`,
 //!   `bpf_get_socket_uid`, `bpf_get_netns_cookie` and those of no
 //!   arguments (the clocks, `bpf_get_prandom_u32`, the processor and NUMA
-//!   node, the current task's IDs), the map helpers of maps of maps,
-//!   queues, stacks and bloom filters, `bpf_get_netns_cookie` of a scalar
+//!   node, the current task's IDs), lookups in maps of maps,
+//!   `bpf_get_netns_cookie` of a scalar
 //!   not known to be 0, kfuncs, the context's socket pointer
 //!   (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
 //!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
@@ -298,11 +299,11 @@ mod map_type {
     pub const HASH: u32 = 1;
     pub const ARRAY: u32 = 2;
     pub const LRU_HASH: u32 = 9;
-    pub const LPM_TRIE: u32 = 11;
     pub const ARRAY_OF_MAPS: u32 = 12;
     pub const HASH_OF_MAPS: u32 = 13;
     pub const QUEUE: u32 = 22;
     pub const STACK: u32 = 23;
+    pub const BLOOM_FILTER: u32 = 30;
 }
 
 /// The map flags a program's access depends on (`bpf_map_flags_to_cap`).
@@ -328,6 +329,9 @@ mod func {
     pub const GET_SOCKET_COOKIE: i32 = 46;
     pub const GET_SOCKET_UID: i32 = 47;
     pub const SKB_LOAD_BYTES_RELATIVE: i32 = 68;
+    pub const MAP_PUSH_ELEM: i32 = 87;
+    pub const MAP_POP_ELEM: i32 = 88;
+    pub const MAP_PEEK_ELEM: i32 = 89;
     pub const GET_NETNS_COOKIE: i32 = 122;
     pub const KTIME_GET_BOOT_NS: i32 = 125;
     pub const KTIME_GET_COARSE_NS: i32 = 160;
@@ -2276,7 +2280,7 @@ impl Walk {
             );
         }
         let least = off + smin;
-        if least < 0 || least + bytes > size {
+        if least < 0 || bytes == 0 || least + bytes > size {
             return outside(least, "min");
         }
         if umax >= MAX_VAR_OFF as u64 {
@@ -2297,6 +2301,11 @@ impl Walk {
     fn helper_read(&mut self, s: &mut State, r: u8, bytes: u32) -> Checked<()> {
         read_ok(s, r)?;
         let bytes = i64::from(bytes);
+        // A queue's, a stack's or a bloom filter's key has no bytes, which
+        // the stack refuses before its bounds (and a value with them).
+        if bytes == 0 && matches!(s.regs[usize::from(r)], Reg::Ptr(Ptr::Stack(..), _)) {
+            return refuse(EACCES, "invalid zero-sized read");
+        }
         match s.regs[usize::from(r)] {
             // check_stack_range_initialized: a privileged loader may pass
             // bytes it never wrote, and spills, at any offset the pointer
@@ -2341,6 +2350,10 @@ impl Walk {
         let result = match id {
             func::MAP_LOOKUP_ELEM | func::MAP_UPDATE_ELEM | func::MAP_DELETE_ELEM => {
                 self.map_helper(s, id)?
+            }
+            func::MAP_PUSH_ELEM | func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => {
+                self.queue_helper(s, id)?;
+                UNKNOWN
             }
             func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
                 self.load_bytes(s, id == func::SKB_LOAD_BYTES_RELATIVE)?;
@@ -2388,25 +2401,27 @@ impl Walk {
         Ok(())
     }
 
-    /// The map helpers' arguments, and the lookup's result.
-    fn map_helper(&mut self, s: &mut State, id: i32) -> Checked<Reg> {
-        // check_func_arg of ARG_CONST_MAP_PTR.
+    /// `check_func_arg` of `ARG_CONST_MAP_PTR` in R1: the map.
+    fn map_arg(s: &State) -> Checked<u8> {
         read_ok(s, 1)?;
-        let map = match s.regs[1] {
-            Reg::Ptr(Ptr::Map(map), _) => map,
-            reg => {
-                return refuse(
-                    EACCES,
-                    format!("R1 type={} expected=map_ptr", reg_name(reg)),
-                );
-            }
-        };
+        match s.regs[1] {
+            Reg::Ptr(Ptr::Map(map), _) => Ok(map),
+            reg => refuse(
+                EACCES,
+                format!("R1 type={} expected=map_ptr", reg_name(reg)),
+            ),
+        }
+    }
+
+    /// The map helpers' arguments, and the lookup's result. A queue's, a
+    /// stack's and a bloom filter's key has no bytes, which the key's
+    /// check refuses before `check_map_func_compatibility` would.
+    fn map_helper(&mut self, s: &mut State, id: i32) -> Checked<Reg> {
+        let map = Self::map_arg(s)?;
         let shape = self.maps[usize::from(map)];
-        if !matches!(
-            shape.kind,
-            map_type::ARRAY | map_type::HASH | map_type::LRU_HASH | map_type::LPM_TRIE
-        ) {
-            return gap("map helpers of maps of maps, queues, stacks and bloom filters");
+        let of_maps = matches!(shape.kind, map_type::ARRAY_OF_MAPS | map_type::HASH_OF_MAPS);
+        if of_maps && id == func::MAP_LOOKUP_ELEM {
+            return gap("lookups in maps of maps");
         }
         // ARG_PTR_TO_MAP_KEY, and ARG_PTR_TO_MAP_VALUE and ARG_ANYTHING.
         self.helper_read(s, 2, shape.key_size)?;
@@ -2429,6 +2444,11 @@ impl Walk {
         if id != func::MAP_LOOKUP_ELEM && shape.flags & F_RDONLY_PROG != 0 {
             return refuse(EACCES, "write into map forbidden");
         }
+        // check_map_func_compatibility: a map of maps' only helper here is
+        // the lookup.
+        if of_maps {
+            return incompatible(shape.kind, id);
+        }
         Ok(if id == func::MAP_LOOKUP_ELEM {
             // record_func_map: a lookup of two maps is not inlined.
             self.lookups
@@ -2448,6 +2468,97 @@ impl Walk {
         } else {
             UNKNOWN
         })
+    }
+
+    /// The arguments of `bpf_map_push_elem(map, value, flags)`, which
+    /// reads the value, and of `bpf_map_pop_elem(map, value)` and
+    /// `bpf_map_peek_elem(map, value)`, whose value is
+    /// `ARG_PTR_TO_MAP_VALUE | MEM_UNINIT | MEM_WRITE`: written as
+    /// `bpf_skb_load_bytes` writes, even a bloom filter's, which the
+    /// helper only reads. Then `record_func_map`, and
+    /// `check_map_func_compatibility`: pop is a queue's or a stack's, push
+    /// and peek a bloom filter's too.
+    fn queue_helper(&mut self, s: &mut State, id: i32) -> Checked<()> {
+        let map = Self::map_arg(s)?;
+        let shape = self.maps[usize::from(map)];
+        let bytes = i64::from(shape.value_size);
+        let written = if id == func::MAP_PUSH_ELEM {
+            self.helper_read(s, 2, shape.value_size)?;
+            read_ok(s, 3)?;
+            None
+        } else {
+            read_ok(s, 2)?;
+            self.helper_write(s, 2, bytes)?
+        };
+        if id != func::MAP_PEEK_ELEM && shape.flags & F_RDONLY_PROG != 0 {
+            return refuse(EACCES, "write into map forbidden");
+        }
+        self.raw_writes(s, written, bytes)?;
+        let fits = match id {
+            func::MAP_POP_ELEM => matches!(shape.kind, map_type::QUEUE | map_type::STACK),
+            _ => matches!(
+                shape.kind,
+                map_type::QUEUE | map_type::STACK | map_type::BLOOM_FILTER
+            ),
+        };
+        if !fits {
+            return incompatible(shape.kind, id);
+        }
+        Ok(())
+    }
+
+    /// `check_helper_mem_access` of `bytes` a helper writes at the pointer
+    /// in `r`, a stack's or a value's: the stack's place to write a byte
+    /// at a time after every argument (the raw mode), if its offset is
+    /// known. A variable offset drops the raw mode: each byte the helper
+    /// may write is checked as one it reads, and is left one the program
+    /// does not know (clobber).
+    fn helper_write(&mut self, s: &mut State, r: u8, bytes: i64) -> Checked<Option<(u8, i64)>> {
+        match s.regs[usize::from(r)] {
+            Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
+                let (least, end) = var_stack_bounds(r, var, i64::from(base), bytes, true)?;
+                let (stack, subprog) = s.stack_of(frame);
+                self.deepen(subprog, -least);
+                stack_clobber(stack, least, end);
+                Ok(None)
+            }
+            Reg::Ptr(Ptr::Stack(frame, var), base) => {
+                // check_stack_access_within_bounds.
+                let base = i64::from(base) + var.known().unwrap_or(0) as i64;
+                if !(-MAX_STACK..=-1).contains(&base) {
+                    return refuse(
+                        EACCES,
+                        format!("invalid write to stack R{r} off={base} size={bytes}"),
+                    );
+                }
+                if base + bytes > 0 {
+                    return refuse(
+                        Errno::EINVAL,
+                        format!("invalid write to stack R{r} off={base} size={bytes}"),
+                    );
+                }
+                Ok(Some((frame, base)))
+            }
+            Reg::Ptr(Ptr::Value(map, var), base) => {
+                self.value_access(r, map, var, i64::from(base), bytes, true)?;
+                Ok(None)
+            }
+            reg => memory_type(r, reg).map(|()| None),
+        }
+    }
+
+    /// The raw mode's writes, a byte at a time, after every argument
+    /// (master's `mark_raw_stack`): the bytes are bytes the program may
+    /// read, and a spill they touch is gone.
+    fn raw_writes(&mut self, s: &mut State, written: Option<(u8, i64)>, bytes: i64) -> Checked<()> {
+        if let Some((frame, base)) = written {
+            let (stack, subprog) = s.stack_of(frame);
+            self.deepen(subprog, -base);
+            for at in base..base + bytes {
+                stack_write(stack, false, at, 1, Store::Bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// The arguments of `bpf_skb_load_bytes(ctx, offset, to, len)` and of
@@ -2492,55 +2603,11 @@ impl Walk {
             );
         }
         let len = len as i64;
-        // check_helper_mem_access of a write.
-        let written = match to {
-            // A variable offset drops the raw mode: each byte the helper
-            // may write is checked as one it reads, and is left one the
-            // program does not know (clobber).
-            Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
-                let (least, end) = var_stack_bounds(3, var, i64::from(base), len, true)?;
-                let (stack, subprog) = s.stack_of(frame);
-                self.deepen(subprog, -least);
-                stack_clobber(stack, least, end);
-                None
-            }
-            Reg::Ptr(Ptr::Stack(frame, var), base) => {
-                // check_stack_access_within_bounds.
-                let base = i64::from(base) + var.known().unwrap_or(0) as i64;
-                if !(-MAX_STACK..=-1).contains(&base) {
-                    return refuse(
-                        EACCES,
-                        format!("invalid write to stack R3 off={base} size={len}"),
-                    );
-                }
-                if base + len > 0 {
-                    return refuse(
-                        Errno::EINVAL,
-                        format!("invalid write to stack R3 off={base} size={len}"),
-                    );
-                }
-                Some((frame, base))
-            }
-            Reg::Ptr(Ptr::Value(map, var), base) => {
-                self.value_access(3, map, var, i64::from(base), len, true)?;
-                None
-            }
-            _ => unreachable!("the type is checked above"),
-        };
+        let written = self.helper_write(s, 3, len)?;
         if relative {
             read_ok(s, 5)?;
         }
-        // The raw mode's writes, a byte at a time, after every argument
-        // (master's `mark_raw_stack`): the bytes are bytes the program may
-        // read, and a spill they touch is gone.
-        if let Some((frame, base)) = written {
-            let (stack, subprog) = s.stack_of(frame);
-            self.deepen(subprog, -base);
-            for at in base..base + len {
-                stack_write(stack, false, at, 1, Store::Bytes)?;
-            }
-        }
-        Ok(())
+        self.raw_writes(s, written, len)
     }
 
     /// `mark_insn_zext` of what `check_reg_arg` reads of `insn` as 64
@@ -2976,6 +3043,18 @@ fn tnum(var: Scalar) -> String {
             format!("({known:#x}; {unknown:#x})")
         }
     }
+}
+
+/// `check_map_func_compatibility`'s refusal of a map of type `kind` for
+/// the helper `id`.
+fn incompatible<T>(kind: u32, id: i32) -> Checked<T> {
+    refuse(
+        Errno::EINVAL,
+        format!(
+            "cannot pass map_type {kind} into func bpf_{}#{id}",
+            helper_name(id).unwrap_or("unknown")
+        ),
+    )
 }
 
 /// `check_stack_access_within_bounds` of `bytes` at the pointer in `ptr`
@@ -3929,8 +4008,9 @@ mod tests {
     }
     /// The maps of the tests, by descriptor: 3 an array of one 8-byte
     /// value with 4-byte keys, 4 a hash with 8-byte keys and values, 5 a
-    /// read-only array, 6 a queue, 10 an array of four, 11 the same with
-    /// `BPF_F_INNER_MAP`; any other is no map.
+    /// read-only array, 6 a queue, 8 a bloom filter of 4-byte values, 10 an
+    /// array of four, 11 the same with `BPF_F_INNER_MAP`, 12 an array of
+    /// maps; any other is no map.
     fn maps(fd: i32) -> Result<MapShape, Errno> {
         let shape = |id, kind, key_size, value_size, max_entries, flags| MapShape {
             id,
@@ -3947,8 +4027,10 @@ mod tests {
             4 => Ok(shape(40, map_type::HASH, 8, 8, 16, 0)),
             5 => Ok(shape(50, map_type::ARRAY, 4, 8, 1, F_RDONLY_PROG)),
             6 => Ok(shape(60, map_type::QUEUE, 0, 8, 4, 0)),
+            8 => Ok(shape(80, map_type::BLOOM_FILTER, 0, 4, 8, 0)),
             10 => Ok(shape(100, map_type::ARRAY, 4, 8, 4, 0)),
             11 => Ok(shape(110, map_type::ARRAY, 4, 8, 4, F_INNER_MAP)),
+            12 => Ok(shape(120, map_type::ARRAY_OF_MAPS, 4, 4, 2, 0)),
             7 => Err(Errno::EINVAL),
             _ => Err(Errno::EBADF),
         }
@@ -6090,15 +6172,84 @@ mod tests {
         ]);
         // The context's socket.
         gap(&[ldx(0x18, 0, 1, 168), exit()]);
-        // A queue's helpers are push, pop and peek.
-        gap(&[
-            i(0x18, 1, 1, 0, 6),
-            i(0, 0, 0, 0, 0),
+        // A lookup in a map of maps.
+        gap(&[lookup(12), vec![exit()]].concat());
+    }
+
+    #[test]
+    fn a_queue_s_a_stack_s_and_a_bloom_filter_s_helpers_are_checked() {
+        // `then` after the helper `id` of the map `fd` with R2 = fp + `at`
+        // (and R3 = 0), after `before`.
+        let helper = |before: &[Insn], fd: i32, id: i32, at: i32, then: &[Insn]| {
+            let mut p = before.to_vec();
+            p.extend(ld_map(1, fd));
+            p.extend([mov_reg(2, 10), i(0x07, 2, 0, 0, at), mov(3, 0), call(id)]);
+            p.extend_from_slice(then);
+            p
+        };
+        let done = [mov(0, 0), exit()];
+        let value = [stx_dw(10, 10, -8)];
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        let eacces = |line: &str| (EACCES, line.to_string());
+        // Push reads the value; pop and peek write it, so a value never
+        // written may be given, and the bytes are the program's after.
+        ok(&helper(&value, 6, 87, -8, &done));
+        ok(&helper(&[], 6, 88, -8, &[ldx(size::DW, 0, 10, -8), exit()]));
+        ok(&helper(&[], 6, 89, -8, &done));
+        ok(&helper(&[i(0x62, 10, 0, -4, 0)], 8, 87, -4, &done));
+        ok(&helper(&[], 8, 89, -4, &done));
+        // A spilled pointer the helper writes over is a scalar.
+        assert_eq!(
+            refused(&helper(
+                &[stx_dw(10, 1, -8)],
+                6,
+                88,
+                -8,
+                &[ldx(size::DW, 1, 10, -8), ldx(size::W, 0, 1, 0), exit()]
+            )),
+            eacces("R1 invalid mem access 'scalar'")
+        );
+        // The value must fit in the stack.
+        assert_eq!(
+            refused(&helper(&[], 6, 88, -4, &done)),
+            einval("invalid write to stack R2 off=-4 size=8")
+        );
+        // check_map_func_compatibility, after the arguments.
+        assert_eq!(
+            refused(&helper(&[], 8, 88, -4, &done)),
+            einval("cannot pass map_type 30 into func bpf_map_pop_elem#88")
+        );
+        assert_eq!(
+            refused(&helper(&value, 4, 87, -8, &done)),
+            einval("cannot pass map_type 1 into func bpf_map_push_elem#87")
+        );
+        assert_eq!(
+            refused(&helper(&[], 3, 89, -8, &done)),
+            einval("cannot pass map_type 2 into func bpf_map_peek_elem#89")
+        );
+        // A map of maps' update, and a queue's or a bloom filter's key,
+        // which has no bytes.
+        let mut update = vec![i(0x62, 10, 0, -4, 0), i(0x62, 10, 0, -8, 0)];
+        update.extend(ld_map(1, 12));
+        update.extend([
             mov_reg(2, 10),
-            i(0x07, 2, 0, 0, -8),
-            i(0x85, 0, 0, 0, 1),
+            i(0x07, 2, 0, 0, -4),
+            mov_reg(3, 10),
+            i(0x07, 3, 0, 0, -8),
+            mov(4, 0),
+            call(2),
             exit(),
         ]);
+        assert_eq!(
+            refused(&update),
+            einval("cannot pass map_type 12 into func bpf_map_update_elem#2")
+        );
+        for fd in [6, 8] {
+            assert_eq!(
+                refused(&[lookup(fd), vec![exit()]].concat()),
+                eacces("invalid zero-sized read")
+            );
+        }
     }
 
     #[test]

@@ -25,9 +25,12 @@
    equal, a value's, the stack's or the context's pointer moved by an
    index the verifier knows only the bounds of, and the stack's passed so
    to the map helpers and bpf_skb_load_bytes, which leaves every byte it
-   may write unknown, but not to an atomic operation (refused ones by
-   their errno alone), and the bounds
-   and access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value.
+   may write unknown; the stack's so moved given to an atomic operation,
+   which is refused; a queue's, a stack's and a bloom filter's push, pop
+   and peek, and the helpers their types refuse; and the bounds and
+   access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value. Rows of
+   refusals whose log 7.0 and master print differently give the errno
+   alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -129,7 +132,8 @@
    data and the headers; the helpers of the task and of the run's own
    socket (its owner, also where the network namespace's user namespace
    maps no root and once it does, and a cookie that each run has its own
-   of); cb[] through repeated runs and a map that counts them; a packet in
+   of); a queue's, a stack's and a bloom filter's push, pop and peek;
+   cb[] through repeated runs and a map that counts them; a packet in
    pages, with data_end and without; a packet and a context copied out to
    memory that ends in an unmapped page; and the checks of the call and of its
    context, in their order. Not printed: the time a run took, and what
@@ -252,6 +256,9 @@ struct insn {
 #define LOOKUP 1
 #define UPDATE 2
 #define DELETE 3
+#define PUSH 87
+#define POP 88
+#define PEEK 89
 #define LDX_H(dst, src, off) I(0x69, dst, src, off, 0)
 #define LOAD_BYTES 26
 #define LOAD_BYTES_RELATIVE 68
@@ -502,9 +509,12 @@ static int case_maps(void) {
     int trie = map(11, 8, 8, 4, 1);
     int rdonly = map(2, 4, 8, 1, 1 << 7);
     int wronly = map(2, 4, 8, 1, 1 << 8);
+    int queue = map(22, 0, 8, 4, 0);
+    int stack = map(23, 0, 8, 4, 0);
+    int bloom = map(30, 0, 4, 8, 0);
     int null = open("/dev/null", O_RDONLY);
     say("maps %d", array > 0 && pair > 0 && hash > 0 && lru > 0 && trie > 0 && rdonly > 0 &&
-                       wronly > 0);
+                       wronly > 0 && queue > 0 && stack > 0 && bloom > 0);
 
     /* Programs it takes. */
     LOAD_MAPS("lookup, check and read", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0),
@@ -525,6 +535,15 @@ static int case_maps(void) {
               EXIT());
     LOAD_MAPS("direct value", LD_VALUE(1, array, 4), LDX_W(0, 1, 0), EXIT());
     LOAD_MAPS("map named twice", LD_MAP(1, array), LD_MAP(2, array), MOV(0, 0), EXIT());
+    /* A queue's, a stack's and a bloom filter's helpers: push reads the
+       value, and pop and peek write it, so it may be stack never written,
+       which the program may read after. */
+#define VALUE_AT(fd, at) LD_MAP(1, fd), MOV_REG(2, 10), ADD(2, at)
+    LOAD_MAPS("queue push", ST_DW(10, -8, 1), VALUE_AT(queue, -8), MOV(3, 0), CALL(PUSH), EXIT());
+    LOAD_MAPS("queue pop and read", VALUE_AT(queue, -8), CALL(POP), LDX_DW(0, 10, -8), EXIT());
+    LOAD_MAPS("stack peek", VALUE_AT(stack, -8), CALL(PEEK), EXIT());
+    LOAD_MAPS("bloom push", ST_W(10, -4, 1), VALUE_AT(bloom, -4), MOV(3, 0), CALL(PUSH), EXIT());
+    LOAD_MAPS("bloom peek", VALUE_AT(bloom, -4), CALL(PEEK), EXIT());
     /* An array's element of a key the stack holds, with no null check:
        zeros, a 32-bit spill, and the whole register of an 8-byte one from
        the key's slot's middle. */
@@ -680,6 +699,16 @@ static int case_maps(void) {
     VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
     VERDICT("stack atomic add at an index", STACK_INDEXED(-16, 8), MOV(1, 1), I(0xdb, 6, 1, 0, 0), MOV(0, 0),
             EXIT());
+    VERDICT("stack atomic fetch add at an index", STACK_INDEXED(-16, 8), MOV(1, 1), I(0xdb, 6, 1, 0, 1),
+            MOV(0, 0), EXIT());
+    /* A helper a map's type does not take, a queue's key, which has no
+       bytes, and a spilled pointer a pop writes over, whose fill is a
+       scalar. */
+    VERDICT("pop of a bloom filter", VALUE_AT(bloom, -4), CALL(POP), EXIT());
+    VERDICT("push to a hash", ST_DW(10, -8, 1), VALUE_AT(hash, -8), MOV(3, 0), CALL(PUSH), EXIT());
+    VERDICT("lookup in a queue", ST_DW(10, -8, 0), VALUE_AT(queue, -8), CALL(LOOKUP), MOV(0, 0), EXIT());
+    VERDICT("spill under a pop", STX_DW(10, 1, -8), VALUE_AT(queue, -8), CALL(POP), LDX_DW(1, 10, -8),
+            LDX_W(0, 1, 0), EXIT());
     /* A zero bpf_skb_load_bytes may have written over at an index, a
        spill of the context it may have written over (the fill is a
        scalar), and a stack index past the frame pointer as a key and as
@@ -699,6 +728,7 @@ static int case_maps(void) {
             ADD(3, -8), MOV(4, 4), CALL(26), EXIT());
     VERDICT("context at an index for BPF_LD_ABS", CTX_INDEXED, I(0x20, 0, 0, 0, 0), EXIT());
 #undef VERDICT
+#undef VALUE_AT
 #undef CTX_INDEXED
 #undef ZERO_AT
 #undef STACK_LOADED
@@ -3698,6 +3728,28 @@ static int case_testrun(void) {
     }
     say("cookie set %d same in a repeat %d differs in the next run %d", cookies[0][0] != 0,
         cookies[0][0] == cookies[0][1], cookies[1][0] != cookies[0][0]);
+    /* A queue gives back what was pushed, then none (ENOENT); a stack
+       the last pushed; a bloom filter holds what was pushed. */
+    {
+        int q = map(22, 0, 8, 4, 0), st = map(23, 0, 8, 4, 0), bl = map(30, 0, 4, 8, 0);
+#define PUSHED(fd, value) ST_DW(10, -8, value), LD_MAP(1, fd), MOV_REG(2, 10), ADD(2, -8), MOV(3, 0), CALL(PUSH)
+#define TAKEN(fd, id) LD_MAP(1, fd), MOV_REG(2, 10), ADD(2, -16), CALL(id)
+        t = run_of(PROGRAM(PUSHED(q, 7), TAKEN(q, POP), LDX_DW(0, 10, -16), EXIT()), 64);
+        test_run("queue push and pop", &t);
+        t = run_of(PROGRAM(TAKEN(q, POP), EXIT()), 64);
+        test_run("pop of an empty queue", &t);
+        t = run_of(PROGRAM(PUSHED(st, 1), PUSHED(st, 2), TAKEN(st, PEEK), LDX_DW(0, 10, -16), EXIT()), 64);
+        test_run("stack peek", &t);
+        t = run_of(PROGRAM(ST_W(10, -4, 5), LD_MAP(1, bl), MOV_REG(2, 10), ADD(2, -4), MOV(3, 0), CALL(PUSH),
+                           LD_MAP(1, bl), MOV_REG(2, 10), ADD(2, -4), CALL(PEEK), EXIT()),
+                   64);
+        test_run("bloom push and peek", &t);
+#undef TAKEN
+#undef PUSHED
+        close(q);
+        close(st);
+        close(bl);
+    }
 
     /* cb[] goes in, and the program changes it for the next run and for
        what comes back. */

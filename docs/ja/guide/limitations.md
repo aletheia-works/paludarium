@@ -609,7 +609,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   bpftool はそのヘルパーがないと判断します）で断ります。Linux がソケットフィルターに与える
   ヘルパーのうち [機能](./features) に挙げたもの以外（`bpf_tail_call`、
   `bpf_perf_event_output`、`bpf_trace_printk`、リングバッファ、スピンロックなど）、マップの
-  マップ、キュー、スタック、ブルームフィルタのためのマップのヘルパー、0 とわからないスカラーを
+  マップの検索、0 とわからないスカラーを
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
   ソケット（`__sk_buff.sk`）とマップ自身のフィールド（`struct bpf_map`）、`fd_array` からの
   マップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため

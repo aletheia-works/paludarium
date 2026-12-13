@@ -738,8 +738,8 @@ verified.
   so that libbpf and bpftool take the helper as missing): the helpers
   Linux gives a socket filter other than those
   [Features](./features) lists (`bpf_tail_call`, `bpf_perf_event_output`,
-  `bpf_trace_printk`, the ring buffer, spin locks and the rest), the map
-  helpers of maps of maps, queues, stacks and bloom filters,
+  `bpf_trace_printk`, the ring buffer, spin locks and the rest), lookups
+  in maps of maps,
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`) and a map's own fields (`struct
   bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,

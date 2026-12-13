@@ -240,10 +240,13 @@ verified.
   (`CONFIG_LSM_MMAP_MIN_ADDR`) never places a mapping below that floor.
   `vm/overcommit_memory` bounds what is charged as Linux's
   `__vm_enough_memory` does (see [features](./features)), with these
-  differences. Nothing is charged for what `execve` maps, a stack that
-  grows down, or the pages a tmpfs or memfd file is given as it is written
-  (`shmem_acct_blocks`), where Linux charges these too, so neither
-  `Committed_AS` nor a strict overcommit (2) counts them. A page that is
+  differences. Nothing is charged for what `execve` maps or a stack that
+  grows down, where Linux charges these too, so neither `Committed_AS` nor
+  a strict overcommit (2) counts them. A strict overcommit counts the
+  pages a tmpfs or memfd file takes in (`shmem_acct_blocks`) but never
+  refuses one, where Linux's write gives `ENOSPC` and its fault `SIGBUS`
+  past what is left: what is left is counted over every address space
+  here, which a fault cannot read while it holds its own. A page that is
   pinned (`FOLL_LONGTERM`) keeps the charge of the shared memory it is of
   until it is unpinned, where Linux gives the charge back as the memory's
   file goes. The differential tests compare only 0, the
@@ -334,8 +337,8 @@ verified.
   nowhere), the pages of locked mappings (`Mlocked`, in each space that
   locks a shared page), 16 KiB of kernel stack for each task that has not ended (not a zombie), and the
   memory charged against overcommit (`Committed_AS`: private writable
-  memory, and shared anonymous and System V shared memory while they live,
-  but not the pages a tmpfs or memfd file is given); the page lists
+  memory, shared anonymous and System V shared memory while they live,
+  and the pages tmpfs and memfd files hold); the page lists
   (`Active`, `Inactive` and the rest), slab, page tables and dirty or
   writeback pages are 0.
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the

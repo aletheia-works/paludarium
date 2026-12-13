@@ -112,6 +112,7 @@ mod seccomp_tests;
 mod sem;
 mod seq;
 mod shm;
+mod shmem_account;
 #[cfg(test)]
 mod sock_diag_tests;
 mod sockets;
@@ -1344,7 +1345,11 @@ impl Kernel {
         let group = Arc::new(ThreadGroup::default());
         group.watch(&files.readiness.deadlines);
         files.opener = files::Opener::new(&group, 1);
-        let processes = Arc::new(Processes::new(group.clone()));
+        let mut processes = Processes::new(group.clone());
+        // The pages of `/dev/shm`'s files, which the files' first table
+        // made, are the machine's charges.
+        processes.shmem_charges = files.shmem_charges.clone();
+        let processes = Arc::new(processes);
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
         Kernel {

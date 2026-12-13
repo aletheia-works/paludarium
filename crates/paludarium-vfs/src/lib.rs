@@ -5,6 +5,7 @@ use paludarium_types::Errno;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 mod contents;
+pub use contents::Account;
 use contents::{Contents, Huge, Usage, Vma};
 pub const PATH_MAX: usize = 4096;
 pub const NAME_MAX: usize = 255;
@@ -739,6 +740,12 @@ impl MemFs {
     /// ([`paludarium_host::FileHandle::shmem_pages`]).
     pub fn mark_shmem(&self) {
         lock(&self.tree).shmem = true;
+    }
+    /// Charges the pages its files take from now on against overcommit
+    /// as well as its size ([`Account`]), as shmem's files are
+    /// (`shmem_acct_blocks`); the first account set stays.
+    pub fn set_account(&self, account: Arc<dyn Account>) {
+        lock(&self.tree).usage.set_account(account);
     }
     /// Numbers the files made from now on from `first` on (their inodes),
     /// past the ones a file system it stands beside has, as `/dev`'s names

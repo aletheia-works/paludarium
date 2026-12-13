@@ -1600,8 +1600,12 @@ fn new_bpffs(
 /// The tmpfs on `/dev/shm` from start-up, as systemd mounts it
 /// (`mount_setup`): `mode=01777`, `nosuid`, `nodev` and `strictatime`, its
 /// root owned by root, with the size and inodes a tmpfs has by default, its
-/// files' times from `clock`. The first user namespace owns it.
-pub(crate) fn device_shm(clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>) -> NewTmpfs {
+/// files' times from `clock` and their pages charged to `shmem_charges`
+/// ([`crate::shmem_account`]). The first user namespace owns it.
+pub(crate) fn device_shm(
+    clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
+    shmem_charges: &paludarium_mmu::ShmemCharges,
+) -> NewTmpfs {
     let options = Tmpfs {
         blocks: None,
         inodes: None,
@@ -1623,6 +1627,7 @@ pub(crate) fn device_shm(clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync
     let now = clock().unwrap_or(0);
     let fs = MemFs::with_clock(clock);
     fs.mark_shmem();
+    fs.set_account(crate::shmem_account::ShmemBlocks::new(shmem_charges));
     // A new tree's root, which takes any mode and times.
     let _ = fs.set_mode(b"/", options.mode);
     let _ = fs.set_times(b"/", true, Some(i128::from(now)), Some(i128::from(now)));
@@ -1650,6 +1655,9 @@ fn built_tmpfs(
     let host = Arc::clone(c.shared_host);
     let fs = MemFs::with_clock(Arc::new(move || host.clock(ClockId::Realtime)));
     fs.mark_shmem();
+    fs.set_account(crate::shmem_account::ShmemBlocks::new(
+        &c.processes.shmem_charges,
+    ));
     fs.set_mode(b"/", options.mode)?;
     fs.set_owner(b"/", true, Some(options.uid), Some(options.gid))?;
     let now = c.host.clock(ClockId::Realtime)?;

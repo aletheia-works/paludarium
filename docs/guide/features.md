@@ -5885,7 +5885,12 @@ kernel.
   a child's included, is gone, or the segment is removed and no longer
   attached. Neither `MAP_NORESERVE` nor
   `SHM_NORESERVE` charges, unless overcommit is strict, and droppable
-  memory never does (see [limitations](./limitations)).
+  memory never does. The files of a tmpfs mount, `/dev/shm` and a memfd
+  (but one of `MFD_HUGETLB`) charge each page as a write, `fallocate`, a
+  fault or a long symbolic link takes it in, and give it back as a
+  truncation, a hole punched or the file's end frees it
+  (`shmem_acct_blocks`), so `Committed_AS` and a strict overcommit count
+  them (see [limitations](./limitations)).
   `overcommit_ratio` (50 at first) and
   `overcommit_kbytes` (0) are the machine's too, root's of mode 0644, as
   Linux's `mm/util.c` has them: the ratio takes any `int` (`proc_dointvec`),

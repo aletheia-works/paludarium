@@ -4972,8 +4972,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   セグメントは、作るときに全部を勘定し、そのファイルが生きている間、つまりメモリーの最後の
   マッピング（子のものも含みます）がなくなるか、セグメントを消してどこにもアタッチされなく
   なるまで勘定したままです（`Committed_AS` にも入ります）。`MAP_NORESERVE` と `SHM_NORESERVE` は、
-  オーバーコミットが厳密でなければ勘定せず、捨てられるメモリーは勘定しません
-  （[制限](./limitations) を参照）。
+  オーバーコミットが厳密でなければ勘定せず、捨てられるメモリーは勘定しません。tmpfs マウント、
+  `/dev/shm`、memfd（`MFD_HUGETLB` のものは除きます）のファイルは、書き込み、`fallocate`、
+  フォールト、長いシンボリックリンクがページを持ち込むたびにそのページを勘定し、切り詰め、
+  穴あけ、ファイルの終わりがページを手放すときに戻します（`shmem_acct_blocks`）。なので
+  `Committed_AS` も厳密なオーバーコミットもこれらを数えます（[制限](./limitations) を参照）。
   `overcommit_ratio`（初めは 50）と `overcommit_kbytes`（初めは 0）もマシンのもので、
   Linux の `mm/util.c` と同じく root のモード 0644 のファイルです。ratio は `int` なら何でも
   受け付け（`proc_dointvec`）、kbytes は `unsigned long` なら何でも受け付けます

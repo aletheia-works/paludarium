@@ -7,7 +7,9 @@
 //!
 //! A file system's [`Usage`] counts the pages and inodes its files take,
 //! against the size and inodes it was mounted with, as tmpfs's
-//! `shmem_inode_acct_blocks` and `shmem_reserve_inode` do.
+//! `shmem_inode_acct_blocks` and `shmem_reserve_inode` do, and, on a
+//! file system given an [`Account`], charges the pages against overcommit
+//! too, as `shmem_acct_blocks` does for shmem's files (`VM_NORESERVE`).
 //!
 //! On a mount with `huge=` other than `never`, a page a fault, a write or
 //! `fallocate` takes in comes with a large folio's others: the largest
@@ -18,7 +20,7 @@
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 
 const PAGE: u64 = 4096;
 const ENOSPC: Errno = Errno(28);
@@ -101,6 +103,17 @@ enum Fill {
     Hole,
 }
 
+/// What charges the pages a shmem file system's files take against
+/// overcommit as they are taken, and gives them back as they are freed:
+/// `shmem_acct_blocks` and `shmem_unacct_blocks`, which Linux's
+/// `vm_committed_as` counts.
+pub trait Account: Send + Sync {
+    /// Charges `pages`.
+    fn charge(&self, pages: u64);
+    /// Gives back `pages` charged before.
+    fn uncharge(&self, pages: u64);
+}
+
 /// What a file system's files take: the pages of every file (also of one
 /// unlinked but still open) and of every long symbolic link, and its
 /// inodes, each name of a file that has more than one counting as one, as
@@ -116,6 +129,9 @@ pub(crate) struct Usage {
     /// The files whose large folio went past their end when it came in,
     /// oldest first (`sbinfo->shrinklist`).
     shrinklist: Mutex<Vec<Weak<dyn Shrink>>>,
+    /// What charges the pages against overcommit, for a shmem file
+    /// system's ([`Account`]).
+    account: OnceLock<Arc<dyn Account>>,
 }
 impl Usage {
     /// Takes `n` of `count` unless that goes past `max` (`ENOSPC`).
@@ -129,12 +145,38 @@ impl Usage {
             .map(drop)
             .map_err(|_| ENOSPC)
     }
-    /// Takes `n` pages, `ENOSPC` past the size.
+    /// Takes `n` pages, `ENOSPC` past the size, and charges them
+    /// ([`Account`]).
     pub(crate) fn take_pages(&self, n: u64) -> Result<(), Errno> {
-        Self::take(&self.pages, &self.max_pages, n)
+        Self::take(&self.pages, &self.max_pages, n)?;
+        self.charge(n);
+        Ok(())
+    }
+    /// Takes `n` pages whatever the size says, and charges them.
+    fn add_pages(&self, n: u64) {
+        self.pages.fetch_add(n, Ordering::SeqCst);
+        self.charge(n);
+    }
+    fn charge(&self, n: u64) {
+        if n > 0
+            && let Some(account) = self.account.get()
+        {
+            account.charge(n);
+        }
     }
     pub(crate) fn free_pages(&self, n: u64) {
         self.pages.fetch_sub(n, Ordering::SeqCst);
+        if n > 0
+            && let Some(account) = self.account.get()
+        {
+            account.uncharge(n);
+        }
+    }
+    /// Charges the pages taken from now on against overcommit too
+    /// ([`Account`]); a file system has one account at most, and the
+    /// first one set stays.
+    pub(crate) fn set_account(&self, account: Arc<dyn Account>) {
+        let _ = self.account.set(account);
     }
     /// Takes an inode, `ENOSPC` past the inodes.
     pub(crate) fn take_inode(&self) -> Result<(), Errno> {
@@ -239,7 +281,7 @@ impl Contents {
     fn page(&mut self, index: u64, write_end: u64, unlimited: bool) -> Result<&mut Page, Errno> {
         if !self.pages.contains_key(&index) {
             if unlimited {
-                self.usage.pages.fetch_add(1, Ordering::SeqCst);
+                self.usage.add_pages(1);
                 self.pages.insert(index, Page::Zero);
             } else {
                 self.take_in(index, write_end, None, Fill::Data)?;

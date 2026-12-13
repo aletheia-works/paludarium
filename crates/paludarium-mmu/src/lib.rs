@@ -103,7 +103,8 @@ pub enum Charge {
 /// as they live, which Linux counts in `vm_committed_as`: what
 /// `shmem_acct_size` charges as a file is made, given back by
 /// `shmem_unacct_size` as its inode is evicted
-/// ([`SharedPages::charged`]).
+/// ([`SharedPages::charged`]), and what `shmem_acct_blocks` charges page by
+/// page for the files that were not charged whole ([`Self::add`]).
 #[derive(Clone, Debug, Default)]
 pub struct ShmemCharges(Arc<AtomicU64>);
 
@@ -112,6 +113,20 @@ impl ShmemCharges {
     #[must_use]
     pub fn pages(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
+    }
+    /// Charges `pages` more: those a shmem file takes one by one as it is
+    /// written (`shmem_acct_blocks`).
+    pub fn add(&self, pages: u64) {
+        self.0.fetch_add(pages, Ordering::Relaxed);
+    }
+    /// Gives back `pages` of those [`Self::add`] charged
+    /// (`shmem_unacct_blocks`).
+    pub fn sub(&self, pages: u64) {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                Some(now.saturating_sub(pages))
+            });
     }
 }
 

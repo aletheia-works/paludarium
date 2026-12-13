@@ -141,6 +141,9 @@ pub struct Files {
     /// The names in the machine's `/dev` that the kernel does not make,
     /// which root adds there and devtmpfs keeps for the whole machine.
     pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
+    /// The machine's shmem charges, which the pages of `/dev/shm`'s files
+    /// go to ([`crate::processes::Processes::shmem_charges`]).
+    pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
     /// The machine's filesystem through the mount namespace's table, from
     /// the machine's root ([`Self::fs`] keeps to the process's), shared with
     /// the working directory (`CLONE_FS`), as Linux's `fs_struct` holds the
@@ -236,11 +239,13 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
 /// The first mount namespace's table on `lower`: its mounts, then the
 /// kernel's own `/dev` (a devtmpfs, which the lower filesystem need not
 /// have) and the tmpfs on `/dev/shm`, as Linux has them from start-up,
-/// whose files take their times from `host`'s realtime clock.
+/// whose files take their times from `host`'s realtime clock and charge
+/// their pages to `shmem_charges`.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
     dev_names: &paludarium_vfs::GeneratedBacking,
+    shmem_charges: &paludarium_mmu::ShmemCharges,
 ) -> Arc<paludarium_vfs::MountTable> {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
@@ -279,7 +284,7 @@ fn first_table(
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
         proc,
         devices,
-        crate::mounts::device_shm(clock),
+        crate::mounts::device_shm(clock, shmem_charges),
     );
     table
 }
@@ -365,7 +370,8 @@ impl Default for Files {
         let caches = Arc::default();
         let lower: Arc<dyn FileSystem> = Arc::new(fs);
         let dev_names = device_names(None);
-        let first_mounts = first_table(&lower, None, &dev_names);
+        let shmem_charges = paludarium_mmu::ShmemCharges::default();
+        let first_mounts = first_table(&lower, None, &dev_names, &shmem_charges);
         released_to_notifiers(&first_mounts, &caches);
         let files = Self {
             readiness: Arc::default(),
@@ -375,6 +381,7 @@ impl Default for Files {
             devpts: Arc::default(),
             dev_nodes: Arc::default(),
             dev_names,
+            shmem_charges,
             space: Arc::new(Mutex::new(Space::new(
                 lower,
                 Arc::clone(&first_mounts),
@@ -736,7 +743,12 @@ impl Files {
         self.dev_names = device_names(self.host.as_ref());
         let old = std::mem::replace(
             &mut self.first_mounts,
-            first_table(&fs, self.host.as_ref(), &self.dev_names),
+            first_table(
+                &fs,
+                self.host.as_ref(),
+                &self.dev_names,
+                &self.shmem_charges,
+            ),
         );
         released_to_notifiers(&self.first_mounts, &self.caches);
         // The first namespace goes on with the new table: the old one, as it

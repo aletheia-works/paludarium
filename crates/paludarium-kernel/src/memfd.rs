@@ -445,6 +445,13 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
     }
     let huge = flags & MFD_HUGETLB != 0;
     let fs = Arc::new(paludarium_vfs::MemFs::new());
+    // A shmem file's pages are charged as they are taken
+    // (`shmem_acct_blocks`); hugetlbfs's are reserved apart.
+    if !huge {
+        fs.set_account(crate::shmem_account::ShmemBlocks::new(
+            &c.processes.shmem_charges,
+        ));
+    }
     let mode = if flags & MFD_NOEXEC_SEAL != 0 {
         0o666
     } else {

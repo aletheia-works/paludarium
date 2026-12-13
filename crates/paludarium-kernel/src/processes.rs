@@ -431,8 +431,9 @@ pub struct Processes {
     /// `user_struct`).
     pub(crate) secret_pages: Arc<crate::memfd::SecretPages>,
     /// The pages that shared anonymous memory and System V shared memory
-    /// charge against overcommit while they live, which `Committed_AS`
-    /// counts.
+    /// charge against overcommit while they live, and those the files of
+    /// tmpfs and memfds hold ([`crate::shmem_account`]), which
+    /// `Committed_AS` counts.
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
     /// The machine's keys and keyrings.
     pub(crate) keys: crate::keys::Keys,
@@ -648,7 +649,7 @@ impl Processes {
     /// The pages charged against overcommit (`Committed_AS`) with the
     /// address spaces `memories`, each once ([`Self::memories`]): those of
     /// their private writable memory ([`crate::proc::committed_pages`])
-    /// and those that shared memory keeps while it lives
+    /// and those of shared memory and of tmpfs and memfd files
     /// ([`Self::shmem_charges`]). Both `/proc/meminfo` and a strict
     /// overcommit ([`Self::overcommit`]) count with it.
     pub(crate) fn committed_pages_of(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {

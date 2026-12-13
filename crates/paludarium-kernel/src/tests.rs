@@ -1918,6 +1918,102 @@ fn shared_memory_stays_charged_while_it_lives() {
     }
     assert_eq!(room(&mut f), before);
 }
+/// A memfd's and a tmpfs file's pages are charged against overcommit one
+/// by one as they are taken in, by a write, `fallocate` or a fault, and
+/// given back as they are freed (`shmem_acct_blocks` and
+/// `shmem_unacct_blocks`): `Committed_AS` counts them, and a strict
+/// overcommit leaves less room by them.
+#[test]
+fn shmem_file_pages_are_charged_as_they_are_taken() {
+    const MEMFD_CREATE: u64 = 319;
+    const FALLOCATE: u64 = 285;
+    const FTRUNCATE: u64 = 77;
+    const PWRITE64: u64 = 18;
+    const SYMLINK: u64 = 88;
+    const UNLINK: u64 = 87;
+    let (meminfo, overcommit, name, buf) = (DATA, DATA + 0x40, DATA + 0xc0, DATA + 0x100);
+    let mut f = fixture();
+    f.mem.write(GuestAddr(meminfo), b"/proc/meminfo\0").unwrap();
+    f.mem
+        .write(GuestAddr(overcommit), b"/proc/sys/vm/overcommit_memory\0")
+        .unwrap();
+    f.mem.write(GuestAddr(name), b"m\0").unwrap();
+    let committed = |f: &mut Fixture| {
+        let fd = f.ret(2, &[meminfo, 0, 0]);
+        let n = f.ret(0, &[fd, buf, 4096]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let mut text = vec![0u8; n as usize];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("Committed_AS:"))
+            .unwrap()
+            .to_owned();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let set = |f: &mut Fixture, path: u64, value: &[u8]| {
+        f.mem.write(GuestAddr(buf), value).unwrap();
+        let fd = f.ret(2, &[path, 1, 0]);
+        assert_eq!(f.ret(1, &[fd, buf, value.len() as u64]), value.len() as u64);
+        assert_eq!(f.ret(3, &[fd]), 0);
+    };
+    committed(&mut f);
+    let start = committed(&mut f);
+    // Written pages count, a hole does not, and `fallocate`'s do.
+    let memfd = f.ret(MEMFD_CREATE, &[name, 0]);
+    assert_eq!(f.ret(PWRITE64, &[memfd, buf, 1, 0]), 1);
+    assert_eq!(f.ret(PWRITE64, &[memfd, buf, 1, 5 * 4096]), 1);
+    assert_eq!(committed(&mut f), start + 2 * 4);
+    assert_eq!(f.ret(FALLOCATE, &[memfd, 0, 0, 4 * 4096]), 0);
+    assert_eq!(committed(&mut f), start + 5 * 4);
+    // A fault takes its page in too.
+    assert_eq!(f.ret(FTRUNCATE, &[memfd, 8 * 4096]), 0);
+    let mapped = f.ret(syscalls::nr::MMAP, &[0, 8 * 4096, 3, 1, memfd, 0]);
+    f.mem.write(GuestAddr(mapped + 7 * 4096), b"x").unwrap();
+    assert_eq!(committed(&mut f), start + 6 * 4);
+    assert_eq!(f.ret(syscalls::nr::MUNMAP, &[mapped, 8 * 4096]), 0);
+    // A truncation gives its pages back, and so does the last close.
+    assert_eq!(f.ret(FTRUNCATE, &[memfd, 4096]), 0);
+    assert_eq!(committed(&mut f), start + 4);
+    assert_eq!(f.ret(3, &[memfd]), 0);
+    assert_eq!(committed(&mut f), start);
+    // So with `/dev/shm`'s files, and a long symbolic link's page.
+    f.mem.write(GuestAddr(name), b"/dev/shm/f\0").unwrap();
+    let file = f.ret(2, &[name, 0o102, 0o600]);
+    assert_eq!(f.ret(PWRITE64, &[file, buf, 1, 0]), 1);
+    assert_eq!(committed(&mut f), start + 4);
+    let target = [b'x'; 200];
+    f.mem.write(GuestAddr(buf), &target).unwrap();
+    f.mem
+        .write(GuestAddr(buf + 200), b"\0/dev/shm/l\0")
+        .unwrap();
+    assert_eq!(f.ret(SYMLINK, &[buf, buf + 201]), 0);
+    assert_eq!(committed(&mut f), start + 2 * 4);
+    // `committed` read over the link's name.
+    f.mem.write(GuestAddr(buf), b"/dev/shm/l\0").unwrap();
+    assert_eq!(f.ret(UNLINK, &[buf]), 0);
+    assert_eq!(f.ret(UNLINK, &[name]), 0);
+    assert_eq!(f.ret(3, &[file]), 0);
+    assert_eq!(committed(&mut f), start);
+    // A strict overcommit leaves less room by what a memfd holds.
+    set(&mut f, overcommit, b"2");
+    let room = |f: &mut Fixture| match f.kernel.processes.overcommit(&f.mem, true) {
+        paludarium_mmu::Overcommit::Never { room } => room,
+        other => panic!("{other:?}"),
+    };
+    let before = room(&mut f);
+    f.mem.write(GuestAddr(name), b"m\0").unwrap();
+    let memfd = f.ret(MEMFD_CREATE, &[name, 0]);
+    assert_eq!(f.ret(FALLOCATE, &[memfd, 0, 0, 3 * 4096]), 0);
+    assert_eq!(room(&mut f), before - 3);
+    assert_eq!(f.ret(3, &[memfd]), 0);
+    assert_eq!(room(&mut f), before);
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

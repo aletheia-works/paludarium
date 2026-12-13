@@ -1000,6 +1000,7 @@ mod linux {
         processes_modify_ldt => ("modify-ldt", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_monitor => ("monitor", "process", root),
+        processes_mount_escape => ("mount-escape", "process"),
         // Runs a program of another user's on its own mounts.
         processes_mount_flags => ("mount-flags", "process", root),
         processes_mount_names => ("mount-names", "process"),

@@ -60,7 +60,7 @@ impl ProgramName {
     /// file.
     pub(crate) fn get(&self) -> Vec<u8> {
         let (path, removed) = match &self.place {
-            Some(place) => crate::page_cache::Place::at(place),
+            Some(place) => crate::page_cache::Place::name(place),
             None => (self.path.clone(), false),
         };
         let unlinked = removed

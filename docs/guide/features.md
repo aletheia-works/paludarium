@@ -6263,7 +6263,9 @@ kernel.
   device as glibc's `major` and `minor` take it apart), and
   the name in Linux's column: the file's path, with a newline in it as
   `\012`, where renames of it or of a directory above it have moved it
-  (`d_move`), followed by a space and `(deleted)` once the name it has is
+  (`d_move`), or `/` while a rename through another mount has moved it out
+  of the root of the mount it was opened through (`d_path` stops at the
+  file system's root), followed by a space and `(deleted)` once the name it has is
   removed through any mount, in any mount namespace (`d_delete`),
   `/memfd:<name> (deleted)`,
   `/dev/zero (deleted)` for shared anonymous memory, `[heap]` or `[stack]`.
@@ -6430,6 +6432,7 @@ kernel.
   and `stat` follows it to the file. `readlink` gives Linux's names: the
   file's path with `.`, `..` and symbolic links resolved, where renames of
   it or of a directory above it, by any process, have moved it (`d_move`),
+  or `/` while that is out of the root of the mount it was opened through,
   also when it was opened through a symbolic link (`/proc/<pid>/…`
   for this process's entries, `/proc` for procfs's root), followed by a space and `(deleted)` once
   nothing names it, `pipe:[<inode>]`, `socket:[<inode>]`,

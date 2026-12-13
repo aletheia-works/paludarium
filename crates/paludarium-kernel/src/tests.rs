@@ -20889,6 +20889,109 @@ mod mapping_names {
     }
 
     #[test]
+    fn a_name_moved_out_of_the_root_of_its_mount_is_slash_until_it_comes_back() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        // readlink("/proc/self/fd/<fd>").
+        let link = |f: &mut Fixture, fd: u64| {
+            let proc = path(f, 14, format!("/proc/self/fd/{fd}").as_bytes());
+            let n = f.ret(89, &[proc, DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            let mut buf = vec![0; n as usize];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+            buf
+        };
+        let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+            let (from, to) = (path(f, 12, from), path(f, 13, to));
+            assert_eq!(f.ret(82, &[from, to]), 0);
+        };
+        // "/dir" bound at "/alias", and "/other" beside it.
+        for (n, name) in [&b"/dir"[..], b"/alias", b"/other"].into_iter().enumerate() {
+            let at = path(&f, n as u64, name);
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        let (dir, alias) = (path(&f, 0, b"/dir"), path(&f, 1, b"/alias"));
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        // "/alias/file" opened and mapped through the bind mount.
+        let file = path(&f, 3, b"/alias/file");
+        let fd = f.ret(2, &[file, 0o102, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/file"[..]));
+        // Moved through the first mount out of "/dir", the bind mount's
+        // root: `d_path` reaches the file system's root short of the
+        // mount's, and names it "/".
+        rename(&mut f, b"/dir/file", b"/other/file");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        assert_eq!(link(&mut f, fd), b"/");
+        // Moved on outside it, it stays "/"; back under it, it is at the
+        // bind mount again, as is one under "/dir" moved with it.
+        rename(&mut f, b"/other/file", b"/other/moved");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        rename(&mut f, b"/other/moved", b"/dir/back");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/back"[..]));
+        assert_eq!(link(&mut f, fd), b"/alias/back");
+        // Out again, and removed there: "/ (deleted)".
+        rename(&mut f, b"/dir/back", b"/other/gone");
+        let gone = path(&f, 4, b"/other/gone");
+        assert_eq!(f.ret(87, &[gone]), 0);
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/ (deleted)"[..]));
+        assert_eq!(link(&mut f, fd), b"/ (deleted)");
+        // unshare(CLONE_NEWNS): one mapped through the bind mount of the
+        // first namespace, moved out from this one.
+        let file = path(&f, 5, b"/alias/next");
+        let fd = f.ret(2, &[file, 0o102, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        rename(&mut f, b"/dir/next", b"/other/next");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        assert_eq!(link(&mut f, fd), b"/");
+        rename(&mut f, b"/other/next", b"/dir/again");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/again"[..]));
+        // Out once more, read by a reader whose root (chroot("/other")) is
+        // where the file is: `d_path` goes up through the bind mount, which
+        // never reaches that root, so the name is "/" for it too. The maps
+        // and the fd directory are opened before, as "/other" has no /proc.
+        rename(&mut f, b"/dir/again", b"/other/again");
+        let maps = path(&f, 6, b"/proc/self/maps");
+        let maps = f.ret(2, &[maps, 0, 0]);
+        let fds = path(&f, 7, b"/proc/self/fd");
+        let fds = f.ret(2, &[fds, 0o200000, 0]);
+        assert!(maps < 1 << 32 && fds < 1 << 32, "{maps:#x} {fds:#x}");
+        let other = path(&f, 2, b"/other");
+        assert_eq!(f.ret(161, &[other]), 0);
+        // pread into four anonymous pages.
+        let buf = f.ret(9, &[0, 0x4000, 3, 0x22, u64::MAX, 0]);
+        assert!(buf < 1 << 47, "{buf:#x}");
+        let n = f.ret(17, &[maps, buf, 0x4000, 0]);
+        assert!(n < 0x4000, "{n:#x}");
+        let mut text = vec![0; n as usize];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        let start = format!("{at:08x}-");
+        let line = text
+            .split(|&b| b == b'\n')
+            .find(|line| line.starts_with(start.as_bytes()))
+            .unwrap();
+        assert!(line.ends_with(b" /"), "{}", String::from_utf8_lossy(line));
+        // readlinkat(fds, "<fd>").
+        let name_at = path(&f, 8, fd.to_string().as_bytes());
+        let n = f.ret(267, &[fds, name_at, DATA + 0x1000, 0x100]);
+        assert_eq!(n, 1);
+        let mut buf = [0; 1];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+        assert_eq!(&buf, b"/");
+    }
+
+    #[test]
     fn a_rename_in_another_mount_namespace_moves_a_programs_name_too() {
         let mut f = fixture();
         let path = |f: &Fixture, n: u64, p: &[u8]| {

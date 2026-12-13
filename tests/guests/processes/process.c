@@ -18286,6 +18286,150 @@ static int mt_inner(const char *self) {
     printf("left=%d\n", mt_dev(other) == base);
     return 0;
 }
+/* The mount-escape case: in a mount namespace of a user namespace of its
+   own, a file opened and mapped through a bind mount of a directory, then
+   renamed through another mount out of that directory, is named "/" in
+   /proc/self/maps and /proc/self/fd (Linux's d_path stops at the file
+   system's root short of the bind mount's), "/ (deleted)" once removed,
+   and at the bind mount again once a rename brings it back under its
+   root; also when the rename is made from another mount namespace, and
+   for a reader whose root (chroot) is where the file is. Names
+   are printed relative to the case's own directory, nothing of the
+   machine's. */
+static char me_base[] = "/tmp/paludarium-mount-escape-XXXXXX";
+static void me_path(char *out, const char *name) { snprintf(out, 256, "%s/%s", me_base, name); }
+static const char *me_relative(const char *name) {
+    size_t n = strlen(me_base);
+    if (!strcmp(name, "/") || !strcmp(name, "/ (deleted)")) return name;
+    return strncmp(name, me_base, n) || name[n] != '/' ? "elsewhere" : name + n + 1;
+}
+static void me_names(const char *what, void *at, int fd) {
+    char seen[4096], link[64], linked[4096] = {0};
+    rn_maps_name((uintptr_t)at, seen, sizeof seen);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    long n = readlink(link, linked, sizeof linked - 1);
+    printf("%s: mapped %s", what, seen[0] ? me_relative(seen) : "none");
+    printf(", open %s\n", n < 0 ? "none" : me_relative(linked));
+}
+static int me_open(const char *name, void **map) {
+    char path[256];
+    me_path(path, name);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0 || ftruncate(fd, 4096)) return -1;
+    *map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    return *map == MAP_FAILED ? -1 : fd;
+}
+static int me_rename(const char *from, const char *to) {
+    char a[256], b[256];
+    me_path(a, from);
+    me_path(b, to);
+    if (!rename(a, b)) return 0;
+    printf("rename %s errno=%d\n", from, errno);
+    return 1;
+}
+static int me_inner(void) {
+    char path[256], other[256];
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
+        printf("private errno=%d\n", errno);
+        return 60;
+    }
+    const char *dirs[] = {"dir", "alias", "other"};
+    for (unsigned i = 0; i < 3; i++) {
+        me_path(path, dirs[i]);
+        if (mkdir(path, 0755)) return 61;
+    }
+    me_path(path, "dir");
+    me_path(other, "alias");
+    if (mount(path, other, NULL, MS_BIND, NULL)) {
+        printf("bind errno=%d\n", errno);
+        return 62;
+    }
+    void *map;
+    int fd = me_open("alias/file", &map);
+    if (fd < 0) return 63;
+    me_names("opened through the bind", map, fd);
+    if (me_rename("dir/file", "other/file")) return 64;
+    me_names("moved out of its root", map, fd);
+    if (me_rename("other/file", "other/moved")) return 65;
+    me_names("moved on outside it", map, fd);
+    if (me_rename("other/moved", "dir/back")) return 66;
+    me_names("moved back under it", map, fd);
+    if (me_rename("dir/back", "other/gone")) return 67;
+    me_path(path, "other/gone");
+    if (unlink(path)) return 68;
+    me_names("removed outside it", map, fd);
+    /* Opened here, moved out from another mount namespace. */
+    fd = me_open("alias/next", &map);
+    if (fd < 0) return 69;
+    if (syscall(SYS_unshare, CLONE_NEWNS)) {
+        printf("unshare errno=%d\n", errno);
+        return 70;
+    }
+    if (me_rename("dir/next", "other/next")) return 71;
+    me_names("moved out from another namespace", map, fd);
+    if (me_rename("other/next", "dir/again")) return 72;
+    me_names("moved back from another namespace", map, fd);
+    /* Out once more, read from a root (chroot) where the file is: the walk
+       up through the bind mount never reaches that root. The maps and the
+       fd directory are opened before, as that root has no /proc. */
+    if (me_rename("dir/again", "other/again")) return 73;
+    int maps = open("/proc/self/maps", O_RDONLY);
+    int fds = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    me_path(path, "other");
+    if (maps < 0 || fds < 0 || chroot(path)) return 74;
+    static char text[1 << 16];
+    char want[32], linked[4096] = {0}, number[16];
+    long got = 0, n;
+    while (got < (long)sizeof text - 1 && (n = pread(maps, text + got, sizeof text - 1 - got, got)) > 0)
+        got += n;
+    text[got] = 0;
+    snprintf(want, sizeof want, "%08lx-", (unsigned long)(uintptr_t)map);
+    char *line = text, *name = NULL;
+    while ((line = strstr(line, want)) && line != text && line[-1] != '\n') line++;
+    if (line) {
+        line[strcspn(line, "\n")] = 0;
+        name = strchr(line, '/');
+    }
+    snprintf(number, sizeof number, "%d", fd);
+    n = readlinkat(fds, number, linked, sizeof linked - 1);
+    printf("under another root: mapped %s", name ? me_relative(name) : "none");
+    printf(", open %s\n", n < 0 ? "none" : me_relative(linked));
+    fflush(stdout);
+    return 0;
+}
+static int mount_escape_case(void) {
+    if (!mkdtemp(me_base)) return 80;
+    chmod(me_base, 0755);
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) {
+            printf("unshare errno=%d\n", errno);
+            _exit(90);
+        }
+        char map[64];
+        snprintf(map, sizeof map, "0 %d 1", (int)uid);
+        int setgroups = mt_write("/proc/self/setgroups", "deny");
+        int uids = mt_write("/proc/self/uid_map", map);
+        snprintf(map, sizeof map, "0 %d 1", (int)gid);
+        printf("maps=%d %d %d\n", setgroups, uids, mt_write("/proc/self/gid_map", map));
+        _exit(me_inner());
+    }
+    printf("status=%d\n", reaped(child));
+    char path[256];
+    me_path(path, "other/again");
+    unlink(path);
+    const char *dirs[] = {"dir", "alias", "other"};
+    for (unsigned i = 0; i < 3; i++) {
+        me_path(path, dirs[i]);
+        rmdir(path);
+    }
+    printf("cleaned=%d\n", rmdir(me_base) == 0);
+    return 0;
+}
 static int mounts_case(const char *self) {
     if (!mkdtemp(mt_base)) return 93;
     chmod(mt_base, 0755);
@@ -51371,6 +51515,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mounts")) return mounts_case(self);
     if (!strcmp(mode, "mounts-exe")) return mt_exe_case();
     if (!strcmp(mode, "binds")) return binds_case();
+    if (!strcmp(mode, "mount-escape")) return mount_escape_case();
     if (!strcmp(mode, "remounts")) return remounts_case();
     if (!strcmp(mode, "moves")) return moves_case();
     if (!strcmp(mode, "trees")) return trees_case();

@@ -698,7 +698,10 @@ impl Files {
                         namespaced
                             .paths_showing(from, to)
                             .into_iter()
-                            .filter_map(|(from, to)| Some((from, to?)))
+                            .filter_map(|(from, to)| match to {
+                                paludarium_vfs::Shown::At(to) => Some((from, to)),
+                                paludarium_vfs::Shown::Out(_) => None,
+                            })
                             .filter(|(from, _)| key(&*theirs, from).as_ref() == Some(at)),
                     );
                 }
@@ -8284,6 +8287,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn out_of_mount(&self) -> bool {
+        match &self.file {
+            Shown::File(file) => file.out_of_mount(),
+            Shown::Stat(_) => false,
+        }
+    }
     fn file_system(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.file_system(),
@@ -11231,6 +11240,17 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         // The descriptor of a symbolic link itself names the link.
         _ if any.is_some_and(|v| v.is::<LinkPath>()) => {
             paludarium_vfs::normalize_path(&d.path).unwrap_or_else(|_| d.path.clone())
+        }
+        // Out of the root of the mount it was opened through: `d_path`
+        // stops at the file system's root, short of the mount's, and names
+        // it `/`.
+        _ if d.file.out_of_mount() => {
+            let unlinked = d.file.dentry_path().is_some_and(|(_, unlinked)| unlinked);
+            if unlinked || stat.links == 0 {
+                b"/ (deleted)".to_vec()
+            } else {
+                b"/".to_vec()
+            }
         }
         _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {
             let mut path = opened_path(d);

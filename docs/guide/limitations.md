@@ -44,15 +44,13 @@ verified.
   has not been compared with a real CPU.
 - **`/proc/self/maps`, in part**: the stack's VMA has its full size from the
   start, where Linux's grows as it is used.
-- **A working directory or a file's name moved out of its mount's root**:
-  a rename moves every process's working directory (and root), and the
-  names of open and mapped files (in the maps, a core's `NT_FILE` note and
-  `/proc/<pid>/exe`), at or below any path where a mount, in any mount
-  namespace, shows the renamed file. One reached through a mount whose
-  root the new name is not under (a bind mount, or the mount in another
-  mount namespace) stays at the old path, for `getcwd`, `/proc/<pid>/cwd`
-  and lookups from it and in those names, where Linux's `d_move` moves it
-  out of that mount too.
+- **A working directory moved out of its mount's root**: a rename moves
+  every process's working directory (and root) at or below any path where
+  a mount, in any mount namespace, shows the renamed file. One reached
+  through a mount whose root the new name is not under (a bind mount, or
+  the mount in another mount namespace) stays at the old path, for
+  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
+  moves it out of that mount too.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

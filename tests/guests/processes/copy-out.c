@@ -623,9 +623,12 @@ static long drained(int fd) {
 /* write, send, writev and sendmsg on an AF_UNIX stream from a buffer that
  * runs into an unmapped page. Linux's unix_stream_sendmsg copies each part
  * in as it sends it, so the parts before the one the fault lands in go and
- * the call gives their bytes, or EFAULT for none; a peer that closed has
- * shut this end's sending down, EPIPE before any copy. SO_SNDBUF 4096 makes the parts 4032 bytes. A datagram is whole or
- * not at all. A read that faults in the second part takes the first. */
+ * the call gives their bytes, or EFAULT for none; with MSG_OOB a fault on
+ * the last byte, which queue_oob copies once the data has gone, gives the
+ * data's bytes. A peer that closed has shut this end's sending down,
+ * EPIPE before any copy. SO_SNDBUF 4096 makes the parts 4032 bytes. A
+ * datagram is whole or not at all. A read that faults in the second part
+ * takes the first. */
 static int case_socket_send(void) {
     long page = sysconf(_SC_PAGESIZE);
     char *map = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -653,6 +656,13 @@ static int case_socket_send(void) {
     printf(" got=%ld\n", drained(s[1]));
     struct msghdr message = {.msg_iov = two, .msg_iovlen = 2};
     printf("sendmsg: second=%ld", result(sendmsg(s[0], &message, 0)));
+    printf(" got=%ld\n", drained(s[1]));
+    // MSG_OOB sends all but the last byte as data, then the last out of
+    // band: a fault on that byte alone leaves the data sent.
+    printf("oob: last=%ld", result(send(s[0], end - 100, 101, MSG_OOB)));
+    printf(" got=%ld", drained(s[1]));
+    printf(" only=%ld", result(send(s[0], end, 1, MSG_OOB)));
+    printf(" inside=%ld", result(send(s[0], end - 100, 200, MSG_OOB)));
     printf(" got=%ld\n", drained(s[1]));
     close(s[1]);
     printf("closed: first=%ld\n", result(send(s[0], first, sizeof whole, MSG_NOSIGNAL)));

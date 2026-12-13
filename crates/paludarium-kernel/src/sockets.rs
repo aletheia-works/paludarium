@@ -2329,7 +2329,7 @@ fn send_to_file(
         &file,
         socket,
         to.as_ref(),
-        (&bytes, faulted),
+        (&bytes, faulted, len),
         a[3],
         &mut Passed::new(),
         sender,
@@ -2450,7 +2450,7 @@ fn send_message_file(
         &file,
         socket,
         to.as_ref(),
-        (&bytes, faulted),
+        (&bytes, faulted, total),
         a[2],
         &mut passed,
         sender,
@@ -2508,20 +2508,28 @@ fn receive_message_file(
 /// the last one out of band, as Linux's `unix_stream_sendmsg` and
 /// `queue_oob`; the descriptors go with the first part sent, and every part
 /// carries `sender`'s credentials. A datagram goes `to` the socket an
-/// address named, if any. Bytes whose copy faulted send the parts before
-/// the fault ([`copied_in`]), and so never reach an out-of-band byte.
+/// address named, if any. Bytes whose copy faulted, of the `len` asked
+/// for, send the parts before the fault ([`copied_in`]); a fault on the
+/// out-of-band byte alone sends all the data before it, which the send
+/// then returns, as `unix_stream_sendmsg` returns `sent ? : err` when
+/// `queue_oob`'s copy fails.
 #[expect(clippy::too_many_arguments, reason = "sendmsg's own parts")]
 fn send_bytes(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &SocketPairEnd,
     to: Option<&Arc<crate::unix::UnixSocket>>,
-    (bytes, faulted): (&[u8], bool),
+    (bytes, faulted, len): (&[u8], bool, usize),
     flags: u64,
     passed: &mut Passed,
     sender: Sender,
 ) -> Result<u64, Errno> {
     let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    if flags & MSG_OOB != 0 && faulted && !bytes.is_empty() && bytes.len() + 1 == len {
+        return crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
+            socket.send(b, passed, sender)
+        });
+    }
     let Some((&last, data)) = bytes
         .split_last()
         .filter(|_| flags & MSG_OOB != 0 && !faulted)

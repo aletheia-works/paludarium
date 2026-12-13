@@ -5212,6 +5212,14 @@ fn integration_stream_send_from_a_faulting_buffer_sends_the_parts_before_it() {
     // One that faults in the first part sends nothing.
     assert_eq!(f.ret(1, [a, end - 100, 8064, 0, 0, 0]), efault);
     assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), eagain);
+    // With MSG_OOB, a fault on the last byte alone leaves the data sent;
+    // one byte, or a fault inside the data's first part, sends nothing.
+    let oob = 1;
+    assert_eq!(f.ret(44, [a, end - 100, 101, oob, 0, 0]), 100);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), 100);
+    assert_eq!(f.ret(44, [a, end, 1, oob, 0, 0]), efault);
+    assert_eq!(f.ret(44, [a, end - 100, 200, oob, 0, 0]), efault);
+    assert_eq!(f.ret(0, [b, src, 8064, 0, 0, 0]), eagain);
     // A peer that closed shut this end's sending down, which a send finds
     // before it copies anything.
     assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);

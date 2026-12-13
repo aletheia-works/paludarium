@@ -577,6 +577,12 @@ verified.
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
   one the fault is in.
+- **The out-of-band byte of a blocking AF_UNIX stream send**: once a
+  `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
+  send buffer before it takes the last byte. Here the byte does not wait:
+  with the buffer full, the send returns the data's count at once, without
+  the byte, and a byte that faults returns that count without waiting
+  first.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches

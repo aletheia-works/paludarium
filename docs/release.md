@@ -267,7 +267,7 @@ itself.
    repository `aletheia-works/paludarium`, workflow `publish.yml` and
    environment `release`. npm also requires `repository.url` in
    `package.json` to match (it does) and its supported runner and CLI (npm
-   12.2.0 on Node 26.12.0 here). Revoke the one-time tokens of the first
+   12.2.3 on the latest Node here). Revoke the one-time tokens of the first
    publication on crates.io and npm and delete their `release` environment
    secrets. Confirm: each crate's and the npm package's Trusted Publishing
    settings show exactly that repository, workflow and environment. Without

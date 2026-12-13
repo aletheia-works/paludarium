@@ -5,7 +5,9 @@
 //! Linux whose files are all in memory: there is no block device.
 
 use crate::syscalls::Context;
+use paludarium_host::FileHandle;
 use paludarium_types::Errno;
+use std::sync::Arc;
 
 /// The counts of a thread, or of a process's threads together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,18 +27,34 @@ impl Io {
     }
 }
 
+thread_local! {
+    /// The read or write running on this thread looked its descriptor up to
+    /// an eventfd ([`looked_up`]).
+    static EVENTFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes the file the running read or write looked its descriptor up to,
+/// so that [`account`] takes its kind from that lookup rather than from a
+/// second one, which another thread's `close` or `dup2` could change.
+pub(crate) fn looked_up(file: &Arc<dyn FileHandle>) {
+    EVENTFD.set(
+        file.as_any()
+            .is_some_and(|any| any.is::<crate::events::EventCounter>()),
+    );
+}
+
+/// Forgets what an earlier call noted ([`looked_up`]), before the next one runs.
+pub(crate) fn forget_lookup() {
+    EVENTFD.set(false);
+}
+
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
 /// thread ([`counted`]).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
     // An eventfd refuses too small a buffer or too large a value in its own
     // read and write, past every check `vfs_read` and `vfs_write` make.
-    let in_file = n <= 1
-        && ret == Errno::EINVAL.to_syscall_return()
-        && c.files.descriptor(a[0]).is_ok_and(|d| {
-            d.file
-                .as_any()
-                .is_some_and(|any| any.is::<crate::events::EventCounter>())
-        });
+    let eventfd = EVENTFD.replace(false);
+    let in_file = n <= 1 && ret == Errno::EINVAL.to_syscall_return() && eventfd;
     if let Some(io) = counted(n, a, ret, in_file) {
         c.group.account_io(c.tid, io);
     }
@@ -55,8 +73,8 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// position (`ESPIPE`); in `preadv` and `pwritev` (and `preadv2`'s and
 /// `pwritev2`'s other than at -1) only a negative position, as `do_preadv`
 /// counts even a bad descriptor; `readv` and `writev` always count.
-/// `splice`, `tee`, `vmsplice`, sockets'
-/// `recv` and `send` families and `io_uring` count nothing, as on Linux.
+/// `splice`, `tee`, `vmsplice`, sockets' `recv` and `send` families and
+/// `io_uring` count nothing, as on Linux.
 pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Option<Io> {
     let value = ret as i64;
     let error = (-4095..0).contains(&value).then(|| Errno(-value as i32));
@@ -150,6 +168,18 @@ mod tests {
 
     fn failed(e: Errno) -> u64 {
         e.to_syscall_return()
+    }
+
+    #[test]
+    fn the_lookup_notes_an_eventfd_until_forgotten() {
+        let eventfd: Arc<dyn FileHandle> =
+            Arc::new(crate::events::EventCounter::new(0, 0, Arc::default()).unwrap());
+        looked_up(&eventfd);
+        assert!(EVENTFD.get());
+        forget_lookup();
+        assert!(!EVENTFD.get());
+        looked_up(&eventfd);
+        assert!(EVENTFD.replace(false));
     }
 
     #[test]

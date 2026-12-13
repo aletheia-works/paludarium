@@ -6628,6 +6628,7 @@ mod mtime_tests {
 }
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
+    crate::io_accounting::forget_lookup();
     let result = run(c, n, a);
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
@@ -6825,6 +6826,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         0 | 1 => {
             let requested = usize::try_from(a[2].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
             let d = Some(c.files.descriptor(a[0])?);
+            if let Some(d) = &d {
+                crate::io_accounting::looked_up(&d.file);
+            }
             if let Some(d) = &d
                 && (cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file))
             {

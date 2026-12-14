@@ -32,6 +32,14 @@ pub(crate) const SUPPORTED: u64 = CLONE_NEWTIME
     | CLONE_NEWIPC
     | CLONE_NEWPID
     | CLONE_NEWNET;
+/// `NET_NS_INIT_ID`: the first network namespace's ID, which is its cookie.
+pub(crate) const NET_NS_INIT_ID: u64 = 7;
+/// The ID of a namespace made now, which all kinds draw in turn from after
+/// the first namespaces' (`__ns_tree_gen_id`, after `NS_LAST_INIT_ID`, 8).
+pub(crate) fn next_namespace_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
 /// Every namespace flag; those not in [`SUPPORTED`] are `EINVAL`, as from a
 /// kernel built without them.
 pub(crate) const ALL: u64 = SUPPORTED | CLONE_NEWUSER;

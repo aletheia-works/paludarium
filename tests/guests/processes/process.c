@@ -45917,6 +45917,87 @@ int main(int argc, char **argv) {
         close(sv[0]); close(sv[1]);
         return 0;
     }
+    if (!strcmp(mode, "socket-cookies")) {
+        /* SO_COOKIE and SO_NETNS_COOKIE, as Linux's sk_getsockopt gives
+           them: a socket's cookie, made when first asked for, the same each
+           time and another socket's another; and the cookie of the network
+           namespace the socket was made in. A child makes a namespace, whose
+           internet and netlink sockets it asks; its cookie is another,
+           drawn after the first namespace's, and a socket made before keeps
+           the first's. Cookies differ from boot to boot, so only how they
+           compare is printed. */
+#define SC_COOKIE 57
+#define SC_NETNS_COOKIE 71
+        int sv[2];
+        printf("pair=%d\n", socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+        unsigned long long first[2], first_net = 0;
+        socklen_t len = 8;
+        int failed = getsockopt(sv[0], SOL_SOCKET, SC_COOKIE, &first[0], &len);
+        len = 8;
+        failed |= getsockopt(sv[1], SOL_SOCKET, SC_COOKIE, &first[1], &len);
+        len = 8;
+        failed |= getsockopt(sv[0], SOL_SOCKET, SC_NETNS_COOKIE, &first_net, &len);
+        printf("first namespace: failed=%d pair-differs=%d nonzero=%d namespace-nonzero=%d\n", failed,
+               first[0] != first[1], first[0] && first[1], first_net != 0);
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int sockets[4] = {socket(AF_UNIX, SOCK_DGRAM, 0), socket(AF_INET, SOCK_STREAM, 0),
+                              socket(AF_INET6, SOCK_DGRAM, 0), socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE)};
+            printf("made: unix=%d inet=%d inet6=%d netlink=%d\n", sockets[0] >= 0, sockets[1] >= 0,
+                   sockets[2] >= 0, sockets[3] >= 0);
+            unsigned long long cookies[4], again, nets[4], old = 0;
+            int got = 0, same = 1, nonzero = 1, distinct = 1, one_net = 1;
+            for (int i = 0; i < 4; i++) {
+                socklen_t l = 8;
+                got |= getsockopt(sockets[i], SOL_SOCKET, SC_COOKIE, &cookies[i], &l) || l != 8;
+                l = 8;
+                got |= getsockopt(sockets[i], SOL_SOCKET, SC_COOKIE, &again, &l) || l != 8;
+                same &= again == cookies[i];
+                nonzero &= cookies[i] != 0;
+                distinct &= cookies[i] != first[0] && cookies[i] != first[1];
+                for (int j = 0; j < i; j++) distinct &= cookies[j] != cookies[i];
+                l = 8;
+                got |= getsockopt(sockets[i], SOL_SOCKET, SC_NETNS_COOKIE, &nets[i], &l) || l != 8;
+                one_net &= nets[i] == nets[0];
+            }
+            socklen_t l = 8;
+            got |= getsockopt(sv[0], SOL_SOCKET, SC_NETNS_COOKIE, &old, &l);
+            printf("new namespace: failed=%d same=%d nonzero=%d distinct=%d one-namespace=%d another=%d later=%d "
+                   "old-socket-keeps=%d\n",
+                   got, same, nonzero, distinct, one_net, nets[0] != first_net, nets[0] > first_net, old == first_net);
+            /* The lengths each takes: SO_COOKIE at least 8, cut to 8;
+               SO_NETNS_COOKIE exactly 8. */
+            unsigned char big[16];
+            l = 4;
+            errno = 0;
+            int r = getsockopt(sockets[1], SOL_SOCKET, SC_COOKIE, big, &l);
+            printf("cookie-4=%d errno=%d\n", r, r ? errno : 0);
+            l = 16;
+            memset(big, 0, sizeof big);
+            r = getsockopt(sockets[1], SOL_SOCKET, SC_COOKIE, big, &l);
+            printf("cookie-16=%d len=%u same=%d\n", r, (unsigned)l, !memcmp(big, &cookies[1], 8));
+            l = 4;
+            errno = 0;
+            r = getsockopt(sockets[1], SOL_SOCKET, SC_NETNS_COOKIE, big, &l);
+            printf("netns-cookie-4=%d errno=%d\n", r, r ? errno : 0);
+            l = 16;
+            errno = 0;
+            r = getsockopt(sockets[1], SOL_SOCKET, SC_NETNS_COOKIE, big, &l);
+            printf("netns-cookie-16=%d errno=%d\n", r, r ? errno : 0);
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        close(sv[0]);
+        close(sv[1]);
+#undef SC_COOKIE
+#undef SC_NETNS_COOKIE
+        return 0;
+    }
     if (!strcmp(mode, "socket-credentials")) {
         /* SO_PASSCRED and SCM_CREDENTIALS on socket pairs, as Linux's
            af_unix and scm.c have them: a message carries its sender's

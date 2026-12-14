@@ -1017,6 +1017,12 @@ kernel.
   `SO_ACCEPTCONN`, `SO_PEERCRED` and `SO_PEERPIDFD` (the peer process,
   below) can only be read. `SO_SNDBUF` and `SO_RCVBUF` are doubled and kept at Linux's
   floors and ceiling, and `SO_LINGER` takes a `struct linger`.
+  `SO_COOKIE` reads the socket's cookie, made when first asked for and the
+  one `sock_diag` and `bpf_get_socket_cookie` give, into at least 8 bytes
+  (`EINVAL`). `SO_NETNS_COOKIE` reads the cookie of the network namespace
+  the socket was made in, into exactly 8: the namespace's ID, 7 for the
+  first (`NET_NS_INIT_ID`) and the next of a count from 10 for each new
+  one (`__ns_tree_gen_id`), which `bpf_get_netns_cookie` gives too.
 
 - `SO_PASSCRED` makes messages carry credentials, as Linux's AF_UNIX does.
   A message sent while either end has it carries the sender's process ID and

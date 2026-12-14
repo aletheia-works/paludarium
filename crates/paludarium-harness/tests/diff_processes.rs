@@ -1233,6 +1233,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_sock_diag => ("sock-diag", "process", root),
         processes_socket_addresses => ("socket-addresses", "process"),
+        // Makes a network namespace.
+        processes_socket_cookies => ("socket-cookies", "process", root),
         processes_socket_credentials => ("socket-credentials", "process"),
         processes_socket_flags => ("socket-flags", "process"),
         processes_socket_oob => ("socket-oob", "process"),

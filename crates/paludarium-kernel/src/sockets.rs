@@ -36,6 +36,32 @@ static COOKIES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn new_cookie() -> u64 {
     COOKIES.fetch_add(1, Ordering::SeqCst) + 1
 }
+/// `SO_COOKIE`: the socket's cookie.
+pub(crate) const SO_COOKIE: u32 = 57;
+/// `SO_NETNS_COOKIE`: the cookie of the socket's network namespace.
+pub(crate) const SO_NETNS_COOKIE: u32 = 71;
+/// `SO_COOKIE` or `SO_NETNS_COOKIE` (`name`), as Linux's `sk_getsockopt`
+/// gives them in `room` bytes: the socket's cookie, made when first asked
+/// for, in at least 8 bytes (`EINVAL`), or its network namespace's `net`,
+/// in exactly 8 (`EINVAL`).
+pub(crate) fn cookie_option(
+    name: u32,
+    room: usize,
+    cookie: impl FnOnce() -> u64,
+    net: u64,
+) -> Result<Vec<u8>, Errno> {
+    let fits = if name == SO_COOKIE {
+        room >= 8
+    } else {
+        room == 8
+    };
+    if !fits {
+        return Err(Errno::EINVAL);
+    }
+    Ok(if name == SO_COOKIE { cookie() } else { net }
+        .to_le_bytes()
+        .to_vec())
+}
 /// Unidirectional anonymous pipe using the same buffered readiness transport.
 pub(crate) struct PipeEnd {
     endpoint: Arc<SocketPairEnd>,
@@ -3417,6 +3443,17 @@ fn get_option_on(
         SO_LOCK_FILTER => int(socket.with_filter(|slot| slot.locked).into()),
         // bpf_tell_extensions: SKF_AD_MAX.
         SO_BPF_EXTENSIONS => int(64),
+        // The AF_UNIX socket's, of the namespace it was made in, whose
+        // cookie is the first one's when it has no network here.
+        name @ (SO_COOKIE | SO_NETNS_COOKIE) => {
+            let Some(unix) = socket.unix() else {
+                return Err(Errno(92));
+            };
+            let net = unix
+                .network()
+                .map_or(crate::namespaces::NET_NS_INIT_ID, |n| n.cookie());
+            cookie_option(name, len.cast_unsigned() as usize, || unix.cookie(), net)?
+        }
         _ => return Err(Errno(92)),
     };
     let len = value.len().min(len.cast_unsigned() as usize);
@@ -6149,6 +6186,20 @@ impl SocketPairEnd {
         let waited = std::mem::take(&mut peer.waiting_data);
         self.pair.hub.changed();
         Ok(waited)
+    }
+}
+#[cfg(test)]
+mod cookie_tests {
+    use super::*;
+    #[test]
+    fn cookie_options_take_linux_lengths() {
+        let cookie = |name, room| cookie_option(name, room, || 0x0102, 7);
+        assert_eq!(cookie(SO_COOKIE, 4), Err(Errno::EINVAL));
+        assert_eq!(cookie(SO_COOKIE, 8), Ok(0x0102u64.to_le_bytes().to_vec()));
+        assert_eq!(cookie(SO_COOKIE, 16), Ok(0x0102u64.to_le_bytes().to_vec()));
+        assert_eq!(cookie(SO_NETNS_COOKIE, 4), Err(Errno::EINVAL));
+        assert_eq!(cookie(SO_NETNS_COOKIE, 16), Err(Errno::EINVAL));
+        assert_eq!(cookie(SO_NETNS_COOKIE, 8), Ok(7u64.to_le_bytes().to_vec()));
     }
 }
 #[cfg(test)]

@@ -746,9 +746,12 @@ verified.
   checksum; the IPv4 ID, the IPv6 flow label and `skb->hash` are random,
   as on Linux, but not drawn as Linux draws them.
   No JIT compiles a program: the interpreter runs it. Of the helpers'
-  values, the processor is 0, a network namespace's cookie is 1 (the
-  initial one's) in every namespace, the coarse clock is the monotonic
-  one, and `CLOCK_TAI` is the real time. The verifier's
+  values, the processor is 0, the coarse clock is the monotonic
+  one, and `CLOCK_TAI` is the real time. A network namespace's cookie
+  (its ID) and a mount namespace's ID are counted apart, where Linux
+  counts every namespace's from one count: a network namespace's cookie
+  may be a mount namespace's ID, and the numbers other kinds of namespace
+  take on Linux are not skipped. The verifier's
   rewrites are counted, not made: the interpreter runs the instructions as
   loaded. Linux's verifier knows of more branches that they are never
   taken than the one here does (below), and removes the code only those
@@ -1676,10 +1679,7 @@ verified.
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
-  with AppArmor `SO_PEERSEC` gives the peer's label. `getsockopt` of
-  `SO_COOKIE` is `ENOPROTOOPT`, where Linux gives the socket's cookie
-  (`sock_gen_cookie`), the one `sock_diag` and `bpf_get_socket_cookie`
-  give. `SO_RCVTIMEO` and
+  with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
   `SO_SNDTIMEO` round to a 1000 Hz tick, where Linux rounds to its own
   `CONFIG_HZ`.
   Capabilities are not checked here, so the options that need

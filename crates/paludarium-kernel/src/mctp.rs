@@ -421,6 +421,8 @@ struct State {
 /// An `AF_MCTP` socket.
 pub(crate) struct MctpSocket {
     this: Weak<MctpSocket>,
+    /// Its cookie, made when first asked for (`sock_gen_cookie`).
+    cookie: std::sync::OnceLock<u64>,
     network: Arc<Network>,
     hub: Arc<ReadinessHub>,
     flags: AtomicU32,
@@ -440,6 +442,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
     let network = c.network().ok_or(EAFNOSUPPORT)?;
     let socket = Arc::new_cyclic(|this| MctpSocket {
         this: Weak::clone(this),
+        cookie: std::sync::OnceLock::new(),
         network,
         hub: Arc::clone(&c.files.readiness),
         flags: AtomicU32::new(2 | (kind & NONBLOCK)),
@@ -1043,6 +1046,12 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             7 => s.send_buffer.to_le_bytes().to_vec(),
             8 => s.receive_buffer.to_le_bytes().to_vec(),
             39 => (AF_MCTP as i32).to_le_bytes().to_vec(),
+            57 | 71 => crate::sockets::cookie_option(
+                name as u32,
+                room,
+                || *socket.cookie.get_or_init(crate::sockets::new_cookie),
+                socket.network.cookie(),
+            )?,
             _ => return Err(ENOPROTOOPT),
         }
     };
@@ -1199,6 +1208,7 @@ mod tests {
     fn socket(network: &Arc<Network>) -> Arc<MctpSocket> {
         Arc::new_cyclic(|this| MctpSocket {
             this: Weak::clone(this),
+            cookie: std::sync::OnceLock::new(),
             network: Arc::clone(network),
             hub: Arc::new(ReadinessHub::default()),
             flags: AtomicU32::new(2),

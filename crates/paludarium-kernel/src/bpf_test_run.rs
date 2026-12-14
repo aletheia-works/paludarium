@@ -301,7 +301,11 @@ fn run_skb(
         host: Some(c.shared_host),
         uid: c.process.credentials.uid,
         gid: c.process.credentials.gid,
-        socket: crate::bpf_prog::FilterSocket::Lone(Arc::default()),
+        socket: crate::bpf_prog::FilterSocket::Lone(
+            Arc::default(),
+            c.network()
+                .map_or(crate::namespaces::NET_NS_INIT_ID, |n| n.cookie()),
+        ),
         owner: lone_owner(c),
     };
     // `bpf_test_run`: the same packet each time, whose `cb[]` the program

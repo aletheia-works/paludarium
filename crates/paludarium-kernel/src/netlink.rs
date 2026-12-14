@@ -595,6 +595,8 @@ struct State {
 /// `NETLINK_GENERIC`.
 pub(crate) struct NetlinkSocket {
     this: Weak<NetlinkSocket>,
+    /// Its cookie, made when first asked for (`sock_gen_cookie`).
+    cookie: std::sync::OnceLock<u64>,
     kind: u32,
     protocol: u32,
     network: Arc<Network>,
@@ -677,6 +679,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
     let opener_admin = credentials.capable_in(CAP_NET_ADMIN, namespace.owner());
     let socket = Arc::new_cyclic(|this| NetlinkSocket {
         this: Weak::clone(this),
+        cookie: std::sync::OnceLock::new(),
         kind: kind & 0xf,
         protocol,
         network,
@@ -7429,6 +7432,12 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             (SOL_SOCKET, 8) => s.receive_buffer.to_le_bytes().to_vec(),
             (SOL_SOCKET, 38) => (socket.protocol as i32).to_le_bytes().to_vec(),
             (SOL_SOCKET, 39) => i32::from(AF_NETLINK).to_le_bytes().to_vec(),
+            (SOL_SOCKET, 57 | 71) => crate::sockets::cookie_option(
+                name as u32,
+                room,
+                || *socket.cookie.get_or_init(crate::sockets::new_cookie),
+                socket.network.cookie(),
+            )?,
             (
                 SOL_NETLINK,
                 NETLINK_PKTINFO

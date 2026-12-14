@@ -885,7 +885,12 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `SO_ERROR`、`SO_ACCEPTCONN`、`SO_PEERCRED` と `SO_PEERPIDFD`（相手のプロセス。下を参照）は
   読むだけです。
   `SO_SNDBUF` と `SO_RCVBUF` は 2 倍にして、Linux の下限と上限に収め、`SO_LINGER` は
-  `struct linger` を受け取ります。
+  `struct linger` を受け取ります。`SO_COOKIE` はソケットの cookie（最初に尋ねられたときに
+  作るもので、`sock_diag` と `bpf_get_socket_cookie` が渡すもの）を 8 バイト以上に読みます
+  （足りなければ `EINVAL`）。`SO_NETNS_COOKIE` はソケットを作ったネットワーク名前空間の
+  cookie をちょうど 8 バイトに読みます。名前空間の ID で、最初のものは 7
+  （`NET_NS_INIT_ID`）、新しいものは 10 から数える続きの番号（`__ns_tree_gen_id`）です。
+  `bpf_get_netns_cookie` も同じものを渡します。
 
 - `SO_PASSCRED` を設定すると、Linux の AF_UNIX と同じく、メッセージが資格情報を運びます。
   どちらかの端に設定があるときに送ったメッセージは、送り手のプロセス ID、実ユーザー、

@@ -335,6 +335,8 @@ fn plain(ip: IpAddr) -> IpAddr {
 /// and the lookups in progress.
 pub(crate) struct Network {
     policy: NetworkPolicy,
+    /// Its namespace's cookie (`net_cookie`), which is the namespace's ID.
+    cookie: u64,
     /// The names each address was resolved from, and when the stub last
     /// gave it, so that a connection to it is allowed as the names are for
     /// [`NAME_LIFETIME`].
@@ -416,6 +418,7 @@ impl Network {
         let host = policy.loopback_ports();
         Self {
             policy,
+            cookie: crate::namespaces::NET_NS_INIT_ID,
             resolved: Mutex::default(),
             lookups: Mutex::default(),
             tcp_ports: Mutex::new(Ports::beside(host.clone())),
@@ -451,6 +454,7 @@ impl Network {
     /// namespace that owns the network namespace.
     pub(crate) fn isolated(owner: &Arc<crate::namespaces::Namespace>) -> Self {
         Self {
+            cookie: crate::namespaces::next_namespace_id(),
             isolated: true,
             owner: Some(Arc::clone(owner)),
             proc_owner: {
@@ -467,6 +471,10 @@ impl Network {
             expired: Mutex::new(Vec::new()),
             ..Self::new(NetworkPolicy::default())
         }
+    }
+    /// Its namespace's cookie (`net_cookie`).
+    pub(crate) fn cookie(&self) -> u64 {
+        self.cookie
     }
     /// Where a connection or datagram to `to` goes: on the loopback, while
     /// it is up, to an address its local routes have, or the unspecified
@@ -8719,6 +8727,12 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         // `SO_GET_FILTER`.
         (1, 26) => return crate::sockets::get_filter(c, socket, at, len_at, room as i32),
+        (1, 57 | 71) => crate::sockets::cookie_option(
+            name as u32,
+            room,
+            || socket.cookie(),
+            socket.network().cookie(),
+        )?,
         (1, _) if Timestamps::is_option(name as u32) => options.timestamps.get(name as u32),
         (1, 20 | 21 | 66 | 67) => {
             let timeout = if matches!(name, 20 | 66) {

@@ -869,8 +869,9 @@ pub(crate) enum FilterSocket {
     Unix(std::sync::Weak<crate::unix::UnixSocket>),
     Inet(std::sync::Weak<crate::inet::InetSocket>),
     /// The socket `BPF_PROG_TEST_RUN` makes for its run (`bpf_dummy_proto`),
-    /// which has a cookie of its own once asked for one.
-    Lone(Arc<std::sync::OnceLock<u64>>),
+    /// which has a cookie of its own once asked for one, in the caller's
+    /// network namespace, of the cookie it has.
+    Lone(Arc<std::sync::OnceLock<u64>>, u64),
 }
 
 impl FilterSocket {
@@ -879,7 +880,21 @@ impl FilterSocket {
         match self {
             FilterSocket::Unix(s) => s.upgrade().map_or(0, |s| s.cookie()),
             FilterSocket::Inet(s) => s.upgrade().map_or(0, |s| s.cookie()),
-            FilterSocket::Lone(cookie) => *cookie.get_or_init(crate::sockets::new_cookie),
+            FilterSocket::Lone(cookie, _) => *cookie.get_or_init(crate::sockets::new_cookie),
+        }
+    }
+    /// Its network namespace's cookie (`sock_net(sk)->net_cookie`); the
+    /// first namespace's, which has no network of its own here, for an
+    /// AF_UNIX socket made without one.
+    fn net_cookie(&self) -> u64 {
+        let first = crate::namespaces::NET_NS_INIT_ID;
+        match self {
+            FilterSocket::Unix(s) => s
+                .upgrade()
+                .and_then(|s| s.network().map(|n| n.cookie()))
+                .unwrap_or(first),
+            FilterSocket::Inet(s) => s.upgrade().map_or(first, |s| s.network().cookie()),
+            FilterSocket::Lone(_, net) => *net,
         }
     }
 }
@@ -920,10 +935,14 @@ impl crate::bpf_interp::Kernel for Receiving<'_> {
     fn socket_uid(&mut self) -> u32 {
         self.owner
     }
-    /// The emulator's network namespaces have no cookies: each is the
-    /// initial one's, 1.
-    fn netns_cookie(&mut self, _: bool) -> u64 {
-        1
+    /// `bpf_get_netns_cookie`: the socket's namespace's, or with no
+    /// context the first namespace's (`init_net`).
+    fn netns_cookie(&mut self, of_socket: bool) -> u64 {
+        if of_socket {
+            self.socket.net_cookie()
+        } else {
+            crate::namespaces::NET_NS_INIT_ID
+        }
     }
 }
 

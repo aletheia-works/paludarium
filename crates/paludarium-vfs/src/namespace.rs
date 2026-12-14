@@ -974,22 +974,17 @@ impl MountTable {
         self.ended.load(Ordering::SeqCst)
     }
     /// Where the mount whose root a file at `path` is named from is, once
-    /// the namespace has ended: the mount `path` is in, or for a locked one
-    /// (which Linux 7.0's `umount_tree` leaves on its parent,
-    /// `disconnect_mount`) the first mount above it that is not locked.
-    /// None where that is the namespace's root, whose names are those
-    /// they were.
+    /// the namespace has ended: the mount `path` is in, locked or not, as
+    /// the kernel the comparisons run on detaches each. None where that is
+    /// the namespace's root, whose names are those they were.
     #[must_use]
     pub fn detached_point(&self, path: &[u8]) -> Option<Vec<u8>> {
         let entries = self.snapshot();
         let root = entries.get(NamespacedFs::root_index(&entries))?.id();
-        let mut at = entries
+        let at = entries
             .iter()
             .filter(|e| !e.hidden && !detached(&e.point) && within(path, &e.point))
             .max_by_key(|e| e.point.len())?;
-        while at.locked && at.id() != root {
-            at = NamespacedFs::by_id(&entries, at.parent)?;
-        }
         (at.id() != root && at.point != b"/").then(|| at.point.clone())
     }
     /// Tells the hook of `changes`, if there are any.

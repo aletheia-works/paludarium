@@ -6341,8 +6341,8 @@ kernel.
   no task is in it and no descriptor of it is open), its mounts are
   detached, and the file is named from the root of the mount it is on
   (`/again` for `/alias/again` through a bind mount at `/alias`), in maps,
-  `/proc/<pid>/fd`, `exe` and `NT_FILE` alike; one on the namespace's root
-  mount, or on a locked mount above none that is not, keeps its name.
+  `/proc/<pid>/fd`, `exe` and `NT_FILE` alike, a locked mount's too; one on
+  the namespace's root mount keeps its name.
   It is made as it is read, as Linux's `seq_file` makes it: a read gathers
   whole lines up to a page, goes on from the VMA it found next, and sees the
   mappings of that moment, `lseek` goes from the start or the current

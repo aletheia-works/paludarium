@@ -1574,7 +1574,7 @@ fn a_rename_keeps_a_bind_mount_of_another_table_on_its_source() {
 }
 
 #[test]
-fn an_ended_namespace_names_files_from_the_mount_each_is_in_unless_it_is_locked() {
+fn an_ended_namespace_names_files_from_the_mount_each_is_in() {
     let (lower, fs) = machine();
     fs.mkdir(b"/tmp/dir", 0o755).unwrap();
     fs.mkdir(b"/tmp/alias", 0o755).unwrap();
@@ -1593,12 +1593,15 @@ fn an_ended_namespace_names_files_from_the_mount_each_is_in_unless_it_is_locked(
     );
     assert_eq!(table.detached_point(b"/tmp/m/f"), Some(b"/tmp/m".to_vec()));
     assert_eq!(table.detached_point(b"/tmp/other"), None);
-    // A locked copy (another user namespace's): Linux 7.0's `umount_tree`
-    // leaves each locked mount on its parent, up to the root, so names
-    // stay whole.
+    // A locked copy (another user namespace's): each locked mount is
+    // detached too.
     let locked = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
     locked.table().end();
-    assert_eq!(locked.table().detached_point(b"/tmp/alias/f"), None);
+    assert_eq!(
+        locked.table().detached_point(b"/tmp/alias/f"),
+        Some(b"/tmp/alias".to_vec())
+    );
+    assert_eq!(locked.table().detached_point(b"/tmp/other"), None);
     // A mount made in the locked copy is not locked itself.
     let made = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
     made.mkdir(b"/tmp/made", 0o755).unwrap();

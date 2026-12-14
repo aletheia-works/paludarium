@@ -68,12 +68,12 @@ verified.
   A file such a walk opens after the namespace ended keeps its full name,
   where Linux names it from the mount's root too.
 - **Locked mounts of a mount namespace that ended**: a mount copied into
-  the namespace of another user namespace (locked) stays on its parent when
-  the namespace ends, as Linux 7.0's `umount_tree` leaves it
-  (`disconnect_mount`), so a file open through it keeps its full name.
-  Linux master (01cbebb42070, without `Fixes:` or `Cc: stable`) detaches it
-  too: the file is named from its own root, and a walk from the parent into
-  its mount point finds knullfs's empty file or directory.
+  the namespace of another user namespace (locked) is detached like the
+  others when the namespace ends, as on the kernel the comparisons run on
+  and Linux master (01cbebb42070). A walk from its parent into its mount
+  point enters it, where Linux finds knullfs's empty file or directory
+  there. Linux 7.0's `umount_tree` leaves it on its parent
+  (`disconnect_mount`), keeping the full name of a file open through it.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

@@ -7188,6 +7188,25 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `PIDFD_SELF_THREAD` か、呼んだスレッドが先頭のスレッドであるプロセスの pidfd か
   `PIDFD_SELF_THREAD_GROUP` で、`PIDFD_SIGNAL_PROCESS_GROUP` では送れません。
 
+- pidfd は pidfs の `ioctl` の要求のうち 2 つに Linux 7.0 と同じく答えます。
+  `PIDFD_GET_INFO` は、要求が示す大きさ（64 バイト以上。でなければ `ENOTTY`、
+  構造体がなければ `EINVAL`）の `struct pidfd_info` を埋めます。タスクがある間
+  （ゾンビも含みます）は、タスク・そのプロセス・親の ID を呼んだ側の PID 名前空間での
+  番号で、8 つのユーザー ID とグループ ID を呼んだ側のユーザー名前空間での見え方で、
+  cgroup の ID をここで唯一のグループであるルートのもの（1）で返します。
+  `PIDFD_INFO_COREDUMP` を付けると、プロセスにメモリーがある間はコアをどうダンプするか
+  （`PR_SET_DUMPABLE` と `fs.suid_dumpable` が決める `PIDFD_COREDUMP_USER`・
+  `PIDFD_COREDUMP_ROOT`・`PIDFD_COREDUMP_SKIP`）を、`PIDFD_INFO_SUPPORTED_MASK` を
+  付けると Linux 7.0 の持つビットを返します。タスクが回収された後は `PIDFD_INFO_EXIT`
+  だけが答えを返し（なければ `ESRCH`）、回収のときに開いていた pidfd のために残した
+  待ちの状態を返します。スレッドなら、終わったときのそのスレッド自身のものです。
+  呼んだ側の PID 名前空間の外のタスクは `EREMOTE` です。Linux の master と同じく、
+  呼んだ側の構造体に入らない欄はマスクにビットを立てず（1534c3716748。Linux 7.0 は
+  64 バイトの構造体にも `PIDFD_INFO_COREDUMP` と `PIDFD_INFO_SUPPORTED_MASK` を
+  立てます）、調べている間に回収されたタスクは終了の情報を返します（172658cf6009。
+  stable カーネル向けの修正です）。`FS_IOC_GETVERSION` は、64 ビットのカーネルと
+  同じく世代 0 を返します。
+
 - 不正なポインタを渡されたときは `EFAULT` を返します。
 
 ## ネットワーク {#network}

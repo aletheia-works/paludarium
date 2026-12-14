@@ -8542,6 +8542,26 @@ kernel.
   pidfd or `PIDFD_SELF_THREAD_GROUP` of the process the caller leads, and
   never with `PIDFD_SIGNAL_PROCESS_GROUP`.
 
+- A pidfd answers two of pidfs's `ioctl` requests as Linux 7.0 does.
+  `PIDFD_GET_INFO` fills a `struct pidfd_info` of the size the request names
+  (at least 64 bytes, else `ENOTTY`; `EINVAL` for no struct). While its task
+  is there, a zombie too, it gives the task's ID, its process's and its
+  parent's as the caller's PID namespace numbers them, its eight user and
+  group IDs as the caller's user namespace shows them, and the ID of the
+  cgroup root (1), the one group here; with `PIDFD_INFO_COREDUMP`, while its
+  process has memory, how a core would be dumped (`PIDFD_COREDUMP_USER`,
+  `PIDFD_COREDUMP_ROOT` or `PIDFD_COREDUMP_SKIP`, as `PR_SET_DUMPABLE` and
+  `fs.suid_dumpable` leave it); and with `PIDFD_INFO_SUPPORTED_MASK` the bits
+  Linux 7.0 has. Once the task is reaped only `PIDFD_INFO_EXIT` gives anything
+  (`ESRCH` without it): its wait status, kept as it was reaped for the pidfds
+  open then, a thread's own as it exits. A task outside the caller's PID
+  namespace is `EREMOTE`. As Linux's master does, a field that does not fit
+  the caller's struct has no bit in the mask (1534c3716748; Linux 7.0 sets
+  `PIDFD_INFO_COREDUMP` and `PIDFD_INFO_SUPPORTED_MASK` for a 64-byte struct),
+  and a task reaped while it is looked at gives its exit (172658cf6009, a fix
+  for stable kernels). `FS_IOC_GETVERSION` gives generation 0, as on a 64-bit
+  kernel.
+
 - Invalid pointers return `EFAULT`.
 
 ## Network

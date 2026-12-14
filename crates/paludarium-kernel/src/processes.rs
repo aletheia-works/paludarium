@@ -30,6 +30,19 @@ fn process_of(entries: &BTreeMap<u32, Entry>, tid: u32) -> Option<u32> {
         .map(|(&pid, _)| pid)
 }
 
+/// The wait status of a task that ended with `status` (Linux's
+/// `exit_code`): the code of an exit, or the signal, with 0x80 if it
+/// `dumped` core; while a process has not ended, the one its leader's own
+/// `exit` left, 0 until then.
+fn wait_code(status: Option<ExitStatus>, dumped: bool, group: &ThreadGroup) -> i32 {
+    match status {
+        Some(ExitStatus::Exited(code)) => (code & 255) << 8,
+        Some(ExitStatus::Signaled(signal)) if dumped => signal & 127 | 0x80,
+        Some(ExitStatus::Signaled(signal)) => signal & 127,
+        _ => group.leader_exit(),
+    }
+}
+
 /// How dumpable a process is, as Linux's `SUID_DUMP_*`: who may read its
 /// `/proc` files, trace it and see its events, and whether a fatal signal
 /// dumps its core.
@@ -395,6 +408,9 @@ pub struct Processes {
     /// and before a PID namespace's numbers, which [`Self::free`] lets go
     /// of with it.
     serials: Arc<Mutex<Serials>>,
+    /// What pidfs keeps of each task a pidfd names ([`PidAttr`]), by the
+    /// serial of its ID, while a pidfd of it is open.
+    pid_attrs: Mutex<std::collections::HashMap<u64, std::sync::Weak<PidAttr>>>,
     tasks: Arc<TaskCount>,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
     /// whatever `fs.nr_open` is ([`Self::set_open_file_limit`]).
@@ -476,6 +492,7 @@ impl Processes {
                 serials.bind(1);
                 serials
             })),
+            pid_attrs: Mutex::default(),
             changed: WaitToken::default(),
             file_owners: Mutex::default(),
             locks: crate::record_locks::Locks::default(),
@@ -1358,12 +1375,23 @@ impl Processes {
     /// that set a parent-death signal sends it to its process. With no
     /// thread alive, the process's exit does that ([`Self::finish`]), as
     /// this thread.
-    pub(crate) fn thread_exited(&self, pid: u32, tid: u32, ids: TaskIds, alive: Option<u32>) {
+    pub(crate) fn thread_exited(
+        &self,
+        (pid, tid): (u32, u32),
+        status: ExitStatus,
+        ids: TaskIds,
+        alive: Option<u32>,
+    ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = entries.get_mut(&pid) else {
             return;
         };
         entry.death_signals.remove(&tid);
+        // A thread other than the leader is reaped as it exits, with the
+        // status it ends with (the group's in a group exit).
+        if tid != pid {
+            self.keep_exit(tid, wait_code(Some(status), false, &entry.group));
+        }
         // A thread other than the leader has its ID only as its own, which a
         // tracer that has not waited for its exit keeps (Linux's
         // `release_task` waits for that wait).
@@ -1665,12 +1693,7 @@ impl Processes {
             dumpable: entry.dumpable,
             exec_user: entry.exec_user.clone(),
             zombie: entry.status.is_some(),
-            exit_code: match entry.status {
-                Some(ExitStatus::Exited(code)) => (code & 255) << 8,
-                Some(ExitStatus::Signaled(signal)) if entry.dumped => signal & 127 | 0x80,
-                Some(ExitStatus::Signaled(signal)) => signal & 127,
-                _ => entry.group.leader_exit(),
-            },
+            exit_code: wait_code(entry.status, entry.dumped, &entry.group),
             stop_report: entry.stop_report,
             exit_signal: entry.exit_signal,
             group: Arc::clone(&entry.group),
@@ -1939,6 +1962,7 @@ impl Processes {
                 used.add_counts(&mut counts);
             }
         }
+        self.keep_exit(pid, wait_code(entry.status, entry.dumped, &entry.group));
         // Its tasks are no longer traced (`__ptrace_unlink`), and the IDs of
         // its exited threads that their tracers held go too.
         let mut ids = self.traces.forget_process(pid);
@@ -2383,6 +2407,46 @@ impl Processes {
     /// Whether `task`'s ID is still in use from that handing out.
     pub(crate) fn refers(&self, task: TaskRef) -> bool {
         task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
+    }
+    /// What pidfs keeps of `task` for its pidfds (Linux's `pid->attr`),
+    /// shared by them all: made with the first, in the PID namespace of the
+    /// process `task` is or is in, if it is there.
+    fn pid_attr(&self, task: TaskRef) -> Arc<PidAttr> {
+        let space = {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            process_of(&entries, task.id)
+                .and_then(|pid| entries.get(&pid))
+                .map(|entry| Arc::clone(&entry.space))
+        };
+        let mut attrs = self
+            .pid_attrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(attr) = attrs.get(&task.serial).and_then(std::sync::Weak::upgrade) {
+            return attr;
+        }
+        attrs.retain(|_, attr| attr.strong_count() > 0);
+        let attr = Arc::new(PidAttr {
+            exit: std::sync::OnceLock::new(),
+            space,
+        });
+        attrs.insert(task.serial, Arc::downgrade(&attr));
+        attr
+    }
+    /// Keeps the wait status `code` of task `id`, which is reaped, for the
+    /// pidfds of it there are, as Linux's `pidfs_exit` does in
+    /// `release_task`; with none, nothing keeps it.
+    fn keep_exit(&self, id: u32, code: i32) {
+        let Some(serial) = self.serials().by_id.get(&id).copied() else {
+            return;
+        };
+        let attrs = self
+            .pid_attrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(attr) = attrs.get(&serial).and_then(std::sync::Weak::upgrade) {
+            let _ = attr.exit.set(code);
+        }
     }
     /// Frees those of `ids` that nothing has as its own ID, its group's or
     /// its session's any longer, nor a tracer as an exit it has not waited
@@ -3206,19 +3270,45 @@ pub(crate) struct PidFd {
     task: TaskRef,
     processes: Arc<Processes>,
     flags: AtomicU32,
+    /// What pidfs keeps of its task, shared by its pidfds.
+    attr: Arc<PidAttr>,
+}
+/// A task a pidfd names, as `PIDFD_GET_INFO` describes it.
+pub(crate) struct Described {
+    /// Its ID, and its process's.
+    pub tid: u32,
+    pub pid: u32,
+    /// Its process's parent.
+    pub parent: u32,
+    pub credentials: crate::credentials::Credentials,
+    /// How dumpable its process is, while that has memory: not once it has
+    /// ended.
+    pub dumpable: Option<Dumpable>,
+}
+/// What pidfs keeps of a task that pidfds name (Linux's `struct
+/// pidfs_attr`): the wait status it had when it was reaped, and the PID
+/// namespace that numbers it, which `PIDFD_GET_INFO` still asks after.
+pub(crate) struct PidAttr {
+    exit: std::sync::OnceLock<i32>,
+    space: Option<Arc<Namespace>>,
 }
 impl PidFd {
+    /// A pidfd of `task` with file flags `flags`.
+    fn new(processes: &Arc<Processes>, task: TaskRef, flags: u32) -> Arc<Self> {
+        Arc::new(Self {
+            task,
+            processes: Arc::clone(processes),
+            flags: AtomicU32::new(flags),
+            attr: processes.pid_attr(task),
+        })
+    }
     /// A close-on-exec pidfd of process `pid` (`ESRCH` when it is gone,
     /// `ENOENT` for a thread that does not lead its process), as
     /// the kernel's `pidfd_prepare` makes for `SCM_PIDFD` and
     /// `SO_PEERPIDFD`.
     pub(crate) fn of(processes: &Arc<Processes>, pid: u32) -> Result<Arc<Self>, Errno> {
         processes.pidfd_target(pid)?;
-        Ok(Arc::new(Self {
-            task: processes.task_ref(pid),
-            processes: Arc::clone(processes),
-            flags: AtomicU32::new(2),
-        }))
+        Ok(Self::new(processes, processes.task_ref(pid), 2))
     }
     /// A close-on-exec pidfd of the process `task` names, as [`Self::of`]
     /// (ESRCH once its ID is free, or handed out again).
@@ -3233,11 +3323,7 @@ impl PidFd {
     /// thread itself with `thread` (`PIDFD_THREAD`); close-on-exec.
     pub(crate) fn stale(processes: &Arc<Processes>, task: TaskRef, thread: bool) -> Arc<Self> {
         let thread = if thread { PIDFD_THREAD as u32 } else { 0 };
-        Arc::new(Self {
-            task,
-            processes: Arc::clone(processes),
-            flags: AtomicU32::new(2 | thread),
-        })
+        Self::new(processes, task, 2 | thread)
     }
     /// The pidfd `open_by_handle_at` makes from a pidfs handle naming inode
     /// `inode`, as Linux's `pidfs_fh_to_dentry` finds its `struct pid`
@@ -3260,11 +3346,11 @@ impl PidFd {
         if processes.exited(task.id).is_none() || space.number(task.id) == 0 {
             return Err(crate::files::ESTALE);
         }
-        Ok(Arc::new(Self {
+        Ok(Self::new(
+            processes,
             task,
-            processes: Arc::clone(processes),
-            flags: AtomicU32::new(2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC)),
-        }))
+            2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC),
+        ))
     }
     /// The pidfs inode of the task it names (its process, or with
     /// `PIDFD_THREAD` its thread), which `fstat` gives as `st_ino` and its
@@ -3286,6 +3372,39 @@ impl PidFd {
     }
 }
 impl PidFd {
+    /// The wait status its task had when it was reaped, once it is and if a
+    /// pidfd of it was open then.
+    pub(crate) fn exit(&self) -> Option<i32> {
+        self.attr.exit.get().copied()
+    }
+    /// The PID namespace that numbers its task, if it was there when its
+    /// first pidfd was made.
+    pub(crate) fn space(&self) -> Option<&Arc<Namespace>> {
+        self.attr.space.as_ref()
+    }
+    /// Its task as `PIDFD_GET_INFO` describes it while it is there.
+    pub(crate) fn described(&self) -> Option<Described> {
+        let tid = self.target();
+        let entries = self
+            .processes
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pid = process_of(&entries, tid)?;
+        let entry = entries.get(&pid)?;
+        let credentials = entry
+            .group
+            .public(tid)
+            .or_else(|| entry.group.public(pid))?
+            .credentials;
+        Some(Described {
+            tid,
+            pid,
+            parent: entry.parent,
+            credentials,
+            dumpable: entry.status.is_none().then_some(entry.dumpable),
+        })
+    }
     /// What `/proc/self/fdinfo` adds for it, as Linux's
     /// `pidfd_show_fdinfo`: `Pid`, its task's number in the first PID
     /// namespace, that of `/proc`, or -1 once the task is reaped; then
@@ -3314,6 +3433,7 @@ impl paludarium_host::FileHandle for PidFd {
             task: self.task,
             processes: Arc::clone(&self.processes),
             flags: AtomicU32::new(flags & (3 | PIDFD_NONBLOCK as u32)),
+            attr: Arc::clone(&self.attr),
         }))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -5505,11 +5625,11 @@ impl Kernel {
             Err(e) if e == Errno::ENOENT && flags & PIDFD_THREAD != 0 => {}
             result => result?,
         }
-        let pidfd = Arc::new(PidFd {
-            task: self.processes.task_ref(pid),
-            processes: Arc::clone(&self.processes),
-            flags: AtomicU32::new((2 | flags & (PIDFD_NONBLOCK | PIDFD_THREAD)) as u32),
-        });
+        let pidfd = PidFd::new(
+            &self.processes,
+            self.processes.task_ref(pid),
+            (2 | flags & (PIDFD_NONBLOCK | PIDFD_THREAD)) as u32,
+        );
         self.files
             .install(pidfd, true, self.group.nofile())
             .map(u64::from)

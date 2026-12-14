@@ -1107,8 +1107,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `__WALL` や `__WCLONE` を付けても子として見つけません（`ECHILD`）。どちらかを付けると、
     Linux はそのスレッドを子として待ちます。`WNOHANG` では出来事なしを返し、付けなければ
     スレッドがなくなるまで待ちます。
-  - pidfd は pidfs の `ioctl` の要求をどれも受け付けません（`ENOTTY`）。`PIDFD_GET_INFO`、
-    そのタスクの名前空間を開く `PIDFD_GET_*_NAMESPACE` の要求、`FS_IOC_GETVERSION` です。
+  - pidfd は、そのタスクの名前空間を開く `PIDFD_GET_*_NAMESPACE` の要求を受け付けません
+    （`ENOTTY`）。Linux の master は、呼んだ側の PID 名前空間が番号を付けるタスクにしか
+    これを許しません（ee8323fdc827。stable カーネル向けの修正です）。`PIDFD_GET_INFO` は
+    Linux 7.0 の 80 バイトの構造体を埋めます。後のカーネルの `coredump_code`
+    （`PIDFD_INFO_COREDUMP_CODE`）はなく、その 88 バイトの構造体ではその後ろに移る
+    `supported_mask` も 7.0 の位置のままです（701f7f4fbabb）。ダンプしたコア
+    （`PIDFD_COREDUMPED`、`coredump_signal`）は返しません。Linux がそれを記録するのは
+    `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
+    では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
+    変更（3209535cd39e）もありません。`clone3` は後のカーネルの `CLONE_PIDFD_AUTOKILL` を
+    Linux 7.0 と同じく断ります（`EINVAL`。c8134b5f13ae）。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。

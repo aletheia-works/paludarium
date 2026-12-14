@@ -1385,9 +1385,18 @@ verified.
     `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
     child: with `WNOHANG` it reports no event, and without, it waits until
     the thread is gone.
-  - A pidfd takes none of pidfs's `ioctl` requests (`ENOTTY`):
-    `PIDFD_GET_INFO`, the `PIDFD_GET_*_NAMESPACE` requests that open a
-    namespace of its task, and `FS_IOC_GETVERSION`.
+  - A pidfd takes none of the `PIDFD_GET_*_NAMESPACE` requests that open a
+    namespace of its task (`ENOTTY`). Linux's master lets them reach only a
+    task the caller's PID namespace numbers (ee8323fdc827, a fix for stable
+    kernels). `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
+    `coredump_code` (`PIDFD_INFO_COREDUMP_CODE`) of later kernels, whose
+    88-byte struct moves `supported_mask` after it (701f7f4fbabb). It never
+    reports a dumped core (`PIDFD_COREDUMPED`, `coredump_signal`), which
+    Linux records only when `core_pattern` pipes the core to a program or a
+    socket, not for the file `core` written here, and a thread's pidfd does
+    not get its process's, as later kernels give it (3209535cd39e).
+    `clone3` refuses `CLONE_PIDFD_AUTOKILL` of later kernels (`EINVAL`, as
+    Linux 7.0 does; c8134b5f13ae).
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:

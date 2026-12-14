@@ -3302,8 +3302,8 @@ impl Kernel {
             self.group.targets.alive()
         };
         self.processes.thread_exited(
-            self.process.pid,
-            thread.tid,
+            (self.process.pid, thread.tid),
+            status,
             self.group.task_ids(self.process.pid, thread.tid),
             alive,
         );

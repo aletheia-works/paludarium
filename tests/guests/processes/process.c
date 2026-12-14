@@ -22533,6 +22533,133 @@ static int thread_signals_case(void) {
     return 0;
 }
 
+/* The pidfd-info case: PIDFD_GET_INFO and FS_IOC_GETVERSION on pidfds of
+   this process, of one of its threads and of children, as Linux 7.0's
+   pidfs answers them. Values a host decides (the cgroup's ID) are shown as
+   whether they are there. */
+#define PI_INFO(size) _IOC(_IOC_READ | _IOC_WRITE, 0xff, 11, size)
+#define PI_GETVERSION 0x80087601UL
+static unsigned char pi_buf[128];
+static long pi_e(long r) { return r < 0 ? -errno : r; }
+static uint64_t pi_u64(int at) { uint64_t v; memcpy(&v, pi_buf + at, 8); return v; }
+static uint32_t pi_u32(int at) { uint32_t v; memcpy(&v, pi_buf + at, 4); return v; }
+/* PIDFD_GET_INFO of `size` bytes asking for `mask`, the buffer first all
+   ones; its result, or -errno. */
+static long pi_get(int fd, unsigned size, uint64_t mask) {
+    memset(pi_buf, 0xff, sizeof pi_buf);
+    memcpy(pi_buf, &mask, 8);
+    return pi_e(ioctl(fd, PI_INFO(size), pi_buf));
+}
+/* A thread that ends with its own exit(5), the raw call. */
+static void *pi_exit_thread(void *arg) {
+    pid_t tid = gettid();
+    if (write(*(int *)arg, &tid, sizeof tid) != sizeof tid) return NULL;
+    syscall(SYS_exit, 5);
+    return NULL;
+}
+static int pidfd_info_case(void) {
+    int self = syscall(SYS_pidfd_open, getpid(), 0);
+    if (self < 0) return 150;
+    result("self-get", pi_get(self, 80, 0));
+    result("self-mask", pi_u64(0));
+    result("self-cgroup", pi_u64(8) != 0);
+    result("self-ids", pi_u32(16) == (uint32_t)getpid() && pi_u32(20) == (uint32_t)getpid() &&
+                           pi_u32(24) == (uint32_t)getppid());
+    uid_t ru, eu, su;
+    gid_t rg, eg, sg;
+    getresuid(&ru, &eu, &su);
+    getresgid(&rg, &eg, &sg);
+    result("self-creds", pi_u32(28) == ru && pi_u32(32) == rg && pi_u32(36) == eu &&
+                             pi_u32(40) == eg && pi_u32(44) == su && pi_u32(48) == sg &&
+                             pi_u32(52) == eu && pi_u32(56) == eg);
+    result("self-coredump-get", pi_get(self, 80, 1 << 4 | 1 << 5));
+    result("self-coredump-mask", pi_u64(0));
+    result("self-coredump", pi_u32(64));
+    result("self-coredump-signal", pi_u32(68));
+    result("self-supported", pi_u64(72));
+    prctl(PR_SET_DUMPABLE, 0);
+    pi_get(self, 80, 1 << 4);
+    result("self-undumpable", pi_u32(64));
+    prctl(PR_SET_DUMPABLE, 1);
+    /* A struct of the first version asking for nothing more, and a larger
+       one, whose part past Linux 7.0's is zeroed. */
+    result("self-ver0-get", pi_get(self, 64, 0));
+    result("self-ver0-mask", pi_u64(0));
+    result("self-ver0-untouched", pi_u64(64) == UINT64_MAX);
+    result("self-large-get", pi_get(self, 88, 0));
+    result("self-large-tail", pi_u64(80));
+    result("self-large-after", pi_u64(88) == UINT64_MAX);
+    result("self-small", pi_e(ioctl(self, PI_INFO(56), pi_buf)));
+    result("self-read-only", pi_e(ioctl(self, _IOC(_IOC_READ, 0xff, 11, 80), pi_buf)));
+    result("self-other-number", pi_e(ioctl(self, PI_INFO(80) + 1, pi_buf)));
+    result("self-null", pi_e(ioctl(self, PI_INFO(80), NULL)));
+    memset(pi_buf, 0xff, sizeof pi_buf);
+    result("version", pi_e(ioctl(self, PI_GETVERSION, pi_buf)));
+    result("version-value", pi_u32(0));
+    result("version-after", pi_u32(4) == UINT32_MAX);
+    result("version-null", pi_e(ioctl(self, PI_GETVERSION, NULL)));
+    close(self);
+    /* A child, while a zombie and once reaped. */
+    pid_t kid = child();
+    if (kid == 0) _exit(7);
+    int kid_fd = syscall(SYS_pidfd_open, kid, 0);
+    if (kid_fd < 0) return 151;
+    siginfo_t info;
+    if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 152;
+    result("zombie-get", pi_get(kid_fd, 80, 1 << 3 | 1 << 4));
+    result("zombie-mask", pi_u64(0));
+    result("zombie-pid", pi_u32(16) == (uint32_t)kid);
+    if (waitpid(kid, NULL, 0) != kid) return 153;
+    result("reaped-get", pi_get(kid_fd, 80, 1 << 3));
+    result("reaped-mask", pi_u64(0));
+    result("reaped-cgroup", pi_u64(8) != 0);
+    result("reaped-exit", pi_u32(60));
+    result("reaped-pid", pi_u32(16));
+    result("reaped-unasked", pi_get(kid_fd, 80, 0));
+    close(kid_fd);
+    pid_t killed = child();
+    if (killed == 0) {
+        for (;;) pause();
+    }
+    int killed_fd = syscall(SYS_pidfd_open, killed, 0);
+    if (killed_fd < 0) return 154;
+    kill(killed, SIGKILL);
+    if (waitpid(killed, NULL, 0) != killed) return 155;
+    pi_get(killed_fd, 80, 1 << 3);
+    result("killed-exit", pi_u32(60));
+    close(killed_fd);
+    /* A thread of this process, through its own pidfd, and its exit once
+       it is reaped, which it is as it exits. */
+    int tids[2];
+    if (pipe(tids)) return 156;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pi_exit_thread, &tids[1])) return 157;
+    pthread_detach(thread);
+    pid_t tid;
+    if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 158;
+    int thread_fd = syscall(SYS_pidfd_open, tid, O_EXCL); /* PIDFD_THREAD */
+    if (thread_fd < 0) return 159;
+    /* Asked while it may still be there: either way its IDs are its own. */
+    long got = pi_get(thread_fd, 80, 0);
+    result("thread-ids", got == -ESRCH || (got == 0 && pi_u32(16) == (uint32_t)tid &&
+                                           pi_u32(20) == (uint32_t)getpid()));
+    /* Its exit, once it is reaped. The thread is never joined: its raw
+       exit skips the C library, and a join hung under a translator. The
+       wait is bounded, so the case goes on whatever happens. */
+    int seen = 0;
+    for (int i = 0; i < 5000 && !seen; i++) {
+        seen = pi_get(thread_fd, 80, 1 << 3) == 0 && pi_u64(0) & 1 << 3;
+        if (!seen) usleep(1000);
+    }
+    if (!seen) printf("thread-exit-wait=timed out\n");
+    result("thread-exit-mask", pi_u64(0));
+    result("thread-exit", pi_u32(60));
+    close(thread_fd);
+    close(tids[0]);
+    close(tids[1]);
+    return 0;
+}
+
 /* The generated-name-errors case: the calls that make, remove or rename
    a name in a directory of /proc or /dev, in Linux's order: the directory,
    the last name (`.`), the lookup (procfs finds nothing it does not have,
@@ -52091,6 +52218,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-link-names")) return generated_link_names_case(self);
     if (!strcmp(mode, "generated-link-ran")) return 7;
     if (!strcmp(mode, "generated-name-errors")) return generated_name_errors_case();
+    if (!strcmp(mode, "pidfd-info")) return pidfd_info_case();
     if (!strcmp(mode, "thread-signals")) return thread_signals_case();
     if (!strcmp(mode, "generated-rooted-links")) return generated_rooted_links_case(self);
     if (!strcmp(mode, "proc-links")) return proc_links_case(self);

@@ -1069,6 +1069,7 @@ mod linux {
         processes_pid_set_tid => ("pid-set-tid", "process", root),
         processes_pidfd_fdinfo => ("pidfd-fdinfo", "process"),
         processes_pidfd_getfd => ("pidfd-getfd", "process"),
+        processes_pidfd_info => ("pidfd-info", "process"),
         processes_pio => ("pio", "process"),
         processes_pipe_async => ("pipe-async", "process"),
         processes_pipe_packets => ("pipe-packets", "process"),

@@ -7626,6 +7626,43 @@ mod pid_namespaces {
         assert_eq!(number, u64::from(init.1.tid));
         ((k, t, m), init)
     }
+    /// `PIDFD_GET_INFO`'s IDs of a task in `fd`, as the caller numbers them
+    /// (ID, process, parent), or the error.
+    fn pidfd_ids(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        fd: u64,
+    ) -> Result<[u32; 3], u64> {
+        const GET_INFO: u64 = 3 << 30 | 80 << 16 | 0xff << 8 | 11;
+        m.write(GuestAddr(DATA), &[0; 80]).unwrap();
+        let result = syscall(k, t, m, 16, [fd, GET_INFO, DATA, 0, 0, 0]);
+        if result != 0 {
+            return Err(result);
+        }
+        let mut info = [0; 80];
+        m.read(GuestAddr(DATA), &mut info).unwrap();
+        let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        Ok([word(16), word(20), word(24)])
+    }
+    #[test]
+    fn pidfd_get_info_numbers_a_task_in_the_caller_s_namespace_only() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        let me = t.tid;
+        let own = syscall(&mut k, &mut t, &m, 434, [u64::from(me), 0, 0, 0, 0, 0]);
+        let ((mut i, mut it, im), number) = spawn(&mut k, &mut t, &m);
+        // From outside, the init by its number there, with its parent.
+        let init = syscall(&mut k, &mut t, &m, 434, [number, 0, 0, 0, 0, 0]);
+        let id = number as u32;
+        assert_eq!(pidfd_ids(&mut k, &mut t, &m, init), Ok([id, id, me]));
+        // Inside, the init is 1 with its parent outside as 0, and the pidfd
+        // of the process outside that it inherited names a task its
+        // namespace does not number (`EREMOTE`).
+        let itself = syscall(&mut i, &mut it, &im, 434, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(pidfd_ids(&mut i, &mut it, &im, itself), Ok([1, 1, 0]));
+        assert_eq!(pidfd_ids(&mut i, &mut it, &im, own), Err(e(Errno(66))));
+    }
     #[test]
     fn unsharing_makes_the_next_child_the_init_of_a_new_namespace() {
         let (mut k, mut t, m) = setup();
@@ -10593,5 +10630,148 @@ mod id_reuse {
             0
         );
         drop((b, bm));
+    }
+}
+mod pidfd_info {
+    use super::*;
+    const IOCTL: u64 = 16;
+    const MASK_ASKED: u64 = 1 << 4 | 1 << 5;
+    /// `PIDFD_GET_INFO` for a struct of `size` bytes.
+    fn get_info(size: u64) -> u64 {
+        3 << 30 | size << 16 | 0xff << 8 | 11
+    }
+    /// The struct `PIDFD_GET_INFO` of `size` bytes fills at `DATA` for
+    /// pidfd `fd` asked for `mask`, the rest of the page first all ones,
+    /// and the call's result.
+    fn info(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        fd: u64,
+        size: u64,
+        mask: u64,
+    ) -> (u64, Vec<u8>) {
+        let mut page = vec![0xff; 128];
+        page[..8].copy_from_slice(&mask.to_le_bytes());
+        m.write(GuestAddr(DATA), &page).unwrap();
+        let result = syscall(k, t, m, IOCTL, [fd, get_info(size), DATA, 0, 0, 0]);
+        m.read(GuestAddr(DATA), &mut page).unwrap();
+        (result, page)
+    }
+    fn u32_at(info: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(info[at..at + 4].try_into().unwrap())
+    }
+    fn u64_at(info: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(info[at..at + 8].try_into().unwrap())
+    }
+    #[test]
+    fn a_child_is_described_and_then_its_exit() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        let fd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
+        // Its IDs and credentials, and its cgroup's, even unasked.
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 0);
+        assert_eq!(result, 0);
+        assert_eq!(u64_at(&got, 0), 7);
+        assert_eq!(u64_at(&got, 8), 1);
+        assert_eq!(
+            (u32_at(&got, 16), u32_at(&got, 20), u32_at(&got, 24)),
+            (ct.tid, ct.tid, t.tid)
+        );
+        assert!((28..60).step_by(4).all(|at| u32_at(&got, at) == 0));
+        // How a core would be dumped, and the bits Linux 7.0 has.
+        let (_, got) = info(&mut k, &mut t, &m, fd, 80, MASK_ASKED);
+        assert_eq!(u64_at(&got, 0), 0x37);
+        assert_eq!((u32_at(&got, 64), u32_at(&got, 68)), (4, 0));
+        assert_eq!(u64_at(&got, 72), 0x7f);
+        // Only what fits a smaller struct, and zeros past a larger one's
+        // part Linux 7.0 knows.
+        let (_, got) = info(&mut k, &mut t, &m, fd, 64, MASK_ASKED);
+        assert_eq!((u64_at(&got, 0), u32_at(&got, 64)), (7, u32::MAX));
+        let (_, got) = info(&mut k, &mut t, &m, fd, 72, MASK_ASKED);
+        assert_eq!((u64_at(&got, 0), u64_at(&got, 72)), (0x17, u64::MAX));
+        let (_, got) = info(&mut k, &mut t, &m, fd, 88, MASK_ASKED);
+        assert_eq!((u64_at(&got, 80), u64_at(&got, 88)), (0, u64::MAX));
+        // Not a pidfd's request, or no struct.
+        let enotty = Errno::ENOTTY.to_syscall_return();
+        for command in [get_info(56), get_info(80) & !(1 << 30), get_info(80) + 1] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, IOCTL, [fd, command, DATA, 0, 0, 0]),
+                enotty
+            );
+        }
+        let einval = Errno::EINVAL.to_syscall_return();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, IOCTL, [fd, get_info(80), 0, 0, 0, 0]),
+            einval
+        );
+        // FS_IOC_GETVERSION: generation 0, as on a 64-bit kernel.
+        m.write(GuestAddr(DATA), &[0xff; 8]).unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, IOCTL, [fd, 0x8008_7601, DATA, 0, 0, 0]),
+            0
+        );
+        let mut word = [0; 8];
+        m.read(GuestAddr(DATA), &mut word).unwrap();
+        assert_eq!(word, [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, IOCTL, [fd, 0x8008_7601, 0, 0, 0, 0]),
+            einval
+        );
+        // A zombie is still there, with no exit yet and no memory.
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3 | 1 << 4);
+        assert_eq!((result, u64_at(&got, 0), u32_at(&got, 16)), (0, 7, ct.tid));
+        // Reaped: its exit, which only that asks for.
+        let reaped = syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]);
+        assert_eq!(reaped, child);
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3);
+        assert_eq!(result, 0);
+        assert_eq!(u64_at(&got, 0), 0xc);
+        assert_eq!((u64_at(&got, 8), u32_at(&got, 60)), (1, 7 << 8));
+        assert_eq!(u32_at(&got, 16), 0);
+        let (result, _) = info(&mut k, &mut t, &m, fd, 80, 0);
+        assert_eq!(result, Errno(3).to_syscall_return());
+    }
+    #[test]
+    fn a_thread_s_pidfd_gives_the_thread_and_its_own_exit() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        let tid = u64::from(ot.tid);
+        let fd = syscall(&mut k, &mut t, &m, 434, [tid, 0o200, 0, 0, 0, 0]);
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 0);
+        assert_eq!(result, 0);
+        assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
+        // Its own `exit(5)`, kept as it is reaped at once.
+        ot.state.exit_status = Some(ExitStatus::Exited(5));
+        other.finish_thread(&ot, &cm);
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3);
+        assert_eq!(
+            (result, u64_at(&got, 0), u32_at(&got, 60)),
+            (0, 0xc, 5 << 8)
+        );
+        // The process's own pidfd still describes it.
+        let own = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+        let (result, got) = info(&mut k, &mut t, &m, own, 80, 1 << 3);
+        assert_eq!((result, u64_at(&got, 0), u32_at(&got, 16)), (0, 7, ct.tid));
+    }
+    #[test]
+    fn credentials_are_the_task_s_as_the_caller_sees_them() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // setresuid(1, 2, 3) and setresgid(4, 5, 6); then undumpable.
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 119, [4, 5, 6, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 117, [1, 2, 3, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 157, [4, 0, 0, 0, 0, 0]), 0);
+        let fd = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+        let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 4);
+        assert_eq!(result, 0);
+        let ids: Vec<u32> = (28..60).step_by(4).map(|at| u32_at(&got, at)).collect();
+        assert_eq!(ids, [1, 4, 2, 5, 3, 6, 2, 5]);
+        assert_eq!((u64_at(&got, 0), u32_at(&got, 64)), (0x17, 2));
+        drop(c);
     }
 }

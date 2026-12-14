@@ -93,6 +93,7 @@ mod namespaces;
 mod page_cache;
 mod pagemap_scan;
 mod perf;
+mod pidfs;
 mod proc;
 mod proc_mounts;
 mod proc_net;

@@ -1250,6 +1250,8 @@ mod linux {
         processes_socket_timeouts => ("socket-timeouts", "process"),
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
+        // Makes a network namespace.
+        processes_sockstat => ("sockstat", "process", root),
         processes_sparse => ("sparse", "process"),
         processes_stack_vma => ("stack-vma", "process"),
         processes_stat_copy_out => ("stat-copy-out", "process"),

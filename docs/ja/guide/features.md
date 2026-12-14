@@ -5282,8 +5282,13 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `TIME_WAIT` のものを含む接続の順です。`unix`（`unix_seq_show`）には、まだ受け付けていない
     接続もあり、`netlink`（`netlink_native_seq_show`）には、バインドしたソケットがあります。
     所有者は、開いたプロセスのユーザー名前空間での ID です。
+  - `sockstat`（`sockstat_seq_show`）と `sockstat6`（`sockstat6_seq_show`）は、Linux v7.0 と同じ形で、
+    名前空間のあらゆるファミリーのソケット（それぞれ作られた名前空間で数えます。`sock_inuse_get`）、
+    表にある TCP と UDP のソケット（`sock_prot_inuse_get`。TCP は listen か接続を始めてから、閉じるか
+    `TIME_WAIT` で保たれるまで、UDP はポートがある間）、`TIME_WAIT` で保たれる接続（`tw`、両方の
+    バージョンのもの）を示します。足りないものは [制限](./limitations) にあります。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
-    です。Linux から UDP-Lite がなくなったので、`udplite` はありません。
+    です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの
     ものではありません。
 

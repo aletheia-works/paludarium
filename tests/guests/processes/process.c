@@ -1370,6 +1370,50 @@ static struct sockaddr_in netns_v4(const char *ip, int port) {
     return address;
 }
 static long netns_result(long r) { return r < 0 ? -errno : r; }
+/* The sockstat case: the namespace's own fields of /proc/net/sockstat and
+   sockstat6 under `label`, printed if `print`, with TCP's sockets in use and
+   connections in TIME_WAIT given back. Of the machine's fields, only whether
+   they are there. */
+static void sockstat_show(const char *label, int print, int *tcp_inuse, int *time_wait) {
+    char text[1024] = {0};
+    FILE *f = fopen("/proc/net/sockstat", "r");
+    if (f) {
+        if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
+        fclose(f);
+    }
+    int used = -1, inuse = -1, orphan = -1, waiting = -1, alloc = -1, udp = -1, udplite = -1, raw = -1, frag = -1;
+    long tcp_mem = -1, udp_mem = -1, frag_mem = -1;
+    char *at = strstr(text, "sockets: used ");
+    if (at) sscanf(at, "sockets: used %d", &used);
+    at = strstr(text, "TCP: ");
+    int tcp_fields = at ? sscanf(at, "TCP: inuse %d orphan %d tw %d alloc %d mem %ld", &inuse, &orphan, &waiting,
+                                 &alloc, &tcp_mem)
+                        : 0;
+    at = strstr(text, "UDP: ");
+    int udp_fields = at ? sscanf(at, "UDP: inuse %d mem %ld", &udp, &udp_mem) : 0;
+    if ((at = strstr(text, "UDPLITE: "))) sscanf(at, "UDPLITE: inuse %d", &udplite);
+    if ((at = strstr(text, "RAW: "))) sscanf(at, "RAW: inuse %d", &raw);
+    if ((at = strstr(text, "FRAG: "))) sscanf(at, "FRAG: inuse %d memory %ld", &frag, &frag_mem);
+    *tcp_inuse = inuse;
+    *time_wait = waiting;
+    memset(text, 0, sizeof text);
+    f = fopen("/proc/net/sockstat6", "r");
+    if (f) {
+        if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
+        fclose(f);
+    }
+    int tcp6 = -1, udp6 = -1, udplite6 = -1, raw6 = -1, frag6 = -1;
+    long frag6_mem = -1;
+    int fields6 = sscanf(text, "TCP6: inuse %d\nUDP6: inuse %d\nUDPLITE6: inuse %d\nRAW6: inuse %d\nFRAG6: inuse %d memory %ld",
+                         &tcp6, &udp6, &udplite6, &raw6, &frag6, &frag6_mem);
+    if (!print) return;
+    printf("%s: used=%d tcp=%d tw=%d tcp-fields=%d udp=%d udp-fields=%d udplite=%d raw=%d frag=%d/%ld orphan-counted=%d "
+           "alloc-counted=%d\n",
+           label, used, inuse, waiting, tcp_fields, udp, udp_fields, udplite, raw, frag, frag_mem, orphan >= 0,
+           alloc >= 0);
+    printf("%s6: fields=%d tcp6=%d udp6=%d udplite6=%d raw6=%d frag6=%d/%ld\n", label, fields6, tcp6, udp6, udplite6,
+           raw6, frag6, frag6_mem);
+}
 /* The netlink case: NETLINK_ROUTE's layouts, written out, as musl-gcc has
    no kernel headers. */
 #define NL_AF_NETLINK 16
@@ -51465,6 +51509,71 @@ int main(int argc, char **argv) {
         unlink("f");
         unlink("from");
         if (chdir("/") || rmdir(dir)) return 89;
+        return 0;
+    }
+    if (!strcmp(mode, "sockstat")) {
+        /* /proc/net/sockstat and sockstat6 of a new network namespace, as
+           Linux v7.0 prints them: its sockets of every family (a pair made
+           before the namespace is the old one's), those of TCP and UDP in
+           their tables, and its connections held in TIME_WAIT. TCP's orphans,
+           allocated sockets and memory, and UDP's memory, are the whole
+           machine's on Linux, and only their being there is printed. */
+        int before[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, before);
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int u = socket(AF_INET, SOCK_DGRAM, 0);
+            printf("lo-up=%ld\n", netns_lo(u, SIOCSIFFLAGS, "lo", IFF_UP));
+            int tcp_inuse = -1, tw = -1;
+            sockstat_show("empty", 1, &tcp_inuse, &tw);
+            int pair[2];
+            socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+            int netlink = socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE);
+            int unbound = socket(AF_INET, SOCK_STREAM, 0), unbound6 = socket(AF_INET6, SOCK_STREAM, 0);
+            int udp = socket(AF_INET, SOCK_DGRAM, 0), udp6 = socket(AF_INET6, SOCK_DGRAM, 0);
+            struct sockaddr_in any4 = netns_v4("127.0.0.1", 0);
+            struct sockaddr_in6 any6 = {.sin6_family = AF_INET6};
+            int bound = bind(udp, (void *)&any4, sizeof any4) | bind(udp6, (void *)&any6, sizeof any6);
+            int listener = socket(AF_INET, SOCK_STREAM, 0), listener6 = socket(AF_INET6, SOCK_STREAM, 0);
+            bound |= bind(listener, (void *)&any4, sizeof any4) | listen(listener, 4);
+            bound |= bind(listener6, (void *)&any6, sizeof any6) | listen(listener6, 4);
+            printf("made: netlink=%d bound=%d\n", netlink >= 0, bound);
+            sockstat_show("made", 1, &tcp_inuse, &tw);
+            struct sockaddr_in at;
+            socklen_t at_len = sizeof at;
+            getsockname(listener, (void *)&at, &at_len);
+            int client = socket(AF_INET, SOCK_STREAM, 0);
+            int connected = connect(client, (void *)&at, sizeof at);
+            int accepted = accept(listener, NULL, NULL);
+            printf("connect=%d accepted=%d\n", connected, accepted >= 0);
+            sockstat_show("connected", 1, &tcp_inuse, &tw);
+            /* The client ends first, and its end is held in TIME_WAIT once
+               both have; the accepted end goes once its last FIN is
+               acknowledged. */
+            close(client);
+            char byte;
+            printf("eof=%zd\n", read(accepted, &byte, 1));
+            close(accepted);
+            int settled = 0;
+            for (int i = 0; i < 500 && !settled; i++) {
+                sockstat_show("poll", 0, &tcp_inuse, &tw);
+                settled = tcp_inuse == 1 && tw == 1;
+                if (!settled) usleep(2000);
+            }
+            printf("settled=%d\n", settled);
+            sockstat_show("ended", 1, &tcp_inuse, &tw);
+            close(udp);
+            close(udp6);
+            close(listener6);
+            sockstat_show("closed", 1, &tcp_inuse, &tw);
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return 0;
     }
     if (!strcmp(mode, "socket-owners")) {

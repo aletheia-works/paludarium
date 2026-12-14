@@ -1313,8 +1313,18 @@ pub(crate) fn route_file(
 pub(crate) fn make(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>, Errno> {
     match a[0] {
         1 => crate::unix::socket(c, a),
-        16 => crate::netlink::socket(c, a),
-        crate::mctp::AF_MCTP => crate::mctp::socket(c, a),
+        // Counted in the namespace each is made in (`sock_net`), which
+        // keeps it after a `setns`.
+        16 => crate::netlink::socket(c, a).inspect(|socket| {
+            if let Some(netlink) = crate::netlink::of(socket) {
+                netlink.network().made(socket);
+            }
+        }),
+        crate::mctp::AF_MCTP => crate::mctp::socket(c, a).inspect(|socket| {
+            if let Some(network) = c.network() {
+                network.made(socket);
+            }
+        }),
         2 | 10 => {
             let network = c.network().ok_or(Errno(97))?;
             if a[1] as u32 & !(NONBLOCK | CLOEXEC | 0xf) != 0 {

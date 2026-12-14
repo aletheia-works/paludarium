@@ -35,8 +35,10 @@ pub(crate) enum File {
     Anycast6,
     IfInet6,
     Mcfilter,
+    Sockstat,
     DevMcast,
     Mcfilter6,
+    Sockstat6,
     Ipv6Route,
 }
 /// What a file shows of, as it was opened: the network, its AF_UNIX sockets,
@@ -49,7 +51,7 @@ pub(crate) struct Source {
 impl File {
     /// The files, in the order Linux's `proc_readdir_de` lists them: by the
     /// length of their names, then by name.
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::Arp,
         Self::Dev,
         Self::Raw,
@@ -69,8 +71,10 @@ impl File {
         Self::Anycast6,
         Self::IfInet6,
         Self::Mcfilter,
+        Self::Sockstat,
         Self::DevMcast,
         Self::Mcfilter6,
+        Self::Sockstat6,
         Self::Ipv6Route,
     ];
     pub(crate) fn name(self) -> &'static [u8] {
@@ -94,8 +98,10 @@ impl File {
             Self::Anycast6 => b"anycast6",
             Self::IfInet6 => b"if_inet6",
             Self::Mcfilter => b"mcfilter",
+            Self::Sockstat => b"sockstat",
             Self::DevMcast => b"dev_mcast",
             Self::Mcfilter6 => b"mcfilter6",
+            Self::Sockstat6 => b"sockstat6",
             Self::Ipv6Route => b"ipv6_route",
         }
     }
@@ -141,6 +147,8 @@ impl File {
             Self::Mcfilter => mcfilter(network),
             Self::DevMcast => dev_mcast(network),
             Self::Mcfilter6 => mcfilter6(network),
+            Self::Sockstat => sockstat(source, now, false),
+            Self::Sockstat6 => sockstat(source, now, true),
             Self::Ipv6Route => ipv6_route(network, now),
         }
         .into_bytes()
@@ -784,6 +792,55 @@ fn unix(source: &Source) -> Vec<u8> {
     }
     out
 }
+/// `sockstat`, as Linux v7.0's `sockstat_seq_show` prints it, or
+/// `sockstat6` (`v6`), as its `sockstat6_seq_show` does: the namespace's
+/// sockets, those of TCP and UDP in its tables, and its connections held in
+/// `TIME_WAIT`, of both versions. Linux counts TCP's sockets (`alloc`) of
+/// the whole machine, and here those of the namespace. No socket here is
+/// orphaned while it finishes, takes memory of its protocol's (`mem`),
+/// is raw or of UDP-Lite, and no fragments wait to be put together, so
+/// those are 0. Linux master has no UDP-Lite and no lines of it.
+fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
+    const TCP_TIME_WAIT: u8 = 6;
+    let entries = source
+        .network
+        .as_ref()
+        .map_or_else(Vec::new, |network| network.diag(now));
+    // `sock_prot_inuse_get`: the sockets hashed, which a TCP socket is while
+    // it listens or connects, until it closes or is held in `TIME_WAIT`
+    // instead, and a UDP one while it has a port.
+    let inuse = |udp: bool| {
+        entries
+            .iter()
+            .filter(|e| e.udp == udp && e.v6 == v6 && e.full.is_some())
+            .filter(|e| udp || e.table != Table::Bound)
+            .count()
+    };
+    let (tcp, udp) = (inuse(false), inuse(true));
+    if v6 {
+        return format!(
+            "TCP6: inuse {tcp}\nUDP6: inuse {udp}\nUDPLITE6: inuse 0\nRAW6: inuse 0\n\
+             FRAG6: inuse 0 memory 0\n"
+        );
+    }
+    let waiting = entries
+        .iter()
+        .filter(|e| !e.udp && e.full.is_none() && e.state == TCP_TIME_WAIT)
+        .count();
+    let (others, allocated) = source
+        .network
+        .as_ref()
+        .map_or((0, 0), |network| network.live_sockets());
+    let unix = source
+        .unix
+        .as_ref()
+        .map_or(0, |names| names.sockets().len());
+    format!(
+        "sockets: used {}\nTCP: inuse {tcp} orphan 0 tw {waiting} alloc {allocated} mem 0\n\
+         UDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+        others + unix
+    )
+}
 /// `netlink`, as `netlink_native_seq_show` prints it: the sockets bound, but
 /// for the kernel's own.
 fn netlink(network: Option<&Network>) -> String {
@@ -838,6 +895,50 @@ mod tests {
         assert_eq!(File::named(b"snmp"), None);
     }
 
+    #[test]
+    fn sockstat_counts_the_namespace_s_own_sockets() {
+        let old = Arc::new(Network::new(NetworkPolicy::default()));
+        let new = Arc::new(Network::isolated(crate::users::first()));
+        let some_file = || -> Arc<dyn paludarium_host::FileHandle> {
+            let lines = crate::seq::Lines(Vec::new);
+            Arc::new(crate::seq::SeqFile::open(Box::new(lines), 0))
+        };
+        let shown = |network: &Arc<Network>, file: File| {
+            let source = Source {
+                network: Some(Arc::clone(network)),
+                unix: None,
+                user: crate::users::UserNs::default(),
+            };
+            String::from_utf8(file.text(&source, None)).unwrap()
+        };
+        assert_eq!(
+            shown(&new, File::Sockstat),
+            "sockets: used 0\nTCP: inuse 0 orphan 0 tw 0 alloc 0 mem 0\nUDP: inuse 0 mem 0\n\
+             UDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n"
+        );
+        assert_eq!(
+            shown(&new, File::Sockstat6),
+            "TCP6: inuse 0\nUDP6: inuse 0\nUDPLITE6: inuse 0\nRAW6: inuse 0\n\
+             FRAG6: inuse 0 memory 0\n"
+        );
+        // A socket is the namespace's it was made in, whichever its maker
+        // is in later (`sock_net`).
+        let (one, two) = (some_file(), some_file());
+        old.made(&one);
+        new.made(&two);
+        let used = |network| {
+            shown(network, File::Sockstat)
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(used(&old), "sockets: used 1");
+        assert_eq!(used(&new), "sockets: used 1");
+        drop(one);
+        assert_eq!(used(&old), "sockets: used 0");
+        assert_eq!(used(&new), "sockets: used 1");
+    }
     #[test]
     fn the_first_namespace_shows_its_loopback() {
         let network = || Network::new(NetworkPolicy::default());

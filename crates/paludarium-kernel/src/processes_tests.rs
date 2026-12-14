@@ -5506,8 +5506,10 @@ mod shm {
                 "anycast6",
                 "if_inet6",
                 "mcfilter",
+                "sockstat",
                 "dev_mcast",
                 "mcfilter6",
+                "sockstat6",
                 "ipv6_route"
             ]
         );

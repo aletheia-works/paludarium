@@ -390,6 +390,11 @@ pub(crate) struct Network {
     pub(crate) mctp: crate::mctp::Endpoints,
     /// Its TCP and UDP sockets, oldest first, which `sock_diag` lists.
     sockets: Mutex<Vec<Weak<InetSocket>>>,
+    /// Its sockets of the other families that have no list of their own
+    /// of every socket made (netlink and MCTP), for `sockstat`'s count of
+    /// the namespace's sockets (`sock_inuse_get`). AF_UNIX's are its
+    /// [`crate::unix::Names`]'.
+    made: Mutex<Vec<Weak<dyn FileHandle>>>,
     /// The user namespace that owns its network namespace, whose
     /// `CAP_NET_ADMIN` changes it; none for the first one's.
     owner: Option<Arc<crate::namespaces::Namespace>>,
@@ -446,6 +451,7 @@ impl Network {
             netlink: crate::netlink::Ports::default(),
             mctp: crate::mctp::Endpoints::default(),
             sockets: Mutex::default(),
+            made: Mutex::new(Vec::new()),
             owner: None,
             proc_owner: (0, 0),
             tcp_metrics: Arc::default(),
@@ -6897,6 +6903,33 @@ impl Network {
         }));
         entries
     }
+    /// Counts `socket`, a netlink or MCTP socket made in this namespace,
+    /// among its sockets ([`Self::live_sockets`]), as long as it is open.
+    /// Those closed are let go of here.
+    pub(crate) fn made(&self, socket: &Arc<dyn FileHandle>) {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.retain(|socket| socket.strong_count() > 0);
+        made.push(Arc::downgrade(socket));
+    }
+    /// How many of its sockets are open, of every family but AF_UNIX, and
+    /// how many of them are TCP's, of IPv4 and IPv6 (`sockets_allocated`).
+    /// Those closed are let go of here.
+    pub(crate) fn live_sockets(&self) -> (usize, usize) {
+        // Taken out before they are counted: the last of a socket let go
+        // of while the list is held would take it again as it closes.
+        let sockets: Vec<Arc<InetSocket>> = {
+            let mut sockets = self.sockets.lock().unwrap_or_else(PoisonError::into_inner);
+            sockets.retain(|socket| socket.strong_count() > 0);
+            sockets.iter().filter_map(Weak::upgrade).collect()
+        };
+        let tcp = sockets.iter().filter(|socket| !socket.datagram).count();
+        let made: Vec<Arc<dyn FileHandle>> = {
+            let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+            made.retain(|socket| socket.strong_count() > 0);
+            made.iter().filter_map(Weak::upgrade).collect()
+        };
+        (sockets.len() + made.len(), tcp)
+    }
 }
 impl InetSocket {
     /// What `sock_diag` tells of this socket: nothing while Linux's tables
@@ -9388,6 +9421,29 @@ mod tests {
         m.extend(data);
         m.resize((16 + data.len()).next_multiple_of(8), 0);
         m
+    }
+    /// A file that stands for a netlink or MCTP socket in [`Network::made`].
+    fn some_file() -> Arc<dyn FileHandle> {
+        let lines = crate::seq::Lines(Vec::new);
+        Arc::new(crate::seq::SeqFile::open(Box::new(lines), 0))
+    }
+    #[test]
+    fn a_namespace_counts_its_open_sockets_and_lets_the_closed_go() {
+        let network = Network::isolated(crate::users::first());
+        let kept = some_file();
+        network.made(&kept);
+        assert_eq!(network.live_sockets(), (1, 0));
+        // Many made and closed one after the other leave no more behind
+        // than the one open and the last.
+        for _ in 0..1000 {
+            network.made(&some_file());
+        }
+        assert_eq!(network.made.lock().unwrap().len(), 2);
+        assert_eq!(network.live_sockets(), (1, 0));
+        assert_eq!(network.made.lock().unwrap().len(), 1);
+        drop(kept);
+        assert_eq!(network.live_sockets(), (0, 0));
+        assert!(network.made.lock().unwrap().is_empty());
     }
     #[test]
     fn a_closed_socket_s_host_unreachable_takes_credits_when_its_neighbour_gave_up() {

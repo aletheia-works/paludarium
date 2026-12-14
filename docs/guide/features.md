@@ -6267,9 +6267,18 @@ kernel.
     `TIME_WAIT`. `unix` (`unix_seq_show`) has a connection not yet accepted
     too, and `netlink` (`netlink_native_seq_show`) the sockets that are
     bound. Owners show as the opener's user namespace has them.
+  - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
+    as Linux v7.0 prints them: the namespace's sockets of every family, each
+    counted in the namespace it was made in (`sock_inuse_get`); its TCP and
+    UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
+    listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
+    while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
+    both versions. What they leave out is in the
+    [limitations](./limitations).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
-    none of, hold their header alone. There is no `udplite`, as Linux has no
-    UDP-Lite any more.
+    none of, hold their header alone. There is no `udplite`, as there is no
+    UDP-Lite here, as in Linux master (see the
+    [limitations](./limitations)).
   - Any other name there is `ENOENT`, with `--mount /:/` too: the host's
     sockets and devices are not the guest's.
 

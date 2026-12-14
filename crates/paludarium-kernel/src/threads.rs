@@ -3475,40 +3475,60 @@ impl Kernel {
                 )
             }
             200 | 234 => {
-                let space = self.pid_space(thread.tid);
-                let own = space.number(self.process.pid);
-                let (tid, number) = if n == 234 {
-                    if a[0] != u64::from(own) {
-                        return Some(self.return_error(thread, Errno(3)));
-                    }
-                    (a[1], a[2])
+                let (tgid, tid, number) = if n == 234 {
+                    (Some(a[0] as i32), a[1] as i32, a[2] as i32)
                 } else {
-                    (a[0], a[1])
+                    (None, a[0] as i32, a[1] as i32)
                 };
-                if number > 64 {
-                    Err(Errno::EINVAL)
-                } else {
-                    u32::try_from(tid)
-                        .ok()
-                        .and_then(|tid| space.task(tid))
-                        .ok_or(Errno(3))
-                        .and_then(|tid| {
-                            self.group.send(tid, number as i32, own, {
-                                let ids = &thread.state.credentials;
-                                ids.user.kill_uid(ids.uid)
-                            })
-                        })
-                        .map(|()| 0)
-                }
+                self.tkill(thread, tgid, tid, number).map(|()| 0)
             }
             _ => return None,
         };
         thread.cpu.gpr[reg::RAX] = result.unwrap_or_else(Errno::to_syscall_return);
         Some(self.checkpoint(thread, mem))
     }
-    fn return_error(&self, thread: &mut Thread, error: Errno) -> Next {
-        thread.cpu.gpr[reg::RAX] = error.to_syscall_return();
-        Next::Resume
+    /// `tkill(tid, number)`, or `tgkill(tgid, tid, number)` with `tgid`, as
+    /// Linux's `do_send_specific`: an ID not above 0 is `EINVAL`; then the
+    /// thread the caller's PID namespace numbers `tid`, of any process, and
+    /// of process `tgid` if given (`ESRCH`); then, as `check_kill_permission`
+    /// decides, an invalid signal is `EINVAL` and a thread of another process
+    /// the caller may not signal `EPERM`. It goes to that thread alone, as
+    /// from `tkill` (`SI_TKILL`).
+    fn tkill(
+        &self,
+        thread: &Thread,
+        tgid: Option<i32>,
+        tid: i32,
+        number: i32,
+    ) -> Result<(), Errno> {
+        if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) {
+            return Err(Errno::EINVAL);
+        }
+        let space = self.pid_space(thread.tid);
+        let target = space.task(tid.cast_unsigned()).ok_or(Errno(3))?;
+        let caller = self.process.pid;
+        let process = if self.group.has_member(target) {
+            caller
+        } else {
+            self.processes.process_of_task(target).ok_or(Errno(3))?
+        };
+        if tgid.is_some_and(|tgid| space.task(tgid.cast_unsigned()) != Some(process)) {
+            return Err(Errno(3));
+        }
+        if !(0..=64).contains(&number) {
+            return Err(Errno::EINVAL);
+        }
+        let ids = &thread.state.credentials;
+        let uid = ids.user.kill_uid(ids.uid);
+        if process == caller {
+            return self.group.send(target, number, space.number(caller), uid);
+        }
+        let signal = signals::PendingSignal {
+            sender_uid: Some(uid),
+            ..signals::PendingSignal::thread(number, signals::SI_TKILL)
+        };
+        self.processes
+            .queue_thread(caller, ids.task_ids(), process, target, signal)
     }
     fn clone_thread(
         &mut self,

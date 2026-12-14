@@ -7013,11 +7013,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - `kill` は、Linux の `kill_something_info` と同じように、PID かそのスレッドの ID
   でそのプロセスに、0 で呼び出し元のプロセスグループに、`-pgid` でほかのグループに、
   -1 で最初のプロセスと呼び出し元以外のすべてのプロセスに届きます。終わったプロセスも、
-  回収されるまでは数えます。送る相手のプロセスがなければ、無効なシグナルでも `ESRCH`
-  を返し、相手がいれば無効なシグナルは `EINVAL` を返します。Linux の
+  回収されるまでは数えます。`tkill` と `tgkill` は、Linux の `do_send_specific` と同じように
+  どのプロセスのスレッドにも届き、`tgkill` はプロセス `tgid` のスレッドにだけ届きます。0 以下の
+  ID は先に `EINVAL` を返します。送る相手がなければ、`kill`・`tkill`・`tgkill`・
+  `rt_sigqueueinfo`・`rt_tgsigqueueinfo`・`pidfd_send_signal` は無効なシグナルでも `ESRCH`
+  を返し、相手がいれば無効なシグナルは許可より先に `EINVAL` を返します。Linux の
   `check_kill_permission` と同じく、スレッドがほかのプロセスに送れるのは、実ユーザー ID か
   実効ユーザー ID が相手の実 ID か保存 ID と同じか、`CAP_KILL` があるときで、`SIGCONT` は
-  同じセッションの中でも送れます。そうでなければ `kill`、`rt_sigqueueinfo`、
+  同じセッションの中でも送れます。そうでなければ `kill`、`tkill`、`tgkill`、`rt_sigqueueinfo`、
   `rt_tgsigqueueinfo`、`pidfd_send_signal` は、シグナル 0 やゾンビでも `EPERM` を返します。
   確かめる資格情報は ID が指すスレッドのものです。グループはどれかのメンバーに届けば
   成功とし、-1 は送れない相手を報告しません。`kill` や `pidfd_send_signal` で送った

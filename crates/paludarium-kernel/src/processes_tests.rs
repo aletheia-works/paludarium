@@ -4722,6 +4722,140 @@ mod queued_signals {
         assert_eq!((number, word(&got, 8) as i32), (10, -6));
         assert_eq!(polled(&mut k, &mut t, &m, pidfd), 0);
     }
+    /// Linux's order for each way to send: an ID not above 0 is `EINVAL`,
+    /// then a missing target `ESRCH`, and only then an invalid signal
+    /// (65 or -1) `EINVAL`.
+    #[test]
+    fn a_missing_target_comes_before_an_invalid_signal() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
+        let own = u64::from(t.tid);
+        let none = 4000u64;
+        let (esrch, einval) = (
+            Errno(3).to_syscall_return(),
+            Errno::EINVAL.to_syscall_return(),
+        );
+        info_for(&m, 65, -1, 0, 0);
+        for (name, n, a, want) in [
+            ("kill none", 62, [none, 65, 0, 0, 0, 0], esrch),
+            ("kill child", 62, [child, 65, 0, 0, 0, 0], einval),
+            (
+                "kill group none",
+                62,
+                [(-4000i64) as u64, 65, 0, 0, 0, 0],
+                esrch,
+            ),
+            ("sigqueue none", 129, [none, 65, DATA + 256, 0, 0, 0], esrch),
+            (
+                "sigqueue child",
+                129,
+                [child, 65, DATA + 256, 0, 0, 0],
+                einval,
+            ),
+            (
+                "tgsigqueue none",
+                297,
+                [own, none, 65, DATA + 256, 0, 0],
+                esrch,
+            ),
+            (
+                "tgsigqueue own",
+                297,
+                [own, own, 65, DATA + 256, 0, 0],
+                einval,
+            ),
+            ("tkill none", 200, [none, 65, 0, 0, 0, 0], esrch),
+            ("tkill own", 200, [own, 65, 0, 0, 0, 0], einval),
+            ("tkill zero", 200, [0, 10, 0, 0, 0, 0], einval),
+            (
+                "tkill negative signal",
+                200,
+                [own, (-1i64) as u64, 0, 0, 0, 0],
+                einval,
+            ),
+            ("tgkill none", 234, [own, none, 65, 0, 0, 0], esrch),
+            ("tgkill zero", 234, [0, own, 10, 0, 0, 0], einval),
+            (
+                "tgkill another process",
+                234,
+                [child, own, 65, 0, 0, 0],
+                esrch,
+            ),
+            ("tgkill own", 234, [own, own, 65, 0, 0, 0], einval),
+            ("pidfd child", 424, [pidfd, 65, 0, 0, 0, 0], einval),
+        ] {
+            assert_eq!(syscall(&mut k, &mut t, &m, n, a), want, "{name}");
+        }
+        // Once the child is reaped, its pidfd names nothing.
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 424, [pidfd, 65, 0, 0, 0, 0]),
+            esrch
+        );
+    }
+    /// `tkill` and `tgkill` reach a thread of another process, as Linux's
+    /// `do_send_specific`, with `kill`'s permission check.
+    #[test]
+    fn tkill_reaches_another_process_s_thread() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        block(&mut c, &mut ct, &cm, USR1);
+        syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        let (child, tid) = (u64::from(ct.tid), u64::from(ot.tid));
+        let me = u64::from(t.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 234, [child, tid, 10, 0, 0, 0]),
+            0
+        );
+        assert!(c.group.take_process_signal(USR1).is_none());
+        let (number, got) = take(&mut other, &mut ot, &cm, USR1);
+        assert_eq!((number, word(&got, 8) as i32, word(&got, 16)), (10, -6, me));
+        assert_eq!(syscall(&mut k, &mut t, &m, 200, [tid, 10, 0, 0, 0, 0]), 0);
+        let (number, got) = take(&mut other, &mut ot, &cm, USR1);
+        assert_eq!((number, word(&got, 8) as i32), (10, -6));
+        // Signal 0 probes it; another process's ID with it is `ESRCH`.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 234, [child, tid, 0, 0, 0, 0]),
+            0
+        );
+        let esrch = Errno(3).to_syscall_return();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 234, [me, tid, 10, 0, 0, 0]),
+            esrch
+        );
+        // A user who may not signal it gets `EPERM`, after an invalid
+        // signal's `EINVAL`.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 117, [1000, 1000, 1000, 0, 0, 0]),
+            0
+        );
+        let eperm = Errno::EPERM.to_syscall_return();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 200, [tid, 10, 0, 0, 0, 0]),
+            eperm
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 234, [child, tid, 0, 0, 0, 0]),
+            eperm
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 200, [tid, 65, 0, 0, 0, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+        // Gone with its exit.
+        other.finish_thread(&ot, &cm);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 200, [tid, 10, 0, 0, 0, 0]),
+            esrch
+        );
+    }
 }
 mod signal_driven_io {
     use super::*;

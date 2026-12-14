@@ -1267,6 +1267,8 @@ mod linux {
         processes_thread_caps_status => ("thread-caps-status", "process"),
         processes_thread_name => ("thread-name", "process"),
         processes_thread_own_counters => ("thread-own-counters", "process"),
+        // Signals a root process's thread as nobody.
+        processes_thread_signals => ("thread-signals", "process", root),
         processes_time_calls => ("time-calls", "process"),
         // Makes a time namespace with offsets and waits to absolute times in it.
         processes_time_offset_waits => ("time-offset-waits", "process", root),

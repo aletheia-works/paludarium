@@ -8336,27 +8336,30 @@ kernel.
   process acts as the init of a PID namespace, as in a container.
 
 - `kill` reaches a process by its PID or by the ID of one of its threads, the
-  caller's process group with 0, another group with `-pgid`, and every
-  process but the first one and the caller with -1, as Linux's
-  `kill_something_info` does. A process that has exited counts until it is
-  reaped. With no process to send to, `kill` gives `ESRCH`, even for an
-  invalid signal; otherwise an invalid signal gives `EINVAL`. A thread may
-  signal another process, as Linux's `check_kill_permission` decides, when its
-  real or effective user ID is the target's real or saved one or it has
-  `CAP_KILL`, and may send `SIGCONT` within its session; otherwise `kill`,
-  `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` give `EPERM`,
-  also for signal 0 and for a zombie. The credentials checked are those of the
-  thread the ID names, and a group succeeds if any member took the signal,
-  while -1 does not report those it may not signal. A signal from `kill` or
-  `pidfd_send_signal` gives its sender's PID in `si_pid` and real user ID in
-  `si_uid`, as `tkill` and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the
-  parent's PID and the real user ID of its thread that exited, which needs
-  the same permission of that thread over the thread that set the signal.
-  For a receiver of another user namespace, the `si_uid` of `kill`,
-  `tkill`, `tgkill` and `pidfd_send_signal` is the ID the sender's
-  namespace shows, read in that namespace again, as Linux's
-  `send_signal_locked` does: a sender whose own ID its namespace does not
-  map yet (before its `uid_map`) gives the overflow ID.
+  caller's process group with 0, another group with `-pgid`, and every process
+  but the first one and the caller with -1, as Linux's `kill_something_info`
+  does. A process that has exited counts until it is reaped. `tkill` and
+  `tgkill` reach a thread of any process, as Linux's `do_send_specific` does,
+  and `tgkill` only one of process `tgid`; an ID not above 0 gives `EINVAL`
+  first. With nothing to send to, `kill`, `tkill`, `tgkill`,
+  `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` give `ESRCH`,
+  even for an invalid signal; otherwise an invalid signal gives `EINVAL`,
+  before the permission. A thread may signal another process, as Linux's
+  `check_kill_permission` decides, when its real or effective user ID is the
+  target's real or saved one or it has `CAP_KILL`, and may send `SIGCONT`
+  within its session; otherwise `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`,
+  `rt_tgsigqueueinfo` and `pidfd_send_signal` give `EPERM`, also for signal 0
+  and for a zombie. The credentials checked are those of the thread the ID
+  names, and a group succeeds if any member took the signal, while -1 does not
+  report those it may not signal. A signal from `kill` or `pidfd_send_signal`
+  gives its sender's PID in `si_pid` and real user ID in `si_uid`, as `tkill`
+  and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the parent's PID and the
+  real user ID of its thread that exited, which needs the same permission of
+  that thread over the thread that set the signal. For a receiver of another
+  user namespace, the `si_uid` of `kill`, `tkill`, `tgkill` and
+  `pidfd_send_signal` is the ID the sender's namespace shows, read in that
+  namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
+  its namespace does not map yet (before its `uid_map`) gives the overflow ID.
 
 - `rt_sigqueueinfo` (behind `sigqueue`) sends a process the caller's siginfo
   as it is, and `rt_tgsigqueueinfo` sends it to one thread, so the signal

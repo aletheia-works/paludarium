@@ -3079,7 +3079,12 @@ kernel.
   machine's root after `(unreachable)`; one that a rename through another
   mount moved out of the root of the mount it was entered through is
   `(unreachable)/`, as Linux's walk up from it ends at its file system's
-  root, unless it is under a root that left that mount with it. A child of `fork` keeps the root, a
+  root, unless it is under a root that left that mount with it. A `..`
+  from it or from below it is `ENOENT` (`path_connected`), one a
+  symbolic link's target takes on the way too, but at the root. What is
+  opened from it is out of that mount as well and named `/`, and so is a
+  working directory that `fchdir` enters through a descriptor out of its
+  mount. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. `/proc`, `/dev` and the directories in
   them (`/dev/pts`, `/proc/sys`) may be the root, as any directory may on

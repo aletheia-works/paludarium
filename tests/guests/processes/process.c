@@ -18457,7 +18457,9 @@ static int mt_inner(const char *self) {
    for a reader whose root (chroot) is where the file is. A working
    directory and a root moved out the same way: getcwd is "(unreachable)/"
    and the cwd link "/", `..` is ENOENT (path_connected) but at the root,
-   and names in it are found. Names are printed relative to the case's own
+   one a symbolic link's target takes too, and names in it are found; what
+   is opened from it is named "/", and fchdir to it leaves the mount again.
+   Names are printed relative to the case's own
    directory, nothing of the machine's. */
 static char me_base[] = "/tmp/paludarium-mount-escape-XXXXXX";
 static void me_path(char *out, const char *name) { snprintf(out, 256, "%s/%s", me_base, name); }
@@ -18536,6 +18538,31 @@ static int me_cwd_child(void) {
     me_where("working directory moved out");
     struct stat st;
     printf("below/..: %d\n", stat("below/..", &st) ? errno : 0);
+    /* A link's `..` there is refused too; an absolute target leads out. */
+    char outside[256];
+    me_path(outside, "other");
+    if (symlink("below/..", "up") || symlink(outside, "out")) return 12;
+    printf("links: up/.=%d out/sub/file=%d out/..=%d\n", stat("up/.", &st) ? errno : 0,
+           stat("out/sub/file", &st) ? errno : 0, stat("out/..", &st) ? errno : 0);
+    /* Opened from it, a file and the directory are out of the mount too
+       ("/"); one opened through the absolute link is not. */
+    int in = open("file", O_RDONLY), here = open(".", O_RDONLY | O_DIRECTORY), through = open("out/sub/file", O_RDONLY);
+    if (in < 0 || here < 0 || through < 0) return 13;
+    const int opened[] = {in, here, through};
+    printf("opened there:");
+    for (unsigned i = 0; i < 3; i++) {
+        char link[64], linked[4096] = {0};
+        snprintf(link, sizeof link, "/proc/self/fd/%d", opened[i]);
+        long n = readlink(link, linked, sizeof linked - 1);
+        printf(" %s", n < 0 ? "none" : me_relative(linked));
+    }
+    printf("\n");
+    /* fchdir to it from elsewhere leaves the mount again. */
+    if (chdir(me_base) || fchdir(here)) return 14;
+    me_where("working directory through fchdir");
+    close(in);
+    close(here);
+    close(through);
     if (me_rename("other/sub", "other/moved")) return 5;
     me_where("working directory moved on outside");
     if (me_rename("other/moved", "dir/back")) return 6;
@@ -18668,8 +18695,9 @@ static int mount_escape_case(void) {
     char path[256];
     me_path(path, "other/again");
     unlink(path);
-    const char *gone[] = {"dir/home/file", "dir/home/below", "dir/home", "other/root/top", "other/root"};
-    for (unsigned i = 0; i < 5; i++) {
+    const char *gone[] = {"dir/home/file", "dir/home/below", "dir/home/up", "dir/home/out",
+                          "dir/home",      "other/root/top", "other/root"};
+    for (unsigned i = 0; i < 7; i++) {
         me_path(path, gone[i]);
         if (unlink(path)) rmdir(path);
     }

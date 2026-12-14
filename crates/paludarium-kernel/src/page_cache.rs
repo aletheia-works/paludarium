@@ -165,6 +165,22 @@ impl Place {
             out: None,
         }
     }
+    /// [`Self::new`] for an open by a system call: out of the mount that
+    /// the directory its walk started from left, when `path` is below that
+    /// directory ([`walking_from_out`]).
+    fn opened_at(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
+        let mut place = Self::new(fs, path);
+        place.out = OUT_START.with(|start| {
+            let start = start.borrow();
+            let start = start.as_ref()?;
+            below(path, &start.from)?;
+            Some(Out {
+                point: start.point.clone(),
+                root: start.root.clone(),
+            })
+        });
+        place
+    }
     /// Where the file is now, and whether that name was taken away.
     pub(crate) fn at(place: &Mutex<Self>) -> (Vec<u8>, bool) {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
@@ -190,6 +206,15 @@ impl Place {
             .unwrap_or_else(PoisonError::into_inner)
             .out
             .is_some()
+    }
+    /// The mount it left ([`Self::is_out`]): where that mount is, and where
+    /// another mount shows its root, if one does.
+    pub(crate) fn left(place: &Mutex<Self>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place
+            .out
+            .as_ref()
+            .map(|out| (out.point.clone(), out.root.clone()))
     }
     /// Moves it, with `rest` below where it was, to what a mount shows of
     /// where the rename takes that.
@@ -218,6 +243,50 @@ impl Place {
         {
             self.path = path;
         }
+    }
+}
+
+/// A directory out of the root of the mount it was entered through, from
+/// which the running system call's walk starts: where it is, and the mount
+/// it left ([`Out`]).
+pub(crate) struct OutStart {
+    pub(crate) from: Vec<u8>,
+    pub(crate) point: Vec<u8>,
+    pub(crate) root: Option<Vec<u8>>,
+}
+
+thread_local! {
+    /// The directory out of its mount that the running system call's walk
+    /// starts from, if one.
+    static OUT_START: std::cell::RefCell<Option<OutStart>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Takes `from`, a directory out of the root of the mount at `point`
+/// (whose root another mount shows at `root`, if one does) ([`OutStart`]),
+/// as where the running system call's walk starts, or none: a file it
+/// opens there or below is out of that mount too, as Linux's `d_path`
+/// reaches the file system's root short of the mount's from it and names
+/// it `/`.
+pub(crate) fn walking_from_out(start: Option<OutStart>) {
+    OUT_START.with(|out| *out.borrow_mut() = start);
+}
+
+/// Where a walk starts is the running system call's or task work's own
+/// ([`walking_from_out`]): none when it begins, and none again when it
+/// ends, however it ends.
+pub(crate) struct WalkScope(());
+
+impl WalkScope {
+    pub(crate) fn new() -> Self {
+        walking_from_out(None);
+        WalkScope(())
+    }
+}
+
+impl Drop for WalkScope {
+    fn drop(&mut self) {
+        walking_from_out(None);
     }
 }
 
@@ -1641,6 +1710,12 @@ impl FileHandle for CoherentFile {
             Device::Fixed(_) => false,
         }
     }
+    fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        match &self.device {
+            Device::Mount(_, _, place, ..) => Place::left(place),
+            Device::Fixed(_) => None,
+        }
+    }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         self.write_back();
         self.inner.read(buf)
@@ -1940,7 +2015,7 @@ impl HostFs for CoherentFs {
             device: Device::Mount(
                 Arc::clone(&self.inner),
                 self.inner.device(path),
-                Arc::new(Mutex::new(Place::new(&self.inner, path))),
+                Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
                 self.inner.mount_pin(path),
                 Arc::clone(&self.whole),
             ),

@@ -82,6 +82,12 @@ pub trait FileHandle: Send + Sync {
     fn out_of_mount(&self) -> bool {
         false
     }
+    /// The mount a rename moved the file out of the root of
+    /// ([`Self::out_of_mount`]): where that mount is, and where another
+    /// mount shows its root, if one does.
+    fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        None
+    }
     /// Tells the kernel's inotify watches of `mask` on this open file
     /// itself (`fsnotify_file`), for a handle that knows where its file is
     /// now; false leaves it to the caller.

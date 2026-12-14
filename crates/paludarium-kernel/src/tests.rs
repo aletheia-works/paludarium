@@ -21243,6 +21243,39 @@ mod mapping_names {
         let below = path(&f, 8, b"below");
         assert_eq!(f.ret(83, &[below, 0o755]), 0);
         assert_eq!(stat(&mut f, b"below/.."), enoent);
+        // A `..` a symbolic link's target takes is refused the same way;
+        // an absolute target leads out, and on as any path from the root.
+        let symlink = |f: &mut Fixture, target: &[u8], name: &[u8]| {
+            let (target, name) = (path(f, 12, target), path(f, 13, name));
+            assert_eq!(f.ret(88, &[target, name]), 0);
+        };
+        symlink(&mut f, b"below/..", b"up");
+        assert_eq!(stat(&mut f, b"up/."), enoent);
+        symlink(&mut f, b"/other", b"out");
+        assert_eq!(stat(&mut f, b"out/sub/file"), 0);
+        assert_eq!(stat(&mut f, b"out/.."), 0);
+        // What is opened from it is out of the mount too, named "/"
+        // (`d_path`); one opened through the absolute link is not.
+        assert_eq!(link(&mut f, own, format!("fd/{fd}").as_bytes()), b"/");
+        let dot = path(&f, 10, b".");
+        let here = f.ret(2, &[dot, 0o200000, 0]);
+        assert!(here < 1 << 32, "{here:#x}");
+        assert_eq!(link(&mut f, own, format!("fd/{here}").as_bytes()), b"/");
+        let through = path(&f, 10, b"out/sub/file");
+        let through = f.ret(2, &[through, 0, 0]);
+        assert!(through < 1 << 32, "{through:#x}");
+        assert_eq!(
+            link(&mut f, own, format!("fd/{through}").as_bytes()),
+            b"/other/sub/file"
+        );
+        // `fchdir` to it from elsewhere leaves the mount again.
+        assert_eq!(f.ret(80, &[path(&f, 10, b"/")]), 0);
+        assert_eq!(getcwd(&mut f), b"/\0");
+        assert_eq!(f.ret(81, &[here]), 0);
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/");
+        assert_eq!(stat(&mut f, b"file"), 0);
+        assert_eq!(stat(&mut f, b".."), enoent);
         // Moved on outside it, it stays unreachable; back under it, it is
         // at the bind mount again.
         rename(&mut f, b"/other/sub", b"/other/moved");

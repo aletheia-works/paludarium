@@ -46,12 +46,12 @@ verified.
   directory or root that a rename moved out of the root of the mount it was
   entered through is found where another mount in its namespace shows it.
   Where none does, it stays at the old path for lookups, where Linux's
-  `d_move` keeps its files reachable. A descriptor opened from it is named
-  by that other mount's path, not `/`, and so is a working directory that
-  `fchdir` enters through a descriptor moved out of its mount. Only a `..`
-  written in the path is refused: one in a symbolic link's target there
-  goes up, where Linux refuses it too, and one within a mount on a
-  directory below it is refused, where Linux goes up in that mount.
+  `d_move` keeps its files reachable. A `..` within a mount on a directory
+  below it is refused, where Linux goes up in that mount, and the mounts a
+  walk from it enters are those the other mount shows there, where Linux's
+  sees only those made through the mount it left. A `..` in the target of
+  a symbolic link that a call follows as its last name goes up, where
+  Linux refuses it.
 - **A file out of its mount's root coming back under it**: a file a rename
   moved out of the root of the mount it was opened through is named `/`
   until a rename brings it back under that root, which is followed by its

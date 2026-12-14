@@ -7249,10 +7249,17 @@ kernel.
   no map has); both need `CAP_SYS_ADMIN` (`EPERM`), after their fields are
   checked (`EINVAL`). `BPF_PROG_BIND_MAP` adds a map to a program's maps,
   which keep it, and so its ID, while the program is there, though its own
-  descriptors are closed; a map already among them stays as it is.
-  `flags` must be 0 (`EINVAL`), and a descriptor of no program or no map
-  is `EBADF` or `EINVAL`, the program's checked first. A map takes the memory the x86-64 test machines'
-  kernel, Ubuntu's Linux 7.0, gives it on x86-64: an array its 312-byte header and
+  descriptors are closed; a map already among them stays as it is. `flags`
+  must be 0 (`EINVAL`), and a descriptor of no program or no map is
+  `EBADF` or `EINVAL`, the program's checked first. Programs have IDs of
+  their own, apart from the maps', handed out and freed the same way:
+  `BPF_PROG_GET_NEXT_ID` gives the first one past `start_id` as
+  `BPF_MAP_GET_NEXT_ID` does, and `BPF_PROG_GET_FD_BY_ID` a new
+  close-on-exec descriptor of a program, read and write (`ENOENT` for an
+  ID no program has), which takes no `open_flags`: a byte past `prog_id`
+  is `EINVAL`. Both need `CAP_SYS_ADMIN` (`EPERM`) after that check. A map
+  takes the memory the x86-64 test machines' kernel, Ubuntu's Linux 7.0,
+  gives it on x86-64: an array its 312-byte header and
   every value rounded up to 8 bytes (a mappable one each page-aligned), a
   hash its 896-byte header, 16 bytes a bucket (as many as `max_entries`
   rounded up to a power of two; more than 2^31 entries, or buckets past

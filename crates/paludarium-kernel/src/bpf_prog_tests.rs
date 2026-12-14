@@ -1732,3 +1732,74 @@ fn a_bound_map_lasts_as_long_as_its_program() {
     e.close(prog);
     assert_eq!(first_id(&mut e), None);
 }
+
+#[test]
+fn a_program_is_found_by_its_id_while_it_is_there() {
+    const PROG_GET_NEXT_ID: u64 = 11;
+    const PROG_GET_FD_BY_ID: u64 = 13;
+    const F_GETFD: u64 = 1;
+    let mut e = Env::new();
+    // The descriptor's fdinfo names its program's ID.
+    let id_of = |e: &mut Env, fd: i64| {
+        let f = e.open(&format!("/proc/self/fdinfo/{fd}"), 0);
+        assert!(f >= 0, "{f}");
+        let n = e.call(READ, [f as u64, TEXT, 1023, 0, 0, 0]);
+        e.close(f);
+        let text = String::from_utf8(e.get(TEXT, n as usize)).unwrap();
+        text.lines()
+            .find_map(|l| l.strip_prefix("prog_id:\t"))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let next_id = |e: &mut Env, start: u32| {
+        e.put(ATTR, &[0; 8]);
+        e.put(ATTR, &start.to_le_bytes());
+        match e.call(BPF, [PROG_GET_NEXT_ID, ATTR, 8, 0, 0, 0]) {
+            0 => Ok(e.word(ATTR + 4)),
+            r => Err(r),
+        }
+    };
+    let by_id = |e: &mut Env, id: u32| {
+        e.put(ATTR, &[0; 12]);
+        e.put(ATTR, &id.to_le_bytes());
+        e.call(BPF, [PROG_GET_FD_BY_ID, ATTR, 12, 0, 0, 0])
+    };
+    let first = e.load_with(&[mov(0, 0), exit()], &ProgAttr::new(2));
+    let second = e.load_with(&[mov(0, 1), exit()], &ProgAttr::new(2));
+    assert!(first >= 0 && second >= 0, "{first} {second}");
+    let (a, b) = (id_of(&mut e, first), id_of(&mut e, second));
+    // A map's ID is no program's: the two count apart.
+    let map = e.map(2, 4, 8, 1, 0);
+    assert!(map >= 0);
+    assert_eq!(next_id(&mut e, 0), Ok(a));
+    assert_eq!(next_id(&mut e, a), Ok(b));
+    assert_eq!(next_id(&mut e, b), Err(-2));
+    assert_eq!(next_id(&mut e, 0x7fff_ffff), Err(-22));
+    e.put(ATTR, &[0; 8]);
+    e.put(ATTR + 4, &[1]);
+    assert_eq!(e.call(BPF, [PROG_GET_NEXT_ID, ATTR, 8, 0, 0, 0]), 0);
+    // No field past prog_id: open_flags, which a map's ID takes, is EINVAL.
+    e.put(ATTR, &[0; 12]);
+    e.put(ATTR, &a.to_le_bytes());
+    e.put(ATTR + 8, &[1]);
+    assert_eq!(e.call(BPF, [PROG_GET_FD_BY_ID, ATTR, 12, 0, 0, 0]), -22);
+    assert_eq!(by_id(&mut e, 0), -2);
+    assert_eq!(by_id(&mut e, b + 1000), -2);
+    // A new descriptor of the same program, close-on-exec.
+    let again = by_id(&mut e, a);
+    assert!(again >= 0, "{again}");
+    assert_eq!(id_of(&mut e, again), a);
+    assert_eq!(e.call(FCNTL, [again as u64, F_GETFD, 0, 0, 0, 0]), 1);
+    // The program stays while a descriptor has it.
+    e.close(first);
+    assert_eq!(next_id(&mut e, 0), Ok(a));
+    e.close(again);
+    assert_eq!(next_id(&mut e, 0), Ok(b));
+    assert_eq!(by_id(&mut e, a), -2);
+    // CAP_SYS_ADMIN alone, after the attributes are checked.
+    e.t.state.credentials.effective = 0;
+    assert_eq!(next_id(&mut e, 0), Err(-1));
+    assert_eq!(by_id(&mut e, b), -1);
+    assert_eq!(next_id(&mut e, 0x7fff_ffff), Err(-22));
+}

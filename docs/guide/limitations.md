@@ -941,9 +941,8 @@ verified.
   `0xffff` (IPX), and copies none of a packet in pages that
   `data_size_out` cuts; so the unit tests alone check those. The other
   program commands (`BPF_PROG_QUERY` and the rest),
-  BTF (`BPF_BTF_LOAD`), links, attachment, the IDs of
-  programs, BTF and links
-  (`BPF_PROG_GET_NEXT_ID`, `BPF_PROG_GET_FD_BY_ID` and the rest), tokens,
+  BTF (`BPF_BTF_LOAD`), links, attachment, the IDs of BTF and links
+  (`BPF_BTF_GET_NEXT_ID`, `BPF_LINK_GET_FD_BY_ID` and the rest), tokens,
   iterators and statistics are `ENOSYS`, as each command Linux has that is
   not here; a number Linux has no command for is `EINVAL`, as there.
   `BPF_OBJ_PIN` pins maps alone: a program's descriptor is `EINVAL`, as

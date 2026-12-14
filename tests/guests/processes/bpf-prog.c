@@ -37,9 +37,11 @@
    map and one that cannot be read; the bounds and access
    (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value; and a map bound with
    BPF_PROG_BIND_MAP, its errors, and whether its ID finds it after its
-   descriptor closes and after the program's does (and as nobody). Rows
-   of refusals whose log 7.0 and master print differently give the errno
-   alone.
+   descriptor closes and after the program's does (and as nobody); and a
+   program by its ID (BPF_PROG_GET_NEXT_ID, BPF_PROG_GET_FD_BY_ID), their
+   errors, and whether it is found after one descriptor closes and after
+   the last does (and as nobody). Rows of refusals whose log 7.0 and
+   master print differently give the errno alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -317,6 +319,19 @@ static void reason(void) {
     const char *start = end;
     while (start > log_text && start[-1] != '\n') start--;
     say("  log %.*s", (int)(end - start), start);
+}
+
+/* The program's ID from the prog_id line of fd's fdinfo, 0 for none. */
+static uint32_t prog_id(int fd) {
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    int f = open(path, O_RDONLY);
+    ssize_t n = f < 0 ? -1 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    if (n < 0) return 0;
+    text[n] = 0;
+    char *at = strstr(text, "prog_id:");
+    return at ? (uint32_t)strtoul(at + 8, NULL, 10) : 0;
 }
 
 static void fdinfo(int fd) {
@@ -876,6 +891,59 @@ static int case_maps(void) {
             nanosleep(&ten, 0);
         }
         say("bound map by ID after the program closes: %s", found >= 0 ? "found" : strerror((int)-found));
+    }
+    /* BPF_PROG_GET_NEXT_ID and BPF_PROG_GET_FD_BY_ID: a program is found
+       by the ID its fdinfo names while a descriptor has it, and not once
+       the last goes. Other programs of the machine may have IDs too, so
+       the rows give how the IDs compare, not the IDs. As for maps, the
+       IDs need CAP_SYS_ADMIN (EPERM as nobody). */
+    {
+        struct insn insns[] = {MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(insns, COUNT(insns));
+        p.log_level = 0;
+        p.log_buf = 0;
+        p.log_size = 0;
+        int prog = (int)bpf(5, &p, sizeof p);
+        uint32_t id = prog > 0 ? prog_id(prog) : 0;
+        say("program and its ID %d", prog > 0 && id > 0);
+        uint32_t next[2] = {id - 1, 0};
+        long r = bpf(11, next, sizeof next);
+        say("next program ID before it: %ld, it %d", r, next[1] == id);
+        next[0] = 0x7ffffffe;
+        say("next program ID past the last: %ld", bpf(11, next, sizeof next));
+        next[0] = 0x7fffffff;
+        say("next program ID from INT_MAX: %ld", bpf(11, next, sizeof next));
+        uint32_t by_id[3] = {id, 0, 1};
+        say("program by ID with open_flags: %ld", bpf(13, by_id, sizeof by_id));
+        by_id[2] = 0;
+        by_id[0] = 0;
+        say("program by ID 0: %ld", bpf(13, by_id, sizeof by_id));
+        by_id[0] = id;
+        long again = bpf(13, by_id, sizeof by_id);
+        say("program by ID: %s", again >= 0 ? "found" : strerror((int)-again));
+        if (again >= 0) {
+            say("  the same program %d, close-on-exec %d", prog_id((int)again) == id,
+                fcntl((int)again, F_GETFD));
+        }
+        close(prog);
+        long kept = bpf(13, by_id, sizeof by_id);
+        say("program by ID after its first descriptor closes: %s", kept >= 0 ? "found" : strerror((int)-kept));
+        if (kept >= 0) close((int)kept);
+        pid_t child = fork();
+        if (child == 0) {
+            if (setgid(65534) || setuid(65534)) _exit(1);
+            uint32_t from[2] = {0, 0};
+            say("next program ID as nobody: %ld", bpf(11, from, sizeof from));
+            say("program by ID as nobody: %ld", bpf(13, by_id, sizeof by_id));
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        if (again >= 0) close((int)again);
+        long gone = bpf(13, by_id, sizeof by_id);
+        say("program by ID after the last descriptor closes: %s", gone >= 0 ? "found" : strerror((int)-gone));
+        if (gone >= 0) close((int)gone);
     }
 #undef VERDICT
 #undef VALUE_AT

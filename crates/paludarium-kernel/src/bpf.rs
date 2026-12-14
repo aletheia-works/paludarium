@@ -8,7 +8,8 @@
 //! their elements (`LOOKUP`, `UPDATE`, `DELETE`,
 //! `GET_NEXT_KEY`, `LOOKUP_AND_DELETE`), `BPF_MAP_FREEZE`, the batch
 //! commands, `BPF_OBJ_GET_INFO_BY_FD`, the map IDs (`BPF_MAP_GET_NEXT_ID`,
-//! `BPF_MAP_GET_FD_BY_ID`), `BPF_PROG_BIND_MAP`, the descriptor's fdinfo
+//! `BPF_MAP_GET_FD_BY_ID`) and `BPF_PROG_GET_NEXT_ID`,
+//! `BPF_PROG_BIND_MAP`, the descriptor's fdinfo
 //! and `mmap` of a mappable array ([`mmap`]), with the checks
 //! every command makes first (`bpf_check_uarg_tail_zero`, `CHECK_ATTR`)
 //! and the machine's `kernel.unprivileged_bpf_disabled`, which starts at
@@ -70,7 +71,9 @@ mod cmd {
     pub const OBJ_PIN: u32 = 6;
     pub const OBJ_GET: u32 = 7;
     pub const PROG_TEST_RUN: u32 = 10;
+    pub const PROG_GET_NEXT_ID: u32 = 11;
     pub const MAP_GET_NEXT_ID: u32 = 12;
+    pub const PROG_GET_FD_BY_ID: u32 = 13;
     pub const MAP_GET_FD_BY_ID: u32 = 14;
     pub const OBJ_GET_INFO_BY_FD: u32 = 15;
     pub const MAP_LOOKUP_AND_DELETE_ELEM: u32 = 21;
@@ -136,7 +139,7 @@ fn word(b: &[u8], at: usize) -> u64 {
         .and_then(|b| b.try_into().ok())
         .map_or(0, u64::from_le_bytes)
 }
-fn half(b: &[u8], at: usize) -> u32 {
+pub(crate) fn half(b: &[u8], at: usize) -> u32 {
     b.get(at..at + 4)
         .and_then(|b| b.try_into().ok())
         .map_or(0, u32::from_le_bytes)
@@ -572,7 +575,9 @@ fn dispatch(c: &mut Context<'_>, command: u32, at: u64, size: u32) -> Result<u64
         | cmd::MAP_LOOKUP_AND_DELETE_BATCH
         | cmd::MAP_UPDATE_BATCH
         | cmd::MAP_DELETE_BATCH => batch(c, &attr, at, command),
-        cmd::MAP_GET_NEXT_ID => next_id(c, &attr, at),
+        cmd::PROG_GET_NEXT_ID => next_id(c, &attr, at, |c, id| c.processes.bpf_progs.next_from(id)),
+        cmd::MAP_GET_NEXT_ID => next_id(c, &attr, at, |c, id| c.processes.bpf_maps.next_from(id)),
+        cmd::PROG_GET_FD_BY_ID => crate::bpf_prog::fd_by_id(c, &attr),
         cmd::MAP_GET_FD_BY_ID => fd_by_id(c, &attr),
         cmd::OBJ_GET_INFO_BY_FD => info(c, &attr, at),
         cmd::PROG_BIND_MAP => bind_map(c, &attr),
@@ -1176,9 +1181,15 @@ fn allocate(
     Ok(())
 }
 
-/// `BPF_MAP_GET_NEXT_ID`: the first map ID past `start_id`
-/// (`bpf_obj_get_next_id`), for `CAP_SYS_ADMIN` alone.
-fn next_id(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
+/// `BPF_MAP_GET_NEXT_ID` and `BPF_PROG_GET_NEXT_ID`: the first ID past
+/// `start_id` that `next_from` finds from an ID on (`bpf_obj_get_next_id`),
+/// for `CAP_SYS_ADMIN` alone.
+fn next_id(
+    c: &mut Context<'_>,
+    attr: &[u8],
+    at: u64,
+    next_from: fn(&Context<'_>, u32) -> Option<u32>,
+) -> Result<u64, Errno> {
     let start = half(attr, 0);
     // BPF_OBJ_GET_NEXT_ID_LAST_FIELD is next_id.
     check_attr(attr, 8)?;
@@ -1188,11 +1199,7 @@ fn next_id(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     if !c.process.credentials.capable(CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
-    let next = c
-        .processes
-        .bpf_maps
-        .next_from(start + 1)
-        .ok_or(Errno::ENOENT)?;
+    let next = next_from(c, start + 1).ok_or(Errno::ENOENT)?;
     write(c, at.wrapping_add(4), &next.to_le_bytes())?;
     Ok(0)
 }

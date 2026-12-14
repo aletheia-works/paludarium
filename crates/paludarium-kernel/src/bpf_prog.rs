@@ -2,7 +2,8 @@
 //! (`kernel/bpf/syscall.c`) and its `bpf_check`, with their errors, for
 //! `BPF_PROG_TYPE_SOCKET_FILTER`: its arguments, the verifier
 //! ([`crate::bpf_verifier`]) with its log, the program's ID and its file
-//! (`anon_inode:bpf-prog`) with fdinfo. The order is master's, where the
+//! (`anon_inode:bpf-prog`) with fdinfo, and a new file of a program by its
+//! ID (`BPF_PROG_GET_FD_BY_ID`). The order is master's, where the
 //! x86-64 test machines' kernel (Ubuntu's Linux 7.0) differs: master
 //! checks the log's arguments before all else, 7.0 as the verifier starts.
 //!
@@ -420,7 +421,12 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         loads: verified.loads,
         ids: Arc::clone(&c.processes.bpf_progs),
     })?;
-    // bpf_prog_new_fd: read and write, close-on-exec.
+    new_fd(c, program)
+}
+
+/// `bpf_prog_new_fd`: a descriptor of `program`, read and write,
+/// close-on-exec.
+fn new_fd(c: &mut Context<'_>, program: Arc<Program>) -> Result<u64, Errno> {
     c.files
         .install(
             Arc::new(ProgFile {
@@ -431,6 +437,21 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
             c.group.nofile(),
         )
         .map(u64::from)
+}
+
+/// `BPF_PROG_GET_FD_BY_ID`: a new descriptor of the program with
+/// `prog_id`, while it is there (`ENOENT`, as for ID 0), for
+/// `CAP_SYS_ADMIN` alone (`bpf_prog_get_fd_by_id`). Unlike a map's, it
+/// takes no `open_flags`: a byte past `prog_id` is `EINVAL`.
+pub(crate) fn fd_by_id(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
+    // BPF_PROG_GET_FD_BY_ID_LAST_FIELD is prog_id.
+    crate::bpf::check_attr(attr, 4)?;
+    if !c.process.credentials.capable(CAP_SYS_ADMIN) {
+        return Err(Errno::EPERM);
+    }
+    let id = crate::bpf::half(attr, 0);
+    let program = c.processes.bpf_progs.find(id).ok_or(Errno::ENOENT)?;
+    new_fd(c, program)
 }
 
 /// The maps a program being loaded names, and those the verifier found
@@ -1031,6 +1052,21 @@ impl Ids {
         table.programs.insert(id, Arc::downgrade(&program));
         table.next = id + 1;
         Ok(program)
+    }
+
+    /// `idr_get_next`: the first ID from `id` on.
+    pub(crate) fn next_from(&self, id: u32) -> Option<u32> {
+        lock(&self.table)
+            .programs
+            .range(id..)
+            .next()
+            .map(|(&id, _)| id)
+    }
+
+    /// `idr_find` and `bpf_prog_inc_not_zero`: the program of `id`, while
+    /// it is there.
+    fn find(&self, id: u32) -> Option<Arc<Program>> {
+        lock(&self.table).programs.get(&id).and_then(Weak::upgrade)
     }
 }
 

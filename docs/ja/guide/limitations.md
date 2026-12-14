@@ -752,8 +752,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが
   確かめます。ほかのプログラムのコマンド（`BPF_PROG_QUERY` など）、
   BTF（`BPF_BTF_LOAD`）、
-  link、アタッチ、プログラム、BTF、link の ID
-  （`BPF_PROG_GET_NEXT_ID`、`BPF_PROG_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、
+  link、アタッチ、BTF と link の ID
+  （`BPF_BTF_GET_NEXT_ID`、`BPF_LINK_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、
   Linux にあってここにないコマンドとして `ENOSYS` です。Linux にコマンドのない番号は、Linux と
   同じく `EINVAL` です。`BPF_OBJ_PIN` がピンするのはマップだけで、プログラムの
   ディスクリプタは、オブジェクトでないものと同じく `EINVAL` です。BPF ファイルシステムの

@@ -6336,7 +6336,13 @@ kernel.
   `(deleted)` once that name is removed. A core's `NT_FILE` note names
   them all the same way. A rename moves a name whichever root (`chroot`) it
   is made under, and a name under the reader's root, or the dumping
-  process's, is shown from it, as `d_path` shows it.
+  process's, is shown from it, as `d_path` shows it. Once the mount
+  namespace a file was opened or a program run in ends (`put_mnt_ns`, when
+  no task is in it and no descriptor of it is open), its mounts are
+  detached, and the file is named from the root of the mount it is on
+  (`/again` for `/alias/again` through a bind mount at `/alias`), in maps,
+  `/proc/<pid>/fd`, `exe` and `NT_FILE` alike; one on the namespace's root
+  mount, or on a locked mount above none that is not, keeps its name.
   It is made as it is read, as Linux's `seq_file` makes it: a read gathers
   whole lines up to a page, goes on from the VMA it found next, and sees the
   mappings of that moment, `lseek` goes from the start or the current

@@ -148,6 +148,14 @@ pub(crate) struct Place {
     /// `d_path` names `/` until a rename brings it back. `path` goes on
     /// where another mount shows it, if one does.
     out: Option<Out>,
+    /// Where the mount it is named from was, once the mount namespace it
+    /// was opened in ended and detached its mounts (`put_mnt_ns`): Linux's
+    /// `d_path` then names it from that mount's root.
+    detached: Option<Vec<u8>>,
+    /// For a place the kernel keeps itself, the table of the mount
+    /// namespace it was opened in, which [`PageCaches::namespace_ended`]
+    /// knows it by once the view it was opened in is gone.
+    table: Option<Weak<paludarium_vfs::MountTable>>,
 }
 /// The mount a place left: where it is, and where another mount shows its
 /// root, which a place that comes back under is at the mount again.
@@ -163,6 +171,8 @@ impl Place {
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
             out: None,
+            detached: None,
+            table: None,
         }
     }
     /// [`Self::new`] for an open by a system call: out of the mount that
@@ -195,9 +205,28 @@ impl Place {
         let name = if place.out.is_some() {
             b"/".to_vec()
         } else {
-            place.path.clone()
+            place.detached_name().unwrap_or_else(|| place.path.clone())
         };
         (name, place.unlinked)
+    }
+    /// Its name from the root of the mount it is in, once its namespace
+    /// ended ([`Place::detached`]), and whether that name was taken away.
+    pub(crate) fn detached(place: &Mutex<Self>) -> Option<(Vec<u8>, bool)> {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.resolve();
+        if place.out.is_some() {
+            return None;
+        }
+        Some((place.detached_name()?, place.unlinked))
+    }
+    /// The path from the root of the detached mount it is in, if one.
+    fn detached_name(&self) -> Option<Vec<u8>> {
+        let rest = below(&self.path, self.detached.as_deref()?)?;
+        Some(if rest.is_empty() {
+            b"/".to_vec()
+        } else {
+            rest.to_vec()
+        })
     }
     /// Whether a rename moved it out of the root of its mount.
     pub(crate) fn is_out(place: &Mutex<Self>) -> bool {
@@ -447,6 +476,28 @@ impl PageCaches {
             .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
             .and_then(Weak::upgrade)
     }
+    /// Mount namespace `table` has ended ([`paludarium_vfs::MountTable::end`]):
+    /// each open description and kept place opened in it is named from
+    /// the root of the mount it is in from now on, as Linux's `d_path`
+    /// names a file on a detached mount.
+    pub(crate) fn namespace_ended(&self, table: &paludarium_vfs::MountTable) {
+        for (place, opened) in self.all_places() {
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            let mine = match (&place.table, opened) {
+                (Some(kept), _) => std::ptr::eq(kept.as_ptr(), table),
+                (None, Opened::Description(of)) => self
+                    .namespaced_of(&of)
+                    .is_some_and(|of| std::ptr::eq(&**of.table(), table)),
+                (None, Opened::Kept(_)) => false,
+            };
+            if !mine {
+                continue;
+            }
+            if place.detached.is_none() {
+                place.detached = table.detached_point(&place.path);
+            }
+        }
+    }
     /// The working directories and roots there are now.
     pub(crate) fn fs_structs(&self) -> Vec<crate::files::FilesView> {
         let mut all = self
@@ -477,7 +528,10 @@ impl PageCaches {
         key: Key,
         path: &[u8],
     ) -> Arc<Mutex<Place>> {
-        let place = Arc::new(Mutex::new(Place::new(fs, path)));
+        let place = Arc::new(Mutex::new(Place {
+            table: Some(Arc::downgrade(whole.table())),
+            ..Place::new(fs, path)
+        }));
         let _use = self.notify.fan.using();
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         // Those let go are dropped here too, not only at a rename, once
@@ -1713,6 +1767,12 @@ impl FileHandle for CoherentFile {
     fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         match &self.device {
             Device::Mount(_, _, place, ..) => Place::left(place),
+            Device::Fixed(_) => None,
+        }
+    }
+    fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
+        match &self.device {
+            Device::Mount(_, _, place, ..) => Place::detached(place),
             Device::Fixed(_) => None,
         }
     }

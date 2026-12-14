@@ -21433,6 +21433,69 @@ mod mapping_names {
         assert_eq!(f.ret(82, &[from, to]), 0);
         assert_eq!(name.get(), b"/dir/last");
     }
+
+    #[test]
+    fn files_open_through_a_mount_namespace_that_ended_are_named_from_their_mount() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        // readlink("/proc/self/fd/<fd>").
+        let link = |f: &mut Fixture, fd: u64| {
+            let proc = path(f, 14, format!("/proc/self/fd/{fd}").as_bytes());
+            let n = f.ret(89, &[proc, DATA + 0x1000, 0x100]);
+            assert!(n < 0x100, "{n:#x}");
+            let mut buf = vec![0; n as usize];
+            f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+            buf
+        };
+        let open = |f: &mut Fixture, p: &[u8], flags: u64| {
+            let p = path(f, 4, p);
+            let fd = f.ret(2, &[p, flags, 0o755]);
+            assert!(fd < 1 << 32, "{fd:#x}");
+            fd
+        };
+        // "/dir/file" and "/alias", and the first mount namespace kept.
+        for (n, name) in [&b"/dir"[..], b"/alias"].into_iter().enumerate() {
+            let at = path(&f, n as u64, name);
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        let fd = open(&mut f, b"/dir/file", 0o102);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let first = open(&mut f, b"/proc/self/ns/mnt", 0);
+        // unshare(CLONE_NEWNS) and "/dir" bound at "/alias" there; the file
+        // opened, mapped and named as a program through the bind mount,
+        // the mount's root opened, and the file through the root mount.
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        let (dir, alias) = (path(&f, 0, b"/dir"), path(&f, 1, b"/alias"));
+        assert_eq!(f.ret(165, &[dir, alias, 0, 0x1000, 0]), 0);
+        let fd = open(&mut f, b"/alias/file", 2);
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        let program = crate::program_name::ProgramName::of(&f.kernel.files, b"/alias/file");
+        let top = open(&mut f, b"/alias", 0o200000);
+        let plain = open(&mut f, b"/dir/file", 0);
+        assert_eq!(link(&mut f, fd), b"/alias/file");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/file"[..]));
+        assert_eq!(program.get(), b"/alias/file");
+        // setns(first, CLONE_NEWNS): no task is in the new namespace any
+        // more and nothing holds it, so it ends (`put_mnt_ns`) and its
+        // mounts are detached. `d_path` names a file on the bind mount from
+        // its root; one on the namespace's root mount keeps its name.
+        assert_eq!(f.ret(308, &[first, 0x20000]), 0);
+        assert_eq!(link(&mut f, fd), b"/file");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/file"[..]));
+        assert_eq!(program.get(), b"/file");
+        assert_eq!(link(&mut f, top), b"/");
+        assert_eq!(link(&mut f, plain), b"/dir/file");
+        // Removed, it is marked so.
+        let gone = path(&f, 5, b"/dir/file");
+        assert_eq!(f.ret(87, &[gone]), 0);
+        assert_eq!(link(&mut f, fd), b"/file (deleted)");
+    }
 }
 
 mod vma_names {

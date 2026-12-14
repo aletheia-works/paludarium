@@ -18837,6 +18837,63 @@ static int mn_do(const char *what, long r) {
     if (r) printf("%s errno=%d\n", what, errno);
     return r != 0;
 }
+/* A name as it is read: relative to the case's directory under it, else
+   as it is (a name from a detached mount's root). */
+static const char *mn_shown(const char *name) {
+    size_t n = strlen(mn_base);
+    return strncmp(name, mn_base, n) || name[n] != '/' ? name : name + n + 1;
+}
+static void mn_named(const char *what, int fd, void *at) {
+    char link[64], seen[4096] = {0}, mapped[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    long n = readlink(link, seen, sizeof seen - 1);
+    rn_maps_name((uintptr_t)at, mapped, sizeof mapped);
+    printf("%s: open %s, mapped %s\n", what, n < 0 ? "none" : mn_shown(seen),
+           mapped[0] ? mn_shown(mapped) : "none");
+}
+/* A mount namespace that ends (`put_mnt_ns`) detaches its mounts, and
+   `d_path` names a file open through one from that mount's root: "/gone"
+   for "alias/gone" once this process goes back to `first_ns` and nothing
+   holds the one it was in. A locked mount (a copy into the namespace of
+   another user namespace) stays on its parent in Linux 7.0
+   (`disconnect_mount`), so a file a grandchild opens through its copy of
+   the bind mount and sends keeps its full name once the grandchild's
+   namespace ends with it. */
+static int mn_ended(int first_ns) {
+    char path[256];
+    void *map = mn_map("alias/gone");
+    mn_path(path, "alias/gone");
+    int fd = open(path, O_RDONLY);
+    if (map == MAP_FAILED || fd < 0) return 75;
+    mn_named("before the namespace ends", fd, map);
+    if (mn_do("setns", syscall(SYS_setns, first_ns, CLONE_NEWNS))) return 76;
+    close(first_ns);
+    mn_named("after the namespace ended", fd, map);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 77;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        close(pair[0]);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) {
+            printf("locked unshare errno=%d\n", errno);
+            _exit(1);
+        }
+        mn_path(path, "alias/locked");
+        int locked = open(path, O_RDWR | O_CREAT, 0644);
+        _exit(locked < 0 || ftruncate(locked, 4096) || send_fds(pair[1], "f", 1, &locked, 1) != 1);
+    }
+    close(pair[1]);
+    char byte;
+    int got = -1, flags = 0;
+    long n = receive_fd(pair[0], &byte, 1, 0, &got, &flags);
+    printf("locked child status=%d\n", reaped(child));
+    if (n != 1 || got < 0) return 78;
+    void *locked = mmap(NULL, 4096, PROT_READ, MAP_SHARED, got, 0);
+    if (locked == MAP_FAILED) return 79;
+    mn_named("locked, after its namespace ended", got, locked);
+    return 0;
+}
 static int mn_inner(void) {
     char path[256], other[256];
     if (mn_do("private", mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))) return 60;
@@ -18870,6 +18927,8 @@ static int mn_inner(void) {
     mn_mapped("removed through the bind", maps[4]);
     mn_open("removed through the bind", file);
     /* From another mount namespace, a copy of this one. */
+    int first_ns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+    if (first_ns < 0) return 74;
     if (mn_do("unshare", syscall(SYS_unshare, CLONE_NEWNS))) return 68;
     mn_path(path, "dir/a2");
     mn_path(other, "dir/b");
@@ -18890,8 +18949,9 @@ static int mn_inner(void) {
     mn_path(path, "alias/kept-hard");
     if (mn_do("unlink hard", unlink(path))) return 73;
     mn_mapped("another link removed", maps[6]);
+    int ended = mn_ended(first_ns);
     fflush(stdout);
-    return 0;
+    return ended;
 }
 static int mount_names_case(void) {
     if (!mkdtemp(mn_base)) return 80;
@@ -18915,9 +18975,9 @@ static int mount_names_case(void) {
         _exit(mn_inner());
     }
     printf("status=%d\n", reaped(child));
-    const char *files[] = {"dir/a2", "dir/b", "dir/d", "dir/kept"};
+    const char *files[] = {"dir/a2", "dir/b", "dir/d", "dir/kept", "dir/gone", "dir/locked"};
     char path[256];
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 6; i++) {
         mn_path(path, files[i]);
         unlink(path);
     }

@@ -88,6 +88,13 @@ pub trait FileHandle: Send + Sync {
     fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         None
     }
+    /// Once the mount namespace the description was opened in has ended,
+    /// its mounts detached: the name `d_path` gives from the root of the
+    /// mount the file is in, and whether that name was taken away. None
+    /// while the namespace lasts, or where the name is unchanged.
+    fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
+        None
+    }
     /// Tells the kernel's inotify watches of `mask` on this open file
     /// itself (`fsnotify_file`), for a handle that knows where its file is
     /// now; false leaves it to the caller.

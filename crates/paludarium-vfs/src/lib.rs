@@ -802,8 +802,8 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking, GeneratedSource, InUse, Kept,
-    MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
+    EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking, GeneratedSource, InUse,
+    Kept, MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
     Propagation, Reach, ReleaseHook, Settings, Show, Shown, SuperblockHook, Target, UNIQUE_OFFSET,
     keeping_expiry, mount_flags,
 };

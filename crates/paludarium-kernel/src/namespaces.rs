@@ -164,6 +164,18 @@ pub(crate) fn copy_mounts(
     table
 }
 
+/// A mount namespace ends as the last task in it and the last descriptor
+/// of it let go (`put_mnt_ns`): its mounts are detached
+/// ([`paludarium_vfs::MountTable::end`]), though files still open through
+/// them keep the table.
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        if let Some(table) = self.mounts.get() {
+            table.end();
+        }
+    }
+}
+
 /// The host and domain names of a UTS namespace, as `sethostname` and
 /// `setdomainname` set them: at most [`NAME_LENGTH`] bytes each.
 #[derive(Clone, Debug, PartialEq, Eq)]

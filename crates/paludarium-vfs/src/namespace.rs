@@ -666,6 +666,13 @@ pub enum MountChange {
 /// namespace has ended. A hook point for fanotify's mount events.
 pub type MountHook = Arc<dyn Fn(&[(u64, MountChange)], bool) + Send + Sync>;
 
+/// What a table tells once its mount namespace has ended
+/// ([`MountTable::end`]), its mounts then detached: the table itself,
+/// whose entries still say where each mount was. A hook point for the
+/// names of the files open through them, which Linux's `d_path` then gives
+/// from the root of the mount each is in.
+pub type EndHook = Arc<dyn Fn(&MountTable) + Send + Sync>;
+
 /// What a machine's tables tell of a mount once it is freed, as Linux's
 /// last `mntput` does (`cleanup_mnt`, `fsnotify_vfsmount_delete`): its ID,
 /// free again, once no table and nothing open holds the mount, whichever
@@ -702,6 +709,10 @@ pub struct MountTable {
     lower_points: Arc<Vec<Vec<u8>>>,
     /// What is told of mounts that come in, go or move ([`MountHook`]).
     mount_hook: Mutex<Option<MountHook>>,
+    /// What is told once the namespace has ended ([`EndHook`]).
+    end_hook: Mutex<Option<EndHook>>,
+    /// Whether the namespace has ended ([`MountTable::end`]).
+    ended: AtomicBool,
     /// The unique ID of the mount below its root (Linux's rootfs), and the
     /// namespace's ID (`ns_id`).
     below: u64,
@@ -758,6 +769,8 @@ impl MountTable {
             devices_only: AtomicBool::new(false),
             lower_points: Arc::new(mounts.iter().map(|m| m.path.clone()).collect()),
             mount_hook: Mutex::default(),
+            end_hook: Mutex::default(),
+            ended: AtomicBool::new(false),
             below,
             namespace,
             owner: Mutex::default(),
@@ -854,6 +867,8 @@ impl MountTable {
             devices_only: AtomicBool::new(self.devices_only.load(Ordering::SeqCst)),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
+            end_hook: Mutex::default(),
+            ended: AtomicBool::new(false),
             below,
             namespace,
             owner: Mutex::default(),
@@ -900,6 +915,82 @@ impl MountTable {
     /// move from now on ([`MountHook`]), in place of any hook before.
     pub fn set_mount_hook(&self, hook: Option<MountHook>) {
         *lock(&self.mount_hook) = hook;
+    }
+    /// Tells `hook` once this namespace ends ([`EndHook`]), in place of any
+    /// hook before.
+    pub fn set_end_hook(&self, hook: Option<EndHook>) {
+        *lock(&self.end_hook) = hook;
+    }
+    /// The namespace has ended (`put_mnt_ns`, once no task is in it and
+    /// nothing else holds it): `umount_tree(ns->root, 0)` takes out every
+    /// mount, from the one below its root, each private first
+    /// (`bulk_make_private`), and the mount hook hears each go. Then the
+    /// end hook is told. Once only; a table let go of without it ends as it
+    /// goes. Its entries stay, for the files still open through them.
+    pub fn end(&self) {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let entries = self.snapshot();
+        let hook = lock(&self.mount_hook).take();
+        if let Some(hook) = hook
+            && !entries.is_empty()
+        {
+            let mut changes = Vec::new();
+            let top = match entries.iter().find(|e| e.hidden) {
+                Some(below) => below.id(),
+                None => {
+                    changes.push((self.below, MountChange::Detach));
+                    entries[NamespacedFs::root_index(&entries)].id()
+                }
+            };
+            changes.extend(
+                NamespacedFs::tree(&entries, top, true)
+                    .into_iter()
+                    .filter_map(|id| NamespacedFs::by_id(&entries, id))
+                    .filter(|e| !detached(&e.point))
+                    .map(|e| (e.token.unique, MountChange::Detach)),
+            );
+            hook(&changes, true);
+        }
+        // Private first, so that no other table's group counts these.
+        let _ = self.update(|entries| {
+            for e in entries.iter_mut() {
+                e.group = 0;
+                e.master = 0;
+            }
+            Ok(())
+        });
+        for e in entries.iter() {
+            self.numbers.left(e.group, e.master);
+        }
+        let hook = lock(&self.end_hook).take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+    /// Whether the namespace has ended ([`Self::end`]).
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+    /// Where the mount whose root a file at `path` is named from is, once
+    /// the namespace has ended: the mount `path` is in, or for a locked one
+    /// (which Linux 7.0's `umount_tree` leaves on its parent,
+    /// `disconnect_mount`) the first mount above it that is not locked.
+    /// None where that is the namespace's root, whose names are those
+    /// they were.
+    #[must_use]
+    pub fn detached_point(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let entries = self.snapshot();
+        let root = entries.get(NamespacedFs::root_index(&entries))?.id();
+        let mut at = entries
+            .iter()
+            .filter(|e| !e.hidden && !detached(&e.point) && within(path, &e.point))
+            .max_by_key(|e| e.point.len())?;
+        while at.locked && at.id() != root {
+            at = NamespacedFs::by_id(&entries, at.parent)?;
+        }
+        (at.id() != root && at.point != b"/").then(|| at.point.clone())
     }
     /// Tells the hook of `changes`, if there are any.
     fn tell(&self, changes: &[(u64, MountChange)]) {
@@ -956,36 +1047,10 @@ impl MountTable {
 }
 
 impl Drop for MountTable {
-    /// The namespace's mounts go (`put_mnt_ns`), each private first, and
-    /// the hook hears each go, in the order `umount_tree` takes them from
-    /// the namespace's root: the mount below the root (Linux's rootfs),
-    /// then the root and each mount before those on it.
+    /// A table let go of before its namespace ended ends now
+    /// ([`Self::end`]).
     fn drop(&mut self) {
-        let entries = self.snapshot();
-        let hook = lock(&self.mount_hook).take();
-        if let Some(hook) = hook
-            && !entries.is_empty()
-        {
-            let mut changes = Vec::new();
-            let top = match entries.iter().find(|e| e.hidden) {
-                Some(below) => below.id(),
-                None => {
-                    changes.push((self.below, MountChange::Detach));
-                    entries[NamespacedFs::root_index(&entries)].id()
-                }
-            };
-            changes.extend(
-                NamespacedFs::tree(&entries, top, true)
-                    .into_iter()
-                    .filter_map(|id| NamespacedFs::by_id(&entries, id))
-                    .filter(|e| !detached(&e.point))
-                    .map(|e| (e.token.unique, MountChange::Detach)),
-            );
-            hook(&changes, true);
-        }
-        for e in entries.iter() {
-            self.numbers.left(e.group, e.master);
-        }
+        self.end();
     }
 }
 
@@ -2039,6 +2104,8 @@ impl NamespacedFs {
             devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.table.lower_points),
             mount_hook: Mutex::default(),
+            end_hook: Mutex::default(),
+            ended: AtomicBool::new(false),
             below,
             namespace,
             owner: Mutex::default(),

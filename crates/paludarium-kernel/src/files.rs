@@ -357,6 +357,12 @@ pub(crate) fn mounts_to_fanotify(
 ) {
     caches.notify.fan.mount_namespace(u64::from(namespace));
     let fan = Arc::downgrade(&caches.notify.fan);
+    let ended_caches = Arc::downgrade(caches);
+    table.set_end_hook(Some(Arc::new(move |table| {
+        if let Some(caches) = ended_caches.upgrade() {
+            caches.namespace_ended(table);
+        }
+    })));
     table.set_mount_hook(Some(Arc::new(move |changes, ended| {
         if let Some(fan) = fan.upgrade() {
             fan.mount_events(u64::from(namespace), changes);
@@ -8448,6 +8454,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
+        match &self.file {
+            Shown::File(file) => file.detached_name(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn file_system(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.file_system(),
@@ -11415,6 +11427,15 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
                 b"/ (deleted)".to_vec()
             } else {
                 b"/".to_vec()
+            }
+        }
+        // On a mount its namespace's end detached: `d_path` names it from
+        // that mount's root.
+        _ if let Some((name, unlinked)) = d.file.detached_name() => {
+            if unlinked || stat.links == 0 {
+                [&name[..], b" (deleted)"].concat()
+            } else {
+                name
             }
         }
         _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {

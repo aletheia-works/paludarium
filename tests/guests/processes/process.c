@@ -30947,9 +30947,17 @@ static int proc_other_mounts_case(void) {
     printf("namespace mounts more=%d has=%d own has=%d\n", theirs - own, pom_has(1, 0, m), pom_has(0, 0, m));
     if (write(done[1], "d", 1) != 1 || read(ready[0], &byte, 1) != 1) return 87;
     snprintf(path, sizeof path, "/proc/%d/mountinfo", (int)kid);
-    printf("rooted child=%c lines=%d has=%d", byte, pom_read(path, 1), pom_has(1, 1, "/m"));
+    {
+        int lines = pom_read(path, 1);
+        int has = pom_has(1, 1, "/m");
+        printf("rooted child=%c lines=%d has=%d", byte, lines, has);
+    }
     snprintf(path, sizeof path, "/proc/%d/mounts", (int)kid);
-    printf(" mounts=%d has=%d\n", pom_read(path, 1), pom_has(1, 0, "/m"));
+    {
+        int lines = pom_read(path, 1);
+        int has = pom_has(1, 0, "/m");
+        printf(" mounts=%d has=%d\n", lines, has);
+    }
     if (write(done[1], "d", 1) != 1) return 88;
     printf("status=%d\n", reaped(kid));
     rmdir(m);
@@ -30989,8 +30997,12 @@ static int ldt_case(const char *self) {
     unsigned desc[4] = {0};
     printf("size=%#lx %#lx fault=%#lx\n", ldt_call(0x11, desc, 15), ldt_call(0x11, desc, 17),
            ldt_call(0x11, (void *)8, 16));
-    printf("entry=%#lx conforming-old=%#lx present=%#lx\n", ldt_write(0x11, 8192, 0, 0, 0),
-           ldt_write(1, 1, 0x1000, 0xfff, 3 << 1 | 1 << 5), ldt_write(0x11, 1, 0x1000, 0xfff, 3 << 1));
+    {
+        long entry = ldt_write(0x11, 8192, 0, 0, 0);
+        long conforming = ldt_write(1, 1, 0x1000, 0xfff, 3 << 1 | 1 << 5);
+        long present = ldt_write(0x11, 1, 0x1000, 0xfff, 3 << 1);
+        printf("entry=%#lx conforming-old=%#lx present=%#lx\n", entry, conforming, present);
+    }
     /* A 32-bit data segment, useable and page-granular; a not-present
        conforming code segment; a 16-bit one; and the lm bit, ignored. */
     printf("writes=%ld %ld %ld %ld\n", ldt_write(0x11, 2, 0x12345678, 0xabcde, 1 | 1 << 4 | 1 << 6),
@@ -32880,10 +32892,17 @@ static int mseal_case(void) {
     /* mprotect applies the pages before the first sealed one, then EPERM,
      * even for the protection it has. */
     long protect = ms_err(mprotect(p, 4 * page, PROT_READ));
-    printf("mprotect range=%ld first=%s sealed=%s last=%s same=%ld pkey=%ld\n", protect, ms_perms(p),
-           ms_perms(p + page), ms_perms(p + 3 * page),
-           ms_err(mprotect(p + page, page, PROT_READ | PROT_WRITE)),
-           ms_err(syscall(SYS_pkey_mprotect, p + page, page, PROT_READ, -1)));
+    {
+        /* ms_perms returns one buffer: keep each answer before the next. */
+        char first[5], sealed[5], last[5];
+        snprintf(first, sizeof first, "%s", ms_perms(p));
+        snprintf(sealed, sizeof sealed, "%s", ms_perms(p + page));
+        snprintf(last, sizeof last, "%s", ms_perms(p + 3 * page));
+        long same = ms_err(mprotect(p + page, page, PROT_READ | PROT_WRITE));
+        long pkey = ms_err(syscall(SYS_pkey_mprotect, p + page, page, PROT_READ, -1));
+        printf("mprotect range=%ld first=%s sealed=%s last=%s same=%ld pkey=%ld\n", protect, first, sealed, last,
+               same, pkey);
+    }
     mprotect(p, page, PROT_READ | PROT_WRITE);
     /* munmap refuses the whole range, and unmaps nothing. */
     long unmap = ms_err(munmap(p, 4 * page));
@@ -35743,14 +35762,22 @@ static int ipc_sysctl_more(void) {
     ksys_order("order-kernel", "/proc/sys/kernel", kernel, 12);
     printf("auto_msgmni:");
     ksys_show("auto_msgmni");
-    printf(" one=%ld two=%ld", ksys_write("auto_msgmni", "1"), ksys_write("auto_msgmni", "2"));
+    {
+        long one = ksys_write("auto_msgmni", "1");
+        long two = ksys_write("auto_msgmni", "2");
+        printf(" one=%ld two=%ld", one, two);
+    }
     ksys_show("auto_msgmni");
     printf("\n");
     struct stat st;
     long stated = ksys_errno(stat("/proc/sys/kernel/shm_next_id", &st));
     printf("next-id: stat=%ld mode=%o", stated, st.st_mode);
     ksys_show("shm_next_id");
-    printf(" negative=%ld set=%ld", ksys_write("shm_next_id", "-1"), ksys_write("shm_next_id", "65541"));
+    {
+        long negative = ksys_write("shm_next_id", "-1");
+        long set = ksys_write("shm_next_id", "65541");
+        printf(" negative=%ld set=%ld", negative, set);
+    }
     ksys_show("shm_next_id");
     int shm = (int)syscall(SYS_shmget, IPC_PRIVATE, 1, 0600);
     printf(" shm=%d", shm);
@@ -38193,8 +38220,9 @@ static int net_sysctl_case(void) {
             printf("  now %ld\n", ns_read("ipv4/conf/lo/forwarding"));
         }
         int fd = open("/proc/sys/net/ipv4/conf/lo/forwarding", O_WRONLY | O_CLOEXEC);
-        printf("past start: seek=%ld write=%ld now %ld\n", (long)lseek(fd, 1, SEEK_SET), (long)write(fd, "3", 1),
-               ns_read("ipv4/conf/lo/forwarding"));
+        long seek = (long)lseek(fd, 1, SEEK_SET);
+        long wrote = (long)write(fd, "3", 1);
+        printf("past start: seek=%ld write=%ld now %ld\n", seek, wrote, ns_read("ipv4/conf/lo/forwarding"));
         close(fd);
         printf("-- rp_filter\n");
         ns_wrote("ipv4/conf/lo/rp_filter", "1");
@@ -39929,9 +39957,11 @@ int main(int argc, char **argv) {
                        netns_result(setsockopt(mon, 270, 1 /* NETLINK_ADD_MEMBERSHIP */, &group, sizeof group)));
             }
             group = 32;
-            printf("drop 32=%ld drop 6=%ld short=%ld\n", netns_result(setsockopt(mon, 270, 2, &group, sizeof group)),
-                   netns_result(setsockopt(mon, 270, 2, (group = 6, &group), sizeof group)),
-                   netns_result(setsockopt(mon, 270, 1, &group, 2)));
+            long drop_32 = netns_result(setsockopt(mon, 270, 2, &group, sizeof group));
+            group = 6;
+            long drop_6 = netns_result(setsockopt(mon, 270, 2, &group, sizeof group));
+            long short_ = netns_result(setsockopt(mon, 270, 1, &group, 2));
+            printf("drop 32=%ld drop 6=%ld short=%ld\n", drop_32, drop_6, short_);
             unsigned words[4] = {0};
             socklen_t words_len = sizeof words;
             long listed = netns_result(getsockopt(mon, 270, 9 /* NETLINK_LIST_MEMBERSHIPS */, words, &words_len));

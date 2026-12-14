@@ -59,10 +59,10 @@
 //!   processor and NUMA node, the current task's IDs),
 //!   `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs, the
 //!   context's socket pointer (`__sk_buff.sk`), the pointers of a map's own
-//!   struct and what is past its name ([`MAP_MEMBERS`]), maps from
-//!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
-//!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
-//!   back-edge (Linux takes a bounded loop from a privileged loader), and
+//!   struct and what is past its name ([`MAP_MEMBERS`]), maps made with
+//!   `excl_prog_hash`, BTF IDs and functions in `BPF_LD_IMM64` (and so
+//!   callbacks), `may_goto`, indirect jumps, a back-edge (Linux takes a
+//!   bounded loop from a privileged loader), and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -260,8 +260,6 @@ pub(crate) struct Options {
     pub(crate) strict_alignment: bool,
     /// `BPF_F_TEST_REG_INVARIANTS`.
     pub(crate) test_reg_invariants: bool,
-    /// Whether `fd_array` is given.
-    pub(crate) fd_array: bool,
     /// `BPF_F_TEST_RND_HI32`, which only the rewrites' length depends on
     /// here ([`rewrite`]).
     pub(crate) rnd_hi32: bool,
@@ -457,9 +455,26 @@ fn map_member(off: u32, bytes: u32) -> Checked<Member> {
     Ok(Member::Scalar)
 }
 
-/// `__bpf_map_get` of a descriptor: the map's shape, or `EBADF` for no
-/// descriptor and `EINVAL` for one of no map.
-pub(crate) type Maps<'a> = dyn FnMut(i32) -> Result<MapShape, Errno> + 'a;
+/// The maps a program may name: by descriptor, and by index in the
+/// loader's `fd_array`.
+pub(crate) trait Maps {
+    /// `__bpf_map_get` of a descriptor: the map's shape, or `EBADF` for no
+    /// descriptor and `EINVAL` for one of no map.
+    fn map(&mut self, fd: i32) -> Result<MapShape, Errno>;
+    /// The descriptor at `index` in the loader's `fd_array` (one without
+    /// `fd_array_cnt`, which [`crate::bpf_prog`] refuses), `EFAULT` where
+    /// it cannot be read, or none if no `fd_array` was given.
+    fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
+        let _ = index;
+        None
+    }
+}
+
+impl<F: FnMut(i32) -> Result<MapShape, Errno>> Maps for F {
+    fn map(&mut self, fd: i32) -> Result<MapShape, Errno> {
+        self(fd)
+    }
+}
 
 /// `MAX_USED_MAPS`.
 const MAX_USED_MAPS: usize = 64;
@@ -693,7 +708,7 @@ pub(crate) fn ends_in_half(insns: &[Insn]) -> bool {
 pub(crate) fn check(
     insns: &[Insn],
     options: Options,
-    maps: &mut Maps<'_>,
+    maps: &mut dyn Maps,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
     let mut walk = Walk {
@@ -734,7 +749,7 @@ pub(crate) fn check(
 fn structure(
     insns: &[Insn],
     options: Options,
-    maps: &mut Maps<'_>,
+    maps: &mut dyn Maps,
     walk: &mut Walk,
 ) -> Checked<()> {
     // add_subprogs, then kfuncs and references to functions.
@@ -906,7 +921,7 @@ fn fields(
     insns: &[Insn],
     i: usize,
     options: Options,
-    maps: &mut Maps<'_>,
+    maps: &mut dyn Maps,
     walk: &mut Walk,
 ) -> Checked<usize> {
     let insn = insns[i];
@@ -934,14 +949,19 @@ fn fields(
             pseudo::MAP_FD | pseudo::MAP_IDX if second == 0 => {}
             _ => return refuse(Errno::EINVAL, "unrecognized bpf_ld_imm64 insn"),
         }
-        if matches!(insn.src, pseudo::MAP_IDX | pseudo::MAP_IDX_VALUE) {
-            if !options.fd_array {
-                return refuse(EPROTO, "fd_idx without fd_array is invalid");
+        // The index is master's u32; 7.0 scales the s32 instead, so a
+        // negative one reads before the array there.
+        let fd = if matches!(insn.src, pseudo::MAP_IDX | pseudo::MAP_IDX_VALUE) {
+            match maps.fd_array(insn.imm as u32) {
+                None => return refuse(EPROTO, "fd_idx without fd_array is invalid"),
+                Some(Err(errno)) => return refuse(errno, ""),
+                Some(Ok(fd)) => fd,
             }
-            return gap("maps from fd_array");
-        }
-        let map = walk.use_map(insn.imm, options, maps)?;
-        let value = if insn.src == pseudo::MAP_VALUE {
+        } else {
+            insn.imm
+        };
+        let map = walk.use_map(fd, options, maps)?;
+        let value = if matches!(insn.src, pseudo::MAP_VALUE | pseudo::MAP_IDX_VALUE) {
             // map_direct_value_addr: an array of one element alone.
             let shape = walk.maps[usize::from(map)];
             let off = second as u32;
@@ -1858,8 +1878,8 @@ struct Walk {
 impl Walk {
     /// `add_used_map`: the map of `fd`, once however many times the
     /// program names it, and `check_map_prog_compatibility`.
-    fn use_map(&mut self, fd: i32, options: Options, maps: &mut Maps<'_>) -> Checked<u8> {
-        let shape = match maps(fd) {
+    fn use_map(&mut self, fd: i32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
+        let shape = match maps.map(fd) {
             Ok(shape) => shape,
             Err(errno) => {
                 return refuse(errno, format!("fd {fd} is not pointing to valid bpf_map"));
@@ -7405,6 +7425,96 @@ mod tests {
         assert_eq!(
             verify(&p, Options::default()).map(|v| v.maps).ok(),
             Some(vec![30])
+        );
+    }
+
+    /// The tests' maps with an `fd_array` of these descriptors, past whose
+    /// end nothing can be read.
+    struct FdArray(&'static [i32]);
+
+    impl Maps for FdArray {
+        fn map(&mut self, fd: i32) -> Result<MapShape, Errno> {
+            maps(fd)
+        }
+        fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
+            Some(self.0.get(index as usize).copied().ok_or(Errno::EFAULT))
+        }
+    }
+
+    #[test]
+    fn a_map_is_named_by_its_index_in_fd_array() {
+        let run = |insns: &[Insn]| check(insns, Options::default(), &mut FdArray(&[9, 3, 4, 7]));
+        let refused = |insns: &[Insn]| {
+            let r = run(insns).expect_err("accepted");
+            (r.errno, r.line)
+        };
+        let idx = |dst: u8, index: i32| [i(0x18, dst, 5, 0, index), i(0, 0, 0, 0, 0)];
+        let idx_value =
+            |dst: u8, index: i32, off: i32| [i(0x18, dst, 6, 0, index), i(0, 0, 0, 0, off)];
+        // The descriptor at the index names the map, and the same map by
+        // its descriptor is the same map.
+        let mut p = idx(1, 1).to_vec();
+        p.extend(ld_map(2, 3));
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(run(&p).map(|v| v.maps).ok(), Some(vec![30]));
+        // A map's descriptor read from it is checked as one in the
+        // instruction is.
+        let mut p = idx(1, 0).to_vec();
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&p),
+            (Errno::EBADF, "fd 9 is not pointing to valid bpf_map".into())
+        );
+        let mut p = idx(1, 3).to_vec();
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&p),
+            (
+                Errno::EINVAL,
+                "fd 7 is not pointing to valid bpf_map".into()
+            )
+        );
+        // Past what can be read: EFAULT, and no line.
+        for index in [4, -1] {
+            let mut p = idx(1, index).to_vec();
+            p.extend([mov(0, 0), exit()]);
+            assert_eq!(refused(&p), (Errno::EFAULT, String::new()), "{index}");
+        }
+        // A map pointer has no second immediate.
+        let mut p = vec![i(0x18, 1, 5, 0, 1), i(0, 0, 0, 0, 4)];
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&p),
+            (Errno::EINVAL, "unrecognized bpf_ld_imm64 insn".into())
+        );
+        // A value's address in the array of one, read as the map's value.
+        let mut p = idx_value(1, 1, 4).to_vec();
+        p.extend([ldx(size::W, 0, 1, 0), exit()]);
+        assert!(run(&p).is_ok());
+        let mut p = idx_value(1, 1, 4).to_vec();
+        p.extend([ldx(size::DW, 0, 1, 0), exit()]);
+        assert!(
+            refused(&p)
+                .1
+                .starts_with("invalid access to map value, value_size=8 off=4 size=8\n"),
+        );
+        let mut p = idx_value(1, 1, 8).to_vec();
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&p),
+            (
+                Errno::EINVAL,
+                "invalid access to map value pointer, value_size=8 off=8".into()
+            )
+        );
+        let mut p = idx_value(1, 2, 0).to_vec();
+        p.extend([mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&p),
+            (
+                Errno::EINVAL,
+                "no direct value access support for this map type".into()
+            )
         );
     }
 

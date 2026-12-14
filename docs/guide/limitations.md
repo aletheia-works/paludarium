@@ -766,8 +766,8 @@ verified.
   `bpf_trace_printk`, the ring buffer, spin locks and the rest),
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
-  (`struct bpf_map`) and what is past its name, maps from `fd_array` and
-  maps made with `excl_prog_hash`,
+  (`struct bpf_map`) and what is past its name, maps made with
+  `excl_prog_hash`,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
   `may_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
@@ -869,8 +869,9 @@ verified.
   read before it is written, no Spectre sanitizing), so a loader without
   `CAP_PERFMON` gets `EPERM` once the type is known. With no BTF objects
   or keys here, func and line info, CO-RE relocations, `fd_array_cnt` and
-  a signature are refused. The log has no trace of each instruction or
-  state, which Linux writes at levels 1 and 2, and master's diagnostics
+  a signature are refused. An index in `fd_array` is master's unsigned
+  one, where 7.0 reads before the array for a negative index. The log has
+  no trace of each instruction or state, which Linux writes at levels 1 and 2, and master's diagnostics
   after an error are not written, so its size (`log_true_size`) is
   smaller than Linux's. At level 1 Linux writes that trace and takes it
   back once it takes the program, so a log that runs into an unmapped

@@ -398,7 +398,6 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         strict_alignment: prog_flags & flag::STRICT_ALIGNMENT != 0
             && prog_flags & flag::ANY_ALIGNMENT == 0,
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
-        fd_array: word(attr, 120) != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
     };
     let (verified, maps) = verify(c, attr, &log, &insns, options, at, size)?;
@@ -433,6 +432,40 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         .map(u64::from)
 }
 
+/// The maps a program being loaded names, and those the verifier found
+/// (each by its ID), which the program keeps if it is taken.
+struct ProgramMaps<'a, 'c> {
+    c: &'a Context<'c>,
+    /// The loader's `fd_array`, 0 for none.
+    fd_array: u64,
+    named: Vec<(u32, Arc<crate::bpf::Map>)>,
+}
+
+impl bpf_verifier::Maps for ProgramMaps<'_, '_> {
+    fn map(&mut self, fd: i32) -> Result<bpf_verifier::MapShape, Errno> {
+        let (map, shape) = crate::bpf::program_map(self.c, fd as u32)?;
+        self.named.push((shape.id, map));
+        Ok(shape)
+    }
+
+    /// Master's `fd_array_get_map_idx_sparse`: the descriptor read where
+    /// the index puts it, as each instruction names it.
+    fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
+        if self.fd_array == 0 {
+            return None;
+        }
+        let mut fd = [0; 4];
+        let at = self.fd_array.wrapping_add(u64::from(index) * 4);
+        Some(
+            self.c
+                .mem
+                .read(GuestAddr(at), &mut fd)
+                .map(|()| i32::from_le_bytes(fd))
+                .map_err(|_| Errno::EFAULT),
+        )
+    }
+}
+
 /// `bpf_check` from the log on: the arguments only the verifier reads,
 /// the verifier, and the log with `log_true_size`. Gives the maps the
 /// program uses, which it keeps.
@@ -446,11 +479,10 @@ fn verify(
     size: u32,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
-    let mut named: Vec<(u32, Arc<crate::bpf::Map>)> = Vec::new();
-    let mut maps = |fd: i32| {
-        let (map, shape) = crate::bpf::program_map(c, fd as u32)?;
-        named.push((shape.id, map));
-        Ok(shape)
+    let mut maps = ProgramMaps {
+        c,
+        fd_array: word(attr, 120),
+        named: Vec::new(),
     };
     let result = early(c, attr, insns)
         .and_then(|()| bpf_verifier::check(insns, options, &mut maps))
@@ -492,7 +524,7 @@ fn verify(
             .maps
             .iter()
             .filter_map(|id| {
-                named
+                maps.named
                     .iter()
                     .find(|(i, _)| i == id)
                     .map(|(_, m)| Arc::clone(m))

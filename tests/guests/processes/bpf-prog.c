@@ -31,7 +31,9 @@
    push, pop and peek, and the helpers their types refuse; a lookup in a
    map of maps, whose result is a map once it is checked for null; a
    map's own struct, read where every kernel lays it out alike, past it,
-   below it and written; and the bounds and access (BPF_F_RDONLY_PROG,
+   below it and written; a map and its value by index in fd_array
+   (without fd_array_cnt), with an index of no map, no fd_array, and one
+   that cannot be read; and the bounds and access (BPF_F_RDONLY_PROG,
    BPF_F_WRONLY_PROG) of a value. Rows of refusals whose log 7.0 and
    master print differently give the errno alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
@@ -772,6 +774,32 @@ static int case_maps(void) {
     LOAD_MAPS("map struct read below it", LD_MAP(1, array), LDX_DW(0, 1, -8), EXIT());
     LOAD_MAPS("hash struct read below it", LD_MAP(1, hash), LDX_DW(0, 1, -8), EXIT());
     LOAD_MAPS("map struct written", LD_MAP(1, array), ST_DW(1, 0, 0), MOV(0, 0), EXIT());
+
+    /* Maps named by their index in fd_array, with no fd_array_cnt, whose
+       descriptor 7.0 and master both read as each instruction names it. */
+    {
+        int fds[] = {null, array, hash};
+#define FDS(name, fd_array_at, ...)                             \
+    do {                                                        \
+        struct insn insns[] = {__VA_ARGS__};                    \
+        struct prog_attr p = attr(insns, COUNT(insns));         \
+        p.fd_array = (uint64_t)(uintptr_t)(fd_array_at);        \
+        run(name, p);                                           \
+    } while (0)
+#define LD_IDX(dst, index) I(0x18, dst, 5, 0, index), I(0, 0, 0, 0, 0)
+#define LD_IDX_VALUE(dst, index, off) I(0x18, dst, 6, 0, index), I(0, 0, 0, 0, off)
+        FDS("lookup by index", fds, ST_W(10, -4, 0), LD_IDX(1, 1), MOV_REG(2, 10), ADD(2, -4),
+            CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0), EXIT());
+        FDS("direct value by index", fds, LD_IDX_VALUE(1, 1, 4), LDX_W(0, 1, 0), EXIT());
+        FDS("map by index and by descriptor", fds, LD_IDX(1, 1), LD_MAP(2, array), MOV(0, 0), EXIT());
+        FDS("direct value of a hash by index", fds, LD_IDX_VALUE(1, 2, 0), MOV(0, 0), EXIT());
+        FDS("index of no map", fds, LD_IDX(1, 0), MOV(0, 0), EXIT());
+        FDS("index without fd_array", 0, LD_IDX(1, 1), MOV(0, 0), EXIT());
+        FDS("index where fd_array cannot be read", 8, LD_IDX(1, 0), MOV(0, 0), EXIT());
+#undef LD_IDX_VALUE
+#undef LD_IDX
+#undef FDS
+    }
 #undef VERDICT
 #undef VALUE_AT
 #undef CTX_INDEXED

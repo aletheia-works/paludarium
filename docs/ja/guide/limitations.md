@@ -631,7 +631,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `bpf_perf_event_output`、`bpf_trace_printk`、リングバッファ、スピンロックなど）、0 とわからないスカラーを
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
   ソケット（`__sk_buff.sk`）、マップ自身の構造体（`struct bpf_map`）のポインターと名前より
-  後ろ、`fd_array` からのマップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
+  後ろ、`excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
   コールバックも）、`may_goto`、間接ジャンプ、条件ジャンプのあるプログラムの
   `BPF_F_TEST_REG_INVARIANTS` です。後ろ向きの辺は Linux の行（"back-edge from insn %d to
   %d"）で断ります。Linux は特権のある読み込み手からの有限のループを受け入れます。断るのは形のほかの
@@ -702,7 +702,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   漏らしてよく、書く前のスタックを読んでよく、Spectre への対策をしません）。そのため
   `CAP_PERFMON` のない読み込み手は、型がわかったところで `EPERM` になります。ここには BTF の
   オブジェクトも鍵もないので、関数と行の情報、CO-RE の再配置、`fd_array_cnt`、署名は
-  断ります。ログには、Linux がレベル 1 と 2 で書く命令ごとと状態ごとのトレースも、master が
+  断ります。`fd_array` の添字は master と同じく符号なしで読みます。7.0 は負の添字で配列の
+  手前を読みます。ログには、Linux がレベル 1 と 2 で書く命令ごとと状態ごとのトレースも、master が
   エラーのあとに書く診断もありません。そのため長さ（`log_true_size`）は Linux より短く
   なります。Linux はレベル 1 でもそのトレースを書き、プログラムを受け入れると取り消すので、
   マップされていないページにかかるログのページの前には、Linux ではトレースの先頭が、ここでは

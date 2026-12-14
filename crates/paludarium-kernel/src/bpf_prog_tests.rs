@@ -150,6 +150,7 @@ struct ProgAttr {
     expected_attach_type: u32,
     attach_btf_id: u32,
     attach_prog_fd: u32,
+    fd_array: u64,
     prog_token_fd: i32,
 }
 
@@ -170,6 +171,7 @@ impl ProgAttr {
             expected_attach_type: 0,
             attach_btf_id: 0,
             attach_prog_fd: 0,
+            fd_array: 0,
             prog_token_fd: 0,
         }
     }
@@ -202,6 +204,7 @@ impl ProgAttr {
         b[16..24].copy_from_slice(&self.license.to_le_bytes());
         b[32..40].copy_from_slice(&self.log_buf.to_le_bytes());
         b[48..64].copy_from_slice(&self.prog_name);
+        b[120..128].copy_from_slice(&self.fd_array.to_le_bytes());
         b
     }
 }
@@ -1602,4 +1605,34 @@ fn a_test_run_s_copy_out_stops_at_the_page_that_faults() {
     // is the one given.
     assert_eq!((ran.result, ran.ctx_size_out), (-14, 192));
     assert_eq!(e.get(end - 100 + 40, 4), 1u32.to_le_bytes());
+}
+
+/// bpf-prog-maps' rows of a map named by its index in `fd_array`: the
+/// descriptor is read from the loader's memory as the instruction names
+/// it.
+#[test]
+fn a_program_names_a_map_by_its_index_in_fd_array() {
+    let mut e = Env::new();
+    let map = e.map(2, 4, 8, 1, 0);
+    assert!(map >= 0);
+    let mut fds = (map as i32).to_le_bytes().to_vec();
+    fds.extend(1000i32.to_le_bytes());
+    e.put(IN, &fds);
+    let idx = |index: i32| [i(0x18, 1, 5, 0, index), i(0, 0, 0, 0, 0)];
+    let load = |e: &mut Env, index: i32, fd_array: u64| {
+        let [first, second] = idx(index);
+        let p = ProgAttr {
+            fd_array,
+            ..ProgAttr::new(4)
+        };
+        e.load_with(&[first, second, mov(0, 0), exit()], &p)
+    };
+    let prog = load(&mut e, 0, IN);
+    assert!(prog >= 0, "{prog}");
+    e.close(prog);
+    // EBADF for the descriptor 1000, EPROTO with no fd_array, EFAULT for
+    // an index past the memory.
+    assert_eq!(load(&mut e, 1, IN), -9);
+    assert_eq!(load(&mut e, 0, 0), -71);
+    assert_eq!(load(&mut e, 1, DATA + SIZE - 4), -14);
 }

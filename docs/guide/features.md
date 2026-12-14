@@ -7423,7 +7423,12 @@ kernel.
   with moff %u in struct %s with off %u size %u") is `EACCES`, one of a
   hole between members `EINVAL` ("struct %s doesn't have field at offset
   %d"), and a store or an atomic operation is "only read from %s is
-  supported" (`EACCES`). It may call
+  supported" (`EACCES`). The same two loads may name the map by its index
+  in the loader's `fd_array` (`BPF_PSEUDO_MAP_IDX`,
+  `BPF_PSEUDO_MAP_IDX_VALUE`): the descriptor there is read as the
+  instruction names it and checked as above, with no `fd_array` `EPROTO`
+  ("fd_idx without fd_array is invalid") and one that cannot be read
+  `EFAULT`. It may call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
   with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to

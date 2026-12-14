@@ -1326,7 +1326,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     閉じます。
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
   エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
-  ローカルの `EMSGSIZE` だけです。`MSG_ZEROCOPY` とタイムスタンプの通知は積まず、`IP_RECVERR_RFC4884` は
+  ローカルの `EMSGSIZE`、UDP のデータグラムの送信のタイムスタンプだけです。`MSG_ZEROCOPY` の通知と
+  TCP のソケットのタイムスタンプは積まず、`IP_RECVERR_RFC4884` は
   `ENOPROTOOPT` です。ICMP のエラーは、データグラムのフラグメントと経路の MTU に
   かかわらず、IPv4 のデータグラムのペイロードを 520 バイトまで、IPv6 のものを 1,184 バイトまで
   持ち、その分を `SO_RCVBUF` から取ります。Linux はデータグラムの最初のフラグメントだけを
@@ -1334,15 +1335,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   キューからのメッセージが持つものと、エラーがバッファから取る分が異なります。キューからのメッセージは `IP_RECVERR` か `IPV6_RECVERR` のメッセージだけを
   伴います。Linux は、ソケットが求めていれば、タイムスタンプと、エラーのパケット自身の TTL、
   サービス種別、`in_pktinfo`、IPv6 のオプションも加えます。IPv6 の名前のフロー情報は、
-  `IPV6_FLOWINFO_SEND` があっても 0 です。
+  `IPV6_FLOWINFO_SEND` があっても 0 です。送信のタイムスタンプは、Linux と同じく時刻を
+  伴いますが、パケット自身の制御メッセージは伴いません。Linux は、IPv4 のソケットが
+  `SOF_TIMESTAMPING_OPT_CMSG` で求めるものと、IPv6 のソケットが求めるものを加えます。
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RECVOPTS`、UDP のものすべてなど）です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
-  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK`、
-  `SO_PRIORITY`、タイムスタンプのものです。TCP のソケットのものは何も読みません。Linux は
+  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
+  `SO_PRIORITY` です。TCP のソケットのものは何も読みません。Linux は
   `SOL_SOCKET` のものを確かめます。ただし制御バッファは、データグラムと同じように写し取り、
   同じ制限（`ENOBUFS`、`EFAULT`）をかけます。接続した TCP のソケットの
   `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の

@@ -22131,3 +22131,207 @@ fn an_epoll_wait_whose_store_faults_counts_one_page_fault() {
     // Past the user half: `access_ok` fails first.
     assert_eq!(wait(&mut f, (-4096i64) as u64), (errno(Errno::EFAULT), 0));
 }
+
+mod transmit_stamps {
+    use super::*;
+    const SO_TIMESTAMPING: u64 = 37;
+    // SOF_TIMESTAMPING_TX_SOFTWARE, _SOFTWARE, _OPT_ID, _TX_SCHED and
+    // _OPT_TSONLY.
+    const TX_SOFTWARE: u32 = 1 << 1;
+    const SOFTWARE: u32 = 1 << 4;
+    const OPT_ID: u32 = 1 << 7;
+    const TX_SCHED: u32 = 1 << 8;
+    const OPT_CMSG: u32 = 1 << 10;
+    const TSONLY: u32 = 1 << 11;
+    const ERRQUEUE: u64 = 0x2000;
+    const DONTWAIT: u64 = 0x40;
+    const MSG: u64 = DATA + 0x400;
+    const BUF: u64 = DATA + 0x500;
+    const CONTROL: u64 = DATA + 0x600;
+    const NAME: u64 = DATA + 0x700;
+
+    /// A UDP socket bound on the loopback, which gives its name at `to`,
+    /// and one that sends to it with `SO_TIMESTAMPING`'s `flags`.
+    fn pair(f: &mut Fixture, to: u64, flags: u32) -> (u64, u64) {
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem
+            .write(GuestAddr(to + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[a, to, to + 16]), 0);
+        let b = f.ret(41, &[2, 2, 0]);
+        set(f, b, flags);
+        (a, b)
+    }
+
+    fn set(f: &mut Fixture, fd: u64, flags: u32) {
+        f.mem
+            .write(GuestAddr(DATA + 0x80), &flags.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[fd, 1, SO_TIMESTAMPING, DATA + 0x80, 4]), 0);
+    }
+
+    /// A `sendmsg` of "four" from `fd` to `to`, with the control messages
+    /// `control`.
+    fn send(f: &mut Fixture, fd: u64, to: u64, control: &[u8]) -> u64 {
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        f.mem.write_u64(GuestAddr(MSG + 0x80), BUF).unwrap();
+        f.mem.write_u64(GuestAddr(MSG + 0x88), 4).unwrap();
+        f.mem.write(GuestAddr(CONTROL), control).unwrap();
+        let header = [
+            to,
+            16,
+            MSG + 0x80,
+            1,
+            if control.is_empty() { 0 } else { CONTROL },
+            control.len() as u64,
+            0,
+        ];
+        for (i, word) in header.iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(MSG + 8 * i as u64), *word)
+                .unwrap();
+        }
+        f.ret(46, &[fd, MSG, 0])
+    }
+
+    /// One `SOL_SOCKET` control message of a `u32`.
+    fn cmsg(kind: i32, value: u32) -> Vec<u8> {
+        let mut m = 20u64.to_le_bytes().to_vec();
+        m.extend(1i32.to_le_bytes());
+        m.extend(kind.to_le_bytes());
+        m.extend(value.to_le_bytes());
+        m.extend([0; 4]);
+        m
+    }
+
+    /// A `recvmsg` of `MSG_ERRQUEUE` on `fd`: its result, its name's
+    /// length, its flags, its control messages as (level, type, data) and
+    /// what it read.
+    #[allow(clippy::type_complexity)]
+    fn read_error(f: &mut Fixture, fd: u64) -> (u64, u32, u32, Vec<(i32, i32, Vec<u8>)>, Vec<u8>) {
+        f.mem.write(GuestAddr(BUF), &[0; 128]).unwrap();
+        f.mem.write(GuestAddr(CONTROL), &[0; 256]).unwrap();
+        f.mem.write_u64(GuestAddr(MSG + 0x80), BUF).unwrap();
+        f.mem.write_u64(GuestAddr(MSG + 0x88), 128).unwrap();
+        let header = [NAME, 16, MSG + 0x80, 1, CONTROL, 256, 0];
+        for (i, word) in header.iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(MSG + 8 * i as u64), *word)
+                .unwrap();
+        }
+        let got = f.ret(47, &[fd, MSG, ERRQUEUE | DONTWAIT]);
+        if (got as i64) < 0 {
+            return (got, 0, 0, Vec::new(), Vec::new());
+        }
+        let namelen = (f.mem.read_u64(GuestAddr(MSG + 8)).unwrap() & 0xffff_ffff) as u32;
+        let flags = (f.mem.read_u64(GuestAddr(MSG + 48)).unwrap() & 0xffff_ffff) as u32;
+        let used = f.mem.read_u64(GuestAddr(MSG + 40)).unwrap() as usize;
+        let mut control = vec![0; used];
+        f.mem.read(GuestAddr(CONTROL), &mut control).unwrap();
+        let mut messages = Vec::new();
+        let mut at = 0;
+        while at + 16 <= control.len() {
+            let len = u64::from_le_bytes(control[at..at + 8].try_into().unwrap()) as usize;
+            let level = i32::from_le_bytes(control[at + 8..at + 12].try_into().unwrap());
+            let kind = i32::from_le_bytes(control[at + 12..at + 16].try_into().unwrap());
+            messages.push((level, kind, control[at + 16..at + len].to_vec()));
+            at += len.next_multiple_of(8);
+        }
+        let mut data = vec![0; 128];
+        f.mem.read(GuestAddr(BUF), &mut data).unwrap();
+        data.truncate(got as usize);
+        (got, namelen, flags, messages, data)
+    }
+
+    /// The `sock_extended_err` of an `IP_RECVERR`: its errno, origin,
+    /// `ee_info` and `ee_data`, then its offender's family.
+    fn extended(data: &[u8]) -> (u32, u8, u32, u32, u16) {
+        let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        (
+            word(0),
+            data[4],
+            word(8),
+            word(12),
+            u16::from_le_bytes([data[16], data[17]]),
+        )
+    }
+
+    #[test]
+    fn a_datagram_s_stamps_come_on_the_error_queue_with_its_frame() {
+        let mut f = fixture();
+        let flags = TX_SOFTWARE | SOFTWARE | OPT_ID | TX_SCHED;
+        let (_, b) = pair(&mut f, NAME + 0x40, flags);
+        assert_eq!(send(&mut f, b, NAME + 0x40, &[]), 4);
+        assert_eq!(send(&mut f, b, NAME + 0x40, &[]), 4);
+        // Queued first as it goes to lo's queue, then as lo sends it, each
+        // with the frame from its Ethernet header on, and no name.
+        for (info, key) in [(1, 0), (0, 0), (1, 1), (0, 1)] {
+            let (got, namelen, msg_flags, messages, data) = read_error(&mut f, b);
+            assert_eq!(got, 14 + 20 + 8 + 4);
+            assert_eq!(namelen, 0);
+            assert_eq!(msg_flags, 0x2000);
+            assert_eq!(&data[..14], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0]);
+            assert_eq!(&data[14..18], &[0x45, 0, 0, 32]);
+            assert_eq!(&data[42..], b"four");
+            assert_eq!(messages.len(), 2);
+            assert_eq!(
+                (messages[0].0, messages[0].1, messages[0].2.len()),
+                (1, 37, 48)
+            );
+            assert_ne!(messages[0].2[..16], [0; 16]);
+            assert_eq!((messages[1].0, messages[1].1), (0, 11));
+            // No offender without SOF_TIMESTAMPING_OPT_CMSG.
+            assert_eq!(extended(&messages[1].2), (42, 4, info, key, 0));
+        }
+        assert_eq!(read_error(&mut f, b).0, errno(Errno::EAGAIN));
+    }
+
+    #[test]
+    fn a_datagram_s_control_messages_ask_for_its_stamps_and_key() {
+        let mut f = fixture();
+        let to = NAME + 0x40;
+        let (_, b) = pair(&mut f, to, SOFTWARE | OPT_ID | TSONLY);
+        // Only the flags that ask for stamps of what is sent.
+        assert_eq!(
+            send(&mut f, b, to, &cmsg(37, SOFTWARE)),
+            errno(Errno::EINVAL)
+        );
+        // Its own key, which the socket's next does not move past.
+        let mut control = cmsg(37, TX_SOFTWARE);
+        control.extend(cmsg(81, 99));
+        assert_eq!(send(&mut f, b, to, &control), 4);
+        assert_eq!(send(&mut f, b, to, &cmsg(37, TX_SOFTWARE)), 4);
+        // With OPT_TSONLY, nothing of the packet.
+        let (got, _, _, messages, _) = read_error(&mut f, b);
+        assert_eq!(got, 0);
+        assert_eq!(extended(&messages[1].2), (42, 4, 0, 99, 0));
+        let (_, _, _, messages, _) = read_error(&mut f, b);
+        assert_eq!(extended(&messages[1].2), (42, 4, 0, 0, 0));
+        // The socket's flags ask for none.
+        assert_eq!(send(&mut f, b, to, &[]), 4);
+        assert_eq!(read_error(&mut f, b).0, errno(Errno::EAGAIN));
+        // A key needs SOF_TIMESTAMPING_OPT_ID.
+        set(&mut f, b, SOFTWARE);
+        assert_eq!(send(&mut f, b, to, &cmsg(81, 1)), errno(Errno::EINVAL));
+    }
+
+    #[test]
+    fn an_ipv4_stamp_names_its_source_with_opt_cmsg_only() {
+        let mut f = fixture();
+        let to = NAME + 0x40;
+        let (_, b) = pair(&mut f, to, TX_SOFTWARE | OPT_CMSG);
+        assert_eq!(send(&mut f, b, to, &[]), 4);
+        let (_, _, _, messages, _) = read_error(&mut f, b);
+        // No SOF_TIMESTAMPING_SOFTWARE: no time reported.
+        assert_eq!(messages.len(), 1);
+        let recverr = &messages[0].2;
+        assert_eq!(extended(recverr), (42, 4, 0, 0, 2));
+        assert_eq!(&recverr[20..24], &[127, 0, 0, 1]);
+    }
+}

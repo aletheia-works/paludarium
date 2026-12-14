@@ -2837,16 +2837,27 @@ const SO_TIMESTAMPNS_NEW: u32 = 64;
 const SO_TIMESTAMPING: u32 = 37;
 const SO_TIMESTAMPING_NEW: u32 = 65;
 /// `SO_TIMESTAMPING`'s flags, as Linux's `SOF_TIMESTAMPING_*`.
+const SOF_TX_HARDWARE: u32 = 1;
+const SOF_TX_SOFTWARE: u32 = 1 << 1;
 const SOF_RX_SOFTWARE: u32 = 1 << 3;
 const SOF_SOFTWARE: u32 = 1 << 4;
 const SOF_OPT_ID: u32 = 1 << 7;
+const SOF_TX_SCHED: u32 = 1 << 8;
+const SOF_TX_ACK: u32 = 1 << 9;
+const SOF_OPT_CMSG: u32 = 1 << 10;
 const SOF_OPT_TSONLY: u32 = 1 << 11;
 const SOF_OPT_STATS: u32 = 1 << 12;
 const SOF_BIND_PHC: u32 = 1 << 15;
 const SOF_OPT_ID_TCP: u32 = 1 << 16;
 const SOF_OPT_RX_FILTER: u32 = 1 << 17;
+const SOF_TX_COMPLETION: u32 = 1 << 18;
 /// Every flag Linux knows, up to `SOF_TIMESTAMPING_TX_COMPLETION`.
 const SOF_MASK: u32 = (1 << 19) - 1;
+/// The flags that ask for a stamp of what is sent
+/// (`SOF_TIMESTAMPING_TX_RECORD_MASK`), which a sendmsg's own
+/// `SO_TIMESTAMPING` sets for its message alone.
+pub(crate) const SOF_TX_RECORD: u32 =
+    SOF_TX_HARDWARE | SOF_TX_SOFTWARE | SOF_TX_SCHED | SOF_TX_ACK | SOF_TX_COMPLETION;
 const SO_RCVTIMEO_NEW: u32 = 66;
 const SO_SNDTIMEO_NEW: u32 = 67;
 /// The kernel's tick rate, to which Linux rounds `SO_RCVTIMEO` and
@@ -3978,16 +3989,65 @@ impl Timestamps {
     pub(crate) fn wanted(self) -> bool {
         self.on || self.timestamping(0).is_some()
     }
+    /// `SO_TIMESTAMPING`'s flags (`sk_tsflags`).
+    pub(crate) fn flags(self) -> u32 {
+        self.flags
+    }
+    /// Whether `SOF_TIMESTAMPING_OPT_ID` is set, which numbers what is
+    /// stamped, and `SOF_TIMESTAMPING_OPT_TSONLY`, which stamps without
+    /// the packet.
+    pub(crate) fn numbered(self) -> bool {
+        self.flags & SOF_OPT_ID != 0
+    }
+    pub(crate) fn stamps_only(self) -> bool {
+        self.flags & SOF_OPT_TSONLY != 0
+    }
+    /// Whether `SOF_TIMESTAMPING_OPT_CMSG` is set, which gives an IPv4
+    /// socket's stamp of a packet the packet's own control messages.
+    pub(crate) fn packet_messages(self) -> bool {
+        self.flags & SOF_OPT_CMSG != 0
+    }
+    /// What a send that `record` (`SOF_TIMESTAMPING_TX_RECORD_MASK`'s
+    /// flags) asks for marks it with (`__sock_tx_timestamp`): whether
+    /// anything at all, which numbers it, then whether it is stamped as it
+    /// goes to the device's queue (`SOF_TIMESTAMPING_TX_SCHED`) and as the
+    /// device sends it (`SOF_TIMESTAMPING_TX_SOFTWARE`). The hardware and
+    /// completion stamps mark it too, but no device here makes them.
+    pub(crate) fn sent_marks(record: u32) -> (bool, bool, bool) {
+        let any = record & (SOF_TX_HARDWARE | SOF_TX_SOFTWARE | SOF_TX_SCHED | SOF_TX_COMPLETION);
+        (
+            any != 0,
+            record & SOF_TX_SCHED != 0,
+            record & SOF_TX_SOFTWARE != 0,
+        )
+    }
     /// Writes the timestamps of a message stamped `at` in `room`, as
     /// Linux's `__sock_recv_timestamp`: that of `SO_TIMESTAMP` or its kin,
     /// when on, then a `SCM_TIMESTAMPING` ([`Self::timestamping`]).
     /// Returns whether either was cut ([`put_control`]).
     pub(crate) fn put(self, c: &Context<'_>, room: &mut (u64, u64), at: u64) -> bool {
+        self.put_from(c, room, at, false)
+    }
+    /// [`Self::put`] for a message from the error queue, whose
+    /// `SCM_TIMESTAMPING` the flags report whatever they filter out of
+    /// what is received (`skb_is_err_queue`).
+    pub(crate) fn put_error(self, c: &Context<'_>, room: &mut (u64, u64), at: u64) -> bool {
+        self.put_from(c, room, at, true)
+    }
+    fn put_from(self, c: &Context<'_>, room: &mut (u64, u64), at: u64, error: bool) -> bool {
         let mut cut = false;
         if self.on {
             cut |= put_control(c, room, self.kind(), &self.data(at));
         }
-        if let Some(data) = self.timestamping(at) {
+        let reported = if error {
+            Timestamps {
+                flags: self.flags & !SOF_OPT_RX_FILTER,
+                ..self
+            }
+        } else {
+            self
+        };
+        if let Some(data) = reported.timestamping(at) {
             let kind = if self.new {
                 SO_TIMESTAMPING_NEW
             } else {

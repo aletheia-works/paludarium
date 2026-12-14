@@ -7350,6 +7350,35 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     付きません。読まれずに待っているバイトがあるときに届いたバイトは、Linux の
     `tcp_try_coalesce` が前のセグメントにつなげるときと同じく、待っているバイトにも
     自分の時刻を与えます。
+  - **送信のタイムスタンプ**：`SO_TIMESTAMPING` の `SOF_TIMESTAMPING_TX_SCHED` か
+    `_TX_SOFTWARE` が求める UDP のデータグラムには、ループバックか veth の端から出るときに
+    タイムスタンプを付けます。Linux 7.0 が `__dev_queue_xmit` とドライバー
+    （`skb_tx_timestamp`）で付けるのと同じです。
+    - タイムスタンプはエラーキューに積みます。デバイスのキューに入るとき
+      （`SCM_TSTAMP_SCHED`）のものが先で、デバイスが送るとき（`SCM_TSTAMP_SND`）のものが
+      後です。どれも `ENOMSG` の `SO_EE_ORIGIN_TIMESTAMPING` の通知で、`POLLERR` を起こします
+      （`__skb_complete_tx_timestamp`）。
+    - タイムスタンプは、送った最初のパケットを Ethernet ヘッダーから持ち、そのパケットが
+      取った分を `SO_RCVBUF` から取ります。`SOF_TIMESTAMPING_OPT_TSONLY` があれば何も持たず、
+      どのデバイスからも来ません。受信バッファーに入らないものは捨てます
+      （`sock_queue_err_skb`）。
+    - `SOF_TIMESTAMPING_OPT_ID` があれば、`ee_data` はデータグラムのキーです。ソケットの
+      次のキー（そのフラグを設定すると 0 から始まります）か、`SCM_TS_OPT_ID` の制御メッセージの
+      ものです。
+    - `sendmsg` の `SO_TIMESTAMPING` の制御メッセージは、ソケットのフラグの代わりに、
+      そのデータグラムが求めるタイムスタンプを決めます。タイムスタンプを求めない
+      フラグは `EINVAL` で、`OPT_ID` のない `SCM_TS_OPT_ID` も `EINVAL` です
+      （`__sock_cmsg_send`）。近隣を待つデータグラムには、最初のパケットが出たときに
+      付けます。ループバックで戻すコピーには付けません。
+    - `MSG_ERRQUEUE` はタイムスタンプに名前を付けません（`ipv4_datagram_support_addr`）。
+      制御メッセージは `sock_recv_timestamp` のものが先で、`IP_RECVERR` か `IPV6_RECVERR` が
+      後です。`SCM_TIMESTAMPING` は、フラグがソフトウェアのタイムスタンプを報告すれば、
+      受信したものを除いていても付きます。パケットの送り元を offender とするのは、
+      デバイスから来たタイムスタンプだけで、IPv4 のソケットでは
+      `SOF_TIMESTAMPING_OPT_CMSG` があるときだけです（`ipv4_datagram_support_cmsg`、
+      `ip6_datagram_support_cmsg`）。
+    - ここのデバイスはハードウェアと完了のタイムスタンプを付けません。それでも
+      データグラムにはキーを振ります。
   - **フォールトする書き出し**：受け取ったデータは、`skb_copy_datagram_msg` と同じく、
     フォールトするページの前まで写します。マップされていないページがデータより後ろにある
     バッファーには全部を写します。そのページにかかる UDP のデータグラムは、`udp_recvmsg` と

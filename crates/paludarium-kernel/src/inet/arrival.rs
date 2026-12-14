@@ -56,6 +56,11 @@ pub(super) struct Sent {
     /// random here, once for every copy.
     pub(super) id: Option<u16>,
     drawn: OnceLock<u16>,
+    /// The identification of an IPv6 datagram's fragments, which
+    /// `ipv6_select_ident` hashes from a secret: drawn at random here, once
+    /// for every copy, so that a stamp of the first fragment holds the
+    /// identification the fragment went with, as Linux's clone of it does.
+    fragment: OnceLock<u32>,
     /// `skb->hash`: a connected socket's `sk_txhash`
     /// (`skb_set_owner_w`), else for IPv6 the flow's hash, which the auto
     /// flow label takes (`ip6_make_flowlabel`), else 0.
@@ -159,6 +164,7 @@ impl Sent {
             tos,
             id,
             drawn: OnceLock::new(),
+            fragment: OnceLock::new(),
             hash,
             labelled: true,
             priority,
@@ -250,14 +256,7 @@ impl Sent {
         };
         let network = headers.len();
         if v4 {
-            let id = self.id.unwrap_or_else(|| {
-                *self.drawn.get_or_init(|| {
-                    let mut b = [0; 2];
-                    let _ = host.random_bytes(&mut b);
-                    u16::from_le_bytes(b)
-                })
-            });
-            headers.extend(self.ipv4(proto, data.len(), id, whole));
+            headers.extend(self.ipv4(proto, data.len(), self.ipv4_id(host), whole));
         } else {
             headers.extend(self.ipv6(proto, data.len()));
         }
@@ -303,6 +302,73 @@ impl Sent {
             0 => None,
             keep => Some((keep as usize).max(cap).min(data.len()) - cap),
         }
+    }
+
+    /// Its IPv4 ID: a connected socket's, else the one drawn for it.
+    fn ipv4_id(&self, host: &Arc<dyn paludarium_host::Host>) -> u16 {
+        self.id.unwrap_or_else(|| {
+            *self.drawn.get_or_init(|| {
+                let mut b = [0; 2];
+                let _ = host.random_bytes(&mut b);
+                u16::from_le_bytes(b)
+            })
+        })
+    }
+
+    /// The first packet of this datagram of `payload`, with the link
+    /// header from `src` to `dst`, as a device of MTU `mtu` sends it: what
+    /// a stamp of it holds, as `__skb_tstamp_tx` clones the `sk_buff` that
+    /// `__dev_queue_xmit` and the driver have, `skb->data` at the MAC
+    /// header. A datagram that goes in fragments is stamped in its first,
+    /// the one `__ip_append_data` (or `__ip6_append_data`) marks, with
+    /// `IP_MF` (or a fragment header that says more follow).
+    pub(super) fn sent_frame(
+        &self,
+        payload: &[u8],
+        (dst, src): ([u8; 6], [u8; 6]),
+        mtu: usize,
+        host: &Arc<dyn paludarium_host::Host>,
+    ) -> Vec<u8> {
+        let v4 = self.from.is_ipv4();
+        let ip = if v4 { 20 } else { 40 };
+        let fragmented = ip + UDP_HEADER + payload.len() > mtu;
+        let data = self.udp(payload, fragmented);
+        let mut frame = ethernet(dst, src, v4);
+        if !fragmented {
+            if v4 {
+                frame.extend(self.ipv4(UDP, data.len(), self.ipv4_id(host), true));
+            } else {
+                frame.extend(self.ipv6(UDP, data.len()));
+            }
+            frame.extend(data);
+            return frame;
+        }
+        if v4 {
+            let part = (mtu - ip) & !7;
+            let mut h = self.ipv4(UDP, part, self.ipv4_id(host), false);
+            h[6] = 0x20;
+            h[10..12].fill(0);
+            let check = !fold(add(0, &h));
+            h[10..12].copy_from_slice(&check.to_be_bytes());
+            frame.extend(h);
+            frame.extend(&data[..part]);
+        } else {
+            let part = ((mtu - ip) & !7) - 8;
+            let mut h = self.ipv6(UDP, 8 + part);
+            // The next header is the fragment header (`NEXTHDR_FRAGMENT`).
+            h[6] = 44;
+            frame.extend(h);
+            // Of offset 0, more following.
+            frame.extend([UDP, 0, 0, 1]);
+            let id = *self.fragment.get_or_init(|| {
+                let mut b = [0; 4];
+                let _ = host.random_bytes(&mut b);
+                u32::from_le_bytes(b)
+            });
+            frame.extend(id.to_be_bytes());
+            frame.extend(&data[..part]);
+        }
+        frame
     }
 
     /// The UDP header and `payload`. Its checksum is the pseudo-header's
@@ -598,7 +664,7 @@ impl super::Network {
             .map_or_else(|| self.labels(own), |peer| peer.labels(own))
     }
     /// The Ethernet address and MTU of the peer of its veth end `index`.
-    fn peer_link(&self, index: i32) -> ([u8; 6], usize) {
+    pub(super) fn peer_link(&self, index: i32) -> ([u8; 6], usize) {
         let peer = self
             .devices()
             .by_index(index)

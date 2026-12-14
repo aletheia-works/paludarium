@@ -1639,8 +1639,9 @@ verified.
     later, from a work queue.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable),
-  the ICMP errors made here, and a local `EMSGSIZE`. `MSG_ZEROCOPY`'s and
-  the timestamps' notices are never queued, and `IP_RECVERR_RFC4884` is
+  the ICMP errors made here, a local `EMSGSIZE`, and a UDP datagram's
+  transmit stamps. `MSG_ZEROCOPY`'s notices and a TCP socket's stamps are
+  never queued, and `IP_RECVERR_RFC4884` is
   `ENOPROTOOPT`. An ICMP error holds up to 520 bytes of an IPv4
   datagram's payload, or 1,184 of an IPv6 one's, and takes of `SO_RCVBUF`
   for them, whatever the datagram's fragments and the route's MTU: Linux
@@ -1649,7 +1650,10 @@ verified.
   queue holds and what the error takes of the buffer differ. A message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
   its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
-  name's flow information is 0 with `IPV6_FLOWINFO_SEND` too.
+  name's flow information is 0 with `IPV6_FLOWINFO_SEND` too. A
+  transmit stamp brings its time, as Linux's does, but not the packet's
+  own control messages: Linux adds those an IPv4 socket asks for with
+  `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6 one asks for.
 - **Socket options**: `setsockopt` refuses, with `ENOPROTOOPT`, the options
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
@@ -1659,7 +1663,7 @@ verified.
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
-  `SO_MARK`, `SO_PRIORITY` and the timestamping ones; a TCP socket's
+  `SO_MARK` and `SO_PRIORITY`; a TCP socket's
   reads none, where Linux checks `SOL_SOCKET`'s, though its control buffer
   is copied and limited as a datagram's (`ENOBUFS`, `EFAULT`). A connected
   TCP socket's `IPV6_UNICAST_HOPS` of -1 reads

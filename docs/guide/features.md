@@ -8730,6 +8730,37 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     input gets none. Bytes that come while others wait unread give those
     their time, as Linux's `tcp_try_coalesce` gives a segment it joins to
     the one before it.
+  - **Transmit timestamps**: a UDP datagram that `SO_TIMESTAMPING`'s
+    `SOF_TIMESTAMPING_TX_SCHED` or `_TX_SOFTWARE` asks for is stamped as
+    it goes out through the loopback or a veth end, as Linux 7.0 stamps it
+    in `__dev_queue_xmit` and in the driver (`skb_tx_timestamp`).
+    - Its stamps come on the error queue, the first as it goes to the
+      device's queue (`SCM_TSTAMP_SCHED`), then as the device sends it
+      (`SCM_TSTAMP_SND`). Each is a `SO_EE_ORIGIN_TIMESTAMPING` notice of
+      `ENOMSG` and wakes `POLLERR` (`__skb_complete_tx_timestamp`).
+    - A stamp holds the first packet as it went, from its Ethernet header
+      on, and takes of `SO_RCVBUF` what that packet did. With
+      `SOF_TIMESTAMPING_OPT_TSONLY` it holds nothing and comes from no
+      device. One the receive buffer has no room for is dropped
+      (`sock_queue_err_skb`).
+    - With `SOF_TIMESTAMPING_OPT_ID`, `ee_data` is the datagram's key: the
+      socket's next, which setting that flag begins at 0, or a
+      `SCM_TS_OPT_ID` control message's.
+    - A sendmsg's `SO_TIMESTAMPING` control message sets which stamps its
+      datagram asks for, in place of the socket's flags. A flag that asks
+      for none is `EINVAL`, as is `SCM_TS_OPT_ID` without `OPT_ID`
+      (`__sock_cmsg_send`). A datagram that waits for its neighbour is
+      stamped once its first packet goes; a copy looped back is not.
+    - `MSG_ERRQUEUE` gives a stamp no name (`ipv4_datagram_support_addr`).
+      Its control messages are `sock_recv_timestamp`'s first, then
+      `IP_RECVERR` or `IPV6_RECVERR`. The `SCM_TIMESTAMPING` comes when
+      the flags report software stamps, whatever they filter out of what
+      is received. The packet's source is the offender only for a stamp
+      from a device, and for an IPv4 socket only with
+      `SOF_TIMESTAMPING_OPT_CMSG` (`ipv4_datagram_support_cmsg`,
+      `ip6_datagram_support_cmsg`).
+    - No device here makes hardware or completion stamps, which number a
+      datagram all the same.
   - **Copy-outs that fault**: received data is copied out up to the page
     that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that

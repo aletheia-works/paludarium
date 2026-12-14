@@ -87,6 +87,8 @@ const SYN_RETRIES: [u64; 10] = [1, 2, 3, 4, 5, 7, 11, 19, 35, 67];
 /// allows (`retransmits_timed_out`).
 const SYN_TIMEOUT: u64 = 131;
 const EMSGSIZE: Errno = Errno(90);
+/// A stamp's `ee_errno` (`__skb_complete_tx_timestamp`).
+const ENOMSG: Errno = Errno(42);
 /// Linux's default `net.core.somaxconn`, the most a `listen` backlog is.
 const SOMAXCONN: u32 = 4096;
 const POLLERR: u32 = 8;
@@ -1855,6 +1857,7 @@ impl Network {
             mtu,
             v6,
             lost: _,
+            marks: _,
         } = out;
         let peer_index = self.peer_index(index);
         self.count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
@@ -2476,6 +2479,10 @@ struct State {
     anycast6: Vec<crate::anycast::Member>,
     /// The errors `MSG_ERRQUEUE` reads (`sk_error_queue`), the oldest first.
     errors: VecDeque<QueuedError>,
+    /// The key of the next datagram stamped with
+    /// `SOF_TIMESTAMPING_OPT_ID` (`sk_tskey`), which setting that flag
+    /// begins at 0.
+    tskey: u32,
     /// What the inbox and the error queue take of `SO_RCVBUF`, as Linux's
     /// `sk_rmem_alloc`.
     rmem: usize,
@@ -2539,8 +2546,7 @@ impl Counts {
 }
 
 /// Where a queued error comes from (`ee_origin`). `MSG_ZEROCOPY`'s
-/// notices would be another (`SO_EE_ORIGIN_ZEROCOPY`), as would
-/// timestamps.
+/// notices would be another (`SO_EE_ORIGIN_ZEROCOPY`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ErrorOrigin {
     /// The socket's own send (`SO_EE_ORIGIN_LOCAL`).
@@ -2548,6 +2554,8 @@ enum ErrorOrigin {
     /// An ICMP or ICMPv6 error (`SO_EE_ORIGIN_ICMP`, `SO_EE_ORIGIN_ICMP6`).
     Icmp = 2,
     Icmp6 = 3,
+    /// A stamp of what the socket sent (`SO_EE_ORIGIN_TIMESTAMPING`).
+    Timestamping = 4,
 }
 
 /// An error on a socket's error queue, as `MSG_ERRQUEUE` gives it.
@@ -2558,8 +2566,13 @@ struct QueuedError {
     /// The ICMP type and code; 0 for a local one.
     kind: u8,
     code: u8,
-    /// `ee_info`: a local `EMSGSIZE`'s MTU, 0 for the ICMP errors here.
+    /// `ee_info`: a local `EMSGSIZE`'s MTU, a stamp's kind
+    /// (`SCM_TSTAMP_SND`, `SCM_TSTAMP_SCHED`), 0 for the ICMP errors here.
     info: u32,
+    /// `ee_data`: a stamp's key, with `SOF_TIMESTAMPING_OPT_ID`; else 0.
+    data: u32,
+    /// When a stamp was made, in nanoseconds since the epoch (`skb->tstamp`).
+    stamped: Option<u64>,
     /// The destination of the packet it tells of, which a receive names,
     /// of a port of 0 too.
     to: SocketAddr,
@@ -2579,7 +2592,7 @@ impl QueuedError {
     /// Whether it is an ICMP error, which `sk_err` follows
     /// (`is_icmp_err_skb`).
     fn icmp(&self) -> bool {
-        self.origin != ErrorOrigin::Local
+        matches!(self.origin, ErrorOrigin::Icmp | ErrorOrigin::Icmp6)
     }
     /// Its `IP_RECVERR` control message for a socket of `family`, or
     /// `IPV6_RECVERR`'s: a `sock_extended_err`, then the offender, which a
@@ -2589,7 +2602,7 @@ impl QueuedError {
         raw.extend_from_slice(&(self.errno.0 as u32).to_le_bytes());
         raw.extend_from_slice(&[self.origin as u8, self.kind, self.code, 0]);
         raw.extend_from_slice(&self.info.to_le_bytes());
-        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&self.data.to_le_bytes());
         match self.offender {
             Some(offender) => raw.extend_from_slice(&encode_address(
                 family,
@@ -2798,6 +2811,8 @@ struct Out {
     /// How many of its first fragments were dropped as it waited for its
     /// neighbour: the rest still go, and come to nothing.
     lost: usize,
+    /// The stamps it asks for, made as its first packet goes.
+    marks: Option<Marks>,
 }
 impl Out {
     /// What each of its packets takes of what may wait for a neighbour,
@@ -2807,31 +2822,40 @@ impl Out {
     /// holding its IP header, its part of the UDP header and bytes, and
     /// the room for the link header (and an IPv6 fragment header).
     fn truesizes(&self) -> Vec<usize> {
-        let len = self.bytes.len();
-        let (ip, udp, room) = if self.v6 { (40, 8, 24) } else { (20, 8, 31) };
-        if ip + udp + len <= self.mtu {
-            return vec![truesize(len, !self.v6)];
-        }
-        // Each fragment but the last holds what fits in eights.
-        let most = if self.v6 {
-            ((self.mtu - ip) & !7) - 8
-        } else {
-            (self.mtu - ip) & !7
-        };
-        let mut left = udp + len;
-        let mut sizes = Vec::new();
-        while left > 0 {
-            let part = left.min(most);
-            let head = ip + part + room;
-            sizes.push(if head >= crate::skb::MAX_ALLOC {
-                crate::skb::SKB + crate::skb::SMALL_HEAD + part
-            } else {
-                crate::skb::truesize(head)
-            });
-            left -= part;
-        }
-        sizes
+        packet_truesizes(self.bytes.len(), self.v6, self.mtu)
     }
+}
+/// What each packet of a UDP datagram of `len` bytes, of IPv6 if `v6`,
+/// out through a device of MTU `mtu` takes, as x86-64 Linux 7.0 counts
+/// its `skb->truesize`: one packet, as on the loopback ([`truesize`]), when
+/// it fits the MTU, else each fragment `__ip_append_data` (or
+/// `__ip6_append_data`) makes, a head holding its IP header, its part of
+/// the UDP header and bytes, and the room for the link header (and an
+/// IPv6 fragment header).
+fn packet_truesizes(len: usize, v6: bool, mtu: usize) -> Vec<usize> {
+    let (ip, udp, room) = if v6 { (40, 8, 24) } else { (20, 8, 31) };
+    if ip + udp + len <= mtu {
+        return vec![truesize(len, !v6)];
+    }
+    // Each fragment but the last holds what fits in eights.
+    let most = if v6 {
+        ((mtu - ip) & !7) - 8
+    } else {
+        (mtu - ip) & !7
+    };
+    let mut left = udp + len;
+    let mut sizes = Vec::new();
+    while left > 0 {
+        let part = left.min(most);
+        let head = ip + part + room;
+        sizes.push(if head >= crate::skb::MAX_ALLOC {
+            crate::skb::SKB + crate::skb::SMALL_HEAD + part
+        } else {
+            crate::skb::truesize(head)
+        });
+        left -= part;
+    }
+    sizes
 }
 /// A datagram that waits for its neighbour until `at`, when that gives up
 /// (`neigh_invalidate`), or goes once that resolves (`__neigh_update`).
@@ -3529,6 +3553,8 @@ impl InetSocket {
                     kind: if v4 { 3 } else { 1 },
                     code,
                     info: 0,
+                    data: 0,
+                    stamped: None,
                     to,
                     offender: Some(offender),
                     device,
@@ -3549,6 +3575,17 @@ impl InetSocket {
     /// ([`Self::wait_for_neighbour`]), and ICMP's port unreachable comes
     /// back to this socket for one no socket takes where answers come.
     fn unicast_out(&self, out: Out, reach: Reach) {
+        // Stamped as its first packet goes out through the end: not while
+        // it waits for its neighbour, nor once that packet was dropped as it
+        // waited.
+        if let Some(marks) = out.marks
+            && out.lost == 0
+            && !matches!(reach, Reach::Unanswered(_))
+        {
+            let dst = self.network.peer_link(out.index).0;
+            let device = (out.index as u32, out.mtu);
+            self.stamp(marks, &out.sent, &out.bytes, (dst, out.own_mac), device);
+        }
         let draw = u32::from_le_bytes(self.random());
         match self.network.unicast_out(out, reach, self.now(), draw) {
             Some(Unsent::Waits(at, hop, out)) => {
@@ -3636,6 +3673,93 @@ impl InetSocket {
             }
         }
     }
+    /// The stamps a datagram this socket sends now asks for: its control
+    /// messages' `SOF_TIMESTAMPING_TX_RECORD_MASK` flags, else the
+    /// socket's (`ipcm_init_sk`, `__sock_cmsg_send`). One that asks for any
+    /// takes its key, with `SOF_TIMESTAMPING_OPT_ID`: its control message's
+    /// (`SCM_TS_OPT_ID`), else the socket's next (`__ip_append_data`,
+    /// `__ip6_append_data`). No device here makes the hardware or
+    /// completion stamps, which number it all the same.
+    fn marks(s: &mut State, options: &Options, control: &DatagramControl) -> Option<Marks> {
+        let timestamps = options.timestamps;
+        let record = control
+            .record
+            .unwrap_or(timestamps.flags() & crate::sockets::SOF_TX_RECORD);
+        let (any, scheduled, sent) = Timestamps::sent_marks(record);
+        if !any {
+            return None;
+        }
+        let key = if timestamps.numbered() {
+            control.key.unwrap_or_else(|| {
+                let key = s.tskey;
+                s.tskey = key.wrapping_add(1);
+                key
+            })
+        } else {
+            0
+        };
+        Some(Marks {
+            scheduled,
+            sent,
+            key,
+        })
+    }
+    /// Queues the stamps `marks` asks for of the datagram `sent` made of
+    /// `payload`, as the device `device` of MTU `mtu` sends it, with the
+    /// link header from `link.1` to `link.0`: first as it goes to the
+    /// device's queue (`__dev_queue_xmit`), then as the device sends it
+    /// (`skb_tx_timestamp`), each a `SO_EE_ORIGIN_TIMESTAMPING` notice of
+    /// `ENOMSG` stamped now (`__skb_tstamp_tx`,
+    /// `__skb_complete_tx_timestamp`). With `SOF_TIMESTAMPING_OPT_TSONLY`
+    /// it holds nothing and comes from no device; else it holds the first
+    /// packet whole, from its link header on, and takes of the receive
+    /// buffer what that packet does. Its key goes with
+    /// `SOF_TIMESTAMPING_OPT_ID`. Each that the receive buffer has room
+    /// for is told of ([`queue_error`]).
+    fn stamp(
+        &self,
+        marks: Marks,
+        sent: &arrival::Sent,
+        payload: &[u8],
+        link: ([u8; 6], [u8; 6]),
+        (device, mtu): (u32, usize),
+    ) {
+        let options = *self.options();
+        let timestamps = options.timestamps;
+        let stamped = self.host.clock(paludarium_host::ClockId::Realtime).ok();
+        let (bytes, size, device) = if timestamps.stamps_only() {
+            (Vec::new(), crate::skb::truesize(0), 0)
+        } else {
+            let frame = sent.sent_frame(payload, link, mtu, &self.host);
+            let size = packet_truesizes(payload.len(), sent.to.is_ipv6(), mtu)[0];
+            (frame, size, device)
+        };
+        let data = if timestamps.numbered() { marks.key } else { 0 };
+        // `SCM_TSTAMP_SCHED`, then `SCM_TSTAMP_SND`.
+        for (info, wanted) in [(1, marks.scheduled), (0, marks.sent)] {
+            if !wanted {
+                continue;
+            }
+            let error = QueuedError {
+                origin: ErrorOrigin::Timestamping,
+                errno: ENOMSG,
+                kind: 0,
+                code: 0,
+                info,
+                data,
+                stamped,
+                to: sent.to,
+                offender: Some(sent.from.ip()),
+                device,
+                bytes: bytes.clone(),
+                size,
+            };
+            let queued = queue_error(&mut self.lock(), &options, error);
+            if queued {
+                self.report_error();
+            }
+        }
+    }
     /// Queues the `EMSGSIZE` of a datagram to `to` too long for any packet,
     /// of a route of MTU `mtu`, where the socket asked for the errors of
     /// its family (`ip_local_error`, `ipv6_local_error`), an IPv4 route's
@@ -3666,6 +3790,8 @@ impl InetSocket {
                 kind: 0,
                 code: 0,
                 info: u32::try_from(if v4 { mtu.min(65_535) } else { mtu }).unwrap_or(u32::MAX),
+                data: 0,
+                stamped: None,
                 to: SocketAddr::new(to.ip(), port),
                 offender: None,
                 device: 0,
@@ -4453,8 +4579,12 @@ impl InetSocket {
         let sport = self.autobind(&mut s, &options)?.port();
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
-        let control =
-            DatagramControl::read(control, plain_to.is_ipv4(), self.family == Family::V6)?;
+        let control = DatagramControl::read(
+            control,
+            plain_to.is_ipv4(),
+            self.family == Family::V6,
+            options.timestamps.numbered(),
+        )?;
         // Out through the scope ID's device, of an address that needs one,
         // else the socket's, the sticky `IPV6_PKTINFO`'s, or the one for a
         // group or another address (`udpv6_sendmsg`).
@@ -4557,6 +4687,7 @@ impl InetSocket {
                 ids,
                 (index, metric),
             );
+            let marks = Self::marks(&mut s, &options, &control);
             if v6 {
                 flow.label = sent.label();
             }
@@ -4617,6 +4748,18 @@ impl InetSocket {
                     let frames = frames::udp(v6, bytes.len(), mtu, frames::ETHERNET);
                     self.network.send_out(index, &frames);
                 }
+                // Stamped as it goes out through the loopback or the end;
+                // a copy looped back is not (`dev_loopback_xmit`).
+                if let Some(marks) = marks
+                    && (on_lo || leaves)
+                {
+                    let link = if on_lo {
+                        ([0; 6], [0; 6])
+                    } else {
+                        (dst, own_mac)
+                    };
+                    self.stamp(marks, &sent, bytes, link, (index as u32, mtu));
+                }
                 let peer_index = self.network.peer_index(index);
                 for (receiver, own) in copies {
                     let way = match own {
@@ -4647,6 +4790,9 @@ impl InetSocket {
                 self.network.output(plain_to.ip(), now);
                 self.network
                     .count(index, &frames::udp(v6, bytes.len(), mtu, 0));
+                if let Some(marks) = marks {
+                    self.stamp(marks, &sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu));
+                }
                 let from = SocketAddr::new(plain(from.ip()), from.port());
                 let lo = crate::netdev::LOOPBACK_OIF;
                 if let Some(receiver) = self.ports().receiver(plain_to, from, lo) {
@@ -4669,6 +4815,7 @@ impl InetSocket {
                 mtu,
                 v6,
                 lost: 0,
+                marks,
             };
             self.unicast_out(out, reach);
             return Ok(bytes.len());
@@ -4700,9 +4847,14 @@ impl InetSocket {
                 ids,
                 (crate::netdev::LOOPBACK_INDEX, 0),
             );
+            let marks = Self::marks(&mut s, &options, &control);
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
+            if let Some(marks) = marks {
+                let lo = (crate::netdev::LOOPBACK_INDEX as u32, arrival::LO_MTU);
+                self.stamp(marks, &sent, bytes, ([0; 6], [0; 6]), lo);
+            }
             // Through the loopback, whatever own address it is to.
             let lo = crate::netdev::LOOPBACK_INDEX;
             let v6 = dest.is_ipv6();
@@ -7358,6 +7510,13 @@ pub(crate) fn dispatch(
                     Family::V4 => (0, 11),
                     Family::V6 => (41, 25),
                 };
+                // A stamp's time comes first (`sock_recv_timestamp`).
+                if let Some(at) = error.stamped
+                    && header.control != 0
+                    && socket.options().timestamps.put_error(c, &mut room, at)
+                {
+                    flags |= MSG_CTRUNC;
+                }
                 if header.control == 0
                     || crate::sockets::put_control_at(
                         c,
@@ -7607,19 +7766,31 @@ fn clear_errors(s: &mut State) {
 /// error, or `EAGAIN` at once for none, whose payload it copies as far as
 /// the segments go. A fault is `EFAULT`, the error gone. With the count
 /// copied, it gives the error and the name of the packet's destination.
+///
+/// A stamp has no name, as it has no port
+/// (`ipv4_datagram_support_addr`, `ipv6_datagram_support_addr`), and
+/// names the packet's source as the offender only where it came from a
+/// device: of an IPv4 socket, only with `SOF_TIMESTAMPING_OPT_CMSG`
+/// (`ipv4_datagram_support_cmsg`, `ip6_datagram_support_cmsg`).
 fn receive_error(
     c: &mut Context<'_>,
     socket: &InetSocket,
     segments: &[(u64, usize)],
 ) -> Result<(usize, QueuedError, Vec<u8>), Errno> {
-    let error = socket.take_queued_error().ok_or(Errno::EAGAIN)?;
+    let mut error = socket.take_queued_error().ok_or(Errno::EAGAIN)?;
     let total = segments.iter().map(|(_, len)| len).sum::<usize>();
     let count = total.min(error.bytes.len());
     let room = crate::sockets::room_of(c, segments);
     fault_copied(c, segments, &error.bytes, (count, room, room < count))?;
-    // Every origin here is named, of a port of 0 too; a zerocopy or
-    // timestamp notice would be only with a port
-    // (`ipv4_datagram_support_addr`, `ipv6_datagram_support_addr`).
+    if error.origin == ErrorOrigin::Timestamping {
+        let named = error.device != 0
+            && (socket.family == Family::V6 || socket.options().timestamps.packet_messages());
+        if !named {
+            error.offender = None;
+        }
+        return Ok((count, error, Vec::new()));
+    }
+    // Every other origin here is named, of a port of 0 too.
     let name = encode_address(socket.family, scoped(error.to, error.device));
     Ok((count, error, name))
 }
@@ -7775,6 +7946,15 @@ fn receive(
     Ok(received)
 }
 
+/// The stamps a datagram asks for (`__sock_tx_timestamp`): as it goes to
+/// its device's queue (`SCM_TSTAMP_SCHED`) and as the device sends it
+/// (`SCM_TSTAMP_SND`), and their key.
+#[derive(Clone, Copy, Debug)]
+struct Marks {
+    scheduled: bool,
+    sent: bool,
+    key: u32,
+}
 /// What sendmsg's control messages set for a datagram, read as
 /// `udp_sendmsg` and `udpv6_sendmsg` read them: first `udp_cmsg_send`, which
 /// checks each message's length as `CMSG_OK` does and `SOL_UDP`'s (only
@@ -7784,7 +7964,9 @@ fn receive(
 /// `IP_TTL`, `IP_TOS`, `IPV6_HOPLIMIT` (and RFC 2292's) and `IPV6_TCLASS`
 /// are taken: a hop limit of -1 is the socket's, but a traffic class of -1
 /// goes as 0xff, and with no `IPV6_TCLASS` a datagram goes with its
-/// socket's (`ipcm6_init_sk`). The
+/// socket's (`ipcm6_init_sk`). `SO_TIMESTAMPING` sets which stamps the
+/// datagram asks for, and `SCM_TS_OPT_ID` its key, of a socket that
+/// numbers its stamps (`numbered`). The
 /// other types Linux knows are checked as Linux checks their lengths and do
 /// nothing more here, and one it knows not is `EINVAL`.
 #[derive(Clone, Copy, Default)]
@@ -7793,11 +7975,17 @@ struct DatagramControl {
     tos: Option<u8>,
     hops: Option<u8>,
     tclass: Option<u8>,
+    /// `SOF_TIMESTAMPING_TX_RECORD_MASK`'s flags of the datagram, in place
+    /// of its socket's.
+    record: Option<u32>,
+    /// Its stamps' key, in place of the socket's next.
+    key: Option<u32>,
 }
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
-    /// or an IPv6 one, from an IPv6 socket (`v6_socket`) or not.
-    fn read(control: &[u8], v4: bool, v6_socket: bool) -> Result<Self, Errno> {
+    /// or an IPv6 one, from an IPv6 socket (`v6_socket`) or not, which
+    /// numbers its stamps or not (`numbered`).
+    fn read(control: &[u8], v4: bool, v6_socket: bool, numbered: bool) -> Result<Self, Errno> {
         const CMSG_HEADER: usize = 16;
         let len = |n: usize| CMSG_HEADER + n;
         // `for_each_cmsghdr` with `CMSG_OK`: each header whole in the
@@ -7832,6 +8020,25 @@ impl DatagramControl {
             let size = len(data.len());
             if level == 1 {
                 sock_control(kind, size)?;
+                let value = int(data).map(i32::cast_unsigned);
+                match (kind, value) {
+                    // `SO_TIMESTAMPING`, either form: only the flags that
+                    // ask for stamps of what is sent.
+                    (37 | 65, Some(flags)) => {
+                        if flags & !crate::sockets::SOF_TX_RECORD != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        read.record = Some(flags);
+                    }
+                    // `SCM_TS_OPT_ID`, of a socket that numbers its stamps.
+                    (81, Some(key)) => {
+                        if !numbered {
+                            return Err(Errno::EINVAL);
+                        }
+                        read.key = Some(key);
+                    }
+                    _ => {}
+                }
                 continue;
             }
             if v4 {
@@ -7929,7 +8136,8 @@ impl DatagramControl {
 /// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
 /// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
 /// needs `SO_TXTIME`, which no socket has here, and another type is
-/// `EINVAL`. None does more here.
+/// `EINVAL`. Only `SO_TIMESTAMPING` and `SCM_TS_OPT_ID` do more here
+/// ([`DatagramControl`]).
 fn sock_control(kind: i32, size: usize) -> Result<(), Errno> {
     match kind {
         36 | 37 | 65 | 81 | 12 | 79 if size == 16 + 4 => Ok(()),
@@ -8112,10 +8320,16 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 let s = socket.lock();
                 s.listen.is_some() || matches!(s.connection, Connection::Unconnected)
             };
+            let numbered = socket.options().timestamps.numbered();
             socket
                 .options()
                 .timestamps
                 .set(name as u32, value, unconnected)?;
+            // `SOF_TIMESTAMPING_OPT_ID` newly set numbers a datagram
+            // socket's stamps from 0 (`sock_set_timestamping`).
+            if !tcp && !numbered && socket.options().timestamps.numbered() {
+                socket.lock().tskey = 0;
+            }
         }
         (1, 16 | 34 | 76 | 83) => {
             option_int(c, at, len)?;
@@ -9202,6 +9416,7 @@ mod tests {
                 mtu: 1500,
                 v6: false,
                 lost: 0,
+                marks: None,
             },
             sizes: vec![768],
         });
@@ -9228,6 +9443,8 @@ mod tests {
             kind: 3,
             code: 3,
             info: 0,
+            data: 0,
+            stamped: None,
             to: "127.0.0.5:9".parse().unwrap(),
             offender: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 5))),
             device: 1,
@@ -9252,6 +9469,8 @@ mod tests {
             kind: 0,
             code: 0,
             info: 65_536,
+            data: 0,
+            stamped: None,
             offender: None,
             ..refused
         };
@@ -9301,7 +9520,7 @@ mod tests {
     #[test]
     fn a_datagram_s_control_messages_are_read_as_linux_reads_them() {
         let int = |v: i32| v.to_le_bytes();
-        let read = |m: &[u8], v4| DatagramControl::read(m, v4, true);
+        let read = |m: &[u8], v4| DatagramControl::read(m, v4, true, false);
         // IPv4's: IP_TTL of an int, IP_TOS of an int or a byte.
         let both = [cmsg(0, 2, &int(9), 0), cmsg(0, 1, &[0x20], 0)].concat();
         let got = read(&both, true).unwrap();
@@ -9656,6 +9875,8 @@ mod tests {
             kind: 1,
             code: 4,
             info: 0,
+            data: 0,
+            stamped: None,
             to: SocketAddr::from(([0; 16], 9)),
             offender: None,
             device: 0,

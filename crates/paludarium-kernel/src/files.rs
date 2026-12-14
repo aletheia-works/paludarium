@@ -4485,12 +4485,7 @@ pub(crate) fn iovecs(
     write: bool,
 ) -> Result<Vec<(u64, usize)>, Errno> {
     iovecs_checked(c.mem, at, count, |base, length| {
-        if write {
-            c.mem.check_write(GuestAddr(base), length)
-        } else {
-            c.mem.check_read(GuestAddr(base), length)
-        }
-        .map_err(|_| Errno::EFAULT)
+        c.copy_checked(base, length, write)
     })
 }
 /// The two ends of a new pipe, as `create_pipe_files` makes them for
@@ -4716,6 +4711,15 @@ fn writable(c: &Context<'_>, segments: &[(u64, usize)]) -> bool {
     segments
         .iter()
         .all(|&(base, length)| c.mem.check_write(GuestAddr(base), length).is_ok())
+}
+/// The `EFAULT` of a read whose `segments` [`writable`] refused and that
+/// copies out whole or not at all: Linux's copy faults at the first page
+/// that cannot be written, and that fault counts as the copy's.
+fn unwritable(c: &Context<'_>, segments: &[(u64, usize)]) -> Errno {
+    segments
+        .iter()
+        .find_map(|&(base, length)| c.copy_checked(base, length, true).err())
+        .unwrap_or(Errno::EFAULT)
 }
 /// How many bytes of `segments`, in order, can be written before the first
 /// page that cannot, as far as `copy_to_user` gets.
@@ -5069,9 +5073,7 @@ fn writable_prefix(
 ) -> Result<(), Errno> {
     for &(base, length) in segments {
         let length = length.min(len);
-        c.mem
-            .check_write(GuestAddr(base), length)
-            .map_err(|_| Errno::EFAULT)?;
+        c.copy_checked(base, length, true)?;
         len -= length;
     }
     Ok(())
@@ -5249,7 +5251,7 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     // A regular file's read copies out up to the page that faults.
     let partial = !pipe && !writable(c, &segments);
     if partial && !copies_in_part(&file, &file.stat()?) {
-        return Err(Errno::EFAULT);
+        return Err(unwritable(c, &segments));
     }
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let position = file.seek(0, 1).ok();
@@ -5440,7 +5442,7 @@ fn positioned_vector(
     // A regular file's read copies out up to the page that faults.
     let partial = !write && !writable(c, &segments);
     if partial && !copies_in_part(&file, &file.stat()?) {
-        return Err(Errno::EFAULT);
+        return Err(unwritable(c, &segments));
     }
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let len = request(&file, total as u64, a[3], !write)?;
@@ -6829,7 +6831,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 partial_read_len(c, &file, &[(a[1], len)], len)?
             } else {
-                return Err(Errno::EFAULT);
+                return Err(unwritable(c, &[(a[1], len)]));
             };
             access_permission(c, &file)?;
             let mut b = buffer(len)?;
@@ -6845,9 +6847,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let len = request(&file, a[2], a[3], false)?;
             let len = size_limited(c, &file, Some(a[3]), len)?;
             // Check the guest buffer before allocating its copy, as write does.
-            c.mem
-                .check_read(GuestAddr(a[1]), len)
-                .map_err(|_| Errno::EFAULT)?;
+            c.copy_checked(a[1], len, false)?;
             let mut b = buffer(len)?;
             c.mem
                 .read(GuestAddr(a[1]), &mut b)
@@ -7041,9 +7041,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
             }
             let len = if n == 1 {
-                c.mem
-                    .check_read(GuestAddr(a[1]), len)
-                    .map_err(|_| Errno::EFAULT)?;
+                c.copy_checked(a[1], len, false)?;
                 len
             } else if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;
@@ -7053,7 +7051,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
                 partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
-                return Err(Errno::EFAULT);
+                return Err(unwritable(c, &[(a[1], len)]));
             };
             let mut b = Vec::new();
             b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;

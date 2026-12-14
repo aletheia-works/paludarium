@@ -1836,9 +1836,7 @@ fn header_checked(
     if let Some((_, header)) = before.filter(|(read, _)| *read == at) {
         if check {
             for &(base, len) in &header.iov {
-                c.mem
-                    .check_write(GuestAddr(base), len)
-                    .map_err(|_| Errno::EFAULT)?;
+                c.copy_checked(base, len, true)?;
             }
         }
         return Ok(header);

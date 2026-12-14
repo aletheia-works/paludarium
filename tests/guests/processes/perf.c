@@ -39,6 +39,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/shm.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/sysinfo.h>
@@ -1031,6 +1032,63 @@ static void epoll_row(const char *what, int ready, void *at) {
     close(ep);
 }
 
+/* A system call that copies from or into `at`, a page that is not mapped,
+   and what it counts: its copy faults there, the kernel's fault, counted
+   once in page-faults and in no minor-faults. */
+static int copy_fd = -1, copy_map = -1, copy_netlink = -1;
+static void copy_row(const char *what, long (*call)(void *), void *at) {
+    struct rusage was, now;
+    memset(&was, 0, sizeof was);
+    memset(&now, 0, sizeof now);
+    touch_frames();
+    int faults = open_software(2, EXCLUDE_USER | EXCLUDE_HV), minor = open_software(5, EXCLUDE_USER | EXCLUDE_HV);
+    getrusage(RUSAGE_THREAD, &was);
+    long got = call(at);
+    getrusage(RUSAGE_THREAD, &now);
+    uint64_t counts[2] = {(uint64_t)-1, (uint64_t)-1};
+    if (read(faults, &counts[0], 8) != 8 || read(minor, &counts[1], 8) != 8) counts[0] = counts[1] = (uint64_t)-1;
+    say("%s: %ld minflt %ld kernel page-faults %ld minor-faults %ld", what, got, now.ru_minflt - was.ru_minflt,
+        (long)counts[0], (long)counts[1]);
+    close(faults);
+    close(minor);
+}
+static long copy_write(void *at) {
+    return TRY(write(copy_fd, at, 1));
+}
+static long copy_pwrite(void *at) {
+    return TRY(pwrite(copy_fd, at, 1, 0));
+}
+static long copy_writev(void *at) {
+    struct iovec iov = {at, 1};
+    return TRY(writev(copy_fd, &iov, 1));
+}
+static long copy_timer_create(void *at) {
+    int id = 0;
+    long got = TRY(syscall(SYS_timer_create, CLOCK_MONOTONIC, at, &id));
+    if (got == 0) syscall(SYS_timer_delete, id);
+    return got;
+}
+/* BPF_MAP_UPDATE_ELEM's key and BPF_MAP_LOOKUP_ELEM's value, of an array
+   with one 4-byte element. */
+static long copy_bpf(int command, void *key, void *value) {
+    uint64_t attr[4] = {(uint64_t)(uint32_t)copy_map, (uint64_t)key, (uint64_t)value, 0};
+    return TRY(syscall(SYS_bpf, command, attr, sizeof attr));
+}
+static long copy_bpf_key(void *at) {
+    uint32_t value = 0;
+    return copy_bpf(2, at, &value);
+}
+static long copy_bpf_value(void *at) {
+    uint32_t key = 0;
+    return copy_bpf(1, &key, at);
+}
+/* recvmsg of the first message of a route netlink dump into one byte. */
+static long copy_recvmsg(void *at) {
+    struct iovec iov = {at, 1};
+    struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
+    return TRY(recvmsg(copy_netlink, &message, MSG_DONTWAIT));
+}
+
 /* Faults that end in a signal: Linux counts page-faults as a fault of a
    user address starts (do_user_addr_fault), the vsyscall page's among
    them, and no min_flt or minor-faults for one that ends in an error
@@ -1102,6 +1160,31 @@ static int case_fault_signals(void) {
     epoll_row("epoll_wait second event unmapped", 2, edge + PAGE - 12);
     epoll_row("epoll_wait data unmapped", 1, edge + PAGE - 8);
     epoll_row("epoll_wait into a kernel address", 1, (void *)-4096L);
+    /* A copy that is checked first here, as one that would fail is, counts
+       as Linux's copy that faults. */
+    copy_fd = (int)syscall(SYS_memfd_create, "copied", 0);
+    uint32_t create[4] = {2 /* BPF_MAP_TYPE_ARRAY */, 4, 4, 1};
+    copy_map = (int)syscall(SYS_bpf, 0 /* BPF_MAP_CREATE */, create, sizeof create);
+    /* The netlink socket is made in a network namespace of the case's own
+       (as root), which the emulator gives a network with no allow list. */
+    int own_net = syscall(SYS_unshare, CLONE_NEWNET) == 0;
+    copy_netlink = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0 /* NETLINK_ROUTE */);
+    /* RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, of every family. */
+    uint32_t request[5] = {20, 18 | (0x301u << 16), 1, 0, 0};
+    int sent = copy_netlink >= 0 && send(copy_netlink, request, sizeof request, 0) == (ssize_t)sizeof request;
+    say("copies set up: file %d map %d network namespace %d netlink %d", copy_fd >= 0, copy_map >= 0, own_net, sent);
+    if (copy_fd >= 0) {
+        copy_row("write(2) to a file from unmapped", copy_write, gone);
+        copy_row("pwrite64 from unmapped", copy_pwrite, gone);
+        copy_row("writev from unmapped", copy_writev, gone);
+        copy_row("write(2) to a file from a kernel address", copy_write, (void *)-4096L);
+    }
+    copy_row("timer_create from unmapped", copy_timer_create, gone);
+    if (copy_map >= 0) {
+        copy_row("bpf update key from unmapped", copy_bpf_key, gone);
+        copy_row("bpf lookup value into unmapped", copy_bpf_value, gone);
+    }
+    if (sent) copy_row("netlink recvmsg into unmapped", copy_recvmsg, gone);
     return 0;
 }
 

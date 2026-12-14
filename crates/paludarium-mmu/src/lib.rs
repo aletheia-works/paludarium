@@ -10899,6 +10899,13 @@ impl AddressSpace {
     pub fn check_write(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
         self.check_access(addr, len, Access::Write, false)
     }
+    /// [`Self::check_read`] in place of the first access of a copy from the
+    /// bytes, whose failure the system call gives as its own: a fault there
+    /// that fails counts as the copy's would, where a check alone counts
+    /// none.
+    pub fn check_read_as_copy(&self, addr: GuestAddr, len: usize) -> Result<(), Fault> {
+        self.check_access(addr, len, Access::Read, true)
+    }
     /// [`Self::check_write`] in place of a copy into the bytes that a
     /// system call makes no further: a fault there that fails counts as the
     /// copy's would, where a check alone counts none.

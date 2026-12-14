@@ -203,9 +203,7 @@ pub(crate) fn sys_init_module(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         // All of it must be readable (`EFAULT`), though only its ends are
         // looked at.
         let len = usize::try_from(a[1]).map_err(|_| Errno::ENOMEM)?;
-        c.mem
-            .check_read(GuestAddr(a[0]), len)
-            .map_err(|_| Errno::EFAULT)?;
+        c.copy_checked(a[0], len, false)?;
         let module = Image::read(a[1], |at, buf| {
             c.mem
                 .read(GuestAddr(a[0].wrapping_add(at)), buf)

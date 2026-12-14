@@ -147,6 +147,23 @@ pub(crate) struct Context<'a> {
     pub processes: &'a std::sync::Arc<crate::processes::Processes>,
 }
 
+impl Context<'_> {
+    /// Checks that `len` bytes at `at` can be read, or with `write` written,
+    /// before the system call copies them, `EFAULT` for any that cannot,
+    /// which the call gives as its own: Linux's copy would have faulted
+    /// there, so the fault counts in `page-faults` as the copy's would
+    /// (`do_user_addr_fault`), where a check of a range alone counts none.
+    pub(crate) fn copy_checked(&self, at: u64, len: usize, write: bool) -> Result<(), Errno> {
+        let at = GuestAddr(at);
+        if write {
+            self.mem.check_write_as_copy(at, len)
+        } else {
+            self.mem.check_read_as_copy(at, len)
+        }
+        .map_err(|_| Errno::EFAULT)
+    }
+}
+
 pub(crate) enum Outcome {
     Return(u64),
     Exit(i32),
@@ -1374,9 +1391,7 @@ fn posix_timer_clock(c: &Context<'_>, id: u64) -> Result<crate::timers::TimerClo
 fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
         if a[1] != 0 {
-            c.mem
-                .check_read(GuestAddr(a[1]), 64)
-                .map_err(|_| Errno::EFAULT)?;
+            c.copy_checked(a[1], 64, false)?;
         }
         // The task of another task's CPU clock is looked for by the
         // clock's own check (`posix_cpu_timer_create`), after the ID is

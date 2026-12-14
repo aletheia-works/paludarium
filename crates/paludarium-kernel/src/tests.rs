@@ -22132,6 +22132,52 @@ fn an_epoll_wait_whose_store_faults_counts_one_page_fault() {
     assert_eq!(wait(&mut f, (-4096i64) as u64), (errno(Errno::EFAULT), 0));
 }
 
+#[test]
+fn a_copy_checked_before_it_is_made_counts_its_fault() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let counted = |f: &Fixture| {
+        f.thread
+            .state
+            .cpu
+            .used
+            .unfinished_kernel_faults
+            .load(SeqCst)
+    };
+    let faults = |f: &mut Fixture, n: u64, a: &[u64]| {
+        let before = counted(f);
+        let got = f.ret(n, a);
+        (got, counted(f) - before)
+    };
+    let end = DATA + 0x2000;
+    let efault = errno(Errno::EFAULT);
+    let path = put(&mut f, 0, b"/tmp/copied");
+    let file = f.ret(2, &[path, 0o102, 0o600]);
+    // write, pwrite64 and writev from a page that is not mapped: Linux's
+    // copy in faults there once.
+    assert_eq!(faults(&mut f, 1, &[file, end, 16]), (efault, 1));
+    assert_eq!(faults(&mut f, 18, &[file, end, 16, 0]), (efault, 1));
+    f.mem
+        .write(GuestAddr(DATA + 0x100), &end.to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 0x108), &16u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(faults(&mut f, 20, &[file, DATA + 0x100, 1]), (efault, 1));
+    // read of a file that copies out whole or not at all.
+    let zero = put(&mut f, 0x40, b"/dev/zero");
+    let zero = f.ret(2, &[zero, 0, 0]);
+    assert_eq!(faults(&mut f, 0, &[zero, end, 16]), (efault, 1));
+    // timer_create's sigevent.
+    assert_eq!(faults(&mut f, 222, &[1, end, DATA + 0x200]), (efault, 1));
+    // Past the user half `access_ok` refuses it before any copy.
+    let high = (-4096i64) as u64;
+    assert_eq!(faults(&mut f, 1, &[file, high, 16]), (efault, 0));
+    assert_eq!(faults(&mut f, 222, &[1, high, DATA + 0x200]), (efault, 0));
+    // A buffer that can be read counts nothing.
+    assert_eq!(faults(&mut f, 1, &[file, DATA, 16]), (16, 0));
+}
+
 mod transmit_stamps {
     use super::*;
     const SO_TIMESTAMPING: u64 = 37;

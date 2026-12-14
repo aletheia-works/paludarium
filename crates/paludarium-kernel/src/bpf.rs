@@ -1286,9 +1286,7 @@ fn element(base: u64, i: u64, size: u64) -> u64 {
 /// that a large size with no memory behind it costs nothing.
 fn read_bytes(c: &Context<'_>, at: u64, len: u32) -> Result<Vec<u8>, Errno> {
     let len = len as usize;
-    c.mem
-        .check_read(GuestAddr(at), len)
-        .map_err(|_| Errno::EFAULT)?;
+    c.copy_checked(at, len, false)?;
     let mut bytes = vec![0; len];
     c.mem
         .read(GuestAddr(at), &mut bytes)
@@ -2073,9 +2071,7 @@ fn lookup(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
 fn copy_value(c: &Context<'_>, map: &Map, key: &[u8], at: u64) -> Result<(), Errno> {
     map.holds(key)?;
     if map.value_size > 0 {
-        c.mem
-            .check_write(GuestAddr(at), 1)
-            .map_err(|_| Errno::EFAULT)?;
+        c.copy_checked(at, 1, true)?;
     }
     let value = map.get(key)?;
     copy_partly(c, at, &value)

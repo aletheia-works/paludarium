@@ -65,6 +65,8 @@ verified.
   on Linux. Walks from such a descriptor are unchanged: `..` at the
   mount's root goes up, and a walk enters the mounts that were on it, where
   Linux's detached mount stays at its root and shows what is below them.
+  A file such a walk opens after the namespace ended keeps its full name,
+  where Linux names it from the mount's root too.
 - **Locked mounts of a mount namespace that ended**: a mount copied into
   the namespace of another user namespace (locked) stays on its parent when
   the namespace ends, as Linux 7.0's `umount_tree` leaves it

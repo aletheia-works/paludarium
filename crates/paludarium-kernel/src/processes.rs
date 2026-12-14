@@ -2410,8 +2410,20 @@ impl Processes {
     }
     /// What pidfs keeps of `task` for its pidfds (Linux's `pid->attr`),
     /// shared by them all: made with the first, in the PID namespace of the
-    /// process `task` is or is in, if it is there.
+    /// process `task` is or is in, if it is there. A stale pidfd of a task
+    /// already reaped shares the one its pidfds had, with the exit it kept;
+    /// with none, or for serial 0, it gets one of its own, with no namespace
+    /// and no exit, as the ID may name another task now.
     fn pid_attr(&self, task: TaskRef) -> Arc<PidAttr> {
+        let alone = || {
+            Arc::new(PidAttr {
+                exit: std::sync::OnceLock::new(),
+                space: None,
+            })
+        };
+        if task.serial == 0 {
+            return alone();
+        }
         let space = {
             let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             process_of(&entries, task.id)
@@ -2424,6 +2436,11 @@ impl Processes {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(attr) = attrs.get(&task.serial).and_then(std::sync::Weak::upgrade) {
             return attr;
+        }
+        // Asked after the namespace was read: the ID still being `task`'s
+        // now means it was then too, as a serial is never handed out again.
+        if !self.refers(task) {
+            return alone();
         }
         attrs.retain(|_, attr| attr.strong_count() > 0);
         let attr = Arc::new(PidAttr {

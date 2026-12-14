@@ -10735,6 +10735,59 @@ mod pidfd_info {
         assert_eq!(result, Errno(3).to_syscall_return());
     }
     #[test]
+    fn a_stale_pidfd_shares_a_reaped_task_s_exit_or_has_none() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut d, dt, dm) = fork(&mut k, &mut t, &m);
+        let (held, other) = (k.processes.task_ref(ct.tid), k.processes.task_ref(dt.tid));
+        // A pidfd of the first is open as both are reaped.
+        let open = [u64::from(ct.tid), 0, 0, 0, 0, 0];
+        assert!(syscall(&mut k, &mut t, &m, 434, open) < 1 << 12);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        finish(&mut d, &dt, &dm, ExitStatus::Exited(9));
+        for tid in [ct.tid, dt.tid] {
+            let pid = u64::from(tid);
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+        }
+        // A stale pidfd, as fanotify makes, shares what the open one has.
+        let stale = crate::processes::PidFd::stale(&k.processes, held, false);
+        assert_eq!(stale.exit(), Some(7 << 8));
+        // With none open as it was reaped, or with serial 0, from an ID
+        // named once free, it has its own: no exit, no namespace.
+        let free = k.processes.task_ref(dt.tid);
+        for task in [other, free, free] {
+            let stale = crate::processes::PidFd::stale(&k.processes, task, false);
+            assert_eq!((stale.exit(), stale.space().is_none()), (None, true));
+        }
+    }
+    #[test]
+    fn a_stale_pidfd_of_a_reaped_task_takes_nothing_from_its_id_s_next_holder() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let held = k.processes.task_ref(ct.tid);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        let pid = u64::from(ct.tid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+        // Another task takes the ID (clone3's set_tid), with no pidfd of
+        // the first open as it was reaped.
+        let mut args = [0u64; 12];
+        args[4] = 17;
+        args[8] = DATA + 128;
+        args[9] = 1;
+        let bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.write(GuestAddr(DATA), &bytes).unwrap();
+        m.write(GuestAddr(DATA + 128), &ct.tid.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 435, [DATA, 88, 0, 0, 0, 0]),
+            pid
+        );
+        assert!(!k.processes.refers(held));
+        // The first's stale pidfd has no namespace of the second's.
+        let stale = crate::processes::PidFd::stale(&k.processes, held, false);
+        assert_eq!((stale.exit(), stale.space().is_none()), (None, true));
+    }
+    #[test]
     fn a_thread_s_pidfd_gives_the_thread_and_its_own_exit() {
         let (mut k, mut t, m) = setup();
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);

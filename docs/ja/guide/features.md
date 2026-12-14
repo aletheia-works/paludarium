@@ -6909,9 +6909,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ちょうど同じときに同じバケットに入ります。Linux がカーネルのアドレスでハッシュする
   プロセスと、FID でないモードのパスは、独自のハッシュで扱います。
   `max_queued_events` を超えると `FAN_Q_OVERFLOW` を 1 つ溜め、
-  `FAN_REPORT_PIDFD` ではプロセスの pidfd を足します（`FAN_REPORT_TID` と一緒には、CI の
-  ランナーの Linux 7.0 と同じく `EINVAL` です。master は両方を受け付け、スレッドのものを
-  示します）。`FAN_REPORT_MNT` のグループは、マークしたマウント名前空間にマウントが
+  `FAN_REPORT_PIDFD` では、まだ回収されていないプロセス（ゾンビも）の pidfd を足し、
+  回収後は `PIDFD_GET_INFO` がその終了を示します（読む前に回収されたものには、CI の
+  ランナーの Linux 7.0 と同じく `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`
+  です。master はその pidfd も示します）。`FAN_REPORT_TID` と一緒には、Linux 7.0 と同じく
+  `EINVAL` です。master は両方を受け付け、スレッドのものを示します。`FAN_REPORT_MNT` のグループは、マークしたマウント名前空間にマウントが
   入る（`FAN_MNT_ATTACH`）、そこから出る（`FAN_MNT_DETACH`）、その中で動く（両方）
   ことを、変更のあとに Linux の `mnt_notify_add` が溜める順に受けます。新しいマウント、
   バインド、伝播が作るそれぞれのコピーは、どれもその上のものより先です。アンマウントは、

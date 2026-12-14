@@ -680,6 +680,106 @@ static int case_pidfd(void) {
     return 0;
 }
 
+/* The pid and the pidfd record of the one event queued on `fan`: the pidfd,
+   or the record's value when it holds none (FAN_NOPIDFD, or -errno with
+   FAN_REPORT_FD_ERROR); -1000 when no record came. */
+static int event_pidfd(int fan, pid_t *pid) {
+    char buf[4096];
+    long n = e(read(fan, buf, sizeof buf));
+    *pid = 0;
+    if (n < (long)sizeof(struct metadata)) return -1000;
+    struct metadata m;
+    memcpy(&m, buf, sizeof m);
+    *pid = m.pid;
+    for (char *q = buf + m.metadata_len; q < buf + m.event_len;) {
+        struct info_header hdr;
+        memcpy(&hdr, q, sizeof hdr);
+        if (hdr.type == 4) {
+            int pidfd;
+            memcpy(&pidfd, q + 4, 4);
+            return pidfd;
+        }
+        if (hdr.len == 0) break;
+        q += hdr.len;
+    }
+    return -1000;
+}
+/* PIDFD_GET_INFO of the whole struct pidfd_info (80 bytes) asking for
+   `ask`: the result, the mask given, whether pid and ppid are `pid` and this
+   process, and the exit code. */
+static void show_pidfd_info(const char *label, int pidfd, pid_t pid, uint64_t ask) {
+    unsigned char info[80];
+    memset(info, 0xff, sizeof info);
+    memcpy(info, &ask, 8);
+    long r = e(ioctl(pidfd, _IOC(_IOC_READ | _IOC_WRITE, 0xff, 11, sizeof info), info));
+    uint64_t mask;
+    int32_t got_pid, ppid, code;
+    memcpy(&mask, info, 8);
+    memcpy(&got_pid, info + 16, 4);
+    memcpy(&ppid, info + 24, 4);
+    memcpy(&code, info + 60, 4);
+    if (r < 0) {
+        printf("%s: info=%ld\n", label, r);
+        return;
+    }
+    printf("%s: info=%ld mask=%#llx pid=%d ppid=%d", label, r, (unsigned long long)mask, got_pid == pid,
+           ppid == getpid());
+    if (mask & 0x8) printf(" exit=%#x", code);
+    printf("\n");
+}
+
+/* PIDFD_GET_INFO on the pidfds of FAN_REPORT_PIDFD: of a child that
+   exited but was not yet waited for, before its parent's wait (no exit
+   yet) and after it (its exit, and ESRCH without PIDFD_INFO_EXIT); and of
+   a child waited for before its event was read, of which Linux 7.0 gives
+   no pidfd (FAN_NOPIDFD, or -ESRCH with FAN_REPORT_FD_ERROR). */
+static int case_pidfd_info(void) {
+    make_base("pidinfo");
+    touch(at("f"));
+    int fan = fan_init(FAN_NONBLOCK | FAN_REPORT_FID | FAN_REPORT_PIDFD, O_RDONLY);
+    int errors = fan_init(FAN_NONBLOCK | FAN_REPORT_FID | FAN_REPORT_PIDFD | FAN_REPORT_FD_ERROR, O_RDONLY);
+    printf("mark=%ld\n", fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, at("f")));
+    printf("errors mark=%ld\n", fan_mark(errors, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, at("f")));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        close(open(at("f"), O_RDONLY));
+        _exit(7);
+    }
+    siginfo_t si;
+    printf("zombie=%ld\n", e(waitid(P_PID, child, &si, WEXITED | WNOWAIT)));
+    pid_t pid;
+    int pidfd = event_pidfd(fan, &pid);
+    printf("zombie event: pid=%d pidfd=%s\n", pid == child, pidfd >= 0 ? "fd" : "none");
+    show_pidfd_info("zombie", pidfd, child, 0x8);
+    pid_t other_pid;
+    int other = event_pidfd(errors, &other_pid);
+    printf("errors zombie event: pid=%d pidfd=%s\n", other_pid == child, other >= 0 ? "fd" : "none");
+    printf("wait=%d\n", waitpid(child, NULL, 0) == child);
+    show_pidfd_info("reaped", pidfd, child, 0x8);
+    show_pidfd_info("reaped no exit", pidfd, child, 0);
+    show_pidfd_info("errors reaped", other, child, 0x8);
+    close(other);
+    close(pidfd);
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        close(open(at("f"), O_RDONLY));
+        _exit(3);
+    }
+    printf("wait first=%d\n", waitpid(child, NULL, 0) == child);
+    pidfd = event_pidfd(fan, &pid);
+    printf("waited event: pid=%d pidfd=%d\n", pid == child, pidfd >= 0 ? 1000 : pidfd);
+    if (pidfd >= 0) close(pidfd);
+    pidfd = event_pidfd(errors, &pid);
+    printf("errors waited event: pid=%d pidfd=%d\n", pid == child, pidfd >= 0 ? 1000 : pidfd);
+    if (pidfd >= 0) close(pidfd);
+    close(errors);
+    close(fan);
+    remove_base();
+    return 0;
+}
+
 /* A group without CAP_SYS_ADMIN. */
 static int case_unprivileged(void) {
     make_base("unpriv");
@@ -1762,6 +1862,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "fanotify-fid")) return case_fid();
     if (!strcmp(mode, "fanotify-fifo-names")) return case_fifo_names();
     if (!strcmp(mode, "fanotify-pidfd")) return case_pidfd();
+    if (!strcmp(mode, "fanotify-pidfd-info")) return case_pidfd_info();
     if (!strcmp(mode, "fanotify-unprivileged")) return case_unprivileged();
     if (!strcmp(mode, "fanotify-mounts")) return case_mounts();
     if (!strcmp(mode, "fanotify-mount-events")) return case_mount_events();

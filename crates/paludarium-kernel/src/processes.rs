@@ -3353,9 +3353,10 @@ impl PidFd {
         }
         Self::of(processes, task.id)
     }
-    /// The pidfd a fanotify event gives of the task it kept (`pidfd_prepare`
-    /// with `PIDFD_STALE`, so also of a process already reaped), of the
-    /// thread itself with `thread` (`PIDFD_THREAD`); close-on-exec.
+    /// A pidfd of the task an event kept, with no check that it is still
+    /// there (`pidfd_prepare` with `PIDFD_STALE`), of the thread itself with
+    /// `thread` (`PIDFD_THREAD`); close-on-exec. fanotify makes it only
+    /// while the process has not been reaped, as Linux 7.0 does.
     pub(crate) fn stale(processes: &Arc<Processes>, task: TaskRef, thread: bool) -> Arc<Self> {
         let thread = if thread { PIDFD_THREAD as u32 } else { 0 };
         Self::new(processes, task, 2 | thread)

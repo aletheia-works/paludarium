@@ -10818,6 +10818,60 @@ mod pidfd_info {
         let (result, _) = info(&mut k, &mut t, &m, fd, 80, 0);
         assert_eq!(result, Errno(3).to_syscall_return());
     }
+    /// The pidfd record of the one event fanotify group `fan` has queued.
+    fn event_pidfd(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fan: u64) -> i32 {
+        let n = syscall(k, t, m, 0, [fan, DATA + 512, 1024, 0, 0, 0]);
+        assert!(n > 0 && n < 1 << 12);
+        let mut event = vec![0; n as usize];
+        m.read(GuestAddr(DATA + 512), &mut event).unwrap();
+        let mut at = usize::from(u16::from_le_bytes([event[6], event[7]]));
+        while at + 4 <= event.len() {
+            let len = usize::from(u16::from_le_bytes([event[at + 2], event[at + 3]]));
+            if event[at] == 4 {
+                return i32::from_le_bytes(event[at + 4..at + 8].try_into().unwrap());
+            }
+            assert_ne!(len, 0);
+            at += len;
+        }
+        panic!("no pidfd record");
+    }
+    #[test]
+    fn fanotify_gives_a_pidfd_of_a_zombie_with_its_exit_but_none_once_reaped() {
+        let (mut k, mut t, m) = setup();
+        let path = DATA + 384;
+        m.write(GuestAddr(path), b"/tmp/fan-pidfd\0").unwrap();
+        let file = syscall(&mut k, &mut t, &m, 2, [path, 0o101, 0o644, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [file, 0, 0, 0, 0, 0]), 0);
+        // FAN_NONBLOCK | FAN_REPORT_PIDFD | FAN_REPORT_FID, marked for FAN_OPEN.
+        let fan = syscall(&mut k, &mut t, &m, 300, [0x282, 0, 0, 0, 0, 0]);
+        let mark = [fan, 1, 0x20, -100i64 as u64, path, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 301, mark), 0);
+        for waited_first in [false, true] {
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert!(syscall(&mut c, &mut ct, &cm, 2, [path, 0, 0, 0, 0, 0]) < 1 << 12);
+            finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+            let child = u64::from(ct.tid);
+            let wait = [child, 0, 0, 0, 0, 0];
+            if waited_first {
+                assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), child);
+                // Linux 7.0 gives none of a process reaped (FAN_NOPIDFD).
+                assert_eq!(event_pidfd(&mut k, &mut t, &m, fan), -1);
+                continue;
+            }
+            // Of a zombie, a pidfd that gives its exit once it is reaped.
+            let pidfd = event_pidfd(&mut k, &mut t, &m, fan);
+            assert!(pidfd >= 0);
+            let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 1 << 3);
+            assert_eq!((result, u32_at(&got, 16)), (0, ct.tid));
+            assert_eq!(u64_at(&got, 0) & 1 << 3, 0);
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), child);
+            let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 1 << 3);
+            assert_eq!(
+                (result, u64_at(&got, 0), u32_at(&got, 60)),
+                (0, 0xc, 7 << 8)
+            );
+        }
+    }
     #[test]
     fn a_stale_pidfd_shares_a_reaped_task_s_exit_or_has_none() {
         let (mut k, mut t, m) = setup();

@@ -8231,8 +8231,11 @@ kernel.
   Linux; the process, and a path in the non-FID modes, which Linux hashes
   by kernel address, by a hash of their own. Past `max_queued_events` there is
   one `FAN_Q_OVERFLOW`, and `FAN_REPORT_PIDFD` adds the process's pidfd
-  (with `FAN_REPORT_TID` it is `EINVAL`, as on Linux 7.0, which the CI
-  runners have; master takes both and gives the thread's). A group with
+  while it has not been reaped, a zombie's too, whose exit `PIDFD_GET_INFO`
+  gives once it is (of one reaped before the read, `FAN_NOPIDFD`, or
+  `-ESRCH` with `FAN_REPORT_FD_ERROR`, as on Linux 7.0, which the CI runners
+  have; master gives a pidfd of it too). With `FAN_REPORT_TID` it is
+  `EINVAL`, as on Linux 7.0; master takes both and gives the thread's. A group with
   `FAN_REPORT_MNT` hears of each mount that comes into a mount namespace it
   marks (`FAN_MNT_ATTACH`), goes from it (`FAN_MNT_DETACH`) or moves within
   it (both), once the change is made, in the order Linux's `mnt_notify_add`

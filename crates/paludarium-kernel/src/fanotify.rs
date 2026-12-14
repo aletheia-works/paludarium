@@ -2567,7 +2567,10 @@ fn copy_event(
     let shown_fd = if fd_error || fd >= 0 { fd } else { NOFD };
     let mut pidfd: i32 = -3; // -ESRCH
     if info_mode & REPORT_PIDFD != 0 {
-        if pid != 0 {
+        // Linux 7.0 makes one only while the process has not been reaped
+        // (`pid_has_task(PIDTYPE_TGID)`), a zombie too; master's
+        // `PIDFD_STALE` also of one reaped.
+        if pid != 0 && c.processes.refers(event.task) {
             let thread = group.flags & REPORT_TID != 0;
             let file = crate::processes::PidFd::stale(c.processes, event.task, thread);
             match c.files.install(file, true, limit) {

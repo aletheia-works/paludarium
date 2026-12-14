@@ -565,6 +565,8 @@ mod linux {
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_pidfd => ("fanotify-pidfd", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
+        fanotify_pidfd_info => ("fanotify-pidfd-info", "fanotify", root),
+        // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_superblock_marks => ("fanotify-superblock-marks", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_unprivileged => ("fanotify-unprivileged", "fanotify", root),

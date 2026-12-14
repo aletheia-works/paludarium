@@ -52,13 +52,15 @@ verified.
   sees only those made through the mount it left. A `..` in the target of
   a symbolic link that a call follows as its last name goes up, where
   Linux refuses it.
-- **A file out of its mount's root coming back under it**: a file a rename
-  moved out of the root of the mount it was opened through is named `/`
-  until a rename brings it back under that root, which is followed by its
-  path where a mount shows it. Where no mount in the namespace shows the
-  mount's root (a rename moved it out of every mount there), or none shows
-  the root and the file together, a file that comes back under it keeps the
-  name `/`, where Linux's `d_path` names it from the mount again.
+- **A file opened from a working directory out of its mount's root**: a
+  file opened by a walk from a working directory that a rename moved out of
+  the root of the mount it was entered through is named `/`, as on Linux,
+  and its return under that root is followed by its path where a mount
+  shows it. Where no mount in the namespace shows the mount's root, or
+  none shows the root and the file together, it keeps the name `/` once
+  back under it, where Linux's `d_path` names it from the mount again. A
+  file that a rename moved out is followed in its file system, as Linux
+  follows its dentry, and has no such gap.
 - **Walks through a mount namespace that ended**: once the last process
   leaves a mount namespace (and nothing else holds it), a file still open
   or mapped through one of its mounts is named from that mount's root, as

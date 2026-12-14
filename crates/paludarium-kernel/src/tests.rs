@@ -21316,6 +21316,67 @@ mod mapping_names {
         assert_eq!(&buf, b"/");
     }
 
+    /// Linux's `d_path` walks the dentries as they are: one out of the root
+    /// of its mount is named from that mount again once back under it, and
+    /// under the root's new place once the root moved, though no mount
+    /// shows that root any more.
+    #[test]
+    fn a_name_comes_back_under_its_mount_s_root_that_no_mount_shows() {
+        let mut f = fixture();
+        let path = |f: &Fixture, n: u64, p: &[u8]| {
+            let at = DATA + 0x100 * n;
+            f.mem.write(GuestAddr(at), &[p, b"\0"].concat()).unwrap();
+            at
+        };
+        let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+            let (from, to) = (path(f, 12, from), path(f, 13, to));
+            assert_eq!(f.ret(82, &[from, to]), 0);
+        };
+        let mkdir = |f: &mut Fixture, at: &[u8]| {
+            let at = path(f, 11, at);
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        };
+        for dir in [&b"/t"[..], b"/alias", b"/whole"] {
+            mkdir(&mut f, dir);
+        }
+        // A tmpfs at "/t", its "/a/sub" bound at "/alias" and its "/a" at
+        // "/whole".
+        let (none, tmpfs, t) = (
+            path(&f, 0, b"none"),
+            path(&f, 1, b"tmpfs"),
+            path(&f, 2, b"/t"),
+        );
+        assert_eq!(f.ret(165, &[none, t, tmpfs, 0, 0]), 0);
+        mkdir(&mut f, b"/t/a");
+        mkdir(&mut f, b"/t/a/sub");
+        let (sub, alias) = (path(&f, 3, b"/t/a/sub"), path(&f, 4, b"/alias"));
+        assert_eq!(f.ret(165, &[sub, alias, 0, 0x1000, 0]), 0);
+        let (a, whole) = (path(&f, 3, b"/t/a"), path(&f, 4, b"/whole"));
+        assert_eq!(f.ret(165, &[a, whole, 0, 0x1000, 0]), 0);
+        // "/alias/file" opened and mapped through the bind mount.
+        let file = path(&f, 5, b"/alias/file");
+        let fd = f.ret(2, &[file, 0o102, 0o644]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(9, &[0, 0x1000, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        // Out of "/alias"'s root through "/whole", then "/t" unmounted:
+        // only "/whole" shows the file system, below the root's parent.
+        rename(&mut f, b"/whole/sub/file", b"/whole/file");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        assert_eq!(f.ret(166, &[t, 0]), 0);
+        rename(&mut f, b"/whole/file", b"/whole/sub/back");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/back"[..]));
+        // Out again, the root moved while it is, and back under the root
+        // where it went.
+        rename(&mut f, b"/whole/sub/back", b"/whole/out");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        rename(&mut f, b"/whole/sub", b"/whole/moved");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        rename(&mut f, b"/whole/out", b"/whole/moved/in");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/alias/in"[..]));
+    }
+
     #[test]
     fn a_working_directory_moved_out_of_the_root_of_its_mount_is_unreachable() {
         let mut f = fixture();
@@ -21638,10 +21699,22 @@ mod mapping_names {
         assert_eq!(program.get(), b"/file");
         assert_eq!(link(&mut f, top), b"/");
         assert_eq!(link(&mut f, plain), b"/dir/file");
+        // Moved out of the detached mount's root, `d_path` reaches the file
+        // system's root short of the mount's and names it "/"; back under
+        // it, it is named from the root again.
+        let (from, to) = (path(&f, 5, b"/dir/file"), path(&f, 6, b"/moved"));
+        assert_eq!(f.ret(82, &[from, to]), 0);
+        assert_eq!(link(&mut f, fd), b"/");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/"[..]));
+        assert_eq!(link(&mut f, plain), b"/moved");
+        let (from, to) = (path(&f, 5, b"/moved"), path(&f, 6, b"/dir/back"));
+        assert_eq!(f.ret(82, &[from, to]), 0);
+        assert_eq!(link(&mut f, fd), b"/back");
+        assert_eq!(name(&f, at).as_deref(), Some(&b"/back"[..]));
         // Removed, it is marked so.
-        let gone = path(&f, 5, b"/dir/file");
+        let gone = path(&f, 5, b"/dir/back");
         assert_eq!(f.ret(87, &[gone]), 0);
-        assert_eq!(link(&mut f, fd), b"/file (deleted)");
+        assert_eq!(link(&mut f, fd), b"/back (deleted)");
     }
 }
 

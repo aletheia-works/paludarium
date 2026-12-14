@@ -607,6 +607,46 @@ pub struct Place {
     backing: Backing,
     path: Vec<u8>,
 }
+impl Place {
+    /// Where it is once a rename moved `old` to `new` (places on one file
+    /// system), if it is `old` or below it: what Linux's `d_move` does to
+    /// the dentries there.
+    #[must_use]
+    pub fn renamed(&self, old: &Place, new: &Place) -> Option<Place> {
+        (self.backing.same_files(&old.backing) && within(&self.path, &old.path)).then(|| Place {
+            backing: new.backing.clone(),
+            path: joined(&new.path, &relative(&old.path, &self.path)),
+        })
+    }
+    /// The path from `root` to it, `/` for `root` itself, if it is `root`
+    /// or below it.
+    #[must_use]
+    pub fn rest_from(&self, root: &Place) -> Option<Vec<u8>> {
+        (self.backing.same_files(&root.backing) && within(&self.path, &root.path))
+            .then(|| relative(&root.path, &self.path))
+    }
+    /// The place `rest` (a path from it, or `/` for itself) is at below it.
+    #[must_use]
+    pub fn below(&self, rest: &[u8]) -> Place {
+        Place {
+            backing: self.backing.clone(),
+            path: joined(&self.path, rest),
+        }
+    }
+}
+impl std::fmt::Debug for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Place")
+            .field("path", &String::from_utf8_lossy(&self.path))
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.backing.same_files(&other.backing) && self.path == other.path
+    }
+}
+impl Eq for Place {}
 
 /// What a mount shows of a place a rename moves a file to
 /// ([`NamespacedFs::paths_showing`]).
@@ -630,6 +670,10 @@ pub struct Escape {
     /// Where another mount shows the file, if one does: the one that shows
     /// the mount's root, if that one shows it too.
     pub at: Option<Vec<u8>>,
+    /// Where the mount's root is in its file system, which a rename moves
+    /// as it moves any directory, and under which the file is at the
+    /// mount again whether or not another mount shows it.
+    pub mount_root: Place,
 }
 
 /// Where `statmount` and `listmount` look from ([`NamespacedFs::reaches`]):
@@ -1721,6 +1765,7 @@ impl NamespacedFs {
                             point: e.point.clone(),
                             root: other.as_ref().and_then(|(_, root)| root.clone()),
                             at: other.map(|(at, _)| at),
+                            mount_root: root,
                         })
                     },
                     Shown::At,

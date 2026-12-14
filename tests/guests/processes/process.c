@@ -18885,10 +18885,11 @@ static void mn_named(const char *what, int fd, void *at) {
    `d_path` names a file open through one from that mount's root: "/gone"
    for "alias/gone" once this process goes back to `first_ns` and nothing
    holds the one it was in. A locked mount (a copy into the namespace of
-   another user namespace) stays on its parent in Linux 7.0
-   (`disconnect_mount`), so a file a grandchild opens through its copy of
-   the bind mount and sends keeps its full name once the grandchild's
-   namespace ends with it. */
+   another user namespace) is detached too on the kernels the comparisons
+   run on, as in Linux master (Linux 7.0's `disconnect_mount` leaves it on
+   its parent), so a file a grandchild opens through its copy of the bind
+   mount and sends is named "/locked" once the grandchild's namespace ends
+   with it. */
 static int mn_ended(int first_ns) {
     char path[256];
     void *map = mn_map("alias/gone");
@@ -18922,6 +18923,47 @@ static int mn_ended(int first_ns) {
     void *locked = mmap(NULL, 4096, PROT_READ, MAP_SHARED, got, 0);
     if (locked == MAP_FAILED) return 79;
     mn_named("locked, after its namespace ended", got, locked);
+    return 0;
+}
+/* A file a rename moves out of the root of the mount it was opened through
+   is named "/", and from that mount again once a rename brings it back
+   under the root, though no mount shows the root then: `d_path` walks the
+   dentries as they are. A tmpfs at "t" has its "a/sub" bound at "talias"
+   and its "a" at "twhole", and "t" is unmounted while the file is out. */
+static int mn_back(void) {
+    char path[256], other[256];
+    const char *dirs[] = {"t", "talias", "twhole"};
+    for (unsigned i = 0; i < 3; i++) {
+        mn_path(path, dirs[i]);
+        if (mn_do(dirs[i], mkdir(path, 0755))) return 81;
+    }
+    mn_path(path, "t");
+    if (mn_do("tmpfs", mount("none", path, "tmpfs", 0, NULL))) return 82;
+    mn_path(path, "t/a");
+    mn_path(other, "t/a/sub");
+    if (mn_do("mkdir t/a", mkdir(path, 0755)) || mn_do("mkdir t/a/sub", mkdir(other, 0755))) return 83;
+    char alias[256], whole[256];
+    mn_path(alias, "talias");
+    mn_path(whole, "twhole");
+    if (mn_do("bind sub", mount(other, alias, NULL, MS_BIND, NULL))) return 84;
+    if (mn_do("bind a", mount(path, whole, NULL, MS_BIND, NULL))) return 85;
+    void *map = mn_map("talias/file");
+    mn_path(path, "talias/file");
+    int fd = open(path, O_RDONLY);
+    if (map == MAP_FAILED || fd < 0) return 86;
+    mn_named("opened through the root's bind", fd, map);
+    mn_path(path, "twhole/sub/file");
+    mn_path(other, "twhole/file");
+    if (mn_do("rename out", rename(path, other))) return 87;
+    mn_named("out of the root", fd, map);
+    mn_path(path, "t");
+    if (mn_do("umount t", umount2(path, 0))) return 88;
+    mn_path(path, "twhole/file");
+    mn_path(other, "twhole/sub/back");
+    if (mn_do("rename back", rename(path, other))) return 89;
+    mn_named("back under the root no mount shows", fd, map);
+    close(fd);
+    munmap(map, 4096);
     return 0;
 }
 static int mn_inner(void) {
@@ -18979,6 +19021,8 @@ static int mn_inner(void) {
     mn_path(path, "alias/kept-hard");
     if (mn_do("unlink hard", unlink(path))) return 73;
     mn_mapped("another link removed", maps[6]);
+    int back = mn_back();
+    if (back) return back;
     int ended = mn_ended(first_ns);
     fflush(stdout);
     return ended;
@@ -19015,6 +19059,11 @@ static int mount_names_case(void) {
     rmdir(path);
     mn_path(path, "alias");
     rmdir(path);
+    const char *dirs[] = {"t", "talias", "twhole"};
+    for (unsigned i = 0; i < 3; i++) {
+        mn_path(path, dirs[i]);
+        rmdir(path);
+    }
     printf("cleaned=%d\n", rmdir(mn_base) == 0);
     return 0;
 }

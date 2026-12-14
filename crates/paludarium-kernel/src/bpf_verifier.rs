@@ -456,17 +456,25 @@ fn map_member(off: u32, bytes: u32) -> Checked<Member> {
 }
 
 /// The maps a program may name: by descriptor, and by index in the
-/// loader's `fd_array`.
+/// loader's `fd_array`. A closure is the maps by descriptor alone, with no
+/// `fd_array`, so every method past [`Maps::map`] gives that by default.
 pub(crate) trait Maps {
     /// `__bpf_map_get` of a descriptor: the map's shape, or `EBADF` for no
     /// descriptor and `EINVAL` for one of no map.
     fn map(&mut self, fd: i32) -> Result<MapShape, Errno>;
-    /// The descriptor at `index` in the loader's `fd_array` (one without
-    /// `fd_array_cnt`, which [`crate::bpf_prog`] refuses), `EFAULT` where
-    /// it cannot be read, or none if no `fd_array` was given.
-    fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
+    /// Whether the loader gave an `fd_array`.
+    fn has_fd_array(&self) -> bool {
+        false
+    }
+    /// The loader's `fd_array_cnt`.
+    fn fd_array_cnt(&self) -> u32 {
+        0
+    }
+    /// The descriptor at `index` in the loader's `fd_array`, or `EFAULT`
+    /// where it cannot be read.
+    fn fd_at(&mut self, index: u32) -> Result<i32, Errno> {
         let _ = index;
-        None
+        Err(Errno::EFAULT)
     }
 }
 
@@ -478,6 +486,9 @@ impl<F: FnMut(i32) -> Result<MapShape, Errno>> Maps for F {
 
 /// `MAX_USED_MAPS`.
 const MAX_USED_MAPS: usize = 64;
+
+/// Master's `MAX_FD_ARRAY_CNT`.
+const MAX_FD_ARRAY_CNT: u32 = 4096;
 
 mod map_type {
     pub const HASH: u32 = 1;
@@ -705,10 +716,22 @@ pub(crate) fn ends_in_half(insns: &[Insn]) -> bool {
 /// `bpf_check` for a socket filter, from the checks of the instructions on,
 /// for a program [`ends_in_half`] took. `BPF_PROG_LOAD` refuses no
 /// instructions at all (`E2BIG`) before it gets here.
+#[cfg(test)]
 pub(crate) fn check(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
+) -> Result<Verified, Rejection> {
+    check_after(insns, options, maps, || Ok(()))
+}
+
+/// [`check`] with `process_fd_array` first, then `late`: the checks
+/// `bpf_check` makes between it and the instructions.
+pub(crate) fn check_after(
+    insns: &[Insn],
+    options: Options,
+    maps: &mut dyn Maps,
+    late: impl FnOnce() -> Result<(), (Errno, String)>,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
     let mut walk = Walk {
@@ -716,7 +739,10 @@ pub(crate) fn check(
         zext: vec![false; insns.len()],
         ..Walk::default()
     };
-    let result = structure(insns, options, maps, &mut walk)
+    let result = walk
+        .bind_fd_array(options, maps)
+        .and_then(|()| late())
+        .and_then(|()| structure(insns, options, maps, &mut walk))
         .and_then(|()| walk.run(insns, options))
         .and_then(|()| walk.max_stack_depth(insns))
         .and_then(|()| rewrite::len(&walk.facts(insns, options)));
@@ -949,18 +975,11 @@ fn fields(
             pseudo::MAP_FD | pseudo::MAP_IDX if second == 0 => {}
             _ => return refuse(Errno::EINVAL, "unrecognized bpf_ld_imm64 insn"),
         }
-        // The index is master's u32; 7.0 scales the s32 instead, so a
-        // negative one reads before the array there.
-        let fd = if matches!(insn.src, pseudo::MAP_IDX | pseudo::MAP_IDX_VALUE) {
-            match maps.fd_array(insn.imm as u32) {
-                None => return refuse(EPROTO, "fd_idx without fd_array is invalid"),
-                Some(Err(errno)) => return refuse(errno, ""),
-                Some(Ok(fd)) => fd,
-            }
+        let map = if matches!(insn.src, pseudo::MAP_IDX | pseudo::MAP_IDX_VALUE) {
+            walk.map_at(insn.imm as u32, options, maps)?
         } else {
-            insn.imm
+            walk.use_map(insn.imm, options, maps)?
         };
-        let map = walk.use_map(fd, options, maps)?;
         let value = if matches!(insn.src, pseudo::MAP_VALUE | pseudo::MAP_IDX_VALUE) {
             // map_direct_value_addr: an array of one element alone.
             let shape = walk.maps[usize::from(map)];
@@ -1857,6 +1876,9 @@ struct Walk {
     max_depth: u32,
     /// `used_maps`.
     maps: Vec<MapShape>,
+    /// A continuous `fd_array` (one with `fd_array_cnt`): each entry's map,
+    /// by its index in `maps`. Master's `fd_array`.
+    slots: Option<Vec<u8>>,
     /// Each BPF_LD_IMM64 of a map: its index in `maps`, and the offset in
     /// the value of a `BPF_PSEUDO_MAP_VALUE`.
     loads: std::collections::BTreeMap<usize, (u8, Option<u32>)>,
@@ -1876,15 +1898,85 @@ struct Walk {
 }
 
 impl Walk {
-    /// `add_used_map`: the map of `fd`, once however many times the
-    /// program names it, and `check_map_prog_compatibility`.
+    /// `add_used_map`: the map of `fd`, as [`Walk::add_map`] adds it.
     fn use_map(&mut self, fd: i32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
-        let shape = match maps.map(fd) {
-            Ok(shape) => shape,
-            Err(errno) => {
-                return refuse(errno, format!("fd {fd} is not pointing to valid bpf_map"));
-            }
-        };
+        match maps.map(fd) {
+            Ok(shape) => self.add_map(shape, options),
+            Err(errno) => refuse(errno, format!("fd {fd} is not pointing to valid bpf_map")),
+        }
+    }
+
+    /// `process_fd_array`. With `fd_array_cnt` every entry is bound before
+    /// the instructions are read, each a map or a BTF (the emulator has
+    /// none); without it each index is read as an instruction names it
+    /// ([`Walk::map_at`]).
+    fn bind_fd_array(&mut self, options: Options, maps: &mut dyn Maps) -> Checked<()> {
+        let cnt = maps.fd_array_cnt();
+        if cnt == 0 {
+            return Ok(());
+        }
+        // Master's lines; 7.0 reads the array at 0 (EFAULT) and takes up to
+        // U32_MAX / 4 entries.
+        if !maps.has_fd_array() {
+            return refuse(
+                Errno::EINVAL,
+                format!("fd_array_cnt {cnt} without fd_array is invalid"),
+            );
+        }
+        if cnt > MAX_FD_ARRAY_CNT {
+            return refuse(
+                E2BIG,
+                format!("fd_array has too many entries ({cnt}, max {MAX_FD_ARRAY_CNT})"),
+            );
+        }
+        let mut slots = Vec::new();
+        for index in 0..cnt {
+            let fd = match maps.fd_at(index) {
+                Ok(fd) => fd,
+                Err(errno) => return refuse(errno, ""),
+            };
+            let map = match maps.map(fd) {
+                Ok(shape) => self.add_map(shape, options)?,
+                Err(errno) => {
+                    return refuse(
+                        errno,
+                        format!("fd {fd} is not pointing to valid bpf_map or btf"),
+                    );
+                }
+            };
+            slots.push(map);
+        }
+        self.slots = Some(slots);
+        Ok(())
+    }
+
+    /// `fd_array_get_map_idx`: the map at `index` in the loader's
+    /// `fd_array`. The index is master's u32; 7.0 scales the s32 instead,
+    /// so a negative one reads before the array there, and it reads a
+    /// continuous array past its count too.
+    fn map_at(&mut self, index: u32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
+        if let Some(slots) = &self.slots {
+            // Every entry is a map here, so none is "fd_idx %u is not a map".
+            return match slots.get(index as usize) {
+                Some(&map) => Ok(map),
+                None => refuse(
+                    Errno::EINVAL,
+                    format!("fd_idx {index} out of bounds, fd_array_cnt {}", slots.len()),
+                ),
+            };
+        }
+        if !maps.has_fd_array() {
+            return refuse(EPROTO, "fd_idx without fd_array is invalid");
+        }
+        match maps.fd_at(index) {
+            Ok(fd) => self.use_map(fd, options, maps),
+            Err(errno) => refuse(errno, ""),
+        }
+    }
+
+    /// `__add_used_map`: the map once however many times the program
+    /// names it, and `check_map_prog_compatibility`.
+    fn add_map(&mut self, shape: MapShape, options: Options) -> Checked<u8> {
         if let Some(i) = self.maps.iter().position(|m| m.id == shape.id) {
             return Ok(i as u8);
         }
@@ -7430,20 +7522,36 @@ mod tests {
 
     /// The tests' maps with an `fd_array` of these descriptors, past whose
     /// end nothing can be read.
-    struct FdArray(&'static [i32]);
+    /// An `fd_array` that ends where it can no longer be read, of
+    /// `fd_array_cnt` `.1`; `None` for no array with that count.
+    struct FdArray(Option<&'static [i32]>, u32);
 
     impl Maps for FdArray {
         fn map(&mut self, fd: i32) -> Result<MapShape, Errno> {
             maps(fd)
         }
-        fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
-            Some(self.0.get(index as usize).copied().ok_or(Errno::EFAULT))
+        fn has_fd_array(&self) -> bool {
+            self.0.is_some()
+        }
+        fn fd_array_cnt(&self) -> u32 {
+            self.1
+        }
+        fn fd_at(&mut self, index: u32) -> Result<i32, Errno> {
+            self.0
+                .and_then(|a| a.get(index as usize).copied())
+                .ok_or(Errno::EFAULT)
         }
     }
 
     #[test]
     fn a_map_is_named_by_its_index_in_fd_array() {
-        let run = |insns: &[Insn]| check(insns, Options::default(), &mut FdArray(&[9, 3, 4, 7]));
+        let run = |insns: &[Insn]| {
+            check(
+                insns,
+                Options::default(),
+                &mut FdArray(Some(&[9, 3, 4, 7]), 0),
+            )
+        };
         let refused = |insns: &[Insn]| {
             let r = run(insns).expect_err("accepted");
             (r.errno, r.line)
@@ -7514,6 +7622,113 @@ mod tests {
             (
                 Errno::EINVAL,
                 "no direct value access support for this map type".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_continuous_fd_array_is_bound_before_the_instructions() {
+        let run = |array: Option<&'static [i32]>, cnt: u32, insns: &[Insn]| {
+            check(insns, Options::default(), &mut FdArray(array, cnt))
+        };
+        let refused = |array, cnt, insns: &[Insn]| {
+            let r = run(array, cnt, insns).expect_err("accepted");
+            (r.errno, r.line)
+        };
+        let idx = |dst: u8, index: i32| [i(0x18, dst, 5, 0, index), i(0, 0, 0, 0, 0)];
+        let bare = [mov(0, 0), exit()];
+        // Every map in it is used, in its order, whether or not an
+        // instruction names it; a map twice is one.
+        assert_eq!(
+            run(Some(&[4, 3, 4]), 3, &bare).map(|v| v.maps).ok(),
+            Some(vec![40, 30])
+        );
+        let mut p = idx(1, 1).to_vec();
+        p.extend(ld_map(2, 3));
+        p.extend(idx(3, 2));
+        p.extend(bare);
+        let v = run(Some(&[4, 3, 4]), 3, &p).expect("refused");
+        assert_eq!(v.maps, vec![40, 30]);
+        assert_eq!(v.loads.values().map(|l| l.0).collect::<Vec<_>>(), [1, 1, 0]);
+        // An entry of no map nor BTF, or past what can be read, before any
+        // instruction is read.
+        let late = [i(0xff, 0, 0, 0, 0)];
+        assert_eq!(
+            refused(Some(&[3, 7]), 2, &late),
+            (
+                Errno::EINVAL,
+                "fd 7 is not pointing to valid bpf_map or btf".into()
+            )
+        );
+        assert_eq!(
+            refused(Some(&[9]), 1, &late),
+            (
+                Errno::EBADF,
+                "fd 9 is not pointing to valid bpf_map or btf".into()
+            )
+        );
+        assert_eq!(
+            refused(Some(&[3]), 2, &late),
+            (Errno::EFAULT, String::new())
+        );
+        // Master's lines where 7.0 differs: a count with no array (EFAULT
+        // there), one past 4096 (7.0 reads up to U32_MAX / 4), and an index
+        // past the count (which 7.0 reads from past the entries).
+        assert_eq!(
+            refused(None, 1, &late),
+            (
+                Errno::EINVAL,
+                "fd_array_cnt 1 without fd_array is invalid".into()
+            )
+        );
+        assert_eq!(
+            refused(Some(&[3; 4097]), 4097, &late),
+            (
+                E2BIG,
+                "fd_array has too many entries (4097, max 4096)".into()
+            )
+        );
+        assert!(run(Some(&[3; 4096]), 4096, &bare).is_ok());
+        let mut p = idx(1, 1).to_vec();
+        p.extend(bare);
+        assert_eq!(
+            refused(Some(&[3, 4]), 1, &p),
+            (
+                Errno::EINVAL,
+                "fd_idx 1 out of bounds, fd_array_cnt 1".into()
+            )
+        );
+        // More than 64 maps.
+        let many: &'static [i32] = Box::leak((0..65).map(|n| 100 + n).collect());
+        let mut lots = |fd: i32| -> Result<MapShape, Errno> {
+            let mut shape = maps(3)?;
+            shape.id = fd as u32;
+            Ok(shape)
+        };
+        struct Lots<'a>(
+            &'a mut dyn FnMut(i32) -> Result<MapShape, Errno>,
+            &'static [i32],
+        );
+        impl Maps for Lots<'_> {
+            fn map(&mut self, fd: i32) -> Result<MapShape, Errno> {
+                (self.0)(fd)
+            }
+            fn has_fd_array(&self) -> bool {
+                true
+            }
+            fn fd_array_cnt(&self) -> u32 {
+                self.1.len() as u32
+            }
+            fn fd_at(&mut self, index: u32) -> Result<i32, Errno> {
+                Ok(self.1[index as usize])
+            }
+        }
+        let r = check(&bare, Options::default(), &mut Lots(&mut lots, many)).expect_err("accepted");
+        assert_eq!(
+            (r.errno, r.line),
+            (
+                E2BIG,
+                "The total number of maps per program has reached the limit of 64".into()
             )
         );
     }

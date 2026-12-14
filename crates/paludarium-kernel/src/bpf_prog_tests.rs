@@ -152,6 +152,7 @@ struct ProgAttr {
     attach_prog_fd: u32,
     fd_array: u64,
     prog_token_fd: i32,
+    fd_array_cnt: u32,
 }
 
 impl ProgAttr {
@@ -173,6 +174,7 @@ impl ProgAttr {
             attach_prog_fd: 0,
             fd_array: 0,
             prog_token_fd: 0,
+            fd_array_cnt: 0,
         }
     }
 
@@ -200,6 +202,7 @@ impl ProgAttr {
         put32(108, self.attach_btf_id);
         put32(112, self.attach_prog_fd);
         put32(144, self.prog_token_fd as u32);
+        put32(148, self.fd_array_cnt);
         b[8..16].copy_from_slice(&self.insns.to_le_bytes());
         b[16..24].copy_from_slice(&self.license.to_le_bytes());
         b[32..40].copy_from_slice(&self.log_buf.to_le_bytes());
@@ -1635,4 +1638,45 @@ fn a_program_names_a_map_by_its_index_in_fd_array() {
     assert_eq!(load(&mut e, 1, IN), -9);
     assert_eq!(load(&mut e, 0, 0), -71);
     assert_eq!(load(&mut e, 1, DATA + SIZE - 4), -14);
+}
+
+/// bpf-prog-maps' rows of a continuous `fd_array` (with `fd_array_cnt`):
+/// every entry is bound as the load starts, before the signature and the
+/// instructions.
+#[test]
+fn a_program_binds_a_continuous_fd_array_as_it_loads() {
+    let mut e = Env::new();
+    let map = e.map(2, 4, 8, 1, 0);
+    assert!(map >= 0);
+    let mut fds = (map as i32).to_le_bytes().to_vec();
+    fds.extend(1000i32.to_le_bytes());
+    e.put(IN, &fds);
+    let load = |e: &mut Env, insns: &[Insn], fd_array: u64, fd_array_cnt: u32| {
+        let p = ProgAttr {
+            fd_array,
+            fd_array_cnt,
+            ..ProgAttr::new(insns.len() as u32)
+        };
+        e.load_with(insns, &p)
+    };
+    let by_index = [i(0x18, 1, 5, 0, 0), i(0, 0, 0, 0, 0), mov(0, 0), exit()];
+    let prog = load(&mut e, &by_index, IN, 1);
+    assert!(prog >= 0, "{prog}");
+    e.close(prog);
+    // A map no instruction names is bound all the same.
+    let prog = load(&mut e, &[mov(0, 0), exit()], IN, 1);
+    assert!(prog >= 0, "{prog}");
+    e.close(prog);
+    // EBADF for the descriptor 1000, before an instruction that is no
+    // instruction; EFAULT for an entry past the memory, after the map
+    // before it.
+    assert_eq!(load(&mut e, &[i(0xff, 0, 0, 0, 0)], IN, 2), -9);
+    e.put(DATA + SIZE - 4, &(map as i32).to_le_bytes());
+    assert_eq!(load(&mut e, &[mov(0, 0), exit()], DATA + SIZE - 4, 2), -14);
+    // Master's: no array is EINVAL, a count past 4096 E2BIG and an index
+    // past the count EINVAL.
+    assert_eq!(load(&mut e, &[mov(0, 0), exit()], 0, 1), -22);
+    assert_eq!(load(&mut e, &[mov(0, 0), exit()], IN, 4097), -7);
+    let past = [i(0x18, 1, 5, 0, 1), i(0, 0, 0, 0, 0), mov(0, 0), exit()];
+    assert_eq!(load(&mut e, &past, IN, 1), -22);
 }

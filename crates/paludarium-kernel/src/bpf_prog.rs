@@ -21,8 +21,8 @@
 //!   `kernel.unprivileged_bpf_disabled` is 0, load a socket filter, and
 //!   checks it more strictly);
 //! - a BTF object (`prog_btf_fd` with func or line info, or CO-RE
-//!   relocations), `fd_array_cnt` and a signature are refused: the
-//!   emulator has no BTF objects or keys;
+//!   relocations) and a signature are refused: the emulator has no BTF
+//!   objects or keys, so an `fd_array` holds maps alone;
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
@@ -438,6 +438,8 @@ struct ProgramMaps<'a, 'c> {
     c: &'a Context<'c>,
     /// The loader's `fd_array`, 0 for none.
     fd_array: u64,
+    /// The loader's `fd_array_cnt`.
+    fd_array_cnt: u32,
     named: Vec<(u32, Arc<crate::bpf::Map>)>,
 }
 
@@ -448,21 +450,25 @@ impl bpf_verifier::Maps for ProgramMaps<'_, '_> {
         Ok(shape)
     }
 
-    /// Master's `fd_array_get_map_idx_sparse`: the descriptor read where
-    /// the index puts it, as each instruction names it.
-    fn fd_array(&mut self, index: u32) -> Option<Result<i32, Errno>> {
-        if self.fd_array == 0 {
-            return None;
-        }
+    fn has_fd_array(&self) -> bool {
+        self.fd_array != 0
+    }
+
+    fn fd_array_cnt(&self) -> u32 {
+        self.fd_array_cnt
+    }
+
+    /// `copy_from_bpfptr_offset` of the entry at `index`, which the
+    /// verifier asks for each entry of a continuous array and each
+    /// instruction naming an index in another.
+    fn fd_at(&mut self, index: u32) -> Result<i32, Errno> {
         let mut fd = [0; 4];
         let at = self.fd_array.wrapping_add(u64::from(index) * 4);
-        Some(
-            self.c
-                .mem
-                .read(GuestAddr(at), &mut fd)
-                .map(|()| i32::from_le_bytes(fd))
-                .map_err(|_| Errno::EFAULT),
-        )
+        self.c
+            .mem
+            .read(GuestAddr(at), &mut fd)
+            .map(|()| i32::from_le_bytes(fd))
+            .map_err(|_| Errno::EFAULT)
     }
 }
 
@@ -482,15 +488,25 @@ fn verify(
     let mut maps = ProgramMaps {
         c,
         fd_array: word(attr, 120),
+        fd_array_cnt: half(attr, 148),
         named: Vec::new(),
     };
-    let result = early(c, attr, insns)
-        .and_then(|()| bpf_verifier::check(insns, options, &mut maps))
-        .inspect_err(|rejection| {
-            if !rejection.line.is_empty() {
-                lines.push(rejection.line.clone());
-            }
-        });
+    let result = if bpf_verifier::ends_in_half(insns) {
+        Err(bpf_verifier::Rejection {
+            errno: Errno::EINVAL,
+            line: "invalid bpf_ld_imm64 insn".into(),
+            processed: 0,
+            stack_depth: vec![0],
+            max_stack_depth: 0,
+        })
+    } else {
+        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
+    };
+    let result = result.inspect_err(|rejection| {
+        if !rejection.line.is_empty() {
+            lines.push(rejection.line.clone());
+        }
+    });
     let (processed, stack_depth, max) = match &result {
         Ok(v) => (v.processed, &v.stack_depth, v.max_stack_depth),
         Err(r) => (r.processed, &r.stack_depth, r.max_stack_depth),
@@ -545,40 +561,24 @@ fn verify(
     outcome
 }
 
-/// The checks `bpf_check` makes before the instructions: the last one is
-/// not half of a BPF_LD_IMM64, then `process_fd_array`, the signature
-/// (master's place) and BTF. The emulator has no BTF objects and no keys.
-fn early(c: &Context<'_>, attr: &[u8], insns: &[Insn]) -> Result<(), bpf_verifier::Rejection> {
-    let refuse = |errno: Errno, line: &str| bpf_verifier::Rejection {
-        errno,
-        line: line.into(),
-        processed: 0,
-        stack_depth: vec![0],
-        max_stack_depth: 0,
-    };
-    let fd_array_cnt = half(attr, 148);
+/// The checks `bpf_check` makes after `process_fd_array` and before the
+/// instructions: the signature (master's place) and BTF. The emulator has
+/// no BTF objects and no keys.
+fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
+    let refuse = |errno: Errno, line: &str| Err((errno, line.to_owned()));
     let signature = word(attr, 152);
     let prog_btf_fd = half(attr, 72);
     let func_info_cnt = half(attr, 88);
     let line_info_cnt = half(attr, 104);
     let core_relo_cnt = half(attr, 116);
-    if bpf_verifier::ends_in_half(insns) {
-        return Err(refuse(Errno::EINVAL, "invalid bpf_ld_imm64 insn"));
-    }
-    if fd_array_cnt != 0 {
-        return Err(refuse(
-            Errno::EINVAL,
-            "paludarium: fd_array_cnt is not verified yet",
-        ));
-    }
     if signature != 0 {
-        return Err(refuse(
+        return refuse(
             Errno::EINVAL,
             "paludarium: signed programs are not verified yet",
-        ));
+        );
     }
     if func_info_cnt != 0 || line_info_cnt != 0 || core_relo_cnt != 0 {
-        return Err(refuse(not_an_object(c, prog_btf_fd), ""));
+        return refuse(not_an_object(c, prog_btf_fd), "");
     }
     Ok(())
 }

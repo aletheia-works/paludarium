@@ -873,11 +873,19 @@ verified.
   only a privileged loader's rules (pointers may leak, the stack may be
   read before it is written, no Spectre sanitizing), so a loader without
   `CAP_PERFMON` gets `EPERM` once the type is known. With no BTF objects
-  or keys here, func and line info, CO-RE relocations, `fd_array_cnt` and
-  a signature are refused. An index in `fd_array` is master's unsigned
-  one, where 7.0 reads before the array for a negative index. The log has
-  no trace of each instruction or state, which Linux writes at levels 1 and 2, and master's diagnostics
-  after an error are not written, so its size (`log_true_size`) is
+  or keys here, func and line info, CO-RE relocations and a signature
+  are refused, and an `fd_array` holds maps alone. `fd_array` follows
+  master where the test machines' 7.0 differs: an index is unsigned (7.0
+  reads before the array for a negative one); with `fd_array_cnt`, a
+  count without an array is `EINVAL` ("fd_array_cnt %u without fd_array
+  is invalid", `EFAULT` in 7.0), one above 4096 `E2BIG` ("fd_array has
+  too many entries (%u, max %u)"; 7.0 takes up to `U32_MAX / 4` and reads
+  them), and an index at or past the count `EINVAL` ("fd_idx %u out of
+  bounds, fd_array_cnt %u"; 7.0 reads the array there). Master's "fd_idx
+  %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
+  pointing to valid bpf_map") never comes, as there are no BTF objects
+  here. The log has no trace of each instruction or state, which Linux
+  writes at levels 1 and 2, and master's diagnostics after an error are not written, so its size (`log_true_size`) is
   smaller than Linux's. At level 1 Linux writes that trace and takes it
   back once it takes the program, so a log that runs into an unmapped
   page holds the trace's start before the page, where here it holds the

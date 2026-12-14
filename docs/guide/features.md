@@ -7445,7 +7445,11 @@ kernel.
   `BPF_PSEUDO_MAP_IDX_VALUE`): the descriptor there is read as the
   instruction names it and checked as above, with no `fd_array` `EPROTO`
   ("fd_idx without fd_array is invalid") and one that cannot be read
-  `EFAULT`. It may call
+  `EFAULT`. With `fd_array_cnt` the array is read whole as the load
+  starts, before the instructions, and every map in it is the program's
+  whether or not an instruction names it; an entry of no map is "fd %d
+  is not pointing to valid bpf_map or btf" (`EBADF` or `EINVAL`), and one
+  that cannot be read `EFAULT`. It may call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
   with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to

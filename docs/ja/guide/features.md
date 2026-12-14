@@ -6270,7 +6270,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じ二つの読み込みは、読み込み手の `fd_array` の添字でもマップを名指せます
   （`BPF_PSEUDO_MAP_IDX`、`BPF_PSEUDO_MAP_IDX_VALUE`）。そこのディスクリプタは命令が名指すたびに
   読み、上と同じく確かめます。`fd_array` がなければ `EPROTO`（"fd_idx without fd_array is
-  invalid"）、読めなければ `EFAULT` です。呼べるのは
+  invalid"）、読めなければ `EFAULT` です。`fd_array_cnt` があれば、配列は読み込みの始めに
+  命令より先にまとめて読み、そこのマップはどれも、命令が名指さなくてもプログラムのものに
+  なります。マップでない要素は "fd %d is not pointing to valid bpf_map or btf"（`EBADF` か
+  `EINVAL`）、読めない要素は `EFAULT` です。呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
   （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。

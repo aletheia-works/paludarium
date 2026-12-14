@@ -601,9 +601,17 @@ impl PageCaches {
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             kept.retain(|(_, place, _)| place.strong_count() != 0);
+            // No `Arc` may be dropped under this lock. The last reference to
+            // a view ends its mount namespace, whose end hook
+            // (`namespace_ended`) lists the places again and takes this
+            // lock on the same thread, which deadlocks. So the view is
+            // taken only for a place still kept, and is moved out. Whether
+            // a view dropped here would be the last depends on another
+            // thread letting go of it in between, so no test reaches it in
+            // a fixed order: keep the place first.
             places.extend(kept.iter().filter_map(|(_, place, whole)| {
-                let whole = whole.as_ref().and_then(Weak::upgrade);
-                Some((place.upgrade()?, Opened::Kept(whole)))
+                let place = place.upgrade()?;
+                Some((place, Opened::Kept(whole.as_ref().and_then(Weak::upgrade))))
             }));
         }
         // `renamed` moves a place it sees twice twice.

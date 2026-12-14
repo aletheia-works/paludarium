@@ -3204,7 +3204,8 @@ pub(crate) struct PidFd {
     flags: AtomicU32,
 }
 impl PidFd {
-    /// A close-on-exec pidfd of process `pid` (ESRCH when it is gone), as
+    /// A close-on-exec pidfd of process `pid` (`ESRCH` when it is gone,
+    /// `ENOENT` for a thread that does not lead its process), as
     /// the kernel's `pidfd_prepare` makes for `SCM_PIDFD` and
     /// `SO_PEERPIDFD`.
     pub(crate) fn of(processes: &Arc<Processes>, pid: u32) -> Result<Arc<Self>, Errno> {
@@ -3269,8 +3270,9 @@ impl PidFd {
     pub(crate) fn inode(&self) -> u64 {
         self.task.serial
     }
-    /// Its process's ID while that is in use from when the pidfd was made;
-    /// then 0, which no task has, so that what it names is gone.
+    /// The ID it names (its process's, or with `PIDFD_THREAD` its thread's)
+    /// while that is in use from when the pidfd was made; then 0, which no
+    /// task has, so that what it names is gone.
     pub(crate) fn target(&self) -> u32 {
         if self.processes.refers(self.task) {
             self.task.id
@@ -5560,7 +5562,8 @@ impl Kernel {
     /// `pidfd_send_signal(pidfd, sig, info, flags)`, as Linux's
     /// `do_pidfd_send_signal`. `PIDFD_SELF_THREAD` (-10000) names the
     /// calling thread, `PIDFD_SELF_THREAD_GROUP` (-10001) its process, and
-    /// any other number must be a pidfd (`EBADF`), which names its process.
+    /// any other number must be a pidfd (`EBADF`), which names its process,
+    /// or with `PIDFD_THREAD` its thread, which is then its default scope.
     /// One scope flag may take the place of that scope (`EINVAL` for an
     /// unknown flag or more than one): `PIDFD_SIGNAL_THREAD` sends to the
     /// thread the ID names, as `tkill` (`SI_TKILL`), `PIDFD_SIGNAL_THREAD_GROUP`

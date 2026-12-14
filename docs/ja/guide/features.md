@@ -7115,9 +7115,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `pidfd_open` の pidfd の `fstat` は、pidfs と同じくモード 0700 で、ファイルの種類を
   示しません。inode は、pidfs が `struct pid` ごとに一度だけ番号を付けるのと同じく、指すタスク
   （そのプロセス、`PIDFD_THREAD` ならそのスレッド）の ID を配るたびに別のものです。`fstatfs` は
-  pidfs（`PID_FS_MAGIC`）を返します。pidfd は、そのプロセスが終わると読めるようになり（回収されると
-  切断も示します。自動で回収された子では両方を同時に示します）、`epoll` で待てます。ノンブロッキングの pidfd での
-  `waitid(P_PIDFD)` は `EAGAIN` を返します。`PIDFD_THREAD`（`F_GETFL` には Linux と同じく
+  pidfs（`PID_FS_MAGIC`）を返します。pidfd は、そのプロセスが終わると読めるようになり
+  （回収されると切断も示します。自動で回収された子では両方を同時に示します）、`epoll` で
+  待てます。ノンブロッキングの pidfd での `waitid(P_PIDFD)` は `EAGAIN` を返します。`PIDFD_THREAD`（`F_GETFL` には Linux と同じく
   `O_EXCL` として表れます）を付けると、`pidfd_open` はどのスレッドも受け付け、その pidfd は
   そのスレッドだけを指します。付けなければ、プロセスの先頭でないスレッドは `ENOENT` です。
   そのようなスレッドの pidfd は、スレッドが終わるとすぐに読めるようになり切断も示します。

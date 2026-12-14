@@ -1696,12 +1696,13 @@ verified.
   no more than a route's MTU under 576 bytes lets in, so there what a
   message from the queue holds and what the error takes of the buffer
   differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or
-  `IPV6_RECVERR`'s message alone: Linux adds its timestamp, and the error packet's own TTL, type of service,
-  `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
-  name's flow information is 0 with `IPV6_FLOWINFO_SEND` too. A
-  transmit stamp brings its time, as Linux's does, but not the packet's
-  own control messages: Linux adds those an IPv4 socket asks for with
-  `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6 one asks for.
+  `IPV6_RECVERR`'s message alone: Linux adds its timestamp, and the error
+  packet's own TTL, type of service, `in_pktinfo` or IPv6 options where
+  the socket asks for them. Its IPv6 name's flow information is 0 with
+  `IPV6_FLOWINFO_SEND` too. A transmit stamp brings its time, as Linux's
+  does, but not the packet's own control messages: Linux adds those an
+  IPv4 socket asks for with `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6
+  one asks for.
 - **Socket options**: `setsockopt` refuses, with `ENOPROTOOPT`, the options
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,

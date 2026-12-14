@@ -200,6 +200,21 @@ class ApiTests(unittest.TestCase):
         self.assertIn("GitHub actions/runs/1: RemoteDisconnected", log.getvalue())
         self.assertNotIn(self.env["GH_TOKEN"], log.getvalue())
 
+    def test_a_connection_lost_on_every_try_is_reported_as_unreachable(self):
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(
+                check.urllib.request,
+                "urlopen",
+                side_effect=http.client.RemoteDisconnected("closed"),
+            ) as urlopen,
+            patch.object(policy.time, "sleep"),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "GitHub unreachable: actions/runs/1"),
+        ):
+            check.github("actions/runs/1")
+        self.assertEqual(urlopen.call_count, len(policy.READ_RETRY_DELAYS) + 1)
+
     def test_a_client_error_is_not_read_again(self):
         error = check.urllib.error.HTTPError("https://example.invalid", 404, "absent", {}, None)
         with (

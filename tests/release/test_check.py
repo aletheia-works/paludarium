@@ -326,6 +326,10 @@ class CheckTests(unittest.TestCase):
             dict(ACTIONS_ID_TOKEN_REQUEST_TOKEN="canary-id-0005-longer", HOME="/home/runner"),
         )
         self.assertEqual(values, ["canary-id-0005-longer", "canary-gh-0004"])
+        self.assertEqual(check.secret_values(dict(GIT_AUTHOR_NAME="A Maintainer")), [])
+        self.assertEqual(
+            check.secret_values(dict(OAUTH_VALUE="canary-oa-0006")), ["canary-oa-0006"]
+        )
         self.assertEqual(
             check.redact(b"a canary-gh-0004b cio" + b"x" * 32, ["canary-gh-0004"]),
             b"a [redacted]b [redacted]",

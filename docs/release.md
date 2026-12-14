@@ -269,7 +269,9 @@ itself.
    (`TAIL_BYTES`) to the job log the same way, with GitHub's workflow
    commands stopped around it. The artifact keeps only those copies; the
    raw `stdout.bin` and `stderr.bin`, which the receipt's digests name,
-   stay on the runner.
+   stay on the runner. The replacement matches a secret only as it is: one
+   a tool prints URL-encoded or escaped, or one shorter than 8 characters,
+   is not hidden, and the artifact is kept for 90 days.
 
 4. **Register the Trusted Publishers.** For each of the twelve crates on
    crates.io and for `@aletheia-works/paludarium-wasm` on npm, register

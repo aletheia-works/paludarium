@@ -34,7 +34,10 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    （名前が token、secret、password、key、auth を表す変数の値）と、形の分かるトークン
    （OIDC の ID トークンのような JWT、npm・crates.io・GitHub のトークン）を `[redacted]`
    に置き換えます。失敗かタイムアウトしたコマンドは、両方の末尾を同じように伏せてジョブのログに出します。
+   ログでは、その出力の前後で GitHub のワークフローコマンドを止めます。
    元の `stdout.bin` と `stderr.bin` はランナーに残し、artifact には入れません。
+   置き換えは秘密をそのままの形でしか見つけないので、ツールが URL エンコードやエスケープをして
+   出した秘密と、8 文字より短い秘密は伏せられません。artifact は 90 日残ります。
 5. **タグ**：すべての公開が成功した後で、最後にタグと GitHub Release を作ります。
    GitHub Release の本文には、マージした release PR の本文のリリースノートを使います。
    ノートが本文に入りきらないとき、Release Please はそれを

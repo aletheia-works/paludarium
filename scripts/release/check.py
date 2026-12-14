@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -24,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # RELEASE_OIDC_CRATES_IO_TOKEN, ACTIONS_ID_TOKEN_REQUEST_TOKEN, NODE_AUTH_TOKEN
 # and the like): such a value of this process's or the child's environment
 # never reaches a log line or a redacted copy of a command's output.
-SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH|_KEY$", re.I)
+# AUTH, but not AUTHOR (GIT_AUTHOR_NAME is no secret).
+SECRET_NAME = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH(?!OR)|_KEY$", re.I
+)
 # A shorter value (setup-node's placeholder is longer) would hide ordinary text.
 SHORTEST_SECRET = 8
 # Tokens a tool gets at run time rather than from its environment: the OIDC
@@ -480,6 +484,14 @@ def github(route):
         return policy.read_with_retries(read, "GitHub " + route)
     except urllib.error.HTTPError as error:
         raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
+    except (
+        urllib.error.URLError,
+        ConnectionError,
+        TimeoutError,
+        http.client.IncompleteRead,
+    ) as error:
+        # As acceptance.GitHubApi says it, once the retries are spent.
+        raise ValueError("GitHub unreachable: " + route) from error
 
 
 def preflight(root):

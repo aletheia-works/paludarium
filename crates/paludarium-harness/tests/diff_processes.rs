@@ -1165,6 +1165,8 @@ mod linux {
         processes_proc_timerslack => ("proc-timerslack", "process", root),
         processes_process_vm => ("process-vm", "process"),
         processes_propagation => ("propagation", "process"),
+        // Makes a network namespace.
+        processes_protocols => ("protocols", "process", root),
         processes_ptrace_stop_exit_code => ("ptrace-stop-exit-code", "process"),
         processes_ptrace_stop_signal => ("ptrace-stop-signal", "process"),
         processes_read_modify_write => ("read-modify-write", "read-modify-write"),

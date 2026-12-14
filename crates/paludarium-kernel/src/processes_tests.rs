@@ -5643,6 +5643,7 @@ mod shm {
                 "sockstat",
                 "dev_mcast",
                 "mcfilter6",
+                "protocols",
                 "sockstat6",
                 "ipv6_route"
             ]

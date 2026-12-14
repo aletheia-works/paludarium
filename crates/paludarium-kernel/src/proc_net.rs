@@ -38,6 +38,7 @@ pub(crate) enum File {
     Sockstat,
     DevMcast,
     Mcfilter6,
+    Protocols,
     Sockstat6,
     Ipv6Route,
 }
@@ -51,7 +52,7 @@ pub(crate) struct Source {
 impl File {
     /// The files, in the order Linux's `proc_readdir_de` lists them: by the
     /// length of their names, then by name.
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Arp,
         Self::Dev,
         Self::Raw,
@@ -74,6 +75,7 @@ impl File {
         Self::Sockstat,
         Self::DevMcast,
         Self::Mcfilter6,
+        Self::Protocols,
         Self::Sockstat6,
         Self::Ipv6Route,
     ];
@@ -101,6 +103,7 @@ impl File {
             Self::Sockstat => b"sockstat",
             Self::DevMcast => b"dev_mcast",
             Self::Mcfilter6 => b"mcfilter6",
+            Self::Protocols => b"protocols",
             Self::Sockstat6 => b"sockstat6",
             Self::Ipv6Route => b"ipv6_route",
         }
@@ -149,6 +152,7 @@ impl File {
             Self::Mcfilter6 => mcfilter6(network),
             Self::Sockstat => sockstat(source, now, false),
             Self::Sockstat6 => sockstat(source, now, true),
+            Self::Protocols => protocols(source, now),
             Self::Ipv6Route => ipv6_route(network, now),
         }
         .into_bytes()
@@ -841,6 +845,187 @@ fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
         others + unix
     )
 }
+/// A protocol `protocols` lists ([`PROTOCOLS`]).
+struct Protocol {
+    name: &'static str,
+    /// Its `obj_size` and `max_header`, as Linux v7.0 for x86-64 is built
+    /// for the CI runners.
+    size: u32,
+    max_header: u32,
+    /// `memory_allocated` (TCP's and UDP's) and `memory_pressure` (TCP's).
+    memory: bool,
+    pressure: bool,
+    /// Whether `proto_register` made it a slab.
+    slab: bool,
+    /// Its methods, in the order the heading names them: `y` for each it
+    /// has.
+    methods: &'static str,
+}
+/// The protocols of the sockets made here, newest first, as
+/// `proto_register` adds them to Linux's list; the others it has (raw,
+/// ping, packet, UDP-Lite, those of modules) are not.
+const PROTOCOLS: [Protocol; 8] = [
+    Protocol {
+        name: "UDPv6",
+        size: UDP6_SOCK,
+        max_header: 0,
+        memory: true,
+        pressure: false,
+        slab: true,
+        methods: "yyynyyynyyyynnyyyn",
+    },
+    Protocol {
+        name: "TCPv6",
+        size: TCP6_SOCK,
+        max_header: MAX_TCP_HEADER,
+        memory: true,
+        pressure: true,
+        slab: true,
+        methods: "yyyyyyyyyyyynyyyyy",
+    },
+    Protocol {
+        name: "UNIX-STREAM",
+        size: UNIX_SOCK,
+        max_header: 0,
+        memory: false,
+        pressure: false,
+        slab: true,
+        methods: "ynnnnnnnnnnnnnnnnn",
+    },
+    Protocol {
+        name: "UNIX",
+        size: UNIX_SOCK,
+        max_header: 0,
+        memory: false,
+        pressure: false,
+        slab: true,
+        methods: "ynnnnnnnnnnnnnnnnn",
+    },
+    Protocol {
+        name: "UDP",
+        size: UDP_SOCK,
+        max_header: 0,
+        memory: true,
+        pressure: false,
+        slab: true,
+        methods: "yyynyyynyyyynnyyyn",
+    },
+    Protocol {
+        name: "TCP",
+        size: TCP_SOCK,
+        max_header: MAX_TCP_HEADER,
+        memory: true,
+        pressure: true,
+        slab: true,
+        methods: "yyyyyyyyyyyynyyyyy",
+    },
+    Protocol {
+        name: "MCTP",
+        size: MCTP_SOCK,
+        max_header: 0,
+        memory: false,
+        pressure: false,
+        slab: false,
+        methods: "ynnnnynnnnnnnnyynn",
+    },
+    Protocol {
+        name: "NETLINK",
+        size: NETLINK_SOCK,
+        max_header: 0,
+        memory: false,
+        pressure: false,
+        slab: false,
+        methods: "nnnnnnnnnnnnnnnnnn",
+    },
+];
+/// `sizeof` the sockets of Linux v7.0 for x86-64, as built for the CI
+/// runners (7.0.0-1020-azure and 7.0.0-1018-aws give the same), and its
+/// `MAX_TCP_HEADER`.
+const TCP_SOCK: u32 = 2432;
+const TCP6_SOCK: u32 = 2560;
+const UDP_SOCK: u32 = 1344;
+const UDP6_SOCK: u32 = 1472;
+const UNIX_SOCK: u32 = 1152;
+const NETLINK_SOCK: u32 = 1120;
+const MCTP_SOCK: u32 = 872;
+const MAX_TCP_HEADER: u32 = 320;
+/// `protocols`, as Linux v7.0's `proto_seq_show` prints it: of each
+/// protocol of the sockets made here, how many of the namespace's are in
+/// use (`sock_prot_inuse_get`), which for TCP and UDP is those in their
+/// tables, as `sockstat` counts them. No socket here takes memory of its
+/// protocol's, so TCP's and UDP's `memory` is 0, and TCP is never under
+/// memory pressure. Every protocol is the kernel's own, as on the CI
+/// runners.
+fn protocols(source: &Source, now: Option<u64>) -> String {
+    const SOCK_STREAM: u8 = 1;
+    let entries = source
+        .network
+        .as_ref()
+        .map_or_else(Vec::new, |network| network.diag(now));
+    let inuse = |udp: bool, v6: bool| {
+        entries
+            .iter()
+            .filter(|e| e.udp == udp && e.v6 == v6 && e.full.is_some())
+            .filter(|e| udp || e.table != Table::Bound)
+            .count()
+    };
+    let unix = source
+        .unix
+        .as_ref()
+        .map_or_else(Vec::new, |names| names.sockets());
+    let streams = unix
+        .iter()
+        .filter(|socket| socket.shown().kind == SOCK_STREAM)
+        .count();
+    let mut out = format!(
+        "{:<9} {:<4} {:<8} {:<6} {:<5} {:<7} {:<4} {:<10} {}",
+        "protocol",
+        "size",
+        "sockets",
+        "memory",
+        "press",
+        "maxhdr",
+        "slab",
+        "module",
+        "cl co di ac io in de sh ss gs se re bi br ha uh gp em\n"
+    );
+    for protocol in &PROTOCOLS {
+        let sockets = match protocol.name {
+            "TCP" => inuse(false, false),
+            "UDP" => inuse(true, false),
+            "TCPv6" => inuse(false, true),
+            "UDPv6" => inuse(true, true),
+            "UNIX-STREAM" => streams,
+            "UNIX" => unix.len() - streams,
+            "NETLINK" => source
+                .network
+                .as_ref()
+                .map_or(0, |network| network.netlink_sockets()),
+            // `mctp_pf_create` does not count them.
+            _ => 0,
+        };
+        let yes = |yes: bool| if yes { "yes" } else { "no" };
+        let _ = write!(
+            out,
+            "{:<9} {:4} {sockets:6}  {:6}   {:<3} {:6}   {:<3}  {:<10} ",
+            protocol.name,
+            protocol.size,
+            if protocol.memory { 0 } else { -1 },
+            if protocol.pressure { "no" } else { "NI" },
+            protocol.max_header,
+            yes(protocol.slab),
+            "kernel",
+        );
+        let methods: Vec<String> = protocol
+            .methods
+            .chars()
+            .map(|c| format!("{c:>2}"))
+            .collect();
+        out.push_str(&methods.join(" "));
+        out.push('\n');
+    }
+    out
+}
 /// `netlink`, as `netlink_native_seq_show` prints it: the sockets bound, but
 /// for the kernel's own.
 fn netlink(network: Option<&Network>) -> String {
@@ -893,6 +1078,56 @@ mod tests {
             assert_eq!(File::named(file.name()), Some(file));
         }
         assert_eq!(File::named(b"snmp"), None);
+    }
+
+    #[test]
+    fn protocols_lists_those_of_the_sockets_made_here() {
+        let network = Network::isolated(crate::users::first());
+        let text = text(File::Protocols, network);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "protocol  size sockets  memory press maxhdr  slab module     \
+             cl co di ac io in de sh ss gs se re bi br ha uh gp em"
+        );
+        let names: Vec<&str> = lines[1..]
+            .iter()
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "UDPv6",
+                "TCPv6",
+                "UNIX-STREAM",
+                "UNIX",
+                "UDP",
+                "TCP",
+                "MCTP",
+                "NETLINK"
+            ]
+        );
+        // As `proto_seq_printf` prints them, the columns of `%-9s %4u %6d
+        // %6ld   %-3s %6u   %-3s  %-10s ` and each method's `%2c`.
+        let methods = |flags: &str| {
+            let flags: Vec<String> = flags.chars().map(|c| format!(" {c}")).collect();
+            flags.join(" ")
+        };
+        assert_eq!(
+            lines[6],
+            format!(
+                "TCP       {TCP_SOCK:4}      0       0   no  {MAX_TCP_HEADER:6}   yes  kernel     {}",
+                methods("yyyyyyyyyyyynyyyyy")
+            )
+        );
+        assert_eq!(
+            lines[8],
+            format!(
+                "NETLINK   {NETLINK_SOCK:4}      0      -1   NI       0   no   kernel     {}",
+                methods("nnnnnnnnnnnnnnnnnn")
+            )
+        );
+        assert!(text.ends_with('\n'));
     }
 
     #[test]

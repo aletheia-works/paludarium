@@ -1414,6 +1414,36 @@ static void sockstat_show(const char *label, int print, int *tcp_inuse, int *tim
     printf("%s6: fields=%d tcp6=%d udp6=%d udplite6=%d raw6=%d frag6=%d/%ld\n", label, fields6, tcp6, udp6, udplite6,
            raw6, frag6, frag6_mem);
 }
+/* The protocols case: /proc/net/protocols under `label`, its heading, and of
+   each protocol of the sockets made here its name, sockets in use, memory
+   pressure and methods. Its size, largest header, memory and module depend
+   on how the kernel was built, the machine's other sockets and which modules
+   it has loaded, so a line is printed only if they are there. The other protocols
+   Linux has (raw, ping, packet, those of modules) are left out, and so is
+   the order, which is that of their registering. */
+static void protocols_show(const char *label) {
+    static const char *const names[] = {"TCP", "UDP", "TCPv6", "UDPv6", "UNIX", "UNIX-STREAM", "NETLINK", "MCTP"};
+    char text[16384] = {0};
+    FILE *f = fopen("/proc/net/protocols", "r");
+    if (f) {
+        if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
+        fclose(f);
+    }
+    char *line = strtok(text, "\n");
+    printf("%s: heading=%s\n", label, line ? line : "(none)");
+    for (; line; line = strtok(NULL, "\n")) {
+        char name[32], press[8], slab[8], module[32];
+        unsigned size = 0, header = 0;
+        int sockets = 0, rest = 0;
+        long memory = 0;
+        int fields = sscanf(line, "%31s %u %d %ld %7s %u %7s %31s %n", name, &size, &sockets, &memory, press, &header,
+                            slab, module, &rest);
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            if (fields != 8 || strcmp(name, names[i])) continue;
+            printf("%s: %s sockets=%d press=%s slab=%s methods=%s\n", label, name, sockets, press, slab, line + rest);
+        }
+    }
+}
 /* The netlink case: NETLINK_ROUTE's layouts, written out, as musl-gcc has
    no kernel headers. */
 #define NL_AF_NETLINK 16
@@ -51627,6 +51657,53 @@ int main(int argc, char **argv) {
         unlink("f");
         unlink("from");
         if (chdir("/") || rmdir(dir)) return 89;
+        return 0;
+    }
+    if (!strcmp(mode, "protocols")) {
+        /* /proc/net/protocols of a new network namespace, as Linux v7.0
+           prints it: of each protocol, its sockets of the namespace in use
+           (sock_prot_inuse_get), which for TCP and UDP is those in their
+           tables, for AF_UNIX every one of its type, and for netlink every
+           one made by a process. A pair made before the namespace is the
+           old one's. */
+        int before[2];
+        socketpair(AF_UNIX, SOCK_DGRAM, 0, before);
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int u = socket(AF_INET, SOCK_DGRAM, 0);
+            printf("lo-up=%ld\n", netns_lo(u, SIOCSIFFLAGS, "lo", IFF_UP));
+            protocols_show("empty");
+            int streams[2], datagrams[2], packets[2];
+            int pairs = socketpair(AF_UNIX, SOCK_STREAM, 0, streams) | socketpair(AF_UNIX, SOCK_DGRAM, 0, datagrams) |
+                        socketpair(AF_UNIX, SOCK_SEQPACKET, 0, packets);
+            int netlink = socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE);
+            int unbound6 = socket(AF_INET6, SOCK_STREAM, 0);
+            int udp = socket(AF_INET, SOCK_DGRAM, 0), udp6 = socket(AF_INET6, SOCK_DGRAM, 0);
+            struct sockaddr_in any4 = netns_v4("127.0.0.1", 0);
+            struct sockaddr_in6 any6 = {.sin6_family = AF_INET6};
+            int bound = bind(udp, (void *)&any4, sizeof any4) | bind(udp6, (void *)&any6, sizeof any6);
+            int listener = socket(AF_INET, SOCK_STREAM, 0);
+            bound |= bind(listener, (void *)&any4, sizeof any4) | listen(listener, 4);
+            printf("made: pairs=%d netlink=%d tcp6=%d bound=%d\n", pairs, netlink >= 0, unbound6 >= 0, bound);
+            protocols_show("made");
+            /* Both ends: an AF_UNIX socket stays in use on Linux until the
+               other end of its pair lets go of it too. */
+            close(streams[0]);
+            close(streams[1]);
+            close(datagrams[0]);
+            close(datagrams[1]);
+            close(netlink);
+            close(udp6);
+            close(listener);
+            protocols_show("closed");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return 0;
     }
     if (!strcmp(mode, "sockstat")) {

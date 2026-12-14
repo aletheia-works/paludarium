@@ -391,10 +391,10 @@ pub(crate) struct Network {
     pub(crate) mctp: crate::mctp::Endpoints,
     /// Its TCP and UDP sockets, oldest first, which `sock_diag` lists.
     sockets: Mutex<Vec<Weak<InetSocket>>>,
-    /// Its sockets of the other families that have no list of their own
-    /// of every socket made (netlink and MCTP), for `sockstat`'s count of
-    /// the namespace's sockets (`sock_inuse_get`). AF_UNIX's are its
-    /// [`crate::unix::Names`]'.
+    /// Its netlink and MCTP sockets, which no other list here holds all
+    /// of, for the count of the namespace's sockets (`sock_inuse_get`) and
+    /// of its netlink ones. Its AF_UNIX sockets are in its
+    /// [`crate::unix::Names`].
     made: Mutex<Vec<Weak<dyn FileHandle>>>,
     /// The user namespace that owns its network namespace, whose
     /// `CAP_NET_ADMIN` changes it; none for the first one's.
@@ -7058,6 +7058,18 @@ impl Network {
             made.iter().filter_map(Weak::upgrade).collect()
         };
         (sockets.len() + made.len(), tcp)
+    }
+    /// How many of its netlink sockets are open, as `netlink_create` counts
+    /// them (`sock_prot_inuse_add`), the kernel's own not among them.
+    pub(crate) fn netlink_sockets(&self) -> usize {
+        let made: Vec<Arc<dyn FileHandle>> = {
+            let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+            made.retain(|socket| socket.strong_count() > 0);
+            made.iter().filter_map(Weak::upgrade).collect()
+        };
+        made.iter()
+            .filter(|socket| crate::netlink::of(socket).is_some())
+            .count()
     }
 }
 impl InetSocket {

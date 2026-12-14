@@ -6280,6 +6280,14 @@ kernel.
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
     both versions. What they leave out is in the
     [limitations](./limitations).
+  - `protocols` (`proto_seq_show`), as Linux v7.0 prints it, lists the
+    protocols of the sockets made here (TCP, UDP, TCPv6, UDPv6, UNIX,
+    UNIX-STREAM, NETLINK and MCTP) with their methods, and how many of the
+    namespace's sockets of each are in use (`sock_prot_inuse_get`): of TCP
+    and UDP those in their tables, as `sockstat` counts them; of AF_UNIX
+    every one, a stream one under UNIX-STREAM and the others under UNIX; of
+    netlink every one a process made; of MCTP none, as Linux does not count
+    them. What it leaves out is in the [limitations](./limitations).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the

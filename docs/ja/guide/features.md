@@ -5290,6 +5290,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     表にある TCP と UDP のソケット（`sock_prot_inuse_get`。TCP は listen か接続を始めてから、閉じるか
     `TIME_WAIT` で保たれるまで、UDP はポートがある間）、`TIME_WAIT` で保たれる接続（`tw`、両方の
     バージョンのもの）を示します。足りないものは [制限](./limitations) にあります。
+  - `protocols`（`proto_seq_show`）は、Linux v7.0 と同じ形で、ここで作るソケットのプロトコル（TCP、UDP、
+    TCPv6、UDPv6、UNIX、UNIX-STREAM、NETLINK、MCTP）を、メソッドと、それぞれの名前空間のソケットのうち
+    使われているものの数（`sock_prot_inuse_get`）とともに並べます。TCP と UDP は `sockstat` と同じく表にある
+    もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX）、netlink はプロセスが作ったすべて、
+    MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの

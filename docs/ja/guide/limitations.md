@@ -162,11 +162,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   数えます。それも、すぐに出るものだけで、ARP と近隣探索がタイマーでもう一度送る要求や、TCP の
   セグメントは数えません。
 - **`/proc/net` の一部**：あるのは `anycast6`、`arp`、`dev`、`dev_mcast`、`if_inet6`、`igmp`、`igmp6`、
-  `ipv6_route`、`mcfilter`、`mcfilter6`、`route`、`sockstat`、`sockstat6` と、ソケットのファイル（[機能](./features) を参照）だけです。
+  `ipv6_route`、`mcfilter`、`mcfilter6`、`protocols`、`route`、`sockstat`、`sockstat6` と、ソケットのファイル（[機能](./features) を参照）だけです。
   `snmp` などは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
   ものを数えます。TCP の `orphan` と `mem`、UDP の `mem`、`UDPLITE`、`RAW`、`FRAG` の行と、`sockstat6` のそれらは 0 です。
   ここには、終わる途中で孤立するソケットも、プロトコルのメモリを使うソケットも、raw や UDP-Lite のソケットもなく、
   組み立てを待つフラグメントもありません。Linux master には `UDPLITE` の行がありませんが、差分テストが比べる v7.0 に従います。
+  `protocols` に並ぶのは、ここで作るソケットのプロトコルだけで、Linux が登録する順です。ほかのもの（raw、ping、packet、
+  UDP-Lite、モジュールのもの）はありません。`size` と `maxhdr` は、ホストのカーネルによらず、CI のランナー向けに
+  ビルドした x86-64 の Linux v7.0 のもの（Ubuntu の 7.0.0-1020-azure と 7.0.0-1018-aws で同じ）です。プロトコルのメモリを使うソケットがないので、TCP と UDP の `memory`
+  は 0 で、TCP がメモリ不足になることもありません。`module` は、MCTP を組み込んでいる
+  そのランナーと同じく、すべて `kernel` です。Linux では、ペアの AF_UNIX ソケットは、もう一方の端も閉じるまで
+  `sockstat` の `used` と `protocols` で使われているものとして数えられますが、ここでは閉じたときに数えなくなります。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` もありませんが、Linux v7.0 にはどちらもあります。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
   デバイスのグループが対応づくアドレスだけで、グローバルなものはありません。Linux master にある、

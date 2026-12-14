@@ -2872,17 +2872,17 @@ const SO_TIMESTAMPING: u32 = 37;
 const SO_TIMESTAMPING_NEW: u32 = 65;
 /// `SO_TIMESTAMPING`'s flags, as Linux's `SOF_TIMESTAMPING_*`.
 const SOF_TX_HARDWARE: u32 = 1;
-const SOF_TX_SOFTWARE: u32 = 1 << 1;
+pub(crate) const SOF_TX_SOFTWARE: u32 = 1 << 1;
 const SOF_RX_SOFTWARE: u32 = 1 << 3;
 const SOF_SOFTWARE: u32 = 1 << 4;
 const SOF_OPT_ID: u32 = 1 << 7;
-const SOF_TX_SCHED: u32 = 1 << 8;
-const SOF_TX_ACK: u32 = 1 << 9;
+pub(crate) const SOF_TX_SCHED: u32 = 1 << 8;
+pub(crate) const SOF_TX_ACK: u32 = 1 << 9;
 const SOF_OPT_CMSG: u32 = 1 << 10;
 const SOF_OPT_TSONLY: u32 = 1 << 11;
 const SOF_OPT_STATS: u32 = 1 << 12;
 const SOF_BIND_PHC: u32 = 1 << 15;
-const SOF_OPT_ID_TCP: u32 = 1 << 16;
+pub(crate) const SOF_OPT_ID_TCP: u32 = 1 << 16;
 const SOF_OPT_RX_FILTER: u32 = 1 << 17;
 const SOF_TX_COMPLETION: u32 = 1 << 18;
 /// Every flag Linux knows, up to `SOF_TIMESTAMPING_TX_COMPLETION`.

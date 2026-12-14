@@ -31,9 +31,10 @@
    push, pop and peek, and the helpers their types refuse; a lookup in a
    map of maps, whose result is a map once it is checked for null; a
    map's own struct, read where every kernel lays it out alike, past it,
-   below it and written; a map and its value by index in fd_array
-   (without fd_array_cnt), with an index of no map, no fd_array, and one
-   that cannot be read; and the bounds and access (BPF_F_RDONLY_PROG,
+   below it and written; a map and its value by index in fd_array, with
+   an index of no map, no fd_array, and one that cannot be read, and
+   with fd_array_cnt, binding maps no instruction names, an entry of no
+   map and one that cannot be read; and the bounds and access (BPF_F_RDONLY_PROG,
    BPF_F_WRONLY_PROG) of a value. Rows of refusals whose log 7.0 and
    master print differently give the errno alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
@@ -775,8 +776,8 @@ static int case_maps(void) {
     LOAD_MAPS("hash struct read below it", LD_MAP(1, hash), LDX_DW(0, 1, -8), EXIT());
     LOAD_MAPS("map struct written", LD_MAP(1, array), ST_DW(1, 0, 0), MOV(0, 0), EXIT());
 
-    /* Maps named by their index in fd_array, with no fd_array_cnt, whose
-       descriptor 7.0 and master both read as each instruction names it. */
+    /* Maps named by their index in fd_array. With no fd_array_cnt 7.0
+       and master both read the descriptor as each instruction names it. */
     {
         int fds[] = {null, array, hash};
 #define FDS(name, fd_array_at, ...)                             \
@@ -796,6 +797,24 @@ static int case_maps(void) {
         FDS("index of no map", fds, LD_IDX(1, 0), MOV(0, 0), EXIT());
         FDS("index without fd_array", 0, LD_IDX(1, 1), MOV(0, 0), EXIT());
         FDS("index where fd_array cannot be read", 8, LD_IDX(1, 0), MOV(0, 0), EXIT());
+        /* With fd_array_cnt every entry is bound as the load starts. Only
+           rows 7.0 and master agree on: master refuses a count without an
+           array, one past 4096 and an index past the count where 7.0
+           reads on. */
+#define CNT(name, fd_array_at, cnt, ...)                        \
+    do {                                                        \
+        struct insn insns[] = {__VA_ARGS__};                    \
+        struct prog_attr p = attr(insns, COUNT(insns));         \
+        p.fd_array = (uint64_t)(uintptr_t)(fd_array_at);        \
+        p.fd_array_cnt = (cnt);                                 \
+        run(name, p);                                           \
+    } while (0)
+        CNT("lookup by index with fd_array_cnt", fds + 1, 2, ST_W(10, -4, 0), LD_IDX(1, 0),
+            MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0), EXIT());
+        CNT("fd_array_cnt with maps no instruction names", fds + 1, 2, MOV(0, 0), EXIT());
+        CNT("fd_array_cnt with no map", fds, 2, MOV(0, 0), EXIT());
+        CNT("fd_array_cnt where fd_array cannot be read", 8, 1, MOV(0, 0), EXIT());
+#undef CNT
 #undef LD_IDX_VALUE
 #undef LD_IDX
 #undef FDS

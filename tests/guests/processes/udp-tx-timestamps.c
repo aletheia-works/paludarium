@@ -24,6 +24,7 @@
 
 #ifndef SCM_TS_OPT_ID
 #define SCM_TS_OPT_ID 81
+#endif
 
 /* <linux/errqueue.h>'s and <linux/net_tstamp.h>'s, which the guests'
    headers do not have: the same values as Linux's uapi headers
@@ -45,7 +46,6 @@ struct sock_extended_err {
 #define SOF_TIMESTAMPING_OPT_TSONLY (1 << 11)
 #ifndef SO_TIMESTAMPING
 #define SO_TIMESTAMPING 37
-#endif
 #endif
 
 static long result(long r) { return r < 0 ? -errno : r; }

@@ -21243,6 +21243,51 @@ mod mapping_names {
         let below = path(&f, 8, b"below");
         assert_eq!(f.ret(83, &[below, 0o755]), 0);
         assert_eq!(stat(&mut f, b"below/.."), enoent);
+        // A `..` a symbolic link's target takes is refused the same way;
+        // an absolute target leads out, and on as any path from the root.
+        let symlink = |f: &mut Fixture, target: &[u8], name: &[u8]| {
+            let (target, name) = (path(f, 12, target), path(f, 13, name));
+            assert_eq!(f.ret(88, &[target, name]), 0);
+        };
+        symlink(&mut f, b"below/..", b"up");
+        assert_eq!(stat(&mut f, b"up/."), enoent);
+        symlink(&mut f, b"/other", b"out");
+        assert_eq!(stat(&mut f, b"out/sub/file"), 0);
+        assert_eq!(stat(&mut f, b"out/.."), 0);
+        // What is opened from it is out of the mount too, named "/"
+        // (`d_path`); one opened through the absolute link is not.
+        assert_eq!(link(&mut f, own, format!("fd/{fd}").as_bytes()), b"/");
+        let dot = path(&f, 10, b".");
+        let here = f.ret(2, &[dot, 0o200000, 0]);
+        assert!(here < 1 << 32, "{here:#x}");
+        assert_eq!(link(&mut f, own, format!("fd/{here}").as_bytes()), b"/");
+        let through = path(&f, 10, b"out/sub/file");
+        let through = f.ret(2, &[through, 0, 0]);
+        assert!(through < 1 << 32, "{through:#x}");
+        assert_eq!(
+            link(&mut f, own, format!("fd/{through}").as_bytes()),
+            b"/other/sub/file"
+        );
+        // `fchdir` to it from elsewhere leaves the mount again.
+        assert_eq!(f.ret(80, &[path(&f, 10, b"/")]), 0);
+        assert_eq!(getcwd(&mut f), b"/\0");
+        assert_eq!(f.ret(81, &[here]), 0);
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/");
+        assert_eq!(stat(&mut f, b"file"), 0);
+        assert_eq!(stat(&mut f, b".."), enoent);
+        // The same directory opened through the absolute link is on the
+        // machine's root mount, so `fchdir` to it is not out of any mount,
+        // though its path is the working directory's.
+        let linked = path(&f, 10, b"out/sub");
+        let linked = f.ret(2, &[linked, 0o200000, 0]);
+        assert!(linked < 1 << 32, "{linked:#x}");
+        assert_eq!(f.ret(81, &[linked]), 0);
+        assert_eq!(getcwd(&mut f), b"/other/sub\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/other/sub");
+        assert_eq!(stat(&mut f, b".."), 0);
+        assert_eq!(f.ret(81, &[here]), 0);
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
         // Moved on outside it, it stays unreachable; back under it, it is
         // at the bind mount again.
         rename(&mut f, b"/other/sub", b"/other/moved");
@@ -22333,5 +22378,117 @@ mod transmit_stamps {
         let recverr = &messages[0].2;
         assert_eq!(extended(recverr), (42, 4, 0, 0, 2));
         assert_eq!(&recverr[20..24], &[127, 0, 0, 1]);
+    }
+
+    /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
+    /// is `flags`, and the server's accepted socket.
+    fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(NAME), &name).unwrap();
+        assert_eq!(f.ret(49, &[l, NAME, 16]), 0);
+        f.mem
+            .write(GuestAddr(NAME + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, NAME, NAME + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, NAME, 16]), 0);
+        let c = f.ret(43, &[l, 0, 0]);
+        assert!((c as i64) >= 0);
+        if flags != 0 {
+            set(f, b, flags);
+        }
+        (b, c)
+    }
+
+    /// The kinds and keys of the stamps on `fd`'s error queue, and the
+    /// lengths of what each holds, till it is empty.
+    fn stamps(f: &mut Fixture, fd: u64) -> Vec<(u32, u32, u64)> {
+        let mut all = Vec::new();
+        loop {
+            let (got, _, _, messages, _) = read_error(f, fd);
+            if got as i64 == -11 {
+                return all;
+            }
+            let recverr = &messages.last().unwrap().2;
+            let (errno, origin, info, key, _) = extended(recverr);
+            assert_eq!((errno, origin), (42, 4));
+            all.push((info, key, got));
+        }
+    }
+
+    #[test]
+    fn a_tcp_write_is_stamped_as_its_last_byte_goes_and_is_acknowledged() {
+        let mut f = fixture();
+        // SOF_TIMESTAMPING_TX_ACK.
+        let flags = TX_SCHED | TX_SOFTWARE | (1 << 9) | OPT_ID | TSONLY;
+        let (b, _) = connected(&mut f, flags);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        assert_eq!(stamps(&mut f, b), [(1, 3, 0), (0, 3, 0), (2, 3, 0)]);
+        assert_eq!(f.ret(1, &[b, BUF, 3]), 3);
+        assert_eq!(stamps(&mut f, b), [(1, 6, 0), (0, 6, 0), (2, 6, 0)]);
+    }
+
+    #[test]
+    fn a_tcp_stamp_holds_the_packet_or_as_acknowledged_its_data() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, TX_SOFTWARE | (1 << 9) | SOFTWARE);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (got, namelen, _, messages, data) = read_error(&mut f, b);
+        // Ethernet, IPv4 and TCP with its timestamps, then the data.
+        assert_eq!((got, namelen), (14 + 20 + 32 + 4, 0));
+        assert_eq!(&data[12..14], [8, 0]);
+        assert_eq!(data[23], 6);
+        assert_eq!(&data[66..], b"four");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(extended(&messages[1].2).2, 0);
+        let (got, _, _, messages, data) = read_error(&mut f, b);
+        assert_eq!((got, data.as_slice()), (4, &b"four"[..]));
+        let (_, _, info, _, family) = extended(&messages[1].2);
+        assert_eq!((info, family), (2, 0));
+        assert_eq!(read_error(&mut f, b).0 as i64, -11);
+    }
+
+    /// A packet's header takes the socket's TTL and TOS as it goes, not as
+    /// its first stamp was asked for (`ip_queue_xmit`).
+    #[test]
+    fn a_tcp_stamp_s_header_has_the_socket_s_ttl_and_tos_as_it_went() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, TX_SOFTWARE | SOFTWARE);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (_, _, _, _, data) = read_error(&mut f, b);
+        assert_eq!((data[15], data[22]), (0, 64));
+        // IP_TTL 9 and IP_TOS 0x10.
+        for (name, value) in [(2u64, 9u32), (1, 0x10)] {
+            f.mem
+                .write(GuestAddr(DATA + 0x80), &value.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, &[b, 0, name, DATA + 0x80, 4]), 0);
+        }
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (_, _, _, _, data) = read_error(&mut f, b);
+        assert_eq!((data[15], data[22]), (0x10, 9));
+    }
+
+    #[test]
+    fn a_tcp_send_s_control_message_asks_for_its_stamps() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, OPT_ID | TSONLY);
+        assert_eq!(send(&mut f, b, NAME, &cmsg(37, TX_SOFTWARE)), 4);
+        assert_eq!(stamps(&mut f, b), [(0, 3, 0)]);
+        assert_eq!(send(&mut f, b, NAME, &[]), 4);
+        assert_eq!(stamps(&mut f, b), []);
+        // A TCP socket takes no key of its own, nor a flag that asks for no
+        // stamp.
+        assert_eq!(send(&mut f, b, NAME, &cmsg(81, 9)) as i64, -22);
+        assert_eq!(send(&mut f, b, NAME, &cmsg(37, SOFTWARE)) as i64, -22);
     }
 }

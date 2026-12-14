@@ -15,7 +15,7 @@ use crate::deadlines::{Due, NEVER};
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::interface::{Flow6, Route6};
-use crate::loopback::segments::Push;
+use crate::loopback::segments::{Ask, Push};
 use crate::loopback::{Binding, Link, Ports};
 use crate::sockets::{Timeout, Timestamps};
 use crate::syscalls::Context;
@@ -97,6 +97,7 @@ const POLLRDHUP: u32 = 0x2000;
 const MSG_OOB: u64 = 0x1;
 const MSG_PEEK: u64 = 0x2;
 const MSG_TRUNC: u64 = 0x20;
+const MSG_EOR: u64 = 0x80;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_WAITALL: u64 = 0x100;
@@ -2489,8 +2490,13 @@ struct State {
     errors: VecDeque<QueuedError>,
     /// The key of the next datagram stamped with
     /// `SOF_TIMESTAMPING_OPT_ID` (`sk_tskey`), which setting that flag
-    /// begins at 0.
+    /// begins at 0; of a TCP socket, the byte its stamps' keys count from,
+    /// `snd_una` or, with `SOF_TIMESTAMPING_OPT_ID_TCP`, `write_seq` as the
+    /// flag was set.
     tskey: u32,
+    /// The transmit stamps its connection has made, until they join the
+    /// error queue ([`InetSocket::collect_stamps`]).
+    transmitted: Option<Arc<Transmitted>>,
     /// What the inbox and the error queue take of `SO_RCVBUF`, as Linux's
     /// `sk_rmem_alloc`.
     rmem: usize,
@@ -3495,7 +3501,9 @@ impl InetSocket {
     /// where that is an ICMP error, and none where the one taken was and
     /// the next is not; while more wait, they are told of again.
     fn take_queued_error(&self) -> Option<QueuedError> {
+        let options = *self.options();
         let mut s = self.lock();
+        Self::collect_stamps(&mut s, &options);
         let error = s.errors.pop_front()?;
         s.rmem -= error.size;
         match s.errors.front().filter(|next| next.icmp()) {
@@ -3509,6 +3517,110 @@ impl InetSocket {
             self.report_error();
         }
         Some(error)
+    }
+    /// Moves the transmit stamps its connection has made to the error
+    /// queue, each where the receive buffer has room for it
+    /// (`__skb_complete_tx_timestamp`, `sock_queue_err_skb`): with
+    /// `SOF_TIMESTAMPING_OPT_TSONLY` none holds bytes or comes from a
+    /// device, and with `SOF_TIMESTAMPING_OPT_ID` a key counts from the
+    /// byte setting it began at.
+    fn collect_stamps(s: &mut State, options: &Options) {
+        let Some(made) = s.transmitted.as_ref().map(|queue| queue.take()) else {
+            return;
+        };
+        let timestamps = options.timestamps;
+        for made in made {
+            let (bytes, device) = if timestamps.stamps_only() {
+                (Vec::new(), 0)
+            } else {
+                (made.bytes, made.device)
+            };
+            let data = if timestamps.numbered() {
+                (made.key as u32).wrapping_sub(s.tskey)
+            } else {
+                0
+            };
+            let error = QueuedError {
+                origin: ErrorOrigin::Timestamping,
+                errno: ENOMSG,
+                kind: 0,
+                code: 0,
+                info: made.kind,
+                data,
+                stamped: made.at,
+                to: made.to,
+                offender: Some(made.from),
+                device,
+                size: crate::skb::truesize(bytes.len()),
+                bytes,
+            };
+            queue_error(s, options, error);
+        }
+    }
+    /// What tells this socket of a transmit stamp its connection made.
+    fn stamp_notify(&self) -> crate::loopback::Notify {
+        let (signals, hub) = (Arc::clone(&self.signals), Arc::clone(&self.hub));
+        Arc::new(move || {
+            signals.send(Reason::Error);
+            hub.changed();
+        })
+    }
+    /// Has `link` make `side`'s transmit stamps, which come to this
+    /// socket, of the packets between its bound address and its peer.
+    fn stamped_by(&self, s: &mut State, options: &Options, (link, side): (&Arc<Link>, usize)) {
+        let (Some(stream), Some(bound)) = (s.stream.as_ref(), s.bound) else {
+            return;
+        };
+        let peer = stream.peer();
+        let queue = Arc::clone(s.transmitted.get_or_insert_with(Arc::default));
+        let (peer, own) = (
+            SocketAddr::new(plain(peer.ip()), peer.port()),
+            SocketAddr::new(plain(bound.ip()), bound.port()),
+        );
+        let way = self.network.way(own.ip(), peer, self.now());
+        let ids = (
+            self.uid.load(Ordering::SeqCst),
+            self.gid.load(Ordering::SeqCst),
+        );
+        let sent = arrival::Sent::new(
+            own,
+            peer,
+            options.type_of_service as u8,
+            None,
+            1,
+            options.priority as u32,
+            ids,
+        );
+        // Its packets leave by the device theirs come in on.
+        let device = match way {
+            arrival::Way::Loopback => ([0; 6], [0; 6], crate::netdev::LOOPBACK_OIF),
+            arrival::Way::Veth {
+                index, src, dst, ..
+            } => (src, dst, index),
+            // Only a datagram's copy comes so.
+            arrival::Way::Looped { index, .. } => ([0; 6], [0; 6], index),
+        };
+        let wscale = arrival::syn_window(options.receive_buffer, way, own.is_ipv4()).2;
+        let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
+        let host = Arc::clone(&self.host);
+        let report = self.stamp_notify();
+        let network = Arc::downgrade(&self.network);
+        link.set_stamper(side, move |stream, link, names| {
+            Arc::new(arrival::Stamping {
+                sent,
+                names,
+                from: side,
+                stream,
+                wscale,
+                link,
+                network,
+                device,
+                id,
+                host,
+                queue,
+                report,
+            }) as Arc<dyn crate::loopback::segments::Stamper>
+        });
     }
     /// Tells of an error (`sk_error_report`).
     fn report_error(&self) {
@@ -3923,7 +4035,7 @@ impl InetSocket {
     }
     /// `write` for the task whose real user and group IDs are `ids`.
     pub(crate) fn write_as(&self, buf: &[u8], ids: (u32, u32)) -> Result<usize, Errno> {
-        self.send(buf, None, Push::default(), ids)
+        self.send(buf, None, (Push::default(), None), ids)
     }
     /// Sends `bytes` as `push` says, the last of them urgent with
     /// `MSG_OOB`: a TCP socket
@@ -3936,16 +4048,26 @@ impl InetSocket {
         &self,
         bytes: &[u8],
         to: Option<SocketAddr>,
-        push: Push,
+        (push, record): (Push, Option<u32>),
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
             return self.send_datagram(bytes, to, ids, &[]);
         }
         self.settle();
-        let (no_delay, cork) = {
-            let options = self.options();
-            (options.no_delay, options.cork)
+        let options = *self.options();
+        let (no_delay, cork) = (options.no_delay, options.cork);
+        // `tcp_tx_timestamp`: the stamps the socket asks for, or a control
+        // message's in place of its record flags.
+        let flags = options.timestamps.flags();
+        let flags = record.map_or(flags, |record| {
+            flags & !crate::sockets::SOF_TX_RECORD | record
+        });
+        let ask = Ask {
+            scheduled: flags & crate::sockets::SOF_TX_SCHED != 0,
+            sent: flags & crate::sockets::SOF_TX_SOFTWARE != 0,
+            acked: flags & crate::sockets::SOF_TX_ACK != 0,
+            keyed: flags & crate::sockets::SOF_TX_RECORD != 0,
         };
         let mut s = self.lock();
         s.note();
@@ -3958,9 +4080,13 @@ impl InetSocket {
         // `SOCKWQ_ASYNC_NOSPACE`.
         let was_open = stream.phase() == Phase::Open;
         if let Some((link, side)) = Self::joined(&s) {
+            if ask.keyed {
+                self.stamped_by(&mut s, &options, (&link, side));
+            }
             let push = Push {
                 no_delay,
                 cork,
+                ask,
                 ..push
             };
             link.sending(side, push);
@@ -6611,7 +6737,8 @@ impl FileHandle for InetSocket {
             return Ok((OUT | (u32::from(ready) * IN) | error | ends, s.received, 0));
         }
         self.settle();
-        let inline = self.options().out_of_band_inline;
+        let options = *self.options();
+        let inline = options.out_of_band_inline;
         let mut s = self.lock();
         // A listener is readable while a connection waits, and no more
         // (`inet_csk_listen_poll`).
@@ -6641,7 +6768,9 @@ impl FileHandle for InetSocket {
         if matches!(read, Some((_, Phase::Failed(_)))) {
             s.note();
         }
-        let error = u32::from(s.error.is_some()) * POLLERR;
+        // `tcp_poll`: a pending error, or one queued.
+        Self::collect_stamps(&mut s, &options);
+        let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
             return Ok((OUT | POLLHUP | error, 0, 0));
         };
@@ -6686,7 +6815,7 @@ impl FileHandle for InetSocket {
             self.uid.load(Ordering::SeqCst),
             self.gid.load(Ordering::SeqCst),
         );
-        self.send(buf, None, Push::default(), ids)
+        self.send(buf, None, (Push::default(), None), ids)
     }
     fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
         Err(Errno::ESPIPE)
@@ -7765,6 +7894,9 @@ fn queue_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
 /// Empties the socket's error queue, giving back what its errors took of
 /// the receive buffer (`skb_errqueue_purge`).
 fn clear_errors(s: &mut State) {
+    if let Some(made) = &s.transmitted {
+        made.take();
+    }
     for error in s.errors.drain(..) {
         s.rmem -= error.size;
     }
@@ -7836,6 +7968,11 @@ fn send_with(
     }
     // TCP ignores the address of a connected socket's send.
     let to = if socket.datagram { to } else { None };
+    let record = if socket.datagram {
+        None
+    } else {
+        stream_control(control)?
+    };
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
     crate::files::write_with(
         c,
@@ -7850,9 +7987,10 @@ fn send_with(
             let push = Push {
                 more: flags & MSG_MORE != 0,
                 urgent: flags & MSG_OOB != 0,
+                end_of_record: flags & MSG_EOR != 0,
                 ..Push::default()
             };
-            socket.send(part, to, push, ids)
+            socket.send(part, to, (push, record), ids)
         },
     )
 }
@@ -7952,6 +8090,34 @@ fn receive(
     }
     received.length = received.count;
     Ok(received)
+}
+
+/// The transmit stamps a TCP socket's connection has made, as its packets
+/// went and were acknowledged, which wait for the socket's error queue.
+#[derive(Default)]
+pub(super) struct Transmitted(Mutex<VecDeque<Made>>);
+impl Transmitted {
+    pub(super) fn push(&self, made: Made) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(made);
+    }
+    fn take(&self) -> VecDeque<Made> {
+        core::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+/// A transmit stamp made: its kind (`ee_info`), the byte it keys, the
+/// bytes it holds, the device it came from (0 for none), the packet's
+/// addresses, and when it was made, in nanoseconds since the epoch.
+pub(super) struct Made {
+    pub(super) kind: u32,
+    pub(super) key: u64,
+    pub(super) bytes: Vec<u8>,
+    pub(super) device: u32,
+    pub(super) from: IpAddr,
+    pub(super) to: SocketAddr,
+    pub(super) at: Option<u64>,
 }
 
 /// The stamps a datagram asks for (`__sock_tx_timestamp`): as it goes to
@@ -8138,6 +8304,49 @@ impl DatagramControl {
     fn ttl(&self, v6: bool) -> Option<u8> {
         if v6 { self.hops } else { self.ttl }
     }
+}
+/// The control buffer of a TCP socket's sendmsg (`sock_cmsg_send`): each
+/// message whole in it (`CMSG_OK`), and of `SOL_SOCKET`'s, each as
+/// [`sock_control`] checks it, `SCM_TS_OPT_ID` refused (`EINVAL`, as
+/// `tcp_sendmsg_locked` makes any error). Gives the flags of an
+/// `SO_TIMESTAMPING` among them, the last one's.
+fn stream_control(control: &[u8]) -> Result<Option<u32>, Errno> {
+    const CMSG_HEADER: usize = 16;
+    let mut record = None;
+    let mut at = 0;
+    while control.len() - at >= CMSG_HEADER {
+        let word =
+            |i: usize| -> [u8; 4] { control[at + i..at + i + 4].try_into().unwrap_or_default() };
+        let cmsg_len = u64::from_le_bytes(control[at..at + 8].try_into().unwrap_or_default());
+        let (level, kind) = (i32::from_le_bytes(word(8)), i32::from_le_bytes(word(12)));
+        let size = usize::try_from(cmsg_len).map_err(|_| Errno::EINVAL)?;
+        if size < CMSG_HEADER || size > control.len() - at {
+            return Err(Errno::EINVAL);
+        }
+        if level == 1 {
+            sock_control(kind, size)?;
+            let data = &control[at + CMSG_HEADER..at + size];
+            match kind {
+                // `SO_TIMESTAMPING`, either form: only the flags that ask
+                // for stamps of what is sent.
+                37 | 65 => {
+                    let flags = u32::from_le_bytes(data.try_into().unwrap_or_default());
+                    if flags & !crate::sockets::SOF_TX_RECORD != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    record = Some(flags);
+                }
+                // `SCM_TS_OPT_ID`: a TCP socket's keys are its bytes.
+                81 => return Err(Errno::EINVAL),
+                _ => {}
+            }
+        }
+        at += size.next_multiple_of(8);
+        if at > control.len() {
+            break;
+        }
+    }
+    Ok(record)
 }
 /// A `SOL_SOCKET` message of a datagram's sendmsg, as `__sock_cmsg_send`
 /// checks it, of `size` bytes: `SO_MARK`, `SO_TIMESTAMPING` (either),
@@ -8334,9 +8543,20 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 .timestamps
                 .set(name as u32, value, unconnected)?;
             // `SOF_TIMESTAMPING_OPT_ID` newly set numbers a datagram
-            // socket's stamps from 0 (`sock_set_timestamping`).
-            if !tcp && !numbered && socket.options().timestamps.numbered() {
-                socket.lock().tskey = 0;
+            // socket's stamps from 0, and a TCP socket's from `snd_una`, or
+            // with `SOF_TIMESTAMPING_OPT_ID_TCP` from `write_seq`
+            // (`sock_set_timestamping`).
+            if !numbered && socket.options().timestamps.numbered() {
+                let mut s = socket.lock();
+                s.tskey = match InetSocket::joined(&s) {
+                    Some((link, side)) if tcp => {
+                        let (una, written) = link.edges(side);
+                        let from_written =
+                            value.cast_unsigned() & crate::sockets::SOF_OPT_ID_TCP != 0;
+                        (if from_written { written } else { una }) as u32
+                    }
+                    _ => 0,
+                };
             }
         }
         (1, 16 | 34 | 76 | 83) => {

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
-use segments::{Counts, Flows, Push, Request, Tap, Verdict};
+use segments::{Counts, Flows, Push, Request, Stamper, Tap, Verdict};
 
 const EADDRINUSE: Errno = Errno(98);
 const ECONNRESET: Errno = Errno(104);
@@ -589,6 +589,28 @@ impl Link {
             make(sender, Weak::clone(&self.this), names)
         });
         self.with_flows(|flows, now| flows.tap(side, tap, now));
+    }
+    /// `side`'s transmit stamps are made by what `make` makes of its
+    /// stream and the connection's names, once.
+    pub(crate) fn set_stamper(
+        &self,
+        side: usize,
+        make: impl FnOnce(Weak<Stream>, Weak<Link>, Names) -> Arc<dyn Stamper>,
+    ) {
+        if self.flows().stamps(side) {
+            return;
+        }
+        let names = *self.names.get_or_init(|| Names::new(&self.host));
+        let stamper = make(
+            Weak::clone(&self.streams[side]),
+            Weak::clone(&self.this),
+            names,
+        );
+        self.flows().set_stamper(side, stamper);
+    }
+    /// `snd_una` and `write_seq` of `side`, in bytes from its first.
+    pub(crate) fn edges(&self, side: usize) -> (u64, u64) {
+        self.flows().edges(side)
     }
     /// `side`'s `TCP_QUICKACK` was set to `value`.
     pub(crate) fn set_quick(&self, side: usize, value: i32) {

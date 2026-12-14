@@ -12,10 +12,14 @@ the version and the head to GITHUB_OUTPUT; publish.yml then publishes that
 head and creates the tag and the GitHub release last, so a version that was
 not published never gets a tag. A failed run is never dispatched again
 (performance is measured once per head); the head then needs a person. The
-one exception is a run of a workflow rerun-unacquired.yml follows whose only
-failures are jobs no hosted runner took: that workflow reruns its failed jobs
-(scripts/ci-rerun.py, at most twice), and this waits for the next attempt,
-within the same time, and judges the latest.
+one exception is a run whose only failures are jobs no hosted runner took
+(scripts/ci-rerun.py's decision, at most twice): its failed jobs are rerun,
+and this waits for the next attempt, within the same time, and judges the
+latest. rerun-unacquired.yml reruns a run of a workflow it follows that a
+person or an app started, such as the CI push run; this reruns every other
+one itself, such as the runs it dispatched, since GitHub starts no
+workflow_run for a run the GITHUB_TOKEN started. Only one of them reruns a
+run, never both.
 
 Publication is by Trusted Publishing only, so every package must already exist
 on its registry. A new package (it needs one publication by hand before its
@@ -68,6 +72,9 @@ NOTES_BRANCH = RELEASE_BRANCH + "--release-notes"
 NOTES_FILE = "release-notes.md"
 TOO_LARGE = "This release is too large to preview in the pull request body."
 RELEASE_BOT = "aletheia-works-bot[bot]"
+# The actor of a run the GITHUB_TOKEN started: its completion starts no
+# workflow_run, so rerun-unacquired.yml never sees it.
+TOKEN_ACTOR = "github-actions[bot]"
 PENDING = "autorelease: pending"
 
 
@@ -136,13 +143,20 @@ class Waiter:
             )
         return self.one(workflow, "workflow_dispatch")
 
-    def rerun_coming(self, run):
-        """Whether rerun-unacquired.yml reruns this completed attempt: its
-        workflow is one it follows and ci-rerun.py's decision, made on the same
-        jobs, annotations and later runs, says so."""
+    def followed(self, run):
+        """Whether rerun-unacquired.yml handles this run: its workflow is one
+        it follows, and the GITHUB_TOKEN did not start the run. Its actor is
+        who started the first attempt; a later attempt that the token reran
+        (as rerun-unacquired.yml itself does) still starts a workflow_run.
+        A run without an actor is taken as the token's."""
         workflow = run["path"].rsplit("/", 1)[-1]
-        if workflow not in ci_rerun.WATCHED.values():
-            return False
+        actor = (run.get("actor") or {}).get("login")
+        return workflow in ci_rerun.WATCHED.values() and actor not in (None, TOKEN_ACTOR)
+
+    def rerun_due(self, run):
+        """Whether this completed attempt is to be rerun: ci-rerun.py's
+        decision, made on the same jobs, annotations and later runs."""
+        workflow = run["path"].rsplit("/", 1)[-1]
         attempt = run.get("run_attempt") or 1
         jobs = acceptance.listing(
             self.api, "actions/runs/{:d}/attempts/{:d}/jobs".format(run["id"], attempt), "jobs"
@@ -166,8 +180,10 @@ class Waiter:
 
     def succeeded(self, run):
         """The run once its latest attempt succeeded. An attempt whose only
-        failures are jobs no runner took waits for the next attempt, within the
-        same deadline; any other failure stops at once."""
+        failures are jobs no runner took is rerun, by rerun-unacquired.yml
+        when it follows the run ([`followed`]) and here otherwise, and this
+        waits for the next attempt, within the same deadline; any other
+        failure stops at once."""
         deadline = self.clock() + COMPLETE_SECONDS
         while True:
             while run["status"] != "completed":
@@ -180,12 +196,20 @@ class Waiter:
             if run["conclusion"] == "success":
                 return run
             policy.require(
-                self.rerun_coming(run),
+                self.rerun_due(run),
                 "{}: run {:d} concluded {}; not dispatched again for this head".format(
                     run["path"], run["id"], run["conclusion"]
                 ),
             )
             attempt = run.get("run_attempt") or 1
+            if not self.followed(run):
+                print(
+                    "{}: run {:d}: rerun-unacquired.yml does not follow it; rerunning here".format(
+                        run["path"], run["id"]
+                    ),
+                    file=sys.stderr,
+                )
+                self.api.post("actions/runs/{:d}/rerun-failed-jobs".format(run["id"]), {})
             appear = min(deadline, self.clock() + APPEAR_SECONDS)
             while (run.get("run_attempt") or 1) == attempt:
                 policy.require(

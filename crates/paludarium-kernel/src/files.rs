@@ -929,12 +929,22 @@ impl Files {
     /// last one or the root left if it is under that one ([`Left`]), as
     /// a walk from there stays on that mount.
     fn change_directory(&self, path: Vec<u8>) {
+        self.change_directory_out(path, None);
+    }
+    /// [`Self::change_directory`], or with `out` given, `fchdir`'s to the
+    /// directory of a descriptor: out of the root of the mount the
+    /// descriptor's own place left, if it did, as Linux's mark follows the
+    /// dentry and not the path. One that did not stays out only under a
+    /// root that left a mount.
+    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>) {
         let home = self.caches.hold(&*self.fs(), &path);
         let root = self.root();
         // Locked as [`Renaming::apply`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        left.cwd = if left.cwd.is_some() && below(&path, &cwd).is_some() {
+        left.cwd = if let Some(Some(out)) = out {
+            Some(out)
+        } else if out.is_none() && left.cwd.is_some() && below(&path, &cwd).is_some() {
             left.cwd.take()
         } else if left.root.is_some() && below(&path, &root).is_some() {
             left.root.clone()
@@ -1659,6 +1669,7 @@ impl Files {
         if p.is_empty() {
             return Err(Errno::ENOENT);
         }
+        crate::page_cache::walking_from_out(None);
         // A name in a directory of a task that is gone, one
         // [`walk_gone`] does not know, is not there (`proc_pident_lookup`),
         // though `..` still leads out of it.
@@ -1672,8 +1683,10 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if p.first() == Some(&b'/') {
-            if left.root.is_some() && disconnected(&p, true) {
-                return Err(Errno::ENOENT);
+            // From a root out of its mount, a link's absolute target starts
+            // there again.
+            if left.root.is_some() {
+                walk_out(&*self.machine_fs(), root, root, &p, true)?;
             }
             if root == b"/" {
                 return Ok(p);
@@ -1700,13 +1713,22 @@ impl Files {
                 walk_gone_or(&cwd, &p, cwd == root, named)?;
             }
             if let Some(out) = &left.cwd {
-                let at_root = cwd == root
-                    && left
-                        .root
-                        .as_ref()
-                        .is_some_and(|root| root.point == out.point);
-                if disconnected(&p, at_root) {
-                    return Err(Errno::ENOENT);
+                if let OutWalk::Leaves(p) = walk_out(&*self.machine_fs(), root, &cwd, &p, false)? {
+                    return self.joined(root, dir, p);
+                }
+                // Below a root that left the same mount, `d_path` reaches
+                // the root first and names the file from it.
+                let from_root = left
+                    .root
+                    .as_ref()
+                    .is_some_and(|left| left.point == out.point)
+                    && below(&cwd, root).is_some();
+                if !from_root {
+                    crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
+                        from: cwd.clone(),
+                        point: out.point.clone(),
+                        root: out.root.clone(),
+                    }));
                 }
             }
             cwd
@@ -1721,15 +1743,25 @@ impl Files {
                 let at = d.shown.as_deref().unwrap_or(&d.path);
                 walk_gone_or(at, &p, at == root, named)?;
             }
-            if d.file.out_of_mount() && disconnected(&p, false) {
-                return Err(Errno::ENOENT);
-            }
+            let left = d.file.left_mount();
             // One opened through a mount of a generated directory goes on
             // from where that mount shows it, through the mount again.
-            d.shown
+            let base = d
+                .shown
                 .clone()
                 .or_else(|| d.file.guest_path_hint())
-                .unwrap_or(d.path)
+                .unwrap_or(d.path);
+            if let Some((point, mount_root)) = left {
+                if let OutWalk::Leaves(p) = walk_out(&*self.machine_fs(), root, &base, &p, false)? {
+                    return self.joined(root, dir, p);
+                }
+                crate::page_cache::walking_from_out(Some(crate::page_cache::OutStart {
+                    from: base.clone(),
+                    point,
+                    root: mount_root,
+                }));
+            }
+            base
         };
         if base.last() != Some(&b'/') {
             base.push(b'/')
@@ -7442,6 +7474,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 c.files.set_cwd_task(Some(end.task));
                 return Ok(0);
             }
+            // The mount the descriptor `fchdir` takes left, if it did.
+            let mut out: Option<Option<Left>> = None;
             let p = if n == 80 {
                 let raw = path(c, a[0])?;
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
@@ -7481,6 +7515,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
+                out = Some(
+                    d.file
+                        .left_mount()
+                        .map(|(point, root)| Left { point, root }),
+                );
                 match d.shown.clone() {
                     Some(shown) => shown,
                     None if d.path.is_empty() || generated(&d.path) => d.path,
@@ -7518,7 +7557,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 held_task(c, &p)
             };
-            c.files.change_directory(p);
+            c.files.change_directory_out(p, out);
             c.files.set_cwd_task(task);
             Ok(0)
         }
@@ -8401,6 +8440,12 @@ impl FileHandle for PathOnly {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
             Shown::Stat(_) => false,
+        }
+    }
+    fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        match &self.file {
+            Shown::File(file) => file.left_mount(),
+            Shown::Stat(_) => None,
         }
     }
     fn file_system(&self) -> Option<u64> {
@@ -11389,21 +11434,79 @@ fn renamed_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<
     };
     under(old, new).or_else(|| exchange.then(|| under(new, old)).flatten())
 }
-/// Whether the walk of `p` goes up with `..` from a directory that left
-/// the root of its mount ([`Left`]), or from one below it, which Linux's
-/// `follow_dotdot` refuses with `ENOENT` (`path_connected`): from any but
-/// the process's root, where `at_root`, as `..` stays there.
-fn disconnected(p: &[u8], at_root: bool) -> bool {
-    let mut depth = 0usize;
-    for name in p.split(|&b| b == b'/') {
-        match name {
-            b"" | b"." => {}
-            b".." if depth == 0 && at_root => {}
-            b".." => return true,
-            _ => depth += 1,
+/// Where a walk of `p` from `from` goes, a directory out of the root of
+/// the mount it was entered through ([`Left`]) or one below it, as far as
+/// `..` is concerned.
+enum OutWalk {
+    /// It stays on that mount, every `..` on the way taken.
+    Stays,
+    /// A symbolic link's absolute target takes it to this path from the
+    /// process's root, where it goes on as any path from there.
+    Leaves(Vec<u8>),
+}
+/// Walks `p` from `from` (paths from the machine's root in `fs`), a
+/// directory out of the root of its mount or one below it, one name at a
+/// time, following the symbolic links on the way: a `..` there is
+/// `ENOENT`, as Linux's `follow_dotdot` finds the parent not under the
+/// mount's root (`path_connected`), but stays at the process's root
+/// `root`. With `root_out`, where the root left its mount, a link's
+/// absolute target starts at the root again; otherwise it leaves. The last
+/// name's own link, which the call may not follow, is not looked at, nor
+/// is a mount on the way.
+fn walk_out(
+    fs: &dyn FileSystem,
+    root: &[u8],
+    from: &[u8],
+    p: &[u8],
+    root_out: bool,
+) -> Result<OutWalk, Errno> {
+    let names = |p: &[u8]| -> Vec<Vec<u8>> {
+        p.split(|&b| b == b'/')
+            .filter(|name| !name.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut queue: std::collections::VecDeque<Vec<u8>> = names(p).into();
+    let mut at = from.to_vec();
+    let mut links = 0;
+    while let Some(name) = queue.pop_front() {
+        match &name[..] {
+            b"." => {}
+            b".." if at == root => {}
+            b".." => return Err(Errno::ENOENT),
+            _ if queue.is_empty() => break,
+            _ => {
+                let next = under(&at, &[b"/", &name[..]].concat());
+                // A walk that fails on the way fails as the call's does.
+                let Ok(stat) = fs.metadata(&next, false) else {
+                    break;
+                };
+                if stat.mode & 0o170000 != 0o120000 {
+                    at = next;
+                    continue;
+                }
+                links += 1;
+                let Some(target) = (links <= 40).then(|| fs.readlink(&next).ok()).flatten() else {
+                    break;
+                };
+                if target.first() == Some(&b'/') {
+                    if !root_out {
+                        let mut path = target;
+                        for name in queue {
+                            path.push(b'/');
+                            path.extend_from_slice(&name);
+                        }
+                        return Ok(OutWalk::Leaves(path));
+                    }
+                    at = root.to_vec();
+                }
+                for name in names(&target).into_iter().rev() {
+                    queue.push_front(name);
+                }
+            }
         }
     }
-    false
+    Ok(OutWalk::Stays)
 }
 /// `path` with `prefix` taken off its front, where `prefix` is `path` or
 /// one of the directories above it.

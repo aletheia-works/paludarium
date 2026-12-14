@@ -3086,7 +3086,12 @@ kernel.
   machine's root after `(unreachable)`; one that a rename through another
   mount moved out of the root of the mount it was entered through is
   `(unreachable)/`, as Linux's walk up from it ends at its file system's
-  root, unless it is under a root that left that mount with it. A child of `fork` keeps the root, a
+  root, unless it is under a root that left that mount with it. A `..`
+  from it or from below it is `ENOENT` (`path_connected`), one a
+  symbolic link's target takes on the way too, but at the root. What is
+  opened from it is out of that mount as well and named `/`, and so is a
+  working directory that `fchdir` enters through a descriptor out of its
+  mount. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
   goes back to the machine's root. `/proc`, `/dev` and the directories in
   them (`/dev/pts`, `/proc/sys`) may be the root, as any directory may on
@@ -7445,7 +7450,11 @@ kernel.
   `BPF_PSEUDO_MAP_IDX_VALUE`): the descriptor there is read as the
   instruction names it and checked as above, with no `fd_array` `EPROTO`
   ("fd_idx without fd_array is invalid") and one that cannot be read
-  `EFAULT`. It may call
+  `EFAULT`. With `fd_array_cnt` the array is read whole as the load
+  starts, before the instructions, and every map in it is the program's
+  whether or not an instruction names it; an entry of no map is "fd %d
+  is not pointing to valid bpf_map or btf" (`EBADF` or `EINVAL`), and one
+  that cannot be read `EFAULT`. It may call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
   with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to
@@ -8343,27 +8352,30 @@ kernel.
   process acts as the init of a PID namespace, as in a container.
 
 - `kill` reaches a process by its PID or by the ID of one of its threads, the
-  caller's process group with 0, another group with `-pgid`, and every
-  process but the first one and the caller with -1, as Linux's
-  `kill_something_info` does. A process that has exited counts until it is
-  reaped. With no process to send to, `kill` gives `ESRCH`, even for an
-  invalid signal; otherwise an invalid signal gives `EINVAL`. A thread may
-  signal another process, as Linux's `check_kill_permission` decides, when its
-  real or effective user ID is the target's real or saved one or it has
-  `CAP_KILL`, and may send `SIGCONT` within its session; otherwise `kill`,
-  `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` give `EPERM`,
-  also for signal 0 and for a zombie. The credentials checked are those of the
-  thread the ID names, and a group succeeds if any member took the signal,
-  while -1 does not report those it may not signal. A signal from `kill` or
-  `pidfd_send_signal` gives its sender's PID in `si_pid` and real user ID in
-  `si_uid`, as `tkill` and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the
-  parent's PID and the real user ID of its thread that exited, which needs
-  the same permission of that thread over the thread that set the signal.
-  For a receiver of another user namespace, the `si_uid` of `kill`,
-  `tkill`, `tgkill` and `pidfd_send_signal` is the ID the sender's
-  namespace shows, read in that namespace again, as Linux's
-  `send_signal_locked` does: a sender whose own ID its namespace does not
-  map yet (before its `uid_map`) gives the overflow ID.
+  caller's process group with 0, another group with `-pgid`, and every process
+  but the first one and the caller with -1, as Linux's `kill_something_info`
+  does. A process that has exited counts until it is reaped. `tkill` and
+  `tgkill` reach a thread of any process, as Linux's `do_send_specific` does,
+  and `tgkill` only one of process `tgid`; an ID not above 0 gives `EINVAL`
+  first. With nothing to send to, `kill`, `tkill`, `tgkill`,
+  `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` give `ESRCH`,
+  even for an invalid signal; otherwise an invalid signal gives `EINVAL`,
+  before the permission. A thread may signal another process, as Linux's
+  `check_kill_permission` decides, when its real or effective user ID is the
+  target's real or saved one or it has `CAP_KILL`, and may send `SIGCONT`
+  within its session; otherwise `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`,
+  `rt_tgsigqueueinfo` and `pidfd_send_signal` give `EPERM`, also for signal 0
+  and for a zombie. The credentials checked are those of the thread the ID
+  names, and a group succeeds if any member took the signal, while -1 does not
+  report those it may not signal. A signal from `kill` or `pidfd_send_signal`
+  gives its sender's PID in `si_pid` and real user ID in `si_uid`, as `tkill`
+  and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the parent's PID and the
+  real user ID of its thread that exited, which needs the same permission of
+  that thread over the thread that set the signal. For a receiver of another
+  user namespace, the `si_uid` of `kill`, `tkill`, `tgkill` and
+  `pidfd_send_signal` is the ID the sender's namespace shows, read in that
+  namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
+  its namespace does not map yet (before its `uid_map`) gives the overflow ID.
 
 - `rt_sigqueueinfo` (behind `sigqueue`) sends a process the caller's siginfo
   as it is, and `rt_tgsigqueueinfo` sends it to one thread, so the signal
@@ -8790,6 +8802,22 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
       `ip6_datagram_support_cmsg`).
     - No device here makes hardware or completion stamps, which number a
       datagram all the same.
+    - A TCP write that asks for stamps marks its last byte, as
+      `tcp_tx_timestamp` marks the last buffer of the write queue, on a
+      connection through the loopback or a veth pair. Its stamps come as
+      the packet that carries that byte goes, each time it goes, and with
+      `SOF_TIMESTAMPING_TX_ACK` as the peer acknowledges the byte
+      (`SCM_TSTAMP_ACK`, `tcp_ack_tstamp`). That one holds the packet's
+      data alone and comes from no device.
+    - A TCP write that joins a buffer not yet sent moves the mark of the
+      write before it to its own last byte, unless that write ended with
+      `MSG_EOR`, which starts a buffer of its own. With `OPT_ID` a TCP
+      stamp's key is the byte's place counted from `snd_una` as the flag
+      was set, or from `write_seq` with `SOF_TIMESTAMPING_OPT_ID_TCP`.
+    - A TCP sendmsg checks its `SOL_SOCKET` control messages as
+      `sock_cmsg_send` does, any error being `EINVAL`
+      (`tcp_sendmsg_locked`). Its `SO_TIMESTAMPING` asks for that write's
+      stamps, and `SCM_TS_OPT_ID` is `EINVAL`.
   - **Copy-outs that fault**: received data is copied out up to the page
     that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that

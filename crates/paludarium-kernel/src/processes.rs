@@ -2434,7 +2434,7 @@ impl Processes {
     }
     /// The process of task `tid`: a process (a zombie too) or a live thread
     /// of one; `None` once it is gone.
-    fn process_of_task(&self, tid: u32) -> Option<u32> {
+    pub(crate) fn process_of_task(&self, tid: u32) -> Option<u32> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         process_of(&entries, tid)
     }
@@ -2562,11 +2562,11 @@ impl Processes {
         }
     }
     /// Linux's `check_kill_permission` of `number` from a thread of `caller`
-    /// to process `pid` through its thread `named`: an invalid signal is left
-    /// for delivery to refuse (EINVAL first), its own process may always be
-    /// signalled, and SIGCONT may also be sent within the session. Then a
-    /// Landlock domain that scopes signals keeps the sender from a thread
-    /// outside it (`hook_task_kill`, `EPERM`).
+    /// to process `pid` through its thread `named`: an invalid signal is
+    /// `EINVAL` before any permission is looked at, its own process may
+    /// always be signalled, and SIGCONT may also be sent within the session.
+    /// Then a Landlock domain that scopes signals keeps the sender from a
+    /// thread outside it (`hook_task_kill`, `EPERM`).
     fn check_kill(
         entries: &BTreeMap<u32, Entry>,
         caller: u32,
@@ -2575,7 +2575,10 @@ impl Processes {
         named: u32,
         number: i32,
     ) -> Result<(), Errno> {
-        if !(0..=64).contains(&number) || pid == caller {
+        if !(0..=64).contains(&number) {
+            return Err(Errno::EINVAL);
+        }
+        if pid == caller {
             return Ok(());
         }
         let entry = entries.get(&pid).ok_or(Errno(3))?;
@@ -2771,8 +2774,9 @@ impl Processes {
         };
         self.send_named(&mut entries, (found, pid), None, signal)
     }
-    /// `rt_tgsigqueueinfo` of `signal` to thread `tid` of process `tgid`.
-    fn queue_thread(
+    /// `rt_tgsigqueueinfo` of `signal` to thread `tid` of process `tgid`,
+    /// as `tkill` and `tgkill` of another process's thread send theirs.
+    pub(crate) fn queue_thread(
         &self,
         caller: u32,
         sender: TaskIds,
@@ -5629,9 +5633,6 @@ impl Kernel {
             }
             Some(signal)
         };
-        if !(0..=64).contains(&number) {
-            return Err(Errno::EINVAL);
-        }
         let sender = thread.state.credentials.task_ids();
         let uid = sender.user.kill_uid(sender.uid);
         let caller = self.process.pid;
@@ -5649,6 +5650,11 @@ impl Kernel {
         } else {
             self.processes.process_of_task(pid).ok_or(Errno(3))?
         };
+        // An invalid signal is `EINVAL` only for a target there, as Linux's
+        // `check_kill_permission` sees it.
+        if !(0..=64).contains(&number) {
+            return Err(Errno::EINVAL);
+        }
         if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() {
             // The thread itself, which may always signal itself.
             let own = self.pid_space(thread.tid).number(caller);

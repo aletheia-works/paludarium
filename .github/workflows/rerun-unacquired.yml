@@ -5,8 +5,11 @@ name: Rerun jobs no runner took
 # only failures, but for CI's ci-ok, which fails because of them,
 # scripts/ci-rerun.py reruns the failed jobs, at most twice; ci-ok keeps
 # failing until they ran. A job that ran a step and failed is never rerun. It
-# follows CI and the quality runs that scripts/release/evidence.py waits for,
-# which waits for these reruns in turn (ci-rerun.py's WATCHED names them).
+# follows CI, Full quality and macOS host and fuzz (ci-rerun.py's WATCHED), but
+# GitHub starts no workflow_run for a run the GITHUB_TOKEN started, so it never
+# sees the quality runs scripts/release/evidence.py dispatches: the evidence
+# reruns those itself, with the same decision, and only waits for the runs
+# this does rerun, such as the CI push run.
 # workflow_run runs this file and the script as they are on main, never a pull
 # request's. Actions are pinned by commit SHA.
 

@@ -49,6 +49,13 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    次の release PR はタグより後のコミットしか数えないため、ここで書き足さないと、
    どのリリースノートにも載りません。
 
+runner が取らなかった job（GitHub の「was not acquired by Runner」の注記つきで、ステップを
+1 つも動かさずに取り消されたもの）だけで落ちた run は、その失敗した job が 2 回まで自動で
+再実行され、証拠はいちばん新しい attempt で判断します。`ci.yml` の push の run と、人が起動した
+`quality.yml` か `macos-quality.yml` の run は `rerun-unacquired.yml` が、ほかの run は証拠
+（`scripts/release/evidence.py`）が自分で再実行します。GitHub は、証拠のトークンが起動した
+run には `workflow_run` を起こさないためです。
+
 リリースのスクリプトは、GitHub API の読み取り（GET）が、接続が切れた、タイムアウトした、
 5xx が返ったときに限り、5 秒、20 秒、60 秒待ってやり直します（`scripts/release/policy.py`
 の `READ_RETRY_DELAYS`）。書き込み（POST やレジストリへのアップロード）は、答えが届かなくても

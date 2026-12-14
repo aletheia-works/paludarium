@@ -7,7 +7,7 @@
 //! and the IP header before it.
 
 use crate::bpf_interp::{Packet, Skb};
-use crate::loopback::segments::{Segment, Tap};
+use crate::loopback::segments::{Segment, Stamper, Tap};
 use crate::loopback::{Link, Names};
 // `SKB_MAX_ALLOC`: past it `__ip_append_data` puts the bytes in pages.
 use crate::skb::MAX_ALLOC;
@@ -503,10 +503,10 @@ impl Tap for Listening {
             let shake = Shake::answer(&self.names, segment.at, segment.echo);
             self.sent.syn(self.syn, shake)
         } else {
-            self.header(segment)
+            tcp_header((&self.sent, &self.names), (self.from, self.wscale), segment)
         };
         let header = data.len();
-        self.payload(segment, &mut data);
+        tcp_payload(&self.stream, segment, &mut data);
         let segments = match segment {
             // `tcp_v4_send_reset`'s is no connection's.
             Segment {
@@ -559,93 +559,181 @@ impl Tap for Listening {
     }
 }
 
-impl Listening {
-    /// The segment's TCP header (`__tcp_transmit_skb`,
-    /// `tcp_options_write`), its checksum the pseudo-header's.
-    fn header(&self, segment: &Segment<'_>) -> Vec<u8> {
-        let (from, to) = (self.from, 1 - self.from);
-        // The SYN takes a sequence number.
-        let seq = |side: usize, at: u64| {
-            self.names.first[side]
-                .wrapping_add(1)
-                .wrapping_add(at as u32)
-        };
-        let bare = segment.reset && segment.at == 0;
-        let mut h = Vec::with_capacity(60);
-        h.extend(self.sent.from.port().to_be_bytes());
-        h.extend(self.sent.to.port().to_be_bytes());
-        h.extend(seq(from, segment.start).to_be_bytes());
-        let (ack, window) = if bare {
-            (0, 0)
-        } else {
-            // `__tcp_select_window` rounds up to what the scale tells.
-            let window = segment.window.div_ceil(1 << self.wscale).min(65_535);
-            (seq(to, segment.ack), window as u16)
-        };
-        h.extend(ack.to_be_bytes());
-        let urgent = segment
-            .urgent
-            .and_then(|end| u16::try_from(end - segment.start).ok());
-        let mut flags = if bare { 0 } else { 0x10 };
-        for (set, flag) in [
-            (segment.fin, 1),
-            (segment.reset, 4),
-            (segment.push && segment.len > 0, 8),
-            (urgent.is_some(), 0x20),
-        ] {
-            flags |= if set { flag } else { 0 };
-        }
-        h.extend([0, flags]);
-        h.extend(window.to_be_bytes());
-        h.extend([0, 0]);
-        h.extend(urgent.unwrap_or(0).to_be_bytes());
-        if !bare {
-            h.extend([1, 1, 8, 10]);
-            h.extend(self.names.stamp(from, segment.at).to_be_bytes());
-            h.extend(self.names.stamp(to, segment.echo).to_be_bytes());
-            if !segment.sacks.is_empty() {
-                h.extend([1, 1, 5, 2 + 8 * segment.sacks.len() as u8]);
-                for &(start, end) in segment.sacks {
-                    h.extend(seq(to, start).to_be_bytes());
-                    h.extend(seq(to, end).to_be_bytes());
-                }
+/// The segment's TCP header (`__tcp_transmit_skb`,
+/// `tcp_options_write`), its checksum the pseudo-header's.
+fn tcp_header(
+    (sent, names): (&Sent, &Names),
+    (from, wscale): (usize, u8),
+    segment: &Segment<'_>,
+) -> Vec<u8> {
+    let to = 1 - from;
+    // The SYN takes a sequence number.
+    let seq = |side: usize, at: u64| names.first[side].wrapping_add(1).wrapping_add(at as u32);
+    let bare = segment.reset && segment.at == 0;
+    let mut h = Vec::with_capacity(60);
+    h.extend(sent.from.port().to_be_bytes());
+    h.extend(sent.to.port().to_be_bytes());
+    h.extend(seq(from, segment.start).to_be_bytes());
+    let (ack, window) = if bare {
+        (0, 0)
+    } else {
+        // `__tcp_select_window` rounds up to what the scale tells.
+        let window = segment.window.div_ceil(1 << wscale).min(65_535);
+        (seq(to, segment.ack), window as u16)
+    };
+    h.extend(ack.to_be_bytes());
+    let urgent = segment
+        .urgent
+        .and_then(|end| u16::try_from(end - segment.start).ok());
+    let mut flags = if bare { 0 } else { 0x10 };
+    for (set, flag) in [
+        (segment.fin, 1),
+        (segment.reset, 4),
+        (segment.push && segment.len > 0, 8),
+        (urgent.is_some(), 0x20),
+    ] {
+        flags |= if set { flag } else { 0 };
+    }
+    h.extend([0, flags]);
+    h.extend(window.to_be_bytes());
+    h.extend([0, 0]);
+    h.extend(urgent.unwrap_or(0).to_be_bytes());
+    if !bare {
+        h.extend([1, 1, 8, 10]);
+        h.extend(names.stamp(from, segment.at).to_be_bytes());
+        h.extend(names.stamp(to, segment.echo).to_be_bytes());
+        if !segment.sacks.is_empty() {
+            h.extend([1, 1, 5, 2 + 8 * segment.sacks.len() as u8]);
+            for &(start, end) in segment.sacks {
+                h.extend(seq(to, start).to_be_bytes());
+                h.extend(seq(to, end).to_be_bytes());
             }
         }
-        h[12] = (h.len() as u8 / 4) << 4;
-        let len = h.len() + segment.len as usize;
-        let check = fold(self.sent.pseudo(TCP, len));
-        h[16..18].copy_from_slice(&check.to_be_bytes());
-        h
     }
+    h[12] = (h.len() as u8 / 4) << 4;
+    let len = h.len() + segment.len as usize;
+    let check = fold(sent.pseudo(TCP, len));
+    h[16..18].copy_from_slice(&check.to_be_bytes());
+    h
+}
 
-    /// The segment's bytes: those the sender's buffer still holds, and
-    /// before them, of one sent again, those that left it.
-    fn payload(&self, segment: &Segment<'_>, data: &mut Vec<u8>) {
-        let mut len = segment.len as usize;
-        let before = segment.moved.saturating_sub(segment.start) as usize;
-        if before > 0 {
-            // What left it before any filter looked is not kept.
-            let lost = before.saturating_sub(segment.behind.len()).min(len);
-            data.extend(core::iter::repeat_n(0, lost));
-            let held = before - before.saturating_sub(segment.behind.len());
-            let take = held.min(len - lost);
-            data.extend(
-                segment
-                    .behind
-                    .iter()
-                    .skip(segment.behind.len() - held)
-                    .take(take),
-            );
-            len -= lost + take;
+/// The segment's bytes: those the sender's buffer still holds, and
+/// before them, of one sent again, those that left it.
+fn tcp_payload(stream: &Weak<Stream>, segment: &Segment<'_>, data: &mut Vec<u8>) {
+    let mut len = segment.len as usize;
+    let before = segment.moved.saturating_sub(segment.start) as usize;
+    if before > 0 {
+        // What left it before any filter looked is not kept.
+        let lost = before.saturating_sub(segment.behind.len()).min(len);
+        data.extend(core::iter::repeat_n(0, lost));
+        let held = before - before.saturating_sub(segment.behind.len());
+        let take = held.min(len - lost);
+        data.extend(
+            segment
+                .behind
+                .iter()
+                .skip(segment.behind.len() - held)
+                .take(take),
+        );
+        len -= lost + take;
+    }
+    if len > 0
+        && let Some(stream) = stream.upgrade()
+    {
+        let at = segment.start.saturating_sub(segment.moved) as usize;
+        data.extend(stream.waiting(at, len));
+    }
+}
+
+/// What makes a TCP socket's transmit stamps (`__skb_tstamp_tx`): a clone
+/// of the packet as it goes, from its Ethernet header on, or, as its byte
+/// is acknowledged, of the buffer that holds its data, which waits on no
+/// device. They wait in `queue` for the socket's error queue, and `report`
+/// tells of them (`sk_error_report`).
+pub(super) struct Stamping {
+    /// The addresses, and what is the same of every packet.
+    pub(super) sent: Sent,
+    pub(super) names: Names,
+    /// The side that sends, its stream, and the window scale it offers.
+    pub(super) from: usize,
+    pub(super) stream: Weak<Stream>,
+    pub(super) wscale: u8,
+    /// The connection, whose sending socket's TOS, traffic class, TTL and
+    /// priority each packet takes as it goes, and that socket's namespace,
+    /// whose flow labels it takes then too (`ip_queue_xmit`, `ip6_xmit`).
+    pub(super) link: Weak<Link>,
+    pub(super) network: Weak<super::Network>,
+    /// The Ethernet addresses its packets go with, and the device.
+    pub(super) device: ([u8; 6], [u8; 6], u32),
+    /// The socket's IPv4 ID (`inet_id`).
+    pub(super) id: AtomicU16,
+    pub(super) host: Arc<dyn paludarium_host::Host>,
+    pub(super) queue: Arc<super::Transmitted>,
+    pub(super) report: crate::loopback::Notify,
+}
+
+impl Stamper for Stamping {
+    fn sent(&self, segment: &Segment<'_>, kinds: &[u32], key: u64) -> Vec<u8> {
+        let mut sent = self.sent.clone();
+        if let Some(link) = self.link.upgrade() {
+            let sender = link.sender(self.from);
+            sent.priority = sender.priority;
+            sent.tos = sender.tos;
+            sent.tclass = sender.tclass;
+            sent.ttl = sender.ttl;
+            if let Some(network) = self.network.upgrade() {
+                sent.labelled = network.labels(sender.auto_label);
+            }
         }
-        if len > 0
-            && let Some(stream) = self.stream.upgrade()
-        {
-            let at = segment.start.saturating_sub(segment.moved) as usize;
-            data.extend(stream.waiting(at, len));
+        let mut data = tcp_header((&sent, &self.names), (self.from, self.wscale), segment);
+        let header = data.len();
+        tcp_payload(&self.stream, segment, &mut data);
+        let payload = data[header..].to_vec();
+        if kinds.is_empty() {
+            return payload;
+        }
+        // `ip_select_ident_segs`, a connected socket's.
+        let id = self
+            .id
+            .fetch_add(segment.segments.max(1) as u16, Ordering::Relaxed);
+        let (dst, src, device) = self.device;
+        let v4 = sent.from.is_ipv4();
+        let mut frame = ethernet(dst, src, v4);
+        if v4 {
+            frame.extend(sent.ipv4(TCP, data.len(), id, true));
+        } else {
+            frame.extend(sent.ipv6(TCP, data.len()));
+        }
+        frame.extend(data);
+        for &kind in kinds {
+            self.queue.push(self.made(kind, key, frame.clone(), device));
+        }
+        (self.report)();
+        payload
+    }
+    fn acked(&self, payload: &[u8], key: u64) {
+        self.queue
+            .push(self.made(SCM_TSTAMP_ACK, key, payload.to_vec(), 0));
+        (self.report)();
+    }
+}
+
+impl Stamping {
+    fn made(&self, kind: u32, key: u64, bytes: Vec<u8>, device: u32) -> super::Made {
+        super::Made {
+            kind,
+            key,
+            bytes,
+            device,
+            from: self.sent.from.ip(),
+            to: self.sent.to,
+            at: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
         }
     }
 }
+
+/// `SCM_TSTAMP_ACK`.
+const SCM_TSTAMP_ACK: u32 = 2;
 
 impl super::Network {
     /// Whether the packets that come `way` from a socket whose

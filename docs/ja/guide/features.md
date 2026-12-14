@@ -2608,7 +2608,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `(unreachable)` を付けて返します。別のマウントからの名前変更で、入ったときのマウントの
   ルートの外へ出た作業ディレクトリは、Linux でそこから上へたどるとファイルシステムのルートで
   終わるので、`(unreachable)/` です。ただし、いっしょにそのマウントの外へ出たルートの下に
-  あるときは、そのルートからのパスです。`fork` の子はルートを保ち、名前の変更はディレクトリと
+  あるときは、そのルートからのパスです。そこから、またはその下からの `..` は、たどる途中の
+  シンボリックリンクの先にあるものも含めて `ENOENT` です（`path_connected`）。ただし
+  ルートでは止まります。そこから開いたものもそのマウントの外にあり、`/` と名付けられます。
+  マウントの外の記述子へ `fchdir` で入った作業ディレクトリも同じです。`fork` の子はルートを保ち、名前の変更はディレクトリと
   一緒にルートも動かし、マウント名前空間への `setns` はマシンのルートに戻します。Linux で
   どのディレクトリもルートにできるのと同じく、`/proc` と `/dev` そのものも、その中の
   ディレクトリ（`/dev/pts`、`/proc/sys`）もルートにできます。その下には生成されるファイルが
@@ -6270,7 +6273,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   同じ二つの読み込みは、読み込み手の `fd_array` の添字でもマップを名指せます
   （`BPF_PSEUDO_MAP_IDX`、`BPF_PSEUDO_MAP_IDX_VALUE`）。そこのディスクリプタは命令が名指すたびに
   読み、上と同じく確かめます。`fd_array` がなければ `EPROTO`（"fd_idx without fd_array is
-  invalid"）、読めなければ `EFAULT` です。呼べるのは
+  invalid"）、読めなければ `EFAULT` です。`fd_array_cnt` があれば、配列は読み込みの始めに
+  命令より先にまとめて読み、そこのマップはどれも、命令が名指さなくてもプログラムのものに
+  なります。マップでない要素は "fd %d is not pointing to valid bpf_map or btf"（`EBADF` か
+  `EINVAL`）、読めない要素は `EFAULT` です。呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
   （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。
@@ -7019,11 +7025,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 - `kill` は、Linux の `kill_something_info` と同じように、PID かそのスレッドの ID
   でそのプロセスに、0 で呼び出し元のプロセスグループに、`-pgid` でほかのグループに、
   -1 で最初のプロセスと呼び出し元以外のすべてのプロセスに届きます。終わったプロセスも、
-  回収されるまでは数えます。送る相手のプロセスがなければ、無効なシグナルでも `ESRCH`
-  を返し、相手がいれば無効なシグナルは `EINVAL` を返します。Linux の
+  回収されるまでは数えます。`tkill` と `tgkill` は、Linux の `do_send_specific` と同じように
+  どのプロセスのスレッドにも届き、`tgkill` はプロセス `tgid` のスレッドにだけ届きます。0 以下の
+  ID は先に `EINVAL` を返します。送る相手がなければ、`kill`・`tkill`・`tgkill`・
+  `rt_sigqueueinfo`・`rt_tgsigqueueinfo`・`pidfd_send_signal` は無効なシグナルでも `ESRCH`
+  を返し、相手がいれば無効なシグナルは許可より先に `EINVAL` を返します。Linux の
   `check_kill_permission` と同じく、スレッドがほかのプロセスに送れるのは、実ユーザー ID か
   実効ユーザー ID が相手の実 ID か保存 ID と同じか、`CAP_KILL` があるときで、`SIGCONT` は
-  同じセッションの中でも送れます。そうでなければ `kill`、`rt_sigqueueinfo`、
+  同じセッションの中でも送れます。そうでなければ `kill`、`tkill`、`tgkill`、`rt_sigqueueinfo`、
   `rt_tgsigqueueinfo`、`pidfd_send_signal` は、シグナル 0 やゾンビでも `EPERM` を返します。
   確かめる資格情報は ID が指すスレッドのものです。グループはどれかのメンバーに届けば
   成功とし、-1 は送れない相手を報告しません。`kill` や `pidfd_send_signal` で送った
@@ -7402,6 +7411,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
       `ip6_datagram_support_cmsg`）。
     - ここのデバイスはハードウェアと完了のタイムスタンプを付けません。それでも
       データグラムにはキーを振ります。
+    - タイムスタンプを求める TCP の書き込みは、ループバックか veth のペアを通る接続で、
+      `tcp_tx_timestamp` が書き込みキューの最後のバッファーに付けるのと同じく、最後のバイトに
+      印を付けます。タイムスタンプは、そのバイトを運ぶパケットが出るたびに付き、
+      `SOF_TIMESTAMPING_TX_ACK` があれば、相手がそのバイトに確認応答したときにも付きます
+      （`SCM_TSTAMP_ACK`、`tcp_ack_tstamp`）。こちらはパケットのデータだけを持ち、どの
+      デバイスからも来ません。
+    - まだ送っていないバッファーに続けて書いた TCP の書き込みは、前の書き込みの印を自分の
+      最後のバイトに移します。ただし前の書き込みが `MSG_EOR` で終わっていれば、新しい
+      バッファーから始まるので移しません。`OPT_ID` があれば、TCP のタイムスタンプのキーは、
+      そのフラグを設定したときの `snd_una`（`SOF_TIMESTAMPING_OPT_ID_TCP` があれば
+      `write_seq`）から数えたバイトの位置です。
+    - TCP の `sendmsg` は、`sock_cmsg_send` と同じく `SOL_SOCKET` の制御メッセージを確かめ、
+      どのエラーも `EINVAL` にします（`tcp_sendmsg_locked`）。その `SO_TIMESTAMPING` は
+      その書き込みのタイムスタンプを求め、`SCM_TS_OPT_ID` は `EINVAL` です。
   - **フォールトする書き出し**：受け取ったデータは、`skb_copy_datagram_msg` と同じく、
     フォールトするページの前まで写します。マップされていないページがデータより後ろにある
     バッファーには全部を写します。そのページにかかる UDP のデータグラムは、`udp_recvmsg` と

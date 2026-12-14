@@ -18457,7 +18457,9 @@ static int mt_inner(const char *self) {
    for a reader whose root (chroot) is where the file is. A working
    directory and a root moved out the same way: getcwd is "(unreachable)/"
    and the cwd link "/", `..` is ENOENT (path_connected) but at the root,
-   and names in it are found. Names are printed relative to the case's own
+   one a symbolic link's target takes too, and names in it are found; what
+   is opened from it is named "/", and fchdir to it leaves the mount again.
+   Names are printed relative to the case's own
    directory, nothing of the machine's. */
 static char me_base[] = "/tmp/paludarium-mount-escape-XXXXXX";
 static void me_path(char *out, const char *name) { snprintf(out, 256, "%s/%s", me_base, name); }
@@ -18536,6 +18538,31 @@ static int me_cwd_child(void) {
     me_where("working directory moved out");
     struct stat st;
     printf("below/..: %d\n", stat("below/..", &st) ? errno : 0);
+    /* A link's `..` there is refused too; an absolute target leads out. */
+    char outside[256];
+    me_path(outside, "other");
+    if (symlink("below/..", "up") || symlink(outside, "out")) return 12;
+    printf("links: up/.=%d out/sub/file=%d out/..=%d\n", stat("up/.", &st) ? errno : 0,
+           stat("out/sub/file", &st) ? errno : 0, stat("out/..", &st) ? errno : 0);
+    /* Opened from it, a file and the directory are out of the mount too
+       ("/"); one opened through the absolute link is not. */
+    int in = open("file", O_RDONLY), here = open(".", O_RDONLY | O_DIRECTORY), through = open("out/sub/file", O_RDONLY);
+    if (in < 0 || here < 0 || through < 0) return 13;
+    const int opened[] = {in, here, through};
+    printf("opened there:");
+    for (unsigned i = 0; i < 3; i++) {
+        char link[64], linked[4096] = {0};
+        snprintf(link, sizeof link, "/proc/self/fd/%d", opened[i]);
+        long n = readlink(link, linked, sizeof linked - 1);
+        printf(" %s", n < 0 ? "none" : me_relative(linked));
+    }
+    printf("\n");
+    /* fchdir to it from elsewhere leaves the mount again. */
+    if (chdir(me_base) || fchdir(here)) return 14;
+    me_where("working directory through fchdir");
+    close(in);
+    close(here);
+    close(through);
     if (me_rename("other/sub", "other/moved")) return 5;
     me_where("working directory moved on outside");
     if (me_rename("other/moved", "dir/back")) return 6;
@@ -18668,8 +18695,9 @@ static int mount_escape_case(void) {
     char path[256];
     me_path(path, "other/again");
     unlink(path);
-    const char *gone[] = {"dir/home/file", "dir/home/below", "dir/home", "other/root/top", "other/root"};
-    for (unsigned i = 0; i < 5; i++) {
+    const char *gone[] = {"dir/home/file", "dir/home/below", "dir/home/up", "dir/home/out",
+                          "dir/home",      "other/root/top", "other/root"};
+    for (unsigned i = 0; i < 7; i++) {
         me_path(path, gone[i]);
         if (unlink(path)) rmdir(path);
     }
@@ -22412,6 +22440,96 @@ static int generated_link_names_case(const char *self) {
         unlink(path);
     }
     printf("cleaned=%d\n", rmdir(gl_base) == 0);
+    return 0;
+}
+
+/* The thread-signals case: tkill, tgkill and the other ways to send a
+   signal check, in Linux's order, an ID not above 0 (EINVAL), the target
+   (ESRCH) and then the signal (EINVAL); and tkill and tgkill reach a thread
+   of another process, which a user who may not signal it cannot (EPERM)
+   but for SIGCONT within the session. As root, then as nobody in a child.
+   Each row prints errno, or what the call returned. */
+static int ts_e(long rc) { return rc < 0 ? errno : 0; }
+static int thread_signals_case(void) {
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &usr2, NULL);
+    result("own-tkill-invalid", ts_e(syscall(SYS_tkill, gettid(), 65)));
+    result("own-tgkill-invalid", ts_e(syscall(SYS_tgkill, getpid(), gettid(), 65)));
+    result("own-tkill-negative", ts_e(syscall(SYS_tkill, gettid(), -1)));
+    result("tkill-zero", ts_e(syscall(SYS_tkill, 0, SIGUSR2)));
+    result("tgkill-zero", ts_e(syscall(SYS_tgkill, 0, gettid(), SIGUSR2)));
+    result("tgkill-zero-invalid", ts_e(syscall(SYS_tgkill, getpid(), 0, 65)));
+    /* A child that is gone: every way gives ESRCH before the signal's
+       EINVAL. Its pidfd is opened before it is reaped. */
+    pid_t gone = child();
+    if (gone == 0) _exit(0);
+    int gone_fd = syscall(SYS_pidfd_open, gone, 0);
+    if (gone_fd < 0) return 140;
+    if (waitpid(gone, NULL, 0) != gone) return 141;
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = 65;
+    info.si_code = SI_QUEUE;
+    result("gone-kill", ts_e(kill(gone, 65)));
+    result("gone-tkill", ts_e(syscall(SYS_tkill, gone, 65)));
+    result("gone-tgkill", ts_e(syscall(SYS_tgkill, gone, gone, 65)));
+    result("gone-sigqueue", ts_e(syscall(SYS_rt_sigqueueinfo, gone, 65, &info)));
+    result("gone-tgsigqueue", ts_e(syscall(SYS_rt_tgsigqueueinfo, gone, gone, 65, &info)));
+    result("gone-pidfd", ts_e(syscall(SYS_pidfd_send_signal, gone_fd, 65, NULL, 0)));
+    close(gone_fd);
+    /* A thread of another process, which writes its ID to the pipe and
+       returns the si_code of the SIGUSR2 it takes; its process exits with
+       that code. */
+    int tids[2], rows[2];
+    if (pipe(tids) || pipe(rows)) return 142;
+    pid_t other = child();
+    if (other == 0) {
+        pthread_t target;
+        if (pthread_create(&target, NULL, pidfd_target_thread, &tids[1])) _exit(90);
+        void *code = NULL;
+        if (pthread_join(target, &code)) _exit(91);
+        _exit((int)(long)code & 0xff);
+    }
+    pid_t tid = 0;
+    if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 143;
+    result("other-tgkill-wrong-group", ts_e(syscall(SYS_tgkill, getpid(), tid, SIGUSR2)));
+    result("other-tkill-probe", ts_e(syscall(SYS_tkill, tid, 0)));
+    result("other-tkill-invalid", ts_e(syscall(SYS_tkill, tid, 65)));
+    /* As nobody, it may not signal the thread, which root runs: EPERM, but
+       an invalid signal is EINVAL first and SIGCONT goes within the
+       session. */
+    pid_t nobody = child();
+    if (nobody == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(92);
+        int got[4];
+        got[0] = ts_e(syscall(SYS_tkill, tid, SIGUSR2));
+        got[1] = ts_e(syscall(SYS_tgkill, other, tid, 0));
+        got[2] = ts_e(syscall(SYS_tkill, tid, 65));
+        got[3] = ts_e(syscall(SYS_tkill, tid, SIGCONT));
+        if (write(rows[1], got, sizeof got) != sizeof got) _exit(93);
+        _exit(0);
+    }
+    int got[4] = {-1, -1, -1, -1};
+    if (read(rows[0], got, sizeof got) != sizeof got) return 144;
+    int status = -1;
+    waitpid(nobody, &status, 0);
+    result("nobody-status", status);
+    result("nobody-tkill", got[0]);
+    result("nobody-tgkill-probe", got[1]);
+    result("nobody-tkill-invalid", got[2]);
+    result("nobody-tkill-cont", got[3]);
+    result("other-tgkill", ts_e(syscall(SYS_tgkill, other, tid, SIGUSR2)));
+    status = -1;
+    waitpid(other, &status, 0);
+    result("other-exit", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    sigset_t pending;
+    sigpending(&pending);
+    result("other-not-own", sigismember(&pending, SIGUSR2));
+    result("other-tkill-gone", ts_e(syscall(SYS_tkill, tid, SIGUSR2)));
     return 0;
 }
 
@@ -51973,6 +52091,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-link-names")) return generated_link_names_case(self);
     if (!strcmp(mode, "generated-link-ran")) return 7;
     if (!strcmp(mode, "generated-name-errors")) return generated_name_errors_case();
+    if (!strcmp(mode, "thread-signals")) return thread_signals_case();
     if (!strcmp(mode, "generated-rooted-links")) return generated_rooted_links_case(self);
     if (!strcmp(mode, "proc-links")) return proc_links_case(self);
     if (!strcmp(mode, "proc-links-ran")) return 7;

@@ -46,12 +46,12 @@ verified.
   directory or root that a rename moved out of the root of the mount it was
   entered through is found where another mount in its namespace shows it.
   Where none does, it stays at the old path for lookups, where Linux's
-  `d_move` keeps its files reachable. A descriptor opened from it is named
-  by that other mount's path, not `/`, and so is a working directory that
-  `fchdir` enters through a descriptor moved out of its mount. Only a `..`
-  written in the path is refused: one in a symbolic link's target there
-  goes up, where Linux refuses it too, and one within a mount on a
-  directory below it is refused, where Linux goes up in that mount.
+  `d_move` keeps its files reachable. A `..` within a mount on a directory
+  below it is refused, where Linux goes up in that mount, and the mounts a
+  walk from it enters are those the other mount shows there, where Linux's
+  sees only those made through the mount it left. A `..` in the target of
+  a symbolic link that a call follows as its last name goes up, where
+  Linux refuses it.
 - **A file out of its mount's root coming back under it**: a file a rename
   moved out of the root of the mount it was opened through is named `/`
   until a rename brings it back under that root, which is followed by its
@@ -873,11 +873,19 @@ verified.
   only a privileged loader's rules (pointers may leak, the stack may be
   read before it is written, no Spectre sanitizing), so a loader without
   `CAP_PERFMON` gets `EPERM` once the type is known. With no BTF objects
-  or keys here, func and line info, CO-RE relocations, `fd_array_cnt` and
-  a signature are refused. An index in `fd_array` is master's unsigned
-  one, where 7.0 reads before the array for a negative index. The log has
-  no trace of each instruction or state, which Linux writes at levels 1 and 2, and master's diagnostics
-  after an error are not written, so its size (`log_true_size`) is
+  or keys here, func and line info, CO-RE relocations and a signature
+  are refused, and an `fd_array` holds maps alone. `fd_array` follows
+  master where the test machines' 7.0 differs: an index is unsigned (7.0
+  reads before the array for a negative one); with `fd_array_cnt`, a
+  count without an array is `EINVAL` ("fd_array_cnt %u without fd_array
+  is invalid", `EFAULT` in 7.0), one above 4096 `E2BIG` ("fd_array has
+  too many entries (%u, max %u)"; 7.0 takes up to `U32_MAX / 4` and reads
+  them), and an index at or past the count `EINVAL` ("fd_idx %u out of
+  bounds, fd_array_cnt %u"; 7.0 reads the array there). Master's "fd_idx
+  %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
+  pointing to valid bpf_map") never comes, as there are no BTF objects
+  here. The log has no trace of each instruction or state, which Linux
+  writes at levels 1 and 2, and master's diagnostics after an error are not written, so its size (`log_true_size`) is
   smaller than Linux's. At level 1 Linux writes that trace and takes it
   back once it takes the program, so a log that runs into an unmapped
   page holds the trace's start before the page, where here it holds the
@@ -1654,9 +1662,15 @@ verified.
     later, from a work queue.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable),
-  the ICMP errors made here, a local `EMSGSIZE`, and a UDP datagram's
-  transmit stamps. `MSG_ZEROCOPY`'s notices and a TCP socket's stamps are
-  never queued, and `IP_RECVERR_RFC4884` is
+  the ICMP errors made here, a local `EMSGSIZE`, and the transmit stamps
+  of a UDP datagram and of a TCP connection through the loopback or a
+  veth pair. `MSG_ZEROCOPY`'s notices and the stamps of a TCP connection
+  through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
+  `SCM_TIMESTAMPING_OPT_STATS` (`tcp_get_timestamping_opt_stats`), and a
+  nonblocking TCP write cut short by a full buffer marks no byte, where
+  Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
+  buffer of its bytes would, where Linux's takes what the packet's did,
+  and the data waiting to be read does not count against it. `IP_RECVERR_RFC4884` is
   `ENOPROTOOPT`. An ICMP error holds up to 520 bytes of an IPv4
   datagram's payload, or 1,184 of an IPv6 one's, and takes of `SO_RCVBUF`
   for them, whatever the datagram's fragments and the route's MTU: Linux
@@ -1678,9 +1692,7 @@ verified.
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
-  `SO_MARK` and `SO_PRIORITY`; a TCP socket's
-  reads none, where Linux checks `SOL_SOCKET`'s, though its control buffer
-  is copied and limited as a datagram's (`ENOBUFS`, `EFAULT`). A connected
+  `SO_MARK` and `SO_PRIORITY`, which a TCP socket's checks as well. A connected
   TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux

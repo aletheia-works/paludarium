@@ -6,7 +6,9 @@ workflow in WATCHED whose only failures are such jobs is rerun with
 `gh run rerun --failed`, at most MAX_EXTRA times. A job that ran a step and
 failed is never rerun: then nothing is. CI's ci-ok, which fails because of
 those jobs, is the one other failure allowed, and it runs again with them.
-scripts/release/evidence.py uses `decide` to wait for these reruns.
+scripts/release/evidence.py makes the same decision with `decide`: it waits
+for these reruns, and reruns itself the runs this never sees, as GitHub
+starts no workflow_run for a run the GITHUB_TOKEN started (its dispatches).
 """
 
 import argparse
@@ -19,8 +21,9 @@ from urllib.parse import urlencode
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 CI = WORKFLOWS / "ci.yml"
-# The workflows rerun-unacquired.yml follows, by name, and their files: CI,
-# and the quality runs the release evidence waits for.
+# The workflows rerun-unacquired.yml follows, by name, and their files. It
+# sees only their runs a person or an app started: the release evidence
+# reruns the ones it dispatched itself.
 WATCHED = {
     "CI": "ci.yml",
     "Full quality": "quality.yml",

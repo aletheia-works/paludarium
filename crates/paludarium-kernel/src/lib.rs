@@ -2136,6 +2136,7 @@ impl Kernel {
                 group: &self.group,
                 processes: &self.processes,
             };
+            let _walks = page_cache::WalkScope::new();
             io_uring::run_task_work(&mut ctx);
         }
         let mut delivered = false;
@@ -2845,6 +2846,7 @@ impl Kernel {
         self.files.opener.tid = thread.tid;
         // Each call starts on the kernel's own `/proc` ([`proc_mounts`]).
         proc_mounts::reset();
+        let _walks = page_cache::WalkScope::new();
         self.sync_actions(thread);
         self.group.take_landlock(&mut thread.state.credentials);
         thread.state.no_new_privs |= self.group.no_new_privs();

@@ -29,7 +29,7 @@ class ApiTests(unittest.TestCase):
             GITHUB_RUN_ID="101",
             GH_TOKEN="not-a-real-token",
         )
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "evidence.json"
         self.path.write_text(json.dumps(self.s))

@@ -685,6 +685,7 @@ def packed_checks(root, out, tarball, node, env):
         out / "packed-missing",
         40,
         env,
+        failure_expected=True,
     )
     policy.require(
         r["exit"] != 0

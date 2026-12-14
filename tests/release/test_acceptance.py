@@ -554,7 +554,7 @@ class AcceptanceTests(unittest.TestCase):
         environ = dict(
             GITHUB_REPOSITORY=policy.REPOSITORY, GITHUB_REF="refs/heads/main", GITHUB_SHA=HEAD
         )
-        with tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out/release-evidence.json"
             with patch("builtins.print"):
                 summary = A.main(["--output", str(output)], environ, self.world.api())

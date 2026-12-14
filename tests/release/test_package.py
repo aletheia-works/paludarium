@@ -26,7 +26,7 @@ def tar(path, files, prefix="package", extra=None):
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.path = self.root / "npm.tgz"
@@ -272,7 +272,7 @@ class JsrTests(unittest.TestCase):
     def test_dry_run_of_exactly_those_files(self):
         import check
 
-        temp = tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence")
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         out = Path(temp.name)
         tarball = out / "npm.tgz"

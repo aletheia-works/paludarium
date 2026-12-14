@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ OIDC = ("publish-npm", "publish-jsr")
 
 class PublishAdapterTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.head = "a" * 40
@@ -279,6 +280,51 @@ class PublishAdapterTests(unittest.TestCase):
     def test_older_cargo_dry_run_location(self):
         self.dry_dir = "target/package"
         self.assertEqual(len(self.execute()["published"]), 14)
+
+    # Each registry read loses its connection once: it is read again, and each
+    # upload command still runs exactly once.
+    def test_registry_reads_lost_once_are_read_again_and_uploads_run_once(self):
+        request = self.request
+        lost = set()
+
+        def flaky(req, timeout):
+            url = req.full_url.split("?")[0]
+            if url not in lost:
+                lost.add(url)
+                raise check.http.client.RemoteDisconnected("closed")
+            return request(req, timeout)
+
+        self.request = flaky
+        sleeps = []
+        with (
+            patch.object(policy.time, "sleep", side_effect=sleeps.append),
+            redirect_stderr(io.StringIO()) as log,
+        ):
+            self.assertEqual(len(self.execute()["published"]), 14)
+        uploads = [n for n, _ in self.envs if n.startswith("publish-")]
+        self.assertEqual(len(uploads), len(set(uploads)))
+        self.assertEqual(len(uploads), 14)
+        self.assertGreater(len(lost), 14)
+        self.assertEqual(sleeps.count(policy.READ_RETRY_DELAYS[0]), len(lost))
+        self.assertIn("RemoteDisconnected", log.getvalue())
+
+    def test_a_failed_upload_is_not_run_again(self):
+        command = self.command
+
+        def failing(argv, cwd, output, *args, **kwargs):
+            receipt = command(argv, cwd, output, *args, **kwargs)
+            if Path(output).name == "publish-npm":
+                return dict(receipt, exit=1)
+            return receipt
+
+        self.command = failing
+        with (
+            patch.object(policy.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "command failed"),
+        ):
+            self.execute()
+        self.assertEqual([n for n, _ in self.envs].count("publish-npm"), 1)
+        sleep.assert_not_called()
 
     def test_upload_that_shows_up_late_is_waited_for(self):
         request = self.request

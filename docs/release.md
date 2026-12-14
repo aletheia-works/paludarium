@@ -267,7 +267,8 @@ itself.
    the script knows: a JWT such as the OIDC ID token, and npm, crates.io and
    GitHub tokens. A failed or timed-out command prints the end of both
    (`TAIL_BYTES`) to the job log the same way, with GitHub's workflow
-   commands stopped around it. The artifact keeps only those copies; the
+   commands stopped around it, unless the check expects it to fail (the
+   package check's `packed-missing`, which reads its own stderr). The artifact keeps only those copies; the
    raw `stdout.bin` and `stderr.bin`, which the receipt's digests name,
    stay on the runner. The replacement matches a secret only as it is: one
    a tool prints URL-encoded or escaped, or one shorter than 8 characters,
@@ -400,11 +401,13 @@ On partial failure, preserve `publication-progress.json` (the run's artifact
 `publication-progress-attempt-<n>`, uploaded even when the job stops, with
 the receipts and the redacted output of each command), attempted uploads,
 unverified uploads and all logs. Do not delete, replace, move a tag or retry
-publication automatically. The scripts themselves try a GitHub API read (a
-GET) again only when it lost its connection, timed out or got a 5xx answer,
-after 5, 20 and 60 seconds (`READ_RETRY_DELAYS` in
-`scripts/release/policy.py`); they never send a write (a POST or a registry
-upload) again, as a lost answer does not say whether it took effect. An owner must inspect registry state and propose
+publication automatically. The scripts themselves try a read (a GET) of the
+GitHub API or of crates.io, npm or JSR again only when it lost its
+connection, timed out or got a 5xx answer, after 5, 20 and 60 seconds
+(`READ_RETRY_DELAYS` in `scripts/release/policy.py`). A registry's 404, the
+answer that a version is not there yet, is not tried again. They never send
+a write (a POST, or a `cargo`, `npm` or `deno` publish) again, as a lost
+answer does not say whether it took effect. An owner must inspect registry state and propose
 the remaining recovery. Re-running the stopped jobs of the same `Publish`
 run (same head; nothing is tagged yet) is safe: every version already present is only verified
 (it must equal the approved digest and must not be yanked), and only the

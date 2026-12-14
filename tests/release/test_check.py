@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,7 +53,7 @@ class Registry:
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "target/release-evidence")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
@@ -212,10 +213,105 @@ class CheckTests(unittest.TestCase):
                 self.presence(Registry(present=[check.JSR_KEY], linked=linked))
 
     def test_registry_presence_unknown(self):
-        with self.assertRaisesRegex(ValueError, "503"):
-            self.presence(Registry(status=503))
-        with self.assertRaisesRegex(ValueError, "unreachable"):
-            self.presence(Registry(unreachable=True))
+        registry = Registry(status=503)
+        with (
+            patch.object(policy.time, "sleep") as sleep,
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "503"),
+        ):
+            self.presence(registry)
+        # The first name's query, tried again after each delay.
+        self.assertEqual(len(registry.requests), len(policy.READ_RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_count, len(policy.READ_RETRY_DELAYS))
+        registry = Registry(unreachable=True)
+        with (
+            patch.object(policy.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "unreachable"),
+        ):
+            self.presence(registry)
+        # URLError("down") is neither a lost connection nor a timeout.
+        self.assertEqual(len(registry.requests), 1)
+        sleep.assert_not_called()
+
+    def registry_answers(self, *answers):
+        """urlopen answering each request with the next of answers, raised when
+        an exception; the requested URLs."""
+        answers, urls = list(answers), []
+
+        def urlopen(request, timeout):
+            urls.append(request.full_url)
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return io.BytesIO(answer)
+
+        return urlopen, urls
+
+    def test_registry_reads_lost_to_the_connection_or_a_timeout_are_read_again(self):
+        url = check.CRATES_API + "paludarium/0.1.0"
+        for error in (
+            check.http.client.RemoteDisconnected("closed"),
+            TimeoutError("timed out"),
+            urllib.error.URLError(ConnectionResetError(104, "reset")),
+            urllib.error.HTTPError(url, 502, "bad gateway", {}, None),
+        ):
+            with self.subTest(error=repr(error)):
+                urlopen, urls = self.registry_answers(error, b'{"version": {}}')
+                with (
+                    patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+                    patch.object(policy.time, "sleep") as sleep,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertTrue(check.registry_present(url))
+                self.assertEqual(urls, [url, url])
+                sleep.assert_called_once_with(policy.READ_RETRY_DELAYS[0])
+                urlopen, urls = self.registry_answers(error, b'{"version": {"num": "0.1.0"}}')
+                with (
+                    patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+                    patch.object(policy.time, "sleep"),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(check.registry_version(url), {"version": {"num": "0.1.0"}})
+
+    # 404 is the registry's answer that the version is not there yet.
+    def test_a_registry_404_is_not_read_again(self):
+        url = check.CRATES_API + "paludarium/0.1.0"
+        absent = urllib.error.HTTPError(url, 404, "absent", {}, None)
+        for query, wanted in ((check.registry_present, False), (check.registry_version, None)):
+            with self.subTest(query.__name__):
+                urlopen, urls = self.registry_answers(absent)
+                with (
+                    patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+                    patch.object(policy.time, "sleep") as sleep,
+                ):
+                    self.assertEqual(query(url), wanted)
+                self.assertEqual(urls, [url])
+                sleep.assert_not_called()
+
+    def test_a_registry_read_lost_on_every_try_is_unreachable(self):
+        url = check.CRATES_API + "paludarium/0.1.0"
+        lost = check.http.client.RemoteDisconnected("closed")
+        urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
+        with (
+            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(policy.time, "sleep"),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "registry unreachable; version state unknown"),
+        ):
+            check.registry_version(url)
+        self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
+
+    def test_each_try_of_a_jsr_read_asks_a_fresh_url(self):
+        url = check.JSR_PACKAGE_URL + "/meta.json"
+        urlopen, urls = self.registry_answers(TimeoutError("timed out"), b'{"versions": {}}')
+        with (
+            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(policy.time, "sleep"),
+            patch.object(check.time, "time_ns", side_effect=[1, 2]),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(check.registry_json(url, check.jsr_uncached), {"versions": {}})
+        self.assertEqual(urls, [url + "?uncached=1", url + "?uncached=2"])
 
     def test_oidc_environments(self):
         env = dict(
@@ -297,6 +393,31 @@ class CheckTests(unittest.TestCase):
         self.assertIn(f"last {check.TAIL_BYTES:d} of 20003 bytes of stderr", log)
         self.assertIn("x" * (check.TAIL_BYTES - 3) + "END", log)
         self.assertNotIn("x" * (check.TAIL_BYTES - 2), log)
+
+    # package.py's packed-missing check fails by design and reads its own
+    # stderr: nothing in the log to take for a real failure.
+    def test_a_failure_expected_prints_nothing_but_keeps_its_output(self):
+        log = io.StringIO()
+        with patch.object(sys, "stderr", log):
+            r = check.run_command(
+                [sys.executable, "-B", "-c", "import sys;sys.exit('ERR_MODULE_NOT_FOUND')"],
+                self.root,
+                self.root / "receipt",
+                5,
+                failure_expected=True,
+            )
+        self.assertEqual(r["exit"], 1)
+        self.assertEqual(log.getvalue(), "")
+        self.assertIn(b"ERR_MODULE_NOT_FOUND", (self.root / "receipt/stderr.bin").read_bytes())
+        self.assertIn(
+            b"ERR_MODULE_NOT_FOUND", (self.root / "receipt/stderr.redacted.log").read_bytes()
+        )
+
+    def test_only_the_check_meant_to_fail_is_quiet(self):
+        text = (ROOT / "scripts/release/package.py").read_text()
+        self.assertEqual(text.count("failure_expected=True"), 1)
+        call = text[: text.index("failure_expected=True")].rsplit("check.run_command(", 1)[1]
+        self.assertIn('out / "packed-missing"', call)
 
     def test_timed_out_command_prints_its_output(self):
         r = self.run_child('import time;print("partial",flush=True);time.sleep(10)', 0.05)

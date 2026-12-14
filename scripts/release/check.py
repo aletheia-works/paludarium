@@ -98,7 +98,10 @@ def snapshot(root, paths):
     return {str(p): package.sha((root / p).read_bytes()) for p in paths}
 
 
-def run_command(argv, cwd, output, timeout=120, env=None):
+def run_command(argv, cwd, output, timeout=120, env=None, failure_expected=False):
+    """Run argv with its output in output/, and return its receipt. A failure
+    prints the end of its redacted output to the log, unless failure_expected:
+    a check whose command is meant to fail reads that output itself."""
     policy.require(
         isinstance(argv, list) and bool(argv) and all(isinstance(v, str) for v in argv),
         "invalid argv",
@@ -177,7 +180,7 @@ def run_command(argv, cwd, output, timeout=120, env=None):
     }
     with (output / "receipt.json").open("x") as f:
         json.dump(receipt, f, indent=2)
-    if not succeeded(receipt):
+    if not succeeded(receipt) and not failure_expected:
         report_failure(output, receipt, redacted)
     return receipt
 
@@ -379,18 +382,47 @@ def registry_request(url):
     )
 
 
+# A failure of a read that is still transient after the last try
+# (policy.transient), and a URLError of another kind.
+UNREACHABLE = (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead)
+
+
+def registry_read(url, limit, timeout=30, fresh=None):
+    """The body of a registry GET, at most limit bytes. A lost connection, a
+    timeout or a 5xx is tried again (policy.read_with_retries); a 404, the
+    answer that the version is not there yet, and any other answer are not.
+    Uploads (cargo, npm and deno publish) never come here. fresh, when given,
+    makes the URL of each try (jsr_uncached)."""
+
+    def read():
+        with urllib.request.urlopen(
+            registry_request(fresh(url) if fresh else url), timeout=timeout
+        ) as response:
+            return response.read(limit)
+
+    return policy.read_with_retries(read, "registry " + url)
+
+
+# The largest registry answer read as JSON: a version's metadata, a JSR
+# package's version list.
+REGISTRY_JSON_LIMIT = 16 * 1024 * 1024
+
+
+def registry_json(url, fresh=None):
+    return json.loads(registry_read(url, REGISTRY_JSON_LIMIT, fresh=fresh))
+
+
 def registry_present(url):
     """True/False for 200/404; any other answer leaves presence unknown and stops."""
     try:
-        with urllib.request.urlopen(registry_request(url), timeout=30) as response:
-            response.read(1)
+        registry_read(url, 1)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False
         raise ValueError(
             f"registry query failed; presence unknown: {error.code:d} {url}"
         ) from error
-    except urllib.error.URLError as error:
+    except UNREACHABLE as error:
         raise ValueError("registry unreachable; presence unknown: " + url) from error
     return True
 
@@ -398,15 +430,14 @@ def registry_present(url):
 def registry_version(url):
     """Parsed body for 200 ({} when unparseable), None for 404; any other answer stops."""
     try:
-        with urllib.request.urlopen(registry_request(url), timeout=30) as response:
-            raw = response.read(16 * 1024 * 1024)
+        raw = registry_read(url, REGISTRY_JSON_LIMIT)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
         raise ValueError(
             f"registry query failed; version state unknown: {error.code:d} {url}"
         ) from error
-    except urllib.error.URLError as error:
+    except UNREACHABLE as error:
         raise ValueError("registry unreachable; version state unknown: " + url) from error
     try:
         body = json.loads(raw)
@@ -617,10 +648,7 @@ UPLOAD_POLL_SECONDS = 15
 def published_npm_files(version, integrity, path):
     """The files of the npm tarball of this version on the registry, which must have the
     registry's integrity."""
-    with urllib.request.urlopen(
-        registry_request(NPM_TARBALL_URL.format(version)), timeout=120
-    ) as response:
-        raw = response.read(256 * 1024 * 1024 + 1)
+    raw = registry_read(NPM_TARBALL_URL.format(version), 256 * 1024 * 1024 + 1, timeout=120)
     policy.require(
         npm_integrity(raw) == integrity, "published npm tarball differs from its integrity"
     )
@@ -652,10 +680,7 @@ def uploaded_metadata(url, sleep=None, clock=None, fresh=None):
     deadline = clock() + UPLOAD_VISIBLE_SECONDS
     while True:
         try:
-            with urllib.request.urlopen(
-                registry_request(fresh(url) if fresh else url), timeout=30
-            ) as response:
-                return json.load(response)
+            return registry_json(url, fresh)
         except urllib.error.HTTPError as error:
             if error.code != 404 or clock() >= deadline:
                 raise
@@ -753,13 +778,9 @@ def publish_artifacts(root, evidence):
     try:
         for name in approved["order"]:
             try:
-                with urllib.request.urlopen(
-                    registry_request(
-                        "https://crates.io/api/v1/crates/" + name + "/" + approved["version"]
-                    ),
-                    timeout=30,
-                ) as response:
-                    existing = json.load(response)
+                existing = registry_json(
+                    "https://crates.io/api/v1/crates/" + name + "/" + approved["version"]
+                )
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise
@@ -839,8 +860,7 @@ def publish_artifacts(root, evidence):
         url = NPM_PACKAGE_URL + "/" + approved["version"]
         present = True
         try:
-            with urllib.request.urlopen(registry_request(url), timeout=30) as response:
-                body = json.load(response)
+            body = registry_json(url)
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
@@ -898,10 +918,7 @@ def publish_artifacts(root, evidence):
         completed.append("@aletheia-works/paludarium-wasm")
         url = JSR_PACKAGE_URL + "/" + approved["version"] + "_meta.json"
         try:
-            with urllib.request.urlopen(
-                registry_request(jsr_uncached(url)), timeout=30
-            ) as response:
-                body = json.load(response)
+            body = registry_json(url, jsr_uncached)
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
@@ -914,10 +931,7 @@ def publish_artifacts(root, evidence):
             uploaded.append(JSR_KEY)
             body = uploaded_metadata(url, fresh=jsr_uncached)
         policy.require(body.get("manifest") == manifest, "JSR version files differ")
-        with urllib.request.urlopen(
-            registry_request(jsr_uncached(JSR_PACKAGE_URL + "/meta.json")), timeout=30
-        ) as response:
-            versions = json.load(response).get("versions", {})
+        versions = registry_json(JSR_PACKAGE_URL + "/meta.json", jsr_uncached).get("versions", {})
         policy.require(approved["version"] in versions, "JSR version not listed")
         policy.require(
             versions[approved["version"]].get("yanked") is not True, "existing version is yanked"

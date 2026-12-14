@@ -523,6 +523,11 @@ impl Namespace {
     pub(crate) fn last_number(&self) -> Option<u32> {
         (!self.is_first()).then(|| self.numbers().last)
     }
+    /// Sets the last number a nested PID namespace handed out in turn, after
+    /// which it goes on (`kernel.ns_last_pid`'s `idr_set_cursor`).
+    pub(crate) fn set_last_number(&self, number: u32) {
+        self.numbers().last = number;
+    }
     /// The number this PID namespace knows task `id` by (Linux's
     /// `pid_nr_ns`): 0 for a task outside it, and for 0.
     pub(crate) fn number(&self, id: u32) -> u32 {

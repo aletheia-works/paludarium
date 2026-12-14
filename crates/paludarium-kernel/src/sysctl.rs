@@ -592,7 +592,7 @@ pub(crate) enum Kernel {
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
 /// name).
-const KERNEL: [(&[u8], Entry); 26] = [
+const KERNEL: [(&[u8], Entry); 27] = [
     (b"arch", Entry::Uts(Uts::Arch)),
     (b"auto_msgmni", Entry::Kernel(Kernel::AutoMsgmni)),
     (b"cap_last_cap", Entry::Constant(Constant::CapLastCap)),
@@ -603,6 +603,7 @@ const KERNEL: [(&[u8], Entry); 26] = [
     (b"msgmnb", Entry::Kernel(Kernel::Msgmnb)),
     (b"msgmni", Entry::Kernel(Kernel::Msgmni)),
     (b"ngroups_max", Entry::Constant(Constant::NgroupsMax)),
+    (b"ns_last_pid", Entry::NsLastPid),
     (b"osrelease", Entry::Uts(Uts::Osrelease)),
     (b"ostype", Entry::Uts(Uts::Ostype)),
     (
@@ -1203,6 +1204,9 @@ pub(crate) enum Entry {
     DropCaches,
     /// `/proc/sys/kernel/pid_max`, the reader's PID namespace's.
     PidMax,
+    /// `/proc/sys/kernel/ns_last_pid`, the last number the reader's PID
+    /// namespace handed out in turn.
+    NsLastPid,
 }
 
 /// The entry under `/proc/sys/net` that `rest` (the path after it) names,
@@ -1901,6 +1905,11 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             mode: 0o100_644,
             ..crate::proc::stat(keys_line(c.processes.keys.limits(), file).len())
         },
+        // Mode 0666, root's: `pid_ns_ctl_handler` asks the writer itself.
+        Entry::NsLastPid => FileStat {
+            mode: 0o100_666,
+            ..crate::proc::stat(line(c.processes.last_pid(&pid_space(c)) as i32).len())
+        },
         Entry::PidMax => {
             let (uid, gid) = pid_owner(c);
             FileStat {
@@ -2192,6 +2201,12 @@ pub(crate) fn open(
         // `pid_table_root_permissions`: the namespace's root, or whoever has
         // `CAP_SYS_ADMIN` over it, has the owner's bits.
         Entry::PidMax => (Value::PidMax(pid_space(c)), Writers::PidAdmin(pid_space(c))),
+        // `pid_ns_ctl_handler`: anyone may open it to write, and a write
+        // asks for `checkpoint_restore_ns_capable` over the namespace.
+        Entry::NsLastPid => (
+            Value::NsLastPid(Arc::clone(c.processes), pid_space(c)),
+            Writers::PidRestorer(pid_space(c)),
+        ),
         Entry::Inotify(file) => (
             Value::Inotify(Arc::clone(&c.files.caches.notify), file),
             Writers::Root,
@@ -2226,7 +2241,8 @@ pub(crate) fn open(
         ),
     };
     let credentials = &c.process.credentials;
-    if flags & 3 != 0 && !writers.allow(credentials) {
+    let may_write = writers.allow(credentials);
+    if flags & 3 != 0 && !may_write && !matches!(writers, Writers::PidRestorer(_)) {
         return Err(Errno::EACCES);
     }
     let net_admin = writers.net_admin(credentials);
@@ -2237,6 +2253,7 @@ pub(crate) fn open(
         ptrace: credentials.capable(crate::credentials::CAP_SYS_PTRACE),
         rawio: credentials.may_map_low(),
         net_admin,
+        may_write,
         writers,
         stat: stat(c, entry),
         position: Mutex::new(0),
@@ -2265,6 +2282,10 @@ enum Writers {
     /// The root of the user namespace that owns this PID namespace, or
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
     PidAdmin(Arc<Namespace>),
+    /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
+    /// namespace that owns this PID namespace (`pid_ns_ctl_handler`), asked
+    /// at the write, not at the open.
+    PidRestorer(Arc<Namespace>),
 }
 
 impl Writers {
@@ -2273,8 +2294,8 @@ impl Writers {
             Self::None => false,
             Self::Root => credentials.euid == 0,
             Self::Owner(uid) => credentials.euid == *uid,
-            Self::Restorer(ipc) => {
-                let owner = ipc.owner();
+            Self::Restorer(space) | Self::PidRestorer(space) => {
+                let owner = space.owner();
                 credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
                     || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
             }
@@ -2345,6 +2366,9 @@ enum Value {
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
     /// The `kernel.pid_max` of the PID namespace of who opened it.
     PidMax(Arc<Namespace>),
+    /// The last number the PID namespace of who opened it handed out in
+    /// turn (`kernel.ns_last_pid`), which the processes keep for the first.
+    NsLastPid(Arc<crate::processes::Processes>, Arc<Namespace>),
 }
 
 /// A file of `/proc/sys/net` as opened: of the opener's network
@@ -2665,6 +2689,7 @@ impl Value {
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
+            Self::NsLastPid(processes, pid) => line(processes.last_pid(pid) as i32),
             Self::Constant(file, machine, host) => file
                 .int()
                 .map_or_else(|| file.string(machine, host.as_ref()), line),
@@ -2739,6 +2764,13 @@ impl Value {
                 );
                 let (value, consumed) = parse(buf, Some(bounds))?;
                 pid.set_pid_max(value as u32);
+                Ok(consumed)
+            }
+            // `proc_dointvec_minmax` from 0 to the namespace's own `pid_max`,
+            // then `idr_set_cursor` after the number written.
+            Self::NsLastPid(processes, pid) => {
+                let (value, consumed) = parse(buf, Some((0, pid.pid_max() as i32)))?;
+                processes.set_last_pid(pid, value as u32);
                 Ok(consumed)
             }
             // Taken whole by [`NetFile::take`], [`Uts::write`] and
@@ -2847,6 +2879,9 @@ struct SettingFile {
     /// Whether the opener had `CAP_NET_ADMIN` over the network namespace,
     /// for a write of `/proc/sys/net` that does not say who makes it.
     net_admin: bool,
+    /// Whether the opener may write it, which `kernel.ns_last_pid` asks
+    /// of a write that does not say who makes it.
+    may_write: bool,
     stat: FileStat,
     position: Mutex<u64>,
     flags: u32,
@@ -2879,6 +2914,9 @@ impl SettingFile {
                     credentials.may_map_low(),
                     self.writers.net_admin(credentials),
                 )
+            }
+            None if matches!(self.writers, Writers::PidRestorer(_)) && !self.may_write => {
+                return Err(Errno::EPERM);
             }
             None => (self.admin, self.ptrace, self.rawio, self.net_admin),
         };
@@ -3377,7 +3415,7 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Kernel(Kernel::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 32);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 33);
         assert_eq!(
             lookup(b"/proc/sys/kernel/keys", None),
             Some(Entry::Directory(Directory::Keys))
@@ -3390,6 +3428,10 @@ mod tests {
         assert_eq!(
             lookup(b"/proc/sys/kernel/pid_max", None),
             Some(Entry::PidMax)
+        );
+        assert_eq!(
+            lookup(b"/proc/sys/kernel/ns_last_pid", None),
+            Some(Entry::NsLastPid)
         );
         assert_eq!(
             lookup(b"/proc/sys/kernel/random/uuid", None),

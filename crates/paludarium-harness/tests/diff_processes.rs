@@ -1033,6 +1033,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_netlink_strict => ("netlink-strict", "process", root),
         processes_nofile_limit => ("nofile-limit", "process"),
+        // Makes PID namespaces, and its writes ask for capabilities.
+        processes_ns_last_pid => ("ns-last-pid", "process", root),
         processes_numa_maps => ("numa-maps", "process"),
         processes_offset => ("offset", "process"),
         processes_old_forms => ("old-forms", "process"),

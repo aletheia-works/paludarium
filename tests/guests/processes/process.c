@@ -37088,6 +37088,124 @@ static int pid_max_case(void) {
     return 0;
 }
 
+/* The ns-last-pid case: /proc/sys/kernel/ns_last_pid, the last number the
+   reader's PID namespace handed out. The first namespace's moves with the
+   machine, so only its form shows, and its file, 0666 and root's. The
+   rest is in a PID namespace of its own (A), whose init writes it and sees
+   its next child take the number after; that is bounded by A's own
+   pid_max. Someone other than root opens it to write, and the write asks
+   for CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN: nobody without them gets
+   EPERM, nobody with CAP_CHECKPOINT_RESTORE alone sets it. A namespace
+   made in A (B) has its own: B's init sets B's, and A's goes on by the
+   numbers A gives B's tasks. The case runs as root (natively through
+   sudo) to make the namespaces. */
+#define LP_FILE "/proc/sys/kernel/ns_last_pid"
+#define LP_CHECKPOINT_RESTORE (1ULL << 40)
+static long lp_write(const char *text) {
+    int fd = open(LP_FILE, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    long r = write(fd, text, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(fd);
+    return r;
+}
+static long long lp_read(void) {
+    char buf[64];
+    long long value = -1;
+    int formed = sl_number(LP_FILE, buf, sizeof buf, &value);
+    return formed == 1 ? value : -1000 + formed;
+}
+/* A child that exits at once, reaped: its number. */
+static pid_t lp_child(void) {
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid == 0) _exit(0);
+    if (kid > 0) waitpid(kid, NULL, 0);
+    return kid;
+}
+/* A write of `text` by a child that is nobody with only `caps`. */
+static long lp_write_as_nobody(uint64_t caps, const char *text) {
+    int result[2];
+    if (pipe(result)) return -2000;
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid == 0) {
+        long r = -3000;
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) || setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            r = -3001;
+        else if (caps_set(caps, caps, 0))
+            r = -3002;
+        else
+            r = lp_write(text);
+        if (write(result[1], &r, sizeof r) != sizeof r) _exit(1);
+        _exit(0);
+    }
+    close(result[1]);
+    long r = -2001;
+    if (read(result[0], &r, sizeof r) != sizeof r) r = -2002;
+    close(result[0]);
+    waitpid(kid, NULL, 0);
+    return r;
+}
+/* B's init. */
+static int lp_inner(void) {
+    long long last = lp_read();
+    long set = lp_write("50");
+    printf("B: last=%lld set=%ld", last, set);
+    pid_t kid = lp_child();
+    printf(" child=%d last=%lld\n", kid, lp_read());
+    fflush(stdout);
+    return 0;
+}
+/* A's init. */
+/* Each call on its own line: the order of a call's arguments is not C's. */
+static int lp_outer(void) {
+    long long last = lp_read();
+    long set = lp_write("100\n");
+    printf("A: last=%lld set=%ld", last, set);
+    pid_t kid = lp_child();
+    printf(" child=%d last=%lld\n", kid, lp_read());
+    long pid_max = pm_write("400");
+    long above = lp_write("401");
+    long at = lp_write("400");
+    printf("A: pid_max=%ld above=%ld at=%ld", pid_max, above, at);
+    kid = lp_child();
+    printf(" child=%d negative=%ld\n", kid, lp_write("-1"));
+    long nobody = lp_write_as_nobody(0, "200");
+    long restorer = lp_write_as_nobody(LP_CHECKPOINT_RESTORE, "200");
+    printf("A: nobody=%ld restorer=%ld last=%lld\n", nobody, restorer, lp_read());
+    fflush(stdout);
+    if (unshare(CLONE_NEWPID)) return 4;
+    pid_t init = fork();
+    if (init == 0) _exit(lp_inner());
+    int status = 0;
+    waitpid(init, &status, 0);
+    printf("A: B's init=%d status=%d last=%lld\n", init, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+           lp_read());
+    fflush(stdout);
+    return 0;
+}
+static int ns_last_pid_case(void) {
+    long long first = lp_read();
+    printf("first: formed=%d\n", first >= 0);
+    struct stat st;
+    int r = stat(LP_FILE, &st);
+    printf("first: stat=%d mode=%o uid=%u gid=%u\n", r, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid,
+           (unsigned)st.st_gid);
+    if (unshare(CLONE_NEWPID)) {
+        printf("unshare=%d\n", -errno);
+        return 0;
+    }
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) _exit(lp_outer());
+    int status = 0;
+    waitpid(init, &status, 0);
+    printf("A's init=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The affinity-reuse case: a thread's CPU mask goes with it. A thread
    pinned to one CPU exits, and the thread that takes its TID again, made
    by a thread that never set a mask, has its maker's mask, not the one
@@ -51882,6 +52000,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
+    if (!strcmp(mode, "ns-last-pid")) return ns_last_pid_case();
     if (!strcmp(mode, "affinity-reuse")) return affinity_reuse_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();

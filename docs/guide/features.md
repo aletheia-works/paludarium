@@ -3644,7 +3644,14 @@ kernel.
   it, after the last it handed out in turn, and from the end goes back to 1,
   or to 300 (`RESERVED_PIDS`) once its numbering has passed that, taking
   again those freed, as `alloc_pid`'s `idr_alloc_cyclic`; `fork` and
-  `clone` fail with `EAGAIN` when none is free. A number is freed once no
+  `clone` fail with `EAGAIN` when none is free.
+  `/proc/sys/kernel/ns_last_pid` (Linux's with `CONFIG_CHECKPOINT_RESTORE`)
+  is the last number the reader's PID namespace handed out in turn, of mode
+  0666 and root's: anyone may open it to write, and a write asks for
+  `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user namespace that
+  owns the namespace (`pid_ns_ctl_handler`, `EPERM`) and takes an `int`
+  from 0 to that namespace's own `pid_max` (`EINVAL`); the namespace then
+  hands out in turn the first free number after it. A number is freed once no
   task has it as its own, its group's or its session's (`free_pid`), and a
   thread's that has exited once its tracer has waited for it. What keeps a
   task (a pidfd, a file owner, a `/proc` directory or a working directory in

@@ -9909,6 +9909,7 @@ mod id_reuse {
     const AT_FDCWD: u64 = -100_i64 as u64;
     const NEWPID: u64 = 0x2000_0000;
     const PID_MAX: &str = "/proc/sys/kernel/pid_max";
+    const LAST_PID: &str = "/proc/sys/kernel/ns_last_pid";
     fn e(error: Errno) -> u64 {
         error.to_syscall_return()
     }
@@ -10431,6 +10432,86 @@ mod id_reuse {
         assert_eq!(write(&mut i, &mut it, &im, PID_MAX, "301"), 3);
         assert_eq!(read(&mut i, &mut it, &im, PID_MAX), b"301\n");
         assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"5000\n");
+    }
+    #[test]
+    fn ns_last_pid_moves_the_next_id_and_asks_the_writer_to_restore() {
+        let (mut k, mut t, m) = setup();
+        let last = k.processes.task_counts().1;
+        assert_eq!(
+            read(&mut k, &mut t, &m, LAST_PID),
+            format!("{last}\n").as_bytes()
+        );
+        // Mode 0666, root's.
+        put_path(&m, LAST_PID);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 4, [DATA, DATA + 0x400, 0, 0, 0, 0]),
+            0
+        );
+        let mut mode = [0; 4];
+        m.read(GuestAddr(DATA + 0x400 + 24), &mut mode).unwrap();
+        assert_eq!(u32::from_le_bytes(mode), 0o100_666);
+        assert_eq!(write(&mut k, &mut t, &m, LAST_PID, "500\n"), 4);
+        assert_eq!(read(&mut k, &mut t, &m, LAST_PID), b"500\n");
+        let (child, ct, cm) = fork(&mut k, &mut t, &m);
+        assert_eq!(ct.tid, 501);
+        assert_eq!(read(&mut k, &mut t, &m, LAST_PID), b"501\n");
+        drop((child, cm));
+        // From 0 to the namespace's `pid_max`, which it may be.
+        assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "1000"), 4);
+        for bad in ["-1", "1001", "x"] {
+            assert_eq!(
+                write(&mut k, &mut t, &m, LAST_PID, bad),
+                e(Errno::EINVAL),
+                "{bad}"
+            );
+        }
+        assert_eq!(write(&mut k, &mut t, &m, LAST_PID, "1000"), 4);
+        assert_eq!(k.processes.allocate(), Ok(300));
+        assert_eq!(write(&mut k, &mut t, &m, LAST_PID, "0"), 1);
+        assert_eq!(read(&mut k, &mut t, &m, LAST_PID), b"0\n");
+        // Anyone may open it to write; the write asks for
+        // `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN`.
+        t.state.credentials.euid = 1000;
+        t.state.credentials.effective = 0;
+        assert_eq!(write(&mut k, &mut t, &m, LAST_PID, "700"), e(Errno::EPERM));
+        assert_eq!(read(&mut k, &mut t, &m, LAST_PID), b"0\n");
+        t.state.credentials.effective = crate::credentials::CAP_CHECKPOINT_RESTORE;
+        assert_eq!(write(&mut k, &mut t, &m, LAST_PID, "700"), 3);
+        assert_eq!(read(&mut k, &mut t, &m, LAST_PID), b"700\n");
+    }
+    #[test]
+    fn ns_last_pid_of_a_nested_namespace_is_its_own() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        syscall(&mut k, &mut t, &m, 57, [0; 6]);
+        let (mut i, mut it) = k.take_child().unwrap();
+        let im = i.take_spawn_memory().unwrap();
+        im.map_shared(
+            Some(GuestAddr(DATA)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .ok();
+        let outer = read(&mut k, &mut t, &m, LAST_PID);
+        assert_eq!(read(&mut i, &mut it, &im, LAST_PID), b"1\n");
+        // Bounded by its own `pid_max`.
+        assert_eq!(write(&mut i, &mut it, &im, PID_MAX, "400"), 3);
+        assert_eq!(
+            write(&mut i, &mut it, &im, LAST_PID, "401"),
+            e(Errno::EINVAL)
+        );
+        assert_eq!(write(&mut i, &mut it, &im, LAST_PID, "50"), 2);
+        let number = syscall(&mut i, &mut it, &im, 57, [0; 6]);
+        assert_eq!(number, 51);
+        assert_eq!(read(&mut i, &mut it, &im, LAST_PID), b"51\n");
+        // The outer namespace's goes on as it was, by one for the child.
+        let (_, child) = i.take_child().unwrap();
+        assert_eq!(
+            read(&mut k, &mut t, &m, LAST_PID),
+            format!("{}\n", child.tid).as_bytes()
+        );
+        assert_ne!(read(&mut k, &mut t, &m, LAST_PID), outer);
     }
     #[test]
     fn a_group_keeps_its_number_in_a_nested_namespace_after_its_leader_is_reaped() {

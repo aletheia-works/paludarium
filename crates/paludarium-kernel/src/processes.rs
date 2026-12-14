@@ -2358,6 +2358,24 @@ impl Processes {
     fn serials(&self) -> std::sync::MutexGuard<'_, Serials> {
         self.serials.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// The last number PID namespace `space` handed out in turn, which
+    /// `kernel.ns_last_pid` shows (`idr_get_cursor` less 1): the last ID for
+    /// the first namespace.
+    pub(crate) fn last_pid(&self, space: &Namespace) -> u32 {
+        space
+            .last_number()
+            .unwrap_or_else(|| self.serials().last_id)
+    }
+    /// Sets the last number PID namespace `space` handed out in turn, so
+    /// that the next one handed out in turn is the first free one after it
+    /// (`kernel.ns_last_pid`'s `idr_set_cursor`).
+    pub(crate) fn set_last_pid(&self, space: &Namespace, number: u32) {
+        if space.is_first() {
+            self.serials().last_id = number;
+        } else {
+            space.set_last_number(number);
+        }
+    }
     /// The handing out of task ID `id` that is in use, to keep for the task,
     /// group or session it names; serial 0, which [`Self::refers`] never
     /// takes, when the ID is free.

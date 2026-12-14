@@ -658,8 +658,13 @@ pub(super) struct Stamping {
     pub(super) from: usize,
     pub(super) stream: Weak<Stream>,
     pub(super) wscale: u8,
+    /// The connection, whose sending socket's TOS, traffic class, TTL and
+    /// priority each packet takes as it goes, and that socket's namespace,
+    /// whose flow labels it takes then too (`ip_queue_xmit`, `ip6_xmit`).
+    pub(super) link: Weak<Link>,
+    pub(super) network: Weak<super::Network>,
     /// The Ethernet addresses its packets go with, and the device.
-    pub(super) link: ([u8; 6], [u8; 6], u32),
+    pub(super) device: ([u8; 6], [u8; 6], u32),
     /// The socket's IPv4 ID (`inet_id`).
     pub(super) id: AtomicU16,
     pub(super) host: Arc<dyn paludarium_host::Host>,
@@ -669,7 +674,18 @@ pub(super) struct Stamping {
 
 impl Stamper for Stamping {
     fn sent(&self, segment: &Segment<'_>, kinds: &[u32], key: u64) -> Vec<u8> {
-        let mut data = tcp_header((&self.sent, &self.names), (self.from, self.wscale), segment);
+        let mut sent = self.sent.clone();
+        if let Some(link) = self.link.upgrade() {
+            let sender = link.sender(self.from);
+            sent.priority = sender.priority;
+            sent.tos = sender.tos;
+            sent.tclass = sender.tclass;
+            sent.ttl = sender.ttl;
+            if let Some(network) = self.network.upgrade() {
+                sent.labelled = network.labels(sender.auto_label);
+            }
+        }
+        let mut data = tcp_header((&sent, &self.names), (self.from, self.wscale), segment);
         let header = data.len();
         tcp_payload(&self.stream, segment, &mut data);
         let payload = data[header..].to_vec();
@@ -680,13 +696,13 @@ impl Stamper for Stamping {
         let id = self
             .id
             .fetch_add(segment.segments.max(1) as u16, Ordering::Relaxed);
-        let (dst, src, device) = self.link;
-        let v4 = self.sent.from.is_ipv4();
+        let (dst, src, device) = self.device;
+        let v4 = sent.from.is_ipv4();
         let mut frame = ethernet(dst, src, v4);
         if v4 {
-            frame.extend(self.sent.ipv4(TCP, data.len(), id, true));
+            frame.extend(sent.ipv4(TCP, data.len(), id, true));
         } else {
-            frame.extend(self.sent.ipv6(TCP, data.len()));
+            frame.extend(sent.ipv6(TCP, data.len()));
         }
         frame.extend(data);
         for &kind in kinds {

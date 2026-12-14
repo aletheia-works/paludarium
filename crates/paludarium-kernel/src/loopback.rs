@@ -595,13 +595,17 @@ impl Link {
     pub(crate) fn set_stamper(
         &self,
         side: usize,
-        make: impl FnOnce(Weak<Stream>, Names) -> Arc<dyn Stamper>,
+        make: impl FnOnce(Weak<Stream>, Weak<Link>, Names) -> Arc<dyn Stamper>,
     ) {
         if self.flows().stamps(side) {
             return;
         }
         let names = *self.names.get_or_init(|| Names::new(&self.host));
-        let stamper = make(Weak::clone(&self.streams[side]), names);
+        let stamper = make(
+            Weak::clone(&self.streams[side]),
+            Weak::clone(&self.this),
+            names,
+        );
         self.flows().set_stamper(side, stamper);
     }
     /// `snd_una` and `write_seq` of `side`, in bytes from its first.

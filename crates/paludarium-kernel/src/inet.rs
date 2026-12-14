@@ -3574,7 +3574,7 @@ impl InetSocket {
             self.uid.load(Ordering::SeqCst),
             self.gid.load(Ordering::SeqCst),
         );
-        let mut sent = arrival::Sent::new(
+        let sent = arrival::Sent::new(
             own,
             peer,
             options.type_of_service as u8,
@@ -3583,11 +3583,6 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
-        let me = link.sender(side);
-        sent.tos = me.tos;
-        sent.tclass = me.tclass;
-        sent.ttl = me.ttl;
-        sent.labelled = self.network.labels(me.auto_label);
         // Its packets leave by the device theirs come in on.
         let device = match way {
             arrival::Way::Loopback => ([0; 6], [0; 6], crate::netdev::LOOPBACK_OIF),
@@ -3601,14 +3596,17 @@ impl InetSocket {
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
         let report = self.stamp_notify();
-        link.set_stamper(side, move |stream, names| {
+        let network = Arc::downgrade(&self.network);
+        link.set_stamper(side, move |stream, link, names| {
             Arc::new(arrival::Stamping {
                 sent,
                 names,
                 from: side,
                 stream,
                 wscale,
-                link: device,
+                link,
+                network,
+                device,
                 id,
                 host,
                 queue,
@@ -8299,13 +8297,6 @@ impl DatagramControl {
         if v6 { self.hops } else { self.ttl }
     }
 }
-/// A `SOL_SOCKET` message of a datagram's sendmsg, as `__sock_cmsg_send`
-/// checks it, of `size` bytes: `SO_MARK`, `SO_TIMESTAMPING` (either),
-/// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
-/// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
-/// needs `SO_TXTIME`, which no socket has here, and another type is
-/// `EINVAL`. Only `SO_TIMESTAMPING` and `SCM_TS_OPT_ID` do more here
-/// ([`DatagramControl`]).
 /// The control buffer of a TCP socket's sendmsg (`sock_cmsg_send`): each
 /// message whole in it (`CMSG_OK`), and of `SOL_SOCKET`'s, each as
 /// [`sock_control`] checks it, `SCM_TS_OPT_ID` refused (`EINVAL`, as
@@ -8349,6 +8340,13 @@ fn stream_control(control: &[u8]) -> Result<Option<u32>, Errno> {
     }
     Ok(record)
 }
+/// A `SOL_SOCKET` message of a datagram's sendmsg, as `__sock_cmsg_send`
+/// checks it, of `size` bytes: `SO_MARK`, `SO_TIMESTAMPING` (either),
+/// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
+/// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
+/// needs `SO_TXTIME`, which no socket has here, and another type is
+/// `EINVAL`. Only `SO_TIMESTAMPING` and `SCM_TS_OPT_ID` do more here
+/// ([`DatagramControl`]).
 fn sock_control(kind: i32, size: usize) -> Result<(), Errno> {
     match kind {
         36 | 37 | 65 | 81 | 12 | 79 if size == 16 + 4 => Ok(()),

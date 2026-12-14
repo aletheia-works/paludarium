@@ -22410,6 +22410,29 @@ mod transmit_stamps {
         assert_eq!(read_error(&mut f, b).0 as i64, -11);
     }
 
+    /// A packet's header takes the socket's TTL and TOS as it goes, not as
+    /// its first stamp was asked for (`ip_queue_xmit`).
+    #[test]
+    fn a_tcp_stamp_s_header_has_the_socket_s_ttl_and_tos_as_it_went() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, TX_SOFTWARE | SOFTWARE);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (_, _, _, _, data) = read_error(&mut f, b);
+        assert_eq!((data[15], data[22]), (0, 64));
+        // IP_TTL 9 and IP_TOS 0x10.
+        for (name, value) in [(2u64, 9u32), (1, 0x10)] {
+            f.mem
+                .write(GuestAddr(DATA + 0x80), &value.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, &[b, 0, name, DATA + 0x80, 4]), 0);
+        }
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (_, _, _, _, data) = read_error(&mut f, b);
+        assert_eq!((data[15], data[22]), (0x10, 9));
+    }
+
     #[test]
     fn a_tcp_send_s_control_message_asks_for_its_stamps() {
         let mut f = fixture();

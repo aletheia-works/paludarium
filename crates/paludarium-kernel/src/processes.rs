@@ -2562,11 +2562,11 @@ impl Processes {
         }
     }
     /// Linux's `check_kill_permission` of `number` from a thread of `caller`
-    /// to process `pid` through its thread `named`: an invalid signal is left
-    /// for delivery to refuse (EINVAL first), its own process may always be
-    /// signalled, and SIGCONT may also be sent within the session. Then a
-    /// Landlock domain that scopes signals keeps the sender from a thread
-    /// outside it (`hook_task_kill`, `EPERM`).
+    /// to process `pid` through its thread `named`: an invalid signal is
+    /// `EINVAL` before any permission is looked at, its own process may
+    /// always be signalled, and SIGCONT may also be sent within the session.
+    /// Then a Landlock domain that scopes signals keeps the sender from a
+    /// thread outside it (`hook_task_kill`, `EPERM`).
     fn check_kill(
         entries: &BTreeMap<u32, Entry>,
         caller: u32,

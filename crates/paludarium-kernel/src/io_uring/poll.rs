@@ -14,8 +14,8 @@ use paludarium_types::Errno;
 
 use super::{
     Armed, CQE_F_MORE, Deferred, Done, EALREADY, ECANCELED, IOSQE_CQE_SKIP_SUCCESS, Node, Polls,
-    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, issue_link, ready,
-    u16_at, u32_at, u64_at, wake,
+    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, goes_on, issue_link,
+    ready, u16_at, u32_at, u64_at, wake,
 };
 use crate::aio;
 use crate::syscalls::Context;
@@ -195,6 +195,7 @@ pub(super) fn add(
         hub: Arc::clone(&c.files.readiness),
         polled: found.file,
         mask,
+        edge: None,
         chain,
         held,
         watch: None,
@@ -281,7 +282,7 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
 /// task work.
 pub(super) fn look(armed: &mut Armed) -> Look {
     let Some(watch) = &mut armed.watch else {
-        return if ready(&armed.polled, armed.mask) {
+        return if goes_on(&armed.polled, armed.mask, armed.edge) {
             Look::Goes
         } else {
             Look::Waits

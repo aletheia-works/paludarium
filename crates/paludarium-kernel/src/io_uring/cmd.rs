@@ -1,6 +1,11 @@
 //! `IORING_OP_URING_CMD` and `_URING_CMD128`, as Linux 7.0 runs them: a
 //! command to the request's file, which only a socket takes here
 //! (`io_uring_cmd_sock`).
+//!
+//! A socket's `SOCKET_URING_OP_TX_TIMESTAMP` that cannot post a stamp for
+//! a full completion queue ends with `ENOBUFS`, as Linux master does since
+//! 3a3d93070c5e, a fix for 7.0, where it waits on and the stamps it put
+//! back wait for another.
 
 use std::sync::Arc;
 
@@ -8,9 +13,10 @@ use paludarium_host::FileHandle;
 use paludarium_types::Errno;
 
 use super::{
-    EOPNOTSUPP, IOSQE_BUFFER_SELECT, IOSQE_FIXED_FILE, Ring, SETUP_CQE_MIXED, SETUP_CQE32, Waits,
-    Work, file_of, int_at, u32_at, u64_at,
+    CQE_F_32, CQE_F_MORE, ENOBUFS, EOPNOTSUPP, IOSQE_BUFFER_SELECT, IOSQE_FIXED_FILE, POLL_UNMASK,
+    Ring, SETUP_CQE_MIXED, SETUP_CQE32, Waits, Work, file_of, int_at, u32_at, u64_at,
 };
+use crate::inet::TakenStamp;
 use crate::syscalls::Context;
 
 pub(super) const OP_URING_CMD: u8 = 46;
@@ -29,8 +35,11 @@ const GETSOCKNAME: u32 = 5;
 
 const SOL_SOCKET: u32 = 1;
 
+/// `IORING_TIMESTAMP_TYPE_SHIFT`: where a stamp's kind goes in its
+/// completion's flags.
+const TIMESTAMP_TYPE_SHIFT: u32 = 17;
+
 /// A command, with the entry's fields it reads as it runs.
-#[derive(Debug)]
 pub(super) struct Cmd {
     fd: i32,
     fixed: bool,
@@ -44,6 +53,11 @@ pub(super) struct Cmd {
     optlen: u32,
     /// `optval`, also `addr3`.
     optval: u64,
+    /// A `_TX_TIMESTAMP` that waits for its socket's errors, which runs as
+    /// they come (`REQ_F_APOLL_MULTISHOT`).
+    armed: bool,
+    /// The stamps a `_TX_TIMESTAMP` took to post, and its socket.
+    taken: Option<(Arc<dyn FileHandle>, Vec<TakenStamp>)>,
 }
 
 /// `io_uring_cmd_prep`: `__pad1` set, a flag it does not know, or
@@ -68,6 +82,8 @@ pub(super) fn prepare(flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
         flags: cmd_flags,
         optlen: u32_at(sqe, 44),
         optval: u64_at(sqe, 48),
+        armed: false,
+        taken: None,
     })))
 }
 
@@ -88,20 +104,94 @@ pub(super) fn prepare(flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
 ///   gives the socket's name, or its peer's with `optlen` 1 (more is
 ///   `EINVAL`), into `addr`, with its length at `addr3`, as
 ///   `getsockname` and `getpeername` do.
-/// - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`), and gives no
-///   timestamps here (`EOPNOTSUPP`; the limitations say so).
-pub(super) fn run(c: &mut Context<'_>, ring: &Ring, cmd: &Cmd) -> (i32, u32, bool, Option<Waits>) {
-    let res = match file_of(c, ring, cmd.fd, cmd.fixed) {
-        Ok(found) => socket_command(c, ring, cmd, &found.file),
-        Err(e) => Err(e),
+/// - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`), then waits for
+///   its socket's errors ([`timestamps`]).
+pub(super) fn run(
+    c: &mut Context<'_>,
+    ring: &Ring,
+    cmd: &mut Cmd,
+) -> (i32, u32, bool, Option<Waits>) {
+    let found = match file_of(c, ring, cmd.fd, cmd.fixed) {
+        Ok(found) => found,
+        Err(e) => return (-e.0, 0, true, None),
     };
-    let res = res.unwrap_or_else(|e| -e.0);
+    if cmd.op == TX_TIMESTAMP && crate::sockets::is_socket(&found.file) {
+        return match timestamps(ring, cmd, found) {
+            Ok(waits) => (0, 0, false, Some(waits)),
+            Err(e) => (-e.0, 0, true, None),
+        };
+    }
+    let res = socket_command(c, cmd, &found.file).unwrap_or_else(|e| -e.0);
     (res, 0, res < 0, None)
+}
+
+/// `io_uring_cmd_timestamp`: a socket's `SOCKET_URING_OP_TX_TIMESTAMP`.
+/// It first waits for the socket's errors, or goes on at once if it has
+/// some (`io_cmd_poll_multishot`). Each time it runs after, it takes the
+/// stamps of the error queue that hold no bytes ([`post_stamps`] posts
+/// them), and waits for the next error the socket reports, as Linux's
+/// edge-triggered poll does: a stamp it leaves does not run it again.
+fn timestamps(ring: &Ring, cmd: &mut Cmd, found: crate::files::Descriptor) -> Result<Waits, Errno> {
+    if ring.flags & (SETUP_CQE32 | SETUP_CQE_MIXED) == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let file = Arc::clone(&found.file);
+    let edge = std::mem::replace(&mut cmd.armed, true).then(|| {
+        let socket = crate::inet::of(&file);
+        let seen = socket.map_or(0, crate::inet::InetSocket::error_reports);
+        let taken = socket.map(crate::inet::InetSocket::take_tx_stamps);
+        if let Some(taken) = taken.filter(|taken| !taken.is_empty()) {
+            cmd.taken = Some((Arc::clone(&file), taken));
+        }
+        seen
+    });
+    Ok(Waits {
+        file,
+        mask: POLL_UNMASK,
+        kept: None,
+        found: (found, None),
+        edge,
+    })
+}
+
+/// `io_process_timestamp_skb`: posts each stamp a `_TX_TIMESTAMP` took as
+/// a 32-byte completion that more follow (`IORING_CQE_F_MORE`), of its
+/// key, with its kind in the flags, and its time in the other 16 bytes
+/// (`struct io_timespec`). One that does not fit goes back to the error
+/// queue's head with those after it, and the command ends with `ENOBUFS`
+/// (Linux master's 3a3d93070c5e), the completion it gives then.
+pub(super) fn post_stamps(
+    ring: &Ring,
+    user_data: u64,
+    cmd: &mut Cmd,
+) -> Option<(i32, u32, bool, Option<Waits>)> {
+    let (file, taken) = cmd.taken.take()?;
+    let socket = crate::inet::of(&file)?;
+    let wide = if ring.flags & SETUP_CQE_MIXED != 0 {
+        CQE_F_32
+    } else {
+        0
+    };
+    let mut left = taken.into_iter();
+    while let Some(stamp) = left.next() {
+        let (seconds, nanoseconds) = stamp.at();
+        let flags = CQE_F_MORE | wide | stamp.kind() << TIMESTAMP_TYPE_SHIFT;
+        if !ring.post_aux32(
+            user_data,
+            stamp.key().cast_signed(),
+            flags,
+            [seconds, nanoseconds],
+        ) {
+            socket.put_back(std::iter::once(stamp).chain(left).collect());
+            return Some((-ENOBUFS.0, 0, true, None));
+        }
+        socket.give_up(stamp);
+    }
+    None
 }
 
 fn socket_command(
     c: &mut Context<'_>,
-    ring: &Ring,
     cmd: &Cmd,
     file: &Arc<dyn FileHandle>,
 ) -> Result<i32, Errno> {
@@ -136,12 +226,6 @@ fn socket_command(
                 0,
             ];
             crate::sockets::route_file(c, 54, a, file).map(fits)
-        }
-        TX_TIMESTAMP => {
-            if ring.flags & (SETUP_CQE32 | SETUP_CQE_MIXED) == 0 {
-                return Err(Errno::EINVAL);
-            }
-            Err(EOPNOTSUPP)
         }
         GETSOCKNAME => {
             // Its `ioprio` is 0: no command takes one (`io_init_req`).

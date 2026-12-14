@@ -811,9 +811,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
   `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、コマンド `IORING_OP_URING_CMD` と `_URING_CMD128` だけです。Linux 7.0 のほかの操作は `EOPNOTSUPP` で完了します。
   コマンドを受け取るのはソケットだけです。Linux でコマンドを受け取るデバイス（NVMe、ublk、FUSE）は
-  どれもここにないからです。32 バイトの完了でのソケットの `SOCKET_URING_OP_TX_TIMESTAMP` は
-  `EOPNOTSUPP` です。Linux 7.0 はソケットのエラーキューにある送信のタイムスタンプを書きます。
-  差分テストはこれを比べません。
+  どれもここにないからです。ソケットの `SOCKET_URING_OP_TX_TIMESTAMP` が、完了のキューが
+  いっぱいでタイムスタンプを書けないときは、Linux master の 3a3d93070c5e 以降と同じく
+  `ENOBUFS` で終わります。Linux 7.0 はタイムスタンプをキューに戻して待ち続けます。しかし
+  その poll はエッジトリガーで、完了のキューが空いても誰も動かし直さないので、タイムスタンプは
+  別のエラーが来るまで残り、書かれないままになることもあります。master が stable にも向けて
+  直した不具合を再現しないため、ここは 7.0 に従う原則の例外です。テストのランナーのカーネルに
+  修正が入っているかは分からないので、差分テストはこれを比べません。また、このコマンドが
+  動き直すのはソケットにエラーが報告されたときだけです。Linux は、TCP の接続の状態の変化の
+  ような、キーのないソケットの起床でも動き直します。そのときもソケットのフラグが変わって
+  いなければ、新しく書くものはありません。
   `IORING_URING_CMD_MULTISHOT` のソケットのコマンドが成功すると、Linux master の
   360941242f09 以降と同じく、その結果で完了します。Linux 7.0 は何も書かずに要求を持ったままにし、
   その要求は完了も取り消しもできないため、要求とそのファイルがリークします。
@@ -1373,7 +1380,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
-  `SO_PRIORITY` です。TCP のソケットもこれらを確かめます。接続した TCP のソケットの
+  `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
+  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。接続した TCP のソケットの
   `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
   デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない

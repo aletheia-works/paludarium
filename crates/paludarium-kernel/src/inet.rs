@@ -25,7 +25,7 @@ use paludarium_host::net::{Driver, Event, Lookup, Phase, Stream};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 mod arrival;
@@ -2608,6 +2608,27 @@ struct QueuedError {
     /// `ipv6_local_error`).
     size: usize,
 }
+/// A transmit stamp an io_uring command took from the error queue
+/// ([`InetSocket::take_tx_stamps`]).
+#[derive(Debug)]
+pub(crate) struct TakenStamp {
+    error: QueuedError,
+}
+impl TakenStamp {
+    /// `ee_data`: its key.
+    pub(crate) fn key(&self) -> u32 {
+        self.error.data
+    }
+    /// `ee_info`: its kind (`SCM_TSTAMP_*`).
+    pub(crate) fn kind(&self) -> u32 {
+        self.error.info
+    }
+    /// When it was made, in seconds and nanoseconds since the epoch.
+    pub(crate) fn at(&self) -> (u64, u64) {
+        let at = self.error.stamped.unwrap_or(0);
+        (at / 1_000_000_000, at % 1_000_000_000)
+    }
+}
 impl QueuedError {
     /// Whether it is an ICMP error, which `sk_err` follows
     /// (`is_icmp_err_skb`).
@@ -3237,8 +3258,17 @@ struct Signals {
     no_space: AtomicBool,
     /// Where `F_SETOWN`'s owner lives, for an urgent byte's `SIGURG`.
     processes: Mutex<Weak<crate::processes::Processes>>,
+    /// How many times an error was reported (`sk_error_report`), each a
+    /// wake-up of `EPOLLERR` that an edge-triggered wait sees.
+    reports: AtomicU64,
 }
 impl Signals {
+    /// `sk_error_report`: counts the report, then signals `POLL_ERR` with
+    /// `O_ASYNC`.
+    fn error(&self) {
+        self.reports.fetch_add(1, Ordering::SeqCst);
+        self.send(Reason::Error);
+    }
     /// An urgent byte came, as Linux's `sk_send_sigurg`: `SIGURG` to the
     /// owner, if any, and then `POLL_PRI` with `O_ASYNC`.
     fn urgent(&self) {
@@ -3323,7 +3353,7 @@ fn stream_waker(
         let stream = Weak::upgrade(&stream);
         match event {
             Event::Connected => signals.send(Reason::Out),
-            Event::Failed => signals.send(Reason::Error),
+            Event::Failed => signals.error(),
             Event::Received => signals.waking(Reason::In),
             Event::Ended => {
                 signals.waking(
@@ -3567,7 +3597,7 @@ impl InetSocket {
     fn stamp_notify(&self) -> crate::loopback::Notify {
         let (signals, hub) = (Arc::clone(&self.signals), Arc::clone(&self.hub));
         Arc::new(move || {
-            signals.send(Reason::Error);
+            signals.error();
             hub.changed();
         })
     }
@@ -3630,8 +3660,55 @@ impl InetSocket {
     }
     /// Tells of an error (`sk_error_report`).
     fn report_error(&self) {
-        self.signals.send(Reason::Error);
+        self.signals.error();
         self.hub.changed();
+    }
+    /// How many times an error was reported to the socket
+    /// (`sk_error_report`), which an io_uring command waits for the next
+    /// of as an edge (`EPOLLET`).
+    pub(crate) fn error_reports(&self) -> u64 {
+        self.signals.reports.load(Ordering::SeqCst)
+    }
+    /// Takes from the error queue the transmit stamps that hold no bytes
+    /// and have a time the flags report, in order, leaving the rest where
+    /// they were (`io_uring_cmd_timestamp`, `skb_has_tx_timestamp`): no
+    /// device here makes hardware stamps. What they take of the receive
+    /// buffer stays taken until they are given up ([`Self::give_up`]) or
+    /// put back ([`Self::put_back`]).
+    pub(crate) fn take_tx_stamps(&self) -> Vec<TakenStamp> {
+        let options = *self.options();
+        let mut s = self.lock();
+        Self::collect_stamps(&mut s, &options);
+        if !options.timestamps.reports_software() {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut left = VecDeque::new();
+        for error in std::mem::take(&mut s.errors) {
+            if error.origin == ErrorOrigin::Timestamping
+                && error.errno == ENOMSG
+                && error.bytes.is_empty()
+                && error.stamped.is_some_and(|at| at != 0)
+            {
+                taken.push(TakenStamp { error });
+            } else {
+                left.push_back(error);
+            }
+        }
+        s.errors = left;
+        taken
+    }
+    /// Gives up a stamp [`Self::take_tx_stamps`] took (`consume_skb`).
+    pub(crate) fn give_up(&self, stamp: TakenStamp) {
+        self.lock().rmem -= stamp.error.size;
+    }
+    /// Puts back at the queue's head the stamps [`Self::take_tx_stamps`]
+    /// took and did not give up, in their order (`skb_queue_splice`).
+    pub(crate) fn put_back(&self, stamps: Vec<TakenStamp>) {
+        let mut s = self.lock();
+        for stamp in stamps.into_iter().rev() {
+            s.errors.push_front(stamp.error);
+        }
     }
     /// ICMP's destination unreachable error `which` for the datagram of
     /// `bytes` this socket sent to `to`, which comes back in on `device`

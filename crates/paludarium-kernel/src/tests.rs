@@ -10579,10 +10579,157 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 6, 0, 0, 0)), -95);
         assert_eq!(one(&mut f, &r, &e), -95);
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 1, 0, 0, 0)), -95);
-        // TX_TIMESTAMP wants 32-byte completions, and gives none here.
+        // TX_TIMESTAMP wants 32-byte completions, then waits for the
+        // socket's errors, which an AF_UNIX socket has none of.
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 4, 0, 0, 0)), einval);
         let wide = ring_with(&mut f, 1 << 11);
-        assert_eq!(one(&mut f, &wide, &uring_cmd(a, 4, 0, 0, 0)), -95);
+        push(&mut f, &wide, 0, &uring_cmd(a, 4, 0, 0, 0));
+        assert_eq!(f.ret(426, &[wide.fd, 1, 0, 0]), 1);
+        assert_eq!(u32_at(&f, wide.rings + 12), 0);
+    }
+
+    /// A UDP socket bound on the loopback, whose name it gives at `to`, and
+    /// one that sends to it with `SO_TIMESTAMPING`'s `flags`.
+    fn stamped_pair(f: &mut Fixture, to: u64, flags: u32) -> (u64, u64) {
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem
+            .write(GuestAddr(to + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[a, to, to + 16]), 0);
+        let b = f.ret(41, &[2, 2, 0]);
+        f.mem
+            .write(GuestAddr(to + 32), &flags.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[b, 1, 37, to + 32, 4]), 0);
+        (a, b)
+    }
+
+    /// A datagram of 4 bytes from `b` to the name at `to`.
+    fn send_four(f: &mut Fixture, b: u64, to: u64) {
+        f.mem.write(GuestAddr(to + 48), b"four").unwrap();
+        assert_eq!(f.ret(44, &[b, to + 48, 4, 0, to, 16]), 4);
+    }
+
+    /// A `recvmsg` of `MSG_ERRQUEUE` on `fd`: the bytes it read, or the
+    /// error.
+    fn read_queued_error(f: &mut Fixture, fd: u64) -> i64 {
+        let (msg, buf, control) = (DATA + 0xa00, DATA + 0xb00, DATA + 0xc00);
+        f.mem.write_u64(GuestAddr(msg + 0x80), buf).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 0x88), 128).unwrap();
+        for (i, word) in [0, 0, msg + 0x80, 1, control, 256, 0].iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(msg + 8 * i as u64), *word)
+                .unwrap();
+        }
+        f.ret(47, &[fd, msg, 0x2040]) as i64
+    }
+
+    // SOF_TIMESTAMPING_TX_SOFTWARE, _SOFTWARE, _OPT_ID, _TX_SCHED and
+    // _OPT_TSONLY; IORING_CQE_F_MORE.
+    const STAMP_EVERY: u32 = 1 << 1 | 1 << 4 | 1 << 7 | 1 << 8 | 1 << 11;
+    const F_MORE: u32 = 1 << 1;
+
+    #[test]
+    fn uring_cmd_tx_timestamp_posts_stamps_as_linux_7_0_does() {
+        let mut f = fixture();
+        let to = DATA + 0x900;
+        let (_, b) = stamped_pair(&mut f, to, STAMP_EVERY);
+        let r = ring_of(&mut f, 1 << 11);
+        // It waits for the socket's errors.
+        push_at(&mut f, &r, 0, 64, &uring_cmd(b, 4, 0, 0, 0), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 0);
+        // A datagram's two stamps, each a 32-byte completion of its key
+        // with its kind in the flags and its time in the other 16 bytes.
+        send_four(&mut f, b, to);
+        send_four(&mut f, b, to);
+        assert_eq!(f.ret(426, &[r.fd, 0, 4, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 4);
+        let kinds: Vec<_> = (0..4)
+            .map(|i| {
+                let (data, res, flags, [seconds, nanoseconds]) = cqe_at(&f, &r, i, 32);
+                assert_eq!(data, 1);
+                assert!(seconds > 0 && nanoseconds < 1_000_000_000);
+                (res, flags)
+            })
+            .collect();
+        let sched = F_MORE | 1 << 17;
+        assert_eq!(kinds, [(0, sched), (0, F_MORE), (1, sched), (1, F_MORE)]);
+        assert_eq!(read_queued_error(&mut f, b), -11);
+        assert_eq!(consume(&mut f, &r), 4);
+        // A stamp that holds the packet stays, and does not run it again
+        // till another error comes; then it posts only what holds none.
+        let flags = STAMP_EVERY & !(1 << 11 | 1 << 8);
+        f.mem
+            .write(GuestAddr(to + 32), &flags.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[b, 1, 37, to + 32, 4]), 0);
+        send_four(&mut f, b, to);
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 4);
+        assert!(read_queued_error(&mut f, b) > 4);
+        assert_eq!(read_queued_error(&mut f, b), -11);
+    }
+
+    #[test]
+    fn uring_cmd_tx_timestamp_says_cqe_f_32_in_a_mixed_queue() {
+        let mut f = fixture();
+        let to = DATA + 0x900;
+        let (_, b) = stamped_pair(&mut f, to, STAMP_EVERY & !(1 << 8));
+        let r = ring_of(&mut f, 1 << 18);
+        push_at(&mut f, &r, 0, 64, &uring_cmd(b, 4, 0, 0, 0), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        send_four(&mut f, b, to);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS, 0, 0]), 0);
+        // One 32-byte completion takes two entries of 16 bytes.
+        assert_eq!(u32_at(&f, r.rings + 12), 2);
+        let (data, res, flags, _) = cqe_at(&f, &r, 0, 16);
+        assert_eq!((data, res, flags), (1, 0, F_MORE | 1 << 15));
+    }
+
+    /// A full completion queue ends it with `ENOBUFS`, as Linux master does
+    /// since 3a3d93070c5e (Linux 7.0 waits on, with the stamps it could
+    /// not post back on the queue for another to come), and the stamps it
+    /// could not post wait for the next.
+    #[test]
+    fn uring_cmd_tx_timestamp_ends_with_enobufs_when_the_queue_is_full() {
+        let mut f = fixture();
+        let to = DATA + 0x900;
+        let (_, b) = stamped_pair(&mut f, to, STAMP_EVERY);
+        let r = ring_of(&mut f, 1 << 11);
+        push_at(&mut f, &r, 0, 64, &uring_cmd(b, 4, 0, 0, 0), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        // Seven of the eight entries taken.
+        for i in 0..7 {
+            push_at(&mut f, &r, 1, 64, &sqe(0, 100 + i), 1);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        }
+        send_four(&mut f, b, to);
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 8);
+        let (data, res, flags, _) = cqe_at(&f, &r, 7, 32);
+        assert_eq!((data, res, flags), (1, 0, F_MORE | 1 << 17));
+        // Its end waits in the kernel, then comes, without `F_MORE`.
+        assert_eq!(consume(&mut f, &r), 8);
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 9);
+        let (data, res, flags, _) = cqe_at(&f, &r, 0, 32);
+        assert_eq!((data, res, flags), (1, -105, 0));
+        consume(&mut f, &r);
+        // The stamp it could not post is still queued: a command issued
+        // again posts it.
+        push_at(&mut f, &r, 0, 64, &uring_cmd(b, 4, 0, 0, 0), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 10);
+        let (data, res, flags, _) = cqe_at(&f, &r, 1, 32);
+        assert_eq!((data, res, flags), (1, 0, F_MORE));
+        assert_eq!(read_queued_error(&mut f, b), -11);
     }
 
     #[test]

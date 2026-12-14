@@ -2557,7 +2557,19 @@ kernel.
   - `_GETSOCKNAME` gives the socket's name, or with `optlen` 1 its
     peer's, into `addr`, with the length at `addr3`, as `getsockname` and
     `getpeername` do. A greater `optlen`, or `len` or a flag, is `EINVAL`.
-  - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`).
+  - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`), and goes on
+    till cancelled, as `io_uring_cmd_timestamp` does. It waits for the
+    socket's errors, at once if it has some (`io_cmd_poll_multishot`).
+    Then, each time an error is reported (`sk_error_report`; the wait is
+    edge-triggered), it takes the transmit stamps of the error queue that
+    hold no bytes and have a software time the socket's flags report
+    (`skb_has_tx_timestamp`). Each posts a 32-byte completion with
+    `IORING_CQE_F_MORE`: its key as the result, its kind at
+    `IORING_TIMESTAMP_TYPE_SHIFT` in the flags (with `IORING_CQE_F_32` in
+    a mixed queue), and its time as a `struct io_timespec` in the other
+    16 bytes. The stamps it leaves stay in their place on the queue. One
+    that finds the queue full goes back to the queue's head with those
+    after it (see the [limitations](./limitations)).
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

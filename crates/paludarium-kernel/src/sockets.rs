@@ -4057,6 +4057,11 @@ impl Timestamps {
     pub(crate) fn stamps_only(self) -> bool {
         self.flags & SOF_OPT_TSONLY != 0
     }
+    /// Whether `SOF_TIMESTAMPING_SOFTWARE` is set, which reports software
+    /// stamps.
+    pub(crate) fn reports_software(self) -> bool {
+        self.flags & SOF_SOFTWARE != 0
+    }
     /// Whether `SOF_TIMESTAMPING_OPT_CMSG` is set, which gives an IPv4
     /// socket's stamp of a packet the packet's own control messages.
     pub(crate) fn packet_messages(self) -> bool {

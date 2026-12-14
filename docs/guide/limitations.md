@@ -1016,9 +1016,18 @@ verified.
   `IORING_OP_URING_CMD` and `_URING_CMD128` run; Linux 7.0's other
   operations complete with `EOPNOTSUPP`. Only a socket takes a command, as
   none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
-  socket's `SOCKET_URING_OP_TX_TIMESTAMP` with 32-byte completions is
-  `EOPNOTSUPP`, where Linux 7.0 posts the transmit timestamps of the
-  socket's error queue. The differential tests do not compare it. A socket
+  socket's `SOCKET_URING_OP_TX_TIMESTAMP` that cannot post a stamp because
+  the completion queue is full ends with `ENOBUFS`, as in Linux master
+  since 3a3d93070c5e. In Linux 7.0, it puts the stamps back and waits on,
+  but its poll is edge-triggered and nothing runs it again once the queue
+  drains, so the stamps wait until another error comes, and the command
+  may never post them. This is an exception to following 7.0, so as not to
+  copy a bug that master fixed for the stable kernels too. The
+  differential tests do not compare it, as the runners' kernel may or may
+  not carry the fix. The command runs again only when an error is
+  reported to the socket, where Linux also runs it on any wake-up of the
+  socket without a key, such as a change of a TCP connection's state; it
+  then posts nothing new unless the socket's flags changed. A socket
   command with `IORING_URING_CMD_MULTISHOT` that succeeds completes with
   its result, as in Linux master since 360941242f09. In Linux 7.0, it posts
   nothing and keeps the request, which can never complete or be cancelled,
@@ -1679,14 +1688,15 @@ verified.
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
   buffer of its bytes would, where Linux's takes what the packet's did,
-  and the data waiting to be read does not count against it. `IP_RECVERR_RFC4884` is
-  `ENOPROTOOPT`. An ICMP error holds up to 520 bytes of an IPv4
-  datagram's payload, or 1,184 of an IPv6 one's, and takes of `SO_RCVBUF`
-  for them, whatever the datagram's fragments and the route's MTU: Linux
-  quotes only a datagram's first fragment, and of IPv4 no more than a
-  route's MTU under 576 bytes lets in, so there what a message from the
-  queue holds and what the error takes of the buffer differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
-  its timestamp, and the error packet's own TTL, type of service,
+  and the data waiting to be read does not count against it.
+  `IP_RECVERR_RFC4884` is `ENOPROTOOPT`. An ICMP error holds up to 520
+  bytes of an IPv4 datagram's payload, or 1,184 of an IPv6 one's, and
+  takes of `SO_RCVBUF` for them, whatever the datagram's fragments and the
+  route's MTU: Linux quotes only a datagram's first fragment, and of IPv4
+  no more than a route's MTU under 576 bytes lets in, so there what a
+  message from the queue holds and what the error takes of the buffer
+  differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or
+  `IPV6_RECVERR`'s message alone: Linux adds its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
   name's flow information is 0 with `IPV6_FLOWINFO_SEND` too. A
   transmit stamp brings its time, as Linux's does, but not the packet's
@@ -1701,8 +1711,8 @@ verified.
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
-  `SO_MARK` and `SO_PRIORITY`, which a TCP socket's checks as well. A connected
-  TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
+  `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
+  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and

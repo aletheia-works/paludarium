@@ -94,6 +94,7 @@ pub(super) fn run(
                 mask: POLL_UNMASK | mask,
                 kept: None,
                 found: (out.clone(), None),
+                edge: None,
             };
             splice.found = Some((out, input));
             (0, 0, false, Some(waits))

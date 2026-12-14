@@ -1,9 +1,11 @@
 /* IORING_OP_URING_CMD and _URING_CMD128 on sockets: the checks as the
  * command is prepared; a file with no commands; SOCKET_URING_OP_SIOCINQ and
  * _SIOCOUTQ of UDP, TCP, AF_UNIX and netlink sockets; _GETSOCKOPT, which
- * gives the length, and _SETSOCKOPT; and _GETSOCKNAME. It runs in a network
- * namespace of its own, with `lo` up. Nothing printed depends on a port or
- * a system's settings. */
+ * gives the length, and _SETSOCKOPT; _GETSOCKNAME; and _TX_TIMESTAMP, which
+ * posts a UDP socket's transmit stamps as 32-byte completions. It runs in a
+ * network namespace of its own, with `lo` up. Nothing printed depends on a
+ * port or a system's settings, and of a stamp's time only whether it is
+ * there is printed. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -57,6 +59,7 @@ struct cqe {
 #define IOSQE_FIXED_FILE (1 << 0)
 #define IOSQE_BUFFER_SELECT (1 << 5)
 #define IORING_SETUP_SQE128 (1 << 10)
+#define IORING_SETUP_CQE32 (1 << 11)
 #define IORING_OP_URING_CMD 46
 #define IORING_OP_URING_CMD128 64
 #define IORING_URING_CMD_FIXED (1 << 0)
@@ -89,7 +92,8 @@ static int setup(struct ring *r, uint32_t flags) {
     r->fd = (int)syscall(SYS_io_uring_setup, 4L, &r->p);
     if (r->fd < 0) return -1;
     size_t sq_len = r->p.sq_off.array + r->p.sq_entries * 4;
-    size_t cq_len = r->p.cq_off.cqes + r->p.cq_entries * sizeof(struct cqe);
+    size_t cqe_size = flags & IORING_SETUP_CQE32 ? 32 : sizeof(struct cqe);
+    size_t cq_len = r->p.cq_off.cqes + r->p.cq_entries * cqe_size;
     r->sq = mmap(NULL, sq_len > cq_len ? sq_len : cq_len, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd,
                  0);
     r->sqes = mmap(NULL, r->p.sq_entries * r->stride, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd,
@@ -309,6 +313,86 @@ static int inet(void) {
     return 0;
 }
 
+/* <linux/net_tstamp.h>'s SO_TIMESTAMPING flags, which the guests' headers do
+   not have: the same values as Linux's uapi header. */
+#define SOF_TIMESTAMPING_TX_SOFTWARE (1 << 1)
+#define SOF_TIMESTAMPING_SOFTWARE (1 << 4)
+#define SOF_TIMESTAMPING_OPT_ID (1 << 7)
+#define SOF_TIMESTAMPING_TX_SCHED (1 << 8)
+#define SOF_TIMESTAMPING_OPT_TSONLY (1 << 11)
+#ifndef SO_TIMESTAMPING
+#define SO_TIMESTAMPING 37
+#endif
+
+/* A 32-byte completion: a transmit stamp's, with its time. */
+struct cqe32 {
+    uint64_t user_data;
+    int32_t res;
+    uint32_t flags;
+    uint64_t seconds, nanoseconds;
+};
+
+/* Prints the completions of `w` not yet seen, from `*seen` on. */
+static void stamps(struct ring *w, const char *label, uint32_t *seen) {
+    uint32_t tail = __atomic_load_n(at(w, w->p.cq_off.tail), __ATOMIC_ACQUIRE);
+    struct cqe32 *cqes = (struct cqe32 *)(w->sq + w->p.cq_off.cqes);
+    printf("%s completions=%u\n", label, tail - *seen);
+    for (; *seen != tail; ++*seen) {
+        struct cqe32 *c = &cqes[*seen & *at(w, w->p.cq_off.ring_mask)];
+        printf("  data=%llu res=%d flags=%#x time=%s\n", (unsigned long long)c->user_data, c->res,
+               c->flags, c->seconds && c->nanoseconds < 1000000000 ? "set" : "bad");
+    }
+    __atomic_store_n(at(w, w->p.cq_off.head), tail, __ATOMIC_RELEASE);
+}
+
+/* `SOCKET_URING_OP_TX_TIMESTAMP` on a ring of 32-byte completions: it
+ * waits, then posts each stamp that holds no bytes, and leaves one that
+ * does on the error queue. */
+static int tx_timestamps(void) {
+    struct ring w;
+    if (setup(&w, IORING_SETUP_CQE32)) return 91;
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof to;
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(a, (struct sockaddr *)&to, sizeof to) || getsockname(a, (struct sockaddr *)&to, &len))
+        return 92;
+    unsigned flags = SOF_TIMESTAMPING_TX_SCHED | SOF_TIMESTAMPING_TX_SOFTWARE |
+                     SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_OPT_ID |
+                     SOF_TIMESTAMPING_OPT_TSONLY;
+    printf("stamping %d\n", setsockopt(b, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags) ? -errno : 0);
+    struct sqe e = cmd(b, TX_TIMESTAMP_OP);
+    uint32_t tail = *at(&w, w.p.sq_off.tail);
+    uint32_t slot = tail & *at(&w, w.p.sq_off.ring_mask);
+    memset(w.sqes + slot * w.stride, 0, w.stride);
+    memcpy(w.sqes + slot * w.stride, &e, sizeof e);
+    at(&w, w.p.sq_off.array)[slot] = slot;
+    __atomic_store_n(at(&w, w.p.sq_off.tail), tail + 1, __ATOMIC_RELEASE);
+    printf("submitted %ld\n", syscall(SYS_io_uring_enter, w.fd, 1L, 0L, 0L, NULL, 0L));
+    uint32_t seen = 0;
+    stamps(&w, "waiting", &seen);
+    for (int i = 0; i < 2; i++)
+        if (sendto(b, "four", 4, 0, (struct sockaddr *)&to, sizeof to) != 4) return 93;
+    long n = syscall(SYS_io_uring_enter, w.fd, 0L, 4L, (long)IORING_ENTER_GETEVENTS, NULL, 0L);
+    printf("waited %ld\n", n);
+    stamps(&w, "two-sent", &seen);
+    char buf[128];
+    struct iovec iov = {buf, sizeof buf};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+    printf("queue-after %ld\n", recvmsg(b, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0 ? -errno : 0L);
+    /* A stamp that holds the packet stays on the queue. */
+    flags = SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_OPT_ID;
+    printf("stamping %d\n", setsockopt(b, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags) ? -errno : 0);
+    if (sendto(b, "four", 4, 0, (struct sockaddr *)&to, sizeof to) != 4) return 93;
+    struct pollfd p = {.fd = b};
+    printf("pollerr %d\n", poll(&p, 1, 5000) == 1 && p.revents & POLLERR);
+    syscall(SYS_io_uring_enter, w.fd, 0L, 0L, (long)IORING_ENTER_GETEVENTS, NULL, 0L);
+    stamps(&w, "with-packet", &seen);
+    long got = recvmsg(b, &m, MSG_ERRQUEUE | MSG_DONTWAIT);
+    printf("queued-packet %d\n", got > 4);
+    printf("queue-after %ld\n", recvmsg(b, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0 ? -errno : 0L);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "uring-cmd")) return 99;
     alarm(20);
@@ -325,5 +409,6 @@ int main(int argc, char **argv) {
     prepared(pair[0]);
     options(pair[0]);
     names(pair[0]);
-    return inet();
+    int status = inet();
+    return status ? status : tx_timestamps();
 }

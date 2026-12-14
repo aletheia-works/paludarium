@@ -673,6 +673,7 @@ pub(super) fn run(
                 mask: POLL_UNMASK | mask,
                 kept: None,
                 found: (opened, None),
+                edge: None,
             }),
         );
     }
@@ -750,6 +751,7 @@ pub(super) fn run(
                 mask: POLL_UNMASK | mask,
                 kept: None,
                 found: (opened, None),
+                edge: None,
             }),
         ),
     }

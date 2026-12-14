@@ -2182,7 +2182,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - `_GETSOCKNAME` は、`getsockname` と `getpeername` と同じく、ソケットの名前を、`optlen`
     が 1 なら相手の名前を、`addr` に、長さを `addr3` に書きます。それより大きい `optlen`、
     `len`、フラグは `EINVAL` です。
-  - `_TX_TIMESTAMP` には 32 バイトの完了が要ります（`EINVAL`）。
+  - `_TX_TIMESTAMP` には 32 バイトの完了が要ります（`EINVAL`）。`io_uring_cmd_timestamp`
+    と同じく、取り消されるまで続きます。ソケットのエラーを待ち、すでにあればすぐに動きます
+    （`io_cmd_poll_multishot`）。そのあとエラーが報告されるたびに（`sk_error_report`。待ち方は
+    エッジトリガーです）、エラーキューにある送信のタイムスタンプのうち、バイトを持たず、
+    ソケットのフラグが報告するソフトウェアの時刻を持つものを取り出します
+    （`skb_has_tx_timestamp`）。それぞれ `IORING_CQE_F_MORE` の付いた 32 バイトの完了を書きます。
+    結果はキー、フラグの `IORING_TIMESTAMP_TYPE_SHIFT` の位置に種類（混在のキューでは
+    `IORING_CQE_F_32` も）、残りの 16 バイトに `struct io_timespec` の時刻です。取り出さない
+    タイムスタンプはキューの元の場所に残ります。キューがいっぱいで書けなかったものは、それより
+    あとのものと一緒にキューの先頭に戻ります（[制限](./limitations)を見てください）。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。

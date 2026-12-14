@@ -606,6 +606,9 @@ struct Armed {
     hub: Arc<crate::events::ReadinessHub>,
     polled: Arc<dyn FileHandle>,
     mask: u32,
+    /// The error reports of its file it has seen, when it waits for the
+    /// next ([`Waits::edge`]).
+    edge: Option<u64>,
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
     /// How an `IORING_OP_POLL_ADD` waits; nothing for a request that runs
@@ -1511,6 +1514,29 @@ impl Ring {
         posted
     }
 
+    /// Posts a 32-byte completion a request still goes on after
+    /// (`io_req_post_cqe32`), unless the queue is full or completions wait,
+    /// with the batch's completions after it.
+    fn post_aux32(&self, user_data: u64, res: i32, flags: u32, extra: [u64; 2]) -> bool {
+        let mut state = self.state();
+        if !state.overflow.is_empty() {
+            return false;
+        }
+        let tail = state.cq_tail;
+        let cqe = Cqe {
+            user_data,
+            res,
+            flags,
+            extra: Some(extra),
+            wide: flags & CQE_F_32 != 0,
+        };
+        let posted = self.fill(&mut state, &cqe);
+        if state.cq_tail != tail {
+            self.moved(&mut state);
+        }
+        posted
+    }
+
     /// Tells those that poll the ring's descriptor of a completion
     /// (`io_commit_cqring_flush` waking `ctx->poll_wq`).
     fn posted(&self) {
@@ -2192,6 +2218,10 @@ struct Waits {
     mask: u32,
     kept: Option<Chosen>,
     found: (crate::files::Descriptor, Option<Arc<Node>>),
+    /// The error reports of its file it has seen, when it goes on only
+    /// after the next, as an edge-triggered (`EPOLLET`) poll that has run
+    /// waits for the next wake-up: a socket's ([`crate::inet::InetSocket::error_reports`]).
+    edge: Option<u64>,
 }
 
 fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferred {
@@ -2219,6 +2249,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
                 },
             kept,
             found: (opened.clone(), buffer.clone()),
+            edge: None,
         })
     };
     if transfer.registered {
@@ -2282,6 +2313,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
             mask: POLL_UNMASK | POLL_IN_EVENTS,
             kept: None,
             found: (opened.clone(), buffer.clone()),
+            edge: None,
         };
         return (result, flags, Some(rearm), len);
     }
@@ -3191,6 +3223,13 @@ fn issue_link(
             if let Some(own) = own {
                 c.process.credentials = own;
             }
+            // A socket's `SOCKET_URING_OP_TX_TIMESTAMP` posts the stamps it
+            // took, or ends with the one it cannot post.
+            if let Work::Cmd(cmd) = &mut request.work
+                && let Some(ended) = cmd::post_stamps(ring, request.user_data, cmd)
+            {
+                break ended;
+            }
             let goes_on = match &mut request.work {
                 Work::Net(net) => done.3.is_none() && net.goes_on(done.0),
                 // `io_read_mshot`: a read of some bytes posts, then waits for
@@ -3301,12 +3340,12 @@ fn arm(
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
 ) {
-    if ready(&waits.file, waits.mask) {
+    if goes_on(&waits.file, waits.mask, waits.edge) {
         queue(c, file, ring, Deferred::Submit(chain, held));
         return;
     }
     let polls = &c.processes.io_uring;
-    let (polled, mask) = (Arc::clone(&waits.file), waits.mask);
+    let (polled, mask, edge) = (Arc::clone(&waits.file), waits.mask, waits.edge);
     // Its own file (`req->file`), by which a cancellation finds it.
     let id = ring.hash(&chain[0], &waits.found.0.file, c.inbox);
     polls
@@ -3320,6 +3359,7 @@ fn arm(
             hub: Arc::clone(&c.files.readiness),
             polled: waits.file,
             mask: waits.mask,
+            edge,
             chain,
             held,
             watch: None,
@@ -3327,7 +3367,7 @@ fn arm(
     polls
         .count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if ready(&polled, mask) {
+    if goes_on(&polled, mask, edge) {
         wake(polls);
     }
 }
@@ -3335,6 +3375,14 @@ fn arm(
 /// Whether `file` has any of the events of `mask` (`vfs_poll`).
 fn ready(file: &Arc<dyn FileHandle>, mask: u32) -> bool {
     crate::aio::polled(file).0 & mask != 0
+}
+
+/// Whether a request that waits for `file`'s events of `mask` goes on:
+/// they are there, and, for one that waits for an edge, an error was
+/// reported since it last ran (`edge`).
+fn goes_on(file: &Arc<dyn FileHandle>, mask: u32, edge: Option<u64>) -> bool {
+    ready(file, mask)
+        && edge.is_none_or(|seen| crate::inet::of(file).is_some_and(|s| s.error_reports() != seen))
 }
 
 /// The requests that waited for files that are now ready go on, each as
@@ -6033,6 +6081,7 @@ fn epoll_wait(
                 mask: POLL_UNMASK | POLL_IN_EVENTS,
                 kept: None,
                 found: (opened, None),
+                edge: None,
             }),
         ),
     }

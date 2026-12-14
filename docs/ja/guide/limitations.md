@@ -936,7 +936,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
   `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK`、
   `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS`、`IORING_REGISTER_MEM_REGION`、
-  `IORING_REGISTER_QUERY`、`IORING_REGISTER_NAPI`、`IORING_UNREGISTER_NAPI` だけです（ほかは
+  `IORING_REGISTER_QUERY`、`IORING_REGISTER_SEND_MSG_RING`、`IORING_REGISTER_BPF_FILTER`、
+  `IORING_REGISTER_NAPI`、`IORING_UNREGISTER_NAPI` だけです（ほかは
   `EINVAL`）。ここには NAPI デバイスがないので、busy poll の設定はどの待ちも変えません。リングの
   busy poll の時間は 0 で始まります。Linux は `net.core.busy_poll` で始めますが、それはここに
   ありません。NAPI ID は、Ubuntu の x86-64 の `NR_CPUS` である 8192 より後でなければなりません。
@@ -972,12 +973,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
-  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。リングなし（記述子 -1）では
-  タスクの `IORING_REGISTER_RESTRICTIONS`、`IORING_REGISTER_SEND_MSG_RING`、
-  `IORING_REGISTER_QUERY` だけがあります。`_BPF_FILTER` は `EINVAL` で、タスクの制限に BPF フィルターはありません。この制限は、
-  Linux 7.0 とテストを走らせるカーネルと同じく、リングなしの登録を制限しません。Linux master は
+  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。タスクの制限は、Linux 7.0 とテストを
+  走らせるカーネルと同じく、リングなし（記述子 -1）の登録を制限しません。Linux master は
   許されていないものをそこで断ります（`EACCES`、4a93427e99a8）。テストを走らせるカーネルが
-  追いつけば master に合わせます。`IORING_REGISTER_BUFFERS_UPDATE` は、差分テストを走らせる
+  追いつけば master に合わせます。BPF フィルター（`IORING_REGISTER_BPF_FILTER`）の 2 点は、
+  7.0 の後に直した Linux master に従います。新しいスレッド、プロセス、リングが持って始まる
+  スレッドのフィルターは、どちらかが足すときに写します（50b617ba788e）。7.0 では、その後
+  スレッドが足したフィルターが、それを持って始まったものにも届きます。また、リングなしの
+  `IORING_REGISTER_SEND_MSG_RING` は、スレッドの制限とフィルターに従います（`EACCES`、
+  fc66b07da5f4）。7.0 はそのメッセージをどちらにも従わせないので、両方をすり抜けます。
+  master が塞いだ制限の穴を写さないための、7.0 に従うことの例外です。テストを走らせる
+  カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。`IORING_REGISTER_BUFFERS_UPDATE` は、差分テストを走らせる
   カーネルである Linux 7.0 と同じく、スロットごとに `iovec` をタグより先に読み、
   `IORING_RSRC_UPDATE_EXTENDED` を断ります。Linux master はタグを先に読み、そのフラグの
   `struct io_uring_regbuf_desc` を受け付けます。テストを走らせるカーネルが追いつけば master に

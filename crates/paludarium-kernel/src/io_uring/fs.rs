@@ -67,6 +67,8 @@ const O_TRUNC: u64 = 0o1000;
 const O_NONBLOCK: u64 = 0o4000;
 const O_CLOEXEC: u64 = 0o2000000;
 const O_PATH: u64 = 0o10000000;
+/// `O_LARGEFILE`, which an open always has on x86-64 (`force_o_largefile`).
+const O_LARGEFILE: u64 = 0o100000;
 const O_TMPFILE: u64 = 0o20000000;
 /// `VALID_OPEN_FLAGS`, and `O_PATH_FLAGS`.
 const VALID_OPEN_FLAGS: u64 = 0o37777703;
@@ -162,6 +164,25 @@ pub(super) fn forces_async(opcode: u8, fs: &Fs) -> bool {
             | OP_GETXATTR | OP_MADVISE,
         ) => true,
         _ => false,
+    }
+}
+
+/// An open's `struct open_how` as its `prep` leaves it, for a BPF filter
+/// (`io_openat_bpf_populate`): its flags with `O_LARGEFILE`, which
+/// `__io_openat_prep` adds but with `O_PATH`, its mode and its resolve
+/// flags.
+pub(super) fn open_how(fs: &Fs) -> Option<[u64; 3]> {
+    match fs.op {
+        Op::Open {
+            flags,
+            mode,
+            resolve,
+            ..
+        } => {
+            let large = if flags & O_PATH == 0 { O_LARGEFILE } else { 0 };
+            Some([flags | large, mode, resolve])
+        }
+        _ => None,
     }
 }
 

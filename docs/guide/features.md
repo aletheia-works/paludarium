@@ -2668,8 +2668,34 @@ kernel.
   one needs `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`). There must be one
   argument (`EINVAL`), a `struct io_uring_task_restriction` that is read
   (`EFAULT`) with no flags or reserved bits (`EINVAL`), whose restrictions
-  follow it and are read as a ring's are. Descriptor -1 with another
-  registration is `EINVAL`.
+  follow it and are read as a ring's are. Descriptor -1 with a
+  registration other than these, `IORING_REGISTER_BPF_FILTER`,
+  `IORING_REGISTER_SEND_MSG_RING` and `IORING_REGISTER_QUERY` is `EINVAL`.
+
+- `IORING_REGISTER_BPF_FILTER`, as Linux 7.0's `io_uring/bpf_filter.c` has
+  it, gives a ring, or with descriptor -1 a task, a classic BPF filter for
+  one operation. Each request of the operation runs the operation's filters
+  once it is prepared, newest first, and fails with `EACCES` as soon as one
+  gives 0. A filter sees the 40 bytes of `struct io_uring_bpf_ctx`: the
+  request's `user_data`, operation and flags (with `IOSQE_ASYNC` for one
+  that a drain or its operation hands to io-wq), the size of the
+  operation's own data, and that data: an `IORING_OP_SOCKET`'s domain, type
+  and protocol, or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
+  `O_LARGEFILE` but with `O_PATH`), mode and resolve flags.
+  `IO_URING_BPF_FILTER_DENY_REST` refuses every operation without a filter
+  yet, and goes on refusing it when a filter is added for it later. The `struct io_uring_bpf` must
+  have the filter command, nothing reserved, an operation there is, known
+  flags and 1 to 4096 instructions (`EINVAL`). The operation's data size
+  the caller gives may not be larger than it is, nor smaller with
+  `IO_URING_BPF_FILTER_SZ_STRICT` (`EMSGSIZE`), and it gets the size back
+  either way. The program is checked as a seccomp filter is, over the 40
+  bytes (`EINVAL`). A ring takes one argument (`EINVAL`), enabled or not.
+  A task needs `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`) and one
+  argument (`EINVAL`), and its filters are restrictions: it may not
+  register others afterwards (`EPERM`). The rings the thread sets up after,
+  and the threads and processes it makes, start with its filters, and
+  exec keeps them; what either side adds afterwards does not reach the
+  other, as Linux master has it since 50b617ba788e.
 
 - `IORING_REGISTER_PERSONALITY` keeps the thread's credentials, with its
   Landlock domain, and gives their ID, from 1 on (`xa_alloc_cyclic`). A
@@ -2895,7 +2921,9 @@ kernel.
   registered files as an open does (`file_index`, `IORING_FILE_INDEX_ALLOC`),
   not to its own ring and with no `len` (`EINVAL`), and posts the result
   there unless `IORING_MSG_RING_CQE_SKIP`. `IORING_REGISTER_SEND_MSG_RING`,
-  without a ring (descriptor -1), sends `IORING_MSG_DATA` only.
+  without a ring (descriptor -1), sends `IORING_MSG_DATA` only, if the
+  thread's restrictions and BPF filters allow its `IORING_OP_MSG_RING`
+  (`EACCES`), as Linux master does.
 
 - `IORING_REGISTER_FILES` registers a ring's files as Linux 7.0's
   `io_sqe_files_register` does, the kernel the differential tests run on

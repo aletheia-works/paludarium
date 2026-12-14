@@ -1185,6 +1185,7 @@ verified.
   `IORING_REGISTER_IOWQ_MAX_WORKERS`, `IORING_REGISTER_CLOCK`,
   `IORING_REGISTER_CLONE_BUFFERS`, `IORING_REGISTER_RESIZE_RINGS`,
   `IORING_REGISTER_MEM_REGION`, `IORING_REGISTER_QUERY`,
+  `IORING_REGISTER_SEND_MSG_RING`, `IORING_REGISTER_BPF_FILTER`,
   `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI` (the others give
   `EINVAL`). There is no NAPI device here, so the busy-poll settings change
   no wait. A ring starts with a busy-poll time of 0, where Linux starts
@@ -1233,14 +1234,21 @@ verified.
   most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
-  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). Without a ring (descriptor
-  -1), only a task's `IORING_REGISTER_RESTRICTIONS`,
-  `IORING_REGISTER_SEND_MSG_RING` and `IORING_REGISTER_QUERY` are there:
-  `_BPF_FILTER` gives `EINVAL`, and a task's restrictions have
-  no BPF filters. Those restrictions do not limit the registrations without
-  a ring, as on Linux 7.0 and the test runners' kernel; Linux master
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions do
+  not limit the registrations without a ring (descriptor -1), as on Linux
+  7.0 and the test runners' kernel; Linux master
   refuses the ones they do not allow there (`EACCES`, 4a93427e99a8). This
-  follows master once the runners' kernel does.
+  follows master once the runners' kernel does. Two points of the BPF
+  filters (`IORING_REGISTER_BPF_FILTER`) follow Linux master, which fixed
+  them after 7.0. A thread's filters that a new thread, process or ring
+  starts with are copied when either side adds one (50b617ba788e). In
+  7.0, a filter the thread adds to them afterwards also reaches what
+  started with them. And an `IORING_REGISTER_SEND_MSG_RING` without a ring
+  is held to the thread's restrictions and filters (`EACCES`,
+  fc66b07da5f4). 7.0 holds its message to neither, so it gets past both.
+  These are exceptions to following 7.0, so as not to copy holes in the
+  restrictions that master closed. The differential tests do not compare
+  them, as the runners' kernel may or may not carry the fixes.
   `IORING_REGISTER_BUFFERS_UPDATE` reads each slot's `iovec`
   before its tag and refuses `IORING_RSRC_UPDATE_EXTENDED`, as Linux 7.0,
   the kernel the differential tests run on, does; Linux master reads the

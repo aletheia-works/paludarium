@@ -65,6 +65,7 @@ use paludarium_types::{Errno, GuestAddr};
 
 use crate::syscalls::{Context, Outcome, err, ok};
 
+mod bpf_filter;
 mod clone;
 mod cmd;
 mod fs;
@@ -3107,11 +3108,16 @@ fn forces_async(request: &Request, chain: &[Request]) -> bool {
         || std::iter::once(request)
             .chain(chain)
             .any(|r| r.flags & IOSQE_IO_DRAIN != 0)
-        || matches!(
-            request.opcode,
-            OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
-        )
-        || matches!(&request.work, Work::Fs(fs) if fs::forces_async(request.opcode, fs))
+        || prep_forces_async(request)
+}
+
+/// Whether `request`'s operation's `prep` hands it to io-wq
+/// (`REQ_F_FORCE_ASYNC`).
+fn prep_forces_async(request: &Request) -> bool {
+    matches!(
+        request.opcode,
+        OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
+    ) || matches!(&request.work, Work::Fs(fs) if fs::forces_async(request.opcode, fs))
 }
 
 /// `io_prep_async_link`: a request handed to an io-wq worker, and the rest
@@ -4389,6 +4395,9 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
             }
         }
         let mut request = ring.prepare(&mut ring.state(), &sqe, too_wide, chain.first_mut());
+        // `io_init_req` hands every request to io-wq while a drain is in
+        // force (`REQ_F_FORCE_ASYNC`), which its BPF filters see.
+        let draining = ring.state().drain_active;
         if request.failed.is_none() {
             prepare_memory(c, ring, &mut request, u64_at(&sqe, 16));
         }
@@ -4401,6 +4410,18 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
                 .is_none_or(|last| last.opcode == timeout::OP_LINK_TIMEOUT)
         {
             request.failed = Some(Errno::EINVAL);
+        }
+        // Then the ring's BPF filters (`io_submit_sqe`).
+        if request.failed.is_none()
+            && let Err(e) = ring.filters().run(&bpf_filter::Seen {
+                user_data: request.user_data,
+                opcode: request.opcode,
+                flags: request.flags,
+                forced_async: draining || prep_forces_async(&request),
+                work: Some(&request.work),
+            })
+        {
+            request.failed = Some(e);
         }
         let failed = request.failed.is_some();
         let linked = request.flags & LINK_FLAGS != 0;
@@ -5136,13 +5157,14 @@ fn run_waiting(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wan
 /// `IORING_REGISTER_PROBE`, the buffers' and the files' registrations, the
 /// files' tagged registrations, updates and allocation range, the rings of
 /// buffers' registrations and status, `IORING_REGISTER_SYNC_CANCEL`, the
-/// ring descriptors' registrations, the personalities, the restrictions,
-/// `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
+/// ring descriptors' registrations, the personalities, the restrictions
+/// and BPF filters, `IORING_REGISTER_ENABLE_RINGS`, the io-wq's CPU mask and limits,
 /// `IORING_REGISTER_CLOCK`, `IORING_REGISTER_CLONE_BUFFERS`,
 /// `IORING_REGISTER_RESIZE_RINGS`, `IORING_REGISTER_MEM_REGION`,
 /// `IORING_REGISTER_QUERY` and the busy-poll settings
-/// (`IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI`); every other
-/// operation gives `EINVAL`.
+/// (`IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI`), and without a
+/// ring `IORING_REGISTER_SEND_MSG_RING`; every other operation gives
+/// `EINVAL`.
 pub(crate) fn sys_register(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     match register(c, a) {
         Ok(n) => ok(n),
@@ -5157,13 +5179,13 @@ fn register(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if opcode >= REGISTER_LAST {
         return Err(Errno::EINVAL);
     }
-    // Descriptor -1 names no ring (`io_uring_register_blind`): of what Linux
-    // takes there, all but a task's BPF filters are here.
+    // Descriptor -1 names no ring (`io_uring_register_blind`).
     if a[0] as u32 == u32::MAX {
         return match opcode {
             register::REGISTER_RESTRICTIONS => {
                 register::register_task_restrictions(c, a[2], a[3] as u32)
             }
+            bpf_filter::REGISTER_BPF_FILTER => register::register_task_filter(c, a[2], a[3] as u32),
             REGISTER_SEND_MSG_RING => msg_ring::register_send(c, a[2], a[3] as u32),
             query::REGISTER_QUERY => query::query(c, a[2], a[3] as u32),
             _ => Err(Errno::EINVAL),
@@ -5205,6 +5227,8 @@ fn run_registration(
         register::REGISTER_RESTRICTIONS => {
             register::register_restrictions(c, ring, a[2], a[3] as u32)
         }
+        bpf_filter::REGISTER_BPF_FILTER if a[3] as u32 != 1 => Err(Errno::EINVAL),
+        bpf_filter::REGISTER_BPF_FILTER => register::register_filter(c, ring, a[2]),
         REGISTER_BUFFERS if a[2] == 0 => Err(Errno::EFAULT),
         REGISTER_BUFFERS => register_buffers(c, ring, a[2], a[3] as u32, 0),
         REGISTER_BUFFERS2 => register_buffers2(c, ring, a[2], a[3] as u32),

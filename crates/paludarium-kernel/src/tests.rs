@@ -11932,6 +11932,258 @@ mod io_uring {
         assert_eq!(f.ret(426, &[d.fd, 0, 0, 0]), errno(EBADFD));
     }
 
+    /// A classic BPF instruction.
+    fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+        let mut insn = [0; 8];
+        insn[..2].copy_from_slice(&code.to_le_bytes());
+        (insn[2], insn[3]) = (jt, jf);
+        insn[4..].copy_from_slice(&k.to_le_bytes());
+        insn
+    }
+
+    /// A program that allows what has `word` at `at` of the filter's data.
+    fn allows(at: u32, word: u32) -> Vec<[u8; 8]> {
+        vec![
+            bpf(0x20, 0, 0, at),
+            bpf(0x15, 0, 1, word),
+            bpf(0x06, 0, 0, 1),
+            bpf(0x06, 0, 0, 0),
+        ]
+    }
+
+    /// Where [`filter`] puts its `struct io_uring_bpf` and its program.
+    const FILTER: u64 = DATA + 0x600;
+    const PROGRAM: u64 = DATA + 0x700;
+
+    /// `IORING_REGISTER_BPF_FILTER` on `fd` (or descriptor -1) of `program`
+    /// for `opcode`, with `flags` and an operation data size of `pdu`.
+    fn filter(
+        f: &mut Fixture,
+        fd: u64,
+        opcode: u32,
+        flags: u32,
+        pdu: u8,
+        program: &[[u8; 8]],
+    ) -> u64 {
+        write_filter(f, opcode, flags, pdu, program);
+        f.ret(427, &[fd, 37, FILTER, 1])
+    }
+
+    /// The `struct io_uring_bpf` and program of [`filter`].
+    fn write_filter(f: &Fixture, opcode: u32, flags: u32, pdu: u8, program: &[[u8; 8]]) {
+        let mut reg = [0; 72];
+        reg[..2].copy_from_slice(&1u16.to_le_bytes());
+        reg[8..12].copy_from_slice(&opcode.to_le_bytes());
+        reg[12..16].copy_from_slice(&flags.to_le_bytes());
+        reg[16..20].copy_from_slice(&(program.len() as u32).to_le_bytes());
+        reg[20] = pdu;
+        reg[24..32].copy_from_slice(&PROGRAM.to_le_bytes());
+        f.mem.write(GuestAddr(FILTER), &reg).unwrap();
+        f.mem
+            .write(GuestAddr(PROGRAM), program.as_flattened())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_ring_s_bpf_filters_refuse_what_a_program_gives_0_as_linux_7_0_does() {
+        const DENY_REST: u32 = 1;
+        const SZ_STRICT: u32 = 2;
+        const EMSGSIZE: Errno = Errno(90);
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (einval, efault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        let seven = allows(0, 7);
+        // One argument, then a `struct io_uring_bpf` that is read, with the
+        // filter command, nothing reserved, an operation there is, known
+        // flags and 1 to 4096 instructions.
+        write_filter(&f, 0, 0, 0, &seven);
+        assert_eq!(f.ret(427, &[r.fd, 37, FILTER, 0]), einval);
+        assert_eq!(f.ret(427, &[r.fd, 37, 8, 1]), efault);
+        let bad = |f: &mut Fixture, at: u64, value: u8| {
+            write_filter(f, 0, 0, 0, &seven);
+            f.mem.write(GuestAddr(FILTER + at), &[value]).unwrap();
+            f.ret(427, &[r.fd, 37, FILTER, 1])
+        };
+        for (at, value) in [
+            (0, 2),
+            (2, 1),
+            (4, 1),
+            (8, 65),
+            (12, 4),
+            (21, 1),
+            (40, 1),
+            (71, 1),
+        ] {
+            assert_eq!(bad(&mut f, at, value), einval, "{at} {value}");
+        }
+        assert_eq!(filter(&mut f, r.fd, 0, 0, 0, &[]), einval);
+        // The size of the operation's data: larger than it is, or with
+        // SZ_STRICT smaller, is EMSGSIZE, after it is given back.
+        assert_eq!(filter(&mut f, r.fd, 0, 0, 1, &seven), errno(EMSGSIZE));
+        let pdu = |f: &Fixture| {
+            let mut size = [0];
+            f.mem.read(GuestAddr(FILTER + 20), &mut size).unwrap();
+            size[0]
+        };
+        assert_eq!(pdu(&f), 0);
+        assert_eq!(
+            filter(&mut f, r.fd, 45, SZ_STRICT, 0, &seven),
+            errno(EMSGSIZE)
+        );
+        assert_eq!(pdu(&f), 12);
+        // Then the program: there, read, and checked as seccomp's, over 40
+        // bytes.
+        write_filter(&f, 0, 0, 0, &seven);
+        f.mem.write(GuestAddr(FILTER + 24), &[0; 8]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, 37, FILTER, 1]), einval);
+        f.mem
+            .write(GuestAddr(FILTER + 24), &8u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(427, &[r.fd, 37, FILTER, 1]), efault);
+        for program in [
+            allows(40, 7),
+            allows(2, 7),
+            vec![bpf(0x94, 0, 0, 3), bpf(0x16, 0, 0, 0)],
+        ] {
+            assert_eq!(filter(&mut f, r.fd, 0, 0, 0, &program), einval);
+        }
+        // None of those registered: every NOP runs.
+        assert_eq!(one(&mut f, &r, &nop(8, 0, 0, 0, 0)), 0);
+        // A NOP of user data 7 alone, then of neither 7 nor 9 as well.
+        assert_eq!(filter(&mut f, r.fd, 0, 0, 0, &seven), 0);
+        assert_eq!(one(&mut f, &r, &nop(7, 0, 0, 0, 0)), 0);
+        assert_eq!(one(&mut f, &r, &nop(8, 0, 0, 0, 0)), EACCES);
+        let not_nine = vec![
+            bpf(0x20, 0, 0, 0),
+            bpf(0x15, 0, 1, 9),
+            bpf(0x06, 0, 0, 0),
+            bpf(0x06, 0, 0, 2),
+        ];
+        assert_eq!(filter(&mut f, r.fd, 0, 0, 0, &not_nine), 0);
+        assert_eq!(one(&mut f, &r, &nop(7, 0, 0, 0, 0)), 0);
+        // Other operations are not filtered, until DENY_REST refuses those
+        // without a filter; a filter added after does not let them in.
+        let read = rw(READ, 0, HERE, DATA, 1);
+        assert_ne!(one(&mut f, &r, &read), EACCES);
+        assert_eq!(filter(&mut f, r.fd, 0, DENY_REST, 0, &allows(0, 7)), 0);
+        assert_eq!(one(&mut f, &r, &read), EACCES);
+        assert_eq!(filter(&mut f, r.fd, READ.into(), 0, 0, &allows(0, 0)), 0);
+        assert_eq!(one(&mut f, &r, &read), EACCES);
+        assert_eq!(one(&mut f, &r, &nop(7, 0, 0, 0, 0)), 0);
+    }
+
+    #[test]
+    fn a_bpf_filter_sees_a_request_s_operation_flags_and_data() {
+        const O_CREAT: u32 = 0o100;
+        const O_PATH: u32 = 0o10000000;
+        const O_LARGEFILE: u32 = 0o100000;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        // A socket's: its operation, flags and data size, then its domain,
+        // type and protocol.
+        let socket = |domain: i32, flags: u8| {
+            let mut e = fs(45, domain, 1, 0, 0, 0);
+            e[1] = flags;
+            e
+        };
+        assert_eq!(
+            filter(&mut f, r.fd, 45, 0, 12, &allows(8, 45 | 4 << 8 | 12 << 16)),
+            0
+        );
+        assert_eq!(one(&mut f, &r, &socket(1, 0)), EACCES);
+        assert!(one(&mut f, &r, &socket(1, 4)) >= 0);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(16, 1)), 0);
+        assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(20, 1)), 0);
+        assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(24, 0)), 0);
+        assert!(one(&mut f, &r, &socket(1, 0)) >= 0);
+        assert_eq!(one(&mut f, &r, &socket(16, 0)), EACCES);
+        // An open's flags with O_LARGEFILE but with O_PATH, its mode only
+        // with O_CREAT, and IOSQE_ASYNC as O_CREAT hands it to io-wq.
+        f.mem.write(GuestAddr(DATA), b"/\0").unwrap();
+        f.mem.write(GuestAddr(DATA + 0x40), b"/c\0").unwrap();
+        let open = |flags: u32, mode: u32| fs(18, -100, 0, DATA, mode, flags);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 18, 0, 24, &allows(16, O_LARGEFILE)), 0);
+        assert!(one(&mut f, &r, &open(0, 0o644)) >= 0);
+        assert_eq!(one(&mut f, &r, &open(O_PATH, 0)), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(
+            filter(&mut f, r.fd, 18, 0, 24, &allows(8, 18 | 16 << 8 | 24 << 16)),
+            0
+        );
+        assert_eq!(filter(&mut f, r.fd, 18, 0, 24, &allows(24, 0o600)), 0);
+        let create = fs(18, -100, 0, DATA + 0x40, 0o100600, O_CREAT);
+        assert!(one(&mut f, &r, &create) >= 0);
+        assert_eq!(one(&mut f, &r, &open(0, 0o600)), EACCES);
+    }
+
+    #[test]
+    fn a_task_s_bpf_filters_go_to_the_rings_it_sets_up_after() {
+        let mut f = fixture();
+        let before = ring(&mut f);
+        let eacces = errno(Errno::EACCES);
+        // `no_new_privs` or `CAP_SYS_ADMIN`, then one argument.
+        let admin = f.thread.state.credentials.effective;
+        f.thread.state.credentials.effective = 0;
+        assert_eq!(filter(&mut f, NO_RING, 0, 0, 0, &allows(0, 7)), eacces);
+        f.thread.state.credentials.effective = admin;
+        assert_eq!(f.ret(427, &[NO_RING, 37, FILTER, 2]), errno(Errno::EINVAL));
+        // A failure gives the thread no restrictions.
+        assert_eq!(
+            filter(&mut f, NO_RING, 0, 0, 0, &allows(40, 7)),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(filter(&mut f, NO_RING, 0, 0, 0, &allows(0, 7)), 0);
+        // Restrictions now, as it has some.
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), errno(Errno::EPERM));
+        let r = ring(&mut f);
+        assert_eq!(one(&mut f, &r, &nop(8, 0, 0, 0, 0)), EACCES);
+        assert_eq!(one(&mut f, &r, &nop(7, 0, 0, 0, 0)), 0);
+        assert_eq!(one(&mut f, &before, &nop(8, 0, 0, 0, 0)), 0);
+        // What the thread or the ring adds after does not reach the other.
+        assert_eq!(filter(&mut f, NO_RING, 0, 0, 0, &allows(4, 1)), 0);
+        assert_eq!(filter(&mut f, r.fd, 0, 0, 0, &allows(4, 2)), 0);
+        let mut seven = nop(7, 0, 0, 0, 0);
+        assert_eq!(one(&mut f, &r, &seven), EACCES);
+        seven[36] = 2;
+        assert_eq!(one(&mut f, &r, &seven), 0);
+        let later = ring(&mut f);
+        assert_eq!(one(&mut f, &later, &seven), EACCES);
+        seven[36] = 1;
+        assert_eq!(one(&mut f, &later, &seven), 0);
+    }
+
+    #[test]
+    fn a_blind_msg_ring_is_held_to_the_task_s_restrictions_and_filters() {
+        // Linux master's fc66b07da5f4: 7.0 holds it to neither.
+        const MSG_RING: u8 = 40;
+        let message = |target: u64, user_data: u64| {
+            let mut e = rw(MSG_RING, target, 7, 0, 42);
+            e[32..40].copy_from_slice(&user_data.to_le_bytes());
+            e
+        };
+        let send = |f: &mut Fixture, e: &[u8; 64]| {
+            f.mem.write(GuestAddr(DATA + 0x800), e).unwrap();
+            f.ret(427, &[NO_RING, 31, DATA + 0x800, 1])
+        };
+        let mut f = fixture();
+        let target = ring(&mut f);
+        assert_eq!(
+            filter(&mut f, NO_RING, MSG_RING.into(), 0, 0, &allows(0, 1)),
+            0
+        );
+        assert_eq!(send(&mut f, &message(target.fd, 1)), 0);
+        assert_eq!(send(&mut f, &message(target.fd, 2)), errno(Errno::EACCES));
+        assert_eq!(reap(&mut f, &target), [(7, 42)]);
+        // Restrictions that allow only NOPs.
+        let mut f = fixture();
+        let target = ring(&mut f);
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), 0);
+        assert_eq!(send(&mut f, &message(target.fd, 1)), errno(Errno::EACCES));
+        assert_eq!(reap(&mut f, &target), []);
+    }
+
     #[test]
     fn a_request_runs_with_its_personality() {
         let mut f = fixture();

@@ -270,6 +270,20 @@ enum Op {
     },
 }
 
+/// An `IORING_OP_SOCKET`'s domain, type and protocol, for a BPF filter
+/// (`io_socket_bpf_populate`).
+pub(super) fn socket_args(net: &Net) -> Option<[u32; 3]> {
+    match net.op {
+        Op::Socket {
+            domain,
+            kind,
+            protocol,
+            ..
+        } => Some([domain as u32, kind, protocol]),
+        _ => None,
+    }
+}
+
 /// Prepares a socket request from its entry (`io_shutdown_prep`,
 /// `io_socket_prep`, `io_accept_prep`, `io_connect_prep` and
 /// `io_sendmsg_prep` or `io_recvmsg_prep` with `io_send_setup`), but for

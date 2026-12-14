@@ -12960,6 +12960,247 @@ static int io_uring_restrictions_case(void) {
 
 /* IORING_REGISTER_PERSONALITY: the thread's credentials, its Landlock domain
    among them, as they were, for requests to run with. */
+/* IORING_REGISTER_BPF_FILTER, Linux 7.0's struct io_uring_bpf. */
+struct ubf {
+    unsigned short cmd_type, cmd_flags;
+    unsigned resv;
+    unsigned opcode, flags, filter_len;
+    unsigned char pdu_size, resv1[3];
+    unsigned long filter_ptr, resv2[5];
+};
+
+/* A classic BPF instruction, as <linux/filter.h>'s struct sock_filter. */
+struct ubf_insn {
+    unsigned short code;
+    unsigned char jt, jf;
+    unsigned k;
+};
+
+/* A program that allows what has `word` at `at` of struct io_uring_bpf_ctx. */
+static struct ubf_insn ubf_allows[4];
+
+/* Fills in a registration of that program for `opcode`. */
+static void ubf_fill(unsigned opcode, unsigned flags, unsigned char pdu, unsigned at, unsigned word,
+                     struct ubf *reg) {
+    struct ubf_insn program[4] = {
+        {0x20, 0, 0, at}, {0x15, 0, 1, word}, {0x06, 0, 0, 1}, {0x06, 0, 0, 0}};
+    memcpy(ubf_allows, program, sizeof program);
+    memset(reg, 0, sizeof *reg);
+    reg->cmd_type = 1;
+    reg->opcode = opcode;
+    reg->flags = flags;
+    reg->filter_len = 4;
+    reg->pdu_size = pdu;
+    reg->filter_ptr = (unsigned long)ubf_allows;
+}
+
+static long ubf_register(int fd, unsigned opcode, unsigned flags, unsigned char pdu, unsigned at,
+                         unsigned word, struct ubf *reg) {
+    ubf_fill(opcode, flags, pdu, at, word, reg);
+    return syscall(427, fd, 37, reg, 1);
+}
+
+/* Submits what is pushed and prints its result; one that gives a
+   descriptor prints 0 for it and closes it. */
+static void ubf_run(struct uring *u, int gives_fd, const char *label) {
+    uring_enter(u->fd, 1, 1, 1, NULL, 0);
+    unsigned head = *u32p(u->rings, 8);
+    int res;
+    memcpy(&res, u->rings + 64 + 16 * (head & (u->cq_entries - 1)) + 8, 4);
+    __atomic_store_n(u32p(u->rings, 8), head + 1, __ATOMIC_RELEASE);
+    if (gives_fd && res >= 0) {
+        close(res);
+        res = 0;
+    }
+    printf("%s: %d\n", label, res);
+}
+
+static void ubf_socket(struct uring *u, int domain, unsigned char flags, const char *label) {
+    unsigned char *sqe = uring_push(u, 45, 1);
+    sqe[1] = flags;
+    memcpy(sqe + 4, &domain, 4);
+    unsigned long type = SOCK_STREAM;
+    memcpy(sqe + 8, &type, 8);
+    ubf_run(u, 1, label);
+}
+
+static void ubf_open(struct uring *u, const char *path, unsigned flags, unsigned mode,
+                     const char *label) {
+    unsigned char *sqe = uring_push(u, 18, 1);
+    int dir = AT_FDCWD;
+    unsigned long addr = (unsigned long)path;
+    memcpy(sqe + 4, &dir, 4);
+    memcpy(sqe + 16, &addr, 8);
+    memcpy(sqe + 24, &mode, 4);
+    memcpy(sqe + 28, &flags, 4);
+    ubf_run(u, 1, label);
+}
+
+static int io_uring_bpf_filter_case(void) {
+    struct uring u;
+    if (uring_open(&u, 4)) return 80;
+    struct ubf reg;
+    /* The checks of the registration, in order. */
+    ubf_fill(0, 0, 0, 0, 7, &reg);
+    uring_show("count", syscall(427, u.fd, 37, &reg, 0));
+    uring_show("unmapped", syscall(427, u.fd, 37, (void *)8, 1));
+    reg.cmd_type = 2;
+    uring_show("command", syscall(427, u.fd, 37, &reg, 1));
+    reg.cmd_type = 1;
+    reg.cmd_flags = 1;
+    uring_show("command-flags", syscall(427, u.fd, 37, &reg, 1));
+    reg.cmd_flags = 0;
+    reg.opcode = 65;
+    uring_show("past-the-last", syscall(427, u.fd, 37, &reg, 1));
+    reg.opcode = 0;
+    reg.flags = 4;
+    uring_show("flags", syscall(427, u.fd, 37, &reg, 1));
+    reg.flags = 0;
+    reg.resv2[4] = 1;
+    uring_show("reserved", syscall(427, u.fd, 37, &reg, 1));
+    reg.resv2[4] = 0;
+    reg.filter_len = 0;
+    uring_show("empty", syscall(427, u.fd, 37, &reg, 1));
+    reg.filter_len = 4097;
+    uring_show("long", syscall(427, u.fd, 37, &reg, 1));
+    reg.filter_len = 4;
+    reg.pdu_size = 1;
+    uring_show("larger", syscall(427, u.fd, 37, &reg, 1));
+    printf("larger-size: %d\n", reg.pdu_size);
+    reg.opcode = 45;
+    reg.flags = 2;
+    reg.pdu_size = 0;
+    uring_show("strict", syscall(427, u.fd, 37, &reg, 1));
+    printf("strict-size: %d\n", reg.pdu_size);
+    reg.opcode = 0;
+    reg.flags = 0;
+    reg.pdu_size = 0;
+    reg.filter_ptr = 0;
+    uring_show("no-program", syscall(427, u.fd, 37, &reg, 1));
+    reg.filter_ptr = 8;
+    uring_show("program-unmapped", syscall(427, u.fd, 37, &reg, 1));
+    uring_show("past-the-data", ubf_register(u.fd, 0, 0, 0, 40, 7, &reg));
+    uring_show("unaligned", ubf_register(u.fd, 0, 0, 0, 2, 7, &reg));
+    uring_push(&u, 0, 8);
+    uring_show("unfiltered", uring_enter(u.fd, 1, 1, 1, NULL, 0));
+    uring_reap(&u, "unfiltered");
+
+    /* NOPs of user data 7 alone; then DENY_REST refuses the reads too, even
+       with a filter that would let one in. */
+    uring_show("nop-7", ubf_register(u.fd, 0, 0, 0, 0, 7, &reg));
+    uring_push(&u, 0, 7);
+    uring_push(&u, 0, 8);
+    uring_show("nops", uring_enter(u.fd, 2, 2, 1, NULL, 0));
+    uring_reap(&u, "nops");
+    char buf[4];
+    int p[2];
+    if (pipe(p)) return 81;
+    if (write(p[1], "abcd", 4) != 4) return 82;
+    unsigned char *sqe = uring_push(&u, 22, 3);
+    memcpy(sqe + 4, &p[0], 4);
+    unsigned long at = (unsigned long)buf;
+    memcpy(sqe + 16, &at, 8);
+    unsigned len = 1;
+    memcpy(sqe + 24, &len, 4);
+    ubf_run(&u, 0, "read");
+    uring_show("deny-rest", ubf_register(u.fd, 0, 1, 0, 0, 7, &reg));
+    sqe = uring_push(&u, 22, 3);
+    memcpy(sqe + 4, &p[0], 4);
+    memcpy(sqe + 16, &at, 8);
+    memcpy(sqe + 24, &len, 4);
+    ubf_run(&u, 0, "read-denied");
+    uring_show("read-filter", ubf_register(u.fd, 22, 0, 0, 0, 3, &reg));
+    sqe = uring_push(&u, 22, 3);
+    memcpy(sqe + 4, &p[0], 4);
+    memcpy(sqe + 16, &at, 8);
+    memcpy(sqe + 24, &len, 4);
+    ubf_run(&u, 0, "read-still-denied");
+    close(u.fd);
+
+    /* A socket's operation, flags and data size; its domain. */
+    struct uring s;
+    if (uring_open(&s, 4)) return 83;
+    uring_show("socket-header", ubf_register(s.fd, 45, 0, 12, 8, 45 | 4 << 8 | 12 << 16, &reg));
+    uring_show("socket-domain", ubf_register(s.fd, 45, 0, 12, 16, AF_UNIX, &reg));
+    ubf_socket(&s, AF_UNIX, 0, "socket-unlinked");
+    ubf_socket(&s, AF_UNIX, 4, "socket-unix");
+    ubf_socket(&s, AF_INET, 4, "socket-inet");
+    close(s.fd);
+
+    /* An open's flags with O_LARGEFILE but with O_PATH; its mode with
+       O_CREAT, which hands it to io-wq (IOSQE_ASYNC). */
+    struct uring o;
+    if (uring_open(&o, 4)) return 84;
+    /* The kernel's O_LARGEFILE, which glibc's headers give as 0. */
+    uring_show("open-flags", ubf_register(o.fd, 18, 0, 24, 16, 0100000, &reg));
+    ubf_open(&o, "/", O_RDONLY, 0644, "open");
+    ubf_open(&o, "/", O_PATH, 0, "open-path");
+    close(o.fd);
+    char name[] = "/tmp/io-uring-bpf-filter-XXXXXX";
+    if (!mkdtemp(name)) return 85;
+    char file[64];
+    snprintf(file, sizeof file, "%s/f", name);
+    if (uring_open(&o, 4)) return 86;
+    uring_show("create-header", ubf_register(o.fd, 18, 0, 24, 8, 18 | 16 << 8 | 24 << 16, &reg));
+    uring_show("create-mode", ubf_register(o.fd, 18, 0, 24, 24, 0600, &reg));
+    ubf_open(&o, file, O_CREAT | O_WRONLY, 0100600, "create");
+    ubf_open(&o, file, O_WRONLY, 0600, "create-no-mode");
+    close(o.fd);
+    unlink(file);
+    rmdir(name);
+
+    /* A task's filters (descriptor -1), in a child: they are restrictions,
+       each ring it sets up after starts with them, and so do its
+       children's. */
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        struct uring before;
+        if (uring_open(&before, 4)) _exit(87);
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(88);
+        uring_show("task-count", syscall(427, -1, 37, &reg, 2));
+        uring_show("task-bad", ubf_register(-1, 0, 0, 0, 40, 7, &reg));
+        struct {
+            unsigned short flags, nr;
+            unsigned resv[3];
+            struct ures res[1];
+        } task = {0, 1, {0}, {{1, 0, 0, {0}}}};
+        uring_show("task-restrict", syscall(427, -1, 11, &task, 1));
+        uring_show("task", ubf_register(-1, 0, 0, 0, 0, 7, &reg));
+        uring_show("task-restrict-after", syscall(427, -1, 11, &task, 1));
+        uring_push(&before, 0, 8);
+        uring_show("task-before", uring_enter(before.fd, 1, 1, 1, NULL, 0));
+        uring_reap(&before, "task-before");
+        struct uring after;
+        if (uring_open(&after, 4)) _exit(89);
+        uring_push(&after, 0, 7);
+        uring_push(&after, 0, 8);
+        uring_show("task-after", uring_enter(after.fd, 2, 2, 1, NULL, 0));
+        uring_reap(&after, "task-after");
+        fflush(stdout);
+        pid_t grandchild = fork();
+        if (grandchild == 0) {
+            struct uring inherited;
+            if (uring_open(&inherited, 4)) _exit(90);
+            uring_push(&inherited, 0, 7);
+            uring_push(&inherited, 0, 8);
+            uring_show("task-child", uring_enter(inherited.fd, 2, 2, 1, NULL, 0));
+            uring_reap(&inherited, "task-child");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status;
+        waitpid(grandchild, &status, 0);
+        printf("task-child: %d\n", status);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("task: %d\n", status);
+    return 0;
+}
+
 static void uper_open(struct uring *u, unsigned short id, const char *label) {
     unsigned char *sqe = unet_push(u, 18, 1, AT_FDCWD, 0, (unsigned long)"file", 0, O_RDONLY, 0);
     memcpy(sqe + 42, &id, 2);
@@ -52836,6 +53077,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring")) return io_uring_case();
     if (!strcmp(mode, "io-uring-transfers")) return io_uring_transfers_case();
     if (!strcmp(mode, "io-uring-files")) return io_uring_files_case();
+    if (!strcmp(mode, "io-uring-bpf-filter")) return io_uring_bpf_filter_case();
     if (!strcmp(mode, "io-uring-buffers")) return io_uring_buffers_case();
     if (!strcmp(mode, "io-uring-task-work")) return io_uring_task_work_case();
     if (!strcmp(mode, "io-uring-poll")) return io_uring_poll_case();

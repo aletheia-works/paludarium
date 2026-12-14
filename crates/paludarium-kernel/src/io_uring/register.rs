@@ -1,6 +1,6 @@
 //! io_uring's disabled rings (`IORING_SETUP_R_DISABLED`), restrictions,
-//! a ring's and a task's, and personalities, as Linux's
-//! `io_uring/register.c` has them.
+//! a ring's and a task's with their BPF filters ([`super::bpf_filter`]),
+//! and personalities, as Linux's `io_uring/register.c` has them.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -8,6 +8,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 
 use paludarium_types::{Errno, GuestAddr};
 
+use super::bpf_filter::{self, Filters};
 use super::{EBUSY, OP_LAST, REGISTER_LAST, Ring, SETUP_SINGLE_ISSUER};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
@@ -35,6 +36,8 @@ pub(crate) struct Restrictions {
     /// The registrations allowed, a bit each.
     register: Option<u64>,
     requests: Option<Requests>,
+    /// The BPF filters of its requests, which registering the rest leaves.
+    filters: Filters,
 }
 
 /// The requests allowed.
@@ -103,11 +106,12 @@ impl Ring {
 
     /// `io_check_restriction`: whether they allow a request.
     pub(super) fn allows_request(&self, opcode: u8, flags: u8) -> bool {
-        self.restrictions().requests.is_none_or(|allowed| {
-            allowed.ops & 1 << opcode != 0
-                && flags & allowed.flags_required == allowed.flags_required
-                && flags & !(allowed.flags_allowed | allowed.flags_required) == 0
-        })
+        self.restrictions().allows_request(opcode, flags)
+    }
+
+    /// The BPF filters of its requests (`ctx->bpf_filters`).
+    pub(super) fn filters(&self) -> Filters {
+        self.restrictions().filters.clone()
     }
 
     /// The credentials of personality `id` (`xa_load`).
@@ -171,7 +175,45 @@ pub(super) fn register_restrictions(
     if registered.register.is_some() || registered.requests.is_some() {
         return Err(EBUSY);
     }
-    *registered = parse(c, arg, count)?;
+    let parsed = parse(c, arg, count)?;
+    (registered.register, registered.requests) = (parsed.register, parsed.requests);
+    Ok(0)
+}
+
+/// `IORING_REGISTER_BPF_FILTER` of a ring, with one argument: a filter its
+/// requests run from now on ([`bpf_filter::register`]), whether or not it
+/// is disabled.
+pub(super) fn register_filter(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
+    bpf_filter::register(c, &mut ring.restrictions().filters, arg)
+}
+
+/// `io_register_bpf_filter_task`, `IORING_REGISTER_BPF_FILTER` with
+/// descriptor -1: a filter the requests of the rings the thread sets up
+/// from now on run, which a new thread or process copies and exec keeps.
+/// It needs `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`) and one argument
+/// (`EINVAL`), and it gives the thread restrictions, so that it may not
+/// register others any more (`EPERM`). A failure leaves them as they were.
+pub(super) fn register_task_filter(
+    c: &mut Context<'_>,
+    arg: u64,
+    count: u32,
+) -> Result<u64, Errno> {
+    if !c.process.no_new_privs
+        && c.process.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
+    {
+        return Err(Errno::EACCES);
+    }
+    if count != 1 {
+        return Err(Errno::EINVAL);
+    }
+    let mut restrictions = c
+        .process
+        .io_uring_restrictions
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    bpf_filter::register(c, &mut restrictions.filters, arg)?;
+    c.process.io_uring_restrictions = Some(Arc::new(restrictions));
     Ok(0)
 }
 
@@ -217,6 +259,36 @@ impl Restrictions {
     pub(super) fn restricts_registrations(&self) -> bool {
         self.register.is_some()
     }
+
+    /// `io_check_restriction`: whether they allow a request of `opcode`
+    /// with `flags`.
+    fn allows_request(&self, opcode: u8, flags: u8) -> bool {
+        self.requests.is_none_or(|allowed| {
+            allowed.ops & 1 << opcode != 0
+                && flags & allowed.flags_required == allowed.flags_required
+                && flags & !(allowed.flags_allowed | allowed.flags_required) == 0
+        })
+    }
+}
+
+/// The thread's restrictions and BPF filters held to the `IORING_OP_MSG_RING`
+/// entry of an `IORING_REGISTER_SEND_MSG_RING` without a ring (`EACCES`),
+/// as Linux master is since fc66b07da5f4; Linux 7.0 holds it to neither.
+pub(super) fn check_blind(c: &Context<'_>, sqe: &[u8; 64]) -> Result<(), Errno> {
+    let Some(restrictions) = c.process.io_uring_restrictions.as_deref() else {
+        return Ok(());
+    };
+    if !restrictions.allows_request(sqe[0], sqe[1]) {
+        return Err(Errno::EACCES);
+    }
+    let user_data = u64::from_le_bytes(sqe[32..40].try_into().unwrap_or_default());
+    restrictions.filters.run(&bpf_filter::Seen {
+        user_data,
+        opcode: sqe[0],
+        flags: sqe[1],
+        forced_async: false,
+        work: None,
+    })
 }
 
 /// The restrictions a ring the thread sets up starts with: its task's, if

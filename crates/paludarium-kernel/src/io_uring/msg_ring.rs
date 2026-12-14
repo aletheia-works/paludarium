@@ -210,6 +210,7 @@ pub(super) fn register_send(c: &mut Context<'_>, arg: u64, count: u32) -> Result
     if sqe[1] != 0 || sqe[0] != OP_MSG_RING {
         return Err(Errno::EINVAL);
     }
+    super::register::check_blind(c, &sqe)?;
     let msg = read(&sqe)?;
     if msg.cmd != MSG_DATA {
         return Err(Errno::EINVAL);

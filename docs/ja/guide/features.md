@@ -2272,7 +2272,29 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   プロセスはそれを写し、exec は保ちます。すでに持つスレッドは断られ（`EPERM`）、
   `no_new_privs` か `CAP_SYS_ADMIN` が要ります（`EACCES`）。引数は 1 つで（`EINVAL`）、
   読む（`EFAULT`）`struct io_uring_task_restriction` にフラグも予約ビットもなく（`EINVAL`）、
-  その後に続く制限はリングのものと同じく読みます。記述子 -1 でほかの登録をすると `EINVAL` です。
+  その後に続く制限はリングのものと同じく読みます。記述子 -1 で、これと
+  `IORING_REGISTER_BPF_FILTER`、`IORING_REGISTER_SEND_MSG_RING`、`IORING_REGISTER_QUERY` 以外の
+  登録をすると `EINVAL` です。
+
+- `IORING_REGISTER_BPF_FILTER` は、Linux 7.0 の `io_uring/bpf_filter.c` と同じく、リングに、
+  記述子 -1 ならタスクに、1 つの操作の classic BPF のフィルターを付けます。その操作の要求は、
+  準備ができたところで操作のフィルターを新しいものから順に動かし、1 つでも 0 を返せば `EACCES` で
+  失敗します。フィルターが見るのは `struct io_uring_bpf_ctx` の 40 バイトです。要求の
+  `user_data`、操作、フラグ（ドレインや操作が io-wq に渡すものには `IOSQE_ASYNC` が付きます）、
+  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型、
+  プロトコル、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
+  `O_LARGEFILE` 付き）、モード、resolve のフラグです。`IO_URING_BPF_FILTER_DENY_REST` は、まだ
+  フィルターのない操作をすべて断り、後でその操作にフィルターが足されても断り続けます。
+  `struct io_uring_bpf` は、フィルターのコマンドで、予約部分がなく、ある操作で、知られた
+  フラグで、命令が 1 から 4096 個でなければなりません（`EINVAL`）。呼び出し側が渡す操作の
+  データの大きさは、実際より大きくても、`IO_URING_BPF_FILTER_SZ_STRICT` で小さくても
+  `EMSGSIZE` で、どちらでも実際の大きさが書き戻されます。プログラムは seccomp のフィルターと
+  同じく、40 バイトに対して確かめます（`EINVAL`）。リングは、有効でも無効でも、引数を 1 つ
+  取ります（`EINVAL`）。タスクには `no_new_privs` か `CAP_SYS_ADMIN`（`EACCES`）と 1 つの
+  引数（`EINVAL`）が要り、そのフィルターは制限なので、その後ほかの制限を登録できません
+  （`EPERM`）。スレッドがその後に作るリングと、作るスレッドやプロセスは、そのフィルターを
+  持って始まり、exec は保ちます。その後どちらかが足すものは、Linux master の 50b617ba788e と
+  同じく、もう一方に届きません。
 
 - `IORING_REGISTER_PERSONALITY` はスレッドの資格情報を Landlock のドメインごと保ち、1 から
   始まる ID を返します（`xa_alloc_cyclic`）。それを指す要求（なければ `EINVAL`）は、待った後に
@@ -2448,7 +2470,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   入ります。`IORING_MSG_SEND_FD` は、このリングの `addr3` の登録ファイル（なければ `EBADF`）を、
   open と同じく宛先の登録ファイルに入れ（`file_index`、`IORING_FILE_INDEX_ALLOC`）、自分のリングへは
   送れず、`len` も取りません（`EINVAL`）。`IORING_MSG_RING_CQE_SKIP` でなければ、宛先に結果を
-  入れます。リングなし（記述子 -1）の `IORING_REGISTER_SEND_MSG_RING` は `IORING_MSG_DATA` だけを送ります。
+  入れます。リングなし（記述子 -1）の `IORING_REGISTER_SEND_MSG_RING` は `IORING_MSG_DATA` だけを
+  送り、Linux master と同じく、スレッドの制限と BPF フィルターがその `IORING_OP_MSG_RING` を
+  許すときだけ送ります（`EACCES`）。
 
 - `IORING_REGISTER_FILES` は、差分テストのカーネルである Linux 7.0 の
   `io_sqe_files_register` と同じくリングのファイルを登録します（更新と割り当て範囲も 7.0 の

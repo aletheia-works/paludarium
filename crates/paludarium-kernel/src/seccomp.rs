@@ -76,15 +76,16 @@ const SYS_SECCOMP: i32 = 1;
 
 /// The source of an ALU or jump operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Src {
+pub(crate) enum Src {
     K(u32),
     X,
 }
 
 /// An instruction as the filter runs it, after Linux's checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Op {
-    /// `A = seccomp_data[k]`, a 32-bit word.
+pub(crate) enum Op {
+    /// `A = data[k]`, a 32-bit word of `seccomp_data` (or of what else the
+    /// program looks at, as an io_uring filter its request).
     LoadData(u32),
     LoadImm(u32),
     LoadXImm(u32),
@@ -427,7 +428,7 @@ pub(crate) fn siginfo(number: u32, value: u32, rip: u64) -> [u8; 48] {
 
 /// Runs a checked program over `data`: A, X and the scratch words start at
 /// 0, every jump goes forward and the last instruction returns.
-fn execute(program: &[Op], data: &[u8; 64]) -> u32 {
+pub(crate) fn execute(program: &[Op], data: &[u8]) -> u32 {
     let (mut a, mut x) = (0u32, 0u32);
     let mut mem = [0u32; bpf_classic::MEMWORDS as usize];
     let mut pc = 0;
@@ -494,6 +495,13 @@ fn execute(program: &[Op], data: &[u8; 64]) -> u32 {
 /// no `mod`: EINVAL for an instruction either refuses. Gives the program as
 /// it runs.
 fn prepare(insns: &[SockFilter]) -> Result<Box<[Op]>, Errno> {
+    prepare_over(insns, DATA_SIZE)
+}
+
+/// [`prepare`] for a program over `size` bytes of data, which its 32-bit
+/// loads must stay inside at multiples of 4 and its length loads give: an
+/// io_uring filter's checks (`io_uring_check_cbpf_filter`) are seccomp's.
+pub(crate) fn prepare_over(insns: &[SockFilter], size: u32) -> Result<Box<[Op]>, Errno> {
     bpf_classic::check(insns)?;
     insns
         .iter()
@@ -503,9 +511,9 @@ fn prepare(insns: &[SockFilter]) -> Result<Box<[Op]>, Errno> {
                 if code & 0x08 == 0 { Src::K(k) } else { Src::X }
             };
             Ok(match insn.code {
-                0x20 if k < DATA_SIZE && k & 3 == 0 => Op::LoadData(k),
-                0x80 => Op::LoadImm(DATA_SIZE),
-                0x81 => Op::LoadXImm(DATA_SIZE),
+                0x20 if k < size && k & 3 == 0 => Op::LoadData(k),
+                0x80 => Op::LoadImm(size),
+                0x81 => Op::LoadXImm(size),
                 0x00 => Op::LoadImm(k),
                 0x01 => Op::LoadXImm(k),
                 0x60 => Op::LoadMem(k as usize),

@@ -918,6 +918,7 @@ mod linux {
         processes_io_uring => ("io-uring", "process"),
         // Changes its effective user (CAP_SETUID).
         processes_io_uring_async_credentials => ("io-uring-async-credentials", "process", root),
+        processes_io_uring_bpf_filter => ("io-uring-bpf-filter", "process"),
         processes_io_uring_buffers => ("io-uring-buffers", "process"),
         processes_io_uring_buffers2 => ("io-uring-buffers2", "process"),
         processes_io_uring_cancel => ("io-uring-cancel", "process"),

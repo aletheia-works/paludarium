@@ -57,9 +57,12 @@ class CheckTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def run_child(self, code, timeout=5):
-        return check.run_command(
-            [sys.executable, "-B", "-c", code], self.root, self.root / "receipt", timeout
-        )
+        """Run code; what a failure prints to the log is in self.log."""
+        self.log = io.StringIO()
+        with patch.object(sys, "stderr", self.log):
+            return check.run_command(
+                [sys.executable, "-B", "-c", code], self.root, self.root / "receipt", timeout
+            )
 
     def test_success(self):
         r = self.run_child('print("ok")')
@@ -81,8 +84,10 @@ class CheckTests(unittest.TestCase):
             check.require_success(r)
 
     def test_missing_tool(self):
-        r = check.run_command([str(self.root / "absent")], self.root, self.root / "receipt")
+        with patch.object(sys, "stderr", io.StringIO()) as log:
+            r = check.run_command([str(self.root / "absent")], self.root, self.root / "receipt")
         self.assertIsNotNone(r["error"])
+        self.assertIn("absent failed: exit None", log.getvalue())
 
     def test_shim_refused(self):
         with self.assertRaises(ValueError):
@@ -228,6 +233,112 @@ class CheckTests(unittest.TestCase):
             check.publication_environments(dict(PATH="/bin"))
         with self.assertRaisesRegex(ValueError, "OIDC token absent"):
             check.publication_environments(dict(PATH="/bin", RELEASE_OIDC_CRATES_IO_TOKEN=""))
+
+    # Publish run 49308895635 lost why npm publish exited 1: the receipt kept
+    # only the size and digest of its 1742 bytes of stderr.
+    def failing(self, code, env=None, actions=None, output="receipt"):
+        """Run code, which fails, with env; (receipt, what it printed)."""
+        environ = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+        if actions:
+            environ["GITHUB_ACTIONS"] = "true"
+        log = io.StringIO()
+        with patch.dict(os.environ, environ, clear=True), patch.object(sys, "stderr", log):
+            receipt = check.run_command(
+                [sys.executable, "-B", "-c", code], self.root, self.root / output, 5, env
+            )
+        return receipt, log.getvalue()
+
+    def test_failed_command_prints_the_end_of_its_output_without_secrets(self):
+        jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.c2lnbmF0dXJl"
+        npm = "npm_" + "A" * 36
+        code = (
+            "import os,sys;"
+            "print('out ' + os.environ['NODE_AUTH_TOKEN']);"
+            "sys.stderr.write('npm error 403 ' + os.environ['CARGO_REGISTRY_TOKEN']"
+            f" + ' {jwt} {npm} canary-gh-0004\\n');"
+            "raise SystemExit(1)"
+        )
+        env = dict(
+            os.environ,
+            CARGO_REGISTRY_TOKEN=CANARY["RELEASE_OIDC_CRATES_IO_TOKEN"],
+            NODE_AUTH_TOKEN="canary-npm-0003",
+        )
+        # GH_TOKEN is only this process's, never the child's: still hidden.
+        with patch.dict(os.environ, GH_TOKEN="canary-gh-0004"):
+            receipt, log = self.failing(code, env)
+        self.assertEqual(receipt["exit"], 1)
+        secrets = (
+            CANARY["RELEASE_OIDC_CRATES_IO_TOKEN"],
+            "canary-npm-0003",
+            "canary-gh-0004",
+            jwt,
+            npm,
+        )
+        self.assertIn("npm error 403 [redacted] [redacted] [redacted] [redacted]", log)
+        self.assertIn("out [redacted]", log)
+        self.assertIn("exit 1", log)
+        self.assertFalse([v for v in secrets if v in log])
+        for name in ("stdout", "stderr"):
+            kept = (self.root / "receipt" / (name + ".redacted.log")).read_text()
+            self.assertIn("[redacted]", kept)
+            self.assertFalse([v for v in secrets if v in kept])
+            # The raw stream, which the receipt's digest names, is untouched.
+            raw = (self.root / "receipt" / (name + ".bin")).read_bytes()
+            self.assertEqual(receipt["streams"][name]["sha256"], check.package.sha(raw))
+        self.assertIn(
+            CANARY["RELEASE_OIDC_CRATES_IO_TOKEN"].encode(),
+            (self.root / "receipt/stderr.bin").read_bytes(),
+        )
+
+    def test_failed_command_prints_only_the_end_of_a_long_output(self):
+        _, log = self.failing(
+            "import sys;sys.stderr.write('x' * 20000 + 'END');raise SystemExit(2)"
+        )
+        self.assertIn(f"last {check.TAIL_BYTES:d} of 20003 bytes of stderr", log)
+        self.assertIn("x" * (check.TAIL_BYTES - 3) + "END", log)
+        self.assertNotIn("x" * (check.TAIL_BYTES - 2), log)
+
+    def test_timed_out_command_prints_its_output(self):
+        r = self.run_child('import time;print("partial",flush=True);time.sleep(10)', 0.05)
+        self.assertTrue(r["timeout"])
+        self.assertIn("timed out True", self.log.getvalue())
+        self.assertIn("partial", self.log.getvalue())
+
+    def test_successful_command_prints_nothing_and_keeps_a_redacted_copy(self):
+        check.require_success(self.run_child('print("ok")'))
+        self.assertEqual(self.log.getvalue(), "")
+        self.assertEqual((self.root / "receipt/stdout.redacted.log").read_bytes(), b"ok\n")
+
+    def test_tool_output_cannot_run_workflow_commands_on_actions(self):
+        _, log = self.failing("print('::add-mask::x');raise SystemExit(1)", actions=True)
+        lines = log.splitlines()
+        stop = next(i for i, line in enumerate(lines) if line.startswith("::stop-commands::"))
+        resume = "::" + lines[stop][len("::stop-commands::") :] + "::"
+        self.assertLess(stop, lines.index("::add-mask::x"))
+        self.assertLess(lines.index("::add-mask::x"), lines.index(resume))
+        self.assertGreaterEqual(len(resume), 36)
+        _, log = self.failing("raise SystemExit(1)", output="off-actions")
+        self.assertNotIn("::stop-commands::", log)
+
+    def test_secret_values(self):
+        values = check.secret_values(
+            dict(GH_TOKEN="canary-gh-0004", PATH="/usr/bin:/bin", NODE_AUTH_TOKEN="short"),
+            dict(ACTIONS_ID_TOKEN_REQUEST_TOKEN="canary-id-0005-longer", HOME="/home/runner"),
+        )
+        self.assertEqual(values, ["canary-id-0005-longer", "canary-gh-0004"])
+        self.assertEqual(
+            check.redact(b"a canary-gh-0004b cio" + b"x" * 32, ["canary-gh-0004"]),
+            b"a [redacted]b [redacted]",
+        )
+
+    def test_publish_job_keeps_only_redacted_output(self):
+        text = (ROOT / ".github/workflows/publish.yml").read_text()
+        kept = text.split("name: publication-progress-attempt-", 1)[1].split(
+            "if-no-files-found", 1
+        )[0]
+        self.assertIn("target/release-evidence/publish-*/*.redacted.log", kept)
+        self.assertIn("target/release-evidence/dry-*/*.redacted.log", kept)
+        self.assertNotIn(".bin", kept)
 
     def test_upload_tokens_not_in_receipt(self):
         env = dict(

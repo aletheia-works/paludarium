@@ -186,9 +186,13 @@ class GitHubApi:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
+
+        def read():
             with self.opener.open(request, timeout=60) as response:
-                data = response.read(limit + 1)
+                return response.read(limit + 1)
+
+        try:
+            data = policy.read_with_retries(read, "GitHub " + url)
         except urllib.error.HTTPError as error:
             raise ValueError(f"GitHub evidence unavailable: {error.code:d} {url}") from error
         except urllib.error.URLError as error:

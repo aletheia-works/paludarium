@@ -1,8 +1,12 @@
 """Release eligibility. Pure checks never create tags, approve jobs or publish."""
 
+import http.client
 import json
 import re
+import sys
+import time
 import tomllib
+import urllib.error
 from pathlib import Path
 
 PUBLIC = (
@@ -37,6 +41,35 @@ ACCEPTANCE = {"probe", "aube", "wasm-modes", "performance"}
 def require(value, message):
     if not value:
         raise ValueError(message)
+
+
+# Seconds before each new try of a GitHub API read (a GET) that lost its
+# connection, timed out or got a 5xx answer (Publish run 49308895635 attempt 3
+# stopped on one RemoteDisconnected). Writes (POSTs, registry uploads) are
+# never tried again: a lost answer does not say whether they took effect.
+READ_RETRY_DELAYS = (5, 20, 60)
+
+
+def transient(error):
+    """Whether a read that failed so may succeed when tried again."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500
+    if isinstance(error, urllib.error.URLError):
+        return isinstance(error.reason, (ConnectionError, TimeoutError))
+    return isinstance(error, (ConnectionError, TimeoutError, http.client.IncompleteRead))
+
+
+def read_with_retries(read, what):
+    """read(), tried again after each of READ_RETRY_DELAYS while it fails
+    transiently; any other failure, or the last one, is raised."""
+    for delay in (*READ_RETRY_DELAYS, None):
+        try:
+            return read()
+        except Exception as error:
+            if delay is None or not transient(error):
+                raise
+            print(f"{what}: {error!r}; trying again in {delay:d} s", file=sys.stderr)
+            time.sleep(delay)
 
 
 def dependency_order(packages):

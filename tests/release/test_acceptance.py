@@ -3,6 +3,7 @@ world built from the real artifact schemas; nothing reaches the network, and a
 passing test is not evidence that any real run, registry or approval exists."""
 
 import copy
+import http.client
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -578,11 +580,17 @@ class AcceptanceTests(unittest.TestCase):
 
 class AdapterTests(unittest.TestCase):
     class Opener:
-        def __init__(self, body=b'{"total_count":0}', error=None):
+        """Answers body, or raises error; errors, when given, are raised one
+        per request first."""
+
+        def __init__(self, body=b'{"total_count":0}', error=None, errors=()):
             self.body, self.error, self.requests = body, error, []
+            self.errors = list(errors)
 
         def open(self, request, timeout):
             self.requests.append((request, timeout))
+            if self.errors:
+                raise self.errors.pop(0)
             if self.error:
                 raise self.error
             return io.BytesIO(self.body)
@@ -601,16 +609,53 @@ class AdapterTests(unittest.TestCase):
 
     def test_errors_are_not_success(self):
         error = urllib.error.HTTPError(API, 503, "unavailable", {}, io.BytesIO(b""))
-        with self.assertRaisesRegex(ValueError, "503"):
-            A.GitHubApi("t", self.Opener(error=error)).get("actions/runs/1/jobs")
-        with self.assertRaisesRegex(ValueError, "unreachable"):
-            A.GitHubApi("t", self.Opener(error=urllib.error.URLError("down"))).get(
-                "actions/runs/1/jobs"
-            )
+        opener = self.Opener(error=error)
+        with (
+            patch.object(policy.time, "sleep") as sleep,
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "503"),
+        ):
+            A.GitHubApi("t", opener).get("actions/runs/1/jobs")
+        self.assertEqual(len(opener.requests), len(policy.READ_RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_count, len(policy.READ_RETRY_DELAYS))
+        # Not a lost connection or a timeout (DNS, TLS): not tried again.
+        opener = self.Opener(error=urllib.error.URLError("down"))
+        with patch.object(policy.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "unreachable"):
+                A.GitHubApi("t", opener).get("actions/runs/1/jobs")
+            sleep.assert_not_called()
+        self.assertEqual(len(opener.requests), 1)
         with patch.object(A, "MAX_ARCHIVE", 4), self.assertRaisesRegex(ValueError, "too large"):
             A.GitHubApi("t", self.Opener(body=b"12345")).download(API + "actions/artifacts/1/zip")
         with self.assertRaisesRegex(ValueError, "token unavailable"):
             A.GitHubApi(None)
+
+    def test_reads_lost_to_the_connection_or_a_timeout_are_tried_again(self):
+        for error in (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError(104, "reset"),
+            TimeoutError("timed out"),
+            urllib.error.URLError(TimeoutError("timed out")),
+            urllib.error.URLError(ConnectionRefusedError(111, "refused")),
+            http.client.IncompleteRead(b"{"),
+            urllib.error.HTTPError(API, 502, "bad gateway", {}, io.BytesIO(b"")),
+        ):
+            with self.subTest(error=repr(error)):
+                opener = self.Opener(errors=[error, error])
+                with (
+                    patch.object(policy.time, "sleep") as sleep,
+                    redirect_stderr(io.StringIO()) as log,
+                ):
+                    self.assertEqual(
+                        A.GitHubApi("not-a-real-token", opener).get("actions/runs/1"),
+                        {"total_count": 0},
+                    )
+                self.assertEqual(len(opener.requests), 3)
+                self.assertEqual(
+                    [c.args[0] for c in sleep.call_args_list], list(policy.READ_RETRY_DELAYS[:2])
+                )
+                self.assertTrue(all(r[0].get_method() == "GET" for r in opener.requests))
+                self.assertNotIn("not-a-real-token", log.getvalue())
 
     def test_redirect_to_storage_drops_token(self):
         handler = A._DropAuthorizationOnRedirect()

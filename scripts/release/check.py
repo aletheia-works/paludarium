@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -19,6 +20,74 @@ import package
 import policy
 
 ROOT = Path(__file__).resolve().parents[2]
+# Environment names whose values are secrets (GH_TOKEN, CARGO_REGISTRY_TOKEN,
+# RELEASE_OIDC_CRATES_IO_TOKEN, ACTIONS_ID_TOKEN_REQUEST_TOKEN, NODE_AUTH_TOKEN
+# and the like): such a value of this process's or the child's environment
+# never reaches a log line or a redacted copy of a command's output.
+SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH|_KEY$", re.I)
+# A shorter value (setup-node's placeholder is longer) would hide ordinary text.
+SHORTEST_SECRET = 8
+# Tokens a tool gets at run time rather than from its environment: the OIDC
+# ID token (a JWT) npm and deno request, and npm, crates.io and GitHub tokens.
+SECRET_PATTERN = re.compile(
+    rb"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+    rb"|npm_[A-Za-z0-9]{20,}|cio[A-Za-z0-9]{20,}"
+    rb"|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+)
+REDACTED = b"[redacted]"
+# How much of the end of each stream a failed command prints to the log.
+TAIL_BYTES = 8192
+
+
+def secret_values(*environments):
+    """The secret values of these environments, longest first, so that a secret
+    that contains another is replaced whole."""
+    found = {
+        value
+        for environment in environments
+        for name, value in environment.items()
+        if SECRET_NAME.search(name) and len(value) >= SHORTEST_SECRET
+    }
+    return sorted(found, key=len, reverse=True)
+
+
+def redact(raw, values):
+    """raw with each of the values and each token SECRET_PATTERN matches
+    replaced by REDACTED."""
+    for value in values:
+        raw = raw.replace(value.encode(), REDACTED)
+    return SECRET_PATTERN.sub(REDACTED, raw)
+
+
+def report_failure(output, receipt, outputs):
+    """Print the end of a failed command's redacted stderr and stdout to the
+    log, as the receipt keeps only their sizes and digests. On GitHub Actions
+    the tool's text cannot run workflow commands (`::add-mask::` and so on)."""
+    print(
+        "{}: {} failed: exit {}, timed out {}, error {}".format(
+            output,
+            Path(receipt["argv"][0]).name,
+            receipt["exit"],
+            receipt["timeout"],
+            receipt["error"],
+        ),
+        file=sys.stderr,
+    )
+    resume = None
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        resume = secrets.token_hex(16)
+        print("::stop-commands::" + resume, file=sys.stderr)
+    for name in ("stderr", "stdout"):
+        raw = outputs[name]
+        tail = raw[-TAIL_BYTES:]
+        print(
+            f"--- last {len(tail):d} of {len(raw):d} bytes of {name} (redacted) ---",
+            file=sys.stderr,
+        )
+        print(tail.decode(errors="replace"), file=sys.stderr)
+    if resume:
+        print("::" + resume + "::", file=sys.stderr)
+    sys.stderr.flush()
 
 
 def snapshot(root, paths):
@@ -60,11 +129,17 @@ def run_command(argv, cwd, output, timeout=120, env=None):
                 cleanup.append("owned process group terminated and reaped")
         except OSError as e:
             error = str(e)
-    streams = {}
+    selected = env if env is not None else os.environ
+    values = secret_values(os.environ, selected)
+    streams, redacted = {}, {}
     for name in ("stdout", "stderr"):
         p = output / (name + ".bin")
         raw = p.read_bytes()
         streams[name] = dict(bytes=len(raw), sha256=package.sha(raw))
+        # The copy the publish job keeps in its artifact; the .bin files,
+        # which the digests name, stay on the runner.
+        redacted[name] = redact(raw, values)
+        (output / (name + ".redacted.log")).write_bytes(redacted[name])
     receipt = dict(
         argv=argv,
         cwd=str(Path(cwd).resolve()),
@@ -77,7 +152,6 @@ def run_command(argv, cwd, output, timeout=120, env=None):
         streams=streams,
         tool_sha256=package.sha(Path(argv[0]).read_bytes()) if Path(argv[0]).is_file() else None,
     )
-    selected = env if env is not None else os.environ
     receipt["tool_environment"] = {
         k: selected[k]
         for k in (
@@ -99,17 +173,22 @@ def run_command(argv, cwd, output, timeout=120, env=None):
     }
     with (output / "receipt.json").open("x") as f:
         json.dump(receipt, f, indent=2)
+    if not succeeded(receipt):
+        report_failure(output, receipt, redacted)
     return receipt
 
 
-def require_success(receipt):
-    policy.require(
+def succeeded(receipt):
+    return (
         receipt["exit"] == 0
         and receipt["timeout"] is False
         and receipt["error"] is None
-        and receipt["reaped"] is True,
-        "command failed/incomplete",
+        and receipt["reaped"] is True
     )
+
+
+def require_success(receipt):
+    policy.require(succeeded(receipt), "command failed/incomplete")
 
 
 def checked_command(argv, cwd, output, paths, timeout=120, env=None):
@@ -392,9 +471,13 @@ def github(route):
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    try:
+
+    def read():
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
+
+    try:
+        return policy.read_with_retries(read, "GitHub " + route)
     except urllib.error.HTTPError as error:
         raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
 
@@ -496,8 +579,12 @@ def fetch_acceptance(root):
     # GitHub answers with a redirect to a pre-signed storage URL that rejects any
     # Authorization header, so the token goes to the API request only.
     request.add_unredirected_header("Authorization", "Bearer " + token)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        raw = response.read(64 * 1024 * 1024 + 1)
+
+    def read():
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read(64 * 1024 * 1024 + 1)
+
+    raw = policy.read_with_retries(read, "GitHub acceptance artifact")
     policy.require(
         len(raw) <= 64 * 1024 * 1024 and artifact["digest"] == "sha256:" + package.sha(raw),
         "official acceptance ZIP digest differs",

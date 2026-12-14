@@ -3,6 +3,7 @@ replaced by in-memory fakes; nothing reaches the network, and a passing test
 is not evidence that any real run, tag or registry state exists."""
 
 import base64
+import http.client
 import io
 import itertools
 import json
@@ -382,6 +383,27 @@ class Evidence(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "attempt 1 was not rerun"),
         ):
             produce(api)
+
+    # A POST whose answer was lost may have dispatched: never sent again.
+    def test_a_write_is_not_tried_again(self):
+        class Opener:
+            def __init__(self):
+                self.requests = []
+
+            def open(self, request, timeout):
+                self.requests.append(request)
+                raise http.client.RemoteDisconnected("closed")
+
+        opener = Opener()
+        with (
+            patch.object(policy.time, "sleep") as sleep,
+            self.assertRaises(http.client.RemoteDisconnected),
+        ):
+            E.GitHubApi("not-a-real-token", opener).post(
+                "actions/workflows/quality.yml/dispatches", dict(ref="main")
+            )
+        self.assertEqual([r.get_method() for r in opener.requests], ["POST"])
+        sleep.assert_not_called()
 
     def test_run_that_never_appears_is_refused(self):
         api = FakeGitHub()

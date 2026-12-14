@@ -1,5 +1,6 @@
 """Official API adapter/control tests; no real approval, OIDC or upload."""
 
+import http.client
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -170,12 +172,45 @@ class ApiTests(unittest.TestCase):
         error = check.urllib.error.HTTPError(
             "https://example.invalid", 503, "unavailable", {}, None
         )
+        slept = []
         with (
             patch.dict(os.environ, self.env),
-            patch.object(check.urllib.request, "urlopen", side_effect=error),
+            patch.object(check.urllib.request, "urlopen", side_effect=error) as urlopen,
+            patch.object(policy.time, "sleep", side_effect=slept.append),
+            redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(ValueError, "503"),
         ):
             check.github("actions/runs/1")
+        self.assertEqual(slept, list(policy.READ_RETRY_DELAYS))
+        self.assertEqual(urlopen.call_count, len(policy.READ_RETRY_DELAYS) + 1)
+
+    # Publish run 49308895635 attempt 3 stopped on one RemoteDisconnected.
+    def test_a_lost_connection_is_read_again(self):
+        answers = [http.client.RemoteDisconnected("closed"), io.BytesIO(b'{"id":1}')]
+        slept = []
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(check.urllib.request, "urlopen", side_effect=answers) as urlopen,
+            patch.object(policy.time, "sleep", side_effect=slept.append),
+            redirect_stderr(io.StringIO()) as log,
+        ):
+            self.assertEqual(check.github("actions/runs/1")["id"], 1)
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(slept, [policy.READ_RETRY_DELAYS[0]])
+        self.assertIn("GitHub actions/runs/1: RemoteDisconnected", log.getvalue())
+        self.assertNotIn(self.env["GH_TOKEN"], log.getvalue())
+
+    def test_a_client_error_is_not_read_again(self):
+        error = check.urllib.error.HTTPError("https://example.invalid", 404, "absent", {}, None)
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(check.urllib.request, "urlopen", side_effect=error) as urlopen,
+            patch.object(policy.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "404"),
+        ):
+            check.github("actions/runs/1")
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
 
     def test_acceptance_fetch_adapter(self):
         buf = io.BytesIO()

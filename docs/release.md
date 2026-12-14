@@ -260,7 +260,16 @@ itself.
    setup-node's `.npmrc`), and `deno publish` receives only the OIDC request
    variables and the GitHub context that Deno's provenance statement reads
    (`JSR_ENVIRONMENT`). Receipts and `publication-progress.json` record
-   no token value.
+   no token value. Each command's output is kept as `stdout.redacted.log`
+   and `stderr.redacted.log` beside its receipt. Every secret of the
+   environment (a variable whose name says token, secret, password, key or
+   auth) is replaced there by `[redacted]`, and so is every token of a form
+   the script knows: a JWT such as the OIDC ID token, and npm, crates.io and
+   GitHub tokens. A failed or timed-out command prints the end of both
+   (`TAIL_BYTES`) to the job log the same way, with GitHub's workflow
+   commands stopped around it. The artifact keeps only those copies; the
+   raw `stdout.bin` and `stderr.bin`, which the receipt's digests name,
+   stay on the runner.
 
 4. **Register the Trusted Publishers.** For each of the twelve crates on
    crates.io and for `@aletheia-works/paludarium-wasm` on npm, register
@@ -384,9 +393,14 @@ just-uploaded version that still answers 404 is asked again every 15 seconds
 for up to 15 minutes (the first npm upload took about five minutes to appear).
 
 On partial failure, preserve `publication-progress.json` (the run's artifact
-`publication-progress-attempt-<n>`, uploaded even when the job stops), attempted uploads,
+`publication-progress-attempt-<n>`, uploaded even when the job stops, with
+the receipts and the redacted output of each command), attempted uploads,
 unverified uploads and all logs. Do not delete, replace, move a tag or retry
-publication automatically. An owner must inspect registry state and propose
+publication automatically. The scripts themselves try a GitHub API read (a
+GET) again only when it lost its connection, timed out or got a 5xx answer,
+after 5, 20 and 60 seconds (`READ_RETRY_DELAYS` in
+`scripts/release/policy.py`); they never send a write (a POST or a registry
+upload) again, as a lost answer does not say whether it took effect. An owner must inspect registry state and propose
 the remaining recovery. Re-running the stopped jobs of the same `Publish`
 run (same head; nothing is tagged yet) is safe: every version already present is only verified
 (it must equal the approved digest and must not be yanked), and only the

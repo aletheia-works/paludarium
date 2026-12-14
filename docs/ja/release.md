@@ -28,6 +28,13 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    また、jsr.io の前の CDN は版のメタデータ
    （`<version>_meta.json`）を 1 年キャッシュし、削除した 0.15.0 も 200 を返し続けたので、
    JSR の版のメタデータは毎回新しい `?uncached=` のクエリを付けて問い合わせます。
+   公開のコマンドの結果（receipt）と `publication-progress.json` は、run の artifact
+   `publication-progress-attempt-<n>` に、ジョブが止まったときも残ります。各コマンドの出力は
+   `stdout.redacted.log` と `stderr.redacted.log` として残ります。そこでは、環境の秘密
+   （名前が token、secret、password、key、auth を表す変数の値）と、形の分かるトークン
+   （OIDC の ID トークンのような JWT、npm・crates.io・GitHub のトークン）を `[redacted]`
+   に置き換えます。失敗かタイムアウトしたコマンドは、両方の末尾を同じように伏せてジョブのログに出します。
+   元の `stdout.bin` と `stderr.bin` はランナーに残し、artifact には入れません。
 5. **タグ**：すべての公開が成功した後で、最後にタグと GitHub Release を作ります。
    GitHub Release の本文には、マージした release PR の本文のリリースノートを使います。
    ノートが本文に入りきらないとき、Release Please はそれを
@@ -41,6 +48,11 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    `⚠ BREAKING CHANGES` の節にも書きます。
    次の release PR はタグより後のコミットしか数えないため、ここで書き足さないと、
    どのリリースノートにも載りません。
+
+リリースのスクリプトは、GitHub API の読み取り（GET）が、接続が切れた、タイムアウトした、
+5xx が返ったときに限り、5 秒、20 秒、60 秒待ってやり直します（`scripts/release/policy.py`
+の `READ_RETRY_DELAYS`）。書き込み（POST やレジストリへのアップロード）は、答えが届かなくても
+反映されたかどうか分からないので、やり直しません。
 
 確かめの job がエミュレーターと関係のない理由（ブラウザーがページを読み込めなかった、
 runner がなかったなど）で失敗したら、同じ run の中でその job を再実行します。そのあと、

@@ -132,8 +132,11 @@ jobs:
           RELEASE_OIDC_CRATES_IO_TOKEN: ${{ steps.crates.outputs.token }}
         run: |
           PALUDARIUM_TEST_NODE="$(command -v node)" PALUDARIUM_RELEASE_NPM="$GITHUB_WORKSPACE/target/release-evidence/tools/node_modules/npm/bin/npm-cli.js" PALUDARIUM_RELEASE_DENO="$(command -v deno)" python -B scripts/release/check.py --mode publish --evidence target/release-evidence/release-evidence.json
-      # Keep the progress record and the command receipts after the
-      # runner is gone, also when publishing stopped. They hold no token values (check.py records none).
+      # Keep the progress record, the command receipts and the commands'
+      # output after the runner is gone, also when publishing stopped. The
+      # receipts record no token value, and the output is the copy check.py
+      # wrote with every secret of the environment, and every token it knows
+      # the form of, replaced (*.redacted.log); the raw .bin files stay on the runner.
       - name: Keep the publication progress and command receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -143,6 +146,8 @@ jobs:
             target/release-evidence/publication-progress.json
             target/release-evidence/dry-*/receipt.json
             target/release-evidence/publish-*/receipt.json
+            target/release-evidence/dry-*/*.redacted.log
+            target/release-evidence/publish-*/*.redacted.log
           if-no-files-found: warn
           retention-days: 90
 

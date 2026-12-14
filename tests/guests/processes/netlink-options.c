@@ -138,14 +138,15 @@ static void flags_case(void) {
     for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
         int value = 1;
         socklen_t len = sizeof value;
-        printf("other %d: set=%ld get=%ld\n", others[i],
-               result(setsockopt(fd, SOL_NETLINK_, others[i], &value, sizeof value)),
-               result(getsockopt(fd, SOL_NETLINK_, others[i], &value, &len)));
+        long set = result(setsockopt(fd, SOL_NETLINK_, others[i], &value, sizeof value));
+        long got = result(getsockopt(fd, SOL_NETLINK_, others[i], &value, &len));
+        printf("other %d: set=%ld get=%ld\n", others[i], set, got);
     }
     int value = 1;
     socklen_t len = sizeof value;
-    printf("SOL_IP: set=%ld get=%ld\n", result(setsockopt(fd, 0, PKTINFO, &value, sizeof value)),
-           result(getsockopt(fd, 0, PKTINFO, &value, &len)));
+    long set = result(setsockopt(fd, 0, PKTINFO, &value, sizeof value));
+    long got = result(getsockopt(fd, 0, PKTINFO, &value, &len));
+    printf("SOL_IP: set=%ld get=%ld\n", set, got);
     len = (socklen_t)-1;
     printf("unknown negative get=%ld\n", result(getsockopt(fd, SOL_NETLINK_, 100, &value, &len)));
     printf("membership short=%ld\n", result(setsockopt(fd, SOL_NETLINK_, ADD_MEMBERSHIP, &value, 2)));

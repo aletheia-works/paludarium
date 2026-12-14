@@ -1735,10 +1735,14 @@ static int case_fifo_names(void) {
 
     char c = 0;
     int fifo = open(at("f"), O_RDWR | O_NONBLOCK);
-    printf("fifo write=%ld read=%ld\n", e(write(fifo, "x", 1)), e(read(fifo, &c, 1)));
+    long wrote = e(write(fifo, "x", 1));
+    long got = e(read(fifo, &c, 1));
+    printf("fifo write=%ld read=%ld\n", wrote, got);
     close(fifo);
     int file = open(at("h"), O_RDWR);
-    printf("file write=%ld read=%ld\n", e(write(file, "x", 1)), e(pread(file, &c, 1, 0)));
+    wrote = e(write(file, "x", 1));
+    got = e(pread(file, &c, 1, 0));
+    printf("file write=%ld read=%ld\n", wrote, got);
     close(file);
     show_fid_events("sb", sb);
     show_fid_events("dir", dir);

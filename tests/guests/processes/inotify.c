@@ -1386,7 +1386,9 @@ static int case_fifo_moved(void) {
     printf("again=%s\n", again >= 0 ? "open" : strerror(errno));
     drain(fd, "again");
     char got = 0;
-    printf("write=%ld read=%ld byte=%c\n", (long)write(first, "x", 1), e(read(again, &got, 1)), got);
+    long wrote = (long)write(first, "x", 1);
+    long read_back = e(read(again, &got, 1));
+    printf("write=%ld read=%ld byte=%c\n", wrote, read_back, got);
     drain(fd, "used");
     close(first);
     drain(fd, "first-closed");

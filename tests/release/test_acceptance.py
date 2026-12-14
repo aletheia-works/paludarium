@@ -657,6 +657,24 @@ class AdapterTests(unittest.TestCase):
                 self.assertTrue(all(r[0].get_method() == "GET" for r in opener.requests))
                 self.assertNotIn("not-a-real-token", log.getvalue())
 
+    # A failure that is still transient after the last try, also one raised
+    # while reading the body, ends as the adapter's own ValueError.
+    def test_a_read_lost_on_every_try_is_reported_as_unreachable(self):
+        for error in (
+            http.client.RemoteDisconnected("closed"),
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b"{"),
+        ):
+            with self.subTest(error=repr(error)):
+                opener = self.Opener(error=error)
+                with (
+                    patch.object(policy.time, "sleep"),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaisesRegex(ValueError, "GitHub unreachable"),
+                ):
+                    A.GitHubApi("t", opener).get("actions/runs/1")
+                self.assertEqual(len(opener.requests), len(policy.READ_RETRY_DELAYS) + 1)
+
     def test_redirect_to_storage_drops_token(self):
         handler = A._DropAuthorizationOnRedirect()
         request = urllib.request.Request(

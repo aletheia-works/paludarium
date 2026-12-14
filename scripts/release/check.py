@@ -25,9 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # RELEASE_OIDC_CRATES_IO_TOKEN, ACTIONS_ID_TOKEN_REQUEST_TOKEN, NODE_AUTH_TOKEN
 # and the like): such a value of this process's or the child's environment
 # never reaches a log line or a redacted copy of a command's output.
-# AUTH, but not AUTHOR (GIT_AUTHOR_NAME is no secret).
+# AUTH, but not AUTHOR (GIT_AUTHOR_NAME is no secret); AUTHORIZATION is.
 SECRET_NAME = re.compile(
-    r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH(?!OR)|_KEY$", re.I
+    r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH(?!OR(?!IZ))|_KEY$", re.I
 )
 # A shorter value (setup-node's placeholder is longer) would hide ordinary text.
 SHORTEST_SECRET = 8

@@ -328,6 +328,10 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(values, ["canary-id-0005-longer", "canary-gh-0004"])
         self.assertEqual(check.secret_values(dict(GIT_AUTHOR_NAME="A Maintainer")), [])
         self.assertEqual(
+            check.secret_values(dict(HTTP_AUTHORIZATION="Bearer canary-hz-0007")),
+            ["Bearer canary-hz-0007"],
+        )
+        self.assertEqual(
             check.secret_values(dict(OAUTH_VALUE="canary-oa-0006")), ["canary-oa-0006"]
         )
         self.assertEqual(

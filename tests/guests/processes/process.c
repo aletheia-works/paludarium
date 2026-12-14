@@ -17434,10 +17434,14 @@ static int timer_limits_case(void) {
     printf("past-max reaches-max=%d\n", tl_reaches_max(mono, CLOCK_MONOTONIC));
     /* A relative CLOCK_REALTIME timer counts on the monotonic clock, an
        absolute one on its own. */
-    printf("real relative=%ld reaches-max=%d\n", tl_set(real, 0, 0, LONG_MAX, 0),
-           tl_reaches_max(real, CLOCK_MONOTONIC));
-    printf("real absolute=%ld reaches-max=%d\n", tl_set(real, TIMER_ABSTIME, 0, LONG_MAX, 0),
-           tl_reaches_max(real, CLOCK_REALTIME));
+    {
+        long relative = tl_set(real, 0, 0, LONG_MAX, 0);
+        int reaches = tl_reaches_max(real, CLOCK_MONOTONIC);
+        printf("real relative=%ld reaches-max=%d\n", relative, reaches);
+        long absolute = tl_set(real, TIMER_ABSTIME, 0, LONG_MAX, 0);
+        reaches = tl_reaches_max(real, CLOCK_REALTIME);
+        printf("real absolute=%ld reaches-max=%d\n", absolute, reaches);
+    }
     /* Other flags are not looked at; bad times are. */
     printf("flags=%ld\n", tl_set(mono, ~TIMER_ABSTIME, 0, 5, 0));
     v = ct_get(mono);
@@ -17686,7 +17690,11 @@ static void cr_climb(void) {
     printf(" unlink: %d %d", unlink("/over/../../moved") ? errno : 0, unlink("/d/hard") ? errno : 0);
     printf(" mkdir: %d", mkdir("/over/../../new", 0755) ? errno : 0);
     printf(" again: %d", mkdir("/over/../../new/", 0755) ? errno : 0);
-    printf(" rmdir: %d %d", rmdir("/over/../../../new") ? errno : 0, rmdir("/over/../../new") ? errno : 0);
+    {
+        int above = rmdir("/over/../../../new") ? errno : 0;
+        int again = rmdir("/over/../../new") ? errno : 0;
+        printf(" rmdir: %d %d", above, again);
+    }
     printf(" rmdir-up: %d unlink-up: %d\n", rmdir("/over/../..") ? errno : 0, unlink("/over/../..") ? errno : 0);
     printf("chdir: %d", chdir("/over/../..") ? errno : 0);
     cr_cwd(" over");
@@ -18010,8 +18018,13 @@ static void cr_gone_dirs(void) {
            dirs[0] >= 0 && dirs[1] >= 0 && dirs[2] >= 0, entered, status,
            cr_openat(dirs[0], name), cr_openat(dirs[0], ".."), cr_openat(dirs[1], "fd"),
            cr_openat(dirs[1], up), cr_openat(dirs[2], "0"), cr_openat(dirs[2], "../fd"));
-    printf("gone cwd: fd=%d .=%d chdir..=%d getcwd=%d\n", cr_openat(AT_FDCWD, "fd"),
-           cr_openat(AT_FDCWD, "."), chdir("..") ? errno : 0, getcwd(cwd, sizeof cwd) ? 0 : errno);
+    {
+        int fd = cr_openat(AT_FDCWD, "fd");
+        int dot = cr_openat(AT_FDCWD, ".");
+        int up_dir = chdir("..") ? errno : 0;
+        int named = getcwd(cwd, sizeof cwd) ? 0 : errno;
+        printf("gone cwd: fd=%d .=%d chdir..=%d getcwd=%d\n", fd, dot, up_dir, named);
+    }
     /* A path that names only . and .. ends at a directory of the gone
        task, which the walk holds: stat it (pid_getattr; fd's is ENOENT),
        open and enter it as its own permission lets (ESRCH for the
@@ -18398,8 +18411,14 @@ static int mt_inner(const char *self) {
     char moved[256], inside[300];
     mt_path(moved, "moved");
     snprintf(inside, sizeof inside, "%s/f", m);
-    printf("rmdir=%d rename=%d\n", mt_result(rmdir(m)), mt_result(rename(m, moved)));
-    printf("cross rename=%d link=%d\n", mt_result(rename(f, inside)), mt_result(link(f, inside)));
+    {
+        int removed = mt_result(rmdir(m));
+        int renamed = mt_result(rename(m, moved));
+        printf("rmdir=%d rename=%d\n", removed, renamed);
+        renamed = mt_result(rename(f, inside));
+        int linked = mt_result(link(f, inside));
+        printf("cross rename=%d link=%d\n", renamed, linked);
+    }
     /* In use: an open file, then a working directory. */
     int fd = open(inside, O_RDWR | O_CREAT, 0600);
     printf("open busy=%d\n", mt_result(umount2(m, 0)));
@@ -19080,7 +19099,11 @@ static int bd_locked(void) {
     printf(" under=%d", access(under, F_OK) ? errno : 0);
     char sub[256];
     bd_path(sub, "dst2/sub");
-    printf(" umount-copy=%d umount-covered=%d\n", mt_result(umount2(sub, 0)), mt_result(umount2(dst, 0)));
+    {
+        int copy = mt_result(umount2(sub, 0));
+        int covered = mt_result(umount2(dst, 0));
+        printf(" umount-copy=%d umount-covered=%d\n", copy, covered);
+    }
     return 0;
 }
 static int bd_inner(void) {
@@ -19112,7 +19135,11 @@ static int bd_inner(void) {
     char other[256], dotdot[256];
     bd_path(other, "src/other");
     bd_path(dotdot, "dst/..");
-    printf("link=%d rename=%d\n", mt_result(link(made, other)), mt_result(rename(made, other)));
+    {
+        int linked = mt_result(link(made, other));
+        int renamed = mt_result(rename(made, other));
+        printf("link=%d rename=%d\n", linked, renamed);
+    }
     printf("dotdot=%d\n", bd_ino(dotdot) == bd_ino(bd_base));
     printf("rmdir=%d\n", mt_result(rmdir(dst)));
     /* do_loopback's checks. */
@@ -19125,7 +19152,11 @@ static int bd_inner(void) {
     printf(" unlink=%d", mt_result(unlink(g)));
     printf(" umount=%d", mt_result(umount2(g, 0)));
     printf(" back=%d %s\n", bd_read(g, buf, sizeof buf), buf);
-    printf("umount=%d gone=%d\n", mt_result(umount2(dst, 0)), access(via, F_OK) ? errno : 0);
+    {
+        int unmounted = mt_result(umount2(dst, 0));
+        int gone = access(via, F_OK) ? errno : 0;
+        printf("umount=%d gone=%d\n", unmounted, gone);
+    }
     /* A tmpfs below the source: MS_REC takes it along. */
     char sub[256], in[256], copy_in[256], copy_sub[256];
     bd_path(sub, "src/sub");
@@ -19134,10 +19165,17 @@ static int bd_inner(void) {
     bd_path(copy_sub, "dst3/sub");
     printf("tmpfs=%d", mt_result(mount("none", sub, "tmpfs", 0, NULL)));
     close(open(in, O_WRONLY | O_CREAT, 0600));
-    printf(" plain=%d under=%d", mt_result(mount(src, dst3, NULL, MS_BIND, NULL)), access(copy_in, F_OK) ? errno : 0);
+    {
+        int plain = mt_result(mount(src, dst3, NULL, MS_BIND, NULL));
+        int under = access(copy_in, F_OK) ? errno : 0;
+        printf(" plain=%d under=%d", plain, under);
+    }
     printf(" umount=%d", mt_result(umount2(dst3, 0)));
-    printf(" rec=%d under=%d\n", mt_result(mount(src, dst3, NULL, MS_BIND | MS_REC, NULL)),
-           access(copy_in, F_OK) ? errno : 0);
+    {
+        int rec = mt_result(mount(src, dst3, NULL, MS_BIND | MS_REC, NULL));
+        int under = access(copy_in, F_OK) ? errno : 0;
+        printf(" rec=%d under=%d\n", rec, under);
+    }
     long top = 0, top_parent = 0, copy = 0, copy_parent = 0, orig = 0, orig_parent = 0;
     char copy_kind[64] = "", copy_root[1024] = "";
     bd_line(dst3, &top, &top_parent, root, kind);
@@ -19145,7 +19183,11 @@ static int bd_inner(void) {
     bd_line(sub, &orig, &orig_parent, root, kind);
     printf("copy lines=%d parent=%d kind=%s root=%s device=%d new=%d\n", copies, copy_parent == top, copy_kind,
            copy_root, mt_dev(copy_sub) == mt_dev(sub), copy != orig);
-    printf("busy=%d detach=%d\n", mt_result(umount2(dst3, 0)), mt_result(umount2(dst3, MNT_DETACH)));
+    {
+        int busy = mt_result(umount2(dst3, 0));
+        int detach = mt_result(umount2(dst3, MNT_DETACH));
+        printf("busy=%d detach=%d\n", busy, detach);
+    }
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) _exit(bd_locked());
@@ -22554,7 +22596,9 @@ static int generated_link_names_case(const char *self) {
         int fd = open(p, O_CREAT | O_WRONLY | O_EXCL, 0644);
         printf(" creat=%d", fd < 0 ? errno : 0);
         if (fd >= 0) close(fd);
-        printf(" unlink=%d rmdir=%d", unlink(p) ? errno : 0, rmdir(p) ? errno : 0);
+        int unlinked = unlink(p) ? errno : 0;
+        int removed = rmdir(p) ? errno : 0;
+        printf(" unlink=%d rmdir=%d", unlinked, removed);
         printf(" rename-in=%d", rename(file, p) ? errno : 0);
         printf(" sys-mkdir=%d\n", mkdir(q, 0755) ? errno : 0);
     }

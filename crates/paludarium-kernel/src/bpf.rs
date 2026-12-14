@@ -1027,8 +1027,14 @@ const ARRAY_HEADER: u64 = MAP_SIZE + 16;
 /// `bpf_htab`'s 64-byte alignment). Linux master's differ: its `bpf_htab`
 /// is 832 bytes without the per-CPU counter (1cd28b5354ab) and its
 /// elements smaller (26c9dc906692, 0d0421c96f67), so these stay the test
-/// machines'.
+/// machines'. It stays a number checked against that kernel, not one
+/// worked out from [`MAP_SIZE`], so a change there stops the build until
+/// it is checked again.
 const HASH_HEADER: u64 = 896;
+const _: () = assert!(
+    MAP_SIZE == 296,
+    "HASH_HEADER was checked with this MAP_SIZE: check sizeof(struct bpf_htab) again"
+);
 const HASH_ELEMENT: u64 = 48;
 const BUCKET: u64 = 16;
 /// `sizeof(struct llist_node)` and `sizeof(struct htab_elem *)`.

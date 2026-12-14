@@ -8449,8 +8449,9 @@ kernel.
   does not join the parent's children's, and with `SIGCHLD` ignored no
   `SIGCHLD` is queued, even while blocked. A zombie from before stays for a
   wait. A pidfd from `pidfd_open` has pidfs's mode 0700 in `fstat`, with
-  no file type, and an inode of its process's own, one for each handing out
-  of the process's ID, as pidfs numbers each `struct pid` once;
+  no file type, and an inode of the task it names (its process, or with
+  `PIDFD_THREAD` its thread), one for each handing out of that ID, as pidfs
+  numbers each `struct pid` once;
   `fstatfs` gives pidfs (`PID_FS_MAGIC`). It becomes readable when its process exits (and hung up
   once it is reaped; an automatically reaped child shows both at once), so
   `epoll` can wait for it; `waitid(P_PIDFD)` on a nonblocking one gives
@@ -8463,13 +8464,13 @@ kernel.
   its namespaces, `pidfd_getfd` takes a descriptor of its process, as
   Linux's finds the task by its own ID, and `waitid(P_PIDFD)` finds no
   child in it (`ECHILD`), nor `process_madvise` or `process_mrelease` a
-  process (`ESRCH`), as Linux's `pidfd_get_task` finds none. `pidfd_send_signal`
-  takes Linux's sentinels for no pidfd: `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as
-  `tkill` does (`SI_TKILL`), and `PIDFD_SELF_THREAD_GROUP` (-10001) to its
+  process (`ESRCH`), as Linux's `pidfd_get_task` finds none.
+  `pidfd_send_signal` takes Linux's sentinels for no pidfd:
+  `PIDFD_SELF_THREAD` (-10000) sends to the calling thread, as `tkill` does (`SI_TKILL`), and `PIDFD_SELF_THREAD_GROUP` (-10001) to its
   process, as `kill` does. One scope flag may take the place of that scope
   (`EINVAL` for an unknown flag or two, before the pidfd is looked at):
-  `PIDFD_SIGNAL_THREAD` sends to the thread the ID names (a process's
-  pidfd's leader) as `tkill` does, `PIDFD_SIGNAL_THREAD_GROUP` to its
+  `PIDFD_SIGNAL_THREAD` sends to the thread the ID names (the leader of a
+  pidfd's process, or with `PIDFD_THREAD` the thread itself) as `tkill` does, `PIDFD_SIGNAL_THREAD_GROUP` to its
   process as `kill` does, and `PIDFD_SIGNAL_PROCESS_GROUP` to each process
   of the group that ID leads (`ESRCH` when it leads none). A siginfo goes
   as `rt_sigqueueinfo`'s does, as Linux's `do_pidfd_send_signal` takes it:

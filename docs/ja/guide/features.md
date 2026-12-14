@@ -7113,8 +7113,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   子の分に足しません。`SIGCHLD` を無視しているときは、ブロック中でも `SIGCHLD` を
   保留しません。それより前にできたゾンビは、待ちのために残ります。
   `pidfd_open` の pidfd の `fstat` は、pidfs と同じくモード 0700 で、ファイルの種類を
-  示しません。inode は、pidfs が `struct pid` ごとに一度だけ番号を付けるのと同じく、その
-  プロセスの ID を配るたびに別のものです。`fstatfs` は
+  示しません。inode は、pidfs が `struct pid` ごとに一度だけ番号を付けるのと同じく、指すタスク
+  （そのプロセス、`PIDFD_THREAD` ならそのスレッド）の ID を配るたびに別のものです。`fstatfs` は
   pidfs（`PID_FS_MAGIC`）を返します。pidfd は、そのプロセスが終わると読めるようになり（回収されると
   切断も示します。自動で回収された子では両方を同時に示します）、`epoll` で待てます。ノンブロッキングの pidfd での
   `waitid(P_PIDFD)` は `EAGAIN` を返します。`PIDFD_THREAD`（`F_GETFL` には Linux と同じく
@@ -7130,7 +7130,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `PIDFD_SELF_THREAD_GROUP`（-10001）はそのプロセスに `kill` と同じく送ります。
   範囲のフラグを 1 つ付けると、その範囲に置き換わります（知らないフラグや 2 つ以上は、
   pidfd を調べる前に `EINVAL`）。`PIDFD_SIGNAL_THREAD` は ID が指すスレッド
-  （プロセスの pidfd ならその先頭のスレッド）に `tkill` と同じく、
+  （pidfd ならそのプロセスの先頭のスレッド、`PIDFD_THREAD` ならそのスレッド自身）に `tkill` と同じく、
   `PIDFD_SIGNAL_THREAD_GROUP` はそのプロセスに `kill` と同じく、
   `PIDFD_SIGNAL_PROCESS_GROUP` はその ID が率いるプロセスグループの各プロセスに送ります
   （率いるグループがなければ `ESRCH`）。siginfo を渡すと、Linux の

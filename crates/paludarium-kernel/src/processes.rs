@@ -3261,10 +3261,11 @@ impl PidFd {
             flags: AtomicU32::new(2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC)),
         }))
     }
-    /// The pidfs inode of its process, which `fstat` gives as `st_ino` and
-    /// its file handle holds: Linux numbers each `struct pid` once, from a
-    /// counter, and so here the serial of the handing out of the process's
-    /// ID ([`TaskRef`]).
+    /// The pidfs inode of the task it names (its process, or with
+    /// `PIDFD_THREAD` its thread), which `fstat` gives as `st_ino` and its
+    /// file handle holds: Linux numbers each `struct pid` once, from a
+    /// counter, and so here the serial of the handing out of that ID
+    /// ([`TaskRef`]).
     pub(crate) fn inode(&self) -> u64 {
         self.task.serial
     }

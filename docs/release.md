@@ -408,7 +408,10 @@ connection, timed out or got a 5xx answer, after 5, 20 and 60 seconds
 (`READ_RETRY_DELAYS` in `scripts/release/policy.py`). A registry's 404, the
 answer that a version is not there yet, is not tried again. They never send
 a write (a POST, or a `cargo`, `npm` or `deno` publish) again, as a lost
-answer does not say whether it took effect. An owner must inspect registry
+answer does not say whether it took effect. A dispatch or a rerun that GitHub
+refuses or does not answer stops the evidence with that error (`GitHub request
+refused` with its status, or `GitHub unreachable: POST` with its route); check
+on GitHub whether it took effect before acting by hand. An owner must inspect registry
 state and propose the remaining recovery. Re-running the stopped jobs of the same `Publish`
 run (same head; nothing is tagged yet) is safe: every version already present is only verified
 (it must equal the approved digest and must not be yanked), and only the

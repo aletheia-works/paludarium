@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -387,6 +388,42 @@ class Evidence(unittest.TestCase):
             self.assertEqual(produce(api)["ready"], "true")
         self.assertEqual(api.rerun_posts(), [(f"actions/runs/{own['id']:d}/rerun-failed-jobs", {})])
 
+    # A dispatch or rerun whose answer was lost stops the evidence at once:
+    # it is not sent again, and nothing after it is dispatched.
+    def test_a_lost_write_stops_the_evidence_without_sending_it_again(self):
+        lost = "GitHub unreachable: POST {} (it may have taken effect; not sent again)"
+
+        class Lossy(FakeGitHub):
+            def __init__(self, lose):
+                super().__init__()
+                self.lose = lose
+
+            def post(self, route, body):
+                if route.endswith(self.lose):
+                    self.posts.append((route, body))
+                    raise ValueError(lost.format(route))
+                super().post(route, body)
+
+        dispatch = Lossy("/quality.yml/dispatches")
+        with self.assertRaisesRegex(ValueError, "quality.yml/dispatches"):
+            produce(dispatch)
+        routes = [p[0] for p in dispatch.posts]
+        self.assertEqual(routes.count("actions/workflows/quality.yml/dispatches"), 1)
+        self.assertEqual(routes[-1], "actions/workflows/quality.yml/dispatches")
+
+        rerun = Lossy("/rerun-failed-jobs")
+        rerun.notes = {"901": [NOT_ACQUIRED]}
+        rerun.attempts["release-check.yml"] = [("failure", [untaken()]), ("success", [])]
+        with (
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "rerun-failed-jobs"),
+        ):
+            produce(rerun)
+        self.assertEqual(len(rerun.rerun_posts()), 1)
+        self.assertNotIn(
+            "actions/workflows/release-acceptance.yml/dispatches", [p[0] for p in rerun.posts]
+        )
+
     def test_followed_is_the_workflow_and_who_started_the_first_attempt(self):
         waiter = E.Waiter(None, HEAD)
 
@@ -466,26 +503,64 @@ class Evidence(unittest.TestCase):
                 # Asked once for the dispatched run, never for the CI run.
                 self.assertEqual(len(api.rerun_posts()), int(workflow != "ci.yml"))
 
-    # A POST whose answer was lost may have dispatched: never sent again.
-    def test_a_write_is_not_tried_again(self):
+    WRITES = (
+        ("actions/workflows/quality.yml/dispatches", dict(ref="main", inputs={})),
+        ("actions/runs/7/rerun-failed-jobs", {}),
+    )
+
+    def post_failing_with(self, error, route, body):
+        """The ValueError a POST ends with when every open raises `error`,
+        and the requests it sent."""
+
         class Opener:
             def __init__(self):
                 self.requests = []
 
             def open(self, request, timeout):
                 self.requests.append(request)
-                raise http.client.RemoteDisconnected("closed")
+                raise error
 
         opener = Opener()
         with (
             patch.object(policy.time, "sleep") as sleep,
-            self.assertRaises(http.client.RemoteDisconnected),
+            patch.object(E.time, "sleep", sleep),
+            self.assertRaises(ValueError) as caught,
         ):
-            E.GitHubApi("not-a-real-token", opener).post(
-                "actions/workflows/quality.yml/dispatches", dict(ref="main")
-            )
-        self.assertEqual([r.get_method() for r in opener.requests], ["POST"])
+            E.GitHubApi("not-a-real-token", opener).post(route, body)
         sleep.assert_not_called()
+        return str(caught.exception), opener.requests
+
+    # A POST whose answer was lost may have taken effect: it stops with a
+    # clear error and is never sent again.
+    def test_an_unanswered_write_stops_without_a_traceback(self):
+        for error in (
+            http.client.RemoteDisconnected("closed"),
+            urllib.error.URLError(TimeoutError("timed out")),
+            urllib.error.URLError(ConnectionRefusedError("refused")),
+            TimeoutError("timed out"),
+            ConnectionResetError("reset"),
+            http.client.IncompleteRead(b""),
+        ):
+            for route, body in self.WRITES:
+                with self.subTest(error=repr(error), route=route):
+                    message, requests = self.post_failing_with(error, route, body)
+                    self.assertEqual(
+                        message,
+                        f"GitHub unreachable: POST {route} (it may have taken effect; not sent again)",
+                    )
+                    self.assertEqual([r.get_method() for r in requests], ["POST"])
+
+    def test_a_refused_write_stops_with_its_status(self):
+        for code in (403, 422, 500, 502):
+            for route, body in self.WRITES:
+                with self.subTest(code=code, route=route):
+                    error = urllib.error.HTTPError(
+                        "https://api.github.com/" + route, code, "no", {}, io.BytesIO(b"")
+                    )
+                    message, requests = self.post_failing_with(error, route, body)
+                    self.assertEqual(message, f"GitHub request refused: {code:d} {route}")
+                    self.assertEqual([r.get_method() for r in requests], ["POST"])
+                    self.assertEqual(json.loads(requests[0].data), body)
 
     def test_run_that_never_appears_is_refused(self):
         api = FakeGitHub()

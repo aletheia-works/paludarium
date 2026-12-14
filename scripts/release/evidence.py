@@ -32,6 +32,7 @@ stopped publication.
 """
 
 import base64
+import http.client
 import importlib.util
 import json
 import os
@@ -84,6 +85,9 @@ class Stop(Exception):
 
 class GitHubApi(acceptance.GitHubApi):
     def post(self, route, body):
+        """Send one write (a dispatch or a rerun) once. A refusal or a lost
+        answer stops the evidence with a ValueError; it is never sent again,
+        as a lost answer does not say whether the write took effect."""
         request = urllib.request.Request(
             "https://api.github.com/repos/" + policy.REPOSITORY + "/" + route,
             data=json.dumps(body).encode(),
@@ -100,6 +104,15 @@ class GitHubApi(acceptance.GitHubApi):
                 response.read()
         except urllib.error.HTTPError as error:
             raise ValueError(f"GitHub request refused: {error.code:d} {route}") from error
+        except (
+            urllib.error.URLError,
+            ConnectionError,
+            TimeoutError,
+            http.client.IncompleteRead,
+        ) as error:
+            raise ValueError(
+                f"GitHub unreachable: POST {route} (it may have taken effect; not sent again)"
+            ) from error
 
 
 class Waiter:

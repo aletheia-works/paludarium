@@ -65,6 +65,9 @@ run には `workflow_run` を起こさないためです。
 （`scripts/release/policy.py` の `READ_RETRY_DELAYS`）。レジストリの 404 は「その版はまだない」
 という答えなので、やり直しません。書き込み（POST や `cargo`・`npm`・`deno` の publish）は、
 答えが届かなくても反映されたかどうか分からないので、やり直しません。
+GitHub が断った、または答えなかった dispatch や再実行は、そのエラー（状態コードつきの
+`GitHub request refused`、または route つきの `GitHub unreachable: POST`）で証拠を止めます。
+手で続ける前に、それが反映されたかどうかを GitHub で確かめてください。
 
 確かめの job がエミュレーターと関係のない理由（ブラウザーがページを読み込めなかった、
 runner がなかったなど）で失敗したら、同じ run の中でその job を再実行します。そのあと、

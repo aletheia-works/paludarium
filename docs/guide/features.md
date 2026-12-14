@@ -7214,7 +7214,11 @@ kernel.
   `BPF_MAP_GET_FD_BY_ID` a new close-on-exec descriptor of a map, open as
   `open_flags` (`BPF_F_RDONLY` or `BPF_F_WRONLY`) asks (`ENOENT` for an ID
   no map has); both need `CAP_SYS_ADMIN` (`EPERM`), after their fields are
-  checked (`EINVAL`). A map takes the memory the x86-64 test machines'
+  checked (`EINVAL`). `BPF_PROG_BIND_MAP` adds a map to a program's maps,
+  which keep it, and so its ID, while the program is there, though its own
+  descriptors are closed; a map already among them stays as it is.
+  `flags` must be 0 (`EINVAL`), and a descriptor of no program or no map
+  is `EBADF` or `EINVAL`, the program's checked first. A map takes the memory the x86-64 test machines'
   kernel, Ubuntu's Linux 7.0, gives it on x86-64: an array its 312-byte header and
   every value rounded up to 8 bytes (a mappable one each page-aligned), a
   hash its 896-byte header, 16 bytes a bucket (as many as `max_entries`

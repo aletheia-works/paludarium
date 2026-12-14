@@ -416,6 +416,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         name,
         insns,
         maps,
+        bound: Mutex::new(Vec::new()),
         loads: verified.loads,
         ids: Arc::clone(&c.processes.bpf_progs),
     })?;
@@ -712,6 +713,9 @@ pub(crate) struct Program {
     insns: Vec<Insn>,
     /// `aux->used_maps`, which the program keeps while it is there.
     maps: Vec<Arc<crate::bpf::Map>>,
+    /// The maps `BPF_PROG_BIND_MAP` added to `aux->used_maps` after the
+    /// load, which no instruction names: the program keeps them too.
+    bound: Mutex<Vec<Arc<crate::bpf::Map>>>,
     /// Each `BPF_LD_IMM64` of a map, as the verifier resolved it: the map's
     /// index in `maps`, and the offset of a `BPF_PSEUDO_MAP_VALUE`.
     loads: BTreeMap<usize, (u8, Option<u32>)>,
@@ -719,6 +723,20 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    /// `BPF_PROG_BIND_MAP`'s part in `bpf_prog_bind_map`: `map` joins the
+    /// program's maps unless it is one of them already.
+    pub(crate) fn bind(&self, map: Arc<crate::bpf::Map>) {
+        let mut bound = lock(&self.bound);
+        if !self
+            .maps
+            .iter()
+            .chain(bound.iter())
+            .any(|m| Arc::ptr_eq(m, &map))
+        {
+            bound.push(map);
+        }
+    }
+
     /// `bpf_prog_size` of the program as `sk_attach_bpf` charges it to the
     /// socket: of its instructions after Linux's rewrites, which only
     /// their number is made of here.

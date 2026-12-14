@@ -1680,3 +1680,55 @@ fn a_program_binds_a_continuous_fd_array_as_it_loads() {
     let past = [i(0x18, 1, 5, 0, 1), i(0, 0, 0, 0, 0), mov(0, 0), exit()];
     assert_eq!(load(&mut e, &past, IN, 1), -22);
 }
+
+/// bpf-prog-maps' `BPF_PROG_BIND_MAP` rows: a bound map stays while the
+/// program is there, though its own descriptor is closed, and goes with
+/// the program.
+#[test]
+fn a_bound_map_lasts_as_long_as_its_program() {
+    const MAP_GET_NEXT_ID: u64 = 12;
+    const MAP_GET_FD_BY_ID: u64 = 14;
+    const PROG_BIND_MAP: u64 = 35;
+    let mut e = Env::new();
+    let bind = |e: &mut Env, prog: i64, map: i64, flags: u32| {
+        let mut a = [0u8; 16];
+        a[0..4].copy_from_slice(&(prog as u32).to_le_bytes());
+        a[4..8].copy_from_slice(&(map as u32).to_le_bytes());
+        a[8..12].copy_from_slice(&flags.to_le_bytes());
+        e.put(ATTR, &a);
+        e.call(BPF, [PROG_BIND_MAP, ATTR, 16, 0, 0, 0])
+    };
+    let first_id = |e: &mut Env| {
+        e.put(ATTR, &[0; 8]);
+        match e.call(BPF, [MAP_GET_NEXT_ID, ATTR, 8, 0, 0, 0]) {
+            0 => Some(e.word(ATTR + 4)),
+            _ => None,
+        }
+    };
+    let prog = e.load_with(&[mov(0, 0), exit()], &ProgAttr::new(2));
+    assert!(prog >= 0, "{prog}");
+    let map = e.map(2, 4, 8, 1, 0);
+    assert!(map >= 0);
+    let id = first_id(&mut e).unwrap();
+    // flags, then the program's descriptor, then the map's.
+    assert_eq!(bind(&mut e, prog, map, 1), -22);
+    assert_eq!(bind(&mut e, 1000, map, 0), -9);
+    assert_eq!(bind(&mut e, map, map, 0), -22);
+    assert_eq!(bind(&mut e, prog, 1000, 0), -9);
+    assert_eq!(bind(&mut e, prog, prog, 0), -22);
+    e.put(ATTR, &[0; 16]);
+    e.put(ATTR + 12, &[1]);
+    assert_eq!(e.call(BPF, [PROG_BIND_MAP, ATTR, 16, 0, 0, 0]), -22);
+    // Bound twice, kept once.
+    assert_eq!(bind(&mut e, prog, map, 0), 0);
+    assert_eq!(bind(&mut e, prog, map, 0), 0);
+    e.close(map);
+    assert_eq!(first_id(&mut e), Some(id));
+    e.put(ATTR, &[0; 12]);
+    e.put(ATTR, &id.to_le_bytes());
+    let again = e.call(BPF, [MAP_GET_FD_BY_ID, ATTR, 12, 0, 0, 0]);
+    assert!(again >= 0, "{again}");
+    e.close(again);
+    e.close(prog);
+    assert_eq!(first_id(&mut e), None);
+}

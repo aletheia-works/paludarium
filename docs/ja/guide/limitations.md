@@ -725,7 +725,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが
-  確かめます。ほかのプログラムのコマンド（`BPF_PROG_QUERY`、`BPF_PROG_BIND_MAP` など）、
+  確かめます。ほかのプログラムのコマンド（`BPF_PROG_QUERY` など）、
   BTF（`BPF_BTF_LOAD`）、
   link、アタッチ、プログラム、BTF、link の ID
   （`BPF_PROG_GET_NEXT_ID`、`BPF_PROG_GET_FD_BY_ID` など）、トークン、イテレータ、統計は、

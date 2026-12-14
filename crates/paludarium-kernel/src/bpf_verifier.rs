@@ -7520,10 +7520,8 @@ mod tests {
         );
     }
 
-    /// The tests' maps with an `fd_array` of these descriptors, past whose
-    /// end nothing can be read.
-    /// An `fd_array` that ends where it can no longer be read, of
-    /// `fd_array_cnt` `.1`; `None` for no array with that count.
+    /// The tests' maps with an `fd_array` that ends where it can no longer
+    /// be read, of `fd_array_cnt` `.1`; `None` for no array with that count.
     struct FdArray(Option<&'static [i32]>, u32);
 
     impl Maps for FdArray {

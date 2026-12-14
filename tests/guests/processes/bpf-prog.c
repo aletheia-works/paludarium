@@ -34,9 +34,12 @@
    below it and written; a map and its value by index in fd_array, with
    an index of no map, no fd_array, and one that cannot be read, and
    with fd_array_cnt, binding maps no instruction names, an entry of no
-   map and one that cannot be read; and the bounds and access (BPF_F_RDONLY_PROG,
-   BPF_F_WRONLY_PROG) of a value. Rows of refusals whose log 7.0 and
-   master print differently give the errno alone.
+   map and one that cannot be read; the bounds and access
+   (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value; and a map bound with
+   BPF_PROG_BIND_MAP, its errors, and whether its ID finds it after its
+   descriptor closes and after the program's does (and as nobody). Rows
+   of refusals whose log 7.0 and master print differently give the errno
+   alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -818,6 +821,61 @@ static int case_maps(void) {
 #undef LD_IDX_VALUE
 #undef LD_IDX
 #undef FDS
+    }
+    /* BPF_PROG_BIND_MAP: a map bound to a program stays while the
+       program is there, though its own descriptor is closed, and goes
+       with the program. Linux lets the program go after an RCU grace
+       period and its maps in a work item after that, so the last row
+       waits for the map's ID to go, up to 5 s. The IDs need
+       CAP_SYS_ADMIN, which nobody has (EPERM). */
+    {
+        struct insn insns[] = {MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(insns, COUNT(insns));
+        p.log_level = 0;
+        p.log_buf = 0;
+        p.log_size = 0;
+        int prog = (int)bpf(5, &p, sizeof p);
+        int bound = map(2, 4, 8, 1, 0);
+        uint32_t info[32] = {0};
+        uint64_t get[2] = {(uint32_t)bound | (uint64_t)sizeof info << 32, (uintptr_t)info};
+        say("bind program and map %d", prog > 0 && bound > 0 && bpf(15, get, sizeof get) == 0);
+        uint32_t id = info[1];
+        uint32_t b[3] = {(uint32_t)prog, (uint32_t)bound, 1};
+        say("bind with flags: %ld", bpf(35, b, sizeof b));
+        b[2] = 0;
+        b[0] = (uint32_t)bound;
+        say("bind to no program: %ld", bpf(35, b, sizeof b));
+        b[0] = (uint32_t)prog;
+        b[1] = (uint32_t)prog;
+        say("bind no map: %ld", bpf(35, b, sizeof b));
+        b[1] = (uint32_t)bound;
+        say("bind: %ld", bpf(35, b, sizeof b));
+        say("bind again: %ld", bpf(35, b, sizeof b));
+        close(bound);
+        uint32_t by_id[3] = {id, 0, 0};
+        long found = bpf(14, by_id, sizeof by_id);
+        say("bound map by ID after its descriptor closes: %s", found >= 0 ? "found" : strerror((int)-found));
+        if (found >= 0) close((int)found);
+        pid_t child = fork();
+        if (child == 0) {
+            if (setgid(65534) || setuid(65534)) _exit(1);
+            uint32_t next[2] = {0, 0};
+            say("next map ID as nobody: %ld", bpf(12, next, sizeof next));
+            say("map by ID as nobody: %ld", bpf(14, by_id, sizeof by_id));
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        close(prog);
+        for (int i = 0; i < 500; i++) {
+            found = bpf(14, by_id, sizeof by_id);
+            if (found < 0) break;
+            close((int)found);
+            struct timespec ten = {0, 10 * 1000 * 1000};
+            nanosleep(&ten, 0);
+        }
+        say("bound map by ID after the program closes: %s", found >= 0 ? "found" : strerror((int)-found));
     }
 #undef VERDICT
 #undef VALUE_AT

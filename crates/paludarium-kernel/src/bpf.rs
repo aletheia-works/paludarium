@@ -8,8 +8,8 @@
 //! their elements (`LOOKUP`, `UPDATE`, `DELETE`,
 //! `GET_NEXT_KEY`, `LOOKUP_AND_DELETE`), `BPF_MAP_FREEZE`, the batch
 //! commands, `BPF_OBJ_GET_INFO_BY_FD`, the map IDs (`BPF_MAP_GET_NEXT_ID`,
-//! `BPF_MAP_GET_FD_BY_ID`), the descriptor's fdinfo and `mmap` of a
-//! mappable array ([`mmap`]), with the checks
+//! `BPF_MAP_GET_FD_BY_ID`), `BPF_PROG_BIND_MAP`, the descriptor's fdinfo
+//! and `mmap` of a mappable array ([`mmap`]), with the checks
 //! every command makes first (`bpf_check_uarg_tail_zero`, `CHECK_ATTR`)
 //! and the machine's `kernel.unprivileged_bpf_disabled`, which starts at
 //! Linux's default 2 and root may write ([`crate::sysctl::Machine`]).
@@ -79,6 +79,7 @@ mod cmd {
     pub const MAP_LOOKUP_AND_DELETE_BATCH: u32 = 25;
     pub const MAP_UPDATE_BATCH: u32 = 26;
     pub const MAP_DELETE_BATCH: u32 = 27;
+    pub const PROG_BIND_MAP: u32 = 35;
     /// `__MAX_BPF_CMD` in Linux master, after `BPF_PROG_STREAM_OPEN` (39):
     /// a number below it is a command Linux has (`ENOSYS` when it is not
     /// here), and one past it `__sys_bpf`'s `EINVAL`.
@@ -574,9 +575,27 @@ fn dispatch(c: &mut Context<'_>, command: u32, at: u64, size: u32) -> Result<u64
         cmd::MAP_GET_NEXT_ID => next_id(c, &attr, at),
         cmd::MAP_GET_FD_BY_ID => fd_by_id(c, &attr),
         cmd::OBJ_GET_INFO_BY_FD => info(c, &attr, at),
+        cmd::PROG_BIND_MAP => bind_map(c, &attr),
         command if command < cmd::MAX => Err(Errno::ENOSYS),
         _ => Err(Errno::EINVAL),
     }
+}
+
+/// `BPF_PROG_BIND_MAP`: the map of `map_fd` joins the program of
+/// `prog_fd`'s maps (`bpf_prog_bind_map`), which keep it while the program
+/// is there; one already among them stays as it is. `flags` must be 0
+/// (`EINVAL`); the program's descriptor is checked before the map's, each
+/// `EBADF` for no descriptor and `EINVAL` for another file.
+fn bind_map(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
+    // BPF_PROG_BIND_MAP_LAST_FIELD is prog_bind_map.flags.
+    check_attr(attr, 12)?;
+    if half(attr, 8) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let program = crate::bpf_prog::program(c, half(attr, 0))?;
+    let (map, _, _) = map_of(c, half(attr, 4))?;
+    program.bind(map);
+    Ok(0)
 }
 
 /// `CHECK_ATTR`: the bytes past the command's last field are 0.

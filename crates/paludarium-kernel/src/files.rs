@@ -931,18 +931,20 @@ impl Files {
     fn change_directory(&self, path: Vec<u8>) {
         self.change_directory_out(path, None);
     }
-    /// [`Self::change_directory`] to a directory out of the root of the
-    /// mount `out`, where one is given: the descriptor `fchdir` takes was
-    /// opened through it.
-    fn change_directory_out(&self, path: Vec<u8>, out: Option<Left>) {
+    /// [`Self::change_directory`], or with `out` given, `fchdir`'s to the
+    /// directory of a descriptor: out of the root of the mount the
+    /// descriptor's own place left, if it did, as Linux's mark follows the
+    /// dentry and not the path. One that did not stays out only under a
+    /// root that left a mount.
+    fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>) {
         let home = self.caches.hold(&*self.fs(), &path);
         let root = self.root();
         // Locked as [`Renaming::apply`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
-        left.cwd = if out.is_some() {
-            out
-        } else if left.cwd.is_some() && below(&path, &cwd).is_some() {
+        left.cwd = if let Some(Some(out)) = out {
+            Some(out)
+        } else if out.is_none() && left.cwd.is_some() && below(&path, &cwd).is_some() {
             left.cwd.take()
         } else if left.root.is_some() && below(&path, &root).is_some() {
             left.root.clone()
@@ -7473,7 +7475,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
-            let mut out = None;
+            let mut out: Option<Option<Left>> = None;
             let p = if n == 80 {
                 let raw = path(c, a[0])?;
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
@@ -7513,10 +7515,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
-                out = d
-                    .file
-                    .left_mount()
-                    .map(|(point, root)| Left { point, root });
+                out = Some(
+                    d.file
+                        .left_mount()
+                        .map(|(point, root)| Left { point, root }),
+                );
                 match d.shown.clone() {
                     Some(shown) => shown,
                     None if d.path.is_empty() || generated(&d.path) => d.path,

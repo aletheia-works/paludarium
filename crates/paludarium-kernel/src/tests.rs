@@ -21276,6 +21276,18 @@ mod mapping_names {
         assert_eq!(link(&mut f, own, b"cwd"), b"/");
         assert_eq!(stat(&mut f, b"file"), 0);
         assert_eq!(stat(&mut f, b".."), enoent);
+        // The same directory opened through the absolute link is on the
+        // machine's root mount, so `fchdir` to it is not out of any mount,
+        // though its path is the working directory's.
+        let linked = path(&f, 10, b"out/sub");
+        let linked = f.ret(2, &[linked, 0o200000, 0]);
+        assert!(linked < 1 << 32, "{linked:#x}");
+        assert_eq!(f.ret(81, &[linked]), 0);
+        assert_eq!(getcwd(&mut f), b"/other/sub\0");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/other/sub");
+        assert_eq!(stat(&mut f, b".."), 0);
+        assert_eq!(f.ret(81, &[here]), 0);
+        assert_eq!(getcwd(&mut f), b"(unreachable)/\0");
         // Moved on outside it, it stays unreachable; back under it, it is
         // at the bind mount again.
         rename(&mut f, b"/other/sub", b"/other/moved");

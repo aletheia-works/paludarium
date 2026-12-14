@@ -301,6 +301,28 @@ class CheckTests(unittest.TestCase):
             check.registry_version(url)
         self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
 
+    def test_a_registry_json_read_lost_on_every_try_is_unreachable(self):
+        url = check.NPM_PACKAGE_URL + "/0.1.0"
+        lost = TimeoutError("timed out")
+        urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
+        with (
+            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(policy.time, "sleep"),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "registry unreachable: " + re.escape(url)),
+        ):
+            check.registry_json(url)
+        self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
+        # A 404 stays an HTTPError, which the publish loop reads as "absent".
+        urlopen, urls = self.registry_answers(urllib.error.HTTPError(url, 404, "absent", {}, None))
+        with (
+            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+            self.assertRaises(urllib.error.HTTPError) as raised,
+        ):
+            check.registry_json(url)
+        self.assertEqual(raised.exception.code, 404)
+        self.assertEqual(urls, [url])
+
     def test_each_try_of_a_jsr_read_asks_a_fresh_url(self):
         url = check.JSR_PACKAGE_URL + "/meta.json"
         urlopen, urls = self.registry_answers(TimeoutError("timed out"), b'{"versions": {}}')

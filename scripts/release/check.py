@@ -382,8 +382,10 @@ def registry_request(url):
     )
 
 
-# A failure of a read that is still transient after the last try
-# (policy.transient), and a URLError of another kind.
+# What a read raises when it never got an answer: a failure still transient
+# after the last try (policy.transient), or a URLError that is never tried
+# again, such as a DNS or TLS failure. An HTTPError, also a URLError, is an
+# answer and is told apart first.
 UNREACHABLE = (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead)
 
 
@@ -409,7 +411,16 @@ REGISTRY_JSON_LIMIT = 16 * 1024 * 1024
 
 
 def registry_json(url, fresh=None):
-    return json.loads(registry_read(url, REGISTRY_JSON_LIMIT, fresh=fresh))
+    """The parsed body of a registry GET. An HTTPError (a 404 included) is
+    raised as it is; no answer at all ends as ValueError("registry
+    unreachable"), as in registry_present and registry_version."""
+    try:
+        raw = registry_read(url, REGISTRY_JSON_LIMIT, fresh=fresh)
+    except urllib.error.HTTPError:
+        raise
+    except UNREACHABLE as error:
+        raise ValueError("registry unreachable: " + url) from error
+    return json.loads(raw)
 
 
 def registry_present(url):

@@ -22550,10 +22550,15 @@ static long pi_get(int fd, unsigned size, uint64_t mask) {
     memcpy(pi_buf, &mask, 8);
     return pi_e(ioctl(fd, PI_INFO(size), pi_buf));
 }
-/* A thread that ends with its own exit(5), the raw call. */
+/* A thread that tells its ID, waits for its pidfd to be open, then ends
+   with its own exit(5), the raw call. arg holds the write end of the pipe
+   it tells on, then the read end of the one it waits on. */
 static void *pi_exit_thread(void *arg) {
+    int *ends = arg;
     pid_t tid = gettid();
-    if (write(*(int *)arg, &tid, sizeof tid) != sizeof tid) return NULL;
+    if (write(ends[0], &tid, sizeof tid) != sizeof tid) return NULL;
+    char go;
+    if (read(ends[1], &go, 1) != 1) return NULL;
     syscall(SYS_exit, 5);
     return NULL;
 }
@@ -22630,19 +22635,20 @@ static int pidfd_info_case(void) {
     close(killed_fd);
     /* A thread of this process, through its own pidfd, and its exit once
        it is reaped, which it is as it exits. */
-    int tids[2];
-    if (pipe(tids)) return 156;
+    int tids[2], gos[2];
+    if (pipe(tids) || pipe(gos)) return 156;
+    int ends[2] = {tids[1], gos[0]};
     pthread_t thread;
-    if (pthread_create(&thread, NULL, pi_exit_thread, &tids[1])) return 157;
+    if (pthread_create(&thread, NULL, pi_exit_thread, ends)) return 157;
     pthread_detach(thread);
     pid_t tid;
     if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 158;
     int thread_fd = syscall(SYS_pidfd_open, tid, O_EXCL); /* PIDFD_THREAD */
     if (thread_fd < 0) return 159;
-    /* Asked while it may still be there: either way its IDs are its own. */
+    /* While it waits: its IDs are its own. */
     long got = pi_get(thread_fd, 80, 0);
-    result("thread-ids", got == -ESRCH || (got == 0 && pi_u32(16) == (uint32_t)tid &&
-                                           pi_u32(20) == (uint32_t)getpid()));
+    result("thread-ids", got == 0 && pi_u32(16) == (uint32_t)tid && pi_u32(20) == (uint32_t)getpid());
+    if (write(gos[1], "", 1) != 1) return 156;
     /* Its exit, once it is reaped. The thread is never joined: its raw
        exit skips the C library, and a join hung under a translator. The
        wait is bounded, so the case goes on whatever happens. */
@@ -22657,6 +22663,8 @@ static int pidfd_info_case(void) {
     close(thread_fd);
     close(tids[0]);
     close(tids[1]);
+    close(gos[0]);
+    close(gos[1]);
     return 0;
 }
 

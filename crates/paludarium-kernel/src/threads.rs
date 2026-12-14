@@ -3385,7 +3385,11 @@ impl Kernel {
                 if thread.tid == self.process.pid {
                     self.group.leader_exit.store(code << 8, Ordering::SeqCst);
                 }
-                return Some(Next::Exit(ExitStatus::Exited(code)));
+                // The thread's own, which its exit tells (`PTRACE_EVENT_EXIT`,
+                // pidfs's exit info).
+                let status = ExitStatus::Exited(code);
+                thread.state.exit_status = Some(status);
+                return Some(Next::Exit(status));
             }
             // reboot(magic1, magic2, cmd, arg): the commands that end the
             // PID namespace's init end the calling thread too.

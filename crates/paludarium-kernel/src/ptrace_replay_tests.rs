@@ -2189,6 +2189,77 @@ process-exit=5",
     );
 }
 
+/// A traced thread, not its process's leader, that ends with its own
+/// `exit(5)`: `PTRACE_EVENT_EXIT`'s message and its tracer's wait both
+/// give that code (Linux's `do_exit` with `(5 & 0xff) << 8`).
+#[test]
+fn thread_exit_code() {
+    let mut g = Tracer::new();
+    let fds = HEAP + 0x700;
+    g.call(PIPE, [fds, 0, 0, 0, 0, 0]);
+    g.call(PIPE, [fds + 8, 0, 0, 0, 0, 0]);
+    let fd = |g: &Tracer, at: u64| u64::from(read32(&g.m, fds + at * 4));
+    let (tid_read, tid_write, wake_read, wake_write) = (fd(&g, 0), fd(&g, 1), fd(&g, 2), fd(&g, 3));
+    let (child, process) = g.fork(move |c| {
+        c.sys(CLOSE, [tid_read, 0, 0, 0, 0, 0]).unwrap();
+        let ctid = HEAP + 0xf00;
+        c.thread(ctid, move |t| {
+            let tid = t.sys(GETTID, [0; 6]).unwrap();
+            let at = HEAP + 0xf10;
+            write32(&t.m, at, tid as u32);
+            t.sys(WRITE, [tid_write, at, 4, 0, 0, 0]).unwrap();
+            let byte = HEAP + 0xf20;
+            if let Err(status) = t.sys(READ, [wake_read, byte, 1, 0, 0, 0]) {
+                return status;
+            }
+            match t.sys(EXIT, [5, 0, 0, 0, 0, 0]) {
+                Err(status) => status,
+                Ok(r) => panic!("exit returned {r}"),
+            }
+        });
+        c.join(ctid);
+        c.sys(READ, [wake_read, HEAP + 0xf30, 1, 0, 0, 0]).unwrap();
+        c.exit(0)
+    });
+    let at = HEAP + 0x710;
+    assert_eq!(g.call(READ, [tid_read, at, 4, 0, 0, 0]), 4);
+    let tid = u64::from(read32(&g.m, at));
+    let r = g.pt(ATTACH, tid, 0, 0);
+    g.say("attach", r);
+    let status = g.wait(tid, 0);
+    g.stop("thread", status);
+    g.pt(SETOPTIONS, tid, 0, O_TRACEEXIT);
+    let r = g.pt(CONT, tid, 0, 0);
+    g.say("cont", r);
+    g.call(WRITE, [wake_write, at, 1, 0, 0, 0]);
+    let status = g.wait(tid, WALL);
+    let message = HEAP + 0x720;
+    g.pt(GETEVENTMSG, tid, 0, message);
+    let message = g.m.read_u64(GuestAddr(message)).unwrap();
+    g.say("exit-event", status >> 16);
+    g.say("exit-message", hex(message));
+    g.pt(CONT, tid, 0, 0);
+    let status = g.wait(tid, WALL);
+    g.say("thread-exited", i64::from(status & 0x7f == 0));
+    g.say("thread-code", (status >> 8) & 0xff);
+    g.call(WRITE, [wake_write, at, 1, 0, 0, 0]);
+    let status = g.wait(child, 0);
+    process.join().unwrap();
+    g.say("process-exit", Tracer::code(status));
+    g.check(
+        "attach=0
+thread-stopped=1
+thread-signal=19
+thread-event=0
+cont=0
+exit-event=6
+exit-message=0x500
+thread-exited=1
+thread-code=5
+process-exit=0",
+    );
+}
+
 /// `ptrace-events`: PTRACE_EVENT_FORK and VFORK with their children
 /// attached as they start, VFORK_DONE, EXEC with the tracee's PID, and
 /// EXIT as each ends. The program it execs ends with the code

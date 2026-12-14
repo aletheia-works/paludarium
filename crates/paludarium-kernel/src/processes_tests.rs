@@ -10798,8 +10798,9 @@ mod pidfd_info {
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 0);
         assert_eq!(result, 0);
         assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
-        // Its own `exit(5)`, kept as it is reaped at once.
-        ot.state.exit_status = Some(ExitStatus::Exited(5));
+        // Its own `exit(5)`, the raw call, kept as it is reaped at once.
+        syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
+        assert_eq!(ot.state.exit_status, Some(ExitStatus::Exited(5)));
         other.finish_thread(&ot, &cm);
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3);
         assert_eq!(

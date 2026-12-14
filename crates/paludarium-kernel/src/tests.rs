@@ -22334,4 +22334,93 @@ mod transmit_stamps {
         assert_eq!(extended(recverr), (42, 4, 0, 0, 2));
         assert_eq!(&recverr[20..24], &[127, 0, 0, 1]);
     }
+
+    /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
+    /// is `flags`, and the server's accepted socket.
+    fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(NAME), &name).unwrap();
+        assert_eq!(f.ret(49, &[l, NAME, 16]), 0);
+        f.mem
+            .write(GuestAddr(NAME + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, NAME, NAME + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, NAME, 16]), 0);
+        let c = f.ret(43, &[l, 0, 0]);
+        assert!((c as i64) >= 0);
+        if flags != 0 {
+            set(f, b, flags);
+        }
+        (b, c)
+    }
+
+    /// The kinds and keys of the stamps on `fd`'s error queue, and the
+    /// lengths of what each holds, till it is empty.
+    fn stamps(f: &mut Fixture, fd: u64) -> Vec<(u32, u32, u64)> {
+        let mut all = Vec::new();
+        loop {
+            let (got, _, _, messages, _) = read_error(f, fd);
+            if got as i64 == -11 {
+                return all;
+            }
+            let recverr = &messages.last().unwrap().2;
+            let (errno, origin, info, key, _) = extended(recverr);
+            assert_eq!((errno, origin), (42, 4));
+            all.push((info, key, got));
+        }
+    }
+
+    #[test]
+    fn a_tcp_write_is_stamped_as_its_last_byte_goes_and_is_acknowledged() {
+        let mut f = fixture();
+        // SOF_TIMESTAMPING_TX_ACK.
+        let flags = TX_SCHED | TX_SOFTWARE | (1 << 9) | OPT_ID | TSONLY;
+        let (b, _) = connected(&mut f, flags);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        assert_eq!(stamps(&mut f, b), [(1, 3, 0), (0, 3, 0), (2, 3, 0)]);
+        assert_eq!(f.ret(1, &[b, BUF, 3]), 3);
+        assert_eq!(stamps(&mut f, b), [(1, 6, 0), (0, 6, 0), (2, 6, 0)]);
+    }
+
+    #[test]
+    fn a_tcp_stamp_holds_the_packet_or_as_acknowledged_its_data() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, TX_SOFTWARE | (1 << 9) | SOFTWARE);
+        f.mem.write(GuestAddr(BUF), b"four").unwrap();
+        assert_eq!(f.ret(1, &[b, BUF, 4]), 4);
+        let (got, namelen, _, messages, data) = read_error(&mut f, b);
+        // Ethernet, IPv4 and TCP with its timestamps, then the data.
+        assert_eq!((got, namelen), (14 + 20 + 32 + 4, 0));
+        assert_eq!(&data[12..14], [8, 0]);
+        assert_eq!(data[23], 6);
+        assert_eq!(&data[66..], b"four");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(extended(&messages[1].2).2, 0);
+        let (got, _, _, messages, data) = read_error(&mut f, b);
+        assert_eq!((got, data.as_slice()), (4, &b"four"[..]));
+        let (_, _, info, _, family) = extended(&messages[1].2);
+        assert_eq!((info, family), (2, 0));
+        assert_eq!(read_error(&mut f, b).0 as i64, -11);
+    }
+
+    #[test]
+    fn a_tcp_send_s_control_message_asks_for_its_stamps() {
+        let mut f = fixture();
+        let (b, _) = connected(&mut f, OPT_ID | TSONLY);
+        assert_eq!(send(&mut f, b, NAME, &cmsg(37, TX_SOFTWARE)), 4);
+        assert_eq!(stamps(&mut f, b), [(0, 3, 0)]);
+        assert_eq!(send(&mut f, b, NAME, &[]), 4);
+        assert_eq!(stamps(&mut f, b), []);
+        // A TCP socket takes no key of its own, nor a flag that asks for no
+        // stamp.
+        assert_eq!(send(&mut f, b, NAME, &cmsg(81, 9)) as i64, -22);
+        assert_eq!(send(&mut f, b, NAME, &cmsg(37, SOFTWARE)) as i64, -22);
+    }
 }

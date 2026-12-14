@@ -1335,8 +1335,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     閉じます。
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
   エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
-  ローカルの `EMSGSIZE`、UDP のデータグラムの送信のタイムスタンプだけです。`MSG_ZEROCOPY` の通知と
-  TCP のソケットのタイムスタンプは積まず、`IP_RECVERR_RFC4884` は
+  ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の
+  送信のタイムスタンプだけです。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
+  タイムスタンプは積まず、`SOF_TIMESTAMPING_OPT_STATS` があっても
+  `SCM_TIMESTAMPING_OPT_STATS`（`tcp_get_timestamping_opt_stats`）を加えません。バッファーが
+  いっぱいで途中で終わったノンブロッキングの TCP の書き込みは、どのバイトにも印を付けません。
+  Linux は受け取った最後のバイトに付けます。TCP のタイムスタンプは、そのバイトのバッファーが
+  取る分を `SO_RCVBUF` から取ります。Linux のものはパケットが取った分を取ります。また、
+  読まれるのを待っているデータはその上限に数えません。`IP_RECVERR_RFC4884` は
   `ENOPROTOOPT` です。ICMP のエラーは、データグラムのフラグメントと経路の MTU に
   かかわらず、IPv4 のデータグラムのペイロードを 520 バイトまで、IPv6 のものを 1,184 バイトまで
   持ち、その分を `SO_RCVBUF` から取ります。Linux はデータグラムの最初のフラグメントだけを
@@ -1354,9 +1360,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
-  `SO_PRIORITY` です。TCP のソケットのものは何も読みません。Linux は
-  `SOL_SOCKET` のものを確かめます。ただし制御バッファは、データグラムと同じように写し取り、
-  同じ制限（`ENOBUFS`、`EFAULT`）をかけます。接続した TCP のソケットの
+  `SO_PRIORITY` です。TCP のソケットもこれらを確かめます。接続した TCP のソケットの
   `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
   デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない

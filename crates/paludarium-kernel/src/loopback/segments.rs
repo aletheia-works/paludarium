@@ -20,6 +20,10 @@ use std::sync::Arc;
 pub(crate) mod loss;
 use loss::{Flags, Loss, Resend};
 
+/// The kinds of transmit stamps (`SCM_TSTAMP_SND`, `SCM_TSTAMP_SCHED`).
+pub(crate) const SCM_TSTAMP_SND: u32 = 0;
+pub(crate) const SCM_TSTAMP_SCHED: u32 = 1;
+
 /// Times are in microseconds, on the host's monotonic clock.
 const MS: u64 = 1000;
 /// `TCP_ATO_MIN`, and what a delayed acknowledgement waits on a path whose
@@ -105,14 +109,66 @@ pub(crate) struct Counts {
     pub(crate) ack_came: Option<u64>,
 }
 
-/// How a write goes: `MSG_MORE`, `MSG_OOB`, and the socket's
-/// `TCP_NODELAY` and `TCP_CORK`.
+/// How a write goes: `MSG_MORE`, `MSG_OOB`, `MSG_EOR`, the socket's
+/// `TCP_NODELAY` and `TCP_CORK`, and the transmit stamps it asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Push {
     pub(crate) more: bool,
     pub(crate) urgent: bool,
     pub(crate) no_delay: bool,
     pub(crate) cork: bool,
+    /// `MSG_EOR`: the next write starts a buffer of its own.
+    pub(crate) end_of_record: bool,
+    pub(crate) ask: Ask,
+}
+
+/// The transmit stamps `SO_TIMESTAMPING` asks of a write, which
+/// `tcp_tx_timestamp` marks its last byte with: as the packet that
+/// carries it goes to the device's queue (`SOF_TIMESTAMPING_TX_SCHED`)
+/// and as the device sends it (`_TX_SOFTWARE`), each time it goes, and
+/// as the peer acknowledges it (`_TX_ACK`). `keyed` is any of the flags
+/// that number the byte (`SOF_TIMESTAMPING_TX_RECORD_MASK`), which
+/// hardware and completion stamps, never made here, are too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub(crate) scheduled: bool,
+    pub(crate) sent: bool,
+    pub(crate) acked: bool,
+    pub(crate) keyed: bool,
+}
+
+impl Ask {
+    /// The stamps of a buffer that two writes asked for (`tx_flags` and
+    /// `txstamp_ack` are or-ed).
+    fn join(self, other: Self) -> Self {
+        Self {
+            scheduled: self.scheduled || other.scheduled,
+            sent: self.sent || other.sent,
+            acked: self.acked || other.acked,
+            keyed: self.keyed || other.keyed,
+        }
+    }
+}
+
+/// A byte marked for stamps (`shinfo->tskey`), counted from the
+/// connection's start, what it asks for, and, for its acknowledgement's
+/// stamp, the data of the packet that carried it.
+struct Mark {
+    key: u64,
+    ask: Ask,
+    payload: Option<Vec<u8>>,
+}
+
+/// What makes the transmit stamps of one side's packets, as `__skb_tstamp_tx`
+/// clones the buffer that goes or was acknowledged.
+pub(crate) trait Stamper: Send + Sync {
+    /// The packet `segment` carries the byte keyed `key`, which asked for
+    /// the stamps `kinds` (`SCM_TSTAMP_SCHED`, then `SCM_TSTAMP_SND`), now
+    /// at `at` on the monotonic clock: makes them, and gives its data.
+    fn sent(&self, segment: &Segment<'_>, kinds: &[u32], key: u64) -> Vec<u8>;
+    /// The byte keyed `key`, carried with `payload`, was acknowledged
+    /// (`SCM_TSTAMP_ACK`).
+    fn acked(&self, payload: &[u8], key: u64);
 }
 
 /// What `tcp_write_xmit` is told of Nagle's check.
@@ -315,6 +371,10 @@ struct Side {
     /// The end is in the write queue, and sent.
     fin: bool,
     fin_sent: bool,
+    /// The bytes marked for stamps, the oldest first, and whether the last
+    /// write ended a record (`MSG_EOR`), which no write joins.
+    marks: VecDeque<Mark>,
+    recorded: bool,
     in_flight: VecDeque<InFlight>,
     timer: Option<(Timer, u64)>,
     /// `tlp_high_seq`: a probe is out, and whether it sent data again.
@@ -366,6 +426,8 @@ impl Side {
             blocked: false,
             fin: false,
             fin_sent: false,
+            marks: VecDeque::new(),
+            recorded: false,
             in_flight: VecDeque::new(),
             timer: None,
             probe: None,
@@ -567,6 +629,8 @@ pub(crate) struct Flows {
     /// whose socket has gone with no hold left, which answers with a reset.
     taps: [Option<Arc<dyn Tap>>; 2],
     behind: [VecDeque<u8>; 2],
+    /// What makes each side's transmit stamps, once its socket asks.
+    stampers: [Option<Arc<dyn Stamper>>; 2],
     /// Whether what comes to each side has less TTL, or hop limit, than its
     /// socket takes (`IP_MINTTL`, `IPV6_MINHOPCOUNT`).
     short: [bool; 2],
@@ -627,6 +691,7 @@ impl Flows {
             burst: 0,
             taps: [None, None],
             behind: Default::default(),
+            stampers: [None, None],
             short: [false; 2],
             dead: [false; 2],
             request: Request::Never,
@@ -891,6 +956,19 @@ impl Flows {
         self.advance(now);
         self.taps[side] = tap;
     }
+    /// Whether `side` has what makes its transmit stamps.
+    pub(crate) fn stamps(&self, side: usize) -> bool {
+        self.stampers[side].is_some()
+    }
+    /// `snd_una` and `write_seq` of `side`.
+    pub(crate) fn edges(&self, side: usize) -> (u64, u64) {
+        let s = &self.sides[side];
+        (s.una, s.written)
+    }
+    /// What makes `side`'s transmit stamps is now `stamper`.
+    pub(crate) fn set_stamper(&mut self, side: usize, stamper: Arc<dyn Stamper>) {
+        self.stampers[side] = Some(stamper);
+    }
     /// `side`'s `TCP_USER_TIMEOUT`, in milliseconds.
     pub(crate) fn set_user_timeout(&mut self, side: usize, ms: u32, now: u64) {
         self.advance(now);
@@ -932,10 +1010,29 @@ impl Flows {
         let s = &mut self.sides[side];
         s.no_delay = push.no_delay;
         s.cork = push.cork;
-        // `tcp_skb_entail`, unless the write goes on in the last buffer.
+        // `tcp_skb_entail`, unless the write goes on in the last buffer,
+        // which one that ended a record does not.
         let waits = s.written - s.next;
-        s.pushed &= waits > 0 && waits + len <= u64::from(s.mss);
+        let joins = waits > 0 && waits + len <= u64::from(s.mss) && !s.recorded;
+        s.pushed &= joins;
         s.written += len;
+        s.recorded = push.end_of_record;
+        if push.ask.keyed {
+            // `tcp_tx_timestamp` marks the last buffer at its last byte,
+            // moving the mark of an earlier write it joins there.
+            let key = s.written - 1;
+            match s.marks.back_mut() {
+                Some(mark) if joins && mark.key >= s.next => {
+                    mark.key = key;
+                    mark.ask = mark.ask.join(push.ask);
+                }
+                _ => s.marks.push_back(Mark {
+                    key,
+                    ask: push.ask,
+                    payload: None,
+                }),
+            }
+        }
         if push.urgent {
             s.urgent = s.written;
         }
@@ -1428,7 +1525,84 @@ impl Flows {
             ids,
         };
         self.sent[side].push(packet.tcp_len());
+        if len > 0 {
+            self.stamp_sent(side, &packet);
+        }
         self.wire.push_back(packet);
+    }
+    /// The stamps of the bytes marked in `packet` as it goes, from the
+    /// device's queue and the device (`__dev_queue_xmit`,
+    /// `skb_tx_timestamp`), and the data an acknowledgement's stamp keeps.
+    fn stamp_sent(&mut self, side: usize, packet: &Packet) {
+        let start = packet.start();
+        let end = start + u64::from(packet.len);
+        let Some(stamper) = self.stampers[side].clone() else {
+            return;
+        };
+        let to = 1 - side;
+        let window = self.offered(side, packet.ack);
+        let [a, b] = &mut self.sides;
+        let s = if side == 0 { a } else { b };
+        let segment = Segment {
+            start,
+            len: packet.len,
+            segments: packet.segments,
+            mss: s.mss,
+            ack: packet.ack,
+            push: packet.push,
+            fin: packet.fin,
+            reset: packet.reset,
+            syn: packet.syn,
+            urgent: (s.urgent > s.una && s.urgent > start).then_some(s.urgent),
+            window,
+            at: packet.at,
+            echo: packet.echo,
+            sacks: packet.sacks.as_deref().unwrap_or_default(),
+            moved: self.moved[to],
+            behind: &self.behind[to],
+            ids: packet.ids,
+            request: false,
+        };
+        for mark in s.marks.iter_mut().filter(|m| (start..end).contains(&m.key)) {
+            let mut kinds = Vec::with_capacity(2);
+            if mark.ask.scheduled {
+                kinds.push(SCM_TSTAMP_SCHED);
+            }
+            if mark.ask.sent {
+                kinds.push(SCM_TSTAMP_SND);
+            }
+            if kinds.is_empty() && !mark.ask.acked {
+                continue;
+            }
+            let payload = stamper.sent(&segment, &kinds, mark.key);
+            if mark.ask.acked && mark.payload.is_none() {
+                mark.payload = Some(payload);
+            }
+        }
+    }
+    /// The marks of `side` below `ack` are acknowledged: those that ask
+    /// for it are stamped (`tcp_ack_tstamp`), and all go.
+    fn acked_marks(&mut self, side: usize, ack: u64) {
+        let stamper = self.stampers[side].clone();
+        let s = &mut self.sides[side];
+        while s.marks.front().is_some_and(|mark| mark.key < ack) {
+            let Some(mark) = s.marks.pop_front() else {
+                break;
+            };
+            if let (true, Some(stamper)) = (mark.ask.acked, &stamper) {
+                stamper.acked(mark.payload.as_deref().unwrap_or_default(), mark.key);
+            }
+        }
+    }
+    /// The window `from` offers in a segment that acknowledges `ack`, as
+    /// its peer has it: until it grows, whole segments
+    /// (`tcp_select_initial_window`), the client's of the SYN's MSS, the
+    /// server's less the timestamps.
+    fn offered(&self, from: usize, ack: u64) -> u64 {
+        let (s, peer) = (&self.sides[from], &self.sides[1 - from]);
+        let segment = s.advertised + if from == 0 { HEADER - TCP_HEADER } else { 0 };
+        let first = u64::from(WINDOW - WINDOW % segment);
+        peer.edge.saturating_sub(ack).min(first)
     }
     /// The real user and group IDs of the task whose call sends now: none
     /// as a timer runs.
@@ -1504,11 +1678,7 @@ impl Flows {
         let Some(tap) = &self.taps[to] else {
             return true;
         };
-        // Until it grows, whole segments (`tcp_select_initial_window`): the
-        // client's of the SYN's MSS, the server's less the timestamps.
-        let segment = s.advertised + if from == 0 { HEADER - TCP_HEADER } else { 0 };
-        let first = u64::from(WINDOW - WINDOW % segment);
-        let window = peer.edge.saturating_sub(packet.ack).min(first);
+        let window = self.offered(from, packet.ack);
         let start = packet.start();
         let segment = Segment {
             start,
@@ -1789,7 +1959,9 @@ impl Flows {
         if flags.advanced {
             s.una = ack;
             s.loss.retransmits = 0;
+            self.acked_marks(side, ack);
         }
+        let s = &mut self.sides[side];
         let empty = s.in_flight.is_empty();
         let lost = s.loss.lost();
         let mut delivered = 0;

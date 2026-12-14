@@ -1651,9 +1651,15 @@ verified.
     later, from a work queue.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable),
-  the ICMP errors made here, a local `EMSGSIZE`, and a UDP datagram's
-  transmit stamps. `MSG_ZEROCOPY`'s notices and a TCP socket's stamps are
-  never queued, and `IP_RECVERR_RFC4884` is
+  the ICMP errors made here, a local `EMSGSIZE`, and the transmit stamps
+  of a UDP datagram and of a TCP connection through the loopback or a
+  veth pair. `MSG_ZEROCOPY`'s notices and the stamps of a TCP connection
+  through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
+  `SCM_TIMESTAMPING_OPT_STATS` (`tcp_get_timestamping_opt_stats`), and a
+  nonblocking TCP write cut short by a full buffer marks no byte, where
+  Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
+  buffer of its bytes would, where Linux's takes what the packet's did,
+  and the data waiting to be read does not count against it. `IP_RECVERR_RFC4884` is
   `ENOPROTOOPT`. An ICMP error holds up to 520 bytes of an IPv4
   datagram's payload, or 1,184 of an IPv6 one's, and takes of `SO_RCVBUF`
   for them, whatever the datagram's fragments and the route's MTU: Linux
@@ -1675,9 +1681,7 @@ verified.
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
-  `SO_MARK` and `SO_PRIORITY`; a TCP socket's
-  reads none, where Linux checks `SOL_SOCKET`'s, though its control buffer
-  is copied and limited as a datagram's (`ENOBUFS`, `EFAULT`). A connected
+  `SO_MARK` and `SO_PRIORITY`, which a TCP socket's checks as well. A connected
   TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
   `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux

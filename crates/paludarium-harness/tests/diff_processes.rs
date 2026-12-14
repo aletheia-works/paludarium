@@ -1385,6 +1385,8 @@ mod linux {
         signalfd_interrupt => ("signalfd-interrupt", "signalfd"),
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),
         trap_flag => ("trap-flag", "single-step"),
         trap_flag_rep => ("trap-flag-rep", "single-step"),
         trap_flag_signal => ("trap-flag-signal", "single-step"),

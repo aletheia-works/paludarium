@@ -7,6 +7,13 @@ const PLAIN: Push = Push {
     urgent: false,
     no_delay: false,
     cork: false,
+    end_of_record: false,
+    ask: Ask {
+        scheduled: false,
+        sent: false,
+        acked: false,
+        keyed: false,
+    },
 };
 
 fn flows() -> Flows {

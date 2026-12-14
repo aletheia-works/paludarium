@@ -8784,6 +8784,22 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
       `ip6_datagram_support_cmsg`).
     - No device here makes hardware or completion stamps, which number a
       datagram all the same.
+    - A TCP write that asks for stamps marks its last byte, as
+      `tcp_tx_timestamp` marks the last buffer of the write queue, on a
+      connection through the loopback or a veth pair. Its stamps come as
+      the packet that carries that byte goes, each time it goes, and with
+      `SOF_TIMESTAMPING_TX_ACK` as the peer acknowledges the byte
+      (`SCM_TSTAMP_ACK`, `tcp_ack_tstamp`). That one holds the packet's
+      data alone and comes from no device.
+    - A TCP write that joins a buffer not yet sent moves the mark of the
+      write before it to its own last byte, unless that write ended with
+      `MSG_EOR`, which starts a buffer of its own. With `OPT_ID` a TCP
+      stamp's key is the byte's place counted from `snd_una` as the flag
+      was set, or from `write_seq` with `SOF_TIMESTAMPING_OPT_ID_TCP`.
+    - A TCP sendmsg checks its `SOL_SOCKET` control messages as
+      `sock_cmsg_send` does, any error being `EINVAL`
+      (`tcp_sendmsg_locked`). Its `SO_TIMESTAMPING` asks for that write's
+      stamps, and `SCM_TS_OPT_ID` is `EINVAL`.
   - **Copy-outs that fault**: received data is copied out up to the page
     that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that

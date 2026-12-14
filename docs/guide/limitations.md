@@ -764,8 +764,9 @@ verified.
   [Features](./features) lists (`bpf_tail_call`, `bpf_perf_event_output`,
   `bpf_trace_printk`, the ring buffer, spin locks and the rest),
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
-  context's socket (`__sk_buff.sk`) and a map's own fields (`struct
-  bpf_map`), maps from `fd_array` and maps made with `excl_prog_hash`,
+  context's socket (`__sk_buff.sk`), the pointers in a map's own struct
+  (`struct bpf_map`) and what is past its name, maps from `fd_array` and
+  maps made with `excl_prog_hash`,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
   `may_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
@@ -929,7 +930,13 @@ verified.
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they
   start at 1 and do not see the host's maps. A map's SHA-256
-  (`bpf_map_info.hash`) is `EINVAL`. Where `BPF_OBJ_GET_INFO_BY_FD`'s
+  (`bpf_map_info.hash`) is `EINVAL`, so the SHA-256 a program reads at the
+  start of a map's own struct is always 0, where Linux's holds the hash
+  once it has been asked for. A program reads that struct as the test
+  machines' kernel lays it out, not as upstream v7.0 or master do:
+  Ubuntu's Linux 7.0 carries a `u32 excl` after the SHA-256 (from Linux
+  7.2's 0fb6c9ed6493, which 7.3 removed again), so its members from `ops`
+  on are 8 bytes further. Where `BPF_OBJ_GET_INFO_BY_FD`'s
   checks differ between 7.0 and master, they are those of the kernel that
   refuses. Bytes past `hash_size` (from 100) that are not 0 are `E2BIG`,
   as on master; 7.0 checks only from the end of its structure's padding

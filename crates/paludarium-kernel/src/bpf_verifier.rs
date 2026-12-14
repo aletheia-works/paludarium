@@ -56,13 +56,13 @@
 //!   `bpf_skb_load_bytes`, `bpf_skb_load_bytes_relative`,
 //!   `bpf_get_socket_cookie`, `bpf_get_socket_uid`, `bpf_get_netns_cookie`
 //!   and those of no arguments (the clocks, `bpf_get_prandom_u32`, the
-//!   processor and NUMA node, the current task's IDs), lookups in maps of
-//!   maps, `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs,
-//!   the context's socket pointer (`__sk_buff.sk`) and a map's own fields
-//!   (`struct bpf_map`), maps from `fd_array` and maps made with
-//!   `excl_prog_hash`, BTF IDs and functions in `BPF_LD_IMM64` (and so
-//!   callbacks), `may_goto`, indirect jumps, a back-edge (Linux takes a
-//!   bounded loop from a privileged loader), and
+//!   processor and NUMA node, the current task's IDs),
+//!   `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs, the
+//!   context's socket pointer (`__sk_buff.sk`), the pointers of a map's own
+//!   struct and what is past its name ([`MAP_MEMBERS`]), maps from
+//!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
+//!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
+//!   back-edge (Linux takes a bounded loop from a privileged loader), and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -334,6 +334,129 @@ fn shape_of(maps: &[MapShape], map: u8) -> MapShape {
     }
 }
 
+/// The struct a map of the type `kind` is, as its ops' `map_btf_id` names
+/// it, which every type here has; `None` for a type the verifier knows no
+/// struct of.
+fn map_struct(kind: u32) -> Option<&'static str> {
+    match kind {
+        map_type::ARRAY | map_type::ARRAY_OF_MAPS => Some("bpf_array"),
+        map_type::HASH | map_type::LRU_HASH | map_type::HASH_OF_MAPS => Some("bpf_htab"),
+        map_type::LPM_TRIE => Some("lpm_trie"),
+        map_type::QUEUE | map_type::STACK => Some("bpf_queue_stack"),
+        map_type::BLOOM_FILTER => Some("bpf_bloom_filter"),
+        _ => None,
+    }
+}
+
+/// What a read of a map's struct reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Member {
+    /// A number, or bytes of an array of them.
+    Scalar,
+    /// A pointer member whole, which Linux gives a `PTR_TO_BTF_ID` of.
+    Pointer,
+}
+
+/// A member of `struct bpf_map`: its name, offset, size, and whether it is
+/// a pointer.
+pub(crate) struct MapMember(pub(crate) &'static str, pub(crate) u32, u32, bool);
+
+/// `struct bpf_map` on x86-64 as the test machines' kernel lays it out,
+/// the one place the emulator keeps it: the members up to the name, which
+/// a program may read ([`map_member`]) and [`crate::bpf`] fills
+/// (`Map::prog_struct`), and its size ([`MAP_SIZE`]), which the maps'
+/// memory counts start from.
+///
+/// The test machines run Ubuntu's Linux 7.0 (`Ubuntu-azure-7.0.0-1019.20`,
+/// `Ubuntu-7.0.0-44.44` too), built with `CONFIG_SECURITY` and
+/// `CONFIG_MEMCG`, whose pointers come before `map_type` and the name.
+/// Ubuntu carries `u32 excl` after the SHA-256, from Linux 7.2's
+/// 0fb6c9ed6493 ("libbpf: Reject non-exclusive metadata maps in the signed
+/// loader"), which Linux 7.3 removed again (a2d784869a0f): so every member
+/// from `ops` on is 8 bytes further than in upstream v7.0 and master, which
+/// lay the members up to the name out alike. Only the SHA-256 is where
+/// every kernel has it. When the test machines' kernel changes, this is
+/// what changes.
+pub(crate) const MAP_MEMBERS: [MapMember; 20] = [
+    MapMember("sha", 0, 32, false),
+    MapMember("excl", 32, 4, false),
+    MapMember("ops", 40, 8, true),
+    MapMember("inner_map_meta", 48, 8, true),
+    MapMember("security", 56, 8, true),
+    MapMember("map_type", 64, 4, false),
+    MapMember("key_size", 68, 4, false),
+    MapMember("value_size", 72, 4, false),
+    MapMember("max_entries", 76, 4, false),
+    MapMember("map_extra", 80, 8, false),
+    MapMember("map_flags", 88, 4, false),
+    MapMember("id", 92, 4, false),
+    MapMember("record", 96, 8, true),
+    MapMember("numa_node", 104, 4, false),
+    MapMember("btf_key_type_id", 108, 4, false),
+    MapMember("btf_value_type_id", 112, 4, false),
+    MapMember("btf_vmlinux_value_type_id", 116, 4, false),
+    MapMember("btf", 120, 8, true),
+    MapMember("objcg", 128, 8, true),
+    MapMember("name", 136, 16, false),
+];
+
+/// `sizeof(struct bpf_map)` on the test machines' kernel, 8 bytes more than
+/// upstream v7.0's 288 for [`MAP_MEMBERS`]' `excl`; the members after the
+/// name (the mutex, the counts) are not described here.
+pub(crate) const MAP_SIZE: u64 = 296;
+
+/// The offset of the member `name` of [`MAP_MEMBERS`].
+pub(crate) fn map_member_offset(name: &str) -> usize {
+    MAP_MEMBERS
+        .iter()
+        .find(|m| m.0 == name)
+        .map_or(usize::MAX, |m| m.1 as usize)
+}
+
+/// Where [`MAP_MEMBERS`] end: the end of the name.
+pub(crate) const MAP_MEMBERS_END: usize = 152;
+
+/// `btf_struct_walk` of `bytes` at `off` into a map's struct, whose first
+/// member is the `struct bpf_map` the walk goes into: a read within one
+/// member, a number anywhere within it (an array of them is one), a
+/// pointer only whole.
+fn map_member(off: u32, bytes: u32) -> Checked<Member> {
+    let Some(MapMember(name, start, size, pointer)) = MAP_MEMBERS.iter().find(|m| off < m.1 + m.2)
+    else {
+        return gap("the members of struct bpf_map past its name");
+    };
+    // A hole between two members.
+    if off < *start {
+        return refuse(
+            Errno::EINVAL,
+            format!("struct bpf_map doesn't have field at offset {off}"),
+        );
+    }
+    let end = start + size;
+    if *pointer {
+        if bytes != *size || off != *start {
+            return refuse(
+                EACCES,
+                format!(
+                    "cannot access ptr member {name} with moff {start} in struct bpf_map \
+                     with off {off} size {bytes}"
+                ),
+            );
+        }
+        return Ok(Member::Pointer);
+    }
+    if off + bytes > end {
+        return refuse(
+            EACCES,
+            format!(
+                "access beyond the end of member {name} (mend:{end}) in struct bpf_map \
+                 with off {off} size {bytes}"
+            ),
+        );
+    }
+    Ok(Member::Scalar)
+}
+
 /// `__bpf_map_get` of a descriptor: the map's shape, or `EBADF` for no
 /// descriptor and `EINVAL` for one of no map.
 pub(crate) type Maps<'a> = dyn FnMut(i32) -> Result<MapShape, Errno> + 'a;
@@ -345,6 +468,7 @@ mod map_type {
     pub const HASH: u32 = 1;
     pub const ARRAY: u32 = 2;
     pub const LRU_HASH: u32 = 9;
+    pub const LPM_TRIE: u32 = 11;
     pub const ARRAY_OF_MAPS: u32 = 12;
     pub const HASH_OF_MAPS: u32 = 13;
     pub const QUEUE: u32 = 22;
@@ -2068,6 +2192,13 @@ impl Walk {
         if let Some(r) = old {
             write_ok(r)?;
         }
+        // A map's fields are read, then refused as written to, whatever
+        // the read gives.
+        if let Reg::Ptr(Ptr::Map(map), _) = s.regs[usize::from(insn.dst)] {
+            let bytes = if insn.size() == size::W { 4 } else { 8 };
+            self.map_access(insn.dst, map, insn.off, bytes, false, aligned)?;
+            self.map_access(insn.dst, map, insn.off, bytes, true, aligned)?;
+        }
         // The first read goes to no register, which the stack refuses at a
         // variable offset (check_stack_read), once the alignment and the
         // bounds pass.
@@ -2219,7 +2350,12 @@ impl Walk {
                     Some(Field::Scalar) => Ok(UNKNOWN),
                 }
             }
-            Reg::Ptr(Ptr::Map(_), _) => gap("the fields of struct bpf_map"),
+            Reg::Ptr(Ptr::Map(map), _) => {
+                match self.map_access(ptr, map, off, bytes, value.is_some(), options)? {
+                    Member::Scalar => Ok(UNKNOWN),
+                    Member::Pointer => gap("the pointer members of struct bpf_map"),
+                }
+            }
             Reg::Ptr(p @ Ptr::MaybeNull(..), base) => {
                 // check_generic_ptr_alignment, with no word for the type.
                 let total = i64::from(base) + i64::from(off);
@@ -2285,6 +2421,47 @@ impl Walk {
 }
 
 impl Walk {
+    /// `check_ptr_to_map_access` of `bytes` at `off` through the register
+    /// `r`, a pointer to the map of the index `map`, once
+    /// `check_ptr_alignment` has passed: the map's own struct, which is
+    /// read only, as the kernel's BTF describes it ([`map_member`]). The
+    /// loader has `CAP_PERFMON`, which the access needs.
+    fn map_access(
+        &self,
+        r: u8,
+        map: u8,
+        off: i16,
+        bytes: i64,
+        write: bool,
+        options: Options,
+    ) -> Checked<Member> {
+        // check_generic_ptr_alignment, with no word for the type; the
+        // register's offset is 0, as nothing moves a map's pointer.
+        if options.strict_alignment && bytes > 1 && i64::from(off) % bytes != 0 {
+            return refuse(
+                EACCES,
+                format!("misaligned access off 0+0+{off} size {bytes}"),
+            );
+        }
+        let kind = shape_of(&self.maps, map).kind;
+        let Some(name) = map_struct(kind) else {
+            return refuse(
+                ENOTSUPP,
+                format!("map_ptr access not supported for map type {kind}"),
+            );
+        };
+        if off < 0 {
+            return refuse(
+                EACCES,
+                format!("R{r} is {name} invalid negative access: off={off}"),
+            );
+        }
+        if write {
+            return refuse(EACCES, format!("only read from {name} is supported"));
+        }
+        map_member(off as u32, bytes as u32)
+    }
+
     /// `check_map_access_type` and `check_map_access` of `bytes` at `off`
     /// plus the variable offset `var` in a value of the map through the
     /// register `r`: what `BPF_F_RDONLY_PROG` and `BPF_F_WRONLY_PROG`
@@ -6262,17 +6439,194 @@ mod tests {
         ]);
         // The context's socket.
         gap(&[ldx(0x18, 0, 1, 168), exit()]);
-        // The fields of a map a map of maps holds.
+        // A pointer member of a map a map of maps holds.
+        let ops = map_member_offset("ops") as i16;
         gap(&[
             lookup(12),
             vec![
-                i(0x15, 0, 0, 1, 0),
-                ldx(size::W, 0, 0, 0),
+                i(0x15, 0, 0, 2, 0),
+                ldx(size::DW, 1, 0, ops),
                 mov(0, 0),
                 exit(),
             ],
         ]
         .concat());
+    }
+
+    #[test]
+    fn a_map_s_own_struct_is_read_as_the_kernel_s_btf_describes_it() {
+        let member = |name: &str| {
+            let m = MAP_MEMBERS.iter().find(|m| m.0 == name).expect(name);
+            (m.1 as i16, m.2)
+        };
+        let width = |bytes: u32| match bytes {
+            1 => size::B,
+            2 => size::H,
+            4 => size::W,
+            _ => size::DW,
+        };
+        let through = |fd: i32, then: &[Insn]| [ld_map(1, fd).as_slice(), then].concat();
+        let read = |fd: i32, w: u8, off: i16| through(fd, &[ldx(w, 0, 1, off), exit()]);
+        // Every number whole, read into R0 as one the verifier does not
+        // know, narrowed to its width; the SHA-256 and the name byte by
+        // byte or 8 at once.
+        for m in MAP_MEMBERS.iter().filter(|m| !m.3 && m.2 <= 8) {
+            ok(&read(3, width(m.2), m.1 as i16));
+        }
+        ok(&read(3, size::B, 0));
+        ok(&read(3, size::DW, 24));
+        let (name, _) = member("name");
+        ok(&read(4, size::DW, name + 8));
+        // The map a map of maps holds is read as its inner map's struct.
+        let (max_entries, _) = member("max_entries");
+        ok(&[
+            lookup(12),
+            vec![i(0x15, 0, 0, 1, 0), ldx(size::W, 0, 0, max_entries), exit()],
+        ]
+        .concat());
+        // A number read past its end, a pointer read in part, and a hole.
+        assert_eq!(
+            refused(&read(3, size::W, 30)),
+            (
+                EACCES,
+                "access beyond the end of member sha (mend:32) in struct bpf_map with off 30 \
+                 size 4"
+                    .into()
+            )
+        );
+        assert_eq!(
+            refused(&read(3, size::DW, name + 12)),
+            (
+                EACCES,
+                format!(
+                    "access beyond the end of member name (mend:{}) in struct bpf_map with off \
+                     {} size 8",
+                    name + 16,
+                    name + 12
+                )
+            )
+        );
+        let (ops, _) = member("ops");
+        assert_eq!(
+            refused(&read(3, size::W, ops)),
+            (
+                EACCES,
+                format!(
+                    "cannot access ptr member ops with moff {ops} in struct bpf_map with off \
+                     {ops} size 4"
+                )
+            )
+        );
+        assert_eq!(
+            refused(&read(3, size::W, ops + 4)),
+            (
+                EACCES,
+                format!(
+                    "cannot access ptr member ops with moff {ops} in struct bpf_map with off {} \
+                     size 4",
+                    ops + 4
+                )
+            )
+        );
+        // The hole after Ubuntu's `excl`, and `excl` read past its end.
+        let (excl, _) = member("excl");
+        assert_eq!(
+            refused(&read(3, size::W, excl + 4)),
+            (
+                Errno::EINVAL,
+                format!("struct bpf_map doesn't have field at offset {}", excl + 4)
+            )
+        );
+        assert_eq!(
+            refused(&read(3, size::W, excl + 2)).1,
+            format!(
+                "access beyond the end of member excl (mend:{}) in struct bpf_map with off {} \
+                 size 4",
+                excl + 4,
+                excl + 2
+            )
+        );
+        // The layout, which the test machines' kernel gives: every member
+        // after the one before it, and its end where the name ends.
+        for pair in MAP_MEMBERS.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert!(a.1 + a.2 <= b.1 && b.1 % b.2.min(8) == 0, "{} {}", a.0, b.0);
+        }
+        let last = &MAP_MEMBERS[MAP_MEMBERS.len() - 1];
+        assert_eq!((last.1 + last.2) as usize, MAP_MEMBERS_END);
+        assert_eq!((member("ops").0, member("name").0), (40, 136));
+        // A pointer read whole, and what comes after the name.
+        let (errno, line) = refused(&read(3, size::DW, ops));
+        assert_eq!(errno, Errno::EINVAL);
+        assert!(line.contains("pointer members of struct bpf_map"), "{line}");
+        let (errno, line) = refused(&read(3, size::DW, name + 16));
+        assert_eq!(errno, Errno::EINVAL);
+        assert!(line.contains("past its name"), "{line}");
+        // Below the struct, by each type's struct name.
+        for (fd, name) in [
+            (3, "bpf_array"),
+            (4, "bpf_htab"),
+            (6, "bpf_queue_stack"),
+            (8, "bpf_bloom_filter"),
+            (12, "bpf_array"),
+            (13, "bpf_htab"),
+        ] {
+            assert_eq!(
+                refused(&read(fd, size::DW, -8)),
+                (
+                    EACCES,
+                    format!("R1 is {name} invalid negative access: off=-8")
+                )
+            );
+            // A store, after the offset's sign.
+            assert_eq!(
+                refused(&through(fd, &[i(0x7a, 1, 0, 0, 0), mov(0, 0), exit()])),
+                (EACCES, format!("only read from {name} is supported"))
+            );
+            assert_eq!(
+                refused(&through(fd, &[i(0x7a, 1, 0, -8, 0), mov(0, 0), exit()])),
+                (
+                    EACCES,
+                    format!("R1 is {name} invalid negative access: off=-8")
+                )
+            );
+        }
+        // An atomic operation reads, then is refused as a store, even of a
+        // pointer it reads whole; what the read refuses comes first.
+        let atomic = |off: i16| through(3, &[mov(2, 1), i(0xdb, 1, 2, off, 0), mov(0, 0), exit()]);
+        for off in [0, ops] {
+            assert_eq!(
+                refused(&atomic(off)),
+                (EACCES, "only read from bpf_array is supported".into())
+            );
+        }
+        let atomic_w = through(3, &[mov(2, 1), i(0xc3, 1, 2, ops, 0), mov(0, 0), exit()]);
+        assert_eq!(
+            refused(&atomic_w),
+            (
+                EACCES,
+                format!(
+                    "cannot access ptr member ops with moff {ops} in struct bpf_map with off \
+                     {ops} size 4"
+                )
+            )
+        );
+        // An atomic operation's alignment is strict, and a read's with
+        // BPF_F_STRICT_ALIGNMENT.
+        assert_eq!(
+            refused(&atomic(4)),
+            (EACCES, "misaligned access off 0+0+4 size 8".into())
+        );
+        let strict = Options {
+            strict_alignment: true,
+            ..Options::default()
+        };
+        let r = verify(&read(3, size::W, 2), strict).expect_err("accepted");
+        assert_eq!(
+            (r.errno, r.line.as_str()),
+            (EACCES, "misaligned access off 0+0+2 size 4")
+        );
+        assert!(verify(&read(3, size::B, 3), strict).is_ok());
     }
 
     #[test]

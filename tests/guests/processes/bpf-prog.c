@@ -29,11 +29,11 @@
    which is refused, and stored through over a spill, which scrubs the
    slot whole as master does; a queue's, a stack's and a bloom filter's
    push, pop and peek, and the helpers their types refuse; a lookup in a
-   map of maps, whose result is a map once it is checked for null; and
-   the bounds and access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a
-   value. Rows of
-   refusals whose log 7.0 and master print differently give the errno
-   alone.
+   map of maps, whose result is a map once it is checked for null; a
+   map's own struct, read where every kernel lays it out alike, past it,
+   below it and written; and the bounds and access (BPF_F_RDONLY_PROG,
+   BPF_F_WRONLY_PROG) of a value. Rows of refusals whose log 7.0 and
+   master print differently give the errno alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -762,6 +762,16 @@ static int case_maps(void) {
         close(outer);
         close(inner);
     }
+    /* A map's own struct, as the kernel's BTF describes it: the bytes of
+       the SHA-256 it starts with, which every kernel lays out alike, read
+       one and eight at once; read past their end, below the struct (which
+       each type names) and written. */
+    LOAD_MAPS("map struct sha read", LD_MAP(1, array), LDX_B(0, 1, 0), EXIT());
+    LOAD_MAPS("map struct sha read 8 at once", LD_MAP(1, array), LDX_DW(0, 1, 24), EXIT());
+    LOAD_MAPS("map struct read past the sha", LD_MAP(1, array), LDX_W(0, 1, 30), EXIT());
+    LOAD_MAPS("map struct read below it", LD_MAP(1, array), LDX_DW(0, 1, -8), EXIT());
+    LOAD_MAPS("hash struct read below it", LD_MAP(1, hash), LDX_DW(0, 1, -8), EXIT());
+    LOAD_MAPS("map struct written", LD_MAP(1, array), ST_DW(1, 0, 0), MOV(0, 0), EXIT());
 #undef VERDICT
 #undef VALUE_AT
 #undef CTX_INDEXED

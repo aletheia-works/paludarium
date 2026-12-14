@@ -739,7 +739,17 @@ impl Machine<'_, '_> {
                 let value = self.values.get((r - VALUES) as usize).ok_or(Fault)?;
                 value.read(offset, out).map_err(|_| Fault)?;
             }
-            // The verifier lets no program read a map's own fields.
+            // A map's own struct, which the verifier lets a program read
+            // the numbers of.
+            r if (MAPS..VALUES).contains(&r) || (INNER_MAPS..CALLEES).contains(&r) => {
+                let map = if r < VALUES {
+                    self.program.maps.get((r - MAPS) as usize)
+                } else {
+                    self.inner_maps.get((r - INNER_MAPS) as usize)
+                };
+                let fields = map.ok_or(Fault)?.prog_struct();
+                out.copy_from_slice(fields.get(offset..end).ok_or(Fault)?);
+            }
             _ => return Err(Fault),
         }
         Ok(())

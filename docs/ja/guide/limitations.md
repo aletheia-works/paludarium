@@ -629,8 +629,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ヘルパーのうち [機能](./features) に挙げたもの以外（`bpf_tail_call`、
   `bpf_perf_event_output`、`bpf_trace_printk`、リングバッファ、スピンロックなど）、0 とわからないスカラーを
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
-  ソケット（`__sk_buff.sk`）とマップ自身のフィールド（`struct bpf_map`）、`fd_array` からの
-  マップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
+  ソケット（`__sk_buff.sk`）、マップ自身の構造体（`struct bpf_map`）のポインターと名前より
+  後ろ、`fd_array` からのマップと `excl_prog_hash` を付けて作ったマップ、BTF ID と関数の `BPF_LD_IMM64`（そのため
   コールバックも）、`may_goto`、間接ジャンプ、条件ジャンプのあるプログラムの
   `BPF_F_TEST_REG_INVARIANTS` です。後ろ向きの辺は Linux の行（"back-edge from insn %d to
   %d"）で断ります。Linux は特権のある読み込み手からの有限のループを受け入れます。断るのは形のほかの
@@ -750,7 +750,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `BPF_F_WRONLY` の両方は、マップを作ったあとで断ります（7.0 は NUMA ノードと型より前に断るので、
   ここでは別のエラーが先に来ることがあります）。マップの ID はエミュレートする
   マシンのものなので、1 から始まり、ホストのマップは見えません。マップの SHA-256
-  （`bpf_map_info.hash`）は `EINVAL` です。`BPF_OBJ_GET_INFO_BY_FD` の検査が 7.0 と
+  （`bpf_map_info.hash`）は `EINVAL` です。そのため、プログラムがマップ自身の構造体の先頭で
+  読む SHA-256 はいつも 0 です。Linux では、一度求められるとハッシュが入ります。プログラムは
+  この構造体を、上流の v7.0 や master ではなく、テストのマシンのカーネルの配置で読みます。
+  Ubuntu の Linux 7.0 は SHA-256 の後ろに `u32 excl` を持つので（Linux 7.2 の
+  0fb6c9ed6493 から。7.3 で削除）、`ops` から後ろのメンバーは 8 バイト後ろにあります。`BPF_OBJ_GET_INFO_BY_FD` の検査が 7.0 と
   master で異なるところは、断るほうのカーネルに合わせています。`hash_size` より後ろ
   （100 バイト目から）の 0 でないバイトは、master と同じく `E2BIG` です。7.0 は構造体の
   詰め物の終わり（104 バイト）から後ろだけを確かめます。`hash` の一部にかかる長さ（89 から

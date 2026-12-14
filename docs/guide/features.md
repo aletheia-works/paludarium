@@ -7400,7 +7400,20 @@ kernel.
   one element: a descriptor of no map is `EBADF` or `EINVAL` ("fd %d is
   not pointing to valid bpf_map"), a value of another type `EINVAL`, of an
   array of more elements `ENOTSUPP`, and past the value `EINVAL`; a map
-  named twice is one, and a program uses 64 at most (`E2BIG`). It may call
+  named twice is one, and a program uses 64 at most (`E2BIG`). Through
+  that pointer the program may read the map's own struct as the kernel's
+  BTF describes it (`struct bpf_array`, `bpf_htab`, `lpm_trie`,
+  `bpf_queue_stack` or `bpf_bloom_filter` by its type, each starting with
+  `struct bpf_map`): a number up to the map's name (its type, sizes,
+  `max_entries`, `map_extra`, flags, ID, NUMA node and name) is one the
+  verifier does not know, and a run reads the map's. A read below the
+  struct ("R%d is %s invalid negative access: off=%d"), past the end of a
+  number ("access beyond the end of member %s (mend:%u) in struct %s with
+  off %u size %u") or of part of a pointer ("cannot access ptr member %s
+  with moff %u in struct %s with off %u size %u") is `EACCES`, one of a
+  hole between members `EINVAL` ("struct %s doesn't have field at offset
+  %d"), and a store or an atomic operation is "only read from %s is
+  supported" (`EACCES`). It may call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
   with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to

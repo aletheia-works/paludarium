@@ -30,6 +30,7 @@
 //! types Linux has that are not here are `EINVAL`, as on a kernel built
 //! without them (`bpf_map_types` holds no ops for them).
 use crate::bpf_trie::{self, Trie};
+use crate::bpf_verifier::{MAP_MEMBERS_END, MAP_SIZE, map_member_offset};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_mmu::SharedPages;
@@ -891,9 +892,10 @@ fn bloom(max_entries: u32, extra: u64, seed: u32) -> Bloom {
 }
 
 /// `sizeof(struct bpf_bloom_filter)` on x86-64, on the test machines'
-/// kernel: their 296-byte `struct bpf_map`, `bitset_mask`, `hash_seed` and
-/// `nr_hash_funcs`, rounded up to the bit array's 8-byte words.
-const BLOOM_HEADER: u64 = 312;
+/// kernel: their `struct bpf_map` ([`MAP_SIZE`]), `bitset_mask`,
+/// `hash_seed` and `nr_hash_funcs`, rounded up to the bit array's 8-byte
+/// words.
+const BLOOM_HEADER: u64 = (MAP_SIZE + 12).next_multiple_of(8);
 
 /// A bloom filter's header and bit array in whole 8-byte words, as
 /// `bloom_map_alloc` makes it and `bloom_map_mem_usage` counts it.
@@ -1012,20 +1014,20 @@ fn update_value(
 }
 
 /// `sizeof(struct bpf_array)` before the values on x86-64, 312 bytes on the
-/// test machines' kernel (`Ubuntu-azure-7.0.0-1019.20`, Ubuntu-7.0.0-44.44
-/// too): Ubuntu carries `u32 excl` after `struct bpf_map`'s `sha`, from
-/// Linux 7.2's 0fb6c9ed6493 ("libbpf: Reject non-exclusive metadata maps
-/// in the signed loader"), which Linux 7.3 removed again (a2d784869a0f).
-/// Upstream v7.0 and its stable releases have 304. Linux master has 312
-/// as well, by another field: `unsigned long user` (a04286f6d828, "bpf:
-/// Recognize pointers to functions in read-only maps", in 7.4-rc1).
-const ARRAY_HEADER: u64 = 312;
+/// test machines' kernel: its `struct bpf_map` ([`MAP_SIZE`], whose note
+/// says which kernel it follows, and why Ubuntu's `excl` makes it 8 bytes
+/// more than upstream's), `elem_size`, `index_mask` and `aux`. Upstream
+/// v7.0 and its stable releases have 304. Linux master has 312 as well, by
+/// another field: `unsigned long user` (a04286f6d828, "bpf: Recognize
+/// pointers to functions in read-only maps", in 7.4-rc1).
+const ARRAY_HEADER: u64 = MAP_SIZE + 16;
 /// `sizeof(struct bpf_htab)`, `sizeof(struct htab_elem)` before the key,
 /// and `sizeof(struct bucket)` on x86-64, as Linux 7.0 has them (the test
-/// machines' 8 more bytes of `struct bpf_map` vanish in `bpf_htab`'s
-/// 64-byte alignment). Linux master's differ: its `bpf_htab` is 832 bytes
-/// without the per-CPU counter (1cd28b5354ab) and its elements smaller
-/// (26c9dc906692, 0d0421c96f67), so these stay the test machines'.
+/// machines' 8 more bytes of `struct bpf_map`, [`MAP_SIZE`], vanish in
+/// `bpf_htab`'s 64-byte alignment). Linux master's differ: its `bpf_htab`
+/// is 832 bytes without the per-CPU counter (1cd28b5354ab) and its
+/// elements smaller (26c9dc906692, 0d0421c96f67), so these stay the test
+/// machines'.
 const HASH_HEADER: u64 = 896;
 const HASH_ELEMENT: u64 = 48;
 const BUCKET: u64 = 16;
@@ -1047,9 +1049,9 @@ const LPM_NODE: u64 = 24;
 const LPM_VALUE_MAX: u32 = (1 << 22) - 256 - LPM_NODE as u32;
 
 /// `sizeof(struct bpf_queue_stack)` on x86-64, on the test machines'
-/// kernel: their 296-byte `struct bpf_map` (as [`ARRAY_HEADER`] says), its
-/// lock, `head`, `tail` and `size`. Linux master's is the same size.
-const QUEUE_HEADER: u64 = 312;
+/// kernel: their `struct bpf_map` ([`MAP_SIZE`]), its lock, `head`, `tail`
+/// and `size`. Linux master's is the same size.
+const QUEUE_HEADER: u64 = MAP_SIZE + 16;
 
 /// A queue's or stack's header and its `max_entries + 1` slots, as
 /// `queue_stack_map_alloc` makes them and `queue_stack_map_mem_usage`
@@ -1873,6 +1875,38 @@ impl Map {
             Elements::Maps(_) => return None,
         };
         Some(ValueRef(Value::Cell(value)))
+    }
+    /// The numbers of the map's `struct bpf_map` that a program may read
+    /// (`check_ptr_to_map_access`), up to the end of its name, laid out as
+    /// the verifier describes it: the type, the sizes, `max_entries`,
+    /// `map_extra`, the flags it keeps (`bpf_map_flags_retain_permanent`),
+    /// the ID, `numa_node` (`NUMA_NO_NODE` unless `BPF_F_NUMA_NODE` names
+    /// node 0, the only one), the name, and Ubuntu's `excl` (1 for a map
+    /// made with `excl_prog_hash`). The SHA-256, which only a
+    /// request for it fills, is not made here, and no map has BTF; the
+    /// pointers, which the verifier lets no program load, are 0.
+    pub(crate) fn prog_struct(&self) -> [u8; MAP_MEMBERS_END] {
+        let mut out = [0; MAP_MEMBERS_END];
+        let mut put = |name: &str, bytes: &[u8]| {
+            let at = map_member_offset(name);
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put("excl", &u32::from(self.exclusive).to_le_bytes());
+        put("map_type", &self.kind.to_le_bytes());
+        put("key_size", &self.key_size.to_le_bytes());
+        put("value_size", &self.value_size.to_le_bytes());
+        put("max_entries", &self.max_entries.to_le_bytes());
+        put("map_extra", &self.extra.to_le_bytes());
+        put("map_flags", &self.flags.to_le_bytes());
+        put("id", &self.id.to_le_bytes());
+        let node: i32 = if self.flags & flag::NUMA_NODE != 0 {
+            0
+        } else {
+            -1
+        };
+        put("numa_node", &node.to_le_bytes());
+        put("name", &self.name);
+        out
     }
     /// `array_of_map_lookup_elem` and `htab_of_map_lookup_elem`: the map at
     /// `key` of a map of maps, or none (a null pointer).
@@ -3049,6 +3083,54 @@ mod tests {
             inner: None,
             elements: Mutex::new(elements(kind, 4, max_entries, flags, 2)),
         }
+    }
+
+    #[test]
+    fn a_program_reads_the_numbers_of_a_map_s_own_struct() {
+        use crate::bpf_interp::{Packet, Program, run, tests::Quiet};
+        use crate::bpf_verifier::Insn;
+        let mut m = shaped(TYPE_ARRAY, 3, 8, flag::NUMA_NODE, &Arc::default(), 9);
+        m.name[..3].copy_from_slice(b"abc");
+        let maps = [Arc::new(m)];
+        let loads = std::collections::BTreeMap::from([(0, (0, None))]);
+        let i = |code, dst, src, off, imm| Insn {
+            code,
+            dst,
+            src,
+            off,
+            imm,
+        };
+        // R0 = *(width *)(map + offset of `member`).
+        let read = |member: &str, code: u8| {
+            let off = map_member_offset(member) as i16;
+            let insns = [
+                i(0x18, 1, 1, 0, 0),
+                i(0, 0, 0, 0, 0),
+                i(code, 0, 1, off, 0),
+                i(0x95, 0, 0, 0, 0),
+            ];
+            let program = Program {
+                insns: &insns,
+                maps: &maps,
+                loads: &loads,
+            };
+            run(&program, &Packet::message(&[], 0), &mut Quiet).expect("ran")
+        };
+        let w = 0x61;
+        assert_eq!(read("map_type", w), u64::from(TYPE_ARRAY));
+        assert_eq!(read("key_size", w), 4);
+        assert_eq!(read("value_size", w), 8);
+        assert_eq!(read("max_entries", w), 3);
+        assert_eq!(read("map_flags", w), u64::from(flag::NUMA_NODE));
+        assert_eq!(read("id", w), 9);
+        assert_eq!(read("numa_node", w), 0);
+        assert_eq!(read("excl", w), 0);
+        assert_eq!(read("sha", 0x79), 0);
+        assert_eq!(read("name", 0x79), u64::from_le_bytes(*b"abc\0\0\0\0\0"));
+        // NUMA_NO_NODE without BPF_F_NUMA_NODE.
+        let fields = map(TYPE_HASH, 2).prog_struct();
+        let at = map_member_offset("numa_node");
+        assert_eq!(fields[at..at + 4], (-1i32).to_le_bytes());
     }
 
     #[test]

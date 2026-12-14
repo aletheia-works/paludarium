@@ -6235,7 +6235,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`BPF_PSEUDO_MAP_VALUE`）は要素が一つの配列の値へのポインタを与えます。マップでない
   ディスクリプタは `EBADF` か `EINVAL`（"fd %d is not pointing to valid bpf_map"）、ほかの型の
   値は `EINVAL`、要素が二つ以上の配列の値は `ENOTSUPP`、値の先は `EINVAL` です。同じマップを
-  二度名指しても一つで、一つのプログラムが使えるのは 64 個までです（`E2BIG`）。呼べるのは
+  二度名指しても一つで、一つのプログラムが使えるのは 64 個までです（`E2BIG`）。そのポインタ
+  からは、マップ自身の構造体をカーネルの BTF が描くとおりに読めます（型によって
+  `struct bpf_array`、`bpf_htab`、`lpm_trie`、`bpf_queue_stack`、`bpf_bloom_filter` で、どれも
+  `struct bpf_map` から始まります）。マップの名前までの数（型、大きさ、`max_entries`、
+  `map_extra`、フラグ、ID、NUMA ノード、名前）は検証器の知らない数になり、実行ではマップの値を
+  読みます。構造体の手前（"R%d is %s invalid negative access: off=%d"）、数の終わりの先
+  （"access beyond the end of member %s (mend:%u) in struct %s with off %u size %u"）、
+  ポインタの一部（"cannot access ptr member %s with moff %u in struct %s with off %u size %u"）
+  の読み出しは `EACCES`、メンバーの間のすき間は `EINVAL`（"struct %s doesn't have field at
+  offset %d"）、書き込みとアトミック操作は "only read from %s is supported"（`EACCES`）です。
+  呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
   （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。

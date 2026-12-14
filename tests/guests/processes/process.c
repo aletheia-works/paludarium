@@ -4976,6 +4976,76 @@ static int stack_vma_exec(void) {
     return 0;
 }
 
+/* The strings an exec copies, as bprm_stack_limits bounds them: an exec
+   without arguments is given an empty one, and a quarter of RLIMIT_STACK,
+   no less than 128 KiB, bounds the strings. 96 KiB and 160 KiB lie well
+   inside and outside the 128 KiB a limit of 256 KiB gives, which 8 MiB
+   (2 MiB) lets both through. The program run says so from a constructor,
+   before main, whose frame for all the cases is larger than what 256 KiB
+   leaves the stack. */
+static int exec_arguments_run(const char *self, long soft, size_t each, int count) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_STACK, &limit)) _exit(81);
+        limit.rlim_cur = soft;
+        if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < (rlim_t)soft) _exit(82);
+        if (setrlimit(RLIMIT_STACK, &limit)) _exit(83);
+        char *arguments[8] = {(char *)self, "exec-arguments-ok", (char *)self};
+        for (int i = 0; i < count; i++) {
+            arguments[3 + i] = malloc(each + 1);
+            if (!arguments[3 + i]) _exit(84);
+            memset(arguments[3 + i], 'x', each);
+            arguments[3 + i][each] = 0;
+        }
+        arguments[3 + count] = NULL;
+        char *environment[] = {"PALUDARIUM_EXEC_ARGUMENTS_OK=1", NULL};
+        execve(self, arguments, environment);
+        _exit(errno == E2BIG ? 85 : 86);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid) return -2;
+    /* A signal that ended the program is shown as a shell shows it. */
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+
+static int exec_arguments_cases(const char *self) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return 80;
+    if (pid == 0) {
+        char *arguments[] = {NULL};
+        char *environment[] = {"PALUDARIUM_EMPTY_ARGV=1", NULL};
+        execve(self, arguments, environment);
+        _exit(87);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 81;
+    printf("empty-argv exit=%d\n", WEXITSTATUS(status));
+    /* 85 is E2BIG; 0 is the exec that went through. */
+    printf("256k inside=%d\n", exec_arguments_run(self, 256 << 10, 96 << 10, 1));
+    printf("256k outside=%d\n", exec_arguments_run(self, 256 << 10, 80 << 10, 2));
+    printf("8m outside=%d\n", exec_arguments_run(self, 8 << 20, 80 << 10, 2));
+    return 0;
+}
+
+static int exec_arguments_empty(int argc, char **argv) {
+    printf("empty-argv argc=%d argv0-empty=%d argv1-null=%d\n", argc,
+           argv[0] != NULL && argv[0][0] == 0, argv[1] == NULL);
+    fflush(stdout);
+    return 0;
+}
+
+/* musl gives a constructor no arguments, but the environment is set. */
+__attribute__((constructor)) static void exec_arguments_ok(void) {
+    if (!getenv("PALUDARIUM_EXEC_ARGUMENTS_OK")) return;
+    static const char line[] = "exec-arguments-ok\n";
+    write(1, line, sizeof line - 1);
+    _exit(0);
+}
+
 /* After an exec, a descriptor still open reads the old image's lines, of
    which nothing is left once no thread uses it. */
 static int maps_after_exec(const char *number) {
@@ -38473,6 +38543,7 @@ static int time_offset_waits_case(void) {
     return 0;
 }
 int main(int argc, char **argv) {
+    if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
     if (argc < 3) return 99;
     const char *mode = argv[1], *self = argv[2];
@@ -52243,6 +52314,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "proc-maps")) return maps_cases(argv[2]);
     if (!strcmp(mode, "proc-maps-after-exec")) return maps_after_exec(argv[2]);
+    if (!strcmp(mode, "exec-arguments")) return exec_arguments_cases(self);
     if (!strcmp(mode, "stack-vma")) return stack_vma_cases(self);
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);

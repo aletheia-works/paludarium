@@ -1620,6 +1620,80 @@ fn exec_setup() -> (Kernel, Thread, AddressSpace) {
 }
 mod exec {
     use super::*;
+    /// The strings an exec copies are bounded by the caller's
+    /// `RLIMIT_STACK` as Linux's `bprm_stack_limits` bounds them: a quarter
+    /// of it, at most 6 MiB and at least 128 KiB, less a pointer for each
+    /// string, its name, the environment and the arguments counted.
+    #[test]
+    fn an_exec_bounds_its_strings_by_the_callers_stack_limit() {
+        const LONGEST: u64 = 32 * 4096 - 1;
+        let (mut k, mut t, m) = exec_setup();
+        let args = 0x5000_0000;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 9, [args, 0x42000, 3, 0x32, u64::MAX, 0]),
+            args
+        );
+        let (long, last, vector, limit) = (args + 0x1000, args + 0x21000, args, args + 0x800);
+        m.write(GuestAddr(long), &vec![b'x'; LONGEST as usize])
+            .unwrap();
+        let set = |k: &mut Kernel, t: &mut Thread, soft: u64| {
+            m.write_u64(GuestAddr(limit), soft).unwrap();
+            m.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+            assert_eq!(syscall(k, t, &m, 302, [0, 3, limit, 0, 0, 0]), 0);
+        };
+        // `count` strings of the longest length each, the last of `tail`.
+        let exec = |k: &mut Kernel, t: &mut Thread, count: u64, tail: u64| {
+            for index in 0..count - 1 {
+                m.write_u64(GuestAddr(vector + index * 8), long).unwrap();
+            }
+            m.write(GuestAddr(last), &vec![b'y'; tail as usize])
+                .unwrap();
+            m.write(GuestAddr(last + tail), &[0]).unwrap();
+            m.write_u64(GuestAddr(vector + (count - 1) * 8), last)
+                .unwrap();
+            m.write_u64(GuestAddr(vector + count * 8), 0).unwrap();
+            syscall(k, t, &m, 59, [DATA, vector, 0, 0, 0, 0])
+        };
+        // 8 MiB gives 2 MiB, which 16 strings, their pointers and the name
+        // `/child` fill to the byte.
+        let room = (2 << 20) - 16 * 8 - 7 - 15 * (LONGEST + 1) - 1;
+        assert_eq!(
+            exec(&mut k, &mut t, 16, room + 1),
+            Errno(7).to_syscall_return()
+        );
+        assert_eq!(exec(&mut k, &mut t, 16, room), 0);
+        assert!(k.take_exec_memory().is_some());
+        // 32 MiB gives 6 MiB at most, more than 2.
+        assert_eq!(exec(&mut k, &mut t, 24, 10), Errno(7).to_syscall_return());
+        set(&mut k, &mut t, 32 << 20);
+        assert_eq!(exec(&mut k, &mut t, 24, 10), 0);
+        assert!(k.take_exec_memory().is_some());
+        // 256 KiB gives the 128 KiB every exec has (`ARG_MAX`), not 64.
+        set(&mut k, &mut t, 256 << 10);
+        let room = (128 << 10) - 8 - 7 - 1;
+        assert_eq!(
+            exec(&mut k, &mut t, 1, room + 1),
+            Errno(7).to_syscall_return()
+        );
+        assert_eq!(exec(&mut k, &mut t, 1, room), 0);
+    }
+
+    /// An exec without arguments is given an empty one (`argc` 1), as Linux
+    /// gives it since `do_execveat_common` adds it.
+    #[test]
+    fn an_exec_without_arguments_is_given_an_empty_one() {
+        let (mut k, mut t, m) = exec_setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        let em = k.take_exec_memory().unwrap();
+        let sp = t.cpu.gpr[reg::RSP];
+        assert_eq!(em.read_u64(GuestAddr(sp)), Ok(1));
+        let first = em.read_u64(GuestAddr(sp + 8)).unwrap();
+        let mut byte = [1];
+        em.read(GuestAddr(first), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        assert_eq!(em.read_u64(GuestAddr(sp + 16)), Ok(0));
+    }
+
     #[test]
     fn exec_applies_the_layout_flags_of_the_personality() {
         // ADDR_COMPAT_LAYOUT: mappings go up from TASK_UNMAPPED_BASE.

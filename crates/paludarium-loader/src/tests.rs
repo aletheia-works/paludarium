@@ -672,6 +672,18 @@ fn truncated_files_never_panic() {
     }
 }
 
+/// `bprm_stack_limits`: a quarter of `RLIMIT_STACK` within 6 MiB and no
+/// less than 128 KiB, less the pointers, one argument counted at least.
+#[test]
+fn the_argument_limit_follows_the_stack_limit() {
+    assert_eq!(argument_limit(8 << 20, 2, 3), Some((2 << 20) - 40));
+    assert_eq!(argument_limit(u64::MAX, 1, 0), Some((6 << 20) - 8));
+    assert_eq!(argument_limit(0, 0, 0), Some((128 << 10) - 8));
+    assert_eq!(argument_limit(0, 0, (128 << 10) / 8 - 2), Some(8));
+    assert_eq!(argument_limit(0, 0, (128 << 10) / 8 - 1), None);
+    assert_eq!(argument_limit(0, u64::MAX, 1), None);
+}
+
 #[test]
 fn loads_from_the_file_system_and_limits_arguments() {
     let mut fs = MemFs::new();

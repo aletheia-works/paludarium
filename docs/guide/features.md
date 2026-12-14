@@ -5031,6 +5031,16 @@ kernel.
   of the thread that made them, or that accepted a connection. Standard input,
   output and error, which the host provides, give `EPERM`.
 
+- `execve` copies the program's name, the environment and the arguments in
+  that order within what Linux's `bprm_stack_limits` allows with the
+  caller's `RLIMIT_STACK`: a quarter of it, at most 6 MiB and at least
+  128 KiB (`ARG_MAX`), less a pointer for each string; more is `E2BIG`, as
+  is a string longer than 128 KiB (`MAX_ARG_STRLEN`). The pointers are
+  counted first, so a bad one is `EFAULT` before any string is read. An
+  exec without arguments is given an empty one (`argc` 1). A script's
+  interpreter takes the room its first argument leaves for its name, its
+  argument and the script's path.
+
 - `execveat(dir, path, argv, envp, flags)` runs a program as `execve` does,
   from `dir` for a relative path, and takes `AT_EMPTY_PATH`, which with an
   empty path runs the file the descriptor holds (an `O_PATH` one's too), and

@@ -1469,10 +1469,21 @@ impl Kernel {
         let loaded = self.files.exec_path(path.to_vec())?;
         let resolved = loaded.clone();
         let program = self.files.fs().metadata(&loaded, true).ok();
-        let mut budget = (paludarium_loader::MAX_ARG_BYTES as usize).saturating_sub(
-            argv.iter()
-                .chain(envp)
-                .map(|s| s.len() + 1 + 8)
+        // What `bprm_stack_limits` leaves its strings with the first
+        // process's RLIMIT_STACK once they and its name are copied.
+        let count = |v: &[Vec<u8>]| u64::try_from(v.len()).unwrap_or(u64::MAX);
+        let mut budget = paludarium_loader::argument_limit(
+            self.processes.soft_limit(self.process.pid, 3),
+            count(argv),
+            count(envp),
+        )
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(0)
+        .saturating_sub(
+            std::iter::once(path)
+                .chain(argv.iter().map(Vec::as_slice))
+                .chain(envp.iter().map(Vec::as_slice))
+                .map(|s| s.len() + 1)
                 .sum::<usize>(),
         );
         let mut opens = processes::ExecOpens::default();

@@ -33,9 +33,26 @@ pub const STACK_SIZE: u64 = 8 << 20;
 /// program uses it.
 pub const STACK_EXPAND: u64 = 128 << 10;
 
-/// Space reserved for argument and environment strings: a quarter of the
-/// default stack limit, as Linux does.
-pub const MAX_ARG_BYTES: u64 = STACK_SIZE / 4;
+/// The most the argument and environment strings may take under any
+/// `RLIMIT_STACK`: three quarters of the default stack limit (`_STK_LIM`),
+/// the cap of [`argument_limit`].
+pub const MAX_ARG_BYTES: u64 = STACK_SIZE / 4 * 3;
+
+/// The room every exec has for its strings whatever `RLIMIT_STACK` says:
+/// 32 pages (Linux's `ARG_MAX`).
+pub const ARG_MAX: u64 = 32 * PAGE_SIZE;
+
+/// The bytes the strings of an exec of `argc` arguments and `envc`
+/// environment strings may take with an `RLIMIT_STACK` soft limit of
+/// `stack_limit`, as Linux's `bprm_stack_limits` gives them: a quarter of
+/// the limit within [`MAX_ARG_BYTES`] and no less than [`ARG_MAX`], less
+/// the pointers to them (one argument at least, as an exec without any is
+/// given an empty one). `None` when the pointers take all of it (`E2BIG`).
+pub fn argument_limit(stack_limit: u64, argc: u64, envc: u64) -> Option<u64> {
+    let limit = MAX_ARG_BYTES.min(stack_limit / 4).max(ARG_MAX);
+    let pointers = argc.max(1).checked_add(envc)?.checked_mul(8)?;
+    limit.checked_sub(pointers).filter(|&left| left > 0)
+}
 
 /// Values of the auxiliary vector entries the loader writes.
 pub mod auxv {

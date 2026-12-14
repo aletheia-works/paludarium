@@ -5812,7 +5812,6 @@ impl Kernel {
             Some(path) => crate::files::exec_program_at(&self.files, process, path.clone(), a[3])?,
             None => crate::files::exec_program(&self.files, process, dir, &raw, a[3])?,
         };
-        let mut budget = paludarium_loader::MAX_ARG_BYTES as usize;
         let creds = &thread.state.credentials;
         // What runs: a path's program, whose scripts are followed below, or
         // the bytes of a file only a descriptor holds (`image`), which, if a
@@ -5898,8 +5897,26 @@ impl Kernel {
                 )
             }
         };
-        let mut argv = read_vector(mem, a[1], &mut budget)?;
-        let envp = read_vector(mem, a[2], &mut budget)?;
+        // `do_execveat_common`: the pointers are counted, which with the
+        // caller's RLIMIT_STACK bound the strings (`bprm_stack_limits`),
+        // and then its name, the environment and the arguments are copied
+        // within that; an exec without arguments is given an empty one.
+        let argc = count_vector(mem, a[1])?;
+        let envc = count_vector(mem, a[2])?;
+        let mut budget = paludarium_loader::argument_limit(
+            self.processes.soft_limit(self.process.pid, 3),
+            argc,
+            envc,
+        )
+        .and_then(|limit| usize::try_from(limit).ok())
+        .ok_or(Errno(7))?;
+        budget = budget.checked_sub(named.len() + 1).ok_or(Errno(7))?;
+        let envp = read_vector(mem, a[2], envc, &mut budget)?;
+        let mut argv = read_vector(mem, a[1], argc, &mut budget)?;
+        if argv.is_empty() {
+            budget = budget.checked_sub(1).ok_or(Errno(7))?;
+            argv.push(Vec::new());
+        }
         let (named_first, first, comm) = start;
         let mut path = comm;
         let image = match image {
@@ -7078,8 +7095,9 @@ pub(crate) fn script_interpreter(head: &[u8; SCRIPT_HEAD]) -> Result<Option<Scri
     )))
 }
 /// The arguments of a script's interpreter, as Linux's `load_script` splices
-/// them: its name, its argument if any, and then the script's path in place of
-/// the first of `argv`, which takes their room (`E2BIG`).
+/// them: the first of `argv` gives back its room, and the script's path, its
+/// argument if any and then its name take theirs in front (`E2BIG`), within
+/// what `bprm_stack_limits` left, which their pointers do not take from.
 fn splice_script(
     argv: &mut Vec<Vec<u8>>,
     budget: &mut usize,
@@ -7087,19 +7105,19 @@ fn splice_script(
     argument: Option<Vec<u8>>,
     script: Vec<u8>,
 ) -> Result<(), Errno> {
+    if !argv.is_empty() {
+        let first = argv.remove(0);
+        *budget += first.len() + 1;
+    }
     let mut take = |length: usize| {
-        *budget = budget.checked_sub(length + 1 + 8).ok_or(Errno(7))?;
+        *budget = budget.checked_sub(length + 1).ok_or(Errno(7))?;
         Ok::<(), Errno>(())
     };
-    take(interpreter.len())?;
     take(script.len())?;
     if let Some(argument) = &argument {
         take(argument.len())?;
     }
-    if !argv.is_empty() {
-        let first = argv.remove(0);
-        *budget += first.len() + 1 + 8;
-    }
+    take(interpreter.len())?;
     argv.insert(0, script);
     if let Some(argument) = argument {
         argv.insert(0, argument);
@@ -7107,29 +7125,47 @@ fn splice_script(
     argv.insert(0, interpreter.to_vec());
     Ok(())
 }
+/// The pointer at `index` of the vector at `address` (`EFAULT`).
+fn vector_pointer(mem: &AddressSpace, address: u64, index: u64) -> Result<u64, Errno> {
+    let at = index
+        .checked_mul(8)
+        .and_then(|offset| address.checked_add(offset))
+        .ok_or(Errno::EFAULT)?;
+    mem.read_u64(GuestAddr(at)).map_err(|_| Errno::EFAULT)
+}
+/// How many strings the vector at `address` points to, as Linux's `count`
+/// reads its pointers: none for a null vector, and `E2BIG` past
+/// `MAX_ARG_STRINGS`.
+fn count_vector(mem: &AddressSpace, address: u64) -> Result<u64, Errno> {
+    const MAX_ARG_STRINGS: u64 = 0x7FFF_FFFF;
+    if address == 0 {
+        return Ok(0);
+    }
+    for index in 0..=MAX_ARG_STRINGS {
+        if vector_pointer(mem, address, index)? == 0 {
+            return Ok(index);
+        }
+    }
+    Err(Errno(7))
+}
+/// The `count` strings of the vector at `address`, as Linux's
+/// `copy_strings` copies them: each of at most `MAX_ARG_STRLEN` (32 pages)
+/// with its null, which takes its room from `budget` (`E2BIG`).
 fn read_vector(
     mem: &AddressSpace,
     address: u64,
+    count: u64,
     budget: &mut usize,
 ) -> Result<Vec<Vec<u8>>, Errno> {
+    const MAX_ARG_STRLEN: usize = 32 * 4096;
     let mut strings = Vec::new();
-    if address == 0 {
-        return Ok(strings);
-    }
-    for index in 0..paludarium_loader::MAX_ARG_BYTES / 8 {
-        let pointer = mem
-            .read_u64(GuestAddr(
-                address.checked_add(index * 8).ok_or(Errno::EFAULT)?,
-            ))
-            .map_err(|_| Errno::EFAULT)?;
-        if pointer == 0 {
-            return Ok(strings);
-        }
-        let value = read_string(mem, pointer, (*budget).min(131072), Errno(7))?;
-        *budget = budget.checked_sub(value.len() + 1 + 8).ok_or(Errno(7))?;
+    for index in 0..count {
+        let pointer = vector_pointer(mem, address, index)?;
+        let value = read_string(mem, pointer, MAX_ARG_STRLEN, Errno(7))?;
+        *budget = budget.checked_sub(value.len() + 1).ok_or(Errno(7))?;
         strings.push(value);
     }
-    Err(Errno(7))
+    Ok(strings)
 }
 
 /// Whether a `si_code` is one only the kernel, `kill` or `tkill` gives:

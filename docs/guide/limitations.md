@@ -628,19 +628,27 @@ verified.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to
-  the page that faults. A `write`, `pwrite64` or `writev` to a regular file
-  whose buffer meets such a page gives `EFAULT`, where Linux writes the
-  bytes before it and returns their count; one to `/dev/null` gives
-  `EFAULT`, where Linux copies nothing and succeeds. A `read` of a file
+  the page that faults. A `write`, `pwrite64` or `writev` to a regular
+  file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
+  on Linux, but one to another file (a terminal, an inet socket, among
+  others) gives `EFAULT`, where Linux's write to many of them takes the
+  bytes before the page and returns their count; one to `/dev/null` gives
+  `EFAULT`, where Linux copies nothing and succeeds. aio's and io_uring's
+  writes give `EFAULT` too, where Linux's of a regular file write up to the
+  page. A regular file's write that gives `EFAULT` with nothing written
+  leaves its times and set-user-ID and set-group-ID bits as they were,
+  where Linux has already updated the times and cleared the bits. A
+  `read` of a file
   that reads into its buffer whole or not at all (a terminal, `/dev/zero`,
   an inet socket, among others) gives `EFAULT` even when the data would not
   reach that page, where Linux succeeds. aio's `IOCB_CMD_PREAD` and
   `IOCB_CMD_PREADV` of a regular file give `EFAULT`, where Linux reads up
   to the page. A netlink or MCTP `recvmsg` gives `EFAULT` before it takes
   a message, even one too short to reach the page or with none queued
-  (`EAGAIN` on Linux), and leaves the message queued. Each of these counts
-  one `page-faults`, as a copy that faults does, where Linux, which does
-  not fault, counts none.
+  (`EAGAIN` on Linux), and leaves the message queued. Each of these
+  `EFAULT`s counts one `page-faults`, as a copy that faults does, where
+  Linux counts none when it does not fault (`/dev/null`, a read whose data
+  does not reach the page, `recvmsg`).
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -669,9 +677,15 @@ verified.
   the system call makes it or checks its buffer before it would, and so do
   the reads of inotify, fanotify, signal files, eventfds and timerfds and
   `epoll_wait` when they fail there. Each counts one
-  where Linux's `copy_to_user` can count two: on a CPU without fast short
-  `rep movsb` (FSRM), it tries the bytes from the fault again one at a
-  time. A
+  where Linux's `copy_to_user` or `copy_from_user` can count two: on a CPU
+  without fast short `rep movsb` (FSRM), it tries the bytes from the fault
+  again one at a time. A regular file's write that stops at a fault counts
+  one too, and two when it starts past the end and stops within its first
+  page, as Linux master faults that page in before it copies
+  (76e1b20670b5, a fix for stable kernels): with page-size folios, where a
+  file system with larger ones faults a larger first piece in. Linux 7.0,
+  without that fix, counts one there, as it faults the source in only
+  after a copy that took nothing. A
   context switch is a sleep of the thread, not a preemption (but for a
   thread with `rseq` that gives its virtual CPU to another); and a thread
   without `rseq` moves to another CPU only when a new CPU mask changes the

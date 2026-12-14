@@ -1062,6 +1062,19 @@ static long copy_writev(void *at) {
     struct iovec iov = {at, 1};
     return TRY(writev(copy_fd, &iov, 1));
 }
+/* 16 bytes from `at`, which runs into a page that is gone: a regular
+   file takes those before it (generic_perform_write), at or before the
+   file's end, and the fault in of the rest counts once. */
+static long copy_write_across(void *at) {
+    return TRY(write(copy_fd, at, 16));
+}
+static long copy_pwrite_across(void *at) {
+    return TRY(pwrite(copy_fd, at, 16, 0));
+}
+static long copy_writev_across(void *at) {
+    struct iovec iov[2] = {{(char *)at - 8, 4}, {at, 16}};
+    return TRY(writev(copy_fd, iov, 2));
+}
 static long copy_timer_create(void *at) {
     int id = 0;
     long got = TRY(syscall(SYS_timer_create, CLOCK_MONOTONIC, at, &id));
@@ -1178,6 +1191,11 @@ static int case_fault_signals(void) {
         copy_row("pwrite64 from unmapped", copy_pwrite, gone);
         copy_row("writev from unmapped", copy_writev, gone);
         copy_row("write(2) to a file from a kernel address", copy_write, (void *)-4096L);
+        copy_row("write(2) to a file across a page that is gone", copy_write_across, edge + PAGE - 8);
+        copy_row("pwrite64 at 0 across a page that is gone", copy_pwrite_across, edge + PAGE - 8);
+        copy_row("writev across a page that is gone", copy_writev_across, edge + PAGE - 8);
+        struct stat written;
+        say("written across: size %ld", fstat(copy_fd, &written) ? -1L : (long)written.st_size);
     }
     copy_row("timer_create from unmapped", copy_timer_create, gone);
     if (copy_map >= 0) {

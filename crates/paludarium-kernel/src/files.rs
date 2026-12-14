@@ -4759,6 +4759,81 @@ fn unwritable(c: &Context<'_>, segments: &[(u64, usize)]) -> Errno {
         .find_map(|&(base, length)| c.copy_checked(base, length, true).err())
         .unwrap_or(Errno::EFAULT)
 }
+/// The bytes a write of `file` takes from `segments`, at most `len`. A
+/// regular file ([`copies_in_part`]) takes those before the first page
+/// that cannot be read, as Linux's `generic_perform_write` copies until
+/// its copy comes up short: the fault in of what is left then fails, and
+/// counts the one `page-faults` ([`Context::copy_checked`]); with none
+/// before it, the write is `EFAULT`. A write that starts past the end,
+/// at `at` (the file's position for `None`), first faults in its first
+/// page's worth as Linux master does (76e1b20670b5, a fix for stable), and
+/// counts a second when the copy stops within it. Any other file's write
+/// is `EFAULT` when a byte of `segments` cannot be read.
+fn written_from(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    len: usize,
+    at: Option<u64>,
+) -> Result<Vec<u8>, Errno> {
+    let mut take = len;
+    if !segments
+        .iter()
+        .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
+    {
+        let faulted = |c: &Context<'_>| {
+            segments
+                .iter()
+                .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
+                .unwrap_or(Errno::EFAULT)
+        };
+        let stat = file.stat()?;
+        if !copies_in_part(file, &stat) {
+            return Err(faulted(c));
+        }
+        let mut readable = 0;
+        for &(base, length) in segments {
+            let here = crate::inotify::readable(c, base, length);
+            readable += here;
+            if here < length || readable >= len {
+                break;
+            }
+        }
+        if readable < len {
+            let error = faulted(c);
+            if readable == 0 {
+                return Err(error);
+            }
+            // Past the end: the fault in before the copy stopped there too.
+            let start = match at {
+                Some(at) => Some(at),
+                None if file.flags() & O_APPEND == 0 => file.seek(0, 1).ok(),
+                None => None,
+            };
+            if let Some(start) = start
+                && start > stat.size
+                && readable < (4096 - start % 4096) as usize
+            {
+                let _ = faulted(c);
+            }
+            take = readable;
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve(take).map_err(|_| Errno::ENOMEM)?;
+    for &(base, length) in segments {
+        let length = length.min(take - bytes.len());
+        if length == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.resize(start + length, 0);
+        c.mem
+            .read(GuestAddr(base), &mut bytes[start..])
+            .map_err(|_| Errno::EFAULT)?;
+    }
+    Ok(bytes)
+}
 /// How many bytes of `segments`, in order, can be written before the first
 /// page that cannot, as far as `copy_to_user` gets.
 fn writable_part(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
@@ -5402,17 +5477,9 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         )?;
         return sync_written(&file, flags, written);
     }
-    let segments = iovecs(c, a[1], a[2], false)?;
+    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    let mut bytes = Vec::new();
-    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-    for &(base, length) in &segments {
-        let start = bytes.len();
-        bytes.resize(start + length, 0);
-        c.mem
-            .read(GuestAddr(base), &mut bytes[start..])
-            .map_err(|_| Errno::EFAULT)?;
-    }
+    let bytes = written_from(c, &file, &segments, total, None)?;
     if bytes.is_empty() && flags != 0 {
         return Ok(0);
     }
@@ -5472,11 +5539,7 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
-    let segments = if write {
-        iovecs(c, a[1], a[2], false)?
-    } else {
-        iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?
-    };
+    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     // A regular file's read copies out up to the page that faults.
     let partial = !write && !writable(c, &segments);
     if partial && !copies_in_part(&file, &file.stat()?) {
@@ -5511,16 +5574,7 @@ fn positioned_vector(
     } else {
         size_limited(c, &file, Some(offset), len)?
     };
-    let mut b = Vec::new();
-    b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-    for &(base, length) in &segments {
-        let start = b.len();
-        b.resize(start + length, 0);
-        c.mem
-            .read(GuestAddr(base), &mut b[start..])
-            .map_err(|_| Errno::EFAULT)?;
-    }
-    b.truncate(len);
+    let b = written_from(c, &file, &segments, len, Some(offset))?;
     let written = if unappended(&file, flags) {
         write_at_unappended(&file, offset, &b, Some(&c.process.credentials))?
     } else {
@@ -6884,12 +6938,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let file = positioned(c, a[0], a[3], true)?;
             let len = request(&file, a[2], a[3], false)?;
             let len = size_limited(c, &file, Some(a[3]), len)?;
-            // Check the guest buffer before allocating its copy, as write does.
-            c.copy_checked(a[1], len, false)?;
-            let mut b = buffer(len)?;
-            c.mem
-                .read(GuestAddr(a[1]), &mut b)
-                .map_err(|_| Errno::EFAULT)?;
+            let b = written_from(c, &file, &[(a[1], len)], len, Some(a[3]))?;
             let written = write_at(&file, a[3], &b, Some(&c.process.credentials))?;
             if written > 0 {
                 crate::permissions::remove_set_ids(&c.process.credentials, &*file);
@@ -7078,10 +7127,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
             }
-            let len = if n == 1 {
-                c.copy_checked(a[1], len, false)?;
-                len
-            } else if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
+            if n == 1 {
+                let file = &d.ok_or(Errno::EBADF)?.file;
+                let b = written_from(c, file, &[(a[1], len)], len, None)?;
+                return write_io(c, file, &b, false);
+            }
+            let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;
                 len
             } else if partial {
@@ -7094,12 +7145,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let mut b = Vec::new();
             b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
             b.resize(len, 0);
-            if n == 1 {
-                c.mem
-                    .read(GuestAddr(a[1]), &mut b)
-                    .map_err(|_| Errno::EFAULT)?;
-                return write_io(c, &d.ok_or(Errno::EBADF)?.file, &b, false);
-            }
             let count = if let Some(d) = d {
                 // `vfs_read` refuses a description not open for reading
                 // (`EBADF`) before `rw_verify_area` asks anything.

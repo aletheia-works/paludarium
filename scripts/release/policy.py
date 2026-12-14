@@ -43,10 +43,11 @@ def require(value, message):
         raise ValueError(message)
 
 
-# Seconds before each new try of a GitHub API read (a GET) that lost its
-# connection, timed out or got a 5xx answer (Publish run 49308895635 attempt 3
-# stopped on one RemoteDisconnected). Writes (POSTs, registry uploads) are
-# never tried again: a lost answer does not say whether they took effect.
+# Seconds before each new try of a read (a GET) of the GitHub API or of a
+# registry (crates.io, npm, JSR) that lost its connection, timed out or got a
+# 5xx answer (Publish run 49308895635 attempt 3 stopped on one
+# RemoteDisconnected from the GitHub API). Writes (POSTs, registry uploads)
+# are never tried again: a lost answer does not say whether they took effect.
 READ_RETRY_DELAYS = (5, 20, 60)
 
 

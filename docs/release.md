@@ -270,9 +270,10 @@ itself.
    commands stopped around it, unless the check expects it to fail (the
    package check's `packed-missing`, which reads its own stderr). The
    artifact keeps only those copies; the raw `stdout.bin` and `stderr.bin`,
-   which the receipt's digests name, stay on the runner. The replacement matches a secret only as it is: one
-   a tool prints URL-encoded or escaped, or one shorter than 8 characters,
-   is not hidden, and the artifact is kept for 90 days.
+   which the receipt's digests name, stay on the runner. The replacement
+   matches a secret only as it is: one a tool prints URL-encoded or
+   escaped, or one shorter than 8 characters, is not hidden, and the
+   artifact is kept for 90 days.
 
 4. **Register the Trusted Publishers.** For each of the twelve crates on
    crates.io and for `@aletheia-works/paludarium-wasm` on npm, register
@@ -407,8 +408,8 @@ connection, timed out or got a 5xx answer, after 5, 20 and 60 seconds
 (`READ_RETRY_DELAYS` in `scripts/release/policy.py`). A registry's 404, the
 answer that a version is not there yet, is not tried again. They never send
 a write (a POST, or a `cargo`, `npm` or `deno` publish) again, as a lost
-answer does not say whether it took effect. An owner must inspect registry state and propose
-the remaining recovery. Re-running the stopped jobs of the same `Publish`
+answer does not say whether it took effect. An owner must inspect registry
+state and propose the remaining recovery. Re-running the stopped jobs of the same `Publish`
 run (same head; nothing is tagged yet) is safe: every version already present is only verified
 (it must equal the approved digest and must not be yanked), and only the
 remaining ones are uploaded. When the cause is in the release scripts

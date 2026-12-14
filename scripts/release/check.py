@@ -638,7 +638,12 @@ def fetch_acceptance(root):
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read(64 * 1024 * 1024 + 1)
 
-    raw = policy.read_with_retries(read, "GitHub acceptance artifact")
+    try:
+        raw = policy.read_with_retries(read, "GitHub acceptance artifact")
+    except urllib.error.HTTPError as error:
+        raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
+    except UNREACHABLE as error:
+        raise ValueError("GitHub unreachable: acceptance artifact") from error
     policy.require(
         len(raw) <= 64 * 1024 * 1024 and artifact["digest"] == "sha256:" + package.sha(raw),
         "official acceptance ZIP digest differs",
@@ -659,7 +664,13 @@ UPLOAD_POLL_SECONDS = 15
 def published_npm_files(version, integrity, path):
     """The files of the npm tarball of this version on the registry, which must have the
     registry's integrity."""
-    raw = registry_read(NPM_TARBALL_URL.format(version), 256 * 1024 * 1024 + 1, timeout=120)
+    url = NPM_TARBALL_URL.format(version)
+    try:
+        raw = registry_read(url, 256 * 1024 * 1024 + 1, timeout=120)
+    except urllib.error.HTTPError:
+        raise
+    except UNREACHABLE as error:
+        raise ValueError("registry unreachable: " + url) from error
     policy.require(
         npm_integrity(raw) == integrity, "published npm tarball differs from its integrity"
     )

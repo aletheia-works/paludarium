@@ -291,15 +291,20 @@ class CheckTests(unittest.TestCase):
     def test_a_registry_read_lost_on_every_try_is_unreachable(self):
         url = check.CRATES_API + "paludarium/0.1.0"
         lost = check.http.client.RemoteDisconnected("closed")
-        urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
-        with (
-            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
-            patch.object(policy.time, "sleep"),
-            redirect_stderr(io.StringIO()),
-            self.assertRaisesRegex(ValueError, "registry unreachable; version state unknown"),
+        for query, message in (
+            (check.registry_version, "registry unreachable; version state unknown"),
+            (check.registry_present, "registry unreachable; presence unknown"),
         ):
-            check.registry_version(url)
-        self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
+            with self.subTest(query.__name__):
+                urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
+                with (
+                    patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+                    patch.object(policy.time, "sleep"),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    query(url)
+                self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
 
     def test_a_registry_json_read_lost_on_every_try_is_unreachable(self):
         url = check.NPM_PACKAGE_URL + "/0.1.0"
@@ -322,6 +327,19 @@ class CheckTests(unittest.TestCase):
             check.registry_json(url)
         self.assertEqual(raised.exception.code, 404)
         self.assertEqual(urls, [url])
+
+    def test_an_npm_tarball_read_lost_on_every_try_is_unreachable(self):
+        url = check.NPM_TARBALL_URL.format("0.1.0")
+        lost = check.http.client.RemoteDisconnected("closed")
+        urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
+        with (
+            patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(policy.time, "sleep"),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "registry unreachable: " + re.escape(url)),
+        ):
+            check.published_npm_files("0.1.0", "sha512-x", self.root / "published.tgz")
+        self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
 
     def test_each_try_of_a_jsr_read_asks_a_fresh_url(self):
         url = check.JSR_PACKAGE_URL + "/meta.json"

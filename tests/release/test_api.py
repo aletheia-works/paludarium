@@ -256,6 +256,28 @@ class ApiTests(unittest.TestCase):
             patch.object(check.urllib.request, "urlopen", return_value=io.BytesIO(raw)),
         ):
             self.assertEqual(check.fetch_acceptance(ROOT)["head"], "a" * 40)
+        # The download ends as a ValueError whether GitHub answered an error or
+        # never answered, even after the last try.
+        for error, message in (
+            (check.http.client.RemoteDisconnected("closed"), "GitHub unreachable: acceptance"),
+            (TimeoutError("timed out"), "GitHub unreachable: acceptance"),
+            (
+                check.urllib.error.HTTPError(
+                    artifact["archive_download_url"], 404, "gone", {}, None
+                ),
+                "GitHub evidence unavailable: 404",
+            ),
+        ):
+            with (
+                self.subTest(error=repr(error)),
+                patch.dict(os.environ, self.env),
+                patch.object(check, "github", side_effect=api),
+                patch.object(check.urllib.request, "urlopen", side_effect=error),
+                patch.object(policy.time, "sleep"),
+                redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                check.fetch_acceptance(ROOT)
 
     def test_acceptance_fetch_follows_redirect_without_token(self):
         # The artifact API redirects to pre-signed storage, which refuses an Authorization header (401).

@@ -114,6 +114,7 @@ mod sem;
 mod seq;
 mod shm;
 mod shmem_account;
+mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;
 mod sockets;

@@ -5564,7 +5564,7 @@ mod shm {
             }
         }
         for path in [
-            &b"/proc/net/snmp"[..],
+            &b"/proc/net/netstat"[..],
             b"/proc/net/dev",
             b"/proc/self/net/unix",
         ] {
@@ -5577,7 +5577,7 @@ mod shm {
             assert!(dev.starts_with("Inter-|   Receive"), "{dev}");
             let unix = read_proc(&mut k, &mut t, &m, &format!("/proc/{directory}/unix"));
             assert!(unix.starts_with("Num       RefCount"), "{unix}");
-            for name in ["snmp", "udplite", "stat/arp_cache"] {
+            for name in ["netstat", "udplite", "stat/arp_cache"] {
                 m.write(
                     GuestAddr(PATH),
                     format!("/proc/{directory}/{name}\0").as_bytes(),
@@ -5629,12 +5629,14 @@ mod shm {
                 "icmp",
                 "igmp",
                 "raw6",
+                "snmp",
                 "tcp6",
                 "udp6",
                 "unix",
                 "icmp6",
                 "igmp6",
                 "route",
+                "snmp6",
                 "packet",
                 "netlink",
                 "anycast6",

@@ -5308,8 +5308,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - `protocols`（`proto_seq_show`）は、Linux v7.0 と同じ形で、ここで作るソケットのプロトコル（TCP、UDP、
     TCPv6、UDPv6、UNIX、UNIX-STREAM、NETLINK、MCTP）を、メソッドと、それぞれの名前空間のソケットのうち
     使われているものの数（`sock_prot_inuse_get`）とともに並べます。TCP と UDP は `sockstat` と同じく表にある
-    もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX）、netlink はプロセスが作ったすべて、
-    MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
+    もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
+    プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
+  - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
+    示し、そのうち UDP のもの（`Udp` と `Udp6`）を数えます。送ったデータグラム（`OutDatagrams`）、のぞき見
+    ではなく読んだもの（`InDatagrams`）、どのソケットも持たないポートに送られたもの（`NoPorts`）、いっぱいの
+    受信バッファー（`RcvbufErrors` と `InErrors`）やソケットのフィルター（`InErrors`）で捨てられたもの、
+    どのソケットも受け取らないブロードキャストやグループへのもの（`IgnoredMulti`）を、それぞれデータグラム
+    自身の IP のバージョンのカウンターで数えます。IPv6 のソケットが IPv4 にマップされたアドレスへ送るものは
+    `Udp` で数えます。`Ip` には名前空間の `forwarding` と `ip_default_ttl` が、`Tcp` には `tcp_mib_init` が
+    設定する定数があります。足りないものは [制限](./limitations) にあります。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの

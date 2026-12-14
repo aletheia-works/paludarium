@@ -1418,9 +1418,10 @@ static void sockstat_show(const char *label, int print, int *tcp_inuse, int *tim
    each protocol of the sockets made here its name, sockets in use, memory
    pressure and methods. Its size, largest header, memory and module depend
    on how the kernel was built, the machine's other sockets and which modules
-   it has loaded, so a line is printed only if they are there. The other protocols
-   Linux has (raw, ping, packet, those of modules) are left out, and so is
-   the order, which is that of their registering. */
+   it has loaded, so they are only read: a line is printed only where sscanf
+   finds all 8 fields. The other protocols Linux has (raw, ping, packet,
+   those of modules) are left out, and so is the order, which is that of
+   their registering. */
 static void protocols_show(const char *label) {
     static const char *const names[] = {"TCP", "UDP", "TCPv6", "UDPv6", "UNIX", "UNIX-STREAM", "NETLINK", "MCTP"};
     char text[16384] = {0};
@@ -1443,6 +1444,73 @@ static void protocols_show(const char *label) {
             printf("%s: %s sockets=%d press=%s slab=%s methods=%s\n", label, name, sockets, press, slab, line + rest);
         }
     }
+}
+/* The snmp case: a read of `fd` with `flags`, after waiting up to a second
+   for a datagram, as Linux may hand one sent on the loopback to its socket
+   after sendto returns (in ksoftirqd); one that never comes is EAGAIN,
+   not a hang. */
+static long snmp_recv(int fd, char *buf, size_t len, int flags) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    poll(&p, 1, 1000);
+    return recv(fd, buf, len, flags | MSG_DONTWAIT);
+}
+/* The snmp case: writes `value` to the namespace's
+   net.ipv4.conf.all.forwarding, which a new namespace copies from the
+   first one (the test runner's own on Linux): whether that failed. */
+static int snmp_forward(const char *value) {
+    int fd = open("/proc/sys/net/ipv4/conf/all/forwarding", O_WRONLY | O_CLOEXEC);
+    int failed = fd < 0 || write(fd, value, strlen(value)) != (ssize_t)strlen(value);
+    if (fd >= 0) close(fd);
+    return failed;
+}
+/* The snmp case: /proc/net/snmp and snmp6 under `label`. Of snmp, every
+   heading line but IcmpMsg's, which shows only the ICMP types that have
+   counts; of the values, Ip's forwarding and default TTL, which come first,
+   all of Udp and UdpLite, and how many Tcp has. The other values of Ip and
+   Icmp count packets, and those of Tcp connections and segments, which are
+   not counted here yet (see the limitations). Of snmp6, the
+   name of every line but those of ICMPv6 types by number, and the lines of
+   Udp6 and UdpLite6 whole. */
+static void snmp_show(const char *label) {
+    char text[16384] = {0};
+    FILE *f = fopen("/proc/net/snmp", "r");
+    if (f) {
+        if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
+        fclose(f);
+    }
+    int pair = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"), pair ^= 1) {
+        if (!strncmp(line, "IcmpMsg:", 8)) continue;
+        if (!pair) {
+            printf("%s: %s\n", label, line);
+        } else if (!strncmp(line, "Ip:", 3)) {
+            int forwarding = 0, ttl = 0;
+            sscanf(line, "Ip: %d %d", &forwarding, &ttl);
+            printf("%s: Ip: forwarding=%d ttl=%d\n", label, forwarding, ttl);
+        } else if (!strncmp(line, "Tcp:", 4)) {
+            int values = 0;
+            for (char *c = line; *c; c++) values += *c == ' ';
+            printf("%s: Tcp: values=%d\n", label, values);
+        } else if (strncmp(line, "Icmp:", 5)) {
+            printf("%s: %s\n", label, line);
+        }
+    }
+    memset(text, 0, sizeof text);
+    f = fopen("/proc/net/snmp6", "r");
+    if (f) {
+        if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
+        fclose(f);
+    }
+    printf("%s: snmp6:", label);
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        if (!strncmp(line, "Icmp6InType", 11) || !strncmp(line, "Icmp6OutType", 12)) continue;
+        if (!strncmp(line, "Udp6", 4) || !strncmp(line, "UdpLite6", 8)) {
+            printf("\n%s: %s", label, line);
+        } else {
+            printf(" %.*s", (int)strcspn(line, " \t"), line);
+        }
+    }
+    printf("\n");
 }
 /* The netlink case: NETLINK_ROUTE's layouts, written out, as musl-gcc has
    no kernel headers. */
@@ -52147,7 +52215,8 @@ int main(int argc, char **argv) {
             printf("made: pairs=%d netlink=%d tcp6=%d bound=%d\n", pairs, netlink >= 0, unbound6 >= 0, bound);
             protocols_show("made");
             /* Both ends: an AF_UNIX socket stays in use on Linux until the
-               other end of its pair lets go of it too. */
+               other end of its pair lets go of it too. The seqpacket pair
+               stays open, so that UNIX counts some. */
             close(streams[0]);
             close(streams[1]);
             close(datagrams[0]);
@@ -52156,6 +52225,97 @@ int main(int argc, char **argv) {
             close(udp6);
             close(listener);
             protocols_show("closed");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
+    if (!strcmp(mode, "snmp")) {
+        /* /proc/net/snmp and snmp6 of a new network namespace, as Linux v7.0
+           prints them: its UDP datagrams sent, read (not peeked), sent to no
+           port, dropped by a full receive buffer or a filter, and broadcast
+           to no socket, each in the counters of its own IP version, an IPv6
+           socket's to an IPv4-mapped address in IPv4's. IPv4 forwarding,
+           which the namespace copies from the test runner's, is set off
+           before the first look and on before the second. */
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int u = socket(AF_INET, SOCK_DGRAM, 0);
+            printf("lo-up=%ld\n", netns_lo(u, SIOCSIFFLAGS, "lo", IFF_UP));
+            long failed = snmp_forward("0\n") ? 1L << 20 : 0;
+            snmp_show("empty");
+            struct sockaddr_in at = netns_v4("127.0.0.1", 0);
+            socklen_t len = sizeof at;
+            int to = socket(AF_INET, SOCK_DGRAM, 0), from = socket(AF_INET, SOCK_DGRAM, 0);
+            failed |= (bind(to, (void *)&at, sizeof at) | getsockname(to, (void *)&at, &len)) ? 1 : 0;
+            char buf[4000] = {0};
+            /* Two read, one peeked first. */
+            for (int i = 0; i < 2; i++) failed |= (sendto(from, buf, 10, 0, (void *)&at, sizeof at) != 10) ? 1L << 1 : 0;
+            failed |= (snmp_recv(to, buf, sizeof buf, MSG_PEEK) != 10) ? 1L << 2 : 0;
+            failed |= (snmp_recv(to, buf, sizeof buf, 0) != 10) ? 1L << 3 : 0;
+            failed |= (snmp_recv(to, buf, sizeof buf, 0) != 10) ? 1L << 4 : 0;
+            /* To a port nobody has. */
+            struct sockaddr_in nobody = netns_v4("127.0.0.1", 9);
+            failed |= (sendto(from, buf, 10, 0, (void *)&nobody, sizeof nobody) != 10) ? 1L << 5 : 0;
+            /* The smallest receive buffer takes one, while it is empty. */
+            int one = 1;
+            failed |= (setsockopt(to, SOL_SOCKET, SO_RCVBUF, &one, sizeof one)) ? 1L << 6 : 0;
+            for (int i = 0; i < 2; i++) failed |= (sendto(from, buf, sizeof buf, 0, (void *)&at, sizeof at) != sizeof buf) ? 1L << 7 : 0;
+            failed |= (snmp_recv(to, buf, sizeof buf, 0) != sizeof buf) ? 1L << 8 : 0;
+            /* A filter that keeps nothing drops it, on a socket of its own,
+               closed after it, rather than detached. */
+            struct sockaddr_in at_sieve = netns_v4("127.0.0.1", 0);
+            socklen_t len_sieve = sizeof at_sieve;
+            int sieve = socket(AF_INET, SOCK_DGRAM, 0);
+            failed |= (bind(sieve, (void *)&at_sieve, sizeof at_sieve) | getsockname(sieve, (void *)&at_sieve, &len_sieve)) ? 1L << 11 : 0;
+            struct {
+                unsigned short code;
+                unsigned char jt, jf;
+                unsigned k;
+            } none[] = {{0x06, 0, 0, 0}};
+            struct {
+                unsigned short len;
+                void *filter;
+            } program = {1, none};
+            failed |= (setsockopt(sieve, SOL_SOCKET, 26 /* SO_ATTACH_FILTER */, &program, sizeof program)) ? 1L << 9 : 0;
+            failed |= (sendto(from, buf, 10, 0, (void *)&at_sieve, sizeof at_sieve) != 10) ? 1L << 10 : 0;
+            close(sieve);
+            /* A broadcast on the loopback that no socket takes. */
+            failed |= (setsockopt(from, SOL_SOCKET, SO_BROADCAST, &one, sizeof one)) ? 1L << 12 : 0;
+            struct sockaddr_in all = netns_v4("127.255.255.255", 9);
+            failed |= (sendto(from, buf, 10, 0, (void *)&all, sizeof all) != 10) ? 1L << 13 : 0;
+            /* IPv6, and an IPv6 socket's to an IPv4-mapped address. */
+            struct sockaddr_in6 at6 = {.sin6_family = AF_INET6, .sin6_addr.s6_addr[15] = 1};
+            socklen_t len6 = sizeof at6;
+            int to6 = socket(AF_INET6, SOCK_DGRAM, 0), from6 = socket(AF_INET6, SOCK_DGRAM, 0);
+            failed |= (bind(to6, (void *)&at6, sizeof at6) | getsockname(to6, (void *)&at6, &len6)) ? 1L << 14 : 0;
+            failed |= (sendto(from6, buf, 10, 0, (void *)&at6, sizeof at6) != 10) ? 1L << 15 : 0;
+            failed |= (snmp_recv(to6, buf, sizeof buf, 0) != 10) ? 1L << 16 : 0;
+            struct sockaddr_in6 nobody6 = at6;
+            nobody6.sin6_port = htons(9);
+            failed |= (sendto(from6, buf, 10, 0, (void *)&nobody6, sizeof nobody6) != 10) ? 1L << 17 : 0;
+            struct sockaddr_in6 mapped = {.sin6_family = AF_INET6, .sin6_port = at.sin_port};
+            mapped.sin6_addr.s6_addr[10] = mapped.sin6_addr.s6_addr[11] = 0xff;
+            memcpy(&mapped.sin6_addr.s6_addr[12], &at.sin_addr, 4);
+            failed |= (sendto(from6, buf, 10, 0, (void *)&mapped, sizeof mapped) != 10) ? 1L << 18 : 0;
+            failed |= (snmp_recv(to, buf, sizeof buf, 0) != 10) ? 1L << 19 : 0;
+            /* Forwarding on, so that both of Ip's values show. */
+            failed |= snmp_forward("1\n") ? 1L << 21 : 0;
+            /* The steps that went wrong, a bit each: 0 bind, 1 send two,
+               2 peek, 3 and 4 read them, 5 send to no port, 6 SO_RCVBUF,
+               7 send two large, 8 read the one kept, 9 attach the filter,
+               10 send through it, 11 bind the filtered socket, 12
+               SO_BROADCAST, 13 send the broadcast, 14 bind IPv6, 15 send
+               IPv6, 16 read it, 17 send IPv6 to no port, 18 send to the
+               IPv4-mapped address, 19 read that, 20 forwarding off at the
+               start, 21 forwarding on at the end. */
+            printf("sent: failed=%#lx\n", failed);
+            snmp_show("sent");
             fflush(stdout);
             _exit(0);
         }

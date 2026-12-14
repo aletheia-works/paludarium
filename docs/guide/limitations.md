@@ -204,8 +204,9 @@ verified.
   timers, nor a TCP segment.
 - **`/proc/net`, in part**: it has `anycast6`, `arp`, `dev`, `dev_mcast`,
   `if_inet6`, `igmp`, `igmp6`, `ipv6_route`, `mcfilter`, `mcfilter6`,
-  `protocols`, `route`, `sockstat`, `sockstat6` and those of the sockets (see [features](./features))
-  alone; `snmp` and the rest are `ENOENT`. Of `sockstat`, TCP's `alloc` counts
+  `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6` and those
+  of the sockets (see [features](./features)) alone; `netstat` and the rest
+  are `ENOENT`. Of `sockstat`, TCP's `alloc` counts
   the namespace's TCP sockets, where Linux counts the machine's; TCP's
   `orphan` and `mem`, UDP's `mem`, and the `UDPLITE`, `RAW` and `FRAG` lines,
   and those of `sockstat6`, are 0: no socket here is orphaned while it
@@ -222,7 +223,14 @@ verified.
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
-  it is closed.
+  it is closed. Of `snmp` and `snmp6`, only UDP's counters count, and the
+  rest are 0: IP's and ICMP's packets (so no `IcmpMsg` line, nor ICMPv6
+  type by number, shows); TCP's opens, resets, connections and segments,
+  which stay 0 until a later change counts them;
+  UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
+  never runs out of buffer and no datagram is corrupted or runs out of
+  memory; and the `UdpLite` and `UdpLite6` lines, which Linux master no
+  longer has.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT` and there is no `/proc/net/udplite`, where Linux v7.0
   has both. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so

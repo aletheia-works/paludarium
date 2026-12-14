@@ -24,12 +24,14 @@ pub(crate) enum File {
     Icmp,
     Igmp,
     Raw6,
+    Snmp,
     Tcp6,
     Udp6,
     Unix,
     Icmp6,
     Igmp6,
     Route,
+    Snmp6,
     Packet,
     Netlink,
     Anycast6,
@@ -52,7 +54,7 @@ pub(crate) struct Source {
 impl File {
     /// The files, in the order Linux's `proc_readdir_de` lists them: by the
     /// length of their names, then by name.
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::Arp,
         Self::Dev,
         Self::Raw,
@@ -61,12 +63,14 @@ impl File {
         Self::Icmp,
         Self::Igmp,
         Self::Raw6,
+        Self::Snmp,
         Self::Tcp6,
         Self::Udp6,
         Self::Unix,
         Self::Icmp6,
         Self::Igmp6,
         Self::Route,
+        Self::Snmp6,
         Self::Packet,
         Self::Netlink,
         Self::Anycast6,
@@ -89,12 +93,14 @@ impl File {
             Self::Icmp => b"icmp",
             Self::Igmp => b"igmp",
             Self::Raw6 => b"raw6",
+            Self::Snmp => b"snmp",
             Self::Tcp6 => b"tcp6",
             Self::Udp6 => b"udp6",
             Self::Unix => b"unix",
             Self::Icmp6 => b"icmp6",
             Self::Igmp6 => b"igmp6",
             Self::Route => b"route",
+            Self::Snmp6 => b"snmp6",
             Self::Packet => b"packet",
             Self::Netlink => b"netlink",
             Self::Anycast6 => b"anycast6",
@@ -153,10 +159,26 @@ impl File {
             Self::Sockstat => sockstat(source, now, false),
             Self::Sockstat6 => sockstat(source, now, true),
             Self::Protocols => protocols(source, now),
+            Self::Snmp => snmp(network),
+            Self::Snmp6 => match network {
+                Some(network) => crate::snmp::snmp6(&network.mib),
+                None => crate::snmp::snmp6(&crate::snmp::Mib::default()),
+            },
             Self::Ipv6Route => ipv6_route(network, now),
         }
         .into_bytes()
     }
+}
+
+/// `/proc/net/snmp` of `network`, with its IPv4 `all` `forwarding` and
+/// `ip_default_ttl`; of none, as a new namespace's.
+fn snmp(network: Option<&Network>) -> String {
+    let Some(network) = network else {
+        return crate::snmp::snmp(&crate::snmp::Mib::default(), false, 64);
+    };
+    let forwarding = network.devices().all4.forwarding != 0;
+    let default_ttl = network.addresses().default_ttl4;
+    crate::snmp::snmp(&network.mib, forwarding, default_ttl)
 }
 
 /// The name of the device `index`, if there is one.
@@ -1077,7 +1099,70 @@ mod tests {
         for file in File::ALL {
             assert_eq!(File::named(file.name()), Some(file));
         }
-        assert_eq!(File::named(b"snmp"), None);
+        assert_eq!(File::named(b"netstat"), None);
+    }
+
+    #[test]
+    fn snmp_shows_the_namespace_s_counters_as_linux_v7_0_does() {
+        use crate::snmp::Udp;
+        let network = Network::isolated(crate::users::first());
+        network.mib.udp(false, Udp::OutDatagrams);
+        network.mib.udp(false, Udp::OutDatagrams);
+        network.mib.udp(false, Udp::NoPorts);
+        network.mib.udp(true, Udp::InDatagrams);
+        network.mib.udp(true, Udp::IgnoredMulti);
+        let snmp = text(File::Snmp, network);
+        let lines: Vec<&str> = snmp.lines().collect();
+        assert_eq!(lines.len(), 10);
+        assert_eq!(
+            lines[0],
+            "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams \
+             InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes \
+             ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates \
+             OutTransmits"
+        );
+        assert_eq!(lines[1], format!("Ip: 2 64{}", " 0".repeat(18)));
+        assert_eq!(
+            lines[2],
+            "Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs \
+             InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps \
+             InAddrMasks InAddrMaskReps OutMsgs OutErrors OutRateLimitGlobal \
+             OutRateLimitHost OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs \
+             OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks \
+             OutAddrMaskReps"
+        );
+        assert_eq!(lines[3], format!("Icmp:{}", " 0".repeat(29)));
+        assert_eq!(
+            lines[4],
+            "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails \
+             EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors"
+        );
+        assert_eq!(lines[5], format!("Tcp: 1 200 120000 -1{}", " 0".repeat(11)));
+        let udp = "InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors \
+                   InCsumErrors IgnoredMulti MemErrors";
+        assert_eq!(lines[6], format!("Udp: {udp}"));
+        assert_eq!(lines[7], "Udp: 0 1 0 2 0 0 0 0 0");
+        assert_eq!(lines[8], format!("UdpLite: {udp}"));
+        assert_eq!(lines[9], "UdpLite: 0 0 0 0 0 0 0 0 0");
+        assert!(snmp.ends_with('\n'));
+
+        let network = Network::isolated(crate::users::first());
+        network.mib.udp(true, Udp::InDatagrams);
+        network.mib.udp(true, Udp::IgnoredMulti);
+        let snmp6 = text(File::Snmp6, network);
+        let lines: Vec<&str> = snmp6.lines().collect();
+        // 33 of IPv6, 6 of ICMPv6 and 30 of its named types, 9 of UDP and 8
+        // of UDP-Lite.
+        assert_eq!(lines.len(), 33 + 6 + 30 + 9 + 8);
+        assert_eq!(lines[0], "Ip6InReceives                   \t0");
+        assert_eq!(lines[32], "Ip6OutTransmits                 \t0");
+        assert_eq!(lines[33], "Icmp6InMsgs                     \t0");
+        assert_eq!(lines[39], "Icmp6InDestUnreachs             \t0");
+        assert_eq!(lines[54], "Icmp6OutDestUnreachs            \t0");
+        assert_eq!(lines[69], "Udp6InDatagrams                 \t1");
+        assert_eq!(lines[76], "Udp6IgnoredMulti                \t1");
+        assert_eq!(lines[78], "UdpLite6InDatagrams             \t0");
+        assert_eq!(lines[85], "UdpLite6MemErrors               \t0");
     }
 
     #[test]

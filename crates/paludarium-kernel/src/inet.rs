@@ -406,6 +406,8 @@ pub(crate) struct Network {
     /// What its TCP connections ended with, for the next ones between the
     /// same addresses ([`crate::tcp_metrics`]).
     pub(crate) tcp_metrics: Arc<crate::tcp_metrics::Metrics>,
+    /// Its counters of `/proc/net/snmp` and `snmp6` ([`crate::snmp`]).
+    pub(crate) mib: crate::snmp::Mib,
 }
 /// The flags `SIOCGIFFLAGS` gives the loopback: `IFF_LOOPBACK`, with
 /// `IFF_UP` and `IFF_RUNNING` while it is up.
@@ -456,6 +458,7 @@ impl Network {
             owner: None,
             proc_owner: (0, 0),
             tcp_metrics: Arc::default(),
+            mib: crate::snmp::Mib::default(),
         }
     }
     /// A new network namespace's network: only a loopback, down and without
@@ -1643,6 +1646,10 @@ impl Network {
             let dif = dif.unsigned_abs();
             let mut found = network.ports(true).broadcast_receivers(to, from, dif);
             found.retain(|socket| socket.takes_cast(from.ip(), to.ip(), dif));
+            if found.is_empty() {
+                let v6 = plain(to.ip()).is_ipv6();
+                network.mib.udp(v6, crate::snmp::Udp::IgnoredMulti);
+            }
             found
         };
         let mut receivers = Vec::new();
@@ -1877,6 +1884,9 @@ impl Network {
         let peer_index = self.peer_index(index);
         self.count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
         let receiver = there.ports(true).receiver(to, from, peer_index);
+        if receiver.is_none() {
+            there.mib.udp(v6, crate::snmp::Udp::NoPorts);
+        }
         // ICMP's port unreachable comes back, where answers come, through
         // the peer's neighbour of `from`, out through the end its route
         // takes, routed with the datagram it tells of
@@ -4771,6 +4781,24 @@ impl InetSocket {
         ids: (u32, u32),
         control: &[u8],
     ) -> Result<usize, Errno> {
+        let v6 = to
+            .or_else(|| self.lock().peer)
+            .map(|to| plain(to.ip()).is_ipv6());
+        let sent = self.send_datagram_out(bytes, to, ids, control)?;
+        // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
+        if let Some(v6) = v6 {
+            self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
+        }
+        Ok(sent)
+    }
+    /// Sends a datagram ([`Self::send_datagram`]), uncounted.
+    fn send_datagram_out(
+        &self,
+        bytes: &[u8],
+        to: Option<SocketAddr>,
+        ids: (u32, u32),
+        control: &[u8],
+    ) -> Result<usize, Errno> {
         let options = *self.options();
         let mut s = self.lock();
         let connected = to.is_none();
@@ -5012,8 +5040,11 @@ impl InetSocket {
                 }
                 let from = SocketAddr::new(plain(from.ip()), from.port());
                 let lo = crate::netdev::LOOPBACK_OIF;
-                if let Some(receiver) = self.ports().receiver(plain_to, from, lo) {
-                    receiver.deliver_on(from, bytes, lo, &sent, arrival::Way::Loopback);
+                match self.ports().receiver(plain_to, from, lo) {
+                    Some(receiver) => {
+                        receiver.deliver_on(from, bytes, lo, &sent, arrival::Way::Loopback);
+                    }
+                    None => self.network.mib.udp(v6, crate::snmp::Udp::NoPorts),
                 }
                 return Ok(bytes.len());
             }
@@ -5092,6 +5123,7 @@ impl InetSocket {
             }
             // A nested namespace has no stub.
             if dest.port() != DNS || self.network.isolated {
+                self.network.mib.udp(v6, crate::snmp::Udp::NoPorts);
                 // The loopback answers with ICMP's port unreachable, which
                 // goes back out through it, and which only a socket
                 // connected there, or asking for errors, learns of
@@ -5194,9 +5226,11 @@ impl InetSocket {
             device: iif,
             answering,
         };
+        let v6 = plain(from.ip()).is_ipv6();
         let mut s = self.lock();
         let Some(kept) = kept else {
             s.drops = s.drops.wrapping_add(1);
+            self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
             return;
         };
         // `SO_RCVBUF` stays under half of `INT_MAX` without
@@ -5204,6 +5238,9 @@ impl InetSocket {
         // clause drops for now.
         if s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize) {
             s.drops = s.drops.wrapping_add(1);
+            // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
+            self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
+            self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
             return;
         }
         let seq = s.received;
@@ -5387,6 +5424,9 @@ impl InetSocket {
             } else {
                 take(&mut s, receive_buffer);
             }
+            // `udp_recvmsg`'s `InDatagrams`, of the datagram's IP version.
+            let v6 = plain(from.ip()).is_ipv6();
+            self.network.mib.udp(v6, crate::snmp::Udp::InDatagrams);
         }
         let n = buf.len().min(bytes.len());
         buf[..n].copy_from_slice(&bytes[..n]);

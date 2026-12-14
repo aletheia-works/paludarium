@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: read
+      # Dispatching the quality runs, and rerunning their jobs no runner took.
       actions: write
       # The annotations that tell a job no runner took (scripts/ci-rerun.py).
       checks: read

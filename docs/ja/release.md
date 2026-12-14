@@ -42,6 +42,13 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    次の release PR はタグより後のコミットしか数えないため、ここで書き足さないと、
    どのリリースノートにも載りません。
 
+runner が取らなかった job（GitHub の「was not acquired by Runner」の注記つきで、ステップを
+1 つも動かさずに取り消されたもの）だけで落ちた run は、その失敗した job が 2 回まで自動で
+再実行され、証拠はいちばん新しい attempt で判断します。`ci.yml` の push の run と、人が起動した
+`quality.yml` か `macos-quality.yml` の run は `rerun-unacquired.yml` が、ほかの run は証拠
+（`scripts/release/evidence.py`）が自分で再実行します。GitHub は、証拠のトークンが起動した
+run には `workflow_run` を起こさないためです。
+
 確かめの job がエミュレーターと関係のない理由（ブラウザーがページを読み込めなかった、
 runner がなかったなど）で失敗したら、同じ run の中でその job を再実行します。そのあと、
 release-acceptance がもう動いていればその失敗した job を、最後に Publish の run の失敗した

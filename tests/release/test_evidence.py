@@ -22,6 +22,8 @@ import policy  # noqa: E402
 
 HEAD = "a" * 40
 OTHER = "c" * 40
+# Who merged to main, or dispatched a run by hand.
+PERSON = "a-maintainer"
 VERSION = policy.inventory(ROOT)["version"]
 
 
@@ -36,10 +38,12 @@ class FakeGitHub:
         # moves to its next attempt each time it is looked at again.
         self.attempts = {}
         self.notes = {}
+        # Run id -> the reruns of its failed jobs asked through the API.
+        self.reruns = {}
         self.ids = itertools.count(1)
         self.add("ci.yml", "push")
 
-    def add(self, workflow, event, head=HEAD, status="queued"):
+    def add(self, workflow, event, head=HEAD, status="queued", actor=PERSON):
         run = dict(
             id=next(self.ids),
             path=".github/workflows/" + workflow,
@@ -49,6 +53,7 @@ class FakeGitHub:
             status=status,
             conclusion=None,
             run_attempt=1,
+            actor=dict(login=actor),
             repository=dict(full_name=policy.REPOSITORY),
             head_repository=dict(full_name=policy.REPOSITORY),
         )
@@ -90,7 +95,16 @@ class FakeGitHub:
         if match:
             run = next(r for r in self.runs if r["id"] == int(match[1]))
             plan = self.plan(run)
-            if run["status"] == "completed" and run["run_attempt"] < len(plan):
+            # rerun-unacquired.yml reruns a run a person started by itself;
+            # one the GITHUB_TOKEN started only when the API was asked to.
+            if (
+                run["status"] == "completed"
+                and run["run_attempt"] < len(plan)
+                and (
+                    run["actor"]["login"] != E.TOKEN_ACTOR
+                    or self.reruns.get(run["id"], 0) >= run["run_attempt"]
+                )
+            ):
                 run["run_attempt"] += 1
             run.update(status="completed", conclusion=plan[run["run_attempt"] - 1][0])
             return dict(run)
@@ -113,8 +127,20 @@ class FakeGitHub:
 
     def post(self, route, body):
         self.posts.append((route, body))
+        rerun = re.fullmatch(r"actions/runs/(\d+)/rerun-failed-jobs", route)
+        if rerun:
+            run = next(r for r in self.runs if r["id"] == int(rerun[1]))
+            assert run["status"] == "completed", "rerun of a run in progress"
+            self.reruns[run["id"]] = self.reruns.get(run["id"], 0) + 1
+            return
         workflow = re.fullmatch(r"actions/workflows/([^/]+)/dispatches", route)[1]
-        self.add(workflow, "workflow_dispatch", head=self.main)
+        self.add(workflow, "workflow_dispatch", head=self.main, actor=E.TOKEN_ACTOR)
+
+    def dispatches(self):
+        return [p for p in self.posts if p[0].endswith("/dispatches")]
+
+    def rerun_posts(self):
+        return [p for p in self.posts if p[0].endswith("/rerun-failed-jobs")]
 
 
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
@@ -301,8 +327,12 @@ class Evidence(unittest.TestCase):
         )
         self.assertEqual(len(api.posts), 3)
 
-    def test_jobs_no_runner_took_wait_for_the_rerun_and_the_latest_attempt_counts(self):
-        for workflow in ("ci.yml", "quality.yml", "macos-quality.yml"):
+    # GitHub starts no workflow_run for a run the GITHUB_TOKEN started, as
+    # the evidence's dispatches are (Publish run 49308895635 waited 15 minutes
+    # for a rerun of its Full quality run that never came): the evidence
+    # reruns those itself.
+    def test_dispatched_runs_without_a_runner_are_rerun_here_and_the_latest_counts(self):
+        for workflow in (*E.QUALITY, E.PRODUCER):
             with self.subTest(workflow):
                 api = FakeGitHub()
                 api.notes = {"901": [NOT_ACQUIRED]}
@@ -313,10 +343,62 @@ class Evidence(unittest.TestCase):
                 ]
                 with redirect_stderr(io.StringIO()) as log:
                     self.assertEqual(produce(api)["ready"], "true")
-                self.assertEqual(len(api.posts), 4)
-                self.assertIn("no runner took it", log.getvalue())
+                self.assertEqual(len(api.dispatches()), 4)
                 run = next(r for r in api.runs if r["path"].endswith("/" + workflow))
                 self.assertEqual(run["run_attempt"], 3)
+                self.assertEqual(
+                    api.rerun_posts(),
+                    [(f"actions/runs/{run['id']:d}/rerun-failed-jobs", {})] * 2,
+                )
+                self.assertIn("no runner took it", log.getvalue())
+                self.assertIn("rerun-unacquired.yml does not follow it", log.getvalue())
+
+    # The CI push run, and a run of a followed workflow a person dispatched:
+    # rerun-unacquired.yml reruns them, so the evidence only waits, and never
+    # reruns them a second time.
+    def test_runs_rerun_unacquired_follows_are_waited_for_not_rerun_twice(self):
+        for workflow in ("ci.yml", "quality.yml", "macos-quality.yml"):
+            with self.subTest(workflow):
+                api = FakeGitHub()
+                if workflow != "ci.yml":
+                    api.add(workflow, "workflow_dispatch")
+                api.notes = {"901": [NOT_ACQUIRED]}
+                api.attempts[workflow] = [
+                    ("failure", [untaken()]),
+                    ("cancelled", [untaken()]),
+                    ("success", []),
+                ]
+                with redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(produce(api)["ready"], "true")
+                self.assertEqual(api.rerun_posts(), [])
+                self.assertEqual(len(api.dispatches()), 4 if workflow == "ci.yml" else 3)
+                run = next(r for r in api.runs if r["path"].endswith("/" + workflow))
+                self.assertEqual(run["run_attempt"], 3)
+                self.assertNotIn("rerunning here", log.getvalue())
+
+    # A workflow rerun-unacquired.yml does not follow, dispatched by a person.
+    def test_a_person_dispatched_run_no_workflow_follows_is_rerun_here(self):
+        api = FakeGitHub()
+        own = api.add("release-check.yml", "workflow_dispatch")
+        api.notes = {"901": [NOT_ACQUIRED]}
+        api.attempts["release-check.yml"] = [("failure", [untaken()]), ("success", [])]
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(produce(api)["ready"], "true")
+        self.assertEqual(api.rerun_posts(), [(f"actions/runs/{own['id']:d}/rerun-failed-jobs", {})])
+
+    def test_followed_is_the_workflow_and_who_started_the_first_attempt(self):
+        waiter = E.Waiter(None, HEAD)
+
+        def run(workflow, actor):
+            return dict(path=".github/workflows/" + workflow, actor=dict(login=actor))
+
+        self.assertTrue(waiter.followed(run("ci.yml", PERSON)))
+        self.assertTrue(waiter.followed(run("quality.yml", "aletheia-works-bot[bot]")))
+        self.assertFalse(waiter.followed(run("quality.yml", E.TOKEN_ACTOR)))
+        self.assertFalse(waiter.followed(run("ci.yml", E.TOKEN_ACTOR)))
+        self.assertFalse(waiter.followed(run("release-check.yml", PERSON)))
+        self.assertFalse(waiter.followed(run("release-acceptance.yml", PERSON)))
+        self.assertFalse(waiter.followed(dict(path=".github/workflows/quality.yml")))
 
     def test_a_job_that_ran_a_step_fails_at_once_even_beside_one_no_runner_took(self):
         api = FakeGitHub()
@@ -331,6 +413,7 @@ class Evidence(unittest.TestCase):
         ):
             produce(api)
         self.assertEqual(len(api.posts), 3)
+        self.assertEqual(api.rerun_posts(), [])
 
     def test_a_cancelled_job_without_the_annotation_fails_at_once(self):
         api = FakeGitHub()
@@ -340,13 +423,6 @@ class Evidence(unittest.TestCase):
             redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(ValueError, "concluded cancelled; not dispatched again"),
         ):
-            produce(api)
-
-    def test_a_workflow_no_rerun_follows_fails_at_once(self):
-        api = FakeGitHub()
-        api.notes = {"901": [NOT_ACQUIRED]}
-        api.attempts["release-check.yml"] = [("failure", [untaken()]), ("success", [])]
-        with self.assertRaisesRegex(ValueError, "release-check.yml: run 4 concluded failure"):
             produce(api)
 
     def test_the_third_attempt_without_a_runner_is_the_last(self):
@@ -359,6 +435,8 @@ class Evidence(unittest.TestCase):
         ):
             produce(api)
         self.assertIn("already rerun 2 times", log.getvalue())
+        self.assertEqual(len(api.rerun_posts()), 2)
+        self.assertEqual(next(r for r in api.runs if r["id"] == 3)["run_attempt"], 3)
 
     def test_a_run_a_later_run_replaced_fails_at_once(self):
         api = FakeGitHub()
@@ -374,14 +452,18 @@ class Evidence(unittest.TestCase):
         self.assertIn("a later run of this branch exists", log.getvalue())
 
     def test_a_rerun_that_never_comes_is_refused(self):
-        api = FakeGitHub()
-        api.notes = {"901": [NOT_ACQUIRED]}
-        api.attempts["quality.yml"] = [("failure", [untaken()])]
-        with (
-            redirect_stderr(io.StringIO()),
-            self.assertRaisesRegex(ValueError, "attempt 1 was not rerun"),
-        ):
-            produce(api)
+        for workflow in ("ci.yml", "quality.yml"):
+            with self.subTest(workflow):
+                api = FakeGitHub()
+                api.notes = {"901": [NOT_ACQUIRED]}
+                api.attempts[workflow] = [("failure", [untaken()])]
+                with (
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaisesRegex(ValueError, "attempt 1 was not rerun"),
+                ):
+                    produce(api)
+                # Asked once for the dispatched run, never for the CI run.
+                self.assertEqual(len(api.rerun_posts()), int(workflow != "ci.yml"))
 
     def test_run_that_never_appears_is_refused(self):
         api = FakeGitHub()

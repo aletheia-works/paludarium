@@ -359,9 +359,13 @@ fuzz` (but for CI's `ci-ok`), `rerun-unacquired.yml` reruns the failed jobs
 with `gh run rerun --failed`, at most twice per run, and not when a later
 run of the branch replaced it. A job that ran a step and failed is never
 rerun, and then nothing is. Its log says why each run was or was not rerun;
-`scripts/ci-rerun.py --self-test` checks the decision. The release evidence
-(`scripts/release/evidence.py`) makes the same decision on the quality runs
-it waits for, and waits for that rerun instead of failing.
+`scripts/ci-rerun.py --self-test` checks the decision. GitHub starts no
+`workflow_run` for a run the `GITHUB_TOKEN` started, so the workflow never
+sees the quality runs the release evidence (`scripts/release/evidence.py`)
+dispatches. The evidence makes the same decision on every run it waits for:
+it waits for the workflow's rerun of a run the workflow sees, such as the CI
+push run, and reruns the others' failed jobs itself, so no run is rerun
+twice.
 
 So do not rerun such jobs of those runs by hand: the workflow starts as soon
 as the run completes. It watches only those three, not `Publish`,

@@ -21277,6 +21277,25 @@ mod mapping_names {
         assert_eq!(f.ret(80, &[top]), 0);
         assert_eq!(getcwd(&mut f), b"/top\0");
         assert_eq!(stat(&mut f, b".."), enoent);
+        // A copy of the mount namespace keeps them out of the copy of that
+        // mount (`copy_mnt_ns`); `setns` into the first one makes its root
+        // the working directory and the root (`mntns_install`), on its root
+        // mount, so `..` works again.
+        let ns = path(&f, 15, b"ns/mnt");
+        let ns = f.ret(257, &[own, ns, 0]);
+        assert!(ns < 1 << 32, "{ns:#x}");
+        assert_eq!(f.ret(272, &[0x2_0000]), 0);
+        assert_eq!(getcwd(&mut f), b"/top\0");
+        assert_eq!(stat(&mut f, b".."), enoent);
+        assert_eq!(f.ret(308, &[ns, 0x2_0000]), 0);
+        assert_eq!(getcwd(&mut f), b"/\0");
+        assert_eq!(link(&mut f, own, b"root"), b"/");
+        assert_eq!(link(&mut f, own, b"cwd"), b"/");
+        assert_eq!(stat(&mut f, b"/other/root/top"), 0);
+        assert_eq!(stat(&mut f, b"/other/root/top/.."), 0);
+        assert_eq!(f.ret(80, &[path(&f, 6, b"/other/root/top")]), 0);
+        assert_eq!(getcwd(&mut f), b"/other/root/top\0");
+        assert_eq!(stat(&mut f, b".."), 0);
     }
 
     #[test]

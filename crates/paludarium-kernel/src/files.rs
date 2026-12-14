@@ -7575,12 +7575,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
             };
             let task = held_task(c, &root);
+            // The new root and its cleared mark are seen together, locked
+            // as [`Renaming::apply`] locks them.
+            let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
             c.files.set_root(root)?;
-            c.files
-                .left
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .root = None;
+            left.root = None;
+            drop(left);
             c.files.set_root_task(task);
             Ok(0)
         }

@@ -1647,7 +1647,7 @@ verified.
   for them, whatever the datagram's fragments and the route's MTU: Linux
   quotes only a datagram's first fragment, and of IPv4 no more than a
   route's MTU under 576 bytes lets in, so there what a message from the
-  queue holds and what the error takes of the buffer differ. A message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
+  queue holds and what the error takes of the buffer differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or `IPV6_RECVERR`'s message alone: Linux adds
   its timestamp, and the error packet's own TTL, type of service,
   `in_pktinfo` or IPv6 options where the socket asks for them. Its IPv6
   name's flow information is 0 with `IPV6_FLOWINFO_SEND` too. A

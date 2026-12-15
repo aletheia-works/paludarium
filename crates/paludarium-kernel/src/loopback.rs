@@ -92,6 +92,9 @@ pub(crate) struct Link {
     senders: [Mutex<Sender>; 2],
     /// Where each side's packets go out, for the devices' counters.
     ways: [Option<Way>; 2],
+    /// Each side's network's counters of `/proc/net/snmp`, none once the
+    /// client's socket has gone before its handshake ended.
+    mibs: [Option<Arc<crate::snmp::Mib>>; 2],
     /// When its timers are next to be run, changed with `flows` locked.
     armed: AtomicU64,
     deadlines: Arc<Deadlines>,
@@ -188,15 +191,17 @@ impl Link {
     /// both, the server's first: `client` from `client_local`, `server` from
     /// `server_local`. `host`'s clock times the segments and each side's
     /// end, `deadlines` run the connection's timers, `notify` tells each
-    /// side of an urgent byte, `mtu` is the devices' it goes through, and
-    /// `ways` where each side's packets go ([`Way`]).
+    /// side of an urgent byte, `mtu` is the devices' it goes through, `ways`
+    /// where each side's packets go ([`Way`]), and `mibs` what each side's
+    /// network counts in.
     pub(crate) fn join(
         client: &Arc<Stream>,
         server: &Arc<Stream>,
         (client_local, server_local): (SocketAddr, SocketAddr),
         (host, deadlines): (&Arc<dyn paludarium_host::Host>, &Arc<Deadlines>),
         notify: [Notify; 2],
-        (mtu, names, ways): (usize, Option<Names>, [Option<Way>; 2]),
+        (mtu, names): (usize, Option<Names>),
+        (ways, mibs): ([Option<Way>; 2], [Option<Arc<crate::snmp::Mib>>; 2]),
     ) -> Arc<Self> {
         let now = host.clock(paludarium_host::ClockId::Monotonic).ok();
         let link = Arc::new_cyclic(|this| Self {
@@ -220,6 +225,7 @@ impl Link {
             opens: OnceLock::new(),
             senders: Default::default(),
             ways,
+            mibs,
             armed: AtomicU64::new(NEVER),
             deadlines: Arc::clone(deadlines),
         });
@@ -421,8 +427,8 @@ impl Link {
         self.arm(&mut flows);
         heard
     }
-    /// Counts what each side has sent on its devices ([`Way`]), sets when
-    /// the connection's timers are next to be run, and tells of a request
+    /// Counts what each side has sent on its devices ([`Way`]) and in its
+    /// network, sets when the connection's timers are next to be run, and tells of a request
     /// that has opened or been dropped.
     fn arm(&self, flows: &mut Flows) {
         let sent = flows.take_sent();
@@ -431,6 +437,11 @@ impl Link {
                 for len in lens {
                     way.count(len as usize);
                 }
+            }
+        }
+        for (mib, counted) in self.mibs.iter().zip(flows.take_counted()) {
+            if let Some(mib) = mib {
+                mib.add_tcp(&counted);
             }
         }
         if self.request.load(Ordering::SeqCst) == REQUEST {

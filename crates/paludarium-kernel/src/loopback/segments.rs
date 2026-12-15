@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::snmp::{TCP_ITEMS, Tcp};
+
 pub(crate) mod loss;
 use loss::{Flags, Loss, Resend};
 
@@ -658,6 +660,9 @@ pub(crate) struct Flows {
     /// since they were last taken ([`Self::take_sent`]), for the devices'
     /// counters.
     sent: [Vec<u32>; 2],
+    /// What each side's network is to count of it since that was last taken
+    /// ([`Self::take_counted`]), by [`Tcp`]'s places.
+    counted: [[u64; TCP_ITEMS]; 2],
 }
 
 impl Flows {
@@ -681,6 +686,11 @@ impl Flows {
         sides[0].counts.segs_out = 2;
         sides[0].counts.segs_in = 1;
         sides[1].counts.segs_in = 2;
+        // The networks have counted the SYN and its answer, which may go
+        // before there is a connection; the last acknowledgement is here.
+        let mut counted = [[0; TCP_ITEMS]; 2];
+        counted[0][Tcp::OutSegs as usize] = 1;
+        counted[1][Tcp::InSegs as usize] = 1;
         Self {
             sides,
             pushes: [Push::default(); 2],
@@ -707,12 +717,38 @@ impl Flows {
             // The handshake: the client's SYN and last acknowledgement, the
             // server's SYN-ACK.
             sent: [vec![SYN_HEADER, HEADER], vec![SYN_HEADER]],
+            counted,
         }
     }
     /// What each side has sent since the last call, as [`Self::sent`] keeps
     /// it.
     pub(crate) fn take_sent(&mut self) -> [Vec<u32>; 2] {
         core::mem::take(&mut self.sent)
+    }
+    /// What each side's network is to count since the last call.
+    pub(crate) fn take_counted(&mut self) -> [[u64; TCP_ITEMS]; 2] {
+        core::mem::take(&mut self.counted)
+    }
+    /// `side`'s network counts `count` more of `item`.
+    fn count(&mut self, side: usize, item: Tcp, count: u32) {
+        self.counted[side][item as usize] += u64::from(count);
+    }
+    /// `packet` goes through the devices and comes to the peer's network,
+    /// which counts it whatever becomes of it (`tcp_v4_rcv`).
+    fn goes(&mut self, packet: &Packet) {
+        self.sent[1 - packet.to].push(packet.tcp_len());
+        self.count(packet.to, Tcp::InSegs, 1);
+    }
+    /// `side`'s connection goes to `TCP_CLOSE` (`tcp_set_state`).
+    fn cut_off(&mut self, side: usize) {
+        if !self.dead[side] && !self.sides[side].fin {
+            self.count(side, Tcp::EstabResets, 1);
+        }
+    }
+    /// Whether `side`'s connection has ended both ways.
+    fn finished(&self, side: usize) -> bool {
+        let s = &self.sides[side];
+        s.fin_sent && s.una == s.next && s.fin_came
     }
     /// `side` keeps what it ends with in `metrics`, under its `local` and
     /// `remote` addresses, and starts from what is kept there
@@ -743,7 +779,7 @@ impl Flows {
     /// peer's has come: `tcp_time_wait`, or `TCP_LAST_ACK` done.
     fn settle(&mut self, side: usize) {
         let s = &self.sides[side];
-        if self.settled[side] || self.dead[side] || !(s.fin_sent && s.una == s.next && s.fin_came) {
+        if self.settled[side] || self.dead[side] || !self.finished(side) {
             return;
         }
         self.settled[side] = true;
@@ -899,7 +935,10 @@ impl Flows {
         };
         let mut packet = self.bare(1);
         packet.syn = true;
-        self.sent[1].push(packet.tcp_len());
+        self.goes(&packet);
+        // `tcp_make_synack` counts each, and `tcp_rtx_synack` those again.
+        self.count(1, Tcp::OutSegs, 1);
+        self.count(1, Tcp::RetransSegs, 1);
         self.wire.push_back(packet);
     }
     /// A segment of `side`'s with nothing in it but its acknowledgement.
@@ -1064,12 +1103,21 @@ impl Flows {
         self.sides[side].counts.segs_out += 1;
         let mut packet = self.bare(side);
         packet.reset = true;
-        self.sent[side].push(packet.tcp_len());
+        // One that has ended already sends none (`tcp_close`).
+        if !self.dead[side] && !self.finished(side) {
+            self.goes(&packet);
+            self.count(side, Tcp::OutSegs, 1);
+            self.count(side, Tcp::OutRsts, 1);
+            self.cut_off(side);
+        }
         let heard = self.passes(&mut packet, true);
         self.stop(side);
         if heard {
             if side == 0 && matches!(self.request, Request::Waits { .. }) {
+                self.count(1, Tcp::AttemptFails, 1);
                 self.forget(false);
+            } else {
+                self.cut_off(1 - side);
             }
             self.sides[1 - side].counts.segs_in += 1;
             self.stop(1 - side);
@@ -1236,6 +1284,7 @@ impl Flows {
                 }
                 if s.expired(now) {
                     s.done();
+                    self.cut_off(side);
                     self.verdicts[side] = Some(Verdict::TimedOut);
                     self.dead[side] = true;
                     return;
@@ -1333,6 +1382,7 @@ impl Flows {
         s.counts.retransmitted += sent.segments;
         s.counts.sent += u64::from(sent.len);
         s.counts.resent += u64::from(sent.len);
+        self.count(side, Tcp::RetransSegs, sent.segments);
         self.send(
             side,
             (sent.len, sent.segments),
@@ -1463,6 +1513,7 @@ impl Flows {
             }
             s.counts.sent += u64::from(len);
             let end = s.next;
+            self.count(side, Tcp::OutSegs, segments);
             self.send(side, (len, segments), end, (push, fin));
             sent += segments;
             if self.owner == Some(side) {
@@ -1524,7 +1575,7 @@ impl Flows {
             optionless: false,
             ids,
         };
-        self.sent[side].push(packet.tcp_len());
+        self.goes(&packet);
         if len > 0 {
             self.stamp_sent(side, &packet);
         }
@@ -1616,6 +1667,7 @@ impl Flows {
     /// `tcp_send_ack`.
     fn send_ack(&mut self, side: usize) {
         let end = self.sides[side].next;
+        self.count(side, Tcp::OutSegs, 1);
         self.send(side, (0, 1), end, (false, false));
     }
     /// Takes in what is on the wire (`tcp_v4_rcv`), but for a side whose
@@ -1724,9 +1776,11 @@ impl Flows {
             return true;
         }
         if packet.reset {
+            self.count(1, Tcp::AttemptFails, 1);
             self.forget(false);
             return false;
         }
+        self.count(1, Tcp::PassiveOpens, 1);
         self.request = Request::Opened;
         self.sides[1].counts.retransmitted = tries;
         true
@@ -1735,6 +1789,11 @@ impl Flows {
     /// acknowledgement, not often (`tcp_send_challenge_ack`).
     fn challenge(&mut self, side: usize) {
         self.sides[side].counts.segs_in += 1;
+        // Only `tcp_rcv_established` counts it.
+        let s = &self.sides[side];
+        if !s.fin && !s.fin_came {
+            self.count(side, Tcp::InErrs, 1);
+        }
         let now = self.now;
         if self.challenged.is_none_or(|at| now >= at + CHALLENGE) {
             self.challenged = Some(now);
@@ -1753,6 +1812,7 @@ impl Flows {
         }
         if packet.reset {
             self.sides[side].counts.segs_in += 1;
+            self.cut_off(side);
             self.verdicts[side] = Some(Verdict::Reset);
             self.dead[side] = true;
             self.sides[side].done();
@@ -1788,7 +1848,9 @@ impl Flows {
             optionless: true,
             ids: self.ids(),
         };
-        self.sent[side].push(packet.tcp_len());
+        self.goes(&packet);
+        self.count(side, Tcp::OutSegs, 1);
+        self.count(side, Tcp::OutRsts, 1);
         self.wire.push_back(packet);
     }
     /// `tcp_rcv_established`. With `defer`, an acknowledgement due now is

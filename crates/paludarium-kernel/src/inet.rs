@@ -33,6 +33,7 @@ pub(crate) mod frames;
 pub(crate) mod icmp_limit;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
+use crate::snmp::Tcp;
 use crate::sockets::Filtered;
 
 /// The interface requests of `ioctl` ([`Network::interface`]).
@@ -407,7 +408,7 @@ pub(crate) struct Network {
     /// same addresses ([`crate::tcp_metrics`]).
     pub(crate) tcp_metrics: Arc<crate::tcp_metrics::Metrics>,
     /// Its counters of `/proc/net/snmp` and `snmp6` ([`crate::snmp`]).
-    pub(crate) mib: crate::snmp::Mib,
+    pub(crate) mib: Arc<crate::snmp::Mib>,
 }
 /// The flags `SIOCGIFFLAGS` gives the loopback: `IFF_LOOPBACK`, with
 /// `IFF_UP` and `IFF_RUNNING` while it is up.
@@ -458,7 +459,7 @@ impl Network {
             owner: None,
             proc_owner: (0, 0),
             tcp_metrics: Arc::default(),
-            mib: crate::snmp::Mib::default(),
+            mib: Arc::default(),
         }
     }
     /// A new network namespace's network: only a loopback, down and without
@@ -4310,14 +4311,21 @@ impl InetSocket {
                             match self.open_veth(&mut s, index, plain_to, &options)? {
                                 Some(stream) => Some(stream),
                                 // The far namespace answers with a reset.
-                                None => return self.refused(&mut s, address),
+                                None => {
+                                    self.counts_syn();
+                                    return self.refused(&mut s, address);
+                                }
                             }
                         }
                     };
                     let loopback = opened.is_some();
                     let stream = match opened {
-                        Some(stream) => stream,
+                        Some(stream) => {
+                            self.counts_syn();
+                            stream
+                        }
                         None if address.port() == DNS => {
+                            self.network.mib.tcp(Tcp::ActiveOpens, 1);
                             DnsOverTcp::open(address, &self.network, &self.host)
                         }
                         None => {
@@ -4328,6 +4336,8 @@ impl InetSocket {
                             let held = to.is_some_and(|to| self.ports().held(to, &self.this));
                             if !held && self.network.allows(address, now) {
                                 let stream = c.host.connect(address)?;
+                                // Its segments are the host's.
+                                self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                                 stream.set_clock(realtime(&self.host));
                                 stream
@@ -4348,6 +4358,8 @@ impl InetSocket {
                                     crate::netdev::LOOPBACK_INDEX,
                                     &[ip + frames::SYN, ip + frames::RESET],
                                 );
+                                self.counts_syn();
+                                self.network.mib.refuses(&self.network.mib);
                                 return self.refused(&mut s, address);
                             } else {
                                 return Err(ENETUNREACH);
@@ -5732,7 +5744,7 @@ impl InetSocket {
             if let Some(stream) = stream.upgrade()
                 && stream.phase() == Phase::Connecting
             {
-                stream.fail(error);
+                self.gives_up(&stream, error);
             }
         }
         let due = |syn: &Syn| syn.next() <= now;
@@ -5760,15 +5772,16 @@ impl InetSocket {
                 continue;
             };
             if syn.tries == SYN_RETRIES.len() {
-                stream.fail(ETIMEDOUT);
+                self.gives_up(&stream, ETIMEDOUT);
                 syns.swap_remove(i);
                 continue;
             }
             syn.tries += 1;
+            self.network.mib.tcp(Tcp::RetransSegs, 1);
             // Its namespace gone, the veth end it went through has gone
             // too: nothing answers again.
             let Some(there) = syn.there.upgrade() else {
-                stream.fail(ETIMEDOUT);
+                self.gives_up(&stream, ETIMEDOUT);
                 syns.swap_remove(i);
                 continue;
             };
@@ -5787,6 +5800,7 @@ impl InetSocket {
                     syns.swap_remove(i);
                 }
                 Knock::Refused => {
+                    there.mib.refuses(&self.network.mib);
                     stream.fail(ECONNREFUSED);
                     syns.swap_remove(i);
                 }
@@ -5871,9 +5885,11 @@ impl InetSocket {
         let Some(listen) = state.listen.as_mut() else {
             return Knock::Refused;
         };
+        let taken = kept && listen.has_room();
+        there.mib.shakes(&self.network.mib, taken);
         // The filter drops it as a full queue does, and either counts in
         // the listener's `sk_drops`.
-        if !kept || !listen.has_room() {
+        if !taken {
             listen.drops += 1;
             return Knock::Full;
         }
@@ -5884,11 +5900,7 @@ impl InetSocket {
         let (child, open) = listener.child(
             (theirs, locked, filtering),
             stream,
-            (
-                link,
-                notify,
-                client.map(|client| &client.network.tcp_metrics),
-            ),
+            (link, notify, client.map(|client| &*client.network)),
             (
                 from,
                 to,
@@ -5928,16 +5940,16 @@ impl InetSocket {
     /// link-local address, `dif` is its device where the listener has none
     /// (`tcp_v6_init_req`); an IPv6 one's `IPV6_MULTICAST_IF` is `dif`, not
     /// the listener's (`tcp_v6_syn_recv_sock`, `tcp_v6_mapped_child_init`).
-    /// Each side keeps what it ends with in its own network's metrics, the
-    /// client's in `client_metrics`.
+    /// Each side keeps what it ends with in its own network's metrics, and
+    /// counts in that network, the client's being `client`.
     fn child(
         &self,
         (mut options, locked, filtering): (Options, bool, crate::sockets::FilterSlot),
         stream: &Arc<Stream>,
-        (link, notify, client_metrics): (
+        (link, notify, client): (
             &OnceLock<Arc<Link>>,
             &crate::loopback::Notify,
-            Option<&Arc<crate::tcp_metrics::Metrics>>,
+            Option<&Network>,
         ),
         (from, to, dif, names, ways): (
             SocketAddr,
@@ -5980,11 +5992,18 @@ impl InetSocket {
             (from, to),
             (&self.host, &self.hub.deadlines),
             [Arc::clone(notify), child.urgent_notify()],
-            (mtu, names, ways),
+            (mtu, names),
+            (
+                ways,
+                [
+                    client.map(|client| Arc::clone(&client.mib)),
+                    Some(Arc::clone(&self.network.mib)),
+                ],
+            ),
         );
         let _ = link.set(Arc::clone(&joined));
-        if let Some(metrics) = client_metrics {
-            joined.remember(0, metrics, (from.ip(), to.ip()));
+        if let Some(client) = client {
+            joined.remember(0, &client.tcp_metrics, (from.ip(), to.ip()));
         }
         joined.remember(1, &self.network.tcp_metrics, (to.ip(), from.ip()));
         if options.user_timeout > 0 {
@@ -6018,6 +6037,9 @@ impl InetSocket {
         }
         drop(s);
         let open = !filtered || joined.handshake(self.request_notify());
+        if open {
+            self.network.mib.tcp(Tcp::PassiveOpens, 1);
+        }
         (child, open)
     }
     /// What tells this listener that a request of its has opened.
@@ -6451,6 +6473,7 @@ impl InetSocket {
                         self.network.peer_index(index).cast_signed(),
                         &[link + frames::RESET],
                     );
+                    there.mib.refuses(&self.network.mib);
                 }
                 return Ok(joined);
             }
@@ -6479,7 +6502,7 @@ impl InetSocket {
                 self.try_at(at);
             }
             // Without the host's clock no time passes: it fails at once.
-            None => stream.fail(failing.1),
+            None => self.gives_up(&stream, failing.1),
         }
         Ok(Some(stream))
     }
@@ -6557,6 +6580,7 @@ impl InetSocket {
         let arrived = taken
             && answer_ttl >= least[0]
             && self.answer_kept(s, (from, to), (&theirs, answer_ttl));
+        there.mib.shakes(&self.network.mib, taken);
         let mut open = false;
         if arrived {
             // The listener's answer goes back out through the loopback.
@@ -6568,7 +6592,7 @@ impl InetSocket {
             (child, open) = listener.child(
                 (theirs, locked, filtering),
                 &stream,
-                (&link, &notify, Some(&self.network.tcp_metrics)),
+                (&link, &notify, Some(&self.network)),
                 (
                     from,
                     to,
@@ -6618,7 +6642,7 @@ impl InetSocket {
         } else {
             // Without the host's clock no try can come: the client gives up
             // at once, rather than wait for ever.
-            stream.fail(ETIMEDOUT);
+            self.gives_up(&stream, ETIMEDOUT);
         }
         Some(stream)
     }
@@ -6656,6 +6680,17 @@ impl InetSocket {
         };
         s.bound = Some(from);
         Ok(from)
+    }
+    /// Counts the first SYN of a connection (`tcp_connect`).
+    fn counts_syn(&self) {
+        self.network.mib.tcp(Tcp::ActiveOpens, 1);
+        self.network.mib.tcp(Tcp::OutSegs, 1);
+    }
+    /// The connecting `stream`, of this socket's network, fails with
+    /// `error`: `tcp_done` in `TCP_SYN_SENT`.
+    fn gives_up(&self, stream: &Stream, error: Errno) {
+        self.network.mib.tcp(Tcp::AttemptFails, 1);
+        stream.fail(error);
     }
     /// A connection the loopback refuses: `ECONNREFUSED`, or for a
     /// nonblocking socket in progress with the error waiting, as Linux's
@@ -7156,6 +7191,13 @@ impl Network {
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
         made.retain(|socket| socket.strong_count() > 0);
         made.push(Arc::downgrade(socket));
+    }
+    /// How many of its TCP connections are open at `now`, in
+    /// `TCP_ESTABLISHED` or `TCP_CLOSE_WAIT` (`TCP_MIB_CURRESTAB`), one not
+    /// yet accepted too.
+    pub(crate) fn established(&self, now: Option<u64>) -> usize {
+        let open = |e: &&Entry| !e.udp && matches!(e.state, TCP_ESTABLISHED | TCP_CLOSE_WAIT);
+        self.diag(now).iter().filter(open).count()
     }
     /// How many of its sockets are open, of every family but AF_UNIX, and
     /// how many of them are TCP's, of IPv4 and IPv6 (`sockets_allocated`).

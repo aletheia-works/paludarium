@@ -159,7 +159,7 @@ impl File {
             Self::Sockstat => sockstat(source, now, false),
             Self::Sockstat6 => sockstat(source, now, true),
             Self::Protocols => protocols(source, now),
-            Self::Snmp => snmp(network),
+            Self::Snmp => snmp(network, now),
             Self::Snmp6 => match network {
                 Some(network) => crate::snmp::snmp6(&network.mib),
                 None => crate::snmp::snmp6(&crate::snmp::Mib::default()),
@@ -170,15 +170,17 @@ impl File {
     }
 }
 
-/// `/proc/net/snmp` of `network`, with its IPv4 `all` `forwarding` and
-/// `ip_default_ttl`; of none, as a new namespace's.
-fn snmp(network: Option<&Network>) -> String {
+/// `/proc/net/snmp` of `network` at `now`, with its IPv4 `all` `forwarding`,
+/// `ip_default_ttl` and open TCP connections; of none, as a new namespace's.
+fn snmp(network: Option<&Network>, now: Option<u64>) -> String {
     let Some(network) = network else {
-        return crate::snmp::snmp(&crate::snmp::Mib::default(), false, 64);
+        return crate::snmp::snmp(&crate::snmp::Mib::default(), false, 64, 0);
     };
+    // First, as it runs the connections' timers that are due, which count.
+    let established = network.established(now) as u64;
     let forwarding = network.devices().all4.forwarding != 0;
     let default_ttl = network.addresses().default_ttl4;
-    crate::snmp::snmp(&network.mib, forwarding, default_ttl)
+    crate::snmp::snmp(&network.mib, forwarding, default_ttl, established)
 }
 
 /// The name of the device `index`, if there is one.

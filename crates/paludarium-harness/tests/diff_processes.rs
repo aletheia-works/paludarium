@@ -1244,6 +1244,8 @@ mod linux {
         processes_smaps_rollup => ("smaps-rollup", "process"),
         // Makes a network namespace.
         processes_snmp => ("snmp", "process", root),
+        // Makes a network namespace.
+        processes_snmp_tcp => ("snmp-tcp", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_sock_diag => ("sock-diag", "process", root),
         processes_socket_addresses => ("socket-addresses", "process"),

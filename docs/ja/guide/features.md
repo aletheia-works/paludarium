@@ -5359,13 +5359,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
     プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
   - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
-    示し、そのうち UDP のもの（`Udp` と `Udp6`）を数えます。送ったデータグラム（`OutDatagrams`）、のぞき見
+    示し、そのうち UDP のもの（`Udp` と `Udp6`）と TCP のもの（`Tcp`）を数えます。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
     ではなく読んだもの（`InDatagrams`）、どのソケットも持たないポートに送られたもの（`NoPorts`）、いっぱいの
     受信バッファー（`RcvbufErrors` と `InErrors`）やソケットのフィルター（`InErrors`）で捨てられたもの、
     どのソケットも受け取らないブロードキャストやグループへのもの（`IgnoredMulti`）を、それぞれデータグラム
     自身の IP のバージョンのカウンターで数えます。IPv6 のソケットが IPv4 にマップされたアドレスへ送るものは
-    `Udp` で数えます。`Ip` には名前空間の `forwarding` と `ip_default_ttl` が、`Tcp` には `tcp_mib_init` が
-    設定する定数があります。足りないものは [制限](./limitations) にあります。
+    `Udp` で数えます。TCP のものは IPv4 と IPv6 を合わせた値で、`tcp_mib_init` が設定する定数のあとに続きます。
+    `connect` で開いた接続（`ActiveOpens`）、リスナーが開いた接続（`PassiveOpens`）、開く前に失敗したもの
+    （`AttemptFails`）、こちら側が終える前に断たれたもの（`EstabResets`）、今開いているもの（`CurrEstab`、
+    `ESTABLISHED` か `CLOSE_WAIT`）、フィルターの前に数える届いたパケット（`InSegs`）、送ったセグメント
+    （`OutSegs`）と送り直したもの（`RetransSegs`）、送ったリセット（`OutRsts`）、開いた接続に届いた SYN
+    （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があります。足りないものは [制限](./limitations) にあります。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの

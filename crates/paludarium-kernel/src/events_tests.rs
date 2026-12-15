@@ -1769,6 +1769,62 @@ fn loopback_closes_reset_what_is_left() {
     assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
 }
 #[test]
+fn tcp_counts_its_connections_and_segments_in_its_network() {
+    let mut f = network_fixture(&[]);
+    // What `/proc/net/snmp` counts after `MaxConn`, with the checksum errors.
+    let counts = |f: &Fixture| {
+        let network = f.kernel.files.network.as_ref().unwrap();
+        let now = f.host.now.load(Ordering::SeqCst);
+        let established = network.established(Some(now)) as u64;
+        let text = crate::snmp::snmp(&network.mib, false, 64, established);
+        let line = text.lines().rfind(|line| line.starts_with("Tcp:")).unwrap();
+        let line = line.strip_prefix("Tcp: 1 200 120000 -1 ").unwrap();
+        line.split(' ')
+            .map(|count| count.parse().unwrap())
+            .collect::<Vec<u64>>()
+    };
+    let nonblocking = |f: &mut Fixture, port: u16| {
+        let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(
+            f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+            Errno(115).to_syscall_return()
+        );
+        fd
+    };
+    assert_eq!(counts(&f), [0; 11]);
+    // Refused: the SYN and its reset.
+    nonblocking(&mut f, 9);
+    assert_eq!(counts(&f), [1, 0, 1, 0, 0, 2, 2, 0, 0, 1, 0]);
+    // Open, in the queue of the listener: three segments more.
+    let (listener, port) = loopback_listener(&mut f, 0);
+    let client = loopback_client(&mut f, port);
+    assert_eq!(counts(&f), [2, 1, 1, 0, 2, 5, 5, 0, 0, 1, 0]);
+    // The queue is full: the SYN comes and is dropped, sent again at 1 and
+    // 2 seconds, and the last one gives up at 131 seconds.
+    let waiting = nonblocking(&mut f, port);
+    assert_eq!(counts(&f), [3, 1, 1, 0, 2, 6, 6, 0, 0, 1, 0]);
+    f.host.now.store(2 * SECOND, Ordering::SeqCst);
+    assert_eq!(readable(&mut f, waiting), 0);
+    assert_eq!(counts(&f), [3, 1, 1, 0, 2, 8, 6, 2, 0, 1, 0]);
+    f.host.now.store(131 * SECOND, Ordering::SeqCst);
+    assert_eq!(readable(&mut f, waiting) & 8, 8);
+    let after = counts(&f);
+    assert_eq!((after[2], after[4]), (2, 2));
+    assert_eq!(after[5], after[6] + after[7]);
+    // The listener closes, which resets the one it had not handed out, and
+    // that one's end, closed later, sends nothing more.
+    assert_eq!(f.ret(3, [listener, 0, 0, 0, 0, 0]), 0);
+    let reset = counts(&f);
+    assert_eq!((reset[3], reset[4]), (2, 0));
+    assert_eq!(
+        (reset[5], reset[6], reset[9]),
+        (after[5] + 1, after[6] + 1, 2)
+    );
+    assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(counts(&f), reset);
+}
+#[test]
 fn a_loopback_close_lingers_while_its_bytes_wait() {
     let mut f = network_fixture(&[]);
     let (listener, port) = loopback_listener(&mut f, 8);

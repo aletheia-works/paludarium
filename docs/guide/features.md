@@ -6365,14 +6365,22 @@ kernel.
     leaves out is in the [limitations](./limitations).
   - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux v7.0
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
-    `Udp6`) count: the datagrams sent (`OutDatagrams`), read but not peeked
+    `Udp6`) and TCP's (`Tcp`) count. UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
     (`InDatagrams`), sent to a port no socket has (`NoPorts`), dropped by a
     full receive buffer (`RcvbufErrors` and `InErrors`) or by a socket's
     filter (`InErrors`), and broadcast or sent to a group that no socket
     takes (`IgnoredMulti`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
-    `Udp`. `Ip` has the namespace's `forwarding` and `ip_default_ttl`, and
-    `Tcp` the constants `tcp_mib_init` sets. What they leave out is in the
+    `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
+    `tcp_mib_init` sets: the connections opened with `connect`
+    (`ActiveOpens`) and by a listener (`PassiveOpens`), those that failed
+    before they were open (`AttemptFails`), those cut off before this side
+    had ended them (`EstabResets`), those open now (`CurrEstab`, in
+    `ESTABLISHED` or `CLOSE_WAIT`), the packets that came, before any
+    filter (`InSegs`), the segments sent (`OutSegs`) and sent again
+    (`RetransSegs`), the resets sent (`OutRsts`), and SYNs that came to an
+    open connection (`InErrs`). `Ip` has the namespace's `forwarding` and
+    `ip_default_ttl`. What they leave out is in the
     [limitations](./limitations).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no

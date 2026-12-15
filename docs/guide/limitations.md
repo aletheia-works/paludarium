@@ -223,14 +223,18 @@ verified.
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
-  it is closed. Of `snmp` and `snmp6`, only UDP's counters count, and the
-  rest are 0: IP's and ICMP's packets (so no `IcmpMsg` line, nor ICMPv6
-  type by number, shows); TCP's opens, resets, connections and segments,
-  which stay 0 until a later change counts them;
-  UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
+  it is closed. Of `snmp` and `snmp6`, only TCP's and UDP's counters count,
+  and the rest are 0: IP's and ICMP's packets (so no `IcmpMsg` line, nor
+  ICMPv6 type by number, shows); TCP's `InCsumErrors`, as no segment is
+  corrupted; UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
   memory; and the `UdpLite` and `UdpLite6` lines, which Linux master no
-  longer has.
+  longer has. TCP's segments are those of the guest's own connections, on
+  the loopback and between network namespaces: a connection to the outside
+  counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
+  host's, and neither its failure nor its reset counts. Of a SYN that
+  nothing answers through a veth device, only the first counts, not those
+  sent again, nor that it came.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT` and there is no `/proc/net/udplite`, where Linux v7.0
   has both. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so

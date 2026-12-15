@@ -1466,10 +1466,9 @@ static int snmp_forward(const char *value) {
 /* The snmp case: /proc/net/snmp and snmp6 under `label`. Of snmp, every
    heading line but IcmpMsg's, which shows only the ICMP types that have
    counts; of the values, Ip's forwarding and default TTL, which come first,
-   all of Udp and UdpLite, and how many Tcp has. The other values of Ip and
-   Icmp count packets, and those of Tcp connections and segments, which are
-   not counted here yet (see the limitations). Of snmp6, the
-   name of every line but those of ICMPv6 types by number, and the lines of
+   all of Tcp, Udp and UdpLite. The other values of Ip and Icmp count
+   packets, which are not counted here yet (see the limitations). Of snmp6,
+   the name of every line but those of ICMPv6 types by number, and the lines of
    Udp6 and UdpLite6 whole. */
 static void snmp_show(const char *label) {
     char text[16384] = {0};
@@ -1487,10 +1486,6 @@ static void snmp_show(const char *label) {
             int forwarding = 0, ttl = 0;
             sscanf(line, "Ip: %d %d", &forwarding, &ttl);
             printf("%s: Ip: forwarding=%d ttl=%d\n", label, forwarding, ttl);
-        } else if (!strncmp(line, "Tcp:", 4)) {
-            int values = 0;
-            for (char *c = line; *c; c++) values += *c == ' ';
-            printf("%s: Tcp: values=%d\n", label, values);
         } else if (strncmp(line, "Icmp:", 5)) {
             printf("%s: %s\n", label, line);
         }
@@ -1511,6 +1506,52 @@ static void snmp_show(const char *label) {
         }
     }
     printf("\n");
+}
+/* The snmp-tcp case: the 15 values of /proc/net/snmp's Tcp. */
+static int snmp_tcp_read(long v[15]) {
+    char line[512];
+    int found = 0;
+    FILE *f = fopen("/proc/net/snmp", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "Tcp: %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", &v[0], &v[1], &v[2],
+                   &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14]) == 15)
+            found = 1;
+    }
+    if (f) fclose(f);
+    return found;
+}
+/* The snmp-tcp case: Tcp's values under `label`, once every segment sent
+   has come (as many in as out and sent again, each in a packet of its own,
+   in two reads 10 ms apart), which is waited for up to 2 seconds. The
+   segments' own numbers only if they are `fixed`: where data goes, they
+   depend on when it is acknowledged, and whether a probe goes before. A
+   SYN-ACK sent again would count as both out and sent again; none is, as
+   each listener has room for what connects and no filter. */
+static void snmp_tcp(const char *label, int fixed) {
+    long v[15] = {0};
+    int read = 0, even = 0;
+    for (int i = 0; i < 200 && even < 2; i++) {
+        if (i) usleep(10000);
+        read = snmp_tcp_read(v);
+        even = read && v[9] == v[10] + v[11] ? even + 1 : 0;
+    }
+    printf("%s: read=%d constants=%ld,%ld,%ld,%ld active=%ld passive=%ld fails=%ld resets=%ld now=%ld errs=%ld rsts=%ld csum=%ld",
+           label, read, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[12], v[13], v[14]);
+    if (fixed) {
+        printf(" in=%ld out=%ld again=%ld\n", v[9], v[10], v[11]);
+    } else {
+        printf(" all-came=%d\n", v[9] == v[10] + v[11]);
+    }
+}
+/* The snmp-tcp case: connects a new socket to the listener `on`, over IPv6
+   if `v6`, and accepts it if `theirs`: the new socket, or -1. */
+static int snmp_tcp_join(int on, int v6, int *theirs) {
+    struct sockaddr_storage at = {0};
+    socklen_t len = sizeof at;
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (getsockname(on, (void *)&at, &len) || connect(fd, (void *)&at, len)) return -1;
+    if (theirs && (*theirs = accept(on, NULL, NULL)) < 0) return -1;
+    return fd;
 }
 /* The netlink case: NETLINK_ROUTE's layouts, written out, as musl-gcc has
    no kernel headers. */
@@ -52847,6 +52888,102 @@ int main(int argc, char **argv) {
                start, 21 forwarding on at the end. */
             printf("sent: failed=%#lx\n", failed);
             snmp_show("sent");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
+    if (!strcmp(mode, "snmp-tcp")) {
+        /* Tcp's counters of /proc/net/snmp in a new network namespace, over
+           IPv4 and IPv6 alike: the connections opened each way, refused,
+           reset and open now, and the segments. Each step prints them as
+           they then are. */
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int u = socket(AF_INET, SOCK_DGRAM, 0);
+            printf("lo-up=%ld\n", netns_lo(u, SIOCSIFFLAGS, "lo", IFF_UP));
+            signal(SIGPIPE, SIG_IGN);
+            snmp_tcp("empty", 1);
+            /* To a port nobody has: the SYN, and the reset. */
+            struct sockaddr_in nobody = netns_v4("127.0.0.1", 9);
+            int refused = socket(AF_INET, SOCK_STREAM, 0);
+            long r = connect(refused, (void *)&nobody, sizeof nobody) ? -errno : 0;
+            printf("refused=%ld\n", r);
+            snmp_tcp("refused", 1);
+            struct sockaddr_in at = netns_v4("127.0.0.1", 0);
+            struct sockaddr_in6 at6 = {.sin6_family = AF_INET6, .sin6_addr.s6_addr[15] = 1};
+            int on = socket(AF_INET, SOCK_STREAM, 0), on6 = socket(AF_INET6, SOCK_STREAM, 0);
+            r = bind(on, (void *)&at, sizeof at) | bind(on6, (void *)&at6, sizeof at6) | listen(on, 8) | listen(on6, 8);
+            printf("listen=%ld\n", r);
+            /* Open, and not accepted yet, over each version: three segments
+               each. Then both reset, by a zero linger time. */
+            int theirs = -1, theirs6 = -1;
+            int ours = snmp_tcp_join(on, 0, NULL), ours6 = snmp_tcp_join(on6, 1, NULL);
+            printf("connected=%d,%d\n", ours >= 0, ours6 >= 0);
+            snmp_tcp("open", 1);
+            theirs = accept(on, NULL, NULL);
+            theirs6 = accept(on6, NULL, NULL);
+            printf("accepted=%d,%d\n", theirs >= 0, theirs6 >= 0);
+            struct linger none = {.l_onoff = 1};
+            setsockopt(ours, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+            close(ours);
+            snmp_tcp("reset", 1);
+            /* Disconnected, which resets it too. */
+            struct sockaddr unspecified = {.sa_family = AF_UNSPEC};
+            r = connect(ours6, &unspecified, sizeof unspecified) ? -errno : 0;
+            printf("disconnected=%ld\n", r);
+            snmp_tcp("disconnected", 1);
+            close(theirs);
+            close(theirs6);
+            close(ours6);
+            snmp_tcp("closed-after-reset", 1);
+            /* Ended one way, then the other: CLOSE_WAIT still counts as
+               open, FIN_WAIT and LAST_ACK do not, and nothing is reset. */
+            char buf[16] = {0};
+            ours = snmp_tcp_join(on, 0, &theirs);
+            r = send(ours, buf, 10, 0);
+            long got = recv(theirs, buf, sizeof buf, 0);
+            printf("data=%ld,%ld\n", r, got);
+            snmp_tcp("data", 0);
+            shutdown(ours, SHUT_WR);
+            got = recv(theirs, buf, sizeof buf, 0);
+            printf("end=%ld\n", got);
+            snmp_tcp("half-closed", 0);
+            close(theirs);
+            got = recv(ours, buf, sizeof buf, 0);
+            close(ours);
+            printf("ends=%ld\n", got);
+            snmp_tcp("closed", 0);
+            /* Closed with data unread: both sides were open. */
+            ours = snmp_tcp_join(on, 0, &theirs);
+            r = send(ours, buf, 10, 0);
+            struct pollfd came = {.fd = theirs, .events = POLLIN};
+            int ready = poll(&came, 1, 1000);
+            close(theirs);
+            printf("unread=%ld,%d\n", r, ready);
+            snmp_tcp("unread", 0);
+            close(ours);
+            /* Data to a side that has closed, which answers with a reset:
+               only the side that sent was open, in CLOSE_WAIT. */
+            ours = snmp_tcp_join(on, 0, &theirs);
+            close(theirs);
+            got = recv(ours, buf, sizeof buf, 0);
+            r = send(ours, buf, 10, 0);
+            printf("to-closed=%ld,%ld\n", got, r);
+            snmp_tcp("to-closed", 0);
+            close(ours);
+            /* A listener that closes resets those not accepted. */
+            ours = snmp_tcp_join(on, 0, NULL);
+            snmp_tcp("waiting", 0);
+            close(on);
+            snmp_tcp("listener-closed", 0);
+            close(ours);
+            close(on6);
             fflush(stdout);
             _exit(0);
         }

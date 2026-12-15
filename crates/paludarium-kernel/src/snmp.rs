@@ -2,8 +2,10 @@
 //! `net->mib`), and those files as Linux v7.0 prints them
 //! (`net/ipv4/proc.c`'s `snmp_seq_show`, `net/ipv6/proc.c`'s
 //! `snmp6_seq_show`). Only what its sockets do counts: the UDP datagrams
-//! they send, take in and read, each in the counters of its own IP version.
-//! The rest is 0 (see the limitations).
+//! they send, take in and read, each in the counters of its own IP version,
+//! and their TCP connections and the segments of those on the loopback and
+//! between network namespaces ([`crate::loopback::segments`]). The rest
+//! is 0 (see the limitations).
 
 use core::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,14 +36,72 @@ const UDP: [&str; 9] = [
     "MemErrors",
 ];
 
+/// What `TCP_INC_STATS` counts, by its place after `MaxConn` in `Tcp:`
+/// (`snmp4_tcp_list`). `CurrEstab` (4) is the connections open now, which
+/// the sockets tell ([`snmp`]); `InCsumErrors` (10) never rises, as no
+/// checksum here is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tcp {
+    ActiveOpens = 0,
+    PassiveOpens = 1,
+    /// Connections that ended before they were open (`tcp_done` in
+    /// `TCP_SYN_SENT`), and requests a reset dropped (`tcp_check_req`).
+    AttemptFails = 2,
+    /// Connections that went to `TCP_CLOSE` with this side's end not sent.
+    EstabResets = 3,
+    /// Packets that came, before any filter.
+    InSegs = 5,
+    /// Segments that went for the first time, and every SYN-ACK.
+    OutSegs = 6,
+    RetransSegs = 7,
+    /// SYNs that came to an open connection (`tcp_validate_incoming`).
+    InErrs = 8,
+    OutRsts = 9,
+}
+/// How many items [`Tcp`] has places for.
+pub(crate) const TCP_ITEMS: usize = 11;
+
 /// A network namespace's counters.
 #[derive(Default)]
 pub(crate) struct Mib {
     /// Of UDP over IPv4 (`udp_statistics`) and over IPv6
     /// (`udp_stats_in6`).
     udp: [[AtomicU64; 9]; 2],
+    /// Of TCP, over IPv4 and IPv6 alike (`tcp_statistics`).
+    tcp: [AtomicU64; TCP_ITEMS],
 }
 impl Mib {
+    /// `count` more of TCP's `item`.
+    pub(crate) fn tcp(&self, item: Tcp, count: u64) {
+        self.tcp[item as usize].fetch_add(count, Ordering::Relaxed);
+    }
+    /// Adds what a connection counted, by [`Tcp`]'s places.
+    pub(crate) fn add_tcp(&self, counts: &[u64; TCP_ITEMS]) {
+        for (item, &count) in self.tcp.iter().zip(counts) {
+            if count > 0 {
+                item.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+    /// A SYN comes to where nothing listens, which answers with a reset
+    /// (`tcp_v4_send_reset`): counts both here, and what comes of it to the
+    /// `client`'s namespace.
+    pub(crate) fn refuses(&self, client: &Self) {
+        self.tcp(Tcp::InSegs, 1);
+        self.tcp(Tcp::OutSegs, 1);
+        self.tcp(Tcp::OutRsts, 1);
+        client.tcp(Tcp::InSegs, 1);
+        client.tcp(Tcp::AttemptFails, 1);
+    }
+    /// A SYN comes to a listener, which answers with a SYN-ACK if it takes
+    /// it (`taken`), and that comes to the `client`'s namespace.
+    pub(crate) fn shakes(&self, client: &Self, taken: bool) {
+        self.tcp(Tcp::InSegs, 1);
+        if taken {
+            self.tcp(Tcp::OutSegs, 1);
+            client.tcp(Tcp::InSegs, 1);
+        }
+    }
     /// One more `item` of UDP over IPv6 if `v6`, else over IPv4: a
     /// datagram's IP version, whatever its socket's family is.
     pub(crate) fn udp(&self, v6: bool, item: Udp) {
@@ -108,9 +168,14 @@ const TCP: [&str; 15] = [
     "InCsumErrors",
 ];
 
+/// `CurrEstab`'s place, as [`Tcp`]'s.
+const CURR_ESTAB: usize = 4;
+
 /// `/proc/net/snmp` of a namespace whose IPv4 `all` `forwarding` is
-/// `forwarding` and whose `ip_default_ttl` is `default_ttl`.
-pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8) -> String {
+/// `forwarding`, whose `ip_default_ttl` is `default_ttl`, and which has
+/// `established` TCP connections open (`CurrEstab`: in `TCP_ESTABLISHED` or
+/// `TCP_CLOSE_WAIT`).
+pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8, established: u64) -> String {
     let mut text = String::from("Ip: Forwarding DefaultTTL");
     for name in IP {
         let _ = write!(text, " {name}");
@@ -140,7 +205,14 @@ pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8) -> String {
     // and `TCP_RTO_MAX` in milliseconds, and no limit (`MaxConn`, which is
     // signed).
     text.push_str("\nTcp: 1 200 120000 -1");
-    text.push_str(&" 0".repeat(TCP.len() - 4));
+    for (place, count) in mib.tcp.iter().enumerate() {
+        let count = if place == CURR_ESTAB {
+            established
+        } else {
+            count.load(Ordering::Relaxed)
+        };
+        let _ = write!(text, " {count}");
+    }
     for (prefix, counts) in [("Udp", mib.udp_counts(false)), ("UdpLite", [0; 9])] {
         let _ = write!(text, "\n{prefix}:");
         for name in UDP {

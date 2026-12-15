@@ -438,6 +438,18 @@ pub fn errno_from_io(err: &io::Error) -> Errno {
         io::ErrorKind::BrokenPipe => Errno::EPIPE,
         io::ErrorKind::WouldBlock => Errno::EAGAIN,
         io::ErrorKind::InvalidInput => Errno::EINVAL,
+        io::ErrorKind::OutOfMemory => Errno(12),    // ENOMEM
+        io::ErrorKind::ResourceBusy => Errno(16),   // EBUSY
+        io::ErrorKind::CrossesDevices => Errno(18), // EXDEV
+        io::ErrorKind::ExecutableFileBusy => Errno(26), // ETXTBSY
+        io::ErrorKind::FileTooLarge => Errno(27),   // EFBIG
+        io::ErrorKind::StorageFull => Errno(28),    // ENOSPC
+        io::ErrorKind::NotSeekable => Errno(29),    // ESPIPE
+        io::ErrorKind::ReadOnlyFilesystem => Errno(30), // EROFS
+        io::ErrorKind::TooManyLinks => Errno(31),   // EMLINK
+        io::ErrorKind::Deadlock => Errno(35),       // EDEADLK
+        io::ErrorKind::StaleNetworkFileHandle => Errno(116), // ESTALE
+        io::ErrorKind::QuotaExceeded => Errno(122), // EDQUOT
         _ => Errno::EIO,
     }
 }
@@ -766,6 +778,8 @@ mod tests {
             (io::ErrorKind::BrokenPipe, Errno::EPIPE),
             (io::ErrorKind::WouldBlock, Errno::EAGAIN),
             (io::ErrorKind::InvalidInput, Errno::EINVAL),
+            (io::ErrorKind::StorageFull, Errno(28)),
+            (io::ErrorKind::QuotaExceeded, Errno(122)),
         ] {
             assert_eq!(errno_from_io(&io::Error::from(kind)), errno);
         }

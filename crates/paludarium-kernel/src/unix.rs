@@ -521,21 +521,25 @@ impl UnixSocket {
     fn bind_path(&self, c: &Context<'_>, path: &[u8]) -> Result<(), Errno> {
         const AT_FDCWD: u64 = -100i64 as u64;
         let creds = &c.process.credentials;
-        let parent = crate::permissions::create(c.files, creds, AT_FDCWD, path, false)?;
+        let in_use = |e| if e == Errno::EEXIST { EADDRINUSE } else { e };
+        let parent =
+            crate::permissions::create(c.files, creds, AT_FDCWD, path, false).map_err(in_use)?;
         let full = c.files.exec_path(path.to_vec())?;
+        // A host that makes no socket file refuses it before its name.
+        if c.files.fs().metadata(&full, false).is_ok() {
+            return Err(EADDRINUSE);
+        }
         // Landlock's MAKE_SOCK on its directory, for a name not there yet.
-        if c.files.fs().metadata(&full, false).is_err() {
-            crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
-            // A BPF file system's directory has no `mknod`.
-            if crate::bpf_fs::makes_no_files(c, &full) {
-                return Err(Errno::EPERM);
-            }
+        crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
+        // A BPF file system's directory has no `mknod`.
+        if crate::bpf_fs::makes_no_files(c, &full) {
+            return Err(Errno::EPERM);
         }
         let stat = c
             .files
             .fs()
             .make_socket(&full, 0o777 & !c.files.umask())
-            .map_err(|e| if e == Errno::EEXIST { EADDRINUSE } else { e })?;
+            .map_err(in_use)?;
         if let Some(parent) = parent {
             crate::permissions::own(c.files, creds, &full, false, &parent);
         }

@@ -55,6 +55,37 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
     files.path(dir, parent.to_vec()).ok()
 }
 
+/// What `filename_create` says of a last name to make, once the directory
+/// it is in is found, before the mount or the file system has a say: one
+/// that is no name (`.`, `..` or a root) is there (`EEXIST`), and so is
+/// what a name with a trailing slash names, a link itself; one that is not
+/// there can be made with a slash only as a `directory` (`ENOENT`).
+pub(crate) fn new_name(files: &Files, dir: u64, raw: &[u8], directory: bool) -> Result<(), Errno> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if last_is_name(raw) {
+        if directory || raw.last() != Some(&b'/') {
+            return Ok(());
+        }
+        let path = files.path(dir, trimmed(raw).to_vec())?;
+        if generated(&path) {
+            return Ok(());
+        }
+        return Err(match files.fs().metadata(&path, false) {
+            Ok(_) => Errno::EEXIST,
+            Err(error) => error,
+        });
+    }
+    let found = trimmed(raw).is_empty()
+        || directory_of(files, dir, raw).is_some_and(|parent| {
+            files
+                .fs()
+                .metadata(&parent, true)
+                .is_ok_and(|stat| stat.mode & TYPE == DIRECTORY)
+        });
+    if found { Err(Errno::EEXIST) } else { Ok(()) }
+}
 /// `rmdir` and `unlink` of a last name that is no name, once the
 /// directory it is in is found (`filename_parentat`): `..` is ENOTEMPTY
 /// and `.` EINVAL to `rmdir` (a root EBUSY), and each EISDIR to `unlink`.
@@ -567,7 +598,14 @@ pub(crate) fn create(
     raw: &[u8],
     directory: bool,
 ) -> Result<Option<FileStat>, Errno> {
-    let found = search(files, creds, dir, raw, false)?;
+    // The last name is not followed with a trailing slash either.
+    let last = if trimmed(raw).is_empty() {
+        raw
+    } else {
+        trimmed(raw)
+    };
+    let found = search(files, creds, dir, last, false)?;
+    new_name(files, dir, raw, directory)?;
     if found.file.is_none() {
         want_write_new(files, dir, raw, directory)?;
     }

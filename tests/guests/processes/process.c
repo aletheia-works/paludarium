@@ -22829,6 +22829,53 @@ static int nosymfollow_case(const char *self) {
     return 0;
 }
 
+/* The no-name case: a name to make whose last one is a root, `.` or `..`
+   is there once its directory is found (EEXIST, EADDRINUSE for bind), and
+   so is one with a trailing slash; one not there is ENOENT with the slash
+   but for mkdir. */
+static void nn_say(const char *name, long r) { printf(" %s=%d", name, r ? errno : 0); }
+static int no_name_case(void) {
+    char base[] = "/tmp/paludarium-no-name-XXXXXX";
+    if (!mkdtemp(base) || chdir(base) || mkdir("d", 0755)) return 93;
+    close(open("f", O_WRONLY | O_CREAT, 0644));
+    if (symlink("none", "l")) return 94;
+    static const char *const names[] = {"/",   "//",    "/.",     "/..",     ".",       "..",  "./",
+                                        "../", "d/.",   "d/..",   "d/../",   "d/./",    "f/.", "f/..",
+                                        "gone/.", "gone/..", "f",    "f/",      "d/",      "l/",  "new/",
+                                        "gone/x", "gone/x/", "f/x",  ""};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+        const char *name = names[i];
+        printf("[%s]", name);
+        if (strcmp(name, "new/")) nn_say("mkdir", mkdir(name, 0755));
+        nn_say("file", mknod(name, S_IFREG | 0644, 0));
+        nn_say("fifo", mknod(name, S_IFIFO | 0644, 0));
+        nn_say("device", mknod(name, S_IFCHR | 0644, makedev(1, 3)));
+        nn_say("symlink", symlink("f", name));
+        nn_say("link", link("f", name));
+        nn_say("link-gone", link("gone", name));
+        if (*name) {
+            struct sockaddr_un at = {.sun_family = AF_UNIX};
+            strcpy(at.sun_path, name);
+            int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+            nn_say("bind", bind(fd, (struct sockaddr *)&at, sizeof at));
+            close(fd);
+        }
+        printf("\n");
+    }
+    /* A free name is EPERM without CAP_MKNOD (27), which root drops. */
+    struct { unsigned version; int pid; } head = {0x20080522, 0};
+    struct { unsigned effective, permitted, inheritable; } caps[2];
+    if (syscall(SYS_capget, &head, caps)) return 95;
+    caps[0].effective &= ~(1u << 27);
+    if (syscall(SYS_capset, &head, caps)) return 96;
+    printf("device new=%d\n", mknod("new", S_IFCHR | 0644, makedev(1, 3)) ? errno : 0);
+    unlink("l");
+    unlink("f");
+    rmdir("d");
+    printf("cleaned=%d\n", chdir("/") == 0 && rmdir(base) == 0);
+    return 0;
+}
+
 /* The listings case: statmount and listmount (Linux master's) in a mount
    namespace of a user namespace of its own, by what does not depend on the
    machine: the unique IDs' order and relations, statx's STATX_MNT_ID_UNIQUE,
@@ -53802,6 +53849,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "nosymfollow")) return nosymfollow_case(self);
+    if (!strcmp(mode, "no-name")) return no_name_case();
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "namespace-ioctls")) return namespace_ioctls_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();

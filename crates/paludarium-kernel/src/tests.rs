@@ -20392,6 +20392,145 @@ fn a_dotdot_below_a_generated_root_goes_up() {
     f.mem.read(GuestAddr(DATA + 0x1000), &mut cwd).unwrap();
     assert_eq!(cwd, b"/\0");
 }
+/// A name that is there is `EEXIST` with a trailing slash too, a link
+/// itself, and one that is not there is `ENOENT` with one but for a
+/// directory. A device's name is looked up before it is refused (`EPERM`).
+#[test]
+fn a_name_to_make_is_looked_up_before_its_kind_matters() {
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &str| -> u64 {
+        let bytes = [text.as_bytes(), b"\0"].concat();
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    for dir in ["/h", "/h/d", "/h/shut"] {
+        let p = s(&mut f, 0, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let p = s(&mut f, 0, "/h");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let p = s(&mut f, 0, "f");
+    assert_eq!(f.ret(133, &[p, 0o100_644, 0]), 0);
+    for (target, link) in [("none", "l"), ("f", "lf")] {
+        let (target, link) = (s(&mut f, 0, target), s(&mut f, 0x40, link));
+        assert_eq!(f.ret(88, &[target, link]), 0);
+    }
+    // What every call but a device's gives, 0 where it makes the name.
+    let rows = [
+        ("new", 0),
+        ("new/", 2),
+        ("f", 17),
+        ("f/", 17),
+        ("d", 17),
+        ("d/", 17),
+        ("l", 17),
+        ("l/", 17),
+        ("lf//", 17),
+        ("gone/x", 2),
+        ("gone/x/", 2),
+        ("f/x", 20),
+        ("f/x/", 20),
+    ];
+    for (name, errno) in rows {
+        let old = s(&mut f, 0, "f");
+        let p = s(&mut f, 0x40, name);
+        for (call, args) in [
+            ("file", vec![133, p, 0o100_644, 0]),
+            ("fifo", vec![133, p, 0o010_644, 0]),
+            ("socket", vec![133, p, 0o140_644, 0]),
+            ("symlink", vec![88, old, p]),
+            ("link", vec![86, old, p]),
+        ] {
+            assert_eq!(f.ret(args[0], &args[1..]) as i64, -errno, "{call} {name}");
+            if errno == 0 {
+                assert_eq!(f.ret(87, &[p]), 0);
+            }
+        }
+        let refused = if errno == 0 { 1 } else { errno };
+        for (kind, device) in [(0o020_644, 0x103), (0o060_644, 0x700), (0o020_644, 0)] {
+            let r = f.ret(133, &[p, kind, device]) as i64;
+            assert_eq!(r, -refused, "device {name}");
+        }
+    }
+    // Another user may not write the directory (EACCES), which comes
+    // before EPERM too, and after the name.
+    assert_eq!(f.ret(117, &[1000, 1000, 1000]), 0);
+    for (name, errno) in [("shut/x", 13), ("f", 17), ("gone/x", 2)] {
+        let p = s(&mut f, 0x40, name);
+        assert_eq!(f.ret(133, &[p, 0o020_644, 0x103]) as i64, -errno, "{name}");
+    }
+}
+/// A name to make whose last one is no name (a root, `.` or `..`) is there,
+/// once its directory is found (`filename_create`): `EEXIST`, and
+/// `EADDRINUSE` from `bind`, on the root's file system and on a tmpfs.
+#[test]
+fn a_last_name_that_is_no_name_is_there() {
+    const FIFO: u64 = 0o010_644;
+    const DEVICE: u64 = 0o020_644;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &str| -> u64 {
+        let bytes = [text.as_bytes(), b"\0"].concat();
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    for dir in ["/h", "/y"] {
+        let p = s(&mut f, 0, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let (none, at, kind) = (
+        s(&mut f, 0, "none"),
+        s(&mut f, 0x40, "/y"),
+        s(&mut f, 0x80, "tmpfs"),
+    );
+    assert_eq!(f.ret(165, &[none, at, kind, 0, 0]), 0);
+    for dir in ["/h", "/y"] {
+        let p = s(&mut f, 0, dir);
+        assert_eq!(f.ret(80, &[p]), 0);
+        let p = s(&mut f, 0, "d");
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+        let p = s(&mut f, 0, "f");
+        assert_eq!(f.ret(133, &[p, 0o100_644, 0]), 0);
+        for (name, errno) in [
+            ("/", 17),
+            ("//", 17),
+            ("/.", 17),
+            ("/..", 17),
+            (".", 17),
+            ("..", 17),
+            ("./", 17),
+            ("../", 17),
+            ("d/.", 17),
+            ("d/../", 17),
+            ("gone/.", 2),
+            ("gone/..", 2),
+            ("f/.", 20),
+            ("f/..", 20),
+        ] {
+            let old = s(&mut f, 0, "f");
+            let p = s(&mut f, 0x40, name);
+            for (call, args) in [
+                ("mkdir", vec![83, p, 0o755]),
+                ("mknod", vec![133, p, 0o100_644, 0]),
+                ("fifo", vec![133, p, FIFO, 0]),
+                ("device", vec![133, p, DEVICE, 0x103]),
+                ("symlink", vec![88, old, p]),
+                ("link", vec![86, old, p]),
+            ] {
+                let r = f.ret(args[0], &args[1..]) as i64;
+                assert_eq!(r, -errno, "{call} {name} in {dir}");
+            }
+            let socket = f.ret(41, &[1, 2, 0]);
+            let mut address = vec![1, 0];
+            address.extend_from_slice(name.as_bytes());
+            address.push(0);
+            f.mem.write(GuestAddr(DATA + 0x200), &address).unwrap();
+            let r = f.ret(49, &[socket, DATA + 0x200, address.len() as u64]) as i64;
+            let errno = if errno == 17 { 98 } else { errno };
+            assert_eq!(r, -errno, "bind {name} in {dir}");
+            f.ret(3, &[socket]);
+        }
+    }
+}
 /// A `..` that climbs above the root as written goes up from the target of
 /// the symbolic link before it, and a walk that ends early ends there, as
 /// Linux's `link_path_walk` does.

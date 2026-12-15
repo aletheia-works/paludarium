@@ -17,6 +17,10 @@ fn err(e: std::io::Error) -> Errno {
     if let Some(code) = e.raw_os_error() {
         return Errno(code);
     }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(errno) = e.raw_os_error().and_then(host_code) {
+        return errno;
+    }
     match e.kind() {
         std::io::ErrorKind::NotFound => Errno::ENOENT,
         std::io::ErrorKind::PermissionDenied => Errno(13), // EACCES
@@ -28,6 +32,57 @@ fn err(e: std::io::Error) -> Errno {
         std::io::ErrorKind::Unsupported => Errno::ENOSYS,
         _ => crate::errno_from_io(&e),
     }
+}
+/// The guest's errno for a host error code that `std` gives no stable
+/// [`std::io::ErrorKind`] of its own.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn host_code(code: i32) -> Option<Errno> {
+    use rustix::io::Errno as Host;
+    Some(match Host::from_raw_os_error(code) {
+        Host::NXIO => Errno(6),
+        Host::NODEV => Errno(19),
+        Host::NFILE => Errno(23),
+        Host::MFILE => Errno(24),
+        Host::NAMETOOLONG => Errno(36),
+        // Darwin's answer to `O_NOFOLLOW` too.
+        Host::LOOP => Errno(40),
+        Host::OVERFLOW => Errno(75),
+        Host::NOTSUP | Host::OPNOTSUPP => Errno(95),
+        _ => return None,
+    })
+}
+/// The guest's errno for a host error code that `std` gives no stable
+/// [`std::io::ErrorKind`] of its own, or another one.
+#[cfg(windows)]
+fn host_code(code: i32) -> Option<Errno> {
+    const ERROR_TOO_MANY_OPEN_FILES: i32 = 4;
+    const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
+    const ERROR_STOPPED_ON_SYMLINK: i32 = 681;
+    const ERROR_TOO_MANY_LINKS: i32 = 1142;
+    const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+    Some(match code {
+        ERROR_TOO_MANY_OPEN_FILES => Errno(24),  // EMFILE
+        ERROR_FILENAME_EXCED_RANGE => Errno(36), // ENAMETOOLONG
+        // cap-std gives the first for a link not followed and the second
+        // for too many followed ([`link_err`] has the one of the host's).
+        ERROR_STOPPED_ON_SYMLINK | ERROR_TOO_MANY_LINKS | ERROR_CANT_RESOLVE_FILENAME => {
+            Errno(40) // ELOOP
+        }
+        _ => return None,
+    })
+}
+#[cfg(not(any(unix, windows)))]
+fn host_code(_: i32) -> Option<Errno> {
+    None
+}
+/// [`err`] of `link`, where Windows' `ERROR_TOO_MANY_LINKS` is the file's
+/// own: no more names for it (`EMLINK`).
+fn link_err(e: std::io::Error) -> Errno {
+    #[cfg(windows)]
+    if e.kind() == std::io::ErrorKind::TooManyLinks {
+        return Errno(31);
+    }
+    err(e)
 }
 fn lock_err(e: std::io::Error) -> Errno {
     // Windows ERROR_LOCK_VIOLATION is not categorized as WouldBlock by std.
@@ -1025,7 +1080,7 @@ impl HostFs for NativeFs {
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         self.root
             .hard_link(path(a)?, &self.root, path(b)?)
-            .map_err(err)
+            .map_err(link_err)
     }
     fn symlink(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         #[cfg(not(windows))]
@@ -1660,7 +1715,75 @@ mod files_tests {
         #[cfg(target_os = "linux")]
         assert_eq!(err(Error::from_raw_os_error(40)), Errno(40)); // ELOOP
         #[cfg(target_os = "macos")]
-        assert_eq!(err(Error::from_raw_os_error(35)), Errno::EAGAIN);
+        for (host, guest) in [
+            (6, 6),    // ENXIO
+            (18, 18),  // EXDEV
+            (19, 19),  // ENODEV
+            (23, 23),  // ENFILE
+            (24, 24),  // EMFILE
+            (27, 27),  // EFBIG
+            (28, 28),  // ENOSPC
+            (30, 30),  // EROFS
+            (31, 31),  // EMLINK
+            (35, 11),  // EAGAIN
+            (45, 95),  // ENOTSUP
+            (62, 40),  // ELOOP
+            (63, 36),  // ENAMETOOLONG
+            (69, 122), // EDQUOT
+            (70, 116), // ESTALE
+            (84, 75),  // EOVERFLOW
+            (102, 95), // EOPNOTSUPP
+        ] {
+            assert_eq!(err(Error::from_raw_os_error(host)), Errno(guest), "{host}");
+        }
+        #[cfg(windows)]
+        for (host, guest) in [
+            (4, 24),     // ERROR_TOO_MANY_OPEN_FILES
+            (17, 18),    // ERROR_NOT_SAME_DEVICE
+            (19, 30),    // ERROR_WRITE_PROTECT
+            (39, 28),    // ERROR_HANDLE_DISK_FULL
+            (112, 28),   // ERROR_DISK_FULL
+            (170, 16),   // ERROR_BUSY
+            (206, 36),   // ERROR_FILENAME_EXCED_RANGE
+            (223, 27),   // ERROR_FILE_TOO_LARGE
+            (681, 40),   // ERROR_STOPPED_ON_SYMLINK
+            (1142, 40),  // ERROR_TOO_MANY_LINKS, cap-std's for links followed
+            (1295, 122), // ERROR_DISK_QUOTA_EXCEEDED
+            (1921, 40),  // ERROR_CANT_RESOLVE_FILENAME
+        ] {
+            assert_eq!(err(Error::from_raw_os_error(host)), Errno(guest), "{host}");
+        }
+        // What the host says of `link` itself is too many names of a file.
+        #[cfg(windows)]
+        assert_eq!(link_err(Error::from_raw_os_error(1142)), Errno(31));
+    }
+    /// What the host gives for a link not followed, one that leads to
+    /// itself and a name too long is what Linux gives.
+    #[cfg(unix)]
+    #[test]
+    fn host_links_and_long_names_give_the_errnos_of_linux() {
+        const O_NOFOLLOW: u32 = 0o400_000;
+        let x = Fixture::new();
+        x.fs().open(b"a", 66, 0o600).unwrap();
+        x.fs().symlink(b"a", b"l").unwrap();
+        x.fs().symlink(b"gone", b"none").unwrap();
+        x.fs().symlink(b"loop", b"loop").unwrap();
+        let open = |name: &[u8], flags| x.fs().open(name, flags, 0o600).err();
+        for flags in [0, 1, 2, 64, 66, 512 | 2] {
+            assert_eq!(open(b"l", O_NOFOLLOW | flags), Some(Errno(40)), "{flags}");
+            assert_eq!(
+                open(b"none", O_NOFOLLOW | flags),
+                Some(Errno(40)),
+                "{flags}"
+            );
+            assert_eq!(open(b"loop", flags), Some(Errno(40)), "{flags}");
+        }
+        assert_eq!(open(b"l", O_NOFOLLOW | 64 | 128), Some(Errno::EEXIST));
+        assert_eq!(x.fs().metadata(b"loop", true).err(), Some(Errno(40)));
+        let long = [b'n'; 256];
+        assert_eq!(open(&long, 66), Some(Errno(36)));
+        assert_eq!(x.fs().mkdir(&long, 0o755), Err(Errno(36)));
+        assert_eq!(x.fs().metadata(&long, true).err(), Some(Errno(36)));
     }
     #[test]
     fn fixture_releases_root_before_removing_directory() {

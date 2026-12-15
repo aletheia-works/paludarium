@@ -1039,6 +1039,7 @@ mod linux {
         processes_netlink => ("netlink", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_netlink_strict => ("netlink-strict", "process", root),
+        processes_no_name => ("no-name", "process"),
         processes_nofile_limit => ("nofile-limit", "process"),
         processes_nosymfollow => ("nosymfollow", "process"),
         // Makes PID namespaces, and its writes ask for capabilities.

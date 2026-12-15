@@ -5208,7 +5208,8 @@ kernel.
   (type 0 too), with the mode's permission bits less the umask, as Linux's
   `do_mknodat`: a directory's type is `EPERM` and an unknown one `EINVAL`.
   A character or block device is `EPERM`, as for a process without
-  `CAP_MKNOD`, since there is no device for it to stand for. A FIFO opens as
+  `CAP_MKNOD`, since there is no device for it to stand for, once its name
+  is looked up and free (`EEXIST`, `ENOENT` and `EACCES` first). A FIFO opens as
   Linux's `fifo_open` opens it: every open of the node, in any process,
   joins one pipe while some description of it is open, and a new pipe starts
   once none is. A blocking reader waits for a writer and a blocking writer

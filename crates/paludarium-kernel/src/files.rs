@@ -3563,7 +3563,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(EXDEV);
     }
     crate::bpf_fs::lookup(c, &new)?;
-    // `filename_create`'s EROFS comes before EXDEV.
+    // `filename_create`'s EEXIST and EROFS come before EXDEV.
+    if c.files.fs().metadata(&old, false).is_ok() {
+        crate::permissions::new_name(c.files, new_dir, &new_raw, false)?;
+    }
     crate::permissions::want_write_new(c.files, new_dir, &new_raw, false)?;
     let source = c.files.fs().metadata(&old, false).ok();
     if source.is_some() && device(c, &old) == device(c, &new) {
@@ -12593,8 +12596,9 @@ fn system_file(
 /// too), a FIFO or a socket node, with the permission bits of `mode` less
 /// the umask. A directory's type is `EPERM` and an unknown one `EINVAL`. A
 /// device needs a device to stand for, which paludarium has none of: `EPERM`,
-/// as for a process without `CAP_MKNOD`. Landlock's check (`hook_path_mknod`)
-/// of a device, a whiteout too, comes before that refusal, as in Linux.
+/// as for a process without `CAP_MKNOD`, once its name is looked up and is
+/// free. Landlock's check (`hook_path_mknod`) of a device, a whiteout too,
+/// comes before that refusal, as in Linux.
 fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Result<(), Errno> {
     const S_IFMT: u32 = 0o170000;
     let kind = mode & S_IFMT;
@@ -12623,26 +12627,31 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         }
     }
     match kind {
-        0 | 0o100000 | 0o010000 | 0o140000 => {}
-        0o020000 | 0o060000 => {
-            // `filename_create`'s EROFS comes before `vfs_mknod`'s EPERM.
-            crate::permissions::want_write_new(c.files, dir, raw, false)?;
-            if c.process.credentials.landlock != Default::default() {
-                let p = c.files.named_parent_linked(dir, raw.to_vec())?;
-                if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
-                    landlock_name(c, &p, crate::landlock::make_access(kind, u64::from(dev)))?;
-                }
-            }
-            return Err(Errno::EPERM);
-        }
+        0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000 => {}
         0o040000 => return Err(Errno::EPERM),
         _ => return Err(Errno::EINVAL),
     }
     let p = c.files.named_parent_linked(dir, raw.to_vec())?;
     crate::bpf_fs::lookup(c, &p)?;
     let created = crate::permissions::create(c.files, &c.process.credentials, dir, raw, false)?;
+    let device = matches!(kind, 0o020000 | 0o060000);
+    // A host that makes no node of the kind refuses it before its name.
+    if !matches!(kind, 0 | 0o100000) {
+        match c.files.fs().metadata(&p, false) {
+            Ok(_) => return Err(Errno::EEXIST),
+            Err(Errno::ENOENT) => {}
+            Err(error) => return Err(error),
+        }
+        let at = p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1);
+        c.files.fs().metadata(&p[..at], true)?;
+    }
     if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
-        landlock_name(c, &p, crate::landlock::make_access(kind, 0))?;
+        let dev = if device { u64::from(dev) } else { 0 };
+        landlock_name(c, &p, crate::landlock::make_access(kind, dev))?;
+    }
+    // `vfs_mknod`'s, once the directory may be written.
+    if device {
+        return Err(Errno::EPERM);
     }
     // A BPF file system's directory has no `create` (`vfs_create`'s
     // EACCES) and no `mknod` (`vfs_mknod`'s EPERM).

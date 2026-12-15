@@ -1763,6 +1763,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `FIOQSIZE` はどのホストでも `st_blocks` をバイトにした値です。Linux ではファイルシステムが
   その時点で確保した分で、遅延割り当ての ext4 や overlayfs では `st_blocks` より遅れて
   数えます。
+- **macOS と Windows のホストでマウントしたディレクトリのエラー**：macOS のホストの `EPERM`（ロックした
+  ファイルや、プライバシーの設定が守るディレクトリ）は、ゲストには `EACCES` に見えます。Windows の
+  ホストでは、`?` のような Windows が許さない文字を含む名前は `EIO` です。Linux は `/` と NUL 以外の
+  どの文字も受け取ります。
 - **ブロックの大きさ**：`st_blksize`、`stx_blksize`、`FIGETBSZ` は、Linux と同じく
   `/proc` と端末（疑似端末のスレーブも）では 1024 です（[システムコール](./features#system-calls)）。
   ほかのファイルはどれも 4096 です。Linux では、マウントしたディレクトリは

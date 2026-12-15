@@ -2186,6 +2186,11 @@ verified.
   every host, where Linux gives what the filesystem has allocated so far,
   which some (ext4 with delayed allocation, overlayfs) count later than
   `st_blocks`.
+- **Errors of a mounted host directory on macOS and Windows**: a macOS
+  host's `EPERM` (a locked file, or a directory its privacy settings
+  protect) reaches the guest as `EACCES`. A name with a character Windows
+  does not allow, such as `?`, is `EIO` on a Windows host, where Linux
+  takes any but `/` and NUL.
 - **Block size**: `st_blksize`, `stx_blksize` and `FIGETBSZ` are 1024 for
   `/proc` and terminals, pseudo-terminals' slaves included, as on Linux
   ([System calls](./features#system-calls)), and 4096 for every other

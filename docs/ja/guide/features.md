@@ -5035,8 +5035,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `int`、`msgmax` と `msgmnb` は 0 以上の `int`、`sem` は `semmsl`、`semmns`、`semopm`、
   `semmni` の 4 つの `int` で、タブで区切って読めます。`sem` への書き込みは、Linux の
   `proc_dointvec` がベクトルを読むのと同じく、与えた数だけを設定します。不正な値は
-  `EINVAL` で、その前の値は設定されたままです。`semmni` は、最後に 0 から 32768 の間に
-  なければ元に戻ります（`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの
+  `EINVAL` で、master と同じくどの値も設定しません（7.0 では、その前の値は設定されたままです）。
+  `semmni` が 0 から 32768 の間になければ、`semmni` は元に戻り、ほかの 3 つは設定します
+  （`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの
   `perf_cpu_time_max_percent`、`perf_event_max_sample_rate`、`perf_event_mlock_kb`、
   `perf_event_paranoid`、`unprivileged_bpf_disabled` があります。
   エミュレートするマシン全体に 1 つずつで、最初は Linux の既定値（25、100000、516、2、2）です。
@@ -5234,8 +5235,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `NETDEV_UP` と同じく `::1` が戻り、IPv6 自身の `RTM_NEWLINK`（`RTNLGRP_IPV6_IFINFO`）を
     知らせます。入っている間は、`lo` が上がっても IPv6 は何もせず、新しい IPv6 の
     アドレスは `EACCES` です（`addrconf_add_dev`）。
-  - `fib_multipath_hash_seed` は、`proc_douintvec_minmax` と同じく符号なしの `int` を取り
-    （書き込みの残りも一緒に取ります）、0 はマシンの乱数の種です。新しい名前空間では 0 です。
+  - `fib_multipath_hash_seed` は、master の `proc_douintvec_minmax` と同じく符号なしの `int` を取り
+    （書き込みは読んだバイト数を返してファイルの位置をその後ろへ進めるので、続けて書いても設定しません）、0 はマシンの乱数の種です。新しい名前空間では 0 です。
     `fib_multipath_hash_policy` は 0 から 3（`proc_dou8vec_minmax`）、
     `fib_multipath_hash_fields` は 1 から 0xfff（`proc_douintvec_minmax`）を同じように取り、
     その外は `EINVAL` です。新しい名前空間では、ファミリーごとにポリシー 0、フィールド 7
@@ -5273,9 +5274,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     problem。fragmentation needed は制限しません）。IPv6 の `icmp/ratemask` は ICMPv6 の種類で
     `0-1,3-127`（packet too big 以外のすべてのエラー）です。ビットの並びとして読み書きします
     （`proc_do_large_bitmap`。先頭より後への書き込みは加えます）。二つの時間は 1 秒 1000 回の
-    ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`。書いた絶対値は 32 ビットに
-    切り、`INT_MAX` を超えれば `EINVAL`、負の値は下位 32 ビットを 64 ビットで符号反転して読み
-    返します）。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
+    ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`）。master と同じく
+    どの `int` も取り、書いたとおりに読み返します。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
     （`proc_dointvec_minmax`）。これらは CI のカーネルである 7.0 の既定値で、Linux の master では
     名前空間の二つとも 10000 です。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は

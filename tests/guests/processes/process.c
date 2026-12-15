@@ -37220,7 +37220,9 @@ static int ipc_sysctl_case(void) {
     printf("\n");
     ksys_all("after-bounds");
     printf("sem:");
-    const char *sems[] = {"10\t20\t5\t3\n", "4", "1 2 x", "7 8 9 40000", "11 22 33 1 99", " \n", "  6  7  "};
+    /* A bad value after good ones is left out: Linux 7.0 sets those before
+       it and master none (242bac52294e), which a unit test covers. */
+    const char *sems[] = {"10\t20\t5\t3\n", "4", "x 2", "7 8 9 40000", "11 22 33 1 99", " \n", "  6  7  "};
     for (unsigned i = 0; i < sizeof sems / sizeof *sems; i++) {
         printf(" [%u]=%ld", i, ksys_write("sem", sems[i]));
         ksys_show("sem");

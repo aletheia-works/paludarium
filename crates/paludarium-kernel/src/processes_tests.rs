@@ -5932,13 +5932,17 @@ mod shm {
             .map(|n| m.read_u64(GuestAddr(DS + n * 8)).unwrap())
             .collect();
         assert_eq!(info, [u64::MAX, 1, 5, 5, u64::MAX]);
-        // Semaphores: a vector, the values before a bad one kept, semmni
-        // back unless in its bounds.
+        // Semaphores: a vector, of which a bad value sets none, as in master
+        // (7.0 keeps those before it), and semmni back unless in its
+        // bounds.
         assert_eq!(
             write_kernel(&mut k, &mut t, &m, "sem", b"1 2 x"),
             e(Errno::EINVAL)
         );
-        assert_eq!(read(&mut k, &mut t, &m, "sem"), "1\t2\t500\t32000\n");
+        assert_eq!(
+            read(&mut k, &mut t, &m, "sem"),
+            "32000\t1024000000\t500\t32000\n"
+        );
         assert_eq!(
             write_kernel(&mut k, &mut t, &m, "sem", b"7 8 9 40000"),
             e(Errno::ERANGE)

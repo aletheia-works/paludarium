@@ -142,9 +142,19 @@ still follow 7.0 and are moving to master
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
   `/proc/sys` (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
-  moves to 0 for the second; and a range looked up in the `map_files` of a
+  moves to 0 for the second; a range looked up in the `map_files` of a
   process with no memory left is `ESRCH` (6650527444da), where 7.0 gives
-  `ENOENT`. Unit tests check these; the differential tests do not compare
+  `ENOENT`; a bad value written to `kernel.sem` sets none of its four
+  (242bac52294e), where 7.0 sets those before it; and a write of a sysctl
+  that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
+  `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
+  `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
+  `auto_flowlabels` and `ip_default_ttl`) returns the bytes it read and
+  moves the file past them (b96b5c6708ea), where 7.0 returns the whole
+  write's length and leaves the file where it was; and `icmp_ratelimit` and
+  IPv6's `icmp/ratelimit` read back a negative value as written
+  (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
+  a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
   them.
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
@@ -2096,11 +2106,6 @@ still follow 7.0 and are moving to master
   `accept_dad` and `disable_ipv6` of `all`, `default`,
   `lo` and the veth ends, where Linux has many more; their first namespace's values are as
   Linux is built, not a host's, so a new namespace starts from those.
-  A write of `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
-  `fib_multipath_hash_fields`, `fib_multipath_use_neigh` or
-  `auto_flowlabels` is taken whole and leaves the file where it was, as
-  Linux 7.0 to 7.2 do; master takes what it reads and moves the file on
-  (`proc_vec`).
   A netconf notification gives
   the settings that have no file (proxy ARP and NDP, multicast and
   broadcast forwarding, ignoring routes with their link down) as 0, as

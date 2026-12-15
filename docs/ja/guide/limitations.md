@@ -122,7 +122,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイルでは、負の
   位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。7.0 では、前者は
   `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
-  名前を引くと `ESRCH` です（6650527444da）。7.0 では `ENOENT` です。これらは単体テストで
+  名前を引くと `ESRCH` です（6650527444da）。7.0 では `ENOENT` です。`kernel.sem` に正しくない
+  値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
+  符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、
+  `fib_multipath_hash_policy`、`fib_multipath_hash_fields`、`fib_multipath_use_neigh`、
+  `auto_flowlabels`、`ip_default_ttl`）への書き込みは、読んだバイト数を返し、ファイルの位置を
+  その後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さをすべて返し、位置を動かしません。
+  `icmp_ratelimit` と IPv6 の `icmp/ratelimit` は、負の値を書いたとおりに読み返し（e955f14fa846）、`INT_MAX` を
+  超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
+  32 ビットに切ります。これらは単体テストで
   確かめ、差分テストでは比べません。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
@@ -1679,10 +1687,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `fib_multipath_use_neigh`、`auto_flowlabels` と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6` だけで、Linux にはもっとたくさんあります。
   最初の名前空間の値はホストのものではなく Linux の組み込みの値なので、新しい名前空間も
-  そこから始まります。`fib_multipath_hash_seed`、`fib_multipath_hash_policy`、
-  `fib_multipath_hash_fields`、`fib_multipath_use_neigh`、`auto_flowlabels` への書き込みは、Linux 7.0 から 7.2 と同じく
-  全部を取り、ファイルの位置を動かしません。master は読んだ分だけを取り、位置を進めます
-  （`proc_vec`）。netconf の通知は、ファイルのない
+  そこから始まります。netconf の通知は、ファイルのない
   設定（プロキシ ARP と NDP、マルチキャストとブロードキャストの転送、リンクの落ちた
   経路を無視する設定）を、Linux の組み込みの値と同じく 0 として伝えます。MTU が 1280
   より小さい veth の端にも `ipv6/conf/<デバイス>` のファイルがありますが、Linux では

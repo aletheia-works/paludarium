@@ -306,6 +306,18 @@ every test passing.
   `mise run lint:all` runs the same clippy runs locally (`rust:check`), the
   stable one through `scripts/stable-cargo.sh`; the CI workflows that run
   `lint:all` leave the stable one to `stable-clippy`.
+- `lint:all` also checks the order of guest `printf` arguments
+  (`scripts/printf-order.py`). C does not fix the order in which a call's
+  arguments run, and gcc runs them right to left, so a row that writes in one
+  argument and reads in the next reads first. The guest runs the same way on
+  both sides of a differential test, so the comparison cannot see it. Every
+  `printf`-family call (and a guest's own function that takes a format) with
+  two or more arguments that call something or read `errno` fails the check,
+  unless `scripts/printf-order-allow.txt` lists it with the reason it does not
+  depend on the order. A list of calls that change state would miss rows, as
+  a hand audit did; a call missing from the script's list of value-only
+  functions only adds a row to check. The check does not look inside one
+  argument (`f() | g()`) or into calls nested in an argument.
 - Every GitHub Actions action is pinned to a commit SHA.
 
 ## CI

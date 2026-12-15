@@ -143,7 +143,15 @@ RULES = (
     ),
     ({"docs"}, ("docs/", ".github/workflows/docs.yml", ".github/workflows/docs-build.yml")),
     # Run by the polyglot lint, which every pull request runs.
-    (NONE, ("scripts/syscall-docs.py", "scripts/interface-docs.py")),
+    (
+        NONE,
+        (
+            "scripts/syscall-docs.py",
+            "scripts/interface-docs.py",
+            "scripts/printf-order.py",
+            "scripts/printf-order-allow.txt",
+        ),
+    ),
     # The x87 guest, and the script that builds it, also run in the wasm
     # programs' x87 step.
     ({"rust", "wasm"}, ("tests/guests/processes/x87.c", "tests/guests/processes/build.sh")),
@@ -500,6 +508,8 @@ def self_test():
         "scripts/coverage-check.py": {"rust"},
         "scripts/syscall-docs.py": NONE,
         "scripts/interface-docs.py": NONE,
+        "scripts/printf-order.py": NONE,
+        "scripts/printf-order-allow.txt": NONE,
         "deny.toml": {"dependencies"},
         "clippy.toml": {"rust"},
         "mise-tasks/linux-dev.sh": NONE,

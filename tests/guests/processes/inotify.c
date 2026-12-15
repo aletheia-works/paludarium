@@ -796,7 +796,8 @@ static int case_open_handles(void) {
     r = to_handle(pidfd, "", &fid, 128, &id, AT_EMPTY_PATH | 0x200);
     char link[64];
     snprintf(link, sizeof link, "/proc/self/fd/%d", pidfd);
-    printf("pidfd fid=%ld same=%d connectable=%ld\n", r, same_handle(&fid, &h),
+    int same = same_handle(&fid, &h);
+    printf("pidfd fid=%ld same=%d connectable=%ld\n", r, same,
            to_handle(AT_FDCWD, link, &fid, 128, &id, AT_SYMLINK_FOLLOW | 0x2));
     /* fstatfs: pidfs for a pidfd, the anonymous inodes' for an eventfd. */
     struct statfs fs = {0};

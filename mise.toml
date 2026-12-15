@@ -167,6 +167,10 @@ run = "python3 -B scripts/syscall-docs.py"
 description = "Check the CLI, JavaScript and Rust pages against the code, the English pages against the Japanese ones, and links to headings (read-only)"
 run = "python3 -B scripts/interface-docs.py"
 
+[tasks."guests:printf-order"]
+description = "Check that no guest printf runs calls whose results depend on the order of its arguments, except the rows scripts/printf-order-allow.txt lists with a reason (read-only)"
+run = ["python3 -B scripts/printf-order.py --self-test", "python3 -B scripts/printf-order.py"]
+
 [tasks."x87:table"]
 description = "Regenerate tests/guests/processes/x87_transcendental.h from its script (with mpmath)"
 run = "uv run --no-project --with mpmath python3 -B tests/guests/processes/x87_transcendental.py > tests/guests/processes/x87_transcendental.h"
@@ -176,7 +180,7 @@ description = "Check that tests/guests/processes/x87_transcendental.h is what it
 run = "uv run --no-project --with mpmath python3 -B tests/guests/processes/x87_transcendental.py | diff -u tests/guests/processes/x87_transcendental.h -"
 
 [tasks."lint:all"]
-description = "Run all formatters/linters (read-only) — Rust + ShellCheck + actionlint + Ruff + Tombi + rumdl + system-call list + documented interfaces + x87 table"
+description = "Run all formatters/linters (read-only) — Rust + ShellCheck + actionlint + Ruff + Tombi + rumdl + system-call list + documented interfaces + guest printf argument order + x87 table"
 depends = [
   "rust:check",
   "shell:check",
@@ -186,6 +190,7 @@ depends = [
   "markdown:check",
   "docs:syscalls",
   "docs:interfaces",
+  "guests:printf-order",
   "x87:table:check",
 ]
 

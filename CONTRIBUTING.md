@@ -88,6 +88,12 @@ give such a heading an explicit id, such as
 `lint:all` also checks that `tests/guests/processes/x87_transcendental.h`, the
 x87 transcendental results, is what `x87_transcendental.py` writes; after
 changing the script, `mise run x87:table` writes the header again.
+`lint:all` also fails on a guest `printf` with two or more arguments that call
+something or read `errno`, since gcc runs them right to left and a row may read
+before it writes. Run the calls into variables first, in the label's order, or,
+when the row does not depend on the order, add the line the check prints to
+`scripts/printf-order-allow.txt` with one of the reasons its header defines
+(`mise run guests:printf-order`).
 
 The emulator is correct when it matches native x86-64 Linux. Differential tests,
 line coverage (80% floor), and fuzzing only produce real evidence on x86-64

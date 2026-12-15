@@ -17681,10 +17681,12 @@ static void cr_climb(void) {
         printf("lstat %s: %d %o\n", all[i], r ? errno : 0, r ? 0 : st.st_mode & S_IFMT);
     }
     int fd = open("/over/../../made", O_WRONLY | O_CREAT | O_EXCL, 0644);
-    printf("made: %d %d\n", fd < 0 ? errno : 0, access("/d/made", F_OK) ? errno : 0);
+    int made_errno = fd < 0 ? errno : 0;
+    printf("made: %d %d\n", made_errno, access("/d/made", F_OK) ? errno : 0);
     close(fd);
     fd = open("/none/../../unmade", O_WRONLY | O_CREAT, 0644);
-    printf("unmade: %d %d\n", fd < 0 ? errno : 0, access("/unmade", F_OK) ? errno : 0);
+    int unmade_errno = fd < 0 ? errno : 0;
+    printf("unmade: %d %d\n", unmade_errno, access("/unmade", F_OK) ? errno : 0);
     printf("rename: %d", rename("/over/../../made", "/deep/../../moved") ? errno : 0);
     printf(" link: %d", link("/over/../../moved", "/over/../../hard") ? errno : 0);
     printf(" unlink: %d %d", unlink("/over/../../moved") ? errno : 0, unlink("/d/hard") ? errno : 0);
@@ -17703,11 +17705,13 @@ static void cr_climb(void) {
     int d = open("/over", O_RDONLY | O_DIRECTORY);
     char buf[8] = {0};
     fd = openat(d, "../../f", O_RDONLY);
-    printf("openat: %d %s\n", fd < 0 ? errno : 0, read(fd, buf, 7) > 0 ? buf : "");
+    int at_errno = fd < 0 ? errno : 0;
+    printf("openat: %d %s\n", at_errno, read(fd, buf, 7) > 0 ? buf : "");
     close(fd);
     fd = openat(d, "../../../d/side/../../../../over/../f", O_RDONLY);
     memset(buf, 0, sizeof buf);
-    printf("openat up: %d %s\n", fd < 0 ? errno : 0, read(fd, buf, 7) > 0 ? buf : "");
+    int up_errno = fd < 0 ? errno : 0;
+    printf("openat up: %d %s\n", up_errno, read(fd, buf, 7) > 0 ? buf : "");
     close(fd);
     close(d);
     if (chdir("/")) printf("chdir errno=%d\n", errno);
@@ -18033,8 +18037,9 @@ static void cr_gone_dirs(void) {
            cr_stat_at(dirs[1], "."), cr_stat_at(dirs[1], ".."), cr_stat_at(dirs[1], "../.."),
            cr_stat_at(dirs[2], ".."), cr_stat_at(dirs[2], "."), cr_stat_at(dirs[2], ""));
     int held = openat(dirs[2], "..", O_PATH);
+    int held_errno = held < 0 ? errno : 0;
     printf("gone ends: open fd/..=%d path=%d write=%d create=%d thread/.=%d fd/.=%d\n",
-           cr_openat(dirs[2], ".."), held < 0 ? errno : 0,
+           cr_openat(dirs[2], ".."), held_errno,
            openat(dirs[2], "..", O_WRONLY) < 0 ? errno : 0,
            openat(dirs[2], "..", O_RDONLY | O_CREAT, 0600) < 0 ? errno : 0,
            cr_openat(dirs[1], "."), cr_openat(dirs[2], "."));
@@ -19207,7 +19212,8 @@ static int bd_inner(void) {
     printf(" rename=%d", mt_result(rename(inner, renamed)));
     bd_line(dst4, &id, &parent, root, kind);
     printf(" root=%s", root);
-    printf(" first=%d kept=%d\n", mt_result(umount2(sub, 0)), access(kept, F_OK) ? errno : 0);
+    int kept_first = mt_result(umount2(sub, 0));
+    printf(" first=%d kept=%d\n", kept_first, access(kept, F_OK) ? errno : 0);
     return 0;
 }
 static int binds_case(void) {
@@ -23192,8 +23198,9 @@ static int generated_enotdir_case(void) {
     if (self < 0 || dev < 0) return 1;
     struct stat st;
     int fd = openat(self, "status/", O_RDONLY | O_CLOEXEC);
+    int status_errno = fd < 0 ? -errno : 0;
     printf("at self status/ open=%d stat=%d status/x=%d; dev null/ open=%d null/x=%d\n",
-           fd < 0 ? -errno : 0,
+           status_errno,
            fstatat(self, "status/", &st, 0) < 0 ? -errno : 0,
            fstatat(self, "status/x", &st, 0) < 0 ? -errno : 0,
            openat(dev, "null/", O_RDONLY | O_CLOEXEC) < 0 ? -errno : 0,
@@ -24012,7 +24019,8 @@ static int shmem_fault_charge_case(void) {
     int fd = memfd_create("charge", 0);
     if (fd < 0 || ftruncate(fd, 4 * 4096)) return 83;
     char byte;
-    printf("pread=%ld blocks=%ld\n", (long)pread(fd, &byte, 1, 0), sf_blocks(fd));
+    long pread_got = (long)pread(fd, &byte, 1, 0);
+    printf("pread=%ld blocks=%ld\n", pread_got, sf_blocks(fd));
     char *shared = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     char *private = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     if (shared == MAP_FAILED || private == MAP_FAILED) return 84;
@@ -25931,7 +25939,8 @@ static void *glf_worker(void *unused) {
            glf_count("/proc/thread-self/fd") > 0, glf_count("/proc/self/fdinfo"));
     struct stat st;
     int opened = open("/proc/self/fd/1", O_RDONLY);
-    printf("fd/1 open=%d stat=%d\n", opened < 0 ? -errno : 0,
+    int fd1_errno = opened < 0 ? -errno : 0;
+    printf("fd/1 open=%d stat=%d\n", fd1_errno,
            stat("/proc/self/fd/1", &st) < 0 ? -errno : 0);
     if (opened >= 0) close(opened);
     printf("maps=%ld smaps=%ld cmdline=%ld thread-self maps>0=%d cmdline>0=%d\n",
@@ -31541,7 +31550,8 @@ static int vector_flags_case(void) {
     unlink(path);
     char got[16] = {0};
     if (write(fd, "abcdef", 6) != 6) return 81;
-    printf("pwritev2 at=%ld pos=%ld\n", vf_pwritev2(fd, "XYZ", 3, 1, 0), (long)lseek(fd, 0, SEEK_CUR));
+    long at_written = vf_pwritev2(fd, "XYZ", 3, 1, 0);
+    printf("pwritev2 at=%ld pos=%ld\n", at_written, (long)lseek(fd, 0, SEEK_CUR));
     lseek(fd, 3, SEEK_SET);
     long r = vf_preadv2(fd, got, 8, -1, 0);
     printf("preadv2 here=%ld got=%.*s pos=%ld\n", r, (int)(r > 0 ? r : 0), got, (long)lseek(fd, 0, SEEK_CUR));
@@ -32932,7 +32942,8 @@ static int mseal_case(void) {
     printf("mseal hole=%ld mprotect-after=%ld remapped=%d\n", hole, after_hole, again == p + 2 * page);
     /* Seal the middle two pages; again is fine. */
     p[page] = 7;
-    printf("mseal middle=%ld twice=%ld\n", ms_seal(p + page, 2 * page, 0), ms_seal(p + page, page, 0));
+    long sealed_middle = ms_seal(p + page, 2 * page, 0);
+    printf("mseal middle=%ld twice=%ld\n", sealed_middle, ms_seal(p + page, page, 0));
     /* mprotect applies the pages before the first sealed one, then EPERM,
      * even for the protection it has. */
     long protect = ms_err(mprotect(p, 4 * page, PROT_READ));
@@ -33669,11 +33680,13 @@ static int process_vm_case(void) {
     struct iovec r2[2] = {{pv_buf, 4}, {hole, 4}};
     struct iovec l4 = {got, 4};
     long bounded = pv(310, child.pid, &l4, 1, r2, 2, 0);
+    long into_hole = pv_read(child.pid, hole - 4, 8, pv_buf, 8);
+    long at_hole = pv_read(child.pid, hole, 8, pv_buf, 8);
+    long from_hole = pv_write(child.pid, hole - 2, 4, pv_buf, 4);
+    long from_read_only = pv_write(child.pid, ro, 4, pv_buf + 8, 4);
     printf("process_vm local into-hole=%ld at-hole=%ld from-hole=%ld from-read-only=%ld "
            "bounded=%ld\n",
-           pv_read(child.pid, hole - 4, 8, pv_buf, 8), pv_read(child.pid, hole, 8, pv_buf, 8),
-           pv_write(child.pid, hole - 2, 4, pv_buf, 4), pv_write(child.pid, ro, 4, pv_buf + 8, 4),
-           bounded);
+           into_hole, at_hole, from_hole, from_read_only, bounded);
     /* The checks, in order: flags, the local array, nothing to copy, the
      * remote array, nothing to copy, then the task. */
     long gone = 4194303;
@@ -35154,7 +35167,8 @@ static int shm_case(const char *self) {
     shm_show_user("", vm, other);
     shm_show_user("stamps vm-detach", vm, shm_vm_run(3));
     errno = 0;
-    printf("stamps vm-detached-here=%ld errno=%d\n", syscall(SYS_shmdt, shm_vm_at), errno);
+    long detached_here = syscall(SYS_shmdt, shm_vm_at);
+    printf("stamps vm-detached-here=%ld errno=%d\n", detached_here, errno);
     /* The last of the processes in a space to let it go closes what it
        still has as itself (`exit_mmap`): a child attaches, starts one in
        its space and exits first; this process adopts that one and reaps
@@ -39171,7 +39185,8 @@ static int time_offset_waits_case(void) {
     sigprocmask(SIG_BLOCK, &usr2, NULL);
     errno = 0;
     long made = syscall(SYS_unshare, NS_NEWTIME);
-    printf("unshare=%ld errno=%d set=%ld\n", made, errno, to_put("monotonic 1000 0\nboottime 2000 0\n"));
+    int unshare_errno = errno;
+    printf("unshare=%ld errno=%d set=%ld\n", made, unshare_errno, to_put("monotonic 1000 0\nboottime 2000 0\n"));
     fflush(stdout);
     pid_t g = child();
     if (g == 0) {
@@ -43081,8 +43096,9 @@ int main(int argc, char **argv) {
             const char *named = if_indextoname(1, index_name);
             errno = 0;
             const char *unnamed = if_indextoname(1000000, unknown_name);
+            int unnamed_errno = errno;
             printf("index: lo=%u nope=%u name=%s other=%d errno=%d\n", if_nametoindex("lo"), if_nametoindex("nope"),
-                   named ? named : "-", unnamed != NULL, errno);
+                   named ? named : "-", unnamed != NULL, unnamed_errno);
             /* Down: the link alone, and no address. */
             unsigned char family = 0;
             nl_answer(fd, nl_send(fd, 18, NL_F_REQUEST | NL_F_DUMP, &family, 1), port, "down link");
@@ -43449,7 +43465,8 @@ int main(int argc, char **argv) {
         printf("lstat=%d mode=%o stat=%d mode=%o links=%lu size=%ld inode=%d\n", listed, link.st_mode, stated,
                file.st_mode, (unsigned long)file.st_nlink, (long)file.st_size, file.st_ino == number);
         errno = 0;
-        printf("missing=%d errno=%d\n", lstat("/proc/self/ns/nothing", &link), errno);
+        int ns_missing = lstat("/proc/self/ns/nothing", &link);
+        printf("missing=%d errno=%d\n", ns_missing, errno);
         /* An open namespace file is a handle: reading is EINVAL, seeking
            ESPIPE, and its descriptor's link names the namespace. */
         int fd = ns_open("self", "uts");
@@ -43469,7 +43486,8 @@ int main(int argc, char **argv) {
         printf(" fstat-inode=%d fd-link=%d\n", held.st_ino == file.st_ino, !strcmp(fd_link, buf));
         close(fd);
         errno = 0;
-        printf("o-directory=%d errno=%d\n", open("/proc/self/ns/uts", O_RDONLY | O_DIRECTORY), errno);
+        int o_directory = open("/proc/self/ns/uts", O_RDONLY | O_DIRECTORY);
+        printf("o-directory=%d errno=%d\n", o_directory, errno);
         /* sethostname and setdomainname: CAP_SYS_ADMIN, then at most 64
            bytes; a negative length is EINVAL too. All of it in a new UTS
            namespace, which the parent does not see. */
@@ -45658,7 +45676,8 @@ int main(int argc, char **argv) {
         while (write(p[1], chunk, sizeof chunk) > 0) writes++;
         errno = 0;
         r = write(p[1], "x", 1);
-        printf("  full=%ld errno=%d in=%d\n", r, errno, io_count(POLL_IN) == writes + 2);
+        int full_errno = errno;
+        printf("  full=%ld errno=%d in=%d\n", r, full_errno, io_count(POLL_IN) == writes + 2);
         close(p[0]); close(p[1]);
         puts("pipe-blocking");
         /* A blocking read signals the writer once, as it ends; a blocking
@@ -47016,7 +47035,8 @@ int main(int argc, char **argv) {
             printf("kind %d\n", kinds[k]);
             io_async(sv[1], IO_RT);
             n = send_fds(sv[0], data, sizeof data, &sv[0], 1);
-            printf("  send=%ld errno=%d in=%d\n", n, n < 0 ? errno : 0, io_count(POLL_IN));
+            int send_errno = n < 0 ? errno : 0;
+            printf("  send=%ld errno=%d in=%d\n", n, send_errno, io_count(POLL_IN));
             n = receive_fd(sv[1], got, sizeof got, MSG_PEEK | MSG_DONTWAIT, &fd, &flags);
             printf("  peek=%ld fd=%d\n", n, fd >= 0);
             if (fd >= 0) close(fd);
@@ -47030,7 +47050,8 @@ int main(int argc, char **argv) {
             value = 10000;
             setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &value, sizeof value);
             n = send_fds(sv[0], data, 2 * 9936, &sv[0], 1);
-            printf("  small-send=%ld errno=%d in=%d\n", n, n < 0 ? errno : 0, io_count(POLL_IN));
+            int small_errno = n < 0 ? errno : 0;
+            printf("  small-send=%ld errno=%d in=%d\n", n, small_errno, io_count(POLL_IN));
             n = receive_fd(sv[1], got, sizeof got, MSG_DONTWAIT, &fd, &flags);
             printf("  small=%ld fd=%d\n", n, fd >= 0);
             if (fd >= 0) close(fd);
@@ -47253,7 +47274,8 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) {
             errno = 0;
             int fd = open(links[i], O_PATH | O_NOFOLLOW);
-            printf("%s: open=%d errno=%d flags=%#o\n", names[i], fd >= 0, fd < 0 ? errno : 0, fcntl(fd, F_GETFL));
+            int link_errno = fd < 0 ? errno : 0;
+            printf("%s: open=%d errno=%d flags=%#o\n", names[i], fd >= 0, link_errno, fcntl(fd, F_GETFL));
             if (fd < 0) continue;
             struct stat st = {0}, at = {0};
             fstat(fd, &st);

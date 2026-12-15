@@ -1,0 +1,555 @@
+# Guest printf calls that scripts/printf-order.py finds but whose output does
+# not depend on the order in which C runs their arguments (gcc: right to left).
+#
+# Each line is `path fingerprint reason | label`. The fingerprint hashes the
+# call's text, so a changed call is checked again; the check prints the line to
+# add. The label is the call's format string, to find it. Read the call and the
+# functions it uses before adding a line, and use one of these reasons:
+#
+#: reads No argument changes anything another argument reads or changes.
+#: separate The arguments that change state act on objects no other argument uses.
+#: unchanged The calls that could change shared state fail or change nothing here, in either order.
+
+tests/guests/encodings/approximate.c 67287b1284f22a44 reads | %08x rcp %08x rsqrt %08x
+tests/guests/encodings/approximate.c 98dacb8d539d0081 reads | largest rcp %08x -largest rcp %08x rsqrt in bound %d
+tests/guests/encodings/approximate.c 046216530d8726df reads | -largest rsqrt %08x -1 rsqrt %08x
+tests/guests/encodings/approximate.c fe16d8c3c401a52f reads | rcpss %08x %08x %08x
+tests/guests/encodings/approximate.c b3f61fe00c22dee1 reads | rsqrtss %08x %08x %08x
+tests/guests/encodings/approximate.c 505b3dc1a1ac745a reads | rcpss memory %08x %08x %08x %08x
+tests/guests/network/network.c 2c4565fc13d2f637 reads | round %d ssthresh=%u reordering=%u
+tests/guests/network/network.c a3b1070256ee3dca reads | accept-ok=%d len=%u cloexec=%d nonblock=%d
+tests/guests/processes/bpf-prog.c e4b44168de121c18 reads | link %s flags %#x fd flags %d
+tests/guests/processes/bpf-prog.c 6e9fb4cf45ec0745 reads | sent %ld received %ld
+tests/guests/processes/bpf-prog.c 650a494908386236 reads | %s attach %d sent %ld A %ld
+tests/guests/processes/bpf-prog.c 32b27e3eb52d304d reads | %s header zeroed %d rest same %d untouched after %d
+tests/guests/processes/bpf-prog.c dfa81d15d3d0a489 reads | the same program %d, close-on-exec %d
+tests/guests/processes/bpf.c cd4ff516332e48d8 reads | cloexec %d access %d
+tests/guests/processes/bpf.c 3854e1500901bda2 unchanged | read %ld write %ld
+tests/guests/processes/bpf.c 99ac79f8f5492e1b reads | access read only %d write only %d
+tests/guests/processes/bpf.c 859f5b152bac46fa unchanged | read only update %ld lookup %ld
+tests/guests/processes/bpf.c 528a6c372ce7742c unchanged | write only lookup %ld next %ld update %ld
+tests/guests/processes/bpf.c 1e992e9343f8ce6e reads | fd by id %s same %d cloexec %d access %d
+tests/guests/processes/bpf.c bcdedf7fd9643aef unchanged | read only access %d update %ld write only access %d lookup %
+tests/guests/processes/bpf.c 1e6701f58a1c86fd unchanged | %s read only push %ld pop %ld
+tests/guests/processes/bpf.c e75471813dc16e42 unchanged | %s frozen push %ld peek %ld
+tests/guests/processes/bpf.c b7b49271edc2f201 reads | array of maps lookup batch %ld count %u out %u keys %u %u sa
+tests/guests/processes/bpf.c 87a10f4b36da1236 reads | frozen: rw %ld, r %ld
+tests/guests/processes/bpf.c ec78beea0bf0e6f6 reads | whole %ld, second page %ld, past %ld, three pages %ld, one b
+tests/guests/processes/bpf.c 3eb7c7fcd631d171 reads | private %ld, exec %ld, none %ld
+tests/guests/processes/bpf.c 0e26c303436654c3 reads | read-only fd: r %ld, rw %ld; write-only fd: r %ld, w %ld
+tests/guests/processes/bpf.c 377f4aa35cedfd19 reads | not mappable %ld, hash %ld, read-only for programs: rw %ld, 
+tests/guests/processes/bpf.c 4354898b370fd146 unchanged | no map %ld, no descriptor %ld
+tests/guests/processes/bpf.c e34e95c7f5e425c5 unchanged | get fd %ld, both %ld
+tests/guests/processes/bpf.c da734affbdf9d6cf unchanged | get dir %ld, plain %ld, none %ld, dotted %ld
+tests/guests/processes/bpf.c 7f43e8d8267c63fc separate | fifo %ld, file %ld
+tests/guests/processes/bpf.c b064ba5a3f057855 unchanged | dotted stat %ld, past it %ld, open %ld, unlink %ld, access %
+tests/guests/processes/bpf.c 75345bad041c4c09 separate | unlink %ld %ld %ld %ld
+tests/guests/processes/bpf.c 98355f1110604399 unchanged | chmod root %ld, chown root %ld
+tests/guests/processes/bpf.c b172ec3c25589f97 reads | info %ld whole=%ld written=%d start=%d len=%u
+tests/guests/processes/copy-out-ipc.c 33dacfc18e5310e7 reads | mq_timedreceive prio=%ld prio-untouched=%d text-untouched=%d
+tests/guests/processes/copy-out-ipc.c 53ab532b5f248829 reads | io_uring_setup straddling=%ld prefix=%d same-free-fd=%d
+tests/guests/processes/copy-out.c 4e59f88eb028cc02 reads | %s first-off=%ld kept=%d left=%d
+tests/guests/processes/copy-out.c 3068c37833ce113c reads | %s first-reclen=%ld ino-written=%d off-written=%d left=%d
+tests/guests/processes/copy-out.c 95fdfb5269e3b73c reads | %s name=%ld reclen-written=%d left=%d
+tests/guests/processes/copy-out.c 3f22663adf89c787 reads | read part=%ld wrote=%d pos=%ld next=%d
+tests/guests/processes/copy-out.c 03ada21c6553b817 reads | seq part=%ld wrote=%d pos=%ld rest=%d
+tests/guests/processes/copy-out.c 26956b201ef92bc0 reads | getsockopt pidfd=%ld wrote=%d len=%u next-free=%d
+tests/guests/processes/copy-out.c b26061337d0dcf43 reads | stream iovecs=%ld head=%d tail=%d namelen=%u flags=%#x
+tests/guests/processes/copy-out.c fa2f089ba498e298 reads | stream rights=%ld wrote=%d installed=%d
+tests/guests/processes/copy-out.c fc036cfa7d8ac67c reads | socketpair half=%ld wrote=%d next-free=%d
+tests/guests/processes/copy-out.c cdd6857af9a3b067 reads | rt_sigaction part=%ld wrote=%d sigaltstack part=%ld wrote=%d
+tests/guests/processes/copy-out.c a331568b9266b73e reads | time part=%d untouched=%d getcpu part=%ld cpu-untouched=%d n
+tests/guests/processes/copy-out.c 80ed97c5541ecb25 reads | udp iovecs=%ld head=%d tail=%d namelen=%u flags=%#x
+tests/guests/processes/copy-out.c 9b42c09bb3da0a41 separate | waitid fields=%ld signo=%d errno=%d code=%d gap-untouched=%d
+tests/guests/processes/copy-out.c a82ca060c842f099 reads | sched_getattr tail=%ld struct-untouched=%d tail-zero=%d
+tests/guests/processes/dynamic.c 5d59a96bf1935609 reads | ran: argc=%d uid=%d euid=%d secure=%lu dumpable=%d
+tests/guests/processes/dynamic.c 24af1eb67641c40a reads | relocated: %s %d
+tests/guests/processes/fanotify.c 02ae11f2a4f8f9ba unchanged | bad event flags=%ld rdwr3=%ld trunc=%ld
+tests/guests/processes/fanotify.c 36f820d22f0ee72f unchanged | target alone=%ld target dfid name=%ld
+tests/guests/processes/fanotify.c 89edd91f2b2ed6bc unchanged | mnt content=%ld mnt fid=%ld mnt fd error=%ld mnt=%ld
+tests/guests/processes/fanotify.c 59b663c2b985f33a reads | fd flags=%#o cloexec=%d
+tests/guests/processes/fanotify.c cbdf22d537bfb992 unchanged | no command=%ld two=%ld
+tests/guests/processes/fanotify.c 1fc78a3a72d2f150 unchanged | bad fd=%ld not fanotify=%ld
+tests/guests/processes/fanotify.c 7e5af499b17f3d4c unchanged | mount event=%ld mntns=%ld
+tests/guests/processes/fanotify.c 04669ca76fbd47b5 unchanged | perm notif=%ld perm content=%ld pre content=%ld
+tests/guests/processes/fanotify.c cc87ebc970c39d7a unchanged | inode event fd mode=%ld fid mount=%ld
+tests/guests/processes/fanotify.c 327dcc89aac7e479 unchanged | by fd=%ld bad dfd=%ld
+tests/guests/processes/fanotify.c eea6a4a7cc86853b separate | ignore dir=%ld ignore mount=%ld
+tests/guests/processes/fanotify.c 7973b24d68c064cb separate | proc fid sb=%ld proc fid inode=%ld
+tests/guests/processes/fanotify.c 135c445e5cac89a6 unchanged | pipe sb=%ld pipe inode=%ld
+tests/guests/processes/fanotify.c 3eb047fa249c5b1d reads | mask=%#llx pid=%s pidfd=%s cloexec=%d signal=%ld
+tests/guests/processes/fanotify.c 69b6a5235bca0b7b unchanged | unknown=%ld negative=%ld
+tests/guests/processes/fanotify.c c23508da2c731f7b separate | umount=%ld %ld
+tests/guests/processes/fanotify.c 62b5e16b72054156 separate | mark=%ld detach only=%ld
+tests/guests/processes/fanotify.c 0312e0d270e4402d separate | own=%ld %ld
+tests/guests/processes/ignored-signals.c 6fb2b7a9a3824a82 reads | %d %s pending=%d %ld errno=%d pending=%d
+tests/guests/processes/ignored-start.c 32d255439608ec66 reads | %s: INT %s QUIT %s PIPE %s TERM %s USR1 %s
+tests/guests/processes/init-signals.c 922f38fa58ef52c8 reads | ppoll %d errno=%d pending=%d
+tests/guests/processes/init-signals.c fb16fc98a668cd6d reads | epoll_pwait %d errno=%d pending=%d
+tests/guests/processes/init-signals.c ac8765091ac862fe reads | pselect %d errno=%d pending=%d
+tests/guests/processes/inotify.c abb66079c8d7ec3d reads | plain fl=%#x fd=%d; fd fl=%#x fd=%d
+tests/guests/processes/inotify.c 826d8b88539ae096 separate | flags unknown=%ld connectable-fid=%ld connectable-empty=%ld
+tests/guests/processes/inotify.c 79bf2df9e59906d1 separate | missing=%ld fault=%ld
+tests/guests/processes/inotify.c 65ddb2dbd67dd048 reads | flags=%#o cloexec=%d same=%d signal=%ld
+tests/guests/processes/inotify.c b064eb5c831800fc unchanged | flags creat=%ld trunc=%ld directory=%ld path=%ld
+tests/guests/processes/inotify.c 18f64858d5d03af6 unchanged | flag=%ld fault=%ld
+tests/guests/processes/inotify.c 5ed336f56c663786 unchanged | mount bad=%ld closed=%ld
+tests/guests/processes/inotify.c 0c074e4e3d1d3ec6 reads | cwd=%d memfd=%d
+tests/guests/processes/inotify.c c45c25d09e38b988 reads | body fault=%ld cwd=%d
+tests/guests/processes/inotify.c 3999f01f98b24f1d separate | mkfifo=%ld %ld
+tests/guests/processes/inotify.c 01fffe57dbd8a1f5 separate | setown=%ld setsig=%ld
+tests/guests/processes/inotify.c a4ec0320001ea29d separate | mkdir=%ld %ld
+tests/guests/processes/inotify.c d53859df304e2975 separate | mkfifo=%ld %ld
+tests/guests/processes/inotify.c 5cd7e0b59e198ccf unchanged | regular=%ld regular-none=%ld regular-multishot-only=%ld
+tests/guests/processes/inotify.c 000b2daff7160d7a unchanged | o-path=%ld bad=%ld closed=%ld
+tests/guests/processes/inotify.c 0495047c6c0e208b reads | setpgid=%ld group-is-self=%d set=%ld group-owner-kept=%d
+tests/guests/processes/inotify.c e5c0ca8472fad1ff unchanged | rm file=%ld other=%ld
+tests/guests/processes/keys.c 2c1309aac87edab8 separate | zero=%ld negative=%ld past=%ld
+tests/guests/processes/mqueue.c e40c4f22041605f3 unchanged | open: missing=%ld empty=%ld slash=%ld dot=%ld dotdot=%ld lon
+tests/guests/processes/mqueue.c 0282a7afb5148508 unchanged | open: attr-fault=%ld attr-fault-bad-name=%ld no-messages=%ld
+tests/guests/processes/mqueue.c f59a2d9d92b3d0b9 unchanged | root: many=%d too-many=%ld huge=%d too-huge=%ld
+tests/guests/processes/mqueue.c 65f8c580730a0fec reads | default: cloexec=%d flags=%o stat=%ld mode=%o size=%ld links
+tests/guests/processes/mqueue.c d81f07a1f2939469 unchanged | default: exclusive=%ld both-modes=%ld again=%d
+tests/guests/processes/mqueue.c f3e102a993447436 unchanged | send: timeout-fault=%ld bad-nanos=%ld negative=%ld prio=%ld 
+tests/guests/processes/mqueue.c 4774588ac684e631 unchanged | send: read-only=%ld read-only-big=%ld big=%ld fault=%ld larg
+tests/guests/processes/mqueue.c f85654e3797a9142 unchanged | receive: timeout-fault=%ld pipe=%ld write-only=%ld small=%ld
+tests/guests/processes/mqueue.c d27eb0980eb372be unchanged | attr: bad-flags=%ld bad-flags-bad-fd=%ld new-fault=%ld old-f
+tests/guests/processes/mqueue.c 9c0cb42c31949808 unchanged | no-mode: open=%d send=%ld receive=%ld
+tests/guests/processes/mqueue.c 08d578f1298fdf09 unchanged | user: eleven=%ld large=%ld ten=%d
+tests/guests/processes/mqueue.c 9b122e4834c38986 unchanged | user: read-roots=%ld write-open=%ld read-open=%d unlink-root
+tests/guests/processes/mqueue.c 6fa9ff5ea98161d5 reads | poll-%d: n=%ld revents=%x,%x select=%ld in=%d out=%d
+tests/guests/processes/mqueue.c e742c59539124225 separate | epoll: add=%ld,%ld empty=%d,%d
+tests/guests/processes/mqueue.c 1a238be56e4d66f2 separate | epoll: drained=%d,%d
+tests/guests/processes/mqueue.c 17e03fed590f3a31 unchanged | checks: kind=%ld kind-bad-fd=%ld signal=%ld fault=%ld bad-fd
+tests/guests/processes/mqueue.c b756e10d61491127 unchanged | checks: thread-pipe=%ld thread-unix=%ld thread-no-fd=%ld coo
+tests/guests/processes/net-dev-counters.c 49f7ebe1e1bd1f68 reads | running: %d %d
+tests/guests/processes/net-dev-ndisc.c aee798671a986638 reads | running: %d %d
+tests/guests/processes/net-dev-tcp.c 80fba069cfc99716 reads | running: %d %d
+tests/guests/processes/netlink-options.c 25060f085a1eaa27 separate | listen all=%ld weak=%ld
+tests/guests/processes/netlink-options.c 1f8c977e06a0f23e unchanged | user: set=%ld clear=%ld
+tests/guests/processes/no-new-privs.c 7a76ce58349ec413 reads | own setter=%d main=%d main-shown=%d main-made=%d setter-made
+tests/guests/processes/no-new-privs.c 24987e9158e848f1 reads | %s setter=%d synced=%d main=%d main-shown=%d
+tests/guests/processes/no-new-privs.c 081d307e469903fe reads | shown main=%d waiter=%d
+tests/guests/processes/perf.c f1ec7023bd38a3f8 reads | open %d cloexec %d access %d
+tests/guests/processes/perf.c 11bffd649fb8a3e4 unchanged | filter %ld unreadable %ld too long %ld
+tests/guests/processes/perf.c 18bd460ebadb6187 unchanged | bpf no fd %ld not a program %ld
+tests/guests/processes/perf.c 66dfd560afd80519 unchanged | modify software type %ld own %ld other type %ld unreadable %
+tests/guests/processes/perf.c 92621b7bd75358bc reads | disabled: on stayed %d off stayed %d at 0 %d
+tests/guests/processes/perf.c c04c5a891ada1932 reads | enabled: on grew %d off grew %d
+tests/guests/processes/perf.c c5436c7c0d78b9ee reads | inherit_thread has it %d plain has it %d
+tests/guests/processes/perf.c a736af88345a040c reads | sleeps: switches %d user %d
+tests/guests/processes/perf.c 5f39ddf7799eba1a unchanged | past limit: within %ld over %ld
+tests/guests/processes/perf.c 3e76f38cb2aad901 separate | write user page %d data page %d
+tests/guests/processes/perf.c b41c8e22eed09bb0 reads | version %u compat %u lock even %d index %u
+tests/guests/processes/perf.c 67e37db29fecec2c reads | size %u data offset %llu size %llu head %llu tail %llu
+tests/guests/processes/perf.c 649f91ef9b62c181 reads | count %d times %d
+tests/guests/processes/perf.c 92b648e5696a4954 reads | after a sleep: kept before %d count %d grew %d enabled grew 
+tests/guests/processes/perf.c d29f98dbdbe9fe92 reads | closed %ld: mapped %d data size %llu
+tests/guests/processes/perf.c d0d0f5ad5b785ac4 reads | paused %ld kept %d lost more %d
+tests/guests/processes/perf.c 9ce96a9166e417ed reads | here: before %d own %d child %d
+tests/guests/processes/perf.c be454ec40570d85a reads | other: own %d child %d
+tests/guests/processes/perf.c 81943038b3c1fa0c reads | off: same %d samples %d
+tests/guests/processes/proc-net-sockets.c fac189e4bc316c2b reads | eth=%s pid=%s groups=%s rmem=%d wmem=%s dump=%s drops=%s %s
+tests/guests/processes/process.c 9b2b6feae51e8bd0 reads | %s=%d errno=%d cloexec=%d nonblock=%d async=%d
+tests/guests/processes/process.c 3263701e3a20b4c5 reads | cloexec=%d signal=%ld exited=%d
+tests/guests/processes/process.c 8625d923afd774b1 reads | %s: %s type=%u family=%u state=%u timer=%u retrans=%u sport=
+tests/guests/processes/process.c f5647117c7111a3d reads | init: pid=%d tid=%ld ppid=%d pgrp=%d sid=%d
+tests/guests/processes/process.c cfa7aedd2ab56340 reads | sender: pid=%d ppid=%d none=%ld errno=%d
+tests/guests/processes/process.c 8eca99f6ddaaa457 reads | orphan: pid=%d ppid=%d
+tests/guests/processes/process.c 4730dfd4808279b4 reads | type=%d machine=%d
+tests/guests/processes/process.c 56a200b645bc1667 reads | cursig=%d own=%d
+tests/guests/processes/process.c 89d63fd23d75539c reads | signo=11 sicode=%d addr=%#llx
+tests/guests/processes/process.c 95e8026bbc78ff94 reads | signo=%d sicode=%d sender=%d
+tests/guests/processes/process.c 4528076a867e76ad reads | %s: uid=%u/%u/%u/%ld gid=%u/%u/%u/%ld status-uid=%s status-g
+tests/guests/processes/process.c 6a9c95de26153939 reads | %s: data=%.*s own=%d parent=%d uid=%d gid=%d
+tests/guests/processes/process.c 402aa1ff0357f50e reads | pr_uid=%u pr_gid=%u
+tests/guests/processes/process.c bd8ca3542ea48dae reads | execfn=%s name=%s uid=%d euid=%d secure=%lu dumpable=%d
+tests/guests/processes/process.c 8c3735dbc760feae reads | stat ppid=%d pgrp=%d session=%d
+tests/guests/processes/process.c 2e271b01f19eb9b5 reads | stat ppid=%d pgrp=%d session=%d tty=%s tpgid=%s
+tests/guests/processes/process.c 45e65d0ecaa5850f reads | status first=%d name=%s umask=%s state=%s
+tests/guests/processes/process.c 3916850bca1a2f7b reads | status tgid=%d pid=%d ppid=%d threads=%s
+tests/guests/processes/process.c 0aa70b060f4e9efa reads | %u\t%u\t%u\t%u
+tests/guests/processes/process.c 1df66496be04de7e reads | status uid=%d sigpnd=%s shdpnd=%s
+tests/guests/processes/process.c 72945db7cc2e629d reads | status sigblk=%s sigign=%s sigcgt=%s
+tests/guests/processes/process.c 26f9cb05111395db reads | exe same=%d link=%d same-file=%d
+tests/guests/processes/process.c 1940e0f7c7276f4c reads | proc lists kid=%d self=%d self-link=%d
+tests/guests/processes/process.c 5a972ce1c76101d4 reads | zombie status=%s name=%s umask=[%s]
+tests/guests/processes/process.c 6b71b755ca71af3c reads | task lists self=%d worker=%d
+tests/guests/processes/process.c 34494c500feead6a reads | task worker status name=%s tgid=%d pid=%d threads=%s
+tests/guests/processes/process.c 9ea5eb37031d664a reads | thread directory name=%s tgid=%d pid=%d listed=%d
+tests/guests/processes/process.c 82b5b7839302e9cf reads | %d/task/%d
+tests/guests/processes/process.c 4c6a6cf6aa433214 reads | thread-self link=%d is-link=%d listed=%d comm=%s
+tests/guests/processes/process.c 11f13b7a83380dc7 reads | touched: hwm+%ld rss+%ld
+tests/guests/processes/process.c 24075ec87d1eff90 reads | unmapped: hwm+%ld rss-%ld
+tests/guests/processes/process.c e10b60b863da2d84 reads | reset again: hwm-rss=%ld rss-%ld
+tests/guests/processes/process.c 534f58fae0f1eb5a reads | discarded: hwm+%ld rss-%ld
+tests/guests/processes/process.c e917158b87d89a15 reads | refilled: hwm+%ld rss+%ld
+tests/guests/processes/process.c 4c2cd08ef87e9aea reads | others: hwm+%ld rss-%ld
+tests/guests/processes/process.c 92f5ce2c02e5ea86 reads | after exec: self+%ld children-same=%d
+tests/guests/processes/process.c 843cc4968d2c1b39 reads | touched: self+%ld thread-self=%ld hwm-self=%ld
+tests/guests/processes/process.c c691d5ef0106a839 reads | waited: +%ld children+%ld self+%ld
+tests/guests/processes/process.c 025beb25b53ee4f7 reads | nested: +%ld children+%ld
+tests/guests/processes/process.c 2065f2e3cd9c7059 unchanged | bad char: %ld %ld %ld
+tests/guests/processes/process.c a0b9743e7d615537 reads | after thread exec: own-kept=%d not-leaders=%d start-is-leade
+tests/guests/processes/process.c 9ba7cc88fef6eafc reads | after exec: start-kept=%d minflt-kept=%d
+tests/guests/processes/process.c 13f130a9fe03352b reads | %s: priority=%ld nice=%ld threads=%ld rt_priority=%ld policy
+tests/guests/processes/process.c 4a115f4cc7e4c976 reads | referenced=%ld %ld
+tests/guests/processes/process.c 4a115f4cc7e4c976 reads | referenced=%ld %ld
+tests/guests/processes/process.c f77c9f1362d12fd2 reads | accessed: referenced=%ld %ld
+tests/guests/processes/process.c 4a115f4cc7e4c976 reads | referenced=%ld %ld
+tests/guests/processes/process.c f77c9f1362d12fd2 reads | accessed: referenced=%ld %ld
+tests/guests/processes/process.c 4a115f4cc7e4c976 reads | referenced=%ld %ld
+tests/guests/processes/process.c dc9da2adce2586ab reads | thread: registrations=%ld private=%ld
+tests/guests/processes/process.c b32f5e3bb50f150a reads | entries: %u %u
+tests/guests/processes/process.c 2e367ace56c9cf94 reads | clamped: %u %u
+tests/guests/processes/process.c bf9ec60fad618995 reads | rings: %u %u %u %u
+tests/guests/processes/process.c d4602428664ee4bd reads | pipe-ends: next=%d cloexec=%d nonblock=%d write=%zd read=%zd
+tests/guests/processes/process.c 0bcab28dee1e3557 separate | add: %d %d %d
+tests/guests/processes/process.c afd43c503df047b6 unchanged | epoll idle=%ld kernel=%ld not-epoll=%ld not-epoll-gone=%ld
+tests/guests/processes/process.c a1b3e8fad344421b separate | read %ld position %ld
+tests/guests/processes/process.c 9dffb5247002de9c reads | populate-read=%ld status=%d next=%d
+tests/guests/processes/process.c fbd82e588306581b reads | populate-hole=%ld first=%d last=%d
+tests/guests/processes/process.c c72e587ab3990e15 reads | three=%ld resident=%d %d %d byte=%d
+tests/guests/processes/process.c 666d81c3a53671f0 unchanged | invalidate=%ld async=%ld
+tests/guests/processes/process.c 77f0183dd56ec9fe separate | munlock=%ld vmas=%d dontneed=%ld
+tests/guests/processes/process.c 938b2614f7e82e1d separate | dontunmap old=%ld new=%ld
+tests/guests/processes/process.c 23577d868d9afe8e separate | future=%ld next=%ld munlockall=%ld moved=%ld next=%ld
+tests/guests/processes/process.c dd4e8c50db748301 unchanged | past-end=%ld within=%ld
+tests/guests/processes/process.c faf770432ad4c1fb reads | rss=%ld pss=%ld pss-dirty=%ld shared=%ld/%ld private=%ld/%ld
+tests/guests/processes/process.c 052863c00e640ea6 separate | memfd-sync: validate=%ld shared=%ld private=%ld
+tests/guests/processes/process.c 622c728d958d0764 separate | drop-locked=%ld drop-growsdown=%ld drop-hugetlb=%ld drop-fil
+tests/guests/processes/process.c e2ca1f34fc589189 separate | drop-populate=%ld drop-noreserve=%ld drop-stack=%ld
+tests/guests/processes/process.c 3f49454887e12ee8 separate | mlock=%ld onfault=%ld
+tests/guests/processes/process.c 1724b9c6ff20c496 separate | read: %s write: %s after: %s
+tests/guests/processes/process.c 7933aaf0c076dc6a reads | again=%ld dontneed=%ld guard: %s first: %s
+tests/guests/processes/process.c 8a92e5e2949553ad reads | child: guard: %s first: %s
+tests/guests/processes/process.c 94f139d83015a88c reads | remove=%ld removed: %s kept: %s
+tests/guests/processes/process.c e67f25c96ccdc42d reads | moved=%d guard: %s free: %s
+tests/guests/processes/process.c 063377408101a258 reads | dontunmap old: %s new: %s
+tests/guests/processes/process.c 240109fb61dcc58b reads | private-file=%ld shared-file=%ld %s %s
+tests/guests/processes/process.c 32c40247d3f26d84 reads | private-file: %s shared-file: %s
+tests/guests/processes/process.c a0655d169105df87 reads | get bad-which=%ld null=%ld
+tests/guests/processes/process.c 0790b6c3bdbe0e65 unchanged | set bad-pointer=%ld bad-usec=%ld bad-which=%ld
+tests/guests/processes/process.c 25c2f13444e877f9 reads | virtual fired=%d signo=%d now=%ld %ld
+tests/guests/processes/process.c f2e504d6b63c5e16 reads | child interval=%ld value=%ld
+tests/guests/processes/process.c 3a67c4ff6699d105 reads | process fired=%d code=%d value=%d interval=%ld left-in-range
+tests/guests/processes/process.c 81b6b63cef03092c reads | process disarmed old-interval=%ld now=%ld %ld
+tests/guests/processes/process.c 6d5c023a2da89920 reads | none expired=%ld %ld
+tests/guests/processes/process.c 7bd87b0e687fe961 reads | none bumped interval=%ld left-in-range=%d
+tests/guests/processes/process.c 920d0e5dcd4197df separate | gone set=%ld now=%ld %ld delete=%ld
+tests/guests/processes/process.c e1e4dd7fadbbcd63 unchanged | thread=%ld negative=%ld wide=%ld fault=%ld
+tests/guests/processes/process.c 794fa95a0f99ca86 unchanged | negative=%ld wide=%ld
+tests/guests/processes/process.c 9957565c0d63ed94 separate | delete=%ld %ld
+tests/guests/processes/process.c 698b0d2093d74b9c unchanged | adjtimex freq-past-range=%ld fault=%ld
+tests/guests/processes/process.c 6595ccf31bb8fdd0 unchanged | clock_settime monotonic=%ld cpu=%ld fault=%ld wide=%ld late=
+tests/guests/processes/process.c 437102aff44e810c unchanged | %s=%ld,%ld
+tests/guests/processes/process.c 1e9be6d54c770073 unchanged | settimeofday fault=%ld usec=%ld tz-fault=%ld
+tests/guests/processes/process.c 6f06623377e88699 separate | settimeofday now=%ld zone=%ld none=%ld
+tests/guests/processes/process.c 800377a6b6ed2695 separate | unlink: %d %d
+tests/guests/processes/process.c 79aae313401fdca9 unchanged | rmdir-up: %d unlink-up: %d
+tests/guests/processes/process.c cd27aa09e3f3437d unchanged | chdir none: %d f: %d loop: %d
+tests/guests/processes/process.c 556d8c7d755a3a7c reads | %s=%d %s=%d %s=%d
+tests/guests/processes/process.c d49d235a8809df26 reads | up: kernel=%d kernel/.=%d twice=%d file=%d none=%d
+tests/guests/processes/process.c 01c29979963d7d13 reads | chdir=%d relative=%d getcwd=%s
+tests/guests/processes/process.c 7b07658eefc99d75 reads | up: %s=%d %s=%d
+tests/guests/processes/process.c 7105555b8105f2eb reads | %s=%d/%d
+tests/guests/processes/process.c 4b5104e74ac9d187 reads | gone dirs: opened=%d chdir=%d status=%d task/n=%d task/..=%d
+tests/guests/processes/process.c 159650cdfae3e8c6 reads | gone ends: stat thread/.=%d thread/..=%d thread/../..=%d fd/
+tests/guests/processes/process.c 3af3c1166f63e7fb unchanged | gone ends: open fd/..=%d path=%d write=%d create=%d thread/.
+tests/guests/processes/process.c a820cc613cbc144e separate | task root itself: open=%d chdir=%d stat=%d
+tests/guests/processes/process.c 022250861c50399b unchanged | unprivileged missing=%ld notdir=%ld fault=%ld empty=%ld sear
+tests/guests/processes/process.c 9d3150ef6165d749 unchanged | unprivileged no-exec=%ld eperm=%ld
+tests/guests/processes/process.c 315dc22bd9a969eb reads | /proc=%d /tmp=%d
+tests/guests/processes/process.c e319d668ecb4c6bf unchanged | null-type=%d unknown-type=%d bad-option=%d flag-value=%d mis
+tests/guests/processes/process.c effcc956b885394c unchanged | fault type=%d source=%d data=%d target=%d
+tests/guests/processes/process.c c563c07fbcc65e3f unchanged | private not-root=%d two-types=%d
+tests/guests/processes/process.c b7be5b3f27035f84 unchanged | umount flags=%d not-mount=%d missing=%d expire-detach=%d loc
+tests/guests/processes/process.c 6c0c431d54360ad9 reads | read=%zd %.4s back=%d gone=%d
+tests/guests/processes/process.c 5f358ed7e28e96e8 reads | setns=%d sees=%d cwd=%s
+tests/guests/processes/process.c bb8b37cbd5c750ed reads | %s: getcwd %s, cwd %s, file=%d up=%d
+tests/guests/processes/process.c 6d45ad0de4c1c632 reads | links: up/.=%d out/sub/file=%d out/..=%d
+tests/guests/processes/process.c 5edf641ce0927c4f reads | root moved out: /top=%d /..=%d ..=%d
+tests/guests/processes/process.c 88c7912f6b7417f8 reads | %s: open %s, mapped %s
+tests/guests/processes/process.c b742c8b04092a17b reads | same file=%d device=%d
+tests/guests/processes/process.c 54f84cad19a066ce reads | mountinfo lines=%d root=%d statx=%d own=%d
+tests/guests/processes/process.c 0261dab0e9b3c2d6 unchanged | null=%d empty=%d missing=%d dir-on-file=%d file-on-dir=%d
+tests/guests/processes/process.c f760ff78171d4e7a reads | dirfd-x=%d dirfd-y=%d
+tests/guests/processes/process.c 05c2f7fbb0ae474d reads | flat-x=%d flat-y=%d flat-dev=%d lines=%d
+tests/guests/processes/process.c 64cf7df32cb36586 reads | tree-y=%d lines=%d
+tests/guests/processes/process.c eea7c6f23214fff8 unchanged | %s: setfl=%d set=%d
+tests/guests/processes/process.c 5857c06c8cf9ef99 reads | after exec: program=%d data=%d stack=%d vdso=%d
+tests/guests/processes/process.c a3b8226adecea1f0 reads | before: private=%d shared=%d
+tests/guests/processes/process.c 06019055873c7aa6 reads | on: private=%d shared=%d stack=%d vdso=%d
+tests/guests/processes/process.c 4add36ba0dedfb3a reads | unmerged: %d private=%d
+tests/guests/processes/process.c 57c0dedca3e89537 unchanged | setsid again: %d same=%d
+tests/guests/processes/process.c dee85a11688c299c reads | %s: effective=%lld,%lld
+tests/guests/processes/process.c fa056b50d3213755 reads | flags read-direct=%d write-direct=%d
+tests/guests/processes/process.c c3386bd96269d6d2 reads | read-direct=%d write-direct=%d
+tests/guests/processes/process.c 47028e2e6ceace5a reads | tee %ld splice %ld
+tests/guests/processes/process.c f06856a9e1eb33ec unchanged | to-file %ld size %ld
+tests/guests/processes/process.c 8cff3bae68d0a563 separate | copies=%d %d %d
+tests/guests/processes/process.c 34800a05caea9421 reads | mask=%#llx id=%d parent=%d old=%d
+tests/guests/processes/process.c 1e33f316dafb2fd7 reads | attr=%#llx propagation=%#llx peer=%llu master=%llu
+tests/guests/processes/process.c 78c67174ab29641a reads | major=%u magic=%#llx sb=%#x ns=%d supported=%#llx
+tests/guests/processes/process.c 196a8f8345701743 separate | links %d %d %d
+tests/guests/processes/process.c 7a73e18a2a1107c1 unchanged | task unlink=%d rmdir=%d,%d
+tests/guests/processes/process.c c875e62b3c38eb77 unchanged | tops unlink=%d,%d rmdir=%d,%d mknod=%d symlink=%d
+tests/guests/processes/process.c 9cdc43873dc65269 unchanged | tops unlink=%d rmdir=%d
+tests/guests/processes/process.c c8adec50faa848a1 separate | binds=%d %d
+tests/guests/processes/process.c 0c6c21de8160e058 separate | links=%d %d %d
+tests/guests/processes/process.c ef8991004a5cd795 reads | stat=%d mode=%o uid=%d rdev=%u:%u nlink=%lu lstat=%d same=%d
+tests/guests/processes/process.c fb5b1bfa77b7e005 reads | access=%d,%d statfs=%d readlink=%d chdir=%d
+tests/guests/processes/process.c 3aa3992fbba4acca reads | no-tty plain=%d path=%d mode=%o rdev=%u:%u getfl-path=%d
+tests/guests/processes/process.c df087bfacb5b2dff reads | %s opened=%d path=%d removed=%d removed-path=%d
+tests/guests/processes/process.c 1055aa9216ee5fee unchanged | at self status/ open=%d stat=%d status/x=%d; dev null/ open=
+tests/guests/processes/process.c 6ce0bae86e20f950 reads | in self status/=%d mounts/=%d exe/=%d
+tests/guests/processes/process.c 9f97677637d43297 reads | in dev null/=%d zero/x=%d
+tests/guests/processes/process.c 19db8208953790e1 reads | proc exec=%d shared=%d read=%d
+tests/guests/processes/process.c d13f63329088262b reads | flat=%d deep=%d
+tests/guests/processes/process.c 22ff6599c40f64b3 reads | flat-cloexec=%d deep-cloexec=%d
+tests/guests/processes/process.c 73e4d7acca933213 reads | link-mnt=%d other=%d
+tests/guests/processes/process.c fc25a4dbd0547b7d reads | entered=%d same-ino=%d cwd=%s
+tests/guests/processes/process.c fe452bac5f860531 reads | past: low=%d over: low=%d
+tests/guests/processes/process.c 37876022af27a84c reads | file: low=%d private: low=%d
+tests/guests/processes/process.c 037e442d2051e44c reads | big: low=%d %d
+tests/guests/processes/process.c 3ec2eb2b5121c949 reads | [%.*s=%s]
+tests/guests/processes/process.c f5bc6b90539441fe reads | replace=%d there=%d before=%d after=%d
+tests/guests/processes/process.c c6d480044d0e2de3 separate | reserve=%d noreserve=%d
+tests/guests/processes/process.c 883ca040365c413b separate | size-21=%d size-12=%d size-22=%d
+tests/guests/processes/process.c 74fe25dd83575f12 unchanged | empty=%d huge-size=%d
+tests/guests/processes/process.c c698e25e0243b436 unchanged | populate=%d blocks=%ld
+tests/guests/processes/process.c 6903f3a545d5faea unchanged | mremap=%d blocks=%ld %ld
+tests/guests/processes/process.c ad585b466b951a51 unchanged | notdir=%ld %ld
+tests/guests/processes/process.c 526124e8411420cb unchanged | chmod self=%ld comm=%ld fd=%ld sysctl=%ld
+tests/guests/processes/process.c 0d6124dbd3b2bfa1 unchanged | chown null=%ld dev=%ld proc=%ld comm=%ld sysctl=%ld lfd=%ld
+tests/guests/processes/process.c e98364a4f2197e7a unchanged | times null=%ld comm=%ld set=%ld utimes=%ld
+tests/guests/processes/process.c 045dded8ebc3273a separate | truncate comm=%ld dev=%ld null=%ld proc=%ld negative=%ld
+tests/guests/processes/process.c 01fc8fc8cc751d4e reads | peer-sees=%d slave-sees=%d
+tests/guests/processes/process.c e420944ded26a333 reads | master-sees=%d peer-sees=%d
+tests/guests/processes/process.c 992148a7cd50989f reads | master-sees=%d under=%d slave-top=%d
+tests/guests/processes/process.c 01fc8fc8cc751d4e reads | peer-sees=%d slave-sees=%d
+tests/guests/processes/process.c dbfb1e3d3499107d reads | Threads=%ld num_threads=%ld
+tests/guests/processes/process.c 57112b1e7b62f038 reads | state=%c fd self=%d pid=%d leader-task=%d thread-self>0=%d f
+tests/guests/processes/process.c 3ec9b4e3c7cf9e10 reads | maps=%ld smaps=%ld cmdline=%ld thread-self maps>0=%d cmdline
+tests/guests/processes/process.c ea7c23508909ab4b reads | environ=%ld auxv=%ld pagemap=%ld mountinfo=%ld
+tests/guests/processes/process.c 044d5cbab221a046 reads | exe=%d cwd=%d root=%d thread-self exe=%d
+tests/guests/processes/process.c 773783ec17378a73 reads | status vm=%d umask=%d FDSize=%ld
+tests/guests/processes/process.c 1519b4c95e238d7a reads | stat vsize=%ld rss=%ld startcode=%ld startstack=%ld arg_star
+tests/guests/processes/process.c 23615363aee3a22b reads | capset=%ld process full=%d leader-task same=%d thread-self=%
+tests/guests/processes/process.c 7c22a1e492f13785 reads | clock_gettime r=%ld within=%d gettimeofday r=%ld near=%d tim
+tests/guests/processes/process.c d23971c835cdbd80 reads | zombie open=%d read=%d
+tests/guests/processes/process.c 1bedad0a621afa72 reads | version head=%d tail=%d one-line=%d
+tests/guests/processes/process.c 81141899effbdb8c reads | after them: loginuid=%ld same=%d
+tests/guests/processes/process.c c55b930c1c8bcb00 reads | fork child: loginuid=%ld same session=%d
+tests/guests/processes/process.c cf85091b06b8ba4d reads | unset: %ld loginuid=%ld session=%ld
+tests/guests/processes/process.c 175d9673f67826f0 reads | cgroup: unified=%d one line=%d
+tests/guests/processes/process.c ae8fd3befdd7c545 reads | two: a=%d b=%d count=%d last space=%d a first=%d
+tests/guests/processes/process.c 6960054ba1831b82 reads | reaped: b=%d count=%d
+tests/guests/processes/process.c 5ab3a50cf8578495 reads | /proc/%d/task/%d/children
+tests/guests/processes/process.c d836ddf391ca5ece reads | listed: thread children=%d timerslack_ns=%d process children
+tests/guests/processes/process.c c1636bc5fa8cc444 reads | listed: loginuid=%d sessionid=%d cgroup=%d cpuset=%d projid_
+tests/guests/processes/process.c 34db7ea2991b7f9e reads | order: pids=%d orphan after later child=%d first child first
+tests/guests/processes/process.c 0ff0129d0d2bdb99 reads | sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld
+tests/guests/processes/process.c 88c38b3df23a5560 separate | cpuinfo initial-apicid=cpuid:%d,%d
+tests/guests/processes/process.c 7c5eb7411997c9d4 reads | proc-stat never-back total=%d per-cpu=%d intr=%d ctxt=%d pro
+tests/guests/processes/process.c c43cf84c2ee02f4d reads | child=%c limits match=%d seen=%d
+tests/guests/processes/process.c 171534d8e0661441 reads | auxv same=%d whole=%d
+tests/guests/processes/process.c fe54187911673b53 reads | own random=%d phdr=%d
+tests/guests/processes/process.c 863c45464b62d56e separate | open=%d read=%zd %.6s
+tests/guests/processes/process.c 57f23f7fb23cf2a7 reads | modes personality=%o wchan=%o
+tests/guests/processes/process.c 9374b70db856cfe7 reads | child=%c opened: status=%ld maps=%ld dir=%ld ns=%ld
+tests/guests/processes/process.c 8edace239c32bc0b reads | undumpable(%c): status=%ld maps=%ld dir=%ld ns=%ld
+tests/guests/processes/process.c 3318ff7b4bbf4c47 reads | lookup=%ld then status=%ld maps=%ld
+tests/guests/processes/process.c 6cffc9facf6f7426 reads | dumpable(%c): status=%ld ns=%ld
+tests/guests/processes/process.c 4d26dad8e598a9a5 reads | rooted fdinfo=%d mnt_id same=%d lock=%d
+tests/guests/processes/process.c b7613ee8ba7d95cd reads | namespace child=%c more=%d has=%d own has=%d
+tests/guests/processes/process.c 1df2ea466a3cf1c5 reads | namespace mounts more=%d has=%d own has=%d
+tests/guests/processes/process.c c570e1e122381a00 unchanged | unknown=%#lx %#lx high-func=%#lx
+tests/guests/processes/process.c ac9e9998bbfeb06f unchanged | size=%#lx %#lx fault=%#lx
+tests/guests/processes/process.c 80d2c30e06b5b527 separate | writes=%ld %ld %ld %ld
+tests/guests/processes/process.c a83bac737a82ab59 separate | old=%ld %ld empty=%ld
+tests/guests/processes/process.c e3234bede4c766b1 reads | gs<-%#lx: gs=%#x base=%#lx gs:8=%#lx
+tests/guests/processes/process.c 5bd9c208ea64d9eb reads | push=%#lx pushw=%#lx pop-gs:0=%#lx gs=%#x base=%#lx
+tests/guests/processes/process.c 524065c2dc7a48ed reads | set-gs gs=%#x base=%#lx
+tests/guests/processes/process.c be98590f4b04db22 reads | null gs=%#x base=%#lx
+tests/guests/processes/process.c 3eefc567a3e402ab reads | set-gs after ldt gs=%#x base=%#lx
+tests/guests/processes/process.c 830e296a49f1a2d1 reads | child gs=%#x base=%#lx gs:0=%#lx
+tests/guests/processes/process.c 4c7d2af9205b1852 unchanged | acct null=%ld missing=%ld fault=%ld
+tests/guests/processes/process.c 03db6ff90c473c1a unchanged | negative=%ld unknown=%ld both-append=%ld atomic-read=%ld
+tests/guests/processes/process.c 7f4e7ba9ecb1ce64 unchanged | empty-unknown read=%ld write=%ld
+tests/guests/processes/process.c 0035077cdfdd147e unchanged | high-flag-bits=%ld sync=%ld
+tests/guests/processes/process.c b56c1ae2f698b714 unchanged | pipe offset=%ld nowait-write=%ld
+tests/guests/processes/process.c 5700ec8e3dfd1e60 separate | socket empty=%ld eventfd empty=%ld
+tests/guests/processes/process.c b7758f77493d5e77 reads | epoll_pwait2 bad-timeout=%ld nsec=%ld negative=%ld mask-size
+tests/guests/processes/process.c 7648baa15aa06501 reads | epoll_wait fd-before-max=%ld epoll_pwait=%ld
+tests/guests/processes/process.c a858d412fe5ff39d unchanged | utimes fault=%ld million=%ld negative=%ld utime-now=%ld befo
+tests/guests/processes/process.c c49ef2e631889584 unchanged | utime fault=%ld missing=%ld null-path=%ld futimesat badf=%ld
+tests/guests/processes/process.c f7e00a08a1130094 reads | syncfs=%ld badf=%ld path=%ld
+tests/guests/processes/process.c 8254bd810eab67a2 reads | readahead=%ld negative-offset=%ld huge=%ld pipe=%ld write-on
+tests/guests/processes/process.c 047d95f2e09195a7 reads | eventfd count=%llu read=%ld fl=%#x fd=%d
+tests/guests/processes/process.c 3b56b3067db8c228 reads | ustat=%ld names-empty=%d none=%ld fault=%ld
+tests/guests/processes/process.c e42c589b1db4e3f0 unchanged | remap prot=%ld empty=%ld wrap=%ld past=%ld huge=%ld unmapped
+tests/guests/processes/process.c 29cd952db322f745 separate | remap file=%ld first=%c back=%s huge=%ld read-only=%ld
+tests/guests/processes/process.c 23d62b50fedab175 reads | waitv flags=%ld zero=%ld many=%ld null=%ld clock=%ld fault=%
+tests/guests/processes/process.c 56a7e84dad234580 reads | waitv entry u8=%ld u64=%ld unknown=%ld reserved=%ld value=%l
+tests/guests/processes/process.c 7f42ab3e0e7f40ae reads | waitv timeout mono=%ld real=%ld
+tests/guests/processes/process.c d695b286d2919d06 reads | wake u8=%ld numa-mpol-unknown=%ld mask-high=%ld mask-zero=%l
+tests/guests/processes/process.c f7f99b77815a5e0d reads | wake private-unmapped=%ld shared-unmapped=%ld
+tests/guests/processes/process.c b04e067f51b68008 reads | wait value-high=%ld mask-high=%ld fault-before-mask=%ld mask
+tests/guests/processes/process.c a17de672fed9362b reads | FUTEX_WAIT huge=%ld bitset-huge=%ld
+tests/guests/processes/process.c f53ed80aab1c6912 unchanged | numa wake=%ld node=%ld other-node=%ld misaligned=%ld mpol=%l
+tests/guests/processes/process.c 934b2a60bffbb6a2 unchanged | requeue negative-wake=%ld negative-requeue=%ld high-val2=%ld
+tests/guests/processes/process.c ed8eb16fbbb80e8e unchanged | wake_op misaligned=%ld,%ld bad-op=%ld bad-op-unmapped=%ld,%l
+tests/guests/processes/process.c 13bdcf3ae2364951 unchanged | flags=%ld fault=%ld sizes=%ld:%u,%u,%u sizes-flags=%ld
+tests/guests/processes/process.c 80926a2e11e37b0b unchanged | seccomp args op=%ld strict-flags=%ld strict-args=%ld unknown
+tests/guests/processes/process.c 35846bb3aa9a88e9 unchanged | seccomp refused %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld 
+tests/guests/processes/process.c 742b4d04710dcde7 separate | seccomp filter set=%ld getpid=%ld getppid=%ld dup-high=%ld d
+tests/guests/processes/process.c 3d887da99719335f unchanged | seccomp listener fd=%d cloexec=%d fl=%#x mode=%o link=%s rea
+tests/guests/processes/process.c f404e2bad8ac7806 unchanged | seccomp ioctl id-valid=%ld other=%ld send-other=%ld send-fla
+tests/guests/processes/process.c 324000ce4807edc1 separate | seccomp ioctl recv-dirty=%ld recv-fault=%ld send-fault=%ld f
+tests/guests/processes/process.c 87bd67a825a7ae6b unchanged | seccomp addfd small=%ld flags=%ld newfd=%ld newfd-flags=%ld 
+tests/guests/processes/process.c 909f8398c04b03cc unchanged | seccomp unreceived send=%ld addfd=%ld id-valid=%ld
+tests/guests/processes/process.c 65b0274f6648c9f8 unchanged | mseal args flags=%ld unaligned=%ld wraps=%ld past=%ld none=%
+tests/guests/processes/process.c 6dc0914ef59343d4 unchanged | munmap range=%ld first=%s sealed-part=%ld
+tests/guests/processes/process.c 24d0f52b220fe988 separate | madvise read-only=%ld free=%ld normal=%ld file=%ld
+tests/guests/processes/process.c ecd780937fb7b64b reads | kcmp errors zero=%ld negative=%ld absent=%ld high-pid=%ld ty
+tests/guests/processes/process.c d9572578083e58b0 reads | kcmp %s self=%s thread=%s child=%s zombie=%s zombie-self=%s
+tests/guests/processes/process.c 52f8fe494951859b reads | kcmp file dup=%s other=%s child-inherited=%s child-other=%s 
+tests/guests/processes/process.c 25f21800957519d4 reads | kcmp io after-ioprio_set=%ld child=%s child-self=%s
+tests/guests/processes/process.c f11f56d39ae3ac22 unchanged | process_vm remote across=%ld \"%s\" in-hole=%ld after-hole=%
+tests/guests/processes/process.c 91489bfdf36344f3 unchanged | process_vm errors flags=%ld,%ld local-count=%ld local-array=
+tests/guests/processes/process.c 988d2ef4ea9fd0ca separate | process_vm errors remote-count=%ld remote-array=%ld remote-l
+tests/guests/processes/process.c 37f67c39c31cdc66 unchanged | nanosleep fault=%ld invalid=%ld flags=%ld abstime=%ld relati
+tests/guests/processes/process.c 34b05ab39eeea65c unchanged | timerfd alarm=%ld boottime-alarm=%ld flags=%ld
+tests/guests/processes/process.c 34e07d34ecf4b751 reads | own %d: zero=%ld pid=%ld thread=%ld thread-as-process=%ld re
+tests/guests/processes/process.c 75b4686c8b87519d reads | high-bits: gettime=%ld getres=%ld
+tests/guests/processes/process.c c8c269b553c1c5ba reads | thread: clock=%ld as-process=%ld res=%ld,%ld
+tests/guests/processes/process.c 3235b87e0f337bf8 reads | child: process=%ld thread=%ld res=%ld,%ld
+tests/guests/processes/process.c 2d69a7ec73a63619 reads | none: gettime=%ld getres=%ld
+tests/guests/processes/process.c 2547740b1ddac37a reads | dynamic: gettime=%ld getres=%ld kind-3-thread=%ld
+tests/guests/processes/process.c 0e465be61d6e6f4c reads | nanosleep: dynamic=%ld fault=%ld own-thread=%ld zero=%ld abs
+tests/guests/processes/process.c 4bb6d34a1b757d62 reads | thread: clock=%d process=%d getrusage=%d stat=%d process-sta
+tests/guests/processes/process.c f7afafca5ab7f608 reads | child: clock=%d stat=%d
+tests/guests/processes/process.c 7df927697553f363 reads | pidfd_getfd lowest=%d read=%ld \"%s\" cloexec=%d access=%d s
+tests/guests/processes/process.c 8551e367286b6426 reads | pidfd_getfd self=%d cloexec=%d same=%ld
+tests/guests/processes/process.c e45f6147d327f076 separate | pidfd_getfd errors flags=%ld,%ld not-open=%ld not-pidfd=%ld 
+tests/guests/processes/process.c ca83b41ff72d44c0 unchanged | none send=%ld receive=%ld high-vlen=%ld
+tests/guests/processes/process.c a3a8deaf0cda67df reads | compat send=%ld receive=%ld timeout-fault=%ld timeout-bad=%l
+tests/guests/processes/process.c 5bcac308292d3b83 reads | cloexec=%d getfl=%#o
+tests/guests/processes/process.c 5dfb96b71a7b3ea7 reads | auxv feature-size>=28=%d align=%lu
+tests/guests/processes/process.c 51fa71d4175a7e14 reads | new stat=%ld key=%d mode=%o segsz=%lu nattch=%lu cpid-own=%d
+tests/guests/processes/process.c 444a71cfc0d60568 reads | attached seen=%d zero=%d nattch=%ld
+tests/guests/processes/process.c 6e7d72bd11ce8302 reads | %ld=%ld
+tests/guests/processes/process.c af3b72487e933571 reads | made=%d exited=%ld own=%ld
+tests/guests/processes/process.c 0555361a4d8fcc28 unchanged | opm6=%d opm5=%d
+tests/guests/processes/process.c f6f6ac02951341df unchanged | over=%ld most=%ld
+tests/guests/processes/process.c 11adf2461a5f8455 reads | cap_last_cap: bset-last=%d bset-past=%d
+tests/guests/processes/process.c 58086020a6670517 reads | boot_id: formed=%d stays=%d
+tests/guests/processes/process.c 003ca70906e80e72 reads | kinds: random=%d seccomp=%d cap_last_cap=%d actions_avail=%d
+tests/guests/processes/process.c 63bcada3e7dc8f61 reads | listmount across: errno=%d prefix=%d
+tests/guests/processes/process.c 27055d3b75f5dd64 reads | statmount across: errno=%d prefix=%d
+tests/guests/processes/process.c 8fc041752aa71e1c reads | %s: errno=%d prefix=%d untouched=%d
+tests/guests/processes/process.c 0b9ade2cf0fba1d4 unchanged | nested: low=%ld high=%ld set=%ld
+tests/guests/processes/process.c c1ef6a18d79369ec unchanged | set_tid: above=%ld init=%ld
+tests/guests/processes/process.c 4928e06e29d4e908 unchanged | first: low=%ld high=%ld negative=%ld same=%ld
+tests/guests/processes/process.c f1d48b5c19469aed reads | writev %ld at=%ld
+tests/guests/processes/process.c a069b98604be5422 reads | personality machine=%s arch-same=%d release-same=%d
+tests/guests/processes/process.c 13e4cbc343ce3cc0 reads | other read=%d write=%d through=%ld
+tests/guests/processes/process.c 6898bac83a8104bc reads | user-namespace unshare=%ld setgroups=%d uids=%d uid=%d setho
+tests/guests/processes/process.c be9a425719aef0ca separate | at-open host=%#x domain=%#x ostype=%#x sem=%#x
+tests/guests/processes/process.c 738049224b53ec72 separate | sethostname first=%#x again=%#x dup=%#x other=%#x seen=%#x d
+tests/guests/processes/process.c eeb0bc0409c34a4e reads | select %d read=%d write=%d except=%d
+tests/guests/processes/process.c 179a74c2c1f2d23d reads | select=%d:%d%d%d
+tests/guests/processes/process.c c4ce28750726d8f2 reads | mode=%o nsems=%lu otime=%ld ctime-set=%d owner=%d creator=%d
+tests/guests/processes/process.c b3e724459829956c reads | values=%ld,%ld
+tests/guests/processes/process.c ff1ae6491e0d047c reads | waiting ncnt=%ld zcnt=%ld
+tests/guests/processes/process.c 13443d07cd7243b6 reads | mixed ncnt=%ld,%ld
+tests/guests/processes/process.c b2df08e28ef73d94 separate | complex=%d behind=%d zeroed=%d
+tests/guests/processes/process.c f71f3e29aec3c268 reads | values=%ld,%ld
+tests/guests/processes/process.c 464548b4447ef93b reads | size=%d missing=%d
+tests/guests/processes/process.c 589b2cf3d10a4492 unchanged | a: empty=%ld pwrite=%ld
+tests/guests/processes/process.c 0912300b1fadce87 reads | g: monotonic=%ld raw=%ld coarse=%ld boottime=%ld realtime=%l
+tests/guests/processes/process.c ee8039573a3cb6a8 reads | g: uptime=%ld sysinfo=%d start=%lld
+tests/guests/processes/process.c 0920f6622abd5d23 unchanged | a: after=%ld range=%ld
+tests/guests/processes/process.c 465b11dcf1969292 reads | deadline-affinity: one-cpu=%d %ld errno=%d
+tests/guests/processes/process.c a8fdf1ab697e2f1c reads | %s: personality=%#lx machine=%s release-2.6=%d
+tests/guests/processes/process.c 0fcc3ed5ecf01c02 reads | after-thread: fd-open=%d moved=%d masked=%d
+tests/guests/processes/process.c 1ab4cf4c3fb1b199 reads | inner: unshare=%ld errno=%d changed=%d uid=%d gid=%d full=%d
+tests/guests/processes/process.c 7a1351410885db69 reads | mapped: uid=%d gid=%d
+tests/guests/processes/process.c 8e376ff83565d03f unchanged | user: add 30=%ld add 32=%ld bind all=%ld
+tests/guests/processes/process.c b3a09127f567d7d2 unchanged | join: one=%ld five=%ld
+tests/guests/processes/process.c 3a193662fa66cce5 separate | bind: generic=%ld route=%ld
+tests/guests/processes/process.c eed57fa1277b55dd unchanged | join: add=%ld zero=%ld
+tests/guests/processes/process.c 4f4d095109c1d189 reads | made: unshare=%ld,%ld pair=%ld flags=%ld index=%ld here=%ld
+tests/guests/processes/process.c 5633240ceeb39554 reads | up: set=%ld made=%ld pair=%ld here=%ld
+tests/guests/processes/process.c 93896bfb03471adf separate | user: unshare=%ld made=%ld here=%ld owned=%ld
+tests/guests/processes/process.c 1bc3cf0c4dfa087c reads | user: owned=%ld made=%ld here=%ld
+tests/guests/processes/process.c 1607e2bc4fc048a3 reads | socket: stream=%d protocol=%d
+tests/guests/processes/process.c 784f0edd1bda40ca reads | index: lo=%u nope=%u name=%s other=%d errno=%d
+tests/guests/processes/process.c 3af0f7579ec875b8 reads | down: tcp=%d udp=%d flags=%ld index=%ld eth0=%ld
+tests/guests/processes/process.c e9b4b9df943eb511 unchanged | user: lo=%ld nope=%ld get=%ld
+tests/guests/processes/process.c 60738bb9c3036296 reads | cloned: pid=%d ppid=%d
+tests/guests/processes/process.c 9082ffe686f28601 reads | maker: same=%d own=%d
+tests/guests/processes/process.c bc9207d49fabd252 reads | for-children: pid=%d time=%d
+tests/guests/processes/process.c 7c16ffd608962612 reads | cwd=%s same-mnt=%d
+tests/guests/processes/process.c a48bd01f368deb38 unchanged | joiner: regular=%ld badf=%ld
+tests/guests/processes/process.c a39d3771447dfa90 reads | clone3-child: own=%d new=%d
+tests/guests/processes/process.c adb03641223fe7ae reads | thread: cloned=%d set=%ld name=%s own=%d leader=%d
+tests/guests/processes/process.c 5bf6ca1c688d6d65 reads | pid=%d ppid=%d pgrp=%d pgid=%d sid=%d
+tests/guests/processes/process.c 5b2a17be09ffb7f4 reads | child pid=%d ppid=%d pgrp=%d sid=%d
+tests/guests/processes/process.c d0a153d148b52b9d reads | setown=%ld errno=%d getown=%d
+tests/guests/processes/process.c 12b83e76ca4c0ed9 reads | setsid=%ld errno=%d pgrp=%d sid=%d
+tests/guests/processes/process.c 4515b35f400157be reads | %ld=%ld errno=%d get=%d
+tests/guests/processes/process.c 3a1159ad286e59d1 reads | peercred=%ld pid=%d uid=%d gid=%d len=%u
+tests/guests/processes/process.c 88ef23e0ee2fde52 reads | setown=%ld errno=%d getown=%d
+tests/guests/processes/process.c 90cfa04e58efcb46 reads | readlinkat=%ld errno=%d target=%s
+tests/guests/processes/process.c 8c0846784b127267 reads | own: first=%d/%d/%d again=%d/%d/%d
+tests/guests/processes/process.c 000a54d1408ca3bf reads | writer: %#o first: %#o
+tests/guests/processes/process.c 7c91e20445bb4b62 reads | setfl: writer %#o first %#o
+tests/guests/processes/process.c c5a8f8c3d72e9d66 reads | reader: %#o first: %#o read=%ld errno=%d
+tests/guests/processes/process.c db58d9fab5b8e7b6 reads | stdout: %#o first: %#o
+tests/guests/processes/process.c 5caa4ba0a5f21a0b reads | pipe: %#o %#o
+tests/guests/processes/process.c 4566721d1d5cd1e9 reads | pipe-by-path: %#o first: %#o
+tests/guests/processes/process.c a1430fae706c1104 reads | cloexec=%d nonblock=%d
+tests/guests/processes/process.c 9f21d20d3cb28178 reads | listener self=%d uid-own=%d gid-own=%d
+tests/guests/processes/process.c 25fe9692aa1a82ce reads | passcred-recv=%ld namelen=%u pid-ok=%d uid-ok=%d
+tests/guests/processes/process.c 72cdbb7bb06fd6ab separate | send-cycle=%ld %ld
+tests/guests/processes/process.c 3403609ac58a9626 reads | gate: at=%#llx flags=%llu filesz=%llu memsz=%llu in-file=%d 
+tests/guests/processes/process.c 7334fd9d16e2a56b reads | auxv: uid=%lu euid=%lu gid=%lu egid=%lu secure=%lu keepcaps=
+tests/guests/processes/process.c 474b056f4fb4f953 reads | %s: uid=%u dumpable=%s
+tests/guests/processes/process.c 87cd4dbe058b1641 reads | auxv: uid=%lu euid=%lu gid=%lu egid=%lu secure=%lu pdeath=%d
+tests/guests/processes/process.c f61be3e704aa956f reads | %s: secure=%lu uid=%d euid=%d securebits=%ld keepcaps=%ld
+tests/guests/processes/process.c 9ac76acb900ca420 reads | euid=%d egid=%d
+tests/guests/processes/process.c 9add1f117b4a7b9c reads | ran: uid=%d euid=%d secure=%lu dumpable=%d
+tests/guests/processes/ptrace-requests.c ee535555ed4686cc reads | peeksiginfo: %ld whole=%ld first=%d second-written>=%d secon
+tests/guests/processes/ptrace-requests.c f9079aec9bd69044 reads | untraced: %ld %ld
+tests/guests/processes/pty.c 96baae83d3742779 unchanged | grantpt %d unlockpt %d
+tests/guests/processes/pty.c 7b15859bf88c754c reads | isatty %d %d
+tests/guests/processes/pty.c 58d76bc940a9fb1b unchanged | tcdrain %d tcsendbreak %d
+tests/guests/processes/pty.c e3ede47260573ff3 reads | tcgetsid %d tcgetpgrp %d
+tests/guests/processes/pty.c 46be835a47878c0c reads | tcgetpgrp of the master %d tcgetsid %d
+tests/guests/processes/pty.c 2076ccbab30968aa reads | after %o %o %o %d %d speed %d %d
+tests/guests/processes/pty.c 9eb4e6bd862aa0ba reads | %s type %d self %d group %d
+tests/guests/processes/sigio-owner.c 333985225a7b7879 separate | %s: set=%d get=%s pgrp=%s fcntl=%s group=%d get=%s fcntl=%s 
+tests/guests/processes/signal-threads.c 4c00a59a812e0330 reads | ignored: pending %d %d
+tests/guests/processes/signalfd.c 42771e4ca1312318 reads | flags nonblock %d cloexec %d
+tests/guests/processes/signalfd.c c981bcd743d4e07b separate | setlk=%d %d
+tests/guests/processes/signalfd.c e1bb296ad26426f4 unchanged | flock second=%d again=%d
+tests/guests/processes/single-step.c 2ed72c3eadd1bcc1 reads | dr0=%ld dr6=%#lx dr7=%ld
+tests/guests/processes/single-step.c 38265f6d9bb60784 unchanged | dr7=%#lx misaligned=%ld
+tests/guests/processes/uring-files.c c5259301c40e352b reads | unfixed=%d flags=%d len=%d personality=%d empty=%d new=%d cl
+tests/guests/processes/uring-large.c cdf436fb72497beb reads | tail=%u overflow=%u
+tests/guests/processes/uring-query.c d3ceeae25dc87724 reads | %s opcodes %ld result=%d size=%u requests>=65 %d registers>=
+tests/guests/processes/uring-query.c e74fd3f9c2ea1002 reads | %s zcrx %ld result=%d size=%u import %d dmabuf %d ctrl>=2 %d
+tests/guests/processes/uring-query.c 728bc6bd3bdb9725 reads | short %ld result=%d size=%u written %d after %d
+tests/guests/processes/userfaultfd.c 6fbfc55314fe7fb6 reads | %s: [%ld, %ld) um=%d uw=%d
+tests/guests/processes/userfaultfd.c b2b31ba98b17444e reads | after: %d%d%d
+tests/guests/processes/veth-answers.c 8889817d9fc84c08 reads | answers: accepted %s, refused %s
+tests/guests/processes/veth-answers.c 3fcfbb8c2b68ccf0 reads | answers to a socket on va: accepted %s, waiting %s
+tests/guests/processes/veth-hash-policy.c c49cfc74943f6bf7 separate | write=%ld %ld
+tests/guests/processes/veth-hash-policy.c 5e9bd24466ef960d separate | write=%ld %ld
+tests/guests/processes/veth-icmp6-hop.c 5ae5accb53bd91b1 reads | connected IPV6_UNICAST_HOPS reads %d through the metric, %d 
+tests/guests/processes/veth-ipv4-hash.c 64a45d64731cc6dd reads | %s: va %s, vc %s, 10.0.0.3 %s, vc more %s, again %s, source 
+tests/guests/processes/veth-ipv6-anycast.c 2816144dc936b6f0 reads | link-local addresses waited for: %d %d
+tests/guests/processes/veth-ipv6-source.c c2c0936dcb5fb67e reads | %s: came %d, va %s, vc %s, from its device's %d, by the look
+tests/guests/processes/x87.c ccdc81a93b0c341a reads | special: %La %La %La %La %La

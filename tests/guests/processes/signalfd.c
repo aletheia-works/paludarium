@@ -212,7 +212,8 @@ static int case_child(void) {
     FD_ZERO(&in);
     FD_SET(fd, &in);
     struct timeval limit = {5, 0};
-    say("select %d set %d", select(fd + 1, &in, NULL, NULL, &limit), FD_ISSET(fd, &in) != 0);
+    int ready = select(fd + 1, &in, NULL, NULL, &limit);
+    say("select %d set %d", ready, FD_ISSET(fd, &in) != 0);
     records(fd, 1, child);
     waitpid(child, &status, 0);
     close(fd);

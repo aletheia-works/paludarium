@@ -1862,6 +1862,161 @@ fn a_close_with_unread_data_resets_only_what_goes_on() {
     // Both ends have gone: there is nothing to reset.
     assert_eq!(close(true), (0, 0));
 }
+/// Attaches the classic filter `code` to `fd`, or detaches it if empty.
+fn classic_filter(f: &mut Fixture, fd: u64, code: &[(u16, u8, u8, u32)]) {
+    if code.is_empty() {
+        assert_eq!(f.ret(54, [fd, 1, 27, DATA, 4, 0]), 0);
+        return;
+    }
+    let mut bytes = Vec::new();
+    for (op, yes, no, k) in code {
+        bytes.extend(op.to_le_bytes());
+        bytes.extend([*yes, *no]);
+        bytes.extend(k.to_le_bytes());
+    }
+    f.mem.write(GuestAddr(DATA + 0x300), &bytes).unwrap();
+    let mut program = (code.len() as u64).to_le_bytes().to_vec();
+    program.extend((DATA + 0x300).to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x200), &program).unwrap();
+    assert_eq!(f.ret(54, [fd, 1, 26, DATA + 0x200, 16, 0]), 0);
+}
+/// A listener on the loopback of IPv6 if `v6`, else of IPv4, and what
+/// connects a new client to it.
+fn version_listener(f: &mut Fixture, v6: bool) -> (u64, impl Fn(&mut Fixture, u8) -> u64 + use<>) {
+    let family = if v6 { 10 } else { 2 };
+    let len = if v6 { 28 } else { 16 };
+    let mut address = vec![0; len as usize];
+    address[0] = family as u8;
+    if v6 {
+        address[23] = 1;
+    } else {
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    }
+    let listener = f.ret(41, [family, 1, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(49, [listener, DATA, len, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x40), &(len as u32).to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(51, [listener, DATA, DATA + 0x40, 0, 0, 0]), 0);
+    f.mem.read(GuestAddr(DATA), &mut address).unwrap();
+    (listener, move |f: &mut Fixture, ttl: u8| {
+        let client = f.ret(41, [family, 1, 0, 0, 0, 0]);
+        hops(f, client, v6, ttl);
+        f.mem.write(GuestAddr(DATA), &address).unwrap();
+        assert_eq!(f.ret(42, [client, DATA, len, 0, 0, 0]), 0);
+        client
+    })
+}
+/// Sets an option of `fd` to `value`, at `names`' level and name for its
+/// IP version.
+fn version_option(f: &mut Fixture, fd: u64, v6: bool, names: [(u64, u64); 2], value: u8) {
+    let (level, name) = names[usize::from(v6)];
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &u32::from(value).to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [fd, level, name, DATA + 0x200, 4, 0]), 0);
+}
+/// `IP_TTL` or `IPV6_UNICAST_HOPS`.
+fn hops(f: &mut Fixture, fd: u64, v6: bool, value: u8) {
+    version_option(f, fd, v6, [(0, 2), (41, 16)], value);
+}
+#[test]
+fn a_listener_s_least_ttl_holds_for_its_requests() {
+    // All but SYNs dropped (`tcp[13] & 2`), so the request waits.
+    const SYNS: [(u16, u8, u8, u32); 4] = [
+        (0x30, 0, 0, 13),
+        (0x45, 1, 0, 2),
+        (0x06, 0, 0, 0),
+        (0x06, 0, 0, 0xffff),
+    ];
+    for v6 in [false, true] {
+        let mut f = network_fixture(&[]);
+        let (listener, connect) = version_listener(&mut f, v6);
+        let waiting = |f: &mut Fixture| {
+            classic_filter(f, listener, &SYNS);
+            let client = connect(f, 64);
+            classic_filter(f, listener, &[]);
+            assert_eq!(readable(f, listener), 0);
+            client
+        };
+        // `IP_MINTTL` or `IPV6_MINHOPCOUNT`.
+        let least = |f: &mut Fixture, value| {
+            version_option(f, listener, v6, [(0, 21), (41, 73)], value);
+        };
+        // Data opens it, unless its TTL is less than the listener takes now.
+        for (value, opens) in [(64, 1), (65, 0)] {
+            let client = waiting(&mut f);
+            least(&mut f, value);
+            assert_eq!(f.ret(1, [client, DATA, 5, 0, 0, 0]), 5);
+            assert_eq!(readable(&mut f, listener), opens, "{v6} {value}");
+            if opens == 1 {
+                let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+                assert_eq!(f.ret(3, [server, 0, 0, 0, 0, 0]), 0);
+            }
+            assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+            least(&mut f, 0);
+        }
+        // A reset drops it, the same way: `AttemptFails`.
+        for (ttl, drops) in [(64, 1), (63, 0)] {
+            let client = waiting(&mut f);
+            least(&mut f, 64);
+            hops(&mut f, client, v6, ttl);
+            let before = tcp_counts(&mut f)[2];
+            abort(&mut f, client);
+            assert_eq!(tcp_counts(&mut f)[2] - before, drops, "{v6} {ttl}");
+            least(&mut f, 0);
+        }
+    }
+}
+#[test]
+fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
+    for v6 in [false, true] {
+        let mut f = network_fixture(&[]);
+        let (listener, connect) = version_listener(&mut f, v6);
+        // Only a TTL of 200 passes (`SKF_NET_OFF`), and no less is taken.
+        let at = (-0x10_0000i32) as u32 + if v6 { 7 } else { 8 };
+        let code = [
+            (0x30, 0, 0, at),
+            (0x15, 1, 0, 200),
+            (0x06, 0, 0, 0),
+            (0x06, 0, 0, 0xffff),
+        ];
+        classic_filter(&mut f, listener, &code);
+        version_option(&mut f, listener, v6, [(0, 21), (41, 73)], 200);
+        let client = connect(&mut f, 200);
+        assert_eq!(readable(&mut f, listener), 1, "{v6}");
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    }
+}
+#[test]
+fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
+    for v6 in [false, true] {
+        let mut f = network_fixture(&[]);
+        f.host.now.store(1_000_000_000, Ordering::SeqCst);
+        let (listener, connect) = version_listener(&mut f, v6);
+        // SYNs pass, and what has a TTL of 64.
+        let at = (-0x10_0000i32) as u32 + if v6 { 7 } else { 8 };
+        let code = [
+            (0x30, 0, 0, 13),
+            (0x45, 2, 0, 2),
+            (0x30, 0, 0, at),
+            (0x15, 0, 1, 64),
+            (0x06, 0, 0, 0xffff),
+            (0x06, 0, 0, 0),
+        ];
+        classic_filter(&mut f, listener, &code);
+        let client = connect(&mut f, 200);
+        let before = tcp_counts(&mut f)[2];
+        abort(&mut f, client);
+        assert_eq!(tcp_counts(&mut f)[2], before, "{v6}");
+        // The request's SYN-ACK goes again, to no socket.
+        f.host.now.fetch_add(1_500_000_000, Ordering::SeqCst);
+        version_option(&mut f, listener, v6, [(0, 21), (41, 73)], 0);
+        assert_eq!(tcp_counts(&mut f)[2], before + 1, "{v6}");
+    }
+}
 #[test]
 fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
     let mut f = Fixture::new();

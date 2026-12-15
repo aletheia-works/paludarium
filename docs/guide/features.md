@@ -8834,9 +8834,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     socket's IPv4 connections by `IP_MINTTL`. A listener drops such a SYN
     and a client such a SYN-ACK, so the connection waits as the SYN is
     sent again; a connected socket drops data and acknowledgements alike,
-    which come again once it takes them. As in Linux 7.0, the last
-    acknowledgement of a handshake is taken whatever its TTL; later
-    kernels check the listener's. An accepted socket has its listener's.
+    which come again once it takes them. While a connection is a request
+    yet, what comes to it goes by its listener's: the handshake's last
+    acknowledgement, data and a reset alike, as in Linux master (see
+    [limitations](./limitations)). An accepted socket has its listener's.
     A segment goes with its socket's `IP_TTL` or `IPV6_UNICAST_HOPS`, else
     its route's `hoplimit` metric, else the namespace's or device's default,
     which a socket filter reads too. With

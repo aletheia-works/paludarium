@@ -73,6 +73,8 @@ const EINPROGRESS: Errno = Errno(115);
 const ECONNREFUSED: Errno = Errno(111);
 const ETIMEDOUT: Errno = Errno(110);
 const EHOSTUNREACH: Errno = Errno(113);
+/// A connection's client: its namespace, and what its segments go with.
+type Client<'a> = (&'a Network, crate::loopback::Sender);
 /// When a connection out through a veth end to an address nobody there
 /// answers ARP for gives up, in seconds: the neighbour's three probes, a
 /// second apart (`mcast_probes` with `retrans_time`), fail, and the
@@ -5900,7 +5902,14 @@ impl InetSocket {
         let (child, open) = listener.child(
             (theirs, locked, filtering),
             stream,
-            (link, notify, client.map(|client| &*client.network)),
+            (
+                link,
+                notify,
+                client.zip(ttls).map(|(client, (options, _))| {
+                    let sender = client.sender(&options, Some((from.ip(), to)));
+                    (&*client.network, sender)
+                }),
+            ),
             (
                 from,
                 to,
@@ -5941,7 +5950,8 @@ impl InetSocket {
     /// (`tcp_v6_init_req`); an IPv6 one's `IPV6_MULTICAST_IF` is `dif`, not
     /// the listener's (`tcp_v6_syn_recv_sock`, `tcp_v6_mapped_child_init`).
     /// Each side keeps what it ends with in its own network's metrics, and
-    /// counts in that network, the client's being `client`.
+    /// counts in that network, the client's being `client`, with what its
+    /// segments go with.
     fn child(
         &self,
         (mut options, locked, filtering): (Options, bool, crate::sockets::FilterSlot),
@@ -5949,7 +5959,7 @@ impl InetSocket {
         (link, notify, client): (
             &OnceLock<Arc<Link>>,
             &crate::loopback::Notify,
-            Option<&Network>,
+            Option<Client<'_>>,
         ),
         (from, to, dif, names, ways): (
             SocketAddr,
@@ -5982,6 +5992,7 @@ impl InetSocket {
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
         child.embryo.store(true, Ordering::SeqCst);
         let own = Stream::new(from);
+        let (client, sender) = client.unzip();
         let mtu = self.network.veth_link(dif.cast_signed()).1;
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
@@ -6008,6 +6019,10 @@ impl InetSocket {
         joined.remember(1, &self.network.tcp_metrics, (to.ip(), from.ip()));
         if options.user_timeout > 0 {
             joined.set_user_timeout(1, options.user_timeout as u32);
+        }
+        // Known before the handshake's last acknowledgement comes.
+        if let Some(sender) = sender {
+            joined.set_sender(0, sender);
         }
         joined.set_sender(1, child.sender(&options, Some((to.ip(), from))));
         let own_link = Arc::new(OnceLock::new());
@@ -6230,8 +6245,19 @@ impl InetSocket {
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
     }
-    /// Tells its connection, if its state `s` has one, of its `options`.
+    /// Tells its connection, if its state `s` has one, of its `options`;
+    /// and a listener's requests the least TTL or hop limit it takes, which
+    /// is theirs.
     fn joins(&self, options: &Options, s: &State) {
+        for child in s.listen.iter().flat_map(|listen| &listen.requests) {
+            let mut theirs = child.options();
+            let of = child.lock();
+            if Self::joined(&of).is_some_and(|(link, _)| link.requested().0) {
+                theirs.min_ttl = options.min_ttl;
+                theirs.min_hopcount = options.min_hopcount;
+                child.joins(&theirs, &of);
+            }
+        }
         if let Some((link, side)) = Self::joined(s) {
             link.set_user_timeout(side, options.user_timeout as u32);
             link.set_sender(side, self.sender(options, Self::ends(s)));
@@ -6244,14 +6270,24 @@ impl InetSocket {
         options: &Options,
         ends: Option<(IpAddr, SocketAddr)>,
     ) -> crate::loopback::Sender {
-        let (ttl, least) = ends.map_or((arrival::HOPS, 0), |(own, peer)| {
+        let hops = arrival::HOPS;
+        let (ttl, answer_ttl, least) = ends.map_or((hops, hops, 0), |(own, peer)| {
             let peer = SocketAddr::new(plain(peer.ip()), peer.port());
             let least = if peer.is_ipv4() {
                 options.min_ttl
             } else {
                 options.min_hopcount
             };
-            (self.segment_ttl(options, plain(own), peer), least)
+            let none = Options {
+                unicast_ttl: -1,
+                unicast_hops: -1,
+                ..*options
+            };
+            (
+                self.segment_ttl(options, plain(own), peer),
+                self.segment_ttl(&none, plain(own), peer),
+                least,
+            )
         });
         crate::loopback::Sender {
             priority: options.priority as u32,
@@ -6263,6 +6299,7 @@ impl InetSocket {
             ),
             auto_label: options.auto_label,
             ttl,
+            answer_ttl,
             least,
         }
     }
@@ -6592,7 +6629,11 @@ impl InetSocket {
             (child, open) = listener.child(
                 (theirs, locked, filtering),
                 &stream,
-                (&link, &notify, Some(&self.network)),
+                (
+                    &link,
+                    &notify,
+                    Some((&self.network, self.sender(options, Some((from.ip(), to))))),
+                ),
                 (
                     from,
                     to,

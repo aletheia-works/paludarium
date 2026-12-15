@@ -526,7 +526,12 @@ impl Tap for Listening {
             // The task whose call sent it, or for a timer's the socket's
             // owner.
             sent.ids = segment.ids.unwrap_or(sender.ids);
-            sent.ttl = sender.ttl;
+            sent.ttl = match segment {
+                Segment {
+                    reset: true, at: 0, ..
+                } => sender.answer_ttl,
+                _ => sender.ttl,
+            };
             // The sending socket's auto flow label, as its namespace's
             // `auto_flowlabels` is now (`ip6_xmit`, `ip6_make_flowlabel`).
             if let Some(network) = self.network.upgrade() {

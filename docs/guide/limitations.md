@@ -806,8 +806,11 @@ verified.
   connection on the loopback or across a veth pair. A handshake whose SYN-ACK
   the client's filter drops leaves no request with the listener, whose
   SYN-ACK so comes again only with the client's SYN; a request that opens is
-  taken though the queue has filled up since its SYN. Two bug fixes of Linux
-  master are followed, which v7.0 does not have: a request that a reset
+  taken though the queue has filled up since its SYN. Three bug fixes of Linux
+  master are followed, which v7.0 does not have: a request drops what comes
+  with a lower TTL or hop limit than its listener's `IP_MINTTL` or
+  `IPV6_MINHOPCOUNT` (d988860c9329), where v7.0 takes the handshake's last
+  acknowledgement, data or a reset whatever its TTL; a request that a reset
   reaches past what it expects, as the filter dropped the data before it,
   acknowledges it and goes with the exact reset that answers
   (a28c4fcbf774), where v7.0 drops the request at once; and urgent data

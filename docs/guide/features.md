@@ -1,8 +1,12 @@
 # Supported features
 
-paludarium aims to run real programs with the same results as real Linux.
-Everything listed here is checked by differential tests against a real x86-64
-Linux.
+paludarium aims to run real programs with the same results as real Linux, and
+the Linux it reproduces is the latest one, the master branch of torvalds/linux.
+What is listed here is checked by differential tests against a real x86-64
+Linux, the CI runner's. Where that kernel is older than master and behaves
+differently, unit tests check master's behaviour instead, and it has not been
+compared with a real kernel. Some entries still follow Linux 7.0 and are moving
+to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduces)).
 
 ## Instructions
 

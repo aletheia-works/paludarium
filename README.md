@@ -3,7 +3,9 @@
 A user-mode x86-64 Linux emulator in Rust. It runs statically linked x86-64
 Linux programs, and those on musl's or glibc's dynamic linker, unchanged on
 Linux, macOS and Windows, and in WebAssembly (Node.js and browsers), with a JIT for
-WebAssembly and, on x86-64 Linux, a native one.
+WebAssembly and, on x86-64 Linux, a native one. The Linux it reproduces is the
+latest one, torvalds/linux master
+([which Linux it reproduces](docs/design/quality.md#which-linux-it-reproduces)).
 
 **Documentation: <https://aletheia-works.github.io/paludarium/>**
 ([日本語](https://aletheia-works.github.io/paludarium/ja/)): what paludarium
@@ -69,7 +71,10 @@ one natively and in the emulator, and compare standard output, standard error
 and the exit status byte for byte (instruction guests also compare registers,
 flags and memory; undefined flags are listed in
 `tests/guests/insn/UNDEFINED.md`). Expected results are produced natively on
-every run and never stored. Each case has a 30-second timeout.
+every run and never stored. Each case has a 30-second timeout. The native side is
+the machine's own kernel (the runner's in CI); what Linux master does differently
+is covered by unit tests instead
+([Testing and verification](docs/design/quality.md#which-linux-it-reproduces)).
 
 ### Linux tests from macOS or Windows
 

@@ -13,8 +13,9 @@ lists what an agent needs first.
   describes the features, architecture, design decisions and how correctness is
   verified. Read the relevant pages before changing emulator behaviour, and
   update both languages with it.
-- Correct means behaving exactly like native x86-64 Linux, shown by the
-  differential tests.
+- Correct means behaving exactly like the latest native x86-64 Linux
+  (torvalds/linux master), shown by the differential tests where the CI
+  runner's older kernel behaves the same.
 
 ## Commands
 
@@ -33,6 +34,13 @@ lists what an agent needs first.
 
 - Never lower coverage floors, skip tests or weaken comparison masks to make a
   check pass.
+- Where Linux master and an older kernel differ, follow master, for bug fixes,
+  refactors and new features alike. Where the CI runner's kernel differs from
+  master, cover master's behaviour with unit tests, leave the row out of the
+  native comparison with the reason beside it, and give the difference in
+  `docs/guide/limitations.md` (both languages). Never say that such behaviour
+  was verified against a real kernel
+  ([Which Linux it reproduces](docs/design/quality.md#which-linux-it-reproduces)).
 - Differential tests, coverage and fuzzing are evidence only on x86-64 Linux
   (CI). A macOS or Windows run, or Docker on an Arm Mac, is not.
 - Back every correctness claim with the command and its output, and say what

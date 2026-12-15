@@ -3,6 +3,12 @@
 paludarium is a young project. These things are not possible yet, or not
 verified.
 
+The Linux it reproduces is the latest one, the master branch of torvalds/linux.
+The kernel the differential tests run on is older (Linux 7.0 when this was
+written), so this page gives the known differences between the two. Some entries
+still follow 7.0 and are moving to master
+([Which Linux it reproduces](../design/quality#which-linux-it-reproduces)).
+
 ## Not supported
 
 - **Part of x87, for now**: `FISTTP` belongs to SSE3, which `CPUID` does not
@@ -2280,6 +2286,9 @@ verified.
 - What is verified are the programs listed under
   [Supported features](./features) and the per-instruction tests. Other
   programs are not yet guaranteed to behave exactly the same.
+- Where Linux master and the kernel of the differential tests differ, what
+  follows master is checked by unit tests written from master's source, not
+  against a running kernel.
 - Fuzzing shows that no problem was found in a fixed time. It is not a proof
   that every input is safe.
 - Differential references were taken on some recorded AMD and Intel CPUs. On a

@@ -25,7 +25,7 @@ features:
     details: System calls go through an explicit table, unknown ones return ENOSYS, and a shown host directory cannot be left.
     link: /design/architecture
   - title: Same results as real Linux
-    details: Differential tests compare every result with a real x86-64 Linux on every platform before each release.
+    details: Reproduces the latest Linux. Differential tests compare results with a real x86-64 Linux on every platform before each release.
     link: /design/quality
   - title: A JIT for WebAssembly
     details: Translates hot x86-64 code into WebAssembly; about 21 % faster than the interpreter in the measured Node.js run.

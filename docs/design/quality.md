@@ -1,6 +1,32 @@
 # Testing and verification
 
-paludarium is correct when it gives the same results as a real x86-64 Linux.
+paludarium is correct when it gives the same results as a real x86-64 Linux,
+and the Linux it reproduces is the latest one.
+
+## Which Linux it reproduces
+
+The emulator reproduces the latest Linux: the master branch of
+[torvalds/linux](https://github.com/torvalds/linux). Where an older kernel
+behaves differently, master wins, for new features and bug fixes alike. Some
+areas still follow Linux 7.0, which the emulator followed before, and are
+moving to master one by one; the [limitations](../guide/limitations) give the
+known differences.
+
+The differential tests below compare with the kernel of the CI runner, which
+is older than master (Linux 7.0 when this was written). So:
+
+- Where that kernel and master behave the same, the differential tests are
+  the evidence.
+
+- Where they differ, the emulator does as master does, and unit tests cover
+  it. The case leaves that row out of the comparison with native Linux, with
+  the reason written beside it, and the limitations give the difference. No
+  comparison mask is widened for it, and no test is skipped.
+
+- The results those unit tests expect are read from master's source. They
+  have not been compared with a running kernel, so they are weaker evidence
+  than a differential test. Once the runner's kernel has master's behaviour,
+  the row goes into the comparison.
 
 ## Differential tests
 
@@ -119,13 +145,16 @@ CI run produces them afresh on an x86-64 Linux runner.
 - The native results are those of the CI runner's kernel (Linux 7.0 on
   `ubuntu-26.04`, which the `differential` and `coverage` jobs of `ci.yml` and
   `quality.yml` name instead of `ubuntu-latest`; the jobs that compare fixed
-  programs stay on `ubuntu-latest`). Where Linux changed between versions or
-  builds, as in what a UDP datagram takes of the receive buffer, whose small
-  head cache that kernel's Hyper-V networking makes 704 bytes (640 under
-  Docker), the emulator follows that kernel, and a runner with another kernel
-  can fail those cases. `listen` on a connected AF_UNIX socket is one: it is
-  `EINVAL` as Linux's fix of 2026 makes it, where `ubuntu-24.04`'s
-  7.0.0-1017-azure still succeeded when this was written.
+  programs stay on `ubuntu-latest`). Where that kernel and Linux master
+  differ, the emulator follows master ([Which Linux it
+  reproduces](#which-linux-it-reproduces)). Where a result depends on how a
+  kernel is built rather than on its version, as in what a UDP datagram takes
+  of the receive buffer, whose small head cache that kernel's Hyper-V
+  networking makes 704 bytes (640 under Docker), the emulator follows the
+  runner's build. A runner with another kernel can fail the cases that depend
+  on either. `listen` on a connected AF_UNIX socket is one: it is `EINVAL` as
+  Linux's fix of 2026 makes it, where `ubuntu-24.04`'s 7.0.0-1017-azure still
+  succeeded when this was written.
 
 - The `cases!` list of `diff_processes` is the only list of the process cases,
   and the tests are made from it, so a listed case always runs. A test checks
@@ -280,10 +309,10 @@ every test passing.
   `perf_side_band_tests.rs` in
   `crates/paludarium-kernel/src/`) make a differential guest's calls in
   the same order and compare its lines with what the guest prints on
-  native Linux: as printed on Linux 7.0, or as printed under the emulator
-  for a case whose differential test finds it equal to Linux's. The
-  differential tests still compare the whole guests with Linux on every
-  run.
+  native Linux: as printed on the runner's Linux 7.0, or as printed under
+  the emulator for a case whose differential test finds it equal to
+  Linux's. The differential tests still compare the whole guests with
+  Linux on every run.
 - The coverage job's summary prints, for each gate that writes an lcov
   (WebAssembly, terminal and encodings), the lcov's hit and measured lines,
   their rate, and how many hit lines it has above the 80% floor (rounded up

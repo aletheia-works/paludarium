@@ -22,6 +22,8 @@ Nothing here is a promise, but these are on the table:
 - One more verified program, the brush shell, once its next release passes
   the guest audit (the current one is held back by yanked crates and
   security advisories in its dependencies).
+- Moving the areas that still follow Linux 7.0 to the latest Linux
+  ([Which Linux it reproduces](./quality#which-linux-it-reproduces)).
 - More system calls and instructions (see [Limitations](../guide/limitations)).
 - The native JIT (on by default on Linux x86-64): other hosts (Arm64, macOS,
   Windows), and compiling more of each block (more instructions, blocks joined to each other, flags worked out

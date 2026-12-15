@@ -73,8 +73,10 @@ copy its code.
   call arguments or ELF contents a guest brings, the emulator does not panic
   and has no undefined behaviour. Fuzzing checks this.
 - **Same results as real Linux.** Correctness means the same results as a real
-  x86-64 Linux. Differential tests run each program on both and compare
-  ([Testing and verification](../design/quality)).
+  x86-64 Linux, and the latest one: the master branch of torvalds/linux.
+  Differential tests run each program on both and compare; unit tests cover
+  what master does differently from the kernel they run on
+  ([Testing and verification](../design/quality#which-linux-it-reproduces)).
 - **No network unless allowed.** A guest reaches only the destinations the
   embedder allows by name or address, as a TCP client, and resolves only
   those names; its own TCP and UDP servers serve only its own sockets, on

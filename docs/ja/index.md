@@ -25,7 +25,7 @@ features:
     details: システムコールは明示した表で扱い、知らないものには ENOSYS を返します。見せたホストのディレクトリの外には出られません。
     link: /ja/design/architecture
   - title: 本物の Linux と同じ結果
-    details: 公開の前に、すべての環境で、すべての結果を本物の x86-64 Linux と比べる差分テストをしています。
+    details: 最新の Linux を再現します。公開の前に、すべての環境で、結果を本物の x86-64 Linux と比べる差分テストをしています。
     link: /ja/design/quality
   - title: WebAssembly 向けの JIT
     details: よく通る x86-64 のコードを WebAssembly に変換します。測った Node.js の実行では、インタプリタより約 21% 速くなりました。

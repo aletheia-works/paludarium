@@ -98,7 +98,17 @@ when the row does not depend on the order, add the line the check prints to
 `scripts/printf-order-allow.txt` with one of the reasons its header defines
 (`mise run guests:printf-order`).
 
-The emulator is correct when it matches native x86-64 Linux. Differential tests,
+The emulator is correct when it matches the latest native x86-64 Linux, the
+master branch of torvalds/linux. Where an older kernel differs, master wins. The
+differential tests compare with the CI runner's kernel, which is older, and are
+the evidence where it behaves as master does. Where it does not, cover master's
+behaviour with unit tests, leave the row out of the native comparison with the
+reason written beside it, and give the difference in
+`docs/guide/limitations.md`, in English and Japanese. Name the kernel commit that
+made the change, and do not call the behaviour verified against a real kernel
+([Which Linux it reproduces](docs/design/quality.md#which-linux-it-reproduces)).
+
+Differential tests,
 line coverage (80% floor), and fuzzing only produce real evidence on x86-64
 Linux, which CI runs on every pull request that changes what they cover (and on
 every push to main); a macOS or Windows run is not a substitute. Nor is

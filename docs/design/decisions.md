@@ -371,6 +371,20 @@ Linux on a CPU with 5-level paging is listed in the
 [limitations](../guide/limitations); the differential tests use no value
 whose result there would depend on the paging depth.
 
+## Following the latest Linux
+
+The Linux paludarium reproduces is the latest one, the master branch of
+torvalds/linux. Until December 2026 it mostly followed Linux 7.0, the kernel
+of the CI runners, and took changes in master case by case. Most of those cases
+were bugs that master had fixed: copying an old kernel's bugs helps no guest,
+and the question came back with every difference. So master now wins wherever
+an older kernel differs, in bug fixes, refactors and new features alike.
+
+The cost is evidence. The runners' kernel cannot show what only master does, so
+unit tests written from master's source cover it until that kernel has it too
+([Which Linux it reproduces](./quality#which-linux-it-reproduces)).
+The differential tests keep their comparison masks as they are.
+
 ## Explicit CPU differences
 
 When a `REP` instruction faults midway, Intel and AMD leave different flags.

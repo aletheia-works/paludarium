@@ -1081,7 +1081,8 @@ kernel.
   them. The pidfd is installed only when that whole message fits in the
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
-  carries none, but for one sent before the listener accepted the connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
+  carries none, but for one sent before the listener accepted the
+  connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
   Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
   pair, the process that made it, on both ends;
   for a socket from `socket()`, none (process 0, IDs -1, and
@@ -1798,7 +1799,10 @@ kernel.
   signal ends the wait, `EINTR`, unless
   `SA_RESTART` restarts it), and gives the room back if it then fails.
   Closing any descriptor of the queue, or ending,
-  drops its process's registration, as Linux's `mqueue_flush_file`.
+  drops its process's registration, as Linux's `mqueue_flush_file`; a
+  process that ends while another shares its descriptors (`CLONE_FILES`)
+  closes none, so its registration stays, with its process ID, until a
+  message or the queue's end (last closed and unlinked).
 
 - `/dev/mqueue` is the first IPC namespace's `mqueue` filesystem, as
   systemd mounts it when Linux boots, whatever IPC namespace the caller is
@@ -3834,7 +3838,10 @@ kernel.
   task (a pidfd, a file owner, a `/proc` directory or a working directory in
   one, a message queue's notification, a terminal's session and foreground
   group, an io_uring's only submitter) names nothing once its number is
-  freed, even when it is handed out again.
+  freed, even when it is handed out again. The number itself still shows, as
+  that of the `struct pid` Linux keeps does: a terminal's foreground group in
+  `TIOCGPGRP` and the `tpgid` of `/proc/<pid>/stat`, and a message queue's
+  `NOTIFY_PID`.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
@@ -5736,7 +5743,8 @@ kernel.
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
-  thread, numbered in the PID namespace of the proc mount, and `ClockID:`
+  thread, numbered in the PID namespace of the proc mount (`none/pid.0` once
+  that thread has ended, as in Linux master), and `ClockID:`
   the clock ID given (a CPU clock's negative one too;
   `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` show as the
   caller's own CPU clocks, -6 and -2, as Linux's `timer_create` stores

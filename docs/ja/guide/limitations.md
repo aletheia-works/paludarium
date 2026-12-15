@@ -1825,10 +1825,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_ENTER_ABS_TIMER`）にはオフセットを当てません。これは Linux 7.0 と同じで、Linux の
   master（9cc6bac1bebf と 45d2b37a37ab 以降）では待つ側の時計のものとして受け取ります。
   最初の PID 名前空間の `pid_max` は、ホストのものに
-  よらず、Linux の最大の 4194304 から始まります。ソケットの資格情報（`SCM_CREDENTIALS`、
-  `SO_PEERCRED`）や fanotify のイベントが取っておいたタスクの番号は、入れ子の名前空間では、
-  タスクがいなくなると 0 か、その後にその ID を持ったタスクの番号になります。Linux では
-  持っていた番号のままです。開いた `/proc/sys/kernel/ns_last_pid` は、開いた者の PID
+  よらず、Linux の最大の 4194304 から始まります。登録したプロセスが、ほかのプロセスと記述子を
+  共有したまま終わって登録が残ったメッセージキューは、なくなるときに、その
+  `SIGEV_THREAD` のソケットへ `NOTIFY_REMOVED` を送ります。これは Linux の master
+  （安定版向けの修正 eb85469f0dd6 以降）と同じで、修正のない Linux 7.0 は何も送りません。
+  `SIGEV_THREAD_ID` のタイマーは、スレッドが終わると `/proc/<pid>/timers` で `none/pid.0`
+  になります。これも Linux の master（0a27f795030c 以降）と同じで、7.0 はスレッドが持っていた
+  番号を出します。この 2 つは単体テストだけで確かめています。
+  開いた `/proc/sys/kernel/ns_last_pid` は、開いた者の PID
   名前空間の最後の番号を読み書きします。Linux では、それを読み書きするタスクのものです。
   名前空間のファイルは `NS_GET_ID` を受け取らず（`ENOTTY`）、
   新しい名前空間の番号は、空いた番号を使い回す Linux のものとは違います。

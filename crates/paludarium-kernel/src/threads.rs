@@ -3201,6 +3201,7 @@ impl Kernel {
         self.files.release_home();
         let addr = thread.state.clear_child_tid;
         let robust = self.group.take_robust_list(thread.tid);
+        let number = self.pid_space(thread.tid).number(thread.tid);
         // While a core dump is under way, a thread leaves its state for it
         // and its clear_child_tid word stays until the core is written, as
         // Linux dumps before the threads exit.
@@ -3222,14 +3223,14 @@ impl Kernel {
                 name: thread.state.name,
             });
             if let Some(head) = robust {
-                dump.robust_lists.push((thread.tid, head));
+                dump.robust_lists.push((number, head));
             }
             if addr != 0 {
                 dump.clear_tids.push(addr);
             }
         } else {
             if let Some(head) = robust {
-                crate::futex::exit_robust_list(&self.group.futexes, mem, thread.tid, head);
+                crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
             }
             Self::clear_child_tid(&self.group, mem, addr);
         }
@@ -3245,8 +3246,8 @@ impl Kernel {
         };
         if last && let Some(dump) = core.take() {
             self.write_core(&dump, mem);
-            for (tid, head) in dump.robust_lists {
-                crate::futex::exit_robust_list(&self.group.futexes, mem, tid, head);
+            for (number, head) in dump.robust_lists {
+                crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
             }
             for addr in dump.clear_tids {
                 Self::clear_child_tid(&self.group, mem, addr);
@@ -3625,6 +3626,8 @@ impl Kernel {
             &set_tid,
             &parent.state.credentials,
         )?;
+        // Its number in the maker's PID namespace, which is its own.
+        let number = child_namespaces.pid.number(tid);
         let mut cpu = parent.cpu.clone();
         cpu.gpr[reg::RAX] = 0;
         if a[1] != 0 {
@@ -3727,10 +3730,10 @@ impl Kernel {
         }
         // Linux ignores unsuccessful parent/child TID stores (native case 23).
         if flags & 0x100000 != 0 {
-            let _ = mem.write(GuestAddr(a[2]), &tid.to_le_bytes());
+            let _ = mem.write(GuestAddr(a[2]), &number.to_le_bytes());
         }
         if flags & 0x1000000 != 0 {
-            let _ = mem.write(GuestAddr(a[3]), &tid.to_le_bytes());
+            let _ = mem.write(GuestAddr(a[3]), &number.to_le_bytes());
         }
         child.publish(tid, &state, mem);
         // perf_event_init_task: the thread inherits the events of its
@@ -3749,7 +3752,7 @@ impl Kernel {
         );
         state.cpu.made();
         self.pending_child = Some((Box::new(child), Thread { tid, cpu, state }));
-        Ok(u64::from(tid))
+        Ok(u64::from(number))
     }
     fn futex_wait(
         &mut self,

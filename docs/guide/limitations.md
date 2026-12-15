@@ -2271,10 +2271,14 @@ still follow 7.0 and are moving to master
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
   The first PID namespace's `pid_max` starts at 4194304,
-  Linux's highest, whatever the host's is; a task's number that a socket's
-  credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
-  reads 0 in a nested namespace once the task is gone, or that of a task
-  that has its ID since, where Linux still shows the number it had. An
+  Linux's highest, whatever the host's is. A message queue that goes with
+  a registration its process left (it ended while another shared its
+  descriptors) tells the registration's `SIGEV_THREAD` socket
+  `NOTIFY_REMOVED`, as Linux master does since eb85469f0dd6, a fix for stable
+  kernels, where Linux 7.0 without it tells it nothing. A
+  `SIGEV_THREAD_ID` timer whose thread has ended shows `none/pid.0` in
+  `/proc/<pid>/timers`, as Linux master does since 0a27f795030c, where 7.0
+  shows the number the thread had; the unit tests alone check both. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
   writes it. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the

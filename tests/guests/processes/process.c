@@ -39818,6 +39818,99 @@ static int unix_pid_namespace_case(void) {
     return 0;
 }
 
+/* pid-namespace-kept: what TIOCGPGRP and TIOCGSID give, and the tpgid of
+   /proc/self/stat. */
+static void pk_show(const char *when, int master, int slave) {
+    int own = -1, other = -1, session = -1;
+    ioctl(slave, TIOCGPGRP, &own);
+    ioctl(master, TIOCGPGRP, &other);
+    ioctl(slave, TIOCGSID, &session);
+    char text[1024] = {0};
+    int fd = open("/proc/self/stat", O_RDONLY);
+    if (read(fd, text, sizeof text - 1) < 0) text[0] = 0;
+    close(fd);
+    /* After the name: state, parent, group, session, terminal, tpgid. */
+    char *fields = strrchr(text, ')');
+    int tpgid = -2;
+    if (fields) sscanf(fields, ") %*c %*d %*d %*d %*d %d", &tpgid);
+    printf("%s: foreground=%d master=%d session=%d tpgid=%d\n", when, own, other, session, tpgid);
+}
+static void *pk_owner(void *mutex) {
+    pthread_mutex_lock(mutex);
+    return NULL;
+}
+/* pid-namespace-kept, the init: a terminal whose foreground group is a
+   child's, while that is there and once it is gone; and a thread, as a
+   timer, pthread_kill and a robust mutex name it. */
+static int pk_init(void) {
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("proc", "/proc", "proc", 0, NULL)) return 101;
+    if (setsid() != 1) return 102;
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY), unlocked = 0;
+    if (master < 0 || ioctl(master, TIOCSPTLCK, &unlocked)) return 103;
+    int slave = ioctl(master, 0x5441 /* TIOCGPTPEER */, O_RDWR | O_NOCTTY);
+    if (slave < 0 || ioctl(slave, TIOCSCTTY, 0)) return 104;
+    pid_t child = fork();
+    if (child == 0) {
+        for (;;) pause();
+    }
+    if (setpgid(child, 0) || ioctl(slave, TIOCSPGRP, &child)) return 105;
+    int tids[2], gos[2];
+    if (pipe(tids) || pipe(gos)) return 106;
+    int ends[2] = {tids[1], gos[0]};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pi_exit_thread, ends)) return 107;
+    /* The number clone stored for the thread (CLONE_PARENT_SETTID). */
+    int named = pthread_kill(thread, 0);
+    pthread_detach(thread);
+    pid_t tid;
+    if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 108;
+    printf("pthread_kill=%d\n", named);
+    /* A robust mutex names its owner by its number here. */
+    pthread_mutexattr_t robust;
+    pthread_mutex_t mutex;
+    pthread_mutexattr_init(&robust);
+    pthread_mutexattr_setrobust(&robust, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&mutex, &robust);
+    pthread_t owner;
+    if (pthread_create(&owner, NULL, pk_owner, &mutex) || pthread_join(owner, NULL)) return 111;
+    printf("owner died=%d\n", pthread_mutex_trylock(&mutex) == EOWNERDEAD);
+    struct thread_event event = {.signo = SIGUSR1, .notify = 4 /* SIGEV_THREAD_ID */, .tid = tid};
+    int timer;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &timer)) return 109;
+    printf("child=%d thread=%d\n", child, tid);
+    char timers[1024] = {0};
+    int list = open("/proc/self/timers", O_RDONLY);
+    if (read(list, timers, sizeof timers - 1) < 0) timers[0] = 0;
+    close(list);
+    char *notify = strstr(timers, "notify:");
+    if (notify) notify[strcspn(notify, "\n")] = 0;
+    printf("timer %s\n", notify ? notify : "none");
+    /* What it shows once the thread has ended differs: Linux master shows
+       no one (0a27f795030c), 7.0 the number it had. */
+    pk_show("there", master, slave);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    pk_show("gone", master, slave);
+    if (write(gos[1], "", 1) != 1) return 110;
+    fflush(stdout);
+    return 0;
+}
+/* What keeps a task's struct pid shows the number it had in a nested PID
+   namespace once the task is gone, as a terminal its foreground group's
+   (TIOCGPGRP, and the tpgid of /proc/<pid>/stat). A thread is known there by
+   the number clone stored for it: to pthread_kill, to the timer and to a
+   robust mutex. */
+static int pid_namespace_kept_case(void) {
+    printf("unshare=%d\n", unshare(CLONE_NEWPID | CLONE_NEWNS));
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) _exit(pk_init());
+    int status = 0;
+    waitpid(init, &status, 0);
+    printf("init exit=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
     char path[96];
@@ -50633,6 +50726,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
+    if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()

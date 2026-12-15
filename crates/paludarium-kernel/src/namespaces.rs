@@ -623,6 +623,15 @@ impl Namespace {
             .find(|(inode, _)| *inode == self.inode)
             .map_or(0, |&(_, number)| number)
     }
+    /// Task `id`'s number here by the numbers `kept` of it, whether or not
+    /// it is still there (`pid_nr_ns`): its ID in the first PID namespace.
+    pub(crate) fn number_kept(&self, id: u32, kept: &KeptPid) -> u32 {
+        if self.is_first() {
+            id
+        } else {
+            self.number_of(kept)
+        }
+    }
     /// This PID namespace and each one it is in, from the first down to it,
     /// as Linux's `pid->numbers` holds a task's numbers by level.
     pub(crate) fn levels(&self) -> Vec<&Namespace> {

@@ -1426,8 +1426,11 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             // signal must be valid.
             let thread = (notify == SIGEV_THREAD_ID)
                 .then(|| u32::try_from(tid as u32 as i32).ok())
-                .map(|tid| {
-                    tid.filter(|&tid| c.group.has_member(tid))
+                .map(|number| {
+                    // `find_vpid`: as the caller's PID namespace numbers it.
+                    number
+                        .and_then(|number| c.pid_space().task(number))
+                        .filter(|&tid| c.group.has_member(tid))
                         .ok_or(Errno::EINVAL)
                 })
                 .transpose()?;
@@ -1443,7 +1446,7 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             timers.create(crate::timers::PosixTimer {
                 clock: clock.unwrap_or_default(),
                 signal,
-                thread,
+                thread: thread.map(|tid| c.processes.task_ref(tid)),
                 shown,
                 ..Default::default()
             })

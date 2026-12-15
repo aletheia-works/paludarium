@@ -314,6 +314,29 @@ impl TaskRef {
         Self { id, serial }
     }
 }
+/// A task, group or session with its number in each nested PID namespace it
+/// is in, which still shows once it is gone, as the `struct pid` Linux keeps
+/// of it does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptTask {
+    pub(crate) task: TaskRef,
+    numbers: crate::namespaces::KeptPid,
+}
+impl KeptTask {
+    /// Its number in PID namespace `space` (`pid_nr_ns`): 0 for one outside
+    /// it, and for none.
+    pub(crate) fn number(&self, space: &Namespace) -> u32 {
+        space.number_kept(self.task.id, &self.numbers)
+    }
+    /// `task` with no number but its ID.
+    #[cfg(test)]
+    pub(crate) fn test(task: TaskRef) -> Self {
+        Self {
+            task,
+            ..Self::default()
+        }
+    }
+}
 /// The serial of each task ID in use, counted up from 1 as each is handed
 /// out. An ID stays in use while a task has it as its own, or a process
 /// as its group's or session's, as Linux's `free_pid` waits for each, and
@@ -1140,7 +1163,7 @@ impl Processes {
         if let Some(entry) = entries.get_mut(&pid) {
             entry.terminal = Some(Arc::clone(terminal));
         }
-        terminal.control(session, self.task_ref(pgid));
+        terminal.control(self.kept_task(sid), self.kept_task(pgid));
         Ok(())
     }
     /// An open of `terminal` without `O_NOCTTY` by `pid`, as Linux's
@@ -1154,7 +1177,7 @@ impl Processes {
             && terminal.session().is_none()
         {
             entry.terminal = Some(Arc::clone(terminal));
-            terminal.control(self.task_ref(entry.sid), self.task_ref(entry.pgid));
+            terminal.control(self.kept_task(entry.sid), self.kept_task(entry.pgid));
         }
     }
     /// `TIOCNOTTY` from `pid`, whose controlling terminal `terminal` is: a
@@ -2407,6 +2430,21 @@ impl Processes {
     pub(crate) fn task_ref(&self, id: u32) -> TaskRef {
         let serial = self.serials().by_id.get(&id).copied().unwrap_or(0);
         TaskRef { id, serial }
+    }
+    /// [`Self::task_ref`] with its numbers, to show what it names once that
+    /// is gone.
+    pub(crate) fn kept_task(&self, id: u32) -> KeptTask {
+        let serials = self.serials();
+        KeptTask {
+            task: TaskRef {
+                id,
+                serial: serials.by_id.get(&id).copied().unwrap_or(0),
+            },
+            numbers: serials
+                .spaces
+                .get(&id)
+                .map_or_else(Default::default, |space| space.keep(id)),
+        }
     }
     /// The machine, to name tasks with where it is not at hand.
     pub(crate) fn machine_ref(self: &Arc<Self>) -> MachineRef {
@@ -6615,7 +6653,8 @@ impl Kernel {
         // Linux walks the robust list on the old image's memory
         // (`futex_exec_release`), and the new program has none.
         if let Some(head) = self.group.take_robust_list(thread.tid) {
-            crate::futex::exit_robust_list(&self.group.futexes, mem, thread.tid, head);
+            let number = self.pid_space(thread.tid).number(thread.tid);
+            crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
         }
         // The program runs in the namespaces of the thread that ran it, and
         // in the time namespace its children take.

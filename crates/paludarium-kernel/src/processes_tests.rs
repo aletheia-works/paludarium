@@ -7898,6 +7898,213 @@ mod pid_namespaces {
         im.read(GuestAddr(DATA + 512 + 20), &mut pid).unwrap();
         assert_eq!(i32::from_le_bytes(pid), 2);
     }
+    /// Mounts a proc file system at `/tmp/kept` for the calling process.
+    fn mount_proc(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) {
+        m.write(GuestAddr(DATA), b"/tmp/kept\0").unwrap();
+        assert_eq!(syscall(k, t, m, 83, [DATA, 0o755, 0, 0, 0, 0]), 0);
+        m.write(GuestAddr(DATA + 64), b"proc\0").unwrap();
+        let a = [DATA + 64, DATA, DATA + 64, 0, 0, 0];
+        assert_eq!(syscall(k, t, m, 165, a), 0);
+    }
+    /// The int `request` of terminal `fd` gives.
+    fn terminal_int(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        fd: u64,
+        request: u64,
+    ) -> i32 {
+        m.write_u64(GuestAddr(DATA), 0x5555_5555).unwrap();
+        assert_eq!(syscall(k, t, m, 16, [fd, request, DATA, 0, 0, 0]), 0);
+        m.read_u64(GuestAddr(DATA)).unwrap() as i32
+    }
+    /// A terminal's foreground group keeps its number once the group is
+    /// gone, for `TIOCGPGRP` and `/proc/<pid>/stat`, as Linux's `ctrl.pgrp`
+    /// keeps its `struct pid`.
+    #[test]
+    fn a_terminal_keeps_its_foreground_group_s_number_after_it_is_gone() {
+        const TIOCSCTTY: u64 = 0x540e;
+        const TIOCGPGRP: u64 = 0x540f;
+        const TIOCSPGRP: u64 = 0x5410;
+        const TIOCGSID: u64 = 0x5429;
+        const TIOCGPTPEER: u64 = 0x5441;
+        const RDWR_NOCTTY: u64 = 0o402;
+        let (_outside, (mut i, mut it, im)) = namespace();
+        mount_proc(&mut i, &mut it, &im);
+        assert_eq!(syscall(&mut i, &mut it, &im, 112, [0; 6]), 1);
+        im.write(GuestAddr(DATA), b"/dev/ptmx\0").unwrap();
+        let master = syscall(&mut i, &mut it, &im, 2, [DATA, RDWR_NOCTTY, 0, 0, 0, 0]);
+        // TIOCSPTLCK.
+        im.write_u64(GuestAddr(DATA), 0).unwrap();
+        let unlock = [master, 0x4004_5431, DATA, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 16, unlock), 0);
+        let peer = [master, TIOCGPTPEER, RDWR_NOCTTY, 0, 0, 0];
+        let slave = syscall(&mut i, &mut it, &im, 16, peer);
+        assert!(slave < 1 << 12, "{}", slave as i64);
+        let control = [slave, TIOCSCTTY, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 16, control), 0);
+        let ((mut c, ct, cm), number) = spawn(&mut i, &mut it, &im);
+        assert_eq!(number, 2);
+        assert_eq!(syscall(&mut i, &mut it, &im, 109, [2, 0, 0, 0, 0, 0]), 0);
+        im.write_u64(GuestAddr(DATA), 2).unwrap();
+        let foreground = [slave, TIOCSPGRP, DATA, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 16, foreground), 0);
+        for gone in [false, true] {
+            if gone {
+                finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+                let wait = [number, 0, 0, 0, 0, 0];
+                assert_eq!(syscall(&mut i, &mut it, &im, 61, wait), number);
+            }
+            let stat = text(&mut i, &mut it, &im, "/tmp/kept/1/stat").unwrap();
+            let shown = (
+                terminal_int(&mut i, &mut it, &im, slave, TIOCGPGRP),
+                terminal_int(&mut i, &mut it, &im, master, TIOCGPGRP),
+                terminal_int(&mut i, &mut it, &im, slave, TIOCGSID),
+                stat.rsplit(") ").next().unwrap().split(' ').nth(5),
+            );
+            assert_eq!(shown, (2, 2, 1, Some("2")), "gone {gone}");
+        }
+    }
+    /// A robust futex names its owner by the number the owner's PID
+    /// namespace gives it, by which its end finds it (`task_pid_vnr`).
+    #[test]
+    fn a_robust_futex_is_found_by_its_owner_s_number() {
+        let (_outside, (mut i, mut it, im)) = namespace();
+        let number = syscall(&mut i, &mut it, &im, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = i.take_child().unwrap();
+        assert_eq!(syscall(&mut other, &mut ot, &im, 186, [0; 6]), number);
+        // The head: its one entry, where the futex is from it, none pending.
+        for (at, word) in [(0, DATA + 64), (8, 16), (16, 0), (64, DATA), (80, number)] {
+            im.write_u64(GuestAddr(DATA + at), word).unwrap();
+        }
+        let robust = [DATA, 24, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut other, &mut ot, &im, 273, robust), 0);
+        syscall(&mut other, &mut ot, &im, 60, [0; 6]);
+        other.finish_thread(&ot, &im);
+        // FUTEX_OWNER_DIED.
+        assert_eq!(im.read_u64(GuestAddr(DATA + 80)).unwrap(), 0x4000_0000);
+    }
+    /// A `SIGEV_THREAD_ID` timer takes its thread by the caller's number for
+    /// it, shows that, and shows no one once the thread has ended, as on
+    /// Linux master (0a27f795030c; 7.0 shows the number it had).
+    #[test]
+    fn a_timer_shows_its_thread_s_number_until_the_thread_ends() {
+        let (_outside, (mut i, mut it, im)) = namespace();
+        mount_proc(&mut i, &mut it, &im);
+        // CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, and the two that store
+        // its number.
+        let clone = [0x110_0000 | 0x10900, 0, DATA + 512, DATA + 520, 0, 0];
+        let number = syscall(&mut i, &mut it, &im, 56, clone);
+        assert_eq!(number, 2);
+        assert_eq!(im.read_u64(GuestAddr(DATA + 512)).unwrap() as u32, 2);
+        assert_eq!(im.read_u64(GuestAddr(DATA + 520)).unwrap() as u32, 2);
+        let (mut other, mut ot) = i.take_child().unwrap();
+        // SIGEV_THREAD_ID with SIGUSR1, to the thread.
+        for (at, word) in [0, 4 << 32 | 10, number].into_iter().enumerate() {
+            im.write_u64(GuestAddr(DATA + 8 * at as u64), word).unwrap();
+        }
+        let create = [1, DATA, DATA + 128, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 222, create), 0);
+        for gone in [false, true] {
+            if gone {
+                syscall(&mut other, &mut ot, &im, 60, [0; 6]);
+                other.finish_thread(&ot, &im);
+            }
+            let timers = text(&mut i, &mut it, &im, "/tmp/kept/1/timers").unwrap();
+            let notify = ["notify: signal/tid.2\n", "notify: none/pid.0\n"][usize::from(gone)];
+            assert!(timers.contains(notify), "{gone} {timers}");
+        }
+    }
+    /// A message queue keeps the registration of a process that shared its
+    /// descriptors, and so closed none as it ended, with the number it had.
+    #[test]
+    fn a_queue_keeps_the_registration_of_a_process_that_shared_its_descriptors() {
+        let (_outside, (mut i, mut it, im)) = namespace();
+        im.write(GuestAddr(DATA), b"kept\0").unwrap();
+        // O_RDWR | O_CREAT | O_NONBLOCK.
+        let open = [DATA, 0o4102, 0o600, 0, 0, 0];
+        let queue = syscall(&mut i, &mut it, &im, 240, open);
+        assert!(queue < 1 << 12, "{}", queue as i64);
+        let line = |k: &mut Kernel, t: &mut Thread| {
+            syscall(k, t, &im, 8, [queue, 0, 0, 0, 0, 0]);
+            let n = syscall(k, t, &im, 0, [queue, DATA + 1024, 256, 0, 0, 0]);
+            let mut bytes = vec![0; n as usize];
+            im.read(GuestAddr(DATA + 1024), &mut bytes).unwrap();
+            let line = String::from_utf8(bytes).unwrap();
+            line.split("NOTIFY_PID:").nth(1).unwrap().trim().to_owned()
+        };
+        // SIGEV_SIGNAL with SIGUSR1.
+        im.write_u64(GuestAddr(DATA + 256), 0).unwrap();
+        im.write_u64(GuestAddr(DATA + 264), 10).unwrap();
+        let register = [queue, DATA + 256, 0, 0, 0, 0];
+        for (flags, kept) in [(0x400 | 17, true), (17, false)] {
+            // CLONE_FILES or not.
+            let number = syscall(&mut i, &mut it, &im, 56, [flags, 0, 0, 0, 0, 0]);
+            let (mut c, mut ct) = i.take_child().unwrap();
+            let cm = c.take_spawn_memory().unwrap();
+            cm.write_u64(GuestAddr(DATA + 256), 0).unwrap();
+            cm.write_u64(GuestAddr(DATA + 264), 10).unwrap();
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
+            finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+            let wait = [number, 0, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut i, &mut it, &im, 61, wait), number);
+            if !kept {
+                assert_eq!(line(&mut i, &mut it), "0");
+                continue;
+            }
+            assert_eq!(line(&mut i, &mut it), number.to_string());
+            let again = syscall(&mut i, &mut it, &im, 244, register);
+            assert_eq!(again, e(Errno(16)));
+            // Not the caller's to drop; a message drops it.
+            let none = [queue, 0, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut i, &mut it, &im, 244, none), 0);
+            assert_eq!(line(&mut i, &mut it), number.to_string());
+            let send = [queue, DATA, 1, 0, 0, 0];
+            assert_eq!(syscall(&mut i, &mut it, &im, 242, send), 0);
+            assert_eq!(line(&mut i, &mut it), "0");
+            let take = [queue, DATA + 1024, 8192, 0, 0, 0];
+            assert_eq!(syscall(&mut i, &mut it, &im, 243, take), 1);
+        }
+    }
+    /// A registration left by a process that shared its descriptors goes
+    /// with the queue, and its netlink socket hears `NOTIFY_REMOVED`, as on
+    /// Linux master (eb85469f0dd6).
+    #[test]
+    fn a_queue_s_end_drops_the_registration_left_on_it() {
+        let (k, mut t, m) = setup();
+        // A netlink socket needs a network.
+        let mut k = k.with_network(crate::NetworkPolicy::new());
+        m.write(GuestAddr(DATA), b"left\0").unwrap();
+        let open = [DATA, 0o4102, 0o600, 0, 0, 0];
+        let queue = syscall(&mut k, &mut t, &m, 240, open);
+        let socket = syscall(&mut k, &mut t, &m, 41, [16, 3, 0, 0, 0, 0]);
+        assert!(queue < 1 << 12 && socket < 1 << 12);
+        // CLONE_FILES.
+        syscall(&mut k, &mut t, &m, 56, [0x400 | 17, 0, 0, 0, 0, 0]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // SIGEV_THREAD, its cookie and the socket.
+        cm.write(GuestAddr(DATA + 512), &[b'l'; 32]).unwrap();
+        cm.write_u64(GuestAddr(DATA + 256), DATA + 512).unwrap();
+        cm.write_u64(GuestAddr(DATA + 264), 2 << 32 | socket)
+            .unwrap();
+        let register = [queue, DATA + 256, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        // MSG_DONTWAIT.
+        let receive = [socket, DATA + 512, 64, 0x40, 0, 0];
+        let nothing = e(Errno::EAGAIN);
+        assert_eq!(syscall(&mut k, &mut t, &m, 45, receive), nothing);
+        // Unlinked, it is still open.
+        assert_eq!(syscall(&mut k, &mut t, &m, 241, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 45, receive), nothing);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [queue, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 45, receive), 32);
+        let mut cookie = [0; 32];
+        m.read(GuestAddr(DATA + 512), &mut cookie).unwrap();
+        assert_eq!((cookie[0], cookie[31]), (b'l', 2));
+        assert_eq!(syscall(&mut k, &mut t, &m, 45, receive), nothing);
+    }
     /// The process an `SCM_CREDENTIALS` message received on `fd` names.
     fn credentials_pid(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> i32 {
         let (iov, control) = (DATA + 1152, DATA + 1280);
@@ -10942,6 +11149,44 @@ mod id_reuse {
         assert_eq!(ot.tid, ct.tid);
         assert_eq!(arm(&mut k, &mut t), e(Errno(3)));
         drop((other, om));
+    }
+    /// A queue's registration left by a process that shared its descriptors
+    /// signals no process that has its ID since.
+    #[test]
+    fn a_left_queue_registration_does_not_signal_the_next_to_have_its_id() {
+        let (mut k, mut t, m) = setup();
+        // SIGUSR1 stays pending in the children: SIG_BLOCK.
+        m.write_u64(GuestAddr(DATA), 1 << 9).unwrap();
+        let block = [0, DATA, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 14, block), 0);
+        m.write(GuestAddr(DATA), b"left\0").unwrap();
+        // O_RDWR | O_CREAT | O_NONBLOCK.
+        let open = [DATA, 0o4102, 0o600, 0, 0, 0];
+        let queue = syscall(&mut k, &mut t, &m, 240, open);
+        assert!(queue < 1024, "{}", queue as i64);
+        let child = |k: &mut Kernel, t: &mut Thread| {
+            assert_eq!(write(k, t, &m, LAST_PID, "299"), 3);
+            // CLONE_FILES.
+            let id = syscall(k, t, &m, 56, [0x400 | 17, 0, 0, 0, 0, 0]);
+            assert_eq!(id, 300);
+            let (mut c, ct) = k.take_child().unwrap();
+            let cm = c.take_spawn_memory().unwrap();
+            (c, ct, cm)
+        };
+        let (mut c, mut ct, cm) = child(&mut k, &mut t);
+        // SIGEV_SIGNAL with SIGUSR1.
+        cm.write_u64(GuestAddr(DATA + 256), 0).unwrap();
+        cm.write_u64(GuestAddr(DATA + 264), 10).unwrap();
+        let register = [queue, DATA + 256, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        reap(&mut k, &mut t, &m, 300);
+        let (mut c, mut ct, cm) = child(&mut k, &mut t);
+        let send = [queue, DATA, 1, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 242, send), 0);
+        let pending = [DATA + 256, 8, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 127, pending), 0);
+        assert_eq!(cm.read_u64(GuestAddr(DATA + 256)).unwrap(), 0);
     }
     #[test]
     fn a_nested_namespace_has_its_own_pid_max_owned_by_its_root() {

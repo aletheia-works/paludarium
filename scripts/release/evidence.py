@@ -32,7 +32,6 @@ stopped publication.
 """
 
 import base64
-import http.client
 import importlib.util
 import json
 import os
@@ -104,7 +103,7 @@ class GitHubApi(acceptance.GitHubApi):
                 response.read()
         except urllib.error.HTTPError as error:
             raise ValueError(f"GitHub request refused: {error.code:d} {route}") from error
-        except (OSError, http.client.HTTPException) as error:
+        except policy.UNREACHABLE as error:
             # Every other way to lose the answer: URLError, a dropped
             # connection, a timeout, a TLS error, or a malformed or cut-short
             # response (BadStatusLine, LineTooLong, IncompleteRead).

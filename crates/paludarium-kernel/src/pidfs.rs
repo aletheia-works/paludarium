@@ -2,11 +2,11 @@
 //! (`pidfd_ioctl`): `FS_IOC_GETVERSION`, `PIDFD_GET_INFO` and the
 //! `PIDFD_GET_*_NAMESPACE` requests, which open a namespace of its task.
 //!
-//! `PIDFD_GET_INFO` fills Linux 7.0's `struct pidfd_info`
-//! (`PIDFD_INFO_SIZE_VER2`, 80 bytes), with two fixes of later kernels: a
-//! task reaped while it is looked at gives its exit, which Linux 7.0 can
-//! miss (172658cf6009), and a field that does not fit the caller's struct
-//! has no bit in the mask (1534c3716748).
+//! `PIDFD_GET_INFO` fills Linux master's `struct pidfd_info`
+//! (`PIDFD_INFO_SIZE_VER3`, 88 bytes, since 701f7f4fbabb), and as there a
+//! task reaped while it is looked at gives its exit (172658cf6009), and a
+//! field that does not fit the caller's struct has no bit in the mask
+//! (1534c3716748).
 use crate::namespaces::Entry;
 use crate::processes::{Dumpable, PidFd};
 use crate::syscalls::Context;
@@ -29,20 +29,23 @@ const PIDFD_INFO_EXIT: u64 = 1 << 3;
 const PIDFD_INFO_COREDUMP: u64 = 1 << 4;
 const PIDFD_INFO_SUPPORTED_MASK: u64 = 1 << 5;
 const PIDFD_INFO_COREDUMP_SIGNAL: u64 = 1 << 6;
-/// The bits Linux 7.0 gives.
+const PIDFD_INFO_COREDUMP_CODE: u64 = 1 << 7;
+/// The bits Linux master gives.
 const PIDFD_INFO_SUPPORTED: u64 = PIDFD_INFO_PID
     | PIDFD_INFO_CREDS
     | PIDFD_INFO_CGROUPID
     | PIDFD_INFO_EXIT
     | PIDFD_INFO_COREDUMP
     | PIDFD_INFO_SUPPORTED_MASK
-    | PIDFD_INFO_COREDUMP_SIGNAL;
+    | PIDFD_INFO_COREDUMP_SIGNAL
+    | PIDFD_INFO_COREDUMP_CODE;
 
-/// The sizes of the struct's versions: the first, with the core dump's
-/// fields, and with the supported mask, Linux 7.0's.
+/// The sizes of the struct's versions: the first, with the core dump's mask
+/// and signal, with its code, and with the supported mask.
 const SIZE_VER0: usize = 64;
 const SIZE_VER1: usize = 72;
 const SIZE_VER2: usize = 80;
+const SIZE_VER3: usize = 88;
 
 const PIDFD_COREDUMP_SKIP: u32 = 1 << 1;
 const PIDFD_COREDUMP_USER: u32 = 1 << 2;
@@ -142,7 +145,8 @@ fn version(c: &Context<'_>, arg: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// Linux's `struct pidfd_info`, as 7.0 lays it out.
+/// Linux's `struct pidfd_info`, as master lays it out. Its `coredump_code`,
+/// at byte 72, stays 0, as no core dumped here is one pidfs records.
 #[derive(Default)]
 struct Info {
     mask: u64,
@@ -158,8 +162,8 @@ struct Info {
     supported_mask: u64,
 }
 impl Info {
-    fn bytes(&self) -> [u8; SIZE_VER2] {
-        let mut out = [0; SIZE_VER2];
+    fn bytes(&self) -> [u8; SIZE_VER3] {
+        let mut out = [0; SIZE_VER3];
         out[..8].copy_from_slice(&self.mask.to_le_bytes());
         out[8..16].copy_from_slice(&self.cgroupid.to_le_bytes());
         let words = [self.pid, self.tgid, self.ppid]
@@ -173,7 +177,7 @@ impl Info {
         for (at, word) in (16..).step_by(4).zip(words) {
             out[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
-        out[72..80].copy_from_slice(&self.supported_mask.to_le_bytes());
+        out[80..88].copy_from_slice(&self.supported_mask.to_le_bytes());
         out
     }
 }
@@ -199,11 +203,10 @@ fn info(c: &Context<'_>, pidfd: &PidFd, size: usize, arg: u64) -> Result<u64, Er
     // The task while it is there; once it is not, its exit, which its
     // reaping kept before it let go of its ID.
     if let Some(task) = pidfd.described() {
-        if mask & PIDFD_INFO_COREDUMP != 0
-            && let Some(dumpable) = task.dumpable
-        {
-            // No core was dumped: only how one would be.
-            info.coredump_mask = match dumpable {
+        if mask & PIDFD_INFO_COREDUMP != 0 {
+            // No core was dumped: only how one would be, a zombie's too,
+            // whose task keeps it (6b1c66c9cca9).
+            info.coredump_mask = match task.dumpable {
                 Dumpable::Disable => PIDFD_COREDUMP_SKIP,
                 Dumpable::User => PIDFD_COREDUMP_USER,
                 Dumpable::Root => PIDFD_COREDUMP_ROOT,
@@ -244,10 +247,13 @@ fn info(c: &Context<'_>, pidfd: &PidFd, size: usize, arg: u64) -> Result<u64, Er
         info.mask &= !(PIDFD_INFO_COREDUMP | PIDFD_INFO_COREDUMP_SIGNAL);
     }
     if size < SIZE_VER2 {
+        info.mask &= !PIDFD_INFO_COREDUMP_CODE;
+    }
+    if size < SIZE_VER3 {
         info.mask &= !PIDFD_INFO_SUPPORTED_MASK;
     }
     // `copy_struct_to_user`: as much as fits, and zeros past what Linux
-    // 7.0 knows.
+    // knows.
     let mut out = info.bytes().to_vec();
     out.resize(size, 0);
     c.mem

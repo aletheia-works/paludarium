@@ -124,6 +124,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
+  単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
+  `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、
+  `supported_mask` は 72 バイト目です）。呼んだ側の構造体に入らない欄のビットは立てません
+  （1534c3716748。7.0 は 64 バイトの構造体にも `PIDFD_INFO_COREDUMP` と
+  `PIDFD_INFO_SUPPORTED_MASK` を立てます）。ゾンビの `PIDFD_INFO_COREDUMP` にも答えます
+  （6b1c66c9cca9。7.0 は答えません）。`O_EXCL` を付けてハンドルから開いた pidfd には
+  `PIDFD_THREAD` が残ります（bb6bc13c53e2。7.0 では残りません）。fanotify は
+  `FAN_REPORT_PIDFD` と `FAN_REPORT_TID` を一緒に受け付けてスレッドの pidfd を示し
+  （17171128513b。7.0 は `EINVAL`）、読む前に回収されたプロセスの pidfd も示します
+  （82c6dd20479b。7.0 は `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`）。
 - **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイルでは、負の
   位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。7.0 では、前者は
   `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
@@ -1240,10 +1251,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     呼び出しを通します。名前空間のファイルには nsfs のハンドルがない（`EOPNOTSUPP`。
     Linux 6.18 は型 `FILEID_NSFS` のハンドルを返します）ので、nsfs では何も読み解けません
     （`ESTALE`）。pidfs のハンドルは、pidfd を一度も持たなかったプロセスも開きます。
-    Linux は `ESTALE` を返します。プロセスの先頭でないスレッドの pidfd のハンドルは何も
-    開きません（`ESTALE`）。Linux はスレッドが生きている間は開きます。
-    `O_EXCL` を付けてハンドルから開いた pidfd には、CI の Linux 7.0 と同じく `PIDFD_THREAD`
-    が残りません。Linux 7.2 以降は残します。
+    Linux は `ESTALE` を返します。
   - `wait4` と `waitid` は、子プロセスの先頭でないスレッドを ID やスレッドの pidfd で指しても、
     `__WALL` や `__WCLONE` を付けても子として見つけません（`ECHILD`）。どちらかを付けると、
     Linux はそのスレッドを子として待ちます。`WNOHANG` では出来事なしを返し、付けなければ
@@ -1255,11 +1263,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     返します。dumpable でなかったゾンビも同じです。6b1c66c9（7.2）から、その値はメモリが
     なくなっても残るためで、これは単体テストで確かめています。PID 名前空間のファイルの `NS_GET_PID_FROM_PIDNS` とその仲間も同じで、どの
     タスクにもない番号は `ESRCH` です（725ecd80688b）。7.0 は `ENOTTY` を返します。9688a4680293 と
-    725ecd80688b はランナーのカーネルにも入っています。`PIDFD_GET_INFO` は
-    Linux 7.0 の 80 バイトの構造体を埋めます。後のカーネルの `coredump_code`
-    （`PIDFD_INFO_COREDUMP_CODE`）はなく、その 88 バイトの構造体ではその後ろに移る
-    `supported_mask` も 7.0 の位置のままです（701f7f4fbabb）。ダンプしたコア
-    （`PIDFD_COREDUMPED`、`coredump_signal`）は返しません。Linux がそれを記録するのは
+    725ecd80688b はランナーのカーネルにも入っています。`PIDFD_GET_INFO` は、ダンプしたコア
+    （`PIDFD_COREDUMPED`、`coredump_signal`、`coredump_code`）を返しません。Linux がそれを記録するのは
     `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
     では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
     変更（3209535cd39e）もありません。`clone3` は後のカーネルの `CLONE_PIDFD_AUTOKILL` を

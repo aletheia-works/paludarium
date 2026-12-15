@@ -18,7 +18,7 @@
 use crate::events::{IN, ReadinessHub};
 use crate::namespaces::KeptPid;
 use crate::page_cache::Key;
-use crate::processes::TaskRef;
+use crate::processes::{PidAttr, TaskRef};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
@@ -233,6 +233,15 @@ pub(crate) fn machine(processes: &Arc<crate::processes::Processes>) {
 /// The task of ID `id` on this host thread's machine, which an event keeps.
 fn current_task(id: u32) -> TaskRef {
     MACHINE.with(|machine| machine.borrow().task_ref(id))
+}
+/// What pidfs keeps of the task of ID `id`, which an event of a group of
+/// flags `flags` keeps to give a pidfd of it even once it is reaped
+/// (`pidfs_register_pid_gfp`, since 82c6dd20479b), with `FAN_REPORT_PIDFD`.
+fn current_attr(flags: u32, id: u32) -> Option<Arc<PidAttr>> {
+    if flags & REPORT_PIDFD == 0 {
+        return None;
+    }
+    MACHINE.with(|machine| machine.borrow().pid_attr(current_task(id)))
 }
 /// Task `id`'s numbers in its PID namespaces, which an event keeps.
 fn current_numbers(id: u32) -> KeptPid {
@@ -566,6 +575,8 @@ struct Event {
     /// The task's number in each PID namespace it is in, taken as the event
     /// is made, which `pid_vnr` gives the reader even once it is reaped.
     numbers: KeptPid,
+    /// What its pidfd gives ([`current_attr`]).
+    attr: Option<Arc<PidAttr>>,
     body: Body,
     /// A permission event's number in its group's answers ([`Answer`]).
     perm: Option<u64>,
@@ -1468,6 +1479,7 @@ impl Registry {
                     mask,
                     task: current_task(id),
                     numbers: current_numbers(id),
+                    attr: current_attr(group.flags, id),
                     body: Body::Mount(unique),
                     perm: None,
                     bucket: 0,
@@ -1791,6 +1803,7 @@ impl Group {
             mask,
             task: current_task(pid),
             numbers: current_numbers(pid),
+            attr: current_attr(self.flags, pid),
             body,
             perm: None,
             bucket: 0,
@@ -1811,6 +1824,7 @@ impl Group {
                 mask: Q_OVERFLOW,
                 task: TaskRef::default(),
                 numbers: KeptPid::default(),
+                attr: None,
                 body: Body::Overflow,
                 perm: None,
                 bucket: 0,
@@ -2047,11 +2061,6 @@ fn init(c: &mut Context<'_>, flags: u32, event_flags: u32) -> Result<u64, Errno>
     }
     let internal = if admin { 0 } else { UNPRIV };
     if flags & !(INIT_FLAGS | ENABLE_AUDIT) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // Linux 7.0's, which the CI runners have: a pidfd is of a process, so
-    // not with thread IDs (master takes both, with `PIDFD_THREAD`).
-    if flags & REPORT_PIDFD != 0 && flags & REPORT_TID != 0 {
         return Err(Errno::EINVAL);
     }
     if flags & REPORT_MNT != 0 && (class != 0 || flags & (FID_BITS | REPORT_FD_ERROR) != 0) {
@@ -2579,12 +2588,14 @@ fn copy_event(
     let shown_fd = if fd_error || fd >= 0 { fd } else { NOFD };
     let mut pidfd: i32 = -3; // -ESRCH
     if info_mode & REPORT_PIDFD != 0 {
-        // Linux 7.0 makes one only while the process has not been reaped
-        // (`pid_has_task(PIDTYPE_TGID)`), a zombie too; master's
-        // `PIDFD_STALE` also of one reaped.
-        if pid != 0 && c.processes.refers(event.task) {
+        // Of a task reaped too, as Linux master's `PIDFD_STALE`, and of the
+        // thread itself with its ID (17171128513b).
+        if pid != 0
+            && let Some(attr) = &event.attr
+        {
             let thread = group.flags & REPORT_TID != 0;
-            let file = crate::processes::PidFd::stale(c.processes, event.task, thread);
+            let file =
+                crate::processes::PidFd::kept(c.processes, event.task, Arc::clone(attr), thread);
             match c.files.install(file, true, limit) {
                 Ok(n) => {
                     pidfd = n as i32;

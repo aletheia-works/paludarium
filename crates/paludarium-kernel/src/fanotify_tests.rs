@@ -590,7 +590,6 @@ fn fid_modes_report_handles_and_names() {
 fn pidfds_overflow_and_responses() {
     let mut f = fixture();
     f.touch("/tmp/f");
-    assert_eq!(f.init(REPORT_PIDFD | REPORT_TID, 0), errno(Errno::EINVAL));
     let fan = f.init(NONBLOCK | REPORT_FID | REPORT_PIDFD, 0);
     assert_eq!(f.mark(fan, ADD, OPEN, "/tmp/f"), 0);
     let fd = f.open("/tmp/f", 0);

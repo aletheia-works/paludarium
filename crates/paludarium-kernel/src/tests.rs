@@ -16786,7 +16786,8 @@ mod inotify {
         assert_eq!(f.mem.read_u64(GuestAddr(buf + 8)).unwrap(), inode);
         let thread = f.ret(304, &[pidfd, handle, 0o200]);
         assert!(thread > opened, "{thread}");
-        assert_eq!(f.ret(72, &[thread, 3]), 2);
+        // O_EXCL is PIDFD_THREAD, which stays (Linux master, bb6bc13c53e2).
+        assert_eq!(f.ret(72, &[thread, 3]), 0o202);
         let own = f.ret(434, &[1, 0x80]);
         assert_eq!(f.ret(72, &[own, 3]), 0o202);
         assert_eq!(f.ret(72, &[own, 4, 0]), 0);

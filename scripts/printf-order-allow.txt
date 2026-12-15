@@ -89,7 +89,7 @@ tests/guests/processes/init-signals.c ac8765091ac862fe reads | pselect %d errno=
 tests/guests/processes/inotify.c abb66079c8d7ec3d reads | plain fl=%#x fd=%d; fd fl=%#x fd=%d
 tests/guests/processes/inotify.c 826d8b88539ae096 separate | flags unknown=%ld connectable-fid=%ld connectable-empty=%ld
 tests/guests/processes/inotify.c 79bf2df9e59906d1 separate | missing=%ld fault=%ld
-tests/guests/processes/inotify.c 65ddb2dbd67dd048 reads | flags=%#o cloexec=%d same=%d signal=%ld
+tests/guests/processes/inotify.c 8eddc5f562855f1f reads | flags=%#o cloexec=%d same=%d signal=%ld
 tests/guests/processes/inotify.c b064eb5c831800fc unchanged | flags creat=%ld trunc=%ld directory=%ld path=%ld
 tests/guests/processes/inotify.c 18f64858d5d03af6 unchanged | flag=%ld fault=%ld
 tests/guests/processes/inotify.c 5ed336f56c663786 unchanged | mount bad=%ld closed=%ld

@@ -3728,7 +3728,9 @@ impl Ucred {
         processes: &Arc<crate::processes::Processes>,
     ) -> Option<Arc<crate::processes::PidFd>> {
         let attr = Arc::clone(self.attr.as_ref()?);
-        Some(crate::processes::PidFd::kept(processes, self.pid, attr))
+        Some(crate::processes::PidFd::kept(
+            processes, self.pid, attr, false,
+        ))
     }
     /// The process as PID namespace `space` numbers it, reaped or not, as
     /// Linux's `pid_vnr` of its `struct pid`: 0 for one outside it, and for

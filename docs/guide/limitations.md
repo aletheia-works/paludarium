@@ -143,6 +143,19 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
+  7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
+  master's 88-byte struct, whose `coredump_code` comes before
+  `supported_mask` (701f7f4fbabb; 7.0 has `supported_mask` at byte 72 of an
+  80-byte one), sets no bit for a field that does not fit the caller's
+  struct (1534c3716748; 7.0 sets `PIDFD_INFO_COREDUMP` and
+  `PIDFD_INFO_SUPPORTED_MASK` for a 64-byte one), and answers
+  `PIDFD_INFO_COREDUMP` for a zombie (6b1c66c9cca9; 7.0 does not). A pidfd
+  opened from its handle with `O_EXCL` keeps `PIDFD_THREAD` (bb6bc13c53e2;
+  7.0 drops it). fanotify takes `FAN_REPORT_PIDFD` with `FAN_REPORT_TID` and
+  gives the thread's pidfd (17171128513b; 7.0 gives `EINVAL`), and gives a
+  pidfd of a process reaped before the read (82c6dd20479b; 7.0 gives
+  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
   `/proc/sys` (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
@@ -1569,11 +1582,7 @@ still follow 7.0 and are moving to master
     later let one with `CAP_SYS_ADMIN` over the mount in. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
-    opens a process that never had a pidfd, where Linux gives `ESTALE`, and
-    the handle of a pidfd of a thread that does not lead its process opens
-    nothing (`ESTALE`), where Linux opens it while the thread lives. A pidfd
-    opened from a handle with `O_EXCL` does not keep `PIDFD_THREAD`, as on
-    the CI runners' Linux 7.0, where Linux 7.2 and later keep it.
+    opens a process that never had a pidfd, where Linux gives `ESTALE`.
   - `wait4` and `waitid` find no child in a thread of a child that does not
     lead it, named by its ID or its thread's pidfd, even with `__WALL` or
     `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
@@ -1589,10 +1598,8 @@ still follow 7.0 and are moving to master
     covers that. A PID namespace file's `NS_GET_PID_FROM_PIDNS` and its kin
     follow master too: a number no task has is `ESRCH` (725ecd80688b),
     where 7.0 gives `ENOTTY`. The runners' kernel has 9688a4680293 and
-    725ecd80688b. `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
-    `coredump_code` (`PIDFD_INFO_COREDUMP_CODE`) of later kernels, whose
-    88-byte struct moves `supported_mask` after it (701f7f4fbabb). It never
-    reports a dumped core (`PIDFD_COREDUMPED`, `coredump_signal`), which
+    725ecd80688b. `PIDFD_GET_INFO` never reports a dumped core
+    (`PIDFD_COREDUMPED`, `coredump_signal`, `coredump_code`), which
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).

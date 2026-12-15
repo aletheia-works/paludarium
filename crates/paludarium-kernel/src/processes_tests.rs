@@ -11570,19 +11570,24 @@ mod pidfd_info {
             (ct.tid, ct.tid, t.tid)
         );
         assert!((28..60).step_by(4).all(|at| u32_at(&got, at) == 0));
-        // How a core would be dumped, and the bits Linux 7.0 has.
-        let (_, got) = info(&mut k, &mut t, &m, fd, 80, MASK_ASKED);
+        // How a core would be dumped, and the bits Linux master has, after
+        // the core dump's code (7.0 has no code, and 0x7f at byte 72).
+        let (_, got) = info(&mut k, &mut t, &m, fd, 88, MASK_ASKED);
         assert_eq!(u64_at(&got, 0), 0x37);
         assert_eq!((u32_at(&got, 64), u32_at(&got, 68)), (4, 0));
-        assert_eq!(u64_at(&got, 72), 0x7f);
+        assert_eq!((u64_at(&got, 72), u64_at(&got, 80)), (0, 0xff));
+        assert_eq!(u64_at(&got, 88), u64::MAX);
         // Only what fits a smaller struct, and zeros past a larger one's
-        // part Linux 7.0 knows.
+        // part Linux knows.
         let (_, got) = info(&mut k, &mut t, &m, fd, 64, MASK_ASKED);
         assert_eq!((u64_at(&got, 0), u32_at(&got, 64)), (7, u32::MAX));
         let (_, got) = info(&mut k, &mut t, &m, fd, 72, MASK_ASKED);
         assert_eq!((u64_at(&got, 0), u64_at(&got, 72)), (0x17, u64::MAX));
-        let (_, got) = info(&mut k, &mut t, &m, fd, 88, MASK_ASKED);
-        assert_eq!((u64_at(&got, 80), u64_at(&got, 88)), (0, u64::MAX));
+        let (_, got) = info(&mut k, &mut t, &m, fd, 80, MASK_ASKED);
+        assert_eq!((u64_at(&got, 0), u64_at(&got, 72)), (0x17, 0));
+        assert_eq!(u64_at(&got, 80), u64::MAX);
+        let (_, got) = info(&mut k, &mut t, &m, fd, 96, MASK_ASKED);
+        assert_eq!((u64_at(&got, 88), u64_at(&got, 96)), (0, u64::MAX));
         // Not a pidfd's request, or no struct.
         let enotty = Errno::ENOTTY.to_syscall_return();
         for command in [get_info(56), get_info(80) & !(1 << 30), get_info(80) + 1] {
@@ -11609,10 +11614,15 @@ mod pidfd_info {
             syscall(&mut k, &mut t, &m, IOCTL, [fd, 0x8008_7601, 0, 0, 0, 0]),
             einval
         );
-        // A zombie is still there, with no exit yet and no memory.
+        // A zombie is still there, with no exit yet, and master still tells
+        // how it would dump a core (6b1c66c9cca9), where 7.0 does not.
         finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3 | 1 << 4);
-        assert_eq!((result, u64_at(&got, 0), u32_at(&got, 16)), (0, 7, ct.tid));
+        assert_eq!(
+            (result, u64_at(&got, 0), u32_at(&got, 16)),
+            (0, 0x17, ct.tid)
+        );
+        assert_eq!(u32_at(&got, 64), 4);
         // Reaped: its exit, which only that asks for.
         let reaped = syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]);
         assert_eq!(reaped, child);
@@ -11623,6 +11633,11 @@ mod pidfd_info {
         assert_eq!(u32_at(&got, 16), 0);
         let (result, _) = info(&mut k, &mut t, &m, fd, 80, 0);
         assert_eq!(result, Errno(3).to_syscall_return());
+    }
+    /// A pidfd of `task`, reaped or not, with what pidfs has of it now.
+    fn stale_pidfd(k: &Kernel, task: crate::processes::TaskRef) -> Arc<crate::processes::PidFd> {
+        let attr = k.processes.pid_attr(task);
+        crate::processes::PidFd::kept(&k.processes, task, attr, false)
     }
     /// The pidfd record of the one event fanotify group `fan` has queued.
     fn event_pidfd(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fan: u64) -> i32 {
@@ -11642,7 +11657,7 @@ mod pidfd_info {
         panic!("no pidfd record");
     }
     #[test]
-    fn fanotify_gives_a_pidfd_of_a_zombie_with_its_exit_but_none_once_reaped() {
+    fn fanotify_gives_a_pidfd_of_a_zombie_and_of_one_reaped_with_their_exit() {
         let (mut k, mut t, m) = setup();
         let path = DATA + 384;
         m.write(GuestAddr(path), b"/tmp/fan-pidfd\0").unwrap();
@@ -11660,8 +11675,15 @@ mod pidfd_info {
             let wait = [child, 0, 0, 0, 0, 0];
             if waited_first {
                 assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), child);
-                // Linux 7.0 gives none of a process reaped (FAN_NOPIDFD).
-                assert_eq!(event_pidfd(&mut k, &mut t, &m, fan), -1);
+                // Linux master gives one of a process reaped too
+                // (82c6dd20479b), where 7.0 gives FAN_NOPIDFD.
+                let pidfd = event_pidfd(&mut k, &mut t, &m, fan);
+                assert!(pidfd >= 0);
+                let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 1 << 3);
+                assert_eq!(
+                    (result, u64_at(&got, 0), u32_at(&got, 60)),
+                    (0, 0xc, 7 << 8)
+                );
                 continue;
             }
             // Of a zombie, a pidfd that gives its exit once it is reaped.
@@ -11675,6 +11697,49 @@ mod pidfd_info {
             assert_eq!(
                 (result, u64_at(&got, 0), u32_at(&got, 60)),
                 (0, 0xc, 7 << 8)
+            );
+        }
+    }
+    /// With FAN_REPORT_TID the pidfd is the thread's (Linux master,
+    /// 17171128513b), while it is there and once it has gone.
+    #[test]
+    fn fanotify_gives_the_thread_s_pidfd_with_its_id() {
+        let (mut k, mut t, m) = setup();
+        let path = DATA + 384;
+        m.write(GuestAddr(path), b"/tmp/fan-thread\0").unwrap();
+        let file = syscall(&mut k, &mut t, &m, 2, [path, 0o101, 0o644, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [file, 0, 0, 0, 0, 0]), 0);
+        // FAN_NONBLOCK | FAN_REPORT_PIDFD | FAN_REPORT_TID | FAN_REPORT_FID.
+        let fan = syscall(&mut k, &mut t, &m, 300, [0x382, 0, 0, 0, 0, 0]);
+        let mark = [fan, 1, 0x20, -100i64 as u64, path, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 301, mark), 0);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        for gone_first in [false, true] {
+            syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+            let (mut other, mut ot) = c.take_child().unwrap();
+            assert!(syscall(&mut other, &mut ot, &cm, 2, [path, 0, 0, 0, 0, 0]) < 1 << 12);
+            let mut pidfd = -1;
+            if !gone_first {
+                pidfd = event_pidfd(&mut k, &mut t, &m, fan);
+                let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 0);
+                assert_eq!(
+                    (result, u32_at(&got, 16), u32_at(&got, 20)),
+                    (0, ot.tid, ct.tid)
+                );
+            }
+            syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
+            other.finish_thread(&ot, &cm);
+            if gone_first {
+                pidfd = event_pidfd(&mut k, &mut t, &m, fan);
+            }
+            assert!(pidfd >= 0);
+            // O_RDWR and PIDFD_THREAD.
+            let flags = [pidfd as u64, 3, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 72, flags), 0o202);
+            let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 1 << 3);
+            assert_eq!(
+                (result, u64_at(&got, 0), u32_at(&got, 60)),
+                (0, 0xc, 5 << 8)
             );
         }
     }
@@ -11818,14 +11883,14 @@ mod pidfd_info {
             let pid = u64::from(tid);
             assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
         }
-        // A stale pidfd, as fanotify makes, shares what the open one has.
-        let stale = crate::processes::PidFd::stale(&k.processes, held, false);
+        // A stale pidfd shares what the open one has.
+        let stale = stale_pidfd(&k, held);
         assert_eq!(stale.exit(), Some(7 << 8));
         // With none open as it was reaped, or with serial 0, from an ID
         // named once free, it has its own: no exit, no namespace.
         let free = k.processes.task_ref(dt.tid);
         for task in [other, free, free] {
-            let stale = crate::processes::PidFd::stale(&k.processes, task, false);
+            let stale = stale_pidfd(&k, task);
             assert_eq!((stale.exit(), stale.space().is_none()), (None, true));
         }
     }
@@ -11853,7 +11918,7 @@ mod pidfd_info {
         );
         assert!(!k.processes.refers(held));
         // The first's stale pidfd has no namespace of the second's.
-        let stale = crate::processes::PidFd::stale(&k.processes, held, false);
+        let stale = stale_pidfd(&k, held);
         assert_eq!((stale.exit(), stale.space().is_none()), (None, true));
     }
     #[test]
@@ -11867,6 +11932,17 @@ mod pidfd_info {
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 0);
         assert_eq!(result, 0);
         assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
+        // Its file handle opens it again while it is there.
+        let (handle, empty) = (DATA + 0x200, DATA + 0x300);
+        m.write_u64(GuestAddr(handle), 8).unwrap();
+        m.write(GuestAddr(empty), &[0]).unwrap();
+        let name = [fd, empty, handle, empty + 8, 0x1000, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 303, name), 0);
+        let open = [fd, handle, 0o200, 0, 0, 0];
+        let again = syscall(&mut k, &mut t, &m, 304, open);
+        assert!(again < 1 << 12, "{again:#x}");
+        let (result, got) = info(&mut k, &mut t, &m, again, 80, 0);
+        assert_eq!((result, u32_at(&got, 16)), (0, ot.tid));
         // Its own `exit(5)`, the raw call, kept as it is reaped at once.
         syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
         assert_eq!(ot.state.exit_status, Some(ExitStatus::Exited(5)));
@@ -11875,6 +11951,10 @@ mod pidfd_info {
         assert_eq!(
             (result, u64_at(&got, 0), u32_at(&got, 60)),
             (0, 0xc, 5 << 8)
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 304, open),
+            crate::files::ESTALE.to_syscall_return()
         );
         // The process's own pidfd still describes it.
         let own = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);

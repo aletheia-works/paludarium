@@ -757,12 +757,15 @@ static int case_handles(void) {
 static long by_handle(int mount, struct handle *h, int flags) {
     return e(syscall(SYS_open_by_handle_at, mount, h, flags));
 }
+/* O_EXCL (PIDFD_THREAD) is left out of the flags: Linux 7.0 drops it from a
+   pidfd opened by its handle, and master (bb6bc13c53e2), which the emulator
+   follows, keeps it. */
 static void opened(const char *name, long fd, unsigned long ino) {
     struct stat st = {0};
     printf("%s=%ld", name, fd < 0 ? fd : 0);
     if (fd >= 0) {
         fstat(fd, &st);
-        printf(" flags=%#o cloexec=%d same=%d signal=%ld", fcntl(fd, F_GETFL), fcntl(fd, F_GETFD),
+        printf(" flags=%#o cloexec=%d same=%d signal=%ld", fcntl(fd, F_GETFL) & ~O_EXCL, fcntl(fd, F_GETFD),
                st.st_ino == ino, e(syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0)));
         close(fd);
     }

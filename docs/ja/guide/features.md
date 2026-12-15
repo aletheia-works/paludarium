@@ -329,10 +329,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ときや、ハンドルを断るとき（ファイルにディレクトリのハンドルの印があるとき、接続できる
   ハンドルのファイルがマウントのディレクトリの外にあるとき）は `ESTALE` です。pidfs の
   ハンドルは、pidfd か `FD_PIDFS_ROOT` から、誰でも開けます。フラグは pidfd が開くときの
-  ものだけを受け付けます（ほかは `EINVAL`）。プロセスが回収されておらず、呼んだ側の PID
-  名前空間がそのプロセスに番号を付けている間は、そのプロセスの pidfd になります。いつも
+  ものだけを受け付けます（ほかは `EINVAL`）。プロセスやスレッドが回収されておらず、呼んだ側の PID
+  名前空間がそれに番号を付けている間は、その pidfd になります。いつも
   読み書きできるように開き、`O_NONBLOCK` と `O_CLOEXEC` は指定のとおりで、`F_GETFL` にも
-  表れます。Linux 7.0 と同じく `PIDFD_THREAD` は付きません。ほかの場所で読み解くには `CAP_DAC_READ_SEARCH` が要ります
+  表れます。Linux の master と同じく、`O_EXCL` を付ければ `PIDFD_THREAD` が付きます。ほかの場所で読み解くには `CAP_DAC_READ_SEARCH` が要ります
   （`EPERM`）。メモリー上のルートの tmpfs のハンドルは、そのファイルそのものを開くのと
   同じようにファイルを開きます。`O_CREAT` はそのファイルを見つけ（`O_EXCL` では
   `EEXIST`、ディレクトリでは `EISDIR`）、シンボリックリンクはたどりません。
@@ -7147,11 +7147,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドの番号）です。Linux が `struct pid` を持つのと同じくイベントが番号を持つので、
   プロセスが回収された後も変わりません（読む側の名前空間に番号がなければ 0 です）。
   `max_queued_events` を超えると `FAN_Q_OVERFLOW` を 1 つ溜め、
-  `FAN_REPORT_PIDFD` では、まだ回収されていないプロセス（ゾンビも）の pidfd を足し、
-  回収後は `PIDFD_GET_INFO` がその終了を示します（読む前に回収されたものには、CI の
-  ランナーの Linux 7.0 と同じく `FAN_NOPIDFD`、`FAN_REPORT_FD_ERROR` では `-ESRCH`
-  です。master はその pidfd も示します）。`FAN_REPORT_TID` と一緒には、Linux 7.0 と同じく
-  `EINVAL` です。master は両方を受け付け、スレッドのものを示します。`FAN_REPORT_MNT` のグループは、マークしたマウント名前空間にマウントが
+  `FAN_REPORT_PIDFD` では、プロセスの pidfd（`FAN_REPORT_TID` も付ければ、`PIDFD_THREAD` の
+  スレッドの pidfd）を足します。Linux の master と同じく、回収された後でも足し、
+  `PIDFD_GET_INFO` がその終了を示します。`FAN_REPORT_MNT` のグループは、マークしたマウント名前空間にマウントが
   入る（`FAN_MNT_ATTACH`）、そこから出る（`FAN_MNT_DETACH`）、その中で動く（両方）
   ことを、変更のあとに Linux の `mnt_notify_add` が溜める順に受けます。新しいマウント、
   バインド、伝播が作るそれぞれのコピーは、どれもその上のものより先です。アンマウントは、
@@ -7468,7 +7466,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PIDFD_SELF_THREAD` か、呼んだスレッドが先頭のスレッドであるプロセスの pidfd か
   `PIDFD_SELF_THREAD_GROUP` で、`PIDFD_SIGNAL_PROCESS_GROUP` では送れません。
 
-- pidfd は pidfs の `ioctl` の要求に、Linux 7.0 にその後の修正を加えた形で答えます。10 個の
+- pidfd は pidfs の `ioctl` の要求に、Linux の master と同じく答えます。10 個の
   `PIDFD_GET_*_NAMESPACE` は、タスクの名前空間（`/proc/<pid>/ns` のもの）を close-on-exec
   で開きます。`PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE` は、その名前空間にまだタスクがなく、
   リンクがどこにもつながらないときにも開きます。引数は取りません（`EINVAL`）。
@@ -7483,17 +7481,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （ゾンビも含みます）は、タスク・そのプロセス・親の ID を呼んだ側の PID 名前空間での
   番号で、8 つのユーザー ID とグループ ID を呼んだ側のユーザー名前空間での見え方で、
   cgroup の ID をここで唯一のグループであるルートのもの（1）で返します。
-  `PIDFD_INFO_COREDUMP` を付けると、プロセスにメモリーがある間はコアをどうダンプするか
+  `PIDFD_INFO_COREDUMP` を付けると、プロセスがコアをどうダンプするか
   （`PR_SET_DUMPABLE` と `fs.suid_dumpable` が決める `PIDFD_COREDUMP_USER`・
   `PIDFD_COREDUMP_ROOT`・`PIDFD_COREDUMP_SKIP`）を、`PIDFD_INFO_SUPPORTED_MASK` を
-  付けると Linux 7.0 の持つビットを返します。タスクが回収された後は `PIDFD_INFO_EXIT`
+  付けると master の持つビットを、master の 88 バイトの構造体（`PIDFD_INFO_SIZE_VER3`）で
+  返します。タスクが回収された後は `PIDFD_INFO_EXIT`
   だけが答えを返し（なければ `ESRCH`）、回収のときに開いていた pidfd のために残した
   待ちの状態を返します。スレッドなら、終わったときのそのスレッド自身のものです。
-  呼んだ側の PID 名前空間の外のタスクは `EREMOTE` です。Linux の master と同じく、
-  呼んだ側の構造体に入らない欄はマスクにビットを立てず（1534c3716748。Linux 7.0 は
-  64 バイトの構造体にも `PIDFD_INFO_COREDUMP` と `PIDFD_INFO_SUPPORTED_MASK` を
-  立てます）、調べている間に回収されたタスクは終了の情報を返します（172658cf6009。
-  stable カーネル向けの修正です）。`FS_IOC_GETVERSION` は、64 ビットのカーネルと
+  呼んだ側の PID 名前空間の外のタスクは `EREMOTE` です。呼んだ側の構造体に
+  入らない欄はマスクにビットを立てず、調べている間に回収されたタスクは終了の情報を
+  返します。`FS_IOC_GETVERSION` は、64 ビットのカーネルと
   同じく世代 0 を返します。
 
 - 不正なポインタを渡されたときは `EFAULT` を返します。

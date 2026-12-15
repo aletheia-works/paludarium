@@ -387,6 +387,10 @@ impl MachineRef {
             .upgrade()
             .map_or_else(Default::default, |processes| processes.kept_pid(id))
     }
+    /// As [`Processes::pid_attr`], or none once the machine is gone.
+    pub(crate) fn pid_attr(&self, task: TaskRef) -> Option<Arc<PidAttr>> {
+        Some(self.0.upgrade()?.pid_attr(task))
+    }
     /// Whether this is `processes`.
     pub(crate) fn of(&self, processes: &Processes) -> bool {
         std::ptr::eq(self.0.as_ptr(), processes)
@@ -3360,9 +3364,8 @@ pub(crate) struct Described {
     /// Its process's parent.
     pub parent: u32,
     pub credentials: crate::credentials::Credentials,
-    /// How dumpable its process is, while that has memory: not once it has
-    /// ended.
-    pub dumpable: Option<Dumpable>,
+    /// How dumpable its process is, or was as it ended.
+    pub dumpable: Dumpable,
 }
 /// What pidfs keeps of a task that pidfds name (Linux's `struct
 /// pidfs_attr`): the wait status it had when it was reaped, and the PID
@@ -3399,29 +3402,27 @@ impl PidFd {
             attr,
         })
     }
-    /// A close-on-exec pidfd of `task`, reaped or not, that gives what
-    /// `attr` kept of it, as an AF_UNIX socket makes one of the credentials
-    /// it took.
-    pub(crate) fn kept(processes: &Arc<Processes>, task: TaskRef, attr: Arc<PidAttr>) -> Arc<Self> {
-        Self::with(processes, task, 2, attr)
-    }
-    /// A pidfd of the task an event kept, with no check that it is still
-    /// there (`pidfd_prepare` with `PIDFD_STALE`), of the thread itself with
-    /// `thread` (`PIDFD_THREAD`); close-on-exec. fanotify makes it only
-    /// while the process has not been reaped, as Linux 7.0 does.
-    pub(crate) fn stale(processes: &Arc<Processes>, task: TaskRef, thread: bool) -> Arc<Self> {
+    /// A pidfd of `task`, reaped or not (`pidfd_prepare` with
+    /// `PIDFD_STALE`), of the thread itself with `thread` (`PIDFD_THREAD`),
+    /// that gives what `attr` kept of it: as an AF_UNIX socket makes one of
+    /// the credentials it took, and fanotify of an event's task.
+    pub(crate) fn kept(
+        processes: &Arc<Processes>,
+        task: TaskRef,
+        attr: Arc<PidAttr>,
+        thread: bool,
+    ) -> Arc<Self> {
         let thread = if thread { PIDFD_THREAD as u32 } else { 0 };
-        Self::new(processes, task, 2 | thread)
+        Self::with(processes, task, 2 | thread, attr)
     }
     /// The pidfd `open_by_handle_at` makes from a pidfs handle naming inode
     /// `inode`, as Linux's `pidfs_fh_to_dentry` finds its `struct pid`
     /// ([`PidFd::inode`]) and `pidfs_export_open` opens it: `ESTALE` once the
-    /// process is reaped or for one the caller's PID namespace `space` does
-    /// not number. It is always opened for reading and writing, with the
-    /// access asked for added, and keeps `O_NONBLOCK` and `O_CLOEXEC` of
-    /// `flags` (Linux 7.0's `pidfs_export_open`, which gives them to
-    /// `dentry_open`; `O_EXCL`, `PIDFD_THREAD`, goes, which Linux 7.2 and
-    /// later keep).
+    /// task, a process or a thread, is reaped or for one the caller's PID
+    /// namespace `space` does not number. It is always opened for reading
+    /// and writing, with the access asked for added, and keeps `O_NONBLOCK`,
+    /// `O_CLOEXEC` and `O_EXCL` (`PIDFD_THREAD`, since bb6bc13c53e2) of
+    /// `flags`.
     pub(crate) fn by_inode(
         processes: &Arc<Processes>,
         space: &Namespace,
@@ -3431,13 +3432,13 @@ impl PidFd {
         let task = processes
             .task_of_serial(inode)
             .ok_or(crate::files::ESTALE)?;
-        if processes.exited(task.id).is_none() || space.number(task.id) == 0 {
+        if processes.process_of_task(task.id).is_none() || space.number(task.id) == 0 {
             return Err(crate::files::ESTALE);
         }
         Ok(Self::new(
             processes,
             task,
-            2 | flags & (3 | PIDFD_NONBLOCK as u32 | O_CLOEXEC),
+            2 | flags & (3 | (PIDFD_NONBLOCK | PIDFD_THREAD) as u32 | O_CLOEXEC),
         ))
     }
     /// The pidfs inode of the task it names (its process, or with
@@ -3490,7 +3491,7 @@ impl PidFd {
             pid,
             parent: entry.parent,
             credentials,
-            dumpable: entry.status.is_none().then_some(entry.dumpable),
+            dumpable: entry.dumpable,
         })
     }
     /// What `/proc/self/fdinfo` adds for it, as Linux's

@@ -238,7 +238,9 @@ static int case_init(void) {
     printf("mnt content=%ld mnt fid=%ld mnt fd error=%ld mnt=%ld\n", fan_init(FAN_REPORT_MNT | FAN_CLASS_CONTENT, 0),
            fan_init(FAN_REPORT_MNT | FAN_REPORT_FID, 0), fan_init(FAN_REPORT_MNT | FAN_REPORT_FD_ERROR, 0),
            fan_init(FAN_REPORT_MNT, 0) >= 0);
-    printf("pidfd tid=%ld\n", fan_init(FAN_REPORT_PIDFD | FAN_REPORT_TID, 0) >= 0);
+    /* FAN_REPORT_PIDFD with FAN_REPORT_TID is not compared: Linux 7.0
+       refuses it, and master (17171128513b), which the emulator follows,
+       gives the thread's pidfd. */
     int fan = fan_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_FID, O_RDONLY);
     printf("fd flags=%#o cloexec=%d\n", fcntl(fan, F_GETFL) & ~0100000, fcntl(fan, F_GETFD));
     char link[64], target[64] = {0};
@@ -704,7 +706,7 @@ static int event_pidfd(int fan, pid_t *pid) {
     }
     return -1000;
 }
-/* PIDFD_GET_INFO of the whole struct pidfd_info (80 bytes) asking for
+/* PIDFD_GET_INFO of 80 bytes, which hold all it shows, asking for
    `ask`: the result, the mask given, whether pid and ppid are `pid` and this
    process, and the exit code. */
 static void show_pidfd_info(const char *label, int pidfd, pid_t pid, uint64_t ask) {
@@ -730,9 +732,11 @@ static void show_pidfd_info(const char *label, int pidfd, pid_t pid, uint64_t as
 
 /* PIDFD_GET_INFO on the pidfds of FAN_REPORT_PIDFD: of a child that
    exited but was not yet waited for, before its parent's wait (no exit
-   yet) and after it (its exit, and ESRCH without PIDFD_INFO_EXIT); and of
-   a child waited for before its event was read, of which Linux 7.0 gives
-   no pidfd (FAN_NOPIDFD, or -ESRCH with FAN_REPORT_FD_ERROR). */
+   yet) and after it (its exit, and ESRCH without PIDFD_INFO_EXIT). Of a
+   child waited for before its event was read only the pid is compared:
+   Linux 7.0 gives no pidfd of it (FAN_NOPIDFD, or -ESRCH with
+   FAN_REPORT_FD_ERROR), and master (82c6dd20479b), which the emulator
+   follows, one that gives its exit. */
 static int case_pidfd_info(void) {
     make_base("pidinfo");
     touch(at("f"));
@@ -769,10 +773,10 @@ static int case_pidfd_info(void) {
     }
     printf("wait first=%d\n", waitpid(child, NULL, 0) == child);
     pidfd = event_pidfd(fan, &pid);
-    printf("waited event: pid=%d pidfd=%d\n", pid == child, pidfd >= 0 ? 1000 : pidfd);
+    printf("waited event: pid=%d\n", pid == child);
     if (pidfd >= 0) close(pidfd);
     pidfd = event_pidfd(errors, &pid);
-    printf("errors waited event: pid=%d pidfd=%d\n", pid == child, pidfd >= 0 ? 1000 : pidfd);
+    printf("errors waited event: pid=%d\n", pid == child);
     if (pidfd >= 0) close(pidfd);
     close(errors);
     close(fan);

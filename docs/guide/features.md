@@ -377,15 +377,15 @@ kernel.
   there, the handle's bytes (`EFAULT`), then the file, `ESTALE` where none is
   found or the handle is refused (a directory's handle of a file, or a
   connectable one of a file outside the mount's directory). Anyone may open
-  a pidfs handle, from a pidfd or `FD_PIDFS_ROOT`, with only the flags a
-  pidfd opens with (`EINVAL` for others): it is a pidfd of its process
-  while that process is not reaped and the caller's PID namespace numbers
-  it, always opened for reading and writing, with `O_NONBLOCK` and
-  `O_CLOEXEC` as asked, which `F_GETFL` shows, and without `PIDFD_THREAD`,
-  as Linux 7.0 opens it. Elsewhere decoding needs
-  `CAP_DAC_READ_SEARCH` (`EPERM`). A tmpfs handle of the in-memory root
-  opens its file, as an open of that file itself would: `O_CREAT` finds it
-  (`EEXIST` with `O_EXCL`, `EISDIR` for a directory), and a symbolic link is
+  a pidfs handle, from a pidfd or `FD_PIDFS_ROOT`, with only the flags a pidfd
+  opens with (`EINVAL` for others): it is a pidfd of its process or thread
+  while that is not reaped and the caller's PID namespace numbers it, always
+  opened for reading and writing, with `O_NONBLOCK` and `O_CLOEXEC` as asked,
+  which `F_GETFL` shows, and `PIDFD_THREAD` with `O_EXCL`, as Linux master
+  opens it. Elsewhere decoding needs `CAP_DAC_READ_SEARCH` (`EPERM`). A tmpfs
+  handle of the in-memory root opens its file, as an open of that file itself
+  would: `O_CREAT` finds it (`EEXIST` with `O_EXCL`, `EISDIR` for a directory),
+  and a symbolic link is
   not followed.
 
 - `fallocate` checks its arguments as Linux's `vfs_fallocate` does, in
@@ -8525,14 +8525,11 @@ kernel.
   namespace, kept with the event as Linux keeps its `struct pid`, so it
   stays once the process is reaped (0 for one the reader's namespace does
   not number). Past `max_queued_events` there is
-  one `FAN_Q_OVERFLOW`, and `FAN_REPORT_PIDFD` adds the process's pidfd
-  while it has not been reaped, a zombie's too, whose exit `PIDFD_GET_INFO`
-  gives once it is (of one reaped before the read, `FAN_NOPIDFD`, or
-  `-ESRCH` with `FAN_REPORT_FD_ERROR`, as on Linux 7.0, which the CI runners
-  have; master gives a pidfd of it too). With `FAN_REPORT_TID` it is
-  `EINVAL`, as on Linux 7.0; master takes both and gives the thread's. A group with
-  `FAN_REPORT_MNT` hears of each mount that comes into a mount namespace it
-  marks (`FAN_MNT_ATTACH`), goes from it (`FAN_MNT_DETACH`) or moves within
+  one `FAN_Q_OVERFLOW`, and `FAN_REPORT_PIDFD` adds the process's pidfd, or
+  with `FAN_REPORT_TID` the thread's (`PIDFD_THREAD`), even once it is
+  reaped, when `PIDFD_GET_INFO` gives its exit, as on Linux master. A group
+  with `FAN_REPORT_MNT` hears of each mount that comes into a mount namespace
+  it marks (`FAN_MNT_ATTACH`), goes from it (`FAN_MNT_DETACH`) or moves within
   it (both), once the change is made, in the order Linux's `mnt_notify_add`
   queues them: a new mount, a bind and each copy a propagation makes, each
   mount before those on it; an unmount, a propagated or lazy one too, each
@@ -8893,8 +8890,7 @@ kernel.
   pidfd or `PIDFD_SELF_THREAD_GROUP` of the process the caller leads, and
   never with `PIDFD_SIGNAL_PROCESS_GROUP`.
 
-- A pidfd answers pidfs's `ioctl` requests as Linux 7.0 does, with later
-  fixes. The ten
+- A pidfd answers pidfs's `ioctl` requests as Linux master does. The ten
   `PIDFD_GET_*_NAMESPACE` requests open a namespace of its task
   close-on-exec, those of `/proc/<pid>/ns`; `PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE`
   also before that one has a task, when the link leads nowhere. They take no
@@ -8910,18 +8906,18 @@ kernel.
   is there, a zombie too, it gives the task's ID, its process's and its
   parent's as the caller's PID namespace numbers them, its eight user and
   group IDs as the caller's user namespace shows them, and the ID of the
-  cgroup root (1), the one group here; with `PIDFD_INFO_COREDUMP`, while its
-  process has memory, how a core would be dumped (`PIDFD_COREDUMP_USER`,
+  cgroup root (1), the one group here; with `PIDFD_INFO_COREDUMP`, how its
+  process would dump a core (`PIDFD_COREDUMP_USER`,
   `PIDFD_COREDUMP_ROOT` or `PIDFD_COREDUMP_SKIP`, as `PR_SET_DUMPABLE` and
   `fs.suid_dumpable` leave it); and with `PIDFD_INFO_SUPPORTED_MASK` the bits
-  Linux 7.0 has. Once the task is reaped only `PIDFD_INFO_EXIT` gives anything
-  (`ESRCH` without it): its wait status, kept as it was reaped for the pidfds
-  open then, a thread's own as it exits. A task outside the caller's PID
-  namespace is `EREMOTE`. As Linux's master does, a field that does not fit
-  the caller's struct has no bit in the mask (1534c3716748; Linux 7.0 sets
-  `PIDFD_INFO_COREDUMP` and `PIDFD_INFO_SUPPORTED_MASK` for a 64-byte struct),
-  and a task reaped while it is looked at gives its exit (172658cf6009, a fix
-  for stable kernels). `FS_IOC_GETVERSION` gives generation 0, as on a 64-bit
+  master has, in its 88-byte struct (`PIDFD_INFO_SIZE_VER3`). Once the task is
+  reaped only `PIDFD_INFO_EXIT` gives anything (`ESRCH` without it): its wait
+  status, kept as it was reaped for the pidfds open then, a thread's own as it
+  exits. A task outside the caller's PID namespace is `EREMOTE`. A field that
+  does not fit the caller's struct has no bit in the mask, and a task reaped
+  while it is looked at gives its exit. `FS_IOC_GETVERSION` gives generation 0,
+  as on a
+  64-bit
   kernel.
 
 - Invalid pointers return `EFAULT`.

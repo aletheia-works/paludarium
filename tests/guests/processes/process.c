@@ -24167,23 +24167,25 @@ static int pidfd_info_case(void) {
     result("self-creds", pi_u32(28) == ru && pi_u32(32) == rg && pi_u32(36) == eu &&
                              pi_u32(40) == eg && pi_u32(44) == su && pi_u32(48) == sg &&
                              pi_u32(52) == eu && pi_u32(56) == eg);
-    result("self-coredump-get", pi_get(self, 80, 1 << 4 | 1 << 5));
+    /* The whole struct of Linux master, 88 bytes. Where supported_mask is,
+       and its value, is not compared: master (701f7f4fbabb), which the
+       emulator follows, put coredump_code before it, at Linux 7.0's 72. */
+    result("self-coredump-get", pi_get(self, 88, 1 << 4 | 1 << 5));
     result("self-coredump-mask", pi_u64(0));
     result("self-coredump", pi_u32(64));
     result("self-coredump-signal", pi_u32(68));
-    result("self-supported", pi_u64(72));
     prctl(PR_SET_DUMPABLE, 0);
     pi_get(self, 80, 1 << 4);
     result("self-undumpable", pi_u32(64));
     prctl(PR_SET_DUMPABLE, 1);
     /* A struct of the first version asking for nothing more, and a larger
-       one, whose part past Linux 7.0's is zeroed. */
+       one, whose part past what Linux knows is zeroed. */
     result("self-ver0-get", pi_get(self, 64, 0));
     result("self-ver0-mask", pi_u64(0));
     result("self-ver0-untouched", pi_u64(64) == UINT64_MAX);
-    result("self-large-get", pi_get(self, 88, 0));
-    result("self-large-tail", pi_u64(80));
-    result("self-large-after", pi_u64(88) == UINT64_MAX);
+    result("self-large-get", pi_get(self, 96, 0));
+    result("self-large-tail", pi_u64(88));
+    result("self-large-after", pi_u64(96) == UINT64_MAX);
     result("self-small", pi_e(ioctl(self, PI_INFO(56), pi_buf)));
     result("self-read-only", pi_e(ioctl(self, _IOC(_IOC_READ, 0xff, 11, 80), pi_buf)));
     result("self-other-number", pi_e(ioctl(self, PI_INFO(80) + 1, pi_buf)));
@@ -24201,7 +24203,9 @@ static int pidfd_info_case(void) {
     if (kid_fd < 0) return 151;
     siginfo_t info;
     if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 152;
-    result("zombie-get", pi_get(kid_fd, 80, 1 << 3 | 1 << 4));
+    /* Without PIDFD_INFO_COREDUMP, which Linux 7.0 does not answer for a
+       zombie, and master (6b1c66c9cca9), which the emulator follows, does. */
+    result("zombie-get", pi_get(kid_fd, 80, 1 << 3));
     result("zombie-mask", pi_u64(0));
     result("zombie-pid", pi_u32(16) == (uint32_t)kid);
     if (waitpid(kid, NULL, 0) != kid) return 153;

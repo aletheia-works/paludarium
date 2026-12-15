@@ -23907,6 +23907,63 @@ static int unix_pidfd_reaped_case(void) {
     fflush(stdout);
     return 0;
 }
+/* unix-pidfd-thread: what `pidfd` tells of the thread `tid` of this process:
+   its open flags, whether it has hung up, a signal, and PIDFD_GET_INFO. */
+static void upt_show(const char *name, int pidfd, pid_t tid) {
+    printf("%s: pidfd=%d", name, pidfd < 0 ? pidfd : 1);
+    if (pidfd >= 0) {
+        struct pollfd p = {pidfd, POLLIN, 0};
+        int polled = poll(&p, 1, 0);
+        int thread = !!(fcntl(pidfd, F_GETFL) & O_EXCL); /* PIDFD_THREAD */
+        long signalled = pi_e(syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0));
+        printf(" thread=%d poll=%d,%#x signal=%ld", thread, polled, (unsigned)p.revents, signalled);
+        long got = pi_get(pidfd, 80, 1 << 3);
+        printf(" info=%ld mask=%#llx", got, (unsigned long long)pi_u64(0));
+        if (pi_u64(0) & 1) printf(" own=%d", pi_u32(16) == (uint32_t)tid && pi_u32(20) == (uint32_t)getpid());
+        if (pi_u64(0) & 1 << 3) printf(" exit=%#x", pi_u32(60));
+    }
+    printf("\n");
+}
+/* SCM_CREDENTIALS that names a thread that leads no group, which needs
+   CAP_SYS_ADMIN: the receiver gets a pidfd of that thread, as PIDFD_STALE
+   skips the check that makes pidfd_open of it ENOENT. One message is read
+   while the thread lives and one once it has ended. */
+static int unix_pidfd_thread_case(void) {
+    int pair[2], tids[2], gos[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) || pipe(tids) || pipe(gos)) return 180;
+    if (setsockopt(pair[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on)) return 181;
+    int ends[2] = {tids[1], gos[0]};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pi_exit_thread, ends)) return 182;
+    pthread_detach(thread);
+    pid_t tid;
+    if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 183;
+    long opened = pi_e(syscall(SYS_pidfd_open, tid, 0));
+    printf("open=%ld\n", opened);
+    for (int i = 0; i < 2; i++) {
+        long sent = pi_e(send_credentials(pair[0], "t", tid, getuid(), getgid(), CMSG_LEN(sizeof(struct ucred))));
+        printf("sent=%ld\n", sent);
+    }
+    int early = up_sender(pair[1]);
+    upt_show("live", early, tid);
+    if (early < 0) return 184;
+    if (write(gos[1], "", 1) != 1) return 185;
+    /* Its raw exit is not joined, as in pidfd-info; a bounded wait. */
+    int seen = 0;
+    for (int i = 0; i < 5000 && !seen; i++) {
+        seen = pi_get(early, 80, 1 << 3) == 0 && pi_u64(0) & 1 << 3;
+        if (!seen) usleep(1000);
+    }
+    if (!seen) printf("exit-wait=timed out\n");
+    int late = up_sender(pair[1]);
+    upt_show("ended", early, tid);
+    upt_show("ended-late", late, tid);
+    int open[] = {pair[0], pair[1], tids[0], tids[1], gos[0], gos[1], early, late};
+    for (int i = 0; i < 8; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+
 /* What is sent to a connection its listener has not accepted yet carries
    the sender's credentials though neither end passes them: the receiver has
    no socket yet to ask for them. A child sends and is reaped, this process
@@ -50019,6 +50076,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
+    if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()

@@ -1372,6 +1372,8 @@ mod linux {
         // unshare(CLONE_NEWPID) needs CAP_SYS_ADMIN.
         processes_unix_pid_namespace => ("unix-pid-namespace", "process", root),
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
+        // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
+        processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),

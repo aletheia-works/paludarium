@@ -11247,6 +11247,72 @@ mod pidfd_info {
             );
         }
     }
+    /// `SCM_CREDENTIALS` may name a thread that leads no group, and the
+    /// receiver's pidfd is of that thread, with its own exit once it ends,
+    /// as `PIDFD_STALE` skips the check that gives `ENOENT`.
+    #[test]
+    fn a_socket_gives_a_pidfd_of_a_thread_named_as_the_sender() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        let pair = DATA + 900;
+        assert_eq!(syscall(&mut k, &mut t, &m, 53, [1, 2, 0, pair, 0, 0]), 0);
+        let ends = m.read_u64(GuestAddr(pair)).unwrap();
+        let (near, far) = (ends & 0xffff_ffff, ends >> 32);
+        // SO_PASSPIDFD.
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        let on = [far, 1, 76, DATA + 920, 4, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+        let (header, iov, control) = (DATA + 1024, DATA + 1152, DATA + 1280);
+        m.write_u64(GuestAddr(iov), DATA + 1536).unwrap();
+        m.write_u64(GuestAddr(iov + 8), 1).unwrap();
+        let message = |room: u64| {
+            for (at, word) in [0, 0, iov, 1, control, room, 0].into_iter().enumerate() {
+                m.write_u64(GuestAddr(header + 8 * at as u64), word)
+                    .unwrap();
+            }
+        };
+        // Two messages name the thread; the second is read once it ended.
+        for _ in 0..2 {
+            // SOL_SOCKET, SCM_CREDENTIALS, then the thread, as user 0.
+            for (at, word) in [28, 2 << 32 | 1, u64::from(ot.tid), 0]
+                .into_iter()
+                .enumerate()
+            {
+                m.write_u64(GuestAddr(control + 8 * at as u64), word)
+                    .unwrap();
+            }
+            message(32);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 46, [near, header, 0, 0, 0, 0]),
+                1
+            );
+        }
+        let receive = |k: &mut Kernel, t: &mut Thread| {
+            message(64);
+            assert_eq!(syscall(k, t, &m, 47, [far, header, 0, 0, 0, 0]), 1);
+            // SOL_SOCKET, SCM_PIDFD.
+            assert_eq!(m.read_u64(GuestAddr(control + 8)).unwrap(), 4 << 32 | 1);
+            let pidfd = m.read_u64(GuestAddr(control + 16)).unwrap() as i32;
+            assert!(pidfd >= 0, "{pidfd}");
+            pidfd as u64
+        };
+        let early = receive(&mut k, &mut t);
+        let (result, got) = info(&mut k, &mut t, &m, early, 80, 1 << 3);
+        assert_eq!((result, u64_at(&got, 0)), (0, 7));
+        assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
+        syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
+        other.finish_thread(&ot, &cm);
+        let late = receive(&mut k, &mut t);
+        for pidfd in [early, late] {
+            let (result, got) = info(&mut k, &mut t, &m, pidfd, 80, 1 << 3);
+            assert_eq!(
+                (result, u64_at(&got, 0), u32_at(&got, 60)),
+                (0, 0xc, 5 << 8)
+            );
+        }
+    }
     #[test]
     fn a_stale_pidfd_shares_a_reaped_task_s_exit_or_has_none() {
         let (mut k, mut t, m) = setup();

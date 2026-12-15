@@ -1032,29 +1032,30 @@ still follow 7.0 and are moving to master
   nodes for each CPU when it makes one, so a trie with a value of
   megabytes may be `ENOMEM` there and is not here. A map's
   memory follows Linux master's structure sizes. The test machines' Linux
-  7.0 gives a hash more: a header of 896 bytes where master has 832
+  7.0 takes more: 8 bytes in every map but a trie and a mappable array,
+  whose header has Ubuntu's `excl` (below), and in a hash a header of 896 bytes where master has 832
   (1cd28b5354ab), and 48 bytes for every element besides its key and value
   where master has 16, or 24 with a key longer than 8 bytes
   (26c9dc906692, 0d0421c96f67; an LRU hash's has 48 in both). So the unit
-  tests alone check how much a hash takes, and the differential tests how
-  it grows. The elements are not taken from
+  tests alone check how much these maps take, and the differential tests
+  how it grows; the amounts are those Linux 7.4-rc7 gave in one run of the
+  differential tests on it. The elements are not taken from
   the machine until they are written: no memory cgroup is charged, and
   only a map larger than the machine's 4 GiB is `ENOMEM`, where Linux may
   also run out of the memory it really has. A preallocated hash counts a
   spare element for each CPU of the host, where Linux counts the possible
-  CPUs, which may be more. The checks follow Linux master where the test
-  machines' Linux 7.0 differs:
-  `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused once the map is made (7.0
+  CPUs, which may be more. `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused
+  once the map is made, as Linux master does (the test machines' Linux 7.0
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they
   start at 1 and do not see the host's maps. A map's SHA-256
   (`bpf_map_info.hash`) is `EINVAL`, so the SHA-256 a program reads at the
   start of a map's own struct is always 0, where Linux's holds the hash
-  once it has been asked for. A program reads that struct as the test
-  machines' kernel lays it out, not as upstream v7.0 or master do:
-  Ubuntu's Linux 7.0 carries a `u32 excl` after the SHA-256 (from Linux
-  7.2's 0fb6c9ed6493, which 7.3 removed again), so its members from `ops`
-  on are 8 bytes further. Where `BPF_OBJ_GET_INFO_BY_FD`
+  once it has been asked for. A program reads that struct as Linux master
+  lays it out. The test machines' kernel, Ubuntu's Linux 7.0, carries a
+  `u32 excl` after the SHA-256 (from Linux 7.2's 0fb6c9ed6493, which 7.3
+  removed again), so its members from `ops` on are 8 bytes further: only
+  unit tests read them. Where `BPF_OBJ_GET_INFO_BY_FD`
   of a map differs between 7.0 and master, it follows master. Bytes past
   `hash_size` (from 100) that are not 0 are `E2BIG`; 7.0 checks only from
   the end of its structure's padding (104). Of the caller's structure only

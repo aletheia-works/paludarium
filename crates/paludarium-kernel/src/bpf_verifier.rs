@@ -359,49 +359,46 @@ enum Member {
 /// a pointer.
 pub(crate) struct MapMember(pub(crate) &'static str, pub(crate) u32, u32, bool);
 
-/// `struct bpf_map` on x86-64 as the test machines' kernel lays it out,
-/// the one place the emulator keeps it: the members up to the name, which
-/// a program may read ([`map_member`]) and [`crate::bpf`] fills
-/// (`Map::prog_struct`), and its size ([`MAP_SIZE`]), which the maps'
-/// memory counts start from.
+/// `struct bpf_map` on x86-64 as Linux master lays it out (v7.4-rc7), the
+/// one place the emulator keeps it: the members up to the name, which a
+/// program may read ([`map_member`]) and [`crate::bpf`] fills
+/// (`Map::prog_struct`), with no hole between two, and its size
+/// ([`MAP_SIZE`]), which the maps' memory counts start from.
 ///
-/// The test machines run Ubuntu's Linux 7.0 (`Ubuntu-azure-7.0.0-1019.20`,
-/// `Ubuntu-7.0.0-44.44` too), built with `CONFIG_SECURITY` and
-/// `CONFIG_MEMCG`, whose pointers come before `map_type` and the name.
-/// Ubuntu carries `u32 excl` after the SHA-256, from Linux 7.2's
-/// 0fb6c9ed6493 ("libbpf: Reject non-exclusive metadata maps in the signed
-/// loader"), which Linux 7.3 removed again (a2d784869a0f): so every member
-/// from `ops` on is 8 bytes further than in upstream v7.0 and master, which
-/// lay the members up to the name out alike. Only the SHA-256 is where
-/// every kernel has it. When the test machines' kernel changes, this is
-/// what changes.
-pub(crate) const MAP_MEMBERS: [MapMember; 20] = [
+/// It is the struct of a kernel with `CONFIG_SECURITY` and `CONFIG_MEMCG`,
+/// as distributions build it, whose pointers come before `map_type` and the
+/// name. The test machines' Linux 7.0, Ubuntu's, differs: it carries `u32
+/// excl` after the SHA-256, from Linux 7.2's 0fb6c9ed6493 ("libbpf: Reject
+/// non-exclusive metadata maps in the signed loader"), which 7.3 removed
+/// again (a2d784869a0f), so its members from `ops` on are 8 bytes further.
+pub(crate) const MAP_MEMBERS: [MapMember; 19] = [
     MapMember("sha", 0, 32, false),
-    MapMember("excl", 32, 4, false),
-    MapMember("ops", 40, 8, true),
-    MapMember("inner_map_meta", 48, 8, true),
-    MapMember("security", 56, 8, true),
-    MapMember("map_type", 64, 4, false),
-    MapMember("key_size", 68, 4, false),
-    MapMember("value_size", 72, 4, false),
-    MapMember("max_entries", 76, 4, false),
-    MapMember("map_extra", 80, 8, false),
-    MapMember("map_flags", 88, 4, false),
-    MapMember("id", 92, 4, false),
-    MapMember("record", 96, 8, true),
-    MapMember("numa_node", 104, 4, false),
-    MapMember("btf_key_type_id", 108, 4, false),
-    MapMember("btf_value_type_id", 112, 4, false),
-    MapMember("btf_vmlinux_value_type_id", 116, 4, false),
-    MapMember("btf", 120, 8, true),
-    MapMember("objcg", 128, 8, true),
-    MapMember("name", 136, 16, false),
+    MapMember("ops", 32, 8, true),
+    MapMember("inner_map_meta", 40, 8, true),
+    MapMember("security", 48, 8, true),
+    MapMember("map_type", 56, 4, false),
+    MapMember("key_size", 60, 4, false),
+    MapMember("value_size", 64, 4, false),
+    MapMember("max_entries", 68, 4, false),
+    MapMember("map_extra", 72, 8, false),
+    MapMember("map_flags", 80, 4, false),
+    MapMember("id", 84, 4, false),
+    MapMember("record", 88, 8, true),
+    MapMember("numa_node", 96, 4, false),
+    MapMember("btf_key_type_id", 100, 4, false),
+    MapMember("btf_value_type_id", 104, 4, false),
+    MapMember("btf_vmlinux_value_type_id", 108, 4, false),
+    MapMember("btf", 112, 8, true),
+    MapMember("objcg", 120, 8, true),
+    MapMember("name", 128, 16, false),
 ];
 
-/// `sizeof(struct bpf_map)` on the test machines' kernel, 8 bytes more than
-/// upstream v7.0's 288 for [`MAP_MEMBERS`]' `excl`; the members after the
-/// name (the mutex, the counts) are not described here.
-pub(crate) const MAP_SIZE: u64 = 296;
+/// `sizeof(struct bpf_map)` of Linux master, as v7.4-rc7 counts it in the
+/// memory of its maps. Upstream v7.0 has 288 too: master's `unsigned long
+/// user` (a04286f6d828) takes the room its `struct mutex` gave up, which has
+/// a pointer where 7.0's has a list. Ubuntu's 7.0 has 296. The members after
+/// the name (the mutex, the counts) are not described here.
+pub(crate) const MAP_SIZE: u64 = 288;
 
 /// The offset of the member `name` of [`MAP_MEMBERS`].
 pub(crate) fn map_member_offset(name: &str) -> usize {
@@ -412,7 +409,7 @@ pub(crate) fn map_member_offset(name: &str) -> usize {
 }
 
 /// Where [`MAP_MEMBERS`] end: the end of the name.
-pub(crate) const MAP_MEMBERS_END: usize = 152;
+pub(crate) const MAP_MEMBERS_END: usize = 144;
 
 /// `btf_struct_walk` of `bytes` at `off` into a map's struct, whose first
 /// member is the `struct bpf_map` the walk goes into: a read within one
@@ -423,13 +420,6 @@ fn map_member(off: u32, bytes: u32) -> Checked<Member> {
     else {
         return gap("the members of struct bpf_map past its name");
     };
-    // A hole between two members.
-    if off < *start {
-        return refuse(
-            Errno::EINVAL,
-            format!("struct bpf_map doesn't have field at offset {off}"),
-        );
-    }
     let end = start + size;
     if *pointer {
         if bytes != *size || off != *start {
@@ -6614,7 +6604,7 @@ mod tests {
             vec![i(0x15, 0, 0, 1, 0), ldx(size::W, 0, 0, max_entries), exit()],
         ]
         .concat());
-        // A number read past its end, a pointer read in part, and a hole.
+        // A number read past its end, and a pointer read in part.
         assert_eq!(
             refused(&read(3, size::W, 30)),
             (
@@ -6658,33 +6648,15 @@ mod tests {
                 )
             )
         );
-        // The hole after Ubuntu's `excl`, and `excl` read past its end.
-        let (excl, _) = member("excl");
-        assert_eq!(
-            refused(&read(3, size::W, excl + 4)),
-            (
-                Errno::EINVAL,
-                format!("struct bpf_map doesn't have field at offset {}", excl + 4)
-            )
-        );
-        assert_eq!(
-            refused(&read(3, size::W, excl + 2)).1,
-            format!(
-                "access beyond the end of member excl (mend:{}) in struct bpf_map with off {} \
-                 size 4",
-                excl + 4,
-                excl + 2
-            )
-        );
-        // The layout, which the test machines' kernel gives: every member
-        // after the one before it, and its end where the name ends.
+        // The layout, which Linux master gives: every member right after the
+        // one before it, and its end where the name ends.
         for pair in MAP_MEMBERS.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            assert!(a.1 + a.2 <= b.1 && b.1 % b.2.min(8) == 0, "{} {}", a.0, b.0);
+            assert!(a.1 + a.2 == b.1 && b.1 % b.2.min(8) == 0, "{} {}", a.0, b.0);
         }
         let last = &MAP_MEMBERS[MAP_MEMBERS.len() - 1];
         assert_eq!((last.1 + last.2) as usize, MAP_MEMBERS_END);
-        assert_eq!((member("ops").0, member("name").0), (40, 136));
+        assert_eq!((member("ops").0, member("name").0), (32, 128));
         // A pointer read whole, and what comes after the name.
         let (errno, line) = refused(&read(3, size::DW, ops));
         assert_eq!(errno, Errno::EINVAL);

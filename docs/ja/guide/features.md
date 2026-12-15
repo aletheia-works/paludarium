@@ -6250,7 +6250,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   レコードの大きさ、そして関数一つと tag 一つで、tag は求められれば `prog_tags` に書きます。
   `attach_btf_id` より後ろの 0 でないバイトは、master とテストのマシンのカーネルと同じく `E2BIG` で、
   Linux と違うレコードの大きさは `EINVAL` です。`CAP_BPF` がなければ、書き出せるものの長さと数は
-  0 です。マップが取るメモリは、Linux master が x86-64 で与えるものです。配列は 312 バイトのヘッダーと、8 バイトに切り上げたすべての値です（マップできる
+  0 です。マップが取るメモリは、Linux master が x86-64 で与えるものです。配列は 304 バイトのヘッダーと、8 バイトに切り上げたすべての値です（マップできる
   ものはそれぞれをページに揃えます）。ハッシュは
   832 バイトのヘッダー、バケット一つに 16 バイト（`max_entries` を 2 のべき乗に切り上げた数。
   2^31 を超えるエントリや 4 GiB を超えるバケットは `E2BIG`）と要素で、要素は 16 バイト（キーが 8 バイトより
@@ -6289,7 +6289,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOENT`）。`DELETE_ELEM` と `GET_NEXT_KEY` は `EINVAL`、バッチのコマンドは
   `ENOTSUPP` です。`CAP_BPF` が要り、フラグは `BPF_F_NUMA_NODE` とアクセスのものだけで、
   4 MiB を超える値と、`max_entries` と値の大きさの積が 32 ビットを超えるものは、Linux
-  master と同じく `E2BIG` です。312 バイトのヘッダーと `max_entries + 1` 個の値の場所を
+  master と同じく `E2BIG` です。304 バイトのヘッダーと `max_entries + 1` 個の値の場所を
   取ります。`BPF_MAP_TYPE_BLOOM_FILTER` も、Linux の `bloom_filter.c` と同じく、キーのない
   値を取ります。`UPDATE_ELEM`（`BPF_ANY` だけ）はハッシュごとにビットを立て（ハッシュの数は
   `map_extra` の下位 4 ビットで、0 なら 5。それより上のビットは `EINVAL`）、`LOOKUP_ELEM`
@@ -6300,7 +6300,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   フィルタは Linux と同じ偽陽性を返します。ビットの数は `max_entries` とハッシュの数の積の
   7 / 5 倍を、64 以上の 2 のべき乗にしたものです（2^31 を超えれば 2^32）。`DELETE_ELEM` と
   `GET_NEXT_KEY` は `EOPNOTSUPP`、`LOOKUP_AND_DELETE_ELEM` とバッチのコマンドは
-  `ENOTSUPP` です。`CAP_BPF` が要り、312 バイトのヘッダーと、8 バイトのワードにした
+  `ENOTSUPP` です。`CAP_BPF` が要り、304 バイトのヘッダーと、8 バイトのワードにした
   ビットを取ります。`map_extra` は fdinfo と `bpf_map_info` に出ます。
   `BPF_MAP_TYPE_LPM_TRIE` は、Linux の `lpm_trie.c` と同じくプレフィックスを持ちます。キーは
   プレフィックスの長さ（`u32`）と、上位のバイトから並べた 1 から 256 バイトのデータで、
@@ -6445,8 +6445,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   読みます。構造体の手前（"R%d is %s invalid negative access: off=%d"）、数の終わりの先
   （"access beyond the end of member %s (mend:%u) in struct %s with off %u size %u"）、
   ポインタの一部（"cannot access ptr member %s with moff %u in struct %s with off %u size %u"）
-  の読み出しは `EACCES`、メンバーの間のすき間は `EINVAL`（"struct %s doesn't have field at
-  offset %d"）、書き込みとアトミック操作は "only read from %s is supported"（`EACCES`）です。
+  の読み出しは `EACCES`、書き込みとアトミック操作は "only read from %s is supported"（`EACCES`）です。
   同じ二つの読み込みは、読み込み手の `fd_array` の添字でもマップを名指せます
   （`BPF_PSEUDO_MAP_IDX`、`BPF_PSEUDO_MAP_IDX_VALUE`）。そこのディスクリプタは命令が名指すたびに
   読み、上と同じく確かめます。`fd_array` がなければ `EPROTO`（"fd_idx without fd_array is

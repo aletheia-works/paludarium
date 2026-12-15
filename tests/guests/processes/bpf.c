@@ -40,9 +40,10 @@
 
    The map IDs (BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_FD_BY_ID) are compared by
    what they find, and the memory fdinfo gives a map (memlock), with the
-   ENOMEM of a map larger than any machine. A hash's memory is compared by
-   how it grows alone: the header and the elements of Linux master, which
-   the emulator counts, are smaller than those of the CI machines' 7.0.
+   ENOMEM of a map larger than any machine. But for a mappable array and
+   a trie, the memory is compared by how it grows alone: the headers of
+   Linux master, and its hashes' elements, which the emulator counts, are
+   smaller than those of the CI machines' 7.0.
 
    A hash's keys come in an order of its buckets, which a random seed
    picks: they are given sorted. The IDs themselves, which other maps on
@@ -716,9 +717,14 @@ static unsigned long long memlock(int fd) {
     return value;
 }
 
+/* A mappable array's memory, in whole pages, or how much more another takes
+   than an array of one 8-byte value: the header's size differs by kernel. */
 static void array_memory(uint32_t value, uint32_t entries, uint32_t flags) {
-    int fd = make(TYPE_ARRAY, 4, value, entries, flags);
-    say("array value %u entries %u flags %#x memlock %llu", value, entries, flags, memlock(fd));
+    int one = make(TYPE_ARRAY, 4, 8, 1, 0), fd = make(TYPE_ARRAY, 4, value, entries, flags);
+    unsigned long long least = flags & F_MMAPABLE ? 0 : memlock(one);
+    say("array value %u entries %u flags %#x memlock %s%llu", value, entries, flags, least ? "more by " : "",
+        memlock(fd) - least);
+    close(one);
     close(fd);
 }
 
@@ -879,7 +885,9 @@ static int case_queue(void) {
     for (int t = 0; t < 2; t++) {
         const char *name = names[t];
         int fd = make(types[t], 0, 8, 3, 0);
-        say("%s memlock %llu", name, memlock(fd));
+        int one = make(types[t], 0, 8, 1, 0);
+        say("%s memlock more than of one by %llu", name, memlock(fd) - memlock(one));
+        close(one);
         uint64_t value = 0;
         uint32_t key = 0;
         say("%s peek empty %ld", name, elem(MAP_LOOKUP_ELEM, fd, NULL, &value, 0));
@@ -1078,10 +1086,13 @@ static int case_bloom(void) {
     create("hash with extra", h);
 
     const uint32_t sizes[][3] = {{4, 1, 0}, {4, 100, 0}, {4, 1000, 3}, {3, 50, 1}, {8, 5000, 15}};
+    unsigned long long least = 0; /* The first one's: the header's size differs by kernel. */
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         union attr a = bloom_attr(sizes[i][0], sizes[i][1], F_ZERO_SEED, sizes[i][2]);
         int fd = (int)bpf(MAP_CREATE, &a, sizeof a);
-        say("bloom value %u entries %u extra %u memlock %llu", sizes[i][0], sizes[i][1], sizes[i][2], memlock(fd));
+        if (!i) least = memlock(fd);
+        say("bloom value %u entries %u extra %u memlock more by %llu", sizes[i][0], sizes[i][1], sizes[i][2],
+            memlock(fd) - least);
         close(fd);
     }
 
@@ -1508,7 +1519,11 @@ static int case_maps(void) {
     count = 2;
     say("array of maps lookup and delete batch %ld",
         batch(MAP_LOOKUP_AND_DELETE_BATCH, array, NULL, &out, gk, gv, &count, 0));
-    say("array of maps memlock %llu", memlock(array));
+    {
+        int plain = make(TYPE_ARRAY, 4, 4, 3, 0);
+        say("array of maps memlock as an array's %d", memlock(array) == memlock(plain));
+        close(plain);
+    }
     say("array of maps freeze %ld", ({
             union attr f;
             memset(&f, 0, sizeof f);

@@ -917,8 +917,8 @@ fn bloom(max_entries: u32, extra: u64, seed: u32) -> Bloom {
     }
 }
 
-/// `sizeof(struct bpf_bloom_filter)` on x86-64, on the test machines'
-/// kernel: their `struct bpf_map` ([`MAP_SIZE`]), `bitset_mask`,
+/// `sizeof(struct bpf_bloom_filter)` on x86-64, as Linux master has it: its
+/// `struct bpf_map` ([`MAP_SIZE`]), `bitset_mask`,
 /// `hash_seed` and `nr_hash_funcs`, rounded up to the bit array's 8-byte
 /// words.
 const BLOOM_HEADER: u64 = (MAP_SIZE + 12).next_multiple_of(8);
@@ -1039,19 +1039,18 @@ fn update_value(
     map.hold(key, inner, flags)
 }
 
-/// `sizeof(struct bpf_array)` before the values on x86-64, 312 bytes in
+/// `sizeof(struct bpf_array)` before the values on x86-64, 304 bytes in
 /// Linux master: its `struct bpf_map` ([`MAP_SIZE`]), `elem_size`,
-/// `index_mask` and `aux`. The test machines' kernel has 312 as well:
-/// master's `struct bpf_map` is 8 bytes larger than upstream v7.0's by
-/// `unsigned long user` (a04286f6d828), and Ubuntu's by its `excl`.
+/// `index_mask` and `aux`. The test machines' kernel, Ubuntu's Linux 7.0,
+/// has 312.
 const ARRAY_HEADER: u64 = MAP_SIZE + 16;
 /// `sizeof(struct bpf_htab)` on x86-64, as Linux master has it since
-/// 1cd28b5354ab, without the per-CPU counter (7.0's is 896). It is a number
-/// measured with this [`MAP_SIZE`], not one worked out from it, so a change
+/// 1cd28b5354ab, without the per-CPU counter (7.0's is 896). It is the number
+/// v7.4-rc7 counts, with this [`MAP_SIZE`], not one worked out from it, so a change
 /// there stops the build until it is measured again.
 const HASH_HEADER: u64 = 832;
 const _: () = assert!(
-    MAP_SIZE == 296,
+    MAP_SIZE == 288,
     "HASH_HEADER was checked with this MAP_SIZE: check sizeof(struct bpf_htab) again"
 );
 /// What an element has before its key on x86-64, as Linux master has it: its
@@ -1080,9 +1079,8 @@ const LPM_NODE: u64 = 24;
 /// the most data and the node.
 const LPM_VALUE_MAX: u32 = (1 << 22) - 256 - LPM_NODE as u32;
 
-/// `sizeof(struct bpf_queue_stack)` on x86-64, on the test machines'
-/// kernel: their `struct bpf_map` ([`MAP_SIZE`]), its lock, `head`, `tail`
-/// and `size`. Linux master's is the same size.
+/// `sizeof(struct bpf_queue_stack)` on x86-64, as Linux master has it: its
+/// `struct bpf_map` ([`MAP_SIZE`]), its lock, `head`, `tail` and `size`.
 const QUEUE_HEADER: u64 = MAP_SIZE + 16;
 
 /// A queue's or stack's header and its `max_entries + 1` slots, as
@@ -1925,8 +1923,7 @@ impl Map {
     /// the verifier describes it: the type, the sizes, `max_entries`,
     /// `map_extra`, the flags it keeps (`bpf_map_flags_retain_permanent`),
     /// the ID, `numa_node` (`NUMA_NO_NODE` unless `BPF_F_NUMA_NODE` names
-    /// node 0, the only one), the name, and Ubuntu's `excl` (1 for a map
-    /// made with `excl_prog_hash`). The SHA-256, which only a
+    /// node 0, the only one) and the name. The SHA-256, which only a
     /// request for it fills, is not made here, and no map has BTF; the
     /// pointers, which the verifier lets no program load, are 0.
     pub(crate) fn prog_struct(&self) -> [u8; MAP_MEMBERS_END] {
@@ -1935,7 +1932,6 @@ impl Map {
             let at = map_member_offset(name);
             out[at..at + bytes.len()].copy_from_slice(bytes);
         };
-        put("excl", &u32::from(self.exclusive.is_some()).to_le_bytes());
         put("map_type", &self.kind.to_le_bytes());
         put("key_size", &self.key_size.to_le_bytes());
         put("value_size", &self.value_size.to_le_bytes());
@@ -3180,7 +3176,6 @@ mod tests {
         assert_eq!(read("map_flags", w), u64::from(flag::NUMA_NODE));
         assert_eq!(read("id", w), 9);
         assert_eq!(read("numa_node", w), 0);
-        assert_eq!(read("excl", w), 0);
         assert_eq!(read("sha", 0x79), 0);
         assert_eq!(read("name", 0x79), u64::from_le_bytes(*b"abc\0\0\0\0\0"));
         // NUMA_NO_NODE without BPF_F_NUMA_NODE.
@@ -3266,8 +3261,8 @@ mod tests {
     fn memory_is_what_linux_counts_on_x86_64() {
         let ids = Arc::default();
         let array = |entries, value, flags| shaped(TYPE_ARRAY, entries, value, flags, &ids, 1);
-        assert_eq!(array(1, 8, 0).memory(), 320);
-        assert_eq!(array(10, 3, 0).memory(), 312 + 80);
+        assert_eq!(array(1, 8, 0).memory(), 312);
+        assert_eq!(array(10, 3, 0).memory(), 304 + 80);
         assert_eq!(array(10, 24, flag::MMAPABLE).memory(), 8192);
         let hash = |entries, flags| shaped(TYPE_HASH, entries, 8, flags, &ids, 1);
         // 3 entries take 4 buckets; elements are 16 + 8 + 8 bytes. The
@@ -3287,6 +3282,48 @@ mod tests {
         assert_eq!(hash_element(TYPE_HASH, 9, 3), 24 + 16 + 8);
         assert_eq!(hash_element(TYPE_LRU_HASH, 4, 3), 48 + 8 + 8);
         assert_eq!(hash_element(TYPE_LRU_HASH, 9, 3), 48 + 16 + 8);
+    }
+
+    /// The amounts v7.4-rc7 gave for the maps of bpf-memory, bpf-lru,
+    /// bpf-queue, bpf-bloom and bpf-maps, in a run of the differential tests
+    /// on that kernel. The test machines' 7.0 gives others, so the guest's
+    /// rows have only how they grow.
+    #[test]
+    fn memory_is_what_linux_7_4_rc7_gave() {
+        let ids = Arc::default();
+        let made = |kind, entries, value, flags| shaped(kind, entries, value, flags, &ids, 1);
+        for (entries, value, flags, bytes) in [
+            (1, 8, 0, 312),
+            (1000, 8, 0, 8304),
+            (3, 1, 0, 328),
+            (10, 24, flag::MMAPABLE, 8192),
+            (3, 4097, flag::MMAPABLE, 20480),
+        ] {
+            assert_eq!(made(TYPE_ARRAY, entries, value, flags).memory(), bytes);
+        }
+        let hash = made(TYPE_HASH, 4, 8, flag::NO_PREALLOC);
+        assert_eq!(hash.memory(), 896);
+        for key in 0..3u32 {
+            hash.set(&key.to_le_bytes(), vec![0; 8], 0).unwrap();
+        }
+        assert_eq!(hash.memory(), 1016);
+        hash.remove(&1u32.to_le_bytes()).unwrap();
+        assert_eq!(hash.memory(), 976);
+        let filled = |entries| made(TYPE_HASH, entries, 8, 0).memory();
+        assert_eq!(filled(100) - filled(1), 5200);
+        assert_eq!(made(TYPE_LRU_HASH, 4, 8, 0).memory(), 1152);
+        for kind in [TYPE_QUEUE, TYPE_STACK] {
+            assert_eq!(made(kind, 3, 8, 0).memory(), 336);
+        }
+        for (entries, extra, bytes) in [
+            (1, 0, 312),
+            (100, 0, 432),
+            (1000, 3, 1328),
+            (50, 1, 320),
+            (5000, 15, 16688),
+        ] {
+            assert_eq!(bloom_size(entries, extra), bytes);
+        }
     }
 
     #[test]
@@ -3679,7 +3716,7 @@ mod tests {
 
     #[test]
     fn a_queue_takes_its_header_and_one_slot_more_than_its_entries() {
-        assert_eq!(queue(TYPE_QUEUE, 3).memory(), 312 + 4 * 8);
+        assert_eq!(queue(TYPE_QUEUE, 3).memory(), 304 + 4 * 8);
         assert_eq!(
             allocate(TYPE_QUEUE, 1 << 22, 0, 1 << 11, 0, true, 2),
             Err(ENOMEM)
@@ -3749,8 +3786,8 @@ mod tests {
         assert_eq!(Bloom::mask(100, 5), 1023);
         assert_eq!(Bloom::mask(u32::MAX, 5), u32::MAX);
         assert_eq!(Bloom::mask(1 << 28, 15), u32::MAX);
-        assert_eq!(bloom_size(1, 0), 312 + 8);
-        assert_eq!(bloom_size(u32::MAX, 0), 312 + (1 << 29));
+        assert_eq!(bloom_size(1, 0), 304 + 8);
+        assert_eq!(bloom_size(u32::MAX, 0), 304 + (1 << 29));
         // No buckets or elements, so no limit of 2^31 entries: the largest
         // is the 2^32-bit filter, 512 MiB, which the machine has.
         assert_eq!(

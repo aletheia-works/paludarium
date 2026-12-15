@@ -3804,12 +3804,12 @@ kernel.
   `NSsid` lines of `/proc/<pid>/status` give a task's IDs there and in each
   namespace below it down to its own (0 for a group or session outside one). `clone3`'s
   `set_tid` gives the numbers a child takes, one for each namespace from
-  its own out, as Linux's `alloc_pid` checks them: `EINVAL` for more numbers
-  than namespaces, for one below 1 or from that namespace's `pid_max` on,
-  and for one other than 1 in a namespace with no init yet;
-  `EPERM` without `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user
-  namespace that owns the namespace; and `EEXIST` for a number that is
-  taken. The first namespace's numbers are the IDs paludarium knows tasks
+  its own out, checked in the order of Linux master's `alloc_pid`: `EINVAL`
+  for more numbers than namespaces; then for each number, `EINVAL` for one
+  below 1 or from that namespace's `pid_max` on, and `EPERM` without
+  `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user namespace that
+  owns the namespace; and then for each, `EEXIST` for one that is taken, and
+  `EINVAL` for one other than 1 in a namespace with no init yet. The first namespace's numbers are the IDs paludarium knows tasks
   by, so there `set_tid` takes an ID no task, group or session has.
   `/proc/sys/kernel/pid_max` is the reader's PID namespace's, as Linux 6.14
   and later have it: 4194304 at first in each (`PID_MAX_LIMIT`; the first
@@ -3848,7 +3848,8 @@ kernel.
   again when no handler runs does so (`ppoll` and `pselect6` wait on), and
   `epoll_pwait` gives `EINTR`. Orphans of the namespace come to it, or to a
   child subreaper within the namespace. When it exits, every other process
-  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`);
+  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`),
+  nor a namespace below it that has no init yet;
   its parent learns of the exit only once the rest is gone, its children
   reaped by the init, as Linux's `zap_pid_ns_processes`.
 

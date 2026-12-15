@@ -3223,11 +3223,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   見せます。`mount` で作った proc ファイルシステムは、マウントした名前空間の ID を見せます（後述）。`/proc/<pid>/status` の `NStgid`、`NSpid`、`NSpgid`、`NSsid` の行は、
   タスクの ID を、そこと、その下から自分の名前空間までのそれぞれの名前空間で示します
   （名前空間の外のグループやセッションは 0）。`clone3` の `set_tid` は、子が取る番号を
-  自分の名前空間から外へ 1 つずつ与え、Linux の `alloc_pid` と同じく確かめます。名前空間より
-  多い番号、1 より小さいかその名前空間の `pid_max` 以上の番号、init がまだない
-  名前空間での 1 以外の番号は `EINVAL`、その名前空間を持つユーザー名前空間で
-  `CAP_SYS_ADMIN` も `CAP_CHECKPOINT_RESTORE` もなければ `EPERM`、使われている番号は
-  `EEXIST` です。最初の名前空間の番号は paludarium がタスクを呼ぶ ID なので、そこでの
+  自分の名前空間から外へ 1 つずつ与え、Linux の master の `alloc_pid` と同じ順で確かめます。
+  名前空間より多い番号は `EINVAL` です。次に番号ごとに、1 より小さいかその名前空間の `pid_max`
+  以上なら `EINVAL`、その名前空間を持つユーザー名前空間で `CAP_SYS_ADMIN` も
+  `CAP_CHECKPOINT_RESTORE` もなければ `EPERM` です。そのあと番号ごとに、使われていれば
+  `EEXIST`、init がまだない名前空間で 1 以外なら `EINVAL` です。最初の名前空間の番号は paludarium がタスクを呼ぶ ID なので、そこでの
   `set_tid` は、どのタスク・グループ・セッションも持っていない ID を取ります。
   `/proc/sys/kernel/pid_max` は、Linux 6.14 以降と同じく、読み手の PID 名前空間のものです。
   どの名前空間でも 4194304（`PID_MAX_LIMIT`。最初のものは systemd が起動する 64 ビットの
@@ -3261,7 +3261,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`ppoll` と `pselect6` は待ち続けます）、`epoll_pwait` は `EINTR` を返します。
   名前空間の孤児は init か、名前空間の中の子のサブリーパーに引き取られます。init が
   終わると、名前空間のほかのプロセスはすべて SIGKILL を受け、名前空間にはもう入れません
-  （`ENOMEM`）。init の親は、Linux の `zap_pid_ns_processes` と同じく、残りがいなくなって
+  （`ENOMEM`）。その下にあって、まだ init のない名前空間にも入れません。init の親は、Linux の `zap_pid_ns_processes` と同じく、残りがいなくなって
   から（init の子は init が刈り取ります）init の終了を知ります。
 
 - 新しいネットワーク名前空間には、Linux の `loopback_net_init` と同じく、ループバックの

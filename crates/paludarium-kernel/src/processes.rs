@@ -798,12 +798,13 @@ impl Processes {
     /// The ID of a new task in PID namespace `space`, numbered there and in
     /// each namespace it is in, as Linux's `alloc_pid`. `set_tid` (`clone3`'s)
     /// gives the numbers to take, from `space` out, the first namespace's
-    /// being the ID itself. For each, from `space` out: `EINVAL` beyond the
-    /// namespaces, for a number below 1 or from that namespace's `pid_max`
-    /// on, and for one other than 1 in a namespace with no init yet; `EPERM` unless
-    /// `credentials` (the caller's) have CAP_SYS_ADMIN or
-    /// CAP_CHECKPOINT_RESTORE in the user namespace owning the namespace;
-    /// and `EEXIST` for a number that is taken.
+    /// being the ID itself. `EINVAL` for more of them than namespaces; then
+    /// for each, from `space` out, `EINVAL` for one below 1 or from that
+    /// namespace's `pid_max` on, and `EPERM` unless `credentials` (the
+    /// caller's) have CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE in the user
+    /// namespace owning the namespace; and only then for each, as in Linux
+    /// master (39c8806e2d88), `EEXIST` for one that is taken, and `EINVAL`
+    /// for one other than 1 in a namespace with no init yet.
     pub(crate) fn allocate_in(
         &self,
         space: &Arc<Namespace>,
@@ -814,8 +815,9 @@ impl Processes {
         if set_tid.len() > levels.len() {
             return Err(Errno::EINVAL);
         }
-        for (&number, &level) in set_tid.iter().zip(levels.iter().rev()) {
-            if !(1..level.pid_max()).contains(&number) || number != 1 && level.init().is_none() {
+        let chosen = || set_tid.iter().zip(levels.iter().rev());
+        for (&number, &level) in chosen() {
+            if !(1..level.pid_max()).contains(&number) {
                 return Err(Errno::EINVAL);
             }
             let owner = level.owner();
@@ -824,6 +826,8 @@ impl Processes {
             {
                 return Err(Errno::EPERM);
             }
+        }
+        for (&number, &level) in chosen() {
             let taken = if level.is_first() {
                 self.in_use(number)
             } else {
@@ -831,6 +835,9 @@ impl Processes {
             };
             if taken {
                 return Err(Errno::EEXIST);
+            }
+            if number != 1 && level.init().is_none() {
+                return Err(Errno::EINVAL);
             }
         }
         let id = match set_tid.get(levels.len() - 1) {

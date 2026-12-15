@@ -638,16 +638,20 @@ impl Namespace {
     /// Gives task `id` a number in this PID namespace and in each one it is
     /// in but the first, as Linux's `alloc_pid`: the numbers of `set_tid`
     /// (`clone3`'s), from this namespace out, then the next free one below
-    /// each other's `pid_max` (`EAGAIN` when there is none). `ENOMEM` when
-    /// its init has exited (as there, only this namespace's is looked at),
-    /// `EEXIST` for a number of `set_tid` that is taken, and the first task
-    /// of a namespace is its init. On a failure it has no number in any.
+    /// each other's `pid_max` (`EAGAIN` when there is none). `EEXIST` for a
+    /// number of `set_tid` that is taken, then `ENOMEM` when the init of any
+    /// of them has exited (as in Linux master, since b64a9f67e082), and the
+    /// first task of a namespace is its init. On a failure it has no number
+    /// in any, and a namespace with no init yet still gives 1 next.
     pub(crate) fn enter(&self, id: u32, set_tid: &[u32]) -> Result<(), Errno> {
         if self.is_first() {
             return Ok(());
         }
-        if self.numbers().closed {
-            return Err(Errno::ENOMEM);
+        {
+            let mut numbers = self.numbers();
+            if numbers.init.is_none() {
+                numbers.last = 0;
+            }
         }
         let mut at = self;
         let mut level = 0;
@@ -668,12 +672,20 @@ impl Namespace {
             };
             numbers.by_task.insert(id, number);
             numbers.by_number.insert(number, id);
-            if number == 1 {
-                numbers.init = Some(id);
-            }
             drop(numbers);
             at = parent;
             level += 1;
+        }
+        let levels = self.levels();
+        if levels.iter().any(|level| level.numbers().closed) {
+            self.leave(id);
+            return Err(Errno::ENOMEM);
+        }
+        for level in levels {
+            let mut numbers = level.numbers();
+            if numbers.by_task.get(&id) == Some(&1) {
+                numbers.init = Some(id);
+            }
         }
         Ok(())
     }
@@ -1107,6 +1119,46 @@ mod tests {
         inner.pid.close();
         assert_eq!(inner.pid.enter(11, &[]), Err(Errno::ENOMEM));
         assert_eq!(outer.pid.number(11), 0);
+    }
+
+    /// A namespace made in another whose init has exited since takes no
+    /// first task (Linux master, b64a9f67e082).
+    #[test]
+    fn a_namespace_below_one_whose_init_exited_takes_no_task() {
+        let make = |within: &Namespaces| {
+            within
+                .for_child(CLONE_NEWPID, false, crate::users::first())
+                .unwrap()
+        };
+        let outer = make(&Namespaces::default());
+        outer.pid.enter(7, &[]).unwrap();
+        let unborn = make(&outer);
+        outer.pid.leave(7);
+        outer.pid.close();
+        for _ in 0..2 {
+            assert_eq!(unborn.pid.enter(9, &[]), Err(Errno::ENOMEM));
+            assert_eq!((unborn.pid.number(9), outer.pid.number(9)), (0, 0));
+            assert_eq!(unborn.pid.init(), None);
+        }
+    }
+
+    /// A first task that fails leaves its namespace as new: the next one is
+    /// its init, 1.
+    #[test]
+    fn a_failed_first_task_leaves_number_1_to_the_next() {
+        let outer = Namespaces::default()
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap();
+        outer.pid.enter(7, &[]).unwrap();
+        let inner = outer
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap();
+        // 1 in the new namespace, and one taken in the other.
+        assert_eq!(inner.pid.enter(8, &[1, 1]), Err(Errno::EEXIST));
+        assert_eq!(inner.pid.init(), None);
+        inner.pid.numbers().last = 1;
+        inner.pid.enter(9, &[]).unwrap();
+        assert_eq!((inner.pid.number(9), inner.pid.init()), (1, Some(9)));
     }
 
     #[test]

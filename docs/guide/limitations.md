@@ -2277,7 +2277,13 @@ still follow 7.0 and are moving to master
   that has its ID since, where Linux still shows the number it had. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
-  writes it. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
+  writes it. `clone3` checks the capability for each number of `set_tid`
+  before it refuses one other than 1 in a PID namespace with no init, as
+  Linux master does since 39c8806e2d88, where 7.0 gives `EINVAL` before
+  `EPERM`; and a PID namespace with no init yet takes no task once the init
+  of one above it has exited (`ENOMEM`), as master does since b64a9f67e082,
+  where 7.0 looks at the namespace itself alone. The unit tests alone check
+  both. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
   numbers of new namespaces are not Linux's, which reuses freed ones.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,

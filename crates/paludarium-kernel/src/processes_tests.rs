@@ -8361,6 +8361,11 @@ mod set_tid {
             Err(Errno::EEXIST)
         );
         assert_eq!(space.task(10), None);
+        // Each number is checked before any is found taken.
+        assert_eq!(
+            processes.allocate_in(&space, &[5, 0], &root()),
+            Err(Errno::EINVAL)
+        );
         assert_eq!(
             processes.allocate_in(&space, &[10, 1, 1], &root()),
             Err(Errno::EINVAL)
@@ -8386,6 +8391,15 @@ mod set_tid {
             Err(Errno::EPERM)
         );
         assert_eq!(space.task(3), None);
+        // The capability is checked before a new namespace's want of an
+        // init, as in Linux master (39c8806e2d88).
+        let new = first
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap()
+            .pid;
+        for (credentials, error) in [(user(), Errno::EPERM), (root(), Errno::EINVAL)] {
+            assert_eq!(processes.allocate_in(&new, &[2], &credentials), Err(error));
+        }
         // As does CAP_CHECKPOINT_RESTORE alone.
         let restorer = Credentials {
             effective: crate::credentials::CAP_CHECKPOINT_RESTORE,

@@ -45388,6 +45388,9 @@ int main(int argc, char **argv) {
             pid_t outer = count == 2 ? numbers[0] : 0;
             pid_t inner[3] = {1, outer, 1};
             result("init-taken", settid_error(0, SIGCHLD, inner, 1));
+            /* Each number is checked before any is found taken. */
+            pid_t zero[2] = {1, 0};
+            result("init-taken-outer-zero", settid_error(0, SIGCHLD, zero, 2));
             inner[0] = 3;
             result("init-outer-taken", settid_error(0, SIGCHLD, inner, 2));
             result("init-too-many", settid_error(0, SIGCHLD, inner, 3));

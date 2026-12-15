@@ -248,22 +248,26 @@ fn gpl_compatible(license: &[u8]) -> bool {
     .contains(&license)
 }
 
-/// The verifier's log: `log_level`, `log_buf` and `log_size`.
-struct Log {
+/// The log of the verifier, and of `BPF_MAP_CREATE` in master:
+/// `log_level`, `log_buf` and `log_size`, and where the caller is told its
+/// whole length (`log_true_size`), if there is room for it.
+pub(crate) struct Log {
     level: u32,
     buf: u64,
     size: u32,
+    true_size_at: Option<u64>,
 }
 
 impl Log {
     /// `bpf_verifier_log_attr_valid`: a buffer and its size go together,
     /// a buffer needs a level, and the level and size are bounded
     /// (`EINVAL`).
-    fn of(attr: &[u8]) -> Result<Log, Errno> {
+    fn of(level: u32, size: u32, buf: u64, true_size_at: Option<u64>) -> Result<Log, Errno> {
         let log = Log {
-            level: half(attr, 24),
-            size: half(attr, 28),
-            buf: word(attr, 32),
+            level,
+            buf,
+            size,
+            true_size_at,
         };
         if (log.buf != 0) != (log.size != 0)
             || (log.buf != 0 && log.level == 0)
@@ -275,17 +279,66 @@ impl Log {
         Ok(log)
     }
 
+    /// `bpf_log_attr_init`: the log of the program's attributes, `attr` at
+    /// `at` with `size` bytes of it given, or the one common to every
+    /// command where those have no buffer. Both must be valid, and the same
+    /// where both have a buffer (`EINVAL`).
+    fn of_program(
+        attr: &[u8],
+        at: u64,
+        size: u32,
+        common: &crate::bpf::CommonAttr,
+    ) -> Result<Log, Errno> {
+        let shared = Log::of_map(common)?;
+        let true_size_at =
+            (size as usize >= LOG_TRUE_SIZE + 4).then(|| at.wrapping_add(LOG_TRUE_SIZE as u64));
+        let own = Log::of(half(attr, 24), half(attr, 28), word(attr, 32), true_size_at)?;
+        if shared.buf == 0 {
+            return Ok(own);
+        }
+        if own.buf == 0 {
+            return Ok(shared);
+        }
+        if (own.buf, own.size, own.level) != (shared.buf, shared.size, shared.level) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(own)
+    }
+
+    /// `bpf_log_attr_create_vlog`: the log common to every command.
+    pub(crate) fn of_map(common: &crate::bpf::CommonAttr) -> Result<Log, Errno> {
+        Log::of(
+            common.log_level,
+            common.log_size,
+            common.log_buf,
+            common.true_size_at(),
+        )
+    }
+
+    /// `bpf_log_attr_finalize` of `text`: the log ([`Log::write`]), and its
+    /// whole length where the caller is told it, whose `EFAULT` comes before
+    /// the log's own error.
+    pub(crate) fn finish(&self, c: &Context<'_>, text: &[u8]) -> Result<(), Errno> {
+        let (true_size, logged) = self.write(c, text);
+        if let Some(at) = self.true_size_at {
+            c.mem
+                .write(GuestAddr(at), &true_size.to_le_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        logged
+    }
+
     /// `bpf_vlog_finalize` of `text`: what fits of it is written, its
     /// beginning in a fixed log (`BPF_LOG_FIXED`) and its end in a
     /// rotating one, with a NUL; `ENOSPC` if it did not all fit. Gives
-    /// `log_true_size`.
+    /// `log_true_size`. With nothing to write the buffer is left as it is.
     ///
     /// Either log is written from the buffer's start as the verifier
     /// goes, a rotating one round again once it is full. A page that
     /// faults stops it there: the text before that page is left, and it
     /// is `EFAULT`.
-    fn finish(&self, c: &Context<'_>, text: &[u8]) -> (u32, Result<(), Errno>) {
-        if self.level == 0 {
+    fn write(&self, c: &Context<'_>, text: &[u8]) -> (u32, Result<(), Errno>) {
+        if self.level == 0 || text.is_empty() {
             return (0, Ok(()));
         }
         let len_max = u32::try_from(text.len() + 1).unwrap_or(u32::MAX);
@@ -322,8 +375,15 @@ impl Log {
 }
 
 /// `BPF_PROG_LOAD`, in the order of Linux's `bpf_prog_load`. `at` and
-/// `size` are the caller's union, where `log_true_size` is written back.
-pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Result<u64, Errno> {
+/// `size` are the caller's union, where `log_true_size` is written back,
+/// and `common` the attributes common to every command.
+pub(crate) fn load(
+    c: &mut Context<'_>,
+    attr: &[u8],
+    at: u64,
+    size: u32,
+    common: &crate::bpf::CommonAttr,
+) -> Result<u64, Errno> {
     let kind = half(attr, 0);
     let insn_cnt = half(attr, 4);
     let insns_at = word(attr, 8);
@@ -336,7 +396,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
     let token_fd = half(attr, 144);
 
     // Master's __sys_bpf checks the log's arguments first.
-    let log = Log::of(attr)?;
+    let log = Log::of_program(attr, at, size, common)?;
     crate::bpf::check_attr(attr, LAST_FIELD_END)?;
     if prog_flags & !flag::KNOWN != 0 {
         return Err(Errno::EINVAL);
@@ -401,7 +461,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
     };
-    let (verified, maps) = verify(c, attr, &log, &insns, options, at, size)?;
+    let (verified, maps) = verify(c, attr, &log, &insns, options)?;
     let program = c.processes.bpf_progs.publish(|id| Program {
         id,
         kind,
@@ -508,8 +568,6 @@ fn verify(
     log: &Log,
     insns: &[Insn],
     options: Options,
-    at: u64,
-    size: u32,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
     let mut maps = ProgramMaps {
@@ -555,12 +613,8 @@ fn verify(
         text.push_str(line);
         text.push('\n');
     }
-    let (true_size, logged) = log.finish(c, text.as_bytes());
-    let mut outcome = result.map_err(|r| r.errno);
-    if let Err(e) = logged {
-        outcome = Err(e);
-    }
-    let outcome = outcome.map(|v| {
+    log.finish(c, text.as_bytes())?;
+    result.map_err(|r| r.errno).map(|v| {
         let used = v
             .maps
             .iter()
@@ -572,18 +626,7 @@ fn verify(
             })
             .collect();
         (v, used)
-    });
-    if size as usize >= LOG_TRUE_SIZE + 4
-        && c.mem
-            .write(
-                GuestAddr(at.wrapping_add(LOG_TRUE_SIZE as u64)),
-                &true_size.to_le_bytes(),
-            )
-            .is_err()
-    {
-        return Err(Errno::EFAULT);
-    }
-    outcome
+    })
 }
 
 /// The checks `bpf_check` makes after `process_fd_array` and before the

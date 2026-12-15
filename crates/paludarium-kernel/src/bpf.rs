@@ -88,6 +88,8 @@ mod cmd {
     /// a number below it is a command Linux has (`ENOSYS` when it is not
     /// here), and one past it `__sys_bpf`'s `EINVAL`.
     pub const MAX: u32 = 40;
+    /// Master's flag beside a command: attributes common to every one.
+    pub const COMMON_ATTRS: u32 = 1 << 16;
 }
 
 pub(crate) const TYPE_HASH: u32 = 1;
@@ -518,44 +520,104 @@ fn of(file: &Arc<dyn FileHandle>) -> Option<&MapFile> {
 
 pub(crate) fn sys_bpf(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Return(
-        dispatch(c, a[0] as u32, a[1], a[2] as u32).unwrap_or_else(Errno::to_syscall_return),
+        dispatch(c, a[0] as u32, a[1], a[2] as u32, a[3], a[4] as u32)
+            .unwrap_or_else(Errno::to_syscall_return),
     )
 }
 
-/// Linux's `__sys_bpf`: the size (`bpf_check_uarg_tail_zero`: more than a
-/// page, or bytes past the union that are not 0, `E2BIG`), the copy
-/// (`EFAULT`), then the command.
-///
-/// A command with master's `BPF_COMMON_ATTRS` (bit 16), whose `struct
-/// bpf_common_attr` comes in the fourth and fifth arguments, is a number
-/// with no command, `EINVAL`, as on the test machines' Linux 7.0, which
-/// has no such flag; master would run the command.
-fn dispatch(c: &mut Context<'_>, command: u32, at: u64, size: u32) -> Result<u64, Errno> {
-    let size = size as usize;
+/// `bpf_check_uarg_tail_zero` of a structure of `size` bytes at `at`, of
+/// which the first `known` are read: more than a page, or bytes past those
+/// that are not 0, are `E2BIG`.
+fn tail_is_zero(c: &Context<'_>, at: u64, known: usize, size: usize) -> Result<(), Errno> {
     if size > PAGE_SIZE as usize {
         return Err(E2BIG);
     }
-    if size > ATTR_SIZE {
-        let mut tail = vec![0; size - ATTR_SIZE];
+    let mut tail = vec![0; size.saturating_sub(known)];
+    if !tail.is_empty() {
         c.mem
-            .read(GuestAddr(at.wrapping_add(ATTR_SIZE as u64)), &mut tail)
+            .read(GuestAddr(at.wrapping_add(known as u64)), &mut tail)
             .map_err(|_| Errno::EFAULT)?;
-        if tail.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
     }
+    if tail.iter().any(|&b| b != 0) {
+        return Err(E2BIG);
+    }
+    Ok(())
+}
+
+/// The end of `struct bpf_common_attr`'s last member, `log_true_size`,
+/// with no padding after it.
+const COMMON_SIZE: usize = 20;
+
+/// Master's `struct bpf_common_attr`, which a command with
+/// `BPF_COMMON_ATTRS` takes in the fourth and fifth arguments: a log for a
+/// command whose `union bpf_attr` has no room for one. Without the flag it
+/// is of size 0, as with none given.
+#[derive(Default)]
+pub(crate) struct CommonAttr {
+    pub(crate) log_buf: u64,
+    pub(crate) log_size: u32,
+    pub(crate) log_level: u32,
+    /// Where the caller's is, and how many bytes of it there are.
+    at: u64,
+    size: usize,
+}
+
+impl CommonAttr {
+    fn read(c: &Context<'_>, at: u64, size: u32) -> Result<CommonAttr, Errno> {
+        let size = size as usize;
+        tail_is_zero(c, at, COMMON_SIZE, size)?;
+        let mut bytes = [0; COMMON_SIZE];
+        let held = size.min(COMMON_SIZE);
+        c.mem
+            .read(GuestAddr(at), &mut bytes[..held])
+            .map_err(|_| Errno::EFAULT)?;
+        Ok(CommonAttr {
+            log_buf: word(&bytes, 0),
+            log_size: half(&bytes, 8),
+            log_level: half(&bytes, 12),
+            at,
+            size,
+        })
+    }
+
+    /// Where `log_true_size` goes, if the caller's holds it.
+    pub(crate) fn true_size_at(&self) -> Option<u64> {
+        (self.size >= COMMON_SIZE).then(|| self.at.wrapping_add(COMMON_SIZE as u64 - 4))
+    }
+}
+
+/// Linux master's `__sys_bpf`: the size ([`tail_is_zero`]), the copy
+/// (`EFAULT`), the same of the attributes common to every command where the
+/// command has `BPF_COMMON_ATTRS` (bit 16; Linux 7.0 has no such flag, so it
+/// is a number with no command there), then the command.
+fn dispatch(
+    c: &mut Context<'_>,
+    command: u32,
+    at: u64,
+    size: u32,
+    common_at: u64,
+    common_size: u32,
+) -> Result<u64, Errno> {
+    let size = size as usize;
+    tail_is_zero(c, at, ATTR_SIZE, size)?;
     let mut attr = [0; ATTR_SIZE];
     let size = size.min(ATTR_SIZE);
     c.mem
         .read(GuestAddr(at), &mut attr[..size])
         .map_err(|_| Errno::EFAULT)?;
+    let common = if command & cmd::COMMON_ATTRS != 0 {
+        CommonAttr::read(c, common_at, common_size)?
+    } else {
+        CommonAttr::default()
+    };
+    let command = command & !cmd::COMMON_ATTRS;
     match command {
-        cmd::MAP_CREATE => create(c, &attr),
+        cmd::MAP_CREATE => create(c, &attr, &common),
         cmd::MAP_LOOKUP_ELEM => lookup(c, &attr),
         cmd::MAP_UPDATE_ELEM => update(c, &attr),
         cmd::MAP_DELETE_ELEM => delete(c, &attr),
         cmd::MAP_GET_NEXT_KEY => next_key(c, &attr),
-        cmd::PROG_LOAD => crate::bpf_prog::load(c, &attr, at, size as u32),
+        cmd::PROG_LOAD => crate::bpf_prog::load(c, &attr, at, size as u32, &common),
         cmd::OBJ_PIN | cmd::OBJ_GET => {
             // BPF_OBJ_LAST_FIELD is path_fd.
             check_attr(&attr, 20)?;
@@ -641,9 +703,36 @@ fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
     }
 }
 
-/// `BPF_MAP_CREATE`, in the order of Linux's `map_create_alloc` and
-/// `map_create`.
-fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
+/// `BPF_MAP_CREATE`: the map ([`made`]), what is wrong with its attributes
+/// in the log `common` gives, whose own error comes before the map's, and
+/// then its ID and descriptor.
+fn create(c: &mut Context<'_>, attr: &[u8], common: &CommonAttr) -> Result<u64, Errno> {
+    let log = crate::bpf_prog::Log::of_map(common)?;
+    let mut line = "";
+    let map = made(c, attr, &mut line);
+    log.finish(c, line.as_bytes())?;
+    let (mut map, flags) = map?;
+    // As Linux master's `map_create`, once the map is made; the test
+    // machines' Linux 7.0 refuses both flags before the NUMA node and the
+    // type.
+    let access = file_access(flags)?;
+    let ids = Arc::clone(&c.processes.bpf_maps);
+    let map = ids.publish(|id| {
+        map.id = id;
+        map
+    })?;
+    new_fd(c, map, access)
+}
+
+/// A map of the attributes, in the order of Linux's `map_create_alloc`,
+/// with no ID yet, and the flags it was asked for. `line` is what Linux
+/// master logs of an attribute that is wrong.
+fn made(c: &mut Context<'_>, attr: &[u8], line: &mut &'static str) -> Result<(Map, u32), Errno> {
+    // Refuses with `errno`, and `text` in the log.
+    let mut refuse = |errno: Errno, text: &'static str| {
+        *line = text;
+        errno
+    };
     let kind = half(attr, 0);
     let key_size = half(attr, 4);
     let value_size = half(attr, 8);
@@ -661,25 +750,35 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     let excl_hash = word(attr, 80);
     let excl_hash_size = half(attr, 88);
     // BPF_MAP_CREATE_LAST_FIELD is excl_prog_hash_size.
-    check_attr(attr, 92)?;
+    check_attr(attr, 92).map_err(|e| refuse(e, "Invalid attr.\n"))?;
     let token = flags & flag::TOKEN_FD != 0;
     flags &= !flag::TOKEN_FD;
     if btf_vmlinux_value != 0 {
-        if kind != TYPE_STRUCT_OPS || btf_key != 0 || btf_value != 0 {
-            return Err(Errno::EINVAL);
+        if kind != TYPE_STRUCT_OPS {
+            return Err(refuse(
+                Errno::EINVAL,
+                "btf_vmlinux_value_type_id can only be used with struct_ops maps.\n",
+            ));
+        }
+        if btf_key != 0 || btf_value != 0 {
+            return Err(refuse(
+                Errno::EINVAL,
+                "btf_vmlinux_value_type_id is mutually exclusive with btf_key_type_id and \
+                 btf_value_type_id.\n",
+            ));
         }
     } else if btf_key != 0 && btf_value == 0 {
-        return Err(Errno::EINVAL);
+        return Err(refuse(Errno::EINVAL, "Invalid btf_value_type_id.\n"));
     }
     if !TYPES_WITH_EXTRA.contains(&kind) && map_extra != 0 {
-        return Err(Errno::EINVAL);
+        return Err(refuse(Errno::EINVAL, "Invalid map_extra.\n"));
     }
     // One NUMA node, 0.
     if flags & flag::NUMA_NODE != 0 && numa_node != 0 {
-        return Err(Errno::EINVAL);
+        return Err(refuse(Errno::EINVAL, "Invalid numa_node.\n"));
     }
     if kind >= TYPE_MAX {
-        return Err(Errno::EINVAL);
+        return Err(refuse(Errno::EINVAL, "Invalid map_type.\n"));
     }
     // The map type's `map_alloc_check`.
     let access_ok =
@@ -777,7 +876,10 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     }
     if token {
         // No file is a BPF token.
-        return Err(not_an_object(c, token_fd));
+        return Err(refuse(
+            not_an_object(c, token_fd),
+            "Invalid map_token_fd.\n",
+        ));
     }
     if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_capable(c) {
         return Err(Errno::EPERM);
@@ -854,14 +956,14 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     if kind == TYPE_BLOOM_FILTER && flags & flag::ZERO_SEED == 0 {
         c.host.random_bytes(&mut seed).map_err(|_| ENOMEM)?;
     }
-    let name = name(&attr[28..44])?;
+    let name = name(&attr[28..44]).map_err(|e| refuse(e, "Invalid map_name.\n"))?;
     if btf_key != 0 || btf_value != 0 || btf_vmlinux_value != 0 {
         // No file is BTF.
-        return Err(not_an_object(c, btf_fd));
+        return Err(refuse(not_an_object(c, btf_fd), "Invalid btf_fd.\n"));
     }
     let exclusive = if excl_hash != 0 {
         if excl_hash_size != 32 {
-            return Err(Errno::EINVAL);
+            return Err(refuse(Errno::EINVAL, "Invalid excl_prog_hash_size.\n"));
         }
         let mut hash = [0; 32];
         c.mem
@@ -869,19 +971,15 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
             .map_err(|_| Errno::EFAULT)?;
         Some(hash)
     } else if excl_hash_size != 0 {
-        return Err(Errno::EINVAL);
+        return Err(refuse(Errno::EINVAL, "Invalid excl_prog_hash_size.\n"));
     } else {
         None
     };
-    // As Linux master's `map_create`, once the map is made; the test
-    // machines' Linux 7.0 refuses both flags before the NUMA node and the
-    // type.
-    let access = file_access(flags)?;
     // bpf_map_flags_retain_permanent: the access flags are the
     // descriptor's, not the map's.
+    let asked = flags;
     let flags = flags & !(flag::RDONLY | flag::WRONLY);
-    let ids = &c.processes.bpf_maps;
-    let map = ids.publish(|id| Map {
+    let map = Map {
         kind,
         key_size,
         value_size,
@@ -889,8 +987,8 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         flags,
         extra: map_extra,
         name,
-        id,
-        ids: Arc::clone(ids),
+        id: 0,
+        ids: Arc::clone(&c.processes.bpf_maps),
         cpus,
         frozen: AtomicBool::new(false),
         writable_mappings: Mutex::new(0),
@@ -903,8 +1001,8 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         } else {
             elements(kind, key_size, max_entries, flags, cpus)
         }),
-    })?;
-    new_fd(c, map, access)
+    };
+    Ok((map, asked))
 }
 
 /// A new bloom filter's bits, none set.

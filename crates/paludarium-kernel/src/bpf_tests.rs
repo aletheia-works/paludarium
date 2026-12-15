@@ -17,6 +17,9 @@ const KEY: u64 = DATA + 0x200;
 const VALUE: u64 = DATA + 0x300;
 /// Where `BPF_OBJ_GET_INFO_BY_FD` puts a `struct bpf_map_info`.
 const INFO: u64 = DATA + 0x800;
+/// Where the tests put a `struct bpf_common_attr`, and the log it names.
+const COMMON: u64 = DATA + 0x400;
+const LOG: u64 = DATA + 0x500;
 /// An address no mapping covers.
 const UNMAPPED: u64 = 0x10;
 /// No descriptor.
@@ -149,16 +152,20 @@ impl Attr {
         self.0.push((at, v.to_vec()));
         self
     }
+    /// The whole `union bpf_attr`.
+    fn union(&self) -> [u8; 168] {
+        let mut b = [0u8; 168];
+        for (at, v) in &self.0 {
+            b[*at..*at + v.len()].copy_from_slice(v);
+        }
+        b
+    }
 }
 
 /// `bpf(command, attr, sizeof(union bpf_attr))`.
 fn bpf(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, command: u64, attr: &Attr) -> u64 {
-    let mut b = [0u8; 168];
-    for (at, v) in &attr.0 {
-        b[*at..*at + v.len()].copy_from_slice(v);
-    }
-    m.write(GuestAddr(ATTR), &b).unwrap();
-    syscall(k, t, m, BPF, [command, ATTR, b.len() as u64, 0, 0, 0])
+    m.write(GuestAddr(ATTR), &attr.union()).unwrap();
+    syscall(k, t, m, BPF, [command, ATTR, 168, 0, 0, 0])
 }
 
 /// The `BPF_MAP_CREATE` attribute of a map of `kind`.
@@ -246,49 +253,101 @@ fn id(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> u32 {
     u32::from_le_bytes(b)
 }
 
+/// `bpf` of `command` with `attr`, and master's `struct bpf_common_attr`:
+/// `size` bytes of it at [`COMMON`], for a log of `log` bytes at [`LOG`].
+fn bpf_common(
+    k: &mut Kernel,
+    t: &mut Thread,
+    m: &AddressSpace,
+    command: u64,
+    attr: &Attr,
+    (level, log, size): (u32, u32, u64),
+) -> u64 {
+    let mut common = [0u8; 24];
+    common[..8].copy_from_slice(&(if log == 0 { 0 } else { LOG }).to_le_bytes());
+    common[8..12].copy_from_slice(&log.to_le_bytes());
+    common[12..16].copy_from_slice(&level.to_le_bytes());
+    common[16..20].copy_from_slice(&[0xee; 4]);
+    m.write(GuestAddr(COMMON), &common).unwrap();
+    m.write(GuestAddr(LOG), &[0xee; 80]).unwrap();
+    m.write(GuestAddr(ATTR), &attr.union()).unwrap();
+    let args = [command | 1 << 16, ATTR, 168, COMMON, size, 0];
+    syscall(k, t, m, BPF, args)
+}
+
+/// What the log holds, to its NUL, and `log_true_size`.
+fn common_log(m: &AddressSpace) -> (String, u32) {
+    let (mut text, mut size) = ([0; 80], [0; 4]);
+    m.read(GuestAddr(LOG), &mut text).unwrap();
+    m.read(GuestAddr(COMMON + 16), &mut size).unwrap();
+    let end = text.iter().position(|&b| b == 0).unwrap_or(0);
+    let text = String::from_utf8(text[..end].to_vec()).unwrap();
+    (text, u32::from_le_bytes(size))
+}
+
+/// Master's `BPF_COMMON_ATTRS` (1 << 16), which Linux 7.0 does not have: the
+/// command runs as without it, with a log. bpf-calls has only the rows where
+/// 7.0's refusal of the number is the same.
 #[test]
-fn a_command_with_master_s_common_attributes_is_no_command() {
-    // BPF_COMMON_ATTRS (1 << 16) is master's; Linux 7.0 has no such flag,
-    // so the command is a number with no command, even with a struct
-    // bpf_common_attr in the fourth and fifth arguments.
+fn a_command_takes_master_s_common_attributes() {
     let (mut k, mut t, m) = setup();
     let einval = errno(Errno::EINVAL);
-    let attr = map(ARRAY, 4, 8, 4, 0);
-    assert_eq!(bpf(&mut k, &mut t, &m, MAP_CREATE | 1 << 16, &attr), einval);
-    m.write(GuestAddr(ATTR), &[0; 168]).unwrap();
-    assert_eq!(
-        syscall(
-            &mut k,
-            &mut t,
-            &m,
-            BPF,
-            [MAP_CREATE | 1 << 16, ATTR, 168, ATTR, 24, 0]
+    let array = || map(ARRAY, 4, 8, 4, 0);
+    let mut run = |attr: Attr, common| bpf_common(&mut k, &mut t, &m, MAP_CREATE, &attr, common);
+    // None given, and one with no log: no word to say, so the size is 0.
+    assert!(run(array(), (0, 0, 0)) < 1 << 31);
+    assert_eq!(common_log(&m).1, 0xeeee_eeee);
+    assert!(run(array(), (0, 0, 24)) < 1 << 31);
+    assert_eq!(common_log(&m).1, 0);
+    // A map that is made leaves the log as it was.
+    assert!(run(array(), (1, 80, 20)) < 1 << 31);
+    assert_eq!(common_log(&m), (String::new(), 0));
+    // Each attribute master has a line for.
+    for (attr, line) in [
+        (array().word(160, 1), "Invalid attr.\n"),
+        (array().half(52, 1), "Invalid btf_value_type_id.\n"),
+        (array().word(64, 1), "Invalid map_extra.\n"),
+        (
+            map(ARRAY, 4, 8, 4, F_NUMA_NODE).half(24, 5000),
+            "Invalid numa_node.\n",
         ),
+        (map(1000, 4, 8, 4, 0), "Invalid map_type.\n"),
+        (array().word(28, u64::from(b'-')), "Invalid map_name.\n"),
+        (array().half(88, 32), "Invalid excl_prog_hash_size.\n"),
+    ] {
+        assert_eq!(run(attr, (1, 80, 20)), einval, "{line}");
+        assert_eq!(common_log(&m), (line.into(), line.len() as u32 + 1));
+    }
+    // One with no line of its own.
+    assert_eq!(run(map(ARRAY, 8, 8, 4, 0), (1, 80, 20)), einval);
+    assert_eq!(common_log(&m), (String::new(), 0));
+    // A log too short is ENOSPC in place of the map's own error, and keeps
+    // the end; too short a structure is not told the size.
+    let wrong = || array().word(64, 1);
+    assert_eq!(run(wrong(), (1, 8, 20)), errno(Errno::ENOSPC));
+    assert_eq!(common_log(&m), ("extra.\n".into(), 20));
+    assert_eq!(run(wrong(), (1, 80, 16)), einval);
+    assert_eq!(common_log(&m), ("Invalid map_extra.\n".into(), 0xeeee_eeee));
+    // A log that is not one: a buffer without a level.
+    assert_eq!(run(array(), (0, 80, 20)), einval);
+    // The structure's size and its bytes past the last member, after the
+    // command's own attributes.
+    assert_eq!(run(array(), (0, 0, 4097)), errno(E2BIG));
+    let mut raw = |args: [u64; 4]| {
+        let [at, size, common, common_size] = args;
+        let args = [MAP_CREATE | 1 << 16, at, size, common, common_size, 0];
+        syscall(&mut k, &mut t, &m, BPF, args)
+    };
+    m.write(GuestAddr(COMMON + 20), &[1]).unwrap();
+    assert_eq!(raw([ATTR, 168, COMMON, 24]), errno(E2BIG));
+    assert_eq!(raw([ATTR, 168, 8, 20]), errno(Errno::EFAULT));
+    assert_eq!(raw([ATTR, 4097, 0, 0]), errno(E2BIG));
+    assert_eq!(raw([0, 168, 0, 0]), errno(Errno::EFAULT));
+    // A command there is none of is still none.
+    assert_eq!(
+        bpf_common(&mut k, &mut t, &m, 1000, &array(), (0, 0, 0)),
         einval
     );
-    // The size and the copy still come first.
-    assert_eq!(
-        syscall(
-            &mut k,
-            &mut t,
-            &m,
-            BPF,
-            [MAP_CREATE | 1 << 16, ATTR, 4097, 0, 0, 0]
-        ),
-        errno(E2BIG)
-    );
-    assert_eq!(
-        syscall(
-            &mut k,
-            &mut t,
-            &m,
-            BPF,
-            [MAP_CREATE | 1 << 16, 0, 168, 0, 0, 0]
-        ),
-        errno(Errno::EFAULT)
-    );
-    // Without the flag, the same attribute makes the map.
-    assert!(create(&mut k, &mut t, &m, attr) < 1 << 31);
 }
 
 #[test]

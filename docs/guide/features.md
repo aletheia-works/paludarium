@@ -8187,12 +8187,13 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in 7.0's words where the two kernels word it
-  differently, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and
-  `log_true_size` gives its length. A program loaded is a descriptor,
+  `log_true_size` gives its length. Master's `BPF_COMMON_ATTRS` gives such
+  a log in a `struct bpf_common_attr`, to `BPF_MAP_CREATE` too, which
+  writes which attribute is wrong. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with
   maps' descriptors taken out, as Linux's `bpf_prog_calc_tag`), its memory

@@ -1040,9 +1040,9 @@ still follow 7.0 and are moving to master
   libbpf's trivial-program probe loads a socket filter and finds no other
   program type, and `bpftool feature` finds socket filters and only the
   helpers the verifier checks. A command with master's `BPF_COMMON_ATTRS`
-  (bit 16) is `EINVAL` too: the test machines' Linux 7.0 has no such flag,
-  though master would read a `struct bpf_common_attr` from the fourth and
-  fifth arguments and run the command. The other map types are `EINVAL`,
+  (bit 16) runs as on master, with the log its `struct bpf_common_attr`
+  names; the test machines' Linux 7.0 has no such flag (`EINVAL`), so only
+  unit tests check it. The other map types are `EINVAL`,
   as on a kernel built without them; the per-CPU ones
   (`BPF_MAP_TYPE_PERCPU_ARRAY`, `PERCPU_HASH`, `LRU_PERCPU_HASH`) could not
   be compared with Linux anyway, as their values are one per possible CPU,
@@ -1059,8 +1059,8 @@ still follow 7.0 and are moving to master
   megabytes may be `ENOMEM` there and is not here. A map's
   memory follows Linux master's structure sizes. The test machines' Linux
   7.0 takes more: 8 bytes in every map but a trie and a mappable array,
-  whose header has Ubuntu's `excl` (below), and in a hash a header of 896 bytes where master has 832
-  (1cd28b5354ab), and 48 bytes for every element besides its key and value
+  whose header has Ubuntu's `excl` (below), and in a hash a header of 896
+  bytes where master has 832 (1cd28b5354ab), and 48 bytes for every element besides its key and value
   where master has 16, or 24 with a key longer than 8 bytes
   (26c9dc906692, 0d0421c96f67; an LRU hash's has 48 in both). So the unit
   tests alone check how much these maps take, and the differential tests

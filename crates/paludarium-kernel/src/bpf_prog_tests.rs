@@ -1758,6 +1758,45 @@ fn digest(insns: &[Insn]) -> [u8; 32] {
     crate::bpf_prog::digest(&insns)
 }
 
+/// The log of master's `struct bpf_common_attr`: the verifier's where the
+/// program's attributes have none, and the same one where both have.
+#[test]
+fn the_common_attributes_give_a_log() {
+    let mut e = Env::new();
+    // r0 is not set.
+    let load = |e: &mut Env, p: &ProgAttr, level: u32, size: u32| {
+        let mut common = [0u8; 20];
+        common[..8].copy_from_slice(&LOG.to_le_bytes());
+        common[8..12].copy_from_slice(&size.to_le_bytes());
+        common[12..16].copy_from_slice(&level.to_le_bytes());
+        e.put(INSNS, &[exit()].concat());
+        e.put(ATTR, &p.bytes());
+        e.put(IN, &common);
+        e.put(LOG, &[0; 64]);
+        e.call(BPF, [PROG_LOAD | 1 << 16, ATTR, 168, IN, 20, 0])
+    };
+    let word = |e: &Env, at: u64| {
+        let mut b = [0; 4];
+        e.m.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let (acces, einval) = (-13, -22);
+    assert_eq!(load(&mut e, &ProgAttr::new(1), 1, LOG_SIZE), acces);
+    let mut text = [0; 11];
+    e.m.read(GuestAddr(LOG), &mut text).unwrap();
+    assert_eq!(&text, b"R0 !read_ok");
+    // Its length goes to the structure the log is of.
+    assert_ne!(word(&e, IN + 16), 0);
+    assert_eq!(word(&e, ATTR + 140), 0);
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 1, LOG_SIZE), acces);
+    assert_eq!(word(&e, IN + 16), 0);
+    assert_ne!(word(&e, ATTR + 140), 0);
+    // Two logs, and one that is not valid.
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 2, LOG_SIZE), einval);
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 1, LOG_SIZE - 1), einval);
+    assert_eq!(load(&mut e, &ProgAttr::new(1), 0, LOG_SIZE), einval);
+}
+
 /// `insns` loaded with `fds` as the `fd_array`, `cnt` of them bound as the
 /// load starts: the result, and the log's line for a refusal.
 fn load_bound(e: &mut Env, insns: &[Insn], fds: &[i64], cnt: u32) -> (i64, String) {

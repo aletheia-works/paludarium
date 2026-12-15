@@ -6855,10 +6855,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     ハードウェアの種類は、デバイスがないので、アキュムレータをそのまま返します。netlink の
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
-- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（二つの
-  カーネルで言い方が違うときは 7.0 の言い方）と "processed %d insns" の行を、固定
+- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
+  master の言い方）と "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
-  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。読み込んだ
+  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。
+  master の `BPF_COMMON_ATTRS` では、このログを `struct bpf_common_attr` で渡せます。
+  `BPF_MAP_CREATE` にも渡せ、どの属性が誤りかを書きます。読み込んだ
   プログラムは `anon_inode:bpf-prog` の close-on-exec のディスクリプタです。その fdinfo は、
   型、タグ（Linux の `bpf_prog_calc_tag` と同じく、マップのディスクリプタを除いた命令の
   SHA-256 の先頭 8 バイト）、メモリ（96 バイトのヘッダーと命令をページで。書き換えで命令が増えれば、その数で）、ID（マップとは

@@ -3609,7 +3609,14 @@ kernel.
   or PID namespace was made in (`EINVAL` for another kind), each
   close-on-exec, and `EPERM` unless it is the caller's own or below it.
   `NS_GET_OWNER_UID` gives the user who made a user namespace, as the
-  caller's shows the ID. For a mount namespace, `NS_GET_MNTNS_ID` gives
+  caller's shows the ID. `NS_GET_PID_FROM_PIDNS` gives the number that the
+  caller's PID namespace has for the task a PID namespace numbers as the
+  argument, `NS_GET_PID_IN_PIDNS` turns a number of the caller's into the
+  PID namespace's, and `NS_GET_TGID_FROM_PIDNS` and `NS_GET_TGID_IN_PIDNS`
+  give its process's instead: `ESRCH` for a task that is reaped or that the
+  other does not number, as Linux 7.1 and later do (725ecd80688b, which the
+  kernel of the x86-64 CI runners has; Linux 7.0's `ENOTTY` for a number no
+  task has is a slip). For a mount namespace, `NS_GET_MNTNS_ID` gives
   its ID and `NS_MNT_GET_INFO` that and how many mounts it has;
   `NS_MNT_GET_NEXT` and `NS_MNT_GET_PREV` open the one with the next ID
   above or below that the caller has `CAP_SYS_ADMIN` over (`ENOENT` for
@@ -8791,7 +8798,18 @@ kernel.
   pidfd or `PIDFD_SELF_THREAD_GROUP` of the process the caller leads, and
   never with `PIDFD_SIGNAL_PROCESS_GROUP`.
 
-- A pidfd answers two of pidfs's `ioctl` requests as Linux 7.0 does.
+- A pidfd answers pidfs's `ioctl` requests as Linux 7.0 does, with later
+  fixes. The ten
+  `PIDFD_GET_*_NAMESPACE` requests open a namespace of its task
+  close-on-exec, those of `/proc/<pid>/ns`; `PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE`
+  also before that one has a task, when the link leads nowhere. They take no
+  argument (`EINVAL`) and, as that directory's links, a caller that may read
+  the task (`PTRACE_MODE_READ_FSCREDS`, `EACCES`); a task that has ended has
+  no namespace left, its PID and user ones neither (`ESRCH`). Who may read it
+  is asked first, for a zombie too, as Linux's master does (9688a4680293, a
+  fix for stable kernels that the kernel of the x86-64 CI runners has; Linux
+  7.0 gives `ESRCH` for any zombie). Before that, a task outside the
+  caller's PID namespace is `EREMOTE`, as on Linux's master (ee8323fdc827).
   `PIDFD_GET_INFO` fills a `struct pidfd_info` of the size the request names
   (at least 64 bytes, else `ENOTTY`; `EINVAL` for no struct). While its task
   is there, a zombie too, it gives the task's ID, its process's and its

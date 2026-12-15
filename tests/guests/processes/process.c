@@ -23325,6 +23325,228 @@ static int namespace_ioctls_case(void) {
     return 0;
 }
 
+/* The pidfd-namespaces case: the requests of a pidfd that open a namespace
+   of its task, and those of a PID namespace's file that turn numbers of
+   tasks to and from the caller's, as root (natively through sudo). Numbers
+   and inodes are the machine's, so only comparisons show. */
+#define PDN_PID_FROM 0x8004b706
+#define PDN_TGID_FROM 0x8004b707
+#define PDN_PID_IN 0x8004b708
+#define PDN_TGID_IN 0x8004b709
+static const char *const pdn_kinds[] = {
+    "cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts",
+};
+static int pdn_pidfd(pid_t pid, unsigned flags) { return syscall(434 /* pidfd_open */, pid, flags); }
+static long pdn_call(int fd, unsigned request, long arg) { return nf_call(fd, request, (void *)arg); }
+/* The errno of request `nr`, or whether the namespace it opened is the one
+   of `who`'s link, close-on-exec and for reading. */
+static void pdn_opens(int pidfd, unsigned nr, const char *who) {
+    const char *kind = pdn_kinds[nr - 1];
+    long got = pdn_call(pidfd, 0xff00 | nr, 0);
+    if (got < 0) {
+        printf(" %s=%ld", kind, got);
+        return;
+    }
+    int want = ns_open(who, kind), own = ns_open("self", kind);
+    int cloexec = fcntl(got, F_GETFD), mode = fcntl(got, F_GETFL) & O_ACCMODE;
+    unsigned long long inode = nf_inode(got), by_link = want < 0 ? 0 : nf_inode(want);
+    int is_own = inode == nf_inode(own);
+    printf(" %s=same:%d,own:%d,cloexec:%d,mode:%d", kind, inode == by_link, is_own, cloexec, mode);
+    close(got);
+    close(want);
+    close(own);
+}
+static void pdn_all(const char *label, int pidfd, const char *who) {
+    printf("%s", label);
+    for (unsigned nr = 1; nr <= 10; nr++) pdn_opens(pidfd, nr, who);
+    printf("\n");
+}
+static int pdn_pipe[2], pdn_hold[2];
+static void *pdn_thread(void *unused) {
+    (void)unused;
+    pid_t tid = syscall(SYS_gettid);
+    char byte;
+    if (write(pdn_pipe[1], &tid, sizeof tid) != sizeof tid) _exit(95);
+    if (read(pdn_hold[0], &byte, 1) != 1) _exit(96);
+    return NULL;
+}
+/* Process 2 of the PID namespace, whose thread is 3. */
+static int pdn_second(void) {
+    pthread_t thread;
+    char byte;
+    pid_t pid = syscall(SYS_getpid);
+    if (write(pdn_pipe[1], &pid, sizeof pid) != sizeof pid) return 94;
+    if (pthread_create(&thread, NULL, pdn_thread, NULL)) return 93;
+    return read(pdn_hold[0], &byte, 1) == 1 ? 0 : 92;
+}
+/* " label=" and what `request` with `arg` gives. */
+static void pdn_shows(const char *label, int fd, unsigned request, long arg) {
+    printf(" %s=%ld", label, pdn_call(fd, request, arg));
+}
+static void pdn_numbers(const char *label, int fd, unsigned request, const long *args, int count) {
+    printf(" %s=", label);
+    for (int i = 0; i < count; i++) printf("%s%ld", i ? "," : "", pdn_call(fd, request, args[i]));
+}
+static int pdn_translate(int outer) {
+    int up[2], go[2];
+    if (pipe(pdn_pipe) || pipe(pdn_hold) || pipe(up) || pipe(go)) return 81;
+    fflush(stdout);
+    pid_t maker = fork();
+    if (maker == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWPID)) _exit(91);
+        pid_t init = fork();
+        if (init == 0) {
+            long numbers[] = {1, 2, 3};
+            pid_t second = fork(), seen[2];
+            char byte;
+            if (second == 0) _exit(pdn_second());
+            if (read(pdn_pipe[0], &seen[0], 4) != 4 || read(pdn_pipe[0], &seen[1], 4) != 4) _exit(90);
+            printf("inside second=%d thread=%d", seen[0], seen[1]);
+            /* By the file of the namespace above, where the numbers are
+               others, and where the caller's do not see the first task. */
+            long above[3];
+            for (int i = 0; i < 3; i++) above[i] = pdn_call(outer, PDN_PID_IN, numbers[i]);
+            printf(" above=%d", above[0] > 0 && above[1] > 0 && above[2] > 0);
+            pdn_numbers("back", outer, PDN_PID_FROM, above, 3);
+            pdn_numbers("tgid", outer, PDN_TGID_FROM, above, 3);
+            printf(" tgid-in=%d", pdn_call(outer, PDN_TGID_IN, 3) == above[1]);
+            pdn_shows("first", outer, PDN_PID_FROM, 1);
+            printf("\n");
+            fflush(stdout);
+            if (write(up[1], above, sizeof above) != sizeof above) _exit(89);
+            if (read(go[0], &byte, 1) != 1) _exit(88);
+            if (write(pdn_hold[1], "xx", 2) != 2) _exit(87);
+            siginfo_t info;
+            if (waitid(P_PID, second, &info, WEXITED | WNOWAIT)) _exit(86);
+            if (write(up[1], "z", 1) != 1 || read(go[0], &byte, 1) != 1) _exit(85);
+            _exit(reaped(second));
+        }
+        if (write(up[1], &init, sizeof init) != sizeof init) _exit(84);
+        _exit(reaped(init));
+    }
+    pid_t init = -1;
+    long ids[3], numbers[] = {1, 2, 3, 4, 0, -1, 1 | 1L << 32};
+    char who[16], byte;
+    if (read(up[0], &init, sizeof init) != sizeof init) return 82;
+    if (read(up[0], ids, sizeof ids) != sizeof ids) return 83;
+    snprintf(who, sizeof who, "%d", init);
+    int inner = ns_open(who, "pid");
+    long got[3], tgid[3];
+    for (int i = 0; i < 3; i++) got[i] = pdn_call(inner, PDN_PID_FROM, numbers[i]);
+    for (int i = 0; i < 3; i++) tgid[i] = pdn_call(inner, PDN_TGID_FROM, numbers[i]);
+    printf("outside init=%d from=%d,%d,%d", ids[0] == init, got[0] == ids[0], got[1] == ids[1], got[2] == ids[2]);
+    printf(" tgid-from=%d,%d,%d", tgid[0] == ids[0], tgid[1] == ids[1], tgid[2] == ids[1]);
+    pdn_numbers("in", inner, PDN_PID_IN, ids, 3);
+    pdn_numbers("tgid-in", inner, PDN_TGID_IN, ids, 3);
+    pdn_numbers("none", inner, PDN_PID_FROM, numbers + 3, 3);
+    printf(" int=%d", pdn_call(inner, PDN_PID_FROM, numbers[6]) == init);
+    pdn_shows("own", inner, PDN_PID_IN, getpid());
+    pdn_shows("own-tgid", inner, PDN_TGID_IN, getpid());
+    printf("\n");
+    if (write(go[1], "g", 1) != 1 || read(up[0], &byte, 1) != 1) return 84;
+    printf("zombie from=%d", pdn_call(inner, PDN_PID_FROM, 2) == ids[1]);
+    printf(" thread=%ld", pdn_call(inner, PDN_PID_FROM, 3));
+    if (write(go[1], "g", 1) != 1) return 85;
+    printf(" status=%d", reaped(maker));
+    pdn_shows("ended", inner, PDN_PID_FROM, 1);
+    pdn_shows("ended-in", inner, PDN_PID_IN, ids[0]);
+    printf("\n");
+    return 0;
+}
+/* As user 65534: root's process and one of its own, ended and not. */
+static int pdn_nobody(int live, int zombie) {
+    int hold[2];
+    char byte;
+    if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) return 90;
+    printf("nobody self=%d", pdn_call(pdn_pidfd(getpid(), 0), 0xff0a, 0) >= 0);
+    pdn_shows("root", live, 0xff0a, 0);
+    pdn_shows("arg", live, 0xff0a, 1);
+    pdn_shows("root-zombie", zombie, 0xff0a, 0);
+    if (pipe(hold)) return 91;
+    fflush(stdout);
+    for (int dumpable = 0; dumpable < 2; dumpable++) {
+        pid_t child = fork();
+        if (child == 0) {
+            prctl(PR_SET_DUMPABLE, dumpable);
+            if (write(hold[1], "r", 1) != 1) _exit(1);
+            pause();
+            _exit(0);
+        }
+        if (read(hold[0], &byte, 1) != 1) return 92;
+        int fd = pdn_pidfd(child, 0);
+        long got = pdn_call(fd, 0xff0a, 0);
+        printf(" dumpable-%d=%ld", dumpable, got < 0 ? got : 0);
+        siginfo_t info;
+        kill(child, SIGKILL);
+        waitid(P_PID, child, &info, WEXITED | WNOWAIT);
+        /* An undumpable one's is Linux 7.2's and later's to refuse (EACCES,
+           6b1c66c9), not the CI runners' kernel's: a unit test has it. */
+        if (dumpable) printf(",%ld", pdn_call(fd, 0xff0a, 0));
+        waitpid(child, NULL, 0);
+        close(fd);
+    }
+    printf("\n");
+    fflush(stdout);
+    return 0;
+}
+static int pidfd_namespaces_case(void) {
+    int ready[2], go[2];
+    char byte, who[16];
+    int outer = ns_open("self", "pid"), uts = ns_open("self", "uts");
+    printf("self");
+    int self = pdn_pidfd(getpid(), 0);
+    for (unsigned nr = 1; nr <= 10; nr++) pdn_opens(self, nr, "self");
+    printf("\nrequests");
+    pdn_shows("none", self, 0xff00, 0);
+    pdn_shows("past", self, 0xff0c, 0);
+    pdn_shows("sized", self, 0x8004ff01, 0);
+    pdn_shows("arg", self, 0xff01, 1);
+    pdn_shows("nsfs", uts, 0xff0a, 0);
+    pdn_shows("uts", uts, PDN_PID_FROM, 1);
+    pdn_shows("uts-in", uts, PDN_TGID_IN, 1);
+    pdn_shows("size", outer, 0x8008b706, 1);
+    printf("\n");
+    if (pipe(ready) || pipe(go)) return 80;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        int flags = CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWCGROUP;
+        if (syscall(SYS_unshare, flags) || write(ready[1], "r", 1) != 1) _exit(91);
+        if (read(go[0], &byte, 1) != 1 || syscall(SYS_unshare, CLONE_NEWPID | 0x80 /* CLONE_NEWTIME */)) _exit(92);
+        if (write(ready[1], "r", 1) != 1 || read(go[0], &byte, 1) != 1) _exit(93);
+        if (syscall(SYS_unshare, CLONE_NEWUSER) || write(ready[1], "r", 1) != 1) _exit(94);
+        if (read(go[0], &byte, 1) != 1) _exit(95);
+        _exit(0);
+    }
+    int pidfd = pdn_pidfd(child, 0);
+    snprintf(who, sizeof who, "%d", child);
+    if (read(ready[0], &byte, 1) != 1) return 81;
+    pdn_all("made", pidfd, who);
+    /* Before its first child, the link of pid_for_children leads nowhere. */
+    if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 82;
+    printf("children");
+    pdn_opens(pidfd, 6, who);
+    pdn_opens(pidfd, 7, who);
+    pdn_opens(pidfd, 8, who);
+    if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 83;
+    pdn_opens(pidfd, 9, who);
+    printf("\n");
+    siginfo_t info;
+    if (write(go[1], "g", 1) != 1 || waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 84;
+    pdn_all("zombie", pidfd, who);
+    printf("zombie arg=%ld\n", pdn_call(pidfd, 0xff0a, 1));
+    fflush(stdout);
+    pid_t nobody = fork();
+    if (nobody == 0) _exit(pdn_nobody(self, pidfd));
+    printf("nobody=%d\n", reaped(nobody));
+    int status = reaped(child);
+    printf("reaped=%d", status);
+    pdn_shows("uts", pidfd, 0xff0a, 0);
+    pdn_shows("arg", pidfd, 0xff0a, 1);
+    printf("\n");
+    return pdn_translate(outer);
+}
+
 /* The generated-binds case: bind mounts of files the kernel generates,
    /dev/null and a file of this process's /proc directory, onto files of a
    temporary directory, in a mount namespace of a user namespace of its own,
@@ -54497,6 +54719,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "no-name")) return no_name_case();
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "namespace-ioctls")) return namespace_ioctls_case();
+    if (!strcmp(mode, "pidfd-namespaces")) return pidfd_namespaces_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();
     if (!strcmp(mode, "generated-link-names")) return generated_link_names_case(self);
     if (!strcmp(mode, "generated-link-ran")) return 7;

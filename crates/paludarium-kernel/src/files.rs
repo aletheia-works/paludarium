@@ -4,6 +4,7 @@ pub(crate) mod attributes;
 mod generated_names;
 pub(crate) mod splice;
 mod tasks;
+pub(crate) use tasks::namespace_of;
 mod xattrs;
 use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_mmu::AddressSpace;

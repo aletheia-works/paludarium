@@ -3063,7 +3063,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （ユーザー名前空間ならその親）を、`NS_GET_PARENT` はユーザー名前空間か PID 名前空間が
   作られた名前空間（ほかの種類なら `EINVAL`）を、close-on-exec で開きます。どちらも、
   呼び出し元自身のものかその下でなければ `EPERM` です。`NS_GET_OWNER_UID` は、ユーザー
-  名前空間を作ったユーザーの ID を、呼び出し元の名前空間での値で返します。マウント
+  名前空間を作ったユーザーの ID を、呼び出し元の名前空間での値で返します。
+  `NS_GET_PID_FROM_PIDNS` は、その PID 名前空間が引数の番号を付けたタスクの、呼び出し元の
+  PID 名前空間での番号を返します。`NS_GET_PID_IN_PIDNS` は逆に、呼び出し元での番号を
+  その PID 名前空間での番号に読み替えます。`NS_GET_TGID_FROM_PIDNS` と
+  `NS_GET_TGID_IN_PIDNS` は、代わりにそのプロセスの番号を返します。回収されたタスクと、
+  相手の名前空間が番号を付けていないタスクは `ESRCH` です。これは Linux 7.1 以降と同じ
+  です（725ecd80688b。x86-64 の CI ランナーのカーネルにも入っています。どのタスクにもない
+  番号に Linux 7.0 が返す `ENOTTY` は誤りです）。マウント
   名前空間では、`NS_GET_MNTNS_ID` がその ID を、`NS_MNT_GET_INFO` が ID とマウントの数を
   返します。`NS_MNT_GET_NEXT` と `NS_MNT_GET_PREV` は、呼び出し元が `CAP_SYS_ADMIN` を
   持つもののうち、ID が次に大きいものと次に小さいもの（なければ `ENOENT`）を開き、同じ
@@ -7383,7 +7390,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PIDFD_SELF_THREAD` か、呼んだスレッドが先頭のスレッドであるプロセスの pidfd か
   `PIDFD_SELF_THREAD_GROUP` で、`PIDFD_SIGNAL_PROCESS_GROUP` では送れません。
 
-- pidfd は pidfs の `ioctl` の要求のうち 2 つに Linux 7.0 と同じく答えます。
+- pidfd は pidfs の `ioctl` の要求に、Linux 7.0 にその後の修正を加えた形で答えます。10 個の
+  `PIDFD_GET_*_NAMESPACE` は、タスクの名前空間（`/proc/<pid>/ns` のもの）を close-on-exec
+  で開きます。`PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE` は、その名前空間にまだタスクがなく、
+  リンクがどこにもつながらないときにも開きます。引数は取りません（`EINVAL`）。
+  そのディレクトリのリンクと同じく、タスクを読める呼び出し元でなければなりません
+  （`PTRACE_MODE_READ_FSCREDS`、`EACCES`）。終わったタスクには、PID とユーザーのものも含めて
+  名前空間が残っていません（`ESRCH`）。読めるかどうかは、Linux の master と同じく、
+  ゾンビに対しても先に確かめます（9688a4680293。stable カーネル向けの修正で、x86-64 の
+  CI ランナーのカーネルにも入っています。Linux 7.0 はどのゾンビにも `ESRCH` を返します）。その前に、呼んだ側の PID 名前空間の
+  外のタスクを、Linux の master と同じく `EREMOTE` で断ります（ee8323fdc827）。
   `PIDFD_GET_INFO` は、要求が示す大きさ（64 バイト以上。でなければ `ENOTTY`、
   構造体がなければ `EINVAL`）の `struct pidfd_info` を埋めます。タスクがある間
   （ゾンビも含みます）は、タスク・そのプロセス・親の ID を呼んだ側の PID 名前空間での

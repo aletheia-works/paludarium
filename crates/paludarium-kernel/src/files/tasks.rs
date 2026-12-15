@@ -1950,6 +1950,34 @@ pub(super) fn namespace(
         })
 }
 
+/// The namespace `entry` of task `id`, which a pidfd names, as Linux's
+/// `pidfd_ioctl` finds it: `ESRCH` for a task that is reaped, `EACCES` for
+/// one the caller may not read, whether or not it has ended (9688a4680293
+/// asks this first, which the CI runners' kernel has), and then `ESRCH` for
+/// one that has ended, whose PID and user namespaces go too as its
+/// `nsproxy` is gone. `pid_for_children` is one before its first task too,
+/// which only its link in `/proc` waits for.
+pub(crate) fn namespace_of(
+    c: &Context<'_>,
+    id: u32,
+    entry: crate::namespaces::Entry,
+) -> Result<std::sync::Arc<crate::namespaces::Namespace>, Errno> {
+    const ESRCH: Errno = Errno(3);
+    let path = TaskPath {
+        pid: id,
+        tid: None,
+        entry: TaskEntry::Namespace(entry),
+    };
+    let task = find(c, &path).map_err(|_| ESRCH)?;
+    if !task.may_access(c, false) {
+        return Err(Errno::EACCES);
+    }
+    if !task.holds() {
+        return Err(ESRCH);
+    }
+    Ok(task.view.group.namespaces(task.tid).entry(entry).clone())
+}
+
 /// `net/<file>` of the task, opened with `flags`, of the network its
 /// namespace has then (`get_proc_task_net`); `ENOENT` once it has none, and
 /// `EACCES` to write (`seq_open_net`), which `O_PATH` does not ask.

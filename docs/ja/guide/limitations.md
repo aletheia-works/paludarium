@@ -1201,9 +1201,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `__WALL` や `__WCLONE` を付けても子として見つけません（`ECHILD`）。どちらかを付けると、
     Linux はそのスレッドを子として待ちます。`WNOHANG` では出来事なしを返し、付けなければ
     スレッドがなくなるまで待ちます。
-  - pidfd は、そのタスクの名前空間を開く `PIDFD_GET_*_NAMESPACE` の要求を受け付けません
-    （`ENOTTY`）。Linux の master は、呼んだ側の PID 名前空間が番号を付けるタスクにしか
-    これを許しません（ee8323fdc827。stable カーネル向けの修正です）。`PIDFD_GET_INFO` は
+  - pidfd の `PIDFD_GET_*_NAMESPACE` は、Linux 7.0 を直した点では Linux の master に
+    従います。呼んだ側の PID 名前空間の外のタスクは `EREMOTE` です（ee8323fdc827）。7.0 と
+    x86-64 の CI ランナーのカーネルはその名前空間を開くので、差分テストではこれを
+    比べません。呼んだ側が読めないゾンビは `EACCES` です（9688a4680293）。7.0 は `ESRCH` を
+    返します。dumpable でなかったゾンビも同じです。6b1c66c9（7.2）から、その値はメモリが
+    なくなっても残るためで、これは単体テストで確かめています。PID 名前空間のファイルの `NS_GET_PID_FROM_PIDNS` とその仲間も同じで、どの
+    タスクにもない番号は `ESRCH` です（725ecd80688b）。7.0 は `ENOTTY` を返します。9688a4680293 と
+    725ecd80688b はランナーのカーネルにも入っています。`PIDFD_GET_INFO` は
     Linux 7.0 の 80 バイトの構造体を埋めます。後のカーネルの `coredump_code`
     （`PIDFD_INFO_COREDUMP_CODE`）はなく、その 88 バイトの構造体ではその後ろに移る
     `supported_mask` も 7.0 の位置のままです（701f7f4fbabb）。ダンプしたコア
@@ -1785,9 +1790,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タスクがいなくなると 0 か、その後にその ID を持ったタスクの番号になります。Linux では
   持っていた番号のままです。開いた `/proc/sys/kernel/ns_last_pid` は、開いた者の PID
   名前空間の最後の番号を読み書きします。Linux では、それを読み書きするタスクのものです。
-  名前空間のファイルは、タスクの番号を PID 名前空間のあいだで読み替える `ioctl`
-  （`NS_GET_PID_FROM_PIDNS`、`NS_GET_TGID_FROM_PIDNS`、`NS_GET_PID_IN_PIDNS`、
-  `NS_GET_TGID_IN_PIDNS`）と `NS_GET_ID` を受け取らず（`ENOTTY`）、
+  名前空間のファイルは `NS_GET_ID` を受け取らず（`ENOTTY`）、
   新しい名前空間の番号は、空いた番号を使い回す Linux のものとは違います。
 - **Linux と macOS 以外のホストでマウントしたディレクトリのファイル**：`SEEK_DATA`
   や `SEEK_HOLE` の `lseek` はファイル全体をデータとして扱います。Linux では穴を

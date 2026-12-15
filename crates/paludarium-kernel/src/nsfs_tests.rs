@@ -1,5 +1,5 @@
-//! The requests of a namespace file ([`crate::nsfs`]) through `ioctl`, one
-//! thread going into the namespaces it makes.
+//! The requests of a namespace file ([`crate::nsfs`]) and those of a pidfd
+//! that open one ([`crate::pidfs`]) through `ioctl`.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use paludarium_mmu::{MappingKind, Prot};
@@ -14,14 +14,19 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const FSTAT: u64 = 5;
 const IOCTL: u64 = 16;
+const FORK: u64 = 57;
+const WAIT4: u64 = 61;
 const FCNTL: u64 = 72;
 const SETRESUID: u64 = 117;
+const PRCTL: u64 = 157;
 const MOUNT: u64 = 165;
 const UNSHARE: u64 = 272;
 const PRLIMIT: u64 = 302;
 const SETNS: u64 = 308;
+const PIDFD_OPEN: u64 = 434;
 
 const NEWNS: u64 = 0x2_0000;
+const NEWUTS: u64 = 0x400_0000;
 const NEWUSER: u64 = 0x1000_0000;
 const NEWPID: u64 = 0x2000_0000;
 
@@ -30,16 +35,38 @@ const PARENT: u64 = 0xb702;
 const NSTYPE: u64 = 0xb703;
 const OWNER_UID: u64 = 0xb704;
 const MNTNS_ID: u64 = 0x8008_b705;
+const PID_FROM: u64 = 0x8004_b706;
+const TGID_FROM: u64 = 0x8004_b707;
+const PID_IN: u64 = 0x8004_b708;
+const TGID_IN: u64 = 0x8004_b709;
 const INFO: u64 = 0x8010_b70a;
 const NEXT: u64 = 0x8010_b70b;
 const PREV: u64 = 0x8010_b70c;
 
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
+const ESRCH: i64 = -3;
+const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
 const ENOTTY: i64 = -25;
+const EREMOTE: i64 = -66;
+
+/// The requests that open a namespace of a pidfd's task, by its entry in
+/// `/proc/<pid>/ns`.
+const OF_TASK: [(&str, u64); 10] = [
+    ("cgroup", 0xff01),
+    ("ipc", 0xff02),
+    ("mnt", 0xff03),
+    ("net", 0xff04),
+    ("pid", 0xff05),
+    ("pid_for_children", 0xff06),
+    ("time", 0xff07),
+    ("time_for_children", 0xff08),
+    ("user", 0xff09),
+    ("uts", 0xff0a),
+];
 
 struct Env {
     k: Box<Kernel>,
@@ -99,10 +126,48 @@ impl Env {
     }
     /// A descriptor of the thread's namespace `kind`.
     fn own(&mut self, kind: &str) -> u64 {
-        self.put(DATA, format!("/proc/self/ns/{kind}\0").as_bytes());
+        self.of("self", kind)
+    }
+    /// A descriptor of namespace `kind` of the task `who` in `/proc`.
+    fn of(&mut self, who: &str, kind: &str) -> u64 {
+        self.put(DATA, format!("/proc/{who}/ns/{kind}\0").as_bytes());
         let fd = self.call(OPEN, [DATA, 0, 0, 0]);
         assert!(fd >= 0, "{kind}: {fd}");
         fd as u64
+    }
+    /// A child, and the number the caller's PID namespace gives it.
+    fn fork(&mut self) -> (Env, u64) {
+        let number = self.call(FORK, [0; 4]);
+        assert!(number > 0, "{number}");
+        let (mut k, t) = self.k.take_child().unwrap();
+        let m = k.take_spawn_memory().unwrap();
+        (Env { k, t, m }, number as u64)
+    }
+    /// Ends the process, which its parent then waits for.
+    fn exit(&mut self) {
+        self.k.finish_thread(&self.t, &self.m);
+        self.k
+            .complete_process(paludarium_types::ExitStatus::Exited(0));
+    }
+    fn reap(&mut self, child: u64) {
+        assert_eq!(self.call(WAIT4, [child, 0, 0, 0]), child as i64);
+    }
+    /// A request whose argument is the number `arg`.
+    fn asks(&mut self, fd: u64, request: u64, arg: i64) -> i64 {
+        self.call(IOCTL, [fd, request, arg as u64, 0])
+    }
+    /// The inode of the namespace that `request` opens of a pidfd's task.
+    fn opens(&mut self, pidfd: u64, request: u64) -> Result<u64, i64> {
+        let got = self.asks(pidfd, request, 0);
+        if got < 0 {
+            return Err(got);
+        }
+        // Close-on-exec, and open for reading.
+        assert_eq!(self.call(FCNTL, [got as u64, 1, 0, 0]), 1);
+        assert_eq!(self.call(FCNTL, [got as u64, 3, 0, 0]) & 3, 0);
+        let inode = self.inode(got as u64);
+        self.ok(CLOSE, [got as u64, 0, 0, 0]);
+        Ok(inode)
     }
     fn ioctl(&mut self, fd: u64, request: u64) -> i64 {
         self.call(IOCTL, [fd, request, ARG, 0])
@@ -230,7 +295,7 @@ fn a_mount_namespace_tells_its_id_and_mounts() {
     assert_eq!(e.ioctl(first, 0x800f_b70a), ENOTTY);
     assert_eq!(e.ioctl(first, 0xc010_b70a), ENOTTY);
     assert_eq!(e.ioctl(first, 0x8008_b70d), ENOTTY);
-    assert_eq!(e.ioctl(first, 0x8004_b706), ENOTTY);
+    assert_eq!(e.ioctl(first, 0x8008_b706), ENOTTY);
 
     e.ok(UNSHARE, [NEWNS, 0, 0, 0]);
     let second = e.own("mnt");
@@ -284,4 +349,150 @@ fn mount_namespaces_lead_to_their_neighbours_by_id() {
     assert_eq!(e.gives(first, NEXT), Err(EPERM));
     assert_eq!(e.gives(free, PREV), Err(EPERM));
     assert_eq!(e.info(first).1, 8);
+}
+
+#[test]
+fn a_pid_namespace_turns_numbers_of_its_tasks_to_and_from_the_caller_s() {
+    let mut e = Env::new();
+    let (first, uts) = (e.own("pid"), e.own("uts"));
+    for request in [PID_FROM, TGID_FROM, PID_IN, TGID_IN] {
+        assert_eq!(e.asks(uts, request, 1), EINVAL);
+        // In the caller's own namespace a number stays as it is.
+        assert_eq!(e.asks(first, request, 1), 1);
+        for none in [0, -1, 2, 1 << 30] {
+            assert_eq!(e.asks(first, request, none), ESRCH, "{request:#x} {none}");
+        }
+    }
+    e.ok(UNSHARE, [NEWPID, 0, 0, 0]);
+    let (mut init, init_id) = e.fork();
+    let (mut child, number) = init.fork();
+    assert_eq!(number, 2);
+    let child_id = i64::from(child.t.tid);
+    let inner = e.of(&init_id.to_string(), "pid");
+    for (from, into) in [(PID_FROM, PID_IN), (TGID_FROM, TGID_IN)] {
+        for (inside, outside) in [(1, init_id as i64), (2, child_id)] {
+            assert_eq!(e.asks(inner, from, inside), outside);
+            assert_eq!(e.asks(inner, into, outside), inside);
+            // The argument is an `int`.
+            assert_eq!(e.asks(inner, from, inside | 1 << 32), outside);
+        }
+        // The caller is not in the inner namespace.
+        assert_eq!(e.asks(inner, into, 1), ESRCH);
+        assert_eq!(e.asks(inner, from, 3), ESRCH);
+        // Nor is it seen from there, by the descriptor of the outer one.
+        assert_eq!(init.asks(first, from, 1), ESRCH);
+        assert_eq!(init.asks(first, from, child_id), 2);
+        assert_eq!(init.asks(first, into, 2), child_id);
+    }
+    // A zombie has its number until it is reaped.
+    child.exit();
+    assert_eq!(e.asks(inner, TGID_FROM, 2), child_id);
+    init.reap(2);
+    assert_eq!(e.asks(inner, PID_FROM, 2), ESRCH);
+    assert_eq!(e.asks(inner, PID_IN, child_id), ESRCH);
+}
+
+#[test]
+fn a_pidfd_opens_the_namespaces_of_its_task() {
+    let mut e = Env::new();
+    let (mut child, id) = e.fork();
+    child.ok(UNSHARE, [NEWUTS, 0, 0, 0]);
+    let pidfd = e.call(PIDFD_OPEN, [id, 0, 0, 0]) as u64;
+    for (kind, request) in OF_TASK {
+        let link = e.of(&id.to_string(), kind);
+        let want = e.inode(link);
+        e.ok(CLOSE, [link, 0, 0, 0]);
+        assert_eq!(e.opens(pidfd, request), Ok(want), "{kind}");
+        assert_eq!(e.asks(pidfd, request, 1), EINVAL, "{kind}");
+        let own = e.own(kind);
+        assert_eq!(e.inode(own) == want, kind != "uts", "{kind}");
+        // A namespace's file takes none of them.
+        assert_eq!(e.asks(own, request, 0), ENOTTY, "{kind}");
+        e.ok(CLOSE, [own, 0, 0, 0]);
+    }
+    for request in [0xff00, 0xff0c, 0x8004_ff01] {
+        assert_eq!(e.asks(pidfd, request, 0), ENOTTY);
+    }
+    // The PID namespace of its children before the first of them, which the
+    // link in /proc does not lead to yet.
+    let before = e.opens(pidfd, 0xff06);
+    child.ok(UNSHARE, [NEWPID, 0, 0, 0]);
+    e.put(DATA, format!("/proc/{id}/ns/pid_for_children\0").as_bytes());
+    assert_eq!(e.call(OPEN, [DATA, 0, 0, 0]), ENOENT);
+    let after = e.opens(pidfd, 0xff06);
+    assert!(after.is_ok() && after != before);
+
+    // A zombie has none, its PID and user ones neither, and one reaped is
+    // not there, whatever the argument.
+    child.exit();
+    for (kind, request) in OF_TASK {
+        assert_eq!(e.opens(pidfd, request), Err(ESRCH), "{kind}");
+        assert_eq!(e.asks(pidfd, request, 1), EINVAL, "{kind}");
+    }
+    e.reap(id);
+    assert_eq!(e.asks(pidfd, 0xff0a, 0), ESRCH);
+    assert_eq!(e.asks(pidfd, 0xff0a, 1), ESRCH);
+}
+
+#[test]
+fn a_pidfd_opens_namespaces_for_one_who_may_read_its_task() {
+    let mut e = Env::new();
+    let (mut root, root_id) = e.fork();
+    let (mut other, other_id) = e.fork();
+    other.ok(SETRESUID, [1000, 1000, 1000, 0]);
+    e.ok(SETRESUID, [1000, 1000, 1000, 0]);
+    let own = e.call(PIDFD_OPEN, [1, 0, 0, 0]) as u64;
+    let root_fd = e.call(PIDFD_OPEN, [root_id, 0, 0, 0]) as u64;
+    let other_fd = e.call(PIDFD_OPEN, [other_id, 0, 0, 0]) as u64;
+    // Its own process always, though a change of IDs left it undumpable.
+    assert!(e.opens(own, 0xff0a).is_ok());
+    assert_eq!(e.opens(root_fd, 0xff0a), Err(EACCES));
+    assert_eq!(e.asks(root_fd, 0xff0a, 1), EINVAL);
+    // One of the same IDs if it is dumpable (`PR_SET_DUMPABLE`).
+    assert_eq!(e.opens(other_fd, 0xff0a), Err(EACCES));
+    other.ok(PRCTL, [4, 1, 0, 0]);
+    assert!(e.opens(other_fd, 0xff0a).is_ok());
+    other.ok(PRCTL, [4, 0, 0, 0]);
+    assert_eq!(e.opens(other_fd, 0xff0a), Err(EACCES));
+    // Who may read a zombie is asked before whether it has any left. That it
+    // was not dumpable outlives its memory, as since Linux's 6b1c66c9
+    // (7.2); the differential test leaves that one out.
+    let (mut open, open_id) = e.fork();
+    open.ok(PRCTL, [4, 1, 0, 0]);
+    let open_fd = e.call(PIDFD_OPEN, [open_id, 0, 0, 0]) as u64;
+    root.exit();
+    other.exit();
+    open.exit();
+    assert_eq!(e.opens(root_fd, 0xff0a), Err(EACCES));
+    assert_eq!(e.opens(other_fd, 0xff0a), Err(EACCES));
+    assert_eq!(e.opens(open_fd, 0xff0a), Err(ESRCH));
+    e.reap(root_id);
+    assert_eq!(e.opens(root_fd, 0xff0a), Err(ESRCH));
+}
+
+#[test]
+fn a_pidfd_opens_no_namespace_of_a_task_outside_the_caller_s_pid_namespace() {
+    let mut e = Env::new();
+    let outer = e.call(PIDFD_OPEN, [1, 0, 0, 0]) as u64;
+    let (mut sibling, sibling_id) = e.fork();
+    let gone = e.call(PIDFD_OPEN, [sibling_id, 0, 0, 0]) as u64;
+    e.ok(UNSHARE, [NEWPID, 0, 0, 0]);
+    let (mut init, init_id) = e.fork();
+    let own = init.call(PIDFD_OPEN, [1, 0, 0, 0]) as u64;
+    let inner = e.call(PIDFD_OPEN, [init_id, 0, 0, 0]) as u64;
+    for (kind, request) in OF_TASK {
+        // The argument is asked before, and who may read the task after.
+        assert_eq!(init.opens(outer, request), Err(EREMOTE), "{kind}");
+        assert_eq!(init.asks(outer, request, 1), EINVAL, "{kind}");
+        assert!(init.opens(own, request).is_ok(), "{kind}");
+        // From above, a task further down is seen.
+        assert!(e.opens(inner, request).is_ok(), "{kind}");
+    }
+    sibling.exit();
+    assert_eq!(init.opens(gone, 0xff0a), Err(EREMOTE));
+    init.ok(SETRESUID, [1000, 1000, 1000, 0]);
+    assert_eq!(init.opens(outer, 0xff0a), Err(EREMOTE));
+    // One that is reaped is not there, wherever it was.
+    e.reap(sibling_id);
+    assert_eq!(init.opens(gone, 0xff0a), Err(ESRCH));
 }

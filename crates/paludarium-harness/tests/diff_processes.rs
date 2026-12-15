@@ -1132,6 +1132,8 @@ mod linux {
         processes_pidfd_fdinfo => ("pidfd-fdinfo", "process"),
         processes_pidfd_getfd => ("pidfd-getfd", "process"),
         processes_pidfd_info => ("pidfd-info", "process"),
+        // Makes namespaces, and its checks depend on CAP_SYS_PTRACE.
+        processes_pidfd_namespaces => ("pidfd-namespaces", "process", root),
         processes_pio => ("pio", "process"),
         processes_pipe_async => ("pipe-async", "process"),
         processes_pipe_packets => ("pipe-packets", "process"),

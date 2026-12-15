@@ -1522,10 +1522,17 @@ still follow 7.0 and are moving to master
     `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
     child: with `WNOHANG` it reports no event, and without, it waits until
     the thread is gone.
-  - A pidfd takes none of the `PIDFD_GET_*_NAMESPACE` requests that open a
-    namespace of its task (`ENOTTY`). Linux's master lets them reach only a
-    task the caller's PID namespace numbers (ee8323fdc827, a fix for stable
-    kernels). `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
+  - A pidfd's `PIDFD_GET_*_NAMESPACE` requests follow Linux's master where
+    it fixed Linux 7.0: a task outside the caller's PID namespace is
+    `EREMOTE` (ee8323fdc827), where 7.0 and the kernel of the x86-64 CI
+    runners open its namespaces, so the differential tests leave this out;
+    and a zombie the caller may not read is `EACCES` (9688a4680293), where
+    7.0 gives `ESRCH`. A zombie that was not dumpable is `EACCES` too, as
+    the flag outlives its memory since 6b1c66c9 (7.2); only a unit test
+    covers that. A PID namespace file's `NS_GET_PID_FROM_PIDNS` and its kin
+    follow master too: a number no task has is `ESRCH` (725ecd80688b),
+    where 7.0 gives `ENOTTY`. The runners' kernel has 9688a4680293 and
+    725ecd80688b. `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
     `coredump_code` (`PIDFD_INFO_COREDUMP_CODE`) of later kernels, whose
     88-byte struct moves `supported_mask` after it (701f7f4fbabb). It never
     reports a dumped core (`PIDFD_COREDUMPED`, `coredump_signal`), which
@@ -2222,11 +2229,8 @@ still follow 7.0 and are moving to master
   that has its ID since, where Linux still shows the number it had. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
-  writes it. A namespace file has none of the `ioctl` requests that turn a
-  task's number between PID namespaces (`NS_GET_PID_FROM_PIDNS`,
-  `NS_GET_TGID_FROM_PIDNS`, `NS_GET_PID_IN_PIDNS` and
-  `NS_GET_TGID_IN_PIDNS`) nor `NS_GET_ID` (`ENOTTY`), and the numbers of
-  new namespaces are not Linux's, which reuses freed ones.
+  writes it. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
+  numbers of new namespaces are not Linux's, which reuses freed ones.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

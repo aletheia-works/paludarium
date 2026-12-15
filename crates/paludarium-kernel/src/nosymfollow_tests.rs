@@ -53,10 +53,10 @@ const EINVAL: i64 = -22;
 const ELOOP: i64 = -40;
 const EOPNOTSUPP: i64 = -95;
 
-struct Env {
-    k: Box<Kernel>,
-    t: Thread,
-    m: Arc<AddressSpace>,
+pub(super) struct Env {
+    pub(super) k: Box<Kernel>,
+    pub(super) t: Thread,
+    pub(super) m: Arc<AddressSpace>,
 }
 
 impl Env {
@@ -64,7 +64,7 @@ impl Env {
     /// links `l` to `f`, `ld` to `d`, `none` to a name that is not there
     /// and `proc` to `/proc/self`, and a tmpfs on `in` with a link of its
     /// own; `/tmp/out` leads to `/tmp/m/f`.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let k = Box::new(Kernel::new(Arc::new(
             paludarium_host::testing::RecordingHost::new(),
         )));
@@ -103,13 +103,13 @@ impl Env {
         e
     }
     /// The same, with `/tmp/m` remounted `nosymfollow` (`MS_BIND` too).
-    fn flagged() -> Self {
+    pub(super) fn flagged() -> Self {
         let mut e = Self::new();
         assert_eq!(e.mount("/tmp/m", MS_REMOUNT | MS_BIND | NOSYMFOLLOW), 0);
         e
     }
     /// A call's result, or `-errno`.
-    fn call(&mut self, n: u64, a: [u64; 5]) -> i64 {
+    pub(super) fn call(&mut self, n: u64, a: [u64; 5]) -> i64 {
         let t = &mut self.t;
         t.cpu.gpr[reg::RAX] = n;
         t.cpu.gpr[reg::RDI] = a[0];
@@ -123,7 +123,7 @@ impl Env {
         t.cpu.gpr[reg::RAX] as i64
     }
     /// `text` at `slot`, 0 after it.
-    fn put(&self, slot: u64, text: &str) -> u64 {
+    pub(super) fn put(&self, slot: u64, text: &str) -> u64 {
         let at = DATA + slot * 0x100;
         self.m
             .write(GuestAddr(at), &[text.as_bytes(), &[0]].concat())
@@ -131,15 +131,15 @@ impl Env {
         at
     }
     /// Call `n` of `path`, then `rest`.
-    fn on(&mut self, n: u64, path: &str, rest: [u64; 2]) -> i64 {
+    pub(super) fn on(&mut self, n: u64, path: &str, rest: [u64; 2]) -> i64 {
         let path = self.put(0, path);
         self.call(n, [path, rest[0], rest[1], 0, 0])
     }
-    fn two(&mut self, n: u64, a: &str, b: &str) -> i64 {
+    pub(super) fn two(&mut self, n: u64, a: &str, b: &str) -> i64 {
         let (a, b) = (self.put(0, a), self.put(1, b));
         self.call(n, [a, b, 0, 0, 0])
     }
-    fn open(&mut self, path: &str, flags: u64) -> i64 {
+    pub(super) fn open(&mut self, path: &str, flags: u64) -> i64 {
         let fd = self.on(OPEN, path, [flags, 0o644]);
         if fd >= 0 {
             self.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
@@ -147,21 +147,21 @@ impl Env {
         }
         fd
     }
-    fn make(&mut self, path: &str) {
+    pub(super) fn make(&mut self, path: &str) {
         assert_eq!(self.open(path, 0o101), 0, "{path}");
     }
-    fn stat(&mut self, path: &str) -> i64 {
+    pub(super) fn stat(&mut self, path: &str) -> i64 {
         self.on(STAT, path, [DATA + 0x4000, 0])
     }
-    fn mount(&mut self, at: &str, flags: u64) -> i64 {
+    pub(super) fn mount(&mut self, at: &str, flags: u64) -> i64 {
         let (none, at, kind) = (self.put(0, "none"), self.put(1, at), self.put(2, "tmpfs"));
         self.call(MOUNT, [none, at, kind, flags, 0])
     }
-    fn bind(&mut self, from: &str, at: &str) -> i64 {
+    pub(super) fn bind(&mut self, from: &str, at: &str) -> i64 {
         let (from, at) = (self.put(0, from), self.put(1, at));
         self.call(MOUNT, [from, at, 0, MS_BIND, 0])
     }
-    fn setattr(&mut self, at: &str, flags: u64, set: u64, clear: u64) -> i64 {
+    pub(super) fn setattr(&mut self, at: &str, flags: u64, set: u64, clear: u64) -> i64 {
         let at = self.put(0, at);
         for (i, word) in [set, clear, 0, 0].into_iter().enumerate() {
             let place = GuestAddr(DATA + 0x5000 + i as u64 * 8);
@@ -169,7 +169,7 @@ impl Env {
         }
         self.call(MOUNT_SETATTR, [FDCWD, at, flags, DATA + 0x5000, 32])
     }
-    fn openat2(&mut self, path: &str, flags: u64, resolve: u64) -> i64 {
+    pub(super) fn openat2(&mut self, path: &str, flags: u64, resolve: u64) -> i64 {
         let path = self.put(0, path);
         for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
             let place = GuestAddr(DATA + 0x5000 + i as u64 * 8);
@@ -179,7 +179,7 @@ impl Env {
         fd.min(0)
     }
     /// `bind` or `connect` of a new datagram socket to `path`.
-    fn socket(&mut self, n: u64, path: &str) -> i64 {
+    pub(super) fn socket(&mut self, n: u64, path: &str) -> i64 {
         let fd = self.call(SOCKET, [1, 2, 0, 0, 0]);
         assert!(fd >= 0);
         let mut address = vec![1, 0];

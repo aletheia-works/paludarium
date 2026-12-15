@@ -725,6 +725,22 @@ kernel.
   writes such a core only to an absolute path or a pipe, and `core` is
   neither.
 
+- `/proc/sys/fs/protected_hardlinks` (0 or 1), `protected_fifos` and
+  `protected_regular` (0 to 2) are the machine's, root's files of mode 0644
+  that take an `int` (`proc_dointvec_minmax`, `EINVAL` otherwise), 0 at
+  first, the kernel's default. With `protected_hardlinks` 1, `link` of
+  another user's file is `EPERM` without `CAP_FOWNER`, but for a regular file
+  the caller may read and write that has no set-user-ID bit, nor the
+  set-group-ID bit with its group's execute bit, as Linux's `may_linkat` has
+  it: after the new name is found free, before its directory's write
+  permission. An open with `O_CREAT` (not `O_EXCL`) of a FIFO or a regular
+  file that is there, in a sticky directory others may write, is `EACCES`
+  with the file's sysctl 1 when neither the opener nor the directory's owner
+  owns it, and with 2 also where only the directory's group may write, as
+  Linux's `may_create_in_sticky` has it; a device or a socket is refused so
+  with any value, 0 as well, where others may write. No capability, not even
+  root's, opens it.
+
 - `/proc/sys/fs/pipe-user-pages-soft` (16384 at first) and
   `/proc/sys/fs/pipe-user-pages-hard` (0, no limit) are the machine's,
   root's files of mode 0644 that take an `unsigned long`
@@ -5872,7 +5888,10 @@ kernel.
   `proc_doulongvec_minmax` reads and writes them: a write takes no `-`
   (`EINVAL`) and otherwise reads as the files of `/proc/sys/fs/mqueue` do.
   `/proc/sys/fs` lists only these, `dir-notify-enable`, `fanotify`,
-  `inotify`, `mqueue`, `lease-break-time` and `leases-enable`.
+  `inotify`, `lease-break-time`, `leases-enable`, `mqueue`, `nr_open`,
+  `pipe-max-size`, `pipe-user-pages-hard`, `pipe-user-pages-soft`,
+  `protected_fifos`, `protected_hardlinks`, `protected_regular` and
+  `suid_dumpable`.
 
 - `/proc/sys/fs/inotify` has the machine's inotify limits, root's regular
   files of mode 0644 that only root (user ID 0 outside any user namespace)
@@ -6016,7 +6035,8 @@ kernel.
   waits of that VMA's part and its pages' write protection first, as
   `userfaultfd_unregister` does. Such a change that splits memory
   that may not be split (a perf event's ring buffer, the vDSO) is `EINVAL`
-  only when the split has room, as `split_vma` asks for that first. `overcommit_memory` is the machine's, 0 at first, root's
+  only when the split has room, as `split_vma` asks for that first.
+  `overcommit_memory` is the machine's, 0 at first, root's
   of mode 0644, and takes 0 to 2 (`proc_dointvec_minmax`, else `EINVAL`),
   which it reads back; at 2 (`OVERCOMMIT_NEVER`) `MAP_NORESERVE` no longer
   takes a mapping out of the charge (`VmFlags` shows `ac`, not `nr`), as

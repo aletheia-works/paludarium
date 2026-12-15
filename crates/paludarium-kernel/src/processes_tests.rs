@@ -6418,6 +6418,178 @@ mod shm {
         );
     }
 
+    /// `fs.protected_hardlinks`, `fs.protected_fifos` and
+    /// `fs.protected_regular`, as `fs/namei.c` has them: 0 at first, up to
+    /// 1, 2 and 2, root's alone to write.
+    #[test]
+    fn the_protected_sysctls_take_their_range_from_root() {
+        let (mut k, mut t, m) = setup();
+        for (name, most) in [
+            ("protected_hardlinks", 1),
+            ("protected_fifos", 2),
+            ("protected_regular", 2),
+        ] {
+            let (path, name) = (format!("/proc/sys/fs/{name}"), format!("../fs/{name}"));
+            assert_eq!(read_proc(&mut k, &mut t, &m, &path), "0\n");
+            for bad in [(most + 1).to_string(), "-1".into(), "x".into()] {
+                assert_eq!(
+                    write_kernel(&mut k, &mut t, &m, &name, bad.as_bytes()),
+                    e(Errno::EINVAL),
+                    "{name} {bad}"
+                );
+            }
+            for value in (0..=most).rev() {
+                let text = format!("{value}\n");
+                assert_eq!(write_kernel(&mut k, &mut t, &m, &name, text.as_bytes()), 2);
+                assert_eq!(read_proc(&mut k, &mut t, &m, &path), text);
+            }
+        }
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 117, [1000, 1000, 1000, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "../fs/protected_fifos", b"0"),
+            e(Errno::EACCES)
+        );
+    }
+
+    /// The opens and links those sysctls check, of files of user 2000 in
+    /// sticky directories of root's, `/dev/shm` among them, by root and by
+    /// user 1000. With all of them 0, as at first, only the socket and the
+    /// device are refused.
+    #[test]
+    fn the_protected_sysctls_check_opens_and_links_of_others_files() {
+        const PATH: u64 = DATA + 0x100;
+        const NEW: u64 = DATA + 0x200;
+        const CREAT: u64 = 0o100;
+        const RDWR_NONBLOCK: u64 = 0o4002;
+        let (mut k, mut t, m) = setup();
+        let at = |m: &AddressSpace, addr: u64, path: &str| {
+            m.write(GuestAddr(addr), format!("{path}\0").as_bytes())
+                .unwrap();
+        };
+        // Each is of the group 0, which user 1000 keeps, and holds nodes of
+        // user 2000.
+        for (dir, mode) in [
+            ("/others", 0o1777),
+            ("/group", 0o1770),
+            ("/dev/shm", 0o1777),
+        ] {
+            at(&m, PATH, dir);
+            if dir != "/dev/shm" {
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 83, [PATH, 0o700, 0, 0, 0, 0]),
+                    0
+                );
+                assert_eq!(syscall(&mut k, &mut t, &m, 92, [PATH, 0, 0, 0, 0, 0]), 0);
+                assert_eq!(syscall(&mut k, &mut t, &m, 90, [PATH, mode, 0, 0, 0, 0]), 0);
+            }
+            for (name, kind) in [
+                ("regular", 0o100000),
+                ("fifo", 0o010000),
+                ("socket", 0o140000),
+            ] {
+                at(&m, PATH, &format!("{dir}/{name}"));
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 133, [PATH, kind | 0o600, 0, 0, 0, 0]),
+                    0,
+                    "{dir}/{name}"
+                );
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 90, [PATH, 0o666, 0, 0, 0, 0]),
+                    0
+                );
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 94, [PATH, 2000, 2000, 0, 0, 0]),
+                    0
+                );
+            }
+        }
+        let (mut user, mut ut, um) = fork(&mut k, &mut t, &m);
+        assert_eq!(
+            syscall(&mut user, &mut ut, &um, 117, [1000, 1000, 1000, 0, 0, 0]),
+            0
+        );
+        let eacces = e(Errno::EACCES);
+        let mut made = 0;
+        for level in 0..=2u64 {
+            for (name, most) in [("hardlinks", 1), ("fifos", 2), ("regular", 2)] {
+                let name = format!("../fs/protected_{name}");
+                let value = level.min(most).to_string();
+                assert_eq!(write_kernel(&mut k, &mut t, &m, &name, value.as_bytes()), 1);
+            }
+            let mut check = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, root: bool| {
+                for dir in ["/others", "/group", "/dev/shm"] {
+                    for name in ["regular", "fifo"] {
+                        let path = format!("{dir}/{name}");
+                        at(m, PATH, &path);
+                        let mut open = |flags: u64| {
+                            let fd = syscall(k, t, m, 2, [PATH, flags, 0o600, 0, 0, 0]);
+                            if fd < 1024 {
+                                assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+                                0
+                            } else {
+                                fd
+                            }
+                        };
+                        let case = format!("{path} {level} root={root}");
+                        let refused = level >= if dir == "/group" { 2 } else { 1 };
+                        assert_eq!(
+                            open(CREAT | RDWR_NONBLOCK),
+                            if refused { eacces } else { 0 },
+                            "{case}"
+                        );
+                        // Without O_CREAT, and with O_EXCL, nothing changes.
+                        assert_eq!(open(RDWR_NONBLOCK), 0, "{case}");
+                        assert_eq!(
+                            open(CREAT | 0o200 | RDWR_NONBLOCK),
+                            e(Errno::EEXIST),
+                            "{case}"
+                        );
+                    }
+                    // A socket, which no open opens (ENXIO), at every level.
+                    at(m, PATH, &format!("{dir}/socket"));
+                    let mut open = |flags: u64| syscall(k, t, m, 2, [PATH, flags, 0o600, 0, 0, 0]);
+                    let enxio = e(Errno(6));
+                    assert_eq!(
+                        open(CREAT | RDWR_NONBLOCK),
+                        if dir == "/group" { enxio } else { eacces },
+                        "{dir} {level} root={root}"
+                    );
+                    assert_eq!(open(RDWR_NONBLOCK), enxio, "{dir} {level} root={root}");
+                    // Links: a regular file all may read and write is safe,
+                    // a FIFO is not.
+                    for name in ["regular", "fifo"] {
+                        made += 1;
+                        at(m, PATH, &format!("{dir}/{name}"));
+                        at(m, NEW, &format!("{dir}/link{made}"));
+                        let refused = name == "fifo" && level >= 1 && !root;
+                        assert_eq!(
+                            syscall(k, t, m, 86, [PATH, NEW, 0, 0, 0, 0]),
+                            if refused { e(Errno::EPERM) } else { 0 },
+                            "{dir}/{name} {level} root={root}"
+                        );
+                    }
+                    // A name in use and a directory not there come first.
+                    at(m, PATH, &format!("{dir}/fifo"));
+                    at(m, NEW, &format!("{dir}/regular"));
+                    assert_eq!(
+                        syscall(k, t, m, 86, [PATH, NEW, 0, 0, 0, 0]),
+                        e(Errno::EEXIST)
+                    );
+                    at(m, NEW, &format!("{dir}/none/link"));
+                    assert_eq!(
+                        syscall(k, t, m, 86, [PATH, NEW, 0, 0, 0, 0]),
+                        e(Errno::ENOENT)
+                    );
+                }
+            };
+            check(&mut k, &mut t, &m, true);
+            check(&mut user, &mut ut, &um, false);
+        }
+    }
+
     /// `fs.suid_dumpable`, as `fs/exec.c` has it: 0 at first, 0 to 2. A
     /// change of IDs leaves the process as dumpable as it says, which
     /// PR_GET_DUMPABLE shows; PR_SET_DUMPABLE takes only 0 and 1.

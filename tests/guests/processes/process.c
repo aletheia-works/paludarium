@@ -37317,6 +37317,209 @@ static int sysctl_limits_case(void) {
     return 0;
 }
 
+/* An open of `path` with `flags`, closed again: 0 or -errno. */
+static int pn_open(const char *path, int flags) {
+    int fd = open(path, flags | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    close(fd);
+    return 0;
+}
+
+/* Makes `path`, of type and mode `mode`, owned by `uid`. */
+static void pn_make(const char *path, mode_t mode, uid_t uid) {
+    unlink(path);
+    if (mknod(path, (mode & S_IFMT) | 0600, 0) || chown(path, uid, uid) || chmod(path, mode & 07777)) {
+        printf("make %s: errno=%d\n", path, errno);
+        fflush(stdout);
+        _exit(71);
+    }
+}
+
+/* The opens, as root or as nobody: what O_CREAT gives for a file that is
+   there, in a sticky directory others may write, in one only its group may
+   write, and in one that is not sticky. `level` is the sysctl's value, which
+   each row shows, as it decides what is refused. A socket has none and is
+   refused whatever they are, as a device is, which the emulator makes none
+   of. */
+static void pn_opens(const char *who, int nobody, int fifos, int regular) {
+    const struct {
+        const char *name;
+        int level;
+    } kinds[] = {{"regular", regular}, {"fifo", fifos}, {"socket", -1}};
+    const char *dirs[] = {"others", "group", "plain"};
+    for (int k = 0; k < 3; k++) {
+        for (int d = 0; d < 3; d++) {
+            char path[64];
+            snprintf(path, sizeof path, "%s/%s", dirs[d], kinds[k].name);
+            int creat = pn_open(path, O_RDWR | O_CREAT);
+            int plain = pn_open(path, O_RDWR);
+            int excl = pn_open(path, O_RDWR | O_CREAT | O_EXCL);
+            if (kinds[k].level < 0)
+                printf("%s %s: O_CREAT=%d without=%d O_EXCL=%d\n", who, path, creat, plain, excl);
+            else
+                printf("%s %s, protected=%d: O_CREAT=%d without=%d O_EXCL=%d\n", who, path, kinds[k].level, creat,
+                       plain, excl);
+        }
+    }
+    /* The opener's own, and the directory owner's. */
+    const char *own = nobody ? "others/nobody-regular" : "others/root-regular";
+    const char *own_fifo = nobody ? "others/nobody-fifo" : "others/root-fifo";
+    int mine = pn_open(own, O_RDWR | O_CREAT);
+    int mine_fifo = pn_open(own_fifo, O_RDWR | O_CREAT);
+    int roots = pn_open("others/root-regular", O_RDWR | O_CREAT);
+    int roots_fifo = pn_open("others/root-fifo", O_RDWR | O_CREAT);
+    printf("%s own: regular=%d fifo=%d\n", who, mine, mine_fifo);
+    printf("%s directory owner's: regular=%d fifo=%d\n", who, roots, roots_fifo);
+    /* Refused before it is truncated. */
+    struct stat st = {0};
+    int truncated = pn_open("others/text", O_WRONLY | O_CREAT | O_TRUNC);
+    stat("others/text", &st);
+    printf("%s others/text, protected=%d: O_TRUNC=%d size=%lld\n", who, regular, truncated, (long long)st.st_size);
+    /* /dev/shm, a sticky directory of its own. */
+    char shm[64];
+    snprintf(shm, sizeof shm, "/dev/shm/protected-%d", (int)getppid());
+    int shared = pn_open(shm, O_RDWR | O_CREAT);
+    printf("%s /dev/shm, protected=%d: O_CREAT=%d\n", who, regular, shared);
+}
+
+/* The links, as root or as nobody, of files of another user in a directory
+   that is not sticky. */
+static void pn_links(const char *who, int hardlinks) {
+    const char *names[] = {"safe",  "read-only",  "write-only",   "set-user-id", "set-group-id", "set-group-id-run",
+                           "fifo", "socket", "symlink"};
+    for (int i = 0; i < 9; i++) {
+        char from[64], to[64];
+        snprintf(from, sizeof from, "links/%s", names[i]);
+        snprintf(to, sizeof to, "links/%s-of-%s", names[i], who);
+        int made = link(from, to) ? -errno : 0;
+        printf("%s links %s, protected=%d: %d\n", who, names[i], hardlinks, made);
+    }
+    /* A name in use and a directory not there come first; one the linker
+       may not write comes after. */
+    int used = link("links/read-only", "links/fifo") ? -errno : 0;
+    int missing = link("links/read-only", "links/none/new") ? -errno : 0;
+    printf("%s links to a name in use=%d, in no directory=%d\n", who, used, missing);
+    /* And before another mount, /dev/shm's. */
+    char shm[64];
+    snprintf(shm, sizeof shm, "/dev/shm/protected-%d", (int)getppid());
+    int used_there = link("links/read-only", shm) ? -errno : 0;
+    snprintf(shm, sizeof shm, "/dev/shm/protected-%d-new", (int)getppid());
+    int new_there = link("links/read-only", shm) ? -errno : 0;
+    printf("%s links to another mount: in use=%d new=%d\n", who, used_there, new_there);
+    char to[64];
+    snprintf(to, sizeof to, "closed/read-only-of-%s", who);
+    int closed = link("links/read-only", to) ? -errno : 0;
+    snprintf(to, sizeof to, "closed/safe-of-%s", who);
+    int closed_safe = link("links/safe", to) ? -errno : 0;
+    printf("%s links into a closed directory, protected=%d: read-only=%d safe=%d\n", who, hardlinks, closed,
+           closed_safe);
+}
+
+/* The protected-names case: fs.protected_hardlinks, fs.protected_fifos and
+   fs.protected_regular. They are the whole machine's, so Linux's side only
+   reads them. The emulator's are 0 at first: there the test gives Linux's
+   values as a further argument, "<hardlinks> <fifos> <regular>", which are
+   written before anything shows, so that both sides run with the same
+   ones. No symbolic link in a sticky directory is followed, as
+   fs.protected_symlinks would count too. */
+static int protected_names_case(const char *values) {
+    const char *files[] = {"/proc/sys/fs/protected_hardlinks", "/proc/sys/fs/protected_fifos",
+                           "/proc/sys/fs/protected_regular"};
+    int set[3] = {0};
+    if (values) {
+        if (sscanf(values, "%d %d %d", &set[0], &set[1], &set[2]) != 3) return 72;
+        for (int i = 0; i < 3; i++) {
+            char text[16];
+            int length = snprintf(text, sizeof text, "%d\n", set[i]);
+            int fd = open(files[i], O_WRONLY | O_CLOEXEC);
+            if (fd < 0 || write(fd, text, (size_t)length) != length) return 73;
+            close(fd);
+        }
+    }
+    long long now[3] = {-1, -1, -1};
+    for (int i = 0; i < 3; i++) {
+        char buf[64];
+        struct stat st = {0};
+        int formed = sl_number(files[i], buf, sizeof buf, &now[i]);
+        int r = stat(files[i], &st);
+        printf("%s: formed=%d value=%lld\n", files[i], formed, now[i]);
+        printf("%s: stat=%d mode=%o uid=%u\n", files[i], r, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid);
+    }
+    char base[] = "/tmp/protected-names-XXXXXX";
+    if (!mkdtemp(base) || chmod(base, 0755) || chdir(base)) return 74;
+    umask(0);
+    const struct {
+        const char *name;
+        mode_t mode;
+    } dirs[] = {{"others", 01777}, {"group", 01770}, {"plain", 0777}, {"links", 0777}, {"closed", 0755}};
+    for (int i = 0; i < 5; i++)
+        if (mkdir(dirs[i].name, 0700) || chown(dirs[i].name, 0, 65534) || chmod(dirs[i].name, dirs[i].mode)) return 75;
+    for (int i = 0; i < 3; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "%s/regular", dirs[i].name);
+        pn_make(path, S_IFREG | 0666, 2000);
+        snprintf(path, sizeof path, "%s/fifo", dirs[i].name);
+        pn_make(path, S_IFIFO | 0666, 2000);
+        snprintf(path, sizeof path, "%s/socket", dirs[i].name);
+        pn_make(path, S_IFSOCK | 0666, 2000);
+    }
+    pn_make("others/root-regular", S_IFREG | 0666, 0);
+    pn_make("others/root-fifo", S_IFIFO | 0666, 0);
+    pn_make("others/nobody-regular", S_IFREG | 0666, 65534);
+    pn_make("others/nobody-fifo", S_IFIFO | 0666, 65534);
+    pn_make("links/safe", S_IFREG | 0666, 2000);
+    pn_make("links/read-only", S_IFREG | 0644, 2000);
+    pn_make("links/write-only", S_IFREG | 0622, 2000);
+    pn_make("links/set-user-id", S_IFREG | 04666, 2000);
+    pn_make("links/set-group-id", S_IFREG | 02666, 2000);
+    pn_make("links/set-group-id-run", S_IFREG | 02676, 2000);
+    pn_make("links/fifo", S_IFIFO | 0666, 2000);
+    pn_make("links/socket", S_IFSOCK | 0666, 2000);
+    if (symlink("safe", "links/symlink") || lchown("links/symlink", 2000, 2000)) return 76;
+    char shm[64];
+    snprintf(shm, sizeof shm, "/dev/shm/protected-%d", (int)getpid());
+    pn_make(shm, S_IFREG | 0666, 2000);
+    for (int nobody = 0; nobody < 2; nobody++) {
+        const char *who = nobody ? "nobody" : "root";
+        int text = open("text", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (text < 0 || write(text, "abc", 3) != 3 || fchown(text, 2000, 2000) || fchmod(text, 0666) ||
+            rename("text", "others/text"))
+            return 77;
+        close(text);
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            if (nobody && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
+                _exit(2);
+            pn_opens(who, nobody, (int)now[1], (int)now[2]);
+            pn_links(who, (int)now[0]);
+            if (nobody)
+                for (int i = 0; i < 3; i++) {
+                    int opened = pn_open(files[i], O_WRONLY);
+                    printf("%s opens %s to write: %d\n", who, files[i], opened);
+                }
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = -1;
+        waitpid(child, &status, 0);
+        printf("%s: status=%x\n", who, status);
+    }
+    unlink(shm);
+    /* Everything in the directories, then they go. */
+    for (int i = 0; i < 5; i++) {
+        DIR *dir = opendir(dirs[i].name);
+        if (!dir) return 78;
+        for (struct dirent *entry; (entry = readdir(dir));)
+            if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) unlinkat(dirfd(dir), entry->d_name, 0);
+        closedir(dir);
+        rmdir(dirs[i].name);
+    }
+    int gone = chdir("/") || rmdir(base) ? -errno : 0;
+    printf("cleaned: %d\n", gone);
+    return 0;
+}
+
 /* The dump-min-sysctls case: /proc/sys/fs/suid_dumpable and
    /proc/sys/vm/mmap_min_addr. Their values differ from machine to machine,
    so their form shows, and what they bound: PR_SET_DUMPABLE takes 0 and 1
@@ -53704,6 +53907,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "sysctl-constants")) return sysctl_constants_case();
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
+    if (!strcmp(mode, "protected-names")) return protected_names_case(argc > 3 ? argv[3] : NULL);
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "max-map-count")) return max_map_count_case();
     if (!strcmp(mode, "overcommit-guess")) return overcommit_guess_case();

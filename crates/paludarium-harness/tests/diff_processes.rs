@@ -142,6 +142,42 @@ mod linux {
         Some((count?, runs))
     }
 
+    /// The host's `fs.protected_hardlinks`, `fs.protected_fifos` and
+    /// `fs.protected_regular`, as the protected-names case takes them for
+    /// its emulated side. They are the whole kernel's, so they are read and
+    /// never written; systemd sets them. With one at 0 Linux refuses nothing
+    /// for it, and the case would compare no refusal, so it fails there.
+    fn protected_names() -> String {
+        let values = [
+            "protected_hardlinks",
+            "protected_fifos",
+            "protected_regular",
+        ]
+        .map(|name| {
+            let path = format!("/proc/sys/fs/{name}");
+            let value = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("the protected-names case reads {path}: {error}"));
+            (name, value.trim().to_owned())
+        });
+        let shown = values
+            .each_ref()
+            .map(|(name, value)| format!("fs.{name}={value}"))
+            .join(" ");
+        println!("protected-names: the host has {shown}");
+        let off: Vec<_> = values
+            .iter()
+            .filter(|(_, value)| value == "0")
+            .map(|(name, _)| format!("fs.{name}"))
+            .collect();
+        assert!(
+            off.is_empty(),
+            "the protected-names case needs {} to be 1 or more on the host, where it is 0, so \
+             that Linux refuses what the case compares (the host has {shown})",
+            off.join(" and ")
+        );
+        values.map(|(_, value)| value).join(" ")
+    }
+
     fn case(test: &str, mode: &str, binary: &str, as_root: bool) {
         static FIXTURE: Mutex<()> = Mutex::new(());
         let _fixture = FIXTURE
@@ -217,6 +253,8 @@ mod linux {
             } else {
                 TIMEOUT
             };
+            // Read before Linux's side runs, which gets no such argument.
+            let protected = (mode == "protected-names").then(protected_names);
             // A diagnosis, compared with nothing: whether the host's IPv6
             // neighbour table was forced to collect while Linux ran the case
             // whose own multicast neighbours that would delete.
@@ -249,16 +287,19 @@ mod linux {
                 );
             }
             let bytes = std::fs::read(&program).unwrap();
-            let config = Config::new(
-                format!("/{binary}"),
-                vec![
-                    binary.as_bytes().to_vec(),
-                    mode.as_bytes().to_vec(),
-                    self_path.as_bytes().to_vec(),
-                ],
-            )
-            .with_file(format!("/{binary}"), bytes.clone())
-            .with_file(self_path, bytes);
+            let mut arguments = vec![
+                binary.as_bytes().to_vec(),
+                mode.as_bytes().to_vec(),
+                self_path.as_bytes().to_vec(),
+            ];
+            // The emulator's sysctls are Linux's defaults: the guest sets
+            // them to the host's there, and only there.
+            if let Some(values) = &protected {
+                arguments.push(values.clone().into_bytes());
+            }
+            let config = Config::new(format!("/{binary}"), arguments)
+                .with_file(format!("/{binary}"), bytes.clone())
+                .with_file(self_path, bytes);
             // The dynamic cases find these where Linux does.
             let config = if mode == "dynamic-exec" {
                 let path = dir.join("dynamic");
@@ -1176,6 +1217,8 @@ mod linux {
         processes_proc_timerslack => ("proc-timerslack", "process", root),
         processes_process_vm => ("process-vm", "process"),
         processes_propagation => ("propagation", "process"),
+        // Makes files of other users, and opens and links them as two users.
+        processes_protected_names => ("protected-names", "process", root),
         // Makes a network namespace.
         processes_protocols => ("protocols", "process", root),
         processes_ptrace_stop_exit_code => ("ptrace-stop-exit-code", "process"),

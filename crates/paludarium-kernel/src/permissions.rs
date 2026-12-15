@@ -21,6 +21,7 @@ const CAP_FOWNER: u64 = 1 << 3;
 const CAP_FSETID: u64 = 1 << 4;
 const DIRECTORY: u32 = 0o040000;
 const REGULAR: u32 = 0o100000;
+const FIFO: u32 = 0o010000;
 const SYMLINK: u32 = 0o120000;
 const TYPE: u32 = 0o170000;
 const EROFS: Errno = Errno(30);
@@ -246,6 +247,62 @@ fn may_delete(creds: &Credentials, parent: &FileStat, file: &FileStat) -> Result
         return Err(Errno::EPERM);
     }
     attributes::unchangeable(file)
+}
+
+/// `fs.protected_fifos` and `fs.protected_regular`: 0, 1 or 2.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Protected {
+    pub(crate) fifos: i32,
+    pub(crate) regular: i32,
+}
+
+/// `may_create_in_sticky`, the check of an `O_CREAT` open of `file`, which is
+/// there already, in the directory `parent`: in a sticky directory, a file
+/// that neither its opener nor the directory's owner owns is `EACCES` when
+/// others may write the directory, whatever capabilities the opener has,
+/// and, where the file's sysctl is 2, when its group may. A FIFO and a
+/// regular file are checked only as their sysctl is not 0; a device or a
+/// socket always is.
+pub(crate) fn may_create_in_sticky(
+    creds: &Credentials,
+    protected: Protected,
+    parent: &FileStat,
+    file: &FileStat,
+) -> Result<(), Errno> {
+    let level = match file.mode & TYPE {
+        REGULAR => Some(protected.regular),
+        FIFO => Some(protected.fifos),
+        _ => None,
+    };
+    if parent.mode & 0o1000 == 0
+        || level == Some(0)
+        || file.uid == parent.uid
+        || file.uid == creds.fsuid
+    {
+        return Ok(());
+    }
+    if parent.mode & 0o002 != 0 || parent.mode & 0o020 != 0 && level.is_some_and(|level| level >= 2)
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+/// `may_linkat` with `fs.protected_hardlinks` set: a file of another owner
+/// is linked only with `CAP_FOWNER` over it, or when it is safe
+/// (`safe_hardlink_source`): a regular file without the set-user-ID bit, or
+/// the set-group-ID bit of a program its group runs, which the linker may
+/// read and write. Else `EPERM`.
+pub(crate) fn may_link(creds: &Credentials, file: &FileStat) -> Result<(), Errno> {
+    let safe = file.mode & TYPE == REGULAR
+        && file.mode & 0o4000 == 0
+        && file.mode & 0o2010 != 0o2010
+        && permission(creds, file, MAY_READ | MAY_WRITE).is_ok();
+    if safe || owner_or_capable(creds, file) {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
+    }
 }
 
 /// What a path walk found: the directory that holds the last component and
@@ -955,6 +1012,100 @@ mod permissions_tests {
             may_delete(&Credentials::default(), &sticky, &file(0o100600, 1, 1)),
             Ok(())
         );
+    }
+
+    /// `fs.protected_fifos` and `fs.protected_regular`, each of 0 to 2, for
+    /// each kind of file: only a file neither the opener's nor the
+    /// directory owner's is refused, in a sticky directory others may write
+    /// from 1 on, and its group may from 2 on. Root is refused as anyone is.
+    #[test]
+    fn an_o_creat_open_in_a_sticky_directory_is_checked_by_the_kind_of_file() {
+        let refused = Err(Errno::EACCES);
+        let (others, group) = (file(0o041777, 0, 0), file(0o041770, 0, 1000));
+        for creds in [user(), Credentials::default()] {
+            for level in 0..=2 {
+                // The other sysctl does not count.
+                for other in [0, 2] {
+                    for (kind, protected) in [
+                        (
+                            REGULAR,
+                            Protected {
+                                regular: level,
+                                fifos: other,
+                            },
+                        ),
+                        (
+                            FIFO,
+                            Protected {
+                                regular: other,
+                                fifos: level,
+                            },
+                        ),
+                    ] {
+                        let open = |parent: &FileStat, uid: u32| {
+                            may_create_in_sticky(
+                                &creds,
+                                protected,
+                                parent,
+                                &file(kind | 0o666, uid, 0),
+                            )
+                        };
+                        let when = |refuses: bool| if refuses { refused } else { Ok(()) };
+                        let case = format!("{} {kind:o} {level} {other}", creds.fsuid);
+                        assert_eq!(open(&others, 2000), when(level >= 1), "{case}");
+                        assert_eq!(open(&group, 2000), when(level >= 2), "{case}");
+                        // Its own, the directory owner's, and a directory
+                        // that is not sticky or only its owner writes.
+                        assert_eq!(open(&others, creds.fsuid), Ok(()), "{case}");
+                        assert_eq!(open(&others, 0), Ok(()), "{case}");
+                        assert_eq!(open(&file(0o040777, 0, 0), 2000), Ok(()), "{case}");
+                        assert_eq!(open(&file(0o041755, 0, 0), 2000), Ok(()), "{case}");
+                    }
+                }
+            }
+            // A device or a socket is refused whatever the sysctls are,
+            // where others may write the directory.
+            for kind in [0o020000, 0o060000, 0o140000] {
+                for level in 0..=2 {
+                    let protected = Protected {
+                        regular: level,
+                        fifos: level,
+                    };
+                    let node = file(kind | 0o666, 2000, 0);
+                    let open = |parent| may_create_in_sticky(&creds, protected, parent, &node);
+                    assert_eq!(open(&others), refused, "{kind:o} {level}");
+                    assert_eq!(open(&group), Ok(()), "{kind:o} {level}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_of_another_owner_is_linked_only_when_it_is_safe() {
+        let user = user();
+        let link = |mode: u32, uid: u32| may_link(&user, &file(mode, uid, 0));
+        // One it may read and write is safe, but not one with the set-ID
+        // bits, nor one that is no regular file.
+        assert_eq!(link(0o100666, 0), Ok(()));
+        assert_eq!(link(0o102666, 0), Ok(()));
+        for mode in [
+            0o100644, 0o100622, 0o104666, 0o102676, 0o010666, 0o020666, 0o120777, 0o140777,
+        ] {
+            assert_eq!(link(mode, 0), Err(Errno::EPERM), "{mode:o}");
+            // Its own it links, whatever it is.
+            assert_eq!(link(mode, 1000), Ok(()), "{mode:o}");
+        }
+        // CAP_FOWNER links any; CAP_DAC_OVERRIDE only makes one readable
+        // and writable.
+        let with = |capability| {
+            let mut creds = user.clone();
+            creds.effective = capability;
+            creds
+        };
+        assert_eq!(may_link(&with(CAP_FOWNER), &file(0o104600, 0, 0)), Ok(()));
+        let over = with(CAP_DAC_OVERRIDE);
+        assert_eq!(may_link(&over, &file(0o100600, 0, 0)), Ok(()));
+        assert_eq!(may_link(&over, &file(0o104600, 0, 0)), Err(Errno::EPERM));
     }
 
     #[test]

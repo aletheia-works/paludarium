@@ -3072,6 +3072,8 @@ mod perf_tests;
 #[cfg(test)]
 mod processes_tests;
 #[cfg(test)]
+mod protected_tests;
+#[cfg(test)]
 mod userfaultfd_tests;
 #[cfg(test)]
 mod wasm_tests;

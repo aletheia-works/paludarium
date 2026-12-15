@@ -626,6 +626,20 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   コアも書きません。Linux はそのようなコアを絶対パスかパイプにしか書かず、`core` は
   どちらでもないからです。
 
+- `/proc/sys/fs/protected_hardlinks`（0 か 1）、`protected_fifos`、`protected_regular`
+  （0 から 2）はマシン全体のもので、`int` を受け取る root のモード 0644 のファイルです
+  （`proc_dointvec_minmax`、それ以外は `EINVAL`）。最初はカーネルの既定値の 0 です。
+  `protected_hardlinks` が 1 なら、ほかのユーザーのファイルへの `link` は、`CAP_FOWNER` が
+  なければ `EPERM` です。ただし、呼んだ側が読み書きでき、set-user-ID のビットがなく、
+  グループの実行ビットと set-group-ID のビットがそろっていない通常のファイルは
+  リンクできます。Linux の `may_linkat` と同じく、新しい名前が空いていると分かったあと、
+  そのディレクトリへの書き込み権限より前に確かめます。ほかのユーザーが書ける sticky な
+  ディレクトリにすでにある FIFO か通常のファイルを `O_CREAT`（`O_EXCL` なし）で開くと、
+  その sysctl が 1 で、持ち主が開く側でもディレクトリの持ち主でもなければ `EACCES` です。
+  2 なら、ディレクトリのグループだけが書ける場合も同じです。Linux の
+  `may_create_in_sticky` と同じです。デバイスとソケットは、ほかのユーザーが書ける場合、
+  値が 0 でも何でもこのように断ります。どのケーパビリティがあっても、root でも開けません。
+
 - `/proc/sys/fs/pipe-user-pages-soft`（最初は 16384）と
   `/proc/sys/fs/pipe-user-pages-hard`（0 で制限なし）はマシン全体のもので、
   `unsigned long` を受け取る root のモード 0644 のファイルです（`proc_doulongvec_minmax`）。
@@ -4953,8 +4967,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   root（どのユーザー名前空間の外でもユーザー ID 0）だけです。どちらも Linux の
   `proc_doulongvec_minmax` と同じく unsigned long として読み書きし、書き込みは `-` を取らず
   （`EINVAL`）、それ以外は `/proc/sys/fs/mqueue` のファイルと同じに読みます。
-  `/proc/sys/fs` にあるのはこれらと `dir-notify-enable`、`fanotify`、`inotify`、`mqueue`、
-  `lease-break-time`、`leases-enable` だけです。
+  `/proc/sys/fs` にあるのはこれらと `dir-notify-enable`、`fanotify`、`inotify`、
+  `lease-break-time`、`leases-enable`、`mqueue`、`nr_open`、`pipe-max-size`、
+  `pipe-user-pages-hard`、`pipe-user-pages-soft`、`protected_fifos`、
+  `protected_hardlinks`、`protected_regular`、`suid_dumpable` だけです。
 
 - `/proc/sys/fs/inotify` はマシンの inotify の上限で、root の持つモード 0644 の
   通常のファイルです。書くために開けるのは root（どのユーザー名前空間の外でも

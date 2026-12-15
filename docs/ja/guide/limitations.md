@@ -1402,10 +1402,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **資格情報**：スレッドが変えた ID とケーパビリティは、ファイル、シグナル、資源の上限、
   優先度、ソケットの資格情報、コアファイルでは確かめますが、ほかのところではまだ
   確かめていません。
-  ファイルのうち、`/proc` と `/dev` の下は確かめません。`fs.protected_hardlinks`、
-  `fs.protected_symlinks`、`fs.protected_fifos`、`fs.protected_regular` は、
+  ファイルのうち、`/proc` と `/dev` の下は確かめません。ただし、`/dev/shm` と
+  `/dev/mqueue` での `O_CREAT` のオープンは、`fs.protected_fifos` と
+  `fs.protected_regular` のとおりに断ります。`fs.protected_symlinks` はなく、
   カーネルの既定値の 0 として振る舞います。多くのディストリビューションは
-  これらを上げています。set-user-ID や
+  これを上げています。set-user-ID や
   set-group-ID のプログラムは持ち主やグループになり、ファイルケーパビリティの
   あるプログラムはそれを得ます。ほかのプロセスが呼んだ側と作業ディレクトリを
   共有していても（`CLONE_FS`）同じです。Linux なら `CAP_SETUID` がなければ実 ID を

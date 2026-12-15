@@ -4164,7 +4164,9 @@ kernel.
     `EHOSTUNREACH` once ARP gives up, 3 seconds later (three probes a
     second apart, `mcast_probes`), as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
-    the loopback is down, and where answers come back to no one), and a
+    the loopback is down, where answers come back to no one, and where the
+    socket's `IP_MINTTL` or `IPV6_MINHOPCOUNT` is more than the default TTL
+    or hop limit, which the error goes with), and a
     datagram, as one to a loopback address, which `arp_process` takes no
     request for, waits and is dropped then, each that waited bringing
     ICMP's host unreachable back over the loopback, which only a socket

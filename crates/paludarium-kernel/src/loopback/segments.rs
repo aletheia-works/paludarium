@@ -1734,8 +1734,10 @@ impl Flows {
         self.deliver();
     }
     /// Runs the filter of the side `packet` comes to, which may cut it;
-    /// whether it keeps it (`tcp_filter`). Where `least` says, one of less
-    /// TTL than the side takes is dropped before (`IP_MINTTL`).
+    /// whether it keeps it (`tcp_filter`). One of less TTL than the side
+    /// takes (`IP_MINTTL`) is dropped before: by the socket's TTL, or by
+    /// the default one that a reset has once the sender's socket is gone.
+    /// What comes to a request has its listener as the filter's socket.
     fn passes(&mut self, packet: &mut Packet) -> bool {
         let (to, from) = (packet.to, 1 - packet.to);
         let (s, peer) = (&self.sides[from], &self.sides[to]);

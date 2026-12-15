@@ -1883,6 +1883,12 @@ still follow 7.0 and are moving to master
   - The sockets only unread messages hold are closed at once when another
     socket goes, where Linux's garbage collector closes them a little
     later, from a work queue.
+- **`IP_MINTTL` and ICMP errors**: a connecting TCP socket takes ICMP's host
+  unreachable unless the error's own TTL is less than its `IP_MINTTL`, as
+  Linux master does since 9fdd3fac63fb, where v7.0 compares the TTL of the
+  SYN that the error quotes. They differ only where the socket's `IP_TTL`
+  and the default TTL are on different sides of `IP_MINTTL`. IPv6's
+  `IPV6_MINHOPCOUNT` is as in both.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable),
   the ICMP errors made here, a local `EMSGSIZE`, and the transmit stamps

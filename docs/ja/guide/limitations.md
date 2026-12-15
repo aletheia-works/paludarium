@@ -1507,6 +1507,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - 読まれていないメッセージだけが持っているソケットは、ほかのソケットがなくなると
     すぐに閉じられます。Linux のガベージコレクタは、ワークキューから少しあとに
     閉じます。
+- **`IP_MINTTL` と ICMP のエラー**：接続中の TCP のソケットは、エラー自身の TTL が
+  `IP_MINTTL` より低くなければ、ICMP の host unreachable を受け取ります。9fdd3fac63fb 以後の
+  Linux master と同じです。v7.0 は、エラーが引用する SYN の TTL と比べます。違いが出るのは、
+  `IP_MINTTL` が、ソケットの `IP_TTL` と既定の TTL の間にあるときだけです。IPv6 の
+  `IPV6_MINHOPCOUNT` はどちらとも同じです。
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
   エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
   ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の

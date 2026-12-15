@@ -1346,7 +1346,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `mount_setattr` も）、proc 自身のオプション
   （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
   バインドマウントは
-  `EOPNOTSUPP` で、プログラムはできないことを知れます。`fsmount` の
+  `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
+  ファイルシステムの中へ、ほかのファイルシステムのファイルや tmpfs をマウントするのも同じです。
+  ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
+  `self` や `thread-self` を通すと見えず、`pivot_root` や移動でそこが `/proc` になると見えなく
+  なります。生成されるもののバインドマウントは、それを通して書き込み用に開いたファイルがあっても
+  読み取り専用にできます。Linux では `EBUSY` です。`EOPNOTSUPP` になるのは、ほかに `fsmount` の
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）、`/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
   ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と

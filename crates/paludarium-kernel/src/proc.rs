@@ -560,6 +560,26 @@ pub(crate) fn takes_no_mount(path: &[u8]) -> bool {
     matches!(of_task, [b"fd" | b"fdinfo" | b"map_files" | b"net", _, ..])
 }
 
+/// Whether the last name of `path` is a link of a process's or a thread's
+/// directory to a file on another mount (`exe`, `cwd`, `root`, and those in
+/// `fd`, `map_files` and `ns`), or of a place in `/dev`.
+pub(crate) fn leads_out(path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(b"/proc/") else {
+        return crate::devices::entry(path)
+            .is_some_and(|entry| matches!(entry, crate::devices::Entry::Link(_)));
+    };
+    let mut names = rest.rsplit(|&b| b == b'/').filter(|name| !name.is_empty());
+    let last = names.next().unwrap_or_default();
+    match names.next() {
+        Some(b"fd" | b"map_files" | b"ns") => true,
+        Some(b"self" | b"thread-self") => matches!(last, b"exe" | b"cwd" | b"root"),
+        Some(task) if descriptor_number(task).is_some() => {
+            matches!(last, b"exe" | b"cwd" | b"root")
+        }
+        _ => false,
+    }
+}
+
 /// System-wide files under /proc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SystemEntry {

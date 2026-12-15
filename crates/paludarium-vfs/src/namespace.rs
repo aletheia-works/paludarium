@@ -1211,6 +1211,9 @@ pub struct NamespacedFs {
     /// Whether the lower filesystem has a `/proc` or a `/dev` of its own,
     /// where a link into them would lead a call that went straight through.
     lower_devices: bool,
+    /// What the kernel told of the types of its own files
+    /// ([`Self::telling`]).
+    types: Vec<(Vec<u8>, bool)>,
 }
 /// Where the kernel's own files are, the only places mounts from start-up
 /// other than the lower filesystem's are, and the names of them.
@@ -1231,6 +1234,7 @@ impl NamespacedFs {
             lower,
             table,
             root: b"/".to_vec(),
+            types: Vec::new(),
         }
     }
     #[must_use]
@@ -1826,7 +1830,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
-        if self.lstat(&entries, &loc)?.mode & S_IFMT != S_IFDIR {
+        if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
         let parent = self.entry(&entries, &loc);
@@ -2024,9 +2028,7 @@ impl NamespacedFs {
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
         let mut new = self.copies(&entries, &from, parent.id(), &to.path, recurse, false)?;
-        let directory = |loc: &Loc| -> Result<bool, Errno> {
-            Ok(self.lstat(&entries, loc)?.mode & S_IFMT == S_IFDIR)
-        };
+        let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::ENOTDIR);
         }
@@ -2384,9 +2386,7 @@ impl NamespacedFs {
             return Err(Errno::EINVAL);
         }
         let to = self.walk(&entries, target, follow_target, false, true)?;
-        let directory = |loc: &Loc| -> Result<bool, Errno> {
-            Ok(self.lstat(&entries, loc)?.mode & S_IFMT == S_IFDIR)
-        };
+        let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
         }
@@ -3312,6 +3312,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             lower_devices: self.lower_devices,
+            types: Vec::new(),
         }))
     }
     fn mounts(&self) -> Vec<MountPoint> {

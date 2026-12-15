@@ -542,6 +542,8 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if !check_mnt(c, &namespaces.mnt) {
         return Err(Errno::EINVAL);
     }
+    crate::files::seen_where_mounted(c, Some(&from), &to)?;
+    let namespaced = crate::files::telling_types(c, &[&from, &to]);
     let beneath = flags & MOVE_MOUNT_BENEATH != 0;
     c.files.relocate(crate::files::Relocation::Move, |paths| {
         if beneath {
@@ -635,10 +637,7 @@ fn lock_mount(refused: bool) -> Result<(), Errno> {
 /// target that is refused is one (`EINVAL`).
 fn lock_moved(c: &Context<'_>, source: &[u8], refused: bool) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
-    if refused
-        && (!namespaced.target(source)?.root
-            || namespaced.metadata(source, false)?.mode & 0o170000 == 0o040000)
-    {
+    if refused && (!namespaced.target(source)?.root || crate::files::mounts_directory(c, source)?) {
         return Err(Errno::EINVAL);
     }
     lock_mount(refused)
@@ -775,11 +774,11 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if !check_mnt(c, &namespaces.mnt) {
         return Err(Errno::EINVAL);
     }
-    let namespaced = c.files.namespaced();
-    if namespaced.metadata(&target, false)?.mode & 0o170000 != 0o040000 {
+    if !crate::files::mounts_directory(c, &target)? {
         return Err(Errno::ENOTDIR);
     }
-    namespaced.mount(&target, fs)?;
+    crate::files::seen_where_mounted(c, None, &target)?;
+    crate::files::telling_types(c, &[&target]).mount(&target, fs)?;
     Ok(0)
 }
 
@@ -807,16 +806,19 @@ fn bind(
         if !check_mnt(c, ns) {
             return Err(Errno::EINVAL);
         }
-        c.files
-            .namespaced()
-            .bind_generated(generated, target, recurse)?;
+        crate::files::telling_types(c, &[target]).bind_generated(generated, target, recurse)?;
         return Ok(0);
     };
     lock_mount(refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }
-    c.files.namespaced().bind(&found, target, recurse)?;
+    let telling = crate::files::telling_types(c, &[&found, target]);
+    if telling.directory(&found)? != telling.directory(target)? {
+        return Err(Errno::ENOTDIR);
+    }
+    crate::files::seen_where_mounted(c, Some(&found), target)?;
+    telling.bind(&found, target, recurse)?;
     Ok(0)
 }
 
@@ -839,7 +841,8 @@ fn move_mount(
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }
-    let namespaced = c.files.namespaced();
+    crate::files::seen_where_mounted(c, Some(&source), target)?;
+    let namespaced = crate::files::telling_types(c, &[&source, target]);
     c.files.relocate(crate::files::Relocation::Move, |paths| {
         namespaced.move_mount(&source, target, paths)
     })?;

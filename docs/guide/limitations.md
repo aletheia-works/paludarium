@@ -1702,7 +1702,13 @@ still follow 7.0 and are moving to master
   `/dev` (or with `mount_setattr` on a tree that has one), proc's own
   options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
-  learns they are not supported, as do `fsmount`'s
+  learns they are not supported, as does a mount of a file of another file
+  system, or of a tmpfs, on a file or directory in a proc file system that
+  `mount` made on `/proc`. Made at another place, such a mount shows there,
+  but not by way of `self` or `thread-self` for a file of the caller's, nor
+  once `pivot_root` or a move makes the place `/proc`. A bind mount of what
+  is generated becomes read-only while a file is open for writing through
+  it, where Linux gives `EBUSY`. Not supported either are `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master), `fspick` of `/proc` or
   `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
   checks of its user namespace's descriptor). Unique mount IDs and mount

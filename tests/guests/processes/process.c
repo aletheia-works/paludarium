@@ -39235,6 +39235,159 @@ static int proc_mount_case(void) {
     return 0;
 }
 
+/* The proc-cover case: what a container's runtime does to a new /proc, in a
+   user, mount and PID namespace of its own: files covered with /dev/null
+   (runc's maskedPaths) and files and directories bound on themselves, then
+   made read-only (its readonlyPaths, and bubblewrap's --proc), in a proc
+   file system at a new root's /proc before pivot_root and after it, by path
+   and by a descriptor of the place. */
+static void pcov_read(const char *what, const char *base, const char *name) {
+    char path[300], text[64];
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    int fd = open(path, O_RDONLY);
+    int failed = fd < 0 ? errno : 0;
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text);
+    struct stat st;
+    int statted = stat(path, &st) ? errno : 0;
+    printf("%s read %s: open=%d some=%d stat=%d type=%o null=%d\n", what, name, failed, n > 0, statted,
+           statted ? 0 : (st.st_mode & S_IFMT), !statted && S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 3));
+    if (fd >= 0) close(fd);
+}
+static void pcov_write(const char *what, const char *base, const char *name) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    int fd = open(path, O_WRONLY);
+    int failed = fd < 0 ? errno : 0;
+    int may = access(path, W_OK) ? errno : 0;
+    printf("%s write %s: open=%d access=%d\n", what, name, failed, may);
+    if (fd >= 0) close(fd);
+}
+static void pcov_mask(const char *what, const char *base, const char *name) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    printf("%s mask %s=%d\n", what, name, procm_result(mount("/dev/null", path, NULL, MS_BIND, NULL)));
+    pcov_read(what, base, name);
+}
+static void pcov_readonly(const char *what, const char *base, const char *name) {
+    const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    int bound = procm_result(mount(path, path, NULL, MS_BIND | MS_REC, NULL));
+    int again = procm_result(mount(path, path, NULL, MS_BIND | MS_REC | MS_REMOUNT | MS_RDONLY | quiet, NULL));
+    struct statvfs fs;
+    int got = statvfs(path, &fs) ? errno : 0;
+    printf("%s readonly %s: bind=%d remount=%d statvfs=%d rdonly=%d\n", what, name, bound, again, got,
+           !got && (fs.f_flag & ST_RDONLY) != 0);
+}
+static void pcov_cover(const char *what, const char *base) {
+    char path[300], link[64];
+    pcov_mask(what, base, "version");
+    pcov_mask(what, base, "1/comm");
+    pcov_mask(what, base, "self/limits");
+    pcov_read(what, base, "1/limits");
+    pcov_read(what, base, "uptime");
+    /* A file on a directory, and a directory on a file. */
+    snprintf(path, sizeof path, "%s/sys", base);
+    printf("%s null on sys=%d", what, procm_result(mount("/dev/null", path, NULL, MS_BIND, NULL)));
+    snprintf(path, sizeof path, "%s/loadavg", base);
+    printf(" sys on loadavg=%d", procm_result(mount("/proc/sys", path, NULL, MS_BIND, NULL)));
+    printf(" tmpfs on loadavg=%d\n", procm_result(mount("tmpfs", path, "tmpfs", 0, NULL)));
+    /* By a descriptor of the place, as runc names it. */
+    int fd = open(path, O_PATH);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    printf("%s mask by descriptor=%d\n", what, procm_result(mount("/dev/null", link, NULL, MS_BIND, NULL)));
+    if (fd >= 0) close(fd);
+    pcov_read(what, base, "loadavg");
+    pcov_write(what, base, "sys/kernel/hostname");
+    pcov_readonly(what, base, "sys");
+    pcov_read(what, base, "sys/kernel/ostype");
+    pcov_write(what, base, "sys/kernel/hostname");
+    pcov_readonly(what, base, "1/oom_score_adj");
+    pcov_write(what, base, "1/oom_score_adj");
+    pcov_write(what, base, "1/coredump_filter");
+    snprintf(path, sizeof path, "%s/1/oom_score_adj", base);
+    printf("%s chmod a read-only file=%d\n", what, procm_result(chmod(path, 0644)));
+    /* A name that is not there, as runc finds most of its maskedPaths. */
+    snprintf(path, sizeof path, "%s/none-of-it", base);
+    printf("%s mask a missing name=%d", what, procm_result(mount("/dev/null", path, NULL, MS_BIND, NULL)));
+    printf(" bind it=%d\n", procm_result(mount(path, path, NULL, MS_BIND | MS_REC, NULL)));
+    /* What mountinfo lists below it: each place and its root. */
+    FILE *file = fopen("/proc/self/mountinfo", "r");
+    char line[1024];
+    while (file && fgets(line, sizeof line, file)) {
+        char root[256], at[256], type[64], opts[256];
+        if (sscanf(line, "%*s %*s %*s %255s %255s %255s%*[^-]- %63s", root, at, opts, type) != 4) continue;
+        size_t n = strlen(base);
+        if (!strncmp(at, base, n) && at[n] == '/')
+            printf("%s listed %s root=%s %s %.2s\n", what, at + n, root, strcmp(type, "proc") ? "-" : "proc", opts);
+    }
+    if (file) fclose(file);
+    /* A name below a file that is covered, and one it covered. */
+    snprintf(path, sizeof path, "%s/version/x", base);
+    printf("%s below a mask=%d", what, open(path, O_RDONLY) < 0 ? errno : 0);
+    snprintf(path, sizeof path, "%s/version", base);
+    printf(" umount=%d", procm_result(umount2(path, MNT_DETACH)));
+    pcov_read("", base, "version");
+}
+static int pcov_first(int pivoted) {
+    const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    char base[] = "/tmp/proc-cover-XXXXXX", path[300];
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 81;
+    if (!mkdtemp(base) || mount("tmpfs", base, "tmpfs", 0, NULL)) return 82;
+    snprintf(path, sizeof path, "%s/proc", base);
+    mkdir(path, 0755);
+    if (mount("proc", path, "proc", quiet, NULL)) return 83;
+    if (!pivoted) {
+        pcov_cover("before", path);
+        /* A file of another file system, as lxcfs covers meminfo. */
+        char other[300], at[300], text[16] = {0};
+        snprintf(other, sizeof other, "%s/other", base);
+        int fd = open(other, O_CREAT | O_WRONLY, 0644);
+        if (fd < 0 || write(fd, "mine", 4) != 4) return 86;
+        close(fd);
+        snprintf(at, sizeof at, "%s/meminfo", path);
+        int bound = procm_result(mount(other, at, NULL, MS_BIND, NULL));
+        fd = open(at, O_RDONLY);
+        ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+        printf("before other file on meminfo=%d reads=%s\n", bound, n == 4 ? text : "not it");
+        if (fd >= 0) close(fd);
+        fflush(stdout);
+        return 0;
+    }
+    snprintf(path, sizeof path, "%s/dev", base);
+    mkdir(path, 0755);
+    if (mount("/dev", path, NULL, MS_BIND | MS_REC, NULL)) return 84;
+    if (chdir(base) || syscall(SYS_pivot_root, ".", ".") || umount2(".", MNT_DETACH) || chdir("/")) return 85;
+    pcov_cover("after", "/proc");
+    fflush(stdout);
+    return 0;
+}
+static int proc_cover_case(void) {
+    for (int pivoted = 0; pivoted < 2; pivoted++) {
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            char map[64];
+            int uid = (int)getuid(), gid = (int)getgid();
+            if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS)) _exit(80);
+            snprintf(map, sizeof map, "0 %d 1", uid);
+            mt_write("/proc/self/uid_map", map);
+            mt_write("/proc/self/setgroups", "deny");
+            snprintf(map, sizeof map, "0 %d 1", gid);
+            mt_write("/proc/self/gid_map", map);
+            pid_t inner = fork();
+            if (inner == 0) _exit(pcov_first(pivoted));
+            int status = 0;
+            waitpid(inner, &status, 0);
+            _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 92);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+    return 0;
+}
+
 /* The listing-copy-out case: listmount copies its IDs out with one
    copy_to_user, and statmount its strings and then its struct, each up to a
    page the caller may not write, then EFAULT; a fault in the strings
@@ -54865,6 +55018,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
+    if (!strcmp(mode, "proc-cover")) return proc_cover_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();

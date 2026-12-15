@@ -19770,6 +19770,122 @@ fn nothing_is_mounted_on_an_entry_of_fdinfo_or_net() {
         assert_eq!(mount(&mut f, tmpfs, on, tmpfs, 0), 0);
     }
 }
+/// What a container's runtime does to a proc file system `mount` made: a
+/// file there is covered with `/dev/null`, by way of `self` and of the
+/// process's number, and a file or a directory bound on itself is made
+/// read-only, which every call that writes finds (`EROFS`); a file takes no
+/// directory and a directory no file (`ENOTDIR`), and a name that is not
+/// there no mount (`ENOENT`). So too with one mounted on `/proc` itself,
+/// where only files the kernel makes can be shown.
+#[test]
+fn files_of_a_mounted_proc_are_covered_and_made_read_only() {
+    const MS_REMOUNT_BIND_RDONLY: u64 = 32 | 4096 | 1;
+    const MS_BIND: u64 = 4096;
+    const EROFS: Errno = Errno(30);
+    const OUT: u64 = DATA + 0x400;
+    for base in ["/tmp/p", "/proc"] {
+        let mut f = fixture();
+        let null = put(&mut f, 0, b"/dev/null");
+        let (proc, tmpfs) = (put(&mut f, 0x20, b"proc"), put(&mut f, 0x30, b"tmpfs"));
+        let (root, dir) = (put(&mut f, 0x40, b"/"), put(&mut f, 0x50, base.as_bytes()));
+        let other = put(&mut f, 0x60, b"/tmp/other");
+        f_create(&mut f, other);
+        if base != "/proc" {
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        }
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+        assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+        let at = |f: &mut Fixture, name: &str| put(f, 0x100, format!("{base}/{name}").as_bytes());
+        // A file's type, whether it is /dev/null.
+        let shown = |f: &mut Fixture, name: &str| {
+            let path = at(f, name);
+            assert_eq!(f.ret(4, &[path, OUT]), 0, "{base}/{name}");
+            let mut stat = [0u8; 48];
+            f.mem.read(GuestAddr(OUT), &mut stat).unwrap();
+            let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
+            word(24) & 0o170000 == 0o020000 && word(40) == 0x103
+        };
+        for name in ["version", "self/limits", "thread-self/comm"] {
+            let path = at(&mut f, name);
+            assert!(!shown(&mut f, name));
+            assert_eq!(f.ret(165, &[null, path, 0, MS_BIND, 0]), 0, "{name}");
+            assert!(shown(&mut f, name), "{base}/{name}");
+        }
+        let pid = f.ret(39, &[]);
+        assert!(shown(&mut f, &format!("{pid}/limits")));
+        assert!(!shown(&mut f, "uptime"));
+        for (source, name, error) in [
+            (null, "sys", Errno::ENOTDIR),
+            (null, "none", Errno::ENOENT),
+            (root, "uptime", Errno::ENOTDIR),
+        ] {
+            let path = at(&mut f, name);
+            assert_eq!(f.ret(165, &[source, path, 0, MS_BIND, 0]), errno(error));
+        }
+        let uptime = at(&mut f, "uptime");
+        assert_eq!(
+            f.ret(165, &[tmpfs, uptime, tmpfs, 0, 0]),
+            errno(Errno::ENOTDIR)
+        );
+        // Another file system's file shows where the kernel does not find
+        // the files by their paths.
+        let bound = f.ret(165, &[other, uptime, 0, MS_BIND, 0]);
+        if base == "/proc" {
+            assert_eq!(bound, errno(Errno::EOPNOTSUPP));
+        } else {
+            assert_eq!(bound, 0);
+            assert_eq!(f.ret(166, &[uptime, 0]), 0);
+        }
+        // Bound on themselves, then read-only.
+        let file = at(&mut f, "sys/kernel/hostname");
+        let fd = f.ret(2, &[file, 1, 0]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        for name in ["sys", "self/oom_score_adj"] {
+            let path = at(&mut f, name);
+            assert_eq!(f.ret(165, &[path, path, 0, MS_BIND, 0]), 0, "{name}");
+            assert_eq!(
+                f.ret(165, &[0, path, 0, MS_REMOUNT_BIND_RDONLY, 0]),
+                0,
+                "{name}"
+            );
+        }
+        for name in ["sys/kernel/hostname", "self/oom_score_adj"] {
+            let file = at(&mut f, name);
+            let refused = errno(EROFS);
+            assert_eq!(f.ret(2, &[file, 1, 0]), refused, "{base}/{name}");
+            assert_eq!(f.ret(2, &[file, 2, 0]), refused);
+            assert_eq!(f.ret(2, &[file, 1 | 0o1000, 0]), refused);
+            assert_eq!(f.ret(21, &[file, 2]), refused);
+            assert_eq!(f.ret(76, &[file, 0]), refused);
+            assert_eq!(f.ret(90, &[file, 0o644]), refused);
+            assert_eq!(f.ret(92, &[file, 0, 0]), refused);
+            assert_eq!(f.ret(188, &[file, root, root, 1, 0]), refused);
+            // Reading it is as before, and its descriptor tells the mount.
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert!(fd < 100, "{base}/{name}");
+            assert_eq!(f.ret(138, &[fd, OUT]), 0);
+            let flags = f.mem.read_u64(GuestAddr(OUT + 80)).unwrap();
+            assert_eq!(flags & 1, 1);
+            assert_eq!(f.ret(91, &[fd, 0o644]), refused);
+            assert_eq!(f.ret(3, &[fd]), 0);
+            assert_eq!(f.ret(137, &[file, OUT]), 0);
+            assert_eq!(f.mem.read_u64(GuestAddr(OUT + 80)).unwrap() & 1, 1);
+        }
+        // The rest is not read-only, nor is the file once unmounted.
+        let file = at(&mut f, "self/oom_score_adj");
+        assert_eq!(f.ret(166, &[file, 0]), 0);
+        for name in ["self/oom_score_adj", "self/coredump_filter"] {
+            let file = at(&mut f, name);
+            assert_eq!(f.ret(21, &[file, 2]), 0);
+            let fd = f.ret(2, &[file, 1, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let version = at(&mut f, "version");
+        assert_eq!(f.ret(166, &[version, 0]), 0);
+        assert!(!shown(&mut f, "version"));
+    }
+}
 /// Makes an empty file at the path `path` names.
 fn f_create(f: &mut Fixture, path: u64) {
     let fd = f.ret(2, &[path, 0o101, 0o644]);

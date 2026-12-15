@@ -22494,6 +22494,24 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
     assert_eq!(faults(&mut f, 1, &[file, end, 16]), (efault, 1));
     assert_eq!(faults(&mut f, 18, &[file, end, 16, 200]), (efault, 1));
     assert_eq!(size(&mut f), 108);
+    // An O_APPEND file's pwrite64 writes at the end whatever its offset, so
+    // it does not start past the end: one fault. pwritev2's RWF_NOAPPEND
+    // writes at the offset, past the end: two.
+    let appended = put(&mut f, 0x40, b"/tmp/appended");
+    let appended = f.ret(2, &[appended, 0o2102, 0o600]);
+    assert_eq!(faults(&mut f, 18, &[appended, end - 8, 16, 100]), (8, 1));
+    assert_eq!(f.ret(8, &[appended, 0, 2]), 8);
+    f.mem
+        .write(GuestAddr(iov), &(end - 8).to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &16u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        faults(&mut f, 328, &[appended, iov, 1, 100, 0, 0x20]),
+        (8, 2)
+    );
+    assert_eq!(f.ret(8, &[appended, 0, 2]), 108);
 }
 
 mod transmit_stamps {

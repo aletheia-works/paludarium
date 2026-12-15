@@ -24,8 +24,11 @@ pub(crate) const F_SEAL_SHRINK: u32 = 0x02;
 pub(crate) const F_SEAL_GROW: u32 = 0x04;
 pub(crate) const F_SEAL_WRITE: u32 = 0x08;
 pub(crate) const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+/// What `generic_perform_write` asks tmpfs's `write_begin` for at a time, the
+/// largest folio of x86-64: 2 MiB, as Linux master lets every shmem file have
+/// large folios (eb92d97f7e). In 7.0 it is a page.
+const WRITE_PIECE: u64 = 2 << 20;
 pub(crate) const F_SEAL_EXEC: u32 = 0x20;
-const PAGE: u64 = 4096;
 /// Memfds share a device of their own, as Linux's live on its internal
 /// tmpfs mount.
 pub(crate) const DEVICE: u64 = crate::files::Internal::Shmem.device();
@@ -204,8 +207,9 @@ impl Memfd {
     }
     /// How much of a `len`-byte write at `start` the seals let through, as
     /// tmpfs's write_begin: none with a write seal, and with `F_SEAL_GROW`
-    /// the pages that end within the file, since Linux writes a page at a
-    /// time and stops at the first one that would grow it.
+    /// the pieces that end within the file, since Linux writes up to the
+    /// largest folio ([`WRITE_PIECE`]) at a time and stops at the first
+    /// piece that would grow it.
     fn writable(&self, start: u64, len: usize) -> Result<usize, Errno> {
         if len == 0 {
             return Ok(0);
@@ -222,7 +226,7 @@ impl Memfd {
         if end <= size {
             return Ok(len);
         }
-        match (size / PAGE * PAGE).checked_sub(start) {
+        match (size / WRITE_PIECE * WRITE_PIECE).checked_sub(start) {
             Some(room) if room > 0 => Ok(room as usize),
             _ => Err(Errno::EPERM),
         }
@@ -614,6 +618,27 @@ impl Drop for SecretCharge {
             *held = held.saturating_sub(count);
         }
     }
+}
+
+/// How much of a `len`-byte write at `start` the seals of `file` let
+/// through ([`Memfd::writable`]): all of it for any other file.
+pub(crate) fn admitted(file: &Arc<dyn FileHandle>, start: u64, len: usize) -> Result<usize, Errno> {
+    match file
+        .as_any()
+        .and_then(|any| any.downcast_ref::<Memfd>())
+        .filter(|memfd| !memfd.secret && memfd.huge.is_none())
+    {
+        Some(memfd) => memfd.writable(start, len),
+        None => Ok(len),
+    }
+}
+
+/// Whether `file` is a memfd with `F_SEAL_GROW`, which a copy into it meets
+/// a pipeful at a time.
+pub(crate) fn growth_sealed(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any()
+        .and_then(|any| any.downcast_ref::<Memfd>())
+        .is_some_and(|memfd| memfd.seals() & F_SEAL_GROW != 0)
 }
 
 /// What a secret file's pages charge, for the mapping of `file` to take

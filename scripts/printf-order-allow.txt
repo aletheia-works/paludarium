@@ -384,7 +384,7 @@ tests/guests/processes/process.c 7648baa15aa06501 reads | epoll_wait fd-before-m
 tests/guests/processes/process.c a858d412fe5ff39d unchanged | utimes fault=%ld million=%ld negative=%ld utime-now=%ld befo
 tests/guests/processes/process.c c49ef2e631889584 unchanged | utime fault=%ld missing=%ld null-path=%ld futimesat badf=%ld
 tests/guests/processes/process.c f7e00a08a1130094 reads | syncfs=%ld badf=%ld path=%ld
-tests/guests/processes/process.c 8254bd810eab67a2 reads | readahead=%ld negative-offset=%ld huge=%ld pipe=%ld write-on
+tests/guests/processes/process.c 2705aa1f7a61078d reads | readahead=%ld huge=%ld pipe=%ld write-only=%ld path=%ld badf
 tests/guests/processes/process.c 047d95f2e09195a7 reads | eventfd count=%llu read=%ld fl=%#x fd=%d
 tests/guests/processes/process.c 3b56b3067db8c228 reads | ustat=%ld names-empty=%d none=%ld fault=%ld
 tests/guests/processes/process.c e42c589b1db4e3f0 unchanged | remap prot=%ld empty=%ld wrap=%ld past=%ld huge=%ld unmapped

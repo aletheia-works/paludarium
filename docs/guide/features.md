@@ -174,7 +174,8 @@ kernel.
 - `copy_file_range` copies between two regular files on one mount (`EXDEV`
   across mounts), stopping at the input's end, with Linux's checks in order
   (`EISDIR`, `EINVAL`, `EBADF`, `EOVERFLOW`, and `EINVAL` for an overlap in
-  one file). `sendfile` reads a regular file into any writable file; into a
+  one file); `RLIMIT_FSIZE` counts only when there is something to copy.
+  `sendfile` reads a regular file into any writable file; into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`. Both update the given offsets or the
@@ -414,7 +415,9 @@ kernel.
   (`F_SEAL_EXEC` with `MFD_NOEXEC_SEAL`), and restrict the file as tmpfs
   does: `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` refuse writes, punch holes
   and writable shared mappings, `F_SEAL_SHRINK` and `F_SEAL_GROW` the size
-  (a write stops at the last page that ends within the file), and
+  (a write stops at the last 2 MiB boundary within the file, as tmpfs is asked
+  for up to its largest folio at a time, and `sendfile` and `copy_file_range`
+  after the last 16 pages of their input that fit), and
   `F_SEAL_EXEC` the execute bits, all with `EPERM`. A fault of a mapping
   of a memfd brings the page into the file, as `shmem_fault` does, a
   private mapping's read or copy-on-write fault too, so `st_blocks` counts
@@ -480,14 +483,8 @@ kernel.
   `umode_t` from the low 16. A caller that leaves the rest of a register dirty
   (fish's `fcntl` does) gets what it would on Linux. Pointers and `long`,
   `unsigned long`, `size_t` and `loff_t` arguments are read whole, so
-  `mprotect` with a bit set past 32 in `prot` is still `EINVAL`; the iovec
-  count of `readv`, `writev` and their kin (`process_vm_readv`'s and
-  `process_vm_writev`'s local one, `vmsplice`'s, and `aio_nbytes` of a
-  vectored `io_submit` request) is the exception: the CI runner's kernel
-  passes it to `import_iovec` as an `unsigned`, so a count of `0x100000001`
-  is one entry. Linux master reads it whole since 965e5e451146 (2026-11-05)
-  and gives such a count `EINVAL`; paludarium follows once the CI kernel
-  does. The number
+  `mprotect` with a bit set past 32 in `prot` is still `EINVAL`, and so is an
+  iovec count past 32 bits, as of `readv`. The number
   itself is read from the low 32 bits of `rax` too, as Linux's
   `do_syscall_64` takes an `int`, and a negative one gives `ENOSYS`.
 
@@ -5237,14 +5234,16 @@ kernel.
   and change times of 0; the host still records both times it is given for a
   file in a mounted directory. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
-  `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint.
+  `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
+  (`EINVAL` for a negative offset or length).
   `utime`, `utimes` and `futimesat` are `utimensat`'s older forms, as
   Linux's `do_futimesat`: whole seconds, or two `struct timeval`s whose
   microseconds must be under a million (`EINVAL`, checked before the path),
   none meaning now, and `futimesat` with a null path sets its descriptor's.
   `syncfs` succeeds on any descriptor, as `sync` does. `readahead` takes a
   descriptor open for reading (`EBADF`) of a regular file or a block device
-  (`EINVAL`), and a count that is not negative as a `loff_t` (`EINVAL`);
+  (`EINVAL`), and an offset and a count that are not negative as a `loff_t`
+  (`EINVAL`);
   there is no cache for it to fill.
   `sync_file_range` checks its flags and range (`EINVAL`) and then the file
   (`ESPIPE` unless it is a regular file, a directory or a block device), as

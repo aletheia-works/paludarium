@@ -4137,7 +4137,9 @@ fn offset_argument(c: &Context<'_>, at: u64) -> Result<Option<u64>, Errno> {
 /// Copies up to `count` bytes from `input` at `from` to `output` at `to`, in
 /// pieces, stopping early at the input's end or a short write. An error
 /// after some bytes are copied ends the copy with their count, as Linux
-/// reports it on the next call.
+/// reports it on the next call. The pieces show only where `F_SEAL_GROW`
+/// refuses one: they are then Linux's, the 16 pages of the input that the
+/// pipe inside `splice_direct_to_actor` holds.
 fn copy_bytes(
     input: &Arc<dyn FileHandle>,
     from: u64,
@@ -4146,9 +4148,13 @@ fn copy_bytes(
     count: u64,
 ) -> Result<u64, Errno> {
     let mut piece = buffer(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20))?;
+    let pipefuls = crate::memfd::growth_sealed(output);
     let mut done = 0;
     while done < count {
-        let want = usize::try_from(count - done).map_or(piece.len(), |n| n.min(piece.len()));
+        let mut want = usize::try_from(count - done).map_or(piece.len(), |n| n.min(piece.len()));
+        if pipefuls {
+            want = want.min(16 * 4096 - ((from + done) % 4096) as usize);
+        }
         let copied = read_at(input, from + done, &mut piece[..want])
             .and_then(|read| Ok((read, write_at(output, to + done, &piece[..read], None)?)));
         let (read, written) = match copied {
@@ -4405,13 +4411,14 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // `rw_verify_area` of the input, after `generic_copy_file_checks`.
     access_permission(c, &input.file)?;
-    // Shortened to the input's end, then to what RLIMIT_FSIZE allows.
+    // Shortened to the input's end, then to what RLIMIT_FSIZE allows, which
+    // is asked only if there is something to copy.
     let mut count = if (from as i64) >= 0 && from >= source.size {
         0
     } else {
         a[4].min(source.size.wrapping_sub(from))
     };
-    if (to as i64) >= 0 {
+    if count > 0 && (to as i64) >= 0 {
         count = count.min(size_room(c, to)?);
     }
     if same_mount
@@ -4958,8 +4965,9 @@ fn read_whole(
 /// page's worth as Linux master does (76e1b20670b5, a fix for stable), and
 /// counts a second when the copy stops within it; one that appends, by
 /// `O_APPEND` (but for `RWF_NOAPPEND` among `flags`) or `RWF_APPEND`,
-/// starts at the end. Any other file's write is `EFAULT` when a byte of
-/// `segments` cannot be read.
+/// starts at the end. The seals of a memfd refuse a write before its copy
+/// faults, though after that first fault in. Any other file's write is
+/// `EFAULT` when a byte of `segments` cannot be read.
 fn written_from(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -4991,23 +4999,24 @@ fn written_from(
                 break;
             }
         }
-        if readable < len {
+        let appends =
+            flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+        let start = if appends {
+            None
+        } else {
+            at.or_else(|| file.seek(0, 1).ok())
+        }
+        .unwrap_or(stat.size);
+        if readable > 0 || start <= stat.size {
+            take = crate::memfd::admitted(file, start, len)?;
+        }
+        if readable < take {
             let error = faulted(c);
             if readable == 0 {
                 return Err(error);
             }
             // Past the end: the fault in before the copy stopped there too.
-            let appends = flags & RWF_APPEND != 0
-                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-            let start = if appends {
-                None
-            } else {
-                at.or_else(|| file.seek(0, 1).ok())
-            };
-            if let Some(start) = start
-                && start > stat.size
-                && readable < (4096 - start % 4096) as usize
-            {
+            if start > stat.size && readable < (4096 - start % 4096) as usize {
                 let _ = faulted(c);
             }
             take = readable;
@@ -8234,15 +8243,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         306 => io_descriptor(c, a[0]).map(|_| 0),
         // readahead(fd, offset, count), as Linux's `ksys_readahead`: a
         // descriptor open for reading (EBADF), of a regular file or a block
-        // device (EINVAL), and a count that is not negative as a `loff_t`
-        // (`generic_fadvise`'s EINVAL). There is no cache to fill.
+        // device (EINVAL), and an offset and a count that are not negative as
+        // a `loff_t` (`generic_fadvise`'s EINVAL). There is no cache to fill.
         187 => {
             let file = io_descriptor(c, a[0])?;
             if file.flags() & 3 == 1 {
                 return Err(Errno::EBADF);
             }
             let kind = file.stat()?.mode & 0o170000;
-            if kind != 0o100000 && kind != 0o060000 || (a[2] as i64) < 0 {
+            if kind != 0o100000 && kind != 0o060000 || (a[1] as i64) < 0 || (a[2] as i64) < 0 {
                 return Err(Errno::EINVAL);
             }
             Ok(0)
@@ -8324,14 +8333,14 @@ fn truncate_to(
 /// `vfs_fadvise`.
 pub(crate) fn fadvise(
     file: &Arc<dyn FileHandle>,
-    _offset: u64,
+    offset: u64,
     len: u64,
     advice: u64,
 ) -> Result<u64, Errno> {
     if file.stat()?.mode & 0o170000 == 0o010000 {
         return Err(Errno(29)); // ESPIPE
     }
-    if (len as i64) < 0 || advice > 5 {
+    if (len as i64) < 0 || (offset as i64) < 0 || advice > 5 {
         return Err(Errno::EINVAL);
     }
     Ok(0)

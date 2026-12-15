@@ -646,6 +646,15 @@ still follow 7.0 and are moving to master
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
   one the fault is in.
+- **File calls where Linux 7.0 differs from master**: these are as master's,
+  which the differential tests do not compare. An iovec count past 32 bits is
+  `EINVAL`, where 7.0 drops its upper half; `FIONREAD` of a regular file gives
+  the nearest `int`, where 7.0 gives the low 32 bits; `copy_file_range` with
+  nothing to copy does not ask `RLIMIT_FSIZE`, where 7.0 may give `EFBIG` and
+  `SIGXFSZ`; a negative offset of `fadvise64` or `readahead` is `EINVAL`, where 7.0 takes
+  it; and a write past the end of a memfd with `F_SEAL_GROW` is refused whole
+  (`EPERM`) unless it starts below an earlier 2 MiB boundary, where 7.0 writes
+  up to the last page boundary within the file.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to

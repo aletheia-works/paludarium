@@ -785,6 +785,36 @@ fn fionread_and_siocoutq_count_what_waits() {
         Errno::EFAULT.to_syscall_return()
     );
 }
+/// A regular file's `FIONREAD` that an int cannot hold is the nearest one, as
+/// in Linux master (its low 32 bits in 7.0).
+#[test]
+fn fionread_of_a_large_file_is_the_nearest_int() {
+    let mut f = Fixture::new();
+    f.mem.write(GuestAddr(DATA), b"/large\0").unwrap();
+    let fd = f.ret(2, [DATA, 66, 0o600, 0, 0, 0]);
+    let count = |f: &mut Fixture| {
+        assert_eq!(f.ret(16, [fd, 0x541b, DATA + 16, 0, 0, 0]), 0);
+        let mut bytes = [0; 4];
+        f.mem.read(GuestAddr(DATA + 16), &mut bytes).unwrap();
+        i32::from_le_bytes(bytes)
+    };
+    let max = i32::MAX as u64;
+    for (at, expected) in [
+        (0, 0),
+        (5, -5),
+        (max + 1, i32::MIN),
+        (max + 2, i32::MIN),
+        (1 << 32, i32::MIN),
+    ] {
+        assert_eq!(f.ret(8, [fd, at, 0, 0, 0, 0]), at);
+        assert_eq!(count(&mut f), expected, "{at}");
+    }
+    assert_eq!(f.ret(8, [fd, 0, 0, 0, 0, 0]), 0);
+    for (size, expected) in [(max, i32::MAX), (max + 1, i32::MAX), (1 << 32, i32::MAX)] {
+        assert_eq!(f.ret(77, [fd, size, 0, 0, 0, 0]), 0, "{size}");
+        assert_eq!(count(&mut f), expected, "{size}");
+    }
+}
 #[test]
 fn generic_ioctls_answer_for_every_file() {
     let mut f = Fixture::new();

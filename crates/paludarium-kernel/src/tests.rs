@@ -1271,6 +1271,9 @@ fn fsync_sync_and_fadvise_check_the_descriptor() {
     assert_eq!(f.ret(221, &[pipe, 0, 0, 2]), errno(Errno(29)));
     assert_eq!(f.ret(221, &[fd, 0, 0, 6]), errno(Errno::EINVAL));
     assert_eq!(f.ret(221, &[fd, 0, u64::MAX, 0]), errno(Errno::EINVAL));
+    // A negative offset too, as in Linux master (0 in 7.0).
+    assert_eq!(f.ret(221, &[fd, u64::MAX, 0, 0]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(221, &[pipe, u64::MAX, 0, 0]), errno(Errno(29)));
     assert_eq!(f.ret(221, &[99, 0, 0, 0]), errno(Errno::EBADF));
     // sync_file_range: the descriptor, then the flags and the range, then
     // the file's type.
@@ -1421,6 +1424,46 @@ fn sysinfo_getgroups_and_sched_yield() {
     assert_eq!(f.ret(nr::GETGROUPS, &[u64::MAX, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(nr::SCHED_YIELD, &[]), 0);
 }
+/// The count of an iovec array is read whole, as in Linux master, where 7.0
+/// drops its upper half: one past 32 bits is more than 1024 (`EINVAL`).
+#[test]
+fn an_iovec_count_past_32_bits_is_einval() {
+    let mut f = fixture();
+    f.mem.write(GuestAddr(DATA), b"/a\0").unwrap();
+    let fd = f.ret(2, &[DATA, 66, 0o600]);
+    assert_eq!(f.ret(1, &[fd, DATA, 3]), 3);
+    let (iov, pipe) = (DATA + 0x100, DATA + 0x200);
+    f.mem.write_u64(GuestAddr(iov), DATA + 0x300).unwrap();
+    f.mem.write_u64(GuestAddr(iov + 8), 3).unwrap();
+    assert_eq!(f.ret(22, &[pipe]), 0);
+    let mut ends = [0u8; 8];
+    f.mem.read(GuestAddr(pipe), &mut ends).unwrap();
+    let write = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+    let calls: [(u64, [u64; 6], usize); 9] = [
+        (19, [fd, iov, 1, 0, 0, 0], 2),
+        (20, [fd, iov, 1, 0, 0, 0], 2),
+        (295, [fd, iov, 1, 0, 0, 0], 2),
+        (296, [fd, iov, 1, 0, 0, 0], 2),
+        (327, [fd, iov, 1, 0, 0, 0], 2),
+        (328, [fd, iov, 1, 0, 0, 0], 2),
+        (278, [write, iov, 1, 0, 0, 0], 2),
+        (310, [1, iov, 1, iov, 1, 0], 2),
+        (311, [1, iov, 1, iov, 1, 0], 2),
+    ];
+    for (number, args, count) in calls {
+        for high in [0x1_0000_0000, 0x1_0000_0001] {
+            let mut args = args;
+            args[count] = high;
+            assert_eq!(f.ret(number, &args), errno(Errno::EINVAL), "{number}");
+        }
+    }
+    // process_madvise reads it before it looks at the pidfd.
+    assert_eq!(
+        f.ret(440, &[99, iov, 0x1_0000_0001, 20, 0]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(f.ret(440, &[99, iov, 1, 20, 0]), errno(Errno::EBADF));
+}
 #[test]
 fn copies_between_files_keep_the_file_size_limit() {
     let mut f = fixture();
@@ -1443,12 +1486,11 @@ fn copies_between_files_keep_the_file_size_limit() {
         f.ret(326, &[input, offset, output, 0, 10, 0]),
         errno(Errno(27))
     );
-    // Even with nothing left to copy, as generic_write_check_limits.
+    // With nothing left to copy, or for no bytes, the limit is not asked,
+    // as in Linux master (EFBIG and a SIGXFSZ in 7.0).
+    assert_eq!(f.ret(326, &[input, offset, output, 0, 0, 0]), 0);
     f.mem.write_u64(GuestAddr(offset), 10).unwrap();
-    assert_eq!(
-        f.ret(326, &[input, offset, output, 0, 10, 0]),
-        errno(Errno(27))
-    );
+    assert_eq!(f.ret(326, &[input, offset, output, 0, 10, 0]), 0);
     assert_eq!(
         f.thread
             .state
@@ -1619,16 +1661,19 @@ fn fallocate_grows_punches_and_keeps_the_size_limit() {
     assert_eq!(size(&mut f), 12);
 }
 #[test]
-fn memfd_grow_seal_stops_a_write_at_the_last_whole_page() {
+fn memfd_grow_seal_refuses_a_write_past_the_end() {
     let mut f = fixture();
     f.mem.write(GuestAddr(DATA), b"grow\0").unwrap();
     let fd = f.ret(319, &[DATA, 2]); // MFD_ALLOW_SEALING
     assert_eq!(f.ret(77, &[fd, 5000]), 0);
     assert_eq!(f.ret(72, &[fd, 1033, 4]), 0); // F_SEAL_GROW
-    // From 0, 7000 bytes: the first page fits, the second would grow it.
-    assert_eq!(f.ret(1, &[fd, DATA + 0x100, 7000]), 4096);
-    // From 4096, past 5000 within the page that would grow it: nothing.
-    assert_eq!(f.ret(1, &[fd, DATA + 0x100, 1000]), errno(Errno::EPERM));
+    // From 0, 7000 bytes: nothing, as in Linux master (the first page in
+    // 7.0), and from 4096, past 5000, nothing in either.
+    assert_eq!(f.ret(1, &[fd, DATA + 0x100, 7000]), errno(Errno::EPERM));
+    assert_eq!(
+        f.ret(18, &[fd, DATA + 0x100, 1000, 4096]),
+        errno(Errno::EPERM)
+    );
     assert_eq!(f.ret(18, &[fd, DATA + 0x100, 900, 4000]), 900); // within
     assert_eq!(f.ret(8, &[fd, 0, 2]), 5000);
     // A memfd is a tmpfs file: KEEP_SIZE past RLIMIT_FSIZE still fails.
@@ -4250,6 +4295,99 @@ fn memfd_shared_mapping_and_the_write_seal() {
     let at = f.ret(syscalls::nr::MMAP, &[0, 4096, 1, 1, fd, 0]);
     assert_eq!(memory_bytes(&f, at, 4), b"seal");
     assert_eq!(f.ret(10, &[at, 4096, 3]), errno(Errno::EACCES));
+}
+/// A memfd of `size` bytes with `F_SEAL_GROW`.
+fn grow_sealed(f: &mut Fixture, size: u64) -> u64 {
+    f.mem.write(GuestAddr(DATA + 0x100), b"grow\0").unwrap();
+    let fd = f.ret(319, &[DATA + 0x100, 2]);
+    assert!(fd < 1 << 32);
+    assert_eq!(f.ret(77, &[fd, size]), 0);
+    assert_eq!(f.ret(72, &[fd, 1033, 4]), 0);
+    fd
+}
+/// With `F_SEAL_GROW`, tmpfs's `write_begin` refuses the piece of a write
+/// that ends past the file, and Linux master's pieces are the largest
+/// folio's, 2 MiB (a page in 7.0): a write over the end writes nothing
+/// unless it starts in a piece before.
+#[test]
+fn a_write_past_a_growth_sealed_memfd_s_end_is_refused_by_2_mib_pieces() {
+    const HUGE: u64 = 2 << 20;
+    let mut f = fixture();
+    let eperm = errno(Errno::EPERM);
+    let buf = f.ret(syscalls::nr::MMAP, &[0, HUGE, 3, 0x22, u64::MAX, 0]);
+    let (iov, half) = (DATA + 0x200, 3500);
+    for (at, value) in [(0, buf), (8, half), (16, buf), (24, half)] {
+        f.mem.write_u64(GuestAddr(iov + at), value).unwrap();
+    }
+    let fd = grow_sealed(&mut f, 5000);
+    let position = |f: &mut Fixture| f.ret(8, &[fd, 0, 1]);
+    assert_eq!(f.ret(1, &[fd, buf, 7000]), eperm);
+    assert_eq!(f.ret(20, &[fd, iov, 2]), eperm);
+    assert_eq!(position(&mut f), 0);
+    assert_eq!(f.ret(18, &[fd, buf, 1001, 4000]), eperm);
+    assert_eq!(f.ret(296, &[fd, iov, 2, 0]), eperm);
+    assert_eq!(f.ret(18, &[fd, buf, 1000, 4000]), 1000);
+    assert_eq!(f.ret(1, &[fd, buf, 5000]), 5000);
+    // Over a piece's end: what is before it, then nothing.
+    let fd = grow_sealed(&mut f, HUGE + 5000);
+    assert_eq!(f.ret(18, &[fd, buf, 7000, HUGE - 100]), 100);
+    assert_eq!(f.ret(18, &[fd, buf, 7000, HUGE]), eperm);
+    assert_eq!(f.ret(18, &[fd, buf, 5100, HUGE - 100]), 5100);
+}
+/// `sendfile` and `copy_file_range` write what the pipe between holds at a
+/// time, 16 pages of the input, and a splice from a pipe what it has.
+#[test]
+fn a_copy_past_a_growth_sealed_memfd_s_end_is_refused_by_pipefuls() {
+    let mut f = fixture();
+    let eperm = errno(Errno::EPERM);
+    f.mem.write(GuestAddr(DATA + 0x100), b"in\0").unwrap();
+    let input = f.ret(319, &[DATA + 0x100, 0]);
+    assert_eq!(f.ret(77, &[input, 200_000]), 0);
+    let (from, to) = (DATA + 0x200, DATA + 0x208);
+    for (start, copied) in [(0, 65536), (100, 65436)] {
+        let fd = grow_sealed(&mut f, 70_000);
+        f.mem.write_u64(GuestAddr(from), start).unwrap();
+        assert_eq!(f.ret(40, &[fd, input, from, 100_000]), copied);
+        assert_eq!(f.ret(40, &[fd, input, from, 100_000]), eperm);
+        f.mem.write_u64(GuestAddr(from), start).unwrap();
+        f.mem.write_u64(GuestAddr(to), 0).unwrap();
+        let copy = [input, from, fd, to, 100_000, 0];
+        assert_eq!(f.ret(326, &copy), copied);
+        assert_eq!(f.mem.read_u64(GuestAddr(to)).unwrap(), copied);
+        assert_eq!(f.ret(326, &copy), eperm);
+    }
+    let fd = grow_sealed(&mut f, 5000);
+    assert_eq!(f.ret(22, &[from]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(from), &mut ends).unwrap();
+    let [read, write] =
+        [0, 4].map(|at| u64::from(u32::from_le_bytes(ends[at..at + 4].try_into().unwrap())));
+    assert_eq!(f.ret(1, &[write, DATA + 0x1000, 4096]), 4096);
+    assert_eq!(f.ret(1, &[write, DATA + 0x1000, 2904]), 2904);
+    assert_eq!(f.ret(275, &[read, 0, fd, 0, 7000, 0]), eperm);
+    assert_eq!(f.ret(275, &[read, 0, fd, 0, 5000, 0]), 5000);
+}
+/// The seals are asked before the buffer is read (`write_begin`, then the
+/// copy), unless the write starts past the end, where master faults the
+/// buffer in first.
+#[test]
+fn a_sealed_memfd_refuses_a_write_before_its_buffer_faults() {
+    let mut f = fixture();
+    let (eperm, efault) = (errno(Errno::EPERM), errno(Errno::EFAULT));
+    let buf = f.ret(syscalls::nr::MMAP, &[0, 8192, 3, 0x22, u64::MAX, 0]);
+    let bad = buf + 4096;
+    assert_eq!(f.ret(11, &[bad, 4096]), 0);
+    let fd = grow_sealed(&mut f, 5000);
+    assert_eq!(f.ret(1, &[fd, buf, 7000]), eperm);
+    assert_eq!(f.ret(18, &[fd, bad, 100, 4950]), eperm);
+    assert_eq!(f.ret(18, &[fd, bad, 50, 4950]), efault);
+    assert_eq!(f.ret(18, &[fd, bad, 100, 5000]), eperm);
+    assert_eq!(f.ret(18, &[fd, bad, 100, 5001]), efault);
+    assert_eq!(f.ret(18, &[fd, bad - 10, 100, 5001]), eperm);
+    assert_eq!(f.ret(18, &[fd, buf, 5000, 0]), 4096);
+    assert_eq!(f.ret(72, &[fd, 1033, 8]), 0); // F_SEAL_WRITE
+    assert_eq!(f.ret(1, &[fd, bad, 10]), eperm);
+    assert_eq!(f.ret(18, &[fd, buf, 5000, 0]), eperm);
 }
 #[test]
 fn memfd_pages_faults_bring_in_count_in_its_blocks() {
@@ -11456,6 +11594,23 @@ mod io_uring {
     }
 
     #[test]
+    fn a_write_past_a_growth_sealed_memfd_s_end_is_refused() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let fd = grow_sealed(&mut f, 5000);
+        let mut write = |len: u32, at: u64| {
+            let mut e = sqe(23, 1); // IORING_OP_WRITE
+            e[4..8].copy_from_slice(&(fd as i32).to_le_bytes());
+            e[8..16].copy_from_slice(&at.to_le_bytes());
+            e[16..24].copy_from_slice(&DATA.to_le_bytes());
+            e[24..28].copy_from_slice(&len.to_le_bytes());
+            one(&mut f, &r, &e)
+        };
+        assert_eq!(write(1001, 4000), -1);
+        assert_eq!(write(1000, 4000), 1000);
+    }
+
+    #[test]
     fn splices_move_bytes_and_wait_for_them() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -14708,7 +14863,8 @@ mod old_time_calls {
         let path_only = f.ret(2, &[DATA, 0o10000000, 0]);
         assert_eq!(f.ret(306, &[path_only]), errno(Errno::EBADF));
         assert_eq!(f.ret(187, &[fd, 0, 4096]), 0);
-        assert_eq!(f.ret(187, &[fd, -1i64 as u64, 4096]), 0);
+        // A negative offset is EINVAL as in Linux master (0 in 7.0).
+        assert_eq!(f.ret(187, &[fd, -1i64 as u64, 4096]), errno(Errno::EINVAL));
         assert_eq!(f.ret(187, &[fd, 0, u64::MAX]), errno(Errno::EINVAL));
         assert_eq!(f.ret(187, &[path_only, 0, 1]), errno(Errno::EBADF));
         let write_only = f.ret(2, &[DATA, 0o1, 0]);
@@ -17654,8 +17810,8 @@ mod page_nodes {
         assert_eq!(f.ret(440, &[0, ARRAY, 1, 3, 0]), ebadf);
         assert_eq!(f.ret(440, &[pidfd, ARRAY, 1025, 3, 0]), einval);
         assert_eq!(f.ret(440, &[pidfd, 8, 1, 3, 0]), efault);
-        // The count is an `unsigned int` to import_iovec.
-        assert_eq!(f.ret(440, &[pidfd, ARRAY, 1 | 1 << 32, 3, 0]), 0x1000);
+        // The count is read whole, as in Linux master (cut to 32 bits in 7.0).
+        assert_eq!(f.ret(440, &[pidfd, ARRAY, 1 | 1 << 32, 3, 0]), einval);
         // A misaligned range stops the call, after the ones before it.
         f.mem.write_u64(GuestAddr(ARRAY + 16), AREA + 1).unwrap();
         assert_eq!(f.ret(440, &[pidfd, ARRAY, 2, 3, 0]), 0x1000);

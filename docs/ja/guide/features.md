@@ -151,7 +151,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `copy_file_range` は、同じマウントにある 2 つの通常のファイルの間でコピーし（マウントを
   またぐと `EXDEV`）、入力の末尾で止まります。確かめる順番は Linux と同じです（`EISDIR`、
   `EINVAL`、`EBADF`、`EOVERFLOW`、同じファイルの中で範囲が重なると `EINVAL`）。
-  `sendfile` は、通常のファイルを書き込める任意のファイルに送ります。パイプへは Linux の
+  `RLIMIT_FSIZE` を確かめるのは、コピーするものがあるときだけです。`sendfile` は、通常のファイルを書き込める任意のファイルに送ります。パイプへは Linux の
   `splice_file_to_pipe` と同じく `splice` として送り、空きができたら入る分だけを送って、それ以上は
   待ちません。最初に空きを待つのは、パイプが `O_NONBLOCK` でないときだけです。どちらも、渡されたオフセットかファイルの位置を進めます。`sendfile` は、
   失敗したときもオフセットを書き戻します。
@@ -361,8 +361,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `MFD_ALLOW_SEALING` がなければ `F_SEAL_SEAL` から始まり（`MFD_NOEXEC_SEAL` なら
   `F_SEAL_EXEC`）、tmpfs と同じくファイルを制限します。`F_SEAL_WRITE` と
   `F_SEAL_FUTURE_WRITE` は書き込み・穴あけ・書き込める共有マッピングを、
-  `F_SEAL_SHRINK` と `F_SEAL_GROW` は大きさを（書き込みはファイルの中で終わる最後の
-  ページで止まります）、`F_SEAL_EXEC` は実行ビットを、どれも `EPERM` で拒みます。
+  `F_SEAL_SHRINK` と `F_SEAL_GROW` は大きさを（tmpfs には最大の folio の分ずつ
+  求めるので、書き込みはファイルの中の最後の 2 MiB の境で止まり、`sendfile` と
+  `copy_file_range` は入力の 16 ページずつのうち収まる最後の分の後で止まります）、`F_SEAL_EXEC` は実行ビットを、どれも `EPERM` で拒みます。
   memfd のマッピングのフォールトは、`shmem_fault` と同じようにそのページをファイルに
   持ち込み（プライベートマッピングの読み込みやコピーオンライトのフォールトも同じ）、
   `st_blocks` はそれを数えます。tmpfs マウントのファイルも同じです。
@@ -422,13 +423,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `u32` は下位 32 ビットを、`umode_t` は下位 16 ビットを読みます。レジスタの残りを
   0 にせずに呼ぶもの（fish の `fcntl`）でも、Linux と同じ結果になります。ポインタと
   `long`・`unsigned long`・`size_t`・`loff_t` の引数はそのまま全体を読むので、`prot` の
-  32 ビットより上が立っている `mprotect` は `EINVAL` のままです。ただし `readv`・`writev`
-  などの iovec の数（`process_vm_readv`・`process_vm_writev` の手元側、`vmsplice`、
-  ベクタを使う `io_submit` の要求の `aio_nbytes` も）は例外で、下位 32 ビットだけを読みます。
-  CI のランナーのカーネルはこの数を `unsigned` として `import_iovec` に渡すので、
-  `0x100000001` は要素 1 つになります。Linux master は 965e5e451146（2026-11-05）から
-  全体を読み、そうした数を `EINVAL` にします。paludarium は CI のカーネルがそうなってから
-  合わせます。システムコールの番号も、
+  32 ビットより上が立っている `mprotect` は `EINVAL` のままで、`readv`
+  などの iovec の数が 32 ビットを超えるときも同じです。システムコールの番号も、
   Linux の `do_syscall_64` が `int` で受け取るのと同じく `rax` の下位 32 ビットから読み、
   負の番号は `ENOSYS` です。
 
@@ -4426,13 +4422,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 です。マウントしたディレクトリのファイルでは、渡した両方の時刻がホストに残ります。
   umask は、Linux で `CLONE_FS` が共有するのと同じく、スレッドの間で共有します。
   `fsync` と `fdatasync` はファイルとディレクトリでは成功し、パイプ・ソケット・端末では
-  `EINVAL` を返します。`fadvise64` はヒントとして受け付けます。
+  `EINVAL` を返します。`fadvise64` はヒントとして受け付けます（負の位置と長さは
+  `EINVAL`）。
   `utime`・`utimes`・`futimesat` は、Linux の `do_futimesat` と同じく、`utimensat` の古い形です。
   秒単位、または 2 つの `struct timeval` を受け取ります。マイクロ秒は 100 万未満でなければならず
   （`EINVAL`。パスより先に確かめます）、時刻を渡さなければ今の時刻にし、`futimesat` にパスを
   渡さなければその記述子の時刻を設定します。`syncfs` は、`sync` と同じく、どの記述子でも
   成功します。`readahead` は、読むために開いた（`EBADF`）通常のファイルかブロックデバイスの
-  記述子（`EINVAL`）と、`loff_t` として負でない数（`EINVAL`）を受け取ります。満たすキャッシュは
+  記述子（`EINVAL`）と、`loff_t` として負でない位置と数（`EINVAL`）を受け取ります。満たすキャッシュは
   ありません。
   `sync_file_range` は、Linux と同じくフラグと範囲（`EINVAL`）、次にファイル（通常の
   ファイル、ディレクトリー、ブロックデバイス以外は `ESPIPE`）を確かめ、共有のマッピングへの

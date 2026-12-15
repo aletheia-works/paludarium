@@ -32838,7 +32838,9 @@ static long ot_mtime(const char *path) {
     return stat(path, &st) ? -errno : (long)st.st_mtim.tv_sec * 1000000L + st.st_mtim.tv_nsec / 1000;
 }
 /* utime, utimes and futimesat, syncfs and readahead, as Linux 6.12's.
- * Only modification times are compared. */
+ * Only modification times are compared. readahead with a negative offset is
+ * left out: EINVAL in Linux master (generic_fadvise, 0fd66c343ce7), 0 in 7.0;
+ * a unit test has it. */
 static int old_times_case(void) {
     char dir[] = "/tmp/old-times-XXXXXX";
     if (!mkdtemp(dir)) return 80;
@@ -32878,9 +32880,8 @@ static int old_times_case(void) {
     int po = open(path, O_PATH);
     printf("syncfs=%ld badf=%ld path=%ld\n", ot_errno(syscall(SYS_syncfs, (long)fd)),
            ot_errno(syscall(SYS_syncfs, 99L)), ot_errno(syscall(SYS_syncfs, (long)po)));
-    printf("readahead=%ld negative-offset=%ld huge=%ld pipe=%ld write-only=%ld path=%ld badf=%ld\n",
+    printf("readahead=%ld huge=%ld pipe=%ld write-only=%ld path=%ld badf=%ld\n",
            ot_errno(syscall(SYS_readahead, (long)fd, 0L, 4096L)),
-           ot_errno(syscall(SYS_readahead, (long)fd, -1L, 4096L)),
            ot_errno(syscall(SYS_readahead, (long)fd, 0L, -1L)),
            ot_errno(syscall(SYS_readahead, (long)p[0], 0L, 1L)),
            ot_errno(syscall(SYS_readahead, (long)wo, 0L, 1L)),
@@ -34493,7 +34494,8 @@ static int page_nodes_worker(void) {
     printf("madvise-not-pidfd=%ld\n", pn(syscall(440, (long)gate[1], iov, 1L, 3L, 0U)));
     printf("madvise-too-many=%ld\n", pn(syscall(440, self, iov, 1025L, 3L, 0U)));
     printf("madvise-vector-fault=%ld\n", pn(syscall(440, self, (void *)8, 1L, 3L, 0U)));
-    printf("madvise-high-count=%ld\n", pn(syscall(440, self, iov, 1L | 1L << 32, 3L, 0U)));
+    /* A count past 32 bits is left out: EINVAL in Linux master, cut to 32
+       bits in 7.0 (965e5e451146); a unit test has it. */
     p[0] = 7;
     printf("madvise-dontneed=%ld\n", pn(syscall(440, self, iov, 1L, 4L, 0U)));
     printf("after-dontneed=%d\n", p[0]);

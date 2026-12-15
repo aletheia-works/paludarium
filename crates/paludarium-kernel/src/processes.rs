@@ -5391,8 +5391,7 @@ impl Kernel {
         if a[4] as u32 != 0 {
             return Err(Errno::EINVAL);
         }
-        let ranges =
-            crate::files::iovecs_checked(mem, a[1], u64::from(a[2] as u32), |_, _| Ok(()))?;
+        let ranges = crate::files::iovecs_checked(mem, a[1], a[2], |_, _| Ok(()))?;
         let esrch = Errno(3);
         let pidfd = a[0] as i32;
         let target = if pidfd == PIDFD_SELF_THREAD || pidfd == PIDFD_SELF_THREAD_GROUP {

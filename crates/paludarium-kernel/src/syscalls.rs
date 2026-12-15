@@ -5110,13 +5110,14 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         }
         // FIONREAD (SIOCINQ) and SIOCOUTQ of a pipe, a socket or a regular
         // file, which Linux's `do_vfs_ioctl` answers with the size past the
-        // offset, cut to an int. The host's standard streams are not read.
+        // offset, or the nearest int. The host's standard streams are not read.
         if matches!(a[1], 0x541b | 0x5411) && c.files.stdio_channel(a[0])?.is_none() {
             let count = match crate::sockets::queued(&file, a[1] == 0x5411) {
                 Some(count) => count? as i64,
                 None => match file.stat() {
                     Ok(stat) if a[1] == 0x541b && stat.mode & 0o170000 == 0o100000 => {
-                        stat.size as i64 - file.seek(0, 1)? as i64
+                        (stat.size as i64 - file.seek(0, 1)? as i64)
+                            .clamp(i32::MIN.into(), i32::MAX.into())
                     }
                     _ => return Err(Errno::ENOTTY),
                 },

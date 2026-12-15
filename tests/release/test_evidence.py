@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import re
+import ssl
 import sys
 import tempfile
 import unittest
@@ -540,6 +541,10 @@ class Evidence(unittest.TestCase):
             TimeoutError("timed out"),
             ConnectionResetError("reset"),
             http.client.IncompleteRead(b""),
+            ssl.SSLError("bad record mac"),
+            OSError("network is down"),
+            http.client.BadStatusLine(""),
+            http.client.LineTooLong("header line"),
         ):
             for route, body in self.WRITES:
                 with self.subTest(error=repr(error), route=route):

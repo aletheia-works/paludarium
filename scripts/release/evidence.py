@@ -104,12 +104,10 @@ class GitHubApi(acceptance.GitHubApi):
                 response.read()
         except urllib.error.HTTPError as error:
             raise ValueError(f"GitHub request refused: {error.code:d} {route}") from error
-        except (
-            urllib.error.URLError,
-            ConnectionError,
-            TimeoutError,
-            http.client.IncompleteRead,
-        ) as error:
+        except (OSError, http.client.HTTPException) as error:
+            # Every other way to lose the answer: URLError, a dropped
+            # connection, a timeout, a TLS error, or a malformed or cut-short
+            # response (BadStatusLine, LineTooLong, IncompleteRead).
             raise ValueError(
                 f"GitHub unreachable: POST {route} (it may have taken effect; not sent again)"
             ) from error

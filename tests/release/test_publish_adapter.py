@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -291,7 +292,7 @@ class PublishAdapterTests(unittest.TestCase):
             url = req.full_url.split("?")[0]
             if url not in lost:
                 lost.add(url)
-                raise check.http.client.RemoteDisconnected("closed")
+                raise http.client.RemoteDisconnected("closed")
             return request(req, timeout)
 
         self.request = flaky

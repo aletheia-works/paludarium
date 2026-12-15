@@ -8,6 +8,8 @@ import io
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -618,7 +620,7 @@ class AdapterTests(unittest.TestCase):
             A.GitHubApi("t", opener).get("actions/runs/1/jobs")
         self.assertEqual(len(opener.requests), len(policy.READ_RETRY_DELAYS) + 1)
         self.assertEqual(sleep.call_count, len(policy.READ_RETRY_DELAYS))
-        # Not a lost connection or a timeout (DNS, TLS): not tried again.
+        # A URLError whose reason is not an error of the request: not tried again.
         opener = self.Opener(error=urllib.error.URLError("down"))
         with patch.object(policy.time, "sleep") as sleep:
             with self.assertRaisesRegex(ValueError, "unreachable"):
@@ -639,6 +641,15 @@ class AdapterTests(unittest.TestCase):
             urllib.error.URLError(ConnectionRefusedError(111, "refused")),
             http.client.IncompleteRead(b"{"),
             urllib.error.HTTPError(API, 502, "bad gateway", {}, io.BytesIO(b"")),
+            # Lost while reading the body: TLS, the network, a malformed answer.
+            ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            OSError(101, "Network is unreachable"),
+            http.client.BadStatusLine("HTTP/1.1 ???"),
+            http.client.LineTooLong("header line"),
+            # Lost while connecting: TLS, the network, DNS.
+            urllib.error.URLError(ssl.SSLEOFError("EOF occurred in violation of protocol")),
+            urllib.error.URLError(OSError(101, "Network is unreachable")),
+            urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution")),
         ):
             with self.subTest(error=repr(error)):
                 opener = self.Opener(errors=[error, error])
@@ -664,6 +675,9 @@ class AdapterTests(unittest.TestCase):
             http.client.RemoteDisconnected("closed"),
             TimeoutError("timed out"),
             http.client.IncompleteRead(b"{"),
+            ssl.SSLError("bad record mac"),
+            OSError(101, "Network is unreachable"),
+            http.client.BadStatusLine("HTTP/1.1 ???"),
         ):
             with self.subTest(error=repr(error)):
                 opener = self.Opener(error=error)
@@ -674,6 +688,21 @@ class AdapterTests(unittest.TestCase):
                 ):
                     A.GitHubApi("t", opener).get("actions/runs/1")
                 self.assertEqual(len(opener.requests), len(policy.READ_RETRY_DELAYS) + 1)
+
+    # A certificate that fails verification does not pass on a new try: it
+    # stops at once, as unreachable.
+    def test_a_certificate_that_fails_verification_is_not_read_again(self):
+        failed = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        for error in (urllib.error.URLError(failed), failed):
+            with self.subTest(error=repr(error)):
+                opener = self.Opener(error=error)
+                with (
+                    patch.object(policy.time, "sleep") as sleep,
+                    self.assertRaisesRegex(ValueError, "GitHub unreachable"),
+                ):
+                    A.GitHubApi("t", opener).get("actions/runs/1")
+                self.assertEqual(len(opener.requests), 1)
+                sleep.assert_not_called()
 
     def test_redirect_to_storage_drops_token(self):
         handler = A._DropAuthorizationOnRedirect()

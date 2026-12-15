@@ -403,10 +403,12 @@ On partial failure, preserve `publication-progress.json` (the run's artifact
 the receipts and the redacted output of each command), attempted uploads,
 unverified uploads and all logs. Do not delete, replace, move a tag or retry
 publication automatically. The scripts themselves try a read (a GET) of the
-GitHub API or of crates.io, npm or JSR again only when it lost its
-connection, timed out or got a 5xx answer, after 5, 20 and 60 seconds
-(`READ_RETRY_DELAYS` in `scripts/release/policy.py`). A registry's 404, the
-answer that a version is not there yet, is not tried again. They never send
+GitHub API or of crates.io, npm or JSR again only when it got no answer (a
+lost connection, a timeout, a TLS, network or DNS failure, a malformed answer)
+or a 5xx answer, after 5, 20 and 60 seconds (`READ_RETRY_DELAYS` in
+`scripts/release/policy.py`). A registry's 404, the answer that a version is
+not there yet, is not tried again, nor is a certificate that failed
+verification, which stops at once as unreachable. They never send
 a write (a POST, or a `cargo`, `npm` or `deno` publish) again, as a lost
 answer does not say whether it took effect. An owner must inspect registry
 state and propose the remaining recovery. Re-running the stopped jobs of the same `Publish`

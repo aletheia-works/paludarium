@@ -4,7 +4,6 @@ import argparse
 import base64
 import contextlib
 import hashlib
-import http.client
 import json
 import os
 import re
@@ -383,16 +382,17 @@ def registry_request(url):
 
 
 # What a read raises when it never got an answer: a failure still transient
-# after the last try (policy.transient), or a URLError that is never tried
-# again, such as a DNS or TLS failure. An HTTPError, also a URLError, is an
-# answer and is told apart first.
-UNREACHABLE = (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead)
+# after the last try, or one never tried again, such as a certificate that
+# failed verification (policy.transient). An HTTPError, also a URLError, is
+# an answer and is told apart first.
+UNREACHABLE = policy.UNREACHABLE
 
 
 def registry_read(url, limit, timeout=30, fresh=None):
-    """The body of a registry GET, at most limit bytes. A lost connection, a
-    timeout or a 5xx is tried again (policy.read_with_retries); a 404, the
-    answer that the version is not there yet, and any other answer are not.
+    """The body of a registry GET, at most limit bytes. No answer (but a
+    certificate that failed verification) or a 5xx is tried again
+    (policy.read_with_retries); a 404, the answer that the version is not
+    there yet, and any other answer are not.
     Uploads (cargo, npm and deno publish) never come here. fresh, when given,
     makes the URL of each try (jsr_uncached)."""
 
@@ -526,12 +526,7 @@ def github(route):
         return policy.read_with_retries(read, "GitHub " + route)
     except urllib.error.HTTPError as error:
         raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
-    except (
-        urllib.error.URLError,
-        ConnectionError,
-        TimeoutError,
-        http.client.IncompleteRead,
-    ) as error:
+    except UNREACHABLE as error:
         # As acceptance.GitHubApi says it, once the retries are spent.
         raise ValueError("GitHub unreachable: " + route) from error
 

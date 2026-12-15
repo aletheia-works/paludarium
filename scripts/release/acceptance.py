@@ -14,7 +14,6 @@ proves the registry side.
 
 import argparse
 import hashlib
-import http.client
 import io
 import json
 import os
@@ -196,12 +195,7 @@ class GitHubApi:
             data = policy.read_with_retries(read, "GitHub " + url)
         except urllib.error.HTTPError as error:
             raise ValueError(f"GitHub evidence unavailable: {error.code:d} {url}") from error
-        except (
-            urllib.error.URLError,
-            ConnectionError,
-            TimeoutError,
-            http.client.IncompleteRead,
-        ) as error:
+        except policy.UNREACHABLE as error:
             raise ValueError(f"GitHub unreachable: {url}") from error
         policy.require(len(data) <= limit, "GitHub response too large: " + url)
         return data

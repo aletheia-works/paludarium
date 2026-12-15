@@ -60,10 +60,12 @@ runner が取らなかった job（GitHub の「was not acquired by Runner」の
 （`scripts/release/evidence.py`）が自分で再実行します。GitHub は、証拠のトークンが起動した
 run には `workflow_run` を起こさないためです。
 
-リリースのスクリプトは、GitHub API と crates.io・npm・JSR の読み取り（GET）が、接続が切れた、
-タイムアウトした、5xx が返ったときに限り、5 秒、20 秒、60 秒待ってやり直します
+リリースのスクリプトは、GitHub API と crates.io・npm・JSR の読み取り（GET）に答えが
+返らなかった（接続が切れた、タイムアウトした、TLS・ネットワーク・DNS で失敗した、答えの形が
+壊れていた）か、5xx が返ったときに限り、5 秒、20 秒、60 秒待ってやり直します
 （`scripts/release/policy.py` の `READ_RETRY_DELAYS`）。レジストリの 404 は「その版はまだない」
-という答えなので、やり直しません。書き込み（POST や `cargo`・`npm`・`deno` の publish）は、
+という答えなので、やり直しません。証明書の検証に失敗したときも、やり直しても変わらないので、
+その場で「unreachable」として止めます。書き込み（POST や `cargo`・`npm`・`deno` の publish）は、
 答えが届かなくても反映されたかどうか分からないので、やり直しません。
 
 確かめの job がエミュレーターと関係のない理由（ブラウザーがページを読み込めなかった、

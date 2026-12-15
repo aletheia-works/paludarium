@@ -3,6 +3,7 @@
 import http.client
 import json
 import re
+import ssl
 import sys
 import time
 import tomllib
@@ -44,20 +45,29 @@ def require(value, message):
 
 
 # Seconds before each new try of a read (a GET) of the GitHub API or of a
-# registry (crates.io, npm, JSR) that lost its connection, timed out or got a
-# 5xx answer (Publish run 49308895635 attempt 3 stopped on one
-# RemoteDisconnected from the GitHub API). Writes (POSTs, registry uploads)
-# are never tried again: a lost answer does not say whether they took effect.
+# registry (crates.io, npm, JSR) that got no answer (a lost connection, a
+# timeout, a TLS, network or DNS failure, a malformed answer) or a 5xx answer
+# (Publish run 49308895635 attempt 3 stopped on one RemoteDisconnected from
+# the GitHub API). Writes (POSTs, registry uploads) are never tried again: a
+# lost answer does not say whether they took effect.
 READ_RETRY_DELAYS = (5, 20, 60)
+
+# What a request raises when it got no answer: every OSError (URLError, a
+# lost connection, a timeout, a TLS, network or DNS failure) and every
+# HTTPException (IncompleteRead, BadStatusLine, LineTooLong). An HTTPError,
+# also an OSError, is an answer: every caller tells it apart first.
+UNREACHABLE = (OSError, http.client.HTTPException)
 
 
 def transient(error):
-    """Whether a read that failed so may succeed when tried again."""
+    """Whether a read that failed so may succeed when tried again: a 5xx, or
+    no answer, except a certificate that failed verification, which a new
+    try does not change."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code >= 500
     if isinstance(error, urllib.error.URLError):
-        return isinstance(error.reason, (ConnectionError, TimeoutError))
-    return isinstance(error, (ConnectionError, TimeoutError, http.client.IncompleteRead))
+        error = error.reason
+    return isinstance(error, UNREACHABLE) and not isinstance(error, ssl.SSLCertVerificationError)
 
 
 def read_with_retries(read, what):

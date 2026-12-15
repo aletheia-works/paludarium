@@ -1,8 +1,11 @@
 import copy
+import http.client
 import io
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -250,10 +253,15 @@ class CheckTests(unittest.TestCase):
     def test_registry_reads_lost_to_the_connection_or_a_timeout_are_read_again(self):
         url = check.CRATES_API + "paludarium/0.1.0"
         for error in (
-            check.http.client.RemoteDisconnected("closed"),
+            http.client.RemoteDisconnected("closed"),
             TimeoutError("timed out"),
             urllib.error.URLError(ConnectionResetError(104, "reset")),
             urllib.error.HTTPError(url, 502, "bad gateway", {}, None),
+            ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            OSError(101, "Network is unreachable"),
+            http.client.BadStatusLine("HTTP/1.1 ???"),
+            urllib.error.URLError(ssl.SSLEOFError("EOF occurred in violation of protocol")),
+            urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution")),
         ):
             with self.subTest(error=repr(error)):
                 urlopen, urls = self.registry_answers(error, b'{"version": {}}')
@@ -290,7 +298,7 @@ class CheckTests(unittest.TestCase):
 
     def test_a_registry_read_lost_on_every_try_is_unreachable(self):
         url = check.CRATES_API + "paludarium/0.1.0"
-        lost = check.http.client.RemoteDisconnected("closed")
+        lost = http.client.RemoteDisconnected("closed")
         for query, message in (
             (check.registry_version, "registry unreachable; version state unknown"),
             (check.registry_present, "registry unreachable; presence unknown"),
@@ -305,6 +313,34 @@ class CheckTests(unittest.TestCase):
                 ):
                     query(url)
                 self.assertEqual(len(urls), len(policy.READ_RETRY_DELAYS) + 1)
+
+    # Lost on every try in a way the old list missed, or refused by a
+    # certificate check, which is not tried again: still a ValueError.
+    def test_every_registry_read_without_an_answer_is_unreachable(self):
+        url = check.CRATES_API + "paludarium/0.1.0"
+        tries = len(policy.READ_RETRY_DELAYS) + 1
+        failed = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        for error, count in (
+            (ssl.SSLError("bad record mac"), tries),
+            (OSError(101, "Network is unreachable"), tries),
+            (http.client.LineTooLong("header line"), tries),
+            (urllib.error.URLError(failed), 1),
+        ):
+            for query, message in (
+                (check.registry_json, "registry unreachable: "),
+                (check.registry_present, "registry unreachable; presence unknown"),
+                (check.registry_version, "registry unreachable; version state unknown"),
+            ):
+                with self.subTest(error=repr(error), query=query.__name__):
+                    urlopen, urls = self.registry_answers(*[error] * tries)
+                    with (
+                        patch.object(check.urllib.request, "urlopen", side_effect=urlopen),
+                        patch.object(policy.time, "sleep"),
+                        redirect_stderr(io.StringIO()),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        query(url)
+                    self.assertEqual(len(urls), count)
 
     def test_a_registry_json_read_lost_on_every_try_is_unreachable(self):
         url = check.NPM_PACKAGE_URL + "/0.1.0"
@@ -330,7 +366,7 @@ class CheckTests(unittest.TestCase):
 
     def test_an_npm_tarball_read_lost_on_every_try_is_unreachable(self):
         url = check.NPM_TARBALL_URL.format("0.1.0")
-        lost = check.http.client.RemoteDisconnected("closed")
+        lost = http.client.RemoteDisconnected("closed")
         urlopen, urls = self.registry_answers(*[lost] * (len(policy.READ_RETRY_DELAYS) + 1))
         with (
             patch.object(check.urllib.request, "urlopen", side_effect=urlopen),

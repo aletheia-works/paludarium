@@ -4,9 +4,12 @@ import http.client
 import io
 import json
 import os
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -215,6 +218,54 @@ class ApiTests(unittest.TestCase):
             check.github("actions/runs/1")
         self.assertEqual(urlopen.call_count, len(policy.READ_RETRY_DELAYS) + 1)
 
+    def test_tls_network_dns_and_malformed_answers_are_read_again(self):
+        for error in (
+            ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            OSError(101, "Network is unreachable"),
+            http.client.BadStatusLine("HTTP/1.1 ???"),
+            urllib.error.URLError(ssl.SSLEOFError("EOF occurred in violation of protocol")),
+            urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution")),
+        ):
+            with self.subTest(error=repr(error)):
+                with (
+                    patch.dict(os.environ, self.env),
+                    patch.object(
+                        check.urllib.request,
+                        "urlopen",
+                        side_effect=[error, io.BytesIO(b'{"id":1}')],
+                    ) as urlopen,
+                    patch.object(policy.time, "sleep") as sleep,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(check.github("actions/runs/1")["id"], 1)
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(policy.READ_RETRY_DELAYS[0])
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(
+                check.urllib.request, "urlopen", side_effect=ssl.SSLError("bad record mac")
+            ) as urlopen,
+            patch.object(policy.time, "sleep"),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "GitHub unreachable: actions/runs/1"),
+        ):
+            check.github("actions/runs/1")
+        self.assertEqual(urlopen.call_count, len(policy.READ_RETRY_DELAYS) + 1)
+
+    def test_a_certificate_that_fails_verification_is_not_read_again(self):
+        failed = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(
+                check.urllib.request, "urlopen", side_effect=urllib.error.URLError(failed)
+            ) as urlopen,
+            patch.object(policy.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "GitHub unreachable: actions/runs/1"),
+        ):
+            check.github("actions/runs/1")
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
     def test_a_client_error_is_not_read_again(self):
         error = check.urllib.error.HTTPError("https://example.invalid", 404, "absent", {}, None)
         with (
@@ -259,7 +310,7 @@ class ApiTests(unittest.TestCase):
         # The download ends as a ValueError whether GitHub answered an error or
         # never answered, even after the last try.
         for error, message in (
-            (check.http.client.RemoteDisconnected("closed"), "GitHub unreachable: acceptance"),
+            (http.client.RemoteDisconnected("closed"), "GitHub unreachable: acceptance"),
             (TimeoutError("timed out"), "GitHub unreachable: acceptance"),
             (
                 check.urllib.error.HTTPError(

@@ -345,12 +345,37 @@ mod tests {
     fn invalid_descriptor_errno_is_linux() {
         assert_eq!(terminal_info(-1), Err(Errno::EBADF));
     }
+    /// The test `name` of this module again, alone in a process of its own
+    /// that has `variable` set.
+    fn alone(name: &str, variable: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                &format!("macos::tests::{name}"),
+                "--test-threads=1",
+            ])
+            .env(variable, "1");
+        command
+    }
+    /// In a process of its own, where no other test's thread can be handed
+    /// the number of the closed descriptor before it is looked at.
     #[test]
     fn pty_drop_closes_descriptor() {
-        let (_master, slave) = pty();
-        let fd = slave.as_raw_fd();
-        drop(slave);
-        assert_eq!(terminal_info(fd), Err(Errno::EBADF));
+        const CHILD: &str = "PALUDARIUM_MACOS_CLOSED_PTY";
+        if std::env::var_os(CHILD).is_some() {
+            let (_master, slave) = pty();
+            let fd = slave.as_raw_fd();
+            drop(slave);
+            assert_eq!(terminal_info(fd), Err(Errno::EBADF));
+            return;
+        }
+        let output = alone("pty_drop_closes_descriptor", CHILD).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
     }
     #[test]
     fn stderr_terminal_in_child() {
@@ -366,13 +391,7 @@ mod tests {
             return;
         }
         let (_master, slave) = pty();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "macos::tests::stderr_terminal_in_child",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
+        let status = alone("stderr_terminal_in_child", CHILD)
             .stderr(std::process::Stdio::from(slave))
             .status()
             .unwrap();

@@ -662,7 +662,7 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
         "bad second half",
         &[i(0x18, 0, 0, 0, 0), i(0, 1, 0, 0, 0), exit()],
     );
-    e.verify("exit with a source", &[mov(0, 0), i(0x95, 0, 1, 0, 0)]);
+    e.verify("exit with a source", &[mov(0, 0), i(0x95, 0, 2, 0, 0)]);
     e.verify(
         "division by zero",
         &[mov(0, 0), i(0x37, 0, 0, 0, 0), exit()],
@@ -674,7 +674,10 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
     );
     e.verify("write the frame pointer", &[mov(10, 0), mov(0, 0), exit()]);
     e.verify("read an unwritten register", &[mov_reg(0, 3), exit()]);
-    e.verify("below the stack", &[mov(0, 0), stx_dw(10, 0, -520), exit()]);
+    e.verify(
+        "below the stack",
+        &[mov(0, 0), stx_dw(10, 0, -2056), exit()],
+    );
     e.verify("at the frame pointer", &[ldx_dw(0, 10, 0), exit()]);
     e.verify("misaligned", &[mov(0, 0), stx_dw(10, 0, -4), exit()]);
     e.verify(
@@ -851,7 +854,7 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
             "read an unwritten register: -13",
             "  log R3 !read_ok",
             "below the stack: -13",
-            "  log invalid write to stack R10 off=-520 size=8",
+            "  log invalid write to stack R10 off=-2056 size=8",
             "at the frame pointer: -13",
             "  log invalid read from stack R10 off=0 size=8",
             "misaligned: -13",

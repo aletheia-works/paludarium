@@ -22,8 +22,8 @@
 //! - a signed division by -1 negates, and a signed remainder by -1 is 0,
 //!   for a register and an immediate alike;
 //! - a shift by a register takes its count modulo the width;
-//! - a bpf-to-bpf call gives the callee a frame of its own, 512 bytes after
-//!   its caller's in the stack's region, and R6 to R9 and the frame pointer
+//! - a bpf-to-bpf call gives the callee a frame of its own, in a region of its
+//!   own, and R6 to R9 and the frame pointer
 //!   back after it;
 //! - a `BPF_LD_ABS` or `BPF_LD_IND` loads the packet's bytes big-endian
 //!   through `bpf_skb_load_helper_8`, `_16` or `_32` (`bpf_gen_ld_abs`),
@@ -53,10 +53,10 @@ pub(crate) const CONTEXT_SIZE: usize = 192;
 const CONTEXT_WITH_TAIL: usize = CONTEXT_SIZE + 24;
 /// `offsetof(struct __sk_buff, cb)` and its end.
 const CB: std::ops::Range<usize> = 48..68;
-/// `MAX_BPF_STACK`.
-const STACK_SIZE: usize = 512;
+/// `MAX_BPF_STACK_JIT`: the verifier lets a frame go that deep.
+const STACK_SIZE: usize = 2048;
 /// `MAX_CALL_FRAMES`: the main program's frame and its callees'.
-const FRAMES: usize = 8;
+const FRAMES: usize = 16;
 /// `BPF_COMPLEXITY_LIMIT_INSNS`. The verifier walks every path a program
 /// may take and takes no back-edge, so no run goes further.
 const STEPS: usize = 1_000_000;
@@ -310,7 +310,8 @@ struct Machine<'a, 'k> {
     packet: &'a Packet<'a>,
     kernel: &'k mut dyn Kernel,
     regs: [u64; 11],
-    stack: [[u8; STACK_SIZE]; FRAMES],
+    /// The main program's frame, and those of the functions called.
+    stack: Vec<[u8; STACK_SIZE]>,
     /// The frames of the functions that called the running one: where
     /// each goes on, and its R6 to R9 and frame pointer.
     callers: Vec<(usize, [u64; 5])>,
@@ -371,7 +372,7 @@ pub(crate) fn run_with_cb(
         packet,
         kernel,
         regs: [0; 11],
-        stack: [[0; STACK_SIZE]; FRAMES],
+        stack: vec![[0; STACK_SIZE]],
         callers: Vec::new(),
         context,
         values: Vec::new(),
@@ -452,7 +453,8 @@ impl Machine<'_, '_> {
                             let mut saved = [0; 5];
                             saved.copy_from_slice(&self.regs[6..=10]);
                             self.callers.push((next, saved));
-                            self.stack[depth] = [0; STACK_SIZE];
+                            self.stack.truncate(depth);
+                            self.stack.push([0; STACK_SIZE]);
                             self.regs[10] = address(frame_region(depth), STACK_SIZE as u64);
                             pc = target(next, i64::from(insn.imm))?;
                         }
@@ -709,8 +711,8 @@ impl Machine<'_, '_> {
     /// The stack of the frame whose region is `region`.
     fn frame(&mut self, region: u64) -> Option<&mut [u8; STACK_SIZE]> {
         match region {
-            STACK => Some(&mut self.stack[0]),
-            r if r > CALLEES && r < DEVICE => Some(&mut self.stack[(r - CALLEES) as usize]),
+            STACK => self.stack.get_mut(0),
+            r if r > CALLEES && r < DEVICE => self.stack.get_mut((r - CALLEES) as usize),
             _ => None,
         }
     }
@@ -721,8 +723,9 @@ impl Machine<'_, '_> {
         match region {
             STACK => out.copy_from_slice(self.stack[0].get(offset..end).ok_or(Fault)?),
             r if r > CALLEES && r < DEVICE => out.copy_from_slice(
-                self.stack[(r - CALLEES) as usize]
-                    .get(offset..end)
+                self.stack
+                    .get((r - CALLEES) as usize)
+                    .and_then(|frame| frame.get(offset..end))
                     .ok_or(Fault)?,
             ),
             CONTEXT => out.copy_from_slice(self.context.get(offset..end).ok_or(Fault)?),
@@ -1600,21 +1603,21 @@ pub(crate) mod tests {
             exit(),
         ];
         assert_eq!(run_on(&p, &[]).unwrap(), 6);
-        // Seven calls deep, each frame's slot its own: the main program's
-        // R0 is 1 + 2 + ... + 8.
+        // Fifteen calls deep, each frame's lowest slot its own: the main
+        // program's R0 is 1 + 2 + ... + 16.
         let mut p = Vec::new();
-        for f in 0..8 {
-            p.push(i(0x7a, 10, 0, -8, f + 1));
-            if f < 7 {
+        for f in 0..16 {
+            p.push(i(0x7a, 10, 0, -2048, f + 1));
+            if f < 15 {
                 p.push(call(3));
             } else {
                 p.push(i(0xb7, 0, 0, 0, 0));
             }
-            p.push(i(0x79, 1, 10, -8, 0));
+            p.push(i(0x79, 1, 10, -2048, 0));
             p.push(i(0x0f, 0, 1, 0, 0));
             p.push(exit());
         }
-        assert_eq!(run_on(&p, &[]).unwrap(), 36);
+        assert_eq!(run_on(&p, &[]).unwrap(), 136);
     }
 
     #[test]

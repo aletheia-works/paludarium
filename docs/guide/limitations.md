@@ -907,16 +907,18 @@ still follow 7.0 and are moving to master
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
   (`struct bpf_map`) and what is past its name,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
-  `may_goto`, indirect jumps, and
+  `may_goto` and `unwind_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader), once the shape's other
-  checks have passed, as Linux makes them past the loop. A recursive call is
-  refused as the test machines' 7.0 refuses it, as the walk goes 9
-  frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
-  before the walk as master does ("recursive call from %s() to %s()",
-  `EINVAL`): the differential tests compare the line with that kernel,
-  and master's check comes here once it has it. What the verifier knows
+  checks have passed, as Linux makes them past the loop. The
+  calls and the stack are master's where the test machines' 7.0 differs,
+  so the unit tests alone check them: a recursive call is refused before
+  the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
+  walk goes 9 frames deep, `E2BIG`), calls go 16 frames deep (8 in 7.0),
+  a chain of them takes 2048 bytes of stack, as with master's x86-64 JIT
+  (512 in 7.0), and an exit may have master's `BPF_UNWIND_EXIT` as its
+  source ("BPF_EXIT uses reserved fields" in 7.0). What the verifier knows
   of a scalar is never more than Linux knows, and is less in places, so
   it may walk both ways of a jump Linux knows goes one way. It follows,
   as Linux does, a division or a remainder only by a known value (a

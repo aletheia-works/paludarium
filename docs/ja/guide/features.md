@@ -6487,13 +6487,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   予約フィールド（クラスごとの "... uses reserved fields"）、`BPF_LD_IMM64` の後半、そして
   命令のあいだの辺です。どの命令にも届き（"unreachable insn %d"）、`BPF_LD_IMM64` の
   途中へのジャンプがないことを確かめます。そのあと、最初の命令からのすべての道を、各レジスタの
-  中身（R1 はコンテキスト、R10 はフレームポインタ、ほかはまだ何もない）と 512 バイトの
+  中身（R1 はコンテキスト、R10 はフレームポインタ、ほかはまだ何もない）と 2048 バイト（JIT のある Linux master と同じ）の
   スタックとともにたどります。書く前に読んだレジスタ（"R%d !read_ok"、`EACCES`）、
   フレームポインタへの書き込み、即値 0 での割り算と幅を超えるシフト（`EINVAL`）、
   Linux が許すポインタの演算（スタックかコンテキストのポインタへのオフセットの足し算、
   ポインタからポインタの引き算、32 ビットの引き算。スタックのポインタからの引き算、ほかの
   演算子、32 ビットの足し算は `EACCES`。2^29 を超えるオフセットは `EINVAL`）、スタックへの
-  読み書き（大きさに揃っていて 512 バイトに収まること、`EACCES`）、スタックにまるごと書いて
+  読み書き（大きさに揃っていて 2048 バイトに収まること、`EACCES`）、スタックにまるごと書いて
   まるごと読むポインタ、Linux がわかるところでのスタックからの読み込みの値（書いた 0 か、
   スピルしたスカラーをその先頭からスピル以下の幅で読んだもの。ロードがゼロ拡張か符号拡張
   します）、スカラーを通した読み込み（"R%d invalid mem access 'scalar'"、
@@ -6595,7 +6595,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スカラーの検査は同じです（"math between fp pointer and ..."）。そうしたポインタを通した
   ロードやストアは、最小のオフセットから最大のオフセットまでのどのバイトにも届きえます。
   オフセットの最大値と最小値はどちらも 0 から 2^29 の内で（"invalid unbounded variable-offset
-  read from stack R%d"、または "write to"）、どのバイトも 512 バイトに収まり（"invalid
+  read from stack R%d"、または "write to"）、どのバイトも 2048 バイトに収まり（"invalid
   variable-offset read from stack R%d var_off=%s off=%d size=%d"、`EACCES`。フレームポインタを
   越えると `EINVAL`）、オフセットのわかっているビットで揃っていなければなりません
   （"misaligned stack access off %s+%d size %d"、`EACCES`）。そうしたストアは、届きうる
@@ -6683,17 +6683,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` は置けません（7.0 と同じく "LD_ABS is not
   allowed in subprogs without BTF"、"tail_call is not allowed in subprogs without BTF"。master
   は受け入れます）。どれも、どの経路をたどるより前に `EINVAL` で断ります。呼ばれた関数は、
-  呼び出し元の R1 から R5 と、自分のフレームポインタと 512 バイトのスタックで始まります。
+  呼び出し元の R1 から R5 と、自分のフレームポインタと 2048 バイトのスタックで始まります。
   その R0 と R6 から R9 は書くまで読めず、呼び出し元の R0 から R5 は呼び出しの後は読めません。
   呼び出し元の R0 には呼ばれた関数の R0 が入ります。呼ばれた関数は、スタックへのポインタを
   返すことも（"cannot return stack pointer to the caller"）、呼び出し元のフレームに置くことも
   できません（"cannot spill pointers to stack into stack frame of the caller"、どちらも
   `EINVAL`）。呼び出し元のスタックは、そこへのポインタを通して読み書きできます。呼び出しの
-  深さは 8 フレームまでです（"the call stack of %d frames is too deep"、`E2BIG`）。再帰呼び出しも、
-  テストのマシンの 7.0 と同じくこれで断ります（master は経路をたどる前に "recursive call from
-  %s() to %s()" で断ります。テストのマシンのカーネルにこれが入ったら、ここでもそうします）。経路を
+  深さは 16 フレームまでです（"the call stack of %d frames is too deep"、`E2BIG`）。再帰呼び出しは、
+  経路をたどる前に断ります（"recursive call from () to ()"、`EINVAL`）。どちらも Linux master と
+  同じです。経路を
   たどった後、呼び出しの連なりのどれでも、各関数のスタックの深さを JIT と同じく 16 バイトに
-  切り上げた和は 512 バイトまでです（"combined stack size of %d calls is %d. Too large"、
+  切り上げた和は 2048 バイトまでです（"combined stack size of %d calls is %d. Too large"、
   `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さが出ます（Linux master と同じく
   "stack depth max %d"）。
 

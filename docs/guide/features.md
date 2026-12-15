@@ -7719,14 +7719,14 @@ kernel.
   ("unreachable insn %d") and no jump into a `BPF_LD_IMM64`. Then it walks
   every path from the first instruction, with what each register holds
   (R1 the context, R10 the frame pointer, the others nothing yet) and the
-  512 bytes of stack: a register read before it is written ("R%d
+  2048 bytes of stack (as Linux master has with its JIT): a register read before it is written ("R%d
   !read_ok", `EACCES`), the frame pointer written, a division by a 0
   immediate and a shift past the width (`EINVAL`), pointer arithmetic as
   Linux allows it (an offset added to the stack or context pointer, a
   pointer less a pointer, a 32-bit difference; no subtraction from the
   stack pointer, no other operator, no 32-bit addition, `EACCES`; an
   offset past 2^29, `EINVAL`), the stack's loads and stores (aligned to
-  their size, within the 512 bytes, `EACCES`), pointers spilled to the
+  their size, within the 2048 bytes, `EACCES`), pointers spilled to the
   stack whole and filled whole, the value of a load of the stack where
   Linux knows it (zeros stored, or a scalar spilled, read from its start
   and no wider than the spill, which the load zero- or sign-extends), a
@@ -7858,7 +7858,7 @@ kernel.
   it may reach any byte from the least offset to the greatest: with the
   offset's greatest and least values each within 2^29 of 0 ("invalid
   unbounded variable-offset read from stack R%d", or "write to"), every
-  byte within the 512 bytes ("invalid variable-offset read from stack
+  byte within the 2048 bytes ("invalid variable-offset read from stack
   R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
   pointer), and aligned by the offset's known bits ("misaligned stack
   access off %s+%d size %d", `EACCES`). Such a store leaves each of
@@ -7967,19 +7967,18 @@ kernel.
   is not allowed in subprogs without BTF", "tail_call is not allowed in
   subprogs without BTF", as 7.0 refuses them; master takes them), all
   `EINVAL` before any path is walked. The callee starts with the caller's
-  R1 to R5 and a frame pointer and 512-byte stack of its own; its R0 and
+  R1 to R5 and a frame pointer and 2048-byte stack of its own; its R0 and
   R6 to R9 are not readable until written, and the caller's R0 to R5 are
   not readable after the call, which gives it the callee's R0. A callee
   may not return a pointer to a stack ("cannot return stack pointer to
   the caller") or store one in a caller's frame ("cannot spill pointers to
   stack into stack frame of the caller", both `EINVAL`), but reads and
-  writes a caller's stack through a pointer to it. Calls go 8 frames deep
-  at most ("the call stack of %d frames is too deep", `E2BIG`), which is
-  how a recursive call is refused, as the test machines' 7.0 does (master
-  refuses one before the walk, "recursive call from %s() to %s()", which
-  comes here once the test machines' kernel has it); after
+  writes a caller's stack through a pointer to it. Calls go 16 frames deep
+  at most ("the call stack of %d frames is too deep", `E2BIG`), and a
+  recursive call is refused before any path is walked ("recursive call
+  from () to ()", `EINVAL`), both as Linux master does; after
   the walk, along every chain of calls, each function's stack depth,
-  rounded up to 16 bytes as with the JIT, adds up to 512 bytes at most
+  rounded up to 16 bytes as with the JIT, adds up to 2048 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
   `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
   depth max %d", as Linux master writes it).

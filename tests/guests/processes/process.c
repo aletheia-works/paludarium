@@ -48565,16 +48565,9 @@ int main(int argc, char **argv) {
         if (peer >= 0) pidfd_kind(peer);
         putchar('\n');
         close(peer);
-        /* A short buffer takes part of the number; the pidfd is still
-           installed. */
-        char small = 0;
-        len = 1;
-        int before = lowest_free();
-        errno = 0;
-        r = getsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &small, &len);
-        int installed = lowest_free() != before;
-        printf("peerpidfd-short=%d errno=%d len=%u installed=%d\n", r, errno, (unsigned)len, installed);
-        if (installed) close(before);
+        /* A length too short for the number is not asked: EINVAL on Linux
+           master (fa827805a629), where 7.0 cuts the number and makes the
+           pidfd. Unit tests cover it. */
         errno = 0;
         r = setsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &on, sizeof on);
         printf("set-peerpidfd=%d errno=%d\n", r, errno);

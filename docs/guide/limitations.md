@@ -711,6 +711,12 @@ still follow 7.0 and are moving to master
   `EFAULT`s counts one `page-faults`, as a copy that faults does, where
   Linux counts none when it does not fault (`/dev/null`, a read whose data
   does not reach the page, `recvmsg`).
+- **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
+  follow Linux master, so the differential tests leave them out and unit
+  tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
+  (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
+  `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
+  (d119775f2bad), where 7.0.0 answers 0.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:

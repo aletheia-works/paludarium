@@ -5101,7 +5101,7 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                     .as_any()
                     .and_then(|v| v.downcast_ref::<crate::sockets::SocketPairEnd>())
                     .ok_or(Errno::ENOTTY)?
-                    .at_mark(),
+                    .at_mark()?,
             };
             let at_mark = i32::from(at_mark);
             c.mem

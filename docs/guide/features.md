@@ -966,7 +966,8 @@ kernel.
 - A stream has out-of-band data as Linux 7.0's AF_UNIX keeps it. A `MSG_OOB`
   send makes its last byte the out-of-band byte (an empty one is
   `EOPNOTSUPP`), after the rest of its data, and an earlier byte not yet
-  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports,
+  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports
+  (`EOPNOTSUPP` on a datagram or packet socket),
   while `poll`, `select`'s exception set and `epoll` show `POLLPRI`.
   `recv` with `MSG_OOB` takes the byte (`EINVAL` when there is none), and
   `MSG_PEEK` leaves it; a read that reaches the mark with nothing read yet
@@ -1098,8 +1099,8 @@ kernel.
   `SO_PEERPIDFD` `ENODATA`) until it listens or connects; on a listener,
   the process that called `listen` (`init_peercred`); on an accepted
   socket, the connecting process; and on the client, the listener's
-  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process,
-  installed even when the length given holds only part of its number; it
+  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process
+  (a length too short for its number is `EINVAL`, and makes none); it
   can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
   `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
   namespace, kept with the message and the socket as Linux keeps its

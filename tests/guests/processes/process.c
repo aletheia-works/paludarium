@@ -23907,6 +23907,48 @@ static int unix_pidfd_reaped_case(void) {
     fflush(stdout);
     return 0;
 }
+/* What is sent to a connection its listener has not accepted yet carries
+   the sender's credentials though neither end passes them: the receiver has
+   no socket yet to ask for them. A child sends and is reaped, this process
+   sends, the listener accepts, and this process sends again, which carries
+   none; only then does the accepted socket ask. Once more for a pidfd. */
+static int unix_embryo_credentials_case(void) {
+    const int kinds[] = {SOCK_STREAM, SOCK_SEQPACKET};
+    for (int i = 0; i < 4; i++) {
+        int kind = kinds[i % 2], pidfds = i >= 2, on = 1;
+        char name[32];
+        snprintf(name, sizeof name, "embryo-credentials-%d", i);
+        struct sockaddr_un address;
+        socklen_t len = unix_abstract(&address, name);
+        int listener = socket(AF_UNIX, kind, 0), client = socket(AF_UNIX, kind, 0);
+        if (bind(listener, (void *)&address, len) || listen(listener, 1)) return 170;
+        if (connect(client, (void *)&address, len)) return 171;
+        printf("kind %d %s\n", kind, pidfds ? "pidfd" : "credentials");
+        send_from_child(client, "a");
+        if (send(client, "b", 1, 0) != 1) return 172;
+        /* A stream's out-of-band byte, read in place below. */
+        if (kind == SOCK_STREAM && send(client, "c", 1, MSG_OOB) != 1) return 173;
+        int accepted = accept(listener, NULL, NULL);
+        if (accepted < 0) return 174;
+        if (send(client, "d", 1, 0) != 1) return 175;
+        if (setsockopt(accepted, SOL_SOCKET, SO_OOBINLINE, &on, sizeof on)) return 176;
+        if (setsockopt(accepted, SOL_SOCKET, pidfds ? SO_PASSPIDFD : SO_PASSCRED, &on, sizeof on)) return 177;
+        for (int n = kind == SOCK_STREAM ? 4 : 3; n > 0; n--) {
+            if (pidfds) {
+                int pidfd = up_sender(accepted);
+                printf("  pidfd=%d\n", pidfd < 0 ? pidfd : 1);
+                if (pidfd >= 0) close(pidfd);
+            } else {
+                receive_credentials(accepted, 64, 0);
+            }
+        }
+        close(accepted);
+        close(client);
+        close(listener);
+    }
+    fflush(stdout);
+    return 0;
+}
 
 /* The generated-name-errors case: the calls that make, remove or rename
    a name in a directory of /proc or /dev, in Linux's order: the directory,
@@ -49975,6 +50017,7 @@ int main(int argc, char **argv) {
         close(pipe_fds[0]);
         return 0;
     }
+    if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {

@@ -5266,6 +5266,51 @@ mod socket_credentials {
             Errno::EAGAIN.to_syscall_return()
         );
     }
+    /// What is sent to a connection not accepted yet carries its sender's
+    /// credentials though neither end passes them, and what is sent once it
+    /// is accepted does not.
+    #[test]
+    fn what_a_connection_not_accepted_yet_gets_carries_credentials() {
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 39, [0; 6]) as u32;
+        let address = DATA + 940;
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        for (kind, name) in [(1, b"\x01\0\0emb1"), (5, b"\x01\0\0emb5")] {
+            let listener = syscall(&mut k, &mut t, &m, 41, [1, kind, 0, 0, 0, 0]);
+            let client = syscall(&mut k, &mut t, &m, 41, [1, kind, 0, 0, 0, 0]);
+            m.write(GuestAddr(address), name).unwrap();
+            for (number, a) in [
+                (49, [listener, address, 7]),
+                (50, [listener, 1, 0]),
+                (42, [client, address, 7]),
+            ] {
+                let a = [a[0], a[1], a[2], 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, number, a), 0);
+            }
+            let byte = [client, DATA + 64, 1, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 1, byte), 1);
+            // A stream's out-of-band byte too.
+            let urgent = [client, DATA + 64, 1, 1, 0, 0];
+            if kind == 1 {
+                assert_eq!(syscall(&mut k, &mut t, &m, 44, urgent), 1);
+            }
+            let accepted = syscall(&mut k, &mut t, &m, 43, [listener, 0, 0, 0, 0, 0]);
+            assert!(accepted < 1 << 12);
+            assert_eq!(syscall(&mut k, &mut t, &m, 1, byte), 1);
+            // SO_PASSCRED, and SO_OOBINLINE to read the urgent byte in place.
+            for option in [16, 10] {
+                let on = [accepted, 1, option, DATA + 920, 4, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+            }
+            for _ in 0..if kind == 1 { 2 } else { 1 } {
+                assert_eq!(receive(&mut k, &mut t, &m, accepted), (1, [pid, 0, 0]));
+            }
+            assert_eq!(
+                receive(&mut k, &mut t, &m, accepted),
+                (1, [0, 65534, 65534])
+            );
+        }
+    }
     #[test]
     fn a_stream_does_not_read_writes_of_other_credentials_together() {
         let (mut k, mut t, m) = setup();

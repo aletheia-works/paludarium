@@ -1042,8 +1042,9 @@ kernel.
   one (`__ns_tree_gen_id`), which `bpf_get_netns_cookie` gives too.
 
 - `SO_PASSCRED` makes messages carry credentials, as Linux's AF_UNIX does.
-  A message sent while either end has it carries the sender's process ID and
-  real user and group, or those `SCM_CREDENTIALS` gives. A receiver with it gets
+  A message sent while either end has it, or to a connection its listener has
+  not accepted yet, carries the sender's process ID and real user and group,
+  or those `SCM_CREDENTIALS` gives. A receiver with it gets
   them in an `SCM_CREDENTIALS` message, before any descriptors; a message
   sent without them reads as process 0 with user and group 65534. Such a
   receiver's stream reads, `read` and `MSG_WAITALL` too, do not read writes
@@ -1060,7 +1061,7 @@ kernel.
   them. The pidfd is installed only when that whole message fits in the
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
-  carries none. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
+  carries none, but for one sent before the listener accepted the connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
   Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
   pair, the process that made it, on both ends;
   for a socket from `socket()`, none (process 0, IDs -1, and

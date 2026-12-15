@@ -3852,6 +3852,12 @@ impl Pair {
 fn passes(side: &Side) -> bool {
     side.pass_credentials || side.pass_pidfd
 }
+/// Whether what the end on side `from` sends carries its sender's
+/// credentials, as Linux's `unix_maybe_add_creds`: either end passes them,
+/// or the other is not accepted yet, so nobody could ask for them.
+fn carries(sides: &[Side; 2], from: usize) -> bool {
+    passes(&sides[0]) || passes(&sides[1]) || sides[1 - from].embryo
+}
 /// A pipe's buffers on the side that holds its bytes.
 impl Side {
     /// Where a write of `len` bytes to this pipe of `slots` buffers goes:
@@ -6029,7 +6035,7 @@ impl SocketPairEnd {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // As Linux's unix_maybe_add_creds, as the write is sent.
-        let credentials = sender.credentials(passes(&sides[0]) || passes(&sides[1]));
+        let credentials = sender.credentials(carries(&sides, self.side));
         // Every guest datagram socket is an AF_UNIX socket's, which sends
         // through `send_datagram`: only the bare pairs of unit tests come
         // here with a datagram.
@@ -6286,7 +6292,7 @@ impl SocketPairEnd {
             .sides
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let credentials = sender.credentials(passes(&sides[0]) || passes(&sides[1]));
+        let credentials = sender.credentials(carries(&sides, self.side));
         if sides[self.side].write_shutdown
             || sides[1 - self.side].closed
             || sides[1 - self.side].read_shutdown

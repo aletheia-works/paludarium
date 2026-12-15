@@ -1364,6 +1364,7 @@ mod linux {
         processes_unix_datagram => ("unix-datagram", "process"),
         processes_unix_dgram_disconnect => ("unix-dgram-disconnect", "process"),
         processes_unix_dgram_sndbuf => ("unix-dgram-sndbuf", "process"),
+        processes_unix_embryo_credentials => ("unix-embryo-credentials", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unix_interfaces => ("unix-interfaces", "process", root),
         processes_unix_path => ("unix-path", "process"),

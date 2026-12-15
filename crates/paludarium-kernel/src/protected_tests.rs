@@ -444,3 +444,44 @@ fn calls(e: &mut Env, cwd: u64, out: u64) -> Vec<(&'static str, i64, bool)> {
     }
     got
 }
+
+/// A link's target is walked as any path: a `..` after a link in it goes up
+/// from where that link leads. And a script's interpreter is looked up as
+/// the program is.
+#[test]
+fn a_target_with_dots_and_an_interpreter_are_checked_where_they_lead() {
+    const EXECVE: u64 = 59;
+    const WRITE: u64 = 1;
+    for (on, refused) in [("0", false), ("1", true)] {
+        let mut e = links();
+        set(&mut e, "protected_symlinks", on);
+        let or = |other: i64| if refused { EACCES } else { other };
+        assert_eq!(e.on(MKDIR, "/tmp/m/s/sub", [0o755, 0]), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/m/e", [0o755, 0]), 0);
+        for (target, name) in [
+            ("../s/sub", "in"),
+            ("in/../f", "up"),
+            ("./../s/./f", "dots"),
+            ("in/../root", "allowed"),
+        ] {
+            assert_eq!(e.two(SYMLINK, target, &format!("/tmp/m/e/{name}")), 0);
+        }
+        for (path, gives) in [
+            ("/tmp/m/e/up", or(0)),
+            ("/tmp/m/e/dots", or(0)),
+            ("/tmp/m/e/in/../f", or(0)),
+            ("/tmp/m/e/allowed", 0),
+        ] {
+            assert_eq!(e.open(path, 0), gives, "{path} {on}");
+            assert_eq!(e.stat(path), gives, "stat {path} {on}");
+            assert_eq!(e.openat2(path, 0, 2), gives, "openat2 {path} {on}");
+        }
+        let fd = e.on(2, "/tmp/m/script", [0o101, 0o755]) as u64;
+        let text = "#!/tmp/m/s/f\n";
+        let at = e.put(3, text);
+        assert_eq!(e.call(WRITE, [fd, at, text.len() as u64, 0, 0]), 13);
+        assert_eq!(e.call(3, [fd, 0, 0, 0, 0]), 0);
+        let ran = e.on(EXECVE, "/tmp/m/script", [0, 0]);
+        assert_eq!(ran == EACCES, refused, "{ran} {on}");
+    }
+}

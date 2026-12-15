@@ -92,10 +92,14 @@ still follow 7.0 and are moving to master
   system call's, and SGX is not emulated; a C library falls back to
   `getrandom(2)`. `smaps` counts a touched page of `[vdso]` as the process's
   own (`Private_Clean`), where Linux's is shared by every process
-  (`Shared_Clean`, `Pss` 0). `[vvar]` is the test machines' Linux 7.0's:
-  since 7.2 it is `VM_MIXEDMAP` instead of `VM_IO | VM_PFNMAP` (c27e727c9a60),
-  so `mlock` fills it and `get_user_pages` may reach it, and its pages 1 and 3
-  hold zeros (43648f9f3a67) instead of being a bus error.
+  (`Shared_Clean`, `Pss` 0), and one of `[vvar]` too. `[vvar]` is as in Linux
+  master, which the differential tests do not compare: in 7.0 it is
+  `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
+  `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
+  error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
+  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a time namespace, Linux brings `[vvar]`'s page 1 in with its page
+  0; here page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
+  read from outside until the process touches it.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
   is its file's, as on Linux, but each process that runs the program has

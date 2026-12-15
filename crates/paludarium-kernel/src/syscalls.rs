@@ -3474,7 +3474,7 @@ fn lock_range(c: &Context<'_>, addr: u64, len: u64, lock: Option<paludarium_mmu:
         let view = c.mem.view();
         for m in mappings {
             // Linux's `__mm_populate` passes a `VM_IO` or `VM_PFNMAP` VMA,
-            // such as `[vvar]`, over before it asks whether the VMA is
+            // such as `[vvar_vclock]`, over before it asks whether the VMA is
             // accessible.
             if view
                 .vma_from(m.start.0.max(start))

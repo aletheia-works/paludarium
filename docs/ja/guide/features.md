@@ -4324,18 +4324,19 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   初めはどのファイルも root のもので、持ち主とグループはその回の間だけ覚えます。
 
 - プログラムは `execve` のとき、Linux の x86-64 での `map_vdso` と同じく vDSO を得ます。
-  `[vvar]`（4 ページ）、`[vvar_vclock]`（2 ページ）、`[vdso]`（2 ページ）が、アドレスを
+  `[vvar]`（4 ページ）、`[vvar_vclock]`（2 ページ）、`[vdso]`（3 ページ）が、アドレスを
   指定しない次のマッピングが置かれる場所（プログラムとインタープリターのマッピングの下）に
   並んで置かれ、プライベートでファイルはなく、補助ベクトルの最初の `AT_SYSINFO_EHDR` が
   `[vdso]` の先頭を指します。`[vdso]` は `linux-vdso.so.1` という `ET_DYN` のオブジェクトで、
   C ライブラリーは、その動的シンボルからバージョン `LINUX_2.6` の関数
   `__vdso_clock_gettime`、`__vdso_gettimeofday`、`__vdso_time`、`__vdso_getcpu`、
   `__vdso_clock_getres` と、接頭辞のない弱い別名を見つけます。どの関数もそのシステム
-  コールを呼びます。`[vvar]` と `[vvar_vclock]` は `VM_IO | VM_PFNMAP` で、そのページは
-  書き込めるようにはできず（`EACCES`）、`get_user_pages` でも届きません
-  （`process_vm_readv` は `EFAULT`、`PTRACE_PEEKDATA` と `/proc/<pid>/mem` は `EIO`）。
-  `MADV_DONTNEED` は `EINVAL` で、`[vvar]` のページ 1 と 3、および `[vvar_vclock]` の
-  ページはバスエラー（`BUS_ADRERR`）、`[vvar]` のページ 0 と 2 は 0 として読めます。
+  コールを呼びます。`[vvar]` も `[vvar_vclock]` も書き込めるようにはできません
+  （`EACCES`）。`[vvar]` はページを持ち（`VM_MIXEDMAP`）、0 として読め、`mlock` がページを用意します。
+  外からの `process_vm_readv`、`PTRACE_PEEKDATA`、`/proc/<pid>/mem` が届くのは、プロセスが
+  触ったページだけです（ほかは `EFAULT`、後の二つは `EIO`）。`[vvar_vclock]` は
+  `VM_IO | VM_PFNMAP` で、`get_user_pages` では届かず、`MADV_DONTNEED` は `EINVAL`、ページは
+  バスエラー（`BUS_ADRERR`）です。
   `[vdso]` は書き込めるようにでき（そのときは写しになり、`/proc/<pid>/mem` で書いたときも
   同じです）、`mremap` で動かせますが、大きくはできません（`EFAULT`）。三つとも分割は
   できず、一部への `munmap`、`mprotect`、`mremap`、`mseal` などで分割になるものは

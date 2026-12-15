@@ -395,7 +395,7 @@ fn the_vdso_and_its_data_lie_together_below_the_interpreter() {
     for (name, pages, prot) in [
         (b"[vvar]".as_slice(), 4, Prot::READ),
         (b"[vvar_vclock]", 2, Prot::READ),
-        (b"[vdso]", 2, Prot::READ_EXEC),
+        (b"[vdso]", 3, Prot::READ_EXEC),
     ] {
         let vma = mem.view().vma_from(at).unwrap();
         assert_eq!((vma.start, vma.end), (at, at + pages * PAGE_SIZE));
@@ -405,6 +405,66 @@ fn the_vdso_and_its_data_lie_together_below_the_interpreter() {
     }
     // The interpreter's first segment is at 0x1000.
     assert_eq!(at, image.interpreter_base + 0x1000);
+}
+
+/// `[vvar]` is of pages as Linux master's (`VM_MIXEDMAP`; `VM_IO |
+/// VM_PFNMAP` in 7.0): each reads, `MADV_DONTNEED` drops them, and an
+/// access from outside reaches one that is there, as a remote fault brings
+/// none in (`vvar_fault`), but never writes one. `[vvar_vclock]` is of
+/// none, as before.
+#[test]
+fn the_vdso_s_data_is_of_pages_that_only_the_process_brings_in() {
+    use paludarium_mmu::vm;
+    let fs = files(&[
+        ("/prog", asks_for(elf::ET_EXEC, 0x401000, b"/ld\0")),
+        ("/ld", linker()),
+    ]);
+    let mut mem = AddressSpace::new();
+    let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
+        Ok((name.to_vec(), None))
+    })
+    .unwrap();
+    let view = mem.view();
+    let (vvar, vclock) = (image.vdso - 6 * PAGE_SIZE, image.vdso - 2 * PAGE_SIZE);
+    let special = vm::IO | vm::PFNMAP | vm::MIXEDMAP | vm::DONTEXPAND | vm::DONTDUMP;
+    let flags = |at| view.vma_from(at).unwrap().flags & special;
+    assert_eq!(
+        flags(vvar),
+        vm::MIXEDMAP | vm::DONTEXPAND | vm::DONTDUMP,
+        "[vvar]"
+    );
+    assert_eq!(
+        flags(vclock),
+        vm::IO | vm::PFNMAP | vm::DONTEXPAND | vm::DONTDUMP,
+        "[vvar_vclock]"
+    );
+    // Each page comes in alone, as a special mapping has no `map_pages`.
+    for page in 0..4 {
+        let at = vvar + page * PAGE_SIZE;
+        let mut byte = [1];
+        assert_eq!(view.read_forced(at, &mut byte), Some(0), "{page}");
+        assert_eq!(view.read_pages(at, &mut byte), Some(0), "{page}");
+        assert_eq!(view.fault_in_pages(at, 1, false), Some(0), "{page}");
+        mem.read(GuestAddr(at), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        assert_eq!(view.read_forced(at, &mut byte), Some(1), "{page}");
+        assert_eq!(view.read_pages(at, &mut byte), Some(1), "{page}");
+        assert_eq!(view.fault_in_pages(at, 1, false), Some(1), "{page}");
+        assert_eq!(view.write_forced(at, &byte), Some(0), "{page}");
+        assert_eq!(view.write_pages(at, &byte), Some(0), "{page}");
+    }
+    assert_eq!(mem.first_undiscardable(GuestAddr(vvar), vclock, true), None);
+    mem.discard_shared(GuestAddr(vvar), 4 * PAGE_SIZE).unwrap();
+    assert_eq!(view.read_forced(vvar, &mut [0]), Some(0));
+    for page in 0..2 {
+        let at = vclock + page * PAGE_SIZE;
+        assert!(mem.read(GuestAddr(at), &mut [0]).unwrap_err().bus);
+        assert_eq!(view.read_forced(at, &mut [0]), Some(0));
+    }
+    // The image's pages come in from outside too.
+    let resident = mem.resident_pages().1;
+    assert_eq!(view.read_forced(image.vdso, &mut [0]), Some(1));
+    assert_eq!(mem.resident_pages().1, resident + 1);
 }
 
 #[test]

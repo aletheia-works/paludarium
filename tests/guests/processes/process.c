@@ -27470,18 +27470,19 @@ static int thread_caps_status_case(void) {
 
 /* The vdso-mappings case: as Linux's map_vdso maps them at exec, below the
    other mappings and above nothing but the stack, [vvar] (4 pages),
-   [vvar_vclock] (2) and [vdso] (2) lie together, private and read-only but
+   [vvar_vclock] (2) and [vdso] lie together, private and read-only but
    [vdso] executable, of no file, and AT_SYSINFO_EHDR is the vDSO's start,
    first in the auxiliary vector. A C library finds the vDSO's functions by
    its dynamic symbols and their version, LINUX_2.6, as musl's __vdsosym
-   does here, and gets what the system calls give. [vvar]'s pages 1 and 3
-   (and [vvar_vclock]'s page 1) are a bus error, nothing in [vvar] may be
-   made writable or reached from outside the process (VM_IO | VM_PFNMAP),
-   and the vDSO may be moved but not grown, nor any of them split
-   (special_mapping_split). Linux 7.2 makes [vvar]
-   VM_MIXEDMAP (vdso_install_vvar_mapping, c27e727c9a60) and maps zeros for
-   its pages 1 and 3 (43648f9f3a67): this is the test machines' 7.0's. statm counts the three areas,
-   and a fork keeps them where they are. The bytes of [vvar], Linux's time
+   does here, and gets what the system calls give. [vvar_vclock]'s page 1 is
+   a bus error, nothing in [vvar] may be made writable, not from outside the
+   process either, and the vDSO may be moved but not grown, nor any of them
+   split (special_mapping_split). What differs in Linux 7.0 is left out and
+   in a unit test: master makes [vvar] VM_MIXEDMAP, not VM_IO | VM_PFNMAP
+   (c27e727c9a60), so its VmFlags, MADV_DONTNEED of it, mlock of it without
+   access and reads of it from outside are others, and maps zeros for its
+   pages 1 and 3 (43648f9f3a67). So is the size of [vdso], which is its
+   build's: 2 pages in the runners' 7.0, 3 in 7.4-rc7. statm counts the three areas, and a fork keeps them where they are. The bytes of [vvar], Linux's time
    data, and whether [vvar_vclock]'s page 0 can be read, which depends on
    the machine's clock, are not printed. */
 struct vdm_area {
@@ -27687,9 +27688,11 @@ static void vdm_in_child(const char *what, int op) {
 
 static int vdso_mappings_case(void) {
     vdm_scan();
-    for (int i = 0; i < 3; i++)
-        printf("%s found=%d pages=%lu perms=%s rest=%s\n", vdm_names[i], vdm_areas[i].start != 0,
-               (vdm_areas[i].end - vdm_areas[i].start) / 4096, vdm_areas[i].perms, vdm_areas[i].rest);
+    for (int i = 0; i < 3; i++) {
+        printf("%s found=%d perms=%s rest=%s\n", vdm_names[i], vdm_areas[i].start != 0, vdm_areas[i].perms,
+               vdm_areas[i].rest);
+        if (i < 2) printf("%s pages=%lu\n", vdm_names[i], (vdm_areas[i].end - vdm_areas[i].start) / 4096);
+    }
     printf("together=%d below-stack=%d next-is-stack=%d\n",
            vdm_areas[0].end == vdm_areas[1].start && vdm_areas[1].end == vdm_areas[2].start,
            vdm_areas[2].end <= vdm_stack_start, vdm_after_vdso == vdm_stack_start);
@@ -27709,7 +27712,7 @@ static int vdso_mappings_case(void) {
             snprintf(head, sizeof head, "%lx-", vdm_areas[i].start);
             char *at = strstr(smaps, head);
             char *flags = at ? strstr(at, "VmFlags:") : NULL;
-            if (flags) printf("%s %.*s\n", vdm_names[i], (int)strcspn(flags, "\n"), flags);
+            if (flags && i != 0) printf("%s %.*s\n", vdm_names[i], (int)strcspn(flags, "\n"), flags);
         }
     /* The functions, against the system calls. */
     typedef long (*fn3)(long, long, long);
@@ -27744,7 +27747,7 @@ static int vdso_mappings_case(void) {
                einval);
     }
     /* Reads. */
-    for (int page = 0; page < 4; page++) {
+    for (int page = 0; page < 4; page += 2) {
         char what[32];
         snprintf(what, sizeof what, "[vvar] page %d", page);
         vdm_read(what, vdm_areas[0].start + (unsigned long)page * 4096);
@@ -27760,16 +27763,17 @@ static int vdso_mappings_case(void) {
                                "mremap [vvar] part", "mmap over [vdso] part", "mseal [vdso] part",
                                "madvise DONTDUMP [vdso] part", "madvise DONTDUMP [vvar] part",
                                "madvise DONTNEED [vdso] part", "mlock [vdso] part", "name [vdso] part", "name [vdso]"};
-    for (int op = 0; op < 26; op++) vdm_in_child(ops[op], op);
-    /* From outside: no get_user_pages of [vvar] (VM_IO | VM_PFNMAP, and
-       special_mapping_vmops has no access), which /proc/<pid>/mem says as
-       EIO; a forced write to [vdso] (VM_MAYWRITE) copies its page. */
-    for (int i = 0; i < 3; i += 2) {
+    for (int op = 0; op < 26; op++)
+        if (op != 7 && op != 11) vdm_in_child(ops[op], op);
+    /* From outside: no write to [vvar] (no VM_MAYWRITE), which
+       /proc/<pid>/mem says as EIO; a forced write to [vdso] (VM_MAYWRITE)
+       copies its page. */
+    {
         char byte;
-        struct iovec local = {&byte, 1}, remote = {(void *)vdm_areas[i].start, 1};
+        struct iovec local = {&byte, 1}, remote = {(void *)vdm_areas[2].start, 1};
         errno = 0;
         long v = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-        printf("%s process_vm_readv=%ld errno=%d\n", vdm_names[i], v, v < 0 ? errno : 0);
+        printf("%s process_vm_readv=%ld errno=%d\n", vdm_names[2], v, v < 0 ? errno : 0);
     }
     fflush(stdout);
     pid_t writer = fork();
@@ -27782,7 +27786,7 @@ static int vdso_mappings_case(void) {
             off_t at = (off_t)(vdm_areas[i].start + 15);
             errno = 0;
             long got = pread(mem, &byte, 1, at);
-            printf("%s mem read=%ld errno=%d\n", vdm_names[i], got, got < 0 ? errno : 0);
+            if (i != 0) printf("%s mem read=%ld errno=%d\n", vdm_names[i], got, got < 0 ? errno : 0);
             byte = 'x';
             errno = 0;
             long put = pwrite(mem, &byte, 1, at);
@@ -27807,11 +27811,11 @@ static int vdso_mappings_case(void) {
         _exit(0);
     }
     waitpid(traced, NULL, 0);
-    for (int i = 0; i < 3; i += 2) {
+    {
         long word = 0;
         errno = 0;
-        long r = syscall(SYS_ptrace, 2 /* PTRACE_PEEKDATA */, traced, vdm_areas[i].start, &word);
-        printf("%s PTRACE_PEEKDATA r=%ld errno=%d\n", vdm_names[i], r, r < 0 ? errno : 0);
+        long r = syscall(SYS_ptrace, 2 /* PTRACE_PEEKDATA */, traced, vdm_areas[2].start, &word);
+        printf("%s PTRACE_PEEKDATA r=%ld errno=%d\n", vdm_names[2], r, r < 0 ? errno : 0);
     }
     kill(traced, SIGKILL);
     waitpid(traced, NULL, 0);
@@ -29621,9 +29625,11 @@ static int status_memory_case(void) {
     sm_take(v);
     printf("statm: size=%d data=%d text=%d\n", v[SM_SIZE] == statm[0], v[SM_DATA] + v[SM_STK] == statm[5],
            v[SM_EXE] == statm[3]);
+    /* VmLib but for [vdso], whose size is its build's. */
+    vdm_scan();
     printf("sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld\n",
            v[SM_RSS] == v[SM_ANON] + v[SM_FILE] + v[SM_SHMEM], v[SM_PEAK] >= v[SM_SIZE], v[SM_HWM] >= v[SM_RSS],
-           v[SM_LIB], sm_field("VmSwap"), sm_field("HugetlbPages"));
+           v[SM_LIB] - (long)((vdm_areas[2].end - vdm_areas[2].start) / 4096), sm_field("VmSwap"), sm_field("HugetlbPages"));
 
     /* Every call once, on memory of its own, before anything counts, and
        every page of the program's file in. */

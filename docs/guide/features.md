@@ -5129,7 +5129,7 @@ kernel.
   owners and groups for the run.
 
 - Each program gets a vDSO at `execve`, as Linux's `map_vdso` maps it on
-  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (2
+  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (3
   pages), together where the next mapping without an address goes (below
   the program's and its interpreter's), private, of no file, and
   `AT_SYSINFO_EHDR`, first in the auxiliary vector, names `[vdso]`'s start.
@@ -5137,13 +5137,14 @@ kernel.
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu` and `__vdso_clock_getres`, and their weak aliases without
   the prefix, of version `LINUX_2.6`, a C library finds through its
-  dynamic symbols; each makes its system call. `[vvar]` and
-  `[vvar_vclock]` are `VM_IO | VM_PFNMAP`: their pages may not be made
-  writable (`EACCES`) or reached through `get_user_pages`
-  (`process_vm_readv` `EFAULT`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem`
-  `EIO`), `MADV_DONTNEED` is `EINVAL` on them, `[vvar]`'s pages 1 and 3 and
-  `[vvar_vclock]`'s are a bus error (`BUS_ADRERR`), and its pages 0 and 2
-  read as zeros. `[vdso]` may be made writable, which copies it (so does a
+  dynamic symbols; each makes its system call. Neither `[vvar]` nor
+  `[vvar_vclock]` may be made writable (`EACCES`). `[vvar]` is of pages
+  (`VM_MIXEDMAP`), which read as zeros and which `mlock` fills; from outside,
+  `process_vm_readv`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem` reach only those
+  the process has touched (`EFAULT`, or `EIO` for the last two).
+  `[vvar_vclock]` is `VM_IO | VM_PFNMAP`: `get_user_pages` never reaches it,
+  `MADV_DONTNEED` is `EINVAL` on it, and its pages are a bus error
+  (`BUS_ADRERR`). `[vdso]` may be made writable, which copies it (so does a
   write through `/proc/<pid>/mem`), and moved by `mremap`, but not grown
   (`EFAULT`). None of the three is split: an `munmap`, `mprotect`, `mremap`,
   `mseal` or the like of a part of one that would split it is `EINVAL`.
@@ -6123,8 +6124,9 @@ kernel.
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
   keeping their new protection), when the break grows (`brk` then stays
   where it was) and when `mremap` grows it (by what it grows by) or
-  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork` charges each charged VMA it copies, not
-  those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
+  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork`
+  charges each charged VMA it copies, not those of `MADV_DONTFORK`. Shared
+  anonymous memory and a System V segment
   are charged whole as they are made, and stay charged (in `Committed_AS`
   too) as long as their file lives: until the last mapping of the memory,
   a child's included, is gone, or the segment is removed and no longer

@@ -2686,7 +2686,7 @@ impl Processes {
         if pids.is_empty() {
             return Err(Errno(3));
         }
-        let signal = Self::from_process(number, caller, sender.user.kill_uid(sender.uid));
+        let signal = Self::from_process(number, caller, sender.uid);
         let (mut last, mut delivered) = (Ok(()), false);
         for (pid, named) in pids {
             let result = Self::check_kill(&entries, caller, &sender, pid, named, number)
@@ -5853,7 +5853,7 @@ impl Kernel {
             Some(signal)
         };
         let sender = thread.state.credentials.task_ids();
-        let uid = sender.user.kill_uid(sender.uid);
+        let uid = sender.user.sent_uid(sender.uid);
         let caller = self.process.pid;
         if scope == PIDFD_SIGNAL_PROCESS_GROUP {
             let signal = given.unwrap_or_else(|| Processes::from_process(number, caller, uid));

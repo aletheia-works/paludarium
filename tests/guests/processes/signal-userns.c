@@ -2,6 +2,9 @@
    send_signal_locked reads a kill's or a queued siginfo's si_uid in the
    sender's namespace and shows it in the receiver's, the overflow ID for
    one that names nobody there; a layout without a sender keeps its bytes.
+   Before the sender's maps, what a kill shows is not compared: Linux 7.0
+   shows the overflow ID, as pidfd_send_signal does, and master
+   (306d71b09190), which the emulator follows, the sender's own.
 
    The case runs as user 1234 when started as root, so it needs no
    privilege; an ID equal to the case's own prints as "own". */
@@ -53,6 +56,8 @@ static long take(void) {
 
 static int inner(pid_t outer, int go) {
     /* Before its maps, the thread's own ID is the overflow ID. */
+    int pidfd = syscall(434 /* pidfd_open */, outer, 0);
+    int sent = syscall(424 /* pidfd_send_signal */, pidfd, SIG, NULL, 0) ? -errno : 0;
     int before = kill(outer, SIG) ? -errno : 0;
     char map[32];
     int length = snprintf(map, sizeof map, "0 %u 1", (unsigned)own);
@@ -69,7 +74,7 @@ static int inner(pid_t outer, int go) {
     /* It prints once the outer process has, so the lines keep one order. */
     char byte;
     if (read(go, &byte, 1) != 1) return 2;
-    printf("inner kill %d %d\n", before, mapped);
+    printf("inner pidfd %d kill %d %d\n", sent, before, mapped);
     printf("inner queue %d %d %d\n", zero, five, timer);
     long first = take();
     long second = take();
@@ -103,7 +108,8 @@ int main(void) {
         _exit(inner(outer, pipes[0]));
     }
     close(pipes[0]);
-    show("kill before maps", (unsigned)take());
+    show("pidfd before maps", (unsigned)take());
+    printf("kill before maps came %d\n", take() != -1);
     show("kill", (unsigned)take());
     show("queued 0", (unsigned)take());
     show("queued 5", (unsigned)take());

@@ -130,14 +130,16 @@ still follow 7.0 and are moving to master
   `EBADF` first), and does not count such a `preadv` or `pwritev` in
   `/proc/<pid>/io`. The differential tests do not compare this; unit tests
   cover it.
-- **`socketpair`'s array on a late failure**: the numbers are stored
-  before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
-  a family, protocol or type with no sockets, or one with no socket pairs,
-  leaves the numbers in the array, and an unwritable array is `EFAULT`
-  before those errors. Linux master (since its 65734bbe4a9f) stores them
-  only once both sockets are made. This follows v7.0, which the
-  differential tests compare, until the runners' kernel has master's
-  change.
+- **Where Linux 7.0 differs in signals, `mq_notify` and `socketpair`**: these
+  follow Linux master, and where 7.0 differs the unit tests alone check them.
+  A `kill` to a process of another user namespace shows the sender's own
+  user ID in `si_uid` even before the sender's `uid_map` is written (since
+  306d71b09190; 7.0 shows the overflow ID, 65534). `mq_notify` refuses
+  `SIGEV_SIGNAL` with signal 0 (`EINVAL`, since 1184f5e82009; 7.0 takes it).
+  `socketpair` stores the numbers only once both sockets are made (since
+  65734bbe4a9f; 7.0 stores them first, so they stay in the array of a call
+  that fails for its family, protocol or type, and an unwritable array is
+  `EFAULT` before those errors).
 - **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: every file
   has it, as in Linux master (since its f9e450420da2), where Linux 7.0, on
   the CI runners, says it only for a file system with fs-verity. The

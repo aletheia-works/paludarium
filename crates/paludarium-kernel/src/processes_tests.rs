@@ -9171,12 +9171,25 @@ mod user_namespaces {
             u32::from_le_bytes(info[20..24].try_into().unwrap())
         };
         // Before its maps, the child's own ID is the overflow ID, which
-        // names nobody outside.
+        // names nobody outside; kill names the child's own (Linux master,
+        // 306d71b09190).
+        let pidfd = syscall(&mut c, &mut ct, &cm, 434, [parent, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
         assert_eq!(
-            syscall(&mut c, &mut ct, &cm, 62, [parent, 10, 0, 0, 0, 0]),
+            syscall(&mut c, &mut ct, &cm, 424, [pidfd, 10, 0, 0, 0, 0]),
             0
         );
         assert_eq!(take(&mut k, &mut t, &m), 65534);
+        for target in [parent, 0] {
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 62, [target, 10, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(take(&mut k, &mut t, &m), 1000);
+        }
+        // Its group's kill reached the child too, which sees itself as
+        // nobody.
+        assert_eq!(take(&mut c, &mut ct, &cm), 65534);
         let map = format!("/proc/{pid}/uid_map");
         assert_eq!(write(&mut k, &mut t, &m, &map, b"0 1000 1"), 8);
         assert_eq!(
@@ -11897,4 +11910,32 @@ mod pidfd_info {
         assert_eq!((u64_at(&got, 0), u32_at(&got, 64)), (0x17, 2));
         drop(c);
     }
+}
+
+/// `socketpair` makes its sockets before it stores their numbers, as Linux
+/// master's `__sys_socketpair` (65734bbe4a9f).
+#[test]
+fn a_socketpair_that_fails_leaves_its_array() {
+    let (k, mut t, m) = setup();
+    let mut k = k.with_network(crate::NetworkPolicy::new());
+    let e = |number: i32| Errno(number).to_syscall_return();
+    let mut pair = |family: u64, kind: u64, protocol: u64, at: u64| {
+        syscall(&mut k, &mut t, &m, 53, [family, kind, protocol, at, 0, 0])
+    };
+    let untouched = u64::MAX;
+    m.write_u64(GuestAddr(DATA), untouched).unwrap();
+    // No such family, protocol or type, and a family with no pairs.
+    for (family, kind, protocol, error) in
+        [(200, 1, 0, 97), (1, 1, 7, 93), (1, 9, 0, 94), (2, 1, 0, 95)]
+    {
+        for at in [DATA, 8] {
+            assert_eq!(pair(family, kind, protocol, at), e(error), "{family} {at}");
+        }
+    }
+    assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap(), untouched);
+    // Made, but with nowhere to store them: both are closed again.
+    assert_eq!(pair(1, 1, 0, 8), e(14));
+    assert_eq!(pair(1, 1, 0, DATA), 0);
+    let numbers = m.read_u64(GuestAddr(DATA)).unwrap();
+    assert_eq!((numbers as u32, (numbers >> 32) as u32), (3, 4));
 }

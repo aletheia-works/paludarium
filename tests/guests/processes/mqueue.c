@@ -704,7 +704,7 @@ static int notify_case(void) {
     /* The checks: the notification, then the queue. */
     struct sigevent bad_kind = {.sigev_notify = 3};
     struct sigevent bad_signal = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = 65};
-    struct sigevent no_signal = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = 0};
+    struct sigevent nothing = {.sigev_notify = SIGEV_NONE};
     int p[2];
     if (pipe(p)) return 12;
     int unix_socket = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -720,8 +720,10 @@ static int notify_case(void) {
     say("checks: thread-pipe=%ld thread-unix=%ld thread-no-fd=%ld cookie-fault=%ld", q_notify(q, &to_pipe),
         q_notify(q, &to_unix), q_notify(q, &to_nothing), q_notify(q, &bad_cookie));
     printf("checks:");
-    put("signal-zero", q_notify(q, &no_signal));
-    put("busy", q_notify(q, &no_signal));
+    /* Not SIGEV_SIGNAL with signal 0: Linux 7.0 takes it, and master
+       (1184f5e82009), which the emulator follows, does not. */
+    put("nothing", q_notify(q, &nothing));
+    put("busy", q_notify(q, &nothing));
     put("unregister", q_notify(q, NULL));
     put("unregister-again", q_notify(q, NULL));
     say("");

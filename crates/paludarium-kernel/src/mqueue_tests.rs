@@ -954,6 +954,7 @@ const SIGINFO: u64 = DATA + 0xe00;
 /// 32 zero bytes, a `SIGEV_THREAD` cookie.
 const ZEROS: u64 = DATA + 0xf00;
 const SIGEV_SIGNAL: i32 = 0;
+const SIGEV_NONE: i32 = 1;
 const SIGEV_THREAD: i32 = 2;
 const SIGUSR1: u64 = 10;
 
@@ -1040,11 +1041,14 @@ fn mq_notify_checks_its_event_then_the_queue_and_signals_once() {
         "checks: thread-pipe={thread_pipe} thread-unix={thread_unix} thread-no-fd={thread_no_fd} \
          cookie-fault={cookie_fault}"
     ));
+    // Linux master's (1184f5e82009); 7.0 takes it.
     let no_signal = e.sigevent(SIGEV_SIGNAL, 0, 0);
+    assert_eq!(e.notify(q, no_signal), -22);
+    let nothing = e.sigevent(SIGEV_NONE, 0, 0);
     out.push(format!(
-        "checks: signal-zero={} busy={} unregister={} unregister-again={}",
-        e.notify(q, no_signal),
-        e.notify(q, no_signal),
+        "checks: nothing={} busy={} unregister={} unregister-again={}",
+        e.notify(q, nothing),
+        e.notify(q, nothing),
         e.notify(q, 0),
         e.notify(q, 0),
     ));
@@ -1082,7 +1086,7 @@ fn mq_notify_checks_its_event_then_the_queue_and_signals_once() {
         &[
             "checks: kind=-22 kind-bad-fd=-22 signal=-22 fault=-14 bad-fd=-9 pipe=-9",
             "checks: thread-pipe=-88 thread-unix=-22 thread-no-fd=-9 cookie-fault=-14",
-            "checks: signal-zero=0 busy=-16 unregister=0 unregister-again=0",
+            "checks: nothing=0 busy=-16 unregister=0 unregister-again=0",
             "signal: register=0",
             "signal-registered: read=60 [QSIZE:0          NOTIFY:0     SIGNO:10    NOTIFY_PID:] owner=1",
             "signal: number=10 code=-3 value=4242 pid=1 uid=0 errno=0",

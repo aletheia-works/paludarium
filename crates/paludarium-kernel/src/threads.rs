@@ -3531,7 +3531,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let ids = &thread.state.credentials;
-        let uid = ids.user.kill_uid(ids.uid);
+        let uid = ids.user.sent_uid(ids.uid);
         if process == caller {
             return self.group.send(target, number, space.number(caller), uid);
         }

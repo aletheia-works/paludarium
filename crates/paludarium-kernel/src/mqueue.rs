@@ -519,8 +519,6 @@ impl Queue {
         {
             match registration.notice {
                 Notice::None => {}
-                // A signal of 0 is accepted, and sends nothing.
-                Notice::Signal { number: 0, .. } => {}
                 Notice::Signal { number, value } => {
                     let uid = registration.user.shown(Kind::User, uid);
                     // One whose process is gone signals no one, not the next
@@ -1615,7 +1613,7 @@ fn charged(c: &mut Context<'_>, signo: i32) -> Result<Charge, Errno> {
 /// `mq_notify(mqdes, notification)`, in Linux's order (`do_mq_notify`):
 /// the `struct sigevent` is read (`EFAULT`); a `sigev_notify` other than
 /// `SIGEV_NONE`, `SIGEV_SIGNAL` and `SIGEV_THREAD` is `EINVAL`, and so is a
-/// signal past 64; `SIGEV_THREAD`'s cookie is read (`EFAULT`) and its
+/// signal past 64 or, as in Linux master (1184f5e82009), 0; `SIGEV_THREAD`'s cookie is read (`EFAULT`) and its
 /// `sigev_signo` must be a descriptor (`EBADF`) of a socket (`ENOTSOCK`)
 /// of netlink (`EINVAL`), whose receive buffer the cookie is charged to,
 /// waiting for room ([`charged`]). Then the queue (`EBADF`). No notification drops
@@ -1638,7 +1636,7 @@ fn mq_notify(c: &mut Context<'_>, fd: u64, at: u64) -> Result<u64, Errno> {
         let kind = i32::from_le_bytes(event[12..16].try_into().unwrap_or_default());
         Some(match kind {
             SIGEV_NONE => Notice::None,
-            SIGEV_SIGNAL if (0..=64).contains(&signo) => Notice::Signal {
+            SIGEV_SIGNAL if (1..=64).contains(&signo) => Notice::Signal {
                 number: signo,
                 value,
             },

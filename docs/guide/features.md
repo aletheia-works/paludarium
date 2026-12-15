@@ -883,13 +883,12 @@ kernel.
   what it sends then give that name. A stream or packet socket of a pair
   connects no more (`EISCONN` once a listener has the name), and a
   datagram one connects elsewhere or to `AF_UNSPEC` as any datagram socket
-  does, disconnecting from the other end as above. As in Linux 7.0's
+  does, disconnecting from the other end as above. As in Linux master's
   `__sys_socketpair`, the type's flags are checked (`EINVAL`), both
-  descriptors taken (`EMFILE`) and their numbers stored one at a time
-  (`EFAULT`, perhaps after the first) before the sockets are made. So a
-  family, protocol or type that has none is refused only after that, and
-  the numbers stay in the array (Linux master differs:
-  [limitations](./limitations)). The protocol is 0 or `PF_UNIX`.
+  descriptors taken (`EMFILE`), the sockets made, and only then their
+  numbers stored one at a time (`EFAULT`, perhaps after the first). So a
+  family, protocol or type that has none leaves the array as it was. The
+  protocol is 0 or `PF_UNIX`.
 
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
@@ -1798,8 +1797,8 @@ kernel.
   the caller's own) to hear of a message that comes to the empty queue
   while no receiver waits, once: `SIGEV_SIGNAL` sends its signal with
   `si_code` `SI_MESGQ`, the sender's process and real user ID and the
-  `sigev_value` (signal 0 sends nothing), unless the process has run
-  `execve` since; `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
+  `sigev_value`, unless the process has run `execve` since (signal 0 is
+  `EINVAL`, as in Linux master); `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
   copies 32 bytes from `sigev_value` and sends them to the netlink socket
   `sigev_signo` names (`EBADF`, `ENOTSOCK`, or `EINVAL` for another
   socket) as a datagram whose last byte is 1 (`NOTIFY_WOKENUP`), or 2
@@ -8723,7 +8722,8 @@ kernel.
   and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the parent's PID and the
   real user ID of its thread that exited, which needs the same permission of
   that thread over the thread that set the signal. For a receiver of another
-  user namespace, the `si_uid` of `kill`, `tkill`, `tgkill` and
+  user namespace, the `si_uid` of `kill` is the sender's ID as the receiver's
+  namespace shows it, as in Linux master. That of `tkill`, `tgkill` and
   `pidfd_send_signal` is the ID the sender's namespace shows, read in that
   namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
   its namespace does not map yet (before its `uid_map`) gives the overflow ID.

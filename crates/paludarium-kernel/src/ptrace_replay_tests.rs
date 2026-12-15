@@ -379,7 +379,7 @@ impl Tracee {
     }
     /// Ends the task as the runtime does once the kernel has said so.
     fn end(mut self, status: ExitStatus) {
-        self.k.finish_thread(&self.t, &self.m);
+        self.k.finish_thread(&mut self.t, &self.m);
         self.k.complete_process(status);
         for child in std::mem::take(&mut self.children) {
             child.join().unwrap();

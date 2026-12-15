@@ -553,7 +553,7 @@ fn bpf_prog_load_checks_its_arguments() {
     child.load("unprivileged socket filter", &ProgAttr::new(2));
     child.load("unprivileged no instructions", &ProgAttr::new(0));
     e.lines.append(&mut child.lines);
-    child.k.finish_thread(&child.t, &child.m);
+    child.k.finish_thread(&mut child.t, &child.m);
     child.k.complete_process(ExitStatus::Exited(0));
     assert_eq!(e.call(WAIT4, [pid as u64, ARG, 0, 0, 0, 0]), pid);
     let status = e.word(ARG);

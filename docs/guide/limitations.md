@@ -1225,21 +1225,20 @@ still follow 7.0 and are moving to master
   `ECANCELED` posts before the notification of a send that ended, where
   Linux posts it after. A futex wait that a wake took goes on at the end
   of the call that woke it, where Linux adds its task work as it wakes
-  it. The futex requests follow the test runners' kernel (7.0) where
-  Linux master differs, and the differential tests do not compare these
-  points. Master's cancelled wait
-  fails its link and posts even with `IOSQE_CQE_SKIP_SUCCESS`
-  (9a7cbe50dd95); its wake that finds another word of a woken vector
-  (`IORING_OP_FUTEX_WAITV`) takes that word from its queue, and the vector
-  gives the last index woken, not the first (7faaa6812aba); and its thread
-  that exits alone cancels only its waits on a private word
-  (4d327bbd1cd2). A wake here also finds a private wait queued before the
+  it. The futex requests follow Linux master where the test runners'
+  kernel (7.0) differs, and the differential tests do not compare these
+  points. On 7.0, a cancelled wait does not fail its link, and
+  `IOSQE_CQE_SKIP_SUCCESS` skips its completion (master's 9a7cbe50dd95); a
+  wake that finds another word of a woken vector (`IORING_OP_FUTEX_WAITV`)
+  leaves that word queued, and the vector gives the first index woken, not
+  the last (7faaa6812aba); and a thread that exits alone cancels its waits
+  on a shared word too (4d327bbd1cd2). A wake here also finds a private wait queued before the
   process's first thread, as master does (3eff68bce255), where 7.0 misses
   it once that thread gives the process its own futex hash. An
   `IORING_OP_WAITID` whose child changed looks again at the next checkpoint
   of any thread, or within 10 ms of its submitter's wait, where Linux's
-  wake adds its task work at once. It follows 7.0 where master differs,
-  and the differential tests do not compare these points. Master's waitid
+  wake adds its task work at once. It follows master where 7.0 differs,
+  and the differential tests do not compare these points. A waitid
   on a nonblocking pidfd with no event gives `EAGAIN`, as the call does
   (c82621eb2c9a), where 7.0 gives 0. 7.0 writes a siginfo of no child with
   the code, PID, user and status the request's storage held before, which
@@ -1247,8 +1246,13 @@ still follow 7.0 and are moving to master
   after the submitting thread exited fails it with `ECANCELED` and writes
   no siginfo, as master's 14572de82e50 and 2cf20c4e0f72 have it, where 7.0
   looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
-  counts the waitid requests, and the futex waits, once for each search,
-  as 7.0 does, where master counts each one (21ddbb14f7c3).
+  counts each waitid request and futex wait, as master does (21ddbb14f7c3),
+  where 7.0 counts those one search finds once; the differential tests
+  leave that count out. A request that ends with an error fails its link
+  whatever its operation, and posts even with `IOSQE_CQE_SKIP_SUCCESS`, as
+  in master (9ed19503a7b3). On 7.0 only some do: a failed
+  `IORING_OP_MKDIRAT` or `IORING_OP_FSYNC`, for one, lets its link go on,
+  so the differential tests leave those links out.
   Large completions follow 7.0 where master changed them after it, and
   the differential tests do not compare these points. In master, a
   completion that is no request's zeros the other 16 bytes of a 32-byte
@@ -1377,21 +1381,18 @@ still follow 7.0 and are moving to master
   restrictions that master closed. The differential tests do not compare
   them, as the runners' kernel may or may not carry the fixes.
   A process's
-  whole exit leaves the requests its threads submitted that wait for their
-  files waiting, as Linux 7.0, the kernel the differential tests run on,
-  does for a thread that exits alone: they fail with `ECANCELED` once their
-  files are ready, and a link's next request that still waits to run fails
-  with `EFAULT`, as an exiting thread's does. Linux master cancels them at
-  once in that exit (`io_task_group_exiting`), running a link's next
-  request before the thread is exiting. This follows master once the test
-  runners' kernel does. A huge page of a
+  whole exit cancels the requests its threads submitted at once, as Linux
+  master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel
+  the differential tests run on, leaves them waiting, as for a thread that
+  exits alone: they fail with `ECANCELED` once their files are ready. So the
+  differential tests do not look for them before that. A huge page of a
   registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
   has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
   `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
-  operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
-  7.0, the kernel the differential tests run on; Linux master's
-  `io_async_cancel_prep` refuses it with `EINVAL`. This follows master once
-  the test runners' kernel does.
+  operation past `IORING_OP_LAST` is refused with `EINVAL`, as Linux
+  master's `io_async_cancel_prep` does (85a58309c0d5). On Linux 7.0, the
+  kernel the differential tests run on, it finds no request (`ENOENT`), so
+  they leave it out.
   A file without a position (a pipe, a socket, a terminal, an eventfd) is
   taken as one that can be polled, which decides when a read uses a ring's
   buffer and whether a transfer waits for it.

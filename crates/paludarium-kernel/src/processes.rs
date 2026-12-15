@@ -3251,6 +3251,12 @@ impl Waitid {
         )
     }
 
+    /// The wait sleeps for no event only as its pidfd is nonblocking: it
+    /// gives `EAGAIN` for none.
+    pub(crate) fn nonblocking(&self) -> bool {
+        u64::from(self.options) & WNOHANG == 0 && self.nonblocking
+    }
+
     /// The wait sleeps for no event: `WNOHANG`, or a nonblocking pidfd.
     pub(crate) fn nohang(&self) -> bool {
         u64::from(self.options) & WNOHANG != 0 || self.nonblocking

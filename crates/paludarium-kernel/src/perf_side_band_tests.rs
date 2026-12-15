@@ -298,7 +298,7 @@ impl Env {
         assert_eq!(pid, i64::from(t.tid));
         let m = k.take_spawn_memory().unwrap();
         let _ = &mut t;
-        k.finish_thread(&t, &m);
+        k.finish_thread(&mut t, &m);
         k.complete_process(ExitStatus::Exited(code));
         pid
     }
@@ -794,7 +794,7 @@ fn perf_side_band_comm_records_writes_to_comm() {
     let wrote = thread.write(to, b"by-thread");
     env.say(format!("thread write {wrote}"));
     assert_eq!(thread.call(CLOSE, [to as u64, 0, 0, 0, 0, 0]), 0);
-    thread.k.finish_thread(&thread.t, &thread.m);
+    thread.k.finish_thread(&mut thread.t, &thread.m);
     // Another process may not rename this one's threads: no record.
     let pid = env.call(FORK, [0; 6]);
     let (mut k, t) = env.k.take_child().unwrap();
@@ -808,7 +808,7 @@ fn perf_side_band_comm_records_writes_to_comm() {
     let to = child.open(format!("/proc/{}/comm", ids.0).as_bytes(), O_WRONLY, 0);
     let wrote = child.write(to, b"by-child");
     let code = if wrote == -EINVAL { 0 } else { 1 };
-    child.k.finish_thread(&child.t, &child.m);
+    child.k.finish_thread(&mut child.t, &child.m);
     child.k.complete_process(ExitStatus::Exited(code));
     let status = env.wait(pid);
     env.say(format!("child status {status}"));
@@ -1163,7 +1163,7 @@ fn a_child_s_first_run_is_no_record_of_an_event_opened_after_it() {
         });
         env.say(format!("{seen:?}"));
     }
-    k.finish_thread(&t, &m);
+    k.finish_thread(&mut t, &m);
     k.complete_process(ExitStatus::Exited(0));
     env.wait(child);
     let child = child as u32;

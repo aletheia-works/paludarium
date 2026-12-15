@@ -6234,7 +6234,7 @@ mod kernel_faults {
         });
         bound(&f);
         let before = all_counts(&f);
-        f.kernel.finish_thread(&f.thread, &f.mem);
+        f.kernel.finish_thread(&mut f.thread, &f.mem);
         let after = all_counts(&f);
         paludarium_mmu::faults::unbind();
         assert_eq!(grown(before, after), [0, 0, 0]);
@@ -8977,12 +8977,25 @@ mod io_uring {
             batch(&mut f, &r, &[cancel(9, 0, 2, read as i32)]),
             [(9, 0), (1, -125)]
         );
-        // An operation past `IORING_OP_LAST` matches no request, as on
-        // Linux 7.0; Linux master's `io_async_cancel_prep` refuses it
-        // (`EINVAL`).
+        // An operation past `IORING_OP_LAST` is refused (Linux master's
+        // 85a58309c0d5; on 7.0 it matches no request), but not by
+        // IORING_REGISTER_SYNC_CANCEL, where it matches none.
         let mut past_last = cancel(9, 0, 32, 0);
         past_last[24..28].copy_from_slice(&255u32.to_le_bytes());
+        assert_eq!(one(&mut f, &r, &past_last), -22);
+        past_last[24..28].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(one(&mut f, &r, &past_last), -22);
+        past_last[24..28].copy_from_slice(&64u32.to_le_bytes());
         assert_eq!(one(&mut f, &r, &past_last), -2);
+        let mut sync = [0u8; 64];
+        sync[12..16].copy_from_slice(&32u32.to_le_bytes());
+        sync[16..32].fill(0xff);
+        sync[32] = 255;
+        f.mem.write(GuestAddr(DATA + 0x400), &sync).unwrap();
+        assert_eq!(
+            f.ret(427, &[r.fd, 24, DATA + 0x400, 1]),
+            errno(Errno::ENOENT)
+        );
         for refused in [
             cancel(9, 0, 1 << 6, 0),
             cancel(9, 0, 4 | 2, 0),
@@ -9012,23 +9025,48 @@ mod io_uring {
         );
     }
 
-    /// Forks, has the child submit the entry pushed at `slot` and exit,
-    /// its whole process with `group`, and gives the parent's completions.
+    /// How a child's thread exits.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Exit {
+        /// Its whole process exits (`exit_group`).
+        Group,
+        /// It exits as the process's last thread, which ends that too.
+        Last,
+        /// It exits while another thread of its process runs on.
+        Alone,
+    }
+
+    impl Exit {
+        fn run(self, child: &mut Kernel, thread: &mut Thread, memory: &AddressSpace) {
+            match self {
+                Exit::Group => child.group.stop(ExitStatus::Exited(0)),
+                Exit::Last => {}
+                Exit::Alone => child.group.register(999_999, Arc::default()),
+            }
+            child.finish_thread(thread, memory);
+        }
+    }
+
+    /// Forks, has the child submit `sqes` in one call and exit as `exit`
+    /// says, and gives the parent's completions.
     fn child_submits_and_exits(
         f: &mut Fixture,
         r: &Ring,
-        sqe: &[u8; 64],
-        group: bool,
+        sqes: &[[u8; 64]],
+        exit: Exit,
     ) -> Vec<(u64, i32)> {
-        let slot = u32_at(f, r.rings + 4) & 3;
-        push(f, r, slot, sqe);
+        for sqe in sqes {
+            let slot = u32_at(f, r.rings + 4) & 3;
+            push(f, r, slot, sqe);
+        }
+        let count = sqes.len() as u64;
         f.ret(57, &[0; 6]);
         let (mut child, mut thread) = f.kernel.take_child().unwrap();
         let memory = child.take_spawn_memory().unwrap();
         thread.cpu.gpr[reg::RAX] = 426;
         for (at, v) in [reg::RDI, reg::RSI, reg::RDX, reg::R10]
             .iter()
-            .zip([r.fd, 1, 0, 0])
+            .zip([r.fd, count, 0, 0])
         {
             thread.cpu.gpr[*at] = v;
         }
@@ -9036,43 +9074,39 @@ mod io_uring {
             rip: GuestAddr(0x1000),
         };
         assert_eq!(child.handle(&mut thread, &memory, reason), Next::Resume);
-        assert_eq!(thread.cpu.gpr[reg::RAX], 1);
-        if group {
-            child.group.stop(ExitStatus::Exited(0));
-        }
-        child.finish_thread(&thread, &memory);
+        assert_eq!(thread.cpu.gpr[reg::RAX], count);
+        exit.run(&mut child, &mut thread, &memory);
         reap(f, r)
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// reads waiting until their files are ready, as Linux 7.0 does (Linux
-    /// master's `io_task_group_exiting` cancels them at a whole process's
-    /// exit).
+    /// The exit of a whole process, by `exit_group` or its last thread's
+    /// `exit`, cancels its reads (Linux master's 044e5f30b3e0), and a
+    /// thread's alone leaves them waiting until their files are ready, as
+    /// Linux 7.0 does at both.
     #[test]
-    fn an_exit_leaves_its_reads_waiting() {
+    fn an_exit_of_the_process_cancels_its_reads() {
         let mut f = fixture();
         let r = ring(&mut f);
         let (ends, buf) = (DATA + 0x300, DATA + 0x800);
         assert_eq!(f.ret(293, &[ends, 0]), 0);
         let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
-        for group in [true, false] {
-            assert_eq!(
-                child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), group),
-                []
-            );
+        let wait = [rw(READ, read, HERE, buf, 8)];
+        for exit in [Exit::Group, Exit::Last] {
+            let done = child_submits_and_exits(&mut f, &r, &wait, exit);
+            assert_eq!(done, [(1, -125)], "{exit:?}");
         }
+        assert_eq!(child_submits_and_exits(&mut f, &r, &wait, Exit::Alone), []);
         f.mem.write(GuestAddr(DATA), b"ab").unwrap();
         assert_eq!(f.ret(1, &[write, DATA, 2]), 2);
-        assert_eq!(reap(&mut f, &r), [(1, -125), (1, -125)]);
+        assert_eq!(reap(&mut f, &r), [(1, -125)]);
         assert_eq!(f.ret(0, &[read, buf, 8]), 2);
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves the
-    /// requests it drained held back, as Linux 7.0 does: once the request
-    /// before them completes, they run as an exited thread's task work
-    /// (`EFAULT`).
+    /// The exit of a whole process cancels the requests it drained, which
+    /// a thread's alone leaves held back: once the request before them
+    /// completes, they run as an exited thread's task work (`EFAULT`).
     #[test]
-    fn an_exit_leaves_the_requests_it_drained_held_back() {
+    fn an_exit_of_the_process_cancels_the_requests_it_drained() {
         const DRAIN: u8 = 1 << 1;
         let mut f = fixture();
         let r = ring(&mut f);
@@ -9081,11 +9115,39 @@ mod io_uring {
         drained[1] = DRAIN;
         // Held back behind the parent's poll.
         submit_only(&mut f, &r, &[poll_add(1, read, 1, 0)]);
-        for group in [true, false] {
-            assert_eq!(child_submits_and_exits(&mut f, &r, &drained, group), []);
+        for (exit, done) in [
+            (Exit::Group, &[(2, -125)][..]),
+            (Exit::Last, &[(2, -125)]),
+            (Exit::Alone, &[]),
+        ] {
+            assert_eq!(
+                child_submits_and_exits(&mut f, &r, &[drained], exit),
+                done,
+                "{exit:?}"
+            );
         }
         assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
-        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14), (2, -14)]);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14)]);
+    }
+
+    /// The exit cancels what its cancellations start too: a hard link's next
+    /// request begins to wait as the one before it is cancelled, and the
+    /// next round finds it.
+    #[test]
+    fn an_exit_cancels_what_its_cancellations_start() {
+        const HARDLINK: u8 = 1 << 3;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        let mut first = poll_add(1, read, 1, 0);
+        first[1] = HARDLINK;
+        let chain = [first, poll_add(2, read, 1, 0)];
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &chain, Exit::Group),
+            [(1, -125), (2, -125)]
+        );
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), []);
     }
 
     /// A thread that exits alone cancels its polls of rings, which took a
@@ -9098,16 +9160,16 @@ mod io_uring {
         let other = ring(&mut f);
         let (read, write) = a_pipe(&mut f, DATA + 0x300);
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(1, other.fd, 1, 0), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(1, other.fd, 1, 0)], Exit::Alone),
             [(1, -125)]
         );
         // A multishot poll of a ring goes too, with no more to come.
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(2, other.fd, 1, 1), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(2, other.fd, 1, 1)], Exit::Alone),
             [(2, -125)]
         );
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(3, read, 1, 0), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(3, read, 1, 0)], Exit::Alone),
             []
         );
         f.mem.write(GuestAddr(DATA), b"a").unwrap();
@@ -9127,7 +9189,7 @@ mod io_uring {
         assert_eq!(f.ret(293, &[ends, 0]), 0);
         let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), false),
+            child_submits_and_exits(&mut f, &r, &[rw(READ, read, HERE, buf, 8)], Exit::Alone),
             []
         );
         let file = f.kernel.files.descriptor(r.fd).unwrap().file;
@@ -9154,7 +9216,7 @@ mod io_uring {
         fds(&f, DATA + 0x400, &[read as i32]);
         assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 1]), 0);
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &on_slot(READ, 0, HERE, buf, 8), false),
+            child_submits_and_exits(&mut f, &r, &[on_slot(READ, 0, HERE, buf, 8)], Exit::Alone),
             []
         );
         // SIGPIPE is ignored, so a write without a reader gives EPIPE.
@@ -9728,20 +9790,18 @@ mod io_uring {
     }
 
     /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// timeouts to expire, as Linux 7.0 does (`io_kill_timeouts` matches
-    /// only tracked requests, and Linux master's `io_task_group_exiting`
-    /// keeps them too).
+    /// timeouts to expire (`IO_CANCEL_KEEP_TIMEOUTS`), as Linux 7.0 does.
     #[test]
     fn an_exit_leaves_its_timeouts_to_expire() {
         let mut f = fixture();
         at_time(&f, 0);
         let r = ring(&mut f);
-        for group in [true, false] {
+        for exit in [Exit::Group, Exit::Last, Exit::Alone] {
             let e = timeout(&f, TIMEOUT, 1, DATA + 0x100, SECOND, 0, 0);
-            assert_eq!(child_submits_and_exits(&mut f, &r, &e, group), []);
+            assert_eq!(child_submits_and_exits(&mut f, &r, &[e], exit), []);
         }
         assert_eq!(later(&mut f, &r, SECOND - 1), []);
-        assert_eq!(later(&mut f, &r, SECOND), [(1, -62), (1, -62)]);
+        assert_eq!(later(&mut f, &r, SECOND), [(1, -62), (1, -62), (1, -62)]);
     }
 
     #[test]
@@ -10510,7 +10570,7 @@ mod io_uring {
         memory.write(GuestAddr(at), &[0; 8]).unwrap();
         assert_eq!(call(&mut child, 427, [r.fd, IOWQ_MAX_WORKERS, at, 2]), 0);
         assert_eq!(limits(at), [1, 7]);
-        child.finish_thread(&thread, &memory);
+        child.finish_thread(&mut thread, &memory);
     }
 
     /// `IORING_REGISTER_IOWQ_AFF` reads a CPU mask, no longer than one,
@@ -12473,12 +12533,20 @@ mod io_uring {
             close[44] = slot;
             assert_eq!(one(&mut f, &r, &close), expected, "{slot}");
         }
-        // A failed mkdir or fsync fails no link; a failed open does.
+        // Any that fails fails its link, and posts even with
+        // IOSQE_CQE_SKIP_SUCCESS (Linux master's 9ed19503a7b3; on 7.0 a
+        // mkdir, an fsync and some others do not).
         let d = named(&f, DATA + 0x20, b"/a");
         let mut mkdir = fs(37, CWD, 0, d, 0o700, 0);
         mkdir[1] = 1 << 2;
         let after = nop(9, 0, 0, 0, 0);
-        assert_eq!(batch(&mut f, &r, &[mkdir, after]), [(1, -17), (9, 0)]);
+        assert_eq!(batch(&mut f, &r, &[mkdir, after]), [(1, -17), (9, -125)]);
+        mkdir[1] = 1 << 6;
+        assert_eq!(one(&mut f, &r, &mkdir), -17);
+        let (_, write) = a_pipe(&mut f, DATA + 0x300);
+        let mut fsync = rw(FSYNC, write, 0, 0, 0);
+        fsync[1] = 1 << 2;
+        assert_eq!(batch(&mut f, &r, &[fsync, after]), [(1, -22), (9, -125)]);
         let missing = named(&f, DATA + 0x30, b"/none");
         let mut open = fs(18, CWD, 0, missing, 0, 0);
         open[1] = 1 << 2;
@@ -13645,9 +13713,9 @@ mod io_uring {
         assert_eq!(submit(&mut f, &[waitv]), [(4, -11)]);
         f.mem.write_u64(GuestAddr(list), 3).unwrap();
         // A cancellation gives 1 (`io_cancel_remove`'s count) and takes a
-        // wait from its queue, which completes with ECANCELED without
-        // failing its link, so IOSQE_CQE_SKIP_SUCCESS skips it, as Linux
-        // 7.0 has it (master's 9a7cbe50dd95 fails it).
+        // wait from its queue, which completes with ECANCELED and fails its
+        // link, so it posts even with IOSQE_CQE_SKIP_SUCCESS (Linux
+        // master's 9a7cbe50dd95; 7.0 does neither).
         let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
         assert_eq!(submit(&mut f, &[wait]), []);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
@@ -13656,30 +13724,30 @@ mod io_uring {
         let mut linked = wait;
         linked[1] = LINK;
         assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, 0)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, -125)]);
         let mut skipped = wait;
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 1), (4, -125)]);
-        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
-        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        // With IORING_ASYNC_CANCEL_ALL, each wait counts (Linux master's
+        // 21ddbb14f7c3; 7.0 counts those one search found once).
         assert_eq!(submit(&mut f, &[wait, wait]), []);
         let all = with(cancel(1), 28, &1u32.to_le_bytes());
-        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        assert_eq!(submit(&mut f, &[all]), [(6, 2), (1, -125), (1, -125)]);
         assert_eq!(f.ret(202, &[word, 1 | 128, 2]), 0);
         assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
         // A wake that finds another word of a woken vector counts it and
-        // leaves it queued until the vector completes, with the index of the
-        // word its first wake took, as Linux 7.0's `io_futex_wakev_fn` has
-        // it (master's 7faaa6812aba takes it from its queue).
+        // takes it from its queue, so the next finds none, and the vector
+        // completes with the index of the last word woken (Linux master's
+        // 7faaa6812aba; 7.0 leaves it queued, and gives the first).
         assert_eq!(submit(&mut f, &[waitv]), []);
         let wake_other = fx(WAKE, 7, other, 1, u64::from(u32::MAX));
         let wake_again = fx(WAKE, 8, word, 1, u64::from(u32::MAX));
         assert_eq!(
             submit(&mut f, &[wake_other, wake, wake_again]),
-            [(7, 1), (2, 1), (8, 1), (4, 0)]
+            [(7, 1), (2, 1), (8, 0), (4, 1)]
         );
         assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
         // One a wake took is not cancelled, and completes as it would.
@@ -13704,24 +13772,63 @@ mod io_uring {
         );
     }
 
-    /// A thread that exits alone cancels its futex waits, a shared word's
-    /// too, as Linux 7.0 tracks every one as inflight (master's
-    /// 4d327bbd1cd2 cancels only those on a private word).
+    /// A thread that exits alone cancels its futex waits on a private word,
+    /// wherever they are in their link, and leaves those on a shared one
+    /// (Linux master's 4d327bbd1cd2; 7.0 cancels them too), which the exit
+    /// of its whole process cancels. One private word is enough for a
+    /// vector.
     #[test]
-    fn a_thread_that_exits_cancels_its_futex_waits() {
+    fn a_thread_that_exits_cancels_its_private_futex_waits() {
+        const LINK: u8 = 1 << 2;
+        const SHARED: u64 = 2;
+        const PRIVATE: u64 = 2 | 128;
         let mut f = fixture();
         let r = ring(&mut f);
-        let word = DATA + 0x100;
+        // In a shared mapping, where the parent's wakes find the child's waits.
+        let word = f.ret(9, &[0, 4096, 3, 0x21, u64::MAX, 0]);
+        let list = DATA + 0x200;
         f.mem.write(GuestAddr(word), &7u32.to_le_bytes()).unwrap();
-        // FUTEX2_SIZE_U32, shared.
-        let e = with(sqe(51, 1), 4, &2u32.to_le_bytes());
-        let e = with(e, 8, &7u64.to_le_bytes());
-        let e = with(e, 16, &word.to_le_bytes());
-        let wait = with(e, 48, &u64::from(u32::MAX).to_le_bytes());
-        assert_eq!(
-            child_submits_and_exits(&mut f, &r, &wait, false),
-            [(1, -125)]
-        );
+        let wait = |flags: u64| {
+            let e = with(sqe(51, 1), 4, &(flags as u32).to_le_bytes());
+            let e = with(e, 8, &7u64.to_le_bytes());
+            let e = with(e, 16, &word.to_le_bytes());
+            with(e, 48, &u64::from(u32::MAX).to_le_bytes())
+        };
+        let vector = |f: &Fixture, flags: [u64; 2]| {
+            for (entry, flags) in [list, list + 24].into_iter().zip(flags) {
+                f.mem.write_u64(GuestAddr(entry), 7).unwrap();
+                f.mem.write_u64(GuestAddr(entry + 8), word).unwrap();
+                f.mem.write_u64(GuestAddr(entry + 16), flags).unwrap();
+            }
+            with(with(sqe(53, 1), 16, &list.to_le_bytes()), 24, &[2])
+        };
+        let wakes = |f: &mut Fixture| f.ret(202, &[word, 1, 9]);
+        let go =
+            |f: &mut Fixture, sqes: &[[u8; 64]], exit| child_submits_and_exits(f, &r, sqes, exit);
+        let gone = [(1, -125)];
+        assert_eq!(go(&mut f, &[wait(PRIVATE)], Exit::Alone), gone);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Group), gone);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Last), gone);
+        assert_eq!(wakes(&mut f), 0);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Alone), []);
+        assert_eq!(wakes(&mut f), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        let mixed = vector(&f, [SHARED, PRIVATE]);
+        assert_eq!(go(&mut f, &[mixed], Exit::Alone), gone);
+        let shared = vector(&f, [SHARED, SHARED]);
+        assert_eq!(go(&mut f, &[shared], Exit::Alone), []);
+        // Both words of the vector count, and it completes once.
+        assert_eq!(wakes(&mut f), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        // The private wait is the second of its link, so the exit cancels
+        // the poll it waits behind.
+        let (read, _) = a_pipe(&mut f, DATA + 0x300);
+        let mut first = poll_add(3, read, 1, 0);
+        first[1] = LINK;
+        let chain = [first, wait(PRIVATE)];
+        assert_eq!(go(&mut f, &chain, Exit::Alone), [(3, -125), (1, -125)]);
+        let chain = [first, wait(SHARED)];
+        assert_eq!(go(&mut f, &chain, Exit::Alone), []);
     }
 
     /// A waitid request (`IORING_OP_WAITID`): `idtype` in `len`, the ID in
@@ -13816,6 +13923,18 @@ mod io_uring {
         let nohang = waitid(1, P_PID, pid as i32, WEXITED | WNOHANG, info);
         assert_eq!(submit(&mut f, &[nohang]), [(1, 0)]);
         assert_eq!(siginfo(&f, info), [0; 6]);
+        // A nonblocking pidfd gives EAGAIN, as the call does (Linux
+        // master's c82621eb2c9a; 7.0 gives 0), and fails its link; with
+        // WNOHANG too it gives 0.
+        let pidfd = f.ret(434, &[u64::from(pid), 0x800]) as i32;
+        fill(&mut f);
+        let mut polls = waitid(1, P_PIDFD, pidfd, WEXITED, info);
+        assert_eq!(submit(&mut f, &[polls]), [(1, -11)]);
+        assert_eq!(siginfo(&f, info), [0; 6]);
+        polls[1] = LINK;
+        assert_eq!(submit(&mut f, &[polls, sqe(NOP, 5)]), [(1, -11), (5, -125)]);
+        let both = waitid(1, P_PIDFD, pidfd, WEXITED | WNOHANG, info);
+        assert_eq!(submit(&mut f, &[both]), [(1, 0)]);
         let wait = waitid(1, P_PID, pid as i32, WEXITED, info);
         assert_eq!(submit(&mut f, &[wait]), []);
         end(&mut one, 3);
@@ -13862,11 +13981,11 @@ mod io_uring {
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
-        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
-        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        // With IORING_ASYNC_CANCEL_ALL, each wait counts (Linux master's
+        // 21ddbb14f7c3; 7.0 counts those one search found once).
         assert_eq!(submit(&mut f, &[wait, wait]), []);
         let all = with(cancel(1), 28, &1u32.to_le_bytes());
-        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        assert_eq!(submit(&mut f, &[all]), [(6, 2), (1, -125), (1, -125)]);
         // A wait whose child exited is not cancelled by a cancellation in
         // the same call: its look is queued already, and finds the child.
         assert_eq!(submit(&mut f, &[wait]), []);
@@ -13876,9 +13995,8 @@ mod io_uring {
     }
 
     /// Forks a child whose child, forked first, runs on; the child submits
-    /// a wait for any of its children and exits, its whole process with
-    /// `group`. Gives the parent's completions and the grandchild.
-    fn child_waits_and_exits(f: &mut Fixture, r: &Ring, group: bool) -> (Vec<(u64, i32)>, Child) {
+    /// a wait for any of its children and exits as `exit` says. Gives the parent's completions and the grandchild.
+    fn child_waits_and_exits(f: &mut Fixture, r: &Ring, exit: Exit) -> (Vec<(u64, i32)>, Child) {
         let (_, mut child, mut thread, memory) = child(f);
         let syscall = |child: &mut Kernel, thread: &mut Thread, number: u64, args: [u64; 4]| {
             thread.cpu.gpr[reg::RAX] = number;
@@ -13897,31 +14015,30 @@ mod io_uring {
         let slot = u32_at(f, r.rings + 4) & 3;
         push(f, r, slot, &waitid(1, 0, 0, 4, 0));
         assert_eq!(syscall(&mut child, &mut thread, 426, [r.fd, 1, 0, 0]), 1);
-        if group {
-            child.group.stop(ExitStatus::Exited(0));
-        }
-        child.finish_thread(&thread, &memory);
+        exit.run(&mut child, &mut thread, &memory);
         (reap(f, r), (pid, grandchild, grandthread, grandmemory))
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// waitid requests waiting, as Linux 7.0 does not track them as
-    /// inflight (`execve`, and Linux master's `io_task_group_exiting`,
-    /// cancel them: `io_waitid_remove_all` with `cancel_all`). A child that
-    /// then changes has its task work fail it with ECANCELED, as Linux
-    /// master's `io_waitid_cb` does for an exited task's (7.0 looks from a
-    /// kernel worker).
+    /// The exit of a whole process cancels its waitid requests, and a
+    /// thread's alone leaves them waiting. A child that then changes has its
+    /// task work fail it with ECANCELED, as Linux master's `io_waitid_cb`
+    /// does for an exited task's (7.0 looks from a kernel worker).
     #[test]
-    fn an_exit_leaves_its_waitid_requests_waiting() {
+    fn an_exit_of_the_process_cancels_its_waitid_requests() {
         let mut f = fixture();
         let r = ring(&mut f);
-        for group in [true, false] {
-            let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, group);
-            assert_eq!(done, []);
+        for exit in [Exit::Group, Exit::Last] {
+            let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, exit);
+            assert_eq!(done, [(1, -125)], "{exit:?}");
             end(&mut grandchild, 0);
             f.ret(39, &[]);
-            assert_eq!(reap(&mut f, &r), [(1, -125)]);
+            assert_eq!(reap(&mut f, &r), []);
         }
+        let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, Exit::Alone);
+        assert_eq!(done, []);
+        end(&mut grandchild, 0);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, -125)]);
     }
 
     #[test]

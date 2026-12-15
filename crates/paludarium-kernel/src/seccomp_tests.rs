@@ -259,7 +259,7 @@ impl Env {
     }
 
     fn exit(mut self, code: i32) -> Vec<String> {
-        self.k.finish_thread(&self.t, &self.m);
+        self.k.finish_thread(&mut self.t, &self.m);
         self.k.complete_process(ExitStatus::Exited(code));
         self.lines
     }

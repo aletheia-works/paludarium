@@ -11661,10 +11661,9 @@ static int io_uring_cancel_case(void) {
     tw_submit(&u, 1, 0, "any-fd");
     uc_cancel(&u, 122, 0, 1 << 2 | 1 << 5, 0);
     tw_submit(&u, 1, 0, "any-op");
-    sqe = uc_cancel(&u, 123, 0, 1 << 5, 0);
-    op = 255;
-    memcpy(sqe + 24, &op, 4);
-    tw_submit(&u, 1, 0, "op-past-last");
+    /* An operation past the last one is left out: EINVAL on Linux master
+       (85a58309c0d5), ENOENT on 7.0. The unit test
+       a_cancellation_finds_the_reads_that_wait has it. */
     uc_cancel(&u, 124, 0, 0, 0)[8] = 1;
     tw_submit(&u, 1, 0, "off");
     uc_cancel(&u, 125, 0, 0, 0)[44] = 1;
@@ -11810,7 +11809,9 @@ static int io_uring_exit_case(const char *self) {
     int status;
     waitpid(child, &status, 0);
     printf("child: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-    uring_reap(&u, "process-exited");
+    /* The read is cancelled by now on Linux master (044e5f30b3e0), and once
+       the pipe is ready on 7.0, so it is looked for only after the write.
+       The unit test an_exit_of_the_process_cancels_its_reads has the rest. */
     printf("write: %ld\n", (long)write(b[1], "cd", 2));
     ue_reap(&u, "process-ready");
     printf("read: %ld\n", (long)read(b[0], more, sizeof more));
@@ -14640,13 +14641,9 @@ static int io_uring_fs_case(void) {
         unet_push(&u, 19, 1, 0, 0, 0, 0, 0, 0)[44] = i;
         uf_run(&u, 1, "close-slot-empty");
     }
-    unet_push(&u, 37, 1, AT_FDCWD, 0, (long)"a", 0700, 0, 0)[1] = 4;
-    uring_push(&u, 0, 2);
-    uf_run(&u, 2, "mkdir-link");
-    int event = eventfd(0, 0);
-    unet_push(&u, 3, 1, event, 0, 0, 0, 0, 0)[1] = 4;
-    uring_push(&u, 0, 2);
-    uf_run(&u, 2, "fsync-link");
+    /* A failed mkdir or fsync in a link is left out: it fails the link on
+       Linux master (9ed19503a7b3), not on 7.0. The unit test
+       an_open_goes_in_a_registered_slot_and_reads_its_name_first has it. */
     unet_push(&u, 18, 1, AT_FDCWD, 0, (long)"none", 0, O_RDONLY, 0)[1] = 4;
     uring_push(&u, 0, 2);
     uf_run(&u, 2, "open-link");

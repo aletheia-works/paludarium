@@ -2253,9 +2253,7 @@ kernel.
   - Without `_ALL` or `_ANY` it cancels the first match and gives 0 (1
     for a waitid request or a futex wait, `io_cancel_remove`'s count), or
     `ENOENT`, which fails its link. With them it cancels every match and
-    gives how many, 0 for none; the waitid requests count once, and so do
-    the futex waits, as one `io_try_cancel` finds them all (Linux 7.0;
-    master's 21ddbb14f7c3 counts each). The order is that of the ring's hash table
+    gives how many, 0 for none. The order is that of the ring's hash table
     (`hash_long` of the `user_data`, latest first within a bucket).
   - A cancelled request completes with `ECANCELED` as task work of the
     thread that submitted it, after the cancellation, and fails its link. A
@@ -2264,8 +2262,8 @@ kernel.
     is cancelled too: it stays findable until the work runs. The bytes stay
     in the file.
   - `IORING_OP_ASYNC_CANCEL` refuses unknown flags, `_ANY` with `_FD` or
-    `_OP`, and an `off` or `splice_fd_in` (`EINVAL`), as Linux 7.0's
-    `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
+    `_OP`, an `_OP` past `IORING_OP_LAST`, and an `off` or `splice_fd_in`
+    (`EINVAL`), as Linux master's `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
   - `IORING_REGISTER_SYNC_CANCEL` takes one `struct
     io_uring_sync_cancel_reg`. Its padding must be zero, and it gives the
     count, 0 or `ENOENT` itself. It never waits, as nothing it finds is
@@ -2273,12 +2271,17 @@ kernel.
 
 - A request's submitter or ring may go before it completes, as in Linux's
   `io_uring_cancel_generic`, `tw.c` and `io_ring_ctx_wait_and_kill`.
-  - A thread that exits, alone or in its whole process's exit (`exit_group`
-    or a fatal signal), cancels the requests it submitted that wait for a
-    ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
-    7.0's `io_uring_files_cancel`): a poll of a ring, one-shot or
-    multishot, completes with `ECANCELED` and no `IORING_CQE_F_MORE` before
-    the thread is gone. It leaves the others waiting. Once a file is ready,
+  - A thread that exits with its whole process (`exit_group`, a fatal
+    signal or the last thread's `exit`) cancels every request it submitted
+    that waits for its file, a child or a futex, or that a drain holds back,
+    as Linux master's `io_uring_files_cancel` does: each completes with
+    `ECANCELED` before the thread is gone. Its timeouts stay and expire.
+  - A thread that exits alone, or that another's `execve` ends, cancels only
+    the links with a tracked request (`REQ_F_INFLIGHT`): one that waits for a
+    ring, which it took by its descriptor, or a futex wait on a private word,
+    wherever it is in its link. A poll of a ring, one-shot or multishot,
+    completes with `ECANCELED` and no `IORING_CQE_F_MORE`. It leaves the
+    others waiting. Once a file is ready,
     its request fails with `ECANCELED` as Linux's
     `io_fallback_tw` runs the work of a thread that is gone, and the bytes
     stay in the file. Task work the thread still has as it exits runs so
@@ -2291,11 +2294,14 @@ kernel.
     where Linux runs it as cancelled, which no one can see.
   - `execve` cancels every request the thread submitted that waits for its
     file, one whose file became ready too (`io_uring_task_cancel`), on the
-    old image's memory, as `io_uring_cancel_generic` loops. The task work of
-    the `IORING_SETUP_DEFER_TASKRUN` rings it submits to runs first, so a
-    request whose file became ready there goes on. Then the requests are
-    cancelled, and its task work and theirs run, so each completes with
+    old image's memory, and its timeouts too. Each completes with
     `ECANCELED` before the new program runs.
+  - These cancellations loop as `io_uring_cancel_generic` does. The task work
+    of the `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
+    first, so a request whose file became ready there goes on. Then the
+    requests are cancelled and the thread's task work runs, and so on until
+    nothing is left to cancel: a link's next request that starts meanwhile
+    is cancelled too.
   - A ring whose last descriptor and mapping close lets go of its waiting
     requests and the files they hold, as Linux master does before `close`
     returns, so a pipe whose only reader was such a request takes no more
@@ -2408,9 +2414,8 @@ kernel.
   or cut a file does not wait, as Linux's first try (`O_NONBLOCK`) does
   not: a FIFO opens to be read at once. An open can go in a registered slot
   (`file_index`, `IORING_FILE_INDEX_ALLOC`), which a close can empty, and a
-  ring cannot be closed (`EBADF`). As on Linux, a call that fails fails its
-  link only for an open, a close and an `IORING_OP_FADVISE`, or if its
-  descriptor is not open; an `IORING_OP_FSYNC` does not either.
+  ring cannot be closed (`EBADF`). A call that fails fails its link, as any
+  request with an error does in Linux master's `io_issue_sqe`.
 
 - `IORING_OP_SPLICE` and `_TEE` move and copy bytes as `splice` and `tee`
   do, with offsets in the entry (-1 for the file's position) and a
@@ -2565,7 +2570,7 @@ kernel.
     on once its send ended, and after that when it failed before it sent
     (`io_send_zc_cleanup`).
 
-- The futex requests are Linux 7.0's (`io_uring/futex.c`):
+- The futex requests are Linux master's (`io_uring/futex.c`):
   - `IORING_OP_FUTEX_WAIT` and `_FUTEX_WAKE` take the word in `addr`, the
     value (a wake's count) in `addr2`, the mask in `addr3` and futex2's
     flags in `fd`. Their `len`, `futex_flags`, `buf_index` and
@@ -2580,28 +2585,27 @@ kernel.
     fail with (`EAGAIN` for a value that differs). Else it waits until a
     wake of the ring or of any call takes it. It then completes as task
     work of the thread that submitted it, with 0, or for a vector with the
-    index of the word its first wake took, whose other words leave their
+    index of the last word a wake took, whose other words leave their
     queues then. A wake that finds another word of a vector already woken
-    counts that word and leaves it queued until then.
+    counts that word and takes it from its queue.
   - A wake wakes as futex2's `futex_wake` does, and wakes none for a
     count of 0.
   - `IORING_OP_ASYNC_CANCEL` looks for a wait after the requests that
     wait for their files and before the timeouts, but not one a wake took
-    already. A cancelled wait completes with `ECANCELED` without failing
-    its link, so its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its
-    completion. A thread's `execve` or exit, alone or with its process,
-    cancels its waits so too.
+    already. A cancelled wait completes with `ECANCELED` and fails its
+    link. A thread's `execve` or the exit of its whole process cancels its
+    waits so too, and its exit alone those on a private word, or of a vector
+    with one.
 
-- `IORING_OP_WAITID` is Linux 7.0's (`io_uring/waitid.c`):
+- `IORING_OP_WAITID` is Linux master's (`io_uring/waitid.c`):
   - It takes `waitid`'s `idtype` in `len`, its ID in `fd`, its options in
     `file_index` and its siginfo in `addr2`, and no rusage. Its `addr`,
     `buf_index`, `addr3` and `waitid_flags` are 0 (`EINVAL`).
   - As it runs, `waitid`'s checks of the options, the ID type, the ID and
     a pidfd fail it with no siginfo written. Then it looks once, as the
     call does. An event completes it with 0, not the child's PID. `ECHILD`
-    fails it and its link. No event with `WNOHANG`, or with a nonblocking
-    pidfd, completes it with 0, where the call gives `EAGAIN` for the
-    pidfd.
+    fails it and its link. No event with `WNOHANG` completes it with 0, and
+    with a nonblocking pidfd fails it with `EAGAIN`.
   - Each of these writes the siginfo as the call does: `SIGCHLD` and the
     child's event, or zeros for none. A siginfo that faults gives
     `EFAULT`, and the child stays reaped.
@@ -2613,9 +2617,8 @@ kernel.
     is queued; that look then fails it instead of waiting again. A
     cancelled request writes the siginfo of none and completes with
     `ECANCELED`, failing its link.
-  - A thread's `execve` cancels its requests so too. Its exit, alone or in
-    its whole process's, leaves them waiting, as Linux 7.0 does not track
-    them as inflight.
+  - A thread's `execve` or the exit of its whole process cancels its
+    requests so too. Its exit alone leaves them waiting.
 
 - `IORING_OP_URING_CMD` and `_URING_CMD128` run a socket's commands as
   Linux 7.0's `io_uring_cmd` and `io_uring_cmd_sock` do (see the

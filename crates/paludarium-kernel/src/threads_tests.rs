@@ -338,8 +338,8 @@ fn clear_child_tid_on_finish() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x1310900);
-    let (mut child, ct) = k.take_child().unwrap();
-    child.finish_thread(&ct, &m);
+    let (mut child, mut ct) = k.take_child().unwrap();
+    child.finish_thread(&mut ct, &m);
     let mut b = [0; 4];
     m.read(GuestAddr(DATA + 4), &mut b).unwrap();
     assert_eq!(b, [0; 4]);
@@ -353,10 +353,10 @@ fn an_ending_thread_s_cpu_mask_goes_with_it() {
     let mut t = thread();
     let m = memory();
     let tid = clone(&mut k, &mut t, &m, 0x1310900) as u32;
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     k.group.set_affinity(1, vec![0b10]);
     child.group.set_affinity(tid, vec![0b1]);
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(k.group.affinity(tid), None);
     assert_eq!(k.group.affinity(1), Some(vec![0b10]));
 }
@@ -390,7 +390,7 @@ fn an_ending_thread_marks_the_robust_futexes_it_owned() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x1310900);
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     let (a, b, c, d) = (DATA + 0x200, DATA + 0x300, DATA + 0x400, DATA + 0x500);
     set_word(&m, a + 8, ct.tid);
     set_word(&m, b + 8, ct.tid | WAITERS | DIED);
@@ -399,7 +399,7 @@ fn an_ending_thread_marks_the_robust_futexes_it_owned() {
     let head = robust_list(&m, &[a, b, c], d);
     child.group.set_robust_list(ct.tid, head);
     assert_eq!(child.group.robust_list(ct.tid), Some(head));
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(word(&m, a + 8), DIED);
     assert_eq!(word(&m, b + 8), DIED | WAITERS);
     assert_eq!(word(&m, c + 8), ct.tid + 1, "another's");
@@ -412,14 +412,14 @@ fn a_robust_list_stops_where_it_cannot_be_read() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x1310900);
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     let (a, b) = (DATA + 0x200, DATA + 0x300);
     set_word(&m, b + 8, ct.tid);
     // A misaligned futex word ends the walk, so nothing after it is marked.
     let head = robust_list(&m, &[a, b], 0);
     m.write_u64(GuestAddr(head + 8), 9).unwrap();
     child.group.set_robust_list(ct.tid, head);
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(word(&m, b + 8), ct.tid);
 }
 #[test]
@@ -428,13 +428,13 @@ fn a_robust_list_made_into_a_ring_ends_at_the_limit() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x1310900);
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     let a = DATA + 0x200;
     let head = robust_list(&m, &[a], 0);
     m.write_u64(GuestAddr(a), a).unwrap();
     set_word(&m, a + 8, ct.tid);
     child.group.set_robust_list(ct.tid, head);
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(word(&m, a + 8), 0x4000_0000);
 }
 #[test]
@@ -443,11 +443,11 @@ fn a_released_pending_robust_futex_is_left_at_zero() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x1310900);
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     let a = DATA + 0x200;
     let head = robust_list(&m, &[], a);
     child.group.set_robust_list(ct.tid, head);
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(word(&m, a + 8), 0);
 }
 #[test]
@@ -456,7 +456,7 @@ fn a_finished_thread_leaves_no_task_ids_behind() {
     let mut t = thread();
     let m = memory();
     clone(&mut k, &mut t, &m, 0x10900);
-    let (mut child, ct) = k.take_child().unwrap();
+    let (mut child, mut ct) = k.take_child().unwrap();
     let pid = k.process.pid;
     let leader = k.group.task_ids(pid, pid);
     let other = TaskIds {
@@ -469,7 +469,7 @@ fn a_finished_thread_leaves_no_task_ids_behind() {
     assert_eq!(k.group.task_ids(pid, ct.tid), other);
     // A thread's ID names that thread, as `capget` finds it.
     assert_eq!(k.processes.task_ids(ct.tid), Some(other));
-    child.finish_thread(&ct, &m);
+    child.finish_thread(&mut ct, &m);
     assert_eq!(k.group.task_ids(pid, ct.tid), leader);
 }
 #[test]
@@ -1533,7 +1533,7 @@ fn a_thread_that_finishes_leaves_the_processs_signals_it_took_in() {
     k.group.register(2, Arc::clone(&other));
     // Taken in, as a wait does, and not delivered.
     t.state.pending.push(signals::PendingSignal::user(10, 0));
-    k.finish_thread(&t, &m);
+    k.finish_thread(&mut t, &m);
     let mut state = ThreadState::default();
     k.group.drain_process(&mut state);
     assert_eq!(state.pending.len(), 1);

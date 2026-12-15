@@ -48,6 +48,7 @@ struct futex_waitv {
     uint32_t flags, reserved;
 };
 #define IOSQE_IO_LINK (1 << 2)
+#define IOSQE_CQE_SKIP_SUCCESS (1 << 6)
 #define IOSQE_BUFFER_SELECT (1 << 5)
 #define IORING_OP_NOP 0
 #define IORING_OP_ASYNC_CANCEL 14
@@ -275,13 +276,15 @@ int main(int argc, char **argv) {
     one("waitv", waitv(4), 0);
     one("cancel-waitv", cancel(4), 2);
     wake("cancel-waitv-call", &other, 1);
-    /* IORING_ASYNC_CANCEL_ALL: the futex waits one search found count once
-     * (io_cancel_remove gives their count to __io_async_cancel's loop). */
+    /* IORING_ASYNC_CANCEL_ALL: the cancellation's own completion is skipped,
+     * as its count is 2 on Linux master (21ddbb14f7c3) and 1 on 7.0, which
+     * the unit tests have. */
     struct sqe cancel_all = cancel(1);
     cancel_all.op_flags = 1;
+    cancel_all.flags = IOSQE_CQE_SKIP_SUCCESS;
     one("wait", wait, 0);
     one("wait", wait, 0);
-    one("cancel-all", cancel_all, 3);
+    one("cancel-all", cancel_all, 2);
     wake("cancel-all-call", &word, 2);
     /* One a wake took is not cancelled, and completes as it would. */
     struct sqe cancel_waitv = cancel(4), cancel_wait = cancel(1);

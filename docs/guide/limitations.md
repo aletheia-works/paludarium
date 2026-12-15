@@ -1790,6 +1790,10 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
+- **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
+  Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
+  the differential tests.
 - **Landlock**: ABI version 8 is the newest there; the logging flags are
   taken, but nothing is logged. With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
   threads take the new domain for their own checks when they next enter the

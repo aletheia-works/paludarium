@@ -474,8 +474,11 @@ kernel.
 - `close_range` closes the open descriptors from `first` to `last`, or with
   `CLOSE_RANGE_CLOEXEC` marks them close-on-exec. `CLOSE_RANGE_UNSHARE` first
   gives the thread its own copy of a table it shares with `CLONE_FILES`
-  threads, which keep their descriptors. Unknown flags and `first` above
-  `last` give `EINVAL`.
+  threads, which keep their descriptors. As in Linux master (6939539684ce,
+  06074fbbf092), `CLOSE_RANGE_EXCEPT` acts on the descriptors outside the
+  range instead, and `CLOSE_RANGE_CLOEXEC_ONLY` closes only those that are
+  close-on-exec; with `CLOSE_RANGE_CLOEXEC` it is `EINVAL`. Unknown flags and
+  `first` above `last` give `EINVAL`.
 
 - Every system call reads its arguments at the width of the C type Linux
   declares them with, as Linux's syscall wrappers cast the registers before

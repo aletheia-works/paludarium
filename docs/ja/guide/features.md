@@ -415,7 +415,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `close_range` は `first` から `last` までの開いているディスクリプタを閉じ、
   `CLOSE_RANGE_CLOEXEC` なら閉じずに close-on-exec を付けます。`CLOSE_RANGE_UNSHARE`
   は先に、`CLONE_FILES` のスレッドと共有している表をそのスレッド専用の写しにします。
-  共有していたスレッドのディスクリプタはそのまま残ります。未知のフラグや `last` より
+  共有していたスレッドのディスクリプタはそのまま残ります。Linux master（6939539684ce、
+  06074fbbf092）と同じく、`CLOSE_RANGE_EXCEPT` は代わりに範囲の外のディスクリプタを扱い、
+  `CLOSE_RANGE_CLOEXEC_ONLY` は close-on-exec のものだけを閉じます。後者を
+  `CLOSE_RANGE_CLOEXEC` と一緒に渡すと `EINVAL` です。未知のフラグや `last` より
   大きい `first` は `EINVAL` です。
 
 - どのシステムコールも、引数を Linux が宣言している C の型の幅で読みます。Linux の

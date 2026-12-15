@@ -1262,25 +1262,19 @@ impl Files {
     /// The room a copy of this table starts with: enough for its highest
     /// number in use (open, or taken by an unfinished open), counted in
     /// steps of [`Slots::FIRST`], and grown as a table grows ([`Slots`]).
-    /// With `hole` holding the highest, the highest below `hole` counts
-    /// instead, as the copy `close_range` closes them in does not need room
-    /// for them. `EMFILE` when `fs.nr_open` is now too low for that room.
-    fn copy_slots(&self, hole: Option<std::ops::RangeInclusive<u32>>) -> Result<u32, Errno> {
+    /// The numbers `range` closes do not count, as the copy `close_range`
+    /// makes leaves them behind. `EMFILE` when `fs.nr_open` is now too low
+    /// for that room.
+    fn copy_slots(&self, range: Option<&CloseRange>) -> Result<u32, Errno> {
         let fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let highest = |below: u32| {
-            fds.keys()
-                .chain(reserved.iter())
-                .copied()
-                .filter(|&n| n < below)
-                .max()
-        };
-        let mut last = highest(u32::MAX);
-        if let (Some(at), Some(hole)) = (last, &hole)
-            && hole.contains(&at)
-        {
-            last = highest(*hole.start());
-        }
+        let last = fds
+            .iter()
+            .map(|(&n, d)| (n, d.cloexec))
+            .chain(reserved.iter().map(|&n| (n, false)))
+            .filter(|&(n, cloexec)| range.is_none_or(|r| !r.selects(n, cloexec)))
+            .map(|(n, _)| n)
+            .max();
         let Some(last) = last else {
             return Ok(Slots::FIRST);
         };
@@ -1824,20 +1818,20 @@ impl Files {
     /// one (for `unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE` and exec): of a
     /// table no other task shares, the same table, with its record locks, as
     /// Linux copies only a shared one. With `share_fs` the working directory
-    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, past
-    /// `hole` (`close_range`'s numbers), and is `EMFILE` when `fs.nr_open`
+    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, less
+    /// the numbers `range` closes, and is `EMFILE` when `fs.nr_open`
     /// no longer lets a table hold the numbers in use.
     pub(crate) fn unshared(
         &self,
         share_fs: bool,
-        hole: Option<std::ops::RangeInclusive<u32>>,
+        range: Option<&CloseRange>,
     ) -> Result<Self, Errno> {
         if Arc::strong_count(&self.fds) == 1 {
             let mut copy = self.cloned(Some(self.slots.load(Ordering::SeqCst)), share_fs);
             copy.table = Arc::clone(&self.table);
             return Ok(copy);
         }
-        let slots = self.copy_slots(hole)?;
+        let slots = self.copy_slots(range)?;
         Ok(self.cloned(Some(slots), share_fs))
     }
     /// The table and file-system state of a new task: these, with
@@ -4291,32 +4285,59 @@ pub(crate) fn punch_hole(
     crate::permissions::remove_set_ids(credentials, &**file);
     Ok(())
 }
-/// `close_range(first, last, flags)`, as Linux's ksys_close_range: the
-/// arguments are `unsigned int`s, numbers with no open descriptor are skipped,
-/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, and `CLOSE_RANGE_UNSHARE`
-/// first gives this thread its own copy of a shared table.
+/// The descriptors a `close_range` acts on.
+pub(crate) struct CloseRange {
+    numbers: std::ops::RangeInclusive<u32>,
+    /// `CLOSE_RANGE_EXCEPT`: those outside `numbers` instead.
+    except: bool,
+    /// `CLOSE_RANGE_CLOEXEC_ONLY`: of them, only the close-on-exec ones.
+    cloexec_only: bool,
+}
+impl CloseRange {
+    /// Whether the descriptor `n`, close-on-exec or not, is one of them.
+    fn selects(&self, n: u32, cloexec: bool) -> bool {
+        self.numbers.contains(&n) != self.except && (cloexec || !self.cloexec_only)
+    }
+}
+/// `close_range(first, last, flags)`, as Linux master's: the arguments are
+/// `unsigned int`s, numbers with no open descriptor are skipped,
+/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, `CLOSE_RANGE_EXCEPT` and
+/// `CLOSE_RANGE_CLOEXEC_ONLY` choose others ([`CloseRange`]), and
+/// `CLOSE_RANGE_UNSHARE` first gives this thread its own copy of a shared
+/// table.
 fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CLOSE_RANGE_UNSHARE: u32 = 2;
     const CLOSE_RANGE_CLOEXEC: u32 = 4;
     let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
-    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+    const CLOSE_RANGE_EXCEPT: u32 = 8;
+    const CLOSE_RANGE_CLOEXEC_ONLY: u32 = 16;
+    const FLAGS: u32 =
+        CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY;
+    // One marks close-on-exec, the other closes what is marked.
+    let both = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY;
+    if flags & !FLAGS != 0 || flags & both == both || first > last {
         return Err(Errno::EINVAL);
     }
-    // A copy needs no room for the numbers it closes (`punch_hole`), but
-    // keeps all for `CLOSE_RANGE_CLOEXEC`.
+    let range = CloseRange {
+        numbers: first..=last,
+        except: flags & CLOSE_RANGE_EXCEPT != 0,
+        cloexec_only: flags & CLOSE_RANGE_CLOEXEC_ONLY != 0,
+    };
+    // A copy needs no room for the numbers it closes, but keeps all for
+    // `CLOSE_RANGE_CLOEXEC`.
     if flags & CLOSE_RANGE_UNSHARE != 0 {
-        let hole = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(first..=last);
-        *c.files = c.files.unshared(true, hole)?;
+        let closes = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(&range);
+        *c.files = c.files.unshared(true, closes)?;
     }
     let mut fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        for descriptor in fds.range_mut(first..=last).map(|(_, d)| d) {
-            descriptor.cloexec = true;
+        for (&n, descriptor) in fds.iter_mut() {
+            descriptor.cloexec |= range.selects(n, false);
         }
         return Ok(0);
     }
     let closed = fds
-        .extract_if(first..=last, |_, _| true)
+        .extract_if(.., |&n, d| range.selects(n, d.cloexec))
         .collect::<Vec<_>>();
     // The closed files are released only after the table is unlocked.
     drop(fds);
@@ -9272,9 +9293,26 @@ mod files_tests {
         // `close_range`'s copy needs none for the numbers it closes.
         f.nr_open.store(64, Ordering::SeqCst);
         let shared = f.for_clone(true, true).unwrap();
-        assert!(shared.unshared(true, Some(100..=300)).is_ok());
-        assert!(shared.unshared(true, Some(201..=300)).is_err());
-        assert!(shared.unshared(true, Some(240..=249)).is_err());
+        let copies = |numbers, except, cloexec_only| {
+            let range = CloseRange {
+                numbers,
+                except,
+                cloexec_only,
+            };
+            shared.unshared(true, Some(&range)).is_ok()
+        };
+        assert!(copies(100..=300, false, false));
+        assert!(!copies(201..=300, false, false));
+        assert!(!copies(240..=249, false, false));
+        // Nor for those outside the range it keeps, unless they stay for not
+        // being close-on-exec.
+        assert!(copies(0..=99, true, false));
+        assert!(!copies(0..=200, true, false));
+        assert!(!copies(0..=99, true, true));
+        for n in [200, 250] {
+            f.fds.lock().unwrap().get_mut(&n).unwrap().cloexec = true;
+        }
+        assert!(copies(0..=99, true, true));
     }
     #[test]
     fn a_table_keeps_its_number_where_it_stays_the_same_table() {

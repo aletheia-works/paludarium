@@ -1003,7 +1003,7 @@ void _start(void) {
   S(32,fd,0,0);S(32,fd,0,0);S(32,fd,0,0);S(32,fd,0,0);
   results[x++]=CR(5,6,0);results[x++]=OPEN(5);results[x++]=OPEN(6);results[x++]=OPEN(7);results[x++]=S(72,5,1,0);
   results[x++]=CR(4,5,4);results[x++]=S(72,4,1,0);results[x++]=S(72,fd,1,0);
-  results[x++]=CR(6,5,0);results[x++]=CR(4,4,1);results[x++]=CR(4,4,8);results[x++]=OPEN(4);
+  results[x++]=CR(6,5,0);results[x++]=CR(4,4,1);results[x++]=CR(4,4,1<<5);results[x++]=OPEN(4);
   results[x++]=CR(100,~0u,0);results[x++]=CR(7,~0u,2);results[x++]=OPEN(7);results[x++]=OPEN(4);
   results[x++]=CR(0x100000004L,4,0);results[x++]=OPEN(4);results[x++]=S(32,fd,0,0);
   results[x++]=CR(4,4,6);results[x++]=S(72,4,1,0);S(3,4,0,0);}

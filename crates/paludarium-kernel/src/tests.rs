@@ -1629,6 +1629,67 @@ fn close_range_marks_closes_and_unshares_the_table() {
     assert_eq!(f.ret(436, &[1, 0, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(436, &[0, 1, 1]), errno(Errno::EINVAL));
 }
+/// `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which Linux has had
+/// since its 6939539684ce and 06074fbbf092, after 7.0.
+#[test]
+fn close_range_acts_outside_a_range_and_on_close_on_exec_descriptors() {
+    const UNSHARE: u64 = 2;
+    const CLOEXEC: u64 = 4;
+    const EXCEPT: u64 = 8;
+    const CLOEXEC_ONLY: u64 = 16;
+    let mut f = fixture();
+    f.mem.write(GuestAddr(DATA), b"/a\0").unwrap();
+    let fd = f.ret(2, &[DATA, 66, 0o600]);
+    let top = u64::from(u32::MAX);
+    // Makes 10 to 15 copies of `fd`, the odd ones close-on-exec.
+    let fill = |f: &mut Fixture| {
+        for n in 10..16 {
+            assert_eq!(f.ret(292, &[fd, n, (n & 1) << 19]), n);
+        }
+    };
+    // The numbers of 10 to 15 that are open, and those close-on-exec.
+    let state = |f: &mut Fixture| {
+        let (mut open, mut marked) = (Vec::new(), Vec::new());
+        for n in 10..16 {
+            match f.ret(72, &[n, 1]) {
+                0 => open.push(n),
+                1 => {
+                    open.push(n);
+                    marked.push(n);
+                }
+                _ => {}
+            }
+        }
+        (open, marked)
+    };
+    fill(&mut f);
+    // Neither with the other, nor a flag past them.
+    let einval = errno(Errno::EINVAL);
+    assert_eq!(f.ret(436, &[10, 15, CLOEXEC | CLOEXEC_ONLY]), einval);
+    assert_eq!(f.ret(436, &[10, 15, 32]), einval);
+    assert_eq!(f.ret(436, &[15, 10, EXCEPT]), einval);
+    // Every one but 11 and 12 is marked, 0 to 2 among them.
+    assert_eq!(f.ret(436, &[11, 12, EXCEPT | CLOEXEC]), 0);
+    assert_eq!(state(&mut f).1, [10, 11, 13, 14, 15]);
+    assert_eq!(f.ret(72, &[0, 1]), 1);
+    fill(&mut f);
+    // Only the close-on-exec ones of a range, then of what is outside it.
+    assert_eq!(f.ret(436, &[10, 12, CLOEXEC_ONLY]), 0);
+    assert_eq!(state(&mut f).0, [10, 12, 13, 14, 15]);
+    fill(&mut f);
+    assert_eq!(f.ret(436, &[13, 13, CLOEXEC_ONLY | EXCEPT]), 0);
+    assert_eq!(state(&mut f), (vec![10, 12, 13, 14], vec![13]));
+    // The copy `UNSHARE` makes loses them; the sibling keeps its own.
+    f.ret(292, &[10, fd, 0]);
+    fill(&mut f);
+    let sibling = f.kernel.files.for_clone(true, false).unwrap();
+    assert_eq!(f.ret(436, &[11, 12, UNSHARE | EXCEPT]), 0);
+    assert_eq!(state(&mut f), (vec![11, 12], vec![11]));
+    assert!(sibling.descriptor(15).is_ok());
+    // A range no descriptor can be in keeps none.
+    assert_eq!(f.ret(436, &[top, top, EXCEPT]), 0);
+    assert_eq!(state(&mut f).0, []);
+}
 #[test]
 fn fallocate_grows_punches_and_keeps_the_size_limit() {
     let mut f = fixture();

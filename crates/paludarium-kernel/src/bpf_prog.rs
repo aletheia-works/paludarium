@@ -523,7 +523,6 @@ fn verify(
             errno: Errno::EINVAL,
             line: "invalid bpf_ld_imm64 insn".into(),
             processed: 0,
-            stack_depth: vec![0],
             max_stack_depth: 0,
         })
     } else {
@@ -534,18 +533,17 @@ fn verify(
             lines.push(rejection.line.clone());
         }
     });
-    let (processed, stack_depth, max) = match &result {
-        Ok(v) => (v.processed, &v.stack_depth, v.max_stack_depth),
-        Err(r) => (r.processed, &r.stack_depth, r.max_stack_depth),
+    let (processed, max) = match &result {
+        Ok(v) => (v.processed, v.max_stack_depth),
+        Err(r) => (r.processed, r.max_stack_depth),
     };
     if log.level & log_level::STATS != 0 {
         lines.push("verification time 0 usec".into());
-        // The test machines' 7.0's line: each function's, joined by '+',
-        // and the most a chain of calls takes (`max_stack_depth`), which
-        // 7.0 as released does not write and master writes on a line of
-        // its own.
-        let depths: Vec<String> = stack_depth.iter().map(u32::to_string).collect();
-        lines.push(format!("stack depth {} max {max}", depths.join("+")));
+        // The most a chain of calls takes (`max_stack_depth`), as master
+        // writes it (c2e6c7de8830); the test machines' 7.0 has each
+        // function's before it, which master gives on lines of their own,
+        // with instruction counts, that are not written here.
+        lines.push(format!("stack depth max {max}"));
     }
     // print_verification_stats: no states are kept to prune with (the
     // walk's memo is not that).

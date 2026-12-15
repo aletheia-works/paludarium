@@ -73,6 +73,8 @@ const EINPROGRESS: Errno = Errno(115);
 const ECONNREFUSED: Errno = Errno(111);
 const ETIMEDOUT: Errno = Errno(110);
 const EHOSTUNREACH: Errno = Errno(113);
+/// A connection's client: its namespace, and what its segments go with.
+type Client<'a> = (&'a Network, crate::loopback::Sender);
 /// When a connection out through a veth end to an address nobody there
 /// answers ARP for gives up, in seconds: the neighbour's three probes, a
 /// second apart (`mcast_probes` with `retrans_time`), fail, and the
@@ -4055,10 +4057,18 @@ impl InetSocket {
     /// Receives into `buf`: `EAGAIN` while nothing has come. A failed
     /// connection gives its error once and then the end, as Linux's
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
-    /// call `waits` matters to a UDP socket shut down for reading.
-    fn receive(&self, buf: &mut [u8], peek: bool, waits: bool) -> Result<Received, Errno> {
+    /// call `waits` matters to a UDP socket shut down for reading, and how
+    /// many bytes of `buf` there is `room` to copy out to a UDP socket's
+    /// counters.
+    fn receive(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        waits: bool,
+        room: usize,
+    ) -> Result<Received, Errno> {
         if self.datagram {
-            return self.receive_datagram(buf, peek, waits);
+            return self.receive_datagram(buf, peek, waits, room);
         }
         self.settle();
         let inline = self.options().out_of_band_inline;
@@ -5399,8 +5409,16 @@ impl InetSocket {
     /// Takes the first datagram that has come, cut to `buf`; a pending
     /// error first, as Linux's `__skb_try_recv_datagram`. With none, a call
     /// that `waits` on a socket shut down for reading ends at once with 0,
-    /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`.
-    fn receive_datagram(&self, buf: &mut [u8], peek: bool, waits: bool) -> Result<Received, Errno> {
+    /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`. One whose
+    /// copy would fault, having only `room` bytes to go to, is taken but
+    /// counts as a drop.
+    fn receive_datagram(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        waits: bool,
+        room: usize,
+    ) -> Result<Received, Errno> {
         // The options' lock comes before the state's.
         let (stamped, receive_buffer) = {
             let options = self.options();
@@ -5430,17 +5448,25 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
+        let n = buf.len().min(bytes.len());
         if !peek {
             if answer {
                 s.queries.pop_front();
             } else {
                 take(&mut s, receive_buffer);
             }
-            // `udp_recvmsg`'s `InDatagrams`, of the datagram's IP version.
+            // `udp_recvmsg` and `udpv6_recvmsg` count it once copied:
+            // `InDatagrams`, or `InErrors` and a drop where the copy
+            // faults, in the counters of the datagram's IP version.
             let v6 = plain(from.ip()).is_ipv6();
-            self.network.mib.udp(v6, crate::snmp::Udp::InDatagrams);
+            let item = if n > room {
+                s.drops = s.drops.wrapping_add(1);
+                crate::snmp::Udp::InErrors
+            } else {
+                crate::snmp::Udp::InDatagrams
+            };
+            self.network.mib.udp(v6, item);
         }
-        let n = buf.len().min(bytes.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         let came = if answer && stamped {
             self.host.clock(paludarium_host::ClockId::Realtime).ok()
@@ -5900,7 +5926,14 @@ impl InetSocket {
         let (child, open) = listener.child(
             (theirs, locked, filtering),
             stream,
-            (link, notify, client.map(|client| &*client.network)),
+            (
+                link,
+                notify,
+                client.zip(ttls).map(|(client, (options, _))| {
+                    let sender = client.sender(&options, Some((from.ip(), to)));
+                    (&*client.network, sender)
+                }),
+            ),
             (
                 from,
                 to,
@@ -5941,7 +5974,8 @@ impl InetSocket {
     /// (`tcp_v6_init_req`); an IPv6 one's `IPV6_MULTICAST_IF` is `dif`, not
     /// the listener's (`tcp_v6_syn_recv_sock`, `tcp_v6_mapped_child_init`).
     /// Each side keeps what it ends with in its own network's metrics, and
-    /// counts in that network, the client's being `client`.
+    /// counts in that network, the client's being `client`, with what its
+    /// segments go with.
     fn child(
         &self,
         (mut options, locked, filtering): (Options, bool, crate::sockets::FilterSlot),
@@ -5949,7 +5983,7 @@ impl InetSocket {
         (link, notify, client): (
             &OnceLock<Arc<Link>>,
             &crate::loopback::Notify,
-            Option<&Network>,
+            Option<Client<'_>>,
         ),
         (from, to, dif, names, ways): (
             SocketAddr,
@@ -5982,6 +6016,7 @@ impl InetSocket {
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
         child.embryo.store(true, Ordering::SeqCst);
         let own = Stream::new(from);
+        let (client, sender) = client.unzip();
         let mtu = self.network.veth_link(dif.cast_signed()).1;
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
@@ -6008,6 +6043,10 @@ impl InetSocket {
         joined.remember(1, &self.network.tcp_metrics, (to.ip(), from.ip()));
         if options.user_timeout > 0 {
             joined.set_user_timeout(1, options.user_timeout as u32);
+        }
+        // Known before the handshake's last acknowledgement comes.
+        if let Some(sender) = sender {
+            joined.set_sender(0, sender);
         }
         joined.set_sender(1, child.sender(&options, Some((to.ip(), from))));
         let own_link = Arc::new(OnceLock::new());
@@ -6230,8 +6269,19 @@ impl InetSocket {
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
     }
-    /// Tells its connection, if its state `s` has one, of its `options`.
+    /// Tells its connection, if its state `s` has one, of its `options`;
+    /// and a listener's requests the least TTL or hop limit it takes, which
+    /// is theirs.
     fn joins(&self, options: &Options, s: &State) {
+        for child in s.listen.iter().flat_map(|listen| &listen.requests) {
+            let mut theirs = child.options();
+            let of = child.lock();
+            if Self::joined(&of).is_some_and(|(link, _)| link.requested().0) {
+                theirs.min_ttl = options.min_ttl;
+                theirs.min_hopcount = options.min_hopcount;
+                child.joins(&theirs, &of);
+            }
+        }
         if let Some((link, side)) = Self::joined(s) {
             link.set_user_timeout(side, options.user_timeout as u32);
             link.set_sender(side, self.sender(options, Self::ends(s)));
@@ -6244,14 +6294,24 @@ impl InetSocket {
         options: &Options,
         ends: Option<(IpAddr, SocketAddr)>,
     ) -> crate::loopback::Sender {
-        let (ttl, least) = ends.map_or((arrival::HOPS, 0), |(own, peer)| {
+        let hops = arrival::HOPS;
+        let (ttl, answer_ttl, least) = ends.map_or((hops, hops, 0), |(own, peer)| {
             let peer = SocketAddr::new(plain(peer.ip()), peer.port());
             let least = if peer.is_ipv4() {
                 options.min_ttl
             } else {
                 options.min_hopcount
             };
-            (self.segment_ttl(options, plain(own), peer), least)
+            let none = Options {
+                unicast_ttl: -1,
+                unicast_hops: -1,
+                ..*options
+            };
+            (
+                self.segment_ttl(options, plain(own), peer),
+                self.segment_ttl(&none, plain(own), peer),
+                least,
+            )
         });
         crate::loopback::Sender {
             priority: options.priority as u32,
@@ -6263,6 +6323,7 @@ impl InetSocket {
             ),
             auto_label: options.auto_label,
             ttl,
+            answer_ttl,
             least,
         }
     }
@@ -6592,7 +6653,11 @@ impl InetSocket {
             (child, open) = listener.child(
                 (theirs, locked, filtering),
                 &stream,
-                (&link, &notify, Some(&self.network)),
+                (
+                    &link,
+                    &notify,
+                    Some((&self.network, self.sender(options, Some((from.ip(), to))))),
+                ),
                 (
                     from,
                     to,
@@ -6963,7 +7028,7 @@ impl FileHandle for InetSocket {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.receive(buf, false, !self.nonblocking())
+        self.receive(buf, false, !self.nonblocking(), usize::MAX)
             .map(|received| received.count)
     }
     /// A write with no task to name, as a splice's: as the socket's
@@ -8193,8 +8258,8 @@ fn send_with(
 /// [`receive`] into a buffer of which only the first `room` bytes can be
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
-/// bytes up to the fault written, and counted as a drop, as `udp_recvmsg`
-/// counts it, but a peek leaves it. Stream data that runs past it stays, as
+/// bytes up to the fault written, and counted as a drop and in `InErrors`
+/// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data that runs past it stays, as
 /// `tcp_recvmsg_locked` takes an skb only once it is copied; the received
 /// data counts here as one skb, as loopback's small segments coalesce. A
 /// stream read takes at most `room` bytes. Gives whether the copy faults,
@@ -8211,25 +8276,45 @@ fn receive_in_part(
     // A stream's MSG_TRUNC copies nothing, and its urgent byte goes as it is.
     let copies = socket.datagram || flags & (MSG_TRUNC | MSG_OOB) == 0;
     if !copies || room >= buf.len() {
-        return Ok((receive(c, file, socket, buf, flags)?, false));
+        return Ok((receive(c, file, socket, buf, flags, usize::MAX)?, false));
     }
     let peek = flags & MSG_PEEK != 0;
     let received = if socket.datagram {
-        receive(c, file, socket, buf, flags)?
+        receive(c, file, socket, buf, flags, room)?
     } else {
-        receive(c, file, socket, buf, flags | MSG_PEEK)?
+        receive(c, file, socket, buf, flags | MSG_PEEK, room)?
     };
     if received.count > room {
-        if socket.datagram && !peek {
-            let mut s = socket.lock();
-            s.drops = s.drops.wrapping_add(1);
-        }
         return Ok((received, true));
     }
     if socket.datagram || peek {
         return Ok((received, false));
     }
-    Ok((receive(c, file, socket, &mut buf[..room], flags)?, false))
+    let buf = &mut buf[..room];
+    Ok((receive(c, file, socket, buf, flags, room)?, false))
+}
+/// A `read` or `readv` of an inet socket into `segments`, not every page
+/// of which can be written: its `recvmsg`, as `sock_read_iter` makes it
+/// ([`receive_in_part`]), without waiting if `nowait` (`RWF_NOWAIT`). One
+/// byte past the room tells a copy that faults, so that no more is
+/// reserved however long the buffers are.
+pub(crate) fn read_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let room = crate::sockets::room_of(c, segments);
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    let len = total.min(room + 1);
+    bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(len, 0);
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, flags, room)?;
+    fault_copied(c, segments, &bytes, (received.count, room, faulted))?;
+    Ok(received.count as u64)
 }
 /// Copies out what a read put in `bytes` to `segments`: with `faulted`
 /// ([`receive_in_part`]), the `room` bytes before the fault and then
@@ -8250,13 +8335,15 @@ fn fault_copied(
 /// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
 /// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
 /// read reaches the urgent mark, and `MSG_OOB` takes the urgent byte (UDP
-/// ignores it, as Linux's `udp_recvmsg`).
+/// ignores it, as Linux's `udp_recvmsg`). `room` is
+/// [`InetSocket::receive_datagram`]'s.
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
     buf: &mut [u8],
     flags: u64,
+    room: usize,
 ) -> Result<Received, Errno> {
     if flags & MSG_OOB != 0 && !socket.datagram {
         return socket.receive_urgent(buf, flags & MSG_PEEK != 0);
@@ -8266,7 +8353,7 @@ fn receive(
     let waits = !dontwait && !socket.nonblocking();
     let wait = crate::sockets::wait_for(c, socket.timeout(true))?;
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive(buf, peek, waits)
+        socket.receive(buf, peek, waits, room)
     })?;
     if socket.datagram || flags & MSG_WAITALL == 0 || peek {
         return Ok(received);
@@ -8274,7 +8361,7 @@ fn receive(
     while received.count > 0 && received.count < buf.len() && !received.at_mark {
         let rest = &mut buf[received.count..];
         match crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-            socket.receive(rest, false, waits)
+            socket.receive(rest, false, waits, room)
         }) {
             Ok(more) if more.count > 0 => {
                 received.count += more.count;

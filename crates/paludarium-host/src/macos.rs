@@ -345,18 +345,26 @@ mod tests {
     fn invalid_descriptor_errno_is_linux() {
         assert_eq!(terminal_info(-1), Err(Errno::EBADF));
     }
-    /// The test `name` of this module again, alone in a process of its own
-    /// that has `variable` set.
-    fn alone(name: &str, variable: &str) -> std::process::Command {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
+    /// Runs the test `name` of this module again, alone in a process of its
+    /// own that has `variable` set and `stderr`, and checks that it ran and
+    /// passed.
+    fn passes_alone(name: &str, variable: &str, stderr: std::process::Stdio) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 &format!("macos::tests::{name}"),
                 "--test-threads=1",
             ])
-            .env(variable, "1");
-        command
+            .env(variable, "1")
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        // A name that matches no test succeeds too.
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
     }
     /// In a process of its own, where no other test's thread can be handed
     /// the number of the closed descriptor before it is looked at.
@@ -370,11 +378,10 @@ mod tests {
             assert_eq!(terminal_info(fd), Err(Errno::EBADF));
             return;
         }
-        let output = alone("pty_drop_closes_descriptor", CHILD).output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && text.contains("1 passed"),
-            "{text}"
+        passes_alone(
+            "pty_drop_closes_descriptor",
+            CHILD,
+            std::process::Stdio::piped(),
         );
     }
     #[test]
@@ -391,10 +398,10 @@ mod tests {
             return;
         }
         let (_master, slave) = pty();
-        let status = alone("stderr_terminal_in_child", CHILD)
-            .stderr(std::process::Stdio::from(slave))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        passes_alone(
+            "stderr_terminal_in_child",
+            CHILD,
+            std::process::Stdio::from(slave),
+        );
     }
 }

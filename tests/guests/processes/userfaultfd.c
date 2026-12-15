@@ -803,9 +803,9 @@ static void protected_fault(const char *what, int fd, void *base, struct toucher
     message(what, fd, base, t->tid);
 }
 
-/* Write protection of private anonymous memory. */
-static void wp_mode_replaced(void);
-
+/* Write protection of private anonymous memory. A registration without the
+   write-protect mode of a range that has it is left out: Linux master refuses
+   it (EBUSY, 6eab8f2cc6), and 7.0 takes it; a unit test has it. */
 static int case_wp(void) {
     int fd = ready(O_NONBLOCK, UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_THREAD_ID);
     char *base = anon(4 * PAGE);
@@ -884,11 +884,12 @@ static int case_wp(void) {
     t = (struct toucher){base + PAGE - 1, 1, 0, 0};
     pthread_create(&thread, NULL, touch, &t);
     protected_fault("after fork", fd, base, &t);
-    /* Unregistering takes the protection away, but does not end the wait
-       of a range registered for write protection alone. */
+    /* Unregistering takes the protection away. Linux 7.0 leaves the wait of
+       a range registered for write protection alone, where master ends it
+       (3afb19d68c): a unit test has that, and the wake here ends it in
+       both. */
     printf("unregister: %s\n", err(unreg(fd, base, PAGE)));
     vma("unregistered", base, base);
-    fdinfo("after unregistering", fd);
     printf("wake: %s\n", err(ioctl(fd, UFFDIO_WAKE, &(struct uffdio_range){(uintptr_t)base, PAGE})));
     pthread_join(thread, NULL);
     printf("seen: %c\n", t.seen);
@@ -920,7 +921,6 @@ static int case_wp(void) {
     printf("seen: %c byte 4: %c\n", t.seen, more[PAGE + 4]);
     close(fd);
     printf("closed, written: %c\n", (more[PAGE] = 'z'));
-    wp_mode_replaced();
     return 0;
 }
 
@@ -1193,9 +1193,8 @@ static int case_shmem(void) {
     struct stat st;
     fstat(file, &st);
     printf("blocks: %lld\n", (long long)st.st_blocks);
-    printf("past the end: %s", err(copy(fd, shared + 4 * PAGE, src, PAGE, 0, &done)));
-    printf(" copy=%lld\n", (long long)done);
-    printf("zeropage past the end: %s\n", err(zeropage(fd, shared + 4 * PAGE, PAGE, 0, NULL)));
+    /* A fill past the end is left out: ENOMEM in Linux master, EFAULT in
+       7.0 (f74991b4e3); a unit test has it. */
     access_at("past the end", shared, shared + 4 * PAGE, 0);
     pwrite(file, "d", 1, 3 * PAGE + 1);
     access_at("written later", shared, shared + 3 * PAGE + 1, 0);
@@ -1314,8 +1313,8 @@ static int case_minor(void) {
     printf("shared: %c\n", writer[8]);
     printf("continue a hole: %s", err(resume(fd, view + 2 * PAGE, PAGE, 0, &done)));
     printf(" mapped=%lld\n", (long long)done);
-    printf("past the end: %s", err(resume(fd, view + 3 * PAGE, PAGE, 0, &done)));
-    printf(" mapped=%lld\n", (long long)done);
+    /* A continue past the end is left out: EFAULT in Linux master, EINVAL
+       in 7.0 (dfc4d77182); a unit test has it. */
     writer[2 * PAGE] = 'q';
     printf("continue, don't wake: %s\n",
            err(resume(fd, view + 2 * PAGE, PAGE, UFFDIO_CONTINUE_MODE_DONTWAKE, NULL)));
@@ -1464,46 +1463,6 @@ static void write_fault(const char *what, int fd, char *base, char *at) {
            err(protect(fd, (void *)((uintptr_t)at & ~(uintptr_t)(PAGE - 1)), PAGE, 0)));
     pthread_join(thread, NULL);
     printf("seen: %c\n", t.seen);
-}
-
-/* A thread's write of `at`: whether it faults to `fd` (within half a
-   second), whose protection of the page then ends. */
-static void write_or_fault(const char *what, int fd, char *at) {
-    struct toucher t = {at, 1, 0, 0};
-    pthread_t thread;
-    pthread_create(&thread, NULL, touch, &t);
-    struct pollfd waiting = {fd, POLLIN, 0};
-    int faulted = poll(&waiting, 1, 500) == 1;
-    if (faulted) {
-        struct uffd_msg msg;
-        read(fd, &msg, sizeof msg);
-        protect(fd, (void *)((uintptr_t)at & ~(uintptr_t)(PAGE - 1)), PAGE, 0);
-    }
-    pthread_join(thread, NULL);
-    printf("%s: faulted %d seen %c\n", what, faulted, t.seen);
-}
-
-/* A registration that replaces the write-protect mode changes the VMA's
-   flags alone (userfaultfd_register_range): the entries keep
-   _PAGE_UFFD_WP, which the pagemap shows and which protects nothing; the
-   mode registered again protects the page again, unless a write made the
-   entry writable meanwhile (wp_page_reuse keeps the bit). */
-static void wp_mode_replaced(void) {
-    int fd = ready(O_NONBLOCK, UFFD_FEATURE_PAGEFAULT_FLAG_WP);
-    char *a = anon(2 * PAGE);
-    printf("register two: %s\n", err(reg(fd, a, 2 * PAGE, UFFDIO_REGISTER_MODE_WP, NULL)));
-    a[0] = 'x';
-    a[PAGE] = 'y';
-    printf("protect two: %s\n", err(protect(fd, a, 2 * PAGE, UFFDIO_WRITEPROTECT_MODE_WP)));
-    printf("register missing alone: %s\n", err(reg(fd, a, 2 * PAGE, UFFDIO_REGISTER_MODE_MISSING, NULL)));
-    pagemap_show("replaced", a);
-    write_or_fault("write after the mode went", fd, a + PAGE);
-    pagemap_show("written after the mode went", a + PAGE);
-    printf("register write protection again: %s\n", err(reg(fd, a, 2 * PAGE, UFFDIO_REGISTER_MODE_WP, NULL)));
-    write_or_fault("unwritten page", fd, a);
-    write_or_fault("page written meanwhile", fd, a + PAGE);
-    pagemap_show("page written meanwhile", a + PAGE);
-    close(fd);
 }
 
 /* Write protection of shmem, whose pages that have no entry get markers,

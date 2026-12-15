@@ -516,6 +516,8 @@ mod linux {
         // Its maps need CAP_BPF.
         bpf_prog_load => ("bpf-prog-load", "bpf", root),
         // Its maps need CAP_BPF.
+        bpf_prog_map_hash => ("bpf-prog-map-hash", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_maps => ("bpf-prog-maps", "bpf-prog", root),
         // Its programs need CAP_BPF, and its mount CAP_SYS_ADMIN.
         bpf_prog_pin => ("bpf-prog-pin", "bpf-prog", root),
@@ -552,6 +554,7 @@ mod linux {
         copy_out_ids => ("copy-out-ids", "copy-out", root),
         // Its rows take a network namespace of their own.
         copy_out_inet => ("copy-out-inet", "copy-out", root),
+        copy_out_inet_read => ("copy-out-inet-read", "copy-out", root),
         copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),
         copy_out_lsm => ("copy-out-lsm", "copy-out-security"),
         copy_out_msg => ("copy-out-msg", "copy-out-ipc"),

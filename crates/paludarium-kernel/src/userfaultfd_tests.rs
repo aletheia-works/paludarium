@@ -647,6 +647,82 @@ fn a_write_to_a_write_protected_page_faults_until_the_protection_ends() {
     f.mem.write(GuestAddr(AREA), b"e").unwrap();
 }
 
+/// Where a `userfaultfd` follows Linux master and the CI runners' Linux 7.0
+/// differs, so that no differential case has these.
+#[test]
+fn a_change_of_the_modes_ends_the_waits_and_a_refused_one_changes_nothing() {
+    // A registration with fewer modes takes the others away, and ends the
+    // waits in its range; one with more ends none.
+    let mut f = fixture();
+    let fd = f.ready(NONBLOCK, 0);
+    let modes = |f: &Fixture, page: u64| f.userfault(AREA + page * PAGE).map(|u| u.modes);
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 3 * PAGE, 3, 0]).0, 0);
+    let context = crate::userfaultfd::find(f.userfault(AREA).unwrap().context).unwrap();
+    for page in 0..3 {
+        crate::userfaultfd::tests::queue(&context, AREA + page * PAGE, 0, 0);
+    }
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 3 * PAGE, 3, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (3, 3));
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 2 * PAGE, 2, 0]).0, 0);
+    assert_eq!(
+        [0, 1, 2].map(|page| modes(&f, page)),
+        [
+            Some(Userfault::WP),
+            Some(Userfault::WP),
+            Some(Userfault::MISSING | Userfault::WP)
+        ]
+    );
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (1, 1));
+    // A page that has none is no fault any more.
+    assert!(f.mem.write(GuestAddr(AREA), b"a").is_ok());
+    crate::userfaultfd::tests::queue(&context, AREA, 3, 0);
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 3, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+    // One without the write-protect mode is refused for the whole range,
+    // which then must be unregistered first.
+    assert_eq!(
+        f.ioctl(fd, REGISTER, &[AREA, 4 * PAGE, 1, 0]).0,
+        errno(Errno(16))
+    );
+    assert_eq!(modes(&f, 2), Some(Userfault::MISSING | Userfault::WP));
+    assert_eq!(modes(&f, 3), None);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+    // Unregistering ends the waits of a range registered for write
+    // protection alone too.
+    crate::userfaultfd::tests::queue(&context, AREA + PAGE, 3, 0);
+    assert_eq!(f.ioctl(fd, UNREGISTER, &[AREA + PAGE, PAGE]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+
+    // UFFDIO_WRITEPROTECT over a VMA that is not registered for write
+    // protection changes none of those before it.
+    let mut f = fixture();
+    let fd = f.ready(NONBLOCK, 0);
+    f.mem.write(GuestAddr(AREA), b"a").unwrap();
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 2, 0]).0, 0);
+    let past = |mode| [AREA, 2 * PAGE, mode];
+    let enoent = errno(Errno::ENOENT);
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &past(1)).0, enoent);
+    assert!(f.mem.write(GuestAddr(AREA), b"b").is_ok());
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &[AREA, PAGE, 1]).0, 0);
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &past(0)).0, enoent);
+    assert!(f.mem.write(GuestAddr(AREA), b"c").is_err());
+
+    // Memory below `vm.mmap_min_addr` is registered as any other.
+    let low = 0x1000;
+    assert!(low < f.mem.min_addr());
+    f.mem
+        .map(
+            Some(GuestAddr(low)),
+            PAGE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    assert_eq!(f.register(fd, low, PAGE), 0);
+    assert_eq!(f.ioctl(fd, COPY, &[low, SRC, PAGE, 0, 0]).0, 0);
+    assert_eq!(f.ioctl(fd, UNREGISTER, &[low, PAGE]).0, 0);
+}
+
 #[test]
 fn uffdio_poison_poisons_pages_that_have_none() {
     let mut f = fixture();
@@ -823,14 +899,24 @@ fn uffdio_continue_maps_a_memfd_page_registered_for_minor_faults() {
     assert_eq!(f.ioctl(fd, CONTINUE, &[at, PAGE, 4, 0]).0, einval);
     // A write-protecting continue needs the range registered for it.
     assert_eq!(f.ioctl(fd, CONTINUE, &[at + PAGE, PAGE, 2, 0]).1[3], einval);
-    // A hole is EFAULT, a page past the file's end EINVAL.
+    // A hole is EFAULT, and so is a page past the file's end, which
+    // Linux 7.0 gives EINVAL. A fill there is ENOMEM, before its source is
+    // looked at, where 7.0 gives EFAULT.
+    for (cmd, words) in [
+        (COPY, vec![at + 2 * PAGE, 0, PAGE, 0, 0]),
+        (ZEROPAGE, vec![at + 2 * PAGE, PAGE, 0, 0]),
+    ] {
+        let (ret, out) = f.ioctl(fd, cmd, &words);
+        let enomem = errno(Errno::ENOMEM);
+        assert_eq!((ret, out[words.len() - 1]), (enomem, enomem));
+    }
     assert_eq!(
         f.ioctl(fd, CONTINUE, &[at, PAGE, 0, 0]).1[3],
         errno(Errno::EFAULT)
     );
     assert_eq!(
         f.ioctl(fd, CONTINUE, &[at + 2 * PAGE, PAGE, 0, 0]).1[3],
-        einval
+        errno(Errno::EFAULT)
     );
     assert_eq!(
         f.ioctl(fd, CONTINUE, &[at + PAGE, PAGE, 0, 0]),
@@ -910,6 +996,21 @@ fn wp_unpopulated_protects_the_pages_that_have_none() {
     assert!(f.mem.write(GuestAddr(AREA + PAGE), b"a").is_err());
     assert_eq!(f.ioctl(fd, WRITEPROTECT, &[AREA, 2 * PAGE, 0]).0, 0);
     f.mem.write(GuestAddr(AREA), b"a").unwrap();
+}
+
+/// Memory core mm does not back itself, as an AIO ring, is not registered
+/// even so (Linux master's `vma_is_mm_backed`; 7.0 registers it).
+#[test]
+fn wp_async_takes_no_special_mapping() {
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(SRC), 0).unwrap();
+    assert_eq!(f.ret(206, &[1, SRC]), 0); // io_setup
+    let ring = f.mem.read_u64(GuestAddr(SRC)).unwrap();
+    let fd = f.ready(NONBLOCK, WP_ASYNC);
+    assert_eq!(
+        f.ioctl(fd, REGISTER, &[ring, PAGE, 2, 0]).0,
+        errno(Errno::EINVAL)
+    );
 }
 
 #[test]
@@ -1045,6 +1146,22 @@ fn the_changes_wait_until_their_events_are_read() {
         (0x16, AREA + PAGE, AREA + 5 * PAGE, 0)
     );
     assert!(!changing(&context));
+}
+
+/// A `munmap` that fails tells nobody of it and holds no change back, as
+/// Linux master's `userfaultfd_unmap_abort`; Linux 7.0 tells of it.
+#[test]
+fn a_refused_unmap_makes_no_event() {
+    let mut f = fixture();
+    let fd = f.ready(NONBLOCK, EVENT_UNMAP);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let context = crate::userfaultfd::find(f.userfault(AREA).unwrap().context).unwrap();
+    assert_eq!(f.ret(462, &[AREA + PAGE, PAGE, 0]), 0);
+    assert_eq!(f.ret(11, &[AREA, 2 * PAGE]), errno(Errno::EPERM));
+    assert!(!crate::userfaultfd::tests::changing(&context));
+    assert_eq!(readiness(&f, fd) & 1, 0);
+    let (ret, out) = f.ioctl(fd, COPY, &[AREA, SRC, PAGE, 0, 0]);
+    assert_eq!((ret, out[4]), (0, PAGE));
 }
 
 #[test]
@@ -1629,6 +1746,42 @@ fn get_user_pages_waits_for_a_userfaultfd() {
         assert_eq!(call(IOCTL, &[fd, WAKE, DATA + 0x5000]), 0);
     });
     assert_eq!(ret, errno(Errno::ENOMEM));
+}
+
+/// A `UFFDIO_COPY` whose source waits looks at its destination again: one
+/// that has become other memory is `EAGAIN`, as Linux master's
+/// `mfill_retry_state_changed` finds it, where Linux 7.0 fills it; one
+/// mapped afresh as it was is filled.
+#[test]
+fn a_copy_finds_its_destination_changed_while_its_source_waited() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    let words = DATA + 0x5400;
+    f.mem.write(GuestAddr(SRC), b"filled").unwrap();
+    for (n, flags, expected) in [(0, 0x31, errno(Errno::EAGAIN)), (1, 0x32, 0)] {
+        let (from, to) = (AREA + n * PAGE, AREA + (4 + n) * PAGE);
+        assert_eq!(f.register(fd, from, PAGE), 0);
+        assert_eq!(f.register(fd, to, PAGE), 0);
+        for (i, word) in [to, from, PAGE, 0, 0].into_iter().enumerate() {
+            let at = words + 8 * i as u64;
+            f.mem.write_u64(GuestAddr(at), word).unwrap();
+        }
+        let args = [fd, COPY, words];
+        let ret = served(&mut f, fd, IOCTL, &args, |call, mem, address| {
+            assert_eq!(address, from);
+            assert_eq!(call(9, &[to, PAGE, 3, flags, u64::MAX, 0]), to);
+            for (i, word) in [to, PAGE, 1, 0].into_iter().enumerate() {
+                let at = DATA + 0x5000 + 8 * i as u64;
+                mem.write_u64(GuestAddr(at), word).unwrap();
+            }
+            assert_eq!(call(IOCTL, &[fd, REGISTER, DATA + 0x5000]), 0);
+            fill(call, mem, fd, address);
+        });
+        let done = f.mem.read_u64(GuestAddr(words + 32)).unwrap();
+        let filled = if expected == 0 { PAGE } else { expected };
+        assert_eq!((ret, done), (expected, filled), "{flags:#x}");
+    }
 }
 
 /// An access through `get_user_pages` that keeps the space's lock fails on a

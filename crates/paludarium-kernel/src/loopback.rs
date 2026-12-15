@@ -143,6 +143,9 @@ pub(crate) struct Sender {
     pub(crate) ids: (u32, u32),
     pub(crate) auto_label: Option<bool>,
     pub(crate) ttl: u8,
+    /// The TTL or hop limit of a reset that answers for it once it is gone,
+    /// which is no socket's (`tcp_v4_send_reset`, `tcp_v6_send_reset`).
+    pub(crate) answer_ttl: u8,
     pub(crate) least: u8,
 }
 impl Default for Sender {
@@ -155,6 +158,7 @@ impl Default for Sender {
             ids: (0, 0),
             auto_label: None,
             ttl: 64,
+            answer_ttl: 64,
             least: 0,
         }
     }
@@ -585,7 +589,8 @@ impl Link {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = sender;
         let short = [0, 1].map(|to| self.sender(1 - to).ttl < self.sender(to).least);
-        self.with_flows(|flows, now| flows.set_short(short, now));
+        let answers = [0, 1].map(|to| self.sender(1 - to).answer_ttl < self.sender(to).least);
+        self.with_flows(|flows, now| flows.set_short(short, answers, now));
     }
     pub(crate) fn sender(&self, side: usize) -> Sender {
         *self.senders[side]

@@ -28,7 +28,7 @@
    off, a child's included, and the map a mapping keeps after its
    descriptor closes.
    bpf-pin: the BPF file system and BPF_OBJ_PIN and BPF_OBJ_GET of maps
-   in it, in a mount namespace of its own: the mount's options as
+   in it (bpf-prog.c's bpf-prog-pin has programs), in a mount namespace of its own: the mount's options as
    mountinfo shows them (delegation masks by name), its statfs and root,
    a pinned map's file, the checks of both commands (BPF_F_PATH_FD, the
    access a descriptor got again gives), the files its directories make

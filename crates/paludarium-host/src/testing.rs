@@ -540,27 +540,29 @@ mod tests {
     /// A wake another thread gives once the sleep has started ends it,
     /// without moving the clock: the kill-before-sleep case's parent kills
     /// a child that has just started a 10101 s nanosleep. Without the grace
-    /// the sleep ended first, and the child exited before the kill.
+    /// the sleep ended first, and the child exited before the kill. The
+    /// grace itself tells that it started, and is held until the wake, so
+    /// that a thread a loaded machine stalls does not outlast it.
     #[test]
     fn a_wake_after_a_long_wait_starts_interrupts_it() {
         let host = Arc::new(RecordingHost::new());
         let cancel = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(AtomicBool::new(false));
+        let (started, waits) = std::sync::mpsc::channel();
+        host.hold_jumps({
+            let cancel = cancel.clone();
+            Arc::new(move || {
+                let _ = started.send(());
+                (0, usize::from(!cancel.load(Ordering::SeqCst)))
+            })
+        });
         let waiter = {
-            let (host, cancel, started) = (host.clone(), cancel.clone(), started.clone());
+            let (host, cancel) = (host.clone(), cancel.clone());
             std::thread::spawn(move || {
-                started.store(true, Ordering::SeqCst);
                 host.wait_until(ClockId::Monotonic, 10_101_000_000_000, &cancel)
             })
         };
-        while !started.load(Ordering::SeqCst) {
-            std::hint::spin_loop();
-        }
-        // Well after the waiter reached its wait, well within the grace.
-        let late = Instant::now() + Duration::from_millis(1);
-        while Instant::now() < late {
-            std::hint::spin_loop();
-        }
+        // Long past any stall: only a wait with no grace sends nothing.
+        waits.recv_timeout(Duration::from_secs(60)).unwrap();
         cancel.store(true, Ordering::SeqCst);
         assert_eq!(waiter.join().unwrap(), Ok(WaitOutcome::Interrupted));
         assert_eq!(host.clock(ClockId::Monotonic), Ok(0));

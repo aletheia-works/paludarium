@@ -391,17 +391,32 @@ impl AnonNames {
     }
 }
 
-/// What `UFFDIO_UNREGISTER` did ([`AddressSpaceData::userfault_unregister`]).
+/// What `UFFDIO_REGISTER` ([`AddressSpaceData::userfault_register`]) or
+/// `UFFDIO_UNREGISTER` ([`AddressSpaceData::userfault_unregister`]) did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Unregistered {
-    /// The parts that were registered for missing pages, whose waits end:
-    /// those it took out and, as Linux wakes them first, the one it stopped
-    /// at.
+pub struct Reregistered {
+    /// The parts whose waits end: those that lost a mode or their
+    /// registration, and the one an unregistering stopped at, as Linux wakes
+    /// its waits before it changes the VMA.
     pub woken: Vec<(u64, u64)>,
     /// `ENOMEM` when a VMA would have split past `vm.max_map_count`: the
-    /// ones before it left the `userfaultfd`, it kept its registration but
-    /// lost its pages' write protection, and the rest are as they were.
+    /// ones before it are changed, it kept its registration but lost its
+    /// pages' write protection to an unregistering, and the rest are as they
+    /// were.
     pub refused: Option<Errno>,
+}
+
+/// What a fill of a registered range goes to, which a copy whose source
+/// had to be waited for compares with what it finds then, as Linux's
+/// `mfill_retry_state_changed` does: the modes, whether the memory is
+/// shared, and the file and the offset the mapping shows, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillTarget {
+    /// The modes the range is registered with ([`Userfault::modes`]), of
+    /// [`Userfault::MISSING`], [`Userfault::WP`] and [`Userfault::MINOR`].
+    pub modes: u8,
+    shared: bool,
+    file: Option<(Option<u64>, u64)>,
 }
 
 /// The `userfaultfd` a mapping reports its faults to, and why
@@ -1951,8 +1966,7 @@ struct Page {
     shrinks: u64,
     /// `UFFDIO_WRITEPROTECT` protected it (Linux's `_PAGE_UFFD_WP`): a
     /// write faults to the `userfaultfd` its mapping is registered with for
-    /// [`Userfault::WP`]. A registration that replaces that mode leaves it,
-    /// as Linux leaves the bit in the entry.
+    /// [`Userfault::WP`].
     uffd_wp: bool,
     /// With [`Self::uffd_wp`], a write took the entry while its mapping
     /// was not registered for [`Userfault::WP`]: Linux's `do_wp_page`
@@ -7517,9 +7531,12 @@ impl AddressSpaceData {
     /// [`Userfault::WP`]. With [`Userfault::WP_ASYNC`], [`Userfault::WP`]
     /// alone takes any memory, as `vma_can_userfault` allows any memory
     /// type when `wp_async` and `VM_UFFD_WP` is the only mode.
-    /// Droppable memory takes none, before all else.
+    /// Memory core mm does not back itself (`vma_is_mm_backed`: a special
+    /// mapping, but not hugetlb's) and droppable memory take none, before
+    /// all else.
     fn userfault_capable(&self, m: &Mapping, modes: u8) -> bool {
-        if m.droppable {
+        let start = m.start.0;
+        if m.droppable || (self.special(start) && self.page_size_at(start) == PAGE_SIZE) {
             return false;
         }
         let kinds = Userfault::MISSING | Userfault::WP | Userfault::MINOR;
@@ -7823,22 +7840,20 @@ impl AddressSpaceData {
     /// with `modes`, as Linux's `userfaultfd_register`: the range must
     /// overlap a VMA (`EINVAL`), and each VMA it overlaps in turn must be
     /// one a `userfaultfd` may register with them (`EINVAL`), one that may
-    /// become writable (`EPERM`, Linux's `VM_MAYWRITE`) and one no other
-    /// `userfaultfd` registered (`EBUSY`). Then the part of each in the
-    /// range takes the modes in place of its own, unless it has them from
-    /// this one already. A part that stops being registered for
-    /// [`Userfault::WP`] keeps the marks of its pages, as Linux's
-    /// `userfaultfd_register_range` changes the VMA's flags alone: they
-    /// protect nothing until the write-protect mode is registered again
-    /// ([`Self::userfault_for`], [`Self::uffd_marked`]), and
-    /// `/proc/<pid>/pagemap` shows them meanwhile.
+    /// become writable (`EPERM`, Linux's `VM_MAYWRITE`) and one that no other
+    /// `userfaultfd` registered, nor this one for a [`Userfault::WP`] that
+    /// `modes` lacks, which only an unregistering takes away (`EBUSY`). Then the part of each in the
+    /// range takes the modes in place of its own, unless they are the same,
+    /// and the waits of one that loses a mode end. One that would split past
+    /// `vm.max_map_count` ends it, after those before it
+    /// ([`Reregistered::refused`]).
     pub fn userfault_register(
         &mut self,
         start: u64,
         end: u64,
         context: u64,
         modes: u8,
-    ) -> Result<(), Errno> {
+    ) -> Result<Reregistered, Errno> {
         let pieces = self.mappings_in(start, end);
         if pieces.is_empty() {
             return Err(Errno::EINVAL);
@@ -7853,22 +7868,29 @@ impl AddressSpaceData {
             {
                 return Err(Errno::EPERM);
             }
-            if m.userfault.is_some_and(|u| u.context != context) {
+            if m.userfault
+                .is_some_and(|u| u.context != context || u.modes & Userfault::WP & !modes != 0)
+            {
                 return Err(EBUSY);
             }
         }
         let registration = Userfault { context, modes };
+        let mut done = Reregistered::default();
         for m in pieces {
-            if m.userfault.is_some_and(|u| u.modes & modes == modes) {
+            if m.userfault == Some(registration) {
                 continue;
             }
             let (from, to) = (m.start.0.max(start), m.end().min(end));
-            // One that would split past `vm.max_map_count` ends it with
-            // `ENOMEM`, after those before it (`userfaultfd_register_range`).
-            self.split_room(start, end, from, |m| Mapping {
+            if let Err(e) = self.split_room(start, end, from, |m| Mapping {
                 userfault: Some(registration),
                 ..*m
-            })?;
+            }) {
+                done.refused = Some(e);
+                break;
+            }
+            if m.userfault.is_some_and(|u| u.modes & !modes != 0) {
+                done.woken.push((from, to));
+            }
             self.split_at(from);
             self.split_at(to);
             for (_, piece) in self.mappings.range_mut(from..to) {
@@ -7877,23 +7899,24 @@ impl AddressSpaceData {
             self.split_unmergeable_shared_where_changed(from);
             self.split_unmergeable_shared_where_changed(to);
         }
-        Ok(())
+        Ok(done)
     }
 
     /// `UFFDIO_UNREGISTER` of `[start, end)` for the `userfaultfd`
     /// `context`, as Linux's `userfaultfd_unregister`: the range must
     /// overlap a VMA, and none it overlaps may be another `userfaultfd`'s
     /// or one no `userfaultfd` may register (`EINVAL`). Then the parts of
-    /// them in the range leave it, and their pages lose their write
-    /// protection (`userfaultfd_clear_vma`). One that would split past
-    /// `vm.max_map_count` ends it, after those before it
-    /// ([`Unregistered::refused`]).
+    /// them in the range leave it, their waits end whatever their modes
+    /// (Linux 7.0 ends only those of [`Userfault::MISSING`]), and their
+    /// pages lose their write protection (`userfaultfd_clear_vma`). One that
+    /// would split past `vm.max_map_count` ends it, after those before it
+    /// ([`Reregistered::refused`]).
     pub fn userfault_unregister(
         &mut self,
         start: u64,
         end: u64,
         context: u64,
-    ) -> Result<Unregistered, Errno> {
+    ) -> Result<Reregistered, Errno> {
         let pieces = self.mappings_in(start, end);
         if pieces.is_empty() {
             return Err(Errno::EINVAL);
@@ -7906,13 +7929,11 @@ impl AddressSpaceData {
         }
         let mut ended = Vec::new();
         for m in pieces {
-            let Some(registration) = m.userfault else {
+            if m.userfault.is_none() {
                 continue;
-            };
-            let (from, to) = (m.start.0.max(start), m.end().min(end));
-            if registration.modes & Userfault::MISSING != 0 {
-                ended.push((from, to));
             }
+            let (from, to) = (m.start.0.max(start), m.end().min(end));
+            ended.push((from, to));
             self.userfault_mark(from, to, false, false);
             // One that would split past `vm.max_map_count` ends it with
             // `ENOMEM`, its pages' protection already gone, after those
@@ -7921,7 +7942,7 @@ impl AddressSpaceData {
                 userfault: None,
                 ..*m
             }) {
-                return Ok(Unregistered {
+                return Ok(Reregistered {
                     woken: ended,
                     refused: Some(e),
                 });
@@ -7934,7 +7955,7 @@ impl AddressSpaceData {
             self.split_unmergeable_shared_where_changed(from);
             self.split_unmergeable_shared_where_changed(to);
         }
-        Ok(Unregistered {
+        Ok(Reregistered {
             woken: ended,
             refused: None,
         })
@@ -7988,7 +8009,8 @@ impl AddressSpaceData {
     /// `UFFDIO_WRITEPROTECT` of `[start, end)` (`protect`, or the end of the
     /// protection), as Linux's `mwriteprotect_range`: VMA by VMA in the
     /// range, each of which must be registered for [`Userfault::WP`]
-    /// (`ENOENT`, once the ones before it changed), as must one at least.
+    /// (`ENOENT`, before any changes; Linux 7.0 has changed those before
+    /// it), as must one at least.
     pub fn userfault_write_protect(
         &mut self,
         start: u64,
@@ -7999,10 +8021,13 @@ impl AddressSpaceData {
         if pieces.is_empty() {
             return Err(Errno::ENOENT);
         }
+        if pieces
+            .iter()
+            .any(|m| !m.userfault.is_some_and(|u| u.modes & Userfault::WP != 0))
+        {
+            return Err(Errno::ENOENT);
+        }
         for m in pieces {
-            if !m.userfault.is_some_and(|u| u.modes & Userfault::WP != 0) {
-                return Err(Errno::ENOENT);
-            }
             // Linux's `userfaultfd_wp_use_markers`: memory that is not
             // anonymous always, anonymous memory with `WP_UNPOPULATED`.
             let markers = !self.anonymous_at(m.start.0)
@@ -8046,6 +8071,37 @@ impl AddressSpaceData {
         Ok(mapping)
     }
 
+    /// What a fill of `[start, end)` goes to, once
+    /// [`Self::userfault_target`] lets it.
+    pub fn userfault_fill_target(&self, start: u64, end: u64) -> Result<FillTarget, Errno> {
+        let mapping = self.userfault_target(start, end)?;
+        let first = self.region_at(start).map_or(start, |(first, _)| first);
+        let shared = self.shared_at(start);
+        let file = match shared {
+            Some(shared) => Some((Some(shared.pages.id), first.wrapping_add(shared.shift))),
+            None => self.backing_at(start).map(|backing| {
+                (
+                    backing.cache.as_ref().map(|pages| pages.id),
+                    first.wrapping_add(backing.shift),
+                )
+            }),
+        };
+        let kinds = Userfault::MISSING | Userfault::WP | Userfault::MINOR;
+        Ok(FillTarget {
+            modes: mapping.userfault.map_or(0, |u| u.modes & kinds),
+            shared: shared.is_some(),
+            file,
+        })
+    }
+
+    /// Whether a fill at `page` finds no memory for a page of shared shmem,
+    /// as the page lies past the file's end (`shmem_mfill_folio_alloc`):
+    /// `ENOMEM`, before a copy's source is looked at, where Linux 7.0 gives
+    /// `EFAULT` after it.
+    pub fn userfault_fill_past_end(&self, page: u64) -> bool {
+        self.shared_at(page).is_some() && self.past_file_end(page)
+    }
+
     /// One page of a `UFFDIO_COPY` (`bytes`) or a `UFFDIO_ZEROPAGE` (`None`)
     /// of `[start, end)`, at `page`, as Linux's `mfill_atomic`: the range
     /// must lie in one VMA, which a `userfaultfd` registered (`ENOENT`); a
@@ -8058,7 +8114,8 @@ impl AddressSpaceData {
     /// write-protected.
     ///
     /// A page of a shmem file's mapping past the file's end is `EFAULT`
-    /// (`mfill_file_over_size`), ahead of `EEXIST`. A shared one that the
+    /// (`mfill_file_over_size`), ahead of `EEXIST`; a shared mapping's is
+    /// looked for first ([`Self::userfault_fill_past_end`]). A shared one that the
     /// file's page cache has is `EEXIST` (`shmem_add_to_page_cache`), and
     /// the new page is the file's, written back to it; a private one gets
     /// a page of its own, as Linux fills a hole of a `MAP_PRIVATE` shmem
@@ -8182,8 +8239,8 @@ impl AddressSpaceData {
     /// One page of a `UFFDIO_CONTINUE` of `[start, end)`, at `page`, as
     /// Linux's `mfill_atomic_pte_continue`: the range is checked as a
     /// fill's ([`Self::userfault_target`]) and must be shmem's (`EINVAL`);
-    /// a page past the file's end is `EINVAL` (`shmem_get_folio` with
-    /// `SGP_NOALLOC`), one the page cache does not have `EFAULT`, and one
+    /// a page the page cache does not have or past the file's end is
+    /// `EFAULT` (Linux 7.0 gives `EINVAL` past the end), and one
     /// the mapping has an entry or a guard for `EEXIST`. The mapping then
     /// shows the page cache's page, a private one until it writes it,
     /// write-protected with `protect` (`UFFDIO_CONTINUE_MODE_WP`), and a
@@ -8200,10 +8257,7 @@ impl AddressSpaceData {
         if !self.shmem_at(page) {
             return Err(Errno::EINVAL);
         }
-        if self.past_file_end(page) {
-            return Err(Errno::EINVAL);
-        }
-        if !self.shmem_holds(page) {
+        if self.past_file_end(page) || !self.shmem_holds(page) {
             return Err(Errno::EFAULT);
         }
         let prot = self.mapping_at(page).map_or(mapping.prot, |m| m.prot);
@@ -10124,7 +10178,7 @@ impl MemoryView {
         end: u64,
         context: u64,
         modes: u8,
-    ) -> Result<(), Errno> {
+    ) -> Result<Reregistered, Errno> {
         self.with_data_mut(|data| {
             let result = data.userfault_register(start, end, context, modes);
             data.merged(start, end);
@@ -10139,7 +10193,7 @@ impl MemoryView {
         start: u64,
         end: u64,
         context: u64,
-    ) -> Result<Unregistered, Errno> {
+    ) -> Result<Reregistered, Errno> {
         self.with_data_mut(|data| {
             let result = data.userfault_unregister(start, end, context);
             data.merged(start, end);
@@ -10247,6 +10301,18 @@ impl MemoryView {
                 .map(|m| m.userfault.map_or(0, |u| u.modes))
         })
         .unwrap_or(Err(Errno(3))) // ESRCH
+    }
+    /// See [`AddressSpaceData::userfault_fill_target`]; `ESRCH` once the
+    /// space is gone.
+    pub fn userfault_fill_target(&self, start: u64, end: u64) -> Result<FillTarget, Errno> {
+        self.with_data(|data| data.userfault_fill_target(start, end))
+            .unwrap_or(Err(Errno(3))) // ESRCH
+    }
+    /// See [`AddressSpaceData::userfault_fill_past_end`].
+    #[must_use]
+    pub fn userfault_fill_past_end(&self, page: u64) -> bool {
+        self.with_data(|data| data.userfault_fill_past_end(page))
+            .unwrap_or(false)
     }
     /// See [`AddressSpaceData::userfault_at`].
     #[must_use]
@@ -12752,7 +12818,10 @@ mod tests {
             space
                 .view()
                 .userfault_register(page(5), page(6), 7, Userfault::MISSING),
-            Err(Errno::ENOMEM)
+            Ok(Reregistered {
+                woken: vec![],
+                refused: Some(Errno::ENOMEM),
+            })
         );
         assert_eq!(space.map_count(), 3);
         assert_eq!(get(&space, 5, |m| m.dont_dump), Some(false));
@@ -12791,7 +12860,7 @@ mod tests {
         assert_eq!(space.map_count(), 4);
         assert_eq!(
             space.view().userfault_unregister(page(8), page(9), 7),
-            Ok(Unregistered {
+            Ok(Reregistered {
                 woken: vec![(page(8), page(9))],
                 refused: Some(Errno::ENOMEM),
             })
@@ -12799,7 +12868,7 @@ mod tests {
         assert_eq!(get(&space, 8, |m| m.userfault.is_some()), Some(true));
         assert_eq!(
             space.view().userfault_unregister(page(3), page(16), 7),
-            Ok(Unregistered {
+            Ok(Reregistered {
                 woken: vec![(page(3), page(16))],
                 refused: None,
             })

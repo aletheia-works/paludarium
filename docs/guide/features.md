@@ -1466,11 +1466,14 @@ kernel.
   protection (`UFFDIO_REGISTER_MODE_WP`, which adds `UFFDIO_WRITEPROTECT`
   to the ioctls it reports), and with `UFFD_FEATURE_WP_ASYNC` any memory
   for write protection alone (a file's private or shared mapping and
-  System V shared memory too, as `vma_can_userfault` allows), with Linux's checks in its order (the
+  System V shared memory too, but no special mapping, such as the vDSO, as
+  `vma_can_userfault` allows), with Linux's checks in its order (the
   range, then each VMA: `EINVAL` for one that cannot be registered,
   `EPERM` for a shared one that may not write its file, `EBUSY` for one
-  another `userfaultfd` has); the modes replace a VMA's
-  own unless it has them already. The ranges make VMAs of their own, as
+  another `userfaultfd` has or that would lose the write-protect mode); the
+  modes replace a VMA's own, and where that takes one away the waits in the
+  range end. A range
+  may lie below `vm.mmap_min_addr`. The ranges make VMAs of their own, as
   `/proc/<pid>/maps` shows them, with `um` and `uw` in `smaps`; a `fork`ed
   child and a mapping `mremap` moves do not keep it, and
   `UFFDIO_UNREGISTER` and closing the file take it away. An instruction
@@ -1485,8 +1488,8 @@ kernel.
   `UFFD_FEATURE_THREAD_ID`, the thread's ID. The wait ends when
   `UFFDIO_COPY` or `UFFDIO_ZEROPAGE` fills the page or
   `UFFDIO_WRITEPROTECT` ends its protection (unless `DONTWAKE`),
-  `UFFDIO_WAKE` takes its range, `UFFDIO_UNREGISTER` takes it from a range
-  registered for missing pages, or the file is closed, and a signal ends
+  `UFFDIO_WAKE` takes its range, `UFFDIO_UNREGISTER` or a registration with
+  fewer modes takes it, or the file is closed, and a signal ends
   it too; then the instruction runs again, as Linux retries the fault.
   Unless a signal is to be taken first, the retry counts as a minor fault
   of the thread's own code (`ru_minflt`, `page-faults`, `minor-faults`),
@@ -1507,8 +1510,8 @@ kernel.
   With `UFFD_FEATURE_SIGBUS` the fault raises SIGBUS (`BUS_ADRERR`)
   instead. `UFFDIO_WRITEPROTECT` protects the pages of its range, or ends
   their protection, VMA by VMA as `mwriteprotect_range` does: each must be
-  registered for write protection (`ENOENT`, once the ones before it
-  changed), and protecting does not take `DONTWAKE` (`EINVAL`). A page
+  registered for write protection (`ENOENT`, with none of them changed),
+  and protecting does not take `DONTWAKE` (`EINVAL`). A page
   of private anonymous memory with no entry, which Linux has no present
   PTE for, is protected only with `UFFD_FEATURE_WP_UNPOPULATED`; one only
   read is Linux's zero page, and is. Shmem's pages with no entry are
@@ -1525,12 +1528,8 @@ kernel.
   and refuses a write it does not permit with SIGSEGV as before; a
   `fork`ed child and a move by `mremap` (without their events' features),
   `UFFDIO_UNREGISTER` and closing the file take it away. A registration
-  that replaces the write-protect mode changes the VMA's flags alone, as
-  Linux's `userfaultfd_register_range` does: the pages keep their marks,
-  which bit 57 of `/proc/<pid>/pagemap` still shows and which protect
-  nothing; registered again, the mode protects them again, but for a page
-  a write took meanwhile, whose entry became writable with its mark kept
-  (`wp_page_reuse`), until `UFFDIO_WRITEPROTECT` protects it again. With `UFFD_FEATURE_WP_ASYNC`, which brings
+  without the write-protect mode of a range that has it is `EBUSY`, so
+  nothing else takes the mode away. With `UFFD_FEATURE_WP_ASYNC`, which brings
   `UFFD_FEATURE_WP_UNPOPULATED` (as `/proc/<pid>/fdinfo` shows), a write
   to a write-protected page, an instruction's or a system call's, does not
   fault: it clears the page's protection and goes on, as `do_wp_page`
@@ -1543,8 +1542,10 @@ kernel.
   `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` fill page by page as `mfill_atomic`
   does: `ENOENT` for a range that does not lie in one registered VMA,
   `EEXIST` for a page that has one, `EFAULT` for a source that cannot be
-  read or a page past a shmem file's end, and `EAGAIN` once one stops short, with what was filled in the
-  struct's last field; `UFFDIO_COPY_MODE_WP` fills write-protected pages,
+  read or a page of a private mapping past a shmem file's end, `ENOMEM` for
+  one of a shared mapping past it, and `EAGAIN` once one stops short, or
+  when the range became other memory while a source that had to be waited
+  for was read, with what was filled in the struct's last field; `UFFDIO_COPY_MODE_WP` fills write-protected pages,
   in a range registered for write protection (`EINVAL`). A fill of a
   shared mapping of a shmem file is `EEXIST` where the file's page cache
   has the page, and puts the page in the file, which `read` then sees; one
@@ -1572,8 +1573,8 @@ kernel.
   the page cache's pages into its range page by page, as
   `mfill_atomic_pte_continue`: `EINVAL` for memory that is not shmem, a
   mode other than `DONTWAKE` and `WP` (which needs the write-protect
-  mode), or a page past the file's end; `EFAULT` for a page the page cache
-  does not have; `EEXIST` for one the mapping has. A private mapping shows
+  mode); `EFAULT` for a page the page cache does not have or past the
+  file's end; `EEXIST` for one the mapping has. A private mapping shows
   the page until it writes it, as `mfill_atomic_install_pte` maps it
   read-only, and `UFFDIO_CONTINUE_MODE_WP` maps it write-protected.
   `MADV_DONTNEED` takes a shmem mapping's entries away, so that its pages
@@ -6446,8 +6447,9 @@ kernel.
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
     `Udp6`) and TCP's (`Tcp`) count. UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
     (`InDatagrams`), sent to a port no socket has (`NoPorts`), dropped by a
-    full receive buffer (`RcvbufErrors` and `InErrors`) or by a socket's
-    filter (`InErrors`), and broadcast or sent to a group that no socket
+    full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
+    filter or by a read whose buffer cannot be written up to where the data
+    ends (`InErrors`), and broadcast or sent to a group that no socket
     takes (`IgnoredMulti`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
     `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
@@ -6771,7 +6773,8 @@ kernel.
     (`VERASE`, `VWERASE`, `VKILL`, `VLNEXT`, `VREPRINT`, `VEOF`, `VEOL`,
     `VEOL2`) and echoes as `ECHO`, `ECHOE`, `ECHOK`, `ECHOKE`, `ECHONL`,
     `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN`
-    (a read waits for at most 64 bytes, as Linux's buffer holds) and
+    (with one over 64, a read returns once it has 64 bytes, as many as
+    Linux's buffer holds) and
     `VTIME` say; converts input (`ICRNL`, `INLCR`, `IGNCR`, `ISTRIP`,
     `IUCLC`) and output (`OPOST`, `ONLCR`, `OCRNL`, `ONOCR`, `ONLRET`,
     `OLCUC`, `XTABS`); stops and starts its output (`IXON`, `IXANY`); and
@@ -7393,7 +7396,14 @@ kernel.
   `hash_size`, each when the length takes it whole, as Linux master does
   since 458575e1f2dd, so a field the map has nothing for (its BTF, an
   offloaded device) is 0, and a structure that runs into an unmapped page
-  is written up to that page and the command is `EFAULT`. A value from `LOOKUP_ELEM` or
+  is written up to that page and the command is `EFAULT`. `hash` asks for
+  the SHA-256 of an array's values, each in the multiple of 8 bytes it
+  takes, with what a mapping wrote after it: `hash_size` must be 32 and no
+  other type has one (`EINVAL`), and the array must be frozen (`EPERM`). A
+  program may still write a frozen array, so it is worked out again each
+  time; it is written before the rest (`EFAULT`, with no other field
+  written, where it cannot be), and a program reads the last one at the
+  start of the map's own struct, 0 before the first. A value from `LOOKUP_ELEM` or
   `LOOKUP_AND_DELETE_ELEM` and a key from `GET_NEXT_KEY` that run into an
   unmapped page are written up to that page too, and the command is
   `EFAULT`; `LOOKUP_AND_DELETE_ELEM` has taken the element out by then. Every map has an ID of the machine's, handed out from 1 up
@@ -8858,12 +8868,16 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     socket's IPv4 connections by `IP_MINTTL`. A listener drops such a SYN
     and a client such a SYN-ACK, so the connection waits as the SYN is
     sent again; a connected socket drops data and acknowledgements alike,
-    which come again once it takes them. As in Linux 7.0, the last
-    acknowledgement of a handshake is taken whatever its TTL; later
-    kernels check the listener's. An accepted socket has its listener's.
+    which come again once it takes them. While a connection is a request
+    yet, what comes to it goes by its listener's: the handshake's last
+    acknowledgement, data and a reset alike, as in Linux master (see
+    [limitations](./limitations)). An accepted socket has its listener's.
     A segment goes with its socket's `IP_TTL` or `IPV6_UNICAST_HOPS`, else
     its route's `hoplimit` metric, else the namespace's or device's default,
-    which a socket filter reads too. With
+    which a socket filter reads too; the reset that answers for a client
+    already gone, as no socket sends it, goes without the closed socket's
+    own, so a request may drop the client's own reset by its TTL and take
+    that one. With
     `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after

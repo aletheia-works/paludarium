@@ -4770,7 +4770,8 @@ pub(crate) fn scatter(
 /// Whether a read of `file`, of `stat`, copies out up to the page that
 /// faults, as `filemap_read` and `seq_read_iter` do for a regular file and
 /// most of `/proc`'s, `cmdline` too: not `/proc`'s `mem`, `pagemap` and
-/// `/proc/sys` files, which are copied out whole or not at all.
+/// `/proc/sys` files, which are copied out whole or not at all
+/// ([`read_faulting`], as every other file's read into such buffers).
 fn copies_in_part(file: &Arc<dyn FileHandle>, stat: &FileStat) -> bool {
     stat.mode & S_IFMT == S_IFREG
         && !file.as_any().is_some_and(|file| {
@@ -4817,6 +4818,8 @@ enum At {
 ///   of the piece that faults is lost;
 /// - a stream of the host's, which takes nothing back, is asked only for
 ///   what can be written;
+/// - an inet socket's read is its `recvmsg`
+///   ([`crate::inet::read_in_part`]);
 /// - `/proc/<pid>/mem` and `pagemap` have no `read_iter`, so that a vector
 ///   reads a buffer at a time (`do_loop_readv_writev`);
 /// - any other file copies out all it read or is `EFAULT`, its position as
@@ -4836,12 +4839,12 @@ fn read_faulting(
     let any = file.as_any();
     let is = |test: fn(&dyn std::any::Any) -> bool| any.is_some_and(test);
     // Not yet read in part: these still look at the whole buffer first.
-    if is(|any| {
-        any.is::<crate::inet::InetSocket>()
-            || any.is::<crate::netlink::NetlinkSocket>()
-            || any.is::<crate::mctp::MctpSocket>()
-    }) {
+    if is(|any| any.is::<crate::netlink::NetlinkSocket>() || any.is::<crate::mctp::MctpSocket>()) {
         return Err(unwritable(c, segments));
+    }
+    if let Some(socket) = crate::inet::of(file) {
+        let nowait = matches!(from, At::Position(true));
+        return crate::inet::read_in_part(c, file, socket, segments, nowait);
     }
     if let Some(device) = any.and_then(|any| any.downcast_ref::<Device>()) {
         let kind = device.kind();

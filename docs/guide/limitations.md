@@ -659,7 +659,7 @@ still follow 7.0 and are moving to master
   page. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
-  `read` of an inet, netlink or MCTP socket gives `EFAULT` even when the
+  `read` of a netlink or MCTP socket gives `EFAULT` even when the
   data would not reach that page, where Linux succeeds. One of a stream of
   the host's (standard input, or a FIFO or a device of a mounted directory),
   which takes nothing back, asks only for the bytes before that page, and
@@ -812,8 +812,11 @@ still follow 7.0 and are moving to master
   connection on the loopback or across a veth pair. A handshake whose SYN-ACK
   the client's filter drops leaves no request with the listener, whose
   SYN-ACK so comes again only with the client's SYN; a request that opens is
-  taken though the queue has filled up since its SYN. Two bug fixes of Linux
-  master are followed, which v7.0 does not have: a request that a reset
+  taken though the queue has filled up since its SYN. Three bug fixes of Linux
+  master are followed, which v7.0 does not have: a request drops what comes
+  with a lower TTL or hop limit than its listener's `IP_MINTTL` or
+  `IPV6_MINHOPCOUNT` (d988860c9329), where v7.0 takes the handshake's last
+  acknowledgement, data or a reset whatever its TTL; a request that a reset
   reaches past what it expects, as the filter dropped the data before it,
   acknowledges it and goes with the exact reset that answers
   (a28c4fcbf774), where v7.0 drops the request at once; and urgent data
@@ -1048,14 +1051,11 @@ still follow 7.0 and are moving to master
   once the map is made, as Linux master does (the test machines' Linux 7.0
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they
-  start at 1 and do not see the host's maps. A map's SHA-256
-  (`bpf_map_info.hash`) is `EINVAL`, so the SHA-256 a program reads at the
-  start of a map's own struct is always 0, where Linux's holds the hash
-  once it has been asked for. A program reads that struct as Linux master
-  lays it out. The test machines' kernel, Ubuntu's Linux 7.0, carries a
-  `u32 excl` after the SHA-256 (from Linux 7.2's 0fb6c9ed6493, which 7.3
-  removed again), so its members from `ops` on are 8 bytes further: only
-  unit tests read them. Where `BPF_OBJ_GET_INFO_BY_FD`
+  start at 1 and do not see the host's maps. A program reads a map's own
+  struct as Linux master lays it out. The test machines' kernel, Ubuntu's
+  Linux 7.0, carries a `u32 excl` after the SHA-256 (from Linux 7.2's
+  0fb6c9ed6493, which 7.3 removed again), so its members from `ops` on are
+  8 bytes further: only unit tests read them. Where `BPF_OBJ_GET_INFO_BY_FD`
   of a map differs between 7.0 and master, it follows master. Bytes past
   `hash_size` (from 100) that are not 0 are `E2BIG`; 7.0 checks only from
   the end of its structure's padding (104). Of the caller's structure only
@@ -1881,8 +1881,18 @@ still follow 7.0 and are moving to master
   by another process, or through another mapping of the file, does not find
   its waiters.
 - **userfaultfd, in part**: missing pages, write protection and the minor
-  faults of shmem are registered. Registered mappings of one `userfaultfd`
-  that meet are one range of `UFFD_EVENT_REMOVE`, as when Linux's VMAs
+  faults of shmem are registered. Where Linux master differs from 7.0 it is
+  as master, which the differential tests do not compare: a range may lie
+  below `vm.mmap_min_addr`, a registration with fewer modes takes the others
+  away and ends the waits there but is `EBUSY` without a write-protect mode
+  the range has, `UFFD_FEATURE_WP_ASYNC` registers no special mapping,
+  `UFFDIO_UNREGISTER` ends the waits of every mode, a refused
+  `UFFDIO_WRITEPROTECT` changes nothing, an unmap that fails makes no
+  `UFFD_EVENT_UNMAP`, a `UFFDIO_CONTINUE` past the file's end is `EFAULT`
+  and a fill of a shared mapping there `ENOMEM`, and a `UFFDIO_COPY` is
+  `EAGAIN` when its range became other memory while its source was waited
+  for. Registered mappings of one
+  `userfaultfd` that meet are one range of `UFFD_EVENT_REMOVE`, as when Linux's VMAs
   merge, though Linux keeps apart VMAs whose other flags differ; the
   checks before the event look at the range's first mapping, so that
   `MADV_REMOVE` of such a range whose later mapping is no shared file

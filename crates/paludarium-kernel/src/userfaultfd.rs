@@ -1068,14 +1068,12 @@ fn put_word(c: &Context<'_>, at: u64, value: u64) -> Result<(), Errno> {
         .map_err(|_| Errno::EFAULT)
 }
 
-/// Linux 7.0's `validate_unaligned_range`, which the CI runners have: a
-/// whole number of pages, at least one, from at least `min`, the machine's
-/// `vm.mmap_min_addr`, within the user half (`EINVAL`). Linux master no
-/// longer asks for `mmap_min_addr`.
-fn validate_unaligned(start: u64, len: u64, min: u64) -> Result<(), Errno> {
+/// Linux's `validate_unaligned_range`: a whole number of pages, at least
+/// one, within the user half (`EINVAL`), also below `vm.mmap_min_addr`,
+/// which Linux 7.0 refuses.
+fn validate_unaligned(start: u64, len: u64) -> Result<(), Errno> {
     if !len.is_multiple_of(PAGE)
         || len == 0
-        || start < min
         || start >= USER_ADDRESS_LIMIT
         || len > USER_ADDRESS_LIMIT - start
     {
@@ -1085,11 +1083,11 @@ fn validate_unaligned(start: u64, len: u64, min: u64) -> Result<(), Errno> {
 }
 
 /// Linux's `validate_range`: the same, from a page's start.
-fn validate(start: u64, len: u64, min: u64) -> Result<(), Errno> {
+fn validate(start: u64, len: u64) -> Result<(), Errno> {
     if !start.is_multiple_of(PAGE) {
         return Err(Errno::EINVAL);
     }
-    validate_unaligned(start, len, min)
+    validate_unaligned(start, len)
 }
 
 /// `UFFDIO_API` (`userfaultfd_api`): the version and the features asked
@@ -1152,7 +1150,7 @@ fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64,
     if mode == 0 || mode & !MODES != 0 {
         return Err(Errno::EINVAL);
     }
-    validate(start, len, c.mem.min_addr())?;
+    validate(start, len)?;
     let mut modes = mode as u8;
     if context.features() & FEATURE_WP_UNPOPULATED != 0 {
         modes |= paludarium_mmu::Userfault::WP_UNPOPULATED;
@@ -1166,9 +1164,10 @@ fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64,
     if context.features() & FEATURE_EVENT_REMAP != 0 {
         modes |= paludarium_mmu::Userfault::EVENT_REMAP;
     }
-    context
+    let done = context
         .memory
         .userfault_register(start, start + len, context.id, modes)?;
+    end_waits(context, done)?;
     let mut ioctls = RANGE_IOCTLS;
     if mode & MODE_WP != 0 {
         ioctls |= WRITEPROTECT_IOCTL;
@@ -1181,18 +1180,25 @@ fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64,
 }
 
 /// `UFFDIO_UNREGISTER` (`userfaultfd_unregister`): the range leaves the
-/// context, and the waits for its missing pages end, those of a VMA that
-/// would split past `vm.max_map_count` too, before its `ENOMEM`.
+/// context, and the waits there end, those of a VMA that would split past
+/// `vm.max_map_count` too, before its `ENOMEM`.
 fn unregister(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [start, len] = words::<2>(c, arg)?;
-    validate(start, len, c.mem.min_addr())?;
+    validate(start, len)?;
     let done = context
         .memory
         .userfault_unregister(start, start + len, context.id)?;
+    end_waits(context, done)?;
+    Ok(0)
+}
+
+/// Ends the waits a change of registrations ends, then gives the error it
+/// stopped with.
+fn end_waits(context: &Userfaultfd, done: paludarium_mmu::Reregistered) -> Result<(), Errno> {
     for (from, to) in done.woken {
         context.wake(from, to - from);
     }
-    done.refused.map_or(Ok(0), Err)
+    done.refused.map_or(Ok(()), Err)
 }
 
 /// `UFFDIO_WRITEPROTECT` (`userfaultfd_writeprotect`): `EAGAIN` while an
@@ -1205,7 +1211,7 @@ fn write_protect(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result
         return Err(Errno::EAGAIN);
     }
     let [start, len, mode] = words::<3>(c, arg)?;
-    validate(start, len, c.mem.min_addr())?;
+    validate(start, len)?;
     if mode & !(WRITEPROTECT_MODE_WP | WRITEPROTECT_MODE_DONTWAKE) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -1226,7 +1232,7 @@ fn write_protect(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result
 /// `UFFDIO_WAKE` (`userfaultfd_wake`): ends the waits for the range.
 fn wake(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [start, len] = words::<2>(c, arg)?;
-    validate(start, len, c.mem.min_addr())?;
+    validate(start, len)?;
     context.wake(start, len);
     Ok(0)
 }
@@ -1253,7 +1259,10 @@ enum Fill {
 /// field (`EFAULT`), then the waits for them end unless `DONTWAKE`, and a
 /// fill that stopped short is `EAGAIN`. `UFFDIO_CONTINUE_MODE_WP` needs
 /// the write-protect mode, as `UFFDIO_COPY_MODE_WP` does. While an event
-/// is not read, the fill is `EAGAIN`, written to that field first.
+/// is not read, the fill is `EAGAIN`, written to that field first. Reading
+/// a copy's source may wait, so what it fills is looked at again after
+/// (`mfill_copy_folio_retry`): `EAGAIN` while an event is not read, or
+/// where the range is other memory than before.
 fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Result<u64, Errno> {
     let copy = kind == Fill::Copy;
     if context.changing() {
@@ -1266,15 +1275,15 @@ fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Res
     }
     let (dst, src, len, mode, result_at) = if copy {
         let [dst, src, len, mode] = words::<4>(c, arg)?;
-        validate_unaligned(src, len, c.mem.min_addr())?;
-        validate(dst, len, c.mem.min_addr())?;
+        validate_unaligned(src, len)?;
+        validate(dst, len)?;
         if mode & !(DONTWAKE | COPY_MODE_WP) != 0 {
             return Err(Errno::EINVAL);
         }
         (dst, src, len, mode, arg + 32)
     } else {
         let [dst, len, mode] = words::<3>(c, arg)?;
-        validate(dst, len, c.mem.min_addr())?;
+        validate(dst, len)?;
         let modes = if kind == Fill::Continue {
             DONTWAKE | COPY_MODE_WP
         } else {
@@ -1292,23 +1301,32 @@ fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Res
     let end = dst + len;
     memory.userfault_prepare_fill(dst);
     let mut filled = 0;
-    let mut error = memory
-        .userfault_target(dst, end)
-        .and_then(|modes| {
-            // A copy that write-protects its pages needs the range
-            // registered for it.
-            if mode & COPY_MODE_WP != 0 && modes & paludarium_mmu::Userfault::WP == 0 {
-                Err(Errno::EINVAL)
-            } else {
-                Ok(())
-            }
-        })
-        .err();
+    let target = || {
+        let target = memory.userfault_fill_target(dst, end)?;
+        // A copy that write-protects its pages needs the range registered
+        // for it.
+        if mode & COPY_MODE_WP != 0 && target.modes & paludarium_mmu::Userfault::WP == 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(target)
+    };
+    let first = target();
+    let mut error = first.err();
     let mut page = vec![0; PAGE as usize];
     while error.is_none() && filled < len {
+        if matches!(kind, Fill::Copy | Fill::Zeros) && memory.userfault_fill_past_end(dst + filled)
+        {
+            error = Some(Errno::ENOMEM);
+            break;
+        }
         let bytes = if copy {
             if c.mem.read(GuestAddr(src + filled), &mut page).is_err() {
                 error = Some(Errno::EFAULT);
+                break;
+            }
+            let now = target();
+            if now != first || context.changing() {
+                error = Some(now.err().unwrap_or(Errno::EAGAIN));
                 break;
             }
             Some(page.as_slice())
@@ -1365,8 +1383,8 @@ fn move_pages(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u6
     if c.mem.view().identity() != context.memory.identity() {
         return Err(Errno::EINVAL);
     }
-    validate(dst, len, c.mem.min_addr())?;
-    validate(src, len, c.mem.min_addr())?;
+    validate(dst, len)?;
+    validate(src, len)?;
     if mode & !(MOVE_MODE_DONTWAKE | MOVE_MODE_ALLOW_SRC_HOLES) != 0 {
         return Err(Errno::EINVAL);
     }

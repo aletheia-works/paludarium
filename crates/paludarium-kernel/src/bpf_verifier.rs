@@ -9,13 +9,15 @@
 //! two kernels here: master, which the checks follow, and the x86-64 test
 //! machines' Linux 7.0. Where they decide differently, the program is
 //! rejected, so that the emulator accepts only what both accept, but for
-//! the stack, the calls and the exits below, which are master's:
-//! - with `allow_ptr_leaks`, master makes a number of a pointer that a
-//!   multiplication, a shift or a bitwise operation is applied to, where
-//!   7.0 refuses it;
-//! - with no BTF, master takes `BPF_LD_ABS`, `BPF_LD_IND` and
-//!   `bpf_tail_call` in a function other than the main program, where 7.0
-//!   refuses them (`check_abnormal_return`).
+//! the stack, the calls, the exits and the arithmetic below, which are
+//! master's. What is left: with no BTF, master takes `BPF_LD_ABS`, `BPF_LD_IND` and
+//! `bpf_tail_call` in a function other than the main program, where 7.0
+//! refuses them (`check_abnormal_return`).
+//!
+//! An operation on a pointer other than an addition or a subtraction makes
+//! a number of it, of which nothing is known (7.0 refuses it). The loader
+//! may see pointers' values anyway (`allow_ptr_leaks`), and a number is
+//! never an address: every access through it is refused.
 //!
 //! Every function is static, as no program here has BTF: a call gives the
 //! callee a frame of its own, up to 16 frames, whose stacks add up to 2048
@@ -677,8 +679,10 @@ pub(crate) struct Verified {
 pub(crate) struct Rejection {
     pub(crate) errno: Errno,
     pub(crate) line: String,
-    /// `insn_processed` when it was refused.
-    pub(crate) processed: u32,
+    /// `insn_processed` when it was refused; none where the verifier had
+    /// not begun with the instructions (master's `err_prep`), as the log
+    /// then has no statistics.
+    pub(crate) processed: Option<u32>,
     pub(crate) max_stack_depth: u32,
 }
 
@@ -729,9 +733,15 @@ pub(crate) fn check_after(
         zext: vec![false; insns.len()],
         ..Walk::default()
     };
-    let result = walk
-        .bind_fd_array(options, maps)
-        .and_then(|()| late())
+    if let Err((errno, line)) = walk.bind_fd_array(options, maps) {
+        return Err(Rejection {
+            errno,
+            line,
+            processed: None,
+            max_stack_depth: 0,
+        });
+    }
+    let result = late()
         .and_then(|()| structure(insns, options, maps, &mut walk))
         .and_then(|()| walk.run(insns, options))
         .and_then(|()| walk.max_stack_depth(insns))
@@ -751,7 +761,7 @@ pub(crate) fn check_after(
         Err((errno, line)) => Err(Rejection {
             errno,
             line,
-            processed: walk.processed,
+            processed: Some(walk.processed),
             max_stack_depth: walk.max_depth,
         }),
     }
@@ -3296,8 +3306,8 @@ impl Walk {
 }
 
 /// Master's `tnum_strn` of a known value: in decimal up to
-/// `UNUM_MAX_DECIMAL`, and where it is a small negative number, which 7.0
-/// writes in hexadecimal as any other. The kernel's `%#llx` writes 0 as
+/// `UNUM_MAX_DECIMAL`, and from `SNUM_MIN_DECIMAL`, -32768, up to -1, which
+/// 7.0 writes in hexadecimal as any other. The kernel's `%#llx` writes 0 as
 /// `0x0`, unlike C's.
 fn known_value(v: u64) -> String {
     if v <= UNUM_MAX_DECIMAL {
@@ -3911,7 +3921,9 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
 
 /// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
 /// destination when `scalar_is_dst`), for a privileged loader, refusing
-/// what 7.0 or master refuses. A known scalar moves the fixed offset; one
+/// what 7.0 or master refuses, but for an operation that is neither an
+/// addition nor a subtraction: as in master, its result is a number the
+/// verifier does not know, of any pointer that may be moved. A known scalar moves the fixed offset; one
 /// the verifier does not know moves a value's, a stack's or the context's
 /// variable offset, by the facts [`Scalar::moved`] has of the operation.
 fn pointer_math(
@@ -3923,7 +3935,8 @@ fn pointer_math(
 ) -> Checked<Reg> {
     let op = insn.op();
     let dst = insn.dst;
-    if insn.class() != class::ALU64 {
+    let number = !matches!(op, alu::ADD | alu::SUB);
+    if insn.class() != class::ALU64 && !number {
         if op == alu::SUB {
             return Ok(UNKNOWN);
         }
@@ -3949,6 +3962,9 @@ fn pointer_math(
             format!("R{dst} pointer arithmetic on {} prohibited", ptr.name()),
         );
     }
+    if number {
+        return Ok(UNKNOWN);
+    }
     let var = match ptr {
         Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
         _ => FIXED,
@@ -3970,42 +3986,19 @@ fn pointer_math(
         None => var_sane(ptr, scalar.signed().0)?,
     }
     sane_pointer(ptr, base, var)?;
-    let sub = match op {
-        alu::ADD => false,
-        alu::SUB => {
-            if scalar_is_dst {
-                return refuse(
-                    EACCES,
-                    format!("R{dst} tried to subtract pointer from scalar"),
-                );
-            }
-            if matches!(ptr, Ptr::Stack(..)) {
-                return refuse(
-                    EACCES,
-                    format!("R{dst} subtraction from stack pointer prohibited"),
-                );
-            }
-            true
-        }
-        alu::AND | alu::OR | alu::XOR => {
-            return refuse(
-                EACCES,
-                format!(
-                    "R{dst} bitwise operator {} on pointer prohibited",
-                    alu_name(op)
-                ),
-            );
-        }
-        _ => {
-            return refuse(
-                EACCES,
-                format!(
-                    "R{dst} pointer arithmetic with {} operator prohibited",
-                    alu_name(op)
-                ),
-            );
-        }
-    };
+    let sub = op == alu::SUB;
+    if sub && scalar_is_dst {
+        return refuse(
+            EACCES,
+            format!("R{dst} tried to subtract pointer from scalar"),
+        );
+    }
+    if sub && matches!(ptr, Ptr::Stack(..)) {
+        return refuse(
+            EACCES,
+            format!("R{dst} subtraction from stack pointer prohibited"),
+        );
+    }
     let (ptr, off) = match (scalar.known(), ptr) {
         (Some(value), _) => {
             let value = value as i64;
@@ -6547,19 +6540,69 @@ mod tests {
     }
 
     #[test]
-    fn pointer_arithmetic_is_7_0s() {
+    fn a_known_value_is_in_decimal_where_it_is_small() {
+        for (v, text) in [
+            (0, "0"),
+            (0xffff, "65535"),
+            (0x1_0000, "0x10000"),
+            (-1, "-1"),
+            (-32768, "-32768"),
+            (-32769, "0xffffffffffff7fff"),
+        ] {
+            assert_eq!(known_value(i64::from(v) as u64), text);
+        }
+    }
+
+    #[test]
+    fn pointer_arithmetic_is_linux_master_s() {
         let eacces = |line: &str| (EACCES, line.to_string());
         assert_eq!(
             refused(&[mov_reg(1, 10), i(0x17, 1, 0, 0, 8), mov(0, 0), exit()]),
             eacces("R1 subtraction from stack pointer prohibited")
         );
+        // Any other operation makes a number of the pointer, 64-bit or not,
+        // by a number or on one, however great; 7.0 refuses each.
+        for op in [
+            alu::MUL,
+            alu::DIV,
+            alu::MOD,
+            alu::AND,
+            alu::OR,
+            alu::XOR,
+            alu::LSH,
+            alu::RSH,
+            alu::ARSH,
+        ] {
+            for class in [class::ALU, class::ALU64] {
+                let by_imm = [mov_reg(2, 10), i(class | op, 2, 0, 0, 3)];
+                let by_reg = [mov_reg(2, 10), mov(3, 3), i(class | op | X, 2, 3, 0, 0)];
+                let on_number = [mov(2, 3), i(class | op | X, 2, 10, 0, 0)];
+                for p in [&by_imm[..], &by_reg, &on_number] {
+                    ok(&[p, &[mov_reg(0, 2), exit()]].concat());
+                    // It is no address, and nothing is known of it.
+                    assert_eq!(
+                        refused(&[p, &[ldx(0x10, 0, 2, 0), exit()]].concat()),
+                        eacces("R2 invalid mem access 'scalar'")
+                    );
+                    let equal = [i(0x15, 2, 0, 1, 0), mov_reg(0, 9), mov(0, 0), exit()];
+                    assert_eq!(refused(&[p, &equal].concat()), eacces("R9 !read_ok"));
+                }
+            }
+        }
+        ok(&[
+            mov_reg(1, 10),
+            i(0x57, 1, 0, 0, i32::MAX),
+            mov(0, 0),
+            exit(),
+        ]);
+        // Two pointers are still refused, and so is a shift past the width.
         assert_eq!(
-            refused(&[mov_reg(1, 10), i(0x27, 1, 0, 0, 2), mov(0, 0), exit()]),
-            eacces("R1 pointer arithmetic with *= operator prohibited")
+            refused(&[mov_reg(1, 10), i(0x2f, 1, 10, 0, 0), mov(0, 0), exit()]),
+            eacces("R1 pointer *= pointer prohibited")
         );
         assert_eq!(
-            refused(&[mov_reg(1, 10), i(0x57, 1, 0, 0, 2), mov(0, 0), exit()]),
-            eacces("R1 bitwise operator &= on pointer prohibited")
+            refused(&[mov_reg(1, 10), i(0x67, 1, 0, 0, 64), mov(0, 0), exit()]),
+            (Errno::EINVAL, "invalid shift 64".into())
         );
         assert_eq!(
             refused(&[mov_reg(1, 10), i(0x04, 1, 0, 0, 2), mov(0, 0), exit()]),

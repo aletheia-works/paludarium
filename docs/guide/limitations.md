@@ -918,7 +918,10 @@ still follow 7.0 and are moving to master
   walk goes 9 frames deep, `E2BIG`), calls go 16 frames deep (8 in 7.0),
   a chain of them takes 2048 bytes of stack, as with master's x86-64 JIT
   (512 in 7.0), and an exit may have master's `BPF_UNWIND_EXIT` as its
-  source ("BPF_EXIT uses reserved fields" in 7.0). What the verifier knows
+  source ("BPF_EXIT uses reserved fields" in 7.0). So is the arithmetic on
+  a pointer that neither adds nor subtracts, which makes a number of it
+  (7.0 refuses it, "R%d pointer arithmetic with %s operator prohibited"
+  and others, `EACCES`). What the verifier knows
   of a scalar is never more than Linux knows, and is less in places, so
   it may walk both ways of a jump Linux knows goes one way. It follows,
   as Linux does, a division or a remainder only by a known value (a
@@ -1016,7 +1019,10 @@ still follow 7.0 and are moving to master
   is invalid", `EFAULT` in 7.0), one above 4096 `E2BIG` ("fd_array has
   too many entries (%u, max %u)"; 7.0 takes up to `U32_MAX / 4` and reads
   them), and an index at or past the count `EINVAL` ("fd_idx %u out of
-  bounds, fd_array_cnt %u"; 7.0 reads the array there). Master's "fd_idx
+  bounds, fd_array_cnt %u"; 7.0 reads the array there). The log of a
+  program refused for an entry that `fd_array_cnt` binds, or for a last
+  instruction that is half of a `BPF_LD_IMM64`, has the reason alone, as
+  in master, where 7.0 adds the statistics. Master's "fd_idx
   %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
   pointing to valid bpf_map") never comes, as there are no BTF objects
   here. The hash of a map made with `excl_prog_hash` is compared where

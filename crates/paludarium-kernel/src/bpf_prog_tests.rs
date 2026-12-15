@@ -697,14 +697,6 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
         &[mov_reg(1, 10), i(0x17, 1, 0, 0, 8), mov(0, 0), exit()],
     );
     e.verify(
-        "multiply a pointer",
-        &[mov_reg(1, 10), i(0x27, 1, 0, 0, 2), mov(0, 0), exit()],
-    );
-    e.verify(
-        "and a pointer",
-        &[mov_reg(1, 10), i(0x57, 1, 0, 0, 2), mov(0, 0), exit()],
-    );
-    e.verify(
         "32-bit pointer addition",
         &[mov_reg(1, 10), i(0x04, 1, 0, 0, 2), mov(0, 0), exit()],
     );
@@ -867,10 +859,6 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
             "  log invalid size of register spill",
             "subtract from the stack pointer: -13",
             "  log R1 subtraction from stack pointer prohibited",
-            "multiply a pointer: -13",
-            "  log R1 pointer arithmetic with *= operator prohibited",
-            "and a pointer: -13",
-            "  log R1 bitwise operator &= on pointer prohibited",
             "32-bit pointer addition: -13",
             "  log R1 32-bit pointer arithmetic prohibited",
             "pointer plus pointer: -13",
@@ -2076,6 +2064,50 @@ fn a_load_s_log_is_the_one_with_a_buffer() {
     e.put(ATTR + 140, &[0xee; 4]);
     assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 140, 0, 0, 0]), refused);
     assert_eq!(e.word(ATTR + 140), 0xeeee_eeee);
+}
+
+/// A program refused before its instructions are begun with has the reason
+/// alone in its log, without the statistics, as in master (7.0 writes them
+/// too).
+#[test]
+fn a_refusal_before_the_instructions_logs_no_statistics() {
+    let mut e = Env::new();
+    let mut log = |insns: &[Insn], fd_array: u64, level: u32| {
+        e.put(IN, &1000i32.to_le_bytes());
+        e.put(LOG, &[0; 128]);
+        let p = ProgAttr {
+            fd_array,
+            fd_array_cnt: u32::from(fd_array != 0),
+            log_level: level,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        let r = e.load_with(insns, &p);
+        let text = e.get(LOG, 128);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        (r, String::from_utf8(text[..end].to_vec()).unwrap())
+    };
+    let program = [mov(0, 0), exit()];
+    // 1: the log, 4: the statistics.
+    for level in [1, 5] {
+        assert_eq!(
+            log(&program, IN, level),
+            (
+                -9,
+                "fd 1000 is not pointing to valid bpf_map or btf\n".into()
+            )
+        );
+        assert_eq!(log(&program, 8, level), (-14, String::new()));
+        assert_eq!(
+            log(&[mov(0, 0), i(0x18, 0, 0, 0, 0)], 0, level),
+            (-22, "invalid bpf_ld_imm64 insn\n".into())
+        );
+    }
+    let (r, text) = log(&[exit()], 0, 1);
+    assert_eq!(r, -13);
+    assert!(
+        text.starts_with("R0 !read_ok\nprocessed 1 insns "),
+        "{text}"
+    );
 }
 
 /// `insns` loaded with `fds` as the `fd_array`, `cnt` of them bound as the

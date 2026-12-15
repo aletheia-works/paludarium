@@ -488,8 +488,8 @@ static int case_verify(void) {
     LOAD("part of a spilled pointer", STX_DW(10, 10, -8), LDX_W(0, 10, -8), EXIT());
     LOAD("pointer spilled in part", STX_W(10, 10, -8), MOV(0, 0), EXIT());
     LOAD("subtract from the stack pointer", MOV_REG(1, 10), I(0x17, 1, 0, 0, 8), MOV(0, 0), EXIT());
-    LOAD("multiply a pointer", MOV_REG(1, 10), I(0x27, 1, 0, 0, 2), MOV(0, 0), EXIT());
-    LOAD("and a pointer", MOV_REG(1, 10), I(0x57, 1, 0, 0, 2), MOV(0, 0), EXIT());
+    /* Master makes a number of a pointer multiplied, shifted or masked, which
+       7.0 refuses: unit tests check those. */
     LOAD("32-bit pointer addition", MOV_REG(1, 10), I(0x04, 1, 0, 0, 2), MOV(0, 0), EXIT());
     LOAD("pointer plus pointer", MOV_REG(1, 10), I(0x0f, 1, 10, 0, 0), MOV(0, 0), EXIT());
     LOAD("scalar less pointer", MOV(1, 8), I(0x1f, 1, 10, 0, 0), MOV(0, 0), EXIT());
@@ -867,8 +867,8 @@ static int case_maps(void) {
         /* With fd_array_cnt every entry is bound as the load starts. Only
            rows 7.0 and master agree on: master refuses a count without an
            array, one past 4096 and an index past the count where 7.0
-           reads on. */
-#define CNT(name, fd_array_at, cnt, ...)                        \
+           reads on, and it logs no statistics for an entry it refuses. */
+#define CNT(run, name, fd_array_at, cnt, ...)                   \
     do {                                                        \
         struct insn insns[] = {__VA_ARGS__};                    \
         struct prog_attr p = attr(insns, COUNT(insns));         \
@@ -876,11 +876,11 @@ static int case_maps(void) {
         p.fd_array_cnt = (cnt);                                 \
         run(name, p);                                           \
     } while (0)
-        CNT("lookup by index with fd_array_cnt", fds + 1, 2, ST_W(10, -4, 0), LD_IDX(1, 0),
+        CNT(run, "lookup by index with fd_array_cnt", fds + 1, 2, ST_W(10, -4, 0), LD_IDX(1, 0),
             MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0), EXIT());
-        CNT("fd_array_cnt with maps no instruction names", fds + 1, 2, MOV(0, 0), EXIT());
-        CNT("fd_array_cnt with no map", fds, 2, MOV(0, 0), EXIT());
-        CNT("fd_array_cnt where fd_array cannot be read", 8, 1, MOV(0, 0), EXIT());
+        CNT(run, "fd_array_cnt with maps no instruction names", fds + 1, 2, MOV(0, 0), EXIT());
+        CNT(verdict, "fd_array_cnt with no map", fds, 2, MOV(0, 0), EXIT());
+        CNT(verdict, "fd_array_cnt where fd_array cannot be read", 8, 1, MOV(0, 0), EXIT());
 #undef CNT
 #undef LD_IDX_VALUE
 #undef LD_IDX
@@ -1756,11 +1756,19 @@ static int fold(uint8_t op, int wide, uint64_t a, uint64_t b, uint64_t *out) {
 static const uint8_t alu_ops[] = {0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
                                   0x90, 0xa0, 0xc0, 0x80, 0xd0};
 
+/* op, or an addition where r is or may be a pointer and op would neither
+   move it nor be a negation or a byte swap: master makes a number of the
+   pointer, which 7.0 refuses. */
+static uint8_t moves(const struct reg *r, uint8_t op) {
+    if (scalarish(r) || r->kind == UNINIT) return op;
+    return op == 0x10 || op == 0x80 || op == 0xd0 ? op : 0x00;
+}
+
 /* An ALU instruction with an immediate. */
 static void alu_imm(void) {
     int dst = scalar_pick();
     int wide = chance(70);
-    uint8_t op = alu_ops[rnd(COUNT(alu_ops))];
+    uint8_t op = moves(&g.cur.r[dst], alu_ops[rnd(COUNT(alu_ops))]);
     int32_t imm = edge();
     int16_t off = 0;
     if ((op == 0x30 || op == 0x90) && chance(30)) off = 1; /* sdiv, smod */
@@ -1826,6 +1834,7 @@ static void alu_reg(void) {
         alu_imm();
         return;
     }
+    if (!(pointer(d) && pointer(&s))) op = moves(d, moves(&s, op));
     if ((op == 0x30 || op == 0x90) && chance(30)) off = 1;
     EMIT(I((uint8_t)((wide ? 0x0f : 0x0c) | op), dst, src, off, 0));
     uint64_t v;

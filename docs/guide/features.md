@@ -7724,8 +7724,9 @@ kernel.
   immediate and a shift past the width (`EINVAL`), pointer arithmetic as
   Linux allows it (an offset added to the stack or context pointer, a
   pointer less a pointer, a 32-bit difference; no subtraction from the
-  stack pointer, no other operator, no 32-bit addition, `EACCES`; an
-  offset past 2^29, `EINVAL`), the stack's loads and stores (aligned to
+  stack pointer, no 32-bit addition, `EACCES`; an offset past 2^29,
+  `EINVAL`; any other operator makes a number of the pointer that nothing
+  is known of, as Linux master does), the stack's loads and stores (aligned to
   their size, within the 2048 bytes, `EACCES`), pointers spilled to the
   stack whole and filled whole, the value of a load of the stack where
   Linux knows it (zeros stored, or a scalar spilled, read from its start

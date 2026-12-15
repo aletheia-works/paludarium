@@ -4146,7 +4146,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram(bytes, to, ids, &[]);
+            return self.send_datagram((bytes, false), to, ids, &[]);
         }
         self.settle();
         let options = *self.options();
@@ -4788,7 +4788,7 @@ impl InetSocket {
     /// error goes first, and a socket shut down for sending is `EPIPE`.
     fn send_datagram(
         &self,
-        bytes: &[u8],
+        (bytes, past_packet): (&[u8], bool),
         to: Option<SocketAddr>,
         ids: (u32, u32),
         control: &[u8],
@@ -4796,7 +4796,7 @@ impl InetSocket {
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
-        let sent = self.send_datagram_out(bytes, to, ids, control)?;
+        let sent = self.send_datagram_out((bytes, past_packet), to, ids, control)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
         if let Some(v6) = v6 {
             self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
@@ -4806,7 +4806,7 @@ impl InetSocket {
     /// Sends a datagram ([`Self::send_datagram`]), uncounted.
     fn send_datagram_out(
         &self,
-        bytes: &[u8],
+        (bytes, past_packet): (&[u8], bool),
         to: Option<SocketAddr>,
         ids: (u32, u32),
         control: &[u8],
@@ -4819,6 +4819,17 @@ impl InetSocket {
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
             None => Ok(()),
+        };
+        // A datagram that goes in one packet of `mtu` bytes goes from its
+        // own pages when asked to, and `EMSGSIZE` where they are more than
+        // the packet holds (`zerocopy_fill_skb_from_iter`), which queues no
+        // error. One that goes in fragments is copied.
+        let fits = |v6: bool, mtu: usize| {
+            let headers = if v6 { 48 } else { 28 };
+            if past_packet && bytes.len() + headers <= mtu {
+                return Err(EMSGSIZE);
+            }
+            Ok(())
         };
         let plain_to = SocketAddr::new(plain(to.ip()), to.port());
         // `udpv6_sendmsg` hands a datagram to an IPv4 address to
@@ -4937,6 +4948,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
+            fits(v6, self.network.veth_link(index).1)?;
             let mut sent = self.sent(
                 &mut s,
                 (from, plain_to),
@@ -5100,6 +5112,7 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
+            fits(dest.is_ipv6(), arrival::LO_MTU)?;
             let sent = self.sent(
                 &mut s,
                 (from, dest),
@@ -7824,7 +7837,10 @@ pub(crate) fn dispatch(
                 .map_err(|_| Errno::EFAULT)?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
-            send_with(c, file, socket, &bytes, a[2], to, &control)
+            // One that more may be added to is copied, as `__ip_append_data`
+            // leaves its checksum to no device.
+            let past_packet = header.past_packet && a[2] & MSG_MORE == 0;
+            send_with(c, file, socket, (&bytes, past_packet), a[2], to, &control)
         }
         47 => {
             let header = crate::sockets::received_header(c, a[1])?;
@@ -8146,15 +8162,16 @@ fn send(
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
-    send_with(c, file, socket, bytes, flags, to, &[])
+    send_with(c, file, socket, (bytes, false), flags, to, &[])
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
-/// [`DatagramControl`] reads and TCP passes over.
+/// [`DatagramControl`] reads and TCP passes over. With the bytes, whether
+/// they are [`MessageHeader::past_packet`](crate::sockets::MessageHeader).
 fn send_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    bytes: &[u8],
+    (bytes, past_packet): (&[u8], bool),
     flags: u64,
     to: Option<SocketAddr>,
     control: &[u8],
@@ -8178,7 +8195,7 @@ fn send_with(
         flags & MSG_DONTWAIT != 0,
         |part| {
             if socket.datagram {
-                return socket.send_datagram(part, to, ids, control);
+                return socket.send_datagram((part, past_packet), to, ids, control);
             }
             let push = Push {
                 more: flags & MSG_MORE != 0,

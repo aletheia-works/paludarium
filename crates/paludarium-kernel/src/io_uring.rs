@@ -3833,10 +3833,11 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
         Work::Net(net) => net.buffer().into_iter().collect(),
         _ => Vec::new(),
     };
+    let dropped = matches!(&request.work, Work::Net(net) if net.dropped());
     let post = Deferred::Complete {
         done: Done {
             user_data: request.user_data,
-            res,
+            res: if dropped { 0 } else { res },
             flags: CQE_F_NOTIF,
             post: true,
             extra: None,

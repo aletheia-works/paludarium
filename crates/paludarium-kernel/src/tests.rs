@@ -13332,6 +13332,85 @@ mod io_uring {
         iovecs(f, at + 0x40, iov);
     }
 
+    /// A zero-copy datagram of more pieces of pages than a packet's 17 is
+    /// EMSGSIZE, and its notification tells of no copy; TCP sends as many.
+    #[test]
+    fn a_zero_copy_datagram_has_at_most_17_pieces_of_pages() {
+        const SENDMSG_ZC: u8 = 48;
+        const FIXED: u16 = 1 << 2;
+        const REPORT_USAGE: u16 = 1 << 3;
+        const MSG_MORE: u32 = 0x8000;
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let (to, got, msg, vec) = (DATA + 0x100, DATA + 0x300, DATA + 0x400, DATA + 0x600);
+        let pages = f.ret(9, &[0, 0x3000, 3, 0x22, u64::MAX, 0]);
+        // Off its page's start, as a registered buffer's offsets are not.
+        let buf = pages + 0xff0;
+        iovecs(&f, vec, &[(buf, 0x1000)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        let gaps = |n: u64| (0..n).map(|i| (buf + i % 15 * 2, 1)).collect::<Vec<_>>();
+        let adjacent = (0..18).map(|i| (buf + i, 1)).collect::<Vec<_>>();
+        let mut full = gaps(17);
+        full.push((full[16].0 + 1, 1));
+        let mut empty = gaps(17);
+        empty.push((buf, 0));
+        let across = vec![(buf, 32); 9];
+        for family in [2u64, 10] {
+            let a = f.ret(41, &[family, 2, 0]);
+            let mut name = [0; 28];
+            name[0] = family as u8;
+            let len = if family == 2 {
+                name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                16
+            } else {
+                name[23] = 1;
+                28u32
+            };
+            f.mem.write(GuestAddr(to), &name).unwrap();
+            assert_eq!(f.ret(49, &[a, to, u64::from(len)]), 0);
+            f.mem.write(GuestAddr(got), &len.to_le_bytes()).unwrap();
+            assert_eq!(f.ret(51, &[a, to, got]), 0);
+            let b = f.ret(41, &[family, 2, 0]);
+            assert_eq!(f.ret(42, &[b, to, u64::from(len)]), 0);
+            // The bytes sent of the caller's memory and of the registered
+            // buffer, if they go.
+            for (iov, plain, fixed) in [
+                (gaps(17), Some(17), Some(17)),
+                (gaps(18), None, None),
+                (adjacent.clone(), Some(18), None),
+                (full.clone(), None, None),
+                (across[..8].to_vec(), Some(256), Some(256)),
+                (across.clone(), None, None),
+            ] {
+                put_message(&f, msg, &iov);
+                for (flags, sent) in [(0, plain), (FIXED, fixed)] {
+                    let e = net(SENDMSG_ZC, b, 0, msg, 0, 0, flags | REPORT_USAGE);
+                    let slot = u32_at(&f, r.rings + 4) & 3;
+                    push(&mut f, &r, slot, &e);
+                    assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+                    let (res, usage) = sent.map_or((-90, 0), |n| (n, i32::MIN));
+                    assert_eq!(
+                        reap_flags(&mut f, &r),
+                        [(1, res, 2), (1, usage, 8)],
+                        "{flags} {iov:?}"
+                    );
+                    let n = f.ret(45, &[a, got, 0x100, 0x40, 0, 0]);
+                    assert_eq!(n, sent.map_or(errno(Errno::EAGAIN), |n| n as u64));
+                }
+            }
+            // An iovec of no bytes takes no piece, and one that more may be
+            // added to is copied.
+            for (iov, flags, res) in [(&empty, 0, 17), (&gaps(18), MSG_MORE, 18)] {
+                put_message(&f, msg, iov);
+                let slot = u32_at(&f, r.rings + 4) & 3;
+                push(&mut f, &r, slot, &net(SENDMSG_ZC, b, 0, msg, 0, flags, 0));
+                assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+                assert_eq!(reap_flags(&mut f, &r), [(1, res, 2), (1, 0, 8)]);
+            }
+        }
+    }
+
     /// IORING_RECVSEND_FIXED_BUF: what a zero-copy send takes of its
     /// registered buffer, what it refuses, and in which order, as Linux
     /// 7.0's `io_send_zc` and `io_sendmsg_zc`.
@@ -13512,6 +13591,88 @@ mod io_uring {
                 done.push(tag);
             }
             assert_eq!(reap_flags(&mut f, &r), done, "{opcode} {first}");
+        }
+    }
+
+    /// A try that sends part of a registered buffer goes on from there: each
+    /// byte goes once, in order.
+    #[test]
+    fn a_zero_copy_send_of_a_registered_buffer_goes_on_after_a_part() {
+        const FIXED: u16 = 1 << 2;
+        const LEN: u64 = 0x80_0000;
+        let (msg, vec) = (DATA + 0x400, DATA + 0x600);
+        for opcode in [47u8, 48] {
+            let mut f = fixture();
+            let (client, server) = transmit_stamps::connected(&mut f, 0);
+            let r = ring(&mut f);
+            let buf = f.ret(9, &[0, LEN, 3, 0x22, u64::MAX, 0]);
+            let got = f.ret(9, &[0, 0x1_0000, 3, 0x22, u64::MAX, 0]);
+            let data: Vec<u8> = (0..LEN / 4)
+                .flat_map(|i| (i as u32).to_le_bytes())
+                .collect();
+            f.mem.write(GuestAddr(buf), &data).unwrap();
+            iovecs(&f, vec, &[(buf, LEN)]);
+            assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+            let half = LEN / 2 + 1;
+            put_message(&f, msg, &[(buf, half), (buf + half, LEN - half)]);
+            // MSG_WAITALL.
+            let e = if opcode == 47 {
+                net(opcode, client, 0, buf, LEN as u32, 0x100, FIXED)
+            } else {
+                net(opcode, client, 0, msg, 0, 0x100, FIXED)
+            };
+            push(&mut f, &r, 0, &e);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+            assert_eq!(reap_flags(&mut f, &r), [], "it waits");
+            let mut taken = Vec::new();
+            while taken.len() < data.len() {
+                let n = f.ret(45, &[server, got, 0x1_0000, 0x40, 0, 0]);
+                if n == errno(Errno::EAGAIN) {
+                    f.ret(39, &[]);
+                    continue;
+                }
+                taken.extend(bytes(&f, got, n as usize));
+            }
+            assert!(taken == data, "{opcode}");
+            assert_eq!(reap_flags(&mut f, &r), [(1, LEN as i32, 2), (1, 0, 8)]);
+        }
+    }
+
+    /// A zero-copy send whose data cannot be read had its packet, which is
+    /// freed unsent: its notification tells of no copy.
+    #[test]
+    fn a_zero_copy_send_that_faults_tells_of_no_copy() {
+        const SEND_ZC: u8 = 47;
+        const FIXED: u16 = 1 << 2;
+        const REPORT_USAGE: u16 = 1 << 3;
+        const MSG_MORE: u32 = 0x8000;
+        let mut f = fixture();
+        let (client, _server) = transmit_stamps::connected(&mut f, 0);
+        let r = ring(&mut f);
+        let to = DATA + 0x100;
+        let udp = f.ret(41, &[2, 2, 0]);
+        f.mem
+            .write(
+                GuestAddr(to),
+                &[2, 0, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+        let copied = i32::MIN;
+        for (fd, buf, msg_flags, flags, usage) in [
+            (client, 0x7000_0000, 0, 0, 0),
+            (udp, 0x7000_0000, 0, 0, 0),
+            // Copied, as more may be added to it.
+            (udp, 0x7000_0000, MSG_MORE, 0, copied),
+            // No registered buffer: no packet was made.
+            (udp, DATA, 0, FIXED, copied),
+        ] {
+            let e = net(SEND_ZC, fd, 0, buf, 8, msg_flags, flags | REPORT_USAGE);
+            let slot = u32_at(&f, r.rings + 4) & 3;
+            push(&mut f, &r, slot, &e);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+            let done = reap_flags(&mut f, &r);
+            assert_eq!(done, [(1, -14, 2), (1, usage, 8)], "{msg_flags} {flags}");
         }
     }
 

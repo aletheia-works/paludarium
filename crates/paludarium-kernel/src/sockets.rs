@@ -1710,6 +1710,9 @@ pub(crate) struct MessageHeader {
     /// The pinned pages of the registered buffer an io_uring request sends
     /// from, which `iov` then has offsets into, not addresses.
     pub(crate) pinned: Option<Arc<paludarium_mmu::Pinned>>,
+    /// Whether it is sent without copying, from more pieces of pages than a
+    /// packet holds, which a datagram then cannot.
+    pub(crate) past_packet: bool,
 }
 thread_local! {
     static READ_BEFORE: std::cell::RefCell<Option<(u64, MessageHeader)>> = const {
@@ -1824,6 +1827,7 @@ impl MessageHeader {
             control,
             control_len,
             pinned: None,
+            past_packet: false,
         }
     }
     /// A send of the buffers `iov` to the address `name`, if any, and its
@@ -1837,6 +1841,7 @@ impl MessageHeader {
             control: 0,
             control_len: 0,
             pinned: None,
+            past_packet: false,
         }
     }
     /// The memory its data is in.
@@ -1926,6 +1931,7 @@ fn header_checked(
         control: word(32),
         control_len: word(40),
         pinned: None,
+        past_packet: false,
     })
 }
 /// The socket of descriptor `fd`: EBADF, or ENOTSOCK for another file.

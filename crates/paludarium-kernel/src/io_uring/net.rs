@@ -69,12 +69,14 @@ const MSG_TRUNC: u32 = 0x20;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_ERRQUEUE: u32 = 0x2000;
+const MSG_MORE: u32 = 0x8000;
 const MSG_NOSIGNAL: u32 = 0x4000;
 const MSG_CMSG_COMPAT: u32 = 0x8000_0000;
 /// `struct io_uring_recvmsg_out`: the lengths of the name, the control and
 /// the message, and its flags.
 const RECVMSG_OUT: u64 = 16;
 const EOVERFLOW: Errno = Errno(75);
+const EMSGSIZE: Errno = Errno(90);
 const SOCK_NONBLOCK: u32 = 0o4000;
 const SOCK_CLOEXEC: u32 = 0o2_000_000;
 /// `O_NONBLOCK` of a file's flags.
@@ -126,6 +128,12 @@ impl Net {
             } => registered.found.as_ref().map(|(node, _)| Arc::clone(node)),
             _ => None,
         }
+    }
+
+    /// Whether a zero-copy send ended with its packet made and not sent,
+    /// which its notification reports as no copy (`io_tx_ubuf_complete`).
+    pub(super) fn dropped(&self) -> bool {
+        matches!(self.op, Op::Transfer { dropped: true, .. })
     }
 
     /// Whether a zero-copy send's notification went with its send's end,
@@ -279,6 +287,9 @@ enum Op {
         /// (`io_notif_flush` in `io_send_zc`) rather than as it is freed.
         zc: bool,
         flushed: bool,
+        /// Whether the packet was made and let go of unsent, [`PACKET_PIECES`]
+        /// not being enough.
+        dropped: bool,
         /// The registered buffer of a zero-copy send with
         /// `IORING_RECVSEND_FIXED_BUF`.
         registered: Option<RegisteredSend>,
@@ -475,6 +486,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 retried: None,
                 zc: false,
                 flushed: false,
+                dropped: false,
                 registered: None,
             }
         }
@@ -507,6 +519,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 retried: None,
                 zc: true,
                 flushed: false,
+                dropped: false,
                 registered: (ioprio & RECVSEND_FIXED_BUF != 0).then_some(RegisteredSend {
                     index: buf_index,
                     page_pieces: 0,
@@ -638,6 +651,38 @@ fn import_registered(
     };
     registered.found = Some((node, found));
     Ok(())
+}
+
+/// The pieces of pages a packet holds (`MAX_SKB_FRAGS`).
+const PACKET_PIECES: usize = 17;
+
+/// Whether a datagram of `buffers` takes more than [`PACKET_PIECES`] to go
+/// without copying: each buffer one for each page it is in. In the caller's
+/// memory, one that goes on in the page where the one before ended shares
+/// its piece, but not once the packet has them all
+/// (`zerocopy_fill_skb_from_iter`); those of a registered buffer at `base`,
+/// as offsets in it, never do (`io_sg_from_iter`).
+///
+/// Linux takes memory of larger pages (`compound_head`) in fewer, where a
+/// buffer goes on from one to the next.
+fn past_packet(buffers: &[(u64, usize)], base: Option<u64>) -> bool {
+    let (mut taken, mut end) = (0, None);
+    for &(at, len) in buffers.iter().filter(|&&(_, len)| len != 0) {
+        if taken == PACKET_PIECES {
+            return true;
+        }
+        let at = at.wrapping_add(base.unwrap_or(0));
+        let start = (at & 0xfff) as usize;
+        taken += start.saturating_add(len).div_ceil(0x1000);
+        if base.is_none() && start != 0 && end == Some(at) {
+            taken -= 1;
+        }
+        if taken > PACKET_PIECES {
+            return true;
+        }
+        end = Some(at.wrapping_add(len as u64));
+    }
+    false
 }
 
 /// The result of the notification of a zero-copy send whose entry is
@@ -1125,6 +1170,7 @@ fn transfer(
         picked,
         zc,
         flushed,
+        dropped,
         registered,
         ..
     } = op
@@ -1231,7 +1277,20 @@ fn transfer(
         call_flags
     };
     let mut cut = false;
+    // A datagram's packet holds so many pieces of pages. One range of at
+    // most 65507 bytes never has more.
+    let past_packet = *zc && !crate::sockets::is_stream(file) && {
+        let pieces = match (&*message, &several) {
+            (Some(message), _) => message.iov.as_slice(),
+            (None, Some(pieces)) => pieces,
+            (None, None) => &[],
+        };
+        let found = registered.as_ref().and_then(|r| r.found.as_ref());
+        let base = found.and_then(|(node, _)| node.buffer()).map(|b| b.base);
+        past_packet(pieces, base)
+    };
     let result = if let Some(message) = message {
+        message.past_packet = past_packet;
         let a = [0, *buf, u64::from(asked), 0, 0, 0];
         let result = crate::sockets::with_header(*buf, message, || {
             crate::sockets::route_file(c, if send { 46 } else { 47 }, a, file)
@@ -1250,6 +1309,7 @@ fn transfer(
         let name = name.map(|(at, len)| (at, usize::from(len)));
         let mut header = MessageHeader::of_send(name, pieces);
         header.pinned = pinned;
+        header.past_packet = past_packet;
         let a = [0, *buf, u64::from(asked), 0, 0, 0];
         crate::sockets::with_header(*buf, &header, || crate::sockets::route_file(c, 46, a, file))
     } else {
@@ -1312,6 +1372,17 @@ fn transfer(
         failed = true;
     }
     *flushed = *zc;
+    // A packet that was made and freed unsent counts as one not copied. A
+    // datagram too long for any packet is `EMSGSIZE` before one is made; data
+    // that cannot be read is found as it goes in one, unless the datagram is
+    // copied as more may be added to it.
+    *dropped = match result {
+        Err(EMSGSIZE) => past_packet && total <= 65_507,
+        Err(Errno::EFAULT) => {
+            *zc && *done == 0 && (crate::sockets::is_stream(file) || *msg_flags & MSG_MORE == 0)
+        }
+        _ => false,
+    };
     let res = match result {
         Ok(n) => (n + *done) as i32,
         Err(_) if *done != 0 => *done as i32,

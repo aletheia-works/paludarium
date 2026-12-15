@@ -3,10 +3,11 @@
  * outside the buffer is EFAULT. A send that waits keeps the buffer it
  * found when its slot gets another or the table goes, and the buffer's tag
  * posts after the notification; with IORING_RECVSEND_POLL_FIRST a send
- * looks for its buffer once its socket is ready. It runs in a network
- * namespace of its own, with `lo` up. What Linux master changed after 7.0
- * is not here: iovecs with IORING_OP_SEND_ZC, and when a message looks for
- * its buffer. */
+ * looks for its buffer once its socket is ready. A datagram of more than
+ * 17 pieces of pages (MAX_SKB_FRAGS), of a registered buffer or not, is
+ * EMSGSIZE. It runs in a network namespace of its own, with `lo` up. What
+ * Linux master changed after 7.0 is not here: iovecs with
+ * IORING_OP_SEND_ZC, and when a message looks for its buffer. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -236,6 +237,49 @@ static int waits(const char *label, int message, uint16_t flags, int unregister)
     return 0;
 }
 
+/* Messages of `n` pieces, of a registered buffer and then of the caller's
+ * memory. None goes on from one page to the next where the one before
+ * ended, so that the size of the pages the kernel gave does not count. */
+static void pieces(struct ring *r, const char *label, int to, int from, struct iovec *iov, int n) {
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = (size_t)n};
+    for (int plain = 0; plain < 2; plain++) {
+        char name[40];
+        snprintf(name, sizeof name, "%s-%s", label, plain ? "plain" : "fixed");
+        struct sqe e = sendmsg_zc(to, &msg);
+        e.ioprio = IORING_SEND_ZC_REPORT_USAGE | (plain ? 0 : IORING_RECVSEND_FIXED_BUF);
+        one(r, name, e, from);
+    }
+}
+
+/* `buf` is 32 bytes, 16 on each side of a page's end. */
+static int limits(struct ring *r, char *buf, int to, int from, int client, int server) {
+    struct iovec iov[18];
+    for (int i = 0; i < 18; i++) iov[i] = (struct iovec){buf + i % 15 * 2, 1};
+    pieces(r, "pieces-17", to, from, iov, 17);
+    pieces(r, "pieces-18", to, from, iov, 18);
+    pieces(r, "pieces-tcp", client, server, iov, 18);
+    /* The last goes on where the one before ended, with 17 taken. */
+    iov[17].iov_base = (char *)iov[16].iov_base + 1;
+    pieces(r, "pieces-full", to, from, iov, 18);
+    /* Nine bytes one after the other, in one page, and again. */
+    for (int i = 0; i < 9; i++) iov[i] = (struct iovec){buf + i, 1};
+    for (int i = 9; i < 18; i++) iov[i] = (struct iovec){buf + i - 9, 1};
+    pieces(r, "pieces-adjacent", to, from, iov, 18);
+    int a = socket(AF_INET6, SOCK_DGRAM, 0), b = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 where = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    socklen_t len = sizeof where;
+    if (bind(a, (struct sockaddr *)&where, sizeof where) ||
+        getsockname(a, (struct sockaddr *)&where, &len) ||
+        connect(b, (struct sockaddr *)&where, sizeof where))
+        return 89;
+    for (int i = 0; i < 18; i++) iov[i] = (struct iovec){buf + i % 15 * 2, 1};
+    pieces(r, "pieces-17-v6", b, a, iov, 17);
+    pieces(r, "pieces-18-v6", b, a, iov, 18);
+    close(a);
+    close(b);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "uring-zc-fixed")) return 99;
     alarm(30);
@@ -313,7 +357,8 @@ int main(int argc, char **argv) {
     msg.msg_iovlen = 2;
     iov[1].iov_len = 2;
     one(&r, "tcp-message", sendmsg_zc(client, &msg), server);
-    int failed = waits("send-replaced", 0, 0, 0);
+    int failed = limits(&r, buf, b, a, client, server);
+    if (!failed) failed = waits("send-replaced", 0, 0, 0);
     if (!failed) failed = waits("send-unregistered", 0, 0, 1);
     if (!failed) failed = waits("send-poll-first", 0, IORING_RECVSEND_POLL_FIRST, 0);
     if (!failed) failed = waits("message-replaced", 1, 0, 0);

@@ -2529,6 +2529,13 @@ kernel.
     notification holds the buffer it found, so a request that waits sends
     from it though its slot gets another or the table goes, and the
     buffer's tag posts after the notification.
+  - A UDP datagram of more than 17 pieces of pages (`MAX_SKB_FRAGS`) is
+    `EMSGSIZE`, and its notification does not report a copy. Each buffer
+    of it is one piece for each page it is in; in memory that is not
+    registered, one that goes on in the page where the one before ended
+    shares its piece. Data that cannot be read (`EFAULT`) reports no copy
+    either, on TCP too if nothing was sent. A datagram that goes in fragments, or with
+    `MSG_MORE`, is copied and has no such limit, and neither has TCP.
   - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
     one in the rest of a failed link, which is cancelled without it.
   - Then the notification posts, with the same `user_data`,
@@ -2667,7 +2674,8 @@ kernel.
   (the last slot first), posts its tag, if not 0, as the `user_data` of a
   completion of 0 once nothing holds it, and gives its RLIMIT_MEMLOCK
   pages back. A fixed transfer, or a NOP with `IORING_NOP_FIXED_BUFFER`,
-  holds its buffer until its completion is posted. A failed registration
+  holds its buffer until its completion is posted, and a zero-copy send until
+  its notification is. A failed registration
   posts no tag. `IORING_OP_READ_FIXED` and
   `_WRITE_FIXED` move bytes within the buffer `buf_index` names, after the
   file is found: no buffer there, or a range that leaves it, is `EFAULT`.

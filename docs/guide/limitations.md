@@ -1166,15 +1166,21 @@ still follow 7.0 and are moving to master
   right after its completion. Linux posts it once the network lets go of
   the pages, which on TCP can wait for the peer's acknowledgement. A
   device that sends without copying would report no
-  `IORING_NOTIF_USAGE_ZC_COPIED`, but every send here reports it. One of a
+  `IORING_NOTIF_USAGE_ZC_COPIED`, but every send here reports it, except one that sent nothing as its
+  datagram has too many pieces of pages or its data cannot be read. (A
+  datagram longer than a `veth` packet whose data cannot be read does report
+  it on Linux, and not here.) One of a
   registered buffer (`IORING_RECVSEND_FIXED_BUF`) follows Linux 7.0 where
   master differs, and the differential tests do not compare these points:
   master takes iovecs with `IORING_OP_SEND_ZC` too (dce00c83035b), where
   7.0 gives `EINVAL`; and its `IORING_OP_SENDMSG_ZC` looks for the buffer
   after the socket and after `IORING_RECVSEND_POLL_FIRST` waits
-  (403fec55bf93), where 7.0 does before both. A UDP datagram sent without
-  copying from more pieces of pages than a packet holds (`MAX_SKB_FRAGS`,
-  17) is `EMSGSIZE` on Linux, and goes here. The pages of one that is
+  (403fec55bf93), where 7.0 does before both. The pieces of pages of a
+  datagram sent without copying are counted here in pages of 4096 bytes,
+  where Linux takes memory of larger pages in fewer, so one that has more
+  than 17 (`MAX_SKB_FRAGS`) only by that count goes on Linux and is
+  `EMSGSIZE` here. One that also has memory that cannot be read after the
+  first 17 is `EFAULT` here, and `EMSGSIZE` on Linux. The pages of one that is
   not registered do not count against RLIMIT_MEMLOCK while it runs
   (`io_notif_account_mem`), and with a linked timeout, the timeout's
   `ECANCELED` posts before the notification of a send that ended, where

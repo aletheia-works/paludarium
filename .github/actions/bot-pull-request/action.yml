@@ -1,8 +1,10 @@
-# The same action as aletheia-works/vivarium's .github/actions/bot-pull-request.
+# The same action as aletheia-works/vivarium's .github/actions/bot-pull-request,
+# with the auto-merge input added.
 name: Bot pull request
 description: >-
   Commit the working tree's changes as aletheia-works-bot with a signed
-  commit, open or update a pull request for them, and enable auto-merge.
+  commit, open or update a pull request for them, and enable auto-merge
+  unless told not to.
   Leaves the branch alone when someone else has changed it since the
   bot's last push, or when a pull request with the same title was closed
   unmerged.
@@ -20,6 +22,9 @@ inputs:
   body-path:
     description: File holding the pull request body.
     required: true
+  auto-merge:
+    description: Whether the pull request merges itself once its required checks pass.
+    default: "true"
   bot-login:
     description: Login the token commits as.
     default: aletheia-works-bot[bot]
@@ -35,6 +40,7 @@ runs:
         TITLE: ${{ inputs.title }}
         BODY_PATH: ${{ inputs.body-path }}
         BOT_LOGIN: ${{ inputs.bot-login }}
+        AUTO_MERGE: ${{ inputs.auto-merge }}
       run: |
         set -euo pipefail
         repo="${GITHUB_REPOSITORY}"
@@ -153,4 +159,6 @@ runs:
           echo "::error::${head} on #${number} is not verified, so main's signed-commit rule would block the merge; auto-merge left off."
           exit 1
         fi
-        gh pr merge "${number}" --auto --squash
+        if [ "${AUTO_MERGE}" = true ]; then
+          gh pr merge "${number}" --auto --squash
+        fi

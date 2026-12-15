@@ -329,7 +329,7 @@ paludarium が再現するのは最新の Linux、つまり torvalds/linux の m
 確かめます（[どの Linux を再現するか](./quality#which-linux-it-reproduces)）。差分テストの比較のマスクは
 変えません。
 
-### プログラムに見えるカーネルのバージョン
+### プログラムに見えるカーネルのバージョン {#the-kernel-version-a-program-sees}
 
 `uname`、`/proc/version`、`kernel.osrelease` と vDSO の note は、Linux master の `Makefile` の
 バージョンから `-rc` を除き、`-paludarium` を付けたものを答えます。どれも

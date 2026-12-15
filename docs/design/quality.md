@@ -222,9 +222,8 @@ Every night the differential suites of `ci.yml` run on the newest tagged Linux,
 release candidates included, rather than the runner's kernel
 (`latest-kernel.yml`). The kernel is Ubuntu's mainline build of the tag, with no
 patches of Ubuntu's; `ci/latest-kernel/kernel.json` pins its version, URLs and
-SHA-256, which are checked before it is used. The pin moves to a newer tag by
-hand, in a pull request. As a runner cannot change its own
-kernel, both the native and the emulated side run in a virtual machine under KVM,
+SHA-256, which are checked before it is used. The pin moves to a newer tag every
+week, in a pull request. As a runner cannot change its own kernel, both the native and the emulated side run in a virtual machine under KVM,
 set up as the `differential` job sets up the runner. Without KVM the job fails,
 as a CPU that QEMU emulates is not evidence. The native JIT's comparison and
 coverage do not run there.
@@ -247,7 +246,14 @@ it on every pull request.
 `ci-ok` does not need this job. A failure is reported as the other nightly checks'
 are, in the Issue that `nightly.yml` opens, which names the job. The job's summary
 names the cases, and its artifact holds what each suite printed. A pull request
-that changes `ci/latest-kernel/` runs the job too.
+that changes `ci/latest-kernel/` runs the job too, as does the weekly one that
+moves the kernel to the newest tag (`scripts/bump-pins.py kernel`). That one does
+not merge itself, so that the new differences are added to the list first.
+
+When that kernel's version is not the one the emulator reports, the weekly pull
+request and the job's summary say so, and the job does not fail for it: the
+reported version goes up in a pull request of its own
+([The kernel version a program sees](decisions#the-kernel-version-a-program-sees)).
 
 ## Fuzzing
 
@@ -401,7 +407,7 @@ every test passing.
 | Every pull request | unit tests on Linux, macOS and Windows (when the change can reach them, below); lint; dependency checks; the WebAssembly build; differential tests on x86-64 Linux, also with the native JIT; coverage; probe, aube, ripgrep and coreutils differential tests; acceptance tests in the four WebAssembly environments (Safari when the change can reach the Wasm module, below) and in WebKit on x86-64 Linux, which include the x87 process cases compared byte for byte with x86-64 Linux; fuzzing of the seven pull-request targets the change can affect (above) |
 | Every night | fuzzing of the 15 targets; differential tests on x86-64 Linux with the newest tagged kernel, and on macOS and Windows; Debian's own programs on x86-64 Linux, with and without the native JIT; the four WebAssembly environments and WebKit on x86-64 Linux with and without the JIT; the performance measurement |
 | Every day | every scheduled workflow is checked to have started on time; one that failed to start, did not run or was disabled opens an Issue |
-| Every week | the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep and coreutils guests move to their latest releases, each in a pull request that merges itself once its checks pass |
+| Every week | the kernel of the nightly differential tests moves to the newest tag, in a pull request that runs them on it and waits for a person; the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep and coreutils guests move to their latest releases, each in a pull request that merges itself once its checks pass |
 | Before a release | all of the above on the exact code being released (below) |
 
 On a pull request and on a push to main, the expensive jobs — the

@@ -6557,14 +6557,14 @@ mod io_uring {
         assert_eq!(f.ret(425, &[4, 0]), errno(Errno::EFAULT));
         f.mem.write(GuestAddr(p + 32), &[1]).unwrap();
         assert_eq!(f.ret(425, &[4, p]), einval);
-        // Unknown, and SQPOLL, IOPOLL and NO_MMAP; a queue of large
-        // entries that also mixes sizes (CQE32 with CQE_MIXED, SQE128 with
-        // SQE_MIXED).
+        // HYBRID_IOPOLL alone, SQPOLL, IOPOLL and ATTACH_WQ; a queue of
+        // large entries that also mixes sizes (CQE32 with CQE_MIXED, SQE128
+        // with SQE_MIXED).
         for flag in [
             1 << 17,
             1 << 1,
             1,
-            1 << 14,
+            1 << 5,
             1 << 11 | 1 << 18,
             1 << 10 | 1 << 19,
         ] {
@@ -6624,6 +6624,147 @@ mod io_uring {
         put(&mut f, 1, &sqe(200, 9));
         assert_eq!(taken(&mut f, 4), (2, vec![1, 9]));
         assert_eq!(taken(&mut f, 4), (2, vec![1, 9]));
+    }
+
+    const NO_MMAP: u32 = 1 << 14;
+    const REGISTERED_FD_ONLY: u32 = 1 << 15;
+
+    /// New private pages of the program.
+    fn pages(f: &mut Fixture, count: u64, prot: u64) -> u64 {
+        let at = f.ret(9, &[0, count * 4096, prot, 0x22, u64::MAX, 0]);
+        assert_eq!(at % 4096, 0, "{at:#x}");
+        at
+    }
+
+    /// `io_uring_setup` of `entries` with the program's memory at `rings`
+    /// and `sqes`.
+    fn setup_at(f: &mut Fixture, flags: u32, entries: u64, rings: u64, sqes: u64) -> u64 {
+        let p = params(f, flags);
+        f.mem.write_u64(GuestAddr(p + 112), rings).unwrap();
+        f.mem.write_u64(GuestAddr(p + 72), sqes).unwrap();
+        f.ret(425, &[entries, p])
+    }
+
+    #[test]
+    fn a_ring_in_the_program_s_memory_checks_it_as_linux_7_0_does() {
+        let mut f = fixture();
+        let mem = pages(&mut f, 2, 3);
+        let read_only = pages(&mut f, 1, 1);
+        let short = pages(&mut f, 2, 3);
+        assert_eq!(f.ret(11, &[short + 4096, 4096]), 0);
+        f.mem.write(GuestAddr(mem), &[0xa5; 8192]).unwrap();
+        let sqes = mem + 4096;
+        let last = 0u64.wrapping_sub(4096);
+        for (flags, entries, rings, sqes, error) in [
+            (REGISTERED_FD_ONLY, 4, mem, sqes, Errno::EINVAL),
+            (NO_MMAP, 4, 0, sqes, Errno::EFAULT),
+            (NO_MMAP, 4, mem, 0, Errno::EFAULT),
+            (NO_MMAP, 4, mem + 64, sqes, Errno::EINVAL),
+            (NO_MMAP, 4, mem, sqes + 64, Errno::EINVAL),
+            (NO_MMAP, 4, last, sqes, Errno::EOVERFLOW),
+            (NO_MMAP, 4, mem, last, Errno::EOVERFLOW),
+            (NO_MMAP, 4, last - 4096, sqes, Errno::EFAULT),
+            (NO_MMAP, 4, read_only, sqes, Errno::EFAULT),
+            (NO_MMAP, 4, mem, read_only, Errno::EFAULT),
+            (NO_MMAP, 4, short + 4096, sqes, Errno::EFAULT),
+            // 128 entries take two pages.
+            (NO_MMAP, 128, mem, short, Errno::EFAULT),
+        ] {
+            let ret = setup_at(&mut f, flags, entries, rings, sqes);
+            assert_eq!(ret, errno(error), "{flags:#x} {rings:#x} {sqes:#x}");
+        }
+        // Nothing was written there.
+        let mut bytes = [0; 8192];
+        f.mem.read(GuestAddr(mem), &mut bytes).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn a_ring_in_the_program_s_memory_runs_there_and_keeps_its_pages() {
+        let mut f = fixture();
+        let mem = pages(&mut f, 2, 3);
+        f.mem.write(GuestAddr(mem), &[0xa5; 8192]).unwrap();
+        let fd = setup_at(&mut f, NO_MMAP, 4, mem, mem + 4096);
+        assert!(fd < 1024, "{fd:#x}");
+        let p = DATA + 0x1000;
+        assert_eq!(f.mem.read_u64(GuestAddr(p + 112)), Ok(mem));
+        assert_eq!(f.mem.read_u64(GuestAddr(p + 72)), Ok(mem + 4096));
+        // `struct io_rings` is cleared, and nothing after it.
+        assert_eq!([u32_at(&f, mem), u32_at(&f, mem + 4)], [0, 0]);
+        assert_eq!([u32_at(&f, mem + 16), u32_at(&f, mem + 20)], [3, 7]);
+        assert_eq!(u32_at(&f, mem + 64), 0xa5a5_a5a5);
+        assert_eq!(u32_at(&f, mem + 4096), 0xa5a5_a5a5);
+        let r = Ring {
+            fd,
+            rings: mem,
+            sqes: mem + 4096,
+            array: u64::from(u32_at(&f, p + 64)),
+        };
+        push(&mut f, &r, 0, &sqe(0, 7));
+        assert_eq!(f.ret(426, &[fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(cqe_at(&f, &r, 0, 16).0, 7);
+        // The descriptor maps neither queue.
+        for offset in [0, OFF_SQES] {
+            let ret = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, offset]);
+            assert_eq!(ret, errno(Errno::ENOMEM));
+        }
+        // Unmapped, the pages stay the ring's, with the entry pushed.
+        push(&mut f, &r, 1, &sqe(0, 8));
+        assert_eq!(f.ret(11, &[mem, 8192]), 0);
+        assert_eq!(f.ret(426, &[fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(f.ret(426, &[fd, 1, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn a_ring_of_a_registered_slot_only_has_no_descriptor() {
+        let mut f = fixture();
+        let mem = pages(&mut f, 2, 3);
+        let before = f.ret(32, &[0]);
+        assert_eq!(f.ret(3, &[before]), 0);
+        for slot in 0..16 {
+            let ret = setup_at(&mut f, NO_MMAP | REGISTERED_FD_ONLY, 4, mem, mem + 4096);
+            assert_eq!(ret, slot);
+        }
+        let ret = setup_at(&mut f, NO_MMAP | REGISTERED_FD_ONLY, 4, mem, mem + 4096);
+        assert_eq!(ret, errno(Errno(16)));
+        assert_eq!(f.ret(32, &[0]), before);
+        // `IORING_ENTER_REGISTERED_RING`.
+        assert_eq!(f.ret(426, &[15, 0, 0, 1 << 4, 0, 0]), 0);
+        assert_eq!(f.ret(426, &[16, 0, 0, 1 << 4, 0, 0]), errno(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_ring_in_the_program_s_memory_resizes_into_more_of_it() {
+        let mut f = fixture();
+        let mem = pages(&mut f, 4, 3);
+        let flags = NO_MMAP | 1 << 12 | 1 << 13;
+        let fd = setup_at(&mut f, flags, 4, mem, mem + 4096);
+        assert!(fd < 1024, "{fd:#x}");
+        let mut r = Ring {
+            fd,
+            rings: mem,
+            sqes: mem + 4096,
+            array: u64::from(u32_at(&f, DATA + 0x1040)),
+        };
+        push(&mut f, &r, 0, &sqe(0, 7));
+        let new = mem + 8192;
+        for (rings, sqes, ret) in [
+            (0, 0, errno(Errno::EFAULT)),
+            (new, 0, errno(Errno::EFAULT)),
+            (new, new + 4096, 0),
+        ] {
+            let p = params(&mut f, 0);
+            f.mem.write(GuestAddr(p), &8u32.to_le_bytes()).unwrap();
+            f.mem.write_u64(GuestAddr(p + 112), rings).unwrap();
+            f.mem.write_u64(GuestAddr(p + 72), sqes).unwrap();
+            assert_eq!(f.ret(427, &[fd, 33, p, 1]), ret);
+        }
+        assert_eq!(u32_at(&f, DATA + 0x1008), NO_MMAP, "the flags kept");
+        r.rings = new;
+        r.sqes = new + 4096;
+        assert_eq!([u32_at(&f, new + 4), u32_at(&f, new + 16)], [1, 7]);
+        assert_eq!(f.ret(426, &[fd, 1, 0, GETEVENTS, 0, 0]), 1);
+        assert_eq!(cqe_at(&f, &r, 0, 16).0, 7);
     }
 
     #[test]

@@ -2361,11 +2361,22 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `IORING_REGISTER_RESIZE_RINGS` と `IORING_REGISTER_CLONE_BUFFERS` もそうです。
   - リングのリングと投入キューのエントリーのページは、テストのランナーのカーネルと Linux master
     （b59cabf9b4ac）と同じく、RLIMIT_MEMLOCK を負担させません。Linux 7.0.14 は負担させていました。
+  - `IORING_SETUP_NO_MMAP` では、それらはプログラムのメモリーで、引数の `cq_off` と `sq_off` の
+    `user_addr` にあります（`io_create_region`）。どちらのアドレスも要り（`EFAULT`）、ページの先頭で
+    （`EINVAL`）、キューは 2⁶⁴ より下に収まり（`EOVERFLOW`）、ページは書けなければいけません
+    （`EFAULT`）。こうして失敗したセットアップはそこに何も書きません。成功したときに 0 にするのは
+    `struct io_rings` だけです。あとでそこに何を mapping しても、unmap しても、リングは元のページを
+    使い続けます。記述子の `mmap` はどちらのキューも見せません（`ENOMEM`）。
+  - `IORING_SETUP_REGISTERED_FD_ONLY` には `_NO_MMAP` が要ります（`EINVAL`）。セットアップは記述子を
+    作らず、スレッドの登録したリングの最初の空きスロットにリングを入れ、そのスロットを返します
+    （空きがなければ `EBUSY`）。
   - `IORING_REGISTER_RESIZE_RINGS` は `struct io_uring_params` を 1 つ取り（`EINVAL`）、
     `IORING_SETUP_DEFER_TASKRUN` のリングだけが使えます（`EINVAL`）。引数は全部読み（`EFAULT`）、
     フラグは `IORING_SETUP_CQSIZE` と `_CLAMP` だけです（`EINVAL`）。そこにリングの
-    `_NO_SQARRAY`、`_SQE128`、`_CQE32`、`_SQE_MIXED`、`_CQE_MIXED` が加わり、大きさはセットアップ
-    と同じく調べます。引数は、セットアップと同じくフラグも含めて書き戻します（`EFAULT`）。
+    `_NO_SQARRAY`、`_SQE128`、`_CQE32`、`_NO_MMAP`、`_SQE_MIXED`、`_CQE_MIXED` が加わり、大きさは
+    セットアップと同じく調べます。引数は、セットアップと同じくフラグも含めて書き戻します
+    （`EFAULT`）。`_NO_MMAP` のリングは、引数の `user_addr` のメモリーに移り、それもセットアップと
+    同じく調べます。
   - そのあと、リングのメモリーから読んだ先頭と末尾と、そのあいだのエントリーが移ります。
     各エントリーは、その番号が新しいキューで取る場所に入ります。収まらなければ（`EOVERFLOW`）、
     リングは今のキューのままです。捨てた数とあふれた数、両方のフラグの語も移り、

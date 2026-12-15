@@ -2783,13 +2783,26 @@ kernel.
   - The pages of a ring's rings and of its submission queue entries charge
     no RLIMIT_MEMLOCK, as on the test runners' kernel and Linux master
     (b59cabf9b4ac); Linux 7.0.14 charged them.
+  - With `IORING_SETUP_NO_MMAP`, they are the program's memory, at the
+    `user_addr` of the parameters' `cq_off` and `sq_off`
+    (`io_create_region`). Each address must be given (`EFAULT`), start a
+    page (`EINVAL`) and leave room for the queue below 2⁶⁴ (`EOVERFLOW`),
+    and the pages must be there to write (`EFAULT`). A setup that fails so
+    writes nothing to them; else only `struct io_rings` is cleared. The
+    ring keeps the pages whatever is mapped or unmapped there later, and
+    `mmap` of its descriptor shows neither queue (`ENOMEM`).
+  - With `IORING_SETUP_REGISTERED_FD_ONLY`, which needs `_NO_MMAP`
+    (`EINVAL`), setup makes no descriptor: it puts the ring in the first
+    free slot of the thread's registered rings and gives the slot
+    (`EBUSY` for none free).
   - `IORING_REGISTER_RESIZE_RINGS` takes one `struct io_uring_params`
     (`EINVAL`) for a ring with `IORING_SETUP_DEFER_TASKRUN` (`EINVAL`),
     read whole (`EFAULT`), with no flag but `IORING_SETUP_CQSIZE` and
     `_CLAMP` (`EINVAL`). The ring's `_NO_SQARRAY`, `_SQE128`, `_CQE32`,
-    `_SQE_MIXED` and `_CQE_MIXED` join them, and the sizes are checked as
-    setup checks them. The parameters go back as setup gives them, with
-    the flags (`EFAULT`).
+    `_NO_MMAP`, `_SQE_MIXED` and `_CQE_MIXED` join them, and the sizes are
+    checked as setup checks them. The parameters go back as setup gives
+    them, with the flags (`EFAULT`). A ring with `_NO_MMAP` moves to the
+    memory at their `user_addr`s, checked as at setup.
   - Then the heads and tails, read from the ring's memory, move over with
     the entries between them, each to the slot its index takes in the new
     queue; if they do not fit (`EOVERFLOW`), the ring keeps its queues. The

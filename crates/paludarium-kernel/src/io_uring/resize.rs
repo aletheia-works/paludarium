@@ -8,9 +8,9 @@ use paludarium_types::{Errno, GuestAddr};
 
 use super::{
     CQ_FLAGS, CQ_HEAD, CQ_OVERFLOW, CQ_TAIL, CQES, EOVERFLOW, Layout, Ring, SETUP_CLAMP,
-    SETUP_CQE_MIXED, SETUP_CQE32, SETUP_CQSIZE, SETUP_DEFER_TASKRUN, SETUP_NO_SQARRAY,
-    SETUP_SQE_MIXED, SETUP_SQE128, SQ_DROPPED, SQ_FLAGS, SQ_HEAD, SQ_TAIL, SQ_TASKRUN, cqe_bytes,
-    fill_params, put, sqe_bytes, u32_at,
+    SETUP_CQE_MIXED, SETUP_CQE32, SETUP_CQSIZE, SETUP_DEFER_TASKRUN, SETUP_NO_MMAP,
+    SETUP_NO_SQARRAY, SETUP_SQE_MIXED, SETUP_SQE128, SQ_DROPPED, SQ_FLAGS, SQ_HEAD, SQ_TAIL,
+    SQ_TASKRUN, cqe_bytes, fill_params, put, sqe_bytes, u32_at,
 };
 use crate::syscalls::Context;
 
@@ -18,10 +18,13 @@ pub(super) const REGISTER_RESIZE_RINGS: u64 = 33;
 
 /// The flags a resize takes (`RESIZE_FLAGS`).
 const RESIZE_FLAGS: u32 = SETUP_CQSIZE | SETUP_CLAMP;
-/// The ring's flags its new queues keep (`COPY_FLAGS`; `IORING_SETUP_NO_MMAP`
-/// is not implemented).
-const COPY_FLAGS: u32 =
-    SETUP_NO_SQARRAY | SETUP_SQE128 | SETUP_CQE32 | SETUP_CQE_MIXED | SETUP_SQE_MIXED;
+/// The ring's flags its new queues keep (`COPY_FLAGS`).
+const COPY_FLAGS: u32 = SETUP_NO_SQARRAY
+    | SETUP_SQE128
+    | SETUP_CQE32
+    | SETUP_NO_MMAP
+    | SETUP_CQE_MIXED
+    | SETUP_SQE_MIXED;
 /// `IORING_SQ_NEED_WAKEUP`.
 const SQ_NEED_WAKEUP: u32 = 1;
 
@@ -33,7 +36,11 @@ const SQ_NEED_WAKEUP: u32 = 1;
 ///
 /// - The parameters go back as setup gives them, with the flags joined
 ///   (`EFAULT`). The new queues charge no RLIMIT_MEMLOCK, as on the test
-///   runners' kernel and Linux master (b59cabf9b4ac).
+///   runners' kernel and Linux master (b59cabf9b4ac). Those of a ring with
+///   `IORING_SETUP_NO_MMAP` are the program's memory at the parameters'
+///   `user_addr`s, checked as setup checks them: the rings' before the
+///   parameters go back, with the new sizes written there, the entries'
+///   after. Nothing else there is cleared.
 /// - Then the queues' heads and tails, from the ring's memory, move over
 ///   with the entries between them, each to the slot its index takes in
 ///   the new queue, if they fit (`EOVERFLOW`, which keeps the old queues).
@@ -64,12 +71,15 @@ pub(super) fn resize_rings(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result
     let (sq_entries, cq_entries) = fill_params(flags, u32_at(&p, 0), u32_at(&p, 4))?;
     let layout = Layout::new(flags, sq_entries, cq_entries)?;
     put(&mut p, 8, flags);
+    let rings = layout.rings(c, &p)?;
+    layout.store_sizes(&rings);
     layout.fill_offsets(&mut p);
     // `copy_to_user`: what fits before a fault is written.
     if c.copy_out(arg, &p) < p.len() {
         return Err(Errno::EFAULT);
     }
-    let new = layout.queues(c)?;
+    let sqes = layout.sqes(c, &p)?;
+    let new = layout.queues(rings, sqes);
 
     let _submitting = ring.submitting();
     let _state = ring.state();

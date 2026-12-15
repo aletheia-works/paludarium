@@ -100,6 +100,12 @@ const SETUP_SQE128: u32 = 1 << 10;
 const SETUP_CQE32: u32 = 1 << 11;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+/// `IORING_SETUP_NO_MMAP`: the queues are the program's memory, at the
+/// `user_addr` of each queue's offsets.
+const SETUP_NO_MMAP: u32 = 1 << 14;
+/// `IORING_SETUP_REGISTERED_FD_ONLY`: the ring has no descriptor, only a
+/// slot among the thread's registered rings.
+const SETUP_REGISTERED_FD_ONLY: u32 = 1 << 15;
 const SETUP_NO_SQARRAY: u32 = 1 << 16;
 /// `IORING_SETUP_CQE_MIXED`: a completion is 16 bytes, or 32 bytes in two
 /// entries with `IORING_CQE_F_32`.
@@ -112,8 +118,8 @@ const SETUP_SQE_MIXED: u32 = 1 << 19;
 const SETUP_SQ_REWIND: u32 = 1 << 20;
 /// Every flag Linux 7.0 knows: `IORING_SETUP_IOPOLL` to `_SQ_REWIND`.
 const SETUP_KNOWN: u32 = (1 << 21) - 1;
-/// The flags implemented. `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ`,
-/// `NO_MMAP`, `REGISTERED_FD_ONLY` and `HYBRID_IOPOLL` are not.
+/// The flags implemented. `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ` and
+/// `HYBRID_IOPOLL` are not.
 const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_CLAMP
     | SETUP_R_DISABLED
@@ -127,7 +133,9 @@ const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_NO_SQARRAY
     | SETUP_CQE_MIXED
     | SETUP_SQE_MIXED
-    | SETUP_SQ_REWIND;
+    | SETUP_SQ_REWIND
+    | SETUP_NO_MMAP
+    | SETUP_REGISTERED_FD_ONLY;
 /// The features Linux 7.0 reports, `IORING_FEAT_SINGLE_MMAP` to
 /// `_NO_IOWAIT`. Master's `_REGBUF_TYPES` comes with
 /// `IORING_RSRC_UPDATE_EXTENDED`, which the differential tests' runners
@@ -445,10 +453,9 @@ impl PageSource for RingPages {
 struct Queues {
     sq_entries: u32,
     cq_entries: u32,
-    rings: SharedPages,
+    rings: RingMemory,
     sq_array: Option<u64>,
-    sqes: SharedPages,
-    sqes_len: u64,
+    sqes: RingMemory,
 }
 
 /// A ring and what the kernel keeps of it.
@@ -828,13 +835,34 @@ struct BufferRing {
     pages: u64,
 }
 
-/// Where a ring of buffers is: pages the kernel gave, of a size
-/// (`IOU_PBUF_RING_MMAP`), or the program's pages, which the ring pinned
-/// as it was registered (`io_region_pin_pages`) and uses whatever is
+/// Where a ring's queue, or a ring of buffers, is: pages the kernel gave,
+/// of a size (a ring of buffers' with `IOU_PBUF_RING_MMAP`), or the
+/// program's pages (a queue's with `IORING_SETUP_NO_MMAP`), which the ring
+/// pinned as it took them (`io_region_pin_pages`) and uses whatever is
 /// mapped there later, unmapped too.
 enum RingMemory {
     Kernel(SharedPages, u64),
     User(Pinned),
+}
+
+impl RingMemory {
+    fn load(&self, at: u64, bytes: &mut [u8]) {
+        match self {
+            RingMemory::Kernel(pages, _) => pages.load(at, bytes),
+            RingMemory::User(pinned) => pinned.read(at as usize, bytes),
+        }
+    }
+
+    fn store(&self, at: u64, bytes: &[u8]) {
+        match self {
+            RingMemory::Kernel(pages, _) => pages.store(at, bytes),
+            RingMemory::User(pinned) => pinned.write(at as usize, bytes),
+        }
+    }
+
+    fn store_u32(&self, at: u64, value: u32) {
+        self.store(at, &value.to_le_bytes());
+    }
 }
 
 impl Drop for BufferRing {
@@ -847,18 +875,12 @@ impl Drop for BufferRing {
 
 impl BufferRing {
     fn load(&self, _c: &Context<'_>, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
-        match &self.memory {
-            RingMemory::Kernel(pages, _) => pages.load(at, bytes),
-            RingMemory::User(pinned) => pinned.read(at as usize, bytes),
-        }
+        self.memory.load(at, bytes);
         Ok(())
     }
 
     fn store(&self, _c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
-        match &self.memory {
-            RingMemory::Kernel(pages, _) => pages.store(at, bytes),
-            RingMemory::User(pinned) => pinned.write(at as usize, bytes),
-        }
+        self.memory.store(at, bytes);
         Ok(())
     }
 
@@ -1301,7 +1323,7 @@ impl Queues {
     }
 
     fn store_u32(&self, at: u64, value: u32) {
-        self.rings.store(at, &value.to_le_bytes());
+        self.rings.store_u32(at, value);
     }
 }
 
@@ -4508,14 +4530,7 @@ fn register_ring_fds(c: &Context<'_>, ring: &Ring, arg: u64, count: u32) -> Resu
             if !is_ring(&d) {
                 return Err(EOPNOTSUPP);
             }
-            let slot = {
-                let mut task = c.inbox.task_work();
-                let slot = (start..end)
-                    .find(|&slot| task.rings[slot as usize].is_none())
-                    .ok_or(EBUSY)?;
-                task.rings[slot as usize] = Some(d.file);
-                slot
-            };
+            let slot = add_registered(c, d.file, start, end)?;
             // The whole update goes back with the slot as its offset, by
             // `copy_to_user`: what fits before a fault is written.
             update[..4].copy_from_slice(&slot.to_le_bytes());
@@ -4626,6 +4641,10 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
     if flags & SETUP_SQ_REWIND != 0 && flags & SETUP_NO_SQARRAY == 0 {
         return Err(Errno::EINVAL);
     }
+    // Queues of the kernel's could not be mapped without a descriptor.
+    if flags & SETUP_REGISTERED_FD_ONLY != 0 && flags & SETUP_NO_MMAP == 0 {
+        return Err(Errno::EINVAL);
+    }
     if flags & SETUP_COOP_TASKRUN == 0
         && flags & SETUP_TASKRUN_FLAG != 0
         && flags & SETUP_DEFER_TASKRUN == 0
@@ -4642,7 +4661,13 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         return Err(Errno::EINVAL);
     }
     let layout = Layout::new(flags, sq_entries, cq_entries)?;
-    let queues = layout.queues(c)?;
+    // `io_allocate_scq_urings`. Of the program's memory only
+    // `struct io_rings` before the completions is cleared.
+    let rings = layout.rings(c, &p)?;
+    let sqes = layout.sqes(c, &p)?;
+    rings.store(0, &[0; CQES as usize]);
+    layout.store_sizes(&rings);
+    let queues = layout.queues(rings, sqes);
     let ring = Ring {
         status: Default::default(),
         stat: crate::files::own_anonymous_inode(&c.process.credentials),
@@ -4704,7 +4729,26 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         .push(Arc::downgrade(&file));
     // `io_uring_create` gives its thread a context, then a descriptor.
     give_context(c, downcast(&file)?);
+    if flags & SETUP_REGISTERED_FD_ONLY != 0 {
+        return add_registered(c, file, 0, RINGFD_REG_MAX);
+    }
     c.files.install(file, true, c.group.nofile())
+}
+
+/// `io_ring_add_registered_file`: puts `file` in the first free slot of the
+/// thread's registered rings from `start` to `end` (`EBUSY` for none).
+fn add_registered(
+    c: &Context<'_>,
+    file: Arc<dyn FileHandle>,
+    start: u32,
+    end: u32,
+) -> Result<u32, Errno> {
+    let mut task = c.inbox.task_work();
+    let slot = (start..end)
+        .find(|&slot| task.rings[slot as usize].is_none())
+        .ok_or(EBUSY)?;
+    task.rings[slot as usize] = Some(file);
+    Ok(slot)
 }
 
 /// `io_uring_fill_params`: the submission queue's entries, `entries` (1,
@@ -4748,8 +4792,14 @@ fn fill_params(flags: u32, entries: u32, cq: u32) -> Result<(u32, u32), Errno> {
     Ok((sq_entries, cq_entries))
 }
 
-/// Where a ring's queues are (`rings_size`).
+/// Where `struct io_uring_params` has the `user_addr` of its
+/// `struct io_sqring_offsets` and of its `struct io_cqring_offsets`.
+const SQ_USER_ADDR: usize = 72;
+const CQ_USER_ADDR: usize = 112;
+
+/// Where a ring's queues are (`rings_size`), of its flags.
 struct Layout {
+    flags: u32,
     sq_entries: u32,
     cq_entries: u32,
     sq_array: Option<u64>,
@@ -4774,6 +4824,7 @@ impl Layout {
             .next_multiple_of(64);
         let sq_array = (flags & SETUP_NO_SQARRAY == 0).then_some(cqes_end);
         Ok(Self {
+            flags,
             sq_entries,
             cq_entries,
             sq_array,
@@ -4782,28 +4833,67 @@ impl Layout {
         })
     }
 
-    /// The queues' zeroed pages, with their sizes in `struct io_rings`.
-    fn queues(&self, c: &Context<'_>) -> Result<Queues, Errno> {
-        let queues = Queues {
+    /// The memory of `struct io_rings` and the submission queue's array,
+    /// with `IORING_SETUP_NO_MMAP` the program's at the `user_addr` of the
+    /// parameters' `struct io_cqring_offsets`.
+    fn rings(&self, c: &Context<'_>, p: &[u8; 120]) -> Result<RingMemory, Errno> {
+        self.memory(c, self.rings_len, u64_at(p, CQ_USER_ADDR))
+    }
+
+    /// The memory of the submission queue entries, with
+    /// `IORING_SETUP_NO_MMAP` the program's at the `user_addr` of the
+    /// parameters' `struct io_sqring_offsets`.
+    fn sqes(&self, c: &Context<'_>, p: &[u8; 120]) -> Result<RingMemory, Errno> {
+        self.memory(c, self.sqes_len, u64_at(p, SQ_USER_ADDR))
+    }
+
+    /// `io_create_region` for a queue of `len` bytes: the kernel's zeroed
+    /// pages, or the program's at `user_addr`, which must be given
+    /// (`EFAULT`) and a whole page's (`EINVAL`), end below 2⁶⁴
+    /// (`EOVERFLOW`), and can be pinned for writing (`EFAULT`).
+    fn memory(&self, c: &Context<'_>, len: u64, user_addr: u64) -> Result<RingMemory, Errno> {
+        let size = len.next_multiple_of(4096);
+        if self.flags & SETUP_NO_MMAP == 0 {
+            return Ok(RingMemory::Kernel(ring_pages(c, size)?, size));
+        }
+        if user_addr == 0 {
+            return Err(Errno::EFAULT);
+        }
+        if !user_addr.is_multiple_of(4096) {
+            return Err(Errno::EINVAL);
+        }
+        if user_addr.checked_add(size).is_none() {
+            return Err(EOVERFLOW);
+        }
+        Ok(RingMemory::User(
+            c.mem.pin(GuestAddr(user_addr), size as usize)?,
+        ))
+    }
+
+    /// Writes the queues' sizes in `struct io_rings`.
+    fn store_sizes(&self, rings: &RingMemory) {
+        rings.store_u32(SQ_RING_MASK, self.sq_entries - 1);
+        rings.store_u32(CQ_RING_MASK, self.cq_entries - 1);
+        rings.store_u32(SQ_RING_ENTRIES, self.sq_entries);
+        rings.store_u32(CQ_RING_ENTRIES, self.cq_entries);
+    }
+
+    /// The queues in `rings` and `sqes`.
+    fn queues(&self, rings: RingMemory, sqes: RingMemory) -> Queues {
+        Queues {
             sq_entries: self.sq_entries,
             cq_entries: self.cq_entries,
-            rings: ring_pages(c, self.rings_len)?,
+            rings,
             sq_array: self.sq_array,
-            sqes: ring_pages(c, self.sqes_len)?,
-            sqes_len: self.sqes_len,
-        };
-        queues.store_u32(SQ_RING_MASK, self.sq_entries - 1);
-        queues.store_u32(CQ_RING_MASK, self.cq_entries - 1);
-        queues.store_u32(SQ_RING_ENTRIES, self.sq_entries);
-        queues.store_u32(CQ_RING_ENTRIES, self.cq_entries);
-        Ok(queues)
+            sqes,
+        }
     }
 
     /// Writes the sizes and the offsets into `struct io_uring_params`, as
     /// `io_prepare_config` gives them: the offsets of
     /// `struct io_sqring_offsets` from byte 40, the array's only with one,
-    /// and of `struct io_cqring_offsets` from byte 80, with no
-    /// `user_addr`.
+    /// and of `struct io_cqring_offsets` from byte 80. Their `user_addr`s
+    /// stay only with `IORING_SETUP_NO_MMAP`.
     fn fill_offsets(&self, p: &mut [u8; 120]) {
         put(p, 0, self.sq_entries);
         put(p, 4, self.cq_entries);
@@ -4822,7 +4912,6 @@ impl Layout {
             put(p, 64, array as u32);
         }
         put(p, 68, 0);
-        p[72..80].fill(0);
         let cq_off = [
             CQ_HEAD,
             CQ_TAIL,
@@ -4836,7 +4925,10 @@ impl Layout {
             put(p, 80 + 4 * i, *off as u32);
         }
         put(p, 108, 0);
-        p[112..120].fill(0);
+        if self.flags & SETUP_NO_MMAP == 0 {
+            p[SQ_USER_ADDR..SQ_USER_ADDR + 8].fill(0);
+            p[CQ_USER_ADDR..CQ_USER_ADDR + 8].fill(0);
+        }
     }
 }
 
@@ -6177,11 +6269,14 @@ pub(crate) fn region(
         return Some(Err(Errno::EINVAL));
     }
     let (pages, whole) = match offset & OFF_MMAP_MASK {
-        0 | OFF_CQ_RING => (ring.queues().rings.clone(), None),
-        OFF_SQES => {
-            let queues = ring.queues();
-            (queues.sqes.clone(), Some(queues.sqes_len))
-        }
+        0 | OFF_CQ_RING => match &ring.queues().rings {
+            RingMemory::Kernel(pages, _) => (pages.clone(), None),
+            RingMemory::User(_) => return Some(Err(Errno::ENOMEM)),
+        },
+        OFF_SQES => match &ring.queues().sqes {
+            RingMemory::Kernel(pages, size) => (pages.clone(), Some(*size)),
+            RingMemory::User(_) => return Some(Err(Errno::ENOMEM)),
+        },
         OFF_PBUF_RING => {
             // The ID is an `unsigned int` there.
             let id = ((offset & !OFF_MMAP_MASK) >> OFF_PBUF_SHIFT) as u32;

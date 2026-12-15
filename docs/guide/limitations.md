@@ -1199,8 +1199,8 @@ verified.
   sleeps in `nanosleep` completes as the sleep ends, where Linux's timer
   completes it then. A ring polled by a request of its own stays until
   that request ends. The setup flags
-  `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ`,
-  `_NO_MMAP`, `_REGISTERED_FD_ONLY` and `_HYBRID_IOPOLL`
+  `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ` and
+  `_HYBRID_IOPOLL`
   give `EINVAL`, and `io_uring_register` has only `IORING_REGISTER_PROBE`,
   `IORING_REGISTER_BUFFERS`, `IORING_UNREGISTER_BUFFERS`,
   `IORING_REGISTER_BUFFERS2`, `IORING_REGISTER_BUFFERS_UPDATE`,

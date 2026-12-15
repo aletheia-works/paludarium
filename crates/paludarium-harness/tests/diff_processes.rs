@@ -1429,6 +1429,7 @@ mod linux {
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_napi => ("uring-napi", "uring-napi"),
+        uring_no_mmap => ("uring-no-mmap", "uring-no-mmap"),
         uring_pbuf_pin => ("uring-pbuf-pin", "uring-pbuf-pin"),
         uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),

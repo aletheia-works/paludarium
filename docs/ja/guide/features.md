@@ -6115,7 +6115,13 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `BPF_PROG_GET_FD_BY_ID` はプログラムの新しい close-on-exec のディスクリプタを読み書きで開きます
   （どのプログラムの ID でもなければ `ENOENT`）。こちらは `open_flags` を取らないので、`prog_id` より
   後ろのバイトは `EINVAL` です。どちらも、その確認のあとで `CAP_SYS_ADMIN` が要ります（`EPERM`）。
-  マップが取るメモリは、x86-64 のテストのマシンのカーネル（Ubuntu の Linux 7.0）が x86-64 で
+  `BPF_OBJ_GET_INFO_BY_FD` は、JIT のないカーネルと同じくプログラムの `struct bpf_prog_info` を
+  返します。型、ID、tag、名前、ライセンス、ロードした人とロードした時刻、`nr_map_ids` が求める数までの
+  マップの ID（`BPF_PROG_BIND_MAP` で足したものは最後）、verifier がたどった命令の数、Linux の
+  レコードの大きさ、そして関数一つと tag 一つで、tag は求められれば `prog_tags` に書きます。
+  `attach_btf_id` より後ろの 0 でないバイトは、master とテストのマシンのカーネルと同じく `E2BIG` で、
+  Linux と違うレコードの大きさは `EINVAL` です。`CAP_BPF` がなければ、書き出せるものの長さと数は
+  0 です。マップが取るメモリは、x86-64 のテストのマシンのカーネル（Ubuntu の Linux 7.0）が x86-64 で
   与えるものです。配列は 312 バイトのヘッダーと、8 バイトに切り上げたすべての値です（マップできる
   ものはそれぞれをページに揃えます）。ハッシュは
   896 バイトのヘッダー、バケット一つに 16 バイト（`max_entries` を 2 のべき乗に切り上げた数。

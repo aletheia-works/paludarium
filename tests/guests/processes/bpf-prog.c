@@ -40,8 +40,10 @@
    descriptor closes and after the program's does (and as nobody); and a
    program by its ID (BPF_PROG_GET_NEXT_ID, BPF_PROG_GET_FD_BY_ID), their
    errors, and whether it is found after one descriptor closes and after
-   the last does (and as nobody). Rows of refusals whose log 7.0 and
-   master print differently give the errno alone.
+   the last does (and as nobody); and a program's BPF_OBJ_GET_INFO_BY_FD,
+   but for what a kernel with a JIT gives otherwise, with its maps' IDs,
+   its checks and what it gives nobody. Rows of refusals whose log 7.0
+   and master print differently give the errno alone.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -944,6 +946,94 @@ static int case_maps(void) {
         long gone = bpf(13, by_id, sizeof by_id);
         say("program by ID after the last descriptor closes: %s", gone >= 0 ? "found" : strerror((int)-gone));
         if (gone >= 0) close((int)gone);
+    }
+    /* BPF_OBJ_GET_INFO_BY_FD of a program (struct bpf_prog_info, 232
+       bytes). The test machines compile programs and give the
+       instructions back, which the emulator does not: the rows leave out
+       jited_prog_len, xlated_prog_len and the kernel's addresses, and
+       give what a single-function program has on either. */
+    {
+#define INFO_U32(at) (*(uint32_t *)(info + (at)))
+#define INFO_U64(at) (*(uint64_t *)(info + (at)))
+        int used = map(2, 4, 8, 1, 0);
+        int bound = map(2, 4, 8, 1, 0);
+        uint32_t used_info[32] = {0}, bound_info[32] = {0};
+        uint64_t get_used[2] = {(uint32_t)used | (uint64_t)sizeof used_info << 32, (uintptr_t)used_info};
+        uint64_t get_bound[2] = {(uint32_t)bound | (uint64_t)sizeof bound_info << 32, (uintptr_t)bound_info};
+        long got = bpf(15, get_used, sizeof get_used) | bpf(15, get_bound, sizeof get_bound);
+        struct insn insns[] = {LD_MAP(1, used), MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(insns, COUNT(insns));
+        p.log_level = 0;
+        p.log_buf = 0;
+        p.log_size = 0;
+        memcpy(p.prog_name, "named", 6);
+        int prog = (int)bpf(5, &p, sizeof p);
+        uint32_t b[3] = {(uint32_t)prog, (uint32_t)bound, 0};
+        say("program with two maps %d", got == 0 && prog > 0 && bpf(35, b, sizeof b) == 0);
+        _Alignas(8) unsigned char info[256];
+        uint32_t ids[4];
+        unsigned char tags[2][8];
+        /* The caller asks for the maps' IDs and the tags, and gives an
+           nr_jited_ksyms with no array for it. */
+#define ASK()                                                                                     \
+    do {                                                                                          \
+        memset(info, 0, sizeof info);                                                             \
+        memset(ids, 0, sizeof ids);                                                               \
+        memset(tags, 0, sizeof tags);                                                             \
+        INFO_U32(52) = 4;                                                                         \
+        INFO_U64(56) = (uintptr_t)ids;                                                            \
+        INFO_U32(180) = 2;                                                                        \
+        INFO_U64(184) = (uintptr_t)tags;                                                          \
+    } while (0)
+        uint64_t get[2] = {(uint32_t)prog | (uint64_t)232 << 32, (uintptr_t)info};
+        ASK();
+        long r = bpf(15, get, sizeof get);
+        say("program info: %ld, length %u", r, (unsigned)(get[0] >> 32));
+        say("  type %u, the ID its fdinfo names %d, name %s, gpl %u, created by %u", INFO_U32(0),
+            INFO_U32(4) == prog_id(prog), (char *)info + 64, INFO_U32(84) & 1, INFO_U32(48));
+        say("  tag %02x%02x%02x%02x%02x%02x%02x%02x, as prog_tags %u gives it %d", info[8], info[9], info[10],
+            info[11], info[12], info[13], info[14], info[15], INFO_U32(180), !memcmp(tags[0], info + 8, 8));
+        say("  maps %u: the used one first %d, the bound one next %d, nothing past them %d", INFO_U32(52),
+            ids[0] == used_info[1], ids[1] == bound_info[1], ids[2] == 0);
+        say("  record sizes %u %u %u, verified %u, loaded at a time %d", INFO_U32(132), INFO_U32(172),
+            INFO_U32(176), INFO_U32(216), INFO_U64(40) != 0);
+        say("  runs %llu, run time %llu, recursion misses %llu, func and line info %u %u %u",
+            (unsigned long long)INFO_U64(200), (unsigned long long)INFO_U64(192),
+            (unsigned long long)INFO_U64(208), INFO_U32(144), INFO_U32(148), INFO_U32(168));
+        ASK();
+        INFO_U32(52) = 1;
+        bpf(15, get, sizeof get);
+        say("one map ID asked for: count %u, second written %d", INFO_U32(52), ids[1] != 0);
+        ASK();
+        get[0] = (uint32_t)prog | (uint64_t)8 << 32;
+        r = bpf(15, get, sizeof get);
+        say("program info of 8 bytes: %ld, length %u, map count untouched %d", r, (unsigned)(get[0] >> 32),
+            INFO_U32(52) == 4);
+        ASK();
+        info[228] = 1;
+        get[0] = (uint32_t)prog | (uint64_t)232 << 32;
+        say("a byte past attach_btf_id: %ld", bpf(15, get, sizeof get));
+        ASK();
+        INFO_U32(132) = 4;
+        say("a func_info record size of 4: %ld", bpf(15, get, sizeof get));
+        pid_t child = fork();
+        if (child == 0) {
+            if (setgid(65534) || setuid(65534)) _exit(1);
+            ASK();
+            r = bpf(15, get, sizeof get);
+            say("program info as nobody: %ld, ksyms %u, func lens %u, tags asked %u, written %d", r,
+                INFO_U32(104), INFO_U32(108), INFO_U32(180), tags[0][0] | tags[0][1]);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+#undef ASK
+#undef INFO_U64
+#undef INFO_U32
+        close(prog);
+        close(bound);
+        close(used);
     }
 #undef VERDICT
 #undef VALUE_AT

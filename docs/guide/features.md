@@ -7257,9 +7257,18 @@ kernel.
   `BPF_MAP_GET_NEXT_ID` does, and `BPF_PROG_GET_FD_BY_ID` a new
   close-on-exec descriptor of a program, read and write (`ENOENT` for an
   ID no program has), which takes no `open_flags`: a byte past `prog_id`
-  is `EINVAL`. Both need `CAP_SYS_ADMIN` (`EPERM`) after that check. A map
-  takes the memory the x86-64 test machines' kernel, Ubuntu's Linux 7.0,
-  gives it on x86-64: an array its 312-byte header and
+  is `EINVAL`. Both need `CAP_SYS_ADMIN` (`EPERM`) after that check.
+  `BPF_OBJ_GET_INFO_BY_FD` gives a program's `struct bpf_prog_info` as a
+  kernel without a JIT does: its type, ID, tag, name, licence, loader and
+  load time, the IDs of its maps as many as `nr_map_ids` asks for (those
+  `BPF_PROG_BIND_MAP` added last), the instructions the verifier went
+  through, Linux's record sizes, and one function with one tag, which
+  `prog_tags` gets if asked. Bytes past `attach_btf_id` that are not 0 are
+  `E2BIG`, as master and the test machines' kernel check, and a record
+  size other than Linux's `EINVAL`; without `CAP_BPF` the lengths and
+  counts of what could be dumped are 0. A map takes the memory the x86-64
+  test machines' kernel, Ubuntu's Linux 7.0, gives it on x86-64: an array
+  its 312-byte header and
   every value rounded up to 8 bytes (a mappable one each page-aligned), a
   hash its 896-byte header, 16 bytes a bucket (as many as `max_entries`
   rounded up to a power of two; more than 2^31 entries, or buckets past

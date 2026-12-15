@@ -415,6 +415,11 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         verified: verified.processed,
         gpl,
         name,
+        uid: c.process.credentials.uid,
+        load_time: c
+            .host
+            .clock(paludarium_host::ClockId::Boottime)
+            .unwrap_or(0),
         insns,
         maps,
         bound: Mutex::new(Vec::new()),
@@ -724,12 +729,14 @@ pub(crate) struct Program {
     len: usize,
     /// `aux->verified_insns`.
     verified: u32,
-    /// `gpl_compatible`, for the helpers that need it.
-    #[allow(dead_code)]
+    /// `gpl_compatible`.
     gpl: bool,
     /// `aux->name`.
-    #[allow(dead_code)]
     name: [u8; 16],
+    /// The loader's real user ID (`aux->user`), as the kernel counts it.
+    uid: u32,
+    /// The boot-time clock as it was loaded (`aux->load_time`), in ns.
+    load_time: u64,
     /// The instructions, for the interpreter.
     insns: Vec<Insn>,
     /// `aux->used_maps`, which the program keeps while it is there.
@@ -1093,6 +1100,116 @@ pub(crate) struct ProgFile {
 
 fn of(file: &Arc<dyn FileHandle>) -> Option<&ProgFile> {
     file.as_any()?.downcast_ref::<ProgFile>()
+}
+
+/// The program of `file`, if it is a program's.
+pub(crate) fn of_file(file: &Arc<dyn FileHandle>) -> Option<Arc<Program>> {
+    of(file).map(|p| Arc::clone(&p.program))
+}
+
+/// `BPF_OBJ_GET_INFO_BY_FD` of a program, as Linux's
+/// `bpf_prog_get_info_by_fd` of a kernel without a JIT: bytes past
+/// `attach_btf_id` that are not 0 are `E2BIG` (master's check, which the
+/// test machines' kernel has too; 7.0 checks from the end of the
+/// structure), the caller's structure is read in up to the length, and the
+/// program's fields go back over it.
+///
+/// - The maps' IDs fill as many of `map_ids` as `nr_map_ids` asks for, in
+///   the order the program took them, those `BPF_PROG_BIND_MAP` added
+///   last; `nr_map_ids` becomes how many there are.
+/// - A record size that is not 0 or Linux's (`func_info_rec_size`,
+///   `line_info_rec_size`, `jited_line_info_rec_size`) is `EINVAL`, after
+///   the maps' IDs are written (`set_info_rec_size`).
+/// - The run counts are 0, as statistics are never on here.
+/// - Without `CAP_BPF` the lengths and counts of what is dumped are 0 and
+///   nothing after them is touched. With it, the program is one function
+///   that was not compiled: `jited_prog_len` 0, one kernel symbol, one
+///   function length and one tag, written to `prog_tags` if asked for.
+///   The symbol's address and the function's length are not given:
+///   `jited_ksyms` and `jited_func_lens` become 0, as for a caller who may
+///   not see kernel addresses. The instructions as the verifier left them
+///   are not given either: `xlated_prog_len` is 0.
+pub(crate) fn info(
+    c: &mut Context<'_>,
+    program: &Program,
+    attr: &[u8],
+    at: u64,
+) -> Result<u64, Errno> {
+    use crate::bpf::{copy_partly, half, word, write};
+    /// `offsetofend(struct bpf_prog_info, attach_btf_id)`, and its size.
+    const KNOWN: usize = 228;
+    const SIZE: usize = 232;
+    let (len, uinfo) = (half(attr, 4) as usize, word(attr, 8));
+    crate::bpf::tail_zero(c, uinfo, KNOWN, len)?;
+    let len = len.min(SIZE);
+    let mut info = [0u8; SIZE];
+    c.mem
+        .read(GuestAddr(uinfo), &mut info[..len])
+        .map_err(|_| Errno::EFAULT)?;
+    let put32 = |info: &mut [u8; SIZE], at: usize, v: u32| {
+        info[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put64 = |info: &mut [u8; SIZE], at: usize, v: u64| {
+        info[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put32(&mut info, 0, program.kind);
+    put32(&mut info, 4, program.id);
+    info[8..16].copy_from_slice(&program.tag);
+    put64(&mut info, 40, program.load_time);
+    put32(&mut info, 48, c.shown_uid(program.uid));
+    info[64..80].copy_from_slice(&program.name);
+    // gpl_compatible is the low bit of a word; the rest is the caller's.
+    info[84] = info[84] & !1 | u8::from(program.gpl);
+    let ids: Vec<u32> = program
+        .maps
+        .iter()
+        .chain(lock(&program.bound).iter())
+        .map(|m| m.id())
+        .collect();
+    let asked = half(&info, 52) as usize;
+    put32(&mut info, 52, ids.len() as u32);
+    let to = word(&info, 56);
+    for (n, id) in ids.iter().take(asked).enumerate() {
+        write(c, to.wrapping_add(4 * n as u64), &id.to_le_bytes())?;
+    }
+    // set_info_rec_size: bpf_func_info, bpf_line_info and a jited line's
+    // address.
+    for (count, size, linux) in [(144, 132, 8), (148, 172, 16), (168, 176, 8)] {
+        let (n, given) = (half(&info, count), half(&info, size));
+        if (n != 0 || given != 0) && given != linux {
+            return Err(Errno::EINVAL);
+        }
+        put32(&mut info, size, linux);
+    }
+    info[192..216].fill(0);
+    put32(&mut info, 216, program.verified);
+    if !capable(c, CAP_BPF) {
+        for at in [16, 20, 104, 108, 144, 148, 168] {
+            put32(&mut info, at, 0);
+        }
+    } else {
+        put32(&mut info, 16, 0);
+        put32(&mut info, 20, 0);
+        // nr_jited_ksyms, then nr_jited_func_lens, each with its array.
+        for (count, array) in [(104, 112), (108, 120)] {
+            if half(&info, count) != 0 {
+                put64(&mut info, array, 0);
+            }
+            put32(&mut info, count, 1);
+        }
+        put32(&mut info, 224, 0);
+        for at in [144, 148, 168] {
+            put32(&mut info, at, 0);
+        }
+        let asked = half(&info, 180);
+        put32(&mut info, 180, 1);
+        if asked != 0 {
+            copy_partly(c, word(&info, 184), &program.tag)?;
+        }
+    }
+    copy_partly(c, uinfo, &info[..len])?;
+    write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
+    Ok(0)
 }
 
 /// What `/proc/self/fdinfo` adds for a program, as Linux's

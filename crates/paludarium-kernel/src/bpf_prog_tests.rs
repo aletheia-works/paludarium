@@ -1803,3 +1803,114 @@ fn a_program_is_found_by_its_id_while_it_is_there() {
     assert_eq!(by_id(&mut e, b), -1);
     assert_eq!(next_id(&mut e, 0x7fff_ffff), Err(-22));
 }
+
+#[test]
+fn a_programs_information_is_what_linux_gives_without_a_jit() {
+    const OBJ_GET_INFO_BY_FD: u64 = 15;
+    const PROG_BIND_MAP: u64 = 35;
+    // struct bpf_prog_info: its size, and the end of attach_btf_id.
+    const SIZE: u32 = 232;
+    const KNOWN: u64 = 228;
+    let mut e = Env::new();
+    let info = |e: &mut Env, fd: i64, len: u32| {
+        let mut a = [0u8; 16];
+        a[0..4].copy_from_slice(&(fd as u32).to_le_bytes());
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a[8..16].copy_from_slice(&OUT.to_le_bytes());
+        e.put(ATTR, &a);
+        e.call(BPF, [OBJ_GET_INFO_BY_FD, ATTR, 16, 0, 0, 0])
+    };
+    let half = |e: &Env, at: u64| e.word(OUT + at);
+    let map_id = |e: &mut Env, fd: i64| {
+        e.put(OUT, &[0; SIZE as usize]);
+        assert_eq!(info(e, fd, 8), 0);
+        e.word(OUT + 4)
+    };
+    let used = e.map(2, 4, 8, 1, 0);
+    let bound = e.map(2, 4, 8, 1, 0);
+    let (used_id, bound_id) = (map_id(&mut e, used), map_id(&mut e, bound));
+    let mut p = ProgAttr::new(4);
+    p.prog_name[..5].copy_from_slice(b"named");
+    let insns = [
+        i(0x18, 1, 1, 0, used as i32),
+        i(0, 0, 0, 0, 0),
+        mov(0, 0),
+        exit(),
+    ];
+    let prog = e.load_with(&insns, &p);
+    assert!(prog >= 0, "{prog}");
+    let mut b = [0u8; 12];
+    b[0..4].copy_from_slice(&(prog as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&(bound as u32).to_le_bytes());
+    e.put(ATTR, &b);
+    assert_eq!(e.call(BPF, [PROG_BIND_MAP, ATTR, 12, 0, 0, 0]), 0);
+    // The caller's own fields: two map IDs asked for, and a prog_tags of
+    // one.
+    let ask = |e: &mut Env| {
+        e.put(OUT, &[0; SIZE as usize]);
+        e.put(OUT + 52, &2u32.to_le_bytes());
+        e.put(OUT + 56, &ARG.to_le_bytes());
+        e.put(OUT + 180, &1u32.to_le_bytes());
+        e.put(OUT + 184, &IN.to_le_bytes());
+        e.put(ARG, &[0; 8]);
+        e.put(IN, &[0; 8]);
+    };
+    ask(&mut e);
+    assert_eq!(info(&mut e, prog, SIZE), 0);
+    assert_eq!(e.word(ATTR + 4), SIZE);
+    assert_eq!(half(&e, 0), PROG_SOCKET_FILTER);
+    let id = half(&e, 4);
+    assert!(id > 0);
+    let tag = e.get(OUT + 8, 8);
+    assert_eq!(e.get(IN, 8), tag);
+    assert_ne!(tag, [0; 8]);
+    // No JIT and no instructions given back: both lengths 0, one
+    // function.
+    assert_eq!((half(&e, 16), half(&e, 20)), (0, 0));
+    assert_eq!(half(&e, 48), 0, "created_by_uid");
+    assert_eq!(half(&e, 52), 2);
+    assert_eq!((e.word(ARG), e.word(ARG + 4)), (used_id, bound_id));
+    assert_eq!(&e.get(OUT + 64, 16)[..6], b"named\0");
+    assert_eq!(half(&e, 84) & 1, 1, "gpl_compatible");
+    assert_eq!((half(&e, 104), half(&e, 108)), (1, 1));
+    // bpf_func_info, bpf_line_info and a jited line's sizes.
+    assert_eq!((half(&e, 132), half(&e, 172), half(&e, 176)), (8, 16, 8));
+    assert_eq!(half(&e, 180), 1);
+    // The verifier counts the two-slot map load once.
+    assert_eq!(half(&e, 216), 3, "verified_insns");
+    // One map ID asked for: one written, both counted.
+    ask(&mut e);
+    e.put(OUT + 52, &1u32.to_le_bytes());
+    assert_eq!(info(&mut e, prog, SIZE), 0);
+    assert_eq!(
+        (half(&e, 52), e.word(ARG), e.word(ARG + 4)),
+        (2, used_id, 0)
+    );
+    // A shorter structure is written to its length.
+    ask(&mut e);
+    assert_eq!(info(&mut e, prog, 8), 0);
+    assert_eq!((e.word(ATTR + 4), half(&e, 4), half(&e, 52)), (8, id, 2));
+    // Past attach_btf_id, the caller's bytes must be 0 (E2BIG), as far as
+    // it says; the padding after it too, as master and the test machines
+    // check.
+    ask(&mut e);
+    e.put(OUT + KNOWN, &[1]);
+    assert_eq!(info(&mut e, prog, SIZE), -7);
+    ask(&mut e);
+    e.put(OUT + 300, &[1]);
+    assert_eq!(info(&mut e, prog, 301), -7);
+    assert_eq!(info(&mut e, prog, 300), 0);
+    assert_eq!(e.word(ATTR + 4), SIZE);
+    // A record size other than Linux's is EINVAL.
+    ask(&mut e);
+    e.put(OUT + 132, &4u32.to_le_bytes());
+    assert_eq!(info(&mut e, prog, SIZE), -22);
+    // Without CAP_BPF, the lengths and counts of what is dumped are 0, and
+    // what comes after them is the caller's.
+    e.t.state.credentials.effective = 0;
+    ask(&mut e);
+    assert_eq!(info(&mut e, prog, SIZE), 0);
+    assert_eq!((half(&e, 104), half(&e, 108), half(&e, 180)), (0, 0, 1));
+    assert_eq!(e.get(IN, 8), [0; 8]);
+    assert_eq!((half(&e, 4), half(&e, 52)), (id, 2));
+}

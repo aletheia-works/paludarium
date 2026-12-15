@@ -945,6 +945,15 @@ verified.
   (`BPF_BTF_GET_NEXT_ID`, `BPF_LINK_GET_FD_BY_ID` and the rest), tokens,
   iterators and statistics are `ENOSYS`, as each command Linux has that is
   not here; a number Linux has no command for is `EINVAL`, as there.
+  A program's `BPF_OBJ_GET_INFO_BY_FD` is that of a kernel without a JIT,
+  where the test machines compile programs: `jited_prog_len` is 0, every
+  program is one function (one kernel symbol, function length and tag,
+  where the test machines count each function of a program with calls),
+  and `jited_ksyms` and `jited_func_lens` become 0 when asked for, as for
+  a caller who may not see kernel addresses. The instructions as the
+  verifier left them are not given: `xlated_prog_len` is 0, where Linux
+  gives their length and, to a caller who may see them, the instructions.
+  The run counts are 0, as statistics are never on.
   `BPF_OBJ_PIN` pins maps alone: a program's descriptor is `EINVAL`, as
   for no object. A BPF file system's extended attributes follow Linux
   master, which has had `trusted.` and `security.` ones since 7.2

@@ -7,8 +7,10 @@
 //! `BPF_MAP_TYPE_ARRAY_OF_MAPS` and `BPF_MAP_TYPE_HASH_OF_MAPS`,
 //! their elements (`LOOKUP`, `UPDATE`, `DELETE`,
 //! `GET_NEXT_KEY`, `LOOKUP_AND_DELETE`), `BPF_MAP_FREEZE`, the batch
-//! commands, `BPF_OBJ_GET_INFO_BY_FD`, the map IDs (`BPF_MAP_GET_NEXT_ID`,
-//! `BPF_MAP_GET_FD_BY_ID`) and `BPF_PROG_GET_NEXT_ID`,
+//! commands, `BPF_OBJ_GET_INFO_BY_FD` (a program's in
+//! [`crate::bpf_prog::info`]), the map IDs (`BPF_MAP_GET_NEXT_ID`,
+//! `BPF_MAP_GET_FD_BY_ID`), the program IDs (`BPF_PROG_GET_NEXT_ID`, and
+//! `BPF_PROG_GET_FD_BY_ID` in [`crate::bpf_prog::fd_by_id`]),
 //! `BPF_PROG_BIND_MAP`, the descriptor's fdinfo
 //! and `mmap` of a mappable array ([`mmap`]), with the checks
 //! every command makes first (`bpf_check_uarg_tail_zero`, `CHECK_ATTR`)
@@ -134,7 +136,7 @@ pub(crate) const F_LOCK: u64 = 4;
 const F_CPU: u64 = 8;
 const F_ALL_CPUS: u64 = 16;
 
-fn word(b: &[u8], at: usize) -> u64 {
+pub(crate) fn word(b: &[u8], at: usize) -> u64 {
     b.get(at..at + 8)
         .and_then(|b| b.try_into().ok())
         .map_or(0, u64::from_le_bytes)
@@ -1344,6 +1346,10 @@ fn index(key: &[u8]) -> u32 {
 }
 
 impl Map {
+    /// Its ID (`map->id`).
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
     fn elements(&self) -> MutexGuard<'_, Elements> {
         lock(&self.elements)
     }
@@ -2054,13 +2060,13 @@ fn next_in<V>(table: &BTreeMap<Vec<u8>, V>, key: Option<&[u8]>) -> Result<Vec<u8
     next.map(|(key, _)| key.clone()).ok_or(Errno::ENOENT)
 }
 
-fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+pub(crate) fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     c.mem.write(GuestAddr(at), bytes).map_err(|_| Errno::EFAULT)
 }
 
 /// A `copy_to_user`: the bytes up to the page that faults are written, and
 /// then it is `EFAULT`. (`write` is a `put_user`, whole or not at all.)
-fn copy_partly(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+pub(crate) fn copy_partly(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
     if c.copy_out(at, bytes) < bytes.len() {
         return Err(Errno::EFAULT);
     }
@@ -2402,8 +2408,9 @@ fn hash_lookup_batch(
     Ok(0)
 }
 
-/// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`:
-/// no descriptor is `EBADFD`, one of no map `EINVAL`; bytes past
+/// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`,
+/// and of a program ([`crate::bpf_prog::info`]): no descriptor is
+/// `EBADFD`, one of neither `EINVAL`; bytes past
 /// `struct bpf_map_info` that are not 0, or more than a page, are `E2BIG`;
 /// the caller's structure is read in, up to the length asked for, and
 /// what the map fills in goes back over it, with that length.
@@ -2417,20 +2424,12 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         .descriptor(u64::from(half(attr, 0)))
         .map_err(|_| EBADFD)?
         .file;
+    if let Some(program) = crate::bpf_prog::of_file(&file) {
+        return crate::bpf_prog::info(c, &program, attr, at);
+    }
     let map = Arc::clone(&of(&file).ok_or(Errno::EINVAL)?.map);
     let (len, uinfo) = (half(attr, 4) as usize, word(attr, 8));
-    if len > PAGE_SIZE as usize {
-        return Err(E2BIG);
-    }
-    if len > KNOWN {
-        let mut tail = vec![0; len - KNOWN];
-        c.mem
-            .read(GuestAddr(uinfo.wrapping_add(KNOWN as u64)), &mut tail)
-            .map_err(|_| Errno::EFAULT)?;
-        if tail.iter().any(|&b| b != 0) {
-            return Err(E2BIG);
-        }
-    }
+    tail_zero(c, uinfo, KNOWN, len)?;
     let len = len.min(SIZE);
     // The caller's info is read in first, up to the length: a field it
     // gives nothing for keeps what the caller put there.
@@ -2462,6 +2461,25 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     copy_partly(c, uinfo, &info[..len])?;
     write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
     Ok(0)
+}
+
+/// `bpf_check_uarg_tail_zero`: a structure of `len` bytes at `at` that
+/// the kernel knows `known` bytes of has only 0 past them (`E2BIG`, as for
+/// more than a page; `EFAULT` where they cannot be read).
+pub(crate) fn tail_zero(c: &Context<'_>, at: u64, known: usize, len: usize) -> Result<(), Errno> {
+    if len > PAGE_SIZE as usize {
+        return Err(E2BIG);
+    }
+    if len > known {
+        let mut tail = vec![0; len - known];
+        c.mem
+            .read(GuestAddr(at.wrapping_add(known as u64)), &mut tail)
+            .map_err(|_| Errno::EFAULT)?;
+        if tail.iter().any(|&b| b != 0) {
+            return Err(E2BIG);
+        }
+    }
+    Ok(())
 }
 
 /// What `/proc/self/fdinfo` adds for a map, as Linux's

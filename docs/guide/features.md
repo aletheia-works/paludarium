@@ -3980,9 +3980,9 @@ kernel.
     `IFLA_TARGET_NETNSID`, checked or not, and a strictly checked address
     dump with `IFA_TARGET_NETNSID`, show the link or addresses of the
     namespace that ID names (see Namespace IDs below), with that ID in
-    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) first, before
-    the link's name, as Linux 7.0's `rtnl_fill_ifinfo` puts it (Linux's
-    master branch puts it after the name), and `IFA_TARGET_NETNSID` first
+    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) after the
+    link's name, as Linux master's `rtnl_fill_ifinfo` puts it (7.0 puts
+    it before the name), and `IFA_TARGET_NETNSID` first
     in each address, as `inet_fill_ifaddr` and `inet6_fill_ifaddr` put
     it; an `AF_UNSPEC` dump's MCTP addresses are still the socket's own
     namespace's. An ID none has is `EINVAL`, and a namespace whose
@@ -4003,7 +4003,9 @@ kernel.
     its range is `ERANGE`, a rejected attribute (`IFLA_PERM_ADDRESS` and
     others) `EINVAL`, and so is an attribute of a type from the policy's
     `strict_start_type` on (`RTA_NH_ID`, `IFLA_DPLL_PIN`) that is of
-    another length, marked nested or not, or not named. Strictly, a type
+    another length, marked nested or not, or not named. The policy the
+    extended acknowledgement shows for a big-endian attribute
+    (`RTA_FLOWLABEL`) has its byte order, as on Linux master. Strictly, a type
     of 0 or past the last and bytes left over are `EINVAL`; unchecked, they
     are passed over, and a link dump whose attributes break the policy
     takes none of them. A change of the link takes one of
@@ -4449,8 +4451,10 @@ kernel.
     `netlink_cmsg_listen_all_nsid` do.
   - **The link:** `RTM_GETLINK` answers with `lo` (index 1), in a dump or
     for its index or `IFLA_IFNAME` (`ENODEV` for another), with Linux
-    7.0's attributes in its order: its flags, name, queue, state, MTU,
-    queues, segment sizes, carrier, queueing discipline, statistics (left out
+    master's attributes in its order: its flags, name (alone with
+    `RTEXT_FILTER_NAME_ONLY` in `IFLA_EXT_MASK`), queue, state, MTU,
+    queues, segment sizes, pacing offload (`IFLA_PACING_OFFLOAD`, always
+    off), carrier, queueing discipline, statistics (left out
     with `RTEXT_FILTER_SKIP_STATS` in `IFLA_EXT_MASK`), XDP, map, and its
     MCTP, IPv4 and IPv6 settings (`IFLA_AF_SPEC`, as a kernel built with
     MCTP gives it), so `ip -d link` gives
@@ -4464,7 +4468,9 @@ kernel.
     to be resolved, and no VIFs. Strictly it takes an `ifinfomsg` alone with
     nothing in it, as `ipmr_valid_dumplink` does; an `RTNL_FAMILY_IP6MR`
     dump has no handler of its own, so it is the ordinary link dump.
-    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`. An
+    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`, and
+    turn its pacing offload off but not on (`EOPNOTSUPP`, as for a device
+    without it). An
     index that is not positive names no link, so the name does, as
     `rtnl_getlink` and `rtnl_setlink` take it (`EINVAL` without one);
     `RTM_NEWLINK` takes no negative index (`EINVAL`).

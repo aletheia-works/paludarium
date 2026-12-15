@@ -293,8 +293,7 @@ const IFLA_TAILROOM: u16 = 69;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_TARGET_NETNSID: u16 = 46;
-/// The last link attribute (`IFLA_MAX`, `IFLA_PACING_OFFLOAD` on Linux
-/// master).
+/// The last link attribute (`IFLA_MAX`, `IFLA_PACING_OFFLOAD`).
 const IFLA_MAX: u16 = 70;
 /// The other link attributes `ifla_policy` names.
 const IFLA_LINK: u16 = 5;
@@ -356,6 +355,8 @@ const ICMP6_MIB_MAX: u64 = 7;
 const NLA_F_NESTED: u16 = 0x8000;
 /// `RTEXT_FILTER_SKIP_STATS`: a link message without statistics.
 const RTEXT_FILTER_SKIP_STATS: u32 = 8;
+/// `RTEXT_FILTER_NAME_ONLY`: a link message of its header and name alone.
+const RTEXT_FILTER_NAME_ONLY: u32 = 0x100;
 /// `lo`'s largest TSO segment: Linux's `TSO_MAX_SIZE`, which a loopback
 /// takes (`loopback_setup`).
 const TSO_MAX_SIZE: u32 = 524_280;
@@ -1459,7 +1460,7 @@ impl NetlinkSocket {
                     link_message(network, header.seq, port, 0, mask)
                 };
                 let reply = match &target {
-                    Some((id, _)) => with_link_netnsid(reply, *id),
+                    Some((id, _)) => with_link_netnsid(reply, mask, *id),
                     None => reply,
                 };
                 self.deliver(s, 0, 0, reply);
@@ -1534,9 +1535,12 @@ impl NetlinkSocket {
     ///   ([`nsid::link_target`]: `ESRCH`, `EBADF`, `EINVAL`, `EPERM`);
     /// - once `lo` is found, `NLM_F_EXCL` is `EEXIST` and `NLM_F_REPLACE`
     ///   `EOPNOTSUPP` for `RTM_NEWLINK`;
+    /// - `IFLA_PACING_OFFLOAD` of 1 is `EOPNOTSUPP`, as no device here has a
+    ///   pacing offload horizon (`validate_linkmsg`), and of 0 is how they
+    ///   are;
     /// - a move to another namespace is `EINVAL`, as `lo` may not move
     ///   (`__dev_change_net_namespace`);
-    /// - of the other attributes only the name `lo` and `IFLA_EXT_MASK` are
+    /// - of the other attributes only the name and `IFLA_EXT_MASK` are
     ///   taken (`EOPNOTSUPP` for others), as `do_setlink` looks at them
     ///   after the move.
     ///
@@ -1681,6 +1685,16 @@ impl NetlinkSocket {
                 return Err(EOPNOTSUPP);
             }
         }
+        // `validate_linkmsg`.
+        if by_kind
+            .get(&IFLA_PACING_OFFLOAD)
+            .is_some_and(|on| u32_value(on).unwrap_or(0) != 0)
+        {
+            return Err(extack::message(
+                EOPNOTSUPP,
+                "pacing offload not supported by device",
+            ));
+        }
         // `lo` is `netns_immutable`; its own namespace is no move.
         let veth = device.kind == crate::netdev::DeviceKind::Veth;
         if !veth
@@ -1695,8 +1709,10 @@ impl NetlinkSocket {
         }
         let namespaces = [IFLA_NET_NS_PID, IFLA_NET_NS_FD, IFLA_TARGET_NETNSID];
         if attributes.iter().any(|&(kind, _)| {
-            !matches!(kind, IFLA_IFNAME | IFLA_ALT_IFNAME | IFLA_EXT_MASK)
-                && !namespaces.contains(&kind)
+            !matches!(
+                kind,
+                IFLA_IFNAME | IFLA_ALT_IFNAME | IFLA_EXT_MASK | IFLA_PACING_OFFLOAD
+            ) && !namespaces.contains(&kind)
         }) {
             return Err(EOPNOTSUPP);
         }
@@ -2014,12 +2030,17 @@ fn with_attribute_at(message: Vec<u8>, at: usize, kind: u16, id: i32) -> Vec<u8>
     out
 }
 /// A link message with `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) of `id`
-/// first, before its name, as Linux 7.0's `rtnl_fill_ifinfo` puts it
-/// (Linux's master branch puts it after the name and the alternative
-/// names).
-fn with_link_netnsid(message: Vec<u8>, id: i32) -> Vec<u8> {
-    // After the header and the `ifinfomsg`.
-    with_attribute_at(message, 16 + 16, IFLA_TARGET_NETNSID, id)
+/// after its name, as Linux master's `rtnl_fill_ifinfo` puts it (7.0's put
+/// it before the name); as it is for `RTEXT_FILTER_NAME_ONLY` in `mask`,
+/// which leaves the ID out too.
+fn with_link_netnsid(message: Vec<u8>, mask: u32, id: i32) -> Vec<u8> {
+    if mask & RTEXT_FILTER_NAME_ONLY != 0 {
+        return message;
+    }
+    // The name follows the header and the `ifinfomsg`.
+    let name = 16 + 16;
+    let len = usize::from(u16::from_le_bytes([message[name], message[name + 1]]));
+    with_attribute_at(message, name + align(len), IFLA_TARGET_NETNSID, id)
 }
 /// An address message with `IFA_TARGET_NETNSID` of `id` first, as
 /// `inet_fill_ifaddr` and `inet6_fill_ifaddr` put it.
@@ -2449,17 +2470,6 @@ fn strict_link_header(
     }
     Ok(())
 }
-/// A link dump, as `rtnl_dump_ifinfo`: `lo`, as `IFLA_EXT_MASK` asks it.
-/// An `IFLA_MASTER` other than 0 shows only the devices of that master,
-/// which `lo` is not, and `IFLA_TARGET_NETNSID` shows the namespace's
-/// whose ID it is, as `target` finds it, with that ID before the name
-/// ([`with_link_netnsid`]). Unchecked, a request shorter than an `ifinfomsg`
-/// is an old `rtgenmsg`, whose attributes follow its 4 bytes, and none
-/// is taken where one breaks `ifla_policy`, as a failed
-/// `nlmsg_parse_deprecated`; strictly, as `rtnl_valid_dump_ifinfo_req`, it
-/// is `EINVAL` with a type, flags, a change mask or an index
-/// ([`strict_link_header`]), then the policy's error, and `EINVAL` for
-/// attributes but those and `IFLA_LINKINFO`.
 /// The kind `IFLA_LINKINFO`'s `IFLA_INFO_KIND` names in a link request's
 /// `payload`, to its NUL, if any.
 fn link_kind(payload: &[u8]) -> Option<Vec<u8>> {
@@ -2476,6 +2486,17 @@ fn link_kind(payload: &[u8]) -> Option<Vec<u8>> {
     let end = kind.iter().position(|&b| b == 0).unwrap_or(kind.len());
     Some(kind[..end].to_vec())
 }
+/// A link dump, as `rtnl_dump_ifinfo`: `lo`, as `IFLA_EXT_MASK` asks it.
+/// An `IFLA_MASTER` other than 0 shows only the devices of that master,
+/// which `lo` is not, and `IFLA_TARGET_NETNSID` shows the namespace's
+/// whose ID it is, as `target` finds it, with that ID after the name
+/// ([`with_link_netnsid`]). Unchecked, a request shorter than an `ifinfomsg`
+/// is an old `rtgenmsg`, whose attributes follow its 4 bytes, and none
+/// is taken where one breaks `ifla_policy`, as a failed
+/// `nlmsg_parse_deprecated`; strictly, as `rtnl_valid_dump_ifinfo_req`, it
+/// is `EINVAL` with a type, flags, a change mask or an index
+/// ([`strict_link_header`]), then the policy's error, and `EINVAL` for
+/// attributes but those and `IFLA_LINKINFO`.
 fn link_dump(
     network: &Arc<Network>,
     payload: &[u8],
@@ -2570,7 +2591,7 @@ fn link_dump(
             link
         };
         links.push(match id {
-            Some(id) => with_link_netnsid(link, id),
+            Some(id) => with_link_netnsid(link, mask, id),
             None => link,
         });
     }
@@ -3585,8 +3606,9 @@ fn link_flags(network: &Network) -> u32 {
     }
 }
 /// `RTM_NEWLINK` for `lo`, as `rtnl_fill_ifinfo` gives it, with its
-/// attributes in Linux 7.0's order: its name, queue, state, MTU, queues,
-/// segment sizes, carrier, hardware addresses, statistics (left out for
+/// attributes in Linux master's order: its name (the only one for
+/// `RTEXT_FILTER_NAME_ONLY` in `mask`), queue, state, MTU, queues,
+/// segment sizes, no pacing offload, carrier, hardware addresses, statistics (left out for
 /// `RTEXT_FILTER_SKIP_STATS` in `mask`), XDP, queueing
 /// discipline, its IPv4 and IPv6 settings ([`af_spec`]), its map and empty
 /// devlink and DPLL nests.
@@ -3601,6 +3623,9 @@ fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -
     body.extend_from_slice(&0u32.to_le_bytes());
     let u32_of = |v: u32| v.to_le_bytes();
     attribute(&mut body, IFLA_IFNAME, b"lo\0");
+    if mask & RTEXT_FILTER_NAME_ONLY != 0 {
+        return message(RTM_NEWLINK, flags, seq, port, &body);
+    }
     attribute(&mut body, IFLA_TXQLEN, &u32_of(LO_TXQLEN));
     let operstate = if up { IF_OPER_UNKNOWN } else { IF_OPER_DOWN };
     attribute(&mut body, IFLA_OPERSTATE, &[operstate]);
@@ -3622,6 +3647,7 @@ fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -
     attribute(&mut body, IFLA_TSO_MAX_SIZE, &u32_of(TSO_MAX_SIZE));
     attribute(&mut body, IFLA_TSO_MAX_SEGS, &u32_of(GSO_MAX_SEGS));
     attribute(&mut body, IFLA_MAX_PACING_OFFLOAD_HORIZON, &u32_of(0));
+    attribute(&mut body, IFLA_PACING_OFFLOAD, &u32_of(0));
     attribute(&mut body, IFLA_NUM_RX_QUEUES, &u32_of(1));
     attribute(&mut body, IFLA_CARRIER, &[1]);
     attribute(&mut body, IFLA_CARRIER_CHANGES, &u32_of(0));
@@ -8369,6 +8395,14 @@ mod tests {
         assert_eq!(get(IFLA_QDISC), Some(&b"noop\0"[..]));
         assert_eq!(get(IFLA_STATS).map(<[u8]>::len), Some(STATS_LEN));
         assert_eq!(get(IFLA_NETNS_IMMUTABLE), Some(&[1][..]));
+        // Pacing offload, off, between the horizon and the receive queues.
+        assert_eq!(get(IFLA_PACING_OFFLOAD), Some(&[0; 4][..]));
+        let place = found
+            .iter()
+            .position(|(k, _)| *k == IFLA_PACING_OFFLOAD)
+            .unwrap();
+        assert_eq!(found[place - 1].0, IFLA_MAX_PACING_OFFLOAD_HORIZON);
+        assert_eq!(found[place + 1].0, IFLA_NUM_RX_QUEUES);
         assert_eq!(get(IFLA_MAP).map(<[u8]>::len), Some(32));
         // IFLA_AF_SPEC: MCTP's, IPv4's 33 settings, then IPv6's, not yet
         // ready.
@@ -8660,6 +8694,27 @@ mod tests {
         assert_eq!(policy[0], (4, &0u64.to_le_bytes()[..]));
         assert_eq!(policy[1], (5, &u64::from(u32::MAX).to_le_bytes()[..]));
         assert_eq!(policy[2], (1, &4u32.to_le_bytes()[..]));
+        // A big-endian attribute's policy tells its byte order first, as
+        // Linux master gives it; 7.0 gives no policy for one.
+        let mut short = Vec::new();
+        attribute(&mut short, RTA_FLOWLABEL, &[1]);
+        extack::begin();
+        assert_eq!(
+            parse_policy(&short, &RTA6_POLICY, false),
+            Err(Errno::EINVAL)
+        );
+        let big = extack::take();
+        let refused = acknowledgement(&request, &header, 5, 34, true, Some(&big));
+        let found = attributes(&refused[36..]);
+        assert_eq!(
+            attributes(found.iter().find(|(kind, _)| *kind == 4).unwrap().1),
+            [
+                (13, &1u32.to_le_bytes()[..]),
+                (4, &0u64.to_le_bytes()[..]),
+                (5, &u64::from(u32::MAX).to_le_bytes()[..]),
+                (1, &4u32.to_le_bytes()[..]),
+            ]
+        );
         // Without `NETLINK_EXT_ACK`, nothing; a success only the message.
         assert_eq!(
             acknowledgement(&request, &header, 5, 34, true, None).len(),
@@ -8904,18 +8959,34 @@ mod tests {
             _ => Err(Errno::EINVAL),
         };
         let id = |n: i32| ifinfo(0, 0, &[(IFLA_TARGET_NETNSID, &n.to_le_bytes())]);
-        // The peer's lo, up, with the ID first, before its name.
+        // The peer's lo, up, with the ID after its name.
         let dumped = link_dump(&network, &id(4), (1, 7), true, &target, &mut Vec::new()).unwrap();
         let link = &dumped[0];
         assert_eq!(
             attribute_kinds(&link[32..])[..3],
-            [IFLA_TARGET_NETNSID, IFLA_IFNAME, IFLA_TXQLEN]
+            [IFLA_IFNAME, IFLA_TARGET_NETNSID, IFLA_TXQLEN]
         );
-        assert_eq!(link[32..40], [8, 0, 46, 0, 4, 0, 0, 0]);
+        assert_eq!(link[40..48], [8, 0, 46, 0, 4, 0, 0, 0]);
         assert_eq!(
-            with_link_netnsid(link_message(&peer, 1, 7, NLM_F_MULTI, 0), 4),
+            with_link_netnsid(link_message(&peer, 1, 7, NLM_F_MULTI, 0), 0, 4),
             *link
         );
+        // With RTEXT_FILTER_NAME_ONLY, the name alone.
+        let names = ifinfo(
+            0,
+            0,
+            &[
+                (IFLA_TARGET_NETNSID, &4i32.to_le_bytes()),
+                (IFLA_EXT_MASK, &RTEXT_FILTER_NAME_ONLY.to_le_bytes()),
+            ],
+        );
+        for strict in [false, true] {
+            let named =
+                link_dump(&network, &names, (1, 7), strict, &target, &mut Vec::new()).unwrap();
+            assert_eq!(attributes(&named[0][32..]), [(IFLA_IFNAME, &b"lo\0"[..])]);
+            assert_eq!(named[0].len(), 40);
+            assert_eq!(named[0][..4], 40u32.to_le_bytes());
+        }
         // Unchecked, the ID counts too; its errors pass through.
         assert_eq!(
             link_dump(&network, &id(4), (1, 7), false, &target, &mut Vec::new()),

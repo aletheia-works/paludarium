@@ -2296,6 +2296,23 @@ static int nl_blackhole(int fd, int family, const unsigned char *dst, int len) {
     memcpy(request + 16, dst, size);
     return nl_quiet(fd, 24, 0x600, request, 16 + size);
 }
+/* The bytes IFLA_PACING_OFFLOAD (70) takes of the link message `h`, whole
+   in its buffer. Linux master gives it and 7.0 does not, so these cases
+   leave it and its bytes out; the unit tests check it. */
+static unsigned nl_pacing(const struct nl_header *h) {
+    const unsigned char *body = (const void *)(h + 1);
+    unsigned len = h->len - sizeof *h;
+    if (h->type != 16 || len < 16 || body[0] != 0) return 0;
+    for (unsigned at = 16; at + 4 <= len;) {
+        unsigned short alen, kind;
+        memcpy(&alen, body + at, 2);
+        memcpy(&kind, body + at + 2, 2);
+        if (alen < 4 || at + alen > len) break;
+        if (kind == 70) return (alen + 3) & ~3u;
+        at += (alen + 3) & ~3u;
+    }
+    return 0;
+}
 /* Dumps `type` of `family` through a new socket, receiving into `room`
    bytes, and prints each datagram the dump comes in: its length, flags,
    messages and whether NLMSG_DONE or NLMSG_ERROR, with its error, ends it. */
@@ -2312,15 +2329,17 @@ static void nl_parts(const char *label, unsigned short type, unsigned char famil
             break;
         }
         int messages = 0, done = 0, error = 0;
+        long left_out = 0;
         for (char *at = buf; at + sizeof(struct nl_header) <= buf + n;) {
             struct nl_header *h = (void *)at;
             if (h->len < sizeof *h || at + h->len > buf + n) break;
             messages++;
+            left_out += nl_pacing(h);
             if (h->type == 2 || h->type == 3) done = h->type, memcpy(&error, h + 1, 4);
             at += (h->len + 3) & ~3;
         }
-        printf("%s room=%zu part %d: n=%ld flags=%#x messages=%d done=%d", label, room, part, n, msg.msg_flags,
-               messages, done);
+        printf("%s room=%zu part %d: n=%ld flags=%#x messages=%d done=%d", label, room, part, n - left_out,
+               msg.msg_flags, messages, done);
         if (done) printf(" error=%d", error);
         printf("\n");
         if (done) break;
@@ -2349,7 +2368,7 @@ static void routes_get(int fd, unsigned port, const char *when, const char *cons
    for these of IFLA_AF_SPEC, and of an AF_INET6 dump's IFLA_PROTINFO: the
    IPv4 and IPv6 settings, which a new network namespace copies from the
    host's, and of IPv6's `ifla_cacheinfo` its creation time and reachable
-   time, which vary. */
+   time, which vary. IFLA_PACING_OFFLOAD is left out (nl_pacing). */
 static void link_attributes(const unsigned char *at, int len, int depth, int parent, int family) {
     while (len >= 4) {
         unsigned short alen, type;
@@ -2358,6 +2377,12 @@ static void link_attributes(const unsigned char *at, int len, int depth, int par
         if (alen < 4 || alen > len) break;
         int kind = type & 0x3fff, n = alen - 4;
         const unsigned char *v = at + 4;
+        if (depth == 0 && kind == 70) {
+            int step = (alen + 3) & ~3;
+            at += step;
+            len -= step;
+            continue;
+        }
         printf("%*s%#x len=%d", 2 * depth + 2, "", type, n);
         if (depth == 0 && (kind == 26 || kind == 43)) {
             printf("\n");
@@ -2428,7 +2453,8 @@ static void link_show(int fd, unsigned port, const char *label, int get, int ful
             memcpy(&flags, body + 8, 4);
             memcpy(&change, body + 12, 4);
             printf("%s: type=%u flags=%#x seq=%d port=%d len=%u family=%u arphrd=%u flags=%#x change=%#x\n", label,
-                   h->type, h->flags, h->seq == seq, h->pid == port, h->len, body[0], arphrd, flags, change);
+                   h->type, h->flags, h->seq == seq, h->pid == port, h->len - nl_pacing(h), body[0], arphrd, flags,
+                   change);
             link_attributes(body + 16, body_len - 16, 0, 0, 0);
             if (get) return;
         }
@@ -43580,7 +43606,10 @@ int main(int argc, char **argv) {
             nl_strict(fd, port, 26, 0, &b, "policy get4 flow label");
             b = nl_body(AF_INET6, 12);
             nl_put(&b, 31, two, 1);
-            nl_strict(fd, port, 26, 0, &b, "policy get6 short flow label");
+            /* Not with NETLINK_EXT_ACK: Linux master gives the policy of a
+               big-endian attribute, and 7.0 none. The unit tests check
+               it. */
+            if (!nl_ext_ack) nl_strict(fd, port, 26, 0, &b, "policy get6 short flow label");
             /* Link changes, which check ifla_policy whatever the socket. */
             link = (struct nl_link){.index = 1, .flags = IFF_UP, .change = IFF_UP};
             b = nl_body(0, 16);

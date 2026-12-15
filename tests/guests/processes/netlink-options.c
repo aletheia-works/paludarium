@@ -376,6 +376,10 @@ static void show(int fd, const char *label) {
             struct nl_header *h = (void *)(data + at);
             if (h->len < 16 || at + h->len > n) break;
             printf("  type=%u flags=%#x seq=%u own=%d", h->type, h->flags, h->seq, h->pid == own);
+            /* IFLA_TARGET_NETNSID, shown after the name wherever it is:
+               Linux 7.0 puts it before the name, master after it (which the
+               unit tests check). */
+            int id = 0, has_id = 0;
             unsigned char *body = data + at + 16;
             long body_len = h->len - 16;
             long attrs = -1;
@@ -416,7 +420,7 @@ static void show(int fd, const char *label) {
                     if (atype == 25 /* RTA_UID */) printf(" uid=%u", *(unsigned *)value);
                 } else if (h->type == 16) {
                     if (atype == 3) printf(" name=%s", value);
-                    if (atype == 46) printf(" netnsid=%d", *(int *)value);
+                    if (atype == 46) has_id = 1, memcpy(&id, value, 4);
                 } else if (atype == 2 /* IFA_LOCAL */ && alen == 8) {
                     printf(" local=%u.%u.%u.%u", value[0], value[1], value[2], value[3]);
                 } else if (atype == 10 /* IFA_TARGET_NETNSID */) {
@@ -424,6 +428,7 @@ static void show(int fd, const char *label) {
                 }
                 attrs += (alen + 3) & ~3;
             }
+            if (has_id) printf(" netnsid=%d", id);
             printf("\n");
             at += (h->len + 3) & ~3u;
         }

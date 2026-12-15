@@ -2271,7 +2271,11 @@ still follow 7.0 and are moving to master
   where Linux shows only the devices of a kind its modules know. The
   least `IFLA_GSO_MAX_SIZE` and `IFLA_GSO_IPV4_MAX_SIZE` the link policy
   takes is 321, as for Ubuntu's kernel (`MAX_TCP_HEADER` + 1), where
-  another build's may differ. A socket
+  another build's may differ. Links and policies answer as Linux master's do,
+  where 7.0's have no `IFLA_PACING_OFFLOAD` and no `RTEXT_FILTER_NAME_ONLY`,
+  give `IFLA_TARGET_NETNSID` before the name and leave a big-endian
+  attribute's byte order and range out of its policy; the differential
+  tests, which run on 7.0, leave these out and unit tests check them. A socket
   whose receive buffer is full drops an answer with `ENOBUFS` without
   waiting. The other namespaces keep nothing apart
   that paludarium has, but for the System V shared memory, semaphores and

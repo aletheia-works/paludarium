@@ -1826,6 +1826,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   デバイスだけを見せます。リンクのポリシーが取る `IFLA_GSO_MAX_SIZE` と
   `IFLA_GSO_IPV4_MAX_SIZE` の最小値は、Ubuntu のカーネルと同じく 321
   （`MAX_TCP_HEADER` + 1）です。ほかのビルドでは違うことがあります。
+  リンクとポリシーの答えは Linux master のものです。7.0 には `IFLA_PACING_OFFLOAD` と
+  `RTEXT_FILTER_NAME_ONLY` がなく、`IFLA_TARGET_NETNSID` は名前の前にあり、ビッグエンディアンの
+  属性のポリシーにはバイト順と範囲がありません。差分テストは 7.0 で動くのでこれらを除き、
+  単体テストで確かめます。
   受信バッファがいっぱいのソケットへの答えは、待たずに
   `ENOBUFS` で捨てます。ほかの名前空間は、paludarium に分けるものが
   ありません（IPC 名前空間の System V の共有メモリ・セマフォー・メッセージキューと

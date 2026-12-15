@@ -3374,9 +3374,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - **ID で指したほかの名前空間:** `IFLA_TARGET_NETNSID` を付けたリンクのダンプと取得
     （検査の有無にかかわらず）と、`IFA_TARGET_NETNSID` を付けた厳密な検査のアドレスの
     ダンプは、その ID が指す名前空間（後述の名前空間の ID を参照）のリンクやアドレスを
-    見せます。答えにはその ID を載せます。リンクでは、Linux 7.0 の `rtnl_fill_ifinfo` と
-    同じく名前より前の先頭の `IFLA_TARGET_NETNSID`（`IFLA_IF_NETNSID`）です（Linux の
-    master ブランチは名前の後に置きます）。アドレスでは、`inet_fill_ifaddr`、
+    見せます。答えにはその ID を載せます。リンクでは、Linux master の `rtnl_fill_ifinfo` と
+    同じく名前の後の `IFLA_TARGET_NETNSID`（`IFLA_IF_NETNSID`）です（7.0 は名前の前に
+    置きます）。アドレスでは、`inet_fill_ifaddr`、
     `inet6_fill_ifaddr` と同じくそれぞれの先頭の `IFA_TARGET_NETNSID` です。
     `AF_UNSPEC` のダンプの MCTP のアドレスは、ソケット自身の名前空間のままです。だれも
     持たない ID は `EINVAL`、ソケットを開いた側か送り手がその名前空間の持ち主で
@@ -3392,7 +3392,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     型より短い整数、ポリシーより長い文字列やバイナリ、空の文字列、範囲外の整数は
     `ERANGE` です。断る属性（`IFLA_PERM_ADDRESS` など）は `EINVAL` です。ポリシーの
     `strict_start_type` 以降の型（`RTA_NH_ID`、`IFLA_DPLL_PIN`）の属性で、長さが違うもの、
-    入れ子の印が合わないもの、ポリシーにないものも `EINVAL` です。厳密な検査では、
+    入れ子の印が合わないもの、ポリシーにないものも `EINVAL` です。拡張 ACK が見せる
+    ビッグエンディアンの属性（`RTA_FLOWLABEL`）のポリシーには、Linux master と同じく
+    バイト順を載せます。厳密な検査では、
     型 0 や最後より後の型、余ったバイトは `EINVAL` です。検査しなければ読み飛ばし、
     属性がポリシーに反するリンクのダンプは、属性をどれも使いません。リンクの変更は
     `IFLA_NET_NS_PID`、`IFLA_NET_NS_FD`、`IFLA_TARGET_NETNSID` のうち一つまでを
@@ -3756,8 +3758,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `do_one_broadcast` と `netlink_cmsg_listen_all_nsid` と同じく `NETLINK_PKTINFO`
     の後の `SOL_NETLINK` の `NETLINK_LISTEN_ALL_NSID` 制御メッセージで返します。
   - **リンク:** `RTM_GETLINK` には、ダンプでも、インデックスか `IFLA_IFNAME` で指しても、
-    `lo`（インデックス 1）を返します（ほかは `ENODEV`）。属性は Linux 7.0 と同じものを
-    同じ順に載せます。フラグ、名前、キュー、状態、MTU、キューの数、セグメントの大きさ、キャリア、
+    `lo`（インデックス 1）を返します（ほかは `ENODEV`）。属性は Linux master と同じものを
+    同じ順に載せます。フラグ、名前（`IFLA_EXT_MASK` に `RTEXT_FILTER_NAME_ONLY` があればこれだけ）、
+    キュー、状態、MTU、キューの数、セグメントの大きさ、ペーシングのオフロード（`IFLA_PACING_OFFLOAD`。
+    いつもオフ）、キャリア、
     キューイング規律、統計（`IFLA_EXT_MASK` に `RTEXT_FILTER_SKIP_STATS` があれば
     載せません）、XDP、マップ、MCTP と IPv4 と IPv6 の設定（MCTP を組み込んだカーネルと同じ `IFLA_AF_SPEC`）です。そのため
     `ip -d link` は Linux と同じ詳細を出します。`AF_INET6` のダンプには、`inet6_dump_ifinfo`
@@ -3768,7 +3772,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     レジスター VIF、assert、PIM、パケット全体の設定はなく、解決を待つものも VIF もありません。
     検査するときは、`ipmr_valid_dumplink` と同じく、空の `ifinfomsg` だけを取ります。
     `RTNL_FAMILY_IP6MR` のダンプには専用の処理がないので、ふつうのリンクのダンプになります。
-    `RTM_NEWLINK` と `RTM_SETLINK` は `IFF_UP` で上げ下げします。正でないインデックスはリンクを
+    `RTM_NEWLINK` と `RTM_SETLINK` は `IFF_UP` で上げ下げし、ペーシングのオフロードをオフにはしますが
+    オンにはしません（それを持たないデバイスと同じく `EOPNOTSUPP`）。正でないインデックスはリンクを
     指さないので、`rtnl_getlink` と `rtnl_setlink` と同じく名前で探します（名前もなければ
     `EINVAL`）。`RTM_NEWLINK` は負のインデックスを取りません（`EINVAL`）。
   - **アドレス:** `RTM_GETADDR` は `lo` のアドレスを Linux の順でダンプします。IPv4 の

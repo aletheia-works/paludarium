@@ -2114,6 +2114,7 @@ fn control_messages(c: &Context<'_>, control: &[u8]) -> Result<(Passed, Option<U
             }
             credentials = Some(Ucred {
                 pid: c.processes.task_ref(pid),
+                numbers: Some(Arc::new(c.processes.kept_pid(pid))),
                 uid,
                 gid,
             });
@@ -2314,9 +2315,9 @@ pub(crate) fn write_guest(
 ) -> Result<u64, Errno> {
     let socket = as_socket(file)?;
     let (bytes, faulted) = copied_in(c, socket, segments)?;
-    let sender = Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials);
+    let sender = Sender::process(c);
     crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
-        socket.send_copied(None, b, &mut Passed::new(), sender, faulted)
+        socket.send_copied(None, b, &mut Passed::new(), &sender, faulted)
     })
 }
 /// `sendto(fd, buf, len, flags, addr, addrlen)` on a socket pair: sendmsg
@@ -2357,7 +2358,7 @@ fn send_to_file(
     } else {
         None
     };
-    let sender = Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials);
+    let sender = Sender::process(c);
     send_bytes(
         c,
         &file,
@@ -2477,7 +2478,7 @@ fn send_message_file(
     };
     let sender = Sender {
         credentials,
-        ..Sender::process(c.processes.task_ref(c.process.pid), &c.process.credentials)
+        ..Sender::process(c)
     };
     let result = send_bytes(
         c,
@@ -2516,7 +2517,9 @@ fn receive_message_file(
     if received.truncated {
         flags |= MSG_TRUNC;
     }
-    let credentials = socket.passes_credentials().then_some(received.credentials);
+    let credentials = socket
+        .passes_credentials()
+        .then(|| received.credentials.clone());
     let pidfd = socket.passes_pidfd().then_some(received.credentials.pid);
     let security = socket.passes_security();
     let from = received.from.clone();
@@ -2561,7 +2564,7 @@ fn send_bytes(
     let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
     if flags & MSG_OOB != 0 && faulted && !bytes.is_empty() && bytes.len() + 1 == len {
         return crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
-            socket.send(b, passed, sender)
+            socket.send(b, passed, &sender)
         });
     }
     let Some((&last, data)) = bytes
@@ -2569,14 +2572,14 @@ fn send_bytes(
         .filter(|_| flags & MSG_OOB != 0 && !faulted)
     else {
         return crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
-            socket.send_copied(to, b, passed, sender, faulted)
+            socket.send_copied(to, b, passed, &sender, faulted)
         });
     };
     let sent = if data.is_empty() {
         0
     } else {
         crate::files::write_with(c, file, data, nosignal, dontwait, |b| {
-            socket.send(b, passed, sender)
+            socket.send(b, passed, &sender)
         })?
     };
     if sent != data.len() as u64 {
@@ -2586,11 +2589,11 @@ fn send_bytes(
     // sent, with no SIGPIPE, as unix_stream_sendmsg returns `sent ? : err`.
     let urgent = if sent == 0 {
         crate::files::write_with(c, file, &[last], nosignal, dontwait, |_| {
-            socket.send_out_of_band(last, passed, sender)
+            socket.send_out_of_band(last, passed, &sender)
         })?
     } else {
         socket
-            .send_out_of_band(last, passed, sender)
+            .send_out_of_band(last, passed, &sender)
             .map_or(0, |n| n as u64)
     };
     // The byte sends the receiving end's owner SIGURG, as Linux's
@@ -2648,7 +2651,7 @@ fn receive_with(
     {
         let done = received.count;
         let more = crate::files::wait_for_read_until(c, file, false, wait, || {
-            socket.receive_more(&mut bytes[done..], received.credentials, room - done)
+            socket.receive_more(&mut bytes[done..], &received.credentials, room - done)
         });
         match more {
             Ok(more) if more.count != 0 || more.faulted => {
@@ -2703,9 +2706,10 @@ fn deliver(
     }
     if let Some(credentials) = credentials {
         let mut ucred = [0; UCRED];
-        // The sender as the receiver's PID namespace numbers it.
+        // The sender as the receiver's PID namespace numbers it, or did if
+        // it was reaped, as `scm_set_cred` reads its `struct pid`.
         // And its IDs as the receiver's user namespace shows them.
-        let pid = c.pid_space().number(credentials.pid.id);
+        let pid = credentials.number(&c.pid_space());
         let (uid, gid) = (c.shown_uid(credentials.uid), c.shown_gid(credentials.gid));
         for (i, id) in [pid, uid, gid].into_iter().enumerate() {
             ucred[4 * i..][..4].copy_from_slice(&id.to_le_bytes());
@@ -3443,9 +3447,9 @@ fn get_option_on(
         // gives them.
         SO_PEERCRED => {
             let peer = socket.peer().unwrap_or(Ucred {
-                pid: crate::processes::TaskRef::default(),
                 uid: u32::MAX,
                 gid: u32::MAX,
+                ..Ucred::default()
             });
             // An ID of -1, for no peer, stays.
             let (uid, gid) = if peer.uid == u32::MAX {
@@ -3453,7 +3457,7 @@ fn get_option_on(
             } else {
                 (c.shown_uid(peer.uid), c.shown_gid(peer.gid))
             };
-            [c.pid_space().number(peer.pid.id), uid, gid]
+            [peer.number(&c.pid_space()), uid, gid]
                 .iter()
                 .flat_map(|id| id.to_le_bytes())
                 .collect()
@@ -3623,70 +3627,99 @@ fn stream_truesize(len: usize) -> usize {
 /// end passed credentials (`SO_PASSCRED`) as it was sent, or those it gave
 /// itself, else none: process 0 and no user or group (`INVALID_UID`),
 /// which a receiver reads as the overflow IDs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Ucred {
     /// The process (Linux's `struct pid`), ID 0 for none.
     pid: crate::processes::TaskRef,
+    /// Its number in each PID namespace it is in, which stay once it is
+    /// reaped, as its `struct pid` keeps them; `None` for a process of the
+    /// first namespace alone, whose number there is its ID.
+    numbers: Option<Arc<crate::namespaces::KeptPid>>,
     uid: u32,
     gid: u32,
 }
+/// The same process and IDs, as Linux's `unix_skb_scm_eq` compares them: by
+/// the `struct pid`, not its numbers.
+impl PartialEq for Ucred {
+    fn eq(&self, other: &Self) -> bool {
+        (self.pid, self.uid, self.gid) == (other.pid, other.uid, other.gid)
+    }
+}
+impl Eq for Ucred {}
 impl Default for Ucred {
     fn default() -> Self {
         Self {
             pid: crate::processes::TaskRef::default(),
+            numbers: None,
             uid: crate::users::INVALID,
             gid: crate::users::INVALID,
         }
     }
 }
 impl Ucred {
-    /// What `SO_PEERCRED` records of the thread with `credentials` in
-    /// process `pid`: its effective IDs, as Linux's `cred_to_ucred` reads.
-    pub(crate) fn of_peer(
-        pid: crate::processes::TaskRef,
-        credentials: &crate::credentials::Credentials,
-    ) -> Self {
+    /// What `SO_PEERCRED` records of the calling thread: its process and
+    /// effective IDs, as Linux's `prepare_peercred` takes them and
+    /// `cred_to_ucred` reads them.
+    pub(crate) fn of_peer(c: &Context<'_>) -> Self {
+        let Sender { pid, space, .. } = Sender::process(c);
         Self {
             pid,
-            uid: credentials.euid,
-            gid: credentials.egid,
+            numbers: space.map(|space| Arc::new(space.keep(pid.id))),
+            uid: c.process.credentials.euid,
+            gid: c.process.credentials.egid,
         }
+    }
+    /// The process as PID namespace `space` numbers it, reaped or not, as
+    /// Linux's `pid_vnr` of its `struct pid`: 0 for one outside it, and for
+    /// none.
+    fn number(&self, space: &crate::namespaces::Namespace) -> u32 {
+        if space.is_first() {
+            return self.pid.id;
+        }
+        self.numbers
+            .as_ref()
+            .map_or(0, |numbers| space.number_of(numbers))
     }
 }
 /// Who sends a write: the sending process and thread's real IDs, and the
 /// credentials sendmsg's `SCM_CREDENTIALS` gave, if any.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sender {
     pid: crate::processes::TaskRef,
+    /// The process's PID namespace, unless it is the first.
+    space: Option<Arc<crate::namespaces::Namespace>>,
     uid: u32,
     gid: u32,
     credentials: Option<Ucred>,
 }
 impl Sender {
-    pub(crate) fn process(
-        pid: crate::processes::TaskRef,
-        credentials: &crate::credentials::Credentials,
-    ) -> Self {
+    /// The calling thread.
+    pub(crate) fn process(c: &Context<'_>) -> Self {
         Self {
-            pid,
-            uid: credentials.uid,
-            gid: credentials.gid,
+            pid: c.processes.task_ref(c.process.pid),
+            space: Some(c.pid_space()).filter(|space| !space.is_first()),
+            uid: c.process.credentials.uid,
+            gid: c.process.credentials.gid,
             credentials: None,
         }
     }
     /// What a write by this sender carries, when an end `passes` them: its
     /// process and real IDs, as Linux's `maybe_add_creds`, or as
     /// [`Ucred`] says.
-    fn credentials(self, passes: bool) -> Ucred {
-        self.credentials.unwrap_or(if passes {
-            Ucred {
+    fn credentials(&self, passes: bool) -> Ucred {
+        match &self.credentials {
+            Some(given) => given.clone(),
+            None if passes => Ucred {
                 pid: self.pid,
+                numbers: self
+                    .space
+                    .as_ref()
+                    .map(|space| Arc::new(space.keep(self.pid.id))),
                 uid: self.uid,
                 gid: self.gid,
-            }
-        } else {
-            Ucred::default()
-        })
+            },
+            None => Ucred::default(),
+        }
     }
 }
 /// What a stream's write is: data, or its out-of-band byte, as Linux's
@@ -3770,7 +3803,7 @@ pub(crate) struct Filter {
 impl Pair {
     /// Runs `filter`, if there is one, on a message of `buf` from
     /// `sender`, outside the sides' lock: the bytes kept, or `None`.
-    fn filter(&self, filter: Option<Filter>, buf: &[u8], sender: Sender) -> Option<usize> {
+    fn filter(&self, filter: Option<Filter>, buf: &[u8], sender: &Sender) -> Option<usize> {
         let Some(filter) = filter else {
             return Some(buf.len());
         };
@@ -4337,6 +4370,7 @@ impl SocketPairEnd {
             .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)[self.side]
+            .clone()
     }
     /// The process this end's `SO_PEERCRED` names, 0 for none.
     pub(crate) fn peer_process(&self) -> crate::processes::TaskRef {
@@ -4516,7 +4550,7 @@ impl SocketPairEnd {
         }
         let inodes: [u64; 2] = std::array::from_fn(|_| crate::files::anonymous_inode());
         let pair = Arc::new(Pair {
-            peers: Mutex::new([None; 2]),
+            peers: Mutex::new([const { None }; 2]),
             sent: [Arc::default(), Arc::default()],
             send_buffers: [AtomicUsize::new(SEND_WINDOW), AtomicUsize::new(SEND_WINDOW)],
             kind: kind & 0xf,
@@ -4686,10 +4720,10 @@ impl SocketPairEnd {
     fn receive_more(
         &self,
         buf: &mut [u8],
-        credentials: Ucred,
+        credentials: &Ucred,
         room: usize,
     ) -> Result<Received, Errno> {
-        let result = self.read_stream(buf, false, Some(credentials), room);
+        let result = self.read_stream(buf, false, Some(credentials.clone()), room);
         self.after_read(false, &result);
         result
     }
@@ -4953,7 +4987,7 @@ impl SocketPairEnd {
                 truncated: count < left,
                 passed: message.passed.clone(),
                 length: left,
-                credentials: message.credentials,
+                credentials: message.credentials.clone(),
                 timestamp,
                 from: message.from.clone(),
                 ..Received::default()
@@ -5003,7 +5037,7 @@ impl SocketPairEnd {
             truncated: count < message.len,
             passed: message.passed,
             length: message.len,
-            credentials: message.credentials,
+            credentials: message.credentials.clone(),
             timestamp,
             from: message.from,
             ..Received::default()
@@ -5147,14 +5181,14 @@ impl SocketPairEnd {
             }
             // Writes of other credentials are not read together, as
             // Linux's unix_skb_scm_eq.
-            match credentials {
-                Some(read) if glue && read != front.credentials => {
+            match &credentials {
+                Some(read) if glue && *read != front.credentials => {
                     received.other_sender = true;
                     break;
                 }
                 Some(_) => {}
                 None => {
-                    credentials = Some(front.credentials);
+                    credentials = Some(front.credentials.clone());
                     received.from.clone_from(&front.from);
                 }
             }
@@ -5261,14 +5295,14 @@ impl SocketPairEnd {
                 skip -= write.len;
                 continue;
             }
-            match credentials {
-                Some(read) if glue && read != write.credentials => {
+            match &credentials {
+                Some(read) if glue && *read != write.credentials => {
                     received.other_sender = true;
                     break;
                 }
                 Some(_) => {}
                 None => {
-                    credentials = Some(write.credentials);
+                    credentials = Some(write.credentials.clone());
                     received.from.clone_from(&write.from);
                 }
             }
@@ -5660,7 +5694,7 @@ impl FileHandle for SocketPairEnd {
     /// A write with no sending process known, as a pipe's; the write
     /// syscalls send through [`Self::send`] with theirs.
     fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.send(buf, &mut Passed::new(), Sender::default())
+        self.send(buf, &mut Passed::new(), &Sender::default())
     }
     fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
         Err(Errno::ESPIPE)
@@ -5701,7 +5735,7 @@ impl SocketPairEnd {
         &self,
         buf: &[u8],
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
     ) -> Result<usize, Errno> {
         self.send_to(None, buf, passed, sender)
     }
@@ -5713,7 +5747,7 @@ impl SocketPairEnd {
         to: Option<&Arc<crate::unix::UnixSocket>>,
         buf: &[u8],
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
     ) -> Result<usize, Errno> {
         self.send_copied(to, buf, passed, sender, false)
     }
@@ -5726,7 +5760,7 @@ impl SocketPairEnd {
         to: Option<&Arc<crate::unix::UnixSocket>>,
         buf: &[u8],
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
         faulted: bool,
     ) -> Result<usize, Errno> {
         if self.unconnected.load(Ordering::SeqCst) {
@@ -5777,7 +5811,7 @@ impl SocketPairEnd {
         to: Option<&Arc<crate::unix::UnixSocket>>,
         buf: &[u8],
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
     ) -> Result<usize, Errno> {
         self.check_datagram_send(buf.len())?;
         // sock_alloc_send_pskb: no room while what this end has sent and
@@ -5880,7 +5914,7 @@ impl SocketPairEnd {
         buf: &[u8],
         keep: usize,
         passed: &mut Passed,
-        from: Sender,
+        from: &Sender,
         limit: Option<usize>,
     ) -> Result<usize, Errno> {
         let charge = truesize(buf.len());
@@ -5930,7 +5964,7 @@ impl SocketPairEnd {
     /// `sk_filter` of a message `sender` sends to this end: the bytes of
     /// `buf` its filter keeps, all of them with none attached, or `None`
     /// when it drops the message.
-    pub(crate) fn filtered(&self, buf: &[u8], sender: Sender) -> Option<usize> {
+    pub(crate) fn filtered(&self, buf: &[u8], sender: &Sender) -> Option<usize> {
         let filter = self.lock_sides()[self.side].filtering.filter.clone();
         self.pair.filter(filter, buf, sender)
     }
@@ -5959,7 +5993,7 @@ impl SocketPairEnd {
         &self,
         buf: &[u8],
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
         part: usize,
         faulted: bool,
     ) -> Result<(usize, bool), Errno> {
@@ -6176,7 +6210,7 @@ impl SocketPairEnd {
                 len: chunk.len(),
                 passed: std::mem::take(passed),
                 piece: Piece::Data,
-                credentials,
+                credentials: credentials.clone(),
                 peeked: false,
                 sent: None,
                 from: from.clone(),
@@ -6197,7 +6231,7 @@ impl SocketPairEnd {
         &self,
         byte: u8,
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
     ) -> Result<usize, Errno> {
         if self.unconnected.load(Ordering::SeqCst) {
             return Err(Errno(107));
@@ -6219,7 +6253,7 @@ impl SocketPairEnd {
         &self,
         byte: u8,
         passed: &mut Passed,
-        sender: Sender,
+        sender: &Sender,
     ) -> Result<bool, Errno> {
         let from = self.unix().map(|socket| socket.address());
         let mut sides = self
@@ -6291,7 +6325,7 @@ mod events_tests {
     }
     fn send(end: &SocketPairEnd, bytes: &[u8]) {
         assert_eq!(
-            end.send(bytes, &mut Passed::new(), Sender::default()),
+            end.send(bytes, &mut Passed::new(), &Sender::default()),
             Ok(bytes.len())
         );
     }
@@ -6343,7 +6377,7 @@ mod events_tests {
         let [c, d] = pair();
         c.set_send_buffer(20_000);
         assert_eq!(
-            c.send(&[2; 20_000], &mut Passed::new(), Sender::default()),
+            c.send(&[2; 20_000], &mut Passed::new(), &Sender::default()),
             Ok(2 * 9936)
         );
         assert_eq!(parts(&d), [9936, 9936]);
@@ -6449,7 +6483,7 @@ mod events_tests {
             .iter()
             .map(|file| crate::files::Descriptor::unnamed(Arc::clone(file), false))
             .collect();
-        assert_eq!(end.send(b"x", &mut passed, Sender::default()), Ok(1));
+        assert_eq!(end.send(b"x", &mut passed, &Sender::default()), Ok(1));
         assert!(passed.is_empty());
     }
     /// Another socket goes, which looks for garbage.
@@ -6621,9 +6655,9 @@ mod events_tests {
     fn a_stream_keeps_its_out_of_band_byte_at_the_mark() {
         let [a, b] = pair();
         let mut buf = [0; 8];
-        assert_eq!(a.send(b"ab", &mut Passed::new(), Sender::default()), Ok(2));
+        assert_eq!(a.send(b"ab", &mut Passed::new(), &Sender::default()), Ok(2));
         assert_eq!(
-            a.send_out_of_band(b'c', &mut Passed::new(), Sender::default()),
+            a.send_out_of_band(b'c', &mut Passed::new(), &Sender::default()),
             Ok(1)
         );
         assert_ne!(b.readiness().unwrap().0 & PRI, 0);
@@ -6644,14 +6678,14 @@ mod events_tests {
         // A later byte makes an earlier one data; a read that reaches the
         // mark with nothing read drops the byte and reads on.
         assert_eq!(
-            a.send_out_of_band(b'x', &mut Passed::new(), Sender::default()),
+            a.send_out_of_band(b'x', &mut Passed::new(), &Sender::default()),
             Ok(1)
         );
         assert_eq!(
-            a.send_out_of_band(b'y', &mut Passed::new(), Sender::default()),
+            a.send_out_of_band(b'y', &mut Passed::new(), &Sender::default()),
             Ok(1)
         );
-        assert_eq!(a.send(b"z", &mut Passed::new(), Sender::default()), Ok(1));
+        assert_eq!(a.send(b"z", &mut Passed::new(), &Sender::default()), Ok(1));
         assert_eq!(b.receive(&mut buf, true, false).unwrap().count, 1);
         assert_eq!(buf[0], b'x');
         assert_eq!(b.receive(&mut buf, true, false).unwrap().count, 1);

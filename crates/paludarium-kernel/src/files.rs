@@ -8164,12 +8164,9 @@ fn write_io_with(
         .as_any()
         .and_then(|a| a.downcast_ref::<crate::sockets::SocketPairEnd>())
     {
-        let sender = crate::sockets::Sender::process(
-            c.processes.task_ref(c.process.pid),
-            &c.process.credentials,
-        );
+        let sender = crate::sockets::Sender::process(c);
         return write_with(c, file, bytes, nosignal, dontwait, |b| {
-            socket.send(b, &mut Vec::new(), sender)
+            socket.send(b, &mut Vec::new(), &sender)
         });
     }
     // An INET socket's datagram filters run as its writer.

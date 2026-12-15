@@ -919,6 +919,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   クライアントでは待ち受けのプロセス（`copy_peercred`）です。`SO_PEERPIDFD` は、その
   プロセスの新しい pidfd を読み出します。渡した長さに番号の一部しか入らなくても、
   pidfd は作ります。読み出すだけのオプションで、`setsockopt` は `ENOPROTOOPT` です。
+  `SCM_CREDENTIALS` と `SO_PEERCRED` のプロセスは、読む側の PID 名前空間での番号です。
+  Linux が `struct pid` を持つのと同じくメッセージとソケットが番号を持つので、プロセスが
+  回収された後も変わりません（読む側の名前空間に番号がなければ 0 です）。
 
 - `SO_PASSSEC` は Linux と同じく設定でき、読み出せます。設定のある受け手が制御の
   バッファなしで受け取ると `MSG_CTRUNC` になります。`SCM_SECURITY` のメッセージは

@@ -7676,6 +7676,77 @@ mod pid_namespaces {
         im.read(GuestAddr(DATA + 512 + 20), &mut pid).unwrap();
         assert_eq!(i32::from_le_bytes(pid), 2);
     }
+    /// The process an `SCM_CREDENTIALS` message received on `fd` names.
+    fn credentials_pid(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> i32 {
+        let (iov, control) = (DATA + 1152, DATA + 1280);
+        m.write_u64(GuestAddr(iov), DATA + 1536).unwrap();
+        m.write_u64(GuestAddr(iov + 8), 8).unwrap();
+        for (at, word) in [0, 0, iov, 1, control, 64, 0].into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 1024 + 8 * at as u64), word)
+                .unwrap();
+        }
+        assert_eq!(syscall(k, t, m, 47, [fd, DATA + 1024, 0, 0, 0, 0]), 1);
+        // SOL_SOCKET, SCM_CREDENTIALS.
+        assert_eq!(m.read_u64(GuestAddr(control + 8)).unwrap(), 2 << 32 | 1);
+        m.read_u64(GuestAddr(control + 16)).unwrap() as i32
+    }
+    /// The process `SO_PEERCRED` of `fd` names.
+    fn peer_pid(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> i32 {
+        m.write_u64(GuestAddr(DATA + 1024), 12).unwrap();
+        let a = [fd, 1, 17, DATA + 1040, DATA + 1024, 0];
+        assert_eq!(syscall(k, t, m, 55, a), 0);
+        m.read_u64(GuestAddr(DATA + 1040)).unwrap() as i32
+    }
+    /// A message's sender and a connection's peer keep the numbers they had
+    /// once they are reaped, and one outside the reader's namespace is 0.
+    #[test]
+    fn a_socket_keeps_its_sender_s_and_peer_s_numbers_after_they_are_reaped() {
+        let (mut k, mut t, m) = setup();
+        // A datagram pair made outside, whose second end takes SO_PASSCRED.
+        let pair = DATA + 900;
+        assert_eq!(syscall(&mut k, &mut t, &m, 53, [1, 2, 0, pair, 0, 0]), 0);
+        let ends = m.read_u64(GuestAddr(pair)).unwrap();
+        let (near, far) = (ends & 0xffff_ffff, ends >> 32);
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        let on = [far, 1, 16, DATA + 920, 4, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        let ((mut i, mut it, im), _) = spawn(&mut k, &mut t, &m);
+        let byte = [near, DATA + 920, 1, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 1, byte), 1);
+        assert_eq!(credentials_pid(&mut i, &mut it, &im, far), 0);
+        assert_eq!(peer_pid(&mut i, &mut it, &im, far), 0);
+        // The init listens at an abstract name.
+        let listener = syscall(&mut i, &mut it, &im, 41, [1, 1, 0, 0, 0, 0]);
+        let address = DATA + 940;
+        im.write(GuestAddr(address), b"\x01\0\0kept").unwrap();
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 49, [listener, address, 7, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 50, [listener, 1, 0, 0, 0, 0]),
+            0
+        );
+        let ((mut c, mut ct, cm), number) = spawn(&mut i, &mut it, &im);
+        assert_eq!(number, 2);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 1, byte), 1);
+        let client = syscall(&mut c, &mut ct, &cm, 41, [1, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 42, [client, address, 7, 0, 0, 0]),
+            0
+        );
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 61, [number, 0, 0, 0, 0, 0]),
+            number
+        );
+        let accepted = syscall(&mut i, &mut it, &im, 43, [listener, 0, 0, 0, 0, 0]);
+        assert!(accepted < 1 << 12);
+        let sender = credentials_pid(&mut i, &mut it, &im, far);
+        let peer = peer_pid(&mut i, &mut it, &im, accepted);
+        assert_eq!((sender, peer), (2, 2));
+    }
     #[test]
     fn pidfd_get_info_numbers_a_task_in_the_caller_s_namespace_only() {
         let (mut k, mut t, m) = setup();

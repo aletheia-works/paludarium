@@ -1053,7 +1053,11 @@ kernel.
   socket, the connecting process; and on the client, the listener's
   (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process,
   installed even when the length given holds only part of its number; it
-  can only be read (`setsockopt` is `ENOPROTOOPT`).
+  can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
+  `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
+  namespace, kept with the message and the socket as Linux keeps its
+  `struct pid`, so it stays once the process is reaped (0 for one the
+  reader's namespace does not number).
 
 - `SO_PASSSEC` is set and read back as on Linux, and with it a receiver
   with no control buffer finds `MSG_CTRUNC`; it gets no `SCM_SECURITY`

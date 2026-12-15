@@ -38396,6 +38396,102 @@ static int affinity_reuse_case(void) {
     printf("outer=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
 }
+/* unix-pid-namespace: the process SO_PEERCRED of `fd` names. */
+static int unix_ns_peer(int fd) {
+    struct ucred cred = {-1, 0, 0};
+    socklen_t len = sizeof cred;
+    getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len);
+    return cred.pid;
+}
+/* unix-pid-namespace: receives one message and gives the process its
+   SCM_CREDENTIALS names, or -1. */
+static int unix_ns_sender(int fd) {
+    char data[8];
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(struct ucred))]; } control;
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                       .msg_controllen = sizeof control.bytes};
+    if (recvmsg(fd, &m, MSG_DONTWAIT) < 0) return -1;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    if (!c || c->cmsg_type != SCM_CREDENTIALS) return -1;
+    struct ucred cred;
+    memcpy(&cred, CMSG_DATA(c), sizeof cred);
+    return cred.pid;
+}
+/* unix-pid-namespace, the init: of a child still a zombie and of one
+   reaped, the number in a message it sent, in one that names it, as the
+   peer that connected and as the one that listened. */
+static int unix_ns_init(const int *pair, const char *const *names) {
+    int outside = unix_ns_sender(pair[1]), maker = unix_ns_peer(pair[1]);
+    printf("outside: sender=%d peer=%d\n", outside, maker);
+    for (int reaped = 0; reaped < 2; reaped++) {
+        struct sockaddr_un own, theirs;
+        socklen_t own_len = unix_abstract(&own, names[2 * reaped]);
+        socklen_t their_len = unix_abstract(&theirs, names[2 * reaped + 1]);
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0), other = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (bind(listener, (void *)&own, own_len) || listen(listener, 1)) return 91;
+        if (bind(other, (void *)&theirs, their_len)) return 92;
+        int go[2], ready[2];
+        if (pipe(go) || pipe(ready)) return 93;
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+            char b = 'c';
+            int client = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (write(pair[0], &b, 1) != 1 || connect(client, (void *)&own, own_len) || listen(other, 1)) _exit(1);
+            if (write(ready[1], &b, 1) != 1 || read(go[0], &b, 1) != 1) _exit(2);
+            _exit(0);
+        }
+        char b = 'i';
+        if (read(ready[0], &b, 1) != 1) return 94;
+        /* The init, with CAP_SYS_ADMIN, names the child as the sender. */
+        long named = send_credentials(pair[0], "n", child, getuid(), getgid(), CMSG_LEN(sizeof(struct ucred)));
+        if (write(go[1], &b, 1) != 1) return 95;
+        siginfo_t si;
+        waitid(P_PID, child, &si, WEXITED | WNOWAIT);
+        if (reaped) waitpid(child, NULL, 0);
+        int accepted = accept(listener, NULL, NULL);
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        int connected = connect(client, (void *)&theirs, their_len);
+        int sender = unix_ns_sender(pair[1]), given = unix_ns_sender(pair[1]);
+        int connector = unix_ns_peer(accepted), listened = unix_ns_peer(client);
+        printf("%s: child=%d exit=%d sender=%d named=%ld as=%d connected=%d listened=%d,%d\n",
+               reaped ? "reaped" : "zombie", child, si.si_status, sender, named, given, connector, connected,
+               listened);
+        if (!reaped) waitpid(child, NULL, 0);
+        close(accepted);
+        close(client);
+        close(listener);
+        close(other);
+        close(go[0]);
+        close(go[1]);
+        close(ready[0]);
+        close(ready[1]);
+    }
+    fflush(stdout);
+    return 0;
+}
+/* SCM_CREDENTIALS and SO_PEERCRED in a nested PID namespace: Linux keeps
+   a struct pid with the message and the socket and numbers it for the
+   reader (pid_vnr), so a task keeps its number once it is reaped, and one
+   from outside is 0. */
+static int unix_pid_namespace_case(void) {
+    const char *const names[] = {"pidns-connect-0", "pidns-listen-0", "pidns-connect-1", "pidns-listen-1"};
+    int pair[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 90;
+    setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on);
+    if (write(pair[0], "o", 1) != 1) return 90;
+    printf("unshare=%d\n", unshare(CLONE_NEWPID));
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) _exit(unix_ns_init(pair, names));
+    int status = 0;
+    waitpid(init, &status, 0);
+    printf("init exit=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    close(pair[0]);
+    close(pair[1]);
+    return 0;
+}
 
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
@@ -49212,6 +49308,7 @@ int main(int argc, char **argv) {
         close(pipe_fds[0]);
         return 0;
     }
+    if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()
            (af_unix.c): none before listen or connect, the listen()er's own

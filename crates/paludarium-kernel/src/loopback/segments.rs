@@ -1481,7 +1481,9 @@ impl Flows {
             }
             let timeless = self.timeless;
             let quota = room.min((s.cwnd / 2).max(1)).min(WINDOW / 2 / s.mss).max(1);
-            let quota = if probe { 1 } else { quota };
+            // Urgent data goes one segment to a packet (`tcp_write_xmit`).
+            let urgent = s.urgent > s.una;
+            let quota = if probe || urgent { 1 } else { quota };
             let mut len = data.min(u64::from(quota) * u64::from(s.mss)) as u32;
             if u64::from(len) > window {
                 len = window as u32;
@@ -1489,7 +1491,6 @@ impl Flows {
             }
             let last = u64::from(len) == data;
             let part = len % s.mss;
-            let urgent = s.urgent > s.una;
             let holds = match nagle {
                 Nagle::Push => false,
                 Nagle::Cork => true,

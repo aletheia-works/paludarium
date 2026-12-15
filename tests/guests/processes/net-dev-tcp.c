@@ -10,10 +10,10 @@
    closes with a linger time of 0 once the connection has ended both ways,
    or been reset, sends nothing, and its peer reads no error. With each
    step, the Tcp line of the namespace's /proc/net/snmp, which counts its
-   own side alone. Then,
-   with IPv6 off in A and in another namespace, B, a pair, va (1000,
-   10.0.0.1/24) in A and vb (1001, 10.0.0.2/24) in B, carries the same,
-   after the ARP request and answer. What is waited for is polled: the
+   own side alone. Then, with IPv6 off in A and in another namespace, B,
+   a pair, va (1000, 10.0.0.1/24) in A and vb (1001, 10.0.0.2/24) in B,
+   carries the same, after the ARP request and answer; and last a write of
+   several segments, plain and urgent. What is waited for is polled: the
    connection's TCP_INFO until nothing is unacknowledged, or a side is
    in the state it waits for; the case ends before ARP's timers (5 s)
    would probe again. */
@@ -319,6 +319,45 @@ static void tcp(int fd, int family, const char *ip, int port, int l, const char 
     snprintf(text, sizeof text, "%s, reset", label);
     counters(fd, text);
 }
+/* What va has sent, of A's /proc/net/dev: packets and bytes. */
+static void sent(long *packets, long *bytes) {
+    char line[512];
+    FILE *f = fopen("/proc/net/dev", "r");
+    *packets = *bytes = -1;
+    while (f && fgets(line, sizeof line, f)) {
+        char *at = strstr(line, "va:");
+        if (at) sscanf(at + 3, "%*d %*d %*d %*d %*d %*d %*d %*d %ld %ld", bytes, packets);
+    }
+    if (f) fclose(f);
+}
+/* Writes five segments' worth (of 1448 bytes) at once across the pair,
+   plain and then urgent with MSG_OOB, to the listener `l`: how many
+   packets va sends of each. Urgent data goes one segment to a packet
+   (tcp_write_xmit, tcp_urg_mode); the plain goes in fewer, however the
+   kernel sizes them. The peer sends nothing, so va acknowledges nothing. */
+static void urgent(int l) {
+    static char data[5 * 1448];
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(7000)};
+    inet_pton(AF_INET, "10.0.0.2", &to.sin_addr);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    printf("urgent: connect=%ld", result(connect(c, (void *)&to, sizeof to)));
+    int x = accept(l, NULL, NULL);
+    printf(" accept=%d settled=%d\n", x >= 0, settle(c, 0));
+    for (int oob = 0; oob < 2; oob++) {
+        long packets[2], bytes[2];
+        sent(&packets[0], &bytes[0]);
+        long wrote = result(send(c, data, sizeof data, oob ? MSG_OOB : 0));
+        int late = settle(c, 0);
+        sent(&packets[1], &bytes[1]);
+        printf("%s: wrote=%ld settled=%d", oob ? "urgent" : "plain", wrote, late);
+        if (oob)
+            printf(" packets=%ld bytes=%ld\n", packets[1] - packets[0], bytes[1] - bytes[0]);
+        else
+            printf(" fewer than 5 packets=%d\n", packets[1] - packets[0] < 5);
+    }
+    close(x);
+    close(c);
+}
 static int listener(int family, const char *ip, int port) {
     int fd = socket(family, SOCK_STREAM, 0);
     int one = 1;
@@ -378,5 +417,7 @@ int main(int argc, char **argv) {
     tcp(ctl, AF_INET, "10.0.0.2", 7000, lb, "10.0.0.2 across the pair");
     printf("setns=%ld\n", result(setns(ns_b, CLONE_NEWNET)));
     counters(far, "B");
+    printf("setns=%ld\n", result(setns(ns_a, CLONE_NEWNET)));
+    urgent(lb);
     return 0;
 }

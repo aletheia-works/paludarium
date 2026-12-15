@@ -399,6 +399,18 @@ fn urgent_data_does_not_wait() {
 }
 
 #[test]
+fn urgent_data_goes_a_segment_at_a_time() {
+    let sent = |urgent: bool| {
+        let mut f = Flows::new(1448, Some(0));
+        f.take_sent();
+        write(&mut f, 0, 5 * 1448, Push { urgent, ..PLAIN }, 0);
+        f.take_sent()[0].clone()
+    };
+    assert_eq!(sent(false), [HEADER + 5 * 1448]);
+    assert_eq!(sent(true), [HEADER + 1448; 5]);
+}
+
+#[test]
 fn a_reset_is_heard() {
     let mut f = flows();
     f.reset(1, 0);

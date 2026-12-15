@@ -6428,6 +6428,7 @@ mod shm {
             ("protected_hardlinks", 1),
             ("protected_fifos", 2),
             ("protected_regular", 2),
+            ("protected_symlinks", 1),
         ] {
             let (path, name) = (format!("/proc/sys/fs/{name}"), format!("../fs/{name}"));
             assert_eq!(read_proc(&mut k, &mut t, &m, &path), "0\n");

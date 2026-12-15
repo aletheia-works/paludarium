@@ -165,6 +165,9 @@ pub struct Files {
     slots: Arc<AtomicU32>,
     /// The machine's `fs.nr_open` ([`crate::sysctl::Machine::nr_open`]).
     pub(crate) nr_open: Arc<AtomicU32>,
+    /// The machine's `fs.protected_symlinks`
+    /// ([`crate::permissions::may_follow_links`]).
+    pub(crate) protected_symlinks: Arc<std::sync::atomic::AtomicI32>,
     cwd: Arc<Mutex<Vec<u8>>>,
     /// The working directory's hold on its file, as `fs->pwd` holds its
     /// dentry; shared with the cwd.
@@ -402,6 +405,7 @@ impl Default for Files {
             reserved: Arc::default(),
             slots: Arc::new(AtomicU32::new(Slots::FIRST)),
             nr_open: Arc::new(AtomicU32::new(crate::sysctl::NR_OPEN)),
+            protected_symlinks: Arc::default(),
             cwd: Arc::new(Mutex::new(b"/".to_vec())),
             home: Arc::default(),
             cwd_task: Arc::default(),
@@ -2241,6 +2245,7 @@ fn lookup(
     follow: bool,
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
     let p = c.files.path(dir, raw.clone())?;
+    crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
         true => c
             .files
@@ -2428,7 +2433,9 @@ fn change_generated_file(
 /// ([`Files::named`]).
 fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
     let p = c.files.named(dir, raw.clone())?;
-    crate::permissions::search(c.files, &c.process.credentials, dir, &raw, follow)?;
+    let credentials = &c.process.credentials;
+    crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
+    crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
     Ok(p)
 }
 /// The target of `mount` or `umount2` at `ptr`, as `user_path_at` finds it
@@ -2932,6 +2939,7 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         (d.file.stat()?, d.path, false)
     } else {
         let p = c.files.path(dir, raw.clone())?;
+        crate::permissions::may_follow_links(c.files, &creds, dir, &raw, follow)?;
         crate::permissions::search(c.files, &creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
         // own mount.
@@ -9950,6 +9958,10 @@ fn resolve_scoped(
         let Some(link) = LinkPath::of(c, &candidate)? else {
             continue;
         };
+        // Before a walk that follows none refuses it (`pick_link`).
+        if last {
+            crate::permissions::may_follow_link(c.files, &c.process.credentials, &candidate)?;
+        }
         if resolve & RESOLVE_NO_SYMLINKS != 0 {
             return Err(Errno(40)); // ELOOP
         }

@@ -63,9 +63,9 @@ On x86-64 Linux, `mise run test:diff` needs
 `sudo sysctl -w kernel.core_pattern=core kernel.core_uses_pid=0` for the
 core-dump case and `sudo sysctl -w net.unix.max_dgram_qlen=10` for the
 unix-datagram case, as CI sets. The protected-names case needs
-`fs.protected_hardlinks`, `fs.protected_fifos` and `fs.protected_regular` to be
-1 or more, and fails, naming the one, where the host has one at 0; CI sets them
-to 1, 1 and 2.
+`fs.protected_hardlinks`, `fs.protected_fifos`, `fs.protected_regular` and
+`fs.protected_symlinks` to be 1 or more, and fails, naming the one, where the
+host has one at 0; CI sets `fs.protected_regular` to 2 and the others to 1.
 A new process case is a mode of a guest in `tests/guests/processes` and one
 line of the `cases!` list of `crates/paludarium-harness/tests/diff_processes.rs`,
 in its place by test name, with `root` when Linux's side must run as root and a

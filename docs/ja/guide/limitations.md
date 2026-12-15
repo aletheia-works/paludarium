@@ -1406,9 +1406,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   確かめていません。
   ファイルのうち、`/proc` と `/dev` の下は確かめません。ただし、`/dev/shm` と
   `/dev/mqueue` での `O_CREAT` のオープンは、`fs.protected_fifos` と
-  `fs.protected_regular` のとおりに断ります。`fs.protected_symlinks` はなく、
-  カーネルの既定値の 0 として振る舞います。多くのディストリビューションは
-  これを上げています。set-user-ID や
+  `fs.protected_regular` のとおりに断り、`/dev/shm` のリンクは
+  `fs.protected_symlinks` のとおりに断ります。これらと `fs.protected_hardlinks` は、
+  最初はカーネルの既定値の 0 です。多くのディストリビューションは
+  これらを上げています。set-user-ID や
   set-group-ID のプログラムは持ち主やグループになり、ファイルケーパビリティの
   あるプログラムはそれを得ます。ほかのプロセスが呼んだ側と作業ディレクトリを
   共有していても（`CLONE_FS`）同じです。Linux なら `CAP_SETUID` がなければ実 ID を

@@ -6028,7 +6028,12 @@ impl Kernel {
                 group: &self.group,
                 processes: &self.processes,
             };
-            crate::files::exec_jumped(&c, dir, &raw, a[3] & AT_SYMLINK_NOFOLLOW == 0)?
+            let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+            if !raw.is_empty() {
+                let creds = &c.process.credentials;
+                crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
+            }
+            crate::files::exec_jumped(&c, dir, &raw, follow)?
         };
         let program = match &jumped {
             Some(path) => crate::files::exec_program_at(&self.files, process, path.clone(), a[3])?,

@@ -50,9 +50,10 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   環境では、そう伝えて止まります。
 
 - protected-names のケースでは、`fs.protected_hardlinks`、`fs.protected_fifos`、
-  `fs.protected_regular` が 1 以上である必要があります。比べるのは、そのときに Linux が
-  断る操作だからです。ハーネスはホストの値を読んで出力し、エミュレーターのゲストだけに
-  渡します。CI では `sysctl` で 1、1、2 に設定します。0 のものがあれば、その名前を
+  `fs.protected_regular`、`fs.protected_symlinks` が 1 以上である必要があります。
+  比べるのは、そのときに Linux が断る操作だからです。ハーネスはホストの値を読んで
+  出力し、エミュレーターのゲストだけに渡します。CI では `sysctl` で
+  `fs.protected_regular` を 2 に、ほかを 1 に設定します。0 のものがあれば、その名前を
   挙げて失敗します。
 
 - perf の抑制のケースでは、Linux がティックのどの割り込みでも抑えるよう

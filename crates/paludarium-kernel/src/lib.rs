@@ -1363,6 +1363,8 @@ impl Kernel {
         let processes = Arc::new(processes);
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
+        // And every path walk asks the machine's `fs.protected_symlinks`.
+        files.protected_symlinks = Arc::clone(&processes.sysctls.protected_symlinks);
         Kernel {
             host,
             process: Process { pid: 1 },

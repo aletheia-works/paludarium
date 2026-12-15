@@ -10,6 +10,7 @@ use crate::credentials::Credentials;
 use crate::files::{Files, attributes};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
+use std::sync::atomic::Ordering;
 
 pub(crate) const MAY_EXEC: u32 = 1;
 pub(crate) const MAY_WRITE: u32 = 2;
@@ -336,6 +337,84 @@ pub(crate) fn may_link(creds: &Credentials, file: &FileStat) -> Result<(), Errno
     }
 }
 
+/// `may_follow_link` with `fs.protected_symlinks` set, the check of a
+/// symbolic link at `path` that a path, or such a link, ends in: in a sticky
+/// directory others may write, only the link's owner follows it, or anyone
+/// if the directory's owner made it, whatever capabilities the thread has
+/// (`EACCES`). It comes before the `ELOOP` of a walk or a mount that follows
+/// no link (`pick_link`).
+pub(crate) fn may_follow_link(
+    files: &Files,
+    creds: &Credentials,
+    path: &[u8],
+) -> Result<(), Errno> {
+    if files.protected_symlinks.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let fs = files.fs();
+    let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    let (Ok(link), Ok(parent)) = (
+        fs.metadata(path, false),
+        fs.metadata(&path[..at.max(1)], true),
+    ) else {
+        return Ok(());
+    };
+    if link.mode & TYPE == SYMLINK
+        && parent.mode & 0o1002 == 0o1002
+        && link.uid != creds.fsuid
+        && link.uid != parent.uid
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+/// [`may_follow_link`] of each link a lookup of `raw` from `dir` follows at
+/// its end: the last name's when `follow` or a trailing slash says so, and
+/// the one its target ends in, and so on. A link on the way to another name
+/// is not checked, and what a walk fails at before is left for the call to
+/// find.
+pub(crate) fn may_follow_links(
+    files: &Files,
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<(), Errno> {
+    if files.protected_symlinks.load(Ordering::Relaxed) == 0 || !follow && raw.last() != Some(&b'/')
+    {
+        return Ok(());
+    }
+    let Ok(mut path) = files.path(dir, raw.to_vec()) else {
+        return Ok(());
+    };
+    // As many as a walk follows (`MAXSYMLINKS`).
+    for _ in 0..40 {
+        path.truncate(trimmed(&path).len());
+        let fs = files.fs();
+        if !last_is_name(&path)
+            || !fs
+                .metadata(&path, false)
+                .is_ok_and(|stat| stat.mode & TYPE == SYMLINK)
+        {
+            return Ok(());
+        }
+        may_follow_link(files, creds, &path)?;
+        let Ok(target) = fs.follow_link(&path) else {
+            return Ok(());
+        };
+        if target.first() == Some(&b'/') {
+            path = files.root();
+            path.extend_from_slice(&target);
+        } else {
+            let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+            path.truncate(at);
+            path.extend_from_slice(&target);
+        }
+    }
+    Ok(())
+}
+
 /// What a path walk found: the directory that holds the last component and
 /// the file it names. A file that is not there has a directory and no
 /// file; with neither, the walk could not tell (a missing or non-directory
@@ -547,6 +626,7 @@ pub(crate) fn open(
     {
         return Err(Errno::EISDIR);
     }
+    may_follow_links(files, creds, dir, raw, follow)?;
     let found = search(files, creds, dir, raw, follow)?;
     open_writable(files, dir, raw, flags, follow)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
@@ -857,6 +937,7 @@ pub(crate) fn remove_set_ids(creds: &Credentials, file: &dyn FileHandle) {
 /// whatever it is.
 pub(crate) fn connect(files: &Files, creds: &Credentials, raw: &[u8]) -> Result<(), Errno> {
     const AT_FDCWD: u64 = -100i64 as u64;
+    may_follow_links(files, creds, AT_FDCWD, raw, true)?;
     match search(files, creds, AT_FDCWD, raw, true)?.file {
         Some(file) => permission(creds, &file, MAY_WRITE),
         None => Ok(()),
@@ -928,6 +1009,7 @@ pub(crate) fn exec(
     // A descriptor's own file (`AT_EMPTY_PATH`) is searched for in no
     // directory.
     if !raw.is_empty() {
+        may_follow_links(files, creds, dir, raw, true)?;
         search(files, creds, dir, raw, true)?;
     }
     let stat = match files.fs().metadata(path, true) {

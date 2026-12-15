@@ -37552,6 +37552,14 @@ static void pn_opens(const char *who, int nobody, int fifos, int regular) {
     int roots_fifo = pn_open("others/root-fifo", O_RDWR | O_CREAT);
     printf("%s own: regular=%d fifo=%d\n", who, mine, mine_fifo);
     printf("%s directory owner's: regular=%d fifo=%d\n", who, roots, roots_fifo);
+    /* By its descriptor's link, where /proc/self/fd is the directory that
+       counts. */
+    int held = open("others/regular", O_RDONLY | O_CLOEXEC);
+    char by_fd[32];
+    snprintf(by_fd, sizeof by_fd, "/proc/self/fd/%d", held);
+    int again = pn_open(by_fd, O_RDWR | O_CREAT);
+    close(held);
+    printf("%s others/regular by its descriptor, protected=%d: O_CREAT=%d\n", who, regular, again);
     /* Refused before it is truncated. */
     struct stat st = {0};
     int truncated = pn_open("others/text", O_WRONLY | O_CREAT | O_TRUNC);
@@ -37597,20 +37605,100 @@ static void pn_links(const char *who, int hardlinks) {
            closed_safe);
 }
 
-/* The protected-names case: fs.protected_hardlinks, fs.protected_fifos and
-   fs.protected_regular. They are the whole machine's, so Linux's side only
-   reads them. The emulator's are 0 at first: there the test gives Linux's
-   values as a further argument, "<hardlinks> <fifos> <regular>", which are
-   written before anything shows, so that both sides run with the same
-   ones. No symbolic link in a sticky directory is followed, as
-   fs.protected_symlinks would count too. */
+/* An openat2 of `path` with the RESOLVE_* flags `resolve`, closed again: 0
+   or -errno. */
+static int pn_openat2(const char *path, unsigned long long resolve) {
+    unsigned long long how[3] = {O_RDONLY | O_CLOEXEC, 0, resolve};
+    long fd = syscall(437, AT_FDCWD, path, how, sizeof how);
+    if (fd < 0) return -errno;
+    close((int)fd);
+    return 0;
+}
+
+/* The symbolic links, as root or as nobody, that a path ends in, in a sticky
+   directory others may write, by who owns them; then the same beside what
+   follows no link: RESOLVE_NO_SYMLINKS (4), whose ELOOP comes after. */
+static void pn_symlinks(const char *who, int nobody, int symlinks) {
+    const char *names[] = {"others/link",         "others/dangling",  "others/link-dir",    "others/link-dir/",
+                           "others/link-dir/in",  "others/root-link", "others/nobody-link", "others/root-to-link",
+                           "group/link",          "plain/link",       "plain/to-others"};
+    for (int i = 0; i < 11; i++) {
+        struct stat st;
+        char text[64];
+        int opened = pn_open(names[i], O_RDONLY);
+        int found = stat(names[i], &st) ? -errno : 0;
+        int itself = lstat(names[i], &st) ? -errno : 0;
+        int none = pn_openat2(names[i], 4);
+        long read = readlink(names[i], text, sizeof text);
+        if (read < 0) read = -errno;
+        printf("%s %s, protected=%d: open=%d stat=%d lstat=%d no-symlinks=%d readlink=%ld\n", who, names[i], symlinks,
+               opened, found, itself, none, read);
+    }
+    /* A name to make or to remove is no link to follow, with a slash after
+       it either. */
+    const char *kept[] = {"others/link", "others/link/", "others/link-dir/", "others/dangling/"};
+    for (int i = 0; i < 4; i++) {
+        int directory = mkdir(kept[i], 0755) ? -errno : 0;
+        int node = mknod(kept[i], S_IFREG | 0600, 0) ? -errno : 0;
+        int fifo = mknod(kept[i], S_IFIFO | 0600, 0) ? -errno : 0;
+        int symbolic = symlink("x", kept[i]) ? -errno : 0;
+        int linked = link("to/in", kept[i]) ? -errno : 0;
+        printf("%s makes %s: mkdir=%d mknod=%d fifo=%d symlink=%d link=%d\n", who, kept[i], directory, node, fifo,
+               symbolic, linked);
+        if (i == 0 || nobody) continue;
+        int removed = unlink(kept[i]) ? -errno : 0;
+        int moved = rename(kept[i], "others/moved") ? -errno : 0;
+        int created = pn_open(kept[i], O_RDWR | O_CREAT);
+        printf("%s removes %s: unlink=%d rename=%d O_CREAT=%d\n", who, kept[i], removed, moved, created);
+    }
+    /* linkat's old name, followed, comes before its new one, in use. */
+    int old_first = linkat(AT_FDCWD, "others/link", AT_FDCWD, "to/in", AT_SYMLINK_FOLLOW) ? -errno : 0;
+    int not_followed = linkat(AT_FDCWD, "others/link", AT_FDCWD, "to/in", 0) ? -errno : 0;
+    printf("%s linkat others/link, protected=%d: followed=%d itself=%d\n", who, symlinks, old_first, not_followed);
+    int made = pn_open("others/dangling", O_RDWR | O_CREAT);
+    printf("%s others/dangling, protected=%d: O_CREAT=%d\n", who, symlinks, made);
+    char shm[64];
+    snprintf(shm, sizeof shm, "/dev/shm/protected-%d-link", (int)getppid());
+    int shared = pn_open(shm, O_RDONLY);
+    printf("%s /dev/shm, protected=%d: link=%d\n", who, symlinks, shared);
+    if (nobody) return;
+    /* A mount that follows no link, in a mount namespace of this child's:
+       its ELOOP comes after too. */
+    int apart = unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) ||
+                        mount("others", "others", NULL, MS_BIND, NULL) ||
+                        mount(NULL, "others", NULL, MS_REMOUNT | MS_BIND | 256, NULL)
+                    ? -errno
+                    : 0;
+    int other = pn_open("others/link", O_RDONLY);
+    int roots = pn_open("others/root-link", O_RDONLY);
+    int through = pn_open("others/link-dir/in", O_RDONLY);
+    printf("nosymfollow: mounted=%d, protected=%d: link=%d\n", apart, symlinks, other);
+    printf("nosymfollow: root-link=%d link-dir/in=%d\n", roots, through);
+}
+
+/* A symbolic link at `path` to `target`, owned by `uid`. */
+static void pn_link(const char *target, const char *path, uid_t uid) {
+    unlink(path);
+    if (symlink(target, path) || lchown(path, uid, uid)) {
+        printf("symlink %s: errno=%d\n", path, errno);
+        fflush(stdout);
+        _exit(71);
+    }
+}
+
+/* The protected-names case: fs.protected_hardlinks, fs.protected_fifos,
+   fs.protected_regular and fs.protected_symlinks. They are the whole
+   machine's, so Linux's side only reads them. The emulator's are 0 at
+   first: there the test gives Linux's values as a further argument,
+   "<hardlinks> <fifos> <regular> <symlinks>", which are written before
+   anything shows, so that both sides run with the same ones. */
 static int protected_names_case(const char *values) {
     const char *files[] = {"/proc/sys/fs/protected_hardlinks", "/proc/sys/fs/protected_fifos",
-                           "/proc/sys/fs/protected_regular"};
-    int set[3] = {0};
+                           "/proc/sys/fs/protected_regular", "/proc/sys/fs/protected_symlinks"};
+    int set[4] = {0};
     if (values) {
-        if (sscanf(values, "%d %d %d", &set[0], &set[1], &set[2]) != 3) return 72;
-        for (int i = 0; i < 3; i++) {
+        if (sscanf(values, "%d %d %d %d", &set[0], &set[1], &set[2], &set[3]) != 4) return 72;
+        for (int i = 0; i < 4; i++) {
             char text[16];
             int length = snprintf(text, sizeof text, "%d\n", set[i]);
             int fd = open(files[i], O_WRONLY | O_CLOEXEC);
@@ -37618,8 +37706,8 @@ static int protected_names_case(const char *values) {
             close(fd);
         }
     }
-    long long now[3] = {-1, -1, -1};
-    for (int i = 0; i < 3; i++) {
+    long long now[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 4; i++) {
         char buf[64];
         struct stat st = {0};
         int formed = sl_number(files[i], buf, sizeof buf, &now[i]);
@@ -37661,6 +37749,23 @@ static int protected_names_case(const char *values) {
     char shm[64];
     snprintf(shm, sizeof shm, "/dev/shm/protected-%d", (int)getpid());
     pn_make(shm, S_IFREG | 0666, 2000);
+    if (mkdir("to", 0755)) return 79;
+    pn_make("to/in", S_IFREG | 0666, 0);
+    const struct {
+        const char *target, *path;
+        uid_t uid;
+    } links[] = {{"../to/in", "others/link", 2000},
+                 {"../to", "others/link-dir", 2000},
+                 {"../to/in", "others/root-link", 0},
+                 {"../to/in", "others/nobody-link", 65534},
+                 {"link", "others/root-to-link", 0},
+                 {"../to/in", "group/link", 2000},
+                 {"../to/in", "plain/link", 2000},
+                 {"../others/link", "plain/to-others", 2000}};
+    for (int i = 0; i < 8; i++) pn_link(links[i].target, links[i].path, links[i].uid);
+    char shm_link[64];
+    snprintf(shm_link, sizeof shm_link, "/dev/shm/protected-%d-link", (int)getpid());
+    pn_link("/proc/self/status", shm_link, 2000);
     for (int nobody = 0; nobody < 2; nobody++) {
         const char *who = nobody ? "nobody" : "root";
         int text = open("text", O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -37668,6 +37773,9 @@ static int protected_names_case(const char *values) {
             rename("text", "others/text"))
             return 77;
         close(text);
+        /* Where the last one's O_CREAT through it may have made a file. */
+        unlink("plain/made");
+        pn_link("../plain/made", "others/dangling", 2000);
         fflush(stdout);
         pid_t child = fork();
         if (child == 0) {
@@ -37676,10 +37784,12 @@ static int protected_names_case(const char *values) {
             pn_opens(who, nobody, (int)now[1], (int)now[2]);
             pn_links(who, (int)now[0]);
             if (nobody)
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < 4; i++) {
                     int opened = pn_open(files[i], O_WRONLY);
                     printf("%s opens %s to write: %d\n", who, files[i], opened);
                 }
+            /* Last, as root's goes to a mount namespace of its own. */
+            pn_symlinks(who, nobody, (int)now[3]);
             fflush(stdout);
             _exit(0);
         }
@@ -37688,6 +37798,9 @@ static int protected_names_case(const char *values) {
         printf("%s: status=%x\n", who, status);
     }
     unlink(shm);
+    unlink(shm_link);
+    unlink("to/in");
+    rmdir("to");
     /* Everything in the directories, then they go. */
     for (int i = 0; i < 5; i++) {
         DIR *dir = opendir(dirs[i].name);

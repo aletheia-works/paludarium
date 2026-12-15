@@ -1755,9 +1755,10 @@ verified.
   files but nowhere else yet.
   Of the files, those under `/proc` and `/dev` are
   not checked but for the `O_CREAT` opens in `/dev/shm` and `/dev/mqueue` that
-  `fs.protected_fifos` and `fs.protected_regular` refuse. There is no
-  `fs.protected_symlinks`, which acts as 0, the kernel's default, and which
-  many distributions raise. A
+  `fs.protected_fifos` and `fs.protected_regular` refuse, and the links in
+  `/dev/shm` that `fs.protected_symlinks` does. These and
+  `fs.protected_hardlinks` are 0 at first, the kernel's default, which many
+  distributions raise. A
   set-user-ID or set-group-ID program takes its owner or group, and a
   program with file capabilities takes them, even when another process
   shares the caller's working directory (`CLONE_FS`),

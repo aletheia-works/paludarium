@@ -98,6 +98,8 @@
 //! `fs/namei.c` has them: whether a user may link a file that is not its
 //! own ([`crate::permissions::may_link`]), and open with `O_CREAT` one that
 //! is there in a sticky directory ([`crate::permissions::may_create_in_sticky`]).
+//! `protected_symlinks` (0 or 1), as they are, is whether a user may follow
+//! another's symbolic link in one ([`crate::permissions::may_follow_links`]).
 //! `/proc/sys/vm/mmap_min_addr` is the machine's `unsigned long`
 //! (`proc_doulongvec_minmax`), root's of mode 0644, 65536 at first, below
 //! which nothing is mapped without a fixed address, nor with one without
@@ -587,10 +589,12 @@ pub(crate) enum Kernel {
     /// is not of the same IDs ([`crate::processes::Dumpable`]).
     SuidDumpable,
     /// `/proc/sys/fs/protected_hardlinks`, `protected_fifos` and
-    /// `protected_regular` (`fs/namei.c`), the machine's `int`s.
+    /// `protected_regular` (`fs/namei.c`), the machine's `int`s, and
+    /// `protected_symlinks`.
     ProtectedHardlinks,
     ProtectedFifos,
     ProtectedRegular,
+    ProtectedSymlinks,
     /// `/proc/sys/vm/mmap_min_addr` (`security/min_addr.c`), the machine's
     /// `unsigned long`, which every address space looks at
     /// ([`paludarium_mmu::MinAddr`]).
@@ -775,6 +779,7 @@ impl Kernel {
                 | Self::ProtectedHardlinks
                 | Self::ProtectedFifos
                 | Self::ProtectedRegular
+                | Self::ProtectedSymlinks
                 | Self::MmapMinAddr
                 | Self::MaxMapCount
         )
@@ -831,6 +836,9 @@ pub(crate) struct Machine {
     protected_hardlinks: AtomicI32,
     protected_fifos: AtomicI32,
     protected_regular: AtomicI32,
+    /// `fs.protected_symlinks`, 0 at first, which every process's path
+    /// walks look at ([`crate::files::Files`] shares it).
+    pub(crate) protected_symlinks: Arc<AtomicI32>,
     /// `vm.mmap_min_addr`, which each address space of the machine shares
     /// ([`paludarium_mmu::AddressSpace::with_min_addr`]).
     pub(crate) mmap_min_addr: paludarium_mmu::MinAddr,
@@ -870,6 +878,7 @@ impl Default for Machine {
             protected_hardlinks: AtomicI32::new(0),
             protected_fifos: AtomicI32::new(0),
             protected_regular: AtomicI32::new(0),
+            protected_symlinks: Arc::default(),
             mmap_min_addr: Arc::new(AtomicU64::new(paludarium_mmu::MMAP_MIN_ADDR)),
             max_map_count: Arc::new(AtomicI32::new(paludarium_mmu::DEFAULT_MAX_MAP_COUNT)),
             boot_id: std::sync::OnceLock::new(),
@@ -1044,6 +1053,7 @@ impl Machine {
             Kernel::ProtectedHardlinks => self.protected_hardlinks.load(Ordering::SeqCst),
             Kernel::ProtectedFifos => self.protected_fifos.load(Ordering::SeqCst),
             Kernel::ProtectedRegular => self.protected_regular.load(Ordering::SeqCst),
+            Kernel::ProtectedSymlinks => self.protected_symlinks.load(Ordering::SeqCst),
             Kernel::PtraceScope => self.ptrace_scope(),
             Kernel::UnprivilegedUserfaultfd => self.unprivileged_userfaultfd.load(Ordering::SeqCst),
             Kernel::OvercommitMemory => self.overcommit_memory.load(Ordering::SeqCst),
@@ -1099,9 +1109,13 @@ impl Machine {
                 self.suid_dumpable.store(value, Ordering::SeqCst);
                 return Ok(consumed);
             }
-            Kernel::ProtectedHardlinks | Kernel::ProtectedFifos | Kernel::ProtectedRegular => {
+            Kernel::ProtectedHardlinks
+            | Kernel::ProtectedFifos
+            | Kernel::ProtectedRegular
+            | Kernel::ProtectedSymlinks => {
                 let (sysctl, most) = match file {
                     Kernel::ProtectedHardlinks => (&self.protected_hardlinks, 1),
+                    Kernel::ProtectedSymlinks => (&*self.protected_symlinks, 1),
                     Kernel::ProtectedFifos => (&self.protected_fifos, 2),
                     _ => (&self.protected_regular, 2),
                 };
@@ -1345,6 +1359,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/fs/protected_fifos" => Some(Entry::Kernel(Kernel::ProtectedFifos)),
         b"/fs/protected_hardlinks" => Some(Entry::Kernel(Kernel::ProtectedHardlinks)),
         b"/fs/protected_regular" => Some(Entry::Kernel(Kernel::ProtectedRegular)),
+        b"/fs/protected_symlinks" => Some(Entry::Kernel(Kernel::ProtectedSymlinks)),
         b"/fs/suid_dumpable" => Some(Entry::Kernel(Kernel::SuidDumpable)),
         b"/kernel" => Some(Entry::Directory(Directory::Kernel)),
         b"/kernel/yama" => Some(Entry::Directory(Directory::Yama)),
@@ -1484,6 +1499,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"protected_fifos", DT_REG),
             (b"protected_hardlinks", DT_REG),
             (b"protected_regular", DT_REG),
+            (b"protected_symlinks", DT_REG),
             (b"suid_dumpable", DT_REG),
         ],
         Directory::Mqueue => SETTINGS.iter().map(|&(name, _)| (name, DT_REG)).collect(),
@@ -1651,6 +1667,7 @@ fn child(
             b"protected_fifos" => Some(Entry::Kernel(Kernel::ProtectedFifos)),
             b"protected_hardlinks" => Some(Entry::Kernel(Kernel::ProtectedHardlinks)),
             b"protected_regular" => Some(Entry::Kernel(Kernel::ProtectedRegular)),
+            b"protected_symlinks" => Some(Entry::Kernel(Kernel::ProtectedSymlinks)),
             b"suid_dumpable" => Some(Entry::Kernel(Kernel::SuidDumpable)),
             _ => None,
         },
@@ -1763,6 +1780,7 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::ProtectedHardlinks
         | Kernel::ProtectedFifos
         | Kernel::ProtectedRegular
+        | Kernel::ProtectedSymlinks
         | Kernel::MmapMinAddr
         | Kernel::MaxMapCount => Vec::new(),
     }
@@ -1861,6 +1879,7 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::ProtectedHardlinks
         | Kernel::ProtectedFifos
         | Kernel::ProtectedRegular
+        | Kernel::ProtectedSymlinks
         | Kernel::MmapMinAddr
         | Kernel::MaxMapCount => Err(Errno::EINVAL),
     }
@@ -3414,7 +3433,7 @@ mod tests {
             lookup(b"/proc/sys/fs/dir-notify-enable", None),
             Some(Entry::Kernel(Kernel::DirNotifyEnable))
         );
-        assert_eq!(entries_of(Directory::Fs, None).len(), 18);
+        assert_eq!(entries_of(Directory::Fs, None).len(), 19);
         assert_eq!(
             lookup(b"/proc/sys/fs/suid_dumpable", None),
             Some(Entry::Kernel(Kernel::SuidDumpable))
@@ -3426,6 +3445,10 @@ mod tests {
             ),
             (b"/proc/sys/fs/protected_fifos", Kernel::ProtectedFifos),
             (b"/proc/sys/fs/protected_regular", Kernel::ProtectedRegular),
+            (
+                b"/proc/sys/fs/protected_symlinks",
+                Kernel::ProtectedSymlinks,
+            ),
         ] {
             assert_eq!(lookup(path, None), Some(Entry::Kernel(file)));
         }

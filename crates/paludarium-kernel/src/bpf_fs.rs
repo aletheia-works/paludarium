@@ -196,6 +196,7 @@ pub(crate) fn get(
     let p = c.files.path(dir, raw.clone())?;
     lookup(c, &p)?;
     let creds = &c.process.credentials;
+    crate::permissions::may_follow_links(c.files, creds, dir, &raw, true)?;
     crate::permissions::search(c.files, creds, dir, &raw, true)?;
     let stat = c.files.fs().metadata(&p, true)?;
     // `path_permission` for ACC_MODE of the access.

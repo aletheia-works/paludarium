@@ -142,16 +142,18 @@ mod linux {
         Some((count?, runs))
     }
 
-    /// The host's `fs.protected_hardlinks`, `fs.protected_fifos` and
-    /// `fs.protected_regular`, as the protected-names case takes them for
-    /// its emulated side. They are the whole kernel's, so they are read and
-    /// never written; systemd sets them. With one at 0 Linux refuses nothing
-    /// for it, and the case would compare no refusal, so it fails there.
+    /// The host's `fs.protected_hardlinks`, `fs.protected_fifos`,
+    /// `fs.protected_regular` and `fs.protected_symlinks`, as the
+    /// protected-names case takes them for its emulated side. They are the
+    /// whole kernel's, so they are read and never written; systemd sets
+    /// them. With one at 0 Linux refuses nothing for it, and the case would
+    /// compare no refusal, so it fails there.
     fn protected_names() -> String {
         let values = [
             "protected_hardlinks",
             "protected_fifos",
             "protected_regular",
+            "protected_symlinks",
         ]
         .map(|name| {
             let path = format!("/proc/sys/fs/{name}");
@@ -1221,7 +1223,8 @@ mod linux {
         processes_proc_timerslack => ("proc-timerslack", "process", root),
         processes_process_vm => ("process-vm", "process"),
         processes_propagation => ("propagation", "process"),
-        // Makes files of other users, and opens and links them as two users.
+        // Makes files of other users, and opens, links and follows them as two
+        // users, root in a mount namespace of its own.
         processes_protected_names => ("protected-names", "process", root),
         // Makes a network namespace.
         processes_protocols => ("protocols", "process", root),

@@ -741,6 +741,16 @@ kernel.
   with any value, 0 as well, where others may write. No capability, not even
   root's, opens it.
 
+- `/proc/sys/fs/protected_symlinks` (0 or 1, 0 at first) is a file like
+  those. With it 1, a symbolic link that a path ends in, in a sticky
+  directory others may write, is followed only by its owner, or by anyone if
+  the directory's owner made it, and is `EACCES` for anyone else, root too,
+  as Linux's `may_follow_link` has it. So is the link such a link's target
+  ends in; a link on the way to another name is not checked. The check comes
+  before the target is looked up and before the `ELOOP` of a `nosymfollow`
+  mount and of `openat2`'s `RESOLVE_NO_SYMLINKS`, for every call that
+  follows the link, `connect`, `execve` and a script's interpreter as well.
+
 - `/proc/sys/fs/pipe-user-pages-soft` (16384 at first) and
   `/proc/sys/fs/pipe-user-pages-hard` (0, no limit) are the machine's,
   root's files of mode 0644 that take an `unsigned long`
@@ -5894,8 +5904,8 @@ kernel.
   `/proc/sys/fs` lists only these, `dir-notify-enable`, `fanotify`,
   `inotify`, `lease-break-time`, `leases-enable`, `mqueue`, `nr_open`,
   `pipe-max-size`, `pipe-user-pages-hard`, `pipe-user-pages-soft`,
-  `protected_fifos`, `protected_hardlinks`, `protected_regular` and
-  `suid_dumpable`.
+  `protected_fifos`, `protected_hardlinks`, `protected_regular`,
+  `protected_symlinks` and `suid_dumpable`.
 
 - `/proc/sys/fs/inotify` has the machine's inotify limits, root's regular
   files of mode 0644 that only root (user ID 0 outside any user namespace)

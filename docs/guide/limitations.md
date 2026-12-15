@@ -255,18 +255,19 @@ verified.
   of `hostname` and `domainname` polls them by descriptor number until one is
   ready, where Linux does in the order they changed, so that of several that
   changed another may be the one it has seen.
-  `vm/max_map_count` bounds only `mmap`, `shmat`, `brk`, `mprotect`,
-  `pkey_mprotect`, `munmap` and, in part, `mremap`: a VMA that `madvise`,
-  `mlock`, `mseal`, `mbind`, `prctl(PR_SET_VMA)` or a `userfaultfd`
-  registration splits is split past it, where Linux's `split_vma` refuses
-  that (`ENOMEM`). A move
+  `vm/max_map_count` bounds `mremap` only in part, and `mbind` not at all: a policy
+  that `mbind` gives part of a VMA does not split it in the mappings here
+  (`numa_maps` shows the part), so the VMA counts once and the call is
+  never refused for room, where Linux splits the VMA and its `split_vma`
+  refuses that past the limit (`ENOMEM`). A move
   by `mremap` asks first for room for the VMAs it may make only as much as
   Linux 7.0 and later kernels both do: it is `ENOMEM` with 3 VMAs fewer
   than the limit or more when it unmaps a fixed target first, else with 1,
-  where 7.0 refuses it with 5 and 3 fewer. An `mprotect`
-  that splits one VMA twice, of which only the second split is refused,
-  leaves that VMA whole, where Linux keeps the first split: two VMAs that
-  are alike, which the mappings here cannot tell from one.
+  where 7.0 refuses it with 5 and 3 fewer. A change that splits one VMA
+  twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
+  `userfaultfd` registration or its end), of which only the second split is
+  refused, leaves that VMA whole, where Linux keeps the first split: two
+  VMAs that are alike, which the mappings here cannot tell from one.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left

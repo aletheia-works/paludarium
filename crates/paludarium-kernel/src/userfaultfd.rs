@@ -1181,17 +1181,18 @@ fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64,
 }
 
 /// `UFFDIO_UNREGISTER` (`userfaultfd_unregister`): the range leaves the
-/// context, and the waits for its missing pages end.
+/// context, and the waits for its missing pages end, those of a VMA that
+/// would split past `vm.max_map_count` too, before its `ENOMEM`.
 fn unregister(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [start, len] = words::<2>(c, arg)?;
     validate(start, len, c.mem.min_addr())?;
-    for (from, to) in context
+    let done = context
         .memory
-        .userfault_unregister(start, start + len, context.id)?
-    {
+        .userfault_unregister(start, start + len, context.id)?;
+    for (from, to) in done.woken {
         context.wake(from, to - from);
     }
-    Ok(0)
+    done.refused.map_or(Ok(0), Err)
 }
 
 /// `UFFDIO_WRITEPROTECT` (`userfaultfd_writeprotect`): `EAGAIN` while an

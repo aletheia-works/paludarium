@@ -5926,13 +5926,18 @@ kernel.
   `/proc/<pid>/maps` lists them, every address space of the machine may
   have. With more than that, a new mapping (`mmap`, `shmat`) is `ENOMEM`
   and the break does not grow (`brk` gives the old one back), as `do_mmap`
-  and `do_brk_flags` refuse them; with as many, an `mprotect` that splits a
-  VMA it neither changes whole nor merges with a neighbour, and a `munmap`
-  or a fixed `mmap` that cuts a hole in one VMA, are `ENOMEM`, as
-  `split_vma` and `vms_gather_munmap_vmas` refuse them, and so is a move by
-  `mremap` close to it (see [limitations](./limitations)). When an `mprotect`
-  is refused the split of the last VMA it reaches, the VMAs before it keep
-  their new protection, as on Linux. `overcommit_memory` is the machine's, 0 at first, root's
+  and `do_brk_flags` refuse them; with as many, a change that splits a VMA
+  it neither changes whole nor merges with a neighbour (`mprotect`,
+  `madvise`, `mlock`, `mlock2`, `munlock`, `mseal`, `prctl(PR_SET_VMA)`, a
+  `userfaultfd` registration and its end), and a `munmap` or a fixed `mmap`
+  that cuts a hole in one VMA, are `ENOMEM` (`EAGAIN` for `madvise` and
+  `prctl(PR_SET_VMA)`, as `madvise_vma_behavior` gives it), as `split_vma`
+  and `vms_gather_munmap_vmas` refuse them, and so is a move by `mremap`
+  close to it (see [limitations](./limitations)). When a change is refused
+  the split of the last VMA it reaches, the VMAs before it keep the change,
+  as on Linux; a refused end of a `userfaultfd` registration has ended the
+  waits of that VMA's part and its pages' write protection first, as
+  `userfaultfd_unregister` does. `overcommit_memory` is the machine's, 0 at first, root's
   of mode 0644, and takes 0 to 2 (`proc_dointvec_minmax`, else `EINVAL`),
   which it reads back; at 2 (`OVERCOMMIT_NEVER`) `MAP_NORESERVE` no longer
   takes a mapping out of the charge (`VmFlags` shows `ac`, not `nr`), as

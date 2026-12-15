@@ -36787,6 +36787,52 @@ static long mmc_count(void) {
     return count;
 }
 
+/* What each change of a range that splits a VMA gave: 0 or -errno, and 1
+   when it was not made. */
+struct mmc_changes {
+    int advice, name, lock, seal, uffd_register, uffd_unregister;
+};
+
+/* Changes [at, at + len) of the 3-page mapping `whole` in turn, each undone
+   over all of it before the next, which splits nothing: MADV_DONTFORK, an
+   anonymous name, mlock, a userfaultfd's registration and, of a
+   registration of all of it, the range's unregistration. mseal is last, as
+   nothing undoes it; it is made only of a range that is refused. */
+static void mmc_change(char *at, long len, char *whole, struct mmc_changes *out) {
+    const long all = 3 * 4096;
+    out->advice = madvise(at, (size_t)len, MADV_DONTFORK) ? -errno : 0;
+    madvise(whole, (size_t)all, MADV_DOFORK);
+    out->name = syscall(SYS_prctl, 0x53564d41, 0, (unsigned long)at, len, (unsigned long)"mmc") ? -errno : 0;
+    syscall(SYS_prctl, 0x53564d41, 0, (unsigned long)whole, all, 0UL);
+    out->lock = mlock(at, (size_t)len) ? -errno : 0;
+    munlock(whole, (size_t)all);
+    long uffd = syscall(SYS_userfaultfd, O_CLOEXEC | 1 /* UFFD_USER_MODE_ONLY */);
+    unsigned long long api[3] = {0xAA, 0, 0};
+    if (uffd < 0 || ioctl((int)uffd, 0xC018AA3F /* UFFDIO_API */, api)) {
+        out->uffd_register = out->uffd_unregister = uffd < 0 ? -errno : 2;
+    } else {
+        unsigned long long reg[4] = {(unsigned long)at, (unsigned long long)len, 1 /* MISSING */, 0};
+        out->uffd_register = ioctl((int)uffd, 0xC020AA00 /* UFFDIO_REGISTER */, reg) ? -errno : 0;
+        unsigned long long range[2] = {(unsigned long)whole, (unsigned long long)all};
+        ioctl((int)uffd, 0x8010AA01 /* UFFDIO_UNREGISTER */, range);
+        unsigned long long all_reg[4] = {(unsigned long)whole, (unsigned long long)all, 1, 0};
+        if (ioctl((int)uffd, 0xC020AA00, all_reg)) {
+            out->uffd_unregister = 3;
+        } else {
+            unsigned long long part[2] = {(unsigned long)at, (unsigned long long)len};
+            out->uffd_unregister = ioctl((int)uffd, 0x8010AA01, part) ? -errno : 0;
+            ioctl((int)uffd, 0x8010AA01, range);
+        }
+        close((int)uffd);
+    }
+    if (len < all) out->seal = syscall(462 /* mseal */, at, len, 0UL) ? -errno : 0;
+}
+
+static void mmc_show(const char *label, const struct mmc_changes *c) {
+    printf("%s: madvise=%d name=%d mlock=%d mseal=%d uffd-register=%d uffd-unregister=%d\n", label, c->advice,
+           c->name, c->lock, c->seal, c->uffd_register, c->uffd_unregister);
+}
+
 /* The max-map-count case: vm.max_map_count bounds the VMAs of a space.
    The limit is the machine's and is not written. The count starts from
    /proc/self/maps, as the vDSO's and the loader's mappings differ from
@@ -36864,6 +36910,14 @@ static int max_map_count_case(void) {
     char *extra = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     int extra_error = extra == MAP_FAILED ? errno : 0;
+    /* Past the limit by that mapping, a change of its middle page, which
+       splits it twice, is refused, and the same change of all of it, which
+       splits nothing, is not. */
+    struct mmc_changes split = {1, 1, 1, 1, 1, 1}, whole = {1, 1, 1, 1, 1, 1};
+    if (extra != MAP_FAILED) {
+        mmc_change(extra + page, page, extra, &split);
+        mmc_change(extra, 3 * page, extra, &whole);
+    }
     /* One more. */
     void *past = mmap(region - 16 * page, (size_t)page, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -36883,6 +36937,8 @@ static int max_map_count_case(void) {
            brk_past == brk_now, extra_hole);
     printf("again at the limit: munmap-whole=%d brk-grows=%d brk-back=%d\n", extra_gone,
            brk_at == brk_now + 2 * page, brk_back == brk_now);
+    mmc_show("split past the limit", &split);
+    mmc_show("whole past the limit", &whole);
     return 0;
 }
 

@@ -391,6 +391,19 @@ impl AnonNames {
     }
 }
 
+/// What `UFFDIO_UNREGISTER` did ([`AddressSpaceData::userfault_unregister`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unregistered {
+    /// The parts that were registered for missing pages, whose waits end:
+    /// those it took out and, as Linux wakes them first, the one it stopped
+    /// at.
+    pub woken: Vec<(u64, u64)>,
+    /// `ENOMEM` when a VMA would have split past `vm.max_map_count`: the
+    /// ones before it left the `userfaultfd`, it kept its registration but
+    /// lost its pages' write protection, and the rest are as they were.
+    pub refused: Option<Errno>,
+}
+
 /// The `userfaultfd` a mapping reports its faults to, and why
 /// ([`Mapping::userfault`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7235,22 +7248,33 @@ impl AddressSpaceData {
         if !self.covers(addr, len)? {
             return Err(Errno::ENOMEM);
         }
-        // VMA by VMA (`mseal_apply`): one not yet sealed that may not be
-        // split where the range ends in it is `EINVAL`, after those before.
-        let refused = self
+        // VMA by VMA (`mseal_apply`): one not yet sealed that would split
+        // past `vm.max_map_count` is `ENOMEM`, and one that may not be split
+        // where the range ends in it `EINVAL`, after those before.
+        let starts: Vec<u64> = self
             .mappings_in(addr.0, end)
-            .into_iter()
-            .find(|m| !m.sealed && self.splits_refused(m, addr.0, end));
-        let to = refused.map_or(end, |m| m.start.0.max(addr.0));
-        self.split_at(addr.0);
-        self.split_at(to);
-        for (_, m) in self.mappings.range_mut(addr.0..to) {
-            m.sealed = true;
-        }
-        self.split_unmergeable_shared_where_changed(addr.0);
-        self.split_unmergeable_shared_where_changed(to);
-        if refused.is_some() {
-            return Err(Errno::EINVAL);
+            .iter()
+            .map(|m| m.start.0)
+            .collect();
+        for start in starts {
+            let Some(&m) = self.mappings.get(&start) else {
+                continue;
+            };
+            if m.sealed {
+                continue;
+            }
+            let (from, to) = (start.max(addr.0), m.end().min(end));
+            self.split_room(addr.0, end, from, |m| Mapping { sealed: true, ..*m })?;
+            if self.splits_refused(&m, addr.0, end) {
+                return Err(Errno::EINVAL);
+            }
+            self.split_at(from);
+            self.split_at(to);
+            for (_, m) in self.mappings.range_mut(from..to) {
+                m.sealed = true;
+            }
+            self.split_unmergeable_shared_where_changed(from);
+            self.split_unmergeable_shared_where_changed(to);
         }
         Ok(())
     }
@@ -7366,6 +7390,14 @@ impl AddressSpaceData {
             // be (`madvise_update_vma`).
             let mut advised = m;
             advise(&mut advised);
+            // A split past `vm.max_map_count` is `EAGAIN`, as
+            // `madvise_vma_behavior` gives every `ENOMEM` of its VMA's.
+            self.split_room(addr, end, from, |m| {
+                let mut m = *m;
+                advise(&mut m);
+                m
+            })
+            .map_err(|_| Errno::EAGAIN)?;
             if advised != m && self.splits_refused(&m, addr, end) {
                 return Err(Errno::EINVAL);
             }
@@ -7426,6 +7458,15 @@ impl AddressSpaceData {
             if m.anon_name == id && (name.is_none() || id.is_some()) {
                 continue;
             }
+            // A split past `vm.max_map_count` is `EAGAIN`, as
+            // `madvise_vma_behavior` gives every `ENOMEM` of its VMA's. A
+            // name not yet given any mapping differs from every one.
+            let named = id.or(name.map(|_| AnonName(u32::MAX)));
+            self.split_room(addr, end, start.max(addr), |m| Mapping {
+                anon_name: named,
+                ..*m
+            })
+            .map_err(|_| Errno::EAGAIN)?;
             if self.splits_refused(&m, addr, end) {
                 return Err(Errno::EINVAL);
             }
@@ -7822,6 +7863,12 @@ impl AddressSpaceData {
                 continue;
             }
             let (from, to) = (m.start.0.max(start), m.end().min(end));
+            // One that would split past `vm.max_map_count` ends it with
+            // `ENOMEM`, after those before it (`userfaultfd_register_range`).
+            self.split_room(start, end, from, |m| Mapping {
+                userfault: Some(registration),
+                ..*m
+            })?;
             self.split_at(from);
             self.split_at(to);
             for (_, piece) in self.mappings.range_mut(from..to) {
@@ -7838,14 +7885,15 @@ impl AddressSpaceData {
     /// overlap a VMA, and none it overlaps may be another `userfaultfd`'s
     /// or one no `userfaultfd` may register (`EINVAL`). Then the parts of
     /// them in the range leave it, and their pages lose their write
-    /// protection (`userfaultfd_clear_vma`). Returns the ranges that were
-    /// registered for missing pages, whose waits end.
+    /// protection (`userfaultfd_clear_vma`). One that would split past
+    /// `vm.max_map_count` ends it, after those before it
+    /// ([`Unregistered::refused`]).
     pub fn userfault_unregister(
         &mut self,
         start: u64,
         end: u64,
         context: u64,
-    ) -> Result<Vec<(u64, u64)>, Errno> {
+    ) -> Result<Unregistered, Errno> {
         let pieces = self.mappings_in(start, end);
         if pieces.is_empty() {
             return Err(Errno::EINVAL);
@@ -7866,6 +7914,18 @@ impl AddressSpaceData {
                 ended.push((from, to));
             }
             self.userfault_mark(from, to, false, false);
+            // One that would split past `vm.max_map_count` ends it with
+            // `ENOMEM`, its pages' protection already gone, after those
+            // before it (`userfaultfd_clear_vma`).
+            if let Err(e) = self.split_room(start, end, from, |m| Mapping {
+                userfault: None,
+                ..*m
+            }) {
+                return Ok(Unregistered {
+                    woken: ended,
+                    refused: Some(e),
+                });
+            }
             self.split_at(from);
             self.split_at(to);
             for (_, piece) in self.mappings.range_mut(from..to) {
@@ -7874,7 +7934,10 @@ impl AddressSpaceData {
             self.split_unmergeable_shared_where_changed(from);
             self.split_unmergeable_shared_where_changed(to);
         }
-        Ok(ended)
+        Ok(Unregistered {
+            woken: ended,
+            refused: None,
+        })
     }
 
     /// Takes every mapping out of the `userfaultfd` `context`, and their
@@ -8328,6 +8391,7 @@ impl AddressSpaceData {
             };
             let to = m.end().min(end);
             if !self.refuses_lock(at) {
+                self.split_room(addr, end, at, |m| Mapping { locked: lock, ..*m })?;
                 self.split_at(at);
                 self.split_at(to);
                 for (_, mapping) in self.mappings.range_mut(at..to) {
@@ -9271,6 +9335,68 @@ impl AddressSpaceData {
         Ok(())
     }
 
+    /// Refuses a change of the part of `[start, end)` in the Linux VMA at
+    /// `at` (`ENOMEM`, before anything of that VMA changes) when the splits
+    /// it takes would pass `vm.max_map_count`, as Linux's `vma_modify`
+    /// splits a VMA it neither merges with a neighbour nor changes whole,
+    /// and `split_vma` refuses a split when the space has as many VMAs as
+    /// the limit. `change` is what the change makes of a mapping: a VMA it
+    /// leaves as it is takes no split. The VMA is split where the range
+    /// starts in it, unless the range takes its end and that part then
+    /// merges with the next VMA, and where the range ends in it, unless the
+    /// range takes its start and that part then merges with the one before,
+    /// as the callers change the VMAs in order. When only the second of two
+    /// splits is refused, Linux keeps the first, of two parts that are
+    /// alike, which the mappings here cannot tell from one VMA: the VMA is
+    /// left whole.
+    fn split_room(
+        &self,
+        start: u64,
+        end: u64,
+        at: u64,
+        change: impl Fn(&Mapping) -> Mapping,
+    ) -> Result<(), Errno> {
+        let max = self.max_map_count();
+        // A change splits a VMA twice at most: none is refused far below the
+        // limit.
+        if !self.vmas_at_least(max - 1) {
+            return Ok(());
+        }
+        let Some((first, last)) = self.region_at(at) else {
+            return Ok(());
+        };
+        let (from, to) = (first.max(start), last.min(end));
+        let Some(&head) = self.mapping_at(from) else {
+            return Ok(());
+        };
+        if change(&head) == head {
+            return Ok(());
+        }
+        let merges_next = || {
+            let tail = self.mappings.range(..last).next_back().map(|(_, m)| *m);
+            match (tail, self.mappings.get(&last)) {
+                (Some(tail), Some(next)) => self.mergeable(&change(&tail), next),
+                _ => false,
+            }
+        };
+        let merges_prev = || {
+            let prev = self.mappings.range(..first).next_back().map(|(_, m)| *m);
+            match (prev, self.mapping_at(first)) {
+                (Some(prev), Some(head)) => {
+                    prev.end() == first && self.mergeable(&prev, &change(head))
+                }
+                _ => false,
+            }
+        };
+        let splits = i64::from(first < from && !(to == last && merges_next()))
+            + i64::from(to < last && !(from == first && merges_prev()));
+        let count = i64::try_from(self.vma_count()).unwrap_or(i64::MAX);
+        if splits > 0 && count + splits > max {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
+    }
+
     /// Drops the contents of the private pages in `[addr, addr+len)`
     /// (`MADV_DONTNEED`) with their entries, as Linux's `zap_pte_range`
     /// does: anonymous ones read as zeros again, and those of a file
@@ -9982,7 +10108,7 @@ impl MemoryView {
         start: u64,
         end: u64,
         context: u64,
-    ) -> Result<Vec<(u64, u64)>, Errno> {
+    ) -> Result<Unregistered, Errno> {
         self.with_data_mut(|data| {
             let result = data.userfault_unregister(start, end, context);
             data.merged(start, end);
@@ -12531,6 +12657,123 @@ mod tests {
                 .map(|_| ()),
             Ok(())
         );
+    }
+
+    #[test]
+    fn max_map_count_bounds_the_splits_of_advice_names_locks_seals_and_userfaultfd() {
+        let max = Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT));
+        let mut space = AddressSpace::new().with_max_map_count(Arc::clone(&max));
+        let set = |n: i32| max.store(n, Ordering::SeqCst);
+        let page = |n: u64| 0x10_0000 + n * PAGE_SIZE;
+        let get = |space: &AddressSpace, n: u64, f: fn(&Mapping) -> bool| {
+            space
+                .mappings()
+                .find(|m| m.start.0 <= page(n) && page(n) < m.end())
+                .map(|m| f(&m))
+        };
+        space
+            .map(
+                Some(GuestAddr(page(0))),
+                16 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        // Advice in the middle of a VMA splits it twice: past the limit it
+        // is `EAGAIN`, and nothing changes.
+        set(2);
+        assert_eq!(
+            space.advise_flags(GuestAddr(page(1)), page(2), FlagAdvice::DontFork),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(get(&space, 1, |m| m.dont_fork), Some(false));
+        set(3);
+        space
+            .advise_flags(GuestAddr(page(1)), page(2), FlagAdvice::DontFork)
+            .unwrap();
+        assert_eq!(space.map_count(), 3);
+        // A part that merges with the VMA before it splits nothing, even at
+        // the limit.
+        space
+            .advise_flags(GuestAddr(page(2)), page(3), FlagAdvice::DontFork)
+            .unwrap();
+        assert_eq!(space.map_count(), 3);
+        assert_eq!(get(&space, 2, |m| m.dont_fork), Some(true));
+        // At the limit, each change in the middle of a VMA is refused:
+        // `madvise` and a name with `EAGAIN`, the rest with `ENOMEM`.
+        assert_eq!(
+            space.advise_flags(GuestAddr(page(5)), page(6), FlagAdvice::DontDump),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(
+            space.set_anon_name(GuestAddr(page(5)), page(6), Some(b"name")),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(
+            space.lock(GuestAddr(page(5)), page(6), Some(Lock::Populated)),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            space.seal_shared(GuestAddr(page(5)), PAGE_SIZE),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            space
+                .view()
+                .userfault_register(page(5), page(6), 7, Userfault::MISSING),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 3);
+        assert_eq!(get(&space, 5, |m| m.dont_dump), Some(false));
+        assert_eq!(get(&space, 5, |m| m.anon_name.is_some()), Some(false));
+        assert_eq!(get(&space, 5, |m| m.locked.is_some()), Some(false));
+        assert_eq!(get(&space, 5, |m| m.sealed), Some(false));
+        assert_eq!(get(&space, 5, |m| m.userfault.is_some()), Some(false));
+        // A whole VMA changes without a split.
+        space
+            .lock(GuestAddr(page(3)), page(16), Some(Lock::Populated))
+            .unwrap();
+        assert_eq!(space.map_count(), 3);
+        assert_eq!(get(&space, 15, |m| m.locked.is_some()), Some(true));
+        // Room for one split but not the second: refused, the VMA whole.
+        set(4);
+        assert_eq!(
+            space.seal_shared(GuestAddr(page(5)), PAGE_SIZE),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 3);
+        // A last VMA split past the limit: those before it changed first.
+        assert_eq!(
+            space.seal_shared(GuestAddr(page(2)), 3 * PAGE_SIZE),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 4);
+        assert_eq!(get(&space, 1, |m| m.sealed), Some(false));
+        assert_eq!(get(&space, 2, |m| m.sealed), Some(true));
+        assert_eq!(get(&space, 3, |m| m.sealed), Some(false));
+        // An unregistration in the middle of a VMA is refused after the
+        // waits of its part end, and the VMA stays registered.
+        space
+            .view()
+            .userfault_register(page(3), page(16), 7, Userfault::MISSING)
+            .unwrap();
+        assert_eq!(space.map_count(), 4);
+        assert_eq!(
+            space.view().userfault_unregister(page(8), page(9), 7),
+            Ok(Unregistered {
+                woken: vec![(page(8), page(9))],
+                refused: Some(Errno::ENOMEM),
+            })
+        );
+        assert_eq!(get(&space, 8, |m| m.userfault.is_some()), Some(true));
+        assert_eq!(
+            space.view().userfault_unregister(page(3), page(16), 7),
+            Ok(Unregistered {
+                woken: vec![(page(3), page(16))],
+                refused: None,
+            })
+        );
+        assert_eq!(space.map_count(), 4);
     }
 
     #[test]

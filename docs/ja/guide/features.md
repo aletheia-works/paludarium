@@ -5001,11 +5001,14 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   持てる VMA（`/proc/<pid>/maps` に並ぶもの）の数です。これより多いと、新しいマッピング
   （`mmap`、`shmat`）は `ENOMEM` になり、ブレークも伸びません（`brk` は元のブレークを返します）。
   `do_mmap` と `do_brk_flags` が断るのと同じです。これと同じ数なら、VMA を丸ごと変えも隣と
-  併合もせずに分ける `mprotect` と、1 つの VMA に穴を開ける `munmap` や固定の `mmap` が
-  `ENOMEM` になります。`split_vma` と `vms_gather_munmap_vmas` が断るのと同じです。
-  これに近いときの `mremap` の移動も同じです（[制限](./limitations)を参照）。
-  `mprotect` が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は
-  新しい保護のままです。
+  併合もせずに分ける変更（`mprotect`、`madvise`、`mlock`、`mlock2`、`munlock`、`mseal`、
+  `prctl(PR_SET_VMA)`、`userfaultfd` の登録とその解除）と、1 つの VMA に穴を開ける `munmap` や
+  固定の `mmap` が `ENOMEM` になります（`madvise` と `prctl(PR_SET_VMA)` は、
+  `madvise_vma_behavior` と同じく `EAGAIN`）。`split_vma` と `vms_gather_munmap_vmas` が断るのと
+  同じです。これに近いときの `mremap` の移動も同じです（[制限](./limitations)を参照）。
+  変更が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は変わった
+  ままです。断られた `userfaultfd` の登録の解除は、`userfaultfd_unregister` と同じく、
+  その VMA の部分の待ちと、ページの書き込み保護を先に終えています。
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。
   0 から 2 を受け付け（`proc_dointvec_minmax`、ほかは `EINVAL`）、書いた値を読み返します。
   2（`OVERCOMMIT_NEVER`）では、`do_mmap` と同じく `MAP_NORESERVE` がマッピングを

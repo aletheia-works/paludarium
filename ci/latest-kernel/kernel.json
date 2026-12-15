@@ -1,0 +1,14 @@
+{
+  "tag": "v7.4-rc7",
+  "release": "7.4.0-070400rc7-generic",
+  "debs": [
+    {
+      "url": "https://kernel.ubuntu.com/mainline/v7.4-rc7/amd64/linux-image-unsigned-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb",
+      "sha256": "c5029f712a840284c684f1ab5498e6c7ec5f7942df5e7ab353145e634c87c14a"
+    },
+    {
+      "url": "https://kernel.ubuntu.com/mainline/v7.4-rc7/amd64/linux-modules-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb",
+      "sha256": "8b7360b53eddbd6f51d5c121e531fa48196aa6aa6042267343b2f423bfe4e629"
+    }
+  ]
+}

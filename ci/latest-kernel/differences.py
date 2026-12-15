@@ -1,0 +1,163 @@
+"""Compares the differential suites' results on the latest kernel with the known differences.
+
+    differences.py <results directory> <known-differences.txt>
+    differences.py --self-test
+
+The results are what run-suites.sh left: for each suite, logs/<suite>.cases and
+logs/<suite>.log. It fails for a case that fails and is not listed, for a listed
+case that passes, is ignored or does not exist, for a suite that did not end and
+when the virtual machine did not start them.
+"""
+
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+RESULT = re.compile(
+    r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out",
+    re.M,
+)
+
+
+def known(text):
+    """The listed cases: {(suite, case): reason}."""
+    cases = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split(maxsplit=2)
+        if len(fields) != 3:
+            raise ValueError(f"line {number}: not a suite, a case and a reason: {line}")
+        if tuple(fields[:2]) in cases:
+            raise ValueError(f"line {number}: {fields[0]} {fields[1]} is listed twice")
+        cases[tuple(fields[:2])] = fields[2]
+    if list(cases) != sorted(cases):
+        raise ValueError("the cases are not sorted by suite and name")
+    return cases
+
+
+def outcome(cases, log):
+    """A suite's failed and ignored cases, or why its log does not say."""
+    ends = list(RESULT.finditer(log))
+    if not ends or int(ends[-1][4]) != 0:
+        return None, None, "the suite did not end"
+    passed, failed, ignored = (int(ends[-1][i]) for i in (1, 2, 3))
+    if passed + failed + ignored != len(cases):
+        return None, None, f"{passed + failed + ignored} cases ended, of {len(cases)}"
+    names = set()
+    if failed:
+        listed = log[: ends[-1].start()].rpartition("\nfailures:\n")[2]
+        names = {line.strip() for line in listed.splitlines() if line.startswith("    ")}
+    skipped = set(re.findall(r"^test (\S+) \.\.\. ignored", log, re.M))
+    if len(names) != failed or not names <= cases or len(skipped) != ignored:
+        return None, None, "the log does not name every failed and ignored case"
+    return names, skipped, None
+
+
+def judge(suites, listed):
+    """The problems, and how many cases ran and failed."""
+    problems, ran, failures = [], 0, 0
+    for suite, (cases, log) in sorted(suites.items()):
+        failed, ignored, broken = outcome(cases, log)
+        if broken:
+            problems.append(f"{suite}: {broken}")
+            continue
+        ran += len(cases) - len(ignored)
+        failures += len(failed)
+        expected = {case for name, case in listed if name == suite}
+        for case in sorted(failed - expected):
+            problems.append(f"{suite} {case}: a new difference, not in the list")
+        for case in sorted(expected - failed):
+            if case not in cases:
+                problems.append(f"{suite} {case}: listed, but there is no such case")
+            elif case in ignored:
+                problems.append(f"{suite} {case}: listed, but it did not run")
+            else:
+                problems.append(f"{suite} {case}: no longer differs; remove it from the list")
+    for suite in sorted({name for name, _ in listed} - set(suites)):
+        problems.append(f"{suite}: listed, but there is no such suite")
+    return problems, ran, failures
+
+
+def self_test():
+    def log(*failed, passed=1, ignored=0):
+        lines = ["noise", "test c ... ignored"] if ignored else ["noise"]
+        if failed:
+            # A case of diff_processes runs in a process of its own, which prints a result too.
+            lines += ["failures:", "    x", "", "test result: FAILED. 0 passed; 1 failed; "]
+            lines[-1] += "0 ignored; 0 measured; 9 filtered out; finished in 0s"
+            lines += ["", "failures:", *(f"    {name}" for name in failed), ""]
+        lines.append(
+            f"test result: ok. {passed} passed; {len(failed)} failed; {ignored} ignored;"
+            " 0 measured; 0 filtered out; finished in 1s"
+        )
+        return "\n".join(lines) + "\n"
+
+    two = {"a", "b"}
+    for suites, listed, wanted in (
+        ({"s": (two, log(passed=2))}, "", None),
+        ({"s": (two, log("a"))}, "s a reason why\n", None),
+        ({"s": (two, log("a"))}, "", "a new difference"),
+        ({"s": (two, log("a"))}, "s a r\ns b r\n", "no longer differs"),
+        ({"s": (two, log("a"))}, "s a r\ns z r\n", "no such case"),
+        ({"s": (two | {"c"}, log("a", ignored=1))}, "s a r\ns c r\n", "did not run"),
+        ({"s": (two | {"c"}, log("a"))}, "s a r\n", "2 cases ended, of 3"),
+        ({"s": (two, "noise\n")}, "", "did not end"),
+        ({"s": (two, log("a").rsplit("\nfailures:", 1)[0])}, "s a r\n", "did not end"),
+        ({"s": (two, log("z"))}, "", "does not name"),
+        ({"s": (two, log(passed=2))}, "t a r\n", "no such suite"),
+    ):
+        problems = judge(suites, known(listed))[0]
+        if (wanted is None) != (not problems) or (wanted and wanted not in problems[0]):
+            raise AssertionError(f"wanted {wanted}: {problems}")
+    for text in ("s a\n", "s a r\ns a r\n", "s b r\ns a r\n"):
+        try:
+            known(text)
+        except ValueError:
+            continue
+        raise AssertionError(f"not refused: {text!r}")
+    with tempfile.TemporaryDirectory() as empty:
+        if load(Path(empty)) != {}:
+            raise AssertionError("no results must give no suites")
+    known((Path(__file__).parent / "known-differences.txt").read_text(encoding="utf-8"))
+    print("differences ready")
+
+
+def load(results):
+    suites = {}
+    for path in sorted(results.glob("logs/*.cases")):
+        log = path.with_suffix(".log")
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        suites[path.stem] = (set(path.read_text(encoding="utf-8").split()), text)
+    return suites
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return 0
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 2
+    results = Path(sys.argv[1])
+    listed = known(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if not (results / "logs/tests.list").exists():
+        print("The virtual machine did not start the suites: see the step that runs it.")
+        return 1
+    suites = load(results)
+    wanted = {line.split()[0] for line in (results / "logs/tests.list").read_text().splitlines()}
+    problems, ran, failures = judge(suites, listed)
+    problems += [f"{suite}: it did not start" for suite in sorted(wanted - set(suites))]
+    kernel = (results / "kernel").read_text().strip()
+    print(f"Linux {kernel}: {ran} cases ran, {failures} differ, {len(listed)} are listed.\n")
+    if problems:
+        print(f"{len(problems)} problems:\n")
+        print("\n".join(f"- {problem}" for problem in problems))
+        return 1
+    print("Every difference is a known one.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

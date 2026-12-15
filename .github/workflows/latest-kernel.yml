@@ -1,0 +1,67 @@
+# The differential tests on the newest tagged Linux (ci/latest-kernel/kernel.json)
+# instead of the runner's older kernel: both sides run in a virtual machine under
+# KVM. The differences known so far are in ci/latest-kernel/known-differences.txt;
+# the job fails for one that is not there and for one there that is gone.
+# nightly.yml runs it every night and reports a failure; a pull request that
+# changes ci/latest-kernel/, as one that moves the kernel or takes a fixed case
+# out of the list, runs it too. ci-ok does not need it. docs/design/quality.md
+# describes it. Actions are pinned by commit SHA and the token is read-only.
+name: Latest kernel
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'ci/latest-kernel/**'
+      - '.github/workflows/latest-kernel.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: latest-kernel-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  differential:
+    name: differential tests on the latest kernel (x86-64 Linux)
+    # The programs the virtual machine runs are this release's.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools qemu-system-x86 seabios ipxe-qemu busybox-static cpio zstd
+      - name: Open KVM to this user
+        run: sudo chown "$(id -u)" /dev/kvm
+      - name: Build the tests and the guests
+        run: bash ci/latest-kernel/stage.sh "$RUNNER_TEMP/stage"
+      - name: Fetch the pinned kernel and check its SHA-256
+        run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
+      - name: Make the root disk
+        run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 12G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
+      - name: Run the suites in the virtual machine
+        id: boot
+        run: bash ci/latest-kernel/boot.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 12288 1800 "$RUNNER_TEMP/results"
+      - name: Compare with the known differences
+        if: ${{ !cancelled() && steps.boot.outcome != 'skipped' }}
+        run: |
+          python3 -B ci/latest-kernel/differences.py "$RUNNER_TEMP/results" ci/latest-kernel/known-differences.txt |
+            tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep what each suite printed
+        if: ${{ !cancelled() && steps.boot.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: latest-kernel-results
+          path: ${{ runner.temp }}/results/
+          retention-days: 7

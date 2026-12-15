@@ -22413,6 +22413,240 @@ static int listings_case(void) {
     return 0;
 }
 
+/* The namespace-ioctls case: the requests of nsfs on a namespace's file,
+   as root (natively through sudo), which makes the namespaces. IDs and
+   counts of mounts are the machine's, so only what they are to one another
+   shows, and the mount namespaces next to the case's own may be others'. */
+#define NF_USERNS 0xb701
+#define NF_PARENT 0xb702
+#define NF_NSTYPE 0xb703
+#define NF_OWNER_UID 0xb704
+#define NF_MNTNS_ID 0x8008b705
+#define NF_INFO 0x8010b70a
+#define NF_NEXT 0x8010b70b
+#define NF_PREV 0x8010b70c
+struct nf_info {
+    unsigned size, mounts;
+    unsigned long long id;
+};
+static long nf_call(int fd, unsigned request, void *arg) {
+    long r = syscall(SYS_ioctl, fd, request, arg);
+    return r < 0 ? -errno : r;
+}
+static unsigned long long nf_inode(int fd) {
+    struct stat st;
+    return fstat(fd, &st) ? 0 : st.st_ino;
+}
+/* " label=": the errno of `request`, which opens a namespace, or whether it
+   opened the one of `want`, close-on-exec and for reading. */
+static void nf_opens(const char *label, int fd, unsigned request, int want) {
+    struct nf_info info;
+    long got = nf_call(fd, request, &info);
+    if (got < 0) {
+        printf(" %s=%ld", label, got);
+        return;
+    }
+    int same = nf_inode(got) == nf_inode(want);
+    int cloexec = fcntl(got, F_GETFD), mode = fcntl(got, F_GETFL) & O_ACCMODE;
+    printf(" %s=same:%d,cloexec:%d,mode:%d", label, same, cloexec, mode);
+    close(got);
+}
+static void nf_owner(const char *label, int fd) {
+    unsigned uid = 4321;
+    long r = nf_call(fd, NF_OWNER_UID, &uid);
+    printf(" %s=%ld:%u", label, r, uid);
+}
+static void nf_checks(int uts, int mnt) {
+    struct nf_info two[2];
+    unsigned long long id = 0;
+    memset(two, 0xff, sizeof two);
+    long larger = nf_call(mnt, 0x8020b70a, two);
+    int kept = two[1].size == ~0u && two[1].id == ~0ULL;
+    printf("info larger=%ld size=%u kept=%d", larger, two[0].size, kept);
+    printf(" smaller=%ld", nf_call(mnt, 0x800fb70a, two));
+    printf(" direction=%ld", nf_call(mnt, 0xc010b70a, two));
+    printf(" none=%ld", nf_call(mnt, NF_INFO, NULL));
+    printf(" fault=%ld", nf_call(mnt, NF_INFO, (void *)8));
+    printf(" uts=%ld\n", nf_call(uts, NF_INFO, two));
+    long r = nf_call(mnt, NF_MNTNS_ID, &id);
+    printf("id=%ld same=%d", r, id == two[0].id);
+    printf(" none=%ld", nf_call(mnt, NF_MNTNS_ID, NULL));
+    printf(" uts=%ld", nf_call(uts, NF_MNTNS_ID, &id));
+    printf(" unknown=%ld\n", nf_call(uts, 0xb70f, &id));
+}
+/* Two mount namespaces made one after the other, a mount in the second, and
+   the way between them by NEXT and PREV. */
+static int nf_mounts(int uts) {
+    char dir[] = "/tmp/paludarium-nsfs-XXXXXX";
+    struct nf_info a, b, at;
+    if (!mkdtemp(dir)) return 80;
+    if (syscall(SYS_unshare, CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 81;
+    int first = ns_open("self", "mnt");
+    if (syscall(SYS_unshare, CLONE_NEWNS)) return 82;
+    int second = ns_open("self", "mnt");
+    long ra = nf_call(first, NF_INFO, &a), rb = nf_call(second, NF_INFO, &b);
+    printf("made=%ld,%ld later=%d mounts=%d", ra, rb, b.id > a.id, b.mounts == a.mounts && a.mounts > 0);
+    long r = mt_result(mount("none", dir, "tmpfs", 0, NULL));
+    nf_call(second, NF_INFO, &at);
+    int more = (int)(at.mounts - b.mounts);
+    nf_call(first, NF_INFO, &at);
+    printf(" mount=%ld more=%d other=%d", r, more, (int)(at.mounts - a.mounts));
+    r = mt_result(umount2(dir, 0));
+    nf_call(second, NF_INFO, &at);
+    printf(" umount=%ld more=%d\n", r, (int)(at.mounts - b.mounts));
+    rmdir(dir);
+    /* None comes between two that are there, as IDs only grow. */
+    long next = nf_call(first, NF_NEXT, &at);
+    printf("next=%d above=%d", next >= 0, at.id > a.id && at.id <= b.id);
+    nf_opens("back", next, NF_PREV, first);
+    close(next);
+    int fd = dup(first), steps = 0;
+    at = a;
+    while (fd >= 0 && at.id < b.id && steps++ < 100000) {
+        long to = nf_call(fd, NF_NEXT, &at);
+        close(fd);
+        fd = to;
+    }
+    printf(" reached=%d same=%d", at.id == b.id, fd >= 0 && nf_inode(fd) == nf_inode(second));
+    close(fd);
+    /* Down to the first one, which has none before it. */
+    fd = dup(first);
+    long end = 0;
+    int falls = 1;
+    unsigned long long last = a.id;
+    for (steps = 0; steps < 100000; steps++) {
+        long to = nf_call(fd, NF_PREV, &at);
+        if (to < 0) {
+            end = to;
+            break;
+        }
+        falls &= at.id < last;
+        last = at.id;
+        close(fd);
+        fd = to;
+    }
+    close(fd);
+    printf(" falls=%d end=%ld\n", falls, end);
+    int free_fd = dup(uts);
+    close(free_fd);
+    printf("next none=%ld", nf_call(first, NF_NEXT, NULL));
+    int again = dup(uts);
+    printf(" left=%d", again != free_fd);
+    close(again);
+    printf(" uts=%ld\n", nf_call(uts, NF_NEXT, &at));
+    fflush(stdout);
+    /* Someone without CAP_SYS_ADMIN, by the files root opened. */
+    pid_t nobody = fork();
+    if (nobody == 0) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(90);
+        printf("nobody next=%ld", nf_call(first, NF_NEXT, &at));
+        printf(" prev=%ld", nf_call(second, NF_PREV, &at));
+        printf(" uts=%ld", nf_call(uts, NF_NEXT, &at));
+        long info = nf_call(second, NF_INFO, &at);
+        printf(" info=%ld id=%d\n", info, at.id == b.id);
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("nobody=%d\n", reaped(nobody));
+    return 0;
+}
+/* A user namespace that user 1234 makes, with a UTS and a PID namespace it
+   owns, as the first task in them sees its files and those from above. */
+static int nf_inside(int user, int uts, int pid, int mnt) {
+    struct nf_info info;
+    int own_user = ns_open("self", "user"), own_uts = ns_open("self", "uts"), own_pid = ns_open("self", "pid");
+    printf("inside opened=%d", own_user >= 0 && own_uts >= 0 && own_pid >= 0);
+    nf_opens("uts-owner", own_uts, NF_USERNS, own_user);
+    nf_opens("pid-owner", own_pid, NF_USERNS, own_user);
+    nf_opens("pid-parent", own_pid, NF_PARENT, pid);
+    nf_opens("user-owner", own_user, NF_USERNS, user);
+    nf_opens("user-parent", own_user, NF_PARENT, user);
+    nf_owner("user-uid", own_user);
+    printf("\ninside above");
+    nf_opens("uts-owner", uts, NF_USERNS, user);
+    nf_opens("pid-owner", pid, NF_USERNS, user);
+    nf_opens("user-parent", user, NF_PARENT, user);
+    nf_owner("user-uid", user);
+    printf(" next=%ld", nf_call(mnt, NF_NEXT, &info));
+    printf(" prev=%ld\n", nf_call(mnt, NF_PREV, &info));
+    fflush(stdout);
+    return 0;
+}
+static int nf_users(int user, int uts, int pid, int mnt) {
+    int ready[2], go[2];
+    if (pipe(ready) || pipe(go)) return 83;
+    fflush(stdout);
+    pid_t maker = fork();
+    if (maker == 0) {
+        close(ready[0]);
+        close(go[1]);
+        if (setgroups(0, NULL) || setresgid(1234, 1234, 1234) || setresuid(1234, 1234, 1234)) _exit(90);
+        prctl(PR_SET_DUMPABLE, 1);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWPID)) _exit(91);
+        pid_t init = fork();
+        if (init == 0) {
+            pid_t go_on = 0;
+            close(ready[1]);
+            nf_inside(user, uts, pid, mnt);
+            if (read(go[0], &go_on, 1) != 1) _exit(92);
+            _exit(0);
+        }
+        if (write(ready[1], &init, sizeof init) != sizeof init) _exit(93);
+        _exit(reaped(init));
+    }
+    close(ready[1]);
+    close(go[0]);
+    pid_t init = -1;
+    if (read(ready[0], &init, sizeof init) != sizeof init) return 84;
+    char who[16];
+    snprintf(who, sizeof who, "%d", init);
+    int its_user = ns_open(who, "user"), its_uts = ns_open(who, "uts"), its_pid = ns_open(who, "pid");
+    if (write(go[1], "g", 1) != 1) return 85;
+    int status = reaped(maker);
+    printf("above status=%d opened=%d", status, its_user >= 0 && its_uts >= 0 && its_pid >= 0);
+    /* The files keep the namespaces that ended. */
+    nf_opens("uts-owner", its_uts, NF_USERNS, its_user);
+    nf_opens("pid-owner", its_pid, NF_USERNS, its_user);
+    nf_opens("pid-parent", its_pid, NF_PARENT, pid);
+    nf_opens("user-owner", its_user, NF_USERNS, user);
+    nf_opens("user-parent", its_user, NF_PARENT, user);
+    nf_owner("user-uid", its_user);
+    printf("\n");
+    return 0;
+}
+static int namespace_ioctls_case(void) {
+    static const char *const kinds[] = {"cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"};
+    int user = ns_open("self", "user"), uts = ns_open("self", "uts"), pid = ns_open("self", "pid");
+    int mnt = ns_open("self", "mnt");
+    for (int i = 0; i < 8; i++) {
+        int fd = ns_open("self", kinds[i]);
+        printf("%s type=%#lx", kinds[i], nf_call(fd, NF_NSTYPE, NULL));
+        nf_opens("owner", fd, NF_USERNS, user);
+        nf_opens("parent", fd, NF_PARENT, user);
+        nf_owner("uid", fd);
+        printf("\n");
+        close(fd);
+    }
+    printf("uid fault=%ld", nf_call(user, NF_OWNER_UID, (void *)8));
+    int path_fd = open("/proc/self/ns/uts", O_PATH), other = open("/proc/self/stat", O_RDONLY);
+    long by_path = nf_call(path_fd, NF_NSTYPE, NULL), by_other = nf_call(other, NF_NSTYPE, NULL);
+    printf(" path=%ld other-file=%ld\n", by_path, by_other);
+    close(path_fd);
+    close(other);
+    nf_checks(uts, mnt);
+    int r = nf_users(user, uts, pid, mnt);
+    if (r) return r;
+    fflush(stdout);
+    pid_t mounts = fork();
+    if (mounts == 0) {
+        r = nf_mounts(uts);
+        fflush(stdout);
+        _exit(r);
+    }
+    printf("mounts=%d\n", reaped(mounts));
+    return 0;
+}
+
 /* The generated-binds case: bind mounts of files the kernel generates,
    /dev/null and a file of this process's /proc directory, onto files of a
    temporary directory, in a mount namespace of a user namespace of its own,
@@ -52732,6 +52966,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
     if (!strcmp(mode, "listings")) return listings_case();
+    if (!strcmp(mode, "namespace-ioctls")) return namespace_ioctls_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();
     if (!strcmp(mode, "generated-link-names")) return generated_link_names_case(self);
     if (!strcmp(mode, "generated-link-ran")) return 7;

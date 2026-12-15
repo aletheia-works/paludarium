@@ -1016,6 +1016,8 @@ mod linux {
         // Makes an IPC namespace of its own, for its counts.
         processes_msg => ("msg", "process", root),
         processes_named_fifo_statfs => ("named-fifo-statfs", "process"),
+        // Makes namespaces, and goes through the machine's mount namespaces.
+        processes_namespace_ioctls => ("namespace-ioctls", "process", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_namespaces => ("namespaces", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

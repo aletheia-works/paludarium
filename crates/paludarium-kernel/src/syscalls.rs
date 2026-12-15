@@ -5011,6 +5011,10 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if let Some(result) = crate::pidfs::ioctl(c, &file, a[1], a[2]) {
             return result;
         }
+        // A namespace file's.
+        if let Some(result) = crate::nsfs::ioctl(c, &file, a[1], a[2]) {
+            return result;
+        }
         // An MCTP socket's, which are all but those of every socket.
         if let Some(result) = crate::mctp::ioctl(c, &file, a[1], a[2]) {
             return result;

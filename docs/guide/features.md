@@ -3493,6 +3493,20 @@ kernel.
   small for its strings is `EOVERFLOW`, a mount the caller's root does
   not reach `EPERM` without `CAP_SYS_ADMIN`.
 
+- A namespace's file takes nsfs's `ioctl` requests. `NS_GET_NSTYPE` gives
+  its `CLONE_NEW*` flag. `NS_GET_USERNS` opens the user namespace that
+  owns it (a user namespace's parent) and `NS_GET_PARENT` the one a user
+  or PID namespace was made in (`EINVAL` for another kind), each
+  close-on-exec, and `EPERM` unless it is the caller's own or below it.
+  `NS_GET_OWNER_UID` gives the user who made a user namespace, as the
+  caller's shows the ID. For a mount namespace, `NS_GET_MNTNS_ID` gives
+  its ID and `NS_MNT_GET_INFO` that and how many mounts it has;
+  `NS_MNT_GET_NEXT` and `NS_MNT_GET_PREV` open the one with the next ID
+  above or below that the caller has `CAP_SYS_ADMIN` over (`ENOENT` for
+  none) and give the same of it, for a caller in the first PID namespace
+  with `CAP_SYS_ADMIN` over it (`EPERM`). These are `EINVAL` for another
+  kind of namespace.
+
 - `umount2` checks its flags (`EINVAL`) before it looks the target up, its
   last link followed unless `UMOUNT_NOFOLLOW`, stepping into a mount on
   where the path starts too (`LOOKUP_MOUNTPOINT`); then, as Linux's

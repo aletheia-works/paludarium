@@ -2965,6 +2965,19 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EOVERFLOW`、呼び出し元のルートから届かないマウントは `CAP_SYS_ADMIN` がなければ
   `EPERM` です。
 
+- 名前空間のファイルは、nsfs の `ioctl` 要求を受け取ります。`NS_GET_NSTYPE` はその
+  `CLONE_NEW*` フラグを返します。`NS_GET_USERNS` はそれを所有するユーザー名前空間
+  （ユーザー名前空間ならその親）を、`NS_GET_PARENT` はユーザー名前空間か PID 名前空間が
+  作られた名前空間（ほかの種類なら `EINVAL`）を、close-on-exec で開きます。どちらも、
+  呼び出し元自身のものかその下でなければ `EPERM` です。`NS_GET_OWNER_UID` は、ユーザー
+  名前空間を作ったユーザーの ID を、呼び出し元の名前空間での値で返します。マウント
+  名前空間では、`NS_GET_MNTNS_ID` がその ID を、`NS_MNT_GET_INFO` が ID とマウントの数を
+  返します。`NS_MNT_GET_NEXT` と `NS_MNT_GET_PREV` は、呼び出し元が `CAP_SYS_ADMIN` を
+  持つもののうち、ID が次に大きいものと次に小さいもの（なければ `ENOENT`）を開き、同じ
+  情報を返します。これを使えるのは、最初の PID 名前空間にいて、それに対する
+  `CAP_SYS_ADMIN` を持つ呼び出し元だけです（`EPERM`）。ほかの種類の名前空間には、
+  どれも `EINVAL` です。
+
 - `umount2` は、ターゲットを探す前にフラグを確かめます（`EINVAL`）。最後のリンクは
   `UMOUNT_NOFOLLOW` がなければたどり、パスの始まりの上のマウントにも入ります
   （`LOOKUP_MOUNTPOINT`）。そのあと Linux の `can_umount` と `do_umount`

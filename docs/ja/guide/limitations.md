@@ -1254,8 +1254,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
   ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
   マウント名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通
-  です（最初の名前空間の ID は Linux と同じ 8）。名前空間のファイルは `NS_GET_MNTNS_ID`
-  や `NS_GET_ID` を受け取りません。`statmount` の `propagate_from` は、mountinfo の
+  です（最初の名前空間の ID は Linux と同じ 8）。名前空間のファイルは `NS_GET_ID` を
+  受け取りません。`statmount` の `propagate_from` は、mountinfo の
   ものと同じく名前空間のルートから求めます。切り離された木のマウントへの
   `STATMOUNT_BY_FD` は、匿名の名前空間に 1 つだけのものに対する Linux と同じく `ENOENT`
   で、マウントは呼び出し元の名前空間で、ファイルのいまの場所から求めます。Linux は
@@ -1720,7 +1720,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タスクがいなくなると 0 か、その後にその ID を持ったタスクの番号になります。Linux では
   持っていた番号のままです。開いた `/proc/sys/kernel/ns_last_pid` は、開いた者の PID
   名前空間の最後の番号を読み書きします。Linux では、それを読み書きするタスクのものです。
-  名前空間のファイルは `NS_GET_*` の `ioctl` を持たず、
+  名前空間のファイルは、タスクの番号を PID 名前空間のあいだで読み替える `ioctl`
+  （`NS_GET_PID_FROM_PIDNS`、`NS_GET_TGID_FROM_PIDNS`、`NS_GET_PID_IN_PIDNS`、
+  `NS_GET_TGID_IN_PIDNS`）と `NS_GET_ID` を受け取らず（`ENOTTY`）、
   新しい名前空間の番号は、空いた番号を使い回す Linux のものとは違います。
 - **Linux と macOS 以外のホストでマウントしたディレクトリのファイル**：`SEEK_DATA`
   や `SEEK_HOLE` の `lseek` はファイル全体をデータとして扱います。Linux では穴を

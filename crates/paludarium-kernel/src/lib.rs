@@ -90,6 +90,9 @@ mod msg;
 mod multicast;
 mod multipath;
 mod namespaces;
+mod nsfs;
+#[cfg(test)]
+mod nsfs_tests;
 mod page_cache;
 mod pagemap_scan;
 mod perf;

@@ -372,6 +372,10 @@ impl Namespace {
     pub(crate) fn owner(&self) -> &Namespace {
         self.owner.as_deref().unwrap_or(crate::users::first())
     }
+    /// The same, to hold.
+    pub(crate) fn owner_shared(&self) -> Arc<Namespace> {
+        Arc::clone(self.owner.as_ref().unwrap_or(crate::users::first()))
+    }
     /// What its link in `/proc/<pid>/ns` reads, as Linux's `ns_get_name`.
     pub(crate) fn link(&self) -> Vec<u8> {
         format!("{}:[{}]", self.kind.name(), self.inode).into_bytes()
@@ -519,6 +523,10 @@ impl Namespace {
     /// Whether this is the first PID namespace.
     pub(crate) fn is_first(&self) -> bool {
         self.pids.parent.is_none()
+    }
+    /// The PID namespace this one was made in; none for the first.
+    pub(crate) fn pid_parent(&self) -> Option<&Arc<Namespace>> {
+        self.pids.parent.as_ref()
     }
     /// This PID namespace's `kernel.pid_max`.
     pub(crate) fn pid_max(&self) -> u32 {
@@ -749,6 +757,10 @@ pub(crate) struct Namespaces {
     /// The next inode number to hand out, which every namespace made from
     /// the first ones shares.
     inodes: Arc<AtomicU32>,
+    /// The first mount namespace, which never ends, and every other one
+    /// made from it, which all of them share (`mnt_ns_tree`).
+    first_mnt: Arc<Namespace>,
+    made_mnt: Arc<Mutex<Vec<std::sync::Weak<Namespace>>>>,
 }
 
 /// The first namespaces, which the first process starts in: the host name
@@ -764,14 +776,17 @@ impl Default for Namespaces {
         let time = new(Kind::Time, TIME_INIT);
         // The first one has its tasks from the start.
         time.offsets.freeze();
+        let mnt = new(Kind::Mnt, FIRST_MOUNT_INODE);
         Self {
+            first_mnt: mnt.clone(),
+            made_mnt: Arc::default(),
             net: new(Kind::Net, DYNAMIC_FIRST),
             uts: new(Kind::Uts, UTS_INIT),
             ipc: new(Kind::Ipc, IPC_INIT),
             pid_for_children: pid.clone(),
             pid,
             user: Arc::clone(crate::users::first()),
-            mnt: new(Kind::Mnt, FIRST_MOUNT_INODE),
+            mnt,
             cgroup: new(Kind::Cgroup, CGROUP_INIT),
             time_for_children: time.clone(),
             time,
@@ -806,6 +821,30 @@ impl Namespaces {
             Some(Arc::clone(owner)),
         )
     }
+    /// A new mount namespace that `owner` owns, whose mounts are still to
+    /// be set, kept for [`Self::mount_namespaces`].
+    fn fresh_mnt(&self, owner: &Arc<Namespace>) -> Arc<Namespace> {
+        let new = self.fresh(&self.mnt, owner);
+        let mut made = self.made_mnt.lock().unwrap_or_else(PoisonError::into_inner);
+        made.retain(|ns| ns.strong_count() > 0);
+        made.push(Arc::downgrade(&new));
+        new
+    }
+    /// The mount namespaces there are that have their mounts.
+    pub(crate) fn mount_namespaces(&self) -> Vec<Arc<Namespace>> {
+        // Let go of outside the lock: the last holder of one ends it.
+        let made: Vec<_> = self
+            .made_mnt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let set = made.into_iter().filter(|ns| ns.mounts.get().is_some());
+        std::iter::once(Arc::clone(&self.first_mnt))
+            .chain(set)
+            .collect()
+    }
     /// A new mount namespace that `owner` owns, with `table`'s mounts, as
     /// `open_tree`'s `OPEN_TREE_NAMESPACE` makes one (`alloc_mnt_ns`).
     pub(crate) fn new_mount(
@@ -813,7 +852,7 @@ impl Namespaces {
         owner: &Arc<Namespace>,
         table: Arc<paludarium_vfs::MountTable>,
     ) -> Arc<Namespace> {
-        let new = self.fresh(&self.mnt, owner);
+        let new = self.fresh_mnt(owner);
         table.set_owner(Arc::clone(owner) as Arc<dyn std::any::Any + Send + Sync>);
         let _ = new.mounts.set(table);
         new
@@ -848,7 +887,7 @@ impl Namespaces {
             new.ipc = self.fresh(&self.ipc, owner);
         }
         if flags & CLONE_NEWNS != 0 {
-            new.mnt = self.fresh(&self.mnt, owner);
+            new.mnt = self.fresh_mnt(owner);
         }
         if flags & CLONE_NEWPID != 0 {
             let inode = self.inodes.fetch_add(1, Ordering::SeqCst);
@@ -911,8 +950,8 @@ impl Namespaces {
     }
 }
 
-/// An open namespace file of `/proc/<pid>/ns` (Linux's nsfs): only a handle
-/// for `setns`. Reading or writing it is `EINVAL` (`EBADF` for an access
+/// An open namespace file of `/proc/<pid>/ns` (Linux's nsfs): a handle
+/// for `setns` and the requests of [`crate::nsfs`]. Reading or writing it is `EINVAL` (`EBADF` for an access
 /// it was not opened for) and seeking `ESPIPE`.
 pub(crate) struct NamespaceFile {
     pub namespace: Arc<Namespace>,

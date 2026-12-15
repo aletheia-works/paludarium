@@ -312,14 +312,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スレッドがほかのプロセスに見せるのは最後のシステムコールかシグナルの確認で公開したものなので、
   呼び出しの間だけ変えたマスク（`rt_sigsuspend`、`ppoll`）は、スレッドがその中で停止している
   間しか見えません。メモリーの残っていないタスク（ゾンビや、ほかのスレッドより先に
-  終わったリーダー）は、ディレクトリー以外のファイルが root のものになるので、root で
-  ない読み手には `environ`、`auxv`、`pagemap` が `EACCES` です。これは差分テストが比べる
-  x86-64 の CI ランナーのカーネルに合わせたもので、Linux 7.2 のコミット 6b1c66c9
-  （"exec_state: relocate dumpable information"）より前の動きです。7.2 からは
-  `task_dump_owner` が、メモリーより長く残る `exec_state` の dumpable フラグから持ち主を
-  決めるので、これらのファイルはタスクのもののままで、開くと `ESRCH` です。ランナーが
-  7.2 以降になったら paludarium もそれに合わせ、`gone-leader-files` のケースと単体テスト
-  `a_task_without_memory_has_its_files_owned_by_root` もそのとき変わります。
+  終わったリーダー）のファイルは、Linux master と同じくタスクのもののままなので、その
+  ユーザーが `environ`、`auxv`、`pagemap` を開くと `ESRCH` です。Linux 7.0 ではディレクトリー
+  以外が root のものになり、この 3 つは `EACCES` です。この違いと、7.0 にはない perf の
+  イベントの `fdinfo` の行は、差分テストでは比べません。
   `meminfo` は `sysinfo` と同じ固定の 4 GiB を返し、何を使っていてもすべて空き
   （`MemFree`、`MemAvailable`）とします。使っている量として数えるのは、マップされた
   ページ（`AnonPages`、`Mapped`、そのうちの `Shmem` と `Cached`。どこにもマップされて

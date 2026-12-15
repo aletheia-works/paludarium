@@ -386,16 +386,11 @@ still follow 7.0 and are moving to master
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen
   only while the thread is stopped in it. A task with no memory left (a
-  zombie, or a leader that ended before its other threads) has its files but
-  its directory owned by root, so a reader that is not root gets `EACCES` for
-  `environ`, `auxv` and `pagemap`: this follows the kernel of the x86-64 CI
-  runners that the differential tests compare with, from before Linux 7.2's
-  commit 6b1c66c9 ("exec_state: relocate dumpable information"). From 7.2,
-  `task_dump_owner` takes the owner from the dumpable flag in `exec_state`,
-  which outlives the memory, so those files stay the task's and their open
-  is `ESRCH`; paludarium follows that once the runners run 7.2 or later, and
-  the `gone-leader-files` case and the unit test
-  `a_task_without_memory_has_its_files_owned_by_root` change with it.
+  zombie, or a leader that ended before its other threads) keeps its files,
+  as in Linux master, so `environ`, `auxv` and `pagemap` are `ESRCH` to its
+  user; in Linux 7.0 all but its directory are root's, and those three
+  `EACCES` to that user. The differential tests leave this out, and the lines
+  of a perf event's `fdinfo`, which 7.0 does not have.
   `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
   (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
   only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and

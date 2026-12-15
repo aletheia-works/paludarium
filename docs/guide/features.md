@@ -5406,7 +5406,7 @@ kernel.
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
-  one's where that namespace maps no root; the directory, `task` and `fdinfo` (0555) are the process's
+  one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
   the mode, 0400 for `environ`, `auxv`, `pagemap`, `io`, `personality` and `syscall`, 0644 for `comm`, 0600 for
   `mem`, 0200 for `clear_refs` and 0444 for the other files.
@@ -6291,7 +6291,9 @@ kernel.
   `name_to_handle_at` gives with `AT_HANDLE_FID`. A pidfd's adds `Pid:` and
   `NSpid:`, as `pidfd_show_fdinfo`: the number of its process (or thread) in
   the first PID namespace, that of `/proc`, a zombie's too, or -1 once it is
-  reaped, then its numbers in each namespace below down to its own. The other kinds add Linux's lines
+  reaped, then its numbers in each namespace below down to its own. A perf
+  event's adds the type it was opened with, its PMU's and its configurations,
+  as `perf_show_fdinfo`. The other kinds add Linux's lines
   too. After the first four come `lock:` lines (`show_fd_locks`): the
   description's `flock` lock, then each record lock set through it that the
   process's table or the description owns, in the file's order (each owner's

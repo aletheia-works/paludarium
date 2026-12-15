@@ -8488,6 +8488,46 @@ mod user_namespaces {
         assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 1, 0, 0, 0, 0]), 0);
         (k, t, m)
     }
+    /// The files of a process that is not dumpable are root's of the user
+    /// namespace its program runs in (`task_dump_owner`), for itself as for
+    /// others: the first one's after `unshare`, shown as the overflow IDs,
+    /// which it may not open, and its own namespace's once it runs a program
+    /// there. Its directory is its own either way.
+    #[test]
+    fn an_undumpable_process_s_own_files_are_its_program_s_namespace_root_s() {
+        let (mut k, mut t, m) = user();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 272, [NEWUSER, 0, 0, 0, 0, 0]),
+            0
+        );
+        for (file, text) in [
+            ("setgroups", &b"deny"[..]),
+            ("uid_map", b"0 1000 1\n"),
+            ("gid_map", b"0 1000 1\n"),
+        ] {
+            let name = format!("/proc/self/{file}");
+            let written = write(&mut k, &mut t, &m, &name, text);
+            assert_eq!(written, text.len() as u64, "{name}");
+        }
+        let pid = k.process.pid;
+        for (inner, root, opened) in [(false, 65534, e(Errno::EACCES)), (true, 0, 0)] {
+            if inner {
+                let user = t.state.credentials.user.clone();
+                k.processes.executed_as(pid, (true, user), false, false);
+            }
+            assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+            for dir in ["/proc/self".to_owned(), format!("/proc/{pid}")] {
+                assert_eq!(owner(&mut k, &mut t, &m, &dir), (0, 0), "{dir}");
+                for file in ["environ", "status", "mounts", "maps", "auxv"] {
+                    let name = format!("{dir}/{file}");
+                    assert_eq!(owner(&mut k, &mut t, &m, &name), (root, root), "{name}");
+                }
+                path(&m, DATA, &format!("{dir}/environ"));
+                let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+                assert_eq!(if fd < 1024 { 0 } else { fd }, opened, "{dir}");
+            }
+        }
+    }
     #[test]
     fn file_capabilities_written_in_a_namespace_name_its_own_root() {
         let (mut k, mut t, m) = user();
@@ -9694,14 +9734,14 @@ mod proc_other {
             Err(Errno::ENOENT.to_syscall_return())
         );
     }
-    /// A task with no memory left has its files but its directory owned by
-    /// root, as Linux's `task_dump_owner` before 7.2 (commit 6b1c66c9) found
-    /// no `mm`: the kernel of the CI runners. So a reader of the task's own
-    /// user may no longer open `environ` (0400), `EACCES` before its
-    /// missing memory (`ESRCH`), while `maps` (0444) opens and reads
-    /// nothing; the directory (0555) stays the task's.
+    /// A task with no memory left keeps its files, as Linux master's
+    /// `task_dump_owner` asks its `exec_state`, which outlives the memory
+    /// (6b1c66c9; root's in 7.0). So a reader of the task's own user finds
+    /// the missing memory of `environ` (0400, `ESRCH`), while `maps` (0444)
+    /// opens and reads nothing. One that is not dumpable has root's files,
+    /// which that reader may not open (`EACCES`), and its directory (0555).
     #[test]
-    fn a_task_without_memory_has_its_files_owned_by_root() {
+    fn a_task_without_memory_keeps_its_files() {
         let (mut k, mut t, m) = setup();
         assert_eq!(
             syscall(&mut k, &mut t, &m, 117, [1000, 1000, 1000, 0, 0, 0]),
@@ -9723,6 +9763,8 @@ mod proc_other {
             u32::from_le_bytes(uid)
         };
         let eacces = Err(Errno::EACCES.to_syscall_return());
+        let esrch = Err(Errno(3).to_syscall_return());
+        let empty = Ok(Vec::new());
         // A gone leader: its process runs on with another thread.
         let (leader, lt, _lm) = fork(&mut k, &mut t, &m);
         let pid = lt.tid;
@@ -9733,22 +9775,35 @@ mod proc_other {
         // A zombie process.
         let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
         finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
-        for dir in [
-            format!("/proc/{pid}"),
-            format!("/proc/{pid}/task/{pid}"),
-            format!("/proc/{}", zt.tid),
+        // And one that ended undumpable.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+        let (mut secret, st, sm) = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 1, 0, 0, 0, 0]), 0);
+        finish(&mut secret, &st, &sm, ExitStatus::Exited(0));
+        for (dir, uid, refused) in [
+            (format!("/proc/{pid}"), 1000, &esrch),
+            (format!("/proc/{pid}/task/{pid}"), 1000, &esrch),
+            (format!("/proc/{}", zt.tid), 1000, &esrch),
+            (format!("/proc/{}", st.tid), 0, &eacces),
         ] {
             assert_eq!(owner(&mut k, &mut t, &dir), 1000, "{dir}");
             for file in ["environ", "auxv", "pagemap", "maps", "status"] {
                 assert_eq!(
                     owner(&mut k, &mut t, &format!("{dir}/{file}")),
-                    0,
+                    uid,
                     "{dir}/{file}"
                 );
             }
             for file in ["environ", "auxv", "pagemap"] {
                 let path = format!("{dir}/{file}");
-                assert_eq!(read(&mut k, &mut t, &m, &path), eacces, "{path}");
+                assert_eq!(&read(&mut k, &mut t, &m, &path), refused, "{path}");
+            }
+            // KSM's (0400) open without memory, and are empty.
+            for file in ["ksm_merging_pages", "ksm_stat"] {
+                let path = format!("{dir}/{file}");
+                assert_eq!(owner(&mut k, &mut t, &path), uid, "{path}");
+                let expected = if uid == 1000 { &empty } else { &eacces };
+                assert_eq!(&read(&mut k, &mut t, &m, &path), expected, "{path}");
             }
             assert_eq!(
                 read(&mut k, &mut t, &m, &format!("{dir}/maps")),

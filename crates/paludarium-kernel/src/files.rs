@@ -12436,18 +12436,13 @@ fn known_stat(
     }
 }
 /// The owner of this process's files in `/proc`, as Linux's
-/// `task_dump_owner` gives them: its effective user and group, or root's
-/// once it is not dumpable.
+/// `task_dump_owner` gives them: its effective user and group, or once it is
+/// not dumpable, root's of the user namespace its program runs in
+/// ([`tasks::dump_root`]).
 fn own_owner(c: &Context<'_>) -> (u32, u32) {
-    let dumpable = c
-        .processes
-        .view(c.process.pid)
-        .is_none_or(|view| view.dumpable.user());
-    let creds = &c.process.credentials;
-    if dumpable {
-        (creds.euid, creds.egid)
-    } else {
-        (0, 0)
+    match c.processes.view(c.process.pid) {
+        Some(view) if !view.dumpable.user() => tasks::dump_root(&view.exec_user),
+        _ => (c.process.credentials.euid, c.process.credentials.egid),
     }
 }
 /// `stat` owned by this process's files' owner ([`own_owner`]).
@@ -12736,6 +12731,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
+        out.extend(lines);
+    } else if let Some(lines) = crate::perf::fdinfo(&d.file) {
         out.extend(lines);
     }
     out

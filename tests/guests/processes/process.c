@@ -21371,8 +21371,9 @@ static int proc_arch_status_case(void) {
    ksm_mergeable follows MADV_MERGEABLE on a private mapping and
    MADV_UNMERGEABLE, not on a shared one, which KSM leaves alone. The
    files of a dumpable process of nobody's are nobody's, which nobody
-   reads; once it is a zombie they are root's, as task_dump_owner gives a
-   task without an mm, so nobody gets EACCES and root reads them empty.
+   reads. A zombie's are left out: they stay nobody's in Linux master, which
+   nobody reads empty (6b1c66c9), and are root's in 7.0, which refuses nobody
+   (EACCES); a unit test has them.
    The case runs as root, each read as nobody in a child of its own. */
 static void ksm_show(const char *label, const char *path) {
     struct stat st;
@@ -21453,13 +21454,6 @@ static int proc_ksm_case(void) {
     ksm_show_as_nobody("live merging as nobody", merging);
     ksm_show_as_nobody("live stat as nobody", stat_path);
     close(go[1]);
-    /* Waited for but not reaped, the child is a zombie. */
-    siginfo_t info;
-    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 94;
-    ksm_show_as_nobody("zombie merging as nobody", merging);
-    ksm_show_as_nobody("zombie stat as nobody", stat_path);
-    ksm_show("zombie merging as root", merging);
-    ksm_show("zombie stat as root", stat_path);
     waitpid(child, NULL, 0);
     close(ready[0]);
     return 0;
@@ -27299,11 +27293,14 @@ static int ptrace_stop_exit_code_case(void) {
    but its PID and user ones; /proc/self and /proc/<pid> are its directory
    still, while /proc/thread-self is the running thread's. Its fd and fdinfo
    list nothing and fd/1 is not there (ENOENT); maps, smaps and cmdline read
-   nothing; environ, auxv and pagemap do not open (ESRCH); exe, cwd, root and
+   nothing; exe, cwd, root and
    its net and mnt links are not there, nor is a program to run through
    fd/<n> or /dev/fd/<n>; mountinfo does not open (EINVAL);
    statm is zeros; status has no Vm lines or Umask and FDSize 0; and stat has
-   no sizes or addresses. The other thread looks, then ends with exit(0). */
+   no sizes or addresses. The other thread looks, then ends with exit(0).
+   environ, auxv and pagemap are left out: their open is ESRCH in Linux master,
+   where the task keeps its files (6b1c66c9), and EACCES in 7.0, where they are
+   root's; a unit test has them. */
 static int glf_count(const char *path) {
     DIR *dir = opendir(path);
     if (!dir) return -errno;
@@ -27354,9 +27351,7 @@ static void *glf_worker(void *unused) {
            glf_size("/proc/self/maps"), glf_size("/proc/self/smaps"),
            glf_size("/proc/self/cmdline"), glf_size("/proc/thread-self/maps") > 0,
            glf_size("/proc/thread-self/cmdline") > 0);
-    printf("environ=%ld auxv=%ld pagemap=%ld mountinfo=%ld\n", glf_size("/proc/self/environ"),
-           glf_size("/proc/self/auxv"), glf_size("/proc/self/pagemap"),
-           glf_size("/proc/self/mountinfo"));
+    printf("mountinfo=%ld\n", glf_size("/proc/self/mountinfo"));
     /* The program through a descriptor, as fexecve falls back to: ENOENT,
        as the zombie leader's fd has no links. */
     int program = open("/proc/thread-self/exe", O_RDONLY | O_CLOEXEC);
@@ -27399,10 +27394,9 @@ static int gone_leader_files_case(void) {
     pid_t kid = fork();
     if (kid < 0) return 1;
     if (kid == 0) {
-        /* Not root, whose CAP_DAC_READ_SEARCH would open the root-owned
-           0400 files of a task without memory: the guest runs as root, the
-           native side as the runner's user. Dumpable again after the change
-           of IDs, as the runner's process is. */
+        /* Not root: the guest runs as root, the native side as the runner's
+           user. Dumpable again after the change of IDs, as the runner's
+           process is. */
         if (geteuid() == 0 &&
             (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(90);
@@ -28251,7 +28245,10 @@ static int zombie_ns_links_case(void) {
    first one, so they may not. An undumpable task's files are root's of
    that namespace (task_dump_owner), so environ (0400) is refused by its mode
    unless that root is the reader, and maps (0444) by the ptrace check alone.
-   Each probe prints 0 or the open's negated errno. */
+   The task itself sees the same owner, so it may open its own environ only
+   in the new namespace, whose root it is; its directory stays its own. Each
+   probe prints 0 or the open's negated errno, and the IDs, of which the
+   namespace shows those it does not map as the overflow ones. */
 static int und_open(const char *file) {
     fflush(stdout);
     pid_t reader = fork();
@@ -28271,6 +28268,13 @@ static int und_open(const char *file) {
 static void und_probe(const char *when) {
     int environ_error = und_open("environ");
     printf("%s environ=%d maps=%d\n", when, environ_error, und_open("maps"));
+    struct stat file = {0}, directory = {0};
+    int failed = stat("/proc/self/environ", &file) || stat("/proc/self", &directory);
+    int fd = open("/proc/self/environ", O_RDONLY);
+    int own_error = fd < 0 ? -errno : 0;
+    if (fd >= 0) close(fd);
+    printf("%s own stat=%d environ=%d:%d/%d directory=%d/%d\n", when, failed, own_error, (int)file.st_uid,
+           (int)file.st_gid, (int)directory.st_uid, (int)directory.st_gid);
 }
 
 static int und_copy(const char *from_path, const char *to_path, mode_t mode) {

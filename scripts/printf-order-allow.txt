@@ -330,7 +330,6 @@ tests/guests/processes/process.c 01fc8fc8cc751d4e reads | peer-sees=%d slave-see
 tests/guests/processes/process.c dbfb1e3d3499107d reads | Threads=%ld num_threads=%ld
 tests/guests/processes/process.c 57112b1e7b62f038 reads | state=%c fd self=%d pid=%d leader-task=%d thread-self>0=%d f
 tests/guests/processes/process.c 3ec9b4e3c7cf9e10 reads | maps=%ld smaps=%ld cmdline=%ld thread-self maps>0=%d cmdline
-tests/guests/processes/process.c ea7c23508909ab4b reads | environ=%ld auxv=%ld pagemap=%ld mountinfo=%ld
 tests/guests/processes/process.c 044d5cbab221a046 reads | exe=%d cwd=%d root=%d thread-self exe=%d
 tests/guests/processes/process.c 773783ec17378a73 reads | status vm=%d umask=%d FDSize=%ld
 tests/guests/processes/process.c 1519b4c95e238d7a reads | stat vsize=%ld rss=%ld startcode=%ld startstack=%ld arg_star

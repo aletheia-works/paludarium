@@ -381,13 +381,6 @@ def registry_request(url):
     )
 
 
-# What a read raises when it never got an answer: a failure still transient
-# after the last try, or one never tried again, such as a certificate that
-# failed verification (policy.transient). An HTTPError, also a URLError, is
-# an answer and is told apart first.
-UNREACHABLE = policy.UNREACHABLE
-
-
 def registry_read(url, limit, timeout=30, fresh=None):
     """The body of a registry GET, at most limit bytes. No answer (but a
     certificate that failed verification) or a 5xx is tried again
@@ -418,7 +411,7 @@ def registry_json(url, fresh=None):
         raw = registry_read(url, REGISTRY_JSON_LIMIT, fresh=fresh)
     except urllib.error.HTTPError:
         raise
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         raise ValueError("registry unreachable: " + url) from error
     return json.loads(raw)
 
@@ -433,7 +426,7 @@ def registry_present(url):
         raise ValueError(
             f"registry query failed; presence unknown: {error.code:d} {url}"
         ) from error
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         raise ValueError("registry unreachable; presence unknown: " + url) from error
     return True
 
@@ -448,7 +441,7 @@ def registry_version(url):
         raise ValueError(
             f"registry query failed; version state unknown: {error.code:d} {url}"
         ) from error
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         raise ValueError("registry unreachable; version state unknown: " + url) from error
     try:
         body = json.loads(raw)
@@ -526,7 +519,7 @@ def github(route):
         return policy.read_with_retries(read, "GitHub " + route)
     except urllib.error.HTTPError as error:
         raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         # As acceptance.GitHubApi says it, once the retries are spent.
         raise ValueError("GitHub unreachable: " + route) from error
 
@@ -637,7 +630,7 @@ def fetch_acceptance(root):
         raw = policy.read_with_retries(read, "GitHub acceptance artifact")
     except urllib.error.HTTPError as error:
         raise ValueError("GitHub evidence unavailable: " + str(error.code)) from error
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         raise ValueError("GitHub unreachable: acceptance artifact") from error
     policy.require(
         len(raw) <= 64 * 1024 * 1024 and artifact["digest"] == "sha256:" + package.sha(raw),
@@ -664,7 +657,7 @@ def published_npm_files(version, integrity, path):
         raw = registry_read(url, 256 * 1024 * 1024 + 1, timeout=120)
     except urllib.error.HTTPError:
         raise
-    except UNREACHABLE as error:
+    except policy.UNREACHABLE as error:
         raise ValueError("registry unreachable: " + url) from error
     policy.require(
         npm_integrity(raw) == integrity, "published npm tarball differs from its integrity"

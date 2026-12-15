@@ -55,7 +55,13 @@ READ_RETRY_DELAYS = (5, 20, 60)
 # What a request raises when it got no answer: every OSError (URLError, a
 # lost connection, a timeout, a TLS, network or DNS failure) and every
 # HTTPException (IncompleteRead, BadStatusLine, LineTooLong). An HTTPError,
-# also an OSError, is an answer: every caller tells it apart first.
+# also an OSError, is an answer: every caller tells it apart first. A local
+# OSError inside a read (a PermissionError, say) also counts, so it too is
+# tried again and then reported as unreachable; the reads here only touch
+# the network, so the wider name costs nothing. A read that never got an
+# answer after its last try, or one never tried again (a certificate that
+# failed verification, see transient), ends as each caller's "unreachable"
+# ValueError.
 UNREACHABLE = (OSError, http.client.HTTPException)
 
 

@@ -562,6 +562,8 @@ mod linux {
         fanotify_open_exec => ("fanotify-open-exec", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_perm => ("fanotify-perm", "fanotify", root),
+        // unshare(CLONE_NEWPID), groups and marks need CAP_SYS_ADMIN.
+        fanotify_pid_namespace => ("fanotify-pid-namespace", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_pidfd => ("fanotify-pidfd", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.

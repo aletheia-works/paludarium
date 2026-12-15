@@ -7649,6 +7649,32 @@ mod pid_namespaces {
         Ok([word(16), word(20), word(24)])
     }
     #[test]
+    fn a_fanotify_event_keeps_its_task_s_number_after_the_task_is_reaped() {
+        let (_outside, (mut i, mut it, im)) = namespace();
+        let path = DATA + 384;
+        im.write(GuestAddr(path), b"/tmp/fan-pidns\0").unwrap();
+        let file = syscall(&mut i, &mut it, &im, 2, [path, 0o101, 0o644, 0, 0, 0]);
+        assert_eq!(syscall(&mut i, &mut it, &im, 3, [file, 0, 0, 0, 0, 0]), 0);
+        // FAN_NONBLOCK | FAN_REPORT_FID, marked for FAN_OPEN, in the init.
+        let fan = syscall(&mut i, &mut it, &im, 300, [0x202, 0, 0, 0, 0, 0]);
+        let mark = [fan, 1, 0x20, -100i64 as u64, path, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 301, mark), 0);
+        let ((mut c, mut ct, cm), number) = spawn(&mut i, &mut it, &im);
+        assert_eq!(number, 2);
+        assert!(syscall(&mut c, &mut ct, &cm, 2, [path, 0, 0, 0, 0, 0]) < 1 << 12);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 61, [number, 0, 0, 0, 0, 0]),
+            number
+        );
+        // Read once the child is reaped, the event still gives its number.
+        let n = syscall(&mut i, &mut it, &im, 0, [fan, DATA + 512, 1024, 0, 0, 0]);
+        assert!(n > 0 && n < 1 << 12);
+        let mut pid = [0; 4];
+        im.read(GuestAddr(DATA + 512 + 20), &mut pid).unwrap();
+        assert_eq!(i32::from_le_bytes(pid), 2);
+    }
+    #[test]
     fn pidfd_get_info_numbers_a_task_in_the_caller_s_namespace_only() {
         let (mut k, mut t, m) = setup();
         assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);

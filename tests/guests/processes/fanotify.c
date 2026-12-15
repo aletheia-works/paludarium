@@ -780,6 +780,43 @@ static int case_pidfd_info(void) {
     return 0;
 }
 
+/* The pids of events a reader in a nested PID namespace reads, by its
+   numbers: of a child still a zombie, and of one reaped before the read,
+   whose number Linux keeps with the event (`pid_vnr` of its struct pid). */
+static int case_pid_namespace(void) {
+    make_base("pidns");
+    touch(at("f"));
+    printf("unshare=%ld\n", e(unshare(CLONE_NEWPID)));
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) {
+        int fan = fan_init(FAN_NONBLOCK | FAN_REPORT_FID, O_RDONLY);
+        printf("mark=%ld\n", fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, at("f")));
+        printf("init=%d\n", getpid());
+        for (int reaped = 0; reaped < 2; reaped++) {
+            fflush(stdout);
+            pid_t child = fork();
+            if (child == 0) {
+                close(open(at("f"), O_RDONLY));
+                _exit(0);
+            }
+            siginfo_t si;
+            waitid(P_PID, child, &si, WEXITED | WNOWAIT);
+            if (reaped) waitpid(child, NULL, 0);
+            pid_t pid;
+            event_pidfd(fan, &pid);
+            printf("%s: child=%d event pid=%d\n", reaped ? "reaped" : "zombie", child, pid);
+            if (!reaped) waitpid(child, NULL, 0);
+        }
+        _exit(0);
+    }
+    int status;
+    waitpid(init, &status, 0);
+    printf("init exit=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    remove_base();
+    return 0;
+}
+
 /* A group without CAP_SYS_ADMIN. */
 static int case_unprivileged(void) {
     make_base("unpriv");
@@ -1861,6 +1898,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "fanotify-events")) return case_events();
     if (!strcmp(mode, "fanotify-fid")) return case_fid();
     if (!strcmp(mode, "fanotify-fifo-names")) return case_fifo_names();
+    if (!strcmp(mode, "fanotify-pid-namespace")) return case_pid_namespace();
     if (!strcmp(mode, "fanotify-pidfd")) return case_pidfd();
     if (!strcmp(mode, "fanotify-pidfd-info")) return case_pidfd_info();
     if (!strcmp(mode, "fanotify-unprivileged")) return case_unprivileged();

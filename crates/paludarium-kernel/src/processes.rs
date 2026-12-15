@@ -345,27 +345,28 @@ impl Serials {
             .map(|(&id, _)| id)
     }
 }
-/// The machine's [`Serials`], for what names a task where the machine is
-/// not at hand ([`crate::fanotify`]'s events).
+/// The machine, for what names a task where it is not at hand
+/// ([`crate::fanotify`]'s events).
 #[derive(Clone, Default)]
-pub(crate) struct IdSerials(std::sync::Weak<Mutex<Serials>>);
-impl IdSerials {
+pub(crate) struct MachineRef(std::sync::Weak<Processes>);
+impl MachineRef {
     /// As [`Processes::task_ref`], or serial 0 once the machine is gone.
     pub(crate) fn task_ref(&self, id: u32) -> TaskRef {
-        let serial = self.0.upgrade().map_or(0, |serials| {
-            serials
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .by_id
-                .get(&id)
-                .copied()
-                .unwrap_or(0)
-        });
-        TaskRef { id, serial }
+        self.0
+            .upgrade()
+            .map_or(TaskRef { id, serial: 0 }, |processes| {
+                processes.task_ref(id)
+            })
     }
-    /// Whether these are `processes`'s.
+    /// As [`Processes::kept_pid`], or none once the machine is gone.
+    pub(crate) fn kept_pid(&self, id: u32) -> crate::namespaces::KeptPid {
+        self.0
+            .upgrade()
+            .map_or_else(Default::default, |processes| processes.kept_pid(id))
+    }
+    /// Whether this is `processes`.
     pub(crate) fn of(&self, processes: &Processes) -> bool {
-        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&processes.serials))
+        std::ptr::eq(self.0.as_ptr(), processes)
     }
 }
 /// A process as [`Processes::view`] gives it.
@@ -2407,9 +2408,18 @@ impl Processes {
         let serial = self.serials().by_id.get(&id).copied().unwrap_or(0);
         TaskRef { id, serial }
     }
-    /// The machine's serials, to name tasks with where it is not at hand.
-    pub(crate) fn id_serials(&self) -> IdSerials {
-        IdSerials(Arc::downgrade(&self.serials))
+    /// The machine, to name tasks with where it is not at hand.
+    pub(crate) fn machine_ref(self: &Arc<Self>) -> MachineRef {
+        MachineRef(Arc::downgrade(self))
+    }
+    /// Task `id`'s number in the PID namespace of its process and in each
+    /// one that is in (Linux's `struct pid` numbers), which stay after it is
+    /// reaped; none for an ID no live task has.
+    pub(crate) fn kept_pid(&self, id: u32) -> crate::namespaces::KeptPid {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        process_of(&entries, id)
+            .and_then(|pid| entries.get(&pid))
+            .map_or_else(Default::default, |entry| entry.space.keep(id))
     }
     /// Hands out ID `id` to a thread a test makes by itself.
     #[cfg(test)]

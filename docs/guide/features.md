@@ -8229,7 +8229,11 @@ kernel.
   names as Linux hashes them (`full_name_hash` on x86-64), so the events of
   names in one directory by one task share a bucket exactly when they do on
   Linux; the process, and a path in the non-FID modes, which Linux hashes
-  by kernel address, by a hash of their own. Past `max_queued_events` there is
+  by kernel address, by a hash of their own. An event's `pid` is its
+  process's number (its thread's with `FAN_REPORT_TID`) in the reader's PID
+  namespace, kept with the event as Linux keeps its `struct pid`, so it
+  stays once the process is reaped (0 for one the reader's namespace does
+  not number). Past `max_queued_events` there is
   one `FAN_Q_OVERFLOW`, and `FAN_REPORT_PIDFD` adds the process's pidfd
   while it has not been reaped, a zombie's too, whose exit `PIDFD_GET_INFO`
   gives once it is (of one reaped before the read, `FAN_NOPIDFD`, or

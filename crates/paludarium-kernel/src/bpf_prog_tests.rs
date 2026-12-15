@@ -222,9 +222,11 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let k = Box::new(Kernel::new(Arc::new(
-            paludarium_host::testing::RecordingHost::new(),
-        )));
+        Self::on(Arc::new(paludarium_host::testing::RecordingHost::new()))
+    }
+
+    fn on(host: Arc<paludarium_host::testing::RecordingHost>) -> Self {
+        let k = Box::new(Kernel::new(host));
         k.enter_thread(1);
         let t = Thread::new(
             1,
@@ -1811,7 +1813,10 @@ fn a_programs_information_is_what_linux_gives_without_a_jit() {
     // struct bpf_prog_info: its size, and the end of attach_btf_id.
     const SIZE: u32 = 232;
     const KNOWN: u64 = 228;
-    let mut e = Env::new();
+    let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+    let boot = paludarium_host::ClockId::Boottime;
+    host.set_clock(boot, 5_000_000_100);
+    let mut e = Env::on(host.clone());
     let info = |e: &mut Env, fd: i64, len: u32| {
         let mut a = [0u8; 16];
         a[0..4].copy_from_slice(&(fd as u32).to_le_bytes());
@@ -1839,6 +1844,7 @@ fn a_programs_information_is_what_linux_gives_without_a_jit() {
     ];
     let prog = e.load_with(&insns, &p);
     assert!(prog >= 0, "{prog}");
+    host.set_clock(boot, 9_000_000_000);
     let mut b = [0u8; 12];
     b[0..4].copy_from_slice(&(prog as u32).to_le_bytes());
     b[4..8].copy_from_slice(&(bound as u32).to_le_bytes());
@@ -1867,6 +1873,8 @@ fn a_programs_information_is_what_linux_gives_without_a_jit() {
     // No JIT and no instructions given back: both lengths 0, one
     // function.
     assert_eq!((half(&e, 16), half(&e, 20)), (0, 0));
+    // load_time: the boot-time clock as the program was loaded.
+    assert_eq!(e.get(OUT + 40, 8), 5_000_000_100u64.to_le_bytes());
     assert_eq!(half(&e, 48), 0, "created_by_uid");
     assert_eq!(half(&e, 52), 2);
     assert_eq!((e.word(ARG), e.word(ARG + 4)), (used_id, bound_id));

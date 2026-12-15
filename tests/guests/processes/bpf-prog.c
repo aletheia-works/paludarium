@@ -323,6 +323,13 @@ static void reason(void) {
     say("  log %.*s", (int)(end - start), start);
 }
 
+/* CLOCK_BOOTTIME in nanoseconds. */
+static uint64_t boot_time(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_BOOTTIME, &now)) exit(81);
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
 /* The program's ID from the prog_id line of fd's fdinfo, 0 for none. */
 static uint32_t prog_id(int fd) {
     char path[64], text[1024];
@@ -953,8 +960,6 @@ static int case_maps(void) {
        jited_prog_len, xlated_prog_len and the kernel's addresses, and
        give what a single-function program has on either. */
     {
-#define INFO_U32(at) (*(uint32_t *)(info + (at)))
-#define INFO_U64(at) (*(uint64_t *)(info + (at)))
         int used = map(2, 4, 8, 1, 0);
         int bound = map(2, 4, 8, 1, 0);
         uint32_t used_info[32] = {0}, bound_info[32] = {0};
@@ -967,10 +972,16 @@ static int case_maps(void) {
         p.log_buf = 0;
         p.log_size = 0;
         memcpy(p.prog_name, "named", 6);
+        /* The load time is the boot-time clock's, between these two. A
+           host's clock may start at 0, so it is not checked to be more. */
+        uint64_t before = boot_time();
         int prog = (int)bpf(5, &p, sizeof p);
+        uint64_t after = boot_time();
         uint32_t b[3] = {(uint32_t)prog, (uint32_t)bound, 0};
         say("program with two maps %d", got == 0 && prog > 0 && bpf(35, b, sizeof b) == 0);
         _Alignas(8) unsigned char info[256];
+        uint32_t *u32 = (uint32_t *)info;
+        uint64_t *u64 = (uint64_t *)info;
         uint32_t ids[4];
         unsigned char tags[2][8];
         /* The caller asks for the maps' IDs and the tags, and gives an
@@ -980,41 +991,41 @@ static int case_maps(void) {
         memset(info, 0, sizeof info);                                                             \
         memset(ids, 0, sizeof ids);                                                               \
         memset(tags, 0, sizeof tags);                                                             \
-        INFO_U32(52) = 4;                                                                         \
-        INFO_U64(56) = (uintptr_t)ids;                                                            \
-        INFO_U32(180) = 2;                                                                        \
-        INFO_U64(184) = (uintptr_t)tags;                                                          \
+        u32[52 / 4] = 4;                                                                          \
+        u64[56 / 8] = (uintptr_t)ids;                                                             \
+        u32[180 / 4] = 2;                                                                         \
+        u64[184 / 8] = (uintptr_t)tags;                                                           \
     } while (0)
         uint64_t get[2] = {(uint32_t)prog | (uint64_t)232 << 32, (uintptr_t)info};
         ASK();
         long r = bpf(15, get, sizeof get);
         say("program info: %ld, length %u", r, (unsigned)(get[0] >> 32));
-        say("  type %u, the ID its fdinfo names %d, name %s, gpl %u, created by %u", INFO_U32(0),
-            INFO_U32(4) == prog_id(prog), (char *)info + 64, INFO_U32(84) & 1, INFO_U32(48));
+        say("  type %u, the ID its fdinfo names %d, name %s, gpl %u, created by %u", u32[0 / 4],
+            u32[4 / 4] == prog_id(prog), (char *)info + 64, u32[84 / 4] & 1, u32[48 / 4]);
         say("  tag %02x%02x%02x%02x%02x%02x%02x%02x, as prog_tags %u gives it %d", info[8], info[9], info[10],
-            info[11], info[12], info[13], info[14], info[15], INFO_U32(180), !memcmp(tags[0], info + 8, 8));
-        say("  maps %u: the used one first %d, the bound one next %d, nothing past them %d", INFO_U32(52),
+            info[11], info[12], info[13], info[14], info[15], u32[180 / 4], !memcmp(tags[0], info + 8, 8));
+        say("  maps %u: the used one first %d, the bound one next %d, nothing past them %d", u32[52 / 4],
             ids[0] == used_info[1], ids[1] == bound_info[1], ids[2] == 0);
-        say("  record sizes %u %u %u, verified %u, loaded at a time %d", INFO_U32(132), INFO_U32(172),
-            INFO_U32(176), INFO_U32(216), INFO_U64(40) != 0);
+        say("  record sizes %u %u %u, verified %u, loaded between %d", u32[132 / 4], u32[172 / 4],
+            u32[176 / 4], u32[216 / 4], u64[40 / 8] >= before && u64[40 / 8] <= after);
         say("  runs %llu, run time %llu, recursion misses %llu, func and line info %u %u %u",
-            (unsigned long long)INFO_U64(200), (unsigned long long)INFO_U64(192),
-            (unsigned long long)INFO_U64(208), INFO_U32(144), INFO_U32(148), INFO_U32(168));
+            (unsigned long long)u64[200 / 8], (unsigned long long)u64[192 / 8],
+            (unsigned long long)u64[208 / 8], u32[144 / 4], u32[148 / 4], u32[168 / 4]);
         ASK();
-        INFO_U32(52) = 1;
+        u32[52 / 4] = 1;
         bpf(15, get, sizeof get);
-        say("one map ID asked for: count %u, second written %d", INFO_U32(52), ids[1] != 0);
+        say("one map ID asked for: count %u, second written %d", u32[52 / 4], ids[1] != 0);
         ASK();
         get[0] = (uint32_t)prog | (uint64_t)8 << 32;
         r = bpf(15, get, sizeof get);
         say("program info of 8 bytes: %ld, length %u, map count untouched %d", r, (unsigned)(get[0] >> 32),
-            INFO_U32(52) == 4);
+            u32[52 / 4] == 4);
         ASK();
         info[228] = 1;
         get[0] = (uint32_t)prog | (uint64_t)232 << 32;
         say("a byte past attach_btf_id: %ld", bpf(15, get, sizeof get));
         ASK();
-        INFO_U32(132) = 4;
+        u32[132 / 4] = 4;
         say("a func_info record size of 4: %ld", bpf(15, get, sizeof get));
         pid_t child = fork();
         if (child == 0) {
@@ -1022,15 +1033,13 @@ static int case_maps(void) {
             ASK();
             r = bpf(15, get, sizeof get);
             say("program info as nobody: %ld, ksyms %u, func lens %u, tags asked %u, written %d", r,
-                INFO_U32(104), INFO_U32(108), INFO_U32(180), tags[0][0] | tags[0][1]);
+                u32[104 / 4], u32[108 / 4], u32[180 / 4], tags[0][0] | tags[0][1]);
             _exit(0);
         }
         int status = 0;
         waitpid(child, &status, 0);
         say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 #undef ASK
-#undef INFO_U64
-#undef INFO_U32
         close(prog);
         close(bound);
         close(used);

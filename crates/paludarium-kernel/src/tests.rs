@@ -4981,6 +4981,21 @@ mod stdin_readiness {
         assert_eq!(select(&mut f), 1);
         assert_eq!(f.ret(0, &[0, DATA + 256, 16]), 0);
     }
+    /// The host takes nothing back, so a read asks it only for the bytes
+    /// before the page that is gone, and what is left stays.
+    #[test]
+    fn a_read_of_standard_input_takes_only_what_can_be_written() {
+        let mut f = fixture();
+        f.host.open_stdin();
+        f.host.push_stdin(b"0123456789ab");
+        let end = DATA + 0x2000;
+        assert_eq!(f.ret(0, &[0, end, 16]), errno(Errno::EFAULT));
+        assert_eq!(f.ret(0, &[0, end - 8, 16]), 8);
+        assert_eq!(f.ret(0, &[0, end - 8, 16]), 4);
+        let mut got = [0; 8];
+        f.mem.read(GuestAddr(end - 8), &mut got).unwrap();
+        assert_eq!(&got, b"89ab4567");
+    }
     #[test]
     fn f_setfl_keeps_the_standard_streams_flags() {
         let mut f = fixture();
@@ -23023,6 +23038,122 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
         (8, 2)
     );
     assert_eq!(f.ret(8, &[appended, 0, 2]), 108);
+}
+
+#[test]
+fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let faults = |f: &mut Fixture, n: u64, a: &[u64]| {
+        let counted = |f: &Fixture| {
+            f.thread
+                .state
+                .cpu
+                .used
+                .unfinished_kernel_faults
+                .load(SeqCst)
+        };
+        let before = counted(f);
+        let got = f.ret(n, a);
+        (got, counted(f) - before)
+    };
+    let vector = |f: &Fixture, segments: &[(u64, u64)]| {
+        for (i, (base, length)) in segments.iter().enumerate() {
+            let at = DATA + 0x100 + 16 * i as u64;
+            f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+            f.mem
+                .write(GuestAddr(at + 8), &length.to_le_bytes())
+                .unwrap();
+        }
+    };
+    let bytes = |f: &Fixture, at: u64, len: usize| {
+        let mut got = vec![0; len];
+        f.mem.read(GuestAddr(at), &mut got).unwrap();
+        got
+    };
+    let (read, pread, readv, preadv) = (0, 17, 19, 295);
+    let iov = DATA + 0x100;
+    // The page at `end` is not mapped.
+    let end = DATA + 0x2000;
+    let efault = errno(Errno::EFAULT);
+    let open = |f: &mut Fixture, path: &[u8], flags: u64| {
+        let path = put(f, 0, path);
+        let fd = f.ret(2, &[path, flags]);
+        assert!(fd < 1 << 32, "{fd:#x}");
+        fd
+    };
+
+    // /dev/null has nothing to copy.
+    let null = open(&mut f, b"/dev/null", 0);
+    vector(&f, &[(end - 8, 16)]);
+    assert_eq!(faults(&mut f, read, &[null, end, 16]), (0, 0));
+    assert_eq!(faults(&mut f, pread, &[null, end, 16, 0]), (0, 0));
+    assert_eq!(faults(&mut f, readv, &[null, iov, 1]), (0, 0));
+
+    // /dev/zero gives the bytes before the page. `read_iter_zero` tries
+    // again after a piece cut short: a second fault.
+    let zero = open(&mut f, b"/dev/zero", 0);
+    let full = open(&mut f, b"/dev/full", 0);
+    f.mem.write(GuestAddr(end - 16), &[7; 16]).unwrap();
+    assert_eq!(faults(&mut f, read, &[zero, end - 8, 16]), (8, 1));
+    assert_eq!(bytes(&f, end - 16, 16), [[7; 8], [0; 8]].concat());
+    assert_eq!(faults(&mut f, pread, &[zero, end - 8, 16, 5]), (8, 1));
+    assert_eq!(faults(&mut f, readv, &[zero, iov, 1]), (8, 2));
+    assert_eq!(faults(&mut f, preadv, &[zero, iov, 1, 5]), (8, 2));
+    assert_eq!(faults(&mut f, read, &[full, end - 8, 16]), (8, 2));
+    assert_eq!(faults(&mut f, read, &[full, end - 4096, 8192]), (4096, 1));
+    assert_eq!(faults(&mut f, read, &[zero, end, 16]), (efault, 1));
+    assert_eq!(faults(&mut f, read, &[full, end, 16]), (efault, 1));
+    vector(&f, &[(end - 16, 4), (end - 4, 16), (end - 16, 4)]);
+    assert_eq!(faults(&mut f, readv, &[zero, iov, 3]), (8, 2));
+    // An address past the user half is refused before any copy.
+    assert_eq!(faults(&mut f, read, &[zero, -4096i64 as u64, 16]).0, efault);
+
+    // Files that copy out all they read: nothing is wrong when that ends
+    // before the page, and the position stays when it does not.
+    let name = open(&mut f, b"/proc/sys/kernel/ostype", 0);
+    assert_eq!(faults(&mut f, read, &[name, end - 4, 16]), (efault, 1));
+    assert_eq!(f.ret(8, &[name, 0, 1]), 0);
+    assert_eq!(bytes(&f, end - 4, 4), b"Linu");
+    assert_eq!(faults(&mut f, read, &[name, end - 8, 16]), (6, 0));
+    assert_eq!(faults(&mut f, pread, &[name, end - 8, 16, 0]), (6, 0));
+    let pagemap = open(&mut f, b"/proc/self/pagemap", 0);
+    let entry = DATA / 4096 * 8;
+    assert_eq!(
+        faults(&mut f, pread, &[pagemap, end - 8, 16, entry]),
+        (efault, 1)
+    );
+
+    // /proc/self/mem, whose vector is read a buffer at a time.
+    let memory = open(&mut f, b"/proc/self/mem", 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x400), b"0123456789abcdef")
+        .unwrap();
+    assert_eq!(f.ret(8, &[memory, DATA + 0x400, 0]), DATA + 0x400);
+    assert_eq!(faults(&mut f, read, &[memory, end - 8, 16]), (efault, 1));
+    assert_eq!(f.ret(8, &[memory, 0, 1]), DATA + 0x400);
+    vector(&f, &[(DATA + 0x500, 4), (end - 8, 16)]);
+    assert_eq!(faults(&mut f, readv, &[memory, iov, 2]), (4, 1));
+    assert_eq!(bytes(&f, end - 8, 8), b"456789ab");
+    assert_eq!(f.ret(8, &[memory, 0, 1]), DATA + 0x404);
+    // `mem_rw` leaves the position after the page it copied before.
+    vector(&f, &[(DATA + 0x500, 4), (DATA + 0x800, 0x2000)]);
+    assert_eq!(faults(&mut f, readv, &[memory, iov, 2]), (4, 1));
+    assert_eq!(f.ret(8, &[memory, 0, 1]), DATA + 0x1408);
+
+    // A directory has nothing to read, whatever the buffer.
+    let directory = open(&mut f, b"/proc/self", 0o200000);
+    assert_eq!(
+        faults(&mut f, read, &[directory, end, 16]),
+        (errno(Errno(21)), 0)
+    );
+
+    // The random devices give the bytes before the page too.
+    let random = open(&mut f, b"/dev/urandom", 0);
+    for len in [16, 64] {
+        assert_eq!(faults(&mut f, read, &[random, end - 8, len]), (8, 1));
+        assert_eq!(faults(&mut f, read, &[random, end, len]), (efault, 1));
+    }
 }
 
 mod transmit_stamps {

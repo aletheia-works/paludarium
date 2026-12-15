@@ -1143,6 +1143,66 @@ fn pty_canonical_edits_echoes_ends_lines_and_converts() {
     );
 }
 
+/// A read into a buffer that runs into a page that is gone takes a
+/// terminal's input 64 bytes at a time (`iterate_tty_read`): what is left
+/// of the piece that faults is lost, and the rest stays.
+#[test]
+fn pty_reads_lose_the_rest_of_the_piece_that_faults() {
+    let mut e = Env::new();
+    let (m, s) = e.openpty();
+    let (_, mut t) = e.get_termios(s);
+    t.iflag = 0;
+    t.oflag = 0;
+    t.lflag = 0;
+    t.cc[VMIN] = 1;
+    t.cc[VTIME] = 0;
+    e.set_termios(s, &t);
+    let end = DATA + 4 * PAGE_SIZE;
+    let text: Vec<u8> = (0..100).collect();
+    for (to, from) in [(m, s), (s, m)] {
+        // Input that ends before the page, and then past it.
+        e.write(to, &text[..8]);
+        assert_eq!(e.call(READ, [from as u64, end - 8, 16, 0, 0, 0]), 8);
+        assert_eq!(e.get(end - 8, 8), text[..8]);
+        e.write(to, &text);
+        assert_eq!(e.call(READ, [from as u64, end - 8, 200, 0, 0, 0]), 8);
+        assert_eq!(e.get(end - 8, 8), text[..8]);
+        assert_eq!(e.read(from, 200), (36, text[64..].to_vec()));
+        // None before the page: EFAULT, the piece lost all the same.
+        e.write(to, &text);
+        assert_eq!(e.call(READ, [from as u64, end, 200, 0, 0, 0]), -14);
+        assert_eq!(e.read(from, 200), (36, text[64..].to_vec()));
+        // The second piece faults.
+        e.write(to, &text);
+        assert_eq!(e.call(READ, [from as u64, end - 70, 200, 0, 0, 0]), 70);
+        assert_eq!(e.get(end - 70, 70), text[..70]);
+        assert_eq!(e.polled(from, POLLIN), 0);
+    }
+}
+
+/// `n_tty_read` fills a piece of 64 bytes at most before it returns, so a
+/// `VMIN` past that waits for no more.
+#[test]
+fn pty_raw_reads_wait_for_at_most_64_bytes() {
+    let mut e = Env::new();
+    let (m, s) = e.openpty();
+    let (_, mut t) = e.get_termios(s);
+    t.iflag = 0;
+    t.oflag = 0;
+    t.lflag = 0;
+    t.cc[VMIN] = 100;
+    t.cc[VTIME] = 0;
+    e.set_termios(s, &t);
+    let text: Vec<u8> = (0..120).collect();
+    e.write(m, &text);
+    assert_eq!(e.read(s, 200), (64, text[..64].to_vec()));
+    t.cc[VMIN] = 64;
+    e.set_termios(s, &t);
+    e.write(m, &text);
+    let rest = [&text[64..], &text].concat();
+    assert_eq!(e.read(s, 200), (176, rest));
+}
+
 /// pty-raw: non-canonical reads by `VMIN` without waiting for `VTIME`, and
 /// switching modes with input waiting.
 #[test]

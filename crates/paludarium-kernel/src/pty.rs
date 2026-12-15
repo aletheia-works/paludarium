@@ -1853,8 +1853,9 @@ impl Master {
 }
 
 /// The slave reads as its line discipline says: in canonical mode a line,
-/// otherwise as `VMIN` and `VTIME` say. A process of a background group
-/// gets SIGTTIN, and a hung-up slave reads nothing.
+/// otherwise as `VMIN` and `VTIME` say, waiting for no more than the 64
+/// bytes `iterate_tty_read` has room for at a time. A process of a
+/// background group gets SIGTTIN, and a hung-up slave reads nothing.
 fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usize, Errno> {
     let terminal = &slave.terminal;
     if slave.hung_up(&terminal.lock()) {
@@ -1885,15 +1886,22 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
                     got + n
                 })
             } else {
-                if !state.read.is_empty() {
-                    got += state.read_raw(&mut out[got..]);
+                // `n_tty_read` goes on past its first 64 bytes only once it
+                // has the minimum.
+                let room = if min > 64 {
+                    out.len().min(64)
+                } else {
+                    out.len()
+                };
+                if !state.read.is_empty() && got < room {
+                    got += state.read_raw(&mut out[got..room]);
                     state.after_read(&mut signals);
                     took = true;
                     if min > 0 && time > 0 {
                         deadline = None;
                     }
                 }
-                let minimum = usize::from(min.max(1)).min(out.len());
+                let minimum = usize::from(min.max(1)).min(room);
                 (got >= minimum || (min == 0 && time == 0)).then_some(got)
             };
             (done, min, time)

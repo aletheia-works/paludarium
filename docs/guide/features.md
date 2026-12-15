@@ -6712,7 +6712,8 @@ kernel.
     the master reads. The slave's line discipline edits a canonical line
     (`VERASE`, `VWERASE`, `VKILL`, `VLNEXT`, `VREPRINT`, `VEOF`, `VEOL`,
     `VEOL2`) and echoes as `ECHO`, `ECHOE`, `ECHOK`, `ECHOKE`, `ECHONL`,
-    `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN` and
+    `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN`
+    (a read waits for at most 64 bytes, as Linux's buffer holds) and
     `VTIME` say; converts input (`ICRNL`, `INLCR`, `IGNCR`, `ISTRIP`,
     `IUCLC`) and output (`OPOST`, `ONLCR`, `OCRNL`, `ONOCR`, `ONLRET`,
     `OLCUC`, `XTABS`); stops and starts its output (`IXON`, `IXANY`); and

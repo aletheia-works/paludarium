@@ -573,6 +573,19 @@ static int case_raw(void) {
     gettimeofday(&since, NULL);
     n = read(s, buffer, sizeof buffer);
     say("min 2 time 1 %zd", n);
+    /* A read takes 64 bytes before it returns, so it waits for no more. */
+    char many[200] = {0};
+    t.c_cc[VMIN] = 100;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(s, TCSANOW, &t);
+    write(m, many, 120);
+    usleep(50000);
+    say("min 100 %zd", read(s, many, sizeof many));
+    t.c_cc[VMIN] = 64;
+    tcsetattr(s, TCSANOW, &t);
+    write(m, many, 120);
+    usleep(50000);
+    say("min 64 %zd", read(s, many, sizeof many));
     /* Raw input becomes one line in canonical mode; a canonical end of
        file reads as a 0 byte in raw mode. */
     t.c_cc[VMIN] = 1;

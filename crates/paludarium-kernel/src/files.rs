@@ -4762,6 +4762,157 @@ fn unwritable(c: &Context<'_>, segments: &[(u64, usize)]) -> Errno {
         .find_map(|&(base, length)| c.copy_checked(base, length, true).err())
         .unwrap_or(Errno::EFAULT)
 }
+/// Where a read whose buffers cannot all be written takes its bytes.
+#[derive(Clone, Copy)]
+enum At {
+    /// The file's position, without waiting if so (`RWF_NOWAIT`).
+    Position(bool),
+    /// An offset, which leaves the position.
+    Offset(u64),
+}
+/// A read of `file`, none of those that [`copies_in_part`] tells of, into
+/// `segments`, which `access_ok` has passed but not every page of which
+/// can be written ([`writable`]). What has come decides whether it
+/// reaches the page that faults, and what becomes of it then is the
+/// file's; `vector` tells `readv` and `preadv` from `read` and `pread64`:
+/// - `/dev/null` copies nothing;
+/// - `/dev/zero`, `/dev/full` and the random devices give the bytes before
+///   the page, `EFAULT` for none. `read_iter_zero`, which reads
+///   `/dev/full` and the vectors of `/dev/zero`, tries again after a piece
+///   of 4096 bytes cut short, and that faults too;
+/// - a terminal hands its input over 64 bytes at a time
+///   (`iterate_tty_read`): the read gives what it copied, and what is left
+///   of the piece that faults is lost;
+/// - a stream of the host's, which takes nothing back, is asked only for
+///   what can be written;
+/// - `/proc/<pid>/mem` and `pagemap` have no `read_iter`, so that a vector
+///   reads a buffer at a time (`do_loop_readv_writev`);
+/// - any other file copies out all it read or is `EFAULT`, its position as
+///   it was.
+fn read_faulting(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    from: At,
+    vector: bool,
+) -> Result<u64, Errno> {
+    use crate::devices::{Device, Kind};
+    /// `iterate_tty_read`'s buffer.
+    const PIECE: usize = 64;
+    let len = segments.iter().map(|&(_, length)| length).sum::<usize>();
+    let room = crate::sockets::room_of(c, segments);
+    let any = file.as_any();
+    let is = |test: fn(&dyn std::any::Any) -> bool| any.is_some_and(test);
+    // Not yet read in part: these still look at the whole buffer first.
+    if is(|any| {
+        any.is::<crate::inet::InetSocket>()
+            || any.is::<crate::netlink::NetlinkSocket>()
+            || any.is::<crate::mctp::MctpSocket>()
+    }) {
+        return Err(unwritable(c, segments));
+    }
+    if let Some(device) = any.and_then(|any| any.downcast_ref::<Device>()) {
+        let kind = device.kind();
+        let mut b = buffer(if kind == Kind::Null {
+            0
+        } else {
+            len.min(room + 1)
+        })?;
+        let count = file.read(&mut b)?;
+        let copied = crate::sockets::scatter_in_part(c, segments, &b[..count]);
+        if copied < count {
+            let again = kind == Kind::Full || kind == Kind::Zero && vector;
+            if again && !copied.is_multiple_of(4096) {
+                let _ = unwritable(c, segments);
+            }
+            if copied == 0 {
+                return Err(Errno::EFAULT);
+            }
+        }
+        return Ok(copied as u64);
+    }
+    if crate::pty::is_terminal(file) {
+        let mut b = buffer(len.min((room / PIECE + 1) * PIECE))?;
+        let nowait = matches!(from, At::Position(true));
+        let count = read_waiting(c, file, &mut b, nowait)?;
+        let copied = crate::sockets::scatter_in_part(c, segments, &b[..count]);
+        if copied == 0 && count > 0 {
+            return Err(Errno::EFAULT);
+        }
+        return Ok(copied as u64);
+    }
+    if matches!(file.stat()?.mode & S_IFMT, S_IFIFO | S_IFCHR) {
+        if room == 0 {
+            return Err(unwritable(c, segments));
+        }
+        let mut b = buffer(room)?;
+        let count = read_from(c, file, from, &mut b)?;
+        scatter(c, segments, &b[..count])?;
+        return Ok(count as u64);
+    }
+    let memory = is(|any| any.is::<crate::proc::MemFile>());
+    if vector && (memory || is(|any| any.is::<crate::proc::PagemapFile>())) {
+        let mut done = 0;
+        for &(base, length) in segments {
+            let here = match from {
+                At::Offset(offset) => At::Offset(offset.wrapping_add(done)),
+                position => position,
+            };
+            match read_whole(c, file, &[(base, length)], here) {
+                Ok(count) => {
+                    done += count;
+                    if count < length as u64 {
+                        break;
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(e) => {
+                    // `mem_rw` leaves the position after the pages it
+                    // copied, and the buffers before keep the call from
+                    // failing, which would forget it.
+                    if memory && e == Errno::EFAULT && matches!(from, At::Position(_)) {
+                        let copied = crate::inotify::writable(c, base, length);
+                        let _ = file.seek((copied / 4096 * 4096) as i64, 1);
+                    }
+                    break;
+                }
+            }
+        }
+        return Ok(done);
+    }
+    read_whole(c, file, segments, from)
+}
+/// Reads `file` into `b` from where `from` says.
+fn read_from(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    from: At,
+    b: &mut [u8],
+) -> Result<usize, Errno> {
+    match from {
+        At::Position(nowait) => read_waiting(c, file, b, nowait),
+        At::Offset(offset) => read_at(file, offset, b),
+    }
+}
+/// A read of `file` that copies out to `segments` all it read or is
+/// `EFAULT`, its position as it was and the bytes before the page that
+/// faults written.
+fn read_whole(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    from: At,
+) -> Result<u64, Errno> {
+    let mut b = buffer(segments.iter().map(|&(_, length)| length).sum())?;
+    let count = read_from(c, file, from, &mut b)?;
+    if crate::sockets::scatter_in_part(c, segments, &b[..count]) < count {
+        if matches!(from, At::Position(_)) {
+            let _ = file.seek(-(count as i64), 1);
+        }
+        return Err(Errno::EFAULT);
+    }
+    Ok(count as u64)
+}
 /// The bytes a write of `file` takes from `segments`, at most `len`. A
 /// regular file ([`copies_in_part`]) takes those before the first page
 /// that cannot be read, as Linux's `generic_perform_write` copies until
@@ -4939,6 +5090,7 @@ const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
 const S_IFIFO: u32 = 0o010000;
+const S_IFCHR: u32 = 0o020000;
 const O_APPEND: u32 = 0o2000;
 
 /// What a regular file's file system takes, as Linux master's: `RWF_NOWAIT`
@@ -5373,16 +5525,14 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     // A regular file's read copies out up to the page that faults.
     let partial = !pipe && !writable(c, &segments);
-    if partial && !copies_in_part(&file, &file.stat()?) {
-        return Err(unwritable(c, &segments));
-    }
+    let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let position = file.seek(0, 1).ok();
     let len = match position {
         Some(position) => request(&file, total as u64, position, true)?,
         None => total,
     };
-    let len = if partial {
+    let len = if partial && !faulting {
         partial_read_len(c, &file, &segments, len)?
     } else {
         len
@@ -5394,6 +5544,10 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     // `vfs_readv` asks only for some bytes.
     if total > 0 {
         access_permission(c, &file)?;
+    }
+    if faulting {
+        let from = At::Position(flags & RWF_NOWAIT != 0);
+        return read_faulting(c, &file, &segments, from, true);
     }
     if let Some(result) = pipe_read(c, &file, Memory::Guest(&segments), flags & RWF_NOWAIT != 0) {
         return result;
@@ -5552,9 +5706,7 @@ fn positioned_vector(
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     // A regular file's read copies out up to the page that faults.
     let partial = !write && !writable(c, &segments);
-    if partial && !copies_in_part(&file, &file.stat()?) {
-        return Err(unwritable(c, &segments));
-    }
+    let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let len = request(&file, total as u64, a[3], !write)?;
     if total == 0 && flags != 0 {
@@ -5564,6 +5716,9 @@ fn positioned_vector(
     if !write {
         if total > 0 {
             access_permission(c, &file)?;
+        }
+        if faulting {
+            return read_faulting(c, &file, &segments, At::Offset(a[3]), true);
         }
         let len = if partial {
             partial_read_len(c, &file, &segments, len)?
@@ -6933,7 +7088,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 partial_read_len(c, &file, &[(a[1], len)], len)?
             } else {
-                return Err(unwritable(c, &[(a[1], len)]));
+                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
+                access_permission(c, &file)?;
+                return read_faulting(c, &file, &[(a[1], len)], At::Offset(a[3]), false);
             };
             access_permission(c, &file)?;
             let mut b = buffer(len)?;
@@ -7150,7 +7307,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
                 partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
-                return Err(unwritable(c, &[(a[1], len)]));
+                let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
+                if file.flags() & 3 == 1 {
+                    return Err(Errno::EBADF);
+                }
+                crate::sockets::access_ok_u64(a[1], requested as u64)?;
+                access_permission(c, file)?;
+                return read_faulting(c, file, &[(a[1], len)], At::Position(false), false);
             };
             let mut b = Vec::new();
             b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;

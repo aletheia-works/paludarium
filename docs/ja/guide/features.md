@@ -5653,7 +5653,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     読みます。スレーブの行規則は、カノニカルモードの行を編集し（`VERASE`、`VWERASE`、
     `VKILL`、`VLNEXT`、`VREPRINT`、`VEOF`、`VEOL`、`VEOL2`）、`ECHO`、`ECHOE`、
     `ECHOK`、`ECHOKE`、`ECHONL`、`ECHOCTL`、`ECHOPRT` のとおりにエコーします。
-    非カノニカルモードでは `VMIN` と `VTIME` のとおりに読みます。入力（`ICRNL`、
+    非カノニカルモードでは `VMIN`（Linux のバッファと同じく、待つのは 64 バイトまで）と
+    `VTIME` のとおりに読みます。入力（`ICRNL`、
     `INLCR`、`IGNCR`、`ISTRIP`、`IUCLC`）と出力（`OPOST`、`ONLCR`、`OCRNL`、
     `ONOCR`、`ONLRET`、`OLCUC`、`XTABS`）を変換し、出力を止めて再開し（`IXON`、
     `IXANY`）、`ISIG` があれば `SIGINT`、`SIGQUIT`、`SIGTSTP` をフォアグラウンドの

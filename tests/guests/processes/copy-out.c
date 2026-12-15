@@ -29,6 +29,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -404,6 +405,111 @@ static int case_taken_vector(void) {
     printf("timerfd part=%ld wrote=%d next=%ld\n", r, buf[0] == 1 && buf[1] == 0,
            result(read(tfd, &value, 8)));
     close(tfd);
+    return 0;
+}
+
+/* Reads of files that copy out what they read, a piece at a time or
+ * whole: /dev/null nothing, the memory devices and a terminal up to the
+ * page, /proc's sysctls, pagemap and mem all or EFAULT, and only where
+ * what they read reaches the page. */
+static int case_file_read(void) {
+    char *end = edge(), buf[256];
+    struct iovec part[2] = {{end - 16, 4}, {end - 4, 16}};
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) return 87;
+    printf("null read=%ld", result(read(fd, end, 16)));
+    printf(" pread=%ld", result(pread(fd, end, 16, 0)));
+    printf(" readv=%ld\n", result(readv(fd, part, 2)));
+    close(fd);
+    static const char *const names[] = {"/dev/zero", "/dev/full", "/dev/urandom"};
+    for (int i = 0; i < 3; i++) {
+        fd = open(names[i], O_RDONLY);
+        if (fd < 0) return 88;
+        memset(end - 16, 0xaa, 16);
+        printf("%s read=%ld", names[i], result(read(fd, end - 8, 16)));
+        printf(" before=%d", untouched(end - 16, 8));
+        printf(" long=%ld", result(read(fd, end - 8, 100)));
+        printf(" pread=%ld", result(pread(fd, end - 8, 16, 5)));
+        printf(" readv=%ld", result(readv(fd, part, 2)));
+        printf(" none=%ld", result(read(fd, end, 16)));
+        printf(" kernel=%ld\n", result(read(fd, (char *)-4096L, 16)));
+        close(fd);
+    }
+
+    /* "Linux\n": past the page, then within it, the position kept. */
+    fd = open("/proc/sys/kernel/ostype", O_RDONLY);
+    if (fd < 0) return 89;
+    memset(end - 16, 0xaa, 16);
+    long r = result(read(fd, end - 4, 16));
+    long at = (long)lseek(fd, 0, SEEK_CUR);
+    printf("sysctl past=%ld wrote=%d at=%ld", r, same(end - 4, "Linux", 4), at);
+    r = result(read(fd, end - 8, 16));
+    at = (long)lseek(fd, 0, SEEK_CUR);
+    printf(" within=%ld at=%ld\n", r, at);
+    close(fd);
+    long page = sysconf(_SC_PAGESIZE);
+    fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) return 90;
+    /* The entries of the edge's two pages: a stack may be user space's
+     * last page, with no entry after it. */
+    printf("pagemap past=%ld\n", result(pread(fd, end - 8, 16, (uintptr_t)(end - 8) / page * 8)));
+    close(fd);
+    /* mem's vector is read a buffer at a time, its position left after the
+     * whole pages of the buffer that faults. */
+    fd = open("/proc/self/mem", O_RDONLY);
+    char *text = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *two = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fd < 0 || text == MAP_FAILED || two == MAP_FAILED || munmap(two + 2 * page, page)) return 91;
+    for (int i = 0; i < 4 * page; i++) text[i] = (char)(i % 251);
+    if (lseek(fd, (off_t)(uintptr_t)text, SEEK_SET) < 0) return 92;
+    r = result(read(fd, end - 8, 16));
+    at = (long)(lseek(fd, 0, SEEK_CUR) - (off_t)(uintptr_t)text);
+    printf("mem past=%ld wrote=%d at=%ld", r, same(end - 8, text, 8), at);
+    struct iovec pages[2] = {{buf, 4}, {two + page / 2, 2 * page}};
+    r = result(readv(fd, pages, 2));
+    at = (long)(lseek(fd, 0, SEEK_CUR) - (off_t)(uintptr_t)text);
+    printf(" readv=%ld at=%ld\n", r, at);
+    close(fd);
+    fd = open("/", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 93;
+    printf("directory=%ld\n", result(read(fd, end, 16)));
+    close(fd);
+
+    /* A raw terminal, whose input comes 64 bytes at a time: what is left
+     * of the piece that faults is lost, and the rest stays. */
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    if (m < 0 || grantpt(m) || unlockpt(m)) return 94;
+    int s = open(ptsname(m), O_RDWR | O_NOCTTY);
+    struct termios raw;
+    if (s < 0 || tcgetattr(s, &raw)) return 95;
+    raw.c_iflag = raw.c_oflag = raw.c_lflag = 0;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(s, TCSANOW, &raw)) return 96;
+    for (int i = 0; i < 2; i++) {
+        int from = i ? m : s, to = i ? s : m;
+        static const struct {
+            int sent, room;
+        } rows[] = {{8, 8}, {100, 8}, {100, 0}, {100, 70}};
+        for (int row = 0; row < 4; row++) {
+            int came = 0;
+            if (write(to, text, rows[row].sent) != rows[row].sent) return 97;
+            for (int tries = 0; tries < 2000 && came < rows[row].sent; tries++) {
+                if (ioctl(from, FIONREAD, &came)) return 98;
+                usleep(1000);
+            }
+            r = result(read(from, end - rows[row].room, 200));
+            printf("%s sent=%d room=%d read=%ld", i ? "master" : "slave", rows[row].sent,
+                   rows[row].room, r);
+            if (r > 0) printf(" wrote=%d", same(end - rows[row].room, text, (int)r));
+            fcntl(from, F_SETFL, O_NONBLOCK);
+            long rest = result(read(from, buf, sizeof buf));
+            fcntl(from, F_SETFL, 0);
+            printf(" rest=%ld first=%d\n", rest, rest > 0 ? (unsigned char)buf[0] : -1);
+        }
+    }
+    close(s);
+    close(m);
     return 0;
 }
 
@@ -1443,6 +1549,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-socket-send")) return case_socket_send();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
+    if (!strcmp(mode, "copy-out-file-read")) return case_file_read();
     if (!strcmp(mode, "copy-out-taken")) return case_taken();
     if (!strcmp(mode, "copy-out-taken-vector")) return case_taken_vector();
     if (!strcmp(mode, "copy-out-sys")) return case_sys();

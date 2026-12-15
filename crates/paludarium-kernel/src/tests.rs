@@ -22434,6 +22434,29 @@ fn a_copy_checked_before_it_is_made_counts_its_fault() {
 }
 
 #[test]
+fn a_writev_with_an_empty_first_buffer_writes_the_rest() {
+    // musl's stdio writes its buffer, empty or not, then the new bytes.
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/stdio");
+    let file = f.ret(2, &[path, 0o102, 0o600]);
+    f.mem.write(GuestAddr(DATA + 0x40), b"hello").unwrap();
+    let iov = DATA + 0x100;
+    for (i, (base, length)) in [(DATA + 0x80, 0u64), (DATA + 0x40, 5)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    assert_eq!(f.ret(20, &[file, iov, 2]), 5);
+    assert_eq!(f.ret(296, &[file, iov, 2, 5]), 5);
+    assert_eq!(f.ret(8, &[file, 0, 2]), 10);
+}
+
+#[test]
 fn a_regular_file_write_takes_the_bytes_before_the_fault() {
     use std::sync::atomic::Ordering::SeqCst;
     let mut f = fixture();

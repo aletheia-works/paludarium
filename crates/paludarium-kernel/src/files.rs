@@ -4827,10 +4827,12 @@ fn written_from(
     let mut bytes = Vec::new();
     bytes.try_reserve(take).map_err(|_| Errno::ENOMEM)?;
     for &(base, length) in segments {
-        let length = length.min(take - bytes.len());
-        if length == 0 {
+        // An empty buffer among them (musl's stdio writes with one) ends
+        // nothing: only `take` taken does.
+        if bytes.len() == take {
             break;
         }
+        let length = length.min(take - bytes.len());
         let start = bytes.len();
         bytes.resize(start + length, 0);
         c.mem

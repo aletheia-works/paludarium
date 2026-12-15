@@ -5965,7 +5965,9 @@ kernel.
   the split of the last VMA it reaches, the VMAs before it keep the change,
   as on Linux; a refused end of a `userfaultfd` registration has ended the
   waits of that VMA's part and its pages' write protection first, as
-  `userfaultfd_unregister` does. `overcommit_memory` is the machine's, 0 at first, root's
+  `userfaultfd_unregister` does. Such a change that splits memory
+  that may not be split (a perf event's ring buffer, the vDSO) is `EINVAL`
+  only when the split has room, as `split_vma` asks for that first. `overcommit_memory` is the machine's, 0 at first, root's
   of mode 0644, and takes 0 to 2 (`proc_dointvec_minmax`, else `EINVAL`),
   which it reads back; at 2 (`OVERCOMMIT_NEVER`) `MAP_NORESERVE` no longer
   takes a mapping out of the charge (`VmFlags` shows `ac`, not `nr`), as

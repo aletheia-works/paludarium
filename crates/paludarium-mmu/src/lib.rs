@@ -7397,7 +7397,7 @@ impl AddressSpaceData {
                 advise(&mut m);
                 m
             })
-            .map_err(|_| Errno::EAGAIN)?;
+            .map_err(Self::advice_error)?;
             if advised != m && self.splits_refused(&m, addr, end) {
                 return Err(Errno::EINVAL);
             }
@@ -7466,7 +7466,7 @@ impl AddressSpaceData {
                 anon_name: named,
                 ..*m
             })
-            .map_err(|_| Errno::EAGAIN)?;
+            .map_err(Self::advice_error)?;
             if self.splits_refused(&m, addr, end) {
                 return Err(Errno::EINVAL);
             }
@@ -9113,6 +9113,7 @@ impl AddressSpaceData {
         // below it are not looked at, as there may be many.
         let mut covered = addr.0;
         let mut denied = None;
+        let mut unsplit = false;
         let from = self
             .mappings
             .range(..=addr.0)
@@ -9161,13 +9162,24 @@ impl AddressSpaceData {
             // One that may not be split takes a new protection whole
             // (`vma_modify_flags`), or keeps its own.
             if m.prot != prot && self.splits_refused(m, addr.0, end) {
-                denied = Some(Errno::EINVAL);
+                unsplit = true;
                 break;
             }
             covered = m.end();
         }
+        // What that one gives, once those before it have their protection:
+        // a split asks for room (`ENOMEM`) before whether it may be made.
+        let (whole, refused_at) = (end, covered);
+        let unsplit = |space: &Self| {
+            unsplit.then(|| {
+                space
+                    .split_room(addr.0, whole, refused_at, |m| space.protected(m, prot))
+                    .err()
+                    .unwrap_or(Errno::EINVAL)
+            })
+        };
         if covered == addr.0 {
-            return Err(denied.unwrap_or(Errno::ENOMEM));
+            return Err(denied.or_else(|| unsplit(self)).unwrap_or(Errno::ENOMEM));
         }
         // Linux applies the mapped prefix before reporting a later hole or
         // a mapping that refuses the protection.
@@ -9202,7 +9214,7 @@ impl AddressSpaceData {
                 page.prot = prot;
             }
         });
-        if let Some(e) = denied {
+        if let Some(e) = denied.or_else(|| unsplit(self)) {
             Err(e)
         } else if incomplete {
             Err(Errno::ENOMEM)
@@ -9335,6 +9347,16 @@ impl AddressSpaceData {
         Ok(())
     }
 
+    /// What `madvise` and an anonymous name give where [`Self::split_room`]
+    /// refuses: `madvise_vma_behavior` makes `ENOMEM` `EAGAIN`.
+    fn advice_error(refused: Errno) -> Errno {
+        if refused == Errno::ENOMEM {
+            Errno::EAGAIN
+        } else {
+            refused
+        }
+    }
+
     /// Refuses a change of the part of `[start, end)` in the Linux VMA at
     /// `at` (`ENOMEM`, before anything of that VMA changes) when the splits
     /// it takes would pass `vm.max_map_count`, as Linux's `vma_modify`
@@ -9348,7 +9370,11 @@ impl AddressSpaceData {
     /// as the callers change the VMAs in order. When only the second of two
     /// splits is refused, Linux keeps the first, of two parts that are
     /// alike, which the mappings here cannot tell from one VMA: the VMA is
-    /// left whole.
+    /// left whole. Linux asks for the room of each split before whether the
+    /// memory may be split there (`__split_vma`), so a first split that has
+    /// room and may not be made is `EINVAL` before the second asks; any
+    /// other that may not be made is the caller's to refuse, once this is
+    /// `Ok`.
     fn split_room(
         &self,
         start: u64,
@@ -9388,11 +9414,16 @@ impl AddressSpaceData {
                 _ => false,
             }
         };
-        let splits = i64::from(first < from && !(to == last && merges_next()))
-            + i64::from(to < last && !(from == first && merges_prev()));
+        let splits_first = first < from && !(to == last && merges_next());
+        let splits =
+            i64::from(splits_first) + i64::from(to < last && !(from == first && merges_prev()));
         let count = i64::try_from(self.vma_count()).unwrap_or(i64::MAX);
         if splits > 0 && count + splits > max {
-            return Err(Errno::ENOMEM);
+            return Err(if splits_first && count < max && self.refuses_split(from) {
+                Errno::EINVAL
+            } else {
+                Errno::ENOMEM
+            });
         }
         Ok(())
     }
@@ -14024,6 +14055,84 @@ mod tests {
         // The whole of two goes.
         space.unmap_shared(at, 2 * len).unwrap();
         assert!(space.view().vma_from(at.0).is_none());
+    }
+
+    /// What a change of `[at, end)` gives: `madvise`, an anonymous name,
+    /// `mseal` and `mprotect`, each refused.
+    fn refused_changes(space: &mut AddressSpace, at: u64, end: u64) -> [Result<(), Errno>; 4] {
+        let start = GuestAddr(at);
+        [
+            space.advise_flags(start, end, FlagAdvice::DontDump),
+            space.set_anon_name(start, end, Some(b"name")),
+            space.seal_shared(start, end - at),
+            space.protect(start, end - at, Prot::READ),
+        ]
+    }
+
+    #[test]
+    fn max_map_count_is_asked_before_each_split_of_memory_that_may_not_be_split() {
+        let max = Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT));
+        let mut space = AddressSpace::new().with_max_map_count(Arc::clone(&max));
+        let set = |n: i32| max.store(n, Ordering::SeqCst);
+        let page = |n: u64| 0x10_0000 + n * PAGE_SIZE;
+        space
+            .map(
+                Some(GuestAddr(page(4))),
+                3 * PAGE_SIZE,
+                Prot::READ_EXEC,
+                MappingKind::ElfSegment,
+            )
+            .unwrap();
+        space
+            .back_with_file(GuestAddr(page(4)), 3 * PAGE_SIZE, Arc::new(Special), 0)
+            .unwrap();
+        assert_eq!(space.map_count(), 1);
+        // A change of its middle page splits it twice. With room for both
+        // splits, and for the first alone, the first one asks whether the
+        // memory may be split: `EINVAL`.
+        for room in [3, 2] {
+            set(room);
+            assert_eq!(
+                refused_changes(&mut space, page(5), page(6)),
+                [Err(Errno::EINVAL); 4],
+                "{room}"
+            );
+        }
+        // At the limit, the room for the first one is asked for before.
+        set(1);
+        assert_eq!(
+            refused_changes(&mut space, page(5), page(6)),
+            [
+                Err(Errno::EAGAIN),
+                Err(Errno::EAGAIN),
+                Err(Errno::ENOMEM),
+                Err(Errno::ENOMEM)
+            ]
+        );
+        assert_eq!(space.map_count(), 1);
+        // A protection that splits the VMA before it takes the last room:
+        // that one has it, and the next is refused for room.
+        set(3);
+        space
+            .map(
+                Some(GuestAddr(page(2))),
+                2 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        assert_eq!(
+            space.protect(GuestAddr(page(3)), 2 * PAGE_SIZE, Prot::READ),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(space.map_count(), 3);
+        // With room left after it, the memory may not be split.
+        set(4);
+        assert_eq!(
+            space.protect(GuestAddr(page(3)), 2 * PAGE_SIZE, Prot::READ),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(space.map_count(), 3);
     }
 
     #[test]

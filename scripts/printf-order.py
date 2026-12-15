@@ -18,11 +18,14 @@ Each candidate that is independent of the order is listed with a reason in
 scripts/printf-order-allow.txt, keyed by a hash of the call's text, so editing
 a row makes it a candidate again.
 
-Functions defined in the guests as `name(..., const char *format, ...)` are
-treated like printf, with their format at that position.
+A `void` function that a file defines as `name(..., const char *format, ...)`,
+its format parameter named `format` or `fmt`, is treated like printf in that
+file, with its format at that position.
 
-Not covered: unsequenced calls inside one argument (`f() | g()`) and the
-arguments of other calls nested in a printf argument.
+Not covered: unsequenced calls inside one argument (`f() | g()`), the
+arguments of other calls nested in a printf argument, and calls of any other
+function that takes a format: one that returns a value, whose format parameter
+has another name, or that another file (a header, say) defines.
 
     python3 -B scripts/printf-order.py              # check (lint:all runs this)
     python3 -B scripts/printf-order.py --list       # print every candidate

@@ -5033,6 +5033,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   変更が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は変わった
   ままです。断られた `userfaultfd` の登録の解除は、`userfaultfd_unregister` と同じく、
   その VMA の部分の待ちと、ページの書き込み保護を先に終えています。
+  分割できないメモリ（perf イベントのリングバッファーや vDSO）を分けるこれらの変更が
+  `EINVAL` になるのは、その分割をする余地があるときだけです。`split_vma` が先に余地を
+  確かめるのと同じです。
   `overcommit_memory` はマシンのもので、初めは 0、root のモード 0644 のファイルです。
   0 から 2 を受け付け（`proc_dointvec_minmax`、ほかは `EINVAL`）、書いた値を読み返します。
   2（`OVERCOMMIT_NEVER`）では、`do_mmap` と同じく `MAP_NORESERVE` がマッピングを

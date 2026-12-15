@@ -317,7 +317,9 @@ every test passing.
   depend on the order. A list of calls that change state would miss rows, as
   a hand audit did; a call missing from the script's list of value-only
   functions only adds a row to check. The check does not look inside one
-  argument (`f() | g()`) or into calls nested in an argument.
+  argument (`f() | g()`) or into calls nested in an argument. Of the guests'
+  own functions it knows only a `void` one that the same file defines with a
+  format parameter named `format` or `fmt`.
 - Every GitHub Actions action is pinned to a commit SHA.
 
 ## CI

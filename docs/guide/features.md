@@ -3395,6 +3395,10 @@ kernel.
   directory, so it shows what the kernel generates there, `..` at the
   mount's root leaves it, and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
+  Nothing is mounted on an entry of a process's or a thread's `fd`,
+  `fdinfo`, `map_files` or `net` (`ENOENT`, once what would be mounted is
+  checked), as Linux's lookups never keep one (`proc_splice_unmountable`),
+  whichever mount of `/proc` shows it.
   No mount below a generated directory is in the table, so none is locked
   (`has_locked_children`) and `MS_REC` brings none along.
 

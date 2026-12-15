@@ -39127,6 +39127,23 @@ static int procm_inner(void) {
     printf("files=%d\n", procm_same(comm, "/proc/self/comm"));
     int now = procm_lines(dir, shown, sizeof shown);
     printf("listed=%d %s\n", now - before, shown);
+    /* Nothing is mounted on an entry of fdinfo, in /proc or in this one;
+       what would be mounted is checked first. (Nor on one of net, since a
+       fix to Linux 7.4 that a kernel may lack: a unit test covers it.) */
+    const char *under[] = {"/proc", dir};
+    for (int i = 0; i < 2; i++) {
+        char entry[300];
+        snprintf(entry, sizeof entry, "%s/self/fdinfo/1", under[i]);
+        int bound = procm_result(mount("/dev/null", entry, NULL, MS_BIND, NULL));
+        int fresh = procm_result(mount("tmpfs", entry, "tmpfs", 0, NULL));
+        int again = procm_result(mount("proc", entry, "proc", quiet, NULL));
+        int bad = procm_result(mount("tmpfs", entry, "bogus", 0, NULL));
+        int none = procm_result(mount("/tmp/none/there", entry, NULL, MS_BIND, NULL));
+        int remount = procm_result(mount(NULL, entry, NULL, MS_REMOUNT | MS_BIND, NULL));
+        int type = procm_result(mount(NULL, entry, NULL, MS_PRIVATE, NULL));
+        printf("on fdinfo %d: bind=%d tmpfs=%d proc=%d bogus=%d none=%d remount=%d private=%d\n", i, bound, fresh, again,
+               bad, none, remount, type);
+    }
     struct statfs fs;
     memset(&fs, 0, sizeof fs);
     int statted = procm_result(statfs(dir, &fs));

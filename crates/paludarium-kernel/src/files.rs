@@ -2575,23 +2575,48 @@ pub(crate) fn names_proc_at(
     follow: bool,
     empty: bool,
 ) -> Result<bool, Errno> {
+    if raw.is_empty() && !empty {
+        return Ok(false);
+    }
+    let p = place_at(c, dir, raw, follow)?;
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::ProcRoot))
+}
+/// The place [`names_proc_at`] looks at: `raw` from `dir`, or `dir` itself
+/// for an empty one.
+fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
     if raw.is_empty() {
-        if !empty {
-            return Ok(false);
-        }
         if dir as i32 == -100 {
-            return names_proc_at(c, dir, b".".to_vec(), false, false);
+            return place_at(c, dir, b".".to_vec(), false);
         }
         let d = c.files.descriptor(dir)?;
-        return names_proc_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false, false);
+        return place_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false);
     }
     let p = lookup_named(c, dir, raw, follow)?;
-    let p = match followed(c, &p, follow)? {
+    Ok(match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
         None => p,
-    };
-    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::ProcRoot))
+    })
+}
+/// Whether the mount point [`mount_at`] found (`found`) for `raw` from
+/// `dir` is an entry of a process's `fd`, `fdinfo`, `map_files` or `net`,
+/// none of them a directory, on which nothing can be mounted
+/// ([`crate::proc::takes_no_mount`]): in the kernel's own `/proc`, in a
+/// proc file system mounted elsewhere, or shown by a bind mount.
+pub(crate) fn takes_no_mount(
+    c: &Context<'_>,
+    found: Option<&[u8]>,
+    (dir, raw): (u64, Vec<u8>),
+    follow: bool,
+) -> Result<bool, Errno> {
+    Ok(match found {
+        Some(found) => c
+            .files
+            .namespaced()
+            .generated_in(&c.files.root(), found, false)
+            .is_some_and(|at| crate::proc::takes_no_mount(&at.file)),
+        None => crate::proc::takes_no_mount(&place_at(c, dir, raw, follow)?),
+    })
 }
 /// The mount of the kernel's own that holds the normalized path `p`, as
 /// Linux mounts each: its type, where it is, and its flags

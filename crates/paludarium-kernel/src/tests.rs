@@ -19664,6 +19664,117 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
         errno(Errno::EOPNOTSUPP)
     );
 }
+/// Nothing is mounted on an entry of a process's or a thread's `fd`,
+/// `fdinfo`, `map_files` or `net` (`ENOENT`), in the kernel's own `/proc`,
+/// in a proc file system mounted elsewhere, or one a bind mount shows,
+/// once what would be mounted is checked. Of `net`, Linux has done so since
+/// master's eeecea75ece2, so the differential tests do not compare it.
+#[test]
+fn nothing_is_mounted_on_an_entry_of_fdinfo_or_net() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_BIND: u64 = 4096;
+    const MS_MOVE: u64 = 8192;
+    const MS_PRIVATE: u64 = 1 << 18;
+    let mut f = fixture();
+    let (proc, tmpfs) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"tmpfs"));
+    let dir = put(&mut f, 0x20, b"/tmp/p");
+    let file = put(&mut f, 0x30, b"/tmp/file");
+    let other = put(&mut f, 0x40, b"/tmp/d");
+    let bogus = put(&mut f, 0x50, b"bogus");
+    let missing = put(&mut f, 0x60, b"/tmp/none");
+    let root = put(&mut f, 0x70, b"/");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(83, &[other, 0o755]), 0);
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | MS_PRIVATE, 0]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    assert_eq!(f.ret(165, &[tmpfs, other, tmpfs, 0, 0]), 0);
+    let mount = |f: &mut Fixture, source: u64, on: &[u8], kind: u64, flags: u64| {
+        let on = put(f, 0x100, on);
+        f.ret(165, &[source, on, kind, flags, 0])
+    };
+    let refused = errno(Errno::ENOENT);
+    for base in ["/proc", "/tmp/p"] {
+        for name in [
+            format!("self/fdinfo/{fd}"),
+            format!("thread-self/fdinfo/{fd}"),
+            "self/net/dev".to_owned(),
+            "thread-self/net/dev".to_owned(),
+            "net/dev".to_owned(),
+        ] {
+            let on = format!("{base}/{name}");
+            let on = on.as_bytes();
+            let shown = String::from_utf8_lossy(on);
+            assert_eq!(mount(&mut f, file, on, 0, MS_BIND), refused, "{shown}");
+            // A new mount's parent is looked at before that it is no
+            // directory.
+            assert_eq!(mount(&mut f, tmpfs, on, tmpfs, 0), refused, "{shown}");
+            assert_eq!(mount(&mut f, proc, on, proc, 0), refused, "{shown}");
+            // What is mounted is checked first.
+            assert_eq!(
+                mount(&mut f, tmpfs, on, bogus, 0),
+                errno(Errno(19)),
+                "{shown}"
+            );
+            assert_eq!(
+                mount(&mut f, 0, on, 0, MS_BIND),
+                errno(Errno::EINVAL),
+                "{shown}"
+            );
+            assert_eq!(
+                mount(&mut f, missing, on, 0, MS_BIND),
+                errno(Errno::ENOENT),
+                "{shown}"
+            );
+            // A directory does not move onto a file, nor what is no mount.
+            for source in [other, file] {
+                assert_eq!(
+                    mount(&mut f, source, on, 0, MS_MOVE),
+                    errno(Errno::EINVAL),
+                    "{shown}"
+                );
+            }
+            // It is no mount's root.
+            for change in [MS_REMOUNT, MS_REMOUNT | MS_BIND, MS_PRIVATE] {
+                assert_eq!(
+                    mount(&mut f, 0, on, 0, change),
+                    errno(Errno::EINVAL),
+                    "{shown}"
+                );
+            }
+        }
+    }
+    // A mount of a file moves there no more than it is bound.
+    let bound = put(&mut f, 0x80, b"/tmp/b");
+    f_create(&mut f, bound);
+    assert_eq!(f.ret(165, &[file, bound, 0, MS_BIND, 0]), 0);
+    for on in [&b"/proc/net/dev"[..], b"/tmp/p/net/dev"] {
+        assert_eq!(mount(&mut f, bound, on, 0, MS_MOVE), refused);
+        // By `move_mount`, from a descriptor of its directory too.
+        let to = put(&mut f, 0x100, on);
+        let here = (-100i64) as u64;
+        assert_eq!(f.ret(429, &[here, bound, here, to, 0]), refused);
+    }
+    // A bind mount of such an entry takes no mount on it either, but its
+    // own flags change.
+    let shown = put(&mut f, 0x90, b"/tmp/n");
+    f_create(&mut f, shown);
+    let dev = put(&mut f, 0xa0, b"/proc/self/net/dev");
+    assert_eq!(f.ret(165, &[dev, shown, 0, MS_BIND, 0]), 0);
+    assert_eq!(mount(&mut f, file, b"/tmp/n", 0, MS_BIND), refused);
+    assert_eq!(mount(&mut f, 0, b"/tmp/n", 0, MS_PRIVATE), 0);
+    // `net` and `fdinfo` themselves take one, as on Linux, in a proc file
+    // system mounted elsewhere.
+    for on in [&b"/tmp/p/self/net"[..], b"/tmp/p/self/fdinfo"] {
+        assert_eq!(mount(&mut f, tmpfs, on, tmpfs, 0), 0);
+    }
+}
+/// Makes an empty file at the path `path` names.
+fn f_create(f: &mut Fixture, path: u64) {
+    let fd = f.ret(2, &[path, 0o101, 0o644]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+}
 /// mount(2)'s checks come in Linux's order: the strings and options are
 /// copied, the target looked up, then the flags, the capability and the
 /// type and options of a new mount.

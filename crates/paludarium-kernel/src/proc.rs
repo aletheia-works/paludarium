@@ -534,6 +534,32 @@ pub(crate) fn task_path(
     Some(TaskPath { pid, tid, entry })
 }
 
+/// Whether `path` names an entry of a process's or a thread's `fd`,
+/// `fdinfo`, `map_files` or `net`, at any depth in `net`, which Linux
+/// master lets nothing be mounted on (`proc_splice_unmountable`).
+pub(crate) fn takes_no_mount(path: &[u8]) -> bool {
+    let Ok(path) = paludarium_vfs::normalize_path(path) else {
+        return false;
+    };
+    let Some(rest) = path.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = rest.split(|&b| b == b'/').collect();
+    let of_task = match &parts[..] {
+        [b"net", ..] => &parts[..],
+        [head, rest @ ..]
+            if matches!(*head, b"self" | b"thread-self") || descriptor_number(head).is_some() =>
+        {
+            match rest {
+                [b"task", _, rest @ ..] => rest,
+                rest => rest,
+            }
+        }
+        _ => return false,
+    };
+    matches!(of_task, [b"fd" | b"fdinfo" | b"map_files" | b"net", _, ..])
+}
+
 /// System-wide files under /proc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SystemEntry {

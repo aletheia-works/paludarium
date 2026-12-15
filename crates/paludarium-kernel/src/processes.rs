@@ -5371,9 +5371,10 @@ impl Kernel {
     /// `pidfd_getfd(pidfd, targetfd, flags)`, as Linux's: `flags` must be 0
     /// (`EINVAL`) and `pidfd` a pidfd (`EBADF`); its process must not be
     /// reaped (`ESRCH`), the caller must be able to attach to it (`EPERM`)
-    /// and it must not have exited (`ESRCH`); then `targetfd` must be open
-    /// in it (`EBADF`). The copy shares the open file description and gets
-    /// the lowest free number with `FD_CLOEXEC` set (`EMFILE`).
+    /// and it must not have exited, a thread that leads its process and left
+    /// the others running too (`ESRCH`, `PF_EXITING`); then `targetfd` must
+    /// be open in it (`EBADF`). The copy shares the open file description
+    /// and gets the lowest free number with `FD_CLOEXEC` set (`EMFILE`).
     fn pidfd_getfd(&mut self, thread: &Thread, a: [u64; 6]) -> Result<u64, Errno> {
         if a[2] as u32 != 0 {
             return Err(Errno::EINVAL);
@@ -5396,6 +5397,9 @@ impl Kernel {
             self.processes.process_of_task(task).ok_or(esrch)?
         };
         let descriptor = if pid == self.process.pid {
+            if task != thread.tid && !self.group.has_member(task) {
+                return Err(esrch);
+            }
             self.files.descriptor(u64::from(target))?
         } else {
             let view = self.processes.view(pid).ok_or(esrch)?;
@@ -5403,7 +5407,7 @@ impl Kernel {
             if !self.may_attach(thread, pid, &view, &public) {
                 return Err(Errno::EPERM);
             }
-            if view.zombie {
+            if view.zombie || !view.group.has_member(task) {
                 return Err(esrch);
             }
             public.files.descriptor(target).ok_or(Errno::EBADF)?

@@ -2009,10 +2009,10 @@ kernel.
 
 - `pidfd_getfd` takes no flags (`EINVAL`) and a pidfd (`EBADF`), and needs
   the caller to be allowed to attach to its process as above (`EPERM`); a
-  process that has exited, reaped or not, is `ESRCH`, and a descriptor it
-  does not have `EBADF`. The copy shares the open file description and
-  gets the lowest free number, close-on-exec (`EMFILE` at
-  `RLIMIT_NOFILE`).
+  process that has exited, reaped or not, or one whose leader has ended while
+  other threads go on, is `ESRCH`, and a descriptor it does not have `EBADF`.
+  The copy shares the open file description and gets the lowest free number,
+  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`).
 
 - Whether a caller may read or attach to a thread of another process is
   decided as Linux's `__ptrace_may_access` with the capability module and
@@ -9842,7 +9842,8 @@ one only with an `--allow-net`.
   `SECCOMP_IOCTL_NOTIF_SEND` answers it with a value, an error or
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which runs it. Meanwhile
   `SECCOMP_IOCTL_NOTIF_ADDFD` has the waiting thread install one of the
-  listener's files, at its lowest free descriptor or at the one asked for,
+  listener's files (an `O_PATH` one too, as Linux master does), at its lowest
+  free descriptor or at the one asked for,
   and with `SECCOMP_ADDFD_FLAG_SEND` the call returns that descriptor;
   `SECCOMP_IOCTL_NOTIF_ID_VALID` and `SECCOMP_IOCTL_NOTIF_SET_FLAGS` answer as
   Linux. The listener polls readable while a call waits to be taken, writable

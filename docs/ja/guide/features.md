@@ -1753,8 +1753,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   写せなければ `EFAULT` です。
 
 - `pidfd_getfd` はフラグを取らず（`EINVAL`）、pidfd を取り（`EBADF`）、そのプロセスに上と
-  同じくアタッチできることを求めます（`EPERM`）。終わったプロセスは回収の前でも後でも
-  `ESRCH`、そのプロセスにないディスクリプタは `EBADF` です。写しは開いたファイル記述を
+  同じくアタッチできることを求めます（`EPERM`）。終わったプロセス（回収の前でも後でも）と、
+  ほかのスレッドを残して先頭のスレッドが終わったプロセスは `ESRCH`、そのプロセスにないディスクリプタは `EBADF` です。写しは開いたファイル記述を
   共有し、空いている最小の番号を close-on-exec で得ます（`RLIMIT_NOFILE` に達すれば
   `EMFILE`）。
 
@@ -8284,7 +8284,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   もので、乱数から始まる ID、スレッドの ID、`seccomp_data` が渡ります）、
   `SECCOMP_IOCTL_NOTIF_SEND` が値、エラー、または呼び出しをそのまま行わせる
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE` で答えるまで待ちます。その間に
-  `SECCOMP_IOCTL_NOTIF_ADDFD` は、リスナー側のファイルを、待っているスレッドの
+  `SECCOMP_IOCTL_NOTIF_ADDFD` は、リスナー側のファイル（Linux の master と同じく `O_PATH` のものも）を、待っているスレッドの
   空いているいちばん小さいディスクリプターか指定のディスクリプターに入れさせます。
   `SECCOMP_ADDFD_FLAG_SEND` なら、呼び出しはそのディスクリプターを返します。
   `SECCOMP_IOCTL_NOTIF_ID_VALID` と `SECCOMP_IOCTL_NOTIF_SET_FLAGS` は Linux と

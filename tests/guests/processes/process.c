@@ -36038,8 +36038,40 @@ static int cpu_sleep_others_case(void) {
     printf("gone=%ld rem=%ld %ld\n", gone, (long)rem.tv_sec, rem.tv_nsec);
     return 0;
 }
+/* A child whose first thread ends alone while another goes on. */
+static void *pg_stays(void *arg) {
+    (void)arg;
+    for (;;) pause();
+}
+static pid_t pg_leaderless(void) {
+    pid_t pid = child();
+    if (pid == 0) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pg_stays, NULL)) _exit(80);
+        syscall(SYS_exit, 0);
+    }
+    /* Until the thread is a zombie, for at most 5 s. */
+    char path[64], text[512], state = 0;
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    for (int i = 0; i < 5000 && state != 'Z'; i++) {
+        int fd = open(path, O_RDONLY);
+        ssize_t n = read(fd, text, sizeof text - 1);
+        close(fd);
+        text[n > 0 ? n : 0] = 0;
+        char *end = strrchr(text, ')');
+        state = end ? end[2] : 0;
+        usleep(1000);
+    }
+    return pid;
+}
 static int pidfd_getfd_case(void) {
     if (pipe(pv_gate)) return 80;
+    pid_t leaderless = pg_leaderless();
+    long leaderless_fd = syscall(SYS_pidfd_open, leaderless, 0);
+    printf("pidfd_getfd leader-ended=%ld\n", pg(leaderless_fd, 0, 0));
+    close(leaderless_fd);
+    kill(leaderless, SIGKILL);
+    waitpid(leaderless, NULL, 0);
     struct pv_task child = pv_child(1), locked = pv_child(0);
     pid_t zombie = pv_zombie(), reaped = pv_zombie();
     long pidfd = syscall(SYS_pidfd_open, child.pid, 0);

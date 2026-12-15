@@ -566,6 +566,18 @@ fn scheduling_policies_are_kept_and_reported() {
         .unwrap();
     assert_eq!(f.ret(314, &[0, DATA + 0x100, 0]), 0);
     assert_eq!(sched_attributes(&mut f, 0).5, [0, 200]);
+    // Only -1 is: another negative one is past the capacity (Linux master,
+    // 8127ec8458df), where Linux 7.0 takes it.
+    for at in [48, 52] {
+        for value in [0xffff_fffeu32, 0x8000_0000, 0x7fff_ffff, 1025] {
+            let mut clamps = [0u8; 8];
+            clamps[at - 48..at - 44].copy_from_slice(&value.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x100 + 48), &clamps).unwrap();
+            let set = f.ret(314, &[0, DATA + 0x100, 0]);
+            assert_eq!(set, einval, "{at} {value:#x}");
+        }
+    }
+    assert_eq!(sched_attributes(&mut f, 0).5, [0, 200]);
     f.mem
         .write(GuestAddr(DATA + 0x100 + 48), &[0, 1, 0, 0, 0, 0, 0, 0])
         .unwrap();

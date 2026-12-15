@@ -11535,6 +11535,30 @@ mod id_reuse {
         drop((b, bm));
     }
 }
+
+/// `pidfd_getfd` of a process whose leader has ended while a thread goes
+/// on is `ESRCH`, as Linux's `__pidfd_fget` finds the leader exiting: for
+/// another process and for the thread itself.
+#[test]
+fn pidfd_getfd_finds_no_table_in_a_leader_that_ended() {
+    let (mut k, mut t, m) = setup();
+    let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+    syscall(&mut c, &mut ct, &cm, 56, [0x10f00, 0, 0, 0, 0, 0]);
+    let (mut other, mut ot) = c.take_child().unwrap();
+    let open = [u64::from(ct.tid), 0, 0, 0, 0, 0];
+    let pidfd = syscall(&mut k, &mut t, &m, 434, open);
+    let own = syscall(&mut other, &mut ot, &cm, 434, open);
+    assert!(pidfd < 1 << 12 && own < 1 << 12);
+    let event = syscall(&mut other, &mut ot, &cm, 290, [0; 6]);
+    let (from, itself) = ([pidfd, event, 0, 0, 0, 0], [own, event, 0, 0, 0, 0]);
+    assert!(syscall(&mut k, &mut t, &m, 438, from) < 1 << 12);
+    assert!(syscall(&mut other, &mut ot, &cm, 438, itself) < 1 << 12);
+    syscall(&mut c, &mut ct, &cm, 60, [0; 6]);
+    c.finish_thread(&mut ct, &cm);
+    let esrch = Errno(3).to_syscall_return();
+    assert_eq!(syscall(&mut k, &mut t, &m, 438, from), esrch);
+    assert_eq!(syscall(&mut other, &mut ot, &cm, 438, itself), esrch);
+}
 mod pidfd_info {
     use super::*;
     const IOCTL: u64 = 16;

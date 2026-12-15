@@ -162,6 +162,11 @@ still follow 7.0 and are moving to master
   (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
   a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
   them.
+- **Where Linux 7.0 differs in `sched_setattr` and `seccomp`**: these follow
+  Linux master, and the unit tests alone check them. A utilization clamp past
+  1024 other than -1 is `EINVAL` (8127ec8458df; 7.0 takes the other negative
+  ones), and `SECCOMP_IOCTL_NOTIF_ADDFD` takes an `O_PATH` descriptor
+  (54971c806194; 7.0 gives `EBADF`).
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed

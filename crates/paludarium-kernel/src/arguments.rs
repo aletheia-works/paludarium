@@ -248,8 +248,8 @@ fn widths(number: u64) -> &'static [u8] {
         455 => b"llluli",
         // futex_requeue: flags, nr_wake, nr_requeue
         456 => b"luii",
-        // statmount, listmount: flags
-        457 | 458 => b"lllu",
+        // statmount, listmount, listns: flags
+        457 | 458 | 470 => b"lllu",
         // lsm_get_self_attr: attr, flags
         459 => b"ullu",
         // lsm_set_self_attr: attr, size, flags

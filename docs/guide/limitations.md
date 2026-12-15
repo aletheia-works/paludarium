@@ -1701,10 +1701,10 @@ still follow 7.0 and are moving to master
   learns they are not supported, as do `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master), `fspick` of `/proc` or
   `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). Unique mount IDs and mount
+  checks of its user namespace's descriptor). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
-  with the host's (the first namespace's ID is Linux's 8), and the
-  namespace files take no `NS_GET_ID`. `statmount`'s
+  with the host's (the first namespaces' IDs are Linux's 1 to 8).
+  `statmount`'s
   `propagate_from` is found from the namespace's root, as mountinfo's is;
   its `STATMOUNT_BY_FD` of a detached tree's mount is `ENOENT`, as Linux's
   is for one alone in its anonymous namespace, and finds a mount by where
@@ -2286,8 +2286,10 @@ still follow 7.0 and are moving to master
   that has its ID since, where Linux still shows the number it had. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
-  writes it. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
-  numbers of new namespaces are not Linux's, which reuses freed ones.
+  writes it. The inode numbers of new namespaces are not Linux's, which
+  reuses freed ones. `listns` lists a namespace as long as anything holds
+  it, where Linux leaves out one that only, for example, the credentials of
+  an open file or a socket still hold (its active reference count).
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

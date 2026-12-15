@@ -40,7 +40,7 @@ mod context;
 mod procfs;
 pub(crate) use context::{FsContext, sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick};
 mod listing;
-pub(crate) use listing::{sys_listmount, sys_statmount};
+pub(crate) use listing::{accessible, sys_listmount, sys_statmount};
 
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 const EBUSY: Errno = Errno(16);

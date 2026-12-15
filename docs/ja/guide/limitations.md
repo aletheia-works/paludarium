@@ -1347,9 +1347,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）、`/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
   ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
-  マウント名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通
-  です（最初の名前空間の ID は Linux と同じ 8）。名前空間のファイルは `NS_GET_ID` を
-  受け取りません。`statmount` の `propagate_from` は、mountinfo の
+  名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通
+  です（最初の名前空間の ID は Linux と同じ 1〜8）。`statmount` の `propagate_from` は、mountinfo の
   ものと同じく名前空間のルートから求めます。切り離された木のマウントへの
   `STATMOUNT_BY_FD` は、匿名の名前空間に 1 つだけのものに対する Linux と同じく `ENOENT`
   で、マウントは呼び出し元の名前空間で、ファイルのいまの場所から求めます。Linux は
@@ -1837,8 +1836,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タスクがいなくなると 0 か、その後にその ID を持ったタスクの番号になります。Linux では
   持っていた番号のままです。開いた `/proc/sys/kernel/ns_last_pid` は、開いた者の PID
   名前空間の最後の番号を読み書きします。Linux では、それを読み書きするタスクのものです。
-  名前空間のファイルは `NS_GET_ID` を受け取らず（`ENOTTY`）、
-  新しい名前空間の番号は、空いた番号を使い回す Linux のものとは違います。
+  新しい名前空間の inode 番号は、空いた番号を使い回す Linux のものとは違います。
+  `listns` は、何かが持っている間はその名前空間を一覧に出します。Linux は、開いたファイルの
+  資格情報やソケットだけが持っているものなどを出しません（active reference count）。
 - **Linux と macOS 以外のホストでマウントしたディレクトリのファイル**：`SEEK_DATA`
   や `SEEK_HOLE` の `lseek` はファイル全体をデータとして扱います。Linux では穴を
   見つけます。Windows では `st_blocks` も大きさを 512 バイトのブロックに切り上げた

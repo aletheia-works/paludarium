@@ -805,7 +805,7 @@ pub use namespace::{
     EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking, GeneratedSource, InUse,
     Kept, MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
     Propagation, Reach, ReleaseHook, Settings, Show, Shown, SuperblockHook, Target, UNIQUE_OFFSET,
-    keeping_expiry, mount_flags,
+    keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

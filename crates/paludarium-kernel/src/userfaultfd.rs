@@ -1260,8 +1260,8 @@ enum Fill {
 /// fill that stopped short is `EAGAIN`. `UFFDIO_CONTINUE_MODE_WP` needs
 /// the write-protect mode, as `UFFDIO_COPY_MODE_WP` does. While an event
 /// is not read, the fill is `EAGAIN`, written to that field first. Reading
-/// a copy's source may wait, so what it fills is looked at again after
-/// (`mfill_copy_folio_retry`): `EAGAIN` while an event is not read, or
+/// a copy's source may wait, so what it fills is looked at again after each
+/// page's, waited for or not (`mfill_copy_folio_retry`): `EAGAIN` while an event is not read, or
 /// where the range is other memory than before.
 fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Result<u64, Errno> {
     let copy = kind == Fill::Copy;

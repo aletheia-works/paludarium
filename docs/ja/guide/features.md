@@ -5114,7 +5114,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `prctl(PR_SET_VMA)`、`userfaultfd` の登録とその解除）と、1 つの VMA に穴を開ける `munmap` や
   固定の `mmap` が `ENOMEM` になります（`madvise` と `prctl(PR_SET_VMA)` は、
   `madvise_vma_behavior` と同じく `EAGAIN`）。`split_vma` と `vms_gather_munmap_vmas` が断るのと
-  同じです。これに近いときの `mremap` の移動も同じです（[制限](./limitations)を参照）。
+  同じです。`mremap` は、何も動かさないものも含めて、VMA をあと 4 つ（`MREMAP_DONTUNMAP`
+  では 5 つ）作る余地がなければ、VMA を探す前に `ENOMEM` にします。Linux master の
+  `check_map_count_against_split_early` と同じです。
   変更が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は変わった
   ままです。断られた `userfaultfd` の登録の解除は、`userfaultfd_unregister` と同じく、
   その VMA の部分の待ちと、ページの書き込み保護を先に終えています。
@@ -5134,8 +5136,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   書き込めるプライベートなメモリーは、`mmap` が作るとき（固定のマッピングは、置き換える
   勘定済みのページを引きます）、`mprotect` が書き込めるようにするとき（VMA ごとで、断った
   VMA より前のものは新しい保護のままです）、ブレークが伸びるとき（`brk` は元のまま）、
-  `mremap` が伸ばすか動かすとき（大きさの差の分で、縮めて動かすときもそうです。
-  `MREMAP_DONTUNMAP` では新しい大きさの全部）に勘定します。`fork` は写す勘定済みの VMA を
+  `mremap` が伸ばすとき（伸びる分）と、元を残して動かすとき（`MREMAP_DONTUNMAP`。
+  大きさの全部）に勘定します。`fork` は写す勘定済みの VMA を
   勘定し、`MADV_DONTFORK` のものは勘定しません。共有の無名メモリーと System V の
   セグメントは、作るときに全部を勘定し、そのファイルが生きている間、つまりメモリーの最後の
   マッピング（子のものも含みます）がなくなるか、セグメントを消してどこにもアタッチされなく
@@ -7638,11 +7640,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     - TCP の `sendmsg` は、`sock_cmsg_send` と同じく `SOL_SOCKET` の制御メッセージを確かめ、
       どのエラーも `EINVAL` にします（`tcp_sendmsg_locked`）。その `SO_TIMESTAMPING` は
       その書き込みのタイムスタンプを求め、`SCM_TS_OPT_ID` は `EINVAL` です。
-  - **フォールトする書き出し**：受け取ったデータは、`skb_copy_datagram_msg` と同じく、
+  - **フォールトする書き出し**：受け取ったデータは、`read` と `readv` でも、`skb_copy_datagram_msg` と同じく、
     フォールトするページの前まで写します。マップされていないページがデータより後ろにある
     バッファーには全部を写します。そのページにかかる UDP のデータグラムは、`udp_recvmsg` と
     同じく、それでも受け取られ、その前までのバイトを書き、落としたものとして数えます
-    （`/proc/net/udp` の `drops`）。覗き見では数えません。そのページにかかる TCP のデータは、
+    （`/proc/net/udp` の `drops` と `InErrors`）。覗き見では数えません。そのページにかかる TCP のデータは、
     `tcp_recvmsg_locked` が写し終えたセグメントだけを受け取るのと同じく、残ります。どちらの
     呼び出しも `EFAULT` を返し、ほかには何も書きません。アドレスは `recvfrom`、`recvmsg`、
     `getsockname`、`getpeername`、`accept` のどれでも、`move_addr_to_user` と同じく、先に

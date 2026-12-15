@@ -931,6 +931,26 @@ fn uffdio_continue_maps_a_memfd_page_registered_for_minor_faults() {
     );
 }
 
+/// A `UFFDIO_ZEROPAGE` past a shmem file's end is `ENOMEM` in a shared
+/// mapping, where Linux 7.0 gives `EFAULT`, and `EFAULT` in a private one.
+#[test]
+fn uffdio_zeropage_past_a_file_s_end_is_enomem_in_a_shared_mapping() {
+    let mut f = fixture();
+    let fd = f.ready(0, 0);
+    f.mem.write(GuestAddr(DATA), b"uffd\0").unwrap();
+    let file = f.ret(319, &[DATA, 0]);
+    assert!((file as i64) >= 0, "{file:#x}");
+    assert_eq!(f.ret(77, &[file, PAGE]), 0);
+    for (flags, error) in [(1, Errno::ENOMEM), (2, Errno::EFAULT)] {
+        let at = f.ret(9, &[0, 2 * PAGE, 3, flags, file, 0]);
+        assert!((at as i64) > 0, "{at:#x}");
+        assert_eq!(f.register(fd, at, 2 * PAGE), 0);
+        let (ret, out) = f.ioctl(fd, ZEROPAGE, &[at + PAGE, PAGE, 0, 0]);
+        assert_eq!((ret, out[3]), (errno(error), errno(error)), "{flags}");
+        assert_eq!(f.ioctl(fd, ZEROPAGE, &[at, PAGE, 0, 0]).0, 0, "{flags}");
+    }
+}
+
 #[test]
 fn a_guard_install_stops_at_a_shmem_marker_its_zap_keeps() {
     let mut f = fixture();

@@ -66,7 +66,9 @@ void test_main(void){
  sc(9,at+65536,4096,3,0x32,-1,0);emit(sc(25,at+65536,0,4096,1,0,0),sc(25,at,0,4096,0,0,0),0);
  emit(sc(26,at,4096,4,0,0,0),sc(26,at,4096,3,0,0,0),sc(26,at+1,4096,4,0,0,0));
  emit(sc(26,at,0,4,0,0,0),sc(26,at,8192,4,0,0,0),sc(26,at,4096,8,0,0,0));
- emit(sc(26,at,~(u64)0,1,0,0,0),sc(26,at,4096,2,0,0,0),sc(26,at+65536,4096,1,0,0,0));
+ /* A length that rounds up past the top is left out: 0 in Linux 7.0, ENOMEM
+    in master (47bf71c09a), which a unit test has. */
+ emit(sc(26,at,0,1,0,0,0),sc(26,at,4096,2,0,0,0),sc(26,at+65536,4096,1,0,0,0));
 #elif CASE == 7
  p=sc(9,at+123,4096,3,0x22,-1,0);emit(p==(long)at,p>=0,p>=0?sc(11,p,4096,0,0,0,0):p);
 #endif

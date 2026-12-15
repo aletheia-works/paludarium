@@ -273,15 +273,18 @@ still follow 7.0 and are moving to master
   of `hostname` and `domainname` polls them by descriptor number until one is
   ready, where Linux does in the order they changed, so that of several that
   changed another may be the one it has seen.
-  `vm/max_map_count` bounds `mremap` only in part, and `mbind` not at all: a policy
+  `vm/max_map_count` does not bound `mbind`: a policy
   that `mbind` gives part of a VMA does not split it in the mappings here
   (`numa_maps` shows the part), so the VMA counts once and the call is
   never refused for room, where Linux splits the VMA and its `split_vma`
-  refuses that past the limit (`ENOMEM`). A move
-  by `mremap` asks first for room for the VMAs it may make only as much as
-  Linux 7.0 and later kernels both do: it is `ENOMEM` with 3 VMAs fewer
-  than the limit or more when it unmaps a fixed target first, else with 1,
-  where 7.0 refuses it with 5 and 3 fewer. A change that splits one VMA
+  refuses that past the limit (`ENOMEM`). `mremap`
+  and `msync` are as Linux master's where 7.0 differs, which the
+  differential tests do not compare: 7.0 asks for room for 6 VMAs, and only
+  of a call that names a new address (else for 4, once it moves), charges a
+  move that shrinks memory for what it drops, and gives 0 for an `msync`
+  whose length rounds up past the top (`ENOMEM`). What `MREMAP_DONTUNMAP`
+  moves next to the place it left is one VMA with it if the two are alike,
+  where master keeps them apart. A change that splits one VMA
   twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
   `userfaultfd` registration or its end), of which only the second split is
   refused, leaves that VMA whole, where Linux keeps the first split: two
@@ -1892,7 +1895,10 @@ still follow 7.0 and are moving to master
   `UFFD_EVENT_UNMAP`, a `UFFDIO_CONTINUE` past the file's end is `EFAULT`
   and a fill of a shared mapping there `ENOMEM`, and a `UFFDIO_COPY` is
   `EAGAIN` when its range became other memory while its source was waited
-  for. Registered mappings of one
+  for. That last check compares the memory, not the open file: when a
+  mapping of the same file at the same offset through another open took the
+  range's place meanwhile, the copy fills it, where Linux master gives
+  `EAGAIN`. Registered mappings of one
   `userfaultfd` that meet are one range of `UFFD_EVENT_REMOVE`, as when Linux's VMAs
   merge, though Linux keeps apart VMAs whose other flags differ; the
   checks before the event look at the range's first mapping, so that

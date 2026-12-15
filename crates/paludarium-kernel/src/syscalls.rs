@@ -4587,12 +4587,13 @@ fn sys_msync(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     {
         return err(Errno::EINVAL);
     }
-    // Linux rounds the length up with wrapping arithmetic, so a length near
-    // the top of the range becomes 0.
-    let len = len.wrapping_add(4095) & !4095;
     if len == 0 {
         return ok(0);
     }
+    // A length that rounds up past the top is ENOMEM (0 in Linux 7.0).
+    let Some(len) = len.checked_next_multiple_of(4096) else {
+        return err(Errno::ENOMEM);
+    };
     // MS_INVALIDATE of a locked VMA is EBUSY.
     if flags & MS_INVALIDATE != 0
         && c.mem

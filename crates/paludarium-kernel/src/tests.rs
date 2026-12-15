@@ -4373,7 +4373,15 @@ fn mremap_flags_and_msync_arguments() {
     assert_eq!(f.ret(syscalls::nr::MSYNC, &[at, 4096, 5]), einval);
     assert_eq!(f.ret(syscalls::nr::MSYNC, &[at, 4096, 8]), einval);
     assert_eq!(f.ret(syscalls::nr::MSYNC, &[at + 1, 4096, 4]), einval);
-    assert_eq!(f.ret(syscalls::nr::MSYNC, &[at, u64::MAX, 1]), 0);
+    // A length that rounds up past the top is ENOMEM, as in Linux master
+    // (0 in 7.0), and none is nothing to do.
+    assert_eq!(f.ret(syscalls::nr::MSYNC, &[at, 0, 1]), 0);
+    for len in [u64::MAX, !4095 + 1] {
+        assert_eq!(
+            f.ret(syscalls::nr::MSYNC, &[at, len, 1]),
+            errno(Errno::ENOMEM)
+        );
+    }
     assert_eq!(
         f.ret(syscalls::nr::MSYNC, &[!4095, 8192, 1]),
         errno(Errno::ENOMEM)

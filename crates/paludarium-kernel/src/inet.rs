@@ -8259,12 +8259,12 @@ fn send_with(
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
 /// bytes up to the fault written, and counted as a drop and in `InErrors`
-/// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data that runs past it stays, as
-/// `tcp_recvmsg_locked` takes an skb only once it is copied; the received
-/// data counts here as one skb, as loopback's small segments coalesce. A
-/// stream read takes at most `room` bytes. Gives whether the copy faults,
-/// when the call gives `EFAULT` after the bytes up to the fault
-/// ([`fault_copied`]).
+/// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data
+/// that runs past it stays, as `tcp_recvmsg_locked` takes an skb only once
+/// it is copied; the received data counts here as one skb, as loopback's
+/// small segments coalesce. A stream read takes at most `room` bytes. Gives
+/// whether the copy faults, when the call gives `EFAULT` after the bytes up
+/// to the fault ([`fault_copied`]).
 fn receive_in_part(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,

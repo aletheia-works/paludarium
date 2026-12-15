@@ -6059,8 +6059,10 @@ kernel.
   `userfaultfd` registration and its end), and a `munmap` or a fixed `mmap`
   that cuts a hole in one VMA, are `ENOMEM` (`EAGAIN` for `madvise` and
   `prctl(PR_SET_VMA)`, as `madvise_vma_behavior` gives it), as `split_vma`
-  and `vms_gather_munmap_vmas` refuse them, and so is a move by `mremap`
-  close to it (see [limitations](./limitations)). When a change is refused
+  and `vms_gather_munmap_vmas` refuse them. Every `mremap`, also one that
+  moves nothing, is `ENOMEM` without room for 4 VMAs more, or 5 with
+  `MREMAP_DONTUNMAP`, before it looks for the VMA, as Linux master asks
+  (`check_map_count_against_split_early`). When a change is refused
   the split of the last VMA it reaches, the VMAs before it keep the change,
   as on Linux; a refused end of a `userfaultfd` registration has ended the
   waits of that VMA's part and its pages' write protection first, as
@@ -6081,9 +6083,8 @@ kernel.
   `mmap` makes it, less the charged pages a fixed mapping replaces, when
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
   keeping their new protection), when the break grows (`brk` then stays
-  where it was) and when `mremap` grows or moves it (by what the sizes
-  differ by, even in a move that shrinks it, or by the whole new size with
-  `MREMAP_DONTUNMAP`); a `fork` charges each charged VMA it copies, not
+  where it was) and when `mremap` grows it (by what it grows by) or
+  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork` charges each charged VMA it copies, not
   those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
   are charged whole as they are made, and stay charged (in `Committed_AS`
   too) as long as their file lives: until the last mapping of the memory,
@@ -9086,11 +9087,12 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
       `sock_cmsg_send` does, any error being `EINVAL`
       (`tcp_sendmsg_locked`). Its `SO_TIMESTAMPING` asks for that write's
       stamps, and `SCM_TS_OPT_ID` is `EINVAL`.
-  - **Copy-outs that fault**: received data is copied out up to the page
-    that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
+  - **Copy-outs that fault**: received data is copied out, by `read` and
+    `readv` too, up to the page that faults, as `skb_copy_datagram_msg` copies it; a buffer whose
     unmapped page lies past the data copies it all. A UDP datagram that
     runs into the page is taken all the same, with its bytes up to it
-    written, and counted as a drop (the `drops` of `/proc/net/udp`), as
+    written, and counted as a drop (the `drops` of `/proc/net/udp`) and in
+    `InErrors`, as
     `udp_recvmsg` does, unless peeked; TCP data that does stays, as
     `tcp_recvmsg_locked` takes a segment only once it is copied. Either
     call then gives `EFAULT` and writes nothing else. An address is

@@ -397,7 +397,8 @@ impl AnonNames {
 pub struct Reregistered {
     /// The parts whose waits end: those that lost a mode or their
     /// registration, and the one an unregistering stopped at, as Linux wakes
-    /// its waits before it changes the VMA.
+    /// its waits before it changes the VMA. The one a registering stopped at
+    /// is not among them.
     pub woken: Vec<(u64, u64)>,
     /// `ENOMEM` when a VMA would have split past `vm.max_map_count`: the
     /// ones before it are changed, it kept its registration but lost its
@@ -6917,7 +6918,9 @@ impl AddressSpaceData {
         };
         let shared = self.shared_at(old).cloned();
         let backing = self.backing_at(old).cloned();
-        let whole = self.region_at(old) == Some((old, old + old_len));
+        // A locked VMA is split first (`needs_pre_split`).
+        let whole = mapping.locked.is_some() || self.region_at(old) == Some((old, old + old_len));
+        let anonymous = shared.is_none() && backing.is_none();
         // `copy_vma`: anonymous memory no page of which was written takes its
         // page offset from its new address, and any other keeps its own.
         let moved = if mapping.anon_vma.is_some() && shared.is_none() && backing.is_none() {
@@ -6943,10 +6946,14 @@ impl AddressSpaceData {
             self.split_at(old + old_len);
             for (_, m) in self.mappings.range_mut(old..old + old_len) {
                 m.locked = None;
-                // A whole VMA is left without its `anon_vma`
-                // (`dontunmap_complete`).
+                // A whole VMA is left without its `anon_vma`, and takes
+                // its page offset from its address again, as no page of it
+                // is written (`dontunmap_complete`).
                 if whole {
                     m.anon_vma = None;
+                    if anonymous {
+                        m.moved = 0;
+                    }
                 }
             }
         }
@@ -7059,6 +7066,18 @@ impl AddressSpaceData {
         {
             return Err(Errno::EINVAL);
         }
+        // Room for the VMAs the call may make, asked before the VMA is
+        // looked up and whether it moves or not
+        // (`check_map_count_against_split_early`): for 2 by the unmaps of a
+        // shrink and of a fixed target and 2 by the move, and for one more
+        // with `MREMAP_DONTUNMAP`, which splits a locked VMA first. Nothing
+        // before the move makes more than those 2, so `prep_move_vma`'s own
+        // check never refuses after it. Linux 7.0 asks only a call that
+        // names a new address, or a move.
+        let room = if how.keep_old { 5 } else { 4 };
+        if self.vmas_at_least(self.max_map_count() - room + 1) {
+            return Err(Errno::ENOMEM);
+        }
         // A sealed VMA is not remapped (`check_prep_vma`).
         if self.mapping_at(addr.0).ok_or(Errno::EFAULT)?.sealed {
             return Err(Errno::EPERM);
@@ -7157,9 +7176,6 @@ impl AddressSpaceData {
         };
         let old_end = addr.0 + old_len;
         if let Some(hint) = new_addr {
-            // Room for the VMAs the move may make, unmapping the target
-            // first with `MREMAP_FIXED` ([`Self::move_room`]).
-            self.move_room(if how.fixed { 3 } else { 1 })?;
             let to = if how.fixed {
                 self.unmap(GuestAddr(hint), new_len)?;
                 hint
@@ -7182,12 +7198,12 @@ impl AddressSpaceData {
                 return Err(Errno::EINVAL);
             }
             // `MREMAP_DONTUNMAP` charges the whole new range, any other
-            // move what the sizes differ by, even once a shrink has taken
-            // it (`vrm_calc_charge`).
+            // move what it grows by (`vrm_calc_charge`): none once it
+            // shrank, where Linux 7.0 charges what the shrink dropped.
             charge(if how.keep_old {
                 new_len / PAGE_SIZE
             } else {
-                delta
+                new_len.saturating_sub(old_len) / PAGE_SIZE
             })?;
             if !moves(new_len) {
                 return Err(Errno::EINVAL);
@@ -7231,7 +7247,6 @@ impl AddressSpaceData {
         if !how.may_move {
             return Err(Errno::ENOMEM);
         }
-        self.move_room(1)?;
         let to = free_for(self, new_len, false).ok_or(Errno::ENOMEM)?;
         charge(delta)?;
         if !moves(new_len) {
@@ -7239,19 +7254,6 @@ impl AddressSpaceData {
         }
         self.move_region(addr.0, old_len, to, new_len, false);
         Ok(GuestAddr(to))
-    }
-
-    /// Refuses a move by `mremap` (`ENOMEM`) in a space with `margin` VMAs
-    /// fewer than `vm.max_map_count` or more, before anything changes: the
-    /// room for the VMAs the move may make. Linux 7.0 asks for more room
-    /// (`prep_move_vma`, `mremap_to`) than later kernels
-    /// (`__check_map_count_against_split`); this asks only for what both
-    /// ask for: 3 fewer when the target is unmapped first, else 1.
-    fn move_room(&self, margin: i64) -> Result<(), Errno> {
-        if self.vmas_at_least(self.max_map_count() - margin) {
-            return Err(Errno::ENOMEM);
-        }
-        Ok(())
     }
 
     /// `mseal(addr, len)` of a range that every page of which is mapped
@@ -7842,11 +7844,11 @@ impl AddressSpaceData {
     /// one a `userfaultfd` may register with them (`EINVAL`), one that may
     /// become writable (`EPERM`, Linux's `VM_MAYWRITE`) and one that no other
     /// `userfaultfd` registered, nor this one for a [`Userfault::WP`] that
-    /// `modes` lacks, which only an unregistering takes away (`EBUSY`). Then the part of each in the
-    /// range takes the modes in place of its own, unless they are the same,
-    /// and the waits of one that loses a mode end. One that would split past
-    /// `vm.max_map_count` ends it, after those before it
-    /// ([`Reregistered::refused`]).
+    /// `modes` lacks, which only an unregistering takes away (`EBUSY`). Then
+    /// the part of each in the range takes the modes in place of its own,
+    /// unless they are the same, and the waits of one that loses a mode end.
+    /// One that would split past `vm.max_map_count` ends it, after those
+    /// before it ([`Reregistered::refused`]).
     pub fn userfault_register(
         &mut self,
         start: u64,
@@ -12579,7 +12581,7 @@ mod tests {
             .unwrap();
         // A grown or moved mapping charges what it adds, one that leaves
         // the old range mapped its whole new size, and a shrink that moves
-        // what it drops.
+        // nothing (Linux 7.0 charges what it drops).
         let remap = |at: u64, old: u64, new: u64, fixed: Option<u64>, keep_old: bool, room: i64| {
             space.remap_shared(
                 page(at),
@@ -12601,8 +12603,7 @@ mod tests {
         assert_eq!(remap(at, 1, 1, Some(64), true, 1), Err(Errno::ENOMEM));
         assert_eq!(remap(at, 1, 1, Some(64), true, 2), Ok(page(64)));
         assert_eq!(remap(64, 1, 1, Some(80), false, 0), Err(Errno::ENOMEM));
-        assert_eq!(remap(at, 3, 1, Some(80), false, 2), Err(Errno::ENOMEM));
-        assert_eq!(remap(at, 3, 1, Some(80), false, 3), Ok(page(80)));
+        assert_eq!(remap(at, 3, 1, Some(80), false, 1), Ok(page(80)));
         // Memory no one may write is not charged.
         space
             .map_shared(
@@ -12720,39 +12721,64 @@ mod tests {
         set(4);
         assert!(!child.too_many_maps());
 
-        // A move by `mremap` asks for room first: 1 VMA fewer than the
-        // limit, 3 when it unmaps a fixed target first.
-        let how = |fixed: bool| Remap {
+        // Every `mremap` asks for room first, also one that moves nothing:
+        // for 4 VMAs, and 5 with `MREMAP_DONTUNMAP`.
+        let remap = |fixed: bool, keep_old: bool| Remap {
             may_move: true,
             fixed,
-            keep_old: false,
+            keep_old,
             new_addr: GuestAddr(if fixed { 0x20_0000 } else { 0 }),
             low: false,
             overcommit: Overcommit::Always,
         };
+        let how = |fixed: bool| remap(fixed, false);
         assert_eq!(space.map_count(), 4);
-        set(5);
-        assert_eq!(
-            space.remap_shared(page(0), PAGE_SIZE, 2 * PAGE_SIZE, how(false)),
-            Err(Errno::ENOMEM)
-        );
         set(7);
+        for (new_len, how) in [
+            (PAGE_SIZE, how(false)),
+            (2 * PAGE_SIZE, how(false)),
+            (PAGE_SIZE, how(true)),
+        ] {
+            assert_eq!(
+                space.remap_shared(page(0), PAGE_SIZE, new_len, how),
+                Err(Errno::ENOMEM)
+            );
+        }
+        // After the arguments, before the VMA.
         assert_eq!(
-            space.remap_shared(page(0), PAGE_SIZE, PAGE_SIZE, how(true)),
+            space.remap_shared(GuestAddr(1), PAGE_SIZE, PAGE_SIZE, how(false)),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            space.remap_shared(page(99), PAGE_SIZE, PAGE_SIZE, how(false)),
             Err(Errno::ENOMEM)
         );
         assert_eq!(prot_at(&space, page(0)), Some(Prot::NONE));
         set(8);
         assert_eq!(
+            space.remap_shared(page(99), PAGE_SIZE, PAGE_SIZE, how(false)),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            space.remap_shared(page(0), PAGE_SIZE, PAGE_SIZE, remap(true, true)),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(
             space.remap_shared(page(0), PAGE_SIZE, PAGE_SIZE, how(true)),
             Ok(GuestAddr(0x20_0000))
         );
-        set(5);
+        set(i32::try_from(space.map_count()).unwrap() + 5);
         assert_eq!(
-            space
-                .remap_shared(GuestAddr(0x20_0000), PAGE_SIZE, 2 * PAGE_SIZE, how(false))
-                .map(|_| ()),
-            Ok(())
+            space.remap_shared(
+                GuestAddr(0x20_0000),
+                PAGE_SIZE,
+                PAGE_SIZE,
+                Remap {
+                    new_addr: GuestAddr(0x30_0000),
+                    ..remap(true, true)
+                }
+            ),
+            Ok(GuestAddr(0x30_0000))
         );
     }
 
@@ -13223,6 +13249,46 @@ mod tests {
         assert_eq!(to, GuestAddr(0x90000));
         assert!(moving.read_u64(GuestAddr(0x91000)).is_err());
         assert_eq!(moving.read_u64(GuestAddr(0x81000)).unwrap(), 0);
+        // The old range has no page offset left of where it was: written,
+        // moved, written and left by `MREMAP_DONTUNMAP`, it is as a new
+        // mapping, which it meets as one VMA. So is the locked part of a VMA,
+        // which is split from the rest first.
+        let mut left = space_with(0x80000, 2 * PAGE_SIZE, Prot::READ_WRITE);
+        left.write(GuestAddr(0x80000), b"a").unwrap();
+        let moved = Remap {
+            keep_old: false,
+            new_addr: GuestAddr(0xa0000),
+            ..how
+        };
+        left.remap_shared(GuestAddr(0x80000), 2 * PAGE_SIZE, 2 * PAGE_SIZE, moved)
+            .unwrap();
+        left.remap_shared(GuestAddr(0xa0000), 2 * PAGE_SIZE, 2 * PAGE_SIZE, how)
+            .unwrap();
+        left.map(
+            Some(GuestAddr(0xa2000)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        let vma = left.view().vma_from(0xa0000).unwrap();
+        assert_eq!((vma.start, vma.end), (0xa0000, 0xa3000));
+        for locked in [false, true] {
+            let part = space_with(0x80000, 2 * PAGE_SIZE, Prot::READ_WRITE);
+            part.write(GuestAddr(0x80000), b"a").unwrap();
+            if locked {
+                part.lock(GuestAddr(0x80000), 0x82000, Some(Lock::Populated))
+                    .unwrap();
+            }
+            part.remap_shared(GuestAddr(0x80000), PAGE_SIZE, PAGE_SIZE, how)
+                .unwrap();
+            let at = |at: u64| part.mappings().find(|m| m.end() > at).unwrap();
+            assert_eq!(at(0x80000).anon_vma.is_none(), locked);
+            assert_eq!(at(0x80000).locked, None);
+            assert!(at(0x81000).anon_vma.is_some());
+            assert_eq!(at(0x81000).locked.is_some(), locked);
+            assert_eq!(at(0x90000).locked.is_some(), locked);
+        }
         // munmap takes them out: a new mapping there has none.
         moving.unmap(GuestAddr(0x90000), 2 * PAGE_SIZE).unwrap();
         moving

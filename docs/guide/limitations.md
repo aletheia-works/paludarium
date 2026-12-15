@@ -806,7 +806,13 @@ verified.
   connection on the loopback or across a veth pair. A handshake whose SYN-ACK
   the client's filter drops leaves no request with the listener, whose
   SYN-ACK so comes again only with the client's SYN; a request that opens is
-  taken though the queue has filled up since its SYN; and data
+  taken though the queue has filled up since its SYN. Two bug fixes of Linux
+  master are followed, which v7.0 does not have: a request that a reset
+  reaches past what it expects, as the filter dropped the data before it,
+  acknowledges it and goes with the exact reset that answers
+  (a28c4fcbf774), where v7.0 drops the request at once; and urgent data
+  (`MSG_OOB`) goes again one segment to a packet (ce2b807f42ed), where v7.0
+  puts several in one. Data
   that goes again after it has come, where no filter saw it before, reads
   as zeros. What a TCP timer sends (a segment or SYN-ACK sent again, a
   delayed acknowledgement, a probe), and what answers it at once, gives

@@ -2,6 +2,7 @@
 //! 7.0.14 gave for the same writes, reads and filters.
 
 use super::{Counts, Flows, MS, Push, Request, Segment, Tap, Verdict};
+use crate::snmp::Tcp;
 use std::sync::{Arc, Mutex};
 
 type Rule = fn(&Segment<'_>) -> Option<u32>;
@@ -509,6 +510,50 @@ fn large_segments_dropped_are_sent_again_one_by_one() {
     assert_eq!(r.receiver(), [2, 4, 2, 0, 60_000]);
 }
 
+#[test]
+fn urgent_data_goes_again_a_segment_at_a_time() {
+    // How many segments each packet of the first four has as they go again,
+    // once they are lost and the five after them have come.
+    let again = |urgent: bool| {
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        const MSS: u64 = 1448;
+        let mut r = Run::new();
+        r.flows = Flows::new(MSS as u32, Some(1_000_000));
+        let filter = Arc::clone(&r.filters[1]) as Arc<dyn Tap>;
+        r.flows.tap(1, Some(filter), 1_000_000);
+        r.filter(1, Some(DROP_DATA));
+        let push = Push {
+            no_delay: true,
+            urgent,
+            ..Push::default()
+        };
+        r.flows.sending(0, push);
+        r.write(4 * MSS);
+        r.filter(
+            1,
+            Some(|s| {
+                if s.len > 0 && s.start < 4 * MSS {
+                    SEEN.lock().unwrap().push(s.segments);
+                }
+                Some(s.len)
+            }),
+        );
+        r.write(5 * MSS);
+        r.until(2_000);
+        assert_eq!(r.receiver()[4], 9 * MSS);
+        core::mem::take(&mut *SEEN.lock().unwrap())
+    };
+    // Linux master has sent urgent data one by one since ce2b807f42ed, each
+    // with its own pointer to the urgent byte.
+    assert_eq!(again(false), [4]);
+    // Here some go twice, as no time passes between them.
+    let urgent = again(true);
+    assert!(
+        urgent.len() >= 4 && urgent.iter().all(|&segments| segments == 1),
+        "{urgent:?}"
+    );
+}
+
 /// Drops what acknowledges and no more.
 const DROP_BARE: Rule = |s| (s.len > 0 || s.fin || s.syn || s.reset).then_some(s.len);
 
@@ -537,6 +582,46 @@ fn data_opens_a_request() {
     r.write(5);
     assert_eq!(r.flows.request(), Request::Opened);
     assert_eq!(r.receiver(), [1, 2, 1, 0, 5]);
+}
+
+#[test]
+fn a_request_answers_a_reset_past_what_it_expects() {
+    const DROP_DATA_AND_BARE: Rule = |s| (s.syn || s.reset).then_some(s.len);
+    let reset = |rule: Rule| {
+        let mut r = Run::new();
+        r.filter(1, Some(DROP_DATA_AND_BARE));
+        r.flows.handshake(r.now);
+        r.write(5);
+        assert!(matches!(r.flows.request(), Request::Waits { .. }));
+        r.filter(1, Some(rule));
+        r.flows.take_counted();
+        let heard = r.flows.reset(0, r.now);
+        (r, heard)
+    };
+    let counted = |r: &mut Run| {
+        let counted = r.flows.take_counted();
+        [0, 1].map(|side| {
+            [Tcp::AttemptFails, Tcp::InSegs, Tcp::OutSegs, Tcp::OutRsts]
+                .map(|item| counted[side][item as usize])
+        })
+    };
+    // The request acknowledges the reset, as Linux master's does since
+    // a28c4fcbf774; the client, closed, answers with one it takes.
+    let (mut r, heard) = reset(DROP_DATA_AND_BARE);
+    assert!(heard);
+    assert_eq!(r.flows.request(), Request::Dropped);
+    assert_eq!(counted(&mut r), [[0, 1, 2, 2], [1, 2, 1, 0]]);
+
+    // Where the filter drops that one, the request waits on: its SYN-ACK
+    // goes again, and brings another.
+    let (mut r, heard) = reset(|s| (s.start > 0).then_some(s.len));
+    assert!(!heard);
+    assert!(matches!(r.flows.request(), Request::Waits { .. }));
+    assert_eq!(counted(&mut r), [[0, 1, 2, 2], [0, 2, 1, 0]]);
+    r.filter(1, None);
+    r.until(1_500);
+    assert_eq!(r.flows.request(), Request::Dropped);
+    assert_eq!(counted(&mut r), [[0, 1, 1, 1], [1, 1, 1, 0]]);
 }
 
 #[test]

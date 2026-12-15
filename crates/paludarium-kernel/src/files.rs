@@ -1539,7 +1539,7 @@ impl Files {
                 match fs.metadata(&next, false) {
                     Ok(stat) if stat.mode & 0o170000 == SYMLINK && links < 40 => {
                         links += 1;
-                        if let Ok(target) = fs.readlink(&next)
+                        if let Ok(target) = fs.follow_link(&next)
                             && !target.is_empty()
                         {
                             if target[0] == b'/' {
@@ -3518,7 +3518,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             Some(target) => target,
             // A dangling symbolic link leads nowhere (ENOENT).
             None if follow => Followed::Path {
-                path: resolved(c.files, &old).ok_or(Errno::ENOENT)?,
+                path: looked_up_at(c.files, &old).ok_or_else(|| {
+                    let failed = c.files.fs().metadata(&old, true).err();
+                    failed.unwrap_or(Errno::ENOENT)
+                })?,
                 follow: false,
             },
             None => Followed::Path {
@@ -7565,7 +7568,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             // The directory itself, its `.`, `..` and links
                             // taken, as Linux keeps the dentry the walk ends
                             // at and `getcwd` names it (`d_path`).
-                            None => resolved(c.files, &p).unwrap_or(p),
+                            None => looked_up_at(c.files, &p).unwrap_or(p),
                         }
                     }
                 }
@@ -7794,6 +7797,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::EEXIST);
             }
             crate::bpf_fs::lookup(c, &p)?;
+            // A trailing slash says nothing here, and a link it is after is
+            // there (`EEXIST`), not followed (`filename_create`).
+            let (raw, p) = match (crate::permissions::trimmed(&raw), named) {
+                (b"", _) => (raw.clone(), p.clone()),
+                (raw, named) => (raw.to_vec(), named.to_vec()),
+            };
             let created =
                 crate::permissions::create(c.files, &c.process.credentials, dir, &raw, true)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
@@ -9648,7 +9657,9 @@ fn resolve_scoped(
             return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
-        if last && !follow_last && !trailing_slash {
+        // With `O_CREAT`, a name with a trailing slash is `EISDIR`, which
+        // the open finds, before any link there is followed.
+        if last && (!follow_last && !trailing_slash || trailing_slash && flags & 0o100 != 0) {
             break;
         }
         let magic = matches!(
@@ -9708,7 +9719,12 @@ fn resolve_scoped(
         if links > 40 {
             return Err(Errno(40));
         }
-        let target = link.target(c)?;
+        // A link of the file system's, on a mount that may follow none.
+        let target = if generated(&candidate) {
+            link.target(c)?
+        } else {
+            c.files.fs().follow_link(&candidate)?
+        };
         parts.pop();
         if target.first() == Some(&b'/') {
             if resolve & RESOLVE_BENEATH != 0 {
@@ -10503,8 +10519,14 @@ fn landlock_target(c: &Context<'_>, p: &[u8], follow: bool) -> Option<Vec<u8>> {
     {
         return Some(normal);
     }
-    if follow && let Some(path) = resolved(c.files, p) {
-        return Some(path);
+    if follow {
+        if let Some(path) = looked_up_at(c.files, p) {
+            return Some(path);
+        }
+        // The open finds the link first.
+        if c.files.fs().metadata(p, true).err() == Some(Errno(40)) {
+            return None;
+        }
     }
     let normal = paludarium_vfs::normalize_path(p).ok()?;
     let at = normal.iter().rposition(|&b| b == b'/')?;
@@ -10700,12 +10722,23 @@ pub(crate) fn in_shm(p: &[u8]) -> bool {
 }
 /// `path` as `realpath` gives it: absolute, with `.`, `..` and every
 /// symbolic link resolved one component at a time (at most 40 links, as
-/// Linux follows), or `None` when a component is missing.
+/// Linux follows), or `None` when a component is missing. For the place of
+/// a file a call reached: a link on a mount that has become `nosymfollow`
+/// since is read too ([`looked_up_at`] follows none).
 pub(crate) fn resolved(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
     resolved_in(&*files.fs(), path)
 }
 /// [`resolved`] in the file system `fs`.
 pub(crate) fn resolved_in(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
+    resolved_with(fs, path, true)
+}
+/// [`resolved`] for a call's own lookup of `path`: `None` too for a link on
+/// a `nosymfollow` mount.
+fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
+    resolved_with(&*files.fs(), path, false)
+}
+/// [`resolved`] of a file a call has `reached`, or [`looked_up_at`].
+fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>> {
     const SYMLINK: u32 = 0o120000;
     // A `..` at the root stays, and an absolute link starts there.
     let root: Vec<Vec<u8>> = fs
@@ -10750,7 +10783,11 @@ pub(crate) fn resolved_in(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
             if links > 40 {
                 return None;
             }
-            let target = fs.readlink(&candidate).ok()?;
+            let target = if reached {
+                fs.readlink(&candidate).ok()?
+            } else {
+                fs.follow_link(&candidate).ok()?
+            };
             parts.pop();
             if target.first() == Some(&b'/') {
                 parts.clone_from(&root);
@@ -10850,7 +10887,7 @@ fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>>
             if links > 40 {
                 return None;
             }
-            let target = fs.readlink(&candidate).ok()?;
+            let target = fs.follow_link(&candidate).ok()?;
             parts.pop();
             if target.first() == Some(&b'/') {
                 parts.clear();
@@ -11557,7 +11594,8 @@ fn walk_out(
                     continue;
                 }
                 links += 1;
-                let Some(target) = (links <= 40).then(|| fs.readlink(&next).ok()).flatten() else {
+                let Some(target) = (links <= 40).then(|| fs.follow_link(&next).ok()).flatten()
+                else {
                     break;
                 };
                 if target.first() == Some(&b'/') {

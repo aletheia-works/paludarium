@@ -22547,6 +22547,288 @@ static int mount_flags_case(const char *self) {
     return 0;
 }
 
+/* The nosymfollow case: in a mount namespace of a user namespace of its
+   own, a tmpfs mounted or remounted nosymfollow. No walk follows a symbolic
+   link on it (ELOOP), on the way or last, by any call, openat2's RESOLVE_*
+   flags, connect, execve and a script's interpreter; what names the link
+   itself finds it, and a link elsewhere into the mount is followed. Then how
+   a bind mount, mount_setattr, fsmount and a copy of the namespace take the
+   flag, and that a less privileged namespace may clear it. */
+static char nsy_base[] = "/tmp/paludarium-nosymfollow-XXXXXX";
+static char *nsy_path(const char *name) {
+    static char paths[8][512];
+    static int next;
+    char *out = paths[next++ % 8];
+    snprintf(out, 512, "%s/%s", nsy_base, name);
+    return out;
+}
+/* One value after another, each call run in the line's order. */
+static void nsy_say(const char *name, int value) { printf(" %s=%d", name, value); }
+static int nsy_open(const char *path, int flags) {
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+static int nsy_openat2(int dir, const char *path, int flags, unsigned long long resolve) {
+    unsigned long long how[3] = {flags, 0, resolve};
+    long fd = syscall(437, dir, path, how, sizeof how);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+static int nsy_setattr(const char *path, unsigned flags, unsigned long long set, unsigned long long clear) {
+    unsigned long long attr[4] = {set, clear, 0, 0};
+    return mt_result(syscall(442, AT_FDCWD, path, flags, attr, sizeof attr));
+}
+static int nsy_flagged(const char *path) {
+    struct statfs fs;
+    return statfs(path, &fs) ? -errno : (fs.f_flags & 0x2000) != 0;
+}
+/* Whether mountinfo shows nosymfollow for the mount at `point`. */
+static int nsy_listed(const char *point) {
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    char line[4096], at[1024], options[1024];
+    int found = -1;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "%*d %*d %*s %*s %1023s %1023s", at, options) == 2 && !strcmp(at, point))
+            found = strstr(options, ",nosymfollow") != NULL;
+    if (f) fclose(f);
+    return found;
+}
+static void nsy_walks(const char *name) {
+    struct stat st;
+    const char *path = nsy_path(name);
+    printf("%s", name);
+    RM("stat", stat(path, &st));
+    RM("lstat", lstat(path, &st));
+    RM("access", access(path, F_OK));
+    nsy_say("open", nsy_open(path, O_RDONLY));
+    nsy_say("creat", nsy_open(path, O_RDWR | O_CREAT));
+    nsy_say("excl", nsy_open(path, O_RDWR | O_CREAT | O_EXCL));
+    nsy_say("nofollow", nsy_open(path, O_NOFOLLOW));
+    nsy_say("path", nsy_open(path, O_PATH));
+    nsy_say("path-nofollow", nsy_open(path, O_PATH | O_NOFOLLOW));
+    nsy_say("directory", nsy_open(path, O_DIRECTORY));
+    printf("\n");
+}
+static int nsy_socket(const char *path, int connecting) {
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    snprintf(at.sun_path, sizeof at.sun_path, "%s", path);
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int r = mt_result(connecting ? connect(fd, (struct sockaddr *)&at, sizeof at)
+                                 : bind(fd, (struct sockaddr *)&at, sizeof at));
+    close(fd);
+    return r;
+}
+static void nsy_script(const char *path, const char *interpreter) {
+    char text[700];
+    snprintf(text, sizeof text, "#!%s generated-link-ran\n", interpreter);
+    int fd = open(path, O_WRONLY | O_CREAT, 0755);
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) perror("write");
+    close(fd);
+}
+/* The status of `path` run, or 100 and the errno of its execve. */
+static int nsy_run(const char *path) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char *argv[] = {"process", "generated-link-ran", NULL};
+        execve(path, argv, environ);
+        _exit(100 + errno);
+    }
+    return reaped(child);
+}
+static int nsy_inner(const char *self) {
+    struct stat st;
+    char real[256], text[512];
+    if (!realpath(self, real)) return 91;
+    char *m = strdup(nsy_path("m")), *b = strdup(nsy_path("b")), *n = strdup(nsy_path("n"));
+    printf("private=%d\n", mt_result(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)));
+    printf("setup");
+    RM("mount", mount("none", m, "tmpfs", 0, NULL));
+    printf(" files=%d", nsy_open(nsy_path("m/f"), O_WRONLY | O_CREAT));
+    RM("d", mkdir(nsy_path("m/d"), 0755));
+    printf(" g=%d", nsy_open(nsy_path("m/d/g"), O_WRONLY | O_CREAT));
+    RM("in", mkdir(nsy_path("m/in"), 0755));
+    RM("in-mount", mount("none", nsy_path("m/in"), "tmpfs", 0, NULL));
+    printf(" in-f=%d", nsy_open(nsy_path("m/in/f"), O_WRONLY | O_CREAT));
+    const char *links[][2] = {{"f", "m/l"},           {"d", "m/ld"},    {"missing", "m/none"},
+                              {"/proc/self", "m/proc"}, {"f", "m/in/l"},  {"m/f", "out"},
+                              {"m", "way"},           {"self", "m/self"}, {"s", "m/ls"}};
+    for (unsigned i = 0; i < sizeof links / sizeof *links; i++)
+        if (symlink(links[i][0], nsy_path(links[i][1]))) return 92;
+    RM("prog", symlink(real, nsy_path("m/prog")));
+    nsy_script(nsy_path("m/script"), real);
+    nsy_script(nsy_path("m/bylink"), nsy_path("m/prog"));
+    printf("\nbefore");
+    RM("stat", stat(nsy_path("m/l"), &st));
+    nsy_say("run", nsy_run(nsy_path("m/prog")));
+    nsy_say("script", nsy_run(nsy_path("m/script")));
+    nsy_say("bylink", nsy_run(nsy_path("m/bylink")));
+    printf("\n");
+    int file = open(nsy_path("m/ld/g"), O_RDONLY), dir = open(nsy_path("m/ld"), O_RDONLY | O_DIRECTORY);
+    printf("remount");
+    RM("bind", mount(NULL, m, NULL, MS_REMOUNT | MS_BIND | 256, NULL));
+    nsy_say("statfs", nsy_flagged(m));
+    nsy_say("listed", nsy_listed(m));
+    printf("\n");
+    const char *names[] = {"m/f",       "m/l",    "m/ld", "m/ld/", "m/ld/g", "m/ld/../f", "m/none", "m/none/",
+                           "m/new/",    "m/self", "m/proc", "m/proc/stat", "m/in/l", "m/in/l/", "m/in/new/",
+                           "out",       "way/f",  "way/l"};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) nsy_walks(names[i]);
+    /* What names the link itself, and what goes through one. */
+    printf("link");
+    long length = readlink(nsy_path("m/l"), text, sizeof text);
+    printf(" readlink=%ld", length < 0 ? -errno : length);
+    RM("link", link(nsy_path("m/l"), nsy_path("m/l2")));
+    RM("follow", linkat(AT_FDCWD, nsy_path("m/l"), AT_FDCWD, nsy_path("m/l3"), AT_SYMLINK_FOLLOW));
+    RM("rename", rename(nsy_path("m/l2"), nsy_path("m/l3")));
+    RM("unlink", unlink(nsy_path("m/l3")));
+    RM("lchown", lchown(nsy_path("m/l"), -1, -1));
+    RM("symlink", symlink("f", nsy_path("m/l")));
+    RM("mkdir", mkdir(nsy_path("m/ld"), 0755));
+    RM("mkdir-slash", mkdir(nsy_path("m/ld/"), 0755));
+    RM("mkdir-dangling", mkdir(nsy_path("m/none/"), 0755));
+    RM("rmdir-slash", rmdir(nsy_path("m/ld/")));
+    RM("unlink-slash", unlink(nsy_path("m/ld/")));
+    RM("mkdir-in", mkdir(nsy_path("m/ld/x"), 0755));
+    RM("unlink-in", unlink(nsy_path("m/ld/g")));
+    RM("rename-in", rename(nsy_path("m/ld/g"), nsy_path("m/g")));
+    printf("\ncalls");
+    RM("chdir", chdir(nsy_path("m/ld")));
+    RM("chroot", chroot(nsy_path("m/ld")));
+    RM("truncate", truncate(nsy_path("m/l"), 0));
+    RM("chmod", chmod(nsy_path("m/l"), 0600));
+    RM("chown", chown(nsy_path("m/l"), -1, -1));
+    RM("utimes", utimensat(AT_FDCWD, nsy_path("m/l"), NULL, 0));
+    RM("utimes-link", utimensat(AT_FDCWD, nsy_path("m/l"), NULL, AT_SYMLINK_NOFOLLOW));
+    struct statfs fs;
+    RM("statfs", statfs(nsy_path("m/l"), &fs));
+    RM("mount", mount("none", nsy_path("m/ld"), "tmpfs", 0, NULL));
+    RM("umount", umount2(nsy_path("m/ld"), 0));
+    RM("umount-nofollow", umount2(nsy_path("m/ld"), UMOUNT_NOFOLLOW));
+    RM("cwd", chdir(m));
+    RM("relative", stat("ld/g", &st));
+    printf("\nopenat2");
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    for (unsigned i = 0; i < 6; i++) {
+        printf(" [%llu]", resolve[i]);
+        nsy_say("last", nsy_openat2(AT_FDCWD, "l", 0, resolve[i]));
+        nsy_say("way", nsy_openat2(AT_FDCWD, "ld/g", 0, resolve[i]));
+        nsy_say("absolute", nsy_openat2(AT_FDCWD, "proc", 0, resolve[i]));
+        nsy_say("itself", nsy_openat2(AT_FDCWD, "l", O_PATH | O_NOFOLLOW, resolve[i]));
+        nsy_say("file", nsy_openat2(AT_FDCWD, "f", 0, resolve[i]));
+    }
+    printf("\nsocket");
+    nsy_say("bind", nsy_socket("s", 0));
+    nsy_say("connect", nsy_socket("s", 1));
+    nsy_say("connect-link", nsy_socket("ls", 1));
+    nsy_say("bind-link", nsy_socket("ls", 0));
+    printf("\nexec");
+    if (chdir("/")) return 93;
+    nsy_say("link", nsy_run(nsy_path("m/prog")));
+    nsy_say("script", nsy_run(nsy_path("m/script")));
+    nsy_say("interpreter", nsy_run(nsy_path("m/bylink")));
+    printf("\n");
+    /* Files opened through a link before: /proc's links are on its mount. */
+    char by_fd[64];
+    snprintf(by_fd, sizeof by_fd, "/proc/self/fd/%d", file);
+    printf("magic open=%d", nsy_open(by_fd, O_RDONLY));
+    length = readlink(by_fd, text, sizeof text);
+    printf(" name=%d", length > 0 && (size_t)length == strlen(nsy_path("m/d/g")) &&
+                           !memcmp(text, nsy_path("m/d/g"), (size_t)length));
+    snprintf(by_fd, sizeof by_fd, "/proc/self/fd/%d/g", dir);
+    printf(" through=%d", nsy_open(by_fd, O_RDONLY));
+    RM("fstatat", fstatat(dir, "g", &st, 0));
+    int held = open(nsy_path("m/l"), O_PATH | O_NOFOLLOW);
+    snprintf(by_fd, sizeof by_fd, "/proc/self/fd/%d", held);
+    printf(" held=%d\n", nsy_open(by_fd, O_RDONLY));
+    close(held);
+    close(file);
+    close(dir);
+    /* How a mount takes the flag. */
+    printf("bind");
+    RM("make", mount(nsy_path("m/d"), b, NULL, MS_BIND, NULL));
+    RM("symlink", symlink("g", nsy_path("b/lg")));
+    printf(" flag=%d", nsy_flagged(b));
+    RM("stat", stat(nsy_path("b/lg"), &st));
+    RM("clear", mount(NULL, b, NULL, MS_REMOUNT | MS_BIND, NULL));
+    RM("stat", stat(nsy_path("b/lg"), &st));
+    RM("source", stat(nsy_path("m/d/lg"), &st));
+    printf("\nsetattr clear=%d", nsy_setattr(m, 0, 0, 0x200000));
+    RM("stat", stat(nsy_path("m/l"), &st));
+    printf(" set=%d", nsy_setattr(m, 0, 0x200000, 0));
+    RM("stat", stat(nsy_path("m/l"), &st));
+    RM("below", stat(nsy_path("m/in/l"), &st));
+    printf(" recursive=%d", nsy_setattr(m, 0x8000, 0x200000, 0));
+    RM("below", stat(nsy_path("m/in/l"), &st));
+    printf("\nremount");
+    RM("clear", mount(NULL, m, NULL, MS_REMOUNT, NULL));
+    RM("stat", stat(nsy_path("m/l"), &st));
+    RM("set", mount(NULL, m, NULL, MS_REMOUNT | 256, NULL));
+    RM("stat", stat(nsy_path("m/l"), &st));
+    printf("\nnew");
+    RM("mount", mount("none", n, "tmpfs", 256, NULL));
+    RM("symlink", symlink("../m/f", nsy_path("n/l")));
+    RM("stat", stat(nsy_path("n/l"), &st));
+    int context = (int)syscall(430, "tmpfs", 0);
+    RM("create", syscall(431, context, 6 /* CMD_CREATE */, NULL, NULL, 0));
+    int made = (int)syscall(432, context, 0, 0x200000);
+    printf(" fsmount=%d", made < 0 ? errno : 0);
+    RM("move", syscall(429, made, "", AT_FDCWD, n, 4 /* F_EMPTY_PATH */));
+    RM("symlink", symlink("../m/f", nsy_path("n/l")));
+    RM("stat", stat(nsy_path("n/l"), &st));
+    close(made);
+    close(context);
+    printf("\n");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        printf("copy unshare=%d", mt_result(syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)));
+        RM("stat", stat(nsy_path("m/l"), &st));
+        RM("clear", mount(NULL, m, NULL, MS_REMOUNT | MS_BIND, NULL));
+        RM("stat", stat(nsy_path("m/l"), &st));
+        printf("\n");
+        fflush(stdout);
+        _exit(0);
+    }
+    printf("copy status=%d", reaped(child));
+    RM("stat", stat(nsy_path("m/l"), &st));
+    printf("\n");
+    return 0;
+}
+static int nosymfollow_case(const char *self) {
+    if (!mkdtemp(nsy_base)) return 93;
+    chmod(nsy_base, 0755);
+    const char *dirs[] = {"m", "b", "n"};
+    for (unsigned i = 0; i < 3; i++) mkdir(nsy_path(dirs[i]), 0755);
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS)) {
+            printf("unshare errno=%d\n", errno);
+            _exit(90);
+        }
+        char map[64];
+        snprintf(map, sizeof map, "0 %d 1", (int)uid);
+        int groups = mt_write("/proc/self/setgroups", "deny");
+        int uids = mt_write("/proc/self/uid_map", map);
+        snprintf(map, sizeof map, "0 %d 1", (int)gid);
+        printf("maps=%d %d %d\n", groups, uids, mt_write("/proc/self/gid_map", map));
+        _exit(nsy_inner(self));
+    }
+    printf("status=%d\n", reaped(child));
+    unlink(nsy_path("out"));
+    unlink(nsy_path("way"));
+    for (unsigned i = 0; i < 3; i++) rmdir(nsy_path(dirs[i]));
+    printf("cleaned=%d\n", rmdir(nsy_base) == 0);
+    return 0;
+}
+
 /* The listings case: statmount and listmount (Linux master's) in a mount
    namespace of a user namespace of its own, by what does not depend on the
    machine: the unique IDs' order and relations, statx's STATX_MNT_ID_UNIQUE,
@@ -53422,6 +53704,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "madvise-lazy")) return madvise_lazy_case();
     if (!strcmp(mode, "numa-maps")) return numa_maps_case();
     if (!strcmp(mode, "mount-flags")) return mount_flags_case(self);
+    if (!strcmp(mode, "nosymfollow")) return nosymfollow_case(self);
     if (!strcmp(mode, "listings")) return listings_case();
     if (!strcmp(mode, "namespace-ioctls")) return namespace_ioctls_case();
     if (!strcmp(mode, "generated-binds")) return generated_binds_case();

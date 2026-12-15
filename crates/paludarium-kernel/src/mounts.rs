@@ -15,10 +15,10 @@
 //! working directories of the processes along. Read-only mounts and
 //! superblocks refuse writes (`EROFS`, in the calls that write). What it
 //! does not do yet gives `EOPNOTSUPP` once Linux's checks before it have
-//! passed: `MS_NOSYMFOLLOW` on a tmpfs or set by a remount, a mount on or a
-//! move of `/proc` or `/dev`, which the kernel generates (a bind mount of a
-//! file or a directory there shows it), and a move of a mount from start-up
-//! that the lower filesystem shows. It also makes BPF file systems
+//! passed: `MS_NOSYMFOLLOW` on a mount of files the kernel generates, a
+//! mount on or a move of `/proc` or `/dev`, which hold them (a bind mount of
+//! a file or a directory there shows it), and a move of a mount from
+//! start-up that the lower filesystem shows. It also makes BPF file systems
 //! ([`bpffs`]). Any other file system type is `ENODEV`, as from a kernel
 //! without it.
 //!
@@ -269,9 +269,7 @@ fn wanted_change(
 
 /// `do_mount_setattr` at the resolved `path`: a mount's root (`EINVAL`),
 /// of the namespace or a detached tree's root (`EINVAL`), then the change
-/// ([`paludarium_vfs::NamespacedFs::set_attributes`]), where setting
-/// `MOUNT_ATTR_NOSYMFOLLOW` on any mount that has it not is not supported
-/// (`EOPNOTSUPP`).
+/// ([`paludarium_vfs::NamespacedFs::set_attributes`]).
 fn apply_change(c: &Context<'_>, path: &[u8], change: &Change) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
     let found = namespaced.target(path)?;
@@ -284,7 +282,16 @@ fn apply_change(c: &Context<'_>, path: &[u8], change: &Change) -> Result<(), Err
         change.clear,
         change.set,
         change.propagation,
-    )
+    )?;
+    follows_none(c, change.set);
+    Ok(())
+}
+/// Once a mount has taken `flags`: the files open through a link of one now
+/// `nosymfollow` stay where they are.
+fn follows_none(c: &Context<'_>, flags: u32) {
+    if flags & mnt::NOSYMFOLLOW != 0 {
+        c.files.caches.settle_places();
+    }
 }
 
 /// `mount_setattr(dfd, path, flags, attr, size)`, as Linux master's: the
@@ -719,9 +726,6 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if namespaced.metadata(&target, false)?.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
-    if fs.flags & mnt::NOSYMFOLLOW != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
     namespaced.mount(&target, fs)?;
     Ok(0)
 }
@@ -875,10 +879,8 @@ fn remount_bind(c: &Context<'_>, found: &Target, flags: u32, ns: &Namespace) -> 
     if !may_change_locked(found, flags) {
         return Err(Errno::EPERM);
     }
-    if flags & !found.flags & mnt::NOSYMFOLLOW != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
     c.files.namespaced().reconfigure_mount(found.id, flags)?;
+    follows_none(c, flags);
     Ok(0)
 }
 
@@ -963,9 +965,6 @@ fn remount(
     if mask & !MS_RMT_MASK != 0 {
         return Err(Errno::EINVAL);
     }
-    if flags & !found.flags & mnt::NOSYMFOLLOW != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
     let requested = (sb_flags | asked.sb_set) & !asked.sb_clear;
     reconfigure_superblock(
         c,
@@ -976,6 +975,7 @@ fn remount(
         requested,
         flags,
     )?;
+    follows_none(c, flags);
     Ok(0)
 }
 

@@ -1600,17 +1600,16 @@ verified.
   file systems and bind mounts; any other type is `ENODEV`, as from a
   kernel without it, for `fsopen` too. A proc file system may be
   mounted, or moved with `move_mount`, on the generated `/proc` itself.
-  Once Linux's checks before them pass, `MS_NOSYMFOLLOW` on a tmpfs or set
-  by a remount, any other
-  mount on or a move of the generated `/proc` or `/dev` (or a file in
-  them, but for `/dev/shm` and what is below it), a read-only proc file
-  system, one with `nosymfollow`, proc's own options (`hidepid`, `gid`,
-  `subset`), and a bind mount of a descriptor's link to a file no path
+  Once Linux's checks before them pass, any other mount on or a move of
+  the generated `/proc` or `/dev` (or a file in them, but for `/dev/shm`
+  and what is below it), a read-only proc file system, `nosymfollow` on a
+  proc file system or on a bind mount of what is generated in `/proc` or
+  `/dev` (or with `mount_setattr` on a tree that has one), proc's own
+  options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
   learns they are not supported, as do `fsmount`'s
-  `FSMOUNT_NAMESPACE` (new in Linux master) and `MOUNT_ATTR_NOSYMFOLLOW` on
-  a tmpfs, `fspick` of `/proc` or `/dev`, and an idmapped mount
-  (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
+  `FSMOUNT_NAMESPACE` (new in Linux master), `fspick` of `/proc` or
+  `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
   checks of its user namespace's descriptor). Unique mount IDs and mount
   namespace IDs count among this machine's alone, where Linux's are shared
   with the host's (the first namespace's ID is Linux's 8), and the

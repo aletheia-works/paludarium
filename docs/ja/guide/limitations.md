@@ -1270,15 +1270,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントだけで、ほかの型は、それがないカーネルと同じく
   `ENODEV` です。`fsopen` も同じです。proc ファイルシステムは、生成される
-  `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の確認を通ったあと、tmpfs の
-  `MS_NOSYMFOLLOW` とマウントし直しで付ける `MS_NOSYMFOLLOW`、生成される `/proc` や
-  `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
-  読み出し専用の proc ファイルシステム、`nosymfollow` 付きのもの、proc 自身のオプション
+  `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
+  確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
+  読み出し専用の proc ファイルシステム、proc ファイルシステムや `/proc` と `/dev` に
+  生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
+  `mount_setattr` も）、proc 自身のオプション
   （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
   バインドマウントは
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`fsmount` の
-  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）と
-  tmpfs への `MOUNT_ATTR_NOSYMFOLLOW`、`/proc` や `/dev` の `fspick`、ID を
+  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）、`/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
   ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
   マウント名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通

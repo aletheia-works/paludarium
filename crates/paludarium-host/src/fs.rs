@@ -263,6 +263,12 @@ pub trait HostFs: Send + Sync {
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno>;
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno>;
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno>;
+    /// [`Self::readlink`] for a walk that follows the link at `path`, whose
+    /// directories are resolved: `ELOOP` where its mount follows none
+    /// (`MNT_NOSYMFOLLOW`).
+    fn follow_link(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.readlink(path)
+    }
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), Errno>;
     /// `renameat2` with `flags`: `RENAME_NOREPLACE` (1) refuses to replace
     /// a file (`EEXIST`) and `RENAME_EXCHANGE` (2) swaps the two names. A

@@ -548,8 +548,8 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
 /// superblock (`EINVAL` before one is made) not yet mounted (`EBUSY`). It
 /// gives an `O_PATH` descriptor of the new mount, in a detached tree of its
 /// own, as `open_tree` gives one; the context then reconfigures it.
-/// `FSMOUNT_NAMESPACE`, new in Linux master, and `MOUNT_ATTR_NOSYMFOLLOW`
-/// on a tmpfs are not supported (`EOPNOTSUPP`).
+/// `FSMOUNT_NAMESPACE`, new in Linux master, is not supported
+/// (`EOPNOTSUPP`).
 fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, Errno> {
     if flags & !(FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE) != 0 {
         return Err(Errno::EINVAL);
@@ -598,7 +598,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if state.phase != Phase::AwaitingMount {
         return Err(EBUSY);
     }
-    if flags & FSMOUNT_NAMESPACE != 0 || mount_flags & mnt::NOSYMFOLLOW != 0 {
+    if flags & FSMOUNT_NAMESPACE != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
     let Purpose::Mount { made, .. } = &mut state.purpose else {

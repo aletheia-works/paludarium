@@ -3204,8 +3204,8 @@ kernel.
   (`vrm_set_new_addr` asks the file). The files are held as `shmem`
   counts them (`shmem_inode_acct_blocks`, `shmem_reserve_inode`), and
   `/proc/self/mountinfo` and `/proc/self/mounts` list it with its source,
-  its `nosuid`, `nodev`, `noexec`, `noatime`, `nodiratime` and `relatime`,
-  and tmpfs's options as Linux's `shmem_show_options` prints them. A path
+  its `nosuid`, `nodev`, `noexec`, `noatime`, `nodiratime`,
+  `relatime` and `nosymfollow`, and tmpfs's options as Linux's `shmem_show_options` prints them. A path
   steps into the topmost mount on each directory it passes, and `..` at a
   mount's root goes to where it is mounted; `rename` and `link` from one
   mount to another are `EXDEV`, `rmdir`, `unlink` and `rename` of a mount
@@ -3305,6 +3305,18 @@ kernel.
   quota on one without, a changed quota limit; `size`, `nr_blocks`,
   `nr_inodes`, `huge`, `inode32`, `inode64` and `mpol` change, `mode`,
   `uid` and `gid` do not). The mount then takes the call's flags.
+
+- A symbolic link on a `nosymfollow` mount is not followed, as Linux's
+  `pick_link`: a path that goes through one or ends in one it would follow
+  is `ELOOP`, for every call, `openat2` with any `RESOLVE_*` flag, `connect`
+  to a socket, `execve` and a script's interpreter. The link's own mount
+  decides, not the one it leads to. `readlink`, `lstat`, `O_PATH` with
+  `O_NOFOLLOW` and the calls that make, rename or remove a name find the
+  link itself, and a link of `/proc` (`/proc/self/fd`) still leads to a file
+  there. `mount` and a remount (`MS_NOSYMFOLLOW`), `fsmount` and
+  `mount_setattr` (`MOUNT_ATTR_NOSYMFOLLOW`) set it; a bind mount and a copy
+  of the mount namespace keep it, and it is not one of the flags a less
+  privileged namespace may not clear.
 
 - A `noexec` mount runs nothing, as Linux's `path_noexec`: `execve` of a
   program there, a script's interpreter there and an ELF interpreter

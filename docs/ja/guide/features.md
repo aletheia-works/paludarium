@@ -2707,7 +2707,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   上限が変わります。数え方は `shmem` の `shmem_inode_acct_blocks` と
   `shmem_reserve_inode` と同じです。`/proc/self/mountinfo` と
   `/proc/self/mounts` は、ソース、`nosuid`・`nodev`・`noexec`・`noatime`・`nodiratime`・
-  `relatime`、Linux の `shmem_show_options` が出す tmpfs のオプションとともにそれを並べ
+  `relatime`・`nosymfollow`、Linux の `shmem_show_options` が出す tmpfs のオプションとともにそれを並べ
   ます。パスは通るディレクトリごとにいちばん上のマウントに入り、マウントのルートでの
   `..` はマウントした場所に出ます。マウントをまたぐ `rename` と `link` は `EXDEV`、
   マウントポイントの `rmdir`、`unlink`、`rename` は `EBUSY` で、名前の変更は動かす
@@ -2796,6 +2796,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EINVAL`。`size`、`nr_blocks`、`nr_inodes`、`huge`、`inode32`、`inode64`、`mpol` は
   変わり、`mode`、`uid`、`gid` は変わりません）。そのあとマウントは呼び出しのフラグを
   持ちます。
+
+- `nosymfollow` のマウントにあるシンボリックリンクは、Linux の `pick_link` と同じく
+  たどりません。途中でそれを通るパスや、最後のそれをたどるパスは `ELOOP` です。どの
+  呼び出しでも同じで、どの `RESOLVE_*` フラグの `openat2`、ソケットへの `connect`、
+  `execve`、スクリプトのインタープリターも含みます。決めるのはリンク自身のマウントで、
+  リンク先のマウントではありません。`readlink`、`lstat`、`O_NOFOLLOW` 付きの `O_PATH`、
+  名前を作る、変える、消す呼び出しは、リンクそのものを見つけます。`/proc` のリンク
+  （`/proc/self/fd`）は、そこのファイルへ今までどおり届きます。`mount` とマウントし直し
+  （`MS_NOSYMFOLLOW`）、`fsmount` と `mount_setattr`（`MOUNT_ATTR_NOSYMFOLLOW`）で
+  付けられます。バインドマウントとマウント名前空間の写しはそれを受け継ぎます。権限の
+  弱い名前空間が外せないフラグには入りません。
 
 - `noexec` のマウントは、Linux の `path_noexec` と同じく何も実行しません。そこにある
   プログラム、スクリプトのインタープリター、ELF のインタープリターの `execve` は、許可の

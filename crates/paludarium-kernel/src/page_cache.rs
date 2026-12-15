@@ -649,6 +649,12 @@ impl PageCaches {
         }
         places
     }
+    /// Has every open file's place resolved by now, as a mount has become
+    /// `nosymfollow`: a link on it that an open went through leads there
+    /// still, where no later walk follows it.
+    pub(crate) fn settle_places(&self) {
+        drop(self.all_places());
+    }
     /// Each of the places `all` with the index in `entries` of what a change
     /// of names in `whole` is as the mount namespace it was opened in shows
     /// it: 0, this one's, for a place opened in `whole`, a kept place of
@@ -2240,6 +2246,9 @@ impl HostFs for CoherentFs {
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.inner.readlink(path)
+    }
+    fn follow_link(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.inner.follow_link(path)
     }
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         let notify = &self.caches.notify;

@@ -528,6 +528,15 @@ impl Entry {
     fn runtime(&self) -> bool {
         !matches!(self.backing, Backing::Boot { .. })
     }
+    /// Whether it may take `flags`: `NOSYMFOLLOW` on a mount of files the
+    /// kernel generates, whose links its own walks follow, is not supported
+    /// (`EOPNOTSUPP`).
+    fn takes(&self, flags: u32) -> Result<(), Errno> {
+        if flags & mount_flags::NOSYMFOLLOW != 0 && matches!(self.backing, Backing::Generated(_)) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(())
+    }
     /// The path in its file system of `path`, a path in the mount.
     fn inside(&self, path: &[u8]) -> Vec<u8> {
         joined(&self.root, &relative(&self.point, path))
@@ -1048,8 +1057,15 @@ impl MountTable {
         let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let mut entries = (**guard).clone();
         let out = f(&mut entries)?;
-        self.boot_only
-            .store(entries.iter().all(|e| !e.runtime()), Ordering::SeqCst);
+        // The lower filesystem follows every link, so a mount that follows
+        // none has each call walk here.
+        let follows = entries
+            .iter()
+            .all(|e| e.flags & mount_flags::NOSYMFOLLOW == 0);
+        self.boot_only.store(
+            follows && entries.iter().all(|e| !e.runtime()),
+            Ordering::SeqCst,
+        );
         // The kernel's own `/dev` where it is shows each file at its own
         // path, so the kernel need not ask; a proc file system on `/proc`
         // does not, as its files are its own.
@@ -1061,10 +1077,11 @@ impl MountTable {
             Ordering::SeqCst,
         );
         self.devices_only.store(
-            entries
-                .iter()
-                .filter(|e| e.runtime())
-                .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
+            follows
+                && entries
+                    .iter()
+                    .filter(|e| e.runtime())
+                    .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
         *guard = Arc::new(entries);
@@ -1223,10 +1240,10 @@ impl NamespacedFs {
     fn fast(&self) -> bool {
         self.table.boot_only.load(Ordering::SeqCst)
     }
-    /// Whether a call on `path` goes straight through: with boot mounts
-    /// alone, or with mounts only in `/proc` and `/dev` (as from start-up)
-    /// for a path that names no `proc`, no `dev` and no `..`, under a root
-    /// outside them, where the lower filesystem has no `/proc` or `/dev` a
+    /// Whether a call on `path` goes straight through, where every mount
+    /// follows links: with boot mounts alone, or with mounts only in `/proc`
+    /// and `/dev` (as from start-up) for a path that names no `proc`, no
+    /// `dev` and no `..`, under a root outside them, where the lower filesystem has no `/proc` or `/dev` a
     /// link could lead into (a link into the kernel's then fails there, and
     /// [`Self::quick`] walks it).
     fn fast_for(&self, path: &[u8]) -> bool {
@@ -1458,6 +1475,11 @@ impl NamespacedFs {
             if stat.mode & S_IFMT == S_IFLNK && (follow || !queue.is_empty() || trailing) {
                 links += 1;
                 if links > 40 {
+                    return Err(ELOOP);
+                }
+                // The mount the link is on, not the one it leads to
+                // (`pick_link`).
+                if self.entry(entries, &next).flags & mount_flags::NOSYMFOLLOW != 0 {
                     return Err(ELOOP);
                 }
                 let (fs, at) = self.backing(entries, &next);
@@ -2966,8 +2988,8 @@ impl NamespacedFs {
     /// read-only with a file open for writing on it `EBUSY`
     /// (`mnt_hold_writers`), changing none. Then each takes `propagation`,
     /// as [`Self::change_type`] gives it. A mount of a detached tree but
-    /// for its root is `EINVAL` (`anon_ns_root`). Setting `NOSYMFOLLOW` on
-    /// a mount without it is not supported (`EOPNOTSUPP`).
+    /// for its root is `EINVAL` (`anon_ns_root`). `NOSYMFOLLOW` on a mount
+    /// of the kernel's own files is not supported ([`Entry::takes`]).
     pub fn set_attributes(
         &self,
         id: u64,
@@ -3009,18 +3031,16 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
-            changed.push((*at, flags, m.flags));
+            changed.push((*at, flags));
         }
-        // Setting `MNT_NOSYMFOLLOW`, which no mount here keeps to, is not
-        // supported, on any mount of the tree.
-        if changed
-            .iter()
-            .any(|(_, new, old)| new & !old & NOSYMFOLLOW != 0)
-        {
-            return Err(Errno::EOPNOTSUPP);
+        // After Linux's checks of every mount of the tree.
+        for (at, flags) in &changed {
+            if let Some(m) = Self::by_id(&entries, *at) {
+                m.takes(*flags)?;
+            }
         }
         self.table.update(|entries| {
-            for (at, flags, _) in &changed {
+            for (at, flags) in &changed {
                 if let Some(e) = entries.iter_mut().find(|e| e.id() == *at) {
                     e.flags = *flags;
                 }
@@ -3047,6 +3067,7 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
+            e.takes(flags)?;
             e.flags = flags & mount_flags::SETTABLE;
             Ok(())
         })
@@ -3076,6 +3097,7 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
+            e.takes(flags)?;
             match e.memory() {
                 Some(sb) => {
                     let stats = sb.fs.statfs(b"/")?;
@@ -3607,6 +3629,18 @@ impl HostFs for NamespacedFs {
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, false, true)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        fs.readlink(&at)
+    }
+    fn follow_link(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        if let Some(out) = self.quick(&[path], || self.view.readlink(path)) {
+            return out;
+        }
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, path, false, false, true)?;
+        if self.entry(&entries, &loc).flags & mount_flags::NOSYMFOLLOW != 0 {
+            return Err(ELOOP);
+        }
         let (fs, at) = self.backing(&entries, &loc);
         fs.readlink(&at)
     }

@@ -90,6 +90,8 @@ mod msg;
 mod multicast;
 mod multipath;
 mod namespaces;
+#[cfg(test)]
+mod nosymfollow_tests;
 mod nsfs;
 #[cfg(test)]
 mod nsfs_tests;

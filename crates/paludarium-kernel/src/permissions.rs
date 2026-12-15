@@ -33,7 +33,7 @@ fn generated(path: &[u8]) -> bool {
     crate::files::Generated::of(&path).mounted()
 }
 /// `raw` without the slashes it ends in, but for a root.
-fn trimmed(raw: &[u8]) -> &[u8] {
+pub(crate) fn trimmed(raw: &[u8]) -> &[u8] {
     let end = raw.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     &raw[..end]
 }
@@ -376,7 +376,7 @@ pub(crate) fn walk(
         };
         if stat.mode & TYPE == SYMLINK && (!last || follow) {
             links += 1;
-            let Ok(target) = files.fs().readlink(&candidate) else {
+            let Ok(target) = files.fs().follow_link(&candidate) else {
                 return Ok(Found::default());
             };
             if links > 40 || target.is_empty() {
@@ -447,6 +447,18 @@ pub(crate) fn open(
     const O_NOFOLLOW: u32 = 0o400000;
     const O_PATH: u32 = 0o10000000;
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
+    // A name with a trailing slash is no file to make, whatever is there,
+    // once the directory it is in is found: a link there is not followed
+    // first (`open_last_lookups`).
+    if flags & (O_CREAT | O_PATH) == O_CREAT
+        && raw.last() == Some(&b'/')
+        && last_is_name(raw)
+        && walk(files, creds, dir, trimmed(raw), false)?
+            .parent
+            .is_some()
+    {
+        return Err(Errno::EISDIR);
+    }
     let found = search(files, creds, dir, raw, follow)?;
     open_writable(files, dir, raw, flags, follow)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens

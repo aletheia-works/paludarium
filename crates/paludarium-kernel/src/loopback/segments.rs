@@ -897,15 +897,17 @@ impl Flows {
     /// the client's alone.
     pub(crate) fn handshake(&mut self, now: u64) {
         self.advance(now);
-        let mut packet = self.bare(0);
-        if self.passes(&mut packet) {
-            return;
-        }
-        self.sides[1].counts.segs_in = 1;
+        // A request already, as whose filter's socket the listener stands.
         self.request = Request::Waits {
             at: self.now + SYNACK,
             tries: 0,
         };
+        let mut packet = self.bare(0);
+        if self.passes(&mut packet) {
+            self.request = Request::Never;
+            return;
+        }
+        self.sides[1].counts.segs_in = 1;
     }
     pub(crate) fn request(&self) -> Request {
         self.request

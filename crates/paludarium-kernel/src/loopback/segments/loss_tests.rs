@@ -644,6 +644,24 @@ fn a_request_s_reset_passes_the_listener_s_filter() {
 }
 
 #[test]
+fn the_handshake_s_last_acknowledgement_comes_to_a_request() {
+    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut r = Run::new();
+    r.filter(
+        1,
+        Some(|s| {
+            SEEN.lock().unwrap().push((s.len, s.request));
+            Some(s.len)
+        }),
+    );
+    r.flows.handshake(r.now);
+    assert_eq!(r.flows.request(), Request::Never);
+    r.write(5);
+    // The filter runs as the listener's, then as the connection's.
+    assert_eq!(*SEEN.lock().unwrap(), [(0, true), (5, false)]);
+}
+
+#[test]
 fn a_request_takes_no_less_ttl_than_its_listener() {
     let waiting = || {
         let mut r = Run::new();

@@ -8840,7 +8840,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     [limitations](./limitations)). An accepted socket has its listener's.
     A segment goes with its socket's `IP_TTL` or `IPV6_UNICAST_HOPS`, else
     its route's `hoplimit` metric, else the namespace's or device's default,
-    which a socket filter reads too. With
+    which a socket filter reads too; the reset that answers for a client
+    already gone, as no socket sends it, goes without the closed socket's
+    own, so a request may drop the client's own reset by its TTL and take
+    that one. With
     `IP_RECVTTL` a datagram from an IPv4 address, to an IPv6 socket too,
     comes with its TTL (`IP_TTL`), and with `IPV6_RECVHOPLIMIT` one from an
     IPv6 address with its hop limit (`IPV6_HOPLIMIT`), each an `int` after

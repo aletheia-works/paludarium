@@ -1057,7 +1057,10 @@ kernel.
   `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
   namespace, kept with the message and the socket as Linux keeps its
   `struct pid`, so it stays once the process is reaped (0 for one the
-  reader's namespace does not number).
+  reader's namespace does not number). `SCM_PIDFD` and `SO_PEERPIDFD` give
+  a pidfd of a process already reaped too, as Linux makes them with
+  `PIDFD_STALE`, and `PIDFD_GET_INFO` on it gives the exit, which is kept
+  from when the socket took the credentials.
 
 - `SO_PASSSEC` is set and read back as on Linux, and with it a receiver
   with no control buffer finds `MSG_CTRUNC`; it gets no `SCM_SECURITY`

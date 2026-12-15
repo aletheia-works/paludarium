@@ -10971,6 +10971,65 @@ mod pidfd_info {
             );
         }
     }
+    /// A message's sender and a connection's peer, reaped before anyone
+    /// asked for a pidfd of them, still get one, which gives their exit.
+    #[test]
+    fn a_socket_gives_a_pidfd_of_a_reaped_sender_and_peer_with_their_exit() {
+        let (mut k, mut t, m) = setup();
+        let pair = DATA + 900;
+        assert_eq!(syscall(&mut k, &mut t, &m, 53, [1, 2, 0, pair, 0, 0]), 0);
+        let ends = m.read_u64(GuestAddr(pair)).unwrap();
+        let (near, far) = (ends & 0xffff_ffff, ends >> 32);
+        // SO_PASSPIDFD.
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        let on = [far, 1, 76, DATA + 920, 4, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+        let listener = syscall(&mut k, &mut t, &m, 41, [1, 1, 0, 0, 0, 0]);
+        let address = DATA + 940;
+        m.write(GuestAddr(address), b"\x01\0\0gone").unwrap();
+        for (number, a) in [(49, [listener, address, 7]), (50, [listener, 1, 0])] {
+            let a = [a[0], a[1], a[2], 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, number, a), 0);
+        }
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let byte = [near, DATA + 920, 1, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 1, byte), 1);
+        let client = syscall(&mut c, &mut ct, &cm, 41, [1, 1, 0, 0, 0, 0]);
+        let connect = [client, address, 7, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 42, connect), 0);
+        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        let child = u64::from(ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+        let accepted = syscall(&mut k, &mut t, &m, 43, [listener, 0, 0, 0, 0, 0]);
+        // The message's SCM_PIDFD.
+        let (iov, control) = (DATA + 1152, DATA + 1280);
+        m.write_u64(GuestAddr(iov), DATA + 1536).unwrap();
+        m.write_u64(GuestAddr(iov + 8), 8).unwrap();
+        for (at, word) in [0, 0, iov, 1, control, 64, 0].into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 1024 + 8 * at as u64), word)
+                .unwrap();
+        }
+        let receive = [far, DATA + 1024, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 47, receive), 1);
+        assert_eq!(m.read_u64(GuestAddr(control + 8)).unwrap(), 4 << 32 | 1);
+        let sender = m.read_u64(GuestAddr(control + 16)).unwrap() as i32;
+        // The accepted socket's SO_PEERPIDFD.
+        m.write_u64(GuestAddr(DATA + 1024), 4).unwrap();
+        let a = [accepted, 1, 77, DATA + 1040, DATA + 1024, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 55, a), 0);
+        let peer = m.read_u64(GuestAddr(DATA + 1040)).unwrap() as i32;
+        for pidfd in [sender, peer] {
+            assert!(pidfd >= 0, "{pidfd}");
+            let (result, got) = info(&mut k, &mut t, &m, pidfd as u64, 80, 1 << 3);
+            assert_eq!(
+                (result, u64_at(&got, 0), u32_at(&got, 60)),
+                (0, 0xc, 7 << 8)
+            );
+        }
+    }
     #[test]
     fn a_stale_pidfd_shares_a_reaped_task_s_exit_or_has_none() {
         let (mut k, mut t, m) = setup();

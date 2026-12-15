@@ -922,6 +922,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `SCM_CREDENTIALS` と `SO_PEERCRED` のプロセスは、読む側の PID 名前空間での番号です。
   Linux が `struct pid` を持つのと同じくメッセージとソケットが番号を持つので、プロセスが
   回収された後も変わりません（読む側の名前空間に番号がなければ 0 です）。
+  `SCM_PIDFD` と `SO_PEERPIDFD` は、Linux が `PIDFD_STALE` で作るのと同じく、すでに回収された
+  プロセスの pidfd も渡します。ソケットが資格情報を取ったときから終了の情報を持つので、
+  その pidfd の `PIDFD_GET_INFO` は終了を示します。
 
 - `SO_PASSSEC` は Linux と同じく設定でき、読み出せます。設定のある受け手が制御の
   バッファなしで受け取ると `MSG_CTRUNC` になります。`SCM_SECURITY` のメッセージは

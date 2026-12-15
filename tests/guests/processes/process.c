@@ -23725,6 +23725,100 @@ static int pidfd_info_case(void) {
     close(gos[1]);
     return 0;
 }
+/* unix-pidfd-reaped: what `pidfd` (or the negative errno it is) tells of a
+   process that ended with 7: whether it has hung up, a signal, and
+   PIDFD_GET_INFO asked for the exit and for nothing more. */
+static void up_show(const char *name, int pidfd) {
+    printf("%s: pidfd=%d", name, pidfd < 0 ? pidfd : 1);
+    if (pidfd >= 0) {
+        struct pollfd p = {pidfd, POLLIN, 0};
+        int polled = poll(&p, 1, 0);
+        long signalled = pi_e(syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0));
+        printf(" poll=%d,%#x signal=%ld", polled, (unsigned)p.revents, signalled);
+        long got = pi_get(pidfd, 80, 1 << 3);
+        printf(" info=%ld mask=%#llx", got, (unsigned long long)pi_u64(0));
+        if (pi_u64(0) & 1 << 3) printf(" exit=%#x", pi_u32(60));
+        long bare = pi_get(pidfd, 80, 0);
+        printf(" bare=%ld", bare);
+        close(pidfd);
+    }
+    printf("\n");
+}
+/* unix-pidfd-reaped: the pidfd of the next message's SCM_PIDFD, or the
+   error it carries; -1000 for none. */
+static int up_sender(int fd) {
+    char data[8];
+    union { struct cmsghdr align; char bytes[128]; } control;
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                       .msg_controllen = sizeof control.bytes};
+    if (recvmsg(fd, &m, MSG_DONTWAIT) < 0) return -1000;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_type != SCM_PIDFD) continue;
+        int pidfd;
+        memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+        return pidfd;
+    }
+    return -1000;
+}
+/* unix-pidfd-reaped: SO_PEERPIDFD of `fd`, or -errno. */
+static int up_peer(int fd) {
+    int pidfd = -1;
+    socklen_t len = sizeof pidfd;
+    long r = pi_e(getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len));
+    return r < 0 ? (int)r : pidfd;
+}
+/* SCM_PIDFD and SO_PEERPIDFD of a child, still a zombie and then reaped
+   before anyone asks: AF_UNIX registers the process with pidfs as it takes
+   its credentials and makes the pidfd with PIDFD_STALE, so one reaped still
+   gets a pidfd, with its exit. The child sends, with the kernel's
+   credentials and with its own given, connects to one socket and listens on
+   another. */
+static int unix_pidfd_reaped_case(void) {
+    for (int reaped = 0; reaped < 2; reaped++) {
+        printf("%s\n", reaped ? "reaped" : "zombie");
+        struct sockaddr_un own, theirs;
+        socklen_t own_len = unix_abstract(&own, reaped ? "up-connect-1" : "up-connect-0");
+        socklen_t their_len = unix_abstract(&theirs, reaped ? "up-listen-1" : "up-listen-0");
+        int pair[2], on = 1;
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 160;
+        if (setsockopt(pair[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on)) return 161;
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0), other = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (bind(listener, (void *)&own, own_len) || listen(listener, 1)) return 162;
+        if (bind(other, (void *)&theirs, their_len)) return 163;
+        fflush(stdout);
+        pid_t kid = fork();
+        if (kid == 0) {
+            int client = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (write(pair[0], "a", 1) != 1) _exit(1);
+            if (send_credentials(pair[0], "b", getpid(), getuid(), getgid(), CMSG_LEN(sizeof(struct ucred))) != 1)
+                _exit(2);
+            if (write(pair[0], "c", 1) != 1) _exit(3);
+            if (connect(client, (void *)&own, own_len) || listen(other, 1)) _exit(4);
+            _exit(7);
+        }
+        siginfo_t info;
+        if (waitid(P_PID, kid, &info, WEXITED | WNOWAIT)) return 164;
+        /* Taken while the child is a zombie, whether or not it is reaped
+           before it is shown: it shares the exit the others give. */
+        int early = up_sender(pair[1]);
+        if (reaped && waitpid(kid, NULL, 0) != kid) return 165;
+        int accepted = accept(listener, NULL, NULL);
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(client, (void *)&theirs, their_len)) return 166;
+        up_show("early", early);
+        up_show("given", up_sender(pair[1]));
+        up_show("sender", up_sender(pair[1]));
+        up_show("connected", up_peer(accepted));
+        up_show("connected-again", up_peer(accepted));
+        up_show("listened", up_peer(client));
+        if (!reaped && waitpid(kid, NULL, 0) != kid) return 167;
+        int open[] = {pair[0], pair[1], listener, other, accepted, client};
+        for (int i = 0; i < 6; i++) close(open[i]);
+    }
+    fflush(stdout);
+    return 0;
+}
 
 /* The generated-name-errors case: the calls that make, remove or rename
    a name in a directory of /proc or /dev, in Linux's order: the directory,
@@ -49590,6 +49684,7 @@ int main(int argc, char **argv) {
         close(pipe_fds[0]);
         return 0;
     }
+    if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()

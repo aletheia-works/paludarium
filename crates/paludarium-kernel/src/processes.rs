@@ -2442,15 +2442,9 @@ impl Processes {
     /// already reaped shares the one its pidfds had, with the exit it kept;
     /// with none, or for serial 0, it gets one of its own, with no namespace
     /// and no exit, as the ID may name another task now.
-    fn pid_attr(&self, task: TaskRef) -> Arc<PidAttr> {
-        let alone = || {
-            Arc::new(PidAttr {
-                exit: std::sync::OnceLock::new(),
-                space: None,
-            })
-        };
+    pub(crate) fn pid_attr(&self, task: TaskRef) -> Arc<PidAttr> {
         if task.serial == 0 {
-            return alone();
+            return PidAttr::new(None);
         }
         let space = {
             let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2458,6 +2452,15 @@ impl Processes {
                 .and_then(|pid| entries.get(&pid))
                 .map(|entry| Arc::clone(&entry.space))
         };
+        self.attr_in(task, space)
+    }
+    /// [`Self::pid_attr`] of `task`, which PID namespace `space` numbers and
+    /// which is there, as Linux's `pidfs_register_pid`: for a caller that
+    /// holds a lock, as it does not look at the processes.
+    pub(crate) fn register(&self, task: TaskRef, space: Arc<Namespace>) -> Arc<PidAttr> {
+        self.attr_in(task, Some(space))
+    }
+    fn attr_in(&self, task: TaskRef, space: Option<Arc<Namespace>>) -> Arc<PidAttr> {
         let mut attrs = self
             .pid_attrs
             .lock()
@@ -2468,19 +2471,17 @@ impl Processes {
         // Asked after the namespace was read: the ID still being `task`'s
         // now means it was then too, as a serial is never handed out again.
         if !self.refers(task) {
-            return alone();
+            return PidAttr::new(None);
         }
         attrs.retain(|_, attr| attr.strong_count() > 0);
-        let attr = Arc::new(PidAttr {
-            exit: std::sync::OnceLock::new(),
-            space,
-        });
+        let attr = PidAttr::new(space);
         attrs.insert(task.serial, Arc::downgrade(&attr));
         attr
     }
     /// Keeps the wait status `code` of task `id`, which is reaped, for the
-    /// pidfds of it there are, as Linux's `pidfs_exit` does in
-    /// `release_task`; with none, nothing keeps it.
+    /// pidfds of it and the credentials of AF_UNIX sockets there are, as
+    /// Linux's `pidfs_exit` does in `release_task`; with none, nothing
+    /// keeps it.
     fn keep_exit(&self, id: u32, code: i32) {
         let Some(serial) = self.serials().by_id.get(&id).copied() else {
             return;
@@ -3333,35 +3334,43 @@ pub(crate) struct Described {
 /// What pidfs keeps of a task that pidfds name (Linux's `struct
 /// pidfs_attr`): the wait status it had when it was reaped, and the PID
 /// namespace that numbers it, which `PIDFD_GET_INFO` still asks after.
+#[derive(Debug)]
 pub(crate) struct PidAttr {
     exit: std::sync::OnceLock<i32>,
     space: Option<Arc<Namespace>>,
 }
+impl PidAttr {
+    /// Of a task PID namespace `space` numbers, with no exit yet.
+    fn new(space: Option<Arc<Namespace>>) -> Arc<Self> {
+        Arc::new(Self {
+            exit: std::sync::OnceLock::new(),
+            space,
+        })
+    }
+}
 impl PidFd {
     /// A pidfd of `task` with file flags `flags`.
     fn new(processes: &Arc<Processes>, task: TaskRef, flags: u32) -> Arc<Self> {
+        Self::with(processes, task, flags, processes.pid_attr(task))
+    }
+    fn with(
+        processes: &Arc<Processes>,
+        task: TaskRef,
+        flags: u32,
+        attr: Arc<PidAttr>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             task,
             processes: Arc::clone(processes),
             flags: AtomicU32::new(flags),
-            attr: processes.pid_attr(task),
+            attr,
         })
     }
-    /// A close-on-exec pidfd of process `pid` (`ESRCH` when it is gone,
-    /// `ENOENT` for a thread that does not lead its process), as
-    /// the kernel's `pidfd_prepare` makes for `SCM_PIDFD` and
-    /// `SO_PEERPIDFD`.
-    pub(crate) fn of(processes: &Arc<Processes>, pid: u32) -> Result<Arc<Self>, Errno> {
-        processes.pidfd_target(pid)?;
-        Ok(Self::new(processes, processes.task_ref(pid), 2))
-    }
-    /// A close-on-exec pidfd of the process `task` names, as [`Self::of`]
-    /// (ESRCH once its ID is free, or handed out again).
-    pub(crate) fn of_task(processes: &Arc<Processes>, task: TaskRef) -> Result<Arc<Self>, Errno> {
-        if !processes.refers(task) {
-            return Err(Errno(3));
-        }
-        Self::of(processes, task.id)
+    /// A close-on-exec pidfd of `task`, reaped or not, that gives what
+    /// `attr` kept of it, as an AF_UNIX socket makes one of the credentials
+    /// it took.
+    pub(crate) fn kept(processes: &Arc<Processes>, task: TaskRef, attr: Arc<PidAttr>) -> Arc<Self> {
+        Self::with(processes, task, 2, attr)
     }
     /// A pidfd of the task an event kept, with no check that it is still
     /// there (`pidfd_prepare` with `PIDFD_STALE`), of the thread itself with

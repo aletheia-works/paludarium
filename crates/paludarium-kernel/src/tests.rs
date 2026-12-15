@@ -20913,14 +20913,18 @@ fn create_map(f: &mut Fixture, kind: u32, key: u32, value: u32, entries: u32, fl
 fn bpf_follows_linux_master_where_the_ci_kernel_differs() {
     let mut f = fixture();
     let (hash, array, rdonly_wronly) = (1, 2, 1 << 3 | 1 << 4);
-    // A hash's key and value: E2BIG from KMALLOC_MAX_SIZE less 64, as
-    // master's `htab_map_alloc_check` has it (Linux 7.0 takes 16 more).
-    let limit = (1 << 22) - 64;
-    assert_eq!(
-        create_map(&mut f, hash, 4, limit - 4, 1, 0),
-        errno(Errno(7))
-    );
-    assert!(create_map(&mut f, hash, 4, limit - 5, 1, 0) < 1 << 20);
+    // A hash's key and value: E2BIG from KMALLOC_MAX_SIZE less the 48 bytes
+    // of an LRU hash's element, whatever the type and the key (as in 7.0).
+    let limit = (1 << 22) - 48;
+    for (kind, key) in [(hash, 4), (hash, 12), (9, 4)] {
+        assert_eq!(
+            create_map(&mut f, kind, key, limit - key, 1, 0),
+            errno(Errno(7)),
+            "{kind} {key}"
+        );
+        let fd = create_map(&mut f, kind, key, limit - key - 1, 1, 0);
+        assert!(fd < 1 << 20, "{kind} {key}");
+    }
     // BPF_F_RDONLY with BPF_F_WRONLY is checked after the map is made, as
     // master's `map_create` does (Linux 7.0 checks it before the type).
     assert_eq!(

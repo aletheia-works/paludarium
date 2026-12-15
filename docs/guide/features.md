@@ -7422,14 +7422,14 @@ kernel.
   `prog_tags` gets if asked. Bytes past `attach_btf_id` that are not 0 are
   `E2BIG`, as master and the test machines' kernel check, and a record
   size other than Linux's `EINVAL`; without `CAP_BPF` the lengths and
-  counts of what could be dumped are 0. A map takes the memory the x86-64
-  test machines' kernel, Ubuntu's Linux 7.0, gives it on x86-64: an array
-  its 312-byte header and
+  counts of what could be dumped are 0. A map takes the memory Linux
+  master gives it on x86-64: an array its 312-byte header and
   every value rounded up to 8 bytes (a mappable one each page-aligned), a
-  hash its 896-byte header, 16 bytes a bucket (as many as `max_entries`
+  hash its 832-byte header, 16 bytes a bucket (as many as `max_entries`
   rounded up to a power of two; more than 2^31 entries, or buckets past
-  4 GiB, are `E2BIG`) and its elements, 48 bytes and the key and value
-  each rounded up to 8: every one and a spare a CPU, with 8 bytes a CPU
+  4 GiB, are `E2BIG`) and its elements, 16 bytes (24 with a key longer
+  than 8 bytes, 48 in an LRU hash) and the key and value each rounded up
+  to 8: every one and a spare a CPU, with 8 bytes a CPU
   for it, when preallocated, or those it holds and 8 bytes each with
   `BPF_F_NO_PREALLOC`. A map whose memory is more than the machine's
   (`sysinfo`'s 4 GiB), checked as `vmalloc` checks it, is `ENOMEM`. Its

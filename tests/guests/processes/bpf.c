@@ -40,8 +40,9 @@
 
    The map IDs (BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_FD_BY_ID) are compared by
    what they find, and the memory fdinfo gives a map (memlock), with the
-   ENOMEM of a map larger than any machine, as the CI machines' kernel
-   (Ubuntu's Linux 7.0) counts it.
+   ENOMEM of a map larger than any machine. A hash's memory is compared by
+   how it grows alone: the header and the elements of Linux master, which
+   the emulator counts, are smaller than those of the CI machines' 7.0.
 
    A hash's keys come in an order of its buckets, which a random seed
    picks: they are given sorted. The IDs themselves, which other maps on
@@ -311,6 +312,8 @@ static int case_calls(void) {
     create("hash mmapable", map_attr(TYPE_HASH, 4, 8, 4, 1 << 10));
     create("hash zero seed", map_attr(TYPE_HASH, 4, 8, 4, F_ZERO_SEED));
     create("hash too big", map_attr(TYPE_HASH, 4, 1 << 22, 4, 0));
+    create("hash of 4 MiB less 48", map_attr(TYPE_HASH, 4, (1 << 22) - 52, 1, 0));
+    create("hash of 4 MiB less 49", map_attr(TYPE_HASH, 4, (1 << 22) - 53, 1, 0));
     create("hash", map_attr(TYPE_HASH, 4, 8, 4, 0));
 
     /* The descriptor. */
@@ -726,29 +729,27 @@ static int case_memory(void) {
     array_memory(24, 10, F_MMAPABLE);
     array_memory(4097, 3, F_MMAPABLE);
 
-    /* A hash made as it is filled, by the elements it holds. */
+    /* A hash made as it is filled, by the elements it holds: not how much,
+       as its header and its elements are smaller in master than in 7.0. */
     int hash = make(TYPE_HASH, 4, 8, 4, F_NO_PREALLOC);
-    say("sparse hash empty %llu", memlock(hash));
+    unsigned long long empty = memlock(hash);
     uint64_t value = 1;
-    for (uint32_t key = 0; key < 3; key++) elem(MAP_UPDATE_ELEM, hash, &key, &value, ANY);
-    say("sparse hash of 3 %llu", memlock(hash));
-    uint32_t key = 1;
+    uint32_t key = 0;
+    elem(MAP_UPDATE_ELEM, hash, &key, &value, ANY);
+    unsigned long long each = memlock(hash) - empty;
+    for (key = 1; key < 3; key++) elem(MAP_UPDATE_ELEM, hash, &key, &value, ANY);
+    say("sparse hash of 3 takes 3 of 1 %d", each > 0 && memlock(hash) == empty + 3 * each);
+    key = 1;
     elem(MAP_DELETE_ELEM, hash, &key, NULL, 0);
-    say("sparse hash of 2 %llu", memlock(hash));
-    close(hash);
-    hash = make(TYPE_HASH, 9, 3, 100, F_NO_PREALLOC);
-    say("sparse hash key 9 value 3 %llu", memlock(hash));
+    say("sparse hash of 2 takes 2 %d", memlock(hash) == empty + 2 * each);
     close(hash);
 
-    /* A preallocated one, which counts a spare element a CPU: how sizes
-       differ, and that what it holds does not change it. */
-    int one = make(TYPE_HASH, 4, 8, 1, 0), hundred = make(TYPE_HASH, 4, 8, 100, 0);
+    /* A preallocated one: what it holds does not change it. */
+    int hundred = make(TYPE_HASH, 4, 8, 100, 0);
     unsigned long long before = memlock(hundred);
-    say("hash of 100 less hash of 1 %llu", before - memlock(one));
     key = 5;
     elem(MAP_UPDATE_ELEM, hundred, &key, &value, ANY);
     say("hash filled same %d", memlock(hundred) == before);
-    close(one);
     close(hundred);
 
     /* More than any machine has. */
@@ -757,7 +758,7 @@ static int case_memory(void) {
     create("huge hash", map_attr(TYPE_HASH, 4, 1 << 21, 1 << 20, 0));
     union attr a = map_attr(TYPE_HASH, 4, 1 << 21, 1 << 20, F_NO_PREALLOC);
     long fd = bpf(MAP_CREATE, &a, sizeof a);
-    say("huge sparse hash %s memlock %llu", fd >= 0 ? "fd" : "error", fd >= 0 ? memlock((int)fd) : 0);
+    say("huge sparse hash %s", fd >= 0 ? "fd" : "error");
     if (fd >= 0) close((int)fd);
     create("hash past the buckets", map_attr(TYPE_HASH, 4, 8, (1u << 27) + 1, F_NO_PREALLOC));
     create("hash past 2^31", map_attr(TYPE_HASH, 4, 8, (1u << 31) + 1, F_NO_PREALLOC));
@@ -790,7 +791,7 @@ static int case_lru(void) {
     /* Four entries: a CPU takes one free element at a time, on any machine
        of two CPUs or more. */
     int lru = make(TYPE_LRU_HASH, 4, 8, 4, 0);
-    say("lru memlock %llu", memlock(lru));
+    unsigned long long before = memlock(lru);
     for (uint32_t key = 1; key <= 5; key++) put("add", lru, key, key, ANY);
     keys("lru full", lru);
     put("replace", lru, 2, 20, ANY);
@@ -835,7 +836,7 @@ static int case_lru(void) {
     for (uint32_t i = 0; i < count; i++) printf(" %u", gk[i]);
     putchar('\n');
     keys("lru emptied", lru);
-    say("lru memlock after %llu", memlock(lru));
+    say("lru memlock same after %d", memlock(lru) == before);
     close(lru);
 
     /* Lists for each CPU: one entry is one for each, so this CPU holds just
@@ -1573,12 +1574,12 @@ static int case_maps(void) {
 
     /* Its batches are a hash's. */
     map = outer(TYPE_HASH_OF_MAPS, 4, 8, F_NO_PREALLOC, hash);
-    say("hash of maps no prealloc memlock empty %llu", memlock(map));
+    unsigned long long empty = memlock(map);
     uint32_t hk[3] = {5, 6, 7}, hv[3] = {(uint32_t)hash, (uint32_t)hash2, (uint32_t)hash};
     count = 3;
     r = batch(MAP_UPDATE_BATCH, map, NULL, NULL, hk, hv, &count, 0);
     say("hash of maps update batch %ld count %u", r, count);
-    say("hash of maps no prealloc memlock %llu", memlock(map));
+    say("hash of maps no prealloc memlock grows %d", memlock(map) > empty);
     uint32_t pairs[8][2];
     uint32_t lk[8], lv[8];
     count = 8;

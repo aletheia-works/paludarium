@@ -18,13 +18,12 @@
 //! Linux's default 2 and root may write ([`crate::sysctl::Machine`]).
 //!
 //! The checks and their order follow Linux master, where the x86-64 test
-//! machines' kernel (Ubuntu's Linux 7.0) differs too: a hash's key and
-//! value limit, and where `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused.
-//! Only what the differential tests compare with that kernel keeps its
-//! values until it catches up with master: the memory a map takes
-//! (fdinfo's `memlock`, and the `ENOMEM` of one larger than the machine's
-//! memory), counted with its x86-64 structure sizes; see [`ARRAY_HEADER`]
-//! and [`HASH_HEADER`] for where they part from upstream v7.0 and master.
+//! machines' kernel (Ubuntu's Linux 7.0) differs too: where
+//! `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused, and the memory a map
+//! takes (fdinfo's `memlock`, and the `ENOMEM` of one larger than the
+//! machine's memory), counted with master's x86-64 structure sizes: see
+//! [`HASH_HEADER`] and [`HASH_ELEMENT`] for those 7.0 has otherwise, which
+//! the unit tests alone check.
 //!
 //! `BPF_PROG_LOAD` loads socket filters, which its verifier checks
 //! ([`crate::bpf_prog`], [`crate::bpf_verifier`]). A command Linux has that is not here
@@ -737,11 +736,9 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
             if max_entries == 0 || key_size == 0 || value_size == 0 {
                 return Err(Errno::EINVAL);
             }
-            // KMALLOC_MAX_SIZE, 4 MiB with SLUB on x86-64, less the LRU
-            // element's header (64 bytes), as Linux master has it; the test
-            // machines' Linux 7.0 takes 16 bytes more (less 48, the size of
-            // its `struct htab_elem`).
-            if u64::from(key_size) + u64::from(value_size) >= (1 << 22) - 64 {
+            // KMALLOC_MAX_SIZE, 4 MiB with SLUB on x86-64, less the largest
+            // element's header, an LRU hash's, whatever the type.
+            if u64::from(key_size) + u64::from(value_size) >= (1 << 22) - LRU_ELEMENT {
                 return Err(E2BIG);
             }
         }
@@ -1042,29 +1039,29 @@ fn update_value(
     map.hold(key, inner, flags)
 }
 
-/// `sizeof(struct bpf_array)` before the values on x86-64, 312 bytes on the
-/// test machines' kernel: its `struct bpf_map` ([`MAP_SIZE`], whose note
-/// says which kernel it follows, and why Ubuntu's `excl` makes it 8 bytes
-/// more than upstream's), `elem_size`, `index_mask` and `aux`. Upstream
-/// v7.0 and its stable releases have 304. Linux master has 312 as well, by
-/// another field: `unsigned long user` (a04286f6d828, "bpf: Recognize
-/// pointers to functions in read-only maps", in 7.4-rc1).
+/// `sizeof(struct bpf_array)` before the values on x86-64, 312 bytes in
+/// Linux master: its `struct bpf_map` ([`MAP_SIZE`]), `elem_size`,
+/// `index_mask` and `aux`. The test machines' kernel has 312 as well:
+/// master's `struct bpf_map` is 8 bytes larger than upstream v7.0's by
+/// `unsigned long user` (a04286f6d828), and Ubuntu's by its `excl`.
 const ARRAY_HEADER: u64 = MAP_SIZE + 16;
-/// `sizeof(struct bpf_htab)`, `sizeof(struct htab_elem)` before the key,
-/// and `sizeof(struct bucket)` on x86-64, as Linux 7.0 has them (the test
-/// machines' 8 more bytes of `struct bpf_map`, [`MAP_SIZE`], vanish in
-/// `bpf_htab`'s 64-byte alignment). Linux master's differ: its `bpf_htab`
-/// is 832 bytes without the per-CPU counter (1cd28b5354ab) and its
-/// elements smaller (26c9dc906692, 0d0421c96f67), so these stay the test
-/// machines'. It stays a number checked against that kernel, not one
-/// worked out from [`MAP_SIZE`], so a change there stops the build until
-/// it is checked again.
-const HASH_HEADER: u64 = 896;
+/// `sizeof(struct bpf_htab)` on x86-64, as Linux master has it since
+/// 1cd28b5354ab, without the per-CPU counter (7.0's is 896). It is a number
+/// measured with this [`MAP_SIZE`], not one worked out from it, so a change
+/// there stops the build until it is measured again.
+const HASH_HEADER: u64 = 832;
 const _: () = assert!(
     MAP_SIZE == 296,
     "HASH_HEADER was checked with this MAP_SIZE: check sizeof(struct bpf_htab) again"
 );
-const HASH_ELEMENT: u64 = 48;
+/// What an element has before its key on x86-64, as Linux master has it: its
+/// links alone, with its hash too if the key is longer than a word, and an
+/// LRU hash's with its node of the lists as well (26c9dc906692,
+/// 0d0421c96f67). 7.0 gives every element the last.
+const HASH_ELEMENT: u64 = 16;
+const HASHED_ELEMENT: u64 = 24;
+const LRU_ELEMENT: u64 = 48;
+/// `sizeof(struct bucket)`.
 const BUCKET: u64 = 16;
 /// `sizeof(struct llist_node)` and `sizeof(struct htab_elem *)`.
 const POINTER: u64 = 8;
@@ -1115,9 +1112,14 @@ fn buckets(max_entries: u32) -> u64 {
     u64::from(max_entries).next_power_of_two()
 }
 
-/// `htab->elem_size`.
-fn hash_element(key_size: u32, value_size: u32) -> u64 {
-    HASH_ELEMENT + round8(key_size) + round8(value_size)
+/// The room an element of a hash of type `kind` takes.
+fn hash_element(kind: u32, key_size: u32, value_size: u32) -> u64 {
+    let header = match kind {
+        TYPE_LRU_HASH => LRU_ELEMENT,
+        _ if key_size > 8 => HASHED_ELEMENT,
+        _ => HASH_ELEMENT,
+    };
+    header + round8(key_size) + round8(value_size)
 }
 
 /// An array's header and values, as `array_map_alloc` sizes them and
@@ -1181,7 +1183,7 @@ fn allocate(
         } else {
             cpus
         };
-        area(hash_element(key_size, value_size) * (u64::from(max_entries) + spares))?;
+        area(hash_element(kind, key_size, value_size) * (u64::from(max_entries) + spares))?;
     }
     Ok(())
 }
@@ -1693,7 +1695,7 @@ impl Map {
             let node = LPM_NODE + u64::from(self.key_size) - bpf_trie::PREFIX as u64;
             return (node + u64::from(self.value_size)) * self.len() as u64;
         }
-        let element = hash_element(self.key_size, self.value_size);
+        let element = hash_element(self.kind, self.key_size, self.value_size);
         let table = HASH_HEADER + BUCKET * buckets(self.max_entries);
         if self.kind == TYPE_LRU_HASH {
             table + element * u64::from(self.max_entries)
@@ -3261,19 +3263,30 @@ mod tests {
     }
 
     #[test]
-    fn memory_is_what_linux_7_0_counts_on_x86_64() {
+    fn memory_is_what_linux_counts_on_x86_64() {
         let ids = Arc::default();
         let array = |entries, value, flags| shaped(TYPE_ARRAY, entries, value, flags, &ids, 1);
         assert_eq!(array(1, 8, 0).memory(), 320);
         assert_eq!(array(10, 3, 0).memory(), 312 + 80);
         assert_eq!(array(10, 24, flag::MMAPABLE).memory(), 8192);
         let hash = |entries, flags| shaped(TYPE_HASH, entries, 8, flags, &ids, 1);
-        // 3 entries take 4 buckets; elements are 48 + 8 + 8 bytes.
-        assert_eq!(hash(3, 0).memory(), 896 + 64 + 64 * 5 + 16);
+        // 3 entries take 4 buckets; elements are 16 + 8 + 8 bytes. The
+        // differential tests do not compare a hash's: 7.0 has a header of
+        // 896 bytes and elements of 48 + 8 + 8.
+        assert_eq!(hash(3, 0).memory(), 832 + 64 + 32 * 5 + 16);
         let sparse = hash(3, flag::NO_PREALLOC);
-        assert_eq!(sparse.memory(), 896 + 64);
+        assert_eq!(sparse.memory(), 832 + 64);
         sparse.set(&1u32.to_le_bytes(), vec![0; 8], 0).unwrap();
-        assert_eq!(sparse.memory(), 896 + 64 + 72);
+        assert_eq!(sparse.memory(), 832 + 64 + 40);
+        sparse.set(&2u32.to_le_bytes(), vec![0; 8], 0).unwrap();
+        assert_eq!(sparse.memory(), 832 + 64 + 2 * 40);
+        sparse.remove(&1u32.to_le_bytes()).unwrap();
+        assert_eq!(sparse.memory(), 832 + 64 + 40);
+        // A key longer than a word has its hash beside it.
+        assert_eq!(hash_element(TYPE_HASH, 8, 3), 16 + 8 + 8);
+        assert_eq!(hash_element(TYPE_HASH, 9, 3), 24 + 16 + 8);
+        assert_eq!(hash_element(TYPE_LRU_HASH, 4, 3), 48 + 8 + 8);
+        assert_eq!(hash_element(TYPE_LRU_HASH, 9, 3), 48 + 16 + 8);
     }
 
     #[test]
@@ -3625,7 +3638,7 @@ mod tests {
     fn an_lru_hash_counts_its_elements_without_spares() {
         let ids = Arc::default();
         let m = shaped(TYPE_LRU_HASH, 3, 8, 0, &ids, 1);
-        assert_eq!(m.memory(), 896 + 64 + 64 * 3);
+        assert_eq!(m.memory(), 832 + 64 + 64 * 3);
         assert_eq!(allocate(TYPE_LRU_HASH, 8, 4, 3, 0, true, 2), Ok(()));
         assert_eq!(
             allocate(TYPE_LRU_HASH, 1 << 21, 4, 1 << 20, 0, true, 2),

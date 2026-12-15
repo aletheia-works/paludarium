@@ -1031,20 +1031,19 @@ still follow 7.0 and are moving to master
   elements come, as Linux counts it, but Linux also fills a cache of
   nodes for each CPU when it makes one, so a trie with a value of
   megabytes may be `ENOMEM` there and is not here. A map's
-  memory follows the structure sizes of the test machines' kernel,
-  Ubuntu's Linux 7.0, not upstream Linux's: its `struct bpf_map` carries
-  the `u32 excl` that Ubuntu took from Linux 7.2 (0fb6c9ed6493, removed in
-  7.3), so an array's header is 312 bytes where upstream v7.0's is 304.
-  Linux master's array header is 312 bytes too, through another field,
-  but its hash header (832 bytes) and elements are smaller than the 896
-  and 48 bytes here. The elements are not taken from
+  memory follows Linux master's structure sizes. The test machines' Linux
+  7.0 gives a hash more: a header of 896 bytes where master has 832
+  (1cd28b5354ab), and 48 bytes for every element besides its key and value
+  where master has 16, or 24 with a key longer than 8 bytes
+  (26c9dc906692, 0d0421c96f67; an LRU hash's has 48 in both). So the unit
+  tests alone check how much a hash takes, and the differential tests how
+  it grows. The elements are not taken from
   the machine until they are written: no memory cgroup is charged, and
   only a map larger than the machine's 4 GiB is `ENOMEM`, where Linux may
   also run out of the memory it really has. A preallocated hash counts a
   spare element for each CPU of the host, where Linux counts the possible
   CPUs, which may be more. The checks follow Linux master where the test
-  machines' Linux 7.0 differs: a hash whose key and value take 4 MiB less
-  64 bytes or more is `E2BIG` (7.0 takes up to 4 MiB less 48), and
+  machines' Linux 7.0 differs:
   `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused once the map is made (7.0
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they

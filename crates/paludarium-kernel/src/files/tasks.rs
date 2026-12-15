@@ -1947,8 +1947,9 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
     }
 }
 /// The namespace a link of the task's `ns` names; none once it has ended,
-/// as Linux's task then has no `nsproxy`, and none for `pid_for_children`
-/// while that PID namespace has no init yet (`pidns_for_children_get`). A
+/// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID
+/// namespace with no init yet too (since Linux's a3bdc23ba8ea; 7.0 gives
+/// none then). A
 /// task keeps its PID and user ones until it is reaped, a zombie and a
 /// leader that ended before its other threads too, which Linux's
 /// `pidns_get` and `userns_get` take from its PID and credentials rather
@@ -1960,9 +1961,6 @@ pub(super) fn namespace(
     use crate::namespaces::Entry;
     let kept = matches!(entry, Entry::Pid | Entry::User) || task.holds();
     kept.then(|| task.view.group.namespaces(task.tid).entry(entry).clone())
-        .filter(|namespace| {
-            entry != crate::namespaces::Entry::PidForChildren || namespace.init().is_some()
-        })
 }
 
 /// The namespace `entry` of task `id`, which a pidfd names, as Linux's

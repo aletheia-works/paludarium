@@ -4361,8 +4361,13 @@ impl Kernel {
         // credentials it gave.
         let own = self.group.namespaces(thread.tid);
         let msgqueue = self.processes.soft_limit(self.process.pid, 12);
-        let credentials =
-            crate::namespaces::user_for(&own, &thread.state.credentials, flags, msgqueue)?;
+        let credentials = crate::namespaces::user_for(
+            &own,
+            &thread.state.credentials,
+            flags,
+            msgqueue,
+            self.files.chrooted(),
+        )?;
         crate::namespaces::check(flags, credentials.administers_own())?;
         let mut mounts = None;
         if flags & NAMESPACES != 0 {
@@ -4512,10 +4517,13 @@ impl Kernel {
     /// flag). Each is checked in Linux's order (`validate_nsset`) before
     /// any is entered: a user namespace must not be the thread's own, nor be
     /// entered by a thread sharing its memory or working directory
-    /// (`EINVAL`), and needs CAP_SYS_ADMIN in it (`EPERM`), which then gives
+    /// (`EINVAL`), nor by a chrooted one without CAP_SYS_CHROOT in its own
+    /// (`EPERM`, since Linux's 2f5b01184af4; 7.0 lets it), and needs
+    /// CAP_SYS_ADMIN in it (`EPERM`), which then gives
     /// the thread every capability there, for the checks after it; a mount
     /// namespace needs CAP_SYS_ADMIN and CAP_SYS_CHROOT, and a working
-    /// directory no other thread shares when it is all that is entered; a
+    /// directory no other thread shares (with other kinds too since Linux's
+    /// 948e604aca8a; 7.0 then looks at a copy of it); a
     /// time namespace a thread alone in its memory (`EUSERS`); every one
     /// CAP_SYS_ADMIN over it, in the user namespace that owns it, and in
     /// the thread's own (`EPERM`); a PID namespace is the thread's own or
@@ -4610,7 +4618,9 @@ impl Kernel {
                     {
                         return Err(Errno::EINVAL);
                     }
-                    if !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, &target) {
+                    if self.files.chrooted() && !credentials.may_chroot()
+                        || !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, &target)
+                    {
                         return Err(Errno::EPERM);
                     }
                     credentials =
@@ -4619,10 +4629,7 @@ impl Kernel {
                 Kind::Mnt if !admin || credentials.effective & CAP_SYS_CHROOT == 0 => {
                     return Err(Errno::EPERM);
                 }
-                // With more than the mount namespace, Linux enters it with
-                // a copy of the working directory, which it then gives the
-                // shared one.
-                Kind::Mnt if flags == ns::CLONE_NEWNS && self.files.shares_fs() => {
+                Kind::Mnt if self.files.shares_fs() => {
                     return Err(Errno::EINVAL);
                 }
                 Kind::Time
@@ -4790,8 +4797,13 @@ impl Kernel {
         // copy_creds first, whose new user namespace the others are in.
         let own = self.group.namespaces(parent.tid);
         let msgqueue = self.processes.soft_limit(self.process.pid, 12);
-        let credentials =
-            crate::namespaces::user_for(&own, &parent.state.credentials, namespaces, msgqueue)?;
+        let credentials = crate::namespaces::user_for(
+            &own,
+            &parent.state.credentials,
+            namespaces,
+            msgqueue,
+            self.files.chrooted(),
+        )?;
         // copy_files, before copy_mm: a copy of the table fails when
         // `fs.nr_open` no longer lets one hold its numbers (`EMFILE`).
         let mut files = self

@@ -253,7 +253,8 @@ impl Credentials {
     /// The credentials a thread takes in user namespace `user`, which it
     /// made or entered (`set_cred_user_ns`): every capability there,
     /// permitted, effective and bounding, none inheritable or ambient, and
-    /// no securebits.
+    /// of the securebits only those of exec's checks with their locks, which
+    /// restrict the thread (since Linux's bf5ba73c9bdd; 7.0 keeps none).
     pub(crate) fn in_user_namespace(&self, user: crate::users::UserNs) -> Self {
         Self {
             user,
@@ -262,7 +263,8 @@ impl Credentials {
             inheritable: 0,
             bounding: ALL_CAPABILITIES,
             ambient: 0,
-            securebits: 0,
+            securebits: self.securebits
+                & (SECURE_ALL_UNPRIVILEGED | SECURE_ALL_UNPRIVILEGED << 1) as u32,
             ..self.clone()
         }
     }
@@ -1949,12 +1951,12 @@ mod credentials_tests {
     }
 
     #[test]
-    fn a_new_user_namespace_starts_with_full_sets_and_no_securebits() {
+    fn a_new_user_namespace_starts_with_full_sets_and_only_exec_s_securebits() {
         let c = Credentials {
             bounding: 0x1,
             ambient: 0x1,
             inheritable: 0x1,
-            securebits: 0x31,
+            securebits: 0xf31,
             ..Credentials::default()
         };
         let new = c.in_user_namespace(crate::users::UserNs::default());
@@ -1973,7 +1975,7 @@ mod credentials_tests {
                 0,
                 ALL_CAPABILITIES,
                 0,
-                0
+                0xf00
             )
         );
     }

@@ -3736,10 +3736,11 @@ kernel.
   kind or 0 for `nstype`), or the namespaces of a pidfd's process that
   `nstype` names, with Linux's checks in Linux's order: a user namespace
   must not be the thread's own, nor be entered by a thread that shares its
-  memory or working directory (`EINVAL`), and needs `CAP_SYS_ADMIN` in it,
+  memory or working directory (`EINVAL`), nor by a chrooted one without
+  `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
   which then gives the thread every capability there; a time namespace
-  needs the thread alone in its memory (`EUSERS`), a mount namespace
-  entered by itself a working directory no other thread shares (`EINVAL`)
+  needs the thread alone in its memory (`EUSERS`), a mount namespace,
+  entered by itself or with others, a working directory no other thread shares (`EINVAL`)
   and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in the user namespace
   that owns it and in the thread's own (`EPERM`), and a PID namespace must
   be the thread's own or one nested in it (`EINVAL`). Entering a mount namespace moves the working
@@ -3750,8 +3751,10 @@ kernel.
 
 - A new user namespace, as Linux's `create_user_ns` makes it, is nested
   in the thread's and owned by its effective user (`EPERM` when that user
-  or group has no ID in it, `ENOSPC` past 32 levels); the thread has every
-  capability in it, and in the namespaces made with it, which it owns.
+  or group has no ID in it or the thread is chrooted, `ENOSPC` past 32 levels); the thread has every
+  capability in it, and in the namespaces made with it, which it owns. Of
+  its securebits the thread keeps only `SECBIT_EXEC_RESTRICT_FILE`,
+  `SECBIT_EXEC_DENY_INTERACTIVE` and their locks, also when it enters one.
   The kernel keeps IDs as the first user namespace has them; a system call
   takes and gives them as the caller's namespace maps them, and an ID it
   does not map shows as 65534 (`overflowuid`) and is `EINVAL` given: the
@@ -3774,7 +3777,8 @@ kernel.
   namespace, the lower IDs as the reader's namespace has them (its parent's
   for its own), and take one write of up to 340 lines of three numbers, in
   Linux's order and with its checks (`proc_uid_map_write`, `map_write`,
-  `new_idmap_permitted`), with the credentials the file was opened with
+  `new_idmap_permitted`; a number is of 32 bits, with one `+` before it or
+  none, else `EINVAL`), with the credentials the file was opened with
   (`file->f_cred`): opened in the namespace or its parent with
   `CAP_SYS_ADMIN` in it, its owner may map its own effective ID alone (a
   group only once `setgroups` is denied), and anything else needs
@@ -3790,7 +3794,8 @@ kernel.
 
 - A new PID namespace, as Linux's, is the one the thread's children are
   numbered in; the thread stays in its own, and its `pid_for_children` link
-  is `ENOENT` until the first child, the namespace's init, numbered 1. A
+  opens it, before its first process too. That process, the first child of
+  any thread whose children it numbers, is its init, numbered 1. A
   second `CLONE_NEWPID` while the children have a new one is `EINVAL`, and so
   is a thread then, which would be numbered apart from its process; a
   namespace more than Linux's 32 levels below the first is

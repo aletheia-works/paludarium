@@ -3259,7 +3259,14 @@ mod namespaces {
             syscall(&mut k, &mut t, &m, 308, [fd, 0, 0, 0, 0, 0]),
             einval()
         );
+        // With another kind too, by a pidfd, as since Linux's 948e604aca8a
+        // (7.0 enters both).
+        let pidfd = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
+        let both = [pidfd, NEWNS | NEWUTS, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 308, both), einval());
         drop(shared);
+        assert_eq!(syscall(&mut k, &mut t, &m, 308, both), 0);
         assert_eq!(syscall(&mut k, &mut t, &m, 308, [fd, 0, 0, 0, 0, 0]), 0);
         assert_eq!(syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]), 2);
         let mut cwd = [0; 2];
@@ -7992,11 +7999,13 @@ mod pid_namespaces {
         let (mut k, mut t, m) = setup();
         assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
         // The caller stays where it is; its children take one with no
-        // process yet, which its link does not lead to.
+        // process yet, which its link leads to since Linux's a3bdc23ba8ea
+        // (7.0: ENOENT).
         assert_eq!(syscall(&mut k, &mut t, &m, 39, [0; 6]), 1);
-        assert_eq!(
-            link(&mut k, &mut t, &m, "/proc/self/ns/pid_for_children"),
-            Err(e(Errno::ENOENT))
+        let empty = link(&mut k, &mut t, &m, "/proc/self/ns/pid_for_children").unwrap();
+        assert_ne!(
+            link(&mut k, &mut t, &m, "/proc/self/ns/pid").unwrap(),
+            empty
         );
         // Only one new namespace for children at a time.
         assert_eq!(
@@ -8017,6 +8026,7 @@ mod pid_namespaces {
             assert_eq!(syscall(&mut i, &mut it, &im, call, [0; 6]), value, "{call}");
         }
         let children = link(&mut k, &mut t, &m, "/proc/self/ns/pid_for_children").unwrap();
+        assert_eq!(children, empty);
         assert_eq!(
             link(&mut i, &mut it, &im, "/proc/self/ns/pid"),
             Ok(children.clone())
@@ -8051,6 +8061,29 @@ mod pid_namespaces {
             2
         );
         assert_eq!(im.read_u64(GuestAddr(DATA + 64)).unwrap() as u32, 4 << 8);
+    }
+    /// A PID namespace with no init yet is opened by `pid_for_children`, and
+    /// the first child of any process that enters it is its init (Linux's
+    /// a3bdc23ba8ea).
+    #[test]
+    fn another_process_makes_the_init_of_a_namespace_it_enters() {
+        let (mut k, mut t, m) = setup();
+        let ((mut c, mut ct, cm), number) = spawn(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        cm.write(GuestAddr(DATA), b"/proc/1/ns/pid_for_children\0")
+            .unwrap();
+        let fd = syscall(&mut c, &mut ct, &cm, 2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{}", fd as i64);
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 308, [fd, NEWPID, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 39, [0; 6]), number);
+        let ((mut i, mut it, im), _) = spawn(&mut c, &mut ct, &cm);
+        assert_eq!(syscall(&mut i, &mut it, &im, 39, [0; 6]), 1);
+        // The maker's next child is the second.
+        let ((mut n, mut nt, nm), _) = spawn(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut n, &mut nt, &nm, 39, [0; 6]), 2);
     }
     #[test]
     fn a_clone_with_a_new_namespace_starts_it() {
@@ -8372,7 +8405,8 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let first = Namespaces::default();
-        let owner = crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX).unwrap();
+        let owner =
+            crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX, false).unwrap();
         let space = first
             .for_child(CLONE_NEWPID, false, &owner.user.0)
             .unwrap()
@@ -8689,6 +8723,40 @@ mod user_namespaces {
         // fails once root has given up its capabilities.
         assert_eq!(syscall(&mut k, &mut t, &m, 105, [1000, 0, 0, 0, 0, 0]), 0);
         assert_eq!(write(&mut k, &mut t, fds[1]), e(Errno::EPERM));
+    }
+    /// A thread whose root `chroot` moved makes no user namespace
+    /// (`create_user_ns`: `EPERM`, privileged or not), and enters one only
+    /// with `CAP_SYS_CHROOT` in its own (`userns_install`, since Linux's
+    /// 2f5b01184af4; 7.0 lets it).
+    #[test]
+    fn a_chrooted_thread_makes_no_user_namespace_and_enters_one_only_with_the_capability() {
+        let (mut k, mut t, m) = user();
+        let pid = syscall(&mut k, &mut t, &m, 56, [NEWUSER | 17, 0, 0, 0, 0, 0]);
+        assert!(pid < 1 << 20);
+        let (_c, _ct) = k.take_child().unwrap();
+        path(&m, DATA, &format!("/proc/{pid}/ns/user"));
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{}", fd as i64);
+        let owner = t.state.credentials.clone();
+        t.state.credentials = crate::credentials::Credentials::default();
+        path(&m, DATA, "/jail");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 83, [DATA, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 161, [DATA, 0, 0, 0, 0, 0]), 0);
+        let make = [NEWUSER, 0, 0, 0, 0, 0];
+        let enter = [fd, NEWUSER, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, make), e(Errno::EPERM));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 56, [NEWUSER | 17, 0, 0, 0, 0, 0]),
+            e(Errno::EPERM)
+        );
+        let root = std::mem::replace(&mut t.state.credentials, owner);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, make), e(Errno::EPERM));
+        assert_eq!(syscall(&mut k, &mut t, &m, 308, enter), e(Errno::EPERM));
+        t.state.credentials = root;
+        assert_eq!(syscall(&mut k, &mut t, &m, 308, enter), 0);
     }
     #[test]
     fn another_user_namespace_sees_through_its_own() {

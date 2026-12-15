@@ -62,17 +62,23 @@ pub(crate) fn check(flags: u64, administers: bool) -> Result<(), Errno> {
 /// `CLONE_NEWUSER`, in a new user namespace in its own, which it owns and
 /// has every capability in (Linux's `create_user_ns` and
 /// `set_cred_user_ns`), which keeps the thread's `RLIMIT_MSGQUEUE` soft
-/// limit `msgqueue` as the most its users' message queues may charge.
+/// limit `msgqueue` as the most its users' message queues may charge. A
+/// thread whose root `chroot` moved (`chrooted`) may not make one, as its
+/// `CAP_SYS_CHROOT` there would let it out (`EPERM`).
 pub(crate) fn user_for(
     namespaces: &Namespaces,
     creds: &crate::credentials::Credentials,
     flags: u64,
     msgqueue: u64,
+    chrooted: bool,
 ) -> Result<crate::credentials::Credentials, Errno> {
     if flags & CLONE_NEWUSER == 0 {
         return Ok(creds.clone());
     }
     let user = Namespace::new_user(&creds.user.0, namespaces.next_inode(), creds, msgqueue)?;
+    if chrooted {
+        return Err(Errno::EPERM);
+    }
     Ok(creds.in_user_namespace(crate::users::UserNs(user)))
 }
 /// `__NEW_UTS_LEN`: the longest host or domain name.

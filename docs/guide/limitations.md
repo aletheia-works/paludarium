@@ -2011,6 +2011,18 @@ still follow 7.0 and are moving to master
   directory collide as on Linux. A file a
   descriptor does not hold (a program exec runs) is opened again by the path
   it had, which fails once it is gone.
+- **Namespaces, where Linux 7.0 differs**: paludarium follows Linux master,
+  and the CI runners' Linux 7.0 has none of these changes. A chrooted
+  thread enters a user namespace only with `CAP_SYS_CHROOT` in its own
+  (2f5b01184af4); the securebits of exec's checks and their locks stay in a
+  new or entered one (bf5ba73c9bdd, 7.0 clears them); a number in
+  `uid_map`, `gid_map` or `projid_map` past 32 bits is `EINVAL`, and one
+  `+` may come before it (09a71b58a25d, 7.0 cuts the number and refuses the
+  `+`); `setns` with a pidfd into a mount namespace and others is `EINVAL`
+  for a thread that shares its working directory (948e604aca8a, 7.0 enters
+  them); and `pid_for_children` opens a PID namespace that has no process
+  yet (a3bdc23ba8ea, 7.0 gives `ENOENT`). The differential tests do not
+  compare these; unit tests cover them.
 - **Namespaces**: a user namespace has no
   `user.max_*` limits, and the `/proc` files
   of a process that is not dumpable belong to root of the first namespace,

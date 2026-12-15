@@ -23427,7 +23427,7 @@ static const char *const pdn_kinds[] = {
 static int pdn_pidfd(pid_t pid, unsigned flags) { return syscall(434 /* pidfd_open */, pid, flags); }
 static long pdn_call(int fd, unsigned request, long arg) { return nf_call(fd, request, (void *)arg); }
 /* The errno of request `nr`, or whether the namespace it opened is the one
-   of `who`'s link, close-on-exec and for reading. */
+   of `who`'s link (not shown for NULL), close-on-exec and for reading. */
 static void pdn_opens(int pidfd, unsigned nr, const char *who) {
     const char *kind = pdn_kinds[nr - 1];
     long got = pdn_call(pidfd, 0xff00 | nr, 0);
@@ -23435,11 +23435,13 @@ static void pdn_opens(int pidfd, unsigned nr, const char *who) {
         printf(" %s=%ld", kind, got);
         return;
     }
-    int want = ns_open(who, kind), own = ns_open("self", kind);
+    int want = who ? ns_open(who, kind) : -1, own = ns_open("self", kind);
     int cloexec = fcntl(got, F_GETFD), mode = fcntl(got, F_GETFL) & O_ACCMODE;
     unsigned long long inode = nf_inode(got), by_link = want < 0 ? 0 : nf_inode(want);
     int is_own = inode == nf_inode(own);
-    printf(" %s=same:%d,own:%d,cloexec:%d,mode:%d", kind, inode == by_link, is_own, cloexec, mode);
+    printf(" %s=", kind);
+    if (who) printf("same:%d,", inode == by_link);
+    printf("own:%d,cloexec:%d,mode:%d", is_own, cloexec, mode);
     close(got);
     close(want);
     close(own);
@@ -23610,10 +23612,11 @@ static int pidfd_namespaces_case(void) {
     snprintf(who, sizeof who, "%d", child);
     if (read(ready[0], &byte, 1) != 1) return 81;
     pdn_all("made", pidfd, who);
-    /* Before its first child, the link of pid_for_children leads nowhere. */
+    /* Before its first child, the link of pid_for_children leads to it in
+       Linux master and nowhere in 7.0, so a unit test has that one. */
     if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 82;
     printf("children");
-    pdn_opens(pidfd, 6, who);
+    pdn_opens(pidfd, 6, NULL);
     pdn_opens(pidfd, 7, who);
     pdn_opens(pidfd, 8, who);
     if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 83;
@@ -45446,19 +45449,16 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         result("cloned", reaped(cloned));
-        /* A child makes one for its children, which has no process, nor a
-           link, until the first of them, its init. */
+        /* A child makes one for its children, which has no process until the
+           first of them, its init. Its link before then, which Linux master
+           gives and 7.0 does not, is a unit test's. */
         fflush(stdout);
         pid_t maker = child();
         if (maker == 0) {
-            char buf[64];
             int outer = ns_open("self", "pid");
             errno = 0;
             long made = syscall(SYS_unshare, CLONE_NEWPID);
             printf("maker: unshare=%ld errno=%d", made, errno);
-            errno = 0;
-            ns_link("self", "pid_for_children", buf, sizeof buf);
-            printf(" link=%d errno=%d", buf[0] != 0, errno);
             errno = 0;
             long again = syscall(SYS_unshare, CLONE_NEWPID);
             printf(" again=%ld errno=%d", again, errno);
@@ -45683,18 +45683,17 @@ int main(int argc, char **argv) {
         }
         result("follower", reaped(follower));
         /* A time namespace needs the thread alone (EUSERS); a mount
-           namespace a working directory it alone has, unless more than the
-           mount namespace is entered. */
+           namespace a working directory it alone has. With more than the
+           mount namespace, Linux master refuses it too and 7.0 does not: a
+           unit test has that. */
         fflush(stdout);
         pid_t threaded = child();
         if (threaded == 0) {
             int time = ns_open(who, "time_for_children"), mnt = ns_open(who, "mnt");
-            int pidfd = syscall(SYS_pidfd_open, first, 0);
             pthread_t thread;
             pthread_create(&thread, NULL, ns_spinner, NULL);
             long timed_in = ns_setns(time, 0), mnt_in = ns_setns(mnt, 0);
-            long more = ns_setns(pidfd, CLONE_NEWNS | CLONE_NEWUTS);
-            printf("threaded: time=%ld mnt=%ld more=%ld", timed_in, mnt_in, more);
+            printf("threaded: time=%ld mnt=%ld", timed_in, mnt_in);
             printf(" same-mnt=%d\n", ns_same("self", "mnt", who, "mnt"));
             __atomic_store_n(&ns_spin_go, 1, __ATOMIC_SEQ_CST);
             pthread_join(thread, NULL);

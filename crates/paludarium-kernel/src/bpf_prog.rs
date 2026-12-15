@@ -610,15 +610,22 @@ fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
     Ok(())
 }
 
-/// A program's tag: the first 8 bytes of the SHA-256 of its instructions,
-/// 8 bytes each as the program gave them, except that no map's descriptor
+/// A program's tag: the first 8 bytes of its [`digest`].
+fn tag(insns: &[Insn]) -> [u8; 8] {
+    let mut out = [0; 8];
+    out.copy_from_slice(&digest(insns)[..8]);
+    out
+}
+
+/// A program's hash, which a map's `excl_prog_hash` names: the SHA-256 of
+/// its instructions, 8 bytes each as the program gave them, except that no map's descriptor
 /// counts. A 16-byte load of a map (`BPF_LD | BPF_IMM | BPF_DW` whose
 /// source is 1, a map's descriptor, or 2, a value in one) counts with its
 /// immediate as 0, and so does the instruction after it when that is a
 /// bare second half (its fields all 0 but the immediate). The slot after
 /// such a load is its second half whatever it holds, so it never counts
 /// as a map load itself.
-fn tag(insns: &[Insn]) -> [u8; 8] {
+pub(crate) fn digest(insns: &[Insn]) -> [u8; 32] {
     let map_load = |insn: &Insn| insn.code == 0x18 && matches!(insn.src, 1 | 2);
     let bare = |insn: &Insn| (insn.code, insn.dst, insn.src, insn.off) == (0, 0, 0, 0);
     let mut counted = insns.to_vec();
@@ -644,9 +651,7 @@ fn tag(insns: &[Insn]) -> [u8; 8] {
             [insn.code, insn.src << 4 | insn.dst, o0, o1, i0, i1, i2, i3]
         })
         .collect();
-    let mut out = [0; 8];
-    out.copy_from_slice(&sha256(&bytes)[..8]);
-    out
+    sha256(&bytes)
 }
 
 /// SHA-256 (FIPS 180-4).

@@ -389,9 +389,9 @@ pub(crate) struct Map {
     /// freeze waits for none of; its lock is Linux's `freeze_mutex`, under
     /// which a freeze and a mapping that writes see each other.
     writable_mappings: Mutex<u64>,
-    /// Made with `excl_prog_hash`: only the program of that hash may use
-    /// it, so it is no map's inner map (`excl_prog_sha`).
-    exclusive: bool,
+    /// The `excl_prog_hash` it was made with, if any (`excl_prog_sha`): only
+    /// the program of that SHA-256 may use it, and it is no map's inner map.
+    exclusive: Option<[u8; 32]>,
     /// `bypass_spec_v1`, which an array has from a creator with
     /// `CAP_PERFMON`: a program's lookup in it has no index mask.
     bypass_spec: bool,
@@ -859,7 +859,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         // No file is BTF.
         return Err(not_an_object(c, btf_fd));
     }
-    if excl_hash != 0 {
+    let exclusive = if excl_hash != 0 {
         if excl_hash_size != 32 {
             return Err(Errno::EINVAL);
         }
@@ -867,9 +867,12 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         c.mem
             .read(GuestAddr(excl_hash), &mut hash)
             .map_err(|_| Errno::EFAULT)?;
+        Some(hash)
     } else if excl_hash_size != 0 {
         return Err(Errno::EINVAL);
-    }
+    } else {
+        None
+    };
     // As Linux master's `map_create`, once the map is made; the test
     // machines' Linux 7.0 refuses both flags before the NUMA node and the
     // type.
@@ -891,7 +894,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         cpus,
         frozen: AtomicBool::new(false),
         writable_mappings: Mutex::new(0),
-        exclusive: excl_hash != 0,
+        exclusive,
         bypass_spec: bypass_spec && matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS),
         inner,
         elements: Mutex::new(if kind == TYPE_BLOOM_FILTER {
@@ -988,7 +991,7 @@ fn template(c: &Context<'_>, fd: u32) -> Result<Template, Errno> {
     if map.inner.is_some() {
         return Err(Errno::EINVAL);
     }
-    if map.exclusive {
+    if map.exclusive.is_some() {
         return Err(ENOTSUPP);
     }
     Ok(Template::of(&map))
@@ -998,7 +1001,7 @@ fn template(c: &Context<'_>, fd: u32) -> Result<Template, Errno> {
 /// fit the template (`EINVAL`).
 fn inner_of(c: &Context<'_>, template: &Template, value: &[u8]) -> Result<Arc<Map>, Errno> {
     let (map, _, _) = map_of(c, index(value))?;
-    if map.exclusive {
+    if map.exclusive.is_some() {
         return Err(ENOTSUPP);
     }
     if !template.fits(&map) {
@@ -1927,7 +1930,7 @@ impl Map {
             let at = map_member_offset(name);
             out[at..at + bytes.len()].copy_from_slice(bytes);
         };
-        put("excl", &u32::from(self.exclusive).to_le_bytes());
+        put("excl", &u32::from(self.exclusive.is_some()).to_le_bytes());
         put("map_type", &self.kind.to_le_bytes());
         put("key_size", &self.key_size.to_le_bytes());
         put("value_size", &self.value_size.to_le_bytes());
@@ -3126,7 +3129,7 @@ mod tests {
             cpus: 2,
             frozen: AtomicBool::new(false),
             writable_mappings: Mutex::new(0),
-            exclusive: false,
+            exclusive: None,
             bypass_spec: false,
             inner: None,
             elements: Mutex::new(elements(kind, 4, max_entries, flags, 2)),

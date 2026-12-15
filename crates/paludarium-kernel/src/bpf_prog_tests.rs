@@ -317,6 +317,20 @@ impl Env {
         self.call(BPF, [0, ATTR, 128, 0, 0, 0])
     }
 
+    /// bpf-prog.c's `exclusive`: an array of one value made with the
+    /// `excl_prog_hash` `hash`.
+    fn exclusive(&mut self, hash: &[u8; 32]) -> i64 {
+        self.put(IN, hash);
+        let mut a = [0u8; 128];
+        for (n, v) in [2u32, 4, 8, 1].into_iter().enumerate() {
+            a[n * 4..n * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        a[80..88].copy_from_slice(&IN.to_le_bytes());
+        a[88..92].copy_from_slice(&32u32.to_le_bytes());
+        self.put(ATTR, &a);
+        self.call(BPF, [0, ATTR, 128, 0, 0, 0])
+    }
+
     /// bpf-prog.c's `reason`: the log's line before "processed ".
     fn reason(&mut self) {
         let log = self.get(LOG, LOG_SIZE as usize);
@@ -1731,6 +1745,162 @@ fn a_bound_map_lasts_as_long_as_its_program() {
     let again = e.call(BPF, [MAP_GET_FD_BY_ID, ATTR, 12, 0, 0, 0]);
     assert!(again >= 0, "{again}");
     e.close(again);
+    e.close(prog);
+    assert_eq!(first_id(&mut e), None);
+}
+
+/// The instructions as the program gives them to `digest`.
+fn digest(insns: &[Insn]) -> [u8; 32] {
+    let insns: Vec<_> = insns
+        .iter()
+        .map(|&b| crate::bpf_verifier::Insn::decode(b))
+        .collect();
+    crate::bpf_prog::digest(&insns)
+}
+
+/// `insns` loaded with `fds` as the `fd_array`, `cnt` of them bound as the
+/// load starts: the result, and the log's line for a refusal.
+fn load_bound(e: &mut Env, insns: &[Insn], fds: &[i64], cnt: u32) -> (i64, String) {
+    let bytes: Vec<u8> = fds
+        .iter()
+        .flat_map(|&fd| (fd as i32).to_le_bytes())
+        .collect();
+    e.put(IN, &bytes);
+    let p = ProgAttr {
+        fd_array: IN,
+        fd_array_cnt: cnt,
+        ..ProgAttr::logged(insns.len() as u32)
+    };
+    let r = e.load_with(insns, &p);
+    if r >= 0 {
+        e.close(r);
+        return (0, String::new());
+    }
+    e.reason();
+    (r, e.lines.pop().unwrap())
+}
+
+const OTHER_HASH: &str = "  log program's hash doesn't match map's excl_prog_hash";
+
+/// bpf-prog-excl's rows: a map made with `excl_prog_hash` is the program's
+/// of that SHA-256 alone.
+#[test]
+fn an_exclusive_map_is_for_the_program_of_its_hash() {
+    let mut e = Env::new();
+    let by_fd = |fd: i64, r0: i32| {
+        [
+            i(0x18, 1, 1, 0, fd as i32),
+            i(0, 0, 0, 0, 0),
+            mov(0, r0),
+            exit(),
+        ]
+    };
+    // The guest's BY_FD: the hash has no descriptor in it.
+    let hash = digest(&by_fd(3, 0));
+    assert_eq!(
+        hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "0bd0168676c7c779bf913a1998c82d13dda46d601363c5a519f463257f0a5a4b"
+    );
+    let map = e.exclusive(&hash);
+    assert!(map >= 0, "{map}");
+    assert_eq!(load_bound(&mut e, &by_fd(map, 0), &[], 0).0, 0);
+    assert_eq!(
+        load_bound(&mut e, &by_fd(map, 1), &[], 0),
+        (-13, OTHER_HASH.into())
+    );
+    // An index in fd_array counts in the hash.
+    let by_index = |index| [i(0x18, 1, 5, 0, index), i(0, 0, 0, 0, 0), mov(0, 0), exit()];
+    let map = e.exclusive(&digest(&by_index(0)));
+    assert_eq!(load_bound(&mut e, &by_index(0), &[map, map], 0).0, 0);
+    assert_eq!(
+        load_bound(&mut e, &by_index(1), &[map, map], 0),
+        (-13, OTHER_HASH.into())
+    );
+}
+
+/// Where master (55f17779d649) and the test machines' Linux 7.0 decide
+/// otherwise, which the differential test so leaves out: 7.0 refuses the
+/// first with `EACCES`, takes the second, and gives the hash's line in the
+/// third.
+#[test]
+fn an_exclusive_maps_hash_is_compared_after_the_instructions() {
+    let mut e = Env::new();
+    let plain = [mov(0, 0), exit()];
+    // Bound by fd_array_cnt alone, with the program's hash.
+    let map = e.exclusive(&digest(&plain));
+    assert_eq!(load_bound(&mut e, &plain, &[map], 1).0, 0);
+    assert_eq!(
+        load_bound(&mut e, &[mov(0, 1), exit()], &[map], 1),
+        (-13, OTHER_HASH.into())
+    );
+    // Bound so with a hash of zeros, which is no program's.
+    let zeros = e.exclusive(&[0; 32]);
+    assert_eq!(
+        load_bound(&mut e, &plain, &[zeros], 1),
+        (-13, OTHER_HASH.into())
+    );
+    // Another program's map, then an instruction that is none.
+    let named = [
+        i(0x18, 1, 1, 0, map as i32),
+        i(0, 0, 0, 0, 0),
+        i(0xff, 0, 0, 0, 0),
+        exit(),
+    ];
+    assert_eq!(
+        load_bound(&mut e, &named, &[], 0),
+        (-22, "  log unknown opcode ff".into())
+    );
+    // The hash comes before the program's shape: this one ends in a jump
+    // past its end.
+    let open = [
+        i(0x18, 1, 1, 0, map as i32),
+        i(0, 0, 0, 0, 0),
+        i(0x05, 0, 0, -1, 0),
+        exit(),
+    ];
+    assert_eq!(load_bound(&mut e, &open, &[], 0), (-13, OTHER_HASH.into()));
+}
+
+/// bpf-prog-maps' rows of a map only `fd_array_cnt` binds: it is among the
+/// program's map IDs, once however often it is listed, stays while the
+/// program is there and goes with it.
+#[test]
+fn a_map_only_fd_array_binds_lasts_as_long_as_its_program() {
+    const MAP_GET_NEXT_ID: u64 = 12;
+    const OBJ_GET_INFO_BY_FD: u64 = 15;
+    let mut e = Env::new();
+    let first_id = |e: &mut Env| {
+        e.put(ATTR, &[0; 8]);
+        match e.call(BPF, [MAP_GET_NEXT_ID, ATTR, 8, 0, 0, 0]) {
+            0 => Some(e.word(ATTR + 4)),
+            _ => None,
+        }
+    };
+    let map = e.map(2, 4, 8, 1, 0);
+    assert!(map >= 0);
+    let id = first_id(&mut e).unwrap();
+    e.put(IN, &[(map as i32).to_le_bytes(); 2].concat());
+    let p = ProgAttr {
+        fd_array: IN,
+        fd_array_cnt: 2,
+        ..ProgAttr::new(2)
+    };
+    let prog = e.load_with(&[mov(0, 0), exit()], &p);
+    assert!(prog >= 0, "{prog}");
+    // nr_map_ids at 52 and map_ids at 56, which asks for two.
+    e.put(IN, &[0; 8]);
+    e.put(OUT, &[0; 232]);
+    e.put(OUT + 52, &2u32.to_le_bytes());
+    e.put(OUT + 56, &IN.to_le_bytes());
+    let mut a = [0u8; 16];
+    a[0..4].copy_from_slice(&(prog as u32).to_le_bytes());
+    a[4..8].copy_from_slice(&232u32.to_le_bytes());
+    a[8..16].copy_from_slice(&OUT.to_le_bytes());
+    e.put(ATTR, &a);
+    assert_eq!(e.call(BPF, [OBJ_GET_INFO_BY_FD, ATTR, 16, 0, 0, 0]), 0);
+    assert_eq!((e.word(OUT + 52), e.word(IN), e.word(IN + 4)), (1, id, 0));
+    e.close(map);
+    assert_eq!(first_id(&mut e), Some(id));
     e.close(prog);
     assert_eq!(first_id(&mut e), None);
 }

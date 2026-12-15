@@ -42,8 +42,19 @@
    errors, and whether it is found after one descriptor closes and after
    the last does (and as nobody); and a program's BPF_OBJ_GET_INFO_BY_FD,
    but for what a kernel with a JIT gives otherwise, with its maps' IDs,
-   its checks and what it gives nobody. Rows of refusals whose log 7.0
-   and master print differently give the errno alone.
+   its checks and what it gives nobody; and a map only fd_array_cnt
+   binds: that it is among the program's maps, and whether its ID finds
+   it after its descriptor closes and after the program's does. Rows of
+   refusals whose log 7.0 and master print differently give the errno
+   alone.
+   bpf-prog-excl: maps made with excl_prog_hash, which only the program
+   of that SHA-256 may use: the hash's arguments as the map is made; the
+   program it names, by descriptor, by value and by index in fd_array;
+   another program, alone and with a map of its own, and one wrong before
+   it names the map; and BPF_PROG_BIND_MAP, which compares no hash. Only
+   what 7.0 and master agree on: 7.0 compares with 32 zero bytes for a
+   map fd_array_cnt binds, and before it reads the instructions after the
+   one that names the map.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -901,6 +912,51 @@ static int case_maps(void) {
         }
         say("bound map by ID after the program closes: %s", found >= 0 ? "found" : strerror((int)-found));
     }
+    /* A map fd_array_cnt binds and no instruction names is the program's
+       as a named one is: among its map IDs, there while the program is,
+       though its own descriptor is closed, and gone after it (within 5 s,
+       as above). */
+    {
+        struct insn insns[] = {MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(insns, COUNT(insns));
+        int listed = map(2, 4, 8, 1, 0);
+        uint32_t info[32] = {0};
+        uint64_t get[2] = {(uint32_t)listed | (uint64_t)sizeof info << 32, (uintptr_t)info};
+        long got = bpf(15, get, sizeof get);
+        int fds[] = {listed, listed};
+        p.log_level = 0;
+        p.log_buf = 0;
+        p.log_size = 0;
+        p.fd_array = (uintptr_t)fds;
+        p.fd_array_cnt = 2;
+        int prog = (int)bpf(5, &p, sizeof p);
+        say("program with a map twice in fd_array alone %d", got == 0 && prog > 0);
+        _Alignas(8) unsigned char about[232] = {0};
+        uint32_t ids[2] = {0};
+        uint32_t count = 2;
+        uint64_t to = (uintptr_t)ids;
+        memcpy(about + 52, &count, sizeof count);
+        memcpy(about + 56, &to, sizeof to);
+        get[0] = (uint32_t)prog | (uint64_t)sizeof about << 32;
+        get[1] = (uintptr_t)about;
+        long r = bpf(15, get, sizeof get);
+        memcpy(&count, about + 52, sizeof count);
+        say("  info %ld, maps %u, the first it %d, nothing past it %d", r, count, ids[0] == info[1], ids[1] == 0);
+        close(listed);
+        uint32_t by_id[3] = {info[1], 0, 0};
+        long found = bpf(14, by_id, sizeof by_id);
+        say("fd_array's map by ID after its descriptor closes: %s", found >= 0 ? "found" : strerror((int)-found));
+        if (found >= 0) close((int)found);
+        close(prog);
+        for (int i = 0; i < 500; i++) {
+            found = bpf(14, by_id, sizeof by_id);
+            if (found < 0) break;
+            close((int)found);
+            struct timespec ten = {0, 10 * 1000 * 1000};
+            nanosleep(&ten, 0);
+        }
+        say("fd_array's map by ID after the program closes: %s", found >= 0 ? "found" : strerror((int)-found));
+    }
     /* BPF_PROG_GET_NEXT_ID and BPF_PROG_GET_FD_BY_ID: a program is found
        by the ID its fdinfo names while a descriptor has it, and not once
        the last goes. Other programs of the machine may have IDs too, so
@@ -1053,6 +1109,98 @@ static int case_maps(void) {
 #undef INDEXED
     return 0;
 }
+
+/* An array of one value that only the program whose SHA-256 is hash, in
+   hexadecimal, may use. */
+static int exclusive(const char *hash) {
+    unsigned char bytes[32];
+    for (int i = 0; i < 32; i++) {
+        const char digits[3] = {hash[2 * i], hash[2 * i + 1], 0};
+        bytes[i] = (unsigned char)strtoul(digits, NULL, 16);
+    }
+    uint32_t a[32] = {2, 4, 8, 1};
+    uint64_t at = (uintptr_t)bytes;
+    memcpy(a + 20, &at, sizeof at);
+    a[22] = sizeof bytes;
+    return (int)bpf(0, a, sizeof a);
+}
+
+/* The SHA-256 of the programs below, of their instructions as loaded with
+   each immediate of a map's descriptor (and of an offset in its value) as
+   0, so no descriptor changes them; an index in fd_array counts. */
+#define BY_FD "0bd0168676c7c779bf913a1998c82d13dda46d601363c5a519f463257f0a5a4b"
+#define BY_FD_NEARLY "0bd0168676c7c779bf913a1998c82d13dda46d601363c5a519f463257f0a5a4a"
+#define BY_VALUE "28813e616f1f93d1b15bc402f0befd62fbb717ef7d21deaa2501cf740b200ae0"
+#define BY_INDEX "6de516f40cf25b2c7489a4ff5e3aa328e64cec13c0446af4d36514efd171ba7d"
+#define BY_TWO "fe67cd26c64c2b8f6fe93b7a01250e33bcf4551d54dae01109abb50b441b81ed"
+
+static int case_excl(void) {
+    /* The hash's arguments. */
+    {
+        unsigned char hash[32] = {0};
+        uint32_t a[32] = {2, 4, 8, 1};
+        uint64_t at = (uintptr_t)hash;
+        a[22] = 32;
+        say("a hash's size without a hash: %ld", bpf(0, a, sizeof a));
+        memcpy(a + 20, &at, sizeof at);
+        a[22] = 31;
+        say("a hash of 31 bytes: %ld", bpf(0, a, sizeof a));
+        a[22] = 33;
+        say("a hash of 33 bytes: %ld", bpf(0, a, sizeof a));
+        at = 8;
+        memcpy(a + 20, &at, sizeof at);
+        a[22] = 32;
+        say("a hash that cannot be read: %ld", bpf(0, a, sizeof a));
+    }
+    int fd = exclusive(BY_FD), again = exclusive(BY_FD), nearly = exclusive(BY_FD_NEARLY);
+    int value = exclusive(BY_VALUE), index = exclusive(BY_INDEX);
+    int two = exclusive(BY_TWO), other = exclusive(BY_TWO);
+    int any = map(2, 4, 8, 1, 0);
+    say("maps made %d", fd > 0 && again > 0 && nearly > 0 && value > 0 && index > 0 && two > 0 && other > 0 && any > 0);
+#define USE(name, ...)                                  \
+    do {                                                \
+        struct insn insns[] = {__VA_ARGS__};            \
+        run(name, attr(insns, COUNT(insns)));           \
+    } while (0)
+    USE("its program, by descriptor", LD_MAP(1, fd), MOV(0, 0), EXIT());
+    USE("its program, with another map of the hash", LD_MAP(1, again), MOV(0, 0), EXIT());
+    USE("its program, by value", LD_VALUE(1, value, 0), MOV(0, 0), EXIT());
+    USE("its program, by value at an offset", LD_VALUE(1, value, 4), MOV(0, 0), EXIT());
+    USE("its program, with two maps", LD_MAP(1, two), LD_MAP(2, other), MOV(0, 0), EXIT());
+    USE("its program, with a map of no hash too", LD_MAP(1, two), LD_MAP(2, any), MOV(0, 0), EXIT());
+    USE("a hash of one other bit", LD_MAP(1, nearly), MOV(0, 0), EXIT());
+    USE("another program, of another return", LD_MAP(1, fd), MOV(0, 1), EXIT());
+    USE("another program, by value", LD_VALUE(1, fd, 0), MOV(0, 0), EXIT());
+    USE("another program, with its own map first", LD_MAP(1, two), LD_MAP(2, fd), MOV(0, 0), EXIT());
+    USE("another program, with its own map last", LD_MAP(1, fd), LD_MAP(2, two), MOV(0, 0), EXIT());
+    USE("another program, wrong before the map", I(0xff, 0, 0, 0, 0), LD_MAP(1, fd), MOV(0, 0), EXIT());
+    USE("another program, with no value returned", LD_MAP(1, fd), EXIT());
+#undef USE
+    {
+        int fds[] = {index, index};
+        struct insn first[] = {I(0x18, 1, 5, 0, 0), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT()};
+        struct insn second[] = {I(0x18, 1, 5, 0, 1), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(first, COUNT(first));
+        p.fd_array = (uintptr_t)fds;
+        run("its program, by index", p);
+        p.insns = (uintptr_t)second;
+        run("another program, by another index of the map", p);
+    }
+    {
+        struct insn insns[] = {MOV(0, 0), EXIT()};
+        struct prog_attr p = attr(insns, COUNT(insns));
+        int prog = (int)bpf(PROG_LOAD, &p, sizeof p);
+        uint32_t b[3] = {(uint32_t)prog, (uint32_t)fd, 0};
+        say("another program's map bound: %ld", bpf(35, b, sizeof b));
+        close(prog);
+    }
+    return 0;
+}
+#undef BY_FD
+#undef BY_FD_NEARLY
+#undef BY_VALUE
+#undef BY_INDEX
+#undef BY_TWO
 
 static int case_context(void) {
     int array = map(2, 4, 8, 1, 0);
@@ -4637,6 +4785,7 @@ int main(int argc, char **argv) {
     alarm(20);
     if (!strcmp(mode, "bpf-prog-verify")) return case_verify();
     if (!strcmp(mode, "bpf-prog-maps")) return case_maps();
+    if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();
     if (!strcmp(mode, "bpf-prog-attach")) return case_attach();
     if (!strcmp(mode, "bpf-prog-corpus")) return case_corpus();

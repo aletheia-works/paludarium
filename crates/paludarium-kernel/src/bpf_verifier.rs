@@ -59,11 +59,10 @@
 //!   processor and NUMA node, the current task's IDs),
 //!   `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs, the
 //!   context's socket pointer (`__sk_buff.sk`), the pointers of a map's own
-//!   struct and what is past its name ([`MAP_MEMBERS`]), maps made with
-//!   `excl_prog_hash`, BTF IDs and functions in `BPF_LD_IMM64` (and so
-//!   callbacks), `may_goto`, indirect jumps, a back-edge (Linux takes a
-//!   bounded loop from a privileged loader), and
-//!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
+//!   struct and what is past its name ([`MAP_MEMBERS`]), BTF IDs and
+//!   functions in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect
+//!   jumps, a back-edge (Linux takes a bounded loop from a privileged
+//!   loader), and `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
@@ -276,8 +275,9 @@ pub(crate) struct MapShape {
     pub(crate) value_size: u32,
     pub(crate) max_entries: u32,
     pub(crate) flags: u32,
-    /// Made with `excl_prog_hash`.
-    pub(crate) exclusive: bool,
+    /// The `excl_prog_hash` it was made with: the SHA-256 of the one
+    /// program that may use it.
+    pub(crate) exclusive: Option<[u8; 32]>,
     /// `bypass_spec_v1`: made by a loader with `CAP_PERFMON`, so an
     /// array's inlined lookup has no index mask.
     pub(crate) bypass_spec: bool,
@@ -326,7 +326,7 @@ fn shape_of(maps: &[MapShape], map: u8) -> MapShape {
         value_size: inner.value_size,
         max_entries: inner.max_entries,
         flags: inner.flags,
-        exclusive: false,
+        exclusive: None,
         bypass_spec: inner.bypass_spec,
         inner: None,
     }
@@ -796,6 +796,7 @@ fn structure(
         // A BPF_LD_IMM64's second half is checked with its first.
         i += fields(insns, i, options, maps, walk)?;
     }
+    exclusive_maps(insns, &walk.maps)?;
     cfg(insns)?;
     // check_attach_btf_id: a socket filter cannot sleep. 7.0's words.
     if options.sleepable {
@@ -810,6 +811,28 @@ fn structure(
             .any(|i| i.jumps() && !matches!(i.op(), jmp::JA | jmp::CALL | jmp::EXIT))
     {
         return gap("register invariants (BPF_F_TEST_REG_INVARIANTS) of conditional jumps");
+    }
+    Ok(())
+}
+
+/// Refuses a program that has a map made for another one
+/// (`excl_prog_hash`), whether an instruction names the map or only the
+/// `fd_array` binds it.
+///
+/// The place is master's (55f17779d649). Linux 7.0 compares as it adds
+/// each map, so before the instructions after the one naming it, and for
+/// a map `fd_array_cnt` binds before the program has its hash, with 32
+/// zero bytes in its stead.
+fn exclusive_maps(insns: &[Insn], maps: &[MapShape]) -> Checked<()> {
+    if maps.iter().all(|m| m.exclusive.is_none()) {
+        return Ok(());
+    }
+    let digest = crate::bpf_prog::digest(insns);
+    if maps
+        .iter()
+        .any(|m| m.exclusive.is_some_and(|hash| hash != digest))
+    {
+        return refuse(EACCES, "program's hash doesn't match map's excl_prog_hash");
     }
     Ok(())
 }
@@ -1987,11 +2010,6 @@ impl Walk {
                     "The total number of maps per program has reached the limit of {MAX_USED_MAPS}"
                 ),
             );
-        }
-        // 7.0 refuses one whose hash is another program's here, and master
-        // after all the instructions.
-        if shape.exclusive {
-            return gap("maps made with excl_prog_hash");
         }
         // A sleepable program, which is refused later anyway, uses only
         // the types 7.0 lists.
@@ -4379,7 +4397,7 @@ mod tests {
             value_size,
             max_entries,
             flags,
-            exclusive: false,
+            exclusive: None,
             bypass_spec: kind == map_type::ARRAY,
             inner: None,
         };

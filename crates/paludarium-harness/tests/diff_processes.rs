@@ -467,6 +467,8 @@ mod linux {
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
+        bpf_prog_excl => ("bpf-prog-excl", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_ldabs => ("bpf-prog-ldabs", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_load => ("bpf-prog-load", "bpf", root),

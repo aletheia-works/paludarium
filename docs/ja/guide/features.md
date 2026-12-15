@@ -6403,7 +6403,11 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   invalid"）、読めなければ `EFAULT` です。`fd_array_cnt` があれば、配列は読み込みの始めに
   命令より先にまとめて読み、そこのマップはどれも、命令が名指さなくてもプログラムのものに
   なります。マップでない要素は "fd %d is not pointing to valid bpf_map or btf"（`EBADF` か
-  `EINVAL`）、読めない要素は `EFAULT` です。呼べるのは
+  `EINVAL`）、読めない要素は `EFAULT` です。`excl_prog_hash` を付けて作ったマップは、その
+  SHA-256 のプログラムだけのものです。SHA-256 は読み込んだままの命令から、マップのディスクリプタと
+  値の中の位置の即値を 0 として求めます。ほかのプログラムが名指すか `fd_array_cnt` で結び付けると、
+  "program's hash doesn't match map's excl_prog_hash"（`EACCES`）です。`BPF_PROG_BIND_MAP` は
+  Linux と同じくハッシュを比べません。呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
   （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。

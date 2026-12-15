@@ -840,8 +840,7 @@ verified.
   `bpf_trace_printk`, the ring buffer, spin locks and the rest),
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
-  (`struct bpf_map`) and what is past its name, maps made with
-  `excl_prog_hash`,
+  (`struct bpf_map`) and what is past its name,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
   `may_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
@@ -953,7 +952,17 @@ verified.
   bounds, fd_array_cnt %u"; 7.0 reads the array there). Master's "fd_idx
   %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
   pointing to valid bpf_map") never comes, as there are no BTF objects
-  here. The log has no trace of each instruction or state, which Linux
+  here. The hash of a map made with `excl_prog_hash` is compared where
+  master compares it (55f17779d649), once every instruction's fields are
+  checked. The test machines' 7.0 compares as it adds each map, which
+  differs in three ways, so the unit tests alone check them: for a map
+  that `fd_array_cnt` binds, 7.0 has no hash of the program yet and
+  compares with 32 zero bytes, so it refuses the program the map was made
+  for (`EACCES`), which is taken here, and takes any program with a map
+  whose hash is all zeros, which is `EACCES` here; and for another
+  program's map with a wrong instruction after the one that names it, it
+  gives the hash's error, where here the instruction's comes first. The
+  log has no trace of each instruction or state, which Linux
   writes at levels 1 and 2, and master's diagnostics after an error are
   not written, so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the

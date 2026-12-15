@@ -7613,7 +7613,13 @@ kernel.
   starts, before the instructions, and every map in it is the program's
   whether or not an instruction names it; an entry of no map is "fd %d
   is not pointing to valid bpf_map or btf" (`EBADF` or `EINVAL`), and one
-  that cannot be read `EFAULT`. It may call
+  that cannot be read `EFAULT`. A map made with `excl_prog_hash` is for
+  the one program of that SHA-256, taken over the instructions as loaded
+  with the immediates of a map's descriptor, and of the offset in its
+  value, as 0: another program that names it or binds it with
+  `fd_array_cnt` is "program's hash doesn't match map's excl_prog_hash"
+  (`EACCES`). `BPF_PROG_BIND_MAP` compares no hash, as on Linux. It may
+  call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
   with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to

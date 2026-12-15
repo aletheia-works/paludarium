@@ -4055,10 +4055,18 @@ impl InetSocket {
     /// Receives into `buf`: `EAGAIN` while nothing has come. A failed
     /// connection gives its error once and then the end, as Linux's
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
-    /// call `waits` matters to a UDP socket shut down for reading.
-    fn receive(&self, buf: &mut [u8], peek: bool, waits: bool) -> Result<Received, Errno> {
+    /// call `waits` matters to a UDP socket shut down for reading, and how
+    /// many bytes of `buf` there is `room` to copy out to a UDP socket's
+    /// counters.
+    fn receive(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        waits: bool,
+        room: usize,
+    ) -> Result<Received, Errno> {
         if self.datagram {
-            return self.receive_datagram(buf, peek, waits);
+            return self.receive_datagram(buf, peek, waits, room);
         }
         self.settle();
         let inline = self.options().out_of_band_inline;
@@ -5399,8 +5407,16 @@ impl InetSocket {
     /// Takes the first datagram that has come, cut to `buf`; a pending
     /// error first, as Linux's `__skb_try_recv_datagram`. With none, a call
     /// that `waits` on a socket shut down for reading ends at once with 0,
-    /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`.
-    fn receive_datagram(&self, buf: &mut [u8], peek: bool, waits: bool) -> Result<Received, Errno> {
+    /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`. One whose
+    /// copy would fault, having only `room` bytes to go to, is taken but
+    /// counts as a drop.
+    fn receive_datagram(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        waits: bool,
+        room: usize,
+    ) -> Result<Received, Errno> {
         // The options' lock comes before the state's.
         let (stamped, receive_buffer) = {
             let options = self.options();
@@ -5430,17 +5446,25 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
+        let n = buf.len().min(bytes.len());
         if !peek {
             if answer {
                 s.queries.pop_front();
             } else {
                 take(&mut s, receive_buffer);
             }
-            // `udp_recvmsg`'s `InDatagrams`, of the datagram's IP version.
+            // `udp_recvmsg` and `udpv6_recvmsg` count it once copied:
+            // `InDatagrams`, or `InErrors` and a drop where the copy
+            // faults, in the counters of the datagram's IP version.
             let v6 = plain(from.ip()).is_ipv6();
-            self.network.mib.udp(v6, crate::snmp::Udp::InDatagrams);
+            let item = if n > room {
+                s.drops = s.drops.wrapping_add(1);
+                crate::snmp::Udp::InErrors
+            } else {
+                crate::snmp::Udp::InDatagrams
+            };
+            self.network.mib.udp(v6, item);
         }
-        let n = buf.len().min(bytes.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         let came = if answer && stamped {
             self.host.clock(paludarium_host::ClockId::Realtime).ok()
@@ -6963,7 +6987,7 @@ impl FileHandle for InetSocket {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.receive(buf, false, !self.nonblocking())
+        self.receive(buf, false, !self.nonblocking(), usize::MAX)
             .map(|received| received.count)
     }
     /// A write with no task to name, as a splice's: as the socket's
@@ -8201,8 +8225,8 @@ fn send_with(
 /// [`receive`] into a buffer of which only the first `room` bytes can be
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
-/// bytes up to the fault written, and counted as a drop, as `udp_recvmsg`
-/// counts it, but a peek leaves it. Stream data that runs past it stays, as
+/// bytes up to the fault written, and counted as a drop and in `InErrors`
+/// ([`InetSocket::receive_datagram`]), but a peek leaves it. Stream data that runs past it stays, as
 /// `tcp_recvmsg_locked` takes an skb only once it is copied; the received
 /// data counts here as one skb, as loopback's small segments coalesce. A
 /// stream read takes at most `room` bytes. Gives whether the copy faults,
@@ -8219,25 +8243,45 @@ fn receive_in_part(
     // A stream's MSG_TRUNC copies nothing, and its urgent byte goes as it is.
     let copies = socket.datagram || flags & (MSG_TRUNC | MSG_OOB) == 0;
     if !copies || room >= buf.len() {
-        return Ok((receive(c, file, socket, buf, flags)?, false));
+        return Ok((receive(c, file, socket, buf, flags, usize::MAX)?, false));
     }
     let peek = flags & MSG_PEEK != 0;
     let received = if socket.datagram {
-        receive(c, file, socket, buf, flags)?
+        receive(c, file, socket, buf, flags, room)?
     } else {
-        receive(c, file, socket, buf, flags | MSG_PEEK)?
+        receive(c, file, socket, buf, flags | MSG_PEEK, room)?
     };
     if received.count > room {
-        if socket.datagram && !peek {
-            let mut s = socket.lock();
-            s.drops = s.drops.wrapping_add(1);
-        }
         return Ok((received, true));
     }
     if socket.datagram || peek {
         return Ok((received, false));
     }
-    Ok((receive(c, file, socket, &mut buf[..room], flags)?, false))
+    let buf = &mut buf[..room];
+    Ok((receive(c, file, socket, buf, flags, room)?, false))
+}
+/// A `read` or `readv` of an inet socket into `segments`, not every page
+/// of which can be written: its `recvmsg`, as `sock_read_iter` makes it
+/// ([`receive_in_part`]), without waiting if `nowait` (`RWF_NOWAIT`). One
+/// byte past the room tells a copy that faults, so that no more is
+/// reserved however long the buffers are.
+pub(crate) fn read_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let room = crate::sockets::room_of(c, segments);
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    let len = total.min(room + 1);
+    bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(len, 0);
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, flags, room)?;
+    fault_copied(c, segments, &bytes, (received.count, room, faulted))?;
+    Ok(received.count as u64)
 }
 /// Copies out what a read put in `bytes` to `segments`: with `faulted`
 /// ([`receive_in_part`]), the `room` bytes before the fault and then
@@ -8258,13 +8302,15 @@ fn fault_copied(
 /// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
 /// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
 /// read reaches the urgent mark, and `MSG_OOB` takes the urgent byte (UDP
-/// ignores it, as Linux's `udp_recvmsg`).
+/// ignores it, as Linux's `udp_recvmsg`). `room` is
+/// [`InetSocket::receive_datagram`]'s.
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
     buf: &mut [u8],
     flags: u64,
+    room: usize,
 ) -> Result<Received, Errno> {
     if flags & MSG_OOB != 0 && !socket.datagram {
         return socket.receive_urgent(buf, flags & MSG_PEEK != 0);
@@ -8274,7 +8320,7 @@ fn receive(
     let waits = !dontwait && !socket.nonblocking();
     let wait = crate::sockets::wait_for(c, socket.timeout(true))?;
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive(buf, peek, waits)
+        socket.receive(buf, peek, waits, room)
     })?;
     if socket.datagram || flags & MSG_WAITALL == 0 || peek {
         return Ok(received);
@@ -8282,7 +8328,7 @@ fn receive(
     while received.count > 0 && received.count < buf.len() && !received.at_mark {
         let rest = &mut buf[received.count..];
         match crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-            socket.receive(rest, false, waits)
+            socket.receive(rest, false, waits, room)
         }) {
             Ok(more) if more.count > 0 => {
                 received.count += more.count;

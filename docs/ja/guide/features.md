@@ -5406,7 +5406,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
     示し、そのうち UDP のもの（`Udp` と `Udp6`）と TCP のもの（`Tcp`）を数えます。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
     ではなく読んだもの（`InDatagrams`）、どのソケットも持たないポートに送られたもの（`NoPorts`）、いっぱいの
-    受信バッファー（`RcvbufErrors` と `InErrors`）やソケットのフィルター（`InErrors`）で捨てられたもの、
+    受信バッファー（`RcvbufErrors` と `InErrors`）、ソケットのフィルター、
+    データの終わりまで書けないバッファへの読み出し（どちらも `InErrors`）で捨てられたもの、
     どのソケットも受け取らないブロードキャストやグループへのもの（`IgnoredMulti`）を、それぞれデータグラム
     自身の IP のバージョンのカウンターで数えます。IPv6 のソケットが IPv4 にマップされたアドレスへ送るものは
     `Udp` で数えます。TCP のものは IPv4 と IPv6 を合わせた値で、`tcp_mib_init` が設定する定数のあとに続きます。
@@ -5677,7 +5678,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     読みます。スレーブの行規則は、カノニカルモードの行を編集し（`VERASE`、`VWERASE`、
     `VKILL`、`VLNEXT`、`VREPRINT`、`VEOF`、`VEOL`、`VEOL2`）、`ECHO`、`ECHOE`、
     `ECHOK`、`ECHOKE`、`ECHONL`、`ECHOCTL`、`ECHOPRT` のとおりにエコーします。
-    非カノニカルモードでは `VMIN`（Linux のバッファと同じく、待つのは 64 バイトまで）と
+    非カノニカルモードでは `VMIN`（64 を超えるときは、Linux のバッファと同じ 64 バイトがそろえば戻ります）と
     `VTIME` のとおりに読みます。入力（`ICRNL`、
     `INLCR`、`IGNCR`、`ISTRIP`、`IUCLC`）と出力（`OPOST`、`ONLCR`、`OCRNL`、
     `ONOCR`、`ONLRET`、`OLCUC`、`XTABS`）を変換し、出力を止めて再開し（`IXON`、

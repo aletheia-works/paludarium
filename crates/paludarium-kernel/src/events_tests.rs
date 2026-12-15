@@ -5360,6 +5360,146 @@ fn integration_recv_copies_out_up_to_the_fault() {
         assert_eq!(f.ret(45, [b, end - 4, 0x7fff_f000, 0, 0, 0]), 2);
     }
 }
+/// `read` and `readv` of an inet socket are its recvmsg: they fail only
+/// where the data reaches the page that faults, and a datagram lost there
+/// counts in `InErrors` of its own IP version, not in `InDatagrams`.
+#[test]
+fn inet_read_and_readv_copy_out_up_to_the_fault() {
+    let mut f = network_fixture(&[]);
+    let (end, vector) = (DATA + 0x4000, BYTES);
+    let efault = Errno::EFAULT.to_syscall_return();
+    let eagain = Errno::EAGAIN.to_syscall_return();
+    let iov: Vec<u8> = [RECEIVE, 2, end - 4, 8]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(vector), &iov).unwrap();
+    let tail = |f: &Fixture| {
+        let mut wrote = [0; 4];
+        f.mem.read(GuestAddr(end - 4), &mut wrote).unwrap();
+        wrote
+    };
+    // InDatagrams and InErrors, of IPv4 and of IPv6.
+    let counts = |f: &mut Fixture| {
+        let name = GuestAddr(DATA + 0x1000);
+        let mut text = |name_of: &[u8]| {
+            f.mem.write(name, name_of).unwrap();
+            let fd = f.ret(2, [name.0, 0, 0, 0, 0, 0]);
+            let mut whole = Vec::new();
+            loop {
+                let n = f.ret(0, [fd, DATA + 0x1000, 0x400, 0, 0, 0]) as usize;
+                if n == 0 {
+                    break;
+                }
+                let mut part = vec![0; n];
+                f.mem.read(name, &mut part).unwrap();
+                whole.extend(part);
+            }
+            f.ret(3, [fd, 0, 0, 0, 0, 0]);
+            String::from_utf8(whole).unwrap()
+        };
+        let v4 = text(b"/proc/net/snmp\0");
+        let v6 = text(b"/proc/net/snmp6\0");
+        let udp: Vec<&str> = v4
+            .lines()
+            .rfind(|line| line.starts_with("Udp:"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let six = |name: &str| {
+            v6.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        (
+            (udp[1].parse::<u64>().unwrap(), udp[3].parse().unwrap()),
+            (six("Udp6InDatagrams"), six("Udp6InErrors")),
+        )
+    };
+    // An IPv6 socket on every address, which takes IPv4's datagrams too.
+    let to = f.ret(41, [10, 2 | 0x800, 0, 0, 0, 0]);
+    let mut any = [0u8; 28];
+    any[0] = 10;
+    f.mem.write(GuestAddr(NAME), &any).unwrap();
+    assert_eq!(f.ret(49, [to, NAME, 28, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, to);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    // Nothing has come: EAGAIN, whatever the buffer.
+    assert_eq!(f.ret(0, [to, end, 8, 0, 0, 0]), eagain);
+    f.mem.write(GuestAddr(SEND), b"abcdefgh").unwrap();
+    for v6 in [false, true] {
+        let from = f.ret(41, [if v6 { 10 } else { 2 }, 2, 0, 0, 0, 0]);
+        let len = if v6 {
+            any[2..4].copy_from_slice(&port.to_be_bytes());
+            any[23] = 1;
+            f.mem.write(GuestAddr(NAME), &any).unwrap();
+            28
+        } else {
+            inet_address(&f, NAME, [127, 0, 0, 1], port);
+            16
+        };
+        let send = |f: &mut Fixture, n: u64| {
+            assert_eq!(f.ret(44, [from, SEND, n, 0, NAME, len]), n);
+        };
+        let before = counts(&mut f);
+        // Lost, with the bytes up to the page written: read, readv, recv.
+        send(&mut f, 8);
+        assert_eq!(f.ret(0, [to, end - 4, 8, 0, 0, 0]), efault);
+        assert_eq!(&tail(&f), b"abcd");
+        send(&mut f, 8);
+        assert_eq!(f.ret(19, [to, vector, 2, 0, 0, 0]), efault);
+        assert_eq!(&tail(&f), b"cdef");
+        send(&mut f, 8);
+        // A peek that faults leaves it, and counts nothing.
+        assert_eq!(f.ret(45, [to, end - 4, 8, 2, 0, 0]), efault);
+        assert_eq!(f.ret(45, [to, end - 4, 8, 0, 0, 0]), efault);
+        assert_eq!(f.ret(0, [to, RECEIVE, 8, 0, 0, 0]), eagain);
+        // One that does not reach the page is read, however long the
+        // buffer is said to be.
+        send(&mut f, 4);
+        assert_eq!(f.ret(0, [to, end - 4, 0x7fff_f000, 0, 0, 0]), 4);
+        send(&mut f, 6);
+        assert_eq!(f.ret(19, [to, vector, 2, 0, 0, 0]), 6);
+        let after = counts(&mut f);
+        let grown = |(a, b): (u64, u64), (c, d): (u64, u64)| (c - a, d - b);
+        let (four, six) = (grown(before.0, after.0), grown(before.1, after.1));
+        assert_eq!(
+            (four, six),
+            if v6 {
+                ((0, 0), (2, 3))
+            } else {
+                ((2, 3), (0, 0))
+            }
+        );
+    }
+
+    // TCP keeps what a read faults in.
+    let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, NAME, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [listener, NAME, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 1, 0, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, NAME, [127, 0, 0, 1], port);
+    let a = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(42, [a, NAME, 16, 0, 0, 0]), 0);
+    let b = f.ret(288, [listener, 0, 0, 0x800, 0, 0]);
+    assert_eq!(f.ret(0, [b, end, 8, 0, 0, 0]), eagain);
+    assert_eq!(f.ret(1, [a, SEND, 8, 0, 0, 0]), 8);
+    assert_eq!(f.ret(0, [b, end - 4, 8, 0, 0, 0]), efault);
+    assert_eq!(&tail(&f), b"abcd");
+    assert_eq!(f.ret(19, [b, vector, 2, 0, 0, 0]), efault);
+    assert_eq!(&tail(&f), b"cdef");
+    assert_eq!(f.ret(0, [b, RECEIVE, 16, 0, 0, 0]), 8);
+    assert_eq!(f.ret(1, [a, SEND, 6, 0, 0, 0]), 6);
+    assert_eq!(f.ret(19, [b, vector, 2, 0, 0, 0]), 6);
+    // At the end of the stream there is nothing to copy.
+    assert_eq!(f.ret(48, [a, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(f.ret(0, [b, end, 8, 0, 0, 0]), 0);
+}
 /// `read` and `readv` of an AF_UNIX socket are its recv (`sock_read_iter`):
 /// they copy out up to the page that faults, a stream keeping the send it
 /// faults in and giving the sends before it, a datagram lost.

@@ -653,7 +653,7 @@ verified.
   page. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
-  `read` of an inet, netlink or MCTP socket gives `EFAULT` even when the
+  `read` of a netlink or MCTP socket gives `EFAULT` even when the
   data would not reach that page, where Linux succeeds. One of a stream of
   the host's (standard input, or a FIFO or a device of a mounted directory),
   which takes nothing back, asks only for the bytes before that page, and

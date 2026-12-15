@@ -6420,8 +6420,9 @@ kernel.
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
     `Udp6`) and TCP's (`Tcp`) count. UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
     (`InDatagrams`), sent to a port no socket has (`NoPorts`), dropped by a
-    full receive buffer (`RcvbufErrors` and `InErrors`) or by a socket's
-    filter (`InErrors`), and broadcast or sent to a group that no socket
+    full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
+    filter or by a read whose buffer cannot be written up to where the data
+    ends (`InErrors`), and broadcast or sent to a group that no socket
     takes (`IgnoredMulti`), each in the counters of the datagram's own IP
     version, so that an IPv6 socket's to an IPv4-mapped address counts in
     `Udp`. TCP's, of IPv4 and IPv6 together, follow the constants
@@ -6745,7 +6746,8 @@ kernel.
     (`VERASE`, `VWERASE`, `VKILL`, `VLNEXT`, `VREPRINT`, `VEOF`, `VEOL`,
     `VEOL2`) and echoes as `ECHO`, `ECHOE`, `ECHOK`, `ECHOKE`, `ECHONL`,
     `ECHOCTL` and `ECHOPRT` say; reads in non-canonical mode as `VMIN`
-    (a read waits for at most 64 bytes, as Linux's buffer holds) and
+    (with one over 64, a read returns once it has 64 bytes, as many as
+    Linux's buffer holds) and
     `VTIME` say; converts input (`ICRNL`, `INLCR`, `IGNCR`, `ISTRIP`,
     `IUCLC`) and output (`OPOST`, `ONLCR`, `OCRNL`, `ONOCR`, `ONLRET`,
     `OLCUC`, `XTABS`); stops and starts its output (`IXON`, `IXANY`); and

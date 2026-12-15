@@ -1271,13 +1271,131 @@ static int inet_rows(void) {
     return 0;
 }
 
-/* The inet rows, in a network namespace of a child's own. */
-static int case_inet(void) {
+/* This namespace's UDP counters, by the datagram's IP version: those read
+ * (InDatagrams) and those dropped (InErrors). */
+static void udp_counts(const char *label) {
+    long in[2] = {-1, -1}, errors[2] = {-1, -1};
+    char line[512];
+    FILE *f = fopen("/proc/net/snmp", "r");
+    while (f && fgets(line, sizeof line, f)) sscanf(line, "Udp: %ld %*d %ld", &in[0], &errors[0]);
+    if (f) fclose(f);
+    f = fopen("/proc/net/snmp6", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        sscanf(line, "Udp6InDatagrams %ld", &in[1]);
+        sscanf(line, "Udp6InErrors %ld", &errors[1]);
+    }
+    if (f) fclose(f);
+    printf("%s counts v4=%ld errors=%ld v6=%ld errors=%ld\n", label, in[0], errors[0], in[1],
+           errors[1]);
+}
+
+/* read and readv of UDP and TCP sockets into buffers that run into the
+ * page: their recvmsg, which fails only where the data reaches it. */
+static int inet_read_rows(void) {
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    char *end = edge(), head[3];
+    struct iovec two[2] = {{head, sizeof head}, {end - 2, 5}};
+    int from4 = socket(AF_INET, SOCK_DGRAM, 0), from6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (from4 < 0 || from6 < 0 || ioctl(from4, SIOCGIFFLAGS, &ifr)) return 120;
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(from4, SIOCSIFFLAGS, &ifr)) return 121;
+    struct sockaddr_in at4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in6 at6 = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    /* An IPv4 socket, and an IPv6 one that takes IPv4's datagrams too. */
+    int u = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int dual = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0), off = 0;
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6};
+    socklen_t len4 = sizeof at4, len6 = sizeof any;
+    if (bind(u, (struct sockaddr *)&at4, sizeof at4) ||
+        getsockname(u, (struct sockaddr *)&at4, &len4) ||
+        setsockopt(dual, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off) ||
+        bind(dual, (struct sockaddr *)&any, sizeof any) ||
+        getsockname(dual, (struct sockaddr *)&any, &len6))
+        return 122;
+    at6.sin6_port = any.sin6_port;
+    struct sockaddr_in mapped = at4;
+    mapped.sin_port = any.sin6_port;
+    const struct {
+        const char *label;
+        int to, from;
+        struct sockaddr *at;
+        socklen_t len;
+    } rows[] = {
+        {"udp4", u, from4, (struct sockaddr *)&at4, sizeof at4},
+        {"udp6", dual, from6, (struct sockaddr *)&at6, sizeof at6},
+        {"mapped", dual, from4, (struct sockaddr *)&mapped, sizeof mapped},
+    };
+    for (int i = 0; i < 3; i++) {
+        int to = rows[i].to;
+        /* Nothing has come: no fault. */
+        printf("%s empty=%ld\n", rows[i].label, result(read(to, end, 8)));
+        static const char *const sent[] = {"abcdefgh", "ab", ""};
+        for (int j = 0; j < 3; j++) {
+            size_t n = strlen(sent[j]);
+            memset(end - 16, 0xaa, 16);
+            if (sendto(rows[i].from, sent[j], n, 0, rows[i].at, rows[i].len) != (ssize_t)n) return 123;
+            readable(to);
+            long r = result(read(to, end - 4, 8));
+            printf("%s read sent=%zu got=%ld wrote=%d", rows[i].label, n, r,
+                   same(end - 4, sent[j], (int)(n < 4 ? n : 4)));
+            printf(" next=%ld\n", result(read(to, head, sizeof head)));
+        }
+        udp_counts(rows[i].label);
+        for (int j = 0; j < 2; j++) {
+            size_t n = strlen(sent[j]);
+            memset(end - 16, 0xaa, 16);
+            if (sendto(rows[i].from, sent[j], n, 0, rows[i].at, rows[i].len) != (ssize_t)n) return 124;
+            readable(to);
+            long r = result(readv(to, two, 2));
+            printf("%s readv sent=%zu got=%ld tail=%d", rows[i].label, n, r, same(end - 2, "de", 2));
+            printf(" next=%ld\n", result(read(to, head, sizeof head)));
+        }
+        /* A peek counts nothing, and recv and recvmsg count as read does. */
+        if (sendto(rows[i].from, "abcdefgh", 8, 0, rows[i].at, rows[i].len) != 8) return 125;
+        readable(to);
+        printf("%s peek=%ld\n", rows[i].label, result(recv(to, end - 4, 8, MSG_PEEK)));
+        udp_counts(rows[i].label);
+        printf("%s recv=%ld\n", rows[i].label, result(recv(to, end - 4, 8, 0)));
+        udp_counts(rows[i].label);
+    }
+
+    /* TCP keeps the data a read faults in. */
+    int listener = socket(AF_INET, SOCK_STREAM, 0), t = socket(AF_INET, SOCK_STREAM, 0);
+    at4.sin_port = 0;
+    if (bind(listener, (struct sockaddr *)&at4, sizeof at4) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&at4, &len4) ||
+        connect(t, (struct sockaddr *)&at4, sizeof at4))
+        return 126;
+    int peer = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
+    if (peer < 0) return 127;
+    printf("tcp empty=%ld\n", result(read(peer, end, 8)));
+    memset(end - 16, 0xaa, 16);
+    send(t, "abcdefgh", 8, 0);
+    readable(peer);
+    long r = result(read(peer, end - 4, 8));
+    printf("tcp read=%ld wrote=%d\n", r, same(end - 4, "abcd", 4));
+    memset(end - 16, 0xaa, 16);
+    r = result(readv(peer, two, 2));
+    printf("tcp readv=%ld tail=%d", r, same(end - 2, "de", 2));
+    char all[16];
+    printf(" kept=%ld\n", result(read(peer, all, sizeof all)));
+    send(t, "abcd", 4, 0);
+    readable(peer);
+    printf("tcp short=%ld\n", result(readv(peer, two, 2)));
+    shutdown(t, SHUT_WR);
+    readable(peer);
+    printf("tcp end=%ld\n", result(read(peer, end, 8)));
+    return 0;
+}
+
+/* The rows of `rows`, in a network namespace of a child's own. */
+static int in_own_network(int (*rows)(void)) {
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (unshare(CLONE_NEWNET)) _exit(119);
-        int code = inet_rows();
+        int code = rows();
         fflush(stdout);
         _exit(code);
     }
@@ -1554,6 +1672,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-taken-vector")) return case_taken_vector();
     if (!strcmp(mode, "copy-out-sys")) return case_sys();
     if (!strcmp(mode, "copy-out-tty")) return case_tty();
-    if (!strcmp(mode, "copy-out-inet")) return case_inet();
+    if (!strcmp(mode, "copy-out-inet")) return in_own_network(inet_rows);
+    if (!strcmp(mode, "copy-out-inet-read")) return in_own_network(inet_read_rows);
     return 99;
 }

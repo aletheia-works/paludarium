@@ -550,6 +550,7 @@ mod linux {
         copy_out_ids => ("copy-out-ids", "copy-out", root),
         // Its rows take a network namespace of their own.
         copy_out_inet => ("copy-out-inet", "copy-out", root),
+        copy_out_inet_read => ("copy-out-inet-read", "copy-out", root),
         copy_out_io_uring => ("copy-out-io-uring", "copy-out-ipc"),
         copy_out_lsm => ("copy-out-lsm", "copy-out-security"),
         copy_out_msg => ("copy-out-msg", "copy-out-ipc"),

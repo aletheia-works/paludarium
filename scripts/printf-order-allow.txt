@@ -45,7 +45,6 @@ tests/guests/processes/bpf.c 7f43e8d8267c63fc separate | fifo %ld, file %ld
 tests/guests/processes/bpf.c b064ba5a3f057855 unchanged | dotted stat %ld, past it %ld, open %ld, unlink %ld, access %
 tests/guests/processes/bpf.c 75345bad041c4c09 separate | unlink %ld %ld %ld %ld
 tests/guests/processes/bpf.c 98355f1110604399 unchanged | chmod root %ld, chown root %ld
-tests/guests/processes/bpf.c b172ec3c25589f97 reads | info %ld whole=%ld written=%d start=%d len=%u
 tests/guests/processes/copy-out-ipc.c 33dacfc18e5310e7 reads | mq_timedreceive prio=%ld prio-untouched=%d text-untouched=%d
 tests/guests/processes/copy-out-ipc.c 53ab532b5f248829 reads | io_uring_setup straddling=%ld prefix=%d same-free-fd=%d
 tests/guests/processes/copy-out.c 4e59f88eb028cc02 reads | %s first-off=%ld kept=%d left=%d

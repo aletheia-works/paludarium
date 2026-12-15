@@ -2412,8 +2412,10 @@ fn hash_lookup_batch(
 /// and of a program ([`crate::bpf_prog::info`]): no descriptor is
 /// `EBADFD`, one of neither `EINVAL`; bytes past
 /// `struct bpf_map_info` that are not 0, or more than a page, are `E2BIG`;
-/// the caller's structure is read in, up to the length asked for, and
-/// what the map fills in goes back over it, with that length.
+/// of the caller's structure only `hash` and `hash_size` are read, each
+/// when the length takes it whole, as master does since 458575e1f2dd (7.0
+/// reads all of it in), and what the map has goes back, 0 where it has
+/// nothing, with the length.
 fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     /// `offsetofend(struct bpf_map_info, hash_size)`, and its size.
     const KNOWN: usize = 100;
@@ -2431,12 +2433,15 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     let (len, uinfo) = (half(attr, 4) as usize, word(attr, 8));
     tail_zero(c, uinfo, KNOWN, len)?;
     let len = len.min(SIZE);
-    // The caller's info is read in first, up to the length: a field it
-    // gives nothing for keeps what the caller put there.
     let mut info = [0u8; SIZE];
-    c.mem
-        .read(GuestAddr(uinfo), &mut info[..len])
-        .map_err(|_| Errno::EFAULT)?;
+    for field in [88..96, 96..100] {
+        if len >= field.end {
+            let from = GuestAddr(uinfo.wrapping_add(field.start as u64));
+            c.mem
+                .read(from, &mut info[field])
+                .map_err(|_| Errno::EFAULT)?;
+        }
+    }
     let (hash, hash_size) = (word(&info, 88), half(&info, 96));
     let fields = [
         map.kind,
@@ -2450,9 +2455,6 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         info[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
     }
     info[24..40].copy_from_slice(&map.name);
-    // `btf_vmlinux_value_type_id` is written whatever the map is: 0, as no
-    // map here is a struct_ops one.
-    info[44..48].fill(0);
     info[80..88].copy_from_slice(&map.extra.to_le_bytes());
     // A map's SHA-256 (`map_get_hash`) is not made here.
     if hash != 0 || hash_size != 0 {

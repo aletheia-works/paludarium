@@ -817,6 +817,73 @@ fn map_information_is_for_a_map_descriptor_and_a_length_linux_knows() {
     );
 }
 
+/// Of the caller's `struct bpf_map_info`, only `hash` and `hash_size` are
+/// read, each when the length takes it whole, as master does since
+/// 458575e1f2dd. Linux 7.0, which the differential tests run on, reads all
+/// of it up to the length, so `bpf.c` does not compare these.
+#[test]
+fn map_information_reads_only_the_hash_and_its_size_of_the_callers() {
+    let (mut k, mut t, m) = setup();
+    let fd = create(
+        &mut k,
+        &mut t,
+        &m,
+        map(HASH, 4, 8, 7, 0).bytes(28, b"named\0"),
+    );
+    let einval = errno(Errno::EINVAL);
+    let efault = errno(Errno::EFAULT);
+    let fill = |at: usize, bytes: &[u8]| {
+        m.write(GuestAddr(INFO), &[0; 104]).unwrap();
+        m.write(GuestAddr(INFO + at as u64), bytes).unwrap();
+    };
+    let got = || {
+        let mut got = [0; 104];
+        m.read(GuestAddr(INFO), &mut got).unwrap();
+        got
+    };
+    // What the map has nothing for (no BTF, not offloaded) is 0, not what
+    // the caller had there; bytes past the length are the caller's.
+    fill(0, &[0x5a; 104]);
+    assert_eq!(info(&mut k, &mut t, &m, fd, 88), 0);
+    assert_eq!(&got()[24..30], b"named\0");
+    assert_eq!(&got()[40..88], &[0; 48]);
+    assert_eq!(&got()[88..], &[0x5a; 16]);
+    // Part of `hash` (88 to 95) or of `hash_size` (96 to 99) is not read,
+    // and what the length takes of it becomes 0.
+    for (at, len) in [(88, 89), (89, 90), (94, 95), (96, 97), (98, 99)] {
+        fill(at, &[1]);
+        assert_eq!(info(&mut k, &mut t, &m, fd, len), 0, "{at} of {len}");
+        assert_eq!(got()[at], 0, "{at} of {len}");
+    }
+    // The whole of either asks for a SHA-256, which a hash map has none of.
+    for (at, len) in [(88, 96), (95, 96), (96, 100), (99, 100)] {
+        fill(at, &[1]);
+        assert_eq!(info(&mut k, &mut t, &m, fd, len), einval, "{at} of {len}");
+    }
+    // A structure that runs into an unmapped page gets what comes before
+    // it, as nothing was read first.
+    fill(0, &[]);
+    assert_eq!(info(&mut k, &mut t, &m, fd, 40), 0);
+    let whole = got();
+    let page_end = DATA + PAGE_SIZE;
+    let end = page_end - 12;
+    m.write(GuestAddr(end), &[0xaa; 12]).unwrap();
+    let short = |len: u32, at: u64| Attr::default().half(0, fd as u32).half(4, len).word(8, at);
+    let attr = short(40, end);
+    assert_eq!(bpf(&mut k, &mut t, &m, OBJ_GET_INFO_BY_FD, &attr), efault);
+    let mut written = [0; 12];
+    m.read(GuestAddr(end), &mut written).unwrap();
+    assert_eq!(written, whole[..12]);
+    // A `hash` that cannot be read is EFAULT with nothing written.
+    let at = page_end - 88;
+    m.write(GuestAddr(at), &[0xaa; 88]).unwrap();
+    let attr = short(96, at);
+    assert_eq!(bpf(&mut k, &mut t, &m, OBJ_GET_INFO_BY_FD, &attr), efault);
+    let mut kept = [0; 88];
+    m.read(GuestAddr(at), &mut kept).unwrap();
+    assert_eq!(kept, [0xaa; 88]);
+}
+
 /// Where a batch's keys, values and `out_batch` go.
 const KEYS: u64 = DATA + 0x600;
 const VALUES: u64 = DATA + 0x700;

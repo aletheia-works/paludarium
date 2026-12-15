@@ -1029,13 +1029,17 @@ verified.
   machines' kernel lays it out, not as upstream v7.0 or master do:
   Ubuntu's Linux 7.0 carries a `u32 excl` after the SHA-256 (from Linux
   7.2's 0fb6c9ed6493, which 7.3 removed again), so its members from `ops`
-  on are 8 bytes further. Where `BPF_OBJ_GET_INFO_BY_FD`'s
-  checks differ between 7.0 and master, they are those of the kernel that
-  refuses. Bytes past `hash_size` (from 100) that are not 0 are `E2BIG`,
-  as on master; 7.0 checks only from the end of its structure's padding
-  (104). A length that takes part of `hash` (from 89 to 95 bytes) reads
-  that part in, as 7.0 does, so a part that is not 0 asks for a SHA-256
-  and is `EINVAL`; master reads `hash` only whole and takes it.
+  on are 8 bytes further. Where `BPF_OBJ_GET_INFO_BY_FD`
+  of a map differs between 7.0 and master, it follows master. Bytes past
+  `hash_size` (from 100) that are not 0 are `E2BIG`; 7.0 checks only from
+  the end of its structure's padding (104). Of the caller's structure only
+  `hash` and `hash_size` are read, each when the length takes it whole
+  (458575e1f2dd). The test machines' Linux 7.0 reads all of it in, up to
+  the length, so there a field the map has nothing for keeps the caller's
+  bytes, a structure that runs into an unmapped page is `EFAULT` with
+  nothing written, and a part of `hash` that is not 0 (a length from 89 to
+  95 bytes) asks for a SHA-256 and is `EINVAL`. The unit tests cover these,
+  not the differential tests.
 - **Virtual CPUs**: a thread that has registered `rseq` runs on a virtual
   CPU, not on a CPU of the host's, so the CPU its area and `getcpu` show is
   not where the host runs it, and `/proc/<pid>/stat` shows CPU 0. Its

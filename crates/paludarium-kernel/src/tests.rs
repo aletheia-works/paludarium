@@ -20624,9 +20624,9 @@ fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
     f.mem.write(GuestAddr(end - 2), &[0xee; 2]).unwrap();
     assert_eq!(elem(&mut f, 4, hash, 0, end - 2), errno(Errno::EFAULT));
     assert_eq!(read(&f, end - 2, 2), [7, 0]);
-    // BPF_OBJ_GET_INFO_BY_FD reads the caller's info in first, so one that
-    // runs into the page is EFAULT with nothing written; a field the map
-    // has nothing for keeps the caller's bytes.
+    // BPF_OBJ_GET_INFO_BY_FD reads only a hash and its size of the caller's
+    // info, as master does, so one that runs into the page is written up to
+    // it; a field the map has nothing for is 0.
     let whole = DATA + 0x400;
     let info = |f: &mut Fixture, len: u32, at: u64| {
         let mut a = [0u8; 16];
@@ -20640,13 +20640,10 @@ fn bpf_element_copy_outs_write_up_to_the_page_that_faults() {
     assert_eq!(info(&mut f, 88, whole), 0);
     let text = read(&f, whole, 88);
     assert_eq!(text[0..4], 1u32.to_le_bytes());
-    assert_eq!(text[40..44], [0x5a; 4]);
-    assert_eq!(text[44..48], [0; 4]);
-    assert_eq!(text[48..80], [0x5a; 32]);
-    assert_eq!(text[80..88], [0; 8]);
+    assert_eq!(text[40..88], [0; 48]);
     f.mem.write(GuestAddr(end - 12), &[0xee; 12]).unwrap();
     assert_eq!(info(&mut f, 40, end - 12), errno(Errno::EFAULT));
-    assert_eq!(read(&f, end - 12, 12), [0xee; 12]);
+    assert_eq!(read(&f, end - 12, 12), text[..12]);
     assert_eq!(read(&f, attr + 4, 4), 40u32.to_le_bytes());
     // BPF_MAP_LOOKUP_AND_DELETE_ELEM: the value's half, and it is gone.
     f.mem.write(GuestAddr(end - 4), &[0xee; 4]).unwrap();

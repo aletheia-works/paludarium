@@ -2037,8 +2037,11 @@ static int case_pin(void) {
 /* bpf-copy-out: the verifier's log, map batches, one element's lookup,
    next key and lookup and delete, and a map's info written to buffers
    that end at an unmapped page. copy_to_user writes the bytes up to the page
-   that faults, and the call is EFAULT; the info is read in first, so it is
-   EFAULT with nothing written. */
+   that faults, and the call is EFAULT. Linux 7.0, which the CI machines
+   run, reads the whole info in first, where master reads only its hash and
+   hash_size (458575e1f2dd): what that changes (the bytes written before
+   the fault, the caller's bytes in fields the map has nothing for, part of
+   a hash) is in the unit tests, not here. */
 static unsigned char *edge(void) {
     long page = sysconf(_SC_PAGESIZE);
     unsigned char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2191,34 +2194,23 @@ static int case_copy_out(void) {
     q.info.info_len = 40;
     q.info.info = (uintptr_t)(end - 12);
     r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
-    say("info %ld whole=%ld written=%d start=%d len=%u", r, whole_info, written(end, 12),
-        !memcmp(end - 12, &mi, 12), q.info.info_len);
-    /* The caller's info is read in first: what the map has nothing for
-       (no BTF, not offloaded) keeps the caller's bytes. */
+    say("info %ld whole=%ld len=%u", r, whole_info, q.info.info_len);
+    /* What the map has a value for is written over the caller's bytes. */
     memset(&mi, 0x5a, sizeof mi);
     q.info.info_len = sizeof mi;
     q.info.info = (uintptr_t)&mi;
     r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
-    printf("info kept %ld type=%u name=%s", r, mi.type, mi.name);
-    hex("rest", (const unsigned char *)&mi.ifindex, 40);
+    printf("info over old bytes %ld type=%u name=%s", r, mi.type, mi.name);
+    hex("btf_vmlinux_value_type_id", (const unsigned char *)&mi.btf_vmlinux_value_type_id, 4);
     hex("extra", (const unsigned char *)&mi.map_extra, 8);
     say("");
-    /* An info_len of 90 reads in only the first two bytes of `hash`
-       (bytes 88 to 95): one not 0 there asks for a hash, which a hash map
-       cannot give. Bytes past the length are not read and keep what the
-       caller put there. */
+    /* Bytes of `hash` (88 to 95) past an info_len of 90 are not read and
+       keep what the caller put there. */
     unsigned char part[96];
-    for (int i = 0; i < 2; i++) {
-        memset(part, 0, sizeof part);
-        part[88 + i] = 1;
-        q.info.info_len = 90;
-        q.info.info = (uintptr_t)part;
-        r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
-        say("hash byte %d %ld len %u", 88 + i, r, q.info.info_len);
-    }
     memset(part, 0, sizeof part);
     memset(part + 90, 0xff, 6);
     q.info.info_len = 90;
+    q.info.info = (uintptr_t)part;
     r = bpf(OBJ_GET_INFO_BY_FD, &q, sizeof q);
     printf("hash past the length %ld len %u type=%u", r, q.info.info_len, part[0]);
     hex("past", part + 88, 8);

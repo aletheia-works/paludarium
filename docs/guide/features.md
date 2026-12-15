@@ -7393,7 +7393,14 @@ kernel.
   `hash_size`, each when the length takes it whole, as Linux master does
   since 458575e1f2dd, so a field the map has nothing for (its BTF, an
   offloaded device) is 0, and a structure that runs into an unmapped page
-  is written up to that page and the command is `EFAULT`. A value from `LOOKUP_ELEM` or
+  is written up to that page and the command is `EFAULT`. `hash` asks for
+  the SHA-256 of an array's values, each in the multiple of 8 bytes it
+  takes, with what a mapping wrote after it: `hash_size` must be 32 and no
+  other type has one (`EINVAL`), and the array must be frozen (`EPERM`). A
+  program may still write a frozen array, so it is worked out again each
+  time; it is written before the rest (`EFAULT`, with no other field
+  written, where it cannot be), and a program reads the last one at the
+  start of the map's own struct, 0 before the first. A value from `LOOKUP_ELEM` or
   `LOOKUP_AND_DELETE_ELEM` and a key from `GET_NEXT_KEY` that run into an
   unmapped page are written up to that page too, and the command is
   `EFAULT`; `LOOKUP_AND_DELETE_ELEM` has taken the element out by then. Every map has an ID of the machine's, handed out from 1 up

@@ -392,6 +392,9 @@ pub(crate) struct Map {
     /// The `excl_prog_hash` it was made with, if any (`excl_prog_sha`): only
     /// the program of that SHA-256 may use it, and it is no map's inner map.
     exclusive: Option<[u8; 32]>,
+    /// The SHA-256 of an array's values when it was last asked for
+    /// ([`Map::hash`]), 0 before, which a program may read (`sha`).
+    sha: Mutex<[u8; 32]>,
     /// `bypass_spec_v1`, which an array has from a creator with
     /// `CAP_PERFMON`: a program's lookup in it has no index mask.
     bypass_spec: bool,
@@ -895,6 +898,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         frozen: AtomicBool::new(false),
         writable_mappings: Mutex::new(0),
         exclusive,
+        sha: Mutex::new([0; 32]),
         bypass_spec: bypass_spec && matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS),
         inner,
         elements: Mutex::new(if kind == TYPE_BLOOM_FILTER {
@@ -1924,15 +1928,16 @@ impl Map {
     /// `map_extra`, the flags it keeps (`bpf_map_flags_retain_permanent`),
     /// the ID, `numa_node` (`NUMA_NO_NODE` unless `BPF_F_NUMA_NODE` names
     /// node 0, the only one), the name, and Ubuntu's `excl` (1 for a map
-    /// made with `excl_prog_hash`). The SHA-256, which only a
-    /// request for it fills, is not made here, and no map has BTF; the
-    /// pointers, which the verifier lets no program load, are 0.
+    /// made with `excl_prog_hash`), after the SHA-256 that was last asked
+    /// for. No map has BTF; the pointers, which the verifier lets no program
+    /// load, are 0.
     pub(crate) fn prog_struct(&self) -> [u8; MAP_MEMBERS_END] {
         let mut out = [0; MAP_MEMBERS_END];
         let mut put = |name: &str, bytes: &[u8]| {
             let at = map_member_offset(name);
             out[at..at + bytes.len()].copy_from_slice(bytes);
         };
+        put("sha", &*lock(&self.sha));
         put("excl", &u32::from(self.exclusive.is_some()).to_le_bytes());
         put("map_type", &self.kind.to_le_bytes());
         put("key_size", &self.key_size.to_le_bytes());
@@ -1949,6 +1954,45 @@ impl Map {
         put("numa_node", &node.to_le_bytes());
         put("name", &self.name);
         out
+    }
+    /// The SHA-256 of an array's values, which programs read from then on
+    /// too: every value, written or not, in the room it takes (`elem_size`,
+    /// a multiple of 8), so with the bytes after it, which are 0 unless a
+    /// mapping wrote them. A frozen array's values may still change, as
+    /// programs write them, so it is taken anew each time. `None` for the
+    /// other types, which have no `map_get_hash`.
+    fn hash(&self) -> Option<[u8; 32]> {
+        let room = round8(self.value_size);
+        let size = u64::from(self.max_entries) * room;
+        let mut hash = crate::sha256::Sha256::new();
+        // The map's lock is held for the list of the values alone: an array
+        // may have gigabytes of them.
+        let (cells, pages) = match &*self.elements() {
+            Elements::Array(Values::Cells(cells)) => (Some(cells.clone()), None),
+            Elements::Array(Values::Pages(pages)) => (None, Some(pages.clone())),
+            _ => return None,
+        };
+        if let Some(cells) = cells {
+            let mut done = 0;
+            for (i, cell) in cells {
+                let at = self.value_at(i);
+                hash.zeros(at - done);
+                hash.update(&copy(&cell));
+                done = at + u64::from(self.value_size);
+            }
+            hash.zeros(size - done);
+        }
+        if let Some(pages) = pages {
+            let mut page = [0; PAGE_SIZE as usize];
+            for at in (0..size).step_by(page.len()) {
+                let some = (size - at).min(PAGE_SIZE) as usize;
+                pages.load(at, &mut page[..some]);
+                hash.update(&page[..some]);
+            }
+        }
+        let sha = hash.finish();
+        *lock(&self.sha) = sha;
+        Some(sha)
     }
     /// `array_of_map_lookup_elem` and `htab_of_map_lookup_elem`: the map at
     /// `key` of a map of maps, or none (a null pointer).
@@ -2422,6 +2466,11 @@ fn hash_lookup_batch(
 /// when the length takes it whole, as master does since 458575e1f2dd (7.0
 /// reads all of it in), and what the map has goes back, 0 where it has
 /// nothing, with the length.
+///
+/// `hash` asks for an array's SHA-256 ([`Map::hash`]), of 32 bytes
+/// (`hash_size`; another type or size is `EINVAL`, and so is a size without
+/// `hash`), once the array is frozen (`EPERM`). It is written before the
+/// rest, so nothing else is where it cannot be (`EFAULT`).
 fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     /// `offsetofend(struct bpf_map_info, hash_size)`, and its size.
     const KNOWN: usize = 100;
@@ -2462,8 +2511,16 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     }
     info[24..40].copy_from_slice(&map.name);
     info[80..88].copy_from_slice(&map.extra.to_le_bytes());
-    // A map's SHA-256 (`map_get_hash`) is not made here.
-    if hash != 0 || hash_size != 0 {
+    if hash != 0 {
+        if map.kind != TYPE_ARRAY || hash_size != 32 {
+            return Err(Errno::EINVAL);
+        }
+        if !map.frozen.load(Ordering::SeqCst) {
+            return Err(Errno::EPERM);
+        }
+        let sha = map.hash().ok_or(Errno::EINVAL)?;
+        copy_partly(c, hash, &sha)?;
+    } else if hash_size != 0 {
         return Err(Errno::EINVAL);
     }
     copy_partly(c, uinfo, &info[..len])?;
@@ -3133,6 +3190,7 @@ mod tests {
             frozen: AtomicBool::new(false),
             writable_mappings: Mutex::new(0),
             exclusive: None,
+            sha: Mutex::new([0; 32]),
             bypass_spec: false,
             inner: None,
             elements: Mutex::new(elements(kind, 4, max_entries, flags, 2)),
@@ -3185,6 +3243,47 @@ mod tests {
         let fields = map(TYPE_HASH, 2).prog_struct();
         let at = map_member_offset("numa_node");
         assert_eq!(fields[at..at + 4], (-1i32).to_le_bytes());
+    }
+
+    /// bpf-prog-map-hash's rows of the values: each takes a multiple of 8
+    /// bytes and counts with the bytes after it, written or not.
+    #[test]
+    fn an_arrays_hash_is_of_every_value_in_the_room_it_takes() {
+        use crate::sha256::sha256;
+        for flags in [0, flag::MMAPABLE] {
+            for size in [1u32, 4, 5, 8, 12, 4095, 5000] {
+                let room = size.next_multiple_of(8) as usize;
+                let m = shaped(TYPE_ARRAY, 3, size, flags, &Arc::default(), 1);
+                let mut whole = vec![0; 3 * room];
+                assert_eq!(m.hash(), Some(sha256(&whole)), "{size} unwritten");
+                let value: Vec<u8> = (0..size).map(|i| (i * 7 + 3) as u8).collect();
+                for i in [0usize, 2] {
+                    m.set(&(i as u32).to_le_bytes(), value.clone(), 0).unwrap();
+                    whole[i * room..][..size as usize].copy_from_slice(&value);
+                }
+                assert_eq!(m.hash(), Some(sha256(&whole)), "{size} written");
+                // The struct a program reads starts with the last one.
+                assert_eq!(m.prog_struct()[..32], sha256(&whole));
+            }
+        }
+        // What a mapping wrote after a value counts, and what it wrote after
+        // the last one does not.
+        let m = shaped(TYPE_ARRAY, 3, 5, flag::MMAPABLE, &Arc::default(), 1);
+        let pages = match &*m.elements() {
+            Elements::Array(Values::Pages(pages)) => pages.clone(),
+            _ => unreachable!(),
+        };
+        pages.fill(0, &[], None).unwrap();
+        pages.store(24, &[1]);
+        assert_eq!(m.hash(), Some(sha256(&[0; 24])));
+        pages.store(7, &[1]);
+        let mut whole = [0; 24];
+        whole[7] = 1;
+        assert_eq!(m.hash(), Some(sha256(&whole)));
+        // The other types have none.
+        for kind in [TYPE_HASH, TYPE_LRU_HASH, TYPE_QUEUE, TYPE_STACK] {
+            assert_eq!(map(kind, 2).hash(), None, "{kind}");
+        }
     }
 
     #[test]

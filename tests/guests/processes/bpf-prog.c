@@ -55,6 +55,14 @@
    what 7.0 and master agree on: 7.0 compares with 32 zero bytes for a
    map fd_array_cnt binds, and before it reads the instructions after the
    one that names the map.
+   bpf-prog-map-hash: the SHA-256 of a map's values that
+   BPF_OBJ_GET_INFO_BY_FD gives (struct bpf_map_info's hash), which only a
+   frozen array has: which error comes first of the type's and the size's,
+   the freeze's and that of a hash that cannot be written, and what is
+   written then; values whose size is no multiple of 8, with what a
+   mapping wrote between them; a hash asked for again once a program has
+   written the frozen array; and the hash as a program reads it, at the
+   start of the map's own struct.
    bpf-prog-context: the context, struct __sk_buff, read and written
    (cb[]) at the offsets and sizes a socket filter may use, and the
    helpers of a socket filter: bpf_skb_load_bytes and its relative form
@@ -4496,6 +4504,226 @@ static int case_testrun(void) {
     return 0;
 }
 
+/* struct bpf_map_info to hash_size and the padding after it. */
+struct hash_info {
+    uint32_t words[22];
+    uint64_t hash;
+    uint32_t hash_size, pad;
+};
+_Static_assert(sizeof(struct hash_info) == 104, "struct bpf_map_info's size");
+
+static struct hash_info hash_info;
+static unsigned char sha[32];
+
+/* The map's info, with a hash of `size` bytes asked for at `to`. */
+static long ask_hash(int m, void *to, uint32_t size) {
+    memset(&hash_info, 0, sizeof hash_info);
+    hash_info.hash = (uintptr_t)to;
+    hash_info.hash_size = size;
+    uint64_t get[2] = {(uint32_t)m | (uint64_t)sizeof hash_info << 32, (uintptr_t)&hash_info};
+    return bpf(15, get, sizeof get);
+}
+static void say_hash(const char *name, int m) {
+    memset(sha, 0, sizeof sha);
+    long r = ask_hash(m, sha, 32);
+    char text[65];
+    for (int i = 0; i < 32; i++) sprintf(text + 2 * i, "%02x", sha[i]);
+    say("%s: %ld %s", name, r, text);
+}
+/* The same for an error: whether the rest of the info was written. */
+static void say_ask(const char *name, int m, void *to, uint32_t size) {
+    long r = ask_hash(m, to, size);
+    say("%s: %ld, info written %d", name, r, hash_info.words[0] != 0);
+}
+static long freeze(int m) {
+    uint32_t a[1] = {(uint32_t)m};
+    return bpf(22, a, sizeof a);
+}
+/* The `index`th value from `bytes`, as BPF_MAP_UPDATE_ELEM writes it. */
+static long put_value(int m, uint32_t index, const void *bytes) {
+    uint64_t a[4] = {(uint32_t)m, (uintptr_t)&index, (uintptr_t)bytes, 0};
+    return bpf(2, a, sizeof a);
+}
+/* A run of the program on a packet of no interest: its result, and R0. */
+static long run_once(int prog, uint32_t *r0) {
+    static const unsigned char zero[6];
+    frame(zero, 0x0806, 64);
+    struct test_attr t = run_of(prog, 64);
+    long r = bpf(PROG_TEST_RUN, &t, sizeof t);
+    if (r0) *r0 = t.retval;
+    return r;
+}
+/* Whether a program reads `want` at the start of the map's own struct. */
+static int program_reads(int m, const unsigned char *want) {
+    int same = 1;
+    for (int16_t at = 0; at < 32; at += 4) {
+        int prog = PROGRAM(LD_MAP(1, m), LDX_W(0, 1, at), EXIT());
+        uint32_t word, r0 = 0;
+        memcpy(&word, want + at, 4);
+        if (prog < 0 || run_once(prog, &r0) || r0 != word) same = 0;
+        if (prog >= 0) close(prog);
+    }
+    return same;
+}
+
+static int case_map_hash(void) {
+    static const unsigned char none[32];
+    unsigned char bytes[5000];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (unsigned char)(i * 7 + 3);
+    void *const bad = (void *)8;
+    own_network();
+
+    /* Which error comes first. */
+    int array = map(2, 4, 8, 3, 0);
+    put_value(array, 1, bytes);
+    for (int frozen = 0; frozen < 2; frozen++) {
+        if (frozen) say("freeze %ld", freeze(array));
+        say_ask("no hash", array, NULL, 0);
+        say_ask("a size alone", array, NULL, 32);
+        say_ask("size 0", array, sha, 0);
+        say_ask("size 31", array, sha, 31);
+        say_ask("size 33", array, sha, 33);
+        say_ask("size 31, hash not writable", array, bad, 31);
+        /* The last hash of a frozen array that is asked for is the one a
+           program reads, though it could not be written. */
+        say("a program reads zeros %d", program_reads(array, none));
+        say_ask("hash not writable", array, bad, 32);
+        say("a program reads zeros %d", program_reads(array, none));
+        if (!frozen) say_ask("hash", array, sha, 32);
+    }
+    say_hash("frozen", array);
+    say("  type %u, entries %u, hash there %d, hash size %u", hash_info.words[0], hash_info.words[4],
+        hash_info.hash == (uintptr_t)sha, hash_info.hash_size);
+    say("  a program reads it %d", program_reads(array, sha));
+    unsigned char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED || munmap(page + 4096, 4096)) return 1;
+    memset(page, 0xee, 4096);
+    long r = ask_hash(array, page + 4096 - 16, 32);
+    say("hash cut by a page's end: %ld, first 16 bytes %d, before them %d, info written %d", r,
+        !memcmp(page + 4096 - 16, sha, 16), page[4096 - 17] == 0xee, hash_info.words[0] != 0);
+    munmap(page, 4096);
+    close(array);
+
+    /* The types that have no hash, frozen. */
+    {
+        int inner = map(2, 4, 4, 1, 0);
+        uint32_t outer[32] = {12, 4, 4, 2, 0, (uint32_t)inner};
+        static const struct {
+            const char *name;
+            uint32_t type, key, value, flags;
+        } types[] = {{"hash", 1, 4, 8, 0}, {"LRU hash", 9, 4, 8, 0},    {"trie", 11, 8, 8, 1},
+                     {"queue", 22, 0, 8, 0}, {"stack", 23, 0, 8, 0}, {"bloom filter", 30, 0, 8, 0}};
+        for (size_t i = 0; i < COUNT(types); i++) {
+            int m = map(types[i].type, types[i].key, types[i].value, 4, types[i].flags);
+            long before = ask_hash(m, sha, 32);
+            long frozen = freeze(m);
+            say("%s: made %d, hash %ld, freeze %ld, hash %ld", types[i].name, m >= 0, before, frozen,
+                ask_hash(m, sha, 32));
+            close(m);
+        }
+        for (int i = 0; i < 2; i++) {
+            outer[0] = 12 + (uint32_t)i;
+            int m = (int)bpf(0, outer, sizeof outer);
+            long frozen = freeze(m);
+            say("%s of maps: made %d, freeze %ld, hash %ld", i ? "hash" : "array", m >= 0, frozen,
+                ask_hash(m, sha, 32));
+            close(m);
+        }
+        close(inner);
+    }
+
+    /* Values take a multiple of 8 bytes, whatever their size, and all
+       count, written or not. */
+    static const uint32_t sizes[] = {1, 4, 5, 7, 8, 12, 16, 4095, 5000};
+    for (size_t i = 0; i < COUNT(sizes); i++) {
+        for (int written = 0; written < 2; written++) {
+            int m = map(2, 4, sizes[i], 3, 0);
+            if (written && (put_value(m, 0, bytes) || put_value(m, 2, bytes))) say("not written");
+            freeze(m);
+            char name[64];
+            snprintf(name, sizeof name, "3 values of %u bytes, %s", sizes[i], written ? "2 written" : "none written");
+            say_hash(name, m);
+            close(m);
+        }
+    }
+    {
+        int m = map(2, 4, 8, 1, 1 << 7);
+        put_value(m, 0, bytes);
+        freeze(m);
+        say_hash("values programs only read", m);
+        close(m);
+        m = map(2, 4, 8, 3, 1 << 12);
+        put_value(m, 1, bytes);
+        freeze(m);
+        say_hash("an array with BPF_F_INNER_MAP", m);
+        close(m);
+    }
+
+    /* A mappable array: a mapping that writes holds the freeze off. What it
+       wrote in the room a value takes past its size counts, and what it
+       wrote past the last value, on the same page, does not. */
+    for (int past = 0; past < 3; past++) {
+        int m = map(2, 4, 5, 700, 1 << 10);
+        unsigned char *at = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        if (at == MAP_FAILED) return 1;
+        memcpy(at + 8, "value", 5);
+        memcpy(at + 699 * 8, "last!", 5);
+        if (past) at[past == 1 ? 13 : 700 * 8] = 1;
+        say("mapped: freeze %ld", freeze(m));
+        say_ask("mapped: hash", m, sha, 32);
+        munmap(at, 8192);
+        const unsigned char *seen = mmap(NULL, 8192, PROT_READ, MAP_SHARED, m, 0);
+        say("mapped to read: freeze %ld", freeze(m));
+        say_hash(past == 0   ? "mappable"
+                 : past == 1 ? "mappable, a byte past a value"
+                             : "mappable, a byte past the last value",
+                 m);
+        if (past == 1) {
+            int prog = PROGRAM(ST_W(10, -4, 1), LD_MAP(1, m), MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP),
+                               JEQ(0, 0, 1), ST_B(0, 0, 'V'), MOV(0, 0), EXIT());
+            say("a program writes it %ld, seen %.5s", prog < 0 ? prog : run_once(prog, NULL), seen + 8);
+            say_hash("mappable, written once frozen", m);
+            close(prog);
+        }
+        munmap((void *)seen, 8192);
+        close(m);
+    }
+
+    /* A frozen array a program still writes: each hash is of the values as
+       they are then, and the program reads the last one asked for. */
+    {
+        int m = map(2, 4, 8, 1, 0);
+        put_value(m, 0, bytes);
+        freeze(m);
+        say("frozen: update %ld", put_value(m, 0, bytes));
+        say_hash("before the program", m);
+        unsigned char first[32];
+        memcpy(first, sha, 32);
+        int prog = PROGRAM(LD_VALUE(1, m, 0), LDX_W(2, 1, 0), ADD(2, 1), STX_W(1, 2, 0), MOV(0, 0), EXIT());
+        say("a program writes the value %ld", prog < 0 ? prog : run_once(prog, NULL));
+        say("  a program reads the hash from before %d", program_reads(m, first));
+        say_hash("after the program", m);
+        say("  another %d", memcmp(first, sha, 32) != 0);
+        say("  a program reads it %d", program_reads(m, sha));
+        close(prog);
+        prog = PROGRAM(ST_W(10, -4, 0), ST_DW(10, -16, 77), LD_MAP(1, m), MOV_REG(2, 10), ADD(2, -4),
+                       MOV_REG(3, 10), ADD(3, -16), MOV(4, 0), CALL(UPDATE), EXIT());
+        uint32_t r0 = 1;
+        r = prog < 0 ? prog : run_once(prog, &r0);
+        say("a program updates the value %ld, R0 %u", r, r0);
+        say_hash("after its update", m);
+        close(prog);
+
+        /* A descriptor only for writing asks as well as any. */
+        uint32_t by_id[3] = {hash_info.words[1], 0, 1 << 4};
+        int wo = (int)bpf(14, by_id, sizeof by_id);
+        say_hash("by a write-only descriptor", wo);
+        close(wo);
+        close(m);
+    }
+    return 0;
+}
+
 /* bpf-prog-cfg. Not here: a loop, which Linux takes from a loader with
    CAP_BPF as a bounded loop and the verifier here refuses. The one jump
    back here lands in the second half of a 64-bit constant, which both
@@ -4964,6 +5192,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-verify")) return case_verify();
     if (!strcmp(mode, "bpf-prog-maps")) return case_maps();
     if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
+    if (!strcmp(mode, "bpf-prog-map-hash")) return case_map_hash();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();
     if (!strcmp(mode, "bpf-prog-attach")) return case_attach();
     if (!strcmp(mode, "bpf-prog-corpus")) return case_corpus();

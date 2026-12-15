@@ -884,6 +884,61 @@ fn map_information_reads_only_the_hash_and_its_size_of_the_callers() {
     assert_eq!(kept, [0xaa; 88]);
 }
 
+/// bpf-prog-map-hash's rows of the errors: the type's and the size's, then
+/// the freeze's, then that of a hash that cannot be written.
+#[test]
+fn map_information_has_a_frozen_arrays_hash() {
+    const MAP_FREEZE: u64 = 22;
+    let (mut k, mut t, m) = setup();
+    let array = create(&mut k, &mut t, &m, map(ARRAY, 4, 5, 3, 0));
+    let hash = create(&mut k, &mut t, &m, map(HASH, 4, 8, 4, 0));
+    let mut ask = |fd: u64, to: u64, size: u32| {
+        m.write(GuestAddr(INFO), &[0; 104]).unwrap();
+        m.write(GuestAddr(INFO + 88), &to.to_le_bytes()).unwrap();
+        m.write(GuestAddr(INFO + 96), &size.to_le_bytes()).unwrap();
+        info(&mut k, &mut t, &m, fd, 104)
+    };
+    let einval = errno(Errno::EINVAL);
+    for size in [0, 31, 33] {
+        assert_eq!(ask(array, UNMAPPED, size), einval, "{size}");
+    }
+    assert_eq!(ask(array, 0, 32), einval);
+    assert_eq!(ask(array, UNMAPPED, 32), errno(Errno::EPERM));
+    assert_eq!(ask(hash, UNMAPPED, 32), einval);
+    for fd in [array, hash] {
+        let attr = Attr::default().half(0, fd as u32);
+        assert_eq!(bpf(&mut k, &mut t, &m, MAP_FREEZE, &attr), 0);
+    }
+    let mut ask = |fd: u64, to: u64, size: u32| {
+        m.write(GuestAddr(INFO), &[0; 104]).unwrap();
+        m.write(GuestAddr(INFO + 88), &to.to_le_bytes()).unwrap();
+        m.write(GuestAddr(INFO + 96), &size.to_le_bytes()).unwrap();
+        info(&mut k, &mut t, &m, fd, 104)
+    };
+    let kind = || {
+        let mut kind = [0; 4];
+        m.read(GuestAddr(INFO), &mut kind).unwrap();
+        u32::from_le_bytes(kind)
+    };
+    assert_eq!(ask(hash, VALUE, 32), einval);
+    assert_eq!(ask(array, UNMAPPED, 31), einval);
+    // Nothing else is written where the hash cannot be, though its start is.
+    assert_eq!(ask(array, UNMAPPED, 32), errno(Errno::EFAULT));
+    assert_eq!(kind(), 0);
+    let want = crate::sha256::sha256(&[0; 24]);
+    let end = DATA + PAGE_SIZE;
+    assert_eq!(ask(array, end - 10, 32), errno(Errno::EFAULT));
+    let mut start = [0; 10];
+    m.read(GuestAddr(end - 10), &mut start).unwrap();
+    assert_eq!(start, want[..10]);
+    assert_eq!(kind(), 0);
+    assert_eq!(ask(array, VALUE, 32), 0);
+    let mut got = [0; 32];
+    m.read(GuestAddr(VALUE), &mut got).unwrap();
+    assert_eq!(got, want);
+    assert_eq!(u64::from(kind()), u64::from(ARRAY));
+}
+
 /// Where a batch's keys, values and `out_batch` go.
 const KEYS: u64 = DATA + 0x600;
 const VALUES: u64 = DATA + 0x700;

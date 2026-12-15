@@ -1,9 +1,10 @@
 //! What the BPF file system's inodes do (Linux's `kernel/bpf/inode.c`):
-//! `BPF_OBJ_PIN` leaves a map or a program in a file there and `BPF_OBJ_GET` takes a
-//! descriptor of it again (`bpf_obj_pin_user`, `bpf_obj_get_user`); its
-//! directories make no files but those, directories and symbolic links
-//! (`bpf_dir_iops`), and look up no name with a dot that is not there
-//! (`bpf_lookup`). A mount of it is [`crate::mounts`]'.
+//! `BPF_OBJ_PIN` leaves a map or a program in a file there and
+//! `BPF_OBJ_GET` takes a descriptor of it again (`bpf_obj_pin_user`,
+//! `bpf_obj_get_user`); its directories make no files but those,
+//! directories and symbolic links (`bpf_dir_iops`), and look up no name
+//! with a dot that is not there (`bpf_lookup`). A mount of it is
+//! [`crate::mounts`]'.
 use paludarium_types::Errno;
 
 use crate::syscalls::Context;
@@ -110,8 +111,8 @@ fn path_dir(file_flags: u32, path_fd: u32) -> Result<u64, Errno> {
 
 /// `BPF_OBJ_PIN`, as Linux's `bpf_obj_pin` and `bpf_obj_do_pin`: no flag
 /// but `BPF_F_PATH_FD` (`EINVAL`), a map's or a program's descriptor
-/// (`EINVAL` for anything else), then a new name (`EEXIST`, or `ENOENT` with a slash
-/// after it) on a writable mount (`EROFS`) in a BPF file system's
+/// (`EINVAL` for anything else), then a new name (`EEXIST`, or `ENOENT`
+/// with a slash after it) on a writable mount (`EROFS`) in a BPF file system's
 /// directory (`EPERM`), which the thread may write and search (`EACCES`):
 /// a regular file of mode 0600 less the umask, the thread's, that holds
 /// the map or the program.

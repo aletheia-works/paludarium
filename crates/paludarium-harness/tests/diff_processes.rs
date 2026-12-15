@@ -516,6 +516,8 @@ mod linux {
         // Its maps need CAP_BPF.
         bpf_prog_load => ("bpf-prog-load", "bpf", root),
         // Its maps need CAP_BPF.
+        bpf_prog_map_hash => ("bpf-prog-map-hash", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_maps => ("bpf-prog-maps", "bpf-prog", root),
         // Its programs need CAP_BPF, and its mount CAP_SYS_ADMIN.
         bpf_prog_pin => ("bpf-prog-pin", "bpf-prog", root),

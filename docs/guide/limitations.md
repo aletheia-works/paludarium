@@ -1048,10 +1048,8 @@ still follow 7.0 and are moving to master
   `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused once the map is made (7.0
   refuses it before the NUMA node and the type, so another error may come
   first here). Map IDs are the emulated machine's, so they
-  start at 1 and do not see the host's maps. A map's SHA-256
-  (`bpf_map_info.hash`) is `EINVAL`, so the SHA-256 a program reads at the
-  start of a map's own struct is always 0, where Linux's holds the hash
-  once it has been asked for. A program reads that struct as the test
+  start at 1 and do not see the host's maps. A program reads a map's own
+  struct as the test
   machines' kernel lays it out, not as upstream v7.0 or master do:
   Ubuntu's Linux 7.0 carries a `u32 excl` after the SHA-256 (from Linux
   7.2's 0fb6c9ed6493, which 7.3 removed again), so its members from `ops`

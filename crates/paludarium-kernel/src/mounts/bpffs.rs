@@ -1,7 +1,7 @@
 //! The BPF file system's mounts (Linux's `kernel/bpf/inode.c`): the
 //! options `bpf_parse_param` takes, the root `bpf_fill_super` makes and
-//! what `bpf_show_options` shows of them. Its files, the objects
-//! `BPF_OBJ_PIN` leaves there, are [`crate::bpf`]'s.
+//! what `bpf_show_options` shows of them. Its files, the maps and the
+//! programs `BPF_OBJ_PIN` leaves there, are [`crate::bpf_fs`]'s.
 use std::sync::Arc;
 
 use paludarium_host::{ClockId, HostFs};

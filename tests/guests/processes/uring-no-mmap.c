@@ -118,10 +118,11 @@ static void reap(struct ring *r, const char *label) {
     __atomic_store_n(at(r, r->p.cq_off.head), head, __ATOMIC_RELEASE);
 }
 
+/* Whether the descriptor maps `offset`. Its error, ENOMEM in Linux 7.0 and
+ * EINVAL in master (df645b745941), is left to a unit test. */
 static void maps(struct ring *r, const char *label, long offset) {
     void *m = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, offset);
-    int error = m == MAP_FAILED ? errno : 0;
-    printf("%s: %d\n", label, error);
+    printf("%s: refused=%d\n", label, m == MAP_FAILED);
 }
 
 static void checks(void) {

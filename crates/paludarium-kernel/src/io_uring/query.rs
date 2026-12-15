@@ -2,7 +2,8 @@
 //! `struct io_uring_query_hdr`, each asking what the kernel knows of one
 //! subject, with or without a ring.
 //!
-//! The answers are Linux 7.0's, as the ring's setup reports its features:
+//! The answers are Linux 7.0's, but for the features, which are Linux
+//! master's, as the ring's setup reports them:
 //! the opcodes, flags and sizes 7.0 knows, whether or not this emulator
 //! takes them (its setup flags and zero-copy receive are in the
 //! limitations).

@@ -6304,7 +6304,7 @@ mod io_uring {
         let fd = f.ret(425, &[3, p]);
         assert!(fd < 1024);
         assert_eq!((u32_at(&f, p), u32_at(&f, p + 4)), (4, 8));
-        assert_eq!(u32_at(&f, p + 20), 0x3ffff);
+        assert_eq!(u32_at(&f, p + 20), 0x7ffff);
         // sq_off: head, tail, ring_mask, ring_entries, flags, dropped, array.
         let sq_off: Vec<u32> = (0..7).map(|i| u32_at(&f, p + 40 + 4 * i)).collect();
         assert_eq!(sq_off, [0, 4, 16, 24, 36, 32, 192]);
@@ -6762,7 +6762,7 @@ mod io_uring {
         // The descriptor maps neither queue.
         for offset in [0, OFF_SQES] {
             let ret = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, offset]);
-            assert_eq!(ret, errno(Errno::ENOMEM));
+            assert_eq!(ret, errno(Errno::EINVAL));
         }
         // Unmapped, the pages stay the ring's, with the entry pushed.
         push(&mut f, &r, 1, &sqe(0, 8));
@@ -6835,8 +6835,20 @@ mod io_uring {
         );
         assert_eq!(
             f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, 0x8000_0000]),
-            errno(Errno::ENOMEM)
+            errno(Errno::EINVAL)
         );
+        // Nor with MAP_FIXED at no address, at no region's offset or no
+        // group's.
+        for offset in [0x2000_0000, 0x8000_0000 | 9 << 16] {
+            let ret = f.ret(9, &[0, 4096, 3, MAP_SHARED | 0x10, fd, offset]);
+            assert_eq!(ret, errno(Errno::EINVAL), "{offset:#x}");
+        }
+        // Nor with a hint within the first page, which is none, at no
+        // region's offset.
+        for hint in [1, 0xfff] {
+            let ret = f.ret(9, &[hint, 4096, 3, MAP_SHARED, fd, 0x2000_0000]);
+            assert_eq!(ret, errno(Errno::EINVAL), "{hint:#x}");
+        }
         assert_eq!(f.ret(9, &[0, 4096, 3, 2, fd, 0]), errno(Errno::EINVAL));
         // The CQ ring's offset, or a page into the region, maps the rings.
         let rings = f.ret(9, &[0, 4096, 1, MAP_SHARED, fd, 0x0800_0000]);
@@ -7226,7 +7238,11 @@ mod io_uring {
         for (buffer, e) in [
             ((0, 1), Errno::EFAULT),
             ((buf, 0), Errno::EFAULT),
+            // Linux master takes up to 1 TiB (b4e41050b212), but no more
+            // than 2^28 - 1 pages.
             ((buf, (1 << 30) + 1), Errno::EFAULT),
+            ((buf, (1 << 40) + 1), Errno::EINVAL),
+            ((buf, 1 << 40), EOVERFLOW),
             ((buf, -1i64 as u64), Errno::EINVAL),
             ((-4096i64 as u64, 4096), EOVERFLOW),
             ((0x40_0000, 4096), Errno::EFAULT),
@@ -7563,6 +7579,81 @@ mod io_uring {
     }
 
     #[test]
+    fn an_extended_update_takes_described_buffers_as_linux_master_does() {
+        const UPDATE: u64 = 16;
+        const EOPNOTSUPP: Errno = Errno(95);
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (arg, list, tags) = (DATA + 0x100, DATA + 0x200, DATA + 0x1c0);
+        let (vec, buf) = (DATA + 0x180, DATA + 0x800);
+        // `struct io_uring_regbuf_desc`: its type, flags, size, address and
+        // two descriptors, then reserved words.
+        let describe = |f: &Fixture, index: u64, words: [u64; 10]| {
+            for (i, word) in words.into_iter().enumerate() {
+                let at = list + 80 * index + 8 * i as u64;
+                f.mem.write_u64(GuestAddr(at), word).unwrap();
+            }
+        };
+        let memory = |addr: u64, len: u64| [1, len, addr, 0, 0, 0, 0, 0, 0, 0];
+        let update = |f: &mut Fixture, flags: u32, data: u64, tags: u64, count: u32| {
+            rsrc_update(f, arg, 0, data, tags, count);
+            f.mem
+                .write(GuestAddr(arg + 4), &flags.to_le_bytes())
+                .unwrap();
+            f.ret(427, &[r.fd, UPDATE, arg, 32])
+        };
+        // The flags are looked at once there are buffers.
+        for flags in [0, 1, 2] {
+            assert_eq!(update(&mut f, flags, list, 0, 1), errno(ENXIO));
+        }
+        iovecs(&f, vec, &[(buf, 0x10), (buf, 0x10)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 2]), 0);
+        for flags in [1, 3, 4] {
+            assert_eq!(update(&mut f, flags, list, 0, 1), errno(Errno::EINVAL));
+        }
+        // What a description may not have.
+        for (words, e) in [
+            ([3, 0, 0, 0, 0, 0, 0, 0, 0, 0], Errno::EINVAL),
+            ([1 | 1 << 32, 16, buf, 0, 0, 0, 0, 0, 0, 0], Errno::EINVAL),
+            ([1, 16, buf, 0, 0, 0, 0, 0, 0, 1], Errno::EINVAL),
+            ([1, 16, buf, 1, 0, 0, 0, 0, 0, 0], Errno::EINVAL),
+            ([0, 0, 0, 1 << 32, 0, 0, 0, 0, 0, 0], Errno::EINVAL),
+            ([2, 0, 0, 1, 0, 0, 0, 0, 0, 0], EOPNOTSUPP),
+            ([0, 1, 0, 0, 0, 0, 0, 0, 0, 0], Errno::EFAULT),
+            ([0, 0, buf, 0, 0, 0, 0, 0, 0, 0], Errno::EFAULT),
+            (memory(buf, 0), Errno::EFAULT),
+            (memory(0, 16), Errno::EFAULT),
+            (memory(buf, (1 << 40) + 1), Errno::EINVAL),
+            (memory(buf, u64::MAX), Errno::EINVAL),
+        ] {
+            describe(&f, 0, words);
+            assert_eq!(update(&mut f, 2, list, 0, 1), errno(e), "{words:x?}");
+        }
+        assert_eq!(update(&mut f, 2, 8, 0, 1), errno(Errno::EFAULT));
+        // Two descriptions, 80 bytes apart: a tagged buffer, and none.
+        f.mem.write(GuestAddr(DATA), b"/x\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        describe(&f, 0, memory(buf + 0x20, 4));
+        describe(&f, 1, [0; 10]);
+        f.mem.write_u64(GuestAddr(tags), 9).unwrap();
+        f.mem.write_u64(GuestAddr(tags + 8), 0).unwrap();
+        assert_eq!(update(&mut f, 2, list, tags, 2), 2);
+        let write = |index| fixed(WRITE_FIXED, fd, 0, buf + 0x20, 4, index);
+        assert_eq!(one(&mut f, &r, &write(0)), 4);
+        assert_eq!(one(&mut f, &r, &write(1)), -14);
+        // An empty slot has no tag; emptied, the buffer posts its own.
+        assert_eq!(reap(&mut f, &r), []);
+        describe(&f, 0, [0; 10]);
+        assert_eq!(update(&mut f, 2, list, tags, 1), errno(Errno::EINVAL));
+        assert_eq!(update(&mut f, 2, list, 0, 1), 1);
+        assert_eq!(reap(&mut f, &r), [(9, 0)]);
+        // The tag is read before what it tags.
+        iovecs(&f, vec, &[(buf, u64::MAX)]);
+        assert_eq!(update(&mut f, 0, vec, 8, 1), errno(Errno::EFAULT));
+        assert_eq!(update(&mut f, 0, vec, 0, 1), errno(Errno::EINVAL));
+    }
+
+    #[test]
     fn a_registered_buffer_keeps_its_pages_past_munmap() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -7745,7 +7836,8 @@ mod io_uring {
         set(&f, 1, 0);
         assert_eq!(f.ret(427, &[r.fd, 6, update, 1]), 1);
         assert_eq!(one(&mut f, &r, &on_slot(READ, 1, 0, buf, 1)), 0);
-        // Skipped, emptied; a bad descriptor empties its slot first.
+        // Skipped, emptied; a bad descriptor leaves its slot's file there,
+        // as in Linux master (e5a346e4309d), where 7.0 empties it first.
         fds(&f, list, &[-2, -1]);
         set(&f, 0, 0);
         assert_eq!(f.ret(427, &[r.fd, 6, update, 2]), 2);
@@ -7753,7 +7845,10 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &on_slot(READ, 1, 0, buf, 1)), -9);
         fds(&f, list, &[99]);
         assert_eq!(f.ret(427, &[r.fd, 6, update, 1]), errno(Errno::EBADF));
-        assert_eq!(one(&mut f, &r, &on_slot(READ, 0, 0, buf, 2)), -9);
+        assert_eq!(one(&mut f, &r, &on_slot(READ, 0, 0, buf, 2)), 2);
+        fds(&f, list, &[r.fd as i32]);
+        assert_eq!(f.ret(427, &[r.fd, 6, update, 1]), errno(Errno::EBADF));
+        assert_eq!(one(&mut f, &r, &on_slot(READ, 0, 0, buf, 2)), 2);
         fds(&f, list, &[other, 99]);
         assert_eq!(f.ret(427, &[r.fd, 6, update, 2]), 1);
         // Unregistering takes arguments of none, then they are gone.
@@ -8164,11 +8259,11 @@ mod io_uring {
         assert!(mapped < 1 << 47, "{mapped:#x}");
         assert_eq!(
             f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0x8000_0000 | 1 << 16]),
-            errno(Errno::ENOMEM)
+            errno(Errno::EINVAL)
         );
         assert_eq!(
             f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0x8000_0000 | 3 << 16]),
-            errno(Errno::ENOMEM)
+            errno(Errno::EINVAL)
         );
         // An empty group of provided buffers gives way; one with some, not.
         assert_eq!(one(&mut f, &r, &provide(1, DATA, 4, 3, 0)), 0);
@@ -8256,6 +8351,74 @@ mod io_uring {
         );
         assert_eq!(bytes(&f, buf + 4, 6), b"efghij");
         assert_eq!(head(&mut f, &r, 2), 1);
+    }
+
+    #[test]
+    fn an_incremental_buffer_ends_with_fewer_than_min_left_bytes() {
+        // Linux master's 7deba791ad49; `min_left` is reserved in 7.0.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let buf = DATA + 0x800;
+        let fd = file(&mut f, b"/m\0", b"abcdefghijkl");
+        let page = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        let reg = DATA + 0x500;
+        let register = |f: &mut Fixture, flags: u16, min_left: u32, resv: u32| {
+            let mut bytes = [0; 40];
+            bytes[..8].copy_from_slice(&page.to_le_bytes());
+            bytes[8] = 4;
+            bytes[12] = 1;
+            bytes[14..16].copy_from_slice(&flags.to_le_bytes());
+            bytes[16..20].copy_from_slice(&min_left.to_le_bytes());
+            bytes[20..24].copy_from_slice(&resv.to_le_bytes());
+            f.mem.write(GuestAddr(reg), &bytes).unwrap();
+            f.ret(427, &[r.fd, 22, reg, 1])
+        };
+        assert_eq!(register(&mut f, 0, 4, 0), errno(Errno::EINVAL));
+        assert_eq!(register(&mut f, 2, 4, 1), errno(Errno::EINVAL));
+        assert_eq!(register(&mut f, 2, 4, 0), 0);
+        entry(&f, page, 0, buf, 10, 5);
+        entry(&f, page, 1, buf + 0x10, 10, 6);
+        tail(&f, page, 2);
+        // Four bytes left are enough, three are not.
+        let read = |len| select(READ, fd, 0, len, 1);
+        assert_eq!(
+            one_flags(&mut f, &r, &read(6)),
+            (6, BUFFER | BUF_MORE | 5 << 16)
+        );
+        assert_eq!(one_flags(&mut f, &r, &read(1)), (1, BUFFER | 5 << 16));
+        assert_eq!((head(&mut f, &r, 1), u32_at(&f, page + 8)), (1, 0));
+        assert_eq!(one_flags(&mut f, &r, &read(7)), (7, BUFFER | 6 << 16));
+        assert_eq!(head(&mut f, &r, 1), 2);
+    }
+
+    #[test]
+    fn buffer_rings_charge_no_memlock_as_linux_master_has_them() {
+        // Linux master's cde56daf4b93; 7.0 charges their pages.
+        let mut f = fixture();
+        let page = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(105, &[1000]), 0);
+        f.mem.write_u64(GuestAddr(DATA), 0).unwrap();
+        f.mem.write_u64(GuestAddr(DATA + 8), 0).unwrap();
+        assert_eq!(f.ret(160, &[8, DATA]), 0);
+        let r = ring(&mut f);
+        assert_eq!(pbuf(&mut f, &r, page, 4, 1, 0), 0);
+        assert_eq!(pbuf(&mut f, &r, 0, 4, 2, 1), 0);
+        iovecs(&f, DATA + 0x100, &[(DATA, 1)]);
+        assert_eq!(
+            f.ret(427, &[r.fd, 0, DATA + 0x100, 1]),
+            errno(Errno::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn a_group_holds_65536_provided_buffers() {
+        // Linux master's ca55f98d6ff1; 7.0 stops at 65535.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let buf = DATA + 0x800;
+        assert_eq!(one(&mut f, &r, &provide(65536, buf, 1, 7, 0)), 0);
+        assert_eq!(one(&mut f, &r, &provide(1, buf, 1, 7, 0)), -75);
+        assert_eq!(one(&mut f, &r, &remove(65536, 7)), 65536);
     }
 
     #[test]
@@ -10331,11 +10494,10 @@ mod io_uring {
             ((0, 100, 0, 0, 0, 0), einval),
             ((user + 8, 4096, 1, 0, 0, 0), einval),
             ((u64::MAX - 4095, 8192, 1, 0, 0, 0), errno(EOVERFLOW)),
-            // As many page pointers as `kvmalloc` refuses, for the
-            // program's pages too (Linux master's `io_pin_pages` gives
-            // EOVERFLOW there).
+            // As many page pointers as `kvmalloc` refuses; Linux master's
+            // `io_pin_pages` looks first for the program's (3996771b8f75).
             ((0, 1 << 40, 0, 0, 0, 0), errno(Errno::ENOMEM)),
-            ((user, 1 << 40, 1, 0, 0, 0), errno(Errno::ENOMEM)),
+            ((user, 1 << 40, 1, 0, 0, 0), errno(EOVERFLOW)),
             // Memory it cannot pin for writing.
             ((0x7000_0000_0000, 4096, 1, 0, 0, 0), efault),
         ] {
@@ -10364,7 +10526,7 @@ mod io_uring {
         assert_eq!(f.mem.read_u64(GuestAddr(desc + 24)).unwrap(), 0);
         assert_eq!(
             f.ret(9, &[0, 4096, 3, MAP_SHARED, other.fd, PARAM_REGION]),
-            errno(Errno::ENOMEM)
+            errno(Errno::EINVAL)
         );
         // A description it cannot write back frees the region.
         let third = ring(&mut f);
@@ -10459,6 +10621,44 @@ mod io_uring {
         assert_eq!(mem_region(&mut f, c.fd, (0, 0), desc, page), enomem);
     }
 
+    #[test]
+    fn a_region_charges_the_pages_allocated_past_it_if_they_fit() {
+        // Linux master's f12f0234cc14; 7.0 charges the region's alone.
+        let desc = DATA + 0x1100;
+        let enomem = errno(Errno::ENOMEM);
+        // With three pages charged, a region of one fits a limit of four or
+        // five; with the four allocated for them, only five.
+        for (limit, user, then) in [
+            (4, false, enomem),
+            (5, false, 0),
+            (4, true, 0),
+            (3, false, enomem),
+        ] {
+            let mut f = fixture();
+            let at = f.ret(9, &[0, 3 << 12, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(f.ret(105, &[1000]), 0);
+            f.mem.write_u64(GuestAddr(DATA), limit << 12).unwrap();
+            f.mem.write_u64(GuestAddr(DATA + 8), limit << 12).unwrap();
+            assert_eq!(f.ret(160, &[8, DATA]), 0);
+            let (a, b) = (ring(&mut f), ring(&mut f));
+            let three = if user {
+                (at, 3 << 12, 1, 0, 0, 0)
+            } else {
+                (0, 3 << 12, 0, 0, 0, 0)
+            };
+            assert_eq!(mem_region(&mut f, a.fd, (0, 0), desc, three), 0);
+            let one = (0, 4096, 0, 0, 0, 0);
+            let ret = mem_region(&mut f, b.fd, (0, 0), desc, one);
+            assert_eq!(ret, then, "{limit} {user}");
+            // All of it goes back with the ring.
+            assert_eq!(f.ret(3, &[a.fd]), 0);
+            let c = ring(&mut f);
+            let left = if then == 0 { limit - 1 } else { limit };
+            let rest = (0, left << 12, 0, 0, 0, 0);
+            assert_eq!(mem_region(&mut f, c.fd, (0, 0), desc, rest), 0);
+        }
+    }
+
     const QUERY: u64 = 35;
     const ERANGE: Errno = Errno(34);
     const EOPNOTSUPP: Errno = Errno(95);
@@ -10497,7 +10697,8 @@ mod io_uring {
         for word in [65u32, 38] {
             opcodes.extend_from_slice(&word.to_le_bytes());
         }
-        for mask in [(1u64 << 18) - 1, (1 << 21) - 1, 0xff, 0x7f] {
+        // The features are Linux master's, as the ring's are.
+        for mask in [(1u64 << 19) - 1, (1 << 21) - 1, 0xff, 0x7f] {
             opcodes.extend_from_slice(&mask.to_le_bytes());
         }
         opcodes.extend_from_slice(&3u32.to_le_bytes());
@@ -11852,6 +12053,25 @@ mod io_uring {
         assert_eq!(batch(&mut f, &r, &[open, after]), [(1, -2), (9, -125)]);
     }
 
+    #[test]
+    fn an_o_path_open_goes_in_no_registered_slot() {
+        // Linux master's e49d11587879; 7.0 puts it there.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let a = named(&f, DATA, b"/a");
+        let fd = f.ret(2, &[a, 0o102, 0o600]);
+        fds(&f, DATA + 0x400, &[fd as i32, -1]);
+        assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 2]), 0);
+        for slot in [1, 2, u32::MAX] {
+            let mut open = fs(18, CWD, 0, a, 0, 0o10000000);
+            open[44..48].copy_from_slice(&slot.to_le_bytes());
+            assert_eq!(one(&mut f, &r, &open), -9, "{slot}");
+        }
+        // The slot's file stays, and the empty one stays empty.
+        assert_eq!(one(&mut f, &r, &on_slot(FSYNC, 0, 0, 0, 0)), 0);
+        assert_eq!(one(&mut f, &r, &on_slot(FSYNC, 1, 0, 0, 0)), -9);
+    }
+
     /// A request that finds its file taken and waits again still holds its
     /// registered file.
     #[test]
@@ -12146,7 +12366,9 @@ mod io_uring {
         assert_eq!(f.ret(157, &[38, 1, 0, 0, 0]), 0);
         assert_eq!(restrict_task(&mut f, 0, &[(1, 0), (0, 9)]), 0);
         f.thread.state.credentials.effective = admin;
-        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), errno(Errno::EPERM));
+        // They do not allow registering others, which Linux master holds
+        // descriptor -1 to (4a93427e99a8) and 7.0 does not.
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), eacces);
         // A ring from before has none.
         let read = rw(READ, 0, HERE, DATA, 1);
         assert_eq!(one(&mut f, &before, &nop(1, 0, 0, 0, 0)), 0);
@@ -12164,6 +12386,27 @@ mod io_uring {
         assert_eq!(f.ret(427, &[d.fd, 12, 0, 0]), eacces);
         assert_eq!(f.ret(427, &[d.fd, 9, 0, 0]), 1);
         assert_eq!(f.ret(426, &[d.fd, 0, 0, 0]), errno(EBADFD));
+    }
+
+    #[test]
+    fn a_task_s_restrictions_hold_the_registrations_without_a_ring() {
+        // Linux master's 4a93427e99a8; 7.0 holds none of them.
+        let (einval, eacces) = (errno(Errno::EINVAL), errno(Errno::EACCES));
+        let mut f = fixture();
+        // Restrictions that allow registering restrictions: there may be no
+        // others. The opcode is looked at first.
+        assert_eq!(restrict_task(&mut f, 0, &[(0, 11)]), 0);
+        assert_eq!(restrict_task(&mut f, 0, &[(0, 11)]), errno(Errno::EPERM));
+        assert_eq!(f.ret(427, &[NO_RING, 38, 0, 0]), einval);
+        // No query, no message and no filter.
+        for opcode in [8, 31, 35, 37] {
+            assert_eq!(f.ret(427, &[NO_RING, opcode, 0, 0]), eacces, "{opcode}");
+        }
+        // Those that name only requests hold no registration.
+        let mut f = fixture();
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), 0);
+        assert_eq!(f.ret(427, &[NO_RING, 35, 0, 0]), 0);
+        assert_eq!(restrict_task(&mut f, 0, &[(1, 0)]), errno(Errno::EPERM));
     }
 
     /// A classic BPF instruction.

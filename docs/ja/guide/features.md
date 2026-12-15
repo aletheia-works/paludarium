@@ -2244,8 +2244,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   バッファーを登録します。調べる順は次のとおりです。
   - まだ登録していないこと（`EBUSY`）と、1 から 16384 個であること（`EINVAL`）。
   - それぞれの `iovec`（`EFAULT`。長さが負なら `EINVAL`）。長さのない null は空のスロットです。
-  - 長さが 1 バイトから 1 GiB であること（`EFAULT`）と、終わりがアドレス空間を越えないこと
-    （`EOVERFLOW`）。
+  - 長さが 1 バイト以上（`EFAULT`）で、Linux master と同じく 1 TiB 以下であること（`EINVAL`。
+    7.0 は 1 GiB まで）、終わりがアドレス空間を越えず、2²⁸ ページ未満であること（`EOVERFLOW`）。
   - ページを書き込み用に固定できること（`io_pin_pages`、`FOLL_LONGTERM`）。
     `check_vma_flags` のとおり、マップされていないか書き込めないページ、`perf` のリングか
     `memfd_secret` のファイルのページ、ディスクのファイル（ページを書き戻すもの）の共有
@@ -2271,7 +2271,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   バッファーか空を入れます。欠けのない `struct io_uring_rsrc_update2` に数があり、予約した
   欄が 0 で（`EINVAL`）、オフセットと数が一周せず（`EOVERFLOW`）、バッファーがあり
   （`ENXIO`）、スロットが範囲内（`EINVAL`）でなければなりません。更新したスロットの数を返し、
-  1 つも更新できなければ最初のスロットの誤りを返します。更新か登録の解除（最後のスロットから）
+  1 つも更新できなければ最初のスロットの誤りを返します。ここでは、Linux master と同じく、
+  タグを `iovec` より先に読みます。フラグは master の `IORING_RSRC_UPDATE_EXTENDED`
+  （`IORING_FEAT_REGBUF_TYPES`）だけで、バッファーがあることを確かめたあとに調べます。この
+  フラグでは、スロットごとに `iovec` の代わりに `struct io_uring_regbuf_desc` を取ります。中身は
+  `iovec` と同じく調べるメモリーか空で、フラグ、予約した語、記述子は持てません（`EINVAL`）。更新か登録の解除（最後のスロットから）
   でスロットを離れたバッファーは、何も持たなくなったときに、0 でなければタグを結果 0 の完了の
   `user_data` として投稿し、RLIMIT_MEMLOCK のページを返します。固定バッファーの転送と
   `IORING_NOP_FIXED_BUFFER` の NOP は、完了を投稿するまでバッファーを持ちます。失敗した登録は
@@ -2319,7 +2323,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   プロセスはそれを写し、exec は保ちます。すでに持つスレッドは断られ（`EPERM`）、
   `no_new_privs` か `CAP_SYS_ADMIN` が要ります（`EACCES`）。引数は 1 つで（`EINVAL`）、
   読む（`EFAULT`）`struct io_uring_task_restriction` にフラグも予約ビットもなく（`EINVAL`）、
-  その後に続く制限はリングのものと同じく読みます。記述子 -1 で、これと
+  その後に続く制限はリングのものと同じく読みます。制限は、Linux master（4a93427e99a8）と同じく、
+  スレッドがその後に記述子 -1 でする登録にも及びます。許していないものは `EACCES` で、別の制限の
+  登録が `EPERM` になるのは `IORING_REGISTER_RESTRICTIONS` を許しているときだけです。記述子 -1 で、これと
   `IORING_REGISTER_BPF_FILTER`、`IORING_REGISTER_SEND_MSG_RING`、`IORING_REGISTER_QUERY` 以外の
   登録をすると `EINVAL` です。
 
@@ -2408,7 +2414,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`EINVAL`）、キューは 2⁶⁴ より下に収まり（`EOVERFLOW`）、ページは書けなければいけません
     （`EFAULT`）。こうして失敗したセットアップはそこに何も書きません。成功したときに 0 にするのは
     `struct io_rings` だけです。あとでそこに何を mapping しても、unmap しても、リングは元のページを
-    使い続けます。記述子の `mmap` はどちらのキューも見せません（`ENOMEM`）。
+    使い続けます。記述子の `mmap` はどちらのキューも見せません（`EINVAL`）。
   - `IORING_SETUP_REGISTERED_FD_ONLY` には `_NO_MMAP` が要ります（`EINVAL`）。セットアップは記述子を
     作らず、スレッドの登録したリングの最初の空きスロットにリングを入れ、そのスロットを返します
     （空きがなければ `EBUSY`）。
@@ -2454,8 +2460,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     書くために固定します（`EFAULT`）。そうでなければカーネルのページは新しく 0 で、記述は
     `IORING_MAP_OFF_PARAM_REGION` をそのオフセットとして書き戻します（`EFAULT` なら領域を
     捨てます）。記述子で mapping できるのはカーネルのページだけで、全部を入れなければならず
-    （`EFAULT`）、プログラムのページは `ENOMEM` です。どちらも 2²⁸ ページからは `ENOMEM` です。
-    Linux 7.0 の `kvmalloc` がそのページの配列を断るためです。
+    （`EFAULT`）、プログラムのページは `EINVAL` です。2²⁸ ページからは、カーネルのページは
+    `ENOMEM`、プログラムのページは `EOVERFLOW` です。
+  - カーネルのページは、1024 ページまでなら 2 の累乗のページをまとめて割り当てます。Linux master
+    （f12f0234cc14）と同じく、領域より後ろのページも、上限に収まれば RLIMIT_MEMLOCK を負担させます。
+    7.0 は領域のページだけです。
   - `IORING_ENTER_EXT_ARG | _EXT_ARG_REG` で待つときは、その領域の中の
     `struct io_uring_reg_wait` のオフセットを取ります。大きさはそれと同じで（`EINVAL`）、
     オフセットは 8 の倍数で、待つための領域の中です（`EFAULT`）。フラグは `IORING_REG_WAIT_TS`
@@ -2478,8 +2487,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - データには、その大きさに入るだけの答えを書き、大きさの終わりまで 0 を書きます。
     エラーのときは全部 0 です（`EFAULT`）。ヘッダーには、結果と書いた答えのバイト数を書き
     戻します（`EFAULT`）。
-  - 答えは、リングの features と同じく Linux 7.0 のものです。リクエストのオペコード 65 個と
-    登録のオペコード 38 個、7.0 が知っている features、セットアップのフラグ
+  - 答えは Linux 7.0 のものです。ただし features は、リングのものと同じく Linux master のものです。リクエストのオペコード 65 個と
+    登録のオペコード 38 個、features、セットアップのフラグ
     （`IORING_SETUP_IOPOLL` から `_SQ_REWIND`）、enter のフラグ、`IOSQE_*` のフラグ、
     対象 3 つ。`ZCRX_REG_IMPORT`、`IORING_ZCRX_AREA_DMABUF`、制御の操作 2 つ、
     `ZCRX_FEATURE_RX_PAGE_SIZE`、64 バイトの行に置く 8 バイトの補充リングのヘッダー。
@@ -2545,9 +2554,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - `IORING_REGISTER_FILES_UPDATE` と `IORING_OP_FILES_UPDATE` は、
     `__io_sqe_files_update` と同じく、あるオフセットからのスロットのファイルを置き換えます。
     スロットが一周しないこと（`EOVERFLOW`）、ファイルを登録してあること（`ENXIO`）、
-    スロットがその中にあること（`EINVAL`）を調べ、それから記述子ごとにスロットを空にして
-    そのファイルを入れます。`IORING_REGISTER_FILES_SKIP` はスロットをそのままにし、-1 は
-    空のままにします。`fget` が見つけない記述子は、スロットを空にしたあとで `EBADF` です。
+    スロットがその中にあること（`EINVAL`）を調べ、それから記述子ごとに、そのファイルを
+    スロットにあるものと入れ替えます。`IORING_REGISTER_FILES_SKIP` はスロットをそのままにし、-1 は
+    空のままにします。開いていない記述子とリングは `EBADF` で、Linux master
+    （e5a346e4309d）と同じくスロットのファイルはそのまま残ります（7.0 は先にスロットを空にします）。
     通ったスロットの数を返し、1 つも通らなければエラーを返します。
   - オフセット `IORING_FILE_INDEX_ALLOC` の `IORING_OP_FILES_UPDATE` は、それぞれのファイルを
     割り当て範囲の空いたスロットに入れます。最後に埋めた（または最後に空けた）スロットの
@@ -2578,7 +2588,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     取り除き（グループがなければ `ENOENT`）、取り除いた数を返します。エントリーは
     `io_provide_buffers_prep` と `io_remove_buffers_prep` と同じく調べます（`E2BIG`、
     `EINVAL`、`EOVERFLOW`、ユーザー空間を越えるバッファーは `EFAULT`）。1 つのグループは
-    65535 個までです（1 つも加えられなければ `EOVERFLOW`）。読み出しは、選んだ時点で
+    Linux master と同じく 65536 個まで（7.0 は 65535 個まで）です（1 つも加えられなければ `EOVERFLOW`）。読み出しは、選んだ時点で
     バッファーを使い終えます。そのあと失敗しても同じです。
   - `IORING_REGISTER_PBUF_RING` は、`io_register_pbuf_ring` と同じくグループのバッファーの
     リングを登録します。予約バイト、未知のフラグ、65536 未満の 2 の累乗でないエントリー数は
@@ -2586,10 +2596,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     プログラムのメモリにあり、ページ境界にあって（`EINVAL`）、一周せず（`EOVERFLOW`）、
     書き込み用に固定できること（`EFAULT`、`io_pin_pages`）が要ります。`IOU_PBUF_RING_MMAP`
     ではカーネルがページを用意し、リングの記述子を `IORING_OFF_PBUF_RING` とグループの ID の
-    オフセットで `mmap` すると見えます（そのページのないグループは `ENOMEM`）。固定したページは、
+    オフセットで `mmap` すると見えます（そのページのないグループは `EINVAL`）。固定したページは、
     Linux と同じく、プログラムがマッピングを外したりそこに別のものをマップしたりしても
-    リングのものです。そのページは、登録バッファーと同じく、Linux 7.0 の `io_create_region` が
-    数えるとおり RLIMIT_MEMLOCK に数え（master は数えません）、`VmPin` には数えません。`IORING_UNREGISTER_PBUF_RING` はリングを外し（`ENOENT`。
+    リングのものです。そのページは、Linux master（cde56daf4b93）と同じく RLIMIT_MEMLOCK に数えず
+    （7.0 は数えます）、`VmPin` にも数えません。`IORING_UNREGISTER_PBUF_RING` はリングを外し（`ENOENT`。
     提供バッファーなら `EINVAL`）、`IORING_REGISTER_PBUF_STATUS` はその head を返します。
   - 読み出しは、tail がそこになければリングの head のバッファーを取ります。通常のファイルの
     ようにポーリングできないファイルは、読み出しが選んだ時点でバッファーを使い、読み出しが
@@ -2597,7 +2607,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     失敗すればバッファーはリングに残ります。`IOU_PBUF_RING_INC` では、読み出しは読んだ
     バイトの分だけ使い（ポーリングできないファイルでは求めたバイトの分）、バッファーの
     アドレスと長さをその先へ進めます。バッファーが残っているあいだ、完了には
-    `IORING_CQE_F_BUF_MORE` が付きます。
+    `IORING_CQE_F_BUF_MORE` が付きます。Linux master の `min_left`（7deba791ad49）にはこのフラグが
+    要り（`EINVAL`）、残りがそれより少ないバッファーは使い終えたことになります。
 
 - Linux のネイティブな非同期 I/O（libaio が包む呼び出し）は `fs/aio.c` のものです。
   `io_setup` はイベント数を CPU ごとに少なくとも 4 にして 2 倍にし（`0x8000000 / 32` を

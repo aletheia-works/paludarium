@@ -9961,7 +9961,11 @@ static int io_uring_case(void) {
     printf("rings: %u %u %u %u\n", *u32p(u.rings, 16), *u32p(u.rings, 20), *u32p(u.rings, 24),
            *u32p(u.rings, 28));
     uring_show("mmap-hint", (long)mmap((void *)0x30000000, 4096, PROT_READ, MAP_SHARED, u.fd, 0));
-    uring_show("mmap-region", (long)mmap(NULL, 4096, PROT_READ, MAP_SHARED, u.fd, 0x80000000L));
+    /* The error of an offset the ring has no region at, ENOMEM in Linux 7.0
+       and EINVAL in master (df645b745941), is left to a unit test, here and
+       in the cases below. */
+    printf("mmap-region: refused=%d\n",
+           mmap(NULL, 4096, PROT_READ, MAP_SHARED, u.fd, 0x80000000L) == MAP_FAILED);
 
     uring_push(&u, 0, 7);
     uring_show("enter-nop", uring_enter(u.fd, 1, 1, 1, NULL, 0));
@@ -10708,6 +10712,11 @@ static int io_uring_files_case(void) {
     ut_run("read-cleared");
     uf_list(list, 999, 0, 0);
     uring_show("update-unknown", syscall(427, ut.fd, 6, &up, 1));
+    /* Linux 7.0 has let go of the slot's file by then, and master keeps it
+       (e5a346e4309d): a unit test has master's, and here the slot is
+       emptied in both. */
+    uf_list(list, -1, 0, 0);
+    uring_show("update-clear", syscall(427, ut.fd, 6, &up, 1));
     ut_events(ifd, "events-let-go");
     uf_slot(22, 0, 0, got, 1);
     ut_run("read-let-go");
@@ -12231,11 +12240,8 @@ static int io_uring_buffers2_case(void) {
     up.nr = 1;
     up.data = (unsigned long)iov;
     uring_show("update-none", ub2_update(&u, &up, sizeof up));
-    /* Linux master's IORING_RSRC_UPDATE_EXTENDED: Linux 7.0 refuses the
-       field (EINVAL) before it looks for buffers, master after (ENXIO). */
-    up.resv = 1 << 1;
-    uring_show("update-none-extended", ub2_update(&u, &up, sizeof up));
-    up.resv = 0;
+    /* Linux master's IORING_RSRC_UPDATE_EXTENDED, which Linux 7.0 refuses,
+       is not here: a unit test has it. */
 
     /* A failed registration posts no tag; a tag on an empty slot fails. */
     iov[0] = (struct iovec){page, 4096};
@@ -13029,7 +13035,6 @@ static int io_uring_restrictions_case(void) {
         uring_show("task-unknown-restriction", syscall(427, -1, 11, &task, 1));
         task.res[1].opcode = 0;
         uring_show("task", syscall(427, -1, 11, &task, 1));
-        uring_show("task-again", syscall(427, -1, 11, &task, 1));
         ures_run(&before, 20, 0, "task-before-update");
         uring_show("task-before-probe", ures_register(&before, 8, NULL, 0));
         struct uring after;
@@ -13050,7 +13055,6 @@ static int io_uring_restrictions_case(void) {
             struct uring inherited;
             if (uring_open(&inherited, 4)) _exit(89);
             ures_run(&inherited, 20, 0, "task-child-update");
-            uring_show("task-child-again", syscall(427, -1, 11, &task, 1));
             fflush(stdout);
             _exit(0);
         }
@@ -13063,6 +13067,35 @@ static int io_uring_restrictions_case(void) {
     int status;
     waitpid(child, &status, 0);
     printf("task: %d\n", status);
+
+    /* A task that has restrictions may not register others, nor may its
+       children: these allow registering them, as Linux master holds
+       descriptor -1 to them too (4a93427e99a8) and 7.0 does not. */
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(91);
+        struct {
+            unsigned short flags, nr;
+            unsigned resv[3];
+            struct ures res[1];
+        } task = {0, 1, {0}, {{0, 11, 0, {0}}}};
+        uring_show("again-first", syscall(427, -1, 11, &task, 1));
+        uring_show("again", syscall(427, -1, 11, &task, 1));
+        fflush(stdout);
+        pid_t grandchild = fork();
+        if (grandchild == 0) {
+            uring_show("again-child", syscall(427, -1, 11, &task, 1));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(grandchild, &status, 0);
+        printf("again-child: %d\n", status);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    printf("again: %d\n", status);
     return 0;
 }
 
@@ -14834,11 +14867,9 @@ static int io_uring_buffers_case(void) {
     ub_remove(1, 1);
     ut_run("remove-from-ring");
     void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ut.fd, 0x80000000UL | 1UL << 16);
-    printf("mmap-program-ring: %s errno=%d\n", m == MAP_FAILED ? "failed" : "mapped",
-           m == MAP_FAILED ? errno : 0);
+    printf("mmap-program-ring: %s\n", m == MAP_FAILED ? "failed" : "mapped");
     m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ut.fd, 0x80000000UL | 9UL << 16);
-    printf("mmap-no-ring: %s errno=%d\n", m == MAP_FAILED ? "failed" : "mapped",
-           m == MAP_FAILED ? errno : 0);
+    printf("mmap-no-ring: %s\n", m == MAP_FAILED ? "failed" : "mapped");
 
     /* The status, and unregistering. */
     ub_head("status-no-group", 9);
@@ -25545,9 +25576,9 @@ static int mmap_low_case(void) {
 /* The io-uring-placement case: a mapping of a ring may ask for no address
    (EINVAL): a hint within the first page is rounded down to none, and one
    below mmap_min_addr is not (round_hint_to_min), while a fixed one is taken
-   as it is. A bad offset is ENOMEM next, and both come before what a fixed
-   mapping at 0 needs (EPERM), and that before the length its region needs
-   (EFAULT). MAP_32BIT places it low. */
+   as it is. A bad offset is refused next (ENOMEM on Linux 7.0, EINVAL on
+   master), and both come before what a fixed mapping at 0 needs (EPERM), and
+   that before the length its region needs (EFAULT). MAP_32BIT places it low. */
 static int io_uring_placement_case(void) {
     struct uring u;
     long page = 4096;
@@ -25570,13 +25601,14 @@ static int io_uring_placement_case(void) {
         printf(" fixed=%d", low_error(mmap(at, page, rw, fixed, u.fd, 0)));
         printf(" noreplace=%d",
                low_error(mmap(at, page, rw, MAP_SHARED | MAP_FIXED_NOREPLACE, u.fd, 0)));
-        printf(" offset=%d\n", low_error(mmap(at, page, rw, MAP_SHARED, u.fd, 0x20000000)));
+        int refused = low_error(mmap(at, page, rw, MAP_SHARED, u.fd, 0x20000000));
+        printf(" offset=%d\n", hints[i] < 0x1000 ? refused != 0 : refused);
     }
     printf("zero: fixed=%d", low_error(mmap(NULL, page, rw, fixed, u.fd, 0)));
     printf(" noreplace=%d",
            low_error(mmap(NULL, page, rw, MAP_SHARED | MAP_FIXED_NOREPLACE, u.fd, 0)));
-    printf(" offset=%d", low_error(mmap(NULL, page, rw, fixed, u.fd, 0x20000000)));
-    printf(" group=%d", low_error(mmap(NULL, page, rw, fixed, u.fd, 0x80000000L | 9 << 16)));
+    printf(" offset=%d", low_error(mmap(NULL, page, rw, fixed, u.fd, 0x20000000)) != 0);
+    printf(" group=%d", low_error(mmap(NULL, page, rw, fixed, u.fd, 0x80000000L | 9 << 16)) != 0);
     printf(" short=%d\n", low_error(mmap(NULL, page, rw, fixed, u.fd, 0x10000000)));
     printf("short=%d\n", low_error(mmap(NULL, page, rw, MAP_SHARED, u.fd, 0x10000000)));
     unsigned long offsets[] = {0, 0x8000000, 0x10000000, 0x80000000UL | 3 << 16};

@@ -746,7 +746,7 @@ impl Flows {
         }
     }
     /// Whether `side`'s connection has ended both ways.
-    fn finished(&self, side: usize) -> bool {
+    pub(crate) fn finished(&self, side: usize) -> bool {
         let s = &self.sides[side];
         s.fin_sent && s.una == s.next && s.fin_came
     }
@@ -1103,8 +1103,8 @@ impl Flows {
         self.sides[side].counts.segs_out += 1;
         let mut packet = self.bare(side);
         packet.reset = true;
-        // One that has ended already sends none (`tcp_close`).
-        if !self.dead[side] && !self.finished(side) {
+        // One that is gone already sends none.
+        if !self.dead[side] {
             self.goes(&packet);
             self.count(side, Tcp::OutSegs, 1);
             self.count(side, Tcp::OutRsts, 1);

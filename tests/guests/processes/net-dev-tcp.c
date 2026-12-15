@@ -6,7 +6,11 @@
    network namespace, A, and connects through its loopback, of IPv4 and
    of IPv6: the handshake, a write the peer acknowledges, and each side's
    end; a connection to a closed port, which a reset refuses; and one the
-   client resets as it closes, whose reset has the timestamps. Then,
+   client resets as it closes, whose reset has the timestamps. A side that
+   closes with a linger time of 0 once the connection has ended both ways,
+   or been reset, sends nothing, and its peer reads no error. With each
+   step, the Tcp line of the namespace's /proc/net/snmp, which counts its
+   own side alone. Then,
    with IPv6 off in A and in another namespace, B, a pair, va (1000,
    10.0.0.1/24) in A and vb (1001, 10.0.0.2/24) in B, carries the same,
    after the ARP request and answer. What is waited for is polled: the
@@ -116,12 +120,23 @@ static void write_file(const char *path, const char *text) {
     printf("%s <- %s: %ld\n", path, text, n);
 }
 
+/* Tcp's numbers in /proc/net/snmp of the namespace the process is in. */
+static void tcp_counters(void) {
+    char line[512], values[512] = "none\n";
+    FILE *f = fopen("/proc/net/snmp", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, "Tcp: ", 5)) strcpy(values, line);
+    if (f) fclose(f);
+    printf("snmp %s", values);
+}
+
 /* The lines of lo, va and vb in /proc/net/dev of the namespace the
    process is in, and each link's IFLA_STATS64 and IFLA_STATS, their first
    eight fields (packets, bytes, errors and drops), as the dump of `fd`
    gives them. */
 static void counters(int fd, const char *label) {
     printf("-- %s\n", label);
+    tcp_counters();
     char text[8192];
     int f = open("/proc/net/dev", O_RDONLY);
     long n = f < 0 ? 0 : read(f, text, sizeof text - 1);
@@ -268,7 +283,12 @@ static void tcp(int fd, int family, const char *ip, int port, int l, const char 
     printf(" shutdown=%ld", result(shutdown(x, SHUT_WR)));
     eof = result(read(c, buf, sizeof buf));
     printf(" eof=%ld closed=%d\n", eof, settle(x, TCP_CLOSE));
+    /* Ended both ways, it has no connection left to reset. */
+    struct linger hard = {.l_onoff = 1, .l_linger = 0};
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &hard, sizeof hard);
     close(c);
+    eof = result(read(x, buf, sizeof buf));
+    printf("the peer, then: eof=%ld\n", eof);
     close(x);
     snprintf(text, sizeof text, "%s, ended", label);
     counters(fd, text);
@@ -291,10 +311,10 @@ static void tcp(int fd, int family, const char *ip, int port, int l, const char 
     printf("connect again=%ld", result(connect(c, (void *)&to, size)));
     x = accept(l, NULL, NULL);
     printf(" accept=%d settled=%d", x >= 0, settle(c, 0));
-    struct linger hard = {.l_onoff = 1, .l_linger = 0};
     setsockopt(c, SOL_SOCKET, SO_LINGER, &hard, sizeof hard);
     close(c);
     printf(" reset=%d\n", settle(x, TCP_CLOSE));
+    setsockopt(x, SOL_SOCKET, SO_LINGER, &hard, sizeof hard);
     close(x);
     snprintf(text, sizeof text, "%s, reset", label);
     counters(fd, text);

@@ -239,9 +239,14 @@ impl Link {
     /// unread data or a zero linger time, and `inet_csk_listen_stop` for a
     /// connection never accepted: the other side fails with `ECONNRESET`, or
     /// `EPIPE` once it has had this side's end and not shut its own
-    /// (`tcp_reset` in `TCP_CLOSE_WAIT`), after the bytes it holds.
+    /// (`tcp_reset` in `TCP_CLOSE_WAIT`), after the bytes it holds. One that
+    /// has ended both ways has nothing to reset (`TCP_CLOSE`): the other
+    /// side hears nothing, and `TIME_WAIT` goes on.
     pub(crate) fn reset(&self, side: usize) {
         let mut guard = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.flows().finished(side) {
+            return;
+        }
         self.first.store(RESET, Ordering::SeqCst);
         let Some(ends) = guard.as_ref() else { return };
         if !self.reset_flows(side, self.micros()) {

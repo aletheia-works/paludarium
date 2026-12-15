@@ -1768,21 +1768,209 @@ fn loopback_closes_reset_what_is_left() {
     assert_eq!(f.ret(49, [again, DATA + 0x100, 16, 0, 0, 0]), 0);
     assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
 }
+/// The file at `path`, which ends in a zero, as the guest reads it.
+fn read_file(f: &mut Fixture, path: &[u8]) -> String {
+    f.mem.write(GuestAddr(DATA), path).unwrap();
+    let fd = f.ret(257, [-100i64 as u64, DATA, 0, 0, 0, 0]);
+    let len = f.ret(0, [fd, DATA + 0x1000, 0x1000, 0, 0, 0]);
+    assert!(fd < 1024 && len < 0x1000, "{fd:#x} {len:#x}");
+    assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    let mut raw = vec![0; len as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut raw).unwrap();
+    String::from_utf8(raw).unwrap()
+}
+/// What `/proc/net/snmp` counts of TCP after `MaxConn`, with the checksum
+/// errors.
+fn tcp_counts(f: &mut Fixture) -> Vec<u64> {
+    let text = read_file(f, b"/proc/net/snmp\0");
+    let line = text.lines().rfind(|line| line.starts_with("Tcp:")).unwrap();
+    let line = line.strip_prefix("Tcp: 1 200 120000 -1 ").unwrap();
+    line.split(' ')
+        .map(|count| count.parse().unwrap())
+        .collect()
+}
+/// Closes `fd` with a linger time of zero.
+fn abort(f: &mut Fixture, fd: u64) {
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &[1, 0, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(f.ret(54, [fd, 1, 13, DATA + 0x200, 8, 0]), 0);
+    assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+}
+#[test]
+fn a_connection_that_is_over_is_not_reset() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    // What has gone out on `lo`, and what TCP counts.
+    let counted = |f: &mut Fixture| (read_file(f, b"/proc/net/dev\0"), tcp_counts(f));
+    let join = |f: &mut Fixture| {
+        let client = loopback_client(f, port);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert!(server < 1024, "{server:#x}");
+        (client, server)
+    };
+    // Ended both ways, whichever side closes first.
+    for first in [0, 1] {
+        let (client, server) = join(&mut f);
+        for fd in [client, server] {
+            assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);
+        }
+        let before = counted(&mut f);
+        let ends = [client, server];
+        abort(&mut f, ends[first]);
+        assert_eq!(counted(&mut f), before);
+        // The other has its peer's end, and no error.
+        assert_eq!(f.ret(0, [ends[1 - first], DATA, 1, 0, 0, 0]), 0);
+        assert_eq!(int_option(&mut f, ends[1 - first], 1, 4), (0, 0));
+        abort(&mut f, ends[1 - first]);
+        assert_eq!(counted(&mut f), before);
+    }
+    // Reset by its peer.
+    let (client, server) = join(&mut f);
+    let open = counted(&mut f);
+    abort(&mut f, client);
+    let reset = counted(&mut f);
+    assert_ne!(reset.0, open.0);
+    assert_eq!((reset.1[6], reset.1[9]), (open.1[6] + 1, open.1[9] + 1));
+    abort(&mut f, server);
+    assert_eq!(counted(&mut f), reset);
+}
+#[test]
+fn a_close_with_unread_data_resets_only_what_goes_on() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    // The server writes what the client has not read as it closes; what
+    // that counts of `OutRsts`, and the server's next read.
+    let mut close = |over: bool| {
+        let client = loopback_client(&mut f, port);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert_eq!(f.ret(1, [server, DATA, 5, 0, 0, 0]), 5);
+        if over {
+            for fd in [server, client] {
+                assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);
+            }
+        }
+        let before = tcp_counts(&mut f);
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+        let after = tcp_counts(&mut f);
+        let read = f.ret(0, [server, DATA, 1, 0, 0, 0]);
+        assert_eq!(f.ret(3, [server, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(after[6] - before[6], after[9] - before[9]);
+        (after[9] - before[9], read)
+    };
+    assert_eq!(close(false), (1, Errno(104).to_syscall_return()));
+    // Both ends have gone: there is nothing to reset.
+    assert_eq!(close(true), (0, 0));
+}
+#[test]
+fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
+    let mut f = Fixture::new();
+    // A new namespace, as one of `/proc/self/ns/net`, and its route socket.
+    let namespace = |f: &mut Fixture| {
+        assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA), b"/proc/self/ns/net\0")
+            .unwrap();
+        let ns = f.ret(257, [-100i64 as u64, DATA, 0, 0, 0, 0]);
+        let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        assert!(ns < 1024 && route < 1024, "{ns:#x} {route:#x}");
+        (ns, route)
+    };
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let link = |index: u32, flags: u32| {
+        let words = [0, index, flags, flags];
+        words.map(u32::to_le_bytes).concat()
+    };
+    let request = |f: &mut Fixture, fd: u64, kind: u16, payload: &[u8]| {
+        // `NLM_F_REQUEST`, `NLM_F_ACK` and `NLM_F_CREATE`.
+        let len = netlink_request(f, DATA, kind, 0x405, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        let replies = netlink_replies(f, fd);
+        assert_eq!(replies[0].4[..4], [0; 4], "{kind}");
+    };
+    let (ns_b, route_b) = namespace(&mut f);
+    let (ns_a, route_a) = namespace(&mut f);
+    // va, 10.0.0.1, here in A and its peer vb, 10.0.0.2, in B.
+    let mut peer = link(1001, 0);
+    peer.extend(attribute(3, b"vb\0"));
+    peer.extend(attribute(28, &(ns_b as u32).to_le_bytes()));
+    let mut info = attribute(1, b"veth\0");
+    info.extend(attribute(2, &attribute(1, &peer)));
+    let mut pair = link(1000, 0);
+    pair.extend(attribute(3, b"va\0"));
+    pair.extend(attribute(18, &info));
+    request(&mut f, route_a, 16, &pair);
+    for (route, index, last) in [(route_a, 1000u32, 1), (route_b, 1001, 2)] {
+        let mut address = vec![2, 24, 0, 0];
+        address.extend(index.to_le_bytes());
+        address.extend(attribute(1, &[10, 0, 0, last]));
+        address.extend(attribute(2, &[10, 0, 0, last]));
+        request(&mut f, route, 20, &address);
+        request(&mut f, route, 16, &link(index, 1));
+    }
+    let enter = |f: &mut Fixture, ns: u64| {
+        assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
+    };
+    // What A and B each count.
+    let both = |f: &mut Fixture| {
+        [ns_a, ns_b].map(|ns| {
+            enter(f, ns);
+            tcp_counts(f)
+        })
+    };
+    let connect = |f: &mut Fixture, port: u16| {
+        enter(f, ns_a);
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [10, 0, 0, 2], port);
+        (fd, f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]))
+    };
+    enter(&mut f, ns_b);
+    let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 2], 7000);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+    assert_eq!(both(&mut f), [[0; 11]; 2]);
+
+    // Refused: A's connection fails, and B sends the reset.
+    let refused = connect(&mut f, 7001);
+    assert_eq!(refused.1, Errno(111).to_syscall_return());
+    assert_eq!(
+        both(&mut f),
+        [
+            [1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0]
+        ]
+    );
+    // Open: the SYN and the last acknowledgement are A's.
+    let (client, connected) = connect(&mut f, 7000);
+    assert_eq!(connected, 0);
+    assert_eq!(
+        both(&mut f),
+        [
+            [2, 0, 1, 0, 1, 2, 3, 0, 0, 0, 0],
+            [0, 1, 0, 0, 1, 3, 2, 0, 0, 1, 0]
+        ]
+    );
+    // A resets it: each loses an open connection.
+    abort(&mut f, client);
+    assert_eq!(
+        both(&mut f),
+        [
+            [2, 0, 1, 1, 0, 2, 4, 0, 0, 1, 0],
+            [0, 1, 0, 1, 0, 4, 2, 0, 0, 1, 0]
+        ]
+    );
+}
 #[test]
 fn tcp_counts_its_connections_and_segments_in_its_network() {
     let mut f = network_fixture(&[]);
-    // What `/proc/net/snmp` counts after `MaxConn`, with the checksum errors.
-    let counts = |f: &Fixture| {
-        let network = f.kernel.files.network.as_ref().unwrap();
-        let now = f.host.now.load(Ordering::SeqCst);
-        let established = network.established(Some(now)) as u64;
-        let text = crate::snmp::snmp(&network.mib, false, 64, established);
-        let line = text.lines().rfind(|line| line.starts_with("Tcp:")).unwrap();
-        let line = line.strip_prefix("Tcp: 1 200 120000 -1 ").unwrap();
-        line.split(' ')
-            .map(|count| count.parse().unwrap())
-            .collect::<Vec<u64>>()
-    };
+    let counts = tcp_counts;
     let nonblocking = |f: &mut Fixture, port: u16| {
         let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
         inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
@@ -1792,37 +1980,37 @@ fn tcp_counts_its_connections_and_segments_in_its_network() {
         );
         fd
     };
-    assert_eq!(counts(&f), [0; 11]);
+    assert_eq!(counts(&mut f), [0; 11]);
     // Refused: the SYN and its reset.
     nonblocking(&mut f, 9);
-    assert_eq!(counts(&f), [1, 0, 1, 0, 0, 2, 2, 0, 0, 1, 0]);
+    assert_eq!(counts(&mut f), [1, 0, 1, 0, 0, 2, 2, 0, 0, 1, 0]);
     // Open, in the queue of the listener: three segments more.
     let (listener, port) = loopback_listener(&mut f, 0);
     let client = loopback_client(&mut f, port);
-    assert_eq!(counts(&f), [2, 1, 1, 0, 2, 5, 5, 0, 0, 1, 0]);
+    assert_eq!(counts(&mut f), [2, 1, 1, 0, 2, 5, 5, 0, 0, 1, 0]);
     // The queue is full: the SYN comes and is dropped, sent again at 1 and
     // 2 seconds, and the last one gives up at 131 seconds.
     let waiting = nonblocking(&mut f, port);
-    assert_eq!(counts(&f), [3, 1, 1, 0, 2, 6, 6, 0, 0, 1, 0]);
+    assert_eq!(counts(&mut f), [3, 1, 1, 0, 2, 6, 6, 0, 0, 1, 0]);
     f.host.now.store(2 * SECOND, Ordering::SeqCst);
     assert_eq!(readable(&mut f, waiting), 0);
-    assert_eq!(counts(&f), [3, 1, 1, 0, 2, 8, 6, 2, 0, 1, 0]);
+    assert_eq!(counts(&mut f), [3, 1, 1, 0, 2, 8, 6, 2, 0, 1, 0]);
     f.host.now.store(131 * SECOND, Ordering::SeqCst);
     assert_eq!(readable(&mut f, waiting) & 8, 8);
-    let after = counts(&f);
+    let after = counts(&mut f);
     assert_eq!((after[2], after[4]), (2, 2));
     assert_eq!(after[5], after[6] + after[7]);
     // The listener closes, which resets the one it had not handed out, and
     // that one's end, closed later, sends nothing more.
     assert_eq!(f.ret(3, [listener, 0, 0, 0, 0, 0]), 0);
-    let reset = counts(&f);
+    let reset = counts(&mut f);
     assert_eq!((reset[3], reset[4]), (2, 0));
     assert_eq!(
         (reset[5], reset[6], reset[9]),
         (after[5] + 1, after[6] + 1, 2)
     );
     assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(counts(&f), reset);
+    assert_eq!(counts(&mut f), reset);
 }
 #[test]
 fn a_loopback_close_lingers_while_its_bytes_wait() {

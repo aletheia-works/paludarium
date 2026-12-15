@@ -402,6 +402,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // Their IPv6 connections take a path by a random hash each.
+            if matches!(mode, "veth-answers" | "veth-ipv6-source") {
+                host.vary_random();
+            }
             let session = paludarium_harness::with_test_jit(
                 Session::new(config, host.clone()).unwrap(),
                 &host,

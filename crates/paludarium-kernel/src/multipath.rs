@@ -56,13 +56,17 @@ const DST_PORT: u32 = 1 << 5;
 /// `FIB_MULTIPATH_HASH_FIELD_OUTER_MASK`.
 const OUTER: u32 = 0x3f;
 
+/// `IPPROTO_TCP`.
+const TCP: u8 = 6;
+
 /// What a flow has besides its addresses that a hash may take: its
 /// protocol and ports (`flowi4_proto`, `fl4_sport`, `fl4_dport`), and for
 /// IPv6 its flow label; and whether they come in a packet (an `skb`), as
 /// `inet_rtm_getroute` builds one for IPv4 and an ICMP error's lookup takes
 /// the one it tells of (`icmp_route_lookup`, `icmp6_send`), rather than a
 /// flow alone, with the flow hash that packet carries, 0 for none: its
-/// sender's (`skb_set_hash_from_sk` of `sk_txhash`).
+/// sender's (`skb_set_hash_from_sk` of `sk_txhash`). A TCP flow alone has
+/// its connection's there (`sk_txhash`, or a request's `txhash`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Flow {
     pub proto: u8,
@@ -233,9 +237,15 @@ impl Seed {
     }
     /// The hash that chooses an IPv6 hop for `flow` from `src` to `dst`
     /// (`rt6_multipath_hash`), of the fields `policy` takes ([`hashed`]),
-    /// a packet's as IPv4's.
+    /// a packet's as IPv4's. Under policy 0 a TCP connection goes by its own
+    /// random hash, as in Linux master since 658eb696544c.
     pub(crate) fn hash6(self, policy: Policy, src: Ipv6Addr, dst: Ipv6Addr, flow: Flow) -> u32 {
-        if policy.policy == 1 && flow.packet && flow.socket_hash != 0 {
+        let by_socket = match policy.policy {
+            0 => !flow.packet && flow.proto == TCP,
+            1 => flow.packet,
+            _ => false,
+        };
+        if by_socket && flow.socket_hash != 0 {
             return flow.socket_hash >> 1;
         }
         let (sport, dport) = flow.ports();
@@ -545,6 +555,48 @@ mod tests {
             seed.hash6(policy(0), a, b, carried),
             seed.hash6(policy(0), a, b, flow)
         );
+    }
+
+    /// Linux master's `ip6_ecmp_set_mp_hash`, which the CI kernel (7.0) has
+    /// not: there it hashes as a lookup of its flow does.
+    #[test]
+    fn an_ipv6_connection_hashes_by_its_socket_under_policy_0_alone() {
+        let seed = Seed {
+            machine: 5,
+            user: 9,
+        };
+        let policy = |policy| Policy {
+            policy,
+            fields: FIELDS_ALL,
+        };
+        let (a, b) = (Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED);
+        let hash = |policy, proto, socket_hash| {
+            let flow = Flow {
+                socket_hash,
+                ..Flow::socket(proto, 7100, 9)
+            };
+            seed.hash6(policy, a, b, flow)
+        };
+        assert_eq!(hash(policy(0), TCP, 0x8765_4321), 0x8765_4321 >> 1);
+        // With none, as the reset of a port nobody listens on, and for
+        // another policy or protocol, as the flow.
+        for (n, proto) in [(1, TCP), (2, TCP), (3, TCP), (0, 17)] {
+            assert_eq!(
+                hash(policy(n), proto, 0x8765_4321),
+                hash(policy(n), proto, 0),
+                "{n} {proto}"
+            );
+        }
+        assert_ne!(hash(policy(0), TCP, 0), hash(policy(0), TCP, 0x8765_4321));
+        // IPv4's is its flow's whatever its socket's.
+        let four = |socket_hash| {
+            let flow = Flow {
+                socket_hash,
+                ..Flow::socket(TCP, 7100, 9)
+            };
+            seed.hash4(policy(0), Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, flow)
+        };
+        assert_eq!(four(0x8765_4321), four(0));
     }
 
     #[test]

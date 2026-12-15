@@ -4398,7 +4398,10 @@ kernel.
     the protocol (0 and 2); the addresses, the protocol and the ports (1);
     or the fields `fib_multipath_hash_fields` names (3), of the flow
     `RTM_GETROUTE` asks for too; a socket's packets hash as it is bound,
-    `::` unbound, with no flow label, and one unbound takes the source of
+    `::` unbound, with no flow label, but under policy 0 a TCP
+    connection's by its socket's random hash, and its listener's answers by
+    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`); a reset
+    from a port nobody listens on has none and hashes as its flow. One unbound takes the source of
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
     is: under policy 1 by the flow hash of a connected socket, and under

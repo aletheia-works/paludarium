@@ -38,6 +38,9 @@ struct Streams {
     /// Whether `--mount` may show host directories, as the native host
     /// shows them ([`RecordingHost::mount_host_directories`]).
     mounts: bool,
+    /// The state of the random bytes' generator, where they differ
+    /// ([`RecordingHost::vary_random`]).
+    random: Option<u64>,
     /// The signals the emulator started with ignored
     /// ([`RecordingHost::start_ignoring`]).
     ignored: u64,
@@ -67,6 +70,7 @@ impl Default for Streams {
             network: false,
             cpu_time: false,
             mounts: false,
+            random: None,
             ignored: 0,
             ntp: None,
             busy: None,
@@ -131,7 +135,7 @@ impl RecordingHost {
     pub fn interrupt_next_wait(&self) {
         self.lock().interrupt_wait = true;
     }
-    /// The value every "random" byte has.
+    /// The value every "random" byte has, but after [`Self::vary_random`].
     pub const RANDOM_BYTE: u8 = 0xa5;
 
     /// A host with empty standard input.
@@ -205,6 +209,12 @@ impl RecordingHost {
     /// the virtual clock alone does not make pass.
     pub fn measure_cpu_time(&self) {
         self.lock().cpu_time = true;
+    }
+    /// Has the random bytes differ from draw to draw, the same in each run,
+    /// for the differential tests of guests that count what random numbers
+    /// choose.
+    pub fn vary_random(&self) {
+        self.lock().random = Some(0);
     }
     /// Shows the host directories a `--mount` names, as the native host
     /// does, for the differential tests of guests whose files must be on a
@@ -421,7 +431,20 @@ impl Host for RecordingHost {
     }
 
     fn random_bytes(&self, buf: &mut [u8]) -> Result<(), Error> {
-        buf.fill(Self::RANDOM_BYTE);
+        let mut s = self.lock();
+        let Some(state) = &mut s.random else {
+            buf.fill(Self::RANDOM_BYTE);
+            return Ok(());
+        };
+        // SplitMix64.
+        for chunk in buf.chunks_mut(8) {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
         Ok(())
     }
     /// The machine's own, as [`Host::cpu_count`] is: the differential

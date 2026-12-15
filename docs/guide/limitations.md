@@ -2058,12 +2058,13 @@ still follow 7.0 and are moving to master
   `rt6_check_neigh` does among routes of one metric. Of an IPv6 multipath
   route's hops through the device asked for, the flow's hash picks one, as
   Linux 7.0 does; Linux master takes the hop the lookup found
-  (`have_oif_match` in `ip6_pol_route`). An IPv6 connection
-  takes a multipath route's hop by the hash of its addresses and protocol,
-  as Linux 7.0 and 7.1 do, and its answers by theirs; from 7.2 Linux takes
-  it by the connection's own random hash and takes another as a segment
-  sent again draws a new one (`ip6_ecmp_set_mp_hash`,
-  `sk_rethink_txhash`), but here a connection's path is settled as it
+  (`have_oif_match` in `ip6_pol_route`). Under
+  `fib_multipath_hash_policy` 0 an IPv6 connection takes a multipath
+  route's hop by a random hash of its own, and its answers by one of
+  theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
+  the hash of their addresses and protocol; unit tests check it, as the
+  differential tests run on 7.0. Linux master also takes another hop as a segment
+  sent again after a timeout draws a new hash (`sk_rethink_txhash`), but here a connection's path is settled as it
   opens, so a hop whose answers do not come back fails it. A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of

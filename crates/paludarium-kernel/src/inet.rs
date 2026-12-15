@@ -885,10 +885,11 @@ impl Network {
             port: None,
             packet: error,
             socket_hash: if error { flow.socket_hash } else { 0 },
+            answer_hash: 0,
             label: 0,
         };
         let back = self.back4(&there, from, to, &answer, now);
-        Self::answered(there, flow, answer.oif, back)
+        Self::answered(there, flow, (answer.oif, 0), back)
     }
     /// The Ethernet address of the IPv4 neighbour `hop` of the veth end
     /// `index`, for a packet from `from` at `now`, which resolves it as
@@ -1034,10 +1035,15 @@ impl Network {
     /// answer, routed with the device `oif` named, goes out through the
     /// first end of `back` there and comes in on the second, if it comes: a
     /// socket bound to a device takes it in on that alone.
-    fn answered(there: Arc<Network>, flow: &Flow, oif: u32, back: Option<(i32, i32)>) -> Reach {
+    fn answered(
+        there: Arc<Network>,
+        flow: &Flow,
+        (oif, hash): (u32, u32),
+        back: Option<(i32, i32)>,
+    ) -> Reach {
         match back {
             Some((index, own)) if flow.bound == 0 || flow.bound == own.unsigned_abs() => {
-                Reach::Answered(there, Back { index, oif })
+                Reach::Answered(there, Back { index, oif, hash })
             }
             _ => Reach::OneWay(there),
         }
@@ -1215,6 +1221,14 @@ impl Network {
         };
         // A datagram's answer is ICMPv6's port unreachable, routed with the
         // datagram (`icmp6_send`), as IPv4's ([`Self::reach`]).
+        // A listener's answer to a connection goes by the hash of the
+        // request it makes of it (`inet6_csk_route_req`); the reset of a
+        // port nobody listens on has none (`tcp_v6_send_reset`).
+        let listened = flow.port.is_some_and(|port| {
+            let to = SocketAddr::new(IpAddr::V6(to), port);
+            there.ports(false).listens(to, peer_index.unsigned_abs())
+        });
+        let hash = if listened { flow.answer_hash } else { 0 };
         let keys = if flow.proto == FLOW_UDP {
             crate::multipath::Flow {
                 packet: true,
@@ -1223,19 +1237,21 @@ impl Network {
                 ..crate::multipath::Flow::socket(FLOW_UDP, flow.own_port, flow.dport)
             }
         } else {
-            flow.keys().reversed()
+            crate::multipath::Flow {
+                socket_hash: hash,
+                ..flow.keys().reversed()
+            }
         };
         let back = self.back6(&there, from, to, oif, keys, now);
-        Self::answered(there, flow, oif, back)
+        Self::answered(there, flow, (oif, hash), back)
     }
     /// [`Self::back4`] of an IPv6 answer of the protocol and ports `keys`, routed
     /// with the device `oif` named (0 for none): its next hop must be an
     /// address of the end it comes in on, as neighbour discovery finds it
     /// ([`crate::interface::Addresses::nd_target`]), and this namespace must
     /// have `from`, not tentative. An ICMPv6 error takes the hop of the
-    /// packet it tells of (`icmp6_send`); from 7.2 TCP's answer takes its
-    /// own random flow label (`ip6_ecmp_set_mp_hash`), and here the
-    /// answer's flow's.
+    /// packet it tells of (`icmp6_send`), and a listener's answer that of
+    /// its request's random hash (`ip6_ecmp_set_mp_hash`).
     fn back6(
         &self,
         there: &Network,
@@ -1639,6 +1655,7 @@ impl Network {
             port: None,
             packet: keys.packet,
             socket_hash: keys.socket_hash,
+            answer_hash: 0,
             label: keys.label,
         };
         let _ = self.reach(answer.index, to, from, &flow, now);
@@ -2862,6 +2879,10 @@ struct Flow {
     /// carry: the socket's (`sk_txhash`), 0 for none.
     packet: bool,
     socket_hash: u32,
+    /// The hash the request a listener makes of a TCP connection has
+    /// (`tcp_conn_request`: `net_tx_rndhash`), which chooses its answer's
+    /// hop for IPv6; 0 for any other flow.
+    answer_hash: u32,
     /// The IPv6 flow label of the packet: of an ICMPv6 error's, the
     /// packet it tells of (`ip6_multipath_l3_keys`), as the datagram it
     /// sends goes ([`arrival::Sent::label`]); a lookup of a flow alone takes
@@ -2986,6 +3007,9 @@ enum Unreachable {
 struct Back {
     index: i32,
     oif: u32,
+    /// The hash of the request it answers for ([`Flow::answer_hash`]), 0
+    /// for none.
+    hash: u32,
 }
 /// What a packet out through a veth end finds ([`Network::reach`]).
 enum Reach {
@@ -4324,8 +4348,11 @@ impl InetSocket {
                         Some(bound) => bound.port(),
                         None => u16::from_le_bytes(self.random()),
                     };
-                    let keys =
-                        crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, plain_to.port());
+                    // The socket's flow hash (`sk_set_txhash`), which its
+                    // SYN goes with, and which chooses an IPv6 hop
+                    // (`tcp_v6_connect`).
+                    s.txhash = u32::from_le_bytes(self.random()).max(1);
+                    let keys = Self::connecting(&s, plain_to);
                     let dest = self.network.route(
                         plain_to,
                         s.source(),
@@ -4924,6 +4951,7 @@ impl InetSocket {
             port: None,
             packet: false,
             socket_hash: s.txhash,
+            answer_hash: 0,
             label: 0,
         };
         // A connected socket's send takes the route it keeps, if that holds,
@@ -6502,6 +6530,14 @@ impl InetSocket {
         }
         s.names
     }
+    /// What chooses the hop of a connection to `to` of the socket whose
+    /// state is `s`: its ports and its flow hash.
+    fn connecting(s: &State, to: SocketAddr) -> crate::multipath::Flow {
+        crate::multipath::Flow {
+            socket_hash: s.txhash,
+            ..crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port())
+        }
+    }
     /// A connection to `to` on the guest's loopback, when a guest socket
     /// listens there: in its listener's queue, or, when that is full, to be
     /// tried again ([`InetSocket::retry_syns`]).
@@ -6564,7 +6600,7 @@ impl InetSocket {
         // `ip_route_connect` looks an IPv4 route up again from the source
         // its first lookup gave, which may take another hop of a
         // multipath one.
-        let keys = crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port());
+        let keys = Self::connecting(s, to);
         let index = match self.network.route(
             to,
             Some(from.ip()),
@@ -6589,7 +6625,8 @@ impl InetSocket {
             bound: options.device,
             port: Some(to.port()),
             packet: false,
-            socket_hash: 0,
+            socket_hash: s.txhash,
+            answer_hash: u32::from_le_bytes(self.random()).max(1),
             label: 0,
         };
         let failing = match self
@@ -6599,7 +6636,10 @@ impl InetSocket {
             Reach::Answered(there, answer) => {
                 // Its SYN-ACK, or its reset, comes back.
                 // `inet_csk_route_req`, `ip_send_unicast_reply`: its ports.
-                let keys = crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port());
+                let keys = crate::multipath::Flow {
+                    socket_hash: answer.hash,
+                    ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
+                };
                 there.reply(&answer, from.ip(), to.ip(), keys, self.now());
                 let joined = self.join(&there, s, (bound, from), to, options, Some(index));
                 if joined.is_none() {
@@ -6685,9 +6725,6 @@ impl InetSocket {
             self.give_back(s, bound);
             return None;
         };
-        // `tcp_v4_connect` and `tcp_v6_connect` give the socket its flow
-        // hash (`sk_set_txhash`), which its SYN goes with.
-        s.txhash = u32::from_le_bytes(self.random()).max(1);
         s.names = None;
         let filtered = s.filtering.filter.is_some();
         let names = self.names(s, &listener, filtered);
@@ -6801,7 +6838,7 @@ impl InetSocket {
         to: SocketAddr,
         options: &Options,
     ) -> Result<SocketAddr, Errno> {
-        let keys = crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port());
+        let keys = Self::connecting(s, to);
         let source = self
             .network
             .source_through(to, options.device, keys, self.now());
@@ -10037,6 +10074,7 @@ mod tests {
                     port: None,
                     packet: false,
                     socket_hash: 0,
+                    answer_hash: 0,
                     label: 0,
                 },
                 sent: arrival::Sent::new(from, to, 0, None, 0, 0, (0, 0)),

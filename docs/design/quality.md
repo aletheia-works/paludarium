@@ -52,6 +52,12 @@ CI run produces them afresh on an x86-64 Linux runner.
   sets it with `sysctl` (a container's own network namespace has it);
   elsewhere the case stops and says so.
 
+- The protected-names case needs `fs.protected_hardlinks`,
+  `fs.protected_fifos` and `fs.protected_regular` to be 1 or more, so that
+  Linux refuses what it compares. The harness reads the host's values, prints
+  them and gives them to the emulated guest alone. CI sets them to 1, 1 and 2
+  with `sysctl`; where one is 0 the case fails and names it.
+
 - The perf throttle case sets `kernel.perf_event_max_sample_rate` to 1, so
   that Linux throttles each interrupt of a tick, and puts the value back
   after; the harness puts it back too should the case not. The sysctl is

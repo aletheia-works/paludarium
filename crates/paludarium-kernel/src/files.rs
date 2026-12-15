@@ -3452,10 +3452,12 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<()
 /// path ends in, and a link in `/proc/self/fd` to the descriptor's file, and
 /// `AT_EMPTY_PATH` with an empty old path links the file `olddir` holds
 /// (the working directory's, a directory, is EPERM). The old name is looked
-/// up, the new one must not be there (EEXIST) and be on the same filesystem
-/// (EXDEV), which the link finds, before `may_create`. A file no path names
-/// any more is ENOENT, as Linux's `vfs_link` finds it with no links, and a
-/// memfd, a pipe or a socket is on a filesystem of its own (EXDEV).
+/// up, the new one must not be there (EEXIST) and be on the same mount
+/// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
+/// ([`crate::permissions::may_link`]), all before `may_create`. A file no
+/// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
+/// links, and a memfd, a pipe or a socket is on a filesystem of its own
+/// (EXDEV).
 fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
     let ((old_dir, old_ptr), (new_dir, new_ptr), flags) = if n == 86 {

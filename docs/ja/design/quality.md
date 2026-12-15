@@ -49,6 +49,12 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
   `sysctl` で設定します（コンテナ自身のネットワークの名前空間ではこの値です）。それ以外の
   環境では、そう伝えて止まります。
 
+- protected-names のケースでは、`fs.protected_hardlinks`、`fs.protected_fifos`、
+  `fs.protected_regular` が 1 以上である必要があります。比べるのは、そのときに Linux が
+  断る操作だからです。ハーネスはホストの値を読んで出力し、エミュレーターのゲストだけに
+  渡します。CI では `sysctl` で 1、1、2 に設定します。0 のものがあれば、その名前を
+  挙げて失敗します。
+
 - perf の抑制のケースでは、Linux がティックのどの割り込みでも抑えるよう
   `kernel.perf_event_max_sample_rate` を 1 にし、あとで値を戻します。ケースが戻せない
   ときはハーネスも戻します。この sysctl はカーネル全体のものなので、ケースを動かせるのは

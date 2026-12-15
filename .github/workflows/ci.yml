@@ -362,6 +362,13 @@ jobs:
       # net.unix.max_dgram_qlen, which the runner's systemd raises.
       - name: Keep the default AF_UNIX datagram queue length
         run: sudo sysctl -w net.unix.max_dgram_qlen=10
+      # The protected-names case compares what Linux refuses with these on, and
+      # gives the guest the same values. The runner has protected_fifos and
+      # protected_regular at 0: 1 covers directories others may write, 2 also
+      # those only the group may. The other two are on already; they are set so
+      # that the case does not depend on the image.
+      - name: Turn on fs.protected_* for the protected-names case
+        run: sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1 fs.protected_fifos=1 fs.protected_regular=2
       # The perf-throttle case sets kernel.perf_event_max_sample_rate, the
       # whole kernel's, to 1 while it runs, and only where this allows it.
       - name: Let the perf-throttle case set the perf sample rate
@@ -423,6 +430,13 @@ jobs:
         run: test "$(ulimit -Sc)" = 0
       - name: Keep the default AF_UNIX datagram queue length
         run: sudo sysctl -w net.unix.max_dgram_qlen=10
+      # The protected-names case compares what Linux refuses with these on, and
+      # gives the guest the same values. The runner has protected_fifos and
+      # protected_regular at 0: 1 covers directories others may write, 2 also
+      # those only the group may. The other two are on already; they are set so
+      # that the case does not depend on the image.
+      - name: Turn on fs.protected_* for the protected-names case
+        run: sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1 fs.protected_fifos=1 fs.protected_regular=2
       # The perf-throttle case sets kernel.perf_event_max_sample_rate, the
       # whole kernel's, to 1 while it runs, and only where this allows it.
       - name: Let the perf-throttle case set the perf sample rate
@@ -487,6 +501,13 @@ jobs:
       # net.unix.max_dgram_qlen, which the runner's systemd raises.
       - name: Keep the default AF_UNIX datagram queue length
         run: sudo sysctl -w net.unix.max_dgram_qlen=10
+      # The protected-names case compares what Linux refuses with these on, and
+      # gives the guest the same values. The runner has protected_fifos and
+      # protected_regular at 0: 1 covers directories others may write, 2 also
+      # those only the group may. The other two are on already; they are set so
+      # that the case does not depend on the image.
+      - name: Turn on fs.protected_* for the protected-names case
+        run: sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1 fs.protected_fifos=1 fs.protected_regular=2
       # The perf-throttle case sets kernel.perf_event_max_sample_rate, the
       # whole kernel's, to 1 while it runs, and only where this allows it.
       - name: Let the perf-throttle case set the perf sample rate

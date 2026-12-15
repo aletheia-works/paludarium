@@ -1790,7 +1790,7 @@ impl Files {
         const AT_FDCWD: u64 = -100i64 as u64;
         const FLAGS: u32 = 0o1 | 0o100 | 0o200 | 0o400000;
         let path = paludarium_vfs::normalize_path(&self.path(AT_FDCWD, b"core".to_vec())?)?;
-        if crate::permissions::delete(self, creds, AT_FDCWD, b"core").is_ok() {
+        if crate::permissions::delete(self, creds, AT_FDCWD, b"core", false).is_ok() {
             let _ = self.fs().unlink(&path, false);
         }
         let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS)?;
@@ -7922,6 +7922,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 return renamed;
             }
+            // Neither last name is followed, with a trailing slash either:
+            // what the slash refuses is in `permissions::rename`.
+            let itself = |p: Vec<u8>, raw: &[u8]| match crate::permissions::trimmed(&p) {
+                [] => p,
+                _ if !crate::permissions::last_is_name(raw) => p,
+                name => name.to_vec(),
+            };
+            let (old, new) = (itself(old, &old_raw), itself(new, &new_raw));
             crate::bpf_fs::lookup(c, &old)?;
             crate::bpf_fs::lookup(c, &new)?;
             crate::permissions::rename(
@@ -8051,14 +8059,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 } else {
                     crate::landlock::REMOVE_FILE
                 };
-                return crate::mqueue::unlink_mounted(c, name, dir, || {
+                return crate::mqueue::unlink_mounted(c, name, dir, raw.ends_with(b"/"), || {
                     landlock_name(c, &p, request)
                 });
             }
             if let Some(error) = generated_names::remove(c, &raw, &p, dir) {
                 return Err(error);
             }
-            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw)?;
+            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw, dir)?;
             crate::permissions::removable_name(c.files, at_dir, &raw, dir)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_some()) {
                 let request = if dir {
@@ -10992,7 +11000,7 @@ pub(crate) fn resolved_in(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
 }
 /// [`resolved`] for a call's own lookup of `path`: `None` too for a link on
 /// a `nosymfollow` mount.
-fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
     resolved_with(&*files.fs(), path, false)
 }
 /// [`resolved`] of a file a call has `reached`, or [`looked_up_at`].
@@ -11626,6 +11634,10 @@ fn rename_queue(
     }
     if flags & 1 != 0 && there {
         return Err(Errno::EEXIST);
+    }
+    // A queue is no directory, which a slash after either name asks for.
+    if old_walk.1.ends_with(b"/") || new_walk.1.ends_with(b"/") {
+        return Err(Errno::ENOTDIR);
     }
     // Landlock's check (`hook_path_rename`) within the root.
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;

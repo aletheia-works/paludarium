@@ -1318,13 +1318,15 @@ pub(crate) fn may_change_root(c: &Context<'_>) -> Result<(), Errno> {
 
 /// `unlink` of `/dev/mqueue/<name>`, as [`mq_unlink`], and `rmdir`, in
 /// the order of Linux's `do_unlinkat` and `do_rmdir`: the lookup
-/// (`ENAMETOOLONG`, `ENOENT`), then `landlock`'s check of the removal
+/// (`ENAMETOOLONG`, `ENOENT`), `ENOTDIR` for `unlink` of a name that ends in
+/// a `slash`, then `landlock`'s check of the removal
 /// (`security_path_unlink`), then `ENOTDIR` for `rmdir` of a queue, or
 /// `mq_unlink`'s sticky check.
 pub(crate) fn unlink_mounted(
     c: &Context<'_>,
     name: &[u8],
     directory: bool,
+    slash: bool,
     landlock: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
     search_root(c)?;
@@ -1332,6 +1334,10 @@ pub(crate) fn unlink_mounted(
     let queues = mounted(c);
     if !queues.0.names().contains_key(name) {
         return Err(Errno::ENOENT);
+    }
+    // `unlink` of a name with a trailing slash (`filename_unlinkat`).
+    if slash && !directory {
+        return Err(Errno::ENOTDIR);
     }
     landlock()?;
     if directory {

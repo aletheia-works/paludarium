@@ -1804,7 +1804,8 @@ kernel.
   permission whatever the access mode, empties a queue that was there and
   stamps its modification time (`handle_truncate`). Its link in `/proc/self/fd` reads
   `/dev/mqueue/<name>`. `unlink` removes a queue as `mq_unlink` does
-  (`rmdir` of one is `ENOTDIR`). A queue's path takes `chmod`, `chown`,
+  (`rmdir` of one is `ENOTDIR`, as is `unlink` or `rename` with a trailing
+  slash). A queue's path takes `chmod`, `chown`,
   `utimensat`, `utimes` and `truncate`, which change its file as its
   descriptor's calls do, with the same permission checks (`EPERM`,
   `EACCES`), except that a truncate of the path leaves the modification
@@ -9560,6 +9561,16 @@ one only with an `--allow-net`.
   missing), in memory and in a host directory mounted on Linux or macOS.
   `RENAME_WHITEOUT` needs `CAP_MKNOD` (`EPERM`), and then gives `EINVAL`, as
   on a Linux filesystem without whiteouts.
+- `unlink`, `rmdir` and `rename` (with their `*at` forms, and through
+  io_uring) never follow the last name, with a trailing slash either, as
+  Linux's `fs/namei.c` has them. With a slash, `unlink` is `EISDIR` for a
+  directory and `ENOTDIR` for anything else, a link to a directory too,
+  once the name is found and before the permission to write its directory;
+  `rmdir` asks that permission of the link's own directory first. `rename`
+  is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
+  `EEXIST`), then refuses a directory the other name is in (`EINVAL`,
+  `ENOTEMPTY`) and a slash after either name of what is no directory
+  (`ENOTDIR`), all before any permission to write the directories.
 - A symbolic link outside `/dev` and `/proc` that leads into them, as
   `ln -s /dev/null f` makes, or a link to `/dev` on the way, leads to the
   file the kernel generates there: `stat`, `statx`, `access`, `open` and

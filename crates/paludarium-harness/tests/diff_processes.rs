@@ -1365,6 +1365,8 @@ mod linux {
         processes_tmpfs_huge_placement => ("tmpfs-huge-placement", "process"),
         processes_tmpfs_limits => ("tmpfs-limits", "process"),
         processes_traced_rusage => ("traced-rusage", "process"),
+        // Makes files of other users, and removes and renames them as two users.
+        processes_trailing_slash => ("trailing-slash", "process", root),
         processes_tree_namespace => ("tree-namespace", "process"),
         processes_trees => ("trees", "process"),
         processes_uname => ("uname", "process"),

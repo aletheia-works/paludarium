@@ -24006,6 +24006,125 @@ static int unix_embryo_credentials_case(void) {
     return 0;
 }
 
+/* The trailing-slash case: unlink, rmdir and rename of a name with a slash
+   after it, which is never followed (filename_unlinkat, filename_rmdir,
+   filename_renameat2): a link to a file or a directory, a dangling one, a
+   file, a directory and a name that is not there, in a sticky directory, in
+   one only root may write and in one anyone may, as root and as nobody.
+   Everything is made again for each call. */
+static int slash_e(long r) { return r < 0 ? -errno : 0; }
+static void slash_owned(int made, const char *path, uid_t uid) {
+    if (made || lchown(path, uid, uid)) {
+        printf("make %s: errno=%d\n", path, errno);
+        fflush(stdout);
+        _exit(71);
+    }
+}
+static void slash_dir(const char *path, mode_t mode, uid_t uid) {
+    slash_owned(mkdir(path, 0700) || chmod(path, mode), path, uid);
+}
+static void slash_file(const char *path, uid_t uid) {
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    slash_owned(fd < 0 || close(fd), path, uid);
+}
+static void slash_remove(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        char below[512];
+        struct stat st;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        snprintf(below, sizeof below, "%s/%s", path, entry->d_name);
+        if (!lstat(below, &st) && S_ISDIR(st.st_mode))
+            slash_remove(below);
+        else
+            unlink(below);
+    }
+    closedir(dir);
+    rmdir(path);
+}
+static void slash_make(mode_t mode) {
+    const struct {
+        const char *target, *path;
+        uid_t uid;
+    } links[] = {{"../t/in", "x/tfile", 2000},     {"../t/d", "x/tdir", 2000}, {"../u/in", "x/ufile", 2000},
+                 {"../u/d", "x/udir", 2000},       {"gone", "x/none", 2000},   {"../t/d", "x/mine", 65534},
+                 {"../closed/in", "x/closed", 2000}};
+    slash_dir("t", 0755, 0);
+    slash_file("t/in", 0);
+    slash_dir("t/d", 0777, 0);
+    slash_dir("u", 0777, 0);
+    slash_file("u/in", 0);
+    slash_dir("u/d", 0777, 0);
+    slash_dir("closed", 0700, 0);
+    slash_file("closed/in", 0);
+    slash_dir("x", mode, 0);
+    for (int i = 0; i < 7; i++) slash_owned(symlink(links[i].target, links[i].path), links[i].path, links[i].uid);
+    slash_file("x/file", 2000);
+    slash_dir("x/dir", 0755, 2000);
+    slash_file("x/src", 65534);
+    slash_dir("x/srcdir", 0777, 65534);
+}
+static int slash_call(int call, const char *path) {
+    switch (call) {
+    case 0: return slash_e(unlink(path));
+    case 1: return slash_e(rmdir(path));
+    case 2: return slash_e(rename(path, "x/out"));
+    case 3: return slash_e(rename("x/src", path));
+    case 4: return slash_e(syscall(SYS_renameat2, AT_FDCWD, "x/src", AT_FDCWD, path, 1));
+    case 5: return slash_e(syscall(SYS_renameat2, AT_FDCWD, "x/src", AT_FDCWD, path, 2));
+    default: return slash_e(rename("x/srcdir", path));
+    }
+}
+static int trailing_slash_case(void) {
+    const char *names[] = {"tfile", "tdir", "ufile", "udir", "closed", "none", "mine", "file", "dir", "missing"};
+    const char *places[] = {"t", "u", "closed", "x"};
+    const mode_t modes[] = {01777, 0755, 0777};
+    char base[] = "/tmp/paludarium-trailing-slash-XXXXXX";
+    umask(0);
+    if (!mkdtemp(base) || chmod(base, 0755) || chdir(base)) return 70;
+    for (int row = 0; row < 60; row++) {
+        int nobody = row >= 30, gave[7], kept = 0;
+        mode_t mode = modes[row / 10 % 3];
+        char path[64];
+        snprintf(path, sizeof path, "x/%s/", names[row % 10]);
+        for (int call = 0; call < 7; call++) {
+            slash_make(mode);
+            fflush(stdout);
+            pid_t child = fork();
+            if (child == 0) {
+                if (nobody && (setgroups(0, NULL) || setgid(65534) || setuid(65534))) _exit(200);
+                _exit(-slash_call(call, path));
+            }
+            int status = -1;
+            waitpid(child, &status, 0);
+            gave[call] = WIFEXITED(status) ? -WEXITSTATUS(status) : 999;
+            /* What the links lead to stays, and nothing is made through one. */
+            kept += !access("t/in", F_OK) && !access("t/d", F_OK) && !access("u/in", F_OK) && !access("u/d", F_OK) &&
+                    !access("closed/in", F_OK) && access("x/gone", F_OK);
+            for (int i = 0; i < 4; i++) slash_remove(places[i]);
+        }
+        printf("%s %o %s unlink=%d rmdir=%d from=%d to=%d noreplace=%d exchange=%d dir-to=%d kept=%d\n",
+               nobody ? "nobody" : "root", (unsigned)mode, path, gave[0], gave[1], gave[2], gave[3], gave[4], gave[5],
+               gave[6], kept);
+    }
+    /* A directory the other name is in comes before the slash. */
+    slash_dir("d", 0755, 0);
+    slash_file("d/g", 0);
+    int holds = slash_e(rename("d/g", "d"));
+    int holds_slash = slash_e(rename("d/g", "d/"));
+    int into = slash_e(rename("d/", "d/below/"));
+    int moved = slash_e(rename("d/", "e//"));
+    int there = slash_e(access("e/g", F_OK));
+    printf("rename: into its parent=%d slash=%d below itself=%d directory=%d there=%d\n", holds, holds_slash, into, moved,
+           there);
+    slash_remove("e");
+    int gone = slash_e(chdir("/") || rmdir(base) ? -1 : 0);
+    printf("cleaned: %d\n", gone);
+    fflush(stdout);
+    return 0;
+}
+
 /* The generated-name-errors case: the calls that make, remove or rename
    a name in a directory of /proc or /dev, in Linux's order: the directory,
    the last name (`.`), the lookup (procfs finds nothing it does not have,
@@ -54468,6 +54587,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "time-set")) return time_set_case();
     if (!strcmp(mode, "chroot")) return chroot_case(self);
     if (!strcmp(mode, "chroot-exec")) return chroot_exec_case();
+    if (!strcmp(mode, "trailing-slash")) return trailing_slash_case();
     if (!strcmp(mode, "mounts")) return mounts_case(self);
     if (!strcmp(mode, "mounts-exe")) return mt_exe_case();
     if (!strcmp(mode, "binds")) return binds_case();

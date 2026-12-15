@@ -1707,6 +1707,9 @@ pub(crate) struct MessageHeader {
     /// `msg_control` and `msg_controllen`.
     pub(crate) control: u64,
     pub(crate) control_len: u64,
+    /// The pinned pages of the registered buffer an io_uring request sends
+    /// from, which `iov` then has offsets into, not addresses.
+    pub(crate) pinned: Option<Arc<paludarium_mmu::Pinned>>,
 }
 thread_local! {
     static READ_BEFORE: std::cell::RefCell<Option<(u64, MessageHeader)>> = const {
@@ -1820,6 +1823,7 @@ impl MessageHeader {
             iov: vec![iov],
             control,
             control_len,
+            pinned: None,
         }
     }
     /// A send of the buffers `iov` to the address `name`, if any, and its
@@ -1832,6 +1836,17 @@ impl MessageHeader {
             iov,
             control: 0,
             control_len: 0,
+            pinned: None,
+        }
+    }
+    /// The memory its data is in.
+    pub(crate) fn memory(&self) -> crate::files::Memory<'_> {
+        match &self.pinned {
+            Some(pages) => crate::files::Memory::Pinned {
+                pages,
+                pieces: &self.iov,
+            },
+            None => crate::files::Memory::Guest(&self.iov),
         }
     }
 }
@@ -1910,6 +1925,7 @@ fn header_checked(
         iov,
         control: word(32),
         control_len: word(40),
+        pinned: None,
     })
 }
 /// The socket of descriptor `fd`: EBADF, or ENOTSOCK for another file.

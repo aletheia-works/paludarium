@@ -13286,8 +13286,8 @@ mod io_uring {
             assert_eq!(submit(&mut f, &[e]), [(1, res, 0)]);
         }
         // After it, a failure has both: a flag it does not know, __pad3, a
-        // message's addr2 or file_index, a registered buffer (not here),
-        // an address that cannot be read.
+        // message's addr2 or file_index, a registered buffer of an empty
+        // slot, an address that cannot be read.
         let (_, write) = a_pipe(&mut f, DATA + 0x500);
         let (unix, _) = unix_pair(&mut f, 2);
         for (e, res) in [
@@ -13295,7 +13295,7 @@ mod io_uring {
             (with(zc(b, 4, 0), 46, &[1]), -22),
             (with(message, 8, &[1]), -22),
             (with(message, 44, &[1]), -22),
-            (zc(b, 4, FIXED), -22),
+            (zc(b, 4, FIXED), -14),
             (with(zc(b, 4, 0), 8, &(1u64 << 40).to_le_bytes()), -14),
             // A file that is no socket, or a socket that copies.
             (zc(write, 4, 0), -88),
@@ -13320,6 +13320,199 @@ mod io_uring {
             submit(&mut f, &[first, second]),
             [(1, 4, MORE), (1, 0, NOTIF), (2, 4, MORE), (2, 0, NOTIF)]
         );
+    }
+
+    /// A `msghdr` at `at` of the iovecs `iov`, which follow it.
+    fn put_message(f: &Fixture, at: u64, iov: &[(u64, u64)]) {
+        f.mem.write(GuestAddr(at), &[0; 56]).unwrap();
+        f.mem.write_u64(GuestAddr(at + 16), at + 0x40).unwrap();
+        f.mem
+            .write_u64(GuestAddr(at + 24), iov.len() as u64)
+            .unwrap();
+        iovecs(f, at + 0x40, iov);
+    }
+
+    /// IORING_RECVSEND_FIXED_BUF: what a zero-copy send takes of its
+    /// registered buffer, what it refuses, and in which order, as Linux
+    /// 7.0's `io_send_zc` and `io_sendmsg_zc`.
+    #[test]
+    fn a_zero_copy_send_goes_from_a_registered_buffer() {
+        const SEND_ZC: u8 = 47;
+        const SENDMSG_ZC: u8 = 48;
+        const MORE: u32 = 2;
+        const NOTIF: u32 = 8;
+        const FIXED: u16 = 1 << 2;
+        const VECTORIZED: u16 = 1 << 5;
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let (to, got, msg, vec) = (DATA + 0x100, DATA + 0x300, DATA + 0x400, DATA + 0x600);
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem.write(GuestAddr(got), &16u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(51, &[a, to, got]), 0);
+        let b = f.ret(41, &[2, 2, 0]);
+        assert_eq!(f.ret(42, &[b, to, 16]), 0);
+        // Two pages, of which the buffer is the last 16 bytes of the first
+        // and the first 16 of the second.
+        let pages = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        let buf = pages + 0xff0;
+        f.mem
+            .write(GuestAddr(buf), b"abcdefghijklmnopqrstuvwxyz012345")
+            .unwrap();
+        iovecs(&f, vec, &[(buf, 32)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        // What is mapped there later is not what goes.
+        assert_eq!(f.ret(9, &[pages, 0x2000, 3, 0x32, u64::MAX, 0]), pages);
+        f.mem.write(GuestAddr(buf), &[b'-'; 32]).unwrap();
+        let run = |f: &mut Fixture, e: &[u8; 64]| {
+            let slot = u32_at(f, r.rings + 4) & 3;
+            push(f, &r, slot, e);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+            let done = reap_flags(f, &r);
+            assert_eq!(done.len(), 2, "{done:?}");
+            assert_eq!((done[0].2, done[1]), (MORE, (1, 0, NOTIF)));
+            done[0].1
+        };
+        let send = |fd: u64, at: u64, len: u32| net(SEND_ZC, fd, 0, at, len, 0, FIXED);
+        let message = |fd: u64| net(SENDMSG_ZC, fd, 0, msg, 0, 0, FIXED);
+        for (at, len, data) in [
+            (0, 3u32, &b"abc"[..]),
+            (14, 4, b"opqr"),
+            (30, 2, b"45"),
+            (32, 0, b""),
+        ] {
+            assert_eq!(run(&mut f, &send(b, buf + at, len)), len as i32);
+            let n = f.ret(45, &[a, got, 64, 0, 0, 0]);
+            assert_eq!(
+                (n, bytes(&f, got, n as usize)),
+                (data.len() as u64, data.into())
+            );
+        }
+        put_message(&f, msg, &[(buf + 26, 6), (buf, 2), (buf + 15, 2)]);
+        assert_eq!(run(&mut f, &message(b)), 10);
+        assert_eq!(f.ret(45, &[a, got, 64, 0, 0, 0]), 10);
+        assert_eq!(bytes(&f, got, 10), b"012345abpq");
+        put_message(&f, msg, &[]);
+        assert_eq!(run(&mut f, &message(b)), 0);
+        assert_eq!(f.ret(45, &[a, got, 64, 0, 0, 0]), 0);
+        // Outside the buffer, or of no buffer; and iovecs, which master
+        // takes.
+        for (e, res) in [
+            (send(b, buf - 1, 4), -14),
+            (send(b, buf + 30, 3), -14),
+            (send(b, u64::MAX, 4), -14),
+            (send(b, buf, 0x7fff_f001), -14),
+            (with(send(b, buf, 4), 40, &[1]), -14),
+            (net(SEND_ZC, b, 0, vec, 1, 0, FIXED | VECTORIZED), -22),
+        ] {
+            assert_eq!(run(&mut f, &e), res);
+        }
+        for (iov, res) in [
+            (&[(buf, 2), (buf + 31, 2)][..], -14),
+            (&[(buf, 2), (buf, 0)], -14),
+            (&[(buf, 2), (buf, 1 << 63)], -22),
+            (&[(buf, 1 << 40)], -12),
+        ] {
+            put_message(&f, msg, iov);
+            assert_eq!(run(&mut f, &message(b)), res, "{iov:?}");
+        }
+        assert_eq!(f.ret(45, &[a, got, 64, 0x40, 0, 0]), errno(Errno::EAGAIN));
+        // A send looks at its file before the buffer, a message after.
+        let (_, write) = a_pipe(&mut f, DATA + 0x500);
+        let (unix, _) = unix_pair(&mut f, 1);
+        for (fd, file) in [(write, -88), (unix, -95)] {
+            assert_eq!(run(&mut f, &send(fd, 0, 4)), file);
+            put_message(&f, msg, &[(0, 4)]);
+            assert_eq!(run(&mut f, &message(fd)), -14);
+            put_message(&f, msg, &[(buf, 4)]);
+            assert_eq!(run(&mut f, &message(fd)), file);
+        }
+    }
+
+    /// A zero-copy send that waits keeps the registered buffer it found,
+    /// whatever its slot gets, and the buffer's tag posts after the send's
+    /// notification, which holds it. With `IORING_RECVSEND_POLL_FIRST` a
+    /// message found its buffer before it waited, and a send looks for it
+    /// after, as on Linux 7.0.
+    #[test]
+    fn a_zero_copy_send_that_waits_keeps_its_registered_buffer() {
+        const SEND_ZC: u8 = 47;
+        const SENDMSG_ZC: u8 = 48;
+        const MORE: u32 = 2;
+        const NOTIF: u32 = 8;
+        const FIXED: u16 = 1 << 2;
+        const POLL_FIRST: u16 = 1;
+        let (msg, vec, tags, arg) = (DATA + 0x400, DATA + 0x600, DATA + 0x680, DATA + 0x6c0);
+        for (opcode, first, old) in [
+            (SEND_ZC, false, true),
+            (SENDMSG_ZC, false, true),
+            (SEND_ZC, true, false),
+            (SENDMSG_ZC, true, true),
+        ] {
+            let mut f = fixture();
+            let (client, server) = transmit_stamps::connected(&mut f, 0);
+            let r = ring(&mut f);
+            let pages = f.ret(9, &[0, 0x1_0000, 3, 0x22, u64::MAX, 0]);
+            let (buf, other, got) = (pages, pages + 0x1000, pages + 0x2000);
+            f.mem.write(GuestAddr(buf), b"old!").unwrap();
+            f.mem.write(GuestAddr(other), b"new!").unwrap();
+            iovecs(&f, vec, &[(buf, 4)]);
+            f.mem.write_u64(GuestAddr(tags), 31).unwrap();
+            rsrc_register(&f, arg, 1, 0, vec, tags);
+            assert_eq!(f.ret(427, &[r.fd, 15, arg, 32]), 0);
+            // Fill the connection.
+            let mut filled = 0;
+            loop {
+                let n = f.ret(44, &[client, got, 0x8000, 0x40, 0, 0]);
+                if n == errno(Errno::EAGAIN) {
+                    break;
+                }
+                filled += n;
+            }
+            // The new buffer has the same address, so the same entry names
+            // either.
+            put_message(&f, msg, &[(buf, 4)]);
+            let flags = FIXED | if first { POLL_FIRST } else { 0 };
+            let e = if opcode == SEND_ZC {
+                net(SEND_ZC, client, 0, buf, 4, 0, flags)
+            } else {
+                net(SENDMSG_ZC, client, 0, msg, 0, 0, flags)
+            };
+            let slot = u32_at(&f, r.rings + 4) & 3;
+            push(&mut f, &r, slot, &e);
+            assert_eq!(f.ret(426, &[r.fd, 1, 0, GETEVENTS]), 1);
+            assert_eq!(reap_flags(&mut f, &r), []);
+            assert_eq!(f.ret(9, &[buf, 0x1000, 3, 0x32, u64::MAX, 0]), buf);
+            f.mem.write(GuestAddr(buf), b"new!").unwrap();
+            rsrc_update(&f, arg, 0, vec, 0, 1);
+            assert_eq!(f.ret(427, &[r.fd, 16, arg, 32]), 1);
+            // Nothing holds the old one if the send has not found it.
+            let tag = (31, 0, 0);
+            let before = reap_flags(&mut f, &r);
+            assert_eq!(before, if old { vec![] } else { vec![tag] });
+            // The connection drains, and the send goes.
+            let (mut taken, mut last) = (0, Vec::new());
+            while taken < filled + 4 {
+                let n = f.ret(45, &[server, got, 0x8000, 0x40, 0, 0]);
+                if n == errno(Errno::EAGAIN) {
+                    f.ret(39, &[]);
+                    continue;
+                }
+                taken += n;
+                last = bytes(&f, got + n - 4.min(n), 4.min(n) as usize);
+            }
+            assert_eq!(last, if old { b"old!" } else { b"new!" });
+            let mut done = vec![(1, 4, MORE), (1, 0, NOTIF)];
+            if old {
+                done.push(tag);
+            }
+            assert_eq!(reap_flags(&mut f, &r), done, "{opcode} {first}");
+        }
     }
 
     #[test]
@@ -23500,7 +23693,7 @@ mod transmit_stamps {
 
     /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
     /// is `flags`, and the server's accepted socket.
-    fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {
+    pub(super) fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {
         f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
         let l = f.ret(41, &[2, 1, 0]);
         let mut name = [0; 16];

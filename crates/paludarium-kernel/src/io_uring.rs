@@ -2135,18 +2135,8 @@ fn prepare_transfer(c: &Context<'_>, transfer: &mut Transfer) -> Result<(), Errn
             if u64::from(transfer.len) * 16 > MAX_KMALLOC {
                 return Err(Errno::ENOMEM);
             }
-            let entries =
-                crate::files::iovec_entries(c.mem, transfer.addr, u64::from(transfer.len))?;
-            // `io_estimate_bvec_size`: two more than the 4 KiB pages of
-            // each.
-            transfer.page_pieces = entries.iter().fold(0u64, |pieces, &(_, len)| {
-                pieces.saturating_add((len >> 12) + 2)
-            });
-            let most = crate::files::MAX_RW_COUNT as u64 + 1;
-            transfer.segments = entries
-                .into_iter()
-                .map(|(base, len)| (base, len.min(most) as usize))
-                .collect();
+            (transfer.segments, transfer.page_pieces) =
+                registered_entries(c, transfer.addr, u64::from(transfer.len))?;
         }
         return Ok(());
     }
@@ -2173,6 +2163,27 @@ fn prepare_transfer(c: &Context<'_>, transfer: &mut Transfer) -> Result<(), Errn
         vec![(transfer.addr, len as usize)]
     };
     Ok(())
+}
+
+/// The `count` iovecs at `at` of a vector in a registered buffer
+/// ([`crate::files::iovec_entries`]), each cut to one byte more than any
+/// may have, and the pieces of pages they may take
+/// (`io_estimate_bvec_size`: two more than the 4 KiB pages of each).
+fn registered_entries(
+    c: &Context<'_>,
+    at: u64,
+    count: u64,
+) -> Result<(Vec<(u64, usize)>, u64), Errno> {
+    let entries = crate::files::iovec_entries(c.mem, at, count)?;
+    let page_pieces = entries.iter().fold(0u64, |pieces, &(_, len)| {
+        pieces.saturating_add((len >> 12) + 2)
+    });
+    let most = crate::files::MAX_RW_COUNT as u64 + 1;
+    let entries = entries
+        .into_iter()
+        .map(|(base, len)| (base, len.min(most) as usize))
+        .collect();
+    Ok((entries, page_pieces))
 }
 
 /// The file of a request, as `io_assign_file` finds it at issue: with
@@ -3817,7 +3828,11 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
         done.flags |= CQE_F_MORE;
     }
     // A request of its own, which completes in its batch
-    // (`io_req_task_complete`).
+    // (`io_req_task_complete`), and holds the registered buffer sent.
+    let held = match &request.work {
+        Work::Net(net) => net.buffer().into_iter().collect(),
+        _ => Vec::new(),
+    };
     let post = Deferred::Complete {
         done: Done {
             user_data: request.user_data,
@@ -3828,7 +3843,7 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
             ltimeout: None,
             next: Vec::new(),
         },
-        held: Vec::new(),
+        held,
         rest: Vec::new(),
         flags: 0,
         failed: false,
@@ -6112,17 +6127,21 @@ impl Ring {
     /// The buffer of slot `index`, which the running request holds from
     /// now on (`io_find_buf_node`, `io_req_assign_buf_node`).
     fn buffer_node(&self, index: u16) -> Option<Arc<Node>> {
-        let node = self
-            .buffers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(|buffers| buffers.slots.get(usize::from(index)).cloned().flatten())?;
+        let node = self.buffer_slot(index)?;
         let mut state = self.state();
         if state.deferred.is_some() {
             state.held.push(Arc::clone(&node));
         }
         Some(node)
+    }
+
+    /// The registered buffer of slot `index`, for what holds it itself.
+    fn buffer_slot(&self, index: u16) -> Option<Arc<Node>> {
+        self.buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|buffers| buffers.slots.get(usize::from(index)).cloned().flatten())
     }
 }
 

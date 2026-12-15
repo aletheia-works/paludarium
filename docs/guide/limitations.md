@@ -1146,16 +1146,22 @@ verified.
   the pages, which on TCP can wait for the peer's acknowledgement. A
   device that sends without copying would report no
   `IORING_NOTIF_USAGE_ZC_COPIED`, but every send here reports it. One of a
-  registered buffer (`IORING_RECVSEND_FIXED_BUF`) is `EINVAL` after the
-  checks before it, where Linux sends from the buffer's pages, as the
-  send path takes only the caller's memory. Its pages do not count
-  against RLIMIT_MEMLOCK while it runs (`io_notif_account_mem`), and with
-  a linked timeout, the timeout's `ECANCELED` posts before the
-  notification of a send that ended, where Linux posts it after. A futex
-  wait that a wake took goes on at the end of the call that woke it,
-  where Linux adds its task work as it wakes it. The futex requests follow
-  the test runners' kernel (7.0) where Linux master differs, and the
-  differential tests do not compare these points. Master's cancelled wait
+  registered buffer (`IORING_RECVSEND_FIXED_BUF`) follows Linux 7.0 where
+  master differs, and the differential tests do not compare these points:
+  master takes iovecs with `IORING_OP_SEND_ZC` too (dce00c83035b), where
+  7.0 gives `EINVAL`; and its `IORING_OP_SENDMSG_ZC` looks for the buffer
+  after the socket and after `IORING_RECVSEND_POLL_FIRST` waits
+  (403fec55bf93), where 7.0 does before both. A UDP datagram sent without
+  copying from more pieces of pages than a packet holds (`MAX_SKB_FRAGS`,
+  17) is `EMSGSIZE` on Linux, and goes here. The pages of one that is
+  not registered do not count against RLIMIT_MEMLOCK while it runs
+  (`io_notif_account_mem`), and with a linked timeout, the timeout's
+  `ECANCELED` posts before the notification of a send that ended, where
+  Linux posts it after. A futex wait that a wake took goes on at the end
+  of the call that woke it, where Linux adds its task work as it wakes
+  it. The futex requests follow the test runners' kernel (7.0) where
+  Linux master differs, and the differential tests do not compare these
+  points. Master's cancelled wait
   fails its link and posts even with `IOSQE_CQE_SKIP_SUCCESS`
   (9a7cbe50dd95); its wake that finds another word of a woken vector
   (`IORING_OP_FUTEX_WAITV`) takes that word from its queue, and the vector

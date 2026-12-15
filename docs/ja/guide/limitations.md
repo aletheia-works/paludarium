@@ -903,9 +903,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   バイトをコピーし、完了のすぐあとに通知を入れます。Linux は、ネットワークがページを放したときに
   入れるので、TCP では相手の確認応答を待つことがあります。コピーせずに送るデバイスなら
   `IORING_NOTIF_USAGE_ZC_COPIED` を報告しませんが、ここではどの送信も報告します。登録したバッファーの
-  もの（`IORING_RECVSEND_FIXED_BUF`）は、その前のチェックのあとで `EINVAL` です。Linux はバッファーの
-  ページから送りますが、ここの送信の経路は呼び出し元のメモリしか取らないからです。実行するあいだ、
-  そのページは RLIMIT_MEMLOCK に数えません（`io_notif_account_mem`）。リンクしたタイムアウトがあると、
+  もの（`IORING_RECVSEND_FIXED_BUF`）は、master と違うところでは Linux 7.0 に合わせ、差分テストは
+  それらの点を比べません。master は `IORING_OP_SEND_ZC` でも iovec を受け取りますが
+  （dce00c83035b）、7.0 は `EINVAL` です。また master の `IORING_OP_SENDMSG_ZC` は、ソケットを調べ、
+  `IORING_RECVSEND_POLL_FIRST` で待ったあとにバッファーを探しますが（403fec55bf93）、7.0 はどちら
+  よりも先に探します。コピーせずに送る UDP のデータグラムは、ページの断片が一つのパケットに入る数
+  （`MAX_SKB_FRAGS`、17）を超えると Linux では `EMSGSIZE` ですが、ここでは送られます。登録していない
+  ものを送るあいだ、そのページは RLIMIT_MEMLOCK に数えません（`io_notif_account_mem`）。リンクしたタイムアウトがあると、
   送信が終わったものでは、タイムアウトの `ECANCELED` が通知より先に入ります。Linux ではあとです。
   起床が取った futex の待ちは、起こした呼び出しの終わりに続きます。Linux は起こすときにタスクワークを
   加えます。futex の要求は、Linux master と違うところではテストのランナーのカーネル（7.0）に

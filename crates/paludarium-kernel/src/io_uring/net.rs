@@ -116,6 +116,18 @@ pub(super) struct Net {
 }
 
 impl Net {
+    /// The registered buffer a zero-copy send found, which its notification
+    /// holds until it posts, whatever its slot has by then.
+    pub(super) fn buffer(&self) -> Option<Arc<super::Node>> {
+        match &self.op {
+            Op::Transfer {
+                registered: Some(registered),
+                ..
+            } => registered.found.as_ref().map(|(node, _)| Arc::clone(node)),
+            _ => None,
+        }
+    }
+
     /// Whether a zero-copy send's notification went with its send's end,
     /// before the rest of its link goes on, or goes as the request is
     /// freed, after it.
@@ -267,7 +279,23 @@ enum Op {
         /// (`io_notif_flush` in `io_send_zc`) rather than as it is freed.
         zc: bool,
         flushed: bool,
+        /// The registered buffer of a zero-copy send with
+        /// `IORING_RECVSEND_FIXED_BUF`.
+        registered: Option<RegisteredSend>,
     },
+}
+
+/// The registered buffer a zero-copy send sends from
+/// (`REQ_F_IMPORT_BUFFER`).
+struct RegisteredSend {
+    /// The entry's `buf_index`.
+    index: u16,
+    /// The pieces of pages its message's iovecs may take
+    /// ([`super::within_vector`]).
+    page_pieces: u64,
+    /// The buffer, once it was found, which its notification holds
+    /// (`notif->buf_node`), and its pages.
+    found: Option<(Arc<super::Node>, Arc<paludarium_mmu::Pinned>)>,
 }
 
 /// An `IORING_OP_SOCKET`'s domain, type and protocol, for a BPF filter
@@ -447,6 +475,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 retried: None,
                 zc: false,
                 flushed: false,
+                registered: None,
             }
         }
         // The rest of `io_send_zc_prep`, after the notification: the flags,
@@ -478,6 +507,11 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 retried: None,
                 zc: true,
                 flushed: false,
+                registered: (ioprio & RECVSEND_FIXED_BUF != 0).then_some(RegisteredSend {
+                    index: buf_index,
+                    page_pieces: 0,
+                    found: None,
+                }),
             }
         }
         _ => return Err(super::EOPNOTSUPP),
@@ -519,26 +553,34 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
             send,
             ref mut message,
             ref mut vector,
-            zc,
-            flags,
+            ref mut registered,
             ..
         } => {
+            if let (Some(message), Some(registered)) = (&mut *message, &mut *registered) {
+                (**message, registered.page_pieces) = read_registered_message(c, buf)?;
+                return Ok(());
+            }
             if let Some(message) = message {
                 **message = read_message(c, buf, send, group.is_some())?;
                 *len = message.iov.first().map_or(0, |&(_, len)| len as u32);
                 if net.multishot {
                     net.layout = Some(layout(c, buf)?);
                 }
-                return fixed_zc(zc, flags);
+                return Ok(());
             }
             if let Some((at, to_len)) = to {
                 crate::inet::read_raw(c, at, u64::from(to_len))?;
             }
-            // `io_send_setup`: a registered buffer is one buffer.
-            if zc && flags & RECVSEND_FIXED_BUF != 0 && flags & SEND_VECTORIZED != 0 {
-                return Err(Errno::EINVAL);
+            // `io_send_setup`: a registered buffer is looked for as it is
+            // sent, and Linux 7.0 takes no iovecs in it (master does,
+            // dce00c83035b).
+            if registered.is_some() {
+                return if vector.is_some() {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(())
+                };
             }
-            fixed_zc(zc, flags)?;
             // `io_net_import_vec`: `len` iovecs at `buf`.
             if let Some(vector) = vector {
                 *vector = crate::files::iovecs_checked(c.mem, buf, u64::from(*len), |_, _| Ok(()))?;
@@ -554,13 +596,47 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
     Ok(())
 }
 
-/// A zero-copy send of a registered buffer (`IORING_RECVSEND_FIXED_BUF`),
-/// which Linux takes, is `EINVAL` here: the send path takes the caller's
-/// memory, not a registered buffer's pinned pages.
-fn fixed_zc(zc: bool, flags: u16) -> Result<(), Errno> {
-    if zc && flags & RECVSEND_FIXED_BUF != 0 {
-        return Err(Errno::EINVAL);
+/// What the preparation of a message of a registered buffer's pieces reads:
+/// the `msghdr` and the address as [`read_message`] does, then the iovecs,
+/// whose buffers are looked at only as it is sent (`io_prep_reg_iovec`),
+/// and the pieces of pages they may take.
+fn read_registered_message(c: &Context<'_>, at: u64) -> Result<(MessageHeader, u64), Errno> {
+    let mut header = read_message_name(c, at, true, false)?;
+    let [vector, count] = crate::syscalls::read_words::<2>(c.mem, at + 16)?;
+    let (entries, page_pieces) = super::registered_entries(c, vector, count)?;
+    header.iov = entries;
+    Ok((header, page_pieces))
+}
+
+/// Finds a zero-copy send's registered buffer, once, and what it sends of
+/// it, as offsets into its pages: `addr` and `len`, or its message's
+/// iovecs (`io_send_zc`'s `io_import_reg_buf`, `io_sendmsg_zc`'s
+/// `io_import_reg_vec`).
+fn import_registered(
+    ring: &Ring,
+    registered: &mut RegisteredSend,
+    (buf, len): (u64, u32),
+    message: Option<&mut MessageHeader>,
+    vector: &mut Option<Vec<(u64, usize)>>,
+) -> Result<(), Errno> {
+    if registered.found.is_some() {
+        return Ok(());
     }
+    let node = ring.buffer_slot(registered.index).ok_or(Errno::EFAULT)?;
+    let found = match message {
+        Some(message) => {
+            let found = super::within_vector(&node, &message.iov, registered.page_pieces)?;
+            message.iov = found.pieces;
+            message.pinned = Some(Arc::clone(&found.pages));
+            found.pages
+        }
+        None => {
+            let found = super::within(&node, buf, len)?;
+            *vector = Some(found.pieces);
+            found.pages
+        }
+    };
+    registered.found = Some((node, found));
     Ok(())
 }
 
@@ -589,13 +665,7 @@ fn read_message(
     send: bool,
     selects: bool,
 ) -> Result<MessageHeader, Errno> {
-    let mut header = crate::sockets::message_header_with(c, at, false, !selects)?;
-    if send && let Some((name, len)) = header.name {
-        let mut address = vec![0; len];
-        c.mem
-            .read(GuestAddr(name), &mut address)
-            .map_err(|_| Errno::EFAULT)?;
-    }
+    let mut header = read_message_name(c, at, send, !selects)?;
     if selects {
         let [vector, count] = crate::syscalls::read_words::<2>(c.mem, at + 16)?;
         if count > 1 {
@@ -606,6 +676,24 @@ fn read_message(
             _ => crate::syscalls::read_words::<2>(c.mem, vector)?[1],
         };
         header.iov = vec![(0, len as u32 as usize)];
+    }
+    Ok(header)
+}
+
+/// The `msghdr` at `at` and, for a send, its address, with its iovecs if
+/// `vectors`.
+fn read_message_name(
+    c: &Context<'_>,
+    at: u64,
+    send: bool,
+    vectors: bool,
+) -> Result<MessageHeader, Errno> {
+    let header = crate::sockets::message_header_with(c, at, false, vectors)?;
+    if send && let Some((name, len)) = header.name {
+        let mut address = vec![0; len];
+        c.mem
+            .read(GuestAddr(name), &mut address)
+            .map_err(|_| Errno::EFAULT)?;
     }
     Ok(header)
 }
@@ -1037,12 +1125,21 @@ fn transfer(
         picked,
         zc,
         flushed,
+        registered,
         ..
     } = op
     else {
         unreachable!()
     };
     let send = *send;
+    // `io_sendmsg_zc` finds its registered buffer before it looks at the
+    // file or waits. Linux master does after, as `io_send_zc`
+    // (403fec55bf93).
+    if let (Some(registered), Some(message)) = (&mut *registered, &mut *message)
+        && let Err(e) = import_registered(ring, registered, (*buf, *len), Some(message), vector)
+    {
+        return Issued::Done(-e.0, 0, true);
+    }
     let mask = if send {
         POLL_OUT_EVENTS
     } else if *msg_flags & MSG_ERRQUEUE != 0 {
@@ -1061,6 +1158,15 @@ fn transfer(
     if !polled && *flags & RECVSEND_POLL_FIRST != 0 {
         return Issued::Again(mask);
     }
+    if let (Some(registered), None) = (&mut *registered, &*message)
+        && let Err(e) = import_registered(ring, registered, (*buf, *len), None, vector)
+    {
+        return Issued::Done(-e.0, 0, true);
+    }
+    let pinned = registered
+        .as_ref()
+        .and_then(|registered| registered.found.as_ref())
+        .map(|(_, pages)| Arc::clone(pages));
     let call_flags = *msg_flags | MSG_DONTWAIT;
     // A receive that waits for the rest of its buffer keeps it.
     let chosen = match *group {
@@ -1091,11 +1197,14 @@ fn transfer(
             chosen.addr,
             chosen.len.min(crate::files::MAX_RW_COUNT as u32),
         ),
-        (None, Some(pieces)) if pieces.len() == 1 => (pieces[0].0, pieces[0].1 as u32),
+        (None, Some(pieces)) if pieces.len() == 1 && pinned.is_none() => {
+            (pieces[0].0, pieces[0].1 as u32)
+        }
         _ => (*buf, *len),
     };
-    // A send of several buffers goes as a message of them.
-    let several = pieces.filter(|pieces| pieces.len() != 1);
+    // A send of several buffers goes as a message of them, and so does one
+    // of a registered buffer, whose pages the message has.
+    let several = pieces.filter(|pieces| pieces.len() != 1 || pinned.is_some());
     if let Some(message) = message
         && chosen.is_some()
     {
@@ -1138,7 +1247,9 @@ fn transfer(
         result
     } else if let Some(pieces) = several {
         let name = to.filter(|&(_, len)| len != 0);
-        let header = MessageHeader::of_send(name.map(|(at, len)| (at, usize::from(len))), pieces);
+        let name = name.map(|(at, len)| (at, usize::from(len)));
+        let mut header = MessageHeader::of_send(name, pieces);
+        header.pinned = pinned;
         let a = [0, *buf, u64::from(asked), 0, 0, 0];
         crate::sockets::with_header(*buf, &header, || crate::sockets::route_file(c, 46, a, file))
     } else {

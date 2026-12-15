@@ -4724,7 +4724,7 @@ impl Memory<'_> {
         }
     }
     /// Appends every byte to `bytes`.
-    fn gather(&self, c: &Context<'_>, bytes: &mut Vec<u8>) -> Result<(), Errno> {
+    pub(crate) fn gather(&self, c: &Context<'_>, bytes: &mut Vec<u8>) -> Result<(), Errno> {
         bytes.try_reserve(self.total()).map_err(|_| Errno::ENOMEM)?;
         match self {
             Memory::Guest(segments) => {

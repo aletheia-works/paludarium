@@ -7822,16 +7822,8 @@ pub(crate) fn dispatch(
             c.mem
                 .read(GuestAddr(header.control), &mut control)
                 .map_err(|_| Errno::EFAULT)?;
-            let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
-            bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-            for &(base, len) in &header.iov {
-                let start = bytes.len();
-                bytes.resize(start + len, 0);
-                c.mem
-                    .read(GuestAddr(base), &mut bytes[start..])
-                    .map_err(|_| Errno::EFAULT)?;
-            }
+            header.memory().gather(c, &mut bytes)?;
             send_with(c, file, socket, &bytes, a[2], to, &control)
         }
         47 => {

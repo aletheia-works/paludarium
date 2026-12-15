@@ -2503,6 +2503,17 @@ kernel.
     a message's `addr2` or `file_index`. The length is not checked.
   - It runs only on a TCP or UDP socket (`SOCK_SUPPORT_ZC`): another
     socket is `EOPNOTSUPP`, after `ENOTSOCK` for a file that is no socket.
+  - With `IORING_RECVSEND_FIXED_BUF` it sends from the registered buffer
+    of `buf_index`: the pages that were pinned, whatever is mapped there
+    by then. A send names one range of it, and a message's iovecs one
+    each. No buffer in the slot, a range that leaves the buffer, one past
+    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`, and
+    `IORING_SEND_VECTORIZED` with it is `EINVAL`. A send looks for its
+    buffer after it looked at its socket and waited for
+    `IORING_RECVSEND_POLL_FIRST`, and a message before both. The
+    notification holds the buffer it found, so a request that waits sends
+    from it though its slot gets another or the table goes, and the
+    buffer's tag posts after the notification.
   - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
     one in the rest of a failed link, which is cancelled without it.
   - Then the notification posts, with the same `user_data`,

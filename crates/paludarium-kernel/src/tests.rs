@@ -6590,6 +6590,43 @@ mod io_uring {
     }
 
     #[test]
+    fn a_ring_that_rewinds_takes_its_entries_from_the_first_each_time() {
+        const REWIND: u32 = 1 << 20;
+        const NO_SQARRAY: u32 = 1 << 16;
+        let mut f = fixture();
+        // It needs a queue without its array, and no SQPOLL.
+        for flags in [REWIND, REWIND | NO_SQARRAY | 1 << 1] {
+            let p = params(&mut f, flags);
+            assert_eq!(f.ret(425, &[4, p]), errno(Errno::EINVAL), "{flags:#x}");
+        }
+        let r = ring_with(&mut f, REWIND | NO_SQARRAY);
+        let put = |f: &mut Fixture, slot: u64, entry: &[u8; 64]| {
+            f.mem.write(GuestAddr(r.sqes + 64 * slot), entry).unwrap();
+        };
+        for i in 0..4 {
+            put(&mut f, i, &sqe(0, 1 + i));
+        }
+        // The user data of the completions since the last look.
+        let mut seen = 0;
+        let mut taken = |f: &mut Fixture, submit: u64| {
+            let n = f.ret(426, &[r.fd, submit, 0, 0, 0, 0]);
+            let tail = consume(f, &r);
+            let data: Vec<u64> = (seen..tail).map(|i| cqe_at(f, &r, i & 7, 16).0).collect();
+            seen = tail;
+            assert_eq!(u32_at(f, r.rings), 0, "the head");
+            (n, data)
+        };
+        // The tail stays 0; more than the queue holds is all of it.
+        assert_eq!(taken(&mut f, 2), (2, vec![1, 2]));
+        assert_eq!(taken(&mut f, 1), (1, vec![1]));
+        assert_eq!(taken(&mut f, 100), (4, vec![1, 2, 3, 4]));
+        // One that fails ends the submission; the next starts over.
+        put(&mut f, 1, &sqe(200, 9));
+        assert_eq!(taken(&mut f, 4), (2, vec![1, 9]));
+        assert_eq!(taken(&mut f, 4), (2, vec![1, 9]));
+    }
+
+    #[test]
     fn mmap_takes_the_offsets_linux_does() {
         let mut f = fixture();
         let p = params(&mut f, 0);

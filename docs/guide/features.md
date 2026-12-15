@@ -2294,6 +2294,12 @@ kernel.
   - A completion that `IORING_OP_MSG_RING` passes `IORING_CQE_F_32` to also
     takes two entries, the second zeros.
 
+- With `IORING_SETUP_SQ_REWIND`, every `io_uring_enter` takes its entries
+  from the first one of the submission queue again, as many as it asks for
+  up to the queue's size, and does not look at the tail or move the head
+  (`io_submit_sqes`, `io_commit_sqring`). `poll` still compares the two for
+  room. The flag needs `IORING_SETUP_NO_SQARRAY` (`EINVAL`).
+
 - A transfer is checked as Linux's `io_prep_rw` and `io_read` or
   `io_write` check it, and fails at the same step. Its preparation takes the
   priority, the attributes, and the buffer or vector, and an error there

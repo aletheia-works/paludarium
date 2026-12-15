@@ -107,11 +107,13 @@ const SETUP_CQE_MIXED: u32 = 1 << 18;
 /// `IORING_SETUP_SQE_MIXED`: an entry is 64 bytes, but a 128-byte
 /// operation's takes two.
 const SETUP_SQE_MIXED: u32 = 1 << 19;
+/// `IORING_SETUP_SQ_REWIND`: each submission starts at the first entry
+/// again, and the queue's head and tail are not used.
+const SETUP_SQ_REWIND: u32 = 1 << 20;
 /// Every flag Linux 7.0 knows: `IORING_SETUP_IOPOLL` to `_SQ_REWIND`.
 const SETUP_KNOWN: u32 = (1 << 21) - 1;
 /// The flags implemented. `IOPOLL`, `SQPOLL`, `SQ_AFF`, `ATTACH_WQ`,
-/// `NO_MMAP`, `REGISTERED_FD_ONLY`, `HYBRID_IOPOLL` and `SQ_REWIND` are
-/// not.
+/// `NO_MMAP`, `REGISTERED_FD_ONLY` and `HYBRID_IOPOLL` are not.
 const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_CLAMP
     | SETUP_R_DISABLED
@@ -124,7 +126,8 @@ const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_DEFER_TASKRUN
     | SETUP_NO_SQARRAY
     | SETUP_CQE_MIXED
-    | SETUP_SQE_MIXED;
+    | SETUP_SQE_MIXED
+    | SETUP_SQ_REWIND;
 /// The features Linux 7.0 reports, `IORING_FEAT_SINGLE_MMAP` to
 /// `_NO_IOWAIT`. Master's `_REGBUF_TYPES` comes with
 /// `IORING_RSRC_UPDATE_EXTENDED`, which the differential tests' runners
@@ -4347,18 +4350,22 @@ fn run_local(
 /// submission queue and gives how many it took. One that fails to prepare
 /// outside a link ends the submission (after it) unless
 /// `IORING_SETUP_SUBMIT_ALL`; an index past the entries in the queue's
-/// array is dropped and ends it before it.
+/// array is dropped and ends it before it. With `IORING_SETUP_SQ_REWIND`
+/// it takes them from the first entry, however many the tail says wait, and
+/// leaves the head in the ring's memory alone (`io_commit_sqring`).
 fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: u32) -> u32 {
     // The ring's lock is held, which a resize takes too.
     let queues = ring.queues();
     let mask = queues.sq_entries - 1;
+    let rewind = ring.flags & SETUP_SQ_REWIND != 0;
     let (mut head, available) = {
         let state = ring.state();
-        let tail = queues.load_u32(SQ_TAIL);
-        (
-            state.sq_head,
-            tail.wrapping_sub(state.sq_head).min(queues.sq_entries),
-        )
+        let waiting = if rewind {
+            queues.sq_entries
+        } else {
+            queues.load_u32(SQ_TAIL).wrapping_sub(state.sq_head)
+        };
+        (state.sq_head, waiting.min(queues.sq_entries))
     };
     let total = wanted.min(available);
     let mut left = total;
@@ -4439,8 +4446,11 @@ fn submit(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, wanted: 
         complete(c, file, ring, chain);
     }
     flush_batch(c, file, ring);
-    ring.state().sq_head = head;
-    ring.store_u32(SQ_HEAD, head);
+    // A ring that rewinds keeps 0, the head it started with.
+    if !rewind {
+        ring.state().sq_head = head;
+        ring.store_u32(SQ_HEAD, head);
+    }
     total - left
 }
 
@@ -4612,6 +4622,10 @@ fn setup(c: &mut Context<'_>, entries: u32, params: u64) -> Result<u32, Errno> {
         return Err(Errno::EINVAL);
     }
     let (sq_entries, cq_entries) = fill_params(flags, entries, u32_at(&p, 4))?;
+    // The queue's entries are taken in order, without its array.
+    if flags & SETUP_SQ_REWIND != 0 && flags & SETUP_NO_SQARRAY == 0 {
+        return Err(Errno::EINVAL);
+    }
     if flags & SETUP_COOP_TASKRUN == 0
         && flags & SETUP_TASKRUN_FLAG != 0
         && flags & SETUP_DEFER_TASKRUN == 0

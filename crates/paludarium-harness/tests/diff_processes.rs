@@ -1439,6 +1439,7 @@ mod linux {
         uring_resize => ("uring-resize", "uring-resize"),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),
+        uring_rewind => ("uring-rewind", "uring-rewind"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),

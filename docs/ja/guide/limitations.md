@@ -943,7 +943,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   来ます。すべてのスレッドが `nanosleep` で眠るあいだに期限が来たものは、眠りが終わるときに
   完了します（Linux のタイマーはその時点で完了させます）。自分の要求にポーリングされるリングは、
   その要求が終わるまで残ります。setup のフラグ `IORING_SETUP_IOPOLL`、`_SQPOLL`、
-  `_SQ_AFF`、`_ATTACH_WQ`、`_NO_MMAP`、`_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL`、`_SQ_REWIND` は
+  `_SQ_AFF`、`_ATTACH_WQ`、`_NO_MMAP`、`_REGISTERED_FD_ONLY`、`_HYBRID_IOPOLL` は
   `EINVAL` です。`io_uring_register` は `IORING_REGISTER_PROBE`、
   `IORING_REGISTER_BUFFERS`、`IORING_UNREGISTER_BUFFERS`、`IORING_REGISTER_BUFFERS2`、
   `IORING_REGISTER_BUFFERS_UPDATE`、`IORING_REGISTER_FILES`、

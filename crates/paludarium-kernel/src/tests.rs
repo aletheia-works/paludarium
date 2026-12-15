@@ -2185,7 +2185,10 @@ fn file_capabilities_are_checked_converted_and_killed_as_linux_does() {
         f.mem.read(GuestAddr(out), &mut magic).unwrap();
         (n, u32::from_le_bytes(magic))
     };
-    // Neither revision 2 nor 3, or not of its size.
+    // Neither revision 2 nor 3, or not of its size, an empty one too (since
+    // Linux's 0f4a9e682f7f; 7.0 stores it).
+    assert_eq!(f.ret(188, &[path, caps, value, 0, 0]), einval);
+    assert_eq!(f.ret(191, &[path, caps, 0, 0]), errno(Errno(61)));
     let n = cap(&mut f, 0x0100_0000, 0);
     assert_eq!(f.ret(188, &[path, caps, value, n, 0]), einval);
     let n = cap(&mut f, 0x0200_0000, 0);
@@ -2234,6 +2237,70 @@ fn only_its_owner_changes_the_user_attributes_of_a_sticky_directory() {
     assert_eq!(f.ret(188, &[path, name, value, 1, 0]), errno(Errno::EPERM));
     assert_eq!(f.ret(197, &[path, name]), errno(Errno::EPERM));
     assert_eq!(f.ret(191, &[path, name, 0, 0]), 1);
+}
+
+/// Sockets keep `user.*` attributes, both the file one is bound to and the
+/// socket itself (Linux's dc0876b9846d), which only the owner or
+/// `CAP_FOWNER` changes (edc664da652c) and anyone who may read it reads.
+/// Linux 7.0 refuses them (`EPERM`, `ENODATA`).
+#[test]
+fn a_socket_keeps_user_attributes_that_its_owner_changes() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let (name, value, out) = (DATA + 0x200, DATA + 0x300, DATA + 0x400);
+    let (eperm, enodata) = (errno(Errno::EPERM), errno(Errno(61)));
+    let unsupported = errno(Errno::EOPNOTSUPP);
+    f.mem.write(GuestAddr(value), b"1").unwrap();
+    // struct sockaddr_un: AF_UNIX, "/sock".
+    f.mem.write(GuestAddr(DATA), b"\x01\0/sock\0").unwrap();
+    let path = DATA + 2;
+    let unix = f.ret(41, &[1, 1, 0]);
+    assert!(unix < 1024, "{unix}");
+    assert_eq!(f.ret(49, &[unix, DATA, 8]), 0);
+    assert_eq!(f.ret(90, &[path, 0o666]), 0);
+    f.mem.write(GuestAddr(name), b"user.a\0").unwrap();
+    assert_eq!(f.ret(188, &[path, name, value, 1, 0]), 0);
+    assert_eq!(f.ret(191, &[path, name, 0, 0]), 1);
+    // The socket is another inode than the file.
+    assert_eq!(f.ret(193, &[unix, name, 0, 0]), enodata);
+    let inet = f.ret(41, &[2, 1, 0]);
+    let netlink = f.ret(41, &[16, 3, 0]);
+    assert_eq!(f.ret(53, &[1, 1, 0, out]), 0);
+    let pair = f.mem.read_u64(GuestAddr(out)).unwrap() as u32;
+    for fd in [unix, inet, netlink, u64::from(pair)] {
+        assert!(fd < 1024, "{fd}");
+        assert_eq!(f.ret(190, &[fd, name, value, 1, 0]), 0, "{fd}");
+        assert_eq!(f.ret(193, &[fd, name, out, 8]), 1, "{fd}");
+        assert_eq!(f.ret(196, &[fd, 0, 0]), 7, "{fd}");
+        // It has no other namespace.
+        for other in [&b"trusted.a\0"[..], b"security.a\0"] {
+            f.mem.write(GuestAddr(name), other).unwrap();
+            assert_eq!(f.ret(190, &[fd, name, value, 1, 0]), unsupported, "{fd}");
+        }
+        f.mem.write(GuestAddr(name), b"user.a\0").unwrap();
+    }
+    // A removal, then 128 of them and 128 KiB at most.
+    assert_eq!(f.ret(199, &[inet, name]), 0);
+    assert_eq!(f.ret(199, &[inet, name]), enodata);
+    for i in 0..129 {
+        f.mem
+            .write(GuestAddr(name), format!("user.{i}\0").as_bytes())
+            .unwrap();
+        let set = f.ret(190, &[inet, name, value, 1, 0]);
+        assert_eq!(set, if i < 128 { 0 } else { errno(Errno(28)) }, "{i}");
+    }
+    f.mem.write(GuestAddr(name), b"user.a\0").unwrap();
+    // Another user reads both and changes neither.
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+    assert_eq!(f.ret(191, &[path, name, 0, 0]), 1);
+    assert_eq!(f.ret(193, &[unix, name, 0, 0]), 1);
+    assert_eq!(f.ret(188, &[path, name, value, 1, 0]), eperm);
+    assert_eq!(f.ret(197, &[path, name]), eperm);
+    assert_eq!(f.ret(190, &[unix, name, value, 1, 0]), eperm);
+    // Landlock too looks at the flags before it asks for privileges, as
+    // since Linux's c2fe8b60b8e4 (7.0: EPERM).
+    assert_eq!(f.ret(446, &[u64::MAX, 1 << 10]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(446, &[u64::MAX, 0]), eperm);
 }
 
 #[test]
@@ -5358,7 +5425,7 @@ fn landlock_restricts_access_beneath_its_rules() {
     }
     // The version, and the attribute's checks.
     assert_eq!(f.ret(444, &[0, 0, 1]), 8);
-    assert_eq!(f.ret(444, &[0, 0, 2]), 15);
+    assert_eq!(f.ret(444, &[0, 0, 2]), 31);
     assert_eq!(f.ret(444, &[0, 0, 4]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 8, 1]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[0, 8, 0]), errno(Errno::EFAULT));
@@ -5476,6 +5543,63 @@ fn landlock_restricts_access_beneath_its_rules() {
     assert_eq!(open(&mut f, ah, 0o101), 0);
     assert_eq!(open(&mut f, ah, 0), eacces);
     f.ret(3, &[second]);
+}
+
+/// A layer that handles only network rights does not deny the moves that the
+/// file layer over it allows, as since Linux's 0ad8ea7fa7dc (erratum 5); 7.0
+/// refuses them (`EXDEV`).
+#[test]
+fn a_landlock_layer_without_file_rights_denies_no_move() {
+    const REMOVE_FILE: u64 = 1 << 5;
+    const MAKE_REG: u64 = 1 << 8;
+    const REFER: u64 = 1 << 13;
+    let mut f = fixture();
+    let names = ["/ll", "/ll/a", "/ll/b", "/ll/a/f", "/ll/b/f"];
+    let at = |n: u64| DATA + 0x1000 + n * 16;
+    for (n, name) in (0..).zip(names) {
+        f.mem.write(GuestAddr(at(n)), name.as_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at(n) + name.len() as u64), &[0])
+            .unwrap();
+    }
+    for dir in 0..3 {
+        assert_eq!(f.ret(83, &[at(dir), 0o755]), 0);
+    }
+    let fd = f.ret(2, &[at(3), 0o101, 0o644]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(157, &[38, 1, 0, 0, 0]), 0);
+    let ruleset = |f: &mut Fixture, fs: u64, net: u64| {
+        f.mem.write(GuestAddr(DATA), &fs.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(DATA + 8), &net.to_le_bytes())
+            .unwrap();
+        let fd = f.ret(444, &[DATA, 16, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        fd
+    };
+    let net = ruleset(&mut f, 0, 1);
+    assert_eq!(f.ret(446, &[net, 0]), 0);
+    let rights = MAKE_REG | REMOVE_FILE | REFER;
+    let files = ruleset(&mut f, rights, 0);
+    let parent = f.ret(2, &[at(0), 0o10000000, 0]);
+    f.mem.write(GuestAddr(DATA), &rights.to_le_bytes()).unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 8), &(parent as u32).to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(445, &[files, 1, DATA, 0]), 0);
+    assert_eq!(f.ret(446, &[files, 0]), 0);
+    assert_eq!(f.ret(82, &[at(3), at(4)]), 0);
+    // A file layer without `REFER` still denies it.
+    let strict = ruleset(&mut f, MAKE_REG, 0);
+    f.mem
+        .write(GuestAddr(DATA), &MAKE_REG.to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 8), &(parent as u32).to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(445, &[strict, 1, DATA, 0]), 0);
+    assert_eq!(f.ret(446, &[strict, 0]), 0);
+    assert_eq!(f.ret(82, &[at(4), at(3)]), errno(Errno(18)));
 }
 
 mod rseq {

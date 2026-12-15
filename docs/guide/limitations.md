@@ -1766,8 +1766,21 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
-- **Landlock**: ABI version 8 is the newest there; the logging flags are
-  taken, but nothing is logged. With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
+- **Extended attributes, where Linux 7.0 differs**: as in Linux master,
+  sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
+  CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
+  `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
+  The differential tests do not compare these; unit tests cover them. A
+  socket's `system.sockprotoname`, which both have, is missing here.
+- **Landlock**: ABI version 8 is the newest there, that of Linux 7.0; what
+  versions 9 to 12 add in Linux master is missing. The logging flags are
+  taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
+  `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
+  privileges (`EPERM`), where Linux 7.0 does the opposite; a unit test covers
+  it, not the differential tests. A unit test also has the move to another
+  directory under a layer that handles no file right and one that allows
+  it: Linux 7.0 refuses that (`EXDEV`), master does not (0ad8ea7fa7dc,
+  erratum 5). With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
   once, and `/proc` shows it after each one's next system call; the

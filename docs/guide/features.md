@@ -266,6 +266,14 @@ kernel.
   directory, takes them away, whoever does it. `execve` gives them to the
   program it runs (see the credentials below).
 
+- `user.*` attributes are for regular files, directories and sockets
+  (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
+  to, and the socket itself by its descriptor, which has no other namespace
+  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB at most (`ENOSPC`). Only
+  the owner or `CAP_FOWNER` changes those of a socket or of a sticky
+  directory (`EPERM`). Sockets have them in Linux master, not in 7.0 (see
+  limitations).
+
 - `setxattrat`, `getxattrat`, `listxattrat` and `removexattrat` (Linux 6.13)
   find the file from a directory descriptor, and take `AT_SYMLINK_NOFOLLOW`
   and `AT_EMPTY_PATH` only (`EINVAL`). With `AT_EMPTY_PATH`, a null or empty
@@ -9596,7 +9604,7 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 8 with errata 1 to 4:
+  what it may reach outside its domain, at ABI version 8 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9611,7 +9619,8 @@ one only with an `--allow-net`.
   `IOCTL_DEV`, kept the same way, except for the commands every file answers
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
-  (`EXDEV`). A TCP socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
+  (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
+  socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; UDP and `connect` to `AF_UNSPEC` are not checked. A whiteout, which
   `mknod` makes as character device 0 and `RENAME_WHITEOUT` leaves, needs

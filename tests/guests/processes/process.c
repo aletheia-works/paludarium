@@ -45568,9 +45568,10 @@ int main(int argc, char **argv) {
         result("null-attr", ll_call(syscall(444, NULL, 8, 0)));
         result("short-attr", ll_call(syscall(444, big, 4, 0)));
         result("huge-attr", ll_call(syscall(444, big, 4097, 0)));
-        big[5] = 1;
+        /* Past the 24 bytes of 7.0's struct and the 56 of master's. */
+        big[7] = 1;
         result("nonzero-tail", ll_call(syscall(444, big, sizeof big, 0)));
-        big[5] = 0;
+        big[7] = 0;
         long zeros = syscall(444, big, sizeof big, 0);
         result("zero-tail", zeros >= 0);
         close(zeros);
@@ -45840,20 +45841,16 @@ int main(int argc, char **argv) {
         if (pid == 0) {
             long r = ll_net_ruleset(0, LL_BIND_TCP | LL_CONNECT_TCP);
             result("enforce-net", ll_call(ll_enforce(r)));
-            /* A layer that handles only the network still checks REFER for
-               the file layers' moves; a domain of only network layers checks
-               no file at all. */
+            /* A domain of only network layers checks no file at all. With a
+               file layer over it, Linux 7.0 refuses every move to another
+               directory, which master fixed (0ad8ea7fa7dc): a unit test has
+               that. */
             char x[128];
             snprintf(x, sizeof x, "%s/moved", b);
             snprintf(tmp, sizeof tmp, "%s/net-only", a);
             close(open(tmp, O_CREAT | O_WRONLY, 0644));
             result("net-only-rename", ll_call(rename(tmp, x)));
             result("net-only-read", ll_open(x, O_RDONLY));
-            long fs = ll_ruleset(LL_READ_FILE | LL_MAKE_REG | LL_REMOVE_FILE | LL_REFER);
-            ll_rule(fs, top, LL_READ_FILE | LL_MAKE_REG | LL_REMOVE_FILE | LL_REFER);
-            ll_enforce(fs);
-            result("mixed-rename", ll_call(rename(x, tmp)));
-            result("mixed-read", ll_open(x, O_RDONLY));
             fflush(stdout);
             _exit(0);
         }
@@ -45907,11 +45904,11 @@ int main(int argc, char **argv) {
             long only_scope = ll_scoped(0, LL_SCOPE_SIGNAL);
             result("scope-only-ruleset", only_scope >= 0);
             close(only_scope);
-            unsigned long long longer[4] = {LL_READ_FILE, 0, 0, 1};
+            unsigned long long longer[8] = {LL_READ_FILE, 0, 0, 0, 0, 0, 0, 1};
             result("past-scoped", ll_call(syscall(444, longer, sizeof longer, 0)));
             prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             long r = ll_ruleset(LL_READ_FILE);
-            result("restrict-unknown-flag", ll_call(syscall(446, r, 1U << 4)));
+            result("restrict-unknown-flag", ll_call(syscall(446, r, 1U << 31)));
             result("subdomains-off-alone", ll_call(syscall(446, -1, LL_LOG_SUBDOMAINS_OFF)));
             result("no-ruleset", ll_call(syscall(446, -1, 0)));
             /* -1 may come with TSYNC too, but with no other flag. */

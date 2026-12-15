@@ -19,10 +19,16 @@ const XATTR_LIST_MAX: u64 = 65536;
 const NAMESPACES: [&[u8]; 3] = [b"user.", b"trusted.", b"security."];
 /// A BPF file system's, from Linux 7.2 (`bpf_fs_xattr_handlers`).
 const BPF_NAMESPACES: [&[u8]; 2] = [b"trusted.", b"security."];
-/// What a BPF file system holds of `security.*` for each inode
-/// (`SIMPLE_XATTR_MAX_NR`, `SIMPLE_XATTR_MAX_SIZE`), `ENOSPC` past it.
-const BPF_SECURITY_MAX_NR: usize = 128;
-const BPF_SECURITY_MAX_SIZE: usize = 128 << 10;
+/// A socket's own (`sockfs_xattr_handlers`): `security.*` is left to a
+/// security module, which there is none of.
+const SOCKET_NAMESPACES: [&[u8]; 1] = [b"user."];
+/// What a BPF file system holds of `security.*`, and a socket of `user.*`,
+/// for each inode (`SIMPLE_XATTR_MAX_NR`, `SIMPLE_XATTR_MAX_SIZE`), `ENOSPC`
+/// past it.
+const SIMPLE_XATTR_MAX_NR: usize = 128;
+const SIMPLE_XATTR_MAX_SIZE: usize = 128 << 10;
+const S_IFMT: u32 = 0o170000;
+const S_IFSOCK: u32 = 0o140000;
 use crate::permissions::CAPS;
 const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
 const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
@@ -189,6 +195,12 @@ impl Target {
             Self::Generated { .. } => false,
         }
     }
+    /// Whether it is a socket of sockfs, and not the file one is bound to,
+    /// of which a descriptor is `O_PATH` (`/proc/self/fd` leads to it).
+    fn on_sockfs(&self) -> bool {
+        matches!(self, Self::File { file, stat, .. }
+            if stat.mode & S_IFMT == S_IFSOCK && file.flags() & O_PATH == 0)
+    }
     /// Runs `f` on the attributes; `EOPNOTSUPP` if it holds none.
     fn with(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
         match self {
@@ -257,6 +269,8 @@ pub(crate) fn value(c: &Context<'_>, addr: u64, size: u64) -> Result<Vec<u8>, Er
 fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno> {
     let namespaces: &[&[u8]] = if target.on_bpffs(c) {
         &BPF_NAMESPACES
+    } else if target.on_sockfs() {
+        &SOCKET_NAMESPACES
     } else {
         &NAMESPACES
     };
@@ -269,9 +283,10 @@ fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno>
 
 /// `xattr_permission`: `security.*` and `system.*` are left to the security
 /// module and the file system, `trusted.*` needs `CAP_SYS_ADMIN`, and
-/// `user.*` is for regular files and directories, whose access it needs; in
-/// a sticky directory only its owner or a caller with `CAP_FOWNER` may
-/// change them.
+/// `user.*` is for regular files, directories and, since Linux's
+/// dc0876b9846d, sockets, whose access it needs; those of
+/// a sticky directory or a socket only its owner or a caller with
+/// `CAP_FOWNER` may change (a socket's since edc664da652c).
 fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> Result<(), Errno> {
     // `may_write_xattr`: not an immutable or append-only file (EPERM).
     if write {
@@ -284,13 +299,12 @@ fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> 
     if name.starts_with(b"trusted.") && !creds.may_administer() {
         return Err(refused);
     }
-    let kind = stat.mode & 0o170000;
+    let kind = stat.mode & S_IFMT;
     if name.starts_with(b"user.") {
-        if kind != 0o100000 && kind != 0o040000 {
+        if kind != 0o100000 && kind != 0o040000 && kind != S_IFSOCK {
             return Err(refused);
         }
-        if kind == 0o040000
-            && stat.mode & 0o1000 != 0
+        if (kind == S_IFSOCK || kind == 0o040000 && stat.mode & 0o1000 != 0)
             && write
             && !crate::permissions::owner_or_capable(creds, stat)
         {
@@ -485,18 +499,25 @@ fn set(
     target.want_write(c)?;
     let creds = &c.process.credentials;
     // `vfs_setxattr` converts file capabilities before it checks anything
-    // else of the change.
-    if name == CAPS && !value.is_empty() {
+    // else of the change, an empty value too (since Linux's 0f4a9e682f7f; 7.0
+    // stores it unchecked).
+    if name == CAPS {
         value = written_capabilities(creds, target.stat(), value)?;
     }
     permitted(creds, target.stat(), &name, true)?;
     security_permitted(creds, target.stat(), &name, false)?;
     namespace(c, &target, &name)?;
-    let limited = name.starts_with(b"security.") && target.on_bpffs(c);
+    let limited: Option<&[u8]> = if target.on_sockfs() {
+        Some(b"user.")
+    } else if name.starts_with(b"security.") && target.on_bpffs(c) {
+        Some(b"security.")
+    } else {
+        None
+    };
     let mut result = Ok(0);
     target.with(c, &mut |map| {
         let there = map.contains_key(&name);
-        if limited && !within_limits(map, value.len()) {
+        if limited.is_some_and(|limited| !within_limits(map, limited, value.len())) {
             result = Err(Errno::ENOSPC);
         } else if flags & XATTR_CREATE != 0 && there {
             result = Err(Errno::EEXIST);
@@ -510,16 +531,14 @@ fn set(
     result
 }
 
-/// `simple_xattr_limits_inc`: whether a BPF file system's inode, with the
-/// attributes `map`, has room for another `security.*` value of `size`
+/// `simple_xattr_limits_inc`: whether an inode with the attributes `map`,
+/// whose `namespace` is limited, has room there for another value of `size`
 /// bytes. The new one is counted before any it replaces is let go, so one
 /// at the limit has no room even to replace a value.
-fn within_limits(map: &Xattrs, size: usize) -> bool {
-    let held = map
-        .iter()
-        .filter(|(name, _)| name.starts_with(b"security."));
+fn within_limits(map: &Xattrs, namespace: &[u8], size: usize) -> bool {
+    let held = map.iter().filter(|(name, _)| name.starts_with(namespace));
     let (count, bytes) = held.fold((0, 0), |(n, b), (_, v)| (n + 1, b + v.len()));
-    count < BPF_SECURITY_MAX_NR && bytes + size <= BPF_SECURITY_MAX_SIZE
+    count < SIMPLE_XATTR_MAX_NR && bytes + size <= SIMPLE_XATTR_MAX_SIZE
 }
 
 /// `removexattr`: the name, then the file (as since Linux 6.13).

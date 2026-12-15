@@ -7,7 +7,7 @@
 //! port (version 4), `ioctl` on devices (`LANDLOCK_ACCESS_FS_IOCTL_DEV`,
 //! version 5), the abstract unix socket and signal scopes (version 6), the
 //! logging flags of `landlock_restrict_self` (version 7, accepted; nothing is
-//! logged) and `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8), with errata 1 to 4.
+//! logged) and `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8), with errata 1 to 5.
 //!
 //! A domain is a stack of up to 16 layers, one for each enforced ruleset.
 //! Each layer handles some access rights and allows them only beneath the
@@ -35,8 +35,9 @@ const CREATE_RULESET_ERRATA: u64 = 2;
 /// `security/landlock/errata`: 1, only TCP sockets meet the TCP rights (no
 /// other stream protocol is here); 2, threads of one process may always
 /// signal each other; 3, a disconnected directory widens no right (no bind
-/// mount moves one here); 4, a whiteout needs `MAKE_REG`.
-const ERRATA: u64 = 0b1111;
+/// mount moves one here); 4, a whiteout needs `MAKE_REG`; 5, a layer that
+/// handles no file right does not deny `REFER` (0ad8ea7fa7dc).
+const ERRATA: u64 = 0b1_1111;
 const RULE_PATH_BENEATH: u64 = 1;
 const RULE_NET_PORT: u64 = 2;
 /// Linux's `LANDLOCK_MAX_NUM_LAYERS`.
@@ -201,11 +202,11 @@ struct Masks(Vec<u64>);
 
 impl Masks {
     /// `landlock_init_layer_masks`: the masks for the file system rights
-    /// `request`, and which of it any layer handles. Every layer handles
-    /// `REFER` here, even one that handles no other file right
-    /// (`landlock_get_fs_access_mask`).
+    /// `request`, and which of it any layer handles. One that handles no
+    /// file right does not handle `REFER` either
+    /// (`landlock_get_fs_access_mask` since Linux's 0ad8ea7fa7dc).
     fn new(domain: &Domain, request: u64) -> (u64, Masks) {
-        Self::of(domain.layers.iter().map(|h| h | REFER), request)
+        Self::of(domain.layers.iter().copied(), request)
     }
     /// The masks for `request`, of layers that handle `handled`.
     fn of(handled: impl Iterator<Item = u64>, request: u64) -> (u64, Masks) {
@@ -812,7 +813,9 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
 }
 
 /// `landlock_restrict_self(ruleset_fd, flags)`: the thread's domain with the
-/// ruleset as a new layer on top, in a hierarchy of its own, and with
+/// ruleset as a new layer on top, in a hierarchy of its own. An unknown flag
+/// is `EINVAL` before the thread's privileges are asked (`EPERM`), as since
+/// Linux's c2fe8b60b8e4 (7.0 asks them first). With
 /// `LANDLOCK_RESTRICT_SELF_TSYNC` every other thread's too. The logging
 /// flags are taken and change nothing, as nothing is logged. With
 /// `LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`, and optionally
@@ -821,12 +824,12 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
 /// (the check in its `syscalls.c` after 7.0, which the runner's kernel has).
 pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CAP_SYS_ADMIN: u64 = 1 << 21;
-    if !c.process.no_new_privs && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
-        return Err(Errno::EPERM);
-    }
     let flags = a[1] as u32;
     if flags & !RESTRICT_SELF != 0 {
         return Err(Errno::EINVAL);
+    }
+    if !c.process.no_new_privs && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
+        return Err(Errno::EPERM);
     }
     if a[0] as i32 == -1 && flags & !RESTRICT_SELF_TSYNC == RESTRICT_SELF_LOG_SUBDOMAINS_OFF {
         // Linux commits new credentials here too.

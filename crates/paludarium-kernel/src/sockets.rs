@@ -88,6 +88,20 @@ pub(crate) struct PipeEnd {
     /// watches of its close.
     closing: OnceLock<crate::inotify::Closing>,
 }
+/// The `user.*` attributes of a socket's inode, which Linux's sockfs keeps
+/// (`sockfs_user_xattr_set`, since its dc0876b9846d).
+#[derive(Default)]
+pub(crate) struct SocketXattrs(Mutex<paludarium_host::Xattrs>);
+impl SocketXattrs {
+    /// Runs `f` on them, for a file's `with_xattrs`.
+    pub(crate) fn with(
+        &self,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Ok(())
+    }
+}
 /// What `fchmod` and `fchown` change on the inode of a pipe or a socket, as
 /// Linux's `simple_setattr` keeps them: the mode, whose file type stays, and
 /// the owner and group.
@@ -4344,6 +4358,7 @@ pub(crate) struct SocketPairEnd {
     /// Each end is a socket of its own, with its own inode.
     inode: u64,
     attributes: Attributes,
+    xattrs: SocketXattrs,
     /// The `SOL_SOCKET` options set on this end ([`Options`]).
     options: Mutex<Options>,
     /// The AF_UNIX socket `socket` made, whose end this is
@@ -4621,6 +4636,7 @@ impl SocketPairEnd {
                 flags: AtomicU32::new(2 | kind & NONBLOCK),
                 inode: inodes[side],
                 attributes: Attributes::new(0o140777),
+                xattrs: SocketXattrs::default(),
                 options: Mutex::default(),
                 unix: std::sync::OnceLock::new(),
                 unconnected: AtomicBool::new(false),
@@ -4639,6 +4655,7 @@ impl SocketPairEnd {
             flags: AtomicU32::new(2),
             inode: crate::files::anonymous_inode(),
             attributes: Attributes::new(0o140777),
+            xattrs: SocketXattrs::default(),
             options: Mutex::default(),
             unix: std::sync::OnceLock::new(),
             unconnected: AtomicBool::new(false),
@@ -5683,6 +5700,9 @@ impl Drop for Collecting {
     }
 }
 impl FileHandle for SocketPairEnd {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.xattrs.with(f)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

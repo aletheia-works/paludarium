@@ -90,8 +90,8 @@ impl Default for Limits {
     /// A new namespace's: a second each per IPv4 address and a tenth of
     /// one per IPv6 address (`HZ / 10`), the four error types of IPv4 that
     /// are not about the path (destination unreachable, source quench,
-    /// time exceeded and parameter problem), and a thousand a second,
-    /// fifty at once.
+    /// time exceeded and parameter problem), and ten thousand a second and
+    /// at once, as in Linux master (7.0 had 1000 and 50).
     fn default() -> Self {
         Self {
             ratelimit4: 1000,
@@ -106,8 +106,8 @@ impl Default for Limits {
                 }
                 mask
             },
-            per_second: 1000,
-            burst: 50,
+            per_second: 10_000,
+            burst: 10_000,
             credit: 0,
             filled: None,
             peers4: BTreeMap::new(),
@@ -228,6 +228,14 @@ mod tests {
             peer,
         }
     }
+    /// A thousand a second, fifty at once.
+    fn fifty() -> Limits {
+        Limits {
+            per_second: 1000,
+            burst: 50,
+            ..Limits::default()
+        }
+    }
     const A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     const B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 
@@ -251,7 +259,7 @@ mod tests {
 
     #[test]
     fn the_namespace_takes_fifty_credits_then_refills_after_a_fiftieth() {
-        let mut limits = Limits::default();
+        let mut limits = fifty();
         let error = port_unreachable(false, None);
         let went = (0..100).filter(|_| limits.allow(error, 5000, 1)).count();
         assert_eq!(went, 50);
@@ -260,16 +268,26 @@ mod tests {
         let went = (0..100).filter(|_| limits.allow(error, 5020, 1)).count();
         assert_eq!(went, 20);
         // Errors that take no credit go on while one is left.
-        let mut limits = Limits::default();
+        let mut limits = fifty();
         assert_eq!((0..100).filter(|_| limits.allow(error, 0, 0)).count(), 100);
         // Two each: 25 go.
-        let mut limits = Limits::default();
+        let mut limits = fifty();
         assert_eq!((0..100).filter(|_| limits.allow(error, 0, 2)).count(), 25);
     }
 
     #[test]
-    fn an_error_of_an_earlier_time_refills_nothing() {
+    fn a_new_namespace_takes_ten_thousand_at_once_and_a_second() {
         let mut limits = Limits::default();
+        let error = port_unreachable(false, None);
+        let mut went = |now| (0..20_000).filter(|_| limits.allow(error, now, 1)).count();
+        assert_eq!(went(5000), 10_000);
+        // 20 ms give 200 credits.
+        assert_eq!(went(5020), 200);
+    }
+
+    #[test]
+    fn an_error_of_an_earlier_time_refills_nothing() {
+        let mut limits = fifty();
         let error = port_unreachable(false, None);
         assert_eq!(
             (0..100).filter(|_| limits.allow(error, 5000, 2)).count(),
@@ -313,7 +331,7 @@ mod tests {
     fn a_ratelimit_of_0_leaves_only_the_namespace_s_limit() {
         let mut limits = Limits {
             ratelimit4: 0,
-            ..Limits::default()
+            ..fifty()
         };
         let error = port_unreachable(false, Some(A));
         assert_eq!((0..100).filter(|_| limits.allow(error, 0, 1)).count(), 50);

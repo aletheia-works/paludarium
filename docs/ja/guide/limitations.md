@@ -1749,8 +1749,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
-  `fib_multipath_use_neigh`、`auto_flowlabels` と、`all`、`default`、`lo`、veth の端の
-  `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6` だけで、Linux にはもっとたくさんあります。
+  `fib_multipath_use_neigh`、`auto_flowlabels`、`ip_default_ttl`、ICMP の制限（`icmp_msgs_per_sec` と
+  `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
+  動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
+  `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。
   最初の名前空間の値はホストのものではなく Linux の組み込みの値なので、新しい名前空間も
   そこから始まります。netconf の通知は、ファイルのない
   設定（プロキシ ARP と NDP、マルチキャストとブロードキャストの転送、リンクの落ちた

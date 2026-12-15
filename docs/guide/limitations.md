@@ -2181,8 +2181,11 @@ still follow 7.0 and are moving to master
   `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `auto_flowlabels` and the `forwarding`, `rp_filter`,
-  `accept_dad` and `disable_ipv6` of `all`, `default`,
+  `auto_flowlabels`, `ip_default_ttl`, ICMP's limits (whose
+  `icmp_msgs_per_sec` and `icmp_msgs_burst` start at Linux master's 10000,
+  where 7.0's start at 1000 and 50; unit tests check them, as the
+  differential tests run on 7.0) and the `forwarding`,
+  `rp_filter`, `accept_dad`, `disable_ipv6` and `hop_limit` of `all`, `default`,
   `lo` and the veth ends, where Linux has many more; their first namespace's values are as
   Linux is built, not a host's, so a new namespace starts from those.
   A netconf notification gives

@@ -6318,8 +6318,8 @@ kernel.
     up, which IPv6 sends for each fragment still waiting and IPv4 for a
     first one alone, at the time it gave up, its socket closed meanwhile or
     not. Once the namespace's credits run out, a fiftieth of a
-    second on they are filled at `icmp_msgs_per_sec` (1000) a second, for a
-    second at most, up to `icmp_msgs_burst` (50), and each error that goes
+    second on they are filled at `icmp_msgs_per_sec` (10000) a second, for
+    a second at most, up to `icmp_msgs_burst` (10000), and each error that goes
     takes none, one or two of them at random (`icmp_global_allow`,
     `icmp_global_consume`). An error to an address not the namespace's own
     takes as well from that address's bucket of its family, which lets six
@@ -6335,9 +6335,8 @@ kernel.
     The two times are kept as the ticks of a kernel of 1000 a second
     (`proc_dointvec_ms_jiffies`), so each takes any `int` and reads back as
     written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
-    take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
-    kernel's, defaults; Linux master's are 10000 for both of the
-    namespace's.
+    take 0 or more (`proc_dointvec_minmax`). These are Linux master's
+    defaults (7.0's were 1000 and 50 for the namespace's two).
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 

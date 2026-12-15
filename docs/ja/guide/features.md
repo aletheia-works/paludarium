@@ -5330,7 +5330,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     IPv6 はまだ待っている断片ごとに、IPv4 は最初の断片にだけ、近隣があきらめた時点で送ります。
     その間にソケットが閉じられていても同じです。名前空間のクレジットが
     尽きると、50 分の 1 秒たってから、たった時間（1 秒まで）の分だけ毎秒 `icmp_msgs_per_sec`
-    （1000）の割合で `icmp_msgs_burst`（50）まで足し、送るエラーはそれぞれ乱数で 0、1、2 を
+    （10000）の割合で `icmp_msgs_burst`（10000）まで足し、送るエラーはそれぞれ乱数で 0、1、2 を
     使います（`icmp_global_allow`、`icmp_global_consume`）。名前空間自身のものでないアドレスへの
     エラーは、そのアドレスのファミリーごとのバケツからも取ります。バケツは一度に 6 つ、その後は
     `icmp_ratelimit`（1000 ミリ秒）、IPv6 では `icmp/ratelimit`（100 ミリ秒）ごとに 1 つを
@@ -5342,8 +5342,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`proc_do_large_bitmap`。先頭より後への書き込みは加えます）。二つの時間は 1 秒 1000 回の
     ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`）。master と同じく
     どの `int` も取り、書いたとおりに読み返します。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
-    （`proc_dointvec_minmax`）。これらは CI のカーネルである 7.0 の既定値で、Linux の master では
-    名前空間の二つとも 10000 です。
+    （`proc_dointvec_minmax`）。これらは Linux master の既定値です（7.0 では
+    名前空間の二つは 1000 と 50 でした）。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 

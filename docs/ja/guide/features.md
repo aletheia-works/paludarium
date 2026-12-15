@@ -5501,7 +5501,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
     プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
   - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
-    示し、そのうち UDP のもの（`Udp` と `Udp6`）と TCP のもの（`Tcp`）を数えます。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
+    示し、そのうち UDP のもの（`Udp` と `Udp6`）、TCP のもの（`Tcp`）、ICMP のもの（`Icmp`、`IcmpMsg`、`Icmp6`）を
+    数えます。ICMP では、ここで作るメッセージを、出ていく側（`OutMsgs` と種類ごと）と届く側（`InMsgs`）で数えます。
+    port unreachable と host unreachable、近隣探索の要請とその答え、ルーター要請、MLD のレポートです。届いても
+    どのソケットにも伝わらなかったエラー（`InErrors`）と、制限が止めたエラーも数えます。名前空間の制限は
+    `OutRateLimitGlobal`（ICMPv6 のものも）、アドレスの制限は `OutRateLimitHost` です。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
     ではなく読んだもの（`InDatagrams`）、どのソケットも持たないポートに送られたもの（`NoPorts`）、いっぱいの
     受信バッファー（`RcvbufErrors` と `InErrors`）、ソケットのフィルター、
     データの終わりまで書けないバッファへの読み出し（どちらも `InErrors`）で捨てられたもの、

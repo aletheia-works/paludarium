@@ -73,6 +73,15 @@ const EINPROGRESS: Errno = Errno(115);
 const ECONNREFUSED: Errno = Errno(111);
 const ETIMEDOUT: Errno = Errno(110);
 const EHOSTUNREACH: Errno = Errno(113);
+/// The ICMP and ICMPv6 types of the messages made here: destination
+/// unreachable, and, of ICMPv6, neighbour discovery's and MLDv2's.
+const fn dest_unreach(v6: bool) -> u8 {
+    if v6 { 1 } else { 3 }
+}
+const ROUTER_SOLICIT: u8 = 133;
+const NEIGHBOUR_SOLICIT: u8 = 135;
+const NEIGHBOUR_ADVERT: u8 = 136;
+pub(crate) const MLD2_REPORT: u8 = 143;
 /// A connection out through a veth end that no answer comes to.
 struct Fail {
     stream: Weak<Stream>,
@@ -90,6 +99,15 @@ impl Fail {
     fn waiting(&self) -> Option<Arc<Stream>> {
         let stream = self.stream.upgrade();
         stream.filter(|stream| stream.phase() == Phase::Connecting)
+    }
+    /// How many of its SYNs waited for the neighbour that gives up at `at`,
+    /// each of which an error tells of: those since its first probe.
+    fn waited(&self) -> u64 {
+        const SECOND: u64 = 1_000_000_000;
+        let round = self.at.saturating_sub(ARP_TIMEOUT * SECOND)..self.at;
+        let syns = core::iter::once(0).chain(SYN_RETRIES);
+        syns.filter(|&syn| round.contains(&self.start.saturating_add(syn * SECOND)))
+            .count() as u64
     }
     /// The socket took no notice of the host unreachable: the next SYN sent
     /// again waits for the neighbour anew, and brings another once that
@@ -954,7 +972,7 @@ impl Network {
             self.solicit(index, asker, hop, at);
         }
         if asked && answer.is_some() {
-            Self::teach6(peer.as_ref(), asker, own_mac, at);
+            self.teach6(peer.as_ref(), asker, own_mac, at);
         }
         lladdr
     }
@@ -996,6 +1014,9 @@ impl Network {
         let Some((_, own_mac)) = self.veth_peer(index) else {
             return;
         };
+        if self.carries(index) {
+            self.mib.icmp_out(true, ROUTER_SOLICIT, 1);
+        }
         let Some((there, at, _)) = self.nd_peer(index) else {
             return;
         };
@@ -1003,9 +1024,11 @@ impl Network {
             .devices()
             .by_index(at)
             .is_some_and(|d| d.conf6.forwarding != 0);
+        // Only one that forwards is in the group of all routers.
         if !forwards {
             return;
         }
+        there.mib.icmp_in(true, ROUTER_SOLICIT, 1);
         let events = there
             .addresses_at(Some(now))
             .neigh_learn_rs(at, from, own_mac, now);
@@ -1324,18 +1347,21 @@ impl Network {
             there.devices().take(peer.index, frames);
         }
     }
+    /// Whether the device `index` has its carrier, as the loopback always
+    /// does.
+    pub(crate) fn carries(&self, index: i32) -> bool {
+        self.devices()
+            .by_index(index)
+            .and_then(|d| d.veth.as_ref())
+            .is_none_or(|v| v.carrier)
+    }
     /// The veth end `index` is to send a packet, or the fragments of one,
     /// of `frames`' lengths: with its carrier they go ([`Self::count`]);
     /// without, its queueing discipline drops the first (`noop_enqueue`),
     /// whose `NET_XMIT_CN` stops the rest (`ip_do_fragment`,
     /// `ip6_fragment`).
     pub(crate) fn send_out(&self, index: i32, frames: &[usize]) {
-        let carrier = self
-            .devices()
-            .by_index(index)
-            .and_then(|d| d.veth.as_ref())
-            .is_none_or(|v| v.carrier);
-        if carrier {
+        if self.carries(index) {
             self.count(index, frames);
             return;
         }
@@ -1547,6 +1573,7 @@ impl Network {
     /// `ip6_finish_output2`), which delays, its probe to be answered, as
     /// this end has `asker`; each told of there.
     fn teach6(
+        &self,
         peer: Option<&(Arc<Network>, i32, [u8; 6])>,
         asker: Option<Ipv6Addr>,
         own_mac: [u8; 6],
@@ -1557,6 +1584,8 @@ impl Network {
         };
         // Its advertisement back.
         there.count(*peer_index, &[frames::NDISC]);
+        there.mib.icmp_out(true, NEIGHBOUR_ADVERT, 1);
+        self.mib.icmp_in(true, NEIGHBOUR_ADVERT, 1);
         let events = {
             let mut addresses = there.addresses_at(Some(now));
             let mut events = addresses.neigh_learn(*peer_index, asker, own_mac, now);
@@ -1589,7 +1618,7 @@ impl Network {
             self.solicit(index, asker, to, now);
         }
         if asked && answer.is_some() {
-            Self::teach6(peer.as_ref(), asker, own_mac, now);
+            self.teach6(peer.as_ref(), asker, own_mac, now);
         }
     }
     /// A solicitation for `to` goes out through the veth end `index` at
@@ -1599,21 +1628,21 @@ impl Network {
     /// sent if the end has its carrier, else as `tx_dropped`
     /// ([`Self::send_out`]).
     fn solicit(&self, index: i32, asker: Option<Ipv6Addr>, to: Ipv6Addr, now: u64) {
-        if asker.is_none() {
+        let Some(asker) = asker else {
             return;
-        }
+        };
         self.send_out(index, &[frames::NDISC]);
-        let o = to.octets();
-        let group = Ipv6Addr::new(
-            0xff02,
-            0,
-            0,
-            0,
-            0,
-            1,
-            0xff00 | u16::from(o[13]),
-            u16::from_be_bytes([o[14], o[15]]),
-        );
+        let group = crate::multicast::solicited(to);
+        // ICMPv6 counts none its device drops, and the peer none to a group
+        // it is not in.
+        if self.carries(index) {
+            self.mib.icmp_out(true, NEIGHBOUR_SOLICIT, 1);
+            if let Some((there, at, _)) = self.nd_peer(index)
+                && there.in_group6(at, asker, group)
+            {
+                there.mib.icmp_in(true, NEIGHBOUR_SOLICIT, 1);
+            }
+        }
         self.noarp(index, IpAddr::V6(group), Some(now));
     }
     /// This namespace answers what came from `from` to its `to` at `now`
@@ -1798,14 +1827,16 @@ impl Network {
                 );
                 // One whose neighbour is unresolved again waits again.
                 let draw = u32::from_le_bytes(random(&*u.host));
-                if let Some(Unsent::Waits(at, hop, out)) = self.unicast_out(u.out, reach, now, draw)
-                {
-                    self.wait_for_neighbour(Unreached {
+                match self.unicast_out(u.out, reach, now, draw) {
+                    Some(Unsent::Waits(at, hop, out)) => self.wait_for_neighbour(Unreached {
                         neighbour: (out.index, hop),
                         at,
                         out,
                         ..u
-                    });
+                    }),
+                    // Its socket has gone.
+                    Some(Unsent::Refused(out)) => self.mib.icmp_unheard(out.v6, 1),
+                    None => {}
                 }
             }
         }
@@ -1951,6 +1982,8 @@ impl Network {
             there.reply(answer, from.ip(), to.ip(), keys, now);
             let icmp = frames::unreachable(v6, bytes.len(), frames::ETHERNET);
             there.count(answer.index, &[icmp]);
+            there.mib.icmp_out(v6, dest_unreach(v6), 1);
+            self.mib.icmp_in(v6, dest_unreach(v6), 1);
         }
         match receiver {
             Some(receiver) => {
@@ -1983,17 +2016,22 @@ impl Network {
     /// Whether `error` goes at the host's monotonic `now`, as the limits
     /// let it, with nothing settled before.
     fn icmp_allow(&self, error: icmp_limit::Error, now: u64, draw: u32) -> bool {
-        self.icmp_limits
+        let sent = self
+            .icmp_limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .allow(error, now / 1_000_000, draw)
+            .send(error, now / 1_000_000, draw);
+        if let Err(refused) = sent {
+            self.mib.icmp_refused(error.v6, refused);
+        }
+        sent.is_ok()
     }
     /// The datagrams of closed sockets whose neighbour has given up by the
     /// host's monotonic `now` are forgotten, and their host unreachable
     /// errors take from the namespace's limits at the times it gave up, in
     /// that order, as Linux's still go then, though no socket hears of
     /// them (`neigh_invalidate`, `icmp_send`, `icmp_global_consume`).
-    fn settle_unreached(&self, now: u64) {
+    pub(crate) fn settle_unreached(&self, now: u64) {
         self.settle_unreached_drawing(now, |u| u32::from_le_bytes(random(&*u.host)));
     }
     /// [`Self::settle_unreached`], with `draw` giving each error's random
@@ -2029,10 +2067,18 @@ impl Network {
         } else {
             usize::from(u.out.lost == 0)
         };
-        let mut first = false;
+        let (mut first, mut went) = (false, 0);
         for at in 0..errors {
             let allowed = self.icmp_allow(error, u.at, draw(u));
             first |= at == 0 && allowed;
+            went += u64::from(allowed);
+        }
+        self.mib.icmp_out(v6, error.kind, went);
+        if self.is_up() {
+            self.mib.icmp_in(v6, error.kind, went);
+            // Only a datagram's first fragment says whose it is.
+            let heard = first && u.out.lost == 0 && u.socket.strong_count() > 0;
+            self.mib.icmp_unheard(v6, went - u64::from(heard));
         }
         first
     }
@@ -3769,6 +3815,7 @@ impl InetSocket {
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
         if s.peer.is_some() && !to_peer {
+            self.network.mib.icmp_unheard(plain(to.ip()).is_ipv6(), 1);
             return;
         }
         let v4 = to.is_ipv4();
@@ -5199,6 +5246,8 @@ impl InetSocket {
                 self.network.output(from.ip(), now);
                 self.network
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
+                self.network.mib.icmp_out(v6, dest_unreach(v6), 1);
+                self.network.mib.icmp_in(v6, dest_unreach(v6), 1);
                 self.unreachable(Unreachable::Port, dest, bytes, crate::netdev::LOOPBACK_OIF);
                 return Ok(bytes.len());
             }
@@ -5809,15 +5858,22 @@ impl InetSocket {
             .collect();
         for mut fail in failing {
             let client = fail.client.upgrade();
-            while fail.at <= now
-                && fail.error == EHOSTUNREACH
-                && client.as_ref().is_some_and(|c| !c.hears_unreachable(&fail))
-            {
-                fail.goes_on();
-            }
             let Some(stream) = fail.waiting() else {
                 continue;
             };
+            while fail.at <= now && fail.error == EHOSTUNREACH {
+                let v6 = plain(fail.from).is_ipv6();
+                let (mib, waited) = (&self.network.mib, fail.waited());
+                mib.icmp_out(v6, dest_unreach(v6), waited);
+                mib.icmp_in(v6, dest_unreach(v6), waited);
+                if client.as_ref().is_none_or(|c| c.hears_unreachable(&fail)) {
+                    // The first ends the connection, which the others then
+                    // do not find.
+                    mib.icmp_unheard(v6, waited.saturating_sub(1));
+                    break;
+                }
+                fail.goes_on();
+            }
             if fail.at <= now {
                 self.gives_up(&stream, fail.error);
                 continue;

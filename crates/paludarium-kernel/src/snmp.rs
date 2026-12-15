@@ -1,14 +1,17 @@
 //! A network namespace's counters of `/proc/net/snmp` and `snmp6` (Linux's
 //! `net->mib`), and those files as Linux v7.0 prints them
 //! (`net/ipv4/proc.c`'s `snmp_seq_show`, `net/ipv6/proc.c`'s
-//! `snmp6_seq_show`). Only what its sockets do counts: the UDP datagrams
-//! they send, take in and read, each in the counters of its own IP version,
-//! and their TCP connections and the segments of those on the loopback and
-//! between network namespaces ([`crate::loopback::segments`]). The rest
-//! is 0 (see the limitations).
+//! `snmp6_seq_show`). Only these count: the UDP datagrams its sockets send,
+//! take in and read, each in the counters of its own IP version, their TCP
+//! connections and the segments of those on the loopback and between
+//! network namespaces ([`crate::loopback::segments`]), and the ICMP
+//! messages made here. The rest is 0 (see the limitations).
 
+use crate::inet::icmp_limit::Refused;
 use core::fmt::Write as _;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// An item of the UDP counters (`UDP_MIB_*`), by its place in the files.
 /// Nothing here counts `SndbufErrors` (5), as a send never runs out of
@@ -61,6 +64,40 @@ pub(crate) enum Tcp {
 /// How many items [`Tcp`] has places for.
 pub(crate) const TCP_ITEMS: usize = 11;
 
+/// A namespace's counters of ICMP.
+#[derive(Clone, Default)]
+struct Icmp {
+    /// The messages of each type that came and that went, of ICMP and of
+    /// ICMPv6 (`icmpmsg_statistics`, `icmpv6msg_statistics`): by whether
+    /// they are ICMPv6's, whether they went, and their type. `InMsgs` and
+    /// `OutMsgs` are their sums.
+    messages: BTreeMap<(bool, bool, u8), u64>,
+    /// Of ICMP and ICMPv6, the errors that came and told no socket
+    /// (`InErrors`).
+    unheard: [u64; 2],
+    /// The errors of either the namespace's limit held back
+    /// (`OutRateLimitGlobal`, where `icmpv6_global_allow` counts too).
+    over_all: u64,
+    /// Of ICMP and ICMPv6, those an address's limit held back
+    /// (`OutRateLimitHost`).
+    over_peer: [u64; 2],
+}
+impl Icmp {
+    /// The messages of ICMPv6 if `v6`, else of ICMP, that went (`out`) or
+    /// came, each type with its count, by their numbers.
+    fn types(&self, v6: bool, out: bool) -> impl Iterator<Item = (u8, u64)> + '_ {
+        self.messages
+            .range((v6, out, 0)..=(v6, out, u8::MAX))
+            .map(|(&(.., kind), &count)| (kind, count))
+    }
+    fn all(&self, v6: bool, out: bool) -> u64 {
+        self.types(v6, out).map(|(_, count)| count).sum()
+    }
+    fn of(&self, v6: bool, out: bool, kind: u8) -> u64 {
+        self.messages.get(&(v6, out, kind)).copied().unwrap_or(0)
+    }
+}
+
 /// A network namespace's counters.
 #[derive(Default)]
 pub(crate) struct Mib {
@@ -69,6 +106,7 @@ pub(crate) struct Mib {
     udp: [[AtomicU64; 9]; 2],
     /// Of TCP, over IPv4 and IPv6 alike (`tcp_statistics`).
     tcp: [AtomicU64; TCP_ITEMS],
+    icmp: Mutex<Icmp>,
 }
 impl Mib {
     /// `count` more of TCP's `item`.
@@ -100,6 +138,36 @@ impl Mib {
         if taken {
             self.tcp(Tcp::OutSegs, 1);
             client.tcp(Tcp::InSegs, 1);
+        }
+    }
+    fn icmp(&self) -> MutexGuard<'_, Icmp> {
+        self.icmp.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn icmp_message(&self, key: (bool, bool, u8), count: u64) {
+        if count > 0 {
+            *self.icmp().messages.entry(key).or_default() += count;
+        }
+    }
+    /// `count` messages of type `kind` go, of ICMPv6 if `v6`, else of ICMP
+    /// (`icmp_out_count`, `ndisc_send_skb`, `mld_sendpack`).
+    pub(crate) fn icmp_out(&self, v6: bool, kind: u8, count: u64) {
+        self.icmp_message((v6, true, kind), count);
+    }
+    /// `count` messages of type `kind` come (`icmp_rcv`, `icmpv6_rcv`).
+    pub(crate) fn icmp_in(&self, v6: bool, kind: u8, count: u64) {
+        self.icmp_message((v6, false, kind), count);
+    }
+    /// `count` of the errors that came find no socket to tell
+    /// (`__udp4_lib_err`, `tcp_v4_err`, and IPv6's).
+    pub(crate) fn icmp_unheard(&self, v6: bool, count: u64) {
+        self.icmp().unheard[usize::from(v6)] += count;
+    }
+    /// An error does not go, as `refused` says.
+    pub(crate) fn icmp_refused(&self, v6: bool, refused: Refused) {
+        let mut icmp = self.icmp();
+        match refused {
+            Refused::All => icmp.over_all += 1,
+            Refused::Peer => icmp.over_peer[usize::from(v6)] += 1,
         }
     }
     /// One more `item` of UDP over IPv6 if `v6`, else over IPv4: a
@@ -135,20 +203,23 @@ const IP: [&str; 18] = [
     "FragCreates",
     "OutTransmits",
 ];
-/// The ICMP types `Icmp:` names (`icmpmibmap`), each as `In` then `Out`.
-const ICMP: [&str; 11] = [
-    "DestUnreachs",
-    "TimeExcds",
-    "ParmProbs",
-    "SrcQuenchs",
-    "Redirects",
-    "Echos",
-    "EchoReps",
-    "Timestamps",
-    "TimestampReps",
-    "AddrMasks",
-    "AddrMaskReps",
+/// The ICMP types `Icmp:` names (`icmpmibmap`), each as `In` then `Out`,
+/// with their numbers.
+const ICMP: [(&str, u8); 11] = [
+    ("DestUnreachs", 3),
+    ("TimeExcds", 11),
+    ("ParmProbs", 12),
+    ("SrcQuenchs", 4),
+    ("Redirects", 5),
+    ("Echos", 8),
+    ("EchoReps", 0),
+    ("Timestamps", 13),
+    ("TimestampReps", 14),
+    ("AddrMasks", 17),
+    ("AddrMaskReps", 18),
 ];
+/// How many types a line of `IcmpMsg:` shows (`PERLINE`).
+const ICMP_PER_LINE: usize = 16;
 /// The items of `Tcp:` (`snmp4_tcp_list`).
 const TCP: [&str; 15] = [
     "RtoAlgorithm",
@@ -187,16 +258,40 @@ pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8, established: u6
     );
     text.push_str(&" 0".repeat(IP.len()));
     text.push_str("\nIcmp: InMsgs InErrors InCsumErrors");
-    for name in ICMP {
+    for (name, _) in ICMP {
         let _ = write!(text, " In{name}");
     }
     text.push_str(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost");
-    for name in ICMP {
+    for (name, _) in ICMP {
         let _ = write!(text, " Out{name}");
     }
+    let icmp = mib.icmp().clone();
+    let named = |out| ICMP.map(|(_, kind)| icmp.of(false, out, kind));
     text.push_str("\nIcmp:");
-    text.push_str(&" 0".repeat(3 + ICMP.len() + 4 + ICMP.len()));
-    // `IcmpMsg:` shows only the types that have counts, which none has.
+    let (came, went) = (icmp.all(false, false), icmp.all(false, true));
+    for count in [came, icmp.unheard[0], 0]
+        .into_iter()
+        .chain(named(false))
+        .chain([went, 0, icmp.over_all, icmp.over_peer[0]])
+        .chain(named(true))
+    {
+        let _ = write!(text, " {count}");
+    }
+    // Only the types that have counts (`icmpmsg_put`).
+    let types: Vec<(&str, u8, u64)> = [(false, "In"), (true, "Out")]
+        .into_iter()
+        .flat_map(|(out, way)| icmp.types(false, out).map(move |(k, n)| (way, k, n)))
+        .collect();
+    for line in types.chunks(ICMP_PER_LINE) {
+        text.push_str("\nIcmpMsg:");
+        for (way, kind, _) in line {
+            let _ = write!(text, " {way}Type{kind}");
+        }
+        text.push_str("\nIcmpMsg:");
+        for (.., count) in line {
+            let _ = write!(text, " {count}");
+        }
+    }
     text.push_str("\nTcp:");
     for name in TCP {
         let _ = write!(text, " {name}");
@@ -272,23 +367,23 @@ const ICMP6: [&str; 6] = [
     "InCsumErrors",
     "OutRateLimitHost",
 ];
-/// The ICMPv6 types `snmp6_seq_show_icmpv6msg` names, by their numbers.
-const ICMP6_TYPES: [&str; 15] = [
-    "DestUnreachs",
-    "PktTooBigs",
-    "TimeExcds",
-    "ParmProblems",
-    "Echos",
-    "EchoReplies",
-    "GroupMembQueries",
-    "GroupMembResponses",
-    "GroupMembReductions",
-    "RouterSolicits",
-    "RouterAdvertisements",
-    "NeighborSolicits",
-    "NeighborAdvertisements",
-    "Redirects",
-    "MLDv2Reports",
+/// The ICMPv6 types `snmp6_seq_show_icmpv6msg` names, with their numbers.
+const ICMP6_TYPES: [(&str, u8); 15] = [
+    ("DestUnreachs", 1),
+    ("PktTooBigs", 2),
+    ("TimeExcds", 3),
+    ("ParmProblems", 4),
+    ("Echos", 128),
+    ("EchoReplies", 129),
+    ("GroupMembQueries", 130),
+    ("GroupMembResponses", 131),
+    ("GroupMembReductions", 132),
+    ("RouterSolicits", 133),
+    ("RouterAdvertisements", 134),
+    ("NeighborSolicits", 135),
+    ("NeighborAdvertisements", 136),
+    ("Redirects", 137),
+    ("MLDv2Reports", 143),
 ];
 
 /// `/proc/net/snmp6`: an item and its count on each line, the name padded
@@ -301,14 +396,26 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
     for name in IP6 {
         line(&format!("Ip6{name}"), 0);
     }
-    for name in ICMP6 {
-        line(&format!("Icmp6{name}"), 0);
+    let icmp = mib.icmp().clone();
+    let (came, went) = (icmp.all(true, false), icmp.all(true, true));
+    for (name, count) in
+        ICMP6
+            .into_iter()
+            .zip([came, icmp.unheard[1], went, 0, 0, icmp.over_peer[1]])
+    {
+        line(&format!("Icmp6{name}"), count);
     }
-    // Every named type, those that came first; the types by number show
-    // only those that have counts, which none has.
-    for way in ["In", "Out"] {
-        for name in ICMP6_TYPES {
-            line(&format!("Icmp6{way}{name}"), 0);
+    // Every named type, those that came first; then, by number, the types
+    // that have counts.
+    let ways = [("In", false), ("Out", true)];
+    for (way, out) in ways {
+        for (name, kind) in ICMP6_TYPES {
+            line(&format!("Icmp6{way}{name}"), icmp.of(true, out, kind));
+        }
+    }
+    for (way, out) in ways {
+        for (kind, count) in icmp.types(true, out) {
+            line(&format!("Icmp6{way}Type{kind}"), count);
         }
     }
     for (name, count) in UDP.iter().zip(mib.udp_counts(true)) {

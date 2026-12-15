@@ -6539,7 +6539,13 @@ kernel.
     leaves out is in the [limitations](./limitations).
   - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux v7.0
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
-    `Udp6`) and TCP's (`Tcp`) count. UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
+    `Udp6`), TCP's (`Tcp`) and ICMP's (`Icmp`, `IcmpMsg` and `Icmp6`) count.
+    ICMP's are the messages made here, each where it goes (`OutMsgs`, and by
+    its type) and where it comes (`InMsgs`): port and host unreachable, and
+    neighbour discovery's solicitations and answers, router solicitations and
+    MLD reports; the errors that came and told no socket (`InErrors`); and
+    those the limits held back, the namespace's (`OutRateLimitGlobal`, of
+    ICMPv6 too) and an address's (`OutRateLimitHost`). UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
     (`InDatagrams`), sent to a port no socket has (`NoPorts`), dropped by a
     full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
     filter or by a read whose buffer cannot be written up to where the data

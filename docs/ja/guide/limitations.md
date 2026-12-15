@@ -209,13 +209,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   は 0 で、TCP がメモリ不足になることもありません。`module` は、MCTP を組み込んでいる
   そのランナーと同じく、すべて `kernel` です。Linux では、ペアの AF_UNIX ソケットは、もう一方の端も閉じるまで
   `sockstat` の `used` と `protocols` で使われているものとして数えられますが、ここでは閉じたときに数えなくなります。
-  `snmp` と `snmp6` で数えるのは TCP と UDP のカウンターだけで、ほかは 0 です。IP と ICMP のパケット（そのため
-  `IcmpMsg` の行も、番号で示す ICMPv6 の種類も出ません）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
+  `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
+  `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
   メモリーが足りなくなったりすることもないため）、Linux master にはもうない `UdpLite` と `UdpLite6` の行がそうです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスの先で
   何も答えない SYN は最初の 1 つだけを数え、送り直したものも、届いたことも数えません。
+  ICMPv6 では、Linux がタイマーで送り直すもの（近隣要請、ルーター要請、MLD のレポート）、重複アドレス検出、
+  エントリが古くなった近隣への探りは、ここでは送らないので数えません。だれも ARP や近隣探索に答えない接続は、
+  待った時間が 3 秒に満たない SYN ごとに host unreachable を 1 つ数えます。Linux では、ちょうどそのときに送り直した SYN の分も
+  数えることがあります。ソケットを閉じた後は数えません。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` もありませんが、Linux v7.0 にはどちらもあります。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
   デバイスのグループが対応づくアドレスだけで、グローバルなものはありません。Linux master にある、

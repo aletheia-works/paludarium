@@ -255,9 +255,9 @@ still follow 7.0 and are moving to master
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
-  it is closed. Of `snmp` and `snmp6`, only TCP's and UDP's counters count,
-  and the rest are 0: IP's and ICMP's packets (so no `IcmpMsg` line, nor
-  ICMPv6 type by number, shows); TCP's `InCsumErrors`, as no segment is
+  it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
+  `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
   memory; and the `UdpLite` and `UdpLite6` lines, which Linux master no
@@ -266,7 +266,13 @@ still follow 7.0 and are moving to master
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. Of a SYN that
   nothing answers through a veth device, only the first counts, not those
-  sent again, nor that it came.
+  sent again, nor that it came. Of ICMPv6, neither what Linux sends again on
+  its timers counts (solicitations, router solicitations, MLD reports), nor
+  duplicate address detection, nor the probes of a neighbour whose entry
+  ages, as none is sent here. A connection that nobody answers ARP or
+  neighbour discovery for counts a host unreachable for each SYN that waited
+  less than 3 seconds, where on Linux one sent again just then may count
+  too, and none once its socket is closed.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT` and there is no `/proc/net/udplite`, where Linux v7.0
   has both. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so

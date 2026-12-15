@@ -46,6 +46,15 @@ pub(crate) struct Error {
     pub peer: Option<IpAddr>,
 }
 
+/// Which limit holds an error back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The namespace's.
+    All,
+    /// The address's.
+    Peer,
+}
+
 /// An address's bucket: what time it holds, and when it last took any.
 #[derive(Clone, Copy, Debug)]
 struct Peer {
@@ -108,26 +117,30 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Whether `error`, which tells of a packet that did not come in
-    /// through the loopback, goes at `now`, in milliseconds. One of a type
+    /// `error`, which tells of a packet that did not come in through the
+    /// loopback, goes at `now`, in milliseconds, or is held back. One of a type
     /// the mask leaves out always goes. Else the namespace must have a
     /// credit left, or a second's share refilled, and then the address's
     /// bucket must hold one error's time; one that goes takes `draw % 3`
     /// credits (none, one or two at random).
-    pub(crate) fn allow(&mut self, error: Error, now: u64, draw: u32) -> bool {
+    pub(crate) fn send(&mut self, error: Error, now: u64, draw: u32) -> Result<(), Refused> {
         if !self.limited(error) {
-            return true;
+            return Ok(());
         }
         if !self.fill(now) {
-            return false;
+            return Err(Refused::All);
         }
         if let Some(peer) = error.peer
             && !self.take(error.v6, peer, now)
         {
-            return false;
+            return Err(Refused::Peer);
         }
         self.credit -= i64::from(draw % 3);
-        true
+        Ok(())
+    }
+    #[cfg(test)]
+    fn allow(&mut self, error: Error, now: u64, draw: u32) -> bool {
+        self.send(error, now, draw).is_ok()
     }
     /// Whether the mask limits `error`'s type.
     fn limited(&self, error: Error) -> bool {

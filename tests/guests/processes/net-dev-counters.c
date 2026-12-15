@@ -14,7 +14,10 @@
    copies not counted; fragments; one back, from B, which knows va from
    the request; and one to A's own address, through A's loopback. Each
    datagram is waited for with poll. The case ends within a second or so,
-   before ARP's timers (5 s) would probe again. */
+   before ARP's timers (5 s) would probe again. The ICMP counters of
+   /proc/net/snmp and snmp6 show beside those of the devices: each error on
+   the side that sends it and on the one it comes to, and, in InErrors, one
+   that comes for a datagram of a socket connected elsewhere. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -223,6 +226,36 @@ static int bound(int family, const char *ip, int port) {
     }
     return fd;
 }
+/* Whether the Icmp6 line `line` of /proc/net/snmp6 is of what goes of
+   itself, again on Linux's timers (router solicitations and MLD reports),
+   or a sum with those. */
+static int itself(const char *line) {
+    static const char *const names[] = {"InMsgs", "OutMsgs", "RouterSolicits", "MLDv2Reports", "Type133", "Type143"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (strstr(line, names[i])) return 1;
+    return 0;
+}
+/* The values of Icmp and the IcmpMsg lines of /proc/net/snmp, and the
+   Icmp6 lines of snmp6 that are not 0 or of what goes of itself. */
+static void icmp(const char *label) {
+    printf("-- ICMP, %s\n", label);
+    FILE *file = fopen("/proc/net/snmp", "r");
+    char row[1024];
+    while (file && fgets(row, sizeof row, file))
+        if (!strncmp(row, "Icmp: ", 6) ? row[6] != 'I' : !strncmp(row, "IcmpMsg:", 8)) printf("%s", row);
+    if (file) fclose(file);
+    char text[16384];
+    int f = open("/proc/net/snmp6", O_RDONLY);
+    long n = f < 0 ? 0 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    text[n > 0 ? n : 0] = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        char name[64];
+        unsigned long long count = 0;
+        if (strncmp(line, "Icmp6", 5) || itself(line) || sscanf(line, "%63s %llu", name, &count) != 2 || !count) continue;
+        printf("%s %llu\n", name, count);
+    }
+}
 static int route_socket(void) { return socket(AF_NETLINK, SOCK_RAW, 0); }
 /* Whether the link `index` that `fd` asks of is running (IFF_RUNNING),
    which Linux's link watch makes it a little after its carrier comes, as
@@ -268,7 +301,17 @@ int main(int argc, char **argv) {
     udp(s6, AF_INET6, "::1", 5001, 10, -1, "10 bytes to a closed port of ::1");
     udp(s6, AF_INET6, "::1", 5001, 2000, -1, "2000 bytes to a closed port of ::1");
     udp(s6, AF_INET6, "::1", 5000, 65500, r6, "65500 bytes to ::1, in fragments");
+    int elsewhere = socket(AF_INET, SOCK_DGRAM, 0), elsewhere6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in there = {.sin_family = AF_INET, .sin_port = htons(5000)};
+    struct sockaddr_in6 there6 = {.sin6_family = AF_INET6, .sin6_port = htons(5000)};
+    inet_pton(AF_INET, "127.0.0.1", &there.sin_addr);
+    inet_pton(AF_INET6, "::1", &there6.sin6_addr);
+    printf("connect=%ld\n", result(connect(elsewhere, (void *)&there, sizeof there)));
+    printf("connect=%ld\n", result(connect(elsewhere6, (void *)&there6, sizeof there6)));
+    udp(elsewhere, AF_INET, "127.0.0.1", 5001, 10, -1, "10 bytes to a closed port, connected elsewhere");
+    udp(elsewhere6, AF_INET6, "::1", 5001, 10, -1, "10 bytes to a closed port of ::1, connected elsewhere");
     counters(ctl, "through lo");
+    icmp("through lo");
 
     /* IPv6 off, in A and in B, then the pair. */
     write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1");
@@ -314,10 +357,12 @@ int main(int argc, char **argv) {
     udp(s4, AF_INET, "10.0.0.2", 7000, 3000, rb, "3000 bytes to vb, in fragments");
     udp(s4, AF_INET, "10.0.0.1", 7000, 10, ra, "10 bytes to A's own 10.0.0.1");
     counters(ctl, "A");
+    icmp("A");
     printf("setns=%ld\n", result(setns(ns_b, CLONE_NEWNET)));
     int sb = socket(AF_INET, SOCK_DGRAM, 0);
     udp(sb, AF_INET, "10.0.0.1", 7000, 10, ra, "10 bytes from B to va");
     counters(far, "B");
+    icmp("B");
     printf("setns=%ld\n", result(setns(ns_a, CLONE_NEWNET)));
     counters(ctl, "A, last");
     return 0;

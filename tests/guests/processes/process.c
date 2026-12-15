@@ -1464,12 +1464,11 @@ static int snmp_forward(const char *value) {
     return failed;
 }
 /* The snmp case: /proc/net/snmp and snmp6 under `label`. Of snmp, every
-   heading line but IcmpMsg's, which shows only the ICMP types that have
-   counts; of the values, Ip's forwarding and default TTL, which come first,
-   all of Tcp, Udp and UdpLite. The other values of Ip and Icmp count
-   packets, which are not counted here yet (see the limitations). Of snmp6,
-   the name of every line but those of ICMPv6 types by number, and the lines of
-   Udp6 and UdpLite6 whole. */
+   heading line; of the values, Ip's forwarding and default TTL, which come
+   first, and all of the others. The other values of Ip count packets, which
+   are not counted here yet (see the limitations). Of snmp6, the name of
+   every line but those of ICMPv6 types by number, and the lines of Udp6 and
+   UdpLite6, and of ICMPv6's errors, whole. */
 static void snmp_show(const char *label) {
     char text[16384] = {0};
     FILE *f = fopen("/proc/net/snmp", "r");
@@ -1479,14 +1478,13 @@ static void snmp_show(const char *label) {
     }
     int pair = 0;
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"), pair ^= 1) {
-        if (!strncmp(line, "IcmpMsg:", 8)) continue;
         if (!pair) {
             printf("%s: %s\n", label, line);
         } else if (!strncmp(line, "Ip:", 3)) {
             int forwarding = 0, ttl = 0;
             sscanf(line, "Ip: %d %d", &forwarding, &ttl);
             printf("%s: Ip: forwarding=%d ttl=%d\n", label, forwarding, ttl);
-        } else if (strncmp(line, "Icmp:", 5)) {
+        } else {
             printf("%s: %s\n", label, line);
         }
     }
@@ -1499,7 +1497,8 @@ static void snmp_show(const char *label) {
     printf("%s: snmp6:", label);
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
         if (!strncmp(line, "Icmp6InType", 11) || !strncmp(line, "Icmp6OutType", 12)) continue;
-        if (!strncmp(line, "Udp6", 4) || !strncmp(line, "UdpLite6", 8)) {
+        if (!strncmp(line, "Udp6", 4) || !strncmp(line, "UdpLite6", 8) ||
+            (!strncmp(line, "Icmp6", 5) && (strstr(line, "Errors") || strstr(line, "DestUnreachs")))) {
             printf("\n%s: %s", label, line);
         } else {
             printf(" %.*s", (int)strcspn(line, " \t"), line);

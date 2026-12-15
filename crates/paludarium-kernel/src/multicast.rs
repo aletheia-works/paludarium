@@ -967,14 +967,21 @@ impl Network {
         if sends.is_empty() {
             return;
         }
-        let mut solicits = Vec::new();
+        let (mut solicits, mut reports) = (Vec::new(), Vec::new());
         {
             let mut addresses = self.addresses();
             for (index, to, at) in sends {
                 addresses.send6(index, to, at);
                 if to == ROUTERS6[0] {
                     solicits.push((index, at));
+                } else {
+                    reports.push(index);
                 }
+            }
+        }
+        for index in reports {
+            if self.carries(index) {
+                self.mib.icmp_out(true, crate::inet::MLD2_REPORT, 1);
             }
         }
         for (index, at) in solicits {

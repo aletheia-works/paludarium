@@ -10111,10 +10111,9 @@ fn open_path(
         const O_DIRECTORY: u32 = 0o200000;
         match entry {
             crate::devices::Entry::Pts if flags & 3 != 0 => return Err(Errno::EISDIR),
-            crate::devices::Entry::Pts => Arc::new(crate::proc::OwnDirectory::opened(
-                flags,
-                crate::pty::directory_stat(),
-            )),
+            crate::devices::Entry::Pts => Arc::new(
+                crate::proc::OwnDirectory::opened(flags, crate::pty::directory_stat()).of_devices(),
+            ),
             crate::devices::Entry::Slave(None) => return Err(Errno::ENOENT),
             crate::devices::Entry::Mqueue => crate::mqueue::MountedRoot::open(c, flags)?,
             crate::devices::Entry::Queue => {
@@ -10160,6 +10159,7 @@ fn open_path(
                 let nodes = Arc::clone(&c.files.dev_nodes);
                 Arc::new(
                     crate::proc::OwnDirectory::opened(flags, nodes.stat(entry))
+                        .of_devices()
                         .stat_from(Arc::new(move || nodes.stat(entry))),
                 )
             }
@@ -10425,6 +10425,11 @@ fn open_path(
         }
         if let Some(content) = tasks::content(c, &task, path.entry) {
             let file = crate::proc::GeneratedFile::open(content, flags);
+            let file = if path.entry == crate::proc::TaskEntry::Auxv {
+                file.not_seq_opened()
+            } else {
+                file
+            };
             Arc::new(match file_stat {
                 Some(stat) => file.with_stat(stat).with_owner(owner),
                 None => file,

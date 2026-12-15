@@ -4798,7 +4798,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `map_files`（0500。`fd` と同じく読めて、中を引けます）には、ファイルの各マッピング
   （共有の無名メモリも）のリンクが、Linux の `proc_map_files_readdir` と同じく開始と終了の
   16 進（`7f00a000-7f00c000`）の名前でアドレス順に並びます。スレッドのディレクトリには
-  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、あるのはファイルの
+  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、プロセスにメモリが
+  残っている間だけです（ゾンビでは、Linux の `mm_access` がメモリを見つけないので、範囲の名前は
+  `ESRCH`）。あるのはファイルの
   マッピングの範囲全体だけです（`ENOENT`）。名前は `dname_to_vma_addr` と同じく 2 つの 16 進数で、
   どちらも数字がなくてもよく、開始の 0 を除いて先頭の 0 は許しません。リンクは 0400 で、
   書き込み用に開いたファイル（共有の無名メモリも）なら 0600、大きさは 64 で、`maps` と同じ
@@ -4915,6 +4917,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディスクリプタでも、ダンプできなくなった後は読めません。その後に回収された
   スレッドやプロセスは `ESRCH` です。こうして失敗した `lseek` は、Linux の
   `seq_lseek` と同じく、ファイルを先頭に戻します。
+
+- `/proc` での `lseek` は、ファイルごとに Linux と同じく動きます。レコードごとに作るもの
+  （`seq_lseek`。`status`、`maps`、`/proc/cpuinfo` など、ほとんどのファイル）は、先頭か
+  今の位置からだけ動き、`SEEK_END`、`SEEK_DATA`、`SEEK_HOLE` は `EINVAL` です。`cmdline`、
+  `environ`、`auxv`、`loginuid`、`sessionid`、`oom_adj`、`coredump_filter` とすべての
+  ディレクトリ（`generic_file_llseek`）は、終わりがサイズと同じ 0 で、データも穴もありません
+  （負の位置からでも `ENXIO`）。いちばん先の位置は、Linux の `/proc` の `s_maxbytes` である
+  2³¹ − 1 です。`oom_score_adj` と `/proc/sys` のファイル（`default_llseek`）も同じですが、
+  `i64::MAX` までのどの位置へも動きます。
 
 - `/proc/self/stat` は、括弧に入った名前の後に Linux と同じ 52 の項目を持ちます。状態は
   `R`（読んでいるプロセスは動いているので。ほかのプロセスは上のとおり）、親、プロセスグループ、セッション、制御端末のデバイスとフォアグラウンドのグループ（なければ 0 と -1）、
@@ -5348,7 +5359,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`/proc/<pid>/stat` が `R` と示す実行中のスレッドの数で、読んでいるスレッドを含みます）、
     `procs_blocked 0`、0 が並ぶ `softirq` の行です。
 
-- `/proc/cpuinfo` は Linux 7.0 の `show_cpuinfo` と同じ形式で、`sched_getaffinity` が返す
+- `/proc/cpuinfo` は Linux の `show_cpuinfo` と同じ形式で、`sched_getaffinity` が返す
   CPU ごとにレコードがあります。中身は、仮想 CPU の `CPUID` から、Linux がそのような CPU で
   起動したときと同じように作ります。ホストの CPU のものは使いません。
   - `vendor_id`、`cpu family`、`model`、`stepping`、`cpuid level` は `CPUID` の値です。

@@ -119,6 +119,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイルでは、負の
+  位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。7.0 では、前者は
+  `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
+  名前を引くと `ESRCH` です（6650527444da）。7.0 では `ENOENT` です。これらは単体テストで
+  確かめ、差分テストでは比べません。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
@@ -208,7 +213,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   カーネル自身のソケットはありません。
 - **仮想 CPU の `/proc/cpuinfo`**：`RDTSC` は動きますが、`CPUID` はタイムスタンプカウンタを
   示さないので、`bogomips` は 0.00 で、`cpu MHz` はありません。`CPUID` のリーフ 1 は CPU ごとの
-  ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux 7.0 がファミリー
+  ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux がファミリー
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、

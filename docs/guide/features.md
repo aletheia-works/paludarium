@@ -5688,7 +5688,8 @@ kernel.
   end in hex (`7f00a000-7f00c000`), in address order, as Linux's
   `proc_map_files_readdir` names them; a thread's directory has none. A
   name is looked up only by a reader that may read the process (`EACCES`),
-  and only a mapping's whole range of a file is there (`ENOENT`): two hex
+  in a process that still has memory (a range is `ESRCH` in a zombie, as
+  Linux's `mm_access` finds none), and only a mapping's whole range of a file is there (`ENOENT`): two hex
   numbers, either of which may have no digits, with no leading zero but
   for a start of 0, as `dname_to_vma_addr` reads them. A link is 0400, and
   0600 for a file open for writing (shared anonymous memory's is), of size
@@ -5826,6 +5827,17 @@ kernel.
   read it once it is not; a thread or process that has been reaped since
   is `ESRCH`. An `lseek` that fails so leaves the file at the start, as
   Linux's `seq_lseek` does.
+
+- `lseek` in `/proc` goes as Linux's does for each file. One made record by
+  record (`seq_lseek`: `status`, `maps`, `/proc/cpuinfo` and most others)
+  goes from the start or the current position only, and `SEEK_END`,
+  `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`. `cmdline`, `environ`, `auxv`,
+  `loginuid`, `sessionid`, `oom_adj`, `coredump_filter` and every directory
+  (`generic_file_llseek`) have an end of 0, as their size is, and neither
+  data nor a hole (`ENXIO`, from a negative offset too); the furthest
+  position is 2³¹ − 1, the `s_maxbytes` of Linux's `/proc`. `oom_score_adj`
+  and the files of `/proc/sys` (`default_llseek`) are the same with any
+  position up to `i64::MAX`.
 
 - `/proc/self/stat` has Linux's 52 fields after the name in parentheses:
   state `R` (the process is running, reading it; another process's as above), the parent, process group
@@ -6342,7 +6354,7 @@ kernel.
     running as `/proc/<pid>/stat` shows them (`R`), the reader included;
     `procs_blocked 0`; and a `softirq` line of zeros.
 
-- `/proc/cpuinfo` is in the format of Linux 7.0's `show_cpuinfo`, with a
+- `/proc/cpuinfo` is in the format of Linux's `show_cpuinfo`, with a
   record for each CPU `sched_getaffinity` reports. It is made from the
   virtual CPU's `CPUID` as Linux makes it when it boots on such a CPU, never
   from the host's CPU.

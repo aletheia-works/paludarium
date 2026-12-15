@@ -229,7 +229,8 @@ impl Task {
 /// (`proc_fd_permission`). `environ`, `auxv` and `pagemap` of a task with no
 /// memory left are `ESRCH` for a reader their mode lets open them (root's,
 /// [`Task::owned`]), as Linux's `__mem_open` and `pagemap_open` refuse them
-/// before they check the reader, and `smaps_rollup` for any reader, as
+/// before they check the reader, and so are the names of `map_files`
+/// ([`mapped_file`]), and `smaps_rollup` for any reader, as
 /// `smaps_rollup_open` finds no `mm`, while `maps` and `smaps`
 /// (`proc_maps_open`) then open for anyone and read nothing.
 pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<(), Errno> {
@@ -247,9 +248,20 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         TaskEntry::Descriptors | TaskEntry::MappedFiles => {
             descriptors_permission(c, task, crate::permissions::MAY_READ)
         }
-        // Looked up only by a reader that may read the task, as Linux's
-        // `proc_map_files_lookup` and `proc_fd_access_allowed` check.
-        TaskEntry::Descriptor(_) | TaskEntry::MappedFile(..) => {
+        // Looked up only in a task that has memory, by a reader that may
+        // read it, as Linux's `proc_map_files_lookup` asks `mm_access`.
+        TaskEntry::MappedFile(..) => {
+            descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
+            let memory = task.memory().ok_or(Errno(3))?; // ESRCH
+            if memory.is_of(c.mem) || task.may_access(c, false) {
+                Ok(())
+            } else {
+                Err(Errno::EACCES)
+            }
+        }
+        // Followed only by a reader that may read the task, as Linux's
+        // `proc_fd_access_allowed` checks.
+        TaskEntry::Descriptor(_) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
             if task.may_access(c, false) {
                 Ok(())
@@ -1106,10 +1118,13 @@ pub(super) fn oom(
     let file = crate::proc::single_file(text, flags, stat, owner);
     std::sync::Arc::new(match kind {
         OomFile::Score => file,
-        OomFile::Adj | OomFile::ScoreAdj => {
-            file.not_seq_opened()
-                .writing(oom_writer(processes, task, kind == OomFile::Adj))
-        }
+        OomFile::Adj => file
+            .not_seq_opened()
+            .writing(oom_writer(processes, task, true)),
+        OomFile::ScoreAdj => file
+            .not_seq_opened()
+            .seeking_anywhere()
+            .writing(oom_writer(processes, task, false)),
     })
 }
 /// `oom_adj` of `oom_score_adj` `adj` (`oom_adj_read`).

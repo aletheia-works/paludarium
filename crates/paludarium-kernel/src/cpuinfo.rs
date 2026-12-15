@@ -1,4 +1,4 @@
-//! `/proc/cpuinfo`, as Linux 7.0's `show_cpuinfo` prints it for the virtual
+//! `/proc/cpuinfo`, as Linux master's `show_cpuinfo` prints it for the virtual
 //! CPU: what Linux would make of the CPU's `cpuid`
 //! ([`paludarium_cpu::cpuid`]) when it boots on it, never the host's CPU.
 //!
@@ -9,7 +9,7 @@
 //! stepping 0, with no machine-specific register to read: a test checks that
 //! `cpuid` still says so. The "scattered" capabilities come from leaves
 //! (`0x6`'s ECX, `0xf`, `0x10`, `0x8000_0007`) the CPU answers with zeros
-//! or not at all, so they are none. The names are those of Linux 7.0's
+//! or not at all, so they are none. The names are those of Linux master's
 //! `x86_cap_flags` and `x86_bug_flags`, from `cpufeatures.h`.
 use paludarium_cpu::cpuid;
 
@@ -245,7 +245,7 @@ pub(crate) fn render(cpus: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Linux 7.0's `x86_cap_flags` and `x86_bug_flags`: each named bit and its
+/// Linux master's `x86_cap_flags` and `x86_bug_flags`: each named bit and its
 /// name, as `mkcapflags.sh` takes them from `cpufeatures.h`.
 #[rustfmt::skip]
 const FLAG_NAMES: &[(u16, &str)] = &[
@@ -256,7 +256,7 @@ const FLAG_NAMES: &[(u16, &str)] = &[
     (30, "ia64"), (31, "pbe"), (43, "syscall"), (51, "mp"), (52, "nx"), (54, "mmxext"),
     (57, "fxsr_opt"), (58, "pdpe1gb"), (59, "rdtscp"), (61, "lm"), (62, "3dnowext"), (63, "3dnow"),
     (64, "recovery"), (65, "longrun"), (67, "lrti"), (96, "cxmmx"), (97, "k6_mtrr"),
-    (98, "cyrix_arr"), (99, "centaur_mcr"), (104, "constant_tsc"), (105, "up"), (106, "art"),
+    (98, "cyrix_arr"), (99, "centaur_mcr"), (104, "constant_tsc"), (106, "art"),
     (107, "arch_perfmon"), (108, "pebs"), (109, "bts"), (112, "rep_good"), (113, "amd_lbr_v2"),
     (115, "acc_power"), (116, "nopl"), (118, "xtopology"), (119, "tsc_reliable"),
     (120, "nonstop_tsc"), (121, "cpuid"), (122, "extd_apicid"), (123, "amd_dcm"),
@@ -266,10 +266,12 @@ const FLAG_NAMES: &[(u16, &str)] = &[
     (139, "sdbg"), (140, "fma"), (141, "cx16"), (142, "xtpr"), (143, "pdcm"), (145, "pcid"),
     (146, "dca"), (147, "sse4_1"), (148, "sse4_2"), (149, "x2apic"), (150, "movbe"),
     (151, "popcnt"), (152, "tsc_deadline_timer"), (153, "aes"), (154, "xsave"), (156, "avx"),
-    (157, "f16c"), (158, "rdrand"), (159, "hypervisor"), (162, "rng"), (163, "rng_en"),
-    (166, "ace"), (167, "ace_en"), (168, "ace2"), (169, "ace2_en"), (170, "phe"), (171, "phe_en"),
-    (172, "pmm"), (173, "pmm_en"), (192, "lahf_lm"), (193, "cmp_legacy"), (194, "svm"),
-    (195, "extapic"), (196, "cr8_legacy"), (197, "abm"), (198, "sse4a"), (199, "misalignsse"),
+    (157, "f16c"), (158, "rdrand"), (159, "hypervisor"), (160, "sm2"), (161, "sm2_en"),
+    (162, "rng"), (163, "rng_en"), (164, "ccs"), (165, "ccs_en"), (166, "ace"), (167, "ace_en"),
+    (168, "ace2"), (169, "ace2_en"), (170, "phe"), (171, "phe_en"), (172, "pmm"), (173, "pmm_en"),
+    (182, "rng2"), (183, "rng2_en"), (185, "phe2"), (186, "phe2_en"), (187, "rsa"),
+    (188, "rsa_en"), (192, "lahf_lm"), (193, "cmp_legacy"), (194, "svm"), (195, "extapic"),
+    (196, "cr8_legacy"), (197, "abm"), (198, "sse4a"), (199, "misalignsse"),
     (200, "3dnowprefetch"), (201, "osvw"), (202, "ibs"), (203, "xop"), (204, "skinit"),
     (205, "wdt"), (207, "lwp"), (208, "fma4"), (209, "tce"), (211, "nodeid_msr"), (213, "tbm"),
     (214, "topoext"), (215, "perfctr_core"), (216, "perfctr_nb"), (218, "bpext"), (219, "ptsc"),
@@ -316,7 +318,7 @@ const BUG_NAMES: &[(u16, &str)] = &[
     (25, "mmio_stale_data"), (27, "retbleed"), (28, "eibrs_pbrsb"), (29, "smt_rsb"), (30, "gds"),
     (31, "tdx_pw_mce"), (32, "srso"), (33, "div0"), (34, "rfds"), (35, "bhi"), (36, "ibpb_no_ret"),
     (37, "spectre_v2_user"), (38, "old_microcode"), (39, "its"), (40, "its_native_only"),
-    (41, "tsa"), (42, "vmscape"),
+    (41, "tsa"), (42, "vmscape"), (43, "seamret_invd_vmcs"), (44, "tlbi"),
 ];
 
 #[cfg(test)]

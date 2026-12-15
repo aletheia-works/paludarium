@@ -9789,6 +9789,42 @@ mod proc_other {
         let own = format!("/proc/{pid}/task/42/status");
         assert_eq!(cap_eff(read(&mut k, &mut t, &m, &own).unwrap()), 0);
     }
+    /// A name of `map_files` that is a range is `ESRCH` in a task that has
+    /// no memory left, a zombie or a leader that ended before its threads,
+    /// as Linux master's `proc_map_files_lookup` asks `mm_access`
+    /// (6650527444da), where 7.0 finds no mapping (`ENOENT`): so this is not
+    /// compared with the CI's native kernel. Another name is `ENOENT` before
+    /// that, and the directory is empty.
+    #[test]
+    fn a_range_of_map_files_is_esrch_without_memory() {
+        let (mut k, mut t, m) = setup();
+        let (leader, lt, _lm) = fork(&mut k, &mut t, &m);
+        leader.group.register(42, Arc::new(SignalInbox::default()));
+        let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
+        let esrch = Errno(3).to_syscall_return();
+        let enoent = Errno::ENOENT.to_syscall_return();
+        for pid in [lt.tid, zt.tid] {
+            let mut look = |name: &str, expected: u64| {
+                let path = format!("/proc/{pid}/map_files/{name}\0");
+                m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+                // stat, lstat, readlink and open.
+                for (n, a) in [(4, 0), (6, 0), (89, 64), (2, 0)] {
+                    let args = [DATA, if n == 2 { 0 } else { DATA + 512 }, a, 0, 0, 0];
+                    assert_eq!(syscall(&mut k, &mut t, &m, n, args), expected, "{n} {path}");
+                }
+            };
+            // No mapping of a file is there while it has memory.
+            look("1000-2000", enoent);
+            look("name", enoent);
+            if pid == lt.tid {
+                leader.abandon_thread(pid);
+            } else {
+                finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
+            }
+            look("1000-2000", esrch);
+            look("name", enoent);
+        }
+    }
     /// `smaps_rollup` sums every VMA under one `[rollup]` line, for the
     /// reader's own process and another's, and its open is `ESRCH` once the
     /// other has no memory left, as Linux's `smaps_rollup_open` finds no

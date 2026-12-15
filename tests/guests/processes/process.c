@@ -21098,6 +21098,63 @@ static int proc_timers_case(void) {
     syscall(SYS_timer_settime, (int)signalled, 0, &off, NULL);
     return 0;
 }
+/* The proc-seek case: where lseek takes the files and directories of /proc,
+   of size 0, by the llseek Linux gives each: seq_lseek knows no end,
+   generic_file_llseek and default_llseek go from an end of 0 and find
+   neither data nor a hole (ENXIO). A negative SEEK_DATA or SEEK_HOLE is left
+   out for default_llseek's files, as Linux master's answer (ENXIO) is not
+   7.0's: the kernel's unit tests have it. */
+static void proc_seek_show(const char *path, int flags, int negative) {
+    static const struct { long offset; int whence; } steps[] = {
+        {5, SEEK_SET}, {1, SEEK_CUR}, {-7, SEEK_CUR}, {0, SEEK_DATA}, {3, SEEK_DATA},
+        {0, SEEK_HOLE}, {3, SEEK_HOLE}, {-1, SEEK_DATA}, {-1, SEEK_HOLE}, {0, 5},
+        {-1, SEEK_END}, {-1, SEEK_SET}, {0, SEEK_CUR}, {3, SEEK_END}, {0, SEEK_CUR}, {0, SEEK_END},
+        {0x7fffffff, SEEK_SET}, {1, SEEK_CUR}, {0x80000000, SEEK_SET},
+    };
+    int fd = open(path, O_RDONLY | flags);
+    printf("%s:", path);
+    if (fd < 0) {
+        printf(" open=%d\n", errno);
+        return;
+    }
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        if (!negative && steps[i].offset == -1 && steps[i].whence > SEEK_END) continue;
+        long at = syscall(SYS_lseek, fd, steps[i].offset, steps[i].whence);
+        printf(" %ld", at < 0 ? -(long)errno : at);
+    }
+    char c;
+    long far = pread(fd, &c, 1, 0x80000000);
+    printf(" pread=%ld\n", far < 0 ? -(long)errno : far);
+    close(fd);
+}
+static int proc_seek_case(void) {
+    static const char *const files[] = {
+        "status", "stat", "statm", "maps", "comm", "limits", "mountinfo", "oom_score", "cgroup",
+        "uid_map", "timers", "fdinfo/1", "cmdline", "environ", "auxv", "oom_adj", "loginuid",
+        "sessionid", "coredump_filter",
+    };
+    static const char *const directories[] = {
+        "/proc", "/proc/self", "/proc/self/fd", "/proc/self/fdinfo", "/proc/self/task",
+        "/proc/self/ns", "/proc/self/net", "/proc/self/map_files", "/proc/sys", "/proc/sys/kernel",
+        "/proc/sysvipc",
+    };
+    static const char *const others[] = {
+        "/proc/cpuinfo", "/proc/meminfo", "/proc/version", "/proc/cmdline", "/proc/uptime",
+        "/proc/filesystems", "/proc/sysvipc/shm", "/proc/net/dev",
+    };
+    char path[64];
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "/proc/self/%s", files[i]);
+        proc_seek_show(path, 0, 1);
+    }
+    for (size_t i = 0; i < sizeof directories / sizeof *directories; i++)
+        proc_seek_show(directories[i], O_DIRECTORY, 1);
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) proc_seek_show(others[i], 0, 1);
+    proc_seek_show("/proc/self/oom_score_adj", 0, 0);
+    proc_seek_show("/proc/sys/fs/nr_open", 0, 0);
+    proc_seek_show("/proc/sys/kernel/ostype", 0, 0);
+    return 0;
+}
 /* The proc-map-files case: /proc/self/map_files has a link for each
    mapping of a file, shared anonymous memory's too, named by its start and
    end in hex with no leading zeros, as Linux's proc_map_files_readdir
@@ -54481,6 +54538,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();

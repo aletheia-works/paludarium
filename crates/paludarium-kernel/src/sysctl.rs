@@ -3095,20 +3095,13 @@ impl FileHandle for SettingFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// `default_llseek`, whose end is the size of 0 a sysctl reports.
+    /// `default_llseek`, whose end is the size of 0 a sysctl reports
+    /// ([`crate::seq::empty_file_seek`]).
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut position = self.position();
-        let base = match whence {
-            0 | 2 => 0,
-            1 => *position as i64,
-            _ => return Err(Errno::EINVAL),
-        };
-        let target = base
-            .checked_add(offset)
-            .filter(|&t| t >= 0)
-            .ok_or(Errno::EINVAL)?;
-        *position = target as u64;
-        Ok(target as u64)
+        let anywhere = i64::MAX.unsigned_abs();
+        *position = crate::seq::empty_file_seek(*position, (offset, whence), anywhere)?;
+        Ok(*position)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.stat)

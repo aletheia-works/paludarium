@@ -3073,6 +3073,8 @@ mod perf_side_band_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
+mod proc_seek_tests;
+#[cfg(test)]
 mod processes_tests;
 #[cfg(test)]
 mod protected_tests;

@@ -884,11 +884,12 @@ static int case_wp(void) {
     t = (struct toucher){base + PAGE - 1, 1, 0, 0};
     pthread_create(&thread, NULL, touch, &t);
     protected_fault("after fork", fd, base, &t);
-    /* Unregistering takes the protection away, but does not end the wait
-       of a range registered for write protection alone. */
+    /* Unregistering takes the protection away. Linux 7.0 leaves the wait of
+       a range registered for write protection alone, where master ends it
+       (3afb19d68c): a unit test has that, and the wake here ends it in
+       both. */
     printf("unregister: %s\n", err(unreg(fd, base, PAGE)));
     vma("unregistered", base, base);
-    fdinfo("after unregistering", fd);
     printf("wake: %s\n", err(ioctl(fd, UFFDIO_WAKE, &(struct uffdio_range){(uintptr_t)base, PAGE})));
     pthread_join(thread, NULL);
     printf("seen: %c\n", t.seen);

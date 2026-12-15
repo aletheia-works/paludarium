@@ -1282,8 +1282,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `vma_can_userfault` と同じくどのメモリも登録します（ファイルのプライベートまたは
   共有のマッピングや System V の共有メモリも）。確かめることと順は Linux と同じで（範囲、次に各 VMA。登録できない
   ものは `EINVAL`、ファイルに書き込めない共有のものは `EPERM`、ほかの `userfaultfd` の
-  ものは `EBUSY`）、モードは、VMA がすでに
-  持っていなければその VMA のモードに置き換わります。登録した部分は
+  ものは `EBUSY`）、モードは VMA のモードに
+  置き換わり、なくなるモードがあれば範囲の待ちを終わらせます。範囲は
+  `vm.mmap_min_addr` より下でもかまいません。登録した部分は
   `/proc/<pid>/maps` に見えるとおり VMA に分かれ、`smaps` に `um` と `uw` が
   つきます。`fork` した子と、`mremap` が動かしたマッピングには引き継がれず、
   `UFFDIO_UNREGISTER` とファイルを閉じることで外れます。ないページについて登録した
@@ -1296,8 +1297,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   （`UFFD_FEATURE_EXACT_ADDRESS` ではアドレスそのもの）、`UFFD_FEATURE_THREAD_ID`
   ではスレッドの ID が入ります。待ちは、`UFFDIO_COPY` か `UFFDIO_ZEROPAGE` がページを
   埋めたときか `UFFDIO_WRITEPROTECT` が保護を解いたとき（`DONTWAKE` でなければ）、
-  `UFFDIO_WAKE` がその範囲を取ったとき、`UFFDIO_UNREGISTER` がないページについて
-  登録した範囲からそれを取ったとき、ファイルが閉じられたとき、シグナルが来たときに
+  `UFFDIO_WAKE` がその範囲を取ったとき、`UFFDIO_UNREGISTER` か、モードを減らす登録が
+  その範囲を取ったとき、ファイルが閉じられたとき、シグナルが来たときに
   終わり、命令は、Linux がフォールトをやり直すのと同じくもう一度動きます。
   先に受け取るシグナルがなければ、このやり直しは、ページを取り込んだかどうかに関わらず
   スレッド自身のコードのマイナーフォールト（`ru_minflt`、`page-faults`、`minor-faults`）
@@ -1315,7 +1316,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `UFFD_FEATURE_SIGBUS` では待たずに SIGBUS（`BUS_ADRERR`）にします。
   `UFFDIO_WRITEPROTECT` は、`mwriteprotect_range` と同じく VMA ごとに、範囲のページを
   保護するか保護を解きます。どの VMA も書き込み保護について登録したものでなければ
-  ならず（`ENOENT`。それより前の VMA は変わったあとです）、保護するときは
+  ならず（`ENOENT`。どの VMA も変わりません）、保護するときは
   `DONTWAKE` を受け付けません（`EINVAL`）。プライベートな anonymous メモリの
   エントリーのないページは、Linux に present の PTE がないので、
   `UFFD_FEATURE_WP_UNPOPULATED` のときだけ保護します。読んだだけのページは Linux の

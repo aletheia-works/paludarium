@@ -647,6 +647,73 @@ fn a_write_to_a_write_protected_page_faults_until_the_protection_ends() {
     f.mem.write(GuestAddr(AREA), b"e").unwrap();
 }
 
+/// Where a `userfaultfd` follows Linux master and the CI runners' Linux 7.0
+/// differs, so that no differential case has these.
+#[test]
+fn a_change_of_the_modes_ends_the_waits_and_a_refused_one_changes_nothing() {
+    // A registration with fewer modes takes the others away, and ends the
+    // waits in its range; one with more ends none.
+    let mut f = fixture();
+    let fd = f.ready(NONBLOCK, 0);
+    let modes = |f: &Fixture, page: u64| f.userfault(AREA + page * PAGE).map(|u| u.modes);
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 3 * PAGE, 3, 0]).0, 0);
+    let context = crate::userfaultfd::find(f.userfault(AREA).unwrap().context).unwrap();
+    for page in 0..3 {
+        crate::userfaultfd::tests::queue(&context, AREA + page * PAGE, 0, 0);
+    }
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 3 * PAGE, 3, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (3, 3));
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 2 * PAGE, 2, 0]).0, 0);
+    assert_eq!(
+        [0, 1, 2].map(|page| modes(&f, page)),
+        [
+            Some(Userfault::WP),
+            Some(Userfault::WP),
+            Some(Userfault::MISSING | Userfault::WP)
+        ]
+    );
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (1, 1));
+    // A page that has none is no fault any more.
+    assert!(f.mem.write(GuestAddr(AREA), b"a").is_ok());
+    crate::userfaultfd::tests::queue(&context, AREA, 3, 0);
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 3, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+    // Unregistering ends the waits of a range registered for write
+    // protection alone too.
+    crate::userfaultfd::tests::queue(&context, AREA + PAGE, 3, 0);
+    assert_eq!(f.ioctl(fd, UNREGISTER, &[AREA + PAGE, PAGE]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+
+    // UFFDIO_WRITEPROTECT over a VMA that is not registered for write
+    // protection changes none of those before it.
+    let mut f = fixture();
+    let fd = f.ready(NONBLOCK, 0);
+    f.mem.write(GuestAddr(AREA), b"a").unwrap();
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 2, 0]).0, 0);
+    let past = |mode| [AREA, 2 * PAGE, mode];
+    let enoent = errno(Errno::ENOENT);
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &past(1)).0, enoent);
+    assert!(f.mem.write(GuestAddr(AREA), b"b").is_ok());
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &[AREA, PAGE, 1]).0, 0);
+    assert_eq!(f.ioctl(fd, WRITEPROTECT, &past(0)).0, enoent);
+    assert!(f.mem.write(GuestAddr(AREA), b"c").is_err());
+
+    // Memory below `vm.mmap_min_addr` is registered as any other.
+    let low = 0x1000;
+    assert!(low < f.mem.min_addr());
+    f.mem
+        .map(
+            Some(GuestAddr(low)),
+            PAGE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    assert_eq!(f.register(fd, low, PAGE), 0);
+    assert_eq!(f.ioctl(fd, COPY, &[low, SRC, PAGE, 0, 0]).0, 0);
+    assert_eq!(f.ioctl(fd, UNREGISTER, &[low, PAGE]).0, 0);
+}
+
 #[test]
 fn uffdio_poison_poisons_pages_that_have_none() {
     let mut f = fixture();

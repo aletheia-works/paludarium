@@ -1868,7 +1868,11 @@ verified.
   by another process, or through another mapping of the file, does not find
   its waiters.
 - **userfaultfd, in part**: missing pages, write protection and the minor
-  faults of shmem are registered. Registered mappings of one `userfaultfd`
+  faults of shmem are registered. Where Linux master differs from 7.0 it is
+  as master, which the differential tests do not compare: a range may lie
+  below `vm.mmap_min_addr`, a registration with fewer modes takes the others
+  away and ends the waits there, `UFFDIO_UNREGISTER` ends the waits of every
+  mode, and a refused `UFFDIO_WRITEPROTECT` changes nothing. Registered mappings of one `userfaultfd`
   that meet are one range of `UFFD_EVENT_REMOVE`, as when Linux's VMAs
   merge, though Linux keeps apart VMAs whose other flags differ; the
   checks before the event look at the range's first mapping, so that

@@ -1455,7 +1455,8 @@ kernel.
   range, then each VMA: `EINVAL` for one that cannot be registered,
   `EPERM` for a shared one that may not write its file, `EBUSY` for one
   another `userfaultfd` has); the modes replace a VMA's
-  own unless it has them already. The ranges make VMAs of their own, as
+  own, and where that takes one away the waits in the range end. A range
+  may lie below `vm.mmap_min_addr`. The ranges make VMAs of their own, as
   `/proc/<pid>/maps` shows them, with `um` and `uw` in `smaps`; a `fork`ed
   child and a mapping `mremap` moves do not keep it, and
   `UFFDIO_UNREGISTER` and closing the file take it away. An instruction
@@ -1470,8 +1471,8 @@ kernel.
   `UFFD_FEATURE_THREAD_ID`, the thread's ID. The wait ends when
   `UFFDIO_COPY` or `UFFDIO_ZEROPAGE` fills the page or
   `UFFDIO_WRITEPROTECT` ends its protection (unless `DONTWAKE`),
-  `UFFDIO_WAKE` takes its range, `UFFDIO_UNREGISTER` takes it from a range
-  registered for missing pages, or the file is closed, and a signal ends
+  `UFFDIO_WAKE` takes its range, `UFFDIO_UNREGISTER` or a registration with
+  fewer modes takes it, or the file is closed, and a signal ends
   it too; then the instruction runs again, as Linux retries the fault.
   Unless a signal is to be taken first, the retry counts as a minor fault
   of the thread's own code (`ru_minflt`, `page-faults`, `minor-faults`),
@@ -1492,8 +1493,8 @@ kernel.
   With `UFFD_FEATURE_SIGBUS` the fault raises SIGBUS (`BUS_ADRERR`)
   instead. `UFFDIO_WRITEPROTECT` protects the pages of its range, or ends
   their protection, VMA by VMA as `mwriteprotect_range` does: each must be
-  registered for write protection (`ENOENT`, once the ones before it
-  changed), and protecting does not take `DONTWAKE` (`EINVAL`). A page
+  registered for write protection (`ENOENT`, with none of them changed),
+  and protecting does not take `DONTWAKE` (`EINVAL`). A page
   of private anonymous memory with no entry, which Linux has no present
   PTE for, is protected only with `UFFD_FEATURE_WP_UNPOPULATED`; one only
   read is Linux's zero page, and is. Shmem's pages with no entry are

@@ -1922,3 +1922,138 @@ fn a_programs_information_is_what_linux_gives_without_a_jit() {
     assert_eq!(e.get(IN, 8), [0; 8]);
     assert_eq!((half(&e, 4), half(&e, 52)), (id, 2));
 }
+
+/// `BPF_OBJ_PIN` keeps a program, with the maps it uses, in a file of a BPF
+/// file system, and `BPF_OBJ_GET` opens it again, read and write whatever
+/// access it asks the file for (`bpf_obj_get_user`).
+#[test]
+fn a_pinned_program_stays_with_its_maps_until_its_last_name_goes() {
+    const MKDIR: u64 = 83;
+    const UNLINK: u64 = 87;
+    const CHMOD: u64 = 90;
+    const MOUNT: u64 = 165;
+    const UMOUNT: u64 = 166;
+    const OBJ_PIN: u64 = 6;
+    const OBJ_GET: u64 = 7;
+    const PROG_GET_FD_BY_ID: u64 = 13;
+    const MAP_GET_FD_BY_ID: u64 = 14;
+    const RDONLY: u32 = 1 << 3;
+    const WRONLY: u32 = 1 << 4;
+    const F_GETFD: u64 = 1;
+    const F_GETFL: u64 = 3;
+    let mut e = Env::new();
+    let path = |e: &mut Env, text: &str| e.put(PATH, format!("{text}\0").as_bytes());
+    let object = |e: &mut Env, command: u64, name: &str, fd: i64, flags: u32| {
+        path(e, name);
+        let mut a = [0u8; 20];
+        a[0..8].copy_from_slice(&PATH.to_le_bytes());
+        a[8..12].copy_from_slice(&(fd as u32).to_le_bytes());
+        a[12..16].copy_from_slice(&flags.to_le_bytes());
+        e.put(ATTR, &a);
+        e.call(BPF, [command, ATTR, 20, 0, 0, 0])
+    };
+    let by_id = |e: &mut Env, command: u64, id: u32| {
+        e.put(ATTR, &[0; 12]);
+        e.put(ATTR, &id.to_le_bytes());
+        e.call(BPF, [command, ATTR, 12, 0, 0, 0])
+    };
+    let fdinfo = |e: &mut Env, fd: i64| {
+        let f = e.open(&format!("/proc/self/fdinfo/{fd}"), 0);
+        let n = e.call(READ, [f as u64, TEXT, 1023, 0, 0, 0]);
+        e.close(f);
+        String::from_utf8(e.get(TEXT, n as usize)).unwrap()
+    };
+    let number = |text: &str, name: &str| -> u32 {
+        let line = text.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.trim().parse().unwrap()
+    };
+    path(&mut e, "/pins");
+    e.put(ARG, b"bpf\0");
+    assert_eq!(e.call(MKDIR, [PATH, 0o755, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(MOUNT, [ARG, PATH, ARG, 0, 0, 0]), 0);
+
+    let map = e.map(2, 4, 8, 1, 0);
+    let map_id = number(&fdinfo(&mut e, map), "map_id:");
+    let insns = [
+        i(0x18, 1, 1, 0, map as i32),
+        i(0, 0, 0, 0, 0),
+        mov(0, 0),
+        exit(),
+    ];
+    let prog = e.load_with(&insns, &ProgAttr::new(4));
+    assert!(prog >= 0, "{prog}");
+    let info = fdinfo(&mut e, prog);
+    let id = number(&info, "prog_id:");
+
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/p", prog, 0), 0);
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/p", prog, 0), -17);
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/q", prog, RDONLY), -22);
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/m", map, 0), 0);
+    assert_eq!(e.open("/pins/p", 0), -5);
+
+    // Each access asks the file for itself; the descriptor is the same.
+    for flags in [0, RDONLY, WRONLY] {
+        let got = object(&mut e, OBJ_GET, "/pins/p", 0, flags);
+        assert!(got >= 0, "{flags:#x}: {got}");
+        assert_eq!(fdinfo(&mut e, got), info);
+        assert_eq!(e.call(FCNTL, [got as u64, F_GETFL, 0, 0, 0, 0]) & 3, 2);
+        assert_eq!(e.call(FCNTL, [got as u64, F_GETFD, 0, 0, 0, 0]), 1);
+        e.close(got);
+    }
+    assert_eq!(object(&mut e, OBJ_GET, "/pins/p", 0, RDONLY | WRONLY), -22);
+
+    // The file gives what was pinned there, a program or a map.
+    let (a, _) = e.pair();
+    let got = object(&mut e, OBJ_GET, "/pins/m", 0, 0);
+    assert_eq!(number(&fdinfo(&mut e, got), "map_id:"), map_id);
+    assert_eq!(e.attach(a, got), -22);
+    e.close(got);
+    let got = object(&mut e, OBJ_GET, "/pins/p", 0, 0);
+    assert_eq!(e.attach(a, got), 0);
+    assert_eq!(e.set(a, SO_DETACH_FILTER, &[0; 4]), 0);
+    e.close(got);
+
+    // The name alone keeps the program and the map it uses.
+    path(&mut e, "/pins/m");
+    assert_eq!(e.call(UNLINK, [PATH, 0, 0, 0, 0, 0]), 0);
+    e.close(map);
+    e.close(prog);
+    for (command, id) in [(PROG_GET_FD_BY_ID, id), (MAP_GET_FD_BY_ID, map_id)] {
+        let kept = by_id(&mut e, command, id);
+        assert!(kept >= 0, "{command}: {kept}");
+        e.close(kept);
+    }
+    // A descriptor keeps it once the name is gone.
+    let got = object(&mut e, OBJ_GET, "/pins/p", 0, 0);
+    path(&mut e, "/pins/p");
+    assert_eq!(e.call(UNLINK, [PATH, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(object(&mut e, OBJ_GET, "/pins/p", 0, 0), -2);
+    let kept = by_id(&mut e, PROG_GET_FD_BY_ID, id);
+    assert!(kept >= 0, "{kept}");
+    e.close(kept);
+    // Pinned again from it, until the file system goes.
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/again", got, 0), 0);
+    e.close(got);
+    let kept = by_id(&mut e, PROG_GET_FD_BY_ID, id);
+    assert!(kept >= 0, "{kept}");
+    e.close(kept);
+
+    // Another user needs the access asked for, and no capability.
+    path(&mut e, "/pins/again");
+    assert_eq!(e.call(CHMOD, [PATH, 0o644, 0, 0, 0, 0]), 0);
+    let root = e.t.state.credentials.clone();
+    assert_eq!(e.call(SETRESUID, [u64::MAX, 1000, u64::MAX, 0, 0, 0]), 0);
+    assert_eq!(object(&mut e, OBJ_GET, "/pins/again", 0, 0), -13);
+    assert_eq!(object(&mut e, OBJ_GET, "/pins/again", 0, WRONLY), -13);
+    let got = object(&mut e, OBJ_GET, "/pins/again", 0, RDONLY);
+    assert!(got >= 0, "{got}");
+    assert_eq!(e.call(FCNTL, [got as u64, F_GETFL, 0, 0, 0, 0]) & 3, 2);
+    assert_eq!(object(&mut e, OBJ_PIN, "/pins/theirs", got, 0), 0);
+    e.close(got);
+    e.t.state.credentials = root;
+
+    path(&mut e, "/pins");
+    assert_eq!(e.call(UMOUNT, [PATH, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(by_id(&mut e, PROG_GET_FD_BY_ID, id), -2);
+    assert_eq!(by_id(&mut e, MAP_GET_FD_BY_ID, map_id), -2);
+}

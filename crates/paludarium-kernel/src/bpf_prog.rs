@@ -431,7 +431,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
 
 /// `bpf_prog_new_fd`: a descriptor of `program`, read and write,
 /// close-on-exec.
-fn new_fd(c: &mut Context<'_>, program: Arc<Program>) -> Result<u64, Errno> {
+pub(crate) fn new_fd(c: &mut Context<'_>, program: Arc<Program>) -> Result<u64, Errno> {
     c.files
         .install(
             Arc::new(ProgFile {

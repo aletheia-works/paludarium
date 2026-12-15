@@ -978,13 +978,12 @@ verified.
   a caller who may not see kernel addresses. The instructions as the
   verifier left them are not given: `xlated_prog_len` is 0, where Linux
   gives their length and, to a caller who may see them, the instructions.
-  The run counts are 0, as statistics are never on.
-  `BPF_OBJ_PIN` pins maps alone: a program's descriptor is `EINVAL`, as
-  for no object. A BPF file system's extended attributes follow Linux
-  master, which has had `trusted.` and `security.` ones since 7.2
-  (9722955b5430); the test machines' Linux 7.0 has none (each call is
-  `EOPNOTSUPP` there), so the unit tests alone check them, and the
-  differential case can compare them once the runners have 7.2. So
+  The run counts are 0, as statistics are never on. A BPF file system's
+  extended attributes follow Linux master, which has had `trusted.` and
+  `security.` ones since 7.2 (9722955b5430); the test machines' Linux 7.0
+  has none (each call is `EOPNOTSUPP` there), so the unit tests alone check
+  them, and the differential case can compare them once the runners have
+  7.2. So
   libbpf's trivial-program probe loads a socket filter and finds no other
   program type, and `bpftool feature` finds socket filters and only the
   helpers the verifier checks. A command with master's `BPF_COMMON_ATTRS`

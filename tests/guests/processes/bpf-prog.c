@@ -159,6 +159,12 @@
    path reaches, a jump into a 64-bit constant or past either end, and a
    jump from a function into the main program, with the first such
    instruction the log names.
+   bpf-prog-pin: a program in a file of a BPF file system (BPF_OBJ_PIN)
+   and opened again (BPF_OBJ_GET): the file, the descriptor each access
+   asked for gives, a map's file and a program's taken for each other,
+   whether the program and the map it uses are found by ID with their
+   names alone left, with a descriptor alone left and after both go, and
+   once the file system is unmounted; and what nobody may open and pin.
    bpf-prog-ranges: programs whose load depends on what the verifier knows
    of a number it does not know the value of: its bounds after a narrow
    load, a 32-bit operation, an AND, a shift, an addition, a product, a
@@ -207,7 +213,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -4380,6 +4388,176 @@ static int case_cfg(void) {
     return 0;
 }
 
+#define OBJ_PIN 6
+#define OBJ_GET 7
+#define PROG_BY_ID 13
+#define MAP_BY_ID 14
+#define OBJ_RDONLY (1 << 3)
+#define OBJ_WRONLY (1 << 4)
+#define OBJ_PATH_FD (1 << 14)
+
+static long object_at(int cmd, int fd, const char *path, uint32_t flags, int dir) {
+    struct {
+        uint64_t pathname;
+        uint32_t bpf_fd, file_flags;
+        int32_t path_fd;
+        uint32_t zero;
+    } a = {(uintptr_t)path, (uint32_t)fd, flags, dir, 0};
+    return bpf(cmd, &a, 20);
+}
+static long pin(int fd, const char *path) { return object_at(OBJ_PIN, fd, path, 0, 0); }
+static long reopen(const char *path, uint32_t flags) { return object_at(OBJ_GET, 0, path, flags, 0); }
+
+/* Whether the object with `id` is found, 0 or the errno. */
+static long found(int cmd, uint32_t id) {
+    uint32_t by_id[3] = {id, 0, 0};
+    long fd = bpf(cmd, by_id, sizeof by_id);
+    if (fd < 0) return fd;
+    close((int)fd);
+    return 0;
+}
+/* A program's maps go some time after it, once no reader is left. */
+static long map_gone(uint32_t id) {
+    long r = 0;
+    for (int i = 0; i < 500 && !(r = found(MAP_BY_ID, id)); i++) {
+        struct timespec ten = {0, 10000000};
+        nanosleep(&ten, 0);
+    }
+    return r;
+}
+/* What a get gives: the program, the file's access and its flags. */
+static void got_program(const char *name, long fd, uint32_t id) {
+    if (fd < 0) {
+        say("%s: %ld", name, fd);
+        return;
+    }
+    say("%s: the same program %d", name, prog_id((int)fd) == id);
+    fdinfo((int)fd);
+    close((int)fd);
+}
+static void pinned_file(const char *name, const char *path) {
+    struct stat st;
+    if (stat(path, &st)) {
+        say("%s: no file, %s", name, strerror(errno));
+        return;
+    }
+    say("%s: mode %o links %lu uid %u gid %u size %lld", name, st.st_mode, (unsigned long)st.st_nlink,
+        st.st_uid, st.st_gid, (long long)st.st_size);
+}
+
+static int case_pin(void) {
+    char base[] = "/tmp/bpf-prog-pin-XXXXXX";
+    if (!mkdtemp(base) || chdir(base) || chmod(".", 0755) || mkdir("fs", 0755)) return 1;
+    umask(022);
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (mount("bpf", "fs", "bpf", 0, "mode=0755")) return 1;
+    int used = map(2, 4, 8, 1, 0);
+    uint32_t info[32] = {0};
+    uint64_t get[2] = {(uint32_t)used | (uint64_t)sizeof info << 32, (uintptr_t)info};
+    if (bpf(15, get, sizeof get)) return 1;
+    uint32_t map_id = info[1];
+    int prog = PROGRAM(LD_MAP(1, used), MOV(0, 0), EXIT());
+    uint32_t id = prog_id(prog);
+    say("program %d", prog > 0 && id > 0);
+
+    say("pin %ld", pin(prog, "fs/p"));
+    pinned_file("pinned", "fs/p");
+    say("pin again %ld", pin(prog, "fs/p"));
+    say("pin with an access %ld", object_at(OBJ_PIN, prog, "fs/q", OBJ_RDONLY, 0));
+    say("pin outside %ld", pin(prog, "p"));
+    say("pin a map %ld", pin(used, "fs/m"));
+    int dir = open("fs", O_RDONLY | O_DIRECTORY);
+    say("pin from a directory %ld", object_at(OBJ_PIN, prog, "rel", OBJ_PATH_FD, dir));
+    say("open %d", open("fs/p", O_RDONLY) < 0 ? errno : 0);
+
+    /* A map's descriptor has the access asked for; a program's does not. */
+    got_program("get", reopen("fs/p", 0), id);
+    got_program("get to read", reopen("fs/p", OBJ_RDONLY), id);
+    got_program("get to write", reopen("fs/p", OBJ_WRONLY), id);
+    got_program("get for both", reopen("fs/p", OBJ_RDONLY | OBJ_WRONLY), id);
+    got_program("get from a directory", object_at(OBJ_GET, 0, "rel", OBJ_PATH_FD, dir), id);
+    close(dir);
+
+    /* One taken for the other. Another program, as a socket lets go of its
+       filter some time after the detach, and the rows below need this one
+       to have no other holder. */
+    int pair[2], other = PROGRAM(MOV(0, 0), EXIT());
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) || pin(other, "fs/other")) return 1;
+    int as_map = (int)reopen("fs/other", 0), as_prog = (int)reopen("fs/m", 0);
+    say("a program and a map got %d", as_map >= 0 && as_prog >= 0);
+    uint32_t key = 0;
+    uint64_t value = 0;
+    struct {
+        uint32_t fd, zero;
+        uint64_t key, value, flags;
+    } elem = {(uint32_t)as_map, 0, (uintptr_t)&key, (uintptr_t)&value, 0};
+    say("look up in the program %ld", bpf(1, &elem, sizeof elem));
+    elem.fd = (uint32_t)as_prog;
+    say("look up in the map %ld", bpf(1, &elem, sizeof elem));
+    say("attach the map %d", attach(pair[0], as_prog));
+    say("attach the program %d", attach(pair[0], as_map));
+    say("detach %d", option(pair[0], SO_DETACH_FILTER, 0));
+    close(as_map);
+    close(as_prog);
+    close(other);
+
+    /* The names alone, then a descriptor alone, then neither. */
+    say("link %d", link("fs/p", "fs/p2") ? errno : 0);
+    say("unlink the map %d", unlink("fs/m") ? errno : 0);
+    say("unlink two names %d", unlink("fs/p") || unlink("fs/rel") ? errno : 0);
+    close(used);
+    close(prog);
+    say("program by its last name alone %ld", found(PROG_BY_ID, id));
+    say("its map %ld", found(MAP_BY_ID, map_id));
+    int last = (int)reopen("fs/p2", 0);
+    say("unlink the last name %d", unlink("fs/p2") ? errno : 0);
+    say("get with no name %ld", reopen("fs/p2", 0));
+    say("program by a descriptor alone %ld", found(PROG_BY_ID, id));
+    say("its map %ld", found(MAP_BY_ID, map_id));
+    say("pin it again %ld", pin(last, "fs/again"));
+    close(last);
+    say("program by its new name %ld", found(PROG_BY_ID, id));
+    say("unlink it %d", unlink("fs/again") ? errno : 0);
+    say("program with neither %ld", found(PROG_BY_ID, id));
+    say("its map %ld", map_gone(map_id));
+
+    /* Nobody needs the file's permission and no capability. */
+    prog = PROGRAM(MOV(0, 0), EXIT());
+    id = prog_id(prog);
+    say("pin another %ld", pin(prog, "fs/p"));
+    say("directory for all %d", mkdir("fs/all", 0755) || chmod("fs/all", 0777) ? errno : 0);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        say("get as nobody %ld", reopen("fs/p", 0));
+        say("get to read as nobody %ld", reopen("fs/p", OBJ_RDONLY));
+        say("pin as nobody %ld", pin(prog, "fs/theirs"));
+        say("pin as nobody where they may %ld", pin(prog, "fs/all/p"));
+        pinned_file("theirs", "fs/all/p");
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    say("chmod %d", chmod("fs/p", 0644) ? errno : 0);
+    child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        say("get as nobody %ld", reopen("fs/p", 0));
+        say("get to write as nobody %ld", reopen("fs/p", OBJ_WRONLY));
+        got_program("get to read as nobody", reopen("fs/p", OBJ_RDONLY), id);
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    say("nobody exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    close(prog);
+    say("program in the file system %ld", found(PROG_BY_ID, id));
+    say("unmount %d", umount("fs") ? errno : 0);
+    say("program once it is unmounted %ld", found(PROG_BY_ID, id));
+    if (rmdir("fs") || chdir("/") || rmdir(base)) return 1;
+    return 0;
+}
+
 /* bpf-prog-ranges. R2 is the number. ALWAYS(jump) skips the read through
    it if the jump is taken; NEVER(jump) reaches it only if it is. */
 #define TRAP LDX_B(0, 2, 0)
@@ -4651,6 +4829,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-segments")) return case_segments();
     if (!strcmp(mode, "bpf-prog-testrun")) return case_testrun();
     if (!strcmp(mode, "bpf-prog-cfg")) return case_cfg();
+    if (!strcmp(mode, "bpf-prog-pin")) return case_pin();
     if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
     return 2;
 }

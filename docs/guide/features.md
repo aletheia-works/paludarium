@@ -7469,8 +7469,8 @@ kernel.
   template) leaves them out, as Linux's `bpf_map_flags_retain_permanent`
   does. See [limitations](./limitations) for what is not there.
 
-- `BPF_OBJ_PIN` leaves a map in a file of a BPF file system and
-  `BPF_OBJ_GET` gives a descriptor of it again, as Linux's
+- `BPF_OBJ_PIN` leaves a map or a program in a file of a BPF file system
+  and `BPF_OBJ_GET` gives a descriptor of it again, as Linux's
   `bpf_obj_pin_user` and `bpf_obj_get_user` do. A BPF file system is a
   mount of type `bpf`, by `mount` or `fsopen`: it is `FS_USERNS_MOUNT`, but
   `bpf_fill_super` needs `CAP_SYS_ADMIN` in the first user namespace from a
@@ -7488,19 +7488,22 @@ kernel.
   changes its superblock flags alone. Both commands take no flag but
   theirs (`BPF_F_PATH_FD`; for a get, `BPF_F_RDONLY` or `BPF_F_WRONLY`, not
   both), and a `path_fd` only with `BPF_F_PATH_FD` (`EINVAL`). A pin takes
-  a map's descriptor of any access (`EINVAL` for another), then a new name
-  (`EEXIST`, and `ENOENT` with a slash after it) on a writable mount
-  (`EROFS`) in a BPF file system's directory (`EPERM` for another), which
-  the thread may write (`EACCES`): a regular file of mode 0600 less the
-  umask, the thread's, that holds the map while a name of it is there, with
-  no descriptor of the map left. A get follows the path's links and needs
-  the access it asks for on the file (`EACCES`), which must hold a map
-  (`EACCES` for another file); the new descriptor has that access. Opening
-  the file is `EIO`, as Linux's `bpffs_obj_fops` give a map with no BTF to
-  show. Its directories make directories, symbolic links, hard links and
-  renames, as `bpf_dir_iops` do, and no other file: a new regular file is
-  `EACCES`, a node (a FIFO, a socket's `bind`) `EPERM` and `O_TMPFILE`
-  `EOPNOTSUPP`; a name with a dot that is not there is `EPERM` wherever a
+  a map's descriptor of any access or a program's (`EINVAL` for another),
+  then a new name (`EEXIST`, and `ENOENT` with a slash after it) on a
+  writable mount (`EROFS`) in a BPF file system's directory (`EPERM` for
+  another), which the thread may write (`EACCES`): a regular file of mode
+  0600 less the umask, the thread's, that holds the map or the program (and
+  so the maps the program uses) while a name of it is there, with no
+  descriptor of it left. A get follows the path's links and needs the access
+  it asks for on the file (`EACCES`), which must hold a map or a program
+  (`EACCES` for another file); a map's new descriptor has that access, and a
+  program's is read and write whatever access was asked. Neither command
+  needs a capability. Opening the file is `EIO`, as Linux's `bpffs_obj_fops`
+  give a program, and a map with no BTF to show. Its directories make
+  directories, symbolic links, hard links and renames, as `bpf_dir_iops` do,
+  and no other file: a new regular file is `EACCES`, a node (a FIFO, a
+  socket's `bind`) `EPERM` and `O_TMPFILE` `EOPNOTSUPP`; a name with a dot
+  that is not there is `EPERM` wherever a
   walk looks it up in a directory with any mode bits, so for `stat`,
   `open` and `unlink` too (`bpf_lookup`), after any `EACCES` of the walk to
   it. Its files and directories hold `trusted.*` and `security.*` extended

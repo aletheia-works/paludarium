@@ -1,5 +1,5 @@
 //! What the BPF file system's inodes do (Linux's `kernel/bpf/inode.c`):
-//! `BPF_OBJ_PIN` leaves a map in a file there and `BPF_OBJ_GET` takes a
+//! `BPF_OBJ_PIN` leaves a map or a program in a file there and `BPF_OBJ_GET` takes a
 //! descriptor of it again (`bpf_obj_pin_user`, `bpf_obj_get_user`); its
 //! directories make no files but those, directories and symbolic links
 //! (`bpf_dir_iops`), and look up no name with a dot that is not there
@@ -109,12 +109,12 @@ fn path_dir(file_flags: u32, path_fd: u32) -> Result<u64, Errno> {
 }
 
 /// `BPF_OBJ_PIN`, as Linux's `bpf_obj_pin` and `bpf_obj_do_pin`: no flag
-/// but `BPF_F_PATH_FD` (`EINVAL`), a map's descriptor (`EINVAL` for
-/// anything else), then a new name (`EEXIST`, or `ENOENT` with a slash
+/// but `BPF_F_PATH_FD` (`EINVAL`), a map's or a program's descriptor
+/// (`EINVAL` for anything else), then a new name (`EEXIST`, or `ENOENT` with a slash
 /// after it) on a writable mount (`EROFS`) in a BPF file system's
 /// directory (`EPERM`), which the thread may write and search (`EACCES`):
 /// a regular file of mode 0600 less the umask, the thread's, that holds
-/// the map.
+/// the map or the program.
 pub(crate) fn pin(
     c: &mut Context<'_>,
     pathname: u64,
@@ -126,8 +126,8 @@ pub(crate) fn pin(
         return Err(Errno::EINVAL);
     }
     let dir = path_dir(file_flags, path_fd)?;
-    // `bpf_fd_probe_obj`: a map, a program or a link; here only maps.
-    let map = crate::bpf::pinnable(c, fd).ok_or(Errno::EINVAL)?;
+    // There are no links here.
+    let object = crate::bpf::pinnable(c, fd).ok_or(Errno::EINVAL)?;
     let raw = crate::files::path(c, pathname)?;
     let creds = &c.process.credentials;
     let found = crate::permissions::search(c.files, creds, dir, &raw, false)?;
@@ -154,7 +154,7 @@ pub(crate) fn pin(
         crate::permissions::may_create(creds, parent)?;
     }
     let mode = 0o600 & !c.files.umask();
-    at.fs.make_object(&at.path, mode, map)?;
+    at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {
         crate::permissions::own(c.files, creds, &p, false, parent);
     } else {
@@ -177,8 +177,8 @@ pub(crate) fn pin(
 /// descriptor and no flag but the access and `BPF_F_PATH_FD` (`EINVAL`),
 /// one access (`EINVAL`), then the file at the path, its links followed,
 /// which the thread may open for that access (`EACCES`) and which holds a
-/// map (`EACCES` for any other file): a new descriptor of it with that
-/// access.
+/// map or a program (`EACCES` for any other file): a new descriptor of it,
+/// a map's with that access and a program's read and write.
 pub(crate) fn get(
     c: &mut Context<'_>,
     pathname: u64,
@@ -209,8 +209,14 @@ pub(crate) fn get(
         Some(at) if stat.mode & S_IFMT == S_IFREG => at.fs.object(&at.path, true)?,
         _ => None,
     };
-    let map = object
-        .and_then(|object| object.downcast::<crate::bpf::Map>().ok())
-        .ok_or(Errno::EACCES)?;
-    crate::bpf::map_fd(c, map, access)
+    let object = object.ok_or(Errno::EACCES)?;
+    match object.downcast::<crate::bpf::Map>() {
+        Ok(map) => crate::bpf::map_fd(c, map, access),
+        Err(object) => {
+            let program = object
+                .downcast::<crate::bpf_prog::Program>()
+                .map_err(|_| Errno::EACCES)?;
+            crate::bpf_prog::new_fd(c, program)
+        }
+    }
 }

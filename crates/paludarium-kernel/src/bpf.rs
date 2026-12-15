@@ -1235,11 +1235,14 @@ pub(crate) fn file_access(flags: u32) -> Result<u32, Errno> {
     }
 }
 
-/// The map of descriptor `fd`, whatever its access, as a pin holds it
-/// (`bpf_map_get_with_uref`); `None` for no descriptor or one of no map.
+/// The map of descriptor `fd`, whatever its access, or its program, as a
+/// pin holds it (`bpf_fd_probe_obj`); `None` for no descriptor or one of
+/// neither.
 pub(crate) fn pinnable(c: &Context<'_>, fd: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-    let (map, _, _) = map_of(c, fd).ok()?;
-    Some(map as Arc<dyn std::any::Any + Send + Sync>)
+    if let Ok((map, _, _)) = map_of(c, fd) {
+        return Some(map);
+    }
+    Some(crate::bpf_prog::program(c, fd).ok()?)
 }
 
 /// A new descriptor of the pinned `map` with `access` (`bpf_map_new_fd`).

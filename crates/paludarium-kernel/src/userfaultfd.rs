@@ -1259,7 +1259,10 @@ enum Fill {
 /// field (`EFAULT`), then the waits for them end unless `DONTWAKE`, and a
 /// fill that stopped short is `EAGAIN`. `UFFDIO_CONTINUE_MODE_WP` needs
 /// the write-protect mode, as `UFFDIO_COPY_MODE_WP` does. While an event
-/// is not read, the fill is `EAGAIN`, written to that field first.
+/// is not read, the fill is `EAGAIN`, written to that field first. Reading
+/// a copy's source may wait, so what it fills is looked at again after
+/// (`mfill_copy_folio_retry`): `EAGAIN` while an event is not read, or
+/// where the range is other memory than before.
 fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Result<u64, Errno> {
     let copy = kind == Fill::Copy;
     if context.changing() {
@@ -1298,23 +1301,32 @@ fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Res
     let end = dst + len;
     memory.userfault_prepare_fill(dst);
     let mut filled = 0;
-    let mut error = memory
-        .userfault_target(dst, end)
-        .and_then(|modes| {
-            // A copy that write-protects its pages needs the range
-            // registered for it.
-            if mode & COPY_MODE_WP != 0 && modes & paludarium_mmu::Userfault::WP == 0 {
-                Err(Errno::EINVAL)
-            } else {
-                Ok(())
-            }
-        })
-        .err();
+    let target = || {
+        let target = memory.userfault_fill_target(dst, end)?;
+        // A copy that write-protects its pages needs the range registered
+        // for it.
+        if mode & COPY_MODE_WP != 0 && target.modes & paludarium_mmu::Userfault::WP == 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(target)
+    };
+    let first = target();
+    let mut error = first.err();
     let mut page = vec![0; PAGE as usize];
     while error.is_none() && filled < len {
+        if matches!(kind, Fill::Copy | Fill::Zeros) && memory.userfault_fill_past_end(dst + filled)
+        {
+            error = Some(Errno::ENOMEM);
+            break;
+        }
         let bytes = if copy {
             if c.mem.read(GuestAddr(src + filled), &mut page).is_err() {
                 error = Some(Errno::EFAULT);
+                break;
+            }
+            let now = target();
+            if now != first || context.changing() {
+                error = Some(now.err().unwrap_or(Errno::EAGAIN));
                 break;
             }
             Some(page.as_slice())

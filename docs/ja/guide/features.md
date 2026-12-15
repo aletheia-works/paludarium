@@ -1280,9 +1280,9 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ついて登録します（`UFFDIO_REGISTER_MODE_WP`。示す ioctl に `UFFDIO_WRITEPROTECT`
   が加わります）。`UFFD_FEATURE_WP_ASYNC` では、書き込み保護だけなら、
   `vma_can_userfault` と同じくどのメモリも登録します（ファイルのプライベートまたは
-  共有のマッピングや System V の共有メモリも）。確かめることと順は Linux と同じで（範囲、次に各 VMA。登録できない
+  共有のマッピングや System V の共有メモリも。vDSO などの特別なマッピングは登録しません）。確かめることと順は Linux と同じで（範囲、次に各 VMA。登録できない
   ものは `EINVAL`、ファイルに書き込めない共有のものは `EPERM`、ほかの `userfaultfd` の
-  ものは `EBUSY`）、モードは VMA のモードに
+  ものと、書き込み保護のモードがなくなるものは `EBUSY`）、モードは VMA のモードに
   置き換わり、なくなるモードがあれば範囲の待ちを終わらせます。範囲は
   `vm.mmap_min_addr` より下でもかまいません。登録した部分は
   `/proc/<pid>/maps` に見えるとおり VMA に分かれ、`smaps` に `um` と `uw` が
@@ -1333,11 +1333,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EEXIST` です。`mprotect` は保護を残し、許さない書き込みはこれまでどおり SIGSEGV です。
   （そのイベントの機能がないときの）`fork` した子と `mremap` による移動、
   `UFFDIO_UNREGISTER`、ファイルを閉じることで保護は外れます。書き込み保護のモードを
-  置き換える登録は、Linux の `userfaultfd_register_range` と同じく VMA のフラグだけを
-  変えます。ページは印を残し、`/proc/<pid>/pagemap` のビット 57 はそれを示し続けますが、
-  印は何も保護しません。モードをもう一度登録すると、また保護します。ただしその間に
-  書き込まれたページは、印を残したままエントリーが書き込めるようになっている
-  （`wp_page_reuse`）ので、`UFFDIO_WRITEPROTECT` でまた保護するまで保護されません。
+  持つ範囲をそのモードなしで登録し直すのは `EBUSY` なので、ほかの操作でモードが外れることはありません。
   `UFFD_FEATURE_WP_ASYNC`（`/proc/<pid>/fdinfo` が示すとおり
   `UFFD_FEATURE_WP_UNPOPULATED` を伴います）では、書き込み保護されたページへの
   書き込みは、命令のものもシステムコールのものもフォールトせず、`do_wp_page` と
@@ -1349,8 +1345,10 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `EINVAL` です。`UFFDIO_COPY` と
   `UFFDIO_ZEROPAGE` は `mfill_atomic` と同じく 1 ページずつ埋めます。1 つの登録した
   VMA に収まらない範囲は `ENOENT`、ページのあるところは `EEXIST`、読めないコピー元は
-  `EFAULT`、shmem のファイルの終わりより先のページも `EFAULT` で、途中で止まると、埋めた分を構造体の最後のフィールドに入れて `EAGAIN`
-  です。`UFFDIO_COPY_MODE_WP` は書き込み保護したページを埋め、範囲は書き込み保護に
+  `EFAULT` です。shmem のファイルの終わりより先のページは、プライベートなマッピングでは
+  `EFAULT`、共有のマッピングでは `ENOMEM` です。途中で止まったときと、コピー元を待って
+  読むあいだに範囲が別のメモリになったときは、埋めた分を構造体の最後のフィールドに入れて
+  `EAGAIN` です。`UFFDIO_COPY_MODE_WP` は書き込み保護したページを埋め、範囲は書き込み保護に
   ついて登録したものでなければなりません（`EINVAL`）。shmem のファイルの共有の
   マッピングを埋めるときは、ファイルのページキャッシュにページがあれば `EEXIST` で、
   ページはファイルに入り、`read` からも見えます。プライベートなマッピングを埋めると、
@@ -1375,7 +1373,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   登録されていなければ、穴はそのまま取り込みます。`UFFDIO_CONTINUE` は
   `mfill_atomic_pte_continue` と同じく、ページキャッシュのページを 1 ページずつ範囲に
   対応付けます。shmem でないメモリ、`DONTWAKE` と `WP`（書き込み保護のモードが要ります）
-  以外のモード、ファイルの終わりより先のページは `EINVAL`、ページキャッシュにない
+  以外のモードは `EINVAL`、ページキャッシュにないページとファイルの終わりより先の
   ページは `EFAULT`、マッピングにあるページは `EEXIST` です。プライベートな
   マッピングは、`mfill_atomic_install_pte` が読み出し専用で対応付けるので、書き込む
   までそのページを見せ、`UFFDIO_CONTINUE_MODE_WP` は書き込み保護して対応付けます。

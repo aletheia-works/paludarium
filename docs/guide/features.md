@@ -1451,11 +1451,13 @@ kernel.
   protection (`UFFDIO_REGISTER_MODE_WP`, which adds `UFFDIO_WRITEPROTECT`
   to the ioctls it reports), and with `UFFD_FEATURE_WP_ASYNC` any memory
   for write protection alone (a file's private or shared mapping and
-  System V shared memory too, as `vma_can_userfault` allows), with Linux's checks in its order (the
+  System V shared memory too, but no special mapping, such as the vDSO, as
+  `vma_can_userfault` allows), with Linux's checks in its order (the
   range, then each VMA: `EINVAL` for one that cannot be registered,
   `EPERM` for a shared one that may not write its file, `EBUSY` for one
-  another `userfaultfd` has); the modes replace a VMA's
-  own, and where that takes one away the waits in the range end. A range
+  another `userfaultfd` has or that would lose the write-protect mode); the
+  modes replace a VMA's own, and where that takes one away the waits in the
+  range end. A range
   may lie below `vm.mmap_min_addr`. The ranges make VMAs of their own, as
   `/proc/<pid>/maps` shows them, with `um` and `uw` in `smaps`; a `fork`ed
   child and a mapping `mremap` moves do not keep it, and
@@ -1511,12 +1513,8 @@ kernel.
   and refuses a write it does not permit with SIGSEGV as before; a
   `fork`ed child and a move by `mremap` (without their events' features),
   `UFFDIO_UNREGISTER` and closing the file take it away. A registration
-  that replaces the write-protect mode changes the VMA's flags alone, as
-  Linux's `userfaultfd_register_range` does: the pages keep their marks,
-  which bit 57 of `/proc/<pid>/pagemap` still shows and which protect
-  nothing; registered again, the mode protects them again, but for a page
-  a write took meanwhile, whose entry became writable with its mark kept
-  (`wp_page_reuse`), until `UFFDIO_WRITEPROTECT` protects it again. With `UFFD_FEATURE_WP_ASYNC`, which brings
+  without the write-protect mode of a range that has it is `EBUSY`, so
+  nothing else takes the mode away. With `UFFD_FEATURE_WP_ASYNC`, which brings
   `UFFD_FEATURE_WP_UNPOPULATED` (as `/proc/<pid>/fdinfo` shows), a write
   to a write-protected page, an instruction's or a system call's, does not
   fault: it clears the page's protection and goes on, as `do_wp_page`
@@ -1529,8 +1527,10 @@ kernel.
   `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` fill page by page as `mfill_atomic`
   does: `ENOENT` for a range that does not lie in one registered VMA,
   `EEXIST` for a page that has one, `EFAULT` for a source that cannot be
-  read or a page past a shmem file's end, and `EAGAIN` once one stops short, with what was filled in the
-  struct's last field; `UFFDIO_COPY_MODE_WP` fills write-protected pages,
+  read or a page of a private mapping past a shmem file's end, `ENOMEM` for
+  one of a shared mapping past it, and `EAGAIN` once one stops short, or
+  when the range became other memory while a source that had to be waited
+  for was read, with what was filled in the struct's last field; `UFFDIO_COPY_MODE_WP` fills write-protected pages,
   in a range registered for write protection (`EINVAL`). A fill of a
   shared mapping of a shmem file is `EEXIST` where the file's page cache
   has the page, and puts the page in the file, which `read` then sees; one
@@ -1558,8 +1558,8 @@ kernel.
   the page cache's pages into its range page by page, as
   `mfill_atomic_pte_continue`: `EINVAL` for memory that is not shmem, a
   mode other than `DONTWAKE` and `WP` (which needs the write-protect
-  mode), or a page past the file's end; `EFAULT` for a page the page cache
-  does not have; `EEXIST` for one the mapping has. A private mapping shows
+  mode); `EFAULT` for a page the page cache does not have or past the
+  file's end; `EEXIST` for one the mapping has. A private mapping shows
   the page until it writes it, as `mfill_atomic_install_pte` maps it
   read-only, and `UFFDIO_CONTINUE_MODE_WP` maps it write-protected.
   `MADV_DONTNEED` takes a shmem mapping's entries away, so that its pages

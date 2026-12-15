@@ -932,42 +932,20 @@ fn a_userfaultfd_write_protection_faults_on_writes_while_registered() {
     view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::WP | Userfault::MISSING)
         .unwrap();
     assert!(m.write(a, b"j").is_err());
-    // One with fewer takes the others away, and their waits end.
+    // One without it is refused, and changes nothing.
     assert_eq!(
         view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::MISSING),
+        Err(Errno(16))
+    );
+    assert!(m.write(a, b"j").is_err());
+    // One without another mode takes that away, and its waits end.
+    assert_eq!(
+        view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::WP),
         Ok(Reregistered {
             woken: vec![(a.0, a.0 + PAGE_SIZE)],
             refused: None,
         })
     );
-    assert!(m.write(a, b"j").is_ok());
-    view.userfault_unregister(a.0, a.0 + PAGE_SIZE, 7).unwrap();
-    // One that replaces the mode leaves the mark, which protects nothing
-    // and shows in the pagemap, as Linux leaves `_PAGE_UFFD_WP`; with the
-    // mode registered again, it protects the page again.
-    let uffd_wp = |m: &AddressSpace| m.view().pagemap(a.0, 1).unwrap()[0] & (1 << 57) != 0;
-    view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::WP)
-        .unwrap();
-    view.userfault_write_protect(a.0, a.0 + PAGE_SIZE, true)
-        .unwrap();
-    view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::MISSING)
-        .unwrap();
-    assert!(uffd_wp(&m));
-    view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::WP)
-        .unwrap();
-    assert!(m.write(a, b"j").is_err());
-    // A write without the mode makes the entry writable and keeps the
-    // mark (`wp_page_reuse`): the mode registered again does not protect
-    // it, until `UFFDIO_WRITEPROTECT` does.
-    view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::MISSING)
-        .unwrap();
-    assert!(m.write(a, b"j").is_ok());
-    assert!(uffd_wp(&m));
-    view.userfault_register(a.0, a.0 + PAGE_SIZE, 7, Userfault::WP)
-        .unwrap();
-    assert!(m.write(a, b"j").is_ok());
-    view.userfault_write_protect(a.0, a.0 + PAGE_SIZE, true)
-        .unwrap();
     assert!(m.write(a, b"j").is_err());
     // The release ends the protection.
     view.userfault_release(7);
@@ -1340,6 +1318,7 @@ fn a_userfaultfd_registers_shmem_files_and_waits_for_their_holes() {
         view.userfault_register(at, at + PAGE_SIZE, 7, Userfault::WP),
         Ok(Reregistered::default())
     );
+    view.userfault_unregister(at, at + PAGE_SIZE, 7).unwrap();
     view.userfault_register(at, at + 3 * PAGE_SIZE, 7, Userfault::MISSING)
         .unwrap();
     // A hole waits; a page the file holds does not, nor one past its end,
@@ -1432,6 +1411,8 @@ fn a_userfaultfd_minor_fault_waits_for_uffdio_continue() {
         view.userfault_register(at, at + 4 * PAGE_SIZE, 7, Userfault::MINOR | Userfault::WP),
         Ok(Reregistered::default())
     );
+    view.userfault_unregister(at, at + 4 * PAGE_SIZE, 7)
+        .unwrap();
     view.userfault_register(at, at + 4 * PAGE_SIZE, 7, Userfault::MINOR)
         .unwrap();
     view.userfault_register(anon, anon + PAGE_SIZE, 7, Userfault::MISSING)
@@ -1454,7 +1435,7 @@ fn a_userfaultfd_minor_fault_waits_for_uffdio_continue() {
     );
     assert_eq!(
         view.userfault_continue(at, end, page(3), false),
-        Err(Errno::EINVAL)
+        Err(Errno::EFAULT)
     );
     assert_eq!(
         view.userfault_continue(at, end, page(2), false),
@@ -1490,8 +1471,8 @@ fn a_userfaultfd_minor_fault_waits_for_uffdio_continue() {
         Some((7, UserfaultReason::Protected))
     );
     // With the missing mode too, a hole is a missing page.
-    view.userfault_register(at, end, 7, Userfault::MISSING | Userfault::MINOR)
-        .unwrap();
+    let all = Userfault::MISSING | Userfault::MINOR | Userfault::WP;
+    view.userfault_register(at, end, 7, all).unwrap();
     assert_eq!(
         m.userfault_for(GuestAddr(page(2)), true, false),
         Some((7, UserfaultReason::Missing))

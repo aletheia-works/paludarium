@@ -1495,8 +1495,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **userfaultfd の一部**：登録するのは、ないページと、書き込み保護と、shmem の
   マイナーフォールトです。Linux の master が 7.0 と違うところは master と同じで、
   差分テストでは比べません。範囲は `vm.mmap_min_addr` より下でもよく、モードを減らす
-  登録はほかのモードを外してそこの待ちを終わらせ、`UFFDIO_UNREGISTER` はどのモードの
-  待ちも終わらせ、断った `UFFDIO_WRITEPROTECT` は何も変えません。1 つの `userfaultfd` の登録したマッピングが接していれば、
+  登録はほかのモードを外してそこの待ちを終わらせますが、書き込み保護のモードを外すものは
+  `EBUSY` です。`UFFD_FEATURE_WP_ASYNC` は特別なマッピングを登録しません。
+  `UFFDIO_UNREGISTER` はどのモードの待ちも終わらせ、断った `UFFDIO_WRITEPROTECT` は
+  何も変えません。失敗した unmap は `UFFD_EVENT_UNMAP` を作りません。ファイルの終わりより
+  先の `UFFDIO_CONTINUE` は `EFAULT`、そこで共有のマッピングを埋めると `ENOMEM` で、
+  コピー元を待つあいだに範囲が別のメモリになった `UFFDIO_COPY` は `EAGAIN` です。1 つの `userfaultfd` の登録したマッピングが接していれば、
   Linux の VMA がつながったときと同じく、`UFFD_EVENT_REMOVE` の 1 つの範囲になります。
   ただし Linux は、ほかのフラグが違う VMA はつなげません。イベントの前の確かめは範囲の
   最初のマッピングを見るので、後のマッピングが共有のファイルでないそのような範囲の

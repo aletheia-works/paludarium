@@ -329,9 +329,10 @@ kernel.
   whose IDs start at 21, does not show, as Linux's internal mounts are.
   `AT_EMPTY_PATH` names the descriptor, or the working directory for
   `AT_FDCWD`, and as since Linux 6.11 a null path with it does too.
-  `stx_attributes_mask` has the attributes Linux 7.0 knows for every file
-  (`STATX_ATTR_AUTOMOUNT`, `STATX_ATTR_MOUNT_ROOT` and `STATX_ATTR_DAX`, of
-  which no file here has the first or the last). A tmpfs or devtmpfs file,
+  `stx_attributes_mask` has the attributes Linux master knows for every file
+  (`STATX_ATTR_AUTOMOUNT`, `STATX_ATTR_MOUNT_ROOT`, `STATX_ATTR_VERITY` and
+  `STATX_ATTR_DAX`, of which a file here has only the second; Linux 7.0
+  leaves out `STATX_ATTR_VERITY`, see limitations). A tmpfs or devtmpfs file,
   a symbolic link, a special file or a memfd too, adds
   `STATX_ATTR_IMMUTABLE`, `STATX_ATTR_APPEND` and `STATX_ATTR_NODUMP`, as
   `shmem_getattr` does. `STATX_ATTR_MOUNT_ROOT` is set for a mount's root by
@@ -5789,7 +5790,8 @@ kernel.
   `syscr` and `syscw`, how many of them ran: a call that failed in the
   file's own read or write counts, one refused before it does not, as
   Linux's `vfs_read`, `do_readv` and `do_preadv` each decide (`readv`
-  counts even a bad descriptor, `pread64` not a file without a position;
+  and `preadv` count even a bad descriptor, and `preadv` a negative
+  position, `pread64` neither, nor a file without a position;
   `EFAULT` is refused before it only for a buffer outside user memory, as
   `access_ok`, and a copy that faults in a page of user memory fails in it,
   as does that of an inotify, fanotify, signal file, eventfd or timerfd
@@ -5801,7 +5803,7 @@ kernel.
   first 256 bytes of the program and of each script on the way
   (`prepare_binprm`), an ELF program's headers and its interpreter's name,
   and the interpreter's ELF header and program headers, whether the exec
-  then fails or not, and the first program's too. A read at a position
+  then fails or not, and the first program's too. Its read at a position
   past `i64::MAX` is refused before it, so not counted. `read_bytes`,
   `write_bytes` and `cancelled_write_bytes` are 0, as on a Linux whose files are all in
   memory: there is no block device. A thread's file has its own counts; the
@@ -6605,17 +6607,18 @@ kernel.
   from the end it is `EINVAL`. It cannot be written (`EINVAL`, `EBADF` on a
   descriptor open only for reading).
   Its ioctl `PAGEMAP_SCAN` finds the pages of a range by their categories, as
-  the CI runners' Linux 7.0 `do_pagemap_scan` does, with its stable fixes:
+  Linux master's `do_pagemap_scan` does (Linux 7.0 differs, see limitations):
   - The categories are `PAGE_IS_WPALLOWED`, `WRITTEN`, `FILE`, `PRESENT`,
     `SWAPPED` (a guard, poison or uffd-wp marker), `PFNZERO`, `SOFT_DIRTY`
-    and `GUARD`, from the same state as the entries.
+    and `GUARD`, from the same state as the entries, and `HUGE` and
+    `ACCESSED`, which no page has.
     - `PAGE_IS_WPALLOWED`: the VMA is registered for write protection by a
       `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`, and is not private
       anonymous memory or has `UFFD_FEATURE_WP_UNPOPULATED`.
-    - `PAGE_IS_WRITTEN`: a page that is not write-protected, in any VMA:
-      an empty one, and a present page or marker without uffd-wp. A range
-      with no page table is written only in a VMA registered for write
-      protection.
+    - `PAGE_IS_WRITTEN`: a page that is not write-protected, in a VMA
+      registered for write protection: an empty one, also where there is no
+      page table, and a present page or marker without uffd-wp. In any other
+      VMA no page is written.
   - A page is matched by `category_mask`, `category_anyof_mask` and
     `category_inverted`, and reported with the categories of `return_mask`.
     Pages that meet with the same categories are joined into one region.
@@ -6631,8 +6634,8 @@ kernel.
     and categories (`EINVAL`), a start on a page boundary (`EINVAL`), the
     range and the buffer in user space (`EFAULT`), and a buffer for a
     length (`EINVAL`).
-  - Any other ioctl is `EINVAL`, and a scan once the address space is gone
-    finds no pages.
+  - Any other ioctl is `ENOTTY`, and a scan once the address space is gone
+    is `ESRCH`.
 
 - `/proc/<pid>/mem` (mode 0600, size 0, a thread's too) reads and writes
   the task's memory at the address its position gives, as Linux's `mem_rw`
@@ -6644,8 +6647,10 @@ kernel.
   that stops later gives what it moved. `lseek` takes `SEEK_SET` and
   `SEEK_CUR` only (`EINVAL`), and its positions are unsigned
   (`FOP_UNSIGNED_OFFSET`): `lseek` goes past `i64::MAX`, and a read or
-  write there moves bytes at that address; `pread64` and `pwrite64` refuse
-  such an offset (`EINVAL`), as Linux v7.0 does (see limitations). An open
+  write there, `pread64`, `pwrite64`, `preadv` and `pwritev` at such an
+  offset too, moves bytes at that address, as in Linux master (Linux 7.0
+  refuses the offset, see limitations); a count past the last byte is
+  `EOVERFLOW`. An open
   takes the memory the task has then, which the file keeps: after an
   `execve` or the end of the task, that memory is gone and nothing moves.
   It is the reader's own

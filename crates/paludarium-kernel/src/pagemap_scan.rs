@@ -1,5 +1,5 @@
-//! `PAGEMAP_SCAN`, the ioctl of `/proc/<pid>/pagemap`, as the CI runners'
-//! Linux 7.0 `do_pagemap_scan` in `fs/proc/task_mmu.c` serves it: it finds the pages of
+//! `PAGEMAP_SCAN`, the ioctl of `/proc/<pid>/pagemap`, as Linux master's
+//! `do_pagemap_scan` in `fs/proc/task_mmu.c` serves it: it finds the pages of
 //! a range by their categories ([`paludarium_mmu::scan`]), reports them as
 //! regions in the caller's buffer, and can write-protect the written ones for
 //! a `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`.
@@ -37,9 +37,11 @@ const TASK_SIZE_MAX: u64 = (1 << 47) - 4096;
 
 const PAGE: u64 = 4096;
 
+const ESRCH: Errno = Errno(3);
+
 /// The ioctl of a `pagemap` file, if `file` is one (`do_pagemap_cmd`):
-/// `PAGEMAP_SCAN`, and `EINVAL` for any other, as Linux 7.0 gives it
-/// (master's `-ENOIOCTLCMD` is `ENOTTY`).
+/// `PAGEMAP_SCAN`, and `ENOTTY` for any other, as since Linux's
+/// bfc1d9724c78 (7.0 gives `EINVAL`).
 pub(crate) fn ioctl(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -50,7 +52,7 @@ pub(crate) fn ioctl(
     Some(if cmd as u32 == PAGEMAP_SCAN {
         scan_pages(c, pagemap.memory(), arg)
     } else {
-        Err(Errno::EINVAL)
+        Err(Errno::ENOTTY)
     })
 }
 
@@ -62,18 +64,20 @@ fn access_ok(addr: u64, size: u64) -> bool {
 
 /// `do_pagemap_scan` of the `struct pm_scan_arg` at `arg` on `memory`.
 ///
-/// The request must be readable (`EFAULT`), of its size (`EINVAL`), with
-/// known flags and categories (`EINVAL`, also master's `PAGE_IS_ACCESSED`),
+/// The space must still be there (`ESRCH`, since Linux's 4fb975471717), and
+/// the request readable (`EFAULT`), of its size (`EINVAL`), with
+/// known flags and categories (`EINVAL`),
 /// from a page boundary (`EINVAL`) over a range of
 /// user space (`EFAULT`), with a buffer if it has a length (`EINVAL`), in
 /// user space (`EFAULT`) (`pagemap_scan_get_args`). Then walks run from the
 /// start until one ends the range, fails, or stops for want of room with
 /// room left in the buffer and pages left to report; each writes its
 /// regions to the buffer (`EFAULT`). It gives the number of regions, and
-/// writes where it stopped, or the end, to `walk_end` (`EFAULT`). A space
-/// that is gone has no pages, as Linux 7.0 walks it with no `mmget`
-/// (master's `mmget_not_zero` makes it `ESRCH`).
+/// writes where it stopped, or the end, to `walk_end` (`EFAULT`).
 fn scan_pages(c: &Context<'_>, memory: &MemoryView, arg: u64) -> Result<u64, Errno> {
+    if memory.mappings().is_none() {
+        return Err(ESRCH);
+    }
     let mut bytes = [0; ARG_SIZE as usize];
     c.mem
         .read(GuestAddr(arg), &mut bytes)

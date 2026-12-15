@@ -67,12 +67,13 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// there or not; `einval_in_file` says that an `EINVAL` came from the
 /// file's operation. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
-/// such operation or a bad position (`EINVAL`), or a buffer outside user
+/// such operation or a bad position (`EINVAL`, and `EOVERFLOW` for a count
+/// past the last byte of a file of unsigned offsets), or a buffer outside user
 /// memory (`EFAULT`, `access_ok`: any other is the copy's, in the file's
 /// operation, so it counts); in `pread64` and `pwrite64` also a file with no
-/// position (`ESPIPE`); in `preadv` and `pwritev` (and `preadv2`'s and
-/// `pwritev2`'s other than at -1) only a negative position, as `do_preadv`
-/// counts even a bad descriptor; `readv` and `writev` always count.
+/// position (`ESPIPE`); `readv`, `writev`, `preadv` and `pwritev` (and
+/// `preadv2` and `pwritev2`) always count, even a bad descriptor, and since
+/// Linux's 697f252a941c a negative position too, which 7.0 does not count.
 /// `splice`, `tee`, `vmsplice`, sockets' `recv` and `send` families and
 /// `io_uring` count nothing, as on Linux.
 pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Option<Io> {
@@ -90,9 +91,8 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Op
     // operation, which counts.
     let outside = crate::sockets::access_ok_u64(a[1], a[2]).is_err();
     let before_file = |early: &[Errno]| refused(early) || outside && error == Some(Errno::EFAULT);
-    let plain = [Errno::EBADF, Errno::EINVAL];
-    let positioned = [Errno::EBADF, Errno::EINVAL, Errno::ESPIPE];
-    let position = a[3] as i64;
+    let plain = [Errno::EBADF, Errno::EINVAL, Errno::EOVERFLOW];
+    let positioned = [Errno::EBADF, Errno::EINVAL, Errno::EOVERFLOW, Errno::ESPIPE];
     let read = |counts: bool| {
         counts.then_some(Io {
             rchar: moved,
@@ -120,12 +120,8 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Op
         1 => write(!before_file(&plain)),
         17 => read(!before_file(&positioned)),
         18 => write(!before_file(&positioned)),
-        19 => read(true),
-        20 => write(true),
-        295 => read(position >= 0),
-        296 => write(position >= 0),
-        327 => read(position >= -1),
-        328 => write(position >= -1),
+        19 | 295 | 327 => read(true),
+        20 | 296 | 328 => write(true),
         // `do_sendfile` counts once it has the files and their positions.
         40 => both(!refused(&[
             Errno::EBADF,
@@ -260,9 +256,15 @@ mod tests {
         // readv counts a bad descriptor; preadv one without a position.
         assert!(counted(19, [0; 6], failed(Errno::EBADF), false).is_some());
         assert!(counted(295, [0; 6], failed(Errno::ESPIPE), false).is_some());
+        // A negative position counts there, as since Linux's 697f252a941c, and
+        // not in pread64, nor a count past the last byte.
         let negative = [0, 0, 0, (-2_i64) as u64, 0, 0];
-        assert_eq!(counted(295, negative, failed(Errno::EINVAL), false), None);
-        assert_eq!(counted(327, negative, failed(Errno::EINVAL), false), None);
+        for n in [295, 296, 327, 328] {
+            assert!(counted(n, negative, failed(Errno::EINVAL), false).is_some());
+        }
+        assert_eq!(counted(17, negative, failed(Errno::EINVAL), false), None);
+        assert_eq!(counted(0, [0; 6], failed(Errno::EOVERFLOW), false), None);
+        assert_eq!(counted(17, negative, failed(Errno::EOVERFLOW), false), None);
         let current = [0, 0, 0, u64::MAX, 0, 0];
         assert!(counted(327, current, 3, false).is_some());
         // copy_file_range of nothing returns before it counts.

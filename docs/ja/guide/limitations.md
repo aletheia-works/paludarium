@@ -102,22 +102,23 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `EINVAL`、`MFD_HUGETLB` は `ENODEV` で、それのない CPU と同じです。差分テストはこれを
   比べません。`userfaultfd` はこのマッピングを登録せず、`maps` でのデバイスは anonymous の
   ものが 0、セグメントのものが 00:01 です。
-- **`/proc/<pid>/mem` の `i64::MAX` を超える位置**：`pread64` と `pwrite64` は、
-  Linux v7.0 の `ksys_pread64` と `ksys_pwrite64` がどのファイルでもするのと同じく、
-  これを拒みます（`EINVAL`）。Linux master は符号なしの位置のファイル
-  （`FOP_UNSIGNED_OFFSET`）では受け付けます。ランナーのカーネルに master の変更が入るまで、
-  v7.0 に従います。
+- **`/proc/<pid>/mem` の `i64::MAX` を超える位置**：`pread64`、`pwrite64`、
+  `preadv`、`pwritev` は、Linux master（697f252a941c から）が符号なしの位置のファイル
+  （`FOP_UNSIGNED_OFFSET`）でするのと同じく、これを受け付けます。CI のランナーの
+  Linux 7.0 は、ディスクリプタを調べる前に、どのファイルでもこれを拒みます（`EINVAL`。
+  ここと master では不正なディスクリプタの `EBADF` が先です）。また、そうした `preadv` と
+  `pwritev` を `/proc/<pid>/io` で数えません。差分テストはこれを比べず、単体テストで
+  確かめています。
 - **遅い失敗での `socketpair` の配列**：Linux v7.0 の `__sys_socketpair` と同じく、
   ソケットを作る前に番号を書きます。なので、ソケットのないファミリーやプロトコル、種類や、
   ソケットのペアのないファミリーでも配列には番号が残り、書けない配列はそれらより先に
   `EFAULT` です。Linux master（その 65734bbe4a9f から）は、2 つのソケットができてから
   番号を書きます。差分テストが比べる v7.0 に、ランナーのカーネルに master の変更が入るまで
   従います。
-- **`statx` の `stx_attributes_mask` の `STATX_ATTR_VERITY`**：Linux master の
-  `vfs_getattr_nosec`（f9e450420da2 から）はどのファイルもこれを知っているとし、Linux 7.0
-  では fs-verity のあるファイルシステムだけがそうします。ここに fs-verity のファイルは
-  なく、差分テストが比べる v7.0 に従います。ランナーのカーネルに master の変更が入るまで
-  このままです。
+- **`statx` の `stx_attributes_mask` の `STATX_ATTR_VERITY`**：Linux master
+  （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
+  fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
+  マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
@@ -131,11 +132,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フレームを見せる `CAP_SYS_ADMIN` のある読み手にも 0 です。ユーザー空間は 4 段のページ
   テーブルと同じく 2^47 バイトで終わります。
 - **`PAGEMAP_SCAN` の一部**：
-  - CI のランナーの Linux 7.0 とその stable の修正に従い、master のあとの変更には
-    従いません。master は、書き込み保護に登録された VMA の中でだけページを書き込まれた
-    （`PAGE_IS_WRITTEN`）とし、`PAGE_IS_ACCESSED` を受け付け、知らない ioctl は
-    `ENOTTY`、アドレス空間がなくなったあとのスキャンは `ESRCH` です。
-  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。
+  - Linux master に従うので、CI のランナーの Linux 7.0 とは違います。7.0 は、どの VMA の
+    ページも書き込まれた（`PAGE_IS_WRITTEN`）とし（338964881982 まで）、
+    `PAGE_IS_ACCESSED` を拒み（`EINVAL`。同じコミットまで）、知らない ioctl に `EINVAL` を
+    返し（bfc1d9724c78 まで）、アドレス空間がなくなったあとはページを見つけません
+    （4fb975471717 まで）。差分テストはこれらを比べず、単体テストで確かめています。
+  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。`userfaultfd` に読み書きの
+    保護（master の `UFFDIO_REGISTER_MODE_RWP`）はないので、`PAGE_IS_ACCESSED` のページも
+    ありません。
   - ガードやポイズンのマーカーのページを保護しても、書き込まれたままです。Linux は
     マーカーの uffd-wp ビットを立てます。
   - 2 MiB の区画は、そのページのどれかにエントリーかマーカーがあるあいだページ

@@ -1141,9 +1141,12 @@ pub mod scan {
     pub const SOFT_DIRTY: u64 = 1 << 7;
     /// A guard region's page.
     pub const GUARD: u64 = 1 << 8;
-    /// Every category a request may name (Linux 7.0's
-    /// `PM_SCAN_CATEGORIES`).
-    pub const ALL: u64 = (1 << 9) - 1;
+    /// The page was accessed in a VMA registered for read-write protection
+    /// (`UFFDIO_REGISTER_MODE_RWP`), which there are none of, so no page has
+    /// it.
+    pub const ACCESSED: u64 = 1 << 9;
+    /// Every category a request may name (Linux's `PM_SCAN_CATEGORIES`).
+    pub const ALL: u64 = (1 << 10) - 1;
 }
 
 /// A `PAGEMAP_SCAN` request as Linux's `do_pagemap_scan` keeps it through
@@ -4440,20 +4443,22 @@ impl AddressSpaceData {
         }
         (entry, false)
     }
-    /// The categories of the page at `page`, as the CI runners' Linux 7.0
-    /// `pagemap_page_category` gives them (with the stable fix 07b4377bdbe7),
-    /// its VMA's aside: an empty entry is written, in any VMA; a present
-    /// page and a marker are written unless write-protected, a present page
+    /// The categories of the page at `page`, as Linux master's
+    /// `pagemap_page_category` gives them, its VMA's aside: in a VMA
+    /// registered for write protection (`wp`) an empty entry is written, and
+    /// so are a present page and a marker unless write-protected (only there
+    /// since Linux's 338964881982; in any VMA before); a present page
     /// is a file's as [`Self::pagemap`] says, and a guard marker is a
     /// guard's.
-    fn scan_category(&self, directory: &Directory, page: u64) -> u64 {
+    fn scan_category(&self, directory: &Directory, page: u64, wp: bool) -> u64 {
+        let written = if wp { scan::WRITTEN } else { 0 };
         let (entry, zero) = self.pagemap_entry(directory, page);
         let mut categories = 0;
         if entry & (pagemap::PRESENT | pagemap::SWAP) == 0 {
-            return scan::WRITTEN;
+            return written;
         }
         if entry & pagemap::UFFD_WP == 0 {
-            categories |= scan::WRITTEN;
+            categories |= written;
         }
         if entry & pagemap::SOFT_DIRTY != 0 {
             categories |= scan::SOFT_DIRTY;
@@ -4573,7 +4578,7 @@ impl AddressSpaceData {
                         page = next_page;
                         continue;
                     }
-                    let categories = vma | self.scan_category(&directory, page);
+                    let categories = vma | self.scan_category(&directory, page, wp);
                     if scan.matches(categories) {
                         let mut next = next_page;
                         let result = output.output(scan, categories, page, &mut next);

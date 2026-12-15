@@ -118,11 +118,14 @@ still follow 7.0 and are moving to master
   them; the differential tests do not compare them. `userfaultfd` does not
   register such a mapping, and the device in `maps` of an anonymous one is
   0, and of a segment's 00:01.
-- **`/proc/<pid>/mem`'s offsets past `i64::MAX`**: `pread64` and
-  `pwrite64` refuse them (`EINVAL`), as Linux v7.0's `ksys_pread64` and
-  `ksys_pwrite64` do for every file, where Linux master takes them for a
-  file of unsigned offsets (`FOP_UNSIGNED_OFFSET`). This follows v7.0
-  until the runners' kernel has master's change.
+- **`/proc/<pid>/mem`'s offsets past `i64::MAX`**: `pread64`, `pwrite64`,
+  `preadv` and `pwritev` take them, as Linux master does (since its
+  697f252a941c) for a file of unsigned offsets (`FOP_UNSIGNED_OFFSET`).
+  Linux 7.0, on the CI runners, refuses them for every file (`EINVAL`),
+  before it looks the descriptor up (here and in master a bad one is
+  `EBADF` first), and does not count such a `preadv` or `pwritev` in
+  `/proc/<pid>/io`. The differential tests do not compare this; unit tests
+  cover it.
 - **`socketpair`'s array on a late failure**: the numbers are stored
   before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
   a family, protocol or type with no sockets, or one with no socket pairs,
@@ -131,12 +134,11 @@ still follow 7.0 and are moving to master
   only once both sockets are made. This follows v7.0, which the
   differential tests compare, until the runners' kernel has master's
   change.
-- **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: Linux
-  master's `vfs_getattr_nosec` says every file knows it (since its
-  f9e450420da2), where Linux 7.0's says it only for a file system with
-  fs-verity. No file here has fs-verity, and the mask follows v7.0, which
-  the differential tests compare, until the runners' kernel has master's
-  change.
+- **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: every file
+  has it, as in Linux master (since its f9e450420da2), where Linux 7.0, on
+  the CI runners, says it only for a file system with fs-verity. The
+  differential test compares `stx_attributes` only; a unit test covers the
+  mask. No file here has fs-verity.
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
@@ -153,12 +155,15 @@ still follow 7.0 and are moving to master
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
-  - It follows the CI runners' Linux 7.0 with its stable fixes, not
-    master's later changes: master calls a page written
-    (`PAGE_IS_WRITTEN`) only in a VMA registered for write protection,
-    takes `PAGE_IS_ACCESSED`, gives `ENOTTY` for an unknown ioctl and
-    `ESRCH` for a scan once the address space is gone.
-  - No page is `PAGE_IS_HUGE`, as there are no huge pages.
+  - It follows Linux master, from which the CI runners' Linux 7.0 differs:
+    7.0 calls a page written (`PAGE_IS_WRITTEN`) in any VMA (until
+    338964881982), refuses `PAGE_IS_ACCESSED` (`EINVAL`, until the same),
+    gives `EINVAL` for an unknown ioctl (until bfc1d9724c78), and finds no
+    pages once the address space is gone (until 4fb975471717). The
+    differential tests do not compare these; unit tests cover them.
+  - No page is `PAGE_IS_HUGE`, as there are no huge pages, nor
+    `PAGE_IS_ACCESSED`, as `userfaultfd` has no read-write protection
+    (master's `UFFDIO_REGISTER_MODE_RWP`).
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
   - A 2 MiB block has a page table while one of its pages has an entry or

@@ -288,9 +288,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   mountinfo の ID は 21 から始まり、Linux の内部のマウントも mountinfo に出ません。
   `AT_EMPTY_PATH` はディスクリプタを、`AT_FDCWD` なら作業ディレクトリを指し、Linux 6.11
   からと同じく、それとともに渡した空ポインタのパスも同じ扱いです。
-  `stx_attributes_mask` には、Linux 7.0 がどのファイルにも知っているとする属性
-  （`STATX_ATTR_AUTOMOUNT`、`STATX_ATTR_MOUNT_ROOT`、`STATX_ATTR_DAX`。ここでは最初と
-  最後を持つファイルはありません）が入ります。tmpfs と devtmpfs のファイル（シンボリック
+  `stx_attributes_mask` には、Linux master がどのファイルにも知っているとする属性
+  （`STATX_ATTR_AUTOMOUNT`、`STATX_ATTR_MOUNT_ROOT`、`STATX_ATTR_VERITY`、
+  `STATX_ATTR_DAX`。ここでファイルが持つのは 2 番目だけです。Linux 7.0 は
+  `STATX_ATTR_VERITY` を入れません。制限事項を参照）が入ります。tmpfs と devtmpfs のファイル（シンボリック
   リンク・特殊ファイル・memfd も）は、`shmem_getattr` と同じく `STATX_ATTR_IMMUTABLE`、
   `STATX_ATTR_APPEND`、`STATX_ATTR_NODUMP` を加えます。`STATX_ATTR_MOUNT_ROOT` は、
   マウントのルートなら、どのパス（`.`、`..`、途中のリンク、そのディスクリプタ）で指しても
@@ -4887,8 +4888,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `sendfile` と `copy_file_range` は両方、ホストの stdout と stderr への書き込みも）が
   動かしたバイト数、`syscr` と `syscw` はその呼び出しの数です。Linux の `vfs_read`、
   `do_readv`、`do_preadv` がそれぞれ決めるとおり、ファイル自身の読み書きで失敗した
-  呼び出しは数え、その前に断られたものは数えません（`readv` は不正なディスクリプタも
-  数え、`pread64` は位置のないファイルを数えません。`EFAULT` は、`access_ok` と同じく
+  呼び出しは数え、その前に断られたものは数えません（`readv` と `preadv` は不正な
+  ディスクリプタも、`preadv` は負の位置も数えます。`pread64` はどちらも、位置のない
+  ファイルも数えません。`EFAULT` は、`access_ok` と同じく
   ユーザーのメモリーの外のバッファーのときだけ前に断られ、ユーザーのメモリーのページで
   フォルトするコピーはファイルの読み書きの中で失敗します。inotify、fanotify、シグナルファイル、
   eventfd、timerfd の読み出しが読んだものを取ってからフォルトするコピーも同じです。eventfd が
@@ -4898,7 +4900,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、
   ELF プログラムのプログラムヘッダーとインタープリター名、インタープリターの ELF ヘッダーと
   プログラムヘッダーです。exec がそのあと失敗しても数え、最初のプログラムの分も数えます。
-  位置が `i64::MAX` を超える読み出しはその前に断られるので数えません。`read_bytes`、
+  exec の、位置が `i64::MAX` を超える読み出しはその前に断られるので数えません。`read_bytes`、
   `write_bytes`、`cancelled_write_bytes` は、ファイルがすべてメモリにある Linux と同じく
   0 です。ブロックデバイスがないからです。スレッドのファイルはそのスレッドの数を示し、
   プロセスのファイルは、Linux の `do_io_accounting` と `wait_task_zombie` と同じく、
@@ -5559,17 +5561,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   返しません。`lseek` は Linux の `mem_lseek` と同じく、始めか今の位置からどの位置にも
   動かせ、負の位置にもなります。そこからの `read` は `EINVAL` です。終わりからは
   `EINVAL` です。書き込めません（`EINVAL`。読むためだけに開いたディスクリプタでは `EBADF`）。
-  その ioctl の `PAGEMAP_SCAN` は、CI のランナーの Linux 7.0 の `do_pagemap_scan` と
-  同じく（その stable の修正も含みます）、範囲のページを種類で探します。
+  その ioctl の `PAGEMAP_SCAN` は、Linux master の `do_pagemap_scan` と同じく、範囲の
+  ページを種類で探します（Linux 7.0 との違いは制限事項を参照）。
   - 種類は `PAGE_IS_WPALLOWED`、`WRITTEN`、`FILE`、`PRESENT`、`SWAPPED`（ガード、
     ポイズン、uffd-wp のマーカー）、`PFNZERO`、`SOFT_DIRTY`、`GUARD` で、エントリーと
-    同じ状態から決まります。
+    同じ状態から決まります。`HUGE` と `ACCESSED` もありますが、そのページはありません。
     - `PAGE_IS_WPALLOWED`：VMA が `UFFD_FEATURE_WP_ASYNC` を持つ `userfaultfd` に
       書き込み保護で登録されていて、プライベートな匿名メモリでないか、
       `UFFD_FEATURE_WP_UNPOPULATED` を持ちます。
-    - `PAGE_IS_WRITTEN`：どの VMA でも、書き込み保護されていないページです。空の
-      ページと、uffd-wp のない存在するページやマーカーです。ページテーブルのない
-      範囲は、書き込み保護に登録された VMA の中でだけ書き込まれています。
+    - `PAGE_IS_WRITTEN`：書き込み保護に登録された VMA の中の、書き込み保護されて
+      いないページです。空のページ（ページテーブルのないところも）と、uffd-wp の
+      ない存在するページやマーカーです。ほかの VMA には書き込まれたページは
+      ありません。
   - ページは `category_mask`、`category_anyof_mask`、`category_inverted` で選ばれ、
     `return_mask` の種類で知らされます。同じ種類で接するページは 1 つの領域に
     まとまります。
@@ -5582,8 +5585,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - 要求は `pagemap_scan_get_args` と同じく確かめます。大きさ、フラグ、種類
     （`EINVAL`）、ページの区切りから始まること（`EINVAL`）、範囲とバッファーが
     ユーザー空間にあること（`EFAULT`）、長さがあればバッファーがあること（`EINVAL`）です。
-  - ほかの ioctl は `EINVAL` で、アドレス空間がなくなったあとのスキャンはページを
-    見つけません。
+  - ほかの ioctl は `ENOTTY` で、アドレス空間がなくなったあとのスキャンは `ESRCH`
+    です。
 
 - `/proc/<pid>/mem`（モード 0600、大きさ 0。スレッドのものも）は、Linux の `mem_rw` が
   `FOLL_FORCE` 付きの `access_remote_vm` でするのと同じく、位置が示すアドレスでタスクの
@@ -5593,8 +5596,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EIO` で、途中で止まった呼び出しはそこまでの数を返します。`lseek` は `SEEK_SET` と
   `SEEK_CUR` だけを受け付け（`EINVAL`）、位置は符号なしです（`FOP_UNSIGNED_OFFSET`）。
   `lseek` は `i64::MAX` を超えて進め、そこでの読み書きはそのアドレスのバイトを動かします。
-  `pread64` と `pwrite64` は、Linux v7.0 と同じくそのような位置を拒みます（`EINVAL`、
-  制限事項を参照）。開くとそのときのタスクのメモリを取ってそれを持ち続けるので、
+  `pread64`、`pwrite64`、`preadv`、`pwritev` も、Linux master と同じくそのような位置を
+  受け付けます（Linux 7.0 は拒みます。制限事項を参照）。最後のバイトを超える長さは
+  `EOVERFLOW` です。開くとそのときのタスクのメモリを取ってそれを持ち続けるので、
   `execve` やタスクの終わりの後は、そのメモリがなくなり何も動きません。読み手自身のメモリか、アタッチできるタスクの
   もの（`PTRACE_MODE_ATTACH` とファイルシステムの ID での `mm_access`。`EACCES`）で、
   メモリのないタスク（ゾンビ）は `ESRCH` です。これも、`pagemap` と `clear_refs` も、

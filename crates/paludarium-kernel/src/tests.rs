@@ -2407,7 +2407,7 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(getflags(&mut f, fd), 0x40);
     assert_eq!(f.ret(332, &[at, file, 0, 0x7ff, out]), 0);
     assert_eq!(f.mem.read_u64(GuestAddr(out + 8)).unwrap(), 0x40);
-    assert_eq!(f.mem.read_u64(GuestAddr(out + 56)).unwrap(), 0x0020_3070);
+    assert_eq!(f.mem.read_u64(GuestAddr(out + 56)).unwrap(), 0x0030_3070);
     // What tmpfs does not keep, and what Linux does not know.
     set_attr(&mut f, 0x20, 0, 0);
     assert_eq!(f.ret(469, &[at, file, attr, 24, 0]), eopnotsupp);
@@ -2686,12 +2686,52 @@ fn proc_mem_reads_and_writes_the_process_memory_through_the_system_calls() {
     assert_eq!(f.ret(18, &[fd, buf + 0x900, 6, buf]), 6);
     // Nothing is mapped at 16 KiB: EIO. lseek from the end: EINVAL.
     assert_eq!(f.ret(17, &[fd, buf + 0x800, 6, 0x4000]), errno(Errno::EIO));
-    // pread64 at a position past i64::MAX is EINVAL, as Linux v7.0's
-    // `ksys_pread64` refuses it for every file.
-    assert_eq!(
-        f.ret(17, &[fd, buf + 0x800, 6, 1 << 63]),
-        errno(Errno::EINVAL)
-    );
+    // pread64 and pwrite64, preadv and pwritev take a position past i64::MAX
+    // too, where nothing is mapped, as since Linux's 697f252a941c (7.0 refuses
+    // it for every file, EINVAL); a count past the last byte is EOVERFLOW.
+    let vector = DATA + 0xc80;
+    f.mem.write_u64(GuestAddr(vector), buf + 0x800).unwrap();
+    f.mem.write_u64(GuestAddr(vector + 8), 6).unwrap();
+    for n in [17, 18] {
+        assert_eq!(
+            f.ret(n, &[fd, buf + 0x800, 6, 1 << 63]),
+            errno(Errno::EIO),
+            "{n}"
+        );
+        assert_eq!(
+            f.ret(n, &[fd, buf + 0x800, 6, u64::MAX - 5]),
+            errno(Errno::EOVERFLOW),
+            "{n}"
+        );
+    }
+    for n in [295, 296] {
+        assert_eq!(
+            f.ret(n, &[fd, vector, 1, 1 << 63]),
+            errno(Errno::EIO),
+            "{n}"
+        );
+    }
+    // Another file's is EINVAL, after the descriptor is looked up (EBADF), and
+    // before a file without a position is found (ESPIPE).
+    f.mem
+        .write(GuestAddr(DATA + 0xd00), b"/dev/zero\0")
+        .unwrap();
+    let zero = f.ret(2, &[DATA + 0xd00, 2, 0]);
+    assert!((zero as i64) >= 0, "{zero:#x}");
+    assert_eq!(f.ret(22, &[DATA + 0xd10]), 0);
+    let pipe = f.mem.read_u64(GuestAddr(DATA + 0xd10)).unwrap() as u32;
+    for (n, at) in [
+        (17, buf + 0x800),
+        (18, buf + 0x800),
+        (295, vector),
+        (296, vector),
+    ] {
+        let count = if n < 100 { 6 } else { 1 };
+        let mut at_high = |fd: u64| f.ret(n, &[fd, at, count, 1 << 63]);
+        assert_eq!(at_high(99), errno(Errno::EBADF), "{n}");
+        assert_eq!(at_high(zero), errno(Errno::EINVAL), "{n}");
+        assert_eq!(at_high(u64::from(pipe)), errno(Errno::EINVAL), "{n}");
+    }
     // The file position is unsigned (FOP_UNSIGNED_OFFSET): a read there is
     // at an address with nothing there.
     assert_eq!(f.ret(8, &[fd, 1 << 63, 0]), 1 << 63);
@@ -3712,8 +3752,9 @@ fn statfs_and_the_generated_mount_table() {
 /// `/proc/mounts` is a link to `self/mounts`, as Linux's `proc_symlink`
 /// makes it: `readlink` and `lstat` give the link, and the calls that follow
 /// it give the reader's mount table.
-/// `statx` gives `stx_attributes_mask` as Linux 7.0 does for every file
-/// (`STATX_ATTR_AUTOMOUNT`, `STATX_ATTR_MOUNT_ROOT`, `STATX_ATTR_DAX`), with
+/// `statx` gives `stx_attributes_mask` as Linux master does for every file
+/// (`STATX_ATTR_AUTOMOUNT`, `STATX_ATTR_MOUNT_ROOT`, `STATX_ATTR_VERITY`,
+/// which 7.0 leaves out, and `STATX_ATTR_DAX`), with
 /// tmpfs's flags for a tmpfs or devtmpfs file, and `STATX_ATTR_MOUNT_ROOT`
 /// for a mount's root by any path, not for a link or a chroot's root.
 #[test]
@@ -3729,7 +3770,7 @@ fn statx_gives_the_known_attributes_and_the_mount_root() {
             f.mem.read_u64(GuestAddr(out + 56)).unwrap(),
         )
     };
-    let (known, tmpfs, root) = (0x0020_3000, 0x0020_3070, 0x2000);
+    let (known, tmpfs, root) = (0x0030_3000, 0x0030_3070, 0x2000);
     assert_eq!(statx(&mut f, b"/proc\0", 0), (root, known));
     assert_eq!(statx(&mut f, b"/proc/self/..\0", 0), (root, known));
     assert_eq!(statx(&mut f, b"/proc/self\0", 0), (0, known));

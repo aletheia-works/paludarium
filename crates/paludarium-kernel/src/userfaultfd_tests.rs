@@ -1166,28 +1166,18 @@ fn pagemap_scan_checks_its_request_and_reports_regions() {
         f.scan(pm, 0, IS_PRESENT, IS_PRESENT | IS_GUARD),
         (1, end, vec![AREA, AREA + PAGE, IS_PRESENT])
     );
-    // Outside a VMA registered for write protection too, a page that is
-    // not write-protected is written, an empty one as well (Linux 7.0 with
-    // the stable fix 07b4377bdbe7).
+    // Outside a VMA registered for write protection no page is written, as
+    // since Linux's 338964881982; in 7.0 each of these is.
     assert_eq!(
         f.scan(pm, 0, IS_WRITTEN, IS_WRITTEN | IS_PRESENT),
-        (
-            2,
-            end,
-            vec![
-                AREA,
-                AREA + PAGE,
-                IS_WRITTEN | IS_PRESENT,
-                AREA + PAGE,
-                end,
-                IS_WRITTEN
-            ]
-        )
+        (0, end, vec![])
     );
     let einval = errno(Errno::EINVAL);
     assert_eq!(f.scan(pm, 4, 0, 0).0, einval);
-    // Linux 7.0 does not take master's `PAGE_IS_ACCESSED`.
-    assert_eq!(f.scan(pm, 0, IS_ACCESSED, 0).0, einval);
+    // `PAGE_IS_ACCESSED` is a category, which 7.0 does not know, that no
+    // page has; the next bit is none.
+    assert_eq!(f.scan(pm, 0, IS_ACCESSED, 0), (0, end, vec![]));
+    assert_eq!(f.scan(pm, 0, IS_ACCESSED << 1, 0).0, einval);
     let base = [96, 0, AREA, end, 0, VEC, 4, 0, 0, 0, 0, 0];
     let with = |i: usize, value: u64| {
         let mut words = base;
@@ -1204,10 +1194,12 @@ fn pagemap_scan_checks_its_request_and_reports_regions() {
             .0,
         efault
     );
-    // As in Linux 7.0, any other request is `EINVAL`.
-    assert_eq!(f.ioctl(pm, PAGEMAP_SCAN + 1, &base).0, einval);
-    // A pagemap of a space that is gone finds no pages, and the walk ends
-    // at the end, as Linux 7.0 walks it with no `mmget`.
+    // Any other request is `ENOTTY`, as since Linux's bfc1d9724c78 (7.0:
+    // `EINVAL`).
+    assert_eq!(f.ioctl(pm, PAGEMAP_SCAN + 1, &base).0, errno(Errno::ENOTTY));
+    // A pagemap of a space that is gone is `ESRCH` before the request is
+    // read, and `walk_end` stays, as since Linux's 4fb975471717 (7.0 finds no
+    // pages).
     let gone = AddressSpace::new();
     let file = Arc::new(crate::proc::PagemapFile::open(
         gone.view(),
@@ -1218,8 +1210,9 @@ fn pagemap_scan_checks_its_request_and_reports_regions() {
     let fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
     assert_eq!(
         f.ioctl(fd, PAGEMAP_SCAN, &base),
-        (0, vec![96, 0, AREA, end, end, VEC, 4, 0, 0, 0, 0, 0])
+        (errno(Errno(3)), base.to_vec())
     );
+    assert_eq!(f.ret(16, &[fd, PAGEMAP_SCAN, 8]), errno(Errno(3)));
 
     // With WP_ASYNC, the written pages, which it can protect.
     let ufd = f.ready(NONBLOCK, WP_ASYNC | WP_UNPOPULATED);

@@ -1932,42 +1932,14 @@ static int case_scan(void) {
     return 0;
 }
 
-/* Where Linux 7.0 and master differ: which pages are written outside a VMA
-   registered for write protection and in one without WP_UNPOPULATED,
-   PAGE_IS_ACCESSED, an unknown ioctl, and a scan once the address space is
-   gone. */
+/* Which pages are written in a VMA registered for write protection without
+   WP_UNPOPULATED. Outside one, and for PAGE_IS_ACCESSED, an unknown ioctl and
+   an address space that is gone, Linux master differs from 7.0: unit tests
+   have those. */
 static int case_scan_written(void) {
     int pm = open("/proc/self/pagemap", O_RDONLY);
     struct page_region vec[8];
     const uint64_t kinds = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN | PAGE_IS_PRESENT;
-    char *a = anon(3 * PAGE);
-    a[0] = 'a';
-    volatile char c = a[PAGE];
-    (void)c;
-    struct pm_scan_arg r = scan_arg(a, 3 * PAGE, vec, 8);
-    r.category_anyof_mask = kinds;
-    r.return_mask = kinds;
-    scan_show("unregistered", pm, a, &r);
-    printf("unknown ioctl: %s\n", err(ioctl(pm, _IO('f', 0x20), 0)));
-    r.return_mask = 1 << 9;
-    scan_show("accessed", pm, a, &r);
-
-    pid_t child = fork();
-    if (child == 0) {
-        pause();
-        _exit(0);
-    }
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%d/pagemap", child);
-    int gone = open(path, O_RDONLY);
-    kill(child, SIGKILL);
-    waitpid(child, NULL, 0);
-    r = scan_arg(a, 3 * PAGE, vec, 8);
-    r.category_anyof_mask = kinds;
-    r.return_mask = kinds;
-    scan_show("gone", gone, a, &r);
-    close(gone);
-
     int fd = ready(O_NONBLOCK, UFFD_FEATURE_WP_ASYNC);
     if (fd < 0)
         return 0;
@@ -1975,7 +1947,7 @@ static int case_scan_written(void) {
     w[0] = 'w';
     printf("register: %s\n", err(reg(fd, w, 3 * PAGE, UFFDIO_REGISTER_MODE_WP, NULL)));
     printf("protect: %s\n", err(protect(fd, w, 3 * PAGE, UFFDIO_WRITEPROTECT_MODE_WP)));
-    r = scan_arg(w, 3 * PAGE, vec, 8);
+    struct pm_scan_arg r = scan_arg(w, 3 * PAGE, vec, 8);
     r.category_anyof_mask = kinds;
     r.return_mask = kinds;
     scan_show("empty", pm, w, &r);

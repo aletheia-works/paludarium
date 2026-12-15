@@ -3873,24 +3873,22 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// The file a positioned read or write uses, checked in Linux's order: a
-/// negative offset (EINVAL), the descriptor (EBADF), a file without a
-/// position such as a pipe or socket (ESPIPE), then the access mode (EBADF).
+/// The file a positioned read or write uses, checked in the order of Linux's
+/// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
+/// (EBADF), a position past `i64::MAX`, a negative one, for a file other than
+/// one of unsigned offsets (EINVAL), a file without a position such as a pipe
+/// or socket (ESPIPE), then the access mode (EBADF). Linux 7.0 refuses the
+/// negative position first, for every file.
 fn positioned(
     c: &Context<'_>,
     fd: u64,
     offset: u64,
     write: bool,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
-    // A position past `i64::MAX` is a negative one, `EINVAL` before the
-    // descriptor is looked at, as Linux v7.0's `ksys_pread64` and
-    // `ksys_pwrite64` refuse it for every file. Linux master takes it for a
-    // file of unsigned offsets (`/proc/<pid>/mem`); this follows v7.0 until
-    // the CI runners' kernel has that change.
-    if (offset as i64) < 0 {
+    let file = c.files.descriptor(fd)?.file;
+    if (offset as i64) < 0 && !unsigned_offsets(&file) {
         return Err(Errno::EINVAL);
     }
-    let file = c.files.descriptor(fd)?.file;
     file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
     // A signalfd and an inotify instance seek (Linux's `noop_llseek`) but
     // are not opened with FMODE_PREAD or FMODE_PWRITE.
@@ -6050,13 +6048,11 @@ const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 const STATX_ATTR_FLAGS: u32 = 0x10 | 0x20 | 0x40;
 /// `STATX_ATTR_MOUNT_ROOT`: the file is the root of its mount.
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
-/// The attributes every `statx` says it knows, set or not: those of Linux
-/// 7.0's `vfs_getattr_nosec` (`STATX_ATTR_AUTOMOUNT` and `STATX_ATTR_DAX`,
-/// which no file here has) and `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
-/// Linux master's also has `STATX_ATTR_VERITY` (0x100000, since its
-/// f9e450420da2); this keeps the CI kernel's, which the differential tests
-/// compare.
-const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0020_0000;
+/// The attributes every `statx` says it knows, set or not: those of
+/// Linux's `vfs_getattr_nosec` (`STATX_ATTR_AUTOMOUNT`, `STATX_ATTR_DAX` and,
+/// since its f9e450420da2, `STATX_ATTR_VERITY`, which no file here has) and
+/// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
+const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
 /// `statx(dirfd, path, flags, mask, buffer)`, with the checks of Linux's
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.

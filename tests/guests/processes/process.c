@@ -8225,7 +8225,6 @@ static int proc_mem_case(void) {
     char *gone = mmap(NULL, (size_t)page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     munmap(gone, (size_t)page);
     printf("unmapped read: %ld\n", pm_errno(pread(fd, buf, 8, (off_t)(uintptr_t)gone)));
-    printf("high read: %ld\n", pm_errno(syscall(SYS_pread64, fd, buf, 8, (long)(1UL << 63))));
     long end = pm_errno(lseek(fd, 0, SEEK_END));
     int set = lseek(fd, (off_t)(uintptr_t)word, SEEK_SET) == (off_t)(uintptr_t)word;
     printf("lseek end: %ld set: %d\n", end, set);
@@ -24440,18 +24439,17 @@ static int proc_links_case(const char *self) {
     if (fb >= 0) close(fb);
     return 0;
 }
-/* statx's stx_attributes and stx_attributes_mask, as vfs_getattr_nosec,
-   shmem_getattr and vfs_statx_path give them: the mask every file has
-   (STATX_ATTR_AUTOMOUNT, STATX_ATTR_MOUNT_ROOT and STATX_ATTR_DAX), tmpfs's
-   and devtmpfs's flags besides, and STATX_ATTR_MOUNT_ROOT on a mount's root
-   however its path names it, never on a link or a descriptor of an internal
-   mount. */
+/* statx's stx_attributes, as vfs_getattr_nosec, shmem_getattr and
+   vfs_statx_path give them: STATX_ATTR_MOUNT_ROOT on a mount's root however
+   its path names it, never on a link or a descriptor of an internal mount.
+   stx_attributes_mask is not printed: Linux master's has STATX_ATTR_VERITY
+   for every file and 7.0's does not, so a unit test has it. */
 static void statx_attributes_show(const char *name, int dir, const char *path, int flags) {
     struct statx sx;
     memset(&sx, 0, sizeof sx);
     int r = (int)syscall(SYS_statx, dir, path, flags, 0x7ff, &sx);
-    printf("%s r=%d attributes=%#llx mask=%#llx\n", name, r < 0 ? -errno : r,
-           (unsigned long long)sx.stx_attributes, (unsigned long long)sx.stx_attributes_mask);
+    printf("%s r=%d attributes=%#llx\n", name, r < 0 ? -errno : r,
+           (unsigned long long)sx.stx_attributes);
 }
 static int statx_attributes_case(void) {
     const char *paths[] = {"/proc", "/proc/self", "/proc/self/status", "/proc/self/task",
@@ -52239,9 +52237,6 @@ int main(int argc, char **argv) {
         result("pwritev-bytes", !memcmp(buf, "12345fXY", 8));
         errno = 0;
         result("negative", pread(fd, buf, 1, -1));
-        result("errno", errno);
-        errno = 0;
-        result("negative-bad-fd", pread(99, buf, 1, -1));
         result("errno", errno);
         errno = 0;
         result("bad-fd", pread(99, buf, 1, 0));

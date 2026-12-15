@@ -1,5 +1,5 @@
 //! A network namespace's counters of `/proc/net/snmp` and `snmp6` (Linux's
-//! `net->mib`), and those files as Linux v7.0 prints them
+//! `net->mib`), and those files as Linux master prints them
 //! (`net/ipv4/proc.c`'s `snmp_seq_show`, `net/ipv6/proc.c`'s
 //! `snmp6_seq_show`). Only these count: the UDP datagrams its sockets send,
 //! take in and read, each in the counters of its own IP version, their TCP
@@ -308,15 +308,13 @@ pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8, established: u6
         };
         let _ = write!(text, " {count}");
     }
-    for (prefix, counts) in [("Udp", mib.udp_counts(false)), ("UdpLite", [0; 9])] {
-        let _ = write!(text, "\n{prefix}:");
-        for name in UDP {
-            let _ = write!(text, " {name}");
-        }
-        let _ = write!(text, "\n{prefix}:");
-        for count in counts {
-            let _ = write!(text, " {count}");
-        }
+    text.push_str("\nUdp:");
+    for name in UDP {
+        let _ = write!(text, " {name}");
+    }
+    text.push_str("\nUdp:");
+    for count in mib.udp_counts(false) {
+        let _ = write!(text, " {count}");
     }
     text.push('\n');
     text
@@ -420,10 +418,6 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
     }
     for (name, count) in UDP.iter().zip(mib.udp_counts(true)) {
         line(&format!("Udp6{name}"), count);
-    }
-    // `snmp6_udplite6_list` has no `IgnoredMulti`.
-    for name in UDP.iter().filter(|name| **name != "IgnoredMulti") {
-        line(&format!("UdpLite6{name}"), 0);
     }
     text
 }

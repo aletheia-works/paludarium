@@ -200,11 +200,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **`/proc/net` の一部**：あるのは `anycast6`、`arp`、`dev`、`dev_mcast`、`if_inet6`、`igmp`、`igmp6`、
   `ipv6_route`、`mcfilter`、`mcfilter6`、`protocols`、`route`、`snmp`、`snmp6`、`sockstat`、`sockstat6` と、
   ソケットのファイル（[機能](./features) を参照）だけです。`netstat` などは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
-  ものを数えます。TCP の `orphan` と `mem`、UDP の `mem`、`UDPLITE`、`RAW`、`FRAG` の行と、`sockstat6` のそれらは 0 です。
-  ここには、終わる途中で孤立するソケットも、プロトコルのメモリを使うソケットも、raw や UDP-Lite のソケットもなく、
-  組み立てを待つフラグメントもありません。Linux master には `UDPLITE` の行がありませんが、差分テストが比べる v7.0 に従います。
+  ものを数えます。TCP の `orphan` と `mem`、UDP の `mem`、`RAW`、`FRAG` の行と、`sockstat6` のそれらは 0 です。
+  ここには、終わる途中で孤立するソケットも、プロトコルのメモリを使うソケットも、raw のソケットもなく、
+  組み立てを待つフラグメントもありません。
   `protocols` に並ぶのは、ここで作るソケットのプロトコルだけで、Linux が登録する順です。ほかのもの（raw、ping、packet、
-  UDP-Lite、モジュールのもの）はありません。`size` と `maxhdr` は、ホストのカーネルによらず、CI のランナー向けに
+  モジュールのもの）はありません。`size` と `maxhdr` は、ホストのカーネルによらず、CI のランナー向けに
   ビルドした x86-64 の Linux v7.0 のもの（Ubuntu の 7.0.0-1020-azure と 7.0.0-1018-aws で同じ）です。プロトコルのメモリを使うソケットがないので、TCP と UDP の `memory`
   は 0 で、TCP がメモリ不足になることもありません。`module` は、MCTP を組み込んでいる
   そのランナーと同じく、すべて `kernel` です。Linux では、ペアの AF_UNIX ソケットは、もう一方の端も閉じるまで
@@ -212,7 +212,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）、Linux master にはもうない `UdpLite` と `UdpLite6` の行がそうです。
+  メモリーが足りなくなったりすることもないため）がそうです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスの先で
   何も答えない SYN は最初の 1 つだけを数え、送り直したものも、届いたことも数えません。
@@ -221,7 +221,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   待った時間が 3 秒に満たない SYN ごとに host unreachable を 1 つ数えます。Linux では、ちょうどそのときに送り直した SYN の分も
   数えることがあります。ソケットを閉じた後は数えません。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
-  `/proc/net/udplite` もありませんが、Linux v7.0 にはどちらもあります。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
+  `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には
+  どれもあります。差分テストは 7.0 で動くのでそれらの行を除き、単体テストで確かめます。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
   デバイスのグループが対応づくアドレスだけで、グローバルなものはありません。Linux master にある、
   そのアドレスの `RTM_GETMULTICAST` のダンプ（`AF_PACKET`）にも対応していません。ネットワークのないセッションのファイルには、
   デバイスもインターネットのソケットもありません。ソケットのカーネル内のアドレスは 0、参照の数は

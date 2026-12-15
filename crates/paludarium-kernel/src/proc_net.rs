@@ -826,14 +826,14 @@ fn unix(source: &Source) -> Vec<u8> {
     }
     out
 }
-/// `sockstat`, as Linux v7.0's `sockstat_seq_show` prints it, or
+/// `sockstat`, as Linux master's `sockstat_seq_show` prints it, or
 /// `sockstat6` (`v6`), as its `sockstat6_seq_show` does: the namespace's
 /// sockets, those of TCP and UDP in its tables, and its connections held in
 /// `TIME_WAIT`, of both versions. Linux counts TCP's sockets (`alloc`) of
 /// the whole machine, and here those of the namespace. No socket here is
 /// orphaned while it finishes, takes memory of its protocol's (`mem`),
-/// is raw or of UDP-Lite, and no fragments wait to be put together, so
-/// those are 0. Linux master has no UDP-Lite and no lines of it.
+/// or is raw, and no fragments wait to be put together, so those are 0. The
+/// lines of UDP-Lite, which 7.0 still has, are gone with it.
 fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
     const TCP_TIME_WAIT: u8 = 6;
     let entries = source
@@ -853,7 +853,7 @@ fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
     let (tcp, udp) = (inuse(false), inuse(true));
     if v6 {
         return format!(
-            "TCP6: inuse {tcp}\nUDP6: inuse {udp}\nUDPLITE6: inuse 0\nRAW6: inuse 0\n\
+            "TCP6: inuse {tcp}\nUDP6: inuse {udp}\nRAW6: inuse 0\n\
              FRAG6: inuse 0 memory 0\n"
         );
     }
@@ -871,7 +871,7 @@ fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
         .map_or(0, |names| names.sockets().len());
     format!(
         "sockets: used {}\nTCP: inuse {tcp} orphan 0 tw {waiting} alloc {allocated} mem 0\n\
-         UDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+         UDP: inuse {udp} mem 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
         others + unix
     )
 }
@@ -893,7 +893,7 @@ struct Protocol {
 }
 /// The protocols of the sockets made here, newest first, as
 /// `proto_register` adds them to Linux's list; the others it has (raw,
-/// ping, packet, UDP-Lite, those of modules) are not.
+/// ping, packet, those of modules) are not.
 const PROTOCOLS: [Protocol; 8] = [
     Protocol {
         name: "UDPv6",
@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn snmp_shows_the_namespace_s_counters_as_linux_v7_0_does() {
+    fn snmp_shows_the_namespace_s_counters_as_linux_master_does() {
         use crate::snmp::Udp;
         let network = Network::isolated(crate::users::first());
         network.mib.udp(false, Udp::OutDatagrams);
@@ -1121,7 +1121,7 @@ mod tests {
         network.mib.udp(true, Udp::IgnoredMulti);
         let snmp = text(File::Snmp, network);
         let lines: Vec<&str> = snmp.lines().collect();
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 8);
         assert_eq!(
             lines[0],
             "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams \
@@ -1150,8 +1150,6 @@ mod tests {
                    InCsumErrors IgnoredMulti MemErrors";
         assert_eq!(lines[6], format!("Udp: {udp}"));
         assert_eq!(lines[7], "Udp: 0 1 0 2 0 0 0 0 0");
-        assert_eq!(lines[8], format!("UdpLite: {udp}"));
-        assert_eq!(lines[9], "UdpLite: 0 0 0 0 0 0 0 0 0");
         assert!(snmp.ends_with('\n'));
 
         let network = Network::isolated(crate::users::first());
@@ -1159,9 +1157,8 @@ mod tests {
         network.mib.udp(true, Udp::IgnoredMulti);
         let snmp6 = text(File::Snmp6, network);
         let lines: Vec<&str> = snmp6.lines().collect();
-        // 33 of IPv6, 6 of ICMPv6 and 30 of its named types, 9 of UDP and 8
-        // of UDP-Lite.
-        assert_eq!(lines.len(), 33 + 6 + 30 + 9 + 8);
+        // 33 of IPv6, 6 of ICMPv6 and 30 of its named types, and 9 of UDP.
+        assert_eq!(lines.len(), 33 + 6 + 30 + 9);
         assert_eq!(lines[0], "Ip6InReceives                   \t0");
         assert_eq!(lines[32], "Ip6OutTransmits                 \t0");
         assert_eq!(lines[33], "Icmp6InMsgs                     \t0");
@@ -1169,8 +1166,7 @@ mod tests {
         assert_eq!(lines[54], "Icmp6OutDestUnreachs            \t0");
         assert_eq!(lines[69], "Udp6InDatagrams                 \t1");
         assert_eq!(lines[76], "Udp6IgnoredMulti                \t1");
-        assert_eq!(lines[78], "UdpLite6InDatagrams             \t0");
-        assert_eq!(lines[85], "UdpLite6MemErrors               \t0");
+        assert_eq!(lines[77], "Udp6MemErrors                   \t0");
     }
 
     #[test]
@@ -1280,11 +1276,11 @@ mod tests {
         assert_eq!(
             shown(&new, File::Sockstat),
             "sockets: used 0\nTCP: inuse 0 orphan 0 tw 0 alloc 0 mem 0\nUDP: inuse 0 mem 0\n\
-             UDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n"
+             RAW: inuse 0\nFRAG: inuse 0 memory 0\n"
         );
         assert_eq!(
             shown(&new, File::Sockstat6),
-            "TCP6: inuse 0\nUDP6: inuse 0\nUDPLITE6: inuse 0\nRAW6: inuse 0\n\
+            "TCP6: inuse 0\nUDP6: inuse 0\nRAW6: inuse 0\n\
              FRAG6: inuse 0 memory 0\n"
         );
         // A socket is the namespace's it was made in, whichever its maker

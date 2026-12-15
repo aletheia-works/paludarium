@@ -1370,6 +1370,17 @@ static struct sockaddr_in netns_v4(const char *ip, int port) {
     return address;
 }
 static long netns_result(long r) { return r < 0 ? -errno : r; }
+/* Cuts each line that starts with `prefix` out of `text`. Linux 7.0 still
+   has lines of UDP-Lite, which master does not and the emulator neither:
+   the unit tests check that they are gone. */
+static void cut_lines(char *text, const char *prefix) {
+    for (char *at = text; *at;) {
+        size_t len = strcspn(at, "\n");
+        if (at[len]) len++;
+        if (!strncmp(at, prefix, strlen(prefix))) memmove(at, at + len, strlen(at + len) + 1);
+        else at += len;
+    }
+}
 /* The sockstat case: the namespace's own fields of /proc/net/sockstat and
    sockstat6 under `label`, printed if `print`, with TCP's sockets in use and
    connections in TIME_WAIT given back. Of the machine's fields, only whether
@@ -1381,7 +1392,7 @@ static void sockstat_show(const char *label, int print, int *tcp_inuse, int *tim
         if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
         fclose(f);
     }
-    int used = -1, inuse = -1, orphan = -1, waiting = -1, alloc = -1, udp = -1, udplite = -1, raw = -1, frag = -1;
+    int used = -1, inuse = -1, orphan = -1, waiting = -1, alloc = -1, udp = -1, raw = -1, frag = -1;
     long tcp_mem = -1, udp_mem = -1, frag_mem = -1;
     char *at = strstr(text, "sockets: used ");
     if (at) sscanf(at, "sockets: used %d", &used);
@@ -1391,7 +1402,6 @@ static void sockstat_show(const char *label, int print, int *tcp_inuse, int *tim
                         : 0;
     at = strstr(text, "UDP: ");
     int udp_fields = at ? sscanf(at, "UDP: inuse %d mem %ld", &udp, &udp_mem) : 0;
-    if ((at = strstr(text, "UDPLITE: "))) sscanf(at, "UDPLITE: inuse %d", &udplite);
     if ((at = strstr(text, "RAW: "))) sscanf(at, "RAW: inuse %d", &raw);
     if ((at = strstr(text, "FRAG: "))) sscanf(at, "FRAG: inuse %d memory %ld", &frag, &frag_mem);
     *tcp_inuse = inuse;
@@ -1402,17 +1412,18 @@ static void sockstat_show(const char *label, int print, int *tcp_inuse, int *tim
         if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
         fclose(f);
     }
-    int tcp6 = -1, udp6 = -1, udplite6 = -1, raw6 = -1, frag6 = -1;
+    cut_lines(text, "UDPLITE6:");
+    int tcp6 = -1, udp6 = -1, raw6 = -1, frag6 = -1;
     long frag6_mem = -1;
-    int fields6 = sscanf(text, "TCP6: inuse %d\nUDP6: inuse %d\nUDPLITE6: inuse %d\nRAW6: inuse %d\nFRAG6: inuse %d memory %ld",
-                         &tcp6, &udp6, &udplite6, &raw6, &frag6, &frag6_mem);
+    int fields6 = sscanf(text, "TCP6: inuse %d\nUDP6: inuse %d\nRAW6: inuse %d\nFRAG6: inuse %d memory %ld", &tcp6,
+                         &udp6, &raw6, &frag6, &frag6_mem);
     if (!print) return;
-    printf("%s: used=%d tcp=%d tw=%d tcp-fields=%d udp=%d udp-fields=%d udplite=%d raw=%d frag=%d/%ld orphan-counted=%d "
+    printf("%s: used=%d tcp=%d tw=%d tcp-fields=%d udp=%d udp-fields=%d raw=%d frag=%d/%ld orphan-counted=%d "
            "alloc-counted=%d\n",
-           label, used, inuse, waiting, tcp_fields, udp, udp_fields, udplite, raw, frag, frag_mem, orphan >= 0,
+           label, used, inuse, waiting, tcp_fields, udp, udp_fields, raw, frag, frag_mem, orphan >= 0,
            alloc >= 0);
-    printf("%s6: fields=%d tcp6=%d udp6=%d udplite6=%d raw6=%d frag6=%d/%ld\n", label, fields6, tcp6, udp6, udplite6,
-           raw6, frag6, frag6_mem);
+    printf("%s6: fields=%d tcp6=%d udp6=%d raw6=%d frag6=%d/%ld\n", label, fields6, tcp6, udp6, raw6, frag6,
+           frag6_mem);
 }
 /* The protocols case: /proc/net/protocols under `label`, its heading, and of
    each protocol of the sockets made here its name, sockets in use, memory
@@ -1468,7 +1479,7 @@ static int snmp_forward(const char *value) {
    first, and all of the others. The other values of Ip count packets, which
    are not counted here yet (see the limitations). Of snmp6, the name of
    every line but those of ICMPv6 types by number, and the lines of Udp6 and
-   UdpLite6, and of ICMPv6's errors, whole. */
+   of ICMPv6's errors, whole. The lines of UDP-Lite are cut (cut_lines). */
 static void snmp_show(const char *label) {
     char text[16384] = {0};
     FILE *f = fopen("/proc/net/snmp", "r");
@@ -1476,6 +1487,7 @@ static void snmp_show(const char *label) {
         if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
         fclose(f);
     }
+    cut_lines(text, "UdpLite:");
     int pair = 0;
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"), pair ^= 1) {
         if (!pair) {
@@ -1494,10 +1506,11 @@ static void snmp_show(const char *label) {
         if (fread(text, 1, sizeof text - 1, f) == 0) text[0] = 0;
         fclose(f);
     }
+    cut_lines(text, "UdpLite6");
     printf("%s: snmp6:", label);
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
         if (!strncmp(line, "Icmp6InType", 11) || !strncmp(line, "Icmp6OutType", 12)) continue;
-        if (!strncmp(line, "Udp6", 4) || !strncmp(line, "UdpLite6", 8) ||
+        if (!strncmp(line, "Udp6", 4) ||
             (!strncmp(line, "Icmp6", 5) && (strstr(line, "Errors") || strstr(line, "DestUnreachs")))) {
             printf("\n%s: %s", label, line);
         } else {

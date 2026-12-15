@@ -27,8 +27,6 @@ diff_processes linux::processes_io_uring_fs a failed mkdir or fsync cancels the 
 diff_processes linux::processes_io_uring_net send and recv take IORING_RECVSEND_FIXED_BUF
 diff_processes linux::processes_pidfd_info PIDFD_GET_INFO has coredump_code (88 bytes); guest: it reads that as the supported mask
 diff_processes linux::processes_signal_userns a signal into a user namespace without a map has the sender's own uid
-diff_processes linux::processes_snmp there are no UDP-Lite lines any more
-diff_processes linux::processes_sockstat there are no UDP-Lite lines any more; guest: it stops reading where one is missing
 diff_processes linux::uring_futex a cancel of all futex waits counts both
 diff_processes linux::uring_send_zc SEND_ZC takes the notification's user_data in addr3
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl

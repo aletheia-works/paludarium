@@ -34,7 +34,9 @@
 //! (`SIGEV_THREAD`, as the C libraries' helper threads read it), its last
 //! byte `NOTIFY_WOKENUP`; one the registration loses without a message
 //! goes with `NOTIFY_REMOVED`. Its process closing a descriptor of the
-//! queue, or ending, drops the registration.
+//! queue, or ending, drops the registration; one that ends while another
+//! process shares its descriptors closes none, and its registration stays
+//! until a message or the queue's end.
 use crate::events::{IN, NONBLOCK, OUT, ReadinessHub};
 use crate::namespaces::Namespace;
 use crate::processes::Processes;
@@ -357,7 +359,7 @@ impl Drop for Charge {
 /// out), as many `exec`s in as it was then (`notify_self_exec_id`), and its
 /// user namespace, which shows the sender's user ID.
 struct Registration {
-    owner: crate::processes::TaskRef,
+    owner: crate::processes::KeptTask,
     execs: u64,
     user: crate::users::UserNs,
     notice: Notice,
@@ -418,7 +420,7 @@ impl State {
         if self
             .registration
             .as_ref()
-            .is_some_and(|registration| registration.owner == pid)
+            .is_some_and(|registration| registration.owner.task == pid)
             && let Some(registration) = self.registration.take()
         {
             registration.remove();
@@ -473,7 +475,15 @@ pub(crate) struct Queue {
 }
 
 impl Drop for Queue {
+    /// A registration its process left goes with the queue, its
+    /// `SIGEV_THREAD` socket told, as Linux master's `mqueue_evict_inode`
+    /// (since eb85469f0dd6, a fix for stable kernels).
     fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let state = state.unwrap_or_else(PoisonError::into_inner);
+        if let Some(registration) = state.registration.take() {
+            registration.remove();
+        }
         self.count.fetch_sub(1, Ordering::SeqCst);
         self.charges.release(&self.charged.0, self.charged.1);
     }
@@ -481,19 +491,7 @@ impl Drop for Queue {
 
 impl Queue {
     fn lock(&self) -> MutexGuard<'_, State> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // A registration lasts no longer than its process; a `SIGEV_THREAD`
-        // socket is told it is removed, as the process's last close tells it.
-        if state.registration.as_ref().is_some_and(|registration| {
-            !self.processes.upgrade().is_some_and(|processes| {
-                processes.refers(registration.owner)
-                    && processes.execs(registration.owner.id).is_some()
-            })
-        }) && let Some(registration) = state.registration.take()
-        {
-            registration.remove();
-        }
-        state
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn changed(&self, state: &mut State) {
         state.epoch = state.epoch.wrapping_add(1);
@@ -525,9 +523,13 @@ impl Queue {
                 Notice::Signal { number: 0, .. } => {}
                 Notice::Signal { number, value } => {
                     let uid = registration.user.shown(Kind::User, uid);
-                    if let Some(processes) = self.processes.upgrade() {
+                    // One whose process is gone signals no one, not the next
+                    // to have its ID.
+                    if let Some(processes) = self.processes.upgrade()
+                        && processes.refers(registration.owner.task)
+                    {
                         processes.notify_message_queue(
-                            registration.owner.id,
+                            registration.owner.task.id,
                             registration.execs,
                             number,
                             sender,
@@ -553,7 +555,7 @@ impl Queue {
                 Notice::Signal { number, .. } => number,
                 _ => 0,
             };
-            (r.kind(), signal, space.number(r.owner.id))
+            (r.kind(), signal, r.owner.number(space))
         });
         let mut line = format!(
             "QSIZE:{:<10} NOTIFY:{kind:<5} SIGNO:{signal:<5} NOTIFY_PID:{pid:<6}\n",
@@ -1663,7 +1665,7 @@ fn mq_notify(c: &mut Context<'_>, fd: u64, at: u64) -> Result<u64, Errno> {
         Some(notice) => {
             let execs = c.processes.execs(pid).unwrap_or_default();
             state.registration = Some(Registration {
-                owner: c.processes.task_ref(pid),
+                owner: c.processes.kept_task(pid),
                 execs,
                 user: c.process.credentials.user.clone(),
                 notice,

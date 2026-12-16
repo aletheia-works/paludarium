@@ -414,13 +414,15 @@ fn a_pidfd_opens_the_namespaces_of_its_task() {
         assert_eq!(e.asks(pidfd, request, 0), ENOTTY);
     }
     // The PID namespace of its children before the first of them, which the
-    // link in /proc does not lead to yet.
+    // link in /proc leads to as well (since Linux's a3bdc23ba8ea).
     let before = e.opens(pidfd, 0xff06);
     child.ok(UNSHARE, [NEWPID, 0, 0, 0]);
-    e.put(DATA, format!("/proc/{id}/ns/pid_for_children\0").as_bytes());
-    assert_eq!(e.call(OPEN, [DATA, 0, 0, 0]), ENOENT);
+    let link = e.of(&id.to_string(), "pid_for_children");
+    let want = e.inode(link);
+    e.ok(CLOSE, [link, 0, 0, 0]);
     let after = e.opens(pidfd, 0xff06);
-    assert!(after.is_ok() && after != before);
+    assert_eq!(after, Ok(want));
+    assert_ne!(after, before);
 
     // A zombie has none, its PID and user ones neither, and one reaped is
     // not there, whatever the argument.

@@ -1824,7 +1824,7 @@ fn a_thread_s_periodic_timer_signal_taken_in_comes_back_when_unignored() {
             .unwrap()
             .create(crate::timers::PosixTimer {
                 signal: Some(10),
-                thread: Some(2),
+                thread: Some(crate::processes::TaskRef::test(2, 1)),
                 deadline: Some(5_000),
                 interval: if periodic { 1_000_000_000_000 } else { 0 },
                 ..Default::default()
@@ -1886,7 +1886,7 @@ fn a_default_ignored_timer_signal_taken_in_waits_for_the_next_expiry() {
         .unwrap()
         .create(crate::timers::PosixTimer {
             signal: Some(23),
-            thread: Some(2),
+            thread: Some(crate::processes::TaskRef::test(2, 1)),
             deadline: Some(5_000),
             interval: 1_000_000,
             ..Default::default()
@@ -1932,7 +1932,7 @@ fn a_default_ignored_timer_signal_caught_up_after_a_handler_waits_for_the_next_e
             .unwrap()
             .create(crate::timers::PosixTimer {
                 signal: Some(23),
-                thread: Some(2),
+                thread: Some(crate::processes::TaskRef::test(2, 1)),
                 deadline: Some(5_000),
                 interval: 1_000_000,
                 ..Default::default()
@@ -1998,7 +1998,7 @@ fn a_thread_catching_up_in_a_drain_hands_its_timer_signal_over() {
             .unwrap()
             .create(crate::timers::PosixTimer {
                 signal: Some(10),
-                thread: Some(2),
+                thread: Some(crate::processes::TaskRef::test(2, 1)),
                 deadline: Some(5_000),
                 interval: 1_000_000_000_000,
                 ..Default::default()

@@ -28,8 +28,9 @@
    off, a child's included, and the map a mapping keeps after its
    descriptor closes.
    bpf-pin: the BPF file system and BPF_OBJ_PIN and BPF_OBJ_GET of maps
-   in it (bpf-prog.c's bpf-prog-pin has programs), in a mount namespace of its own: the mount's options as
-   mountinfo shows them (delegation masks by name), its statfs and root,
+   in it (bpf-prog.c's bpf-prog-pin has programs), in a mount namespace
+   of its own: the mount's options as mountinfo shows them (delegation
+   masks by name), its statfs and root,
    a pinned map's file, the checks of both commands (BPF_F_PATH_FD, the
    access a descriptor got again gives), the files its directories make
    and refuse, every walk to a missing name with a dot, the root's mode
@@ -40,10 +41,11 @@
 
    The map IDs (BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_FD_BY_ID) are compared by
    what they find, and the memory fdinfo gives a map (memlock), with the
-   ENOMEM of a map larger than any machine. But for a mappable array and
-   a trie, the memory is compared by how it grows alone: the headers of
-   Linux master, and its hashes' elements, which the emulator counts, are
-   smaller than those of the CI machines' 7.0.
+   ENOMEM of a map larger than any machine. A mappable array and a trie
+   give the bytes themselves. Any other map gives only how its memory
+   grows with its entries or their size, as its header, and a hash's
+   elements, are smaller in Linux master, which the emulator follows, than
+   in the CI machines' 7.0.
 
    A hash's keys come in an order of its buckets, which a random seed
    picks: they are given sorted. The IDs themselves, which other maps on
@@ -262,11 +264,9 @@ static int case_calls(void) {
     /* Master's BPF_COMMON_ATTRS (1 << 16): a struct bpf_common_attr
        (log_buf, log_size, log_level, log_true_size) in the fourth and
        fifth arguments. Linux 7.0 has no such flag, so the command is a
-       number with no command, after the size and the copy. */
+       number with no command, after the size and the copy: only the rows
+       where master gives the same error. */
     uint64_t common[3] = {0, 0, 0};
-    say("common attrs none %ld", bpf_common(MAP_CREATE | COMMON_ATTRS, &a, sizeof a, NULL, 0));
-    say("common attrs given %ld",
-        bpf_common(MAP_CREATE | COMMON_ATTRS, &a, sizeof a, common, sizeof common));
     say("common attrs fault %ld",
         bpf_common(MAP_CREATE | COMMON_ATTRS, NULL, sizeof a, common, sizeof common));
     say("common attrs past a page %ld", bpf_common(MAP_CREATE | COMMON_ATTRS, &a, 4097, NULL, 0));

@@ -1263,25 +1263,19 @@ impl Files {
     /// The room a copy of this table starts with: enough for its highest
     /// number in use (open, or taken by an unfinished open), counted in
     /// steps of [`Slots::FIRST`], and grown as a table grows ([`Slots`]).
-    /// With `hole` holding the highest, the highest below `hole` counts
-    /// instead, as the copy `close_range` closes them in does not need room
-    /// for them. `EMFILE` when `fs.nr_open` is now too low for that room.
-    fn copy_slots(&self, hole: Option<std::ops::RangeInclusive<u32>>) -> Result<u32, Errno> {
+    /// The numbers `range` closes do not count, as the copy `close_range`
+    /// makes leaves them behind. `EMFILE` when `fs.nr_open` is now too low
+    /// for that room.
+    fn copy_slots(&self, range: Option<&CloseRange>) -> Result<u32, Errno> {
         let fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let highest = |below: u32| {
-            fds.keys()
-                .chain(reserved.iter())
-                .copied()
-                .filter(|&n| n < below)
-                .max()
-        };
-        let mut last = highest(u32::MAX);
-        if let (Some(at), Some(hole)) = (last, &hole)
-            && hole.contains(&at)
-        {
-            last = highest(*hole.start());
-        }
+        let last = fds
+            .iter()
+            .map(|(&n, d)| (n, d.cloexec))
+            .chain(reserved.iter().map(|&n| (n, false)))
+            .filter(|&(n, cloexec)| range.is_none_or(|r| !r.selects(n, cloexec)))
+            .map(|(n, _)| n)
+            .max();
         let Some(last) = last else {
             return Ok(Slots::FIRST);
         };
@@ -1807,6 +1801,17 @@ impl Files {
     pub(crate) fn shares_fs(&self) -> bool {
         Arc::strong_count(&self.cwd) > 1
     }
+    /// Whether the root is not the mount namespace's, as Linux's
+    /// `current_chrooted` finds it.
+    pub(crate) fn chrooted(&self) -> bool {
+        let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.root.is_some()
+            || self
+                .root
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+    }
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {
@@ -1825,20 +1830,20 @@ impl Files {
     /// one (for `unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE` and exec): of a
     /// table no other task shares, the same table, with its record locks, as
     /// Linux copies only a shared one. With `share_fs` the working directory
-    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, past
-    /// `hole` (`close_range`'s numbers), and is `EMFILE` when `fs.nr_open`
+    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, less
+    /// the numbers `range` closes, and is `EMFILE` when `fs.nr_open`
     /// no longer lets a table hold the numbers in use.
     pub(crate) fn unshared(
         &self,
         share_fs: bool,
-        hole: Option<std::ops::RangeInclusive<u32>>,
+        range: Option<&CloseRange>,
     ) -> Result<Self, Errno> {
         if Arc::strong_count(&self.fds) == 1 {
             let mut copy = self.cloned(Some(self.slots.load(Ordering::SeqCst)), share_fs);
             copy.table = Arc::clone(&self.table);
             return Ok(copy);
         }
-        let slots = self.copy_slots(hole)?;
+        let slots = self.copy_slots(range)?;
         Ok(self.cloned(Some(slots), share_fs))
     }
     /// The table and file-system state of a new task: these, with
@@ -3607,10 +3612,11 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // filesystem, whatever the permission walk found.
     if c.process.credentials.landlock != Default::default()
         && one_mount
-        && let (Some((old_path, Some(_))), Some((new_path, None))) =
+        && let (Some((old_path, Some(old_stat))), Some((new_path, None))) =
             (landlock_named(c, &old), landlock_named(c, &new))
     {
-        crate::landlock::refer(c, &old_path, &new_path, false, 0)?;
+        let link = crate::landlock::Move::Link;
+        crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
     if let Some(source) = &source
@@ -4292,32 +4298,59 @@ pub(crate) fn punch_hole(
     crate::permissions::remove_set_ids(credentials, &**file);
     Ok(())
 }
-/// `close_range(first, last, flags)`, as Linux's ksys_close_range: the
-/// arguments are `unsigned int`s, numbers with no open descriptor are skipped,
-/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, and `CLOSE_RANGE_UNSHARE`
-/// first gives this thread its own copy of a shared table.
+/// The descriptors a `close_range` acts on.
+pub(crate) struct CloseRange {
+    numbers: std::ops::RangeInclusive<u32>,
+    /// `CLOSE_RANGE_EXCEPT`: those outside `numbers` instead.
+    except: bool,
+    /// `CLOSE_RANGE_CLOEXEC_ONLY`: of them, only the close-on-exec ones.
+    cloexec_only: bool,
+}
+impl CloseRange {
+    /// Whether the descriptor `n`, close-on-exec or not, is one of them.
+    fn selects(&self, n: u32, cloexec: bool) -> bool {
+        self.numbers.contains(&n) != self.except && (cloexec || !self.cloexec_only)
+    }
+}
+/// `close_range(first, last, flags)`, as Linux master's: the arguments are
+/// `unsigned int`s, numbers with no open descriptor are skipped,
+/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, `CLOSE_RANGE_EXCEPT` and
+/// `CLOSE_RANGE_CLOEXEC_ONLY` choose others ([`CloseRange`]), and
+/// `CLOSE_RANGE_UNSHARE` first gives this thread its own copy of a shared
+/// table.
 fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CLOSE_RANGE_UNSHARE: u32 = 2;
     const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    const CLOSE_RANGE_EXCEPT: u32 = 8;
+    const CLOSE_RANGE_CLOEXEC_ONLY: u32 = 16;
+    const FLAGS: u32 =
+        CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY;
     let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
-    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+    // To set the flag and to close by it are two different calls.
+    let both = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY;
+    if flags & !FLAGS != 0 || flags & both == both || first > last {
         return Err(Errno::EINVAL);
     }
-    // A copy needs no room for the numbers it closes (`punch_hole`), but
-    // keeps all for `CLOSE_RANGE_CLOEXEC`.
+    let range = CloseRange {
+        numbers: first..=last,
+        except: flags & CLOSE_RANGE_EXCEPT != 0,
+        cloexec_only: flags & CLOSE_RANGE_CLOEXEC_ONLY != 0,
+    };
+    // A copy needs no room for the numbers it closes, but keeps all for
+    // `CLOSE_RANGE_CLOEXEC`.
     if flags & CLOSE_RANGE_UNSHARE != 0 {
-        let hole = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(first..=last);
-        *c.files = c.files.unshared(true, hole)?;
+        let closes = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(&range);
+        *c.files = c.files.unshared(true, closes)?;
     }
     let mut fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        for descriptor in fds.range_mut(first..=last).map(|(_, d)| d) {
-            descriptor.cloexec = true;
+        for (&n, descriptor) in fds.iter_mut() {
+            descriptor.cloexec |= range.selects(n, false);
         }
         return Ok(0);
     }
     let closed = fds
-        .extract_if(first..=last, |_, _| true)
+        .extract_if(.., |&n, d| range.selects(n, d.cloexec))
         .collect::<Vec<_>>();
     // The closed files are released only after the table is unlocked.
     drop(fds);
@@ -7955,12 +7988,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // as the flags ask, on one filesystem.
             if c.process.credentials.landlock != Default::default()
                 && device(c, &old) == device(c, &new)
-                && let (Some((old_path, Some(_))), Some((new_path, new_stat))) =
+                && let (Some((old_path, Some(old_stat))), Some((new_path, new_stat))) =
                     (landlock_named(c, &old), landlock_named(c, &new))
                 && (flags & 1 == 0 || new_stat.is_none())
                 && (flags & 2 == 0 || new_stat.is_some())
             {
-                crate::landlock::refer(c, &old_path, &new_path, true, flags)?;
+                let how = crate::landlock::Move::renaming(flags);
+                let new = (&new_path[..], new_stat.as_ref());
+                crate::landlock::moved(c, how, (&old_path, &old_stat), new)?;
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
@@ -9281,9 +9316,26 @@ mod files_tests {
         // `close_range`'s copy needs none for the numbers it closes.
         f.nr_open.store(64, Ordering::SeqCst);
         let shared = f.for_clone(true, true).unwrap();
-        assert!(shared.unshared(true, Some(100..=300)).is_ok());
-        assert!(shared.unshared(true, Some(201..=300)).is_err());
-        assert!(shared.unshared(true, Some(240..=249)).is_err());
+        let copies = |numbers, except, cloexec_only| {
+            let range = CloseRange {
+                numbers,
+                except,
+                cloexec_only,
+            };
+            shared.unshared(true, Some(&range)).is_ok()
+        };
+        assert!(copies(100..=300, false, false));
+        assert!(!copies(201..=300, false, false));
+        assert!(!copies(240..=249, false, false));
+        // Nor for those outside the range it keeps, unless they stay for not
+        // being close-on-exec.
+        assert!(copies(0..=99, true, false));
+        assert!(!copies(0..=200, true, false));
+        assert!(!copies(0..=99, true, true));
+        for n in [200, 250] {
+            f.fds.lock().unwrap().get_mut(&n).unwrap().cloexec = true;
+        }
+        assert!(copies(0..=99, true, true));
     }
     #[test]
     fn a_table_keeps_its_number_where_it_stays_the_same_table() {
@@ -11685,12 +11737,11 @@ fn link_queue(
         crate::permissions::may_link(&c.process.credentials, &old_stat)?;
     }
     // Landlock's check (`hook_path_link`) within the root.
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, None),
-        false,
-        0,
+        crate::landlock::Move::Link,
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), None),
     )?;
     // `vfs_link`'s `may_create` before the root's missing `link`.
     crate::mqueue::may_change_root(c)?;
@@ -11746,12 +11797,11 @@ fn rename_queue(
     // Landlock's check (`hook_path_rename`) within the root.
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;
     let new_stat = crate::mqueue::mounted_stat(c, &new_name).ok();
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, new_stat.as_ref()),
-        true,
-        flags,
+        crate::landlock::Move::renaming(flags),
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), new_stat.as_ref()),
     )?;
     if old_name == new_name {
         return Ok(0);
@@ -12551,18 +12601,13 @@ fn known_stat(
     }
 }
 /// The owner of this process's files in `/proc`, as Linux's
-/// `task_dump_owner` gives them: its effective user and group, or root's
-/// once it is not dumpable.
+/// `task_dump_owner` gives them: its effective user and group, or once it is
+/// not dumpable, root's of the user namespace its program runs in
+/// ([`tasks::dump_root`]).
 fn own_owner(c: &Context<'_>) -> (u32, u32) {
-    let dumpable = c
-        .processes
-        .view(c.process.pid)
-        .is_none_or(|view| view.dumpable.user());
-    let creds = &c.process.credentials;
-    if dumpable {
-        (creds.euid, creds.egid)
-    } else {
-        (0, 0)
+    match c.processes.view(c.process.pid) {
+        Some(view) if !view.dumpable.user() => tasks::dump_root(&view.exec_user),
+        _ => (c.process.credentials.euid, c.process.credentials.egid),
     }
 }
 /// `stat` owned by this process's files' owner ([`own_owner`]).
@@ -12851,6 +12896,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
+        out.extend(lines);
+    } else if let Some(lines) = crate::perf::fdinfo(&d.file) {
         out.extend(lines);
     }
     out

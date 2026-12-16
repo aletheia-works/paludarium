@@ -14,8 +14,8 @@ use paludarium_types::Errno;
 
 use super::{
     Armed, CQE_F_MORE, Deferred, Done, EALREADY, ECANCELED, IOSQE_CQE_SKIP_SUCCESS, Node, Polls,
-    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, goes_on, issue_link,
-    ready, u16_at, u32_at, u64_at, wake,
+    Request, Ring, Work, add_work, fail_request, file_of, finish, flush_batch, issue_link,
+    poll_for, ready, u16_at, u32_at, u64_at, wake,
 };
 use crate::aio;
 use crate::syscalls::Context;
@@ -93,16 +93,6 @@ pub(super) enum Look {
     More,
 }
 
-/// `io_poll_unmask`: the events that end any poll. A peer that stopped
-/// sending is one for a reader.
-fn unmask(events: u32) -> u32 {
-    if events & (POLLIN | 0x40 | 0x80) != 0 {
-        ENDS
-    } else {
-        ENDS & !POLLRDHUP
-    }
-}
-
 /// `io_poll_parse_events`.
 fn parse_events(sqe: &[u8], flags: u32) -> u32 {
     let mut events = u32_at(sqe, 28) | EPOLLET;
@@ -132,7 +122,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, fixed: bool, sqe: &[u8]) -> Res
             fixed,
             events: {
                 let events = parse_events(sqe, flags);
-                events | unmask(events)
+                poll_for(events)
             },
             found: None,
         })));
@@ -198,6 +188,7 @@ pub(super) fn add(
         edge: None,
         chain,
         held,
+        blocked: None,
         watch: None,
     };
     if let Err((res, armed)) = start(c, file, ring, armed) {
@@ -282,7 +273,11 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
 /// task work.
 pub(super) fn look(armed: &mut Armed) -> Look {
     let Some(watch) = &mut armed.watch else {
-        return if goes_on(&armed.polled, armed.mask, armed.edge) {
+        // Not ready any more: being ready again is a change.
+        if armed.blocked.is_some() && !ready(&armed.polled, armed.mask) {
+            armed.blocked = None;
+        }
+        return if armed.goes_on() {
             Look::Goes
         } else {
             Look::Waits
@@ -473,7 +468,7 @@ pub(super) fn remove(
         if let (Some(events), Work::Poll(poll)) = (remove.events, &mut found.chain[0].work) {
             // Its behaviour flags stay.
             poll.events = poll.events & !0xffff | events & 0xffff;
-            poll.events |= unmask(poll.events);
+            poll.events = poll_for(poll.events);
             found.mask = poll.mask();
         }
         match start(c, file, ring, found) {

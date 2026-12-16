@@ -16,6 +16,25 @@ pub const PAGE_SIZE: u64 = 4096;
 /// the 48-bit canonical space.
 pub const USER_ADDRESS_LIMIT: u64 = 1 << 47;
 
+/// The Linux release the guest sees, from one set of numbers.
+macro_rules! linux_version {
+    ($major:literal, $minor:literal, $patch:literal) => {
+        /// The major, minor and patch numbers of the Linux release a program
+        /// sees: those of Linux master's `Makefile`, without its `-rc`.
+        pub const LINUX_VERSION: [u8; 3] = [$major, $minor, $patch];
+        /// The release `uname`, `/proc/version` and `kernel.osrelease` give.
+        pub const LINUX_RELEASE: &str = concat!($major, ".", $minor, ".", $patch, "-paludarium");
+    };
+}
+// The one place to change when master moves on: see "The kernel version a
+// program sees" in docs/design/decisions.md for what to check first.
+linux_version!(7, 4, 0);
+
+/// [`LINUX_VERSION`] as Linux's `LINUX_VERSION_CODE`, which the vDSO's note
+/// has.
+pub const LINUX_VERSION_CODE: u32 =
+    u32::from_be_bytes([0, LINUX_VERSION[0], LINUX_VERSION[1], LINUX_VERSION[2]]);
+
 /// Longest possible x86-64 instruction in bytes.
 pub const MAX_INSTRUCTION_LEN: usize = 15;
 
@@ -439,6 +458,14 @@ pub const fn device_numbers(device: u64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_linux_version_is_one_in_each_of_its_forms() {
+        let [major, minor, patch] = LINUX_VERSION.map(u32::from);
+        assert_eq!(LINUX_RELEASE, format!("{major}.{minor}.{patch}-paludarium"));
+        // Linux's `KERNEL_VERSION`.
+        assert_eq!(LINUX_VERSION_CODE, (major << 16) + (minor << 8) + patch);
+    }
 
     #[test]
     fn device_numbers_split_as_glibc_major_and_minor() {

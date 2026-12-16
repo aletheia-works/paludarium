@@ -13,7 +13,10 @@
 //! native x86-64 Linux in the differential tests (the CI run of main at
 //! b1641852), which compare the whole case with Linux on every run: its
 //! first two lines and those of the policy section, from its link dump
-//! with a long name to its route with a short gateway.
+//! with a long name to its route with a short gateway. One is not: the
+//! answer to a short IPv6 flow label has the policy of a big-endian
+//! attribute, as Linux master gives it and that kernel (7.0) does not, so
+//! the case leaves it out.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use paludarium_mmu::{MappingKind, Prot};
@@ -68,7 +71,8 @@ const IFF_UP: u32 = 1;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
-/// What the case printed on native Linux.
+/// What the case printed on native Linux, but for the answer to a short
+/// flow label, which is as Linux master gives it.
 const EXPECTED: &str = r#"unshare=0
 strict: up=0 set=0 got=1
   ext done error=-34: msg="Attribute failed policy validation" offs=32 policy{ 7=15 1=11 }
@@ -98,8 +102,8 @@ policy route10 short priority: type=3 flags=0x202 seq=1 port=1 len=104 done=-34
 policy get4 short table: type=2 flags=0x200 seq=1 port=1 len=140 error=-34 echo=120
   ext error error=-22: msg="Unsupported attribute" offs=28
 policy get4 flow label: type=2 flags=0x200 seq=1 port=1 len=92 error=-22 echo=72
-  ext error error=-22: msg="invalid attribute length" offs=28
-policy get6 short flow label: type=2 flags=0x200 seq=1 port=1 len=96 error=-22 echo=76
+  ext error error=-22: msg="invalid attribute length" offs=28 policy{ 13=1 4=0 5=4294967295 1=4 }
+policy get6 short flow label: type=2 flags=0x200 seq=1 port=1 len=140 error=-22 echo=120
   ext error error=-34: msg="Attribute failed policy validation" offs=32 policy{ 4=0 5=4294967295 1=4 }
 policy set short mtu: error=-34
   ext error error=-34: msg="Attribute failed policy validation" offs=32 policy{ 4=0 5=4294967295 1=4 }
@@ -698,4 +702,32 @@ fn ext_ack_reports_attribute_policies_as_linux() {
     );
 
     assert_eq!(e.lines, EXPECTED.lines().collect::<Vec<_>>());
+}
+
+/// `IFLA_PACING_OFFLOAD`, which Linux master has and 7.0 does not, so from
+/// its source (`validate_linkmsg`, `do_setlink`): the loopback and a veth
+/// end have no pacing offload to turn on, which comes before the loopback's
+/// move is refused, and turning it off changes nothing.
+#[test]
+fn pacing_offload_turns_off_but_not_on() {
+    let mut e = Env::new();
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0, 0]), 0);
+    let fd = e.socket();
+    let link = Body::link(0, 0);
+    e.policy(fd, 19, 0, &link.with(70, &[0; 4]), "off");
+    e.policy(fd, 19, 0, &link.with(70, &[1, 0, 0, 0]), "on");
+    e.policy(fd, 19, 0, &link.with(70, &[2, 0, 0, 0]), "two");
+    e.policy(fd, 16, 0, &link.with(70, &[1, 0, 0, 0]), "new on");
+    assert_eq!(
+        e.lines,
+        [
+            "off: error=0",
+            "  ext error error=-95: msg=\"pacing offload not supported by device\"",
+            "on: error=-95",
+            "  ext error error=-34: msg=\"integer out of range\" offs=32 policy{ 4=0 5=1 1=4 }",
+            "two: error=-34",
+            "  ext error error=-95: msg=\"pacing offload not supported by device\"",
+            "new on: error=-95",
+        ]
+    );
 }

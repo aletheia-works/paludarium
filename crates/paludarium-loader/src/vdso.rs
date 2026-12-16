@@ -12,14 +12,15 @@
 //! not emulated (see the limitations).
 
 use paludarium_mmu::{PageSource, vm};
-use paludarium_types::Errno;
+use paludarium_types::{Errno, LINUX_VERSION_CODE};
 use std::sync::{Arc, OnceLock};
 
-/// The pages of `[vvar]`, `[vvar_vclock]` and `[vdso]`, as the runners' kernel
-/// maps them.
+/// The pages of `[vvar]`, `[vvar_vclock]` and `[vdso]`, as Linux 7.4-rc7 maps
+/// them. `[vdso]`'s are of its build: 7.0, the runners' kernel, has 2. The
+/// last here is zeros, as the image takes less.
 pub const VVAR_PAGES: u64 = 4;
 pub const VCLOCK_PAGES: u64 = 2;
-pub const VDSO_PAGES: u64 = 2;
+pub const VDSO_PAGES: u64 = 3;
 const PAGE: usize = 4096;
 
 /// The functions: their names without `__vdso_`, and their system calls.
@@ -33,8 +34,6 @@ const FUNCTIONS: [(&str, u32); 5] = [
 /// Each function's code: `mov eax, number; syscall; ret`, 16 bytes apart.
 const FUNCTION_SIZE: u64 = 8;
 const FUNCTION_STRIDE: usize = 16;
-/// `LINUX_VERSION_CODE` of the release `uname` gives (6.12.0).
-const VERSION_CODE: u32 = (6 << 16) | (12 << 8);
 
 const SONAME: &str = "linux-vdso.so.1";
 const VERSION: &str = "LINUX_2.6";
@@ -318,7 +317,7 @@ fn build() -> Vec<u8> {
     // `.note`: the kernel's version, as Linux's `Linux` note of type 0.
     let mut note = u32s(&[6, 4, 0]);
     note.extend_from_slice(b"Linux\0\0\0");
-    note.extend_from_slice(&VERSION_CODE.to_le_bytes());
+    note.extend_from_slice(&LINUX_VERSION_CODE.to_le_bytes());
     let note_at = img.put(4, &note);
     // `.eh_frame_hdr`, then `.eh_frame`, as a linker lays them out.
     let hdr_at = img.align(4);
@@ -482,17 +481,16 @@ impl PageSource for VdsoPages {
     }
 }
 
-/// The memory of `[vvar]` and `[vvar_vclock]`: pages of no memory of their own
-/// (`VM_IO | VM_PFNMAP`), read-only for good (no `VM_MAYWRITE`). The pages
-/// Linux fills read as zeros, as nothing here reads the time from them; the
-/// others are a bus error, as Linux's are where its `vvar_fault` finds
-/// nothing to map. This is Linux 7.0's `[vvar]`, the CI runners': 7.2 makes it
-/// `VM_MIXEDMAP` and maps zeros for those pages (c27e727c9a60,
-/// 43648f9f3a67).
+/// The memory of `[vvar]` and `[vvar_vclock]`, read-only for good (no
+/// `VM_MAYWRITE`). `[vvar]` is of pages (`VM_MIXEDMAP`, c27e727c9a60), each
+/// of zeros, as nothing here reads the time from those Linux fills, and it
+/// maps zeros for the others (43648f9f3a67); in Linux 7.0 it was as
+/// `[vvar_vclock]` is: of no pages of its own (`VM_IO | VM_PFNMAP`), a bus
+/// error where there is nothing to map, which is everywhere here.
 pub(crate) struct VvarPages {
     pub(crate) name: &'static [u8],
-    /// The pages that may be read, by index.
-    pub(crate) readable: &'static [u64],
+    /// `VM_MIXEDMAP`, or `VM_IO | VM_PFNMAP`.
+    pub(crate) kind: u64,
     pub(crate) pages: u64,
 }
 impl PageSource for VvarPages {
@@ -517,27 +515,31 @@ impl PageSource for VvarPages {
     fn splits(&self) -> bool {
         false
     }
-    fn admit(&self, offset: u64, _: paludarium_mmu::HugeFit) -> bool {
-        self.readable.contains(&(offset / PAGE as u64))
+    fn admit(&self, _: u64, _: paludarium_mmu::HugeFit) -> bool {
+        self.kind & vm::PFNMAP == 0
+    }
+    /// Linux's `vvar_fault` refuses a fault from outside
+    /// (`FAULT_FLAG_REMOTE`), whose time namespace may be another.
+    fn faults_remotely(&self) -> bool {
+        false
     }
     fn writable(&self, _: u64) -> bool {
         false
     }
     fn vma_flags(&self, flags: u64) -> u64 {
         (flags & !(vm::ACCOUNT | vm::MAYWRITE | vm::MAYEXEC))
-            | vm::IO
-            | vm::PFNMAP
+            | self.kind
             | vm::DONTEXPAND
             | vm::DONTDUMP
     }
 }
 
-/// `[vvar]`: the time data's page and the random state's are filled;
-/// the time namespace's and the architecture's are not.
+/// `[vvar]`: the pages of the time data, the time namespace's, the random
+/// state and the architecture's.
 pub(crate) fn vvar() -> Arc<dyn PageSource> {
     Arc::new(VvarPages {
         name: b"[vvar]",
-        readable: &[0, 2],
+        kind: vm::MIXEDMAP,
         pages: VVAR_PAGES,
     })
 }
@@ -546,7 +548,7 @@ pub(crate) fn vvar() -> Arc<dyn PageSource> {
 pub(crate) fn vvar_vclock() -> Arc<dyn PageSource> {
     Arc::new(VvarPages {
         name: b"[vvar_vclock]",
-        readable: &[],
+        kind: vm::IO | vm::PFNMAP,
         pages: VCLOCK_PAGES,
     })
 }
@@ -628,9 +630,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_image_is_two_pages_of_an_elf_of_linux_s_interface() {
+    fn the_image_is_three_pages_of_an_elf_of_linux_s_interface() {
         let image = image();
-        assert_eq!(image.len(), 2 * PAGE);
+        assert_eq!(image.len(), 3 * PAGE);
         assert_eq!(&image[..4], b"\x7fELF");
         assert_eq!(u16::from_le_bytes([image[16], image[17]]), 3, "ET_DYN");
         // Each function is found by name and version, as musl finds it, and

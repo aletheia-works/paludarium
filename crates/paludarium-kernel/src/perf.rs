@@ -172,8 +172,13 @@ mod bit {
 /// What of a `struct perf_event_attr` the checks and the event read.
 #[derive(Clone, Copy, Debug, Default)]
 struct Attr {
+    /// `type`, which becomes the PMU's for a clock, and `type` as it was
+    /// given (`orig_type`).
     kind: u32,
+    given_kind: u32,
     config: u64,
+    /// `config1` to `config4`, which `fdinfo` shows.
+    more_config: [u64; 4],
     period: u64,
     sample_type: u64,
     read_format: u64,
@@ -281,7 +286,9 @@ fn copy_attr(c: &Context<'_>, at: u64) -> Result<Attr, Errno> {
     }
     let attr = Attr {
         kind: half(&b, 0),
+        given_kind: half(&b, 0),
         config: word(&b, 8),
+        more_config: [56, 64, 128, 136].map(|at| word(&b, at)),
         period: word(&b, 16),
         sample_type: word(&b, 24),
         read_format: word(&b, 32),
@@ -1945,6 +1952,21 @@ fn refused(c: &Context<'_>, event: &Event, request: u64, argument: u64) -> Resul
             }
         }
     }
+}
+
+/// The lines an event adds to its descriptor's `fdinfo`
+/// (`perf_show_fdinfo`): the type it was opened with, its PMU's, and its
+/// configurations.
+pub(crate) fn fdinfo(file: &Arc<dyn FileHandle>) -> Option<Vec<u8>> {
+    let attr = &of(file)?.attr;
+    let mut out = format!(
+        "perf_event_attr.type:\t{}\npmu_type:\t{}\nperf_event_attr.config:\t{:#x}\n",
+        attr.given_kind, attr.kind, attr.config
+    );
+    for (n, config) in (1..).zip(attr.more_config) {
+        out += &format!("perf_event_attr.config{n}:\t{config:#x}\n");
+    }
+    Some(out.into_bytes())
 }
 
 /// Whether `file` is an event's (`perf_fops`), which takes `O_ASYNC`.

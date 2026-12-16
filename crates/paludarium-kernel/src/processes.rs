@@ -314,6 +314,29 @@ impl TaskRef {
         Self { id, serial }
     }
 }
+/// A task, group or session with its number in each nested PID namespace it
+/// is in, which still shows once it is gone, as the `struct pid` Linux keeps
+/// of it does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptTask {
+    pub(crate) task: TaskRef,
+    numbers: crate::namespaces::KeptPid,
+}
+impl KeptTask {
+    /// Its number in PID namespace `space` (`pid_nr_ns`): 0 for one outside
+    /// it, and for none.
+    pub(crate) fn number(&self, space: &Namespace) -> u32 {
+        space.number_kept(self.task.id, &self.numbers)
+    }
+    /// `task` with no number but its ID.
+    #[cfg(test)]
+    pub(crate) fn test(task: TaskRef) -> Self {
+        Self {
+            task,
+            ..Self::default()
+        }
+    }
+}
 /// The serial of each task ID in use, counted up from 1 as each is handed
 /// out. An ID stays in use while a task has it as its own, or a process
 /// as its group's or session's, as Linux's `free_pid` waits for each, and
@@ -766,44 +789,26 @@ impl Processes {
             .count()
             .max(1)
     }
-    /// Hands out the next ID in turn, the first PID namespace's number for
-    /// it ([`crate::namespaces::next_number`]): one not in use, below that
-    /// namespace's `pid_max`, after the last handed out in turn, from 300
-    /// again once past the end; `EAGAIN` when every one is in use.
+    /// Hands out the next ID in turn, as to a task of the first PID
+    /// namespace.
+    #[cfg(test)]
     pub(crate) fn allocate(&self) -> Result<u32, Errno> {
-        let pid_max = self.first.pid_max();
-        let mut serials = self.serials();
-        let id = crate::namespaces::next_number(serials.last_id, pid_max, |id| {
-            serials.by_id.contains_key(&id)
-        })
-        .ok_or(Errno::EAGAIN)?;
-        serials.last_id = id;
-        serials.handed_out = serials.handed_out.wrapping_add(1);
-        serials.bind(id);
-        Ok(id)
-    }
-    /// Whether ID `id` is in use, so that `set_tid` cannot take it.
-    fn in_use(&self, id: u32) -> bool {
-        self.serials().by_id.contains_key(&id)
-    }
-    /// Hands out ID `id` for `set_tid`, or `EEXIST` when it is in use.
-    fn take(&self, id: u32) -> Result<u32, Errno> {
-        let mut serials = self.serials();
-        if serials.by_id.contains_key(&id) {
-            return Err(Errno::EEXIST);
-        }
-        serials.bind(id);
-        Ok(id)
+        self.allocate_in(&self.first, &[], &Default::default())
     }
     /// The ID of a new task in PID namespace `space`, numbered there and in
-    /// each namespace it is in, as Linux's `alloc_pid`. `set_tid` (`clone3`'s)
-    /// gives the numbers to take, from `space` out, the first namespace's
-    /// being the ID itself. For each, from `space` out: `EINVAL` beyond the
-    /// namespaces, for a number below 1 or from that namespace's `pid_max`
-    /// on, and for one other than 1 in a namespace with no init yet; `EPERM` unless
-    /// `credentials` (the caller's) have CAP_SYS_ADMIN or
-    /// CAP_CHECKPOINT_RESTORE in the user namespace owning the namespace;
-    /// and `EEXIST` for a number that is taken.
+    /// each namespace it is in. `set_tid` (`clone3`'s) gives the numbers to
+    /// take, from `space` out, the first namespace's being the ID itself; the
+    /// others are the next in turn ([`crate::namespaces::next_number`]).
+    ///
+    /// A program sees the refusals in Linux master's order (39c8806e2d88,
+    /// b64a9f67e082). First `EINVAL` for more numbers than namespaces. Then
+    /// each number, from `space` out, by itself ([`Self::may_take`]), and
+    /// only then whether it can be had there: `EEXIST`, `EINVAL` or
+    /// `EAGAIN` ([`Namespace::seats`]). Last `ENOMEM`, when the init of any
+    /// of the namespaces has exited.
+    ///
+    /// All the numbers are picked with the IDs and the namespaces locked, and
+    /// given at once, so a task that is refused was never in any of them.
     pub(crate) fn allocate_in(
         &self,
         space: &Arc<Namespace>,
@@ -814,39 +819,52 @@ impl Processes {
         if set_tid.len() > levels.len() {
             return Err(Errno::EINVAL);
         }
-        for (&number, &level) in set_tid.iter().zip(levels.iter().rev()) {
-            if !(1..level.pid_max()).contains(&number) || number != 1 && level.init().is_none() {
-                return Err(Errno::EINVAL);
-            }
-            let owner = level.owner();
-            if !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
-                && !credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
-            {
-                return Err(Errno::EPERM);
-            }
-            let taken = if level.is_first() {
-                self.in_use(number)
-            } else {
-                level.task(number).is_some()
-            };
-            if taken {
-                return Err(Errno::EEXIST);
-            }
+        for (&number, level) in set_tid.iter().zip(levels.iter().rev()) {
+            Self::may_take(number, level, credentials)?;
         }
-        let id = match set_tid.get(levels.len() - 1) {
-            Some(&id) => self.take(id)?,
-            None => self.allocate()?,
+        let (nested, id) = set_tid.split_at(set_tid.len().min(levels.len() - 1));
+        let mut serials = self.serials();
+        let seats = space.seats(nested)?;
+        let used = |id| serials.by_id.contains_key(&id);
+        let id = match id.first() {
+            Some(&id) if used(id) => return Err(Errno::EEXIST),
+            Some(&id) => id,
+            None => {
+                let next =
+                    crate::namespaces::next_number(serials.last_id, self.first.pid_max(), used);
+                serials.last_id = next.ok_or(Errno::EAGAIN)?;
+                serials.handed_out = serials.handed_out.wrapping_add(1);
+                serials.last_id
+            }
         };
-        // When the namespaces refuse it, the ID is free again, as Linux's
-        // `alloc_pid` gives back what it took (`out_free`).
-        if let Err(error) = space.enter(id, &set_tid[..set_tid.len().min(levels.len() - 1)]) {
-            self.free(&[id]);
-            return Err(error);
+        if !seats.open() {
+            return Err(Errno::ENOMEM);
         }
+        seats.fill(id);
+        serials.bind(id);
         if !space.is_first() {
-            self.serials().spaces.insert(id, Arc::clone(space));
+            serials.spaces.insert(id, Arc::clone(space));
         }
         Ok(id)
+    }
+    /// Whether a caller of `credentials` may choose `number` for a task of PID
+    /// namespace `level`: `EINVAL` unless it is from 1 to below its
+    /// `pid_max`, and `EPERM` without CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
+    /// in the user namespace owning it.
+    fn may_take(
+        number: u32,
+        level: &Namespace,
+        credentials: &crate::credentials::Credentials,
+    ) -> Result<(), Errno> {
+        use crate::credentials::{CAP_CHECKPOINT_RESTORE, CAP_SYS_ADMIN};
+        if !(1..level.pid_max()).contains(&number) {
+            return Err(Errno::EINVAL);
+        }
+        [CAP_SYS_ADMIN, CAP_CHECKPOINT_RESTORE]
+            .into_iter()
+            .any(|capability| credentials.capable_in(capability, level.owner()))
+            .then_some(())
+            .ok_or(Errno::EPERM)
     }
     pub(crate) fn insert(
         &self,
@@ -1140,7 +1158,7 @@ impl Processes {
         if let Some(entry) = entries.get_mut(&pid) {
             entry.terminal = Some(Arc::clone(terminal));
         }
-        terminal.control(session, self.task_ref(pgid));
+        terminal.control(self.kept_task(sid), self.kept_task(pgid));
         Ok(())
     }
     /// An open of `terminal` without `O_NOCTTY` by `pid`, as Linux's
@@ -1154,7 +1172,7 @@ impl Processes {
             && terminal.session().is_none()
         {
             entry.terminal = Some(Arc::clone(terminal));
-            terminal.control(self.task_ref(entry.sid), self.task_ref(entry.pgid));
+            terminal.control(self.kept_task(entry.sid), self.kept_task(entry.pgid));
         }
     }
     /// `TIOCNOTTY` from `pid`, whose controlling terminal `terminal` is: a
@@ -2407,6 +2425,21 @@ impl Processes {
     pub(crate) fn task_ref(&self, id: u32) -> TaskRef {
         let serial = self.serials().by_id.get(&id).copied().unwrap_or(0);
         TaskRef { id, serial }
+    }
+    /// [`Self::task_ref`] with its numbers, to show what it names once that
+    /// is gone.
+    pub(crate) fn kept_task(&self, id: u32) -> KeptTask {
+        let serials = self.serials();
+        KeptTask {
+            task: TaskRef {
+                id,
+                serial: serials.by_id.get(&id).copied().unwrap_or(0),
+            },
+            numbers: serials
+                .spaces
+                .get(&id)
+                .map_or_else(Default::default, |space| space.keep(id)),
+        }
     }
     /// The machine, to name tasks with where it is not at hand.
     pub(crate) fn machine_ref(self: &Arc<Self>) -> MachineRef {
@@ -4367,8 +4400,13 @@ impl Kernel {
         // credentials it gave.
         let own = self.group.namespaces(thread.tid);
         let msgqueue = self.processes.soft_limit(self.process.pid, 12);
-        let credentials =
-            crate::namespaces::user_for(&own, &thread.state.credentials, flags, msgqueue)?;
+        let credentials = crate::namespaces::user_for(
+            &own,
+            &thread.state.credentials,
+            flags,
+            msgqueue,
+            self.files.chrooted(),
+        )?;
         crate::namespaces::check(flags, credentials.administers_own())?;
         let mut mounts = None;
         if flags & NAMESPACES != 0 {
@@ -4518,10 +4556,13 @@ impl Kernel {
     /// flag). Each is checked in Linux's order (`validate_nsset`) before
     /// any is entered: a user namespace must not be the thread's own, nor be
     /// entered by a thread sharing its memory or working directory
-    /// (`EINVAL`), and needs CAP_SYS_ADMIN in it (`EPERM`), which then gives
+    /// (`EINVAL`), nor by a chrooted one without CAP_SYS_CHROOT in its own
+    /// (`EPERM`, since Linux's 2f5b01184af4; 7.0 lets it), and needs
+    /// CAP_SYS_ADMIN in it (`EPERM`), which then gives
     /// the thread every capability there, for the checks after it; a mount
     /// namespace needs CAP_SYS_ADMIN and CAP_SYS_CHROOT, and a working
-    /// directory no other thread shares when it is all that is entered; a
+    /// directory no other thread shares (with other kinds too since Linux's
+    /// 948e604aca8a; 7.0 then looks at a copy of it); a
     /// time namespace a thread alone in its memory (`EUSERS`); every one
     /// CAP_SYS_ADMIN over it, in the user namespace that owns it, and in
     /// the thread's own (`EPERM`); a PID namespace is the thread's own or
@@ -4616,7 +4657,9 @@ impl Kernel {
                     {
                         return Err(Errno::EINVAL);
                     }
-                    if !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, &target) {
+                    if self.files.chrooted() && !credentials.may_chroot()
+                        || !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, &target)
+                    {
                         return Err(Errno::EPERM);
                     }
                     credentials =
@@ -4625,10 +4668,7 @@ impl Kernel {
                 Kind::Mnt if !admin || credentials.effective & CAP_SYS_CHROOT == 0 => {
                     return Err(Errno::EPERM);
                 }
-                // With more than the mount namespace, Linux enters it with
-                // a copy of the working directory, which it then gives the
-                // shared one.
-                Kind::Mnt if flags == ns::CLONE_NEWNS && self.files.shares_fs() => {
+                Kind::Mnt if self.files.shares_fs() => {
                     return Err(Errno::EINVAL);
                 }
                 Kind::Time
@@ -4796,8 +4836,13 @@ impl Kernel {
         // copy_creds first, whose new user namespace the others are in.
         let own = self.group.namespaces(parent.tid);
         let msgqueue = self.processes.soft_limit(self.process.pid, 12);
-        let credentials =
-            crate::namespaces::user_for(&own, &parent.state.credentials, namespaces, msgqueue)?;
+        let credentials = crate::namespaces::user_for(
+            &own,
+            &parent.state.credentials,
+            namespaces,
+            msgqueue,
+            self.files.chrooted(),
+        )?;
         // copy_files, before copy_mm: a copy of the table fails when
         // `fs.nr_open` no longer lets one hold its numbers (`EMFILE`).
         let mut files = self
@@ -6621,7 +6666,8 @@ impl Kernel {
         // Linux walks the robust list on the old image's memory
         // (`futex_exec_release`), and the new program has none.
         if let Some(head) = self.group.take_robust_list(thread.tid) {
-            crate::futex::exit_robust_list(&self.group.futexes, mem, thread.tid, head);
+            let number = self.pid_space(thread.tid).number(thread.tid);
+            crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
         }
         // The program runs in the namespaces of the thread that ran it, and
         // in the time namespace its children take.

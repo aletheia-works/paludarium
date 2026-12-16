@@ -62,17 +62,23 @@ pub(crate) fn check(flags: u64, administers: bool) -> Result<(), Errno> {
 /// `CLONE_NEWUSER`, in a new user namespace in its own, which it owns and
 /// has every capability in (Linux's `create_user_ns` and
 /// `set_cred_user_ns`), which keeps the thread's `RLIMIT_MSGQUEUE` soft
-/// limit `msgqueue` as the most its users' message queues may charge.
+/// limit `msgqueue` as the most its users' message queues may charge. A
+/// thread whose root `chroot` moved (`chrooted`) may not make one, as its
+/// `CAP_SYS_CHROOT` there would let it out (`EPERM`).
 pub(crate) fn user_for(
     namespaces: &Namespaces,
     creds: &crate::credentials::Credentials,
     flags: u64,
     msgqueue: u64,
+    chrooted: bool,
 ) -> Result<crate::credentials::Credentials, Errno> {
     if flags & CLONE_NEWUSER == 0 {
         return Ok(creds.clone());
     }
     let user = Namespace::new_user(&creds.user.0, namespaces.next_inode(), creds, msgqueue)?;
+    if chrooted {
+        return Err(Errno::EPERM);
+    }
     Ok(creds.in_user_namespace(crate::users::UserNs(user)))
 }
 /// `__NEW_UTS_LEN`: the longest host or domain name.
@@ -187,7 +193,7 @@ pub(crate) struct UtsNames {
 /// The fields of a UTS namespace's names that nothing changes, as `uname`
 /// and `/proc/sys/kernel` show them: the host's kernel is not revealed.
 pub(crate) const SYSNAME: &[u8] = b"Linux";
-pub(crate) const RELEASE: &[u8] = b"6.12.0-paludarium";
+pub(crate) const RELEASE: &[u8] = paludarium_types::LINUX_RELEASE.as_bytes();
 pub(crate) const VERSION: &[u8] = b"#1 SMP PREEMPT_DYNAMIC";
 pub(crate) const MACHINE: &[u8] = b"x86_64";
 
@@ -501,16 +507,50 @@ struct Numbers {
     reboot: Option<i32>,
 }
 impl Numbers {
-    /// The next number below `pid_max` that no task has ([`next_number`]),
-    /// as `idr_alloc_cyclic` skips those `set_tid` took; `EAGAIN` when
-    /// there is none.
-    fn next_free(&mut self, pid_max: u32) -> Result<u32, Errno> {
-        let number = next_number(self.last, pid_max, |number| {
-            self.by_number.contains_key(&number)
-        })
-        .ok_or(Errno::EAGAIN)?;
-        self.last = number;
-        Ok(number)
+    /// The number a new task is to have: `wanted`, which `set_tid` gives, or
+    /// the next free one below `pid_max` ([`next_number`]; `EAGAIN` when
+    /// there is none). `EEXIST` for a wanted one that a task has, and
+    /// `EINVAL` for one other than 1 while there is no init. The numbering
+    /// starts at 1 until there is, whatever was picked for a task that then
+    /// failed.
+    fn pick(&mut self, wanted: Option<u32>, pid_max: u32) -> Result<u32, Errno> {
+        if self.init.is_none() {
+            self.last = 0;
+        }
+        let used = |number| self.by_number.contains_key(&number);
+        if let Some(number) = wanted {
+            return if used(number) {
+                Err(Errno::EEXIST)
+            } else if number != 1 && self.init.is_none() {
+                Err(Errno::EINVAL)
+            } else {
+                Ok(number)
+            };
+        }
+        self.last = next_number(self.last, pid_max, used).ok_or(Errno::EAGAIN)?;
+        Ok(self.last)
+    }
+}
+/// The numbers picked for a task about to be made in the nested PID
+/// namespaces it joins, from its own out, which stay locked until it has
+/// them ([`Seats::fill`]). Dropped, they leave no task: only the numbers
+/// handed out in turn have moved on.
+pub(crate) struct Seats<'a>(Vec<(std::sync::MutexGuard<'a, Numbers>, u32)>);
+impl Seats<'_> {
+    /// Whether each namespace still takes tasks: not once its init has
+    /// exited.
+    pub(crate) fn open(&self) -> bool {
+        self.0.iter().all(|(numbers, _)| !numbers.closed)
+    }
+    /// Gives task `id` its numbers; one numbered 1 is the init there.
+    pub(crate) fn fill(self, id: u32) {
+        for (mut numbers, number) in self.0 {
+            numbers.by_task.insert(id, number);
+            numbers.by_number.insert(number, id);
+            if number == 1 {
+                numbers.init = Some(id);
+            }
+        }
     }
 }
 impl Namespace {
@@ -623,6 +663,15 @@ impl Namespace {
             .find(|(inode, _)| *inode == self.inode)
             .map_or(0, |&(_, number)| number)
     }
+    /// Task `id`'s number here by the numbers `kept` of it, whether or not
+    /// it is still there (`pid_nr_ns`): its ID in the first PID namespace.
+    pub(crate) fn number_kept(&self, id: u32, kept: &KeptPid) -> u32 {
+        if self.is_first() {
+            id
+        } else {
+            self.number_of(kept)
+        }
+    }
     /// This PID namespace and each one it is in, from the first down to it,
     /// as Linux's `pid->numbers` holds a task's numbers by level.
     pub(crate) fn levels(&self) -> Vec<&Namespace> {
@@ -635,46 +684,35 @@ impl Namespace {
         levels.reverse();
         levels
     }
-    /// Gives task `id` a number in this PID namespace and in each one it is
-    /// in but the first, as Linux's `alloc_pid`: the numbers of `set_tid`
-    /// (`clone3`'s), from this namespace out, then the next free one below
-    /// each other's `pid_max` (`EAGAIN` when there is none). `ENOMEM` when
-    /// its init has exited (as there, only this namespace's is looked at),
-    /// `EEXIST` for a number of `set_tid` that is taken, and the first task
-    /// of a namespace is its init. On a failure it has no number in any.
-    pub(crate) fn enter(&self, id: u32, set_tid: &[u32]) -> Result<(), Errno> {
-        if self.is_first() {
-            return Ok(());
-        }
-        if self.numbers().closed {
+    /// Picks a new task's numbers in this PID namespace and each one it is in
+    /// but the first: those `wanted`, from this one out, and then the next
+    /// free ones ([`Numbers::pick`]).
+    pub(crate) fn seats(&self, wanted: &[u32]) -> Result<Seats<'_>, Errno> {
+        let wanted = wanted
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::repeat(None));
+        std::iter::successors(Some(self), |space| space.pids.parent.as_deref())
+            .filter(|space| !space.is_first())
+            .zip(wanted)
+            .map(|(space, wanted)| {
+                let mut numbers = space.numbers();
+                let number = numbers.pick(wanted, space.pid_max())?;
+                Ok((numbers, number))
+            })
+            .collect::<Result<_, _>>()
+            .map(Seats)
+    }
+    /// Makes `id` a task here, as [`crate::processes::Processes::allocate_in`]
+    /// does.
+    #[cfg(test)]
+    pub(crate) fn enter(&self, id: u32, wanted: &[u32]) -> Result<(), Errno> {
+        let seats = self.seats(wanted)?;
+        if !seats.open() {
             return Err(Errno::ENOMEM);
         }
-        let mut at = self;
-        let mut level = 0;
-        while let Some(parent) = &at.pids.parent {
-            let mut numbers = at.numbers();
-            let number = match set_tid.get(level) {
-                Some(&number) if numbers.by_number.contains_key(&number) => Err(Errno::EEXIST),
-                Some(&number) => Ok(number),
-                None => numbers.next_free(at.pid_max()),
-            };
-            let number = match number {
-                Ok(number) => number,
-                Err(error) => {
-                    drop(numbers);
-                    self.leave(id);
-                    return Err(error);
-                }
-            };
-            numbers.by_task.insert(id, number);
-            numbers.by_number.insert(number, id);
-            if number == 1 {
-                numbers.init = Some(id);
-            }
-            drop(numbers);
-            at = parent;
-            level += 1;
-        }
+        seats.fill(id);
         Ok(())
     }
     /// Forgets task `id`, which is gone, in this PID namespace and in each
@@ -1107,6 +1145,50 @@ mod tests {
         inner.pid.close();
         assert_eq!(inner.pid.enter(11, &[]), Err(Errno::ENOMEM));
         assert_eq!(outer.pid.number(11), 0);
+    }
+
+    /// A namespace made in another whose init has exited since takes no
+    /// first task (Linux master, b64a9f67e082).
+    #[test]
+    fn a_namespace_below_one_whose_init_exited_takes_no_task() {
+        let make = |within: &Namespaces| {
+            within
+                .for_child(CLONE_NEWPID, false, crate::users::first())
+                .unwrap()
+        };
+        let outer = make(&Namespaces::default());
+        outer.pid.enter(7, &[]).unwrap();
+        let unborn = make(&outer);
+        outer.pid.leave(7);
+        outer.pid.close();
+        for _ in 0..2 {
+            assert_eq!(unborn.pid.enter(9, &[]), Err(Errno::ENOMEM));
+            assert_eq!((unborn.pid.number(9), outer.pid.number(9)), (0, 0));
+            assert_eq!(unborn.pid.init(), None);
+        }
+    }
+
+    /// A first task that fails leaves its namespace as new: the next one is
+    /// its init, 1.
+    #[test]
+    fn a_failed_first_task_leaves_number_1_to_the_next() {
+        let outer = Namespaces::default()
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap();
+        outer.pid.enter(7, &[]).unwrap();
+        let inner = outer
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap();
+        // 1 in the new namespace, and one taken in the other.
+        assert_eq!(inner.pid.enter(8, &[1, 1]), Err(Errno::EEXIST));
+        assert_eq!(inner.pid.init(), None);
+        // 1 picked in turn, and then none free in the other.
+        outer.pid.set_pid_max(2);
+        assert_eq!(inner.pid.enter(8, &[]), Err(Errno::EAGAIN));
+        assert_eq!(inner.pid.number(8), 0);
+        outer.pid.set_pid_max(PID_MAX);
+        inner.pid.enter(9, &[]).unwrap();
+        assert_eq!((inner.pid.number(9), inner.pid.init()), (1, Some(9)));
     }
 
     #[test]

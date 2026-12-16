@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NLM_F_REQUEST 1
@@ -153,12 +154,41 @@ static long slurp(const char *path) {
     text[all < 0 ? 0 : all] = 0;
     return all;
 }
+/* Reads /proc/net/ipv6_route into `text`, each route's reference and use
+   counts as 0: they move with what uses the route, and are not printed. */
+static long read_routes(void) {
+    long n = slurp("/proc/net/ipv6_route");
+    for (char *line = text, *next; (next = strchr(line, '\n')); line = next + 1)
+        if (next - line > 130) memcpy(line + 114, "00000000 00000000", 17);
+    return n;
+}
+/* Reads the routes until two readings 20 ms apart are the same,
+   for 10 s at most. Linux ends an address's duplicate address detection
+   from a work queue, also without any detection to do, and that gives every
+   node of the routes' tree a new number (rt_genid_bump_ipv6). One reading
+   that meets it starts over from the tree's root and gives what it gave
+   before again (ipv6_route_check_sernum, whose walker counts none of the
+   nodes it gave). No line is taken out: one that Linux keeps giving
+   twice is printed twice. */
+static long settled_routes(void) {
+    static char before[sizeof text];
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    long n = read_routes();
+    for (int tries = 0; tries < 500; tries++) {
+        strcpy(before, text);
+        nanosleep(&pause, NULL);
+        n = read_routes();
+        if (!strcmp(before, text)) return n;
+    }
+    printf("the routes never settled\n");
+    return n;
+}
 static int compare(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 /* Prints the lines of `path` as they are, or sorted; of `ipv6_route` its
    counts masked, and of `dev` the names alone. */
 enum how { AS_IT_IS, SORTED, ROUTES6, DEVICES };
 static void show(const char *path, enum how how) {
-    long n = slurp(path);
+    long n = how == ROUTES6 ? settled_routes() : slurp(path);
     printf("%s: %ld\n", path, how == DEVICES && n > 0 ? 1 : n);
     char *lines[256];
     size_t count = 0;

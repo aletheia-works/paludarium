@@ -17,9 +17,11 @@
 //! inodes, so they follow a renamed directory and every link of a file, and
 //! ports by number.
 //!
-//! Each layer also belongs to a hierarchy, Linux's `landlock_hierarchy`: the
-//! domains made from it share it, and a scope keeps a thread from what lives
-//! outside its own hierarchy at that layer.
+//! A domain made from another shares its layers, so what lives inside a
+//! layer is what has that layer too: a scope keeps a thread from all else.
+//!
+//! The checks here ask what each layer allows at a place ([`Domain::rights`])
+//! and compare that with what the call needs.
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
@@ -76,8 +78,8 @@ const RESTRICT_SELF_TSYNC: u32 = 1 << 3;
 /// Every `landlock_restrict_self` flag of this ABI.
 const RESTRICT_SELF: u32 = (1 << 4) - 1;
 
-/// The next hierarchy a `landlock_restrict_self` makes.
-static HIERARCHIES: AtomicU64 = AtomicU64::new(1);
+/// The ID of the next layer a `landlock_restrict_self` makes.
+static LAYERS: AtomicU64 = AtomicU64::new(1);
 
 /// A file or directory, as `stat` names it: device and inode.
 pub(crate) type Object = (u64, u64);
@@ -93,24 +95,56 @@ pub(crate) struct Ruleset {
     status: crate::files::StatusFlags,
 }
 
-/// An enforced stack of rulesets (Linux's domain).
+/// An enforced ruleset.
 #[derive(Debug)]
-pub(crate) struct Domain {
-    /// The file system rights each layer handles, the oldest first, with
-    /// `REFER` when it handles any (`landlock_upgrade_handled_access_masks`).
-    layers: Vec<u64>,
-    /// The network rights each layer handles.
-    net: Vec<u64>,
-    /// What each layer scopes.
-    scopes: Vec<u64>,
-    /// The hierarchy of each layer: a domain made from another shares its
-    /// layers' hierarchies.
-    hierarchies: Vec<u64>,
-    /// For each object, the layers with a rule on it and what that rule
-    /// allows.
-    rules: BTreeMap<Object, Vec<(usize, u64)>>,
-    /// For each port, the same.
-    ports: BTreeMap<u16, Vec<(usize, u64)>>,
+struct Layer {
+    id: u64,
+    /// The file system rights it handles, with `REFER` when there are any:
+    /// such a layer denies `REFER` whether or not its ruleset named it.
+    files: u64,
+    /// The network rights it handles.
+    net: u64,
+    /// What it scopes.
+    scopes: u64,
+    /// What its rules allow on and beneath each object.
+    rules: BTreeMap<Object, u64>,
+    /// What its rules allow on each TCP port.
+    ports: BTreeMap<u16, u64>,
+}
+
+/// The layers a thread is under, the oldest first.
+#[derive(Debug)]
+pub(crate) struct Domain(Vec<Arc<Layer>>);
+
+impl Domain {
+    /// What each layer allows of the file system rights `wanted` to one who
+    /// is at all of `places`: what it does not handle, and what its rules on
+    /// them add up to. Looks at no more of them than it takes.
+    fn rights<'a>(
+        &self,
+        identity: Identity<'_>,
+        places: impl Iterator<Item = &'a [u8]>,
+        wanted: u64,
+    ) -> Vec<u64> {
+        let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
+        for place in places {
+            if rights.iter().all(|r| *r == wanted) {
+                break;
+            }
+            let Some(object) = identity(place) else {
+                continue;
+            };
+            for (right, layer) in rights.iter_mut().zip(&self.0) {
+                *right |= wanted & layer.rules.get(&object).copied().unwrap_or(0);
+            }
+        }
+        rights
+    }
+    /// What all the layers allow of `wanted` on the file at `path`.
+    fn allowed(&self, identity: Identity<'_>, path: &[u8], wanted: u64) -> u64 {
+        let rights = self.rights(identity, upwards(path), wanted);
+        rights.iter().fold(wanted, |all, r| all & r)
+    }
 }
 
 /// A thread's domain, kept with its credentials: threads, processes and
@@ -133,138 +167,57 @@ impl Landlock {
     /// Whether a domain handles any file system right, which then refuses
     /// `mount` and `umount2` (`hook_sb_mount`, `hook_sb_umount`).
     pub(crate) fn handles_fs(&self) -> bool {
-        self.applicable(FS).is_some()
+        self.on_files().is_some()
     }
-    /// The domain, if one handles any of the file system rights `request`.
-    fn applicable(&self, request: u64) -> Option<&Domain> {
-        self.0
-            .as_deref()
-            .filter(|d| d.layers.iter().any(|h| h & request != 0))
+    /// The domain, if it handles any file system right.
+    fn on_files(&self) -> Option<&Domain> {
+        let domain = self.0.as_deref()?;
+        domain.0.iter().any(|l| l.files != 0).then_some(domain)
     }
-    /// The domain, if one handles any of the network rights `request`.
-    fn applicable_net(&self, request: u64) -> Option<&Domain> {
-        self.0
-            .as_deref()
-            .filter(|d| d.net.iter().any(|h| h & request != 0))
+    /// The domain's layers, the oldest first.
+    fn layers(&self) -> &[Arc<Layer>] {
+        self.0.as_deref().map_or(&[], |d| &d.0)
     }
-    /// The hierarchies of the domain's layers, the oldest first.
-    fn hierarchies(&self) -> &[u64] {
-        self.0.as_deref().map_or(&[], |d| &d.hierarchies)
+    /// Whether what this domain is for lives inside `layer`.
+    fn inside(&self, layer: &Layer) -> bool {
+        self.layers().iter().any(|l| l.id == layer.id)
     }
 }
 
-/// `domain_is_scoped`: whether `client`, scoping `scope`, may not reach what
-/// belongs to `server`. A layer of the client that scopes it keeps the client
-/// from anything outside that layer's hierarchy, so the server must share it.
+/// Whether `client` may not reach what belongs to `server` for `scope`: one
+/// of the client's layers scopes it, and the server is not inside that one.
 pub(crate) fn scoped(client: &Landlock, server: &Landlock, scope: u64) -> bool {
-    let Some(domain) = client.0.as_deref() else {
-        return false;
-    };
-    let theirs = server.hierarchies();
-    domain
-        .scopes
+    client
+        .layers()
         .iter()
-        .zip(&domain.hierarchies)
-        .enumerate()
-        .any(|(layer, (scopes, hierarchy))| {
-            scopes & scope != 0 && theirs.get(layer) != Some(hierarchy)
-        })
+        .any(|layer| layer.scopes & scope != 0 && !server.inside(layer))
 }
 
-/// A domain whose layers scope `scopes` and belong to `hierarchies`, for
-/// tests.
+/// A domain whose layers scope `scopes` and have the IDs `ids`, for tests.
 #[cfg(test)]
-pub(crate) fn scoping(scopes: &[u64], hierarchies: &[u64]) -> Landlock {
-    Landlock(Some(Arc::new(Domain {
-        layers: vec![0; scopes.len()],
-        net: vec![0; scopes.len()],
-        scopes: scopes.to_vec(),
-        hierarchies: hierarchies.to_vec(),
-        rules: BTreeMap::new(),
-        ports: BTreeMap::new(),
-    })))
-}
-
-/// `domain_scope_le`, Landlock's ptrace check: `tracer` may act on `tracee`
-/// when the tracer has no domain or the tracee's descends from it.
-pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
-    let mine = tracer.hierarchies();
-    let Some(top) = mine.last() else {
-        return true;
-    };
-    tracee.hierarchies().get(mine.len() - 1) == Some(top)
-}
-
-/// For each layer, the requested rights it handles that no rule granted yet
-/// (Linux's `layer_access_masks`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Masks(Vec<u64>);
-
-impl Masks {
-    /// `landlock_init_layer_masks`: the masks for the file system rights
-    /// `request`, and which of it any layer handles. One that handles no
-    /// file right does not handle `REFER` either
-    /// (`landlock_get_fs_access_mask` since Linux's 0ad8ea7fa7dc).
-    fn new(domain: &Domain, request: u64) -> (u64, Masks) {
-        Self::of(domain.layers.iter().copied(), request)
-    }
-    /// The masks for `request`, of layers that handle `handled`.
-    fn of(handled: impl Iterator<Item = u64>, request: u64) -> (u64, Masks) {
-        let masks: Vec<u64> = handled.map(|h| h & request).collect();
-        let handled = masks.iter().fold(0, |a, m| a | m);
-        (handled, Masks(masks))
-    }
-    fn allowed(&self) -> bool {
-        self.0.iter().all(|m| *m == 0)
-    }
-    /// `landlock_unmask_layers`: what a rule on an object grants. Returns
-    /// whether every layer is now satisfied.
-    fn unmask(&mut self, domain: &Domain, object: Option<Object>) -> bool {
-        self.grant(object.and_then(|o| domain.rules.get(&o)))
-    }
-    /// What `rule`, for each of its layers, grants.
-    fn grant(&mut self, rule: Option<&Vec<(usize, u64)>>) -> bool {
-        for (layer, allowed) in rule.into_iter().flatten() {
-            self.0[*layer] &= !allowed;
-        }
-        self.allowed()
-    }
-    /// `scope_to_request`: keeps only `request`, and returns whether all of
-    /// it is granted.
-    fn scope(&mut self, request: u64) -> bool {
-        for m in &mut self.0 {
-            *m &= request;
-        }
-        self.allowed()
-    }
-    /// The rights some layer still lacks.
-    fn missing(&self) -> u64 {
-        self.0.iter().fold(0, |a, m| a | m)
-    }
-}
-
-/// `may_refer`: a child under `src_parent` would not gain rights under
-/// `new_parent`. The masks hold what is not granted, so what is denied to
-/// the child where it is must stay denied where it goes.
-fn may_refer(
-    src_parent: &Masks,
-    src_child: &Masks,
-    new_parent: &Masks,
-    child_is_dir: bool,
-) -> bool {
-    src_parent
-        .0
-        .iter()
-        .zip(&src_child.0)
-        .zip(&new_parent.0)
-        .all(|((parent, child), new)| {
-            let (mut child, mut new) = (parent & child, *new);
-            if !child_is_dir {
-                child &= ACCESS_FILE;
-                new &= ACCESS_FILE;
-            }
-            child & !new == 0
+pub(crate) fn scoping(scopes: &[u64], ids: &[u64]) -> Landlock {
+    let layer = |(&scopes, &id): (&u64, &u64)| {
+        Arc::new(Layer {
+            id,
+            files: 0,
+            net: 0,
+            scopes,
+            rules: BTreeMap::new(),
+            ports: BTreeMap::new(),
         })
+    };
+    Landlock(Some(Arc::new(Domain(
+        scopes.iter().zip(ids).map(layer).collect(),
+    ))))
+}
+
+/// Whether `tracer` may act on `tracee`, as far as their domains go: the
+/// tracee is inside the newest of the tracer's layers, if it has any.
+pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
+    tracer
+        .layers()
+        .last()
+        .is_none_or(|newest| tracee.inside(newest))
 }
 
 /// The parent directory of an absolute, normalised path; `/` is its own.
@@ -275,35 +228,16 @@ pub(crate) fn parent(path: &[u8]) -> &[u8] {
     }
 }
 
-/// The mount point of the mount that holds `path`.
-fn mount_root(c: &Context<'_>, path: &[u8]) -> Vec<u8> {
-    c.files.fs().mount_root(path)
+/// `path` and the directories above it, up to `/`.
+fn upwards(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::successors(Some(path), |&at| (at != b"/").then(|| parent(at)))
 }
 
 /// How a check names the object at a resolved path.
 type Identity<'a> = &'a dyn Fn(&[u8]) -> Option<Object>;
 
-/// Walks from `path` up to `/`, granting what each object's rule allows
-/// (`is_access_to_paths_allowed` for one path). Returns whether every layer
-/// was satisfied.
-fn walk(identity: Identity<'_>, domain: &Domain, path: &[u8], masks: &mut Masks) -> bool {
-    if masks.allowed() {
-        return true;
-    }
-    let mut here = path.to_vec();
-    loop {
-        if masks.unmask(domain, identity(&here)) {
-            return true;
-        }
-        if here == b"/" {
-            return false;
-        }
-        here = parent(&here).to_vec();
-    }
-}
-
-/// `current_check_access_path`: `request` on the file or directory at the
-/// resolved path `path`, `EACCES` when a layer does not allow it.
+/// `request` on the file or directory at the resolved path `path`, `EACCES`
+/// when a layer does not allow it.
 pub(crate) fn check(c: &Context<'_>, path: &[u8], request: u64) -> Result<(), Errno> {
     check_with(
         &c.process.credentials.landlock,
@@ -320,18 +254,13 @@ pub(crate) fn check_with(
     path: &[u8],
     request: u64,
 ) -> Result<(), Errno> {
-    let Some(domain) = landlock.applicable(request) else {
-        return Ok(());
-    };
-    let (_, mut masks) = Masks::new(domain, request);
-    if walk(identity, domain, path, &mut masks) {
-        Ok(())
-    } else {
-        Err(Errno(13))
+    match &landlock.0 {
+        Some(domain) if domain.allowed(identity, path, request) != request => Err(Errno::EACCES),
+        _ => Ok(()),
     }
 }
 
-/// `hook_file_open`: the rights an open needs (`READ_DIR` for a directory,
+/// The rights an open needs (`READ_DIR` for a directory,
 /// else `READ_FILE`, `WRITE_FILE` and `EXECUTE` as its mode asks) on the
 /// file at `path`, with `stat` its status. Returns the rights the open file
 /// description keeps (`TRUNCATE`, and `IOCTL_DEV` for a device), all of them
@@ -344,7 +273,7 @@ pub(crate) fn open(
     write: bool,
     exec: bool,
 ) -> Result<u64, Errno> {
-    let Some(domain) = c.process.credentials.landlock.applicable(FS) else {
+    let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(FS);
     };
     let mut request = 0;
@@ -365,11 +294,9 @@ pub(crate) fn open(
     if is_device(stat) {
         full |= IOCTL_DEV;
     }
-    let (_, mut masks) = Masks::new(domain, full);
-    walk(&|p| crate::files::identity(c, p), domain, path, &mut masks);
-    let allowed = full & !masks.missing();
+    let allowed = domain.allowed(&|p| crate::files::identity(c, p), path, full);
     if request & !allowed != 0 {
-        return Err(Errno(13));
+        return Err(Errno::EACCES);
     }
     Ok(allowed)
 }
@@ -408,58 +335,54 @@ pub(crate) fn ioctl(allowed: u64, stat: &FileStat, command: u32) -> Result<(), E
     }
 }
 
-/// `current_check_access_socket`: `bind` (`BIND_TCP`) or `connect`
-/// (`CONNECT_TCP`) of a TCP socket of `v6` or IPv4 to the address `raw`,
-/// before the protocol looks at it. Only the port matters; a family other
-/// than IPv4, IPv6 and `AF_UNSPEC` is the protocol's to refuse.
+/// `bind` (`BIND_TCP`) or `connect` (`CONNECT_TCP`) of a TCP socket of `v6`
+/// or IPv4 to the address `raw`, before the protocol looks at it: `EACCES`
+/// when a layer does not allow the port, after what [`port_of`] finds wrong.
 pub(crate) fn socket(c: &Context<'_>, v6: bool, raw: &[u8], request: u64) -> Result<(), Errno> {
-    const AF_UNSPEC: u16 = 0;
-    const AF_INET: u16 = 2;
-    const AF_INET6: u16 = 10;
-    // sizeof(struct sockaddr_in) and SIN6_LEN_RFC2133.
-    const V4_LEN: usize = 16;
-    const V6_LEN: usize = 24;
-    let Some(domain) = c.process.credentials.landlock.applicable_net(request) else {
+    let layers = c.process.credentials.landlock.layers();
+    let mut asked = layers.iter().filter(|l| l.net & request != 0).peekable();
+    if asked.peek().is_none() {
+        return Ok(());
+    }
+    let Some(port) = port_of(v6, raw, request == BIND_TCP)? else {
         return Ok(());
     };
-    if raw.len() < 2 {
-        return Err(Errno::EINVAL);
-    }
-    let family = u16::from_le_bytes([raw[0], raw[1]]);
-    let length = match family {
-        // Dissolving a connection is always allowed.
-        AF_UNSPEC if request == CONNECT_TCP => return Ok(()),
-        // IPv4 binds the unspecified address of AF_UNSPEC as AF_INET; IPv6
-        // never does.
-        AF_UNSPEC if v6 => {
-            return Err(if raw.len() < V6_LEN {
-                Errno::EINVAL
-            } else {
-                Errno(97) // EAFNOSUPPORT
-            });
-        }
-        AF_UNSPEC => {
-            if raw.len() >= V4_LEN && raw[4..8] != [0; 4] {
-                return Err(Errno(97));
-            }
-            V4_LEN
-        }
-        AF_INET => V4_LEN,
-        AF_INET6 => V6_LEN,
-        _ => return Ok(()),
-    };
-    if raw.len() < length {
-        return Err(Errno::EINVAL);
-    }
-    if family != AF_UNSPEC && family != if v6 { AF_INET6 } else { AF_INET } {
-        return Err(Errno::EINVAL);
-    }
-    let port = u16::from_be_bytes([raw[2], raw[3]]);
-    let (handled, mut masks) = Masks::of(domain.net.iter().copied(), request);
-    if handled == 0 || masks.grant(domain.ports.get(&port)) {
+    if asked.all(|l| l.ports.get(&port).is_some_and(|rule| rule & request != 0)) {
         Ok(())
     } else {
-        Err(Errno(13))
+        Err(Errno::EACCES)
+    }
+}
+
+/// The TCP port the address `raw` names for a socket of `v6` or IPv4 that
+/// binds or else connects; none for one that asks for no port: `AF_UNSPEC`,
+/// which dissolves a connection, and a family that is neither IPv4's nor
+/// IPv6's, which is the protocol's to refuse. Too short an address is
+/// `EINVAL`, and so is the other family's.
+fn port_of(v6: bool, raw: &[u8], binds: bool) -> Result<Option<u16>, Errno> {
+    const UNSPEC: u16 = 0;
+    const V4: u16 = 2;
+    const V6: u16 = 10;
+    const EAFNOSUPPORT: Errno = Errno(97);
+    let &[a, b, ref rest @ ..] = raw else {
+        return Err(Errno::EINVAL);
+    };
+    let family = u16::from_le_bytes([a, b]);
+    if !matches!(family, V4 | V6) && (family != UNSPEC || !binds) {
+        return Ok(None);
+    }
+    // To bind, AF_UNSPEC stands for the socket's own family. An IPv6 address
+    // may lack its last field, the scope.
+    let as_v6 = family == V6 || family == UNSPEC && v6;
+    if raw.len() < if as_v6 { 24 } else { 16 } {
+        return Err(Errno::EINVAL);
+    }
+    match rest {
+        // IPv6 does not bind one, and IPv4 only the address 0.0.0.0.
+        _ if family == UNSPEC && v6 => Err(EAFNOSUPPORT),
+        [_, _, ip @ ..] if family == UNSPEC && !ip.starts_with(&[0; 4]) => Err(EAFNOSUPPORT),
+        &[high, low, ..] if as_v6 == v6 => Ok(Some(u16::from_be_bytes([high, low]))),
+        _ => Err(Errno::EINVAL),
     }
 }
 
@@ -479,167 +402,138 @@ pub(crate) fn make_access(mode: u32, rdev: u64) -> u64 {
     }
 }
 
-/// `maybe_remove`: the right to remove the file of `stat`, if there is one.
-fn remove_access(stat: Option<&FileStat>) -> u64 {
-    match stat {
-        None => 0,
-        Some(s) if s.mode & 0o170000 == 0o040000 => REMOVE_DIR,
-        Some(_) => REMOVE_FILE,
-    }
-}
-
-/// The rights a rule directly on `object` gives, for each layer (the
-/// masks of `REFER`'s children).
-fn child_masks(domain: &Domain, object: Option<Object>) -> Masks {
-    let (_, mut masks) = Masks::new(domain, FS);
-    masks.unmask(domain, object);
-    masks
-}
-
-/// `collect_domain_accesses`: every right of every layer, granted by the
-/// rules from `dir` up to the mount root `root`. Returns whether every
-/// layer got all of them.
-fn collect(
-    identity: Identity<'_>,
-    domain: &Domain,
-    root: &[u8],
-    dir: &[u8],
-    masks: &mut Masks,
-) -> bool {
-    let (handled, all) = Masks::new(domain, FS);
-    *masks = all;
-    if handled == 0 {
-        return true;
-    }
-    let mut here = dir.to_vec();
-    loop {
-        if masks.unmask(domain, identity(&here)) {
-            return true;
-        }
-        if here == root || here == b"/" {
-            return false;
-        }
-        here = parent(&here).to_vec();
-    }
-}
-
-/// `current_check_refer_path`: a link (`removable` false) or rename of the
-/// file at the resolved path `old` to `new`, with the `renameat2` flags
-/// `flags`: an exchange, or a whiteout left where the file was, which needs
-/// `MAKE_REG` there. A move to another directory needs `REFER` on both and
-/// must not give the file more rights than it had: `EXDEV` when only that
-/// fails, as Linux's lets the caller copy instead, and `EACCES` for a missing
-/// right to make or remove.
-pub(crate) fn refer(
-    c: &Context<'_>,
-    old: &[u8],
-    new: &[u8],
-    removable: bool,
-    flags: u32,
-) -> Result<(), Errno> {
-    if c.process.credentials.landlock.applicable(FS).is_none() {
-        return Ok(());
-    }
-    let stat = |p: &[u8]| c.files.fs().metadata(p, false).ok();
-    let Some(old_stat) = stat(old) else {
-        return Err(Errno::ENOENT);
-    };
-    let new_stat = stat(new);
-    refer_stated(
-        c,
-        (old, new),
-        (&old_stat, new_stat.as_ref()),
-        removable,
-        flags,
-    )
-}
-
-/// [`refer`] of the files `old` and `new` whose status the caller found:
-/// the new one's is none when it is not there.
-pub(crate) fn refer_stated(
-    c: &Context<'_>,
-    (old, new): (&[u8], &[u8]),
-    (old_stat, new_stat): (&FileStat, Option<&FileStat>),
-    removable: bool,
-    flags: u32,
-) -> Result<(), Errno> {
-    const RENAME_EXCHANGE: u32 = 2;
-    const RENAME_WHITEOUT: u32 = 4;
-    let exchange = flags & RENAME_EXCHANGE != 0;
-    let Some(domain) = c.process.credentials.landlock.applicable(FS) else {
-        return Ok(());
-    };
-    let mut request1 = 0;
-    if exchange {
-        let Some(new_stat) = &new_stat else {
-            return Err(Errno::ENOENT);
-        };
-        request1 = make_access(new_stat.mode, new_stat.rdev);
-    }
-    let mut request2 = make_access(old_stat.mode, old_stat.rdev);
-    if removable {
-        request1 |= remove_access(Some(old_stat));
-        request2 |= remove_access(new_stat);
-    }
-    if flags & RENAME_WHITEOUT != 0 {
-        request1 |= make_access(0o020000, 0);
-    }
-    let identity = |p: &[u8]| crate::files::identity(c, p);
-    let (old_dir, new_dir) = (parent(old), parent(new));
-    if old_dir == new_dir {
-        let (_, mut masks) = Masks::new(domain, request1 | request2);
-        return if walk(&identity, domain, new_dir, &mut masks) {
-            Ok(())
-        } else {
-            Err(Errno(13))
-        };
-    }
-    request1 |= REFER;
-    request2 |= REFER;
-    let root = mount_root(c, new_dir);
-    let (mut masks1, mut masks2) = (Masks(Vec::new()), Masks(Vec::new()));
-    let mut allowed1 = collect(&identity, domain, &root, old_dir, &mut masks1);
-    let mut allowed2 = collect(&identity, domain, &root, new_dir, &mut masks2);
-    if allowed1 && allowed2 {
-        return Ok(());
-    }
-    let child1 = child_masks(domain, identity(old));
-    let child2 = exchange.then(|| child_masks(domain, identity(new)));
-    let is_dir = |s: Option<&FileStat>| s.is_some_and(|s| s.mode & 0o170000 == 0o040000);
-    let (dir1, dir2) = (is_dir(Some(old_stat)), is_dir(new_stat));
-    let mut checking_domain = true;
-    let mut here = root;
-    loop {
-        if checking_domain
-            && may_refer(&masks1, &child1, &masks2, dir1)
-            && child2
-                .as_ref()
-                .is_none_or(|child2| may_refer(&masks2, child2, &masks1, dir2))
-        {
-            checking_domain = false;
-            allowed1 = allowed1 || masks1.scope(request1);
-            allowed2 = allowed2 || masks2.scope(request2);
-            if allowed1 && allowed2 {
-                break;
-            }
-        }
-        let object = identity(&here);
-        allowed1 = allowed1 || masks1.unmask(domain, object);
-        allowed2 = allowed2 || masks2.unmask(domain, object);
-        if allowed1 && allowed2 || here == b"/" {
-            break;
-        }
-        here = parent(&here).to_vec();
-    }
-    if allowed1 && allowed2 {
-        return Ok(());
-    }
-    let denied = |m: &Masks, request: u64| m.0.iter().any(|l| l & request & !REFER != 0);
-    if denied(&masks1, request1) || denied(&masks2, request2) {
-        Err(Errno(13))
+/// The right to remove the file of `stat`.
+fn remove_access(stat: &FileStat) -> u64 {
+    if is_directory(stat) {
+        REMOVE_DIR
     } else {
-        Err(Errno(18))
+        REMOVE_FILE
     }
+}
+
+fn is_directory(stat: &FileStat) -> bool {
+    stat.mode & 0o170000 == 0o040000
+}
+
+/// How a file gets a name in another place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Move {
+    /// `link`: it keeps the old one.
+    Link,
+    /// `rename`, over a file that may be there.
+    Rename,
+    /// `RENAME_WHITEOUT`: a whiteout takes its place.
+    Whiteout,
+    /// `RENAME_EXCHANGE`: the file there takes its place.
+    Exchange,
+}
+impl Move {
+    /// What `renameat2` does with `flags`, which are valid.
+    pub(crate) fn renaming(flags: u32) -> Self {
+        match flags {
+            2 => Self::Exchange,
+            4.. => Self::Whiteout,
+            _ => Self::Rename,
+        }
+    }
+}
+
+/// One of the two names of a move between directories.
+struct End<'a> {
+    path: &'a [u8],
+    /// The rights to make and remove names that the move needs in its
+    /// directory.
+    needs: u64,
+    /// The status of the file that goes from here to the other end.
+    leaves: Option<&'a FileStat>,
+}
+
+/// Moves the file at the resolved path `old` to `new`, given what is at
+/// each. In one directory that needs the rights to make and remove the names
+/// (`EACCES`); for two see [`between`].
+pub(crate) fn moved(
+    c: &Context<'_>,
+    how: Move,
+    (old, old_stat): (&[u8], &FileStat),
+    (new, new_stat): (&[u8], Option<&FileStat>),
+) -> Result<(), Errno> {
+    let landlock = &c.process.credentials.landlock;
+    let Some(domain) = landlock.on_files() else {
+        return Ok(());
+    };
+    let made = |stat: &FileStat| make_access(stat.mode, stat.rdev);
+    let removed = new_stat.map_or(0, remove_access);
+    let (leaving, arriving) = match how {
+        Move::Link => (0, 0),
+        Move::Rename => (remove_access(old_stat), removed),
+        // A whiteout is guarded as a regular file (erratum 4).
+        Move::Whiteout => (remove_access(old_stat) | MAKE_REG, removed),
+        Move::Exchange => {
+            let other = new_stat.ok_or(Errno::ENOENT)?;
+            (remove_access(old_stat) | made(other), removed)
+        }
+    };
+    let arriving = arriving | made(old_stat);
+    let identity = |p: &[u8]| crate::files::identity(c, p);
+    if parent(old) == parent(new) {
+        return check_with(landlock, &identity, parent(new), leaving | arriving);
+    }
+    let from = End {
+        path: old,
+        needs: leaving,
+        leaves: Some(old_stat),
+    };
+    let to = End {
+        path: new,
+        needs: arriving,
+        leaves: new_stat.filter(|_| how == Move::Exchange),
+    };
+    let mount = c.files.fs().mount_root(parent(new));
+    between(domain, &identity, &mount, &from, &to)
+}
+
+/// A move between the directories of `a` and `b`, on the mount at `mount`.
+/// Each directory has to allow what the move needs there (`EACCES`). Then
+/// each has to allow `REFER`, and no file may gain a right by the move: else
+/// it is `EXDEV`, on which a program copies the file instead.
+fn between(
+    domain: &Domain,
+    identity: Identity<'_>,
+    mount: &[u8],
+    a: &End<'_>,
+    b: &End<'_>,
+) -> Result<(), Errno> {
+    // What the rules on the root allow does not say that a file on another
+    // mount had a right, so it is apart from what those below it allow.
+    let root: &[u8] = b"/";
+    let below = |end: &End<'_>| {
+        let places = upwards(parent(end.path)).filter(|&p| p != root || mount == root);
+        domain.rights(identity, places, FS)
+    };
+    let (at_a, at_b) = (below(a), below(b));
+    let top = domain.rights(identity, std::iter::once(root), FS);
+    let allowed = |below: &[u64]| below.iter().zip(&top).fold(FS, |all, (x, y)| all & (x | y));
+    let (all_a, all_b) = (allowed(&at_a), allowed(&at_b));
+    if a.needs & !all_a | b.needs & !all_b != 0 {
+        return Err(Errno::EACCES);
+    }
+    if all_a & all_b == FS {
+        return Ok(());
+    }
+    // A right is gained in a layer that allows it there and neither here nor
+    // on the file itself. One that only directories have is none to a file.
+    let gains = |end: &End<'_>, here: &[u64], there: &[u64]| {
+        end.leaves.is_some_and(|stat| {
+            let counts = if is_directory(stat) { FS } else { ACCESS_FILE };
+            let own = domain.rights(identity, std::iter::once(end.path), FS);
+            let had = here.iter().zip(&own).map(|(x, y)| x | y);
+            there.iter().zip(had).any(|(t, h)| t & !h & counts != 0)
+        })
+    };
+    if all_a & all_b & REFER == 0 || gains(a, &at_a, &at_b) || gains(b, &at_b, &at_a) {
+        return Err(Errno(18)); // EXDEV
+    }
+    Ok(())
 }
 
 impl FileHandle for Ruleset {
@@ -772,9 +666,6 @@ pub(crate) fn sys_add_rule(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
     if !directory && allowed & !ACCESS_FILE != 0 {
         return Err(Errno::EINVAL);
     }
-    // landlock_append_fs_rule: what the ruleset does not handle is allowed,
-    // except REFER, which every layer denies unless a rule grants it.
-    let allowed = allowed | FS & !(ruleset.handled | REFER);
     *ruleset
         .rules
         .lock()
@@ -802,26 +693,24 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
     let Ok(port) = u16::try_from(port) else {
         return Err(Errno::EINVAL);
     };
-    // landlock_append_net_rule: what the ruleset does not handle is allowed.
     *ruleset
         .ports
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entry(port)
-        .or_insert(0) |= allowed | NET & !ruleset.handled_net;
+        .or_insert(0) |= allowed;
     Ok(0)
 }
 
 /// `landlock_restrict_self(ruleset_fd, flags)`: the thread's domain with the
-/// ruleset as a new layer on top, in a hierarchy of its own. An unknown flag
-/// is `EINVAL` before the thread's privileges are asked (`EPERM`), as since
-/// Linux's c2fe8b60b8e4 (7.0 asks them first). With
-/// `LANDLOCK_RESTRICT_SELF_TSYNC` every other thread's too. The logging
-/// flags are taken and change nothing, as nothing is logged. With
-/// `LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`, and optionally
+/// ruleset as a new layer on top. An unknown flag is `EINVAL` before the
+/// thread's privileges are asked (`EPERM`), as since Linux's c2fe8b60b8e4 (7.0
+/// asks them first). With `LANDLOCK_RESTRICT_SELF_TSYNC` every other thread's
+/// too. The logging flags are taken and change nothing, as nothing is logged.
+/// With `LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`, and optionally
 /// `LANDLOCK_RESTRICT_SELF_TSYNC`, a descriptor of -1 makes no new domain;
-/// TSYNC then gives the other threads the caller's own, as Linux's does
-/// (the check in its `syscalls.c` after 7.0, which the runner's kernel has).
+/// TSYNC then gives the other threads the caller's own, as Linux's does (the
+/// check in its `syscalls.c` after 7.0, which the runner's kernel has).
 pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CAP_SYS_ADMIN: u64 = 1 << 21;
     let flags = a[1] as u32;
@@ -848,51 +737,24 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
     let Some(ruleset) = file.as_any().and_then(|f| f.downcast_ref::<Ruleset>()) else {
         return Err(Errno(77));
     };
-    let old = c.process.credentials.landlock.0.as_deref();
-    let mut layers = old.map_or_else(Vec::new, |d| d.layers.clone());
+    let mut layers = c.process.credentials.landlock.layers().to_vec();
     if layers.len() >= MAX_LAYERS {
         return Err(Errno(7)); // E2BIG
     }
-    let mut net = old.map_or_else(Vec::new, |d| d.net.clone());
-    let mut scopes = old.map_or_else(Vec::new, |d| d.scopes.clone());
-    let mut hierarchies = old.map_or_else(Vec::new, |d| d.hierarchies.clone());
-    let mut rules = old.map_or_else(BTreeMap::new, |d| d.rules.clone());
-    let mut ports = old.map_or_else(BTreeMap::new, |d| d.ports.clone());
-    let layer = layers.len();
-    // A layer that handles any file right also denies REFER
-    // (`_LANDLOCK_ACCESS_FS_INITIALLY_DENIED`).
-    layers.push(if ruleset.handled == 0 {
-        0
-    } else {
-        ruleset.handled | REFER
-    });
-    net.push(ruleset.handled_net);
-    scopes.push(ruleset.scoped);
-    hierarchies.push(HIERARCHIES.fetch_add(1, Ordering::Relaxed));
-    for (port, allowed) in ruleset
-        .ports
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-    {
-        ports.entry(*port).or_default().push((layer, *allowed));
-    }
-    for (object, allowed) in ruleset
-        .rules
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-    {
-        rules.entry(*object).or_default().push((layer, *allowed));
-    }
-    let domain = Landlock(Some(Arc::new(Domain {
-        layers,
-        net,
-        scopes,
-        hierarchies,
-        rules,
-        ports,
-    })));
+    let rules = ruleset.rules.lock();
+    let ports = ruleset.ports.lock();
+    layers.push(Arc::new(Layer {
+        id: LAYERS.fetch_add(1, Ordering::Relaxed),
+        files: match ruleset.handled {
+            0 => 0,
+            handled => handled | REFER,
+        },
+        net: ruleset.handled_net,
+        scopes: ruleset.scoped,
+        rules: rules.unwrap_or_else(PoisonError::into_inner).clone(),
+        ports: ports.unwrap_or_else(PoisonError::into_inner).clone(),
+    }));
+    let domain = Landlock(Some(Arc::new(Domain(layers))));
     if flags & RESTRICT_SELF_TSYNC != 0 {
         // Every other thread takes the same domain when it next enters the
         // kernel, as Linux's task works do before they return to it; what
@@ -916,84 +778,14 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
 mod tests {
     use super::*;
 
-    fn domain(layers: &[(u64, &[(Object, u64)])]) -> Domain {
-        let mut d = Domain {
-            layers: Vec::new(),
-            net: Vec::new(),
-            scopes: Vec::new(),
-            hierarchies: Vec::new(),
-            rules: BTreeMap::new(),
-            ports: BTreeMap::new(),
-        };
-        for (i, (handled, rules)) in layers.iter().enumerate() {
-            d.layers.push(handled | REFER);
-            d.net.push(0);
-            d.scopes.push(0);
-            d.hierarchies.push(i as u64);
-            for (object, allowed) in *rules {
-                d.rules
-                    .entry(*object)
-                    .or_default()
-                    .push((i, allowed | FS & !(handled | REFER)));
-            }
-        }
-        d
-    }
-
     #[test]
-    fn every_layer_that_handles_a_right_must_grant_it() {
-        let d = domain(&[
-            (READ_FILE | WRITE_FILE, &[((1, 2), READ_FILE)]),
-            (READ_FILE, &[((1, 3), READ_FILE)]),
-        ]);
-        let (handled, mut m) = Masks::new(&d, READ_FILE | EXECUTE);
-        assert_eq!(handled, READ_FILE);
-        assert!(!m.unmask(&d, Some((1, 2))));
-        assert!(m.unmask(&d, Some((1, 3))));
-        let (_, mut w) = Masks::new(&d, WRITE_FILE);
-        assert!(!w.unmask(&d, Some((1, 2))) && w.missing() == WRITE_FILE);
-    }
-
-    #[test]
-    fn a_move_may_not_gain_rights() {
-        // The masks of a parent where `granted` is allowed, of a child with
-        // no rule, and of one with a rule granting `granted`.
-        let parent = |granted: u64| Masks(vec![FS & !granted]);
-        let child = parent;
-        // Readable where it is, moved where it would also be writable.
-        assert!(!may_refer(
-            &parent(READ_FILE),
-            &child(0),
-            &parent(READ_FILE | WRITE_FILE),
-            false
-        ));
-        // Moved where it loses execution: allowed.
-        assert!(may_refer(
-            &parent(READ_FILE | EXECUTE),
-            &child(0),
-            &parent(READ_FILE),
-            false
-        ));
-        // Its own rule goes with it.
-        assert!(may_refer(
-            &parent(READ_FILE),
-            &child(EXECUTE),
-            &parent(READ_FILE | EXECUTE),
-            false
-        ));
-        // A right only directories have does not count for a file.
-        assert!(may_refer(&parent(0), &child(0), &parent(MAKE_DIR), false));
-        assert!(!may_refer(&parent(0), &child(0), &parent(MAKE_DIR), true));
-    }
-
-    #[test]
-    fn a_scope_keeps_a_thread_inside_its_hierarchy() {
+    fn a_scope_keeps_a_thread_inside_its_layer() {
         let none = Landlock::default();
         let parent = scoping(&[SCOPE_SIGNAL], &[1]);
         let child = scoping(&[SCOPE_SIGNAL, 0], &[1, 2]);
         let sibling = scoping(&[SCOPE_SIGNAL], &[3]);
-        // No domain scopes nothing; a domain scoping signals reaches its own
-        // hierarchy and what descends from it, not what is outside.
+        // No domain scopes nothing; a domain scoping signals reaches itself
+        // and what descends from it, not what is outside.
         assert!(!scoped(&none, &parent, SCOPE_SIGNAL));
         assert!(scoped(&parent, &none, SCOPE_SIGNAL));
         assert!(!scoped(&parent, &child, SCOPE_SIGNAL));

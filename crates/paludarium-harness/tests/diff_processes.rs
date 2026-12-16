@@ -1596,11 +1596,18 @@ mod linux {
         uring_install => ("uring-install", "uring-files"),
         uring_iowq => ("uring-iowq", "uring-iowq"),
         uring_large_entries => ("uring-large-entries", "uring-large"),
+        // Only Linux master moves registered buffers with plain SEND and RECV, and names a zero-copy send's notification by addr3.
+        uring_latest_fixed => ("uring-latest-fixed", "uring-latest", root, latest),
+        // Only Linux master uses of provided buffers just the bytes a receive filled, and counts them once against its limit.
+        uring_latest_provided => ("uring-latest-provided", "uring-latest", root, latest),
+        // Only Linux master fails the link of a failed mkdir and fsync, and cancels a process's requests as it ends.
+        uring_latest_rest => ("uring-latest-rest", "uring-latest", root, latest),
         uring_msg_data => ("uring-msg-data", "uring-msg"),
         uring_msg_fd => ("uring-msg-fd", "uring-msg"),
         uring_napi => ("uring-napi", "uring-napi"),
         uring_no_mmap => ("uring-no-mmap", "uring-no-mmap"),
         uring_pbuf_pin => ("uring-pbuf-pin", "uring-pbuf-pin"),
+        uring_provided_zero => ("uring-provided-zero", "uring-latest", root),
         uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),

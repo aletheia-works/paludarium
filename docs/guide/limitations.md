@@ -1230,18 +1230,17 @@ still follow 7.0 and are moving to master
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
   a ring's buffers, ends short and fails its link, as on Linux master since
-  8444de681a17; Linux 7.0 waits to fill the rest, while the ring hands out
-  again what it has not moved past. The differential tests' runners differ
-  on it (those on Azure wait, those on AWS end it short), so only unit
-  tests check it. Only unit tests check these either, where Linux 7.0
-  differs from master: a datagram longer than its buffer, received with
-  `MSG_TRUNC` from a ring with `IOU_PBUF_RING_INC`, uses the bytes it filled
-  (7.0 uses as many as the datagram's length, of the next buffers too); a
-  bundle that tried again has `IORING_CQE_F_BUF_MORE` as its last try left
-  the buffer (7.0: its first), goes on while the last buffer has some left,
-  and counts its bytes once against a multishot receive's limit (7.0 counts
-  the first try's twice); and a ring's buffer outside the user half is
-  `ENOBUFS` (7.0: `EFAULT`). A bundle's receive that gives no length takes
+  8444de681a17. The kernels of the differential tests' runners, all Linux
+  7.0, differ here from one another: some wait to fill the rest, while the
+  ring hands out again what it has not moved past. They also differ, each
+  in its own way, on a bundle that tried again: here, as on master, it has
+  `IORING_CQE_F_BUF_MORE` as its last try left the buffer, does not try
+  again past its length or a buffer left out for it, and counts its bytes
+  once against a multishot receive's limit. On all of them, unlike on
+  master, a multishot bundle ends once it used the group's last buffer,
+  even if some of it is left, and a ring's buffer outside the user half is
+  `EFAULT` (here and on master `ENOBUFS`). So the differential tests
+  compare these points on the latest kernel only. A bundle's receive that gives no length takes
   one buffer at first, as on a new ring in Linux; there, one after a bundle
   of several buffers on the same ring can take as many as that did, as
   Linux keeps its array of iovecs and that array's size for the next
@@ -1256,8 +1255,8 @@ still follow 7.0 and are moving to master
   requeues it after 32 (`MULTISHOT_MAX_RETRY`), letting other task work
   run first. A send or a receive with
   `IORING_RECVSEND_FIXED_BUF` moves the bytes of a registered buffer, as on
-  Linux master; on Linux 7.0, the kernel the differential tests run on, it is
-  `EINVAL`, so only unit tests cover it. A
+  Linux master; on Linux 7.0 it is `EINVAL`, so the differential tests compare it on the
+  latest kernel only. A
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room
@@ -1272,11 +1271,11 @@ still follow 7.0 and are moving to master
   it on Linux, and not here.) One of a
   registered buffer (`IORING_RECVSEND_FIXED_BUF`) follows Linux master
   where the test runners' kernel (7.0) differs, and the differential tests
-  do not compare these points: 7.0 gives `EINVAL` for iovecs with
+  compare these points on the latest kernel only: 7.0 gives `EINVAL` for iovecs with
   `IORING_OP_SEND_ZC` (master's dce00c83035b takes them), and its
   `IORING_OP_SENDMSG_ZC` looks for the buffer before the socket and before
   `IORING_RECVSEND_POLL_FIRST` waits (403fec55bf93 moved it after both).
-  Nor do they compare an `addr3`, which 7.0 refuses with `EINVAL` and
+  So it is with an `addr3`, which 7.0 refuses with `EINVAL` and
   master gives the notification as its `user_data` (cb9487333652). The pieces of pages of a
   datagram sent without copying are counted here in pages of 4096 bytes,
   where Linux takes memory of larger pages in fewer, so one that has more
@@ -1311,11 +1310,11 @@ still follow 7.0 and are moving to master
   looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
   counts each waitid request and futex wait, as master does (21ddbb14f7c3),
   where 7.0 counts those one search finds once; the differential tests
-  leave that count out. A request that ends with an error fails its link
+  compare the futex waits' count on the latest kernel only. A request that ends with an error fails its link
   whatever its operation, and posts even with `IOSQE_CQE_SKIP_SUCCESS`, as
   in master (9ed19503a7b3). On 7.0 only some do: a failed
   `IORING_OP_MKDIRAT` or `IORING_OP_FSYNC`, for one, lets its link go on,
-  so the differential tests leave those links out.
+  so the differential tests compare those links on the latest kernel only.
   Large completions follow 7.0 where master changed them after it, and
   the differential tests do not compare these points. In master, a
   completion that is no request's zeros the other 16 bytes of a 32-byte
@@ -1387,8 +1386,9 @@ still follow 7.0 and are moving to master
   answer has 7.0's registration flags, features and refill ring header
   size.
   Registered files, buffers, buffer rings and regions follow Linux master
-  where 7.0, the kernel the differential tests run on, differs. The tests
-  do not compare these points, which unit tests hold instead:
+  where 7.0, the kernel the differential tests run on, differs. Unit
+  tests hold these points, and the differential tests compare the first,
+  `IORING_RSRC_UPDATE_EXTENDED` and the mapping's on the latest kernel only:
   `IORING_REGISTER_FILES_UPDATE` with a descriptor that is not open leaves
   the slot's file there, where 7.0 empties the slot. A direct open with
   `O_PATH` is `EBADF`, where 7.0 puts the file in the slot. A registered
@@ -1432,7 +1432,7 @@ still follow 7.0 and are moving to master
   an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions
   hold the registrations without a ring (descriptor -1) too, as on Linux
   master: one they do not allow is `EACCES` (4a93427e99a8), where 7.0 allows
-  every one. The differential tests do not compare it. Two points of the BPF
+  every one. The differential tests compare it on the latest kernel only. Two points of the BPF
   filters (`IORING_REGISTER_BPF_FILTER`) follow Linux master, which fixed
   them after 7.0. A thread's filters that a new thread, process or ring
   starts with are copied when either side adds one (50b617ba788e). In
@@ -1448,14 +1448,14 @@ still follow 7.0 and are moving to master
   master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel
   the differential tests run on, leaves them waiting, as for a thread that
   exits alone: they fail with `ECANCELED` once their files are ready. So the
-  differential tests do not look for them before that. A huge page of a
+  differential tests look for them before that on the latest kernel only. A huge page of a
   registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
   has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
   `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` is refused with `EINVAL`, as Linux
   master's `io_async_cancel_prep` does (85a58309c0d5). On Linux 7.0, the
   kernel the differential tests run on, it finds no request (`ENOENT`), so
-  they leave it out.
+  they compare it on the latest kernel only.
   A file without a position (a pipe, a socket, a terminal, an eventfd) is
   taken as one that can be polled, which decides when a read uses a ring's
   buffer and whether a transfer waits for it.

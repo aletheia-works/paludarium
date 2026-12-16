@@ -753,7 +753,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （7.0 は 8）、その連なりのスタックは master の x86-64 の JIT と同じく 2048 バイトまで（7.0 は
   512）、exit のソースには master の `BPF_UNWIND_EXIT` を置けます（7.0 では "BPF_EXIT uses
   reserved fields"）。足し算でも引き算でもないポインタの演算も同じで、ポインタを数にします
-  （7.0 は "R%d pointer arithmetic with %s operator prohibited" などの `EACCES` で断ります）。検証器が
+  （7.0 は "R%d pointer arithmetic with %s operator prohibited" などの `EACCES` で断ります）。ポインタを
+  動かせる範囲も同じです。オフセット全体の最小値が 0 から 2^29 の内になければなりません（"%s
+  pointer offset %lld is not allowed"、`EINVAL`）。7.0 は固定のオフセットと変わるオフセットの
+  それぞれに求めます。そのため、7.0 は、ここで断るプログラムの一部を受け入れ、ここで受け入れる
+  プログラムの一部を断り、"value %lld makes %s pointer be out of bounds" と言うこともあります。また、
+  `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` のある関数は、関数の外へのジャンプや、終わりから次へ
+  抜けることより先に、それを理由に断ります。7.0 は後の二つを先に言います。この二つはユニットテストと、
+  最新のタグのカーネルでだけ一致を求めるケース（`bpf_prog_far`）が確かめます。検証器が
   スカラーについて知ることは、Linux が知ること以上には決してならず、ところによっては少ないので、
   Linux なら一方へだけ進むとわかるジャンプの両方をたどることがあります。Linux と同じく、割り算と
   余りはわかっている値で割るときだけ追い（商は範囲の両端を割ったもの、余りは割る数より小さく

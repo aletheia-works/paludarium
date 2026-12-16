@@ -937,7 +937,16 @@ still follow 7.0 and are moving to master
   source ("BPF_EXIT uses reserved fields" in 7.0). So is the arithmetic on
   a pointer that neither adds nor subtracts, which makes a number of it
   (7.0 refuses it, "R%d pointer arithmetic with %s operator prohibited"
-  and others, `EACCES`). What the verifier knows
+  and others, `EACCES`). So is how far a pointer may be moved: its whole
+  least offset must be within 2^29 of 0 ("%s pointer offset %lld is not
+  allowed", `EINVAL`), where 7.0 asks that of the fixed offset and of the
+  variable one apart; so 7.0 takes some programs refused here, refuses some
+  taken here, and says of others "value %lld makes %s pointer be out of
+  bounds". And a function with `BPF_LD_ABS`, `BPF_LD_IND` or
+  `bpf_tail_call` is refused for that before a jump out of it or an end
+  that falls through, which 7.0 says first. The unit tests check these
+  two, and so does a case that must match on the newest tagged kernel only
+  (`bpf_prog_far`). What the verifier knows
   of a scalar is never more than Linux knows, and is less in places, so
   it may walk both ways of a jump Linux knows goes one way. It follows,
   as Linux does, a division or a remainder only by a known value (a

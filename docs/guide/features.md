@@ -7925,17 +7925,18 @@ kernel.
   greatest value, unsigned, it takes: so an offset that may be negative
   has none below 2^29, and 7.0 refuses its access even where a fixed one
   keeps every offset in the value, which master, keeping one offset,
-  takes. Where the fixed offset and the least variable one together
-  reach 2^29, master refuses the operation ("map_value pointer offset
-  %lld is not allowed", `EINVAL`), which 7.0 takes. Here the verifier
-  refuses both, as the kernel that refuses does. Such a pointer is not 0
+  takes; here the verifier refuses it. The least offset of the pointer
+  moved, the fixed and the variable one together, must be above -2^29 and
+  below 2^29 ("map_value pointer offset %lld is not allowed", `EINVAL`),
+  as master asks; 7.0 asks it of each of the two. Such a pointer is not 0
   where its whole offset is within 2^29 of 0, as master asks; 7.0 asks it
   of no value's pointer. The program keeps the maps it uses.
 
 - The stack's pointer may be moved the same way, by a scalar the
-  verifier does not know added to it, with the same checks of the
-  scalar ("math between fp pointer and ..."). A load or a store through
-  it may reach any byte from the least offset to the greatest: with the
+  verifier does not know added to it, with the same checks of the scalar
+  ("math between fp pointer and ...") and of the whole offset. A load or a
+  store through it may reach any byte from the least offset to the
+  greatest: with the
   offset's greatest and least values each within 2^29 of 0 ("invalid
   unbounded variable-offset read from stack R%d", or "write to"), every
   byte within the 2048 bytes ("invalid variable-offset read from stack
@@ -8046,8 +8047,9 @@ kernel.
   jump ("last insn is not an exit or jmp"), and one other than the main
   program has no `BPF_LD_ABS`, `BPF_LD_IND` or `bpf_tail_call` ("LD_ABS
   is not allowed in subprogs without BTF", "tail_call is not allowed in
-  subprogs without BTF", as 7.0 refuses them; master takes them), all
-  `EINVAL` before any path is walked. The callee starts with the caller's
+  subprogs without BTF", which is said before the other two, as in
+  master), all `EINVAL` before any path is walked. The callee starts with
+  the caller's
   R1 to R5 and a frame pointer and 2048-byte stack of its own; its R0 and
   R6 to R9 are not readable until written, and the caller's R0 to R5 are
   not readable after the call, which gives it the callee's R0. A callee

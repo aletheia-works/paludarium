@@ -6649,16 +6649,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   これらの行のあとに助言の行を加えます。7.0 は固定のオフセットを変わるオフセットと分けて持ち、
   後者の符号なしの最大値を使います。そのため、負になりうるオフセットには 2^29 未満の最大値が
   なく、固定のオフセットでどのオフセットも値に収まる場合でも 7.0 はその読み書きを断ります。
-  オフセットを一つにまとめて持つ master はそれを受け入れます。固定のオフセットと変わるオフセットの
-  最小値の和が 2^29 に届くと、master はその演算を断ります（"map_value pointer offset %lld is not
-  allowed"、`EINVAL`）。7.0 は受け入れます。ここの検証器は、断るほうのカーネルに合わせて
-  どちらも断ります。そうしたポインタは、オフセット全体が 0 から 2^29 の内にあるとき 0 でないと
-  わかります。master がそう求めるためで、7.0 は値へのポインタにそれを求めません。プログラムは
+  オフセットを一つにまとめて持つ master はそれを受け入れますが、ここの検証器は断ります。動かした
+  あとのポインタの最小のオフセットは、固定のものと変わるものを合わせて、-2^29 より大きく 2^29
+  未満でなければなりません（"map_value pointer offset %lld is not allowed"、`EINVAL`）。master が
+  そう求めるためで、7.0 は二つのそれぞれに求めます。そうしたポインタは、
+  オフセット全体が 0 から 2^29 の内にあるとき 0 でないとわかります。master がそう求めるためで、7.0 は値へのポインタにそれを求めません。プログラムは
   使うマップを持ち続けます。
 
 - スタックへのポインタも同じように、検証器が値を知らないスカラーを足して動かせます。
-  スカラーの検査は同じです（"math between fp pointer and ..."）。そうしたポインタを通した
-  ロードやストアは、最小のオフセットから最大のオフセットまでのどのバイトにも届きえます。
+  スカラーの検査（"math between fp pointer and ..."）も、オフセット全体の検査も
+  同じです。そうしたポインタを通したロードやストアは、最小のオフセットから最大のオフセットまでのどのバイトにも届きえます。
   オフセットの最大値と最小値はどちらも 0 から 2^29 の内で（"invalid unbounded variable-offset
   read from stack R%d"、または "write to"）、どのバイトも 2048 バイトに収まり（"invalid
   variable-offset read from stack R%d var_off=%s off=%d size=%d"、`EACCES`。フレームポインタを
@@ -6747,9 +6747,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   invalid destination"、`EINVAL`。256 を超えると "too many subprograms"、`E2BIG`）。関数の
   ジャンプはその関数の中にとどまり（"jump out of range from insn %d to %d"）、最後の命令は
   exit かジャンプです（"last insn is not an exit or jmp"）。メインプログラム以外の関数に
-  `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` は置けません（7.0 と同じく "LD_ABS is not
-  allowed in subprogs without BTF"、"tail_call is not allowed in subprogs without BTF"。master
-  は受け入れます）。どれも、どの経路をたどるより前に `EINVAL` で断ります。呼ばれた関数は、
+  `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` は置けません（"LD_ABS is not allowed in
+  subprogs without BTF"、"tail_call is not allowed in subprogs without BTF"。master と同じく、
+  上の二つより先に断ります）。どれも、どの経路をたどるより前に `EINVAL` で断ります。呼ばれた関数は、
   呼び出し元の R1 から R5 と、自分のフレームポインタと 2048 バイトのスタックで始まります。
   その R0 と R6 から R9 は書くまで読めず、呼び出し元の R0 から R5 は呼び出しの後は読めません。
   呼び出し元の R0 には呼ばれた関数の R0 が入ります。呼ばれた関数は、スタックへのポインタを

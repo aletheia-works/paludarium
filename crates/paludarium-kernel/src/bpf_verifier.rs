@@ -9,10 +9,8 @@
 //! two kernels here: master, which the checks follow, and the x86-64 test
 //! machines' Linux 7.0. Where they decide differently, the program is
 //! rejected, so that the emulator accepts only what both accept, but for
-//! the stack, the calls, the exits and the arithmetic below, which are
-//! master's. What is left: with no BTF, master takes `BPF_LD_ABS`, `BPF_LD_IND` and
-//! `bpf_tail_call` in a function other than the main program, where 7.0
-//! refuses them (`check_abnormal_return`).
+//! the stack, the calls, the exits, how far a pointer may be moved and the
+//! arithmetic below, which are master's.
 //!
 //! An operation on a pointer other than an addition or a subtraction makes
 //! a number of it, of which nothing is known (7.0 refuses it). The loader
@@ -797,8 +795,9 @@ fn structure(
             return gap("references to functions");
         }
     }
-    subprogs(insns, &walk.starts)?;
+    // Before the shape of the functions, as in master (c26e97721b17).
     abnormal_return(insns, &walk.starts)?;
+    subprogs(insns, &walk.starts)?;
     let mut i = 0;
     while i < insns.len() {
         // A BPF_LD_IMM64's second half is checked with its first.
@@ -908,10 +907,9 @@ fn subprogs(insns: &[Insn], starts: &[usize]) -> Checked<()> {
     Ok(())
 }
 
-/// 7.0's `check_abnormal_return`, which `check_btf_func` makes of a
-/// program with no `func_info`, as every program is here: no function but
-/// the main program may use `BPF_LD_ABS` or `BPF_LD_IND`, or call
-/// `bpf_tail_call`. Master takes them.
+/// No function but the main program may use `BPF_LD_ABS` or `BPF_LD_IND`,
+/// or call `bpf_tail_call`, where no BTF says what it returns, as for every
+/// program here: each may return from it.
 fn abnormal_return(insns: &[Insn], starts: &[usize]) -> Checked<()> {
     for f in 1..starts.len() {
         let body = &insns[body(starts, insns.len(), f)];
@@ -1459,6 +1457,22 @@ impl Ptr {
             Ptr::Value(..) => "map_value",
             Ptr::MaybeNull(map, _) if map & MAP_OF_MAPS != 0 => "map_ptr_or_null",
             Ptr::MaybeNull(..) => "map_value_or_null",
+        }
+    }
+    /// The variable offset.
+    fn variable(self) -> Scalar {
+        match self {
+            Ptr::Ctx(var) | Ptr::Stack(_, var) | Ptr::Value(_, var) => var,
+            Ptr::Map(_) | Ptr::MaybeNull(..) => FIXED,
+        }
+    }
+    /// The same pointer at the variable offset `var`, where it may have one.
+    fn at(self, var: Scalar) -> Ptr {
+        match self {
+            Ptr::Ctx(_) => Ptr::Ctx(var),
+            Ptr::Stack(frame, _) => Ptr::Stack(frame, var),
+            Ptr::Value(map, _) => Ptr::Value(map, var),
+            Ptr::Map(_) | Ptr::MaybeNull(..) => self,
         }
     }
     /// `mark_ptr_not_null_reg` of a lookup's result of `map`: a pointer to
@@ -3967,145 +3981,71 @@ fn pointer_math(
     }
 }
 
-/// `ptr` at `base` with `scalar` added to it or taken from it. A known
-/// scalar moves the fixed offset; one the verifier does not know moves a
-/// value's, a stack's or the context's variable offset, by the facts
-/// [`Scalar::moved`] has of the operation.
-fn moved_pointer(
-    insn: Insn,
-    ptr: Ptr,
-    base: i32,
-    scalar: Scalar,
-    scalar_is_dst: bool,
-) -> Checked<Reg> {
-    let op = insn.op();
-    let dst = insn.dst;
-    let var = match ptr {
-        Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
-        _ => FIXED,
-    };
-    // check_reg_sane_offset of the scalar, then of the pointer.
-    match scalar.known() {
-        Some(value) => {
-            let value = value as i64;
-            if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&value) {
-                return refuse(
-                    Errno::EINVAL,
-                    format!(
-                        "math between {} pointer and {value} is not allowed",
-                        ptr.name()
-                    ),
-                );
-            }
+/// Whether an offset is one a pointer may have: within `BPF_MAX_VAR_OFF` of 0.
+fn near(off: i64) -> bool {
+    -MAX_VAR_OFF < off && off < MAX_VAR_OFF
+}
+
+/// `ptr` at `base` with `by` added to it or taken from it. A known number
+/// moves the fixed offset, another the variable one.
+///
+/// As in master, what `by` may be at least must be near 0, and so must the
+/// least offset of the pointer moved, fixed and variable together. (7.0
+/// asks it of each of the two, so it refuses two far ones that make a near
+/// one, and takes two near ones that make a far one.) An offset that may
+/// pass the greatest number has no least one, so it is refused too. The
+/// greatest offset is asked where the pointer is used.
+fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -> Checked<Reg> {
+    let name = ptr.name();
+    let far = |line: String| refuse(Errno::EINVAL, line);
+    match (by.known(), by.signed().0) {
+        (Some(v), _) if !near(v as i64) => {
+            return far(format!(
+                "math between {name} pointer and {} is not allowed",
+                v as i64
+            ));
         }
-        None => var_sane(ptr, scalar.signed().0)?,
+        (Some(_), _) => {}
+        (None, i64::MIN) => {
+            return far(format!(
+                "math between {name} pointer and register with unbounded min value is not allowed"
+            ));
+        }
+        (None, least) if !near(least) => {
+            return far(format!(
+                "value {least} makes {name} pointer be out of bounds"
+            ));
+        }
+        (None, _) => {}
     }
-    sane_pointer(ptr, base, var)?;
-    let sub = op == alu::SUB;
-    if sub && scalar_is_dst {
+    let sub = insn.op() == alu::SUB;
+    if sub && by_is_dst {
         return refuse(
             EACCES,
-            format!("R{dst} tried to subtract pointer from scalar"),
+            format!("R{} tried to subtract pointer from scalar", insn.dst),
         );
     }
     if sub && matches!(ptr, Ptr::Stack(..)) {
         return refuse(
             EACCES,
-            format!("R{dst} subtraction from stack pointer prohibited"),
+            format!("R{} subtraction from stack pointer prohibited", insn.dst),
         );
     }
-    let (ptr, off) = match (scalar.known(), ptr) {
-        (Some(value), _) => {
-            let value = value as i64;
-            let off = i64::from(base) + if sub { -value } else { value };
-            (ptr, off)
-        }
-        (None, Ptr::Value(map, var)) => {
-            let how = if sub { Op::Sub } else { Op::Add };
-            let moved = Scalar::moved(how, var, scalar).unwrap_or(Scalar::ANY);
-            (Ptr::Value(map, moved), i64::from(base))
-        }
-        // Only ADD: a stack pointer's subtraction was refused.
-        (None, Ptr::Stack(frame, var)) => {
-            let moved = Scalar::moved(Op::Add, var, scalar).unwrap_or(Scalar::ANY);
-            (Ptr::Stack(frame, moved), i64::from(base))
-        }
-        (None, Ptr::Ctx(var)) => {
-            let how = if sub { Op::Sub } else { Op::Add };
-            let moved = Scalar::moved(how, var, scalar).unwrap_or(Scalar::ANY);
-            (Ptr::Ctx(moved), i64::from(base))
-        }
-        (None, _) => unreachable!("a map's pointer moves only by a known 0"),
+    let how = if sub { Op::Sub } else { Op::Add };
+    let moved = |off: Scalar, by| Scalar::moved(how, off, by).unwrap_or(Scalar::ANY);
+    let (base, var) = match by.known() {
+        Some(v) if sub => (i64::from(base) - v as i64, ptr.variable()),
+        Some(v) => (i64::from(base) + v as i64, ptr.variable()),
+        None => (i64::from(base), moved(ptr.variable(), by)),
     };
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
-        return refuse(
-            Errno::EINVAL,
-            format!("{} pointer offset {off} is not allowed", ptr.name()),
-        );
+    let whole = Scalar::moved(Op::Add, var, Scalar::exact(base as u64)).unwrap_or(Scalar::ANY);
+    let least = whole.signed().0;
+    if !near(least) {
+        return far(format!("{name} pointer offset {least} is not allowed"));
     }
-    let off = off as i32;
-    let var = match ptr {
-        Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
-        _ => FIXED,
-    };
-    sane_pointer(ptr, off, var)?;
-    Ok(Reg::Ptr(ptr, off))
-}
-
-/// 7.0's `check_reg_sane_offset` of the least value `smin` of a scalar
-/// the verifier does not know, or of a pointer's variable offset: it must
-/// have a bound, within `BPF_MAX_VAR_OFF` of 0.
-fn var_sane(ptr: Ptr, smin: i64) -> Checked<()> {
-    if smin == i64::MIN {
-        return refuse(
-            Errno::EINVAL,
-            format!(
-                "math between {} pointer and register with unbounded min value is not allowed",
-                ptr.name()
-            ),
-        );
-    }
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&smin) {
-        return refuse(
-            Errno::EINVAL,
-            format!("value {smin} makes {} pointer be out of bounds", ptr.name()),
-        );
-    }
-    Ok(())
-}
-
-/// `check_reg_sane_offset` of a pointer at the fixed offset `off` plus
-/// `var`: 7.0's of the fixed offset, then of the variable one, and then
-/// master's of their sum, as master keeps one offset (where only master
-/// refuses, with its line).
-fn sane_pointer(ptr: Ptr, off: i32, var: Scalar) -> Checked<()> {
-    let off = i64::from(off);
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&off) {
-        return refuse(
-            Errno::EINVAL,
-            format!("{} pointer offset {off} is not allowed", ptr.name()),
-        );
-    }
-    if let Some(v) = var.known() {
-        let v = v as i64;
-        if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&v) {
-            return refuse(
-                Errno::EINVAL,
-                format!("math between {} pointer and {v} is not allowed", ptr.name()),
-            );
-        }
-        return Ok(());
-    }
-    let smin = var.signed().0;
-    var_sane(ptr, smin)?;
-    let least = off + smin;
-    if !(-MAX_VAR_OFF + 1..MAX_VAR_OFF).contains(&least) {
-        return refuse(
-            Errno::EINVAL,
-            format!("{} pointer offset {least} is not allowed", ptr.name()),
-        );
-    }
-    Ok(())
+    // A far fixed offset that the variable one makes near is kept in it.
+    let (base, var) = if near(base) { (base, var) } else { (0, whole) };
+    Ok(Reg::Ptr(ptr.at(var), base as i32))
 }
 
 /// `reg_not_null` of a pointer here: a value's or a map's. Master also
@@ -8204,7 +8144,23 @@ mod tests {
             refused(&[call_by(2), mov(0, 0), mov(1, 0), exit()]),
             einval("last insn is not an exit or jmp")
         );
-        // 7.0's check_abnormal_return.
+        // What may return from a function, with no BTF; it is refused before
+        // a jump out of the function, or an end that falls through (7.0 says
+        // those first).
+        assert_eq!(
+            refused(&[
+                call_by(1),
+                exit(),
+                i(0x30, 0, 0, 0, 0),
+                i(0x05, 0, 0, -3, 0),
+                exit()
+            ]),
+            einval("LD_ABS is not allowed in subprogs without BTF")
+        );
+        assert_eq!(
+            refused(&[call_by(1), exit(), i(0x85, 0, 0, 0, 12)]),
+            einval("tail_call is not allowed in subprogs without BTF")
+        );
         assert_eq!(
             refused(&[
                 call_by(1),
@@ -8880,8 +8836,8 @@ mod tests {
             refused(&moved(0, &[low, i(0x07, 1, 0, 0, 1 << 29)], &byte)),
             einval("value 536870912 makes map_value pointer be out of bounds")
         );
-        // A fixed offset and the least variable one within the bounds
-        // apart, but not together: 7.0 takes it, master refuses it.
+        // It is the whole offset that must be near 0. A fixed part and a
+        // variable one near it apart but not together: 7.0 takes it.
         assert_eq!(
             refused(&moved(
                 (1 << 29) - 8,
@@ -8889,6 +8845,42 @@ mod tests {
                 &[mov(0, 0), exit()]
             )),
             einval("map_value pointer offset 536870912 is not allowed")
+        );
+        // The other way round, 7.0 refuses it: far parts, both ways, whose
+        // whole is never far. The index is added four times, so it is the
+        // value's byte from 0 to 4 that `last` is after.
+        let there_and_back = |last: i16| {
+            let far = (1 << 29) - 1;
+            let mut then = vec![i(0x07, 6, 0, 0, far)];
+            for _ in 0..3 {
+                then.extend([i(0x0f, 6, 1, 0, 0), i(0x07, 6, 0, 0, far)]);
+            }
+            then.extend([ldx(size::B, 0, 6, last), exit()]);
+            moved(0, &[and(1), i(0x07, 1, 0, 0, -far)], &then)
+        };
+        ok(&there_and_back(3));
+        assert_eq!(
+            refused(&there_and_back(4)),
+            eacces(
+                "invalid access to map value, value_size=8 off=8 size=1\nR6 max value is outside of the allowed memory range"
+            )
+        );
+        // An offset that may pass the greatest number has no least one; 7.0
+        // asks nothing of the greatest.
+        let half = i(0x77, 1, 0, 0, 1);
+        let end = [mov(0, 0), exit()];
+        ok(&moved(0, &[half], &end));
+        assert_eq!(
+            refused(&moved(8, &[half], &end)),
+            einval("map_value pointer offset -9223372036854775808 is not allowed")
+        );
+        // Far below, by a number taken from it (7.0: "value %lld makes
+        // map_value pointer be out of bounds").
+        let mut taken = vec![ldx(size::DW, 1, 10, -64), half, i(0x1f, 6, 1, 0, 0)];
+        taken.extend(end);
+        assert_eq!(
+            refused(&moved(0, &[and(7)], &taken)),
+            einval("map_value pointer offset -9223372036854775807 is not allowed")
         );
         // Subtracting an index leaves 7.0 no unsigned bounds.
         assert_eq!(

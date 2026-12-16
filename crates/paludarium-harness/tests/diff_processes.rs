@@ -591,6 +591,10 @@ mod linux {
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_excl => ("bpf-prog-excl", "bpf-prog", root),
+        // Its map needs CAP_BPF. Master says first what may not be in a function
+        // (c26e97721b17), and asks of a pointer moved far that its whole offset
+        // be near (022ac0750883).
+        bpf_prog_far => ("bpf-prog-far", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_ldabs => ("bpf-prog-ldabs", "bpf-prog", root),
         // Its maps need CAP_BPF.

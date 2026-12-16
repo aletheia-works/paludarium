@@ -455,8 +455,12 @@ int main(int argc, char **argv) {
     hops(other, "10.2.0.", "10.5.0.1", 0, 0, second);
     printf("IPv4 with none: %s\n", strcmp(first4, second) ? "differ" : "same");
 
+    /* Left out, as Linux 7.0 takes the whole write and leaves the file at
+       its start where master takes what it reads and moves on
+       (b96b5c6708ea), which a unit test covers: a value with more after it
+       ("9 9"), and two writes in turn. */
     static const char *written[] = {"",      "x",          "-1",         "-0",   "4294967296", "4294967295", " 7 \n",
-                                    "9 9",   "0x10",       "010",        "5x",   "8\n9",       "\n",         "99999999999999999999",
+                                    "0x10",  "010",        "5x",         "\n",   "99999999999999999999",
                                     "+3",    "000000012",  "6\t",        "11\r"};
     for (size_t i = 0; i < sizeof written / sizeof written[0]; i++) {
         char label[32];
@@ -468,10 +472,6 @@ int main(int argc, char **argv) {
     long seek = (long)lseek(fd, 1, SEEK_SET);
     printf("at 1: seek=%ld write=%ld\n", seek, result(write(fd, "3", 1)));
     get("at 1");
-    lseek(fd, 0, SEEK_SET);
-    printf("twice: write=%ld", result(write(fd, "21", 2)));
-    printf(" %ld\n", result(write(fd, "22", 2)));
-    get("twice");
     close(fd);
     /* Another user may not write it; one with CAP_NET_ADMIN over the user
        namespace that owns the network namespace may. */

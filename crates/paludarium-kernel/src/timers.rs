@@ -55,8 +55,8 @@ pub(crate) struct Shown {
 pub(crate) struct PosixTimer {
     pub clock: TimerClock,
     pub signal: Option<i32>,
-    /// SIGEV_THREAD_ID: the thread the signal goes to.
-    pub thread: Option<u32>,
+    /// SIGEV_THREAD_ID: the thread the signal goes to (Linux's `it_pid`).
+    pub thread: Option<crate::processes::TaskRef>,
     pub value: u64,
     pub deadline: Option<u64>,
     pub interval: u64,
@@ -104,6 +104,20 @@ impl Timers {
     }
     pub(crate) fn clear(&mut self) {
         self.table.clear();
+    }
+    /// Thread `tid` joins the process: a timer that signals an earlier
+    /// thread of that ID, or is on its CPU clock, is that thread's alone
+    /// (Linux keeps its `struct pid`, whose thread is gone), and names no
+    /// thread (ID 0) from now on.
+    pub(crate) fn forget_thread(&mut self, tid: u32) {
+        for timer in self.table.values_mut() {
+            if let Some(thread) = timer.thread.as_mut().filter(|thread| thread.id == tid) {
+                *thread = crate::processes::TaskRef::default();
+            }
+            if timer.clock == TimerClock::Thread(tid) {
+                timer.clock = TimerClock::Thread(0);
+            }
+        }
     }
     /// The timers `/proc/<pid>/timers` lists, by ID, newest first, as
     /// Linux's `signal->posix_timers` list puts each new one at its head.
@@ -273,7 +287,8 @@ impl Timers {
                 continue;
             };
             let mut missed = i32::try_from(expirations - 1).unwrap_or(i32::MAX);
-            let queued = queues(number, timer.thread);
+            let thread = timer.thread.map(|thread| thread.id);
+            let queued = queues(number, thread);
             if let Some(aside) = timer.aside {
                 // Kept aside, the signal counts the expiry as an overrun, as
                 // a pending one does.
@@ -289,7 +304,7 @@ impl Timers {
                 timer.aside = None;
                 missed = overrun;
             }
-            if let Some(tid) = timer.thread {
+            if let Some(tid) = thread {
                 timer.overrun = missed;
                 directed.push(Directed {
                     tid,
@@ -384,7 +399,7 @@ impl Timers {
                 PendingSignal::user(number, SI_TIMER)
             };
             taken.push((
-                timer.thread,
+                timer.thread.map(|thread| thread.id),
                 PendingSignal {
                     timer: Some(signal),
                     ..base

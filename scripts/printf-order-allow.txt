@@ -330,7 +330,6 @@ tests/guests/processes/process.c 01fc8fc8cc751d4e reads | peer-sees=%d slave-see
 tests/guests/processes/process.c dbfb1e3d3499107d reads | Threads=%ld num_threads=%ld
 tests/guests/processes/process.c 57112b1e7b62f038 reads | state=%c fd self=%d pid=%d leader-task=%d thread-self>0=%d f
 tests/guests/processes/process.c 3ec9b4e3c7cf9e10 reads | maps=%ld smaps=%ld cmdline=%ld thread-self maps>0=%d cmdline
-tests/guests/processes/process.c ea7c23508909ab4b reads | environ=%ld auxv=%ld pagemap=%ld mountinfo=%ld
 tests/guests/processes/process.c 044d5cbab221a046 reads | exe=%d cwd=%d root=%d thread-self exe=%d
 tests/guests/processes/process.c 773783ec17378a73 reads | status vm=%d umask=%d FDSize=%ld
 tests/guests/processes/process.c 1519b4c95e238d7a reads | stat vsize=%ld rss=%ld startcode=%ld startstack=%ld arg_star
@@ -348,7 +347,7 @@ tests/guests/processes/process.c 5ab3a50cf8578495 reads | /proc/%d/task/%d/child
 tests/guests/processes/process.c d836ddf391ca5ece reads | listed: thread children=%d timerslack_ns=%d process children
 tests/guests/processes/process.c c1636bc5fa8cc444 reads | listed: loginuid=%d sessionid=%d cgroup=%d cpuset=%d projid_
 tests/guests/processes/process.c 34db7ea2991b7f9e reads | order: pids=%d orphan after later child=%d first child first
-tests/guests/processes/process.c 0ff0129d0d2bdb99 reads | sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld
+tests/guests/processes/process.c 13b09dd6650df6e6 reads | sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld
 tests/guests/processes/process.c 88c38b3df23a5560 separate | cpuinfo initial-apicid=cpuid:%d,%d
 tests/guests/processes/process.c 7c5eb7411997c9d4 reads | proc-stat never-back total=%d per-cpu=%d intr=%d ctxt=%d pro
 tests/guests/processes/process.c c43cf84c2ee02f4d reads | child=%c limits match=%d seen=%d
@@ -384,7 +383,7 @@ tests/guests/processes/process.c 7648baa15aa06501 reads | epoll_wait fd-before-m
 tests/guests/processes/process.c a858d412fe5ff39d unchanged | utimes fault=%ld million=%ld negative=%ld utime-now=%ld befo
 tests/guests/processes/process.c c49ef2e631889584 unchanged | utime fault=%ld missing=%ld null-path=%ld futimesat badf=%ld
 tests/guests/processes/process.c f7e00a08a1130094 reads | syncfs=%ld badf=%ld path=%ld
-tests/guests/processes/process.c 8254bd810eab67a2 reads | readahead=%ld negative-offset=%ld huge=%ld pipe=%ld write-on
+tests/guests/processes/process.c 2705aa1f7a61078d reads | readahead=%ld huge=%ld pipe=%ld write-only=%ld path=%ld badf
 tests/guests/processes/process.c 047d95f2e09195a7 reads | eventfd count=%llu read=%ld fl=%#x fd=%d
 tests/guests/processes/process.c 3b56b3067db8c228 reads | ustat=%ld names-empty=%d none=%ld fault=%ld
 tests/guests/processes/process.c e42c589b1db4e3f0 unchanged | remap prot=%ld empty=%ld wrap=%ld past=%ld huge=%ld unmapped

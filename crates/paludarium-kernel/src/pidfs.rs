@@ -1,12 +1,13 @@
 //! The `ioctl` requests of a pidfd that Linux's pidfs answers
-//! (`pidfd_ioctl`): `FS_IOC_GETVERSION` and `PIDFD_GET_INFO`. The
-//! `PIDFD_GET_*_NAMESPACE` requests are not here (`ENOTTY`).
+//! (`pidfd_ioctl`): `FS_IOC_GETVERSION`, `PIDFD_GET_INFO` and the
+//! `PIDFD_GET_*_NAMESPACE` requests, which open a namespace of its task.
 //!
 //! `PIDFD_GET_INFO` fills Linux 7.0's `struct pidfd_info`
 //! (`PIDFD_INFO_SIZE_VER2`, 80 bytes), with two fixes of later kernels: a
 //! task reaped while it is looked at gives its exit, which Linux 7.0 can
 //! miss (172658cf6009), and a field that does not fit the caller's struct
 //! has no bit in the mask (1534c3716748).
+use crate::namespaces::Entry;
 use crate::processes::{Dumpable, PidFd};
 use crate::syscalls::Context;
 use paludarium_host::FileHandle;
@@ -58,7 +59,7 @@ const ROOT_CGROUP_ID: u64 = 1;
 /// file that is not a pidfd, or a request pidfs does not take, which goes
 /// on as any other file's.
 pub(crate) fn ioctl(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     command: u64,
     arg: u64,
@@ -67,6 +68,9 @@ pub(crate) fn ioctl(
     let command = command as u32;
     if command == FS_IOC_GETVERSION {
         return Some(version(c, arg));
+    }
+    if let Some(entry) = namespace_entry(command) {
+        return Some(namespace(c, pidfd, entry, arg));
     }
     // `extensible_ioctl_valid`: its direction, type and number, and a size
     // of at least the first version's; anything else is not a pidfd's.
@@ -79,6 +83,51 @@ pub(crate) fn ioctl(
         return None;
     }
     Some(info(c, pidfd, size, arg))
+}
+
+/// The namespace that `command` opens, of `PIDFD_GET_CGROUP_NAMESPACE`
+/// (`_IO(0xFF, 1)`) to `PIDFD_GET_UTS_NAMESPACE` (`_IO(0xFF, 10)`).
+fn namespace_entry(command: u32) -> Option<Entry> {
+    Some(match command {
+        0xff01 => Entry::Cgroup,
+        0xff02 => Entry::Ipc,
+        0xff03 => Entry::Mnt,
+        0xff04 => Entry::Net,
+        0xff05 => Entry::Pid,
+        0xff06 => Entry::PidForChildren,
+        0xff07 => Entry::Time,
+        0xff08 => Entry::TimeForChildren,
+        0xff09 => Entry::User,
+        0xff0a => Entry::Uts,
+        _ => return None,
+    })
+}
+
+/// Whether the caller's PID namespace does not number the pidfd's task
+/// (`pid_in_current_pidns`).
+fn outside(c: &Context<'_>, pidfd: &PidFd) -> bool {
+    let space = c.pid_space();
+    pidfd.space().is_some_and(|own| !own.is_within(&space))
+}
+
+/// `PIDFD_GET_*_NAMESPACE`: a close-on-exec descriptor of the task's
+/// namespace `entry`, for a caller that may read the task
+/// ([`crate::files::namespace_of`]). The argument is 0 (`EINVAL`), which is
+/// asked once the task is there (`ESRCH`). Then, as Linux's master does
+/// (ee8323fdc827, a fix for stable kernels), only a task the caller's PID
+/// namespace numbers has its namespaces opened (`EREMOTE`); Linux 7.0 and
+/// the CI runners' kernel do not ask.
+fn namespace(c: &mut Context<'_>, pidfd: &PidFd, entry: Entry, arg: u64) -> Result<u64, Errno> {
+    let task = pidfd.target();
+    c.processes.process_of_task(task).ok_or(Errno(3))?;
+    if arg != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if outside(c, pidfd) {
+        return Err(EREMOTE);
+    }
+    let namespace = crate::files::namespace_of(c, task, entry)?;
+    crate::nsfs::open(c, namespace)
 }
 
 /// `FS_IOC_GETVERSION`: the inode's generation, as a 32-bit value, which
@@ -142,11 +191,10 @@ fn info(c: &Context<'_>, pidfd: &PidFd, size: usize, arg: u64) -> Result<u64, Er
         .read(GuestAddr(arg), &mut mask)
         .map_err(|_| Errno::EFAULT)?;
     let mask = u64::from_le_bytes(mask);
-    // Only a task the caller's PID namespace numbers (`EREMOTE`).
-    let space = c.pid_space();
-    if pidfd.space().is_some_and(|own| !own.is_within(&space)) {
+    if outside(c, pidfd) {
         return Err(EREMOTE);
     }
+    let space = c.pid_space();
     let mut info = Info::default();
     // The task while it is there; once it is not, its exit, which its
     // reaping kept before it let go of its ID.

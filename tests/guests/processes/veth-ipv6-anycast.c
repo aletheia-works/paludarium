@@ -314,11 +314,38 @@ static void await_anycast(const char *entry, int there, const char *label) {
     if (missed) printf("waited for %s\n", entry);
     printf("%s", text);
 }
+/* Reads /proc/net/ipv6_route into `text`, each route's reference and use
+   counts as 0: they move with what uses the route, and are not printed. */
+static void read_routes(void) {
+    slurp("/proc/net/ipv6_route");
+    for (char *line = text, *next; (next = strchr(line, '\n')); line = next + 1)
+        if (next - line > 130) memcpy(line + 114, "00000000 00000000", 17);
+}
+/* Reads the routes until two readings 20 ms apart are the same,
+   for 10 s at most. Linux ends an address's duplicate address detection
+   from a work queue, also without any detection to do, and that gives every
+   node of the routes' tree a new number (rt_genid_bump_ipv6). One reading
+   that meets it starts over from the tree's root and gives what it gave
+   before again (ipv6_route_check_sernum, whose walker counts none of the
+   nodes it gave). No line is taken out: one that Linux keeps giving
+   twice is printed twice. */
+static void settled_routes(void) {
+    static char before[sizeof text];
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    read_routes();
+    for (double until = seconds() + 10; seconds() < until;) {
+        strcpy(before, text);
+        nanosleep(&pause, NULL);
+        read_routes();
+        if (!strcmp(before, text)) return;
+    }
+    printf("the routes never settled\n");
+}
 /* The anycast routes (RTF_ANYCAST) of /proc/net/ipv6_route: each one's
    destination, prefix, gateway, metric, flags and device, but not its
    reference and use counts. */
 static void ipv6_route(const char *label) {
-    slurp("/proc/net/ipv6_route");
+    settled_routes();
     printf("-- ipv6_route: %s\n", label);
     for (char *line = text, *next; *line; line = next) {
         next = strchr(line, '\n');

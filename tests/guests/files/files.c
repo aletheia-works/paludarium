@@ -607,9 +607,12 @@ void _start(void) {
   long n=MFD("noexec",8);S(5,n,st,0);results[x++]=*(unsigned*)(st+24);results[x++]=SEALS(n);results[x++]=S(91,n,0777,0);results[x++]=S(91,n,0644,0);
   long e=MFD("exec",0x12);results[x++]=ADD(e,0x20);results[x++]=SEALS(e);results[x++]=S(1,e,"z",1);
   results[x++]=MFD("bad",0x100);results[x++]=MFD("both",0x18);results[x++]=MFD(longname,0);longname[249]=0;long l=MFD(longname,0);results[x++]=l>=0;results[x++]=MFD(1,0);
-  /* F_SEAL_GROW stops a write at the last page that ends within the file. */
+  /* F_SEAL_GROW stops a write that ends past the file. One that starts below
+     the last page is left out: Linux 7.0 writes up to that page, where master
+     refuses it whole (eb92d97f7e: pieces of 2 MiB, not a page), which unit
+     tests have. */
   static char big[7000];long g=MFD("grow",2);S(77,g,5000,0);ADD(g,4);
-  results[x++]=S(1,g,big,7000);results[x++]=S(1,g,big,1000);results[x++]=call(18,g,(long)big,900,4000,0,0);S(3,g,0,0);
+  results[x++]=call(18,g,(long)big,2000,4096,0,0);results[x++]=S(1,g,big,5000);results[x++]=S(1,g,big,1);results[x++]=call(18,g,(long)big,900,4000,0,0);S(3,g,0,0);
   /* Memfds share a filesystem with each other and with no mount. */
   static long from;long c1=MFD("c1",0),c2=MFD("c2",0);S(1,c1,"abcdef",6);
   results[x++]=call(326,c1,(long)&from,fd,0,3,0);results[x++]=call(326,c1,(long)&from,c2,0,3,0);results[x++]=from;
@@ -643,7 +646,7 @@ void _start(void) {
   {long o=O2(-100,p,32);results[x++]=o>=0;results[x++]=S(72,o,3,0);S(3,o,0,0);}
   results[x++]=call(437,-100,(long)p,8,24,0,0);results[x++]=O2(-100,"",24);results[x++]=O2(-100,0,24);
   /* Flags and mode: what openat would ignore, openat2 refuses. */
-  HOW(4,0,0);results[x++]=O2(-100,p,24);HOW(1L<<32,0,0);results[x++]=O2(-100,p,24);
+  HOW(4,0,0);results[x++]=O2(-100,p,24);HOW(1L<<40,0,0);results[x++]=O2(-100,p,24);
   HOW(0,0644,0);results[x++]=O2(-100,p,24);HOW(0100,010644,0);results[x++]=O2(-100,u2,24);
   HOW(0300000,0644,0);results[x++]=O2(-100,u2,24);HOW(020000002,0600,0);results[x++]=O2(-100,"/tmp",24);
   HOW(020200000,0600,0);results[x++]=O2(-100,"/tmp",24);HOW(010000002,0,0);results[x++]=O2(-100,p,24);
@@ -1000,7 +1003,7 @@ void _start(void) {
   S(32,fd,0,0);S(32,fd,0,0);S(32,fd,0,0);S(32,fd,0,0);
   results[x++]=CR(5,6,0);results[x++]=OPEN(5);results[x++]=OPEN(6);results[x++]=OPEN(7);results[x++]=S(72,5,1,0);
   results[x++]=CR(4,5,4);results[x++]=S(72,4,1,0);results[x++]=S(72,fd,1,0);
-  results[x++]=CR(6,5,0);results[x++]=CR(4,4,1);results[x++]=CR(4,4,8);results[x++]=OPEN(4);
+  results[x++]=CR(6,5,0);results[x++]=CR(4,4,1);results[x++]=CR(4,4,1<<5);results[x++]=OPEN(4);
   results[x++]=CR(100,~0u,0);results[x++]=CR(7,~0u,2);results[x++]=OPEN(7);results[x++]=OPEN(4);
   results[x++]=CR(0x100000004L,4,0);results[x++]=OPEN(4);results[x++]=S(32,fd,0,0);
   results[x++]=CR(4,4,6);results[x++]=S(72,4,1,0);S(3,4,0,0);}

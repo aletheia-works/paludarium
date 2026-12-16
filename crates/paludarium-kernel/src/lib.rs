@@ -20,6 +20,8 @@ mod credentials;
 mod inbox;
 mod inotify;
 mod landlock;
+#[cfg(test)]
+mod landlock_tests;
 mod permissions;
 mod signalfd;
 #[cfg(test)]
@@ -33,6 +35,7 @@ mod bpf;
 mod bpf_classic;
 mod bpf_fs;
 mod bpf_interp;
+mod bpf_log;
 mod bpf_prog;
 #[cfg(test)]
 mod bpf_prog_tests;
@@ -3073,9 +3076,13 @@ mod perf_side_band_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
+mod proc_seek_tests;
+#[cfg(test)]
 mod processes_tests;
 #[cfg(test)]
 mod protected_tests;
+#[cfg(test)]
+mod trailing_slash_tests;
 #[cfg(test)]
 mod userfaultfd_tests;
 #[cfg(test)]

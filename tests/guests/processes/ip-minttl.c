@@ -5,7 +5,11 @@
    (tcp_v4_rcv, tcp_v6_rcv), which comes again once it takes it. An IPv6
    socket's IPv4 connections go by IP_MINTTL; an accepted socket has its
    listener's. On the loopback of a network namespace of its own (so as root),
-   where what is sent goes with the sender's IP_TTL, or IPV6_UNICAST_HOPS. */
+   where what is sent goes with the sender's IP_TTL, or IPV6_UNICAST_HOPS.
+   Last, out through a veth pair to addresses nobody has, where ICMP's host
+   unreachable, which goes with the default TTL, tells a connecting socket
+   that ARP or neighbour discovery gave up (tcp_v4_err, tcp_v6_err): one that
+   takes no less than 65 does not hear of it, until it takes less. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -159,6 +163,128 @@ static void segments(int family, const char *ip, int level, int name, int least)
     close(l);
 }
 
+/* A netlink request to a route socket, and its acknowledgement's error. */
+struct request {
+    unsigned char bytes[512];
+    unsigned len;
+};
+static void raw(struct request *r, const void *value, unsigned len) {
+    memcpy(r->bytes + r->len, value, len);
+    r->len += (len + 3) & ~3u;
+}
+static unsigned begin(struct request *r, unsigned short type) {
+    unsigned short head[2] = {4, type};
+    raw(r, head, 4);
+    return r->len - 4;
+}
+static void end(struct request *r, unsigned at) {
+    unsigned short len = (unsigned short)(r->len - at);
+    memcpy(r->bytes + at, &len, 2);
+}
+static void put(struct request *r, unsigned short type, const void *value, unsigned len) {
+    unsigned short head[2] = {(unsigned short)(4 + len), type};
+    raw(r, head, 4);
+    raw(r, value, len);
+}
+static void send_request(int fd, struct request *r, const char *label) {
+    memcpy(r->bytes, &r->len, 4);
+    send(fd, r->bytes, r->len, 0);
+    unsigned char answer[1024];
+    int error = 1;
+    if (recv(fd, answer, sizeof answer, 0) >= 20) memcpy(&error, answer + 16, 4);
+    printf("  %s: error=%d\n", label, error);
+}
+/* A request with its acknowledgement, which makes something new (NLM_F_CREATE
+   and NLM_F_EXCL) where `flags` is NEW. */
+enum { NEW = 0x600 };
+static struct request header(unsigned short type, int flags) {
+    struct request r = {.len = 0};
+    /* NLM_F_REQUEST and NLM_F_ACK. */
+    struct {
+        unsigned len;
+        unsigned short type, flags;
+        unsigned seq, pid;
+    } h = {0, type, (unsigned short)(5 | flags), 1, 0};
+    raw(&r, &h, sizeof h);
+    return r;
+}
+static void address(int fd, int family, int index, const char *ip) {
+    struct request r = header(20, NEW); /* RTM_NEWADDR, IFA_F_NODAD */
+    unsigned char m[4] = {(unsigned char)family, family == AF_INET ? 24 : 64, family == AF_INET ? 0 : 2, 0};
+    unsigned char in[16];
+    inet_pton(family, ip, in);
+    raw(&r, m, 4);
+    raw(&r, &index, 4);
+    put(&r, 2, in, family == AF_INET ? 4 : 16);
+    send_request(fd, &r, ip);
+}
+/* va (1000) and vb (1001), up, with addresses on va alone. */
+static void pair(void) {
+    int fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    struct request r = header(16, NEW); /* RTM_NEWLINK */
+    unsigned a[4] = {0, 1000, 0, 0}, b[4] = {0, 1001, 0, 0};
+    raw(&r, a, sizeof a);
+    put(&r, 3, "va", 3);
+    unsigned info = begin(&r, 18);
+    put(&r, 1, "veth", 4);
+    unsigned data = begin(&r, 2), peer = begin(&r, 1);
+    raw(&r, b, sizeof b);
+    put(&r, 3, "vb", 3);
+    end(&r, peer);
+    end(&r, data);
+    end(&r, info);
+    send_request(fd, &r, "va and vb");
+    for (unsigned index = 1000; index < 1002; index++) {
+        struct request up = header(16, 0);
+        unsigned i[4] = {0, index, IFF_UP, IFF_UP};
+        raw(&up, i, sizeof i);
+        send_request(fd, &up, index == 1000 ? "va up" : "vb up");
+    }
+    address(fd, AF_INET, 1000, "10.0.0.1");
+    address(fd, AF_INET6, 1000, "2001:db8::1");
+    close(fd);
+}
+/* What `c`'s connection has come to after `ms` more at most. */
+static int error_within(int c, int ms) {
+    struct pollfd p = {.fd = c, .events = POLLOUT};
+    if (poll(&p, 1, ms) == 0) return 0;
+    return got(c, SOL_SOCKET, SO_ERROR);
+}
+static void unreachable(void) {
+    pair();
+    static const struct {
+        const char *label, *ip;
+        int family, least;
+    } rows[] = {
+        {"least 64", "10.0.0.8", AF_INET, 64},
+        {"least 65", "10.0.0.9", AF_INET, 65},
+        {"IPv6, least 64", "2001:db8::8", AF_INET6, 64},
+        {"IPv6, least 65", "2001:db8::9", AF_INET6, 65},
+    };
+    int c[4];
+    for (int i = 0; i < 4; i++) {
+        int v6 = rows[i].family == AF_INET6;
+        c[i] = socket(rows[i].family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        set_int(c[i], v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_MINHOPCOUNT : IP_MINTTL, rows[i].least);
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(7000)};
+        struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(7000)};
+        inet_pton(rows[i].family, rows[i].ip, v6 ? (void *)&to6.sin6_addr : (void *)&to.sin_addr);
+        long r = result(connect(c[i], v6 ? (void *)&to6 : (void *)&to, v6 ? sizeof to6 : sizeof to));
+        printf("  %s: connect=%ld\n", rows[i].label, r);
+    }
+    /* ARP and neighbour discovery give up after 3 s, then 3 s after the
+       SYN sent again at 4 s. */
+    printf("  least 64: error=%d\n", error_within(c[0], 5000));
+    printf("  IPv6, least 64: error=%d\n", error_within(c[2], 5000));
+    printf("  least 65: error=%d\n", error_within(c[1], 500));
+    printf("  IPv6, least 65: error=%d\n", error_within(c[3], 0));
+    set_int(c[1], IPPROTO_IP, IP_MINTTL, 64);
+    set_int(c[3], IPPROTO_IPV6, IPV6_MINHOPCOUNT, 64);
+    printf("  least 65, then 64: error=%d\n", error_within(c[1], 12000));
+    printf("  IPv6, least 65, then 64: error=%d\n", error_within(c[3], 12000));
+    for (int i = 0; i < 4; i++) close(c[i]);
+}
+
 int main(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -196,5 +322,8 @@ int main(void) {
     segments(AF_INET, "127.0.0.1", IPPROTO_IP, IP_MINTTL, 65);
     segments(AF_INET, "127.0.0.1", IPPROTO_IP, IP_MINTTL, 64);
     segments(AF_INET6, "::1", IPPROTO_IPV6, IPV6_MINHOPCOUNT, 65);
+
+    printf("unreachable\n");
+    unreachable();
     return 0;
 }

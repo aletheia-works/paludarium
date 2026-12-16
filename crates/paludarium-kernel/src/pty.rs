@@ -14,7 +14,7 @@
 //! controls each process (Linux's `signal->tty`).
 use crate::events::{IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, OwnerKind, Reason, Registration};
-use crate::processes::{Processes, TaskRef};
+use crate::processes::{KeptTask, Processes, TaskRef};
 use crate::syscalls::Context;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
@@ -345,8 +345,8 @@ struct State {
     /// The session it controls and its foreground group, as Linux's
     /// `tty->ctrl` keeps their `struct pid`s: their numbers still show once
     /// they are gone, though nothing of theirs is reached any more.
-    session: Option<TaskRef>,
-    pgrp: Option<TaskRef>,
+    session: Option<KeptTask>,
+    pgrp: Option<KeptTask>,
     exclusive: bool,
     /// `TIOCSLCKTRMIOS`: the slave's bits and characters that stay.
     locked_termios: Termios,
@@ -873,8 +873,8 @@ impl State {
     /// `n_tty_receive_signal_char`: the foreground group gets `signal`,
     /// and unless `NOFLSH` the input and the echoes not yet made go.
     fn signal_char(&mut self, signal: i32, c: u8, signals: &mut Signals) {
-        if let Some(pgrp) = self.pgrp {
-            signals.push((pgrp, signal));
+        if let Some(pgrp) = &self.pgrp {
+            signals.push((pgrp.task, signal));
         }
         if !self.local(NOFLSH) {
             self.echoes.clear();
@@ -1352,24 +1352,24 @@ impl Terminal {
         self.changed();
     }
     /// The session this terminal controls (`tty->ctrl.session`).
-    pub(crate) fn session(&self) -> Option<u32> {
-        self.lock().session.map(|session| session.id)
+    pub(crate) fn session(&self) -> Option<KeptTask> {
+        self.lock().session.clone()
     }
     /// The foreground process group (`tty->ctrl.pgrp`).
-    pub(crate) fn foreground(&self) -> Option<u32> {
-        self.lock().pgrp.map(|pgrp| pgrp.id)
+    pub(crate) fn foreground(&self) -> Option<KeptTask> {
+        self.lock().pgrp.clone()
     }
     /// The session it controls, as it was named.
     pub(crate) fn session_task(&self) -> Option<TaskRef> {
-        self.lock().session
+        self.lock().session.as_ref().map(|session| session.task)
     }
     /// The foreground process group, as it was named.
     pub(crate) fn foreground_task(&self) -> Option<TaskRef> {
-        self.lock().pgrp
+        self.lock().pgrp.as_ref().map(|pgrp| pgrp.task)
     }
     /// `__proc_set_tty`: the terminal controls `session`, with `pgrp` in
     /// the foreground.
-    pub(crate) fn control(&self, session: TaskRef, pgrp: TaskRef) {
+    pub(crate) fn control(&self, session: KeptTask, pgrp: KeptTask) {
         let mut state = self.lock();
         state.session = Some(session);
         state.pgrp = Some(pgrp);
@@ -1675,7 +1675,11 @@ pub(crate) fn set_async(
             return;
         };
         list.insert(0, (Arc::downgrade(file), registration));
-        if which == SLAVE { state.pgrp } else { None }
+        if which == SLAVE {
+            state.pgrp.as_ref().map(|pgrp| pgrp.task)
+        } else {
+            None
+        }
     };
     let owner = c.processes.file_owner(file);
     if owner.id == 0 {
@@ -2254,7 +2258,7 @@ fn terminal_ioctl(
                     return Ok(0);
                 }
                 state.window = window;
-                state.pgrp
+                state.pgrp.as_ref().map(|pgrp| pgrp.task)
             };
             if let Some(pgrp) = foreground {
                 terminal.deliver(vec![(pgrp, SIGWINCH)]);
@@ -2265,8 +2269,10 @@ fn terminal_ioctl(
             if !master && !controlled(c) {
                 return Err(Errno::ENOTTY);
             }
-            // As the caller's PID namespace numbers it (`pid_vnr`).
-            let pgrp = c.pid_space().number(terminal.foreground().unwrap_or(0));
+            // As the caller's PID namespace numbers it (`pid_vnr`), still
+            // once the group is gone.
+            let pgrp = terminal.foreground().unwrap_or_default();
+            let pgrp = pgrp.number(&c.pid_space());
             write_bytes(c, arg, &pgrp.to_le_bytes())
         }
         TIOCSPGRP => {
@@ -2292,7 +2298,7 @@ fn terminal_ioctl(
                 None => Err(ESRCH),
                 Some(other) if other != session => Err(Errno::EPERM),
                 Some(_) => {
-                    terminal.lock().pgrp = Some(c.processes.task_ref(pgrp));
+                    terminal.lock().pgrp = Some(c.processes.kept_task(pgrp));
                     Ok(0)
                 }
             }
@@ -2302,7 +2308,7 @@ fn terminal_ioctl(
                 return Err(Errno::ENOTTY);
             }
             let session = terminal.session().ok_or(Errno::ENOTTY)?;
-            let session = c.pid_space().number(session);
+            let session = session.number(&c.pid_space());
             write_bytes(c, arg, &session.to_le_bytes())
         }
         TIOCSCTTY => {
@@ -2573,11 +2579,17 @@ pub(crate) fn sys_vhangup(c: &mut Context<'_>, _: [u64; 6]) -> crate::syscalls::
 }
 
 /// `tty_nr` and `tpgid` of `/proc/<pid>/stat` for a process controlled by
-/// `terminal`: the slave's device and its foreground group (0 for none);
-/// 0 and -1 for no terminal.
-pub(crate) fn stat_fields(terminal: Option<&Terminal>) -> (u32, i32) {
+/// `terminal`: the slave's device and its foreground group (0 for none) as
+/// PID namespace `space` numbers it, or the kernel's own with `None`, still
+/// once the group is gone; 0 and -1 for no terminal.
+pub(crate) fn stat_fields(
+    terminal: Option<&Terminal>,
+    space: Option<&crate::namespaces::Namespace>,
+) -> (u32, i32) {
     terminal.map_or((0, -1), |t| {
-        (t.device(), t.foreground().map_or(0, u32::cast_signed))
+        let pgrp = t.foreground().unwrap_or_default();
+        let number = space.map_or(pgrp.task.id, |space| pgrp.number(space));
+        (t.device(), number.cast_signed())
     })
 }
 impl Terminal {
@@ -2787,7 +2799,7 @@ mod tests {
     #[test]
     fn interrupt_signals_and_flushes() {
         let mut state = state();
-        state.pgrp = Some(TaskRef::test(7, 7));
+        state.pgrp = Some(KeptTask::test(TaskRef::test(7, 7)));
         let signals = type_in(&mut state, b"abc\x03d\n");
         assert_eq!(signals, [(TaskRef::test(7, 7), SIGINT)]);
         assert_eq!(line(&mut state), b"d\n");

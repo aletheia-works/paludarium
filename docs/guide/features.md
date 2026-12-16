@@ -174,7 +174,8 @@ kernel.
 - `copy_file_range` copies between two regular files on one mount (`EXDEV`
   across mounts), stopping at the input's end, with Linux's checks in order
   (`EISDIR`, `EINVAL`, `EBADF`, `EOVERFLOW`, and `EINVAL` for an overlap in
-  one file). `sendfile` reads a regular file into any writable file; into a
+  one file); `RLIMIT_FSIZE` counts only when there is something to copy.
+  `sendfile` reads a regular file into any writable file; into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has
   room it takes what fits and does not wait for more, waiting first only
   when the pipe is not `O_NONBLOCK`. Both update the given offsets or the
@@ -265,6 +266,14 @@ kernel.
   A write or truncation of the file, and a `chown` of anything but a
   directory, takes them away, whoever does it. `execve` gives them to the
   program it runs (see the credentials below).
+
+- `user.*` attributes are for regular files, directories and sockets
+  (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
+  to, and the socket itself by its descriptor, which has no other namespace
+  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB at most (`ENOSPC`). Only
+  the owner or `CAP_FOWNER` changes those of a socket or of a sticky
+  directory (`EPERM`). Sockets have them in Linux master, not in 7.0 (see
+  limitations).
 
 - `setxattrat`, `getxattrat`, `listxattrat` and `removexattrat` (Linux 6.13)
   find the file from a directory descriptor, and take `AT_SYMLINK_NOFOLLOW`
@@ -415,7 +424,9 @@ kernel.
   (`F_SEAL_EXEC` with `MFD_NOEXEC_SEAL`), and restrict the file as tmpfs
   does: `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` refuse writes, punch holes
   and writable shared mappings, `F_SEAL_SHRINK` and `F_SEAL_GROW` the size
-  (a write stops at the last page that ends within the file), and
+  (a write stops at the last 2 MiB boundary within the file, as tmpfs is asked
+  for up to its largest folio at a time, and `sendfile` and `copy_file_range`
+  after the last 16 pages of their input that fit), and
   `F_SEAL_EXEC` the execute bits, all with `EPERM`. A fault of a mapping
   of a memfd brings the page into the file, as `shmem_fault` does, a
   private mapping's read or copy-on-write fault too, so `st_blocks` counts
@@ -457,8 +468,11 @@ kernel.
   a page or with unknown nonzero bytes past the first version `E2BIG`; an
   unknown flag or `RESOLVE_*` flag, a mode without `O_CREAT` or `O_TMPFILE`
   or with more than the permission bits, `O_CREAT | O_DIRECTORY`, and
-  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW` and
-  `O_CLOEXEC` are `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
+  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW`,
+  `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
+  opens regular files alone: another file is `EFTYPE`, before any permission
+  of it is asked and without waiting for a FIFO's other end, and with
+  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
   included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
@@ -468,11 +482,21 @@ kernel.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
   and otherwise always finds the file, as if every name were cached.
 
+- `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
+  an empty path for the file the directory descriptor holds itself, any
+  kind of file and one held with `O_PATH` too, or for the working directory
+  (`AT_FDCWD`). It opens as that file's link in `/proc/self/fd` does, with
+  no `/proc` needed, and no `RESOLVE_*` flag refuses it. Without the flag an
+  empty path is `ENOENT`.
+
 - `close_range` closes the open descriptors from `first` to `last`, or with
   `CLOSE_RANGE_CLOEXEC` marks them close-on-exec. `CLOSE_RANGE_UNSHARE` first
   gives the thread its own copy of a table it shares with `CLONE_FILES`
-  threads, which keep their descriptors. Unknown flags and `first` above
-  `last` give `EINVAL`.
+  threads, which keep their descriptors. As in Linux master (6939539684ce,
+  06074fbbf092), `CLOSE_RANGE_EXCEPT` acts on the descriptors outside the
+  range instead, and `CLOSE_RANGE_CLOEXEC_ONLY` closes only those that are
+  close-on-exec; with `CLOSE_RANGE_CLOEXEC` it is `EINVAL`. Unknown flags and
+  `first` above `last` give `EINVAL`.
 
 - Every system call reads its arguments at the width of the C type Linux
   declares them with, as Linux's syscall wrappers cast the registers before
@@ -481,14 +505,8 @@ kernel.
   `umode_t` from the low 16. A caller that leaves the rest of a register dirty
   (fish's `fcntl` does) gets what it would on Linux. Pointers and `long`,
   `unsigned long`, `size_t` and `loff_t` arguments are read whole, so
-  `mprotect` with a bit set past 32 in `prot` is still `EINVAL`; the iovec
-  count of `readv`, `writev` and their kin (`process_vm_readv`'s and
-  `process_vm_writev`'s local one, `vmsplice`'s, and `aio_nbytes` of a
-  vectored `io_submit` request) is the exception: the CI runner's kernel
-  passes it to `import_iovec` as an `unsigned`, so a count of `0x100000001`
-  is one entry. Linux master reads it whole since 965e5e451146 (2026-11-05)
-  and gives such a count `EINVAL`; paludarium follows once the CI kernel
-  does. The number
+  `mprotect` with a bit set past 32 in `prot` is still `EINVAL`, and so is an
+  iovec count past 32 bits, as of `readv`. The number
   itself is read from the low 32 bits of `rax` too, as Linux's
   `do_syscall_64` takes an `int`, and a negative one gives `ENOSYS`.
 
@@ -951,7 +969,8 @@ kernel.
 - A stream has out-of-band data as Linux 7.0's AF_UNIX keeps it. A `MSG_OOB`
   send makes its last byte the out-of-band byte (an empty one is
   `EOPNOTSUPP`), after the rest of its data, and an earlier byte not yet
-  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports,
+  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports
+  (`EOPNOTSUPP` on a datagram or packet socket),
   while `poll`, `select`'s exception set and `epoll` show `POLLPRI`.
   `recv` with `MSG_OOB` takes the byte (`EINVAL` when there is none), and
   `MSG_PEEK` leaves it; a read that reaches the mark with nothing read yet
@@ -1076,15 +1095,16 @@ kernel.
   them. The pidfd is installed only when that whole message fits in the
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
-  carries none, but for one sent before the listener accepted the connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
+  carries none, but for one sent before the listener accepted the
+  connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
   Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
   pair, the process that made it, on both ends;
   for a socket from `socket()`, none (process 0, IDs -1, and
   `SO_PEERPIDFD` `ENODATA`) until it listens or connects; on a listener,
   the process that called `listen` (`init_peercred`); on an accepted
   socket, the connecting process; and on the client, the listener's
-  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process,
-  installed even when the length given holds only part of its number; it
+  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process
+  (a length too short for its number is `EINVAL`, and makes none); it
   can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
   `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
   namespace, kept with the message and the socket as Linux keeps its
@@ -1793,7 +1813,10 @@ kernel.
   signal ends the wait, `EINTR`, unless
   `SA_RESTART` restarts it), and gives the room back if it then fails.
   Closing any descriptor of the queue, or ending,
-  drops its process's registration, as Linux's `mqueue_flush_file`.
+  drops its process's registration, as Linux's `mqueue_flush_file`; a
+  process that ends while another shares its descriptors (`CLONE_FILES`)
+  closes none, so its registration stays, with its process ID, until a
+  message or the queue's end (last closed and unlinked).
 
 - `/dev/mqueue` is the first IPC namespace's `mqueue` filesystem, as
   systemd mounts it when Linux boots, whatever IPC namespace the caller is
@@ -1807,7 +1830,8 @@ kernel.
   permission whatever the access mode, empties a queue that was there and
   stamps its modification time (`handle_truncate`). Its link in `/proc/self/fd` reads
   `/dev/mqueue/<name>`. `unlink` removes a queue as `mq_unlink` does
-  (`rmdir` of one is `ENOTDIR`). A queue's path takes `chmod`, `chown`,
+  (`rmdir` of one is `ENOTDIR`, as is `unlink` or `rename` with a trailing
+  slash). A queue's path takes `chmod`, `chown`,
   `utimensat`, `utimes` and `truncate`, which change its file as its
   descriptor's calls do, with the same permission checks (`EPERM`,
   `EACCES`), except that a truncate of the path leaves the modification
@@ -2011,7 +2035,7 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.72`), and `READ_IMPLIES_EXEC` makes what
+  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
   `mmap` and `mprotect` map readable executable too. Two more take effect at
   the next `execve`, as Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the
@@ -2205,6 +2229,18 @@ kernel.
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
     itself, the request is done as the call that did so returns.
+  - A file can be ready, but not for the request: an eventfd with room for a
+    smaller number, a socket whose datagram's destination or whose listener
+    has a full queue, or one with no data past `SO_PEEK_OFF`. The request is
+    tried 128 times (`APOLL_MAX_RETRY`), then waits as a blocking call does,
+    for something to change. What such a call does not wait for ends with
+    `EAGAIN` then: a receive with `MSG_ERRQUEUE` that finds only data, and a
+    read, a write or an accept of a nonblocking file.
+    While a write or a send waits for room, `POLLRDHUP` does not wake it: only
+    what waits to read asks for it (`io_poll_unmask`, as in Linux master).
+  - A send to an AF_UNIX datagram socket whose queue is full sends an empty
+    datagram once there is room, and completes with 0: the first try took
+    the data, as on Linux. An `IORING_OP_WRITE` sends it whole.
   - Work another thread adds ends that thread's interruptible wait as a
     signal would (`TIF_NOTIFY_SIGNAL`). With no signal to deliver, the call
     runs again as Linux's `arch_do_signal_or_restart` restarts it: a
@@ -2640,8 +2676,9 @@ kernel.
   - none registered yet (`EBUSY`), and 1 to 16384 of them (`EINVAL`);
   - then each `iovec` (`EFAULT`, `EINVAL` for a negative length); a null
     one with no length is an empty slot;
-  - a length of 1 byte to 1 GiB (`EFAULT`), and no end past the address
-    space (`EOVERFLOW`);
+  - a length of at least 1 byte (`EFAULT`) and at most 1 TiB (`EINVAL`), as
+    in Linux master (7.0 takes 1 GiB), no end past the address space, and
+    fewer than 2²⁸ pages (`EOVERFLOW`);
   - its pages pinned for writing (`io_pin_pages`, `FOLL_LONGTERM`), as
     `check_vma_flags` allows them: `EFAULT` for a page not mapped or not
     writable, of a `perf` ring or a `memfd_secret` file, or of a shared
@@ -2671,8 +2708,13 @@ kernel.
   slots: a whole `struct io_uring_rsrc_update2` with a count and no
   reserved field (`EINVAL`), an offset and count that do not wrap
   (`EOVERFLOW`), buffers (`ENXIO`) and slots that are there (`EINVAL`).
-  It gives how many slots it updated, or the first slot's error. A buffer
-  that leaves its slot, by an update or as the buffers are unregistered
+  It gives how many slots it updated, or the first slot's error. Here each
+  tag is read before its `iovec`, as in Linux master. With master's
+  `IORING_RSRC_UPDATE_EXTENDED` (`IORING_FEAT_REGBUF_TYPES`), the only flag,
+  which is looked at once there are buffers, each slot has a
+  `struct io_uring_regbuf_desc` instead: memory, checked as an `iovec`'s is,
+  or none, with no flags, reserved words or descriptors (`EINVAL`). A
+  buffer that leaves its slot, by an update or as the buffers are unregistered
   (the last slot first), posts its tag, if not 0, as the `user_data` of a
   completion of 0 once nothing holds it, and gives its RLIMIT_MEMLOCK
   pages back. A fixed transfer, or a NOP with `IORING_NOP_FIXED_BUFFER`,
@@ -2733,7 +2775,10 @@ kernel.
   one needs `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`). There must be one
   argument (`EINVAL`), a `struct io_uring_task_restriction` that is read
   (`EFAULT`) with no flags or reserved bits (`EINVAL`), whose restrictions
-  follow it and are read as a ring's are. Descriptor -1 with a
+  follow it and are read as a ring's are. They hold the thread's later
+  registrations with descriptor -1 too, as in Linux master (4a93427e99a8):
+  one they do not allow is `EACCES`, so that registering others is `EPERM`
+  only if they allow `IORING_REGISTER_RESTRICTIONS`. Descriptor -1 with a
   registration other than these, `IORING_REGISTER_BPF_FILTER`,
   `IORING_REGISTER_SEND_MSG_RING` and `IORING_REGISTER_QUERY` is `EINVAL`.
 
@@ -2849,7 +2894,7 @@ kernel.
     and the pages must be there to write (`EFAULT`). A setup that fails so
     writes nothing to them; else only `struct io_rings` is cleared. The
     ring keeps the pages whatever is mapped or unmapped there later, and
-    `mmap` of its descriptor shows neither queue (`ENOMEM`).
+    `mmap` of its descriptor shows neither queue (`EINVAL`).
   - With `IORING_SETUP_REGISTERED_FD_ONLY`, which needs `_NO_MMAP`
     (`EINVAL`), setup makes no descriptor: it puts the ring in the first
     free slot of the thread's registered rings and gives the slot
@@ -2907,9 +2952,12 @@ kernel.
     otherwise the kernel's pages are new and zero, and the description
     goes back with `IORING_MAP_OFF_PARAM_REGION` as their offset
     (`EFAULT`, which frees the region). Only the kernel's pages map through
-    the descriptor, whole (`EFAULT`), and the program's give `ENOMEM`.
-    Either is `ENOMEM` from 2²⁸ pages, as Linux 7.0's `kvmalloc` refuses
-    their array.
+    the descriptor, whole (`EFAULT`), and the program's give `EINVAL`. From
+    2²⁸ pages the kernel's are `ENOMEM` and the program's `EOVERFLOW`.
+  - The kernel's pages are allocated as one power of two of them, up to
+    1024. As Linux master does (f12f0234cc14), the pages past the region
+    charge RLIMIT_MEMLOCK too if they fit it; 7.0 charges the region's
+    alone.
   - A wait with `IORING_ENTER_EXT_ARG | _EXT_ARG_REG` takes the offset of
     a `struct io_uring_reg_wait` in that region, of that size (`EINVAL`),
     a multiple of 8 and within a region for waits (`EFAULT`), with no flag
@@ -2935,7 +2983,8 @@ kernel.
   - The data gets as much of the answer as its size holds, then zeros to
     the end of its size, all zeros with an error (`EFAULT`); the header
     gets back its result and the answer's bytes written (`EFAULT`).
-  - The answers are Linux 7.0's, as the ring's features are: 65 request
+  - The answers are Linux 7.0's, but for the features, which are Linux
+    master's, as the ring's are: 65 request
     and 38 registration opcodes, the features, setup flags (`IORING_SETUP_IOPOLL`
     to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and three
     subjects; `ZCRX_REG_IMPORT`, `IORING_ZCRX_AREA_DMABUF`, two control
@@ -3019,10 +3068,10 @@ kernel.
   - `IORING_REGISTER_FILES_UPDATE` and `IORING_OP_FILES_UPDATE` replace the
     files of slots from an offset, as `__io_sqe_files_update` does. The
     slots must not wrap (`EOVERFLOW`), files must be registered (`ENXIO`),
-    and the slots must be within them (`EINVAL`). Each descriptor then
-    empties its slot and puts its file there; `IORING_REGISTER_FILES_SKIP`
-    leaves the slot as it is, and -1 leaves it empty. One that `fget` does
-    not find is `EBADF` after its slot was emptied. They give how many slots
+    and the slots must be within them (`EINVAL`). Each descriptor then puts
+    its file in its slot, in place of the one there; `IORING_REGISTER_FILES_SKIP`
+    leaves the slot as it is, and -1 leaves it empty. One that is not open, or is a ring, is `EBADF`, and its slot keeps its
+    file, as in Linux master (e5a346e4309d; 7.0 empties the slot first). They give how many slots
     they went through, or the error if none.
   - `IORING_OP_FILES_UPDATE` with the offset `IORING_FILE_INDEX_ALLOC`
     puts each file in a free slot of the allocation range, looking from
@@ -3060,8 +3109,8 @@ kernel.
     count from its start (`ENOENT` for no group), giving how many. They check
     the entry as `io_provide_buffers_prep` and `io_remove_buffers_prep` do
     (`E2BIG`, `EINVAL`, `EOVERFLOW`, `EFAULT` for buffers past the user
-    half). A group holds 65535 at most (`EOVERFLOW` if none could be
-    added). A read uses its buffer once it chose it, even if it then fails.
+    half). A group holds 65536 at most (`EOVERFLOW` if none could be added), as in
+    Linux master, where 7.0 holds 65535. A read uses its buffer once it chose it, even if it then fails.
   - `IORING_REGISTER_PBUF_RING` registers a ring of buffers for a group, as
     `io_register_pbuf_ring` does: reserved bytes, an unknown flag, or a
     count of entries not a power of two below 65536 is `EINVAL`, and a ring,
@@ -3070,10 +3119,10 @@ kernel.
     pinned for writing (`EFAULT`, `io_pin_pages`), or with
     `IOU_PBUF_RING_MMAP` in pages the kernel gives, which `mmap` of the
     ring's descriptor at `IORING_OFF_PBUF_RING` and the group's ID shows
-    (`ENOMEM` for a group without them). The pinned pages stay the ring's
+    (`EINVAL` for a group without them). The pinned pages stay the ring's
     once the program unmaps them or maps something else there, as on Linux.
-    Its pages charge RLIMIT_MEMLOCK as registered buffers do, as Linux 7.0's
-    `io_create_region` charges them (master charges none), and not `VmPin`.
+    Its pages charge neither RLIMIT_MEMLOCK, as in Linux master
+    (cde56daf4b93; 7.0 charges them), nor `VmPin`.
     `IORING_UNREGISTER_PBUF_RING` takes it away (`ENOENT`, `EINVAL` for
     provided buffers), and `IORING_REGISTER_PBUF_STATUS` gives its head.
   - A read takes the buffer at a ring's head unless the tail is there. A
@@ -3083,7 +3132,9 @@ kernel.
     `IOU_PBUF_RING_INC` a read uses only the bytes it took (a file that
     cannot be polled: the bytes it asked for), moving the buffer's address
     and length past them, and its completion has `IORING_CQE_F_BUF_MORE`
-    while some of the buffer is left.
+    while some of the buffer is left. With Linux master's `min_left`
+    (7deba791ad49), which needs that flag (`EINVAL`), a buffer with fewer
+    bytes left than that is used up.
 
 - Linux's native asynchronous I/O (the calls libaio wraps) is `fs/aio.c`'s.
   `io_setup` makes the number of events at least four for each CPU and
@@ -3617,7 +3668,14 @@ kernel.
   or PID namespace was made in (`EINVAL` for another kind), each
   close-on-exec, and `EPERM` unless it is the caller's own or below it.
   `NS_GET_OWNER_UID` gives the user who made a user namespace, as the
-  caller's shows the ID. For a mount namespace, `NS_GET_MNTNS_ID` gives
+  caller's shows the ID. `NS_GET_PID_FROM_PIDNS` gives the number that the
+  caller's PID namespace has for the task a PID namespace numbers as the
+  argument, `NS_GET_PID_IN_PIDNS` turns a number of the caller's into the
+  PID namespace's, and `NS_GET_TGID_FROM_PIDNS` and `NS_GET_TGID_IN_PIDNS`
+  give its process's instead: `ESRCH` for a task that is reaped or that the
+  other does not number, as Linux 7.1 and later do (725ecd80688b, which the
+  kernel of the x86-64 CI runners has; Linux 7.0's `ENOTTY` for a number no
+  task has is a slip). For a mount namespace, `NS_GET_MNTNS_ID` gives
   its ID and `NS_MNT_GET_INFO` that and how many mounts it has;
   `NS_MNT_GET_NEXT` and `NS_MNT_GET_PREV` open the one with the next ID
   above or below that the caller has `CAP_SYS_ADMIN` over (`ENOENT` for
@@ -3698,10 +3756,11 @@ kernel.
   kind or 0 for `nstype`), or the namespaces of a pidfd's process that
   `nstype` names, with Linux's checks in Linux's order: a user namespace
   must not be the thread's own, nor be entered by a thread that shares its
-  memory or working directory (`EINVAL`), and needs `CAP_SYS_ADMIN` in it,
+  memory or working directory (`EINVAL`), nor by a chrooted one without
+  `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
   which then gives the thread every capability there; a time namespace
-  needs the thread alone in its memory (`EUSERS`), a mount namespace
-  entered by itself a working directory no other thread shares (`EINVAL`)
+  needs the thread alone in its memory (`EUSERS`), a mount namespace,
+  entered by itself or with others, a working directory no other thread shares (`EINVAL`)
   and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in the user namespace
   that owns it and in the thread's own (`EPERM`), and a PID namespace must
   be the thread's own or one nested in it (`EINVAL`). Entering a mount namespace moves the working
@@ -3712,8 +3771,10 @@ kernel.
 
 - A new user namespace, as Linux's `create_user_ns` makes it, is nested
   in the thread's and owned by its effective user (`EPERM` when that user
-  or group has no ID in it, `ENOSPC` past 32 levels); the thread has every
-  capability in it, and in the namespaces made with it, which it owns.
+  or group has no ID in it or the thread is chrooted, `ENOSPC` past 32 levels); the thread has every
+  capability in it, and in the namespaces made with it, which it owns. Of
+  its securebits the thread keeps only `SECBIT_EXEC_RESTRICT_FILE`,
+  `SECBIT_EXEC_DENY_INTERACTIVE` and their locks, also when it enters one.
   The kernel keeps IDs as the first user namespace has them; a system call
   takes and gives them as the caller's namespace maps them, and an ID it
   does not map shows as 65534 (`overflowuid`) and is `EINVAL` given: the
@@ -3736,7 +3797,8 @@ kernel.
   namespace, the lower IDs as the reader's namespace has them (its parent's
   for its own), and take one write of up to 340 lines of three numbers, in
   Linux's order and with its checks (`proc_uid_map_write`, `map_write`,
-  `new_idmap_permitted`), with the credentials the file was opened with
+  `new_idmap_permitted`; a number is of 32 bits, with one `+` before it or
+  none, else `EINVAL`), with the credentials the file was opened with
   (`file->f_cred`): opened in the namespace or its parent with
   `CAP_SYS_ADMIN` in it, its owner may map its own effective ID alone (a
   group only once `setgroups` is denied), and anything else needs
@@ -3752,7 +3814,8 @@ kernel.
 
 - A new PID namespace, as Linux's, is the one the thread's children are
   numbered in; the thread stays in its own, and its `pid_for_children` link
-  is `ENOENT` until the first child, the namespace's init, numbered 1. A
+  opens it, before its first process too. That process, the first child of
+  any thread whose children it numbers, is its init, numbered 1. A
   second `CLONE_NEWPID` while the children have a new one is `EINVAL`, and so
   is a thread then, which would be numbered apart from its process; a
   namespace more than Linux's 32 levels below the first is
@@ -3776,12 +3839,12 @@ kernel.
   `NSsid` lines of `/proc/<pid>/status` give a task's IDs there and in each
   namespace below it down to its own (0 for a group or session outside one). `clone3`'s
   `set_tid` gives the numbers a child takes, one for each namespace from
-  its own out, as Linux's `alloc_pid` checks them: `EINVAL` for more numbers
-  than namespaces, for one below 1 or from that namespace's `pid_max` on,
-  and for one other than 1 in a namespace with no init yet;
-  `EPERM` without `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user
-  namespace that owns the namespace; and `EEXIST` for a number that is
-  taken. The first namespace's numbers are the IDs paludarium knows tasks
+  its own out, checked in the order of Linux master's `alloc_pid`: `EINVAL`
+  for more numbers than namespaces; then for each number, `EINVAL` for one
+  below 1 or from that namespace's `pid_max` on, and `EPERM` without
+  `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user namespace that
+  owns the namespace; and then for each, `EEXIST` for one that is taken, and
+  `EINVAL` for one other than 1 in a namespace with no init yet. The first namespace's numbers are the IDs paludarium knows tasks
   by, so there `set_tid` takes an ID no task, group or session has.
   `/proc/sys/kernel/pid_max` is the reader's PID namespace's, as Linux 6.14
   and later have it: 4194304 at first in each (`PID_MAX_LIMIT`; the first
@@ -3806,7 +3869,10 @@ kernel.
   task (a pidfd, a file owner, a `/proc` directory or a working directory in
   one, a message queue's notification, a terminal's session and foreground
   group, an io_uring's only submitter) names nothing once its number is
-  freed, even when it is handed out again.
+  freed, even when it is handed out again. The number itself still shows, as
+  that of the `struct pid` Linux keeps does: a terminal's foreground group in
+  `TIOCGPGRP` and the `tpgid` of `/proc/<pid>/stat`, and a message queue's
+  `NOTIFY_PID`.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
@@ -3820,7 +3886,8 @@ kernel.
   again when no handler runs does so (`ppoll` and `pselect6` wait on), and
   `epoll_pwait` gives `EINTR`. Orphans of the namespace come to it, or to a
   child subreaper within the namespace. When it exits, every other process
-  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`);
+  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`),
+  nor a namespace below it that has no init yet;
   its parent learns of the exit only once the rest is gone, its children
   reaped by the init, as Linux's `zap_pid_ns_processes`.
 
@@ -3931,9 +3998,9 @@ kernel.
     `IFLA_TARGET_NETNSID`, checked or not, and a strictly checked address
     dump with `IFA_TARGET_NETNSID`, show the link or addresses of the
     namespace that ID names (see Namespace IDs below), with that ID in
-    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) first, before
-    the link's name, as Linux 7.0's `rtnl_fill_ifinfo` puts it (Linux's
-    master branch puts it after the name), and `IFA_TARGET_NETNSID` first
+    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) after the
+    link's name, as Linux master's `rtnl_fill_ifinfo` puts it (7.0 puts
+    it before the name), and `IFA_TARGET_NETNSID` first
     in each address, as `inet_fill_ifaddr` and `inet6_fill_ifaddr` put
     it; an `AF_UNSPEC` dump's MCTP addresses are still the socket's own
     namespace's. An ID none has is `EINVAL`, and a namespace whose
@@ -3954,7 +4021,9 @@ kernel.
     its range is `ERANGE`, a rejected attribute (`IFLA_PERM_ADDRESS` and
     others) `EINVAL`, and so is an attribute of a type from the policy's
     `strict_start_type` on (`RTA_NH_ID`, `IFLA_DPLL_PIN`) that is of
-    another length, marked nested or not, or not named. Strictly, a type
+    another length, marked nested or not, or not named. The policy the
+    extended acknowledgement shows for a big-endian attribute
+    (`RTA_FLOWLABEL`) has its byte order, as on Linux master. Strictly, a type
     of 0 or past the last and bytes left over are `EINVAL`; unchecked, they
     are passed over, and a link dump whose attributes break the policy
     takes none of them. A change of the link takes one of
@@ -4115,7 +4184,9 @@ kernel.
     `EHOSTUNREACH` once ARP gives up, 3 seconds later (three probes a
     second apart, `mcast_probes`), as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
-    the loopback is down, and where answers come back to no one), and a
+    the loopback is down, where answers come back to no one, and where the
+    socket's `IP_MINTTL` or `IPV6_MINHOPCOUNT` is more than the default TTL
+    or hop limit, which the error goes with), and a
     datagram, as one to a loopback address, which `arp_process` takes no
     request for, waits and is dropped then, each that waited bringing
     ICMP's host unreachable back over the loopback, which only a socket
@@ -4400,8 +4471,10 @@ kernel.
     `netlink_cmsg_listen_all_nsid` do.
   - **The link:** `RTM_GETLINK` answers with `lo` (index 1), in a dump or
     for its index or `IFLA_IFNAME` (`ENODEV` for another), with Linux
-    7.0's attributes in its order: its flags, name, queue, state, MTU,
-    queues, segment sizes, carrier, queueing discipline, statistics (left out
+    master's attributes in its order: its flags, name (alone with
+    `RTEXT_FILTER_NAME_ONLY` in `IFLA_EXT_MASK`), queue, state, MTU,
+    queues, segment sizes, pacing offload (`IFLA_PACING_OFFLOAD`, always
+    off), carrier, queueing discipline, statistics (left out
     with `RTEXT_FILTER_SKIP_STATS` in `IFLA_EXT_MASK`), XDP, map, and its
     MCTP, IPv4 and IPv6 settings (`IFLA_AF_SPEC`, as a kernel built with
     MCTP gives it), so `ip -d link` gives
@@ -4415,7 +4488,9 @@ kernel.
     to be resolved, and no VIFs. Strictly it takes an `ifinfomsg` alone with
     nothing in it, as `ipmr_valid_dumplink` does; an `RTNL_FAMILY_IP6MR`
     dump has no handler of its own, so it is the ordinary link dump.
-    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`. An
+    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`, and
+    turn its pacing offload off but not on (`EOPNOTSUPP`, as for a device
+    without it). An
     index that is not positive names no link, so the name does, as
     `rtnl_getlink` and `rtnl_setlink` take it (`EINVAL` without one);
     `RTM_NEWLINK` takes no negative index (`EINVAL`).
@@ -5102,7 +5177,7 @@ kernel.
   owners and groups for the run.
 
 - Each program gets a vDSO at `execve`, as Linux's `map_vdso` maps it on
-  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (2
+  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (3
   pages), together where the next mapping without an address goes (below
   the program's and its interpreter's), private, of no file, and
   `AT_SYSINFO_EHDR`, first in the auxiliary vector, names `[vdso]`'s start.
@@ -5110,13 +5185,14 @@ kernel.
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu` and `__vdso_clock_getres`, and their weak aliases without
   the prefix, of version `LINUX_2.6`, a C library finds through its
-  dynamic symbols; each makes its system call. `[vvar]` and
-  `[vvar_vclock]` are `VM_IO | VM_PFNMAP`: their pages may not be made
-  writable (`EACCES`) or reached through `get_user_pages`
-  (`process_vm_readv` `EFAULT`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem`
-  `EIO`), `MADV_DONTNEED` is `EINVAL` on them, `[vvar]`'s pages 1 and 3 and
-  `[vvar_vclock]`'s are a bus error (`BUS_ADRERR`), and its pages 0 and 2
-  read as zeros. `[vdso]` may be made writable, which copies it (so does a
+  dynamic symbols; each makes its system call. Neither `[vvar]` nor
+  `[vvar_vclock]` may be made writable (`EACCES`). `[vvar]` is of pages
+  (`VM_MIXEDMAP`), which read as zeros and which `mlock` fills; from outside,
+  `process_vm_readv`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem` reach only those
+  the process has touched (`EFAULT`, or `EIO` for the last two).
+  `[vvar_vclock]` is `VM_IO | VM_PFNMAP`: `get_user_pages` never reaches it,
+  `MADV_DONTNEED` is `EINVAL` on it, and its pages are a bus error
+  (`BUS_ADRERR`). `[vdso]` may be made writable, which copies it (so does a
   write through `/proc/<pid>/mem`), and moved by `mremap`, but not grown
   (`EFAULT`). None of the three is split: an `munmap`, `mprotect`, `mremap`,
   `mseal` or the like of a part of one that would split it is `EINVAL`.
@@ -5246,14 +5322,16 @@ kernel.
   and change times of 0; the host still records both times it is given for a
   file in a mounted directory. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
-  `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint.
+  `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
+  (`EINVAL` for a negative offset or length).
   `utime`, `utimes` and `futimesat` are `utimensat`'s older forms, as
   Linux's `do_futimesat`: whole seconds, or two `struct timeval`s whose
   microseconds must be under a million (`EINVAL`, checked before the path),
   none meaning now, and `futimesat` with a null path sets its descriptor's.
   `syncfs` succeeds on any descriptor, as `sync` does. `readahead` takes a
   descriptor open for reading (`EBADF`) of a regular file or a block device
-  (`EINVAL`), and a count that is not negative as a `loff_t` (`EINVAL`);
+  (`EINVAL`), and an offset and a count that are not negative as a `loff_t`
+  (`EINVAL`);
   there is no cache for it to fill.
   `sync_file_range` checks its flags and range (`EINVAL`) and then the file
   (`ESPIPE` unless it is a regular file, a directory or a block device), as
@@ -5377,7 +5455,7 @@ kernel.
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
-  one's where that namespace maps no root; the directory, `task` and `fdinfo` (0555) are the process's
+  one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
   the mode, 0400 for `environ`, `auxv`, `pagemap`, `io`, `personality` and `syscall`, 0644 for `comm`, 0600 for
   `mem`, 0200 for `clear_refs` and 0444 for the other files.
@@ -5540,9 +5618,9 @@ kernel.
   or namespaces but its PID and user ones, in `/proc/<pid>` and `/proc/self`
   as in `task/<pid>`. Its `fd` and `fdinfo` list nothing, so `execveat`
   through `/proc/self/fd/<n>` or `/dev/fd/<n>` is `ENOENT`; `maps`, `smaps` and
-  `cmdline` read nothing; its files but its directory are root's, as a
-  zombie's are (see limitations), so `environ`, `auxv`, `pagemap` and `mem` are
-  `EACCES`, and `ESRCH` for root; `smaps_rollup` is `ESRCH` for any reader
+  `cmdline` read nothing; its files stay its own, as a zombie's do (see
+  limitations), so `environ`, `auxv`, `pagemap` and `mem` are `ESRCH` for its
+  user and root, and `EACCES` for others; `smaps_rollup` is `ESRCH` for any reader
   (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mounts`,
   `mountinfo` and `mountstats` are `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
   `FDSize` of 0; and `stat` has no sizes or addresses. A zombie process keeps
@@ -5607,9 +5685,9 @@ kernel.
   their mode lets), as Linux's `__mem_open` and `pagemap_open` refuse a
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
-  leader that ended before its other threads. Its files but its
-  directory are root's, as on the CI runners' kernel (see limitations), so
-  their mode lets only root open them, and any other reader gets `EACCES`.
+  leader that ended before its other threads. Its files stay its
+  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the
   thread's execution domain and flags in 8 hex digits and a newline, as
@@ -5689,7 +5767,8 @@ kernel.
   end in hex (`7f00a000-7f00c000`), in address order, as Linux's
   `proc_map_files_readdir` names them; a thread's directory has none. A
   name is looked up only by a reader that may read the process (`EACCES`),
-  and only a mapping's whole range of a file is there (`ENOENT`): two hex
+  in a process that still has memory (a range is `ESRCH` in a zombie, as
+  Linux's `mm_access` finds none), and only a mapping's whole range of a file is there (`ENOENT`): two hex
   numbers, either of which may have no digits, with no leading zero but
   for a start of 0, as `dname_to_vma_addr` reads them. A link is 0400, and
   0600 for a file open for writing (shared anonymous memory's is), of size
@@ -5705,7 +5784,8 @@ kernel.
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
-  thread, numbered in the PID namespace of the proc mount, and `ClockID:`
+  thread, numbered in the PID namespace of the proc mount (`none/pid.0` once
+  that thread has ended, as in Linux master), and `ClockID:`
   the clock ID given (a CPU clock's negative one too;
   `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` show as the
   caller's own CPU clocks, -6 and -2, as Linux's `timer_create` stores
@@ -5827,6 +5907,17 @@ kernel.
   read it once it is not; a thread or process that has been reaped since
   is `ESRCH`. An `lseek` that fails so leaves the file at the start, as
   Linux's `seq_lseek` does.
+
+- `lseek` in `/proc` goes as Linux's does for each file. One made record by
+  record (`seq_lseek`: `status`, `maps`, `/proc/cpuinfo` and most others)
+  goes from the start or the current position only, and `SEEK_END`,
+  `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`. `cmdline`, `environ`, `auxv`,
+  `loginuid`, `sessionid`, `oom_adj`, `coredump_filter` and every directory
+  (`generic_file_llseek`) have an end of 0, as their size is, and neither
+  data nor a hole (`ENXIO`, from a negative offset too); the furthest
+  position is 2³¹ − 1, the `s_maxbytes` of Linux's `/proc`. `oom_score_adj`
+  and the files of `/proc/sys` (`default_llseek`) are the same with any
+  position up to `i64::MAX`.
 
 - `/proc/self/stat` has Linux's 52 fields after the name in parentheses:
   state `R` (the process is running, reading it; another process's as above), the parent, process group
@@ -5957,9 +6048,10 @@ kernel.
   and `msgmnb` (`int`s from 0), and `sem`, its four `int`s `semmsl`,
   `semmns`, `semopm` and `semmni` read with tabs between them. A write to
   `sem` sets as many as it gives, as Linux's `proc_dointvec` reads a
-  vector: a bad one is `EINVAL` and leaves the ones before it set, and
-  `semmni` goes back to what it was unless it ends from 0 to 32768
-  (`ERANGE`, `proc_ipc_sem_dointvec`). Beside them are the machine's
+  vector: a bad one is `EINVAL` and sets none of them, as in master
+  (7.0's leaves the ones before it set), and a `semmni` not from 0 to 32768
+  goes back to what it was, the other three set (`ERANGE`,
+  `proc_ipc_sem_dointvec`). Beside them are the machine's
   `perf_cpu_time_max_percent`, `perf_event_max_sample_rate`,
   `perf_event_mlock_kb`, `perf_event_paranoid` and
   `unprivileged_bpf_disabled`, one each for the whole emulated machine and
@@ -6094,8 +6186,9 @@ kernel.
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
   keeping their new protection), when the break grows (`brk` then stays
   where it was) and when `mremap` grows it (by what it grows by) or
-  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork` charges each charged VMA it copies, not
-  those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
+  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork`
+  charges each charged VMA it copies, not those of `MADV_DONTFORK`. Shared
+  anonymous memory and a System V segment
   are charged whole as they are made, and stay charged (in `Committed_AS`
   too) as long as their file lives: until the last mapping of the memory,
   a child's included, is gone, or the segment is removed and no longer
@@ -6189,7 +6282,8 @@ kernel.
     does. While it is on, `lo` coming up takes no IPv6 and a new IPv6
     address is `EACCES` (`addrconf_add_dev`).
   - `fib_multipath_hash_seed` takes an unsigned `int` as
-    `proc_douintvec_minmax` does (the rest of the write taken with it), 0
+    master's `proc_douintvec_minmax` does (a write returns the bytes it
+    read and moves the file past them, so the next one sets nothing), 0
     for the machine's random seed, as a new namespace has it. So does
     `fib_multipath_hash_policy`, of 0 to 3 (`proc_dou8vec_minmax`), and
     `fib_multipath_hash_fields`, of 1 to 0xfff (`proc_douintvec_minmax`),
@@ -6239,9 +6333,8 @@ kernel.
     `0-1,3-127` (every error but packet too big), read and written as runs
     of bits (`proc_do_large_bitmap`: a write past the start adds to them).
     The two times are kept as the ticks of a kernel of 1000 a second
-    (`proc_dointvec_ms_jiffies`: the magnitude written cut to 32 bits,
-    `EINVAL` past `INT_MAX`, and a negative one read back as its low 32
-    bits negated in 64), and `icmp_msgs_per_sec` and `icmp_msgs_burst`
+    (`proc_dointvec_ms_jiffies`), so each takes any `int` and reads back as
+    written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
     take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
     kernel's, defaults; Linux master's are 10000 for both of the
     namespace's.
@@ -6262,7 +6355,9 @@ kernel.
   `name_to_handle_at` gives with `AT_HANDLE_FID`. A pidfd's adds `Pid:` and
   `NSpid:`, as `pidfd_show_fdinfo`: the number of its process (or thread) in
   the first PID namespace, that of `/proc`, a zombie's too, or -1 once it is
-  reaped, then its numbers in each namespace below down to its own. The other kinds add Linux's lines
+  reaped, then its numbers in each namespace below down to its own. A perf
+  event's adds the type it was opened with, its PMU's and its configurations,
+  as `perf_show_fdinfo`. The other kinds add Linux's lines
   too. After the first four come `lock:` lines (`show_fd_locks`): the
   description's `flock` lock, then each record lock set through it that the
   process's table or the description owns, in the file's order (each owner's
@@ -6343,7 +6438,7 @@ kernel.
     running as `/proc/<pid>/stat` shows them (`R`), the reader included;
     `procs_blocked 0`; and a `softirq` line of zeros.
 
-- `/proc/cpuinfo` is in the format of Linux 7.0's `show_cpuinfo`, with a
+- `/proc/cpuinfo` is in the format of Linux's `show_cpuinfo`, with a
   record for each CPU `sched_getaffinity` reports. It is made from the
   virtual CPU's `CPUID` as Linux makes it when it boots on such a CPU, never
   from the host's CPU.
@@ -7618,7 +7713,7 @@ kernel.
   With `BPF_F_STRICT_ALIGNMENT`, and without `BPF_F_ANY_ALIGNMENT`, the
   verifier requires every access to be aligned to its size, as Linux's
   `check_ptr_alignment` does: through the context ("misaligned context
-  access off %s+%d+%d size %d"), a map's value ("misaligned value
+  access off %s+%d size %d"), a map's value ("misaligned value
   access ..."), a lookup's result before its null check, and a scalar
   ("misaligned access ...", checked before the access is refused), all
   `EACCES`. The stack, and every `BPF_ATOMIC`, is aligned whatever the
@@ -7778,7 +7873,7 @@ kernel.
   byte within the 512 bytes ("invalid variable-offset read from stack
   R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
   pointer), and aligned by the offset's known bits ("misaligned stack
-  access off %s+%d+%d size %d", `EACCES`). Such a store leaves each of
+  access off %s+%d size %d", `EACCES`). Such a store leaves each of
   those bytes one the verifier does not know, or 0 where it was 0 and the
   store writes 0, and such a load is 0 where every byte was 0, and
   unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
@@ -7898,9 +7993,8 @@ kernel.
   the walk, along every chain of calls, each function's stack depth,
   rounded up to 16 bytes as with the JIT, adds up to 512 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
-  `BPF_LOG_STATS` the log gives each function's stack depth and the most
-  a chain of calls takes ("stack depth %d+%d max %d", as the test
-  machines' 7.0 writes it).
+  `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
+  depth max %d", as Linux master writes it).
 
 - After the walk, a program is as long as Linux's rewrites make it,
   though the interpreter runs the instructions as loaded. A conditional
@@ -8158,12 +8252,13 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in 7.0's words where the two kernels word it
-  differently, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and
-  `log_true_size` gives its length. A program loaded is a descriptor,
+  `log_true_size` gives its length. Master's `BPF_COMMON_ATTRS` gives such
+  a log in a `struct bpf_common_attr`, to `BPF_MAP_CREATE` too, which
+  writes which attribute is wrong. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with
   maps' descriptors taken out, as Linux's `bpf_prog_calc_tag`), its memory
@@ -8798,7 +8893,18 @@ kernel.
   pidfd or `PIDFD_SELF_THREAD_GROUP` of the process the caller leads, and
   never with `PIDFD_SIGNAL_PROCESS_GROUP`.
 
-- A pidfd answers two of pidfs's `ioctl` requests as Linux 7.0 does.
+- A pidfd answers pidfs's `ioctl` requests as Linux 7.0 does, with later
+  fixes. The ten
+  `PIDFD_GET_*_NAMESPACE` requests open a namespace of its task
+  close-on-exec, those of `/proc/<pid>/ns`; `PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE`
+  also before that one has a task, when the link leads nowhere. They take no
+  argument (`EINVAL`) and, as that directory's links, a caller that may read
+  the task (`PTRACE_MODE_READ_FSCREDS`, `EACCES`); a task that has ended has
+  no namespace left, its PID and user ones neither (`ESRCH`). Who may read it
+  is asked first, for a zombie too, as Linux's master does (9688a4680293, a
+  fix for stable kernels that the kernel of the x86-64 CI runners has; Linux
+  7.0 gives `ESRCH` for any zombie). Before that, a task outside the
+  caller's PID namespace is `EREMOTE`, as on Linux's master (ee8323fdc827).
   `PIDFD_GET_INFO` fills a `struct pidfd_info` of the size the request names
   (at least 64 bytes, else `ENOTTY`; `EINVAL` for no struct). While its task
   is there, a zombie too, it gives the task's ID, its process's and its
@@ -9561,6 +9667,16 @@ one only with an `--allow-net`.
   missing), in memory and in a host directory mounted on Linux or macOS.
   `RENAME_WHITEOUT` needs `CAP_MKNOD` (`EPERM`), and then gives `EINVAL`, as
   on a Linux filesystem without whiteouts.
+- `unlink`, `rmdir` and `rename` (with their `*at` forms, and through
+  io_uring) never follow the last name, with a trailing slash either, as
+  Linux's `fs/namei.c` has them. With a slash, `unlink` is `EISDIR` for a
+  directory and `ENOTDIR` for anything else, a link to a directory too,
+  once the name is found and before the permission to write its directory;
+  `rmdir` asks that permission of the link's own directory first. `rename`
+  is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
+  `EEXIST`), then refuses a directory the other name is in (`EINVAL`,
+  `ENOTEMPTY`) and a slash after either name of what is no directory
+  (`ENOTDIR`), all before any permission to write the directories.
 - A symbolic link outside `/dev` and `/proc` that leads into them, as
   `ln -s /dev/null f` makes, or a link to `/dev` on the way, leads to the
   file the kernel generates there: `stat`, `statx`, `access`, `open` and
@@ -9604,7 +9720,7 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 8 with errata 1 to 4:
+  what it may reach outside its domain, at ABI version 8 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9619,7 +9735,8 @@ one only with an `--allow-net`.
   `IOCTL_DEV`, kept the same way, except for the commands every file answers
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
-  (`EXDEV`). A TCP socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
+  (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
+  socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; UDP and `connect` to `AF_UNSPEC` are not checked. A whiteout, which
   `mknod` makes as character device 0 and `RENAME_WHITEOUT` leaves, needs

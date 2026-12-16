@@ -1,0 +1,257 @@
+//! `unlink`, `rmdir` and `rename` of names with a trailing slash, as
+//! `fs/namei.c` takes them: the last name is never followed, and what the
+//! slash refuses comes before the permission to write its directory.
+#![allow(clippy::unwrap_used, clippy::panic)]
+use crate::nosymfollow_tests::Env;
+
+const ACCESS: u64 = 21;
+const RENAME: u64 = 82;
+const MKDIR: u64 = 83;
+const RMDIR: u64 = 84;
+const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
+const CHMOD: u64 = 90;
+const LCHOWN: u64 = 94;
+const SETRESUID: u64 = 117;
+const MQ_OPEN: u64 = 240;
+const RENAMEAT2: u64 = 316;
+const LANDLOCK_CREATE_RULESET: u64 = 444;
+const LANDLOCK_RESTRICT_SELF: u64 = 446;
+
+const FDCWD: u64 = -100_i64 as u64;
+const MS_RDONLY_REMOUNT_BIND: u64 = 1 | 32 | 4096;
+
+const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
+const EACCES: i64 = -13;
+const EEXIST: i64 = -17;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
+const EROFS: i64 = -30;
+const ENOTEMPTY: i64 = -39;
+
+impl Env {
+    /// `renameat2(old, new, flags)`.
+    fn rename2(&mut self, old: &str, new: &str, flags: u64) -> i64 {
+        let (old, new) = (self.put(0, old), self.put(1, new));
+        self.call(RENAMEAT2, [FDCWD, old, FDCWD, new, flags])
+    }
+    /// Makes `path`, a directory, with `mode`, of `owner`.
+    fn directory(&mut self, path: &str, mode: u64, owner: u64) {
+        assert_eq!(self.on(MKDIR, path, [0o700, 0]), 0, "{path}");
+        assert_eq!(self.on(CHMOD, path, [mode, 0]), 0, "{path}");
+        assert_eq!(self.on(LCHOWN, path, [owner, owner]), 0, "{path}");
+    }
+    fn link(&mut self, target: &str, path: &str, owner: u64) {
+        assert_eq!(self.two(SYMLINK, target, path), 0, "{path}");
+        assert_eq!(self.on(LCHOWN, path, [owner, owner]), 0, "{path}");
+    }
+    fn file(&mut self, path: &str, owner: u64) {
+        self.make(path);
+        assert_eq!(self.on(LCHOWN, path, [owner, owner]), 0, "{path}");
+    }
+    fn there(&mut self, path: &str) -> bool {
+        self.on(ACCESS, path, [0, 0]) == 0
+    }
+}
+
+/// In a directory `x` of `mode`: user 2000's links to files and directories
+/// whose own directories user 1000 may (`u`) and may not (`t`, `closed`)
+/// write, a dangling one, a link of user 1000's, a file and a directory of
+/// user 2000's, and `src` and `srcdir` of user 1000's to rename.
+fn place(e: &mut Env, base: &str, mode: u64) {
+    e.directory(base, 0o755, 0);
+    for (name, mode) in [("t", 0o755), ("u", 0o777), ("closed", 0o700)] {
+        e.directory(&format!("{base}/{name}"), mode, 0);
+        e.file(&format!("{base}/{name}/in"), 0);
+        e.directory(&format!("{base}/{name}/d"), 0o777, 0);
+    }
+    let x = format!("{base}/x");
+    e.directory(&x, mode, 0);
+    for (target, name, owner) in [
+        ("../t/in", "tfile", 2000),
+        ("../t/d", "tdir", 2000),
+        ("../u/in", "ufile", 2000),
+        ("../u/d", "udir", 2000),
+        ("../closed/in", "closed", 2000),
+        ("gone", "none", 2000),
+        ("../t/d", "mine", 1000),
+    ] {
+        e.link(target, &format!("{x}/{name}"), owner);
+    }
+    e.file(&format!("{x}/file"), 2000);
+    e.directory(&format!("{x}/dir"), 0o755, 2000);
+    e.file(&format!("{x}/src"), 1000);
+    e.directory(&format!("{x}/srcdir"), 0o777, 1000);
+}
+
+/// What `unlink` and `rmdir` of a name with a slash give, then `rename` of
+/// it, of a file to it (plain, `RENAME_NOREPLACE` and `RENAME_EXCHANGE`)
+/// and of a directory to it.
+type Row = [i64; 7];
+
+/// Linux's own, for all but the two flags' columns, which are read from
+/// `filename_renameat2`.
+fn wanted(uid: u64, mode: u64, name: &str) -> Row {
+    let free = uid == 0 || mode == 0o777;
+    // `may_delete` of a name of user 2000's, and of one of user 1000's.
+    let (others, own) = match mode {
+        _ if free => (None, None),
+        0o1777 => (Some(EPERM), None),
+        _ => (Some(EACCES), Some(EACCES)),
+    };
+    let not = ENOTDIR;
+    match name {
+        "dir" => {
+            let may = others.unwrap_or(0);
+            [EISDIR, may, may, not, EEXIST, may, may]
+        }
+        "missing" => [ENOENT, ENOENT, ENOENT, not, not, ENOENT, own.unwrap_or(0)],
+        _ => {
+            let refused = if name == "mine" { own } else { others }.unwrap_or(not);
+            [not, refused, not, not, EEXIST, not, refused]
+        }
+    }
+}
+
+#[test]
+fn a_name_with_a_slash_is_not_followed_and_its_errors_come_in_order() {
+    let mut e = Env::new();
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for uid in [0, 1000] {
+        for mode in [0o1777, 0o755, 0o777] {
+            for name in [
+                "tfile", "tdir", "ufile", "udir", "closed", "none", "mine", "file", "dir",
+                "missing",
+            ] {
+                let mut row: Row = [0; 7];
+                for (i, gave) in row.iter_mut().enumerate() {
+                    count += 1;
+                    let base = format!("/tmp/m/{count}");
+                    place(&mut e, &base, mode);
+                    let x = format!("{base}/x");
+                    let path = format!("{x}/{name}/");
+                    let (src, dir) = (format!("{x}/src"), format!("{x}/srcdir"));
+                    assert_eq!(e.call(SETRESUID, [uid, uid, 0, 0, 0]), 0);
+                    *gave = match i {
+                        0 => e.on(UNLINK, &path, [0, 0]),
+                        1 => e.on(RMDIR, &path, [0, 0]),
+                        2 => e.two(RENAME, &path, &format!("{x}/out")),
+                        3 => e.two(RENAME, &src, &path),
+                        4 => e.rename2(&src, &path, 1),
+                        5 => e.rename2(&src, &path, 2),
+                        _ => e.two(RENAME, &dir, &path),
+                    };
+                    assert_eq!(e.call(SETRESUID, [0, 0, 0, 0, 0]), 0);
+                    // What a link leads to is never touched.
+                    for kept in ["t/in", "t/d", "u/in", "u/d", "closed/in"] {
+                        if !e.there(&format!("{base}/{kept}")) {
+                            wrong.push(format!("{uid} {mode:o} {name}/ {i}: {kept} is gone"));
+                        }
+                    }
+                    if e.there(&format!("{x}/gone")) {
+                        wrong.push(format!("{uid} {mode:o} {name}/ {i}: made gone"));
+                    }
+                }
+                let want = wanted(uid, mode, name);
+                if row != want {
+                    wrong.push(format!("{uid} {mode:o} {name}/: {row:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// What comes before the slash: the mount's `EROFS`, and the target that
+/// holds the old name, `ENOTEMPTY`. And a rename of a directory moves it,
+/// with a slash on either name.
+#[test]
+fn what_comes_before_the_slash_and_what_it_allows() {
+    let mut e = Env::new();
+    assert_eq!(e.two(RENAME, "/tmp/m/d/g", "/tmp/m/d/"), ENOTEMPTY);
+    assert_eq!(e.two(RENAME, "/tmp/m/d/g", "/tmp/m/d"), ENOTEMPTY);
+    assert_eq!(e.two(RENAME, "/tmp/m/f", "/tmp/m/none/x/"), ENOENT);
+    assert_eq!(e.two(RENAME, "/tmp/m/f", "/tmp/m/f/x/"), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/tmp/m/no", "/tmp/m/f/"), ENOENT);
+    assert_eq!(e.two(RENAME, "/tmp/m/f", "/tmp/m/f/"), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/tmp/m/d/", "/tmp/m/e//"), 0);
+    assert!(e.there("/tmp/m/e/g") && !e.there("/tmp/m/d"));
+    assert_eq!(e.two(RENAME, "/tmp/m/e/", "/tmp/m/e"), 0);
+    let flags = MS_RDONLY_REMOUNT_BIND;
+    assert_eq!(e.mount("/tmp/m", flags), 0);
+    for path in ["/tmp/m/f/", "/tmp/m/l/", "/tmp/m/e/"] {
+        assert_eq!(e.on(UNLINK, path, [0, 0]), EROFS, "unlink {path}");
+        assert_eq!(e.on(RMDIR, path, [0, 0]), EROFS, "rmdir {path}");
+        assert_eq!(e.two(RENAME, "/tmp/m/f", path), EROFS, "rename {path}");
+    }
+}
+
+/// Landlock's check comes after the slash's (`security_path_unlink`,
+/// `security_path_rename`).
+#[test]
+fn landlock_comes_after_the_slash() {
+    let mut e = Env::new();
+    // LANDLOCK_ACCESS_FS_REMOVE_DIR and _REMOVE_FILE, with no rule.
+    let attribute = String::from_utf8(vec![0x30, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    let at = e.put(2, &attribute);
+    let ruleset = e.call(LANDLOCK_CREATE_RULESET, [at, 8, 0, 0, 0]);
+    assert!(ruleset >= 0, "{ruleset}");
+    assert_eq!(
+        e.call(LANDLOCK_RESTRICT_SELF, [ruleset as u64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(e.on(UNLINK, "/tmp/m/f", [0, 0]), EACCES);
+    assert_eq!(e.on(UNLINK, "/tmp/m/f/", [0, 0]), ENOTDIR);
+    assert_eq!(e.on(UNLINK, "/tmp/m/ld/", [0, 0]), ENOTDIR);
+    assert_eq!(e.on(UNLINK, "/tmp/m/d/", [0, 0]), EISDIR);
+    // The link itself is what `rmdir` would remove.
+    assert_eq!(e.on(RMDIR, "/tmp/m/ld/", [0, 0]), EACCES);
+    assert_eq!(e.two(RENAME, "/tmp/m/f", "/tmp/m/x"), EACCES);
+    assert_eq!(e.two(RENAME, "/tmp/m/f", "/tmp/m/x/"), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/tmp/m/f/", "/tmp/m/x"), ENOTDIR);
+}
+
+/// A queue is no directory, so a slash after its name is `ENOTDIR`.
+#[test]
+fn a_queue_with_a_slash_is_not_removed_or_renamed() {
+    let mut e = Env::new();
+    let name = e.put(0, "q");
+    assert!(e.call(MQ_OPEN, [name, 0o102, 0o600, 0, 0]) >= 0);
+    let queue = "/dev/mqueue/q";
+    assert!(e.there(queue));
+    assert_eq!(e.on(UNLINK, "/dev/mqueue/q/", [0, 0]), ENOTDIR);
+    assert!(e.there(queue));
+    assert_eq!(e.on(UNLINK, "/dev/mqueue/no/", [0, 0]), ENOENT);
+    assert_eq!(e.on(RMDIR, "/dev/mqueue/q/", [0, 0]), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/dev/mqueue/q/", "/dev/mqueue/r"), ENOTDIR);
+    assert_eq!(e.two(RENAME, queue, "/dev/mqueue/r/"), ENOTDIR);
+    assert_eq!(e.two(RENAME, queue, "/dev/mqueue/q/"), ENOTDIR);
+    assert_eq!(e.rename2(queue, "/dev/mqueue/q/", 1), EEXIST);
+    assert_eq!(e.rename2(queue, "/dev/mqueue/r/", 2), ENOENT);
+    assert_eq!(e.rename2(queue, "/dev/mqueue/q/", 2), ENOTDIR);
+    assert_eq!(e.two(RENAME, queue, "/dev/mqueue/r"), EPERM);
+    assert_eq!(e.on(UNLINK, queue, [0, 0]), 0);
+}
+
+/// Names the kernel makes in `/proc`, and one root makes in `/dev`.
+#[test]
+fn names_in_proc_and_dev_with_a_slash() {
+    let mut e = Env::new();
+    assert_eq!(e.on(UNLINK, "/proc/self/stat/", [0, 0]), ENOTDIR);
+    assert_eq!(e.on(UNLINK, "/proc/self/", [0, 0]), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/proc/version/", "/proc/x"), ENOENT);
+    assert_eq!(e.two(RENAME, "/proc/version/", "/proc/stat"), ENOTDIR);
+    e.make("/dev/mine");
+    assert_eq!(e.on(UNLINK, "/dev/mine/", [0, 0]), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/dev/mine", "/dev/other/"), ENOTDIR);
+    assert_eq!(e.two(RENAME, "/dev/mine/", "/dev/other"), ENOTDIR);
+    assert!(e.there("/dev/mine") && !e.there("/dev/other"));
+    assert_eq!(e.on(UNLINK, "/dev/mine", [0, 0]), 0);
+}

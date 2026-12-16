@@ -220,7 +220,9 @@ static void arguments(void) {
     done = region(other.fd, 0, user(mine, 4096));
     printf("user %ld offset=%#llx\n", done, (unsigned long long)desc.mmap_offset);
     void *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, other.fd, PARAM_REGION);
-    printf("map-user %d\n", map == MAP_FAILED ? -errno : 0);
+    /* Its error, ENOMEM in Linux 7.0 and EINVAL in master (df645b745941),
+     * is left to a unit test. */
+    printf("map-user refused=%d\n", map == MAP_FAILED);
 
     /* A description it cannot write back frees the region. */
     struct ring third;

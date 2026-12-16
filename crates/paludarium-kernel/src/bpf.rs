@@ -31,6 +31,7 @@
 //! `ENOSYS`; one Linux does not have is `EINVAL`, as there. Map
 //! types Linux has that are not here are `EINVAL`, as on a kernel built
 //! without them (`bpf_map_types` holds no ops for them).
+use crate::bpf_log::{Log, Place, Refusal};
 use crate::bpf_trie::{self, Trie};
 use crate::bpf_verifier::{MAP_MEMBERS_END, MAP_SIZE, map_member_offset};
 use crate::syscalls::{Context, Outcome};
@@ -88,6 +89,8 @@ mod cmd {
     /// a number below it is a command Linux has (`ENOSYS` when it is not
     /// here), and one past it `__sys_bpf`'s `EINVAL`.
     pub const MAX: u32 = 40;
+    /// Master's flag beside a command: attributes common to every one.
+    pub const COMMON_ATTRS: u32 = 1 << 16;
 }
 
 pub(crate) const TYPE_HASH: u32 = 1;
@@ -518,44 +521,106 @@ fn of(file: &Arc<dyn FileHandle>) -> Option<&MapFile> {
 
 pub(crate) fn sys_bpf(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Return(
-        dispatch(c, a[0] as u32, a[1], a[2] as u32).unwrap_or_else(Errno::to_syscall_return),
+        dispatch(c, a[0] as u32, a[1], a[2] as u32, a[3], a[4] as u32)
+            .unwrap_or_else(Errno::to_syscall_return),
     )
 }
 
-/// Linux's `__sys_bpf`: the size (`bpf_check_uarg_tail_zero`: more than a
-/// page, or bytes past the union that are not 0, `E2BIG`), the copy
-/// (`EFAULT`), then the command.
-///
-/// A command with master's `BPF_COMMON_ATTRS` (bit 16), whose `struct
-/// bpf_common_attr` comes in the fourth and fifth arguments, is a number
-/// with no command, `EINVAL`, as on the test machines' Linux 7.0, which
-/// has no such flag; master would run the command.
-fn dispatch(c: &mut Context<'_>, command: u32, at: u64, size: u32) -> Result<u64, Errno> {
-    let size = size as usize;
-    if size > PAGE_SIZE as usize {
-        return Err(E2BIG);
-    }
-    if size > ATTR_SIZE {
-        let mut tail = vec![0; size - ATTR_SIZE];
-        c.mem
-            .read(GuestAddr(at.wrapping_add(ATTR_SIZE as u64)), &mut tail)
-            .map_err(|_| Errno::EFAULT)?;
-        if tail.iter().any(|&b| b != 0) {
+/// A structure of a call of which this kernel knows the first `N` bytes,
+/// however many of it the caller has: those it does not have are 0.
+struct Given<const N: usize> {
+    bytes: [u8; N],
+    at: u64,
+    size: usize,
+}
+
+impl<const N: usize> Given<N> {
+    /// The one of `size` bytes at `at`. A caller may have a newer, longer
+    /// one as long as it asks for nothing new in it: more than a page, or a
+    /// byte past `N` that is not 0, is `E2BIG`. That comes before the
+    /// `EFAULT` of the bytes that are known.
+    fn read(c: &Context<'_>, at: u64, size: u32) -> Result<Self, Errno> {
+        let size = size as usize;
+        if size > PAGE_SIZE as usize {
             return Err(E2BIG);
         }
+        let mut held = vec![0; size];
+        let (known, newer) = held.split_at_mut(size.min(N));
+        let read = |offset: usize, part: &mut [u8]| {
+            let from = GuestAddr(at.wrapping_add(offset as u64));
+            c.mem.read(from, part).map_err(|_| Errno::EFAULT)
+        };
+        if !newer.is_empty() {
+            read(N, newer)?;
+        }
+        if newer.iter().any(|&b| b != 0) {
+            return Err(E2BIG);
+        }
+        read(0, known)?;
+        let mut bytes = [0; N];
+        bytes[..known.len()].copy_from_slice(known);
+        Ok(Given { bytes, at, size })
     }
-    let mut attr = [0; ATTR_SIZE];
-    let size = size.min(ATTR_SIZE);
-    c.mem
-        .read(GuestAddr(at), &mut attr[..size])
-        .map_err(|_| Errno::EFAULT)?;
+
+    /// The address of the caller's 4-byte member at `offset`, if it has it.
+    fn member(&self, offset: usize) -> Option<u64> {
+        (offset + 4 <= self.size).then(|| self.at.wrapping_add(offset as u64))
+    }
+}
+
+/// `struct bpf_common_attr`'s size without the padding at its end.
+const COMMON_SIZE: usize = 20;
+
+/// The places for a log that a call names: in the program's own attributes,
+/// which only `BPF_PROG_LOAD` has, and in master's `struct bpf_common_attr`.
+fn own_log(attr: &Given<ATTR_SIZE>) -> Place {
+    Place {
+        level: half(&attr.bytes, 24),
+        size: half(&attr.bytes, 28),
+        buf: word(&attr.bytes, 32),
+        length_at: attr.member(140),
+    }
+}
+fn common_log(common: &Given<COMMON_SIZE>) -> Place {
+    Place {
+        buf: word(&common.bytes, 0),
+        size: half(&common.bytes, 8),
+        level: half(&common.bytes, 12),
+        length_at: common.member(16),
+    }
+}
+
+/// `bpf(command, at, size)`, and the attributes common to every command at
+/// `common_at`, of `common_size` bytes, where the command has master's
+/// `BPF_COMMON_ATTRS`. What is wrong with either structure comes before the
+/// command, the union's first. Linux 7.0 has no such flag, so a number with
+/// it is no command there.
+fn dispatch(
+    c: &mut Context<'_>,
+    command: u32,
+    at: u64,
+    size: u32,
+    common_at: u64,
+    common_size: u32,
+) -> Result<u64, Errno> {
+    let given = Given::<ATTR_SIZE>::read(c, at, size)?;
+    let shared = if command & cmd::COMMON_ATTRS != 0 {
+        common_log(&Given::read(c, common_at, common_size)?)
+    } else {
+        Place::default()
+    };
+    let attr = given.bytes;
+    let command = command & !cmd::COMMON_ATTRS;
     match command {
-        cmd::MAP_CREATE => create(c, &attr),
+        cmd::MAP_CREATE => create(c, &attr, &Log::among(&[shared])?),
         cmd::MAP_LOOKUP_ELEM => lookup(c, &attr),
         cmd::MAP_UPDATE_ELEM => update(c, &attr),
         cmd::MAP_DELETE_ELEM => delete(c, &attr),
         cmd::MAP_GET_NEXT_KEY => next_key(c, &attr),
-        cmd::PROG_LOAD => crate::bpf_prog::load(c, &attr, at, size as u32),
+        cmd::PROG_LOAD => {
+            let log = Log::among(&[own_log(&given), shared])?;
+            crate::bpf_prog::load(c, &attr, &log)
+        }
         cmd::OBJ_PIN | cmd::OBJ_GET => {
             // BPF_OBJ_LAST_FIELD is path_fd.
             check_attr(&attr, 20)?;
@@ -641,49 +706,143 @@ fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
     }
 }
 
-/// `BPF_MAP_CREATE`, in the order of Linux's `map_create_alloc` and
-/// `map_create`.
-fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
-    let kind = half(attr, 0);
-    let key_size = half(attr, 4);
-    let value_size = half(attr, 8);
-    let max_entries = half(attr, 12);
-    let mut flags = half(attr, 16);
-    let inner_map_fd = half(attr, 20);
-    let numa_node = half(attr, 24);
-    let map_ifindex = half(attr, 44);
-    let btf_fd = half(attr, 48);
-    let btf_key = half(attr, 52);
-    let btf_value = half(attr, 56);
-    let btf_vmlinux_value = half(attr, 60);
-    let map_extra = word(attr, 64);
-    let token_fd = half(attr, 76);
-    let excl_hash = word(attr, 80);
-    let excl_hash_size = half(attr, 88);
-    // BPF_MAP_CREATE_LAST_FIELD is excl_prog_hash_size.
-    check_attr(attr, 92)?;
-    let token = flags & flag::TOKEN_FD != 0;
-    flags &= !flag::TOKEN_FD;
-    if btf_vmlinux_value != 0 {
-        if kind != TYPE_STRUCT_OPS || btf_key != 0 || btf_value != 0 {
-            return Err(Errno::EINVAL);
+/// What `BPF_MAP_CREATE` asks for, as far as it says what the map holds.
+/// `flags` are without `BPF_F_TOKEN_FD`.
+#[derive(Clone, Copy)]
+struct Wanted {
+    kind: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    flags: u32,
+    extra: u64,
+}
+
+impl Wanted {
+    /// Whether programs are kept to one way of access at most.
+    fn one_program_access(&self) -> bool {
+        let both = flag::RDONLY_PROG | flag::WRONLY_PROG;
+        self.flags & both != both
+    }
+}
+
+/// `BPF_MAP_CREATE`: says what is wrong with the attributes in `log`, whose
+/// own error comes first, and only then gives the map an ID and a
+/// descriptor. The access the flags ask of the descriptor is looked at in
+/// between, so both ways at once are refused in silence (the test machines'
+/// Linux 7.0 refuses them before the NUMA node and the type).
+fn create(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, Errno> {
+    let built = build(c, attr);
+    let text = built.as_ref().err().map_or("", |r| &r.text).to_owned();
+    let mut map = log.leave(c, &text, built.map_err(|r| r.errno))?;
+    let access = file_access(map.flags)?;
+    // The access is the descriptor's, not the map's.
+    map.flags &= !(flag::RDONLY | flag::WRONLY);
+    let ids = Arc::clone(&c.processes.bpf_maps);
+    let map = ids.publish(|id| {
+        map.id = id;
+        map
+    })?;
+    new_fd(c, map, access)
+}
+
+/// The first thing wrong with the attributes of a map whatever its type
+/// holds, as the log says it. All are `EINVAL`.
+fn misfit(attr: &[u8]) -> Option<&'static str> {
+    let (kind, flags, node) = (half(attr, 0), half(attr, 16), half(attr, 24));
+    let (key_type, value_type, kernel_type) = (half(attr, 52), half(attr, 56), half(attr, 60));
+    let faults = [
+        // Past excl_prog_hash_size, the command's last member.
+        (check_attr(attr, 92).is_err(), "Invalid attr.\n"),
+        (
+            kernel_type != 0 && kind != TYPE_STRUCT_OPS,
+            "btf_vmlinux_value_type_id can only be used with struct_ops maps.\n",
+        ),
+        (
+            kernel_type != 0 && (key_type, value_type) != (0, 0),
+            "btf_vmlinux_value_type_id is mutually exclusive with btf_key_type_id and \
+             btf_value_type_id.\n",
+        ),
+        (
+            kernel_type == 0 && key_type != 0 && value_type == 0,
+            "Invalid btf_value_type_id.\n",
+        ),
+        (
+            word(attr, 64) != 0 && !TYPES_WITH_EXTRA.contains(&kind),
+            "Invalid map_extra.\n",
+        ),
+        // There is one NUMA node, 0.
+        (
+            flags & flag::NUMA_NODE != 0 && node != 0,
+            "Invalid numa_node.\n",
+        ),
+        (kind >= TYPE_MAX, "Invalid map_type.\n"),
+    ];
+    faults
+        .into_iter()
+        .find_map(|(wrong, text)| wrong.then_some(text))
+}
+
+/// A map of the attributes, with no ID yet, and the flags as asked for.
+fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
+    if let Some(text) = misfit(attr) {
+        return Err(Refusal::new(Errno::EINVAL, text));
+    }
+    let flags = half(attr, 16);
+    let wanted = Wanted {
+        kind: half(attr, 0),
+        key_size: half(attr, 4),
+        value_size: half(attr, 8),
+        max_entries: half(attr, 12),
+        flags: flags & !flag::TOKEN_FD,
+        extra: word(attr, 64),
+    };
+    fits_type(c, wanted)?;
+    // A map offloaded to a device needs one that takes it: none does.
+    if half(attr, 44) != 0 {
+        return Err(Errno::EINVAL.into());
+    }
+    if flags & flag::TOKEN_FD != 0 {
+        // No file is a BPF token.
+        let errno = not_an_object(c, half(attr, 76));
+        return Err(Refusal::new(errno, "Invalid map_token_fd.\n"));
+    }
+    let mut map = empty(c, wanted, half(attr, 20))?;
+    // What the map is called and who may use it, once there is room for it.
+    map.name = name(&attr[28..44]).map_err(|errno| Refusal::new(errno, "Invalid map_name.\n"))?;
+    if attr[52..64].iter().any(|&b| b != 0) {
+        // Types of its key and value, and no file is BTF.
+        let errno = not_an_object(c, half(attr, 48));
+        return Err(Refusal::new(errno, "Invalid btf_fd.\n"));
+    }
+    map.exclusive = match (word(attr, 80), half(attr, 88)) {
+        (0, 0) => None,
+        (0, _) => return Err(Refusal::new(Errno::EINVAL, BAD_HASH_SIZE)),
+        (at, 32) => {
+            let mut hash = [0; 32];
+            c.mem
+                .read(GuestAddr(at), &mut hash)
+                .map_err(|_| Errno::EFAULT)?;
+            Some(hash)
         }
-    } else if btf_key != 0 && btf_value == 0 {
-        return Err(Errno::EINVAL);
-    }
-    if !TYPES_WITH_EXTRA.contains(&kind) && map_extra != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // One NUMA node, 0.
-    if flags & flag::NUMA_NODE != 0 && numa_node != 0 {
-        return Err(Errno::EINVAL);
-    }
-    if kind >= TYPE_MAX {
-        return Err(Errno::EINVAL);
-    }
+        _ => return Err(Refusal::new(Errno::EINVAL, BAD_HASH_SIZE)),
+    };
+    Ok(map)
+}
+
+const BAD_HASH_SIZE: &str = "Invalid excl_prog_hash_size.\n";
+
+/// Whether the map's type takes such sizes and flags.
+fn fits_type(c: &Context<'_>, wanted: Wanted) -> Result<(), Errno> {
+    let Wanted {
+        kind,
+        key_size,
+        value_size,
+        max_entries,
+        flags,
+        ..
+    } = wanted;
     // The map type's `map_alloc_check`.
-    let access_ok =
-        flags & (flag::RDONLY_PROG | flag::WRONLY_PROG) != flag::RDONLY_PROG | flag::WRONLY_PROG;
     match kind {
         TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => {
             // fd_array_map_alloc_check: a value is a descriptor, and a
@@ -697,7 +856,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
                 || key_size != 4
                 || value_size == 0
                 || flags & !flag::ARRAY != 0
-                || !access_ok
+                || !wanted.one_program_access()
             {
                 return Err(Errno::EINVAL);
             }
@@ -721,7 +880,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
             if flags & flag::ZERO_SEED != 0 && !c.process.credentials.capable(CAP_SYS_ADMIN) {
                 return Err(Errno::EPERM);
             }
-            if flags & !flag::HASH != 0 || !access_ok {
+            if flags & !flag::HASH != 0 || !wanted.one_program_access() {
                 return Err(Errno::EINVAL);
             }
             // BPF_F_NO_COMMON_LRU is for LRU maps only.
@@ -752,7 +911,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
                 || key_size != 0
                 || value_size == 0
                 || flags & !flag::QUEUE_STACK != 0
-                || !access_ok
+                || !wanted.one_program_access()
             {
                 return Err(Errno::EINVAL);
             }
@@ -771,14 +930,21 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         // No ops for it here.
         _ => return Err(Errno::EINVAL),
     }
-    // An offloaded map needs a device that offloads it: none does.
-    if map_ifindex != 0 {
-        return Err(Errno::EINVAL);
-    }
-    if token {
-        // No file is a BPF token.
-        return Err(not_an_object(c, token_fd));
-    }
+    Ok(())
+}
+
+/// The map itself, with nothing in it and no name, where the caller may
+/// make one of its type and the machine has room for it. `inner_fd` is the
+/// template of the maps it holds, if it holds maps.
+fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errno> {
+    let Wanted {
+        kind,
+        key_size,
+        value_size,
+        max_entries,
+        flags,
+        extra: map_extra,
+    } = wanted;
     if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_capable(c) {
         return Err(Errno::EPERM);
     }
@@ -794,7 +960,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     // array_of_map_alloc and htab_of_map_alloc: the template of the maps
     // it holds, before the array or hash itself.
     let inner = if matches!(kind, TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS) {
-        Some(template(c, inner_map_fd)?)
+        Some(template(c, inner_fd)?)
     } else {
         None
     };
@@ -817,7 +983,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
             || value_size == 0
             || max_entries == 0
             || flags & !flag::BLOOM != 0
-            || !access_ok
+            || !wanted.one_program_access()
             || map_extra & !0xf != 0)
     {
         return Err(Errno::EINVAL);
@@ -829,7 +995,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         && (max_entries == 0
             || flags & flag::NO_PREALLOC == 0
             || flags & !flag::LPM != 0
-            || !access_ok
+            || !wanted.one_program_access()
             || !(LPM_KEY_MIN..=LPM_KEY_MAX).contains(&key_size)
             || value_size == 0
             || value_size > LPM_VALUE_MAX)
@@ -854,47 +1020,20 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     if kind == TYPE_BLOOM_FILTER && flags & flag::ZERO_SEED == 0 {
         c.host.random_bytes(&mut seed).map_err(|_| ENOMEM)?;
     }
-    let name = name(&attr[28..44])?;
-    if btf_key != 0 || btf_value != 0 || btf_vmlinux_value != 0 {
-        // No file is BTF.
-        return Err(not_an_object(c, btf_fd));
-    }
-    let exclusive = if excl_hash != 0 {
-        if excl_hash_size != 32 {
-            return Err(Errno::EINVAL);
-        }
-        let mut hash = [0; 32];
-        c.mem
-            .read(GuestAddr(excl_hash), &mut hash)
-            .map_err(|_| Errno::EFAULT)?;
-        Some(hash)
-    } else if excl_hash_size != 0 {
-        return Err(Errno::EINVAL);
-    } else {
-        None
-    };
-    // As Linux master's `map_create`, once the map is made; the test
-    // machines' Linux 7.0 refuses both flags before the NUMA node and the
-    // type.
-    let access = file_access(flags)?;
-    // bpf_map_flags_retain_permanent: the access flags are the
-    // descriptor's, not the map's.
-    let flags = flags & !(flag::RDONLY | flag::WRONLY);
-    let ids = &c.processes.bpf_maps;
-    let map = ids.publish(|id| Map {
+    Ok(Map {
         kind,
         key_size,
         value_size,
         max_entries,
         flags,
         extra: map_extra,
-        name,
-        id,
-        ids: Arc::clone(ids),
+        name: [0; 16],
+        id: 0,
+        ids: Arc::clone(&c.processes.bpf_maps),
         cpus,
         frozen: AtomicBool::new(false),
         writable_mappings: Mutex::new(0),
-        exclusive,
+        exclusive: None,
         sha: Mutex::new([0; 32]),
         bypass_spec: bypass_spec && matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS),
         inner,
@@ -903,8 +1042,7 @@ fn create(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
         } else {
             elements(kind, key_size, max_entries, flags, cpus)
         }),
-    })?;
-    new_fd(c, map, access)
+    })
 }
 
 /// A new bloom filter's bits, none set.

@@ -88,6 +88,20 @@ pub(crate) struct PipeEnd {
     /// watches of its close.
     closing: OnceLock<crate::inotify::Closing>,
 }
+/// The `user.*` attributes of a socket's inode, which Linux's sockfs keeps
+/// (`sockfs_user_xattr_set`, since its dc0876b9846d).
+#[derive(Default)]
+pub(crate) struct SocketXattrs(Mutex<paludarium_host::Xattrs>);
+impl SocketXattrs {
+    /// Runs `f` on them, for a file's `with_xattrs`.
+    pub(crate) fn with(
+        &self,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Ok(())
+    }
+}
 /// What `fchmod` and `fchown` change on the inode of a pipe or a socket, as
 /// Linux's `simple_setattr` keeps them: the mode, whose file type stays, and
 /// the owner and group.
@@ -3447,10 +3461,13 @@ fn get_option_on(
         }
         SO_PASSCRED => int(socket.passes_credentials().into()),
         SO_PASSPIDFD => int(socket.lock_sides()[socket.side].pass_pidfd.into()),
-        // A new pidfd of the peer process, installed even when `len` holds
-        // only part of its number, but only once that and `*len` are
-        // written.
+        // A new pidfd of the peer process, installed only once its number
+        // and `*len` are written; none for a `len` too short for the number
+        // (Linux master since fa827805a629; 7.0 cut it).
         SO_PEERPIDFD => {
+            if len < 4 {
+                return Err(Errno::EINVAL);
+            }
             // A socket with no peer process: ENODATA.
             let pidfd = socket
                 .peer()
@@ -4350,6 +4367,7 @@ pub(crate) struct SocketPairEnd {
     /// Each end is a socket of its own, with its own inode.
     inode: u64,
     attributes: Attributes,
+    xattrs: SocketXattrs,
     /// The `SOL_SOCKET` options set on this end ([`Options`]).
     options: Mutex<Options>,
     /// The AF_UNIX socket `socket` made, whose end this is
@@ -4627,6 +4645,7 @@ impl SocketPairEnd {
                 flags: AtomicU32::new(2 | kind & NONBLOCK),
                 inode: inodes[side],
                 attributes: Attributes::new(0o140777),
+                xattrs: SocketXattrs::default(),
                 options: Mutex::default(),
                 unix: std::sync::OnceLock::new(),
                 unconnected: AtomicBool::new(false),
@@ -4645,6 +4664,7 @@ impl SocketPairEnd {
             flags: AtomicU32::new(2),
             inode: crate::files::anonymous_inode(),
             attributes: Attributes::new(0o140777),
+            xattrs: SocketXattrs::default(),
             options: Mutex::default(),
             unix: std::sync::OnceLock::new(),
             unconnected: AtomicBool::new(false),
@@ -4800,19 +4820,21 @@ impl SocketPairEnd {
         Ok(())
     }
     /// `SIOCATMARK`: a stream's next write is its out-of-band byte, or the
-    /// place `MSG_OOB` took it from; a datagram or packet socket is never at
-    /// a mark, as Linux 7.0.0 answers. (Later 7.0 releases refuse it there
-    /// with EOPNOTSUPP.)
-    pub(crate) fn at_mark(&self) -> bool {
-        !self.pair.messages()
-            && self
-                .pair
-                .sides
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)[self.side]
-                .writes
-                .front()
-                .is_some_and(|write| write.piece != Piece::Data)
+    /// place `MSG_OOB` took it from; only a stream has one, and another
+    /// type is `EOPNOTSUPP` (Linux master since d119775f2bad, as later 7.0
+    /// releases; 7.0.0 answered 0).
+    pub(crate) fn at_mark(&self) -> Result<bool, Errno> {
+        if self.pair.messages() {
+            return Err(Errno(95));
+        }
+        Ok(self
+            .pair
+            .sides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)[self.side]
+            .writes
+            .front()
+            .is_some_and(|write| write.piece != Piece::Data))
     }
     /// Whether `SO_OOBINLINE` reads the out-of-band byte with the data.
     fn out_of_band_inline(&self) -> bool {
@@ -5689,6 +5711,9 @@ impl Drop for Collecting {
     }
 }
 impl FileHandle for SocketPairEnd {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.xattrs.with(f)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -6714,16 +6739,16 @@ mod events_tests {
             Ok(1)
         );
         assert_ne!(b.readiness().unwrap().0 & PRI, 0);
-        assert!(!b.at_mark());
+        assert_eq!(b.at_mark(), Ok(false));
         // A read stops before the mark; the byte comes with MSG_OOB, once.
         let read = b.receive(&mut buf, true, false).unwrap();
         assert_eq!((read.count, read.at_mark), (2, true));
-        assert!(b.at_mark());
+        assert_eq!(b.at_mark(), Ok(true));
         let peeked = b.receive_out_of_band(&mut buf, true).unwrap();
         assert_eq!((peeked.count, buf[0]), (1, b'c'));
         assert_eq!(b.receive_out_of_band(&mut buf, false).unwrap().count, 1);
         assert_eq!(b.readiness().unwrap().0 & PRI, 0);
-        assert!(b.at_mark());
+        assert_eq!(b.at_mark(), Ok(true));
         assert_eq!(
             b.receive_out_of_band(&mut buf, false).err(),
             Some(Errno::EINVAL)

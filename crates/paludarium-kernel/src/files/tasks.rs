@@ -187,24 +187,15 @@ impl Task {
     /// root of the user namespace its program runs in ([`dump_root`]) but
     /// for a directory any reader may read and look in (0555), which is
     /// always the task's. A task with no memory left (a zombie, or a leader
-    /// that ended before its other threads) has the rest owned by root, as
-    /// `task_dump_owner` did before Linux 7.2's commit 6b1c66c9
-    /// ("exec_state: relocate dumpable information"), finding no `mm` to
-    /// ask: the kernel of the x86-64 CI runners that the differential tests
-    /// compare with. From 7.2 the dumpable flag outlives the `mm`; when the
-    /// runners run 7.2, `gone-leader-files` and
-    /// `a_task_without_memory_has_its_files_owned_by_root` change with this
-    /// rule.
+    /// that ended before its other threads) keeps both, as the flag is in
+    /// its `exec_state`, not its `mm`.
     pub(super) fn owned(&self, stat: FileStat) -> FileStat {
         let ids = &self.public.credentials;
-        let (uid, gid) =
-            if (self.holds() && self.view.dumpable.user()) || stat.mode == OPEN_DIRECTORY {
-                (ids.euid, ids.egid)
-            } else if self.holds() {
-                dump_root(&self.view.exec_user)
-            } else {
-                (0, 0)
-            };
+        let (uid, gid) = if self.view.dumpable.user() || stat.mode == OPEN_DIRECTORY {
+            (ids.euid, ids.egid)
+        } else {
+            dump_root(&self.view.exec_user)
+        };
         FileStat { uid, gid, ..stat }
     }
     /// Whether the reader may see the task's memory and links, as Linux's
@@ -227,9 +218,10 @@ impl Task {
 /// `proc_fd_access_allowed`, `proc_ns_get_link` and `proc_fdinfo_permission`
 /// do; and `fd` itself, read or looked in, as its mode lets
 /// (`proc_fd_permission`). `environ`, `auxv` and `pagemap` of a task with no
-/// memory left are `ESRCH` for a reader their mode lets open them (root's,
-/// [`Task::owned`]), as Linux's `__mem_open` and `pagemap_open` refuse them
-/// before they check the reader, and `smaps_rollup` for any reader, as
+/// memory left are `ESRCH` for a reader their mode lets open them
+/// ([`Task::owned`]), as Linux's `__mem_open` and `pagemap_open` refuse them
+/// before they check the reader, and so are the names of `map_files`
+/// ([`mapped_file`]), and `smaps_rollup` for any reader, as
 /// `smaps_rollup_open` finds no `mm`, while `maps` and `smaps`
 /// (`proc_maps_open`) then open for anyone and read nothing.
 pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<(), Errno> {
@@ -247,9 +239,20 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         TaskEntry::Descriptors | TaskEntry::MappedFiles => {
             descriptors_permission(c, task, crate::permissions::MAY_READ)
         }
-        // Looked up only by a reader that may read the task, as Linux's
-        // `proc_map_files_lookup` and `proc_fd_access_allowed` check.
-        TaskEntry::Descriptor(_) | TaskEntry::MappedFile(..) => {
+        // Looked up only in a task that has memory, by a reader that may
+        // read it, as Linux's `proc_map_files_lookup` asks `mm_access`.
+        TaskEntry::MappedFile(..) => {
+            descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
+            let memory = task.memory().ok_or(Errno(3))?; // ESRCH
+            if memory.is_of(c.mem) || task.may_access(c, false) {
+                Ok(())
+            } else {
+                Err(Errno::EACCES)
+            }
+        }
+        // Followed only by a reader that may read the task, as Linux's
+        // `proc_fd_access_allowed` checks.
+        TaskEntry::Descriptor(_) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
             if task.may_access(c, false) {
                 Ok(())
@@ -394,22 +397,19 @@ pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
 /// The contents of `status`, `statm`, `limits`, `auxv`, `cmdline`
 /// or `comm`, and the others made of the task; `None` for any other entry.
 pub(super) fn content(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Vec<u8>> {
-    text(
-        task,
-        entry,
-        &c.process.credentials.user,
-        &c.processes.perf_events,
-    )
+    text(task, entry, &c.process.credentials.user, c.processes)
 }
 /// [`content`] of `entry`, the IDs in it as user namespace `reader` sees
-/// them, and the pages its address space has pinned as `pins` counts them.
+/// them, and what it names, and the pages its address space has pinned, as
+/// `processes` knows them.
 fn text(
     task: &Task,
     entry: TaskEntry,
     reader: &crate::users::UserNs,
-    pins: &crate::perf::Events,
+    processes: &crate::processes::Processes,
 ) -> Option<Vec<u8>> {
     let public = &task.public;
+    let pins = &processes.perf_events;
     let seen = crate::proc_mounts::current();
     let (ignored, caught) = task.handled();
     Some(match entry {
@@ -435,11 +435,15 @@ fn text(
         }
         TaskEntry::Ksm(stat) => crate::proc::render_ksm(task.memory(), stat),
         // The process's POSIX timers as they are now, each thread numbered
-        // as the proc file system it is read through numbers it.
+        // as the proc file system it is read through numbers it, while it
+        // is there.
         TaskEntry::Timers => {
             let space = seen.as_ref().and_then(|view| view.space());
-            crate::proc::render_timers(&task.view.group.listed_timers(), task.pid, |id| {
-                space.map_or(id, |space| space.number(id))
+            let process = space.map_or(task.pid, |space| space.number(task.pid));
+            crate::proc::render_timers(&task.view.group.listed_timers(), process, |thread| {
+                processes
+                    .refers(thread)
+                    .then(|| space.map_or(thread.id, |space| space.number(thread.id)))
             })
         }
         // What its exec saved, as Linux's `auxv_read`; nothing once its
@@ -557,11 +561,11 @@ fn render_stat(task: &Task, permitted: bool, boottime: i64) -> Vec<u8> {
     // Numbered as the proc file system it is read through numbers them, 0
     // for one outside its PID namespace.
     let shown = |id: u32| crate::files::shown_number(id).unwrap_or(id);
-    let (tty, foreground) = crate::pty::stat_fields(task.view.terminal.as_deref());
-    let foreground = match u32::try_from(foreground) {
-        Ok(id) if id != 0 => shown(id).cast_signed(),
-        _ => foreground,
-    };
+    let seen = crate::proc_mounts::current();
+    let (tty, foreground) = crate::pty::stat_fields(
+        task.view.terminal.as_deref(),
+        seen.as_ref().and_then(|view| view.space()),
+    );
     crate::proc::render_stat(&crate::proc::ProcessStat {
         pid: shown(task.tid),
         name: &task.public.name,
@@ -813,24 +817,20 @@ pub(crate) fn own_live_owner(
         else {
             return (0, 0);
         };
-        let public = view.group.public(tid);
-        // Root's but for an open directory once the task has no memory left,
-        // as Linux's `task_dump_owner` before 7.2 ([`Task::owned`]), and
-        // its program's namespace's root's while it is undumpable.
-        let gone = view.zombie || (tid == pid && !view.group.has_member(pid));
-        match public {
-            Some(public) if open || (view.dumpable.user() && !gone) => {
+        // As [`Task::owned`].
+        match view.group.public(tid) {
+            Some(public) if open || view.dumpable.user() => {
                 (public.credentials.euid, public.credentials.egid)
             }
-            Some(_) if !gone => dump_root(&view.exec_user),
-            _ => (0, 0),
+            Some(_) => dump_root(&view.exec_user),
+            None => (0, 0),
         }
     })
 }
 /// Who owns an undumpable task's files, as Linux's `task_dump_owner`: root
 /// of the user namespace its program runs in, or, where that namespace
 /// maps no root, the first one's.
-fn dump_root(exec_user: &crate::namespaces::Namespace) -> (u32, u32) {
+pub(super) fn dump_root(exec_user: &crate::namespaces::Namespace) -> (u32, u32) {
     use crate::users::Ids;
     (
         exec_user.kernel_of(Ids::User, 0).unwrap_or(0),
@@ -1106,10 +1106,13 @@ pub(super) fn oom(
     let file = crate::proc::single_file(text, flags, stat, owner);
     std::sync::Arc::new(match kind {
         OomFile::Score => file,
-        OomFile::Adj | OomFile::ScoreAdj => {
-            file.not_seq_opened()
-                .writing(oom_writer(processes, task, kind == OomFile::Adj))
-        }
+        OomFile::Adj => file
+            .not_seq_opened()
+            .writing(oom_writer(processes, task, true)),
+        OomFile::ScoreAdj => file
+            .not_seq_opened()
+            .seeking_anywhere()
+            .writing(oom_writer(processes, task, false)),
     })
 }
 /// `oom_adj` of `oom_score_adj` `adj` (`oom_adj_read`).
@@ -1772,7 +1775,7 @@ pub(super) fn text_file(
             } = AtRead::find(&processes, which)?;
             let (_, reader) = crate::proc::caller();
             let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-            Ok(text(&task, entry, &opener, &processes.perf_events).unwrap_or_default())
+            Ok(text(&task, entry, &opener, &processes).unwrap_or_default())
         })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);
@@ -1932,8 +1935,9 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
     }
 }
 /// The namespace a link of the task's `ns` names; none once it has ended,
-/// as Linux's task then has no `nsproxy`, and none for `pid_for_children`
-/// while that PID namespace has no init yet (`pidns_for_children_get`). A
+/// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID
+/// namespace with no init yet too (since Linux's a3bdc23ba8ea; 7.0 gives
+/// none then). A
 /// task keeps its PID and user ones until it is reaped, a zombie and a
 /// leader that ended before its other threads too, which Linux's
 /// `pidns_get` and `userns_get` take from its PID and credentials rather
@@ -1945,9 +1949,34 @@ pub(super) fn namespace(
     use crate::namespaces::Entry;
     let kept = matches!(entry, Entry::Pid | Entry::User) || task.holds();
     kept.then(|| task.view.group.namespaces(task.tid).entry(entry).clone())
-        .filter(|namespace| {
-            entry != crate::namespaces::Entry::PidForChildren || namespace.init().is_some()
-        })
+}
+
+/// The namespace `entry` of task `id`, which a pidfd names, as Linux's
+/// `pidfd_ioctl` finds it: `ESRCH` for a task that is reaped, `EACCES` for
+/// one the caller may not read, whether or not it has ended (9688a4680293
+/// asks this first, which the CI runners' kernel has), and then `ESRCH` for
+/// one that has ended, whose PID and user namespaces go too as its
+/// `nsproxy` is gone. `pid_for_children` is one before its first task too,
+/// which only its link in `/proc` waits for.
+pub(crate) fn namespace_of(
+    c: &Context<'_>,
+    id: u32,
+    entry: crate::namespaces::Entry,
+) -> Result<std::sync::Arc<crate::namespaces::Namespace>, Errno> {
+    const ESRCH: Errno = Errno(3);
+    let path = TaskPath {
+        pid: id,
+        tid: None,
+        entry: TaskEntry::Namespace(entry),
+    };
+    let task = find(c, &path).map_err(|_| ESRCH)?;
+    if !task.may_access(c, false) {
+        return Err(Errno::EACCES);
+    }
+    if !task.holds() {
+        return Err(ESRCH);
+    }
+    Ok(task.view.group.namespaces(task.tid).entry(entry).clone())
 }
 
 /// `net/<file>` of the task, opened with `flags`, of the network its

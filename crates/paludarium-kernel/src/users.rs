@@ -428,7 +428,9 @@ impl Namespace {
 }
 
 /// The extents of a map's text, as Linux's `map_write` parses it: lines of
-/// three decimal numbers apart by spaces; `EINVAL` for anything else, an
+/// three decimal numbers apart by spaces, each of 32 bits and with one `+`
+/// before it or none (`kstrtou32`, since its 09a71b58a25d: 7.0 cuts a larger
+/// one to 32 bits and takes no `+`); `EINVAL` for anything else, an
 /// ID of `-1`, an extent of no IDs or that wraps, extents that overlap, and
 /// more than [`MAX_EXTENTS`].
 fn parse_map(text: &[u8]) -> Result<Vec<Extent>, Errno> {
@@ -440,13 +442,11 @@ fn parse_map(text: &[u8]) -> Result<Vec<Extent>, Errno> {
             .filter(|part| !part.is_empty());
         let mut number = || -> Result<u32, Errno> {
             let part = numbers.next().ok_or(Errno::EINVAL)?;
-            if !part.iter().all(u8::is_ascii_digit) {
-                return Err(Errno::EINVAL);
-            }
-            // `simple_strtoul`, cut to 32 bits.
-            Ok(part.iter().fold(0u64, |value, &digit| {
-                value.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'))
-            }) as u32)
+            // A `+` may come before the digits here too.
+            std::str::from_utf8(part)
+                .ok()
+                .and_then(|part| part.parse().ok())
+                .ok_or(Errno::EINVAL)
         };
         let extent = Extent {
             first: number()?,
@@ -614,6 +614,14 @@ mod tests {
             }]
         );
         assert_eq!(parse_map(b"  0   1000   10  \n5000 0 1").unwrap().len(), 2);
+        assert_eq!(
+            parse_map(b"+5 01000 +1").unwrap(),
+            [Extent {
+                first: 5,
+                lower: 1000,
+                count: 1
+            }]
+        );
         for bad in [
             &b""[..],
             b"\n",
@@ -624,6 +632,14 @@ mod tests {
             b"4294967295 0 1",
             b"0 0 10\n5 100 1",
             b"0 0 10\n100 5 1",
+            // Not of 32 bits, which 7.0 cuts to 0, 1 and 1.
+            b"4294967296 1000 1",
+            b"0 4294967297 1",
+            b"0 1000 4294967297",
+            b"0 1000 18446744073709551617",
+            b"++5 1000 1",
+            b"+ 1000 1",
+            b"-1 1000 1",
         ] {
             assert_eq!(parse_map(bad), Err(Errno::EINVAL), "{bad:?}");
         }

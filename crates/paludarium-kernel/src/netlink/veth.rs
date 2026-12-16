@@ -97,8 +97,8 @@ pub(crate) fn ioctl_flags(device: &Device) -> u16 {
 }
 
 /// The link message `kind` of a veth end of `network` with `change`, as
-/// `rtnl_fill_ifinfo` gives it to a socket of `src`, in Linux 7.0's order:
-/// as `lo`'s, but an Ethernet device's (its address and the broadcast
+/// `rtnl_fill_ifinfo` gives it to a socket of `src`, in Linux master's
+/// order: as `lo`'s, but an Ethernet device's (its address and the broadcast
 /// one, an MTU of 68 to 65535), its kind (`IFLA_LINKINFO`), the namespace
 /// of its peer where that is another one (`IFLA_LINK_NETNSID`, which may
 /// give `src` an ID for it, told of by the notices it gives with it) and
@@ -132,6 +132,9 @@ pub(super) fn link_message(
     let mut name = device.name.clone();
     name.push(0);
     attribute(&mut body, IFLA_IFNAME, &name);
+    if mask & super::RTEXT_FILTER_NAME_ONLY != 0 {
+        return (message(kind, nl_flags, seq, port, &body), Vec::new());
+    }
     attribute(&mut body, super::IFLA_TXQLEN, &u32_of(1000));
     let operstate = operstate(network, v);
     attribute(&mut body, super::IFLA_OPERSTATE, &[operstate]);
@@ -185,6 +188,7 @@ pub(super) fn link_message(
         super::IFLA_MAX_PACING_OFFLOAD_HORIZON,
         &u32_of(0),
     );
+    attribute(&mut body, super::IFLA_PACING_OFFLOAD, &u32_of(0));
     attribute(&mut body, super::IFLA_NUM_RX_QUEUES, &u32_of(1));
     attribute(&mut body, super::IFLA_CARRIER, &[u8::from(v.carrier)]);
     attribute(
@@ -1342,6 +1346,12 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         assert_eq!(found[&IFLA_LINK_NETNSID], 0i32.to_le_bytes());
         assert_eq!(found[&IFLA_LINK], 1001u32.to_le_bytes());
+        assert_eq!(found[&super::super::IFLA_PACING_OFFLOAD], [0; 4]);
+        // With RTEXT_FILTER_NAME_ONLY, its name alone.
+        let mask = super::super::RTEXT_FILTER_NAME_ONLY;
+        let (message, told) = link_message(&a, &a, &device, RTM_NEWLINK, 0, (0, 0, 0), mask, false);
+        assert!(told.is_empty());
+        assert_eq!(attributes(&message[32..]), [(IFLA_IFNAME, &b"va\0"[..])]);
         drop(b);
         assert!(a.devices().by_index(1000).is_none());
     }

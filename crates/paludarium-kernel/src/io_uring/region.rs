@@ -1,4 +1,4 @@
-//! `IORING_REGISTER_MEM_REGION`, as Linux 7.0's `io_register_mem_region`
+//! `IORING_REGISTER_MEM_REGION`, as Linux master's `io_register_mem_region`
 //! has it: a ring's one region of memory (`ctx->param_region`), the
 //! kernel's pages or the program's, which may hold the arguments of its
 //! waits (`IORING_ENTER_EXT_ARG_REG`).
@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError};
 use paludarium_mmu::{Pinned, SharedPages};
 use paludarium_types::{Errno, GuestAddr};
 
-use super::{E2BIG, EBUSY, EOVERFLOW, Ring, ring_pages, u32_at, u64_at};
+use super::{E2BIG, EBUSY, EOVERFLOW, MAX_PINNED_PAGES, Ring, ring_pages, u32_at, u64_at};
 use crate::syscalls::Context;
 
 pub(super) const REGISTER_MEM_REGION: u64 = 34;
@@ -26,9 +26,8 @@ const REG_WAIT_ARG: u64 = 1;
 const REG_WAIT_TS: u32 = 1;
 /// The size of `struct io_uring_reg_wait`.
 pub(super) const REG_WAIT_SIZE: u64 = 64;
-/// The most pages whose array `kvmalloc` gives (`INT_MAX` bytes of page
-/// pointers).
-const MAX_PAGES: u64 = i32::MAX as u64 / 8;
+/// The most pages of one allocation (`MAX_PAGE_ORDER`, 10).
+const MAX_COMPOUND: u64 = 1 << 10;
 
 /// A ring's region (`struct io_mapped_region`), which it keeps until it
 /// goes, with the pages of RLIMIT_MEMLOCK it charges.
@@ -38,6 +37,8 @@ pub(super) struct ParamRegion {
     /// Its bytes are the waits' arguments (`ctx->cq_wait_arg`).
     wait: bool,
     charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
+    /// How many pages it charges.
+    count: u64,
 }
 
 enum Memory {
@@ -50,7 +51,7 @@ enum Memory {
 impl Drop for ParamRegion {
     fn drop(&mut self) {
         if let Some((pages, user)) = &self.charged {
-            pages.release(*user, self.size / 4096);
+            pages.release(*user, self.count);
         }
     }
 }
@@ -86,12 +87,13 @@ impl ParamRegion {
 ///   it has an address (`EFAULT`); it needs a size, and no offset nor ID
 ///   (`EINVAL`), of at most `INT_MAX` pages (`E2BIG`), the size and address
 ///   whole pages (`EINVAL`) that end by 2⁶⁴ (`EOVERFLOW`).
-/// - Its pages charge RLIMIT_MEMLOCK, as `io_create_region` charges them in
-///   Linux 7.0 and master alike (`ENOMEM`), unless the ring's maker had
+/// - Its pages charge RLIMIT_MEMLOCK (`ENOMEM`), unless the ring's maker had
 ///   `CAP_IPC_LOCK`. The program's are pinned for writing
-///   ([`paludarium_mmu::AddressSpace::pin`]), the kernel's are new and
-///   zero, and either gives `ENOMEM` past what `kvmalloc` holds of their
-///   pointers.
+///   ([`paludarium_mmu::AddressSpace::pin`]), and are `EOVERFLOW` from 2²⁸
+///   on, where the kernel's, which are new and zero, are `ENOMEM`. The
+///   kernel allocates up to 1024 pages as one power of two of them, and
+///   charges the pages past the region too if they fit the limit, as Linux
+///   master does (f12f0234cc14).
 /// - The description goes back, with `IORING_MAP_OFF_PARAM_REGION` as the
 ///   kernel's pages' offset (`EFAULT`, which frees the region).
 ///
@@ -160,13 +162,26 @@ pub(super) fn register_mem_region(
         size,
         wait,
         charged: ring.charged.clone(),
+        count: pages,
     };
-    if pages > MAX_PAGES {
-        return Err(Errno::ENOMEM);
-    }
     region.memory = if user_addr != 0 {
-        Memory::User(c.mem.pin(GuestAddr(user_addr), size as usize)?)
+        if pages > MAX_PINNED_PAGES {
+            return Err(EOVERFLOW);
+        }
+        // More than the host can address is never all mapped.
+        let len = usize::try_from(size).map_err(|_| Errno::EFAULT)?;
+        Memory::User(c.mem.pin(GuestAddr(user_addr), len)?)
     } else {
+        if pages > MAX_PINNED_PAGES {
+            return Err(Errno::ENOMEM);
+        }
+        let whole = pages.next_power_of_two();
+        if whole <= MAX_COMPOUND
+            && let Some((charged, user)) = &region.charged
+            && charged.charge(*user, whole - pages, limit)
+        {
+            region.count = whole;
+        }
         Memory::Kernel(ring_pages(c, size)?)
     };
     if user_addr == 0 {

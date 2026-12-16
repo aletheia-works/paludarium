@@ -92,10 +92,14 @@ still follow 7.0 and are moving to master
   system call's, and SGX is not emulated; a C library falls back to
   `getrandom(2)`. `smaps` counts a touched page of `[vdso]` as the process's
   own (`Private_Clean`), where Linux's is shared by every process
-  (`Shared_Clean`, `Pss` 0). `[vvar]` is the test machines' Linux 7.0's:
-  since 7.2 it is `VM_MIXEDMAP` instead of `VM_IO | VM_PFNMAP` (c27e727c9a60),
-  so `mlock` fills it and `get_user_pages` may reach it, and its pages 1 and 3
-  hold zeros (43648f9f3a67) instead of being a bus error.
+  (`Shared_Clean`, `Pss` 0), and one of `[vvar]` too. `[vvar]` is as in Linux
+  master, which the differential tests do not compare: in 7.0 it is
+  `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
+  `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
+  error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
+  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a time namespace, Linux brings `[vvar]`'s page 1 in with its page
+  0; here page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
+  read from outside until the process touches it.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
   is its file's, as on Linux, but each process that runs the program has
@@ -139,6 +143,23 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
+  from a negative offset are `ENXIO` in `oom_score_adj` and the files of
+  `/proc/sys` (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
+  moves to 0 for the second; a range looked up in the `map_files` of a
+  process with no memory left is `ESRCH` (6650527444da), where 7.0 gives
+  `ENOENT`; a bad value written to `kernel.sem` sets none of its four
+  (242bac52294e), where 7.0 sets those before it; and a write of a sysctl
+  that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
+  `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
+  `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
+  `auto_flowlabels` and `ip_default_ttl`) returns the bytes it read and
+  moves the file past them (b96b5c6708ea), where 7.0 returns the whole
+  write's length and leaves the file where it was; and `icmp_ratelimit` and
+  IPv6's `icmp/ratelimit` read back a negative value as written
+  (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
+  a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
+  them.
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
@@ -260,7 +281,7 @@ still follow 7.0 and are moving to master
 - **`/proc/cpuinfo` of the virtual CPU**: `bogomips` is 0.00 and there is no
   `cpu MHz`, as `CPUID` reports no time stamp counter though `RDTSC` works;
   `initial apicid` is 0 on every CPU, as `CPUID`'s leaf 1 gives no CPU its
-  own ID; and `bugs` lists what Linux 7.0 assumes of an AMD CPU of family
+  own ID; and `bugs` lists what Linux assumes of an AMD CPU of family
   15, though the virtual CPU does not speculate.
 - **The rest of `/proc`, in part**: only the process directories and a few
   system files are made (see [features](./features)). The other system files
@@ -386,16 +407,11 @@ still follow 7.0 and are moving to master
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen
   only while the thread is stopped in it. A task with no memory left (a
-  zombie, or a leader that ended before its other threads) has its files but
-  its directory owned by root, so a reader that is not root gets `EACCES` for
-  `environ`, `auxv` and `pagemap`: this follows the kernel of the x86-64 CI
-  runners that the differential tests compare with, from before Linux 7.2's
-  commit 6b1c66c9 ("exec_state: relocate dumpable information"). From 7.2,
-  `task_dump_owner` takes the owner from the dumpable flag in `exec_state`,
-  which outlives the memory, so those files stay the task's and their open
-  is `ESRCH`; paludarium follows that once the runners run 7.2 or later, and
-  the `gone-leader-files` case and the unit test
-  `a_task_without_memory_has_its_files_owned_by_root` change with it.
+  zombie, or a leader that ended before its other threads) keeps its files,
+  as in Linux master, so `environ`, `auxv` and `pagemap` are `ESRCH` to its
+  user; in Linux 7.0 all but its directory are root's, and those three
+  `EACCES` to that user. The differential tests leave this out, and the lines
+  of a perf event's `fdinfo`, which 7.0 does not have.
   `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
   (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
   only the pages mapped (`AnonPages`, `Mapped`, and of those `Shmem` and
@@ -450,6 +466,11 @@ still follow 7.0 and are moving to master
   no device for it to stand for. A FIFO in a mounted host directory can be
   made on Linux hosts only, and connects only the guest's own openers, not
   host programs that open the same node.
+- **`open`'s flags, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  does not know `O_EMPTYPATH` (an empty path stays `ENOENT`, and `openat2`
+  gives `EINVAL`) or `OPENAT2_REGULAR` (`EINVAL`), which Linux master has
+  (31cf44efa6df, 8b82cacad92e). Unit tests cover them, not the differential
+  tests.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its
@@ -654,6 +675,15 @@ still follow 7.0 and are moving to master
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
   one the fault is in.
+- **File calls where Linux 7.0 differs from master**: these are as master's,
+  which the differential tests do not compare. An iovec count past 32 bits is
+  `EINVAL`, where 7.0 drops its upper half; `FIONREAD` of a regular file gives
+  the nearest `int`, where 7.0 gives the low 32 bits; `copy_file_range` with
+  nothing to copy does not ask `RLIMIT_FSIZE`, where 7.0 may give `EFBIG` and
+  `SIGXFSZ`; a negative offset of `fadvise64` or `readahead` is `EINVAL`, where 7.0 takes
+  it; and a write past the end of a memfd with `F_SEAL_GROW` is refused whole
+  (`EPERM`) unless it starts below an earlier 2 MiB boundary, where 7.0 writes
+  up to the last page boundary within the file.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to
@@ -680,6 +710,12 @@ still follow 7.0 and are moving to master
   `EFAULT`s counts one `page-faults`, as a copy that faults does, where
   Linux counts none when it does not fault (`/dev/null`, a read whose data
   does not reach the page, `recvmsg`).
+- **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
+  follow Linux master, so the differential tests leave them out and unit
+  tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
+  (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
+  `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
+  (d119775f2bad), where 7.0.0 answers 0.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -992,12 +1028,18 @@ still follow 7.0 and are moving to master
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
   log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, and master's diagnostics after an error are
-  not written, so its size (`log_true_size`) is smaller than Linux's. At
+  writes at levels 1 and 2, and neither master's diagnostics after an
+  error nor, with `BPF_LOG_STATS`, its line for each function ("subprog %d
+  (%s) %s insns_self %d insns_total %d stack %d") are written, so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
   start before the page, where here it holds the start of the log's own
-  lines. `BPF_PROG_TEST_RUN` runs socket filters as
+  lines. Some lines are worded as master does and the test machines' 7.0
+  does not, so only unit tests check them: a misaligned access has one
+  offset for the pointer, not two, with a small negative one in decimal
+  (022ac0750883), a sleepable program is "Program of this type cannot be
+  sleepable" (8cfb77d30920), and "stack depth max %d" has no function's
+  own depth before it (c2e6c7de8830). `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with
@@ -1025,9 +1067,9 @@ still follow 7.0 and are moving to master
   libbpf's trivial-program probe loads a socket filter and finds no other
   program type, and `bpftool feature` finds socket filters and only the
   helpers the verifier checks. A command with master's `BPF_COMMON_ATTRS`
-  (bit 16) is `EINVAL` too: the test machines' Linux 7.0 has no such flag,
-  though master would read a `struct bpf_common_attr` from the fourth and
-  fifth arguments and run the command. The other map types are `EINVAL`,
+  (bit 16) runs as on master, with the log its `struct bpf_common_attr`
+  names; the test machines' Linux 7.0 has no such flag (`EINVAL`), so only
+  unit tests check it. The other map types are `EINVAL`,
   as on a kernel built without them; the per-CPU ones
   (`BPF_MAP_TYPE_PERCPU_ARRAY`, `PERCPU_HASH`, `LRU_PERCPU_HASH`) could not
   be compared with Linux anyway, as their values are one per possible CPU,
@@ -1044,8 +1086,8 @@ still follow 7.0 and are moving to master
   megabytes may be `ENOMEM` there and is not here. A map's
   memory follows Linux master's structure sizes. The test machines' Linux
   7.0 takes more: 8 bytes in every map but a trie and a mappable array,
-  whose header has Ubuntu's `excl` (below), and in a hash a header of 896 bytes where master has 832
-  (1cd28b5354ab), and 48 bytes for every element besides its key and value
+  whose header has Ubuntu's `excl` (below), and in a hash a header of 896
+  bytes where master has 832 (1cd28b5354ab), and 48 bytes for every element besides its key and value
   where master has 16, or 24 with a key longer than 8 bytes
   (26c9dc906692, 0d0421c96f67; an LRU hash's has 48 in both). So the unit
   tests alone check how much these maps take, and the differential tests
@@ -1279,7 +1321,8 @@ still follow 7.0 and are moving to master
   differential tests do not compare: a busy-poll time past 10 ms is kept
   whole, where master cuts it to 10 ms. `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
   including the setup flags above that give `EINVAL` here and zero-copy
-  receive, which has no registration here. It follows 7.0 where master
+  receive, which has no registration here, but with Linux master's features,
+  which the ring reports. It follows 7.0 where master
   differs, which the differential tests do not compare, nor the answers'
   values, which depend on the kernel's version and build (they check only
   that the kernel knows at least 7.0's): a header's size past a page is
@@ -1287,11 +1330,25 @@ still follow 7.0 and are moving to master
   (`IO_URING_QUERY_ZCRX_EVENT`) is `EOPNOTSUPP`; and the zero-copy receive
   answer has 7.0's registration flags, features and refill ring header
   size.
-  `IORING_REGISTER_MEM_REGION` follows Linux 7.0 in one point where master
-  differs, which the differential tests do not compare: a region of the
-  program's memory of 2²⁸ pages or more is `ENOMEM`, as 7.0's `kvmalloc`
-  refuses the array of their pages, where master's `io_pin_pages` gives
-  `EOVERFLOW`. `IORING_REGISTER_RESIZE_RINGS` follows Linux
+  Registered files, buffers, buffer rings and regions follow Linux master
+  where 7.0, the kernel the differential tests run on, differs. The tests
+  do not compare these points, which unit tests hold instead:
+  `IORING_REGISTER_FILES_UPDATE` with a descriptor that is not open leaves
+  the slot's file there, where 7.0 empties the slot. A direct open with
+  `O_PATH` is `EBADF`, where 7.0 puts the file in the slot. A registered
+  buffer may be 1 TiB long (7.0: 1 GiB). `IORING_REGISTER_BUFFERS_UPDATE`
+  reads each slot's tag before its buffer (7.0: after) and takes
+  `IORING_RSRC_UPDATE_EXTENDED`, which `IORING_FEAT_REGBUF_TYPES` reports
+  (7.0: `EINVAL`, and no such feature). A description of a dma-buf
+  (`IO_REGBUF_TYPE_DMABUF`) is `EOPNOTSUPP`, as there is no dma-buf here. A
+  buffer ring charges no RLIMIT_MEMLOCK (7.0 charges its pages) and has
+  `min_left` (7.0: reserved, `EINVAL`), and a group holds 65536 provided
+  buffers (7.0: 65535). A region of the program's memory of 2²⁸ pages or
+  more is `EOVERFLOW` (7.0: `ENOMEM`), and the kernel's pages charge
+  RLIMIT_MEMLOCK for the whole power of two allocated if it fits (7.0: for
+  the region's). A mapping at an offset no region of a ring has is `EINVAL`
+  (7.0: `ENOMEM`).
+  `IORING_REGISTER_RESIZE_RINGS` follows Linux
   7.0, which the test runners' kernel is; Linux master differs, and the
   differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
   the new one zeroed, so an entry waiting there is submitted as entry 0;
@@ -1316,11 +1373,10 @@ still follow 7.0 and are moving to master
   most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
-  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions do
-  not limit the registrations without a ring (descriptor -1), as on Linux
-  7.0 and the test runners' kernel; Linux master
-  refuses the ones they do not allow there (`EACCES`, 4a93427e99a8). This
-  follows master once the runners' kernel does. Two points of the BPF
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions
+  hold the registrations without a ring (descriptor -1) too, as on Linux
+  master: one they do not allow is `EACCES` (4a93427e99a8), where 7.0 allows
+  every one. The differential tests do not compare it. Two points of the BPF
   filters (`IORING_REGISTER_BPF_FILTER`) follow Linux master, which fixed
   them after 7.0. A thread's filters that a new thread, process or ring
   starts with are copied when either side adds one (50b617ba788e). In
@@ -1331,11 +1387,7 @@ still follow 7.0 and are moving to master
   These are exceptions to following 7.0, so as not to copy holes in the
   restrictions that master closed. The differential tests do not compare
   them, as the runners' kernel may or may not carry the fixes.
-  `IORING_REGISTER_BUFFERS_UPDATE` reads each slot's `iovec`
-  before its tag and refuses `IORING_RSRC_UPDATE_EXTENDED`, as Linux 7.0,
-  the kernel the differential tests run on, does; Linux master reads the
-  tag first and takes that flag's `struct io_uring_regbuf_desc`s. This
-  follows master once the test runners' kernel does. A process's
+  A process's
   whole exit leaves the requests its threads submitted that wait for their
   files waiting, as Linux 7.0, the kernel the differential tests run on,
   does for a thread that exits alone: they fail with `ECANCELED` once their
@@ -1344,16 +1396,9 @@ still follow 7.0 and are moving to master
   once in that exit (`io_task_group_exiting`), running a link's next
   request before the thread is exiting. This follows master once the test
   runners' kernel does. A huge page of a
-  registered buffer charges RLIMIT_MEMLOCK for each of its 4 KiB pages, where
-  Linux charges it once. A ring maps only shared (`MAP_PRIVATE` gives
-  `EINVAL`). An offset that no region of a ring has gives its mapping
-  `ENOMEM`, as on Linux 7.0, the kernel the differential tests run on;
-  Linux master's `io_uring_get_unmapped_area` gives `EINVAL`. This follows
-  master once the test runners' kernel does.
-  The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
-  master's `IORING_FEAT_REGBUF_TYPES` is not, as
-  `IORING_RSRC_UPDATE_EXTENDED` is not here.
-  An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
+  registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
+  has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
+  `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
   7.0, the kernel the differential tests run on; Linux master's
   `io_async_cancel_prep` refuses it with `EINVAL`. This follows master once
@@ -1361,6 +1406,10 @@ still follow 7.0 and are moving to master
   A file without a position (a pipe, a socket, a terminal, an eventfd) is
   taken as one that can be polled, which decides when a read uses a ring's
   buffer and whether a transfer waits for it.
+  A write to a nonblocking socket with no room waits for it after its peer
+  stopped sending too, as on Linux master (`io_poll_unmask`, 74c1f1048e44).
+  On 7.0 that event wakes it again and again, and it may end with `EAGAIN`
+  first, so the differential tests do not compare it.
 - **Native AIO, in part**: every read, write and sync runs as `io_submit`
   takes it, as Linux's buffered I/O does; one of a file opened with
   `O_DIRECT` does not run in the background as on Linux, and a sync's event
@@ -1530,10 +1579,17 @@ still follow 7.0 and are moving to master
     `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
     child: with `WNOHANG` it reports no event, and without, it waits until
     the thread is gone.
-  - A pidfd takes none of the `PIDFD_GET_*_NAMESPACE` requests that open a
-    namespace of its task (`ENOTTY`). Linux's master lets them reach only a
-    task the caller's PID namespace numbers (ee8323fdc827, a fix for stable
-    kernels). `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
+  - A pidfd's `PIDFD_GET_*_NAMESPACE` requests follow Linux's master where
+    it fixed Linux 7.0: a task outside the caller's PID namespace is
+    `EREMOTE` (ee8323fdc827), where 7.0 and the kernel of the x86-64 CI
+    runners open its namespaces, so the differential tests leave this out;
+    and a zombie the caller may not read is `EACCES` (9688a4680293), where
+    7.0 gives `ESRCH`. A zombie that was not dumpable is `EACCES` too, as
+    the flag outlives its memory since 6b1c66c9 (7.2); only a unit test
+    covers that. A PID namespace file's `NS_GET_PID_FROM_PIDNS` and its kin
+    follow master too: a number no task has is `ESRCH` (725ecd80688b),
+    where 7.0 gives `ENOTTY`. The runners' kernel has 9688a4680293 and
+    725ecd80688b. `PIDFD_GET_INFO` fills Linux 7.0's 80-byte struct: it has no
     `coredump_code` (`PIDFD_INFO_COREDUMP_CODE`) of later kernels, whose
     88-byte struct moves `supported_mask` after it (701f7f4fbabb). It never
     reports a dumped core (`PIDFD_COREDUMPED`, `coredump_signal`), which
@@ -1774,8 +1830,25 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
-- **Landlock**: ABI version 8 is the newest there; the logging flags are
-  taken, but nothing is logged. With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
+- **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
+  Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
+  the differential tests.
+- **Extended attributes, where Linux 7.0 differs**: as in Linux master,
+  sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
+  CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
+  `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
+  The differential tests do not compare these; unit tests cover them. A
+  socket's `system.sockprotoname`, which both have, is missing here.
+- **Landlock**: ABI version 8 is the newest there, that of Linux 7.0; what
+  versions 9 to 12 add in Linux master is missing. The logging flags are
+  taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
+  `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
+  privileges (`EPERM`), where Linux 7.0 does the opposite; a unit test covers
+  it, not the differential tests. A unit test also has the move to another
+  directory under a layer that handles no file right and one that allows
+  it: Linux 7.0 refuses that (`EXDEV`), master does not (0ad8ea7fa7dc,
+  erratum 5). With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
   once, and `/proc` shows it after each one's next system call; the
@@ -1815,6 +1888,12 @@ still follow 7.0 and are moving to master
   - The sockets only unread messages hold are closed at once when another
     socket goes, where Linux's garbage collector closes them a little
     later, from a work queue.
+- **`IP_MINTTL` and ICMP errors**: a connecting TCP socket takes ICMP's host
+  unreachable unless the error's own TTL is less than its `IP_MINTTL`, as
+  Linux master does since 9fdd3fac63fb, where v7.0 compares the TTL of the
+  SYN that the error quotes. They differ only where the socket's `IP_TTL`
+  and the default TTL are on different sides of `IP_MINTTL`. IPv6's
+  `IPV6_MINHOPCOUNT` is as in both.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable),
   the ICMP errors made here, a local `EMSGSIZE`, and the transmit stamps
@@ -1957,6 +2036,18 @@ still follow 7.0 and are moving to master
   directory collide as on Linux. A file a
   descriptor does not hold (a program exec runs) is opened again by the path
   it had, which fails once it is gone.
+- **Namespaces, where Linux 7.0 differs**: paludarium follows Linux master,
+  and the CI runners' Linux 7.0 has none of these changes. A chrooted
+  thread enters a user namespace only with `CAP_SYS_CHROOT` in its own
+  (2f5b01184af4); the securebits of exec's checks and their locks stay in a
+  new or entered one (bf5ba73c9bdd, 7.0 clears them); a number in
+  `uid_map`, `gid_map` or `projid_map` past 32 bits is `EINVAL`, and one
+  `+` may come before it (09a71b58a25d, 7.0 cuts the number and refuses the
+  `+`); `setns` with a pidfd into a mount namespace and others is `EINVAL`
+  for a thread that shares its working directory (948e604aca8a, 7.0 enters
+  them); and `pid_for_children` opens a PID namespace that has no process
+  yet (a3bdc23ba8ea, 7.0 gives `ENOENT`). The differential tests do not
+  compare these; unit tests cover them.
 - **Namespaces**: a user namespace has no
   `user.max_*` limits, and the `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
@@ -2080,11 +2171,6 @@ still follow 7.0 and are moving to master
   `accept_dad` and `disable_ipv6` of `all`, `default`,
   `lo` and the veth ends, where Linux has many more; their first namespace's values are as
   Linux is built, not a host's, so a new namespace starts from those.
-  A write of `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
-  `fib_multipath_hash_fields`, `fib_multipath_use_neigh` or
-  `auto_flowlabels` is taken whole and leaves the file where it was, as
-  Linux 7.0 to 7.2 do; master takes what it reads and moves the file on
-  (`proc_vec`).
   A netconf notification gives
   the settings that have no file (proxy ARP and NDP, multicast and
   broadcast forwarding, ignoring routes with their link down) as 0, as
@@ -2208,7 +2294,11 @@ still follow 7.0 and are moving to master
   where Linux shows only the devices of a kind its modules know. The
   least `IFLA_GSO_MAX_SIZE` and `IFLA_GSO_IPV4_MAX_SIZE` the link policy
   takes is 321, as for Ubuntu's kernel (`MAX_TCP_HEADER` + 1), where
-  another build's may differ. A socket
+  another build's may differ. Links and policies answer as Linux master's do,
+  where 7.0's have no `IFLA_PACING_OFFLOAD` and no `RTEXT_FILTER_NAME_ONLY`,
+  give `IFLA_TARGET_NETNSID` before the name and leave a big-endian
+  attribute's byte order and range out of its policy; the differential
+  tests, which run on 7.0, leave these out and unit tests check them. A socket
   whose receive buffer is full drops an answer with `ENOBUFS` without
   waiting. The other namespaces keep nothing apart
   that paludarium has, but for the System V shared memory, semaphores and
@@ -2227,17 +2317,24 @@ still follow 7.0 and are moving to master
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
   The first PID namespace's `pid_max` starts at 4194304,
-  Linux's highest, whatever the host's is; a task's number that a socket's
-  credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
-  reads 0 in a nested namespace once the task is gone, or that of a task
-  that has its ID since, where Linux still shows the number it had. An
+  Linux's highest, whatever the host's is. A message queue that goes with
+  a registration its process left (it ended while another shared its
+  descriptors) tells the registration's `SIGEV_THREAD` socket
+  `NOTIFY_REMOVED`, as Linux master does since eb85469f0dd6, a fix for stable
+  kernels, where Linux 7.0 without it tells it nothing. A
+  `SIGEV_THREAD_ID` timer whose thread has ended shows `none/pid.0` in
+  `/proc/<pid>/timers`, as Linux master does since 0a27f795030c, where 7.0
+  shows the number the thread had; the unit tests alone check both. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
-  writes it. A namespace file has none of the `ioctl` requests that turn a
-  task's number between PID namespaces (`NS_GET_PID_FROM_PIDNS`,
-  `NS_GET_TGID_FROM_PIDNS`, `NS_GET_PID_IN_PIDNS` and
-  `NS_GET_TGID_IN_PIDNS`) nor `NS_GET_ID` (`ENOTTY`), and the numbers of
-  new namespaces are not Linux's, which reuses freed ones.
+  writes it. `clone3` checks the capability for each number of `set_tid`
+  before it refuses one other than 1 in a PID namespace with no init, as
+  Linux master does since 39c8806e2d88, where 7.0 gives `EINVAL` before
+  `EPERM`; and a PID namespace with no init yet takes no task once the init
+  of one above it has exited (`ENOMEM`), as master does since b64a9f67e082,
+  where 7.0 looks at the namespace itself alone. The unit tests alone check
+  both. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
+  numbers of new namespaces are not Linux's, which reuses freed ones.
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

@@ -1,11 +1,11 @@
 /* Each system call twice: with clean arguments, then with the upper half of
    every 32-bit argument dirty (and bits 16-31 of a umode_t). Linux casts the
    registers to the types its SYSCALL_DEFINEs declare, so the two match, except
-   for unsigned long arguments it reads whole (mprotect's prot). readv's vlen
-   and vmsplice's nr_segs are unsigned long too, but import_iovec takes them as
-   unsigned (until Linux 965e5e451146, 2026-11-05, which makes a dirty one
-   EINVAL; the CI kernel predates it). Only whether they match is printed:
-   the results themselves are the other guests' business. */
+   for unsigned long arguments it reads whole (mprotect's prot). The iovec
+   counts of readv, writev, preadv and vmsplice are unsigned long too and are
+   left clean: Linux 7.0 drops their upper half, where master (965e5e451146)
+   makes a dirty one EINVAL, which a unit test has. Only whether they match is
+   printed: the results themselves are the other guests' business. */
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -57,9 +57,6 @@ int main(void){
  P("creat mode",{long f=S2(85,H,D(0600));S2(5,f,st);r=*(unsigned*)(st+24);S1(3,f);S1(87,H);});
  P("lseek whence",{r=S3(8,fd,2,D(0));});
  P("pread64 fd",{r=S4(17,D(fd),buf,3,1);});
- P("readv vlen",{long iov[2]={(long)buf,3};r=S3(19,fd,iov,dirty?W(1):1);});
- P("writev vlen",{long iov[2]={(long)"abc",3};r=S3(20,fd,iov,dirty?W(1):1);});
- P("preadv vlen",{long iov[2]={(long)buf,3};r=S5(295,fd,iov,dirty?W(1):1,0,0);});
  P("access mode",{r=S2(21,F,D(4));});
  P("faccessat dfd,mode",{r=S3(269,D(-100),F,D(4));});
  P("faccessat2 mode,flags",{r=S4(439,D(-100),F,D(4),D(0x200));});
@@ -91,7 +88,7 @@ int main(void){
  P("sendfile fds",{long g=S3(2,H,66,0644);long o=0;r=S4(40,D(g),D(fd),&o,3);S1(3,g);S1(87,H);});
  P("splice fds,flags",{int p[2];S2(293,p,0);long o=0;r=S6(275,D(fd),&o,D(p[1]),0,3,D(0));long g=S3(2,H,66,0644);r=r*10+S6(275,D(p[0]),0,D(g),0,3,D(0));S1(3,g);S1(87,H);S1(3,p[0]);S1(3,p[1]);});
  P("tee fds,flags",{int p[2],q[2];S2(293,p,0);S2(293,q,0);S3(1,p[1],"abc",3);r=S4(276,D(p[0]),D(q[1]),3,D(0));if(r>0)r=r*10+S3(0,q[0],buf,3);S1(3,p[0]);S1(3,p[1]);S1(3,q[0]);S1(3,q[1]);});
- P("vmsplice fd,nr_segs,flags",{int p[2];S2(293,p,0);long iov[2]={(long)"abc",3};r=S4(278,D(p[1]),iov,dirty?W(1):1,D(0));if(r>0)r=r*10+S3(0,p[0],buf,3);S1(3,p[0]);S1(3,p[1]);});
+ P("vmsplice fd,flags",{int p[2];S2(293,p,0);long iov[2]={(long)"abc",3};r=S4(278,D(p[1]),iov,1,D(0));if(r>0)r=r*10+S3(0,p[0],buf,3);S1(3,p[0]);S1(3,p[1]);});
  P("dup3 flags",{long g=S3(292,fd,50,D(0x80000));r=g>=0?S2(72,50,1):g;S1(3,50);});
  P("pipe2 flags",{int p[2];r=S2(293,p,D(0x80000));if(!r){r=S2(72,p[0],1);S1(3,p[0]);S1(3,p[1]);}});
  P("close_range flags",{S1(32,fd);r=S3(436,D(100),D(200),D(4));});

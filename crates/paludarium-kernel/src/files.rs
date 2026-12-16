@@ -4,6 +4,7 @@ pub(crate) mod attributes;
 mod generated_names;
 pub(crate) mod splice;
 mod tasks;
+pub(crate) use tasks::namespace_of;
 mod xattrs;
 use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_mmu::AddressSpace;
@@ -31,9 +32,10 @@ pub(crate) struct Descriptor {
     pub(crate) path: Vec<u8>,
     cloexec: bool,
     /// Its open file description came from an open by path, which gives
-    /// it `O_LARGEFILE` ([`status_flags`]); a `dup` or `SCM_RIGHTS` copy
-    /// shares that, as it shares Linux's description.
-    opened: bool,
+    /// it `O_LARGEFILE` ([`status_flags`]), with those of [`OPEN_SHOWN`] it
+    /// had; a `dup` or `SCM_RIGHTS` copy shares that, as it shares Linux's
+    /// description.
+    opened: Option<u32>,
     /// What `getdents64` has returned from it, shared as the position is.
     listed: Arc<Mutex<Listed>>,
     /// The Landlock rights its open file description keeps
@@ -111,7 +113,7 @@ impl Descriptor {
             file,
             path: Vec::new(),
             cloexec,
-            opened: false,
+            opened: None,
             listed: Arc::default(),
             landlock: crate::landlock::FS,
             shown: None,
@@ -1136,7 +1138,7 @@ impl Files {
                 file,
                 path: Vec::new(),
                 cloexec,
-                opened: false,
+                opened: None,
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1162,7 +1164,7 @@ impl Files {
                 file,
                 path,
                 cloexec,
-                opened: true,
+                opened: Some(0),
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1215,7 +1217,7 @@ impl Files {
                 file,
                 path,
                 cloexec,
-                opened: false,
+                opened: None,
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1261,25 +1263,19 @@ impl Files {
     /// The room a copy of this table starts with: enough for its highest
     /// number in use (open, or taken by an unfinished open), counted in
     /// steps of [`Slots::FIRST`], and grown as a table grows ([`Slots`]).
-    /// With `hole` holding the highest, the highest below `hole` counts
-    /// instead, as the copy `close_range` closes them in does not need room
-    /// for them. `EMFILE` when `fs.nr_open` is now too low for that room.
-    fn copy_slots(&self, hole: Option<std::ops::RangeInclusive<u32>>) -> Result<u32, Errno> {
+    /// The numbers `range` closes do not count, as the copy `close_range`
+    /// makes leaves them behind. `EMFILE` when `fs.nr_open` is now too low
+    /// for that room.
+    fn copy_slots(&self, range: Option<&CloseRange>) -> Result<u32, Errno> {
         let fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let highest = |below: u32| {
-            fds.keys()
-                .chain(reserved.iter())
-                .copied()
-                .filter(|&n| n < below)
-                .max()
-        };
-        let mut last = highest(u32::MAX);
-        if let (Some(at), Some(hole)) = (last, &hole)
-            && hole.contains(&at)
-        {
-            last = highest(*hole.start());
-        }
+        let last = fds
+            .iter()
+            .map(|(&n, d)| (n, d.cloexec))
+            .chain(reserved.iter().map(|&n| (n, false)))
+            .filter(|&(n, cloexec)| range.is_none_or(|r| !r.selects(n, cloexec)))
+            .map(|(n, _)| n)
+            .max();
         let Some(last) = last else {
             return Ok(Slots::FIRST);
         };
@@ -1336,7 +1332,7 @@ impl Files {
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
-                        opened: false,
+                        opened: None,
                         listed: Arc::default(),
                         landlock: crate::landlock::FS,
                     },
@@ -1790,7 +1786,7 @@ impl Files {
         const AT_FDCWD: u64 = -100i64 as u64;
         const FLAGS: u32 = 0o1 | 0o100 | 0o200 | 0o400000;
         let path = paludarium_vfs::normalize_path(&self.path(AT_FDCWD, b"core".to_vec())?)?;
-        if crate::permissions::delete(self, creds, AT_FDCWD, b"core").is_ok() {
+        if crate::permissions::delete(self, creds, AT_FDCWD, b"core", false).is_ok() {
             let _ = self.fs().unlink(&path, false);
         }
         let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS)?;
@@ -1804,6 +1800,17 @@ impl Files {
     /// (`CLONE_FS`), as Linux's `fs_struct` counts its users.
     pub(crate) fn shares_fs(&self) -> bool {
         Arc::strong_count(&self.cwd) > 1
+    }
+    /// Whether the root is not the mount namespace's, as Linux's
+    /// `current_chrooted` finds it.
+    pub(crate) fn chrooted(&self) -> bool {
+        let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.root.is_some()
+            || self
+                .root
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
     }
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
@@ -1823,20 +1830,20 @@ impl Files {
     /// one (for `unshare(CLONE_FILES)`, `CLOSE_RANGE_UNSHARE` and exec): of a
     /// table no other task shares, the same table, with its record locks, as
     /// Linux copies only a shared one. With `share_fs` the working directory
-    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, past
-    /// `hole` (`close_range`'s numbers), and is `EMFILE` when `fs.nr_open`
+    /// stays shared. A copy has room as [`Self::copy_slots`] gives it, less
+    /// the numbers `range` closes, and is `EMFILE` when `fs.nr_open`
     /// no longer lets a table hold the numbers in use.
     pub(crate) fn unshared(
         &self,
         share_fs: bool,
-        hole: Option<std::ops::RangeInclusive<u32>>,
+        range: Option<&CloseRange>,
     ) -> Result<Self, Errno> {
         if Arc::strong_count(&self.fds) == 1 {
             let mut copy = self.cloned(Some(self.slots.load(Ordering::SeqCst)), share_fs);
             copy.table = Arc::clone(&self.table);
             return Ok(copy);
         }
-        let slots = self.copy_slots(hole)?;
+        let slots = self.copy_slots(range)?;
         Ok(self.cloned(Some(slots), share_fs))
     }
     /// The table and file-system state of a new task: these, with
@@ -3605,10 +3612,11 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // filesystem, whatever the permission walk found.
     if c.process.credentials.landlock != Default::default()
         && one_mount
-        && let (Some((old_path, Some(_))), Some((new_path, None))) =
+        && let (Some((old_path, Some(old_stat))), Some((new_path, None))) =
             (landlock_named(c, &old), landlock_named(c, &new))
     {
-        crate::landlock::refer(c, &old_path, &new_path, false, 0)?;
+        let link = crate::landlock::Move::Link;
+        crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
     if let Some(source) = &source
@@ -4135,7 +4143,9 @@ fn offset_argument(c: &Context<'_>, at: u64) -> Result<Option<u64>, Errno> {
 /// Copies up to `count` bytes from `input` at `from` to `output` at `to`, in
 /// pieces, stopping early at the input's end or a short write. An error
 /// after some bytes are copied ends the copy with their count, as Linux
-/// reports it on the next call.
+/// reports it on the next call. The pieces show only where `F_SEAL_GROW`
+/// refuses one: they are then Linux's, the 16 pages of the input that the
+/// pipe inside `splice_direct_to_actor` holds.
 fn copy_bytes(
     input: &Arc<dyn FileHandle>,
     from: u64,
@@ -4144,9 +4154,13 @@ fn copy_bytes(
     count: u64,
 ) -> Result<u64, Errno> {
     let mut piece = buffer(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20))?;
+    let pipefuls = crate::memfd::growth_sealed(output);
     let mut done = 0;
     while done < count {
-        let want = usize::try_from(count - done).map_or(piece.len(), |n| n.min(piece.len()));
+        let mut want = usize::try_from(count - done).map_or(piece.len(), |n| n.min(piece.len()));
+        if pipefuls {
+            want = want.min(16 * 4096 - ((from + done) % 4096) as usize);
+        }
         let copied = read_at(input, from + done, &mut piece[..want])
             .and_then(|read| Ok((read, write_at(output, to + done, &piece[..read], None)?)));
         let (read, written) = match copied {
@@ -4284,32 +4298,59 @@ pub(crate) fn punch_hole(
     crate::permissions::remove_set_ids(credentials, &**file);
     Ok(())
 }
-/// `close_range(first, last, flags)`, as Linux's ksys_close_range: the
-/// arguments are `unsigned int`s, numbers with no open descriptor are skipped,
-/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, and `CLOSE_RANGE_UNSHARE`
-/// first gives this thread its own copy of a shared table.
+/// The descriptors a `close_range` acts on.
+pub(crate) struct CloseRange {
+    numbers: std::ops::RangeInclusive<u32>,
+    /// `CLOSE_RANGE_EXCEPT`: those outside `numbers` instead.
+    except: bool,
+    /// `CLOSE_RANGE_CLOEXEC_ONLY`: of them, only the close-on-exec ones.
+    cloexec_only: bool,
+}
+impl CloseRange {
+    /// Whether the descriptor `n`, close-on-exec or not, is one of them.
+    fn selects(&self, n: u32, cloexec: bool) -> bool {
+        self.numbers.contains(&n) != self.except && (cloexec || !self.cloexec_only)
+    }
+}
+/// `close_range(first, last, flags)`, as Linux master's: the arguments are
+/// `unsigned int`s, numbers with no open descriptor are skipped,
+/// `CLOSE_RANGE_CLOEXEC` marks instead of closing, `CLOSE_RANGE_EXCEPT` and
+/// `CLOSE_RANGE_CLOEXEC_ONLY` choose others ([`CloseRange`]), and
+/// `CLOSE_RANGE_UNSHARE` first gives this thread its own copy of a shared
+/// table.
 fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CLOSE_RANGE_UNSHARE: u32 = 2;
     const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    const CLOSE_RANGE_EXCEPT: u32 = 8;
+    const CLOSE_RANGE_CLOEXEC_ONLY: u32 = 16;
+    const FLAGS: u32 =
+        CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY;
     let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
-    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+    // To set the flag and to close by it are two different calls.
+    let both = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY;
+    if flags & !FLAGS != 0 || flags & both == both || first > last {
         return Err(Errno::EINVAL);
     }
-    // A copy needs no room for the numbers it closes (`punch_hole`), but
-    // keeps all for `CLOSE_RANGE_CLOEXEC`.
+    let range = CloseRange {
+        numbers: first..=last,
+        except: flags & CLOSE_RANGE_EXCEPT != 0,
+        cloexec_only: flags & CLOSE_RANGE_CLOEXEC_ONLY != 0,
+    };
+    // A copy needs no room for the numbers it closes, but keeps all for
+    // `CLOSE_RANGE_CLOEXEC`.
     if flags & CLOSE_RANGE_UNSHARE != 0 {
-        let hole = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(first..=last);
-        *c.files = c.files.unshared(true, hole)?;
+        let closes = (flags & CLOSE_RANGE_CLOEXEC == 0).then_some(&range);
+        *c.files = c.files.unshared(true, closes)?;
     }
     let mut fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        for descriptor in fds.range_mut(first..=last).map(|(_, d)| d) {
-            descriptor.cloexec = true;
+        for (&n, descriptor) in fds.iter_mut() {
+            descriptor.cloexec |= range.selects(n, false);
         }
         return Ok(0);
     }
     let closed = fds
-        .extract_if(first..=last, |_, _| true)
+        .extract_if(.., |&n, d| range.selects(n, d.cloexec))
         .collect::<Vec<_>>();
     // The closed files are released only after the table is unlocked.
     drop(fds);
@@ -4403,13 +4444,14 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // `rw_verify_area` of the input, after `generic_copy_file_checks`.
     access_permission(c, &input.file)?;
-    // Shortened to the input's end, then to what RLIMIT_FSIZE allows.
+    // Shortened to the input's end, then to what RLIMIT_FSIZE allows, which
+    // is asked only if there is something to copy.
     let mut count = if (from as i64) >= 0 && from >= source.size {
         0
     } else {
         a[4].min(source.size.wrapping_sub(from))
     };
-    if (to as i64) >= 0 {
+    if count > 0 && (to as i64) >= 0 {
         count = count.min(size_room(c, to)?);
     }
     if same_mount
@@ -4956,8 +4998,9 @@ fn read_whole(
 /// page's worth as Linux master does (76e1b20670b5, a fix for stable), and
 /// counts a second when the copy stops within it; one that appends, by
 /// `O_APPEND` (but for `RWF_NOAPPEND` among `flags`) or `RWF_APPEND`,
-/// starts at the end. Any other file's write is `EFAULT` when a byte of
-/// `segments` cannot be read.
+/// starts at the end. The seals of a memfd refuse a write before its copy
+/// faults, though after that first fault in. Any other file's write is
+/// `EFAULT` when a byte of `segments` cannot be read.
 fn written_from(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -4989,23 +5032,24 @@ fn written_from(
                 break;
             }
         }
-        if readable < len {
+        let appends =
+            flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+        let start = if appends {
+            None
+        } else {
+            at.or_else(|| file.seek(0, 1).ok())
+        }
+        .unwrap_or(stat.size);
+        if readable > 0 || start <= stat.size {
+            take = crate::memfd::admitted(file, start, len)?;
+        }
+        if readable < take {
             let error = faulted(c);
             if readable == 0 {
                 return Err(error);
             }
             // Past the end: the fault in before the copy stopped there too.
-            let appends = flags & RWF_APPEND != 0
-                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-            let start = if appends {
-                None
-            } else {
-                at.or_else(|| file.seek(0, 1).ok())
-            };
-            if let Some(start) = start
-                && start > stat.size
-                && readable < (4096 - start % 4096) as usize
-            {
+            if start > stat.size && readable < (4096 - start % 4096) as usize {
                 let _ = faulted(c);
             }
             take = readable;
@@ -7194,7 +7238,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         file,
                         path: Vec::new(),
                         cloexec,
-                        opened: false,
+                        opened: None,
                         listed: Arc::default(),
                         landlock: crate::landlock::FS,
                     },
@@ -7547,7 +7591,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     }
                 }
                 4 => {
-                    let direct = direct_io(&*d.file, &d.path, d.opened);
+                    let direct = direct_io(&*d.file, &d.path, d.opened.is_some());
                     crate::fasync::set_flags(c, &d.file, a[0], a[2] as u32, direct).map(|()| 0)
                 }
                 // F_NOTIFY: dnotify.
@@ -7913,6 +7957,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 return renamed;
             }
+            // Neither last name is followed, with a trailing slash either:
+            // what the slash refuses is in `permissions::rename`.
+            let itself = |p: Vec<u8>, raw: &[u8]| match crate::permissions::trimmed(&p) {
+                [] => p,
+                _ if !crate::permissions::last_is_name(raw) => p,
+                name => name.to_vec(),
+            };
+            let (old, new) = (itself(old, &old_raw), itself(new, &new_raw));
             crate::bpf_fs::lookup(c, &old)?;
             crate::bpf_fs::lookup(c, &new)?;
             crate::permissions::rename(
@@ -7936,12 +7988,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // as the flags ask, on one filesystem.
             if c.process.credentials.landlock != Default::default()
                 && device(c, &old) == device(c, &new)
-                && let (Some((old_path, Some(_))), Some((new_path, new_stat))) =
+                && let (Some((old_path, Some(old_stat))), Some((new_path, new_stat))) =
                     (landlock_named(c, &old), landlock_named(c, &new))
                 && (flags & 1 == 0 || new_stat.is_none())
                 && (flags & 2 == 0 || new_stat.is_some())
             {
-                crate::landlock::refer(c, &old_path, &new_path, true, flags)?;
+                let how = crate::landlock::Move::renaming(flags);
+                let new = (&new_path[..], new_stat.as_ref());
+                crate::landlock::moved(c, how, (&old_path, &old_stat), new)?;
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
@@ -8042,14 +8096,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 } else {
                     crate::landlock::REMOVE_FILE
                 };
-                return crate::mqueue::unlink_mounted(c, name, dir, || {
+                return crate::mqueue::unlink_mounted(c, name, dir, raw.ends_with(b"/"), || {
                     landlock_name(c, &p, request)
                 });
             }
             if let Some(error) = generated_names::remove(c, &raw, &p, dir) {
                 return Err(error);
             }
-            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw)?;
+            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw, dir)?;
             crate::permissions::removable_name(c.files, at_dir, &raw, dir)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_some()) {
                 let request = if dir {
@@ -8230,15 +8284,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         306 => io_descriptor(c, a[0]).map(|_| 0),
         // readahead(fd, offset, count), as Linux's `ksys_readahead`: a
         // descriptor open for reading (EBADF), of a regular file or a block
-        // device (EINVAL), and a count that is not negative as a `loff_t`
-        // (`generic_fadvise`'s EINVAL). There is no cache to fill.
+        // device (EINVAL), and an offset and a count that are not negative as
+        // a `loff_t` (`generic_fadvise`'s EINVAL). There is no cache to fill.
         187 => {
             let file = io_descriptor(c, a[0])?;
             if file.flags() & 3 == 1 {
                 return Err(Errno::EBADF);
             }
             let kind = file.stat()?.mode & 0o170000;
-            if kind != 0o100000 && kind != 0o060000 || (a[2] as i64) < 0 {
+            if kind != 0o100000 && kind != 0o060000 || (a[1] as i64) < 0 || (a[2] as i64) < 0 {
                 return Err(Errno::EINVAL);
             }
             Ok(0)
@@ -8320,14 +8374,14 @@ fn truncate_to(
 /// `vfs_fadvise`.
 pub(crate) fn fadvise(
     file: &Arc<dyn FileHandle>,
-    _offset: u64,
+    offset: u64,
     len: u64,
     advice: u64,
 ) -> Result<u64, Errno> {
     if file.stat()?.mode & 0o170000 == 0o010000 {
         return Err(Errno(29)); // ESPIPE
     }
-    if (len as i64) < 0 || advice > 5 {
+    if (len as i64) < 0 || (offset as i64) < 0 || advice > 5 {
         return Err(Errno::EINVAL);
     }
     Ok(0)
@@ -8835,7 +8889,7 @@ impl StatusFlags {
 /// `O_NOCTTY` and `O_TRUNC` (`do_dentry_open`), and `O_LARGEFILE` for a
 /// description opened by a path ([`Descriptor`]'s `opened`) or a memfd,
 /// which x86-64's `force_o_largefile` adds; an `O_PATH` file keeps only
-/// `O_DIRECTORY`, `O_NOFOLLOW` and `O_PATH`. Pipes, sockets, the kernel's
+/// `O_DIRECTORY`, `O_NOFOLLOW`, `O_EMPTYPATH` and `O_PATH`. Pipes, sockets, the kernel's
 /// own files and the host's standard streams, made with no open by path,
 /// have no `O_LARGEFILE`.
 fn status_flags(d: &Descriptor) -> u32 {
@@ -8844,12 +8898,12 @@ fn status_flags(d: &Descriptor) -> u32 {
     const O_NOFOLLOW: u32 = 0o400000;
     const O_CLOEXEC: u32 = 0o2000000;
     const OPEN_ONLY: u32 = 0o100 | 0o200 | 0o400 | 0o1000 | O_CLOEXEC;
-    let flags = d.file.flags();
+    let flags = d.file.flags() | d.opened.unwrap_or(0);
     if flags & O_PATH != 0 {
-        return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH);
+        return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_EMPTYPATH);
     }
     let any = d.file.as_any();
-    let opened = d.opened || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
+    let opened = d.opened.is_some() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
     // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`: `pidfs_alloc_file`
     // sets it again after `do_dentry_open` drops the flags of the open.
     // One opened by `open_by_handle_at` keeps `O_CLOEXEC` too, as
@@ -9198,7 +9252,7 @@ mod files_tests {
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
-            opened: true,
+            opened: Some(0),
             listed: Arc::default(),
             landlock: crate::landlock::FS,
         }
@@ -9262,9 +9316,26 @@ mod files_tests {
         // `close_range`'s copy needs none for the numbers it closes.
         f.nr_open.store(64, Ordering::SeqCst);
         let shared = f.for_clone(true, true).unwrap();
-        assert!(shared.unshared(true, Some(100..=300)).is_ok());
-        assert!(shared.unshared(true, Some(201..=300)).is_err());
-        assert!(shared.unshared(true, Some(240..=249)).is_err());
+        let copies = |numbers, except, cloexec_only| {
+            let range = CloseRange {
+                numbers,
+                except,
+                cloexec_only,
+            };
+            shared.unshared(true, Some(&range)).is_ok()
+        };
+        assert!(copies(100..=300, false, false));
+        assert!(!copies(201..=300, false, false));
+        assert!(!copies(240..=249, false, false));
+        // Nor for those outside the range it keeps, unless they stay for not
+        // being close-on-exec.
+        assert!(copies(0..=99, true, false));
+        assert!(!copies(0..=200, true, false));
+        assert!(!copies(0..=99, true, true));
+        for n in [200, 250] {
+            f.fds.lock().unwrap().get_mut(&n).unwrap().cloexec = true;
+        }
+        assert!(copies(0..=99, true, true));
     }
     #[test]
     fn a_table_keeps_its_number_where_it_stays_the_same_table() {
@@ -9400,6 +9471,17 @@ fn path_flags(flags: u32) -> u32 {
     }
     flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC)
 }
+/// `O_EMPTYPATH`, which takes an empty path for the file `openat`'s
+/// descriptor holds itself (Linux's 31cf44efa6df, after 7.0).
+const O_EMPTYPATH: u32 = 1 << 26;
+/// `OPENAT2_REGULAR`, a flag of `openat2` alone (8b82cacad92e): it is in the
+/// upper half, which the `int` of the others cannot have. [`open_how`] gives
+/// it among the `RESOLVE_*` flags, none of which has its bit.
+const OPENAT2_REGULAR: u64 = 1 << 32;
+const EFTYPE: Errno = Errno(134);
+/// The flags of an open by path that stay in its `f_flags` and that only its
+/// path's walk reads, so that the open file may not have kept them.
+const OPEN_SHOWN: u32 = O_EMPTYPATH | 0o400000; // O_NOFOLLOW
 /// `open`, `creat` and `openat` of `raw` from `dir`, and `openat2` with its
 /// `RESOLVE_*` flags `resolve` ([`resolve_scoped`]).
 pub(crate) fn open_at(
@@ -9426,6 +9508,13 @@ pub(crate) fn open_with(
     resolve: u64,
     reserve: bool,
 ) -> Result<(Option<u32>, Descriptor), Errno> {
+    let asked = flags as u32;
+    let flags = flags & !u64::from(O_EMPTYPATH);
+    if raw.is_empty() && asked & O_EMPTYPATH != 0 {
+        return open_empty(c, dir, asked, mode, resolve, reserve);
+    }
+    let regular = resolve & OPENAT2_REGULAR != 0;
+    let resolve = resolve & !OPENAT2_REGULAR;
     if resolve == 0
         && !raw.is_empty()
         && let Some(end) = c.files.gone_end(dir, &raw)?
@@ -9438,9 +9527,12 @@ pub(crate) fn open_with(
             let fd = reserve
                 .then(|| c.files.reserve(c.group.nofile()))
                 .transpose()?;
-            return match opened
-                .and_then(|file| Ok((file, landlock_after_open(c, &end.path, flags)?)))
-            {
+            return match opened.and_then(|file| {
+                if regular && file.stat()?.mode & 0o170000 != 0o100000 {
+                    return Err(EFTYPE);
+                }
+                Ok((file, landlock_after_open(c, &end.path, flags)?))
+            }) {
                 Ok((file, landlock)) => Ok((
                     fd,
                     Descriptor {
@@ -9451,7 +9543,7 @@ pub(crate) fn open_with(
                         file,
                         path: end.path,
                         cloexec: flags & 0x80000 != 0,
-                        opened: true,
+                        opened: Some(asked & OPEN_SHOWN),
                         listed: Arc::default(),
                         landlock,
                     },
@@ -9509,6 +9601,13 @@ pub(crate) fn open_with(
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| made.map_or(Ok(()), Err))
         .and_then(|()| create_in_sticky(c, &p, flags))
+        .and_then(|()| {
+            if regular {
+                only_regular(c, dir, &raw, &p, flags)
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
     {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
@@ -9567,7 +9666,7 @@ pub(crate) fn open_with(
                     file,
                     path,
                     cloexec,
-                    opened: true,
+                    opened: Some(asked & OPEN_SHOWN),
                     listed: Arc::default(),
                     landlock,
                 },
@@ -9579,6 +9678,65 @@ pub(crate) fn open_with(
             }
             Err(error)
         }
+    }
+}
+/// An open of an empty path with `O_EMPTYPATH`: of the file the descriptor
+/// `dir` holds itself, or of the working directory, as since Linux's
+/// 31cf44efa6df (`LOOKUP_EMPTY`). The walk has no name to look up, so what
+/// the `RESOLVE_*` flags refuse is not there, and neither root nor `/proc`
+/// matters: the file opens again as its link in `/proc/self/fd` opens it.
+fn open_empty(
+    c: &mut Context<'_>,
+    dir: u64,
+    asked: u32,
+    mode: u32,
+    resolve: u64,
+    reserve: bool,
+) -> Result<(Option<u32>, Descriptor), Errno> {
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const O_NOFOLLOW: u32 = 0o400000;
+    let cwd = dir as i32 == -100;
+    let raw = if cwd {
+        b".".to_vec()
+    } else {
+        c.files.descriptor(dir)?;
+        format!("/proc/self/fd/{}", dir as u32).into_bytes()
+    };
+    // The link is this call's way to the file, not a link the caller named.
+    let flags = u64::from(asked & !(O_NOFOLLOW | O_EMPTYPATH));
+    let resolve = resolve & OPENAT2_REGULAR;
+    // The kernel's own `/proc`, whatever the caller's root holds there.
+    let mut rooted = None;
+    if !cwd && c.files.root() != b"/" {
+        let machine = c.files.cloned(None, false);
+        machine.enter_root();
+        rooted = Some(std::mem::replace(&mut *c.files, machine));
+    }
+    let opened = open_with(c, AT_FDCWD, raw, flags, mode, resolve, reserve);
+    if let Some(files) = rooted {
+        *c.files = files;
+    }
+    let (fd, mut opened) = opened?;
+    opened.opened = Some(asked & OPEN_SHOWN);
+    Ok((fd, opened))
+}
+/// `OPENAT2_REGULAR`: `do_open` refuses a file that is not a regular one
+/// (`EFTYPE`) before it asks for any permission of the file, and so before
+/// its open has an effect. The walk to it comes first, and what `O_CREAT`
+/// finds: `EEXIST` with `O_EXCL`, and `EISDIR`.
+fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> Result<(), Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        return Ok(());
+    }
+    let follow = flags & O_NOFOLLOW == 0;
+    crate::permissions::search(c.files, &c.process.credentials, dir, raw, follow)?;
+    match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
+        Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
+        Ok(kind) if kind != 0o100000 => Err(EFTYPE),
+        _ => Ok(()),
     }
 }
 /// `do_open`'s check of an `O_CREAT` open of a file that is there already
@@ -9720,7 +9878,7 @@ pub(crate) fn copy_struct(
 /// version) and `build_open_flags` checks it: unlike `openat`, an unknown
 /// flag, a mode without `O_CREAT` or `O_TMPFILE` or with more than the
 /// permission bits, and `O_PATH` with other flags than `O_DIRECTORY`,
-/// `O_NOFOLLOW` and `O_CLOEXEC` are all `EINVAL`.
+/// `O_NOFOLLOW`, `O_EMPTYPATH` and `O_CLOEXEC` are all `EINVAL`.
 fn openat2(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const OPEN_HOW_SIZE_VER0: u64 = 24;
     let how = copy_struct(c, a[2], a[3], OPEN_HOW_SIZE_VER0)?;
@@ -9746,10 +9904,12 @@ pub(crate) fn open_how(
     const O_PATH: u64 = 0o10000000;
     const O_TMPFILE: u64 = 0o20000000;
     // Linux's `VALID_OPEN_FLAGS`: the access mode and every flag from
-    // `O_CREAT` to `__O_TMPFILE`.
-    const VALID_OPEN_FLAGS: u64 = 0o37777703;
+    // `O_CREAT` to `__O_TMPFILE`, and `O_EMPTYPATH`.
+    const VALID_OPEN_FLAGS: u64 = 0o37777703 | O_EMPTYPATH as u64;
     const VALID_RESOLVE_FLAGS: u64 = 0x3f;
-    let mut flags = flags;
+    const O_PATH_FLAGS: u64 = O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC | O_EMPTYPATH as u64;
+    let regular = flags & OPENAT2_REGULAR;
+    let mut flags = flags & !OPENAT2_REGULAR;
     if flags & !O_CLOEXEC & !VALID_OPEN_FLAGS != 0 || resolve & !VALID_RESOLVE_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
@@ -9769,7 +9929,10 @@ pub(crate) fn open_how(
     if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0) {
         return Err(Errno::EINVAL);
     }
-    if flags & O_PATH != 0 && flags & !(O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC) != 0 {
+    // No file is both, and `O_PATH` takes few other flags.
+    if regular != 0 && flags & (O_DIRECTORY | O_PATH) != 0
+        || flags & O_PATH != 0 && flags & !O_PATH_FLAGS != 0
+    {
         return Err(Errno::EINVAL);
     }
     // `RESOLVE_CACHED` would only look in the dentry cache, so an open that
@@ -9787,7 +9950,7 @@ pub(crate) fn open_how(
     } else {
         string(c, at)?
     };
-    Ok((flags, resolve & !RESOLVE_CACHED, raw))
+    Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
 }
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
@@ -10102,10 +10265,9 @@ fn open_path(
         const O_DIRECTORY: u32 = 0o200000;
         match entry {
             crate::devices::Entry::Pts if flags & 3 != 0 => return Err(Errno::EISDIR),
-            crate::devices::Entry::Pts => Arc::new(crate::proc::OwnDirectory::opened(
-                flags,
-                crate::pty::directory_stat(),
-            )),
+            crate::devices::Entry::Pts => Arc::new(
+                crate::proc::OwnDirectory::opened(flags, crate::pty::directory_stat()).of_devices(),
+            ),
             crate::devices::Entry::Slave(None) => return Err(Errno::ENOENT),
             crate::devices::Entry::Mqueue => crate::mqueue::MountedRoot::open(c, flags)?,
             crate::devices::Entry::Queue => {
@@ -10151,6 +10313,7 @@ fn open_path(
                 let nodes = Arc::clone(&c.files.dev_nodes);
                 Arc::new(
                     crate::proc::OwnDirectory::opened(flags, nodes.stat(entry))
+                        .of_devices()
                         .stat_from(Arc::new(move || nodes.stat(entry))),
                 )
             }
@@ -10416,6 +10579,11 @@ fn open_path(
         }
         if let Some(content) = tasks::content(c, &task, path.entry) {
             let file = crate::proc::GeneratedFile::open(content, flags);
+            let file = if path.entry == crate::proc::TaskEntry::Auxv {
+                file.not_seq_opened()
+            } else {
+                file
+            };
             Arc::new(match file_stat {
                 Some(stat) => file.with_stat(stat).with_owner(owner),
                 None => file,
@@ -10685,8 +10853,13 @@ fn reopen_descriptor(
     const ENXIO: Errno = Errno(6);
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP).
+    // `O_PATH` takes it as it is (`do_o_path` asks no `may_open`).
     if d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
-        return Err(Errno(40));
+        return match flags & (O_PATH | 0o200000) {
+            O_PATH => Ok((d.file, d.path)),
+            0 | 0o200000 => Err(Errno(40)),
+            _ => Err(Errno::ENOTDIR),
+        };
     }
     if let Some(memfd) = d
         .file
@@ -10983,7 +11156,7 @@ pub(crate) fn resolved_in(fs: &dyn HostFs, path: &[u8]) -> Option<Vec<u8>> {
 }
 /// [`resolved`] for a call's own lookup of `path`: `None` too for a link on
 /// a `nosymfollow` mount.
-fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
     resolved_with(&*files.fs(), path, false)
 }
 /// [`resolved`] of a file a call has `reached`, or [`looked_up_at`].
@@ -11564,12 +11737,11 @@ fn link_queue(
         crate::permissions::may_link(&c.process.credentials, &old_stat)?;
     }
     // Landlock's check (`hook_path_link`) within the root.
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, None),
-        false,
-        0,
+        crate::landlock::Move::Link,
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), None),
     )?;
     // `vfs_link`'s `may_create` before the root's missing `link`.
     crate::mqueue::may_change_root(c)?;
@@ -11618,15 +11790,18 @@ fn rename_queue(
     if flags & 1 != 0 && there {
         return Err(Errno::EEXIST);
     }
+    // A queue is no directory, which a slash after either name asks for.
+    if old_walk.1.ends_with(b"/") || new_walk.1.ends_with(b"/") {
+        return Err(Errno::ENOTDIR);
+    }
     // Landlock's check (`hook_path_rename`) within the root.
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;
     let new_stat = crate::mqueue::mounted_stat(c, &new_name).ok();
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, new_stat.as_ref()),
-        true,
-        flags,
+        crate::landlock::Move::renaming(flags),
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), new_stat.as_ref()),
     )?;
     if old_name == new_name {
         return Ok(0);
@@ -11653,7 +11828,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
-            opened: true,
+            opened: Some(0),
             listed: Arc::default(),
             landlock: crate::landlock::FS,
         })));
@@ -11670,7 +11845,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         file,
         path: p.to_vec(),
         cloexec: false,
-        opened: true,
+        opened: Some(0),
         listed: Arc::default(),
         landlock: crate::landlock::FS,
     })))
@@ -12426,18 +12601,13 @@ fn known_stat(
     }
 }
 /// The owner of this process's files in `/proc`, as Linux's
-/// `task_dump_owner` gives them: its effective user and group, or root's
-/// once it is not dumpable.
+/// `task_dump_owner` gives them: its effective user and group, or once it is
+/// not dumpable, root's of the user namespace its program runs in
+/// ([`tasks::dump_root`]).
 fn own_owner(c: &Context<'_>) -> (u32, u32) {
-    let dumpable = c
-        .processes
-        .view(c.process.pid)
-        .is_none_or(|view| view.dumpable.user());
-    let creds = &c.process.credentials;
-    if dumpable {
-        (creds.euid, creds.egid)
-    } else {
-        (0, 0)
+    match c.processes.view(c.process.pid) {
+        Some(view) if !view.dumpable.user() => tasks::dump_root(&view.exec_user),
+        _ => (c.process.credentials.euid, c.process.credentials.egid),
     }
 }
 /// `stat` owned by this process's files' owner ([`own_owner`]).
@@ -12726,6 +12896,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
+        out.extend(lines);
+    } else if let Some(lines) = crate::perf::fdinfo(&d.file) {
         out.extend(lines);
     }
     out

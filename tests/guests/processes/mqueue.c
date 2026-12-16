@@ -870,6 +870,54 @@ static int notify_case(void) {
     return 0;
 }
 
+/* A child that shares this process's descriptors (CLONE_FILES) and
+   registers `event` on queue `q`; the child's ID, once it is gone. */
+static pid_t shared_registration(long q, const struct sigevent *event) {
+    fflush(stdout);
+    pid_t pid = (pid_t)syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) syscall(SYS_exit_group, q_notify(q, event) == 0 ? 0 : 1);
+    say("child: status=%d", wait_child(pid));
+    return pid;
+}
+/* A registration goes as its process closes the queue, so one of a process
+   that shared its descriptors, and closed none as it ended, stays: the
+   queue shows the process's ID, and no one else may register, until a
+   message. */
+static int shared_files_case(void) {
+    if (isolate()) return 10;
+    struct mq_attr four = {.mq_maxmsg = 4, .mq_msgsize = 8};
+    long q = q_open("s", O_RDWR | O_CREAT, 0600, &four);
+    if (q < 0) return 11;
+    struct sigevent by_signal = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
+    pid_t pid = shared_registration(q, &by_signal);
+    show_line("signal-left", q, pid);
+    long busy = q_notify(q, &by_signal);
+    say("signal: busy=%ld unregister=%ld", busy, q_notify(q, NULL));
+    show_line("signal-still", q, pid);
+    /* Another's close of the queue leaves it too. */
+    close(dup((int)q));
+    show_line("signal-closed", q, pid);
+    /* The signal goes to no one. */
+    say("signal: send=%ld", q_send(q, "gone", 4, 0, NULL));
+    show_line("signal-sent", q, pid);
+    q_receive(q, 8, NULL);
+
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+    char cookie[32];
+    memset(cookie, 's', sizeof cookie);
+    struct sigevent by_cookie = {.sigev_notify = SIGEV_THREAD, .sigev_signo = nl, .sigev_value.sival_ptr = cookie};
+    pid = shared_registration(q, &by_cookie);
+    show_line("cookie-left", q, pid);
+    unsigned char got[64] = {0};
+    say("cookie: none-yet=%ld", TRY(recv(nl, got, sizeof got, MSG_DONTWAIT)));
+    q_send(q, "c", 1, 0, NULL);
+    long n = TRY(recv(nl, got, sizeof got, MSG_DONTWAIT));
+    say("cookie: received=%ld first=%c last=%d", n, got[0], got[31]);
+    show_line("cookie-sent", q, pid);
+    q_unlink("s");
+    return 0;
+}
+
 /* A queue across fork: one open file description, shared. */
 static int fork_case(void) {
     if (isolate()) return 10;
@@ -2136,6 +2184,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mqueue-poll")) return poll_case();
     if (!strcmp(mode, "mqueue-notify")) return notify_case();
     if (!strcmp(mode, "mqueue-fork")) return fork_case();
+    if (!strcmp(mode, "mqueue-shared-files")) return shared_files_case();
     if (!strcmp(mode, "mqueue-sysctl")) return sysctl_case();
     if (!strcmp(mode, "mqueue-accounts")) return accounts_case();
     if (!strcmp(mode, "mqueue-files")) return files_case();

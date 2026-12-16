@@ -734,6 +734,8 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_room => ("mqueue-room", "mqueue", root),
+        // Makes IPC and network namespaces of its own.
+        mqueue_shared_files => ("mqueue-shared-files", "mqueue", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_sysctl => ("mqueue-sysctl", "mqueue", root),
@@ -989,6 +991,8 @@ mod linux {
         processes_io_uring_placement => ("io-uring-placement", "process"),
         processes_io_uring_poll => ("io-uring-poll", "process"),
         processes_io_uring_poll_add => ("io-uring-poll-add", "process"),
+        // Its network namespace needs CAP_SYS_ADMIN.
+        processes_io_uring_poll_retry => ("io-uring-poll-retry", "process", root),
         processes_io_uring_recv_waitall => ("io-uring-recv-waitall", "process"),
         processes_io_uring_restrictions => ("io-uring-restrictions", "process"),
         processes_io_uring_ring_fds => ("io-uring-ring-fds", "process"),
@@ -1125,6 +1129,8 @@ mod linux {
         processes_pid_max => ("pid-max", "process", root),
         // Makes PID namespaces.
         processes_pid_namespace => ("pid-namespace", "process", root),
+        // Makes PID and mount namespaces, and mounts a proc file system.
+        processes_pid_namespace_kept => ("pid-namespace-kept", "process", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_pid_namespaces => ("pid-namespaces", "process", root),
         // Makes PID namespaces.
@@ -1132,6 +1138,8 @@ mod linux {
         processes_pidfd_fdinfo => ("pidfd-fdinfo", "process"),
         processes_pidfd_getfd => ("pidfd-getfd", "process"),
         processes_pidfd_info => ("pidfd-info", "process"),
+        // Makes namespaces, and its checks depend on CAP_SYS_PTRACE.
+        processes_pidfd_namespaces => ("pidfd-namespaces", "process", root),
         processes_pio => ("pio", "process"),
         processes_pipe_async => ("pipe-async", "process"),
         processes_pipe_packets => ("pipe-packets", "process"),
@@ -1211,6 +1219,7 @@ mod linux {
         processes_proc_sched => ("proc-sched", "process", root),
         // Reads root's schedstat as another user.
         processes_proc_schedstat => ("proc-schedstat", "process", root),
+        processes_proc_seek => ("proc-seek", "process"),
         processes_proc_self_link => ("proc-self-link", "process"),
         processes_proc_sizes => ("proc-sizes", "process"),
         processes_proc_stat_counters => ("proc-stat-counters", "process"),
@@ -1365,6 +1374,8 @@ mod linux {
         processes_tmpfs_huge_placement => ("tmpfs-huge-placement", "process"),
         processes_tmpfs_limits => ("tmpfs-limits", "process"),
         processes_traced_rusage => ("traced-rusage", "process"),
+        // Makes files of other users, and removes and renames them as two users.
+        processes_trailing_slash => ("trailing-slash", "process", root),
         processes_tree_namespace => ("tree-namespace", "process"),
         processes_trees => ("trees", "process"),
         processes_uname => ("uname", "process"),

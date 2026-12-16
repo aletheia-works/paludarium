@@ -1,8 +1,8 @@
 //! The `ioctl` requests of a namespace file that Linux's nsfs answers
 //! (`ns_ioctl`): the namespace's owner, parent and type, a user
-//! namespace's owner's ID, and of a mount namespace its ID, what it has
-//! and its neighbours. `NS_GET_ID` and the requests that turn PIDs
-//! between PID namespaces are not here (`ENOTTY`).
+//! namespace's owner's ID, the numbers of a PID namespace's tasks, and of a
+//! mount namespace its ID, what it has and its neighbours. `NS_GET_ID` is
+//! not here (`ENOTTY`).
 use crate::credentials::CAP_SYS_ADMIN;
 use crate::namespaces::{Kind, Namespace, NamespaceFile, mount_table};
 use crate::syscalls::Context;
@@ -18,6 +18,11 @@ const NS_GET_NSTYPE: u32 = 0xb703;
 const NS_GET_OWNER_UID: u32 = 0xb704;
 /// `_IOR(NSIO, 5, __u64)`.
 const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
+/// `_IOR(NSIO, 6, int)` to `_IOR(NSIO, 9, int)`.
+const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
+const NS_GET_TGID_FROM_PIDNS: u32 = 0x8004_b707;
+const NS_GET_PID_IN_PIDNS: u32 = 0x8004_b708;
+const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
 /// `_IOR(NSIO, 10, ...)` to `_IOR(NSIO, 12, ...)` without their sizes, any
 /// of which from the struct's first version's on is taken.
 const NS_MNT_GET_INFO: u32 = 0x8000_b70a;
@@ -43,6 +48,10 @@ pub(crate) fn ioctl(
         NS_GET_PARENT => parent(c, ns).and_then(|found| open(c, found)),
         NS_GET_NSTYPE => Ok(ns.kind.flag()),
         NS_GET_OWNER_UID => owner_uid(c, ns, arg),
+        NS_GET_PID_FROM_PIDNS
+        | NS_GET_TGID_FROM_PIDNS
+        | NS_GET_PID_IN_PIDNS
+        | NS_GET_TGID_IN_PIDNS => number(c, ns, command, arg),
         NS_GET_MNTNS_ID if ns.kind != Kind::Mnt => Err(Errno::EINVAL),
         NS_GET_MNTNS_ID => {
             let id = mount_table(ns, c.files).namespace_id();
@@ -74,9 +83,32 @@ fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
+/// The number that the caller's PID namespace gives the task PID namespace
+/// `ns` numbers `pid`, or, for the `IN_PIDNS` requests, the other way
+/// round; that of its process for the `TGID` ones. `pid` is the argument
+/// itself, an `int`. `ESRCH` for a task that is not there (Linux 7.0's
+/// `ENOTTY` is a slip that 725ecd80688b fixed, as in the CI runners'
+/// kernel) and for one the namespace asked does not number.
+fn number(c: &Context<'_>, ns: &Namespace, request: u32, pid: u64) -> Result<u64, Errno> {
+    if ns.kind != Kind::Pid {
+        return Err(Errno::EINVAL);
+    }
+    const ESRCH: Errno = Errno(3);
+    let own = c.pid_space();
+    let into = matches!(request, NS_GET_PID_IN_PIDNS | NS_GET_TGID_IN_PIDNS);
+    let (from, to) = if into { (&*own, ns) } else { (ns, &*own) };
+    let task = from.task(pid as u32).ok_or(ESRCH)?;
+    let process = c.processes.process_of_task(task).ok_or(ESRCH)?;
+    let leader = matches!(request, NS_GET_TGID_FROM_PIDNS | NS_GET_TGID_IN_PIDNS);
+    match to.number(if leader { process } else { task }) {
+        0 => Err(ESRCH),
+        number => Ok(number.into()),
+    }
+}
+
 /// A close-on-exec descriptor of `namespace` open for reading
 /// (`open_namespace`).
-fn open(c: &mut Context<'_>, namespace: Arc<Namespace>) -> Result<u64, Errno> {
+pub(crate) fn open(c: &mut Context<'_>, namespace: Arc<Namespace>) -> Result<u64, Errno> {
     let file = NamespaceFile::new(namespace, 0);
     c.files
         .install(Arc::new(file), true, c.group.nofile())

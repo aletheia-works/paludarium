@@ -59,6 +59,33 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
 /// the count it took and the position it leaves (Linux's `*ppos`).
 pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
 
+/// The furthest position `generic_file_llseek` gives a file of `/proc`:
+/// its file system keeps the `s_maxbytes` each starts with
+/// (`MAX_NON_LFS`).
+pub(crate) const PROC_LARGEST: u64 = 0x7fff_ffff;
+/// Where an `lseek` takes a file of size 0 that is at `position`, as
+/// Linux's `generic_file_llseek` and `default_llseek` find it: `SEEK_END`
+/// goes from 0, and `SEEK_DATA` and `SEEK_HOLE` are `ENXIO` wherever they
+/// start, a negative offset too, as a file of no bytes has neither. Before
+/// the start or past `largest` is `EINVAL`.
+pub(crate) fn empty_file_seek(
+    position: u64,
+    (offset, whence): (i64, u32),
+    largest: u64,
+) -> Result<u64, Errno> {
+    let base = match whence {
+        0 | 2 => 0,
+        // Where it is, which is not checked.
+        1 if offset == 0 => return Ok(position),
+        1 => position,
+        3 | 4 => return Err(Errno(6)), // ENXIO
+        _ => return Err(Errno::EINVAL),
+    };
+    base.checked_add_signed(offset)
+        .filter(|&target| target <= largest)
+        .ok_or(Errno::EINVAL)
+}
+
 /// Where a reader has got to, as Linux's `struct seq_file` keeps it.
 struct State {
     /// The bytes gathered but not yet read (`buf`, `count`).
@@ -94,6 +121,9 @@ pub(crate) struct SeqFile {
     /// so that a `pwrite` is `ESPIPE`; `cmdline` and `environ` have read
     /// operations of their own instead ([`Self::not_seq_opened`]).
     seq_opened: bool,
+    /// The furthest an `lseek` goes in one not so opened
+    /// ([`empty_file_seek`]).
+    largest: u64,
     /// What `fstat` shows but the owner.
     stat: FileStat,
     /// Its inode's owner, for a file of a process's `/proc` directory
@@ -119,6 +149,7 @@ impl SeqFile {
             writer: None,
             unwritable: Errno::EIO,
             seq_opened: true,
+            largest: PROC_LARGEST,
             stat: crate::proc::entry_stat(),
             owner: None,
             state: Mutex::new(State {
@@ -163,10 +194,18 @@ impl SeqFile {
     }
     /// The same, for a file Linux does not open with `seq_open`, whose
     /// `pwrite` checks its access mode and write operation as a `write`
-    /// does.
+    /// does, and whose `lseek` is `generic_file_llseek`.
     pub(crate) fn not_seq_opened(self) -> Self {
         Self {
             seq_opened: false,
+            ..self
+        }
+    }
+    /// The same, whose `lseek` is `default_llseek`, which goes to any
+    /// position, as `oom_score_adj`'s is.
+    pub(crate) fn seeking_anywhere(self) -> Self {
+        Self {
+            largest: i64::MAX.unsigned_abs(),
             ..self
         }
     }
@@ -264,6 +303,11 @@ impl FileHandle for SeqFile {
         if std::mem::take(&mut state.moved)
             && let Err(e) = self.walk_to(state, state.position)
         {
+            // One with a read operation of its own stays where it is.
+            if !self.seq_opened {
+                state.moved = true;
+                return Err(e);
+            }
             self.walk_to(state, 0)?;
             state.position = 0;
             return Err(e);
@@ -319,19 +363,44 @@ impl FileHandle for SeqFile {
     }
     /// `ESPIPE`, whatever the access mode, as `seq_open` clears the file's
     /// `FMODE_PWRITE`, which `pwrite64` checks before anything else; one not
-    /// so opened writes through its position (`ENODEV`).
-    fn write_at(&self, _: u64, _: &[u8]) -> Result<usize, Errno> {
-        Err(if self.seq_opened {
-            Errno::ESPIPE
-        } else {
-            Errno::ENODEV
-        })
+    /// so opened writes through its position (`ENODEV`), or, where no
+    /// `lseek` goes, from there.
+    fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
+        if self.seq_opened {
+            return Err(Errno::ESPIPE);
+        }
+        if offset <= self.largest {
+            return Err(Errno::ENODEV);
+        }
+        if !self.writable {
+            return Err(Errno::EBADF);
+        }
+        let writer = self.writer.as_ref().ok_or(self.unwritable)?;
+        writer(b, offset).map(|(count, _)| count)
+    }
+    /// Through its position (`ENODEV`), or nothing from where no `lseek`
+    /// goes.
+    fn read_at(&self, offset: u64, _: &mut [u8]) -> Result<usize, Errno> {
+        if !self.seq_opened && offset > self.largest {
+            return Ok(0);
+        }
+        Err(Errno::ENODEV)
     }
     /// As Linux's `seq_lseek`: from the start or the current position,
     /// never the end, which it does not know. A walk that a record fails
-    /// leaves it at the start.
+    /// leaves it at the start. One not opened with `seq_open` goes as a
+    /// file of size 0 does ([`empty_file_seek`]), and makes nothing until
+    /// it is read.
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.seq_opened {
+            let target = empty_file_seek(state.position, (offset, whence), self.largest)?;
+            if target != state.position {
+                state.position = target;
+                state.moved = true;
+            }
+            return Ok(target);
+        }
         let base = match whence {
             0 => 0,
             1 => state.position,

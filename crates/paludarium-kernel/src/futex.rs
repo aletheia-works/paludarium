@@ -541,8 +541,9 @@ fn futex_death(
     }
 }
 
-/// Walks the robust list at `head` of the ending thread `tid`, as Linux's
-/// `exit_robust_list`: anything unreadable ends the walk where it is.
+/// Walks the robust list at `head` of the ending thread its PID namespace
+/// numbers `tid`, as its futexes name it, as Linux's `exit_robust_list`:
+/// anything unreadable ends the walk where it is.
 pub(crate) fn exit_robust_list(futexes: &Futexes, mem: &AddressSpace, tid: u32, head: u64) {
     let Some((mut entry, mut pi)) = robust_entry(mem, head) else {
         return;

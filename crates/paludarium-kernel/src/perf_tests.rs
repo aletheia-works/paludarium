@@ -80,6 +80,56 @@ fn errno(e: Errno) -> u64 {
     e.to_syscall_return()
 }
 
+/// `fdinfo` adds Linux master's lines (`perf_show_fdinfo`, which 7.0 does not
+/// have): the type the event was opened with, its PMU's, which is another for
+/// a clock opened as a software event, and its configurations.
+#[test]
+fn fdinfo_shows_the_pmu_and_the_configurations() {
+    let (mut k, mut t, m) = setup();
+    for (kind, config, pmu) in [(1u32, 9u64, 1), (1, 0, 6), (1, 1, 7), (6, 0, 6), (1, 2, 1)] {
+        let mut attr = [0u8; 144];
+        attr[0..4].copy_from_slice(&kind.to_le_bytes());
+        attr[4..8].copy_from_slice(&144u32.to_le_bytes());
+        attr[8..16].copy_from_slice(&config.to_le_bytes());
+        attr[40..48].copy_from_slice(&EXCLUDE_KERNEL.to_le_bytes());
+        for (at, value) in [(56, 0x11u64), (64, 0x22), (128, 0x33), (136, u64::MAX)] {
+            attr[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write(GuestAddr(ATTR), &attr).unwrap();
+        let fd = syscall(
+            &mut k,
+            &mut t,
+            &m,
+            PERF_EVENT_OPEN,
+            [ATTR, 0, u64::MAX, u64::MAX, 0, 0],
+        );
+        assert!(fd < 100, "{kind} {config}: {fd:#x}");
+        let path = format!("/proc/self/fdinfo/{fd}\0");
+        m.write(GuestAddr(OUT), path.as_bytes()).unwrap();
+        let info = syscall(&mut k, &mut t, &m, 2, [OUT, 0, 0, 0, 0, 0]);
+        let read = syscall(&mut k, &mut t, &m, READ, [info, OUT, 0x400, 0, 0, 0]);
+        let mut text = vec![0; read as usize];
+        m.read(GuestAddr(OUT), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let added: Vec<&str> = text.lines().skip(4).collect();
+        assert_eq!(
+            added,
+            [
+                format!("perf_event_attr.type:\t{kind}"),
+                format!("pmu_type:\t{pmu}"),
+                format!("perf_event_attr.config:\t{config:#x}"),
+                "perf_event_attr.config1:\t0x11".to_owned(),
+                "perf_event_attr.config2:\t0x22".to_owned(),
+                "perf_event_attr.config3:\t0x33".to_owned(),
+                "perf_event_attr.config4:\t0xffffffffffffffff".to_owned(),
+            ]
+        );
+        for fd in [info, fd] {
+            assert_eq!(syscall(&mut k, &mut t, &m, CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+}
+
 /// A software event of `config` with `read_format`, `flags` (to which
 /// `exclude_kernel` is added, so that `perf_event_paranoid` 2 takes it) and
 /// `period`, written at `ATTR` with the size of `PERF_ATTR_SIZE_VER0`.

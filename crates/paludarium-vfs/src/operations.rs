@@ -82,7 +82,8 @@ impl HostFs for MemFs {
         if flags & 65536 != 0 && !matches!(n.kind, Kind::Dir(_)) {
             return Err(Errno::ENOTDIR);
         }
-        if matches!(n.kind, Kind::Dir(_)) && (flags & 3 != 0 || flags & 512 != 0) {
+        // To write it, to cut it (`O_TRUNC`) or to create it (`O_CREAT`).
+        if matches!(n.kind, Kind::Dir(_)) && flags & (3 | 512 | 64) != 0 {
             return Err(Errno::EISDIR);
         }
         if flags & 512 != 0 && matches!(n.kind, Kind::File(_)) {

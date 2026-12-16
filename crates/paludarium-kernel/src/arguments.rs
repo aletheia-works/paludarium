@@ -13,12 +13,9 @@
 /// is sign-extended; `u` for an unsigned one (`unsigned int`, `u32`, `uid_t`,
 /// `gid_t`, `dev_t`'s `unsigned`), which is zero-extended; `h` for `umode_t`;
 /// and `l` for a full register (pointers, `long`, `size_t`, `loff_t`).
-/// Arguments past the end are full registers. An `unsigned long` that Linux
-/// itself passes on as an `unsigned` (an iovec count) is `u`: `import_iovec`
-/// takes an `unsigned` on the kernel CI runs. Linux master widened it to
-/// `unsigned long` in 965e5e451146 (2026-11-05), so a count past 32 bits is
-/// `EINVAL` there; these become `l` once the CI kernel has that change (and
-/// `aio`'s vectored `aio_nbytes` is read whole).
+/// Arguments past the end are full registers. An iovec count is one: Linux
+/// 7.0's `import_iovec` takes an `unsigned` and drops the upper half, where
+/// master's takes it whole (965e5e451146).
 fn widths(number: u64) -> &'static [u8] {
     match number {
         // read, write, close, fstat, pread64, pwrite64, dup, fsync,
@@ -157,15 +154,10 @@ fn widths(number: u64) -> &'static [u8] {
         276 => b"iilu",
         // sync_file_range: fd, flags
         277 => b"illu",
-        // vmsplice: fd, nr_segs, flags
-        278 => b"iluu",
-        // readv, writev, preadv, pwritev: vlen. Linux declares it unsigned
-        // long but hands it to import_iovec, whose nr_segs is unsigned
-        // before 965e5e451146 (see widths).
-        19 | 20 | 295 | 296 => b"llu",
-        // process_vm_readv, process_vm_writev: pid, liovcnt (import_iovec's
-        // too; riovcnt is read whole)
-        310 | 311 => b"ilu",
+        // vmsplice: fd, flags
+        278 => b"illu",
+        // process_vm_readv, process_vm_writev: pid
+        310 | 311 => b"i",
         // move_pages: pid, flags
         279 => b"illlli",
         // accept4, signalfd4: fd, flags
@@ -200,8 +192,8 @@ fn widths(number: u64) -> &'static [u8] {
         322 => b"illli",
         // membarrier: cmd, flags, cpu_id
         324 => b"iui",
-        // preadv2, pwritev2: vlen (import_iovec's), flags
-        327 | 328 => b"llulli",
+        // preadv2, pwritev2: flags
+        327 | 328 => b"llllli",
         // pkey_mprotect: pkey
         329 => b"llli",
         // statx: dfd, flags, mask
@@ -228,8 +220,8 @@ fn widths(number: u64) -> &'static [u8] {
         438 => b"iiu",
         // faccessat2: dfd, mode, flags
         439 => b"ilii",
-        // process_madvise: pidfd, vlen (import_iovec's), behavior, flags
-        440 => b"iluiu",
+        // process_madvise: pidfd, behavior, flags
+        440 => b"illiu",
         // epoll_pwait2: epfd, maxevents
         441 => b"ili",
         // mount_setattr: dfd, flags
@@ -331,7 +323,8 @@ mod tests {
     /// number must give its narrower arguments a line there.
     #[test]
     fn full_width_calls_are_listed() {
-        // stat, lstat, mmap, mprotect, munmap, brk, rt_sigreturn, pipe,
+        // stat, lstat, mmap, mprotect, munmap, brk, rt_sigreturn, readv,
+        // writev, preadv, pwritev, pipe,
         // sched_yield, mremap, mincore, shmdt, pause, nanosleep, getpid,
         // clone, fork, vfork, execve, uname, truncate, getcwd, chdir, rename,
         // rmdir, link, unlink, symlink, gettimeofday, sysinfo, times, ptrace,
@@ -346,12 +339,12 @@ mod tests {
         // inotify_init, unshare, set_robust_list, getcpu, pkey_alloc,
         // io_pgetevents, clone3, set_mempolicy_home_node, mseal
         let full = [
-            4, 6, 9, 10, 11, 12, 15, 22, 24, 25, 27, 67, 34, 35, 39, 56, 57, 58, 59, 63, 76, 79,
-            80, 82, 84, 86, 87, 88, 96, 99, 100, 101, 102, 104, 107, 108, 110, 111, 112, 118, 120,
-            125, 126, 127, 128, 130, 131, 132, 134, 137, 149, 150, 152, 153, 155, 156, 159, 161,
-            162, 163, 164, 165, 168, 175, 186, 191, 192, 194, 195, 197, 198, 201, 205, 207, 208,
-            209, 210, 211, 216, 218, 219, 235, 239, 241, 246, 253, 272, 273, 309, 330, 333, 435,
-            450, 462,
+            4, 6, 9, 10, 11, 12, 15, 19, 20, 295, 296, 22, 24, 25, 27, 67, 34, 35, 39, 56, 57, 58,
+            59, 63, 76, 79, 80, 82, 84, 86, 87, 88, 96, 99, 100, 101, 102, 104, 107, 108, 110, 111,
+            112, 118, 120, 125, 126, 127, 128, 130, 131, 132, 134, 137, 149, 150, 152, 153, 155,
+            156, 159, 161, 162, 163, 164, 165, 168, 175, 186, 191, 192, 194, 195, 197, 198, 201,
+            205, 207, 208, 209, 210, 211, 216, 218, 219, 235, 239, 241, 246, 253, 272, 273, 309,
+            330, 333, 435, 450, 462,
         ];
         for number in full {
             assert!(widths(number).is_empty(), "{number}");

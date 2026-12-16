@@ -13,13 +13,14 @@ use paludarium_host::FileHandle;
 use paludarium_types::Errno;
 
 use super::{
-    CQE_F_32, CQE_F_MORE, ENOBUFS, EOPNOTSUPP, IOSQE_BUFFER_SELECT, IOSQE_FIXED_FILE, POLL_UNMASK,
-    Ring, SETUP_CQE_MIXED, SETUP_CQE32, Waits, Work, file_of, int_at, u32_at, u64_at,
+    CQE_F_32, CQE_F_MORE, ENOBUFS, EOPNOTSUPP, IOSQE_BUFFER_SELECT, IOSQE_FIXED_FILE, Ring,
+    SETUP_CQE_MIXED, SETUP_CQE32, Waits, Work, file_of, int_at, poll_for, u32_at, u64_at,
 };
 use crate::inet::TakenStamp;
 use crate::syscalls::Context;
 
 pub(super) const OP_URING_CMD: u8 = 46;
+const POLLERR: u32 = 0x8;
 
 /// `IORING_URING_CMD_FIXED` and `_MULTISHOT`, the flags a command takes.
 const CMD_FIXED: u32 = 1 << 0;
@@ -147,7 +148,7 @@ fn timestamps(ring: &Ring, cmd: &mut Cmd, found: crate::files::Descriptor) -> Re
     });
     Ok(Waits {
         file,
-        mask: POLL_UNMASK,
+        mask: poll_for(POLLERR),
         kept: None,
         found: (found, None),
         edge,

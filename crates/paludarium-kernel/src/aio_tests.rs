@@ -349,21 +349,20 @@ fn reads_and_writes_complete_before_submit_returns() {
     assert_eq!(f.submit(ctx, writev), 1);
     assert_eq!(f.reap(ctx), [(9, IOCBS, 5), (9, IOCBS, 5)]);
     assert_eq!(f.ret(8, &[fd, 0, 2]), 16);
-    // Only the low 32 bits of a vector's count are read, as `import_iovec`
-    // takes an `unsigned` on the kernels CI runs: two buffers, then none.
+    // A vector's count is read whole, as in Linux master (its low 32 bits in
+    // 7.0): past 32 bits it is more than 1024.
     let wide = Iocb {
         data: 13,
         nbytes: 0x1_0000_0002,
         ..readv
     };
-    assert_eq!(f.submit(ctx, wide), 1);
+    assert_eq!(f.submit(ctx, wide), errno(Errno::EINVAL));
     let empty = Iocb {
         data: 14,
         nbytes: 1 << 32,
         ..readv
     };
-    assert_eq!(f.submit(ctx, empty), 1);
-    assert_eq!(f.reap(ctx), [(13, IOCBS, 5), (14, IOCBS, 0)]);
+    assert_eq!(f.submit(ctx, empty), errno(Errno::EINVAL));
     // A sync, and a read past the end, which reads nothing.
     let sync = Iocb {
         data: 10,

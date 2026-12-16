@@ -345,8 +345,15 @@ static void reason(void) {
         return;
     }
     const char *end = processed == log_text ? log_text : processed - 1;
+    /* Linux master explains a refusal after the line that gives its reason,
+       from an empty line and this one on; 7.0 has nothing in between. */
+    const char *explained = strstr(log_text, "\n\nVerification failed: ");
+    if (explained && explained < processed) end = explained;
     const char *start = end;
     while (start > log_text && start[-1] != '\n') start--;
+    /* Where an access is misaligned master writes one offset and 7.0 two. */
+    const char *at = strstr(start, " access off ");
+    if (!strncmp(start, "misaligned ", 11) && at && at < end) end = at + 7;
     say("  log %.*s", (int)(end - start), start);
 }
 
@@ -509,7 +516,7 @@ static int case_verify(void) {
     static const struct insn ret0[] = {MOV(0, 0), EXIT()};
     struct prog_attr p = attr(ret0, 2);
     p.prog_flags = F_SLEEPABLE;
-    run("sleepable", p);
+    verdict("sleepable", p); /* Master words it otherwise. */
     p = attr(ret0, 2);
     memcpy(p.prog_name, "filter.1", 9);
     p.license = (uintptr_t)"MIT";
@@ -3030,19 +3037,28 @@ static int case_ldabs(void) {
 
 #define CALLF(by) I(0x85, 0, 1, 0, by) /* call the function `by` instructions on */
 
-/* The log's "stack depth" line, with BPF_LOG_STATS, of a program taken. */
+/* The most a chain of calls takes, from the log's "stack depth" line with
+   BPF_LOG_STATS: 7.0 writes each function's before it, master after it on
+   lines of their own. NULL if there is none. */
+static const char *depth_max(const char **end) {
+    const char *line = strstr(log_text, "stack depth ");
+    *end = line ? strchr(line, '\n') : NULL;
+    const char *max = *end ? strstr(line, "max ") : NULL;
+    return max && max < *end ? max : NULL;
+}
+
+/* That of a program taken. */
 static void depths(const char *name, const struct insn *insns, unsigned count) {
     struct prog_attr p = attr(insns, count);
     p.log_level = 4;
     memset(log_text, 0, sizeof log_text);
     long fd = bpf(PROG_LOAD, &p, sizeof p);
-    const char *line = strstr(log_text, "stack depth ");
-    const char *end = line ? strchr(line, '\n') : NULL;
-    if (fd < 0 || !end) {
+    const char *end, *max = depth_max(&end);
+    if (fd < 0 || !max) {
         say("%s: %ld", name, fd);
         return;
     }
-    say("%s: %.*s", name, (int)(end - line), line);
+    say("%s: stack depth %.*s", name, (int)(end - max), max);
     close((int)fd);
 }
 #define DEPTHS(name, ...)                                       \
@@ -3116,7 +3132,7 @@ static int case_calls(void) {
     LOAD("a function that calls the main program", CALLF(1), EXIT(), MOV(0, 0), CALLF(-4),
          EXIT());
 
-    /* Each function's stack depth. */
+    /* The most a chain of calls takes. */
     DEPTHS("depths of one", ST_B(10, -3, 0), MOV(0, 0), EXIT());
     DEPTHS("depths of two", ST_DW(10, -8, 0), MOV_REG(1, 10), CALLF(2), MOV(0, 0), EXIT(),
            ST_B(1, -40, 0), ST_B(10, -3, 0), MOV(0, 0), EXIT());
@@ -3182,9 +3198,8 @@ static void grow(const char *name, const struct insn *pro, unsigned npro,
         return;
     }
     fdinfo((int)fd);
-    const char *line = strstr(log_text, "stack depth ");
-    const char *end = line ? strchr(line, '\n') : NULL;
-    if (end) say("  %.*s", (int)(end - line), line);
+    const char *end, *max = depth_max(&end);
+    if (max) say("  stack depth %.*s", (int)(end - max), max);
     close((int)fd);
 }
 

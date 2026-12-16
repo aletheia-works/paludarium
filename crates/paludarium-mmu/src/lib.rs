@@ -2849,6 +2849,13 @@ pub trait PageSource: Send + Sync {
         let _ = offset;
         true
     }
+    /// Whether an access from outside the process (Linux's `FOLL_REMOTE`)
+    /// brings a page of a private mapping of this memory in: not so for the
+    /// vDSO's data, whose fault refuses `FAULT_FLAG_REMOTE`, so that such an
+    /// access reaches only the pages that are there.
+    fn faults_remotely(&self) -> bool {
+        true
+    }
     /// Whether the memory is a `memfd_secret` file's (Linux's
     /// `vma_is_secretmem`), whose pages the kernel may not reach: `get_user_pages`
     /// refuses them.
@@ -3786,9 +3793,21 @@ impl AddressSpaceData {
             })
             || self.special_backing(page).is_some()
     }
+    /// Whether an access from outside the process is refused the page: one
+    /// [`Self::gup_refused`] refuses, a page not there of memory that no
+    /// remote fault brings in ([`PageSource::faults_remotely`]), and with
+    /// `write` one of a special mapping without `VM_MAYWRITE`, which is no
+    /// `is_cow_mapping` for `FOLL_FORCE` (`check_vma_flags`).
+    fn remote_refused(&self, page: u64, write: bool) -> bool {
+        self.gup_refused(page)
+            || self.private_special(page).is_some_and(|source| {
+                write && source.vma_flags(vm::MAYWRITE) & vm::MAYWRITE == 0
+                    || !source.faults_remotely() && lookup(&self.read_directory(), page).is_none()
+            })
+    }
     /// The source of a private mapping at `page` that core mm does not back
-    /// with pages of its own (`VM_IO | VM_PFNMAP`), as the vDSO's data,
-    /// Linux's `[vvar]`, is a special mapping: its accesses ask the source
+    /// with pages of its own (`VM_IO | VM_PFNMAP`), as the vDSO's clocks,
+    /// Linux's `[vvar_vclock]`, is a special mapping: its accesses ask the source
     /// to [`PageSource::admit`] each page, and `get_user_pages`, `madvise`
     /// and `mremap` treat it as they treat a perf ring.
     fn special_backing(&self, page: u64) -> Option<(&Arc<dyn PageSource>, u64)> {
@@ -4675,7 +4694,8 @@ impl AddressSpaceData {
     /// (`uffd_disable_fault_around`), nor in one whose memory has no
     /// `map_pages`: anonymous private memory, System V shared memory
     /// ([`PageSource::merges`], as `shm_vm_ops` has neither `map_pages` nor
-    /// merging) and secret memory. A loaded program's segment is mapped
+    /// merging), secret memory and the vDSO's special mappings
+    /// ([`Self::private_special`]). A loaded program's segment is mapped
     /// around as a file's private mapping is. Like `mincore` here, every page of
     /// a file within its size is taken to be in the page cache.
     fn fault_around(&self, directory: &mut Directory, page: u64) {
@@ -4745,6 +4765,7 @@ impl AddressSpaceData {
                         .is_some_and(|m| m.kind == MappingKind::File))
                     && !source.secret()
                     && source.merges()
+                    && self.private_special(page).is_none()
                     && source.size().is_none_or(|size| offset < size)
                     && source.holds(offset)
             }
@@ -9910,7 +9931,7 @@ impl MemoryView {
                     let readable = data
                         .mapping_at(page)
                         .is_some_and(|m| m.prot.contains(Prot::READ));
-                    (readable && !data.gup_refused(page))
+                    (readable && !data.remote_refused(page, false))
                         .then(|| data.read(at, &mut buf[range.clone()]))
                 })?;
                 if !read {
@@ -9952,7 +9973,7 @@ impl MemoryView {
                 };
                 let at = GuestAddr(page);
                 let done = self.retried(|data| {
-                    if data.gup_refused(page) {
+                    if data.remote_refused(page, write) {
                         return None;
                     }
                     if write {
@@ -9986,7 +10007,7 @@ impl MemoryView {
             for (page, offset, range) in chunks(GuestAddr(addr), buf.len()) {
                 let at = GuestAddr(page + offset as u64);
                 let written = self.retried(|data| {
-                    if data.gup_refused(page) {
+                    if data.remote_refused(page, true) {
                         return None;
                     }
                     let written = data.write_with(at, &buf[range.clone()], Access::Write);
@@ -10017,7 +10038,7 @@ impl MemoryView {
         let mut copied = 0;
         for (page, offset, range) in chunks(GuestAddr(addr), buf.len()) {
             let at = GuestAddr(page + offset as u64);
-            let read = self.forced(page, at, |data| {
+            let read = self.forced(page, (at, false), |data| {
                 data.read_with(at, &mut buf[range.clone()], Access::Dump)
                     .is_ok()
             })?;
@@ -10029,19 +10050,19 @@ impl MemoryView {
         Some(copied)
     }
     /// Runs `f`, a forced access to the page at `page` by its byte at `at`,
-    /// once the page is mapped, as `__access_remote_vm` expands a stack for
+    /// a write with `write`, once the page is mapped, as `__access_remote_vm` expands a stack for
     /// it; whether it succeeded, not so for a page `get_user_pages` refuses
     /// or one not mapped. `None` once the space is gone.
     fn forced(
         &self,
         page: u64,
-        at: GuestAddr,
+        (at, write): (GuestAddr, bool),
         mut f: impl FnMut(&mut AddressSpaceGuard<'_>) -> bool,
     ) -> Option<bool> {
         loop {
             let done = self.with_guard(|data| {
                 data.mapping_at(page)?;
-                Some(!data.gup_refused(page) && f(data))
+                Some(!data.remote_refused(page, write) && f(data))
             })?;
             match done {
                 Some(done) => return Some(done),
@@ -10063,7 +10084,7 @@ impl MemoryView {
         let mut copied = 0;
         for (page, offset, range) in chunks(GuestAddr(addr), buf.len()) {
             let at = GuestAddr(page + offset as u64);
-            let written = self.forced(page, at, |data| {
+            let written = self.forced(page, (at, true), |data| {
                 match data.write_with(at, &buf[range.clone()], Access::ForceWrite) {
                     Ok(first) => {
                         if first {

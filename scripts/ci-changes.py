@@ -76,6 +76,8 @@ DYNAMIC_SOURCES = frozenset(
         "crates/paludarium-harness/src/bounded.rs",
         # The guest sources CORE_INSTRUCTIONS names, under tests/guests.
         "crates/paludarium-harness/src/coverage.rs",
+        # The text beside it, which it writes when blessed and include_str! names.
+        "crates/paludarium-kernel/src/bpf_tests/making.rs",
     }
 )
 # The jobs the quick stage waits for.

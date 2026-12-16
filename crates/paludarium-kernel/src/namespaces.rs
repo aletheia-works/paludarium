@@ -187,7 +187,7 @@ pub(crate) struct UtsNames {
 /// The fields of a UTS namespace's names that nothing changes, as `uname`
 /// and `/proc/sys/kernel` show them: the host's kernel is not revealed.
 pub(crate) const SYSNAME: &[u8] = b"Linux";
-pub(crate) const RELEASE: &[u8] = b"6.12.0-paludarium";
+pub(crate) const RELEASE: &[u8] = paludarium_types::LINUX_RELEASE.as_bytes();
 pub(crate) const VERSION: &[u8] = b"#1 SMP PREEMPT_DYNAMIC";
 pub(crate) const MACHINE: &[u8] = b"x86_64";
 

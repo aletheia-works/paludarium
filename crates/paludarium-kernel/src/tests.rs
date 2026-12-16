@@ -296,7 +296,7 @@ fn personality_is_kept_and_changes_uname_and_mappings() {
     // PER_LINUX32 | UNAME26.
     assert_eq!(f.ret(nr::PERSONALITY, &[0x2_0008]), 0x8000_0001);
     assert_eq!(f.ret(nr::UNAME, &[DATA]), 0);
-    assert_eq!(field(&mut f, 2), b"2.6.72-paludarium");
+    assert_eq!(field(&mut f, 2), b"2.6.64-paludarium");
     assert_eq!(field(&mut f, 4), b"i686");
     // READ_IMPLIES_EXEC makes readable mappings executable.
     assert_eq!(f.ret(nr::PERSONALITY, &[0x40_0000]), 0x2_0008);

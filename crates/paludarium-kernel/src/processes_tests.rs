@@ -5569,7 +5569,7 @@ mod shm {
             "x86_64\n",
             "(none)\n",
             "paludarium\n",
-            "6.12.0-paludarium\n",
+            "7.4.0-paludarium\n",
             "Linux\n",
             "#1 SMP PREEMPT_DYNAMIC\n",
         ];

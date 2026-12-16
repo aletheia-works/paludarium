@@ -385,6 +385,26 @@ unit tests written from master's source cover it until that kernel has it too
 ([Which Linux it reproduces](./quality#which-linux-it-reproduces)).
 The differential tests keep their comparison masks as they are.
 
+### The kernel version a program sees
+
+`uname`, `/proc/version`, `kernel.osrelease` and the vDSO's note give the version
+in Linux master's `Makefile`, without its `-rc`, followed by `-paludarium`. All
+of them come from one line, `linux_version!` in
+`crates/paludarium-types/src/lib.rs`.
+
+Some programs choose what to call by that number, so a new one can send them
+to system calls that are not here yet. When master's version changes:
+
+1. Read in the sources of the programs the nightly comparison runs, and of their
+   C library and runtimes, which versions between the old number and the new
+   one they ask for, and what they call from there on.
+2. Change the line, and the tests that name the version.
+3. Run the distribution programs (`distro-programs.yml`) on the branch, and
+   compare with the last night's run on main: no program may newly differ, and
+   `--report-enosys` may name no new system call.
+4. Where a program takes a path that fails here, implement what it calls before
+   the number goes up.
+
 ## Explicit CPU differences
 
 When a `REP` instruction faults midway, Intel and AMD leave different flags.

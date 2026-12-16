@@ -5290,8 +5290,10 @@ fn sys_arch_prctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 fn sys_uname(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     const FIELD: usize = 65;
     let personality = c.process.personality;
-    let release: &[u8] = if personality & UNAME26 != 0 {
-        b"2.6.72-paludarium"
+    let patch_level = paludarium_types::LINUX_VERSION[1] + 60;
+    let old_release = format!("2.6.{patch_level}-paludarium");
+    let release = if personality & UNAME26 != 0 {
+        old_release.as_bytes()
     } else {
         crate::namespaces::RELEASE
     };

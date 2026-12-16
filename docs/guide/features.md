@@ -2030,7 +2030,7 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.72`), and `READ_IMPLIES_EXEC` makes what
+  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
   `mmap` and `mprotect` map readable executable too. Two more take effect at
   the next `execve`, as Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the

@@ -12,7 +12,7 @@
 //! not emulated (see the limitations).
 
 use paludarium_mmu::{PageSource, vm};
-use paludarium_types::Errno;
+use paludarium_types::{Errno, LINUX_VERSION_CODE};
 use std::sync::{Arc, OnceLock};
 
 /// The pages of `[vvar]`, `[vvar_vclock]` and `[vdso]`, as Linux 7.4-rc7 maps
@@ -34,8 +34,6 @@ const FUNCTIONS: [(&str, u32); 5] = [
 /// Each function's code: `mov eax, number; syscall; ret`, 16 bytes apart.
 const FUNCTION_SIZE: u64 = 8;
 const FUNCTION_STRIDE: usize = 16;
-/// `LINUX_VERSION_CODE` of the release `uname` gives (6.12.0).
-const VERSION_CODE: u32 = (6 << 16) | (12 << 8);
 
 const SONAME: &str = "linux-vdso.so.1";
 const VERSION: &str = "LINUX_2.6";
@@ -319,7 +317,7 @@ fn build() -> Vec<u8> {
     // `.note`: the kernel's version, as Linux's `Linux` note of type 0.
     let mut note = u32s(&[6, 4, 0]);
     note.extend_from_slice(b"Linux\0\0\0");
-    note.extend_from_slice(&VERSION_CODE.to_le_bytes());
+    note.extend_from_slice(&LINUX_VERSION_CODE.to_le_bytes());
     let note_at = img.put(4, &note);
     // `.eh_frame_hdr`, then `.eh_frame`, as a linker lays them out.
     let hdr_at = img.align(4);

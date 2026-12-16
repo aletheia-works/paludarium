@@ -1772,7 +1772,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`0xffffffff` は問い合わせだけです）。新しいスレッドとプロセスはそれを継ぎ、
   `execve` は `READ_IMPLIES_EXEC` を、set-ID のプログラムなら `PER_CLEAR_ON_SETID` も
   落として保ちます。Linux と同じく、3 つの設定はゲストに見えるものを変えます。
-  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.72`）と
+  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.` にマイナーバージョン + 60 を続けたもの）と
   答え、`READ_IMPLIES_EXEC` なら `mmap` と `mprotect` は読めるマッピングを実行もできる
   ようにします。Linux の `load_elf_binary` と同じく、さらに 2 つは次の `execve` で
   効きます。`ADDR_COMPAT_LAYOUT` なら、アドレスを決めないマッピング（インタープリターも）

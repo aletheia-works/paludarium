@@ -62,14 +62,18 @@ CI run produces them afresh on an x86-64 Linux runner.
 
 - The emulated side of the program cases runs on a virtual clock
   (`RecordingHost`): a sleep or a timed wait jumps it to its deadline after
-  up to 10 ms of real time (no more than the wait itself) for a wake-up from
-  another thread, so a signal another process sends just as a long sleep
-  starts still comes before the sleep ends, as on Linux. The clock is
-  shared by every process and thread of the guest, so one that sleeps moves
-  the time another one sees. A case therefore prints no times, and compares
-  how long a wait took only when no other process or thread sleeps
-  meanwhile. To wait for another process, it uses a pipe or a descriptor
-  to wait on without a timeout, not a sleep.
+  10 ms of real time (no more than the wait itself) for a wake-up from
+  another thread. They are five rounds of 2 ms, and a round goes on until
+  every other guest thread has run, waited or ended in it, for at most 5
+  seconds in all, so a loaded machine that stops a thread for longer does
+  not make the clock jump over what it was about to do. A signal another
+  process sends just as a long sleep starts therefore still comes before the
+  sleep ends, as on Linux, unless that process runs for some 10 ms first.
+  The clock is shared by every process and thread of the guest, so one that
+  sleeps moves the time another one sees. A case therefore prints no times,
+  and compares how long a wait took only when no other process or thread
+  sleeps meanwhile. To wait for another process, it uses a pipe or a
+  descriptor to wait on without a timeout, not a sleep.
 
 - The core-dump case needs Linux to keep the kernel's default `core_pattern`
   (`core`, with `core_uses_pid` 0). CI sets it with `sysctl`; elsewhere the

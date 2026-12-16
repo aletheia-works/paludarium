@@ -33,6 +33,7 @@ mod bpf;
 mod bpf_classic;
 mod bpf_fs;
 mod bpf_interp;
+mod bpf_log;
 mod bpf_prog;
 #[cfg(test)]
 mod bpf_prog_tests;

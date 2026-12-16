@@ -113,7 +113,8 @@ pub(crate) struct UnixSocket {
     hub: Arc<ReadinessHub>,
     state: Mutex<State>,
     /// The Landlock domain of the thread that made it (the socket file's
-    /// credentials), which abstract unix socket scoping looks at.
+    /// credentials), which abstract unix socket scoping and `RESOLVE_UNIX`
+    /// look at.
     landlock: crate::landlock::Landlock,
     /// Its cookie, which `sock_diag` gives it when first asked
     /// (`sock_gen_cookie`).
@@ -369,7 +370,7 @@ pub(crate) fn validate(address: &[u8]) -> Result<(), Errno> {
 /// or to the socket file a path leads to, in any namespace, as
 /// `unix_find_bsd` looks it up: the path's error, `ECONNREFUSED` for a file
 /// that is no socket's or one whose socket has gone, `EPROTOTYPE` for a
-/// socket of another type.
+/// socket of another type, then Landlock's check of the path (`EACCES`).
 pub(crate) fn find(
     c: &Context<'_>,
     names: &Names,
@@ -378,20 +379,19 @@ pub(crate) fn find(
 ) -> Result<Arc<UnixSocket>, Errno> {
     let name = &address[SUN_PATH..];
     if name[0] != 0 {
-        crate::permissions::connect(c.files, &c.process.credentials, &path_of(name))?;
-        let path = c.files.exec_path(path_of(name))?;
-        let stat = c.files.fs().metadata(&path, true)?;
+        let (path, device, stat) = crate::files::addressed(c, path_of(name))?;
         if stat.mode & 0o170000 != 0o140000 {
             return Err(ECONNREFUSED);
         }
         let socket = names
             .files()
-            .get(&inode(c, &path, stat.inode))
+            .get(&(device, stat.inode))
             .and_then(Weak::upgrade)
             .ok_or(ECONNREFUSED)?;
         if socket.end.kind() != kind {
             return Err(EPROTOTYPE);
         }
+        crate::files::landlock_socket(c, &path, &socket.landlock)?;
         return Ok(socket);
     }
     names
@@ -525,9 +525,9 @@ impl UnixSocket {
         const AT_FDCWD: u64 = -100i64 as u64;
         let creds = &c.process.credentials;
         let in_use = |e| if e == Errno::EEXIST { EADDRINUSE } else { e };
+        let (walked, full) = crate::files::new_socket_name(c, path.to_vec()).map_err(in_use)?;
         let parent =
-            crate::permissions::create(c.files, creds, AT_FDCWD, path, false).map_err(in_use)?;
-        let full = c.files.exec_path(path.to_vec())?;
+            crate::permissions::create(c.files, creds, AT_FDCWD, &walked, false).map_err(in_use)?;
         // A host that makes no socket file refuses it before its name.
         if c.files.fs().metadata(&full, false).is_ok() {
             return Err(EADDRINUSE);

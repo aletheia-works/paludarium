@@ -147,7 +147,7 @@ impl Env {
     }
     /// Ends the process, which its parent then waits for.
     fn exit(&mut self) {
-        self.k.finish_thread(&self.t, &self.m);
+        self.k.finish_thread(&mut self.t, &self.m);
         self.k
             .complete_process(paludarium_types::ExitStatus::Exited(0));
     }

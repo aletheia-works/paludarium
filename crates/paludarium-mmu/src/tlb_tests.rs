@@ -294,7 +294,7 @@ fn finishes_while_held(
         sent.send(()).unwrap();
     });
     prepared.recv().unwrap();
-    let serialization = space.serialization.lock().unwrap();
+    let serialization = space.serialization.lock();
     let data = matches!(held, Held::Both).then(|| space.data.lock().unwrap());
     go.send(()).unwrap();
     let finished = received.recv_timeout(patience).is_ok();

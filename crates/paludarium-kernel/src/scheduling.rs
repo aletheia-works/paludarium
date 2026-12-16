@@ -434,26 +434,31 @@ fn permitted(target: &Target, attr: &Attr, policy: u32, reset_on_fork: bool) -> 
     target.same_owner && !(current.reset_on_fork && !reset_on_fork)
 }
 
-/// Linux's `uclamp_validate`.
+/// Whether the clamps `attr` sets can be had (`EINVAL`): each is at most the
+/// whole capacity or, as in Linux master since 8127ec8458df, all ones, which
+/// gives the default again; and the least use, set here or before, is not
+/// past the most, unless either has its default.
 fn validate_clamps(current: &Sched, attr: &Attr) -> Result<(), Errno> {
-    let mut low = i64::from(current.clamps[0].value);
-    let mut high = i64::from(current.clamps[1].value);
-    if attr.flags & FLAG_UTIL_CLAMP_MIN != 0 {
-        low = i64::from(attr.util_min as i32);
-        if low + 1 > i64::from(CAPACITY) + 1 {
-            return Err(Errno::EINVAL);
+    // What each clamp will be: `None` for its default.
+    let clamp = |index: usize, flag, asked: u32| {
+        let set = attr.flags & flag != 0;
+        let value = if set {
+            asked
+        } else {
+            current.clamps[index].value
+        };
+        match value {
+            u32::MAX => Ok(None),
+            _ if set && value > CAPACITY => Err(Errno::EINVAL),
+            _ => Ok(Some(value)),
         }
+    };
+    let least = clamp(0, FLAG_UTIL_CLAMP_MIN, attr.util_min)?;
+    let most = clamp(1, FLAG_UTIL_CLAMP_MAX, attr.util_max)?;
+    match least.zip(most) {
+        Some((least, most)) if least > most => Err(Errno::EINVAL),
+        _ => Ok(()),
     }
-    if attr.flags & FLAG_UTIL_CLAMP_MAX != 0 {
-        high = i64::from(attr.util_max as i32);
-        if high + 1 > i64::from(CAPACITY) + 1 {
-            return Err(Errno::EINVAL);
-        }
-    }
-    if low != -1 && high != -1 && low > high {
-        return Err(Errno::EINVAL);
-    }
-    Ok(())
 }
 
 /// The class of an I/O priority (`IOPRIO_PRIO_CLASS`).

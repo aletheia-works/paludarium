@@ -110,6 +110,9 @@ impl Env {
     }
     /// A call's result, or `-errno`.
     pub(super) fn call(&mut self, n: u64, a: [u64; 5]) -> i64 {
+        self.call6(n, [a[0], a[1], a[2], a[3], a[4], 0])
+    }
+    pub(super) fn call6(&mut self, n: u64, a: [u64; 6]) -> i64 {
         let t = &mut self.t;
         t.cpu.gpr[reg::RAX] = n;
         t.cpu.gpr[reg::RDI] = a[0];
@@ -117,7 +120,7 @@ impl Env {
         t.cpu.gpr[reg::RDX] = a[2];
         t.cpu.gpr[reg::R10] = a[3];
         t.cpu.gpr[reg::R8] = a[4];
-        t.cpu.gpr[reg::R9] = 0;
+        t.cpu.gpr[reg::R9] = a[5];
         self.k
             .handle(t, &self.m, ExitReason::Syscall { rip: t.cpu.rip });
         t.cpu.gpr[reg::RAX] as i64

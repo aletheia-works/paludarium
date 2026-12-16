@@ -47,6 +47,9 @@ pub struct SignalInbox {
     /// it, every interruptible wait ends as a signal would end it
     /// ([`WakeReceipt::interrupted`]).
     notify: AtomicBool,
+    /// Its thread began to exit, which tells whether it is the last one
+    /// ([`crate::ThreadGroup::exiting`]).
+    exits: AtomicBool,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -67,6 +70,7 @@ impl Default for SignalInbox {
             entry: Entry::default(),
             task_work: Mutex::default(),
             notify: AtomicBool::default(),
+            exits: AtomicBool::default(),
             wake,
             blocked,
         }
@@ -105,6 +109,14 @@ pub(crate) struct WakeReceipt {
     pub control: bool,
 }
 impl SignalInbox {
+    /// Its thread begins to exit.
+    pub(crate) fn begin_exit(&self) {
+        self.exits.store(true, Ordering::SeqCst);
+    }
+    /// Whether [`Self::begin_exit`] ran.
+    pub(crate) fn exits(&self) -> bool {
+        self.exits.load(Ordering::SeqCst)
+    }
     /// Its thread's part in `complete_signal`.
     pub(crate) fn tif(&self) -> &Arc<Tif> {
         &self.tif
@@ -609,6 +621,11 @@ impl SignalInbox {
         received
     }
     /// Process dispatch must leave directed signals in their owning thread inbox.
+    ///
+    /// A wake already set stays while its thread is still to look
+    /// ([`crate::targets::Tif::looks`]): what set both may be a signal taken
+    /// here by another thread, or by its own after it asked whether to look,
+    /// and a sleep it goes on to would not see it.
     pub(crate) fn drain_process(&self, process: &mut ThreadState) {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         queue.retain(|signal| {
@@ -619,12 +636,16 @@ impl SignalInbox {
                 true
             }
         });
-        self.wake.store(
-            !queue.is_empty()
-                || self.control_wake.load(Ordering::SeqCst)
-                || self.timer_wake.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
+        // Cleared first: `wake_up` asks for the look, then sets the wake,
+        // with no lock held, so what comes from here on is kept.
+        let woken = self.wake.swap(false, Ordering::SeqCst);
+        if !queue.is_empty()
+            || self.control_wake.load(Ordering::SeqCst)
+            || self.timer_wake.load(Ordering::SeqCst)
+            || (woken && self.tif.looks())
+        {
+            self.wake.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -925,6 +946,8 @@ mod signals_time_tests {
     #[test]
     fn inbox_sender_drain_race_preserves_realtime_count() {
         let inbox = Arc::new(SignalInbox::default());
+        // Its thread has looked, so no signal is still to be seen by it.
+        inbox.tif().take_look();
         let sender = inbox.clone();
         let runner = std::thread::spawn(move || {
             for _ in 0..1000 {
@@ -968,6 +991,11 @@ mod signals_time_tests {
             process.pending.iter().map(|s| s.number).collect::<Vec<_>>(),
             [10]
         );
+        // It still wakes the thread, which has yet to look; once it has,
+        // the wake goes.
+        assert!(inbox.wake.load(Ordering::SeqCst));
+        assert!(inbox.tif().take_look());
+        inbox.drain_process(&mut process);
         assert!(!inbox.wake.load(Ordering::SeqCst));
     }
 }

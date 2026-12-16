@@ -20,6 +20,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **32-bit の x86、AVX、AVX-512、MMX**：対象外です。glibc が必須とするので `CPUID` は
   MMX を示しますが、その命令は `SIGILL` で止まります。MMX レジスタを使う SSE と SSE2 の
   命令（`CVTPI2PS`、`MOVQ2DQ`、`PSHUFW` など）も同じです。
+- **SSE3、SSSE3、SSE4.1、SSE4.2**：`CPUID` は示さず、実装しているのは命令の一部だけです。
+  これらを必要とするようにビルドしたプログラムは動きません。Bun は SSE4.2 が要るので
+  起動しません。
 - **x87 の超越関数の命令の最後のビット**：`FSIN`、`FCOS`、`FSINCOS`、`FPTAN`、
   `FPATAN`、`F2XM1`、`FYL2X`、`FYL2XP1` は、Intel と AMD の CPU が計算するものを正しく
   丸めた結果を返します（角度を取る 4 つは、どちらの CPU とも同じく、66 ビットで切った
@@ -114,12 +117,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここと master では不正なディスクリプタの `EBADF` が先です）。また、そうした `preadv` と
   `pwritev` を `/proc/<pid>/io` で数えません。差分テストはこれを比べず、単体テストで
   確かめています。
-- **遅い失敗での `socketpair` の配列**：Linux v7.0 の `__sys_socketpair` と同じく、
-  ソケットを作る前に番号を書きます。なので、ソケットのないファミリーやプロトコル、種類や、
-  ソケットのペアのないファミリーでも配列には番号が残り、書けない配列はそれらより先に
-  `EFAULT` です。Linux master（その 65734bbe4a9f から）は、2 つのソケットができてから
-  番号を書きます。差分テストが比べる v7.0 に、ランナーのカーネルに master の変更が入るまで
-  従います。
+- **シグナル、`mq_notify`、`socketpair` で Linux 7.0 と違うところ**：どれも Linux の master に
+  従い、7.0 と違うところは単体テストだけで確かめています。別のユーザー名前空間のプロセスへの
+  `kill` は、送り手の `uid_map` を書く前でも、`si_uid` に送り手の本当のユーザー ID を見せます
+  （306d71b09190 以降。7.0 ではオーバーフロー ID の 65534）。`mq_notify` は、シグナル 0 の
+  `SIGEV_SIGNAL` を断ります（`EINVAL`。1184f5e82009 以降。7.0 は受け付けます）。`socketpair` は、
+  2 つのソケットができてから番号を書きます（65734bbe4a9f 以降。7.0 は先に書くので、ファミリーや
+  プロトコル、種類で失敗した呼び出しの配列に番号が残り、書けない配列はそれらのエラーより先に
+  `EFAULT` です）。
 - **`statx` の `stx_attributes_mask` の `STATX_ATTR_VERITY`**：Linux master
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
@@ -137,6 +142,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
   32 ビットに切ります。これらは単体テストで
   確かめ、差分テストでは比べません。
+- **`sched_setattr` と `seccomp` で Linux 7.0 と違うところ**：どちらも Linux の master に従い、
+  単体テストだけで確かめています。-1 でなく 1024 を超える使用率のクランプは `EINVAL` です
+  （8127ec8458df。7.0 は -1 以外の負の値も受け付けます）。`SECCOMP_IOCTL_NOTIF_ADDFD` は
+  `O_PATH` のディスクリプタも受け付けます（54971c806194。7.0 では `EBADF`）。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
@@ -235,7 +244,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
-  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
+  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと `vm/drop_caches`、
   `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
   `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
@@ -832,7 +841,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   違うので、単体テストだけで確かめます。揃っていないアクセスはポインタのオフセットを二つでなく
   一つで示し、小さい負の数は 10 進です（022ac0750883）。スリープするプログラムは "Program of this
   type cannot be sleepable"（8cfb77d30920）で断り、"stack depth max %d" の前には関数ごとの深さが
-  ありません（c2e6c7de8830）。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
+  ありません（c2e6c7de8830）。ポインタが必要なヘルパーの引数が 0 か null かもしれないときは、
+  レジスタの型の違いではなく "Possibly NULL pointer passed to trusted R%d" です（750f3770809a）。
+  ヘルパーのメモリと長さの組を断るときは、理由のあとの行に "R%d and R%d memory, len pair
+  leads to invalid memory access" が付きます（ab7fff217fd1）。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが
@@ -893,7 +905,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux 7.0 は構造体を長さまですべて読み込むので、そこでは、マップが何も持たないフィールドは
   呼び出し側のバイトのままで、マップされていないページにかかる構造体は何も書かずに `EFAULT` になり、
   `hash` の 0 でない一部（長さが 89 から 95 バイト）は SHA-256 を求めたことになり `EINVAL` です。
-  これらは差分テストではなく単体テストで確かめています。
+  これらは差分テストではなく単体テストで確かめています。BPF ファイルシステムの `delegate_*`
+  オプションの数も同じです。master と同じく前にある名前に足しますが（4151f3558d6e）、テストの
+  マシンの Linux 7.0 は前の名前を忘れます。
 - **仮想 CPU**：`rseq` を登録したスレッドは、ホストの CPU ではなく仮想 CPU で動きます。
   そのため、領域と `getcpu` が示す CPU は、ホストがそのスレッドを動かしている CPU では
   ありません。`/proc/<pid>/stat` は CPU 0 を示します。クリティカルセクションは、CPU が
@@ -970,35 +984,39 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_NOTIF_USAGE_ZC_COPIED` を報告しませんが、ここでは、ページの断片が多すぎるかデータが読めないために何も送らなかったものを除いて、どの
   送信も報告します（`veth` の 1 パケットより長いデータグラムのデータが読めないとき、Linux は報告し、ここでは
   報告しません）。登録したバッファーの
-  もの（`IORING_RECVSEND_FIXED_BUF`）は、master と違うところでは Linux 7.0 に合わせ、差分テストは
-  それらの点を比べません。master は `IORING_OP_SEND_ZC` でも iovec を受け取りますが
-  （dce00c83035b）、7.0 は `EINVAL` です。また master の `IORING_OP_SENDMSG_ZC` は、ソケットを調べ、
-  `IORING_RECVSEND_POLL_FIRST` で待ったあとにバッファーを探しますが（403fec55bf93）、7.0 はどちら
-  よりも先に探します。コピーせずに送るデータグラムのページの断片は、ここでは 4096 バイトのページで
+  もの（`IORING_RECVSEND_FIXED_BUF`）は、テストを動かすカーネル（7.0）と違うところでは Linux master
+  に合わせ、差分テストはそれらの点を比べません。7.0 は `IORING_OP_SEND_ZC` の iovec を `EINVAL` に
+  しますが、master は受け取ります（dce00c83035b）。また 7.0 の `IORING_OP_SENDMSG_ZC` は、ソケットを
+  調べて `IORING_RECVSEND_POLL_FIRST` で待つよりも先にバッファーを探しますが、master はどちらよりも
+  あとです（403fec55bf93）。`addr3` も比べません。7.0 は `EINVAL` にし、master は通知の `user_data`
+  にします（cb9487333652）。コピーせずに送るデータグラムのページの断片は、ここでは 4096 バイトのページで
   数えます。Linux は大きなページのメモリーをより少ない断片にまとめるので、この数え方でだけ 17 個
   （`MAX_SKB_FRAGS`）を超えるものは、Linux では送られ、ここでは `EMSGSIZE` です。最初の 17 個より
   あとに読めないメモリーもあるものは、ここでは `EFAULT`、Linux では `EMSGSIZE` です。登録していない
   ものを送るあいだ、そのページは RLIMIT_MEMLOCK に数えません（`io_notif_account_mem`）。リンクしたタイムアウトがあると、
   送信が終わったものでは、タイムアウトの `ECANCELED` が通知より先に入ります。Linux ではあとです。
   起床が取った futex の待ちは、起こした呼び出しの終わりに続きます。Linux は起こすときにタスクワークを
-  加えます。futex の要求は、Linux master と違うところではテストのランナーのカーネル（7.0）に
-  合わせ、差分テストはそれらの点を比べません。master では、取り消した待ちはリンクを失敗させ、
-  `IOSQE_CQE_SKIP_SUCCESS` があっても完了を入れます（9a7cbe50dd95）。起こされたベクタ
-  （`IORING_OP_FUTEX_WAITV`）のほかのワードを見つけた起床はそのワードをキューから取り、ベクタは
-  最初ではなく最後に起こされた番号を返します（7faaa6812aba）。スレッドだけが終わるときは、
-  プライベートなワードの待ちだけを取り消します（4d327bbd1cd2）。また、ここでは master と同じく、
+  加えます。futex の要求は、テストのランナーのカーネル（7.0）と違うところでは Linux master に
+  合わせ、差分テストはそれらの点を比べません。7.0 では、取り消した待ちはリンクを失敗させず、
+  `IOSQE_CQE_SKIP_SUCCESS` があれば完了を入れません（master の 9a7cbe50dd95）。起こされたベクタ
+  （`IORING_OP_FUTEX_WAITV`）のほかのワードを見つけた起床はそのワードをキューに残し、ベクタは
+  最後ではなく最初に起こされた番号を返します（7faaa6812aba）。スレッドだけが終わるときは、
+  共有のワードの待ちも取り消します（4d327bbd1cd2）。また、ここでは master と同じく、
   プロセスの最初のスレッドより前にキューに入ったプライベートな待ちも起床が見つけます
   （3eff68bce255）。7.0 では、そのスレッドがプロセスに自分の futex ハッシュを与えると見失います。
   子が変わった `IORING_OP_WAITID` は、どれかのスレッドの次のチェックポイントか、送ったスレッドの
-  待ちの 10 ms 以内にもう一度見ます。Linux の起床はすぐにタスクワークを加えます。これも master と
-  違うところでは 7.0 に合わせ、差分テストはそれらの点を比べません。master では、イベントのない
+  待ちの 10 ms 以内にもう一度見ます。Linux の起床はすぐにタスクワークを加えます。これも 7.0 と
+  違うところでは master に合わせ、差分テストはそれらの点を比べません。イベントのない
   非ブロッキングの pidfd の waitid は呼び出しと同じく `EAGAIN` を返します（c82621eb2c9a）。7.0 は
   0 です。7.0 は子のない siginfo のコード、PID、ユーザー、状態を、要求の記憶域に前にあった値で
   書き、master はそれを 0 にします（93d93f5f8da7）。ここでは 0 です。送ったスレッドが終わったあとに
   来たタスクワークは、master の 14572de82e50 と 2cf20c4e0f72 と同じく、siginfo を書かずに
   `ECANCELED` で失敗させます。7.0 はカーネルのワーカーから見ます。`IORING_ASYNC_CANCEL_ALL` の
-  取り消しは、7.0 と同じく waitid の要求と futex の待ちを探すごとに 1 と数えます。master は
-  一つずつ数えます（21ddbb14f7c3）。
+  取り消しは、master と同じく waitid の要求と futex の待ちを一つずつ数えます（21ddbb14f7c3）。7.0 は
+  一度に見つけたものをまとめて 1 と数えるので、差分テストはその数を比べません。エラーで終わった
+  要求は、master と同じくどの操作でもリンクを失敗させ、`IOSQE_CQE_SKIP_SUCCESS` があっても完了を
+  入れます（9ed19503a7b3）。7.0 では一部の操作だけで、たとえば失敗した `IORING_OP_MKDIRAT` や
+  `IORING_OP_FSYNC` のリンクは続くので、差分テストはそれらのリンクを比べません。
   大きな完了は、7.0 のあとに master が変えたところでも 7.0 に従い、差分テストはこれらを
   比べません。master では、要求のものでない完了は 32 バイトのエントリーの残り 16 バイトを
   0 にします（f11a16c82001）。7.0 とここでは、元のまま残ります。master では、
@@ -1097,18 +1115,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   fc66b07da5f4）。7.0 はそのメッセージをどちらにも従わせないので、両方をすり抜けます。
   master が塞いだ制限の穴を写さないための、7.0 に従うことの例外です。テストを走らせる
   カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。プロセス全体が
-  終わっても、そのスレッドが投入してファイルを待っている要求は、差分テストを走らせるカーネルで
-  ある Linux 7.0 がひとりで終わるスレッドについてするのと同じく待ち続け、ファイルの準備が
-  できてから `ECANCELED` で失敗します。まだ実行を待っているリンクの次の要求は、終わろうと
-  しているスレッドのものと同じく `EFAULT` で失敗します。Linux master はその終了でそれらを
-  すぐに取り消し（`io_task_group_exiting`）、リンクの次の要求はスレッドが終わろうとする前に
-  実行します。テストを走らせるカーネルが追いつけば master に合わせます。
+  終わると、Linux master と同じく（`io_task_group_exiting`、044e5f30b3e0）、そのスレッドが投入した
+  要求をすぐに取り消します。差分テストを走らせるカーネルである Linux 7.0 は、ひとりで終わる
+  スレッドのものと同じく待たせ続け、要求はファイルの準備ができてから `ECANCELED` で失敗します。
+  そのため、差分テストはその前には要求を探しません。
   登録したバッファーのヒュージページは、バッファーが入っている 4 KiB のページごとに RLIMIT_MEMLOCK を
   数えます（Linux はヒュージページ全体を、リングごとに 1 回だけ数えます）。リングは共有でしかマップできません（`MAP_PRIVATE` は `EINVAL`）。
   `IORING_ASYNC_CANCEL_OP` と `IORING_OP_LAST` 以降の操作を持つ
-  `IORING_OP_ASYNC_CANCEL` は、差分テストを走らせるカーネルである Linux 7.0 と同じく要求を
-  見つけません（`ENOENT`）。Linux master の `io_async_cancel_prep` は `EINVAL` で断ります。
-  テストを走らせるカーネルが追いつけば master に合わせます。位置のないファイル（パイプ、ソケット、端末、eventfd）はポーリング
+  `IORING_OP_ASYNC_CANCEL` は、Linux master の `io_async_cancel_prep` と同じく `EINVAL` で断ります
+  （85a58309c0d5）。差分テストを走らせるカーネルである Linux 7.0 では要求を見つけない
+  （`ENOENT`）ので、差分テストはこれを比べません。位置のないファイル（パイプ、ソケット、端末、eventfd）はポーリング
   できるものとみなし、それで読み出しがリングのバッファーを使う時点と、転送がそれを待つか
   どうかが決まります。
   空きのないノンブロッキングのソケットへの書き込みは、相手が送信をやめたあとも空きを待ちます。
@@ -1357,17 +1373,27 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   その見え方で読みます（両方が `/proc` にあるときだけ違いが出ますが、そうした呼び出しの
   多くは断ります）。`mount` や `fsmount` で作った proc ファイルシステムのデバイスは、外したあとも使われた
   ままです。Linux は次のために空けます。
+- **プロセスの `net` の中のファイルへのマウント**：Linux master（eeecea75ece2）と同じく、
+  何もマウントできません（`ENOENT`）。その修正のない Linux 7.0 ではマウントでき、次に名前を
+  引くと外れます。単体テストで確かめ、差分テストでは比べません。
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントだけで、ほかの型は、それがないカーネルと同じく
   `ENODEV` です。`fsopen` も同じです。proc ファイルシステムは、生成される
   `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
   確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
-  読み出し専用の proc ファイルシステム、proc ファイルシステムや `/proc` と `/dev` に
+  proc ファイルシステムや `/proc` と `/dev` に
   生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
   `mount_setattr` も）、proc 自身のオプション
   （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
-  バインドマウントは
-  `EOPNOTSUPP` で、プログラムはできないことを知れます。`fsmount` の
+  バインドマウントと `open_tree` の写し、`/proc` や `/dev` のリンク自身の `open_tree` の写し
+  （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
+  （`OPEN_TREE_NAMESPACE`）は
+  `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
+  ファイルシステムの中へ、ほかのファイルシステムのファイルや tmpfs をマウントするのも同じです。
+  ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
+  `self` や `thread-self` を通すと見えず、`pivot_root` や移動でそこが `/proc` になると見えなく
+  なります。生成されるもののバインドマウントは、それを通して書き込み用に開いたファイルがあっても
+  読み取り専用にできます。Linux では `EBUSY` です。`EOPNOTSUPP` になるのは、ほかに `fsmount` の
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）、`/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
   ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
@@ -1384,13 +1410,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc/sys/fs/binfmt_misc` はありません。そのため `/proc` や `/dev`（またはその中の
   ディレクトリ）のバインドマウントも、そこのディレクトリに生成されるものと `/dev/shm` の
   中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
-  きません。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
+  きません。`open_tree` の写しも、`AT_RECURSIVE` があっても同じです。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
   Linux がロックされた `/dev/shm` のために断るのと同じく `EINVAL` ですが、`/proc` や
   `/dev/pts` のものは作ります。Linux は下のロックされたマウントのために断ります（`EINVAL`）。
   `MS_REC` があれば、Linux と同じくどれも作ります。
   `/dev/shm` をアンマウントすると、その名前は見つからず（`ENOENT`）、`/dev` の一覧にも出ません。Linux では
   devtmpfs の空のディレクトリが見えます。
-  ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs だけで、記録する
+  ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs、BPF、proc の
+  ファイルシステムだけで、記録する
   メッセージはパラメーターとマウントし直しのものだけです。起動したときからある
   スーパーブロックのコンテキストは、共通のフラグ（`ro`、`sync` など）しか受け取りません。
   コンテキストはスーパーブロックをそのマウントで持つので、そのマウントがなくなると
@@ -1476,8 +1503,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
   そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
   ソケットの `system.sockprotoname` は、ここにはありません。
-- **Landlock**：ABI バージョン 8（Linux 7.0 と同じ）までです。Linux master の
-  9〜12 で加わったものはありません。記録のフラグは受け付けますが、何も記録しません。
+- **Landlock**：ABI バージョン 10 までです。Linux master の 11 と 12 で加わったものは
+  ありません。Linux 7.0 はバージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
+  （ae97330d1bd6）と、10 の UDP の権利（9a8ed15ce224、e61247a2e694）と
+  quiet のマスク（29752205db5f）は、差分テストでは比べず、単体テストで確かめています。記録のフラグは受け付けますが、何も記録しません。
   `landlock_restrict_self` は、Linux master（c2fe8b60b8e4）と同じく、スレッドの特権
   （`EPERM`）より先にフラグ（`EINVAL`）を確かめます。Linux 7.0 は逆の順です。差分テストでは
   なく単体テストで確かめています。ファイルの権利を扱わない層と、移動を許す層が重なったときの
@@ -1656,7 +1685,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （948e604aca8a。7.0 は入ります）。`pid_for_children` は、まだプロセスのない PID 名前空間も
   開きます（a3bdc23ba8ea。7.0 は `ENOENT`）。差分テストはこれらを比べず、単体テストで
   確かめています。
-- **名前空間**：ユーザーの名前空間には `user.max_*` の上限がありません。
+- **名前空間**：`/proc/sys/user` にあるのは名前空間の数の上限だけで、
+  `max_inotify_instances`、`max_inotify_watches`、`max_fanotify_groups`、
+  `max_fanotify_marks` はありません。どのユーザー名前空間のユーザーにも、`/proc/sys/fs` にある
+  マシンの上限を使います。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
+  `sysinfo` が示す 4 GiB から決めます。ネットワーク、PID、ユーザーの名前空間は、保つものが
+  なくなるとすぐ数から外れます（Linux では少し遅れることがあります）。あるユーザー名前空間の
+  資格情報で開いたファイルは、Linux と違い、その名前空間を数に残しません。
+  `/proc/<pid>/ns` のファイルのバインドマウントは、そのタスクがその時にいる名前空間を見せ、
+  どの名前空間も保ちません。Linux では、作ったときの名前空間のままで、それを保ちます。
   ダンプできないプロセスの
   `/proc` のファイルは最初の名前空間のルートのものです。Linux では、そのプロセスの
   名前空間がルートを対応させていればそのルートのものです。ネットワーク名前空間には、ループバックと、要求が作る veth の端のほかにインターフェースが
@@ -1750,8 +1787,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
-  `fib_multipath_use_neigh`、`auto_flowlabels` と、`all`、`default`、`lo`、veth の端の
-  `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6` だけで、Linux にはもっとたくさんあります。
+  `fib_multipath_use_neigh`、`auto_flowlabels`、`ip_default_ttl`、ICMP の制限（`icmp_msgs_per_sec` と
+  `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
+  動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
+  `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。
   最初の名前空間の値はホストのものではなく Linux の組み込みの値なので、新しい名前空間も
   そこから始まります。netconf の通知は、ファイルのない
   設定（プロキシ ARP と NDP、マルチキャストとブロードキャストの転送、リンクの落ちた

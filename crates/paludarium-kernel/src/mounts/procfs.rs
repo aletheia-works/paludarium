@@ -2,7 +2,6 @@
 //! `fs/proc/root.c`): the options `proc_parse_param` takes, the checks
 //! before the mount is made, and the mount itself, whose files are those of
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
-use paludarium_host::HostFs;
 use paludarium_types::Errno;
 use paludarium_vfs::mount_flags as mnt;
 
@@ -68,37 +67,39 @@ impl Procfs {
     /// `FS_USERNS_MOUNT`, `EPERM`); in a mount namespace that the first
     /// user namespace does not own, a proc file system already wholly
     /// there, whose locked flags the new one keeps, and whose locks it
-    /// takes (`mount_too_revealing`, `EPERM`); then, as for a tmpfs, the
-    /// caller's mounts (`EINVAL`) and a directory (`ENOTDIR`). The new
-    /// mount's files are the kernel's own `/proc`'s, so a read-only one,
-    /// which they could not keep from being written, and one with
-    /// `nosymfollow` are not supported (`EOPNOTSUPP`).
+    /// takes (`mount_too_revealing`, `EPERM`); then, as for a tmpfs, a
+    /// target that takes a mount ([`super::lock_mount`]), the caller's
+    /// mounts (`EINVAL`) and a directory (`ENOTDIR`). The new mount's files
+    /// are the kernel's own `/proc`'s, whose links its own walks follow, so
+    /// one with `nosymfollow` is not supported (`EOPNOTSUPP`).
     pub(super) fn mount(
         self,
         c: &Context<'_>,
         target: &[u8],
+        refused: bool,
         sb_flags: u64,
-        mut mount_flags: u32,
+        mount_flags: u32,
     ) -> Result<u64, Errno> {
         let namespaces = c.group.namespaces(c.tid);
         if !Self::capable(c) {
             return Err(Errno::EPERM);
         }
-        mount_flags |= self.read_only(sb_flags);
         let namespaced = c.files.namespaced();
         let locks = Self::revealing(c, mount_flags)?;
+        super::lock_mount(refused)?;
         if !super::check_mnt(c, &namespaces.mnt) {
             return Err(Errno::EINVAL);
         }
-        if namespaced.metadata(target, false)?.mode & 0o170000 != 0o040000 {
+        if !crate::files::mounts_directory(c, target)? {
             return Err(Errno::ENOTDIR);
         }
-        if mount_flags & (mnt::READONLY | mnt::NOSYMFOLLOW) != 0 {
+        if mount_flags & mnt::NOSYMFOLLOW != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
+        let read_only = self.read_only(sb_flags);
         let root = crate::files::proc_root(c, mount_flags, &namespaces.pid)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
-        namespaced.mount_generated(target, root, source, locks)?;
+        namespaced.mount_generated(target, root, source, locks, read_only)?;
         Ok(0)
     }
     /// `mount_capable` of a proc file system: CAP_SYS_ADMIN over the user
@@ -109,15 +110,10 @@ impl Procfs {
             .credentials
             .capable_in(CAP_SYS_ADMIN, namespaces.pid.owner())
     }
-    /// The mount flag the superblock flags `sb_flags` and the options make
-    /// read-only, if they do.
-    fn read_only(&self, sb_flags: u64) -> u32 {
-        let sb_flags = (sb_flags | self.sb_set) & !self.sb_clear;
-        if sb_flags & MS_RDONLY != 0 {
-            mnt::READONLY
-        } else {
-            0
-        }
+    /// Whether the superblock flags `sb_flags` and the options make the
+    /// superblock read-only, which is apart from whether the mount is.
+    fn read_only(&self, sb_flags: u64) -> bool {
+        (sb_flags | self.sb_set) & !self.sb_clear & MS_RDONLY != 0
     }
     /// `mount_too_revealing` for a new mount with the flags `mount_flags`:
     /// in a mount namespace the first user namespace does not own, the
@@ -135,26 +131,26 @@ impl Procfs {
     }
     /// `fsmount` of the context's superblock with the mount flags
     /// `mount_flags`: `mount_too_revealing` (`EPERM`), then, as for
-    /// `mount`, a read-only one or one with `nosymfollow` is not supported
-    /// (`EOPNOTSUPP`); the mount in a detached tree of its own, its path,
-    /// the pin that keeps it and its ID.
+    /// `mount`, one with `nosymfollow` is not supported (`EOPNOTSUPP`); the
+    /// mount in a detached tree of its own, its path, the pin that keeps it
+    /// and its ID.
     pub(super) fn fsmount(
         self,
         c: &Context<'_>,
-        mut mount_flags: u32,
+        mount_flags: u32,
     ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
-        mount_flags |= self.read_only(0);
         let locks = Self::revealing(c, mount_flags)?;
-        if mount_flags & (mnt::READONLY | mnt::NOSYMFOLLOW) != 0 {
+        if mount_flags & mnt::NOSYMFOLLOW != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
+        let read_only = self.read_only(0);
         let pid = c.group.namespaces(c.tid).pid.clone();
         let root = crate::files::proc_root(c, mount_flags, &pid)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
         let (point, pin, id, _) = c
             .files
             .namespaced()
-            .mount_detached_generated(root, source, locks)?;
+            .mount_detached_generated(root, source, locks, read_only)?;
         Ok((point, pin, id))
     }
 }

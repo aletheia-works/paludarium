@@ -137,8 +137,19 @@ pub(crate) fn removable_name(
 /// read-only. A file that is not there is the call's to find.
 pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(), Errno> {
     let fs = files.fs();
+    // One of the kernel's, on the mount the call came to it through; a link
+    // it follows out of `/proc` leads to a file on another.
+    if crate::files::Generated::of(path).kernels() {
+        let read_only = files
+            .generated_flags(path)
+            .is_some_and(|(_, read_only)| read_only);
+        return if read_only && !(follow && crate::proc::leads_out(path)) {
+            Err(EROFS)
+        } else {
+            Ok(())
+        };
+    }
     if !path.starts_with(b"/")
-        || generated(path)
         || !fs.read_only(path, follow).mount
         || fs.metadata(path, follow).is_err()
     {
@@ -1030,18 +1041,6 @@ pub(crate) fn remove_set_ids(creds: &Credentials, file: &dyn FileHandle) {
     }
     if kill != 0 {
         let _ = file.set_mode(stat.mode & 0o7777 & !kill);
-    }
-}
-
-/// `connect` and `sendto` to the socket file `raw` names, as Linux's
-/// `unix_find_bsd`: searching on the way there, and writing the file it finds,
-/// whatever it is.
-pub(crate) fn connect(files: &Files, creds: &Credentials, raw: &[u8]) -> Result<(), Errno> {
-    const AT_FDCWD: u64 = -100i64 as u64;
-    may_follow_links(files, creds, AT_FDCWD, raw, true)?;
-    match search(files, creds, AT_FDCWD, raw, true)?.file {
-        Some(file) => permission(creds, &file, MAY_WRITE),
-        None => Ok(()),
     }
 }
 

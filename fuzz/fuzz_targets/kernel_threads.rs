@@ -36,9 +36,9 @@ fuzz_target!(|data: &[u8]| {
             rip: GuestAddr(0x400000),
         },
     );
-    if let Some((mut child, t)) = kernel.take_child() {
-        child.finish_thread(&t, &mem);
+    if let Some((mut child, mut t)) = kernel.take_child() {
+        child.finish_thread(&mut t, &mem);
     }
-    kernel.finish_thread(&thread, &mem);
+    kernel.finish_thread(&mut thread, &mem);
     assert_eq!(kernel.thread_group().active_threads(), 0);
 });

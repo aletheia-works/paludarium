@@ -5,15 +5,21 @@
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
 
+const WRITE_CALL: u64 = 1;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const SOCKET: u64 = 41;
 const CONNECT: u64 = 42;
+const SENDTO: u64 = 44;
 const BIND: u64 = 49;
+const LISTEN: u64 = 50;
 const FTRUNCATE: u64 = 77;
 const MKDIR: u64 = 83;
 const RENAME: u64 = 82;
 const LINK: u64 = 86;
+const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
+const SETXATTR: u64 = 188;
 const RENAMEAT2: u64 = 316;
 const CREATE_RULESET: u64 = 444;
 const ADD_RULE: u64 = 445;
@@ -23,6 +29,8 @@ const FDCWD: u64 = -100_i64 as u64;
 const O_PATH: u64 = 0o10_000_000;
 const EXCHANGE: u64 = 2;
 const WHITEOUT: u64 = 4;
+const STREAM: u64 = 1;
+const DGRAM: u64 = 2;
 
 // LANDLOCK_ACCESS_FS_*.
 const EXECUTE: u64 = 1 << 0;
@@ -34,17 +42,23 @@ const MKDIRS: u64 = 1 << 7;
 const MKFILE: u64 = 1 << 8;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
+const RESOLVE_UNIX: u64 = 1 << 16;
 /// All that moving and replacing files and directories asks for.
 const MOVE: u64 = RMDIR | RMFILE | MKDIRS | MKFILE | REFER;
 // LANDLOCK_ACCESS_NET_*.
 const BIND_TCP: u64 = 1 << 0;
 const CONNECT_TCP: u64 = 1 << 1;
+const BIND_UDP: u64 = 1 << 2;
+const SEND_UDP: u64 = 1 << 3;
 
 const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EXDEV: i64 = -18;
 const EINVAL: i64 = -22;
+const EPROTOTYPE: i64 = -91;
+const EOPNOTSUPP: i64 = -95;
 const EAFNOSUPPORT: i64 = -97;
+const ECONNREFUSED: i64 = -111;
 
 /// A layer: the rights it handles, and its rules.
 type Layer<'a> = (u64, &'a [(&'a str, u64)]);
@@ -101,6 +115,43 @@ impl Env {
         }
         self.make(&format!("{base}/a/f"));
         self.make(&format!("{base}/b/g"));
+    }
+    fn unix(&mut self, kind: u64) -> u64 {
+        let fd = self.call(SOCKET, [1, kind, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        fd as u64
+    }
+    /// The address of `path` at `slot`, and its length.
+    fn address(&self, slot: u64, path: &str) -> (u64, u64) {
+        let at = self.put(slot, &format!("\u{1}\0{path}"));
+        (at, path.len() as u64 + 3)
+    }
+    /// A socket of `kind` bound to `path`, listening if a stream's.
+    fn serve(&mut self, kind: u64, path: &str) -> u64 {
+        let fd = self.unix(kind);
+        let (at, len) = self.address(0x50, path);
+        assert_eq!(self.call(BIND, [fd, at, len, 0, 0]), 0, "{path}");
+        if kind == STREAM {
+            assert_eq!(self.call(LISTEN, [fd, 8, 0, 0, 0]), 0);
+        }
+        fd
+    }
+    /// What a new socket of `kind` gets that connects to `path`.
+    fn connects(&mut self, kind: u64, path: &str) -> i64 {
+        let fd = self.unix(kind);
+        let (at, len) = self.address(0x50, path);
+        let got = self.call(CONNECT, [fd, at, len, 0, 0]);
+        self.call(CLOSE, [fd, 0, 0, 0, 0]);
+        got
+    }
+    /// What `fd` gets that sends a byte to `path`.
+    fn sends(&mut self, fd: u64, path: &str) -> i64 {
+        let (at, len) = self.address(0x50, path);
+        self.send(fd, at, [at, len])
+    }
+    /// `sendto` of the byte at `at`, to the address and length `to`.
+    fn send(&mut self, fd: u64, at: u64, to: [u64; 2]) -> i64 {
+        self.call6(SENDTO, [fd, at, 1, 0, to[0], to[1]])
     }
 }
 
@@ -527,4 +578,334 @@ fn a_tcp_address_is_looked_at_before_its_port() {
         let got = check(&mut e, false, CONNECT, V4, port, 127, 16);
         assert_ne!(got, EACCES, "{port}");
     }
+}
+
+/// ABI 9: a socket's file is found by `connect` and by a send only where a
+/// rule allows `RESOLVE_UNIX`, unless a thread of the same domain or of one
+/// below it made the socket.
+#[test]
+fn a_socket_file_is_resolved_only_where_a_rule_allows_it() {
+    let mut e = Env::new();
+    for dir in ["/tmp/open", "/tmp/shut"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    for (kind, name) in [(STREAM, "s"), (DGRAM, "d")] {
+        e.serve(kind, &format!("/tmp/open/{name}"));
+        e.serve(kind, &format!("/tmp/shut/{name}"));
+        e.serve(kind, &format!("/tmp/shut/{name}2"));
+    }
+    assert_eq!(e.two(SYMLINK, "/tmp/shut/s", "/tmp/open/link"), 0);
+    e.make("/tmp/shut/file");
+    // Descriptors of both directories and of sockets' files there, one of
+    // them removed.
+    e.serve(STREAM, "/tmp/shut/gone");
+    let [open, shut, held, gone] = ["/tmp/open", "/tmp/shut", "/tmp/shut/s", "/tmp/shut/gone"]
+        .map(|path| e.on(OPEN, path, [O_PATH, 0]));
+    assert_eq!(e.on(UNLINK, "/tmp/shut/gone", [0, 0]), 0);
+    let before = e.unix(DGRAM);
+    let (at, len) = e.address(0x50, "/tmp/shut/d");
+    assert_eq!(e.call(CONNECT, [before, at, len, 0, 0]), 0);
+
+    assert_eq!(e.ruleset(&[1 << 17]), EINVAL);
+    let ruleset = e.ruleset(&[RESOLVE_UNIX]);
+    assert_eq!(e.beneath(ruleset, "/tmp/open", RESOLVE_UNIX), 0);
+    // A right that a file's own rule may give, too.
+    assert_eq!(e.beneath(ruleset, "/tmp/shut/s2", RESOLVE_UNIX), 0);
+    assert_eq!(e.beneath(ruleset, "/tmp/shut/d2", RESOLVE_UNIX), 0);
+    e.enforce(ruleset);
+
+    let socket = e.unix(DGRAM);
+    for (path, kind, want) in [
+        ("/tmp/open/s", STREAM, 0),
+        ("/tmp/open/d", DGRAM, 0),
+        ("/tmp/shut/s2", STREAM, 0),
+        ("/tmp/shut/d2", DGRAM, 0),
+        ("/tmp/shut/s", STREAM, EACCES),
+        ("/tmp/shut/d", DGRAM, EACCES),
+        // Where the link leads decides, not where it is.
+        ("/tmp/open/link", STREAM, EACCES),
+        // What is wrong with the file or the socket comes first.
+        ("/tmp/shut/file", STREAM, ECONNREFUSED),
+        ("/tmp/shut/s", DGRAM, EPROTOTYPE),
+    ] {
+        assert_eq!(e.connects(kind, path), want, "{path}");
+        if kind == DGRAM {
+            let sent = if want == 0 { 1 } else { want };
+            assert_eq!(e.sends(socket, path), sent, "{path}");
+        }
+    }
+    // A link of /proc leads past no rule.
+    for (link, want) in [
+        (format!("{open}/s"), 0),
+        (format!("{shut}/s2"), 0),
+        (format!("{shut}/s"), EACCES),
+        (held.to_string(), EACCES),
+        (gone.to_string(), EACCES),
+    ] {
+        let path = format!("/proc/self/fd/{link}");
+        assert_eq!(e.connects(STREAM, &path), want, "{path}");
+    }
+    // One connected before looks up no file.
+    assert_eq!(e.send(before, at, [0, 0]), 1);
+
+    // A socket this domain made is in reach without a rule, for it and for a
+    // domain below; to the one below, its own is and this one's is not if it
+    // handles the right as well.
+    e.serve(STREAM, "/tmp/shut/mine");
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), 0);
+    let other = e.ruleset(&[1 << 2]);
+    e.enforce(other);
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), 0);
+    let nested = e.ruleset(&[RESOLVE_UNIX]);
+    e.enforce(nested);
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), EACCES);
+    assert_eq!(e.connects(STREAM, "/tmp/open/s"), EACCES);
+    e.serve(STREAM, "/tmp/shut/nested");
+    assert_eq!(e.connects(STREAM, "/tmp/shut/nested"), 0);
+}
+
+/// A descriptor of a bound socket's file is the file's, whose attributes
+/// are its file system's; the socket's own takes only `user.*` ones.
+#[test]
+fn an_o_path_descriptor_of_a_socket_file_has_the_files_attributes() {
+    let mut e = Env::new();
+    let socket = e.serve(DGRAM, "/tmp/x");
+    let file = e.on(OPEN, "/tmp/x", [O_PATH, 0]);
+    assert!(file >= 0, "{file}");
+    for (fd, want) in [(file as u64, 0), (socket, EOPNOTSUPP)] {
+        let path = e.put(0, &format!("/proc/self/fd/{fd}"));
+        for (name, want) in [("trusted.a", want), ("user.a", 0)] {
+            let name = e.put(1, name);
+            assert_eq!(e.call(SETXATTR, [path, name, path, 1, 0]), want, "{fd}");
+        }
+    }
+}
+
+const IOCTL: u64 = 16;
+const SENDFILE: u64 = 40;
+const SENDMSG: u64 = 46;
+const UNSHARE: u64 = 272;
+const UNSPEC: u16 = 0;
+const V4: u16 = 2;
+const V6: u16 = 10;
+const EFAULT: i64 = -14;
+const EDESTADDRREQ: i64 = -89;
+
+impl Env {
+    /// A network of its own, its loopback up.
+    fn network(&mut self) {
+        assert_eq!(self.call(UNSHARE, [0x4000_0000, 0, 0, 0, 0]), 0);
+        let fd = self.inet(V4, DGRAM);
+        // SIOCSIFFLAGS of `lo`, IFF_UP
+        let at = self.words(0x50, &[u64::from_le_bytes(*b"lo\0\0\0\0\0\0"), 0, 1, 0, 0]);
+        assert_eq!(self.call(IOCTL, [fd, 0x8914, at, 0, 0]), 0);
+    }
+    fn inet(&mut self, family: u16, kind: u64) -> u64 {
+        let fd = self.call(SOCKET, [u64::from(family), kind, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        fd as u64
+    }
+    /// The loopback's address of `family`, or IPv4's as `AF_UNSPEC` (`any`
+    /// for 0.0.0.0), with `port`.
+    fn name(&self, family: u16, port: u16, any: bool) -> u64 {
+        let mut raw = [0u8; 28];
+        raw[..2].copy_from_slice(&family.to_le_bytes());
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        match (family, any) {
+            (_, true) => {}
+            (V6, _) => raw[23] = 1,
+            _ => raw[4..8].copy_from_slice(&[127, 0, 0, 1]),
+        }
+        let at = self.put(0x51, "");
+        self.m.write(GuestAddr(at), &raw).unwrap();
+        at
+    }
+    fn binds(&mut self, fd: u64, family: u16, port: u16) -> i64 {
+        let at = self.name(family, port, true);
+        self.call(BIND, [fd, at, 28, 0, 0])
+    }
+    fn joins(&mut self, fd: u64, family: u16, port: u16) -> i64 {
+        let at = self.name(family, port, false);
+        self.call(CONNECT, [fd, at, 28, 0, 0])
+    }
+    /// `sendto` of one byte to the address.
+    fn datagram(&mut self, fd: u64, family: u16, port: u16) -> i64 {
+        let at = self.name(family, port, false);
+        self.send(fd, at, [at, 28])
+    }
+}
+
+/// ABI 10: a UDP socket's `bind` needs the right for its port, and what
+/// names a port to send to needs the other for that one.
+#[test]
+fn a_udp_socket_binds_and_sends_only_to_the_ports_allowed() {
+    for family in [V4, V6] {
+        let mut e = Env::new();
+        e.network();
+        let server = e.inet(family, DGRAM);
+        assert_eq!(e.binds(server, family, 81), 0);
+        let ruleset = e.ruleset(&[0, BIND_UDP | SEND_UDP]);
+        e.port(ruleset, 80, BIND_UDP);
+        e.port(ruleset, 81, SEND_UDP);
+        e.enforce(ruleset);
+
+        let fd = e.inet(family, DGRAM);
+        // Port 0 asks for any port, which no rule allows here.
+        for port in [0, 81, 9] {
+            assert_eq!(e.binds(fd, family, port), EACCES, "{port}");
+        }
+        // Nor may it take a port on its way: the one it names is allowed.
+        assert_eq!(e.joins(fd, family, 81), EACCES);
+        assert_eq!(e.datagram(fd, family, 81), EACCES);
+        assert_eq!(e.call6(SENDTO, [fd, 0, 0, 0, 0, 0]), EACCES);
+        let at = e.put(0x52, "x");
+        assert_eq!(e.call(WRITE_CALL, [fd, at, 1, 0, 0]), EACCES);
+        // To name no port takes none.
+        assert_eq!(e.joins(fd, UNSPEC, 9), 0);
+
+        assert_eq!(e.binds(fd, family, 80), 0);
+        assert_eq!(e.datagram(fd, family, 81), 1);
+        for port in [80, 9] {
+            assert_eq!(e.datagram(fd, family, port), EACCES, "{port}");
+            assert_eq!(e.joins(fd, family, port), EACCES, "{port}");
+        }
+        assert_eq!(e.call(WRITE_CALL, [fd, at, 1, 0, 0]), EDESTADDRREQ);
+        assert_eq!(e.joins(fd, family, 81), 0);
+        assert_eq!(e.call(WRITE_CALL, [fd, at, 1, 0, 0]), 1);
+        assert_eq!(e.call6(SENDTO, [fd, at, 1, 0, 0, 0]), 1);
+        // The address of a send counts, not the one connected to.
+        assert_eq!(e.datagram(fd, family, 9), EACCES);
+
+        // sendmsg's address, with no data.
+        let name = e.name(family, 9, false);
+        let header = e.words(0x50, &[name, 28, 0, 0, 0, 0, 0]);
+        assert_eq!(e.call(SENDMSG, [fd, header, 0, 0, 0]), EACCES);
+
+        // What is wrong with the address comes first, and the data after.
+        let name = e.name(family, 9, false);
+        assert_eq!(e.send(fd, name, [name, 1]), EINVAL);
+        assert_eq!(e.send(fd, name, [name, 15]), EINVAL);
+        assert_eq!(e.send(fd, 8, [name, 28]), EACCES);
+        let name = e.name(family, 81, false);
+        assert_eq!(e.send(fd, 8, [name, 28]), EFAULT);
+    }
+}
+
+/// An IPv4 socket sends to an address of no family as to IPv4's, so its port
+/// is the one asked for; an IPv6 one may not name such an address at all.
+#[test]
+fn a_datagram_to_an_address_of_no_family_is_ipv4s() {
+    let mut e = Env::new();
+    e.network();
+    let server = e.inet(V4, DGRAM);
+    assert_eq!(e.binds(server, V4, 81), 0);
+    let (four, six) = (e.inet(V4, DGRAM), e.inet(V6, DGRAM));
+    assert_eq!(e.binds(four, V4, 80), 0);
+    assert_eq!(e.binds(six, V6, 82), 0);
+    assert_eq!(e.datagram(four, UNSPEC, 81), 1);
+    let buffer = e.put(0x52, "");
+    let got = e.call6(45, [server, buffer, 8, 0x40, 0, 0]);
+    assert_eq!(got, 1);
+    let ruleset = e.ruleset(&[0, SEND_UDP]);
+    e.port(ruleset, 81, SEND_UDP);
+    e.enforce(ruleset);
+    assert_eq!(e.datagram(four, UNSPEC, 81), 1);
+    assert_eq!(e.datagram(four, UNSPEC, 9), EACCES);
+    let name = e.name(UNSPEC, 81, false);
+    assert_eq!(e.send(four, name, [name, 15]), EINVAL);
+    assert_eq!(e.datagram(six, UNSPEC, 81), EACCES);
+}
+
+/// A port a socket takes on its way is asked for only of a layer that
+/// handles binding, and a rule for port 0 allows it.
+#[test]
+fn a_udp_socket_takes_a_port_where_port_0_is_allowed() {
+    let mut e = Env::new();
+    e.network();
+    let ruleset = e.ruleset(&[0, SEND_UDP]);
+    e.port(ruleset, 81, SEND_UDP);
+    e.enforce(ruleset);
+    let fd = e.inet(V4, DGRAM);
+    assert_eq!(e.datagram(fd, V4, 81), 1);
+    let ruleset = e.ruleset(&[0, BIND_UDP]);
+    e.port(ruleset, 0, BIND_UDP);
+    e.enforce(ruleset);
+    let fd = e.inet(V4, DGRAM);
+    assert_eq!(e.joins(fd, V4, 81), 0);
+    let fd = e.inet(V4, DGRAM);
+    assert_eq!(e.binds(fd, V4, 0), 0);
+    let fd = e.inet(V4, DGRAM);
+    assert_eq!(e.binds(fd, V4, 7000), EACCES);
+    // No TCP socket is asked for a UDP right.
+    let fd = e.inet(V4, STREAM);
+    assert_eq!(e.binds(fd, V4, 7000), 0);
+    assert_eq!(e.joins(fd, V4, 7001), ECONNREFUSED);
+}
+
+/// A file sent to a UDP socket is a send of its own, and a TCP socket that
+/// would connect as it sends (`MSG_FASTOPEN`) connects.
+#[test]
+fn other_ways_to_send_ask_as_well() {
+    let mut e = Env::new();
+    e.network();
+    let ruleset = e.ruleset(&[0, BIND_UDP | CONNECT_TCP]);
+    e.enforce(ruleset);
+    let file = e.on(OPEN, "/tmp/m/f", [1, 0]);
+    let at = e.put(0x52, "x");
+    assert_eq!(e.call(WRITE_CALL, [file as u64, at, 1, 0, 0]), 1);
+    let file = e.on(OPEN, "/tmp/m/f", [0, 0]);
+    let fd = e.inet(V4, DGRAM);
+    assert_eq!(e.call(SENDFILE, [fd, file as u64, 0, 1, 0]), EACCES);
+    let fd = e.inet(V4, STREAM);
+    let to = e.name(V4, 81, false);
+    let got = e.call6(SENDTO, [fd, at, 1, 0x2000_0000, to, 16]);
+    assert_eq!(got, EACCES);
+}
+
+/// The masks and the rule flag that keep denials out of the log: nothing is
+/// logged here, so only what is wrong with them shows.
+#[test]
+fn quiet_masks_and_rules_are_checked_and_allow_nothing() {
+    const ENOMSG: i64 = -42;
+    const E2BIG: i64 = -7;
+    const SIGNAL: u64 = 1 << 1;
+    let mut e = Env::new();
+    for (attr, want) in [
+        (&[READ, BIND_UDP, SIGNAL, WRITE, 0, 0][..], EINVAL),
+        (&[READ, BIND_UDP, SIGNAL, 0, SEND_UDP, 0], EINVAL),
+        (&[READ, BIND_UDP, SIGNAL, 0, 0, 1], EINVAL),
+        (&[0, 0, 0, READ, 0, 0], EINVAL),
+        (&[0, 0, 0, 0, 0, 0], ENOMSG),
+        (&[READ, 0, 0, READ, 0, 0, 1], E2BIG),
+    ] {
+        assert_eq!(e.ruleset(attr), want, "{attr:?}");
+    }
+    let quiet = e.ruleset(&[READ, BIND_UDP, SIGNAL, READ, BIND_UDP, SIGNAL, 0]);
+    let files = e.ruleset(&[READ, BIND_UDP, 0, READ]);
+    assert!(quiet >= 0 && files >= 0);
+    let parent = e.on(OPEN, "/tmp/m/d", [O_PATH, 0]) as u64;
+    let mut rule = |ruleset: i64, kind: u64, words: [u64; 2], flags: u64| {
+        let at = e.words(0x50, &words);
+        e.call(ADD_RULE, [ruleset as u64, kind, at, flags, 0])
+    };
+    for (ruleset, kind, words, flags, want) in [
+        (quiet, 1, [0, parent], 0, ENOMSG),
+        (quiet, 1, [0, parent], 1, 0),
+        (quiet, 1, [WRITE, parent], 1, EINVAL),
+        (quiet, 1, [0, parent], 2, EINVAL),
+        (quiet, 1, [0, parent], 3, EINVAL),
+        (quiet, 2, [0, 80], 0, ENOMSG),
+        (quiet, 2, [0, 80], 1, 0),
+        (quiet, 2, [0, 1 << 16], 1, EINVAL),
+        // A ruleset that keeps nothing of the kind out of the log.
+        (files, 2, [BIND_UDP, 80], 1, EINVAL),
+        (files, 2, [BIND_UDP, 80], 0, 0),
+        (files, 1, [READ, parent], 1, 0),
+    ] {
+        let got = rule(ruleset, kind, words, flags);
+        assert_eq!(got, want, "{kind} {words:?} {flags}");
+    }
+    e.enforce(quiet);
+    assert_eq!(e.on(OPEN, "/tmp/m/d/g", [0, 0]), EACCES);
+    assert_eq!(e.call(CREATE_RULESET, [0, 0, 1, 0, 0]), 10);
 }

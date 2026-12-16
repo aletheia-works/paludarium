@@ -485,10 +485,9 @@ fn name(c: &Context<'_>, at: u64, empty: bool) -> Result<Vec<u8>, Errno> {
     Ok(name)
 }
 
-/// Runs a file request, and says whether it fails its link: only an open, a
-/// close, an `IORING_OP_FADVISE`, a pipe, an install and a file that is not
-/// found do (`req_set_fail`).
-pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
+/// Runs a file request. Any error fails its link, as Linux master's
+/// `io_issue_sqe` has it (9ed19503a7b3).
+pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> i32 {
     let res = |r: Result<u64, Errno>| r.map_or_else(|e| -e.0, |v| v as i32);
     match &fs.op {
         Op::Open {
@@ -498,31 +497,25 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
             mode,
             resolve,
             slot,
-        } => {
-            let done = crate::files::with_names(&fs.names, || {
-                let asked = (*flags, *mode, *resolve);
-                open(c, *dir, fs.names[0].0, asked, how.is_some(), *slot, ring)
-            });
-            (done, done < 0)
-        }
+        } => crate::files::with_names(&fs.names, || {
+            let asked = (*flags, *mode, *resolve);
+            open(c, *dir, fs.names[0].0, asked, how.is_some(), *slot, ring)
+        }),
         Op::Close { fd, slot } => {
-            let done = if *slot != 0 {
+            if *slot != 0 {
                 res(remove_fixed(ring, *slot - 1))
             } else {
                 res(close(c, *fd))
-            };
-            (done, done < 0)
+            }
         }
         Op::Call { number, a, .. } => {
             let done = crate::files::with_names(&fs.names, || crate::files::run(c, *number, *a));
-            (res(done), false)
+            res(done)
         }
-        // `io_fsetxattr` and `io_fgetxattr` fail no link but for a file
-        // they do not find.
         &Op::Xattr { set, fd, fixed, a } => {
             let found = match file_of(c, ring, fd, fixed) {
                 Ok(found) => found,
-                Err(e) => return (-e.0, true),
+                Err(e) => return -e.0,
             };
             let done = crate::files::with_names(&fs.names, || {
                 if set {
@@ -531,38 +524,29 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
                     crate::files::fgetxattr_open(c, &found, [a[0], a[1], a[2]])
                 }
             });
-            (res(done), false)
+            res(done)
         }
         // `io_install_fixed_fd`: `receive_fd`, a descriptor of the same open
         // file with its own close-on-exec flag.
-        &Op::Install { slot, cloexec } => {
-            let done = match file_of(c, ring, slot, true) {
-                Ok(found) => res(c
-                    .files
-                    .allocate(found.received(cloexec), 0, c.group.nofile())
-                    .map(u64::from)),
-                Err(e) => -e.0,
-            };
-            (done, done < 0)
-        }
-        &Op::Pipe { at, flags, slot } => {
-            let done = res(pipe(c, ring, at, flags, slot));
-            (done, done < 0)
-        }
+        &Op::Install { slot, cloexec } => match file_of(c, ring, slot, true) {
+            Ok(found) => res(c
+                .files
+                .allocate(found.received(cloexec), 0, c.group.nofile())
+                .map(u64::from)),
+            Err(e) => -e.0,
+        },
+        &Op::Pipe { at, flags, slot } => res(pipe(c, ring, at, flags, slot)),
         Op::Madvise { addr, len, advice } => {
             let a = [*addr, *len, u64::from(*advice), 0, 0, 0];
-            (res(crate::syscalls::madvise(c, a)), false)
+            res(crate::syscalls::madvise(c, a))
         }
         Op::File { op, fd, fixed, a } => {
             let found = match file_of(c, ring, *fd, *fixed) {
                 Ok(found) => found,
-                Err(e) => return (-e.0, true),
+                Err(e) => return -e.0,
             };
             match *op {
-                OP_FADVISE => {
-                    let done = res(crate::files::fadvise(&found.file, a[0], a[1], a[2]));
-                    (done, done < 0)
-                }
+                OP_FADVISE => res(crate::files::fadvise(&found.file, a[0], a[1], a[2])),
                 OP_FALLOCATE => {
                     let range = (a[1] as i64, a[2] as i64);
                     let done = crate::inotify::unnoticed(|| {
@@ -571,13 +555,13 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, fs: &Fs) -> (i32, bool) {
                     if done.is_ok() {
                         crate::files::notify_open(c, &found, crate::inotify::MODIFY);
                     }
-                    (res(done), false)
+                    res(done)
                 }
                 OP_SYNC_FILE_RANGE => {
                     let done = crate::files::sync_file_range_open(&found.file, a[0], a[1], a[2]);
-                    (res(done), false)
+                    res(done)
                 }
-                _ => (res(crate::files::ftruncate_open(c, &found, a[0])), false),
+                _ => res(crate::files::ftruncate_open(c, &found, a[0])),
             }
         }
     }

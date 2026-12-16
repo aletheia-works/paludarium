@@ -566,6 +566,18 @@ fn scheduling_policies_are_kept_and_reported() {
         .unwrap();
     assert_eq!(f.ret(314, &[0, DATA + 0x100, 0]), 0);
     assert_eq!(sched_attributes(&mut f, 0).5, [0, 200]);
+    // Only -1 is: another negative one is past the capacity (Linux master,
+    // 8127ec8458df), where Linux 7.0 takes it.
+    for at in [48, 52] {
+        for value in [0xffff_fffeu32, 0x8000_0000, 0x7fff_ffff, 1025] {
+            let mut clamps = [0u8; 8];
+            clamps[at - 48..at - 44].copy_from_slice(&value.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x100 + 48), &clamps).unwrap();
+            let set = f.ret(314, &[0, DATA + 0x100, 0]);
+            assert_eq!(set, einval, "{at} {value:#x}");
+        }
+    }
+    assert_eq!(sched_attributes(&mut f, 0).5, [0, 200]);
     f.mem
         .write(GuestAddr(DATA + 0x100 + 48), &[0, 1, 0, 0, 0, 0, 0, 0])
         .unwrap();
@@ -5776,18 +5788,18 @@ fn landlock_restricts_access_beneath_its_rules() {
         assert_eq!(f.ret(3, &[fd]), 0);
     }
     // The version, and the attribute's checks.
-    assert_eq!(f.ret(444, &[0, 0, 1]), 8);
+    assert_eq!(f.ret(444, &[0, 0, 1]), 10);
     assert_eq!(f.ret(444, &[0, 0, 2]), 31);
     assert_eq!(f.ret(444, &[0, 0, 4]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 8, 1]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[0, 8, 0]), errno(Errno::EFAULT));
     assert_eq!(f.ret(444, &[DATA, 4, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 4097, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA), &[0; 32]).unwrap();
+    f.mem.write(GuestAddr(DATA), &[0; 56]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 8, 0]), errno(Errno(42)));
-    f.mem.write(GuestAddr(DATA + 24), &[1]).unwrap();
-    assert_eq!(f.ret(444, &[DATA, 32, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA + 24), &[0]).unwrap();
+    f.mem.write(GuestAddr(DATA + 48), &[1]).unwrap();
+    assert_eq!(f.ret(444, &[DATA, 56, 0]), errno(Errno(7)));
+    f.mem.write(GuestAddr(DATA + 48), &[0]).unwrap();
     f.mem.write(GuestAddr(DATA + 16), &[4]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 24, 0]), errno(Errno::EINVAL));
     f.mem.write(GuestAddr(DATA + 16), &[0]).unwrap();
@@ -6334,7 +6346,7 @@ mod kernel_faults {
         });
         bound(&f);
         let before = all_counts(&f);
-        f.kernel.finish_thread(&f.thread, &f.mem);
+        f.kernel.finish_thread(&mut f.thread, &f.mem);
         let after = all_counts(&f);
         paludarium_mmu::faults::unbind();
         assert_eq!(grown(before, after), [0, 0, 0]);
@@ -9280,12 +9292,25 @@ mod io_uring {
             batch(&mut f, &r, &[cancel(9, 0, 2, read as i32)]),
             [(9, 0), (1, -125)]
         );
-        // An operation past `IORING_OP_LAST` matches no request, as on
-        // Linux 7.0; Linux master's `io_async_cancel_prep` refuses it
-        // (`EINVAL`).
+        // An operation past `IORING_OP_LAST` is refused (Linux master's
+        // 85a58309c0d5; on 7.0 it matches no request), but not by
+        // IORING_REGISTER_SYNC_CANCEL, where it matches none.
         let mut past_last = cancel(9, 0, 32, 0);
         past_last[24..28].copy_from_slice(&255u32.to_le_bytes());
+        assert_eq!(one(&mut f, &r, &past_last), -22);
+        past_last[24..28].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(one(&mut f, &r, &past_last), -22);
+        past_last[24..28].copy_from_slice(&64u32.to_le_bytes());
         assert_eq!(one(&mut f, &r, &past_last), -2);
+        let mut sync = [0u8; 64];
+        sync[12..16].copy_from_slice(&32u32.to_le_bytes());
+        sync[16..32].fill(0xff);
+        sync[32] = 255;
+        f.mem.write(GuestAddr(DATA + 0x400), &sync).unwrap();
+        assert_eq!(
+            f.ret(427, &[r.fd, 24, DATA + 0x400, 1]),
+            errno(Errno::ENOENT)
+        );
         for refused in [
             cancel(9, 0, 1 << 6, 0),
             cancel(9, 0, 4 | 2, 0),
@@ -9315,23 +9340,48 @@ mod io_uring {
         );
     }
 
-    /// Forks, has the child submit the entry pushed at `slot` and exit,
-    /// its whole process with `group`, and gives the parent's completions.
+    /// How a child's thread exits.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Exit {
+        /// Its whole process exits (`exit_group`).
+        Group,
+        /// It exits as the process's last thread, which ends that too.
+        Last,
+        /// It exits while another thread of its process runs on.
+        Alone,
+    }
+
+    impl Exit {
+        fn run(self, child: &mut Kernel, thread: &mut Thread, memory: &AddressSpace) {
+            match self {
+                Exit::Group => child.group.stop(ExitStatus::Exited(0)),
+                Exit::Last => {}
+                Exit::Alone => child.group.register(999_999, Arc::default()),
+            }
+            child.finish_thread(thread, memory);
+        }
+    }
+
+    /// Forks, has the child submit `sqes` in one call and exit as `exit`
+    /// says, and gives the parent's completions.
     fn child_submits_and_exits(
         f: &mut Fixture,
         r: &Ring,
-        sqe: &[u8; 64],
-        group: bool,
+        sqes: &[[u8; 64]],
+        exit: Exit,
     ) -> Vec<(u64, i32)> {
-        let slot = u32_at(f, r.rings + 4) & 3;
-        push(f, r, slot, sqe);
+        for sqe in sqes {
+            let slot = u32_at(f, r.rings + 4) & 3;
+            push(f, r, slot, sqe);
+        }
+        let count = sqes.len() as u64;
         f.ret(57, &[0; 6]);
         let (mut child, mut thread) = f.kernel.take_child().unwrap();
         let memory = child.take_spawn_memory().unwrap();
         thread.cpu.gpr[reg::RAX] = 426;
         for (at, v) in [reg::RDI, reg::RSI, reg::RDX, reg::R10]
             .iter()
-            .zip([r.fd, 1, 0, 0])
+            .zip([r.fd, count, 0, 0])
         {
             thread.cpu.gpr[*at] = v;
         }
@@ -9339,43 +9389,39 @@ mod io_uring {
             rip: GuestAddr(0x1000),
         };
         assert_eq!(child.handle(&mut thread, &memory, reason), Next::Resume);
-        assert_eq!(thread.cpu.gpr[reg::RAX], 1);
-        if group {
-            child.group.stop(ExitStatus::Exited(0));
-        }
-        child.finish_thread(&thread, &memory);
+        assert_eq!(thread.cpu.gpr[reg::RAX], count);
+        exit.run(&mut child, &mut thread, &memory);
         reap(f, r)
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// reads waiting until their files are ready, as Linux 7.0 does (Linux
-    /// master's `io_task_group_exiting` cancels them at a whole process's
-    /// exit).
+    /// The exit of a whole process, by `exit_group` or its last thread's
+    /// `exit`, cancels its reads (Linux master's 044e5f30b3e0), and a
+    /// thread's alone leaves them waiting until their files are ready, as
+    /// Linux 7.0 does at both.
     #[test]
-    fn an_exit_leaves_its_reads_waiting() {
+    fn an_exit_of_the_process_cancels_its_reads() {
         let mut f = fixture();
         let r = ring(&mut f);
         let (ends, buf) = (DATA + 0x300, DATA + 0x800);
         assert_eq!(f.ret(293, &[ends, 0]), 0);
         let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
-        for group in [true, false] {
-            assert_eq!(
-                child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), group),
-                []
-            );
+        let wait = [rw(READ, read, HERE, buf, 8)];
+        for exit in [Exit::Group, Exit::Last] {
+            let done = child_submits_and_exits(&mut f, &r, &wait, exit);
+            assert_eq!(done, [(1, -125)], "{exit:?}");
         }
+        assert_eq!(child_submits_and_exits(&mut f, &r, &wait, Exit::Alone), []);
         f.mem.write(GuestAddr(DATA), b"ab").unwrap();
         assert_eq!(f.ret(1, &[write, DATA, 2]), 2);
-        assert_eq!(reap(&mut f, &r), [(1, -125), (1, -125)]);
+        assert_eq!(reap(&mut f, &r), [(1, -125)]);
         assert_eq!(f.ret(0, &[read, buf, 8]), 2);
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves the
-    /// requests it drained held back, as Linux 7.0 does: once the request
-    /// before them completes, they run as an exited thread's task work
-    /// (`EFAULT`).
+    /// The exit of a whole process cancels the requests it drained, which
+    /// a thread's alone leaves held back: once the request before them
+    /// completes, they run as an exited thread's task work (`EFAULT`).
     #[test]
-    fn an_exit_leaves_the_requests_it_drained_held_back() {
+    fn an_exit_of_the_process_cancels_the_requests_it_drained() {
         const DRAIN: u8 = 1 << 1;
         let mut f = fixture();
         let r = ring(&mut f);
@@ -9384,11 +9430,39 @@ mod io_uring {
         drained[1] = DRAIN;
         // Held back behind the parent's poll.
         submit_only(&mut f, &r, &[poll_add(1, read, 1, 0)]);
-        for group in [true, false] {
-            assert_eq!(child_submits_and_exits(&mut f, &r, &drained, group), []);
+        for (exit, done) in [
+            (Exit::Group, &[(2, -125)][..]),
+            (Exit::Last, &[(2, -125)]),
+            (Exit::Alone, &[]),
+        ] {
+            assert_eq!(
+                child_submits_and_exits(&mut f, &r, &[drained], exit),
+                done,
+                "{exit:?}"
+            );
         }
         assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
-        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14), (2, -14)]);
+        assert_eq!(reap(&mut f, &r), [(1, 1), (2, -14)]);
+    }
+
+    /// The exit cancels what its cancellations start too: a hard link's next
+    /// request begins to wait as the one before it is cancelled, and the
+    /// next round finds it.
+    #[test]
+    fn an_exit_cancels_what_its_cancellations_start() {
+        const HARDLINK: u8 = 1 << 3;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (read, write) = a_pipe(&mut f, DATA + 0x300);
+        let mut first = poll_add(1, read, 1, 0);
+        first[1] = HARDLINK;
+        let chain = [first, poll_add(2, read, 1, 0)];
+        assert_eq!(
+            child_submits_and_exits(&mut f, &r, &chain, Exit::Group),
+            [(1, -125), (2, -125)]
+        );
+        assert_eq!(f.ret(1, &[write, DATA, 1]), 1);
+        assert_eq!(reap(&mut f, &r), []);
     }
 
     /// A thread that exits alone cancels its polls of rings, which took a
@@ -9401,16 +9475,16 @@ mod io_uring {
         let other = ring(&mut f);
         let (read, write) = a_pipe(&mut f, DATA + 0x300);
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(1, other.fd, 1, 0), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(1, other.fd, 1, 0)], Exit::Alone),
             [(1, -125)]
         );
         // A multishot poll of a ring goes too, with no more to come.
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(2, other.fd, 1, 1), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(2, other.fd, 1, 1)], Exit::Alone),
             [(2, -125)]
         );
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &poll_add(3, read, 1, 0), false),
+            child_submits_and_exits(&mut f, &r, &[poll_add(3, read, 1, 0)], Exit::Alone),
             []
         );
         f.mem.write(GuestAddr(DATA), b"a").unwrap();
@@ -9430,7 +9504,7 @@ mod io_uring {
         assert_eq!(f.ret(293, &[ends, 0]), 0);
         let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &rw(READ, read, HERE, buf, 8), false),
+            child_submits_and_exits(&mut f, &r, &[rw(READ, read, HERE, buf, 8)], Exit::Alone),
             []
         );
         let file = f.kernel.files.descriptor(r.fd).unwrap().file;
@@ -9457,7 +9531,7 @@ mod io_uring {
         fds(&f, DATA + 0x400, &[read as i32]);
         assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 1]), 0);
         assert_eq!(
-            child_submits_and_exits(&mut f, &r, &on_slot(READ, 0, HERE, buf, 8), false),
+            child_submits_and_exits(&mut f, &r, &[on_slot(READ, 0, HERE, buf, 8)], Exit::Alone),
             []
         );
         // SIGPIPE is ignored, so a write without a reader gives EPIPE.
@@ -10031,20 +10105,18 @@ mod io_uring {
     }
 
     /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// timeouts to expire, as Linux 7.0 does (`io_kill_timeouts` matches
-    /// only tracked requests, and Linux master's `io_task_group_exiting`
-    /// keeps them too).
+    /// timeouts to expire (`IO_CANCEL_KEEP_TIMEOUTS`), as Linux 7.0 does.
     #[test]
     fn an_exit_leaves_its_timeouts_to_expire() {
         let mut f = fixture();
         at_time(&f, 0);
         let r = ring(&mut f);
-        for group in [true, false] {
+        for exit in [Exit::Group, Exit::Last, Exit::Alone] {
             let e = timeout(&f, TIMEOUT, 1, DATA + 0x100, SECOND, 0, 0);
-            assert_eq!(child_submits_and_exits(&mut f, &r, &e, group), []);
+            assert_eq!(child_submits_and_exits(&mut f, &r, &[e], exit), []);
         }
         assert_eq!(later(&mut f, &r, SECOND - 1), []);
-        assert_eq!(later(&mut f, &r, SECOND), [(1, -62), (1, -62)]);
+        assert_eq!(later(&mut f, &r, SECOND), [(1, -62), (1, -62), (1, -62)]);
     }
 
     #[test]
@@ -10813,7 +10885,7 @@ mod io_uring {
         memory.write(GuestAddr(at), &[0; 8]).unwrap();
         assert_eq!(call(&mut child, 427, [r.fd, IOWQ_MAX_WORKERS, at, 2]), 0);
         assert_eq!(limits(at), [1, 7]);
-        child.finish_thread(&thread, &memory);
+        child.finish_thread(&mut thread, &memory);
     }
 
     /// `IORING_REGISTER_IOWQ_AFF` reads a CPU mask, no longer than one,
@@ -11994,7 +12066,7 @@ mod io_uring {
         let mut out = Vec::new();
         while head != tail {
             let at = r.rings + 64 + 16 * u64::from(head & 7);
-            let data = u64::from(u32_at(f, at));
+            let data = f.mem.read_u64(GuestAddr(at)).unwrap();
             out.push((data, u32_at(f, at + 8) as i32, u32_at(f, at + 12)));
             head = head.wrapping_add(1);
         }
@@ -12776,12 +12848,20 @@ mod io_uring {
             close[44] = slot;
             assert_eq!(one(&mut f, &r, &close), expected, "{slot}");
         }
-        // A failed mkdir or fsync fails no link; a failed open does.
+        // Any that fails fails its link, and posts even with
+        // IOSQE_CQE_SKIP_SUCCESS (Linux master's 9ed19503a7b3; on 7.0 a
+        // mkdir, an fsync and some others do not).
         let d = named(&f, DATA + 0x20, b"/a");
         let mut mkdir = fs(37, CWD, 0, d, 0o700, 0);
         mkdir[1] = 1 << 2;
         let after = nop(9, 0, 0, 0, 0);
-        assert_eq!(batch(&mut f, &r, &[mkdir, after]), [(1, -17), (9, 0)]);
+        assert_eq!(batch(&mut f, &r, &[mkdir, after]), [(1, -17), (9, -125)]);
+        mkdir[1] = 1 << 6;
+        assert_eq!(one(&mut f, &r, &mkdir), -17);
+        let (_, write) = a_pipe(&mut f, DATA + 0x300);
+        let mut fsync = rw(FSYNC, write, 0, 0, 0);
+        fsync[1] = 1 << 2;
+        assert_eq!(batch(&mut f, &r, &[fsync, after]), [(1, -22), (9, -125)]);
         let missing = named(&f, DATA + 0x30, b"/none");
         let mut open = fs(18, CWD, 0, missing, 0, 0);
         open[1] = 1 << 2;
@@ -13948,9 +14028,9 @@ mod io_uring {
         assert_eq!(submit(&mut f, &[waitv]), [(4, -11)]);
         f.mem.write_u64(GuestAddr(list), 3).unwrap();
         // A cancellation gives 1 (`io_cancel_remove`'s count) and takes a
-        // wait from its queue, which completes with ECANCELED without
-        // failing its link, so IOSQE_CQE_SKIP_SUCCESS skips it, as Linux
-        // 7.0 has it (master's 9a7cbe50dd95 fails it).
+        // wait from its queue, which completes with ECANCELED and fails its
+        // link, so it posts even with IOSQE_CQE_SKIP_SUCCESS (Linux
+        // master's 9a7cbe50dd95; 7.0 does neither).
         let cancel = |user_data: u64| with(sqe(CANCEL, 6), 16, &user_data.to_le_bytes());
         assert_eq!(submit(&mut f, &[wait]), []);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
@@ -13959,30 +14039,30 @@ mod io_uring {
         let mut linked = wait;
         linked[1] = LINK;
         assert_eq!(submit(&mut f, &[linked, sqe(NOP, 5)]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, 0)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125), (5, -125)]);
         let mut skipped = wait;
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
-        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1)]);
+        assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
         assert_eq!(submit(&mut f, &[waitv]), []);
         assert_eq!(submit(&mut f, &[cancel(4)]), [(6, 1), (4, -125)]);
-        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
-        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        // With IORING_ASYNC_CANCEL_ALL, each wait counts (Linux master's
+        // 21ddbb14f7c3; 7.0 counts those one search found once).
         assert_eq!(submit(&mut f, &[wait, wait]), []);
         let all = with(cancel(1), 28, &1u32.to_le_bytes());
-        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        assert_eq!(submit(&mut f, &[all]), [(6, 2), (1, -125), (1, -125)]);
         assert_eq!(f.ret(202, &[word, 1 | 128, 2]), 0);
         assert_eq!(f.ret(202, &[other, 1 | 128, 1]), 0);
         // A wake that finds another word of a woken vector counts it and
-        // leaves it queued until the vector completes, with the index of the
-        // word its first wake took, as Linux 7.0's `io_futex_wakev_fn` has
-        // it (master's 7faaa6812aba takes it from its queue).
+        // takes it from its queue, so the next finds none, and the vector
+        // completes with the index of the last word woken (Linux master's
+        // 7faaa6812aba; 7.0 leaves it queued, and gives the first).
         assert_eq!(submit(&mut f, &[waitv]), []);
         let wake_other = fx(WAKE, 7, other, 1, u64::from(u32::MAX));
         let wake_again = fx(WAKE, 8, word, 1, u64::from(u32::MAX));
         assert_eq!(
             submit(&mut f, &[wake_other, wake, wake_again]),
-            [(7, 1), (2, 1), (8, 1), (4, 0)]
+            [(7, 1), (2, 1), (8, 0), (4, 1)]
         );
         assert_eq!(f.ret(202, &[word, 1 | 128, 1]), 0);
         // One a wake took is not cancelled, and completes as it would.
@@ -14007,24 +14087,63 @@ mod io_uring {
         );
     }
 
-    /// A thread that exits alone cancels its futex waits, a shared word's
-    /// too, as Linux 7.0 tracks every one as inflight (master's
-    /// 4d327bbd1cd2 cancels only those on a private word).
+    /// A thread that exits alone cancels its futex waits on a private word,
+    /// wherever they are in their link, and leaves those on a shared one
+    /// (Linux master's 4d327bbd1cd2; 7.0 cancels them too), which the exit
+    /// of its whole process cancels. One private word is enough for a
+    /// vector.
     #[test]
-    fn a_thread_that_exits_cancels_its_futex_waits() {
+    fn a_thread_that_exits_cancels_its_private_futex_waits() {
+        const LINK: u8 = 1 << 2;
+        const SHARED: u64 = 2;
+        const PRIVATE: u64 = 2 | 128;
         let mut f = fixture();
         let r = ring(&mut f);
-        let word = DATA + 0x100;
+        // In a shared mapping, where the parent's wakes find the child's waits.
+        let word = f.ret(9, &[0, 4096, 3, 0x21, u64::MAX, 0]);
+        let list = DATA + 0x200;
         f.mem.write(GuestAddr(word), &7u32.to_le_bytes()).unwrap();
-        // FUTEX2_SIZE_U32, shared.
-        let e = with(sqe(51, 1), 4, &2u32.to_le_bytes());
-        let e = with(e, 8, &7u64.to_le_bytes());
-        let e = with(e, 16, &word.to_le_bytes());
-        let wait = with(e, 48, &u64::from(u32::MAX).to_le_bytes());
-        assert_eq!(
-            child_submits_and_exits(&mut f, &r, &wait, false),
-            [(1, -125)]
-        );
+        let wait = |flags: u64| {
+            let e = with(sqe(51, 1), 4, &(flags as u32).to_le_bytes());
+            let e = with(e, 8, &7u64.to_le_bytes());
+            let e = with(e, 16, &word.to_le_bytes());
+            with(e, 48, &u64::from(u32::MAX).to_le_bytes())
+        };
+        let vector = |f: &Fixture, flags: [u64; 2]| {
+            for (entry, flags) in [list, list + 24].into_iter().zip(flags) {
+                f.mem.write_u64(GuestAddr(entry), 7).unwrap();
+                f.mem.write_u64(GuestAddr(entry + 8), word).unwrap();
+                f.mem.write_u64(GuestAddr(entry + 16), flags).unwrap();
+            }
+            with(with(sqe(53, 1), 16, &list.to_le_bytes()), 24, &[2])
+        };
+        let wakes = |f: &mut Fixture| f.ret(202, &[word, 1, 9]);
+        let go =
+            |f: &mut Fixture, sqes: &[[u8; 64]], exit| child_submits_and_exits(f, &r, sqes, exit);
+        let gone = [(1, -125)];
+        assert_eq!(go(&mut f, &[wait(PRIVATE)], Exit::Alone), gone);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Group), gone);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Last), gone);
+        assert_eq!(wakes(&mut f), 0);
+        assert_eq!(go(&mut f, &[wait(SHARED)], Exit::Alone), []);
+        assert_eq!(wakes(&mut f), 1);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        let mixed = vector(&f, [SHARED, PRIVATE]);
+        assert_eq!(go(&mut f, &[mixed], Exit::Alone), gone);
+        let shared = vector(&f, [SHARED, SHARED]);
+        assert_eq!(go(&mut f, &[shared], Exit::Alone), []);
+        // Both words of the vector count, and it completes once.
+        assert_eq!(wakes(&mut f), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 1)]);
+        // The private wait is the second of its link, so the exit cancels
+        // the poll it waits behind.
+        let (read, _) = a_pipe(&mut f, DATA + 0x300);
+        let mut first = poll_add(3, read, 1, 0);
+        first[1] = LINK;
+        let chain = [first, wait(PRIVATE)];
+        assert_eq!(go(&mut f, &chain, Exit::Alone), [(3, -125), (1, -125)]);
+        let chain = [first, wait(SHARED)];
+        assert_eq!(go(&mut f, &chain, Exit::Alone), []);
     }
 
     /// A waitid request (`IORING_OP_WAITID`): `idtype` in `len`, the ID in
@@ -14119,6 +14238,18 @@ mod io_uring {
         let nohang = waitid(1, P_PID, pid as i32, WEXITED | WNOHANG, info);
         assert_eq!(submit(&mut f, &[nohang]), [(1, 0)]);
         assert_eq!(siginfo(&f, info), [0; 6]);
+        // A nonblocking pidfd gives EAGAIN, as the call does (Linux
+        // master's c82621eb2c9a; 7.0 gives 0), and fails its link; with
+        // WNOHANG too it gives 0.
+        let pidfd = f.ret(434, &[u64::from(pid), 0x800]) as i32;
+        fill(&mut f);
+        let mut polls = waitid(1, P_PIDFD, pidfd, WEXITED, info);
+        assert_eq!(submit(&mut f, &[polls]), [(1, -11)]);
+        assert_eq!(siginfo(&f, info), [0; 6]);
+        polls[1] = LINK;
+        assert_eq!(submit(&mut f, &[polls, sqe(NOP, 5)]), [(1, -11), (5, -125)]);
+        let both = waitid(1, P_PIDFD, pidfd, WEXITED | WNOHANG, info);
+        assert_eq!(submit(&mut f, &[both]), [(1, 0)]);
         let wait = waitid(1, P_PID, pid as i32, WEXITED, info);
         assert_eq!(submit(&mut f, &[wait]), []);
         end(&mut one, 3);
@@ -14165,11 +14296,11 @@ mod io_uring {
         skipped[1] = SKIP;
         assert_eq!(submit(&mut f, &[skipped]), []);
         assert_eq!(submit(&mut f, &[cancel(1)]), [(6, 1), (1, -125)]);
-        // With IORING_ASYNC_CANCEL_ALL, the waits one search found count
-        // once, as `__io_async_cancel` counts each `io_try_cancel`.
+        // With IORING_ASYNC_CANCEL_ALL, each wait counts (Linux master's
+        // 21ddbb14f7c3; 7.0 counts those one search found once).
         assert_eq!(submit(&mut f, &[wait, wait]), []);
         let all = with(cancel(1), 28, &1u32.to_le_bytes());
-        assert_eq!(submit(&mut f, &[all]), [(6, 1), (1, -125), (1, -125)]);
+        assert_eq!(submit(&mut f, &[all]), [(6, 2), (1, -125), (1, -125)]);
         // A wait whose child exited is not cancelled by a cancellation in
         // the same call: its look is queued already, and finds the child.
         assert_eq!(submit(&mut f, &[wait]), []);
@@ -14179,9 +14310,8 @@ mod io_uring {
     }
 
     /// Forks a child whose child, forked first, runs on; the child submits
-    /// a wait for any of its children and exits, its whole process with
-    /// `group`. Gives the parent's completions and the grandchild.
-    fn child_waits_and_exits(f: &mut Fixture, r: &Ring, group: bool) -> (Vec<(u64, i32)>, Child) {
+    /// a wait for any of its children and exits as `exit` says. Gives the parent's completions and the grandchild.
+    fn child_waits_and_exits(f: &mut Fixture, r: &Ring, exit: Exit) -> (Vec<(u64, i32)>, Child) {
         let (_, mut child, mut thread, memory) = child(f);
         let syscall = |child: &mut Kernel, thread: &mut Thread, number: u64, args: [u64; 4]| {
             thread.cpu.gpr[reg::RAX] = number;
@@ -14200,31 +14330,30 @@ mod io_uring {
         let slot = u32_at(f, r.rings + 4) & 3;
         push(f, r, slot, &waitid(1, 0, 0, 4, 0));
         assert_eq!(syscall(&mut child, &mut thread, 426, [r.fd, 1, 0, 0]), 1);
-        if group {
-            child.group.stop(ExitStatus::Exited(0));
-        }
-        child.finish_thread(&thread, &memory);
+        exit.run(&mut child, &mut thread, &memory);
         (reap(f, r), (pid, grandchild, grandthread, grandmemory))
     }
 
-    /// A thread's exit, alone or in its whole process's exit, leaves its
-    /// waitid requests waiting, as Linux 7.0 does not track them as
-    /// inflight (`execve`, and Linux master's `io_task_group_exiting`,
-    /// cancel them: `io_waitid_remove_all` with `cancel_all`). A child that
-    /// then changes has its task work fail it with ECANCELED, as Linux
-    /// master's `io_waitid_cb` does for an exited task's (7.0 looks from a
-    /// kernel worker).
+    /// The exit of a whole process cancels its waitid requests, and a
+    /// thread's alone leaves them waiting. A child that then changes has its
+    /// task work fail it with ECANCELED, as Linux master's `io_waitid_cb`
+    /// does for an exited task's (7.0 looks from a kernel worker).
     #[test]
-    fn an_exit_leaves_its_waitid_requests_waiting() {
+    fn an_exit_of_the_process_cancels_its_waitid_requests() {
         let mut f = fixture();
         let r = ring(&mut f);
-        for group in [true, false] {
-            let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, group);
-            assert_eq!(done, []);
+        for exit in [Exit::Group, Exit::Last] {
+            let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, exit);
+            assert_eq!(done, [(1, -125)], "{exit:?}");
             end(&mut grandchild, 0);
             f.ret(39, &[]);
-            assert_eq!(reap(&mut f, &r), [(1, -125)]);
+            assert_eq!(reap(&mut f, &r), []);
         }
+        let (done, mut grandchild) = child_waits_and_exits(&mut f, &r, Exit::Alone);
+        assert_eq!(done, []);
+        end(&mut grandchild, 0);
+        f.ret(39, &[]);
+        assert_eq!(reap(&mut f, &r), [(1, -125)]);
     }
 
     #[test]
@@ -14293,11 +14422,23 @@ mod io_uring {
         let message = net(SENDMSG_ZC, b, 0, msg, 0, 0, 0);
         assert_eq!(submit(&mut f, &[message]), [(1, 3, MORE), (1, 0, NOTIF)]);
         assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), 3);
-        // Before the notification is made: addr3, __pad2 and
-        // IOSQE_CQE_SKIP_SUCCESS are EINVAL alone, as is IOSQE_BUFFER_SELECT
-        // EOPNOTSUPP.
+        // The notification has the entry's addr3 for its user_data, if any,
+        // whether the send goes or fails.
+        let own = |e: [u8; 64]| with(e, 48, &(7u64 << 40).to_le_bytes());
         for (e, res) in [
-            (with(zc(b, 4, 0), 48, &[1]), -22),
+            (own(zc(b, 4, 0)), 4),
+            (own(message), 3),
+            (own(zc(b, 4, 1 << 4)), -22),
+        ] {
+            let done = [(1, res, MORE), (7 << 40, 0, NOTIF)];
+            assert_eq!(submit(&mut f, &[e]), done);
+            if res > 0 {
+                assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), res as u64);
+            }
+        }
+        // Before the notification is made: __pad2 and IOSQE_CQE_SKIP_SUCCESS
+        // are EINVAL alone, as is IOSQE_BUFFER_SELECT EOPNOTSUPP.
+        for (e, res) in [
             (with(zc(b, 4, 0), 56, &[1]), -22),
             (with(zc(b, 4, 0), 1, &[SKIP]), -22),
             (with(zc(b, 4, 0), 1, &[SELECT]), -95),
@@ -14431,8 +14572,8 @@ mod io_uring {
     }
 
     /// IORING_RECVSEND_FIXED_BUF: what a zero-copy send takes of its
-    /// registered buffer, what it refuses, and in which order, as Linux
-    /// 7.0's `io_send_zc` and `io_sendmsg_zc`.
+    /// registered buffer, what it refuses, and in which order, as on Linux
+    /// master.
     #[test]
     fn a_zero_copy_send_goes_from_a_registered_buffer() {
         const SEND_ZC: u8 = 47;
@@ -14498,15 +14639,27 @@ mod io_uring {
         put_message(&f, msg, &[]);
         assert_eq!(run(&mut f, &message(b)), 0);
         assert_eq!(f.ret(45, &[a, got, 64, 0, 0, 0]), 0);
-        // Outside the buffer, or of no buffer; and iovecs, which master
-        // takes.
+        // IORING_SEND_VECTORIZED: `len` iovecs, each in the buffer.
+        let vectored = |len: u32| net(SEND_ZC, b, 0, vec, len, 0, FIXED | VECTORIZED);
+        iovecs(&f, vec, &[(buf + 26, 6), (buf, 2), (buf + 15, 2)]);
+        for (len, data) in [(3u32, &b"012345abpq"[..]), (1, b"012345"), (0, b"")] {
+            assert_eq!(run(&mut f, &vectored(len)), data.len() as i32);
+            let n = f.ret(45, &[a, got, 64, 0, 0, 0]);
+            assert_eq!(
+                (n, bytes(&f, got, n as usize)),
+                (data.len() as u64, data.into())
+            );
+        }
+        assert_eq!(run(&mut f, &vectored(1025)), -22);
+        // Outside the buffer, or of no buffer.
         for (e, res) in [
             (send(b, buf - 1, 4), -14),
             (send(b, buf + 30, 3), -14),
             (send(b, u64::MAX, 4), -14),
             (send(b, buf, 0x7fff_f001), -14),
             (with(send(b, buf, 4), 40, &[1]), -14),
-            (net(SEND_ZC, b, 0, vec, 1, 0, FIXED | VECTORIZED), -22),
+            (with(vectored(1), 40, &[1]), -14),
+            (net(SEND_ZC, b, 0, 8, 1, 0, FIXED | VECTORIZED), -14),
         ] {
             assert_eq!(run(&mut f, &e), res);
         }
@@ -14518,25 +14671,25 @@ mod io_uring {
         ] {
             put_message(&f, msg, iov);
             assert_eq!(run(&mut f, &message(b)), res, "{iov:?}");
+            iovecs(&f, vec, iov);
+            let len = iov.len() as u32;
+            assert_eq!(run(&mut f, &vectored(len)), res, "{iov:?}");
         }
         assert_eq!(f.ret(45, &[a, got, 64, 0x40, 0, 0]), errno(Errno::EAGAIN));
-        // A send looks at its file before the buffer, a message after.
+        // Both look at their file before the buffer.
         let (_, write) = a_pipe(&mut f, DATA + 0x500);
         let (unix, _) = unix_pair(&mut f, 1);
         for (fd, file) in [(write, -88), (unix, -95)] {
             assert_eq!(run(&mut f, &send(fd, 0, 4)), file);
             put_message(&f, msg, &[(0, 4)]);
-            assert_eq!(run(&mut f, &message(fd)), -14);
-            put_message(&f, msg, &[(buf, 4)]);
             assert_eq!(run(&mut f, &message(fd)), file);
         }
     }
 
     /// A zero-copy send that waits keeps the registered buffer it found,
     /// whatever its slot gets, and the buffer's tag posts after the send's
-    /// notification, which holds it. With `IORING_RECVSEND_POLL_FIRST` a
-    /// message found its buffer before it waited, and a send looks for it
-    /// after, as on Linux 7.0.
+    /// notification, which holds it. With `IORING_RECVSEND_POLL_FIRST`
+    /// either looks for it after it waited, as on Linux master.
     #[test]
     fn a_zero_copy_send_that_waits_keeps_its_registered_buffer() {
         const SEND_ZC: u8 = 47;
@@ -14550,7 +14703,7 @@ mod io_uring {
             (SEND_ZC, false, true),
             (SENDMSG_ZC, false, true),
             (SEND_ZC, true, false),
-            (SENDMSG_ZC, true, true),
+            (SENDMSG_ZC, true, false),
         ] {
             let mut f = fixture();
             let (client, server) = transmit_stamps::connected(&mut f, 0);
@@ -16188,6 +16341,25 @@ mod inotify {
         let n = f.ret(1, &[fd, BUF, text.len() as u64]);
         assert_eq!(f.ret(3, &[fd]), 0);
         n
+    }
+    /// The files `close_range` closes go from the highest number down,
+    /// whatever order they were opened in.
+    #[test]
+    fn close_range_closes_the_highest_descriptor_first() {
+        let mut f = fixture();
+        let top = put(&f, DATA + 0x400, b"/");
+        let numbers = [(b"/a", 12), (b"/b", 14), (b"/c", 11), (b"/d", 13)];
+        for (name, number) in numbers {
+            let fd = f.ret(2, &[put(&f, DATA + 0x800, name), 0o102, 0o644]);
+            assert_eq!(f.ret(33, &[fd, number]), number);
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        // IN_CLOSE_WRITE
+        assert_eq!(f.ret(ADD, &[ifd, top, 8]), 1);
+        assert_eq!(f.ret(436, &[11, 14, 0]), 0);
+        let names: Vec<_> = events(&mut f, ifd).into_iter().map(|e| e.3).collect();
+        assert_eq!(names, [b"b", b"d", b"a", b"c"]);
     }
     #[test]
     fn the_last_mapping_of_an_unlinked_file_lets_it_go() {
@@ -19833,7 +20005,6 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
     const MS_NOSUID: u64 = 2;
     const MS_NODEV: u64 = 4;
     const MS_NOEXEC: u64 = 8;
-    const MS_RDONLY: u64 = 1;
     let mut f = fixture();
     let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
     assert_eq!(f.ret(83, &[dir, 0o755]), 0);
@@ -19850,10 +20021,6 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
     assert_eq!(mount(&mut f, dir, quiet, hidepid), errno(Errno::EOPNOTSUPP));
     let bogus = put(&mut f, 0x60, b"bogus");
     assert_eq!(mount(&mut f, dir, quiet, bogus), errno(Errno::EINVAL));
-    // A read-only one could not keep its files from being written.
-    assert_eq!(mount(&mut f, dir, MS_RDONLY, 0), errno(Errno::EOPNOTSUPP));
-    let ro = put(&mut f, 0x80, b"ro");
-    assert_eq!(mount(&mut f, dir, 0, ro), errno(Errno::EOPNOTSUPP));
     assert_eq!(mount(&mut f, dir, quiet, 0), 0);
     assert_eq!(
         whole(&mut f, b"/tmp/p/self/comm"),
@@ -19905,6 +20072,465 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
         f.ret(165, &[proc, on_proc, tmpfs, 0, 0]),
         errno(Errno::EOPNOTSUPP)
     );
+}
+/// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
+/// `fsmount`'s attribute) refuses every call that writes one of its files
+/// (`EROFS`), elsewhere and on `/proc` itself, until it is made writable
+/// again; mountinfo tells a read-only mount from a read-only superblock,
+/// which a bind mount of it shares.
+#[test]
+fn a_read_only_proc_file_system_refuses_writes() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_BIND: u64 = 4096;
+    const EROFS: Errno = Errno(30);
+    for base in ["/tmp/p", "/proc"] {
+        let mut f = fixture();
+        let (proc, root) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/"));
+        let (dir, ro) = (put(&mut f, 0x20, base.as_bytes()), put(&mut f, 0x30, b"ro"));
+        let other = put(&mut f, 0x40, b"/tmp/q");
+        for made in [put(&mut f, 0x50, b"/tmp/p"), other] {
+            assert_eq!(f.ret(83, &[made, 0o755]), 0);
+        }
+        let empty = put(&mut f, 0x60, b"");
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+        let line = |f: &mut Fixture, at: &str| {
+            let info = String::from_utf8(whole(f, b"/proc/self/mountinfo")).unwrap();
+            let line = info.lines().rfind(|l| l.contains(&format!(" / {at} ")));
+            line.unwrap().split_once(at).unwrap().1.trim().to_owned()
+        };
+        let refuses = |f: &mut Fixture, base: &str| {
+            for name in ["sys/kernel/hostname", "self/oom_score_adj"] {
+                let file = put(f, 0x100, format!("{base}/{name}").as_bytes());
+                let refused = errno(EROFS);
+                assert_eq!(f.ret(2, &[file, 1, 0]), refused, "{base}/{name}");
+                assert_eq!(f.ret(2, &[file, 2, 0]), refused);
+                assert_eq!(f.ret(21, &[file, 2]), refused);
+                assert_eq!(f.ret(90, &[file, 0o644]), refused);
+                assert_eq!(f.ret(87, &[file]), refused);
+                assert_eq!(f.ret(84, &[file]), refused);
+                assert_eq!(f.ret(82, &[file, file]), refused);
+                // A name that is there is found before the mount is asked.
+                assert_eq!(f.ret(83, &[file, 0o755]), errno(Errno::EEXIST));
+                let fd = f.ret(2, &[file, 0, 0]);
+                assert!(fd < 100, "{base}/{name}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            // The mount is asked before a name to remove is looked up, but
+            // one to make is looked up first.
+            let none = put(f, 0x100, format!("{base}/none").as_bytes());
+            assert_eq!(f.ret(87, &[none]), errno(EROFS));
+            assert_eq!(f.ret(83, &[none, 0o755]), errno(Errno::ENOENT));
+            // So is one to open or to change.
+            for call in [2, 21, 76, 90, 92] {
+                let arg = if call == 2 { 1 } else { 2 };
+                assert_eq!(f.ret(call, &[none, arg, 0]), errno(Errno::ENOENT), "{call}");
+            }
+            assert_eq!(f.ret(2, &[none, 0o101, 0o644]), errno(Errno::ENOENT));
+            // And one to ask about: stat, lstat, statfs, chdir and chroot.
+            for call in [4, 6, 137, 80, 161] {
+                let args = [none, DATA + 0x1000];
+                assert_eq!(f.ret(call, &args), errno(Errno::ENOENT), "{base} {call}");
+            }
+        };
+        let takes = |f: &mut Fixture, base: &str| {
+            let file = put(f, 0x100, format!("{base}/self/oom_score_adj").as_bytes());
+            assert_eq!(f.ret(21, &[file, 2]), 0, "{base}");
+            let fd = f.ret(2, &[file, 1, 0]);
+            assert!(fd < 100, "{base}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+        };
+        for (flags, data, shown) in [
+            (1, 0, "ro,relatime - proc proc ro"),
+            (0, ro, "rw,relatime - proc proc ro"),
+        ] {
+            assert_eq!(f.ret(165, &[proc, dir, proc, flags, data]), 0);
+            assert_eq!(line(&mut f, base), shown);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            refuses(&mut f, "/tmp/q");
+            // The superblock alone, then both.
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT | MS_BIND, 0]), 0);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT, 0]), 0);
+            assert_eq!(line(&mut f, base), "rw,relatime - proc proc rw");
+            takes(&mut f, base);
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT | 1, 0]), 0);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(166, &[other, 0]), 0);
+            assert_eq!(f.ret(166, &[dir, 0]), 0);
+        }
+        // A context's superblock, then its mount, each alone.
+        for (on_superblock, attr, shown) in [
+            (true, 0, "rw,relatime - proc none ro"),
+            (false, 1, "ro,relatime - proc none rw"),
+        ] {
+            let context = f.ret(430, &[proc, 0]);
+            if on_superblock {
+                assert_eq!(f.ret(431, &[context, 0, ro, 0, 0]), 0);
+            }
+            assert_eq!(f.ret(431, &[context, 6, 0, 0, 0]), 0);
+            let tree = f.ret(432, &[context, 0, attr]);
+            assert_eq!(f.ret(429, &[tree, empty, (-100i64) as u64, dir, 4]), 0);
+            assert_eq!(line(&mut f, base), shown);
+            refuses(&mut f, base);
+            for fd in [context, tree] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[dir, 0]), 0);
+        }
+    }
+}
+/// `open_tree` copies what the kernel generates in `/proc` and `/dev`, a
+/// directory or a file, named by a path or by a descriptor, into a detached
+/// tree the descriptor keeps, as a bind mount shows it; `move_mount`
+/// attaches it, and `open_tree_attr` changes the copy alone.
+#[test]
+fn open_tree_copies_what_the_kernel_generates() {
+    const CLONE: u64 = 1;
+    const EMPTY: u64 = 0x1000;
+    const NOFOLLOW: u64 = 0x100;
+    const RECURSIVE: u64 = 0x8000;
+    const OUT: u64 = DATA + 0x400;
+    const EROFS: Errno = Errno(30);
+    let mut f = fixture();
+    let here = (-100i64) as u64;
+    let (empty, root) = (put(&mut f, 0, b""), put(&mut f, 0x10, b"/"));
+    let (dir, file) = (put(&mut f, 0x20, b"/tmp/d"), put(&mut f, 0x30, b"/tmp/f"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    f_create(&mut f, file);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let before = whole(&mut f, b"/proc/self/mountinfo");
+    for (name, inside, to, flags) in [
+        ("/proc", "/self/comm", dir, RECURSIVE),
+        ("/proc", "/sys/kernel/ostype", dir, 0),
+        ("/proc/sys", "/kernel/ostype", dir, 0),
+        ("/proc/self", "/comm", dir, 0),
+        ("/proc/version", "", file, 0),
+        ("/dev", "/null", dir, RECURSIVE),
+        ("/dev/null", "", file, 0),
+    ] {
+        let path = put(&mut f, 0x100, name.as_bytes());
+        let whole_of = |f: &mut Fixture, base: &str| whole(f, format!("{base}{inside}").as_bytes());
+        let expected = whole_of(&mut f, name);
+        for by_descriptor in [false, true] {
+            let tree = if by_descriptor {
+                let at = f.ret(2, &[path, 0o10000000, 0]);
+                let tree = f.ret(428, &[at, empty, CLONE | EMPTY | flags]);
+                assert_eq!(f.ret(3, &[at]), 0);
+                tree
+            } else {
+                f.ret(428, &[here, path, CLONE | flags])
+            };
+            assert!(tree < 100, "{name}: {}", tree as i64);
+            // No list shows it, and another change leaves it there.
+            assert_eq!(whole(&mut f, b"/proc/self/mountinfo"), before, "{name}");
+            let other = f.ret(428, &[here, path, CLONE | flags]);
+            assert_eq!(f.ret(3, &[other]), 0);
+            assert_eq!(f.ret(5, &[tree, OUT]), 0);
+            assert_eq!(f.ret(429, &[tree, empty, here, to, 4]), 0, "{name}");
+            let at = if to == dir { "/tmp/d" } else { "/tmp/f" };
+            assert_eq!(whole_of(&mut f, at), expected, "{name}");
+            assert_eq!(f.ret(3, &[tree]), 0);
+            assert_eq!(whole_of(&mut f, at), expected, "{name}");
+            assert_eq!(f.ret(166, &[to, 0]), 0, "{name}");
+        }
+    }
+    // A directory moves onto no file, and a file onto no directory.
+    let (proc, version) = (
+        put(&mut f, 0x100, b"/proc"),
+        put(&mut f, 0x120, b"/proc/version"),
+    );
+    for (source, to) in [(proc, file), (version, dir)] {
+        let tree = f.ret(428, &[here, source, CLONE]);
+        assert_eq!(
+            f.ret(429, &[tree, empty, here, to, 4]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(f.ret(3, &[tree]), 0);
+    }
+    let missing = put(&mut f, 0x140, b"/proc/none");
+    assert_eq!(f.ret(428, &[here, missing, CLONE]), errno(Errno::ENOENT));
+    let link = put(&mut f, 0x160, b"/proc/self");
+    for (path, flags) in [(link, CLONE | NOFOLLOW), (proc, 2)] {
+        assert_eq!(f.ret(428, &[here, path, flags]), errno(Errno::EOPNOTSUPP));
+    }
+    // The attributes are the copy's: the kernel's own stays writable.
+    let read_only: Vec<u8> = [1u64, 0, 0, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(DATA + 0x200), &read_only).unwrap();
+    let set = DATA + 0x200;
+    let tree = f.ret(467, &[here, proc, CLONE, set, 32]);
+    assert_eq!(f.ret(429, &[tree, empty, here, dir, 4]), 0);
+    let copy = put(&mut f, 0x180, b"/tmp/d/self/oom_score_adj");
+    let own = put(&mut f, 0x1a0, b"/proc/self/oom_score_adj");
+    assert_eq!(f.ret(2, &[copy, 1, 0]), errno(EROFS));
+    assert_eq!(f.ret(21, &[own, 2]), 0);
+    // Without a copy they would be the kernel's own mount's.
+    assert_eq!(
+        f.ret(467, &[here, proc, 0, set, 32]),
+        errno(Errno::EOPNOTSUPP)
+    );
+    assert!(f.ret(2, &[own, 1, 0]) < 100);
+}
+/// Nothing is mounted on an entry of a process's or a thread's `fd`,
+/// `fdinfo`, `map_files` or `net` (`ENOENT`), in the kernel's own `/proc`,
+/// in a proc file system mounted elsewhere, or one a bind mount shows,
+/// once what would be mounted is checked. Of `net`, Linux has done so since
+/// master's eeecea75ece2, so the differential tests do not compare it.
+#[test]
+fn nothing_is_mounted_on_an_entry_of_fdinfo_or_net() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_BIND: u64 = 4096;
+    const MS_MOVE: u64 = 8192;
+    const MS_PRIVATE: u64 = 1 << 18;
+    let mut f = fixture();
+    let (proc, tmpfs) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"tmpfs"));
+    let dir = put(&mut f, 0x20, b"/tmp/p");
+    let file = put(&mut f, 0x30, b"/tmp/file");
+    let other = put(&mut f, 0x40, b"/tmp/d");
+    let bogus = put(&mut f, 0x50, b"bogus");
+    let missing = put(&mut f, 0x60, b"/tmp/none");
+    let root = put(&mut f, 0x70, b"/");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(83, &[other, 0o755]), 0);
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | MS_PRIVATE, 0]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+    assert_eq!(f.ret(165, &[tmpfs, other, tmpfs, 0, 0]), 0);
+    let mount = |f: &mut Fixture, source: u64, on: &[u8], kind: u64, flags: u64| {
+        let on = put(f, 0x100, on);
+        f.ret(165, &[source, on, kind, flags, 0])
+    };
+    let refused = errno(Errno::ENOENT);
+    for base in ["/proc", "/tmp/p"] {
+        for name in [
+            format!("self/fdinfo/{fd}"),
+            format!("thread-self/fdinfo/{fd}"),
+            "self/net/dev".to_owned(),
+            "thread-self/net/dev".to_owned(),
+            "net/dev".to_owned(),
+        ] {
+            let on = format!("{base}/{name}");
+            let on = on.as_bytes();
+            let shown = String::from_utf8_lossy(on);
+            assert_eq!(mount(&mut f, file, on, 0, MS_BIND), refused, "{shown}");
+            // A new mount's parent is looked at before that it is no
+            // directory.
+            assert_eq!(mount(&mut f, tmpfs, on, tmpfs, 0), refused, "{shown}");
+            assert_eq!(mount(&mut f, proc, on, proc, 0), refused, "{shown}");
+            // What is mounted is checked first.
+            assert_eq!(
+                mount(&mut f, tmpfs, on, bogus, 0),
+                errno(Errno(19)),
+                "{shown}"
+            );
+            assert_eq!(
+                mount(&mut f, 0, on, 0, MS_BIND),
+                errno(Errno::EINVAL),
+                "{shown}"
+            );
+            assert_eq!(
+                mount(&mut f, missing, on, 0, MS_BIND),
+                errno(Errno::ENOENT),
+                "{shown}"
+            );
+            // A directory does not move onto a file, nor what is no mount.
+            for source in [other, file] {
+                assert_eq!(
+                    mount(&mut f, source, on, 0, MS_MOVE),
+                    errno(Errno::EINVAL),
+                    "{shown}"
+                );
+            }
+            // It is no mount's root.
+            for change in [MS_REMOUNT, MS_REMOUNT | MS_BIND, MS_PRIVATE] {
+                assert_eq!(
+                    mount(&mut f, 0, on, 0, change),
+                    errno(Errno::EINVAL),
+                    "{shown}"
+                );
+            }
+        }
+    }
+    // A mount of a file moves there no more than it is bound.
+    let bound = put(&mut f, 0x80, b"/tmp/b");
+    f_create(&mut f, bound);
+    assert_eq!(f.ret(165, &[file, bound, 0, MS_BIND, 0]), 0);
+    for on in [&b"/proc/net/dev"[..], b"/tmp/p/net/dev"] {
+        assert_eq!(mount(&mut f, bound, on, 0, MS_MOVE), refused);
+        // By `move_mount`, from a descriptor of its directory too.
+        let to = put(&mut f, 0x100, on);
+        let here = (-100i64) as u64;
+        assert_eq!(f.ret(429, &[here, bound, here, to, 0]), refused);
+    }
+    // A bind mount of such an entry takes no mount on it either, but its
+    // own flags change.
+    let shown = put(&mut f, 0x90, b"/tmp/n");
+    f_create(&mut f, shown);
+    let dev = put(&mut f, 0xa0, b"/proc/self/net/dev");
+    assert_eq!(f.ret(165, &[dev, shown, 0, MS_BIND, 0]), 0);
+    assert_eq!(mount(&mut f, file, b"/tmp/n", 0, MS_BIND), refused);
+    assert_eq!(mount(&mut f, 0, b"/tmp/n", 0, MS_PRIVATE), 0);
+    // `net` and `fdinfo` themselves take one, as on Linux, in a proc file
+    // system mounted elsewhere.
+    for on in [&b"/tmp/p/self/net"[..], b"/tmp/p/self/fdinfo"] {
+        assert_eq!(mount(&mut f, tmpfs, on, tmpfs, 0), 0);
+    }
+}
+/// What a container's runtime does to a proc file system `mount` made: a
+/// file there is covered with `/dev/null`, by way of `self` and of the
+/// process's number, and a file or a directory bound on itself is made
+/// read-only, which every call that writes finds (`EROFS`); a file takes no
+/// directory and a directory no file (`ENOTDIR`), and a name that is not
+/// there no mount (`ENOENT`). So too with one mounted on `/proc` itself,
+/// where only files the kernel makes can be shown.
+#[test]
+fn files_of_a_mounted_proc_are_covered_and_made_read_only() {
+    const MS_REMOUNT_BIND_RDONLY: u64 = 32 | 4096 | 1;
+    const MS_BIND: u64 = 4096;
+    const EROFS: Errno = Errno(30);
+    const OUT: u64 = DATA + 0x400;
+    for base in ["/tmp/p", "/proc"] {
+        let mut f = fixture();
+        let null = put(&mut f, 0, b"/dev/null");
+        let (proc, tmpfs) = (put(&mut f, 0x20, b"proc"), put(&mut f, 0x30, b"tmpfs"));
+        let (root, dir) = (put(&mut f, 0x40, b"/"), put(&mut f, 0x50, base.as_bytes()));
+        let other = put(&mut f, 0x60, b"/tmp/other");
+        f_create(&mut f, other);
+        if base != "/proc" {
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        }
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+        assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+        let at = |f: &mut Fixture, name: &str| put(f, 0x100, format!("{base}/{name}").as_bytes());
+        // A file's type, whether it is /dev/null.
+        let shown = |f: &mut Fixture, name: &str| {
+            let path = at(f, name);
+            assert_eq!(f.ret(4, &[path, OUT]), 0, "{base}/{name}");
+            let mut stat = [0u8; 48];
+            f.mem.read(GuestAddr(OUT), &mut stat).unwrap();
+            let word = |at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
+            word(24) & 0o170000 == 0o020000 && word(40) == 0x103
+        };
+        for name in ["version", "self/limits", "thread-self/comm"] {
+            let path = at(&mut f, name);
+            assert!(!shown(&mut f, name));
+            assert_eq!(f.ret(165, &[null, path, 0, MS_BIND, 0]), 0, "{name}");
+            assert!(shown(&mut f, name), "{base}/{name}");
+        }
+        let pid = f.ret(39, &[]);
+        assert!(shown(&mut f, &format!("{pid}/limits")));
+        assert!(!shown(&mut f, "uptime"));
+        for (source, name, error) in [
+            (null, "sys", Errno::ENOTDIR),
+            (null, "none", Errno::ENOENT),
+            (root, "uptime", Errno::ENOTDIR),
+        ] {
+            let path = at(&mut f, name);
+            assert_eq!(f.ret(165, &[source, path, 0, MS_BIND, 0]), errno(error));
+        }
+        let uptime = at(&mut f, "uptime");
+        assert_eq!(
+            f.ret(165, &[tmpfs, uptime, tmpfs, 0, 0]),
+            errno(Errno::ENOTDIR)
+        );
+        // Another file system's file shows where the kernel does not find
+        // the files by their paths.
+        let bound = f.ret(165, &[other, uptime, 0, MS_BIND, 0]);
+        if base == "/proc" {
+            assert_eq!(bound, errno(Errno::EOPNOTSUPP));
+        } else {
+            assert_eq!(bound, 0);
+            assert_eq!(f.ret(166, &[uptime, 0]), 0);
+        }
+        // Bound on themselves, then read-only.
+        let file = at(&mut f, "sys/kernel/hostname");
+        let fd = f.ret(2, &[file, 1, 0]);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        for name in ["sys", "self/oom_score_adj"] {
+            let path = at(&mut f, name);
+            assert_eq!(f.ret(165, &[path, path, 0, MS_BIND, 0]), 0, "{name}");
+            assert_eq!(
+                f.ret(165, &[0, path, 0, MS_REMOUNT_BIND_RDONLY, 0]),
+                0,
+                "{name}"
+            );
+        }
+        for name in ["sys/kernel/hostname", "self/oom_score_adj"] {
+            let file = at(&mut f, name);
+            let refused = errno(EROFS);
+            assert_eq!(f.ret(2, &[file, 1, 0]), refused, "{base}/{name}");
+            assert_eq!(f.ret(2, &[file, 2, 0]), refused);
+            assert_eq!(f.ret(2, &[file, 1 | 0o1000, 0]), refused);
+            assert_eq!(f.ret(21, &[file, 2]), refused);
+            assert_eq!(f.ret(76, &[file, 0]), refused);
+            assert_eq!(f.ret(90, &[file, 0o644]), refused);
+            assert_eq!(f.ret(92, &[file, 0, 0]), refused);
+            assert_eq!(f.ret(188, &[file, root, root, 1, 0]), refused);
+            // Reading it is as before, and its descriptor tells the mount.
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert!(fd < 100, "{base}/{name}");
+            assert_eq!(f.ret(138, &[fd, OUT]), 0);
+            let flags = f.mem.read_u64(GuestAddr(OUT + 80)).unwrap();
+            assert_eq!(flags & 1, 1);
+            assert_eq!(f.ret(91, &[fd, 0o644]), refused);
+            assert_eq!(f.ret(3, &[fd]), 0);
+            assert_eq!(f.ret(137, &[file, OUT]), 0);
+            assert_eq!(f.mem.read_u64(GuestAddr(OUT + 80)).unwrap() & 1, 1);
+        }
+        // A name that is not there is not found, whichever the mount.
+        let none = at(&mut f, "sys/none");
+        for flags in [0, 1, 2, 0o101] {
+            assert_eq!(f.ret(2, &[none, flags, 0o644]), errno(Errno::ENOENT));
+        }
+        assert_eq!(f.ret(90, &[none, 0o644]), errno(Errno::ENOENT));
+        // Nor is a directory written, which is what an open says of it.
+        let sys = at(&mut f, "sys");
+        assert_eq!(f.ret(2, &[sys, 1, 0]), errno(Errno::EISDIR));
+        // The whole of it read-only, its files are by way of `self` too.
+        let read_only = |f: &mut Fixture, flag: u64| {
+            assert_eq!(f.ret(165, &[0, dir, 0, 32 | MS_BIND | flag, 0]), 0);
+        };
+        read_only(&mut f, 1);
+        for name in [
+            "self/coredump_filter".to_owned(),
+            "thread-self/comm".to_owned(),
+            format!("{pid}/coredump_filter"),
+        ] {
+            let file = at(&mut f, &name);
+            if name == "thread-self/comm" {
+                // Covered above by a mount of its own.
+                assert_eq!(f.ret(21, &[file, 2]), 0);
+                continue;
+            }
+            assert_eq!(f.ret(2, &[file, 1, 0]), errno(EROFS), "{base}/{name}");
+            assert_eq!(f.ret(21, &[file, 2]), errno(EROFS), "{base}/{name}");
+        }
+        read_only(&mut f, 0);
+        // The rest is not read-only, nor is the file once unmounted.
+        let file = at(&mut f, "self/oom_score_adj");
+        assert_eq!(f.ret(166, &[file, 0]), 0);
+        for name in ["self/oom_score_adj", "self/coredump_filter"] {
+            let file = at(&mut f, name);
+            assert_eq!(f.ret(21, &[file, 2]), 0);
+            let fd = f.ret(2, &[file, 1, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let version = at(&mut f, "version");
+        assert_eq!(f.ret(166, &[version, 0]), 0);
+        assert!(!shown(&mut f, "version"));
+    }
+}
+/// Makes an empty file at the path `path` names.
+fn f_create(f: &mut Fixture, path: u64) {
+    let fd = f.ret(2, &[path, 0o101, 0o644]);
+    assert_eq!(f.ret(3, &[fd]), 0);
 }
 /// mount(2)'s checks come in Linux's order: the strings and options are
 /// copied, the target looked up, then the flags, the capability and the

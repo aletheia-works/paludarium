@@ -270,7 +270,7 @@ kernel.
 - `user.*` attributes are for regular files, directories and sockets
   (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
   to, and the socket itself by its descriptor, which has no other namespace
-  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB at most (`ENOSPC`). Only
+  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB of values at most (`ENOSPC`). Only
   the owner or `CAP_FOWNER` changes those of a socket or of a sticky
   directory (`EPERM`). Sockets have them in Linux master, not in 7.0 (see
   limitations).
@@ -496,7 +496,9 @@ kernel.
   06074fbbf092), `CLOSE_RANGE_EXCEPT` acts on the descriptors outside the
   range instead, and `CLOSE_RANGE_CLOEXEC_ONLY` closes only those that are
   close-on-exec; with `CLOSE_RANGE_CLOEXEC` it is `EINVAL`. Unknown flags and
-  `first` above `last` give `EINVAL`.
+  `first` above `last` give `EINVAL`. As in Linux, it closes the files from
+  the highest descriptor down, and so do the end of the last task with the
+  table and `execve` with the close-on-exec ones.
 
 - Every system call reads its arguments at the width of the C type Linux
   declares them with, as Linux's syscall wrappers cast the registers before
@@ -835,7 +837,9 @@ kernel.
   path that exists, a dangling symbolic link too, is `EADDRINUSE`, and
   `getsockname` gives the path ended with a 0. A connect or send to a path
   finds the socket by its file's inode, as `unix_find_bsd`: through
-  symbolic links and after a `rename`, not once the file is unlinked;
+  symbolic links and the links of `/proc` (`/proc/self/fd/3`,
+  `/proc/<pid>/cwd/name`) and after a `rename`, and once the file is
+  unlinked only by a descriptor that holds it;
   `ECONNREFUSED` for a file that is no socket or whose socket has closed
   (the file stays), `EPROTOTYPE` for a socket of another type. A socket
   file opens nothing (`ENXIO`), and `readdir` gives it `DT_SOCK`.
@@ -883,13 +887,12 @@ kernel.
   what it sends then give that name. A stream or packet socket of a pair
   connects no more (`EISCONN` once a listener has the name), and a
   datagram one connects elsewhere or to `AF_UNSPEC` as any datagram socket
-  does, disconnecting from the other end as above. As in Linux 7.0's
+  does, disconnecting from the other end as above. As in Linux master's
   `__sys_socketpair`, the type's flags are checked (`EINVAL`), both
-  descriptors taken (`EMFILE`) and their numbers stored one at a time
-  (`EFAULT`, perhaps after the first) before the sockets are made. So a
-  family, protocol or type that has none is refused only after that, and
-  the numbers stay in the array (Linux master differs:
-  [limitations](./limitations)). The protocol is 0 or `PF_UNIX`.
+  descriptors taken (`EMFILE`), the sockets made, and only then their
+  numbers stored one at a time (`EFAULT`, perhaps after the first). So a
+  family, protocol or type that has none leaves the array as it was. The
+  protocol is 0 or `PF_UNIX`.
 
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
@@ -1798,8 +1801,8 @@ kernel.
   the caller's own) to hear of a message that comes to the empty queue
   while no receiver waits, once: `SIGEV_SIGNAL` sends its signal with
   `si_code` `SI_MESGQ`, the sender's process and real user ID and the
-  `sigev_value` (signal 0 sends nothing), unless the process has run
-  `execve` since; `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
+  `sigev_value`, unless the process has run `execve` since (signal 0 is
+  `EINVAL`, as in Linux master); `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
   copies 32 bytes from `sigev_value` and sends them to the netlink socket
   `sigev_signo` names (`EBADF`, `ENOTSOCK`, or `EINVAL` for another
   socket) as a datagram whose last byte is 1 (`NOTIFY_WOKENUP`), or 2
@@ -2008,10 +2011,10 @@ kernel.
 
 - `pidfd_getfd` takes no flags (`EINVAL`) and a pidfd (`EBADF`), and needs
   the caller to be allowed to attach to its process as above (`EPERM`); a
-  process that has exited, reaped or not, is `ESRCH`, and a descriptor it
-  does not have `EBADF`. The copy shares the open file description and
-  gets the lowest free number, close-on-exec (`EMFILE` at
-  `RLIMIT_NOFILE`).
+  process that has exited, reaped or not, or one whose leader has ended while
+  other threads go on, is `ESRCH`, and a descriptor it does not have `EBADF`.
+  The copy shares the open file description and gets the lowest free number,
+  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`).
 
 - Whether a caller may read or attach to a thread of another process is
   decided as Linux's `__ptrace_may_access` with the capability module and
@@ -2035,9 +2038,10 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
-  `mmap` and `mprotect` map readable executable too. Two more take effect at
-  the next `execve`, as Linux's `load_elf_binary` applies them:
+  `UNAME26` a 2.6 release (`2.6.N`, with N the minor version plus 60:
+  `2.6.64`), and `READ_IMPLIES_EXEC` makes what `mmap` and `mprotect` map
+  readable executable too. Two more take effect at the next `execve`, as
+  Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the
   interpreter's too, upward from `TASK_UNMAPPED_BASE` (a third of the address
   space) instead of down from the top, and `MMAP_PAGE_ZERO` maps page 0
@@ -2273,9 +2277,7 @@ kernel.
   - Without `_ALL` or `_ANY` it cancels the first match and gives 0 (1
     for a waitid request or a futex wait, `io_cancel_remove`'s count), or
     `ENOENT`, which fails its link. With them it cancels every match and
-    gives how many, 0 for none; the waitid requests count once, and so do
-    the futex waits, as one `io_try_cancel` finds them all (Linux 7.0;
-    master's 21ddbb14f7c3 counts each). The order is that of the ring's hash table
+    gives how many, 0 for none. The order is that of the ring's hash table
     (`hash_long` of the `user_data`, latest first within a bucket).
   - A cancelled request completes with `ECANCELED` as task work of the
     thread that submitted it, after the cancellation, and fails its link. A
@@ -2284,8 +2286,8 @@ kernel.
     is cancelled too: it stays findable until the work runs. The bytes stay
     in the file.
   - `IORING_OP_ASYNC_CANCEL` refuses unknown flags, `_ANY` with `_FD` or
-    `_OP`, and an `off` or `splice_fd_in` (`EINVAL`), as Linux 7.0's
-    `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
+    `_OP`, an `_OP` past `IORING_OP_LAST`, and an `off` or `splice_fd_in`
+    (`EINVAL`), as Linux master's `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
   - `IORING_REGISTER_SYNC_CANCEL` takes one `struct
     io_uring_sync_cancel_reg`. Its padding must be zero, and it gives the
     count, 0 or `ENOENT` itself. It never waits, as nothing it finds is
@@ -2293,12 +2295,17 @@ kernel.
 
 - A request's submitter or ring may go before it completes, as in Linux's
   `io_uring_cancel_generic`, `tw.c` and `io_ring_ctx_wait_and_kill`.
-  - A thread that exits, alone or in its whole process's exit (`exit_group`
-    or a fatal signal), cancels the requests it submitted that wait for a
-    ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
-    7.0's `io_uring_files_cancel`): a poll of a ring, one-shot or
-    multishot, completes with `ECANCELED` and no `IORING_CQE_F_MORE` before
-    the thread is gone. It leaves the others waiting. Once a file is ready,
+  - A thread that exits with its whole process (`exit_group`, a fatal
+    signal or the last thread's `exit`) cancels every request it submitted
+    that waits for its file, a child or a futex, or that a drain holds back,
+    as Linux master's `io_uring_files_cancel` does: each completes with
+    `ECANCELED` before the thread is gone. Its timeouts stay and expire.
+  - A thread that exits alone, or that another's `execve` ends, cancels only
+    the links with a tracked request (`REQ_F_INFLIGHT`): one that waits for a
+    ring, which it took by its descriptor, or a futex wait on a private word,
+    wherever it is in its link. A poll of a ring, one-shot or multishot,
+    completes with `ECANCELED` and no `IORING_CQE_F_MORE`. It leaves the
+    others waiting. Once a file is ready,
     its request fails with `ECANCELED` as Linux's
     `io_fallback_tw` runs the work of a thread that is gone, and the bytes
     stay in the file. Task work the thread still has as it exits runs so
@@ -2311,11 +2318,14 @@ kernel.
     where Linux runs it as cancelled, which no one can see.
   - `execve` cancels every request the thread submitted that waits for its
     file, one whose file became ready too (`io_uring_task_cancel`), on the
-    old image's memory, as `io_uring_cancel_generic` loops. The task work of
-    the `IORING_SETUP_DEFER_TASKRUN` rings it submits to runs first, so a
-    request whose file became ready there goes on. Then the requests are
-    cancelled, and its task work and theirs run, so each completes with
+    old image's memory, and its timeouts too. Each completes with
     `ECANCELED` before the new program runs.
+  - These cancellations loop as `io_uring_cancel_generic` does. The task work
+    of the `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
+    first, so a request whose file became ready there goes on. Then the
+    requests are cancelled and the thread's task work runs, and so on until
+    nothing is left to cancel: a link's next request that starts meanwhile
+    is cancelled too.
   - A ring whose last descriptor and mapping close lets go of its waiting
     requests and the files they hold, as Linux master does before `close`
     returns, so a pipe whose only reader was such a request takes no more
@@ -2428,9 +2438,8 @@ kernel.
   or cut a file does not wait, as Linux's first try (`O_NONBLOCK`) does
   not: a FIFO opens to be read at once. An open can go in a registered slot
   (`file_index`, `IORING_FILE_INDEX_ALLOC`), which a close can empty, and a
-  ring cannot be closed (`EBADF`). As on Linux, a call that fails fails its
-  link only for an open, a close and an `IORING_OP_FADVISE`, or if its
-  descriptor is not open; an `IORING_OP_FSYNC` does not either.
+  ring cannot be closed (`EBADF`). A call that fails fails its link, as any
+  request with an error does in Linux master's `io_issue_sqe`.
 
 - `IORING_OP_SPLICE` and `_TEE` move and copy bytes as `splice` and `tee`
   do, with offsets in the entry (-1 for the file's position) and a
@@ -2547,8 +2556,7 @@ kernel.
 - `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
   `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
   `io_send_zc`, `io_sendmsg_zc`):
-  - First, an `addr3`, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is
-    `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
   - Past those, the preparation makes a notification, which every later
     failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
     `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
@@ -2558,12 +2566,12 @@ kernel.
     socket is `EOPNOTSUPP`, after `ENOTSOCK` for a file that is no socket.
   - With `IORING_RECVSEND_FIXED_BUF` it sends from the registered buffer
     of `buf_index`: the pages that were pinned, whatever is mapped there
-    by then. A send names one range of it, and a message's iovecs one
-    each. No buffer in the slot, a range that leaves the buffer, one past
-    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`, and
-    `IORING_SEND_VECTORIZED` with it is `EINVAL`. A send looks for its
+    by then. A send names one range of it, and the iovecs of a
+    message, or of a send with `IORING_SEND_VECTORIZED`, one each. No
+    buffer in the slot, a range that leaves the buffer, one past
+    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`. It looks for its
     buffer after it looked at its socket and waited for
-    `IORING_RECVSEND_POLL_FIRST`, and a message before both. The
+    `IORING_RECVSEND_POLL_FIRST`, as Linux master does. The
     notification holds the buffer it found, so a request that waits sends
     from it though its slot gets another or the table goes, and the
     buffer's tag posts after the notification.
@@ -2576,8 +2584,9 @@ kernel.
     `MSG_MORE`, is copied and has no such limit, and neither has TCP.
   - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
     one in the rest of a failed link, which is cancelled without it.
-  - Then the notification posts, with the same `user_data`,
-    `IORING_CQE_F_NOTIF` and result 0. With
+  - Then the notification posts, with `IORING_CQE_F_NOTIF` and result 0.
+    Its `user_data` is the entry's `addr3`, or the send's own if that is 0,
+    as on Linux master. With
     `IORING_SEND_ZC_REPORT_USAGE` the result is
     `IORING_NOTIF_USAGE_ZC_COPIED`, as every send here copies its bytes,
     as Linux does over loopback and veth.
@@ -2585,7 +2594,7 @@ kernel.
     on once its send ended, and after that when it failed before it sent
     (`io_send_zc_cleanup`).
 
-- The futex requests are Linux 7.0's (`io_uring/futex.c`):
+- The futex requests are Linux master's (`io_uring/futex.c`):
   - `IORING_OP_FUTEX_WAIT` and `_FUTEX_WAKE` take the word in `addr`, the
     value (a wake's count) in `addr2`, the mask in `addr3` and futex2's
     flags in `fd`. Their `len`, `futex_flags`, `buf_index` and
@@ -2600,28 +2609,27 @@ kernel.
     fail with (`EAGAIN` for a value that differs). Else it waits until a
     wake of the ring or of any call takes it. It then completes as task
     work of the thread that submitted it, with 0, or for a vector with the
-    index of the word its first wake took, whose other words leave their
+    index of the last word a wake took, whose other words leave their
     queues then. A wake that finds another word of a vector already woken
-    counts that word and leaves it queued until then.
+    counts that word and takes it from its queue.
   - A wake wakes as futex2's `futex_wake` does, and wakes none for a
     count of 0.
   - `IORING_OP_ASYNC_CANCEL` looks for a wait after the requests that
     wait for their files and before the timeouts, but not one a wake took
-    already. A cancelled wait completes with `ECANCELED` without failing
-    its link, so its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its
-    completion. A thread's `execve` or exit, alone or with its process,
-    cancels its waits so too.
+    already. A cancelled wait completes with `ECANCELED` and fails its
+    link. A thread's `execve` or the exit of its whole process cancels its
+    waits so too, and its exit alone those on a private word, or of a vector
+    with one.
 
-- `IORING_OP_WAITID` is Linux 7.0's (`io_uring/waitid.c`):
+- `IORING_OP_WAITID` is Linux master's (`io_uring/waitid.c`):
   - It takes `waitid`'s `idtype` in `len`, its ID in `fd`, its options in
     `file_index` and its siginfo in `addr2`, and no rusage. Its `addr`,
     `buf_index`, `addr3` and `waitid_flags` are 0 (`EINVAL`).
   - As it runs, `waitid`'s checks of the options, the ID type, the ID and
     a pidfd fail it with no siginfo written. Then it looks once, as the
     call does. An event completes it with 0, not the child's PID. `ECHILD`
-    fails it and its link. No event with `WNOHANG`, or with a nonblocking
-    pidfd, completes it with 0, where the call gives `EAGAIN` for the
-    pidfd.
+    fails it and its link. No event with `WNOHANG` completes it with 0, and
+    with a nonblocking pidfd fails it with `EAGAIN`.
   - Each of these writes the siginfo as the call does: `SIGCHLD` and the
     child's event, or zeros for none. A siginfo that faults gives
     `EFAULT`, and the child stays reaped.
@@ -2633,9 +2641,8 @@ kernel.
     is queued; that look then fails it instead of waiting again. A
     cancelled request writes the siginfo of none and completes with
     `ECANCELED`, failing its link.
-  - A thread's `execve` cancels its requests so too. Its exit, alone or in
-    its whole process's, leaves them waiting, as Linux 7.0 does not track
-    them as inflight.
+  - A thread's `execve` or the exit of its whole process cancels its
+    requests so too. Its exit alone leaves them waiting.
 
 - `IORING_OP_URING_CMD` and `_URING_CMD128` run a socket's commands as
   Linux 7.0's `io_uring_cmd` and `io_uring_cmd_sock` do (see the
@@ -3353,7 +3360,9 @@ kernel.
   already there whole, whose locked read-only and access-time flags the new
   one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
   a directory (`ENOTDIR`) whose mount is in the caller's namespace
-  (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
+  (`EINVAL`). Mounted read-only, or with a read-only superblock (the
+  option `ro`), it refuses every call that writes one of its files
+  (`EROFS`). It may go on the kernel's own `/proc` too, on top of it, and
   `umount2` takes it away again. Each mount is a superblock of its own,
   with a device of its own, as Linux's `proc_get_tree` makes one every
   time, and shows the PID namespace of the process that mounted it
@@ -3412,6 +3421,18 @@ kernel.
   directory, so it shows what the kernel generates there, `..` at the
   mount's root leaves it, and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
+  In a proc file system `mount` made, at another place or on `/proc` of a
+  namespace or of a root `pivot_root` took, each file and directory takes
+  such a mount too, as container runtimes make them: `/dev/null` over a
+  file hides it, by way of `self` and `thread-self` too, and one bound on
+  itself and remounted read-only refuses every write (`EROFS`), as `open`,
+  `access`, `truncate`, the changes of a file's attributes and `statfs`
+  show. A file takes no directory, a directory no file (`ENOTDIR`), and a
+  name that is not there nothing (`ENOENT`).
+  Nothing is mounted on an entry of a process's or a thread's `fd`,
+  `fdinfo`, `map_files` or `net` (`ENOENT`, once what would be mounted is
+  checked), as Linux's lookups never keep one (`proc_splice_unmountable`),
+  whichever mount of `/proc` shows it.
   No mount below a generated directory is in the table, so none is locked
   (`has_locked_children`) and `MS_REC` brings none along.
 
@@ -3563,7 +3584,8 @@ kernel.
   bind mount copies them) in a tree of its own, which no path and no
   mountinfo reaches, and which goes with the descriptor's last close
   unless `move_mount` attached it. A path from the descriptor goes into
-  the copy, and `..` stays at its root. With `OPEN_TREE_NAMESPACE`, which
+  the copy, and `..` stays at its root. What is generated in `/proc` and
+  `/dev`, a directory or a file, is copied as a bind mount shows it. With `OPEN_TREE_NAMESPACE`, which
   needs `CAP_SYS_ADMIN` in the caller's user namespace (`EPERM`, before
   the lookup), it gives a descriptor of a new mount namespace that user
   namespace owns (Linux master's `create_new_namespace`), as
@@ -5439,9 +5461,10 @@ kernel.
   once the process has ended, it is `ENOENT`. The file calls
   that take an absolute path do this (`openat2` with `RESOLVE_*` flags in its
   own walk), and so does `execve` (`/proc/self/fd/3/program` runs `program`
-  in the directory descriptor 3 holds); a path relative to a descriptor of
-  `/proc` or to a working directory there, one whose `..` or symbolic link
-  leads into `/proc`, and a Unix socket's address do not. A link that is the
+  in the directory descriptor 3 holds) and the path of a Unix socket's
+  address, by a symbolic link that leads into `/proc` too; for the other
+  calls such a path, one whose `..` leads into `/proc`, and one relative to a
+  descriptor of `/proc` or to a working directory there do not. A link that is the
   last name is not jumped through by the calls that make, remove or rename
   that name (`mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`,
   `rename` and an `open` with `O_CREAT`), even with a trailing slash. They
@@ -5453,7 +5476,7 @@ kernel.
 
 - The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/key-users` and `/proc/keys` (above), `/proc/loadavg`, `/proc/locks` (above),
   `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/version` and the other system files (below), `/proc/net` and `/proc/sysvipc` (below), `/proc/sys` with only
-  `fs`, `kernel`, `net` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
+  `fs`, `kernel`, `net`, `user` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
   directory its entries can be opened relative to and that lists them, and `/proc/self`, a
   symbolic link to it (0777, size 0) that `readlink` resolves to the PID:
   `lstat`, and `fstatat` or `statx` with `AT_SYMLINK_NOFOLLOW`, give the
@@ -6149,6 +6172,28 @@ kernel.
   `POLLRDNORM`, `POLLERR` and `POLLPRI` and no `POLLOUT`. A `dup` and a child
   share what it has seen, and a poll of an epoll that watches it is one too.
 
+- `/proc/sys/user` has the limits of the opener's user namespace on how many
+  namespaces each user may have: `max_cgroup_namespaces`,
+  `max_ipc_namespaces`, `max_mnt_namespaces`, `max_net_namespaces`,
+  `max_pid_namespaces`, `max_time_namespaces`, `max_user_namespaces` and
+  `max_uts_namespaces`, from 0 to `INT_MAX` (`EINVAL`). The first user
+  namespace's are 16384 at first, as on a machine with the 4 GiB `sysinfo`
+  reports, and a new one's `INT_MAX`. They show as root's files of mode
+  0644, but whoever has `CAP_SYS_RESOURCE` in the namespace may open them to
+  write, and nobody else, root neither (`EACCES`).
+
+  A new namespace counts for its maker (the effective user ID) in the user
+  namespace that owns it, and in each one above for the user who made the one
+  below it. Where one of them has its limit already, `unshare`, `clone` and
+  `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
+  counting when the last thing that keeps it goes: a task, a descriptor of its
+  `/proc/<pid>/ns` file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
+  of a shared memory segment, and for a PID or user namespace a task that has
+  ended but is not yet waited for. The others go before the task's parent can
+  learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
+  `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too
+  (`ENOSPC`), until it is attached or its last descriptor closes.
+
 - `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
   `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,
   `unprivileged_userfaultfd` and `user_reserve_kbytes` alone, so its listing differs from Linux's,
@@ -6331,8 +6376,8 @@ kernel.
     up, which IPv6 sends for each fragment still waiting and IPv4 for a
     first one alone, at the time it gave up, its socket closed meanwhile or
     not. Once the namespace's credits run out, a fiftieth of a
-    second on they are filled at `icmp_msgs_per_sec` (1000) a second, for a
-    second at most, up to `icmp_msgs_burst` (50), and each error that goes
+    second on they are filled at `icmp_msgs_per_sec` (10000) a second, for
+    a second at most, up to `icmp_msgs_burst` (10000), and each error that goes
     takes none, one or two of them at random (`icmp_global_allow`,
     `icmp_global_consume`). An error to an address not the namespace's own
     takes as well from that address's bucket of its family, which lets six
@@ -6348,9 +6393,8 @@ kernel.
     The two times are kept as the ticks of a kernel of 1000 a second
     (`proc_dointvec_ms_jiffies`), so each takes any `int` and reads back as
     written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
-    take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
-    kernel's, defaults; Linux master's are 10000 for both of the
-    namespace's.
+    take 0 or more (`proc_dointvec_minmax`). These are Linux master's
+    defaults (7.0's were 1000 and 50 for the namespace's two).
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 
@@ -7499,7 +7543,7 @@ kernel.
   `BPF_MAP_CREATE` makes a `BPF_MAP_TYPE_ARRAY` (4-byte keys, every
   element there and zero from the start) or a `BPF_MAP_TYPE_HASH`, in the
   order of Linux's checks: BTF type IDs, `map_extra`, the NUMA node (there
-  is one), the type, the type's own sizes and flags (`EINVAL`, too large a
+  is one, 0; -1 asks for any), the type, the type's own sizes and flags (`EINVAL`, too large a
   hash element `E2BIG`, `BPF_F_ZERO_SEED` without `CAP_SYS_ADMIN`
   `EPERM`), the machine's `kernel.unprivileged_bpf_disabled` (2, Linux's
   default, until root writes it), with which, unless it is 0, a map needs
@@ -7597,7 +7641,8 @@ kernel.
   where any user may make maps (`EPERM`), is always preallocated
   (`BPF_F_NO_PREALLOC` is `ENOTSUPP`), and with `BPF_F_NO_COMMON_LRU` keeps
   lists for each CPU (`max_entries` rounded up to a multiple of the CPUs,
-  as many for each; with `BPF_F_NUMA_NODE` `EINVAL`). It takes the memory
+  as many for each; with `BPF_F_NUMA_NODE` and a node other than -1
+  `EINVAL`). It takes the memory
   of its elements alone, with no spares. `BPF_MAP_TYPE_QUEUE` and
   `BPF_MAP_TYPE_STACK` hold values without keys (`key_size` 0, and a key
   pointer that is not null is `EINVAL`), as Linux's `queue_stack_maps.c`:
@@ -7677,7 +7722,8 @@ kernel.
   `delegate_maps`, `delegate_progs` and `delegate_attachs` take names of
   Linux master's UAPI enums (in any case, without their `BPF_`,
   `BPF_MAP_TYPE_` or `BPF_PROG_TYPE_` prefix), numbers (`EINVAL`, `ERANGE`)
-  or `any`, joined by `:`, and need `CAP_SYS_ADMIN` (`EPERM`); mountinfo
+  or `any`, joined by `:`, each adding its bits, and need `CAP_SYS_ADMIN`
+  (`EPERM`); mountinfo
   shows them as `bpf_show_options` does, by name, `any` or in hex, after
   the mount root's owner and mode as they are now (a `chmod` or `chown` of
   it shows). Its
@@ -7820,7 +7866,9 @@ kernel.
   (`EACCES`). `BPF_PROG_BIND_MAP` compares no hash, as on Linux. It may
   call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
-  with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
+  with the map in R1 ("R1 type=%s expected=map_ptr", or "Possibly NULL
+  pointer passed to trusted R1" for a 0 or a pointer that may be null, as
+  of any argument that must be a pointer; `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to
   R5 are gone after a call, and R0 is its result. An update or delete of
   a map made with `BPF_F_RDONLY_PROG` is "write into map forbidden"
@@ -7964,8 +8012,9 @@ kernel.
   the stack or in a writable map value and its size, from 1 to 2^29 - 1
   and, if the verifier does not know it, the buffer holding its greatest
   value, whose bytes are then all unknown (each with Linux 7.0's line,
-  `EACCES`, or `EINVAL` for a buffer past the frame; master adds lines of
-  advice after it); `bpf_get_socket_cookie` and
+  `EACCES`, or `EINVAL` for a buffer past the frame; as in master,
+  "R3 and R4 memory, len pair leads to invalid memory access" follows,
+  without master's advice); `bpf_get_socket_cookie` and
   `bpf_get_socket_uid` of the context, `bpf_get_netns_cookie` of the
   context or 0 ("R1 type=%s expected=ctx", `EACCES`); and the helpers of
   no arguments: `bpf_ktime_get_ns`, `bpf_ktime_get_boot_ns`,
@@ -8742,7 +8791,9 @@ kernel.
   and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the parent's PID and the
   real user ID of its thread that exited, which needs the same permission of
   that thread over the thread that set the signal. For a receiver of another
-  user namespace, the `si_uid` of `kill`, `tkill`, `tgkill` and
+  user namespace, the `si_uid` of `kill` is the sender's ID as the receiver's
+  namespace shows it, as in Linux master, also before the sender's `uid_map`
+  is written. That of `tkill`, `tgkill` and
   `pidfd_send_signal` is the ID the sender's namespace shows, read in that
   namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
   its namespace does not map yet (before its `uid_map`) gives the overflow ID.
@@ -9738,8 +9789,8 @@ one only with an `--allow-net`.
   (`EXDEV`). Linux 6.10 and later also refuse `AT_EMPTY_PATH` for a file
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
-- Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 8 with errata 1 to 5:
+- Landlock restricts a thread's access to file hierarchies and TCP and UDP
+  ports and what it may reach outside its domain, at ABI version 10 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9757,7 +9808,18 @@ one only with an `--allow-net`.
   (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
-  first; UDP and `connect` to `AF_UNSPEC` are not checked. A whiteout, which
+  first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs
+  `LANDLOCK_ACCESS_NET_BIND_UDP`, and its `connect` and a send to an address
+  `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`. One that has no port yet takes one
+  as it connects or sends, with or without an address, which needs
+  `BIND_UDP` for port 0. A datagram to an `AF_UNSPEC` address counts as one
+  to IPv4's from an IPv4 socket, and is refused from an IPv6 one (`EACCES`).
+  Rights in a ruleset's `quiet_*` masks and rules with
+  `LANDLOCK_ADD_RULE_QUIET` are checked and change nothing, as denials are
+  not logged. Connecting or
+  sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
+  for the file (`EACCES`), unless a thread of the same domain or of one below
+  it made the socket. A whiteout, which
   `mknod` makes as character device 0 and `RENAME_WHITEOUT` leaves, needs
   `MAKE_REG`. A ruleset's scopes keep the thread from what a thread outside
   its domain made or is: `LANDLOCK_SCOPE_SIGNAL` from signalling one
@@ -9820,7 +9882,8 @@ one only with an `--allow-net`.
   `SECCOMP_IOCTL_NOTIF_SEND` answers it with a value, an error or
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which runs it. Meanwhile
   `SECCOMP_IOCTL_NOTIF_ADDFD` has the waiting thread install one of the
-  listener's files, at its lowest free descriptor or at the one asked for,
+  listener's files (an `O_PATH` one too, as Linux master does), at its lowest
+  free descriptor or at the one asked for,
   and with `SECCOMP_ADDFD_FLAG_SEND` the call returns that descriptor;
   `SECCOMP_IOCTL_NOTIF_ID_VALID` and `SECCOMP_IOCTL_NOTIF_SET_FLAGS` answer as
   Linux. The listener polls readable while a call waits to be taken, writable

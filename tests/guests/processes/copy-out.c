@@ -938,7 +938,10 @@ static int case_recvmmsg(void) {
 }
 
 /* socketpair as __sys_socketpair: flags (EINVAL), both descriptors
- * (EMFILE), each number stored (EFAULT), and only then the sockets. */
+ * (EMFILE), then the sockets and each number stored (EFAULT). What a failure
+ * of the sockets leaves in sv, and which comes first with one that cannot be
+ * written, is left out: Linux 7.0 stores the numbers before it makes the
+ * sockets, and master (65734bbe4a9f), which the emulator follows, after. */
 static int case_socketpair(void) {
     char *end = edge();
     int first = lowest();
@@ -948,31 +951,27 @@ static int case_socketpair(void) {
     memset(end - 4, 0xaa, 4);
     long straddle = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, end - 2));
     printf("socketpair straddle=%ld untouched=%d\n", straddle, untouched(end - 2, 2));
-    long family_gone = result(syscall(SYS_socketpair, 200, SOCK_STREAM, 0, end));
-    long protocol_gone = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 7, end));
-    long type_gone = result(syscall(SYS_socketpair, AF_UNIX, 9, 0, end));
     long flags_gone = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM | 0x100, 0, end));
-    printf("socketpair to-unmapped family=%ld protocol=%ld type=%ld flags=%ld\n", family_gone,
-           protocol_gone, type_gone, flags_gone);
-    /* A family whose sockets have no pairs: its numbers stay in sv. In a
+    printf("socketpair to-unmapped flags=%ld\n", flags_gone);
+    /* A family whose sockets have no pairs. In a
      * network namespace of its own, where AF_INET sockets can be made. */
     int sv[2] = {-1, -1};
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (unshare(CLONE_NEWNET)) _exit(108);
-        long inet_gone = result(syscall(SYS_socketpair, AF_INET, SOCK_STREAM, 0, end));
         long inet = result(syscall(SYS_socketpair, AF_INET, SOCK_STREAM, 0, sv));
-        printf("socketpair inet to-unmapped=%ld inet=%ld sv-lowest=%d next-free=%d\n",
-               inet_gone, inet, sv[0] == first && sv[1] == first + 1, lowest() == first);
+        printf("socketpair inet=%ld next-free=%d\n", inet, lowest() == first);
         fflush(stdout);
         _exit(0);
     }
     int status;
     if (child < 0 || waitpid(child, &status, 0) != child || status != 0) return 109;
-    sv[0] = sv[1] = -1;
     long family = result(syscall(SYS_socketpair, 200, SOCK_STREAM, 0, sv));
-    printf("socketpair family=%ld sv-lowest=%d\n", family, sv[0] == first);
+    long no_protocol = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 7, sv));
+    long type = result(syscall(SYS_socketpair, AF_UNIX, 9, 0, sv));
+    printf("socketpair family=%ld protocol=%ld type=%ld next-free=%d\n", family, no_protocol, type,
+           lowest() == first);
     long protocol = result(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 1, sv));
     if (protocol == 0) close(sv[0]), close(sv[1]);
     long raw = result(syscall(SYS_socketpair, AF_UNIX, SOCK_RAW, 0, sv));

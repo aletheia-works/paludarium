@@ -69,7 +69,9 @@ host has one at 0; CI sets `fs.protected_regular` to 2 and the others to 1.
 A new process case is a mode of a guest in `tests/guests/processes` and one
 line of the `cases!` list of `crates/paludarium-harness/tests/diff_processes.rs`,
 in its place by test name, with `root` when Linux's side must run as root and a
-comment above saying why. A test fails when the list is out of order or holds a
+comment above saying why. A case of what only Linux master has is marked `latest`,
+with a comment above saying what that is; see "The latest kernel" in
+[docs/design/quality.md](docs/design/quality.md#the-latest-kernel). A test fails when the list is out of order or holds a
 case twice. A guest of its own is a new `.c` file there; `build.sh` builds each
 one with the flags they share, so it needs no line of its own.
 `lint:all` also checks that the system-call tables of the features pages, in

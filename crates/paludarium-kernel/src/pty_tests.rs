@@ -280,7 +280,7 @@ impl Env {
     /// `_exit(code)`: the process's files are closed, and its lines are
     /// the parent's next.
     fn exit(mut self, parent: &mut Env, code: i32) {
-        self.k.finish_thread(&self.t, &self.m);
+        self.k.finish_thread(&mut self.t, &self.m);
         self.k.complete_process(ExitStatus::Exited(code));
         parent.lines.append(&mut self.lines);
     }

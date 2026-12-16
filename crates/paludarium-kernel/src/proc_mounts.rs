@@ -82,9 +82,60 @@ pub(crate) fn enter(view: Option<Arc<View>>) {
         CURRENT.with(|current| *current.borrow_mut() = view);
     }
 }
-/// A new system call starts with the kernel's own `/proc`.
+/// A new system call starts with the kernel's own `/proc`, and has reached
+/// no file of the kernel's through a mount.
 pub(crate) fn reset() {
     CURRENT.with(|current| *current.borrow_mut() = None);
+    REACHED.with(|reached| reached.borrow_mut().clear());
+}
+
+/// A file the kernel generates that the running system call reached through
+/// a mount of it: its own path, by which the call goes on, and the mount.
+#[derive(Clone, Debug)]
+struct Reached {
+    file: Vec<u8>,
+    through: Through,
+}
+/// The mount a file of the kernel's was reached through.
+#[derive(Clone, Debug)]
+pub(crate) enum Through {
+    /// Its flags ([`paludarium_vfs::mount_flags`]) and whether it is
+    /// read-only, as the walk found them.
+    Mount { flags: u32, read_only: bool },
+    /// The one at the place a descriptor was opened through, looked at only
+    /// when it is asked for.
+    Place(Vec<u8>),
+}
+thread_local! {
+    /// The files the running system call reached through mounts, the last
+    /// few of them: a call names two paths at most, each from a descriptor
+    /// perhaps, and each by the caller's number too for `self`.
+    static REACHED: RefCell<Vec<Reached>> = const { RefCell::new(Vec::new()) };
+}
+/// Notes that the running system call reached the kernel's `file` `through`
+/// a mount of it.
+pub(crate) fn reach(file: &[u8], through: Through) {
+    const KEPT: usize = 8;
+    REACHED.with(|reached| {
+        let mut reached = reached.borrow_mut();
+        reached.retain(|one| one.file != file);
+        if reached.len() == KEPT {
+            reached.remove(0);
+        }
+        reached.push(Reached {
+            file: file.to_vec(),
+            through,
+        });
+    });
+}
+/// The mount the running system call reached the kernel's `file` through,
+/// none for one it named by the file's own path on the kernel's own mounts.
+pub(crate) fn reached(file: &[u8]) -> Option<Through> {
+    REACHED.with(|reached| {
+        let reached = reached.borrow();
+        let one = reached.iter().find(|one| one.file == file)?;
+        Some(one.through.clone())
+    })
 }
 /// Runs `f` with `view` as the proc file system, then puts back the one
 /// before: what a descriptor kept, for a call on it.

@@ -13,6 +13,8 @@
 //! writes the file anew.
 use super::*;
 
+mod memory;
+
 /// The number of programs.
 const PROGRAMS: usize = 3000;
 

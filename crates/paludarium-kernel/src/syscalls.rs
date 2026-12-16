@@ -5294,13 +5294,13 @@ fn sys_arch_prctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 fn sys_uname(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     const FIELD: usize = 65;
     let personality = c.process.personality;
-    let patch_level = paludarium_types::LINUX_VERSION[1] + 60;
-    let old_release = format!("2.6.{patch_level}-paludarium");
-    let release = if personality & UNAME26 != 0 {
-        old_release.as_bytes()
-    } else {
-        crate::namespaces::RELEASE
-    };
+    let old_release = (personality & UNAME26 != 0).then(|| {
+        let patch_level = u32::from(paludarium_types::LINUX_VERSION[1]) + 60;
+        format!("2.6.{patch_level}-paludarium")
+    });
+    let release = old_release
+        .as_ref()
+        .map_or(crate::namespaces::RELEASE, String::as_bytes);
     let machine: &[u8] = if personality & 0xff == PER_LINUX32 {
         b"i686"
     } else {

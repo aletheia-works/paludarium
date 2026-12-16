@@ -1872,6 +1872,44 @@ static int case_unmount(void) {
     return 0;
 }
 
+/* The order in which a child's files are closed when several are at once:
+   the events of the closes of five, opened one after the other. */
+static void closed_at_once(const char *label, void (*end)(int first), int flags) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    inotify_add_watch(fd, base, IN_CLOSE);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int first = -1;
+        for (int i = 0; i < 5; i++) {
+            char name[2] = {"acebd"[i]};
+            int file = open(at(name), O_RDONLY | flags);
+            if (i == 0) first = file;
+        }
+        end(first);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    drain(fd, label);
+    close(fd);
+}
+static void by_exit(int first) { (void)first; }
+static void by_signal(int first) { (void)first, raise(SIGKILL); }
+static void by_range(int first) { syscall(SYS_close_range, first, ~0U, 0); }
+static void by_exec(int first) {
+    (void)first;
+    execl("/proc/self/exe", "inotify", "inotify-quiet", (char *)NULL);
+}
+static int case_close_order(void) {
+    make_base("close-order");
+    for (int i = 0; i < 5; i++) touch(at((char[2]){"acebd"[i]}));
+    closed_at_once("exit", by_exit, 0);
+    closed_at_once("signal", by_signal, 0);
+    closed_at_once("close_range", by_range, 0);
+    closed_at_once("exec", by_exec, O_CLOEXEC);
+    remove_all();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1898,6 +1936,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "inotify-handles")) return case_handles();
     if (!strcmp(mode, "inotify-open-handles")) return case_open_handles();
     if (!strcmp(mode, "inotify-unmount")) return case_unmount();
+    if (!strcmp(mode, "inotify-close-order")) return case_close_order();
     if (!strcmp(mode, "dnotify-calls")) return case_dnotify_calls();
     if (!strcmp(mode, "dnotify-switch")) return case_dnotify_switch();
     if (!strcmp(mode, "dnotify-events")) return case_dnotify_events();

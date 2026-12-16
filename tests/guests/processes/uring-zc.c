@@ -172,10 +172,8 @@ int main(int argc, char **argv) {
     push(&r, &e);
     run(&r, "no-address", 1, 2);
     /* Before the notification is made: alone. */
-    e = send_zc(b, 4, 5);
-    e.addr3 = 1;
-    push(&r, &e);
-    run(&r, "addr3", 1, 1);
+    /* Not an addr3, which Linux 7.0 refuses and master takes as the
+     * notification's user_data (cb9487333652). */
     e = send_zc(b, 4, 6);
     e.pad2 = 1;
     push(&r, &e);

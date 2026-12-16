@@ -87,11 +87,154 @@ impl Streams {
     }
 }
 /// The real time, in nanoseconds, a wait on the virtual clock gives other
-/// threads to wake it before it jumps to its deadline.
+/// threads to wake it before it jumps to its deadline, unless one of them
+/// gets no turn in it ([`RecordingHost::grace`]).
 const GRACE: u64 = 10_000_000;
-/// The longest that [`Busy`] keeps a wait from jumping, in real time.
+/// The part of a grace every other guest thread has a turn in.
+const ROUND: u64 = 2_000_000;
+/// How long a round whose time is over waits before it looks again for the
+/// turns it lacks.
+#[cfg(not(target_arch = "wasm32"))]
+const STEP: u64 = 100_000;
+/// The longest that other guest threads and [`Busy`] keep a wait from
+/// jumping, in real time.
 #[cfg(not(target_arch = "wasm32"))]
 const HELD: std::time::Duration = std::time::Duration::from_secs(5);
+/// The guest threads of one [`RecordingHost`] and the turns each has had: one
+/// each time it reads a clock, as the kernel does at every system call and
+/// whenever a thread has run its budget, and each time a wait of it looks
+/// whether it was woken, and was not. So a thread that runs, spins or waits
+/// keeps having turns, and one the machine does not run has none, nor has one
+/// that was woken and did not run since. One asleep in a wait that is not the
+/// host's, for a lock another guest thread holds ([`crate::blocked`] shows
+/// it), needs none: the clock may have to move for that other thread.
+#[cfg(not(target_arch = "wasm32"))]
+mod turns {
+    use std::cell::RefCell;
+    use std::sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    /// What the clock knows of a guest thread.
+    #[derive(Default)]
+    pub(super) struct Thread {
+        turns: AtomicU64,
+        /// It is in a wait of the host, which gives it turns.
+        waits: AtomicBool,
+        /// The flag its waits set ([`crate::blocked::attach`]), as it last
+        /// had a turn.
+        asleep: Mutex<Option<Arc<AtomicBool>>>,
+    }
+    impl Thread {
+        fn asleep(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
+            self.asleep.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+        /// Whether it sleeps in a wait that is not the host's.
+        fn sleeps_elsewhere(&self) -> bool {
+            let asleep = self.asleep();
+            asleep
+                .as_ref()
+                .is_some_and(|asleep| asleep.load(Ordering::SeqCst))
+                && !self.waits.load(Ordering::SeqCst)
+        }
+    }
+    type Count = Arc<Thread>;
+    std::thread_local! {
+        /// The turns of the guest thread this host thread runs.
+        static OWN: RefCell<Option<Count>> = const { RefCell::new(None) };
+    }
+    /// Each thread's turns, and whether [`Turns::start`] started it.
+    #[derive(Clone, Default)]
+    pub(super) struct Turns(Arc<Mutex<Vec<(Count, bool)>>>);
+    /// A thread [`Turns::start`] started, until it ends or fails to start.
+    struct Started(Turns, Count);
+    impl Drop for Started {
+        fn drop(&mut self) {
+            let mut threads = self.0.threads();
+            threads.retain(|(count, _)| !Arc::ptr_eq(count, &self.1));
+            // Those that started the others run on alone, or no guest at all.
+            if !threads.iter().any(|&(_, started)| started) {
+                threads.clear();
+            }
+        }
+    }
+    /// The calling thread has a turn.
+    pub(super) fn take() {
+        OWN.with(|own| {
+            if let Some(count) = &*own.borrow() {
+                let flag = crate::blocked::attached();
+                if flag.is_some() {
+                    *count.asleep() = flag;
+                }
+                count.turns.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+    /// The calling thread is in a wait of the host until what is returned
+    /// goes.
+    pub(super) fn wait() -> Wait {
+        let own = OWN.with(|own| own.borrow().clone());
+        if let Some(own) = &own {
+            own.waits.store(true, Ordering::SeqCst);
+        }
+        Wait(own)
+    }
+    /// A wait of [`wait`].
+    #[must_use]
+    pub(super) struct Wait(Option<Count>);
+    impl Drop for Wait {
+        fn drop(&mut self) {
+            if let Some(own) = &self.0 {
+                own.waits.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    impl Turns {
+        fn threads(&self) -> MutexGuard<'_, Vec<(Count, bool)>> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+        /// `task`, for a thread about to start, which counts from now on:
+        /// before it first runs it has had no turn. The caller, which runs a
+        /// guest thread too, counts until the last thread so started ends.
+        pub(super) fn start(&self, task: Box<dyn FnOnce() + Send>) -> Box<dyn FnOnce() + Send> {
+            let caller = OWN.with(|own| Arc::clone(own.borrow_mut().get_or_insert_default()));
+            let count = Count::default();
+            let mut threads = self.threads();
+            if !threads.iter().any(|(other, _)| Arc::ptr_eq(other, &caller)) {
+                threads.push((caller, false));
+            }
+            threads.push((Arc::clone(&count), true));
+            drop(threads);
+            let started = Started(self.clone(), count);
+            Box::new(move || {
+                OWN.with(|own| *own.borrow_mut() = Some(Arc::clone(&started.1)));
+                task();
+                drop(started);
+            })
+        }
+        /// The turns the threads other than the caller have had.
+        pub(super) fn others(&self) -> Vec<(Count, u64)> {
+            let own = OWN.with(|own| own.borrow().clone());
+            self.threads()
+                .iter()
+                .filter(|(count, _)| own.as_ref().is_none_or(|own| !Arc::ptr_eq(own, count)))
+                .map(|(count, _)| (Arc::clone(count), count.turns.load(Ordering::SeqCst)))
+                .collect()
+        }
+        /// Whether every thread other than the caller has had a turn since
+        /// `before`, ended, or sleeps where it has none.
+        pub(super) fn all_since(&self, before: &[(Count, u64)]) -> bool {
+            self.others().iter().all(|(count, now)| {
+                let was = before
+                    .iter()
+                    .find(|(other, _)| Arc::ptr_eq(other, count))
+                    .map_or(0, |&(_, was)| was);
+                *now != was || count.sleeps_elsewhere()
+            })
+        }
+    }
+}
 /// Whether `cancel` is set within `nanos` of real time.
 #[cfg(not(target_arch = "wasm32"))]
 fn cancelled_within(cancel: &std::sync::atomic::AtomicBool, nanos: u64) -> bool {
@@ -101,6 +244,7 @@ fn cancelled_within(cancel: &std::sync::atomic::AtomicBool, nanos: u64) -> bool 
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return true;
         }
+        turns::take();
         let now = Instant::now();
         if now >= end {
             return false;
@@ -112,6 +256,8 @@ fn cancelled_within(cancel: &std::sync::atomic::AtomicBool, nanos: u64) -> bool 
 #[derive(Default)]
 pub struct RecordingHost {
     streams: Mutex<Streams>,
+    #[cfg(not(target_arch = "wasm32"))]
+    turns: turns::Turns,
 }
 
 impl RecordingHost {
@@ -176,22 +322,58 @@ impl RecordingHost {
     pub fn hold_jumps(&self, busy: Busy) {
         self.lock().busy = Some(busy);
     }
-    /// Waits a grace as `wait` does, whose result says whether it ended early;
-    /// again while a request of [`RecordingHost::hold_jumps`] was made in it,
-    /// or waits at its start or end. It says so once the time held reaches
-    /// [`HELD`], and goes on as if none had been.
+    /// Waits up to `nanos` of real time, in rounds of up to [`ROUND`] that
+    /// `wait` waits, whose result says whether the wait ended early. A round
+    /// goes on until every other guest thread has had a turn in it: the
+    /// clock does not jump over one that would have woken the wait but that
+    /// a loaded machine did not run, however long that is. It starts again
+    /// while a request of [`RecordingHost::hold_jumps`] was made in it, or
+    /// waits at its start or end. It says so once the time held reaches
+    /// [`HELD`], and goes on as if nothing had held it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn grace(&self, mut wait: impl FnMut() -> bool) -> bool {
-        let Some(busy) = self.lock().busy.clone() else {
-            return wait();
-        };
+    fn grace(&self, nanos: u64, mut wait: impl FnMut(u64) -> bool) -> bool {
+        let busy = self.lock().busy.clone();
+        let counts = || busy.as_ref().map_or((0, 0), |busy| busy());
         let started = std::time::Instant::now();
         loop {
-            let (before, waiting) = busy();
-            if wait() {
+            let (before, waiting) = counts();
+            let mut left = nanos;
+            // What the last round took too long, which the next makes up for:
+            // not the time a thread held it, after which each has its own.
+            let mut over = 0;
+            // A wait too short for a round goes by real time alone.
+            while left >= ROUND {
+                let turns = self.turns.others();
+                let start = std::time::Instant::now();
+                let length = ROUND - over;
+                let mut nanos = length;
+                loop {
+                    if wait(nanos) {
+                        return true;
+                    }
+                    nanos = STEP;
+                    if self.turns.all_since(&turns) {
+                        break;
+                    }
+                    if started.elapsed() >= HELD {
+                        eprintln!(
+                            "paludarium: the virtual clock was held for {HELD:?} of real time by \
+                             a guest thread that had no turn, and then jumped"
+                        );
+                        return false;
+                    }
+                }
+                let took = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                over = took.saturating_sub(length);
+                if over > ROUND / 2 {
+                    over = 0;
+                }
+                left -= ROUND;
+            }
+            if wait(left) {
                 return true;
             }
-            let (after, waits) = busy();
+            let (after, waits) = counts();
             if before == after && waiting == 0 && waits == 0 {
                 return false;
             }
@@ -284,6 +466,14 @@ impl RecordingHost {
 }
 
 impl Host for RecordingHost {
+    /// The thread counts among those a wait's grace gives a turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_thread(
+        &self,
+        task: Box<dyn FnOnce() + Send>,
+    ) -> Result<Box<dyn crate::ThreadHandle>, Errno> {
+        crate::threads::spawn(self.turns.start(task))
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn mount_fs(&self, root: &std::path::Path) -> Result<std::sync::Arc<dyn crate::HostFs>, Errno> {
         if !self.lock().mounts {
@@ -299,6 +489,8 @@ impl Host for RecordingHost {
     }
 
     fn clock(&self, clock: ClockId) -> Result<u64, Errno> {
+        #[cfg(not(target_arch = "wasm32"))]
+        turns::take();
         Ok(self.lock().now(clock))
     }
     fn thread_cpu_time(&self) -> Result<u64, Errno> {
@@ -317,7 +509,9 @@ impl Host for RecordingHost {
         None
     }
     /// Gives other threads the wait's time, up to [`GRACE`], of real time
-    /// to cancel it, then reaches its deadline at once on the virtual clock.
+    /// to cancel it, and the guest threads turns in it
+    /// ([`RecordingHost::grace`]), then reaches its deadline at once on the
+    /// virtual clock.
     /// A signal another process sends while this one sleeps still comes
     /// before the sleep ends, as it does on Linux, where the sleep lasts: a
     /// clock that jumped at once would let a long sleep end, and the
@@ -328,6 +522,9 @@ impl Host for RecordingHost {
         deadline: u64,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<WaitOutcome, Errno> {
+        // Ends after `waiting`, which shows the thread asleep.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _wait = turns::wait();
         let mut waiting = crate::blocked::Waiting::new();
         let remaining = {
             let mut s = self.lock();
@@ -342,7 +539,9 @@ impl Host for RecordingHost {
             crate::switches::sleep(&mut false);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.grace(|| cancelled_within(cancel, remaining.min(GRACE))) {
+        if self.grace(remaining.min(GRACE), |nanos| {
+            cancelled_within(cancel, nanos)
+        }) {
             return Ok(WaitOutcome::Interrupted);
         }
         #[cfg(target_arch = "wasm32")]
@@ -351,7 +550,8 @@ impl Host for RecordingHost {
     }
     /// A bounded wait gives other threads [`GRACE`] of real time to change
     /// the token, then reaches its deadline at once on the virtual clock, as
-    /// [`Host::wait_until`] does here; an unbounded one waits in real time.
+    /// [`Host::wait_until`] does here; an unbounded one waits in real time,
+    /// and looks twice a [`ROUND`] so that it has its turns.
     fn wait_on(
         &self,
         token: &crate::WaitToken,
@@ -359,21 +559,45 @@ impl Host for RecordingHost {
         deadline: Option<(ClockId, u64)>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<WaitOutcome, Errno> {
+        // Ends after `waiting`, which shows the thread asleep.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _wait = turns::wait();
         let mut waiting = crate::blocked::Waiting::new();
         let Some((clock, end)) = deadline else {
+            #[cfg(target_arch = "wasm32")]
             return crate::threads::wait(self, token, expected, None, cancel);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut slept = false;
+                loop {
+                    if token.value() != expected {
+                        return Ok(WaitOutcome::Complete);
+                    }
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(WaitOutcome::Interrupted);
+                    }
+                    turns::take();
+                    waiting.sleep();
+                    crate::switches::sleep(&mut slept);
+                    crate::threads::wait_briefly(token, expected, ROUND / 2);
+                }
+            }
         };
         if token.value() == expected && !cancel.load(std::sync::atomic::Ordering::SeqCst) {
             waiting.sleep();
             crate::switches::sleep(&mut false);
-            let brief = || {
-                crate::threads::wait_briefly(token, expected, GRACE);
-                token.value() != expected || cancel.load(std::sync::atomic::Ordering::SeqCst)
-            };
             #[cfg(not(target_arch = "wasm32"))]
-            self.grace(brief);
+            self.grace(GRACE, |nanos| {
+                crate::threads::wait_briefly(token, expected, nanos);
+                let woken =
+                    token.value() != expected || cancel.load(std::sync::atomic::Ordering::SeqCst);
+                if !woken {
+                    turns::take();
+                }
+                woken
+            });
             #[cfg(target_arch = "wasm32")]
-            brief();
+            crate::threads::wait_briefly(token, expected, GRACE);
         }
         if token.value() != expected {
             return Ok(WaitOutcome::Complete);
@@ -384,6 +608,8 @@ impl Host for RecordingHost {
     /// to read, nothing yet, or its end after [`RecordingHost::close_stdin`].
     /// A preset buffer stays always readable, as before.
     fn stdin_state(&self) -> Option<StdinState> {
+        #[cfg(not(target_arch = "wasm32"))]
+        turns::take();
         let s = self.lock();
         if s.stdin_pos < s.stdin.len() {
             Some(StdinState::Readable)
@@ -408,6 +634,10 @@ impl Host for RecordingHost {
         matches!(channel, 1 | 2)
     }
     fn output_writable(&self, channel: u32) -> Option<bool> {
+        // The kernel's watch of the standard streams, a thread of the host's
+        // too, does nothing but look at them.
+        #[cfg(not(target_arch = "wasm32"))]
+        turns::take();
         let index = (channel as usize).checked_sub(1)?;
         self.lock().output_full.get(index).map(|full| !full)
     }
@@ -589,6 +819,109 @@ mod tests {
         cancel.store(true, Ordering::SeqCst);
         assert_eq!(waiter.join().unwrap(), Ok(WaitOutcome::Interrupted));
         assert_eq!(host.clock(ClockId::Monotonic), Ok(0));
+    }
+
+    /// A wait does not jump while a guest thread has had no turn, however
+    /// long the machine does not run it: here one that has not started to
+    /// run, has run and then stalls, or was woken from a wait and stalls.
+    /// Each then cancels the wait, which must not have jumped.
+    #[test]
+    fn a_wait_is_held_while_another_guest_thread_stalls() {
+        const STALL: Duration = Duration::from_nanos(GRACE * 20);
+        for waits_first in [None, Some(false), Some(true)] {
+            let host = Arc::new(RecordingHost::new());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let token = Arc::new(crate::WaitToken::default());
+            let (ready, started) = std::sync::mpsc::channel();
+            let thread = {
+                let (host, cancel, token) = (host.clone(), cancel.clone(), token.clone());
+                let own = host.clone();
+                host.spawn_thread(Box::new(move || {
+                    if let Some(waits) = waits_first {
+                        own.clock(ClockId::Monotonic).unwrap();
+                        ready.send(()).unwrap();
+                        if waits {
+                            own.wait_on(&token, 0, None, &AtomicBool::new(false))
+                                .unwrap();
+                        }
+                    }
+                    std::thread::sleep(STALL);
+                    cancel.store(true, Ordering::SeqCst);
+                }))
+                .unwrap()
+            };
+            if waits_first.is_some() {
+                started.recv().unwrap();
+            }
+            token.notify();
+            assert_eq!(
+                host.wait_until(ClockId::Monotonic, 10_101_000_000_000, &cancel),
+                Ok(WaitOutcome::Interrupted),
+                "{waits_first:?}"
+            );
+            assert_eq!(host.clock(ClockId::Monotonic), Ok(0));
+            thread.join().unwrap();
+        }
+    }
+
+    /// What a guest thread does as the clock is to jump over it.
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        /// It waits in the host, unwoken.
+        Wait,
+        /// It runs on without a wait.
+        Spin,
+        /// It sleeps until it gets a lock.
+        Lock,
+        /// It has ended.
+        Nothing,
+    }
+
+    /// A guest thread that spins, or waits unwoken, has its turns, and one
+    /// that sleeps for a lock or has ended needs none: the clock jumps over
+    /// each.
+    #[test]
+    fn a_wait_jumps_over_guest_threads_that_run_wait_or_ended() {
+        for does in [Does::Wait, Does::Spin, Does::Lock, Does::Nothing] {
+            let host = Arc::new(RecordingHost::new());
+            let end = Arc::new(AtomicBool::new(false));
+            let lock = Arc::new(Mutex::new(()));
+            let held = lock.lock().unwrap();
+            let asleep = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let (own, end, lock) = (host.clone(), end.clone(), lock.clone());
+                let asleep = asleep.clone();
+                host.spawn_thread(Box::new(move || match does {
+                    Does::Wait => {
+                        own.wait_on(&crate::WaitToken::default(), 0, None, &end)
+                            .unwrap();
+                    }
+                    Does::Spin => {
+                        while !end.load(Ordering::SeqCst) {
+                            own.clock(ClockId::Monotonic).unwrap();
+                        }
+                    }
+                    Does::Lock => {
+                        let _attached = crate::blocked::attach(&asleep);
+                        own.clock(ClockId::Monotonic).unwrap();
+                        let mut waiting = crate::blocked::Waiting::new();
+                        waiting.sleep();
+                        drop(lock.lock().unwrap());
+                    }
+                    Does::Nothing => {}
+                }))
+                .unwrap()
+            };
+            let start = Instant::now();
+            assert_eq!(
+                host.wait_until(ClockId::Monotonic, 1_000_000_000, &AtomicBool::new(false)),
+                Ok(WaitOutcome::Complete)
+            );
+            assert!(start.elapsed() < HELD, "{does:?}: {:?}", start.elapsed());
+            end.store(true, Ordering::SeqCst);
+            drop(held);
+            thread.join().unwrap();
+        }
     }
 
     /// A wait already cancelled is interrupted, and one at its deadline

@@ -130,12 +130,21 @@ impl Net {
         }
     }
 
-    /// Whether it receives once from its socket's error queue
-    /// (`MSG_ERRQUEUE`).
-    pub(super) fn takes_errors(&self) -> bool {
+    /// Whether it ends with `EAGAIN` where a blocking call on `file` would
+    /// wait: a receive from the error queue (`MSG_ERRQUEUE`), and an accept
+    /// on a nonblocking socket, whose flag `io_accept` heeds and a send or a
+    /// receive does not.
+    pub(super) fn never_waits(&self, file: &Arc<dyn FileHandle>) -> bool {
         !self.multishot
-            && matches!(self.op, Op::Transfer { send: false, msg_flags, .. }
-                if msg_flags & MSG_ERRQUEUE != 0)
+            && match self.op {
+                Op::Transfer {
+                    send: false,
+                    msg_flags,
+                    ..
+                } => msg_flags & MSG_ERRQUEUE != 0,
+                Op::Accept { .. } => file.flags() & O_NONBLOCK != 0,
+                _ => false,
+            }
     }
 
     /// Whether a zero-copy send ended with its packet made and not sent,
@@ -1346,6 +1355,20 @@ fn transfer(
             Err(Errno::EAGAIN) => {
                 if let Some(chosen) = &chosen {
                     recycle(ring, chosen);
+                }
+                // `unix_dgram_sendmsg` takes the data before it finds the
+                // receiver's queue full, and nothing takes it back
+                // (`io_write` does, `iov_iter_restore`): what goes as it
+                // tries again is empty.
+                let datagram =
+                    crate::sockets::endpoint(file).is_some() && !crate::sockets::is_stream(file);
+                if send && datagram && !crate::sockets::out_of_room(file) {
+                    match (message, picked, vector) {
+                        (Some(message), ..) => message.iov.clear(),
+                        (None, Some(picked), _) => picked.pieces.clear(),
+                        (None, None, Some(vector)) => vector.clear(),
+                        (None, None, None) => *len = 0,
+                    }
                 }
                 return Issued::Again(mask);
             }

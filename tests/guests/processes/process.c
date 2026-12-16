@@ -12655,16 +12655,18 @@ static int io_uring_poll_retry_case(void) {
     static char page[4096];
     char got[64];
 
-    /* A write and a send with no room, whose peer stops sending. */
+    /* A write and a send with no room, whose peer stops sending. The sockets
+       block: on Linux 7.0, where that event wakes them, a nonblocking one's
+       write may end with EAGAIN before there is room, but waits on master. */
     for (int op = 23; op <= 26; op += 3) {
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv)) return 81;
-        while (write(sv[0], page, sizeof page) > 0);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 81;
+        while (send(sv[0], page, sizeof page, MSG_DONTWAIT) > 0);
         unet_push(&u, op, 1, sv[0], 0, (unsigned long)page, 1, 0, 0);
         unet_run(&u, 1, 0, "full", 0);
         shutdown(sv[1], SHUT_WR);
         unet_run(&u, 0, 0, "peer-shut", 0);
-        while (read(sv[1], page, sizeof page) > 0);
+        while (recv(sv[1], page, sizeof page, MSG_DONTWAIT) > 0);
         unet_run(&u, 0, 1, "drained", 0);
         close(sv[0]);
         close(sv[1]);
@@ -12680,6 +12682,9 @@ static int io_uring_poll_retry_case(void) {
     unet_run(&u, 0, 1, "eventfd-written", 0);
     if (read(counter, &counts[1], 8) != 8) return 83;
     printf("eventfd: %lu %lu\n", counts[0], counts[1]);
+    counter = eventfd(10, EFD_NONBLOCK);
+    unet_push(&u, 23, 2, counter, 0, (unsigned long)&value, 8, 0, 0);
+    unet_run(&u, 1, 1, "eventfd-nonblocking", 0);
 
     /* A datagram to a named socket whose queue is full. */
     struct sockaddr_un name = {.sun_family = AF_UNIX};
@@ -12695,6 +12700,15 @@ static int io_uring_poll_retry_case(void) {
     unet_run(&u, 1, 0, "sendmsg-waits", 0);
     if (recv(server, got, sizeof got, 0) != 4) return 85;
     unet_run(&u, 0, 1, "sendmsg-sent", 0);
+    if (connect(client, (void *)&name, name_len)) return 96;
+    for (int op = 26; op >= 23; op -= 3) {
+        unet_push(&u, op, 3, client, 0, (unsigned long)page, 3, 0, 0);
+        unet_run(&u, 1, 0, "datagram-waits", 0);
+        if (recv(server, got, sizeof got, 0) != 4) return 97;
+        unet_run(&u, 0, 1, "datagram-sent", 0);
+    }
+    for (long n; (n = recv(server, got, sizeof got, MSG_DONTWAIT)) >= 0;)
+        if (n != 4) printf("datagram: %ld\n", n);
     close(server);
     close(client);
 
@@ -12711,6 +12725,9 @@ static int io_uring_poll_retry_case(void) {
     unet_run(&u, 1, 0, "connect-waits", 0);
     if (accept(server, NULL, NULL) < 0) return 87;
     unet_run(&u, 0, 1, "connected", 0);
+    client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    unet_push(&u, 16, 4, client, name_len, (unsigned long)&name, 0, 0, 0);
+    unet_run(&u, 1, 1, "connect-nonblocking", 0);
 
     /* A peek past the data there is. */
     int sv[2], offset = 4;

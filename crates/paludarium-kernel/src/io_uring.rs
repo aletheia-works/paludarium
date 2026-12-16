@@ -2393,10 +2393,15 @@ const POLL_IN_EVENTS: u32 = 0x1 | 0x2 | 0x40 | 0x8;
 /// `POLLOUT | POLLWRNORM | POLLERR`, what a write waits for.
 const POLL_OUT_EVENTS: u32 = 0x4 | 0x100 | 0x8;
 
-/// What a request that waits for `events` waits for (`io_init_poll_iocb`):
-/// them and those that end any poll ([`poll::unmask`]).
+/// The events that wake what waits for `events`: these, an error, a hangup
+/// and a closed file always, and `POLLRDHUP` where it waits to read, as in
+/// Linux master.
 fn poll_for(events: u32) -> u32 {
-    events | poll::unmask(events)
+    const POLLRDBAND: u32 = 0x80;
+    const FAILED: u32 = 0x8 | 0x10 | 0x20;
+    const POLLRDHUP: u32 = 0x2000;
+    let reads = events & (crate::events::IN | POLL_RDNORM | POLLRDBAND) != 0;
+    events | FAILED | (u32::from(reads) * POLLRDHUP)
 }
 
 /// Whether a transfer that gave `result` waits for its file
@@ -3335,14 +3340,23 @@ fn issue_link(
             break done;
         }
     };
-    if end.3.is_some() {
+    if let Some(waits) = &end.3 {
         request.polls = request.polls.saturating_add(1);
-        // A blocking receive from the error queue does not wait for one.
-        if request.polls >= APOLL_MAX_RETRY
-            && let Work::Net(net) = &request.work
-            && net.takes_errors()
-        {
-            end = (net::failed(net, Errno::EAGAIN), net::kept(net), true, None);
+        // Run blocking, some do not wait even so: a read or a write of a
+        // nonblocking file, and what `Net::never_waits` says.
+        if request.polls >= APOLL_MAX_RETRY {
+            let nonblocking = waits.file.flags() & crate::events::NONBLOCK != 0;
+            match &request.work {
+                Work::Net(net) if net.never_waits(&waits.file) => {
+                    end = (net::failed(net, Errno::EAGAIN), net::kept(net), true, None);
+                }
+                Work::Transfer(transfer)
+                    if nonblocking && !transfer.multishot && waits.kept.is_none() =>
+                {
+                    end = (-Errno::EAGAIN.0, 0, true, None);
+                }
+                _ => {}
+            }
         }
     }
     let (res, flags, failed, waits) = end;

@@ -536,6 +536,21 @@ mod blocks {
     }
 
     #[test]
+    fn a_whole_block_has_at_most_the_greatest_length() {
+        let mem = memory(&[0x90; 0x100], CODE);
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        for _ in 0..3 {
+            let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+            compile::run_compiled(&mut state, &mem, 1, &mut cache, &compiler);
+        }
+        let offered = compiler.offered.into_inner().unwrap();
+        assert_eq!(offered, [(0, 1), (0, 32)]);
+        // The first instruction, decoded alone, and the whole block's copy.
+        assert_eq!(cache.code.len(), 33);
+    }
+
+    #[test]
     fn a_whole_block_is_decoded_only_within_the_page_it_is_in() {
         let mut mem = memory(&[0x90; 0x1000], CODE);
         mem.protect(GuestAddr(CODE + 0x1000), 0x1000, Prot::READ)

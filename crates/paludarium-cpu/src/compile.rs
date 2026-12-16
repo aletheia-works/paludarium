@@ -80,7 +80,7 @@ impl DecodeCache {
         &mut self,
         slot: usize,
         compiler: &dyn Compiler,
-        decode_on: impl FnOnce(&mut Code),
+        decode_on: impl FnOnce(&mut Code, usize),
     ) -> Option<Arc<dyn CompiledBlock>> {
         let s = &mut self.slots[slot];
         match s.compiled {
@@ -106,11 +106,12 @@ impl DecodeCache {
     }
 
     /// Makes the block in `slot` as long as it can be, with the instructions
-    /// after its last that `decode_on` appends to it. False when there is no
-    /// room for it now: the block's instructions then stay where they are.
+    /// after its last that `decode_on` appends to it, until it has the length
+    /// given. False when there is no room for a block of the greatest length
+    /// now: the block's instructions then stay where they are.
     #[cold]
     #[inline(never)]
-    fn grow_whole(&mut self, slot: usize, decode_on: impl FnOnce(&mut Code)) -> bool {
+    fn grow_whole(&mut self, slot: usize, decode_on: impl FnOnce(&mut Code, usize)) -> bool {
         let range = self.slots[slot].range();
         let start = self.code.len();
         if start + MAX_BLOCK > self.slots.len() {
@@ -120,8 +121,8 @@ impl DecodeCache {
             let instruction = self.code.instructions[i];
             self.code.push(instruction);
         }
-        decode_on(&mut self.code);
-        self.code.truncate(start + MAX_BLOCK);
+        decode_on(&mut self.code, start + MAX_BLOCK);
+        debug_assert!(self.code.len() <= start + MAX_BLOCK);
         let s = &mut self.slots[slot];
         s.start = u32::try_from(start).unwrap_or(u32::MAX);
         s.len = u8::try_from(self.code.len() - start).unwrap_or(u8::MAX);
@@ -170,14 +171,13 @@ impl DecodeCache {
 }
 
 /// Appends to `code` the instructions that follow its last in memory, up to
-/// the end of its block. It stays in the page of that instruction, which was
+/// the end of its block and until it holds `most`. It stays in the page of that instruction, which was
 /// fetched from already, so that it touches nothing the guest could notice.
-fn decode_ahead(state: &mut CpuState, mem: &AddressSpace, code: &mut Code) {
-    let start = code.len();
+fn decode_ahead(state: &mut CpuState, mem: &AddressSpace, code: &mut Code, most: usize) {
     let rip = state.rip;
     while let Some(last) = code.instructions.last()
         && !ends_block(last)
-        && code.len() < start + MAX_BLOCK
+        && code.len() < most
     {
         let next = last.next_rip();
         // An instruction has at most 15 bytes.
@@ -211,8 +211,8 @@ pub fn run_compiled(
         };
         let (mut i, mut end) = (block.start, block.end);
         if state.repeat_continuation.is_none()
-            && let Some(compiled) = cache.compiled(cache.slot(rip), compiler, |code| {
-                decode_ahead(state, mem, code);
+            && let Some(compiled) = cache.compiled(cache.slot(rip), compiler, |code, most| {
+                decode_ahead(state, mem, code, most);
             })
             && left >= compiled.len() as u64
         {

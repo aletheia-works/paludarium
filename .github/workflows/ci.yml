@@ -404,8 +404,9 @@ jobs:
           retention-days: 7
 
   # The same differential tests with the native JIT, in the suites that use it
-  # (docs/design/quality.md), most of them with every block compiled the first
-  # time it runs, so that compiled code, not the interpreter, runs the guests'
+  # (docs/design/quality.md), most of them with every block compiled: its
+  # first instruction alone the first time it runs, and all of it from the
+  # second. So compiled code, not the interpreter, runs the guests'
   # instructions.
   differential-jit:
     name: differential tests with the native JIT (x86-64 Linux)

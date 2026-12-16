@@ -932,8 +932,8 @@ pub(super) fn run(
                 }
             ) =>
             {
-                let (issued, ended) =
-                    receive_bundle(c, ring, net.polled, &mut net.op, net.limit, &file);
+                let shot = net.multishot.then_some(net.limit);
+                let (issued, ended) = receive_bundle(c, ring, net.polled, &mut net.op, shot, &file);
                 net.ended = ended && net.multishot;
                 issued
             }
@@ -1198,10 +1198,10 @@ fn connect(c: &mut Context<'_>, op: &mut Op, file: &Arc<dyn FileHandle>) -> Issu
 /// Linux master has it), and tells whether more waits to be read
 /// ([`crate::sockets::inq_hint`]). One with `MSG_WAITALL` that filled some
 /// of it uses it then, a ring's leaving the head (`io_net_kbuf_recyle`),
-/// and waits to fill the rest, keeping it; its completion names it, with
-/// no `IORING_CQE_F_BUF_MORE`, as Linux 7.0 has it, before 8444de681a17
-/// (`io_net_kbuf_can_retry`) made one of a ring with `IOU_PBUF_RING_INC`
-/// end short.
+/// and waits to fill the rest, keeping it; its completion names it. One of
+/// a ring with `IOU_PBUF_RING_INC` ends short instead, as Linux master has
+/// it since 8444de681a17 (`io_net_kbuf_can_retry`). A message longer than
+/// the buffer uses the bytes it filled, whatever length `MSG_TRUNC` tells.
 ///
 /// A send checks for a socket first (`ENOTSOCK`), and so does a receive,
 /// as Linux master has it (Linux 7.0 waits first with
@@ -1290,6 +1290,16 @@ fn transfer(
             Ok(chosen) => *picked = Some(chosen),
             Err(e) => return Issued::Done(-e.0, 0, true),
         }
+    }
+    if let Some((chosen, flags)) = chosen.as_ref().and_then(|c| Some((c, c.refused()?))) {
+        // Only a plain receive gives it back.
+        let flags = if message.is_some() {
+            flags
+        } else {
+            recycle(ring, chosen);
+            0
+        };
+        return Issued::Done(-super::ENOBUFS.0, flags, true);
     }
     let pieces = match (&*picked, &*vector) {
         (Some(picked), _) => Some(picked.pieces.clone()),
@@ -1416,7 +1426,11 @@ fn transfer(
                 }
                 return Issued::Again(mask);
             }
-            Ok(n) if n > 0 && crate::sockets::is_stream(file) => {
+            Ok(n)
+                if n > 0
+                    && crate::sockets::is_stream(file)
+                    && chosen.as_ref().is_none_or(Chosen::can_wait) =>
+            {
                 // A selected buffer is used now, and kept as it is left.
                 if let Some(chosen) = &chosen {
                     give_back(c, ring, chosen, &Ok(n));
@@ -1470,7 +1484,8 @@ fn transfer(
         if res <= 0 {
             recycle(ring, chosen);
         } else {
-            cflags |= give_back(c, ring, chosen, &Ok(res as u64));
+            let filled = (res as u64).min(u64::from(count));
+            cflags |= give_back(c, ring, chosen, &Ok(filled));
         }
     }
     if let Some(picked) = &*picked {
@@ -1488,28 +1503,32 @@ fn transfer(
 }
 
 /// `io_recv` with `IORING_RECVSEND_BUNDLE` and a selected buffer, and
-/// whether it took the group's last buffers (`REQ_F_BL_EMPTY`), which ends
-/// a multishot one. Each try takes buffers for its length, or what the
+/// whether that ends a multishot one, as the group's last buffers
+/// ([`super::Received::emptied`]), the stream's end and an error do. Each
+/// try takes buffers for its length, or what the
 /// socket said it has (`msg_inq`) when it asks for none, no more than a
 /// multishot receive has left ([`super::select_receive`]), receives to
 /// them, and uses the ones it filled ([`super::put_received`]). Once, if
 /// it filled them all, the socket has more and the first was not cut, it
 /// tries again for that much and adds it to the same completion, which
-/// names the first buffer. Nothing to read gives the buffers back and
+/// names the first buffer, and has `IORING_CQE_F_BUF_MORE` as the last try
+/// left its last one. What it may take in all counts down with each try
+/// (`mshot_total_len`): `shot` is what a multishot one has left, if it has
+/// such a limit. Nothing to read gives the buffers back and
 /// waits, keeping what it received, and, after it tried again, the first
 /// buffers' flags, so that it does not try again.
 ///
 /// With `MSG_WAITALL` a try that fills fewer bytes than its buffers have
 /// fails, but on a stream or sequenced-packet socket it uses them then and
-/// waits to fill the rest, keeping them, as [`transfer`] does: a bundle
-/// of several buffers too, as Linux 7.0 has it, before 8444de681a17
-/// (`io_net_kbuf_can_retry`) made that end short. A message cut fails it too.
+/// waits to fill the rest, keeping them, as [`transfer`] does. Several
+/// buffers of a ring, or one of a ring with `IOU_PBUF_RING_INC`, end short
+/// instead ([`super::Received::can_wait`]). A message cut fails it too.
 fn receive_bundle(
     c: &mut Context<'_>,
     ring: &Ring,
     polled: bool,
     op: &mut Op,
-    limit: Option<u32>,
+    shot: Option<Option<u32>>,
     file: &Arc<dyn FileHandle>,
 ) -> (Issued, bool) {
     let Op::Transfer {
@@ -1548,6 +1567,10 @@ fn receive_bundle(
     };
     let mut cflags = kept.or_else(|| picked.as_ref().map(Picked::flags));
     let mut retried = kept.is_some();
+    let left = |done: u64| {
+        shot.flatten()
+            .map(|limit| u64::from(limit).saturating_sub(done) as u32)
+    };
     loop {
         // What it waited to fill the rest of, or new buffers.
         let held = picked.take();
@@ -1559,15 +1582,15 @@ fn receive_bundle(
                 } else {
                     inq.filter(|&inq| inq > 1).unwrap_or(0)
                 };
-                if let Some(limit) = limit.filter(|&limit| limit != 0) {
-                    max = if max == 0 { limit } else { max.min(limit) };
+                if let Some(left) = left(*done).filter(|&left| left != 0) {
+                    max = if max == 0 { left } else { max.min(left) };
                 }
                 match super::select_receive(c, ring, *bgid, max) {
                     Ok(received) => Some(received),
                     Err(e) => {
                         *inq = None;
                         let res = if *done != 0 { *done as i32 } else { -e.0 };
-                        return (Issued::Done(res, cflags.unwrap_or(0), true), false);
+                        return (Issued::Done(res, cflags.unwrap_or(0), true), true);
                     }
                 }
             }
@@ -1596,11 +1619,13 @@ fn receive_bundle(
         let told = match result {
             Ok(n) => n,
             Err(e) => {
-                // New buffers go back; kept ones stay kept.
+                // New buffers go back, unless it fails after it received;
+                // kept ones stay kept.
                 match &received {
-                    Some(received) => {
+                    Some(received) if e == Errno::EAGAIN || *done == 0 => {
                         super::put_received(c, ring, received, 0);
                     }
+                    Some(_) => {}
                     None => *picked = held,
                 }
                 if e == Errno::EAGAIN {
@@ -1610,7 +1635,7 @@ fn receive_bundle(
                     return (Issued::Again(mask), false);
                 }
                 let res = if *done != 0 { *done as i32 } else { -e.0 };
-                return (Issued::Done(res, cflags.unwrap_or(0), true), false);
+                return (Issued::Done(res, cflags.unwrap_or(0), true), true);
             }
         };
         // A message longer than the buffers fills them, and is cut; its
@@ -1621,23 +1646,35 @@ fn receive_bundle(
         } else {
             told.min(room)
         };
+        let short = whole && n < room;
+        // `io_net_retry`: one that filled its buffers in part waits for the
+        // rest, keeping them.
+        let waits = short
+            && n > 0
+            && crate::sockets::is_stream(file)
+            && received.as_ref().is_none_or(super::Received::can_wait);
         let these = match &received {
-            Some(received) => super::put_received(c, ring, received, n),
+            Some(received) if n == 0 && *done != 0 => received.unused(),
+            Some(received) => super::put_received(c, ring, received, n.min(room)),
             None => held.as_ref().map_or(0, Picked::flags),
         };
-        let first = *cflags.get_or_insert(these);
+        // The first try's buffer, and whether the last left some.
+        let flags = match cflags {
+            Some(first) => first & !super::CQE_F_BUF_MORE | these & super::CQE_F_BUF_MORE,
+            None => these,
+        };
         let emptied = held.as_ref().map_or_else(
-            || received.as_ref().is_some_and(|received| received.emptied),
+            || {
+                let received = received.as_ref();
+                received.is_some_and(|received| received.emptied(c, ring))
+            },
             |held| held.emptied,
         );
         let partial = held.as_ref().map_or_else(
             || received.as_ref().is_some_and(|received| received.cut),
             |held| held.cut,
         );
-        let short = whole && n < room;
-        // `io_net_retry`: one that filled its buffers in part waits for the
-        // rest, keeping them.
-        if short && n > 0 && crate::sockets::is_stream(file) {
+        if waits {
             let mut left = pieces;
             advance(&mut left, n);
             let bid = match (&held, &received) {
@@ -1654,7 +1691,7 @@ fn receive_bundle(
             });
             *done += n;
             if retried {
-                *kept = cflags;
+                *kept = Some(flags & !super::CQE_F_BUF_MORE);
             }
             return (Issued::Again(mask), false);
         }
@@ -1662,18 +1699,23 @@ fn receive_bundle(
         let failed = short || cut;
         if emptied {
             let res = *done as i32;
-            return (Issued::Done(res, first | nonempty(*inq), failed), true);
+            return (Issued::Done(res, flags | nonempty(*inq), failed), true);
         }
         // `IORING_RECV_MSHOT_CAP`: a multishot receive that took its length.
-        let capped = limit.is_some() && *len != 0 && *done >= u64::from(*len);
+        let capped = shot.is_some() && *len != 0 && *done >= u64::from(*len);
+        // `IORING_RECV_MSHOT_DONE`: one that took all it may.
+        let over = left(*done) == Some(0);
         let more = inq.is_some_and(|inq| inq > 1);
-        if !retried && !partial && !capped && more && n > 0 && n == room {
+        // TCP skips the bytes with `MSG_TRUNC`, and fills nothing.
+        let full = n == room && (*msg_flags & MSG_TRUNC == 0 || crate::inet::of(file).is_none());
+        if !retried && !partial && !capped && !over && more && n > 0 && full {
             retried = true;
+            cflags = Some(flags & !super::CQE_F_BUF_MORE);
             want = inq.unwrap_or(0);
             continue;
         }
         let res = *done as i32;
-        return (Issued::Done(res, first | nonempty(*inq), failed), false);
+        return (Issued::Done(res, flags | nonempty(*inq), failed), n == 0);
     }
 }
 
@@ -1728,6 +1770,9 @@ fn receive_messages(
         Ok(chosen) => chosen,
         Err(e) => return (Issued::Done(-e.0, 0, true), true),
     };
+    if let Some(flags) = chosen.refused() {
+        return (Issued::Done(-super::ENOBUFS.0, flags, true), true);
+    }
     let room = u64::from(chosen.len.min(crate::files::MAX_RW_COUNT as u32));
     let head = RECVMSG_OUT + u64::from(name_room) + control_len;
     if room < head {

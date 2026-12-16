@@ -15254,25 +15254,20 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap_flags(&mut f, &r), [(1, 4, BUFFER | 12 << 16)]);
         assert_eq!(bytes(&f, got + 16, 4), b"abcd");
-        // A bundle of several waits too, as Linux 7.0 has it (before
-        // 8444de681a17): the head moves past the buffers it filled in part
-        // once, and not again as it completes.
+        // A bundle of several ends short and fails its link, as Linux master
+        // has it since 8444de681a17: the head moves past the one it filled
+        // in part, and the rest of its bytes stays.
         assert_eq!(f.ret(1, &[b, put, 2]), 2);
         let linked = select(net(RECV, a, 0, 0, 8, WAITALL, 16), 1, LINK);
         submit_only(&mut f, &r, &[linked, nop(2, 0, 0, 0, 0)]);
-        assert_eq!(reap_flags(&mut f, &r), []);
-        assert_eq!(head(&mut f, &r, 1), 4);
-        assert_eq!(f.ret(1, &[b, put + 2, 6]), 6);
-        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(
             reap_flags(&mut f, &r),
-            [(1, 8, BUFFER | 13 << 16), (2, 0, 0)]
+            [(1, 2, BUFFER | 13 << 16), (2, -125, 0)]
         );
         assert_eq!(head(&mut f, &r, 1), 4);
-        assert_eq!(bytes(&f, got + 24, 4), b"abcd");
-        assert_eq!(bytes(&f, got + 32, 4), b"efgh");
-        // So does one of a ring with IOU_PBUF_RING_INC, whose first bytes
-        // come off the buffer as it waits.
+        assert_eq!(bytes(&f, got + 24, 2), b"ab");
+        // So does one of a ring with IOU_PBUF_RING_INC, whose bytes come off
+        // the buffer.
         assert_eq!(pbuf(&mut f, &r, 8, 1, 2, 1 | 2), 0);
         let mapped = f.ret(9, &[0, 4096, 3, 0x01, r.fd, 0x8000_0000 | 2 << 16]);
         entry(&f, mapped, 0, got + 0x80, 10, 9);
@@ -15280,16 +15275,13 @@ mod io_uring {
         assert_eq!(f.ret(1, &[b, put, 2]), 2);
         let linked = select(net(RECV, a, 0, 0, 0, WAITALL, 0), 2, LINK);
         submit_only(&mut f, &r, &[linked, nop(2, 0, 0, 0, 0)]);
-        assert_eq!(reap_flags(&mut f, &r), []);
-        assert_eq!(f.ret(1, &[b, put, 8]), 8);
-        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(
             reap_flags(&mut f, &r),
-            [(1, 10, BUFFER | 9 << 16), (2, 0, 0)]
+            [(1, 2, BUFFER | BUF_MORE | 9 << 16), (2, -125, 0)]
         );
         assert_eq!(f.mem.read_u64(GuestAddr(mapped)).unwrap(), got + 0x82);
         assert_eq!(u32_at(&f, mapped + 8), 8);
-        assert_eq!(bytes(&f, got + 0x80, 10), b"ababcdefgh");
+        assert_eq!(bytes(&f, got + 0x80, 2), b"ab");
         // A datagram shorter than the buffer, or cut, fails it.
         let (c, d) = unix_pair(&mut f, 2);
         assert_eq!(one(&mut f, &r, &provide(1, got, 6, 7, 4)), 0);
@@ -15307,6 +15299,164 @@ mod io_uring {
             reap_flags(&mut f, &r),
             [(1, 6, BUFFER | 5 << 16), (2, -125, 0)]
         );
+    }
+
+    #[test]
+    fn a_receive_uses_the_bytes_of_a_buffer_it_filled_as_linux_master_does() {
+        const NONEMPTY: u32 = 4;
+        const MORE: u32 = 2;
+        const BUNDLE: u16 = 16;
+        const MULTISHOT: u16 = 2;
+        const TRUNC: u32 = 0x20;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (put, got) = (DATA + 0x100, DATA + 0x200);
+        f.mem
+            .write(GuestAddr(put), b"abcdefghijklmnopqrstuvwxyz")
+            .unwrap();
+        let recv = |fd: u64, bgid: u16, len: u32, flags: u32, ioprio: u16| {
+            let e = with(net(RECV, fd, 0, 0, len, flags, ioprio), 1, &[1 << 5]);
+            with(e, 40, &bgid.to_le_bytes())
+        };
+        // A ring with IOU_PBUF_RING_INC, of buffers of `len` bytes.
+        let map = |f: &mut Fixture, bgid: u16, len: u32, count: u16| {
+            let page = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(pbuf(f, &r, page, 8, bgid, 2), 0);
+            for index in 0..u64::from(count) {
+                entry(f, page, index, got + 0x20 * index, len, 10 + index as u16);
+            }
+            tail(f, page, count);
+            page
+        };
+        // A datagram longer than the buffer tells its length with MSG_TRUNC,
+        // and uses the one buffer it filled.
+        let (c, d) = unix_pair(&mut f, 2);
+        map(&mut f, 1, 4, 3);
+        for (used, ioprio) in [(1, 0), (2, BUNDLE)] {
+            assert_eq!(f.ret(1, &[d, put, 10]), 10);
+            let flags = BUFFER | (9 + used) << 16;
+            assert_eq!(
+                one_flags(&mut f, &r, &recv(c, 1, 0, TRUNC, ioprio)),
+                (10, flags)
+            );
+            assert_eq!(head(&mut f, &r, 1), u64::from(used));
+        }
+        // A bundle that tries again has IORING_CQE_F_BUF_MORE as its last
+        // try left the buffer: in part, then used up.
+        let (a, b) = unix_pair(&mut f, 1);
+        let page = map(&mut f, 2, 16, 1);
+        assert_eq!(f.ret(1, &[b, put, 10]), 10);
+        assert_eq!(
+            one_flags(&mut f, &r, &recv(a, 2, 4, 0, BUNDLE)),
+            (10, BUFFER | BUF_MORE | 10 << 16)
+        );
+        assert_eq!(f.ret(1, &[b, put, 8]), 8);
+        assert_eq!(
+            one_flags(&mut f, &r, &recv(a, 2, 4, 0, BUNDLE)),
+            (6, BUFFER | NONEMPTY | 10 << 16)
+        );
+        assert_eq!((head(&mut f, &r, 2), u32_at(&f, page + 8)), (1, 0));
+        assert_eq!(f.ret(0, &[a, got + 0x100, 8]), 2);
+        // A multishot one goes on while the last buffer has some left.
+        map(&mut f, 3, 8, 1);
+        submit_only(&mut f, &r, &[recv(a, 3, 0, 0, BUNDLE | MULTISHOT)]);
+        assert_eq!(f.ret(1, &[b, put, 4]), 4);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(
+            reap_flags(&mut f, &r),
+            [(1, 4, MORE | BUFFER | BUF_MORE | 10 << 16)]
+        );
+        assert_eq!(f.ret(1, &[b, put, 4]), 4);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap_flags(&mut f, &r), [(1, 4, BUFFER | 10 << 16)]);
+        // What it may take in all (`optlen`) counts down with each try.
+        assert_eq!(one(&mut f, &r, &provide(3, got, 4, 7, 20)), 0);
+        assert_eq!(f.ret(1, &[b, put, 10]), 10);
+        let limited = with(
+            recv(a, 7, 0, 0, BUNDLE | MULTISHOT),
+            44,
+            &6u32.to_le_bytes(),
+        );
+        assert_eq!(
+            one_flags(&mut f, &r, &limited),
+            (6, BUFFER | NONEMPTY | 20 << 16)
+        );
+        assert_eq!(f.ret(0, &[a, got + 0x100, 8]), 4);
+        // One with a length posts as it has it, trying no more for the same
+        // completion (`IORING_RECV_MSHOT_CAP`); so does one that left a
+        // buffer out for its length.
+        assert_eq!(one(&mut f, &r, &provide(2, got, 4, 8, 30)), 0);
+        assert_eq!(f.ret(1, &[b, put, 8]), 8);
+        submit_only(&mut f, &r, &[recv(a, 8, 4, 0, BUNDLE | MULTISHOT)]);
+        assert_eq!(
+            reap_flags(&mut f, &r),
+            [
+                (1, 4, MORE | BUFFER | NONEMPTY | 30 << 16),
+                (1, 4, BUFFER | 31 << 16)
+            ]
+        );
+        let page = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(pbuf(&mut f, &r, page, 8, 4, 0), 0);
+        for index in 0..3 {
+            entry(&f, page, index, got + 8 * index, 4, 40 + index as u16);
+        }
+        tail(&f, page, 3);
+        assert_eq!(f.ret(1, &[b, put, 8]), 8);
+        assert_eq!(
+            one_flags(&mut f, &r, &recv(a, 4, 6, 0, BUNDLE)),
+            (4, BUFFER | NONEMPTY | 40 << 16)
+        );
+        assert_eq!(f.ret(0, &[a, got + 0x100, 8]), 4);
+        // A try that fails after one that did not gives what that one
+        // received, without IORING_CQE_F_MORE, and its provided buffer is
+        // gone.
+        let hole = f.ret(9, &[0, 4096, 0, 0x22, u64::MAX, 0]);
+        assert_eq!(one(&mut f, &r, &provide(1, got, 4, 9, 50)), 0);
+        assert_eq!(one(&mut f, &r, &provide(1, hole, 4, 9, 51)), 0);
+        assert_eq!(one(&mut f, &r, &provide(1, got + 8, 4, 9, 52)), 0);
+        assert_eq!(f.ret(1, &[b, put, 8]), 8);
+        let failing = recv(a, 9, 0, 0, BUNDLE | MULTISHOT);
+        assert_eq!(one_flags(&mut f, &r, &failing), (4, BUFFER | 50 << 16));
+        assert_eq!(
+            one_flags(&mut f, &r, &recv(a, 9, 0, DONTWAIT, 0)),
+            (4, BUFFER | 52 << 16)
+        );
+        // A ring's buffer outside the user half is none, and stays.
+        entry(&f, page, 1, 1 << 63, 4, 41);
+        assert_eq!(one(&mut f, &r, &recv(a, 4, 0, DONTWAIT, 0)), -105);
+        assert_eq!(head(&mut f, &r, 4), 1);
+        // Nor is one at address 0, but a file's read uses it up.
+        entry(&f, page, 1, 0, 4, 41);
+        assert_eq!(one(&mut f, &r, &recv(a, 4, 0, DONTWAIT, 0)), -105);
+        assert_eq!(head(&mut f, &r, 4), 1);
+        let fd = file(&mut f, b"/zero\0", b"abcd");
+        let zero = |bid: u32| (-105, BUFFER | bid << 16);
+        assert_eq!(one_flags(&mut f, &r, &select(READ, fd, 0, 4, 4)), zero(41));
+        assert_eq!(head(&mut f, &r, 4), 2);
+        // A provided one goes back for a receive, and is gone for a message
+        // or a read, which name it.
+        assert_eq!(one(&mut f, &r, &provide(1, 0, 4, 11, 60)), 0);
+        assert_eq!(one(&mut f, &r, &provide(1, 0, 4, 11, 61)), 0);
+        let receive = recv(a, 11, 0, DONTWAIT, 0);
+        assert_eq!(one_flags(&mut f, &r, &receive), (-105, 0));
+        assert_eq!(one_flags(&mut f, &r, &select(READ, fd, 0, 4, 11)), zero(60));
+        let msg = DATA + 0x400;
+        f.mem.write(GuestAddr(msg), &[0; 56]).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 16), DATA + 0x440).unwrap();
+        f.mem.write_u64(GuestAddr(msg + 24), 1).unwrap();
+        f.mem.write(GuestAddr(DATA + 0x440), &[0; 16]).unwrap();
+        let message = with(net(RECVMSG, a, 0, msg, 1, DONTWAIT, 0), 1, &[1 << 5]);
+        let message = with(message, 40, &11u16.to_le_bytes());
+        assert_eq!(one_flags(&mut f, &r, &message), zero(61));
+        // A read of a file that can wait leaves a ring's there, unnamed.
+        entry(&f, page, 2, 0, 4, 42);
+        f.mem
+            .write(GuestAddr(page + 14), &3u16.to_le_bytes())
+            .unwrap();
+        let socket = select(READ, a, 0, 4, 4);
+        assert_eq!(one_flags(&mut f, &r, &socket), (-105, 0));
+        assert_eq!(head(&mut f, &r, 4), 2);
+        assert_eq!(one_flags(&mut f, &r, &receive), (-105, 0));
     }
 
     #[test]

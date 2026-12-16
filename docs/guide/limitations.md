@@ -1229,13 +1229,23 @@ still follow 7.0 and are moving to master
   memory from the queue of a network device that splits headers. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
-  a ring's buffers, waits to fill the rest, as Linux 7.0 does, while the
-  ring hands out again what it has not moved past; Linux master since
-  8444de681a17 ends it short and fails its link. The differential tests'
-  runners differ on it (those on Azure wait, those on AWS end it short), so
-  only unit tests check it; the differential tests take it up again, and
-  this follows master, once the runners on both Azure and AWS carry
-  8444de681a17. A send's selected buffers follow Linux master; the kernel of
+  a ring's buffers, ends short and fails its link, as on Linux master since
+  8444de681a17; Linux 7.0 waits to fill the rest, while the ring hands out
+  again what it has not moved past. The differential tests' runners differ
+  on it (those on Azure wait, those on AWS end it short), so only unit
+  tests check it. Only unit tests check these either, where Linux 7.0
+  differs from master: a datagram longer than its buffer, received with
+  `MSG_TRUNC` from a ring with `IOU_PBUF_RING_INC`, uses the bytes it filled
+  (7.0 uses as many as the datagram's length, of the next buffers too); a
+  bundle that tried again has `IORING_CQE_F_BUF_MORE` as its last try left
+  the buffer (7.0: its first), goes on while the last buffer has some left,
+  and counts its bytes once against a multishot receive's limit (7.0 counts
+  the first try's twice); and a ring's buffer outside the user half is
+  `ENOBUFS` (7.0: `EFAULT`). A bundle's receive that gives no length takes
+  one buffer at first, as on a new ring in Linux; there, one after a bundle
+  of several buffers on the same ring can take as many as that did, as
+  Linux keeps its array of iovecs and that array's size for the next
+  request. A send's selected buffers follow Linux master; the kernel of
   the differential tests' runners still sends a provided buffer whole
   whatever the length (before master's b7322810d187), so the tests do not
   compare that, nor whether a bundle whose length runs out on the last

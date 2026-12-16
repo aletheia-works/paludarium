@@ -14416,9 +14416,8 @@ static int io_uring_recv_waitall_case(void) {
     /* A bundle of several ring buffers, or a buffer of an IOU_PBUF_RING_INC
      * ring, filled in part is not here: the runners' kernels differ on it.
      * The Azure ones wait as Linux 7.0 does, the AWS ones end it short as
-     * master does since 8444de681a17, and the unit tests pin the first.
-     * The steps come back, following master, once the runners on both
-     * Azure and AWS carry 8444de681a17. */
+     * master does since 8444de681a17, which the unit tests hold. The steps
+     * come back once the runners on both Azure and AWS carry it. */
 
     for (int i = 0; i < 2; i++) {
         unet_push(&u, 31, 99, 1, 6 + i, (long)provided, 6, 0, 0)[40] = 1;

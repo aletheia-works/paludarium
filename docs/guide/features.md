@@ -2393,7 +2393,8 @@ kernel.
   ends the submission. Its issue completes with the error instead: the
   file (`EBADF` for no descriptor, or with `IOSQE_FIXED_FILE` for an empty
   slot of the registered files), the buffer of a read that selects one
-  (`ENOBUFS`, then `EFAULT` for one past the user half), the access mode, the `RWF_*` flags
+  (`ENOBUFS`, for a ring's past the user half too), the access mode, the
+  `RWF_*` flags
   (`RWF_HIPRI` is `EINVAL`), the range, a read's `FAN_ACCESS_PERM`, and a
   file that cannot read or write (`EINVAL`, `EISDIR` for a directory). An
   offset of -1 is the file's position, which moves past what was moved,
@@ -2521,24 +2522,29 @@ kernel.
   receive has left (`io_recv_buf_select`); a group it does not find is
   `ENOENT`, and a group of provided buffers gives one. It uses the buffers
   it filled any of, and its completion names the first. Once, if it filled
-  them all, its socket has more and the first was not cut, it receives
+  them all, its socket has more, its length cut or left out none and a
+  multishot one has not had its length or its limit yet, it receives
   again for that much and adds it to the same completion
-  (`io_recv_finish`). One that took the group's last buffers completes, a
-  multishot one too, without `IORING_CQE_F_MORE`. `IORING_OP_RECVMSG`
+  (`io_recv_finish`), whose `IORING_CQE_F_BUF_MORE` is the last try's, as
+  on Linux master. One that took the group's last buffers completes, a
+  multishot one too, without `IORING_CQE_F_MORE`, unless some of the last
+  is left in a ring with `IOU_PBUF_RING_INC`. `IORING_OP_RECVMSG`
   takes no bundle (`EINVAL`). With `MSG_WAITALL`, a stream or
   sequenced-packet socket's send or receive goes on to its whole length
   and gives all it moved; one that fails on the way, as it asked not to
   wait or was cancelled, gives what it moved too (`io_sendrecv_fail`). A
   receive may select a provided buffer
   (`ENOBUFS`), which goes back to its group while the receive waits (unless
-  `MSG_WAITALL` keeps it, as below) or if it read nothing, as Linux master's `io_recv` gives it back. With
+  `MSG_WAITALL` keeps it, as below) or if it read nothing, as Linux
+  master's `io_recv` gives it back. A datagram longer than its buffer uses
+  the bytes it filled, whatever length `MSG_TRUNC` tells. With
   `MSG_WAITALL`, a stream's receive that filled some of it uses it then, a
   ring's leaving the head once (`io_net_kbuf_recyle`), and keeps it to fill
-  the rest, a bundle of one buffer too; its completion names it, without
-  `IORING_CQE_F_BUF_MORE`, and one cancelled as it waits gives what it read
-  with it. A buffer of an incremental ring, or a bundle of several ring
-  buffers, waits the same way, as Linux 7.0 does; Linux master ends it
-  short (see [Limitations](./limitations.md)). A datagram shorter than the
+  the rest, a bundle of one buffer too; its completion names it, and one
+  cancelled as it waits gives what it read with it. A buffer of a ring with
+  `IOU_PBUF_RING_INC`, or a bundle of several ring buffers, ends short and
+  fails its link instead, as on Linux master since 8444de681a17 (see
+  [Limitations](./limitations.md)). A datagram shorter than the
   buffer, or cut, fails the link. A receive
   has `IORING_CQE_F_SOCK_NONEMPTY` while bytes are left on a TCP socket
   (or once its peer finished, as `tcp_inq_hint` tells) or an AF_UNIX
@@ -3144,7 +3150,11 @@ kernel.
   - A read takes the buffer at a ring's head unless the tail is there. A
     file that cannot be polled, such as a regular file, uses it as the read
     chooses it, whatever the read then does; a pipe or socket uses it once
-    its read did not fail, and one that failed leaves it in the ring. With
+    its read did not fail, and one that failed leaves it in the ring. One
+    outside the user half is `ENOBUFS` and stays there, as on Linux master
+    (7.0 gives `EFAULT`). One at address 0 is `ENOBUFS` too; the
+    completion of a message's receive, or of a read that used it up, names
+    it. With
     `IOU_PBUF_RING_INC` a read uses only the bytes it took (a file that
     cannot be polled: the bytes it asked for), moving the buffer's address
     and length past them, and its completion has `IORING_CQE_F_BUF_MORE`

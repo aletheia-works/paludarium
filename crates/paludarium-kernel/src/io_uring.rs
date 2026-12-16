@@ -960,8 +960,29 @@ struct Chosen {
     /// back to its group.
     size: u32,
     ring: bool,
+    /// Whether its ring has `IOU_PBUF_RING_INC`.
+    incremental: bool,
     committed: bool,
     more: bool,
+}
+
+impl Chosen {
+    /// Whether a receive that filled it in part may wait for the rest, as
+    /// Linux master has it since 8444de681a17: not one of a ring with
+    /// `IOU_PBUF_RING_INC` that is not used yet, whose rest the ring would
+    /// hand out again meanwhile.
+    fn can_wait(&self) -> bool {
+        self.committed || !self.incremental
+    }
+
+    /// The completion's flags of a message's receive that chose a buffer at
+    /// address 0, which Linux takes for none (`ENOBUFS`) but names: a
+    /// provided one is gone, and a ring's stays at its head. `None` for any
+    /// other address. (A read ends as any that fails: [`give_back`].)
+    fn refused(&self) -> Option<u32> {
+        let more = if self.more { CQE_F_BUF_MORE } else { 0 };
+        (self.addr == 0).then_some(CQE_F_BUFFER | u32::from(self.bid) << CQE_BUFFER_SHIFT | more)
+    }
 }
 
 /// A registered file (`struct io_rsrc_node`), held while a slot or a
@@ -2343,10 +2364,14 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
         },
     };
     let len = u64::from(chosen.len).min(crate::files::MAX_RW_COUNT as u64);
-    let result = crate::sockets::access_ok_u64(chosen.addr, len).and_then(|()| {
-        let segment = [(chosen.addr, len as usize)];
-        issue(c, transfer, &opened, crate::files::Memory::Guest(&segment))
-    });
+    let result = if chosen.addr == 0 {
+        Err(ENOBUFS)
+    } else {
+        crate::sockets::access_ok_u64(chosen.addr, len).and_then(|()| {
+            let segment = [(chosen.addr, len as usize)];
+            issue(c, transfer, &opened, crate::files::Memory::Guest(&segment))
+        })
+    };
     // A multishot read gives its buffer back when it waits, finds the end
     // or fails (`io_kbuf_recycle`), and chooses one again as it goes on.
     // After each read it waits for its file again (`IOU_RETRY`), which
@@ -2492,7 +2517,10 @@ fn issue(
 /// - A ring: the entry at its head, unless the tail is there
 ///   (`io_ring_buffer_select`). A file that cannot be polled uses it at once
 ///   (`io_should_commit`), all the bytes the read may take; one that can
-///   uses it once the read is done.
+///   uses it once the read is done. One outside the user half is
+///   `ENOBUFS`, as Linux master has it, and stays at the head.
+///
+/// The caller refuses one at address 0 with `ENOBUFS`.
 fn select(
     c: &Context<'_>,
     ring: &Ring,
@@ -2516,6 +2544,7 @@ fn select(
                 len: cut(buffer.len),
                 size: buffer.len,
                 ring: false,
+                incremental: false,
                 committed: true,
                 more: false,
             })
@@ -2525,6 +2554,9 @@ fn select(
                 return Err(ENOBUFS);
             }
             let (addr, size, bid) = buffers.entry(c, buffers.head)?;
+            if crate::sockets::access_ok_u64(addr, u64::from(cut(size))).is_err() {
+                return Err(ENOBUFS);
+            }
             let mut chosen = Chosen {
                 bgid,
                 bid,
@@ -2532,6 +2564,7 @@ fn select(
                 len: cut(size),
                 size,
                 ring: true,
+                incremental: buffers.incremental,
                 committed: false,
                 more: false,
             };
@@ -2549,8 +2582,8 @@ fn select(
 /// ID, their bytes, whether a ring's last was left in part
 /// (`REQ_F_BUF_MORE`) and whether the group has none left
 /// (`REQ_F_BL_EMPTY`). A receive with `MSG_WAITALL` that waits for the rest
-/// keeps the buffers it received to in part as one too, with whether the
-/// first was cut short (`IORING_RECV_PARTIAL_MAP`).
+/// keeps the buffers it received to in part as one too, with whether one
+/// was cut short (`IORING_RECV_PARTIAL_MAP`).
 pub(super) struct Picked {
     pub(super) bid: u16,
     pub(super) pieces: Vec<(u64, usize)>,
@@ -2638,8 +2671,8 @@ impl BufferRing {
     /// that budget needs at the first's length, none of them used yet. None
     /// ready, or a first of no bytes, is `ENOBUFS`, and one outside the user
     /// half `EFAULT`. Each gives what is left of the budget at most, its
-    /// entry as it was. One cut short stays only as the first (`cut`),
-    /// unless the ring has `IOU_PBUF_RING_INC`, whose bytes come off the
+    /// entry as it was. One cut short stays only as the first, and is
+    /// left out otherwise (`cut` for either), unless the ring has `IOU_PBUF_RING_INC`, whose bytes come off the
     /// buffer as they are used. The group counts as emptied when every
     /// buffer ready was taken.
     fn peek(&mut self, c: &Context<'_>, budget: u32, most: u32) -> Result<Peeked, Errno> {
@@ -2664,10 +2697,10 @@ impl BufferRing {
             let (addr, size, _) = self.entry(c, index)?;
             let part = size.min(left);
             if part < size && !self.incremental {
+                cut = true;
                 if !pieces.is_empty() {
                     break;
                 }
-                cut = true;
             }
             crate::sockets::access_ok_u64(addr, u64::from(part))?;
             pieces.push((addr, part as usize));
@@ -2710,14 +2743,52 @@ struct Peeked {
 /// `IOSQE_BUFFER_SELECT` receives to (`io_buffers_peek`): the first's ID,
 /// their bytes, the provided buffer it took, which goes back if nothing
 /// comes, whether the group has none left (`REQ_F_BL_EMPTY`) and whether
-/// the first was cut short (`IORING_RECV_PARTIAL_MAP`).
+/// one was cut short or left out for it (`IORING_RECV_PARTIAL_MAP`).
 pub(super) struct Received {
     bgid: u16,
     pub(super) bid: u16,
     pub(super) pieces: Vec<(u64, usize)>,
     provided: Option<Chosen>,
+    /// Whether its ring has `IOU_PBUF_RING_INC`.
+    incremental: bool,
     pub(super) emptied: bool,
     pub(super) cut: bool,
+}
+
+impl Received {
+    /// [`Chosen::can_wait`] for a bundle: of a ring's buffers, only a
+    /// single one the ring uses whole.
+    pub(super) fn can_wait(&self) -> bool {
+        self.provided.is_some() || !self.incremental && self.pieces.len() == 1
+    }
+
+    /// Whether its group has none left once its buffers were used
+    /// ([`put_received`]), as Linux master looks again: a ring with
+    /// `IOU_PBUF_RING_INC` whose last one is left in part has that one.
+    pub(super) fn emptied(&self, c: &Context<'_>, ring: &Ring) -> bool {
+        if !self.emptied || self.provided.is_some() {
+            return self.emptied;
+        }
+        let lists = ring
+            .buffer_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match lists.get(&self.bgid) {
+            Some(BufferList::Ring(buffers)) => {
+                buffers.tail(c).map_or(true, |tail| tail == buffers.head)
+            }
+            _ => true,
+        }
+    }
+
+    /// The completion's flags of a bundle that received before and found
+    /// the stream's end as it tried for these buffers: a ring's stay, one
+    /// with `IOU_PBUF_RING_INC` counting as left in part, and a provided
+    /// one is gone (`io_kbuf_drop_legacy`), as Linux gives none back once
+    /// some bytes came.
+    pub(super) fn unused(&self) -> u32 {
+        if self.incremental { CQE_F_BUF_MORE } else { 0 }
+    }
 }
 
 /// `io_buffers_peek` for a receive's bundle of up to `max` bytes (0 for any
@@ -2754,9 +2825,11 @@ pub(super) fn select_receive(
                     len,
                     size: buffer.len,
                     ring: false,
+                    incremental: false,
                     committed: true,
                     more: false,
                 }),
+                incremental: false,
                 emptied: list.is_empty(),
                 cut: false,
             })
@@ -2769,6 +2842,7 @@ pub(super) fn select_receive(
                 bid: peeked.bid,
                 pieces: peeked.pieces,
                 provided: None,
+                incremental: buffers.incremental,
                 emptied: peeked.emptied,
                 cut: peeked.cut,
             })

@@ -4308,12 +4308,12 @@ impl CloseRange {
 fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const CLOSE_RANGE_UNSHARE: u32 = 2;
     const CLOSE_RANGE_CLOEXEC: u32 = 4;
-    let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
     const CLOSE_RANGE_EXCEPT: u32 = 8;
     const CLOSE_RANGE_CLOEXEC_ONLY: u32 = 16;
     const FLAGS: u32 =
         CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_EXCEPT | CLOSE_RANGE_CLOEXEC_ONLY;
-    // One marks close-on-exec, the other closes what is marked.
+    let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
+    // To set the flag and to close by it are two different calls.
     let both = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_CLOEXEC_ONLY;
     if flags & !FLAGS != 0 || flags & both == both || first > last {
         return Err(Errno::EINVAL);

@@ -6084,7 +6084,8 @@ kernel.
   `max_user_groups` (128 at first) and `max_user_marks` (33979 at first, 1%
   of the memory `sysinfo` reports over twice an inode's size), unsigned
   longs from 0 to `INT_MAX`, and `max_queued_events` (16384 at first) and
-  `watchdog_timeout` (0), `int`s from 0.
+  `watchdog_timeout` (0), `int`s from 0. The users' limits here and for
+  inotify are the first user namespace's in `/proc/sys/user`.
 
 - `/proc/sys/kernel` has the System V IPC limits of the opener's IPC
   namespace, as Linux's `ipc/ipc_sysctl.c`, each a new namespace has at
@@ -6183,12 +6184,16 @@ kernel.
   share what it has seen, and a poll of an epoll that watches it is one too.
 
 - `/proc/sys/user` has the limits of the opener's user namespace on how many
-  namespaces each user may have: `max_cgroup_namespaces`,
+  namespaces each user may have (`max_cgroup_namespaces`,
   `max_ipc_namespaces`, `max_mnt_namespaces`, `max_net_namespaces`,
   `max_pid_namespaces`, `max_time_namespaces`, `max_user_namespaces` and
-  `max_uts_namespaces`, from 0 to `INT_MAX` (`EINVAL`). The first user
-  namespace's are 16384 at first, as on a machine with the 4 GiB `sysinfo`
-  reports, and a new one's `INT_MAX`. They show as root's files of mode
+  `max_uts_namespaces`), and how many inotify instances and watches and
+  fanotify groups and marks (`max_inotify_instances`, `max_inotify_watches`,
+  `max_fanotify_groups` and `max_fanotify_marks`), from 0 to `INT_MAX`
+  (`EINVAL`). The first user namespace's limits on namespaces are 16384 at
+  first, as on a machine with the 4 GiB `sysinfo` reports, and its other four
+  are those of `/proc/sys/fs/inotify` and `/proc/sys/fs/fanotify`; a new
+  one's are all `INT_MAX`. They show as root's files of mode
   0644, but whoever has `CAP_SYS_RESOURCE` in the namespace may open them to
   write, and nobody else, root neither (`EACCES`).
 
@@ -6203,6 +6208,12 @@ kernel.
   learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
   `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too
   (`ENOSPC`), until it is attached or its last descriptor closes.
+
+  An inotify instance and a fanotify group count the same way for the user who
+  made them, in that user's own user namespace and those above (`EMFILE`), and
+  keep that namespace as a descriptor of its file does. Their watches and marks
+  count for that user too, whoever adds them and from wherever (`ENOSPC`), but
+  for the marks of a group with `FAN_UNLIMITED_MARKS`.
 
 - `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
   `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,

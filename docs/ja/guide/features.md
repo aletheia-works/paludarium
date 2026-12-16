@@ -5129,7 +5129,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `/proc/sys/fs/fanotify` も同じく、マシンの fanotify の上限です。`max_user_groups`
   （最初は 128）と `max_user_marks`（最初は 33979。`sysinfo` が示すメモリーの 1% を inode
   2 つ分の大きさで割った数）は 0 から `INT_MAX` までの unsigned long、`max_queued_events`
-  （最初は 16384）と `watchdog_timeout`（0）は 0 以上の `int` です。
+  （最初は 16384）と `watchdog_timeout`（0）は 0 以上の `int` です。ここと inotify にある
+  ユーザーごとの上限は、`/proc/sys/user` に見える、最初のユーザー名前空間の上限と同じものです。
 
 - `/proc/sys/kernel` には、Linux の `ipc/ipc_sysctl.c` と同じく、開くプロセスの IPC
   名前空間の System V IPC の上限があります。新しい名前空間では Linux の既定値で、持ち主と
@@ -5215,12 +5216,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ポーリングが、`POLLOUT` のない `POLLIN`、`POLLRDNORM`、`POLLERR`、`POLLPRI` を返します。
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
 
-- `/proc/sys/user` には、各ユーザーが持てる名前空間の数の上限が、開いたプロセスのユーザー
-  名前空間ごとにあります。`max_cgroup_namespaces`、`max_ipc_namespaces`、
+- `/proc/sys/user` には、各ユーザーが持てる数の上限が、開いたプロセスのユーザー
+  名前空間ごとにあります。名前空間の数（`max_cgroup_namespaces`、`max_ipc_namespaces`、
   `max_mnt_namespaces`、`max_net_namespaces`、`max_pid_namespaces`、
-  `max_time_namespaces`、`max_user_namespaces`、`max_uts_namespaces` で、0 から `INT_MAX`
-  までです（それ以外は `EINVAL`）。最初のユーザー名前空間では、`sysinfo` が示す 4 GiB の
-  マシンと同じく 16384、新しい名前空間では `INT_MAX` で始まります。root のモード 0644 の
+  `max_time_namespaces`、`max_user_namespaces`、`max_uts_namespaces`）と、inotify の
+  インスタンスと監視、fanotify のグループとマークの数（`max_inotify_instances`、
+  `max_inotify_watches`、`max_fanotify_groups`、`max_fanotify_marks`）で、0 から `INT_MAX`
+  までです（それ以外は `EINVAL`）。最初のユーザー名前空間では、名前空間の上限は `sysinfo` が
+  示す 4 GiB のマシンと同じく 16384 で始まり、ほかの 4 つは `/proc/sys/fs/inotify` と
+  `/proc/sys/fs/fanotify` にあるものと同じです。新しい名前空間では、どれも `INT_MAX` で始まります。root のモード 0644 の
   ファイルに見えますが、書くために開けるのはその名前空間で `CAP_SYS_RESOURCE` を持つ者だけで、
   root でもなければ開けません（`EACCES`）。
 
@@ -5233,6 +5237,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   保ちます。ほかの種類は、親がタスクの終わりを知る前に外れます。どこにも付いていないマウントの木
   （`fsmount` と、`OPEN_TREE_CLONE` を付けた `open_tree` が作るもの）も、付けるか最後の記述子を
   閉じるまで、マウント名前空間として数えます（上限では `ENOSPC`）。
+
+  inotify のインスタンスと fanotify のグループも、作ったユーザーの分として、そのユーザーの
+  ユーザー名前空間とその上のそれぞれで同じように数えます（上限では `EMFILE`）。どちらも、
+  名前空間のファイルの記述子と同じく、そのユーザー名前空間を保ちます。監視とマークは、どの
+  プロセスがどこから足しても、インスタンスやグループを作ったユーザーの分です（上限では
+  `ENOSPC`）。ただし `FAN_UNLIMITED_MARKS` のグループのマークは数えません。
 
 - `/proc/sys/vm` にあるのは `admin_reserve_kbytes`、`drop_caches`、`max_map_count`、`mmap_min_addr`、
   `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd`、

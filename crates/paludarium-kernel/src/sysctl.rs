@@ -143,8 +143,10 @@
 //! inodes nothing uses ([`crate::fanotify::Registry::evict`]).
 //!
 //! `/proc/sys/user` has how many namespaces of each kind a user of the
-//! opener's own user namespace may have (`max_user_namespaces` and its like,
-//! [`crate::namespace_counts`]), as `kernel/ucount.c` has them: unsigned
+//! opener's own user namespace may have (`max_user_namespaces` and its
+//! like), and how many inotify instances and watches and fanotify groups
+//! and marks ([`crate::namespace_counts`]), which in the first user
+//! namespace are those of `/proc/sys/fs`, as `kernel/ucount.c` has them: unsigned
 //! longs from 0 to `INT_MAX` (`proc_doulongvec_minmax`), root's of mode
 //! 0644, which whoever has `CAP_SYS_RESOURCE` in that user namespace may
 //! open to write and nobody else, root neither.
@@ -167,7 +169,7 @@
 use crate::events::{DEFAULT_POLLMASK, ReadinessHub};
 use crate::ipc::IPCMNI;
 use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits, Queues};
-use crate::namespace_counts::{Ledger, MOST};
+use crate::namespace_counts::{Item, Ledger, MOST};
 use crate::namespaces::{Kind as NamespaceKind, Namespace};
 use crate::netconf::Target;
 use crate::syscalls::Context;
@@ -346,19 +348,14 @@ pub(crate) enum Aio {
     Nr,
 }
 
-/// A file of `/proc/sys/fs/inotify`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Inotify {
-    QueuedEvents,
-    UserInstances,
-    UserWatches,
-}
-
 /// The inotify files by name, in the order Linux lists them (by name).
-const INOTIFY: [(&[u8], Inotify); 3] = [
-    (b"max_queued_events", Inotify::QueuedEvents),
-    (b"max_user_instances", Inotify::UserInstances),
-    (b"max_user_watches", Inotify::UserWatches),
+const INOTIFY: [(&[u8], Entry); 3] = [
+    (b"max_queued_events", Entry::InotifyEvents),
+    (
+        b"max_user_instances",
+        Entry::FirstUser(Item::InotifyInstance),
+    ),
+    (b"max_user_watches", Entry::FirstUser(Item::InotifyWatch)),
 ];
 
 /// A file of `/proc/sys/kernel/keys` ([`crate::keys::Limits`]).
@@ -397,21 +394,25 @@ impl Keys {
     }
 }
 
-/// A file of `/proc/sys/fs/fanotify`.
+/// A file of `/proc/sys/fs/fanotify` whose limit only fanotify has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fanotify {
     QueuedEvents,
-    UserGroups,
-    UserMarks,
     WatchdogTimeout,
 }
 
 /// The fanotify files by name, in the order Linux lists them (by name).
-const FANOTIFY: [(&[u8], Fanotify); 4] = [
-    (b"max_queued_events", Fanotify::QueuedEvents),
-    (b"max_user_groups", Fanotify::UserGroups),
-    (b"max_user_marks", Fanotify::UserMarks),
-    (b"watchdog_timeout", Fanotify::WatchdogTimeout),
+const FANOTIFY: [(&[u8], Entry); 4] = [
+    (
+        b"max_queued_events",
+        Entry::Fanotify(Fanotify::QueuedEvents),
+    ),
+    (b"max_user_groups", Entry::FirstUser(Item::FanotifyGroup)),
+    (b"max_user_marks", Entry::FirstUser(Item::FanotifyMark)),
+    (
+        b"watchdog_timeout",
+        Entry::Fanotify(Fanotify::WatchdogTimeout),
+    ),
 ];
 
 /// A file of `/proc/sys/kernel` that shows a field of the reader's UTS
@@ -1265,7 +1266,8 @@ pub(crate) enum Entry {
     Directory(Directory),
     Setting(Setting),
     Aio(Aio),
-    Inotify(Inotify),
+    /// `/proc/sys/fs/inotify/max_queued_events`.
+    InotifyEvents,
     Fanotify(Fanotify),
     Keys(Keys),
     Kernel(Kernel),
@@ -1280,27 +1282,37 @@ pub(crate) enum Entry {
     /// namespace handed out in turn.
     NsLastPid,
     /// A file of `/proc/sys/user`, of the reader's user namespace.
-    User(NamespaceKind),
+    User(Item),
+    /// A file of `/proc/sys/fs` for the first user namespace's limit, which
+    /// `/proc/sys/user` shows there too.
+    FirstUser(Item),
 }
 
-/// The files of `/proc/sys/user`: how many namespaces of each kind a user
-/// of the caller's user namespace may have
-/// ([`crate::namespace_counts`]).
-const USER: [(&[u8], NamespaceKind); 8] = [
-    (b"max_cgroup_namespaces", NamespaceKind::Cgroup),
-    (b"max_ipc_namespaces", NamespaceKind::Ipc),
-    (b"max_mnt_namespaces", NamespaceKind::Mnt),
-    (b"max_net_namespaces", NamespaceKind::Net),
-    (b"max_pid_namespaces", NamespaceKind::Pid),
-    (b"max_time_namespaces", NamespaceKind::Time),
-    (b"max_user_namespaces", NamespaceKind::User),
-    (b"max_uts_namespaces", NamespaceKind::Uts),
+/// The files of `/proc/sys/user`: how many namespaces of each kind, and how
+/// many inotify and fanotify files and marks, a user of the caller's user
+/// namespace may have ([`crate::namespace_counts`]).
+const USER: [(&[u8], Item); 12] = [
+    (
+        b"max_cgroup_namespaces",
+        Item::Namespace(NamespaceKind::Cgroup),
+    ),
+    (b"max_fanotify_groups", Item::FanotifyGroup),
+    (b"max_fanotify_marks", Item::FanotifyMark),
+    (b"max_inotify_instances", Item::InotifyInstance),
+    (b"max_inotify_watches", Item::InotifyWatch),
+    (b"max_ipc_namespaces", Item::Namespace(NamespaceKind::Ipc)),
+    (b"max_mnt_namespaces", Item::Namespace(NamespaceKind::Mnt)),
+    (b"max_net_namespaces", Item::Namespace(NamespaceKind::Net)),
+    (b"max_pid_namespaces", Item::Namespace(NamespaceKind::Pid)),
+    (b"max_time_namespaces", Item::Namespace(NamespaceKind::Time)),
+    (b"max_user_namespaces", Item::Namespace(NamespaceKind::User)),
+    (b"max_uts_namespaces", Item::Namespace(NamespaceKind::Uts)),
 ];
 /// The file `name` of `/proc/sys/user`.
 fn user_entry(name: &[u8]) -> Option<Entry> {
     USER.iter()
         .find(|(known, _)| *known == name)
-        .map(|&(_, kind)| Entry::User(kind))
+        .map(|&(_, item)| Entry::User(item))
 }
 
 /// The entry under `/proc/sys/net` that `rest` (the path after it) names,
@@ -1442,13 +1454,13 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
                 return FANOTIFY
                     .iter()
                     .find(|(known, _)| *known == name)
-                    .map(|&(_, file)| Entry::Fanotify(file));
+                    .map(|&(_, entry)| entry);
             }
             if let Some(name) = rest.strip_prefix(b"/fs/inotify/") {
                 return INOTIFY
                     .iter()
                     .find(|(known, _)| *known == name)
-                    .map(|&(_, file)| Entry::Inotify(file));
+                    .map(|&(_, entry)| entry);
             }
             let name = rest.strip_prefix(b"/fs/mqueue/")?;
             SETTINGS
@@ -1714,8 +1726,8 @@ fn child(
             _ => None,
         },
         Directory::Mqueue => find(&SETTINGS.map(|(n, s)| (n, Entry::Setting(s)))),
-        Directory::Inotify => find(&INOTIFY.map(|(n, f)| (n, Entry::Inotify(f)))),
-        Directory::Fanotify => find(&FANOTIFY.map(|(n, f)| (n, Entry::Fanotify(f)))),
+        Directory::Inotify => find(&INOTIFY),
+        Directory::Fanotify => find(&FANOTIFY),
         Directory::Kernel if name == b"yama" => dir(Directory::Yama),
         Directory::Kernel if name == b"keys" => dir(Directory::Keys),
         Directory::Kernel if name == b"random" => dir(Directory::Random),
@@ -1760,13 +1772,16 @@ pub(crate) fn user_access(
     Ok(())
 }
 
-/// The limit `/proc/sys/user` has for namespaces of `kind`, of the caller's
-/// user namespace.
-fn user_value(c: &Context<'_>, kind: NamespaceKind) -> Value {
+/// The limit on `item` of the caller's user namespace, or of the `first`.
+fn user_value(c: &Context<'_>, item: Item, first: bool) -> Value {
     Value::User(
         Arc::clone(&c.group.namespaces(c.tid).ledger),
-        Arc::clone(&c.process.credentials.user.0),
-        kind,
+        Arc::clone(if first {
+            crate::users::first()
+        } else {
+            &c.process.credentials.user.0
+        }),
+        item,
     )
 }
 
@@ -1956,17 +1971,6 @@ fn aio_line(limits: &crate::aio::Limits, aio: Aio) -> Vec<u8> {
     format!("{value}\n").into_bytes()
 }
 
-/// The value of an inotify file, as a line.
-fn inotify_line(limits: &crate::inotify::Limits, file: Inotify) -> Vec<u8> {
-    match file {
-        Inotify::QueuedEvents => line(limits.events.load(Ordering::SeqCst)),
-        Inotify::UserInstances => {
-            format!("{}\n", limits.instances.load(Ordering::SeqCst)).into_bytes()
-        }
-        Inotify::UserWatches => format!("{}\n", limits.watches.load(Ordering::SeqCst)).into_bytes(),
-    }
-}
-
 /// The value of a key file, as a line.
 fn keys_line(limits: &crate::keys::Limits, file: Keys) -> Vec<u8> {
     line(file.of(limits).0.load(Ordering::SeqCst))
@@ -1977,8 +1981,6 @@ fn fanotify_line(limits: &crate::fanotify::Limits, file: Fanotify) -> Vec<u8> {
     match file {
         Fanotify::QueuedEvents => line(limits.events.load(Ordering::SeqCst)),
         Fanotify::WatchdogTimeout => line(limits.watchdog.load(Ordering::SeqCst)),
-        Fanotify::UserGroups => format!("{}\n", limits.groups.load(Ordering::SeqCst)).into_bytes(),
-        Fanotify::UserMarks => format!("{}\n", limits.marks.load(Ordering::SeqCst)).into_bytes(),
     }
 }
 
@@ -2037,9 +2039,13 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             mode: if aio == Aio::Nr { 0o100_444 } else { 0o100_644 },
             ..crate::proc::stat(aio_line(&c.processes.aio, aio).len())
         },
-        Entry::Inotify(file) => FileStat {
+        Entry::InotifyEvents => FileStat {
             mode: 0o100_644,
-            ..crate::proc::stat(inotify_line(&c.files.caches.notify.limits, file).len())
+            ..crate::proc::stat(
+                Value::Inotify(Arc::clone(&c.files.caches.notify))
+                    .line()
+                    .len(),
+            )
         },
         Entry::Fanotify(file) => FileStat {
             mode: 0o100_644,
@@ -2064,9 +2070,13 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             }
         }
         // Root's of mode 0644, whoever may write it ([`Writers::UserAdmin`]).
-        Entry::User(kind) => FileStat {
+        Entry::User(item) | Entry::FirstUser(item) => FileStat {
             mode: 0o100_644,
-            ..crate::proc::stat(user_value(c, kind).line().len())
+            ..crate::proc::stat(
+                user_value(c, item, matches!(entry, Entry::FirstUser(_)))
+                    .line()
+                    .len(),
+            )
         },
         // Mode 0200: root may only write it.
         Entry::DropCaches => FileStat {
@@ -2341,12 +2351,13 @@ pub(crate) fn open(
             Value::NsLastPid(Arc::clone(c.processes), pid_space(c)),
             Writers::PidRestorer(pid_space(c)),
         ),
-        Entry::User(kind) => (
-            user_value(c, kind),
+        Entry::User(item) => (
+            user_value(c, item, false),
             Writers::UserAdmin(Arc::clone(&c.process.credentials.user.0)),
         ),
-        Entry::Inotify(file) => (
-            Value::Inotify(Arc::clone(&c.files.caches.notify), file),
+        Entry::FirstUser(item) => (user_value(c, item, true), Writers::Root),
+        Entry::InotifyEvents => (
+            Value::Inotify(Arc::clone(&c.files.caches.notify)),
             Writers::Root,
         ),
         // `net_ctl_permissions`: whoever has `CAP_NET_ADMIN` over the
@@ -2494,7 +2505,8 @@ pub(crate) fn write_as(
 enum Value {
     Mqueue(Queues, Setting),
     Aio(Arc<crate::aio::Limits>, Aio),
-    Inotify(Arc<crate::inotify::Notifier>, Inotify),
+    /// The machine's `fs.inotify.max_queued_events`.
+    Inotify(Arc<crate::inotify::Notifier>),
     Fanotify(Arc<crate::fanotify::Registry>, Fanotify),
     /// The machine's key sysctls.
     Keys(Arc<crate::keys::Limits>, Keys),
@@ -2514,9 +2526,9 @@ enum Value {
     /// The last number the PID namespace of who opened it handed out in
     /// turn (`kernel.ns_last_pid`), which the processes keep for the first.
     NsLastPid(Arc<crate::processes::Processes>, Arc<Namespace>),
-    /// How many namespaces of a kind each user of the user namespace of who
-    /// opened it may have.
-    User(Arc<Ledger>, Arc<Namespace>, NamespaceKind),
+    /// How many of an item each user of a user namespace may have: that of
+    /// who opened it, or the first.
+    User(Arc<Ledger>, Arc<Namespace>, Item),
 }
 
 /// A file of `/proc/sys/net` as opened: of the opener's network
@@ -2832,7 +2844,7 @@ impl Value {
                 line(setting.of(queues.limits()).0.load(Ordering::SeqCst))
             }
             Self::Aio(limits, aio) => aio_line(limits, *aio),
-            Self::Inotify(notifier, file) => inotify_line(&notifier.limits, *file),
+            Self::Inotify(notifier) => line(notifier.limits.events.load(Ordering::SeqCst)),
             Self::Fanotify(registry, file) => fanotify_line(&registry.limits, *file),
             Self::Keys(limits, file) => keys_line(limits, *file),
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
@@ -2841,9 +2853,9 @@ impl Value {
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::NsLastPid(processes, pid) => line(processes.last_pid(pid) as i32),
-            Self::User(ledger, user, kind) => {
+            Self::User(ledger, user, item) => {
                 // At most [`MOST`].
-                line(ledger.limit(user, *kind).load(Ordering::SeqCst) as i32)
+                line(ledger.limit(user, *item).load(Ordering::SeqCst) as i32)
             }
             Self::Constant(file, machine, host) => file
                 .int()
@@ -2928,9 +2940,9 @@ impl Value {
                 processes.set_last_pid(pid, value as u32);
                 Ok(consumed)
             }
-            Self::User(ledger, user, kind) => {
+            Self::User(ledger, user, item) => {
                 let (value, consumed) = scan_to_most(buf)?;
-                ledger.limit(user, *kind).store(value, Ordering::SeqCst);
+                ledger.limit(user, *item).store(value, Ordering::SeqCst);
                 Ok(consumed)
             }
             // Taken whole by [`NetFile::take`], [`Uts::write`] and
@@ -2944,40 +2956,18 @@ impl Value {
                 limits.set_max(value);
                 Ok(consumed)
             }
-            Self::Inotify(notifier, file) => {
-                let limits = &notifier.limits;
-                if *file == Inotify::QueuedEvents {
-                    let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
-                    limits.events.store(value, Ordering::SeqCst);
-                    return Ok(consumed);
-                }
-                let (value, consumed) = scan_to_most(buf)?;
-                let limit = if *file == Inotify::UserInstances {
-                    &limits.instances
-                } else {
-                    &limits.watches
-                };
-                limit.store(value, Ordering::SeqCst);
+            Self::Inotify(notifier) => {
+                let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
+                notifier.limits.events.store(value, Ordering::SeqCst);
                 Ok(consumed)
             }
             Self::Fanotify(registry, file) => {
                 let limits = &registry.limits;
-                let int = match file {
-                    Fanotify::QueuedEvents => Some(&limits.events),
-                    Fanotify::WatchdogTimeout => Some(&limits.watchdog),
-                    _ => None,
+                let limit = match file {
+                    Fanotify::QueuedEvents => &limits.events,
+                    Fanotify::WatchdogTimeout => &limits.watchdog,
                 };
-                if let Some(int) = int {
-                    let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
-                    int.store(value, Ordering::SeqCst);
-                    return Ok(consumed);
-                }
-                let (value, consumed) = scan_to_most(buf)?;
-                let limit = if *file == Fanotify::UserGroups {
-                    &limits.groups
-                } else {
-                    &limits.marks
-                };
+                let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
                 limit.store(value, Ordering::SeqCst);
                 Ok(consumed)
             }
@@ -3525,14 +3515,14 @@ mod tests {
         );
         assert_eq!(
             lookup(b"/proc/sys/fs/inotify/max_user_watches", None),
-            Some(Entry::Inotify(Inotify::UserWatches))
+            Some(Entry::FirstUser(Item::InotifyWatch))
         );
         assert_eq!(lookup(b"/proc/sys/fs/inotify/other", None), None);
         assert_eq!(entries_of(Directory::Inotify, None).len(), 5);
         assert_eq!(entries_of(Directory::Fanotify, None).len(), 6);
         assert_eq!(
             lookup(b"/proc/sys/fs/fanotify/max_user_marks", None),
-            Some(Entry::Fanotify(Fanotify::UserMarks))
+            Some(Entry::FirstUser(Item::FanotifyMark))
         );
         assert_eq!(lookup(b"/proc/sys/fs/fanotify/other", None), None);
         assert_eq!(
@@ -3545,10 +3535,10 @@ mod tests {
         );
         assert_eq!(lookup(b"/proc/sys/kernel/other", None), None);
         assert_eq!(entries_of(Directory::Sys, None).len(), 7);
-        assert_eq!(entries_of(Directory::User, None).len(), 10);
+        assert_eq!(entries_of(Directory::User, None).len(), 14);
         assert_eq!(
             lookup(b"/proc/sys/user/max_mnt_namespaces", None),
-            Some(Entry::User(NamespaceKind::Mnt))
+            Some(Entry::User(Item::Namespace(NamespaceKind::Mnt)))
         );
         assert_eq!(lookup(b"/proc/sys/user/max_other", None), None);
         assert_eq!(

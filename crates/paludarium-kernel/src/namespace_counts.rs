@@ -1,5 +1,5 @@
-//! How many namespaces of each kind a user may have
-//! (`/proc/sys/user/max_*_namespaces`).
+//! How many namespaces of each kind, and how many inotify and fanotify
+//! files and marks, a user may have (`/proc/sys/user`).
 //!
 //! A namespace counts for the user that made it, in the user namespace that
 //! owns it, and from there up to the first one, at each step for the user
@@ -21,6 +21,12 @@
 //! - the mapped segments of an IPC namespace ([`crate::shm`]);
 //! - a detached mount tree (`fsmount`, `open_tree` with `OPEN_TREE_CLONE`),
 //!   which counts as a mount namespace until it is attached or goes.
+//!
+//! An inotify instance and a fanotify group count the same way, for the
+//! user that made them in its own user namespace, and their watches and
+//! marks for that user too, whoever adds them. Each holds its [`Counted`]
+//! itself. The first user namespace's limits on them are also in
+//! `/proc/sys/fs/inotify` and `/proc/sys/fs/fanotify`.
 use crate::namespaces::{Kind, Namespace};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
@@ -29,75 +35,116 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most a limit may be, which a new user namespace's are at first.
 pub(crate) const MOST: u64 = i32::MAX as u64;
-/// The first user namespace's limits at first: half the threads that Linux
-/// lets a machine of the memory `sysinfo` reports have, which is as many as
-/// have their kernel stacks (16 KiB each) in an eighth of it.
+/// The first user namespace's limits on namespaces at first: half the
+/// threads that Linux lets a machine of the memory `sysinfo` reports have,
+/// which is as many as have their kernel stacks (16 KiB each) in an eighth
+/// of it.
 const FIRST: u64 = crate::syscalls::SYSINFO_RAM / (8 * (16 << 10)) / 2;
 
-/// The limits of one user namespace, by [`Kind`].
-#[derive(Debug)]
-pub(crate) struct Limits([AtomicU64; 8]);
-impl Limits {
-    fn all(limit: u64) -> Self {
-        Self(std::array::from_fn(|_| AtomicU64::new(limit)))
+/// What a user has a limited number of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Item {
+    InotifyInstance,
+    InotifyWatch,
+    FanotifyGroup,
+    FanotifyMark,
+    Namespace(Kind),
+}
+impl From<Kind> for Item {
+    fn from(kind: Kind) -> Self {
+        Self::Namespace(kind)
     }
-    fn of(&self, kind: Kind) -> &AtomicU64 {
-        &self.0[kind as usize]
+}
+
+/// The limits of one user namespace, by [`Item`].
+#[derive(Debug)]
+pub(crate) struct Limits {
+    namespaces: [AtomicU64; 8],
+    instances: AtomicU64,
+    watches: AtomicU64,
+    groups: AtomicU64,
+    marks: AtomicU64,
+}
+impl Limits {
+    /// The first user namespace's.
+    fn first() -> Self {
+        Self {
+            namespaces: std::array::from_fn(|_| AtomicU64::new(FIRST)),
+            instances: AtomicU64::new(crate::inotify::MAX_INSTANCES),
+            watches: AtomicU64::new(crate::inotify::MAX_WATCHES),
+            groups: AtomicU64::new(crate::fanotify::MAX_GROUPS),
+            marks: AtomicU64::new(crate::fanotify::MAX_MARKS),
+        }
+    }
+    fn of(&self, item: Item) -> &AtomicU64 {
+        match item {
+            Item::Namespace(kind) => &self.namespaces[kind as usize],
+            Item::InotifyInstance => &self.instances,
+            Item::InotifyWatch => &self.watches,
+            Item::FanotifyGroup => &self.groups,
+            Item::FanotifyMark => &self.marks,
+        }
     }
 }
 impl Default for Limits {
     fn default() -> Self {
-        Self::all(MOST)
+        Self {
+            namespaces: std::array::from_fn(|_| AtomicU64::new(MOST)),
+            instances: AtomicU64::new(MOST),
+            watches: AtomicU64::new(MOST),
+            groups: AtomicU64::new(MOST),
+            marks: AtomicU64::new(MOST),
+        }
     }
 }
 
-/// Whom a namespace counts for: a user, by kernel ID, in the user namespace
+/// Whom an item counts for: a user, by kernel ID, in the user namespace
 /// of an ID ([`Namespace::id`]).
 type User = (u64, u32);
 
-/// A machine's namespaces, counted, and the limits of its first user
+/// What a machine's users have, counted, and the limits of its first user
 /// namespace, which every machine shares and so keeps none itself.
 #[derive(Debug)]
 pub(crate) struct Ledger {
     first: Limits,
-    counts: Mutex<BTreeMap<(User, Kind), u64>>,
+    counts: Mutex<BTreeMap<(User, Item), u64>>,
 }
 impl Default for Ledger {
     fn default() -> Self {
         Self {
-            first: Limits::all(FIRST),
+            first: Limits::first(),
             counts: Mutex::default(),
         }
     }
 }
 impl Ledger {
-    fn counts(&self) -> MutexGuard<'_, BTreeMap<(User, Kind), u64>> {
+    fn counts(&self) -> MutexGuard<'_, BTreeMap<(User, Item), u64>> {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// How many namespaces of `kind` each user of user namespace `user` may
-    /// have.
-    pub(crate) fn limit<'a>(&'a self, user: &'a Namespace, kind: Kind) -> &'a AtomicU64 {
+    /// How many of `item` each user of user namespace `user` may have.
+    pub(crate) fn limit<'a>(&'a self, user: &'a Namespace, item: Item) -> &'a AtomicU64 {
         if user.is_first_user() {
-            self.first.of(kind)
+            self.first.of(item)
         } else {
-            user.users.limits.of(kind)
+            user.users.limits.of(item)
         }
     }
-    /// Counts a new namespace of `kind` that user namespace `owner` is to
-    /// own and kernel user `maker` makes, or refuses it (`ENOSPC`).
+    /// Counts a new `item` that kernel user `maker` makes in user namespace
+    /// `owner`, which is to own a namespace, or refuses it (`ENOSPC`).
     pub(crate) fn count(
         self: &Arc<Self>,
-        kind: Kind,
+        item: impl Into<Item>,
         owner: &Arc<Namespace>,
         maker: u32,
     ) -> Result<Arc<Counted>, Errno> {
+        let item = item.into();
         let mut counts = self.counts();
         let mut users = Vec::new();
         let (mut at, mut user) = (&**owner, maker);
         loop {
             let place = (at.id(), user);
-            let there = counts.get(&(place, kind)).copied().unwrap_or(0);
-            if there >= self.limit(at, kind).load(Ordering::SeqCst) {
+            let there = counts.get(&(place, item)).copied().unwrap_or(0);
+            if there >= self.limit(at, item).load(Ordering::SeqCst) {
                 return Err(Errno(28)); // ENOSPC
             }
             users.push(place);
@@ -108,47 +155,57 @@ impl Ledger {
             at = parent;
         }
         for &place in &users {
-            *counts.entry((place, kind)).or_default() += 1;
+            *counts.entry((place, item)).or_default() += 1;
         }
         drop(counts);
         Ok(Arc::new(Counted {
             ledger: Arc::clone(self),
-            kind,
+            item,
             users,
-            _owner: Arc::clone(owner),
+            owner: Arc::clone(owner),
         }))
     }
-    /// How many namespaces of `kind` count for kernel user `user` of user
-    /// namespace `at`.
+    /// How many of `item` count for kernel user `user` of user namespace
+    /// `at`.
     #[cfg(test)]
-    pub(crate) fn counted(&self, kind: Kind, at: &Namespace, user: u32) -> u64 {
+    pub(crate) fn counted(&self, item: impl Into<Item>, at: &Namespace, user: u32) -> u64 {
         let place = (at.id(), user);
-        self.counts().get(&(place, kind)).copied().unwrap_or(0)
+        self.counts()
+            .get(&(place, item.into()))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
-/// A namespace's place in the counts, which its last hold gives back.
+/// An item's place in the counts, which its last hold gives back.
 pub(crate) struct Counted {
     ledger: Arc<Ledger>,
-    kind: Kind,
+    item: Item,
     users: Vec<User>,
     /// The user namespace it counts in, which stays, and counts itself, as
     /// long.
-    _owner: Arc<Namespace>,
+    owner: Arc<Namespace>,
+}
+impl Counted {
+    /// Counts an `item` for the same user as this one: a watch or mark of
+    /// the file this one is of.
+    pub(crate) fn another(&self, item: Item) -> Result<Arc<Self>, Errno> {
+        self.ledger.count(item, &self.owner, self.users[0].1)
+    }
 }
 impl std::fmt::Debug for Counted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Counted({:?}, {:?})", self.kind, self.users)
+        write!(f, "Counted({:?}, {:?})", self.item, self.users)
     }
 }
 impl Drop for Counted {
     fn drop(&mut self) {
         let mut counts = self.ledger.counts();
         for &place in &self.users {
-            if let Some(count) = counts.get_mut(&(place, self.kind)) {
+            if let Some(count) = counts.get_mut(&(place, self.item)) {
                 *count -= 1;
                 if *count == 0 {
-                    counts.remove(&(place, self.kind));
+                    counts.remove(&(place, self.item));
                 }
             }
         }

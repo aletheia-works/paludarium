@@ -16,6 +16,7 @@
 //! they ask is let through, as no listener answered. `FAN_PRE_ACCESS` is
 //! `EOPNOTSUPP`, as no file system here allows pre-content events.
 use crate::events::{IN, ReadinessHub};
+use crate::namespace_counts::{Counted, Item};
 use crate::namespaces::KeptPid;
 use crate::page_cache::Key;
 use crate::processes::TaskRef;
@@ -174,8 +175,8 @@ const FILEID_INVALID: u32 = 0xff;
 /// costs (twice an inode, about 1264 bytes on x86-64), between 8192 and
 /// 1048576.
 const MAX_EVENTS: i32 = 16384;
-const MAX_GROUPS: u64 = 128;
-const MAX_MARKS: u64 = {
+pub(crate) const MAX_GROUPS: u64 = 128;
+pub(crate) const MAX_MARKS: u64 = {
     let marks = crate::syscalls::SYSINFO_RAM / 100 / 1264;
     if marks < 8192 {
         8192
@@ -352,9 +353,6 @@ pub(crate) struct Registry {
     /// The groups, out of sight of the types the machine's file system
     /// holds, whose `Send` the compiler would otherwise follow too deep.
     groups: Mutex<Vec<Weak<dyn Grouped>>>,
-    /// The groups and marks of each effective user ID, as Linux's
-    /// `ucounts` count them against the limits.
-    users: Mutex<HashMap<u32, (u64, u64)>>,
     /// What each file system's `f_fsid` is drawn from.
     salt: OnceLock<u64>,
     /// The mounts freed since the marks were last looked at, whose marks
@@ -385,10 +383,10 @@ pub(crate) struct Registry {
     connectors_made: AtomicU64,
 }
 
-/// The machine's limits of `/proc/sys/fs/fanotify`.
+/// The machine's limits of `/proc/sys/fs/fanotify`, but for how many groups
+/// and marks each user may have, which are counted with its other limits
+/// ([`crate::namespace_counts`]).
 pub(crate) struct Limits {
-    pub(crate) groups: AtomicU64,
-    pub(crate) marks: AtomicU64,
     pub(crate) events: AtomicI32,
     /// `watchdog_timeout`, which only the permission events no listener
     /// answers would have been watched by.
@@ -397,8 +395,6 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            groups: AtomicU64::new(MAX_GROUPS),
-            marks: AtomicU64::new(MAX_MARKS),
             events: AtomicI32::new(MAX_EVENTS),
             watchdog: AtomicI32::new(0),
         }
@@ -449,6 +445,8 @@ const HAS_FSID: u32 = 0x8;
 const WEAK_FSID: u32 = 0x10;
 
 struct Mark {
+    /// Its place among its user's marks, unless the group's are unlimited.
+    _counted: Option<Arc<Counted>>,
     target: Target,
     mask: u32,
     ignore: u32,
@@ -787,8 +785,8 @@ struct Queue {
 pub(crate) struct Group {
     registry: Arc<Registry>,
     hub: Arc<ReadinessHub>,
-    /// The effective user ID whose limits it counts against.
-    owner: u32,
+    /// Its place among its user's groups, who has its marks too.
+    counted: Arc<Counted>,
     /// `fanotify_init`'s flags, with `FANOTIFY_UNPRIV`.
     flags: u32,
     /// The flags of the descriptors its events give.
@@ -1098,54 +1096,13 @@ impl Registry {
                 (before - queue.marks.len()) as u64
             };
             if removed > 0 {
-                self.release(
-                    group.owner,
-                    removed,
-                    group.flags & UNLIMITED_MARKS == 0,
-                    false,
-                );
+                self.unmarked(removed);
             }
         }
     }
-    fn add_group(&self, user: u32) -> Result<(), Errno> {
-        let mut users = lock(&self.users);
-        let count = users.entry(user).or_default();
-        if count.0 >= self.limits.groups.load(Ordering::SeqCst) {
-            return Err(Errno::EMFILE);
-        }
-        count.0 += 1;
-        Ok(())
-    }
-    fn add_mark(&self, user: u32, unlimited: bool) -> Result<(), Errno> {
-        if !unlimited {
-            let mut users = lock(&self.users);
-            let count = users.entry(user).or_default();
-            if count.1 >= self.limits.marks.load(Ordering::SeqCst) {
-                return Err(Errno::ENOSPC);
-            }
-            count.1 += 1;
-        }
-        self.marks.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn release(&self, user: u32, marks: u64, counted: bool, group: bool) {
-        let mut users = lock(&self.users);
-        if let Some(count) = users.get_mut(&user) {
-            if counted {
-                count.1 -= marks.min(count.1);
-            }
-            if group {
-                count.0 = count.0.saturating_sub(1);
-            }
-            if *count == (0, 0) {
-                users.remove(&user);
-            }
-        }
-        drop(users);
+    /// `marks` marks are gone.
+    fn unmarked(&self, marks: u64) {
         self.marks.fetch_sub(marks as usize, Ordering::SeqCst);
-        if group {
-            lock(&self.groups).retain(|g| g.strong_count() > 0);
-        }
     }
 
     /// `fsnotify_inoderemove`'s end of the marks of a file that is gone.
@@ -1161,12 +1118,7 @@ impl Registry {
                 self.connector_removed(key);
             }
             if removed > 0 {
-                self.release(
-                    group.owner,
-                    removed,
-                    group.flags & UNLIMITED_MARKS == 0,
-                    false,
-                );
+                self.unmarked(removed);
             }
         }
     }
@@ -1254,12 +1206,7 @@ impl Registry {
                 (before - queue.marks.len()) as u64
             };
             if removed > 0 {
-                self.release(
-                    group.owner,
-                    removed,
-                    group.flags & UNLIMITED_MARKS == 0,
-                    false,
-                );
+                self.unmarked(removed);
             }
         }
     }
@@ -1419,12 +1366,7 @@ impl Registry {
                 (before - queue.marks.len()) as u64
             };
             if removed > 0 {
-                self.release(
-                    group.owner,
-                    removed,
-                    group.flags & UNLIMITED_MARKS == 0,
-                    false,
-                );
+                self.unmarked(removed);
             }
         }
     }
@@ -2018,8 +1960,8 @@ impl Drop for Group {
             }
             queue.marks.len() as u64
         };
-        self.fan()
-            .release(self.owner, marks, self.flags & UNLIMITED_MARKS == 0, true);
+        self.fan().unmarked(marks);
+        lock(&self.fan().groups).retain(|g| g.strong_count() > 0);
     }
 }
 
@@ -2072,12 +2014,17 @@ fn init(c: &mut Context<'_>, flags: u32, event_flags: u32) -> Result<u64, Errno>
         return Err(Errno::EINVAL);
     }
     let fan = Arc::clone(&c.files.caches.notify.fan);
-    let owner = c.process.credentials.euid;
-    fan.add_group(owner)?;
+    let credentials = &c.process.credentials;
+    let counted = c
+        .group
+        .namespaces(c.tid)
+        .ledger
+        .count(Item::FanotifyGroup, &credentials.user.0, credentials.euid)
+        .map_err(|_| Errno::EMFILE)?;
     let group = Arc::new(Group {
         registry: Arc::clone(&fan),
         hub: Arc::clone(&c.files.readiness),
-        owner,
+        counted,
         flags: flags | internal,
         event_flags: event_flags | O_LARGEFILE,
         status: AtomicU32::new(2 | if flags & NONBLOCK != 0 { 0o4000 } else { 0 }),
@@ -2094,7 +2041,6 @@ fn init(c: &mut Context<'_>, flags: u32, event_flags: u32) -> Result<u64, Errno>
             marks: Vec::new(),
         }),
     });
-    // Counted now, and given back when it goes.
     let weak: Weak<dyn Grouped> = Arc::downgrade(&group) as Weak<dyn Grouped>;
     lock(&fan.groups).push(weak);
     if class == CLASS_CONTENT | CLASS_PRE_CONTENT {
@@ -2208,12 +2154,7 @@ fn mark(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             });
             (before - queue.marks.len()) as u64
         };
-        group.fan().release(
-            group.owner,
-            removed,
-            group.flags & UNLIMITED_MARKS == 0,
-            false,
-        );
+        group.fan().unmarked(removed);
         return Ok(0);
     }
     let found = crate::files::marked(
@@ -2315,10 +2256,13 @@ fn add_mark(
     let at = match queue.marks.iter().position(|m| m.target == target) {
         Some(at) => at,
         None => {
-            group
-                .fan()
-                .add_mark(group.owner, group.flags & UNLIMITED_MARKS != 0)?;
+            let counted = if group.flags & UNLIMITED_MARKS == 0 {
+                Some(group.counted.another(Item::FanotifyMark)?)
+            } else {
+                None
+            };
             let mut new = Mark {
+                _counted: counted,
                 target,
                 mask: 0,
                 ignore: 0,
@@ -2343,13 +2287,6 @@ fn add_mark(
                     let other = new.flags & WEAK_FSID != 0
                         && (old.device() != new.device() || old.fsid != new.fsid);
                     if weak || other {
-                        drop(queue);
-                        group.fan().release(
-                            group.owner,
-                            1,
-                            group.flags & UNLIMITED_MARKS == 0,
-                            false,
-                        );
                         return Err(EXDEV);
                     }
                 }
@@ -2357,6 +2294,7 @@ fn add_mark(
             if let Target::Inode(key) = target {
                 group.fan().connector_added(key);
             }
+            group.fan().marks.fetch_add(1, Ordering::SeqCst);
             queue.marks.push(new);
             queue.marks.len() - 1
         }
@@ -2417,10 +2355,7 @@ fn remove_mark(
         if let Target::Inode(key) = queue.marks.remove(at).target {
             group.fan().connector_removed(key);
         }
-        drop(queue);
-        group
-            .fan()
-            .release(group.owner, 1, group.flags & UNLIMITED_MARKS == 0, false);
+        group.fan().unmarked(1);
     }
     Ok(())
 }

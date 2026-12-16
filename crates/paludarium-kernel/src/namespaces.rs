@@ -1032,11 +1032,11 @@ impl Namespaces {
     /// took before. A new PID namespace is `EINVAL` while the children
     /// already take another than the thread's own, or where the thread's is
     /// not of `owner` or a user namespace above it, as after `setns` into
-    /// another user namespace, and `ENOSPC` beyond [`MAX_PID_LEVEL`]. The new ones are `owner`'s, the user namespace of
-    /// the thread that makes them, and count for `maker`, its effective
-    /// user, which may be at its limit of any (`ENOSPC`). The first refusal
-    /// in Linux's order of the kinds is the one told, and lets go of those
-    /// already made.
+    /// another user namespace, and `ENOSPC` beyond [`MAX_PID_LEVEL`].
+    /// The new ones are `owner`'s, the user namespace of the thread that
+    /// makes them, and count for `maker`, its effective user, which may be at
+    /// its limit of any (`ENOSPC`). The first refusal in Linux's order of the
+    /// kinds is the one told, and lets go of those already made.
     pub(crate) fn unshared(
         &self,
         flags: u64,
@@ -1060,10 +1060,11 @@ impl Namespaces {
             if !Arc::ptr_eq(&self.pid, &self.pid_for_children) {
                 return Err(Errno::EINVAL);
             }
-            // The level Linux gives the new one, the first being 0.
+            // Its parent's owner is `owner` or above it.
             if !owner.is_user_within(self.pid.owner()) {
                 return Err(Errno::EINVAL);
             }
+            // The level Linux gives the new one, the first being 0.
             if self.pid.pids.depth + 1 > MAX_PID_LEVEL {
                 return Err(Errno(28)); // ENOSPC
             }

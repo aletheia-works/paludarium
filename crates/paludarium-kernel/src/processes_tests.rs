@@ -11963,10 +11963,11 @@ fn a_socketpair_that_fails_leaves_its_array() {
     let numbers = m.read_u64(GuestAddr(DATA)).unwrap();
     assert_eq!((numbers as u32, (numbers >> 32) as u32), (3, 4));
 }
-/// `/proc/sys/user/max_*_namespaces` and what counts towards them
+/// `/proc/sys/user` and what counts towards its limits
 /// ([`crate::namespace_counts`]).
 mod namespace_counts {
     use super::*;
+    use crate::namespace_counts::Item;
     use crate::namespaces::{
         CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWTIME,
         CLONE_NEWUSER, CLONE_NEWUTS, Kind, Namespace,
@@ -12013,7 +12014,10 @@ mod namespace_counts {
         /// Writes `text` to the limit of `kind`: the bytes taken, or the
         /// errno of the open or the write.
         fn write(&mut self, kind: &str, text: &str) -> u64 {
-            let fd = self.open(&format!("/proc/sys/user/max_{kind}_namespaces"), 1);
+            self.write_file(&format!("/proc/sys/user/max_{kind}_namespaces"), text)
+        }
+        fn write_file(&mut self, path: &str, text: &str) -> u64 {
+            let fd = self.open(path, 1);
             if fd >= 1024 {
                 return fd;
             }
@@ -12028,8 +12032,11 @@ mod namespace_counts {
             assert_eq!(self.write(kind, &text), text.len() as u64, "{kind}");
         }
         fn read(&mut self, kind: &str) -> String {
-            let fd = self.open(&format!("/proc/sys/user/max_{kind}_namespaces"), 0);
-            assert!(fd < 1024, "{kind}: {}", fd as i64);
+            self.read_file(&format!("/proc/sys/user/max_{kind}_namespaces"))
+        }
+        fn read_file(&mut self, path: &str) -> String {
+            let fd = self.open(path, 0);
+            assert!(fd < 1024, "{path}: {}", fd as i64);
             let count = self.call(0, &[fd, DATA + 0x800, 64]) as usize;
             self.call(3, &[fd]);
             let mut bytes = vec![0; count];
@@ -12037,12 +12044,12 @@ mod namespace_counts {
             String::from_utf8(bytes).unwrap()
         }
         /// How many of `kind` count for kernel user `user` of `at`.
-        fn counted(&self, kind: Kind, at: &Namespace, user: u32) -> u64 {
+        fn counted(&self, kind: impl Into<Item>, at: &Namespace, user: u32) -> u64 {
             let namespaces = self.0.group.namespaces(self.1.tid);
             namespaces.ledger.counted(kind, at, user)
         }
         /// How many of `kind` count for root of the first user namespace.
-        fn made(&self, kind: Kind) -> u64 {
+        fn made(&self, kind: impl Into<Item>) -> u64 {
             self.counted(kind, crate::users::first(), 0)
         }
         fn clone(&mut self, flags: u64) -> Self {
@@ -12063,6 +12070,194 @@ mod namespace_counts {
             assert_eq!(self.call(119, &[1000, 1000, 1000]), 0);
             assert_eq!(self.call(117, &[1000, 1000, 1000]), 0);
             assert_eq!(self.call(157, &[4, 1]), 0);
+        }
+    }
+
+    const INOTIFY_ADD_WATCH: u64 = 254;
+    const INOTIFY_RM_WATCH: u64 = 255;
+    const INOTIFY_INIT1: u64 = 294;
+    const FANOTIFY_INIT: u64 = 300;
+    const FANOTIFY_MARK: u64 = 301;
+    /// `FAN_REPORT_FID`, which a group of any user's has.
+    const REPORT_FID: u64 = 0x200;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    impl Task {
+        /// Makes the directory `path` and gives its name in memory.
+        fn directory(&mut self, path: &str) -> u64 {
+            let path = self.path(path);
+            assert_eq!(self.call(83, &[path, 0o777]), 0);
+            path
+        }
+        fn watch(&mut self, fd: u64, path: &str) -> u64 {
+            let path = self.path(path);
+            self.call(INOTIFY_ADD_WATCH, &[fd, path, 0x100])
+        }
+        fn mark(&mut self, fd: u64, how: u64, path: &str) -> u64 {
+            let path = self.path(path);
+            self.call(FANOTIFY_MARK, &[fd, how, 0x20, AT_FDCWD, path])
+        }
+        fn notify_limit(&mut self, name: &str, most: u64) {
+            let text = most.to_string();
+            let path = format!("/proc/sys/user/max_{name}");
+            assert_eq!(self.write_file(&path, &text), text.len() as u64, "{name}");
+        }
+    }
+
+    /// The first user namespace's limits on inotify and fanotify are the
+    /// machine's in `/proc/sys/fs`, each file showing what the other took; a
+    /// new one's are `INT_MAX` and its own.
+    #[test]
+    fn the_machine_s_notify_limits_are_the_first_user_namespace_s() {
+        let mut a = Task::first();
+        let names = [
+            ("inotify_instances", "inotify/max_user_instances"),
+            ("inotify_watches", "inotify/max_user_watches"),
+            ("fanotify_groups", "fanotify/max_user_groups"),
+            ("fanotify_marks", "fanotify/max_user_marks"),
+        ];
+        for (name, machine) in names {
+            let name = format!("/proc/sys/user/max_{name}");
+            let machine = format!("/proc/sys/fs/{machine}");
+            assert_eq!(a.read_file(&name), a.read_file(&machine));
+            assert_eq!(a.write_file(&name, "7"), 1);
+            assert_eq!(a.read_file(&machine), "7\n");
+            assert_eq!(a.write_file(&machine, "8"), 1);
+            assert_eq!(a.read_file(&name), "8\n");
+            let mut user = a.clone(CLONE_NEWUSER);
+            assert_eq!(user.read_file(&name), "2147483647\n");
+            assert_eq!(user.write_file(&name, "9"), 1);
+            assert_eq!(user.read_file(&name), "9\n");
+            assert_eq!(user.read_file(&machine), "8\n");
+            assert_eq!(a.read_file(&name), "8\n");
+        }
+    }
+
+    /// Watches count for the user that made their instance, in its user
+    /// namespace and those above, and stop as each goes: removed, its file
+    /// deleted, or its instance closed.
+    #[test]
+    fn inotify_counts_for_its_maker_and_up() {
+        let (instances, watches) = (Item::InotifyInstance, Item::InotifyWatch);
+        let mut a = Task::first();
+        for path in ["/w1", "/w2", "/w3"] {
+            a.directory(path);
+        }
+        a.notify_limit("inotify_instances", 1);
+        let fd = a.call(INOTIFY_INIT1, &[0]);
+        assert!(fd < 1024);
+        assert_eq!(a.call(INOTIFY_INIT1, &[0]), e(Errno::EMFILE));
+        a.notify_limit("inotify_watches", 2);
+        let one = a.watch(fd, "/w1");
+        assert!(one < 1024);
+        assert!(a.watch(fd, "/w2") < 1024);
+        assert_eq!(a.watch(fd, "/w3"), e(ENOSPC));
+        assert_eq!(a.watch(fd, "/w1"), one);
+        assert_eq!((a.made(instances), a.made(watches)), (1, 2));
+        assert_eq!(a.call(INOTIFY_RM_WATCH, &[fd, one]), 0);
+        assert_eq!(a.made(watches), 1);
+        let path = a.path("/w2");
+        assert_eq!(a.call(84, &[path]), 0);
+        assert_eq!(a.made(watches), 0);
+
+        // One in a new user namespace keeps to both limits.
+        a.notify_limit("inotify_instances", 2);
+        let mut user = a.clone(CLONE_NEWUSER);
+        let own = user.call(INOTIFY_INIT1, &[0]);
+        assert!(own < 1024);
+        assert_eq!(user.call(INOTIFY_INIT1, &[0]), e(Errno::EMFILE));
+        assert_eq!(a.made(instances), 2);
+        user.notify_limit("inotify_watches", 0);
+        assert_eq!(user.watch(own, "/w1"), e(ENOSPC));
+        // The inherited instance is its maker's.
+        assert!(user.watch(fd, "/w1") < 1024);
+        user.notify_limit("inotify_watches", 2);
+        assert!(user.watch(own, "/w1") < 1024);
+        assert_eq!(a.made(watches), 2);
+        assert_eq!(user.watch(own, "/w3"), e(ENOSPC));
+        let namespace = Arc::clone(&user.1.state.credentials.user.0);
+        assert_eq!(user.counted(watches, &namespace, 0), 1);
+        user.exit();
+        assert_eq!((a.made(instances), a.made(watches)), (1, 1));
+        assert_eq!(a.call(3, &[fd]), 0);
+        assert_eq!((a.made(instances), a.made(watches)), (0, 0));
+    }
+
+    /// The same for a fanotify group and its marks, which a group of
+    /// `FAN_UNLIMITED_MARKS` has uncounted.
+    #[test]
+    fn fanotify_counts_for_its_maker_and_up() {
+        let (groups, marks) = (Item::FanotifyGroup, Item::FanotifyMark);
+        let (add, remove, flush) = (1, 2, 0x80);
+        let mut a = Task::first();
+        for path in ["/m1", "/m2", "/m3"] {
+            a.directory(path);
+        }
+        a.notify_limit("fanotify_groups", 1);
+        let fd = a.call(FANOTIFY_INIT, &[REPORT_FID, 0]);
+        assert!(fd < 1024);
+        assert_eq!(a.call(FANOTIFY_INIT, &[REPORT_FID, 0]), e(Errno::EMFILE));
+        a.notify_limit("fanotify_marks", 2);
+        assert_eq!(a.mark(fd, add, "/m1"), 0);
+        assert_eq!(a.mark(fd, add, "/m2"), 0);
+        assert_eq!(a.mark(fd, add, "/m2"), 0);
+        assert_eq!(a.mark(fd, add, "/m3"), e(ENOSPC));
+        assert_eq!((a.made(groups), a.made(marks)), (1, 2));
+        assert_eq!(a.mark(fd, remove, "/m1"), 0);
+        assert_eq!(a.made(marks), 1);
+        let path = a.path("/m2");
+        assert_eq!(a.call(84, &[path]), 0);
+        assert_eq!(a.made(marks), 0);
+        assert_eq!(a.mark(fd, add, "/m1"), 0);
+        assert_eq!(a.mark(fd, flush, "/m1"), 0);
+        assert_eq!(a.made(marks), 0);
+
+        a.notify_limit("fanotify_groups", 3);
+        let unlimited = a.call(FANOTIFY_INIT, &[REPORT_FID | 0x20, 0]);
+        assert!(unlimited < 1024);
+        for path in ["/m1", "/m3", "/"] {
+            assert_eq!(a.mark(unlimited, add, path), 0);
+        }
+        assert_eq!((a.made(groups), a.made(marks)), (2, 0));
+        assert_eq!(a.call(3, &[unlimited]), 0);
+
+        a.notify_limit("fanotify_groups", 2);
+        let mut user = a.clone(CLONE_NEWUSER);
+        let own = user.call(FANOTIFY_INIT, &[REPORT_FID, 0]);
+        assert!(own < 1024);
+        assert_eq!(user.call(FANOTIFY_INIT, &[REPORT_FID, 0]), e(Errno::EMFILE));
+        user.notify_limit("fanotify_marks", 0);
+        assert_eq!(user.mark(own, add, "/m1"), e(ENOSPC));
+        assert_eq!(user.mark(fd, add, "/m1"), 0);
+        user.notify_limit("fanotify_marks", 9);
+        assert_eq!(user.mark(own, add, "/m1"), 0);
+        assert_eq!(user.mark(own, add, "/m3"), e(ENOSPC));
+        assert_eq!((a.made(groups), a.made(marks)), (2, 2));
+        user.exit();
+        assert_eq!((a.made(groups), a.made(marks)), (1, 1));
+        assert_eq!(a.call(3, &[fd]), 0);
+        assert_eq!((a.made(groups), a.made(marks)), (0, 0));
+    }
+
+    /// An instance or group keeps the user namespace it counts in, and so
+    /// that one's count, after the last task there has gone.
+    #[test]
+    fn a_notify_file_keeps_its_user_namespace() {
+        for (number, args) in [(INOTIFY_INIT1, [0, 0]), (FANOTIFY_INIT, [REPORT_FID, 0])] {
+            let mut a = Task::first();
+            a.limit("user", 1);
+            let mut user = a.clone(CLONE_NEWUSER);
+            let pid = user.1.tid;
+            let fd = user.call(number, &args);
+            assert!(fd < 1024);
+            let held = user.0.files.descriptor(fd).unwrap().file;
+            user.exit();
+            drop(user);
+            a.wait(pid);
+            assert_eq!(a.made(Kind::User), 1);
+            assert_eq!(a.unshare(CLONE_NEWUSER), e(ENOSPC));
+            drop(held);
+            assert_eq!(a.made(Kind::User), 0);
+            assert_eq!(a.unshare(CLONE_NEWUSER), 0);
         }
     }
 

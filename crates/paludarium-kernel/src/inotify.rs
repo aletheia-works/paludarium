@@ -11,6 +11,7 @@
 //! While no watch exists, a change costs one atomic load.
 use crate::events::{CLOEXEC, IN, NONBLOCK, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
+use crate::namespace_counts::{Counted, Item};
 use crate::page_cache::{Key, PageCaches, Place};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, HostFs};
@@ -18,7 +19,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::FileSystem;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub(crate) const ACCESS: u32 = 0x1;
@@ -62,12 +63,12 @@ const RECORD: usize = 16;
 /// `/proc/sys/fs/inotify/max_queued_events` at first.
 const MAX_EVENTS: i32 = 16384;
 /// `/proc/sys/fs/inotify/max_user_instances` at first.
-const MAX_INSTANCES: u64 = 128;
+pub(crate) const MAX_INSTANCES: u64 = 128;
 /// `/proc/sys/fs/inotify/max_user_watches` at first, as Linux's
 /// `inotify_user_setup` works it out for the memory `sysinfo` reports: 1% of
 /// it, over what a watch costs (a mark and twice an inode, about 1344 bytes
 /// on x86-64), between 8192 and 1048576.
-const MAX_WATCHES: u64 = {
+pub(crate) const MAX_WATCHES: u64 = {
     let watches = crate::syscalls::SYSINFO_RAM / 100 / 1344;
     if watches < 8192 {
         8192
@@ -407,20 +408,15 @@ impl Drop for Closing {
     }
 }
 
-/// The machine's limits of `/proc/sys/fs/inotify`: the instances and
-/// watches each user may have (`max_user_instances` and `max_user_watches`,
-/// Linux's `ucount_max` of the initial user namespace), and the events an
-/// instance made from now on queues (`max_queued_events`).
+/// `/proc/sys/fs/inotify/max_queued_events`: the events an instance made
+/// from now on queues. How many instances and watches each user may have
+/// is counted with its other limits ([`crate::namespace_counts`]).
 pub(crate) struct Limits {
-    pub(crate) instances: AtomicU64,
-    pub(crate) watches: AtomicU64,
     pub(crate) events: AtomicI32,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            instances: AtomicU64::new(MAX_INSTANCES),
-            watches: AtomicU64::new(MAX_WATCHES),
             events: AtomicI32::new(MAX_EVENTS),
         }
     }
@@ -442,19 +438,11 @@ pub(crate) struct Notifier {
     waiting: AtomicUsize,
     /// Linux's `fsnotify_sync_cookie`, which ties a rename's two events.
     cookie: AtomicU32,
-    registry: Mutex<Registry>,
+    instances: Mutex<Vec<Weak<Instance>>>,
     /// The fanotify groups' marks, which hear of the same changes.
     pub(crate) fan: Arc<crate::fanotify::Registry>,
     /// The dnotify watches (`F_NOTIFY`), which hear of them too.
     pub(crate) dn: crate::dnotify::Watches,
-}
-
-#[derive(Default)]
-struct Registry {
-    instances: Vec<Weak<Instance>>,
-    /// The instances and watches of each effective user ID, as Linux's
-    /// `ucounts` count them against the limits.
-    users: HashMap<u32, (usize, usize)>,
 }
 
 /// A file a change names: where it is, if anywhere, and what is there.
@@ -542,9 +530,9 @@ impl Notifier {
                 .any(|instance| instance.queue().by_key.contains_key(&key))
     }
     fn instances(&self) -> Vec<Arc<Instance>> {
-        let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        registry
-            .instances
+        self.instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(Weak::upgrade)
             .collect()
@@ -996,59 +984,24 @@ impl Notifier {
         }
     }
 
-    /// Counts a new instance for `user`: EMFILE past the limit, as Linux's
-    /// `inc_ucount` for `UCOUNT_INOTIFY_INSTANCES`.
-    fn add_instance(&self, user: u32) -> Result<(), Errno> {
-        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = registry.users.entry(user).or_default();
-        if count.0 as u64 >= self.limits.instances.load(Ordering::SeqCst) {
-            return Err(Errno::EMFILE);
-        }
-        count.0 += 1;
-        Ok(())
-    }
     /// Lets `instance` hear of changes.
     fn register(&self, instance: Weak<Instance>) {
-        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        registry
+        let mut instances = self
             .instances
-            .retain(|instance| instance.strong_count() > 0);
-        registry.instances.push(instance);
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        instances.retain(|instance| instance.strong_count() > 0);
+        instances.push(instance);
     }
-    /// Counts a new watch for `user`: ENOSPC past the limit.
-    fn add_watch(&self, user: u32) -> Result<(), Errno> {
-        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = registry.users.entry(user).or_default();
-        if count.1 as u64 >= self.limits.watches.load(Ordering::SeqCst) {
-            return Err(Errno::ENOSPC);
-        }
-        count.1 += 1;
-        self.watches.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    /// Gives back `watches` watches of `user`, and the instance with them
-    /// when `instance`.
-    fn release(&self, user: u32, watches: usize, instance: bool) {
-        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = registry.users.get_mut(&user) {
-            count.1 -= watches.min(count.1);
-            if instance {
-                count.0 = count.0.saturating_sub(1);
-            }
-            if *count == (0, 0) {
-                registry.users.remove(&user);
-            }
-        }
+    /// `watches` watches are gone.
+    fn unwatched(&self, watches: usize) {
         self.watches.fetch_sub(watches, Ordering::SeqCst);
-        if instance {
-            registry
-                .instances
-                .retain(|instance| instance.strong_count() > 0);
-        }
     }
 }
 
 struct Watch {
+    /// Its place among its user's watches.
+    _counted: Arc<Counted>,
     key: Key,
     /// The events it wants, with `IN_EXCL_UNLINK` and `IN_ONESHOT`.
     mask: u32,
@@ -1178,8 +1131,8 @@ impl Queue {
 pub(crate) struct Instance {
     notifier: Arc<Notifier>,
     hub: Arc<ReadinessHub>,
-    /// The effective user ID whose limits it counts against.
-    owner: u32,
+    /// Its place among its user's instances, who has its watches too.
+    counted: Arc<Counted>,
     flags: AtomicU32,
     queue: Mutex<Queue>,
     /// Its signal-driven I/O: the owner `F_SETOWN` and `F_SETSIG` gave, and
@@ -1273,7 +1226,7 @@ impl Instance {
         queued += usize::from(gone == Some(true));
         drop(queue);
         if gone.is_some() {
-            self.notifier.release(self.owner, 1, false);
+            self.notifier.unwatched(1);
         }
         self.queued(queued);
     }
@@ -1308,7 +1261,7 @@ impl Instance {
             queued += usize::from(queue.unwatch(wd, &self.notifier.fan) == Some(true));
         }
         drop(queue);
-        self.notifier.release(self.owner, gone.len(), false);
+        self.notifier.unwatched(gone.len());
         self.queued(queued);
     }
     /// Removes the watch on `key`, whose file is gone.
@@ -1319,7 +1272,7 @@ impl Instance {
         };
         let queued = queue.unwatch(wd, &self.notifier.fan) == Some(true);
         drop(queue);
-        self.notifier.release(self.owner, 1, false);
+        self.notifier.unwatched(1);
         self.queued(usize::from(queued));
     }
     /// `inotify_update_watch`: the watch on `key` gets `mask` (or it is
@@ -1344,12 +1297,14 @@ impl Instance {
         // The descriptor is taken before the count is (`inotify_new_watch`),
         // so a refused watch still moves the cursor on.
         let wd = queue.allocate()?;
-        self.notifier.add_watch(self.owner)?;
+        let counted = self.counted.another(Item::InotifyWatch)?;
+        self.notifier.watches.fetch_add(1, Ordering::SeqCst);
         queue.made += 1;
         let made = queue.made;
         queue.watches.insert(
             wd,
             Watch {
+                _counted: counted,
                 key,
                 mask: wanted,
                 made,
@@ -1366,7 +1321,7 @@ impl Instance {
         let mut queue = self.queue();
         let queued = queue.unwatch(wd, &self.notifier.fan).ok_or(Errno::EINVAL)?;
         drop(queue);
-        self.notifier.release(self.owner, 1, false);
+        self.notifier.unwatched(1);
         self.queued(usize::from(queued));
         Ok(())
     }
@@ -1411,7 +1366,12 @@ impl Drop for Instance {
             }
             queue.watches.len()
         };
-        self.notifier.release(self.owner, watches, true);
+        self.notifier.unwatched(watches);
+        self.notifier
+            .instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|instance| instance.strong_count() > 0);
     }
 }
 
@@ -1438,13 +1398,17 @@ fn init(c: &mut Context<'_>, flags: u32) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let notifier = Arc::clone(&c.files.caches.notify);
-    let owner = c.process.credentials.euid;
-    notifier.add_instance(owner)?;
-    // Counted now, and given back when it goes.
+    let credentials = &c.process.credentials;
+    let counted = c
+        .group
+        .namespaces(c.tid)
+        .ledger
+        .count(Item::InotifyInstance, &credentials.user.0, credentials.euid)
+        .map_err(|_| Errno::EMFILE)?;
     let instance = Arc::new(Instance {
         notifier: Arc::clone(&notifier),
         hub: Arc::clone(&c.files.readiness),
-        owner,
+        counted,
         flags: AtomicU32::new(flags & NONBLOCK),
         queue: Mutex::new(Queue {
             max: usize::try_from(notifier.limits.events.load(Ordering::SeqCst)).unwrap_or(0),

@@ -1690,10 +1690,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （948e604aca8a。7.0 は入ります）。`pid_for_children` は、まだプロセスのない PID 名前空間も
   開きます（a3bdc23ba8ea。7.0 は `ENOENT`）。差分テストはこれらを比べず、単体テストで
   確かめています。
-- **名前空間**：`/proc/sys/user` にあるのは名前空間の数の上限だけで、
-  `max_inotify_instances`、`max_inotify_watches`、`max_fanotify_groups`、
-  `max_fanotify_marks` はありません。どのユーザー名前空間のユーザーにも、`/proc/sys/fs` にある
-  マシンの上限を使います。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
+- **名前空間**：binfmt_misc がないので、`/proc/sys/user` に `max_binfmt_misc_interpreters` は
+  ありません。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
   `sysinfo` が示す 4 GiB から決めます。ネットワーク、PID、ユーザーの名前空間は、保つものが
   なくなるとすぐ数から外れます（Linux では少し遅れることがあります）。あるユーザー名前空間の
   資格情報で開いたファイルは、Linux と違い、その名前空間を数に残しません。

@@ -408,8 +408,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   より厳しく調べます。24 バイトに満たない大きさは `EINVAL`、1 ページを超えるものや、
   最初の版より後ろに 0 でない未知のバイトがあるものは `E2BIG` です。未知のフラグや
   `RESOLVE_*` フラグ、`O_CREAT` も `O_TMPFILE` もないのに付けたモードや許可ビットを
-  超えるモード、`O_CREAT | O_DIRECTORY`、`O_DIRECTORY`・`O_NOFOLLOW`・`O_CLOEXEC`
-  以外のフラグを伴う `O_PATH` は `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
+  超えるモード、`O_CREAT | O_DIRECTORY`、`O_DIRECTORY`・`O_NOFOLLOW`・
+  `O_EMPTYPATH`・`O_CLOEXEC` 以外のフラグを伴う `O_PATH` は `EINVAL` です。
+  `OPENAT2_REGULAR` を付けると通常のファイルだけを開きます。ほかのファイルは、その
+  許可を調べる前に、FIFO の相手も待たずに `EFTYPE` になり、`O_DIRECTORY` や `O_PATH` と
+  一緒なら `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
   リンクを、`RESOLVE_NO_MAGICLINKS` は `/proc/self/fd` のリンクや `exe`・`cwd`・`root` を
   たどりません（`ELOOP`）。`RESOLVE_NO_XDEV` は `/proc` や `/dev` も含めてマウントを
   越えません（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、
@@ -418,6 +421,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EXDEV`）。両方のスコープのフラグを付けると `EINVAL` です。`RESOLVE_CACHED` は
   `O_CREAT`、`O_TRUNC`、`O_TMPFILE` と一緒なら `EAGAIN` で、それ以外はすべての名前が
   キャッシュにあるものとして常にファイルを見つけます。
+
+- `O_EMPTYPATH` を付けた `open`、`openat`、`openat2` と `io_uring` のオープンは、空のパスを、
+  ディレクトリのディスクリプタが持つファイルそのもの（種類は問わず、`O_PATH` で持つものも）、
+  `AT_FDCWD` なら作業ディレクトリとして開きます。`/proc/self/fd` のそのリンクを開くのと
+  同じですが、`/proc` は要らず、どの `RESOLVE_*` フラグにも拒まれません。このフラグが
+  なければ、空のパスは `ENOENT` です。
 
 - `close_range` は `first` から `last` までの開いているディスクリプタを閉じ、
   `CLOSE_RANGE_CLOEXEC` なら閉じずに close-on-exec を付けます。`CLOSE_RANGE_UNSHARE`
@@ -1590,8 +1599,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   アクセスモードによらず書き込みの権限が要り、すでにあったキューのサイズを 0 にして更新時刻を
   変えます（`handle_truncate`）。`/proc/self/fd` の
   リンクは `/dev/mqueue/<名前>` です。`unlink` は `mq_unlink` と同じくキューを消します
-  （キューへの `rmdir` は `ENOTDIR`）。キューのパスへの `chmod`、`chown`、`utimensat`、
-  `utimes`、`truncate` は、記述子への呼び出しと同じくそのファイルを変え、確かめる権限も
+  （キューへの `rmdir` と、末尾にスラッシュのある `unlink` や `rename` は `ENOTDIR`）。
+  キューのパスへの `chmod`、`chown`、`utimensat`、`utimes`、`truncate` は、記述子への呼び出しと同じくそのファイルを変え、確かめる権限も
   同じです（`EPERM`、`EACCES`）。ただし、パスへの truncate は更新時刻を変えず、2^31 − 1
   バイトまで伸ばせます（それを超えると、スーパーブロックの `s_maxbytes` のとおり `EFBIG`）。
   `statfs` は `mqueue` ファイルシステムを示します。ルートのサイズはエントリー（`.`、`..`、
@@ -4823,7 +4832,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `map_files`（0500。`fd` と同じく読めて、中を引けます）には、ファイルの各マッピング
   （共有の無名メモリも）のリンクが、Linux の `proc_map_files_readdir` と同じく開始と終了の
   16 進（`7f00a000-7f00c000`）の名前でアドレス順に並びます。スレッドのディレクトリには
-  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、あるのはファイルの
+  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、プロセスにメモリが
+  残っている間だけです（ゾンビでは、Linux の `mm_access` がメモリを見つけないので、範囲の名前は
+  `ESRCH`）。あるのはファイルの
   マッピングの範囲全体だけです（`ENOENT`）。名前は `dname_to_vma_addr` と同じく 2 つの 16 進数で、
   どちらも数字がなくてもよく、開始の 0 を除いて先頭の 0 は許しません。リンクは 0400 で、
   書き込み用に開いたファイル（共有の無名メモリも）なら 0600、大きさは 64 で、`maps` と同じ
@@ -4941,6 +4952,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドやプロセスは `ESRCH` です。こうして失敗した `lseek` は、Linux の
   `seq_lseek` と同じく、ファイルを先頭に戻します。
 
+- `/proc` での `lseek` は、ファイルごとに Linux と同じく動きます。レコードごとに作るもの
+  （`seq_lseek`。`status`、`maps`、`/proc/cpuinfo` など、ほとんどのファイル）は、先頭か
+  今の位置からだけ動き、`SEEK_END`、`SEEK_DATA`、`SEEK_HOLE` は `EINVAL` です。`cmdline`、
+  `environ`、`auxv`、`loginuid`、`sessionid`、`oom_adj`、`coredump_filter` とすべての
+  ディレクトリ（`generic_file_llseek`）は、終わりがサイズと同じ 0 で、データも穴もありません
+  （負の位置からでも `ENXIO`）。いちばん先の位置は、Linux の `/proc` の `s_maxbytes` である
+  2³¹ − 1 です。`oom_score_adj` と `/proc/sys` のファイル（`default_llseek`）も同じですが、
+  `i64::MAX` までのどの位置へも動きます。
+
 - `/proc/self/stat` は、括弧に入った名前の後に Linux と同じ 52 の項目を持ちます。状態は
   `R`（読んでいるプロセスは動いているので。ほかのプロセスは上のとおり）、親、プロセスグループ、セッション、制御端末のデバイスとフォアグラウンドのグループ（なければ 0 と -1）、
   プロセスと wait した子の CPU 時間（`USER_HZ` の 100 分の 1 秒単位）、優先度（Linux の
@@ -5049,8 +5069,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `int`、`msgmax` と `msgmnb` は 0 以上の `int`、`sem` は `semmsl`、`semmns`、`semopm`、
   `semmni` の 4 つの `int` で、タブで区切って読めます。`sem` への書き込みは、Linux の
   `proc_dointvec` がベクトルを読むのと同じく、与えた数だけを設定します。不正な値は
-  `EINVAL` で、その前の値は設定されたままです。`semmni` は、最後に 0 から 32768 の間に
-  なければ元に戻ります（`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの
+  `EINVAL` で、master と同じくどの値も設定しません（7.0 では、その前の値は設定されたままです）。
+  `semmni` が 0 から 32768 の間になければ、`semmni` は元に戻り、ほかの 3 つは設定します
+  （`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの
   `perf_cpu_time_max_percent`、`perf_event_max_sample_rate`、`perf_event_mlock_kb`、
   `perf_event_paranoid`、`unprivileged_bpf_disabled` があります。
   エミュレートするマシン全体に 1 つずつで、最初は Linux の既定値（25、100000、516、2、2）です。
@@ -5248,8 +5269,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `NETDEV_UP` と同じく `::1` が戻り、IPv6 自身の `RTM_NEWLINK`（`RTNLGRP_IPV6_IFINFO`）を
     知らせます。入っている間は、`lo` が上がっても IPv6 は何もせず、新しい IPv6 の
     アドレスは `EACCES` です（`addrconf_add_dev`）。
-  - `fib_multipath_hash_seed` は、`proc_douintvec_minmax` と同じく符号なしの `int` を取り
-    （書き込みの残りも一緒に取ります）、0 はマシンの乱数の種です。新しい名前空間では 0 です。
+  - `fib_multipath_hash_seed` は、master の `proc_douintvec_minmax` と同じく符号なしの `int` を取り
+    （書き込みは読んだバイト数を返してファイルの位置をその後ろへ進めるので、続けて書いても設定しません）、0 はマシンの乱数の種です。新しい名前空間では 0 です。
     `fib_multipath_hash_policy` は 0 から 3（`proc_dou8vec_minmax`）、
     `fib_multipath_hash_fields` は 1 から 0xfff（`proc_douintvec_minmax`）を同じように取り、
     その外は `EINVAL` です。新しい名前空間では、ファミリーごとにポリシー 0、フィールド 7
@@ -5287,9 +5308,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     problem。fragmentation needed は制限しません）。IPv6 の `icmp/ratemask` は ICMPv6 の種類で
     `0-1,3-127`（packet too big 以外のすべてのエラー）です。ビットの並びとして読み書きします
     （`proc_do_large_bitmap`。先頭より後への書き込みは加えます）。二つの時間は 1 秒 1000 回の
-    ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`。書いた絶対値は 32 ビットに
-    切り、`INT_MAX` を超えれば `EINVAL`、負の値は下位 32 ビットを 64 ビットで符号反転して読み
-    返します）。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
+    ティックのカーネルとして持ちます（`proc_dointvec_ms_jiffies`）。master と同じく
+    どの `int` も取り、書いたとおりに読み返します。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
     （`proc_dointvec_minmax`）。これらは CI のカーネルである 7.0 の既定値で、Linux の master では
     名前空間の二つとも 10000 です。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
@@ -5374,7 +5394,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`/proc/<pid>/stat` が `R` と示す実行中のスレッドの数で、読んでいるスレッドを含みます）、
     `procs_blocked 0`、0 が並ぶ `softirq` の行です。
 
-- `/proc/cpuinfo` は Linux 7.0 の `show_cpuinfo` と同じ形式で、`sched_getaffinity` が返す
+- `/proc/cpuinfo` は Linux の `show_cpuinfo` と同じ形式で、`sched_getaffinity` が返す
   CPU ごとにレコードがあります。中身は、仮想 CPU の `CPUID` から、Linux がそのような CPU で
   起動したときと同じように作ります。ホストの CPU のものは使いません。
   - `vendor_id`、`cpu family`、`model`、`stepping`、`cpuid level` は `CPUID` の値です。
@@ -8072,6 +8092,15 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   います。メモリ上でも、Linux か macOS でマウントしたホストのディレクトリでも使えます。
   `RENAME_WHITEOUT` には `CAP_MKNOD` が要り（なければ `EPERM`）、あっても
   ホワイトアウトのない Linux のファイルシステムと同じく `EINVAL` を返します。
+- `unlink`、`rmdir`、`rename`（`*at` の形と、io_uring を通したものも）は、Linux の
+  `fs/namei.c` と同じく、末尾にスラッシュがあっても最後の名前のリンクをたどりません。
+  スラッシュがあると、`unlink` は、名前が見つかったあと、そのディレクトリに書く許可より
+  先に、ディレクトリなら `EISDIR`、それ以外ならディレクトリへのリンクでも `ENOTDIR` を
+  返します。`rmdir` は、先にリンクのあるディレクトリに書く許可を確かめます。`rename` は、
+  二つのマウントの間では `EXDEV` を返し、次に両方の名前を探し（`ENOENT`、`EEXIST`）、
+  もう一方の名前を中に持つディレクトリ（`EINVAL`、`ENOTEMPTY`）と、ディレクトリでない
+  ものの名前のあとのスラッシュ（`ENOTDIR`）を断ります。どれも、ディレクトリに書く許可
+  より先です。
 - `/dev` と `/proc` の外にあって、その中を指すシンボリックリンク
   （`ln -s /dev/null f` が作るものや、途中にある `/dev` へのリンク）は、カーネルが
   そこに作るファイルにつながります。`stat`、`statx`、`access`、`open` と、パスを

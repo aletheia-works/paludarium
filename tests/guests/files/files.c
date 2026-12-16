@@ -646,7 +646,7 @@ void _start(void) {
   {long o=O2(-100,p,32);results[x++]=o>=0;results[x++]=S(72,o,3,0);S(3,o,0,0);}
   results[x++]=call(437,-100,(long)p,8,24,0,0);results[x++]=O2(-100,"",24);results[x++]=O2(-100,0,24);
   /* Flags and mode: what openat would ignore, openat2 refuses. */
-  HOW(4,0,0);results[x++]=O2(-100,p,24);HOW(1L<<32,0,0);results[x++]=O2(-100,p,24);
+  HOW(4,0,0);results[x++]=O2(-100,p,24);HOW(1L<<40,0,0);results[x++]=O2(-100,p,24);
   HOW(0,0644,0);results[x++]=O2(-100,p,24);HOW(0100,010644,0);results[x++]=O2(-100,u2,24);
   HOW(0300000,0644,0);results[x++]=O2(-100,u2,24);HOW(020000002,0600,0);results[x++]=O2(-100,"/tmp",24);
   HOW(020200000,0600,0);results[x++]=O2(-100,"/tmp",24);HOW(010000002,0,0);results[x++]=O2(-100,p,24);

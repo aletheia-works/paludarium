@@ -139,6 +139,23 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
+  from a negative offset are `ENXIO` in `oom_score_adj` and the files of
+  `/proc/sys` (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
+  moves to 0 for the second; a range looked up in the `map_files` of a
+  process with no memory left is `ESRCH` (6650527444da), where 7.0 gives
+  `ENOENT`; a bad value written to `kernel.sem` sets none of its four
+  (242bac52294e), where 7.0 sets those before it; and a write of a sysctl
+  that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
+  `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
+  `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
+  `auto_flowlabels` and `ip_default_ttl`) returns the bytes it read and
+  moves the file past them (b96b5c6708ea), where 7.0 returns the whole
+  write's length and leaves the file where it was; and `icmp_ratelimit` and
+  IPv6's `icmp/ratelimit` read back a negative value as written
+  (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
+  a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
+  them.
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
@@ -260,7 +277,7 @@ still follow 7.0 and are moving to master
 - **`/proc/cpuinfo` of the virtual CPU**: `bogomips` is 0.00 and there is no
   `cpu MHz`, as `CPUID` reports no time stamp counter though `RDTSC` works;
   `initial apicid` is 0 on every CPU, as `CPUID`'s leaf 1 gives no CPU its
-  own ID; and `bugs` lists what Linux 7.0 assumes of an AMD CPU of family
+  own ID; and `bugs` lists what Linux assumes of an AMD CPU of family
   15, though the virtual CPU does not speculate.
 - **The rest of `/proc`, in part**: only the process directories and a few
   system files are made (see [features](./features)). The other system files
@@ -445,6 +462,11 @@ still follow 7.0 and are moving to master
   no device for it to stand for. A FIFO in a mounted host directory can be
   made on Linux hosts only, and connects only the guest's own openers, not
   host programs that open the same node.
+- **`open`'s flags, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  does not know `O_EMPTYPATH` (an empty path stays `ENOENT`, and `openat2`
+  gives `EINVAL`) or `OPENAT2_REGULAR` (`EINVAL`), which Linux master has
+  (31cf44efa6df, 8b82cacad92e). Unit tests cover them, not the differential
+  tests.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its
@@ -2107,11 +2129,6 @@ still follow 7.0 and are moving to master
   `accept_dad` and `disable_ipv6` of `all`, `default`,
   `lo` and the veth ends, where Linux has many more; their first namespace's values are as
   Linux is built, not a host's, so a new namespace starts from those.
-  A write of `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
-  `fib_multipath_hash_fields`, `fib_multipath_use_neigh` or
-  `auto_flowlabels` is taken whole and leaves the file where it was, as
-  Linux 7.0 to 7.2 do; master takes what it reads and moves the file on
-  (`proc_vec`).
   A netconf notification gives
   the settings that have no file (proxy ARP and NDP, multicast and
   broadcast forwarding, ignoring routes with their link down) as 0, as

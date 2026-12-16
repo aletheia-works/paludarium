@@ -886,10 +886,9 @@ pub(crate) fn memory_in_use(memories: &[MemoryView], tasks: usize, committed: u6
         committed: committed.saturating_mul(PAGE / 1024),
     }
 }
-/// `/proc/meminfo` in Linux 7.0's field order and format for an x86-64
+/// `/proc/meminfo` in Linux master's field order and format for an x86-64
 /// machine built as the distributions build it (zswap, memory failure,
-/// transparent huge pages, CMA and unaccepted memory configured), with the
-/// GPU lines later kernels add, and the
+/// transparent huge pages, CMA and unaccepted memory configured), and the
 /// memory `sysinfo` reports, all of it free, and what `used` counts; no
 /// swap, no huge pages and nothing those features hold. The commit limit is
 /// `commit_limit` pages ([`crate::sysctl::Machine::commit_limit`]), shown in
@@ -1797,6 +1796,8 @@ pub(crate) struct OwnDirectory {
     live: Option<LiveStat>,
     /// Whether it is a task's `fd` ([`Self::counting`]).
     counting: bool,
+    /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
+    devices: bool,
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
@@ -1814,6 +1815,15 @@ impl OwnDirectory {
             live: None,
             task: None,
             counting: false,
+            devices: false,
+        }
+    }
+    /// The same, not of `/proc` but `/dev` or `/dev/pts`, whose `lseek` is
+    /// `dcache_dir_lseek`.
+    pub(crate) fn of_devices(self) -> Self {
+        Self {
+            devices: true,
+            ..self
         }
     }
     /// The same, of the task `task` keeps.
@@ -1865,10 +1875,16 @@ impl FileHandle for OwnDirectory {
     fn write(&self, _: &[u8]) -> Result<usize, Errno> {
         Err(Errno::EBADF)
     }
-    /// From the start or the current entry; a directory has no end to seek
-    /// from.
+    /// As `generic_file_llseek` goes in a file of size 0, as Linux's
+    /// directories of `/proc` are ([`crate::seq::empty_file_seek`]); those
+    /// of `/dev` from the start or the current entry only.
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.devices {
+            let largest = crate::seq::PROC_LARGEST;
+            *position = crate::seq::empty_file_seek(*position, (offset, whence), largest)?;
+            return Ok(*position);
+        }
         let base = match whence {
             0 => 0,
             1 => *position,
@@ -2156,6 +2172,9 @@ pub(crate) struct GeneratedFile {
     owner: Option<Owner>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
+    /// Whether Linux makes it with `seq_open`; `auxv` has a read operation
+    /// of its own instead ([`Self::not_seq_opened`]).
+    seq_opened: bool,
 }
 /// The write operation of `comm` of thread `tid` of process `pid`, of
 /// `group`, as Linux's `comm_write`: it renames the thread to the first 15
@@ -2242,6 +2261,15 @@ impl GeneratedFile {
             entry_size: 0,
             stat: None,
             owner: None,
+            seq_opened: true,
+        }
+    }
+    /// The same, for a file Linux does not open with `seq_open`, whose
+    /// `lseek` is `generic_file_llseek`.
+    pub(crate) fn not_seq_opened(self) -> Self {
+        Self {
+            seq_opened: false,
+            ..self
         }
     }
     /// The same system-wide file, of size `size` ([`SystemEntry::stat`]).
@@ -2285,12 +2313,29 @@ impl FileHandle for GeneratedFile {
     fn write(&self, _: &[u8]) -> Result<usize, Errno> {
         Err(self.write_error.ok_or(Errno::EBADF)?)
     }
+    /// Through its position (`ENODEV`), or nothing from where no `lseek`
+    /// goes.
+    fn read_at(&self, offset: u64, _: &mut [u8]) -> Result<usize, Errno> {
+        if !self.seq_opened && offset > crate::seq::PROC_LARGEST {
+            return Ok(0);
+        }
+        Err(Errno::ENODEV)
+    }
+    /// As Linux's `seq_lseek`, from the start or the current position,
+    /// never the end, which it does not know; one not opened with
+    /// `seq_open` goes as a file of size 0 does
+    /// ([`crate::seq::empty_file_seek`]).
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.seq_opened {
+            let (from, largest) = (*position as u64, crate::seq::PROC_LARGEST);
+            let target = crate::seq::empty_file_seek(from, (offset, whence), largest)?;
+            *position = usize::try_from(target).map_err(|_| Errno::EINVAL)?;
+            return Ok(target);
+        }
         let base = match whence {
             0 => 0,
             1 => *position as i64,
-            2 => self.content.len() as i64,
             _ => return Err(Errno::EINVAL),
         };
         let target = base

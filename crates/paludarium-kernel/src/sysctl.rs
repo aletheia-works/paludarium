@@ -1839,22 +1839,18 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
             });
             Ok(consumed)
         }
-        // `proc_ipc_sem_dointvec`: the values before a bad one stay, and
-        // `semmni` goes back unless it ends in its bounds (`ERANGE`,
-        // `sem_check_semmni`).
+        // `proc_ipc_sem_dointvec`: a bad value sets none of them; a
+        // `semmni` out of its bounds goes back, the other three set
+        // (`ERANGE`, `sem_check_semmni`).
         Kernel::Sem => ipc.sem.with_limits(|limits| {
             let semmni = limits.0[3];
-            let written = parse_ints(buf, &mut limits.0).and_then(|consumed| {
-                if (0..=IPCMNI as i32).contains(&limits.0[3]) {
-                    Ok(consumed)
-                } else {
-                    Err(Errno::ERANGE)
-                }
-            });
-            if written.is_err() {
+            let consumed = parse_ints(buf, &mut limits.0)?;
+            if (0..=IPCMNI as i32).contains(&limits.0[3]) {
+                Ok(consumed)
+            } else {
                 limits.0[3] = semmni;
+                Err(Errno::ERANGE)
             }
-            written
         }),
         Kernel::PerfCpuTimeMaxPercent
         | Kernel::PerfEventMaxSampleRate
@@ -2084,10 +2080,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         return bitmap_line(&mask);
     }
     if let Some(value) = icmp_value(network, file) {
-        return match file {
-            Net::IcmpRatelimit(_) => ms_line(value),
-            _ => line(value),
-        };
+        return line(value);
     }
     let addresses = network.addresses();
     let policy = |v6| {
@@ -2152,18 +2145,6 @@ fn bitmap_line(mask: &[u64; 4]) -> Vec<u8> {
         bit += 1;
     }
     format!("{}\n", runs.join(",")).into_bytes()
-}
-
-/// The line of a time in milliseconds kept as ticks, of a kernel of 1000
-/// a second (`proc_dointvec_ms_jiffies`): a negative one is shown as its
-/// 32 low bits taken as unsigned and negated in 64 bits
-/// (`jiffies_to_msecs` gives an `unsigned int`).
-fn ms_line(value: i32) -> Vec<u8> {
-    if value >= 0 {
-        return line(value);
-    }
-    let shown = 0u64.wrapping_sub(u64::from(value.cast_unsigned()));
-    format!("-{shown}\n").into_bytes()
 }
 
 /// What a file of `/proc/sys/net` of `network`, of an `int`, shows: 0 for a
@@ -2487,8 +2468,10 @@ impl NetFile {
     /// - IPv4's `forwarding` (`devinet_sysctl_forward`) is `EPERM` without
     ///   `CAP_NET_ADMIN`, then takes an `int` as `proc_dointvec` does.
     /// - `fib_multipath_hash_seed` (`proc_fib_multipath_hash_seed`) takes
-    ///   an unsigned `int`, and the rest with it, as
-    ///   `proc_douintvec_minmax` does ([`parse_uint`]); so do
+    ///   an unsigned `int` as Linux master's `proc_douintvec_minmax`
+    ///   does ([`parse_unsigned`]), which returns the bytes it read and
+    ///   moves the file past them (since its b96b5c6708ea; 7.0's took the
+    ///   rest too and left the file where it was); so do
     ///   `fib_multipath_hash_policy` (0 to 3, `proc_dou8vec_minmax`) and
     ///   `fib_multipath_hash_fields` (1 to 0xfff), and
     ///   `fib_multipath_use_neigh` (0 or 1, `proc_dou8vec_minmax`), and
@@ -2515,14 +2498,12 @@ impl NetFile {
         };
         match self.file {
             Net::HashSeed => {
-                // `do_proc_douintvec_w` moves the file on only past the
-                // start, where it sets nothing.
                 if *position != 0 {
                     return advance(position, buf.len());
                 }
-                let seed = parse_uint(buf)?;
+                let (seed, taken) = parse_unsigned(buf)?;
                 self.network.addresses().multipath_seed.user = seed;
-                Ok(buf.len())
+                advance(position, taken)
             }
             // `proc_dou8vec_minmax` of 0 to 3, `proc_douintvec_minmax` of 1
             // to `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`: as the seed, and
@@ -2531,7 +2512,7 @@ impl NetFile {
                 if *position != 0 {
                     return advance(position, buf.len());
                 }
-                let value = parse_uint(buf)?;
+                let (value, taken) = parse_unsigned(buf)?;
                 let mut addresses = self.network.addresses();
                 let policy = if v6 {
                     &mut addresses.multipath6
@@ -2548,47 +2529,50 @@ impl NetFile {
                 } else {
                     return Err(Errno::EINVAL);
                 }
-                Ok(buf.len())
+                advance(position, taken)
             }
             Net::UseNeigh => {
                 if *position != 0 {
                     return advance(position, buf.len());
                 }
-                let value = parse_uint(buf)?;
+                let (value, taken) = parse_unsigned(buf)?;
                 if value > 1 {
                     return Err(Errno::EINVAL);
                 }
                 self.network.addresses().use_neigh4 = value == 1;
-                Ok(buf.len())
+                advance(position, taken)
             }
             Net::AutoFlowlabels => {
                 if *position != 0 {
                     return advance(position, buf.len());
                 }
-                let value = u8::try_from(parse_uint(buf)?)
+                let (value, taken) = parse_unsigned(buf)?;
+                let value = u8::try_from(value)
                     .ok()
                     .filter(|value| *value <= 3)
                     .ok_or(Errno::EINVAL)?;
                 self.network.addresses().auto_flowlabels6 = value;
-                Ok(buf.len())
+                advance(position, taken)
             }
             // `proc_dou8vec_minmax`, 1 to 255.
             Net::DefaultTtl => {
                 if *position != 0 {
                     return advance(position, buf.len());
                 }
-                let value = u8::try_from(parse_uint(buf)?)
+                let (value, taken) = parse_unsigned(buf)?;
+                let value = u8::try_from(value)
                     .ok()
                     .filter(|value| *value >= 1)
                     .ok_or(Errno::EINVAL)?;
                 self.network.addresses().default_ttl4 = value;
-                Ok(buf.len())
+                advance(position, taken)
             }
             // `proc_dointvec_ms_jiffies` (`icmp_ratelimit`), `proc_dointvec`
             // (`icmp_ratemask`) and `proc_dointvec_minmax` of 0 or more (the
             // rest); past the start, nothing is set.
             Net::IcmpRatelimit(v6) => {
-                let (value, taken) = match self.icmp_parsed(buf, *position, parse_ms) {
+                let (value, taken) = match self.icmp_parsed(buf, *position, |buf| parse(buf, None))
+                {
                     Ok(Some(parsed)) => parsed,
                     Ok(None) => return advance(position, buf.len()),
                     Err(error) => return Err(error),
@@ -3095,20 +3079,13 @@ impl FileHandle for SettingFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// `default_llseek`, whose end is the size of 0 a sysctl reports.
+    /// `default_llseek`, whose end is the size of 0 a sysctl reports
+    /// ([`crate::seq::empty_file_seek`]).
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
         let mut position = self.position();
-        let base = match whence {
-            0 | 2 => 0,
-            1 => *position as i64,
-            _ => return Err(Errno::EINVAL),
-        };
-        let target = base
-            .checked_add(offset)
-            .filter(|&t| t >= 0)
-            .ok_or(Errno::EINVAL)?;
-        *position = target as u64;
-        Ok(target as u64)
+        let anywhere = i64::MAX.unsigned_abs();
+        *position = crate::seq::empty_file_seek(*position, (offset, whence), anywhere)?;
+        Ok(*position)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.stat)
@@ -3268,34 +3245,7 @@ fn parse_bitmap(buf: &[u8]) -> Result<([u64; 4], usize), Errno> {
     Ok((bits, at))
 }
 
-/// A time in milliseconds written to a sysctl kept as ticks, of a kernel
-/// of 1000 a second (`proc_dointvec_ms_jiffies`): as [`parse`], but its
-/// magnitude cut to 32 bits (`msecs_to_jiffies` takes an `unsigned int`),
-/// and `EINVAL` where that is past `INT_MAX`, for which the ticks would be
-/// too many (`MAX_JIFFY_OFFSET`).
-fn parse_ms(buf: &[u8]) -> Result<(i32, usize), Errno> {
-    let (negative, value, consumed) = scan(buf)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "msecs_to_jiffies takes 32 bits"
-    )]
-    let ms = value as u32;
-    let ms = i32::try_from(ms).map_err(|_| Errno::EINVAL)?;
-    Ok((if negative { -ms } else { ms }, consumed))
-}
-
-/// One `unsigned int` written to a sysctl, as Linux's
-/// `do_proc_douintvec_w` reads it ([`scan`]), whatever comes after it:
-/// `EINVAL` as [`scan`] gives it, for a negative one and for one an
-/// `unsigned int` cannot hold.
-fn parse_uint(buf: &[u8]) -> Result<u32, Errno> {
-    match scan(buf)? {
-        (false, value, _) => u32::try_from(value).map_err(|_| Errno::EINVAL),
-        (true, ..) => Err(Errno::EINVAL),
-    }
-}
-
-/// One `unsigned int` written to a sysctl, as Linux's `do_proc_douintvec_w`
+/// One `unsigned int` written to a sysctl, as Linux's `proc_douintvec_conv`
 /// reads it ([`scan`]): the value and the bytes taken. `EINVAL` as [`scan`]
 /// gives it, for a negative one and for one an `unsigned int` cannot hold.
 fn parse_unsigned(buf: &[u8]) -> Result<(u32, usize), Errno> {
@@ -3308,22 +3258,29 @@ fn parse_unsigned(buf: &[u8]) -> Result<(u32, usize), Errno> {
 }
 
 /// The `int`s of a vector written to a sysctl, as Linux's
-/// `__do_proc_dointvec` reads them into `values`: each as [`parse`] reads
-/// one, until the end or the last of `values`. A bad one ends it with
-/// `EINVAL`, the ones before it kept; none at all is `EINVAL` too. The
-/// bytes taken, the spaces after the last one too.
+/// `proc_dointvec` reads them into `values`: each as [`parse`] reads one,
+/// until the end or the last of `values`. A bad one is `EINVAL`, and none
+/// at all is too; `values` then stay as they were, also those before the
+/// bad one, as master sets a vector only once it is read (since its
+/// 242bac52294e; 7.0 set each as it read it). The bytes taken, the spaces
+/// after the last one too.
 fn parse_ints(buf: &[u8], values: &mut [i32]) -> Result<usize, Errno> {
     let buf = &buf[..buf.len().min(4095)];
     let mut at = 0;
-    for (n, value) in values.iter_mut().enumerate() {
+    let mut read = Vec::with_capacity(values.len());
+    while read.len() < values.len() {
         at += buf[at..].iter().take_while(|&&b| space(b)).count();
         if at == buf.len() {
-            return if n == 0 { Err(Errno::EINVAL) } else { Ok(at) };
+            break;
         }
         let (parsed, consumed) = parse(&buf[at..], None)?;
-        *value = parsed;
+        read.push(parsed);
         at += consumed;
     }
+    if read.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    values[..read.len()].copy_from_slice(&read);
     Ok(at)
 }
 
@@ -3720,21 +3677,25 @@ mod tests {
         assert_eq!(read(Net::IcmpRatemask), "6168\n");
         assert_eq!(read(Net::IcmpPerSecond), "1000\n");
         assert_eq!(read(Net::IcmpBurst), "50\n");
-        // Milliseconds as ticks: the magnitude's 32 low bits, `EINVAL` past
-        // `INT_MAX`; a negative one reads back as an unsigned word.
+        // Milliseconds as the ticks of a kernel of 1000 a second: any `int`,
+        // read back as it was written, as in master; 7.0 cut the magnitude
+        // to 32 bits (afdf35cfae0d) and showed a negative one as an unsigned
+        // word (e955f14fa846): not compared with the CI's kernel.
         assert_eq!(write(v4, b"250\n", 0), Ok(4));
         assert_eq!(read(v4), "250\n");
         assert_eq!(read(v6), "100\n");
-        assert_eq!(write(v6, b"4294967297", 0), Ok(10));
+        assert_eq!(write(v6, b"1", 0), Ok(1));
         assert_eq!(read(v6), "1\n");
-        for bad in [&b"2147483648"[..], b"-2147483648", b"x", b""] {
+        for bad in [&b"2147483648"[..], b"-2147483649", b"4294967297", b"x", b""] {
             assert_eq!(write(v4, bad, 0), Err(Errno::EINVAL), "{bad:?}");
         }
+        assert_eq!(write(v4, b"-2147483648", 0), Ok(11));
+        assert_eq!(read(v4), "-2147483648\n");
         assert_eq!(write(v4, b"-5", 0), Ok(2));
-        assert_eq!(read(v4), "-18446744069414584325\n");
+        assert_eq!(read(v4), "-5\n");
         // Past the start, nothing is set.
         assert_eq!(write(v4, b"7", 1), Ok(1));
-        assert_eq!(read(v4), "-18446744069414584325\n");
+        assert_eq!(read(v4), "-5\n");
         // The mask takes any `int`, the rate and burst 0 or more.
         assert_eq!(write(Net::IcmpRatemask, b"-1", 0), Ok(2));
         assert_eq!(read(Net::IcmpRatemask), "-1\n");
@@ -3822,6 +3783,47 @@ mod tests {
         );
         network.devices().add(va, true);
         assert_eq!(read(Net::HopLimit(Target::Device(1000))), "44\n");
+    }
+
+    /// Linux master's `proc_vec` returns the bytes an unsigned `int` took
+    /// and moves the file past them, so a second write at once sets nothing;
+    /// 7.0 took the whole write and left the file at its start
+    /// (b96b5c6708ea): not compared with the CI's kernel.
+    #[test]
+    fn an_unsigned_int_takes_what_it_reads_and_moves_the_file() {
+        let network = Arc::new(crate::inet::Network::isolated(crate::users::first()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        for file in [
+            Net::HashSeed,
+            Net::HashPolicy(false),
+            Net::HashPolicy(true),
+            Net::HashFields(false),
+            Net::HashFields(true),
+            Net::UseNeigh,
+            Net::AutoFlowlabels,
+            Net::DefaultTtl,
+        ] {
+            let net = NetFile {
+                file,
+                network: Arc::clone(&network),
+                host: Arc::clone(&host),
+            };
+            let read = || String::from_utf8(net_line(&network, file)).unwrap();
+            let mut position = 0;
+            assert_eq!(net.take(b"1 x", &mut position, false), Ok(2), "{file:?}");
+            assert_eq!((position, read()), (2, "1\n".to_owned()), "{file:?}");
+            assert_eq!(net.take(b"x 2", &mut position, false), Ok(3), "{file:?}");
+            assert_eq!((position, read()), (5, "1\n".to_owned()), "{file:?}");
+            // A bad one moves nothing.
+            position = 0;
+            assert_eq!(
+                net.take(b"1x", &mut position, false),
+                Err(Errno::EINVAL),
+                "{file:?}"
+            );
+            assert_eq!(position, 0, "{file:?}");
+        }
     }
 
     #[test]
@@ -3962,7 +3964,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vector_takes_the_ints_given_and_keeps_those_before_a_bad_one() {
+    fn a_vector_takes_the_ints_given_and_none_with_a_bad_one() {
         let mut values = [1, 2, 3, 4];
         assert_eq!(parse_ints(b"10\t20\t5\t3\n", &mut values), Ok(10));
         assert_eq!(values, [10, 20, 5, 3]);
@@ -3971,8 +3973,12 @@ mod tests {
         // Past the last value the rest is not taken.
         assert_eq!(parse_ints(b"11 22 33 1 99", &mut values), Ok(11));
         assert_eq!(values, [11, 22, 33, 1]);
-        assert_eq!(parse_ints(b"8 9 x", &mut values), Err(Errno::EINVAL));
-        assert_eq!(values, [8, 9, 33, 1]);
+        // Linux master sets none of them, where 7.0 set those before the
+        // bad one (242bac52294e): not compared with the CI's kernel.
+        for bad in [&b"8 9 x"[..], b"8 9 2147483648", b"8 9 10 1x"] {
+            assert_eq!(parse_ints(bad, &mut values), Err(Errno::EINVAL));
+            assert_eq!(values, [11, 22, 33, 1], "{bad:?}");
+        }
         assert_eq!(parse_ints(b"-1", &mut values), Ok(2));
         assert_eq!(values[0], -1);
         for none in [&b""[..], b" \n"] {

@@ -41,10 +41,22 @@ pub(crate) fn trimmed(raw: &[u8]) -> &[u8] {
 }
 /// Whether the last name of `raw` is a name (`LAST_NORM`), not `.`, `..`
 /// or a root.
-fn last_is_name(raw: &[u8]) -> bool {
+pub(crate) fn last_is_name(raw: &[u8]) -> bool {
     let raw = trimmed(raw);
     let name = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
     !name.is_empty() && name != b"." && name != b".."
+}
+/// Whether `raw` ends in a slash after a name.
+fn slash_after_name(raw: &[u8]) -> bool {
+    raw.last() == Some(&b'/') && last_is_name(raw)
+}
+/// `raw` without the slashes it ends in, which would have a walk follow
+/// the last name; a root stays one.
+fn last_itself(raw: &[u8]) -> &[u8] {
+    match trimmed(raw) {
+        [] => raw,
+        name => name,
+    }
 }
 /// The directory the last name of `raw` is in, from `dir`.
 fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
@@ -736,12 +748,7 @@ pub(crate) fn create(
     directory: bool,
 ) -> Result<Option<FileStat>, Errno> {
     // The last name is not followed with a trailing slash either.
-    let last = if trimmed(raw).is_empty() {
-        raw
-    } else {
-        trimmed(raw)
-    };
-    let found = search(files, creds, dir, last, false)?;
+    let found = search(files, creds, dir, last_itself(raw), false)?;
     new_name(files, dir, raw, directory)?;
     if found.file.is_none() {
         want_write_new(files, dir, raw, directory)?;
@@ -769,20 +776,110 @@ pub(crate) fn own(
         crate::inotify::unnoticed(|| files.fs().set_owner(path, follow, Some(creds.fsuid), group));
 }
 
-/// `unlink` and `rmdir`: a directory on a mount that is not read-only
-/// (`EROFS`, before the name is looked up), then [`may_delete`] on a file
-/// that is there.
+/// `unlink` and `rmdir` (`directory`): a directory on a mount that is not
+/// read-only (`EROFS`, before the name is looked up), the name, which is
+/// not followed, with a trailing slash either, then [`may_delete`] on a
+/// file that is there. What `unlink` says of a name with a slash comes
+/// before that (`filename_unlinkat`).
 pub(crate) fn delete(
     files: &Files,
     creds: &Credentials,
     dir: u64,
     raw: &[u8],
+    directory: bool,
 ) -> Result<(), Errno> {
-    let found = search(files, creds, dir, raw, false)?;
+    let found = search(files, creds, dir, last_itself(raw), false)?;
     want_write_parent(files, dir, raw)?;
+    if !directory && slash_after_name(raw) {
+        let path = files.path(dir, trimmed(raw).to_vec())?;
+        let stat = files.fs().metadata(&path, false)?;
+        return Err(if stat.mode & TYPE == DIRECTORY {
+            Errno::EISDIR
+        } else {
+            Errno::ENOTDIR
+        });
+    }
     match (found.parent, found.file) {
         (Some(parent), Some(file)) => may_delete(creds, &parent, &file),
         _ => Ok(()),
+    }
+}
+
+/// The names of a `rename` whose directories are there, as
+/// `filename_renameat2` looks them up in those directories.
+struct Renamed {
+    /// Each name's directory, as a walk to it ends, and its own path.
+    old: (Vec<u8>, Vec<u8>),
+    new: (Vec<u8>, Vec<u8>),
+    /// Which end in a slash.
+    slash: (bool, bool),
+}
+
+impl Renamed {
+    /// Both names, or `EXDEV` with their directories on two mounts, bind
+    /// mounts of the same files too. None where a directory is not there or
+    /// a last name is no name, which the call finds.
+    fn of(files: &Files, old: (u64, &[u8]), new: (u64, &[u8])) -> Result<Option<Self>, Errno> {
+        let place = |(dir, raw): (u64, &[u8])| -> Option<(Vec<u8>, Vec<u8>)> {
+            let parent = crate::files::looked_up_at(files, &directory_of(files, dir, raw)?)?;
+            let stat = files.fs().metadata(&parent, true).ok()?;
+            if !last_is_name(raw) || stat.mode & TYPE != DIRECTORY {
+                return None;
+            }
+            let name = trimmed(raw).rsplit(|&b| b == b'/').next()?;
+            let path = [trimmed(&parent), name].join(&b'/');
+            Some((parent, path))
+        };
+        let (Some(from), Some(to)) = (place(old), place(new)) else {
+            return Ok(None);
+        };
+        if files.fs().mount_id(&from.0) != files.fs().mount_id(&to.0) {
+            return Err(Errno(18)); // EXDEV
+        }
+        Ok(Some(Self {
+            old: from,
+            new: to,
+            slash: (slash_after_name(old.1), slash_after_name(new.1)),
+        }))
+    }
+    /// What the lookups and a trailing slash say, before any permission to
+    /// change the directories: the old name not there (`ENOENT`), the new
+    /// one there or not as the flags refuse it, one of them a directory the
+    /// other is in (`EINVAL`, `ENOTEMPTY`), and a slash after a name that
+    /// is no directory (`ENOTDIR`).
+    fn check(&self, files: &Files, flags: u32) -> Result<(), Errno> {
+        const NOREPLACE: u32 = 1;
+        const EXCHANGE: u32 = 2;
+        let directory = |stat: &FileStat| stat.mode & TYPE == DIRECTORY;
+        let within = |dir: &[u8], of: &[u8]| {
+            dir.strip_prefix(of)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        };
+        let old = files.fs().metadata(&self.old.1, false)?;
+        let new = match files.fs().metadata(&self.new.1, false) {
+            Ok(stat) => Some(stat),
+            Err(Errno::ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let exchange = flags & EXCHANGE != 0;
+        match &new {
+            Some(_) if flags & NOREPLACE != 0 => return Err(Errno::EEXIST),
+            None if exchange => return Err(Errno::ENOENT),
+            _ => {}
+        }
+        if directory(&old) && within(&self.new.0, &self.old.1) {
+            return Err(Errno::EINVAL);
+        }
+        if new.as_ref().is_some_and(directory) && within(&self.old.0, &self.new.1) {
+            return Err(if exchange { Errno::EINVAL } else { Errno(39) }); // ENOTEMPTY
+        }
+        if exchange && self.slash.1 && !new.as_ref().is_some_and(directory) {
+            return Err(Errno::ENOTDIR);
+        }
+        if !directory(&old) && (self.slash.0 || !exchange && self.slash.1) {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(())
     }
 }
 
@@ -800,8 +897,9 @@ pub(crate) fn rename(
     flags: u32,
     devices: impl Fn() -> bool,
 ) -> Result<(), Errno> {
-    let from = search(files, creds, old.0, old.1, false)?;
-    let to = search(files, creds, new.0, new.1, false)?;
+    let from = search(files, creds, old.0, last_itself(old.1), false)?;
+    let to = search(files, creds, new.0, last_itself(new.1), false)?;
+    let names = Renamed::of(files, old, new)?;
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.
     if files.fs().any_read_only()
@@ -815,6 +913,9 @@ pub(crate) fn rename(
         && files.fs().mount_id(&a) == files.fs().mount_id(&b)
     {
         want_write_parent(files, old.0, old.1)?;
+    }
+    if let Some(names) = names {
+        names.check(files, flags)?;
     }
     let (Some(old_parent), Some(source), Some(new_parent)) = (from.parent, from.file, to.parent)
     else {

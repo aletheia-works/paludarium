@@ -468,8 +468,11 @@ kernel.
   a page or with unknown nonzero bytes past the first version `E2BIG`; an
   unknown flag or `RESOLVE_*` flag, a mode without `O_CREAT` or `O_TMPFILE`
   or with more than the permission bits, `O_CREAT | O_DIRECTORY`, and
-  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW` and
-  `O_CLOEXEC` are `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
+  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW`,
+  `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
+  opens regular files alone: another file is `EFTYPE`, before any permission
+  of it is asked and without waiting for a FIFO's other end, and with
+  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
   included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
@@ -478,6 +481,13 @@ kernel.
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
   and otherwise always finds the file, as if every name were cached.
+
+- `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
+  an empty path for the file the directory descriptor holds itself, any
+  kind of file and one held with `O_PATH` too, or for the working directory
+  (`AT_FDCWD`). It opens as that file's link in `/proc/self/fd` does, with
+  no `/proc` needed, and no `RESOLVE_*` flag refuses it. Without the flag an
+  empty path is `ENOENT`.
 
 - `close_range` closes the open descriptors from `first` to `last`, or with
   `CLOSE_RANGE_CLOEXEC` marks them close-on-exec. `CLOSE_RANGE_UNSHARE` first
@@ -1812,7 +1822,8 @@ kernel.
   permission whatever the access mode, empties a queue that was there and
   stamps its modification time (`handle_truncate`). Its link in `/proc/self/fd` reads
   `/dev/mqueue/<name>`. `unlink` removes a queue as `mq_unlink` does
-  (`rmdir` of one is `ENOTDIR`). A queue's path takes `chmod`, `chown`,
+  (`rmdir` of one is `ENOTDIR`, as is `unlink` or `rename` with a trailing
+  slash). A queue's path takes `chmod`, `chown`,
   `utimensat`, `utimes` and `truncate`, which change its file as its
   descriptor's calls do, with the same permission checks (`EPERM`,
   `EACCES`), except that a truncate of the path leaves the modification
@@ -5718,7 +5729,8 @@ kernel.
   end in hex (`7f00a000-7f00c000`), in address order, as Linux's
   `proc_map_files_readdir` names them; a thread's directory has none. A
   name is looked up only by a reader that may read the process (`EACCES`),
-  and only a mapping's whole range of a file is there (`ENOENT`): two hex
+  in a process that still has memory (a range is `ESRCH` in a zombie, as
+  Linux's `mm_access` finds none), and only a mapping's whole range of a file is there (`ENOENT`): two hex
   numbers, either of which may have no digits, with no leading zero but
   for a start of 0, as `dname_to_vma_addr` reads them. A link is 0400, and
   0600 for a file open for writing (shared anonymous memory's is), of size
@@ -5857,6 +5869,17 @@ kernel.
   is `ESRCH`. An `lseek` that fails so leaves the file at the start, as
   Linux's `seq_lseek` does.
 
+- `lseek` in `/proc` goes as Linux's does for each file. One made record by
+  record (`seq_lseek`: `status`, `maps`, `/proc/cpuinfo` and most others)
+  goes from the start or the current position only, and `SEEK_END`,
+  `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`. `cmdline`, `environ`, `auxv`,
+  `loginuid`, `sessionid`, `oom_adj`, `coredump_filter` and every directory
+  (`generic_file_llseek`) have an end of 0, as their size is, and neither
+  data nor a hole (`ENXIO`, from a negative offset too); the furthest
+  position is 2³¹ − 1, the `s_maxbytes` of Linux's `/proc`. `oom_score_adj`
+  and the files of `/proc/sys` (`default_llseek`) are the same with any
+  position up to `i64::MAX`.
+
 - `/proc/self/stat` has Linux's 52 fields after the name in parentheses:
   state `R` (the process is running, reading it; another process's as above), the parent, process group
   and session, the controlling terminal's device and foreground group (0
@@ -5986,9 +6009,10 @@ kernel.
   and `msgmnb` (`int`s from 0), and `sem`, its four `int`s `semmsl`,
   `semmns`, `semopm` and `semmni` read with tabs between them. A write to
   `sem` sets as many as it gives, as Linux's `proc_dointvec` reads a
-  vector: a bad one is `EINVAL` and leaves the ones before it set, and
-  `semmni` goes back to what it was unless it ends from 0 to 32768
-  (`ERANGE`, `proc_ipc_sem_dointvec`). Beside them are the machine's
+  vector: a bad one is `EINVAL` and sets none of them, as in master
+  (7.0's leaves the ones before it set), and a `semmni` not from 0 to 32768
+  goes back to what it was, the other three set (`ERANGE`,
+  `proc_ipc_sem_dointvec`). Beside them are the machine's
   `perf_cpu_time_max_percent`, `perf_event_max_sample_rate`,
   `perf_event_mlock_kb`, `perf_event_paranoid` and
   `unprivileged_bpf_disabled`, one each for the whole emulated machine and
@@ -6218,7 +6242,8 @@ kernel.
     does. While it is on, `lo` coming up takes no IPv6 and a new IPv6
     address is `EACCES` (`addrconf_add_dev`).
   - `fib_multipath_hash_seed` takes an unsigned `int` as
-    `proc_douintvec_minmax` does (the rest of the write taken with it), 0
+    master's `proc_douintvec_minmax` does (a write returns the bytes it
+    read and moves the file past them, so the next one sets nothing), 0
     for the machine's random seed, as a new namespace has it. So does
     `fib_multipath_hash_policy`, of 0 to 3 (`proc_dou8vec_minmax`), and
     `fib_multipath_hash_fields`, of 1 to 0xfff (`proc_douintvec_minmax`),
@@ -6268,9 +6293,8 @@ kernel.
     `0-1,3-127` (every error but packet too big), read and written as runs
     of bits (`proc_do_large_bitmap`: a write past the start adds to them).
     The two times are kept as the ticks of a kernel of 1000 a second
-    (`proc_dointvec_ms_jiffies`: the magnitude written cut to 32 bits,
-    `EINVAL` past `INT_MAX`, and a negative one read back as its low 32
-    bits negated in 64), and `icmp_msgs_per_sec` and `icmp_msgs_burst`
+    (`proc_dointvec_ms_jiffies`), so each takes any `int` and reads back as
+    written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
     take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
     kernel's, defaults; Linux master's are 10000 for both of the
     namespace's.
@@ -6374,7 +6398,7 @@ kernel.
     running as `/proc/<pid>/stat` shows them (`R`), the reader included;
     `procs_blocked 0`; and a `softirq` line of zeros.
 
-- `/proc/cpuinfo` is in the format of Linux 7.0's `show_cpuinfo`, with a
+- `/proc/cpuinfo` is in the format of Linux's `show_cpuinfo`, with a
   record for each CPU `sched_getaffinity` reports. It is made from the
   virtual CPU's `CPUID` as Linux makes it when it boots on such a CPU, never
   from the host's CPU.
@@ -9603,6 +9627,16 @@ one only with an `--allow-net`.
   missing), in memory and in a host directory mounted on Linux or macOS.
   `RENAME_WHITEOUT` needs `CAP_MKNOD` (`EPERM`), and then gives `EINVAL`, as
   on a Linux filesystem without whiteouts.
+- `unlink`, `rmdir` and `rename` (with their `*at` forms, and through
+  io_uring) never follow the last name, with a trailing slash either, as
+  Linux's `fs/namei.c` has them. With a slash, `unlink` is `EISDIR` for a
+  directory and `ENOTDIR` for anything else, a link to a directory too,
+  once the name is found and before the permission to write its directory;
+  `rmdir` asks that permission of the link's own directory first. `rename`
+  is `EXDEV` between two mounts, then looks both names up (`ENOENT`,
+  `EEXIST`), then refuses a directory the other name is in (`EINVAL`,
+  `ENOTEMPTY`) and a slash after either name of what is no directory
+  (`ENOTDIR`), all before any permission to write the directories.
 - A symbolic link outside `/dev` and `/proc` that leads into them, as
   `ln -s /dev/null f` makes, or a link to `/dev` on the way, leads to the
   file the kernel generates there: `stat`, `statx`, `access`, `open` and

@@ -119,6 +119,19 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **master と違う Linux 7.0 の `/proc`**：`oom_score_adj` と `/proc/sys` のファイルでは、負の
+  位置からの `SEEK_DATA` と `SEEK_HOLE` は `ENXIO` です（7a5783cfac71）。7.0 では、前者は
+  `EINVAL` で、後者は位置を 0 にします。メモリの残っていないプロセスの `map_files` で範囲の
+  名前を引くと `ESRCH` です（6650527444da）。7.0 では `ENOENT` です。`kernel.sem` に正しくない
+  値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
+  符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、
+  `fib_multipath_hash_policy`、`fib_multipath_hash_fields`、`fib_multipath_use_neigh`、
+  `auto_flowlabels`、`ip_default_ttl`）への書き込みは、読んだバイト数を返し、ファイルの位置を
+  その後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さをすべて返し、位置を動かしません。
+  `icmp_ratelimit` と IPv6 の `icmp/ratelimit` は、負の値を書いたとおりに読み返し（e955f14fa846）、`INT_MAX` を
+  超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
+  32 ビットに切ります。これらは単体テストで
+  確かめ、差分テストでは比べません。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
@@ -208,7 +221,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   カーネル自身のソケットはありません。
 - **仮想 CPU の `/proc/cpuinfo`**：`RDTSC` は動きますが、`CPUID` はタイムスタンプカウンタを
   示さないので、`bogomips` は 0.00 で、`cpu MHz` はありません。`CPUID` のリーフ 1 は CPU ごとの
-  ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux 7.0 がファミリー
+  ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux がファミリー
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
@@ -360,6 +373,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ブロックデバイスの `mknod` は `EPERM` です。paludarium には、それが表すデバイスがないから
   です。マウントしたホストのディレクトリに FIFO を作れるのは Linux のホストだけで、つながる
   のはゲストの中で開いたものだけです。同じノードを開いたホストのプログラムにはつながりません。
+- **`open` のフラグの、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
+  `O_EMPTYPATH`（空のパスは `ENOENT` のままで、`openat2` は `EINVAL`）と
+  `OPENAT2_REGULAR`（`EINVAL`）を知りません（31cf44efa6df、8b82cacad92e）。差分テストでは
+  なく単体テストで確かめています。
 - **`O_DIRECT` のアラインメント**：`O_DIRECT` で開いたファイルの読み書きも、ほかと同じように
   通ります。ext4 などのディスクのファイルシステムでは、Linux はブロックの大きさに揃っていない
   バッファー、オフセット、長さを拒みます（`EINVAL`）が、エミュレーターは拒みません。
@@ -1690,10 +1707,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `fib_multipath_use_neigh`、`auto_flowlabels` と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6` だけで、Linux にはもっとたくさんあります。
   最初の名前空間の値はホストのものではなく Linux の組み込みの値なので、新しい名前空間も
-  そこから始まります。`fib_multipath_hash_seed`、`fib_multipath_hash_policy`、
-  `fib_multipath_hash_fields`、`fib_multipath_use_neigh`、`auto_flowlabels` への書き込みは、Linux 7.0 から 7.2 と同じく
-  全部を取り、ファイルの位置を動かしません。master は読んだ分だけを取り、位置を進めます
-  （`proc_vec`）。netconf の通知は、ファイルのない
+  そこから始まります。netconf の通知は、ファイルのない
   設定（プロキシ ARP と NDP、マルチキャストとブロードキャストの転送、リンクの落ちた
   経路を無視する設定）を、Linux の組み込みの値と同じく 0 として伝えます。MTU が 1280
   より小さい veth の端にも `ipv6/conf/<デバイス>` のファイルがありますが、Linux では

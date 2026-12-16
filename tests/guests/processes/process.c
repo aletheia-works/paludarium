@@ -21129,6 +21129,63 @@ static int proc_timers_case(void) {
     syscall(SYS_timer_settime, (int)signalled, 0, &off, NULL);
     return 0;
 }
+/* The proc-seek case: where lseek takes the files and directories of /proc,
+   of size 0, by the llseek Linux gives each: seq_lseek knows no end,
+   generic_file_llseek and default_llseek go from an end of 0 and find
+   neither data nor a hole (ENXIO). A negative SEEK_DATA or SEEK_HOLE is left
+   out for default_llseek's files, as Linux master's answer (ENXIO) is not
+   7.0's: the kernel's unit tests have it. */
+static void proc_seek_show(const char *path, int flags, int negative) {
+    static const struct { long offset; int whence; } steps[] = {
+        {5, SEEK_SET}, {1, SEEK_CUR}, {-7, SEEK_CUR}, {0, SEEK_DATA}, {3, SEEK_DATA},
+        {0, SEEK_HOLE}, {3, SEEK_HOLE}, {-1, SEEK_DATA}, {-1, SEEK_HOLE}, {0, 5},
+        {-1, SEEK_END}, {-1, SEEK_SET}, {0, SEEK_CUR}, {3, SEEK_END}, {0, SEEK_CUR}, {0, SEEK_END},
+        {0x7fffffff, SEEK_SET}, {1, SEEK_CUR}, {0x80000000, SEEK_SET},
+    };
+    int fd = open(path, O_RDONLY | flags);
+    printf("%s:", path);
+    if (fd < 0) {
+        printf(" open=%d\n", errno);
+        return;
+    }
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        if (!negative && steps[i].offset == -1 && steps[i].whence > SEEK_END) continue;
+        long at = syscall(SYS_lseek, fd, steps[i].offset, steps[i].whence);
+        printf(" %ld", at < 0 ? -(long)errno : at);
+    }
+    char c;
+    long far = pread(fd, &c, 1, 0x80000000);
+    printf(" pread=%ld\n", far < 0 ? -(long)errno : far);
+    close(fd);
+}
+static int proc_seek_case(void) {
+    static const char *const files[] = {
+        "status", "stat", "statm", "maps", "comm", "limits", "mountinfo", "oom_score", "cgroup",
+        "uid_map", "timers", "fdinfo/1", "cmdline", "environ", "auxv", "oom_adj", "loginuid",
+        "sessionid", "coredump_filter",
+    };
+    static const char *const directories[] = {
+        "/proc", "/proc/self", "/proc/self/fd", "/proc/self/fdinfo", "/proc/self/task",
+        "/proc/self/ns", "/proc/self/net", "/proc/self/map_files", "/proc/sys", "/proc/sys/kernel",
+        "/proc/sysvipc",
+    };
+    static const char *const others[] = {
+        "/proc/cpuinfo", "/proc/meminfo", "/proc/version", "/proc/cmdline", "/proc/uptime",
+        "/proc/filesystems", "/proc/sysvipc/shm", "/proc/net/dev",
+    };
+    char path[64];
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "/proc/self/%s", files[i]);
+        proc_seek_show(path, 0, 1);
+    }
+    for (size_t i = 0; i < sizeof directories / sizeof *directories; i++)
+        proc_seek_show(directories[i], O_DIRECTORY, 1);
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) proc_seek_show(others[i], 0, 1);
+    proc_seek_show("/proc/self/oom_score_adj", 0, 0);
+    proc_seek_show("/proc/sys/fs/nr_open", 0, 0);
+    proc_seek_show("/proc/sys/kernel/ostype", 0, 0);
+    return 0;
+}
 /* The proc-map-files case: /proc/self/map_files has a link for each
    mapping of a file, shared anonymous memory's too, named by its start and
    end in hex with no leading zeros, as Linux's proc_map_files_readdir
@@ -24253,6 +24310,125 @@ static int unix_embryo_credentials_case(void) {
     return 0;
 }
 
+/* The trailing-slash case: unlink, rmdir and rename of a name with a slash
+   after it, which is never followed (filename_unlinkat, filename_rmdir,
+   filename_renameat2): a link to a file or a directory, a dangling one, a
+   file, a directory and a name that is not there, in a sticky directory, in
+   one only root may write and in one anyone may, as root and as nobody.
+   Everything is made again for each call. */
+static int slash_e(long r) { return r < 0 ? -errno : 0; }
+static void slash_owned(int made, const char *path, uid_t uid) {
+    if (made || lchown(path, uid, uid)) {
+        printf("make %s: errno=%d\n", path, errno);
+        fflush(stdout);
+        _exit(71);
+    }
+}
+static void slash_dir(const char *path, mode_t mode, uid_t uid) {
+    slash_owned(mkdir(path, 0700) || chmod(path, mode), path, uid);
+}
+static void slash_file(const char *path, uid_t uid) {
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    slash_owned(fd < 0 || close(fd), path, uid);
+}
+static void slash_remove(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        char below[512];
+        struct stat st;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        snprintf(below, sizeof below, "%s/%s", path, entry->d_name);
+        if (!lstat(below, &st) && S_ISDIR(st.st_mode))
+            slash_remove(below);
+        else
+            unlink(below);
+    }
+    closedir(dir);
+    rmdir(path);
+}
+static void slash_make(mode_t mode) {
+    const struct {
+        const char *target, *path;
+        uid_t uid;
+    } links[] = {{"../t/in", "x/tfile", 2000},     {"../t/d", "x/tdir", 2000}, {"../u/in", "x/ufile", 2000},
+                 {"../u/d", "x/udir", 2000},       {"gone", "x/none", 2000},   {"../t/d", "x/mine", 65534},
+                 {"../closed/in", "x/closed", 2000}};
+    slash_dir("t", 0755, 0);
+    slash_file("t/in", 0);
+    slash_dir("t/d", 0777, 0);
+    slash_dir("u", 0777, 0);
+    slash_file("u/in", 0);
+    slash_dir("u/d", 0777, 0);
+    slash_dir("closed", 0700, 0);
+    slash_file("closed/in", 0);
+    slash_dir("x", mode, 0);
+    for (int i = 0; i < 7; i++) slash_owned(symlink(links[i].target, links[i].path), links[i].path, links[i].uid);
+    slash_file("x/file", 2000);
+    slash_dir("x/dir", 0755, 2000);
+    slash_file("x/src", 65534);
+    slash_dir("x/srcdir", 0777, 65534);
+}
+static int slash_call(int call, const char *path) {
+    switch (call) {
+    case 0: return slash_e(unlink(path));
+    case 1: return slash_e(rmdir(path));
+    case 2: return slash_e(rename(path, "x/out"));
+    case 3: return slash_e(rename("x/src", path));
+    case 4: return slash_e(syscall(SYS_renameat2, AT_FDCWD, "x/src", AT_FDCWD, path, 1));
+    case 5: return slash_e(syscall(SYS_renameat2, AT_FDCWD, "x/src", AT_FDCWD, path, 2));
+    default: return slash_e(rename("x/srcdir", path));
+    }
+}
+static int trailing_slash_case(void) {
+    const char *names[] = {"tfile", "tdir", "ufile", "udir", "closed", "none", "mine", "file", "dir", "missing"};
+    const char *places[] = {"t", "u", "closed", "x"};
+    const mode_t modes[] = {01777, 0755, 0777};
+    char base[] = "/tmp/paludarium-trailing-slash-XXXXXX";
+    umask(0);
+    if (!mkdtemp(base) || chmod(base, 0755) || chdir(base)) return 70;
+    for (int row = 0; row < 60; row++) {
+        int nobody = row >= 30, gave[7], kept = 0;
+        mode_t mode = modes[row / 10 % 3];
+        char path[64];
+        snprintf(path, sizeof path, "x/%s/", names[row % 10]);
+        for (int call = 0; call < 7; call++) {
+            slash_make(mode);
+            fflush(stdout);
+            pid_t child = fork();
+            if (child == 0) {
+                if (nobody && (setgroups(0, NULL) || setgid(65534) || setuid(65534))) _exit(200);
+                _exit(-slash_call(call, path));
+            }
+            int status = -1;
+            waitpid(child, &status, 0);
+            gave[call] = WIFEXITED(status) ? -WEXITSTATUS(status) : 999;
+            /* What the links lead to stays, and nothing is made through one. */
+            kept += !access("t/in", F_OK) && !access("t/d", F_OK) && !access("u/in", F_OK) && !access("u/d", F_OK) &&
+                    !access("closed/in", F_OK) && access("x/gone", F_OK);
+            for (int i = 0; i < 4; i++) slash_remove(places[i]);
+        }
+        printf("%s %o %s unlink=%d rmdir=%d from=%d to=%d noreplace=%d exchange=%d dir-to=%d kept=%d\n",
+               nobody ? "nobody" : "root", (unsigned)mode, path, gave[0], gave[1], gave[2], gave[3], gave[4], gave[5],
+               gave[6], kept);
+    }
+    /* A directory the other name is in comes before the slash. */
+    slash_dir("d", 0755, 0);
+    slash_file("d/g", 0);
+    int holds = slash_e(rename("d/g", "d"));
+    int holds_slash = slash_e(rename("d/g", "d/"));
+    int into = slash_e(rename("d/", "d/below/"));
+    int moved = slash_e(rename("d/", "e//"));
+    int there = slash_e(access("e/g", F_OK));
+    printf("rename: into its parent=%d slash=%d below itself=%d directory=%d there=%d\n", holds, holds_slash, into, moved,
+           there);
+    slash_remove("e");
+    int gone = slash_e(chdir("/") || rmdir(base) ? -1 : 0);
+    printf("cleaned: %d\n", gone);
+    fflush(stdout);
+    return 0;
+}
+
 /* The generated-name-errors case: the calls that make, remove or rename
    a name in a directory of /proc or /dev, in Linux's order: the directory,
    the last name (`.`), the lookup (procfs finds nothing it does not have,
@@ -26753,6 +26929,19 @@ static void pom_fd_stat(const char *label, int fd) {
     }
     printf("%s stat addresses=%d\n", label, strcmp(fields[23], "1") && strcmp(fields[25], "0"));
 }
+/* Waits until the stat at `path`, of a child that has ended, shows wchan 1
+   (the task is not running). Linux wakes the parent's waitid (exit_notify)
+   before the child's last switch away (do_task_dead), so wchan may still be
+   0 when waitid returns. It gives up after about 5 seconds, and the stat is
+   then shown as it is. */
+static void pom_wait_off_cpu(const char *path) {
+    static char buffer[4096];
+    char *fields[64];
+    for (int i = 0; i < 5000; i++) {
+        if (proc_fields(path, buffer, sizeof buffer, fields, 64) > 32 && !strcmp(fields[32], "1")) return;
+        usleep(1000);
+    }
+}
 static int proc_other_maps_case(void) {
     /* What the child reads of itself, shared with this process, its
        pages touched before either reads. */
@@ -26873,6 +27062,7 @@ static int proc_other_maps_case(void) {
     waitid(P_PID, kid, &info, WEXITED | WNOWAIT);
     snprintf(path, sizeof path, "/proc/%d/maps", (int)kid);
     snprintf(path, sizeof path, "/proc/%d/stat", (int)kid);
+    pom_wait_off_cpu(path);
     pom_stat("zombie", path);
     int held = open(path, O_RDONLY);
     snprintf(path, sizeof path, "/proc/%d/maps", (int)kid);
@@ -37421,7 +37611,9 @@ static int ipc_sysctl_case(void) {
     printf("\n");
     ksys_all("after-bounds");
     printf("sem:");
-    const char *sems[] = {"10\t20\t5\t3\n", "4", "1 2 x", "7 8 9 40000", "11 22 33 1 99", " \n", "  6  7  "};
+    /* A bad value after good ones is left out: Linux 7.0 sets those before
+       it and master none (242bac52294e), which a unit test covers. */
+    const char *sems[] = {"10\t20\t5\t3\n", "4", "x 2", "7 8 9 40000", "11 22 33 1 99", " \n", "  6  7  "};
     for (unsigned i = 0; i < sizeof sems / sizeof *sems; i++) {
         printf(" [%u]=%ld", i, ksys_write("sem", sems[i]));
         ksys_show("sem");
@@ -54723,6 +54915,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "time-set")) return time_set_case();
     if (!strcmp(mode, "chroot")) return chroot_case(self);
     if (!strcmp(mode, "chroot-exec")) return chroot_exec_case();
+    if (!strcmp(mode, "trailing-slash")) return trailing_slash_case();
     if (!strcmp(mode, "mounts")) return mounts_case(self);
     if (!strcmp(mode, "mounts-exe")) return mt_exe_case();
     if (!strcmp(mode, "binds")) return binds_case();
@@ -54736,6 +54929,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setfl-checks")) return setfl_checks_case();
     if (!strcmp(mode, "pipe-packets")) return pipe_packets_case();
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
+    if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();

@@ -972,6 +972,7 @@ mod linux {
         processes_cpu_timer_others => ("cpu-timer-others", "process"),
         // Changes IDs as root.
         processes_credentials => ("credentials", "process", root),
+        processes_descriptor_links => ("descriptor-links", "descriptor-links", root),
         processes_dev_shm => ("dev-shm", "process"),
         processes_dev_tty_node => ("dev-tty-node", "process"),
         processes_dgram => ("dgram", "process"),

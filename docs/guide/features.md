@@ -5475,12 +5475,16 @@ kernel.
   procfs's, devpts's or (for the rest of `/dev`, a devtmpfs) tmpfs's type with a 4096 `f_bsize`, as Linux's
   `simple_statfs` does. A namespace's link in `/proc/<pid>/ns` leads to its
   nsfs file, which `statfs` and `fstatfs` give as nsfs's (`NSFS_MAGIC`).
-  A link in `/proc/self/fd` is procfs's, but a call
-  that follows it reaches the descriptor's file, as Linux's magic link does,
+  A link in a process's `fd` directory is procfs's, but a call that
+  follows it reaches the descriptor's file, as Linux's magic link does,
   whatever its access (an `O_PATH` descriptor's too): `stat`, `statfs`,
   `open`, `access`, `chmod` and `fchmodat`, `chown` and `fchownat`,
-  `utimensat`, `truncate`, `chdir`, the extended-attribute calls and
-  `execve`, where `fchmod`, `fchown`, `futimens` and `ftruncate` of an
+  `utimensat`, `truncate`, `linkat`, `name_to_handle_at`, `chdir`, the
+  extended-attribute calls and `execve`. It does so by each name of the
+  link: `/proc/self/fd/3`, `/proc/thread-self/fd/3`, `/dev/fd/3`, another
+  process's for a caller that may look at it (`EACCES`), and a symbolic
+  link that leads to one; `openat2` with `RESOLVE_NO_MAGICLINKS` refuses
+  them all (`ELOOP`). `fchmod`, `fchown`, `futimens` and `ftruncate` of an
   `O_PATH` descriptor are `EBADF`. A removed file, a memfd or a pipe is reached through the
   descriptor itself (`execve` of a memfd or a removed file runs it, and
   of a pipe is `EACCES`); a symbolic link an

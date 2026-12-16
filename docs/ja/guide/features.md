@@ -4618,12 +4618,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （ほかの `/dev` は devtmpfs なので）tmpfs の種類と 4096 の `f_bsize` を返します。
   `/proc/<pid>/ns` の名前空間のリンクは nsfs のファイルにつながり、`statfs` と `fstatfs` は
   それを nsfs のもの（`NSFS_MAGIC`）として返します。
-  `/proc/self/fd` のリンクは procfs のものですが、Linux のマジックリンクと同じく、
+  プロセスの `fd` にあるリンクは procfs のものですが、Linux のマジックリンクと同じく、
   それをたどる呼び出しはディスクリプタのファイルそのものに届きます。アクセスモードは
   問いません（`O_PATH` のディスクリプタも）。`stat`、`statfs`、`open`、`access`、
-  `chmod` と `fchmodat`、`chown` と `fchownat`、`utimensat`、`truncate`、`chdir`、
-  拡張属性の呼び出し、`execve` がそうです（`O_PATH` のディスクリプタへの `fchmod`、
-  `fchown`、`futimens`、`ftruncate` は `EBADF` です）。削除したファイル、memfd、パイプには
+  `chmod` と `fchmodat`、`chown` と `fchownat`、`utimensat`、`truncate`、`linkat`、
+  `name_to_handle_at`、`chdir`、拡張属性の呼び出し、`execve` がそうです。リンクをどの名前で
+  示しても同じです。`/proc/self/fd/3`、`/proc/thread-self/fd/3`、`/dev/fd/3`、ほかのプロセスの
+  もの（そのプロセスを見られない呼び出し元には `EACCES`）、それらにつながるシンボリックリンクの
+  どれでも届き、`openat2` の `RESOLVE_NO_MAGICLINKS` はどれも断ります（`ELOOP`）。
+  `O_PATH` のディスクリプタへの `fchmod`、`fchown`、`futimens`、`ftruncate` は `EBADF` です。
+  削除したファイル、memfd、パイプには
   ディスクリプタ自身を通して届きます（memfd と削除したファイルの `execve` はそれを
   動かし、パイプのものは `EACCES` です）。
   `O_PATH | O_NOFOLLOW` のディスクリプタが持つシンボリックリンクはもうたどりません。

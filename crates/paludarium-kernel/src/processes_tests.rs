@@ -2279,6 +2279,78 @@ mod exec {
         }
     }
     #[test]
+    fn a_call_reaches_a_descriptors_file_by_each_name_of_its_link() {
+        let (mut k, mut t, m) = with_scripts(&[("/f", b"longer than three")]);
+        m.write(GuestAddr(DATA), b"/f\0").unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 33, [fd, 90, 0, 0, 0, 0]), 90);
+        let parent = k.process().pid;
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // Its own descriptor 90 is closed: the links are the parent's.
+        let names = [
+            format!("/proc/{parent}/fd/90"),
+            format!("/proc/{parent}/task/{parent}/fd/90"),
+            "/to".to_owned(),
+        ];
+        k.files.fs().symlink(names[0].as_bytes(), b"/to").unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 3, [90, 0, 0, 0, 0, 0]), 0);
+        for (i, name) in names.iter().enumerate() {
+            let at = |k: &Kernel| k.files.fs().metadata(b"/f", true).unwrap();
+            cm.write(GuestAddr(DATA + 0x100), &[name.as_bytes(), b"\0"].concat())
+                .unwrap();
+            let path = DATA + 0x100;
+            let i = i as u32;
+            // truncate, chmod, chown and utime.
+            let size = u64::from(9 - i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 76, [path, size, 0, 0, 0, 0]),
+                0
+            );
+            let mode = u64::from(0o600 + i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 90, [path, mode, 0, 0, 0, 0]),
+                0
+            );
+            let owner = u64::from(50 + i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 92, [path, owner, 7, 0, 0, 0]),
+                0
+            );
+            let times = [5u64, 6 + u64::from(i)].map(u64::to_le_bytes).concat();
+            cm.write(GuestAddr(DATA + 0x180), &times).unwrap();
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 132, [path, DATA + 0x180, 0, 0, 0, 0]),
+                0
+            );
+            let stat = at(&k);
+            assert_eq!(
+                (
+                    stat.size,
+                    stat.mode & 0o7777,
+                    stat.uid,
+                    stat.gid,
+                    stat.mtime_ns
+                ),
+                (
+                    size,
+                    0o600 + i,
+                    50 + i,
+                    7,
+                    i128::from(6 + i) * 1_000_000_000
+                ),
+                "{name}"
+            );
+            // openat2 with RESOLVE_NO_MAGICLINKS, and without.
+            for (resolve, refused) in [(2u64, true), (0, false)] {
+                let how = [0o10000000, 0, resolve].map(u64::to_le_bytes).concat();
+                cm.write(GuestAddr(DATA + 0x180), &how).unwrap();
+                let a = [-100i64 as u64, path, DATA + 0x180, 24, 0, 0];
+                let got = syscall(&mut c, &mut ct, &cm, 437, a);
+                assert_eq!(got == Errno(40).to_syscall_return(), refused, "{name}");
+            }
+        }
+    }
+    #[test]
     fn the_interpreters_set_id_bits_count_not_the_scripts() {
         let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/child\n")]);
         k.files

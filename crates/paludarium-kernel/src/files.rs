@@ -2347,6 +2347,8 @@ fn looked_up_linked(
 /// generated path it leads to, so that a call goes on there as it does
 /// for that path.
 fn linked_generated_path(c: &Context<'_>, p: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
+    // `/dev/fd/3` is `/proc/self/fd/3`, whether that link is followed or not.
+    let p = crate::devices::through_link(&p).unwrap_or(p);
     if Generated::of(&p).kernels() {
         return Ok(p);
     }
@@ -2359,15 +2361,14 @@ fn linked_generated_path(c: &Context<'_>, p: Vec<u8>, follow: bool) -> Result<Ve
         Err(e) => Err(e),
     }
 }
-/// The `stat` of the directory `chdir` or `chroot` goes to at `p`, its
-/// links followed: one in `/dev` or `/proc` the kernel's own.
-fn directory_stat(c: &Context<'_>, p: &[u8]) -> Result<FileStat, Errno> {
+/// The `stat` of the file at `p`, one in `/dev` or `/proc` the kernel's own.
+fn path_stat(c: &Context<'_>, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
     if Generated::of(p).kernels()
-        && let Some((stat, ..)) = generated_stat(c, p, true)?
+        && let Some((stat, ..)) = generated_stat(c, p, follow)?
     {
         return Ok(stat);
     }
-    c.files.fs().metadata(p, true)
+    c.files.fs().metadata(p, follow)
 }
 /// Where `p` leads through the links in `/dev` on its way (its last one
 /// only with `follow`), as `/dev/fd` leads to `/proc/self/fd`.
@@ -3486,6 +3487,10 @@ fn set_times_at(
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
     match reached(c, &p, follow)? {
         Some(Followed::Path { path, follow }) => {
+            let change = Change::Times { touch, set, mtime };
+            if let Some(changed) = change_generated(c, &path, follow, change) {
+                return changed;
+            }
             let stat = c.files.fs().metadata(&path, follow)?;
             crate::permissions::want_write(c.files, &path, follow)?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
@@ -4081,6 +4086,9 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
     let creds = &c.process.credentials;
     match target {
         Followed::Path { path, follow } => {
+            if let Some(changed) = change_generated(c, &path, follow, Change::Mode(mode)) {
+                return changed;
+            }
             let stat = c.files.fs().metadata(&path, follow)?;
             crate::permissions::want_write(c.files, &path, follow)?;
             if stat.mode & 0o170000 == 0o120000 {
@@ -6842,7 +6850,7 @@ pub(crate) fn named(
 ) -> Result<(FileStat, u64, u64), Errno> {
     Ok(match followed(c, p, follow)? {
         Some(Followed::Path { path, follow }) => (
-            c.files.fs().metadata(&path, follow)?,
+            path_stat(c, &path, follow)?,
             watched_device(c, &path, follow),
             path_kind(c, &path, follow),
         ),
@@ -6900,11 +6908,7 @@ fn path_statfs(c: &Context<'_>, p: &[u8]) -> Result<paludarium_host::FsStats, Er
     Ok(if in_proc(p) {
         // A link in `fd` leads to its descriptor's file; one for a
         // descriptor not open is not there (`ENOENT`).
-        if let Some(crate::proc::OwnEntry::Descriptor(n)) = own_entry(c, p) {
-            let d = c
-                .files
-                .descriptor(u64::from(n))
-                .map_err(|_| Errno::ENOENT)?;
+        if let Some(d) = linked_descriptor(c, p)? {
             descriptor_statfs(c, &d)?
         } else {
             match generated_stat(c, p, true)? {
@@ -7932,6 +7936,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     // file, which the call opens for writing again, as
                     // does a queue's path in `/dev/mqueue`.
                     Some(Followed::Path { path, follow }) => {
+                        if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
+                            return changed;
+                        }
                         let stat = c.files.fs().metadata(&path, follow)?;
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
                             crate::permissions::want_write(c.files, &path, follow)
@@ -8065,8 +8072,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             // A symbolic link an `O_PATH | O_NOFOLLOW` descriptor
                             // holds is not followed again: it is no directory.
                             Some(Followed::Path { path, follow }) => {
-                                if c.files.fs().metadata(&path, follow)?.mode & 0o170000 != 0o040000
-                                {
+                                if path_stat(c, &path, follow)?.mode & 0o170000 != 0o040000 {
                                     return Err(Errno::ENOTDIR);
                                 }
                                 path
@@ -8105,7 +8111,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         .unwrap_or(d.path),
                 }
             };
-            let stat = directory_stat(c, &p)?;
+            let stat = path_stat(c, &p, true)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -8144,7 +8150,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let p = looked_up_linked(c, (-100i32) as u64, a[0], true)?.0;
             let p = match followed(c, &p, true)? {
                 Some(Followed::Path { path, follow }) => {
-                    if c.files.fs().metadata(&path, follow)?.mode & 0o170000 != 0o040000 {
+                    if path_stat(c, &path, follow)?.mode & 0o170000 != 0o040000 {
                         return Err(Errno::ENOTDIR);
                     }
                     path
@@ -8155,7 +8161,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 Some(Followed::File(d)) => d.path,
                 None => p,
             };
-            let stat = directory_stat(c, &p)?;
+            let stat = path_stat(c, &p, true)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -8528,15 +8534,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let stats = path_statfs(c, &p)?;
             // A link in `/proc/self/fd` leads to its descriptor's file, on
             // that file's mount.
-            let flags = match own_entry(c, &p) {
-                Some(crate::proc::OwnEntry::Descriptor(n)) => {
-                    let d = c
-                        .files
-                        .descriptor(u64::from(n))
-                        .map_err(|_| Errno::ENOENT)?;
-                    descriptor_statfs_flags(c, &d, &stats)
-                }
-                _ => mount_statfs_flags(c, &stats, &p),
+            let flags = match linked_descriptor(c, &p)? {
+                Some(d) => descriptor_statfs_flags(c, &d, &stats),
+                None => mount_statfs_flags(c, &stats, &p),
             };
             write_statfs(c, a[1], stats, watched_device(c, &p, true), flags)
         }
@@ -10394,18 +10394,15 @@ fn resolve_scoped(
         ) || task_path(c, &candidate).is_some_and(|path| {
             matches!(
                 path.entry,
-                crate::proc::TaskEntry::Exe
+                crate::proc::TaskEntry::Descriptor(_)
+                    | crate::proc::TaskEntry::Exe
                     | crate::proc::TaskEntry::Cwd
                     | crate::proc::TaskEntry::Root
             )
         });
         if magic {
             // The link of a descriptor that is not open is not there.
-            if let Some(crate::proc::OwnEntry::Descriptor(n)) = own_entry(c, &candidate) {
-                c.files
-                    .descriptor(u64::from(n))
-                    .map_err(|_| Errno::ENOENT)?;
-            }
+            linked_descriptor(c, &candidate)?;
             if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
                 return Err(Errno(40)); // ELOOP
             }
@@ -11687,59 +11684,41 @@ pub(crate) enum Followed {
     /// which the call reaches through the descriptor's own file.
     File(Descriptor),
 }
-/// What a call that follows path `p` (with `follow`) reaches, when `p` is a
-/// link in the `fd` directory of process `pid`: `None` for any other path,
-/// or when the call does not follow, and `ENOENT` for a descriptor that is
-/// not open, whose link is not there, and for every one once the process's
-/// leader has ended (`leader_gone`), as that zombie leader's `fd` has none.
-pub(crate) fn through_descriptor(
-    files: &Files,
-    (pid, leader_gone): (u32, bool),
-    p: &[u8],
-    follow: bool,
-) -> Result<Option<Followed>, Errno> {
-    if !follow {
-        return Ok(None);
-    }
-    linked_descriptor(files, (pid, leader_gone), p)?
-        .map(|d| descriptor_followed(files, d))
-        .transpose()
-}
 /// The place the descriptor was opened through whose link `p` is, for a
 /// file the kernel generates that a mount showed.
 fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Vec<u8>>, Errno> {
     if !follow {
         return Ok(None);
     }
-    let found = linked_descriptor(c.files, (c.process.pid, own_leader_gone(c)), p)?;
-    Ok(found.and_then(|d| d.shown))
+    Ok(linked_descriptor(c, p)?.and_then(|d| d.shown))
 }
-/// The descriptor whose link in the caller's `/proc/<pid>/fd` `p` is.
-fn linked_descriptor(
-    files: &Files,
-    (pid, leader_gone): (u32, bool),
-    p: &[u8],
-) -> Result<Option<Descriptor>, Errno> {
+/// The descriptor whose link in a process's `fd` directory `p` is, the
+/// caller's or that of another it may look at: `None` for any other path,
+/// and `ENOENT` for a descriptor that is not open, whose link is not there,
+/// and for every one of a leader that has ended, as a zombie's `fd` has none.
+fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
     let p = match crate::devices::entry(&p) {
         Some(crate::devices::Entry::Link(target)) => target.to_vec(),
         _ => p,
     };
-    // The process by its number where the call's `/proc` shows it: none
-    // outside the PID namespace of a proc file system `mount` made.
-    let Some(own) = shown_number(pid).filter(|&n| n != 0) else {
-        return Ok(None);
-    };
-    let Some(crate::proc::OwnEntry::Descriptor(n)) = crate::proc::own_entry(&p, own) else {
-        return Ok(None);
-    };
-    if leader_gone {
-        return Err(Errno::ENOENT);
+    match own_entry(c, &p) {
+        Some(crate::proc::OwnEntry::Descriptor(n)) => {
+            let d = c.files.descriptor(u64::from(n));
+            return d.map(Some).map_err(|_| Errno::ENOENT);
+        }
+        Some(_) => return Ok(None),
+        None => {}
     }
-    files
-        .descriptor(u64::from(n))
-        .map(Some)
-        .map_err(|_| Errno::ENOENT)
+    let Some(task_path) = task_path(c, &p) else {
+        return Ok(None);
+    };
+    let crate::proc::TaskEntry::Descriptor(n) = task_path.entry else {
+        return Ok(None);
+    };
+    let task = tasks::find(c, &task_path)?;
+    tasks::check(c, &task, task_path.entry)?;
+    tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
 }
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.
@@ -11907,7 +11886,7 @@ pub(crate) fn exec_program(
             Ok(Program::Path(path))
         };
     }
-    match followed_of_any(c, &path)? {
+    match followed(c, &path, true)? {
         Some(target) => program_of(c.files, target),
         None => Ok(Program::Path(path)),
     }
@@ -11973,9 +11952,16 @@ fn program_of(files: &Files, target: Followed) -> Result<Program, Errno> {
         }
     })
 }
-/// [`through_descriptor`] for this thread's process.
+/// What a call that follows path `p` (with `follow`) reaches, when `p` is a
+/// descriptor's link ([`linked_descriptor`]): `None` for any other path, or
+/// when the call does not follow.
 fn followed(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
-    through_descriptor(c.files, (c.process.pid, own_leader_gone(c)), p, follow)
+    if !follow {
+        return Ok(None);
+    }
+    linked_descriptor(c, p)?
+        .map(|d| descriptor_followed(c.files, d))
+        .transpose()
 }
 /// Whether the reader's process leader ended before its other threads: then
 /// `/proc/self` and `/proc/<pid>` are that zombie leader's directory, as on
@@ -12190,7 +12176,7 @@ pub(crate) fn addressed(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, u64, 
         |raw| through_magic_links(c, raw),
         |raw| Ok(lookup_linked(c, AT_FDCWD, raw.to_vec(), true)?.0),
     )?;
-    let (path, follow) = match followed_of_any(c, &p)? {
+    let (path, follow) = match followed(c, &p, true)? {
         Some(Followed::Path { path, follow }) => (path, follow),
         Some(Followed::File(d)) => {
             let stat = d.file.stat()?;
@@ -12229,23 +12215,6 @@ fn jumped(
         raw = next;
     }
     Err(Errno(40)) // ELOOP
-}
-/// [`followed`], of a link in another process's `fd` directory too, for a
-/// caller that may look at that process.
-fn followed_of_any(c: &Context<'_>, p: &[u8]) -> Result<Option<Followed>, Errno> {
-    if let Some(target) = followed(c, p, true)? {
-        return Ok(Some(target));
-    }
-    let Some(task_path) = task_path(c, p) else {
-        return Ok(None);
-    };
-    let crate::proc::TaskEntry::Descriptor(n) = task_path.entry else {
-        return Ok(None);
-    };
-    let task = tasks::find(c, &task_path)?;
-    tasks::check(c, &task, task_path.entry)?;
-    let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
-    descriptor_followed(c.files, d).map(Some)
 }
 /// Where `bind` makes the socket file `raw`: the path with the links of
 /// `/proc` on the way to its last name jumped through, for the checks of

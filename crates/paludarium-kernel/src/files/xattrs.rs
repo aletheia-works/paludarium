@@ -1,7 +1,7 @@
 //! Extended attributes, as Linux's `fs/xattr.c` handles them. They are kept
 //! with a file in memory; what holds no attributes, as a mounted host
 //! directory, behaves as a file system without them.
-use super::{Followed, O_PATH, copy_struct, generated_stat, lookup, output_struct, path};
+use super::{Followed, O_PATH, copy_struct, generated_stat, output_struct, path};
 use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat, Xattrs};
@@ -69,7 +69,7 @@ impl Target {
     }
     /// What the path `raw` names from directory `dir`.
     fn at_name(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Self, Errno> {
-        let (path, found) = lookup(c, dir, raw, follow)?;
+        let (path, found) = super::lookup_linked(c, dir, raw, follow)?;
         // A link in `/proc/self/fd` leads to the descriptor's file, whatever
         // its access, as an `O_PATH` one has none.
         match super::followed(c, &path, follow)? {

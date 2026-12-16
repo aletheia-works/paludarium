@@ -9,8 +9,6 @@
 # or to a guest pass. "guest:" marks what the guest, not the emulator, has to change.
 #
 # Keep the lines sorted. docs/design/quality.md describes the job.
-diff_files host_openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
-diff_files openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
 diff_processes linux::bpf_calls MAP_CREATE takes BPF_F_COMMON_ATTRS
 diff_processes linux::bpf_prog_acqrel a deeper stack loads; guest: the verifier writes more lines after its reason
 diff_processes linux::bpf_prog_atomic a deeper stack loads; guest: the verifier writes more lines after its reason
@@ -33,7 +31,6 @@ diff_processes linux::netlink_target_netnsid IFLA_TARGET_NETNSID comes after the
 diff_processes linux::processes_ext_ack_link_attributes IFLA_PACING_OFFLOAD makes a link 8 bytes longer
 diff_processes linux::processes_ext_ack_netlink_strict an extended ack gives the policy of a big-endian attribute too
 diff_processes linux::processes_ext_ack_route_dump IFLA_PACING_OFFLOAD makes a link 8 bytes longer
-diff_processes linux::processes_gone_leader_files /proc files of a task without memory give ESRCH
 diff_processes linux::processes_io_uring_cancel cancelling by an opcode out of range is EINVAL
 diff_processes linux::processes_io_uring_exit a process's requests are cancelled as it exits
 diff_processes linux::processes_io_uring_fs a failed mkdir or fsync cancels the requests linked to it
@@ -43,14 +40,11 @@ diff_processes linux::processes_namespaces setns by a pidfd is EINVAL for a thre
 diff_processes linux::processes_pid_namespaces pid_for_children names a PID namespace that has no init yet
 diff_processes linux::processes_pidfd_info PIDFD_GET_INFO has coredump_code (88 bytes); guest: it reads that as the supported mask
 diff_processes linux::processes_pidfd_namespaces pid_for_children names a PID namespace that has no init yet
-diff_processes linux::processes_proc_ksm /proc files of a task without memory give ESRCH
 diff_processes linux::processes_route_dump IFLA_PACING_OFFLOAD makes a link 8 bytes longer
 diff_processes linux::processes_signal_userns a signal into a user namespace without a map has the sender's own uid
 diff_processes linux::processes_snmp there are no UDP-Lite lines any more
 diff_processes linux::processes_socket_pidfd a short SO_PEERPIDFD is EINVAL
 diff_processes linux::processes_sockstat there are no UDP-Lite lines any more; guest: it stops reading where one is missing
-diff_processes linux::processes_status_memory the vDSO has 3 pages
-diff_processes linux::processes_vdso_mappings the vDSO has 3 pages, and vvar has other flags
 diff_processes linux::uring_futex a cancel of all futex waits counts both
 diff_processes linux::uring_send_zc SEND_ZC takes the notification's user_data in addr3
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl

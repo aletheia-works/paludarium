@@ -1,0 +1,530 @@
+//! What a Landlock domain lets a program do, seen through the system calls:
+//! which rights a move asks for and which error it gets without them, how
+//! layers add up, and what a TCP address is refused for.
+#![allow(clippy::unwrap_used, clippy::panic)]
+use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const OPEN: u64 = 2;
+const CLOSE: u64 = 3;
+const SOCKET: u64 = 41;
+const CONNECT: u64 = 42;
+const BIND: u64 = 49;
+const FTRUNCATE: u64 = 77;
+const MKDIR: u64 = 83;
+const RENAME: u64 = 82;
+const LINK: u64 = 86;
+const RENAMEAT2: u64 = 316;
+const CREATE_RULESET: u64 = 444;
+const ADD_RULE: u64 = 445;
+const RESTRICT_SELF: u64 = 446;
+
+const FDCWD: u64 = -100_i64 as u64;
+const O_PATH: u64 = 0o10_000_000;
+const EXCHANGE: u64 = 2;
+const WHITEOUT: u64 = 4;
+
+// LANDLOCK_ACCESS_FS_*.
+const EXECUTE: u64 = 1 << 0;
+const WRITE: u64 = 1 << 1;
+const READ: u64 = 1 << 2;
+const RMDIR: u64 = 1 << 4;
+const RMFILE: u64 = 1 << 5;
+const MKDIRS: u64 = 1 << 7;
+const MKFILE: u64 = 1 << 8;
+const REFER: u64 = 1 << 13;
+const TRUNCATE: u64 = 1 << 14;
+/// All that moving and replacing files and directories asks for.
+const MOVE: u64 = RMDIR | RMFILE | MKDIRS | MKFILE | REFER;
+// LANDLOCK_ACCESS_NET_*.
+const BIND_TCP: u64 = 1 << 0;
+const CONNECT_TCP: u64 = 1 << 1;
+
+const ENOENT: i64 = -2;
+const EACCES: i64 = -13;
+const EXDEV: i64 = -18;
+const EINVAL: i64 = -22;
+const EAFNOSUPPORT: i64 = -97;
+
+/// A layer: the rights it handles, and its rules.
+type Layer<'a> = (u64, &'a [(&'a str, u64)]);
+
+impl Env {
+    fn words(&self, slot: u64, words: &[u64]) -> u64 {
+        let at = self.put(slot, "");
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.m.write(GuestAddr(at), &bytes).unwrap();
+        at
+    }
+    fn ruleset(&mut self, attr: &[u64]) -> i64 {
+        let at = self.words(0x50, attr);
+        self.call(CREATE_RULESET, [at, attr.len() as u64 * 8, 0, 0, 0])
+    }
+    /// A rule of `ruleset` that allows `rights` on and beneath `path`.
+    fn beneath(&mut self, ruleset: i64, path: &str, rights: u64) -> i64 {
+        let parent = self.on(OPEN, path, [O_PATH, 0]);
+        assert!(parent >= 0, "{path}");
+        let at = self.words(0x50, &[rights, parent as u64]);
+        let got = self.call(ADD_RULE, [ruleset as u64, 1, at, 0, 0]);
+        self.call(CLOSE, [parent as u64, 0, 0, 0, 0]);
+        got
+    }
+    fn port(&mut self, ruleset: i64, port: u64, rights: u64) {
+        let at = self.words(0x50, &[rights, port]);
+        assert_eq!(self.call(ADD_RULE, [ruleset as u64, 2, at, 0, 0]), 0);
+    }
+    fn enforce(&mut self, ruleset: i64) {
+        assert!(ruleset >= 0, "{ruleset}");
+        let ruleset = ruleset as u64;
+        assert_eq!(self.call(RESTRICT_SELF, [ruleset, 0, 0, 0, 0]), 0);
+        self.call(CLOSE, [ruleset, 0, 0, 0, 0]);
+    }
+    fn restrict(&mut self, layers: &[Layer<'_>]) {
+        for (handled, rules) in layers {
+            let ruleset = self.ruleset(&[*handled]);
+            for (path, rights) in *rules {
+                assert_eq!(self.beneath(ruleset, path, *rights), 0, "{path}");
+            }
+            self.enforce(ruleset);
+        }
+    }
+    /// `renameat2` with `flags`.
+    fn moved(&mut self, (old, new): (&str, &str), flags: u64) -> i64 {
+        let (old, new) = (self.put(0, old), self.put(1, new));
+        self.call(RENAMEAT2, [FDCWD, old, FDCWD, new, flags])
+    }
+    /// In `base`: directories `a`, with a file `f` and a directory `d`, and
+    /// `b`, with a file `g` and a directory `e`.
+    fn two_directories(&mut self, base: &str) {
+        for dir in ["", "/a", "/a/d", "/b", "/b/e"] {
+            assert_eq!(self.on(MKDIR, &format!("{base}{dir}"), [0o755, 0]), 0);
+        }
+        self.make(&format!("{base}/a/f"));
+        self.make(&format!("{base}/b/g"));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum How {
+    Link,
+    Rename,
+    Flags(u64),
+}
+use How::{Flags, Link, Rename};
+
+const A: &str = "/tmp/t/a";
+const B: &str = "/tmp/t/b";
+const T: &str = "/tmp/t";
+const F: &str = "/tmp/t/a/f";
+const D: &str = "/tmp/t/a/d";
+const G: &str = "/tmp/t/b/g";
+const E: &str = "/tmp/t/b/e";
+/// A name in `b` that is not there.
+const NEW: &str = "/tmp/t/b/new";
+
+/// The layers, the move of a name to another, and what it gets.
+type Case<'a> = (&'a [Layer<'a>], How, (&'a str, &'a str), i64);
+
+/// Makes each move in a file system of its own.
+#[track_caller]
+fn expect(cases: &[Case<'_>]) {
+    for (layers, how, names, want) in cases {
+        let mut e = Env::new();
+        e.two_directories(T);
+        e.restrict(layers);
+        let got = match how {
+            Link => e.two(LINK, names.0, names.1),
+            Rename => e.two(RENAME, names.0, names.1),
+            Flags(flags) => e.moved(*names, *flags),
+        };
+        assert_eq!(got, *want, "{how:?} {names:?} {layers:x?}");
+    }
+}
+
+/// Within a directory: the right to make the new name and, for a rename, to
+/// remove the old one and what it replaces; `REFER` is not asked for, and
+/// what is missing is `EACCES`.
+#[test]
+fn a_move_within_a_directory_needs_to_make_and_remove() {
+    let here = (F, "/tmp/t/a/x");
+    let dir = (D, "/tmp/t/a/x");
+    expect(&[
+        (&[(MOVE, &[(A, MKFILE | RMFILE)])], Rename, here, 0),
+        (&[(MOVE, &[(A, MKFILE)])], Rename, here, EACCES),
+        (&[(MOVE, &[(A, RMFILE)])], Rename, here, EACCES),
+        (&[(MOVE, &[(A, MKFILE)])], Link, here, 0),
+        (&[(MOVE, &[(A, RMFILE)])], Link, here, EACCES),
+        (&[(MOVE, &[(A, MKDIRS | RMDIR)])], Rename, dir, 0),
+        (&[(MOVE, &[(A, MKFILE | RMFILE)])], Rename, dir, EACCES),
+        // Half from the directory's rule, half from one above it.
+        (&[(MOVE, &[(A, MKFILE), (T, RMFILE)])], Rename, here, 0),
+        // The file's own rule is not its directory's.
+        (&[(EXECUTE | RMFILE, &[(F, EXECUTE)])], Rename, here, EACCES),
+        // What no layer handles is not asked for.
+        (&[(READ, &[])], Rename, here, 0),
+        // Each of two layers gives what it handles.
+        (
+            &[(MKFILE, &[(A, MKFILE)]), (RMFILE, &[(A, RMFILE)])],
+            Rename,
+            here,
+            0,
+        ),
+        (
+            &[(MKFILE, &[(A, MKFILE)]), (MKFILE, &[(B, MKFILE)])],
+            Rename,
+            here,
+            EACCES,
+        ),
+        // An exchange makes and removes both.
+        (
+            &[(MOVE, &[(A, MKFILE | RMFILE | MKDIRS | RMDIR)])],
+            Flags(EXCHANGE),
+            (F, D),
+            0,
+        ),
+        (
+            &[(MOVE, &[(A, MKFILE | RMFILE | MKDIRS)])],
+            Flags(EXCHANGE),
+            (F, D),
+            EACCES,
+        ),
+        (
+            &[(MOVE, &[(A, MKFILE | RMFILE | RMDIR)])],
+            Flags(EXCHANGE),
+            (F, D),
+            EACCES,
+        ),
+        // A name that is not there is, before any right.
+        (
+            &[(MOVE, &[])],
+            Rename,
+            ("/tmp/t/a/no", "/tmp/t/a/x"),
+            ENOENT,
+        ),
+        (&[(MOVE, &[])], Flags(EXCHANGE), here, ENOENT),
+    ]);
+}
+
+/// Between directories: `REFER` on both, without which the move is `EXDEV`;
+/// a missing right to make or remove is `EACCES` first.
+#[test]
+fn a_move_between_directories_needs_refer_on_both() {
+    let to = (F, NEW);
+    let makes = MKFILE | REFER;
+    let removes = RMFILE | REFER;
+    expect(&[
+        (&[(MOVE, &[(A, removes), (B, makes)])], Rename, to, 0),
+        (&[(MOVE, &[(A, RMFILE), (B, makes)])], Rename, to, EXDEV),
+        (&[(MOVE, &[(A, removes), (B, MKFILE)])], Rename, to, EXDEV),
+        (&[(MOVE, &[(A, REFER), (B, makes)])], Rename, to, EACCES),
+        (&[(MOVE, &[(A, removes), (B, REFER)])], Rename, to, EACCES),
+        (&[(MOVE, &[(A, RMFILE), (B, REFER)])], Rename, to, EACCES),
+        (&[(MOVE, &[(B, makes)])], Rename, to, EACCES),
+        (&[(MOVE, &[(T, removes), (B, MKFILE)])], Rename, to, 0),
+        // A link removes nothing.
+        (&[(MOVE, &[(A, REFER), (B, makes)])], Link, to, 0),
+        (&[(MOVE, &[(B, makes)])], Link, to, EXDEV),
+        (&[(MOVE, &[(A, REFER), (B, REFER)])], Link, to, EACCES),
+        // A layer that handles any file right denies `REFER`, though its
+        // ruleset did not name it.
+        (&[(READ, &[(T, READ)])], Rename, to, EXDEV),
+        (&[(READ, &[])], Link, to, EXDEV),
+        (
+            &[(MOVE, &[(T, MOVE)]), (READ, &[(T, READ)])],
+            Rename,
+            to,
+            EXDEV,
+        ),
+        // The name a rename replaces is removed there.
+        (
+            &[(MOVE, &[(A, removes), (B, makes)])],
+            Rename,
+            (F, G),
+            EACCES,
+        ),
+        (
+            &[(MOVE, &[(A, removes), (B, makes | RMFILE)])],
+            Rename,
+            (F, G),
+            0,
+        ),
+        (
+            &[(MOVE, &[(A, RMDIR | REFER), (B, MKDIRS | REFER)])],
+            Rename,
+            (D, E),
+            EACCES,
+        ),
+        (&[(MOVE, &[(T, MKDIRS | RMDIR | REFER)])], Rename, (D, E), 0),
+        // An exchange removes and makes on both sides, each what is there;
+        // with all of that here, the directory still gains rights in `a`.
+        (
+            &[(MOVE, &[(A, removes | MKDIRS), (B, MKFILE | RMDIR | REFER)])],
+            Flags(EXCHANGE),
+            (F, E),
+            EXDEV,
+        ),
+        (
+            &[(MOVE, &[(A, removes | makes), (B, MKFILE | RMDIR | REFER)])],
+            Flags(EXCHANGE),
+            (F, E),
+            EACCES,
+        ),
+        (
+            &[(MOVE, &[(A, removes | MKDIRS), (B, makes | RMFILE)])],
+            Flags(EXCHANGE),
+            (F, E),
+            EACCES,
+        ),
+        // A whiteout is made where the file was; no file system here has
+        // them (`EINVAL`), which comes after Landlock.
+        (
+            &[(MOVE, &[(A, removes), (B, makes)])],
+            Flags(WHITEOUT),
+            to,
+            EACCES,
+        ),
+        (
+            &[(MOVE, &[(A, removes | MKFILE), (B, makes)])],
+            Flags(WHITEOUT),
+            to,
+            EINVAL,
+        ),
+    ]);
+}
+
+/// A file does not move to where a rule would allow on it what is denied
+/// where it is: `EXDEV`, after a missing right to make or remove.
+#[test]
+fn a_move_gains_no_right() {
+    let to = (F, NEW);
+    let dir = (D, NEW);
+    let all = MOVE | READ | WRITE | EXECUTE;
+    let moves: (&str, u64) = (T, MOVE);
+    expect(&[
+        (&[(all, &[moves])], Rename, to, 0),
+        (&[(all, &[moves, (B, READ)])], Rename, to, EXDEV),
+        (&[(all, &[moves, (B, READ)])], Link, to, EXDEV),
+        (
+            &[(all, &[moves, (A, READ | WRITE), (B, READ)])],
+            Rename,
+            to,
+            0,
+        ),
+        (&[(all, &[moves, (A, READ), (B, WRITE)])], Rename, to, EXDEV),
+        // What is allowed above both is no gain.
+        (&[(all, &[moves, (T, READ), (B, READ)])], Rename, to, 0),
+        (&[(all, &[moves, ("/", READ), (B, READ)])], Rename, to, 0),
+        // The file's own rule goes with it; its replaced one's does not.
+        (&[(all, &[moves, (F, READ), (B, READ)])], Rename, to, 0),
+        (&[(all, &[moves, (F, WRITE), (B, READ)])], Rename, to, EXDEV),
+        (&[(all, &[moves, (G, READ)])], Rename, (F, G), 0),
+        // To make names means nothing for a file, but does for a directory.
+        (&[(all, &[(A, MOVE & !MKDIRS), (B, MOVE)])], Rename, to, 0),
+        (
+            &[(all, &[(A, MOVE & !MKFILE), (B, MOVE)])],
+            Rename,
+            dir,
+            EXDEV,
+        ),
+        (&[(all, &[(A, MOVE), (B, MOVE)])], Rename, dir, 0),
+        // With a right to make missing as well.
+        (
+            &[(all, &[(A, MOVE), (B, MOVE & !MKFILE | READ)])],
+            Rename,
+            to,
+            EACCES,
+        ),
+        // An exchange may gain on neither side.
+        (
+            &[(all, &[moves, (A, READ)])],
+            Flags(EXCHANGE),
+            (F, G),
+            EXDEV,
+        ),
+        (
+            &[(all, &[moves, (B, READ)])],
+            Flags(EXCHANGE),
+            (F, G),
+            EXDEV,
+        ),
+        (
+            &[(all, &[moves, (A, READ), (G, READ)])],
+            Flags(EXCHANGE),
+            (F, G),
+            0,
+        ),
+        (
+            &[(all, &[(A, MOVE), (B, MOVE & !MKFILE)])],
+            Flags(EXCHANGE),
+            (D, E),
+            EXDEV,
+        ),
+        // Each layer is asked on its own: one that allows the right on both
+        // does not make up for one that does not.
+        (
+            &[
+                (all, &[moves, (T, READ)]),
+                (MOVE | READ, &[moves, (B, READ)]),
+            ],
+            Rename,
+            to,
+            EXDEV,
+        ),
+        (
+            &[
+                (MOVE | READ, &[moves, (A, READ), (B, READ)]),
+                (MOVE | WRITE, &[moves, (T, WRITE)]),
+            ],
+            Rename,
+            to,
+            0,
+        ),
+    ]);
+}
+
+/// On another mount than the root's, a right `/` allows does not say that
+/// the file had it, unless `/`'s rule leaves nothing to ask.
+#[test]
+fn a_rule_on_the_root_does_not_excuse_a_gain_on_another_mount() {
+    let all = MOVE | READ | WRITE;
+    for (root, want) in [(READ, EXDEV), (READ | WRITE, 0), (MOVE | READ | WRITE, 0)] {
+        let mut e = Env::new();
+        e.two_directories("/tmp/m/t");
+        e.restrict(&[(
+            all,
+            &[("/tmp/m/t", MOVE), ("/tmp/m/t/b", READ), ("/", root)],
+        )]);
+        let got = e.two(RENAME, "/tmp/m/t/a/f", "/tmp/m/t/b/new");
+        assert_eq!(got, want, "{root:#x}");
+    }
+    // A directory above the mount, but for the root, does.
+    let mut e = Env::new();
+    e.two_directories("/tmp/m/t");
+    e.restrict(&[(
+        all,
+        &[("/tmp/m/t", MOVE), ("/tmp/m/t/b", READ), ("/tmp", READ)],
+    )]);
+    let got = e.two(RENAME, "/tmp/m/t/a/f", "/tmp/m/t/b/new");
+    assert_eq!(got, 0);
+    // The rights the move itself needs may come from `/`.
+    let mut e = Env::new();
+    e.two_directories("/tmp/m/t");
+    e.restrict(&[(all, &[("/", MOVE)])]);
+    let got = e.two(RENAME, "/tmp/m/t/a/f", "/tmp/m/t/b/new");
+    assert_eq!(got, 0);
+}
+
+/// An open asks every layer for each right its mode needs, from any of the
+/// rules on the file and above it, and keeps whether it may be truncated.
+#[test]
+fn an_open_adds_up_the_rules_above_the_file() {
+    const RDWR: u64 = 2;
+    let both = READ | WRITE | TRUNCATE;
+    let cases: [(&[Layer<'_>], i64, i64); 7] = [
+        (&[(both, &[(F, READ), (A, WRITE), ("/", TRUNCATE)])], 0, 0),
+        (&[(both, &[(F, READ), (A, WRITE)])], 0, EACCES),
+        (&[(both, &[(F, READ), (B, WRITE)])], EACCES, 0),
+        (&[(READ, &[(A, READ)]), (WRITE, &[(T, WRITE)])], 0, 0),
+        (&[(READ, &[(A, READ)]), (READ, &[(B, READ)])], EACCES, 0),
+        (
+            &[
+                (TRUNCATE, &[(A, TRUNCATE)]),
+                (TRUNCATE | READ, &[(A, READ)]),
+            ],
+            0,
+            EACCES,
+        ),
+        (&[(MOVE, &[])], 0, 0),
+    ];
+    for (layers, opens, truncates) in cases {
+        let mut e = Env::new();
+        e.two_directories(T);
+        e.restrict(layers);
+        let fd = e.on(OPEN, F, [RDWR, 0]);
+        assert_eq!(fd.min(0), opens, "{layers:x?}");
+        if fd >= 0 {
+            let got = e.call(FTRUNCATE, [fd as u64, 0, 0, 0, 0]);
+            assert_eq!(got, truncates, "{layers:x?}");
+        }
+    }
+}
+
+/// What `bind` and `connect` of a TCP socket are refused for, where no rule
+/// allows the port: a short address, then a family of another kind, then
+/// the port.
+#[test]
+fn a_tcp_address_is_looked_at_before_its_port() {
+    const UNSPEC: u16 = 0;
+    const UNIX: u16 = 1;
+    const V4: u16 = 2;
+    const V6: u16 = 10;
+    const UNSHARE: u64 = 272;
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    let mut e = Env::new();
+    // A network, with nothing in it.
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0]), 0);
+    let first = e.ruleset(&[0, BIND_TCP | CONNECT_TCP]);
+    e.port(first, 80, BIND_TCP | CONNECT_TCP);
+    e.port(first, 81, BIND_TCP | CONNECT_TCP);
+    e.enforce(first);
+    let second = e.ruleset(&[0, BIND_TCP]);
+    e.port(second, 81, BIND_TCP);
+    e.enforce(second);
+    // A layer that handles no TCP right changes nothing.
+    e.restrict(&[(READ, &[("/tmp", READ)])]);
+
+    let check = |e: &mut Env, v6: bool, n: u64, family: u16, port: u16, ip: u8, len: u64| {
+        let fd = e.call(SOCKET, [if v6 { 10 } else { 2 }, 1, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        let mut raw = [0u8; 28];
+        raw[..2].copy_from_slice(&family.to_le_bytes());
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[4] = ip;
+        let at = e.put(0x50, "");
+        e.m.write(GuestAddr(at), &raw).unwrap();
+        let got = e.call(n, [fd as u64, at, len, 0, 0]);
+        e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+        got
+    };
+    // (IPv6 socket, family, length): what `bind` and `connect` to port 9 get.
+    for (v6, family, len, binds, connects) in [
+        (false, V4, 1, EINVAL, EINVAL),
+        (false, V4, 15, EINVAL, EINVAL),
+        (false, V4, 16, EACCES, EACCES),
+        (false, V6, 23, EINVAL, EINVAL),
+        (false, V6, 28, EINVAL, EINVAL),
+        (false, UNSPEC, 15, EINVAL, 0),
+        (false, UNSPEC, 16, EACCES, 0),
+        (true, V4, 15, EINVAL, EINVAL),
+        (true, V4, 16, EINVAL, EINVAL),
+        (true, V4, 28, EINVAL, EINVAL),
+        (true, V6, 23, EINVAL, EINVAL),
+        (true, V6, 24, EACCES, EACCES),
+        (true, V6, 28, EACCES, EACCES),
+        (true, UNSPEC, 23, EINVAL, 0),
+        (true, UNSPEC, 24, EAFNOSUPPORT, 0),
+        (false, UNIX, 16, EAFNOSUPPORT, EAFNOSUPPORT),
+        (true, UNIX, 28, EAFNOSUPPORT, EAFNOSUPPORT),
+    ] {
+        let case = (v6, family, len);
+        assert_eq!(
+            check(&mut e, v6, BIND, family, 9, 0, len),
+            binds,
+            "{case:?}"
+        );
+        let got = check(&mut e, v6, CONNECT, family, 9, 0, len);
+        assert_eq!(got, connects, "{case:?}");
+    }
+    // An address of no family that is not 0.0.0.0, whatever its port.
+    for port in [9, 81] {
+        let got = check(&mut e, false, BIND, UNSPEC, port, 127, 16);
+        assert_eq!(got, EAFNOSUPPORT);
+    }
+    // Every layer that handles the right has to allow the port.
+    for (port, binds) in [(80, true), (81, false)] {
+        let got = check(&mut e, false, BIND, V4, port, 0, 16);
+        assert_eq!(got == EACCES, binds, "{port}: {got}");
+        let got = check(&mut e, false, CONNECT, V4, port, 127, 16);
+        assert_ne!(got, EACCES, "{port}");
+    }
+}

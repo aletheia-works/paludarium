@@ -20,6 +20,8 @@ mod credentials;
 mod inbox;
 mod inotify;
 mod landlock;
+#[cfg(test)]
+mod landlock_tests;
 mod permissions;
 mod signalfd;
 #[cfg(test)]

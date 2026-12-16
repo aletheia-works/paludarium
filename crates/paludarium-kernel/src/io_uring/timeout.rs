@@ -476,7 +476,7 @@ pub(super) fn flush(
 pub(super) fn expire(polls: &Polls, host: &dyn Host) {
     enum Due {
         Timeout(Armed),
-        Link(Link),
+        Link(Box<Link>),
     }
     if !polls.timers.swap(false, Ordering::SeqCst) {
         return;
@@ -502,7 +502,7 @@ pub(super) fn expire(polls: &Polls, host: &dyn Host) {
             let mut at = 0;
             while at < timeouts.links.len() {
                 if let Some(late) = now.late(timeouts.links[at].expiry) {
-                    due.push((late, Due::Link(timeouts.links.remove(at))));
+                    due.push((late, Due::Link(Box::new(timeouts.links.remove(at)))));
                 } else {
                     at += 1;
                 }

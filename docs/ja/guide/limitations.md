@@ -960,11 +960,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_NOTIF_USAGE_ZC_COPIED` を報告しませんが、ここでは、ページの断片が多すぎるかデータが読めないために何も送らなかったものを除いて、どの
   送信も報告します（`veth` の 1 パケットより長いデータグラムのデータが読めないとき、Linux は報告し、ここでは
   報告しません）。登録したバッファーの
-  もの（`IORING_RECVSEND_FIXED_BUF`）は、master と違うところでは Linux 7.0 に合わせ、差分テストは
-  それらの点を比べません。master は `IORING_OP_SEND_ZC` でも iovec を受け取りますが
-  （dce00c83035b）、7.0 は `EINVAL` です。また master の `IORING_OP_SENDMSG_ZC` は、ソケットを調べ、
-  `IORING_RECVSEND_POLL_FIRST` で待ったあとにバッファーを探しますが（403fec55bf93）、7.0 はどちら
-  よりも先に探します。コピーせずに送るデータグラムのページの断片は、ここでは 4096 バイトのページで
+  もの（`IORING_RECVSEND_FIXED_BUF`）は、テストを動かすカーネル（7.0）と違うところでは Linux master
+  に合わせ、差分テストはそれらの点を比べません。7.0 は `IORING_OP_SEND_ZC` の iovec を `EINVAL` に
+  しますが、master は受け取ります（dce00c83035b）。また 7.0 の `IORING_OP_SENDMSG_ZC` は、ソケットを
+  調べて `IORING_RECVSEND_POLL_FIRST` で待つよりも先にバッファーを探しますが、master はどちらよりも
+  あとです（403fec55bf93）。`addr3` も比べません。7.0 は `EINVAL` にし、master は通知の `user_data`
+  にします（cb9487333652）。コピーせずに送るデータグラムのページの断片は、ここでは 4096 バイトのページで
   数えます。Linux は大きなページのメモリーをより少ない断片にまとめるので、この数え方でだけ 17 個
   （`MAX_SKB_FRAGS`）を超えるものは、Linux では送られ、ここでは `EMSGSIZE` です。最初の 17 個より
   あとに読めないメモリーもあるものは、ここでは `EFAULT`、Linux では `EMSGSIZE` です。登録していない

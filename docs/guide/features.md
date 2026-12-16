@@ -2547,8 +2547,7 @@ kernel.
 - `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
   `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
   `io_send_zc`, `io_sendmsg_zc`):
-  - First, an `addr3`, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is
-    `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
   - Past those, the preparation makes a notification, which every later
     failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
     `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
@@ -2558,12 +2557,12 @@ kernel.
     socket is `EOPNOTSUPP`, after `ENOTSOCK` for a file that is no socket.
   - With `IORING_RECVSEND_FIXED_BUF` it sends from the registered buffer
     of `buf_index`: the pages that were pinned, whatever is mapped there
-    by then. A send names one range of it, and a message's iovecs one
-    each. No buffer in the slot, a range that leaves the buffer, one past
-    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`, and
-    `IORING_SEND_VECTORIZED` with it is `EINVAL`. A send looks for its
+    by then. A send names one range of it, and the iovecs of a
+    message, or of a send with `IORING_SEND_VECTORIZED`, one each. No
+    buffer in the slot, a range that leaves the buffer, one past
+    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`. It looks for its
     buffer after it looked at its socket and waited for
-    `IORING_RECVSEND_POLL_FIRST`, and a message before both. The
+    `IORING_RECVSEND_POLL_FIRST`, as Linux master does. The
     notification holds the buffer it found, so a request that waits sends
     from it though its slot gets another or the table goes, and the
     buffer's tag posts after the notification.
@@ -2576,8 +2575,9 @@ kernel.
     `MSG_MORE`, is copied and has no such limit, and neither has TCP.
   - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
     one in the rest of a failed link, which is cancelled without it.
-  - Then the notification posts, with the same `user_data`,
-    `IORING_CQE_F_NOTIF` and result 0. With
+  - Then the notification posts, with `IORING_CQE_F_NOTIF` and result 0.
+    Its `user_data` is the entry's `addr3`, or the send's own if that is 0,
+    as on Linux master. With
     `IORING_SEND_ZC_REPORT_USAGE` the result is
     `IORING_NOTIF_USAGE_ZC_COPIED`, as every send here copies its bytes,
     as Linux does over loopback and veth.

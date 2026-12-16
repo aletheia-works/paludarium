@@ -1220,12 +1220,14 @@ still follow 7.0 and are moving to master
   datagram has too many pieces of pages or its data cannot be read. (A
   datagram longer than a `veth` packet whose data cannot be read does report
   it on Linux, and not here.) One of a
-  registered buffer (`IORING_RECVSEND_FIXED_BUF`) follows Linux 7.0 where
-  master differs, and the differential tests do not compare these points:
-  master takes iovecs with `IORING_OP_SEND_ZC` too (dce00c83035b), where
-  7.0 gives `EINVAL`; and its `IORING_OP_SENDMSG_ZC` looks for the buffer
-  after the socket and after `IORING_RECVSEND_POLL_FIRST` waits
-  (403fec55bf93), where 7.0 does before both. The pieces of pages of a
+  registered buffer (`IORING_RECVSEND_FIXED_BUF`) follows Linux master
+  where the test runners' kernel (7.0) differs, and the differential tests
+  do not compare these points: 7.0 gives `EINVAL` for iovecs with
+  `IORING_OP_SEND_ZC` (master's dce00c83035b takes them), and its
+  `IORING_OP_SENDMSG_ZC` looks for the buffer before the socket and before
+  `IORING_RECVSEND_POLL_FIRST` waits (403fec55bf93 moved it after both).
+  Nor do they compare an `addr3`, which 7.0 refuses with `EINVAL` and
+  master gives the notification as its `user_data` (cb9487333652). The pieces of pages of a
   datagram sent without copying are counted here in pages of 4096 bytes,
   where Linux takes memory of larger pages in fewer, so one that has more
   than 17 (`MAX_SKB_FRAGS`) only by that count goes on Linux and is

@@ -2179,7 +2179,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - `IORING_OP_SEND_ZC` と `_SENDMSG_ZC` は、`IORING_OP_SEND` と `_SENDMSG` と同じく送り、
   それぞれのチェックを加えます（`io_send_zc_prep`、`io_send_zc`、`io_sendmsg_zc`）。
-  - まず、`addr3`、`__pad2`、`IOSQE_CQE_SKIP_SUCCESS` は `EINVAL`、`IOSQE_BUFFER_SELECT` は
+  - まず、`__pad2`、`IOSQE_CQE_SKIP_SUCCESS` は `EINVAL`、`IOSQE_BUFFER_SELECT` は
     `EOPNOTSUPP` です。
   - それを越えると、準備で通知を作り、そのあとのどの失敗でも通知を入れます。
     `IORING_RECVSEND_POLL_FIRST`、`_FIXED_BUF`、`IORING_SEND_ZC_REPORT_USAGE`、
@@ -2188,11 +2188,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - 動くのは TCP と UDP のソケットだけです（`SOCK_SUPPORT_ZC`）。ほかのソケットは、ソケットでない
     ファイルの `ENOTSOCK` を調べたあとで `EOPNOTSUPP` です。
   - `IORING_RECVSEND_FIXED_BUF` があれば、`buf_index` の登録したバッファーから送ります。送るのは固定した
-    ページで、そのときそこに何がマップされていても変わりません。送信はその中の一つの範囲を、メッセージは
-    iovec ごとに一つの範囲を指します。スロットにバッファーがない、範囲がバッファーを出る、
-    `MAX_RW_COUNT` を超える、iovec の長さが 0 なら `EFAULT` で、`IORING_SEND_VECTORIZED` との併用は
-    `EINVAL` です。送信は、ソケットを調べ、`IORING_RECVSEND_POLL_FIRST` で待ったあとにバッファーを
-    探し、メッセージはどちらよりも先に探します。見つけたバッファーは通知が持つので、待っている要求は、
+    ページで、そのときそこに何がマップされていても変わりません。送信はその中の一つの範囲を、メッセージと
+    `IORING_SEND_VECTORIZED` の送信は iovec ごとに一つの範囲を指します。スロットにバッファーがない、範囲がバッファーを出る、
+    `MAX_RW_COUNT` を超える、iovec の長さが 0 なら `EFAULT` です。
+    Linux master と同じく、ソケットを調べ、`IORING_RECVSEND_POLL_FIRST` で待ったあとにバッファーを
+    探します。見つけたバッファーは通知が持つので、待っている要求は、
     スロットが差し替えられても登録が外されてもそこから送り、バッファーのタグは通知のあとに入ります。
   - ページの断片が 17 個（`MAX_SKB_FRAGS`）を超える UDP のデータグラムは `EMSGSIZE` で、その通知は
     コピーを報告しません。断片の数は、バッファーごとに、それがかかるページの数です。登録していない
@@ -2202,7 +2202,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     ありません。
   - 完了は結果にかかわらず `IORING_CQE_F_MORE` を持ちます。ただし、失敗したリンクの残りにあるものは、
     それなしで取り消されます。
-  - そのあと通知が、同じ `user_data`、`IORING_CQE_F_NOTIF`、結果 0 で入ります。
+  - そのあと通知が、`IORING_CQE_F_NOTIF`、結果 0 で入ります。`user_data` は、Linux master と同じく
+    エントリーの `addr3` で、それが 0 なら送信と同じです。
     `IORING_SEND_ZC_REPORT_USAGE` があれば結果は `IORING_NOTIF_USAGE_ZC_COPIED` です。ここでは
     どの送信もバイトをコピーし、Linux も loopback と veth ではそうするからです。
   - 通知はタスクワークとして入ります。送信が終わっていれば、リンクの残りが続く前に入り、送る前に

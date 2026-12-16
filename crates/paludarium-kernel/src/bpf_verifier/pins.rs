@@ -14,6 +14,7 @@
 use super::*;
 
 mod memory;
+mod pointers;
 
 /// The number of programs.
 const PROGRAMS: usize = 3000;

@@ -3360,6 +3360,36 @@ fn an_ipv6_udp_socket_connects_to_an_ipv4_address() {
     assert_eq!(f.ret(42, [tcp, AT, 24, 0, 0, 0]), error(97));
 }
 #[test]
+fn only_udp_over_ipv4_refuses_urgent_data() {
+    const AT: u64 = DATA + 0x100;
+    const URGENT: u64 = 1;
+    let mut f = network_fixture(&[]);
+    let error = |e: i32| Errno(e).to_syscall_return();
+    let udp = |f: &mut Fixture, family: u64| f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]);
+    let lone = |f: &mut Fixture, fd: u64| f.ret(44, [fd, DATA, 1, URGENT, 0, 0]);
+    let to = udp(&mut f, 10);
+    loopback6(&f, AT, 10, 4000);
+    assert_eq!(f.ret(49, [to, AT, 28, 0, 0, 0]), 0);
+    // To an IPv6 address it goes as any datagram, by the address or the peer.
+    let six = udp(&mut f, 10);
+    assert_eq!(f.ret(44, [six, DATA, 1, URGENT, AT, 28]), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    assert_eq!(lone(&mut f, six), error(89));
+    assert_eq!(f.ret(42, [six, AT, 28, 0, 0, 0]), 0);
+    assert_eq!(lone(&mut f, six), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    // To an IPv4 one it does not, from either family's socket.
+    inet_address(&f, AT, [127, 0, 0, 1], 4000);
+    assert_eq!(f.ret(44, [six, DATA, 1, URGENT, AT, 16]), error(95));
+    assert_eq!(f.ret(42, [six, AT, 16, 0, 0, 0]), 0);
+    assert_eq!(lone(&mut f, six), error(95));
+    // Nor without a peer, from an IPv4 one.
+    let four = udp(&mut f, 2);
+    assert_eq!(lone(&mut f, four), error(95));
+    assert_eq!(f.ret(42, [four, AT, 16, 0, 0, 0]), 0);
+    assert_eq!(lone(&mut f, four), error(95));
+}
+#[test]
 fn a_tcp_send_passes_over_its_address() {
     let mut f = network_fixture(&[]);
     let (listener, port) = loopback_listener(&mut f, 1);

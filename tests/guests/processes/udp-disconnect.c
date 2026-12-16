@@ -282,7 +282,8 @@ int main(int argc, char **argv) {
        the table (udp_lib_rehash), whose hash has a random key for each
        namespace: now and then 127.0.0.1 and 0.0.0.0 share one. So it
        connects twice, the second time from 10.0.0.1: one of the two moves
-       it, but for about one namespace in the square of the slots. */
+       it, unless both addresses share 0.0.0.0's slot, as in about one
+       namespace in the square of the number of slots. */
     add_address(AF_INET, "10.0.0.1", 4);
     struct sockaddr_in another = four("10.0.0.1", 2003);
     asked = 4;

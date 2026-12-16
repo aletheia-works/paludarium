@@ -2032,7 +2032,8 @@ fn with_attribute_at(message: Vec<u8>, at: usize, kind: u16, id: i32) -> Vec<u8>
 /// A link message with `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) of `id`
 /// after its name, as Linux master's `rtnl_fill_ifinfo` puts it (7.0's put
 /// it before the name); as it is for `RTEXT_FILTER_NAME_ONLY` in `mask`,
-/// which leaves the ID out too.
+/// which leaves the ID out too. `message` has its name first, as every link
+/// message made here does.
 fn with_link_netnsid(message: Vec<u8>, mask: u32, id: i32) -> Vec<u8> {
     if mask & RTEXT_FILTER_NAME_ONLY != 0 {
         return message;
@@ -3607,11 +3608,11 @@ fn link_flags(network: &Network) -> u32 {
 }
 /// `RTM_NEWLINK` for `lo`, as `rtnl_fill_ifinfo` gives it, with its
 /// attributes in Linux master's order: its name (the only one for
-/// `RTEXT_FILTER_NAME_ONLY` in `mask`), queue, state, MTU, queues,
-/// segment sizes, no pacing offload, carrier, hardware addresses, statistics (left out for
-/// `RTEXT_FILTER_SKIP_STATS` in `mask`), XDP, queueing
-/// discipline, its IPv4 and IPv6 settings ([`af_spec`]), its map and empty
-/// devlink and DPLL nests.
+/// `RTEXT_FILTER_NAME_ONLY` in `mask`), queue, state, MTU, queues, segment
+/// sizes, no pacing offload, carrier, hardware addresses, statistics (left
+/// out for `RTEXT_FILTER_SKIP_STATS` in `mask`), XDP, queueing discipline,
+/// its IPv4 and IPv6 settings ([`af_spec`]), its map and empty devlink and
+/// DPLL nests.
 fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -> Vec<u8> {
     let up = network.is_up();
     let stats = mask & RTEXT_FILTER_SKIP_STATS == 0;

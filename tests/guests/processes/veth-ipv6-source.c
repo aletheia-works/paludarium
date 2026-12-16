@@ -9,11 +9,11 @@
    its flow, of the protocol, says. Not so for connections that may take
    either device: Linux 7.0 takes them by their flow too, and master by a
    random hash of their own (ip6_ecmp_set_mp_hash, which the unit tests
-   check), so that count is left out for them. The hash's key is random, so what is
-   shown is how many of the 64 destinations that holds for, and whether each
-   device took some, which no key changes but with a chance of 2^-63. A
-   carrier, and an address done (its local route, which Linux adds after
-   the request is answered), are waited for on netlink. */
+   check), so that count is left out for them. The hash's key is random, so
+   what is shown is how many of the 64 destinations that holds for, and
+   whether each device took some, which no key changes but with a chance of
+   2^-63. A carrier, and an address done (its local route, which Linux adds
+   after the request is answered), are waited for on netlink. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

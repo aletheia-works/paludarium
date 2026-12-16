@@ -2,7 +2,7 @@
    given (so as root): in a network namespace of its own, whose first open
    port is 1024 whatever the host's is. A UDP send to port 0, of another
    family and of too short an address; an IPv6 UDP socket given an IPv4 one,
-   with IPV6_V6ONLY and without; a TCP send, which passes over its address;
+   with IPV6_V6ONLY and without; a UDP send with MSG_OOB; a TCP send, which passes over its address;
    and a port below 1024, with CAP_NET_BIND_SERVICE and without. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -84,6 +84,26 @@ static void rows(int port) {
         ROW("AF_UNIX in 15 bytes", b, 15);
     }
 }
+/* Sends of urgent data, which UDP has not: to an address, to none, and to
+   the peer, of each address. */
+static void urgent(int port) {
+    struct sockaddr_in a = four(AF_INET, "127.0.0.1", port);
+    struct sockaddr_in6 b = six(AF_INET6, "::1", port), c = six(AF_INET6, "::ffff:127.0.0.1", port);
+    const struct { int family; const char *name; const void *to; socklen_t size; } tries[] = {
+        {AF_INET, "IPv4 to 127.0.0.1", &a, sizeof a},
+        {AF_INET6, "IPv6 to 127.0.0.1", &a, sizeof a},
+        {AF_INET6, "IPv6 to ::ffff:127.0.0.1", &c, sizeof c},
+        {AF_INET6, "IPv6 to ::1", &b, sizeof b},
+    };
+    for (int i = 0; i < 4; i++) {
+        int s = socket(tries[i].family, SOCK_DGRAM, 0);
+        printf("MSG_OOB, %s: sendto=%ld", tries[i].name, result(sendto(s, "x", 1, MSG_OOB, tries[i].to, tries[i].size)));
+        printf(" no address=%ld", result(send(s, "x", 1, MSG_OOB)));
+        printf(" connect=%ld", result(connect(s, tries[i].to, tries[i].size)));
+        printf(" to the peer=%ld\n", result(send(s, "x", 1, MSG_OOB)));
+        close(s);
+    }
+}
 static void streams(void) {
     struct sockaddr_in a = four(AF_INET, "127.0.0.1", 0);
     socklen_t size = sizeof a;
@@ -146,6 +166,7 @@ int main(int argc, char **argv) {
     int sink = socket(AF_INET6, SOCK_DGRAM, 0);
     printf("bind=%ld\n", result(bind(sink, (void *)&any, sizeof any)));
     rows(2003);
+    urgent(2003);
     streams();
     binds("root");
     pid_t child = fork();

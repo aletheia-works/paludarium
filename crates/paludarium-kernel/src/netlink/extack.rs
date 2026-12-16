@@ -202,7 +202,8 @@ pub(crate) fn attributes(report: &Report, payload: &[u8], len: u32, error: i32) 
 }
 /// An attribute's policy as `netlink_policy_dump_write_attr` writes it:
 /// its byte order if that is not the host's, its range or most length, then
-/// its type; none for `NLA_UNSPEC` and `NLA_REJECT`. x86-64 puts 64-bit values without padding.
+/// its type; none for `NLA_UNSPEC` and `NLA_REJECT`. x86-64 puts 64-bit
+/// values without padding.
 fn policy_attributes(policy: Nla) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let unsigned = |out: &mut Vec<u8>, least: u64, most: u64| {

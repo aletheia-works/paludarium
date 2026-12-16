@@ -7953,10 +7953,9 @@ fn parse_address(family: Family, raw: &[u8]) -> Result<Option<SocketAddr>, Errno
 /// The address `raw` that a send of `len` bytes names, if any, as the
 /// protocol checks it: TCP passes over it, and UDP sends to no port 0. UDP
 /// binds a port first, which stays though the send then fails
-/// (`inet_send_prepare`), once Landlock allows the send. An IPv4
-/// socket takes `AF_UNSPEC` as its own family, for old programs. An IPv6
-/// one takes an IPv4 address, unless `IPV6_V6ONLY`, and `AF_UNSPEC` as no
-/// address.
+/// (`inet_send_prepare`), once Landlock allows the send. An IPv4 socket
+/// takes `AF_UNSPEC` as its own family, for old programs. An IPv6 one takes
+/// an IPv4 address, unless `IPV6_V6ONLY`, and `AF_UNSPEC` as no address.
 fn destination(
     c: &Context<'_>,
     socket: &InetSocket,
@@ -8571,7 +8570,14 @@ fn send_with(
     to: Option<SocketAddr>,
     control: &[u8],
 ) -> Result<u64, Errno> {
-    if flags & MSG_OOB != 0 && socket.datagram {
+    // UDP has no urgent data: over IPv4 a send of it is refused, also one
+    // with no peer, and over IPv6 it goes as any other.
+    if flags & MSG_OOB != 0
+        && socket.datagram
+        && to
+            .or_else(|| socket.lock().peer)
+            .map_or(socket.family == Family::V4, |to| plain(to.ip()).is_ipv4())
+    {
         return Err(EOPNOTSUPP);
     }
     // TCP ignores the address of a connected socket's send.

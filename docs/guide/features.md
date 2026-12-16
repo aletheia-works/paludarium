@@ -9446,8 +9446,8 @@ one only with an `--allow-net`.
   and a later urgent byte makes an earlier one ordinary data. With
   `SO_OOBINLINE` the byte is read as data, reads still stopping before it,
   and `MSG_OOB` is `EINVAL`. Each urgent byte sends the receiving socket's
-  owner `SIGURG`. UDP ignores `MSG_OOB` on a receive, and a send with it is
-  `EOPNOTSUPP`.
+  owner `SIGURG`. UDP ignores `MSG_OOB` on a receive; a send with it is
+  `EOPNOTSUPP` over IPv4, and goes as any other over IPv6.
 - **UDP** binds as TCP does, on ports of its own, where `SO_REUSEADDR` on
   both shares a port. A datagram to a loopback address reaches the guest
   socket bound there, as Linux's `compute_score` picks it: a connected one
@@ -9475,8 +9475,8 @@ one only with an `--allow-net`.
   `AF_INET` address too, which its names show IPv4-mapped (with
   `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
   `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
-  TCP's sends pass over the address. A datagram holds up to 65507 bytes over IPv4 and 65527 over
-  IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
+  TCP's sends pass over the address. A datagram holds up to 65507 bytes
+  over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
   (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
   receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
   `truesize`, and one that would take it past `SO_RCVBUF` while another, or

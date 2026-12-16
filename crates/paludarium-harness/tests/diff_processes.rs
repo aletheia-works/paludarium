@@ -1170,6 +1170,7 @@ mod linux {
         // Makes user namespaces, then becomes an unprivileged user.
         processes_proc_cgroup_ids => ("proc-cgroup-ids", "process", root),
         processes_proc_children => ("proc-children", "process"),
+        processes_proc_copy => ("proc-copy", "process", root),
         processes_proc_cover => ("proc-cover", "process", root),
         processes_proc_cpuinfo => ("proc-cpuinfo", "process"),
         // Reads links from a chroot of its own mount namespace.

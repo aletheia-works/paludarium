@@ -2036,9 +2036,10 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
-  `mmap` and `mprotect` map readable executable too. Two more take effect at
-  the next `execve`, as Linux's `load_elf_binary` applies them:
+  `UNAME26` a 2.6 release (`2.6.N`, with N the minor version plus 60:
+  `2.6.64`), and `READ_IMPLIES_EXEC` makes what `mmap` and `mprotect` map
+  readable executable too. Two more take effect at the next `execve`, as
+  Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the
   interpreter's too, upward from `TASK_UNMAPPED_BASE` (a third of the address
   space) instead of down from the top, and `MMAP_PAGE_ZERO` maps page 0
@@ -3357,7 +3358,9 @@ kernel.
   already there whole, whose locked read-only and access-time flags the new
   one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
   a directory (`ENOTDIR`) whose mount is in the caller's namespace
-  (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
+  (`EINVAL`). Mounted read-only, or with a read-only superblock (the
+  option `ro`), it refuses every call that writes one of its files
+  (`EROFS`). It may go on the kernel's own `/proc` too, on top of it, and
   `umount2` takes it away again. Each mount is a superblock of its own,
   with a device of its own, as Linux's `proc_get_tree` makes one every
   time, and shows the PID namespace of the process that mounted it
@@ -3579,7 +3582,8 @@ kernel.
   bind mount copies them) in a tree of its own, which no path and no
   mountinfo reaches, and which goes with the descriptor's last close
   unless `move_mount` attached it. A path from the descriptor goes into
-  the copy, and `..` stays at its root. With `OPEN_TREE_NAMESPACE`, which
+  the copy, and `..` stays at its root. What is generated in `/proc` and
+  `/dev`, a directory or a file, is copied as a bind mount shows it. With `OPEN_TREE_NAMESPACE`, which
   needs `CAP_SYS_ADMIN` in the caller's user namespace (`EPERM`, before
   the lookup), it gives a descriptor of a new mount namespace that user
   namespace owns (Linux master's `create_new_namespace`), as

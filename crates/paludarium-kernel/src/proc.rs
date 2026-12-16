@@ -3317,6 +3317,33 @@ mod tests {
     }
 
     #[test]
+    fn links_out_of_proc_and_places_no_mount_goes_on_are_told_by_their_names() {
+        for task in ["self", "thread-self", "7", "7/task/8", "self/task/8"] {
+            for (name, out, refused) in [
+                ("exe", true, false),
+                ("cwd", true, false),
+                ("root", true, false),
+                ("fd/3", true, true),
+                ("fdinfo/3", false, true),
+                ("map_files/1-2", true, true),
+                ("ns/mnt", true, false),
+                ("net/dev", false, true),
+                ("net", false, false),
+                ("fd", false, false),
+                ("comm", false, false),
+            ] {
+                let path = format!("/proc/{task}/{name}");
+                assert_eq!(leads_out(path.as_bytes()), out, "{path}");
+                assert_eq!(takes_no_mount(path.as_bytes()), refused, "{path}");
+            }
+        }
+        // `/proc/net` itself is a link to a directory that takes one.
+        assert!(!takes_no_mount(b"/proc/net"));
+        assert!(takes_no_mount(b"/proc/net/dev"));
+        assert!(!leads_out(b"/proc/sys/kernel/root"));
+    }
+
+    #[test]
     fn maps_lines_read_as_linux_writes_them() {
         let mut mem = AddressSpace::new();
         let at = |a: u64| Some(GuestAddr(a));

@@ -2557,24 +2557,40 @@ pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8
     }
     Ok(found)
 }
-/// What a bind mount of the file the kernel generates at `raw` shows, as
-/// `kern_path` finds a bind mount's source in `/dev` or `/proc`, its links
-/// followed (`/proc/self` to the caller's own directory): its file system
-/// (procfs, devpts, mqueue or devtmpfs, with the flags Linux mounts each
-/// with), its path there and its `stat`; `ENOENT` for one that is not
-/// there. A descriptor's link to a file no path names is not supported
-/// (`EOPNOTSUPP`).
+/// What a bind mount, or `open_tree`'s copy, of the file the kernel
+/// generates at `raw` from `dir` shows, in `/dev` or `/proc`, its links
+/// followed (`/proc/self` to the caller's own directory), the last one with
+/// `follow`; an empty `raw` names `dir` itself, as for [`mount_at`]: its
+/// file system (procfs, devpts, mqueue or devtmpfs, with the flags Linux
+/// mounts each with), its path there and its `stat`; `ENOENT` for one that
+/// is not there. A descriptor's link to a file no path names, and a link
+/// itself, are not supported (`EOPNOTSUPP`).
 pub(crate) fn generated_source(
     c: &Context<'_>,
+    dir: u64,
     raw: Vec<u8>,
+    follow: bool,
 ) -> Result<paludarium_vfs::GeneratedSource, Errno> {
-    let p = lookup(c, (-100i32) as u64, raw, true)?.0;
-    let p = match followed(c, &p, true)? {
+    let here = (-100i32) as u64;
+    let (dir, raw) = match (raw.is_empty(), dir as i32 == -100) {
+        (false, _) => (dir, raw),
+        (true, true) => (here, b".".to_vec()),
+        (true, false) => (here, c.files.descriptor(dir)?.path),
+    };
+    let follow = follow || raw.ends_with(b"/");
+    let p = lookup(c, dir, raw, follow)?.0;
+    let p = match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(_)) => return Err(Errno::EOPNOTSUPP),
         None => p,
     };
-    let p = own_proc(c, &paludarium_vfs::normalize_path(&p)?);
+    let p = paludarium_vfs::normalize_path(&p)?;
+    if !follow
+        && generated_stat(c, &p, false)?.is_some_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000)
+    {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let p = own_proc(c, &p);
     let (stat, device, _) = generated_stat(c, &p, true)?.ok_or(Errno::ENOENT)?;
     let under = |base: &[u8]| {
         p.strip_prefix(base)

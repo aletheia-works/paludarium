@@ -24,6 +24,9 @@ still follow 7.0 and are moving to master
 - **32-bit x86, AVX, AVX-512, MMX**: out of scope. `CPUID` reports MMX because
   glibc requires it, but its instructions stop with `SIGILL`, as do the SSE and
   SSE2 ones that use MMX registers (`CVTPI2PS`, `MOVQ2DQ`, `PSHUFW` and the like).
+- **SSE3, SSSE3, SSE4.1 and SSE4.2**: `CPUID` does not report them, and only
+  some of their instructions are implemented. A program built to need them does
+  not run: Bun does not start, as it needs SSE4.2.
 - **The last bit of x87's transcendental instructions**: `FSIN`, `FCOS`,
   `FSINCOS`, `FPTAN`, `FPATAN`, `F2XM1`, `FYL2X` and `FYL2XP1` give the correctly
   rounded result of what Intel's and AMD's CPUs compute (the four that take an
@@ -1734,11 +1737,13 @@ still follow 7.0 and are moving to master
   mounted, or moved with `move_mount`, on the generated `/proc` itself.
   Once Linux's checks before them pass, any other mount on or a move of
   the generated `/proc` or `/dev` (or a file in them, but for `/dev/shm`
-  and what is below it), a read-only proc file system, `nosymfollow` on a
+  and what is below it), `nosymfollow` on a
   proc file system or on a bind mount of what is generated in `/proc` or
   `/dev` (or with `mount_setattr` on a tree that has one), proc's own
-  options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
-  names, give `EOPNOTSUPP`, so a program
+  options (`hidepid`, `gid`, `subset`), a bind mount or `open_tree`'s copy of a descriptor's link to a file no path
+  names, `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
+  root (`OPEN_TREE_NAMESPACE`), give `EOPNOTSUPP`, so a program
   learns they are not supported, as does a mount of a file of another file
   system, or of a tmpfs, on a file or directory in a proc file system that
   `mount` made on `/proc`. Made at another place, such a mount shows there,
@@ -1765,14 +1770,15 @@ still follow 7.0 and are moving to master
   `/proc/sys/fs/binfmt_misc`: a bind mount of `/proc` or `/dev` (or a
   directory in them) still shows what is generated in those directories,
   and what is in `/dev/shm`, where Linux shows their empty mount points,
-  and with `MS_REC` takes no mount along. In a namespace of a less
+  and with `MS_REC` takes no mount along; `open_tree`'s copy of them is
+  the same, with `AT_RECURSIVE`. In a namespace of a less
   privileged owner a bind mount of `/dev` without `MS_REC` is `EINVAL`,
   as Linux refuses it for its locked `/dev/shm`, but one of `/proc` or
   `/dev/pts` is made, where Linux refuses it for its locked mounts below
   (`EINVAL`); with `MS_REC` each is made, as on Linux. Once
   `/dev/shm` is unmounted, its name is not found there (`ENOENT`) nor
   listed in `/dev`, where Linux shows devtmpfs's empty directory. A file system context makes
-  only a tmpfs, as `mount` does, and logs no message but those of its
+  only a tmpfs, a BPF and a proc file system, as `mount` does, and logs no message but those of its
   parameters and of a reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its
   superblock by its mount, so once that mount is gone its

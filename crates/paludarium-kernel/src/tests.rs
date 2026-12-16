@@ -19969,7 +19969,6 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
     const MS_NOSUID: u64 = 2;
     const MS_NODEV: u64 = 4;
     const MS_NOEXEC: u64 = 8;
-    const MS_RDONLY: u64 = 1;
     let mut f = fixture();
     let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
     assert_eq!(f.ret(83, &[dir, 0o755]), 0);
@@ -19986,10 +19985,6 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
     assert_eq!(mount(&mut f, dir, quiet, hidepid), errno(Errno::EOPNOTSUPP));
     let bogus = put(&mut f, 0x60, b"bogus");
     assert_eq!(mount(&mut f, dir, quiet, bogus), errno(Errno::EINVAL));
-    // A read-only one could not keep its files from being written.
-    assert_eq!(mount(&mut f, dir, MS_RDONLY, 0), errno(Errno::EOPNOTSUPP));
-    let ro = put(&mut f, 0x80, b"ro");
-    assert_eq!(mount(&mut f, dir, 0, ro), errno(Errno::EOPNOTSUPP));
     assert_eq!(mount(&mut f, dir, quiet, 0), 0);
     assert_eq!(
         whole(&mut f, b"/tmp/p/self/comm"),
@@ -20041,6 +20036,209 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
         f.ret(165, &[proc, on_proc, tmpfs, 0, 0]),
         errno(Errno::EOPNOTSUPP)
     );
+}
+/// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
+/// `fsmount`'s attribute) refuses every call that writes one of its files
+/// (`EROFS`), elsewhere and on `/proc` itself, until it is made writable
+/// again; mountinfo tells a read-only mount from a read-only superblock,
+/// which a bind mount of it shares.
+#[test]
+fn a_read_only_proc_file_system_refuses_writes() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_BIND: u64 = 4096;
+    const EROFS: Errno = Errno(30);
+    for base in ["/tmp/p", "/proc"] {
+        let mut f = fixture();
+        let (proc, root) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/"));
+        let (dir, ro) = (put(&mut f, 0x20, base.as_bytes()), put(&mut f, 0x30, b"ro"));
+        let other = put(&mut f, 0x40, b"/tmp/q");
+        for made in [put(&mut f, 0x50, b"/tmp/p"), other] {
+            assert_eq!(f.ret(83, &[made, 0o755]), 0);
+        }
+        let empty = put(&mut f, 0x60, b"");
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+        let line = |f: &mut Fixture, at: &str| {
+            let info = String::from_utf8(whole(f, b"/proc/self/mountinfo")).unwrap();
+            let line = info.lines().rfind(|l| l.contains(&format!(" / {at} ")));
+            line.unwrap().split_once(at).unwrap().1.trim().to_owned()
+        };
+        let refuses = |f: &mut Fixture, base: &str| {
+            for name in ["sys/kernel/hostname", "self/oom_score_adj"] {
+                let file = put(f, 0x100, format!("{base}/{name}").as_bytes());
+                let refused = errno(EROFS);
+                assert_eq!(f.ret(2, &[file, 1, 0]), refused, "{base}/{name}");
+                assert_eq!(f.ret(2, &[file, 2, 0]), refused);
+                assert_eq!(f.ret(21, &[file, 2]), refused);
+                assert_eq!(f.ret(90, &[file, 0o644]), refused);
+                assert_eq!(f.ret(87, &[file]), refused);
+                assert_eq!(f.ret(84, &[file]), refused);
+                assert_eq!(f.ret(82, &[file, file]), refused);
+                // A name that is there is found before the mount is asked.
+                assert_eq!(f.ret(83, &[file, 0o755]), errno(Errno::EEXIST));
+                let fd = f.ret(2, &[file, 0, 0]);
+                assert!(fd < 100, "{base}/{name}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            // The mount is asked before a name to remove is looked up, but
+            // one to make is looked up first.
+            let none = put(f, 0x100, format!("{base}/none").as_bytes());
+            assert_eq!(f.ret(87, &[none]), errno(EROFS));
+            assert_eq!(f.ret(83, &[none, 0o755]), errno(Errno::ENOENT));
+            // So is one to open or to change.
+            for call in [2, 21, 76, 90, 92] {
+                let arg = if call == 2 { 1 } else { 2 };
+                assert_eq!(f.ret(call, &[none, arg, 0]), errno(Errno::ENOENT), "{call}");
+            }
+            assert_eq!(f.ret(2, &[none, 0o101, 0o644]), errno(Errno::ENOENT));
+            // And one to ask about: stat, lstat, statfs, chdir and chroot.
+            for call in [4, 6, 137, 80, 161] {
+                let args = [none, DATA + 0x1000];
+                assert_eq!(f.ret(call, &args), errno(Errno::ENOENT), "{base} {call}");
+            }
+        };
+        let takes = |f: &mut Fixture, base: &str| {
+            let file = put(f, 0x100, format!("{base}/self/oom_score_adj").as_bytes());
+            assert_eq!(f.ret(21, &[file, 2]), 0, "{base}");
+            let fd = f.ret(2, &[file, 1, 0]);
+            assert!(fd < 100, "{base}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+        };
+        for (flags, data, shown) in [
+            (1, 0, "ro,relatime - proc proc ro"),
+            (0, ro, "rw,relatime - proc proc ro"),
+        ] {
+            assert_eq!(f.ret(165, &[proc, dir, proc, flags, data]), 0);
+            assert_eq!(line(&mut f, base), shown);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            refuses(&mut f, "/tmp/q");
+            // The superblock alone, then both.
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT | MS_BIND, 0]), 0);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT, 0]), 0);
+            assert_eq!(line(&mut f, base), "rw,relatime - proc proc rw");
+            takes(&mut f, base);
+            assert_eq!(f.ret(165, &[0, dir, 0, MS_REMOUNT | 1, 0]), 0);
+            refuses(&mut f, base);
+            assert_eq!(f.ret(166, &[other, 0]), 0);
+            assert_eq!(f.ret(166, &[dir, 0]), 0);
+        }
+        // A context's superblock, then its mount, each alone.
+        for (on_superblock, attr, shown) in [
+            (true, 0, "rw,relatime - proc none ro"),
+            (false, 1, "ro,relatime - proc none rw"),
+        ] {
+            let context = f.ret(430, &[proc, 0]);
+            if on_superblock {
+                assert_eq!(f.ret(431, &[context, 0, ro, 0, 0]), 0);
+            }
+            assert_eq!(f.ret(431, &[context, 6, 0, 0, 0]), 0);
+            let tree = f.ret(432, &[context, 0, attr]);
+            assert_eq!(f.ret(429, &[tree, empty, (-100i64) as u64, dir, 4]), 0);
+            assert_eq!(line(&mut f, base), shown);
+            refuses(&mut f, base);
+            for fd in [context, tree] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[dir, 0]), 0);
+        }
+    }
+}
+/// `open_tree` copies what the kernel generates in `/proc` and `/dev`, a
+/// directory or a file, named by a path or by a descriptor, into a detached
+/// tree the descriptor keeps, as a bind mount shows it; `move_mount`
+/// attaches it, and `open_tree_attr` changes the copy alone.
+#[test]
+fn open_tree_copies_what_the_kernel_generates() {
+    const CLONE: u64 = 1;
+    const EMPTY: u64 = 0x1000;
+    const NOFOLLOW: u64 = 0x100;
+    const RECURSIVE: u64 = 0x8000;
+    const OUT: u64 = DATA + 0x400;
+    const EROFS: Errno = Errno(30);
+    let mut f = fixture();
+    let here = (-100i64) as u64;
+    let (empty, root) = (put(&mut f, 0, b""), put(&mut f, 0x10, b"/"));
+    let (dir, file) = (put(&mut f, 0x20, b"/tmp/d"), put(&mut f, 0x30, b"/tmp/f"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    f_create(&mut f, file);
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let before = whole(&mut f, b"/proc/self/mountinfo");
+    for (name, inside, to, flags) in [
+        ("/proc", "/self/comm", dir, RECURSIVE),
+        ("/proc", "/sys/kernel/ostype", dir, 0),
+        ("/proc/sys", "/kernel/ostype", dir, 0),
+        ("/proc/self", "/comm", dir, 0),
+        ("/proc/version", "", file, 0),
+        ("/dev", "/null", dir, RECURSIVE),
+        ("/dev/null", "", file, 0),
+    ] {
+        let path = put(&mut f, 0x100, name.as_bytes());
+        let whole_of = |f: &mut Fixture, base: &str| whole(f, format!("{base}{inside}").as_bytes());
+        let expected = whole_of(&mut f, name);
+        for by_descriptor in [false, true] {
+            let tree = if by_descriptor {
+                let at = f.ret(2, &[path, 0o10000000, 0]);
+                let tree = f.ret(428, &[at, empty, CLONE | EMPTY | flags]);
+                assert_eq!(f.ret(3, &[at]), 0);
+                tree
+            } else {
+                f.ret(428, &[here, path, CLONE | flags])
+            };
+            assert!(tree < 100, "{name}: {}", tree as i64);
+            // No list shows it, and another change leaves it there.
+            assert_eq!(whole(&mut f, b"/proc/self/mountinfo"), before, "{name}");
+            let other = f.ret(428, &[here, path, CLONE | flags]);
+            assert_eq!(f.ret(3, &[other]), 0);
+            assert_eq!(f.ret(5, &[tree, OUT]), 0);
+            assert_eq!(f.ret(429, &[tree, empty, here, to, 4]), 0, "{name}");
+            let at = if to == dir { "/tmp/d" } else { "/tmp/f" };
+            assert_eq!(whole_of(&mut f, at), expected, "{name}");
+            assert_eq!(f.ret(3, &[tree]), 0);
+            assert_eq!(whole_of(&mut f, at), expected, "{name}");
+            assert_eq!(f.ret(166, &[to, 0]), 0, "{name}");
+        }
+    }
+    // A directory moves onto no file, and a file onto no directory.
+    let (proc, version) = (
+        put(&mut f, 0x100, b"/proc"),
+        put(&mut f, 0x120, b"/proc/version"),
+    );
+    for (source, to) in [(proc, file), (version, dir)] {
+        let tree = f.ret(428, &[here, source, CLONE]);
+        assert_eq!(
+            f.ret(429, &[tree, empty, here, to, 4]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(f.ret(3, &[tree]), 0);
+    }
+    let missing = put(&mut f, 0x140, b"/proc/none");
+    assert_eq!(f.ret(428, &[here, missing, CLONE]), errno(Errno::ENOENT));
+    let link = put(&mut f, 0x160, b"/proc/self");
+    for (path, flags) in [(link, CLONE | NOFOLLOW), (proc, 2)] {
+        assert_eq!(f.ret(428, &[here, path, flags]), errno(Errno::EOPNOTSUPP));
+    }
+    // The attributes are the copy's: the kernel's own stays writable.
+    let read_only: Vec<u8> = [1u64, 0, 0, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(DATA + 0x200), &read_only).unwrap();
+    let set = DATA + 0x200;
+    let tree = f.ret(467, &[here, proc, CLONE, set, 32]);
+    assert_eq!(f.ret(429, &[tree, empty, here, dir, 4]), 0);
+    let copy = put(&mut f, 0x180, b"/tmp/d/self/oom_score_adj");
+    let own = put(&mut f, 0x1a0, b"/proc/self/oom_score_adj");
+    assert_eq!(f.ret(2, &[copy, 1, 0]), errno(EROFS));
+    assert_eq!(f.ret(21, &[own, 2]), 0);
+    // Without a copy they would be the kernel's own mount's.
+    assert_eq!(
+        f.ret(467, &[here, proc, 0, set, 32]),
+        errno(Errno::EOPNOTSUPP)
+    );
+    assert!(f.ret(2, &[own, 1, 0]) < 100);
 }
 /// Nothing is mounted on an entry of a process's or a thread's `fd`,
 /// `fdinfo`, `map_files` or `net` (`ENOENT`), in the kernel's own `/proc`,

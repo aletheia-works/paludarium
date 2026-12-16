@@ -3555,6 +3555,12 @@ impl HostFs for NamespacedFs {
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
+        if let Some(i) = loc.at
+            && let Backing::Generated(fs) = &entries[i].backing
+            && fs.only_a_name(&entries[i].inside(&loc.path), &loc.path)
+        {
+            return Err(Errno::ENOENT);
+        }
         self.lstat(&entries, &loc)
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {

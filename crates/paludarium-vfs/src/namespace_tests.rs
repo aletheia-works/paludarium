@@ -524,7 +524,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
         kept: None,
         backing: None,
     };
-    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0)
+    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0, false)
         .unwrap();
     use mount_flags::*;
     assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
@@ -532,11 +532,21 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     // In a copy for a less privileged owner, the flags are locked: the new
     // mount keeps the access-time ones and takes the locks.
     let locked = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
-    assert_eq!(
-        locked.fully_visible("proc", RELATIME),
-        Some(LOCK_ATIME | LOCK_NOSUID)
-    );
+    assert_eq!(locked.fully_visible("proc", RELATIME), Some(LOCK_ATIME));
     assert_eq!(locked.fully_visible("proc", NOATIME), None);
+    // One of a read-only superblock lets only a read-only one be made.
+    let id = fs.target(b"/tmp/m").unwrap().id;
+    let remade = |read_only| {
+        fs.reconfigure(id, read_only, NOSUID | RELATIME, &mut |_| Ok(None))
+            .unwrap();
+    };
+    remade(true);
+    assert_eq!(fs.fully_visible("proc", RELATIME), None);
+    assert_eq!(
+        fs.fully_visible("proc", READONLY | RELATIME),
+        Some(LOCK_READONLY)
+    );
+    remade(false);
     // A mount on a directory in it, locked in the copy, hides part of it.
     fs.mount(b"/tmp/m/sys", tmpfs(0)).unwrap();
     assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));

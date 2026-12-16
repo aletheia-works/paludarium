@@ -15,8 +15,8 @@ use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
 
 use super::{
-    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, POLL_UNMASK, Picked, Ring, Waits, Work, file_of,
-    give_back, int_at, select, u16_at, u32_at, u64_at,
+    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, Picked, Ring, Waits, Work, file_of, give_back, int_at,
+    poll_for, select, u16_at, u32_at, u64_at,
 };
 use crate::files::Descriptor;
 use crate::sockets::MessageHeader;
@@ -128,6 +128,14 @@ impl Net {
             } => registered.found.as_ref().map(|(node, _)| Arc::clone(node)),
             _ => None,
         }
+    }
+
+    /// Whether it receives once from its socket's error queue
+    /// (`MSG_ERRQUEUE`).
+    pub(super) fn takes_errors(&self) -> bool {
+        !self.multishot
+            && matches!(self.op, Op::Transfer { send: false, msg_flags, .. }
+                if msg_flags & MSG_ERRQUEUE != 0)
     }
 
     /// Whether a zero-copy send ended with its packet made and not sent,
@@ -817,7 +825,7 @@ pub(super) fn run(
             false,
             Some(Waits {
                 file,
-                mask: POLL_UNMASK | mask,
+                mask: poll_for(mask),
                 kept: None,
                 found: (opened, None),
                 edge: None,
@@ -895,7 +903,7 @@ pub(super) fn run(
             false,
             Some(Waits {
                 file,
-                mask: POLL_UNMASK | mask,
+                mask: poll_for(mask),
                 kept: None,
                 found: (opened, None),
                 edge: None,

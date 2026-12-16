@@ -2211,6 +2211,14 @@ kernel.
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
     itself, the request is done as the call that did so returns.
+  - A file can be ready, but not for the request: an eventfd with room for a
+    smaller number, a socket whose datagram's destination or whose listener
+    has a full queue, or one with no data past `SO_PEEK_OFF`. The request is
+    tried 128 times (`APOLL_MAX_RETRY`), then waits as a blocking call does,
+    for something to change. A receive with `MSG_ERRQUEUE` that finds only
+    data ends with `EAGAIN` then, as a blocking one does not wait. A peer
+    that stopped sending is an event for a reader only, not for a write or a
+    send that waits for room (`io_poll_unmask`, as in Linux master).
   - Work another thread adds ends that thread's interruptible wait as a
     signal would (`TIF_NOTIFY_SIGNAL`). With no signal to deliver, the call
     runs again as Linux's `arch_do_signal_or_restart` restarts it: a

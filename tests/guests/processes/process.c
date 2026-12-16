@@ -12647,6 +12647,101 @@ static int io_uring_net_case(void) {
     return 0;
 }
 
+/* Requests whose file is ready, but not for them: each waits until it can go
+   on, and the program meanwhile does. */
+static int io_uring_poll_retry_case(void) {
+    struct uring u;
+    if (uring_open(&u, 8)) return 80;
+    static char page[4096];
+    char got[64];
+
+    /* A write and a send with no room, whose peer stops sending. */
+    for (int op = 23; op <= 26; op += 3) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv)) return 81;
+        while (write(sv[0], page, sizeof page) > 0);
+        unet_push(&u, op, 1, sv[0], 0, (unsigned long)page, 1, 0, 0);
+        unet_run(&u, 1, 0, "full", 0);
+        shutdown(sv[1], SHUT_WR);
+        unet_run(&u, 0, 0, "peer-shut", 0);
+        while (read(sv[1], page, sizeof page) > 0);
+        unet_run(&u, 0, 1, "drained", 0);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* An eventfd with room, but not for so much. */
+    int counter = eventfd(10, 0);
+    unsigned long value = -6ul;
+    unet_push(&u, 23, 2, counter, 0, (unsigned long)&value, 8, 0, 0);
+    unet_run(&u, 1, 0, "eventfd-waits", 0);
+    unsigned long counts[2];
+    if (read(counter, &counts[0], 8) != 8) return 82;
+    unet_run(&u, 0, 1, "eventfd-written", 0);
+    if (read(counter, &counts[1], 8) != 8) return 83;
+    printf("eventfd: %lu %lu\n", counts[0], counts[1]);
+
+    /* A datagram to a named socket whose queue is full. */
+    struct sockaddr_un name = {.sun_family = AF_UNIX};
+    int name_len = snprintf(name.sun_path + 1, sizeof name.sun_path - 1, "pal-retry-%d", getpid());
+    name_len += offsetof(struct sockaddr_un, sun_path) + 1;
+    int server = socket(AF_UNIX, SOCK_DGRAM, 0), client = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (bind(server, (void *)&name, name_len)) return 84;
+    while (sendto(client, page, 4, MSG_DONTWAIT, (void *)&name, name_len) == 4);
+    struct iovec iov = {page, 3};
+    struct msghdr msg = {
+        .msg_name = &name, .msg_namelen = name_len, .msg_iov = &iov, .msg_iovlen = 1};
+    unet_push(&u, 9, 3, client, 0, (unsigned long)&msg, 1, 0, 0);
+    unet_run(&u, 1, 0, "sendmsg-waits", 0);
+    if (recv(server, got, sizeof got, 0) != 4) return 85;
+    unet_run(&u, 0, 1, "sendmsg-sent", 0);
+    close(server);
+    close(client);
+
+    /* A connection to a listener whose backlog is full. */
+    server = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(server, (void *)&name, name_len) || listen(server, 0)) return 86;
+    int filler[8], fillers = 0;
+    for (; fillers < 8; fillers++) {
+        filler[fillers] = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (connect(filler[fillers], (void *)&name, name_len)) break;
+    }
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    unet_push(&u, 16, 4, client, name_len, (unsigned long)&name, 0, 0, 0);
+    unet_run(&u, 1, 0, "connect-waits", 0);
+    if (accept(server, NULL, NULL) < 0) return 87;
+    unet_run(&u, 0, 1, "connected", 0);
+
+    /* A peek past the data there is. */
+    int sv[2], offset = 4;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 88;
+    if (setsockopt(sv[1], SOL_SOCKET, SO_PEEK_OFF, &offset, sizeof offset)) return 89;
+    if (write(sv[0], "abcd", 4) != 4) return 90;
+    unet_push(&u, 27, 5, sv[1], 0, (unsigned long)got, 16, MSG_PEEK, 0);
+    unet_run(&u, 1, 0, "peek-waits", 0);
+    if (write(sv[0], "ef", 2) != 2) return 91;
+    unet_run(&u, 0, 1, "peeked", 0);
+    printf("peek: %.2s\n", got);
+
+    /* The error queue of a socket with data and no error, on a loopback of
+       its own. */
+    if (unshare(CLONE_NEWNET)) return 94;
+    struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
+    int up = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ioctl(up, SIOCSIFFLAGS, &lo)) return 95;
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t to_len = sizeof to;
+    server = socket(AF_INET, SOCK_DGRAM, 0);
+    client = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(server, (void *)&to, to_len) || getsockname(server, (void *)&to, &to_len)) return 92;
+    if (sendto(client, page, 4, 0, (void *)&to, to_len) != 4) return 93;
+    struct iovec into = {got, sizeof got};
+    struct msghdr errors = {.msg_iov = &into, .msg_iovlen = 1};
+    unet_push(&u, 10, 6, server, 0, (unsigned long)&errors, 1, MSG_ERRQUEUE, 0);
+    unet_run(&u, 1, 1, "errors", 0);
+    return 0;
+}
+
 /* io_uring's timeouts: IORING_OP_TIMEOUT, _TIMEOUT_REMOVE and
    _LINK_TIMEOUT. */
 static struct timespec uto_short = {0, 10 * 1000 * 1000}, uto_long = {100, 0};
@@ -55072,6 +55167,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-personality")) return io_uring_personality_case();
     if (!strcmp(mode, "io-uring-async-credentials")) return io_uring_async_credentials_case();
     if (!strcmp(mode, "io-uring-poll-add")) return io_uring_poll_add_case();
+    if (!strcmp(mode, "io-uring-poll-retry")) return io_uring_poll_retry_case();
     if (!strcmp(mode, "io-uring-fs")) return io_uring_fs_case();
     if (!strcmp(mode, "io-uring-message")) return io_uring_message_case();
     if (!strcmp(mode, "io-uring-multishot")) return io_uring_multishot_case();

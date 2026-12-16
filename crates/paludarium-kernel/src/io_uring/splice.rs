@@ -11,8 +11,8 @@ use paludarium_host::FileHandle;
 use paludarium_types::Errno;
 
 use super::{
-    IOSQE_FIXED_FILE, POLL_IN_EVENTS, POLL_OUT_EVENTS, POLL_UNMASK, Ring, Waits, Work, file_of,
-    int_at, ready, u32_at, u64_at,
+    IOSQE_FIXED_FILE, POLL_IN_EVENTS, POLL_OUT_EVENTS, Ring, Waits, Work, file_of, int_at,
+    poll_for, ready, u32_at, u64_at,
 };
 use crate::files::Descriptor;
 use crate::syscalls::Context;
@@ -91,7 +91,7 @@ pub(super) fn run(
             };
             let waits = Waits {
                 file,
-                mask: POLL_UNMASK | mask,
+                mask: poll_for(mask),
                 kept: None,
                 found: (out.clone(), None),
                 edge: None,
@@ -131,9 +131,9 @@ fn issue(
     let flags = splice.flags & F_ALL;
     let waits = crate::files::splice::waits(files.0, files.1, flags);
     let side = || {
-        if !ready(files.0, POLL_IN_EVENTS | POLL_UNMASK) {
+        if !ready(files.0, poll_for(POLL_IN_EVENTS)) {
             Some(true)
-        } else if !ready(files.1, POLL_OUT_EVENTS | POLL_UNMASK) {
+        } else if !ready(files.1, poll_for(POLL_OUT_EVENTS)) {
             Some(false)
         } else {
             None

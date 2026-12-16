@@ -2035,7 +2035,7 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.72`), and `READ_IMPLIES_EXEC` makes what
+  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
   `mmap` and `mprotect` map readable executable too. Two more take effect at
   the next `execve`, as Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the
@@ -2229,6 +2229,18 @@ kernel.
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
     itself, the request is done as the call that did so returns.
+  - A file can be ready, but not for the request: an eventfd with room for a
+    smaller number, a socket whose datagram's destination or whose listener
+    has a full queue, or one with no data past `SO_PEEK_OFF`. The request is
+    tried 128 times (`APOLL_MAX_RETRY`), then waits as a blocking call does,
+    for something to change. What such a call does not wait for ends with
+    `EAGAIN` then: a receive with `MSG_ERRQUEUE` that finds only data, and a
+    read, a write or an accept of a nonblocking file.
+    While a write or a send waits for room, `POLLRDHUP` does not wake it: only
+    what waits to read asks for it (`io_poll_unmask`, as in Linux master).
+  - A send to an AF_UNIX datagram socket whose queue is full sends an empty
+    datagram once there is room, and completes with 0: the first try took
+    the data, as on Linux. An `IORING_OP_WRITE` sends it whole.
   - Work another thread adds ends that thread's interruptible wait as a
     signal would (`TIF_NOTIFY_SIGNAL`). With no signal to deliver, the call
     runs again as Linux's `arch_do_signal_or_restart` restarts it: a
@@ -3837,12 +3849,12 @@ kernel.
   `NSsid` lines of `/proc/<pid>/status` give a task's IDs there and in each
   namespace below it down to its own (0 for a group or session outside one). `clone3`'s
   `set_tid` gives the numbers a child takes, one for each namespace from
-  its own out, as Linux's `alloc_pid` checks them: `EINVAL` for more numbers
-  than namespaces, for one below 1 or from that namespace's `pid_max` on,
-  and for one other than 1 in a namespace with no init yet;
-  `EPERM` without `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user
-  namespace that owns the namespace; and `EEXIST` for a number that is
-  taken. The first namespace's numbers are the IDs paludarium knows tasks
+  its own out, checked in the order of Linux master's `alloc_pid`: `EINVAL`
+  for more numbers than namespaces; then for each number, `EINVAL` for one
+  below 1 or from that namespace's `pid_max` on, and `EPERM` without
+  `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` in the user namespace that
+  owns the namespace; and then for each, `EEXIST` for one that is taken, and
+  `EINVAL` for one other than 1 in a namespace with no init yet. The first namespace's numbers are the IDs paludarium knows tasks
   by, so there `set_tid` takes an ID no task, group or session has.
   `/proc/sys/kernel/pid_max` is the reader's PID namespace's, as Linux 6.14
   and later have it: 4194304 at first in each (`PID_MAX_LIMIT`; the first
@@ -3884,7 +3896,8 @@ kernel.
   again when no handler runs does so (`ppoll` and `pselect6` wait on), and
   `epoll_pwait` gives `EINTR`. Orphans of the namespace come to it, or to a
   child subreaper within the namespace. When it exits, every other process
-  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`);
+  of the namespace gets SIGKILL and none may join it any more (`ENOMEM`),
+  nor a namespace below it that has no init yet;
   its parent learns of the exit only once the rest is gone, its children
   reaped by the init, as Linux's `zap_pid_ns_processes`.
 
@@ -3995,9 +4008,9 @@ kernel.
     `IFLA_TARGET_NETNSID`, checked or not, and a strictly checked address
     dump with `IFA_TARGET_NETNSID`, show the link or addresses of the
     namespace that ID names (see Namespace IDs below), with that ID in
-    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) first, before
-    the link's name, as Linux 7.0's `rtnl_fill_ifinfo` puts it (Linux's
-    master branch puts it after the name), and `IFA_TARGET_NETNSID` first
+    the answer: `IFLA_TARGET_NETNSID` (`IFLA_IF_NETNSID`) after the
+    link's name, as Linux master's `rtnl_fill_ifinfo` puts it (7.0 puts
+    it before the name), and `IFA_TARGET_NETNSID` first
     in each address, as `inet_fill_ifaddr` and `inet6_fill_ifaddr` put
     it; an `AF_UNSPEC` dump's MCTP addresses are still the socket's own
     namespace's. An ID none has is `EINVAL`, and a namespace whose
@@ -4018,7 +4031,9 @@ kernel.
     its range is `ERANGE`, a rejected attribute (`IFLA_PERM_ADDRESS` and
     others) `EINVAL`, and so is an attribute of a type from the policy's
     `strict_start_type` on (`RTA_NH_ID`, `IFLA_DPLL_PIN`) that is of
-    another length, marked nested or not, or not named. Strictly, a type
+    another length, marked nested or not, or not named. The policy the
+    extended acknowledgement shows for a big-endian attribute
+    (`RTA_FLOWLABEL`) has its byte order, as on Linux master. Strictly, a type
     of 0 or past the last and bytes left over are `EINVAL`; unchecked, they
     are passed over, and a link dump whose attributes break the policy
     takes none of them. A change of the link takes one of
@@ -4179,7 +4194,9 @@ kernel.
     `EHOSTUNREACH` once ARP gives up, 3 seconds later (three probes a
     second apart, `mcast_probes`), as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
-    the loopback is down, and where answers come back to no one), and a
+    the loopback is down, where answers come back to no one, and where the
+    socket's `IP_MINTTL` or `IPV6_MINHOPCOUNT` is more than the default TTL
+    or hop limit, which the error goes with), and a
     datagram, as one to a loopback address, which `arp_process` takes no
     request for, waits and is dropped then, each that waited bringing
     ICMP's host unreachable back over the loopback, which only a socket
@@ -4464,8 +4481,10 @@ kernel.
     `netlink_cmsg_listen_all_nsid` do.
   - **The link:** `RTM_GETLINK` answers with `lo` (index 1), in a dump or
     for its index or `IFLA_IFNAME` (`ENODEV` for another), with Linux
-    7.0's attributes in its order: its flags, name, queue, state, MTU,
-    queues, segment sizes, carrier, queueing discipline, statistics (left out
+    master's attributes in its order: its flags, name (alone with
+    `RTEXT_FILTER_NAME_ONLY` in `IFLA_EXT_MASK`), queue, state, MTU,
+    queues, segment sizes, pacing offload (`IFLA_PACING_OFFLOAD`, always
+    off), carrier, queueing discipline, statistics (left out
     with `RTEXT_FILTER_SKIP_STATS` in `IFLA_EXT_MASK`), XDP, map, and its
     MCTP, IPv4 and IPv6 settings (`IFLA_AF_SPEC`, as a kernel built with
     MCTP gives it), so `ip -d link` gives
@@ -4479,7 +4498,9 @@ kernel.
     to be resolved, and no VIFs. Strictly it takes an `ifinfomsg` alone with
     nothing in it, as `ipmr_valid_dumplink` does; an `RTNL_FAMILY_IP6MR`
     dump has no handler of its own, so it is the ordinary link dump.
-    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`. An
+    `RTM_NEWLINK` and `RTM_SETLINK` bring it up or down with `IFF_UP`, and
+    turn its pacing offload off but not on (`EOPNOTSUPP`, as for a device
+    without it). An
     index that is not positive names no link, so the name does, as
     `rtnl_getlink` and `rtnl_setlink` take it (`EINVAL` without one);
     `RTM_NEWLINK` takes no negative index (`EINVAL`).
@@ -5444,7 +5465,7 @@ kernel.
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
-  one's where that namespace maps no root; the directory, `task` and `fdinfo` (0555) are the process's
+  one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
   the mode, 0400 for `environ`, `auxv`, `pagemap`, `io`, `personality` and `syscall`, 0644 for `comm`, 0600 for
   `mem`, 0200 for `clear_refs` and 0444 for the other files.
@@ -5607,9 +5628,9 @@ kernel.
   or namespaces but its PID and user ones, in `/proc/<pid>` and `/proc/self`
   as in `task/<pid>`. Its `fd` and `fdinfo` list nothing, so `execveat`
   through `/proc/self/fd/<n>` or `/dev/fd/<n>` is `ENOENT`; `maps`, `smaps` and
-  `cmdline` read nothing; its files but its directory are root's, as a
-  zombie's are (see limitations), so `environ`, `auxv`, `pagemap` and `mem` are
-  `EACCES`, and `ESRCH` for root; `smaps_rollup` is `ESRCH` for any reader
+  `cmdline` read nothing; its files stay its own, as a zombie's do (see
+  limitations), so `environ`, `auxv`, `pagemap` and `mem` are `ESRCH` for its
+  user and root, and `EACCES` for others; `smaps_rollup` is `ESRCH` for any reader
   (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mounts`,
   `mountinfo` and `mountstats` are `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
   `FDSize` of 0; and `stat` has no sizes or addresses. A zombie process keeps
@@ -5674,9 +5695,9 @@ kernel.
   their mode lets), as Linux's `__mem_open` and `pagemap_open` refuse a
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
-  leader that ended before its other threads. Its files but its
-  directory are root's, as on the CI runners' kernel (see limitations), so
-  their mode lets only root open them, and any other reader gets `EACCES`.
+  leader that ended before its other threads. Its files stay its
+  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the
   thread's execution domain and flags in 8 hex digits and a newline, as
@@ -6344,7 +6365,9 @@ kernel.
   `name_to_handle_at` gives with `AT_HANDLE_FID`. A pidfd's adds `Pid:` and
   `NSpid:`, as `pidfd_show_fdinfo`: the number of its process (or thread) in
   the first PID namespace, that of `/proc`, a zombie's too, or -1 once it is
-  reaped, then its numbers in each namespace below down to its own. The other kinds add Linux's lines
+  reaped, then its numbers in each namespace below down to its own. A perf
+  event's adds the type it was opened with, its PMU's and its configurations,
+  as `perf_show_fdinfo`. The other kinds add Linux's lines
   too. After the first four come `lock:` lines (`show_fd_locks`): the
   description's `flock` lock, then each record lock set through it that the
   process's table or the description owns, in the file's order (each owner's
@@ -7700,7 +7723,7 @@ kernel.
   With `BPF_F_STRICT_ALIGNMENT`, and without `BPF_F_ANY_ALIGNMENT`, the
   verifier requires every access to be aligned to its size, as Linux's
   `check_ptr_alignment` does: through the context ("misaligned context
-  access off %s+%d+%d size %d"), a map's value ("misaligned value
+  access off %s+%d size %d"), a map's value ("misaligned value
   access ..."), a lookup's result before its null check, and a scalar
   ("misaligned access ...", checked before the access is refused), all
   `EACCES`. The stack, and every `BPF_ATOMIC`, is aligned whatever the
@@ -7860,7 +7883,7 @@ kernel.
   byte within the 512 bytes ("invalid variable-offset read from stack
   R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
   pointer), and aligned by the offset's known bits ("misaligned stack
-  access off %s+%d+%d size %d", `EACCES`). Such a store leaves each of
+  access off %s+%d size %d", `EACCES`). Such a store leaves each of
   those bytes one the verifier does not know, or 0 where it was 0 and the
   store writes 0, and such a load is 0 where every byte was 0, and
   unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
@@ -7980,9 +8003,8 @@ kernel.
   the walk, along every chain of calls, each function's stack depth,
   rounded up to 16 bytes as with the JIT, adds up to 512 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
-  `BPF_LOG_STATS` the log gives each function's stack depth and the most
-  a chain of calls takes ("stack depth %d+%d max %d", as the test
-  machines' 7.0 writes it).
+  `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
+  depth max %d", as Linux master writes it).
 
 - After the walk, a program is as long as Linux's rewrites make it,
   though the interpreter runs the instructions as loaded. A conditional
@@ -8240,12 +8262,13 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in 7.0's words where the two kernels word it
-  differently, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and
-  `log_true_size` gives its length. A program loaded is a descriptor,
+  `log_true_size` gives its length. Master's `BPF_COMMON_ATTRS` gives such
+  a log in a `struct bpf_common_attr`, to `BPF_MAP_CREATE` too, which
+  writes which attribute is wrong. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with
   maps' descriptors taken out, as Linux's `bpf_prog_calc_tag`), its memory

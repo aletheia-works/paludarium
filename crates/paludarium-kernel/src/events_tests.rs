@@ -2035,6 +2035,9 @@ fn a_listener_s_least_ttl_holds_for_its_requests() {
             assert_eq!(readable(&mut f, listener), opens, "{v6} {value}");
             if opens == 1 {
                 let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+                // The accepted socket has what its listener took by then.
+                let (level, name) = if v6 { (41, 73) } else { (0, 21) };
+                assert_eq!(int_option(&mut f, server, level, name), (0, 64));
                 assert_eq!(f.ret(3, [server, 0, 0, 0, 0, 0]), 0);
             }
             assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
@@ -2098,6 +2101,128 @@ fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
         version_option(&mut f, listener, v6, [(0, 21), (41, 73)], 0);
         assert_eq!(tcp_counts(&mut f)[2], before + 1, "{v6}");
     }
+}
+/// A veth pair, `va` (1000) and `vb` (1001), both up, in a new network
+/// namespace, with 10.0.0.1/24 and 2001:db8::1/64 on `va`.
+fn veth_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let link = |index: u32, flags: u32| [0, index, flags, flags].map(u32::to_le_bytes).concat();
+    let mut peer = link(1001, 0);
+    peer.extend(attribute(3, b"vb\0"));
+    let mut info = attribute(1, b"veth\0");
+    info.extend(attribute(2, &attribute(1, &peer)));
+    let mut pair = link(1000, 0);
+    pair.extend(attribute(3, b"va\0"));
+    pair.extend(attribute(18, &info));
+    let v4 = attribute(2, &[10, 0, 0, 1]);
+    let v6 = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6 = attribute(2, &v6);
+    // The IPv6 one without duplicate address detection.
+    let address = |head: [u8; 4], local: &[u8]| {
+        let index = 1000u32.to_le_bytes();
+        [&head[..], &index[..], local].concat()
+    };
+    for (kind, payload) in [
+        (16, pair),
+        (16, link(1, 1)),
+        (16, link(1001, 1)),
+        (16, link(1000, 1)),
+        (20, address([2, 24, 0, 0], &v4)),
+        (20, address([10, 64, 2, 0], &v6)),
+    ] {
+        let len = netlink_request(&f, DATA, kind, 0x405, 1, &payload);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4], "{kind}");
+    }
+    f
+}
+#[test]
+fn a_connecting_socket_takes_no_unreachable_of_less_ttl() {
+    connecting_past_unreachables(false);
+}
+#[test]
+fn a_connecting_ipv6_socket_takes_no_unreachable_of_fewer_hops() {
+    connecting_past_unreachables(true);
+}
+fn connecting_past_unreachables(v6: bool) {
+    const SECOND: u64 = 1_000_000_000;
+    // `IP_MINTTL` or `IPV6_MINHOPCOUNT`.
+    const LEAST: [(u64, u64); 2] = [(0, 21), (41, 73)];
+    let start = 10 * SECOND;
+    let mut f = veth_fixture();
+    let connect = |f: &mut Fixture, ttl: u8, least: u8| {
+        f.host.now.store(start, Ordering::SeqCst);
+        let client = f.ret(41, [if v6 { 10 } else { 2 }, 1 | 0x800, 0, 0, 0, 0]);
+        if ttl > 0 {
+            hops(f, client, v6, ttl);
+        }
+        version_option(f, client, v6, LEAST, least);
+        // Nobody has 10.0.0.9 or 2001:db8::9.
+        let len = if v6 {
+            let mut address = [0; 28];
+            address[..4].copy_from_slice(&[10, 0, 0x1b, 0x58]);
+            address[8..12].copy_from_slice(&[0x20, 1, 0xd, 0xb8]);
+            address[23] = 9;
+            f.mem.write(GuestAddr(DATA), &address).unwrap();
+            28
+        } else {
+            inet_address(f, DATA, [10, 0, 0, 9], 7000);
+            16
+        };
+        let connected = f.ret(42, [client, DATA, len, 0, 0, 0]);
+        assert_eq!(connected, Errno(115).to_syscall_return());
+        client
+    };
+    // Its `SO_ERROR` at `at` milliseconds after the connect.
+    let error = |f: &mut Fixture, client: u64, at: u64| {
+        let now = start + at * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+        int_option(f, client, 1, 4)
+    };
+    // The error goes with the default TTL, 64, whatever the socket's is:
+    // what Linux master compares, and v7.0 over IPv6 alone.
+    for (ttl, least, taken) in [
+        (0, 64, true),
+        (0, 65, false),
+        (10, 64, true),
+        (255, 200, false),
+    ] {
+        let client = connect(&mut f, ttl, least);
+        assert_eq!(error(&mut f, client, 2_999), (0, 0));
+        let expected = if taken { 113 } else { 0 };
+        assert_eq!(
+            error(&mut f, client, 3_000),
+            (0, expected),
+            "{v6} {ttl} {least}"
+        );
+        assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    }
+    // The SYN of second 4 waits for its neighbour again, and brings
+    // another error, which a lower minimum takes.
+    let client = connect(&mut f, 0, 65);
+    assert_eq!(error(&mut f, client, 3_000), (0, 0));
+    version_option(&mut f, client, v6, LEAST, 64);
+    assert_eq!(error(&mut f, client, 6_999), (0, 0));
+    assert_eq!(error(&mut f, client, 7_000), (0, 113), "{v6}");
+    assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    // Where none is taken, the handshake's tries run out.
+    let client = connect(&mut f, 0, 65);
+    for at in [3, 7, 14, 22, 38, 70, 130] {
+        assert_eq!(error(&mut f, client, at * 1000), (0, 0), "{v6} {at}");
+    }
+    assert_eq!(error(&mut f, client, 131_000), (0, 110), "{v6}");
+    assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
 }
 #[test]
 fn each_namespace_counts_its_own_side_of_a_tcp_connection() {

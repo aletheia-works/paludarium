@@ -12,7 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use paludarium_mmu::{MappingKind, Prot};
-use paludarium_types::GuestAddr;
+use paludarium_types::{GuestAddr, PAGE_SIZE};
 
 const DATA: u64 = 0x600000;
 const SIZE: u64 = 0x40000;
@@ -855,9 +855,9 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
             "at the frame pointer: -13",
             "  log invalid read from stack R10 off=0 size=8",
             "misaligned: -13",
-            "  log misaligned stack access off 0+0+-4 size 8",
+            "  log misaligned stack access off 0+-4 size 8",
             "misaligned through a moved pointer: -13",
-            "  log misaligned stack access off 0+-6+0 size 4",
+            "  log misaligned stack access off -6+0 size 4",
             "part of a spilled pointer: -13",
             "  log invalid size of register fill",
             "pointer spilled in part: -13",
@@ -881,7 +881,7 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
             "unknown branch to a bad read: -13",
             "  log R0 invalid mem access 'scalar'",
             "sleepable: -22",
-            "  log Only fentry/fexit/fmod_ret, lsm, iter, uprobe, and struct_ops programs can be sleepable",
+            "  log Program of this type cannot be sleepable",
             "named, not GPL, an attach type: loaded",
             "  prog_type:\t1",
             "  prog_tag:\t59f4a931744dcdc6",
@@ -1756,6 +1756,323 @@ fn digest(insns: &[Insn]) -> [u8; 32] {
         .map(|&b| crate::bpf_verifier::Insn::decode(b))
         .collect();
     crate::bpf_prog::digest(&insns)
+}
+
+/// The log of master's `struct bpf_common_attr`: the verifier's where the
+/// program's attributes have none, and the same one where both have.
+#[test]
+fn the_common_attributes_give_a_log() {
+    let mut e = Env::new();
+    // r0 is not set.
+    let load = |e: &mut Env, p: &ProgAttr, level: u32, size: u32| {
+        let mut common = [0u8; 20];
+        common[..8].copy_from_slice(&LOG.to_le_bytes());
+        common[8..12].copy_from_slice(&size.to_le_bytes());
+        common[12..16].copy_from_slice(&level.to_le_bytes());
+        e.put(INSNS, &[exit()].concat());
+        e.put(ATTR, &p.bytes());
+        e.put(IN, &common);
+        e.put(LOG, &[0; 64]);
+        e.call(BPF, [PROG_LOAD | 1 << 16, ATTR, 168, IN, 20, 0])
+    };
+    let word = |e: &Env, at: u64| {
+        let mut b = [0; 4];
+        e.m.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let (acces, einval) = (-13, -22);
+    assert_eq!(load(&mut e, &ProgAttr::new(1), 1, LOG_SIZE), acces);
+    let mut text = [0; 11];
+    e.m.read(GuestAddr(LOG), &mut text).unwrap();
+    assert_eq!(&text, b"R0 !read_ok");
+    // Its length goes to the structure the log is of.
+    assert_ne!(word(&e, IN + 16), 0);
+    assert_eq!(word(&e, ATTR + 140), 0);
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 1, LOG_SIZE), acces);
+    assert_eq!(word(&e, IN + 16), 0);
+    assert_ne!(word(&e, ATTR + 140), 0);
+    // Two logs, and one that is not valid.
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 2, LOG_SIZE), einval);
+    assert_eq!(load(&mut e, &ProgAttr::logged(1), 1, LOG_SIZE - 1), einval);
+    assert_eq!(load(&mut e, &ProgAttr::new(1), 0, LOG_SIZE), einval);
+}
+
+/// Two pages, the second of which no one may write, with nothing mapped on
+/// either side of them.
+const ISLAND: u64 = 0x70_0000;
+const READ_ONLY: u64 = ISLAND + PAGE_SIZE;
+
+impl Env {
+    /// `READ_ONLY` holds `tail` at its start.
+    fn island(&self, tail: &[u8]) {
+        let pages = 2 * PAGE_SIZE;
+        self.m
+            .map_shared(
+                Some(GuestAddr(ISLAND)),
+                pages,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        self.put(READ_ONLY, tail);
+        self.m
+            .protect_shared(GuestAddr(READ_ONLY), PAGE_SIZE, Prot::READ)
+            .unwrap();
+    }
+}
+
+/// A `struct bpf_common_attr` of a log, without its last member.
+fn common(level: u32, buf: u64, size: u32) -> [u8; 16] {
+    let mut b = [0; 16];
+    b[..8].copy_from_slice(&buf.to_le_bytes());
+    b[8..12].copy_from_slice(&size.to_le_bytes());
+    b[12..].copy_from_slice(&level.to_le_bytes());
+    b
+}
+
+const WITH_COMMON: u64 = 1 << 16;
+const E2BIG: i64 = -7;
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
+const ENOSPC: i64 = -28;
+
+/// What is wrong with the two structures of a call comes before the command,
+/// the union's faults before the common attributes': in each row all that is
+/// wrong in the rows after it is wrong too, or could be.
+#[test]
+fn a_call_gives_the_first_fault_of_its_structures() {
+    let mut e = Env::new();
+    e.island(&[]);
+    let end = ISLAND + 2 * PAGE_SIZE;
+    e.put(ISLAND + 200, &[1]);
+    let no_command = 1000 | WITH_COMMON;
+    for (what, attr, size, common, common_size, gives) in [
+        ("union of more than a page", 8, 4097, 8, 4097, E2BIG),
+        ("its tail not there", end - 168, 169, 8, 4097, EFAULT),
+        // The union starts before the island, and its tail is in it.
+        ("its tail not 0", ISLAND - 8, 209, 8, 4097, E2BIG),
+        ("it is not there", ISLAND - 8, 200, 8, 4097, EFAULT),
+        ("common of more than a page", ISLAND, 168, 8, 4097, E2BIG),
+        ("its tail not there", ISLAND, 168, end - 20, 21, EFAULT),
+        ("its tail not 0", ISLAND, 168, ISLAND - 8, 209, E2BIG),
+        ("it is not there", ISLAND, 168, ISLAND - 8, 20, EFAULT),
+        ("no such command", ISLAND, 168, ISLAND, 20, EINVAL),
+        ("nor with nothing given", 0, 0, 0, 0, EINVAL),
+    ] {
+        let args = [no_command, attr, size, common, common_size, 0];
+        assert_eq!(e.call(BPF, args), gives, "{what}");
+    }
+    // Without the flag the last two arguments are not looked at.
+    e.put(ATTR, &[0; 168]);
+    e.put(ATTR, &[2, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 1]);
+    let fd = e.call(BPF, [0, ATTR, 168, 8, 4097, 0]);
+    assert!(fd >= 0, "{fd}");
+}
+
+/// What becomes of the log comes before what becomes of the command: where
+/// its length cannot be written, then where its text cannot, then one that
+/// is too short, then the command's own error. `log_true_size` is the whole
+/// text's, with its NUL, in each.
+#[test]
+fn a_log_s_fault_comes_before_the_command_s() {
+    let mut e = Env::new();
+    let line = "Invalid map_extra.\n";
+    let whole = line.len() as u32 + 1;
+    // The last member of the one at the island's end is read only.
+    e.island(&[]);
+    let split = READ_ONLY - 16;
+    let map = |extra: u8| {
+        let mut a = [0u8; 168];
+        a[..13].copy_from_slice(&[2, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 1]);
+        a[64] = extra;
+        a
+    };
+    let mut create = |extra: u8, at: u64, level: u32, buf: u64, size: u32| {
+        e.put(ATTR, &map(extra));
+        e.put(at, &common(level, buf, size));
+        e.put(LOG, &[0xee; 64]);
+        let r = e.call(BPF, [WITH_COMMON, ATTR, 168, at, 20, 0]);
+        (r, e.word(at + 16), e.get(LOG, 24))
+    };
+    let held = |text: &str| {
+        let mut b = text.as_bytes().to_vec();
+        b.push(0);
+        b.resize(24, 0xee);
+        b
+    };
+    assert_eq!(create(1, split, 1, LOG, 8), (EFAULT, 0, held("extra.\n")));
+    assert_eq!(create(1, IN, 1, 8, 64), (EFAULT, whole, vec![0xee; 24]));
+    assert_eq!(create(1, IN, 1, LOG, 8), (ENOSPC, whole, held("extra.\n")));
+    // BPF_LOG_FIXED, 8: the start of the text, not its end.
+    assert_eq!(create(1, IN, 9, LOG, 8), (ENOSPC, whole, held("Invalid")));
+    // Just too short, and just long enough.
+    let end = held(&line[1..]);
+    assert_eq!(create(1, IN, 1, LOG, whole - 1), (ENOSPC, whole, end));
+    assert_eq!(create(1, IN, 1, LOG, whole), (EINVAL, whole, held(line)));
+    // A level with no buffer only counts.
+    let none = vec![0xee; 24];
+    assert_eq!(create(1, IN, 1, 0, 0), (EINVAL, whole, none.clone()));
+    assert_eq!(create(1, IN, 0, 0, 0), (EINVAL, 0, none.clone()));
+
+    // A map that could be made is not there where its log's length cannot
+    // be written: no descriptor, and no ID.
+    assert_eq!(create(0, split, 1, LOG, 8), (EFAULT, 0, none.clone()));
+    let next_id = |e: &mut Env, command: u64| {
+        e.put(ATTR, &[0; 12]);
+        e.call(BPF, [command, ATTR, 12, 0, 0, 0])
+    };
+    assert_eq!(next_id(&mut e, 12), -2);
+    assert_eq!(e.map(2, 4, 8, 1, 0), 3);
+    // Both ways of access are refused after the log.
+    let both = {
+        let mut a = map(0);
+        a[16] = 1 << 3 | 1 << 4;
+        a
+    };
+    for (at, gives) in [(split, EFAULT), (IN, EINVAL)] {
+        e.put(ATTR, &both);
+        e.put(at, &common(1, LOG, 64));
+        assert_eq!(e.call(BPF, [WITH_COMMON, ATTR, 168, at, 20, 0]), gives);
+    }
+    assert_eq!(e.word(IN + 16), 0);
+
+    // So for a program: one that is taken, with a log too short.
+    e.put(IN, &common(1, LOG, 8));
+    e.put(INSNS, &[mov(0, 0), exit()].concat());
+    e.put(ATTR, &ProgAttr::new(2).bytes());
+    let load = PROG_LOAD | WITH_COMMON;
+    assert_eq!(e.call(BPF, [load, ATTR, 168, IN, 20, 0]), ENOSPC);
+    e.put(split, &common(1, LOG, LOG_SIZE));
+    assert_eq!(e.call(BPF, [load, ATTR, 168, split, 20, 0]), EFAULT);
+    assert_eq!(next_id(&mut e, 11), -2);
+}
+
+/// The lines of a map's attributes that a program cannot mistake for
+/// another's, with more than one wrong: the first is the one logged.
+#[test]
+fn a_map_s_first_wrong_attribute_is_the_one_logged() {
+    let mut e = Env::new();
+    let null = e.open("/dev/null", 0) as u32;
+    type Fields<'a> = &'a [(usize, u32)];
+    // Each field is wrong alone; every row but the last leaves the rows
+    // after it wrong too. 16 is the flags: a token (1 << 16), a node.
+    let rows: [(Fields<'_>, i64, &str); 13] = [
+        (&[(160, 1)], EINVAL, "Invalid attr.\n"),
+        (
+            &[(60, 1), (52, 1)],
+            EINVAL,
+            "btf_vmlinux_value_type_id can only be used with struct_ops maps.\n",
+        ),
+        (
+            &[(0, 26), (60, 1), (52, 1)],
+            EINVAL,
+            "btf_vmlinux_value_type_id is mutually exclusive with btf_key_type_id and \
+             btf_value_type_id.\n",
+        ),
+        (&[(52, 1), (64, 1)], EINVAL, "Invalid btf_value_type_id.\n"),
+        (&[(64, 1), (16, 4), (24, 9)], EINVAL, "Invalid map_extra.\n"),
+        (&[(16, 4), (24, 9), (0, 99)], EINVAL, "Invalid numa_node.\n"),
+        (&[(0, 99), (4, 5)], EINVAL, "Invalid map_type.\n"),
+        // The type's own checks have no line.
+        (&[(4, 5), (16, 1 << 16), (76, 999)], EINVAL, ""),
+        (
+            &[(16, 1 << 16), (76, 999), (28, 45)],
+            EBADF,
+            "Invalid map_token_fd.\n",
+        ),
+        (
+            &[(28, 45), (52, 1), (56, 1), (48, 999)],
+            EINVAL,
+            "Invalid map_name.\n",
+        ),
+        (
+            &[(52, 1), (56, 1), (48, 999), (88, 1)],
+            EBADF,
+            "Invalid btf_fd.\n",
+        ),
+        (&[(52, 1), (56, 1), (48, null)], EINVAL, "Invalid btf_fd.\n"),
+        (&[(88, 32)], EINVAL, "Invalid excl_prog_hash_size.\n"),
+    ];
+    for (wrong, gives, line) in rows {
+        let mut a = [0u8; 168];
+        a[..13].copy_from_slice(&[2, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 1]);
+        for &(at, v) in wrong {
+            a[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        e.put(ATTR, &a);
+        e.put(IN, &common(1, LOG, 128));
+        e.put(LOG, &[0; 128]);
+        let r = e.call(BPF, [WITH_COMMON, ATTR, 168, IN, 20, 0]);
+        let log = e.get(LOG, 128);
+        let end = log.iter().position(|&b| b == 0).unwrap();
+        let logged = std::str::from_utf8(&log[..end]).unwrap();
+        assert_eq!((r, logged), (gives, line), "{wrong:?}");
+    }
+}
+
+/// Which of a load's two logs is written, and which is told the length: the
+/// one with a buffer, or the program's own where neither or both have one.
+#[test]
+fn a_load_s_log_is_the_one_with_a_buffer() {
+    let mut e = Env::new();
+    const NONE: (u32, u64, u32) = (0, 0, 0);
+    const COUNTS: (u32, u64, u32) = (1, 0, 0);
+    const WHOLE: (u32, u64, u32) = (1, LOG, LOG_SIZE);
+    #[derive(Debug, PartialEq)]
+    enum Told {
+        Neither,
+        Own,
+        Shared,
+    }
+    let refused = -13;
+    for (own, shared, gives, told) in [
+        (NONE, NONE, refused, Told::Neither),
+        (COUNTS, NONE, refused, Told::Own),
+        (NONE, COUNTS, refused, Told::Neither),
+        (COUNTS, COUNTS, refused, Told::Own),
+        (WHOLE, NONE, refused, Told::Own),
+        (WHOLE, COUNTS, refused, Told::Own),
+        (NONE, WHOLE, refused, Told::Shared),
+        (COUNTS, WHOLE, refused, Told::Shared),
+        (WHOLE, WHOLE, refused, Told::Own),
+        // Not the same log: the level, the buffer, the size.
+        (WHOLE, (2, LOG, LOG_SIZE), EINVAL, Told::Neither),
+        (WHOLE, (1, LOG + 1, LOG_SIZE), EINVAL, Told::Neither),
+        (WHOLE, (1, LOG, LOG_SIZE - 1), EINVAL, Told::Neither),
+        // No log at all, beside one that is.
+        ((0, LOG, 8), WHOLE, EINVAL, Told::Neither),
+        ((1, LOG, 0), WHOLE, EINVAL, Told::Neither),
+        ((1, 0, 8), WHOLE, EINVAL, Told::Neither),
+        ((16, 0, 0), WHOLE, EINVAL, Told::Neither),
+        (WHOLE, (16, 0, 0), EINVAL, Told::Neither),
+        ((1, LOG, 1 << 30), NONE, EINVAL, Told::Neither),
+    ] {
+        let p = ProgAttr {
+            log_level: own.0,
+            log_buf: own.1,
+            log_size: own.2,
+            ..ProgAttr::new(1)
+        };
+        // R0 is not set.
+        e.put(INSNS, &exit());
+        e.put(ATTR, &p.bytes());
+        e.put(IN, &common(shared.0, shared.1, shared.2));
+        e.put(IN + 16, &[0; 4]);
+        let r = e.call(BPF, [PROG_LOAD | WITH_COMMON, ATTR, 168, IN, 20, 0]);
+        let is = match (e.word(ATTR + 140), e.word(IN + 16)) {
+            (0, 0) => Told::Neither,
+            (_, 0) => Told::Own,
+            (0, _) => Told::Shared,
+            both => panic!("{both:?}"),
+        };
+        assert_eq!((r, is), (gives, told), "{own:?} {shared:?}");
+    }
+    // A union that ends before the member is told nothing.
+    e.put(ATTR, &ProgAttr::logged(1).bytes());
+    e.put(ATTR + 140, &[0xee; 4]);
+    assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 140, 0, 0, 0]), refused);
+    assert_eq!(e.word(ATTR + 140), 0xeeee_eeee);
 }
 
 /// `insns` loaded with `fds` as the `fd_array`, `cnt` of them bound as the

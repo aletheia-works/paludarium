@@ -1776,7 +1776,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`0xffffffff` は問い合わせだけです）。新しいスレッドとプロセスはそれを継ぎ、
   `execve` は `READ_IMPLIES_EXEC` を、set-ID のプログラムなら `PER_CLEAR_ON_SETID` も
   落として保ちます。Linux と同じく、3 つの設定はゲストに見えるものを変えます。
-  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.72`）と
+  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.` にマイナーバージョン + 60 を続けたもの）と
   答え、`READ_IMPLIES_EXEC` なら `mmap` と `mprotect` は読めるマッピングを実行もできる
   ようにします。Linux の `load_elf_binary` と同じく、さらに 2 つは次の `execve` で
   効きます。`ADDR_COMPAT_LAYOUT` なら、アドレスを決めないマッピング（インタープリターも）
@@ -1930,6 +1930,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - ファイルの準備ができると、要求は投入したスレッドのタスクワークとしてもう一度実行されます
     （`io_poll_task_func`）。別のプロセスのスレッドが準備したときも同じです。そのスレッド自身が
     準備したときは、準備した呼び出しが戻るときに終わっています。
+  - ファイルの準備ができていても、その要求は進めないことがあります。もっと小さい数なら入る
+    eventfd、データグラムの宛先やリスナーのキューがいっぱいのソケット、`SO_PEEK_OFF` より先に
+    データのないソケットです。要求は 128 回まで試され（`APOLL_MAX_RETRY`）、その後はブロックする
+    呼び出しと同じく、何かが変わるのを待ちます。そうした呼び出しでも待たないものは、そこで
+    `EAGAIN` で終わります。データしかないときの `MSG_ERRQUEUE` 付きの受信と、ノンブロッキングの
+    ファイルの読み取り、書き込み、accept です。相手が送信をやめたことは、
+    読む側だけのイベントで、空きを待つ書き込みと送信は起こしません（Linux master の
+    `io_poll_unmask`）。
+  - キューがいっぱいの AF_UNIX データグラムソケットへの送信は、空きができると空のデータグラムを
+    送り、0 で完了します。Linux と同じく、最初の試行がデータを取り出しているためです。
+    `IORING_OP_WRITE` は全体を送ります。
   - 別のスレッドが加えたタスクワークは、シグナルと同じく、そのスレッドの割り込み可能な待ちを
     終わらせます（`TIF_NOTIFY_SIGNAL`）。届けるシグナルがなければ、Linux の
     `arch_do_signal_or_restart` が再開するとおりに呼び出しはもう一度実行されます。ブロックする
@@ -3252,11 +3263,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   見せます。`mount` で作った proc ファイルシステムは、マウントした名前空間の ID を見せます（後述）。`/proc/<pid>/status` の `NStgid`、`NSpid`、`NSpgid`、`NSsid` の行は、
   タスクの ID を、そこと、その下から自分の名前空間までのそれぞれの名前空間で示します
   （名前空間の外のグループやセッションは 0）。`clone3` の `set_tid` は、子が取る番号を
-  自分の名前空間から外へ 1 つずつ与え、Linux の `alloc_pid` と同じく確かめます。名前空間より
-  多い番号、1 より小さいかその名前空間の `pid_max` 以上の番号、init がまだない
-  名前空間での 1 以外の番号は `EINVAL`、その名前空間を持つユーザー名前空間で
-  `CAP_SYS_ADMIN` も `CAP_CHECKPOINT_RESTORE` もなければ `EPERM`、使われている番号は
-  `EEXIST` です。最初の名前空間の番号は paludarium がタスクを呼ぶ ID なので、そこでの
+  自分の名前空間から外へ 1 つずつ与え、Linux の master の `alloc_pid` と同じ順で確かめます。
+  名前空間より多い番号は `EINVAL` です。次に番号ごとに、1 より小さいかその名前空間の `pid_max`
+  以上なら `EINVAL`、その名前空間を持つユーザー名前空間で `CAP_SYS_ADMIN` も
+  `CAP_CHECKPOINT_RESTORE` もなければ `EPERM` です。そのあと番号ごとに、使われていれば
+  `EEXIST`、init がまだない名前空間で 1 以外なら `EINVAL` です。最初の名前空間の番号は paludarium がタスクを呼ぶ ID なので、そこでの
   `set_tid` は、どのタスク・グループ・セッションも持っていない ID を取ります。
   `/proc/sys/kernel/pid_max` は、Linux 6.14 以降と同じく、読み手の PID 名前空間のものです。
   どの名前空間でも 4194304（`PID_MAX_LIMIT`。最初のものは systemd が起動する 64 ビットの
@@ -3293,7 +3304,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`ppoll` と `pselect6` は待ち続けます）、`epoll_pwait` は `EINTR` を返します。
   名前空間の孤児は init か、名前空間の中の子のサブリーパーに引き取られます。init が
   終わると、名前空間のほかのプロセスはすべて SIGKILL を受け、名前空間にはもう入れません
-  （`ENOMEM`）。init の親は、Linux の `zap_pid_ns_processes` と同じく、残りがいなくなって
+  （`ENOMEM`）。その下にあって、まだ init のない名前空間にも入れません。init の親は、Linux の `zap_pid_ns_processes` と同じく、残りがいなくなって
   から（init の子は init が刈り取ります）init の終了を知ります。
 
 - 新しいネットワーク名前空間には、Linux の `loopback_net_init` と同じく、ループバックの
@@ -3387,9 +3398,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - **ID で指したほかの名前空間:** `IFLA_TARGET_NETNSID` を付けたリンクのダンプと取得
     （検査の有無にかかわらず）と、`IFA_TARGET_NETNSID` を付けた厳密な検査のアドレスの
     ダンプは、その ID が指す名前空間（後述の名前空間の ID を参照）のリンクやアドレスを
-    見せます。答えにはその ID を載せます。リンクでは、Linux 7.0 の `rtnl_fill_ifinfo` と
-    同じく名前より前の先頭の `IFLA_TARGET_NETNSID`（`IFLA_IF_NETNSID`）です（Linux の
-    master ブランチは名前の後に置きます）。アドレスでは、`inet_fill_ifaddr`、
+    見せます。答えにはその ID を載せます。リンクでは、Linux master の `rtnl_fill_ifinfo` と
+    同じく名前の後の `IFLA_TARGET_NETNSID`（`IFLA_IF_NETNSID`）です（7.0 は名前の前に
+    置きます）。アドレスでは、`inet_fill_ifaddr`、
     `inet6_fill_ifaddr` と同じくそれぞれの先頭の `IFA_TARGET_NETNSID` です。
     `AF_UNSPEC` のダンプの MCTP のアドレスは、ソケット自身の名前空間のままです。だれも
     持たない ID は `EINVAL`、ソケットを開いた側か送り手がその名前空間の持ち主で
@@ -3405,7 +3416,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     型より短い整数、ポリシーより長い文字列やバイナリ、空の文字列、範囲外の整数は
     `ERANGE` です。断る属性（`IFLA_PERM_ADDRESS` など）は `EINVAL` です。ポリシーの
     `strict_start_type` 以降の型（`RTA_NH_ID`、`IFLA_DPLL_PIN`）の属性で、長さが違うもの、
-    入れ子の印が合わないもの、ポリシーにないものも `EINVAL` です。厳密な検査では、
+    入れ子の印が合わないもの、ポリシーにないものも `EINVAL` です。拡張 ACK が見せる
+    ビッグエンディアンの属性（`RTA_FLOWLABEL`）のポリシーには、Linux master と同じく
+    バイト順を載せます。厳密な検査では、
     型 0 や最後より後の型、余ったバイトは `EINVAL` です。検査しなければ読み飛ばし、
     属性がポリシーに反するリンクのダンプは、属性をどれも使いません。リンクの変更は
     `IFLA_NET_NS_PID`、`IFLA_NET_NS_FD`、`IFLA_TARGET_NETNSID` のうち一つまでを
@@ -3534,8 +3547,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     相手側がこの名前空間にある端から出し、こちらの端がそれを受け入れるときだけです。ARP に誰も答えない宛先への
     接続は、ARP があきらめる 3 秒後（1 秒おきの 3 回の問い合わせ、`mcast_probes`）に、
     ループバックを通る ICMP の host unreachable が伝える `EHOSTUNREACH` で失敗し
-    （ループバックが下がっていると、また答えがどこにも戻らないと、ハンドシェイクの再送が
-    尽きた後の `ETIMEDOUT`）、データグラムは待ったあとそのとき捨てられます。`arp_process` が
+    （ループバックが下がっていると、また答えがどこにも戻らないと、またソケットの `IP_MINTTL` か
+    `IPV6_MINHOPCOUNT` が、このエラーの TTL かホップ限度である既定値より大きいと、
+    ハンドシェイクの再送が尽きた後の `ETIMEDOUT`）、データグラムは待ったあとそのとき捨てられます。`arp_process` が
     問い合わせを受けないループバックのアドレスへのものも同じです。待ったデータグラムごとに
     ICMP の host unreachable がループバックを通って戻り、`IP_RECVERR` を求めたソケットだけが
     それを知ります（後述）。その前に近隣が解決すると（相手がそのアドレスから問い合わせて
@@ -3769,8 +3783,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `do_one_broadcast` と `netlink_cmsg_listen_all_nsid` と同じく `NETLINK_PKTINFO`
     の後の `SOL_NETLINK` の `NETLINK_LISTEN_ALL_NSID` 制御メッセージで返します。
   - **リンク:** `RTM_GETLINK` には、ダンプでも、インデックスか `IFLA_IFNAME` で指しても、
-    `lo`（インデックス 1）を返します（ほかは `ENODEV`）。属性は Linux 7.0 と同じものを
-    同じ順に載せます。フラグ、名前、キュー、状態、MTU、キューの数、セグメントの大きさ、キャリア、
+    `lo`（インデックス 1）を返します（ほかは `ENODEV`）。属性は Linux master と同じものを
+    同じ順に載せます。フラグ、名前（`IFLA_EXT_MASK` に `RTEXT_FILTER_NAME_ONLY` があればこれだけ）、
+    キュー、状態、MTU、キューの数、セグメントの大きさ、ペーシングのオフロード（`IFLA_PACING_OFFLOAD`。
+    いつもオフ）、キャリア、
     キューイング規律、統計（`IFLA_EXT_MASK` に `RTEXT_FILTER_SKIP_STATS` があれば
     載せません）、XDP、マップ、MCTP と IPv4 と IPv6 の設定（MCTP を組み込んだカーネルと同じ `IFLA_AF_SPEC`）です。そのため
     `ip -d link` は Linux と同じ詳細を出します。`AF_INET6` のダンプには、`inet6_dump_ifinfo`
@@ -3781,7 +3797,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     レジスター VIF、assert、PIM、パケット全体の設定はなく、解決を待つものも VIF もありません。
     検査するときは、`ipmr_valid_dumplink` と同じく、空の `ifinfomsg` だけを取ります。
     `RTNL_FAMILY_IP6MR` のダンプには専用の処理がないので、ふつうのリンクのダンプになります。
-    `RTM_NEWLINK` と `RTM_SETLINK` は `IFF_UP` で上げ下げします。正でないインデックスはリンクを
+    `RTM_NEWLINK` と `RTM_SETLINK` は `IFF_UP` で上げ下げし、ペーシングのオフロードをオフにはしますが
+    オンにはしません（それを持たないデバイスと同じく `EOPNOTSUPP`）。正でないインデックスはリンクを
     指さないので、`rtnl_getlink` と `rtnl_setlink` と同じく名前で探します（名前もなければ
     `EINVAL`）。`RTM_NEWLINK` は負のインデックスを取りません（`EINVAL`）。
   - **アドレス:** `RTM_GETADDR` は `lo` のアドレスを Linux の順でダンプします。IPv4 の
@@ -4600,7 +4617,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
-  root で、その名前空間が root を対応づけていなければ最初の名前空間の root です。ディレクトリ、`task`、`fdinfo`（0555）はどちらでも
+  root で、その名前空間が root を対応づけていなければ最初の名前空間の root です。終わったタスクでも同じです。ディレクトリ、`task`、`fdinfo`（0555）はどちらでも
   プロセスのもので、`/proc/self` そのものは root のものです。`stat` は
   その持ち主とモード（`environ`、`auxv`、`pagemap`、`io`、`personality`、`syscall` は 0400、`comm` は 0644、`mem` は 0600、
   `clear_refs` は 0200、ほかのファイルは 0444）を示します。
@@ -4731,9 +4748,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディレクトリー、PID とユーザー以外の名前空間がありません。これは `task/<pid>` でも
   `/proc/<pid>` と `/proc/self` でも同じです。`fd` と `fdinfo` は何も並べないので、
   `/proc/self/fd/<n>` や `/dev/fd/<n>` を通した `execveat` は `ENOENT` です。`maps`、`smaps`、
-  `cmdline` は何も読めず、ディレクトリー以外のファイルはゾンビのものと同じく root の
-  もの（制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は `EACCES`（root には
-  `ESRCH`）です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
+  `cmdline` は何も読めず、ファイルはゾンビのものと同じく自分のもののまま
+  （制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は、そのユーザーと root には
+  `ESRCH`、ほかの読み手には `EACCES` です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
   `ESRCH` です。`exe`、`cwd`、`root` と
   ほかの `ns` のリンクは `ENOENT`、`mounts`、`mountinfo`、`mountstats` は `EINVAL` です。`statm` はすべて 0、
   `status` には `Vm` の行も `Umask` もなく `FDSize` は 0 で、`stat` には大きさもアドレスも
@@ -4788,9 +4805,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `environ`、`auxv`、`pagemap`、`mem` は、モードが許すどの読み手にも開けません（`ESRCH`）。
   ゾンビの `smaps_rollup` も、Linux の `smaps_rollup_open` と同じく、どの読み手にも開けません
   （`ESRCH`）。ほかのスレッドより先に終わったリーダーも同じです。
-  ゾンビのディレクトリー以外のファイルは、CI ランナーのカーネルと同じく root のもの
-  （制限事項を参照）なので、モードが開くのを許すのは root だけで、ほかの読み手には
-  `EACCES` です。
+  ゾンビのファイルは、Linux の master と同じく自分のもののままです（制限事項を参照。
+  dumpable でなかったものは root のものです）。モードが開くのを許さない読み手には `EACCES` です。
 
 - プロセスやスレッドの `personality` は 0400 で大きさは 0 で、Linux の
   `proc_pid_personality` と同じく、読んだときにスレッドの実行ドメインとフラグを 16 進数 8 桁と
@@ -5353,7 +5369,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `AT_HANDLE_FID` の `name_to_handle_at` が返す識別子です。pidfd では、`pidfd_show_fdinfo` と
   同じく `Pid:` と `NSpid:` が加わります。そのプロセス（またはスレッド）の、`/proc` の PID
   名前空間である最初の名前空間での番号（ゾンビでも同じで、回収されると -1）と、その下の
-  名前空間それぞれでの自分の名前空間までの番号です。ほかの種類のファイルも Linux と同じ行を加えます。
+  名前空間それぞれでの自分の名前空間までの番号です。perf のイベントでは、`perf_show_fdinfo` と
+  同じく、開いたときの種類、その PMU の種類、設定の値が加わります。ほかの種類のファイルも Linux と同じ行を加えます。
   最初の 4 行の後には `lock:` の行が続きます（`show_fd_locks`）。まずファイル記述の
   `flock` のロック、次にそのファイル記述を通して掛けたレコードロックのうちプロセスの表か
   ファイル記述が持つものがファイルでの順（同じ持ち主のものはまとめて始まりの順、持ち主は
@@ -6477,7 +6494,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   確かめます（`EINVAL`）。
   `BPF_F_STRICT_ALIGNMENT` があり `BPF_F_ANY_ALIGNMENT` がないとき、検証器は Linux の
   `check_ptr_alignment` と同じく、どのアクセスも大きさに揃っていることを求めます。
-  コンテキスト（"misaligned context access off %s+%d+%d size %d"）、マップの値
+  コンテキスト（"misaligned context access off %s+%d size %d"）、マップの値
   （"misaligned value access ..."）、null を確かめる前のルックアップの結果、スカラー
   （"misaligned access ..."。アクセスを断る前に確かめます）を通したアクセスで、どれも
   `EACCES` です。スタックと `BPF_ATOMIC` は、フラグにかかわらず揃っていなければなりません。
@@ -6601,7 +6618,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   read from stack R%d"、または "write to"）、どのバイトも 512 バイトに収まり（"invalid
   variable-offset read from stack R%d var_off=%s off=%d size=%d"、`EACCES`。フレームポインタを
   越えると `EINVAL`）、オフセットのわかっているビットで揃っていなければなりません
-  （"misaligned stack access off %s+%d+%d size %d"、`EACCES`）。そうしたストアは、届きうる
+  （"misaligned stack access off %s+%d size %d"、`EACCES`）。そうしたストアは、届きうる
   どのバイトも検証器の知らないものにします。0 だったバイトに 0 を書くときは 0 のままです。
   そうしたロードは、どのバイトも 0 なら 0、そうでなければわからない値です。master はここで
   スピルした 0 もゼロとして扱いますが、7.0 は扱いません。検証器は断るほうのカーネルである 7.0 に
@@ -6697,8 +6714,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   %s() to %s()" で断ります。テストのマシンのカーネルにこれが入ったら、ここでもそうします）。経路を
   たどった後、呼び出しの連なりのどれでも、各関数のスタックの深さを JIT と同じく 16 バイトに
   切り上げた和は 512 バイトまでです（"combined stack size of %d calls is %d. Too large"、
-  `EACCES`）。`BPF_LOG_STATS` では、ログに関数ごとのスタックの深さと、呼び出しの連なりが使う
-  最大の深さが出ます（テストのマシンの 7.0 と同じく "stack depth %d+%d max %d"）。
+  `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さが出ます（Linux master と同じく
+  "stack depth max %d"）。
 
 - 経路をたどった後のプログラムの長さは、Linux の書き換えが作る長さです。ただしインタープリタは
   読み込んだままの命令を動かします。片側をどの経路も通らなかった条件ジャンプはジャンプになり、
@@ -6900,10 +6917,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     ハードウェアの種類は、デバイスがないので、アキュムレータをそのまま返します。netlink の
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
-- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（二つの
-  カーネルで言い方が違うときは 7.0 の言い方）と "processed %d insns" の行を、固定
+- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
+  master の言い方）と "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
-  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。読み込んだ
+  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。
+  master の `BPF_COMMON_ATTRS` では、このログを `struct bpf_common_attr` で渡せます。
+  `BPF_MAP_CREATE` にも渡せ、どの属性が誤りかを書きます。読み込んだ
   プログラムは `anon_inode:bpf-prog` の close-on-exec のディスクリプタです。その fdinfo は、
   型、タグ（Linux の `bpf_prog_calc_tag` と同じく、マップのディスクリプタを除いた命令の
   SHA-256 の先頭 8 バイト）、メモリ（96 バイトのヘッダーと命令をページで。書き換えで命令が増えれば、その数で）、ID（マップとは

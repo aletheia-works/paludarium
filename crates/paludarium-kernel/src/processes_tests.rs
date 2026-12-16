@@ -5576,7 +5576,7 @@ mod shm {
             "x86_64\n",
             "(none)\n",
             "paludarium\n",
-            "6.12.0-paludarium\n",
+            "7.4.0-paludarium\n",
             "Linux\n",
             "#1 SMP PREEMPT_DYNAMIC\n",
         ];
@@ -8022,6 +8022,73 @@ mod pid_namespaces {
             assert!(timers.contains(notify), "{gone} {timers}");
         }
     }
+    /// A `SIGEV_THREAD_ID` timer whose thread has ended signals no later
+    /// thread of that ID, and one on that thread's CPU clock is not on the
+    /// later one's (ESRCH), as Linux keeps the `struct pid` itself.
+    #[test]
+    fn a_timer_of_an_ended_thread_does_not_signal_the_next_to_have_its_id() {
+        let (mut k, mut t, m) = setup();
+        let clone = [0x10900, 0, 0, 0, 0, 0];
+        let tid = syscall(&mut k, &mut t, &m, 56, clone);
+        let (mut first, mut ft) = k.take_child().unwrap();
+        // SIGEV_THREAD_ID with SIGUSR1, in 1 ns, to that ID.
+        let timer = |k: &mut Kernel, t: &mut Thread| {
+            for (at, word) in [(0, 0), (8, 4 << 32 | 10), (16, tid)] {
+                m.write_u64(GuestAddr(DATA + at), word).unwrap();
+            }
+            let create = [1, DATA, DATA + 64, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 222, create), 0);
+            let id = m.read_u64(GuestAddr(DATA + 64)).unwrap() as u32;
+            for (at, word) in [0, 0, 0, 1].into_iter().enumerate() {
+                m.write_u64(GuestAddr(DATA + 8 * at as u64), word).unwrap();
+            }
+            let set = [u64::from(id), 0, DATA, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 223, set), 0);
+        };
+        timer(&mut k, &mut t);
+        // One on that thread's CPU clock, and what setting it gives.
+        let clock = u64::from(!(tid as u32) << 3 | 6);
+        let on_clock = |k: &mut Kernel, t: &mut Thread| {
+            let create = [clock, 0, DATA + 72, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 222, create), 0);
+            m.read_u64(GuestAddr(DATA + 72)).unwrap() as u32
+        };
+        let set = |k: &mut Kernel, t: &mut Thread, id: u32| {
+            for (at, word) in [0, 0, 1 << 20, 0].into_iter().enumerate() {
+                m.write_u64(GuestAddr(DATA + 8 * at as u64), word).unwrap();
+            }
+            syscall(k, t, &m, 223, [u64::from(id), 0, DATA, 0, 0, 0])
+        };
+        let old = on_clock(&mut k, &mut t);
+        assert_eq!(set(&mut k, &mut t, old), 0);
+        syscall(&mut first, &mut ft, &m, 60, [0; 6]);
+        first.finish_thread(&ft, &m);
+        // Another thread takes the ID (clone3's set_tid).
+        let mut args = [0u64; 11];
+        (args[0], args[8], args[9]) = (0x10900, DATA + 128, 1);
+        let bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.write(GuestAddr(DATA), &bytes).unwrap();
+        m.write_u64(GuestAddr(DATA + 128), tid).unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 435, [DATA, 88, 0, 0, 0, 0]),
+            tid
+        );
+        let (mut next, mut nt) = k.take_child().unwrap();
+        nt.state.signal_mask = 1 << 9;
+        let pending = |k: &mut Kernel, nt: &mut Thread| {
+            assert_eq!(syscall(k, nt, &m, 127, [DATA, 8, 0, 0, 0, 0]), 0);
+            m.read_u64(GuestAddr(DATA)).unwrap()
+        };
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(pending(&mut next, &mut nt), 0);
+        assert_eq!(set(&mut k, &mut t, old), e(Errno(3)));
+        let new = on_clock(&mut k, &mut t);
+        assert_eq!(set(&mut k, &mut t, new), 0);
+        // One made for this thread reaches it.
+        timer(&mut k, &mut t);
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(pending(&mut next, &mut nt), 1 << 9);
+    }
     /// A message queue keeps the registration of a process that shared its
     /// descriptors, and so closed none as it ended, with the number it had.
     #[test]
@@ -8601,6 +8668,11 @@ mod set_tid {
             Err(Errno::EEXIST)
         );
         assert_eq!(space.task(10), None);
+        // Each number is checked before any is found taken.
+        assert_eq!(
+            processes.allocate_in(&space, &[5, 0], &root()),
+            Err(Errno::EINVAL)
+        );
         assert_eq!(
             processes.allocate_in(&space, &[10, 1, 1], &root()),
             Err(Errno::EINVAL)
@@ -8627,6 +8699,15 @@ mod set_tid {
             Err(Errno::EPERM)
         );
         assert_eq!(space.task(3), None);
+        // The capability is checked before a new namespace's want of an
+        // init, as in Linux master (39c8806e2d88).
+        let new = first
+            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .unwrap()
+            .pid;
+        for (credentials, error) in [(user(), Errno::EPERM), (root(), Errno::EINVAL)] {
+            assert_eq!(processes.allocate_in(&new, &[2], &credentials), Err(error));
+        }
         // As does CAP_CHECKPOINT_RESTORE alone.
         let restorer = Credentials {
             effective: crate::credentials::CAP_CHECKPOINT_RESTORE,
@@ -8732,6 +8813,46 @@ mod user_namespaces {
         // `/proc` files are its own.
         assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 1, 0, 0, 0, 0]), 0);
         (k, t, m)
+    }
+    /// The files of a process that is not dumpable are root's of the user
+    /// namespace its program runs in (`task_dump_owner`), for itself as for
+    /// others: the first one's after `unshare`, shown as the overflow IDs,
+    /// which it may not open, and its own namespace's once it runs a program
+    /// there. Its directory is its own either way.
+    #[test]
+    fn an_undumpable_process_s_own_files_are_its_program_s_namespace_root_s() {
+        let (mut k, mut t, m) = user();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 272, [NEWUSER, 0, 0, 0, 0, 0]),
+            0
+        );
+        for (file, text) in [
+            ("setgroups", &b"deny"[..]),
+            ("uid_map", b"0 1000 1\n"),
+            ("gid_map", b"0 1000 1\n"),
+        ] {
+            let name = format!("/proc/self/{file}");
+            let written = write(&mut k, &mut t, &m, &name, text);
+            assert_eq!(written, text.len() as u64, "{name}");
+        }
+        let pid = k.process.pid;
+        for (inner, root, opened) in [(false, 65534, e(Errno::EACCES)), (true, 0, 0)] {
+            if inner {
+                let user = t.state.credentials.user.clone();
+                k.processes.executed_as(pid, (true, user), false, false);
+            }
+            assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+            for dir in ["/proc/self".to_owned(), format!("/proc/{pid}")] {
+                assert_eq!(owner(&mut k, &mut t, &m, &dir), (0, 0), "{dir}");
+                for file in ["environ", "status", "mounts", "maps", "auxv"] {
+                    let name = format!("{dir}/{file}");
+                    assert_eq!(owner(&mut k, &mut t, &m, &name), (root, root), "{name}");
+                }
+                path(&m, DATA, &format!("{dir}/environ"));
+                let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0]);
+                assert_eq!(if fd < 1024 { 0 } else { fd }, opened, "{dir}");
+            }
+        }
     }
     #[test]
     fn file_capabilities_written_in_a_namespace_name_its_own_root() {
@@ -9973,14 +10094,14 @@ mod proc_other {
             Err(Errno::ENOENT.to_syscall_return())
         );
     }
-    /// A task with no memory left has its files but its directory owned by
-    /// root, as Linux's `task_dump_owner` before 7.2 (commit 6b1c66c9) found
-    /// no `mm`: the kernel of the CI runners. So a reader of the task's own
-    /// user may no longer open `environ` (0400), `EACCES` before its
-    /// missing memory (`ESRCH`), while `maps` (0444) opens and reads
-    /// nothing; the directory (0555) stays the task's.
+    /// A task with no memory left keeps its files, as Linux master's
+    /// `task_dump_owner` asks its `exec_state`, which outlives the memory
+    /// (6b1c66c9; root's in 7.0). So a reader of the task's own user finds
+    /// the missing memory of `environ` (0400, `ESRCH`), while `maps` (0444)
+    /// opens and reads nothing. One that is not dumpable has root's files,
+    /// which that reader may not open (`EACCES`), and its directory (0555).
     #[test]
-    fn a_task_without_memory_has_its_files_owned_by_root() {
+    fn a_task_without_memory_keeps_its_files() {
         let (mut k, mut t, m) = setup();
         assert_eq!(
             syscall(&mut k, &mut t, &m, 117, [1000, 1000, 1000, 0, 0, 0]),
@@ -10002,6 +10123,8 @@ mod proc_other {
             u32::from_le_bytes(uid)
         };
         let eacces = Err(Errno::EACCES.to_syscall_return());
+        let esrch = Err(Errno(3).to_syscall_return());
+        let empty = Ok(Vec::new());
         // A gone leader: its process runs on with another thread.
         let (leader, lt, _lm) = fork(&mut k, &mut t, &m);
         let pid = lt.tid;
@@ -10012,22 +10135,35 @@ mod proc_other {
         // A zombie process.
         let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
         finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
-        for dir in [
-            format!("/proc/{pid}"),
-            format!("/proc/{pid}/task/{pid}"),
-            format!("/proc/{}", zt.tid),
+        // And one that ended undumpable.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+        let (mut secret, st, sm) = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 1, 0, 0, 0, 0]), 0);
+        finish(&mut secret, &st, &sm, ExitStatus::Exited(0));
+        for (dir, uid, refused) in [
+            (format!("/proc/{pid}"), 1000, &esrch),
+            (format!("/proc/{pid}/task/{pid}"), 1000, &esrch),
+            (format!("/proc/{}", zt.tid), 1000, &esrch),
+            (format!("/proc/{}", st.tid), 0, &eacces),
         ] {
             assert_eq!(owner(&mut k, &mut t, &dir), 1000, "{dir}");
             for file in ["environ", "auxv", "pagemap", "maps", "status"] {
                 assert_eq!(
                     owner(&mut k, &mut t, &format!("{dir}/{file}")),
-                    0,
+                    uid,
                     "{dir}/{file}"
                 );
             }
-            for file in ["environ", "auxv", "pagemap"] {
+            for file in ["environ", "auxv", "pagemap", "mem"] {
                 let path = format!("{dir}/{file}");
-                assert_eq!(read(&mut k, &mut t, &m, &path), eacces, "{path}");
+                assert_eq!(&read(&mut k, &mut t, &m, &path), refused, "{path}");
+            }
+            // KSM's (0400) open without memory, and are empty.
+            for file in ["ksm_merging_pages", "ksm_stat"] {
+                let path = format!("{dir}/{file}");
+                assert_eq!(owner(&mut k, &mut t, &path), uid, "{path}");
+                let expected = if uid == 1000 { &empty } else { &eacces };
+                assert_eq!(&read(&mut k, &mut t, &m, &path), expected, "{path}");
             }
             assert_eq!(
                 read(&mut k, &mut t, &m, &format!("{dir}/maps")),

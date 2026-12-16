@@ -30,6 +30,7 @@
 //! `processed ... insns` line, not Linux's trace of each instruction (at
 //! log level 1) or of each state (level 2), whose text each kernel
 //! changes.
+use crate::bpf_log::Log;
 use crate::bpf_verifier::{self, Insn, Options};
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -48,9 +49,6 @@ const O_RDWR: u32 = 2;
 /// `BPF_PROG_LOAD`'s last field, `keyring_id`, ends the union: every byte
 /// of it is a field (`BPF_PROG_LOAD_LAST_FIELD`).
 const LAST_FIELD_END: usize = 168;
-/// Where `log_true_size` is, and where it ends.
-const LOG_TRUE_SIZE: usize = 140;
-
 /// The program flags `bpf_prog_load` takes.
 mod flag {
     pub const STRICT_ALIGNMENT: u32 = 1 << 0;
@@ -71,14 +69,6 @@ mod flag {
         | XDP_DEV_BOUND_ONLY
         | TEST_REG_INVARIANTS
         | TOKEN_FD;
-}
-
-/// The log levels: `BPF_LOG_LEVEL1`, `BPF_LOG_LEVEL2`, `BPF_LOG_STATS`
-/// and `BPF_LOG_FIXED` (`BPF_LOG_MASK`).
-mod log_level {
-    pub const STATS: u32 = 4;
-    pub const FIXED: u32 = 8;
-    pub const MASK: u32 = 15;
 }
 
 /// `BPF_MAXINSNS`, without `CAP_BPF`, and `BPF_COMPLEXITY_LIMIT_INSNS`,
@@ -248,82 +238,10 @@ fn gpl_compatible(license: &[u8]) -> bool {
     .contains(&license)
 }
 
-/// The verifier's log: `log_level`, `log_buf` and `log_size`.
-struct Log {
-    level: u32,
-    buf: u64,
-    size: u32,
-}
-
-impl Log {
-    /// `bpf_verifier_log_attr_valid`: a buffer and its size go together,
-    /// a buffer needs a level, and the level and size are bounded
-    /// (`EINVAL`).
-    fn of(attr: &[u8]) -> Result<Log, Errno> {
-        let log = Log {
-            level: half(attr, 24),
-            size: half(attr, 28),
-            buf: word(attr, 32),
-        };
-        if (log.buf != 0) != (log.size != 0)
-            || (log.buf != 0 && log.level == 0)
-            || log.level & !log_level::MASK != 0
-            || log.size > u32::MAX >> 2
-        {
-            return Err(Errno::EINVAL);
-        }
-        Ok(log)
-    }
-
-    /// `bpf_vlog_finalize` of `text`: what fits of it is written, its
-    /// beginning in a fixed log (`BPF_LOG_FIXED`) and its end in a
-    /// rotating one, with a NUL; `ENOSPC` if it did not all fit. Gives
-    /// `log_true_size`.
-    ///
-    /// Either log is written from the buffer's start as the verifier
-    /// goes, a rotating one round again once it is full. A page that
-    /// faults stops it there: the text before that page is left, and it
-    /// is `EFAULT`.
-    fn finish(&self, c: &Context<'_>, text: &[u8]) -> (u32, Result<(), Errno>) {
-        if self.level == 0 {
-            return (0, Ok(()));
-        }
-        let len_max = u32::try_from(text.len() + 1).unwrap_or(u32::MAX);
-        if self.buf == 0 {
-            return (len_max, Ok(()));
-        }
-        let room = self.size as usize - 1;
-        let kept = if text.len() <= room {
-            text
-        } else if self.level & log_level::FIXED != 0 {
-            &text[..room]
-        } else {
-            &text[text.len() - room..]
-        };
-        let mut out = kept.to_vec();
-        out.push(0);
-        // The first time round, before any of it is rotated.
-        let first = &text[..text.len().min(self.size as usize)];
-        let first_round = if first.len() < out.len() {
-            &out[..]
-        } else {
-            first
-        };
-        if c.copy_out(self.buf, first_round) < first_round.len()
-            || c.copy_out(self.buf, &out) < out.len()
-        {
-            return (len_max, Err(Errno::EFAULT));
-        }
-        if len_max > self.size {
-            return (len_max, Err(ENOSPC));
-        }
-        (len_max, Ok(()))
-    }
-}
-
-/// `BPF_PROG_LOAD`, in the order of Linux's `bpf_prog_load`. `at` and
-/// `size` are the caller's union, where `log_true_size` is written back.
-pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Result<u64, Errno> {
+/// `BPF_PROG_LOAD`, in the order of Linux's `bpf_prog_load`. What the
+/// verifier says goes to `log`, which the caller has found to make sense
+/// before anything here is looked at, as in master.
+pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, Errno> {
     let kind = half(attr, 0);
     let insn_cnt = half(attr, 4);
     let insns_at = word(attr, 8);
@@ -335,8 +253,6 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
     let attach_prog_fd = half(attr, 112);
     let token_fd = half(attr, 144);
 
-    // Master's __sys_bpf checks the log's arguments first.
-    let log = Log::of(attr)?;
     crate::bpf::check_attr(attr, LAST_FIELD_END)?;
     if prog_flags & !flag::KNOWN != 0 {
         return Err(Errno::EINVAL);
@@ -401,7 +317,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], at: u64, size: u32) -> Resu
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
     };
-    let (verified, maps) = verify(c, attr, &log, &insns, options, at, size)?;
+    let (verified, maps) = verify(c, attr, log, &insns, options)?;
     let program = c.processes.bpf_progs.publish(|id| Program {
         id,
         kind,
@@ -508,8 +424,6 @@ fn verify(
     log: &Log,
     insns: &[Insn],
     options: Options,
-    at: u64,
-    size: u32,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
     let mut maps = ProgramMaps {
@@ -523,7 +437,6 @@ fn verify(
             errno: Errno::EINVAL,
             line: "invalid bpf_ld_imm64 insn".into(),
             processed: 0,
-            stack_depth: vec![0],
             max_stack_depth: 0,
         })
     } else {
@@ -534,18 +447,17 @@ fn verify(
             lines.push(rejection.line.clone());
         }
     });
-    let (processed, stack_depth, max) = match &result {
-        Ok(v) => (v.processed, &v.stack_depth, v.max_stack_depth),
-        Err(r) => (r.processed, &r.stack_depth, r.max_stack_depth),
+    let (processed, max) = match &result {
+        Ok(v) => (v.processed, v.max_stack_depth),
+        Err(r) => (r.processed, r.max_stack_depth),
     };
-    if log.level & log_level::STATS != 0 {
+    if log.wants_statistics() {
         lines.push("verification time 0 usec".into());
-        // The test machines' 7.0's line: each function's, joined by '+',
-        // and the most a chain of calls takes (`max_stack_depth`), which
-        // 7.0 as released does not write and master writes on a line of
-        // its own.
-        let depths: Vec<String> = stack_depth.iter().map(u32::to_string).collect();
-        lines.push(format!("stack depth {} max {max}", depths.join("+")));
+        // The most a chain of calls takes (`max_stack_depth`), as master
+        // writes it (c2e6c7de8830); the test machines' 7.0 has each
+        // function's before it, which master gives on lines of their own,
+        // with instruction counts, that are not written here.
+        lines.push(format!("stack depth max {max}"));
     }
     // print_verification_stats: no states are kept to prune with (the
     // walk's memo is not that).
@@ -557,35 +469,18 @@ fn verify(
         text.push_str(line);
         text.push('\n');
     }
-    let (true_size, logged) = log.finish(c, text.as_bytes());
-    let mut outcome = result.map_err(|r| r.errno);
-    if let Err(e) = logged {
-        outcome = Err(e);
-    }
-    let outcome = outcome.map(|v| {
-        let used = v
-            .maps
-            .iter()
-            .filter_map(|id| {
-                maps.named
-                    .iter()
-                    .find(|(i, _)| i == id)
-                    .map(|(_, m)| Arc::clone(m))
-            })
-            .collect();
-        (v, used)
-    });
-    if size as usize >= LOG_TRUE_SIZE + 4
-        && c.mem
-            .write(
-                GuestAddr(at.wrapping_add(LOG_TRUE_SIZE as u64)),
-                &true_size.to_le_bytes(),
-            )
-            .is_err()
-    {
-        return Err(Errno::EFAULT);
-    }
-    outcome
+    let verified = log.leave(c, &text, result.map_err(|r| r.errno))?;
+    let used = verified
+        .maps
+        .iter()
+        .filter_map(|id| {
+            maps.named
+                .iter()
+                .find(|(i, _)| i == id)
+                .map(|(_, m)| Arc::clone(m))
+        })
+        .collect();
+    Ok((verified, used))
 }
 
 /// The checks `bpf_check` makes after `process_fd_array` and before the

@@ -187,24 +187,15 @@ impl Task {
     /// root of the user namespace its program runs in ([`dump_root`]) but
     /// for a directory any reader may read and look in (0555), which is
     /// always the task's. A task with no memory left (a zombie, or a leader
-    /// that ended before its other threads) has the rest owned by root, as
-    /// `task_dump_owner` did before Linux 7.2's commit 6b1c66c9
-    /// ("exec_state: relocate dumpable information"), finding no `mm` to
-    /// ask: the kernel of the x86-64 CI runners that the differential tests
-    /// compare with. From 7.2 the dumpable flag outlives the `mm`; when the
-    /// runners run 7.2, `gone-leader-files` and
-    /// `a_task_without_memory_has_its_files_owned_by_root` change with this
-    /// rule.
+    /// that ended before its other threads) keeps both, as the flag is in
+    /// its `exec_state`, not its `mm`.
     pub(super) fn owned(&self, stat: FileStat) -> FileStat {
         let ids = &self.public.credentials;
-        let (uid, gid) =
-            if (self.holds() && self.view.dumpable.user()) || stat.mode == OPEN_DIRECTORY {
-                (ids.euid, ids.egid)
-            } else if self.holds() {
-                dump_root(&self.view.exec_user)
-            } else {
-                (0, 0)
-            };
+        let (uid, gid) = if self.view.dumpable.user() || stat.mode == OPEN_DIRECTORY {
+            (ids.euid, ids.egid)
+        } else {
+            dump_root(&self.view.exec_user)
+        };
         FileStat { uid, gid, ..stat }
     }
     /// Whether the reader may see the task's memory and links, as Linux's
@@ -227,8 +218,8 @@ impl Task {
 /// `proc_fd_access_allowed`, `proc_ns_get_link` and `proc_fdinfo_permission`
 /// do; and `fd` itself, read or looked in, as its mode lets
 /// (`proc_fd_permission`). `environ`, `auxv` and `pagemap` of a task with no
-/// memory left are `ESRCH` for a reader their mode lets open them (root's,
-/// [`Task::owned`]), as Linux's `__mem_open` and `pagemap_open` refuse them
+/// memory left are `ESRCH` for a reader their mode lets open them
+/// ([`Task::owned`]), as Linux's `__mem_open` and `pagemap_open` refuse them
 /// before they check the reader, and so are the names of `map_files`
 /// ([`mapped_file`]), and `smaps_rollup` for any reader, as
 /// `smaps_rollup_open` finds no `mm`, while `maps` and `smaps`
@@ -826,24 +817,20 @@ pub(crate) fn own_live_owner(
         else {
             return (0, 0);
         };
-        let public = view.group.public(tid);
-        // Root's but for an open directory once the task has no memory left,
-        // as Linux's `task_dump_owner` before 7.2 ([`Task::owned`]), and
-        // its program's namespace's root's while it is undumpable.
-        let gone = view.zombie || (tid == pid && !view.group.has_member(pid));
-        match public {
-            Some(public) if open || (view.dumpable.user() && !gone) => {
+        // As [`Task::owned`].
+        match view.group.public(tid) {
+            Some(public) if open || view.dumpable.user() => {
                 (public.credentials.euid, public.credentials.egid)
             }
-            Some(_) if !gone => dump_root(&view.exec_user),
-            _ => (0, 0),
+            Some(_) => dump_root(&view.exec_user),
+            None => (0, 0),
         }
     })
 }
 /// Who owns an undumpable task's files, as Linux's `task_dump_owner`: root
 /// of the user namespace its program runs in, or, where that namespace
 /// maps no root, the first one's.
-fn dump_root(exec_user: &crate::namespaces::Namespace) -> (u32, u32) {
+pub(super) fn dump_root(exec_user: &crate::namespaces::Namespace) -> (u32, u32) {
     use crate::users::Ids;
     (
         exec_user.kernel_of(Ids::User, 0).unwrap_or(0),

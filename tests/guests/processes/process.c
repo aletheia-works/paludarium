@@ -2296,6 +2296,23 @@ static int nl_blackhole(int fd, int family, const unsigned char *dst, int len) {
     memcpy(request + 16, dst, size);
     return nl_quiet(fd, 24, 0x600, request, 16 + size);
 }
+/* The bytes IFLA_PACING_OFFLOAD (70) takes of the link message `h`, whole
+   in its buffer. Linux master gives it and 7.0 does not, so these cases
+   leave it and its bytes out; the unit tests check it. */
+static unsigned nl_pacing(const struct nl_header *h) {
+    const unsigned char *body = (const void *)(h + 1);
+    unsigned len = h->len - sizeof *h;
+    if (h->type != 16 || len < 16 || body[0] != 0) return 0;
+    for (unsigned at = 16; at + 4 <= len;) {
+        unsigned short alen, kind;
+        memcpy(&alen, body + at, 2);
+        memcpy(&kind, body + at + 2, 2);
+        if (alen < 4 || at + alen > len) break;
+        if (kind == 70) return (alen + 3) & ~3u;
+        at += (alen + 3) & ~3u;
+    }
+    return 0;
+}
 /* Dumps `type` of `family` through a new socket, receiving into `room`
    bytes, and prints each datagram the dump comes in: its length, flags,
    messages and whether NLMSG_DONE or NLMSG_ERROR, with its error, ends it. */
@@ -2312,15 +2329,17 @@ static void nl_parts(const char *label, unsigned short type, unsigned char famil
             break;
         }
         int messages = 0, done = 0, error = 0;
+        long left_out = 0;
         for (char *at = buf; at + sizeof(struct nl_header) <= buf + n;) {
             struct nl_header *h = (void *)at;
             if (h->len < sizeof *h || at + h->len > buf + n) break;
             messages++;
+            left_out += nl_pacing(h);
             if (h->type == 2 || h->type == 3) done = h->type, memcpy(&error, h + 1, 4);
             at += (h->len + 3) & ~3;
         }
-        printf("%s room=%zu part %d: n=%ld flags=%#x messages=%d done=%d", label, room, part, n, msg.msg_flags,
-               messages, done);
+        printf("%s room=%zu part %d: n=%ld flags=%#x messages=%d done=%d", label, room, part, n - left_out,
+               msg.msg_flags, messages, done);
         if (done) printf(" error=%d", error);
         printf("\n");
         if (done) break;
@@ -2349,7 +2368,7 @@ static void routes_get(int fd, unsigned port, const char *when, const char *cons
    for these of IFLA_AF_SPEC, and of an AF_INET6 dump's IFLA_PROTINFO: the
    IPv4 and IPv6 settings, which a new network namespace copies from the
    host's, and of IPv6's `ifla_cacheinfo` its creation time and reachable
-   time, which vary. */
+   time, which vary. IFLA_PACING_OFFLOAD is left out (nl_pacing). */
 static void link_attributes(const unsigned char *at, int len, int depth, int parent, int family) {
     while (len >= 4) {
         unsigned short alen, type;
@@ -2358,6 +2377,12 @@ static void link_attributes(const unsigned char *at, int len, int depth, int par
         if (alen < 4 || alen > len) break;
         int kind = type & 0x3fff, n = alen - 4;
         const unsigned char *v = at + 4;
+        if (depth == 0 && kind == 70) {
+            int step = (alen + 3) & ~3;
+            at += step;
+            len -= step;
+            continue;
+        }
         printf("%*s%#x len=%d", 2 * depth + 2, "", type, n);
         if (depth == 0 && (kind == 26 || kind == 43)) {
             printf("\n");
@@ -2428,7 +2453,8 @@ static void link_show(int fd, unsigned port, const char *label, int get, int ful
             memcpy(&flags, body + 8, 4);
             memcpy(&change, body + 12, 4);
             printf("%s: type=%u flags=%#x seq=%d port=%d len=%u family=%u arphrd=%u flags=%#x change=%#x\n", label,
-                   h->type, h->flags, h->seq == seq, h->pid == port, h->len, body[0], arphrd, flags, change);
+                   h->type, h->flags, h->seq == seq, h->pid == port, h->len - nl_pacing(h), body[0], arphrd, flags,
+                   change);
             link_attributes(body + 16, body_len - 16, 0, 0, 0);
             if (get) return;
         }
@@ -12647,6 +12673,118 @@ static int io_uring_net_case(void) {
     return 0;
 }
 
+/* Requests whose file is ready, but not for them: each waits until it can go
+   on, and the program meanwhile does. */
+static int io_uring_poll_retry_case(void) {
+    struct uring u;
+    if (uring_open(&u, 8)) return 80;
+    static char page[4096];
+    char got[64];
+
+    /* A write and a send with no room, whose peer stops sending. The sockets
+       block: on Linux 7.0, where that event wakes them, a nonblocking one's
+       write may end with EAGAIN before there is room, but waits on master. */
+    for (int op = 23; op <= 26; op += 3) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 81;
+        while (send(sv[0], page, sizeof page, MSG_DONTWAIT) > 0);
+        unet_push(&u, op, 1, sv[0], 0, (unsigned long)page, 1, 0, 0);
+        unet_run(&u, 1, 0, "full", 0);
+        shutdown(sv[1], SHUT_WR);
+        unet_run(&u, 0, 0, "peer-shut", 0);
+        while (recv(sv[1], page, sizeof page, MSG_DONTWAIT) > 0);
+        unet_run(&u, 0, 1, "drained", 0);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* An eventfd with room, but not for so much. */
+    int counter = eventfd(10, 0);
+    unsigned long value = -6ul;
+    unet_push(&u, 23, 2, counter, 0, (unsigned long)&value, 8, 0, 0);
+    unet_run(&u, 1, 0, "eventfd-waits", 0);
+    unsigned long counts[2];
+    if (read(counter, &counts[0], 8) != 8) return 82;
+    unet_run(&u, 0, 1, "eventfd-written", 0);
+    if (read(counter, &counts[1], 8) != 8) return 83;
+    printf("eventfd: %lu %lu\n", counts[0], counts[1]);
+    counter = eventfd(10, EFD_NONBLOCK);
+    unet_push(&u, 23, 2, counter, 0, (unsigned long)&value, 8, 0, 0);
+    unet_run(&u, 1, 1, "eventfd-nonblocking", 0);
+
+    /* A datagram to a named socket whose queue is full. */
+    struct sockaddr_un name = {.sun_family = AF_UNIX};
+    int name_len = snprintf(name.sun_path + 1, sizeof name.sun_path - 1, "pal-retry-%d", getpid());
+    name_len += offsetof(struct sockaddr_un, sun_path) + 1;
+    int server = socket(AF_UNIX, SOCK_DGRAM, 0), client = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (bind(server, (void *)&name, name_len)) return 84;
+    while (sendto(client, page, 4, MSG_DONTWAIT, (void *)&name, name_len) == 4);
+    struct iovec iov = {page, 3};
+    struct msghdr msg = {
+        .msg_name = &name, .msg_namelen = name_len, .msg_iov = &iov, .msg_iovlen = 1};
+    unet_push(&u, 9, 3, client, 0, (unsigned long)&msg, 1, 0, 0);
+    unet_run(&u, 1, 0, "sendmsg-waits", 0);
+    if (recv(server, got, sizeof got, 0) != 4) return 85;
+    unet_run(&u, 0, 1, "sendmsg-sent", 0);
+    if (connect(client, (void *)&name, name_len)) return 96;
+    for (int op = 26; op >= 23; op -= 3) {
+        unet_push(&u, op, 3, client, 0, (unsigned long)page, 3, 0, 0);
+        unet_run(&u, 1, 0, "datagram-waits", 0);
+        if (recv(server, got, sizeof got, 0) != 4) return 97;
+        unet_run(&u, 0, 1, "datagram-sent", 0);
+    }
+    for (long n; (n = recv(server, got, sizeof got, MSG_DONTWAIT)) >= 0;)
+        if (n != 4) printf("datagram: %ld\n", n);
+    close(server);
+    close(client);
+
+    /* A connection to a listener whose backlog is full. */
+    server = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(server, (void *)&name, name_len) || listen(server, 0)) return 86;
+    int filler[8], fillers = 0;
+    for (; fillers < 8; fillers++) {
+        filler[fillers] = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (connect(filler[fillers], (void *)&name, name_len)) break;
+    }
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    unet_push(&u, 16, 4, client, name_len, (unsigned long)&name, 0, 0, 0);
+    unet_run(&u, 1, 0, "connect-waits", 0);
+    if (accept(server, NULL, NULL) < 0) return 87;
+    unet_run(&u, 0, 1, "connected", 0);
+    client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    unet_push(&u, 16, 4, client, name_len, (unsigned long)&name, 0, 0, 0);
+    unet_run(&u, 1, 1, "connect-nonblocking", 0);
+
+    /* A peek past the data there is. */
+    int sv[2], offset = 4;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 88;
+    if (setsockopt(sv[1], SOL_SOCKET, SO_PEEK_OFF, &offset, sizeof offset)) return 89;
+    if (write(sv[0], "abcd", 4) != 4) return 90;
+    unet_push(&u, 27, 5, sv[1], 0, (unsigned long)got, 16, MSG_PEEK, 0);
+    unet_run(&u, 1, 0, "peek-waits", 0);
+    if (write(sv[0], "ef", 2) != 2) return 91;
+    unet_run(&u, 0, 1, "peeked", 0);
+    printf("peek: %.2s\n", got);
+
+    /* The error queue of a socket with data and no error, on a loopback of
+       its own. */
+    if (unshare(CLONE_NEWNET)) return 94;
+    struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
+    int up = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ioctl(up, SIOCSIFFLAGS, &lo)) return 95;
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t to_len = sizeof to;
+    server = socket(AF_INET, SOCK_DGRAM, 0);
+    client = socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(server, (void *)&to, to_len) || getsockname(server, (void *)&to, &to_len)) return 92;
+    if (sendto(client, page, 4, 0, (void *)&to, to_len) != 4) return 93;
+    struct iovec into = {got, sizeof got};
+    struct msghdr errors = {.msg_iov = &into, .msg_iovlen = 1};
+    unet_push(&u, 10, 6, server, 0, (unsigned long)&errors, 1, MSG_ERRQUEUE, 0);
+    unet_run(&u, 1, 1, "errors", 0);
+    return 0;
+}
+
 /* io_uring's timeouts: IORING_OP_TIMEOUT, _TIMEOUT_REMOVE and
    _LINK_TIMEOUT. */
 static struct timespec uto_short = {0, 10 * 1000 * 1000}, uto_long = {100, 0};
@@ -21428,8 +21566,9 @@ static int proc_arch_status_case(void) {
    ksm_mergeable follows MADV_MERGEABLE on a private mapping and
    MADV_UNMERGEABLE, not on a shared one, which KSM leaves alone. The
    files of a dumpable process of nobody's are nobody's, which nobody
-   reads; once it is a zombie they are root's, as task_dump_owner gives a
-   task without an mm, so nobody gets EACCES and root reads them empty.
+   reads. A zombie's are left out: they stay nobody's in Linux master, which
+   nobody reads empty (6b1c66c9), and are root's in 7.0, which refuses nobody
+   (EACCES); a unit test has them.
    The case runs as root, each read as nobody in a child of its own. */
 static void ksm_show(const char *label, const char *path) {
     struct stat st;
@@ -21510,13 +21649,6 @@ static int proc_ksm_case(void) {
     ksm_show_as_nobody("live merging as nobody", merging);
     ksm_show_as_nobody("live stat as nobody", stat_path);
     close(go[1]);
-    /* Waited for but not reaped, the child is a zombie. */
-    siginfo_t info;
-    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT)) return 94;
-    ksm_show_as_nobody("zombie merging as nobody", merging);
-    ksm_show_as_nobody("zombie stat as nobody", stat_path);
-    ksm_show("zombie merging as root", merging);
-    ksm_show("zombie stat as root", stat_path);
     waitpid(child, NULL, 0);
     close(ready[0]);
     return 0;
@@ -27492,11 +27624,14 @@ static int ptrace_stop_exit_code_case(void) {
    but its PID and user ones; /proc/self and /proc/<pid> are its directory
    still, while /proc/thread-self is the running thread's. Its fd and fdinfo
    list nothing and fd/1 is not there (ENOENT); maps, smaps and cmdline read
-   nothing; environ, auxv and pagemap do not open (ESRCH); exe, cwd, root and
+   nothing; exe, cwd, root and
    its net and mnt links are not there, nor is a program to run through
    fd/<n> or /dev/fd/<n>; mountinfo does not open (EINVAL);
    statm is zeros; status has no Vm lines or Umask and FDSize 0; and stat has
-   no sizes or addresses. The other thread looks, then ends with exit(0). */
+   no sizes or addresses. The other thread looks, then ends with exit(0).
+   environ, auxv and pagemap are left out: their open is ESRCH in Linux master,
+   where the task keeps its files (6b1c66c9), and EACCES in 7.0, where they are
+   root's; a unit test has them. */
 static int glf_count(const char *path) {
     DIR *dir = opendir(path);
     if (!dir) return -errno;
@@ -27547,9 +27682,7 @@ static void *glf_worker(void *unused) {
            glf_size("/proc/self/maps"), glf_size("/proc/self/smaps"),
            glf_size("/proc/self/cmdline"), glf_size("/proc/thread-self/maps") > 0,
            glf_size("/proc/thread-self/cmdline") > 0);
-    printf("environ=%ld auxv=%ld pagemap=%ld mountinfo=%ld\n", glf_size("/proc/self/environ"),
-           glf_size("/proc/self/auxv"), glf_size("/proc/self/pagemap"),
-           glf_size("/proc/self/mountinfo"));
+    printf("mountinfo=%ld\n", glf_size("/proc/self/mountinfo"));
     /* The program through a descriptor, as fexecve falls back to: ENOENT,
        as the zombie leader's fd has no links. */
     int program = open("/proc/thread-self/exe", O_RDONLY | O_CLOEXEC);
@@ -27592,10 +27725,9 @@ static int gone_leader_files_case(void) {
     pid_t kid = fork();
     if (kid < 0) return 1;
     if (kid == 0) {
-        /* Not root, whose CAP_DAC_READ_SEARCH would open the root-owned
-           0400 files of a task without memory: the guest runs as root, the
-           native side as the runner's user. Dumpable again after the change
-           of IDs, as the runner's process is. */
+        /* Not root: the guest runs as root, the native side as the runner's
+           user. Dumpable again after the change of IDs, as the runner's
+           process is. */
         if (geteuid() == 0 &&
             (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(90);
@@ -28448,7 +28580,10 @@ static int zombie_ns_links_case(void) {
    first one, so they may not. An undumpable task's files are root's of
    that namespace (task_dump_owner), so environ (0400) is refused by its mode
    unless that root is the reader, and maps (0444) by the ptrace check alone.
-   Each probe prints 0 or the open's negated errno. */
+   The task itself sees the same owner, so it may open its own environ only
+   in the new namespace, whose root it is; its directory stays its own. Each
+   probe prints 0 or the open's negated errno, and the IDs, of which the
+   namespace shows those it does not map as the overflow ones. */
 static int und_open(const char *file) {
     fflush(stdout);
     pid_t reader = fork();
@@ -28468,6 +28603,13 @@ static int und_open(const char *file) {
 static void und_probe(const char *when) {
     int environ_error = und_open("environ");
     printf("%s environ=%d maps=%d\n", when, environ_error, und_open("maps"));
+    struct stat file = {0}, directory = {0};
+    int failed = stat("/proc/self/environ", &file) || stat("/proc/self", &directory);
+    int fd = open("/proc/self/environ", O_RDONLY);
+    int own_error = fd < 0 ? -errno : 0;
+    if (fd >= 0) close(fd);
+    printf("%s own stat=%d environ=%d:%d/%d directory=%d/%d\n", when, failed, own_error, (int)file.st_uid,
+           (int)file.st_gid, (int)directory.st_uid, (int)directory.st_gid);
 }
 
 static int und_copy(const char *from_path, const char *to_path, mode_t mode) {
@@ -43583,7 +43725,10 @@ int main(int argc, char **argv) {
             nl_strict(fd, port, 26, 0, &b, "policy get4 flow label");
             b = nl_body(AF_INET6, 12);
             nl_put(&b, 31, two, 1);
-            nl_strict(fd, port, 26, 0, &b, "policy get6 short flow label");
+            /* Not with NETLINK_EXT_ACK: Linux master gives the policy of a
+               big-endian attribute, and 7.0 none. The unit tests check
+               it. */
+            if (!nl_ext_ack) nl_strict(fd, port, 26, 0, &b, "policy get6 short flow label");
             /* Link changes, which check ifla_policy whatever the socket. */
             link = (struct nl_link){.index = 1, .flags = IFF_UP, .change = IFF_UP};
             b = nl_body(0, 16);
@@ -45490,6 +45635,9 @@ int main(int argc, char **argv) {
             pid_t outer = count == 2 ? numbers[0] : 0;
             pid_t inner[3] = {1, outer, 1};
             result("init-taken", settid_error(0, SIGCHLD, inner, 1));
+            /* Each number is checked before any is found taken. */
+            pid_t zero[2] = {1, 0};
+            result("init-taken-outer-zero", settid_error(0, SIGCHLD, zero, 2));
             inner[0] = 3;
             result("init-outer-taken", settid_error(0, SIGCHLD, inner, 2));
             result("init-too-many", settid_error(0, SIGCHLD, inner, 3));
@@ -55164,6 +55312,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-personality")) return io_uring_personality_case();
     if (!strcmp(mode, "io-uring-async-credentials")) return io_uring_async_credentials_case();
     if (!strcmp(mode, "io-uring-poll-add")) return io_uring_poll_add_case();
+    if (!strcmp(mode, "io-uring-poll-retry")) return io_uring_poll_retry_case();
     if (!strcmp(mode, "io-uring-fs")) return io_uring_fs_case();
     if (!strcmp(mode, "io-uring-message")) return io_uring_message_case();
     if (!strcmp(mode, "io-uring-multishot")) return io_uring_multishot_case();

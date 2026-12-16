@@ -5015,7 +5015,7 @@ mod generated_tests {
         assert_eq!(render_uptime(5_000_000), b"0.00 0.00\n");
         assert_eq!(
             render_version(),
-            b"Linux version 6.12.0-paludarium (paludarium@paludarium) (rustc) #1 SMP PREEMPT_DYNAMIC\n"
+            b"Linux version 7.4.0-paludarium (paludarium@paludarium) (rustc) #1 SMP PREEMPT_DYNAMIC\n"
         );
         assert_eq!(SystemEntry::Cmdline.stat().size, 3);
         assert_eq!(SystemEntry::Version.stat().size, 0);

@@ -627,6 +627,10 @@ struct Armed {
     /// The error reports of its file it has seen, when it waits for the
     /// next ([`Waits::edge`]).
     edge: Option<u64>,
+    /// The readiness hub's count as it last ran, when it is past
+    /// [`APOLL_MAX_RETRY`]: it goes on once anything changed since, not
+    /// because its file is ready.
+    blocked: Option<u32>,
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
     /// How an `IORING_OP_POLL_ADD` waits; nothing for a request that runs
@@ -635,6 +639,14 @@ struct Armed {
 }
 
 impl Armed {
+    /// Whether it goes on now: one past its polls once anything changed, else
+    /// as [`goes_on`] says.
+    fn goes_on(&self) -> bool {
+        match self.blocked {
+            Some(seen) => self.hub.token.value() != seen,
+            None => goes_on(&self.polled, self.mask, self.edge),
+        }
+    }
     fn is(&self, ring: &Ring, id: u64) -> bool {
         self.id == id && std::ptr::addr_eq(self.ring.as_ptr(), std::ptr::from_ref(ring))
     }
@@ -1134,6 +1146,9 @@ struct Request {
     /// A zero-copy send's notification, once its preparation made it
     /// (`zc->notif`): its result.
     notif: Option<i32>,
+    /// How many times it waited for its file since it last posted a
+    /// completion ([`APOLL_MAX_RETRY`]).
+    polls: u8,
     work: Work,
     _live: Live,
 }
@@ -1698,6 +1713,7 @@ impl Ring {
             ltimeout: None,
             credentials: None,
             notif: None,
+            polls: 0,
             work: Work::None,
             _live: Live::new(&self.live),
         };
@@ -2278,12 +2294,11 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
     let waits = |result: &Result<u64, Errno>, kept: Option<Chosen>| {
         waits_for(transfer, &opened.file, result).then(|| Waits {
             file: Arc::clone(&opened.file),
-            mask: POLL_UNMASK
-                | if transfer.write {
-                    POLL_OUT_EVENTS
-                } else {
-                    POLL_IN_EVENTS
-                },
+            mask: poll_for(if transfer.write {
+                POLL_OUT_EVENTS
+            } else {
+                POLL_IN_EVENTS
+            }),
             kept,
             found: (opened.clone(), buffer.clone()),
             edge: None,
@@ -2347,7 +2362,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
         let flags = give_back(c, ring, &chosen, &result);
         let rearm = Waits {
             file: Arc::clone(&opened.file),
-            mask: POLL_UNMASK | POLL_IN_EVENTS,
+            mask: poll_for(POLL_IN_EVENTS),
             kept: None,
             found: (opened.clone(), buffer.clone()),
             edge: None,
@@ -2364,6 +2379,12 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
     (result, flags, None, len)
 }
 
+/// `APOLL_MAX_RETRY`: how many times a request waits for its file to be
+/// ready. A file can be ready for another request and not for this one, as
+/// an eventfd with room for a smaller number, a socket whose destination's
+/// queue is full, or one with no data past `SO_PEEK_OFF`. Past them, Linux has
+/// an io-wq worker run it blocking.
+const APOLL_MAX_RETRY: u8 = 128;
 const POLL_RDNORM: u32 = 0x40;
 const POLL_WRNORM: u32 = 0x100;
 /// `POLLIN | POLLPRI | POLLRDNORM | POLLERR`, what a read waits for
@@ -2371,9 +2392,17 @@ const POLL_WRNORM: u32 = 0x100;
 const POLL_IN_EVENTS: u32 = 0x1 | 0x2 | 0x40 | 0x8;
 /// `POLLOUT | POLLWRNORM | POLLERR`, what a write waits for.
 const POLL_OUT_EVENTS: u32 = 0x4 | 0x100 | 0x8;
-/// `IO_POLL_UNMASK`: `POLLERR | POLLHUP | POLLNVAL | POLLRDHUP`, which end
-/// any poll.
-const POLL_UNMASK: u32 = 0x8 | 0x10 | 0x20 | 0x2000;
+
+/// The events that wake what waits for `events`: these, an error, a hangup
+/// and a closed file always, and `POLLRDHUP` where it waits to read, as in
+/// Linux master.
+fn poll_for(events: u32) -> u32 {
+    const POLLRDBAND: u32 = 0x80;
+    const FAILED: u32 = 0x8 | 0x10 | 0x20;
+    const POLLRDHUP: u32 = 0x2000;
+    let reads = events & (crate::events::IN | POLL_RDNORM | POLLRDBAND) != 0;
+    events | FAILED | (u32::from(reads) * POLLRDHUP)
+}
 
 /// Whether a transfer that gave `result` waits for its file
 /// (`io_queue_async` arming a poll): `EAGAIN` from a file that can be
@@ -2411,11 +2440,11 @@ fn polled_first(file: &Arc<dyn FileHandle>, write: bool) -> bool {
                 || any.is::<Ring>()
                 || any.is::<crate::processes::PidFd>()
         });
-    let wanted = if write {
+    let wanted = poll_for(if write {
         crate::events::OUT
     } else {
         crate::events::IN
-    } | POLL_UNMASK;
+    });
     polled && file.readiness().is_ok_and(|(mask, ..)| mask & wanted == 0)
 }
 
@@ -3180,6 +3209,8 @@ fn issue_link(
     mut chain: Vec<Request>,
     held: Vec<Arc<Node>>,
 ) {
+    // Before it runs: a change after that, it may not have seen.
+    let ticket = c.files.readiness.token.value();
     // What it held as it waited, it holds still if it waits again.
     let mark = {
         let mut state = ring.state();
@@ -3242,7 +3273,7 @@ fn issue_link(
         let at = mark.min(state.held.len());
         state.held.split_off(at)
     };
-    let (res, flags, failed, waits) = if let Some(waitid::Looked::Done(res)) = looked {
+    let mut end = if let Some(waitid::Looked::Done(res)) = looked {
         (res, 0, res < 0, None)
     } else {
         loop {
@@ -3288,6 +3319,7 @@ fn issue_link(
                 flush_batch(c, file, ring);
                 ring.begin();
                 let posted = ring.post_aux(request.user_data, res, flags | CQE_F_MORE);
+                request.polls = 0;
                 let mut state = ring.state();
                 mark = state.held.len();
                 state.held.extend(held);
@@ -3308,6 +3340,26 @@ fn issue_link(
             break done;
         }
     };
+    if let Some(waits) = &end.3 {
+        request.polls = request.polls.saturating_add(1);
+        // Run blocking, some do not wait even so: a read or a write of a
+        // nonblocking file, and what `Net::never_waits` says.
+        if request.polls >= APOLL_MAX_RETRY {
+            let nonblocking = waits.file.flags() & crate::events::NONBLOCK != 0;
+            match &request.work {
+                Work::Net(net) if net.never_waits(&waits.file) => {
+                    end = (net::failed(net, Errno::EAGAIN), net::kept(net), true, None);
+                }
+                Work::Transfer(transfer)
+                    if nonblocking && !transfer.multishot && waits.kept.is_none() =>
+                {
+                    end = (-Errno::EAGAIN.0, 0, true, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (res, flags, failed, waits) = end;
     if let Some(waits) = waits {
         match &mut request.work {
             Work::Transfer(transfer) => {
@@ -3323,7 +3375,7 @@ fn issue_link(
         }
         chain.insert(0, request);
         let held = split_held(mark);
-        arm(c, file, ring, waits, chain, held);
+        arm(c, file, ring, (waits, ticket), chain, held);
         return;
     }
     // `io_req_set_res32`: in a mixed queue, a 32-byte completion says so.
@@ -3373,43 +3425,48 @@ fn issue_link(
 /// (`IO_APOLL_READY`). The file is looked at again once the request is
 /// among those that wait, so one that became ready in between, which
 /// another thread's [`complete_ready`] could not see, goes on too, as Linux
-/// arms under the wait queue's lock.
+/// arms under the wait queue's lock. One past [`APOLL_MAX_RETRY`] waits for
+/// any change since the hub's count was `ticket`, as it last ran.
 fn arm(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     ring: &Ring,
-    waits: Waits,
+    (waits, ticket): (Waits, u32),
     chain: Vec<Request>,
     held: Vec<Arc<Node>>,
 ) {
-    if goes_on(&waits.file, waits.mask, waits.edge) {
+    // A wait for an edge is no try of the file: it goes on only as one comes.
+    let spent = chain[0].polls >= APOLL_MAX_RETRY && waits.edge.is_none();
+    let blocked = spent.then_some(ticket);
+    if blocked.is_none() && goes_on(&waits.file, waits.mask, waits.edge) {
         queue(c, file, ring, Deferred::Submit(chain, held));
         return;
     }
     let polls = &c.processes.io_uring;
-    let (polled, mask, edge) = (Arc::clone(&waits.file), waits.mask, waits.edge);
     // Its own file (`req->file`), by which a cancellation finds it.
     let id = ring.hash(&chain[0], &waits.found.0.file, c.inbox);
-    polls
-        .armed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Armed {
-            id,
-            ring: Arc::downgrade(file),
-            inbox: Arc::clone(c.inbox),
-            hub: Arc::clone(&c.files.readiness),
-            polled: waits.file,
-            mask: waits.mask,
-            edge,
-            chain,
-            held,
-            watch: None,
-        });
-    polls
-        .count
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if goes_on(&polled, mask, edge) {
+    let armed = Armed {
+        id,
+        ring: Arc::downgrade(file),
+        inbox: Arc::clone(c.inbox),
+        hub: Arc::clone(&c.files.readiness),
+        polled: waits.file,
+        mask: waits.mask,
+        edge: waits.edge,
+        blocked,
+        chain,
+        held,
+        watch: None,
+    };
+    let again = {
+        let mut list = polls.armed.lock().unwrap_or_else(PoisonError::into_inner);
+        list.push(armed);
+        polls
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        list.last().is_some_and(Armed::goes_on)
+    };
+    if again {
         wake(polls);
     }
 }
@@ -6290,7 +6347,7 @@ fn epoll_wait(
             false,
             Some(Waits {
                 file: Arc::clone(&opened.file),
-                mask: POLL_UNMASK | POLL_IN_EVENTS,
+                mask: poll_for(POLL_IN_EVENTS),
                 kept: None,
                 found: (opened, None),
                 edge: None,

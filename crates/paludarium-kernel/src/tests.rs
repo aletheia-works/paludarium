@@ -296,7 +296,7 @@ fn personality_is_kept_and_changes_uname_and_mappings() {
     // PER_LINUX32 | UNAME26.
     assert_eq!(f.ret(nr::PERSONALITY, &[0x2_0008]), 0x8000_0001);
     assert_eq!(f.ret(nr::UNAME, &[DATA]), 0);
-    assert_eq!(field(&mut f, 2), b"2.6.72-paludarium");
+    assert_eq!(field(&mut f, 2), b"2.6.64-paludarium");
     assert_eq!(field(&mut f, 4), b"i686");
     // READ_IMPLIES_EXEC makes readable mappings executable.
     assert_eq!(f.ret(nr::PERSONALITY, &[0x40_0000]), 0x2_0008);
@@ -8228,6 +8228,209 @@ mod io_uring {
         assert_eq!(reap(&mut f, &r), [(1, 1)]);
         assert_eq!(f.ret(0, &[ifd, DATA + 0x100, 64]), 16);
         assert_eq!(u32_at(&f, DATA + 0x104), 2);
+    }
+
+    /// A peer that stopped sending is no event for a write that waits for
+    /// room: it waits on, and ends once the peer reads.
+    #[test]
+    fn a_write_waits_on_when_the_peer_stops_sending() {
+        const SEND: u8 = 26;
+        const POLL_FIRST: u16 = 1;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        for (write, flags) in [(true, 0), (false, 0), (false, POLL_FIRST)] {
+            // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK.
+            assert_eq!(f.ret(53, &[1, 0o4001, 0, DATA]), 0);
+            let (a, b) = (u64::from(u32_at(&f, DATA)), u64::from(u32_at(&f, DATA + 4)));
+            while f.ret(1, &[a, DATA + 0x800, 4096]) as i64 > 0 {}
+            let entry = if write {
+                rw(WRITE, a, HERE, DATA, 1)
+            } else {
+                net(SEND, a, 0, DATA, 1, 0, flags)
+            };
+            assert_eq!(batch(&mut f, &r, &[entry]), []);
+            assert_eq!(f.ret(48, &[b, 1]), 0);
+            assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS]), 0);
+            assert_eq!(reap(&mut f, &r), [], "{write} {flags}");
+            while f.ret(0, &[b, DATA + 0x800, 4096]) as i64 > 0 {}
+            assert_eq!(reap(&mut f, &r), [(1, 1)], "{write} {flags}");
+            assert_eq!(f.ret(3, &[a]), 0);
+            assert_eq!(f.ret(3, &[b]), 0);
+        }
+    }
+
+    /// A receive from the error queue of a socket that has data but no
+    /// error is polled so many times, then ends with EAGAIN, as Linux's
+    /// worker, which does not wait for an error, ends it.
+    #[test]
+    fn a_receive_of_errors_ends_when_only_data_waits() {
+        const RECVMSG: u8 = 10;
+        const MSG_ERRQUEUE: u32 = 0x2000;
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let (to, len, msg) = (DATA + 0x100, DATA + 0x300, DATA + 0x400);
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem.write(GuestAddr(len), &16u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(51, &[a, to, len]), 0);
+        put_message(&f, msg, &[(DATA + 0x800, 16)]);
+        let entry = net(RECVMSG, a, 0, msg, 0, MSG_ERRQUEUE, 0);
+        // Nothing there: it waits, until data comes.
+        assert_eq!(batch(&mut f, &r, &[entry]), []);
+        let b = f.ret(41, &[2, 2, 0]);
+        assert_eq!(f.ret(44, &[b, to, 4, 0, to, 16]), 4);
+        assert_eq!(reap(&mut f, &r), [(1, -11)]);
+        // Data there already.
+        assert_eq!(one(&mut f, &r, &entry), -11);
+        assert_eq!(f.ret(45, &[a, DATA + 0x800, 16, 0x40, 0, 0]), 4);
+    }
+
+    /// An eventfd with room for something, but not for what a write adds:
+    /// it is writable, and the write waits on.
+    #[test]
+    fn a_write_waits_on_a_writable_eventfd_it_does_not_fit_in() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let fd = f.ret(290, &[10, 0]);
+        f.mem.write_u64(GuestAddr(DATA), u64::MAX - 5).unwrap();
+        let write = rw(WRITE, fd, HERE, DATA, 8);
+        assert_eq!(batch(&mut f, &r, &[write]), []);
+        assert_eq!(f.ret(0, &[fd, DATA + 8, 8]), 8);
+        assert_eq!(reap(&mut f, &r), [(1, 8)]);
+        assert_eq!(f.ret(0, &[fd, DATA + 8, 8]), 8);
+        let mut got = [0; 8];
+        f.mem.read(GuestAddr(DATA + 8), &mut got).unwrap();
+        assert_eq!(u64::from_le_bytes(got), u64::MAX - 5);
+        // A nonblocking one's write ends as its tries do.
+        let fd = f.ret(290, &[10, 0o4000]);
+        assert_eq!(one(&mut f, &r, &rw(WRITE, fd, HERE, DATA, 8)), -11);
+    }
+
+    /// A datagram to a named socket whose queue is full: the sender, which
+    /// is connected to none, is writable, and the send waits on. Its data was
+    /// taken as it was first tried, as Linux does.
+    #[test]
+    fn a_send_waits_on_the_full_queue_of_a_named_socket() {
+        const SENDMSG: u8 = 9;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (to, msg) = (DATA + 0x100, DATA + 0x400);
+        f.mem.write(GuestAddr(to), b"\x01\0\0full").unwrap();
+        // AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK.
+        let server = f.ret(41, &[1, 0o4002, 0]);
+        assert_eq!(f.ret(49, &[server, to, 7]), 0);
+        let client = f.ret(41, &[1, 2, 0]);
+        while f.ret(44, &[client, DATA, 4, 0x40, to, 7]) == 4 {}
+        put_message(&f, msg, &[(DATA, 3)]);
+        f.mem.write_u64(GuestAddr(msg), to).unwrap();
+        f.mem
+            .write(GuestAddr(msg + 8), &7u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            batch(&mut f, &r, &[net(SENDMSG, client, 0, msg, 0, 0, 0)]),
+            []
+        );
+        // The first try took the data, and what goes at last is empty.
+        assert_eq!(f.ret(45, &[server, DATA + 0x800, 16, 0, 0, 0]), 4);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        // A send of a connected socket too, but not a write.
+        assert_eq!(f.ret(42, &[client, to, 7]), 0);
+        for (write, sent) in [(false, 0), (true, 3)] {
+            let entry = if write {
+                rw(WRITE, client, HERE, DATA, 3)
+            } else {
+                net(26, client, 0, DATA, 3, 0, 0)
+            };
+            assert_eq!(batch(&mut f, &r, &[entry]), []);
+            assert_eq!(f.ret(45, &[server, DATA + 0x800, 16, 0, 0, 0]), 4);
+            assert_eq!(reap(&mut f, &r), [(1, sent)]);
+        }
+        let mut lens = Vec::new();
+        loop {
+            let n = f.ret(45, &[server, DATA + 0x800, 16, 0x40, 0, 0]) as i64;
+            if n < 0 {
+                break;
+            }
+            lens.push(n);
+        }
+        assert_eq!(lens[lens.len() - 3..], [0, 0, 3]);
+    }
+
+    /// A connection to a listener whose backlog is full: the socket is
+    /// writable, and the connection waits until one is accepted.
+    #[test]
+    fn a_connect_waits_on_a_full_backlog() {
+        const CONNECT: u8 = 16;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let to = DATA + 0x100;
+        f.mem.write(GuestAddr(to), b"\x01\0\0full").unwrap();
+        let server = f.ret(41, &[1, 0o4001, 0]);
+        assert_eq!(f.ret(49, &[server, to, 7]), 0);
+        assert_eq!(f.ret(50, &[server, 0]), 0);
+        while {
+            let one = f.ret(41, &[1, 0o4001, 0]);
+            f.ret(42, &[one, to, 7]) == 0
+        } {}
+        let client = f.ret(41, &[1, 1, 0]);
+        assert_eq!(
+            batch(&mut f, &r, &[net(CONNECT, client, 7, to, 0, 0, 0)]),
+            []
+        );
+        assert!((f.ret(43, &[server, 0, 0]) as i64) > 0);
+        assert_eq!(reap(&mut f, &r), [(1, 0)]);
+        // A nonblocking one does not.
+        let client = f.ret(41, &[1, 0o4001, 0]);
+        assert_eq!(one(&mut f, &r, &net(CONNECT, client, 7, to, 0, 0, 0)), -11);
+    }
+
+    /// A socket with a transmit stamp in its error queue is ready
+    /// (`POLLERR`) with no data: a receive waits for some, and a read of a
+    /// nonblocking one ends with EAGAIN.
+    #[test]
+    fn a_receive_waits_past_an_error_that_is_queued() {
+        const RECV: u8 = 27;
+        const READ: u8 = 22;
+        let mut f = fixture();
+        let to = DATA + 0x100;
+        // SOF_TIMESTAMPING_TX_SOFTWARE and _SOFTWARE.
+        let (a, b) = stamped_pair(&mut f, to, 1 << 1 | 1 << 4);
+        let r = ring(&mut f);
+        send_four(&mut f, b, to);
+        let receive = net(RECV, b, 0, DATA + 0x800, 16, 0, 0);
+        assert_eq!(batch(&mut f, &r, &[receive]), []);
+        // `b` was given a port as it sent, at any address.
+        assert_eq!(f.ret(51, &[b, to, to + 16]), 0);
+        f.mem.write(GuestAddr(to + 4), &[127, 0, 0, 1]).unwrap();
+        send_four(&mut f, a, to);
+        assert_eq!(reap(&mut f, &r), [(1, 4)]);
+        assert_eq!(f.ret(72, &[b, 4, 0o4000]), 0);
+        let read = rw(READ, b, HERE, DATA + 0x800, 16);
+        assert_eq!(one(&mut f, &r, &read), -11);
+        assert!(read_queued_error(&mut f, b) >= 0);
+    }
+
+    /// A peek past the data there is (`SO_PEEK_OFF`): the socket is
+    /// readable, and the receive waits for more.
+    #[test]
+    fn a_peek_waits_past_the_data_there_is() {
+        const RECV: u8 = 27;
+        const MSG_PEEK: u32 = 2;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, b) = unix_pair(&mut f, 1);
+        f.mem.write(GuestAddr(DATA), &4u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, &[b, 1, 42, DATA, 4]), 0);
+        assert_eq!(f.ret(1, &[a, DATA + 0x800, 4]), 4);
+        let peek = net(RECV, b, 0, DATA + 0x900, 16, MSG_PEEK, 0);
+        assert_eq!(batch(&mut f, &r, &[peek]), []);
+        assert_eq!(f.ret(1, &[a, DATA + 0x800, 2]), 2);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
     }
 
     #[test]

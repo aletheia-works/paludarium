@@ -789,44 +789,26 @@ impl Processes {
             .count()
             .max(1)
     }
-    /// Hands out the next ID in turn, the first PID namespace's number for
-    /// it ([`crate::namespaces::next_number`]): one not in use, below that
-    /// namespace's `pid_max`, after the last handed out in turn, from 300
-    /// again once past the end; `EAGAIN` when every one is in use.
+    /// Hands out the next ID in turn, as to a task of the first PID
+    /// namespace.
+    #[cfg(test)]
     pub(crate) fn allocate(&self) -> Result<u32, Errno> {
-        let pid_max = self.first.pid_max();
-        let mut serials = self.serials();
-        let id = crate::namespaces::next_number(serials.last_id, pid_max, |id| {
-            serials.by_id.contains_key(&id)
-        })
-        .ok_or(Errno::EAGAIN)?;
-        serials.last_id = id;
-        serials.handed_out = serials.handed_out.wrapping_add(1);
-        serials.bind(id);
-        Ok(id)
-    }
-    /// Whether ID `id` is in use, so that `set_tid` cannot take it.
-    fn in_use(&self, id: u32) -> bool {
-        self.serials().by_id.contains_key(&id)
-    }
-    /// Hands out ID `id` for `set_tid`, or `EEXIST` when it is in use.
-    fn take(&self, id: u32) -> Result<u32, Errno> {
-        let mut serials = self.serials();
-        if serials.by_id.contains_key(&id) {
-            return Err(Errno::EEXIST);
-        }
-        serials.bind(id);
-        Ok(id)
+        self.allocate_in(&self.first, &[], &Default::default())
     }
     /// The ID of a new task in PID namespace `space`, numbered there and in
-    /// each namespace it is in, as Linux's `alloc_pid`. `set_tid` (`clone3`'s)
-    /// gives the numbers to take, from `space` out, the first namespace's
-    /// being the ID itself. For each, from `space` out: `EINVAL` beyond the
-    /// namespaces, for a number below 1 or from that namespace's `pid_max`
-    /// on, and for one other than 1 in a namespace with no init yet; `EPERM` unless
-    /// `credentials` (the caller's) have CAP_SYS_ADMIN or
-    /// CAP_CHECKPOINT_RESTORE in the user namespace owning the namespace;
-    /// and `EEXIST` for a number that is taken.
+    /// each namespace it is in. `set_tid` (`clone3`'s) gives the numbers to
+    /// take, from `space` out, the first namespace's being the ID itself; the
+    /// others are the next in turn ([`crate::namespaces::next_number`]).
+    ///
+    /// A program sees the refusals in Linux master's order (39c8806e2d88,
+    /// b64a9f67e082). First `EINVAL` for more numbers than namespaces. Then
+    /// each number, from `space` out, by itself ([`Self::may_take`]), and
+    /// only then whether it can be had there: `EEXIST`, `EINVAL` or
+    /// `EAGAIN` ([`Namespace::seats`]). Last `ENOMEM`, when the init of any
+    /// of the namespaces has exited.
+    ///
+    /// All the numbers are picked with the IDs and the namespaces locked, and
+    /// given at once, so a task that is refused was never in any of them.
     pub(crate) fn allocate_in(
         &self,
         space: &Arc<Namespace>,
@@ -837,39 +819,52 @@ impl Processes {
         if set_tid.len() > levels.len() {
             return Err(Errno::EINVAL);
         }
-        for (&number, &level) in set_tid.iter().zip(levels.iter().rev()) {
-            if !(1..level.pid_max()).contains(&number) || number != 1 && level.init().is_none() {
-                return Err(Errno::EINVAL);
-            }
-            let owner = level.owner();
-            if !credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
-                && !credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
-            {
-                return Err(Errno::EPERM);
-            }
-            let taken = if level.is_first() {
-                self.in_use(number)
-            } else {
-                level.task(number).is_some()
-            };
-            if taken {
-                return Err(Errno::EEXIST);
-            }
+        for (&number, level) in set_tid.iter().zip(levels.iter().rev()) {
+            Self::may_take(number, level, credentials)?;
         }
-        let id = match set_tid.get(levels.len() - 1) {
-            Some(&id) => self.take(id)?,
-            None => self.allocate()?,
+        let (nested, id) = set_tid.split_at(set_tid.len().min(levels.len() - 1));
+        let mut serials = self.serials();
+        let seats = space.seats(nested)?;
+        let used = |id| serials.by_id.contains_key(&id);
+        let id = match id.first() {
+            Some(&id) if used(id) => return Err(Errno::EEXIST),
+            Some(&id) => id,
+            None => {
+                let next =
+                    crate::namespaces::next_number(serials.last_id, self.first.pid_max(), used);
+                serials.last_id = next.ok_or(Errno::EAGAIN)?;
+                serials.handed_out = serials.handed_out.wrapping_add(1);
+                serials.last_id
+            }
         };
-        // When the namespaces refuse it, the ID is free again, as Linux's
-        // `alloc_pid` gives back what it took (`out_free`).
-        if let Err(error) = space.enter(id, &set_tid[..set_tid.len().min(levels.len() - 1)]) {
-            self.free(&[id]);
-            return Err(error);
+        if !seats.open() {
+            return Err(Errno::ENOMEM);
         }
+        seats.fill(id);
+        serials.bind(id);
         if !space.is_first() {
-            self.serials().spaces.insert(id, Arc::clone(space));
+            serials.spaces.insert(id, Arc::clone(space));
         }
         Ok(id)
+    }
+    /// Whether a caller of `credentials` may choose `number` for a task of PID
+    /// namespace `level`: `EINVAL` unless it is from 1 to below its
+    /// `pid_max`, and `EPERM` without CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
+    /// in the user namespace owning it.
+    fn may_take(
+        number: u32,
+        level: &Namespace,
+        credentials: &crate::credentials::Credentials,
+    ) -> Result<(), Errno> {
+        use crate::credentials::{CAP_CHECKPOINT_RESTORE, CAP_SYS_ADMIN};
+        if !(1..level.pid_max()).contains(&number) {
+            return Err(Errno::EINVAL);
+        }
+        [CAP_SYS_ADMIN, CAP_CHECKPOINT_RESTORE]
+            .into_iter()
+            .any(|capability| credentials.capable_in(capability, level.owner()))
+            .then_some(())
+            .ok_or(Errno::EPERM)
     }
     pub(crate) fn insert(
         &self,

@@ -28,10 +28,10 @@
 //! callee a frame of its own, up to 8 frames, whose stacks add up to 512
 //! bytes, each rounded up to 16 as with the JIT the test machines run.
 //!
-//! The log lines are 7.0's where the two kernels word them differently
-//! (the misaligned stack access, a sleepable program), as the differential
-//! tests compare them with it. Master also writes a diagnostic after some
-//! errors at log level 1 or more; that is not written here.
+//! The log lines are master's where the two kernels word them differently
+//! (a misaligned access, a sleepable program); unit tests check those.
+//! Master also writes a diagnostic after some errors at log level 1 or
+//! more; that is not written here.
 //!
 //! What the verifier here does not do is a gap of the safe direction: it
 //! rejects programs Linux accepts, and never the other way round.
@@ -658,6 +658,7 @@ pub(crate) struct Verified {
     pub(crate) walked: u32,
     /// The stack each function uses (`stack_depth`), in bytes, rounded up
     /// to 8, the main program's first.
+    #[cfg(test)]
     pub(crate) stack_depth: Vec<u32>,
     /// `max_stack_depth`: the most stack a chain of calls takes.
     pub(crate) max_stack_depth: u32,
@@ -678,7 +679,6 @@ pub(crate) struct Rejection {
     pub(crate) line: String,
     /// `insn_processed` when it was refused.
     pub(crate) processed: u32,
-    pub(crate) stack_depth: Vec<u32>,
     pub(crate) max_stack_depth: u32,
 }
 
@@ -736,16 +736,13 @@ pub(crate) fn check_after(
         .and_then(|()| walk.run(insns, options))
         .and_then(|()| walk.max_stack_depth(insns))
         .and_then(|()| rewrite::len(&walk.facts(insns, options)));
-    let mut stack_depth: Vec<u32> = walk.depth.iter().map(|d| d.div_ceil(8) * 8).collect();
-    if stack_depth.is_empty() {
-        stack_depth.push(0);
-    }
     match result {
         Ok(len) => Ok(Verified {
             processed: walk.processed,
             #[cfg(test)]
             walked: walk.walked,
-            stack_depth,
+            #[cfg(test)]
+            stack_depth: walk.depth.iter().map(|d| d.div_ceil(8) * 8).collect(),
             max_stack_depth: walk.max_depth,
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
@@ -755,7 +752,6 @@ pub(crate) fn check_after(
             errno,
             line,
             processed: walk.processed,
-            stack_depth,
             max_stack_depth: walk.max_depth,
         }),
     }
@@ -788,12 +784,10 @@ fn structure(
     }
     exclusive_maps(insns, &walk.maps)?;
     cfg(insns)?;
-    // check_attach_btf_id: a socket filter cannot sleep. 7.0's words.
+    // check_attach_btf_id: a socket filter cannot sleep. Master's words
+    // (8cfb77d30920).
     if options.sleepable {
-        return refuse(
-            Errno::EINVAL,
-            "Only fentry/fexit/fmod_ret, lsm, iter, uprobe, and struct_ops programs can be sleepable",
-        );
+        return refuse(Errno::EINVAL, "Program of this type cannot be sleepable");
     }
     if options.test_reg_invariants
         && insns
@@ -2385,8 +2379,8 @@ impl Walk {
                         return refuse(
                             EACCES,
                             format!(
-                                "misaligned stack access off {}+{base}+{off} size {bytes}",
-                                tnum(var)
+                                "misaligned stack access off {}+{off} size {bytes}",
+                                tnum(moved_by(var, base))
                             ),
                         );
                     }
@@ -2409,7 +2403,10 @@ impl Walk {
                 if bytes > 1 && total % bytes != 0 {
                     return refuse(
                         EACCES,
-                        format!("misaligned stack access off 0+{base}+{off} size {bytes}"),
+                        format!(
+                            "misaligned stack access off {}+{off} size {bytes}",
+                            known_value(i64::from(base) as u64)
+                        ),
                     );
                 }
                 let what = if value.is_some() {
@@ -2453,8 +2450,8 @@ impl Walk {
                         return refuse(
                             EACCES,
                             format!(
-                                "misaligned context access off {}+{base}+{off} size {bytes}",
-                                tnum(var)
+                                "misaligned context access off {}+{off} size {bytes}",
+                                tnum(moved_by(var, base))
                             ),
                         );
                     }
@@ -2482,7 +2479,10 @@ impl Walk {
                 if options.strict_alignment && bytes > 1 && total % bytes != 0 {
                     return refuse(
                         EACCES,
-                        format!("misaligned access off 0+{base}+{off} size {bytes}"),
+                        format!(
+                            "misaligned access off {}+{off} size {bytes}",
+                            known_value(i64::from(base) as u64)
+                        ),
                     );
                 }
                 refuse(EACCES, format!("R{ptr} invalid mem access '{}'", p.name()))
@@ -2499,8 +2499,8 @@ impl Walk {
                         return refuse(
                             EACCES,
                             format!(
-                                "misaligned value access off {}+{base}+{off} size {bytes}",
-                                tnum(var)
+                                "misaligned value access off {}+{off} size {bytes}",
+                                tnum(moved_by(var, base))
                             ),
                         );
                     }
@@ -2517,7 +2517,7 @@ impl Walk {
                             return refuse(
                                 EACCES,
                                 format!(
-                                    "misaligned access off {}+0+{off} size {bytes}",
+                                    "misaligned access off {}+{off} size {bytes}",
                                     known_value(v)
                                 ),
                             );
@@ -2527,7 +2527,7 @@ impl Walk {
                             return refuse(
                                 EACCES,
                                 format!(
-                                    "misaligned access off ({known:#x}; {unknown:#x})+0+{off} size {bytes}"
+                                    "misaligned access off ({known:#x}; {unknown:#x})+{off} size {bytes}"
                                 ),
                             );
                         }
@@ -2560,7 +2560,7 @@ impl Walk {
         if options.strict_alignment && bytes > 1 && i64::from(off) % bytes != 0 {
             return refuse(
                 EACCES,
-                format!("misaligned access off 0+0+{off} size {bytes}"),
+                format!("misaligned access off 0+{off} size {bytes}"),
             );
         }
         let kind = shape_of(&self.maps, map).kind;
@@ -3212,11 +3212,14 @@ impl Walk {
     }
 }
 
-/// 7.0's `tnum_strn` of a known value: in decimal up to
-/// `UNUM_MAX_DECIMAL`, else in hexadecimal (master writes negative ones in
-/// decimal too). The kernel's `%#llx` writes 0 as `0x0`, unlike C's.
+/// Master's `tnum_strn` of a known value: in decimal up to
+/// `UNUM_MAX_DECIMAL`, and where it is a small negative number, which 7.0
+/// writes in hexadecimal as any other. The kernel's `%#llx` writes 0 as
+/// `0x0`, unlike C's.
 fn known_value(v: u64) -> String {
     if v <= UNUM_MAX_DECIMAL {
+        v.to_string()
+    } else if let Ok(v) = i16::try_from(v as i64) {
         v.to_string()
     } else {
         format!("{v:#x}")
@@ -3408,6 +3411,13 @@ fn tnum(var: Scalar) -> String {
             format!("({known:#x}; {unknown:#x})")
         }
     }
+}
+
+/// The variable offset `var` of a pointer moved by the fixed one `base`
+/// too: the one offset master keeps for a pointer (022ac0750883), where 7.0
+/// keeps the two apart.
+fn moved_by(var: Scalar, base: i32) -> Scalar {
+    Scalar::moved(Op::Add, var, Scalar::exact(i64::from(base) as u64)).unwrap_or(Scalar::ANY)
 }
 
 /// `check_map_func_compatibility`'s refusal of a map of type `kind` for
@@ -6410,7 +6420,7 @@ mod tests {
         );
         assert_eq!(
             refused(&[mov(0, 0), stx_dw(10, 0, -4), exit()]),
-            (EACCES, "misaligned stack access off 0+0+-4 size 8".into())
+            (EACCES, "misaligned stack access off 0+-4 size 8".into())
         );
         assert_eq!(
             refused(&[
@@ -6419,7 +6429,7 @@ mod tests {
                 ldx(0x00, 0, 1, 0),
                 exit()
             ]),
-            (EACCES, "misaligned stack access off 0+-6+0 size 4".into())
+            (EACCES, "misaligned stack access off -6+0 size 4".into())
         );
         // A pointer the program moves keeps its offset.
         ok(&[
@@ -6717,7 +6727,7 @@ mod tests {
         // BPF_F_STRICT_ALIGNMENT.
         assert_eq!(
             refused(&atomic(4)),
-            (EACCES, "misaligned access off 0+0+4 size 8".into())
+            (EACCES, "misaligned access off 0+4 size 8".into())
         );
         let strict = Options {
             strict_alignment: true,
@@ -6726,7 +6736,7 @@ mod tests {
         let r = verify(&read(3, size::W, 2), strict).expect_err("accepted");
         assert_eq!(
             (r.errno, r.line.as_str()),
-            (EACCES, "misaligned access off 0+0+2 size 4")
+            (EACCES, "misaligned access off 0+2 size 4")
         );
         assert!(verify(&read(3, size::B, 3), strict).is_ok());
     }
@@ -6877,7 +6887,7 @@ mod tests {
         };
         let r = verify(&[mov(0, 0), exit()], options).expect_err("accepted");
         assert_eq!(r.errno, Errno::EINVAL);
-        assert!(r.line.ends_with("can be sleepable"));
+        assert!(r.line.ends_with("cannot be sleepable"));
     }
 
     #[test]
@@ -7170,7 +7180,7 @@ mod tests {
         // Aligned on the stack and in a map's value, unasked.
         assert_eq!(
             refused(&with(&[i(DW, 10, 1, -12, 0)])),
-            eacces("misaligned stack access off 0+0+-12 size 8")
+            eacces("misaligned stack access off 0+-12 size 8")
         );
         let mut p = lookup(3);
         p.extend([
@@ -7182,7 +7192,7 @@ mod tests {
         ]);
         assert_eq!(
             refused(&p),
-            eacces("misaligned value access off 0+0+2 size 4")
+            eacces("misaligned value access off 0+2 size 4")
         );
         let mut p = lookup(3);
         p.extend([
@@ -7199,7 +7209,7 @@ mod tests {
         p.extend(ld_map(1, 4));
         p.extend([mov_reg(2, 10), i(0x07, 2, 0, 0, -8), call(1)]);
         p.extend([mov(1, 1), i(W, 0, 1, 2, 0), mov(0, 0), exit()]);
-        assert_eq!(refused(&p), eacces("misaligned access off 0+0+2 size 4"));
+        assert_eq!(refused(&p), eacces("misaligned access off 0+2 size 4"));
         // A read-only value is read, then refused the write.
         let mut p = lookup(5);
         p.extend([
@@ -7224,7 +7234,7 @@ mod tests {
             refused(&with(&[i(DW, 10, 10, -8, 0x01)])),
             eacces("frame pointer is read only")
         );
-        let unknown = "misaligned access off (0x0; 0xffffffffffffffff)+0+-8 size 8";
+        let unknown = "misaligned access off (0x0; 0xffffffffffffffff)+-8 size 8";
         assert_eq!(
             refused(&with(&[mov_reg(2, 10), i(DW, 2, 2, -8, 0x01)])),
             eacces(unknown)
@@ -7296,7 +7306,7 @@ mod tests {
             p.extend([mov(0, 0), exit()]);
             assert_eq!(
                 refused(&p),
-                eacces("misaligned value access off 0+0+2 size 4")
+                eacces("misaligned value access off 0+2 size 4")
             );
         }
         // A read-only value can be loaded from, not stored into.
@@ -7843,7 +7853,7 @@ mod tests {
             ..Options::default()
         };
         let r = verify(&[ldx(size::H, 0, 1, 5), exit()], strict).expect_err("accepted");
-        assert_eq!(r.line, "misaligned context access off 0+0+5 size 2");
+        assert_eq!(r.line, "misaligned context access off 0+5 size 2");
     }
 
     #[test]
@@ -8686,7 +8696,7 @@ mod tests {
         let word = |mask| moved(0, &[and(mask)], &[ldx(size::W, 0, 6, 0), exit()]);
         verify(&word(4), strict).expect("refused");
         let r = verify(&word(6), strict).expect_err("accepted");
-        assert_eq!(r.line, "misaligned value access off (0x0; 0x6)+0+0 size 4");
+        assert_eq!(r.line, "misaligned value access off (0x0; 0x6)+0 size 4");
     }
 
     #[test]
@@ -8744,10 +8754,7 @@ mod tests {
         };
         let r =
             verify(&moved(&[and], &[ldx(size::W, 0, 6, 0), exit()]), strict).expect_err("accepted");
-        assert_eq!(
-            r.line,
-            "misaligned context access off (0x0; 0x7)+0+0 size 4"
-        );
+        assert_eq!(r.line, "misaligned context access off (0x0; 0x7)+0 size 4");
         // The scalar's checks.
         assert_eq!(
             refused(&moved(&[i(0x67, 0, 0, 0, 32)], &[mov(0, 0), exit()])),
@@ -8845,7 +8852,7 @@ mod tests {
         ok(&moved(-16, &[and(4)], &[ldx(size::W, 0, 6, 0), exit()]));
         assert_eq!(
             refused(&moved(-16, &[and(7)], &[ldx(size::W, 0, 6, 0), exit()])),
-            eacces("misaligned stack access off (0x0; 0x7)+-16+0 size 4")
+            eacces("misaligned stack access off (0xfffffffffffffff0; 0x7)+0 size 4")
         );
         // The checks of the scalar, and a stack pointer's subtraction.
         assert_eq!(
@@ -8883,7 +8890,7 @@ mod tests {
         );
         assert_eq!(
             refused(&atomic(4, 0, 0)),
-            eacces("misaligned stack access off (0x0; 0x4)+-16+0 size 8")
+            eacces("misaligned stack access off (0xfffffffffffffff0; 0x4)+0 size 8")
         );
         assert_eq!(
             refused(&atomic(8, 8, 0)),

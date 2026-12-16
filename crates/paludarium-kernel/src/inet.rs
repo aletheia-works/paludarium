@@ -73,6 +73,37 @@ const EINPROGRESS: Errno = Errno(115);
 const ECONNREFUSED: Errno = Errno(111);
 const ETIMEDOUT: Errno = Errno(110);
 const EHOSTUNREACH: Errno = Errno(113);
+/// A connection out through a veth end that no answer comes to.
+struct Fail {
+    stream: Weak<Stream>,
+    client: Weak<InetSocket>,
+    /// The address it leaves from.
+    from: IpAddr,
+    /// When its first SYN went, and when it fails, on the host's monotonic
+    /// clock; and with what.
+    start: u64,
+    at: u64,
+    error: Errno,
+}
+impl Fail {
+    /// The connecting stream, unless it has gone or stopped connecting.
+    fn waiting(&self) -> Option<Arc<Stream>> {
+        let stream = self.stream.upgrade();
+        stream.filter(|stream| stream.phase() == Phase::Connecting)
+    }
+    /// The socket took no notice of the host unreachable: the next SYN sent
+    /// again waits for the neighbour anew, and brings another once that
+    /// gives up; after the last, the handshake's tries run out.
+    fn goes_on(&mut self) {
+        const SECOND: u64 = 1_000_000_000;
+        let after = |seconds: u64| self.start.saturating_add(seconds * SECOND);
+        let syn = SYN_RETRIES.into_iter().find(|&at| after(at) > self.at);
+        (self.at, self.error) = match syn {
+            Some(syn) => (after(syn + ARP_TIMEOUT), EHOSTUNREACH),
+            None => (after(SYN_TIMEOUT), ETIMEDOUT),
+        };
+    }
+}
 /// A connection's client: its namespace, and what its segments go with.
 type Client<'a> = (&'a Network, crate::loopback::Sender);
 /// When a connection out through a veth end to an address nobody there
@@ -356,9 +387,9 @@ pub(crate) struct Network {
     /// tried again. Taken out before any socket's state is locked.
     syns: Mutex<Vec<Syn>>,
     /// The connections out through a veth end that no answer comes to,
-    /// each with when it fails, and with what. Taken out before any
-    /// socket's state is locked.
-    fails: Mutex<Vec<(Weak<Stream>, u64, Errno)>>,
+    /// each with when it fails. Taken out before any socket's state is
+    /// locked.
+    fails: Mutex<Vec<Fail>>,
     /// The datagrams out through a veth end that wait for their neighbour,
     /// in the order they went, until it resolves or gives up. Taken out
     /// before any socket's state is locked.
@@ -5769,23 +5800,36 @@ impl InetSocket {
     /// Run at their times ([`Due`]), with no socket's state locked.
     fn retry_syns(&self) {
         let Some(now) = self.now() else { return };
-        let failing: Vec<(Weak<Stream>, u64, Errno)> = self
+        let failing: Vec<Fail> = self
             .network
             .fails
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extract_if(.., |(stream, at, _)| {
-                *at <= now
-                    || stream
-                        .upgrade()
-                        .is_none_or(|s| s.phase() != Phase::Connecting)
-            })
+            .extract_if(.., |fail| fail.at <= now || fail.waiting().is_none())
             .collect();
-        for (stream, _, error) in failing {
-            if let Some(stream) = stream.upgrade()
-                && stream.phase() == Phase::Connecting
+        for mut fail in failing {
+            let client = fail.client.upgrade();
+            while fail.at <= now
+                && fail.error == EHOSTUNREACH
+                && client.as_ref().is_some_and(|c| !c.hears_unreachable(&fail))
             {
-                self.gives_up(&stream, error);
+                fail.goes_on();
+            }
+            let Some(stream) = fail.waiting() else {
+                continue;
+            };
+            if fail.at <= now {
+                self.gives_up(&stream, fail.error);
+                continue;
+            }
+            let at = fail.at;
+            self.network
+                .fails
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(fail);
+            if let Some(client) = client {
+                client.try_at(at);
             }
         }
         let due = |syn: &Syn| syn.next() <= now;
@@ -5863,6 +5907,21 @@ impl InetSocket {
             }
             drop(kept);
         }
+    }
+    /// Whether this connecting socket takes ICMP's host unreachable for
+    /// `fail`: that goes to its address through the loopback with the
+    /// default TTL or hop limit, which must not be less than it takes
+    /// (`tcp_v6_err`, and `tcp_v4_err` as in Linux master since
+    /// 9fdd3fac63fb).
+    fn hears_unreachable(&self, fail: &Fail) -> bool {
+        let options = *self.options();
+        let own = plain(fail.from);
+        let least = if own.is_ipv4() {
+            options.min_ttl
+        } else {
+            options.min_hopcount
+        };
+        self.default_ttl(&options, own, SocketAddr::new(own, 0)) >= least
     }
     /// Its connection's next try, or failure, is at `at`. Called with the
     /// lock held of where that is kept.
@@ -6317,14 +6376,9 @@ impl InetSocket {
             } else {
                 options.min_hopcount
             };
-            let none = Options {
-                unicast_ttl: -1,
-                unicast_hops: -1,
-                ..*options
-            };
             (
                 self.segment_ttl(options, plain(own), peer),
-                self.segment_ttl(&none, plain(own), peer),
+                self.default_ttl(options, plain(own), peer),
                 least,
             )
         });
@@ -6364,6 +6418,15 @@ impl InetSocket {
             }
         };
         self.unicast_ttl(options, peer.is_ipv6(), out, metric)
+    }
+    /// [`Self::segment_ttl`] of what no socket sends.
+    fn default_ttl(&self, options: &Options, own: IpAddr, peer: SocketAddr) -> u8 {
+        let none = Options {
+            unicast_ttl: -1,
+            unicast_hops: -1,
+            ..*options
+        };
+        self.segment_ttl(&none, own, peer)
     }
     /// Its own address and its peer's, where its state `s` has both.
     fn ends(s: &State) -> Option<(IpAddr, SocketAddr)> {
@@ -6569,12 +6632,15 @@ impl InetSocket {
                     .fails
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                fails.retain(|(stream, ..)| {
-                    stream
-                        .upgrade()
-                        .is_some_and(|s| s.phase() == Phase::Connecting)
+                fails.retain(|fail| fail.waiting().is_some());
+                fails.push(Fail {
+                    stream: Arc::downgrade(&stream),
+                    client: Weak::clone(&self.this),
+                    from: from.ip(),
+                    start: now,
+                    at,
+                    error: failing.1,
                 });
-                fails.push((Arc::downgrade(&stream), at, failing.1));
                 self.try_at(at);
             }
             // Without the host's clock no time passes: it fails at once.
@@ -6896,7 +6962,7 @@ impl Drop for InetSocket {
             drop(syns);
             let fails = network.fails.lock();
             let mut fails = fails.unwrap_or_else(PoisonError::into_inner);
-            fails.retain(|fail| !core::ptr::eq(fail.0.as_ptr(), Arc::as_ptr(stream)));
+            fails.retain(|fail| !core::ptr::eq(fail.stream.as_ptr(), Arc::as_ptr(stream)));
         }
         if let Some(listen) = s.listen {
             listen.stop();

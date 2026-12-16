@@ -15,8 +15,8 @@ use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
 
 use super::{
-    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, POLL_UNMASK, Picked, Ring, Waits, Work, file_of,
-    give_back, int_at, select, u16_at, u32_at, u64_at,
+    Chosen, POLL_IN_EVENTS, POLL_OUT_EVENTS, Picked, Ring, Waits, Work, file_of, give_back, int_at,
+    poll_for, select, u16_at, u32_at, u64_at,
 };
 use crate::files::Descriptor;
 use crate::sockets::MessageHeader;
@@ -128,6 +128,23 @@ impl Net {
             } => registered.found.as_ref().map(|(node, _)| Arc::clone(node)),
             _ => None,
         }
+    }
+
+    /// Whether it ends with `EAGAIN` where a blocking call on `file` would
+    /// wait: a receive from the error queue (`MSG_ERRQUEUE`), and an accept
+    /// on a nonblocking socket, whose flag `io_accept` heeds and a send or a
+    /// receive does not.
+    pub(super) fn never_waits(&self, file: &Arc<dyn FileHandle>) -> bool {
+        !self.multishot
+            && match self.op {
+                Op::Transfer {
+                    send: false,
+                    msg_flags,
+                    ..
+                } => msg_flags & MSG_ERRQUEUE != 0,
+                Op::Accept { .. } => file.flags() & O_NONBLOCK != 0,
+                _ => false,
+            }
     }
 
     /// Whether a zero-copy send ended with its packet made and not sent,
@@ -817,7 +834,7 @@ pub(super) fn run(
             false,
             Some(Waits {
                 file,
-                mask: POLL_UNMASK | mask,
+                mask: poll_for(mask),
                 kept: None,
                 found: (opened, None),
                 edge: None,
@@ -895,7 +912,7 @@ pub(super) fn run(
             false,
             Some(Waits {
                 file,
-                mask: POLL_UNMASK | mask,
+                mask: poll_for(mask),
                 kept: None,
                 found: (opened, None),
                 edge: None,
@@ -1338,6 +1355,20 @@ fn transfer(
             Err(Errno::EAGAIN) => {
                 if let Some(chosen) = &chosen {
                     recycle(ring, chosen);
+                }
+                // `unix_dgram_sendmsg` takes the data before it finds the
+                // receiver's queue full, and nothing takes it back
+                // (`io_write` does, `iov_iter_restore`): what goes as it
+                // tries again is empty.
+                let datagram =
+                    crate::sockets::endpoint(file).is_some() && !crate::sockets::is_stream(file);
+                if send && datagram && !crate::sockets::out_of_room(file) {
+                    match (message, picked, vector) {
+                        (Some(message), ..) => message.iov.clear(),
+                        (None, Some(picked), _) => picked.pieces.clear(),
+                        (None, None, Some(vector)) => vector.clear(),
+                        (None, None, None) => *len = 0,
+                    }
                 }
                 return Issued::Again(mask);
             }

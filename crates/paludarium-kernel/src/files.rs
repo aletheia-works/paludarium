@@ -3612,10 +3612,11 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // filesystem, whatever the permission walk found.
     if c.process.credentials.landlock != Default::default()
         && one_mount
-        && let (Some((old_path, Some(_))), Some((new_path, None))) =
+        && let (Some((old_path, Some(old_stat))), Some((new_path, None))) =
             (landlock_named(c, &old), landlock_named(c, &new))
     {
-        crate::landlock::refer(c, &old_path, &new_path, false, 0)?;
+        let link = crate::landlock::Move::Link;
+        crate::landlock::moved(c, link, (&old_path, &old_stat), (&new_path, None))?;
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
     if let Some(source) = &source
@@ -7987,12 +7988,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // as the flags ask, on one filesystem.
             if c.process.credentials.landlock != Default::default()
                 && device(c, &old) == device(c, &new)
-                && let (Some((old_path, Some(_))), Some((new_path, new_stat))) =
+                && let (Some((old_path, Some(old_stat))), Some((new_path, new_stat))) =
                     (landlock_named(c, &old), landlock_named(c, &new))
                 && (flags & 1 == 0 || new_stat.is_none())
                 && (flags & 2 == 0 || new_stat.is_some())
             {
-                crate::landlock::refer(c, &old_path, &new_path, true, flags)?;
+                let how = crate::landlock::Move::renaming(flags);
+                let new = (&new_path[..], new_stat.as_ref());
+                crate::landlock::moved(c, how, (&old_path, &old_stat), new)?;
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;
@@ -11734,12 +11737,11 @@ fn link_queue(
         crate::permissions::may_link(&c.process.credentials, &old_stat)?;
     }
     // Landlock's check (`hook_path_link`) within the root.
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, None),
-        false,
-        0,
+        crate::landlock::Move::Link,
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), None),
     )?;
     // `vfs_link`'s `may_create` before the root's missing `link`.
     crate::mqueue::may_change_root(c)?;
@@ -11795,12 +11797,11 @@ fn rename_queue(
     // Landlock's check (`hook_path_rename`) within the root.
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;
     let new_stat = crate::mqueue::mounted_stat(c, &new_name).ok();
-    crate::landlock::refer_stated(
+    crate::landlock::moved(
         c,
-        (&queue_path(&old_name), &queue_path(&new_name)),
-        (&old_stat, new_stat.as_ref()),
-        true,
-        flags,
+        crate::landlock::Move::renaming(flags),
+        (&queue_path(&old_name), &old_stat),
+        (&queue_path(&new_name), new_stat.as_ref()),
     )?;
     if old_name == new_name {
         return Ok(0);
@@ -12600,18 +12601,13 @@ fn known_stat(
     }
 }
 /// The owner of this process's files in `/proc`, as Linux's
-/// `task_dump_owner` gives them: its effective user and group, or root's
-/// once it is not dumpable.
+/// `task_dump_owner` gives them: its effective user and group, or once it is
+/// not dumpable, root's of the user namespace its program runs in
+/// ([`tasks::dump_root`]).
 fn own_owner(c: &Context<'_>) -> (u32, u32) {
-    let dumpable = c
-        .processes
-        .view(c.process.pid)
-        .is_none_or(|view| view.dumpable.user());
-    let creds = &c.process.credentials;
-    if dumpable {
-        (creds.euid, creds.egid)
-    } else {
-        (0, 0)
+    match c.processes.view(c.process.pid) {
+        Some(view) if !view.dumpable.user() => tasks::dump_root(&view.exec_user),
+        _ => (c.process.credentials.euid, c.process.credentials.egid),
     }
 }
 /// `stat` owned by this process's files' owner ([`own_owner`]).
@@ -12900,6 +12896,8 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(lines) = crate::bpf::fdinfo(&d.file) {
         out.extend(lines);
     } else if let Some(lines) = crate::bpf_prog::fdinfo(&d.file) {
+        out.extend(lines);
+    } else if let Some(lines) = crate::perf::fdinfo(&d.file) {
         out.extend(lines);
     }
     out

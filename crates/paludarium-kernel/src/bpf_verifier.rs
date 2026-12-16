@@ -911,26 +911,22 @@ fn subprogs(insns: &[Insn], starts: &[usize]) -> Checked<()> {
 /// or call `bpf_tail_call`, where no BTF says what it returns, as for every
 /// program here: each may return from it.
 fn abnormal_return(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+    let packet = |i: &Insn| i.class() == class::LD && matches!(i.mode(), mode::ABS | mode::IND);
+    let tail =
+        |i: &Insn| i.code == class::JMP | jmp::CALL && i.src == 0 && i.imm == func::TAIL_CALL;
     for f in 1..starts.len() {
         let body = &insns[body(starts, insns.len(), f)];
-        if body
-            .iter()
-            .any(|i| i.class() == class::LD && matches!(i.mode(), mode::ABS | mode::IND))
-        {
-            return refuse(
-                Errno::EINVAL,
-                "LD_ABS is not allowed in subprogs without BTF",
-            );
-        }
-        if body
-            .iter()
-            .any(|i| i.code == class::JMP | jmp::CALL && i.src == 0 && i.imm == func::TAIL_CALL)
-        {
-            return refuse(
-                Errno::EINVAL,
-                "tail_call is not allowed in subprogs without BTF",
-            );
-        }
+        let what = if body.iter().any(packet) {
+            "LD_ABS"
+        } else if body.iter().any(tail) {
+            "tail_call"
+        } else {
+            continue;
+        };
+        return refuse(
+            Errno::EINVAL,
+            format!("{what} is not allowed in subprogs without BTF"),
+        );
     }
     Ok(())
 }
@@ -1413,6 +1409,24 @@ impl Link {
     fn sure_if(self, sure: bool) -> Link {
         if sure { self } else { self.counted() }
     }
+    /// What is known of `copy`, a copy of the same value, where this one is
+    /// `now`: the same if they hold the same, and else `now` moved by what
+    /// their constants are apart, in 32 bits if either was added in 32.
+    /// Nothing where one was added in 32 bits and the other in 64, as what
+    /// they are apart then depends on the value.
+    fn tells(self, now: Scalar, copy: Link) -> Option<(Scalar, Link)> {
+        let width = match (self.add, copy.add) {
+            (Add::W32(_), Add::W64(_)) | (Add::W64(_), Add::W32(_)) => return None,
+            (Add::W32(_), _) | (_, Add::W32(_)) => Width::W32,
+            _ => Width::W64,
+        };
+        let apart = copy.add.delta() - self.add.delta();
+        if apart == 0 {
+            return Some((now, self));
+        }
+        let moved = Scalar::binary(Op::Add, width, now, Scalar::exact(apart as u64));
+        Some((moved.unwrap_or(Scalar::ANY), copy))
+    }
 }
 
 /// The most copies a jump tells what it tells of the registers it compares
@@ -1749,41 +1763,24 @@ impl State {
             });
         }
     }
-    /// `sync_linked_regs` after a jump: every sure copy of the source, then
-    /// of the destination, is what the jump left of it, plus the
-    /// difference of their constants. A copy plus a constant of 32 bits is
-    /// told nothing by one of 64 bits, nor the other way.
+    /// What a jump told of the registers it compares, told to their sure
+    /// copies too, in every frame: the source's first, then the
+    /// destination's.
     fn sync(&mut self, insn: Insn) {
         let src = insn.x().then_some(insn.src);
         for r in [src, Some(insn.dst)].into_iter().flatten() {
-            let Reg::Scalar(known, link) = self.regs[usize::from(r)] else {
+            let Reg::Scalar(now, from) = self.regs[usize::from(r)] else {
                 continue;
             };
-            if link.id == 0 || !link.sure {
+            if !from.sure {
                 continue;
             }
             self.each_link(|copy, v| {
-                let Some(v) = v else {
-                    return;
-                };
-                if copy.id != link.id || !copy.sure {
-                    return;
-                }
-                match (copy.add, link.add) {
-                    (Add::W32(_), Add::W64(_)) | (Add::W64(_), Add::W32(_)) => {}
-                    (a, b) if a.delta() == b.delta() => {
-                        *v = known;
-                        *copy = link;
-                    }
-                    (a, b) => {
-                        let w = if matches!((a, b), (Add::W32(_), _) | (_, Add::W32(_))) {
-                            Width::W32
-                        } else {
-                            Width::W64
-                        };
-                        let by = Scalar::exact((a.delta() - b.delta()) as u64);
-                        *v = Scalar::binary(Op::Add, w, known, by).unwrap_or(Scalar::ANY);
-                    }
+                if let Some(v) = v
+                    && copy.id == from.id
+                    && copy.sure
+                {
+                    (*v, *copy) = from.tells(now, *copy).unwrap_or((*v, *copy));
                 }
             });
         }
@@ -5783,6 +5780,22 @@ mod tests {
             let got = verify(program, Options::default());
             assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
         }
+        // Two copies compared, R2 and R3 = R2 + 5: what is known of the source,
+        // at most 254, is told first, so R2 is at most 249, though as the
+        // destination it was known to be up to 255.
+        let both = [
+            mov(0, 0),
+            byte(),
+            mov_reg(3, 2),
+            i(0x07, 3, 0, 0, 5),
+            i(0x2d, 2, 3, 1, 0),
+            exit(),
+            i(0x25, 2, 0, 1, 249),
+            exit(),
+            trap(2),
+            exit(),
+        ];
+        assert!(verify(&both, Options::default()).is_ok());
         // A copy compared, and its spill filled after: the spill is told.
         let filled = [
             mov(0, 0),

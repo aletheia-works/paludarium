@@ -1099,6 +1099,13 @@ mod linux {
         processes_kill_before_sleep => ("kill-before-sleep", "process"),
         processes_kill_group => ("kill-group", "process"),
         processes_landlock => ("landlock", "process"),
+        // LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS (Landlock's ABI version 11).
+        processes_landlock_new_privs => ("landlock-new-privs", "landlock-latest", latest),
+        // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a
+        // network namespace, as root.
+        processes_landlock_udp => ("landlock-udp", "landlock-latest", root, latest),
+        // LANDLOCK_ACCESS_FS_RESOLVE_UNIX (Landlock's ABI version 9).
+        processes_landlock_unix => ("landlock-unix", "landlock-latest", latest),
         processes_late_handler => ("late-handler", "process"),
         processes_leader_exit_status => ("leader-exit-status", "process"),
         processes_leader_zombie_task => ("leader-zombie-task", "process"),

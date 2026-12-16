@@ -8231,10 +8231,11 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
 - Landlock は、スレッドがアクセスできるファイルの階層と TCP と UDP のポート、ドメインの外で
-  届くものを、ABI バージョン 10 と errata 1〜5 の範囲で制限します。
+  届くものを、ABI バージョン 11 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
-  `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります）に対応し、
+  `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります。どちらもなければ、
+  成功したときに `no_new_privs` を付ける `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` を使います）に対応し、
   層は 16 までです。各層は、扱う権利を、ルールが指すファイルやディレクトリの下でだけ
   許します。ルールはデバイスと
   inode で指すので、名前を変えたディレクトリにもついていきます。ファイルを開くと

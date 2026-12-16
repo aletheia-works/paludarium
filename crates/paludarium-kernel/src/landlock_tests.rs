@@ -862,6 +862,30 @@ fn other_ways_to_send_ask_as_well() {
     assert_eq!(got, EACCES);
 }
 
+/// What `sendmsg` has to read comes first: with a control buffer that is not
+/// there, nothing is said of the address.
+#[test]
+fn a_message_is_read_before_its_address_is_looked_at() {
+    let mut e = Env::new();
+    e.network();
+    let ruleset = e.ruleset(&[0, SEND_UDP]);
+    e.enforce(ruleset);
+    let fd = e.inet(V4, DGRAM);
+    let data = e.put(0x52, "x");
+    let part = e.words(0x53, &[data, 1]);
+    for (family, len, want) in [(V4, 16, EACCES), (1, 16, EAFNOSUPPORT), (V4, 1, EINVAL)] {
+        let to = e.name(family, 81, false);
+        for (control, want) in [([8, 24], EFAULT), ([0, 0], want)] {
+            let message = e.words(0x54, &[to, len, part, 1, control[0], control[1], 0]);
+            let got = e.call(SENDMSG, [fd, message, 0, 0, 0]);
+            assert_eq!(
+                got, want,
+                "family {family}, {len} bytes, control {control:?}"
+            );
+        }
+    }
+}
+
 /// The masks and the rule flag that keep denials out of the log: nothing is
 /// logged here, so only what is wrong with them shows.
 #[test]
@@ -907,5 +931,56 @@ fn quiet_masks_and_rules_are_checked_and_allow_nothing() {
     }
     e.enforce(quiet);
     assert_eq!(e.on(OPEN, "/tmp/m/d/g", [0, 0]), EACCES);
-    assert_eq!(e.call(CREATE_RULESET, [0, 0, 1, 0, 0]), 10);
+    assert_eq!(e.call(CREATE_RULESET, [0, 0, 1, 0, 0]), 11);
+}
+
+/// ABI 11: with `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` a thread without
+/// privileges may take a ruleset, and gets `no_new_privs` only where it did.
+#[test]
+fn a_thread_gives_up_new_privileges_as_it_takes_a_ruleset() {
+    const PRCTL: u64 = 157;
+    const SETUID: u64 = 105;
+    const SUBDOMAINS_OFF: u64 = 1 << 2;
+    const TSYNC: u64 = 1 << 3;
+    const NO_NEW_PRIVS: u64 = 1 << 4;
+    const NONE: u64 = u32::MAX as u64;
+    const EPERM: i64 = -1;
+    const E2BIG: i64 = -7;
+    const EBADF: i64 = -9;
+    const EBADFD: i64 = -77;
+    let has = |e: &mut Env| e.call(PRCTL, [39, 0, 0, 0, 0]);
+    let restrict = |e: &mut Env, fd: u64, flags: u64| e.call(RESTRICT_SELF, [fd, flags, 0, 0, 0]);
+
+    // One layer too many.
+    let mut e = Env::new();
+    for _ in 0..16 {
+        e.restrict(&[(READ, &[("/", READ)])]);
+    }
+    let ruleset = e.ruleset(&[READ]) as u64;
+    assert_eq!(restrict(&mut e, ruleset, NO_NEW_PRIVS), E2BIG);
+    assert_eq!(has(&mut e), 0);
+
+    for others in [0, TSYNC] {
+        let mut e = Env::new();
+        let file = e.on(OPEN, "/tmp/m/f", [0, 0]) as u64;
+        let ruleset = e.ruleset(&[READ]) as u64;
+        assert_eq!(e.call(SETUID, [1000, 0, 0, 0, 0]), 0);
+        for (fd, flags, want) in [
+            (ruleset, 0, EPERM),
+            (ruleset, NO_NEW_PRIVS | 1 << 5, EINVAL),
+            (file, NO_NEW_PRIVS, EBADFD),
+            (99, NO_NEW_PRIVS, EBADF),
+            // It is a ruleset that it goes with.
+            (NONE, NO_NEW_PRIVS, EBADF),
+            (NONE, NO_NEW_PRIVS | SUBDOMAINS_OFF, EBADF),
+        ] {
+            assert_eq!(restrict(&mut e, fd, flags | others), want, "{fd} {flags}");
+            assert_eq!(has(&mut e), 0, "{fd} {flags}");
+        }
+        assert_eq!(restrict(&mut e, ruleset, NO_NEW_PRIVS | others), 0);
+        assert_eq!(has(&mut e), 1);
+        assert_eq!(e.on(OPEN, "/tmp/m/f", [0, 0]), EACCES);
+        // The other threads get it with the ruleset only.
+        assert_eq!(e.k.group.no_new_privs(), others != 0);
+    }
 }

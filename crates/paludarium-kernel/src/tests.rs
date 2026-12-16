@@ -5788,7 +5788,7 @@ fn landlock_restricts_access_beneath_its_rules() {
         assert_eq!(f.ret(3, &[fd]), 0);
     }
     // The version, and the attribute's checks.
-    assert_eq!(f.ret(444, &[0, 0, 1]), 10);
+    assert_eq!(f.ret(444, &[0, 0, 1]), 11);
     assert_eq!(f.ret(444, &[0, 0, 2]), 31);
     assert_eq!(f.ret(444, &[0, 0, 4]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 8, 1]), errno(Errno::EINVAL));
@@ -5850,7 +5850,7 @@ fn landlock_restricts_access_beneath_its_rules() {
     assert_eq!(f.ret(445, &[ruleset, 1, rule, 0]), 0);
     let before = f.ret(2, &[bf, 1, 0]);
     // Enforcing: flags, then a descriptor that is no ruleset.
-    assert_eq!(f.ret(446, &[ruleset, 1 << 4]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(446, &[ruleset, 1 << 5]), errno(Errno::EINVAL));
     // LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF, with or without
     // LANDLOCK_RESTRICT_SELF_TSYNC, needs no ruleset; with another flag, -1
     // is no descriptor.

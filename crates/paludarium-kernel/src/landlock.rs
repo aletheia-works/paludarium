@@ -1,14 +1,16 @@
 //! Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 //! `landlock_restrict_self`), as Linux's `security/landlock` restricts a
-//! thread's access to file hierarchies and TCP ports and what it may reach
-//! outside its domain. This is ABI version 9: the file system access rights
-//! of versions 1 to 3 (`LANDLOCK_ACCESS_FS_EXECUTE` to
+//! thread's access to file hierarchies and to TCP and UDP ports and what it
+//! may reach outside its domain. This is ABI version 11: the file system
+//! access rights of versions 1 to 3 (`LANDLOCK_ACCESS_FS_EXECUTE` to
 //! `LANDLOCK_ACCESS_FS_TRUNCATE`, with `REFER`), TCP `bind` and `connect` by
 //! port (version 4), `ioctl` on devices (`LANDLOCK_ACCESS_FS_IOCTL_DEV`,
 //! version 5), the abstract unix socket and signal scopes (version 6), the
 //! logging flags of `landlock_restrict_self` (version 7, accepted; nothing is
-//! logged), `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8) and finding a unix
-//! socket by its file (version 9), with errata 1 to 5.
+//! logged), `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8), finding a unix socket
+//! by its file (version 9), UDP ports and the quiet masks, which are checked
+//! alone (version 10), and `no_new_privs` set with a ruleset (version 11),
+//! with errata 1 to 5.
 //!
 //! A domain is a stack of up to 16 layers, one for each enforced ruleset.
 //! Each layer handles some access rights and allows them only beneath the
@@ -31,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The ABI version `LANDLOCK_CREATE_RULESET_VERSION` reports.
-const ABI: u64 = 10;
+const ABI: u64 = 11;
 const CREATE_RULESET_VERSION: u64 = 1;
 const CREATE_RULESET_ERRATA: u64 = 2;
 /// The errata `LANDLOCK_CREATE_RULESET_ERRATA` reports, as Linux's
@@ -81,8 +83,9 @@ pub(crate) const SCOPE_SIGNAL: u64 = 1 << 1;
 const SCOPE: u64 = (1 << 2) - 1;
 const RESTRICT_SELF_LOG_SUBDOMAINS_OFF: u32 = 1 << 2;
 const RESTRICT_SELF_TSYNC: u32 = 1 << 3;
+const RESTRICT_SELF_NO_NEW_PRIVS: u32 = 1 << 4;
 /// Every `landlock_restrict_self` flag of this ABI.
-const RESTRICT_SELF: u32 = (1 << 4) - 1;
+const RESTRICT_SELF: u32 = (1 << 5) - 1;
 
 /// The ID of the next layer a `landlock_restrict_self` makes.
 static LAYERS: AtomicU64 = AtomicU64::new(1);
@@ -786,7 +789,9 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64, quiet: bool) -> Result<
 /// `landlock_restrict_self(ruleset_fd, flags)`: the thread's domain with the
 /// ruleset as a new layer on top. An unknown flag is `EINVAL` before the
 /// thread's privileges are asked (`EPERM`), as since Linux's c2fe8b60b8e4 (7.0
-/// asks them first). With `LANDLOCK_RESTRICT_SELF_TSYNC` every other thread's
+/// asks them first). `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` makes up for them:
+/// the thread has `no_new_privs` from then on, once nothing can fail any more.
+/// With `LANDLOCK_RESTRICT_SELF_TSYNC` every other thread's
 /// too. The logging flags are taken and change nothing, as nothing is logged.
 /// With `LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`, and optionally
 /// `LANDLOCK_RESTRICT_SELF_TSYNC`, a descriptor of -1 makes no new domain;
@@ -798,7 +803,8 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
     if flags & !RESTRICT_SELF != 0 {
         return Err(Errno::EINVAL);
     }
-    if !c.process.no_new_privs && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
+    let gives_up = c.process.no_new_privs || flags & RESTRICT_SELF_NO_NEW_PRIVS != 0;
+    if !gives_up && c.process.credentials.effective & CAP_SYS_ADMIN == 0 {
         return Err(Errno::EPERM);
     }
     if a[0] as i32 == -1 && flags & !RESTRICT_SELF_TSYNC == RESTRICT_SELF_LOG_SUBDOMAINS_OFF {
@@ -836,6 +842,7 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         ports: ports.unwrap_or_else(PoisonError::into_inner).clone(),
     }));
     let domain = Landlock(Some(Arc::new(Domain(layers))));
+    c.process.no_new_privs |= flags & RESTRICT_SELF_NO_NEW_PRIVS != 0;
     if flags & RESTRICT_SELF_TSYNC != 0 {
         // Every other thread takes the same domain when it next enters the
         // kernel, as Linux's task works do before they return to it; what

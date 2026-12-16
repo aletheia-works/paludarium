@@ -9790,11 +9790,13 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP and UDP
-  ports and what it may reach outside its domain, at ABI version 10 with errata 1 to 5:
+  ports and what it may reach outside its domain, at ABI version 11 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
-  `no_new_privs` or `CAP_SYS_ADMIN`), up to 16 layers. Each layer allows a
+  `no_new_privs` or `CAP_SYS_ADMIN`, or
+  `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS`, which sets `no_new_privs` if the
+  call succeeds), up to 16 layers. Each layer allows a
   right it handles only beneath the files and directories its rules name, by
   device and inode, so a rule follows a renamed directory. Opening a file
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for

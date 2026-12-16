@@ -4,8 +4,11 @@
 # check (quality.yml: Linux, macOS and Windows, the four wasm environments with the real
 # Safari, JIT on/off agreement and the frozen performance measurement).
 # A failure opens an Issue to be fixed (a later failing night comments on it) and the
-# next passing night closes it; it never blocks a merge. Actions are pinned by
-# commit SHA and the default token is read-only; only the reporting job may write Issues.
+# next passing night closes it; it never blocks a merge. When the only failures are
+# jobs no runner took, rerun-unacquired.yml reruns them, at most twice, and the
+# report runs again with them; a night still incomplete then opens an Issue too.
+# Actions are pinned by commit SHA and the default token is read-only; only the
+# reporting job may write Issues.
 name: Nightly
 
 on:
@@ -34,11 +37,14 @@ jobs:
 
   report:
     needs: [fuzz, quality, latest-kernel]
-    # A cancelled night neither opens nor closes anything.
+    # A night with a cancelled job neither opens nor closes anything while
+    # rerun-unacquired.yml can still rerun it. Its last attempt is the third
+    # (ci-rerun.py's MAX_EXTRA, whose self-test checks this number).
     if: >-
       always() &&
       github.repository_owner == 'aletheia-works' &&
       (contains(needs.*.result, 'failure') ||
+       (contains(needs.*.result, 'cancelled') && github.run_attempt > 2) ||
        (needs.fuzz.result == 'success' && needs.quality.result == 'success' &&
         needs.latest-kernel.result == 'success'))
     runs-on: ubuntu-latest
@@ -60,13 +66,15 @@ jobs:
 
       # One Issue per failure streak: a later failing night comments on it.
       - name: Open an Issue, or comment on the open one
-        if: contains(needs.*.result, 'failure')
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         env:
           NUMBERS: ${{ steps.open.outputs.numbers }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")
-          body="These nightly checks failed: $failed. $RUN_URL"
+          with() { jq -r --arg result "$1" '[to_entries[] | select(.value.result == $result) | .key] | join(", ")' <<< "$NEEDS"; }
+          failed=$(with failure)
+          cancelled=$(with cancelled)
+          body="${failed:+These nightly checks failed: $failed. }${cancelled:+These did not finish, as a job of theirs was cancelled or no runner took it: $cancelled. }$RUN_URL"
           case "$failed" in
             *latest-kernel*)
               body+=$'\n\n'"latest-kernel: the summary at that link names the cases that differ from \`ci/latest-kernel/known-differences.txt\`, or says that a suite or the virtual machine stopped early."
@@ -84,7 +92,7 @@ jobs:
           fi
 
       - name: Close the open Issues after a passing night
-        if: ${{ !contains(needs.*.result, 'failure') }}
+        if: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
         env:
           NUMBERS: ${{ steps.open.outputs.numbers }}
         run: |

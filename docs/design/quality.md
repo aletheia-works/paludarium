@@ -252,8 +252,8 @@ A listed case is compared only as a whole: while it is in the list, another
 difference in the same case goes unseen there. The runner's kernel still checks
 it on every pull request.
 
-A case of `diff_processes` marked `latest` is one only this job compares, for what
-only Linux master has:
+A case of `diff_processes` marked `latest` is one only this job compares, for
+what only Linux master has:
 
 - It runs on the runner's kernel too, in every pull request. There it must run to
   its end on both sides and differ; once that kernel gives the same, the case
@@ -467,10 +467,10 @@ a path at run time without saying what it reads.
 GitHub cancels a job that no hosted runner acquires, as macOS arm64 runners
 run short of capacity, with an annotation ("not acquired by Runner") and no
 step run. `ci-ok` fails then, as those tests did not run. When such jobs
-are the only failures of a run of `CI`, `Full quality` or `macOS host and
-fuzz` (but for CI's `ci-ok`), `rerun-unacquired.yml` reruns the failed jobs
-with `gh run rerun --failed`, at most twice per run, and not when a later
-run of the branch replaced it. A job that ran a step and failed is never
+are the only failures of a run of `CI`, `Full quality`, `macOS host and
+fuzz` or `Nightly` (but for CI's `ci-ok`), `rerun-unacquired.yml` reruns the
+failed jobs with `gh run rerun --failed`, at most twice per run, and not when a
+later run of the branch replaced it. A job that ran a step and failed is never
 rerun, and then nothing is. Its log says why each run was or was not rerun;
 `scripts/ci-rerun.py --self-test` checks the decision. GitHub starts no
 `workflow_run` for a run the `GITHUB_TOKEN` started, so the workflow never
@@ -481,12 +481,16 @@ push run, and reruns the others' failed jobs itself, so no run is rerun
 twice.
 
 So do not rerun such jobs of those runs by hand: the workflow starts as soon
-as the run completes. It watches only those three, not `Publish`,
+as the run completes. It watches only those four, not `Publish`,
 `Release package checks` or `release-acceptance`. A hand rerun started
 first makes it see an attempt that is not the latest, and it then reruns
 nothing. Rerun by hand only when its log says the run was already rerun
 twice, or when a job that ran a step failed and you have reason to think the
 failure was a flake.
+
+A nightly run whose jobs no runner took opens no Issue while they can still be
+rerun. After the second rerun, a night still without them opens one, or
+comments on the open one, and names the check that did not finish.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. Only aube, ripgrep and coreutils have exceptions.

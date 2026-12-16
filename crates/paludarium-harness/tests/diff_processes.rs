@@ -1587,6 +1587,11 @@ mod linux {
         signalfd_interrupt => ("signalfd-interrupt", "signalfd"),
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
+        // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);
+        // makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),
         trap_flag => ("trap-flag", "single-step"),

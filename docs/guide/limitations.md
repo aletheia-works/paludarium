@@ -300,13 +300,13 @@ still follow 7.0 and are moving to master
   them all; the differential tests, which run on 7.0, leave those lines out
   and unit tests check them. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
   `dev_mcast` has only the addresses the devices' groups map to, none of
-  them global, and so has the `RTM_GETMULTICAST` dump of them
-  (`AF_PACKET`), which Linux master has and v7.0 has not (`EOPNOTSUPP`).
+  them global, and the `RTM_GETMULTICAST` dump of them (`AF_PACKET`) has the
+  same limit. That dump is Linux master's; v7.0 gives `EOPNOTSUPP`.
   A session with no network has files of no device and no
   Internet socket. Of a socket, its address in the kernel is 0, its
   references are the same for each of a kind, the memory its unsent
   datagrams and messages take is 0, and so is a TCP connection's `quick` with
-  `pingpong`; no timer shows while it waits for an acknowledgement. `netlink` leaves out
+  `pingpong`. `netlink` leaves out
   the kernel's own sockets, whose port is 0.
 - **`/proc/cpuinfo` of the virtual CPU**: `bogomips` is 0.00 and there is no
   `cpu MHz`, as `CPUID` reports no time stamp counter though `RDTSC` works;
@@ -2234,8 +2234,11 @@ still follow 7.0 and are moving to master
   sent that waits is counted as its send buffer is charged here, where
   Linux counts its buffers' true sizes. Of a TCP socket they tell its
   memory but for its buffers as 0; its keepalive timer ends a whole
-  `TCP_KEEPIDLE` from now, and only a handshake on the loopback has its
-  retransmission's time and count. A connection the host made has no
+  `TCP_KEEPIDLE` from now, none shows while its peer's window is full,
+  where Linux shows the probe's (4), and a connection the host made shows
+  no retransmission's, probe's or acknowledgement's. A delayed
+  acknowledgement's (`IDIAG_TIMER_DELACK`, 5) shows as on Linux master,
+  where v7.0 shows none. A connection the host made has no
   `TIME_WAIT` after it, and a closed socket whose bytes still wait to go
   shows as a hold in `FIN_WAIT1`, where Linux keeps the socket itself.
   Every socket's cgroup is the root, 1, and its traffic class 0. A request

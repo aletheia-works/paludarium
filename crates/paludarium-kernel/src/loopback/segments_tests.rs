@@ -280,6 +280,35 @@ fn a_full_window_holds_data_until_a_read() {
 }
 
 #[test]
+fn each_side_tells_of_its_timers() {
+    let timers = |f: &mut Flows, side: usize, ms: u64| {
+        let c = f.counts(side, ms * MS);
+        (c.timer, c.ack_timer)
+    };
+    let mut f = flows();
+    small(&mut f, 16);
+    assert_eq!(timers(&mut f, 0, 0), (None, None));
+    assert_eq!(timers(&mut f, 1, 0), (None, None));
+    // The seventeenth's acknowledgement waits, and with it its sender.
+    small(&mut f, 1);
+    let (sender, own) = timers(&mut f, 0, 0);
+    assert!(matches!(sender, Some((SenderTimer::Resend, at)) if at > 40 * MS));
+    assert_eq!(own, None);
+    assert_eq!(timers(&mut f, 1, 39), (None, Some(40 * MS)));
+    // It comes, and both end.
+    assert_eq!(timers(&mut f, 0, 40), (None, None));
+    assert_eq!(timers(&mut f, 1, 40), (None, None));
+    // What `MSG_MORE` holds back waits for a probe.
+    let more = Push {
+        more: true,
+        ..PLAIN
+    };
+    write(&mut f, 0, 9, more, 50 * MS);
+    let (sender, _) = timers(&mut f, 0, 50);
+    assert!(matches!(sender, Some((SenderTimer::Probe, at)) if at > 50 * MS));
+}
+
+#[test]
 fn without_a_clock_nothing_waits() {
     let mut f = Flows::new(65_483, None);
     small(&mut f, 100);

@@ -154,18 +154,14 @@ mod tests {
         join(&network, 1000, [239, 129, 2, 3]);
         let mut answer = 0;
         let all = dump(&network, &request(0, &[]), (3, 7), &mut answer, &none).unwrap();
-        let of = |index: u32| -> Vec<Vec<u8>> {
-            let lists = network.devices();
-            let device = lists.iter().find(|d| d.index.unsigned_abs() == index);
-            let listed = device.unwrap().links.listed().to_vec();
-            listed
-                .into_iter()
-                .map(|(address, users)| expected(2, index, None, address, users))
-                .collect()
-        };
-        assert_eq!((&all, answer), (&[of(1000), of(1001)].concat(), 0));
-        let both = expected(2, 1000, None, [1, 0, 0x5e, 1, 2, 3], 2);
-        assert!(all.contains(&both));
+        let shared = [1, 0, 0x5e, 1, 2, 3];
+        // Each in the order it came; devices added so have no others.
+        let va = [
+            expected(2, 1000, None, [1, 0, 0x5e, 5, 5, 5], 1),
+            expected(2, 1000, None, shared, 2),
+        ];
+        let vb = [expected(2, 1001, None, shared, 1)];
+        assert_eq!((&all, answer), (&[&va[..], &vb[..]].concat(), 0));
         // One device's are marked, and none of lo's is no error.
         let one = dump(&network, &request(1001, &[]), (3, 7), &mut answer, &none).unwrap();
         assert!(!one.is_empty());
@@ -173,7 +169,7 @@ mod tests {
             assert_eq!(Header::read(message).flags, 0x22);
             assert_eq!(&message[20..24], &1001u32.to_le_bytes());
         }
-        assert_eq!((one.len(), answer), (of(1001).len(), 0x20));
+        assert_eq!((one.len(), answer), (vb.len(), 0x20));
         let lo = dump(&network, &request(1, &[]), (3, 7), &mut answer, &none);
         assert_eq!(lo, Ok(Vec::new()));
     }

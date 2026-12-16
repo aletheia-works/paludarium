@@ -5084,7 +5084,9 @@ kernel.
     while a handshake waits for room in its listener, then that of the
     connection's end, or `TCP_LISTEN`), its addresses and ports (IPv4 ones
     mapped on an IPv6 socket), the device it is bound to, its cookie, its timer (a handshake's
-    retransmission, keepalive, or `TIME_WAIT`'s), its queues (a listener's
+    or data's retransmission, a probe for data that waits, keepalive,
+    `TIME_WAIT`'s, or, as Linux master, a delayed acknowledgement's, 5,
+    which `/proc/net/tcp` does not show), its queues (a listener's
     waiting connections and backlog), its owner as the user namespace of
     whoever made the netlink socket shows it, and its inode (0 for a
     connection not yet accepted); then, in `inet_sk_diag_fill`'s order,
@@ -9492,9 +9494,9 @@ one only with an `--allow-net`.
   `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
   `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
-  over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
-  (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
-  receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
+  over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
+  the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's
+  length. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
   `truesize`, and one that would take it past `SO_RCVBUF` while another, or
   a queued error, takes of it is dropped, as `__udp_enqueue_schedule_skb`
   drops it; an empty buffer takes one of any size. A read gives back

@@ -1427,8 +1427,11 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             // signal must be valid.
             let thread = (notify == SIGEV_THREAD_ID)
                 .then(|| u32::try_from(tid as u32 as i32).ok())
-                .map(|tid| {
-                    tid.filter(|&tid| c.group.has_member(tid))
+                .map(|number| {
+                    // `find_vpid`: as the caller's PID namespace numbers it.
+                    number
+                        .and_then(|number| c.pid_space().task(number))
+                        .filter(|&tid| c.group.has_member(tid))
                         .ok_or(Errno::EINVAL)
                 })
                 .transpose()?;
@@ -1444,7 +1447,7 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             timers.create(crate::timers::PosixTimer {
                 clock: clock.unwrap_or_default(),
                 signal,
-                thread,
+                thread: thread.map(|tid| c.processes.task_ref(tid)),
                 shown,
                 ..Default::default()
             })
@@ -3475,7 +3478,7 @@ fn lock_range(c: &Context<'_>, addr: u64, len: u64, lock: Option<paludarium_mmu:
         let view = c.mem.view();
         for m in mappings {
             // Linux's `__mm_populate` passes a `VM_IO` or `VM_PFNMAP` VMA,
-            // such as `[vvar]`, over before it asks whether the VMA is
+            // such as `[vvar_vclock]`, over before it asks whether the VMA is
             // accessible.
             if view
                 .vma_from(m.start.0.max(start))
@@ -5102,7 +5105,7 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                     .as_any()
                     .and_then(|v| v.downcast_ref::<crate::sockets::SocketPairEnd>())
                     .ok_or(Errno::ENOTTY)?
-                    .at_mark(),
+                    .at_mark()?,
             };
             let at_mark = i32::from(at_mark);
             c.mem

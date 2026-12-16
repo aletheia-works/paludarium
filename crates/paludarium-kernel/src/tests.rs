@@ -6269,6 +6269,45 @@ mod kernel_faults {
         assert_eq!(grown(written_before, written), [0, 0, 1]);
     }
 
+    /// `mlock` fills memory like Linux master's `[vvar]` (`VM_MIXEDMAP`) and
+    /// is `ENOMEM` where it may not be read, and passes over memory of no
+    /// pages (`VM_IO | VM_PFNMAP`), as 7.0's `[vvar]` was.
+    #[test]
+    fn mlock_fills_a_special_mapping_of_pages_and_passes_one_of_none() {
+        use paludarium_mmu::vm;
+        struct Special(u64);
+        impl paludarium_mmu::PageSource for Special {
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            fn fixed(&self) -> bool {
+                true
+            }
+            fn vma_flags(&self, flags: u64) -> u64 {
+                flags | self.0 | vm::DONTEXPAND
+            }
+        }
+        for (kind, filled, unreadable) in [
+            (vm::MIXEDMAP, 4, (-12i64).cast_unsigned()),
+            (vm::IO | vm::PFNMAP, 0, 0),
+        ] {
+            let mut f = fixture();
+            let at = f
+                .mem
+                .map(None, 0x4000, Prot::READ, MappingKind::ElfSegment)
+                .unwrap();
+            f.mem
+                .back_with_file(at, 0x4000, Arc::new(Special(kind)), 0)
+                .unwrap();
+            let before = f.mem.resident_pages().1;
+            assert_eq!(f.ret(149, &[at.0, 0x4000]), 0);
+            assert_eq!(f.mem.resident_pages().1, before + filled);
+            assert_eq!(f.ret(10, &[at.0, 0x4000, 0]), 0);
+            assert_eq!(f.ret(149, &[at.0, 0x4000]), unreadable);
+        }
+    }
+
     #[test]
     fn a_core_another_thread_writes_faults_as_the_dumping_thread() {
         let mut f = fixture();

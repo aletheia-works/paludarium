@@ -92,10 +92,14 @@ still follow 7.0 and are moving to master
   system call's, and SGX is not emulated; a C library falls back to
   `getrandom(2)`. `smaps` counts a touched page of `[vdso]` as the process's
   own (`Private_Clean`), where Linux's is shared by every process
-  (`Shared_Clean`, `Pss` 0). `[vvar]` is the test machines' Linux 7.0's:
-  since 7.2 it is `VM_MIXEDMAP` instead of `VM_IO | VM_PFNMAP` (c27e727c9a60),
-  so `mlock` fills it and `get_user_pages` may reach it, and its pages 1 and 3
-  hold zeros (43648f9f3a67) instead of being a bus error.
+  (`Shared_Clean`, `Pss` 0), and one of `[vvar]` too. `[vvar]` is as in Linux
+  master, which the differential tests do not compare: in 7.0 it is
+  `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
+  `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
+  error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
+  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a time namespace, Linux brings `[vvar]`'s page 1 in with its page
+  0; here page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
+  read from outside until the process touches it.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
   is its file's, as on Linux, but each process that runs the program has
@@ -711,6 +715,12 @@ still follow 7.0 and are moving to master
   `EFAULT`s counts one `page-faults`, as a copy that faults does, where
   Linux counts none when it does not fault (`/dev/null`, a read whose data
   does not reach the page, `recvmsg`).
+- **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
+  follow Linux master, so the differential tests leave them out and unit
+  tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
+  (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
+  `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
+  (d119775f2bad), where 7.0.0 answers 0.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -2015,6 +2025,18 @@ still follow 7.0 and are moving to master
   directory collide as on Linux. A file a
   descriptor does not hold (a program exec runs) is opened again by the path
   it had, which fails once it is gone.
+- **Namespaces, where Linux 7.0 differs**: paludarium follows Linux master,
+  and the CI runners' Linux 7.0 has none of these changes. A chrooted
+  thread enters a user namespace only with `CAP_SYS_CHROOT` in its own
+  (2f5b01184af4); the securebits of exec's checks and their locks stay in a
+  new or entered one (bf5ba73c9bdd, 7.0 clears them); a number in
+  `uid_map`, `gid_map` or `projid_map` past 32 bits is `EINVAL`, and one
+  `+` may come before it (09a71b58a25d, 7.0 cuts the number and refuses the
+  `+`); `setns` with a pidfd into a mount namespace and others is `EINVAL`
+  for a thread that shares its working directory (948e604aca8a, 7.0 enters
+  them); and `pid_for_children` opens a PID namespace that has no process
+  yet (a3bdc23ba8ea, 7.0 gives `ENOENT`). The differential tests do not
+  compare these; unit tests cover them.
 - **Namespaces**: a user namespace has no
   `user.max_*` limits, and the `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
@@ -2280,10 +2302,14 @@ still follow 7.0 and are moving to master
   takes no offset, as in Linux 7.0, where Linux master
   (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
   The first PID namespace's `pid_max` starts at 4194304,
-  Linux's highest, whatever the host's is; a task's number that a socket's
-  credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
-  reads 0 in a nested namespace once the task is gone, or that of a task
-  that has its ID since, where Linux still shows the number it had. An
+  Linux's highest, whatever the host's is. A message queue that goes with
+  a registration its process left (it ended while another shared its
+  descriptors) tells the registration's `SIGEV_THREAD` socket
+  `NOTIFY_REMOVED`, as Linux master does since eb85469f0dd6, a fix for stable
+  kernels, where Linux 7.0 without it tells it nothing. A
+  `SIGEV_THREAD_ID` timer whose thread has ended shows `none/pid.0` in
+  `/proc/<pid>/timers`, as Linux master does since 0a27f795030c, where 7.0
+  shows the number the thread had; the unit tests alone check both. An
   open `/proc/sys/kernel/ns_last_pid` reads and sets the last number of its
   opener's PID namespace, where Linux takes that of the task that reads or
   writes it. The inode numbers of new namespaces are not Linux's, which

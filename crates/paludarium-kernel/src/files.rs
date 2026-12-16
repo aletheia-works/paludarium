@@ -1801,6 +1801,17 @@ impl Files {
     pub(crate) fn shares_fs(&self) -> bool {
         Arc::strong_count(&self.cwd) > 1
     }
+    /// Whether the root is not the mount namespace's, as Linux's
+    /// `current_chrooted` finds it.
+    pub(crate) fn chrooted(&self) -> bool {
+        let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.root.is_some()
+            || self
+                .root
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+    }
     /// Entering a mount namespace: the working directory is its root, as
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {

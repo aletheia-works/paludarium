@@ -1443,11 +1443,13 @@ pub(crate) fn render_ksm(memory: Option<&MemoryView>, stat: bool) -> Vec<u8> {
 /// (newest first, [`crate::timers::Timers::listed`]): its ID, its signal
 /// and value (`sival_ptr` as `%px` prints it), how it notifies (`signal`,
 /// `none` or `thread`) and whom, the process or (`SIGEV_THREAD_ID`) a
-/// thread numbered by `number`, and its clock.
+/// thread numbered by `number`, and its clock. One whose thread has ended
+/// (`None`) signals nothing, so it shows as `none` and process 0, as Linux
+/// master's does since 0a27f795030c.
 pub(crate) fn render_timers(
     timers: &[(i32, crate::timers::PosixTimer)],
-    pid: u32,
-    number: impl Fn(u32) -> u32,
+    process: u32,
+    number: impl Fn(crate::processes::TaskRef) -> Option<u32>,
 ) -> Vec<u8> {
     const SIGEV_THREAD_ID: u32 = 4;
     let mut out = String::new();
@@ -1458,16 +1460,16 @@ pub(crate) fn render_timers(
             2 => "thread",
             _ => "signal",
         };
-        let (whom, task) = match timer.thread {
-            Some(tid) if shown.notify & SIGEV_THREAD_ID != 0 => ("tid", tid),
-            _ => ("pid", pid),
+        let (how, whom, task) = match timer.thread {
+            Some(thread) if shown.notify & SIGEV_THREAD_ID != 0 => match number(thread) {
+                Some(number) => (how, "tid", number),
+                None => ("none", "pid", 0),
+            },
+            _ => (how, "pid", process),
         };
         out.push_str(&format!(
             "ID: {id}\nsignal: {}/{:016x}\nnotify: {how}/{whom}.{}\nClockID: {}\n",
-            shown.signal,
-            timer.value,
-            number(task),
-            shown.clock
+            shown.signal, timer.value, task, shown.clock
         ));
     }
     out.into_bytes()
@@ -4046,6 +4048,7 @@ mod tests {
     }
     #[test]
     fn timers_are_listed_newest_first_as_linux_writes_them() {
+        use crate::processes::TaskRef;
         use crate::timers::{PosixTimer, Shown, Timers};
         let mut timers = Timers::default();
         let plain = PosixTimer {
@@ -4057,7 +4060,7 @@ mod tests {
             ..PosixTimer::default()
         };
         let aimed = PosixTimer {
-            thread: Some(7),
+            thread: Some(TaskRef::test(7, 1)),
             value: 0x55,
             shown: Shown {
                 signal: 34,
@@ -4089,13 +4092,20 @@ mod tests {
             listed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [3, 2, 1, 0]
         );
-        let text = String::from_utf8(render_timers(&listed, 5, |id| id + 100)).unwrap();
+        let text =
+            String::from_utf8(render_timers(&listed, 105, |thread| Some(thread.id + 100))).unwrap();
         assert_eq!(
             text,
             "ID: 3\nsignal: 14/0000000000000000\nnotify: signal/pid.105\nClockID: 0\n\
              ID: 2\nsignal: 7/000000000000abcd\nnotify: none/pid.105\nClockID: 2\n\
              ID: 1\nsignal: 34/0000000000000055\nnotify: signal/tid.107\nClockID: -6\n\
              ID: 0\nsignal: 14/0000000000000000\nnotify: signal/pid.105\nClockID: 0\n"
+        );
+        // Its thread has ended.
+        let gone = String::from_utf8(render_timers(&listed[2..3], 105, |_| None)).unwrap();
+        assert_eq!(
+            gone,
+            "ID: 1\nsignal: 34/0000000000000055\nnotify: none/pid.0\nClockID: -6\n"
         );
     }
     #[test]

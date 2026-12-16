@@ -969,7 +969,8 @@ kernel.
 - A stream has out-of-band data as Linux 7.0's AF_UNIX keeps it. A `MSG_OOB`
   send makes its last byte the out-of-band byte (an empty one is
   `EOPNOTSUPP`), after the rest of its data, and an earlier byte not yet
-  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports,
+  read becomes data. Reads stop before the mark, which `SIOCATMARK` reports
+  (`EOPNOTSUPP` on a datagram or packet socket),
   while `poll`, `select`'s exception set and `epoll` show `POLLPRI`.
   `recv` with `MSG_OOB` takes the byte (`EINVAL` when there is none), and
   `MSG_PEEK` leaves it; a read that reaches the mark with nothing read yet
@@ -1094,15 +1095,16 @@ kernel.
   them. The pidfd is installed only when that whole message fits in the
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
-  carries none, but for one sent before the listener accepted the connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
+  carries none, but for one sent before the listener accepted the
+  connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
   Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
   pair, the process that made it, on both ends;
   for a socket from `socket()`, none (process 0, IDs -1, and
   `SO_PEERPIDFD` `ENODATA`) until it listens or connects; on a listener,
   the process that called `listen` (`init_peercred`); on an accepted
   socket, the connecting process; and on the client, the listener's
-  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process,
-  installed even when the length given holds only part of its number; it
+  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process
+  (a length too short for its number is `EINVAL`, and makes none); it
   can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
   `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
   namespace, kept with the message and the socket as Linux keeps its
@@ -1811,7 +1813,10 @@ kernel.
   signal ends the wait, `EINTR`, unless
   `SA_RESTART` restarts it), and gives the room back if it then fails.
   Closing any descriptor of the queue, or ending,
-  drops its process's registration, as Linux's `mqueue_flush_file`.
+  drops its process's registration, as Linux's `mqueue_flush_file`; a
+  process that ends while another shares its descriptors (`CLONE_FILES`)
+  closes none, so its registration stays, with its process ID, until a
+  message or the queue's end (last closed and unlinked).
 
 - `/dev/mqueue` is the first IPC namespace's `mqueue` filesystem, as
   systemd mounts it when Linux boots, whatever IPC namespace the caller is
@@ -3749,10 +3754,11 @@ kernel.
   kind or 0 for `nstype`), or the namespaces of a pidfd's process that
   `nstype` names, with Linux's checks in Linux's order: a user namespace
   must not be the thread's own, nor be entered by a thread that shares its
-  memory or working directory (`EINVAL`), and needs `CAP_SYS_ADMIN` in it,
+  memory or working directory (`EINVAL`), nor by a chrooted one without
+  `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
   which then gives the thread every capability there; a time namespace
-  needs the thread alone in its memory (`EUSERS`), a mount namespace
-  entered by itself a working directory no other thread shares (`EINVAL`)
+  needs the thread alone in its memory (`EUSERS`), a mount namespace,
+  entered by itself or with others, a working directory no other thread shares (`EINVAL`)
   and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in the user namespace
   that owns it and in the thread's own (`EPERM`), and a PID namespace must
   be the thread's own or one nested in it (`EINVAL`). Entering a mount namespace moves the working
@@ -3763,8 +3769,10 @@ kernel.
 
 - A new user namespace, as Linux's `create_user_ns` makes it, is nested
   in the thread's and owned by its effective user (`EPERM` when that user
-  or group has no ID in it, `ENOSPC` past 32 levels); the thread has every
-  capability in it, and in the namespaces made with it, which it owns.
+  or group has no ID in it or the thread is chrooted, `ENOSPC` past 32 levels); the thread has every
+  capability in it, and in the namespaces made with it, which it owns. Of
+  its securebits the thread keeps only `SECBIT_EXEC_RESTRICT_FILE`,
+  `SECBIT_EXEC_DENY_INTERACTIVE` and their locks, also when it enters one.
   The kernel keeps IDs as the first user namespace has them; a system call
   takes and gives them as the caller's namespace maps them, and an ID it
   does not map shows as 65534 (`overflowuid`) and is `EINVAL` given: the
@@ -3787,7 +3795,8 @@ kernel.
   namespace, the lower IDs as the reader's namespace has them (its parent's
   for its own), and take one write of up to 340 lines of three numbers, in
   Linux's order and with its checks (`proc_uid_map_write`, `map_write`,
-  `new_idmap_permitted`), with the credentials the file was opened with
+  `new_idmap_permitted`; a number is of 32 bits, with one `+` before it or
+  none, else `EINVAL`), with the credentials the file was opened with
   (`file->f_cred`): opened in the namespace or its parent with
   `CAP_SYS_ADMIN` in it, its owner may map its own effective ID alone (a
   group only once `setgroups` is denied), and anything else needs
@@ -3803,7 +3812,8 @@ kernel.
 
 - A new PID namespace, as Linux's, is the one the thread's children are
   numbered in; the thread stays in its own, and its `pid_for_children` link
-  is `ENOENT` until the first child, the namespace's init, numbered 1. A
+  opens it, before its first process too. That process, the first child of
+  any thread whose children it numbers, is its init, numbered 1. A
   second `CLONE_NEWPID` while the children have a new one is `EINVAL`, and so
   is a thread then, which would be numbered apart from its process; a
   namespace more than Linux's 32 levels below the first is
@@ -3857,7 +3867,10 @@ kernel.
   task (a pidfd, a file owner, a `/proc` directory or a working directory in
   one, a message queue's notification, a terminal's session and foreground
   group, an io_uring's only submitter) names nothing once its number is
-  freed, even when it is handed out again.
+  freed, even when it is handed out again. The number itself still shows, as
+  that of the `struct pid` Linux keeps does: a terminal's foreground group in
+  `TIOCGPGRP` and the `tpgid` of `/proc/<pid>/stat`, and a message queue's
+  `NOTIFY_PID`.
   The init takes only the signals it has a handler for, and SIGKILL and
   SIGSTOP from outside its namespace or from the kernel (Linux's
   `SIGNAL_UNKILLABLE`); a fault still ends it. Any other it does not block
@@ -5153,7 +5166,7 @@ kernel.
   owners and groups for the run.
 
 - Each program gets a vDSO at `execve`, as Linux's `map_vdso` maps it on
-  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (2
+  x86-64: `[vvar]` (4 pages), `[vvar_vclock]` (2 pages) and `[vdso]` (3
   pages), together where the next mapping without an address goes (below
   the program's and its interpreter's), private, of no file, and
   `AT_SYSINFO_EHDR`, first in the auxiliary vector, names `[vdso]`'s start.
@@ -5161,13 +5174,14 @@ kernel.
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu` and `__vdso_clock_getres`, and their weak aliases without
   the prefix, of version `LINUX_2.6`, a C library finds through its
-  dynamic symbols; each makes its system call. `[vvar]` and
-  `[vvar_vclock]` are `VM_IO | VM_PFNMAP`: their pages may not be made
-  writable (`EACCES`) or reached through `get_user_pages`
-  (`process_vm_readv` `EFAULT`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem`
-  `EIO`), `MADV_DONTNEED` is `EINVAL` on them, `[vvar]`'s pages 1 and 3 and
-  `[vvar_vclock]`'s are a bus error (`BUS_ADRERR`), and its pages 0 and 2
-  read as zeros. `[vdso]` may be made writable, which copies it (so does a
+  dynamic symbols; each makes its system call. Neither `[vvar]` nor
+  `[vvar_vclock]` may be made writable (`EACCES`). `[vvar]` is of pages
+  (`VM_MIXEDMAP`), which read as zeros and which `mlock` fills; from outside,
+  `process_vm_readv`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem` reach only those
+  the process has touched (`EFAULT`, or `EIO` for the last two).
+  `[vvar_vclock]` is `VM_IO | VM_PFNMAP`: `get_user_pages` never reaches it,
+  `MADV_DONTNEED` is `EINVAL` on it, and its pages are a bus error
+  (`BUS_ADRERR`). `[vdso]` may be made writable, which copies it (so does a
   write through `/proc/<pid>/mem`), and moved by `mremap`, but not grown
   (`EFAULT`). None of the three is split: an `munmap`, `mprotect`, `mremap`,
   `mseal` or the like of a part of one that would split it is `EINVAL`.
@@ -5759,7 +5773,8 @@ kernel.
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
-  thread, numbered in the PID namespace of the proc mount, and `ClockID:`
+  thread, numbered in the PID namespace of the proc mount (`none/pid.0` once
+  that thread has ended, as in Linux master), and `ClockID:`
   the clock ID given (a CPU clock's negative one too;
   `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` show as the
   caller's own CPU clocks, -6 and -2, as Linux's `timer_create` stores
@@ -6160,8 +6175,9 @@ kernel.
   `mprotect` makes it writable (VMA by VMA, those before the VMA refused
   keeping their new protection), when the break grows (`brk` then stays
   where it was) and when `mremap` grows it (by what it grows by) or
-  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork` charges each charged VMA it copies, not
-  those of `MADV_DONTFORK`. Shared anonymous memory and a System V segment
+  leaves it behind a move (`MREMAP_DONTUNMAP`, by its whole size); a `fork`
+  charges each charged VMA it copies, not those of `MADV_DONTFORK`. Shared
+  anonymous memory and a System V segment
   are charged whole as they are made, and stay charged (in `Committed_AS`
   too) as long as their file lives: until the last mapping of the memory,
   a child's included, is gone, or the segment is removed and no longer

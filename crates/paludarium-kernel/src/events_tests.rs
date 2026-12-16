@@ -1127,6 +1127,58 @@ fn a_unix_socket_names_its_peer_process_once_it_listens() {
     assert_ne!(listener[0], 0);
     assert_eq!(listener[1..], [0, 0]);
 }
+/// `SO_PEERPIDFD` with a length too short for the pidfd's number makes none
+/// and writes nothing, before it looks for a peer (Linux master since
+/// fa827805a629).
+#[test]
+fn a_short_length_gets_no_pidfd_of_the_peer() {
+    let mut f = Fixture::new();
+    assert_eq!(f.ret(53, [1, 1, 0, DATA, 0, 0]), 0);
+    let mut raw = [0; 4];
+    f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+    let pair = u64::from(u32::from_le_bytes(raw));
+    let alone = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let mut ask = |fd: u64, len: u32| {
+        let mut bytes = [0xaa; 8];
+        bytes[..4].copy_from_slice(&len.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+        let got = f.ret(55, [fd, 1, 77, DATA + 0x204, DATA + 0x200, 0]);
+        f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        (got, word(0), word(4))
+    };
+    for len in 0..4 {
+        for fd in [pair, alone] {
+            let got = ask(fd, len);
+            assert_eq!(got, (Errno::EINVAL.to_syscall_return(), len, 0xaaaa_aaaa));
+        }
+    }
+    // The next descriptor is free still, and a whole number takes it.
+    assert_eq!(ask(pair, 8), (0, 4, alone as u32 + 1));
+    assert_eq!(ask(alone, 4).0, Errno(61).to_syscall_return());
+}
+/// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
+/// master since d119775f2bad).
+#[test]
+fn only_an_af_unix_stream_has_a_mark() {
+    let mut f = Fixture::new();
+    for (kind, expected) in [
+        (1, 0),
+        (2, Errno(95).to_syscall_return()),
+        (5, Errno(95).to_syscall_return()),
+    ] {
+        let alone = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        assert_eq!(f.ret(53, [1, kind, 0, DATA, 0, 0]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+        for fd in [alone, u64::from(u32::from_le_bytes(raw))] {
+            f.mem.write(GuestAddr(DATA + 0x200), &[0xaa; 4]).unwrap();
+            assert_eq!(f.ret(16, [fd, 0x8905, DATA + 0x200, 0, 0, 0]), expected);
+            f.mem.read(GuestAddr(DATA + 0x200), &mut raw).unwrap();
+            assert_eq!(raw, if kind == 1 { [0; 4] } else { [0xaa; 4] });
+        }
+    }
+}
 #[test]
 fn inet_sockets_need_a_network() {
     let mut f = Fixture::new();

@@ -734,6 +734,8 @@ mod linux {
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_room => ("mqueue-room", "mqueue", root),
+        // Makes IPC and network namespaces of its own.
+        mqueue_shared_files => ("mqueue-shared-files", "mqueue", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_sysctl => ("mqueue-sysctl", "mqueue", root),
@@ -1125,6 +1127,8 @@ mod linux {
         processes_pid_max => ("pid-max", "process", root),
         // Makes PID namespaces.
         processes_pid_namespace => ("pid-namespace", "process", root),
+        // Makes PID and mount namespaces, and mounts a proc file system.
+        processes_pid_namespace_kept => ("pid-namespace-kept", "process", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_pid_namespaces => ("pid-namespaces", "process", root),
         // Makes PID namespaces.

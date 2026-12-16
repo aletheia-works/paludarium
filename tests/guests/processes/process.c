@@ -23427,7 +23427,7 @@ static const char *const pdn_kinds[] = {
 static int pdn_pidfd(pid_t pid, unsigned flags) { return syscall(434 /* pidfd_open */, pid, flags); }
 static long pdn_call(int fd, unsigned request, long arg) { return nf_call(fd, request, (void *)arg); }
 /* The errno of request `nr`, or whether the namespace it opened is the one
-   of `who`'s link, close-on-exec and for reading. */
+   of `who`'s link (not shown for NULL), close-on-exec and for reading. */
 static void pdn_opens(int pidfd, unsigned nr, const char *who) {
     const char *kind = pdn_kinds[nr - 1];
     long got = pdn_call(pidfd, 0xff00 | nr, 0);
@@ -23435,11 +23435,13 @@ static void pdn_opens(int pidfd, unsigned nr, const char *who) {
         printf(" %s=%ld", kind, got);
         return;
     }
-    int want = ns_open(who, kind), own = ns_open("self", kind);
+    int want = who ? ns_open(who, kind) : -1, own = ns_open("self", kind);
     int cloexec = fcntl(got, F_GETFD), mode = fcntl(got, F_GETFL) & O_ACCMODE;
     unsigned long long inode = nf_inode(got), by_link = want < 0 ? 0 : nf_inode(want);
     int is_own = inode == nf_inode(own);
-    printf(" %s=same:%d,own:%d,cloexec:%d,mode:%d", kind, inode == by_link, is_own, cloexec, mode);
+    printf(" %s=", kind);
+    if (who) printf("same:%d,", inode == by_link);
+    printf("own:%d,cloexec:%d,mode:%d", is_own, cloexec, mode);
     close(got);
     close(want);
     close(own);
@@ -23610,10 +23612,11 @@ static int pidfd_namespaces_case(void) {
     snprintf(who, sizeof who, "%d", child);
     if (read(ready[0], &byte, 1) != 1) return 81;
     pdn_all("made", pidfd, who);
-    /* Before its first child, the link of pid_for_children leads nowhere. */
+    /* Before its first child, the link of pid_for_children leads to it in
+       Linux master and nowhere in 7.0, so a unit test has that one. */
     if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 82;
     printf("children");
-    pdn_opens(pidfd, 6, who);
+    pdn_opens(pidfd, 6, NULL);
     pdn_opens(pidfd, 7, who);
     pdn_opens(pidfd, 8, who);
     if (write(go[1], "g", 1) != 1 || read(ready[0], &byte, 1) != 1) return 83;
@@ -27660,18 +27663,19 @@ static int thread_caps_status_case(void) {
 
 /* The vdso-mappings case: as Linux's map_vdso maps them at exec, below the
    other mappings and above nothing but the stack, [vvar] (4 pages),
-   [vvar_vclock] (2) and [vdso] (2) lie together, private and read-only but
+   [vvar_vclock] (2) and [vdso] lie together, private and read-only but
    [vdso] executable, of no file, and AT_SYSINFO_EHDR is the vDSO's start,
    first in the auxiliary vector. A C library finds the vDSO's functions by
    its dynamic symbols and their version, LINUX_2.6, as musl's __vdsosym
-   does here, and gets what the system calls give. [vvar]'s pages 1 and 3
-   (and [vvar_vclock]'s page 1) are a bus error, nothing in [vvar] may be
-   made writable or reached from outside the process (VM_IO | VM_PFNMAP),
-   and the vDSO may be moved but not grown, nor any of them split
-   (special_mapping_split). Linux 7.2 makes [vvar]
-   VM_MIXEDMAP (vdso_install_vvar_mapping, c27e727c9a60) and maps zeros for
-   its pages 1 and 3 (43648f9f3a67): this is the test machines' 7.0's. statm counts the three areas,
-   and a fork keeps them where they are. The bytes of [vvar], Linux's time
+   does here, and gets what the system calls give. [vvar_vclock]'s page 1 is
+   a bus error, nothing in [vvar] may be made writable, not from outside the
+   process either, and the vDSO may be moved but not grown, nor any of them
+   split (special_mapping_split). What differs in Linux 7.0 is left out and
+   in a unit test: master makes [vvar] VM_MIXEDMAP, not VM_IO | VM_PFNMAP
+   (c27e727c9a60), so its VmFlags, MADV_DONTNEED of it, mlock of it without
+   access and reads of it from outside are others, and maps zeros for its
+   pages 1 and 3 (43648f9f3a67). So is the size of [vdso], which is its
+   build's: 2 pages in the runners' 7.0, 3 in 7.4-rc7. statm counts the three areas, and a fork keeps them where they are. The bytes of [vvar], Linux's time
    data, and whether [vvar_vclock]'s page 0 can be read, which depends on
    the machine's clock, are not printed. */
 struct vdm_area {
@@ -27877,9 +27881,11 @@ static void vdm_in_child(const char *what, int op) {
 
 static int vdso_mappings_case(void) {
     vdm_scan();
-    for (int i = 0; i < 3; i++)
-        printf("%s found=%d pages=%lu perms=%s rest=%s\n", vdm_names[i], vdm_areas[i].start != 0,
-               (vdm_areas[i].end - vdm_areas[i].start) / 4096, vdm_areas[i].perms, vdm_areas[i].rest);
+    for (int i = 0; i < 3; i++) {
+        printf("%s found=%d perms=%s rest=%s\n", vdm_names[i], vdm_areas[i].start != 0, vdm_areas[i].perms,
+               vdm_areas[i].rest);
+        if (i < 2) printf("%s pages=%lu\n", vdm_names[i], (vdm_areas[i].end - vdm_areas[i].start) / 4096);
+    }
     printf("together=%d below-stack=%d next-is-stack=%d\n",
            vdm_areas[0].end == vdm_areas[1].start && vdm_areas[1].end == vdm_areas[2].start,
            vdm_areas[2].end <= vdm_stack_start, vdm_after_vdso == vdm_stack_start);
@@ -27899,7 +27905,7 @@ static int vdso_mappings_case(void) {
             snprintf(head, sizeof head, "%lx-", vdm_areas[i].start);
             char *at = strstr(smaps, head);
             char *flags = at ? strstr(at, "VmFlags:") : NULL;
-            if (flags) printf("%s %.*s\n", vdm_names[i], (int)strcspn(flags, "\n"), flags);
+            if (flags && i != 0) printf("%s %.*s\n", vdm_names[i], (int)strcspn(flags, "\n"), flags);
         }
     /* The functions, against the system calls. */
     typedef long (*fn3)(long, long, long);
@@ -27934,7 +27940,7 @@ static int vdso_mappings_case(void) {
                einval);
     }
     /* Reads. */
-    for (int page = 0; page < 4; page++) {
+    for (int page = 0; page < 4; page += 2) {
         char what[32];
         snprintf(what, sizeof what, "[vvar] page %d", page);
         vdm_read(what, vdm_areas[0].start + (unsigned long)page * 4096);
@@ -27950,16 +27956,17 @@ static int vdso_mappings_case(void) {
                                "mremap [vvar] part", "mmap over [vdso] part", "mseal [vdso] part",
                                "madvise DONTDUMP [vdso] part", "madvise DONTDUMP [vvar] part",
                                "madvise DONTNEED [vdso] part", "mlock [vdso] part", "name [vdso] part", "name [vdso]"};
-    for (int op = 0; op < 26; op++) vdm_in_child(ops[op], op);
-    /* From outside: no get_user_pages of [vvar] (VM_IO | VM_PFNMAP, and
-       special_mapping_vmops has no access), which /proc/<pid>/mem says as
-       EIO; a forced write to [vdso] (VM_MAYWRITE) copies its page. */
-    for (int i = 0; i < 3; i += 2) {
+    for (int op = 0; op < 26; op++)
+        if (op != 7 && op != 11) vdm_in_child(ops[op], op);
+    /* From outside: no write to [vvar] (no VM_MAYWRITE), which
+       /proc/<pid>/mem says as EIO; a forced write to [vdso] (VM_MAYWRITE)
+       copies its page. */
+    {
         char byte;
-        struct iovec local = {&byte, 1}, remote = {(void *)vdm_areas[i].start, 1};
+        struct iovec local = {&byte, 1}, remote = {(void *)vdm_areas[2].start, 1};
         errno = 0;
         long v = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-        printf("%s process_vm_readv=%ld errno=%d\n", vdm_names[i], v, v < 0 ? errno : 0);
+        printf("%s process_vm_readv=%ld errno=%d\n", vdm_names[2], v, v < 0 ? errno : 0);
     }
     fflush(stdout);
     pid_t writer = fork();
@@ -27972,7 +27979,7 @@ static int vdso_mappings_case(void) {
             off_t at = (off_t)(vdm_areas[i].start + 15);
             errno = 0;
             long got = pread(mem, &byte, 1, at);
-            printf("%s mem read=%ld errno=%d\n", vdm_names[i], got, got < 0 ? errno : 0);
+            if (i != 0) printf("%s mem read=%ld errno=%d\n", vdm_names[i], got, got < 0 ? errno : 0);
             byte = 'x';
             errno = 0;
             long put = pwrite(mem, &byte, 1, at);
@@ -27997,11 +28004,11 @@ static int vdso_mappings_case(void) {
         _exit(0);
     }
     waitpid(traced, NULL, 0);
-    for (int i = 0; i < 3; i += 2) {
+    {
         long word = 0;
         errno = 0;
-        long r = syscall(SYS_ptrace, 2 /* PTRACE_PEEKDATA */, traced, vdm_areas[i].start, &word);
-        printf("%s PTRACE_PEEKDATA r=%ld errno=%d\n", vdm_names[i], r, r < 0 ? errno : 0);
+        long r = syscall(SYS_ptrace, 2 /* PTRACE_PEEKDATA */, traced, vdm_areas[2].start, &word);
+        printf("%s PTRACE_PEEKDATA r=%ld errno=%d\n", vdm_names[2], r, r < 0 ? errno : 0);
     }
     kill(traced, SIGKILL);
     waitpid(traced, NULL, 0);
@@ -29811,9 +29818,11 @@ static int status_memory_case(void) {
     sm_take(v);
     printf("statm: size=%d data=%d text=%d\n", v[SM_SIZE] == statm[0], v[SM_DATA] + v[SM_STK] == statm[5],
            v[SM_EXE] == statm[3]);
+    /* VmLib but for [vdso], whose size is its build's. */
+    vdm_scan();
     printf("sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld\n",
            v[SM_RSS] == v[SM_ANON] + v[SM_FILE] + v[SM_SHMEM], v[SM_PEAK] >= v[SM_SIZE], v[SM_HWM] >= v[SM_RSS],
-           v[SM_LIB], sm_field("VmSwap"), sm_field("HugetlbPages"));
+           v[SM_LIB] - (long)((vdm_areas[2].end - vdm_areas[2].start) / 4096), sm_field("VmSwap"), sm_field("HugetlbPages"));
 
     /* Every call once, on memory of its own, before anything counts, and
        every page of the program's file in. */
@@ -39818,6 +39827,99 @@ static int unix_pid_namespace_case(void) {
     return 0;
 }
 
+/* pid-namespace-kept: what TIOCGPGRP and TIOCGSID give, and the tpgid of
+   /proc/self/stat. */
+static void pk_show(const char *when, int master, int slave) {
+    int own = -1, other = -1, session = -1;
+    ioctl(slave, TIOCGPGRP, &own);
+    ioctl(master, TIOCGPGRP, &other);
+    ioctl(slave, TIOCGSID, &session);
+    char text[1024] = {0};
+    int fd = open("/proc/self/stat", O_RDONLY);
+    if (read(fd, text, sizeof text - 1) < 0) text[0] = 0;
+    close(fd);
+    /* After the name: state, parent, group, session, terminal, tpgid. */
+    char *fields = strrchr(text, ')');
+    int tpgid = -2;
+    if (fields) sscanf(fields, ") %*c %*d %*d %*d %*d %d", &tpgid);
+    printf("%s: foreground=%d master=%d session=%d tpgid=%d\n", when, own, other, session, tpgid);
+}
+static void *pk_owner(void *mutex) {
+    pthread_mutex_lock(mutex);
+    return NULL;
+}
+/* pid-namespace-kept, the init: a terminal whose foreground group is a
+   child's, while that is there and once it is gone; and a thread, as a
+   timer, pthread_kill and a robust mutex name it. */
+static int pk_init(void) {
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("proc", "/proc", "proc", 0, NULL)) return 101;
+    if (setsid() != 1) return 102;
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY), unlocked = 0;
+    if (master < 0 || ioctl(master, TIOCSPTLCK, &unlocked)) return 103;
+    int slave = ioctl(master, 0x5441 /* TIOCGPTPEER */, O_RDWR | O_NOCTTY);
+    if (slave < 0 || ioctl(slave, TIOCSCTTY, 0)) return 104;
+    pid_t child = fork();
+    if (child == 0) {
+        for (;;) pause();
+    }
+    if (setpgid(child, 0) || ioctl(slave, TIOCSPGRP, &child)) return 105;
+    int tids[2], gos[2];
+    if (pipe(tids) || pipe(gos)) return 106;
+    int ends[2] = {tids[1], gos[0]};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pi_exit_thread, ends)) return 107;
+    /* The number clone stored for the thread (CLONE_PARENT_SETTID). */
+    int named = pthread_kill(thread, 0);
+    pthread_detach(thread);
+    pid_t tid;
+    if (read(tids[0], &tid, sizeof tid) != sizeof tid) return 108;
+    printf("pthread_kill=%d\n", named);
+    /* A robust mutex names its owner by its number here. */
+    pthread_mutexattr_t robust;
+    pthread_mutex_t mutex;
+    pthread_mutexattr_init(&robust);
+    pthread_mutexattr_setrobust(&robust, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&mutex, &robust);
+    pthread_t owner;
+    if (pthread_create(&owner, NULL, pk_owner, &mutex) || pthread_join(owner, NULL)) return 111;
+    printf("owner died=%d\n", pthread_mutex_trylock(&mutex) == EOWNERDEAD);
+    struct thread_event event = {.signo = SIGUSR1, .notify = 4 /* SIGEV_THREAD_ID */, .tid = tid};
+    int timer;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &timer)) return 109;
+    printf("child=%d thread=%d\n", child, tid);
+    char timers[1024] = {0};
+    int list = open("/proc/self/timers", O_RDONLY);
+    if (read(list, timers, sizeof timers - 1) < 0) timers[0] = 0;
+    close(list);
+    char *notify = strstr(timers, "notify:");
+    if (notify) notify[strcspn(notify, "\n")] = 0;
+    printf("timer %s\n", notify ? notify : "none");
+    /* What it shows once the thread has ended differs: Linux master shows
+       no one (0a27f795030c), 7.0 the number it had. */
+    pk_show("there", master, slave);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    pk_show("gone", master, slave);
+    if (write(gos[1], "", 1) != 1) return 110;
+    fflush(stdout);
+    return 0;
+}
+/* What keeps a task's struct pid shows the number it had in a nested PID
+   namespace once the task is gone, as a terminal its foreground group's
+   (TIOCGPGRP, and the tpgid of /proc/<pid>/stat). A thread is known there by
+   the number clone stored for it: to pthread_kill, to the timer and to a
+   robust mutex. */
+static int pid_namespace_kept_case(void) {
+    printf("unshare=%d\n", unshare(CLONE_NEWPID | CLONE_NEWNS));
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) _exit(pk_init());
+    int status = 0;
+    waitpid(init, &status, 0);
+    printf("init exit=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The uts-sysctl case's files, under /proc/sys/kernel. */
 static int us_open(const char *name, int flags) {
     char path[96];
@@ -45446,19 +45548,16 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         result("cloned", reaped(cloned));
-        /* A child makes one for its children, which has no process, nor a
-           link, until the first of them, its init. */
+        /* A child makes one for its children, which has no process until the
+           first of them, its init. Its link before then, which Linux master
+           gives and 7.0 does not, is a unit test's. */
         fflush(stdout);
         pid_t maker = child();
         if (maker == 0) {
-            char buf[64];
             int outer = ns_open("self", "pid");
             errno = 0;
             long made = syscall(SYS_unshare, CLONE_NEWPID);
             printf("maker: unshare=%ld errno=%d", made, errno);
-            errno = 0;
-            ns_link("self", "pid_for_children", buf, sizeof buf);
-            printf(" link=%d errno=%d", buf[0] != 0, errno);
             errno = 0;
             long again = syscall(SYS_unshare, CLONE_NEWPID);
             printf(" again=%ld errno=%d", again, errno);
@@ -45683,18 +45782,17 @@ int main(int argc, char **argv) {
         }
         result("follower", reaped(follower));
         /* A time namespace needs the thread alone (EUSERS); a mount
-           namespace a working directory it alone has, unless more than the
-           mount namespace is entered. */
+           namespace a working directory it alone has. With more than the
+           mount namespace, Linux master refuses it too and 7.0 does not: a
+           unit test has that. */
         fflush(stdout);
         pid_t threaded = child();
         if (threaded == 0) {
             int time = ns_open(who, "time_for_children"), mnt = ns_open(who, "mnt");
-            int pidfd = syscall(SYS_pidfd_open, first, 0);
             pthread_t thread;
             pthread_create(&thread, NULL, ns_spinner, NULL);
             long timed_in = ns_setns(time, 0), mnt_in = ns_setns(mnt, 0);
-            long more = ns_setns(pidfd, CLONE_NEWNS | CLONE_NEWUTS);
-            printf("threaded: time=%ld mnt=%ld more=%ld", timed_in, mnt_in, more);
+            printf("threaded: time=%ld mnt=%ld", timed_in, mnt_in);
             printf(" same-mnt=%d\n", ns_same("self", "mnt", who, "mnt"));
             __atomic_store_n(&ns_spin_go, 1, __ATOMIC_SEQ_CST);
             pthread_join(thread, NULL);
@@ -48565,16 +48663,9 @@ int main(int argc, char **argv) {
         if (peer >= 0) pidfd_kind(peer);
         putchar('\n');
         close(peer);
-        /* A short buffer takes part of the number; the pidfd is still
-           installed. */
-        char small = 0;
-        len = 1;
-        int before = lowest_free();
-        errno = 0;
-        r = getsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &small, &len);
-        int installed = lowest_free() != before;
-        printf("peerpidfd-short=%d errno=%d len=%u installed=%d\n", r, errno, (unsigned)len, installed);
-        if (installed) close(before);
+        /* A length too short for the number is not asked: EINVAL on Linux
+           master (fa827805a629), where 7.0 cuts the number and makes the
+           pidfd. Unit tests cover it. */
         errno = 0;
         r = setsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &on, sizeof on);
         printf("set-peerpidfd=%d errno=%d\n", r, errno);
@@ -50633,6 +50724,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
+    if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()

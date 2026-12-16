@@ -55,8 +55,8 @@ pub(crate) struct Shown {
 pub(crate) struct PosixTimer {
     pub clock: TimerClock,
     pub signal: Option<i32>,
-    /// SIGEV_THREAD_ID: the thread the signal goes to.
-    pub thread: Option<u32>,
+    /// SIGEV_THREAD_ID: the thread the signal goes to (Linux's `it_pid`).
+    pub thread: Option<crate::processes::TaskRef>,
     pub value: u64,
     pub deadline: Option<u64>,
     pub interval: u64,
@@ -273,7 +273,8 @@ impl Timers {
                 continue;
             };
             let mut missed = i32::try_from(expirations - 1).unwrap_or(i32::MAX);
-            let queued = queues(number, timer.thread);
+            let thread = timer.thread.map(|thread| thread.id);
+            let queued = queues(number, thread);
             if let Some(aside) = timer.aside {
                 // Kept aside, the signal counts the expiry as an overrun, as
                 // a pending one does.
@@ -289,7 +290,7 @@ impl Timers {
                 timer.aside = None;
                 missed = overrun;
             }
-            if let Some(tid) = timer.thread {
+            if let Some(tid) = thread {
                 timer.overrun = missed;
                 directed.push(Directed {
                     tid,
@@ -384,7 +385,7 @@ impl Timers {
                 PendingSignal::user(number, SI_TIMER)
             };
             taken.push((
-                timer.thread,
+                timer.thread.map(|thread| thread.id),
                 PendingSignal {
                     timer: Some(signal),
                     ..base

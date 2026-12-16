@@ -348,7 +348,7 @@ tests/guests/processes/process.c 5ab3a50cf8578495 reads | /proc/%d/task/%d/child
 tests/guests/processes/process.c d836ddf391ca5ece reads | listed: thread children=%d timerslack_ns=%d process children
 tests/guests/processes/process.c c1636bc5fa8cc444 reads | listed: loginuid=%d sessionid=%d cgroup=%d cpuset=%d projid_
 tests/guests/processes/process.c 34db7ea2991b7f9e reads | order: pids=%d orphan after later child=%d first child first
-tests/guests/processes/process.c 0ff0129d0d2bdb99 reads | sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld
+tests/guests/processes/process.c 13b09dd6650df6e6 reads | sums: rss=%d peak=%d hwm=%d lib=%ld swap=%ld huge=%ld
 tests/guests/processes/process.c 88c38b3df23a5560 separate | cpuinfo initial-apicid=cpuid:%d,%d
 tests/guests/processes/process.c 7c5eb7411997c9d4 reads | proc-stat never-back total=%d per-cpu=%d intr=%d ctxt=%d pro
 tests/guests/processes/process.c c43cf84c2ee02f4d reads | child=%c limits match=%d seen=%d

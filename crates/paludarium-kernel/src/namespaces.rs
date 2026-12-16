@@ -57,17 +57,23 @@ pub(crate) fn check(flags: u64, administers: bool) -> Result<(), Errno> {
 /// `CLONE_NEWUSER`, in a new user namespace in its own, which it owns and
 /// has every capability in (Linux's `create_user_ns` and
 /// `set_cred_user_ns`), which keeps the thread's `RLIMIT_MSGQUEUE` soft
-/// limit `msgqueue` as the most its users' message queues may charge.
+/// limit `msgqueue` as the most its users' message queues may charge. A
+/// thread whose root `chroot` moved (`chrooted`) may not make one, as its
+/// `CAP_SYS_CHROOT` there would let it out (`EPERM`).
 pub(crate) fn user_for(
     namespaces: &Namespaces,
     creds: &crate::credentials::Credentials,
     flags: u64,
     msgqueue: u64,
+    chrooted: bool,
 ) -> Result<crate::credentials::Credentials, Errno> {
     if flags & CLONE_NEWUSER == 0 {
         return Ok(creds.clone());
     }
     let user = Namespace::new_user(&creds.user.0, namespaces.next_inode(), creds, msgqueue)?;
+    if chrooted {
+        return Err(Errno::EPERM);
+    }
     namespaces.made(&user);
     Ok(creds.in_user_namespace(crate::users::UserNs(user)))
 }
@@ -648,6 +654,15 @@ impl Namespace {
             .iter()
             .find(|(inode, _)| *inode == self.inode)
             .map_or(0, |&(_, number)| number)
+    }
+    /// Task `id`'s number here by the numbers `kept` of it, whether or not
+    /// it is still there (`pid_nr_ns`): its ID in the first PID namespace.
+    pub(crate) fn number_kept(&self, id: u32, kept: &KeptPid) -> u32 {
+        if self.is_first() {
+            id
+        } else {
+            self.number_of(kept)
+        }
     }
     /// This PID namespace and each one it is in, from the first down to it,
     /// as Linux's `pid->numbers` holds a task's numbers by level.

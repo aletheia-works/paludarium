@@ -406,22 +406,19 @@ pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
 /// The contents of `status`, `statm`, `limits`, `auxv`, `cmdline`
 /// or `comm`, and the others made of the task; `None` for any other entry.
 pub(super) fn content(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Vec<u8>> {
-    text(
-        task,
-        entry,
-        &c.process.credentials.user,
-        &c.processes.perf_events,
-    )
+    text(task, entry, &c.process.credentials.user, c.processes)
 }
 /// [`content`] of `entry`, the IDs in it as user namespace `reader` sees
-/// them, and the pages its address space has pinned as `pins` counts them.
+/// them, and what it names, and the pages its address space has pinned, as
+/// `processes` knows them.
 fn text(
     task: &Task,
     entry: TaskEntry,
     reader: &crate::users::UserNs,
-    pins: &crate::perf::Events,
+    processes: &crate::processes::Processes,
 ) -> Option<Vec<u8>> {
     let public = &task.public;
+    let pins = &processes.perf_events;
     let seen = crate::proc_mounts::current();
     let (ignored, caught) = task.handled();
     Some(match entry {
@@ -447,11 +444,15 @@ fn text(
         }
         TaskEntry::Ksm(stat) => crate::proc::render_ksm(task.memory(), stat),
         // The process's POSIX timers as they are now, each thread numbered
-        // as the proc file system it is read through numbers it.
+        // as the proc file system it is read through numbers it, while it
+        // is there.
         TaskEntry::Timers => {
             let space = seen.as_ref().and_then(|view| view.space());
-            crate::proc::render_timers(&task.view.group.listed_timers(), task.pid, |id| {
-                space.map_or(id, |space| space.number(id))
+            let process = space.map_or(task.pid, |space| space.number(task.pid));
+            crate::proc::render_timers(&task.view.group.listed_timers(), process, |thread| {
+                processes
+                    .refers(thread)
+                    .then(|| space.map_or(thread.id, |space| space.number(thread.id)))
             })
         }
         // What its exec saved, as Linux's `auxv_read`; nothing once its
@@ -569,11 +570,11 @@ fn render_stat(task: &Task, permitted: bool, boottime: i64) -> Vec<u8> {
     // Numbered as the proc file system it is read through numbers them, 0
     // for one outside its PID namespace.
     let shown = |id: u32| crate::files::shown_number(id).unwrap_or(id);
-    let (tty, foreground) = crate::pty::stat_fields(task.view.terminal.as_deref());
-    let foreground = match u32::try_from(foreground) {
-        Ok(id) if id != 0 => shown(id).cast_signed(),
-        _ => foreground,
-    };
+    let seen = crate::proc_mounts::current();
+    let (tty, foreground) = crate::pty::stat_fields(
+        task.view.terminal.as_deref(),
+        seen.as_ref().and_then(|view| view.space()),
+    );
     crate::proc::render_stat(&crate::proc::ProcessStat {
         pid: shown(task.tid),
         name: &task.public.name,
@@ -1787,7 +1788,7 @@ pub(super) fn text_file(
             } = AtRead::find(&processes, which)?;
             let (_, reader) = crate::proc::caller();
             let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-            Ok(text(&task, entry, &opener, &processes.perf_events).unwrap_or_default())
+            Ok(text(&task, entry, &opener, &processes).unwrap_or_default())
         })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);
@@ -1947,8 +1948,9 @@ pub(super) fn left(task: &Task, entry: TaskEntry) -> bool {
     }
 }
 /// The namespace a link of the task's `ns` names; none once it has ended,
-/// as Linux's task then has no `nsproxy`, and none for `pid_for_children`
-/// while that PID namespace has no init yet (`pidns_for_children_get`). A
+/// as Linux's task then has no `nsproxy`. `pid_for_children` names a PID
+/// namespace with no init yet too (since Linux's a3bdc23ba8ea; 7.0 gives
+/// none then). A
 /// task keeps its PID and user ones until it is reaped, a zombie and a
 /// leader that ended before its other threads too, which Linux's
 /// `pidns_get` and `userns_get` take from its PID and credentials rather
@@ -1960,9 +1962,6 @@ pub(super) fn namespace(
     use crate::namespaces::Entry;
     let kept = matches!(entry, Entry::Pid | Entry::User) || task.holds();
     kept.then(|| task.view.group.namespaces(task.tid).entry(entry).clone())
-        .filter(|namespace| {
-            entry != crate::namespaces::Entry::PidForChildren || namespace.init().is_some()
-        })
 }
 
 /// The namespace `entry` of task `id`, which a pidfd names, as Linux's

@@ -1287,6 +1287,53 @@ pub(crate) mod tests {
         assert_eq!(run_on(&p, &[]), Ok(1));
     }
 
+    /// A quotient is the exact one with its fraction dropped, modulo the
+    /// width, and a remainder has the dividend's sign: every pair of values
+    /// at the edges, worked out in 128 bits. By 0 the quotient is 0 and the
+    /// remainder the dividend.
+    #[test]
+    fn a_signed_quotient_drops_its_fraction_whatever_the_signs() {
+        let edges = |min: i64, max: i64| {
+            let near = [
+                min,
+                min / 2,
+                -8,
+                -7,
+                -3,
+                -2,
+                -1,
+                0,
+                1,
+                2,
+                3,
+                7,
+                8,
+                max / 2,
+                max,
+            ];
+            near.into_iter().chain([min + 1, max - 1])
+        };
+        for (div, rem, min, max, mask) in [
+            (0x37, 0x97, i64::MIN, i64::MAX, u64::MAX),
+            (
+                0x34,
+                0x94,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                0xffff_ffff,
+            ),
+        ] {
+            for (d, s) in edges(min, max).flat_map(|d| edges(min, max).map(move |s| (d, s))) {
+                let (wide, by) = (i128::from(d), i128::from(s));
+                let quotient = wide.checked_div(by).unwrap_or(0) as u64 & mask;
+                let remainder = wide.checked_rem(by).unwrap_or(wide) as u64 & mask;
+                let got = |code| alu(code, 1, d as u64, s as u64);
+                assert_eq!(got(div), quotient, "{d} / {s}");
+                assert_eq!(got(rem), remainder, "{d} % {s}");
+            }
+        }
+    }
+
     #[test]
     fn shifts_moves_and_swaps_are_linux_s() {
         assert_eq!(alu(0x6f, 0, 1, 65), 2);

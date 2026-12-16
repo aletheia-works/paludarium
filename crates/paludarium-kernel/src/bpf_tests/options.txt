@@ -1,0 +1,1497 @@
+"delegate_cmds": -22 e bpf: Bad value for 'delegate_cmds', -22
+"delegate_cmds=": -22 e bpf: Bad value for 'delegate_cmds', -22
+"delegate_cmds=:": -22, -22
+"delegate_cmds=any": ok, ",delegate_cmds=any"
+inside "delegate_cmds=any": -1, -1
+"delegate_cmds=ANY": -22, -22
+"delegate_cmds=any:": -22, -22
+"delegate_cmds=:any": -22, -22
+"delegate_cmds=any:1": ok, ",delegate_cmds=any"
+inside "delegate_cmds=any:1": -1, -1
+"delegate_cmds=1:any": ok, ",delegate_cmds=any"
+inside "delegate_cmds=1:any": -1, -1
+"delegate_cmds=0": ok, ""
+inside "delegate_cmds=0": ok, -1
+"delegate_cmds=0x0": ok, ""
+inside "delegate_cmds=0x0": ok, -1
+"delegate_cmds=0:0": ok, ""
+inside "delegate_cmds=0:0": ok, -1
+"delegate_cmds=010": ok, ",delegate_cmds=map_delete_elem"
+inside "delegate_cmds=010": -1, -1
+"delegate_cmds=8": ok, ",delegate_cmds=map_delete_elem"
+inside "delegate_cmds=8": -1, -1
+"delegate_cmds=-1": -22, -22
+"delegate_cmds=+1": ok, ",delegate_cmds=map_create"
+inside "delegate_cmds=+1": -1, -1
+"delegate_cmds=1 ": -22, -22
+"delegate_cmds= 1": -22, -22
+"delegate_cmds=1\n": ok, ",delegate_cmds=map_create"
+inside "delegate_cmds=1\n": -1, -1
+"delegate_cmds=0x": -22, -22
+"delegate_cmds=0x1g": -22, -22
+"delegate_cmds=08": -22, -22
+"delegate_cmds=1:2:4": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem"
+inside "delegate_cmds=1:2:4": -1, -1
+"delegate_cmds=1:": -22, -22
+"delegate_cmds=:1": -22, -22
+"delegate_cmds=1::2": -22, -22
+"delegate_cmds=18446744073709551615": ok, ",delegate_cmds=any"
+inside "delegate_cmds=18446744073709551615": -1, -1
+"delegate_cmds=18446744073709551616": -34, -34
+"delegate_cmds=1:0x10000000000000000": -34, -34
+"delegate_cmds=unspec": -22, -22
+"delegate_cmds=Map_Create": ok, ",delegate_cmds=map_create"
+inside "delegate_cmds=Map_Create": -1, -1
+"delegate_cmds=BPF_MAP_CREATE": -22, -22
+"delegate_cmds=map_create:nothing": -22, -22
+"delegate_cmds=nothing:map_create": -22, -22
+"delegate_cmds=map_create:prog_load:0x2": ok, ",delegate_cmds=map_create:map_lookup_elem:prog_load"
+inside "delegate_cmds=map_create:prog_load:0x2": -1, -1
+"delegate_cmds=0x2:map_create": ok, ",delegate_cmds=map_create:map_lookup_elem"
+inside "delegate_cmds=0x2:map_create": -1, -1
+"delegate_cmds=prog_test_run": ok, ",delegate_cmds=prog_test_run"
+inside "delegate_cmds=prog_test_run": -1, -1
+"delegate_cmds=prog_run": ok, ",delegate_cmds=prog_test_run"
+inside "delegate_cmds=prog_run": -1, -1
+"delegate_cmds=common_attrs": ok, ",delegate_cmds=map_create"
+inside "delegate_cmds=common_attrs": -1, -1
+"delegate_cmds=array": -22, -22
+"delegate_cmds=ARRAY:hash": -22, -22
+"delegate_cmds=MAP_TYPE_ARRAY": -22, -22
+"delegate_cmds=bpf_map_type_array": -22, -22
+"delegate_cmds=cgroup_storage": -22, -22
+"delegate_cmds=cgroup_storage_deprecated": -22, -22
+"delegate_cmds=percpu_cgroup_storage_deprecated": -22, -22
+"delegate_cmds=xdp": -22, -22
+"delegate_cmds=prog_type_xdp": -22, -22
+"delegate_cmds=sk_skb": -22, -22
+"delegate_cmds=cgroup_inet_ingress": -22, -22
+"delegate_cmds=trace_fsession_multi": -22, -22
+"delegate_cmds=__max_bpf_cmd": -22, -22
+"delegate_cmds=max_bpf_cmd": -22, -22
+"delegate_cmds=0x1": ok, ",delegate_cmds=map_create"
+inside "delegate_cmds=0x1": -1, -1
+"delegate_cmds=0x2": ok, ",delegate_cmds=map_lookup_elem"
+inside "delegate_cmds=0x2": -1, -1
+"delegate_cmds=0x4": ok, ",delegate_cmds=map_update_elem"
+inside "delegate_cmds=0x4": -1, -1
+"delegate_cmds=0x8": ok, ",delegate_cmds=map_delete_elem"
+inside "delegate_cmds=0x8": -1, -1
+"delegate_cmds=0x10": ok, ",delegate_cmds=map_get_next_key"
+inside "delegate_cmds=0x10": -1, -1
+"delegate_cmds=0x20": ok, ",delegate_cmds=prog_load"
+inside "delegate_cmds=0x20": -1, -1
+"delegate_cmds=0x40": ok, ",delegate_cmds=obj_pin"
+inside "delegate_cmds=0x40": -1, -1
+"delegate_cmds=0x80": ok, ",delegate_cmds=obj_get"
+inside "delegate_cmds=0x80": -1, -1
+"delegate_cmds=0x100": ok, ",delegate_cmds=prog_attach"
+inside "delegate_cmds=0x100": -1, -1
+"delegate_cmds=0x200": ok, ",delegate_cmds=prog_detach"
+inside "delegate_cmds=0x200": -1, -1
+"delegate_cmds=0x400": ok, ",delegate_cmds=prog_test_run"
+inside "delegate_cmds=0x400": -1, -1
+"delegate_cmds=0x800": ok, ",delegate_cmds=prog_get_next_id"
+inside "delegate_cmds=0x800": -1, -1
+"delegate_cmds=0x1000": ok, ",delegate_cmds=map_get_next_id"
+inside "delegate_cmds=0x1000": -1, -1
+"delegate_cmds=0x2000": ok, ",delegate_cmds=prog_get_fd_by_id"
+inside "delegate_cmds=0x2000": -1, -1
+"delegate_cmds=0x4000": ok, ",delegate_cmds=map_get_fd_by_id"
+inside "delegate_cmds=0x4000": -1, -1
+"delegate_cmds=0x8000": ok, ",delegate_cmds=obj_get_info_by_fd"
+inside "delegate_cmds=0x8000": -1, -1
+"delegate_cmds=0x10000": ok, ",delegate_cmds=prog_query"
+inside "delegate_cmds=0x10000": -1, -1
+"delegate_cmds=0x20000": ok, ",delegate_cmds=raw_tracepoint_open"
+inside "delegate_cmds=0x20000": -1, -1
+"delegate_cmds=0x40000": ok, ",delegate_cmds=btf_load"
+inside "delegate_cmds=0x40000": -1, -1
+"delegate_cmds=0x80000": ok, ",delegate_cmds=btf_get_fd_by_id"
+inside "delegate_cmds=0x80000": -1, -1
+"delegate_cmds=0x100000": ok, ",delegate_cmds=task_fd_query"
+inside "delegate_cmds=0x100000": -1, -1
+"delegate_cmds=0x200000": ok, ",delegate_cmds=map_lookup_and_delete_elem"
+inside "delegate_cmds=0x200000": -1, -1
+"delegate_cmds=0x400000": ok, ",delegate_cmds=map_freeze"
+inside "delegate_cmds=0x400000": -1, -1
+"delegate_cmds=0x800000": ok, ",delegate_cmds=btf_get_next_id"
+inside "delegate_cmds=0x800000": -1, -1
+"delegate_cmds=0x1000000": ok, ",delegate_cmds=map_lookup_batch"
+inside "delegate_cmds=0x1000000": -1, -1
+"delegate_cmds=0x2000000": ok, ",delegate_cmds=map_lookup_and_delete_batch"
+inside "delegate_cmds=0x2000000": -1, -1
+"delegate_cmds=0x4000000": ok, ",delegate_cmds=map_update_batch"
+inside "delegate_cmds=0x4000000": -1, -1
+"delegate_cmds=0x8000000": ok, ",delegate_cmds=map_delete_batch"
+inside "delegate_cmds=0x8000000": -1, -1
+"delegate_cmds=0x10000000": ok, ",delegate_cmds=link_create"
+inside "delegate_cmds=0x10000000": -1, -1
+"delegate_cmds=0x20000000": ok, ",delegate_cmds=link_update"
+inside "delegate_cmds=0x20000000": -1, -1
+"delegate_cmds=0x40000000": ok, ",delegate_cmds=link_get_fd_by_id"
+inside "delegate_cmds=0x40000000": -1, -1
+"delegate_cmds=0x80000000": ok, ",delegate_cmds=link_get_next_id"
+inside "delegate_cmds=0x80000000": -1, -1
+"delegate_cmds=0x100000000": ok, ",delegate_cmds=enable_stats"
+inside "delegate_cmds=0x100000000": -1, -1
+"delegate_cmds=0x200000000": ok, ",delegate_cmds=iter_create"
+inside "delegate_cmds=0x200000000": -1, -1
+"delegate_cmds=0x400000000": ok, ",delegate_cmds=link_detach"
+inside "delegate_cmds=0x400000000": -1, -1
+"delegate_cmds=0x800000000": ok, ",delegate_cmds=prog_bind_map"
+inside "delegate_cmds=0x800000000": -1, -1
+"delegate_cmds=0x1000000000": ok, ",delegate_cmds=token_create"
+inside "delegate_cmds=0x1000000000": -1, -1
+"delegate_cmds=0x2000000000": ok, ",delegate_cmds=prog_stream_read_by_fd"
+inside "delegate_cmds=0x2000000000": -1, -1
+"delegate_cmds=0x4000000000": ok, ",delegate_cmds=prog_assoc_struct_ops"
+inside "delegate_cmds=0x4000000000": -1, -1
+"delegate_cmds=0x8000000000": ok, ",delegate_cmds=prog_stream_open"
+inside "delegate_cmds=0x8000000000": -1, -1
+"delegate_cmds=0x10000000000": ok, ""
+inside "delegate_cmds=0x10000000000": -1, -1
+"delegate_cmds=0x20000000000": ok, ""
+inside "delegate_cmds=0x20000000000": -1, -1
+"delegate_cmds=0x40000000000": ok, ""
+inside "delegate_cmds=0x40000000000": -1, -1
+"delegate_cmds=0x80000000000": ok, ""
+inside "delegate_cmds=0x80000000000": -1, -1
+"delegate_cmds=0x100000000000": ok, ""
+inside "delegate_cmds=0x100000000000": -1, -1
+"delegate_cmds=0x200000000000": ok, ""
+inside "delegate_cmds=0x200000000000": -1, -1
+"delegate_cmds=0x400000000000": ok, ""
+inside "delegate_cmds=0x400000000000": -1, -1
+"delegate_cmds=0x800000000000": ok, ""
+inside "delegate_cmds=0x800000000000": -1, -1
+"delegate_cmds=0x1000000000000": ok, ""
+inside "delegate_cmds=0x1000000000000": -1, -1
+"delegate_cmds=0x2000000000000": ok, ""
+inside "delegate_cmds=0x2000000000000": -1, -1
+"delegate_cmds=0x4000000000000": ok, ""
+inside "delegate_cmds=0x4000000000000": -1, -1
+"delegate_cmds=0x8000000000000": ok, ""
+inside "delegate_cmds=0x8000000000000": -1, -1
+"delegate_cmds=0x10000000000000": ok, ""
+inside "delegate_cmds=0x10000000000000": -1, -1
+"delegate_cmds=0x20000000000000": ok, ""
+inside "delegate_cmds=0x20000000000000": -1, -1
+"delegate_cmds=0x40000000000000": ok, ""
+inside "delegate_cmds=0x40000000000000": -1, -1
+"delegate_cmds=0x80000000000000": ok, ""
+inside "delegate_cmds=0x80000000000000": -1, -1
+"delegate_cmds=0x100000000000000": ok, ""
+inside "delegate_cmds=0x100000000000000": -1, -1
+"delegate_cmds=0x200000000000000": ok, ""
+inside "delegate_cmds=0x200000000000000": -1, -1
+"delegate_cmds=0x400000000000000": ok, ""
+inside "delegate_cmds=0x400000000000000": -1, -1
+"delegate_cmds=0x800000000000000": ok, ""
+inside "delegate_cmds=0x800000000000000": -1, -1
+"delegate_cmds=0x1000000000000000": ok, ""
+inside "delegate_cmds=0x1000000000000000": -1, -1
+"delegate_cmds=0x2000000000000000": ok, ""
+inside "delegate_cmds=0x2000000000000000": -1, -1
+"delegate_cmds=0x4000000000000000": ok, ""
+inside "delegate_cmds=0x4000000000000000": -1, -1
+"delegate_cmds=0x8000000000000000": ok, ""
+inside "delegate_cmds=0x8000000000000000": -1, -1
+"delegate_cmds=0x3fffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update"
+inside "delegate_cmds=0x3fffffff": -1, -1
+"delegate_cmds=0x7fffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id"
+inside "delegate_cmds=0x7fffffff": -1, -1
+"delegate_cmds=0xffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id"
+inside "delegate_cmds=0xffffffff": -1, -1
+"delegate_cmds=0x1ffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats"
+inside "delegate_cmds=0x1ffffffff": -1, -1
+"delegate_cmds=0x3ffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create"
+inside "delegate_cmds=0x3ffffffff": -1, -1
+"delegate_cmds=0x7ffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:link_detach"
+inside "delegate_cmds=0x7ffffffff": -1, -1
+"delegate_cmds=0xfffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:link_detach:prog_bind_map"
+inside "delegate_cmds=0xfffffffff": -1, -1
+"delegate_cmds=0x1fffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:link_detach:prog_bind_map:token_create"
+inside "delegate_cmds=0x1fffffffff": -1, -1
+"delegate_cmds=0x3fffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:link_detach:prog_bind_map:token_create:prog_stream_read_by_fd"
+inside "delegate_cmds=0x3fffffffff": -1, -1
+"delegate_cmds=0x7fffffffff": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key:prog_load:obj_pin:obj_get:prog_attach:prog_detach:prog_test_run:prog_get_next_id:map_get_next_id:prog_get_fd_by_id:map_get_fd_by_id:obj_get_info_by_fd:prog_query:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_freeze:btf_get_next_id:map_lookup_batch:map_lookup_and_delete_batch:map_update_batch:map_delete_batch:link_create:link_update:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:link_detach:prog_bind_map:token_create:prog_stream_read_by_fd:prog_assoc_struct_ops"
+inside "delegate_cmds=0x7fffffffff": -1, -1
+"delegate_cmds=0xffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xffffffffff": -1, -1
+"delegate_cmds=0x1ffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1ffffffffff": -1, -1
+"delegate_cmds=0x3ffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3ffffffffff": -1, -1
+"delegate_cmds=0x7ffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7ffffffffff": -1, -1
+"delegate_cmds=0xfffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xfffffffffff": -1, -1
+"delegate_cmds=0x1fffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1fffffffffff": -1, -1
+"delegate_cmds=0x3fffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3fffffffffff": -1, -1
+"delegate_cmds=0x7fffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7fffffffffff": -1, -1
+"delegate_cmds=0xffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xffffffffffff": -1, -1
+"delegate_cmds=0x1ffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1ffffffffffff": -1, -1
+"delegate_cmds=0x3ffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3ffffffffffff": -1, -1
+"delegate_cmds=0x7ffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7ffffffffffff": -1, -1
+"delegate_cmds=0xfffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xfffffffffffff": -1, -1
+"delegate_cmds=0x1fffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1fffffffffffff": -1, -1
+"delegate_cmds=0x3fffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3fffffffffffff": -1, -1
+"delegate_cmds=0x7fffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7fffffffffffff": -1, -1
+"delegate_cmds=0xffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xffffffffffffff": -1, -1
+"delegate_cmds=0x1ffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1ffffffffffffff": -1, -1
+"delegate_cmds=0x3ffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3ffffffffffffff": -1, -1
+"delegate_cmds=0x7ffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7ffffffffffffff": -1, -1
+"delegate_cmds=0xfffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0xfffffffffffffff": -1, -1
+"delegate_cmds=0x1fffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x1fffffffffffffff": -1, -1
+"delegate_cmds=0x3fffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x3fffffffffffffff": -1, -1
+"delegate_cmds=0x7fffffffffffffff": ok, ",delegate_cmds=any"
+inside "delegate_cmds=0x7fffffffffffffff": -1, -1
+"delegate_cmds=0x4820c450300414": ok, ",delegate_cmds=map_update_elem:map_get_next_key:prog_test_run:task_fd_query:map_lookup_and_delete_elem:link_create:link_get_fd_by_id:link_detach:prog_assoc_struct_ops:prog_stream_open"
+inside "delegate_cmds=0x4820c450300414": -1, -1
+"delegate_cmds=0x8418400022302802": ok, ",delegate_cmds=map_lookup_elem:prog_get_next_id:prog_get_fd_by_id:task_fd_query:map_lookup_and_delete_elem:map_lookup_and_delete_batch:link_update"
+inside "delegate_cmds=0x8418400022302802": -1, -1
+"delegate_cmds=0x33d23a064a1e2010": ok, ",delegate_cmds=map_get_next_key:prog_get_fd_by_id:raw_tracepoint_open:btf_load:btf_get_fd_by_id:task_fd_query:map_lookup_and_delete_batch:map_delete_batch:link_get_fd_by_id:iter_create:link_detach"
+inside "delegate_cmds=0x33d23a064a1e2010": -1, -1
+"delegate_cmds=0x53c8c401310290f6": ok, ",delegate_cmds=map_lookup_elem:map_update_elem:map_get_next_key:prog_load:obj_pin:obj_get:map_get_next_id:obj_get_info_by_fd:raw_tracepoint_open:map_lookup_batch:link_create:link_update:enable_stats"
+inside "delegate_cmds=0x53c8c401310290f6": -1, -1
+"delegate_cmds=0x2042807288504361": ok, ",delegate_cmds=map_create:prog_load:obj_pin:prog_attach:prog_detach:map_get_fd_by_id:task_fd_query:map_freeze:map_delete_batch:link_get_next_id:iter_create:token_create:prog_stream_read_by_fd:prog_assoc_struct_ops"
+inside "delegate_cmds=0x2042807288504361": -1, -1
+"delegate_cmds=0x1082469300956228": ok, ",delegate_cmds=map_delete_elem:prog_load:prog_detach:prog_get_fd_by_id:map_get_fd_by_id:prog_query:btf_load:task_fd_query:btf_get_next_id:enable_stats:iter_create:token_create:prog_stream_open"
+inside "delegate_cmds=0x1082469300956228": -1, -1
+"delegate_cmds=0xcb03100402012000": ok, ",delegate_cmds=prog_get_fd_by_id:prog_query:map_lookup_and_delete_batch:link_detach"
+inside "delegate_cmds=0xcb03100402012000": -1, -1
+"delegate_cmds=0x8c0c90290a4b05e0": ok, ",delegate_cmds=prog_load:obj_pin:obj_get:prog_attach:prog_test_run:prog_query:raw_tracepoint_open:btf_get_fd_by_id:map_freeze:map_lookup_and_delete_batch:map_delete_batch:enable_stats:prog_bind_map:prog_stream_read_by_fd"
+inside "delegate_cmds=0x8c0c90290a4b05e0": -1, -1
+"delegate_cmds=0x410c480048530687": ok, ",delegate_cmds=map_create:map_lookup_elem:map_update_elem:obj_get:prog_detach:prog_test_run:prog_query:raw_tracepoint_open:task_fd_query:map_freeze:map_delete_batch:link_get_fd_by_id"
+inside "delegate_cmds=0x410c480048530687": -1, -1
+"delegate_cmds=0x805e900a4c901630": ok, ",delegate_cmds=map_get_next_key:prog_load:prog_detach:prog_test_run:map_get_next_id:task_fd_query:btf_get_next_id:map_update_batch:map_delete_batch:link_get_fd_by_id:iter_create:prog_bind_map"
+inside "delegate_cmds=0x805e900a4c901630": -1, -1
+"delegate_cmds=0x81041800003300d": ok, ",delegate_cmds=map_create:map_update_elem:map_delete_elem:map_get_next_id:prog_get_fd_by_id:prog_query:raw_tracepoint_open:prog_stream_open"
+inside "delegate_cmds=0x81041800003300d": -1, -1
+"delegate_cmds=0x482c43142018009d": ok, ",delegate_cmds=map_create:map_update_elem:map_delete_elem:map_get_next_key:obj_get:btf_get_fd_by_id:task_fd_query:link_update:link_detach:token_create"
+inside "delegate_cmds=0x482c43142018009d": -1, -1
+"delegate_cmds=0xe508161318098820": ok, ",delegate_cmds=prog_load:prog_get_next_id:obj_get_info_by_fd:prog_query:btf_get_fd_by_id:map_delete_batch:link_create:enable_stats:iter_create:token_create"
+inside "delegate_cmds=0xe508161318098820": -1, -1
+"delegate_cmds=0x2000013009101a": ok, ",delegate_cmds=map_lookup_elem:map_delete_elem:map_get_next_key:map_get_next_id:prog_query:btf_get_fd_by_id:link_create:link_update:enable_stats"
+inside "delegate_cmds=0x2000013009101a": -1, -1
+"delegate_cmds=0x621f52b9dc800005": ok, ",delegate_cmds=map_create:map_update_elem:btf_get_next_id:map_update_batch:map_delete_batch:link_create:link_get_fd_by_id:link_get_next_id:enable_stats:prog_bind_map:token_create:prog_stream_read_by_fd:prog_stream_open"
+inside "delegate_cmds=0x621f52b9dc800005": -1, -1
+"delegate_cmds=0x880108a08008828": ok, ",delegate_cmds=map_delete_elem:prog_load:prog_get_next_id:obj_get_info_by_fd:map_delete_batch:iter_create:prog_bind_map:prog_stream_open"
+inside "delegate_cmds=0x880108a08008828": -1, -1
+"delegate_cmds=0x4010450a60da94c0": ok, ",delegate_cmds=obj_pin:obj_get:prog_test_run:map_get_next_id:obj_get_info_by_fd:raw_tracepoint_open:btf_get_fd_by_id:task_fd_query:map_freeze:btf_get_next_id:link_update:link_get_fd_by_id:iter_create:prog_bind_map"
+inside "delegate_cmds=0x4010450a60da94c0": -1, -1
+"delegate_cmds=0x8a1450b2b5428401": ok, ",delegate_cmds=map_create:prog_test_run:obj_get_info_by_fd:raw_tracepoint_open:map_freeze:map_lookup_batch:map_update_batch:link_create:link_update:link_get_next_id:iter_create:token_create:prog_stream_read_by_fd:prog_stream_open"
+inside "delegate_cmds=0x8a1450b2b5428401": -1, -1
+"delegate_cmds=0x36040400a218070": ok, ",delegate_cmds=map_get_next_key:prog_load:obj_pin:obj_get_info_by_fd:prog_query:map_lookup_and_delete_elem:map_lookup_and_delete_batch:map_delete_batch:prog_assoc_struct_ops"
+inside "delegate_cmds=0x36040400a218070": -1, -1
+"delegate_cmds=0x2501003bd0001803": ok, ",delegate_cmds=map_create:map_lookup_elem:prog_get_next_id:map_get_next_id:link_create:link_get_fd_by_id:link_get_next_id:enable_stats:iter_create:prog_bind_map:token_create:prog_stream_read_by_fd"
+inside "delegate_cmds=0x2501003bd0001803": -1, -1
+"delegate_maps": -22 e bpf: Bad value for 'delegate_maps', -22
+"delegate_maps=": -22 e bpf: Bad value for 'delegate_maps', -22
+"delegate_maps=:": -22, -22
+"delegate_maps=any": ok, ",delegate_maps=any"
+inside "delegate_maps=any": -1, -1
+"delegate_maps=ANY": -22, -22
+"delegate_maps=any:": -22, -22
+"delegate_maps=:any": -22, -22
+"delegate_maps=any:1": ok, ",delegate_maps=any"
+inside "delegate_maps=any:1": -1, -1
+"delegate_maps=1:any": ok, ",delegate_maps=any"
+inside "delegate_maps=1:any": -1, -1
+"delegate_maps=0": ok, ""
+inside "delegate_maps=0": ok, -1
+"delegate_maps=0x0": ok, ""
+inside "delegate_maps=0x0": ok, -1
+"delegate_maps=0:0": ok, ""
+inside "delegate_maps=0:0": ok, -1
+"delegate_maps=010": ok, ",delegate_maps=prog_array"
+inside "delegate_maps=010": -1, -1
+"delegate_maps=8": ok, ",delegate_maps=prog_array"
+inside "delegate_maps=8": -1, -1
+"delegate_maps=-1": -22, -22
+"delegate_maps=+1": ok, ",delegate_maps=unspec"
+inside "delegate_maps=+1": -1, -1
+"delegate_maps=1 ": -22, -22
+"delegate_maps= 1": -22, -22
+"delegate_maps=1\n": ok, ",delegate_maps=unspec"
+inside "delegate_maps=1\n": -1, -1
+"delegate_maps=0x": -22, -22
+"delegate_maps=0x1g": -22, -22
+"delegate_maps=08": -22, -22
+"delegate_maps=1:2:4": ok, ",delegate_maps=unspec:hash:array"
+inside "delegate_maps=1:2:4": -1, -1
+"delegate_maps=1:": -22, -22
+"delegate_maps=:1": -22, -22
+"delegate_maps=1::2": -22, -22
+"delegate_maps=18446744073709551615": ok, ",delegate_maps=any"
+inside "delegate_maps=18446744073709551615": -1, -1
+"delegate_maps=18446744073709551616": -34, -34
+"delegate_maps=1:0x10000000000000000": -34, -34
+"delegate_maps=unspec": ok, ",delegate_maps=unspec"
+inside "delegate_maps=unspec": -1, -1
+"delegate_maps=Map_Create": -22, -22
+"delegate_maps=BPF_MAP_CREATE": -22, -22
+"delegate_maps=map_create:nothing": -22, -22
+"delegate_maps=nothing:map_create": -22, -22
+"delegate_maps=map_create:prog_load:0x2": -22, -22
+"delegate_maps=0x2:map_create": -22, -22
+"delegate_maps=prog_test_run": -22, -22
+"delegate_maps=prog_run": -22, -22
+"delegate_maps=common_attrs": -22, -22
+"delegate_maps=array": ok, ",delegate_maps=array"
+inside "delegate_maps=array": -1, -1
+"delegate_maps=ARRAY:hash": ok, ",delegate_maps=hash:array"
+inside "delegate_maps=ARRAY:hash": -1, -1
+"delegate_maps=MAP_TYPE_ARRAY": -22, -22
+"delegate_maps=bpf_map_type_array": -22, -22
+"delegate_maps=cgroup_storage": ok, ",delegate_maps=cgroup_storage_deprecated"
+inside "delegate_maps=cgroup_storage": -1, -1
+"delegate_maps=cgroup_storage_deprecated": ok, ",delegate_maps=cgroup_storage_deprecated"
+inside "delegate_maps=cgroup_storage_deprecated": -1, -1
+"delegate_maps=percpu_cgroup_storage_deprecated": ok, ",delegate_maps=percpu_cgroup_storage_deprecated"
+inside "delegate_maps=percpu_cgroup_storage_deprecated": -1, -1
+"delegate_maps=xdp": -22, -22
+"delegate_maps=prog_type_xdp": -22, -22
+"delegate_maps=sk_skb": -22, -22
+"delegate_maps=cgroup_inet_ingress": -22, -22
+"delegate_maps=trace_fsession_multi": -22, -22
+"delegate_maps=__max_bpf_cmd": -22, -22
+"delegate_maps=max_bpf_cmd": -22, -22
+"delegate_maps=0x1": ok, ",delegate_maps=unspec"
+inside "delegate_maps=0x1": -1, -1
+"delegate_maps=0x2": ok, ",delegate_maps=hash"
+inside "delegate_maps=0x2": -1, -1
+"delegate_maps=0x4": ok, ",delegate_maps=array"
+inside "delegate_maps=0x4": -1, -1
+"delegate_maps=0x8": ok, ",delegate_maps=prog_array"
+inside "delegate_maps=0x8": -1, -1
+"delegate_maps=0x10": ok, ",delegate_maps=perf_event_array"
+inside "delegate_maps=0x10": -1, -1
+"delegate_maps=0x20": ok, ",delegate_maps=percpu_hash"
+inside "delegate_maps=0x20": -1, -1
+"delegate_maps=0x40": ok, ",delegate_maps=percpu_array"
+inside "delegate_maps=0x40": -1, -1
+"delegate_maps=0x80": ok, ",delegate_maps=stack_trace"
+inside "delegate_maps=0x80": -1, -1
+"delegate_maps=0x100": ok, ",delegate_maps=cgroup_array"
+inside "delegate_maps=0x100": -1, -1
+"delegate_maps=0x200": ok, ",delegate_maps=lru_hash"
+inside "delegate_maps=0x200": -1, -1
+"delegate_maps=0x400": ok, ",delegate_maps=lru_percpu_hash"
+inside "delegate_maps=0x400": -1, -1
+"delegate_maps=0x800": ok, ",delegate_maps=lpm_trie"
+inside "delegate_maps=0x800": -1, -1
+"delegate_maps=0x1000": ok, ",delegate_maps=array_of_maps"
+inside "delegate_maps=0x1000": -1, -1
+"delegate_maps=0x2000": ok, ",delegate_maps=hash_of_maps"
+inside "delegate_maps=0x2000": -1, -1
+"delegate_maps=0x4000": ok, ",delegate_maps=devmap"
+inside "delegate_maps=0x4000": -1, -1
+"delegate_maps=0x8000": ok, ",delegate_maps=sockmap"
+inside "delegate_maps=0x8000": -1, -1
+"delegate_maps=0x10000": ok, ",delegate_maps=cpumap"
+inside "delegate_maps=0x10000": -1, -1
+"delegate_maps=0x20000": ok, ",delegate_maps=xskmap"
+inside "delegate_maps=0x20000": -1, -1
+"delegate_maps=0x40000": ok, ",delegate_maps=sockhash"
+inside "delegate_maps=0x40000": -1, -1
+"delegate_maps=0x80000": ok, ",delegate_maps=cgroup_storage_deprecated"
+inside "delegate_maps=0x80000": -1, -1
+"delegate_maps=0x100000": ok, ",delegate_maps=reuseport_sockarray"
+inside "delegate_maps=0x100000": -1, -1
+"delegate_maps=0x200000": ok, ",delegate_maps=percpu_cgroup_storage_deprecated"
+inside "delegate_maps=0x200000": -1, -1
+"delegate_maps=0x400000": ok, ",delegate_maps=queue"
+inside "delegate_maps=0x400000": -1, -1
+"delegate_maps=0x800000": ok, ",delegate_maps=stack"
+inside "delegate_maps=0x800000": -1, -1
+"delegate_maps=0x1000000": ok, ",delegate_maps=sk_storage"
+inside "delegate_maps=0x1000000": -1, -1
+"delegate_maps=0x2000000": ok, ",delegate_maps=devmap_hash"
+inside "delegate_maps=0x2000000": -1, -1
+"delegate_maps=0x4000000": ok, ",delegate_maps=struct_ops"
+inside "delegate_maps=0x4000000": -1, -1
+"delegate_maps=0x8000000": ok, ",delegate_maps=ringbuf"
+inside "delegate_maps=0x8000000": -1, -1
+"delegate_maps=0x10000000": ok, ",delegate_maps=inode_storage"
+inside "delegate_maps=0x10000000": -1, -1
+"delegate_maps=0x20000000": ok, ",delegate_maps=task_storage"
+inside "delegate_maps=0x20000000": -1, -1
+"delegate_maps=0x40000000": ok, ",delegate_maps=bloom_filter"
+inside "delegate_maps=0x40000000": -1, -1
+"delegate_maps=0x80000000": ok, ",delegate_maps=user_ringbuf"
+inside "delegate_maps=0x80000000": -1, -1
+"delegate_maps=0x100000000": ok, ",delegate_maps=cgrp_storage"
+inside "delegate_maps=0x100000000": -1, -1
+"delegate_maps=0x200000000": ok, ",delegate_maps=arena"
+inside "delegate_maps=0x200000000": -1, -1
+"delegate_maps=0x400000000": ok, ",delegate_maps=insn_array"
+inside "delegate_maps=0x400000000": -1, -1
+"delegate_maps=0x800000000": ok, ",delegate_maps=rhash"
+inside "delegate_maps=0x800000000": -1, -1
+"delegate_maps=0x1000000000": ok, ""
+inside "delegate_maps=0x1000000000": -1, -1
+"delegate_maps=0x2000000000": ok, ""
+inside "delegate_maps=0x2000000000": -1, -1
+"delegate_maps=0x4000000000": ok, ""
+inside "delegate_maps=0x4000000000": -1, -1
+"delegate_maps=0x8000000000": ok, ""
+inside "delegate_maps=0x8000000000": -1, -1
+"delegate_maps=0x10000000000": ok, ""
+inside "delegate_maps=0x10000000000": -1, -1
+"delegate_maps=0x20000000000": ok, ""
+inside "delegate_maps=0x20000000000": -1, -1
+"delegate_maps=0x40000000000": ok, ""
+inside "delegate_maps=0x40000000000": -1, -1
+"delegate_maps=0x80000000000": ok, ""
+inside "delegate_maps=0x80000000000": -1, -1
+"delegate_maps=0x100000000000": ok, ""
+inside "delegate_maps=0x100000000000": -1, -1
+"delegate_maps=0x200000000000": ok, ""
+inside "delegate_maps=0x200000000000": -1, -1
+"delegate_maps=0x400000000000": ok, ""
+inside "delegate_maps=0x400000000000": -1, -1
+"delegate_maps=0x800000000000": ok, ""
+inside "delegate_maps=0x800000000000": -1, -1
+"delegate_maps=0x1000000000000": ok, ""
+inside "delegate_maps=0x1000000000000": -1, -1
+"delegate_maps=0x2000000000000": ok, ""
+inside "delegate_maps=0x2000000000000": -1, -1
+"delegate_maps=0x4000000000000": ok, ""
+inside "delegate_maps=0x4000000000000": -1, -1
+"delegate_maps=0x8000000000000": ok, ""
+inside "delegate_maps=0x8000000000000": -1, -1
+"delegate_maps=0x10000000000000": ok, ""
+inside "delegate_maps=0x10000000000000": -1, -1
+"delegate_maps=0x20000000000000": ok, ""
+inside "delegate_maps=0x20000000000000": -1, -1
+"delegate_maps=0x40000000000000": ok, ""
+inside "delegate_maps=0x40000000000000": -1, -1
+"delegate_maps=0x80000000000000": ok, ""
+inside "delegate_maps=0x80000000000000": -1, -1
+"delegate_maps=0x100000000000000": ok, ""
+inside "delegate_maps=0x100000000000000": -1, -1
+"delegate_maps=0x200000000000000": ok, ""
+inside "delegate_maps=0x200000000000000": -1, -1
+"delegate_maps=0x400000000000000": ok, ""
+inside "delegate_maps=0x400000000000000": -1, -1
+"delegate_maps=0x800000000000000": ok, ""
+inside "delegate_maps=0x800000000000000": -1, -1
+"delegate_maps=0x1000000000000000": ok, ""
+inside "delegate_maps=0x1000000000000000": -1, -1
+"delegate_maps=0x2000000000000000": ok, ""
+inside "delegate_maps=0x2000000000000000": -1, -1
+"delegate_maps=0x4000000000000000": ok, ""
+inside "delegate_maps=0x4000000000000000": -1, -1
+"delegate_maps=0x8000000000000000": ok, ""
+inside "delegate_maps=0x8000000000000000": -1, -1
+"delegate_maps=0x3fffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage"
+inside "delegate_maps=0x3fffffff": -1, -1
+"delegate_maps=0x7fffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage:bloom_filter"
+inside "delegate_maps=0x7fffffff": -1, -1
+"delegate_maps=0xffffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage:bloom_filter:user_ringbuf"
+inside "delegate_maps=0xffffffff": -1, -1
+"delegate_maps=0x1ffffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage:bloom_filter:user_ringbuf:cgrp_storage"
+inside "delegate_maps=0x1ffffffff": -1, -1
+"delegate_maps=0x3ffffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage:bloom_filter:user_ringbuf:cgrp_storage:arena"
+inside "delegate_maps=0x3ffffffff": -1, -1
+"delegate_maps=0x7ffffffff": ok, ",delegate_maps=unspec:hash:array:prog_array:perf_event_array:percpu_hash:percpu_array:stack_trace:cgroup_array:lru_hash:lru_percpu_hash:lpm_trie:array_of_maps:hash_of_maps:devmap:sockmap:cpumap:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:percpu_cgroup_storage_deprecated:queue:stack:sk_storage:devmap_hash:struct_ops:ringbuf:inode_storage:task_storage:bloom_filter:user_ringbuf:cgrp_storage:arena:insn_array"
+inside "delegate_maps=0x7ffffffff": -1, -1
+"delegate_maps=0xfffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xfffffffff": -1, -1
+"delegate_maps=0x1fffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1fffffffff": -1, -1
+"delegate_maps=0x3fffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3fffffffff": -1, -1
+"delegate_maps=0x7fffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7fffffffff": -1, -1
+"delegate_maps=0xffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xffffffffff": -1, -1
+"delegate_maps=0x1ffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1ffffffffff": -1, -1
+"delegate_maps=0x3ffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3ffffffffff": -1, -1
+"delegate_maps=0x7ffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7ffffffffff": -1, -1
+"delegate_maps=0xfffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xfffffffffff": -1, -1
+"delegate_maps=0x1fffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1fffffffffff": -1, -1
+"delegate_maps=0x3fffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3fffffffffff": -1, -1
+"delegate_maps=0x7fffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7fffffffffff": -1, -1
+"delegate_maps=0xffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xffffffffffff": -1, -1
+"delegate_maps=0x1ffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1ffffffffffff": -1, -1
+"delegate_maps=0x3ffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3ffffffffffff": -1, -1
+"delegate_maps=0x7ffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7ffffffffffff": -1, -1
+"delegate_maps=0xfffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xfffffffffffff": -1, -1
+"delegate_maps=0x1fffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1fffffffffffff": -1, -1
+"delegate_maps=0x3fffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3fffffffffffff": -1, -1
+"delegate_maps=0x7fffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7fffffffffffff": -1, -1
+"delegate_maps=0xffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xffffffffffffff": -1, -1
+"delegate_maps=0x1ffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1ffffffffffffff": -1, -1
+"delegate_maps=0x3ffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3ffffffffffffff": -1, -1
+"delegate_maps=0x7ffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7ffffffffffffff": -1, -1
+"delegate_maps=0xfffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0xfffffffffffffff": -1, -1
+"delegate_maps=0x1fffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x1fffffffffffffff": -1, -1
+"delegate_maps=0x3fffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x3fffffffffffffff": -1, -1
+"delegate_maps=0x7fffffffffffffff": ok, ",delegate_maps=any"
+inside "delegate_maps=0x7fffffffffffffff": -1, -1
+"delegate_maps=0x4820c450300414": ok, ",delegate_maps=array:perf_event_array:lru_percpu_hash:reuseport_sockarray:percpu_cgroup_storage_deprecated:inode_storage:bloom_filter:insn_array"
+inside "delegate_maps=0x4820c450300414": -1, -1
+"delegate_maps=0x8418400022302802": ok, ",delegate_maps=hash:lpm_trie:hash_of_maps:reuseport_sockarray:percpu_cgroup_storage_deprecated:devmap_hash:task_storage"
+inside "delegate_maps=0x8418400022302802": -1, -1
+"delegate_maps=0x33d23a064a1e2010": ok, ",delegate_maps=perf_event_array:hash_of_maps:xskmap:sockhash:cgroup_storage_deprecated:reuseport_sockarray:devmap_hash:ringbuf:bloom_filter:arena:insn_array"
+inside "delegate_maps=0x33d23a064a1e2010": -1, -1
+"delegate_maps=0x53c8c401310290f6": ok, ",delegate_maps=hash:array:perf_event_array:percpu_hash:percpu_array:stack_trace:array_of_maps:sockmap:xskmap:sk_storage:inode_storage:task_storage:cgrp_storage"
+inside "delegate_maps=0x53c8c401310290f6": -1, -1
+"delegate_maps=0x2042807288504361": ok, ",delegate_maps=unspec:percpu_hash:percpu_array:cgroup_array:lru_hash:devmap:reuseport_sockarray:queue:ringbuf:user_ringbuf:arena"
+inside "delegate_maps=0x2042807288504361": -1, -1
+"delegate_maps=0x1082469300956228": ok, ",delegate_maps=prog_array:percpu_hash:lru_hash:hash_of_maps:devmap:cpumap:sockhash:reuseport_sockarray:stack:cgrp_storage:arena"
+inside "delegate_maps=0x1082469300956228": -1, -1
+"delegate_maps=0xcb03100402012000": ok, ",delegate_maps=hash_of_maps:cpumap:devmap_hash:insn_array"
+inside "delegate_maps=0xcb03100402012000": -1, -1
+"delegate_maps=0x8c0c90290a4b05e0": ok, ",delegate_maps=percpu_hash:percpu_array:stack_trace:cgroup_array:lru_percpu_hash:cpumap:xskmap:cgroup_storage_deprecated:queue:devmap_hash:ringbuf:cgrp_storage:rhash"
+inside "delegate_maps=0x8c0c90290a4b05e0": -1, -1
+"delegate_maps=0x410c480048530687": ok, ",delegate_maps=unspec:hash:array:stack_trace:lru_hash:lru_percpu_hash:cpumap:xskmap:reuseport_sockarray:queue:ringbuf:bloom_filter"
+inside "delegate_maps=0x410c480048530687": -1, -1
+"delegate_maps=0x805e900a4c901630": ok, ",delegate_maps=perf_event_array:percpu_hash:lru_hash:lru_percpu_hash:array_of_maps:reuseport_sockarray:stack:struct_ops:ringbuf:bloom_filter:arena:rhash"
+inside "delegate_maps=0x805e900a4c901630": -1, -1
+"delegate_maps=0x81041800003300d": ok, ",delegate_maps=unspec:array:prog_array:array_of_maps:hash_of_maps:cpumap:xskmap"
+inside "delegate_maps=0x81041800003300d": -1, -1
+"delegate_maps=0x482c43142018009d": ok, ",delegate_maps=unspec:array:prog_array:perf_event_array:stack_trace:cgroup_storage_deprecated:reuseport_sockarray:task_storage:insn_array"
+inside "delegate_maps=0x482c43142018009d": -1, -1
+"delegate_maps=0xe508161318098820": ok, ",delegate_maps=percpu_hash:lpm_trie:sockmap:cpumap:cgroup_storage_deprecated:ringbuf:inode_storage:cgrp_storage:arena"
+inside "delegate_maps=0xe508161318098820": -1, -1
+"delegate_maps=0x2000013009101a": ok, ",delegate_maps=hash:prog_array:perf_event_array:array_of_maps:cpumap:cgroup_storage_deprecated:inode_storage:task_storage:cgrp_storage"
+inside "delegate_maps=0x2000013009101a": -1, -1
+"delegate_maps=0x621f52b9dc800005": ok, ",delegate_maps=unspec:array:stack:struct_ops:ringbuf:inode_storage:bloom_filter:user_ringbuf:cgrp_storage:rhash"
+inside "delegate_maps=0x621f52b9dc800005": -1, -1
+"delegate_maps=0x880108a08008828": ok, ",delegate_maps=prog_array:percpu_hash:lpm_trie:sockmap:ringbuf:arena:rhash"
+inside "delegate_maps=0x880108a08008828": -1, -1
+"delegate_maps=0x4010450a60da94c0": ok, ",delegate_maps=percpu_array:stack_trace:lru_percpu_hash:array_of_maps:sockmap:xskmap:cgroup_storage_deprecated:reuseport_sockarray:queue:stack:task_storage:bloom_filter:arena:rhash"
+inside "delegate_maps=0x4010450a60da94c0": -1, -1
+"delegate_maps=0x8a1450b2b5428401": ok, ",delegate_maps=unspec:lru_percpu_hash:sockmap:xskmap:queue:sk_storage:struct_ops:inode_storage:task_storage:user_ringbuf:arena"
+inside "delegate_maps=0x8a1450b2b5428401": -1, -1
+"delegate_maps=0x36040400a218070": ok, ",delegate_maps=perf_event_array:percpu_hash:percpu_array:sockmap:cpumap:percpu_cgroup_storage_deprecated:devmap_hash:ringbuf"
+inside "delegate_maps=0x36040400a218070": -1, -1
+"delegate_maps=0x2501003bd0001803": ok, ",delegate_maps=unspec:hash:lpm_trie:array_of_maps:inode_storage:bloom_filter:user_ringbuf:cgrp_storage:arena:rhash"
+inside "delegate_maps=0x2501003bd0001803": -1, -1
+"delegate_progs": -22 e bpf: Bad value for 'delegate_progs', -22
+"delegate_progs=": -22 e bpf: Bad value for 'delegate_progs', -22
+"delegate_progs=:": -22, -22
+"delegate_progs=any": ok, ",delegate_progs=any"
+inside "delegate_progs=any": -1, -1
+"delegate_progs=ANY": -22, -22
+"delegate_progs=any:": -22, -22
+"delegate_progs=:any": -22, -22
+"delegate_progs=any:1": ok, ",delegate_progs=any"
+inside "delegate_progs=any:1": -1, -1
+"delegate_progs=1:any": ok, ",delegate_progs=any"
+inside "delegate_progs=1:any": -1, -1
+"delegate_progs=0": ok, ""
+inside "delegate_progs=0": ok, -1
+"delegate_progs=0x0": ok, ""
+inside "delegate_progs=0x0": ok, -1
+"delegate_progs=0:0": ok, ""
+inside "delegate_progs=0:0": ok, -1
+"delegate_progs=010": ok, ",delegate_progs=sched_cls"
+inside "delegate_progs=010": -1, -1
+"delegate_progs=8": ok, ",delegate_progs=sched_cls"
+inside "delegate_progs=8": -1, -1
+"delegate_progs=-1": -22, -22
+"delegate_progs=+1": ok, ",delegate_progs=unspec"
+inside "delegate_progs=+1": -1, -1
+"delegate_progs=1 ": -22, -22
+"delegate_progs= 1": -22, -22
+"delegate_progs=1\n": ok, ",delegate_progs=unspec"
+inside "delegate_progs=1\n": -1, -1
+"delegate_progs=0x": -22, -22
+"delegate_progs=0x1g": -22, -22
+"delegate_progs=08": -22, -22
+"delegate_progs=1:2:4": ok, ",delegate_progs=unspec:socket_filter:kprobe"
+inside "delegate_progs=1:2:4": -1, -1
+"delegate_progs=1:": -22, -22
+"delegate_progs=:1": -22, -22
+"delegate_progs=1::2": -22, -22
+"delegate_progs=18446744073709551615": ok, ",delegate_progs=any"
+inside "delegate_progs=18446744073709551615": -1, -1
+"delegate_progs=18446744073709551616": -34, -34
+"delegate_progs=1:0x10000000000000000": -34, -34
+"delegate_progs=unspec": ok, ",delegate_progs=unspec"
+inside "delegate_progs=unspec": -1, -1
+"delegate_progs=Map_Create": -22, -22
+"delegate_progs=BPF_MAP_CREATE": -22, -22
+"delegate_progs=map_create:nothing": -22, -22
+"delegate_progs=nothing:map_create": -22, -22
+"delegate_progs=map_create:prog_load:0x2": -22, -22
+"delegate_progs=0x2:map_create": -22, -22
+"delegate_progs=prog_test_run": -22, -22
+"delegate_progs=prog_run": -22, -22
+"delegate_progs=common_attrs": -22, -22
+"delegate_progs=array": -22, -22
+"delegate_progs=ARRAY:hash": -22, -22
+"delegate_progs=MAP_TYPE_ARRAY": -22, -22
+"delegate_progs=bpf_map_type_array": -22, -22
+"delegate_progs=cgroup_storage": -22, -22
+"delegate_progs=cgroup_storage_deprecated": -22, -22
+"delegate_progs=percpu_cgroup_storage_deprecated": -22, -22
+"delegate_progs=xdp": ok, ",delegate_progs=xdp"
+inside "delegate_progs=xdp": -1, -1
+"delegate_progs=prog_type_xdp": -22, -22
+"delegate_progs=sk_skb": ok, ",delegate_progs=sk_skb"
+inside "delegate_progs=sk_skb": -1, -1
+"delegate_progs=cgroup_inet_ingress": -22, -22
+"delegate_progs=trace_fsession_multi": -22, -22
+"delegate_progs=__max_bpf_cmd": -22, -22
+"delegate_progs=max_bpf_cmd": -22, -22
+"delegate_progs=0x1": ok, ",delegate_progs=unspec"
+inside "delegate_progs=0x1": -1, -1
+"delegate_progs=0x2": ok, ",delegate_progs=socket_filter"
+inside "delegate_progs=0x2": -1, -1
+"delegate_progs=0x4": ok, ",delegate_progs=kprobe"
+inside "delegate_progs=0x4": -1, -1
+"delegate_progs=0x8": ok, ",delegate_progs=sched_cls"
+inside "delegate_progs=0x8": -1, -1
+"delegate_progs=0x10": ok, ",delegate_progs=sched_act"
+inside "delegate_progs=0x10": -1, -1
+"delegate_progs=0x20": ok, ",delegate_progs=tracepoint"
+inside "delegate_progs=0x20": -1, -1
+"delegate_progs=0x40": ok, ",delegate_progs=xdp"
+inside "delegate_progs=0x40": -1, -1
+"delegate_progs=0x80": ok, ",delegate_progs=perf_event"
+inside "delegate_progs=0x80": -1, -1
+"delegate_progs=0x100": ok, ",delegate_progs=cgroup_skb"
+inside "delegate_progs=0x100": -1, -1
+"delegate_progs=0x200": ok, ",delegate_progs=cgroup_sock"
+inside "delegate_progs=0x200": -1, -1
+"delegate_progs=0x400": ok, ",delegate_progs=lwt_in"
+inside "delegate_progs=0x400": -1, -1
+"delegate_progs=0x800": ok, ",delegate_progs=lwt_out"
+inside "delegate_progs=0x800": -1, -1
+"delegate_progs=0x1000": ok, ",delegate_progs=lwt_xmit"
+inside "delegate_progs=0x1000": -1, -1
+"delegate_progs=0x2000": ok, ",delegate_progs=sock_ops"
+inside "delegate_progs=0x2000": -1, -1
+"delegate_progs=0x4000": ok, ",delegate_progs=sk_skb"
+inside "delegate_progs=0x4000": -1, -1
+"delegate_progs=0x8000": ok, ",delegate_progs=cgroup_device"
+inside "delegate_progs=0x8000": -1, -1
+"delegate_progs=0x10000": ok, ",delegate_progs=sk_msg"
+inside "delegate_progs=0x10000": -1, -1
+"delegate_progs=0x20000": ok, ",delegate_progs=raw_tracepoint"
+inside "delegate_progs=0x20000": -1, -1
+"delegate_progs=0x40000": ok, ",delegate_progs=cgroup_sock_addr"
+inside "delegate_progs=0x40000": -1, -1
+"delegate_progs=0x80000": ok, ",delegate_progs=lwt_seg6local"
+inside "delegate_progs=0x80000": -1, -1
+"delegate_progs=0x100000": ok, ",delegate_progs=lirc_mode2"
+inside "delegate_progs=0x100000": -1, -1
+"delegate_progs=0x200000": ok, ",delegate_progs=sk_reuseport"
+inside "delegate_progs=0x200000": -1, -1
+"delegate_progs=0x400000": ok, ",delegate_progs=flow_dissector"
+inside "delegate_progs=0x400000": -1, -1
+"delegate_progs=0x800000": ok, ",delegate_progs=cgroup_sysctl"
+inside "delegate_progs=0x800000": -1, -1
+"delegate_progs=0x1000000": ok, ",delegate_progs=raw_tracepoint_writable"
+inside "delegate_progs=0x1000000": -1, -1
+"delegate_progs=0x2000000": ok, ",delegate_progs=cgroup_sockopt"
+inside "delegate_progs=0x2000000": -1, -1
+"delegate_progs=0x4000000": ok, ",delegate_progs=tracing"
+inside "delegate_progs=0x4000000": -1, -1
+"delegate_progs=0x8000000": ok, ",delegate_progs=struct_ops"
+inside "delegate_progs=0x8000000": -1, -1
+"delegate_progs=0x10000000": ok, ",delegate_progs=ext"
+inside "delegate_progs=0x10000000": -1, -1
+"delegate_progs=0x20000000": ok, ",delegate_progs=lsm"
+inside "delegate_progs=0x20000000": -1, -1
+"delegate_progs=0x40000000": ok, ",delegate_progs=sk_lookup"
+inside "delegate_progs=0x40000000": -1, -1
+"delegate_progs=0x80000000": ok, ",delegate_progs=syscall"
+inside "delegate_progs=0x80000000": -1, -1
+"delegate_progs=0x100000000": ok, ",delegate_progs=netfilter"
+inside "delegate_progs=0x100000000": -1, -1
+"delegate_progs=0x200000000": ok, ""
+inside "delegate_progs=0x200000000": -1, -1
+"delegate_progs=0x400000000": ok, ""
+inside "delegate_progs=0x400000000": -1, -1
+"delegate_progs=0x800000000": ok, ""
+inside "delegate_progs=0x800000000": -1, -1
+"delegate_progs=0x1000000000": ok, ""
+inside "delegate_progs=0x1000000000": -1, -1
+"delegate_progs=0x2000000000": ok, ""
+inside "delegate_progs=0x2000000000": -1, -1
+"delegate_progs=0x4000000000": ok, ""
+inside "delegate_progs=0x4000000000": -1, -1
+"delegate_progs=0x8000000000": ok, ""
+inside "delegate_progs=0x8000000000": -1, -1
+"delegate_progs=0x10000000000": ok, ""
+inside "delegate_progs=0x10000000000": -1, -1
+"delegate_progs=0x20000000000": ok, ""
+inside "delegate_progs=0x20000000000": -1, -1
+"delegate_progs=0x40000000000": ok, ""
+inside "delegate_progs=0x40000000000": -1, -1
+"delegate_progs=0x80000000000": ok, ""
+inside "delegate_progs=0x80000000000": -1, -1
+"delegate_progs=0x100000000000": ok, ""
+inside "delegate_progs=0x100000000000": -1, -1
+"delegate_progs=0x200000000000": ok, ""
+inside "delegate_progs=0x200000000000": -1, -1
+"delegate_progs=0x400000000000": ok, ""
+inside "delegate_progs=0x400000000000": -1, -1
+"delegate_progs=0x800000000000": ok, ""
+inside "delegate_progs=0x800000000000": -1, -1
+"delegate_progs=0x1000000000000": ok, ""
+inside "delegate_progs=0x1000000000000": -1, -1
+"delegate_progs=0x2000000000000": ok, ""
+inside "delegate_progs=0x2000000000000": -1, -1
+"delegate_progs=0x4000000000000": ok, ""
+inside "delegate_progs=0x4000000000000": -1, -1
+"delegate_progs=0x8000000000000": ok, ""
+inside "delegate_progs=0x8000000000000": -1, -1
+"delegate_progs=0x10000000000000": ok, ""
+inside "delegate_progs=0x10000000000000": -1, -1
+"delegate_progs=0x20000000000000": ok, ""
+inside "delegate_progs=0x20000000000000": -1, -1
+"delegate_progs=0x40000000000000": ok, ""
+inside "delegate_progs=0x40000000000000": -1, -1
+"delegate_progs=0x80000000000000": ok, ""
+inside "delegate_progs=0x80000000000000": -1, -1
+"delegate_progs=0x100000000000000": ok, ""
+inside "delegate_progs=0x100000000000000": -1, -1
+"delegate_progs=0x200000000000000": ok, ""
+inside "delegate_progs=0x200000000000000": -1, -1
+"delegate_progs=0x400000000000000": ok, ""
+inside "delegate_progs=0x400000000000000": -1, -1
+"delegate_progs=0x800000000000000": ok, ""
+inside "delegate_progs=0x800000000000000": -1, -1
+"delegate_progs=0x1000000000000000": ok, ""
+inside "delegate_progs=0x1000000000000000": -1, -1
+"delegate_progs=0x2000000000000000": ok, ""
+inside "delegate_progs=0x2000000000000000": -1, -1
+"delegate_progs=0x4000000000000000": ok, ""
+inside "delegate_progs=0x4000000000000000": -1, -1
+"delegate_progs=0x8000000000000000": ok, ""
+inside "delegate_progs=0x8000000000000000": -1, -1
+"delegate_progs=0x3fffffff": ok, ",delegate_progs=unspec:socket_filter:kprobe:sched_cls:sched_act:tracepoint:xdp:perf_event:cgroup_skb:cgroup_sock:lwt_in:lwt_out:lwt_xmit:sock_ops:sk_skb:cgroup_device:sk_msg:raw_tracepoint:cgroup_sock_addr:lwt_seg6local:lirc_mode2:sk_reuseport:flow_dissector:cgroup_sysctl:raw_tracepoint_writable:cgroup_sockopt:tracing:struct_ops:ext:lsm"
+inside "delegate_progs=0x3fffffff": -1, -1
+"delegate_progs=0x7fffffff": ok, ",delegate_progs=unspec:socket_filter:kprobe:sched_cls:sched_act:tracepoint:xdp:perf_event:cgroup_skb:cgroup_sock:lwt_in:lwt_out:lwt_xmit:sock_ops:sk_skb:cgroup_device:sk_msg:raw_tracepoint:cgroup_sock_addr:lwt_seg6local:lirc_mode2:sk_reuseport:flow_dissector:cgroup_sysctl:raw_tracepoint_writable:cgroup_sockopt:tracing:struct_ops:ext:lsm:sk_lookup"
+inside "delegate_progs=0x7fffffff": -1, -1
+"delegate_progs=0xffffffff": ok, ",delegate_progs=unspec:socket_filter:kprobe:sched_cls:sched_act:tracepoint:xdp:perf_event:cgroup_skb:cgroup_sock:lwt_in:lwt_out:lwt_xmit:sock_ops:sk_skb:cgroup_device:sk_msg:raw_tracepoint:cgroup_sock_addr:lwt_seg6local:lirc_mode2:sk_reuseport:flow_dissector:cgroup_sysctl:raw_tracepoint_writable:cgroup_sockopt:tracing:struct_ops:ext:lsm:sk_lookup:syscall"
+inside "delegate_progs=0xffffffff": -1, -1
+"delegate_progs=0x1ffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1ffffffff": -1, -1
+"delegate_progs=0x3ffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3ffffffff": -1, -1
+"delegate_progs=0x7ffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7ffffffff": -1, -1
+"delegate_progs=0xfffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xfffffffff": -1, -1
+"delegate_progs=0x1fffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1fffffffff": -1, -1
+"delegate_progs=0x3fffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3fffffffff": -1, -1
+"delegate_progs=0x7fffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7fffffffff": -1, -1
+"delegate_progs=0xffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xffffffffff": -1, -1
+"delegate_progs=0x1ffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1ffffffffff": -1, -1
+"delegate_progs=0x3ffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3ffffffffff": -1, -1
+"delegate_progs=0x7ffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7ffffffffff": -1, -1
+"delegate_progs=0xfffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xfffffffffff": -1, -1
+"delegate_progs=0x1fffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1fffffffffff": -1, -1
+"delegate_progs=0x3fffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3fffffffffff": -1, -1
+"delegate_progs=0x7fffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7fffffffffff": -1, -1
+"delegate_progs=0xffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xffffffffffff": -1, -1
+"delegate_progs=0x1ffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1ffffffffffff": -1, -1
+"delegate_progs=0x3ffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3ffffffffffff": -1, -1
+"delegate_progs=0x7ffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7ffffffffffff": -1, -1
+"delegate_progs=0xfffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xfffffffffffff": -1, -1
+"delegate_progs=0x1fffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1fffffffffffff": -1, -1
+"delegate_progs=0x3fffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3fffffffffffff": -1, -1
+"delegate_progs=0x7fffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7fffffffffffff": -1, -1
+"delegate_progs=0xffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xffffffffffffff": -1, -1
+"delegate_progs=0x1ffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1ffffffffffffff": -1, -1
+"delegate_progs=0x3ffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3ffffffffffffff": -1, -1
+"delegate_progs=0x7ffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7ffffffffffffff": -1, -1
+"delegate_progs=0xfffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0xfffffffffffffff": -1, -1
+"delegate_progs=0x1fffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x1fffffffffffffff": -1, -1
+"delegate_progs=0x3fffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x3fffffffffffffff": -1, -1
+"delegate_progs=0x7fffffffffffffff": ok, ",delegate_progs=any"
+inside "delegate_progs=0x7fffffffffffffff": -1, -1
+"delegate_progs=0x4820c450300414": ok, ",delegate_progs=kprobe:sched_act:lwt_in:lirc_mode2:sk_reuseport:ext:sk_lookup"
+inside "delegate_progs=0x4820c450300414": -1, -1
+"delegate_progs=0x8418400022302802": ok, ",delegate_progs=socket_filter:lwt_out:sock_ops:lirc_mode2:sk_reuseport:cgroup_sockopt:lsm"
+inside "delegate_progs=0x8418400022302802": -1, -1
+"delegate_progs=0x33d23a064a1e2010": ok, ",delegate_progs=sched_act:sock_ops:raw_tracepoint:cgroup_sock_addr:lwt_seg6local:lirc_mode2:cgroup_sockopt:struct_ops:sk_lookup"
+inside "delegate_progs=0x33d23a064a1e2010": -1, -1
+"delegate_progs=0x53c8c401310290f6": ok, ",delegate_progs=socket_filter:kprobe:sched_act:tracepoint:xdp:perf_event:lwt_xmit:cgroup_device:raw_tracepoint:raw_tracepoint_writable:ext:lsm:netfilter"
+inside "delegate_progs=0x53c8c401310290f6": -1, -1
+"delegate_progs=0x2042807288504361": ok, ",delegate_progs=unspec:tracepoint:xdp:cgroup_skb:cgroup_sock:sk_skb:lirc_mode2:flow_dissector:struct_ops:syscall"
+inside "delegate_progs=0x2042807288504361": -1, -1
+"delegate_progs=0x1082469300956228": ok, ",delegate_progs=sched_cls:tracepoint:cgroup_sock:sock_ops:sk_skb:sk_msg:cgroup_sock_addr:lirc_mode2:cgroup_sysctl:netfilter"
+inside "delegate_progs=0x1082469300956228": -1, -1
+"delegate_progs=0xcb03100402012000": ok, ",delegate_progs=sock_ops:sk_msg:cgroup_sockopt"
+inside "delegate_progs=0xcb03100402012000": -1, -1
+"delegate_progs=0x8c0c90290a4b05e0": ok, ",delegate_progs=tracepoint:xdp:perf_event:cgroup_skb:lwt_in:sk_msg:raw_tracepoint:lwt_seg6local:flow_dissector:cgroup_sockopt:struct_ops:netfilter"
+inside "delegate_progs=0x8c0c90290a4b05e0": -1, -1
+"delegate_progs=0x410c480048530687": ok, ",delegate_progs=unspec:socket_filter:kprobe:perf_event:cgroup_sock:lwt_in:sk_msg:raw_tracepoint:lirc_mode2:flow_dissector:struct_ops:sk_lookup"
+inside "delegate_progs=0x410c480048530687": -1, -1
+"delegate_progs=0x805e900a4c901630": ok, ",delegate_progs=sched_act:tracepoint:cgroup_sock:lwt_in:lwt_xmit:lirc_mode2:cgroup_sysctl:tracing:struct_ops:sk_lookup"
+inside "delegate_progs=0x805e900a4c901630": -1, -1
+"delegate_progs=0x81041800003300d": ok, ",delegate_progs=unspec:kprobe:sched_cls:lwt_xmit:sock_ops:sk_msg:raw_tracepoint"
+inside "delegate_progs=0x81041800003300d": -1, -1
+"delegate_progs=0x482c43142018009d": ok, ",delegate_progs=unspec:kprobe:sched_cls:sched_act:perf_event:lwt_seg6local:lirc_mode2:lsm"
+inside "delegate_progs=0x482c43142018009d": -1, -1
+"delegate_progs=0xe508161318098820": ok, ",delegate_progs=tracepoint:lwt_out:cgroup_device:sk_msg:lwt_seg6local:struct_ops:ext:netfilter"
+inside "delegate_progs=0xe508161318098820": -1, -1
+"delegate_progs=0x2000013009101a": ok, ",delegate_progs=socket_filter:sched_cls:sched_act:lwt_xmit:sk_msg:lwt_seg6local:ext:lsm:netfilter"
+inside "delegate_progs=0x2000013009101a": -1, -1
+"delegate_progs=0x621f52b9dc800005": ok, ",delegate_progs=unspec:kprobe:cgroup_sysctl:tracing:struct_ops:ext:sk_lookup:syscall:netfilter"
+inside "delegate_progs=0x621f52b9dc800005": -1, -1
+"delegate_progs=0x880108a08008828": ok, ",delegate_progs=sched_cls:tracepoint:lwt_out:cgroup_device:struct_ops"
+inside "delegate_progs=0x880108a08008828": -1, -1
+"delegate_progs=0x4010450a60da94c0": ok, ",delegate_progs=xdp:perf_event:lwt_in:lwt_xmit:cgroup_device:raw_tracepoint:lwt_seg6local:lirc_mode2:flow_dissector:cgroup_sysctl:lsm:sk_lookup"
+inside "delegate_progs=0x4010450a60da94c0": -1, -1
+"delegate_progs=0x8a1450b2b5428401": ok, ",delegate_progs=unspec:lwt_in:cgroup_device:raw_tracepoint:flow_dissector:raw_tracepoint_writable:tracing:ext:lsm:syscall"
+inside "delegate_progs=0x8a1450b2b5428401": -1, -1
+"delegate_progs=0x36040400a218070": ok, ",delegate_progs=sched_act:tracepoint:xdp:cgroup_device:sk_msg:sk_reuseport:cgroup_sockopt:struct_ops"
+inside "delegate_progs=0x36040400a218070": -1, -1
+"delegate_progs=0x2501003bd0001803": ok, ",delegate_progs=unspec:socket_filter:lwt_out:lwt_xmit:ext:sk_lookup:syscall:netfilter"
+inside "delegate_progs=0x2501003bd0001803": -1, -1
+"delegate_attachs": -22 e bpf: Bad value for 'delegate_attachs', -22
+"delegate_attachs=": -22 e bpf: Bad value for 'delegate_attachs', -22
+"delegate_attachs=:": -22, -22
+"delegate_attachs=any": ok, ",delegate_attachs=any"
+inside "delegate_attachs=any": -1, -1
+"delegate_attachs=ANY": -22, -22
+"delegate_attachs=any:": -22, -22
+"delegate_attachs=:any": -22, -22
+"delegate_attachs=any:1": ok, ",delegate_attachs=any"
+inside "delegate_attachs=any:1": -1, -1
+"delegate_attachs=1:any": ok, ",delegate_attachs=any"
+inside "delegate_attachs=1:any": -1, -1
+"delegate_attachs=0": ok, ""
+inside "delegate_attachs=0": ok, -1
+"delegate_attachs=0x0": ok, ""
+inside "delegate_attachs=0x0": ok, -1
+"delegate_attachs=0:0": ok, ""
+inside "delegate_attachs=0:0": ok, -1
+"delegate_attachs=010": ok, ",delegate_attachs=cgroup_sock_ops"
+inside "delegate_attachs=010": -1, -1
+"delegate_attachs=8": ok, ",delegate_attachs=cgroup_sock_ops"
+inside "delegate_attachs=8": -1, -1
+"delegate_attachs=-1": -22, -22
+"delegate_attachs=+1": ok, ",delegate_attachs=cgroup_inet_ingress"
+inside "delegate_attachs=+1": -1, -1
+"delegate_attachs=1 ": -22, -22
+"delegate_attachs= 1": -22, -22
+"delegate_attachs=1\n": ok, ",delegate_attachs=cgroup_inet_ingress"
+inside "delegate_attachs=1\n": -1, -1
+"delegate_attachs=0x": -22, -22
+"delegate_attachs=0x1g": -22, -22
+"delegate_attachs=08": -22, -22
+"delegate_attachs=1:2:4": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create"
+inside "delegate_attachs=1:2:4": -1, -1
+"delegate_attachs=1:": -22, -22
+"delegate_attachs=:1": -22, -22
+"delegate_attachs=1::2": -22, -22
+"delegate_attachs=18446744073709551615": ok, ",delegate_attachs=any"
+inside "delegate_attachs=18446744073709551615": -1, -1
+"delegate_attachs=18446744073709551616": -34, -34
+"delegate_attachs=1:0x10000000000000000": -34, -34
+"delegate_attachs=unspec": -22, -22
+"delegate_attachs=Map_Create": -22, -22
+"delegate_attachs=BPF_MAP_CREATE": -22, -22
+"delegate_attachs=map_create:nothing": -22, -22
+"delegate_attachs=nothing:map_create": -22, -22
+"delegate_attachs=map_create:prog_load:0x2": -22, -22
+"delegate_attachs=0x2:map_create": -22, -22
+"delegate_attachs=prog_test_run": -22, -22
+"delegate_attachs=prog_run": -22, -22
+"delegate_attachs=common_attrs": -22, -22
+"delegate_attachs=array": -22, -22
+"delegate_attachs=ARRAY:hash": -22, -22
+"delegate_attachs=MAP_TYPE_ARRAY": -22, -22
+"delegate_attachs=bpf_map_type_array": -22, -22
+"delegate_attachs=cgroup_storage": -22, -22
+"delegate_attachs=cgroup_storage_deprecated": -22, -22
+"delegate_attachs=percpu_cgroup_storage_deprecated": -22, -22
+"delegate_attachs=xdp": ok, ",delegate_attachs=xdp"
+inside "delegate_attachs=xdp": -1, -1
+"delegate_attachs=prog_type_xdp": -22, -22
+"delegate_attachs=sk_skb": -22, -22
+"delegate_attachs=cgroup_inet_ingress": ok, ",delegate_attachs=cgroup_inet_ingress"
+inside "delegate_attachs=cgroup_inet_ingress": -1, -1
+"delegate_attachs=trace_fsession_multi": ok, ",delegate_attachs=trace_fsession_multi"
+inside "delegate_attachs=trace_fsession_multi": -1, -1
+"delegate_attachs=__max_bpf_cmd": -22, -22
+"delegate_attachs=max_bpf_cmd": -22, -22
+"delegate_attachs=0x1": ok, ",delegate_attachs=cgroup_inet_ingress"
+inside "delegate_attachs=0x1": -1, -1
+"delegate_attachs=0x2": ok, ",delegate_attachs=cgroup_inet_egress"
+inside "delegate_attachs=0x2": -1, -1
+"delegate_attachs=0x4": ok, ",delegate_attachs=cgroup_inet_sock_create"
+inside "delegate_attachs=0x4": -1, -1
+"delegate_attachs=0x8": ok, ",delegate_attachs=cgroup_sock_ops"
+inside "delegate_attachs=0x8": -1, -1
+"delegate_attachs=0x10": ok, ",delegate_attachs=sk_skb_stream_parser"
+inside "delegate_attachs=0x10": -1, -1
+"delegate_attachs=0x20": ok, ",delegate_attachs=sk_skb_stream_verdict"
+inside "delegate_attachs=0x20": -1, -1
+"delegate_attachs=0x40": ok, ",delegate_attachs=cgroup_device"
+inside "delegate_attachs=0x40": -1, -1
+"delegate_attachs=0x80": ok, ",delegate_attachs=sk_msg_verdict"
+inside "delegate_attachs=0x80": -1, -1
+"delegate_attachs=0x100": ok, ",delegate_attachs=cgroup_inet4_bind"
+inside "delegate_attachs=0x100": -1, -1
+"delegate_attachs=0x200": ok, ",delegate_attachs=cgroup_inet6_bind"
+inside "delegate_attachs=0x200": -1, -1
+"delegate_attachs=0x400": ok, ",delegate_attachs=cgroup_inet4_connect"
+inside "delegate_attachs=0x400": -1, -1
+"delegate_attachs=0x800": ok, ",delegate_attachs=cgroup_inet6_connect"
+inside "delegate_attachs=0x800": -1, -1
+"delegate_attachs=0x1000": ok, ",delegate_attachs=cgroup_inet4_post_bind"
+inside "delegate_attachs=0x1000": -1, -1
+"delegate_attachs=0x2000": ok, ",delegate_attachs=cgroup_inet6_post_bind"
+inside "delegate_attachs=0x2000": -1, -1
+"delegate_attachs=0x4000": ok, ",delegate_attachs=cgroup_udp4_sendmsg"
+inside "delegate_attachs=0x4000": -1, -1
+"delegate_attachs=0x8000": ok, ",delegate_attachs=cgroup_udp6_sendmsg"
+inside "delegate_attachs=0x8000": -1, -1
+"delegate_attachs=0x10000": ok, ",delegate_attachs=lirc_mode2"
+inside "delegate_attachs=0x10000": -1, -1
+"delegate_attachs=0x20000": ok, ",delegate_attachs=flow_dissector"
+inside "delegate_attachs=0x20000": -1, -1
+"delegate_attachs=0x40000": ok, ",delegate_attachs=cgroup_sysctl"
+inside "delegate_attachs=0x40000": -1, -1
+"delegate_attachs=0x80000": ok, ",delegate_attachs=cgroup_udp4_recvmsg"
+inside "delegate_attachs=0x80000": -1, -1
+"delegate_attachs=0x100000": ok, ",delegate_attachs=cgroup_udp6_recvmsg"
+inside "delegate_attachs=0x100000": -1, -1
+"delegate_attachs=0x200000": ok, ",delegate_attachs=cgroup_getsockopt"
+inside "delegate_attachs=0x200000": -1, -1
+"delegate_attachs=0x400000": ok, ",delegate_attachs=cgroup_setsockopt"
+inside "delegate_attachs=0x400000": -1, -1
+"delegate_attachs=0x800000": ok, ",delegate_attachs=trace_raw_tp"
+inside "delegate_attachs=0x800000": -1, -1
+"delegate_attachs=0x1000000": ok, ",delegate_attachs=trace_fentry"
+inside "delegate_attachs=0x1000000": -1, -1
+"delegate_attachs=0x2000000": ok, ",delegate_attachs=trace_fexit"
+inside "delegate_attachs=0x2000000": -1, -1
+"delegate_attachs=0x4000000": ok, ",delegate_attachs=modify_return"
+inside "delegate_attachs=0x4000000": -1, -1
+"delegate_attachs=0x8000000": ok, ",delegate_attachs=lsm_mac"
+inside "delegate_attachs=0x8000000": -1, -1
+"delegate_attachs=0x10000000": ok, ",delegate_attachs=trace_iter"
+inside "delegate_attachs=0x10000000": -1, -1
+"delegate_attachs=0x20000000": ok, ",delegate_attachs=cgroup_inet4_getpeername"
+inside "delegate_attachs=0x20000000": -1, -1
+"delegate_attachs=0x40000000": ok, ",delegate_attachs=cgroup_inet6_getpeername"
+inside "delegate_attachs=0x40000000": -1, -1
+"delegate_attachs=0x80000000": ok, ",delegate_attachs=cgroup_inet4_getsockname"
+inside "delegate_attachs=0x80000000": -1, -1
+"delegate_attachs=0x100000000": ok, ",delegate_attachs=cgroup_inet6_getsockname"
+inside "delegate_attachs=0x100000000": -1, -1
+"delegate_attachs=0x200000000": ok, ",delegate_attachs=xdp_devmap"
+inside "delegate_attachs=0x200000000": -1, -1
+"delegate_attachs=0x400000000": ok, ",delegate_attachs=cgroup_inet_sock_release"
+inside "delegate_attachs=0x400000000": -1, -1
+"delegate_attachs=0x800000000": ok, ",delegate_attachs=xdp_cpumap"
+inside "delegate_attachs=0x800000000": -1, -1
+"delegate_attachs=0x1000000000": ok, ",delegate_attachs=sk_lookup"
+inside "delegate_attachs=0x1000000000": -1, -1
+"delegate_attachs=0x2000000000": ok, ",delegate_attachs=xdp"
+inside "delegate_attachs=0x2000000000": -1, -1
+"delegate_attachs=0x4000000000": ok, ",delegate_attachs=sk_skb_verdict"
+inside "delegate_attachs=0x4000000000": -1, -1
+"delegate_attachs=0x8000000000": ok, ",delegate_attachs=sk_reuseport_select"
+inside "delegate_attachs=0x8000000000": -1, -1
+"delegate_attachs=0x10000000000": ok, ",delegate_attachs=sk_reuseport_select_or_migrate"
+inside "delegate_attachs=0x10000000000": -1, -1
+"delegate_attachs=0x20000000000": ok, ",delegate_attachs=perf_event"
+inside "delegate_attachs=0x20000000000": -1, -1
+"delegate_attachs=0x40000000000": ok, ",delegate_attachs=trace_kprobe_multi"
+inside "delegate_attachs=0x40000000000": -1, -1
+"delegate_attachs=0x80000000000": ok, ",delegate_attachs=lsm_cgroup"
+inside "delegate_attachs=0x80000000000": -1, -1
+"delegate_attachs=0x100000000000": ok, ",delegate_attachs=struct_ops"
+inside "delegate_attachs=0x100000000000": -1, -1
+"delegate_attachs=0x200000000000": ok, ",delegate_attachs=netfilter"
+inside "delegate_attachs=0x200000000000": -1, -1
+"delegate_attachs=0x400000000000": ok, ",delegate_attachs=tcx_ingress"
+inside "delegate_attachs=0x400000000000": -1, -1
+"delegate_attachs=0x800000000000": ok, ",delegate_attachs=tcx_egress"
+inside "delegate_attachs=0x800000000000": -1, -1
+"delegate_attachs=0x1000000000000": ok, ",delegate_attachs=trace_uprobe_multi"
+inside "delegate_attachs=0x1000000000000": -1, -1
+"delegate_attachs=0x2000000000000": ok, ",delegate_attachs=cgroup_unix_connect"
+inside "delegate_attachs=0x2000000000000": -1, -1
+"delegate_attachs=0x4000000000000": ok, ",delegate_attachs=cgroup_unix_sendmsg"
+inside "delegate_attachs=0x4000000000000": -1, -1
+"delegate_attachs=0x8000000000000": ok, ",delegate_attachs=cgroup_unix_recvmsg"
+inside "delegate_attachs=0x8000000000000": -1, -1
+"delegate_attachs=0x10000000000000": ok, ",delegate_attachs=cgroup_unix_getpeername"
+inside "delegate_attachs=0x10000000000000": -1, -1
+"delegate_attachs=0x20000000000000": ok, ",delegate_attachs=cgroup_unix_getsockname"
+inside "delegate_attachs=0x20000000000000": -1, -1
+"delegate_attachs=0x40000000000000": ok, ",delegate_attachs=netkit_primary"
+inside "delegate_attachs=0x40000000000000": -1, -1
+"delegate_attachs=0x80000000000000": ok, ",delegate_attachs=netkit_peer"
+inside "delegate_attachs=0x80000000000000": -1, -1
+"delegate_attachs=0x100000000000000": ok, ",delegate_attachs=trace_kprobe_session"
+inside "delegate_attachs=0x100000000000000": -1, -1
+"delegate_attachs=0x200000000000000": ok, ",delegate_attachs=trace_uprobe_session"
+inside "delegate_attachs=0x200000000000000": -1, -1
+"delegate_attachs=0x400000000000000": ok, ",delegate_attachs=trace_fsession"
+inside "delegate_attachs=0x400000000000000": -1, -1
+"delegate_attachs=0x800000000000000": ok, ",delegate_attachs=trace_fentry_multi"
+inside "delegate_attachs=0x800000000000000": -1, -1
+"delegate_attachs=0x1000000000000000": ok, ",delegate_attachs=trace_fexit_multi"
+inside "delegate_attachs=0x1000000000000000": -1, -1
+"delegate_attachs=0x2000000000000000": ok, ",delegate_attachs=trace_fsession_multi"
+inside "delegate_attachs=0x2000000000000000": -1, -1
+"delegate_attachs=0x4000000000000000": ok, ""
+inside "delegate_attachs=0x4000000000000000": -1, -1
+"delegate_attachs=0x8000000000000000": ok, ""
+inside "delegate_attachs=0x8000000000000000": -1, -1
+"delegate_attachs=0x3fffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername"
+inside "delegate_attachs=0x3fffffff": -1, -1
+"delegate_attachs=0x7fffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername"
+inside "delegate_attachs=0x7fffffff": -1, -1
+"delegate_attachs=0xffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname"
+inside "delegate_attachs=0xffffffff": -1, -1
+"delegate_attachs=0x1ffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname"
+inside "delegate_attachs=0x1ffffffff": -1, -1
+"delegate_attachs=0x3ffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap"
+inside "delegate_attachs=0x3ffffffff": -1, -1
+"delegate_attachs=0x7ffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release"
+inside "delegate_attachs=0x7ffffffff": -1, -1
+"delegate_attachs=0xfffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap"
+inside "delegate_attachs=0xfffffffff": -1, -1
+"delegate_attachs=0x1fffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup"
+inside "delegate_attachs=0x1fffffffff": -1, -1
+"delegate_attachs=0x3fffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp"
+inside "delegate_attachs=0x3fffffffff": -1, -1
+"delegate_attachs=0x7fffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict"
+inside "delegate_attachs=0x7fffffffff": -1, -1
+"delegate_attachs=0xffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select"
+inside "delegate_attachs=0xffffffffff": -1, -1
+"delegate_attachs=0x1ffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate"
+inside "delegate_attachs=0x1ffffffffff": -1, -1
+"delegate_attachs=0x3ffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event"
+inside "delegate_attachs=0x3ffffffffff": -1, -1
+"delegate_attachs=0x7ffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi"
+inside "delegate_attachs=0x7ffffffffff": -1, -1
+"delegate_attachs=0xfffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup"
+inside "delegate_attachs=0xfffffffffff": -1, -1
+"delegate_attachs=0x1fffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops"
+inside "delegate_attachs=0x1fffffffffff": -1, -1
+"delegate_attachs=0x3fffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter"
+inside "delegate_attachs=0x3fffffffffff": -1, -1
+"delegate_attachs=0x7fffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress"
+inside "delegate_attachs=0x7fffffffffff": -1, -1
+"delegate_attachs=0xffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress"
+inside "delegate_attachs=0xffffffffffff": -1, -1
+"delegate_attachs=0x1ffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi"
+inside "delegate_attachs=0x1ffffffffffff": -1, -1
+"delegate_attachs=0x3ffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect"
+inside "delegate_attachs=0x3ffffffffffff": -1, -1
+"delegate_attachs=0x7ffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg"
+inside "delegate_attachs=0x7ffffffffffff": -1, -1
+"delegate_attachs=0xfffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg"
+inside "delegate_attachs=0xfffffffffffff": -1, -1
+"delegate_attachs=0x1fffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername"
+inside "delegate_attachs=0x1fffffffffffff": -1, -1
+"delegate_attachs=0x3fffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname"
+inside "delegate_attachs=0x3fffffffffffff": -1, -1
+"delegate_attachs=0x7fffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary"
+inside "delegate_attachs=0x7fffffffffffff": -1, -1
+"delegate_attachs=0xffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer"
+inside "delegate_attachs=0xffffffffffffff": -1, -1
+"delegate_attachs=0x1ffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer:trace_kprobe_session"
+inside "delegate_attachs=0x1ffffffffffffff": -1, -1
+"delegate_attachs=0x3ffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session"
+inside "delegate_attachs=0x3ffffffffffffff": -1, -1
+"delegate_attachs=0x7ffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session:trace_fsession"
+inside "delegate_attachs=0x7ffffffffffffff": -1, -1
+"delegate_attachs=0xfffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session:trace_fsession:trace_fentry_multi"
+inside "delegate_attachs=0xfffffffffffffff": -1, -1
+"delegate_attachs=0x1fffffffffffffff": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect:cgroup_inet4_post_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:cgroup_udp6_sendmsg:lirc_mode2:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_getsockopt:cgroup_setsockopt:trace_raw_tp:trace_fentry:trace_fexit:modify_return:lsm_mac:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:cgroup_inet_sock_release:xdp_cpumap:sk_lookup:xdp:sk_skb_verdict:sk_reuseport_select:sk_reuseport_select_or_migrate:perf_event:trace_kprobe_multi:lsm_cgroup:struct_ops:netfilter:tcx_ingress:tcx_egress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:cgroup_unix_getsockname:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session:trace_fsession:trace_fentry_multi:trace_fexit_multi"
+inside "delegate_attachs=0x1fffffffffffffff": -1, -1
+"delegate_attachs=0x3fffffffffffffff": ok, ",delegate_attachs=any"
+inside "delegate_attachs=0x3fffffffffffffff": -1, -1
+"delegate_attachs=0x7fffffffffffffff": ok, ",delegate_attachs=any"
+inside "delegate_attachs=0x7fffffffffffffff": -1, -1
+"delegate_attachs=0x4820c450300414": ok, ",delegate_attachs=cgroup_inet_sock_create:sk_skb_stream_parser:cgroup_inet4_connect:cgroup_udp6_recvmsg:cgroup_getsockopt:trace_iter:cgroup_inet6_getpeername:cgroup_inet_sock_release:sk_skb_verdict:sk_reuseport_select:netfilter:cgroup_unix_recvmsg:netkit_primary"
+inside "delegate_attachs=0x4820c450300414": -1, -1
+"delegate_attachs=0x8418400022302802": ok, ",delegate_attachs=cgroup_inet_egress:cgroup_inet6_connect:cgroup_inet6_post_bind:cgroup_udp6_recvmsg:cgroup_getsockopt:trace_fexit:cgroup_inet4_getpeername:tcx_ingress:cgroup_unix_recvmsg:cgroup_unix_getpeername:trace_fsession"
+inside "delegate_attachs=0x8418400022302802": -1, -1
+"delegate_attachs=0x33d23a064a1e2010": ok, ",delegate_attachs=sk_skb_stream_parser:cgroup_inet6_post_bind:flow_dissector:cgroup_sysctl:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:trace_fexit:lsm_mac:cgroup_inet6_getpeername:xdp_devmap:cgroup_inet_sock_release:perf_event:lsm_cgroup:struct_ops:netfilter:cgroup_unix_connect:cgroup_unix_getpeername:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session:trace_fexit_multi:trace_fsession_multi"
+inside "delegate_attachs=0x33d23a064a1e2010": -1, -1
+"delegate_attachs=0x53c8c401310290f6": ok, ",delegate_attachs=cgroup_inet_egress:cgroup_inet_sock_create:sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_post_bind:cgroup_udp6_sendmsg:flow_dissector:trace_fentry:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getsockname:trace_kprobe_multi:tcx_ingress:tcx_egress:cgroup_unix_recvmsg:netkit_primary:netkit_peer:trace_kprobe_session:trace_uprobe_session:trace_fexit_multi"
+inside "delegate_attachs=0x53c8c401310290f6": -1, -1
+"delegate_attachs=0x2042807288504361": ok, ",delegate_attachs=cgroup_inet_ingress:sk_skb_stream_verdict:cgroup_device:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_udp4_sendmsg:cgroup_udp6_recvmsg:cgroup_setsockopt:lsm_mac:cgroup_inet4_getsockname:xdp_devmap:sk_lookup:xdp:sk_skb_verdict:tcx_egress:cgroup_unix_connect:netkit_primary:trace_fsession_multi"
+inside "delegate_attachs=0x2042807288504361": -1, -1
+"delegate_attachs=0x1082469300956228": ok, ",delegate_attachs=cgroup_sock_ops:sk_skb_stream_verdict:cgroup_inet6_bind:cgroup_inet6_post_bind:cgroup_udp4_sendmsg:lirc_mode2:cgroup_sysctl:cgroup_udp6_recvmsg:trace_raw_tp:cgroup_inet6_getsockname:xdp_devmap:sk_lookup:sk_reuseport_select:perf_event:trace_kprobe_multi:tcx_ingress:cgroup_unix_connect:netkit_peer:trace_fexit_multi"
+inside "delegate_attachs=0x1082469300956228": -1, -1
+"delegate_attachs=0xcb03100402012000": ok, ",delegate_attachs=cgroup_inet6_post_bind:lirc_mode2:trace_fexit:cgroup_inet_sock_release:struct_ops:trace_uprobe_multi:cgroup_unix_connect:trace_kprobe_session:trace_uprobe_session:trace_fentry_multi"
+inside "delegate_attachs=0xcb03100402012000": -1, -1
+"delegate_attachs=0x8c0c90290a4b05e0": ok, ",delegate_attachs=sk_skb_stream_verdict:cgroup_device:sk_msg_verdict:cgroup_inet4_bind:cgroup_inet4_connect:lirc_mode2:flow_dissector:cgroup_udp4_recvmsg:cgroup_setsockopt:trace_fexit:lsm_mac:cgroup_inet6_getsockname:xdp_cpumap:xdp:struct_ops:tcx_egress:cgroup_unix_sendmsg:cgroup_unix_recvmsg:trace_fsession:trace_fentry_multi"
+inside "delegate_attachs=0x8c0c90290a4b05e0": -1, -1
+"delegate_attachs=0x410c480048530687": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:sk_msg_verdict:cgroup_inet6_bind:cgroup_inet4_connect:lirc_mode2:flow_dissector:cgroup_udp6_recvmsg:cgroup_setsockopt:lsm_mac:cgroup_inet6_getpeername:lsm_cgroup:tcx_ingress:cgroup_unix_sendmsg:cgroup_unix_recvmsg:trace_kprobe_session"
+inside "delegate_attachs=0x410c480048530687": -1, -1
+"delegate_attachs=0x805e900a4c901630": ok, ",delegate_attachs=sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet4_post_bind:cgroup_udp6_recvmsg:trace_raw_tp:modify_return:lsm_mac:cgroup_inet6_getpeername:xdp_devmap:xdp_cpumap:struct_ops:tcx_egress:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:netkit_primary"
+inside "delegate_attachs=0x805e900a4c901630": -1, -1
+"delegate_attachs=0x81041800003300d": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_sock_create:cgroup_sock_ops:cgroup_inet4_post_bind:cgroup_inet6_post_bind:lirc_mode2:flow_dissector:sk_reuseport_select:sk_reuseport_select_or_migrate:tcx_ingress:cgroup_unix_getpeername:trace_fentry_multi"
+inside "delegate_attachs=0x81041800003300d": -1, -1
+"delegate_attachs=0x482c43142018009d": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_sock_create:cgroup_sock_ops:sk_skb_stream_parser:sk_msg_verdict:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_inet4_getpeername:cgroup_inet_sock_release:sk_lookup:sk_reuseport_select_or_migrate:perf_event:tcx_ingress:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getsockname:trace_fentry_multi"
+inside "delegate_attachs=0x482c43142018009d": -1, -1
+"delegate_attachs=0xe508161318098820": ok, ",delegate_attachs=sk_skb_stream_verdict:cgroup_inet6_connect:cgroup_udp6_sendmsg:lirc_mode2:cgroup_udp4_recvmsg:lsm_mac:trace_iter:cgroup_inet6_getsockname:xdp_devmap:sk_lookup:perf_event:trace_kprobe_multi:struct_ops:cgroup_unix_recvmsg:trace_kprobe_session:trace_fsession:trace_fsession_multi"
+inside "delegate_attachs=0xe508161318098820": -1, -1
+"delegate_attachs=0x2000013009101a": ok, ",delegate_attachs=cgroup_inet_egress:cgroup_sock_ops:sk_skb_stream_parser:cgroup_inet4_post_bind:lirc_mode2:cgroup_udp4_recvmsg:trace_iter:cgroup_inet4_getpeername:cgroup_inet6_getsockname:cgroup_unix_getsockname"
+inside "delegate_attachs=0x2000013009101a": -1, -1
+"delegate_attachs=0x621f52b9dc800005": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_sock_create:trace_raw_tp:modify_return:lsm_mac:trace_iter:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_cpumap:sk_lookup:xdp:sk_reuseport_select:perf_event:struct_ops:tcx_ingress:trace_uprobe_multi:cgroup_unix_connect:cgroup_unix_sendmsg:cgroup_unix_recvmsg:cgroup_unix_getpeername:trace_uprobe_session:trace_fsession_multi"
+inside "delegate_attachs=0x621f52b9dc800005": -1, -1
+"delegate_attachs=0x880108a08008828": ok, ",delegate_attachs=cgroup_sock_ops:sk_skb_stream_verdict:cgroup_inet6_connect:cgroup_udp6_sendmsg:lsm_mac:xdp_devmap:xdp_cpumap:sk_reuseport_select:struct_ops:netkit_peer:trace_fentry_multi"
+inside "delegate_attachs=0x880108a08008828": -1, -1
+"delegate_attachs=0x4010450a60da94c0": ok, ",delegate_attachs=cgroup_device:sk_msg_verdict:cgroup_inet4_connect:cgroup_inet4_post_bind:cgroup_udp6_sendmsg:flow_dissector:cgroup_udp4_recvmsg:cgroup_udp6_recvmsg:cgroup_setsockopt:trace_raw_tp:cgroup_inet4_getpeername:cgroup_inet6_getpeername:xdp_devmap:xdp_cpumap:sk_reuseport_select_or_migrate:trace_kprobe_multi:tcx_ingress:cgroup_unix_getpeername"
+inside "delegate_attachs=0x4010450a60da94c0": -1, -1
+"delegate_attachs=0x8a1450b2b5428401": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet4_connect:cgroup_udp6_sendmsg:flow_dissector:cgroup_setsockopt:trace_fentry:modify_return:trace_iter:cgroup_inet4_getpeername:cgroup_inet4_getsockname:xdp_devmap:sk_lookup:xdp:sk_reuseport_select:struct_ops:tcx_ingress:cgroup_unix_sendmsg:cgroup_unix_getpeername:trace_uprobe_session:trace_fentry_multi"
+inside "delegate_attachs=0x8a1450b2b5428401": -1, -1
+"delegate_attachs=0x36040400a218070": ok, ",delegate_attachs=sk_skb_stream_parser:sk_skb_stream_verdict:cgroup_device:cgroup_udp6_sendmsg:lirc_mode2:cgroup_getsockopt:trace_fexit:lsm_mac:sk_skb_verdict:tcx_ingress:cgroup_unix_getsockname:netkit_primary:trace_kprobe_session:trace_uprobe_session"
+inside "delegate_attachs=0x36040400a218070": -1, -1
+"delegate_attachs=0x2501003bd0001803": ok, ",delegate_attachs=cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet6_connect:cgroup_inet4_post_bind:trace_iter:cgroup_inet6_getpeername:cgroup_inet4_getsockname:cgroup_inet6_getsockname:xdp_devmap:xdp_cpumap:sk_lookup:xdp:trace_uprobe_multi:trace_kprobe_session:trace_fsession:trace_fsession_multi"
+inside "delegate_attachs=0x2501003bd0001803": -1, -1
+"uid": -22 e bpf: Bad value for 'uid', -22
+"uid=": -22 e bpf: Bad value for 'uid', -22
+"uid=0": ok, ""
+inside "uid=0": ok, -1
+"uid=5": ok, ",uid=5"
+inside "uid=5": -22 e bpf: Bad value for 'uid', -22
+"uid=0x10": ok, ",uid=16"
+inside "uid=0x10": -22 e bpf: Bad value for 'uid', -22
+"uid=010": ok, ",uid=8"
+inside "uid=010": -22 e bpf: Bad value for 'uid', -22
+"uid=8": ok, ",uid=8"
+inside "uid=8": -22 e bpf: Bad value for 'uid', -22
+"uid=0777": ok, ",uid=511"
+inside "uid=0777": -22 e bpf: Bad value for 'uid', -22
+"uid=1777": ok, ",uid=1777"
+inside "uid=1777": -22 e bpf: Bad value for 'uid', -22
+"uid=7777": ok, ",uid=7777"
+inside "uid=7777": -22 e bpf: Bad value for 'uid', -22
+"uid=37777": ok, ",uid=37777"
+inside "uid=37777": -22 e bpf: Bad value for 'uid', -22
+"uid=-1": -22 e bpf: Bad value for 'uid', -22
+"uid=x": -22 e bpf: Bad value for 'uid', -22
+"uid=5x": -22 e bpf: Bad value for 'uid', -22
+"uid=4294967294": ok, ",uid=4294967294"
+inside "uid=4294967294": -22 e bpf: Bad value for 'uid', -22
+"uid=4294967295": -22 e bpf: Bad value for 'uid', -22
+"uid=4294967296": -22 e bpf: Bad value for 'uid', -22
+"gid": -22 e bpf: Bad value for 'gid', -22
+"gid=": -22 e bpf: Bad value for 'gid', -22
+"gid=0": ok, ""
+inside "gid=0": -22 e bpf: Bad value for 'gid', -22
+"gid=5": ok, ",gid=5"
+inside "gid=5": -22 e bpf: Bad value for 'gid', -22
+"gid=0x10": ok, ",gid=16"
+inside "gid=0x10": -22 e bpf: Bad value for 'gid', -22
+"gid=010": ok, ",gid=8"
+inside "gid=010": -22 e bpf: Bad value for 'gid', -22
+"gid=8": ok, ",gid=8"
+inside "gid=8": -22 e bpf: Bad value for 'gid', -22
+"gid=0777": ok, ",gid=511"
+inside "gid=0777": -22 e bpf: Bad value for 'gid', -22
+"gid=1777": ok, ",gid=1777"
+inside "gid=1777": -22 e bpf: Bad value for 'gid', -22
+"gid=7777": ok, ",gid=7777"
+inside "gid=7777": -22 e bpf: Bad value for 'gid', -22
+"gid=37777": ok, ",gid=37777"
+inside "gid=37777": -22 e bpf: Bad value for 'gid', -22
+"gid=-1": -22 e bpf: Bad value for 'gid', -22
+"gid=x": -22 e bpf: Bad value for 'gid', -22
+"gid=5x": -22 e bpf: Bad value for 'gid', -22
+"gid=4294967294": ok, ",gid=4294967294"
+inside "gid=4294967294": -22 e bpf: Bad value for 'gid', -22
+"gid=4294967295": -22 e bpf: Bad value for 'gid', -22
+"gid=4294967296": -22 e bpf: Bad value for 'gid', -22
+"mode": -22 e bpf: Bad value for 'mode', -22
+"mode=": -22 e bpf: Bad value for 'mode', -22
+"mode=0": ok, ",mode=0"
+inside "mode=0": ok, -1
+"mode=5": ok, ",mode=5"
+inside "mode=5": ok, -1
+"mode=0x10": -22 e bpf: Bad value for 'mode', -22
+"mode=010": ok, ",mode=10"
+inside "mode=010": ok, -1
+"mode=8": -22 e bpf: Bad value for 'mode', -22
+"mode=0777": ok, ""
+inside "mode=0777": ok, -1
+"mode=1777": ok, ""
+inside "mode=1777": ok, -1
+"mode=7777": ok, ",mode=6777"
+inside "mode=7777": ok, -1
+"mode=37777": ok, ",mode=6777"
+inside "mode=37777": ok, -1
+"mode=-1": -22 e bpf: Bad value for 'mode', -22
+"mode=x": -22 e bpf: Bad value for 'mode', -22
+"mode=5x": -22 e bpf: Bad value for 'mode', -22
+"mode=4294967294": -22 e bpf: Bad value for 'mode', -22
+"mode=4294967295": -22 e bpf: Bad value for 'mode', -22
+"mode=4294967296": -22 e bpf: Bad value for 'mode', -22
+"source": -22 e Non-string source, -22
+"source=": ok, -22
+"source=0": ok, -22
+"source=5": ok, -22
+"source=0x10": ok, -22
+"source=010": ok, -22
+"source=8": ok, -22
+"source=0777": ok, -22
+"source=1777": ok, -22
+"source=7777": ok, -22
+"source=37777": ok, -22
+"source=-1": ok, -22
+"source=x": ok, -22
+"source=5x": ok, -22
+"source=4294967294": ok, -22
+"source=4294967295": ok, -22
+"source=4294967296": ok, -22
+"ro": ok, ""
+inside "ro": ok, -1
+"ro=": ok, ""
+inside "ro=": ok, -1
+"ro=0": ok, ""
+inside "ro=0": ok, -1
+"ro=5": ok, ""
+inside "ro=5": ok, -1
+"ro=0x10": ok, ""
+inside "ro=0x10": ok, -1
+"ro=010": ok, ""
+inside "ro=010": ok, -1
+"ro=8": ok, ""
+inside "ro=8": ok, -1
+"ro=0777": ok, ""
+inside "ro=0777": ok, -1
+"ro=1777": ok, ""
+inside "ro=1777": ok, -1
+"ro=7777": ok, ""
+inside "ro=7777": ok, -1
+"ro=37777": ok, ""
+inside "ro=37777": ok, -1
+"ro=-1": ok, ""
+inside "ro=-1": ok, -1
+"ro=x": ok, ""
+inside "ro=x": ok, -1
+"ro=5x": ok, ""
+inside "ro=5x": ok, -1
+"ro=4294967294": ok, ""
+inside "ro=4294967294": ok, -1
+"ro=4294967295": ok, ""
+inside "ro=4294967295": ok, -1
+"ro=4294967296": ok, ""
+inside "ro=4294967296": ok, -1
+"rw": ok, ""
+inside "rw": ok, -1
+"rw=": ok, ""
+inside "rw=": ok, -1
+"rw=0": ok, ""
+inside "rw=0": ok, -1
+"rw=5": ok, ""
+inside "rw=5": ok, -1
+"rw=0x10": ok, ""
+inside "rw=0x10": ok, -1
+"rw=010": ok, ""
+inside "rw=010": ok, -1
+"rw=8": ok, ""
+inside "rw=8": ok, -1
+"rw=0777": ok, ""
+inside "rw=0777": ok, -1
+"rw=1777": ok, ""
+inside "rw=1777": ok, -1
+"rw=7777": ok, ""
+inside "rw=7777": ok, -1
+"rw=37777": ok, ""
+inside "rw=37777": ok, -1
+"rw=-1": ok, ""
+inside "rw=-1": ok, -1
+"rw=x": ok, ""
+inside "rw=x": ok, -1
+"rw=5x": ok, ""
+inside "rw=5x": ok, -1
+"rw=4294967294": ok, ""
+inside "rw=4294967294": ok, -1
+"rw=4294967295": ok, ""
+inside "rw=4294967295": ok, -1
+"rw=4294967296": ok, ""
+inside "rw=4294967296": ok, -1
+"sync": ok, ""
+inside "sync": ok, -1
+"sync=": ok, ""
+inside "sync=": ok, -1
+"sync=0": ok, ""
+inside "sync=0": ok, -1
+"sync=5": ok, ""
+inside "sync=5": ok, -1
+"sync=0x10": ok, ""
+inside "sync=0x10": ok, -1
+"sync=010": ok, ""
+inside "sync=010": ok, -1
+"sync=8": ok, ""
+inside "sync=8": ok, -1
+"sync=0777": ok, ""
+inside "sync=0777": ok, -1
+"sync=1777": ok, ""
+inside "sync=1777": ok, -1
+"sync=7777": ok, ""
+inside "sync=7777": ok, -1
+"sync=37777": ok, ""
+inside "sync=37777": ok, -1
+"sync=-1": ok, ""
+inside "sync=-1": ok, -1
+"sync=x": ok, ""
+inside "sync=x": ok, -1
+"sync=5x": ok, ""
+inside "sync=5x": ok, -1
+"sync=4294967294": ok, ""
+inside "sync=4294967294": ok, -1
+"sync=4294967295": ok, ""
+inside "sync=4294967295": ok, -1
+"sync=4294967296": ok, ""
+inside "sync=4294967296": ok, -1
+"other": ok, ""
+inside "other": ok, -1
+"other=": ok, ""
+inside "other=": ok, -1
+"other=0": ok, ""
+inside "other=0": ok, -1
+"other=5": ok, ""
+inside "other=5": ok, -1
+"other=0x10": ok, ""
+inside "other=0x10": ok, -1
+"other=010": ok, ""
+inside "other=010": ok, -1
+"other=8": ok, ""
+inside "other=8": ok, -1
+"other=0777": ok, ""
+inside "other=0777": ok, -1
+"other=1777": ok, ""
+inside "other=1777": ok, -1
+"other=7777": ok, ""
+inside "other=7777": ok, -1
+"other=37777": ok, ""
+inside "other=37777": ok, -1
+"other=-1": ok, ""
+inside "other=-1": ok, -1
+"other=x": ok, ""
+inside "other=x": ok, -1
+"other=5x": ok, ""
+inside "other=5x": ok, -1
+"other=4294967294": ok, ""
+inside "other=4294967294": ok, -1
+"other=4294967295": ok, ""
+inside "other=4294967295": ok, -1
+"other=4294967296": ok, ""
+inside "other=4294967296": ok, -1
+"delegate": ok, ""
+inside "delegate": ok, -1
+"delegate=": ok, ""
+inside "delegate=": ok, -1
+"delegate=0": ok, ""
+inside "delegate=0": ok, -1
+"delegate=5": ok, ""
+inside "delegate=5": ok, -1
+"delegate=0x10": ok, ""
+inside "delegate=0x10": ok, -1
+"delegate=010": ok, ""
+inside "delegate=010": ok, -1
+"delegate=8": ok, ""
+inside "delegate=8": ok, -1
+"delegate=0777": ok, ""
+inside "delegate=0777": ok, -1
+"delegate=1777": ok, ""
+inside "delegate=1777": ok, -1
+"delegate=7777": ok, ""
+inside "delegate=7777": ok, -1
+"delegate=37777": ok, ""
+inside "delegate=37777": ok, -1
+"delegate=-1": ok, ""
+inside "delegate=-1": ok, -1
+"delegate=x": ok, ""
+inside "delegate=x": ok, -1
+"delegate=5x": ok, ""
+inside "delegate=5x": ok, -1
+"delegate=4294967294": ok, ""
+inside "delegate=4294967294": ok, -1
+"delegate=4294967295": ok, ""
+inside "delegate=4294967295": ok, -1
+"delegate=4294967296": ok, ""
+inside "delegate=4294967296": ok, -1
+"delegate_cmds=1,delegate_cmds=2": ",delegate_cmds=map_create:map_lookup_elem"
+"delegate_cmds=1,delegate_cmds=0": ",delegate_cmds=map_create"
+"delegate_cmds=1,delegate_cmds=nothing": -22
+"delegate_attachs=1,delegate_progs=1,delegate_maps=1,delegate_cmds=1": ",delegate_cmds=map_create,delegate_maps=unspec,delegate_progs=unspec,delegate_attachs=cgroup_inet_ingress"
+"mode=700,gid=6,uid=5,delegate_maps=any": ",uid=5,gid=6,mode=700,delegate_maps=any"
+"uid=5,uid=0,gid=1,gid=2,mode=1,mode=2": ",gid=2,mode=2"
+"source=a,source=b": -22
+"ro,rw,sync,dirsync": ""
+"delegate_cmds=1,uid=x": -22
+"uid=x,delegate_cmds=1": -22

@@ -79,6 +79,7 @@ DYNAMIC_SOURCES = frozenset(
         # The text beside each, which it writes when blessed and include_str! names.
         "crates/paludarium-kernel/src/bpf_tests/batches.rs",
         "crates/paludarium-kernel/src/bpf_tests/making.rs",
+        "crates/paludarium-kernel/src/bpf_tests/options.rs",
     }
 )
 # The jobs the quick stage waits for.

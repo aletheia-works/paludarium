@@ -272,9 +272,6 @@ impl NamespacedFs {
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
-        if directory != self.is_directory(&entries, &to)? {
-            return Err(Errno::ENOTDIR);
-        }
         // `has_locked_children`: what is mounted below a directory, locked
         // in a namespace of a less privileged owner, stays covered (`EINVAL`
         // without `MS_REC`, which takes nothing along here).
@@ -286,6 +283,10 @@ impl NamespacedFs {
             {
                 return Err(Errno::EINVAL);
             }
+        }
+        // Only a copy that can be made is held against its place.
+        if directory != self.is_directory(&entries, &to)? {
+            return Err(Errno::ENOTDIR);
         }
         // `clone_mnt` keeps the flags' locks of the mount it copies, the
         // one of `/dev` or `/proc` from start-up, which a namespace of a

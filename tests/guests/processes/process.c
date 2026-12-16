@@ -39286,11 +39286,13 @@ static void pcov_cover(const char *what, const char *base) {
     pcov_mask(what, base, "self/limits");
     pcov_read(what, base, "1/limits");
     pcov_read(what, base, "uptime");
-    /* A file on a directory, and a directory on a file. */
+    /* A file on a directory, and a directory on a file: one nothing is
+       mounted below, as binfmt_misc may be below /proc/sys, which is EINVAL
+       before ENOTDIR where that mount is locked. */
     snprintf(path, sizeof path, "%s/sys", base);
     printf("%s null on sys=%d", what, procm_result(mount("/dev/null", path, NULL, MS_BIND, NULL)));
     snprintf(path, sizeof path, "%s/loadavg", base);
-    printf(" sys on loadavg=%d", procm_result(mount("/proc/sys", path, NULL, MS_BIND, NULL)));
+    printf(" task on loadavg=%d", procm_result(mount("/proc/self/task", path, NULL, MS_BIND, NULL)));
     printf(" tmpfs on loadavg=%d\n", procm_result(mount("tmpfs", path, "tmpfs", 0, NULL)));
     /* By a descriptor of the place, as runc names it. */
     int fd = open(path, O_PATH);

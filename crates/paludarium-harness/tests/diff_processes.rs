@@ -1054,6 +1054,7 @@ mod linux {
         processes_inet_diag => ("inet-diag", "process", root),
         processes_init_queued => ("init-queued", "init-signals"),
         processes_init_signals => ("init-signals", "init-signals"),
+        processes_interpreter_links => ("interpreter-links", "interpreter-links"),
         processes_io_uring => ("io-uring", "process"),
         // Changes its effective user (CAP_SETUID).
         processes_io_uring_async_credentials => ("io-uring-async-credentials", "process", root),

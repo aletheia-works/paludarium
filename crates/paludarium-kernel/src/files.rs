@@ -11706,13 +11706,12 @@ fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> 
 /// the file itself, whose directories it does not search, and follows a
 /// symbolic link elsewhere into the generated files as it follows any.
 /// `None` when the path stays on the file system as written, or ends in a
-/// link of `/proc/<pid>/fd` (or `/dev/fd`), which [`exec_program`] takes.
+/// link of `/proc/<pid>/fd` (or `/dev/fd`), which [`exec_program`] follows.
 /// A generated file is no regular file (`EACCES`, as `do_open_execat`
 /// finds), and one that is not there `ENOENT`. Under a root of its own,
 /// `/proc` and `/dev` are what the root holds, the generated files through
-/// a bind mount of them. The path is from the machine's root, for
-/// [`exec_program_at`].
-pub(crate) fn exec_jumped(
+/// a bind mount of them. The path is from the machine's root.
+fn exec_jumped(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
@@ -11728,6 +11727,12 @@ pub(crate) fn exec_jumped(
     let mut p = generated_dots(c, &c.files.path(dir, through)?)?;
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
+        // A symbolic link may have led to a magic link on the way.
+        let through = through_magic_links(c, p.clone())?;
+        if through != p {
+            p = through;
+            jumped = true;
+        }
         if !Generated::of(&p).kernels() {
             let Err(error) = c.files.fs().metadata(&p, follow) else {
                 return Ok(jumped.then_some(p));
@@ -11804,41 +11809,45 @@ pub(crate) enum Program {
     },
 }
 pub(crate) fn exec_program(
-    files: &Files,
-    // The process, and whether its leader has ended, when its `fd` has no
-    // links to follow.
-    process: (u32, bool),
+    c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     flags: u64,
 ) -> Result<Program, Errno> {
-    let target = if raw.is_empty() {
+    if raw.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(Errno::ENOENT);
         }
         if dir as i32 == -100 {
-            return Ok(Program::Path(files.path(dir, b".".to_vec())?));
+            return Ok(Program::Path(c.files.path(dir, b".".to_vec())?));
         }
-        descriptor_followed(files, files.descriptor(dir)?)?
-    } else {
-        return exec_program_at(files, process, files.path(dir, raw.to_vec())?, flags);
-    };
-    program_of(files, target)
-}
-/// [`exec_program`] of `path`, from the machine's root.
-pub(crate) fn exec_program_at(
-    files: &Files,
-    process: (u32, bool),
-    path: Vec<u8>,
-    flags: u64,
-) -> Result<Program, Errno> {
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    if !follow && is_symlink(files, &path) {
-        return Err(Errno(40)); // ELOOP
+        let held = c.files.descriptor(dir)?;
+        return program_of(c.files, descriptor_followed(c.files, held)?);
     }
-    match through_descriptor(files, process, &path, follow)? {
-        Some(target) => program_of(files, target),
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let path = match exec_jumped(c, dir, raw, follow)? {
+        Some(path) => path,
+        None => c.files.path(dir, raw.to_vec())?,
+    };
+    if !follow {
+        return if is_symlink(c.files, &path) {
+            Err(Errno(40)) // ELOOP
+        } else {
+            Ok(Program::Path(path))
+        };
+    }
+    match followed_of_any(c, &path)? {
+        Some(target) => program_of(c.files, target),
         None => Ok(Program::Path(path)),
+    }
+}
+/// The path of the interpreter `name` that a script or an ELF program asks
+/// for, found as [`exec_program`] finds a program. A file no path names is
+/// not run as one (`ENOENT`).
+pub(crate) fn exec_interpreter(c: &Context<'_>, name: &[u8]) -> Result<Vec<u8>, Errno> {
+    match exec_program(c, AT_FDCWD, name, 0)? {
+        Program::Path(path) => Ok(path),
+        Program::File { .. } => Err(Errno::ENOENT),
     }
 }
 /// Whether the path `path` names a symbolic link itself.
@@ -12107,11 +12116,7 @@ pub(crate) fn addressed(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, u64, 
         |raw| through_magic_links(c, raw),
         |raw| Ok(lookup_linked(c, AT_FDCWD, raw.to_vec(), true)?.0),
     )?;
-    let reached = match followed(c, &p, true)? {
-        Some(target) => Some(target),
-        None => followed_of_another(c, &p)?,
-    };
-    let (path, follow) = match reached {
+    let (path, follow) = match followed_of_any(c, &p)? {
         Some(Followed::Path { path, follow }) => (path, follow),
         Some(Followed::File(d)) => {
             let stat = d.file.stat()?;
@@ -12151,9 +12156,12 @@ fn jumped(
     }
     Err(Errno(40)) // ELOOP
 }
-/// [`followed`] of a link in another process's `fd` directory, for a caller
-/// that may look at that process.
-fn followed_of_another(c: &Context<'_>, p: &[u8]) -> Result<Option<Followed>, Errno> {
+/// [`followed`], of a link in another process's `fd` directory too, for a
+/// caller that may look at that process.
+fn followed_of_any(c: &Context<'_>, p: &[u8]) -> Result<Option<Followed>, Errno> {
+    if let Some(target) = followed(c, p, true)? {
+        return Ok(Some(target));
+    }
     let Some(task_path) = task_path(c, p) else {
         return Ok(None);
     };

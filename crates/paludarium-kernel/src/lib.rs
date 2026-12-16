@@ -1503,7 +1503,9 @@ impl Kernel {
         let mut opens = processes::ExecOpens::default();
         let followed = processes::follow_scripts(
             &self.files,
-            &credentials::Credentials::default(),
+            (&credentials::Credentials::default(), &|name| {
+                self.files.exec_path(name.to_vec())
+            }),
             (path.to_vec(), loaded),
             program,
             &mut Vec::new(),

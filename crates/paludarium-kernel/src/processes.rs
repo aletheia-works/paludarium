@@ -6031,6 +6031,28 @@ impl Kernel {
         }
         done
     }
+    /// The context in which exec, the call `number`, finds the files it runs.
+    fn exec_context<'a>(
+        &'a mut self,
+        thread: &'a mut Thread,
+        mem: &'a AddressSpace,
+        number: u64,
+    ) -> crate::syscalls::Context<'a> {
+        crate::syscalls::Context {
+            number,
+            tid: thread.tid,
+            host: &*self.host,
+            shared_host: &self.host,
+            files: &mut self.files,
+            process: &mut thread.state,
+            cpu: &mut thread.cpu,
+            mem,
+            cancellation: &self.cancellation,
+            inbox: &self.inbox,
+            group: &self.group,
+            processes: &self.processes,
+        }
+    }
     /// [`Self::exec`], gathering its permission events in `gathering` and
     /// its opens in `opens`.
     fn exec_opening(
@@ -6067,35 +6089,17 @@ impl Kernel {
         };
         // A link in `/proc/self/fd`, as `fexecve` falls back to, runs the
         // file its descriptor holds while a path still names it, and a file
-        // none names (a memfd, a removed one) from the descriptor.
-        let process = (self.process.pid, !self.group.has_member(self.process.pid));
-        // A link on the way into `/proc` or `/dev`, or one of a process's
-        // `/proc` links, jumped through to the file it leads to.
-        let jumped = {
-            let c = crate::syscalls::Context {
-                number: n,
-                tid: thread.tid,
-                host: &*self.host,
-                shared_host: &self.host,
-                files: &mut self.files,
-                process: &mut thread.state,
-                cpu: &mut thread.cpu,
-                mem,
-                cancellation: &self.cancellation,
-                inbox: &self.inbox,
-                group: &self.group,
-                processes: &self.processes,
-            };
-            let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+        // none names (a memfd, a removed one) from the descriptor. A link on
+        // the way into `/proc` or `/dev`, or one of a process's `/proc`
+        // links, is jumped through to the file it leads to.
+        let program = {
+            let c = self.exec_context(thread, mem, n);
             if !raw.is_empty() {
                 let creds = &c.process.credentials;
+                let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
                 crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
             }
-            crate::files::exec_jumped(&c, dir, &raw, follow)?
-        };
-        let program = match &jumped {
-            Some(path) => crate::files::exec_program_at(&self.files, process, path.clone(), a[3])?,
-            None => crate::files::exec_program(&self.files, process, dir, &raw, a[3])?,
+            crate::files::exec_program(&c, dir, &raw, a[3])?
         };
         let creds = &thread.state.credentials;
         // What runs: a path's program, whose scripts are followed below, or
@@ -6251,21 +6255,22 @@ impl Kernel {
                         if interpreter.is_empty() {
                             return Err(Errno::EACCES);
                         }
-                        let loaded = self.files.exec_path(interpreter.clone())?;
+                        let c = self.exec_context(thread, mem, n);
+                        let find = |name: &[u8]| crate::files::exec_interpreter(&c, name);
+                        let creds = &c.process.credentials;
+                        let loaded = find(&interpreter)?;
                         let (program, may_read) = crate::permissions::exec(
-                            &self.files,
+                            c.files,
                             creds,
                             AT_FDCWD,
                             &interpreter,
                             &loaded,
                         )?;
                         unread = unread_by(program.as_ref(), may_read);
-                        opens
-                            .0
-                            .push(exec_opened(&self.files, &loaded, reported_open()));
+                        opens.0.push(exec_opened(c.files, &loaded, reported_open()));
                         let (loaded, program) = follow_scripts(
-                            &self.files,
-                            creds,
+                            c.files,
+                            (creds, &find),
                             (interpreter, loaded),
                             program,
                             &mut unread,
@@ -6306,9 +6311,12 @@ impl Kernel {
                 Some(denied.closing(opens.0.pop().flatten())),
             ),
             None => {
+                let c = self.exec_context(thread, mem, n);
                 let (loaded, program) = follow_scripts(
-                    &self.files,
-                    creds,
+                    c.files,
+                    (&c.process.credentials, &|name| {
+                        crate::files::exec_interpreter(&c, name)
+                    }),
                     (named_first, first),
                     program,
                     &mut unread,
@@ -6503,15 +6511,16 @@ impl Kernel {
         // permission (EACCES), and an unreadable one makes the program as
         // dumpable as `fs.suid_dumpable` says (`would_dump`). Its set-ID
         // bits do not count.
+        let c = self.exec_context(thread, mem, 59);
         let mut interpreter = |name: &[u8]| {
             // An empty name finds the working directory.
             if name.is_empty() {
                 return Err(Errno::EACCES);
             }
-            let path = self.files.exec_path(name.to_vec())?;
+            let path = crate::files::exec_interpreter(&c, name)?;
             let (stat, may_read) = crate::permissions::exec(
-                &self.files,
-                &thread.state.credentials,
+                c.files,
+                &c.process.credentials,
                 -100i64 as u64,
                 name,
                 &path,
@@ -6520,12 +6529,12 @@ impl Kernel {
             // (`vm_file`), before they let go of the file. Opened before its
             // denial of writes is taken, it tells its open and close even
             // when that fails (`ETXTBSY`).
-            let closing = Arc::new(Mutex::new(exec_opened(&self.files, &path, report)));
+            let closing = Arc::new(Mutex::new(exec_opened(c.files, &path, report)));
             failing.interpreters.push(Arc::clone(&closing));
             // Denied only while it loads, as `load_elf_binary` gives it back.
-            drop(deny_writes(&self.files, &path)?);
+            drop(deny_writes(c.files, &path)?);
             exec_read_interpreter(
-                &self.files,
+                c.files,
                 &path,
                 opens,
                 closing
@@ -6535,12 +6544,12 @@ impl Kernel {
             );
             unread.extend(unread_by(stat.as_ref(), may_read));
             let keep: paludarium_loader::Keep =
-                Arc::new((closing, self.files.interpreter_keep(&path)));
+                Arc::new((closing, c.files.interpreter_keep(&path)));
             // Named as the program is, resolved and marked once removed.
-            let keep = crate::program_name::ProgramName::of(&self.files, &path).keep(Some(keep));
+            let keep = crate::program_name::ProgramName::of(c.files, &path).keep(Some(keep));
             Ok((path, Some(keep)))
         };
-        let fs = &*self.files.fs();
+        let fs = &*c.files.fs();
         let loaded_image = crate::inotify::unopened(|| match &held {
             Some((bytes, name, _)) => paludarium_loader::load_file_with(
                 fs,
@@ -6972,15 +6981,18 @@ fn unread_by(file: Option<&paludarium_host::FileStat>, may_read: bool) -> Vec<(u
         .into_iter()
         .collect()
 }
+/// Gives the path an interpreter's name leads to.
+type FindInterpreter<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, Errno>;
 /// Follows the `#!` lines from `named`, the program as exec was given it, at
 /// `loaded`, to the program that runs, as Linux's `load_script` does: each
 /// script runs its interpreter, which may be a script too, with the arguments
 /// [`splice_script`] gives it. Returns the path loaded and its status, whose
 /// set-ID bits are the ones exec takes; `unread` holds the owner and group of
-/// the one loaded when it may not be read ([`unread_by`]).
+/// the one loaded when it may not be read ([`unread_by`]). `find` gives the
+/// path an interpreter's name leads to ([`crate::files::exec_interpreter`]).
 pub(crate) fn follow_scripts(
     files: &crate::files::Files,
-    credentials: &crate::credentials::Credentials,
+    (credentials, find): (&crate::credentials::Credentials, FindInterpreter<'_>),
     (mut named, mut loaded): (Vec<u8>, Vec<u8>),
     mut program: Option<paludarium_host::FileStat>,
     unread: &mut Vec<(u32, u32)>,
@@ -7012,7 +7024,7 @@ pub(crate) fn follow_scripts(
         if interpreter.is_empty() {
             return Err(Errno::EACCES);
         }
-        loaded = files.exec_path(interpreter.clone())?;
+        loaded = find(&interpreter)?;
         let may_read;
         (program, may_read) =
             crate::permissions::exec(files, credentials, -100i64 as u64, &interpreter, &loaded)?;

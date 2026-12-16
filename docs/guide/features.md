@@ -5452,27 +5452,27 @@ kernel.
 
 - Inside a path, a link in `/proc/self/fd` (or `/dev/fd`), `/proc/self/cwd`
   and `/proc/self/exe` is jumped through as Linux's `nd_jump_link` does:
-  `/proc/self/fd/3/name` is `name` in the directory descriptor 3 holds, by
-  the path that names it now, even after a rename, and `..` goes on from
-  there. A removed directory is `ENOENT`, a descriptor that is not open
-  `ENOENT`, and a file that is not a directory `ENOTDIR`. So is a link in
-  another process's `fd` (`/proc/<pid>/fd/3/name`), for a reader that may
-  look at its descriptors (`EACCES`), as Linux's `proc_fd_link` jumps;
-  once the process has ended, it is `ENOENT`. The file calls
-  that take an absolute path do this (`openat2` with `RESOLVE_*` flags in its
-  own walk), and so does `execve` (`/proc/self/fd/3/program` runs `program`
-  in the directory descriptor 3 holds) and the path of a Unix socket's
-  address, by a symbolic link that leads into `/proc` too; for the other
-  calls such a path, one whose `..` leads into `/proc`, and one relative to a
-  descriptor of `/proc` or to a working directory there do not. A link that is the
-  last name is not jumped through by the calls that make, remove or rename
-  that name (`mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`,
-  `rename` and an `open` with `O_CREAT`), even with a trailing slash. They
-  find the link itself, as Linux's walk to the parent leaves it to them:
-  `mkdir("/proc/self/fd/0/")` is `EEXIST`, and `unlink` of it `ENOTDIR`.
-  A link of `/dev` on the way is followed too, so a name in `/dev/fd` is
-  one of `/proc/self/fd`: a `rename` or `link` there is on procfs, not
-  `EXDEV`.
+  `/proc/self/fd/3/name` is `name` in the directory descriptor 3 holds, by the
+  path that names it now, even after a rename, and `..` goes on from there. A
+  removed directory is `ENOENT`, a descriptor that is not open `ENOENT`, and a
+  file that is not a directory `ENOTDIR`. So is a link in another process's
+  `fd` (`/proc/<pid>/fd/3/name`), for a reader that may look at its
+  descriptors (`EACCES`), as Linux's `proc_fd_link` jumps; once the process
+  has ended, it is `ENOENT`. The file calls that take an absolute path do this
+  (`openat2` with `RESOLVE_*` flags in its own walk), and so does `execve`
+  (`/proc/self/fd/3/program` runs `program` in the directory descriptor 3
+  holds), the interpreter that a `#!` line or an ELF program names, and the
+  path of a Unix socket's address, by a symbolic link that leads into `/proc`
+  too; for the other calls such a path, one whose `..` leads into `/proc`, and
+  one relative to a descriptor of `/proc` or to a working directory there do
+  not. A link that is the last name is not jumped through by the calls that
+  make, remove or rename that name (`mkdir`, `mknod`, `symlink`, `link`,
+  `unlink`, `rmdir`, `rename` and an `open` with `O_CREAT`), even with a
+  trailing slash. They find the link itself, as Linux's walk to the parent
+  leaves it to them: `mkdir("/proc/self/fd/0/")` is `EEXIST`, and `unlink` of
+  it `ENOTDIR`. A link of `/dev` on the way is followed too, so a name in
+  `/dev/fd` is one of `/proc/self/fd`: a `rename` or `link` there is on
+  procfs, not `EXDEV`.
 
 - The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/key-users` and `/proc/keys` (above), `/proc/loadavg`, `/proc/locks` (above),
   `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/version` and the other system files (below), `/proc/net` and `/proc/sysvipc` (below), `/proc/sys` with only

@@ -2227,6 +2227,39 @@ mod exec {
         assert!(k.take_exec_memory().is_none());
     }
     #[test]
+    fn an_interpreter_is_found_through_the_links_of_proc() {
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/cwd", b"#!/proc/self/cwd/child\n"),
+            ("/link", b"#!/to/child\n"),
+            ("/fd", b"#!/proc/self/fd/90\n"),
+            ("/below", b"#!/proc/self/fd/90/x\n"),
+            ("/closed", b"#!/proc/self/fd/91\n"),
+            ("/null", b"#!/dev/null\n"),
+        ]);
+        k.files.fs().symlink(b"/proc/self/cwd", b"/to").unwrap();
+        m.write(GuestAddr(DATA), b"/child\0").unwrap();
+        // O_PATH, then dup2.
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0o10000000, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 33, [fd, 90, 0, 0, 0, 0]), 90);
+        let fail = |e: i32| Errno(e).to_syscall_return();
+        assert_eq!(run(&mut k, &mut t, &m, b"/below"), fail(20));
+        assert_eq!(run(&mut k, &mut t, &m, b"/closed"), fail(2));
+        assert_eq!(run(&mut k, &mut t, &m, b"/null"), fail(13));
+        for script in [&b"/cwd"[..], b"/link", b"/fd", b"/to/child"] {
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert_eq!(run(&mut c, &mut ct, &cm, script), 0, "{script:?}");
+        }
+        // The child's program is another process's link here.
+        let parent = k.process().pid;
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let name = format!("/proc/{parent}/fd/90");
+        assert_eq!(run(&mut c, &mut ct, &cm, name.as_bytes()), 0);
+        // A removed file runs as the program and not as an interpreter.
+        k.files.fs().unlink(b"/child", false).unwrap();
+        assert_eq!(run(&mut k, &mut t, &m, b"/fd"), fail(2));
+        assert_eq!(run(&mut k, &mut t, &m, b"/proc/self/fd/90"), 0);
+    }
+    #[test]
     fn the_interpreters_set_id_bits_count_not_the_scripts() {
         let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/child\n")]);
         k.files

@@ -1507,6 +1507,13 @@ still follow 7.0 and are moving to master
     is loaded: a later write to that file is not seen in a segment page
     nothing wrote yet, and a page past the end at `execve` stays `SIGBUS`
     when the file grows, where Linux maps both from the page cache.
+  - An interpreter, of a script or of an ELF program, that is a removed file
+    or a memfd (`#!/proc/self/fd/3`) is `ENOENT`, where Linux runs it. Such a
+    file runs as the program itself. The first program's script takes no
+    interpreter through the links of `/proc` either.
+  - A path that goes on below a descriptor's link (`/proc/self/fd/3/name`)
+    needs permission to search the directories above the descriptor's own
+    (`EACCES`), which Linux does not ask for there.
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
@@ -1973,7 +1980,10 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RECVOPTS` and every UDP one. A
+  `IP_RECVOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
+  Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
+  socket that is not connected are `EPIPE`, as without the flag, where Linux
+  connects it. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

@@ -40,6 +40,8 @@ runs:
         path: ${{ steps.key.outputs.dir }}
         key: ${{ steps.key.outputs.key }}
 
+    - uses: ./.github/actions/drop-microsoft-apt-source
+
     - id: install
       shell: bash
       env:

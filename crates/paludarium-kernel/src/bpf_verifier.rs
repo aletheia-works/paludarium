@@ -2761,7 +2761,7 @@ impl Walk {
     /// `check_helper_mem_access` of a helper's argument in `r`, which
     /// reads `bytes`: on the stack, or in a map's value.
     fn helper_read(&mut self, s: &mut State, r: u8, bytes: u32) -> Checked<()> {
-        read_ok(s, r)?;
+        pointer_arg(s, r)?;
         let bytes = i64::from(bytes);
         // A queue's, a stack's or a bloom filter's key has no bytes, which
         // the stack refuses before its bounds (and a value with them).
@@ -2865,7 +2865,7 @@ impl Walk {
 
     /// `check_func_arg` of `ARG_CONST_MAP_PTR` in R1: the map.
     fn map_arg(s: &State) -> Checked<u8> {
-        read_ok(s, 1)?;
+        pointer_arg(s, 1)?;
         match s.regs[1] {
             Reg::Ptr(Ptr::Map(map), _) => Ok(map),
             reg => refuse(
@@ -2958,7 +2958,7 @@ impl Walk {
             read_ok(s, 3)?;
             None
         } else {
-            read_ok(s, 2)?;
+            pointer_arg(s, 2)?;
             self.helper_write(s, 2, bytes)?
         };
         if id != func::MAP_PEEK_ELEM && shape.flags & F_RDONLY_PROG != 0 {
@@ -3037,11 +3037,12 @@ impl Walk {
     /// `ARG_PTR_TO_UNINIT_MEM` and `len` its `ARG_CONST_SIZE`, whose bytes
     /// the helper writes. A length the verifier does not know is taken by
     /// its bounds: none may be negative or 0, and the memory must hold the
-    /// greatest, all of whose bytes the helper may have written.
+    /// greatest, all of whose bytes the helper may have written. After the
+    /// reason to refuse the two, Linux master names them in a line more.
     fn load_bytes(&mut self, s: &mut State, relative: bool) -> Checked<()> {
         ctx_arg(s, 1, false)?;
         read_ok(s, 2)?;
-        read_ok(s, 3)?;
+        pointer_arg(s, 3)?;
         let to = s.regs[3];
         if !matches!(to, Reg::Ptr(Ptr::Stack(..) | Ptr::Value(..), _)) {
             return memory_type(3, to);
@@ -3054,27 +3055,30 @@ impl Walk {
                 return refuse(EACCES, format!("R4 type={} expected=scalar", reg_name(reg)));
             }
         };
-        if smin < 0 {
-            return refuse(
+        let sized = if smin < 0 {
+            refuse(
                 EACCES,
                 "R4 min value is negative, either use unsigned or 'var &= const'",
-            );
-        }
-        if least == 0 {
+            )
+        } else if least == 0 {
             // Linux prints the bounds as signed numbers.
-            return refuse(
+            refuse(
                 EACCES,
                 format!("R4 invalid zero-sized read: u64=[0,{}]", len as i64),
-            );
-        }
-        if len >= MAX_VAR_SIZE {
-            return refuse(
+            )
+        } else if len >= MAX_VAR_SIZE {
+            refuse(
                 EACCES,
                 "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'",
-            );
-        }
+            )
+        } else {
+            self.helper_write(s, 3, len as i64)
+        };
+        let written = sized.map_err(|(errno, reason)| {
+            let pair = "R3 and R4 memory, len pair leads to invalid memory access";
+            (errno, format!("{reason}\n{pair}"))
+        })?;
         let len = len as i64;
-        let written = self.helper_write(s, 3, len)?;
         if relative {
             read_ok(s, 5)?;
         }
@@ -3347,7 +3351,11 @@ fn ctx_offset(r: u8, off: i32, var: Scalar) -> Checked<()> {
 /// `check_func_arg` of `ARG_PTR_TO_CTX` in `r`, or of
 /// `ARG_PTR_TO_CTX_OR_NULL` when `nullable`, which takes 0 too.
 fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
-    read_ok(s, r)?;
+    if nullable {
+        read_ok(s, r)?;
+    } else {
+        pointer_arg(s, r)?;
+    }
     match s.regs[usize::from(r)] {
         reg if nullable && is_zero(reg) => Ok(()),
         // Linux may know it is 0.
@@ -3355,6 +3363,21 @@ fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
         Reg::Ptr(Ptr::Ctx(var), off) => ctx_offset(r, off, var),
         reg => refuse(EACCES, format!("R{r} type={} expected=ctx", reg_name(reg))),
     }
+}
+
+/// A register a helper takes for a pointer that is there: one that holds 0,
+/// or a pointer not yet checked for null, is refused whatever the helper
+/// wants it to point at (Linux master's line; 7.0 names the type).
+fn pointer_arg(s: &State, r: u8) -> Checked<()> {
+    read_ok(s, r)?;
+    let reg = s.regs[usize::from(r)];
+    if is_zero(reg) || matches!(reg, Reg::Ptr(Ptr::MaybeNull(..), _)) {
+        return refuse(
+            EACCES,
+            format!("Possibly NULL pointer passed to trusted R{r}"),
+        );
+    }
+    Ok(())
 }
 
 /// `check_reg_type` of a memory argument in `r` that is none of the types
@@ -4538,6 +4561,23 @@ mod tests {
     fn refused(insns: &[Insn]) -> (Errno, String) {
         let r = verify(insns, Options::default()).expect_err("accepted");
         (r.errno, r.line)
+    }
+
+    /// The refusal of a helper's memory in R3 and its size in R4: the
+    /// reason, then the line Linux master adds to it (since ab7fff217fd1;
+    /// the test machines' Linux 7.0 has none).
+    fn paired(errno: Errno, reason: &str) -> (Errno, String) {
+        let pair = "R3 and R4 memory, len pair leads to invalid memory access";
+        (errno, format!("{reason}\n{pair}"))
+    }
+
+    /// The refusal of a 0, or of what may be null, for a pointer in `r`, as
+    /// Linux master words it since 750f3770809a (7.0 names its type).
+    fn null(r: u8) -> (Errno, String) {
+        (
+            EACCES,
+            format!("Possibly NULL pointer passed to trusted R{r}"),
+        )
     }
 
     /// A digest of what the checks of each instruction's fields decide:
@@ -6950,7 +6990,7 @@ mod tests {
                 i(0x07, 2, 0, 0, -4),
                 call(1)
             ])),
-            eacces("R1 type=map_ptr_or_null expected=map_ptr")
+            eacces("Possibly NULL pointer passed to trusted R1")
         );
         // After it, the map is no number.
         assert_eq!(
@@ -7954,10 +7994,20 @@ mod tests {
                 "invalid read from stack R2 off=-4 size=8".into()
             )
         );
+        assert_eq!(refused(&[mov(1, 0), mov(2, 0), call(1), exit()]), null(1));
         assert_eq!(
-            refused(&[mov(1, 0), mov(2, 0), call(1), exit()]),
+            refused(&[mov(1, 8), mov(2, 0), call(1), exit()]),
             (EACCES, "R1 type=scalar expected=map_ptr".into())
         );
+        // A key of 0, and one that is a lookup's result no jump checked.
+        let mut p = ld_map(1, 3).to_vec();
+        p.extend([mov(2, 0), call(1), mov(0, 0), exit()]);
+        assert_eq!(refused(&p), null(2));
+        let mut p = unknown_key(3);
+        p.push(mov_reg(2, 0));
+        p.extend(ld_map(1, 3));
+        p.extend([call(1), mov(0, 0), exit()]);
+        assert_eq!(refused(&p), null(2));
         let mut p = vec![i(0x62, 10, 0, -4, 0)];
         p.extend(ld_map(1, 5));
         p.extend([mov_reg(2, 10), i(0x07, 2, 0, 0, -4), call(3), exit()]);
@@ -8536,8 +8586,9 @@ mod tests {
         ]);
         ok(&[mov_reg(6, 1), call(46), mov_reg(1, 6), call(47), exit()]);
         ok(&[call(122), mov(1, 0), call(122), exit()]);
+        assert_eq!(refused(&[mov(1, 0), call(46), exit()]), null(1));
         assert_eq!(
-            refused(&[mov(1, 0), call(46), exit()]),
+            refused(&[mov(1, 8), call(46), exit()]),
             (EACCES, "R1 type=scalar expected=ctx".into())
         );
         assert_eq!(
@@ -8574,37 +8625,37 @@ mod tests {
         ok(&load(&fp(-512), mov(4, 512)));
         assert_eq!(
             refused(&load(&fp(-8), mov(4, 16))),
-            (
-                Errno::EINVAL,
-                "invalid write to stack R3 off=-8 size=16".into()
-            )
+            paired(Errno::EINVAL, "invalid write to stack R3 off=-8 size=16")
         );
         assert_eq!(
             refused(&load(&fp(-2056), mov(4, 8))),
-            (EACCES, "invalid write to stack R3 off=-2056 size=8".into())
+            paired(EACCES, "invalid write to stack R3 off=-2056 size=8")
         );
         assert_eq!(
             refused(&load(&fp(-16), mov(4, 0))),
-            (EACCES, "R4 invalid zero-sized read: u64=[0,0]".into())
+            paired(EACCES, "R4 invalid zero-sized read: u64=[0,0]")
         );
         assert_eq!(
             refused(&load(&fp(-16), mov(4, -1))),
-            (
+            paired(
                 EACCES,
-                "R4 min value is negative, either use unsigned or 'var &= const'".into()
+                "R4 min value is negative, either use unsigned or 'var &= const'"
             )
         );
         assert_eq!(
             refused(&load(&fp(-16), mov(4, 1 << 29))),
-            (
+            paired(
                 EACCES,
-                "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'".into()
+                "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'"
             )
         );
         assert_eq!(
             refused(&load(&fp(-16), mov_reg(4, 10))),
             (EACCES, "R4 type=fp expected=scalar".into())
         );
+        assert_eq!(refused(&load(&[mov(3, 0)], mov(4, 8))), null(3));
+        // Before the size, whatever is wrong with it.
+        assert_eq!(refused(&load(&[mov(3, 0)], mov(4, 0))), null(3));
         assert_eq!(
             refused(&load(&[mov(3, 8)], mov(4, 8))),
             (
@@ -8644,9 +8695,9 @@ mod tests {
         ]);
         assert_eq!(
             refused(&p),
-            (
+            paired(
                 EACCES,
-                "write into map forbidden, value_size=8 off=0 size=8".into()
+                "write into map forbidden, value_size=8 off=0 size=8"
             )
         );
         p[2] = i(0x18, 1, 1, 0, 3);
@@ -8707,28 +8758,25 @@ mod tests {
         );
         assert_eq!(
             refused(&load(&[], &[and(15)], -16, &read)),
-            (EACCES, "R4 invalid zero-sized read: u64=[0,15]".into())
+            paired(EACCES, "R4 invalid zero-sized read: u64=[0,15]")
         );
         assert_eq!(
             refused(&load(&[], &[], -16, &read)),
-            (
+            paired(
                 EACCES,
-                "R4 min value is negative, either use unsigned or 'var &= const'".into()
+                "R4 min value is negative, either use unsigned or 'var &= const'"
             )
         );
         assert_eq!(
             refused(&load(&[], &[and((1 << 29) - 1), plus_one], -16, &read)),
-            (
+            paired(
                 EACCES,
-                "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'".into()
+                "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'"
             )
         );
         assert_eq!(
             refused(&load(&[], &[and(15), plus_one], -8, &read)),
-            (
-                Errno::EINVAL,
-                "invalid write to stack R3 off=-8 size=16".into()
-            )
+            paired(Errno::EINVAL, "invalid write to stack R3 off=-8 size=16")
         );
         // Into a value of 8 bytes.
         let value = |mask| {
@@ -8756,9 +8804,9 @@ mod tests {
         ok(&value(7));
         assert_eq!(
             refused(&value(15)),
-            (
+            paired(
                 EACCES,
-                "invalid access to map value, value_size=8 off=0 size=16\nR3 min value is outside of the allowed memory range".into()
+                "invalid access to map value, value_size=8 off=0 size=16\nR3 min value is outside of the allowed memory range"
             )
         );
     }
@@ -9291,7 +9339,10 @@ mod tests {
         // The bounds are checked as a write's.
         assert_eq!(
             refused(&load(&[], -4, 7, &done)),
-            einval("invalid variable-offset write to stack R3 var_off=(0x0; 0x7) off=-4 size=1")
+            paired(
+                Errno::EINVAL,
+                "invalid variable-offset write to stack R3 var_off=(0x0; 0x7) off=-4 size=1"
+            )
         );
     }
 

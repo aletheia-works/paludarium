@@ -352,6 +352,13 @@ static void reason(void) {
     if (explained && explained < processed) end = explained;
     const char *start = end;
     while (start > log_text && start[-1] != '\n') start--;
+    /* A helper's memory and size that are refused: master names them in a
+       line more after the reason, which is the same. */
+    static const char pair[] = "R3 and R4 memory, len pair leads to invalid memory access";
+    if (start > log_text && !strncmp(start, pair, sizeof pair - 1)) {
+        end = --start;
+        while (start > log_text && start[-1] != '\n') start--;
+    }
     /* Where an access is misaligned master writes one offset and 7.0 two. */
     const char *at = strstr(start, " access off ");
     if (!strncmp(start, "misaligned ", 11) && at && at < end) end = at + 7;
@@ -425,7 +432,7 @@ static void run(const char *name, struct prog_attr p) {
     close((int)fd);
 }
 
-/* A refusal's errno alone, where master's log adds lines after 7.0's. */
+/* A refusal's errno alone, where master's log is not 7.0's. */
 static void verdict(const char *name, struct prog_attr p) {
     long fd = bpf(PROG_LOAD, &p, sizeof p);
     if (fd < 0) {
@@ -559,6 +566,12 @@ static int case_verify(void) {
     do {                                                        \
         struct insn insns[] = {__VA_ARGS__};                    \
         run(name, attr(insns, COUNT(insns)));                   \
+    } while (0)
+/* The same, with the errno alone (verdict). */
+#define VERDICT(name, ...)                                      \
+    do {                                                        \
+        struct insn insns[] = {__VA_ARGS__};                    \
+        verdict(name, attr(insns, COUNT(insns)));               \
     } while (0)
 
 /* A key of 0 at fp-4, the map in R1 and R2 pointing at the key. */
@@ -762,11 +775,6 @@ static int case_maps(void) {
     /* An index that may take the access past the value, has no bound, or
        may be negative, and one too great to move a pointer by: refused,
        with master's log adding lines after 7.0's. */
-#define VERDICT(name, ...)                                      \
-    do {                                                        \
-        struct insn insns[] = {__VA_ARGS__};                    \
-        verdict(name, attr(insns, COUNT(insns)));               \
-    } while (0)
     VERDICT("read past the value at an index", INDEXED(7), LDX_H(0, 6, 0), EXIT());
     VERDICT("index of 32 bits", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), CALL(7), I(0xbc, 0, 0, 0, 0),
             I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
@@ -1129,7 +1137,6 @@ static int case_maps(void) {
         close(bound);
         close(used);
     }
-#undef VERDICT
 #undef VALUE_AT
 #undef CTX_INDEXED
 #undef ZERO_AT
@@ -1283,7 +1290,10 @@ static int case_context(void) {
     LOAD_MAPS("read through a moved context", ADD(1, 4), LDX_W(0, 1, 0), EXIT());
     LOAD_MAPS("helper of another type", CALL(9), EXIT());
     LOAD_MAPS("no such helper", CALL(212), EXIT());
-    LOAD_MAPS("cookie of a scalar", MOV(1, 0), CALL(SOCKET_COOKIE), EXIT());
+    /* Master calls a 0 for a pointer "Possibly NULL", where 7.0 names its
+       type: the errno alone, and the unit tests check the line. */
+    VERDICT("cookie of 0", MOV(1, 0), CALL(SOCKET_COOKIE), EXIT());
+    LOAD_MAPS("cookie of a scalar", MOV(1, 1), CALL(SOCKET_COOKIE), EXIT());
     LOAD_MAPS("cookie of a moved context", ADD(1, 8), CALL(SOCKET_COOKIE), EXIT());
     LOAD_MAPS("load no bytes", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 0), CALL(LOAD_BYTES),
               EXIT());
@@ -1304,7 +1314,8 @@ static int case_context(void) {
 #undef RANDOM_LEN
 #undef LOAD_TO
 #undef ZERO_AT
-    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
+    VERDICT("load bytes to 0", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 8), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("size not a scalar", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
               CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("load bytes into a read-only value", MOV_REG(6, 1), KEY4(rdonly), CALL(LOOKUP),
@@ -2029,6 +2040,11 @@ static void call(void) {
         int ctx = g.cur.r[6].kind == CTX && chance(90) ? 6 : 1;
         if (ctx != 1) EMIT(MOV_REG(1, ctx));
         if (g.cur.r[1].kind != CTX && ctx == 1) g.nondet = 1;
+        /* Master words the refusal of a 0, or of what may be null, for a
+           pointer its own way: a number that is neither. */
+        const struct reg *r1 = &g.cur.r[1];
+        if (ctx == 1 && (r1->kind == NULLABLE || (scalarish(r1) && r1->has && !r1->v)))
+            EMIT(MOV(1, 1));
         int32_t len = lens[rnd(COUNT(lens))];
         int16_t at = to[rnd(COUNT(to))];
         EMIT(MOV(2, offs[rnd(COUNT(offs))]));

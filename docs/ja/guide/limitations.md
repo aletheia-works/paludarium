@@ -827,7 +827,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   違うので、単体テストだけで確かめます。揃っていないアクセスはポインタのオフセットを二つでなく
   一つで示し、小さい負の数は 10 進です（022ac0750883）。スリープするプログラムは "Program of this
   type cannot be sleepable"（8cfb77d30920）で断り、"stack depth max %d" の前には関数ごとの深さが
-  ありません（c2e6c7de8830）。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
+  ありません（c2e6c7de8830）。ポインタが必要なヘルパーの引数が 0 か null かもしれないときは、
+  レジスタの型の違いではなく "Possibly NULL pointer passed to trusted R%d" です（750f3770809a）。
+  ヘルパーのメモリと長さの組を断るときは、理由のあとの行に "R%d and R%d memory, len pair
+  leads to invalid memory access" が付きます（ab7fff217fd1）。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが

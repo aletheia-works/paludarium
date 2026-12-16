@@ -11,8 +11,8 @@
    solicited-node group with va's link-layer address, and vb's solicited
    advertisement back with its own (ndisc_send_ns, ndisc_send_na), 86
    bytes each; one back, from B, takes none, as vb learnt va from the
-   solicitation. The case ends before the neighbours' timers (5 s) would
-   probe. */
+   solicitation. ICMPv6 counts the two on each side (/proc/net/snmp6). The
+   case ends before the neighbours' timers (5 s) would probe. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -169,6 +169,31 @@ static void delta(const char *name, unsigned long long before[4], const char *la
            now[1] - before[1], now[2] - before[2], now[3] - before[3]);
     memcpy(before, now, sizeof now);
 }
+/* Whether the Icmp6 line `line` of /proc/net/snmp6 is of what goes of
+   itself, again on Linux's timers (router solicitations and MLD reports),
+   or a sum with those. */
+static int itself(const char *line) {
+    static const char *const names[] = {"InMsgs", "OutMsgs", "RouterSolicits", "MLDv2Reports", "Type133", "Type143"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (strstr(line, names[i])) return 1;
+    return 0;
+}
+/* The Icmp6 lines of /proc/net/snmp6 that are not 0 or of what goes of
+   itself. */
+static void icmp6(const char *label) {
+    printf("-- ICMPv6, %s\n", label);
+    char text[16384];
+    int f = open("/proc/net/snmp6", O_RDONLY);
+    long n = f < 0 ? 0 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    text[n > 0 ? n : 0] = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        char name[64];
+        unsigned long long count = 0;
+        if (strncmp(line, "Icmp6", 5) || itself(line) || sscanf(line, "%63s %llu", name, &count) != 2 || !count) continue;
+        printf("%s %llu\n", name, count);
+    }
+}
 /* Writes `text` to `path`, showing nothing of how it went. */
 static void quietly(const char *path, const char *text) {
     int fd = open(path, O_WRONLY);
@@ -271,6 +296,7 @@ int main(int argc, char **argv) {
     struct pollfd ready = {.fd = rb, .events = POLLIN};
     printf(" taken=%d\n", poll(&ready, 1, 3000));
     delta("va", va, "the solicitation, its answer and the datagram");
+    icmp6("A");
 
     printf("setns=%ld\n", result(setns(ns_b, CLONE_NEWNET)));
     tally("vb", vb);
@@ -281,5 +307,6 @@ int main(int argc, char **argv) {
     ready.fd = ra;
     printf(" taken=%d\n", poll(&ready, 1, 3000));
     delta("vb", vb, "the datagram back, as vb knows va");
+    icmp6("B");
     return 0;
 }

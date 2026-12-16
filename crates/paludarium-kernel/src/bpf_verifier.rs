@@ -3,30 +3,29 @@
 //! program: its structure first (`check_subprogs`, the checks of every
 //! instruction's fields in `check_and_resolve_insns`, `check_cfg`), then
 //! every path from the first instruction (`do_check`), with the state of
-//! the registers and of the 512-byte stack along it.
+//! the registers and of the stack along it.
 //!
 //! The rule is that a program Linux rejects is never accepted. "Linux" is
 //! two kernels here: master, which the checks follow, and the x86-64 test
 //! machines' Linux 7.0. Where they decide differently, the program is
-//! rejected, so that the emulator accepts only what both accept:
-//! - master takes a stack of up to `MAX_BPF_STACK_JIT` bytes where its JIT
-//!   can, 7.0 512;
-//! - with `allow_ptr_leaks`, master makes a number of a pointer that a
-//!   multiplication, a shift or a bitwise operation is applied to, where
-//!   7.0 refuses it;
-//! - master takes an exit whose `src_reg` is `BPF_UNWIND_EXIT`;
-//! - with no BTF, master takes `BPF_LD_ABS`, `BPF_LD_IND` and
-//!   `bpf_tail_call` in a function other than the main program, where 7.0
-//!   refuses them (`check_abnormal_return`);
-//! - master refuses a recursive call before the walk ("recursive call from
-//!   %s() to %s()", `sort_subprogs_topo`, `EINVAL`), where 7.0 and the test
-//!   machines' kernel refuse it as the walk goes 9 frames deep (`E2BIG`),
-//!   which is what is done here, as the differential tests compare it with
-//!   that kernel; master's check comes once that kernel has it.
+//! rejected, so that the emulator accepts only what both accept, but for
+//! the stack, the calls, the exits and the arithmetic below, which are
+//! master's. What is left: with no BTF, master takes `BPF_LD_ABS`, `BPF_LD_IND` and
+//! `bpf_tail_call` in a function other than the main program, where 7.0
+//! refuses them (`check_abnormal_return`).
+//!
+//! An operation on a pointer other than an addition or a subtraction makes
+//! a number of it, of which nothing is known (7.0 refuses it). The loader
+//! may see pointers' values anyway (`allow_ptr_leaks`), and a number is
+//! never an address: every access through it is refused.
 //!
 //! Every function is static, as no program here has BTF: a call gives the
-//! callee a frame of its own, up to 8 frames, whose stacks add up to 512
-//! bytes, each rounded up to 16 as with the JIT the test machines run.
+//! callee a frame of its own, up to 16 frames, whose stacks add up to 2048
+//! bytes, each rounded up to 16, as master has it with its x86-64 JIT
+//! (`MAX_BPF_STACK_JIT`; 7.0 takes 8 frames and 512 bytes). A recursive call
+//! is refused before the walk, as master does (7.0 refuses it as the walk
+//! goes 9 frames deep, `E2BIG`). An exit may be master's `unwind_exit`,
+//! which in the main program is any other exit.
 //!
 //! The log lines are master's where the two kernels word them differently
 //! (a misaligned access, a sleepable program); unit tests check those.
@@ -67,6 +66,7 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 use paludarium_types::Errno;
+use std::rc::Rc;
 
 #[cfg(test)]
 mod pins;
@@ -87,8 +87,10 @@ const COMPLEXITY_LIMIT_INSNS: u32 = 1_000_000;
 const COMPLEXITY_LIMIT_JMP_SEQ: usize = 8192;
 /// The most states [`Memo`] keeps, with those it is walking from.
 const MEMO_STATES: usize = 1024;
-/// `MAX_BPF_STACK`.
-const MAX_STACK: i64 = 512;
+/// Master's `MAX_BPF_STACK_JIT` (`bpf_prog_stack_limit`): a frame's stack,
+/// and a chain of calls' together. Its smaller limit, 512, is for a program
+/// that calls `bpf_clone_redirect`, which a socket filter may not.
+const MAX_STACK: i64 = 2048;
 /// `BPF_MAX_VAR_OFF`.
 const MAX_VAR_OFF: i64 = 1 << 29;
 /// `BPF_MAX_VAR_SIZ`.
@@ -677,8 +679,10 @@ pub(crate) struct Verified {
 pub(crate) struct Rejection {
     pub(crate) errno: Errno,
     pub(crate) line: String,
-    /// `insn_processed` when it was refused.
-    pub(crate) processed: u32,
+    /// `insn_processed` when it was refused; none where the verifier had
+    /// not begun with the instructions (master's `err_prep`), as the log
+    /// then has no statistics.
+    pub(crate) processed: Option<u32>,
     pub(crate) max_stack_depth: u32,
 }
 
@@ -729,9 +733,15 @@ pub(crate) fn check_after(
         zext: vec![false; insns.len()],
         ..Walk::default()
     };
-    let result = walk
-        .bind_fd_array(options, maps)
-        .and_then(|()| late())
+    if let Err((errno, line)) = walk.bind_fd_array(options, maps) {
+        return Err(Rejection {
+            errno,
+            line,
+            processed: None,
+            max_stack_depth: 0,
+        });
+    }
+    let result = late()
         .and_then(|()| structure(insns, options, maps, &mut walk))
         .and_then(|()| walk.run(insns, options))
         .and_then(|()| walk.max_stack_depth(insns))
@@ -751,7 +761,7 @@ pub(crate) fn check_after(
         Err((errno, line)) => Err(Rejection {
             errno,
             line,
-            processed: walk.processed,
+            processed: Some(walk.processed),
             max_stack_depth: walk.max_depth,
         }),
     }
@@ -783,7 +793,7 @@ fn structure(
         i += fields(insns, i, options, maps, walk)?;
     }
     exclusive_maps(insns, &walk.maps)?;
-    cfg(insns)?;
+    cfg(insns, &walk.starts)?;
     // check_attach_btf_id: a socket filter cannot sleep. Master's words
     // (8cfb77d30920).
     if options.sleepable {
@@ -823,8 +833,11 @@ fn exclusive_maps(insns: &[Insn], maps: &[MapShape]) -> Checked<()> {
 
 /// `BPF_MAX_SUBPROGS`.
 const MAX_SUBPROGS: usize = 256;
-/// `MAX_CALL_FRAMES`.
-const MAX_CALL_FRAMES: usize = 8;
+/// Master's `BPF_UNWIND_EXIT`, the `src_reg` of an exit that goes on where
+/// the caller's `unwind_goto` (`BPF_UNWIND_GOTO`, the same number) says.
+const UNWIND: i32 = 1;
+/// Master's `MAX_CALL_FRAMES`.
+const MAX_CALL_FRAMES: usize = 16;
 
 /// `add_subprogs`: where each function starts, in order, the main
 /// program's at 0 and one at each target of a `BPF_PSEUDO_CALL`. The
@@ -1050,8 +1063,8 @@ enum Rule {
     /// A 64-bit `BPF_MOV` of a register with `off` [`ADDR_SPACE_CAST`]:
     /// `imm` names the address spaces, 1 to 0 or 0 to 1.
     AddrSpaceCast,
-    /// `may_goto`: `BPF_JMP | BPF_JCOND`, with no registers and an `imm` of
-    /// 0, or "invalid may_goto imm".
+    /// `may_goto`, and `unwind_goto`, whose `src_reg` is [`UNWIND`]:
+    /// `BPF_JMP | BPF_JCOND`, with no other register and an `imm` of 0, or "invalid may_goto imm".
     MayGoto,
 }
 
@@ -1107,7 +1120,7 @@ fn rule(insn: Insn) -> Rule {
             jmp::JA if wide => fields("BPF_JA", ZERO, ZERO, ANY, ZERO),
             jmp::JA => fields("BPF_JA", ZERO, ZERO, ZERO, ANY),
             jmp::EXIT if x || !wide => Rule::Never("BPF_EXIT"),
-            jmp::EXIT => fields("BPF_EXIT", ZERO, ZERO, ANY, ZERO),
+            jmp::EXIT => fields("BPF_EXIT", Some(&[0, UNWIND]), ZERO, ANY, ZERO),
             jmp::JCOND => Rule::MayGoto,
             _ => fields("BPF_JMP/JMP32", src, ANY, ANY, imm),
         },
@@ -1146,7 +1159,7 @@ fn insn_fields(insn: Insn) -> Checked<()> {
         ),
         Rule::MayGoto
             if insn.code == class::JMP | jmp::JCOND
-                && insn.src == 0
+                && i32::from(insn.src) <= UNWIND
                 && insn.dst == 0
                 && insn.imm == 0 =>
         {
@@ -1154,6 +1167,44 @@ fn insn_fields(insn: Insn) -> Checked<()> {
         }
         Rule::MayGoto => refuse(Errno::EINVAL, format!("invalid may_goto imm {}", insn.imm)),
     }
+}
+
+/// The functions each function calls, in the order of its instructions.
+fn callees(insns: &[Insn], starts: &[usize]) -> Vec<Vec<usize>> {
+    let calls = |f: usize| {
+        body(starts, insns.len(), f)
+            .filter(|&i| insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL)
+            .map(|i| {
+                let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
+                starts.binary_search(&start).unwrap_or(0)
+            })
+            .collect()
+    };
+    (0..starts.len()).map(calls).collect()
+}
+
+/// Refuses a function that calls itself, directly or through others, in any
+/// instruction, whether or not a path takes it (master's
+/// `sort_subprogs_topo`): a function that calls only functions known to end
+/// ends too, and where that leaves some, they call each other in a circle.
+/// With no BTF no function has a name to give.
+fn no_recursion(callees: &[Vec<usize>]) -> Checked<()> {
+    let mut ends = vec![false; callees.len()];
+    loop {
+        let more: Vec<usize> = (0..callees.len())
+            .filter(|&f| !ends[f] && callees[f].iter().all(|&g| ends[g]))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        for f in more {
+            ends[f] = true;
+        }
+    }
+    if ends.contains(&false) {
+        return refuse(Errno::EINVAL, "recursive call from () to ()");
+    }
+    Ok(())
 }
 
 /// The check of the program's shape, before any path is walked: from the
@@ -1168,9 +1219,9 @@ fn insn_fields(insn: Insn) -> Checked<()> {
 /// its end before the next, the fall-through first (after a call, the
 /// instructions that follow it before the function): which loop is named
 /// when there are several follows from that order. As Linux goes on past
-/// a loop, an instruction no way reaches and a jump into a BPF_LD_IMM64
-/// are named before it.
-fn cfg(insns: &[Insn]) -> Checked<()> {
+/// a loop, an instruction no way reaches, a jump into a BPF_LD_IMM64 and
+/// a recursive call ([`no_recursion`]) are named before it.
+fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
     #[derive(Clone, Copy, PartialEq)]
     enum Seen {
         Not,
@@ -1180,8 +1231,7 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
         Done,
     }
     /// A way out of an instruction: where it leads, and whether it is a
-    /// call, whose function may be one the way is in (recursion, which the
-    /// walk refuses as it goes 9 frames deep).
+    /// call, whose function may be one the way is in ([`no_recursion`]).
     #[derive(Clone, Copy)]
     struct Way {
         to: i64,
@@ -1276,6 +1326,7 @@ fn cfg(insns: &[Insn]) -> Checked<()> {
         }
         at += 1;
     }
+    no_recursion(&callees(insns, starts))?;
     match back_edge {
         Some((from, to)) => refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}")),
         None => Ok(()),
@@ -1472,6 +1523,13 @@ impl Slot {
             Slot::Narrow { size, .. } => spill_bytes(size),
         }
     }
+    /// Whether it holds one of a scalar's copies.
+    fn linked(&self) -> bool {
+        matches!(
+            self,
+            Slot::Spill(Reg::Scalar(_, link)) | Slot::Narrow { link, .. } if link.id != 0
+        )
+    }
     /// The bytes that are `STACK_ZERO`.
     fn zeros(self) -> u8 {
         match self {
@@ -1492,8 +1550,50 @@ fn slot_byte(at: i64) -> u8 {
     1 << ((-at - 1) % 8)
 }
 
-/// A frame's 512-byte stack, by 8-byte slot from the frame pointer down.
-type Stack = [Slot; (MAX_STACK / 8) as usize];
+/// A frame's stack, by 8-byte slot from the frame pointer down, as far as
+/// it was used: the slots past those are [`Slot::FRESH`]. The states of
+/// paths that left it as it was share it.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Stack(Rc<Vec<Slot>>);
+
+impl Stack {
+    /// The slot of the byte at `at` below the frame pointer.
+    fn index(at: i64) -> usize {
+        ((-at - 1) / 8) as usize
+    }
+    fn slot(&self, at: i64) -> Slot {
+        self.0.get(Self::index(at)).copied().unwrap_or(Slot::FRESH)
+    }
+    fn slot_mut(&mut self, at: i64) -> &mut Slot {
+        let index = Self::index(at);
+        let slots = Rc::make_mut(&mut self.0);
+        if slots.len() <= index {
+            slots.resize(index + 1, Slot::FRESH);
+        }
+        &mut slots[index]
+    }
+    /// Every slot, if one of them is `wanted`; else none, and the stack
+    /// stays shared.
+    fn slots_if(&mut self, wanted: impl Fn(&Slot) -> bool) -> &mut [Slot] {
+        if self.0.iter().any(wanted) {
+            Rc::make_mut(&mut self.0).as_mut_slice()
+        } else {
+            &mut []
+        }
+    }
+    /// Without the fresh slots at its end, so that equal stacks compare
+    /// equal.
+    fn trim(&mut self) {
+        let used = self
+            .0
+            .iter()
+            .rposition(|&s| s != Slot::FRESH)
+            .map_or(0, |i| i + 1);
+        if used < self.0.len() {
+            Rc::make_mut(&mut self.0).truncate(used);
+        }
+    }
+}
 
 /// Each register's `subreg_def`: the instruction that wrote its low 32
 /// bits only, if the last write did and nothing has read it as 64 bits
@@ -1528,7 +1628,8 @@ impl State {
     /// Each scalar's copies, in a register or spilled, in the order Linux
     /// collects them (`collect_linked_regs`): the current frame first and
     /// its callers' down to the first, in each the registers but the frame
-    /// pointer, then the stack's slots from its top.
+    /// pointer, then the stack's slots from its top (of a stack with no
+    /// copies, none).
     fn each_link(&mut self, mut f: impl FnMut(&mut Link, Option<&mut Scalar>)) {
         let frames = std::iter::once((&mut self.regs, &mut self.stack)).chain(
             self.callers
@@ -1542,7 +1643,7 @@ impl State {
                     f(link, Some(v));
                 }
             }
-            for slot in stack.iter_mut() {
+            for slot in stack.slots_if(Slot::linked) {
                 match slot {
                     Slot::Spill(Reg::Scalar(v, link)) => f(link, Some(v)),
                     Slot::Narrow { value, link, .. } => f(link, Some(value)),
@@ -1663,9 +1764,13 @@ impl State {
     }
     /// The state with its copies' IDs numbered in the order they are met:
     /// what a path does depends on which copies are of one value, not on
-    /// the numbers.
+    /// the numbers, nor on how far down it wrote nothing it can tell.
     fn canonical(&self) -> State {
         let mut state = self.clone();
+        state.stack.trim();
+        for caller in &mut state.callers {
+            caller.stack.trim();
+        }
         let mut seen: Vec<u32> = Vec::new();
         state.each_link(|link, _| {
             if link.id != 0 {
@@ -1714,7 +1819,8 @@ impl State {
         );
         for (regs, stack) in frames {
             regs.iter_mut().for_each(mark);
-            for slot in stack.iter_mut() {
+            let held = |slot: &Slot| matches!(slot, Slot::Spill(Reg::Ptr(Ptr::MaybeNull(_, i), _)) if *i == id);
+            for slot in stack.slots_if(held) {
                 if let Slot::Spill(reg) = slot {
                     mark(reg);
                 }
@@ -2028,7 +2134,7 @@ impl Walk {
             insn: 0,
             regs,
             subreg: [None; REGS],
-            stack: [Slot::FRESH; (MAX_STACK / 8) as usize],
+            stack: Stack::default(),
             subprog: 0,
             callers: Vec::new(),
         };
@@ -3058,7 +3164,7 @@ impl Walk {
             return Ok(Step::Next(i + 1));
         }
         if insn.op() == jmp::EXIT && !s.callers.is_empty() {
-            return func_exit(s);
+            return func_exit(s, insn);
         }
         jmp_op(s, insn, i)
     }
@@ -3094,7 +3200,7 @@ impl Walk {
         s.callers.push(Caller {
             regs: caller,
             subreg: caller_subreg,
-            stack: std::mem::replace(&mut s.stack, [Slot::FRESH; (MAX_STACK / 8) as usize]),
+            stack: std::mem::take(&mut s.stack),
             subprog: std::mem::replace(&mut s.subprog, subprog),
             ret: i + 1,
         });
@@ -3124,29 +3230,16 @@ impl Walk {
     /// `check_max_stack_depth`, after the walk: along every chain of calls
     /// from the main program, in the instructions' order, each function's
     /// stack rounded up to 16 bytes, as Linux does with the JIT on, adds up
-    /// to 512 bytes at most, and no chain is 8 frames deep. A chain is
-    /// followed only where it may go past either, so that the first one
+    /// to [`MAX_STACK`] bytes at most, and no chain is more than
+    /// [`MAX_CALL_FRAMES`] frames deep. A chain is followed only where it may go past either, so that the first one
     /// that does is the one Linux finds.
     fn max_stack_depth(&mut self, insns: &[Insn]) -> Checked<()> {
         let n = self.starts.len();
         let round = |f: usize| i64::from((self.depth[f].div_ceil(8) * 8).next_multiple_of(16));
-        let calls = |f: usize| {
-            body(&self.starts, insns.len(), f)
-                .filter(|&i| {
-                    insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL
-                })
-                .map(|i| {
-                    let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
-                    self.starts.binary_search(&start).unwrap_or(0)
-                })
-                .collect::<Vec<_>>()
-        };
-        let callees: Vec<Vec<usize>> = (0..n).map(calls).collect();
+        let callees = callees(insns, &self.starts);
         // For each function at each frame (1 the main program's), the
         // deepest stack of the chains below it and whether one of them goes
-        // past 8 frames. A recursive call, which the walk refuses as it goes
-        // 9 frames deep, may be in code the walk does not take: the frames
-        // keep this finite.
+        // past the most frames, in code the walk may not take.
         let mut below = vec![[None::<(i64, bool)>; MAX_CALL_FRAMES + 1]; n];
         fn measure(
             f: usize,
@@ -3213,8 +3306,8 @@ impl Walk {
 }
 
 /// Master's `tnum_strn` of a known value: in decimal up to
-/// `UNUM_MAX_DECIMAL`, and where it is a small negative number, which 7.0
-/// writes in hexadecimal as any other. The kernel's `%#llx` writes 0 as
+/// `UNUM_MAX_DECIMAL`, and from `SNUM_MIN_DECIMAL`, -32768, up to -1, which
+/// 7.0 writes in hexadecimal as any other. The kernel's `%#llx` writes 0 as
 /// `0x0`, unlike C's.
 fn known_value(v: u64) -> String {
     if v <= UNUM_MAX_DECIMAL {
@@ -3326,9 +3419,8 @@ fn write_ok(r: u8) -> Checked<()> {
 /// stored, and takes the spill a slot held. A pointer to a stack may not
 /// go into a caller's frame (`caller`).
 fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Store) -> Checked<()> {
-    let slot = ((-at - 1) / 8) as usize;
     let aligned = at % 8 == 0;
-    let old = stack[slot];
+    let old = stack.slot(at);
     // The bytes of a narrower spill: the rest keep STACK_ZERO
     // (mark_stack_slot_misc), and a spill's become STACK_MISC.
     // A narrower spill is a copy of the register only if the value fits
@@ -3370,7 +3462,7 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
             Slot::Bytes(if zero { kept | marked } else { kept & !marked })
         }
     };
-    stack[slot] = stored;
+    *stack.slot_mut(at) = stored;
     Ok(())
 }
 
@@ -3379,7 +3471,7 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
 /// top, or a scalar spill of the key's size from it. The spill's value is
 /// the register's whole, as Linux takes it.
 fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
-    let slot = stack[((-at - 1) / 8) as usize];
+    let slot = stack.slot(at);
     let off = ((-at - 1) % 8) as u32;
     let run = |bytes: u8| {
         (0..=off)
@@ -3476,7 +3568,7 @@ fn var_stack_bounds(
 /// less.
 fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
     for at in least..end {
-        let slot = &mut stack[((-at - 1) / 8) as usize];
+        let slot = stack.slot_mut(at);
         *slot = match *slot {
             Slot::Bytes(zeros) => Slot::Bytes(zeros & !slot_byte(at)),
             Slot::Spill(_) | Slot::Narrow { .. } => Slot::Bytes(0),
@@ -3496,7 +3588,7 @@ fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
     let zero = matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
     for at in least..end {
         let byte = slot_byte(at);
-        let slot = &mut stack[((-at - 1) / 8) as usize];
+        let slot = stack.slot_mut(at);
         let spill_of_zero = match *slot {
             Slot::Spill(Reg::Scalar(v, _)) | Slot::Narrow { value: v, .. } => v.known() == Some(0),
             _ => false,
@@ -3515,7 +3607,7 @@ fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
 /// spill of 0 as bytes of 0, where 7.0 does not: as where the two decide
 /// differently, it does as the one that refuses.
 fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
-    let zero = (least..end).all(|at| stack[((-at - 1) / 8) as usize].zeros() & slot_byte(at) != 0);
+    let zero = (least..end).all(|at| stack.slot(at).zeros() & slot_byte(at) != 0);
     if zero { value(0) } else { UNKNOWN }
 }
 
@@ -3536,8 +3628,7 @@ fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
 /// Linux's bounds may decide either way, as these may be wider, the copy
 /// is counted only.
 fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg> {
-    let index = ((-at - 1) / 8) as usize;
-    let slot = stack[index];
+    let slot = stack.slot(at);
     let read = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
     let known = |known: bool| Ok(if known { value(0) } else { UNKNOWN });
     let held = match slot {
@@ -3562,7 +3653,7 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
                     Link::NONE
                 };
                 let reg = Reg::Scalar(v, link);
-                stack[index] = Slot::Spill(reg);
+                *stack.slot_mut(at) = Slot::Spill(reg);
                 reg
             } else {
                 Reg::Scalar(v, link)
@@ -3597,7 +3688,7 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
                     },
                     (false, None) => link.counted(),
                 };
-                if let Slot::Narrow { link: kept, .. } = &mut stack[index] {
+                if let Slot::Narrow { link: kept, .. } = stack.slot_mut(at) {
                     *kept = link;
                 }
             }
@@ -3828,12 +3919,53 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
     }
 }
 
-/// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
-/// destination when `scalar_is_dst`), for a privileged loader, refusing
-/// what 7.0 or master refuses. A known scalar moves the fixed offset; one
-/// the verifier does not know moves a value's, a stack's or the context's
-/// variable offset, by the facts [`Scalar::moved`] has of the operation.
+/// What an operation of a pointer and a scalar gives (`scalar` is the
+/// destination when `scalar_is_dst`), for a privileged loader. Only a 64-bit
+/// sum or difference is still a pointer ([`moved_pointer`]); a 32-bit sum is
+/// refused, and all else is a number the verifier does not know, as in
+/// master (7.0 refuses what is neither sum nor difference).
+///
+/// That is safe whatever the number is: it is no address to any later
+/// check, and a privileged loader may have a pointer's bits as a number
+/// anyway, by a 32-bit difference. What may not be moved may not be made a
+/// number either, but for that difference.
 fn pointer_math(
+    insn: Insn,
+    ptr: Ptr,
+    base: i32,
+    scalar: Scalar,
+    scalar_is_dst: bool,
+) -> Checked<Reg> {
+    let dst = insn.dst;
+    let adds_nothing = insn.op() == alu::ADD && scalar.known() == Some(0);
+    let fixed_in_place = match ptr {
+        Ptr::MaybeNull(..) => Some(", null-check it first"),
+        Ptr::Map(_) if !adds_nothing => Some(""),
+        _ => None,
+    };
+    match (insn.op(), insn.class() == class::ALU64, fixed_in_place) {
+        (alu::SUB, false, _) => Ok(UNKNOWN),
+        (alu::ADD, false, _) => refuse(
+            EACCES,
+            format!("R{dst} 32-bit pointer arithmetic prohibited"),
+        ),
+        (_, _, Some(advice)) => refuse(
+            EACCES,
+            format!(
+                "R{dst} pointer arithmetic on {} prohibited{advice}",
+                ptr.name()
+            ),
+        ),
+        (alu::ADD | alu::SUB, true, None) => moved_pointer(insn, ptr, base, scalar, scalar_is_dst),
+        _ => Ok(UNKNOWN),
+    }
+}
+
+/// `ptr` at `base` with `scalar` added to it or taken from it. A known
+/// scalar moves the fixed offset; one the verifier does not know moves a
+/// value's, a stack's or the context's variable offset, by the facts
+/// [`Scalar::moved`] has of the operation.
+fn moved_pointer(
     insn: Insn,
     ptr: Ptr,
     base: i32,
@@ -3842,32 +3974,6 @@ fn pointer_math(
 ) -> Checked<Reg> {
     let op = insn.op();
     let dst = insn.dst;
-    if insn.class() != class::ALU64 {
-        if op == alu::SUB {
-            return Ok(UNKNOWN);
-        }
-        return refuse(
-            EACCES,
-            format!("R{dst} 32-bit pointer arithmetic prohibited"),
-        );
-    }
-    if let Ptr::MaybeNull(..) = ptr {
-        return refuse(
-            EACCES,
-            format!(
-                "R{dst} pointer arithmetic on {} prohibited, null-check it first",
-                ptr.name()
-            ),
-        );
-    }
-    if let Ptr::Map(_) = ptr
-        && !(scalar.known() == Some(0) && op == alu::ADD)
-    {
-        return refuse(
-            EACCES,
-            format!("R{dst} pointer arithmetic on {} prohibited", ptr.name()),
-        );
-    }
     let var = match ptr {
         Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
         _ => FIXED,
@@ -3889,42 +3995,19 @@ fn pointer_math(
         None => var_sane(ptr, scalar.signed().0)?,
     }
     sane_pointer(ptr, base, var)?;
-    let sub = match op {
-        alu::ADD => false,
-        alu::SUB => {
-            if scalar_is_dst {
-                return refuse(
-                    EACCES,
-                    format!("R{dst} tried to subtract pointer from scalar"),
-                );
-            }
-            if matches!(ptr, Ptr::Stack(..)) {
-                return refuse(
-                    EACCES,
-                    format!("R{dst} subtraction from stack pointer prohibited"),
-                );
-            }
-            true
-        }
-        alu::AND | alu::OR | alu::XOR => {
-            return refuse(
-                EACCES,
-                format!(
-                    "R{dst} bitwise operator {} on pointer prohibited",
-                    alu_name(op)
-                ),
-            );
-        }
-        _ => {
-            return refuse(
-                EACCES,
-                format!(
-                    "R{dst} pointer arithmetic with {} operator prohibited",
-                    alu_name(op)
-                ),
-            );
-        }
-    };
+    let sub = op == alu::SUB;
+    if sub && scalar_is_dst {
+        return refuse(
+            EACCES,
+            format!("R{dst} tried to subtract pointer from scalar"),
+        );
+    }
+    if sub && matches!(ptr, Ptr::Stack(..)) {
+        return refuse(
+            EACCES,
+            format!("R{dst} subtraction from stack pointer prohibited"),
+        );
+    }
     let (ptr, off) = match (scalar.known(), ptr) {
         (Some(value), _) => {
             let value = value as i64;
@@ -4125,7 +4208,7 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
             read_ok(s, 0)?;
             Ok(Step::Exit)
         }
-        jmp::JCOND => gap("may_goto"),
+        jmp::JCOND => gap("may_goto and unwind_goto"),
         op => {
             read_ok(s, insn.dst)?;
             if insn.x() {
@@ -4280,8 +4363,10 @@ fn helper_params(id: i32) -> Option<u8> {
 }
 
 /// `prepare_func_exit`: the callee's R0, which may not point into a stack,
-/// goes back to its caller, after the call.
-fn func_exit(s: &mut State) -> Checked<Step> {
+/// goes back to its caller, after the call. An `unwind_exit` needs an
+/// `unwind_goto` there, which the walk does not take (`jmp_op`), so it is
+/// refused either way.
+fn func_exit(s: &mut State, insn: Insn) -> Checked<Step> {
     let r0 = s.regs[0];
     if let Reg::Ptr(Ptr::Stack(..), _) = r0 {
         return refuse(Errno::EINVAL, "cannot return stack pointer to the caller");
@@ -4290,6 +4375,15 @@ fn func_exit(s: &mut State) -> Checked<Step> {
     let Some(caller) = s.callers.pop() else {
         return refuse(Errno::EFAULT, "");
     };
+    if i32::from(insn.src) == UNWIND {
+        return refuse(
+            Errno::EINVAL,
+            format!(
+                "unwind_exit, but no unwind_goto after the call at insn {}",
+                caller.ret - 1
+            ),
+        );
+    }
     let r0_subreg = s.subreg[0];
     s.regs = caller.regs;
     s.regs[0] = r0;
@@ -4504,8 +4598,10 @@ mod tests {
                 }
             }
         }
-        // Of 451,584 instructions, made before the checks were written anew.
-        assert_eq!((digest, refusals), (0x2dae_bfa7_7895_d275, 383_417));
+        // Of 451,584 instructions, made before the checks were written anew,
+        // less 8 refusals: the exit whose source is 1 at each of the 7
+        // offsets, and an unwind_goto back to itself, which is a back-edge.
+        assert_eq!((digest, refusals), (0x4a9b_7704_57bf_5fba, 383_409));
     }
 
     /// The programs of bpf-prog-ranges: in the first 24, what is known of
@@ -6291,7 +6387,7 @@ mod tests {
             einval("jump into the middle of ldimm64 insn 2")
         );
         assert_eq!(
-            refused(&[mov(0, 0), i(0x95, 0, 1, 0, 0)]),
+            refused(&[mov(0, 0), i(0x95, 0, 2, 0, 0)]),
             einval("BPF_EXIT uses reserved fields")
         );
         assert_eq!(refused(&[mov(11, 0), exit()]), einval("R11 is invalid"));
@@ -6409,10 +6505,10 @@ mod tests {
     }
 
     #[test]
-    fn the_stack_is_512_aligned_bytes_below_the_frame() {
+    fn the_stack_is_2048_aligned_bytes_below_the_frame() {
         assert_eq!(
-            refused(&[mov(0, 0), stx_dw(10, 0, -520), exit()]),
-            (EACCES, "invalid write to stack R10 off=-520 size=8".into())
+            refused(&[mov(0, 0), stx_dw(10, 0, -2056), exit()]),
+            (EACCES, "invalid write to stack R10 off=-2056 size=8".into())
         );
         assert_eq!(
             refused(&[ldx(0x18, 0, 10, 0), exit()]),
@@ -6431,6 +6527,16 @@ mod tests {
             ]),
             (EACCES, "misaligned stack access off -6+0 size 4".into())
         );
+        // Past the 512 bytes 7.0 has, what was written is read back.
+        ok(&[
+            mov(2, 7),
+            stx_dw(10, 2, -2048),
+            ldx(0x18, 3, 10, -2048),
+            mov(0, 0),
+            i(0x15, 3, 0, 1, 7),
+            mov_reg(0, 9),
+            exit(),
+        ]);
         // A pointer the program moves keeps its offset.
         ok(&[
             mov_reg(1, 10),
@@ -6443,19 +6549,69 @@ mod tests {
     }
 
     #[test]
-    fn pointer_arithmetic_is_7_0s() {
+    fn a_known_value_is_in_decimal_where_it_is_small() {
+        for (v, text) in [
+            (0, "0"),
+            (0xffff, "65535"),
+            (0x1_0000, "0x10000"),
+            (-1, "-1"),
+            (-32768, "-32768"),
+            (-32769, "0xffffffffffff7fff"),
+        ] {
+            assert_eq!(known_value(i64::from(v) as u64), text);
+        }
+    }
+
+    #[test]
+    fn pointer_arithmetic_is_linux_master_s() {
         let eacces = |line: &str| (EACCES, line.to_string());
         assert_eq!(
             refused(&[mov_reg(1, 10), i(0x17, 1, 0, 0, 8), mov(0, 0), exit()]),
             eacces("R1 subtraction from stack pointer prohibited")
         );
+        // Any other operation makes a number of the pointer, 64-bit or not,
+        // by a number or on one, however great; 7.0 refuses each.
+        for op in [
+            alu::MUL,
+            alu::DIV,
+            alu::MOD,
+            alu::AND,
+            alu::OR,
+            alu::XOR,
+            alu::LSH,
+            alu::RSH,
+            alu::ARSH,
+        ] {
+            for class in [class::ALU, class::ALU64] {
+                let by_imm = [mov_reg(2, 10), i(class | op, 2, 0, 0, 3)];
+                let by_reg = [mov_reg(2, 10), mov(3, 3), i(class | op | X, 2, 3, 0, 0)];
+                let on_number = [mov(2, 3), i(class | op | X, 2, 10, 0, 0)];
+                for p in [&by_imm[..], &by_reg, &on_number] {
+                    ok(&[p, &[mov_reg(0, 2), exit()]].concat());
+                    // It is no address, and nothing is known of it.
+                    assert_eq!(
+                        refused(&[p, &[ldx(0x10, 0, 2, 0), exit()]].concat()),
+                        eacces("R2 invalid mem access 'scalar'")
+                    );
+                    let equal = [i(0x15, 2, 0, 1, 0), mov_reg(0, 9), mov(0, 0), exit()];
+                    assert_eq!(refused(&[p, &equal].concat()), eacces("R9 !read_ok"));
+                }
+            }
+        }
+        ok(&[
+            mov_reg(1, 10),
+            i(0x57, 1, 0, 0, i32::MAX),
+            mov(0, 0),
+            exit(),
+        ]);
+        // Two pointers are still refused, and so is a shift past the width.
         assert_eq!(
-            refused(&[mov_reg(1, 10), i(0x27, 1, 0, 0, 2), mov(0, 0), exit()]),
-            eacces("R1 pointer arithmetic with *= operator prohibited")
+            refused(&[mov_reg(1, 10), i(0x2f, 1, 10, 0, 0), mov(0, 0), exit()]),
+            eacces("R1 pointer *= pointer prohibited")
         );
         assert_eq!(
-            refused(&[mov_reg(1, 10), i(0x57, 1, 0, 0, 2), mov(0, 0), exit()]),
-            eacces("R1 bitwise operator &= on pointer prohibited")
+            refused(&[mov_reg(1, 10), i(0x67, 1, 0, 0, 64), mov(0, 0), exit()]),
+            (Errno::EINVAL, "invalid shift 64".into())
         );
         assert_eq!(
             refused(&[mov_reg(1, 10), i(0x04, 1, 0, 0, 2), mov(0, 0), exit()]),
@@ -6801,6 +6957,38 @@ mod tests {
             refused(&inner(12, &[i(0x07, 1, 0, 0, 8)])),
             eacces("R1 pointer arithmetic on map_ptr prohibited")
         );
+        // What each operation makes of either, 64-bit or not. Only a 32-bit
+        // difference is a number, and only the map plus 0 is still the map.
+        let wide = "32-bit pointer arithmetic prohibited";
+        let null = "pointer arithmetic on map_ptr_or_null prohibited, null-check it first";
+        let map = "pointer arithmetic on map_ptr prohibited";
+        let on = |r: i32, line: &str| eacces(&format!("R{r} {line}"));
+        for imm in [0, 3] {
+            for op in [alu::ADD, alu::SUB, alu::MUL, alu::AND, alu::XOR, alu::LSH] {
+                for class in [class::ALU, class::ALU64] {
+                    let insn = |r: u8| [i(class | op, r, 0, 0, imm)];
+                    let (or_null, checked) = (unchecked(&insn(0)), inner(12, &insn(1)));
+                    match (op, class) {
+                        (alu::ADD, class::ALU) => {
+                            assert_eq!(refused(&or_null), on(0, wide));
+                            assert_eq!(refused(&checked), on(1, wide));
+                        }
+                        (alu::SUB, class::ALU) => {
+                            ok(&or_null);
+                            ok(&checked);
+                        }
+                        _ => {
+                            assert_eq!(refused(&or_null), on(0, null));
+                            if op == alu::ADD && imm == 0 {
+                                ok(&checked);
+                            } else {
+                                assert_eq!(refused(&checked), on(1, map));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -7999,12 +8187,12 @@ mod tests {
             einval("tail_call is not allowed in subprogs without BTF")
         );
         // check_cfg: code no path reaches, with a call in it; and recursion,
-        // direct or not, which the walk refuses 9 frames deep, as 7.0 does.
+        // direct or not, which 7.0 refuses as the walk goes 9 frames deep.
         assert_eq!(
             refused(&[mov(0, 0), exit(), mov(0, 0), call_by(-4), exit()]),
             einval("unreachable insn 2")
         );
-        let recursive = (E2BIG, "the call stack of 9 frames is too deep".to_string());
+        let recursive = einval("recursive call from () to ()");
         assert_eq!(
             refused(&[call_by(1), exit(), call_by(-1), exit()]),
             recursive
@@ -8017,8 +8205,7 @@ mod tests {
             refused(&[call_by(1), exit(), mov(0, 0), call_by(-4), exit()]),
             recursive
         );
-        // Recursion where the walk does not go: the stack check after it
-        // goes 8 frames deep.
+        // Recursion where the walk does not go.
         assert_eq!(
             refused(&[
                 mov(0, 0),
@@ -8028,7 +8215,7 @@ mod tests {
                 call_by(-1),
                 exit(),
             ]),
-            (E2BIG, "the call stack of 8 frames is too deep !".into())
+            recursive
         );
         // A jump back is still a back-edge, once every insn is reached.
         assert_eq!(
@@ -8209,7 +8396,29 @@ mod tests {
     }
 
     #[test]
-    fn the_calls_go_8_frames_and_512_bytes_deep_at_most() {
+    fn an_exit_may_unwind_from_the_main_program() {
+        // Master's unwind_exit, an exit whose source is 1.
+        let unwind = i(0x95, 0, 1, 0, 0);
+        let einval = |line: &str| (Errno::EINVAL, line.to_string());
+        ok(&[mov(0, 0), unwind]);
+        assert_eq!(
+            refused(&[mov(0, 0), i(0x95, 0, 2, 0, 0)]),
+            einval("BPF_EXIT uses reserved fields")
+        );
+        assert_eq!(
+            refused(&[mov(1, 0), call_by(2), mov(0, 0), exit(), mov(0, 0), unwind]),
+            einval("unwind_exit, but no unwind_goto after the call at insn 1")
+        );
+        // unwind_goto, which Linux takes after a call, is not verified here.
+        let goto = i(0xe5, 0, 1, 0, 0);
+        assert_eq!(
+            refused(&[call_by(3), goto, mov(0, 0), exit(), mov(0, 0), exit()]),
+            einval("paludarium: may_goto and unwind_goto are not verified yet")
+        );
+    }
+
+    #[test]
+    fn the_calls_go_16_frames_and_2048_bytes_deep_at_most() {
         // A chain of `n` functions, each calling the next, each with `bytes`
         // of its stack written.
         let chain = |n: usize, bytes: i16| {
@@ -8225,13 +8434,29 @@ mod tests {
             }
             p
         };
-        ok(&chain(8, 0));
+        ok(&chain(16, 0));
         assert_eq!(
-            refused(&chain(9, 0)),
-            (E2BIG, "the call stack of 9 frames is too deep".into())
+            refused(&chain(17, 0)),
+            (E2BIG, "the call stack of 17 frames is too deep".into())
         );
-        // 64 bytes each, rounded to 64: eight frames take 512.
-        ok(&chain(8, 64));
+        // 128 bytes each: sixteen frames take 2048.
+        ok(&chain(16, 128));
+        // As deep in code the walk does not take.
+        let untaken = [
+            &[
+                mov(0, 0),
+                i(0x15, 0, 0, 2, 0),
+                call_by(2),
+                mov(0, 0),
+                exit(),
+            ][..],
+            &chain(16, 0)[..],
+        ]
+        .concat();
+        assert_eq!(
+            refused(&untaken),
+            (E2BIG, "the call stack of 16 frames is too deep !".into())
+        );
         assert_eq!(stack_depth(&chain(2, 100)), vec![104, 104]);
         // max_stack_depth: the deepest chain, each function's rounded to 16.
         let max = |p: &[Insn]| verify(p, Options::default()).unwrap().max_stack_depth;
@@ -8251,19 +8476,20 @@ mod tests {
             ]),
             112
         );
-        // 104 rounds to 112: five frames take 560.
+        // 304 each: seven frames take 2128. 7.0 takes 512 bytes.
+        ok(&chain(5, 100));
         assert_eq!(
-            refused(&chain(5, 100)),
+            refused(&chain(7, 300)),
             (
                 EACCES,
-                "combined stack size of 5 calls is 560. Too large".into()
+                "combined stack size of 7 calls is 2128. Too large".into()
             )
         );
-        ok(&chain(4, 100));
+        ok(&chain(6, 300));
         // 8 bytes round to 16 for the JIT.
         assert_eq!(
             refused(&[
-                i(0x72, 10, 0, -504, 0),
+                i(0x72, 10, 0, -2040, 0),
                 call_by(2),
                 mov(0, 0),
                 exit(),
@@ -8273,7 +8499,7 @@ mod tests {
             ]),
             (
                 EACCES,
-                "combined stack size of 2 calls is 528. Too large".into()
+                "combined stack size of 2 calls is 2064. Too large".into()
             )
         );
         // A function the walk never enters uses no stack.
@@ -8354,8 +8580,8 @@ mod tests {
             )
         );
         assert_eq!(
-            refused(&load(&fp(-520), mov(4, 8))),
-            (EACCES, "invalid write to stack R3 off=-520 size=8".into())
+            refused(&load(&fp(-2056), mov(4, 8))),
+            (EACCES, "invalid write to stack R3 off=-2056 size=8".into())
         );
         assert_eq!(
             refused(&load(&fp(-16), mov(4, 0))),
@@ -8833,8 +9059,10 @@ mod tests {
             eacces("invalid unbounded variable-offset read from stack R6")
         );
         assert_eq!(
-            refused(&moved(-512, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),
-            eacces("invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-520 size=1")
+            refused(&moved(-2048, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),
+            eacces(
+                "invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-2056 size=1"
+            )
         );
         assert_eq!(
             refused(&moved(-4, &[and(7)], &byte)),
@@ -8993,8 +9221,10 @@ mod tests {
             einval("invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-8 size=8")
         );
         assert_eq!(
-            refused(&lookup(-516, 7, 4, &done)),
-            eacces("invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-516 size=8")
+            refused(&lookup(-2052, 7, 4, &done)),
+            eacces(
+                "invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-2052 size=8"
+            )
         );
         let mut unbounded = lookup(-16, 7, 4, &done);
         unbounded[3] = i(0xbc, 0, 0, 0, 0);

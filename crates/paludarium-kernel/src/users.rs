@@ -188,13 +188,15 @@ impl Namespace {
     pub(crate) fn shown(&self, ids: Ids, kernel: u32) -> u32 {
         self.id_of(ids, kernel).unwrap_or(OVERFLOW)
     }
-    /// The kernel user ID that the `si_uid` of a `kill` from a thread here,
-    /// of real user ID `kernel`, names for its receiver: the ID as this
-    /// namespace shows it, read here again, [`INVALID`] for one it does not
-    /// map. Linux's `prepare_kill_siginfo` writes the ID as the sender's
-    /// namespace shows it, which `send_signal_locked` reads in that
-    /// namespace for a receiver of another.
-    pub(crate) fn kill_uid(&self, kernel: u32) -> u32 {
+    /// The kernel user ID that the `si_uid` of a `tkill`, `tgkill` or
+    /// `pidfd_send_signal` from a thread here, of real user ID `kernel`,
+    /// names for its receiver: the ID as this namespace shows it, read here
+    /// again, [`INVALID`] for one it does not map. Linux's
+    /// `prepare_kill_siginfo` writes the ID as the sender's namespace shows
+    /// it, which `send_signal_locked` reads in that namespace for a receiver
+    /// of another. `kill` names the ID itself, as in Linux master
+    /// (306d71b09190).
+    pub(crate) fn sent_uid(&self, kernel: u32) -> u32 {
         self.kernel_of(Ids::User, self.shown(Ids::User, kernel))
             .unwrap_or(INVALID)
     }

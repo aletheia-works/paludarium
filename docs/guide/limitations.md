@@ -130,14 +130,16 @@ still follow 7.0 and are moving to master
   `EBADF` first), and does not count such a `preadv` or `pwritev` in
   `/proc/<pid>/io`. The differential tests do not compare this; unit tests
   cover it.
-- **`socketpair`'s array on a late failure**: the numbers are stored
-  before the sockets are made, as in Linux v7.0's `__sys_socketpair`. So
-  a family, protocol or type with no sockets, or one with no socket pairs,
-  leaves the numbers in the array, and an unwritable array is `EFAULT`
-  before those errors. Linux master (since its 65734bbe4a9f) stores them
-  only once both sockets are made. This follows v7.0, which the
-  differential tests compare, until the runners' kernel has master's
-  change.
+- **Where Linux 7.0 differs in signals, `mq_notify` and `socketpair`**: these
+  follow Linux master, and where 7.0 differs the unit tests alone check them.
+  A `kill` to a process of another user namespace shows the sender's own
+  user ID in `si_uid` even before the sender's `uid_map` is written (since
+  306d71b09190; 7.0 shows the overflow ID, 65534). `mq_notify` refuses
+  `SIGEV_SIGNAL` with signal 0 (`EINVAL`, since 1184f5e82009; 7.0 takes it).
+  `socketpair` stores the numbers only once both sockets are made (since
+  65734bbe4a9f; 7.0 stores them first, so they stay in the array of a call
+  that fails for its family, protocol or type, and an unwritable array is
+  `EFAULT` before those errors).
 - **`statx`'s `STATX_ATTR_VERITY` in `stx_attributes_mask`**: every file
   has it, as in Linux master (since its f9e450420da2), where Linux 7.0, on
   the CI runners, says it only for a file system with fs-verity. The
@@ -268,9 +270,9 @@ still follow 7.0 and are moving to master
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
-  it is closed. Of `snmp` and `snmp6`, only TCP's and UDP's counters count,
-  and the rest are 0: IP's and ICMP's packets (so no `IcmpMsg` line, nor
-  ICMPv6 type by number, shows); TCP's `InCsumErrors`, as no segment is
+  it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
+  `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
   memory; and the `UdpLite` and `UdpLite6` lines, which Linux master no
@@ -279,7 +281,13 @@ still follow 7.0 and are moving to master
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. Of a SYN that
   nothing answers through a veth device, only the first counts, not those
-  sent again, nor that it came.
+  sent again, nor that it came. Of ICMPv6, neither what Linux sends again on
+  its timers counts (solicitations, router solicitations, MLD reports), nor
+  duplicate address detection, nor the probes of a neighbour whose entry
+  ages, as none is sent here. A connection that nobody answers ARP or
+  neighbour discovery for counts a host unreachable for each SYN that waited
+  less than 3 seconds, where on Linux one sent again just then may count
+  too, and none once its socket is closed.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT` and there is no `/proc/net/udplite`, where Linux v7.0
   has both. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
@@ -920,16 +928,21 @@ still follow 7.0 and are moving to master
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
   (`struct bpf_map`) and what is past its name,
   `BPF_LD_IMM64` of BTF IDs and of functions (and so callbacks),
-  `may_goto`, indirect jumps, and
+  `may_goto` and `unwind_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
   takes a bounded loop from a privileged loader), once the shape's other
-  checks have passed, as Linux makes them past the loop. A recursive call is
-  refused as the test machines' 7.0 refuses it, as the walk goes 9
-  frames deep ("the call stack of 9 frames is too deep", `E2BIG`), not
-  before the walk as master does ("recursive call from %s() to %s()",
-  `EINVAL`): the differential tests compare the line with that kernel,
-  and master's check comes here once it has it. What the verifier knows
+  checks have passed, as Linux makes them past the loop. The
+  calls and the stack are master's where the test machines' 7.0 differs,
+  so the unit tests alone check them: a recursive call is refused before
+  the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
+  walk goes 9 frames deep, `E2BIG`), calls go 16 frames deep (8 in 7.0),
+  a chain of them takes 2048 bytes of stack, as with master's x86-64 JIT
+  (512 in 7.0), and an exit may have master's `BPF_UNWIND_EXIT` as its
+  source ("BPF_EXIT uses reserved fields" in 7.0). So is the arithmetic on
+  a pointer that neither adds nor subtracts, which makes a number of it
+  (7.0 refuses it, "R%d pointer arithmetic with %s operator prohibited"
+  and others, `EACCES`). What the verifier knows
   of a scalar is never more than Linux knows, and is less in places, so
   it may walk both ways of a jump Linux knows goes one way. It follows,
   as Linux does, a division or a remainder only by a known value (a
@@ -1027,7 +1040,10 @@ still follow 7.0 and are moving to master
   is invalid", `EFAULT` in 7.0), one above 4096 `E2BIG` ("fd_array has
   too many entries (%u, max %u)"; 7.0 takes up to `U32_MAX / 4` and reads
   them), and an index at or past the count `EINVAL` ("fd_idx %u out of
-  bounds, fd_array_cnt %u"; 7.0 reads the array there). Master's "fd_idx
+  bounds, fd_array_cnt %u"; 7.0 reads the array there). The log of a
+  program refused for an entry that `fd_array_cnt` binds, or for a last
+  instruction that is half of a `BPF_LD_IMM64`, has the reason alone, as
+  in master, where 7.0 adds the statistics. Master's "fd_idx
   %u is not a map" for an entry that is a BTF (7.0's "fd %d is not
   pointing to valid bpf_map") never comes, as there are no BTF objects
   here. The hash of a map made with `excl_prog_hash` is compared where
@@ -1249,21 +1265,20 @@ still follow 7.0 and are moving to master
   `ECANCELED` posts before the notification of a send that ended, where
   Linux posts it after. A futex wait that a wake took goes on at the end
   of the call that woke it, where Linux adds its task work as it wakes
-  it. The futex requests follow the test runners' kernel (7.0) where
-  Linux master differs, and the differential tests do not compare these
-  points. Master's cancelled wait
-  fails its link and posts even with `IOSQE_CQE_SKIP_SUCCESS`
-  (9a7cbe50dd95); its wake that finds another word of a woken vector
-  (`IORING_OP_FUTEX_WAITV`) takes that word from its queue, and the vector
-  gives the last index woken, not the first (7faaa6812aba); and its thread
-  that exits alone cancels only its waits on a private word
-  (4d327bbd1cd2). A wake here also finds a private wait queued before the
+  it. The futex requests follow Linux master where the test runners'
+  kernel (7.0) differs, and the differential tests do not compare these
+  points. On 7.0, a cancelled wait does not fail its link, and
+  `IOSQE_CQE_SKIP_SUCCESS` skips its completion (master's 9a7cbe50dd95); a
+  wake that finds another word of a woken vector (`IORING_OP_FUTEX_WAITV`)
+  leaves that word queued, and the vector gives the first index woken, not
+  the last (7faaa6812aba); and a thread that exits alone cancels its waits
+  on a shared word too (4d327bbd1cd2). A wake here also finds a private wait queued before the
   process's first thread, as master does (3eff68bce255), where 7.0 misses
   it once that thread gives the process its own futex hash. An
   `IORING_OP_WAITID` whose child changed looks again at the next checkpoint
   of any thread, or within 10 ms of its submitter's wait, where Linux's
-  wake adds its task work at once. It follows 7.0 where master differs,
-  and the differential tests do not compare these points. Master's waitid
+  wake adds its task work at once. It follows master where 7.0 differs,
+  and the differential tests do not compare these points. A waitid
   on a nonblocking pidfd with no event gives `EAGAIN`, as the call does
   (c82621eb2c9a), where 7.0 gives 0. 7.0 writes a siginfo of no child with
   the code, PID, user and status the request's storage held before, which
@@ -1271,8 +1286,13 @@ still follow 7.0 and are moving to master
   after the submitting thread exited fails it with `ECANCELED` and writes
   no siginfo, as master's 14572de82e50 and 2cf20c4e0f72 have it, where 7.0
   looks from a kernel worker. A cancellation with `IORING_ASYNC_CANCEL_ALL`
-  counts the waitid requests, and the futex waits, once for each search,
-  as 7.0 does, where master counts each one (21ddbb14f7c3).
+  counts each waitid request and futex wait, as master does (21ddbb14f7c3),
+  where 7.0 counts those one search finds once; the differential tests
+  leave that count out. A request that ends with an error fails its link
+  whatever its operation, and posts even with `IOSQE_CQE_SKIP_SUCCESS`, as
+  in master (9ed19503a7b3). On 7.0 only some do: a failed
+  `IORING_OP_MKDIRAT` or `IORING_OP_FSYNC`, for one, lets its link go on,
+  so the differential tests leave those links out.
   Large completions follow 7.0 where master changed them after it, and
   the differential tests do not compare these points. In master, a
   completion that is no request's zeros the other 16 bytes of a 32-byte
@@ -1401,21 +1421,18 @@ still follow 7.0 and are moving to master
   restrictions that master closed. The differential tests do not compare
   them, as the runners' kernel may or may not carry the fixes.
   A process's
-  whole exit leaves the requests its threads submitted that wait for their
-  files waiting, as Linux 7.0, the kernel the differential tests run on,
-  does for a thread that exits alone: they fail with `ECANCELED` once their
-  files are ready, and a link's next request that still waits to run fails
-  with `EFAULT`, as an exiting thread's does. Linux master cancels them at
-  once in that exit (`io_task_group_exiting`), running a link's next
-  request before the thread is exiting. This follows master once the test
-  runners' kernel does. A huge page of a
+  whole exit cancels the requests its threads submitted at once, as Linux
+  master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel
+  the differential tests run on, leaves them waiting, as for a thread that
+  exits alone: they fail with `ECANCELED` once their files are ready. So the
+  differential tests do not look for them before that. A huge page of a
   registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
   has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
   `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
-  operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
-  7.0, the kernel the differential tests run on; Linux master's
-  `io_async_cancel_prep` refuses it with `EINVAL`. This follows master once
-  the test runners' kernel does.
+  operation past `IORING_OP_LAST` is refused with `EINVAL`, as Linux
+  master's `io_async_cancel_prep` does (85a58309c0d5). On Linux 7.0, the
+  kernel the differential tests run on, it finds no request (`ENOENT`), so
+  they leave it out.
   A file without a position (a pipe, a socket, a terminal, an eventfd) is
   taken as one that can be polled, which decides when a read uses a ring's
   buffer and whether a transfer waits for it.
@@ -1709,6 +1726,10 @@ still follow 7.0 and are moving to master
   (which can only matter where both are in `/proc`, which most such calls
   refuse). The device a proc file system `mount` or `fsmount` made has
   stays taken once it is unmounted, where Linux frees it for the next.
+- **A mount on a file in a process's `net`**: nothing is mounted there
+  (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
+  fix mounts on it and loses the mount at the next lookup. A unit test checks
+  this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts; any other type is `ENODEV`, as from a
   kernel without it, for `fsopen` too. A proc file system may be
@@ -1720,13 +1741,19 @@ still follow 7.0 and are moving to master
   `/dev` (or with `mount_setattr` on a tree that has one), proc's own
   options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
   names, give `EOPNOTSUPP`, so a program
-  learns they are not supported, as do `fsmount`'s
+  learns they are not supported, as does a mount of a file of another file
+  system, or of a tmpfs, on a file or directory in a proc file system that
+  `mount` made on `/proc`. Made at another place, such a mount shows there,
+  but not by way of `self` or `thread-self` for a file of the caller's, nor
+  once `pivot_root` or a move makes the place `/proc`. A bind mount of what
+  is generated becomes read-only while a file is open for writing through
+  it, where Linux gives `EBUSY`. Not supported either are `fsmount`'s
   `FSMOUNT_NAMESPACE` (new in Linux master), `fspick` of `/proc` or
   `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). Unique mount IDs and mount
+  checks of its user namespace's descriptor). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
-  with the host's (the first namespace's ID is Linux's 8), and the
-  namespace files take no `NS_GET_ID`. `statmount`'s
+  with the host's (the first namespaces' IDs are Linux's 1 to 8).
+  `statmount`'s
   `propagate_from` is found from the namespace's root, as mountinfo's is;
   its `STATMOUNT_BY_FD` of a detached tree's mount is `ENOENT`, as Linux's
   is for one alone in its anonymous namespace, and finds a mount by where
@@ -2069,12 +2096,13 @@ still follow 7.0 and are moving to master
   `rt6_check_neigh` does among routes of one metric. Of an IPv6 multipath
   route's hops through the device asked for, the flow's hash picks one, as
   Linux 7.0 does; Linux master takes the hop the lookup found
-  (`have_oif_match` in `ip6_pol_route`). An IPv6 connection
-  takes a multipath route's hop by the hash of its addresses and protocol,
-  as Linux 7.0 and 7.1 do, and its answers by theirs; from 7.2 Linux takes
-  it by the connection's own random hash and takes another as a segment
-  sent again draws a new one (`ip6_ecmp_set_mp_hash`,
-  `sk_rethink_txhash`), but here a connection's path is settled as it
+  (`have_oif_match` in `ip6_pol_route`). Under
+  `fib_multipath_hash_policy` 0 an IPv6 connection takes a multipath
+  route's hop by a random hash of its own, and its answers by one of
+  theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
+  the hash of their addresses and protocol; unit tests check it, as the
+  differential tests run on 7.0. Linux master also takes another hop as a segment
+  sent again after a timeout draws a new hash (`sk_rethink_txhash`), but here a connection's path is settled as it
   opens, so a hop whose answers do not come back fails it. A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
@@ -2340,8 +2368,10 @@ still follow 7.0 and are moving to master
   `EPERM`; and a PID namespace with no init yet takes no task once the init
   of one above it has exited (`ENOMEM`), as master does since b64a9f67e082,
   where 7.0 looks at the namespace itself alone. The unit tests alone check
-  both. A namespace file has no `NS_GET_ID` (`ENOTTY`), and the
-  numbers of new namespaces are not Linux's, which reuses freed ones.
+  both. The inode numbers of new namespaces are not Linux's, which
+  reuses freed ones. `listns` lists a namespace as long as anything holds
+  it, where Linux leaves out one that only, for example, the credentials of
+  an open file or a socket still hold (its active reference count).
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size

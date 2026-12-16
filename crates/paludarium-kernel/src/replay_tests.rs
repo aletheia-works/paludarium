@@ -68,7 +68,7 @@ impl Guest {
     }
     /// The process exits with `code`.
     fn exit(mut self, code: i32) {
-        finish(&mut self.k, &self.t, &self.m, ExitStatus::Exited(code));
+        finish(&mut self.k, &mut self.t, &self.m, ExitStatus::Exited(code));
     }
     fn alloc(&mut self, len: usize) -> u64 {
         let at = self.top;

@@ -28,6 +28,9 @@ is older than master (Linux 7.0 when this was written). So:
   than a differential test. Once the runner's kernel has master's behaviour,
   the row goes into the comparison.
 
+Every night the differential tests also run on the newest tagged Linux, which is
+close to master ([The latest kernel](#the-latest-kernel)).
+
 ## Differential tests
 
 The same guest program runs on a real x86-64 Linux and on paludarium, and the
@@ -213,6 +216,39 @@ CI run produces them afresh on an x86-64 Linux runner.
   before a release, so a Debian update that breaks a program blocks a release
   until the emulator is fixed; the versions are kept with the results.
 
+## The latest kernel
+
+Every night the differential suites of `ci.yml` run on the newest tagged Linux,
+release candidates included, rather than the runner's kernel
+(`latest-kernel.yml`). The kernel is Ubuntu's mainline build of the tag, with no
+patches of Ubuntu's; `ci/latest-kernel/kernel.json` pins its version, URLs and
+SHA-256, which are checked before it is used. The pin moves to a newer tag by
+hand, in a pull request. As a runner cannot change its own
+kernel, both the native and the emulated side run in a virtual machine under KVM,
+set up as the `differential` job sets up the runner. Without KVM the job fails,
+as a CPU that QEMU emulates is not evidence. The native JIT's comparison and
+coverage do not run there.
+
+`ci/latest-kernel/known-differences.txt` names the cases that differ there, one
+a line with a short reason. It is a list of work left to do, not a way to skip
+tests:
+
+- Every case runs every night, whether the list names it or not.
+- The pull request that fixes a case takes its line out of the list.
+- The job fails for a difference the list does not name, for a listed case that
+  no longer differs or no longer exists, and for a suite that does not end.
+- A line is added when a newer kernel brings a difference, or for one just found
+  in the pinned kernel; never to let a change to the emulator or a guest pass.
+
+A listed case is compared only as a whole: while it is in the list, another
+difference in the same case goes unseen there. The runner's kernel still checks
+it on every pull request.
+
+`ci-ok` does not need this job. A failure is reported as the other nightly checks'
+are, in the Issue that `nightly.yml` opens, which names the job. The job's summary
+names the cases, and its artifact holds what each suite printed. A pull request
+that changes `ci/latest-kernel/` runs the job too.
+
 ## Fuzzing
 
 Fifteen targets (decoding, ELF loading, system call arguments, filesystem
@@ -363,7 +399,7 @@ every test passing.
 | When | What |
 |---|---|
 | Every pull request | unit tests on Linux, macOS and Windows (when the change can reach them, below); lint; dependency checks; the WebAssembly build; differential tests on x86-64 Linux, also with the native JIT; coverage; probe, aube, ripgrep and coreutils differential tests; acceptance tests in the four WebAssembly environments (Safari when the change can reach the Wasm module, below) and in WebKit on x86-64 Linux, which include the x87 process cases compared byte for byte with x86-64 Linux; fuzzing of the seven pull-request targets the change can affect (above) |
-| Every night | fuzzing of the 15 targets; differential tests on macOS and Windows; Debian's own programs on x86-64 Linux, with and without the native JIT; the four WebAssembly environments and WebKit on x86-64 Linux with and without the JIT; the performance measurement |
+| Every night | fuzzing of the 15 targets; differential tests on x86-64 Linux with the newest tagged kernel, and on macOS and Windows; Debian's own programs on x86-64 Linux, with and without the native JIT; the four WebAssembly environments and WebKit on x86-64 Linux with and without the JIT; the performance measurement |
 | Every day | every scheduled workflow is checked to have started on time; one that failed to start, did not run or was disabled opens an Issue |
 | Every week | the pinned nightly Rust, the workspace's `rust-version` (the latest stable Rust) and the aube, ripgrep and coreutils guests move to their latest releases, each in a pull request that merges itself once its checks pass |
 | Before a release | all of the above on the exact code being released (below) |

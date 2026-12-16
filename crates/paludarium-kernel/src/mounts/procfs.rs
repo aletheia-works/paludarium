@@ -2,7 +2,6 @@
 //! `fs/proc/root.c`): the options `proc_parse_param` takes, the checks
 //! before the mount is made, and the mount itself, whose files are those of
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
-use paludarium_host::HostFs;
 use paludarium_types::Errno;
 use paludarium_vfs::mount_flags as mnt;
 
@@ -68,15 +67,17 @@ impl Procfs {
     /// `FS_USERNS_MOUNT`, `EPERM`); in a mount namespace that the first
     /// user namespace does not own, a proc file system already wholly
     /// there, whose locked flags the new one keeps, and whose locks it
-    /// takes (`mount_too_revealing`, `EPERM`); then, as for a tmpfs, the
-    /// caller's mounts (`EINVAL`) and a directory (`ENOTDIR`). The new
-    /// mount's files are the kernel's own `/proc`'s, so a read-only one,
-    /// which they could not keep from being written, and one with
-    /// `nosymfollow` are not supported (`EOPNOTSUPP`).
+    /// takes (`mount_too_revealing`, `EPERM`); then, as for a tmpfs, a
+    /// target that takes a mount ([`super::lock_mount`]), the caller's
+    /// mounts (`EINVAL`) and a directory (`ENOTDIR`). The new mount's files
+    /// are the kernel's own `/proc`'s, so a read-only one, which they could
+    /// not keep from being written, and one with `nosymfollow` are not
+    /// supported (`EOPNOTSUPP`).
     pub(super) fn mount(
         self,
         c: &Context<'_>,
         target: &[u8],
+        refused: bool,
         sb_flags: u64,
         mut mount_flags: u32,
     ) -> Result<u64, Errno> {
@@ -87,10 +88,11 @@ impl Procfs {
         mount_flags |= self.read_only(sb_flags);
         let namespaced = c.files.namespaced();
         let locks = Self::revealing(c, mount_flags)?;
+        super::lock_mount(refused)?;
         if !super::check_mnt(c, &namespaces.mnt) {
             return Err(Errno::EINVAL);
         }
-        if namespaced.metadata(target, false)?.mode & 0o170000 != 0o040000 {
+        if !crate::files::mounts_directory(c, target)? {
             return Err(Errno::ENOTDIR);
         }
         if mount_flags & (mnt::READONLY | mnt::NOSYMFOLLOW) != 0 {

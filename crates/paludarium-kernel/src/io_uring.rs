@@ -734,8 +734,9 @@ struct Hashed {
     opcode: u8,
     file: usize,
     /// Its file is a ring, taken by its descriptor (`REQ_F_INFLIGHT`,
-    /// `io_file_get_normal`), which the exit of its thread alone cancels it
-    /// for too.
+    /// `io_file_get_normal`), or its link has a tracked request
+    /// ([`tracked`]), which the exit of its thread alone cancels it for
+    /// too.
     tracked: bool,
     cancelled: bool,
     seq: Option<u32>,
@@ -1902,17 +1903,16 @@ impl Ring {
                 }
             }
             OP_ASYNC_CANCEL => {
-                // `io_async_cancel_prep`, as Linux 7.0 (the CI kernel) has it:
+                // `io_async_cancel_prep`, as Linux master has it:
                 // `IORING_ASYNC_CANCEL_ANY` matches any file and operation,
-                // and the operation is the low byte of `len`. Linux master
-                // also refuses one past `IORING_OP_LAST` (`EINVAL`), which
-                // matches nothing here.
+                // and `_OP` takes none past `IORING_OP_LAST` (85a58309c0d5).
                 let cancel_flags = u32_at(sqe, 28);
                 let op = u32_at(sqe, 24);
                 if u64_at(sqe, 8) != 0
                     || int_at(44) != 0
                     || cancel_flags & !CANCEL_FLAGS != 0
                     || cancel_flags & CANCEL_ANY != 0 && cancel_flags & (CANCEL_FD | CANCEL_OP) != 0
+                    || cancel_flags & CANCEL_OP != 0 && op >= u32::from(OP_LAST)
                 {
                     return fail(request, Errno::EINVAL);
                 }
@@ -2868,8 +2868,8 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
             ref found,
         } => return epoll_wait(c, ring, (fd, fixed, found), at, max),
         Work::Fs(fs) => {
-            let (res, failed) = fs::run(c, ring, fs);
-            return (res, 0, failed, None);
+            let res = fs::run(c, ring, fs);
+            return (res, 0, res < 0, None);
         }
         Work::Msg(msg) => {
             let (res, failed) = msg_ring::run(c, ring, msg);
@@ -2882,12 +2882,10 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
         // `io_fsync`: `vfs_fsync_range`, `EINVAL` for a file without
         // `fsync`; nothing is cached, so the range and `IORING_FSYNC_DATASYNC`
         // change nothing.
-        // `io_fsync` fails no link but for a file it does not find.
         &mut Work::Fsync { fd, fixed } => {
-            return match file_of(c, ring, fd, fixed) {
-                Ok(found) => (result(found.file.sync().map(|()| 0)), 0, false, None),
-                Err(e) => (-e.0, 0, true, None),
-            };
+            let found = file_of(c, ring, fd, fixed);
+            let res = result(found.and_then(|found| found.file.sync().map(|()| 0)));
+            return (res, 0, res < 0, None);
         }
         Work::Transfer(work) => {
             // A transfer of fewer bytes than it asked for fails its link too
@@ -3120,13 +3118,11 @@ fn go_on(
     }
 }
 
-/// `io_cancel_defer_files` with `cancel_all`, as the thread `inbox`
-/// belongs to calls `execve` (its exit, alone or in its whole process's,
-/// leaves them held back, as Linux 7.0 does): on each ring, the links
-/// held back up to the last the thread submitted, those of other threads
-/// before it too, fail with `ECANCELED` as task work of the threads that
-/// submitted them.
-fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
+/// `io_cancel_defer_files`, as the thread `inbox` belongs to ends as `end`
+/// says: on each ring, the links held back up to the last of the thread's
+/// that end cancels, those of other threads before it too, fail with
+/// `ECANCELED` as task work of the threads that submitted them.
+fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -3136,7 +3132,7 @@ fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
             let Some(last) = state
                 .held_back
                 .iter()
-                .rposition(|held| Arc::ptr_eq(&held.inbox, inbox))
+                .rposition(|held| Arc::ptr_eq(&held.inbox, inbox) && end.cancels(&held.chain))
             else {
                 continue;
             };
@@ -3444,7 +3440,7 @@ fn arm(
     }
     let polls = &c.processes.io_uring;
     // Its own file (`req->file`), by which a cancellation finds it.
-    let id = ring.hash(&chain[0], &waits.found.0.file, c.inbox);
+    let id = ring.hash(&chain, &waits.found.0.file, c.inbox);
     let armed = Armed {
         id,
         ring: Arc::downgrade(file),
@@ -3612,22 +3608,91 @@ pub(crate) fn next_deadline(c: &Context<'_>) -> Option<u64> {
     timeout::next_deadline(&c.processes.io_uring, c.host)
 }
 
-/// Cancels the requests the thread `inbox` belongs to submitted that wait
-/// for their files, as it calls `execve` (`io_uring_task_cancel`, all of
-/// them), with `all`; or, as it exits (`io_uring_files_cancel`), alone or
-/// in its whole process's exit, those that wait for a ring
-/// ([`Hashed::tracked`]): each leaves its wait and fails with `ECANCELED`
-/// as its task work runs ([`Deferred::Poll`]).
-pub(crate) fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: bool) {
-    // Every such request of the thread in a ring's cancel table is cancelled
-    // (`io_poll_remove_all`), one whose file became ready too: its task work,
-    // queued already, fails it.
+/// How a thread ends, which decides the requests it submitted that
+/// `io_uring_cancel_generic` cancels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// It calls `execve` (`cancel_all`): all of them.
+    Exec,
+    /// Its whole process exits (`SIGNAL_GROUP_EXIT`): all but the timeouts,
+    /// which expire as they would (`IO_CANCEL_KEEP_TIMEOUTS`). Linux 7.0
+    /// cancels what [`End::Alone`] does.
+    Group,
+    /// It exits alone: the links with a tracked request (`REQ_F_INFLIGHT`),
+    /// one that waits for a ring it took by its descriptor
+    /// ([`Hashed::tracked`]) or for a futex on a private word.
+    Alone,
+}
+
+impl End {
+    /// Whether it cancels the link `chain`, submitted by the thread
+    /// (`io_match_task_safe`).
+    fn cancels(self, chain: &[Request]) -> bool {
+        self != End::Alone || tracked(chain)
+    }
+}
+
+/// Whether a futex wait on a private word is in the link `chain`: its
+/// preparation tracks it (`io_req_track_inflight`), wherever it is there.
+fn tracked(chain: &[Request]) -> bool {
+    let tracks = |r: &Request| matches!(&r.work, Work::Futex(futex) if futex.tracked());
+    chain.iter().any(|r| r.failed.is_none() && tracks(r))
+}
+
+impl Deferred {
+    /// Whether a tracked request ([`tracked`]) is to go on with it. One of
+    /// the ring's [`Cancels`] counts there.
+    fn tracked(&self) -> bool {
+        match self {
+            Deferred::Submit(chain, _)
+            | Deferred::Poll { chain, .. }
+            | Deferred::Complete { rest: chain, .. }
+            | Deferred::Fail { chain, .. }
+            | Deferred::Timeout(chain)
+            | Deferred::Cancelled(chain) => tracked(chain),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the thread `inbox` belongs to has a tracked request in flight
+/// (`tctx->inflight_tracked`).
+fn tracked_left(polls: &Polls, inbox: &Arc<crate::SignalInbox>) -> bool {
+    let owner = Arc::as_ptr(inbox) as usize;
+    if inbox.task_work().queue.iter().any(|(_, w)| w.tracked()) {
+        return true;
+    }
+    live_rings(polls).iter().any(|file| {
+        let Ok(ring) = downcast(file) else {
+            return false;
+        };
+        let hashed = |h: &Hashed| h.inbox == owner && h.tracked;
+        let held = |h: &HeldBack| Arc::ptr_eq(&h.inbox, inbox) && tracked(&h.chain);
+        let cancels = || ring.cancels.lock().unwrap_or_else(PoisonError::into_inner);
+        let local = || ring.local.lock().unwrap_or_else(PoisonError::into_inner);
+        cancels().hashed.iter().any(hashed)
+            || ring.state().held_back.iter().any(held)
+            || ring.flags & SETUP_DEFER_TASKRUN != 0 && local().iter().any(Deferred::tracked)
+            || futex::tracked_left(ring, inbox)
+            || waitid::tracked_left(ring, inbox)
+            || timeout::tracked_left(ring, inbox)
+    })
+}
+
+/// `io_poll_remove_all`: cancels the requests the thread `inbox` belongs to
+/// submitted that wait for their files, those that `end` cancels: each
+/// leaves its wait and fails with `ECANCELED` as its task work runs
+/// ([`Deferred::Poll`]).
+fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
+    // Every such request of the thread in a ring's cancel table is cancelled,
+    // one whose file became ready too: its task work, queued already, fails
+    // it.
     let owner = Arc::as_ptr(inbox) as usize;
     let mut found = Vec::new();
     for file in live_rings(polls) {
         if let Ok(ring) = downcast(&file) {
             let mut cancels = ring.cancels.lock().unwrap_or_else(PoisonError::into_inner);
-            let matched = |h: &&mut Hashed| h.inbox == owner && (all || h.tracked);
+            let matched = |h: &&mut Hashed| h.inbox == owner && (end != End::Alone || h.tracked);
             for hashed in cancels.hashed.iter_mut().filter(matched) {
                 hashed.cancelled = true;
                 found.push((std::ptr::from_ref(ring).cast::<()>(), hashed.id));
@@ -3638,7 +3703,7 @@ pub(crate) fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, all: b
         let mut armed = polls.armed.lock().unwrap_or_else(PoisonError::into_inner);
         let (cancelled, kept) = std::mem::take(&mut *armed).into_iter().partition(|a| {
             let ring = a.ring.as_ptr().cast::<()>();
-            Arc::ptr_eq(&a.inbox, inbox) && !a.queued() && (all || found.contains(&(ring, a.id)))
+            Arc::ptr_eq(&a.inbox, inbox) && !a.queued() && found.contains(&(ring, a.id))
         });
         *armed = kept;
         polls
@@ -3676,21 +3741,29 @@ fn live_rings(polls: &Polls) -> Vec<Arc<dyn FileHandle>> {
 }
 
 /// The thread calls `execve` (`io_uring_task_cancel`, before the new image
-/// replaces its memory): [`cancel_all_task`], after which its io_uring
+/// replaces its memory): [`cancel_requests`], after which its io_uring
 /// context goes (`__io_uring_free`).
 pub(crate) fn exec_task(c: &mut Context<'_>) {
-    cancel_all_task(c);
+    cancel_requests(c, End::Exec);
     c.inbox.task_work().context = None;
 }
 
-/// `io_uring_cancel_generic` with `cancel_all`, which only `execve` runs,
-/// while the thread still runs: as it loops, the task work of the
-/// `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
-/// (`io_run_local_work`), the requests it submitted that wait are
-/// cancelled ([`cancel_task`]), its own task work runs, and the rings'
-/// again. Its registered ring descriptors go first (`__io_uring_cancel`'s
-/// `io_uring_unreg_ringfd`).
-fn cancel_all_task(c: &mut Context<'_>) {
+/// The thread exits (`io_uring_files_cancel`, before `PF_EXITING`), with
+/// its whole process if `group`: [`cancel_requests`].
+pub(crate) fn exit_cancel(c: &mut Context<'_>, group: bool) {
+    cancel_requests(c, if group { End::Group } else { End::Alone });
+}
+
+/// `io_uring_cancel_generic`, as the thread ends as `end` says, while it
+/// still runs: the task work of the `IORING_SETUP_DEFER_TASKRUN` rings the
+/// thread submits to runs (`io_run_local_work`), the requests it submitted
+/// that wait are cancelled, its own task work runs, and so on until none is
+/// due, for what runs may start the next request of its link. A
+/// thread that exits alone stops once it has no tracked request. Its
+/// registered ring descriptors go first (`__io_uring_cancel`'s
+/// `io_uring_unreg_ringfd`). A zero-copy send's notification is never waited
+/// for here.
+fn cancel_requests(c: &mut Context<'_>, end: End) {
     unregister_all_rings(c.inbox);
     let own: Vec<Arc<dyn FileHandle>> = live_rings(&c.processes.io_uring)
         .into_iter()
@@ -3701,7 +3774,7 @@ fn cancel_all_task(c: &mut Context<'_>) {
             })
         })
         .collect();
-    let run_own = |c: &mut Context<'_>| {
+    while end != End::Alone || tracked_left(&c.processes.io_uring, c.inbox) {
         for file in &own {
             if let Ok(ring) = downcast(file)
                 && local_pending(ring)
@@ -3709,33 +3782,38 @@ fn cancel_all_task(c: &mut Context<'_>) {
                 run_local(c, file, ring, u32::MAX, u32::MAX);
             }
         }
-    };
-    run_own(c);
-    cancel_held_back(&c.processes.io_uring, c.inbox);
-    cancel_task(&c.processes.io_uring, c.inbox, true);
-    timeout::kill(&c.processes.io_uring, c.inbox);
-    futex::kill(&c.processes.io_uring, c.inbox);
-    waitid::kill(c);
-    if task_work_due(c.inbox) {
-        run_task_work(c);
+        cancel_waiting(c, end);
+        // What was cancelled fails as task work. With none due, nothing was
+        // left to cancel, and nothing new began to wait.
+        let due = task_work_due(c.inbox);
+        if due {
+            run_task_work(c);
+        }
+        if !due && !own.iter().any(|f| downcast(f).is_ok_and(local_pending)) {
+            break;
+        }
     }
-    run_own(c);
 }
 
-/// The thread `inbox` belongs to exits (`do_exit`, `PF_EXITING`): its
-/// registered ring descriptors go (`io_uring_unreg_ringfd`), and the task
-/// work it still has runs as an exiting task's does ([`run_terminated`]),
-/// as will any added later. As Linux 7.0's, a thread that exits, alone
-/// or in its whole process's exit, cancels the requests it submitted that
-/// wait for a ring (`io_uring_files_cancel`, [`cancel_task`] without
-/// `all`) and its futex waits, and its other requests wait on, and fail
-/// once their files are ready; its timeouts expire as they would. Here the thread
-/// waits for a ring another holds, as Linux's `exit_task_work` takes
-/// `uring_lock` in the thread that exits: no worker runs this work.
+/// Cancels what the thread submitted that waits now, of each kind, as far as
+/// `end` goes; its task work or its rings' then has each fail.
+fn cancel_waiting(c: &Context<'_>, end: End) {
+    let polls = &c.processes.io_uring;
+    cancel_held_back(polls, c.inbox, end);
+    cancel_task(polls, c.inbox, end);
+    waitid::kill(c, end);
+    futex::kill(polls, c.inbox, end);
+    timeout::kill(polls, c.inbox, end);
+}
+
+/// The thread `inbox` belongs to exits (`do_exit`, `PF_EXITING`), after
+/// [`exit_cancel`]: the task work it still has runs as an exiting task's
+/// does ([`run_terminated`]), as will any added later, so the requests an
+/// exit alone leaves waiting fail once their files are ready; its timeouts
+/// expire as they would. Here the thread waits for a ring another holds, as
+/// Linux's `exit_task_work` takes `uring_lock` in the thread that exits: no
+/// worker runs this work.
 pub(crate) fn exit_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
-    unregister_all_rings(inbox);
-    cancel_task(polls, inbox, false);
-    futex::kill(polls, inbox);
     let work = {
         let mut task_work = inbox.task_work();
         task_work.exited = true;
@@ -3927,10 +4005,11 @@ fn bucket(user_data: u64, bits: u32) -> u64 {
 
 impl Ring {
     /// Puts a request that waits for `file` in the ring's [`Cancels`]
-    /// (`io_poll_req_insert`), and gives its entry.
+    /// (`io_poll_req_insert`), with the rest of its link, and gives its
+    /// entry.
     fn hash(
         &self,
-        request: &Request,
+        chain: &[Request],
         file: &Arc<dyn FileHandle>,
         inbox: &Arc<crate::SignalInbox>,
     ) -> u64 {
@@ -3940,10 +4019,10 @@ impl Ring {
         cancels.hashed.push(Hashed {
             id,
             inbox: Arc::as_ptr(inbox) as usize,
-            user_data: request.user_data,
-            opcode: request.opcode,
+            user_data: chain[0].user_data,
+            opcode: chain[0].opcode,
             file: file_identity(file),
-            tracked: is_ring_file(file),
+            tracked: is_ring_file(file) || tracked(chain),
             cancelled: false,
             seq: None,
         });
@@ -4006,11 +4085,10 @@ fn cancel_matches(hashed: &mut Hashed, key: &CancelKey, file: Option<usize>, seq
 /// for their files, then the waitid requests, then the futex waits, then
 /// the timeouts, are the ones it can find (no request runs in a worker,
 /// which it would look for first). With `IORING_ASYNC_CANCEL_ALL` or
-/// `_ANY` it cancels every one that matches and gives how many, the waitid
-/// requests or futex waits one `io_try_cancel` found counting once (Linux
-/// 7.0; master's 21ddbb14f7c3 counts each); else the first, giving 0, or 1
-/// for a waitid request or a futex wait (`io_cancel_remove`'s count), or
-/// `ENOENT` for none.
+/// `_ANY` it cancels every one that matches and gives how many (Linux
+/// master's 21ddbb14f7c3 counts each waitid request and futex wait too);
+/// else the first, giving 0, or 1 for a waitid request or a futex wait
+/// (`io_cancel_remove`'s count), or `ENOENT` for none.
 fn cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -4036,8 +4114,8 @@ fn cancel(
 /// `io_try_cancel`: a request that waits for its file, else a waitid
 /// request, else a futex wait, else a timeout. It gives how many
 /// `__io_async_cancel` counts for `IORING_ASYNC_CANCEL_ALL`, and what it
-/// gives for one: the waitid requests or futex waits it found count once
-/// and give `io_cancel_remove`'s count, the others each and 0.
+/// gives for one: `io_cancel_remove`'s count for the waitid requests or
+/// futex waits, and 0 for the others.
 fn try_cancel(
     c: &Context<'_>,
     ring: &Ring,
@@ -4051,11 +4129,11 @@ fn try_cancel(
     }
     match waitid::cancel_one(c, ring, key, file, seq) {
         Err(Errno::ENOENT) => {}
-        result => return result.map(|found| (1, found)),
+        result => return result.map(|found| (found, found)),
     }
     match futex::cancel_one(c, ring, key, file, seq) {
         Err(Errno::ENOENT) => {}
-        result => return result.map(|found| (1, found)),
+        result => return result.map(|found| (found, found)),
     }
     timeout::cancel_one(c, ring, key, seq).map(|found| (found.max(1), 0))
 }
@@ -5692,9 +5770,9 @@ fn register_files_update(
 /// empties its slot and puts its file there with the tag, but
 /// `IORING_REGISTER_FILES_SKIP` leaves the slot be and -1 leaves it empty,
 /// which a tag may not go with (`EINVAL`); one `fget` does not find, or a
-/// ring, is `EBADF` and leaves the slot's file there. The files the slots let go of
-/// post their tags ([`Ring::put_nodes`]). It gives how many it went
-/// through, or the error if none.
+/// ring, is `EBADF` and leaves the slot's file there. The files the slots
+/// let go of post their tags ([`Ring::put_nodes`]). It gives how many it
+/// went through, or the error if none.
 fn update_files(
     c: &mut Context<'_>,
     ring: &Ring,
@@ -6096,18 +6174,18 @@ fn register_buffers_update(
 
 /// `IORING_REGISTER_PBUF_RING`, as Linux's `io_register_pbuf_ring` reads
 /// `struct io_uring_buf_reg` (`EFAULT`): reserved bytes set, an unknown
-/// flag, a `min_left` without `IOU_PBUF_RING_INC`, or a count of entries not a power of two below 65536, is
-/// `EINVAL`; a group of buffers, or a ring, there already is `EEXIST`,
-/// though an empty group goes. Then its pages, as `io_create_region` makes
-/// them: without `IOU_PBUF_RING_MMAP` the ring is at `ring_addr`, which
-/// must be set (`EFAULT`), on a page (`EINVAL`) and not wrap
-/// (`EOVERFLOW`), and its pages are pinned for writing (`io_pin_pages`,
-/// [`paludarium_mmu::AddressSpace::pin`], `EFAULT`), so the ring stays
-/// once the program unmaps them; with it, the address is not looked at and
-/// the kernel gives zeroed pages. They charge no RLIMIT_MEMLOCK, as in
-/// Linux master (cde56daf4b93). The pages are pinned with the groups
-/// unlocked, as a fault there may wait for a thread that fills it, and the
-/// group is looked for again before the ring goes in.
+/// flag, a `min_left` without `IOU_PBUF_RING_INC`, or a count of entries not
+/// a power of two below 65536, is `EINVAL`; a group of buffers, or a ring,
+/// there already is `EEXIST`, though an empty group goes. Then its pages, as
+/// `io_create_region` makes them: without `IOU_PBUF_RING_MMAP` the ring is
+/// at `ring_addr`, which must be set (`EFAULT`), on a page (`EINVAL`) and
+/// not wrap (`EOVERFLOW`), and its pages are pinned for writing
+/// (`io_pin_pages`, [`paludarium_mmu::AddressSpace::pin`], `EFAULT`), so the
+/// ring stays once the program unmaps them; with it, the address is not
+/// looked at and the kernel gives zeroed pages. They charge no
+/// RLIMIT_MEMLOCK, as in Linux master (cde56daf4b93). The pages are pinned
+/// with the groups unlocked, as a fault there may wait for a thread that
+/// fills it, and the group is looked for again before the ring goes in.
 fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
     let mut reg = [0; 40];
     c.mem

@@ -180,7 +180,7 @@ fn space(c: &Context<'_>, req: &Request) -> Result<Space, Errno> {
 }
 
 /// `access_ok`: the range is in user space.
-fn accessible(addr: u64, len: u64) -> bool {
+pub(crate) fn accessible(addr: u64, len: u64) -> bool {
     addr.checked_add(len).is_some_and(|end| end <= USER_END)
 }
 

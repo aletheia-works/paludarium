@@ -1016,7 +1016,8 @@ pub(super) fn install_fixed(ring: &Ring, opened: Descriptor, slot: u32) -> i32 {
     } else {
         slot - 1
     };
-    if opened.file.as_any().is_some_and(|v| v.is::<Ring>()) || opened.file.flags() & 0o10000000 != 0
+    if opened.file.as_any().is_some_and(|v| v.is::<Ring>())
+        || opened.file.flags() & crate::files::O_PATH != 0
     {
         return -Errno::EBADF.0;
     }

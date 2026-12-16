@@ -6,7 +6,10 @@
    once, from no source, and takes the source of the hop that gives
    (ip6_dst_lookup_tail): so each datagram, and each connection, comes in on
    the peer of the device whose address it is from, and where a lookup of
-   its flow, of the protocol, says. The hash's key is random, so what is
+   its flow, of the protocol, says. Not so for connections that may take
+   either device: Linux 7.0 takes them by their flow too, and master by a
+   random hash of their own (ip6_ecmp_set_mp_hash, which the unit tests
+   check), so that count is left out for them. The hash's key is random, so what is
    shown is how many of the 64 destinations that holds for, and whether each
    device took some, which no key changes but with a chance of 2^-63. A
    carrier, and an address done (its local route, which Linux adds after
@@ -384,8 +387,9 @@ static void send_all(int fd, int how, int oif, const char *label) {
         own += whose(&from.sin6_addr) == at;
         right += device == at && source == at;
     }
-    printf("%s: came %d, va %s, vc %s, from its device's %d, by the lookup %d\n", label, came, share(through[0]),
-           share(through[1]), own, right);
+    printf("%s: came %d, va %s, vc %s, from its device's %d", label, came, share(through[0]), share(through[1]), own);
+    if (how != STREAM || !through[0] || !through[1]) printf(", by the lookup %d", right);
+    printf("\n");
 }
 
 int main(int argc, char **argv) {

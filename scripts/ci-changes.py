@@ -173,6 +173,7 @@ RULES = (
             "ruff.toml",
             "tombi.toml",
             "ci/linux-dev/",
+            "ci/latest-kernel/",
             "mise-tasks/",
         ),
     ),
@@ -513,6 +514,8 @@ def self_test():
         "deny.toml": {"dependencies"},
         "clippy.toml": {"rust"},
         "mise-tasks/linux-dev.sh": NONE,
+        "ci/latest-kernel/known-differences.txt": NONE,
+        ".github/workflows/latest-kernel.yml": NONE,
         "unknown-top-level-file": ALL,
         # What the unit test jobs read outside the crates they test.
         "tests/guests/insn/alu.c": {"rust", "unit"},
@@ -597,8 +600,8 @@ OWN_WORKFLOWS = {
 }
 # Where each of the others runs, each list read up to the next task or job:
 # mise's test:diff and test:diff:jit, the differential and differential-jit
-# jobs of ci.yml (every pull request) and quality.yml's differential job
-# (nightly).
+# jobs of ci.yml (every pull request), quality.yml's differential job and
+# the virtual machine on the latest kernel (both nightly).
 DIFFERENTIAL_LISTS = (
     ("mise.toml", "test:diff", r'(?ms)^\[tasks\."test:diff"\]\n(.*?)(?=^\[|\Z)'),
     ("mise.toml", "test:diff:jit", r'(?ms)^\[tasks\."test:diff:jit"\]\n(.*?)(?=^\[|\Z)'),
@@ -609,6 +612,7 @@ DIFFERENTIAL_LISTS = (
         r"(?ms)^  differential-jit:\n(.*?)(?=^  \S|\Z)",
     ),
     (".github/workflows/quality.yml", "differential", r"(?ms)^  differential:\n(.*?)(?=^  \S|\Z)"),
+    ("ci/latest-kernel/stage.sh", "the latest kernel's tests", r"(?s)\ntests=\((.*?)\)"),
 )
 
 
@@ -649,6 +653,7 @@ def check_differential_lists():
             "  differential-jit:\n    run: cargo test --test diff_a\n  later:\n    --test diff_b\n"
         ),
         ".github/workflows/quality.yml": "  differential:\n    --test diff_a --test diff_b\n",
+        "ci/latest-kernel/stage.sh": "\ntests=(--test diff_a)\nrun --test diff_b\n",
     }
     if differential_gaps({"diff_a"}, lists.__getitem__) != []:
         raise AssertionError("a test every list runs must pass")
@@ -656,6 +661,7 @@ def check_differential_lists():
         "diff_b in mise.toml (test:diff)",
         "diff_b in .github/workflows/ci.yml (differential)",
         "diff_b in .github/workflows/ci.yml (differential-jit)",
+        "diff_b in ci/latest-kernel/stage.sh (the latest kernel's tests)",
     ]:
         raise AssertionError("a test missing from a list, or only in another job, must be refused")
 

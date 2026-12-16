@@ -6604,6 +6604,25 @@ mod tests {
             taken[usize::from(route.gateway == Some(ip6("2001:db8::3")))] += 1;
         }
         assert!(taken[0] > 40 && taken[1] > 200, "{taken:?}");
+        // A connection takes the hop its socket's hash falls to, the first
+        // a quarter of the hashes, whatever its addresses.
+        for (socket_hash, via) in [
+            (1, "2001:db8::2"),
+            (0x3fff_ffff, "2001:db8::2"),
+            (0x4000_0002, "2001:db8::3"),
+            (u32::MAX, "2001:db8::3"),
+        ] {
+            for n in 0..20u16 {
+                let flow = Flow6 {
+                    src: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n)),
+                    proto: 6,
+                    socket_hash,
+                    ..Flow6::default()
+                };
+                let route = a.lookup6_flow(ip6("2001:db8:2::9"), 0, &flow).unwrap();
+                assert_eq!(route.gateway, Some(ip6(via)), "{socket_hash:#x}");
+            }
+        }
         // A removal of hops takes each, giving the last error.
         let gone = [ask("2001:db8::3", 0), ask("2001:db8::9", 0)];
         let (events, result) = a.del_multipath6(&gone);

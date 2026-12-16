@@ -137,8 +137,19 @@ pub(crate) fn removable_name(
 /// read-only. A file that is not there is the call's to find.
 pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(), Errno> {
     let fs = files.fs();
+    // One of the kernel's, on the mount the call came to it through; a link
+    // it follows out of `/proc` leads to a file on another.
+    if crate::files::Generated::of(path).kernels() {
+        let read_only = files
+            .generated_flags(path)
+            .is_some_and(|(_, read_only)| read_only);
+        return if read_only && !(follow && crate::proc::leads_out(path)) {
+            Err(EROFS)
+        } else {
+            Ok(())
+        };
+    }
     if !path.starts_with(b"/")
-        || generated(path)
         || !fs.read_only(path, follow).mount
         || fs.metadata(path, follow).is_err()
     {

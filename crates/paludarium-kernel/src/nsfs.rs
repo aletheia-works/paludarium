@@ -1,11 +1,11 @@
 //! The `ioctl` requests of a namespace file that Linux's nsfs answers
 //! (`ns_ioctl`): the namespace's owner, parent and type, a user
 //! namespace's owner's ID, the numbers of a PID namespace's tasks, and of a
-//! mount namespace its ID, what it has and its neighbours. `NS_GET_ID` is
-//! not here (`ENOTTY`).
+//! mount namespace what it has and its neighbours, and any one's ID; and
+//! `listns`, which lists those IDs.
 use crate::credentials::CAP_SYS_ADMIN;
 use crate::namespaces::{Kind, Namespace, NamespaceFile, mount_table};
-use crate::syscalls::Context;
+use crate::syscalls::{Context, Outcome, outcome};
 use paludarium_host::FileHandle;
 use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::FileSystem;
@@ -18,6 +18,8 @@ const NS_GET_NSTYPE: u32 = 0xb703;
 const NS_GET_OWNER_UID: u32 = 0xb704;
 /// `_IOR(NSIO, 5, __u64)`.
 const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
+/// `_IOR(NSIO, 13, __u64)`.
+const NS_GET_ID: u32 = 0x8008_b70d;
 /// `_IOR(NSIO, 6, int)` to `_IOR(NSIO, 9, int)`.
 const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
 const NS_GET_TGID_FROM_PIDNS: u32 = 0x8004_b707;
@@ -53,10 +55,7 @@ pub(crate) fn ioctl(
         | NS_GET_PID_IN_PIDNS
         | NS_GET_TGID_IN_PIDNS => number(c, ns, command, arg),
         NS_GET_MNTNS_ID if ns.kind != Kind::Mnt => Err(Errno::EINVAL),
-        NS_GET_MNTNS_ID => {
-            let id = mount_table(ns, c.files).namespace_id();
-            write(c, arg, &id.to_le_bytes())
-        }
+        NS_GET_MNTNS_ID | NS_GET_ID => write(c, arg, &ns.id().to_le_bytes()),
         _ => {
             let size = command >> 16 & 0x3fff;
             let request = command & !(0x3fff << 16);
@@ -171,6 +170,113 @@ fn info(c: &Context<'_>, ns: &Namespace, at: u64) -> Result<u64, Errno> {
     write(c, at, &out)
 }
 
+/// Whether the caller sees every namespace (`may_see_all_namespaces`): one
+/// in the first PID namespace with CAP_SYS_ADMIN over it.
+fn sees_all(c: &Context<'_>) -> bool {
+    c.pid_space().is_first() && c.process.credentials.capable(CAP_SYS_ADMIN)
+}
+
+/// `NS_ID_REQ_SIZE_VER0`, the size of `struct ns_id_req`: its size, a spare
+/// word, the last ID listed, the kinds asked for, another spare word and the
+/// ID of the user namespace that owns what is asked for.
+const REQUEST_SIZE: u64 = 32;
+/// The most IDs a call takes.
+const LIST_MAX: u64 = 1_000_000;
+/// `LISTNS_CURRENT_USER`: the caller's own user namespace.
+const CURRENT_USER: u64 = u64::MAX;
+
+/// `listns(req, ns_ids, nr_ns_ids, flags)`.
+pub(crate) fn sys_listns(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    outcome(list(c, a[0], a[1], a[2], a[3] & 0xffff_ffff))
+}
+
+/// `listns`, as in Linux master: no flags (`EINVAL`), the count
+/// (`EOVERFLOW` past a million), the array in user space (`EFAULT`), then
+/// the request: its size (`EFAULT`, `E2BIG` beyond a page, `EINVAL` below
+/// the first version's), a spare word that is not 0 (`EINVAL`; Linux does
+/// not look at the second) and a kind there is not (`EOPNOTSUPP`). It gives
+/// the IDs, in order, after the one the request names, of the namespaces of
+/// the kinds it asks for, of any with none; with a user namespace's ID
+/// (`EINVAL` for none there is) only of those that one owns. `ENOENT` says
+/// that none is after the one named, among those of the kind if it asks for
+/// one kind only, or the owner's. One who may not see every namespace
+/// ([`sees_all`]) is shown its own only, but the owner and what is after the
+/// one named are looked for among all, so these errors tell it, as in Linux,
+/// that a namespace is there.
+fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<u64, Errno> {
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if nr > LIST_MAX {
+        return Err(Errno(75)); // EOVERFLOW
+    }
+    if !crate::mounts::accessible(ids, nr * 8) {
+        return Err(Errno::EFAULT);
+    }
+    let mut size = [0; 4];
+    c.mem
+        .read(GuestAddr(req), &mut size)
+        .map_err(|_| Errno::EFAULT)?;
+    let size = u64::from(u32::from_le_bytes(size));
+    let raw = crate::files::copy_struct(c, req, size, REQUEST_SIZE)?;
+    let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap_or_default());
+    if word(0) >> 32 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (last, kinds, owner) = (word(8), word(16) & 0xffff_ffff, word(24));
+    if kinds & !crate::namespaces::ALL != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let own = c.group.namespaces(c.tid);
+    let mut all = own.all();
+    let user = &c.process.credentials.user.0;
+    if owner != 0 {
+        let owner = match owner {
+            CURRENT_USER => Arc::clone(user),
+            id => all
+                .iter()
+                .find(|ns| ns.kind == Kind::User && ns.id() == id)
+                .map(Arc::clone)
+                .ok_or(Errno::EINVAL)?,
+        };
+        // The first user namespace is its own owner here, and nobody's in
+        // Linux.
+        let first = crate::users::first();
+        all.retain(|ns| std::ptr::eq(ns.owner(), &*owner) && !Arc::ptr_eq(ns, first));
+    } else if kinds.count_ones() == 1 {
+        all.retain(|ns| ns.kind.flag() == kinds);
+    }
+    if last != 0 {
+        all.retain(|ns| ns.id() > last);
+        if all.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+    }
+    let sees_all = sees_all(c);
+    let mine = [
+        &own.net,
+        &own.uts,
+        &own.ipc,
+        &own.pid,
+        user,
+        &own.mnt,
+        &own.cgroup,
+        &own.time,
+    ];
+    let out: Vec<u8> = all
+        .iter()
+        .filter(|ns| kinds == 0 || ns.kind.flag() & kinds != 0)
+        .filter(|ns| sees_all || mine.iter().any(|own| Arc::ptr_eq(own, ns)))
+        .take(nr as usize)
+        .flat_map(|ns| ns.id().to_le_bytes())
+        .collect();
+    // Those before a page the caller may not write are written.
+    if c.copy_out(ids, &out) < out.len() {
+        return Err(Errno::EFAULT);
+    }
+    Ok(out.len() as u64 / 8)
+}
+
 /// `NS_MNT_GET_NEXT` and, with `previous`, `NS_MNT_GET_PREV`: opens the
 /// mount namespace whose ID is the next above or below `ns`'s, of those
 /// the caller has CAP_SYS_ADMIN over (`ENOENT` for none), and writes its
@@ -179,7 +285,7 @@ fn info(c: &Context<'_>, ns: &Namespace, at: u64) -> Result<u64, Errno> {
 /// (`may_see_all_namespaces`, `EPERM`), which is asked before the kind of
 /// `ns` (`EINVAL`).
 fn neighbour(c: &mut Context<'_>, ns: &Namespace, previous: bool, arg: u64) -> Result<u64, Errno> {
-    if !c.pid_space().is_first() || !c.process.credentials.capable(CAP_SYS_ADMIN) {
+    if !sees_all(c) {
         return Err(Errno::EPERM);
     }
     if ns.kind != Kind::Mnt {

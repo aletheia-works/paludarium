@@ -436,7 +436,7 @@ fn verify(
         Err(bpf_verifier::Rejection {
             errno: Errno::EINVAL,
             line: "invalid bpf_ld_imm64 insn".into(),
-            processed: 0,
+            processed: None,
             max_stack_depth: 0,
         })
     } else {
@@ -448,10 +448,10 @@ fn verify(
         }
     });
     let (processed, max) = match &result {
-        Ok(v) => (v.processed, v.max_stack_depth),
+        Ok(v) => (Some(v.processed), v.max_stack_depth),
         Err(r) => (r.processed, r.max_stack_depth),
     };
-    if log.wants_statistics() {
+    if processed.is_some() && log.wants_statistics() {
         lines.push("verification time 0 usec".into());
         // The most a chain of calls takes (`max_stack_depth`), as master
         // writes it (c2e6c7de8830); the test machines' 7.0 has each
@@ -460,10 +460,13 @@ fn verify(
         lines.push(format!("stack depth max {max}"));
     }
     // print_verification_stats: no states are kept to prune with (the
-    // walk's memo is not that).
-    lines.push(format!(
-        "processed {processed} insns (limit {COMPLEXITY_LIMIT_INSNS}) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0"
-    ));
+    // walk's memo is not that). Master has none where it refuses the
+    // program before it begins with the instructions; 7.0 has them always.
+    if let Some(processed) = processed {
+        lines.push(format!(
+            "processed {processed} insns (limit {COMPLEXITY_LIMIT_INSNS}) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0"
+        ));
+    }
     let mut text = String::new();
     for line in &lines {
         text.push_str(line);

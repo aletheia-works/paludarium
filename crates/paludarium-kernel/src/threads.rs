@@ -634,6 +634,22 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&tid)
     }
+    /// Thread `tid` begins to exit (`synchronize_group_exit`).
+    pub(crate) fn begin_exit(&self, tid: u32) {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(inbox) = members.get(&tid) {
+            inbox.begin_exit();
+        }
+    }
+    /// Whether the whole process exits (`SIGNAL_GROUP_EXIT`): its exit
+    /// began, or each of its threads' did. The end of the other threads for
+    /// an `execve` is no such exit.
+    pub(crate) fn exiting(&self) -> bool {
+        self.status().is_some() || {
+            let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            members.values().all(|inbox| inbox.exits())
+        }
+    }
     pub(crate) fn begin_exec(&self, tid: u32) -> Result<(), Errno> {
         self.exec_owner
             .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
@@ -3159,24 +3175,46 @@ impl Kernel {
             .clock(ClockId::Realtime)
             .map_or(0, |nanos| (nanos / 1_000_000_000) as i64)
     }
-    pub fn finish_thread(&mut self, thread: &Thread, mem: &AddressSpace) {
+    pub fn finish_thread(&mut self, thread: &mut Thread, mem: &AddressSpace) {
         // Its exit is the kernel's work for it, whose faults (a core
         // dump's reads, the child TID's clearing) count to it.
         let _faults = crate::KernelFaults::enter(&thread.state);
-        // A traced thread reports its exit first (`PTRACE_EVENT_EXIT`).
+        // Whether it is the last thread to exit is told first
+        // (`synchronize_group_exit`).
+        self.group.begin_exit(thread.tid);
+        // Then a traced thread reports its exit (`PTRACE_EVENT_EXIT`).
         let status = self
             .group
             .status()
             .or(thread.state.exit_status)
             .unwrap_or(ExitStatus::Exited(0));
         self.ptrace_exit_event(thread, status);
+        // Its io_uring requests are cancelled while it still runs
+        // (`io_uring_files_cancel`), with its process's exit nearly all.
+        {
+            let group = self.group.exiting();
+            let mut ctx = crate::syscalls::Context {
+                number: u64::MAX,
+                tid: thread.tid,
+                host: &*self.host,
+                shared_host: &self.host,
+                files: &mut self.files,
+                process: &mut thread.state,
+                cpu: &mut thread.cpu,
+                mem,
+                cancellation: &self.cancellation,
+                inbox: &self.inbox,
+                group: &self.group,
+                processes: &self.processes,
+            };
+            let _walks = crate::page_cache::WalkScope::new();
+            crate::io_uring::exit_cancel(&mut ctx, group);
+        }
         // `exit_signals`: from here no signal wakes it.
         self.group.exit_signals(thread.tid, &thread.state);
         // Its tracees are let go of, and its tracer told, before it goes.
         self.ptrace_exit(thread, status);
-        // Its requests that wait for a ring are cancelled, as Linux 7.0's
-        // `io_uring_files_cancel` does for any exit, and what task work it
-        // still has runs as an exiting task's.
+        // What task work it still has runs as an exiting task's.
         crate::io_uring::exit_task(&self.processes.io_uring, &self.inbox);
         // The last task to let go of the table closes its files
         // (`put_files_struct`), each close dropping that task's process's
@@ -3531,7 +3569,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let ids = &thread.state.credentials;
-        let uid = ids.user.kill_uid(ids.uid);
+        let uid = ids.user.sent_uid(ids.uid);
         if process == caller {
             return self.group.send(target, number, space.number(caller), uid);
         }

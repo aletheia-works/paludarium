@@ -378,6 +378,7 @@ impl SyscallTable {
         handlers.insert(442, crate::mounts::sys_mount_setattr);
         handlers.insert(457, crate::mounts::sys_statmount);
         handlers.insert(458, crate::mounts::sys_listmount);
+        handlers.insert(470, crate::nsfs::sys_listns);
         handlers.insert(467, crate::mounts::sys_open_tree_attr);
         handlers.insert(167, crate::admin::sys_swapon);
         handlers.insert(168, crate::admin::sys_swapoff);
@@ -1345,7 +1346,7 @@ const SIGEV_THREAD: u32 = 2;
 const SIGEV_THREAD_ID: u32 = 4;
 const TIMER_ABSTIME: u64 = 1;
 
-fn outcome(result: Result<u64, Errno>) -> Outcome {
+pub(crate) fn outcome(result: Result<u64, Errno>) -> Outcome {
     Outcome::Return(result.unwrap_or_else(Errno::to_syscall_return))
 }
 

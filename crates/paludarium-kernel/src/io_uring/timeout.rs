@@ -13,9 +13,9 @@ use paludarium_host::{ClockId, FileHandle, Host};
 use paludarium_types::{Errno, GuestAddr};
 
 use super::{
-    CANCEL_FD, CQE_F_MORE, CancelKey, Deferred, Done, ECANCELED, ETIME, Hashed, Polls, Request,
-    Ring, Work, add_work, cancel, cancel_matches, downcast, finish, int_at, live_rings, u16_at,
-    u32_at, u64_at,
+    CANCEL_FD, CQE_F_MORE, CancelKey, Deferred, Done, ECANCELED, ETIME, End, Hashed, Polls,
+    Request, Ring, Work, add_work, cancel, cancel_matches, downcast, finish, int_at, live_rings,
+    tracked, u16_at, u32_at, u64_at,
 };
 use crate::syscalls::Context;
 
@@ -761,10 +761,20 @@ pub(super) fn remove(c: &Context<'_>, ring: &Ring, remove: &Remove) -> Result<u6
     Ok(0)
 }
 
-/// `io_kill_timeouts`, as the thread of `inbox` calls `execve`: its
-/// timeouts fail with `ECANCELED`. Its exit, alone or in its whole
-/// process's, leaves them to expire, as Linux 7.0 does.
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
+/// Whether a timeout of the thread of `inbox` has a tracked request in its
+/// link.
+pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool {
+    let left = |armed: &Armed| Arc::ptr_eq(&armed.inbox, inbox) && tracked(&armed.chain);
+    ring.timeouts().list.iter().any(left)
+}
+
+/// `io_kill_timeouts`, as the thread of `inbox` ends as `end` says: its
+/// timeouts that end cancels fail with `ECANCELED`. Its exit, alone or in
+/// its whole process's, leaves them to expire
+/// (`IO_CANCEL_KEEP_TIMEOUTS`), but for one whose link has a tracked
+/// request.
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
+    let end = if end == End::Group { End::Alone } else { end };
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -773,7 +783,7 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
             let mut timeouts = ring.timeouts();
             let (killed, kept): (Vec<Armed>, Vec<Armed>) = std::mem::take(&mut timeouts.list)
                 .into_iter()
-                .partition(|armed| Arc::ptr_eq(&armed.inbox, inbox));
+                .partition(|armed| Arc::ptr_eq(&armed.inbox, inbox) && end.cancels(&armed.chain));
             timeouts.list = kept;
             timeouts.expired = timeouts.expired.wrapping_add(killed.len() as u32);
             killed

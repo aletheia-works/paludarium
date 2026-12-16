@@ -480,6 +480,31 @@ fn a_bind_mount_of_a_generated_file_keeps_its_locks_in_a_locked_copy() {
 }
 
 #[test]
+fn a_locked_mount_below_a_generated_directory_is_told_before_a_file_for_its_place() {
+    let (lower, fs) = machine();
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    let locked = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    let directory = || GeneratedSource {
+        base: b"/tmp".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_755,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let file = b"/tmp/f";
+    for (fs, recurse, error) in [
+        (&locked, false, Errno::EINVAL),
+        (&locked, true, Errno::ENOTDIR),
+        (&fs, false, Errno::ENOTDIR),
+    ] {
+        assert_eq!(fs.bind_generated(directory(), file, recurse), Err(error));
+    }
+}
+
+#[test]
 fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     let (lower, fs) = machine();
     let proc = GeneratedSource {

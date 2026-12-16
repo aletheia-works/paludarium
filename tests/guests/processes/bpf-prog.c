@@ -111,8 +111,9 @@
    it takes and refuses (the call's destination, jumps that leave a
    function or fall into the next, BPF_LD_ABS and bpf_tail_call in a
    function, R0 to R5 after a call and R0 and R6 to R9 in the callee, a
-   pointer to a stack returned or stored in a caller's frame, 9 frames,
-   recursion, and the combined stack), each function's stack depth in the log's
+   pointer to a stack returned or stored in a caller's frame, 17 frames,
+   and the combined stack; master refuses recursion with another error than
+   7.0, so unit tests check that), each function's stack depth in the log's
    statistics, and a filter whose functions write a map's value through
    pointers to it and to their callers' stacks, which the case reads back.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
@@ -435,6 +436,10 @@ static void verdict(const char *name, struct prog_attr p) {
     close((int)fd);
 }
 
+/* The slot below the stack of either kernel: 7.0's is 512 bytes, and
+   master's, with a JIT, 2048. */
+#define BELOW (-2056)
+
 #define LOAD(name, ...)                                         \
     do {                                                        \
         static const struct insn insns[] = {__VA_ARGS__};       \
@@ -469,21 +474,22 @@ static int case_verify(void) {
     LOAD("no exit at the end", MOV(0, 0));
     LOAD("unreachable", MOV(0, 0), EXIT(), EXIT());
     LOAD("bad second half", I(0x18, 0, 0, 0, 0), I(0, 1, 0, 0, 0), EXIT());
-    LOAD("exit with a source", MOV(0, 0), I(0x95, 0, 1, 0, 0));
+    /* Master takes a source of 1 (unwind_exit), which 7.0 refuses. */
+    LOAD("exit with a source", MOV(0, 0), I(0x95, 0, 2, 0, 0));
     LOAD("division by zero", MOV(0, 0), I(0x37, 0, 0, 0, 0), EXIT());
     LOAD("shift by 64", MOV(0, 0), I(0x67, 0, 0, 0, 64), EXIT());
     LOAD("32-bit shift by 32", MOV(0, 0), I(0x64, 0, 0, 0, 32), EXIT());
     LOAD("write the frame pointer", MOV(10, 0), MOV(0, 0), EXIT());
     LOAD("read an unwritten register", MOV_REG(0, 3), EXIT());
-    LOAD("below the stack", MOV(0, 0), STX_DW(10, 0, -520), EXIT());
+    LOAD("below the stack", MOV(0, 0), STX_DW(10, 0, BELOW), EXIT());
     LOAD("at the frame pointer", LDX_DW(0, 10, 0), EXIT());
     LOAD("misaligned", MOV(0, 0), STX_DW(10, 0, -4), EXIT());
     LOAD("misaligned through a moved pointer", MOV_REG(1, 10), ADD(1, -6), LDX_W(0, 1, 0), EXIT());
     LOAD("part of a spilled pointer", STX_DW(10, 10, -8), LDX_W(0, 10, -8), EXIT());
     LOAD("pointer spilled in part", STX_W(10, 10, -8), MOV(0, 0), EXIT());
     LOAD("subtract from the stack pointer", MOV_REG(1, 10), I(0x17, 1, 0, 0, 8), MOV(0, 0), EXIT());
-    LOAD("multiply a pointer", MOV_REG(1, 10), I(0x27, 1, 0, 0, 2), MOV(0, 0), EXIT());
-    LOAD("and a pointer", MOV_REG(1, 10), I(0x57, 1, 0, 0, 2), MOV(0, 0), EXIT());
+    /* Master makes a number of a pointer multiplied, shifted or masked, which
+       7.0 refuses: unit tests check those. */
     LOAD("32-bit pointer addition", MOV_REG(1, 10), I(0x04, 1, 0, 0, 2), MOV(0, 0), EXIT());
     LOAD("pointer plus pointer", MOV_REG(1, 10), I(0x0f, 1, 10, 0, 0), MOV(0, 0), EXIT());
     LOAD("scalar less pointer", MOV(1, 8), I(0x1f, 1, 10, 0, 0), MOV(0, 0), EXIT());
@@ -776,7 +782,7 @@ static int case_maps(void) {
        register. */
     VERDICT("stack index of 32 bits", MOV_REG(6, 10), ADD(6, -16), CALL(7), I(0xbc, 0, 0, 0, 0),
             I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, 0), EXIT());
-    VERDICT("stack index below the stack", STACK_INDEXED(-512, 7), LDX_B(0, 6, -8), EXIT());
+    VERDICT("stack index below the stack", STACK_INDEXED(BELOW + 8, 7), LDX_B(0, 6, -8), EXIT());
     VERDICT("stack index past the frame pointer", STACK_INDEXED(-4, 7), ST_B(6, 0, 1), MOV(0, 0), EXIT());
     VERDICT("stack index of a word not aligned", STACK_INDEXED(-16, 7), LDX_W(0, 6, 0), EXIT());
     VERDICT("stack atomic add at an index", STACK_INDEXED(-16, 8), MOV(1, 1), I(0xdb, 6, 1, 0, 0), MOV(0, 0),
@@ -861,8 +867,8 @@ static int case_maps(void) {
         /* With fd_array_cnt every entry is bound as the load starts. Only
            rows 7.0 and master agree on: master refuses a count without an
            array, one past 4096 and an index past the count where 7.0
-           reads on. */
-#define CNT(name, fd_array_at, cnt, ...)                        \
+           reads on, and it logs no statistics for an entry it refuses. */
+#define CNT(run, name, fd_array_at, cnt, ...)                   \
     do {                                                        \
         struct insn insns[] = {__VA_ARGS__};                    \
         struct prog_attr p = attr(insns, COUNT(insns));         \
@@ -870,11 +876,11 @@ static int case_maps(void) {
         p.fd_array_cnt = (cnt);                                 \
         run(name, p);                                           \
     } while (0)
-        CNT("lookup by index with fd_array_cnt", fds + 1, 2, ST_W(10, -4, 0), LD_IDX(1, 0),
+        CNT(run, "lookup by index with fd_array_cnt", fds + 1, 2, ST_W(10, -4, 0), LD_IDX(1, 0),
             MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0), EXIT());
-        CNT("fd_array_cnt with maps no instruction names", fds + 1, 2, MOV(0, 0), EXIT());
-        CNT("fd_array_cnt with no map", fds, 2, MOV(0, 0), EXIT());
-        CNT("fd_array_cnt where fd_array cannot be read", 8, 1, MOV(0, 0), EXIT());
+        CNT(run, "fd_array_cnt with maps no instruction names", fds + 1, 2, MOV(0, 0), EXIT());
+        CNT(verdict, "fd_array_cnt with no map", fds, 2, MOV(0, 0), EXIT());
+        CNT(verdict, "fd_array_cnt where fd_array cannot be read", 8, 1, MOV(0, 0), EXIT());
 #undef CNT
 #undef LD_IDX_VALUE
 #undef LD_IDX
@@ -1750,11 +1756,19 @@ static int fold(uint8_t op, int wide, uint64_t a, uint64_t b, uint64_t *out) {
 static const uint8_t alu_ops[] = {0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
                                   0x90, 0xa0, 0xc0, 0x80, 0xd0};
 
+/* op, or an addition where r is or may be a pointer and op would neither
+   move it nor be a negation or a byte swap: master makes a number of the
+   pointer, which 7.0 refuses. */
+static uint8_t moves(const struct reg *r, uint8_t op) {
+    if (scalarish(r) || r->kind == UNINIT) return op;
+    return op == 0x10 || op == 0x80 || op == 0xd0 ? op : 0x00;
+}
+
 /* An ALU instruction with an immediate. */
 static void alu_imm(void) {
     int dst = scalar_pick();
     int wide = chance(70);
-    uint8_t op = alu_ops[rnd(COUNT(alu_ops))];
+    uint8_t op = moves(&g.cur.r[dst], alu_ops[rnd(COUNT(alu_ops))]);
     int32_t imm = edge();
     int16_t off = 0;
     if ((op == 0x30 || op == 0x90) && chance(30)) off = 1; /* sdiv, smod */
@@ -1820,6 +1834,7 @@ static void alu_reg(void) {
         alu_imm();
         return;
     }
+    if (!(pointer(d) && pointer(&s))) op = moves(d, moves(&s, op));
     if ((op == 0x30 || op == 0x90) && chance(30)) off = 1;
     EMIT(I((uint8_t)((wide ? 0x0f : 0x0c) | op), dst, src, off, 0));
     uint64_t v;
@@ -1868,7 +1883,7 @@ static int base(int16_t *off, int size) {
     int64_t want;
     switch (r.kind) {
     case FP: {
-        static const int16_t near[] = {-8, -16, -4, -1, -512, -513, -504, 0, -2, -24};
+        static const int16_t near[] = {-8, -16, -4, -1, -512, BELOW + 7, -504, 0, -2, -24};
         want = chance(85) ? -8 * (int64_t)(1 + rnd(8)) + (int64_t)rnd(8 / size) * size
                           : near[rnd(COUNT(near))];
         break;
@@ -2010,7 +2025,7 @@ static void call(void) {
     case 4: { /* bpf_skb_load_bytes, from the context in R6 or R1 */
         static const int32_t offs[] = {0, 1, 60, 63, 64, -1, 0x7fffffff, 8};
         static const int32_t lens[] = {1, 4, 8, 16, 0, -1, 64, 3};
-        static const int16_t to[] = {-8, -16, -64, -4, -12, 0, -520};
+        static const int16_t to[] = {-8, -16, -64, -4, -12, 0, BELOW};
         int ctx = g.cur.r[6].kind == CTX && chance(90) ? 6 : 1;
         if (ctx != 1) EMIT(MOV_REG(1, ctx));
         if (g.cur.r[1].kind != CTX && ctx == 1) g.nondet = 1;
@@ -2755,7 +2770,7 @@ static int case_atomic(void) {
     LOAD("into cb[]", MOV(2, 1), ATOMIC_W(1, 2, 48, A_ADD), MOV(0, 0), EXIT());
     ON_STACK("misaligned on the stack", ATOMIC_DW(10, 1, -12, A_ADD));
     ON_STACK("at the frame pointer", ATOMIC_DW(10, 1, 0, A_ADD));
-    ON_STACK("below the stack", ATOMIC_DW(10, 1, -520, A_ADD));
+    ON_STACK("below the stack", ATOMIC_DW(10, 1, BELOW, A_ADD));
     LOAD_MAPS("misaligned in a value", LD_VALUE(6, value, 0), MOV(1, 1), ATOMIC_W(6, 1, 2, A_ADD),
               MOV(0, 0), EXIT());
     LOAD_MAPS("past the value", LD_VALUE(6, value, 0), MOV(1, 1),
@@ -2872,7 +2887,7 @@ static int case_acqrel(void) {
     MAPS_R1("load misaligned in a value", LD_VALUE(6, value, 0), LOAD_ACQ(S_W, 2, 6, 2));
     MAPS_R1("store misaligned in a value", LD_VALUE(6, value, 0), STORE_REL(S_H, 6, 1, 1));
     MAPS_R1("load past the value", LD_VALUE(6, value, 0), LOAD_ACQ(S_DW, 2, 6, 8 * SLOTS));
-    WITH_R1("store below the stack", STORE_REL(S_DW, 10, 1, -520));
+    WITH_R1("store below the stack", STORE_REL(S_DW, 10, 1, BELOW));
     MAPS_R1("store into a read-only value", LD_VALUE(6, rdonly, 0), STORE_REL(S_DW, 6, 1, 0));
     LOAD_MAPS("load from a lookup's result unchecked", KEY8(hash), CALL(LOOKUP),
               LOAD_ACQ(S_W, 2, 0, 2), MOV(0, 0), EXIT());
@@ -3069,8 +3084,8 @@ static void depths(const char *name, const struct insn *insns, unsigned count) {
 
 /* A chain of functions, each writing a byte `bytes` below its frame pointer
    and calling the next; the last returns 0. */
-static void chain(const char *name, int functions, int16_t bytes) {
-    struct insn p[64];
+static struct prog_attr chained(int functions, int16_t bytes) {
+    static struct insn p[4 * 17];
     unsigned n = 0;
     for (int f = 0; f < functions; f++) {
         p[n++] = (struct insn)ST_B(10, -bytes, 0);
@@ -3078,7 +3093,7 @@ static void chain(const char *name, int functions, int16_t bytes) {
         p[n++] = (struct insn)MOV(0, 0);
         p[n++] = (struct insn)EXIT();
     }
-    run(name, attr(p, n));
+    return attr(p, n);
 }
 
 static int case_calls(void) {
@@ -3099,9 +3114,9 @@ static int case_calls(void) {
          EXIT());
     LOAD("a function the walk never enters", MOV(0, 0), JEQ(0, 0, 1), CALLF(2), MOV(0, 0), EXIT(),
          ST_B(10, -512, 0), MOV(0, 0), EXIT());
-    chain("8 frames", 8, 8);
-    chain("8 frames of 64 bytes", 8, 64);
-    chain("4 frames of 100 bytes", 4, 100);
+    run("8 frames", chained(8, 8));
+    run("8 frames of 64 bytes", chained(8, 64));
+    run("4 frames of 100 bytes", chained(4, 100));
 
     /* Programs it refuses. */
     LOAD("call past the end", CALLF(1), EXIT());
@@ -3122,15 +3137,10 @@ static int case_calls(void) {
          MOV_REG(0, 1), EXIT());
     LOAD("the callee's frame pointer into the caller's stack", MOV_REG(1, 10), ADD(1, -8), CALLF(2),
          MOV(0, 0), EXIT(), STX_DW(1, 10, 0), MOV(0, 0), EXIT());
-    chain("9 frames", 9, 8);
-    chain("5 frames of 100 bytes", 5, 100);
-    LOAD("512 bytes and 1", ST_B(10, -504, 0), CALLF(2), MOV(0, 0), EXIT(), ST_B(10, -1, 0),
-         MOV(0, 0), EXIT());
-    LOAD("a function that calls itself", CALLF(1), EXIT(), CALLF(-1), EXIT());
-    LOAD("two functions that call each other", CALLF(1), EXIT(), CALLF(1), EXIT(), CALLF(-3),
-         EXIT());
-    LOAD("a function that calls the main program", CALLF(1), EXIT(), MOV(0, 0), CALLF(-4),
-         EXIT());
+    /* Past the limits of both kernels, 8 frames and 512 bytes in 7.0 and 16
+       and 2048 in master, whose lines name the frame that goes past. */
+    verdict("17 frames", chained(17, 8));
+    verdict("8 frames of 300 bytes", chained(8, 300));
 
     /* The most a chain of calls takes. */
     DEPTHS("depths of one", ST_B(10, -3, 0), MOV(0, 0), EXIT());

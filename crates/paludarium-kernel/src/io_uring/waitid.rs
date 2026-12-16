@@ -1,4 +1,4 @@
-//! io_uring's `IORING_OP_WAITID`, as Linux 7.0's `io_uring/waitid.c` has it.
+//! io_uring's `IORING_OP_WAITID`, as Linux master's `io_uring/waitid.c` has it.
 //!
 //! A request is a `waitid` (`len` the `idtype`, `fd` the `id`,
 //! `file_index` the options and `addr2` the siginfo, without a rusage) that
@@ -8,13 +8,13 @@
 //! thread that submitted it (`io_waitid_wait`, `io_waitid_cb`). That look
 //! completes it, or leaves it waiting again.
 //!
-//! It follows 7.0, the kernel of the test runners, where Linux master
-//! differs. A nonblocking pidfd with no event gives 0 (master's
-//! c82621eb2c9a gives `EAGAIN`, as the call does). The siginfo of a wait
-//! that reports no child is zeros: 7.0 copies what the request's storage
-//! held before, which master clears (93d93f5f8da7). Task work that comes
-//! after its thread exited fails with `ECANCELED`, without a siginfo, as
-//! master's 14572de82e50 has it: 7.0 runs it in a kernel worker.
+//! Linux 7.0, the kernel of the test runners, differs in three points. A
+//! nonblocking pidfd with no event gives 0 there, and `EAGAIN` as the call
+//! does since c82621eb2c9a. The siginfo of a wait that reports no child is
+//! zeros: 7.0 copies what the request's storage held before, which master
+//! clears (93d93f5f8da7). Task work that comes after its thread exited fails
+//! with `ECANCELED`, without a siginfo (14572de82e50): 7.0 runs it in a
+//! kernel worker.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -22,8 +22,8 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use paludarium_types::Errno;
 
 use super::{
-    CancelKey, Deferred, Done, ECANCELED, Hashed, Node, Polls, Request, Ring, Work, add_work,
-    cancel_matches, downcast, fail_request, int_at, live_rings, u16_at, u32_at, u64_at,
+    CancelKey, Deferred, Done, ECANCELED, End, Hashed, Node, Polls, Request, Ring, Work, add_work,
+    cancel_matches, downcast, fail_request, int_at, live_rings, tracked, u16_at, u32_at, u64_at,
 };
 use crate::processes::{Found, Processes, Waitid};
 use crate::syscalls::Context;
@@ -125,7 +125,8 @@ pub(super) enum Looked {
 
 /// `io_waitid`: `kernel_waitid_prepare`'s checks fail it without a siginfo.
 /// Else it looks once. An event, `ECHILD`, or no event with `WNOHANG` or a
-/// nonblocking pidfd completes it as [`finish`] does. Else it waits.
+/// nonblocking pidfd (`EAGAIN`) completes it as [`finish`] does. Else it
+/// waits.
 pub(super) fn look(c: &Context<'_>, wait: &Wait) -> Looked {
     let space = c.group.namespaces(c.tid).pid.clone();
     let waitid = match Waitid::prepare(
@@ -142,6 +143,10 @@ pub(super) fn look(c: &Context<'_>, wait: &Wait) -> Looked {
     if matches!(found, Ok(None)) && !waitid.nohang() {
         return Looked::Waits(waitid, ticket);
     }
+    let found = match found {
+        Ok(None) if waitid.nonblocking() => Err(Errno::EAGAIN),
+        found => found,
+    };
     Looked::Done(finish(c, wait.infop, &found))
 }
 
@@ -372,12 +377,17 @@ pub(super) fn cancel_one(
     Ok(count)
 }
 
-/// `io_waitid_remove_all` with `cancel_all`, as the thread of the context
-/// calls `execve`: its waitid requests leave their rings and fail with
-/// `ECANCELED`, and those whose look is queued fail as it runs. Its exit,
-/// alone or in its whole process's, leaves them waiting: 7.0 does not
-/// track them as inflight.
-pub(super) fn kill(c: &Context<'_>) {
+/// Whether a waitid request of the thread of `inbox` has a tracked request in its
+/// link.
+pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool {
+    let left = |w: &Waiting| Arc::ptr_eq(&w.inbox, inbox) && tracked(&w.chain);
+    ring.waitid_waits().list.iter().any(left)
+}
+
+/// `io_waitid_remove_all`, as the thread of the context ends as `end` says:
+/// its waitid requests that end cancels leave their rings and fail with
+/// `ECANCELED`, and those whose look is queued fail as it runs.
+pub(super) fn kill(c: &Context<'_>, end: End) {
     let polls = &c.processes.io_uring;
     changed(polls);
     for file in live_rings(polls) {
@@ -389,7 +399,7 @@ pub(super) fn kill(c: &Context<'_>) {
             let mut killed = Vec::new();
             for at in (0..waits.list.len()).rev() {
                 let waiting = &mut waits.list[at];
-                if !Arc::ptr_eq(&waiting.inbox, c.inbox) {
+                if !Arc::ptr_eq(&waiting.inbox, c.inbox) || !end.cancels(&waiting.chain) {
                     continue;
                 }
                 if waiting.queued {

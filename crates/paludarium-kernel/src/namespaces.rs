@@ -34,12 +34,7 @@ pub(crate) const SUPPORTED: u64 = CLONE_NEWTIME
     | CLONE_NEWNET;
 /// `NET_NS_INIT_ID`: the first network namespace's ID, which is its cookie.
 pub(crate) const NET_NS_INIT_ID: u64 = 7;
-/// The ID of a namespace made now, which all kinds draw in turn from after
-/// the first namespaces' (`__ns_tree_gen_id`, after `NS_LAST_INIT_ID`, 8).
-pub(crate) fn next_namespace_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-}
+pub(crate) use paludarium_vfs::next_namespace_id;
 /// Every namespace flag; those not in [`SUPPORTED`] are `EINVAL`, as from a
 /// kernel built without them.
 pub(crate) const ALL: u64 = SUPPORTED | CLONE_NEWUSER;
@@ -79,6 +74,7 @@ pub(crate) fn user_for(
     if chrooted {
         return Err(Errno::EPERM);
     }
+    namespaces.made(&user);
     Ok(creds.in_user_namespace(crate::users::UserNs(user)))
 }
 /// `__NEW_UTS_LEN`: the longest host or domain name.
@@ -113,6 +109,19 @@ pub(crate) enum Kind {
     Time,
 }
 impl Kind {
+    /// The ID of the first namespace of this kind (`enum init_ns_id`).
+    fn first_id(self) -> u64 {
+        match self {
+            Kind::Ipc => 1,
+            Kind::Uts => 2,
+            Kind::User => 3,
+            Kind::Pid => 4,
+            Kind::Cgroup => 5,
+            Kind::Time => 6,
+            Kind::Net => NET_NS_INIT_ID,
+            Kind::Mnt => paludarium_vfs::FIRST_NAMESPACE_ID,
+        }
+    }
     /// The flag `setns` and `clone` name it by (`ns->ops->type`).
     pub(crate) fn flag(self) -> u64 {
         match self {
@@ -203,6 +212,9 @@ pub(crate) const MACHINE: &[u8] = b"x86_64";
 pub(crate) struct Namespace {
     pub kind: Kind,
     pub inode: u32,
+    /// See [`Namespace::id`], which a network and a mount namespace have
+    /// from what they hold.
+    id: u64,
     names: Mutex<UtsNames>,
     /// The System V shared memory segments of an IPC namespace, which go
     /// with it, as Linux's `shm_exit_ns` removes them.
@@ -323,7 +335,7 @@ impl std::fmt::Debug for Sockets {
 }
 impl Namespace {
     fn new(kind: Kind, inode: u32, names: UtsNames) -> Arc<Self> {
-        Self::within(kind, inode, names, Pids::default(), None)
+        Self::within(kind, inode, names, Pids::default(), None, kind.first_id())
     }
     fn within(
         kind: Kind,
@@ -331,10 +343,12 @@ impl Namespace {
         names: UtsNames,
         pids: Pids,
         owner: Option<Arc<Namespace>>,
+        id: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             kind,
             inode,
+            id,
             names: Mutex::new(names),
             shm: crate::shm::Segments::default(),
             sem: crate::sem::Sets::default(),
@@ -357,6 +371,10 @@ impl Namespace {
         Arc::new(Self {
             kind: Kind::User,
             inode,
+            id: match users.parent() {
+                Some(_) => next_namespace_id(),
+                None => Kind::User.first_id(),
+            },
             names: Mutex::new(UtsNames {
                 host: Vec::new(),
                 domain: Vec::new(),
@@ -372,6 +390,14 @@ impl Namespace {
             users,
             offsets: TimeOffsets::default(),
         })
+    }
+    /// Its ID (`ns_id`), which no other namespace of any kind has had.
+    pub(crate) fn id(&self) -> u64 {
+        match self.kind {
+            Kind::Mnt => self.mounts.get().map_or(self.id, |t| t.namespace_id()),
+            Kind::Net => self.sockets.network.get().map_or(self.id, |n| n.cookie()),
+            _ => self.id,
+        }
     }
     /// The user namespace that owns it; a user namespace's is its parent,
     /// and the first one's itself.
@@ -795,10 +821,10 @@ pub(crate) struct Namespaces {
     /// The next inode number to hand out, which every namespace made from
     /// the first ones shares.
     inodes: Arc<AtomicU32>,
-    /// The first mount namespace, which never ends, and every other one
-    /// made from it, which all of them share (`mnt_ns_tree`).
-    first_mnt: Arc<Namespace>,
-    made_mnt: Arc<Mutex<Vec<std::sync::Weak<Namespace>>>>,
+    /// The first namespaces, which never end, and every other one made from
+    /// them, which all of them share (`ns_unified_root`).
+    first: Arc<[Arc<Namespace>; 8]>,
+    made: Arc<Mutex<Vec<std::sync::Weak<Namespace>>>>,
 }
 
 /// The first namespaces, which the first process starts in: the host name
@@ -815,17 +841,22 @@ impl Default for Namespaces {
         // The first one has its tasks from the start.
         time.offsets.freeze();
         let mnt = new(Kind::Mnt, FIRST_MOUNT_INODE);
+        let net = new(Kind::Net, DYNAMIC_FIRST);
+        let uts = new(Kind::Uts, UTS_INIT);
+        let ipc = new(Kind::Ipc, IPC_INIT);
+        let user = Arc::clone(crate::users::first());
+        let cgroup = new(Kind::Cgroup, CGROUP_INIT);
         Self {
-            first_mnt: mnt.clone(),
-            made_mnt: Arc::default(),
-            net: new(Kind::Net, DYNAMIC_FIRST),
-            uts: new(Kind::Uts, UTS_INIT),
-            ipc: new(Kind::Ipc, IPC_INIT),
+            first: Arc::new([&ipc, &uts, &user, &pid, &cgroup, &time, &net, &mnt].map(Arc::clone)),
+            made: Arc::default(),
+            net,
+            uts,
+            ipc,
             pid_for_children: pid.clone(),
             pid,
-            user: Arc::clone(crate::users::first()),
+            user,
             mnt,
-            cgroup: new(Kind::Cgroup, CGROUP_INIT),
+            cgroup,
             time_for_children: time.clone(),
             time,
             inodes: Arc::new(AtomicU32::new(DYNAMIC_FIRST + 2)),
@@ -850,38 +881,51 @@ impl Namespaces {
         }
     }
     fn fresh(&self, from: &Namespace, owner: &Arc<Namespace>) -> Arc<Namespace> {
-        let inode = self.inodes.fetch_add(1, Ordering::SeqCst);
-        Namespace::within(
-            from.kind,
-            inode,
-            from.names(),
-            Pids::default(),
-            Some(Arc::clone(owner)),
-        )
+        self.fresh_with(from, Pids::default(), owner)
     }
-    /// A new mount namespace that `owner` owns, whose mounts are still to
-    /// be set, kept for [`Self::mount_namespaces`].
-    fn fresh_mnt(&self, owner: &Arc<Namespace>) -> Arc<Namespace> {
-        let new = self.fresh(&self.mnt, owner);
-        let mut made = self.made_mnt.lock().unwrap_or_else(PoisonError::into_inner);
-        made.retain(|ns| ns.strong_count() > 0);
-        made.push(Arc::downgrade(&new));
+    fn fresh_with(&self, from: &Namespace, pids: Pids, owner: &Arc<Namespace>) -> Arc<Namespace> {
+        let new = Namespace::within(
+            from.kind,
+            self.next_inode(),
+            from.names(),
+            pids,
+            Some(Arc::clone(owner)),
+            match from.kind {
+                // What they hold draws it.
+                Kind::Mnt | Kind::Net => 0,
+                _ => next_namespace_id(),
+            },
+        );
+        self.made(&new);
         new
     }
-    /// The mount namespaces there are that have their mounts.
-    pub(crate) fn mount_namespaces(&self) -> Vec<Arc<Namespace>> {
+    /// Keeps `new` among the namespaces there are.
+    fn made(&self, new: &Arc<Namespace>) {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.retain(|ns| ns.strong_count() > 0);
+        made.push(Arc::downgrade(new));
+    }
+    /// The namespaces there are, in the order of their IDs.
+    pub(crate) fn all(&self) -> Vec<Arc<Namespace>> {
         // Let go of outside the lock: the last holder of one ends it.
         let made: Vec<_> = self
-            .made_mnt
+            .made
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(std::sync::Weak::upgrade)
             .collect();
-        let set = made.into_iter().filter(|ns| ns.mounts.get().is_some());
-        std::iter::once(Arc::clone(&self.first_mnt))
-            .chain(set)
-            .collect()
+        // A mount or network namespace being made has no ID yet.
+        let made = made.into_iter().filter(|ns| ns.id() != 0);
+        let mut all: Vec<_> = self.first.iter().cloned().chain(made).collect();
+        all.sort_by_key(|ns| ns.id());
+        all
+    }
+    /// The mount namespaces there are that have their mounts.
+    pub(crate) fn mount_namespaces(&self) -> Vec<Arc<Namespace>> {
+        let mut all = self.all();
+        all.retain(|ns| ns.kind == Kind::Mnt);
+        all
     }
     /// A new mount namespace that `owner` owns, with `table`'s mounts, as
     /// `open_tree`'s `OPEN_TREE_NAMESPACE` makes one (`alloc_mnt_ns`).
@@ -890,7 +934,7 @@ impl Namespaces {
         owner: &Arc<Namespace>,
         table: Arc<paludarium_vfs::MountTable>,
     ) -> Arc<Namespace> {
-        let new = self.fresh_mnt(owner);
+        let new = self.fresh(&self.mnt, owner);
         table.set_owner(Arc::clone(owner) as Arc<dyn std::any::Any + Send + Sync>);
         let _ = new.mounts.set(table);
         new
@@ -925,22 +969,15 @@ impl Namespaces {
             new.ipc = self.fresh(&self.ipc, owner);
         }
         if flags & CLONE_NEWNS != 0 {
-            new.mnt = self.fresh_mnt(owner);
+            new.mnt = self.fresh(&self.mnt, owner);
         }
         if flags & CLONE_NEWPID != 0 {
-            let inode = self.inodes.fetch_add(1, Ordering::SeqCst);
             let pids = Pids {
                 parent: Some(self.pid.clone()),
                 depth: self.pid.pids.depth + 1,
                 ..Pids::default()
             };
-            new.pid_for_children = Namespace::within(
-                Kind::Pid,
-                inode,
-                self.pid.names(),
-                pids,
-                Some(Arc::clone(owner)),
-            );
+            new.pid_for_children = self.fresh_with(&self.pid, pids, owner);
         }
         if flags & CLONE_NEWCGROUP != 0 {
             new.cgroup = self.fresh(&self.cgroup, owner);

@@ -1,4 +1,4 @@
-//! io_uring's futex requests, as Linux 7.0's `io_uring/futex.c` has them:
+//! io_uring's futex requests, as Linux master's `io_uring/futex.c` has them:
 //! `IORING_OP_FUTEX_WAIT`, `_FUTEX_WAKE` and `_FUTEX_WAITV`.
 //!
 //! A wait queues its waiters as the `futex2` calls do ([`crate::futex`]).
@@ -7,12 +7,13 @@
 //! their files go on ([`super::complete_ready`]), as Linux's wake function
 //! adds that task work.
 //!
-//! It follows 7.0, the kernel of the test runners, where Linux master
-//! differs: a cancelled wait does not fail its link (master's 9a7cbe50dd95
-//! does), a lone thread's exit cancels all its waits (master's 4d327bbd1cd2
-//! only those on a private word), and a wake that finds another word of a
-//! vector already woken counts that word and leaves it queued (master's
-//! 7faaa6812aba takes it from its queue).
+//! Linux 7.0, the kernel of the test runners, differs in three points: a
+//! cancelled wait does not fail its link (it does since 9a7cbe50dd95), a
+//! lone thread's exit cancels all its waits (since 4d327bbd1cd2 only those
+//! on a private word), and a wake that finds another word of a vector
+//! already woken counts that word and leaves it queued, so the vector gives
+//! the first word woken (since 7faaa6812aba that word leaves its queue, and
+//! the vector gives the last).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -20,8 +21,8 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use paludarium_types::Errno;
 
 use super::{
-    CancelKey, Deferred, Done, ECANCELED, Hashed, Node, Polls, Request, Ring, Work, add_work,
-    cancel_matches, downcast, fail_request, int_at, live_rings, u16_at, u32_at, u64_at,
+    CancelKey, Deferred, Done, ECANCELED, End, Hashed, Node, Polls, Request, Ring, Work, add_work,
+    cancel_matches, downcast, fail_request, int_at, live_rings, tracked, u16_at, u32_at, u64_at,
 };
 use crate::futex::{Futexes, Waiter, Word};
 use crate::syscalls::Context;
@@ -55,6 +56,15 @@ impl Futex {
     pub(super) fn waits(&self) -> bool {
         !matches!(self, Self::Word { wake: true, .. })
     }
+
+    /// It waits on a private word (`io_futex_prep_private`), so that the
+    /// exit of its thread alone cancels it (`REQ_F_INFLIGHT`).
+    pub(super) fn tracked(&self) -> bool {
+        match self {
+            Self::Word { word, wake } => !wake && word.private,
+            Self::Vector { words, .. } => words.iter().any(|word| word.private),
+        }
+    }
 }
 
 /// A ring's futex waits that no wake or cancellation ended yet
@@ -86,9 +96,8 @@ impl Waiting {
     }
 
     /// Takes its waiters from their queues, as `futex_unqueue_multiple`
-    /// does, giving the index of the one that a wake took already, if one
-    /// did: a vector's first wake claims it, and later wakes leave its words
-    /// queued ([`Futexes::register_vector`]).
+    /// does, giving the index of the last one that a wake took already, if
+    /// one did.
     fn unqueue(&self) -> Option<usize> {
         let mut woken = None;
         for (index, waiter) in self.waiters.iter().enumerate() {
@@ -107,9 +116,8 @@ impl Waiting {
         !(self.vector && self.woken()) && self.unqueue().is_none()
     }
 
-    /// The task work that completes it with `res`. A cancelled one does not
-    /// fail its link (7.0's `__io_futex_cancel` sets no `req_set_fail`), so
-    /// its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its completion.
+    /// The task work that completes it with `res`, failing its link if it
+    /// was cancelled (`__io_futex_cancel`'s `req_set_fail`).
     fn complete(mut self, res: i32) -> Deferred {
         let mut chain = std::mem::take(&mut self.chain);
         let request = chain.remove(0);
@@ -126,7 +134,7 @@ impl Waiting {
             held: std::mem::take(&mut self.held),
             rest: chain,
             flags: request.flags,
-            failed: false,
+            failed: res < 0,
         }
     }
 }
@@ -244,7 +252,7 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
     let queued = if !vector && words[0].mask == 0 {
         Err(Errno::EINVAL)
     } else {
-        c.group.futexes.register_vector(c.mem, words)
+        c.group.futexes.register_all(c.mem, words)
     };
     let waiters = match queued {
         Ok(waiters) => waiters,
@@ -376,11 +384,17 @@ pub(super) fn cancel_one(
     Ok(count)
 }
 
-/// `io_futex_remove_all`, as the thread of `inbox` calls `execve` or exits,
-/// alone or with its process: its futex waits, which 7.0 tracks as inflight
-/// (`io_req_track_inflight`), leave their rings, and those no wake took fail
-/// with `ECANCELED`.
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
+/// Whether a futex wait of the thread of `inbox` has a tracked request in its
+/// link.
+pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool {
+    let left = |w: &Waiting| Arc::ptr_eq(&w.inbox, inbox) && tracked(&w.chain);
+    ring.futex_waits().list.iter().any(left)
+}
+
+/// `io_futex_remove_all`, as the thread of `inbox` ends as `end` says: its
+/// futex waits that end cancels leave their rings, and those no wake took
+/// fail with `ECANCELED`.
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -389,7 +403,9 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>) {
             let mut waits = ring.futex_waits();
             let (killed, kept) = std::mem::take(&mut waits.list)
                 .into_iter()
-                .partition(|waiting| Arc::ptr_eq(&waiting.inbox, inbox));
+                .partition(|waiting| {
+                    Arc::ptr_eq(&waiting.inbox, inbox) && end.cancels(&waiting.chain)
+                });
             waits.list = kept;
             killed
         };

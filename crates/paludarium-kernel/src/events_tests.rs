@@ -2224,10 +2224,205 @@ fn connecting_past_unreachables(v6: bool) {
     assert_eq!(error(&mut f, client, 131_000), (0, 110), "{v6}");
     assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
 }
+/// What `/proc/net/snmp` and `snmp6` count of ICMP: `InMsgs`, `InErrors`,
+/// `InDestUnreachs`, `OutMsgs`, `OutRateLimitGlobal`, `OutRateLimitHost`
+/// and `OutDestUnreachs`, then `IcmpMsg`'s lines, and ICMPv6's counts that
+/// are not 0, but the sums and what goes of itself as the devices come up
+/// (router solicitations and MLD reports).
+fn icmp_counts(f: &mut Fixture) -> ([u64; 7], Vec<String>, Vec<String>) {
+    let text = read_file(f, b"/proc/net/snmp\0");
+    let line = text.lines().rfind(|l| l.starts_with("Icmp:")).unwrap();
+    let values: Vec<u64> = line[6..].split(' ').map(|n| n.parse().unwrap()).collect();
+    assert_eq!(values.len(), 29);
+    let types = text.lines().filter(|l| l.starts_with("IcmpMsg:"));
+    let types = types.map(str::to_string).collect();
+    let text = read_file(f, b"/proc/net/snmp6\0");
+    let six = text.lines().filter_map(|line| {
+        let (name, count) = line.strip_prefix("Icmp6")?.split_once('\t')?;
+        let name = name.trim_end();
+        let left = [
+            "Msgs",
+            "RouterSolicits",
+            "MLDv2Reports",
+            "Type133",
+            "Type143",
+        ];
+        (count != "0" && !left.iter().any(|l| name.ends_with(l))).then(|| format!("{name} {count}"))
+    });
+    (
+        [0, 1, 3, 14, 16, 17, 18].map(|at| values[at]),
+        types,
+        six.collect(),
+    )
+}
+/// Sends a byte from `fd` to `port` of `ip`, whose address it leaves at
+/// `DATA + 0x100`.
+fn send_to(f: &mut Fixture, fd: u64, ip: &[u8], port: u16) {
+    let at = DATA + 0x100;
+    let len = if let Ok(ip) = <[u8; 4]>::try_from(ip) {
+        inet_address(f, at, ip, port);
+        16
+    } else {
+        let mut address = [0; 28];
+        address[0] = 10;
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[8..24].copy_from_slice(ip);
+        f.mem.write(GuestAddr(at), &address).unwrap();
+        28
+    };
+    assert_eq!(f.ret(44, [fd, at, 1, 0, at, len]), 1);
+}
+const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 #[test]
-fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
+fn icmp_counts_the_loopback_s_port_unreachables() {
+    let mut f = network_fixture(&[]);
+    assert_eq!(icmp_counts(&mut f), ([0; 7], vec![], vec![]));
+    let socket = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let socket6 = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    send_to(&mut f, socket, &[127, 0, 0, 1], 7001);
+    send_to(&mut f, socket6, &LOOPBACK6, 7001);
+    let types = |count: u64| {
+        vec![
+            "IcmpMsg: InType3 OutType3".to_string(),
+            format!("IcmpMsg: {count} {count}"),
+        ]
+    };
+    assert_eq!(
+        icmp_counts(&mut f),
+        (
+            [1, 0, 1, 1, 0, 0, 1],
+            types(1),
+            [
+                "InDestUnreachs 1",
+                "OutDestUnreachs 1",
+                "InType1 1",
+                "OutType1 1"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
+    // From a socket connected elsewhere, which is not the one the error
+    // looks for.
+    for (fd, ip) in [(socket, &[127, 0, 0, 1][..]), (socket6, &LOOPBACK6)] {
+        let at = DATA + 0x100;
+        send_to(&mut f, fd, ip, 7001);
+        let len = if ip.len() == 4 { 16 } else { 28 };
+        let _ = f.ret(42, [fd, at, len, 0, 0, 0]);
+        send_to(&mut f, fd, ip, 7002);
+    }
+    assert_eq!(
+        icmp_counts(&mut f),
+        (
+            [3, 1, 3, 3, 0, 0, 3],
+            types(3),
+            [
+                "InErrors 1",
+                "InDestUnreachs 3",
+                "OutDestUnreachs 3",
+                "InType1 3",
+                "OutType1 3"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
+}
+#[test]
+fn each_namespace_counts_its_own_side_of_icmp() {
     let mut f = Fixture::new();
-    // A new namespace, as one of `/proc/self/ns/net`, and its route socket.
+    f.host.now.store(10_000_000_000, Ordering::SeqCst);
+    let (ns_a, ns_b) = pair_of_namespaces(&mut f);
+    let both = |f: &mut Fixture| {
+        [ns_a, ns_b].map(|ns| {
+            enter(f, ns);
+            icmp_counts(f)
+        })
+    };
+    enter(&mut f, ns_a);
+    let socket = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let socket6 = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    // B's bucket for A's address lets six go at once.
+    for _ in 0..8 {
+        send_to(&mut f, socket, &[10, 0, 0, 2], 7001);
+    }
+    send_to(&mut f, socket6, &documentation(2), 7001);
+    let [a, b] = both(&mut f);
+    assert_eq!(a.0, [6, 0, 6, 0, 0, 0, 0]);
+    assert_eq!(a.1, ["IcmpMsg: InType3", "IcmpMsg: 6"]);
+    assert_eq!(b.0, [0, 0, 0, 6, 0, 2, 6]);
+    assert_eq!(b.1, ["IcmpMsg: OutType3", "IcmpMsg: 6"]);
+    // A asks for B's address, and B answers it.
+    assert_eq!(
+        a.2,
+        [
+            "InDestUnreachs 1",
+            "InNeighborAdvertisements 1",
+            "OutNeighborSolicits 1",
+            "InType1 1",
+            "InType136 1",
+            "OutType135 1"
+        ]
+    );
+    assert_eq!(
+        b.2,
+        [
+            "InNeighborSolicits 1",
+            "OutDestUnreachs 1",
+            "OutNeighborAdvertisements 1",
+            "InType135 1",
+            "OutType1 1",
+            "OutType136 1"
+        ]
+    );
+}
+#[test]
+fn icmp_counts_the_errors_of_neighbours_that_give_up() {
+    const SECOND: u64 = 1_000_000_000;
+    let start = 10 * SECOND;
+    let wait = |f: &mut Fixture, seconds: u64| {
+        let now = start + seconds * SECOND;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    // A datagram's error finds its socket, unless that has closed.
+    for closed in [false, true] {
+        let mut f = veth_fixture();
+        f.host.now.store(start, Ordering::SeqCst);
+        let socket = f.ret(41, [2, 2, 0, 0, 0, 0]);
+        send_to(&mut f, socket, &[10, 0, 0, 9], 7001);
+        if closed {
+            assert_eq!(f.ret(3, [socket, 0, 0, 0, 0, 0]), 0);
+        }
+        wait(&mut f, 2);
+        assert_eq!(icmp_counts(&mut f).0, [0; 7]);
+        wait(&mut f, 3);
+        let unheard = u64::from(closed);
+        assert_eq!(icmp_counts(&mut f).0, [1, unheard, 1, 1, 0, 0, 1]);
+    }
+    // A connect's, one for each SYN that waited: the first ends it, or,
+    // with a lower TTL than it takes, none does.
+    for (least, unheard) in [(64, 2), (65, 0)] {
+        let mut f = veth_fixture();
+        f.host.now.store(start, Ordering::SeqCst);
+        let client = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        version_option(&mut f, client, false, [(0, 21), (41, 73)], least);
+        inet_address(&f, DATA, [10, 0, 0, 9], 7000);
+        let connected = f.ret(42, [client, DATA, 16, 0, 0, 0]);
+        assert_eq!(connected, Errno(115).to_syscall_return());
+        wait(&mut f, 3);
+        assert_eq!(icmp_counts(&mut f).0, [3, unheard, 3, 3, 0, 0, 3]);
+    }
+}
+/// 2001:db8::`last`.
+fn documentation(last: u8) -> [u8; 16] {
+    [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]
+}
+/// Two new network namespaces, A and B, with a veth pair, up: `va` (1000),
+/// 10.0.0.1 and 2001:db8::1, in A, and `vb` (1001), 10.0.0.2 and
+/// 2001:db8::2, in B.
+fn pair_of_namespaces(f: &mut Fixture) -> (u64, u64) {
     let namespace = |f: &mut Fixture| {
         assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
         f.mem
@@ -2256,8 +2451,8 @@ fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
         let replies = netlink_replies(f, fd);
         assert_eq!(replies[0].4[..4], [0; 4], "{kind}");
     };
-    let (ns_b, route_b) = namespace(&mut f);
-    let (ns_a, route_a) = namespace(&mut f);
+    let (ns_b, route_b) = namespace(f);
+    let (ns_a, route_a) = namespace(f);
     // va, 10.0.0.1, here in A and its peer vb, 10.0.0.2, in B.
     let mut peer = link(1001, 0);
     peer.extend(attribute(3, b"vb\0"));
@@ -2267,18 +2462,29 @@ fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
     let mut pair = link(1000, 0);
     pair.extend(attribute(3, b"va\0"));
     pair.extend(attribute(18, &info));
-    request(&mut f, route_a, 16, &pair);
+    request(f, route_a, 16, &pair);
     for (route, index, last) in [(route_a, 1000u32, 1), (route_b, 1001, 2)] {
         let mut address = vec![2, 24, 0, 0];
         address.extend(index.to_le_bytes());
         address.extend(attribute(1, &[10, 0, 0, last]));
         address.extend(attribute(2, &[10, 0, 0, last]));
-        request(&mut f, route, 20, &address);
-        request(&mut f, route, 16, &link(index, 1));
+        request(f, route, 20, &address);
+        let mut address = vec![10, 64, 2, 0];
+        address.extend(index.to_le_bytes());
+        address.extend(attribute(2, &documentation(last)));
+        request(f, route, 16, &link(index, 1));
+        request(f, route, 20, &address);
     }
-    let enter = |f: &mut Fixture, ns: u64| {
-        assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
-    };
+    (ns_a, ns_b)
+}
+fn enter(f: &mut Fixture, ns: u64) {
+    assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
+}
+#[test]
+fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
+    let mut f = Fixture::new();
+    // A new namespace, as one of `/proc/self/ns/net`, and its route socket.
+    let (ns_a, ns_b) = pair_of_namespaces(&mut f);
     // What A and B each count.
     let both = |f: &mut Fixture| {
         [ns_a, ns_b].map(|ns| {

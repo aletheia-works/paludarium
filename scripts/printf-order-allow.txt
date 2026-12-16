@@ -549,5 +549,5 @@ tests/guests/processes/veth-hash-policy.c 5e9bd24466ef960d separate | write=%ld 
 tests/guests/processes/veth-icmp6-hop.c 5ae5accb53bd91b1 reads | connected IPV6_UNICAST_HOPS reads %d through the metric, %d 
 tests/guests/processes/veth-ipv4-hash.c 64a45d64731cc6dd reads | %s: va %s, vc %s, 10.0.0.3 %s, vc more %s, again %s, source 
 tests/guests/processes/veth-ipv6-anycast.c 2816144dc936b6f0 reads | link-local addresses waited for: %d %d
-tests/guests/processes/veth-ipv6-source.c c2c0936dcb5fb67e reads | %s: came %d, va %s, vc %s, from its device's %d, by the look
+tests/guests/processes/veth-ipv6-source.c 60b558c90c771315 reads | %s: came %d, va %s, vc %s, from its device's %d
 tests/guests/processes/x87.c ccdc81a93b0c341a reads | special: %La %La %La %La %La

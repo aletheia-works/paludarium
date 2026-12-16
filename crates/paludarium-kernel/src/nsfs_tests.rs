@@ -24,6 +24,7 @@ const UNSHARE: u64 = 272;
 const PRLIMIT: u64 = 302;
 const SETNS: u64 = 308;
 const PIDFD_OPEN: u64 = 434;
+const LISTNS: u64 = 470;
 
 const NEWNS: u64 = 0x2_0000;
 const NEWUTS: u64 = 0x400_0000;
@@ -35,6 +36,7 @@ const PARENT: u64 = 0xb702;
 const NSTYPE: u64 = 0xb703;
 const OWNER_UID: u64 = 0xb704;
 const MNTNS_ID: u64 = 0x8008_b705;
+const NS_ID: u64 = 0x8008_b70d;
 const PID_FROM: u64 = 0x8004_b706;
 const TGID_FROM: u64 = 0x8004_b707;
 const PID_IN: u64 = 0x8004_b708;
@@ -145,7 +147,7 @@ impl Env {
     }
     /// Ends the process, which its parent then waits for.
     fn exit(&mut self) {
-        self.k.finish_thread(&self.t, &self.m);
+        self.k.finish_thread(&mut self.t, &self.m);
         self.k
             .complete_process(paludarium_types::ExitStatus::Exited(0));
     }
@@ -294,7 +296,8 @@ fn a_mount_namespace_tells_its_id_and_mounts() {
     assert_eq!(e.u64(ARG + 16), u64::MAX);
     assert_eq!(e.ioctl(first, 0x800f_b70a), ENOTTY);
     assert_eq!(e.ioctl(first, 0xc010_b70a), ENOTTY);
-    assert_eq!(e.ioctl(first, 0x8008_b70d), ENOTTY);
+    // Another size is no NS_GET_ID either.
+    assert_eq!(e.ioctl(first, 0x8004_b70d), ENOTTY);
     assert_eq!(e.ioctl(first, 0x8008_b706), ENOTTY);
 
     e.ok(UNSHARE, [NEWNS, 0, 0, 0]);
@@ -497,4 +500,122 @@ fn a_pidfd_opens_no_namespace_of_a_task_outside_the_caller_s_pid_namespace() {
     // One that is reaped is not there, wherever it was.
     e.reap(sibling_id);
     assert_eq!(init.opens(gone, 0xff0a), Err(ESRCH));
+}
+
+/// `listns` after ID `last`, of `kinds`, of those user namespace `owner`
+/// owns: its result and the IDs it gave.
+fn listed(e: &mut Env, last: u64, kinds: u64, owner: u64, room: u64) -> (i64, Vec<u64>) {
+    let ids = DATA + 0x2000;
+    let words = [32, last, kinds, owner];
+    let request: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    e.put(ARG, &request);
+    let n = e.call(LISTNS, [ARG, ids, room, 0]);
+    let found = (0..n.max(0) as u64).map(|i| e.u64(ids + i * 8)).collect();
+    (n, found)
+}
+
+#[test]
+fn listns_gives_the_ids_of_the_namespaces_there_are() {
+    const ALL: u64 = u64::MAX;
+    let mut e = Env::new();
+    let id = |e: &mut Env, kind: &str| {
+        let fd = e.own(kind);
+        assert_eq!(e.ioctl(fd, NS_ID), 0);
+        e.u64(ARG)
+    };
+    // The first ones, which have Linux's IDs; the user one is nobody's.
+    let first: Vec<u64> = (1..=8).collect();
+    assert_eq!(listed(&mut e, 0, 0, 0, 100), (8, first));
+    assert_eq!(
+        ["ipc", "uts", "user", "pid", "cgroup", "time", "net", "mnt"].map(|k| id(&mut e, k)),
+        [1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    let owned = (7, vec![1, 2, 4, 5, 6, 7, 8]);
+    assert_eq!(listed(&mut e, 0, 0, 3, 100), owned);
+    assert_eq!(listed(&mut e, 0, 0, ALL, 100), owned);
+    // After one, of some kinds, and no more than there is room for.
+    assert_eq!(listed(&mut e, 5, 0, 0, 2), (2, vec![6, 7]));
+    assert_eq!(listed(&mut e, 0, NEWUTS | NEWPID, 0, 9), (2, vec![2, 4]));
+    assert_eq!(listed(&mut e, 0, 0, 0, 0), (0, vec![]));
+    // New ones go at the end, whatever their kind.
+    e.ok(UNSHARE, [NEWUTS | NEWNS, 0, 0, 0]);
+    let (uts, mnt) = (id(&mut e, "uts"), id(&mut e, "mnt"));
+    assert!(uts > 8 && mnt > 8 && uts != mnt);
+    let mut both = vec![uts, mnt];
+    both.sort_unstable();
+    assert_eq!(listed(&mut e, 8, 0, 0, 100), (2, both));
+    assert_eq!(listed(&mut e, 2, NEWUTS, 0, 100), (1, vec![uts]));
+    // None after the one named, of the one kind asked for or of all.
+    assert_eq!(listed(&mut e, uts, NEWUTS, 0, 100).0, ENOENT);
+    assert_eq!(listed(&mut e, u64::MAX, 0, 0, 100).0, ENOENT);
+    assert_eq!(listed(&mut e, 4, NEWPID | NEWUSER, 0, 100), (0, vec![]));
+    // A user namespace there is not, and what is in a new one.
+    assert_eq!(listed(&mut e, 0, 0, 4, 100).0, EINVAL);
+    e.ok(UNSHARE, [NEWUSER | NEWPID, 0, 0, 0]);
+    let user = id(&mut e, "user");
+    // No longer root over the machine, it sees only its own.
+    assert_eq!(listed(&mut e, 0, 0, 0, 100).0, 8);
+    assert_eq!(listed(&mut e, 0, NEWUTS, 0, 100), (1, vec![uts]));
+    assert_eq!(listed(&mut e, 0, NEWUSER, 0, 100), (1, vec![user]));
+    // The PID namespace its children take is not its own.
+    assert_eq!(listed(&mut e, 0, 0, ALL, 100), (0, vec![]));
+}
+
+/// One who may not see a namespace is not given its ID, but as in Linux still
+/// learns from the error that it is there: what is looked up is looked up
+/// among all of them.
+#[test]
+fn listns_looks_among_all_namespaces_for_one_who_sees_its_own_only() {
+    let mut e = Env::new();
+    let own = e.own("uts");
+    e.ok(UNSHARE, [NEWUTS, 0, 0, 0]);
+    let other = e.own("uts");
+    assert_eq!(e.ioctl(other, NS_ID), 0);
+    let hidden = e.u64(ARG);
+    e.ok(SETNS, [own, 0, 0, 0]);
+    e.ok(SETRESUID, [1000, 1000, 1000, 0]);
+    assert_eq!(listed(&mut e, 0, NEWUTS, 0, 100), (1, vec![2]));
+    // The hidden one is after the first, and none is after it.
+    assert_eq!(listed(&mut e, 2, NEWUTS, 0, 100), (0, vec![]));
+    assert_eq!(listed(&mut e, hidden, NEWUTS, 0, 100).0, ENOENT);
+    // An owner there is, of which only its own are listed, and one not.
+    assert_eq!(listed(&mut e, 0, NEWUTS, 3, 100), (1, vec![2]));
+    assert_eq!(listed(&mut e, 0, NEWUTS, hidden, 100).0, EINVAL);
+}
+
+#[test]
+fn listns_checks_its_arguments_in_linux_s_order() {
+    let mut e = Env::new();
+    let ids = DATA + 0x2000;
+    let put = |e: &Env, size: u32, spare: u32, kinds: u64| {
+        e.put(ARG, &[0; 64]);
+        e.put(ARG, &size.to_le_bytes());
+        e.put(ARG + 4, &spare.to_le_bytes());
+        e.put(ARG + 16, &kinds.to_le_bytes());
+    };
+    put(&e, 32, 0, 0);
+    assert_eq!(e.call(LISTNS, [0, 0, u64::MAX, 1]), EINVAL);
+    assert_eq!(e.call(LISTNS, [0, u64::MAX, 1_000_001, 0]), -75);
+    assert_eq!(e.call(LISTNS, [0, u64::MAX, 1, 0]), EFAULT);
+    assert_eq!(e.call(LISTNS, [0, ids, 1, 0]), EFAULT);
+    assert_eq!(e.call(LISTNS, [ARG, 8, 1, 0]), EFAULT);
+    for (size, spare, kinds, result) in [
+        (4097, 0, 0, -7),
+        (31, 0, 0, EINVAL),
+        (40, 0, 0, 8),
+        (32, 1, 1, EINVAL),
+        (32, 0, 1, -95),
+        // The second spare word is not looked at.
+        (32, 0, 1 << 32, 8),
+    ] {
+        put(&e, size, spare, kinds);
+        assert_eq!(
+            e.call(LISTNS, [ARG, ids, 100, 0]),
+            result,
+            "{size} {spare} {kinds}"
+        );
+    }
+    put(&e, 40, 0, 0);
+    e.put(ARG + 32, &[1]);
+    assert_eq!(e.call(LISTNS, [ARG, ids, 100, 0]), -7);
 }

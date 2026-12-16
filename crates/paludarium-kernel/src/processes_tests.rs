@@ -198,7 +198,7 @@ fn fork(
     let memory = child.take_spawn_memory().unwrap();
     (child, thread, memory)
 }
-fn finish(k: &mut Kernel, t: &Thread, m: &AddressSpace, status: ExitStatus) {
+fn finish(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, status: ExitStatus) {
     k.finish_thread(t, m);
     k.complete_process(status);
 }
@@ -265,7 +265,7 @@ mod process {
             MappingKind::Anonymous,
         )
         .unwrap();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let clock = u64::from(((!(ct.tid as i32)) << 3 | 2) as u32);
         let timespec = |seconds: u64, nanos: u64| {
             m.write_u64(GuestAddr(DATA), seconds).unwrap();
@@ -297,7 +297,7 @@ mod process {
         assert!(!c.group.cpu_timers_armed());
         // Once reaped, the child is no task: the sleep restarted after a
         // stop finds none, and a new one is refused.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [u64::from(ct.tid), 0, 0, 0, 0, 0]),
             u64::from(ct.tid)
@@ -401,7 +401,7 @@ mod process {
         c.checkpoint(&mut ct, &cm);
         assert!(!c.group.cpu_timers_armed());
         // Once the child is reaped, the timer cannot be set (ESRCH).
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [u64::from(ct.tid), 0, 0, 0, 0, 0]),
             u64::from(ct.tid)
@@ -536,7 +536,7 @@ mod process {
         );
         assert_eq!(get(&mut k, &mut t, 0, 0), 25);
         let tid = syscall(&mut k, &mut t, &m, 56, [0x10900, 0, 0, 0, 0, 0]);
-        let (mut thread_kernel, thread) = k.take_child().unwrap();
+        let (mut thread_kernel, mut thread) = k.take_child().unwrap();
         assert_eq!(get(&mut k, &mut t, 0, tid), 25);
         assert_eq!(syscall(&mut k, &mut t, &m, 141, [0, tid, 7, 0, 0, 0]), 0);
         assert_eq!(
@@ -547,7 +547,7 @@ mod process {
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         assert_eq!(syscall(&mut c, &mut ct, &cm, 140, [0; 6]), 25);
         // The thread's own value goes with it.
-        thread_kernel.finish_thread(&thread, &m);
+        thread_kernel.finish_thread(&mut thread, &m);
         assert_eq!(get(&mut k, &mut t, 0, tid), Errno(3).to_syscall_return());
         assert_eq!(syscall(&mut k, &mut t, &m, 141, [0, 0, 100, 0, 0, 0]), 0);
         assert_eq!(get(&mut k, &mut t, 0, 0), 1); // cut to 19
@@ -593,10 +593,10 @@ mod process {
         };
         // The leader's own children are not this thread's, and the parent
         // goes on: each of the child's threads' signals comes all the same.
-        maker.finish_thread(&mt, &m);
+        maker.finish_thread(&mut mt, &m);
         assert_eq!(taken(&mut c, &mut ct), [10, 12]);
         // The child is the leader's now, whose exit sends them again.
-        finish(&mut k, &t, &m, ExitStatus::Exited(0));
+        finish(&mut k, &mut t, &m, ExitStatus::Exited(0));
         assert_eq!(taken(&mut c, &mut ct), [10, 12]);
     }
     #[test]
@@ -699,7 +699,7 @@ mod process {
         assert_eq!(i16::from_le_bytes([raw[0], raw[1]]), 1, "F_WRLCK");
         assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), ct.tid);
         // The child's exit leaves the lock to the table's other task.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         om.write(GuestAddr(DATA + 0x100), &lock(0)).unwrap();
         assert_eq!(
             syscall(&mut o, &mut ot, &om, 72, [fd, 5, DATA + 0x100, 0, 0, 0]),
@@ -708,7 +708,7 @@ mod process {
         om.read(GuestAddr(DATA + 0x100), &mut raw).unwrap();
         assert_eq!(i16::from_le_bytes([raw[0], raw[1]]), 1, "F_WRLCK");
         // The parent's last exit lets it go.
-        finish(&mut k, &t, &m, ExitStatus::Exited(0));
+        finish(&mut k, &mut t, &m, ExitStatus::Exited(0));
         om.write(GuestAddr(DATA + 0x100), &lock(0)).unwrap();
         assert_eq!(
             syscall(&mut o, &mut ot, &om, 72, [fd, 5, DATA + 0x100, 0, 0, 0]),
@@ -740,8 +740,8 @@ mod process {
     #[test]
     fn zombie_reaped_once() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
         assert_eq!(
             syscall(
                 &mut k,
@@ -763,9 +763,9 @@ mod process {
     #[test]
     fn all_threads_before_zombie() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         c.group.register(42, Arc::new(SignalInbox::default()));
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(3));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [u64::from(ct.tid), 0, 1, 0, 0, 0]),
             0
@@ -784,8 +784,8 @@ mod process {
             syscall(&mut k, &mut t, &m, 61, [u64::MAX, 0, 16, 0, 0, 0]),
             Errno::EINVAL.to_syscall_return()
         );
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [u64::from(ct.tid), 1, 0, 0, 0, 0]),
             Errno::EFAULT.to_syscall_return()
@@ -819,11 +819,11 @@ mod process {
         // Blocked, so a syscall's return does not discard it (SIG_DFL).
         m.write_u64(GuestAddr(DATA), 1 << 16).unwrap();
         syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(261));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(261));
         assert_eq!(take_sigchld(&mut k, &mut t, &m), (17, [1, ct.tid, 5]));
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Signaled(9));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
         assert_eq!(take_sigchld(&mut k, &mut t, &m), (17, [2, ct.tid, 9]));
         // A stop and a continue, each with its CLD_* code.
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
@@ -850,7 +850,7 @@ mod process {
         assert_eq!(take_sigchld(&mut k, &mut t, &m).0, none);
         syscall(&mut k, &mut t, &m, 62, [u64::from(ct.tid), 18, 0, 0, 0, 0]);
         assert_eq!(take_sigchld(&mut k, &mut t, &m).0, none);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(take_sigchld(&mut k, &mut t, &m), (17, [1, ct.tid, 0]));
     }
     #[test]
@@ -862,7 +862,7 @@ mod process {
         syscall(&mut c, &mut ct, &cm, 39, [0; 6]);
         assert_eq!(k.processes.memories().1, before + 1);
         // Not yet waited for, it is a zombie.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(k.processes.memories().1, before);
     }
     #[test]
@@ -879,22 +879,22 @@ mod process {
             assert_eq!(syscall(k, t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]), 0);
         };
         // A zombie from before SIGCHLD is ignored stays for a wait.
-        let (mut z, zt, zm) = fork(&mut k, &mut t, &m);
-        finish(&mut z, &zt, &zm, ExitStatus::Exited(5));
+        let (mut z, mut zt, zm) = fork(&mut k, &mut t, &m);
+        finish(&mut z, &mut zt, &zm, ExitStatus::Exited(5));
         assert_eq!(take_sigchld(&mut k, &mut t, &m).0, 17);
         action(&mut k, &mut t, 1, 0);
         // Ignored: the child is gone at its exit, with no SIGCHLD even while
         // blocked, and gives its task back.
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(3));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
         assert_eq!(take_sigchld(&mut k, &mut t, &m).0, none);
         let child = u64::from(ct.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
             echild
         );
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(3));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
         let zombie = u64::from(zt.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [zombie, 0, 0, 0, 0, 0]),
@@ -902,8 +902,8 @@ mod process {
         );
         // SA_NOCLDWAIT with a handler: reaped as well, but SIGCHLD comes.
         action(&mut k, &mut t, 0x401000, 2);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(4));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(4));
         assert_eq!(take_sigchld(&mut k, &mut t, &m), (17, [1, ct.tid, 4]));
         let child = u64::from(ct.tid);
         assert_eq!(
@@ -913,9 +913,9 @@ mod process {
         // A child whose exit signal is not SIGCHLD is not reaped.
         action(&mut k, &mut t, 1, 0);
         let pid = syscall(&mut k, &mut t, &m, 56, [0; 6]);
-        let (mut c, ct) = k.take_child().unwrap();
+        let (mut c, mut ct) = k.take_child().unwrap();
         let cm = c.take_spawn_memory().unwrap();
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(6));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x4000_0000, 0, 0, 0]),
             pid
@@ -932,9 +932,9 @@ mod process {
             .unwrap();
         let pid = syscall(&mut k, &mut t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0]);
         assert!(pid < 1 << 20, "{}", pid as i64);
-        let (mut c, ct) = k.take_child().unwrap();
+        let (mut c, mut ct) = k.take_child().unwrap();
         let cm = c.take_spawn_memory().unwrap();
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(6));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
     }
     #[test]
@@ -946,9 +946,9 @@ mod process {
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
         assert_eq!(getppid(&mut g, &mut gt, &gm), u64::from(ct.tid));
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(getppid(&mut g, &mut gt, &gm), 1);
-        finish(&mut g, &gt, &gm, ExitStatus::Exited(7));
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(7));
         let grandchild = u64::from(gt.tid);
         m.write_u64(GuestAddr(DATA + 8), 0).unwrap();
         assert_eq!(
@@ -971,13 +971,13 @@ mod process {
         );
         assert_eq!(cm.read_u64(GuestAddr(DATA + 16)).unwrap() as u32, 0);
         let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(getppid(&mut g, &mut gt, &gm), u64::from(st.tid));
         // An unset subreaper adopts nothing more.
         assert_eq!(syscall(&mut s, &mut st, &sm, 157, [36, 0, 0, 0, 0, 0]), 0);
         let (mut c, mut ct, cm) = fork(&mut s, &mut st, &sm);
         let (mut h, mut ht, hm) = fork(&mut c, &mut ct, &cm);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(getppid(&mut h, &mut ht, &hm), 1);
     }
     #[test]
@@ -986,9 +986,9 @@ mod process {
         m.write_u64(GuestAddr(DATA), 1 << 16).unwrap();
         syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
-        let (mut g, gt, gm) = fork(&mut c, &mut ct, &cm);
-        finish(&mut g, &gt, &gm, ExitStatus::Exited(9));
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(9));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         // SIGCHLD for the child, then for the zombie it left: one is kept
         // while the other is pending, so take them as they come.
         assert_eq!(take_sigchld(&mut k, &mut t, &m).0, 17);
@@ -1006,19 +1006,19 @@ mod process {
             0
         );
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
-        let (mut g, gt, gm) = fork(&mut c, &mut ct, &cm);
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
         let other = syscall(&mut c, &mut ct, &cm, 56, [0; 6]);
-        let (mut o, ot) = c.take_child().unwrap();
+        let (mut o, mut ot) = c.take_child().unwrap();
         let om = o.take_spawn_memory().unwrap();
-        finish(&mut g, &gt, &gm, ExitStatus::Exited(9));
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(9));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         let echild = Errno(10).to_syscall_return();
         let grandchild = u64::from(gt.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [grandchild, 0, 0, 0, 0, 0]),
             echild
         );
-        finish(&mut o, &ot, &om, ExitStatus::Exited(0));
+        finish(&mut o, &mut ot, &om, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [other, 0, 0x4000_0000, 0, 0, 0]),
             echild
@@ -1325,7 +1325,7 @@ mod process {
             assert_ne!(processes.changed().value(), ticket, "signal {signal}");
             ticket = processes.changed().value();
         }
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_ne!(processes.changed().value(), ticket);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [pid, DATA, 0, 0, 0, 0]),
@@ -1335,8 +1335,8 @@ mod process {
     #[test]
     fn racing_reapers() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         let processes = k.processes();
         let space = k.pid_space(1);
         let ids = std::thread::scope(|scope| {
@@ -2068,15 +2068,15 @@ mod exec {
             close(&mut k, &mut t, fd);
         }
         // A fork runs the program too, until the last of them ends.
-        let (mut g, gt, gm) = fork(&mut c, &mut ct, &cm);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
-        finish(&mut s, &st, &sm, ExitStatus::Exited(0));
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        finish(&mut s, &mut st, &sm, ExitStatus::Exited(0));
         assert_eq!(open(&mut k, &mut t, &m, b"/child", 1), busy);
-        finish(&mut g, &gt, &gm, ExitStatus::Exited(0));
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(0));
         let fd = open(&mut k, &mut t, &m, b"/child", 1);
         assert!(fd < 1024, "{fd:#x}");
         close(&mut k, &mut t, fd);
-        finish(&mut l, &lt, &lm, ExitStatus::Exited(0));
+        finish(&mut l, &mut lt, &lm, ExitStatus::Exited(0));
     }
     #[test]
     fn a_memfds_own_descriptor_is_no_writer_but_one_opened_again_is() {
@@ -2104,7 +2104,7 @@ mod exec {
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let at = [fd, DATA + 0x100, 0, 0, 0x1000, 0];
         assert_eq!(syscall(&mut c, &mut ct, &cm, 322, at), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         // Opened again for writing, it is a writer (`do_dentry_open`).
         let again = open(
             &mut k,
@@ -2263,13 +2263,13 @@ mod exec {
         // The exec'd process can still change its own group.
         assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
         // A group whose only member has exited, unreaped, can be joined.
-        let (mut z, zt, zm) = fork(&mut k, &mut t, &m);
+        let (mut z, mut zt, zm) = fork(&mut k, &mut t, &m);
         let zombie = u64::from(zt.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 109, [zombie, zombie, 0, 0, 0, 0]),
             0
         );
-        finish(&mut z, &zt, &zm, ExitStatus::Exited(0));
+        finish(&mut z, &mut zt, &zm, ExitStatus::Exited(0));
         let (_, mt, _) = fork(&mut k, &mut t, &m);
         let member = u64::from(mt.tid);
         assert_eq!(
@@ -2539,9 +2539,9 @@ mod limits {
         let eagain = Errno::EAGAIN.to_syscall_return();
         // The first process, a thread and a child fill the limit.
         let tid = syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]);
-        let (mut thread_kernel, thread) = k.take_child().unwrap();
+        let (mut thread_kernel, mut thread) = k.take_child().unwrap();
         assert_eq!(u64::from(thread.tid), tid);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]),
@@ -2549,11 +2549,11 @@ mod limits {
         );
         assert!(k.take_child().is_none());
         // A thread gives its task back when it ends.
-        thread_kernel.finish_thread(&thread, &m);
+        thread_kernel.finish_thread(&mut thread, &m);
         drop(thread_kernel);
         let (_d, dt, _dm) = fork(&mut k, &mut t, &m);
         // An exited child keeps its task until it is reaped.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         drop(c);
         assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
         let child = u64::from(ct.tid);
@@ -2571,7 +2571,7 @@ mod limits {
         syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]);
         let (mut e, mut et) = k.take_child().unwrap();
         // The leader ends first, so execve need not wait for it.
-        k.finish_thread(&t, &m);
+        k.finish_thread(&mut t, &m);
         assert_eq!(syscall(&mut e, &mut et, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
         drop(k);
         // The thread now leads the process, which counts as one task.
@@ -2651,8 +2651,8 @@ mod ignored_pending {
         // SIG_DFL discards only a signal whose default is to ignore it.
         action(&mut k, &mut t, &m, 10, 0);
         assert_eq!(pending(&mut k, &mut t, &m), USR1);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(pending(&mut k, &mut t, &m), USR1 | CHLD);
         action(&mut k, &mut t, &m, 17, 0);
         assert_eq!(pending(&mut k, &mut t, &m), USR1);
@@ -3636,12 +3636,12 @@ mod orphaned_groups {
     #[test]
     fn a_stopped_group_orphaned_by_an_exit_gets_sighup_and_sigcont() {
         let (mut k, mut t, m) = setup();
-        let [(mut s, st, sm), (mut c, mut ct, cm)] = session_with_group(&mut k, &mut t, &m);
+        let [(mut s, mut st, sm), (mut c, mut ct, cm)] = session_with_group(&mut k, &mut t, &m);
         syscall(&mut c, &mut ct, &cm, 62, [0, 19, 0, 0, 0, 0]);
         assert!(c.group.is_stopped());
         // The session leader linked the group to its session; its exit
         // leaves the group with a parent in another session.
-        finish(&mut s, &st, &sm, ExitStatus::Exited(0));
+        finish(&mut s, &mut st, &sm, ExitStatus::Exited(0));
         assert!(!c.group.is_stopped());
         assert_eq!(pending(&mut c, &mut ct, &cm), SIGHUP | SIGCONT);
         // From the kernel: si_code SI_KERNEL, and no sender.
@@ -3666,8 +3666,8 @@ mod orphaned_groups {
     #[test]
     fn a_group_without_a_stopped_member_gets_nothing() {
         let (mut k, mut t, m) = setup();
-        let [(mut s, st, sm), (mut c, mut ct, cm)] = session_with_group(&mut k, &mut t, &m);
-        finish(&mut s, &st, &sm, ExitStatus::Exited(0));
+        let [(mut s, mut st, sm), (mut c, mut ct, cm)] = session_with_group(&mut k, &mut t, &m);
+        finish(&mut s, &mut st, &sm, ExitStatus::Exited(0));
         assert_eq!(pending(&mut c, &mut ct, &cm), 0);
     }
     #[test]
@@ -3683,7 +3683,7 @@ mod orphaned_groups {
             .unwrap();
         syscall(&mut c, &mut ct, &cm, 14, [0, DATA + 512, 0, 8, 0, 0]);
         syscall(&mut c, &mut ct, &cm, 62, [0, 19, 0, 0, 0, 0]);
-        finish(&mut s, &st, &sm, ExitStatus::Exited(0));
+        finish(&mut s, &mut st, &sm, ExitStatus::Exited(0));
         assert!(c.group.is_stopped());
         assert_eq!(pending(&mut c, &mut ct, &cm), 0);
     }
@@ -3710,7 +3710,7 @@ mod orphaned_groups {
         syscall(&mut g, &mut gt, &gm, 14, [0, DATA + 512, 0, 8, 0, 0]);
         let own = u64::from(gt.tid);
         syscall(&mut g, &mut gt, &gm, 62, [own, 19, 0, 0, 0, 0]);
-        finish(&mut z, &zt, &zm, ExitStatus::Exited(0));
+        finish(&mut z, &mut zt, &zm, ExitStatus::Exited(0));
         assert!(g.group.is_stopped());
         let ignore = [1u64, 0, 0, 0].map(u64::to_le_bytes).concat();
         m.write(GuestAddr(DATA + 256), &ignore).unwrap();
@@ -3718,7 +3718,7 @@ mod orphaned_groups {
             syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]),
             0
         );
-        finish(&mut s, &st, &sm, ExitStatus::Exited(0));
+        finish(&mut s, &mut st, &sm, ExitStatus::Exited(0));
         let echild = Errno(10).to_syscall_return();
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [leader, 0, 1, 0, 0, 0]),
@@ -3736,7 +3736,7 @@ mod orphaned_groups {
         let (mut g, mut gt, gm) = fork(&mut e, &mut et, &em);
         let own = u64::from(gt.tid);
         syscall(&mut g, &mut gt, &gm, 62, [own, 19, 0, 0, 0, 0]);
-        finish(&mut e, &et, &em, ExitStatus::Exited(0));
+        finish(&mut e, &mut et, &em, ExitStatus::Exited(0));
         assert!(!g.group.is_stopped());
         assert_eq!(pending(&mut g, &mut gt, &gm), SIGHUP | SIGCONT);
     }
@@ -3859,7 +3859,7 @@ mod kill_targets {
         let (mut k, mut t, m) = setup();
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         let pid = ct.tid as i32;
         assert_eq!(kill(&mut k, &mut t, &m, pid, 10), 0);
         assert_eq!(kill(&mut k, &mut t, &m, -pid, 10), 0);
@@ -3948,7 +3948,7 @@ mod signal_senders {
         block(&mut c, &mut ct, &cm);
         // PR_SET_PDEATHSIG, SIGUSR1.
         assert_eq!(syscall(&mut c, &mut ct, &cm, 157, [1, 10, 0, 0, 0, 0]), 0);
-        finish(&mut p, &pt, &pm, ExitStatus::Exited(0));
+        finish(&mut p, &mut pt, &pm, ExitStatus::Exited(0));
         assert_eq!(take(&mut c, &mut ct, &cm), (0, pt.tid));
     }
 }
@@ -3963,7 +3963,7 @@ mod first_process_exit {
         let own = u64::from(gt.tid);
         assert_eq!(syscall(&mut g, &mut gt, &gm, 62, [own, 19, 0, 0, 0, 0]), 0);
         assert!(g.group.is_stopped());
-        finish(&mut k, &t, &m, ExitStatus::Exited(0));
+        finish(&mut k, &mut t, &m, ExitStatus::Exited(0));
         assert_eq!(
             c.checkpoint(&mut ct, &cm),
             Next::Exit(ExitStatus::Signaled(9))
@@ -3978,7 +3978,7 @@ mod first_process_exit {
         let (mut k, mut t, m) = setup();
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(g.checkpoint(&mut gt, &gm), Next::Resume);
         assert_eq!(k.checkpoint(&mut t, &m), Next::Resume);
     }
@@ -4704,7 +4704,7 @@ mod queued_signals {
         );
         // Gone at once with its exit: readable and hung up, and no longer
         // there to signal.
-        other.finish_thread(&ot, &m);
+        other.finish_thread(&mut ot, &m);
         assert_eq!(polled(&mut k, &mut t, &m, pidfd), 0x11);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 424, [pidfd, 10, 0, 0, 0, 0]),
@@ -4735,7 +4735,7 @@ mod queued_signals {
     #[test]
     fn a_missing_target_comes_before_an_invalid_signal() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = u64::from(ct.tid);
         let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
         let own = u64::from(t.tid);
@@ -4796,7 +4796,7 @@ mod queued_signals {
             assert_eq!(syscall(&mut k, &mut t, &m, n, a), want, "{name}");
         }
         // Once the child is reaped, its pidfd names nothing.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
             child
@@ -4857,7 +4857,7 @@ mod queued_signals {
             Errno::EINVAL.to_syscall_return()
         );
         // Gone with its exit.
-        other.finish_thread(&ot, &cm);
+        other.finish_thread(&mut ot, &cm);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 200, [tid, 10, 0, 0, 0, 0]),
             esrch
@@ -7387,7 +7387,7 @@ mod shm {
         assert_eq!(shmdt(&mut c, &mut ct, &cm, a), e(Errno::EINVAL));
         assert_eq!(shmdt(&mut c, &mut ct, &cm, a + 1), e(Errno::EINVAL));
         // Exiting detaches the rest.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         drop((c, ct, cm));
         assert_eq!(nattch(&mut k, &mut t, &m, id), 4);
         // An unmapped head leaves a piece, still one attachment, that shmdt
@@ -7449,13 +7449,13 @@ mod shm {
         // A fork opens the child's copies as the parent, all but the piece
         // it does not get.
         at(500);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         assert_eq!(stamps(&mut k, &mut t, id), (500, 200, 1, 5));
         // The child's exit closes them as the child, whose thread lets go
         // of its space.
         at(600);
         c.enter_thread(ct.tid);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         let child = ct.tid;
         drop((c, ct, cm));
         k.enter_thread(t.tid);
@@ -7478,7 +7478,7 @@ mod shm {
         let shared = vt.tid;
         assert_ne!(shared, child);
         at(660);
-        finish(&mut v, &vt, &m, ExitStatus::Exited(0));
+        finish(&mut v, &mut vt, &m, ExitStatus::Exited(0));
         drop((v, vt));
         k.enter_thread(t.tid);
         assert_eq!(stamps(&mut k, &mut t, id), (500, 650, shared, 2));
@@ -7893,7 +7893,7 @@ mod pid_namespaces {
         let ((mut c, mut ct, cm), number) = spawn(&mut i, &mut it, &im);
         assert_eq!(number, 2);
         assert!(syscall(&mut c, &mut ct, &cm, 2, [path, 0, 0, 0, 0, 0]) < 1 << 12);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut i, &mut it, &im, 61, [number, 0, 0, 0, 0, 0]),
             number
@@ -7950,7 +7950,7 @@ mod pid_namespaces {
         assert!(slave < 1 << 12, "{}", slave as i64);
         let control = [slave, TIOCSCTTY, 0, 0, 0, 0];
         assert_eq!(syscall(&mut i, &mut it, &im, 16, control), 0);
-        let ((mut c, ct, cm), number) = spawn(&mut i, &mut it, &im);
+        let ((mut c, mut ct, cm), number) = spawn(&mut i, &mut it, &im);
         assert_eq!(number, 2);
         assert_eq!(syscall(&mut i, &mut it, &im, 109, [2, 0, 0, 0, 0, 0]), 0);
         im.write_u64(GuestAddr(DATA), 2).unwrap();
@@ -7958,7 +7958,7 @@ mod pid_namespaces {
         assert_eq!(syscall(&mut i, &mut it, &im, 16, foreground), 0);
         for gone in [false, true] {
             if gone {
-                finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
                 let wait = [number, 0, 0, 0, 0, 0];
                 assert_eq!(syscall(&mut i, &mut it, &im, 61, wait), number);
             }
@@ -7987,7 +7987,7 @@ mod pid_namespaces {
         let robust = [DATA, 24, 0, 0, 0, 0];
         assert_eq!(syscall(&mut other, &mut ot, &im, 273, robust), 0);
         syscall(&mut other, &mut ot, &im, 60, [0; 6]);
-        other.finish_thread(&ot, &im);
+        other.finish_thread(&mut ot, &im);
         // FUTEX_OWNER_DIED.
         assert_eq!(im.read_u64(GuestAddr(DATA + 80)).unwrap(), 0x4000_0000);
     }
@@ -8015,7 +8015,7 @@ mod pid_namespaces {
         for gone in [false, true] {
             if gone {
                 syscall(&mut other, &mut ot, &im, 60, [0; 6]);
-                other.finish_thread(&ot, &im);
+                other.finish_thread(&mut ot, &im);
             }
             let timers = text(&mut i, &mut it, &im, "/tmp/kept/1/timers").unwrap();
             let notify = ["notify: signal/tid.2\n", "notify: none/pid.0\n"][usize::from(gone)];
@@ -8062,7 +8062,7 @@ mod pid_namespaces {
         let old = on_clock(&mut k, &mut t);
         assert_eq!(set(&mut k, &mut t, old), 0);
         syscall(&mut first, &mut ft, &m, 60, [0; 6]);
-        first.finish_thread(&ft, &m);
+        first.finish_thread(&mut ft, &m);
         // Another thread takes the ID (clone3's set_tid).
         let mut args = [0u64; 11];
         (args[0], args[8], args[9]) = (0x10900, DATA + 128, 1);
@@ -8119,7 +8119,7 @@ mod pid_namespaces {
             cm.write_u64(GuestAddr(DATA + 256), 0).unwrap();
             cm.write_u64(GuestAddr(DATA + 264), 10).unwrap();
             assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
-            finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
             let wait = [number, 0, 0, 0, 0, 0];
             assert_eq!(syscall(&mut i, &mut it, &im, 61, wait), number);
             if !kept {
@@ -8164,7 +8164,7 @@ mod pid_namespaces {
             .unwrap();
         let register = [queue, DATA + 256, 0, 0, 0, 0];
         assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         // MSG_DONTWAIT.
         let receive = [socket, DATA + 512, 64, 0x40, 0, 0];
         let nothing = e(Errno::EAGAIN);
@@ -8239,7 +8239,7 @@ mod pid_namespaces {
             syscall(&mut c, &mut ct, &cm, 42, [client, address, 7, 0, 0, 0]),
             0
         );
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(
             syscall(&mut i, &mut it, &im, 61, [number, 0, 0, 0, 0, 0]),
             number
@@ -8329,7 +8329,7 @@ mod pid_namespaces {
             u64::from(ct.tid)
         );
         // A child that exits is reported by its number.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(4));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(4));
         assert_eq!(
             syscall(&mut i, &mut it, &im, 61, [u64::MAX, DATA + 64, 0, 0, 0, 0]),
             2
@@ -8499,9 +8499,9 @@ mod pid_namespaces {
         let ((mut g, mut gt, gm), number) = spawn(&mut c, &mut ct, &cm);
         assert_eq!(number, 3);
         // The child exits first: its own child goes to the init.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(syscall(&mut g, &mut gt, &gm, 110, [0; 6]), 1);
-        finish(&mut i, &it, &im, ExitStatus::Exited(5));
+        finish(&mut i, &mut it, &im, ExitStatus::Exited(5));
         // The rest of it gets SIGKILL, and nothing may join it.
         assert_eq!(
             g.checkpoint(&mut gt, &gm),
@@ -8515,7 +8515,7 @@ mod pid_namespaces {
             syscall(&mut k, &mut t, &m, 61, [u64::MAX, 0, 1, 0, 0, 0]),
             0
         );
-        finish(&mut g, &gt, &gm, ExitStatus::Signaled(9));
+        finish(&mut g, &mut gt, &gm, ExitStatus::Signaled(9));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [u64::MAX, DATA + 64, 1, 0, 0, 0]),
             u64::from(it.tid)
@@ -9171,12 +9171,25 @@ mod user_namespaces {
             u32::from_le_bytes(info[20..24].try_into().unwrap())
         };
         // Before its maps, the child's own ID is the overflow ID, which
-        // names nobody outside.
+        // names nobody outside; kill names the child's own (Linux master,
+        // 306d71b09190).
+        let pidfd = syscall(&mut c, &mut ct, &cm, 434, [parent, 0, 0, 0, 0, 0]);
+        assert!(pidfd < 1024);
         assert_eq!(
-            syscall(&mut c, &mut ct, &cm, 62, [parent, 10, 0, 0, 0, 0]),
+            syscall(&mut c, &mut ct, &cm, 424, [pidfd, 10, 0, 0, 0, 0]),
             0
         );
         assert_eq!(take(&mut k, &mut t, &m), 65534);
+        for target in [parent, 0] {
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 62, [target, 10, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(take(&mut k, &mut t, &m), 1000);
+        }
+        // Its group's kill reached the child too, which sees itself as
+        // nobody.
+        assert_eq!(take(&mut c, &mut ct, &cm), 65534);
         let map = format!("/proc/{pid}/uid_map");
         assert_eq!(write(&mut k, &mut t, &m, &map, b"0 1000 1"), 8);
         assert_eq!(
@@ -9426,7 +9439,7 @@ mod sem {
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         assert_eq!(semop(&mut c, &mut ct, &cm, id, &[(0, -2, SEM_UNDO)]), 0);
         assert_eq!(semctl(&mut k, &mut t, &m, id, 0, GETVAL, 0), 3);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(semctl(&mut k, &mut t, &m, id, 0, GETVAL, 0), 5);
         assert_eq!(
             semctl(&mut k, &mut t, &m, id, 0, GETPID, 0),
@@ -9438,9 +9451,9 @@ mod sem {
         syscall(&mut f, &mut ft, &fm, 56, [0x50f00, 0, 0, 0, 0, 0]);
         let (mut tk, mut tt) = f.take_child().unwrap();
         assert_eq!(semop(&mut tk, &mut tt, &fm, id, &[(0, 1, SEM_UNDO)]), 0);
-        tk.finish_thread(&tt, &fm);
+        tk.finish_thread(&mut tt, &fm);
         assert_eq!(semctl(&mut k, &mut t, &m, id, 0, GETVAL, 0), 6);
-        finish(&mut f, &ft, &fm, ExitStatus::Exited(0));
+        finish(&mut f, &mut ft, &fm, ExitStatus::Exited(0));
         assert_eq!(semctl(&mut k, &mut t, &m, id, 0, GETVAL, 0), 5);
         // SETVAL clears the adjustments; unshare(CLONE_SYSVSEM) leaves the
         // list as an exit does.
@@ -9794,9 +9807,9 @@ mod process_mrelease {
     #[test]
     fn a_zombie_has_no_memory_to_find_and_a_reaped_process_is_gone() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let pidfd = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]) as i64;
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         let esrch = Errno(3).to_syscall_return();
         assert_eq!(release(&mut k, &mut t, &m, pidfd, 0), esrch);
         assert_eq!(
@@ -9865,9 +9878,9 @@ mod robust_lists {
         let (mut n, mut nt, nm) = fork(&mut k, &mut t, &m);
         let undumpable = u64::from(nt.tid);
         assert_eq!(syscall(&mut n, &mut nt, &nm, 157, [4, 0, 0, 0, 0, 0]), 0);
-        finish(&mut n, &nt, &nm, ExitStatus::Exited(0));
+        finish(&mut n, &mut nt, &nm, ExitStatus::Exited(0));
         assert_eq!(get(&mut k, &mut t, &m, undumpable).0, eperm);
-        finish(&mut o, &ot, &om, ExitStatus::Exited(0));
+        finish(&mut o, &mut ot, &om, ExitStatus::Exited(0));
         assert_eq!(get(&mut k, &mut t, &m, other), (0, 0));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [other, 0, 0, 0, 0, 0]),
@@ -10069,8 +10082,8 @@ mod proc_other {
     #[test]
     fn a_zombie_s_stat_has_no_memory_and_its_maps_read_nothing() {
         let (mut k, mut t, m) = setup();
-        let (mut child, ct, cm) = fork(&mut k, &mut t, &m);
-        finish(&mut child, &ct, &cm, ExitStatus::Exited(0));
+        let (mut child, mut ct, cm) = fork(&mut k, &mut t, &m);
+        finish(&mut child, &mut ct, &cm, ExitStatus::Exited(0));
         let seen = fields(&read(&mut k, &mut t, &m, &format!("/proc/{}/stat", ct.tid)).unwrap());
         // State Z, no mappings (vsize), and no code without memory; it is
         // not running, so `wchan` is 1 for a reader that may see it.
@@ -10133,13 +10146,13 @@ mod proc_other {
         leader.group.register(42, Arc::new(SignalInbox::default()));
         leader.abandon_thread(pid);
         // A zombie process.
-        let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
-        finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
+        let (mut zombie, mut zt, zm) = fork(&mut k, &mut t, &m);
+        finish(&mut zombie, &mut zt, &zm, ExitStatus::Exited(0));
         // And one that ended undumpable.
         assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
-        let (mut secret, st, sm) = fork(&mut k, &mut t, &m);
+        let (mut secret, mut st, sm) = fork(&mut k, &mut t, &m);
         assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 1, 0, 0, 0, 0]), 0);
-        finish(&mut secret, &st, &sm, ExitStatus::Exited(0));
+        finish(&mut secret, &mut st, &sm, ExitStatus::Exited(0));
         for (dir, uid, refused) in [
             (format!("/proc/{pid}"), 1000, &esrch),
             (format!("/proc/{pid}/task/{pid}"), 1000, &esrch),
@@ -10215,7 +10228,7 @@ mod proc_other {
         let (mut k, mut t, m) = setup();
         let (leader, lt, _lm) = fork(&mut k, &mut t, &m);
         leader.group.register(42, Arc::new(SignalInbox::default()));
-        let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
+        let (mut zombie, mut zt, zm) = fork(&mut k, &mut t, &m);
         let esrch = Errno(3).to_syscall_return();
         let enoent = Errno::ENOENT.to_syscall_return();
         for pid in [lt.tid, zt.tid] {
@@ -10234,7 +10247,7 @@ mod proc_other {
             if pid == lt.tid {
                 leader.abandon_thread(pid);
             } else {
-                finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
+                finish(&mut zombie, &mut zt, &zm, ExitStatus::Exited(0));
             }
             look("1000-2000", esrch);
             look("name", enoent);
@@ -10254,10 +10267,10 @@ mod proc_other {
             own.contains("\nPss_Anon:") && own.ends_with(" kB\n"),
             "{own}"
         );
-        let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
+        let (mut zombie, mut zt, zm) = fork(&mut k, &mut t, &m);
         let path = format!("/proc/{}/smaps_rollup", zt.tid);
         assert!(read(&mut k, &mut t, &m, &path).is_ok());
-        finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
+        finish(&mut zombie, &mut zt, &zm, ExitStatus::Exited(0));
         assert_eq!(
             read(&mut k, &mut t, &m, &path),
             Err(Errno(3).to_syscall_return())
@@ -10281,8 +10294,8 @@ mod proc_other {
             m.read(GuestAddr(DATA + 1024), &mut target).unwrap();
             Ok::<_, u64>(target)
         };
-        let (mut zombie, zt, zm) = fork(&mut k, &mut t, &m);
-        finish(&mut zombie, &zt, &zm, ExitStatus::Exited(0));
+        let (mut zombie, mut zt, zm) = fork(&mut k, &mut t, &m);
+        finish(&mut zombie, &mut zt, &zm, ExitStatus::Exited(0));
         let pid = zt.tid;
         for name in ["pid", "user"] {
             let own = link(&mut k, &mut t, &format!("/proc/self/ns/{name}"));
@@ -10468,7 +10481,7 @@ mod mount_namespace_end {
         assert!(events(&mut k, &mut t, &m, fan).is_empty());
         // The namespace ends as the child exits, before any wait, and each
         // of its mounts goes as the child's doing.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(table.strong_count(), 0);
         let seen = events(&mut k, &mut t, &m, fan);
         // The copy has the parent's mounts, and one below its root.
@@ -10710,12 +10723,12 @@ mod task_refs {
     #[test]
     fn an_id_is_in_use_until_reaped_and_a_groups_until_its_last_member_leaves() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = ct.tid;
         let held = k.processes.task_ref(child);
         assert!(k.processes.refers(held));
         // A zombie's ID is still its own.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         assert!(k.processes.refers(held));
         reap(&mut k, &mut t, &m, u64::from(child));
         assert!(!k.processes.refers(held));
@@ -10731,7 +10744,7 @@ mod task_refs {
             0
         );
         let group = k.processes.task_ref(at.tid);
-        finish(&mut a, &at, &am, ExitStatus::Exited(0));
+        finish(&mut a, &mut at, &am, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, leader);
         assert!(k.processes.refers(group));
         assert_eq!(
@@ -10744,12 +10757,12 @@ mod task_refs {
     #[test]
     fn a_pidfd_names_nothing_once_its_id_is_reaped_or_handed_out_again() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = u64::from(ct.tid);
         let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
         assert!(pidfd < 1024);
         assert_eq!(syscall(&mut k, &mut t, &m, 424, [pidfd, 0, 0, 0, 0, 0]), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, child);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 424, [pidfd, 0, 0, 0, 0, 0]),
@@ -10779,14 +10792,14 @@ mod task_refs {
         m.read(GuestAddr(DATA + 512), &mut fds).unwrap();
         let reader = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
         let owner = |k: &mut Kernel, t: &mut Thread| syscall(k, t, &m, 72, [reader, 9, 0, 0, 0, 0]);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = u64::from(ct.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 72, [reader, 8, child, 0, 0, 0]),
             0
         );
         assert_eq!(owner(&mut k, &mut t), child);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, child);
         assert_eq!(owner(&mut k, &mut t), 0);
         let (other, ot, om) = fork(&mut k, &mut t, &m);
@@ -10804,7 +10817,7 @@ mod task_refs {
     fn a_proc_directory_shows_nothing_once_its_task_is_reaped_or_handed_out_again() {
         const DIRECTORY: u64 = 0o200_000;
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = ct.tid;
         let dir = open_at(
             &mut k,
@@ -10818,7 +10831,7 @@ mod task_refs {
         let status = open_at(&mut k, &mut t, &m, dir, "status", 0);
         assert!(status < 1024);
         assert_eq!(syscall(&mut k, &mut t, &m, 3, [status, 0, 0, 0, 0, 0]), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(child));
         // The walk may not search it (`proc_pid_permission`); a listing
         // finds no task (`proc_pident_readdir`).
@@ -10929,7 +10942,7 @@ mod id_reuse {
         let (mut k, mut t, m) = setup();
         assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
         use_up_to(&k, 299);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = u64::from(ct.tid);
         assert_eq!(child, 300);
         let pidfd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
@@ -10939,7 +10952,7 @@ mod id_reuse {
             0
         );
         let inode = m.read_u64(GuestAddr(DATA + 0x400 + 8)).unwrap();
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, child);
         // 301 next, then from 300 again, the one freed, and then none.
         assert_eq!(k.processes.allocate(), Ok(301));
@@ -10972,12 +10985,12 @@ mod id_reuse {
         let (mut k, mut t, m) = setup();
         assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
         use_up_to(&k, 299);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         put_path(&m, &format!("/proc/{}", ct.tid));
         assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
         put_path(&m, "status");
         assert!(syscall(&mut k, &mut t, &m, 257, [AT_FDCWD, DATA, 0, 0, 0, 0]) < 1024);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(ct.tid));
         assert_eq!(k.processes.allocate(), Ok(301));
         // The same ID for a new task, whose directory it is not.
@@ -11055,9 +11068,9 @@ mod id_reuse {
         put_path(&rm, "/b/..");
         assert_eq!(syscall(&mut r, &mut rt, &rm, 80, [DATA, 0, 0, 0, 0, 0]), 0);
         assert_eq!(getcwd(&mut r, &mut rt, &rm), "/");
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(ct.tid));
-        finish(&mut r, &rt, &rm, ExitStatus::Exited(0));
+        finish(&mut r, &mut rt, &rm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(rt.tid));
     }
     /// Below a process's directory, only its `task` is searched as the
@@ -11066,7 +11079,7 @@ mod id_reuse {
     #[test]
     fn directories_below_a_gone_task_s_proc_directory_are_walked_as_on_linux() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let pid = ct.tid;
         let open = |k: &mut Kernel, t: &mut Thread, dir: u64, path: &str| {
             put_path(&m, path);
@@ -11080,7 +11093,7 @@ mod id_reuse {
         }
         put_path(&m, &format!("/proc/{pid}/fd"));
         assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(pid));
         let (base, tasks, thread, fds) = (dirs[0], dirs[1], dirs[2], dirs[3]);
         let ns = format!("{pid}");
@@ -11134,7 +11147,7 @@ mod id_reuse {
                 .next(),
             Some(format!("{}", ct.tid).as_bytes())
         );
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(ct.tid));
         put_path(&m, "/status");
         assert_eq!(
@@ -11186,13 +11199,13 @@ mod id_reuse {
     #[test]
     fn a_root_in_a_thread_s_proc_directory_finds_no_name_once_it_is_gone() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let pid = ct.tid;
         put_path(&m, &format!("/proc/{pid}/task/{pid}"));
         assert_eq!(syscall(&mut k, &mut t, &m, 161, [DATA, 0, 0, 0, 0, 0]), 0);
         put_path(&m, "/");
         assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(pid));
         for path in ["/status", "/../status", "/./../fd", "status", "../status"] {
             put_path(&m, path);
@@ -11220,7 +11233,7 @@ mod id_reuse {
         let (mut k, mut t, m) = setup();
         assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
         use_up_to(&k, 299);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let pid = ct.tid;
         let at = |k: &mut Kernel, t: &mut Thread, n: u64, dir: u64, path: &str, a: u64| {
             put_path(&m, path);
@@ -11240,7 +11253,7 @@ mod id_reuse {
             dirs.push(fd);
         }
         let (base, thread, fds) = (dirs[0], dirs[1], dirs[2]);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(pid));
         assert_eq!(k.processes.allocate(), Ok(301));
         // The same ID for a new task, whose directories these are not.
@@ -11329,7 +11342,7 @@ mod id_reuse {
         let (mut k, mut t, m) = setup();
         assert_eq!(write(&mut k, &mut t, &m, PID_MAX, "302"), 3);
         use_up_to(&k, 299);
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         // MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED).
         let clock = (!u64::from(ct.tid) << 3) | 2;
         assert_eq!(
@@ -11346,7 +11359,7 @@ mod id_reuse {
             syscall(k, t, &m, 223, [timer, 0, DATA + 0x440, 0, 0, 0])
         };
         assert_eq!(arm(&mut k, &mut t), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, u64::from(ct.tid));
         assert_eq!(k.processes.allocate(), Ok(301));
         let (other, ot, om) = fork(&mut k, &mut t, &m);
@@ -11383,7 +11396,7 @@ mod id_reuse {
         cm.write_u64(GuestAddr(DATA + 264), 10).unwrap();
         let register = [queue, DATA + 256, 0, 0, 0, 0];
         assert_eq!(syscall(&mut c, &mut ct, &cm, 244, register), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(0));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         reap(&mut k, &mut t, &m, 300);
         let (mut c, mut ct, cm) = child(&mut k, &mut t);
         let send = [queue, DATA, 1, 0, 0, 0];
@@ -11511,7 +11524,7 @@ mod id_reuse {
         assert_eq!((leader, member), (2, 3));
         assert_eq!(syscall(&mut a, &mut at, &am, 109, [0, 0, 0, 0, 0, 0]), 0);
         assert_eq!(syscall(&mut i, &mut it, &im, 109, [3, 2, 0, 0, 0, 0]), 0);
-        finish(&mut a, &at, &am, ExitStatus::Exited(0));
+        finish(&mut a, &mut at, &am, ExitStatus::Exited(0));
         reap(&mut i, &mut it, &im, 2);
         // The group's number is still its own: shown, and signalled.
         assert_eq!(syscall(&mut i, &mut it, &im, 121, [3, 0, 0, 0, 0, 0]), 2);
@@ -11557,7 +11570,7 @@ mod pidfd_info {
     #[test]
     fn a_child_is_described_and_then_its_exit() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let child = u64::from(ct.tid);
         let fd = syscall(&mut k, &mut t, &m, 434, [child, 0, 0, 0, 0, 0]);
         // Its IDs and credentials, and its cgroup's, even unasked.
@@ -11616,7 +11629,7 @@ mod pidfd_info {
         );
         // A zombie is still there, with no exit yet, and master still tells
         // how it would dump a core (6b1c66c9cca9), where 7.0 does not.
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3 | 1 << 4);
         assert_eq!(
             (result, u64_at(&got, 0), u32_at(&got, 16)),
@@ -11670,7 +11683,7 @@ mod pidfd_info {
         for waited_first in [false, true] {
             let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
             assert!(syscall(&mut c, &mut ct, &cm, 2, [path, 0, 0, 0, 0, 0]) < 1 << 12);
-            finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
             let child = u64::from(ct.tid);
             let wait = [child, 0, 0, 0, 0, 0];
             if waited_first {
@@ -11728,7 +11741,7 @@ mod pidfd_info {
                 );
             }
             syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
-            other.finish_thread(&ot, &cm);
+            other.finish_thread(&mut ot, &cm);
             if gone_first {
                 pidfd = event_pidfd(&mut k, &mut t, &m, fan);
             }
@@ -11769,7 +11782,7 @@ mod pidfd_info {
         let client = syscall(&mut c, &mut ct, &cm, 41, [1, 1, 0, 0, 0, 0]);
         let connect = [client, address, 7, 0, 0, 0];
         assert_eq!(syscall(&mut c, &mut ct, &cm, 42, connect), 0);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
         let child = u64::from(ct.tid);
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
@@ -11858,7 +11871,7 @@ mod pidfd_info {
         assert_eq!((result, u64_at(&got, 0)), (0, 7));
         assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
         syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
-        other.finish_thread(&ot, &cm);
+        other.finish_thread(&mut ot, &cm);
         let late = receive(&mut k, &mut t);
         for pidfd in [early, late] {
             let (result, got) = info(&mut k, &mut t, &m, pidfd, 80, 1 << 3);
@@ -11871,14 +11884,14 @@ mod pidfd_info {
     #[test]
     fn a_stale_pidfd_shares_a_reaped_task_s_exit_or_has_none() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
-        let (mut d, dt, dm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut d, mut dt, dm) = fork(&mut k, &mut t, &m);
         let (held, other) = (k.processes.task_ref(ct.tid), k.processes.task_ref(dt.tid));
         // A pidfd of the first is open as both are reaped.
         let open = [u64::from(ct.tid), 0, 0, 0, 0, 0];
         assert!(syscall(&mut k, &mut t, &m, 434, open) < 1 << 12);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
-        finish(&mut d, &dt, &dm, ExitStatus::Exited(9));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
+        finish(&mut d, &mut dt, &dm, ExitStatus::Exited(9));
         for tid in [ct.tid, dt.tid] {
             let pid = u64::from(tid);
             assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
@@ -11897,9 +11910,9 @@ mod pidfd_info {
     #[test]
     fn a_stale_pidfd_of_a_reaped_task_takes_nothing_from_its_id_s_next_holder() {
         let (mut k, mut t, m) = setup();
-        let (mut c, ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let held = k.processes.task_ref(ct.tid);
-        finish(&mut c, &ct, &cm, ExitStatus::Exited(7));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(7));
         let pid = u64::from(ct.tid);
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
         // Another task takes the ID (clone3's set_tid), with no pidfd of
@@ -11946,7 +11959,7 @@ mod pidfd_info {
         // Its own `exit(5)`, the raw call, kept as it is reaped at once.
         syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
         assert_eq!(ot.state.exit_status, Some(ExitStatus::Exited(5)));
-        other.finish_thread(&ot, &cm);
+        other.finish_thread(&mut ot, &cm);
         let (result, got) = info(&mut k, &mut t, &m, fd, 80, 1 << 3);
         assert_eq!(
             (result, u64_at(&got, 0), u32_at(&got, 60)),
@@ -11977,4 +11990,32 @@ mod pidfd_info {
         assert_eq!((u64_at(&got, 0), u32_at(&got, 64)), (0x17, 2));
         drop(c);
     }
+}
+
+/// `socketpair` makes its sockets before it stores their numbers, as Linux
+/// master's `__sys_socketpair` (65734bbe4a9f).
+#[test]
+fn a_socketpair_that_fails_leaves_its_array() {
+    let (k, mut t, m) = setup();
+    let mut k = k.with_network(crate::NetworkPolicy::new());
+    let e = |number: i32| Errno(number).to_syscall_return();
+    let mut pair = |family: u64, kind: u64, protocol: u64, at: u64| {
+        syscall(&mut k, &mut t, &m, 53, [family, kind, protocol, at, 0, 0])
+    };
+    let untouched = u64::MAX;
+    m.write_u64(GuestAddr(DATA), untouched).unwrap();
+    // No such family, protocol or type, and a family with no pairs.
+    for (family, kind, protocol, error) in
+        [(200, 1, 0, 97), (1, 1, 7, 93), (1, 9, 0, 94), (2, 1, 0, 95)]
+    {
+        for at in [DATA, 8] {
+            assert_eq!(pair(family, kind, protocol, at), e(error), "{family} {at}");
+        }
+    }
+    assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap(), untouched);
+    // Made, but with nowhere to store them: both are closed again.
+    assert_eq!(pair(1, 1, 0, 8), e(14));
+    assert_eq!(pair(1, 1, 0, DATA), 0);
+    let numbers = m.read_u64(GuestAddr(DATA)).unwrap();
+    assert_eq!((numbers as u32, (numbers >> 32) as u32), (3, 4));
 }

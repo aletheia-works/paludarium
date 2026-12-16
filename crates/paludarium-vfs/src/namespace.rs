@@ -84,15 +84,19 @@ struct Numbers {
     /// What is told of each tmpfs superblock as it goes ([`SuperblockHook`]).
     superblocks: Mutex<Option<SuperblockHook>>,
     /// The last unique mount ID handed out (`mnt_id_ctr`), from
-    /// [`UNIQUE_OFFSET`], and the last mount namespace ID (`ns_id`), from
-    /// the first namespace's.
+    /// [`UNIQUE_OFFSET`].
     uniques: std::sync::atomic::AtomicU64,
-    namespace_ids: std::sync::atomic::AtomicU64,
 }
 /// `MNT_UNIQUE_ID_OFFSET`: the first unique mount ID is the one after it.
 pub const UNIQUE_OFFSET: u64 = 1 << 31;
 /// `MNT_NS_INIT_ID`: the first mount namespace's ID.
 pub const FIRST_NAMESPACE_ID: u64 = 8;
+/// The ID of a namespace made now, which all kinds draw in turn from after
+/// the first namespaces' (`__ns_tree_gen_id`, after `NS_LAST_INIT_ID`, 8).
+pub fn next_namespace_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
 /// A table [`Numbers`] keeps, behind a trait object, which keeps the
 /// auto-trait checks of what holds a table shallow.
 trait Listed: Send + Sync {
@@ -111,10 +115,6 @@ impl Numbers {
     /// The next unique mount ID.
     fn unique(&self) -> u64 {
         UNIQUE_OFFSET + 1 + self.uniques.fetch_add(1, Ordering::SeqCst)
-    }
-    /// The next mount namespace ID, the first's for the first table.
-    fn namespace_id(&self) -> u64 {
-        FIRST_NAMESPACE_ID + self.namespace_ids.fetch_add(1, Ordering::SeqCst)
     }
     /// Every table that is still there.
     fn tables(&self) -> Vec<Arc<dyn Listed>> {
@@ -787,7 +787,7 @@ impl MountTable {
     pub fn new(lower: &dyn FileSystem) -> Arc<Self> {
         let numbers = Arc::new(Numbers::default());
         let below = numbers.unique();
-        let namespace = numbers.namespace_id();
+        let namespace = FIRST_NAMESPACE_ID;
         let mounts = lower.mounts();
         let entries = mounts
             .iter()
@@ -853,7 +853,7 @@ impl MountTable {
         // IDs and their order in the list follow; a detached tree stays
         // with the table it was made from.
         let below = self.numbers.unique();
-        let namespace = self.numbers.namespace_id();
+        let namespace = next_namespace_id();
         let root = snapshot[NamespacedFs::root_index(&snapshot)].id();
         let mut order: Vec<u64> = snapshot
             .iter()
@@ -1211,6 +1211,9 @@ pub struct NamespacedFs {
     /// Whether the lower filesystem has a `/proc` or a `/dev` of its own,
     /// where a link into them would lead a call that went straight through.
     lower_devices: bool,
+    /// What the kernel told of the types of its own files
+    /// ([`Self::telling`]).
+    types: Vec<(Vec<u8>, bool)>,
 }
 /// Where the kernel's own files are, the only places mounts from start-up
 /// other than the lower filesystem's are, and the names of them.
@@ -1231,6 +1234,7 @@ impl NamespacedFs {
             lower,
             table,
             root: b"/".to_vec(),
+            types: Vec::new(),
         }
     }
     #[must_use]
@@ -1826,7 +1830,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
-        if self.lstat(&entries, &loc)?.mode & S_IFMT != S_IFDIR {
+        if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
         let parent = self.entry(&entries, &loc);
@@ -2024,9 +2028,7 @@ impl NamespacedFs {
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
         let mut new = self.copies(&entries, &from, parent.id(), &to.path, recurse, false)?;
-        let directory = |loc: &Loc| -> Result<bool, Errno> {
-            Ok(self.lstat(&entries, loc)?.mode & S_IFMT == S_IFDIR)
-        };
+        let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::ENOTDIR);
         }
@@ -2116,7 +2118,7 @@ impl NamespacedFs {
             return Err(Errno::ENOTDIR);
         }
         let numbers = &self.table.numbers;
-        let namespace = numbers.namespace_id();
+        let namespace = next_namespace_id();
         let below = numbers.unique();
         let root = &entries[Self::root_index(&entries)];
         let old = self.entry(&entries, &from);
@@ -2384,9 +2386,7 @@ impl NamespacedFs {
             return Err(Errno::EINVAL);
         }
         let to = self.walk(&entries, target, follow_target, false, true)?;
-        let directory = |loc: &Loc| -> Result<bool, Errno> {
-            Ok(self.lstat(&entries, loc)?.mode & S_IFMT == S_IFDIR)
-        };
+        let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
         }
@@ -3312,6 +3312,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             lower_devices: self.lower_devices,
+            types: Vec::new(),
         }))
     }
     fn mounts(&self) -> Vec<MountPoint> {

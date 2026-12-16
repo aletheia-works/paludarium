@@ -117,7 +117,7 @@ kernel.
 | Credentials | `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`/`getresgid`, `setuid`/`setgid`, `setreuid`/`setregid`, `setresuid`/`setresgid`, `setfsuid`/`setfsgid`, `getgroups`/`setgroups`, `capget`/`capset` |
 | Signals | `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `kill`, `tkill`, `tgkill`, `getitimer`/`setitimer`, `alarm`, `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `restart_syscall` |
 | Time | `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`, `timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/`timer_delete`, `adjtimex`, `clock_adjtime`, `settimeofday`, `clock_settime` |
-| Files | `open`/`openat`/`openat2`/`creat`, `read`, `write`, `readv`/`writev`, `pread64`/`pwrite64`, `preadv`/`pwritev`, `preadv2`/`pwritev2`, `copy_file_range`, `sendfile`, `splice`, `tee`, `vmsplice`, `setxattr`/`lsetxattr`/`fsetxattr`, `getxattr`/`lgetxattr`/`fgetxattr`, `listxattr`/`llistxattr`/`flistxattr`, `removexattr`/`lremovexattr`/`fremovexattr`, `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr`, `file_setattr`, `close`, `close_range`, `lseek`, `stat`/`fstat`/`lstat`/`newfstatat`, `statx`, `name_to_handle_at`, `open_by_handle_at`, `getdents`/`getdents64`, `mkdir`/`mkdirat`, `mknod`/`mknodat`, `rmdir`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `link`/`linkat`, `symlink`/`symlinkat`, `readlink`/`readlinkat`, `truncate`/`ftruncate`, `fallocate`, `memfd_create`, `memfd_secret`, `flock`, `fcntl`, `dup`/`dup2`/`dup3`, `pipe`/`pipe2`, `chdir`/`fchdir`, `getcwd`, `chroot`, `mount`, `umount2`, `pivot_root`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `open_tree_attr`, `statmount`, `listmount`, `umask`, `chmod`/`fchmod`/`fchmodat`/`fchmodat2`, `chown`/`fchown`/`lchown`/`fchownat`, `utimensat`, `utime`/`utimes`/`futimesat`, `fsync`/`fdatasync`, `sync_file_range`, `sync`, `syncfs`, `fadvise64`, `readahead`, `access`/`faccessat`/`faccessat2`, `statfs`/`fstatfs`, `ustat` |
+| Files | `open`/`openat`/`openat2`/`creat`, `read`, `write`, `readv`/`writev`, `pread64`/`pwrite64`, `preadv`/`pwritev`, `preadv2`/`pwritev2`, `copy_file_range`, `sendfile`, `splice`, `tee`, `vmsplice`, `setxattr`/`lsetxattr`/`fsetxattr`, `getxattr`/`lgetxattr`/`fgetxattr`, `listxattr`/`llistxattr`/`flistxattr`, `removexattr`/`lremovexattr`/`fremovexattr`, `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr`, `file_setattr`, `close`, `close_range`, `lseek`, `stat`/`fstat`/`lstat`/`newfstatat`, `statx`, `name_to_handle_at`, `open_by_handle_at`, `getdents`/`getdents64`, `mkdir`/`mkdirat`, `mknod`/`mknodat`, `rmdir`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `link`/`linkat`, `symlink`/`symlinkat`, `readlink`/`readlinkat`, `truncate`/`ftruncate`, `fallocate`, `memfd_create`, `memfd_secret`, `flock`, `fcntl`, `dup`/`dup2`/`dup3`, `pipe`/`pipe2`, `chdir`/`fchdir`, `getcwd`, `chroot`, `mount`, `umount2`, `pivot_root`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `open_tree_attr`, `statmount`, `listmount`, `listns`, `umask`, `chmod`/`fchmod`/`fchmodat`/`fchmodat2`, `chown`/`fchown`/`lchown`/`fchownat`, `utimensat`, `utime`/`utimes`/`futimesat`, `fsync`/`fdatasync`, `sync_file_range`, `sync`, `syncfs`, `fadvise64`, `readahead`, `access`/`faccessat`/`faccessat2`, `statfs`/`fstatfs`, `ustat` |
 | Landlock | `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self` |
 | Security modules | `lsm_list_modules`, `lsm_get_self_attr`, `lsm_set_self_attr` |
 | Probes | `uprobe`, `uretprobe` |
@@ -496,7 +496,9 @@ kernel.
   06074fbbf092), `CLOSE_RANGE_EXCEPT` acts on the descriptors outside the
   range instead, and `CLOSE_RANGE_CLOEXEC_ONLY` closes only those that are
   close-on-exec; with `CLOSE_RANGE_CLOEXEC` it is `EINVAL`. Unknown flags and
-  `first` above `last` give `EINVAL`.
+  `first` above `last` give `EINVAL`. As in Linux, it closes the files from
+  the highest descriptor down, and so do the end of the last task with the
+  table and `execve` with the close-on-exec ones.
 
 - Every system call reads its arguments at the width of the C type Linux
   declares them with, as Linux's syscall wrappers cast the registers before
@@ -883,13 +885,12 @@ kernel.
   what it sends then give that name. A stream or packet socket of a pair
   connects no more (`EISCONN` once a listener has the name), and a
   datagram one connects elsewhere or to `AF_UNSPEC` as any datagram socket
-  does, disconnecting from the other end as above. As in Linux 7.0's
+  does, disconnecting from the other end as above. As in Linux master's
   `__sys_socketpair`, the type's flags are checked (`EINVAL`), both
-  descriptors taken (`EMFILE`) and their numbers stored one at a time
-  (`EFAULT`, perhaps after the first) before the sockets are made. So a
-  family, protocol or type that has none is refused only after that, and
-  the numbers stay in the array (Linux master differs:
-  [limitations](./limitations)). The protocol is 0 or `PF_UNIX`.
+  descriptors taken (`EMFILE`), the sockets made, and only then their
+  numbers stored one at a time (`EFAULT`, perhaps after the first). So a
+  family, protocol or type that has none leaves the array as it was. The
+  protocol is 0 or `PF_UNIX`.
 
 - `recvmsg` and `recvfrom` take their flags as Linux's AF_UNIX sockets do:
   `MSG_PEEK` leaves the data, and gives copies of the descriptors it passes;
@@ -1798,8 +1799,8 @@ kernel.
   the caller's own) to hear of a message that comes to the empty queue
   while no receiver waits, once: `SIGEV_SIGNAL` sends its signal with
   `si_code` `SI_MESGQ`, the sender's process and real user ID and the
-  `sigev_value` (signal 0 sends nothing), unless the process has run
-  `execve` since; `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
+  `sigev_value`, unless the process has run `execve` since (signal 0 is
+  `EINVAL`, as in Linux master); `SIGEV_NONE` only ends the registration; `SIGEV_THREAD`
   copies 32 bytes from `sigev_value` and sends them to the netlink socket
   `sigev_signo` names (`EBADF`, `ENOTSOCK`, or `EINVAL` for another
   socket) as a datagram whose last byte is 1 (`NOTIFY_WOKENUP`), or 2
@@ -2273,9 +2274,7 @@ kernel.
   - Without `_ALL` or `_ANY` it cancels the first match and gives 0 (1
     for a waitid request or a futex wait, `io_cancel_remove`'s count), or
     `ENOENT`, which fails its link. With them it cancels every match and
-    gives how many, 0 for none; the waitid requests count once, and so do
-    the futex waits, as one `io_try_cancel` finds them all (Linux 7.0;
-    master's 21ddbb14f7c3 counts each). The order is that of the ring's hash table
+    gives how many, 0 for none. The order is that of the ring's hash table
     (`hash_long` of the `user_data`, latest first within a bucket).
   - A cancelled request completes with `ECANCELED` as task work of the
     thread that submitted it, after the cancellation, and fails its link. A
@@ -2284,8 +2283,8 @@ kernel.
     is cancelled too: it stays findable until the work runs. The bytes stay
     in the file.
   - `IORING_OP_ASYNC_CANCEL` refuses unknown flags, `_ANY` with `_FD` or
-    `_OP`, and an `off` or `splice_fd_in` (`EINVAL`), as Linux 7.0's
-    `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
+    `_OP`, an `_OP` past `IORING_OP_LAST`, and an `off` or `splice_fd_in`
+    (`EINVAL`), as Linux master's `io_async_cancel_prep` does. A descriptor that is not open is `EBADF`.
   - `IORING_REGISTER_SYNC_CANCEL` takes one `struct
     io_uring_sync_cancel_reg`. Its padding must be zero, and it gives the
     count, 0 or `ENOENT` itself. It never waits, as nothing it finds is
@@ -2293,12 +2292,17 @@ kernel.
 
 - A request's submitter or ring may go before it completes, as in Linux's
   `io_uring_cancel_generic`, `tw.c` and `io_ring_ctx_wait_and_kill`.
-  - A thread that exits, alone or in its whole process's exit (`exit_group`
-    or a fatal signal), cancels the requests it submitted that wait for a
-    ring, which they took by its descriptor (`REQ_F_INFLIGHT`, Linux
-    7.0's `io_uring_files_cancel`): a poll of a ring, one-shot or
-    multishot, completes with `ECANCELED` and no `IORING_CQE_F_MORE` before
-    the thread is gone. It leaves the others waiting. Once a file is ready,
+  - A thread that exits with its whole process (`exit_group`, a fatal
+    signal or the last thread's `exit`) cancels every request it submitted
+    that waits for its file, a child or a futex, or that a drain holds back,
+    as Linux master's `io_uring_files_cancel` does: each completes with
+    `ECANCELED` before the thread is gone. Its timeouts stay and expire.
+  - A thread that exits alone, or that another's `execve` ends, cancels only
+    the links with a tracked request (`REQ_F_INFLIGHT`): one that waits for a
+    ring, which it took by its descriptor, or a futex wait on a private word,
+    wherever it is in its link. A poll of a ring, one-shot or multishot,
+    completes with `ECANCELED` and no `IORING_CQE_F_MORE`. It leaves the
+    others waiting. Once a file is ready,
     its request fails with `ECANCELED` as Linux's
     `io_fallback_tw` runs the work of a thread that is gone, and the bytes
     stay in the file. Task work the thread still has as it exits runs so
@@ -2311,11 +2315,14 @@ kernel.
     where Linux runs it as cancelled, which no one can see.
   - `execve` cancels every request the thread submitted that waits for its
     file, one whose file became ready too (`io_uring_task_cancel`), on the
-    old image's memory, as `io_uring_cancel_generic` loops. The task work of
-    the `IORING_SETUP_DEFER_TASKRUN` rings it submits to runs first, so a
-    request whose file became ready there goes on. Then the requests are
-    cancelled, and its task work and theirs run, so each completes with
+    old image's memory, and its timeouts too. Each completes with
     `ECANCELED` before the new program runs.
+  - These cancellations loop as `io_uring_cancel_generic` does. The task work
+    of the `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
+    first, so a request whose file became ready there goes on. Then the
+    requests are cancelled and the thread's task work runs, and so on until
+    nothing is left to cancel: a link's next request that starts meanwhile
+    is cancelled too.
   - A ring whose last descriptor and mapping close lets go of its waiting
     requests and the files they hold, as Linux master does before `close`
     returns, so a pipe whose only reader was such a request takes no more
@@ -2428,9 +2435,8 @@ kernel.
   or cut a file does not wait, as Linux's first try (`O_NONBLOCK`) does
   not: a FIFO opens to be read at once. An open can go in a registered slot
   (`file_index`, `IORING_FILE_INDEX_ALLOC`), which a close can empty, and a
-  ring cannot be closed (`EBADF`). As on Linux, a call that fails fails its
-  link only for an open, a close and an `IORING_OP_FADVISE`, or if its
-  descriptor is not open; an `IORING_OP_FSYNC` does not either.
+  ring cannot be closed (`EBADF`). A call that fails fails its link, as any
+  request with an error does in Linux master's `io_issue_sqe`.
 
 - `IORING_OP_SPLICE` and `_TEE` move and copy bytes as `splice` and `tee`
   do, with offsets in the entry (-1 for the file's position) and a
@@ -2585,7 +2591,7 @@ kernel.
     on once its send ended, and after that when it failed before it sent
     (`io_send_zc_cleanup`).
 
-- The futex requests are Linux 7.0's (`io_uring/futex.c`):
+- The futex requests are Linux master's (`io_uring/futex.c`):
   - `IORING_OP_FUTEX_WAIT` and `_FUTEX_WAKE` take the word in `addr`, the
     value (a wake's count) in `addr2`, the mask in `addr3` and futex2's
     flags in `fd`. Their `len`, `futex_flags`, `buf_index` and
@@ -2600,28 +2606,27 @@ kernel.
     fail with (`EAGAIN` for a value that differs). Else it waits until a
     wake of the ring or of any call takes it. It then completes as task
     work of the thread that submitted it, with 0, or for a vector with the
-    index of the word its first wake took, whose other words leave their
+    index of the last word a wake took, whose other words leave their
     queues then. A wake that finds another word of a vector already woken
-    counts that word and leaves it queued until then.
+    counts that word and takes it from its queue.
   - A wake wakes as futex2's `futex_wake` does, and wakes none for a
     count of 0.
   - `IORING_OP_ASYNC_CANCEL` looks for a wait after the requests that
     wait for their files and before the timeouts, but not one a wake took
-    already. A cancelled wait completes with `ECANCELED` without failing
-    its link, so its link goes on and `IOSQE_CQE_SKIP_SUCCESS` skips its
-    completion. A thread's `execve` or exit, alone or with its process,
-    cancels its waits so too.
+    already. A cancelled wait completes with `ECANCELED` and fails its
+    link. A thread's `execve` or the exit of its whole process cancels its
+    waits so too, and its exit alone those on a private word, or of a vector
+    with one.
 
-- `IORING_OP_WAITID` is Linux 7.0's (`io_uring/waitid.c`):
+- `IORING_OP_WAITID` is Linux master's (`io_uring/waitid.c`):
   - It takes `waitid`'s `idtype` in `len`, its ID in `fd`, its options in
     `file_index` and its siginfo in `addr2`, and no rusage. Its `addr`,
     `buf_index`, `addr3` and `waitid_flags` are 0 (`EINVAL`).
   - As it runs, `waitid`'s checks of the options, the ID type, the ID and
     a pidfd fail it with no siginfo written. Then it looks once, as the
     call does. An event completes it with 0, not the child's PID. `ECHILD`
-    fails it and its link. No event with `WNOHANG`, or with a nonblocking
-    pidfd, completes it with 0, where the call gives `EAGAIN` for the
-    pidfd.
+    fails it and its link. No event with `WNOHANG` completes it with 0, and
+    with a nonblocking pidfd fails it with `EAGAIN`.
   - Each of these writes the siginfo as the call does: `SIGCHLD` and the
     child's event, or zeros for none. A siginfo that faults gives
     `EFAULT`, and the child stays reaped.
@@ -2633,9 +2638,8 @@ kernel.
     is queued; that look then fails it instead of waiting again. A
     cancelled request writes the siginfo of none and completes with
     `ECANCELED`, failing its link.
-  - A thread's `execve` cancels its requests so too. Its exit, alone or in
-    its whole process's, leaves them waiting, as Linux 7.0 does not track
-    them as inflight.
+  - A thread's `execve` or the exit of its whole process cancels its
+    requests so too. Its exit alone leaves them waiting.
 
 - `IORING_OP_URING_CMD` and `_URING_CMD128` run a socket's commands as
   Linux 7.0's `io_uring_cmd` and `io_uring_cmd_sock` do (see the
@@ -3412,6 +3416,18 @@ kernel.
   directory, so it shows what the kernel generates there, `..` at the
   mount's root leaves it, and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
+  In a proc file system `mount` made, at another place or on `/proc` of a
+  namespace or of a root `pivot_root` took, each file and directory takes
+  such a mount too, as container runtimes make them: `/dev/null` over a
+  file hides it, by way of `self` and `thread-self` too, and one bound on
+  itself and remounted read-only refuses every write (`EROFS`), as `open`,
+  `access`, `truncate`, the changes of a file's attributes and `statfs`
+  show. A file takes no directory, a directory no file (`ENOTDIR`), and a
+  name that is not there nothing (`ENOENT`).
+  Nothing is mounted on an entry of a process's or a thread's `fd`,
+  `fdinfo`, `map_files` or `net` (`ENOENT`, once what would be mounted is
+  checked), as Linux's lookups never keep one (`proc_splice_unmountable`),
+  whichever mount of `/proc` shows it.
   No mount below a generated directory is in the table, so none is locked
   (`has_locked_children`) and `MS_REC` brings none along.
 
@@ -3681,7 +3697,17 @@ kernel.
   above or below that the caller has `CAP_SYS_ADMIN` over (`ENOENT` for
   none) and give the same of it, for a caller in the first PID namespace
   with `CAP_SYS_ADMIN` over it (`EPERM`). These are `EINVAL` for another
-  kind of namespace.
+  kind of namespace. `NS_GET_ID` gives the ID of one of any kind: all kinds
+  draw theirs from one count, after the first namespaces' 1 to 8.
+
+- `listns` gives the IDs of the namespaces there are, in order: those after
+  the ID in its `struct ns_id_req`, of the kinds asked for (all for 0), and
+  with a user namespace's ID, or `LISTNS_CURRENT_USER`, only those that one
+  owns (`EINVAL` for none there is). `ENOENT` says none is after the one
+  named. A caller outside the first PID namespace or without
+  `CAP_SYS_ADMIN` over it is shown only the namespaces it is in, as in
+  Linux master (8d76afe84fa2). Flags and the spare word are `EINVAL`, an
+  unknown kind `EOPNOTSUPP` and more than a million IDs `EOVERFLOW`.
 
 - `umount2` checks its flags (`EINVAL`) before it looks the target up, its
   last link followed unless `UMOUNT_NOFOLLOW`, stepping into a mount on
@@ -4410,7 +4436,10 @@ kernel.
     the protocol (0 and 2); the addresses, the protocol and the ports (1);
     or the fields `fib_multipath_hash_fields` names (3), of the flow
     `RTM_GETROUTE` asks for too; a socket's packets hash as it is bound,
-    `::` unbound, with no flow label, and one unbound takes the source of
+    `::` unbound, with no flow label, but under policy 0 a TCP
+    connection's by its socket's random hash, and its listener's answers by
+    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`); a reset
+    from a port nobody listens on has none and hashes as its flow. One unbound takes the source of
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
     is: under policy 1 by the flow hash of a connected socket, and under
@@ -6551,7 +6580,13 @@ kernel.
     leaves out is in the [limitations](./limitations).
   - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux v7.0
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
-    `Udp6`) and TCP's (`Tcp`) count. UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
+    `Udp6`), TCP's (`Tcp`) and ICMP's (`Icmp`, `IcmpMsg` and `Icmp6`) count.
+    ICMP's are the messages made here, each where it goes (`OutMsgs`, and by
+    its type) and where it comes (`InMsgs`): port and host unreachable, and
+    neighbour discovery's solicitations and answers, router solicitations and
+    MLD reports; the errors that came and told no socket (`InErrors`); and
+    those the limits held back, the namespace's (`OutRateLimitGlobal`, of
+    ICMPv6 too) and an address's (`OutRateLimitHost`). UDP's are: the datagrams sent (`OutDatagrams`), read but not peeked
     (`InDatagrams`), sent to a port no socket has (`NoPorts`), dropped by a
     full receive buffer (`RcvbufErrors` and `InErrors`), by a socket's
     filter or by a read whose buffer cannot be written up to where the data
@@ -7731,14 +7766,15 @@ kernel.
   ("unreachable insn %d") and no jump into a `BPF_LD_IMM64`. Then it walks
   every path from the first instruction, with what each register holds
   (R1 the context, R10 the frame pointer, the others nothing yet) and the
-  512 bytes of stack: a register read before it is written ("R%d
+  2048 bytes of stack (as Linux master has with its JIT): a register read before it is written ("R%d
   !read_ok", `EACCES`), the frame pointer written, a division by a 0
   immediate and a shift past the width (`EINVAL`), pointer arithmetic as
   Linux allows it (an offset added to the stack or context pointer, a
   pointer less a pointer, a 32-bit difference; no subtraction from the
-  stack pointer, no other operator, no 32-bit addition, `EACCES`; an
-  offset past 2^29, `EINVAL`), the stack's loads and stores (aligned to
-  their size, within the 512 bytes, `EACCES`), pointers spilled to the
+  stack pointer, no 32-bit addition, `EACCES`; an offset past 2^29,
+  `EINVAL`; any other operator makes a number of the pointer that nothing
+  is known of, as Linux master does), the stack's loads and stores (aligned to
+  their size, within the 2048 bytes, `EACCES`), pointers spilled to the
   stack whole and filled whole, the value of a load of the stack where
   Linux knows it (zeros stored, or a scalar spilled, read from its start
   and no wider than the spill, which the load zero- or sign-extends), a
@@ -7870,7 +7906,7 @@ kernel.
   it may reach any byte from the least offset to the greatest: with the
   offset's greatest and least values each within 2^29 of 0 ("invalid
   unbounded variable-offset read from stack R%d", or "write to"), every
-  byte within the 512 bytes ("invalid variable-offset read from stack
+  byte within the 2048 bytes ("invalid variable-offset read from stack
   R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
   pointer), and aligned by the offset's known bits ("misaligned stack
   access off %s+%d size %d", `EACCES`). Such a store leaves each of
@@ -7979,19 +8015,18 @@ kernel.
   is not allowed in subprogs without BTF", "tail_call is not allowed in
   subprogs without BTF", as 7.0 refuses them; master takes them), all
   `EINVAL` before any path is walked. The callee starts with the caller's
-  R1 to R5 and a frame pointer and 512-byte stack of its own; its R0 and
+  R1 to R5 and a frame pointer and 2048-byte stack of its own; its R0 and
   R6 to R9 are not readable until written, and the caller's R0 to R5 are
   not readable after the call, which gives it the callee's R0. A callee
   may not return a pointer to a stack ("cannot return stack pointer to
   the caller") or store one in a caller's frame ("cannot spill pointers to
   stack into stack frame of the caller", both `EINVAL`), but reads and
-  writes a caller's stack through a pointer to it. Calls go 8 frames deep
-  at most ("the call stack of %d frames is too deep", `E2BIG`), which is
-  how a recursive call is refused, as the test machines' 7.0 does (master
-  refuses one before the walk, "recursive call from %s() to %s()", which
-  comes here once the test machines' kernel has it); after
+  writes a caller's stack through a pointer to it. Calls go 16 frames deep
+  at most ("the call stack of %d frames is too deep", `E2BIG`), and a
+  recursive call is refused before any path is walked ("recursive call
+  from () to ()", `EINVAL`), both as Linux master does; after
   the walk, along every chain of calls, each function's stack depth,
-  rounded up to 16 bytes as with the JIT, adds up to 512 bytes at most
+  rounded up to 16 bytes as with the JIT, adds up to 2048 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
   `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
   depth max %d", as Linux master writes it).
@@ -8720,7 +8755,8 @@ kernel.
   and `tgkill` do, and the `PR_SET_PDEATHSIG` signal the parent's PID and the
   real user ID of its thread that exited, which needs the same permission of
   that thread over the thread that set the signal. For a receiver of another
-  user namespace, the `si_uid` of `kill`, `tkill`, `tgkill` and
+  user namespace, the `si_uid` of `kill` is the sender's ID as the receiver's
+  namespace shows it, as in Linux master. That of `tkill`, `tgkill` and
   `pidfd_send_signal` is the ID the sender's namespace shows, read in that
   namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
   its namespace does not map yet (before its `uid_map`) gives the overflow ID.

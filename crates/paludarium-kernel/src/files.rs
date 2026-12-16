@@ -1056,7 +1056,8 @@ impl Files {
     /// files the table held (`put_files_struct`), deciding that with the
     /// release itself so that two tasks ending together cannot both miss it.
     /// That last task also gets the table's number, whose record locks then
-    /// go (`locks_remove_posix` of each file `close_files` closes).
+    /// go (`locks_remove_posix` of each file `close_files` closes). The files
+    /// are in the order Linux closes them, from the highest descriptor down.
     pub(crate) fn release_descriptors(&mut self) -> (Option<u64>, Vec<Descriptor>) {
         let fds = std::mem::replace(&mut self.fds, Arc::new(Mutex::new(BTreeMap::new())));
         let table = std::mem::replace(&mut self.table, Arc::new(Table::new()));
@@ -1068,6 +1069,7 @@ impl Files {
                     .into_inner()
                     .unwrap_or_else(PoisonError::into_inner)
                     .into_values()
+                    .rev()
                     .collect();
                 (Some(table.0), descriptors)
             },
@@ -1100,17 +1102,21 @@ impl Files {
     }
     /// Takes out the descriptors marked close-on-exec, for exec to close,
     /// when no other task shares this table; one that does keeps the files
-    /// open in it, as Linux's `unshare_files` gives exec a copy first.
+    /// open in it, as Linux's `unshare_files` gives exec a copy first. They
+    /// are in the order to close them, from the highest descriptor down.
     pub(crate) fn take_close_on_exec(&self) -> Vec<Descriptor> {
         if Arc::strong_count(&self.fds) != 1 {
             return Vec::new();
         }
-        self.fds
+        let mut closed: Vec<_> = self
+            .fds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extract_if(.., |_, descriptor| descriptor.cloexec)
             .map(|(_, descriptor)| descriptor)
-            .collect()
+            .collect();
+        closed.reverse();
+        closed
     }
     /// The table exec goes on with: its own copy of a shared one
     /// ([`Self::unshared`]), without the descriptors marked close-on-exec.
@@ -1384,6 +1390,15 @@ impl Files {
             .cloned()
             .ok_or(Errno::EBADF)?;
         crate::proc_mounts::enter(d.proc_view.clone());
+        // Its mount is the one it was opened through, with the flags that
+        // has now.
+        if let Some(shown) = d
+            .shown
+            .as_ref()
+            .filter(|_| Generated::of(&d.path).kernels())
+        {
+            crate::proc_mounts::reach(&d.path, crate::proc_mounts::Through::Place(shown.clone()));
+        }
         Ok(d)
     }
     /// Makes descriptor `fd` keep the detached mount `pin` keeps, as
@@ -1418,10 +1433,42 @@ impl Files {
     /// for a file it was bound onto) and the place that names it, none
     /// for any other path.
     pub(crate) fn through_generated(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, Vec<u8>)> {
-        let at = self.namespaced().generated_in(&self.root(), p, follow)?;
+        let (namespaced, root) = (self.namespaced(), self.root());
+        let enter = |at: &paludarium_vfs::GeneratedAt| {
+            crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
+        };
+        let mut at = namespaced.generated_in(&root, p, follow)?;
         // A walk through a proc file system `mount` made shows its view.
-        crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
+        enter(&at);
+        // What is mounted on an entry of the caller's own directory covers
+        // it by way of `self` and `thread-self` too.
+        if let Some(own) = own_place(&at.file, &at.place)
+            && let Some(covering) = namespaced.generated_in(&root, &own, follow)
+            && covering.mount != at.mount
+        {
+            at = covering;
+            enter(&at);
+        }
+        crate::proc_mounts::reach(
+            &at.file,
+            crate::proc_mounts::Through::Mount {
+                flags: at.flags,
+                read_only: at.read_only,
+            },
+        );
         Some((at.file, at.place))
+    }
+    /// The mount flags ([`paludarium_vfs::mount_flags`]) of the mount the
+    /// running call reached the kernel's `file` through, and whether it is
+    /// read-only; none for one on the mount it has from start-up.
+    pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, bool)> {
+        match crate::proc_mounts::reached(file)? {
+            crate::proc_mounts::Through::Mount { flags, read_only } => Some((flags, read_only)),
+            crate::proc_mounts::Through::Place(place) => self
+                .namespaced()
+                .generated_in(&self.root(), &place, false)
+                .map(|at| (at.flags, at.read_only)),
+        }
     }
     /// [`Self::path`] as written, a bind mount's place itself and not the
     /// file it shows: the name an unlink or a rename takes away, which a
@@ -2254,11 +2301,12 @@ fn lookup(
     let p = c.files.path(dir, raw.clone())?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
-        true => c
+        // One that a mount of it led to already is the file's own path.
+        true if crate::proc_mounts::reached(&p).is_none() => c
             .files
             .through_generated(&p, true)
             .map_or(p, |(file, _)| file),
-        false => p,
+        _ => p,
     };
     let p = generated_dots(c, &p)?;
     generated_directories_on_the_way(c, &p, true)?;
@@ -2379,6 +2427,11 @@ fn change_generated_file(
     paludarium_vfs::normalize_path(p)?;
     let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
     let creds = &c.process.credentials;
+    let want_write = || crate::permissions::want_write(c.files, p, follow);
+    // `truncate` asks for its mount once it knows the file's type.
+    if !matches!(change, Change::Size) {
+        want_write()?;
+    }
     let target = dev_followed(p, follow);
     let slave = match crate::devices::entry(&target) {
         Some(crate::devices::Entry::Slave(number)) => number,
@@ -2431,7 +2484,7 @@ fn change_generated_file(
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
             }
         }
-        Change::Size => crate::permissions::truncate(creds, &stat, || Ok(()))?,
+        Change::Size => crate::permissions::truncate(creds, &stat, want_write)?,
     }
     Ok(0)
 }
@@ -2478,6 +2531,12 @@ pub(crate) fn mount_says(files: &Files, path: &[u8], flag: u64) -> bool {
         return false;
     }
     if generated(path) {
+        // A device on a mount `nodev` was put on opens for nobody.
+        if flag == ST_NODEV {
+            return files
+                .generated_flags(path)
+                .is_some_and(|(flags, _)| flags & paludarium_vfs::mount_flags::NODEV != 0);
+        }
         return flag == ST_NOEXEC
             && generated_mount(path)
                 .is_some_and(|(_, _, flags)| flags & paludarium_vfs::mount_flags::NOEXEC != 0);
@@ -2489,11 +2548,11 @@ pub(crate) fn mount_says(files: &Files, path: &[u8], flag: u64) -> bool {
 pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
     let raw = path(c, ptr)?;
     let found = mount_path(c, raw.clone(), true)?;
-    let mode = match &found {
-        Some(p) => c.files.namespaced().metadata(p, true)?.mode,
-        None => c.files.fs().metadata(&raw, true)?.mode,
+    let directory = match &found {
+        Some(p) => mounts_directory(c, p)?,
+        None => c.files.fs().metadata(&raw, true)?.mode & 0o170000 == 0o040000,
     };
-    if mode & 0o170000 != 0o040000 {
+    if !directory {
         return Err(Errno::ENOTDIR);
     }
     Ok(found)
@@ -2586,23 +2645,48 @@ pub(crate) fn names_proc_at(
     follow: bool,
     empty: bool,
 ) -> Result<bool, Errno> {
+    if raw.is_empty() && !empty {
+        return Ok(false);
+    }
+    let p = place_at(c, dir, raw, follow)?;
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::ProcRoot))
+}
+/// The place [`names_proc_at`] looks at: `raw` from `dir`, or `dir` itself
+/// for an empty one.
+fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
     if raw.is_empty() {
-        if !empty {
-            return Ok(false);
-        }
         if dir as i32 == -100 {
-            return names_proc_at(c, dir, b".".to_vec(), false, false);
+            return place_at(c, dir, b".".to_vec(), false);
         }
         let d = c.files.descriptor(dir)?;
-        return names_proc_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false, false);
+        return place_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false);
     }
     let p = lookup_named(c, dir, raw, follow)?;
-    let p = match followed(c, &p, follow)? {
+    Ok(match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
         None => p,
-    };
-    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::ProcRoot))
+    })
+}
+/// Whether the mount point [`mount_at`] found (`found`) for `raw` from
+/// `dir` is an entry of a process's `fd`, `fdinfo`, `map_files` or `net`,
+/// none of them a directory, on which nothing can be mounted
+/// ([`crate::proc::takes_no_mount`]): in the kernel's own `/proc`, in a
+/// proc file system mounted elsewhere, or shown by a bind mount.
+pub(crate) fn takes_no_mount(
+    c: &Context<'_>,
+    found: Option<&[u8]>,
+    (dir, raw): (u64, Vec<u8>),
+    follow: bool,
+) -> Result<bool, Errno> {
+    Ok(match found {
+        Some(found) => c
+            .files
+            .namespaced()
+            .generated_in(&c.files.root(), found, false)
+            .is_some_and(|at| crate::proc::takes_no_mount(&at.file)),
+        None => crate::proc::takes_no_mount(&place_at(c, dir, raw, follow)?),
+    })
 }
 /// The mount of the kernel's own that holds the normalized path `p`, as
 /// Linux mounts each: its type, where it is, and its flags
@@ -2641,6 +2725,22 @@ fn own_proc(c: &Context<'_>, p: &[u8]) -> Vec<u8> {
         .or_else(|| own(b"/proc/thread-self", format!("/proc/{pid}/task/{tid}")))
         .unwrap_or_else(|| p.to_vec())
 }
+/// The place, under the caller's own numbers, of the kernel's `file` that a
+/// mount shows at `place`, when that names it by way of `self` or
+/// `thread-self`: `/tmp/p/<pid>/comm` for `/tmp/p/self/comm`.
+fn own_place(file: &[u8], place: &[u8]) -> Option<Vec<u8>> {
+    let below = file.strip_prefix(b"/proc/")?;
+    let base = place.strip_suffix(below)?;
+    let (pid, tid) = crate::proc::caller();
+    let number = |id| shown_number(id).filter(|&n| n != 0);
+    let (own, rest) = if let Some(rest) = below.strip_prefix(b"self/") {
+        (number(pid)?.to_string(), rest)
+    } else {
+        let rest = below.strip_prefix(b"thread-self/")?;
+        (format!("{}/task/{}", number(pid)?, number(tid)?), rest)
+    };
+    Some([base, own.as_bytes(), b"/", rest].concat())
+}
 /// [`Files::through_generated`], with `/proc/self` and `/proc/thread-self`
 /// on the way followed ([`own_proc`]), as Linux's walk follows them: the
 /// generated file's path, and its place, through the bind mount while it
@@ -2659,6 +2759,10 @@ pub(crate) fn generated_place(
     let real = own_proc(c, &file);
     if real == file {
         return Some((file, shown));
+    }
+    // The call goes on by the number, through the same mount.
+    if let Some(through) = crate::proc_mounts::reached(&file) {
+        crate::proc_mounts::reach(&real, through);
     }
     // The names the two share at their ends are the path below the
     // mount's root, so what is before them is the source and the place.
@@ -2733,6 +2837,75 @@ pub(crate) fn mount_at(
     let d = c.files.descriptor(dir)?;
     mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
+/// Where the file the kernel generates is that the path `p` leads to (its
+/// last link followed with `follow`) in a mount of `/proc` or `/dev`, or of
+/// a file in them, that `mount` made; none for any other path, and for a
+/// file that is not there `ENOENT`.
+fn in_a_mount(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Vec<u8>>, Errno> {
+    let root = c.files.root();
+    let made = |p: &[u8]| {
+        c.files
+            .namespaced()
+            .generated_in(&root, p, follow)
+            .is_some_and(|at| !at.kernel_own)
+    };
+    if !made(p) {
+        return Ok(None);
+    }
+    let Some((file, place)) = generated_place(c, p, follow) else {
+        return Ok(None);
+    };
+    // A name in `/dev/shm`, or one root made in `/dev`, is no file of the
+    // kernel's.
+    if !Generated::of(&file).kernels() {
+        return Ok(None);
+    }
+    generated_stat(c, &file, follow)?.ok_or(Errno::ENOENT)?;
+    Ok(Some(place))
+}
+/// The mount table, told the types of those of the resolved `paths` that
+/// are files the kernel generates ([`paludarium_vfs::NamespacedFs::telling`]).
+pub(crate) fn telling_types(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::NamespacedFs {
+    let namespaced = c.files.namespaced();
+    let root = c.files.root();
+    let types = paths.iter().filter_map(|path| {
+        let at = namespaced
+            .generated_in(&root, path, true)
+            .filter(|at| !at.kernel_own)?;
+        let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
+        let stat = crate::proc_mounts::viewing(view, || generated_stat(c, &at.file, false))
+            .ok()
+            .flatten()?
+            .0;
+        Some((path.to_vec(), stat.mode & 0o170000 == 0o040000))
+    });
+    namespaced.telling(types.collect())
+}
+/// Whether the resolved `path` of a mount's source or target is a directory,
+/// of a file the kernel generates too.
+pub(crate) fn mounts_directory(c: &Context<'_>, path: &[u8]) -> Result<bool, Errno> {
+    telling_types(c, &[path]).directory(path)
+}
+/// `EOPNOTSUPP` for a mount of `source` (none for a new tmpfs) on the
+/// resolved `target` where the kernel finds each file by its path, in
+/// `/proc` or `/dev`: there only a mount of a file the kernel generates is
+/// seen.
+pub(crate) fn seen_where_mounted(
+    c: &Context<'_>,
+    source: Option<&[u8]>,
+    target: &[u8],
+) -> Result<(), Errno> {
+    let generates = |path: &[u8]| {
+        c.files
+            .namespaced()
+            .generated_in(&c.files.root(), path, true)
+            .is_some()
+    };
+    if Generated::of(target).made() && !source.is_some_and(generates) {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(())
+}
 fn mount_path_in(
     c: &Context<'_>,
     dir: u64,
@@ -2740,11 +2913,19 @@ fn mount_path_in(
     follow: bool,
 ) -> Result<Option<Vec<u8>>, Errno> {
     let p = lookup_named(c, dir, raw, follow)?;
-    let p = match followed(c, &p, follow)? {
-        Some(Followed::Path { path, .. }) => path,
-        Some(Followed::File(d)) => d.path,
-        None => p,
+    let p = match descriptor_shown(c, &p, follow)? {
+        Some(shown) => shown,
+        None => match followed(c, &p, follow)? {
+            Some(Followed::Path { path, .. }) => path,
+            Some(Followed::File(d)) => d.path,
+            None => p,
+        },
     };
+    // A file the kernel generates, in a mount of it that `mount` made: the
+    // mount's names are the kernel's to find.
+    if let Some(place) = in_a_mount(c, &p, follow)? {
+        return Ok(Some(place));
+    }
     if generated(&p) || paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p).root()) {
         return Ok(None);
     }
@@ -3086,7 +3267,11 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
     }
     let own = [PROC_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, MQUEUE_MAGIC].contains(&stats.kind);
     if own || generated(path) {
-        let Some((_, _, flags)) = generated_mount(path) else {
+        let Some((flags, read_only)) = c
+            .files
+            .generated_flags(path)
+            .or_else(|| generated_mount(path).map(|(_, _, flags)| (flags, false)))
+        else {
             return 0x20;
         };
         use paludarium_vfs::mount_flags as mnt;
@@ -3095,10 +3280,12 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
             (mnt::NODEV, ST_NODEV),
             (mnt::NOEXEC, ST_NOEXEC),
             (mnt::RELATIME, ST_RELATIME),
+            (mnt::NOATIME, 0x400),
+            (mnt::NODIRATIME, 0x800),
         ]
         .into_iter()
         .filter(|(flag, _)| flags & flag != 0)
-        .fold(0x20, |out, (_, bit)| out | bit);
+        .fold(0x20 | u64::from(read_only), |out, (_, bit)| out | bit);
     }
     c.files.fs().statfs_flags(path)
 }
@@ -4352,9 +4539,10 @@ fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let closed = fds
         .extract_if(.., |&n, d| range.selects(n, d.cloexec))
         .collect::<Vec<_>>();
-    // The closed files are released only after the table is unlocked.
+    // The closed files are released only after the table is unlocked, from
+    // the highest descriptor down.
     drop(fds);
-    for descriptor in closed.into_iter().map(|(_, d)| d) {
+    for (_, descriptor) in closed.into_iter().rev() {
         crate::record_locks::closed(c, &descriptor);
         crate::mqueue::closed(c, &descriptor);
         crate::dnotify::closed(c, &descriptor);
@@ -9357,6 +9545,30 @@ mod files_tests {
         assert_ne!(f.table(), table);
         assert_eq!(shared.release_descriptors().0, Some(table));
     }
+    /// A task that ends and an exec close the highest descriptor first.
+    #[test]
+    fn descriptors_closed_together_go_from_the_highest_down() {
+        let fs = MemFs::new();
+        let mut f = Files::default();
+        for (fd, path, cloexec) in [
+            (4, b"/a", true),
+            (9, b"/b", false),
+            (2, b"/c", true),
+            (7, b"/d", true),
+            (3, b"/e", false),
+        ] {
+            f.fill(
+                fd,
+                Descriptor {
+                    cloexec,
+                    ..d(&fs, path)
+                },
+            );
+        }
+        let paths = |of: Vec<Descriptor>| of.into_iter().map(|d| d.path).collect::<Vec<_>>();
+        assert_eq!(paths(f.take_close_on_exec()), [b"/d", b"/a", b"/c"]);
+        assert_eq!(paths(f.release_descriptors().1), [b"/b", b"/e"]);
+    }
     #[test]
     fn exec_takes_the_close_on_exec_descriptors_of_a_table_of_its_own() {
         let fs = MemFs::new();
@@ -9609,7 +9821,20 @@ pub(crate) fn open_with(
             }
         })
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
-    {
+        .and_then(|created| {
+            // `file_get_write_access`, once it may be opened: of a regular
+            // file, which in the kernel's own mounts `/proc` alone has; the
+            // open itself tells of a name that is not there.
+            if flags & O_PATH == 0
+                && flags & 3 != 0
+                && in_proc(&p)
+                && let Ok(Some((stat, ..))) = generated_stat(c, &p, true)
+                && stat.mode & 0o170000 == 0o100000
+            {
+                crate::permissions::want_write(c.files, &p, true)?;
+            }
+            Ok(created)
+        }) {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
             crate::bpf_fs::may_open(c, &p, flags)?;
             // Its `FAN_OPEN_PERM`, asked once Landlock's check passed (as
@@ -11367,6 +11592,25 @@ pub(crate) fn through_descriptor(
     if !follow {
         return Ok(None);
     }
+    linked_descriptor(files, (pid, leader_gone), p)?
+        .map(|d| descriptor_followed(files, d))
+        .transpose()
+}
+/// The place the descriptor was opened through whose link `p` is, for a
+/// file the kernel generates that a mount showed.
+fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Vec<u8>>, Errno> {
+    if !follow {
+        return Ok(None);
+    }
+    let found = linked_descriptor(c.files, (c.process.pid, own_leader_gone(c)), p)?;
+    Ok(found.and_then(|d| d.shown))
+}
+/// The descriptor whose link in the caller's `/proc/<pid>/fd` `p` is.
+fn linked_descriptor(
+    files: &Files,
+    (pid, leader_gone): (u32, bool),
+    p: &[u8],
+) -> Result<Option<Descriptor>, Errno> {
     let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
     let p = match crate::devices::entry(&p) {
         Some(crate::devices::Entry::Link(target)) => target.to_vec(),
@@ -11383,8 +11627,10 @@ pub(crate) fn through_descriptor(
     if leader_gone {
         return Err(Errno::ENOENT);
     }
-    let d = files.descriptor(u64::from(n)).map_err(|_| Errno::ENOENT)?;
-    descriptor_followed(files, d).map(Some)
+    files
+        .descriptor(u64::from(n))
+        .map(Some)
+        .map_err(|_| Errno::ENOENT)
 }
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.

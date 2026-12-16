@@ -67,6 +67,13 @@ pub struct GeneratedAt {
     /// own, and what the kernel keeps of it.
     pub instance: u64,
     pub kept: Option<Kept>,
+    /// The mount it is on: its ID, its flags ([`mount_flags`]), whether it
+    /// is read-only, and whether it is one the kernel itself has its files
+    /// on from start-up ([`GeneratedSource::shallow`]).
+    pub mount: u64,
+    pub flags: u32,
+    pub read_only: bool,
+    pub kernel_own: bool,
 }
 impl GeneratedSource {
     /// Its path from the machine's root, where the kernel finds it.
@@ -98,6 +105,8 @@ impl HostFs for GeneratedFs {
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         match self.backing() {
             Some(fs) => fs.open(path, flags, mode),
+            // The kernel opens each file it has, so it has none by this name.
+            None if path != self.0.path.as_slice() => Err(Errno::ENOENT),
             None => self.refused(Errno::EOPNOTSUPP),
         }
     }
@@ -263,9 +272,6 @@ impl NamespacedFs {
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
-        if directory != (self.lstat(&entries, &to)?.mode & S_IFMT == S_IFDIR) {
-            return Err(Errno::ENOTDIR);
-        }
         // `has_locked_children`: what is mounted below a directory, locked
         // in a namespace of a less privileged owner, stays covered (`EINVAL`
         // without `MS_REC`, which takes nothing along here).
@@ -277,6 +283,10 @@ impl NamespacedFs {
             {
                 return Err(Errno::EINVAL);
             }
+        }
+        // Only a copy that can be made is held against its place.
+        if directory != self.is_directory(&entries, &to)? {
+            return Err(Errno::ENOTDIR);
         }
         // `clone_mnt` keeps the flags' locks of the mount it copies, the
         // one of `/dev` or `/proc` from start-up, which a namespace of a
@@ -326,7 +336,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
-        if self.lstat(&entries, &loc)?.mode & S_IFMT != S_IFDIR {
+        if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
         let parent = self.entry(&entries, &loc);
@@ -508,6 +518,10 @@ impl NamespacedFs {
                 place: loc.path,
                 instance: fs.0.instance,
                 kept: fs.0.kept.clone(),
+                mount: e.id(),
+                flags: e.flags,
+                read_only: e.read_only().mount,
+                kernel_own: fs.0.shallow,
             }),
             _ => None,
         }
@@ -527,7 +541,37 @@ impl NamespacedFs {
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             lower_devices: self.lower_devices,
+            types: Vec::new(),
         }
         .generated_of(path, follow)
+    }
+    /// The same file system, told which of the resolved paths `types`
+    /// names directories (true) and which other files: those of the files
+    /// the kernel generates, whose names alone a mount of them shows here.
+    #[must_use]
+    pub fn telling(&self, types: Vec<(Vec<u8>, bool)>) -> Self {
+        Self {
+            lower: Arc::clone(&self.lower),
+            view: Arc::clone(&self.view),
+            table: Arc::clone(&self.table),
+            root: self.root.clone(),
+            lower_devices: self.lower_devices,
+            types,
+        }
+    }
+    /// Whether the resolved `path` is a directory, its last link and the
+    /// mounts on it gone into, as the kernel told of it ([`Self::telling`]).
+    pub fn directory(&self, path: &[u8]) -> Result<bool, Errno> {
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, path, true, false, true)?;
+        self.is_directory(&entries, &loc)
+    }
+    /// Whether what is at `loc` is a directory, as the kernel told of it
+    /// ([`Self::telling`]) or as its file system says.
+    pub(super) fn is_directory(&self, entries: &[Entry], loc: &Loc) -> Result<bool, Errno> {
+        match self.types.iter().find(|(path, _)| *path == loc.path) {
+            Some((_, directory)) => Ok(*directory),
+            None => Ok(self.lstat(entries, loc)?.mode & S_IFMT == S_IFDIR),
+        }
     }
 }

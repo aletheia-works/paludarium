@@ -1,7 +1,8 @@
 # Nightly checks:
-# fuzzing (fuzz-nightly.yml: fifteen targets for 600 seconds each with ASan and LSan) and the
-# full quality check (quality.yml: Linux, macOS and Windows, the four wasm environments
-# with the real Safari, JIT on/off agreement and the frozen performance measurement).
+# fuzzing (fuzz-nightly.yml: fifteen targets for 600 seconds each with ASan and LSan), the
+# differential tests on the newest tagged Linux (latest-kernel.yml) and the full quality
+# check (quality.yml: Linux, macOS and Windows, the four wasm environments with the real
+# Safari, JIT on/off agreement and the frozen performance measurement).
 # A failure opens an Issue to be fixed (a later failing night comments on it) and the
 # next passing night closes it; it never blocks a merge. Actions are pinned by
 # commit SHA and the default token is read-only; only the reporting job may write Issues.
@@ -27,14 +28,19 @@ jobs:
     with:
       macos: true
 
+  latest-kernel:
+    if: github.repository_owner == 'aletheia-works'
+    uses: ./.github/workflows/latest-kernel.yml
+
   report:
-    needs: [fuzz, quality]
+    needs: [fuzz, quality, latest-kernel]
     # A cancelled night neither opens nor closes anything.
     if: >-
       always() &&
       github.repository_owner == 'aletheia-works' &&
       (contains(needs.*.result, 'failure') ||
-       (needs.fuzz.result == 'success' && needs.quality.result == 'success'))
+       (needs.fuzz.result == 'success' && needs.quality.result == 'success' &&
+        needs.latest-kernel.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -57,20 +63,28 @@ jobs:
         if: contains(needs.*.result, 'failure')
         env:
           NUMBERS: ${{ steps.open.outputs.numbers }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
+          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")
+          body="These nightly checks failed: $failed. $RUN_URL"
+          case "$failed" in
+            *latest-kernel*)
+              body+=$'\n\n'"latest-kernel: the summary at that link names the cases that differ from \`ci/latest-kernel/known-differences.txt\`, or says that a suite did not start or end."
+              ;;
+          esac
           if [ -z "$NUMBERS" ]; then
             gh issue create --repo "$GITHUB_REPOSITORY" \
               --title "Nightly checks failed ($(date -u +%Y-%m-%d))" \
-              --body "The nightly fuzzing or quality check failed: $RUN_URL"
+              --body "$body"
           else
             for number in $NUMBERS; do
               gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
-                --body "The nightly checks failed again ($(date -u +%Y-%m-%d)): $RUN_URL"
+                --body "$(date -u +%Y-%m-%d): $body"
             done
           fi
 
       - name: Close the open Issues after a passing night
-        if: needs.fuzz.result == 'success' && needs.quality.result == 'success'
+        if: ${{ !contains(needs.*.result, 'failure') }}
         env:
           NUMBERS: ${{ steps.open.outputs.numbers }}
         run: |

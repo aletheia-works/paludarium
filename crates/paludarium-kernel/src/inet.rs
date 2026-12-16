@@ -73,6 +73,15 @@ const EINPROGRESS: Errno = Errno(115);
 const ECONNREFUSED: Errno = Errno(111);
 const ETIMEDOUT: Errno = Errno(110);
 const EHOSTUNREACH: Errno = Errno(113);
+/// The ICMP and ICMPv6 types of the messages made here: destination
+/// unreachable, and, of ICMPv6, neighbour discovery's and MLDv2's.
+const fn dest_unreach(v6: bool) -> u8 {
+    if v6 { 1 } else { 3 }
+}
+const ROUTER_SOLICIT: u8 = 133;
+const NEIGHBOUR_SOLICIT: u8 = 135;
+const NEIGHBOUR_ADVERT: u8 = 136;
+pub(crate) const MLD2_REPORT: u8 = 143;
 /// A connection out through a veth end that no answer comes to.
 struct Fail {
     stream: Weak<Stream>,
@@ -90,6 +99,15 @@ impl Fail {
     fn waiting(&self) -> Option<Arc<Stream>> {
         let stream = self.stream.upgrade();
         stream.filter(|stream| stream.phase() == Phase::Connecting)
+    }
+    /// How many of its SYNs waited for the neighbour that gives up at `at`,
+    /// each of which an error tells of: those since its first probe.
+    fn waited(&self) -> u64 {
+        const SECOND: u64 = 1_000_000_000;
+        let round = self.at.saturating_sub(ARP_TIMEOUT * SECOND)..self.at;
+        let syns = core::iter::once(0).chain(SYN_RETRIES);
+        syns.filter(|&syn| round.contains(&self.start.saturating_add(syn * SECOND)))
+            .count() as u64
     }
     /// The socket took no notice of the host unreachable: the next SYN sent
     /// again waits for the neighbour anew, and brings another once that
@@ -885,10 +903,11 @@ impl Network {
             port: None,
             packet: error,
             socket_hash: if error { flow.socket_hash } else { 0 },
+            answer_hash: 0,
             label: 0,
         };
         let back = self.back4(&there, from, to, &answer, now);
-        Self::answered(there, flow, answer.oif, back)
+        Self::answered(there, flow, (answer.oif, 0), back)
     }
     /// The Ethernet address of the IPv4 neighbour `hop` of the veth end
     /// `index`, for a packet from `from` at `now`, which resolves it as
@@ -954,7 +973,7 @@ impl Network {
             self.solicit(index, asker, hop, at);
         }
         if asked && answer.is_some() {
-            Self::teach6(peer.as_ref(), asker, own_mac, at);
+            self.teach6(peer.as_ref(), asker, own_mac, at);
         }
         lladdr
     }
@@ -996,6 +1015,9 @@ impl Network {
         let Some((_, own_mac)) = self.veth_peer(index) else {
             return;
         };
+        if self.carries(index) {
+            self.mib.icmp_out(true, ROUTER_SOLICIT, 1);
+        }
         let Some((there, at, _)) = self.nd_peer(index) else {
             return;
         };
@@ -1003,9 +1025,11 @@ impl Network {
             .devices()
             .by_index(at)
             .is_some_and(|d| d.conf6.forwarding != 0);
+        // Only one that forwards is in the group of all routers.
         if !forwards {
             return;
         }
+        there.mib.icmp_in(true, ROUTER_SOLICIT, 1);
         let events = there
             .addresses_at(Some(now))
             .neigh_learn_rs(at, from, own_mac, now);
@@ -1034,10 +1058,15 @@ impl Network {
     /// answer, routed with the device `oif` named, goes out through the
     /// first end of `back` there and comes in on the second, if it comes: a
     /// socket bound to a device takes it in on that alone.
-    fn answered(there: Arc<Network>, flow: &Flow, oif: u32, back: Option<(i32, i32)>) -> Reach {
+    fn answered(
+        there: Arc<Network>,
+        flow: &Flow,
+        (oif, hash): (u32, u32),
+        back: Option<(i32, i32)>,
+    ) -> Reach {
         match back {
             Some((index, own)) if flow.bound == 0 || flow.bound == own.unsigned_abs() => {
-                Reach::Answered(there, Back { index, oif })
+                Reach::Answered(there, Back { index, oif, hash })
             }
             _ => Reach::OneWay(there),
         }
@@ -1215,6 +1244,14 @@ impl Network {
         };
         // A datagram's answer is ICMPv6's port unreachable, routed with the
         // datagram (`icmp6_send`), as IPv4's ([`Self::reach`]).
+        // A listener's answer to a connection goes by the hash of the
+        // request it makes of it (`inet6_csk_route_req`); the reset of a
+        // port nobody listens on has none (`tcp_v6_send_reset`).
+        let listened = flow.port.is_some_and(|port| {
+            let to = SocketAddr::new(IpAddr::V6(to), port);
+            there.ports(false).listens(to, peer_index.unsigned_abs())
+        });
+        let hash = if listened { flow.answer_hash } else { 0 };
         let keys = if flow.proto == FLOW_UDP {
             crate::multipath::Flow {
                 packet: true,
@@ -1223,19 +1260,21 @@ impl Network {
                 ..crate::multipath::Flow::socket(FLOW_UDP, flow.own_port, flow.dport)
             }
         } else {
-            flow.keys().reversed()
+            crate::multipath::Flow {
+                socket_hash: hash,
+                ..flow.keys().reversed()
+            }
         };
         let back = self.back6(&there, from, to, oif, keys, now);
-        Self::answered(there, flow, oif, back)
+        Self::answered(there, flow, (oif, hash), back)
     }
     /// [`Self::back4`] of an IPv6 answer of the protocol and ports `keys`, routed
     /// with the device `oif` named (0 for none): its next hop must be an
     /// address of the end it comes in on, as neighbour discovery finds it
     /// ([`crate::interface::Addresses::nd_target`]), and this namespace must
     /// have `from`, not tentative. An ICMPv6 error takes the hop of the
-    /// packet it tells of (`icmp6_send`); from 7.2 TCP's answer takes its
-    /// own random flow label (`ip6_ecmp_set_mp_hash`), and here the
-    /// answer's flow's.
+    /// packet it tells of (`icmp6_send`), and a listener's answer that of
+    /// its request's random hash (`ip6_ecmp_set_mp_hash`).
     fn back6(
         &self,
         there: &Network,
@@ -1324,18 +1363,21 @@ impl Network {
             there.devices().take(peer.index, frames);
         }
     }
+    /// Whether the device `index` has its carrier, as the loopback always
+    /// does.
+    pub(crate) fn carries(&self, index: i32) -> bool {
+        self.devices()
+            .by_index(index)
+            .and_then(|d| d.veth.as_ref())
+            .is_none_or(|v| v.carrier)
+    }
     /// The veth end `index` is to send a packet, or the fragments of one,
     /// of `frames`' lengths: with its carrier they go ([`Self::count`]);
     /// without, its queueing discipline drops the first (`noop_enqueue`),
     /// whose `NET_XMIT_CN` stops the rest (`ip_do_fragment`,
     /// `ip6_fragment`).
     pub(crate) fn send_out(&self, index: i32, frames: &[usize]) {
-        let carrier = self
-            .devices()
-            .by_index(index)
-            .and_then(|d| d.veth.as_ref())
-            .is_none_or(|v| v.carrier);
-        if carrier {
+        if self.carries(index) {
             self.count(index, frames);
             return;
         }
@@ -1547,6 +1589,7 @@ impl Network {
     /// `ip6_finish_output2`), which delays, its probe to be answered, as
     /// this end has `asker`; each told of there.
     fn teach6(
+        &self,
         peer: Option<&(Arc<Network>, i32, [u8; 6])>,
         asker: Option<Ipv6Addr>,
         own_mac: [u8; 6],
@@ -1557,6 +1600,8 @@ impl Network {
         };
         // Its advertisement back.
         there.count(*peer_index, &[frames::NDISC]);
+        there.mib.icmp_out(true, NEIGHBOUR_ADVERT, 1);
+        self.mib.icmp_in(true, NEIGHBOUR_ADVERT, 1);
         let events = {
             let mut addresses = there.addresses_at(Some(now));
             let mut events = addresses.neigh_learn(*peer_index, asker, own_mac, now);
@@ -1589,7 +1634,7 @@ impl Network {
             self.solicit(index, asker, to, now);
         }
         if asked && answer.is_some() {
-            Self::teach6(peer.as_ref(), asker, own_mac, now);
+            self.teach6(peer.as_ref(), asker, own_mac, now);
         }
     }
     /// A solicitation for `to` goes out through the veth end `index` at
@@ -1599,21 +1644,21 @@ impl Network {
     /// sent if the end has its carrier, else as `tx_dropped`
     /// ([`Self::send_out`]).
     fn solicit(&self, index: i32, asker: Option<Ipv6Addr>, to: Ipv6Addr, now: u64) {
-        if asker.is_none() {
+        let Some(asker) = asker else {
             return;
-        }
+        };
         self.send_out(index, &[frames::NDISC]);
-        let o = to.octets();
-        let group = Ipv6Addr::new(
-            0xff02,
-            0,
-            0,
-            0,
-            0,
-            1,
-            0xff00 | u16::from(o[13]),
-            u16::from_be_bytes([o[14], o[15]]),
-        );
+        let group = crate::multicast::solicited(to);
+        // ICMPv6 counts none its device drops, and the peer none to a group
+        // it is not in.
+        if self.carries(index) {
+            self.mib.icmp_out(true, NEIGHBOUR_SOLICIT, 1);
+            if let Some((there, at, _)) = self.nd_peer(index)
+                && there.in_group6(at, asker, group)
+            {
+                there.mib.icmp_in(true, NEIGHBOUR_SOLICIT, 1);
+            }
+        }
         self.noarp(index, IpAddr::V6(group), Some(now));
     }
     /// This namespace answers what came from `from` to its `to` at `now`
@@ -1639,6 +1684,7 @@ impl Network {
             port: None,
             packet: keys.packet,
             socket_hash: keys.socket_hash,
+            answer_hash: 0,
             label: keys.label,
         };
         let _ = self.reach(answer.index, to, from, &flow, now);
@@ -1798,14 +1844,16 @@ impl Network {
                 );
                 // One whose neighbour is unresolved again waits again.
                 let draw = u32::from_le_bytes(random(&*u.host));
-                if let Some(Unsent::Waits(at, hop, out)) = self.unicast_out(u.out, reach, now, draw)
-                {
-                    self.wait_for_neighbour(Unreached {
+                match self.unicast_out(u.out, reach, now, draw) {
+                    Some(Unsent::Waits(at, hop, out)) => self.wait_for_neighbour(Unreached {
                         neighbour: (out.index, hop),
                         at,
                         out,
                         ..u
-                    });
+                    }),
+                    // Its socket has gone.
+                    Some(Unsent::Refused(out)) => self.mib.icmp_unheard(out.v6, 1),
+                    None => {}
                 }
             }
         }
@@ -1951,6 +1999,8 @@ impl Network {
             there.reply(answer, from.ip(), to.ip(), keys, now);
             let icmp = frames::unreachable(v6, bytes.len(), frames::ETHERNET);
             there.count(answer.index, &[icmp]);
+            there.mib.icmp_out(v6, dest_unreach(v6), 1);
+            self.mib.icmp_in(v6, dest_unreach(v6), 1);
         }
         match receiver {
             Some(receiver) => {
@@ -1983,17 +2033,22 @@ impl Network {
     /// Whether `error` goes at the host's monotonic `now`, as the limits
     /// let it, with nothing settled before.
     fn icmp_allow(&self, error: icmp_limit::Error, now: u64, draw: u32) -> bool {
-        self.icmp_limits
+        let sent = self
+            .icmp_limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .allow(error, now / 1_000_000, draw)
+            .send(error, now / 1_000_000, draw);
+        if let Err(refused) = sent {
+            self.mib.icmp_refused(error.v6, refused);
+        }
+        sent.is_ok()
     }
     /// The datagrams of closed sockets whose neighbour has given up by the
     /// host's monotonic `now` are forgotten, and their host unreachable
     /// errors take from the namespace's limits at the times it gave up, in
     /// that order, as Linux's still go then, though no socket hears of
     /// them (`neigh_invalidate`, `icmp_send`, `icmp_global_consume`).
-    fn settle_unreached(&self, now: u64) {
+    pub(crate) fn settle_unreached(&self, now: u64) {
         self.settle_unreached_drawing(now, |u| u32::from_le_bytes(random(&*u.host)));
     }
     /// [`Self::settle_unreached`], with `draw` giving each error's random
@@ -2029,10 +2084,18 @@ impl Network {
         } else {
             usize::from(u.out.lost == 0)
         };
-        let mut first = false;
+        let (mut first, mut went) = (false, 0);
         for at in 0..errors {
             let allowed = self.icmp_allow(error, u.at, draw(u));
             first |= at == 0 && allowed;
+            went += u64::from(allowed);
+        }
+        self.mib.icmp_out(v6, error.kind, went);
+        if self.is_up() {
+            self.mib.icmp_in(v6, error.kind, went);
+            // Only a datagram's first fragment says whose it is.
+            let heard = first && u.out.lost == 0 && u.socket.strong_count() > 0;
+            self.mib.icmp_unheard(v6, went - u64::from(heard));
         }
         first
     }
@@ -2862,6 +2925,10 @@ struct Flow {
     /// carry: the socket's (`sk_txhash`), 0 for none.
     packet: bool,
     socket_hash: u32,
+    /// The hash the request a listener makes of a TCP connection has
+    /// (`tcp_conn_request`: `net_tx_rndhash`), which chooses its answer's
+    /// hop for IPv6; 0 for any other flow.
+    answer_hash: u32,
     /// The IPv6 flow label of the packet: of an ICMPv6 error's, the
     /// packet it tells of (`ip6_multipath_l3_keys`), as the datagram it
     /// sends goes ([`arrival::Sent::label`]); a lookup of a flow alone takes
@@ -2986,6 +3053,9 @@ enum Unreachable {
 struct Back {
     index: i32,
     oif: u32,
+    /// The hash of the request it answers for ([`Flow::answer_hash`]), 0
+    /// for none.
+    hash: u32,
 }
 /// What a packet out through a veth end finds ([`Network::reach`]).
 enum Reach {
@@ -3769,6 +3839,7 @@ impl InetSocket {
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
         if s.peer.is_some() && !to_peer {
+            self.network.mib.icmp_unheard(plain(to.ip()).is_ipv6(), 1);
             return;
         }
         let v4 = to.is_ipv4();
@@ -4324,8 +4395,11 @@ impl InetSocket {
                         Some(bound) => bound.port(),
                         None => u16::from_le_bytes(self.random()),
                     };
-                    let keys =
-                        crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, plain_to.port());
+                    // The socket's flow hash (`sk_set_txhash`), which its
+                    // SYN goes with, and which chooses an IPv6 hop
+                    // (`tcp_v6_connect`).
+                    s.txhash = u32::from_le_bytes(self.random()).max(1);
+                    let keys = Self::connecting(&s, plain_to);
                     let dest = self.network.route(
                         plain_to,
                         s.source(),
@@ -4924,6 +4998,7 @@ impl InetSocket {
             port: None,
             packet: false,
             socket_hash: s.txhash,
+            answer_hash: 0,
             label: 0,
         };
         // A connected socket's send takes the route it keeps, if that holds,
@@ -5199,6 +5274,8 @@ impl InetSocket {
                 self.network.output(from.ip(), now);
                 self.network
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
+                self.network.mib.icmp_out(v6, dest_unreach(v6), 1);
+                self.network.mib.icmp_in(v6, dest_unreach(v6), 1);
                 self.unreachable(Unreachable::Port, dest, bytes, crate::netdev::LOOPBACK_OIF);
                 return Ok(bytes.len());
             }
@@ -5809,15 +5886,22 @@ impl InetSocket {
             .collect();
         for mut fail in failing {
             let client = fail.client.upgrade();
-            while fail.at <= now
-                && fail.error == EHOSTUNREACH
-                && client.as_ref().is_some_and(|c| !c.hears_unreachable(&fail))
-            {
-                fail.goes_on();
-            }
             let Some(stream) = fail.waiting() else {
                 continue;
             };
+            while fail.at <= now && fail.error == EHOSTUNREACH {
+                let v6 = plain(fail.from).is_ipv6();
+                let (mib, waited) = (&self.network.mib, fail.waited());
+                mib.icmp_out(v6, dest_unreach(v6), waited);
+                mib.icmp_in(v6, dest_unreach(v6), waited);
+                if client.as_ref().is_none_or(|c| c.hears_unreachable(&fail)) {
+                    // The first ends the connection, which the others then
+                    // do not find.
+                    mib.icmp_unheard(v6, waited.saturating_sub(1));
+                    break;
+                }
+                fail.goes_on();
+            }
             if fail.at <= now {
                 self.gives_up(&stream, fail.error);
                 continue;
@@ -6502,6 +6586,14 @@ impl InetSocket {
         }
         s.names
     }
+    /// What chooses the hop of a connection to `to` of the socket whose
+    /// state is `s`: its ports and its flow hash.
+    fn connecting(s: &State, to: SocketAddr) -> crate::multipath::Flow {
+        crate::multipath::Flow {
+            socket_hash: s.txhash,
+            ..crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port())
+        }
+    }
     /// A connection to `to` on the guest's loopback, when a guest socket
     /// listens there: in its listener's queue, or, when that is full, to be
     /// tried again ([`InetSocket::retry_syns`]).
@@ -6564,7 +6656,7 @@ impl InetSocket {
         // `ip_route_connect` looks an IPv4 route up again from the source
         // its first lookup gave, which may take another hop of a
         // multipath one.
-        let keys = crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port());
+        let keys = Self::connecting(s, to);
         let index = match self.network.route(
             to,
             Some(from.ip()),
@@ -6589,7 +6681,8 @@ impl InetSocket {
             bound: options.device,
             port: Some(to.port()),
             packet: false,
-            socket_hash: 0,
+            socket_hash: s.txhash,
+            answer_hash: u32::from_le_bytes(self.random()).max(1),
             label: 0,
         };
         let failing = match self
@@ -6599,7 +6692,10 @@ impl InetSocket {
             Reach::Answered(there, answer) => {
                 // Its SYN-ACK, or its reset, comes back.
                 // `inet_csk_route_req`, `ip_send_unicast_reply`: its ports.
-                let keys = crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port());
+                let keys = crate::multipath::Flow {
+                    socket_hash: answer.hash,
+                    ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
+                };
                 there.reply(&answer, from.ip(), to.ip(), keys, self.now());
                 let joined = self.join(&there, s, (bound, from), to, options, Some(index));
                 if joined.is_none() {
@@ -6685,9 +6781,6 @@ impl InetSocket {
             self.give_back(s, bound);
             return None;
         };
-        // `tcp_v4_connect` and `tcp_v6_connect` give the socket its flow
-        // hash (`sk_set_txhash`), which its SYN goes with.
-        s.txhash = u32::from_le_bytes(self.random()).max(1);
         s.names = None;
         let filtered = s.filtering.filter.is_some();
         let names = self.names(s, &listener, filtered);
@@ -6801,7 +6894,7 @@ impl InetSocket {
         to: SocketAddr,
         options: &Options,
     ) -> Result<SocketAddr, Errno> {
-        let keys = crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port());
+        let keys = Self::connecting(s, to);
         let source = self
             .network
             .source_through(to, options.device, keys, self.now());
@@ -10037,6 +10130,7 @@ mod tests {
                     port: None,
                     packet: false,
                     socket_hash: 0,
+                    answer_hash: 0,
                     label: 0,
                 },
                 sent: arrival::Sent::new(from, to, 0, None, 0, 0, (0, 0)),

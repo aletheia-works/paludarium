@@ -161,7 +161,11 @@ impl File {
             Self::Protocols => protocols(source, now),
             Self::Snmp => snmp(network, now),
             Self::Snmp6 => match network {
-                Some(network) => crate::snmp::snmp6(&network.mib),
+                Some(network) => {
+                    // First, the errors that are due, which count.
+                    network.settle_unreached(now.unwrap_or(0));
+                    crate::snmp::snmp6(&network.mib)
+                }
                 None => crate::snmp::snmp6(&crate::snmp::Mib::default()),
             },
             Self::Ipv6Route => ipv6_route(network, now),
@@ -176,8 +180,10 @@ fn snmp(network: Option<&Network>, now: Option<u64>) -> String {
     let Some(network) = network else {
         return crate::snmp::snmp(&crate::snmp::Mib::default(), false, 64, 0);
     };
-    // First, as it runs the connections' timers that are due, which count.
+    // First, as it runs the connections' timers that are due, which count,
+    // as do the ICMP errors that are.
     let established = network.established(now) as u64;
+    network.settle_unreached(now.unwrap_or(0));
     let forwarding = network.devices().all4.forwarding != 0;
     let default_ttl = network.addresses().default_ttl4;
     crate::snmp::snmp(&network.mib, forwarding, default_ttl, established)
@@ -1165,6 +1171,44 @@ mod tests {
         assert_eq!(lines[76], "Udp6IgnoredMulti                \t1");
         assert_eq!(lines[78], "UdpLite6InDatagrams             \t0");
         assert_eq!(lines[85], "UdpLite6MemErrors               \t0");
+    }
+
+    #[test]
+    fn snmp_shows_icmp_s_types_by_number_as_they_count() {
+        let counted = || {
+            let network = Network::isolated(crate::users::first());
+            // 17 types of ICMP that came and one that went: 16 to a line.
+            for kind in 0..17 {
+                network.mib.icmp_in(false, kind, u64::from(kind) + 1);
+            }
+            network.mib.icmp_out(false, 3, 5);
+            network.mib.icmp_out(true, 143, 2);
+            network.mib.icmp_in(true, 200, 1);
+            network
+        };
+        let (snmp, snmp6) = (text(File::Snmp, counted()), text(File::Snmp6, counted()));
+        let icmp: Vec<&str> = snmp.lines().filter(|l| l.starts_with("Icmp")).collect();
+        let names = |kinds: core::ops::Range<u8>| {
+            let names: Vec<String> = kinds.map(|k| format!(" InType{k}")).collect();
+            names.concat()
+        };
+        // Destination unreachable is 3, and an echo's answer 0.
+        assert_eq!(
+            icmp[1],
+            "Icmp: 153 0 0 4 12 13 5 6 9 1 14 15 0 0 5 0 0 0 5 0 0 0 0 0 0 0 0 0 0"
+        );
+        assert_eq!(icmp[2], format!("IcmpMsg:{}", names(0..16)));
+        assert_eq!(icmp[3], "IcmpMsg: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16");
+        assert_eq!(icmp[4], "IcmpMsg: InType16 OutType3");
+        assert_eq!(icmp[5], "IcmpMsg: 17 5");
+        assert_eq!(icmp.len(), 6);
+        let lines: Vec<&str> = snmp6.lines().collect();
+        assert_eq!(lines[33], "Icmp6InMsgs                     \t1");
+        assert_eq!(lines[35], "Icmp6OutMsgs                    \t2");
+        assert_eq!(lines[68], "Icmp6OutMLDv2Reports            \t2");
+        assert_eq!(lines[69], "Icmp6InType200                  \t1");
+        assert_eq!(lines[70], "Icmp6OutType143                 \t2");
+        assert_eq!(lines[71], "Udp6InDatagrams                 \t0");
     }
 
     #[test]

@@ -1177,15 +1177,12 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     Outcome::Return(result.unwrap_or_else(Errno::to_syscall_return))
 }
 
-/// `socketpair(family, type, protocol, sv)`, as Linux 7.0's
-/// `__sys_socketpair`, which the CI runners have: the type's flags are
-/// checked (EINVAL), both descriptors taken (EMFILE) and their numbers
-/// stored in `sv` one at a time (EFAULT, the first perhaps stored), all
-/// before the sockets are made. So a family, protocol or type with no
-/// sockets is refused only after that, a family with no socket pairs is
-/// EOPNOTSUPP, and `sv` keeps the numbers of a pair that was not made.
-/// Linux master (65734bbe4a9f, in 7.4) stores the numbers only once both
-/// sockets are made; this follows 7.0 until the runners' kernel has that.
+/// `socketpair(family, type, protocol, sv)`, as Linux master's
+/// `__sys_socketpair` (since 65734bbe4a9f): the type's flags are checked
+/// (EINVAL), both descriptors taken (EMFILE), the sockets made, and only
+/// then their numbers stored in `sv`, one at a time (EFAULT, the first
+/// perhaps stored). So a family, protocol or type with no sockets, or a
+/// family with no socket pairs (EOPNOTSUPP), leaves `sv` as it was.
 fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let kind = a[1] as u32;
     if kind & !(NONBLOCK | CLOEXEC | 0xf) != 0 {
@@ -1197,7 +1194,16 @@ fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         .files
         .reserve(limit)
         .inspect_err(|_| c.files.unreserve(one))?;
-    match pair_ends(c, a, [one, two], kind) {
+    let ends = pair_ends(c, a, kind).and_then(|ends| {
+        for (i, n) in (0u64..).zip([one, two]) {
+            let at = a[3].checked_add(4 * i).ok_or(Errno::EFAULT)?;
+            c.mem
+                .write(GuestAddr(at), &n.to_le_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        Ok(ends)
+    });
+    match ends {
         Ok(ends) => {
             for (n, end) in [one, two].into_iter().zip(ends) {
                 let end = crate::files::Descriptor::unnamed(end, kind & CLOEXEC != 0);
@@ -1212,22 +1218,11 @@ fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         }
     }
 }
-/// [`socket_pair`]'s numbers stored, then its sockets: AF_UNIX's as
+/// [`socket_pair`]'s sockets: AF_UNIX's as
 /// `unix_create` takes its protocol (0 or `PF_UNIX`) and type (`SOCK_RAW` a
 /// datagram socket), another family's made as `socket` makes them and then
 /// refused.
-fn pair_ends(
-    c: &Context<'_>,
-    a: [u64; 6],
-    fds: [u32; 2],
-    kind: u32,
-) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
-    for (i, n) in (0u64..).zip(fds) {
-        let at = a[3].checked_add(4 * i).ok_or(Errno::EFAULT)?;
-        c.mem
-            .write(GuestAddr(at), &n.to_le_bytes())
-            .map_err(|_| Errno::EFAULT)?;
-    }
+fn pair_ends(c: &Context<'_>, a: [u64; 6], kind: u32) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
     match a[0] {
         1 => {
             if a[2] as u32 > 1 {

@@ -100,7 +100,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 資格情報 | `getuid`、`geteuid`、`getgid`、`getegid`、`getresuid`／`getresgid`、`setuid`／`setgid`、`setreuid`／`setregid`、`setresuid`／`setresgid`、`setfsuid`／`setfsgid`、`getgroups`／`setgroups`、`capget`／`capset` |
 | シグナル | `rt_sigaction`、`rt_sigprocmask`、`rt_sigreturn`、`sigaltstack`、`kill`、`tkill`、`tgkill`、`getitimer`／`setitimer`、`alarm`、`rt_sigtimedwait`、`rt_sigqueueinfo`、`rt_tgsigqueueinfo`、`rt_sigpending`、`rt_sigsuspend`、`pause`、`restart_syscall` |
 | 時刻 | `clock_gettime`、`clock_getres`、`gettimeofday`、`time`、`nanosleep`、`clock_nanosleep`、`timer_create`／`timer_settime`／`timer_gettime`／`timer_getoverrun`／`timer_delete`、`adjtimex`、`clock_adjtime`、`settimeofday`、`clock_settime` |
-| ファイル | `open`／`openat`／`openat2`／`creat`、`read`、`write`、`readv`／`writev`、`pread64`／`pwrite64`、`preadv`／`pwritev`、`preadv2`／`pwritev2`、`copy_file_range`、`sendfile`、`splice`、`tee`、`vmsplice`、`setxattr`／`lsetxattr`／`fsetxattr`、`getxattr`／`lgetxattr`／`fgetxattr`、`listxattr`／`llistxattr`／`flistxattr`、`removexattr`／`lremovexattr`／`fremovexattr`、`setxattrat`、`getxattrat`、`listxattrat`、`removexattrat`、`file_getattr`、`file_setattr`、`close`、`close_range`、`lseek`、`stat`／`fstat`／`lstat`／`newfstatat`、`statx`、`name_to_handle_at`、`open_by_handle_at`、`getdents`／`getdents64`、`mkdir`／`mkdirat`、`mknod`／`mknodat`、`rmdir`、`unlink`／`unlinkat`、`rename`／`renameat`／`renameat2`、`link`／`linkat`、`symlink`／`symlinkat`、`readlink`／`readlinkat`、`truncate`／`ftruncate`、`fallocate`、`memfd_create`、`memfd_secret`、`flock`、`fcntl`、`dup`／`dup2`／`dup3`、`pipe`／`pipe2`、`chdir`／`fchdir`、`getcwd`、`chroot`、`mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fsopen`、`fsconfig`、`fsmount`、`fspick`、`mount_setattr`、`open_tree_attr`、`statmount`、`listmount`、`umask`、`chmod`／`fchmod`／`fchmodat`／`fchmodat2`、`chown`／`fchown`／`lchown`／`fchownat`、`utimensat`、`utime`／`utimes`／`futimesat`、`fsync`／`fdatasync`、`sync_file_range`、`sync`、`syncfs`、`fadvise64`、`readahead`、`access`／`faccessat`／`faccessat2`、`statfs`／`fstatfs`、`ustat` |
+| ファイル | `open`／`openat`／`openat2`／`creat`、`read`、`write`、`readv`／`writev`、`pread64`／`pwrite64`、`preadv`／`pwritev`、`preadv2`／`pwritev2`、`copy_file_range`、`sendfile`、`splice`、`tee`、`vmsplice`、`setxattr`／`lsetxattr`／`fsetxattr`、`getxattr`／`lgetxattr`／`fgetxattr`、`listxattr`／`llistxattr`／`flistxattr`、`removexattr`／`lremovexattr`／`fremovexattr`、`setxattrat`、`getxattrat`、`listxattrat`、`removexattrat`、`file_getattr`、`file_setattr`、`close`、`close_range`、`lseek`、`stat`／`fstat`／`lstat`／`newfstatat`、`statx`、`name_to_handle_at`、`open_by_handle_at`、`getdents`／`getdents64`、`mkdir`／`mkdirat`、`mknod`／`mknodat`、`rmdir`、`unlink`／`unlinkat`、`rename`／`renameat`／`renameat2`、`link`／`linkat`、`symlink`／`symlinkat`、`readlink`／`readlinkat`、`truncate`／`ftruncate`、`fallocate`、`memfd_create`、`memfd_secret`、`flock`、`fcntl`、`dup`／`dup2`／`dup3`、`pipe`／`pipe2`、`chdir`／`fchdir`、`getcwd`、`chroot`、`mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fsopen`、`fsconfig`、`fsmount`、`fspick`、`mount_setattr`、`open_tree_attr`、`statmount`、`listmount`、`listns`、`umask`、`chmod`／`fchmod`／`fchmodat`／`fchmodat2`、`chown`／`fchown`／`lchown`／`fchownat`、`utimensat`、`utime`／`utimes`／`futimesat`、`fsync`／`fdatasync`、`sync_file_range`、`sync`、`syncfs`、`fadvise64`、`readahead`、`access`／`faccessat`／`faccessat2`、`statfs`／`fstatfs`、`ustat` |
 | Landlock | `landlock_create_ruleset`、`landlock_add_rule`、`landlock_restrict_self` |
 | セキュリティモジュール | `lsm_list_modules`、`lsm_get_self_attr`、`lsm_set_self_attr` |
 | プローブ | `uprobe`、`uretprobe` |
@@ -435,7 +435,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   06074fbbf092）と同じく、`CLOSE_RANGE_EXCEPT` は代わりに範囲の外のディスクリプタを扱い、
   `CLOSE_RANGE_CLOEXEC_ONLY` は close-on-exec のものだけを閉じます。後者を
   `CLOSE_RANGE_CLOEXEC` と一緒に渡すと `EINVAL` です。未知のフラグや `last` より
-  大きい `first` は `EINVAL` です。
+  大きい `first` は `EINVAL` です。ファイルは Linux と同じく、番号の大きいディスクリプタから
+  順に閉じます。表を使う最後のタスクが終わるときと、`execve` が close-on-exec のものを
+  閉じるときも同じです。
 
 - どのシステムコールも、引数を Linux が宣言している C の型の幅で読みます。Linux の
   システムコールの入口が、呼び出しの前にレジスタをその型にキャストするのと同じです。
@@ -767,11 +769,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   送ったものがその名前を返します。ペアのストリームとパケットのソケットは、もう接続
   しません（その名前で待ち受けがあれば `EISCONN`）。データグラムのソケットは、ほかの
   データグラムのソケットと同じく、別のソケットや `AF_UNSPEC` へ接続し直し、上と同じく
-  もう一方の端との接続を切ります。Linux 7.0 の `__sys_socketpair` と同じく、ソケットを作る前に、
-  種類のフラグを確かめ（`EINVAL`）、2 つのディスクリプタを取り（`EMFILE`）、その番号を
+  もう一方の端との接続を切ります。Linux の master の `__sys_socketpair` と同じく、種類のフラグを
+  確かめ（`EINVAL`）、2 つのディスクリプタを取り（`EMFILE`）、ソケットを作ってから、その番号を
   1 つずつ書きます（`EFAULT`。1 つ目は書かれていることがあります）。なので、ソケットの
-  ないファミリーやプロトコル、種類はそのあとで断られ、配列には番号が残ります（Linux master
-  とは違います。[制限](./limitations)）。プロトコルは 0 か `PF_UNIX` です。
+  ないファミリーやプロトコル、種類では、配列は元のままです。プロトコルは 0 か `PF_UNIX` です。
 
 - `recvmsg` と `recvfrom` は、Linux の AF_UNIX のソケットと同じくフラグを扱います。
   `MSG_PEEK` はデータを残し、受け渡すディスクリプタの写しを渡します。`MSG_WAITALL` は、
@@ -1580,8 +1581,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   プロセスを登録し（ほかのプロセスが登録している間は `EBUSY`。通知なしで呼ぶと、自分の
   登録だけを外します）、受信者が待っていないときに空のキューへメッセージが来たことを 1 回
   知らせます。`SIGEV_SIGNAL` は、`si_code` が `SI_MESGQ` で、送ったプロセスとその実
-  ユーザー ID、`sigev_value` を持つシグナルを送ります（シグナル 0 なら何も送りません。
-  登録したあとに `execve` したプロセスにも送りません）。`SIGEV_NONE` は登録を終える
+  ユーザー ID、`sigev_value` を持つシグナルを送ります（登録したあとに `execve` した
+  プロセスには送りません。シグナル 0 は、Linux の master と同じく `EINVAL` です）。`SIGEV_NONE` は登録を終える
   だけです。`SIGEV_THREAD` は `sigev_value` から 32 バイトを写し、`sigev_signo` が示す
   netlink ソケット（`EBADF`、`ENOTSOCK`、ほかのソケットなら `EINVAL`）へ、最後の
   バイトが 1（`NOTIFY_WOKENUP`）のデータグラムとして送ります。メッセージなしで登録が
@@ -1965,17 +1966,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     どの要求にも一致します。`_USERDATA` があれば `user_data` も一致しなければなりません。
   - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（waitid の要求と futex の待ちでは
     `io_cancel_remove` の数の 1）を返し、なければ `ENOENT` を返してリンクを失敗させます。
-    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。waitid の
-    要求と futex の待ちは、一度の `io_try_cancel` がすべて見つけるので、それぞれまとめて 1 と数えます
-    （Linux 7.0。master の 21ddbb14f7c3 は一つずつ数えます）。順序はリングのハッシュ表のもの（`user_data` の
+    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。順序はリングのハッシュ表のもの（`user_data` の
     `hash_long`、同じバケツでは新しいものが先）です。
   - 取り消された要求は、取り消しのあとで、投入したスレッドのタスクワークとして
     `ECANCELED` で完了し、リンクを失敗させます。保っていた提供バッファーは使われます
     （`IORING_CQE_F_BUFFER`）。
   - ファイルの準備ができても、タスクワークがまだ実行されていない要求も取り消されます。
     タスクワークが実行されるまでは見つかるからです。ファイルのバイトは残ります。
-  - `IORING_OP_ASYNC_CANCEL` は、Linux 7.0 の `io_async_cancel_prep` と同じく、知らない
-    フラグ、`_FD` か `_OP` と一緒の `_ANY`、`off` か `splice_fd_in` を断ります（`EINVAL`）。
+  - `IORING_OP_ASYNC_CANCEL` は、Linux master の `io_async_cancel_prep` と同じく、知らない
+    フラグ、`_FD` か `_OP` と一緒の `_ANY`、`IORING_OP_LAST` 以降の `_OP`、`off` か `splice_fd_in` を断ります（`EINVAL`）。
     開いていない記述子は `EBADF` です。
   - `IORING_REGISTER_SYNC_CANCEL` は `struct io_uring_sync_cancel_reg` を一つ取ります。
     詰め物は 0 でなければならず、数か 0 か `ENOENT` をそのまま返します。見つけるものが
@@ -1983,9 +1982,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - 要求が完了する前に、投入したスレッドやリングがなくなることがあります。Linux の
   `io_uring_cancel_generic`、`tw.c`、`io_ring_ctx_wait_and_kill` と同じく扱います。
-  - 終わるスレッドは、ひとりでもプロセス全体の終了（`exit_group` か致命的なシグナル）でも、
-    投入した要求のうち、記述子で取ったリングを待つもの
-    （`REQ_F_INFLIGHT`、Linux 7.0 の `io_uring_files_cancel`）を取り消します。リングの
+  - プロセス全体の終了（`exit_group`、致命的なシグナル、最後のスレッドの `exit`）で終わる
+    スレッドは、Linux master の `io_uring_files_cancel` と同じく、投入した要求のうちファイル、子、
+    futex を待つものと、drain で止められているものをすべて取り消します。どれもスレッドがいなくなる
+    前に `ECANCELED` で完了します。タイムアウトは残り、時間が来れば切れます。
+  - ひとりで終わるスレッドと、ほかのスレッドの `execve` が終わらせるスレッドは、追跡される要求
+    （`REQ_F_INFLIGHT`）を含むリンクだけを取り消します。記述子で取ったリングを待つものと、
+    プライベートなワードの futex の待ち（リンクのどこにあっても）です。リングの
     ポーリングは、1 回のものも multishot のものも、スレッドがいなくなる前に `ECANCELED` で
     `IORING_CQE_F_MORE` なしに完了します。ほかの要求は待ち続けます。ファイルの準備ができると、Linux の
     `io_fallback_tw` がいなくなったスレッドのタスクワークを実行するとおりに `ECANCELED` で
@@ -1996,12 +1999,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     スレッドを待ち、ほかの呼び出しは待ちません（Linux でも `uring_lock` を待つのはワーカーだけ
     です）。先にリングが閉じると、要求が持つファイルごと捨てます。Linux は取り消しとして実行
     しますが、その違いは誰にも見えません。
-  - `execve` は、`io_uring_cancel_generic` のループと同じく古いイメージのメモリの上で、
-    そのスレッドが投入してファイルを待っている要求を、ファイルの準備ができたものも含めて
-    すべて取り消します（`io_uring_task_cancel`）。先にそのスレッドが投入する
+  - `execve` は、古いイメージのメモリの上で、そのスレッドが投入してファイルを待っている要求を、
+    ファイルの準備ができたものも、タイムアウトも含めてすべて取り消します
+    （`io_uring_task_cancel`）。どれも新しいプログラムが動く前に `ECANCELED` で完了します。
+  - これらの取り消しは `io_uring_cancel_generic` と同じく繰り返します。先にそのスレッドが投入する
     `IORING_SETUP_DEFER_TASKRUN` のリングのタスクワークが実行されるので、そこでファイルの
-    準備ができた要求は続きます。そのあと要求が取り消され、スレッドとリングのタスクワークが
-    実行されるので、どれも新しいプログラムが動く前に `ECANCELED` で完了します。
+    準備ができた要求は続きます。そのあと要求が取り消され、スレッドのタスクワークが実行され、
+    取り消すものがなくなるまで続きます。そのあいだに始まったリンクの次の要求も取り消されます。
   - 最後の記述子とマッピングが閉じたリングは、待っている要求とそれが持つファイルを手放します。
     Linux master が `close` から戻る前にそうするのと同じで、そのような要求だけが読み手だった
     パイプは、それ以上書き込みを受け付けません（`EPIPE`）。リングに残ったタスクワークも
@@ -2091,9 +2095,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   要求がそこに書いても変わりません。ファイルを作ったり切り詰めたりしない open は、Linux の最初の
   試み（`O_NONBLOCK`）と同じく待たないので、FIFO は読み取り用ならすぐに開きます。open は登録した
   スロットに入れることもでき（`file_index`、`IORING_FILE_INDEX_ALLOC`）、close はそれを空にします。
-  リングは close できません（`EBADF`）。Linux と同じく、失敗した呼び出しがリンクを失敗させるのは、
-  open、close、`IORING_OP_FADVISE` と、記述子が開いていない場合だけです。`IORING_OP_FSYNC` も
-  失敗させません。
+  リングは close できません（`EBADF`）。Linux master の `io_issue_sqe` でエラーになったどの要求とも
+  同じく、失敗した呼び出しはリンクを失敗させます。
 
 - `IORING_OP_SPLICE` と `_TEE` は `splice` と `tee` と同じくバイトを移すか写します。オフセットは
   エントリーにあり（-1 ならファイルの位置）、`SPLICE_F_FD_IN_FIXED` では入力が登録したファイルです。
@@ -2208,7 +2211,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - 通知はタスクワークとして入ります。送信が終わっていれば、リンクの残りが続く前に入り、送る前に
     失敗したものでは、そのあとに入ります（`io_send_zc_cleanup`）。
 
-- futex の要求は Linux 7.0 のもの（`io_uring/futex.c`）です。
+- futex の要求は Linux master のもの（`io_uring/futex.c`）です。
   - `IORING_OP_FUTEX_WAIT` と `_FUTEX_WAKE` は、ワードを `addr`、値（起こすものでは数）を
     `addr2`、マスクを `addr3`、futex2 のフラグを `fd` で受け取ります。`len`、`futex_flags`、
     `buf_index`、`file_index` は 0 で、フラグ、値、マスクは futex2 の呼び出しが受け取るものです
@@ -2219,23 +2222,23 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - ビットのない待ちは `EINVAL` です。そのあと待ちは futex2 の `futex_wait` や `futex_waitv` と
     同じくキューに入り、それらが失敗するもの（値が違えば `EAGAIN`）でリンクごと失敗します。
     そうでなければ、リングかどの呼び出しかの起床がそれを取るまで待ちます。そのあと、送った
-    スレッドのタスクワークとして、0 で完了します。ベクタは最初の起床が取ったワードの番号で完了し、
+    スレッドのタスクワークとして、0 で完了します。ベクタは最後に起床が取ったワードの番号で完了し、
     ほかのワードはそのときキューを離れます。すでに起こされたベクタのほかのワードを見つけた起床は、
-    そのワードを数え、そのときまでキューに残します。
+    そのワードを数え、キューから取ります。
   - 起床は futex2 の `futex_wake` と同じく起こし、数が 0 なら何も起こしません。
   - `IORING_OP_ASYNC_CANCEL` は、ファイルを待つ要求のあと、タイムアウトの前に待ちを探します。
-    起床がすでに取ったものは探しません。取り消した待ちは `ECANCELED` で完了しますが、リンクは
-    失敗させないので、リンクは続き、`IOSQE_CQE_SKIP_SUCCESS` があれば完了は入りません。
-    スレッドの `execve` や終了も、スレッドだけでもプロセスごとでも、その待ちを同じく取り消します。
+    起床がすでに取ったものは探しません。取り消した待ちは `ECANCELED` で完了し、リンクを
+    失敗させます。スレッドの `execve` とプロセス全体の終了も、その待ちを同じく取り消します。
+    スレッドだけの終了が取り消すのは、プライベートなワードの待ちと、それを含むベクタだけです。
 
-- `IORING_OP_WAITID` は Linux 7.0 のもの（`io_uring/waitid.c`）です。
+- `IORING_OP_WAITID` は Linux master のもの（`io_uring/waitid.c`）です。
   - `waitid` の `idtype` を `len`、ID を `fd`、オプションを `file_index`、siginfo を `addr2` で
     受け取り、rusage は取りません。`addr`、`buf_index`、`addr3`、`waitid_flags` は 0 です
     （`EINVAL`）。
   - 実行するとき、オプション、ID の種類、ID、pidfd を `waitid` と同じく調べ、だめなら siginfo を
     書かずに失敗します。そのあと呼び出しと同じく一度見ます。イベントがあれば、子の PID ではなく 0 で
-    完了します。`ECHILD` なら、リンクごと失敗します。`WNOHANG` か非ブロッキングの pidfd で
-    イベントがなければ 0 で完了します（呼び出しはその pidfd では `EAGAIN` を返します）。
+    完了します。`ECHILD` なら、リンクごと失敗します。イベントがなければ、`WNOHANG` では 0 で
+    完了し、非ブロッキングの pidfd では `EAGAIN` で失敗します。
   - どの場合も、呼び出しと同じく siginfo を書きます。`SIGCHLD` と子のイベントか、なければ 0 です。
     siginfo がフォールトすれば `EFAULT` で、子は回収されたままです。
   - そうでなければ待ちます。プロセスの子が変わると、送ったスレッドのタスクワークとしてもう一度
@@ -2244,8 +2247,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     もう一度見るタスクワークがすでにあるものは取り消しません。そのタスクワークは、また待つかわりに
     これを失敗させます。取り消した要求は子のない siginfo を書き、`ECANCELED` で完了して
     リンクを失敗させます。
-  - スレッドの `execve` も、その要求を同じく取り消します。スレッドの終了は、ひとりでもプロセス全体でも
-    待たせたままにします。Linux 7.0 はこれを実行中の要求として数えないからです。
+  - スレッドの `execve` とプロセス全体の終了も、その要求を同じく取り消します。スレッドだけの終了は
+    待たせたままにします。
 
 - `IORING_OP_URING_CMD` と `_URING_CMD128` は、Linux 7.0 の `io_uring_cmd` と
   `io_uring_cmd_sock` と同じく、ソケットのコマンドを実行します（[制限](./limitations)を
@@ -2880,7 +2883,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディレクトリの上にバインドできます。マウントの場所より下のパスはそのディレクトリより下の
   カーネルのパスなので、カーネルがそこに生成するものを見せます。マウントのルートでの `..`
   はマウントを出ます。そこを作業ディレクトリにすると、作業ディレクトリはマウントの場所で、
-  `getcwd` はそれを返します（ない名前は `chdir` でも `ENOENT`）。生成されるディレクトリより
+  `getcwd` はそれを返します（ない名前は `chdir` でも `ENOENT`）。`mount` で作った proc ファイル
+  システムでは、ほかの場所に置いたものでも、名前空間や `pivot_root` 後のルートの `/proc` でも、
+  中のファイルとディレクトリにコンテナーの実行環境と同じマウントができます。`/dev/null` を
+  ファイルに重ねると、`self` や `thread-self` を通しても隠れます。自分自身にバインドして
+  読み取り専用で再マウントすると、書き込みはすべて `EROFS` です（`open`、`access`、`truncate`、
+  属性の変更。`statfs` にも表れます）。ファイルの上のディレクトリと、ディレクトリの上のファイルは
+  `ENOTDIR`、ない名前は `ENOENT` です。プロセスやスレッドの `fd`、`fdinfo`、
+  `map_files`、`net` の中の名前には、どの `/proc` のマウントから見ても、何もマウントできません
+  （載せるものを確かめたあとで `ENOENT`）。Linux の名前引きがそこの項目を残さないからです
+  （`proc_splice_unmountable`）。生成されるディレクトリより
   下のマウントは表にないので、ロックされたもの（`has_locked_children`）はなく、`MS_REC`
   で付いてくるものもありません。
 
@@ -3124,7 +3136,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   持つもののうち、ID が次に大きいものと次に小さいもの（なければ `ENOENT`）を開き、同じ
   情報を返します。これを使えるのは、最初の PID 名前空間にいて、それに対する
   `CAP_SYS_ADMIN` を持つ呼び出し元だけです（`EPERM`）。ほかの種類の名前空間には、
-  どれも `EINVAL` です。
+  どれも `EINVAL` です。`NS_GET_ID` は、どの種類の名前空間でもその ID を返します。ID は、
+  最初の名前空間の 1〜8 のあと、全種類で 1 つの番号を順に使います。
+
+- `listns` は、いまある名前空間の ID を順に返します。`struct ns_id_req` の ID より後の
+  もので、求めた種類（0 ならすべて）のものです。ユーザー名前空間の ID か
+  `LISTNS_CURRENT_USER` を渡すと、それが所有するものだけです（その ID のものがなければ
+  `EINVAL`）。渡した ID より後に何もなければ `ENOENT` です。最初の PID 名前空間にいて、
+  それに対する `CAP_SYS_ADMIN` を持つ呼び出し元のほかには、自分がいる名前空間だけを
+  見せます。Linux master と同じです（8d76afe84fa2）。フラグと予備の欄は `EINVAL`、知らない
+  種類は `EOPNOTSUPP`、100 万個を超える数は `EOVERFLOW` です。
 
 - `umount2` は、ターゲットを探す前にフラグを確かめます（`EINVAL`）。最後のリンクは
   `UMOUNT_NOFOLLOW` がなければたどり、パスの始まりの上のマウントにも入ります
@@ -3723,7 +3744,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     送り元、宛先、フローラベル、プロトコル（0 と 2）、アドレスとプロトコルとポート（1）、
     `fib_multipath_hash_fields` が挙げるフィールド（3）で、`RTM_GETROUTE` が求めるフローも
     同じです。ソケットのパケットは、結び付いたアドレス（なければ `::`）
-    で、フローラベルなしでハッシュします。何にもバインドしていないソケットの送り元は、
+    で、フローラベルなしでハッシュします。ただしポリシー 0 では、Linux master と同じく、TCP の
+    接続はソケットの乱数のハッシュで、リスナーの答えはその要求の乱数のハッシュで選びます
+    （`ip6_ecmp_set_mp_hash`）。だれも待ち受けていないポートからのリセットにはそれがなく、フローの
+    とおりにハッシュします。何にもバインドしていないソケットの送り元は、
     そうして選んだホップのものです（`ip6_dst_lookup_tail`）。ICMPv6 の port unreachable
     は、それが知らせるデータグラムで経路を引き当て（`icmp6_send`）、IPv4 のものと同じく
     ハッシュします。ポリシー 1 では connect されたソケットのフローのハッシュで、ポリシー 3
@@ -5512,7 +5536,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
     プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
   - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
-    示し、そのうち UDP のもの（`Udp` と `Udp6`）と TCP のもの（`Tcp`）を数えます。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
+    示し、そのうち UDP のもの（`Udp` と `Udp6`）、TCP のもの（`Tcp`）、ICMP のもの（`Icmp`、`IcmpMsg`、`Icmp6`）を
+    数えます。ICMP では、ここで作るメッセージを、出ていく側（`OutMsgs` と種類ごと）と届く側（`InMsgs`）で数えます。
+    port unreachable と host unreachable、近隣探索の要請とその答え、ルーター要請、MLD のレポートです。届いても
+    どのソケットにも伝わらなかったエラー（`InErrors`）と、制限が止めたエラーも数えます。名前空間の制限は
+    `OutRateLimitGlobal`（ICMPv6 のものも）、アドレスの制限は `OutRateLimitHost` です。UDP では、送ったデータグラム（`OutDatagrams`）、のぞき見
     ではなく読んだもの（`InDatagrams`）、どのソケットも持たないポートに送られたもの（`NoPorts`）、いっぱいの
     受信バッファー（`RcvbufErrors` と `InErrors`）、ソケットのフィルター、
     データの終わりまで書けないバッファへの読み出し（どちらも `InErrors`）で捨てられたもの、
@@ -6498,13 +6526,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   予約フィールド（クラスごとの "... uses reserved fields"）、`BPF_LD_IMM64` の後半、そして
   命令のあいだの辺です。どの命令にも届き（"unreachable insn %d"）、`BPF_LD_IMM64` の
   途中へのジャンプがないことを確かめます。そのあと、最初の命令からのすべての道を、各レジスタの
-  中身（R1 はコンテキスト、R10 はフレームポインタ、ほかはまだ何もない）と 512 バイトの
+  中身（R1 はコンテキスト、R10 はフレームポインタ、ほかはまだ何もない）と 2048 バイト（JIT のある Linux master と同じ）の
   スタックとともにたどります。書く前に読んだレジスタ（"R%d !read_ok"、`EACCES`）、
   フレームポインタへの書き込み、即値 0 での割り算と幅を超えるシフト（`EINVAL`）、
   Linux が許すポインタの演算（スタックかコンテキストのポインタへのオフセットの足し算、
-  ポインタからポインタの引き算、32 ビットの引き算。スタックのポインタからの引き算、ほかの
-  演算子、32 ビットの足し算は `EACCES`。2^29 を超えるオフセットは `EINVAL`）、スタックへの
-  読み書き（大きさに揃っていて 512 バイトに収まること、`EACCES`）、スタックにまるごと書いて
+  ポインタからポインタの引き算、32 ビットの引き算。スタックのポインタからの引き算と
+  32 ビットの足し算は `EACCES`。2^29 を超えるオフセットは `EINVAL`。ほかの演算子は、Linux master と
+  同じく、ポインタを何もわからない数にします）、スタックへの
+  読み書き（大きさに揃っていて 2048 バイトに収まること、`EACCES`）、スタックにまるごと書いて
   まるごと読むポインタ、Linux がわかるところでのスタックからの読み込みの値（書いた 0 か、
   スピルしたスカラーをその先頭からスピル以下の幅で読んだもの。ロードがゼロ拡張か符号拡張
   します）、スカラーを通した読み込み（"R%d invalid mem access 'scalar'"、
@@ -6606,7 +6635,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スカラーの検査は同じです（"math between fp pointer and ..."）。そうしたポインタを通した
   ロードやストアは、最小のオフセットから最大のオフセットまでのどのバイトにも届きえます。
   オフセットの最大値と最小値はどちらも 0 から 2^29 の内で（"invalid unbounded variable-offset
-  read from stack R%d"、または "write to"）、どのバイトも 512 バイトに収まり（"invalid
+  read from stack R%d"、または "write to"）、どのバイトも 2048 バイトに収まり（"invalid
   variable-offset read from stack R%d var_off=%s off=%d size=%d"、`EACCES`。フレームポインタを
   越えると `EINVAL`）、オフセットのわかっているビットで揃っていなければなりません
   （"misaligned stack access off %s+%d size %d"、`EACCES`）。そうしたストアは、届きうる
@@ -6694,17 +6723,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` は置けません（7.0 と同じく "LD_ABS is not
   allowed in subprogs without BTF"、"tail_call is not allowed in subprogs without BTF"。master
   は受け入れます）。どれも、どの経路をたどるより前に `EINVAL` で断ります。呼ばれた関数は、
-  呼び出し元の R1 から R5 と、自分のフレームポインタと 512 バイトのスタックで始まります。
+  呼び出し元の R1 から R5 と、自分のフレームポインタと 2048 バイトのスタックで始まります。
   その R0 と R6 から R9 は書くまで読めず、呼び出し元の R0 から R5 は呼び出しの後は読めません。
   呼び出し元の R0 には呼ばれた関数の R0 が入ります。呼ばれた関数は、スタックへのポインタを
   返すことも（"cannot return stack pointer to the caller"）、呼び出し元のフレームに置くことも
   できません（"cannot spill pointers to stack into stack frame of the caller"、どちらも
   `EINVAL`）。呼び出し元のスタックは、そこへのポインタを通して読み書きできます。呼び出しの
-  深さは 8 フレームまでです（"the call stack of %d frames is too deep"、`E2BIG`）。再帰呼び出しも、
-  テストのマシンの 7.0 と同じくこれで断ります（master は経路をたどる前に "recursive call from
-  %s() to %s()" で断ります。テストのマシンのカーネルにこれが入ったら、ここでもそうします）。経路を
+  深さは 16 フレームまでです（"the call stack of %d frames is too deep"、`E2BIG`）。再帰呼び出しは、
+  経路をたどる前に断ります（"recursive call from () to ()"、`EINVAL`）。どちらも Linux master と
+  同じです。経路を
   たどった後、呼び出しの連なりのどれでも、各関数のスタックの深さを JIT と同じく 16 バイトに
-  切り上げた和は 512 バイトまでです（"combined stack size of %d calls is %d. Too large"、
+  切り上げた和は 2048 バイトまでです（"combined stack size of %d calls is %d. Too large"、
   `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さが出ます（Linux master と同じく
   "stack depth max %d"）。
 
@@ -7317,7 +7346,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   シグナルの `si_pid` と `si_uid` は送り主の PID と実ユーザー ID に（`tkill` と `tgkill`
   も同じです）、`PR_SET_PDEATHSIG` のシグナルでは親の PID と、終わった親のスレッドの実ユーザー ID に
   なります。このシグナルにも、終わったスレッドからシグナルを設定したスレッドへの同じ許可が要ります。
-  受け手が別のユーザーの名前空間にいるときは、`kill`・`tkill`・`tgkill`・
+  受け手が別のユーザーの名前空間にいるときは、`kill` の `si_uid` は、Linux の master と
+  同じく、送り手の ID を受け手の名前空間が見せるものです。`tkill`・`tgkill`・
   `pidfd_send_signal` の `si_uid` は、Linux の `send_signal_locked` と同じく、送り手の
   名前空間が見せる ID をその名前空間でもう一度読んだものです。そのため自分の ID が
   まだ対応していない（`uid_map` を書く前の）送り手からは、オーバーフロー ID になります。

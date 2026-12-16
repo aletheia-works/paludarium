@@ -908,6 +908,19 @@ mod tests {
         assert_eq!(host.stdout(), b"out");
         assert_eq!(host.stderr(), b"err");
         assert_eq!(r, [testing::RecordingHost::RANDOM_BYTE; 4]);
+        // Each draw its own, and the same in another run.
+        let draws = || {
+            let host = testing::RecordingHost::new();
+            host.vary_random();
+            [0; 2].map(|_: u8| {
+                let mut r = [0u8; 12];
+                host.random_bytes(&mut r).unwrap();
+                r
+            })
+        };
+        let [first, second] = draws();
+        assert_ne!(first, second);
+        assert_eq!(draws(), [first, second]);
         let mut buf = [0u8; 4];
         assert_eq!(host.read_stdin(&mut buf), Ok(0));
     }

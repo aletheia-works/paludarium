@@ -78,9 +78,9 @@ pub(crate) struct PendingSignal {
     pub child: Option<ChildSignal>,
     /// The process that sent it (`si_pid`), when that is not the receiver.
     pub sender: Option<u32>,
-    /// The kernel user ID `si_uid` names, the sender's real one as `kill`
-    /// gives it ([`crate::users::Namespace::kill_uid`]), when it is not the
-    /// receiver's.
+    /// The kernel user ID `si_uid` names, when it is not the receiver's: the
+    /// sender's real one, for all but `kill` as its namespace shows it
+    /// ([`crate::users::Namespace::sent_uid`]).
     pub sender_uid: Option<u32>,
     /// The siginfo `rt_sigqueueinfo` or `rt_tgsigqueueinfo` gave: Linux's
     /// `kernel_siginfo`, the first 48 bytes, delivered as they are.

@@ -57,7 +57,11 @@ pub(super) enum Target {
         stat: FileStat,
     },
     /// A file the kernel makes up, as under `/proc`: it holds none.
-    Generated { stat: FileStat },
+    Generated {
+        path: Vec<u8>,
+        follow: bool,
+        stat: FileStat,
+    },
 }
 impl Target {
     fn at_path(c: &Context<'_>, ptr: u64, follow: bool) -> Result<Self, Errno> {
@@ -125,7 +129,7 @@ impl Target {
         walked: Option<FileStat>,
     ) -> Result<Self, Errno> {
         if let Some((stat, ..)) = generated_stat(c, &path, follow)? {
-            return Ok(Self::Generated { stat });
+            return Ok(Self::Generated { path, follow, stat });
         }
         // A walk leaves out the last name's status when it does not need it.
         let stat = match walked {
@@ -140,7 +144,7 @@ impl Target {
             },
         };
         if super::in_proc(&path) {
-            return Ok(Self::Generated { stat });
+            return Ok(Self::Generated { path, follow, stat });
         }
         Ok(Self::Path { path, follow, stat })
     }
@@ -162,16 +166,17 @@ impl Target {
     /// `mnt_want_write` of its mount: `EROFS` on a read-only one.
     pub(super) fn want_write(&self, c: &Context<'_>) -> Result<(), Errno> {
         match self {
-            Self::Path { path, follow, .. } => {
+            Self::Path { path, follow, .. } | Self::Generated { path, follow, .. } => {
                 crate::permissions::want_write(c.files, path, *follow)
             }
             Self::File { path, .. } => crate::permissions::want_write(c.files, path, false),
-            Self::Generated { .. } => Ok(()),
         }
     }
     pub(super) fn stat(&self) -> &FileStat {
         match self {
-            Self::Path { stat, .. } | Self::File { stat, .. } | Self::Generated { stat } => stat,
+            Self::Path { stat, .. } | Self::File { stat, .. } | Self::Generated { stat, .. } => {
+                stat
+            }
         }
     }
     /// Runs `f` on the inode flags; `EOPNOTSUPP` if it keeps none.

@@ -402,6 +402,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // Their IPv6 connections take a path by a random hash each.
+            if matches!(mode, "veth-answers" | "veth-ipv6-source") {
+                host.vary_random();
+            }
             let session = paludarium_harness::with_test_jit(
                 Session::new(config, host.clone()).unwrap(),
                 &host,
@@ -630,6 +634,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         inet_diag_device => ("inet-diag-device", "inet-diag-device", root),
         inotify_calls => ("inotify-calls", "inotify"),
+        inotify_close_order => ("inotify-close-order", "inotify"),
         inotify_content => ("inotify-content", "inotify"),
         inotify_directory => ("inotify-directory", "inotify"),
         inotify_exec => ("inotify-exec", "inotify"),
@@ -1165,6 +1170,7 @@ mod linux {
         // Makes user namespaces, then becomes an unprivileged user.
         processes_proc_cgroup_ids => ("proc-cgroup-ids", "process", root),
         processes_proc_children => ("proc-children", "process"),
+        processes_proc_cover => ("proc-cover", "process", root),
         processes_proc_cpuinfo => ("proc-cpuinfo", "process"),
         // Reads links from a chroot of its own mount namespace.
         processes_proc_fd_links => ("proc-fd-links", "process", root),

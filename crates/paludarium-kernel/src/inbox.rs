@@ -47,6 +47,9 @@ pub struct SignalInbox {
     /// it, every interruptible wait ends as a signal would end it
     /// ([`WakeReceipt::interrupted`]).
     notify: AtomicBool,
+    /// Its thread began to exit, which tells whether it is the last one
+    /// ([`crate::ThreadGroup::exiting`]).
+    exits: AtomicBool,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -67,6 +70,7 @@ impl Default for SignalInbox {
             entry: Entry::default(),
             task_work: Mutex::default(),
             notify: AtomicBool::default(),
+            exits: AtomicBool::default(),
             wake,
             blocked,
         }
@@ -105,6 +109,14 @@ pub(crate) struct WakeReceipt {
     pub control: bool,
 }
 impl SignalInbox {
+    /// Its thread begins to exit.
+    pub(crate) fn begin_exit(&self) {
+        self.exits.store(true, Ordering::SeqCst);
+    }
+    /// Whether [`Self::begin_exit`] ran.
+    pub(crate) fn exits(&self) -> bool {
+        self.exits.load(Ordering::SeqCst)
+    }
     /// Its thread's part in `complete_signal`.
     pub(crate) fn tif(&self) -> &Arc<Tif> {
         &self.tif

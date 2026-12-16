@@ -230,7 +230,7 @@ fn start(
         return Err((Ok(found), armed));
     }
     let polls = &c.processes.io_uring;
-    let id = ring.hash(&armed.chain[0], &armed.polled, &armed.inbox);
+    let id = ring.hash(&armed.chain, &armed.polled, &armed.inbox);
     armed.id = id;
     armed.watch = Some(Watch {
         multi,

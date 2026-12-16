@@ -22,4 +22,7 @@ sudo mount -o loop,ro "$disk" "$mnt" || sudo mount -o loop,ro,noload "$disk" "$m
 sudo cp -r "$mnt/vm/." "$results/"
 sudo umount "$mnt"
 sudo chown -R "$(id -u)" "$results"
-test -s "$results/finished"
+if [ ! -s "$results/finished" ]; then
+  echo "The virtual machine did not get through every suite (its limit is $limit s)."
+  exit 1
+fi

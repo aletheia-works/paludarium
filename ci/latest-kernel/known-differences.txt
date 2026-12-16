@@ -9,7 +9,6 @@
 # or to a guest pass. "guest:" marks what the guest, not the emulator, has to change.
 #
 # Keep the lines sorted. docs/design/quality.md describes the job.
-diff_files close_range guest: flag 8 is CLOSE_RANGE_EXCEPT now and closes standard output; the emulator refuses it
 diff_files host_openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
 diff_files openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
 diff_processes linux::bpf_calls MAP_CREATE takes BPF_F_COMMON_ATTRS
@@ -39,11 +38,11 @@ diff_processes linux::processes_io_uring_cancel cancelling by an opcode out of r
 diff_processes linux::processes_io_uring_exit a process's requests are cancelled as it exits
 diff_processes linux::processes_io_uring_fs a failed mkdir or fsync cancels the requests linked to it
 diff_processes linux::processes_io_uring_net send and recv take IORING_RECVSEND_FIXED_BUF
-diff_processes linux::processes_ipc_sysctl a write to kernel.sem with a bad value changes none of them
 diff_processes linux::processes_link_attributes IFLA_PACING_OFFLOAD makes a link 8 bytes longer
 diff_processes linux::processes_namespaces setns by a pidfd is EINVAL for a thread that shares its fs
 diff_processes linux::processes_pid_namespaces pid_for_children names a PID namespace that has no init yet
 diff_processes linux::processes_pidfd_info PIDFD_GET_INFO has coredump_code (88 bytes); guest: it reads that as the supported mask
+diff_processes linux::processes_pidfd_namespaces pid_for_children names a PID namespace that has no init yet
 diff_processes linux::processes_proc_ksm /proc files of a task without memory give ESRCH
 diff_processes linux::processes_route_dump IFLA_PACING_OFFLOAD makes a link 8 bytes longer
 diff_processes linux::processes_signal_userns a signal into a user namespace without a map has the sender's own uid
@@ -55,6 +54,5 @@ diff_processes linux::processes_vdso_mappings the vDSO has 3 pages, and vvar has
 diff_processes linux::uring_futex a cancel of all futex waits counts both
 diff_processes linux::uring_send_zc SEND_ZC takes the notification's user_data in addr3
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl
-diff_processes linux::veth_hash_seed a write to fib_multipath_hash_seed gives another result
 diff_processes linux::veth_icmp_limit icmp_msgs_burst and icmp_msgs_per_sec are 10000 by default
 diff_processes linux::veth_ipv6_source about half of the TCP connections take the other of two equal paths than the route lookup gives

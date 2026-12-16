@@ -3246,6 +3246,9 @@ impl Lru {
 }
 
 #[cfg(test)]
+mod evictions;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

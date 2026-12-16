@@ -1233,7 +1233,7 @@ impl Network {
         flow: &Flow,
         now: Option<u64>,
     ) -> Reach {
-        let hop = self.next_hop6(index, to, &Self::flow6(flow.src, flow.keys()), now);
+        let hop = self.next_hop6(index, to, flow, now);
         let Some(lladdr) = self.neighbour6(index, Some(from), hop, now) else {
             let gives_up = self.addresses().neigh_gives_up(index, hop);
             return Reach::Unanswered(gives_up.map(|at| (at, IpAddr::V6(hop))));
@@ -1564,10 +1564,17 @@ impl Network {
     /// veth end `index` goes to at `now`: the gateway of its route through
     /// that end, the hop of a multipath route [`Self::route`] took, else
     /// `to` itself (`rt6_nexthop`).
-    fn next_hop6(&self, index: i32, to: Ipv6Addr, flow: &Flow6, now: Option<u64>) -> Ipv6Addr {
-        self.addresses_at(now)
-            .lookup6_flow(to, index.unsigned_abs(), flow)
+    fn next_hop6(&self, index: i32, to: Ipv6Addr, flow: &Flow, now: Option<u64>) -> Ipv6Addr {
+        let keys = Self::flow6(flow.src, flow.keys());
+        let index = index.unsigned_abs();
+        let addresses = self.addresses_at(now);
+        // Unless the flow names this device, its route took its hash's hop.
+        let named = if flow.oif == index { index } else { 0 };
+        addresses
+            .lookup6_flow(to, named, &keys)
             .ok()
+            .filter(|r| r.oif == index)
+            .or_else(|| addresses.lookup6_flow(to, index, &keys).ok())
             .and_then(|r| r.gateway)
             .unwrap_or(to)
     }
@@ -7710,6 +7717,9 @@ impl InetSocket {
             let retransmits = segments.as_ref().map_or(0, |of| of.retransmits);
             match kind {
                 SenderTimer::Resend => (IDIAG_TIMER_ON, retransmits, Some(at * 1000)),
+                // No probe has gone yet: this timer shows only while the
+                // window is open and nothing is in flight, where Linux sets
+                // its count of probes back to 0 (`tcp_send_probe0`).
                 SenderTimer::Probe => (IDIAG_TIMER_PROBE0, 0, Some(at * 1000)),
             }
         } else if options.keep_alive {
@@ -10286,6 +10296,72 @@ mod tests {
         drop(kept);
         assert_eq!(network.live_sockets(), (0, 0));
         assert!(network.made.lock().unwrap().is_empty());
+    }
+    /// A packet's neighbour is the gateway of the hop its route took, of
+    /// two through one device: by its hash, or with the device named, the
+    /// first.
+    #[test]
+    fn a_packet_goes_to_the_neighbour_of_the_hop_its_route_took() {
+        use crate::interface::{Ask6, Lifetimes, NO_METRICS, TABLE_MAIN, V6};
+        let ip6 = |ip: &str| ip.parse::<Ipv6Addr>().unwrap();
+        let network = Network::isolated(crate::users::first());
+        let mut end = V6::new(ip6("2001:db8::1"), 64);
+        end.index = 1000;
+        let hops = ["2001:db8::2", "2001:db8::3"].map(|via| {
+            let ask = Ask6 {
+                table: TABLE_MAIN,
+                dst: ip6("2001:db8:2::"),
+                len: 64,
+                kind: 1,
+                proto: 3,
+                metric: 0,
+                prefsrc: None,
+                oif: 0,
+                gateway: Some(ip6(via)),
+                onlink: false,
+                device: false,
+                ipv6_off: None,
+                request: 0x400,
+                metrics: Ok(NO_METRICS),
+            };
+            (ask, true, 1)
+        });
+        {
+            let mut addresses = network.addresses();
+            addresses
+                .add_v6(end, Lifetimes::FOREVER, false, true, None, 0)
+                .unwrap();
+            assert_eq!(addresses.add_multipath6(&hops).1, Ok(()));
+        }
+        let to = ip6("2001:db8:2::9");
+        let mut second = [0; 2];
+        for n in 0..100u16 {
+            let from = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n));
+            for (named, second) in [0, 1000].into_iter().zip(&mut second) {
+                let flow = Flow {
+                    src: Some(from),
+                    oif: named,
+                    proto: FLOW_UDP,
+                    sport: 7000,
+                    dport: 7000,
+                    own_port: 7000,
+                    bound: 0,
+                    port: None,
+                    packet: false,
+                    socket_hash: 0,
+                    answer_hash: 0,
+                    label: 0,
+                };
+                let (route, _) = network
+                    .route6(to, flow.src, (named, false), flow.keys(), None)
+                    .unwrap();
+                let hop = network.next_hop6(1000, to, &flow, None);
+                assert_eq!(route.gateway, Some(hop));
+                *second += u32::from(hop == ip6("2001:db8::3"));
+            }
+        }
+        assert!(second[0] > 20 && second[0] < 80, "{second:?}");
+        assert_eq!(second[1], 0);
     }
     #[test]
     fn a_closed_socket_s_host_unreachable_takes_credits_when_its_neighbour_gave_up() {

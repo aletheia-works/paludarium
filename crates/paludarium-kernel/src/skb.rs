@@ -1,5 +1,6 @@
-//! The sizes of x86-64 Linux 7.0's socket buffers (`struct sk_buff`), which
-//! the buffers' accounting here counts as Linux's `skb->truesize` does.
+//! The sizes of x86-64 Linux's socket buffers (`struct sk_buff`), which the
+//! buffers' accounting here counts as Linux's `skb->truesize` does. Master's
+//! are 7.0's: what it changed in the structure stays in its cache lines.
 
 /// A page.
 pub(crate) const PAGE: usize = 4096;

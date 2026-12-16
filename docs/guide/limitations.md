@@ -2147,9 +2147,10 @@ still follow 7.0 and are moving to master
   and UDP and its neighbours, but no proxy entry (`EOPNOTSUPP`). An IPv6
   gateway's neighbour state does not steer a lookup, as Linux's
   `rt6_check_neigh` does among routes of one metric. Of an IPv6 multipath
-  route's hops through the device asked for, the flow's hash picks one, as
-  Linux 7.0 does; Linux master takes the hop the lookup found
-  (`have_oif_match` in `ip6_pol_route`). Under
+  route's hops through the device asked for, the first is taken, as Linux
+  master does (d25e7e9d8a6c), where 7.0 takes the one of the flow's hash;
+  the nightly comparison with [the latest kernel](../design/quality#the-latest-kernel)
+  has a case of it. Under
   `fib_multipath_hash_policy` 0 an IPv6 connection takes a multipath
   route's hop by a random hash of its own, and its answers by one of
   theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
@@ -2346,10 +2347,11 @@ still follow 7.0 and are moving to master
   the base one, where Linux's is random from half to one and a half times
   it; an entry's size and the queue's length in packets of x86-64's
   `struct neighbour` and `SKB_TRUESIZE`. A table counts the namespace's
-  neighbours, with statistics of 0 and the hash key and mask of a new
-  table, where Linux's count every namespace's; in WebAssembly, the times
-  since its flush and new key are since the emulator began, not the
-  machine's boot. Its own parameters' references are 1.
+  neighbours, as Linux master's does, where 7.0's counts every namespace's
+  (cda2962b6e2b); its statistics are 0, its hash key and mask those of a
+  new table, and the times since its flush and new key are since the
+  machine's boot, where master's are since the namespace was made, or in
+  WebAssembly since the emulator began. Its own parameters' references are 1.
   The options not listed in the features are `ENOPROTOOPT`. A namespace
   ID is given by `RTM_NEWNSID`, by telling of a veth end whose peer is in
   another namespace and by moving a veth end there: Linux's `peernet2id_alloc` gives one on its own
@@ -2367,9 +2369,10 @@ still follow 7.0 and are moving to master
   `SO_RCVBUF` and `SO_RCVTIMEO` alone of the `SOL_SOCKET` options (the
   others are `ENOPROTOOPT`), no timestamps, and of the `ioctl` requests
   Linux answers for every socket only those paludarium has for any. A send
-  by hardware address while the loopback has no MCTP address is
-  `EHOSTUNREACH`, as on Linux 7.0, where later kernels send it from
-  `MCTP_ADDR_NULL`. A link message's IPv4 and IPv6 settings are those of a kernel
+  by hardware address while the loopback has no MCTP address goes from
+  `MCTP_ADDR_NULL`, as on Linux master (8af20defc4ed), where the CI runners'
+  Linux 7.0 gives `EHOSTUNREACH`; that comparison has a case
+  of it. A link message's IPv4 and IPv6 settings are those of a kernel
   whose sysctls are as built, where Linux's new namespace copies the
   host's, and IPv6's creation time is 0 and its reachable time 30
   seconds, where Linux's is random. The first namespace's `127.0.0.1`

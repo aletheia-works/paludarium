@@ -386,10 +386,8 @@ pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool
 
 /// `io_waitid_remove_all`, as the thread of the context ends as `end` says:
 /// its waitid requests that end cancels leave their rings and fail with
-/// `ECANCELED`, and those whose look is queued fail as it runs. It gives
-/// whether it found one.
-pub(super) fn kill(c: &Context<'_>, end: End) -> bool {
-    let mut found = false;
+/// `ECANCELED`, and those whose look is queued fail as it runs.
+pub(super) fn kill(c: &Context<'_>, end: End) {
     let polls = &c.processes.io_uring;
     changed(polls);
     for file in live_rings(polls) {
@@ -405,9 +403,8 @@ pub(super) fn kill(c: &Context<'_>, end: End) -> bool {
                     continue;
                 }
                 if waiting.queued {
-                    found |= !std::mem::replace(&mut waiting.cancel, true);
+                    waiting.cancel = true;
                 } else {
-                    found = true;
                     killed.push(waits.list.remove(at));
                 }
             }
@@ -418,5 +415,4 @@ pub(super) fn kill(c: &Context<'_>, end: End) -> bool {
             add_work(polls, &file, ring, c.inbox, None, work);
         }
     }
-    found
 }

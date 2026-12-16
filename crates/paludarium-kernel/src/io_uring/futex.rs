@@ -393,9 +393,8 @@ pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool
 
 /// `io_futex_remove_all`, as the thread of `inbox` ends as `end` says: its
 /// futex waits that end cancels leave their rings, and those no wake took
-/// fail with `ECANCELED`. It gives whether it found one.
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> bool {
-    let mut found = false;
+/// fail with `ECANCELED`.
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -410,7 +409,6 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> 
             waits.list = kept;
             killed
         };
-        found |= !killed.is_empty();
         for waiting in killed {
             // One a wake took completes as its task work would.
             let work = if waiting.cancel() {
@@ -426,5 +424,4 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> 
             add_work(polls, &file, ring, inbox, None, work);
         }
     }
-    found
 }

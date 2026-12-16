@@ -3092,10 +3092,8 @@ fn go_on(
 /// `io_cancel_defer_files`, as the thread `inbox` belongs to ends as `end`
 /// says: on each ring, the links held back up to the last of the thread's
 /// that end cancels, those of other threads before it too, fail with
-/// `ECANCELED` as task work of the threads that submitted them. It gives
-/// whether it found one.
-fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> bool {
-    let mut found = false;
+/// `ECANCELED` as task work of the threads that submitted them.
+fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -3109,7 +3107,6 @@ fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) ->
             else {
                 continue;
             };
-            found = true;
             state.held_back.drain(..=last).collect()
         };
         for held in cut {
@@ -3124,7 +3121,6 @@ fn cancel_held_back(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) ->
             );
         }
     }
-    found
 }
 
 /// Whether the request before `chain` in its link has a linked timeout
@@ -3629,21 +3625,19 @@ fn tracked_left(polls: &Polls, inbox: &Arc<crate::SignalInbox>) -> bool {
 /// `io_poll_remove_all`: cancels the requests the thread `inbox` belongs to
 /// submitted that wait for their files, those that `end` cancels: each
 /// leaves its wait and fails with `ECANCELED` as its task work runs
-/// ([`Deferred::Poll`]). It gives whether it found one that no
-/// cancellation had.
-fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> bool {
+/// ([`Deferred::Poll`]).
+fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     // Every such request of the thread in a ring's cancel table is cancelled,
     // one whose file became ready too: its task work, queued already, fails
     // it.
     let owner = Arc::as_ptr(inbox) as usize;
-    let mut any = false;
     let mut found = Vec::new();
     for file in live_rings(polls) {
         if let Ok(ring) = downcast(&file) {
             let mut cancels = ring.cancels.lock().unwrap_or_else(PoisonError::into_inner);
             let matched = |h: &&mut Hashed| h.inbox == owner && (end != End::Alone || h.tracked);
             for hashed in cancels.hashed.iter_mut().filter(matched) {
-                any |= !std::mem::replace(&mut hashed.cancelled, true);
+                hashed.cancelled = true;
                 found.push((std::ptr::from_ref(ring).cast::<()>(), hashed.id));
             }
         }
@@ -3680,7 +3674,6 @@ fn cancel_task(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> bool
             },
         );
     }
-    any
 }
 
 /// The rings still open, dropping those that closed.
@@ -3707,8 +3700,8 @@ pub(crate) fn exit_cancel(c: &mut Context<'_>, group: bool) {
 /// `io_uring_cancel_generic`, as the thread ends as `end` says, while it
 /// still runs: the task work of the `IORING_SETUP_DEFER_TASKRUN` rings the
 /// thread submits to runs (`io_run_local_work`), the requests it submitted
-/// that wait are cancelled, its own task work runs, and so on until a round
-/// finds nothing, for what runs may start the next request of its link. A
+/// that wait are cancelled, its own task work runs, and so on until none is
+/// due, for what runs may start the next request of its link. A
 /// thread that exits alone stops once it has no tracked request. Its
 /// registered ring descriptors go first (`__io_uring_cancel`'s
 /// `io_uring_unreg_ringfd`). A zero-copy send's notification is never waited
@@ -3725,29 +3718,35 @@ fn cancel_requests(c: &mut Context<'_>, end: End) {
         })
         .collect();
     while end != End::Alone || tracked_left(&c.processes.io_uring, c.inbox) {
-        let mut found = false;
         for file in &own {
             if let Ok(ring) = downcast(file)
                 && local_pending(ring)
             {
                 run_local(c, file, ring, u32::MAX, u32::MAX);
-                found = true;
             }
         }
-        let polls = &c.processes.io_uring;
-        found |= cancel_held_back(polls, c.inbox, end);
-        found |= cancel_task(polls, c.inbox, end);
-        found |= waitid::kill(c, end);
-        found |= futex::kill(polls, c.inbox, end);
-        found |= timeout::kill(polls, c.inbox, end);
-        if task_work_due(c.inbox) {
+        cancel_waiting(c, end);
+        // What was cancelled fails as task work. With none due, nothing was
+        // left to cancel, and nothing new began to wait.
+        let due = task_work_due(c.inbox);
+        if due {
             run_task_work(c);
-            found = true;
         }
-        if !found {
+        if !due && !own.iter().any(|f| downcast(f).is_ok_and(local_pending)) {
             break;
         }
     }
+}
+
+/// Cancels what the thread submitted that waits now, of each kind, as far as
+/// `end` goes; its task work or its rings' then has each fail.
+fn cancel_waiting(c: &Context<'_>, end: End) {
+    let polls = &c.processes.io_uring;
+    cancel_held_back(polls, c.inbox, end);
+    cancel_task(polls, c.inbox, end);
+    waitid::kill(c, end);
+    futex::kill(polls, c.inbox, end);
+    timeout::kill(polls, c.inbox, end);
 }
 
 /// The thread `inbox` belongs to exits (`do_exit`, `PF_EXITING`), after

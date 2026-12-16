@@ -772,10 +772,9 @@ pub(super) fn tracked_left(ring: &Ring, inbox: &Arc<crate::SignalInbox>) -> bool
 /// timeouts that end cancels fail with `ECANCELED`. Its exit, alone or in
 /// its whole process's, leaves them to expire
 /// (`IO_CANCEL_KEEP_TIMEOUTS`), but for one whose link has a tracked
-/// request. It gives whether it found one.
-pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> bool {
+/// request.
+pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) {
     let end = if end == End::Group { End::Alone } else { end };
-    let mut found = false;
     for file in live_rings(polls) {
         let Ok(ring) = downcast(&file) else {
             continue;
@@ -789,7 +788,6 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> 
             timeouts.expired = timeouts.expired.wrapping_add(killed.len() as u32);
             killed
         };
-        found |= !killed.is_empty();
         for armed in killed {
             add_work(
                 polls,
@@ -801,5 +799,4 @@ pub(super) fn kill(polls: &Polls, inbox: &Arc<crate::SignalInbox>, end: End) -> 
             );
         }
     }
-    found
 }

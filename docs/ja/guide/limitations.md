@@ -20,6 +20,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **32-bit の x86、AVX、AVX-512、MMX**：対象外です。glibc が必須とするので `CPUID` は
   MMX を示しますが、その命令は `SIGILL` で止まります。MMX レジスタを使う SSE と SSE2 の
   命令（`CVTPI2PS`、`MOVQ2DQ`、`PSHUFW` など）も同じです。
+- **SSE3、SSSE3、SSE4.1、SSE4.2**：`CPUID` は示さず、実装しているのは命令の一部だけです。
+  これらを必要とするようにビルドしたプログラムは動きません。Bun は SSE4.2 が要るので
+  起動しません。
 - **x87 の超越関数の命令の最後のビット**：`FSIN`、`FCOS`、`FSINCOS`、`FPTAN`、
   `FPATAN`、`F2XM1`、`FYL2X`、`FYL2XP1` は、Intel と AMD の CPU が計算するものを正しく
   丸めた結果を返します（角度を取る 4 つは、どちらの CPU とも同じく、66 ビットで切った
@@ -139,6 +142,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
   32 ビットに切ります。これらは単体テストで
   確かめ、差分テストでは比べません。
+- **`sched_setattr` と `seccomp` で Linux 7.0 と違うところ**：どちらも Linux の master に従い、
+  単体テストだけで確かめています。-1 でなく 1024 を超える使用率のクランプは `EINVAL` です
+  （8127ec8458df。7.0 は -1 以外の負の値も受け付けます）。`SECCOMP_IOCTL_NOTIF_ADDFD` は
+  `O_PATH` のディスクリプタも受け付けます（54971c806194。7.0 では `EBADF`）。
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
@@ -236,7 +243,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
-  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
+  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと `vm/drop_caches`、
   `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
   `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
@@ -1373,11 +1380,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENODEV` です。`fsopen` も同じです。proc ファイルシステムは、生成される
   `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
   確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
-  読み出し専用の proc ファイルシステム、proc ファイルシステムや `/proc` と `/dev` に
+  proc ファイルシステムや `/proc` と `/dev` に
   生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
   `mount_setattr` も）、proc 自身のオプション
   （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
-  バインドマウントは
+  バインドマウントと `open_tree` の写し、`/proc` や `/dev` のリンク自身の `open_tree` の写し
+  （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
+  （`OPEN_TREE_NAMESPACE`）は
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
   ファイルシステムの中へ、ほかのファイルシステムのファイルや tmpfs をマウントするのも同じです。
   ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
@@ -1400,13 +1409,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc/sys/fs/binfmt_misc` はありません。そのため `/proc` や `/dev`（またはその中の
   ディレクトリ）のバインドマウントも、そこのディレクトリに生成されるものと `/dev/shm` の
   中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
-  きません。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
+  きません。`open_tree` の写しも、`AT_RECURSIVE` があっても同じです。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
   Linux がロックされた `/dev/shm` のために断るのと同じく `EINVAL` ですが、`/proc` や
   `/dev/pts` のものは作ります。Linux は下のロックされたマウントのために断ります（`EINVAL`）。
   `MS_REC` があれば、Linux と同じくどれも作ります。
   `/dev/shm` をアンマウントすると、その名前は見つからず（`ENOENT`）、`/dev` の一覧にも出ません。Linux では
   devtmpfs の空のディレクトリが見えます。
-  ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs だけで、記録する
+  ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs、BPF、proc の
+  ファイルシステムだけで、記録する
   メッセージはパラメーターとマウントし直しのものだけです。起動したときからある
   スーパーブロックのコンテキストは、共通のフラグ（`ro`、`sync` など）しか受け取りません。
   コンテキストはスーパーブロックをそのマウントで持つので、そのマウントがなくなると
@@ -1492,9 +1502,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
   そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
   ソケットの `system.sockprotoname` は、ここにはありません。
-- **Landlock**：ABI バージョン 9 までです。Linux master の 10〜12 で加わったものは
+- **Landlock**：ABI バージョン 10 までです。Linux master の 11 と 12 で加わったものは
   ありません。Linux 7.0 はバージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
-  （ae97330d1bd6）は差分テストでは比べず、単体テストで確かめています。記録のフラグは受け付けますが、何も記録しません。
+  （ae97330d1bd6）と、10 の UDP の権利（9a8ed15ce224、e61247a2e694）と
+  quiet のマスク（29752205db5f）は、差分テストでは比べず、単体テストで確かめています。記録のフラグは受け付けますが、何も記録しません。
   `landlock_restrict_self` は、Linux master（c2fe8b60b8e4）と同じく、スレッドの特権
   （`EPERM`）より先にフラグ（`EINVAL`）を確かめます。Linux 7.0 は逆の順です。差分テストでは
   なく単体テストで確かめています。ファイルの権利を扱わない層と、移動を許す層が重なったときの
@@ -1673,7 +1684,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （948e604aca8a。7.0 は入ります）。`pid_for_children` は、まだプロセスのない PID 名前空間も
   開きます（a3bdc23ba8ea。7.0 は `ENOENT`）。差分テストはこれらを比べず、単体テストで
   確かめています。
-- **名前空間**：ユーザーの名前空間には `user.max_*` の上限がありません。
+- **名前空間**：`/proc/sys/user` にあるのは名前空間の数の上限だけで、
+  `max_inotify_instances`、`max_inotify_watches`、`max_fanotify_groups`、
+  `max_fanotify_marks` はありません。どのユーザー名前空間のユーザーにも、`/proc/sys/fs` にある
+  マシンの上限を使います。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
+  `sysinfo` が示す 4 GiB から決めます。ネットワーク、PID、ユーザーの名前空間は、保つものが
+  なくなるとすぐ数から外れます（Linux では少し遅れることがあります）。あるユーザー名前空間の
+  資格情報で開いたファイルは、Linux と違い、その名前空間を数に残しません。
+  `/proc/<pid>/ns` のファイルのバインドマウントは、そのタスクがその時にいる名前空間を見せ、
+  どの名前空間も保ちません。Linux では、作ったときの名前空間のままで、それを保ちます。
   ダンプできないプロセスの
   `/proc` のファイルは最初の名前空間のルートのものです。Linux では、そのプロセスの
   名前空間がルートを対応させていればそのルートのものです。ネットワーク名前空間には、ループバックと、要求が作る veth の端のほかにインターフェースが

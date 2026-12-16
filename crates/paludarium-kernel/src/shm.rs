@@ -13,6 +13,7 @@ use crate::ipc::{
     self, CAP_IPC_OWNER, CAP_SYS_ADMIN, IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID,
     IPC_SET, IPC_STAT, Perm,
 };
+use crate::namespace_counts::Counted;
 use crate::namespaces::KeptPid;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::Host;
@@ -77,6 +78,9 @@ struct Table {
     /// The pages of all segments (Linux's `shm_tot`).
     pages: u64,
     limits: Limits,
+    /// Its IPC namespace's place in its maker's count, which a mapping of a
+    /// segment keeps too.
+    counted: Option<Arc<Counted>>,
 }
 
 /// An IPC namespace's `kernel.shmmax`, `shmall` and `shmmni` (Linux's
@@ -201,6 +205,9 @@ pub(crate) struct Attachment {
     table: Weak<Mutex<Table>>,
     /// Whether the segment is of huge pages ([`Segment::huge`]).
     huge: bool,
+    /// The segment's IPC namespace still counts while this is mapped
+    /// (Linux's `shm_file_data` holds it).
+    _counted: Option<Arc<Counted>>,
 }
 
 impl PageSource for Attachment {
@@ -349,6 +356,10 @@ impl Drop for Attachment {
 }
 
 impl Segments {
+    /// Their IPC namespace counts as `counted`.
+    pub(crate) fn counts_as(&self, counted: &Arc<Counted>) {
+        self.lock().counted = Some(Arc::clone(counted));
+    }
     /// Its limits, which `/proc/sys/kernel` reads and sets
     /// ([`crate::sysctl`]).
     pub(crate) fn with_limits<R>(&self, f: impl FnOnce(&mut Limits) -> R) -> R {
@@ -595,6 +606,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
         let owner = ipc::capable(c, CAP_IPC_OWNER);
         let shm = segments(c);
         let mut table = shm.lock();
+        let counted = table.counted.clone();
         let segment = table.checked(id)?;
         if !segment
             .perm
@@ -604,6 +616,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
         }
         let size = segment.file_size();
         let attachment = Arc::new(Attachment {
+            _counted: counted,
             id: segment.id,
             size,
             file_size: Arc::new(FileSize::new(size)),

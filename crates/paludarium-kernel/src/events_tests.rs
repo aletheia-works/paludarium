@@ -4052,6 +4052,108 @@ fn connecting_needs_permission_to_write_what_the_path_names() {
     fs.set_mode(b"/s", 0o777).unwrap();
     assert_eq!(f.ret(42, [client, DATA + 0x100, len, 0, 0, 0]), 0);
 }
+/// `bind` and `connect` take a socket's path through the links of `/proc`
+/// as the calls on files do, a name in `/dev` and `/proc` as `mknod` and
+/// `stat` do.
+#[test]
+fn a_socket_path_goes_through_the_links_of_proc() {
+    let mut f = Fixture::new();
+    let fs = std::sync::Arc::clone(&f.kernel.files.fs());
+    let on = |f: &mut Fixture, call: u64, name: &str| {
+        let socket = f.ret(41, [1, 2, 0, 0, 0, 0]);
+        let raw = [&[1, 0], name.as_bytes(), &[0]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+        let r = f.ret(call, [socket, DATA + 0x100, raw.len() as u64, 0, 0, 0]) as i64;
+        (socket, r)
+    };
+    let (bind, connect) = (49, 42);
+    fs.mkdir(b"/d", 0o755).unwrap();
+    f.mem.write(GuestAddr(DATA + 0x300), b"/d\0").unwrap();
+    let dir = f.ret(2, [DATA + 0x300, 0o200000, 0, 0, 0, 0]);
+    let (bound, made) = on(&mut f, bind, &format!("/proc/self/fd/{dir}/s"));
+    assert_eq!(made, 0);
+    assert_eq!(
+        fs.metadata(b"/d/s", false).unwrap().mode & 0o170000,
+        0o140000
+    );
+    // An O_PATH descriptor of the socket's file, and one of the socket.
+    f.mem.write(GuestAddr(DATA + 0x300), b"/d/s\0").unwrap();
+    let file = f.ret(2, [DATA + 0x300, 0o10000000, 0, 0, 0, 0]);
+    fs.symlink(b"/proc/self/cwd/d", b"/l").unwrap();
+    fs.symlink(format!("/proc/self/fd/{file}").as_bytes(), b"/m")
+        .unwrap();
+    for (name, expected) in [
+        (format!("/proc/self/fd/{file}"), 0),
+        (format!("/dev/fd/{file}"), 0),
+        (format!("/proc/self/fd/{dir}/s"), 0),
+        ("/proc/self/cwd/d/s".into(), 0),
+        ("/proc/self/root/d/s".into(), 0),
+        ("/l/s".into(), 0),
+        ("/m".into(), 0),
+        (format!("/proc/self/fd/{bound}"), -111),
+        ("/proc/self/cwd".into(), -111),
+        ("/dev/null".into(), -111),
+        ("/proc/self/fd/99".into(), -2),
+        (format!("/proc/self/fd/{file}/"), -20),
+        (format!("/proc/self/fd/{file}/x"), -20),
+    ] {
+        assert_eq!(on(&mut f, connect, &name).1, expected, "connect {name}");
+    }
+    for (name, expected) in [
+        (format!("/proc/self/fd/{file}"), -98),
+        ("/proc/self/cwd".into(), -98),
+        ("/m".into(), -98),
+        ("/l/s".into(), -98),
+        ("/dev/null".into(), -98),
+        ("/dev/mqueue".into(), -98),
+        ("/dev/mqueue/new".into(), -1),
+        ("/proc/new".into(), -2),
+        ("/proc/self/fd/99".into(), -2),
+        (format!("/proc/self/fd/{file}/x"), -20),
+        ("/l/new".into(), 0),
+    ] {
+        assert_eq!(on(&mut f, bind, &name).1, expected, "bind {name}");
+    }
+    assert!(fs.metadata(b"/d/new", false).is_ok());
+    // The descriptor still reaches the socket once no path names its file.
+    fs.unlink(b"/d/s", false).unwrap();
+    assert_eq!(on(&mut f, connect, "/d/s").1, -2);
+    let name = format!("/proc/self/fd/{file}");
+    assert_eq!(on(&mut f, connect, &name).1, 0);
+    assert_eq!(f.ret(3, [bound, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(on(&mut f, connect, &name).1, -111);
+}
+/// A name relative to the working directory asks nothing of the directories
+/// above it, and an absolute one starts at the process's root.
+#[test]
+fn a_socket_path_starts_at_the_working_directory_or_the_root() {
+    let mut f = Fixture::new();
+    let fs = std::sync::Arc::clone(&f.kernel.files.fs());
+    fs.mkdir(b"/up", 0o755).unwrap();
+    fs.mkdir(b"/up/in", 0o777).unwrap();
+    fs.set_mode(b"/up/in", 0o777).unwrap();
+    f.mem.write(GuestAddr(DATA + 0x300), b"/up/in\0").unwrap();
+    assert_eq!(f.ret(80, [DATA + 0x300, 0, 0, 0, 0, 0]), 0);
+    fs.set_mode(b"/up", 0).unwrap();
+    let on = |f: &mut Fixture, call: u64, name: &[u8]| {
+        let socket = f.ret(41, [1, 2, 0, 0, 0, 0]);
+        let raw = [&[1, 0], name, &[0]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+        f.ret(call, [socket, DATA + 0x100, raw.len() as u64, 0, 0, 0]) as i64
+    };
+    let (bind, connect) = (49, 42);
+    // The change of root needs the capability.
+    assert_eq!(f.ret(161, [DATA + 0x300, 0, 0, 0, 0, 0]), 0);
+    leave_root(&mut f);
+    assert_eq!(on(&mut f, bind, b"relative"), 0);
+    assert_eq!(on(&mut f, connect, b"relative"), 0);
+    assert_eq!(on(&mut f, bind, b"/absolute"), 0);
+    assert_eq!(on(&mut f, connect, b"/absolute"), 0);
+    assert!(fs.metadata(b"/up/in/relative", false).is_ok());
+    assert!(fs.metadata(b"/up/in/absolute", false).is_ok());
+    // No `/proc` is in that root.
+    assert_eq!(on(&mut f, bind, b"/proc/self/cwd/none"), -2);
+}
 /// A file `/f` with `mode` and the group `gid`, belonging to user 2000, open
 /// to read and write once the thread has left root.
 fn set_id_file(f: &mut Fixture, mode: u32, gid: u32) -> u64 {

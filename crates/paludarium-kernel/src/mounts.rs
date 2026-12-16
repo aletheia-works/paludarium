@@ -32,7 +32,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{MemFs, NewTmpfs, Propagation, Settings, Target, mount_flags as mnt};
 
 use crate::kstrto;
-use crate::namespaces::Namespace;
+use crate::namespaces::{Kind, Namespace};
 use crate::syscalls::{Context, Outcome};
 
 mod bpffs;
@@ -338,7 +338,8 @@ fn open_tree_attr(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         let Some(change) = wanted_change(c, a[3], a[4], recurse, fresh)? else {
             return Ok(());
         };
-        let path = c.files.descriptor(fd)?.path;
+        let path =
+            crate::files::mount_at(c, fd, Vec::new(), false, true)?.ok_or(Errno::EOPNOTSUPP)?;
         apply_change(c, &path, &change)
     })();
     if let Err(errno) = applied {
@@ -394,8 +395,10 @@ fn maybe_empty(c: &Context<'_>, ptr: u64, empty: bool) -> Result<Vec<u8>, Errno>
 /// With `OPEN_TREE_NAMESPACE` it gives a descriptor of a new mount
 /// namespace of the caller's user namespace, whose root is such a copy
 /// ([`paludarium_vfs::NamespacedFs::new_namespace`], `open_new_namespace`),
-/// which `setns` enters. A copy of `/proc` or `/dev`, which the kernel
-/// generates, is not supported (`EOPNOTSUPP`).
+/// which `setns` enters. A copy of what the kernel generates in `/proc` or
+/// `/dev` is made as a bind mount of it is
+/// ([`paludarium_vfs::NamespacedFs::clone_generated`]); a namespace with one
+/// as its root is not supported (`EOPNOTSUPP`).
 fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Errno> {
     let known = AT_EMPTY_PATH
         | AT_NO_AUTOMOUNT
@@ -432,13 +435,19 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
         let owner = Arc::clone(&c.process.credentials.user.0);
         let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
+        let mut counted = None;
         let table = c.files.namespaced().new_namespace(
             &found,
             follow,
-            flags & AT_RECURSIVE != 0,
-            foreign,
+            (flags & AT_RECURSIVE != 0, foreign),
+            || {
+                let maker = c.process.credentials.euid;
+                counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
+                Ok(())
+            },
         )?;
-        let namespace = namespaces.new_mount(&owner, Arc::clone(&table));
+        let counted = counted.ok_or(Errno::EINVAL)?;
+        let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
         crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
         let file = crate::namespaces::NamespaceFile::new(namespace, 0);
         return c
@@ -460,14 +469,40 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         };
         return crate::files::open_at(c, dir, raw, O_PATH | nofollow | cloexec, 0, 0);
     }
-    let found = found.ok_or(Errno::EOPNOTSUPP)?;
-    let (point, pin) =
-        c.files
-            .namespaced()
-            .clone_tree(&found, follow, flags & AT_RECURSIVE != 0)?;
-    let opened = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0);
-    drop(pin);
-    opened
+    let recurse = flags & AT_RECURSIVE != 0;
+    let (point, pin) = match found {
+        Some(found) => {
+            let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
+            c.files
+                .namespaced()
+                .clone_tree(&found, follow, recurse, admit)?
+        }
+        None => {
+            let generated = crate::files::generated_source(c, dfd, raw, follow)?;
+            let counted = count_detached(c)?;
+            let (point, pin) = c.files.namespaced().clone_generated(generated, recurse)?;
+            pin.keep_while_detached(counted);
+            (point, pin)
+        }
+    };
+    let fd = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0)?;
+    // A file the kernel generates holds no pin on its mount: the descriptor
+    // keeps it.
+    if c.files.descriptor(fd)?.shown.is_some() {
+        c.files.keep_mount(fd as u32, pin);
+    }
+    Ok(fd)
+}
+
+/// Counts a detached mount tree the caller makes, which Linux keeps in a
+/// mount namespace of its own: for the caller, in the user namespace that
+/// owns its mount namespace (`ENOSPC` at the limit).
+fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counted>, Errno> {
+    let namespaces = c.group.namespaces(c.tid);
+    let owner = namespaces.mnt.owner_shared();
+    namespaces
+        .ledger
+        .count(Kind::Mnt, &owner, c.process.credentials.euid)
 }
 
 /// `move_mount(from_dfd, from_path, to_dfd, to_path, flags)`, as Linux
@@ -801,7 +836,7 @@ fn bind(
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
     let Some(found) = crate::files::mount_path(c, source.clone(), true)? else {
-        let generated = crate::files::generated_source(c, source)?;
+        let generated = crate::files::generated_source(c, AT_FDCWD, source, true)?;
         lock_mount(refused)?;
         if !check_mnt(c, ns) {
             return Err(Errno::EINVAL);

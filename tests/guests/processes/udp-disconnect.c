@@ -161,7 +161,8 @@ static void exact(const char *from, int port, const char *label) {
     printf("%s: %s\n", label, type == 20 ? "found" : strerror(-error));
     close(fd);
 }
-static void add_address(void) {
+/* Gives lo another address, `size` bytes long. */
+static void add_address(int family, const char *ip, unsigned char size) {
     int fd = socket(AF_NETLINK, SOCK_RAW, 0);
     struct {
         unsigned len;
@@ -171,13 +172,13 @@ static void add_address(void) {
         unsigned index;
         unsigned short alen, akind;
         unsigned char ip[16];
-    } q = {44, 20, 0x605, 1, 0, AF_INET6, 128, 2, 0, 1, 20, 2, {0}};
-    inet_pton(AF_INET6, "2001:db8::1", q.ip);
+    } q = {28u + size, 20, 0x605, 1, 0, (unsigned char)family, (unsigned char)(size * 8), 2, 0, 1, (unsigned short)(4 + size), 2, {0}};
+    inet_pton(family, ip, q.ip);
     unsigned char buf[4096];
     int error = 1;
-    send(fd, &q, sizeof q, 0);
+    send(fd, &q, q.len, 0);
     if (recv(fd, buf, sizeof buf, 0) >= 20) memcpy(&error, buf + 16, 4);
-    printf("add 2001:db8::1: %d\n", error);
+    printf("add %s: %d\n", ip, error);
     close(fd);
 }
 
@@ -188,7 +189,7 @@ int main(int argc, char **argv) {
     int lo = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq up = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     printf("up lo=%ld\n", result(ioctl(lo, SIOCSIFFLAGS, &up)));
-    add_address();
+    add_address(AF_INET6, "2001:db8::1", 16);
     senders[0] = made6("::1", 2000, 0);
     senders[1] = made6("::1", 2001, 0);
     senders[2] = made6("2001:db8::1", 2002, 0);
@@ -276,7 +277,14 @@ int main(int argc, char **argv) {
             reach(label, 1003, p, two, 2);
             close(p[0]), close(p[1]);
         }
-    /* IPv4's, by the order alone: the one disconnected last is the last. */
+    /* IPv4's, by the order alone: the one disconnected last is the last.
+       Linux moves it only if its old and new address fall in two slots of
+       the table (udp_lib_rehash), whose hash has a random key for each
+       namespace: now and then 127.0.0.1 and 0.0.0.0 share one. So it
+       connects twice, the second time from 10.0.0.1: one of the two moves
+       it, but for about one namespace in the square of the slots. */
+    add_address(AF_INET, "10.0.0.1", 4);
+    struct sockaddr_in another = four("10.0.0.1", 2003);
     asked = 4;
     for (int order = 0; order < 2; order++) {
         int p[2];
@@ -287,6 +295,8 @@ int main(int argc, char **argv) {
             bind(p[i], (void *)&any, sizeof any);
         }
         connect(p[order], (void *)&peer, sizeof peer);
+        leave(p[order], sizeof(struct sockaddr_in));
+        connect(p[order], (void *)&another, sizeof another);
         leave(p[order], sizeof(struct sockaddr_in));
         reach(order ? "IPv4, the second disconnected" : "IPv4, the first disconnected", 1003, p, two, 2);
         close(p[0]), close(p[1]);

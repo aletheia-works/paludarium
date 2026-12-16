@@ -175,12 +175,12 @@ pub fn run_native_within(
 }
 
 /// `session` with the native JIT when `PALUDARIUM_TEST_JIT=N` asks for it,
-/// compiling the blocks run N times (1: every block, the first time it
-/// runs) while the thread that runs them waits, so that a block runs
-/// compiled from the entry that reaches N, for `mise run test:diff:jit`. A
-/// test that makes a session of its own passes it through this too, with
-/// its `host`, whose virtual clock then waits for that compiling
-/// ([`RecordingHost::hold_jumps`]).
+/// compiling the blocks run N times (1: every block, its first instruction
+/// the first time it runs and all of it from the second) while the thread
+/// that runs them waits, so that a block runs compiled from the entry that
+/// reaches N, for `mise run test:diff:jit`. A test that makes a session of
+/// its own passes it through this too, with its `host`, whose virtual clock
+/// then waits for that compiling ([`RecordingHost::hold_jumps`]).
 pub fn with_test_jit(session: Session, host: &RecordingHost) -> Result<Session, String> {
     match std::env::var("PALUDARIUM_TEST_JIT")
         .ok()

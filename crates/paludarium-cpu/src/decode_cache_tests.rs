@@ -477,4 +477,94 @@ mod blocks {
         assert_eq!(offered_in(&mut state, &mem, &mut cache, &compiler), 50);
         assert_eq!(state.gpr[reg::RAX], 102);
     }
+
+    /// Records the address and length of each block it is offered, compiled
+    /// to code that steps through it.
+    #[derive(Default)]
+    struct Stepping {
+        offered: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    struct Steps(Vec<compile::Form>);
+
+    impl compile::CompiledBlock for Steps {
+        fn run(&self, state: &mut CpuState, mem: &AddressSpace, _: u64) -> usize {
+            for (n, form) in self.0.iter().enumerate() {
+                step(state, mem).unwrap();
+                if state.rip.0 != form.next {
+                    return n + 1;
+                }
+            }
+            self.0.len()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    impl compile::Compiler for Stepping {
+        fn threshold(&self) -> u16 {
+            1
+        }
+
+        fn compile(
+            &self,
+            forms: &[compile::Form],
+        ) -> Option<std::sync::Arc<dyn compile::CompiledBlock>> {
+            let mut offered = self.offered.lock().unwrap();
+            offered.push((forms[0].rip - CODE, forms.len()));
+            Some(std::sync::Arc::new(Steps(forms.to_vec())))
+        }
+    }
+
+    #[test]
+    fn threshold_1_compiles_an_instruction_first_and_then_its_whole_block() {
+        // inc rax; inc rcx; je to the next; dec rdx; jmp to the start
+        let code = [
+            0x48, 0xff, 0xc0, 0x48, 0xff, 0xc1, 0x74, 0x00, 0x48, 0xff, 0xca, 0xeb, 0xf3,
+        ];
+        let mem = memory(&code, CODE);
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+        compile::run_compiled(&mut state, &mem, 50, &mut cache, &compiler);
+        assert_eq!(state.gpr[reg::RAX], 10);
+        assert_eq!(state.rip.0, CODE);
+        let offered = compiler.offered.into_inner().unwrap();
+        assert_eq!(offered, [(0, 1), (3, 1), (6, 1), (8, 1), (11, 1), (0, 5)]);
+    }
+
+    #[test]
+    fn a_whole_block_has_at_most_the_greatest_length() {
+        let mem = memory(&[0x90; 0x100], CODE);
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        for _ in 0..3 {
+            let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+            compile::run_compiled(&mut state, &mem, 1, &mut cache, &compiler);
+        }
+        let offered = compiler.offered.into_inner().unwrap();
+        assert_eq!(offered, [(0, 1), (0, 32)]);
+        // The first instruction, decoded alone, and the whole block's copy.
+        assert_eq!(cache.code.len(), 33);
+    }
+
+    #[test]
+    fn a_whole_block_is_decoded_only_within_the_page_it_is_in() {
+        let mut mem = memory(&[0x90; 0x1000], CODE);
+        mem.protect(GuestAddr(CODE + 0x1000), 0x1000, Prot::READ)
+            .unwrap();
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        for _ in 0..3 {
+            let mut state = CpuState::new(GuestAddr(CODE + 0xfe0), GuestAddr(0));
+            compile::run_compiled(&mut state, &mem, 1, &mut cache, &compiler);
+            assert_eq!(state.rip.0, CODE + 0xfe1);
+        }
+        // The last of them starts 15 bytes, the longest an instruction can
+        // be, before the end of the page.
+        let offered = compiler.offered.into_inner().unwrap();
+        assert_eq!(offered, [(0xfe0, 1), (0xfe0, 0xff1 - 0xfe0 + 1)]);
+    }
 }

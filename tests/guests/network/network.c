@@ -3304,6 +3304,12 @@ int main(int argc, char **argv) {
         n = recv(b, buf, sizeof buf, 0);
         print_bytes("sender-recv", buf, n);
         call("send-unconnected", send(c, "x", 1, 0));
+        /* An address of no family is IPv4's. */
+        struct sockaddr_in unnamed = peer;
+        unnamed.sin_family = AF_UNSPEC;
+        call("send-unspec", sendto(c, "unspec", 6, 0, (void *)&unnamed, sizeof unnamed));
+        n = recv(b, buf, sizeof buf, MSG_DONTWAIT);
+        print_bytes("unspec-recv", buf, n);
         /* A port nothing takes: the loopback answers a connected socket's
            datagram with ICMP, which its next call gives, once. */
         int gone = socket(AF_INET, SOCK_DGRAM, 0);

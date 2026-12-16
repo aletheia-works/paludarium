@@ -145,6 +145,18 @@ mod atomic {
     pub const CMPXCHG: i32 = 0xf0 | FETCH;
     pub const LOAD_ACQ: i32 = 0x100;
     pub const STORE_REL: i32 = 0x110;
+
+    /// The register that the operation `op` of memory and the register
+    /// `src` leaves the old value in, if any; `None` for no operation.
+    pub fn old(op: i32, src: u8) -> Option<Option<u8>> {
+        Some(match op {
+            ADD | OR | AND | XOR => None,
+            CMPXCHG => Some(0),
+            XCHG => Some(src),
+            _ if matches!(op & !FETCH, ADD | OR | AND | XOR) => Some(src),
+            _ => return None,
+        })
+    }
 }
 
 mod alu {
@@ -2377,81 +2389,69 @@ impl Walk {
             }
             _ => {}
         }
-        let old = match insn.imm {
-            atomic::ADD | atomic::AND | atomic::OR | atomic::XOR => None,
-            op if op & atomic::FETCH != 0
-                && matches!(
-                    op & !atomic::FETCH,
-                    atomic::ADD | atomic::AND | atomic::OR | atomic::XOR
-                ) =>
-            {
-                Some(insn.src)
-            }
-            atomic::XCHG => Some(insn.src),
-            atomic::CMPXCHG => Some(0),
-            op => {
-                return refuse(
-                    Errno::EINVAL,
-                    format!("BPF_ATOMIC uses invalid atomic opcode {:02x}", op as u32),
-                );
-            }
+        // The register that gets what the memory held.
+        let Some(old) = atomic::old(insn.imm, insn.src) else {
+            return refuse(
+                Errno::EINVAL,
+                format!(
+                    "BPF_ATOMIC uses invalid atomic opcode {:02x}",
+                    insn.imm as u32
+                ),
+            );
         };
-        if !matches!(insn.size(), size::W | size::DW) {
-            return refuse(Errno::EINVAL, "invalid atomic operand size");
-        }
+        let bytes = match insn.size() {
+            size::W => 4,
+            size::DW => 8,
+            _ => return refuse(Errno::EINVAL, "invalid atomic operand size"),
+        };
         read_ok(s, insn.src)?;
         read_ok(s, insn.dst)?;
         if insn.imm == atomic::CMPXCHG {
+            // What it compares with.
             read_ok(s, 0)?;
         }
-        // atomic_ptr_type_ok: of the types here, only the context is
-        // refused.
         if ctx(s, insn.dst) {
             return not_allowed("stores into", insn.dst);
         }
         if let Some(r) = old {
             write_ok(r)?;
         }
-        // A map's fields are read, then refused as written to, whatever
-        // the read gives.
-        if let Reg::Ptr(Ptr::Map(map), _) = s.regs[usize::from(insn.dst)] {
-            let bytes = if insn.size() == size::W { 4 } else { 8 };
-            self.map_access(insn.dst, map, insn.off, bytes, false, aligned)?;
-            self.map_access(insn.dst, map, insn.off, bytes, true, aligned)?;
+        match s.regs[usize::from(insn.dst)] {
+            // A map's fields are read, then refused as written to, whatever
+            // the read gives.
+            Reg::Ptr(Ptr::Map(map), _) => {
+                for write in [false, true] {
+                    self.map_access(insn.dst, map, insn.off, bytes, write, aligned)?;
+                }
+            }
+            // The first read goes to no register, which the stack refuses
+            // at a variable offset, once the alignment and the bounds pass.
+            Reg::Ptr(Ptr::Stack(_, var), base) if var.known().is_none() => {
+                self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
+                return refuse(
+                    EACCES,
+                    format!(
+                        "variable offset stack pointer cannot be passed into helper function; \
+                         var_off={} off={} size={bytes}",
+                        tnum(var),
+                        i64::from(base) + i64::from(insn.off)
+                    ),
+                );
+            }
+            _ => {}
         }
-        // The first read goes to no register, which the stack refuses at a
-        // variable offset (check_stack_read), once the alignment and the
-        // bounds pass.
-        if let Reg::Ptr(Ptr::Stack(_, var), base) = s.regs[usize::from(insn.dst)]
-            && var.known().is_none()
-        {
-            self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
-            let size = if insn.size() == size::W { 4 } else { 8 };
-            return refuse(
-                EACCES,
-                format!(
-                    "variable offset stack pointer cannot be passed into helper function; \
-                     var_off={} off={} size={size}",
-                    tnum(var),
-                    i64::from(base) + i64::from(insn.off)
-                ),
-            );
-        }
-        if let Some(r) = old {
-            s.regs[usize::from(r)] = UNKNOWN;
-        }
-        let value = self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
-        if let Some(r) = old {
-            s.regs[usize::from(r)] = narrowed(value, insn.size(), false);
-        }
-        self.access(
-            s,
-            insn.dst,
-            insn.off,
-            insn.size(),
-            Some(Store::Bytes),
-            aligned,
-        )?;
+        // The register is lost before the memory is looked at, which shows
+        // where it is the memory's own pointer.
+        let gets = |s: &mut State, value: Reg| {
+            if let Some(r) = old {
+                s.regs[usize::from(r)] = value;
+            }
+        };
+        gets(s, UNKNOWN);
+        let held = self.access(s, insn.dst, insn.off, insn.size(), None, aligned)?;
+        gets(s, narrowed(held, insn.size(), false));
+        let new = Some(Store::Bytes);
+        self.access(s, insn.dst, insn.off, insn.size(), new, aligned)?;
         Ok(())
     }
 
@@ -2708,54 +2708,41 @@ impl Walk {
     ) -> Checked<()> {
         let shape = shape_of(&self.maps, map);
         let size = i64::from(shape.value_size);
-        if write && shape.flags & F_RDONLY_PROG != 0 {
+        let (keeps_out, way) = if write {
+            (F_RDONLY_PROG, "write into")
+        } else {
+            (F_WRONLY_PROG, "read from")
+        };
+        if shape.flags & keeps_out != 0 {
             return refuse(
                 EACCES,
-                format!("write into map forbidden, value_size={size} off={off} size={bytes}"),
+                format!("{way} map forbidden, value_size={size} off={off} size={bytes}"),
             );
         }
-        if !write && shape.flags & F_WRONLY_PROG != 0 {
-            return refuse(
-                EACCES,
-                format!("read from map forbidden, value_size={size} off={off} size={bytes}"),
-            );
-        }
+        // All that the pointer may be at, from the least to the greatest.
+        let (_, above, below) = var.bounds();
+        let least = off.saturating_add(below);
+        let most = off.saturating_add_unsigned(above);
+        let inside = |at: i64| bytes > 0 && (0..=size - bytes).contains(&at);
         let outside = |at: i64, end: &str| {
-            refuse(
-                EACCES,
-                format!(
-                    "invalid access to map value, value_size={size} off={at} size={bytes}\nR{r} {end} value is outside of the allowed memory range"
-                ),
+            format!(
+                "invalid access to map value, value_size={size} off={at} size={bytes}\nR{r} {end} value is outside of the allowed memory range"
             )
         };
-        let (_, umax, smin) = var.bounds();
-        if smin < 0
-            && off
-                .checked_add(smin)
-                .is_none_or(|least| least < 0 || i32::try_from(least).is_err())
-        {
-            return refuse(
-                EACCES,
-                format!(
-                    "R{r} min value is negative, either use unsigned index or do a if (index >=0) check."
-                ),
-            );
-        }
-        let least = off + smin;
-        if least < 0 || bytes == 0 || least + bytes > size {
-            return outside(least, "min");
-        }
-        if umax >= MAX_VAR_OFF as u64 {
-            return refuse(
-                EACCES,
-                format!("R{r} unbounded memory access, make sure to bounds check any such access"),
-            );
-        }
-        let most = off + umax as i64;
-        if most + bytes > size {
-            return outside(most, "max");
-        }
-        Ok(())
+        let line = if below < 0 && !(0..=i64::from(i32::MAX)).contains(&least) {
+            format!(
+                "R{r} min value is negative, either use unsigned index or do a if (index >=0) check."
+            )
+        } else if !inside(least) {
+            outside(least, "min")
+        } else if above >= MAX_VAR_OFF as u64 {
+            format!("R{r} unbounded memory access, make sure to bounds check any such access")
+        } else if !inside(most) {
+            outside(most, "max")
+        } else {
+            return Ok(());
+        };
+        refuse(EACCES, line)
     }
 
     /// `check_helper_mem_access` of a helper's argument in `r`, which
@@ -3489,31 +3476,27 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
     Ok(())
 }
 
-/// `get_constant_map_key`: the key of `size` bytes at `at` that the stack
-/// holds, if it knows it: `STACK_ZERO` bytes from the key to the slot's
-/// top, or a scalar spill of the key's size from it. The spill's value is
-/// the register's whole, as Linux takes it.
+/// The key of `size` bytes at `at` that the stack holds, if it is known
+/// and lies in one slot: bytes that are each 0, or a spilled number that
+/// ends where the key does. Such a number is the key as a whole, even where
+/// the key is only its upper bytes: Linux takes it so.
 fn constant_key(stack: &Stack, at: i64, size: u32) -> Option<u64> {
     let slot = stack.slot(at);
-    let off = ((-at - 1) % 8) as u32;
-    let run = |bytes: u8| {
-        (0..=off)
-            .rev()
-            .take_while(|&i| bytes & (1 << i) != 0)
-            .count()
-    };
-    if run(slot.zeros()) as u32 >= size {
-        return Some(0);
-    }
-    let value = match slot {
-        Slot::Spill(Reg::Scalar(value, _)) => value.known(),
-        Slot::Narrow { value, .. } => value.known(),
-        _ => return None,
-    };
-    if run(slot.spilled()) as u32 != size {
+    // Of the slot's bytes, by address.
+    let start = at.rem_euclid(8) as u32;
+    let end = start + size;
+    if end > 8 {
         return None;
     }
-    value
+    if (i64::from(start)..i64::from(end)).all(|byte| slot.zeros() & slot_byte(byte - 8) != 0) {
+        return Some(0);
+    }
+    let (number, its_end) = match slot {
+        Slot::Spill(Reg::Scalar(number, _)) => (number, 8),
+        Slot::Narrow { value, size, .. } => (value, u32::from(size)),
+        _ => return None,
+    };
+    if end == its_end { number.known() } else { None }
 }
 
 /// `tnum_strn` of a variable offset: the value if it is known, else its

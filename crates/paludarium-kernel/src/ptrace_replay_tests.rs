@@ -3183,6 +3183,34 @@ parent-term=9",
     );
 }
 
+/// A tracee in a stop that looks at any time while its tracer lets go of it
+/// finds itself traced still or what to resume with, the signal and the
+/// registers: without them, it took the signal it had stopped for, also one
+/// the tracer had cancelled. With `PTRACE_DETACH`, and as the tracer exits.
+#[test]
+fn a_tracee_let_go_of_always_finds_what_it_resumes_with() {
+    for (exits, expected) in [(false, SIGUSR2 as i32), (true, SIGUSR1 as i32)] {
+        let (mut k, mut t, m) = setup();
+        let (c, ct, cm) = fork(&mut k, &mut t, &m);
+        let child = u64::from(ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, PTRACE, [ATTACH, child, 0, 0, 0, 0]),
+            0
+        );
+        let processes = Arc::clone(&k.processes);
+        let seen = processes.traces.seen_let_go(ct.tid, SIGUSR1 as i32, || {
+            if exits {
+                k.ptrace_exit(&t, ExitStatus::Exited(0));
+            } else {
+                let detach = [DETACH, child, 0, SIGUSR2, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, PTRACE, detach), 0);
+            }
+        });
+        assert_eq!(seen, (false, Some(expected)), "exits: {exits}");
+        drop((c, cm));
+    }
+}
+
 /// `ptrace-detach`: how a tracee goes free. PTRACE_DETACH from a
 /// signal-delivery-stop gives the signal it names in place of the one
 /// stopped for. A tracer that exits lets a tracee in a stop go on with the
@@ -3223,31 +3251,37 @@ fn detach() {
     let (ready_read, ready_write) = g.pipe();
     // A child any task may trace, which waits in rt_sigsuspend until
     // SIGUSR2, blocked outside it: its exit code is whether SIGUSR1 came.
-    let traceable = move |c: &mut Tracee| {
-        c.catch(SIGUSR1, 0);
-        c.catch(SIGUSR2, 0);
-        // SIGUSR2 blocked outside rt_sigsuspend, as the guest has it.
-        let usr2 = HEAP + 0x7a0;
-        let none = HEAP + 0x7a8;
-        c.m.write_u64(GuestAddr(usr2), 1 << (SIGUSR2 - 1)).unwrap();
-        c.m.write_u64(GuestAddr(none), 0).unwrap();
-        c.sys(RT_SIGPROCMASK, [0, usr2, 0, 8, 0, 0]).unwrap();
-        // PR_SET_PTRACER, PR_SET_PTRACER_ANY.
-        c.sys(PRCTL, [0x5961_6d61, u64::MAX, 0, 0, 0, 0]).unwrap();
-        c.sys(WRITE, [ready_write, HEAP + 0x790, 1, 0, 0, 0])
-            .unwrap();
-        let mut got = [false; 2];
-        while !got[1] {
-            if let Err(status) =
-                c.call(RT_SIGSUSPEND, [none, 8, 0, 0, 0, 0], &mut |_, signal, _| {
-                    got[usize::from(signal == SIGUSR2)] = true;
-                    None
-                })
-            {
-                return status;
+    // It is let be until it sleeps there (`entered`): a signal that came at
+    // the end of the write before would go to that call's handler, which
+    // records none.
+    let traceable = move |entered: Arc<Entered>| {
+        move |c: &mut Tracee| {
+            c.catch(SIGUSR1, 0);
+            c.catch(SIGUSR2, 0);
+            // SIGUSR2 blocked outside rt_sigsuspend, as the guest has it.
+            let usr2 = HEAP + 0x7a0;
+            let none = HEAP + 0x7a8;
+            c.m.write_u64(GuestAddr(usr2), 1 << (SIGUSR2 - 1)).unwrap();
+            c.m.write_u64(GuestAddr(none), 0).unwrap();
+            c.sys(RT_SIGPROCMASK, [0, usr2, 0, 8, 0, 0]).unwrap();
+            // PR_SET_PTRACER, PR_SET_PTRACER_ANY.
+            c.sys(PRCTL, [0x5961_6d61, u64::MAX, 0, 0, 0, 0]).unwrap();
+            c.sys(WRITE, [ready_write, HEAP + 0x790, 1, 0, 0, 0])
+                .unwrap();
+            let mut got = [false; 2];
+            entered.store(1, std::sync::atomic::Ordering::SeqCst);
+            while !got[1] {
+                if let Err(status) =
+                    c.call(RT_SIGSUSPEND, [none, 8, 0, 0, 0, 0], &mut |_, signal, _| {
+                        got[usize::from(signal == SIGUSR2)] = true;
+                        None
+                    })
+                {
+                    return status;
+                }
             }
+            c.exit(i32::from(got[0]))
         }
-        c.exit(i32::from(got[0]))
     };
     // What a waitid for `pid` found, as `waited` prints it.
     let waited = |c: &mut Tracee, name: &str, pid: u64, options: u64| -> [String; 2] {
@@ -3271,8 +3305,9 @@ fn detach() {
         i64::from(read32(&c.m, at))
     };
     for (keep, name) in [(false, "waited"), (true, "unwaited")] {
-        let (child, thread) = g.fork(traceable);
-        assert_eq!(g.call(READ, [ready_read, HEAP + 0x798, 1, 0, 0, 0]), 1);
+        let entered = Arc::new(Entered::new(0));
+        let (child, thread) = g.fork(traceable(Arc::clone(&entered)));
+        g.ready(child, ready_read, &entered);
         let (lines, rx) = std::sync::mpsc::channel::<String>();
         let (tracer, tracer_thread) = g.fork(move |c| {
             c.sys(PTRACE, [ATTACH, child, 0, 0, 0, 0]).unwrap();
@@ -3338,8 +3373,9 @@ fn detach() {
     thread.join().unwrap();
     g.say("zombie-exit", Tracer::code(status));
     // A tracee detached in a group stop.
-    let (child, thread) = g.fork(traceable);
-    assert_eq!(g.call(READ, [ready_read, HEAP + 0x798, 1, 0, 0, 0]), 1);
+    let entered = Arc::new(Entered::new(0));
+    let (child, thread) = g.fork(traceable(Arc::clone(&entered)));
+    g.ready(child, ready_read, &entered);
     let (lines, rx) = std::sync::mpsc::channel::<String>();
     let (tracer, tracer_thread) = g.fork(move |c| {
         let r = c.sys(PTRACE, [SEIZE, child, 0, 0, 0, 0]).unwrap();

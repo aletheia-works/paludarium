@@ -119,15 +119,10 @@ pub(crate) mod flag {
     pub const RDONLY_PROG: u32 = 1 << 7;
     pub const WRONLY_PROG: u32 = 1 << 8;
     pub const MMAPABLE: u32 = 1 << 10;
-    pub const PRESERVE_ELEMS: u32 = 1 << 11;
     pub const INNER_MAP: u32 = 1 << 12;
     pub const TOKEN_FD: u32 = 1 << 16;
     pub const ACCESS: u32 = RDONLY | RDONLY_PROG | WRONLY | WRONLY_PROG;
-    pub const ARRAY: u32 = NUMA_NODE | MMAPABLE | ACCESS | PRESERVE_ELEMS | INNER_MAP;
-    pub const HASH: u32 = NO_PREALLOC | NO_COMMON_LRU | NUMA_NODE | ACCESS | ZERO_SEED;
-    pub const QUEUE_STACK: u32 = NUMA_NODE | ACCESS;
-    pub const BLOOM: u32 = NUMA_NODE | ZERO_SEED | ACCESS;
-    pub const LPM: u32 = NO_PREALLOC | NUMA_NODE | ACCESS;
+    pub const HASH: u32 = NO_PREALLOC | NUMA_NODE | ACCESS | ZERO_SEED;
 }
 
 /// The element flags: `BPF_ANY`, `BPF_NOEXIST`, `BPF_EXIST`, `BPF_F_LOCK`,
@@ -701,10 +696,18 @@ pub(crate) fn name(field: &[u8]) -> Result<[u8; 16], Errno> {
 /// What a descriptor that must be one kind of BPF object is, for one that
 /// is not: `EBADF` for no descriptor, `EINVAL` for another file
 /// (`bpf_token_get_from_fd`, `btf_get_by_fd`).
-fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
+pub(crate) fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
     match c.files.descriptor(u64::from(fd)) {
         Ok(_) => Errno::EINVAL,
         Err(e) => e,
+    }
+}
+
+/// The error of the first of `faults` that there is.
+pub(crate) fn first(faults: &[(bool, Errno)]) -> Result<(), Errno> {
+    match faults.iter().find(|(there, _)| *there) {
+        Some((_, errno)) => Err(*errno),
+        None => Ok(()),
     }
 }
 
@@ -719,14 +722,6 @@ struct Wanted {
     flags: u32,
     extra: u64,
     node: i32,
-}
-
-impl Wanted {
-    /// Whether programs are kept to one way of access at most.
-    fn one_program_access(&self) -> bool {
-        let both = flag::RDONLY_PROG | flag::WRONLY_PROG;
-        self.flags & both != both
-    }
 }
 
 /// `BPF_MAP_CREATE`: says what is wrong with the attributes in `log`, whose
@@ -813,7 +808,8 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
         extra: word(attr, 64),
         node: node_of(attr),
     };
-    fits_type(c, wanted)?;
+    let limits = Limits::of(wanted.kind).ok_or(Errno::EINVAL)?;
+    wanted.fits(c, &limits)?;
     // A map offloaded to a device needs one that takes it: none does.
     if half(attr, 44) != 0 {
         return Err(Errno::EINVAL.into());
@@ -823,7 +819,7 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
         let errno = not_an_object(c, half(attr, 76));
         return Err(Refusal::new(errno, "Invalid map_token_fd.\n"));
     }
-    let mut map = empty(c, wanted, half(attr, 20))?;
+    let mut map = empty(c, wanted, &limits, half(attr, 20))?;
     // What the map is called and who may use it, once there is room for it.
     map.name = name(&attr[28..44]).map_err(|errno| Refusal::new(errno, "Invalid map_name.\n"))?;
     if attr[52..64].iter().any(|&b| b != 0) {
@@ -848,112 +844,131 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
 
 const BAD_HASH_SIZE: &str = "Invalid excl_prog_hash_size.\n";
 
-/// Whether the map's type takes such sizes and flags.
-fn fits_type(c: &Context<'_>, wanted: Wanted) -> Result<(), Errno> {
-    let Wanted {
-        kind,
-        key_size,
-        value_size,
-        max_entries,
-        flags,
-        node,
-        ..
-    } = wanted;
-    // The map type's `map_alloc_check`.
-    match kind {
-        TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => {
-            // fd_array_map_alloc_check: a value is a descriptor, and a
-            // program reads or writes it either way.
-            if kind == TYPE_ARRAY_OF_MAPS
-                && (value_size != 4 || flags & (flag::RDONLY_PROG | flag::WRONLY_PROG) != 0)
-            {
-                return Err(Errno::EINVAL);
-            }
-            if max_entries == 0
-                || key_size != 4
-                || value_size == 0
-                || flags & !flag::ARRAY != 0
-                || !wanted.one_program_access()
-            {
-                return Err(Errno::EINVAL);
-            }
-            // Only an array is mapped or made an inner map's template.
-            if kind != TYPE_ARRAY && flags & (flag::MMAPABLE | flag::INNER_MAP) != 0 {
-                return Err(Errno::EINVAL);
-            }
-            if flags & flag::PRESERVE_ELEMS != 0 {
-                return Err(Errno::EINVAL);
-            }
-            if value_size > i32::MAX as u32 {
-                return Err(E2BIG);
-            }
-        }
-        TYPE_HASH | TYPE_LRU_HASH | TYPE_HASH_OF_MAPS => {
-            // fd_htab_map_alloc_check: a value is a descriptor.
-            if kind == TYPE_HASH_OF_MAPS && value_size != 4 {
-                return Err(Errno::EINVAL);
-            }
-            let lru = kind == TYPE_LRU_HASH;
-            if flags & flag::ZERO_SEED != 0 && !c.process.credentials.capable(CAP_SYS_ADMIN) {
-                return Err(Errno::EPERM);
-            }
-            if flags & !flag::HASH != 0 || !wanted.one_program_access() {
-                return Err(Errno::EINVAL);
-            }
-            // BPF_F_NO_COMMON_LRU is for LRU maps only.
-            if !lru && flags & flag::NO_COMMON_LRU != 0 {
-                return Err(Errno::EINVAL);
-            }
-            // An LRU hash is always preallocated.
-            if lru && flags & flag::NO_PREALLOC != 0 {
-                return Err(ENOTSUPP);
-            }
-            // Lists of their own for each CPU are on no one NUMA node.
-            if flags & flag::NO_COMMON_LRU != 0 && node != NO_NODE {
-                return Err(Errno::EINVAL);
-            }
-            if max_entries == 0 || key_size == 0 || value_size == 0 {
-                return Err(Errno::EINVAL);
-            }
-            // KMALLOC_MAX_SIZE, 4 MiB with SLUB on x86-64, less the largest
-            // element's header, an LRU hash's, whatever the type.
-            if u64::from(key_size) + u64::from(value_size) >= (1 << 22) - LRU_ELEMENT {
-                return Err(E2BIG);
-            }
-        }
-        // queue_stack_map_alloc_check, as Linux master has it, with its
-        // check that the elements fit in 32 bits (7.0 does not check it).
-        TYPE_QUEUE | TYPE_STACK => {
-            if max_entries == 0
-                || key_size != 0
-                || value_size == 0
-                || flags & !flag::QUEUE_STACK != 0
-                || !wanted.one_program_access()
-            {
-                return Err(Errno::EINVAL);
-            }
-            if value_size > 1 << 22 || max_entries >= u32::MAX / value_size {
-                return Err(E2BIG);
-            }
-        }
-        // bloom_map_alloc_check; the rest it checks once allowed.
-        TYPE_BLOOM_FILTER => {
-            if value_size > 1 << 22 {
-                return Err(E2BIG);
-            }
-        }
-        // A trie has no `map_alloc_check`: `trie_alloc` checks it below.
-        TYPE_LPM_TRIE => {}
-        // No ops for it here.
-        _ => return Err(Errno::EINVAL),
+/// What a type of map takes of its attributes.
+struct Limits {
+    flags: u32,
+    key: std::ops::RangeInclusive<u32>,
+    value: std::ops::RangeInclusive<u32>,
+    /// The bits `map_extra` may have.
+    extra: u64,
+    /// Whether the type is looked at only once the caller may make it.
+    late: bool,
+}
+
+impl Limits {
+    /// Of `kind`, `None` where there are no such maps here.
+    fn of(kind: u32) -> Option<Self> {
+        use flag::{ACCESS, INNER_MAP, MMAPABLE, NO_COMMON_LRU, NO_PREALLOC, NUMA_NODE};
+        // A descriptor is 4 bytes, whatever it stands for.
+        let (any, descriptor) = (1..=u32::MAX, 4..=4);
+        let (flags, key, value) = match kind {
+            TYPE_ARRAY => (NUMA_NODE | ACCESS | MMAPABLE | INNER_MAP, 4..=4, any),
+            // A program reads and writes what such a map holds as it likes.
+            TYPE_ARRAY_OF_MAPS => (NUMA_NODE | flag::RDONLY | flag::WRONLY, 4..=4, descriptor),
+            TYPE_HASH => (flag::HASH, any.clone(), any),
+            TYPE_HASH_OF_MAPS => (flag::HASH, any, descriptor),
+            TYPE_LRU_HASH => (flag::HASH | NO_COMMON_LRU, any.clone(), any),
+            TYPE_QUEUE | TYPE_STACK => (NUMA_NODE | ACCESS, 0..=0, any),
+            TYPE_BLOOM_FILTER => (NUMA_NODE | ACCESS | flag::ZERO_SEED, 0..=0, any),
+            TYPE_LPM_TRIE => (
+                NUMA_NODE | ACCESS | NO_PREALLOC,
+                LPM_KEY_MIN..=LPM_KEY_MAX,
+                1..=LPM_VALUE_MAX,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            flags,
+            key,
+            value,
+            // A bloom filter's number of hashes.
+            extra: if kind == TYPE_BLOOM_FILTER { 0xf } else { 0 },
+            late: matches!(kind, TYPE_BLOOM_FILTER | TYPE_LPM_TRIE),
+        })
     }
-    Ok(())
+
+    /// Whether the type takes the flags. No map keeps programs from both
+    /// ways of access at once.
+    fn take_flags(&self, wanted: &Wanted) -> bool {
+        let neither = flag::RDONLY_PROG | flag::WRONLY_PROG;
+        wanted.flags & !self.flags == 0 && wanted.flags & neither != neither
+    }
+
+    fn take_sizes(&self, wanted: &Wanted) -> bool {
+        self.key.contains(&wanted.key_size)
+            && self.value.contains(&wanted.value_size)
+            && wanted.max_entries != 0
+            && wanted.extra & !self.extra == 0
+    }
+}
+
+impl Wanted {
+    /// Whether the type takes such attributes: the first error of those
+    /// that are wrong.
+    fn fits(&self, c: &Context<'_>, limits: &Limits) -> Result<(), Errno> {
+        if limits.late {
+            return if self.is_huge() { Err(E2BIG) } else { Ok(()) };
+        }
+        let seedless = self.is_hash() && self.flags & flag::ZERO_SEED != 0;
+        let lru = self.kind == TYPE_LRU_HASH;
+        // Lists of their own for each CPU are on no one NUMA node.
+        let lists_on_node = self.flags & flag::NO_COMMON_LRU != 0 && self.node != NO_NODE;
+        let faults = [
+            (
+                self.kind == TYPE_HASH_OF_MAPS && !limits.value.contains(&self.value_size),
+                Errno::EINVAL,
+            ),
+            (
+                seedless && !c.process.credentials.capable(CAP_SYS_ADMIN),
+                Errno::EPERM,
+            ),
+            (!limits.take_flags(self), Errno::EINVAL),
+            (lru && self.flags & flag::NO_PREALLOC != 0, ENOTSUPP),
+            (lists_on_node || !limits.take_sizes(self), Errno::EINVAL),
+            (self.is_huge(), E2BIG),
+        ];
+        first(&faults)
+    }
+
+    fn is_hash(&self) -> bool {
+        matches!(self.kind, TYPE_HASH | TYPE_LRU_HASH | TYPE_HASH_OF_MAPS)
+    }
+
+    /// Whether an element is larger than one can be, or a queue's elements
+    /// are together, which Linux master counts in 32 bits (7.0 does not
+    /// look).
+    fn is_huge(&self) -> bool {
+        // The most the kernel allocates at once, with SLUB on x86-64.
+        const MOST: u32 = 1 << 22;
+        match self.kind {
+            TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => self.value_size > i32::MAX as u32,
+            TYPE_QUEUE | TYPE_STACK => {
+                self.value_size > MOST
+                    || u32::MAX
+                        .checked_div(self.value_size)
+                        .is_some_and(|most| self.max_entries >= most)
+            }
+            TYPE_BLOOM_FILTER => self.value_size > MOST,
+            // A trie's limits say it.
+            TYPE_LPM_TRIE => false,
+            // The room is an LRU hash's, the largest, for every hash.
+            _ => {
+                u64::from(self.key_size) + u64::from(self.value_size)
+                    >= u64::from(MOST) - LRU_ELEMENT
+            }
+        }
+    }
 }
 
 /// The map itself, with nothing in it and no name, where the caller may
 /// make one of its type and the machine has room for it. `inner_fd` is the
 /// template of the maps it holds, if it holds maps.
-fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errno> {
+fn empty(
+    c: &mut Context<'_>,
+    wanted: Wanted,
+    limits: &Limits,
+    inner_fd: u32,
+) -> Result<Map, Errno> {
     let Wanted {
         kind,
         key_size,
@@ -963,20 +978,15 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
         extra: map_extra,
         node,
     } = wanted;
-    if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_capable(c) {
-        return Err(Errno::EPERM);
-    }
-    // The privileged map types, which need CAP_BPF even where any user
-    // may make maps.
-    if matches!(
+    // Any user may make the others, if the machine lets them make maps.
+    let for_anyone = matches!(
         kind,
-        TYPE_LRU_HASH | TYPE_LPM_TRIE | TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER
-    ) && !bpf_capable(c)
-    {
+        TYPE_ARRAY | TYPE_HASH | TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS
+    ) && c.processes.sysctls.unprivileged_bpf_disabled() == 0;
+    if !for_anyone && !bpf_capable(c) {
         return Err(Errno::EPERM);
     }
-    // array_of_map_alloc and htab_of_map_alloc: the template of the maps
-    // it holds, before the array or hash itself.
+    // What the maps it holds are like comes before its own room.
     let inner = if matches!(kind, TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS) {
         Some(template(c, inner_fd)?)
     } else {
@@ -994,29 +1004,11 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
     {
         return Err(E2BIG);
     }
-    // bloom_map_alloc: no key, a value, entries, its flags, and the
-    // number of hashes in map_extra's low four bits.
-    if kind == TYPE_BLOOM_FILTER
-        && (key_size != 0
-            || value_size == 0
-            || max_entries == 0
-            || flags & !flag::BLOOM != 0
-            || !wanted.one_program_access()
-            || map_extra & !0xf != 0)
-    {
-        return Err(Errno::EINVAL);
-    }
-    // trie_alloc: entries, `BPF_F_NO_PREALLOC` (which it must have), its
-    // flags, a key of a prefix length and 1 to 256 bytes, and a value of 1
-    // byte up to what one `kmalloc` holds with the node and its data.
-    if kind == TYPE_LPM_TRIE
-        && (max_entries == 0
-            || flags & flag::NO_PREALLOC == 0
-            || flags & !flag::LPM != 0
-            || !wanted.one_program_access()
-            || !(LPM_KEY_MIN..=LPM_KEY_MAX).contains(&key_size)
-            || value_size == 0
-            || value_size > LPM_VALUE_MAX)
+    if limits.late
+        && !(limits.take_flags(&wanted)
+            && limits.take_sizes(&wanted)
+            // A trie is never allocated first, and must be told so.
+            && (kind != TYPE_LPM_TRIE || flags & flag::NO_PREALLOC != 0))
     {
         return Err(Errno::EINVAL);
     }
@@ -1472,8 +1464,8 @@ fn check_op_flags(flags: u64, allowed: u64) -> Result<(), Errno> {
 /// The address of element `i` of `size` bytes from `base`, wrapping as a
 /// guest's pointer may: an address that wraps is not mapped, so its copy is
 /// `EFAULT`.
-fn element(base: u64, i: u64, size: u64) -> u64 {
-    base.wrapping_add(i.wrapping_mul(size))
+fn element(base: u64, i: u32, size: u32) -> u64 {
+    base.wrapping_add(u64::from(i) * u64::from(size))
 }
 
 /// `len` bytes of the caller's memory at `at`, `EFAULT` for any that cannot
@@ -1777,10 +1769,9 @@ impl Map {
         }
     }
     /// The elements from the `start`th, up to `max` of them, by key, taken
-    /// out with `delete`, and how many are left: all under one lock, as
-    /// Linux deletes them under the bucket's, so that no other thread takes
+    /// out with `delete`: all under one lock, so that no other thread takes
     /// one between.
-    fn take(&self, start: usize, max: usize, delete: bool) -> (Vec<Pair>, usize) {
+    fn take(&self, start: usize, max: usize, delete: bool) -> Vec<Pair> {
         let mut elements = self.elements();
         let chosen: Vec<Vec<u8>> = match &*elements {
             Elements::Hash(values) => values.keys().skip(start).take(max).cloned().collect(),
@@ -1813,15 +1804,9 @@ impl Map {
                 taken.push((key, value));
             }
         }
-        let left = match &*elements {
-            Elements::Hash(values) => values.len(),
-            Elements::Lru(lru) => lru.table.len(),
-            Elements::Maps(maps) => maps.len(),
-            Elements::Array(_) | Elements::Trie(_) | Elements::Queue(_) | Elements::Bloom(_) => 0,
-        };
         drop(elements);
         drop(given_up);
-        (taken, left)
+        taken
     }
     /// How many keys it holds.
     fn len(&self) -> usize {
@@ -2396,216 +2381,166 @@ fn freeze(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// The batch commands, as Linux's `bpf_map_do_batch`: the access they
-/// need, then the map type's operation (`ENOTSUPP` for one it lacks: an
-/// array and an array of maps delete nothing).
+/// The batch commands: an element command done on many elements of one map,
+/// with the keys in one array of the caller's and the values in another.
+/// The map's access comes first, then whether its type has the command.
 fn batch(c: &mut Context<'_>, attr: &[u8], at: u64, command: u32) -> Result<u64, Errno> {
     check_attr(attr, 56)?;
-    let reads = matches!(
-        command,
-        cmd::MAP_LOOKUP_BATCH | cmd::MAP_LOOKUP_AND_DELETE_BATCH
-    );
-    let writes = command != cmd::MAP_LOOKUP_BATCH;
+    let takes = command == cmd::MAP_LOOKUP_AND_DELETE_BATCH;
+    let reads = takes || command == cmd::MAP_LOOKUP_BATCH;
     let (map, readable, writable) = map_of(c, half(attr, 36))?;
-    if reads && !readable || writes && !writable {
+    if reads && !readable || (takes || !reads) && !writable {
         return Err(Errno::EPERM);
     }
-    // A hash of maps' batches are a hash's (`BATCH_OPS(htab)`).
-    let hash = map.hashed() || map.kind == TYPE_HASH_OF_MAPS;
-    // A queue, a stack and a bloom filter have no batch operations.
-    if matches!(map.kind, TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER) {
+    let known = match map.kind {
+        TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER => false,
+        // An array's elements are always there.
+        TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => !takes && command != cmd::MAP_DELETE_BATCH,
+        TYPE_LPM_TRIE => !takes,
+        _ => true,
+    };
+    if !known {
         return Err(ENOTSUPP);
     }
+    // A hash's elements are read by their places, the others' by their keys.
+    let placed = reads && (map.hashed() || map.kind == TYPE_HASH_OF_MAPS);
+    // The flags of an element are for locks and values of each CPU, which no
+    // map here has; those of the batch are looked at for a hash's reads only.
+    if word(attr, 40) != 0 || placed && word(attr, 48) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let batch = Batch {
+        map: &map,
+        start: word(attr, 0),
+        next: word(attr, 8),
+        keys: word(attr, 16),
+        values: word(attr, 24),
+        max: half(attr, 32),
+        count: at.wrapping_add(32),
+    };
+    if batch.max == 0 {
+        return Ok(0);
+    }
+    // A command that fails before it says what it did has done nothing.
+    batch.say_count(c, 0)?;
     match command {
-        cmd::MAP_LOOKUP_BATCH if hash => hash_lookup_batch(c, &map, attr, at, false),
-        cmd::MAP_LOOKUP_AND_DELETE_BATCH if hash => hash_lookup_batch(c, &map, attr, at, true),
-        cmd::MAP_LOOKUP_BATCH => array_lookup_batch(c, &map, attr, at),
-        cmd::MAP_UPDATE_BATCH => update_batch(c, &map, attr, at),
-        // A trie's deletes are `generic_map_delete_batch`, as a hash's.
-        cmd::MAP_DELETE_BATCH if hash || map.kind == TYPE_LPM_TRIE => {
-            delete_batch(c, &map, attr, at)
-        }
-        _ => Err(ENOTSUPP),
+        cmd::MAP_UPDATE_BATCH => batch.each_key(c, |key, i| {
+            let value = read_value(c, &map, element(batch.values, i, map.value_size))?;
+            update_value(c, &map, key, value, 0)
+        }),
+        cmd::MAP_DELETE_BATCH => batch.each_key(c, |key, _| map.remove(key).map(drop)),
+        _ if placed => batch.read_places(c, takes),
+        _ => batch.read_keys(c),
     }
 }
 
-/// Where a batch's count is: what it did goes back there.
-const COUNT: u64 = 32;
-
-fn put_count(c: &Context<'_>, at: u64, count: u32) -> Result<(), Errno> {
-    write(c, at.wrapping_add(COUNT), &count.to_le_bytes())
+/// A batch of at least one element, and the caller's addresses for it.
+struct Batch<'a> {
+    map: &'a Map,
+    /// Where to start reading, null for the first element, and where the
+    /// place to go on from goes.
+    start: u64,
+    next: u64,
+    keys: u64,
+    values: u64,
+    /// The elements there is room for, and where the number done goes.
+    max: u32,
+    count: u64,
 }
 
-/// `generic_map_update_batch`.
-fn update_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    let flags = word(attr, 40);
-    check_op_flags(flags, F_LOCK | F_CPU | F_ALL_CPUS)?;
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
+impl Batch<'_> {
+    fn say_count(&self, c: &Context<'_>, done: u32) -> Result<(), Errno> {
+        write(c, self.count, &done.to_le_bytes())
     }
-    put_count(c, at, 0)?;
-    let (keys, values) = (word(attr, 16), word(attr, 24));
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let i = u64::from(done);
-        let step = read_key(c, map, element(keys, i, key_size))
-            .and_then(|key| Ok((key, read_value(c, map, element(values, i, value_size))?)))
-            .and_then(|(key, value)| update_value(c, map, &key, value, flags));
-        if let Err(e) = step {
-            result = Err(e);
-            break;
-        }
-        done += 1;
-    }
-    put_count(c, at, done)?;
-    result
-}
 
-/// `generic_map_delete_batch`.
-fn delete_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    let flags = word(attr, 40);
-    if flags & !F_LOCK != 0 || flags & F_LOCK != 0 {
-        return Err(Errno::EINVAL);
+    /// Does `change` with each of the caller's keys, up to the first that
+    /// fails, whose error it is once the number before it is told.
+    fn each_key(
+        &self,
+        c: &Context<'_>,
+        change: impl Fn(&[u8], u32) -> Result<(), Errno>,
+    ) -> Result<u64, Errno> {
+        let failed = (0..self.max).find_map(|i| {
+            read_key(c, self.map, element(self.keys, i, self.map.key_size))
+                .and_then(|key| change(&key, i))
+                .err()
+                .map(|e| (i, e))
+        });
+        self.say_count(c, failed.map_or(self.max, |(done, _)| done))?;
+        failed.map_or(Ok(0), |(_, e)| Err(e))
     }
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
-    }
-    put_count(c, at, 0)?;
-    let keys = word(attr, 16);
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let step = read_key(
-            c,
-            map,
-            element(keys, u64::from(done), u64::from(map.key_size)),
-        )
-        .and_then(|key| map.remove(&key));
-        if let Err(e) = step {
-            result = Err(e);
-            break;
-        }
-        done += 1;
-    }
-    put_count(c, at, done)?;
-    result
-}
 
-/// `generic_map_lookup_batch`, an array's, an array of maps' and a trie's:
-/// the elements after the key at `in_batch` (from the first for none),
-/// passing over the keys that hold none (an array of maps' empty indexes),
-/// and the last key it came to given back at `out_batch`; `ENOENT` once
-/// they run out.
-fn array_lookup_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    check_op_flags(word(attr, 40), F_LOCK | F_CPU)?;
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
+    /// Gives the caller the element that is the batch's `i`th.
+    fn give(&self, c: &Context<'_>, i: u32, (key, value): &Pair) -> Result<(), Errno> {
+        copy_partly(c, element(self.keys, i, self.map.key_size), key)?;
+        copy_partly(c, element(self.values, i, self.map.value_size), value)
     }
-    put_count(c, at, 0)?;
-    let (in_batch, out_batch, keys, values) =
-        (word(attr, 0), word(attr, 8), word(attr, 16), word(attr, 24));
-    let mut previous = match in_batch {
-        0 => None,
-        at => Some(read_key(c, map, at)?),
-    };
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let key = match map.next(previous.as_deref()) {
-            Ok(key) => key,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
+
+    /// Reads the elements after a key, in the order of the next keys. The
+    /// next batch goes on from the last key looked at, which may hold
+    /// nothing: an array of maps has such indexes. `ENOENT` says that there
+    /// are no more, with those there were.
+    fn read_keys(&self, c: &Context<'_>) -> Result<u64, Errno> {
+        let mut last = match self.start {
+            0 => None,
+            at => Some(read_key(c, self.map, at)?),
         };
-        match map.holds(&key) {
-            Ok(()) => {}
-            Err(Errno::ENOENT) => {
-                previous = Some(key);
-                continue;
+        let mut done = 0;
+        let mut end = Ok(0);
+        while done < self.max && end.is_ok() {
+            match self.map.next(last.as_deref()) {
+                Ok(key) => {
+                    let found = match self.map.get(&key) {
+                        Err(Errno::ENOENT) => None,
+                        value => Some((key.clone(), value?)),
+                    };
+                    if let Some(found) = found {
+                        self.give(c, done, &found)?;
+                        done += 1;
+                    }
+                    last = Some(key);
+                }
+                Err(e) => end = Err(e),
             }
-            Err(e) => return Err(e),
         }
-        // The value is taken first, then the key and the value copied out.
-        let value = map.get(&key)?;
-        copy_partly(c, element(keys, u64::from(done), key_size), &key)?;
-        copy_partly(c, element(values, u64::from(done), value_size), &value)?;
-        done += 1;
-        previous = Some(key);
+        self.say_count(c, done)?;
+        if let (Some(last), 1..) = (last, done) {
+            copy_partly(c, self.next, &last)?;
+        }
+        end
     }
-    put_count(c, at, done)?;
-    if done > 0
-        && let Some(last) = &previous
-    {
-        copy_partly(c, out_batch, last)?;
-    }
-    result
-}
 
-/// `__htab_map_lookup_and_delete_batch`, of a hash whose every element is
-/// a bucket of its own, in the order of its keys: `in_batch` and
-/// `out_batch` hold where the batch starts as a `u32`, and one at or past
-/// `roundup_pow_of_two(max_entries)` buckets, or a batch that finds no
-/// element left, is `ENOENT`.
-fn hash_lookup_batch(
-    c: &Context<'_>,
-    map: &Map,
-    attr: &[u8],
-    at: u64,
-    delete: bool,
-) -> Result<u64, Errno> {
-    check_op_flags(word(attr, 40), F_LOCK)?;
-    if word(attr, 48) != 0 {
-        return Err(Errno::EINVAL);
+    /// Reads a hash's elements from a place on, and takes them out with
+    /// `take`. A place is a `u32`, the number of elements before it by key,
+    /// and the last one is below the number of buckets Linux's hash of as
+    /// many entries has. `ENOENT` says that there are no more, with those
+    /// there were; a batch that is full says so only when asked again.
+    fn read_places(&self, c: &Context<'_>, take: bool) -> Result<u64, Errno> {
+        let mut place = [0; 4];
+        if self.start != 0 {
+            c.mem
+                .read(GuestAddr(self.start), &mut place)
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        let place = u32::from_le_bytes(place);
+        let places = self.map.max_entries.checked_next_power_of_two();
+        if place >= places.unwrap_or(u32::MAX) {
+            return Err(Errno::ENOENT);
+        }
+        let found = self.map.take(place as usize, self.max as usize, take);
+        let done = found.len() as u32;
+        for (i, pair) in (0..).zip(&found) {
+            self.give(c, i, pair)?;
+        }
+        // Those taken out leave their places to the ones after them.
+        let next = if take { place } else { place + done };
+        copy_partly(c, self.next, &next.to_le_bytes())?;
+        self.say_count(c, done)?;
+        if done < self.max {
+            return Err(Errno::ENOENT);
+        }
+        Ok(0)
     }
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
-    }
-    put_count(c, at, 0)?;
-    let (in_batch, out_batch, keys, values) =
-        (word(attr, 0), word(attr, 8), word(attr, 16), word(attr, 24));
-    let mut start = 0u32;
-    if in_batch != 0 {
-        let mut b = [0; 4];
-        c.mem
-            .read(GuestAddr(in_batch), &mut b)
-            .map_err(|_| Errno::EFAULT)?;
-        start = u32::from_le_bytes(b);
-    }
-    let buckets = map
-        .max_entries
-        .checked_next_power_of_two()
-        .unwrap_or(u32::MAX);
-    if start >= buckets {
-        return Err(Errno::ENOENT);
-    }
-    let (taken, left) = map.take(start as usize, max as usize, delete);
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    for (i, (key, value)) in taken.iter().enumerate() {
-        copy_partly(c, element(keys, i as u64, key_size), key)?;
-        copy_partly(c, element(values, i as u64, value_size), value)?;
-    }
-    let done = taken.len() as u32;
-    let next = if delete {
-        start
-    } else {
-        start.saturating_add(done)
-    };
-    let remaining = left as u32 > next;
-    // A hash gives back where the next batch starts before the count.
-    copy_partly(c, out_batch, &next.to_le_bytes())?;
-    put_count(c, at, done)?;
-    if done == 0 || !remaining && done < max {
-        return Err(Errno::ENOENT);
-    }
-    Ok(0)
 }
 
 /// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`,

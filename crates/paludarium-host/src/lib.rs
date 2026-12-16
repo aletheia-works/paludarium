@@ -85,6 +85,15 @@ pub mod blocked {
         }
     }
 
+    /// The flag attached to this host thread, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attached() -> Option<Arc<AtomicBool>> {
+        ACTIVE
+            .with(Cell::get)
+            .then(|| FLAG.with(|current| current.borrow().clone()))
+            .flatten()
+    }
+
     /// The time a flag is attached ([`attach`]). Within another attachment,
     /// it gives the outer one back its flag and its state as it ends.
     #[must_use]

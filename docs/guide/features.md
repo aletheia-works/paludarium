@@ -2553,8 +2553,7 @@ kernel.
 - `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
   `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
   `io_send_zc`, `io_sendmsg_zc`):
-  - First, an `addr3`, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is
-    `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
   - Past those, the preparation makes a notification, which every later
     failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
     `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
@@ -2564,12 +2563,12 @@ kernel.
     socket is `EOPNOTSUPP`, after `ENOTSOCK` for a file that is no socket.
   - With `IORING_RECVSEND_FIXED_BUF` it sends from the registered buffer
     of `buf_index`: the pages that were pinned, whatever is mapped there
-    by then. A send names one range of it, and a message's iovecs one
-    each. No buffer in the slot, a range that leaves the buffer, one past
-    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`, and
-    `IORING_SEND_VECTORIZED` with it is `EINVAL`. A send looks for its
+    by then. A send names one range of it, and the iovecs of a
+    message, or of a send with `IORING_SEND_VECTORIZED`, one each. No
+    buffer in the slot, a range that leaves the buffer, one past
+    `MAX_RW_COUNT` and an iovec of no bytes are `EFAULT`. It looks for its
     buffer after it looked at its socket and waited for
-    `IORING_RECVSEND_POLL_FIRST`, and a message before both. The
+    `IORING_RECVSEND_POLL_FIRST`, as Linux master does. The
     notification holds the buffer it found, so a request that waits sends
     from it though its slot gets another or the table goes, and the
     buffer's tag posts after the notification.
@@ -2582,8 +2581,9 @@ kernel.
     `MSG_MORE`, is copied and has no such limit, and neither has TCP.
   - Its completion has `IORING_CQE_F_MORE` whatever its result, but for
     one in the rest of a failed link, which is cancelled without it.
-  - Then the notification posts, with the same `user_data`,
-    `IORING_CQE_F_NOTIF` and result 0. With
+  - Then the notification posts, with `IORING_CQE_F_NOTIF` and result 0.
+    Its `user_data` is the entry's `addr3`, or the send's own if that is 0,
+    as on Linux master. With
     `IORING_SEND_ZC_REPORT_USAGE` the result is
     `IORING_NOTIF_USAGE_ZC_COPIED`, as every send here copies its bytes,
     as Linux does over loopback and veth.
@@ -6347,8 +6347,8 @@ kernel.
     up, which IPv6 sends for each fragment still waiting and IPv4 for a
     first one alone, at the time it gave up, its socket closed meanwhile or
     not. Once the namespace's credits run out, a fiftieth of a
-    second on they are filled at `icmp_msgs_per_sec` (1000) a second, for a
-    second at most, up to `icmp_msgs_burst` (50), and each error that goes
+    second on they are filled at `icmp_msgs_per_sec` (10000) a second, for
+    a second at most, up to `icmp_msgs_burst` (10000), and each error that goes
     takes none, one or two of them at random (`icmp_global_allow`,
     `icmp_global_consume`). An error to an address not the namespace's own
     takes as well from that address's bucket of its family, which lets six
@@ -6364,9 +6364,8 @@ kernel.
     The two times are kept as the ticks of a kernel of 1000 a second
     (`proc_dointvec_ms_jiffies`), so each takes any `int` and reads back as
     written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
-    take 0 or more (`proc_dointvec_minmax`). These are 7.0's, the CI
-    kernel's, defaults; Linux master's are 10000 for both of the
-    namespace's.
+    take 0 or more (`proc_dointvec_minmax`). These are Linux master's
+    defaults (7.0's were 1000 and 50 for the namespace's two).
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 

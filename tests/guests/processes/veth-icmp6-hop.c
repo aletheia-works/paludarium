@@ -850,7 +850,8 @@ static int unreachable_rows(void) {
    inet_peer_xrlim_allow), up to six again a second later, as va counts
    the errors it takes in
    (/proc/net/dev). With icmp/ratelimit 0 the namespace's credits alone
-   hold them back (icmp_msgs_burst, 50, each error taking up to two),
+   hold them back (icmp_msgs_burst, 50 in 7.0 and 10000 in
+   Linux master, each error taking up to two),
    which these errors stay under; with a ratemask that leaves out port
    unreachable's type (1), nothing does. Each end knows the other's link
    address, nothing checks for duplicates, and the links' group reports

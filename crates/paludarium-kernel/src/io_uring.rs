@@ -1145,8 +1145,8 @@ struct Request {
     /// worker with, which it runs with (`REQ_F_CREDS`).
     credentials: Option<Arc<dyn register::Personality>>,
     /// A zero-copy send's notification, once its preparation made it
-    /// (`zc->notif`): its result.
-    notif: Option<i32>,
+    /// (`zc->notif`): its `user_data` and its result.
+    notif: Option<(u64, i32)>,
     /// How many times it waited for its file since it last posted a
     /// completion ([`APOLL_MAX_RETRY`]).
     polls: u8,
@@ -1967,9 +1967,6 @@ impl Ring {
                 Ok(work) => work,
                 Err(e) => return fail(request, e),
             },
-            // `io_send_zc_prep`: `addr3` and `__pad2[0]`, and no
-            // `IOSQE_CQE_SKIP_SUCCESS`, before the notification is made,
-            // which any later failure posts too.
             futex::OP_FUTEX_WAIT | futex::OP_FUTEX_WAKE | futex::OP_FUTEX_WAITV => {
                 match futex::prepare(opcode, sqe) {
                     Ok(work) => work,
@@ -1980,11 +1977,11 @@ impl Ring {
                 Ok(work) => work,
                 Err(e) => return fail(request, e),
             },
+            // `io_send_zc_prep`: no `__pad2[0]` or `IOSQE_CQE_SKIP_SUCCESS`,
+            // before the notification is made, which any later failure posts
+            // too.
             net::OP_SEND_ZC | net::OP_SENDMSG_ZC => {
-                if u64_at(sqe, 48) != 0
-                    || u64_at(sqe, 56) != 0
-                    || flags & IOSQE_CQE_SKIP_SUCCESS != 0
-                {
+                if u64_at(sqe, 56) != 0 || flags & IOSQE_CQE_SKIP_SUCCESS != 0 {
                     return fail(request, Errno::EINVAL);
                 }
                 request.notif = Some(net::notification(sqe));
@@ -3956,7 +3953,7 @@ fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
 /// ended (`io_notif_flush` in `io_send_zc`), else after, as the request is
 /// freed (`io_send_zc_cleanup` after `io_queue_next`).
 fn notify(mut done: Done, request: &Request, more: bool) -> Done {
-    let Some(res) = request.notif else {
+    let Some((user_data, res)) = request.notif else {
         return done;
     };
     if more {
@@ -3971,7 +3968,7 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
     let dropped = matches!(&request.work, Work::Net(net) if net.dropped());
     let post = Deferred::Complete {
         done: Done {
-            user_data: request.user_data,
+            user_data,
             res: if dropped { 0 } else { res },
             flags: CQE_F_NOTIF,
             post: true,

@@ -3675,8 +3675,8 @@ mod tests {
         assert_eq!(read(v4), "1000\n");
         assert_eq!(read(v6), "100\n");
         assert_eq!(read(Net::IcmpRatemask), "6168\n");
-        assert_eq!(read(Net::IcmpPerSecond), "1000\n");
-        assert_eq!(read(Net::IcmpBurst), "50\n");
+        assert_eq!(read(Net::IcmpPerSecond), "10000\n");
+        assert_eq!(read(Net::IcmpBurst), "10000\n");
         // Milliseconds as the ticks of a kernel of 1000 a second: any `int`,
         // read back as it was written, as in master; 7.0 cut the magnitude
         // to 32 bits (afdf35cfae0d) and showed a negative one as an unsigned
@@ -3727,7 +3727,7 @@ mod tests {
         assert_eq!(write(mask, &long, 0), Ok(4094));
         assert_eq!(read(mask), "1\n");
         let other = crate::inet::Network::isolated(crate::users::first());
-        assert_eq!(net_line(&other, Net::IcmpBurst), b"50\n");
+        assert_eq!(net_line(&other, Net::IcmpBurst), b"10000\n");
         assert_eq!(
             lookup(b"/proc/sys/net/ipv6/icmp/ratelimit", Some(&network)),
             Some(Entry::Net(v6))

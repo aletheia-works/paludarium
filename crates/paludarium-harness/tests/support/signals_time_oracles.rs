@@ -70,7 +70,7 @@ fn native(binary: &str, mode: usize) -> String {
 #[test]
 fn write_restart_native_oracle() {
     build_signals_time();
-    support::bounded("oracles::write_restart_native_oracle", || {
+    bounded("oracles::write_restart_native_oracle", LIMIT, || {
         for restart in 0..=1 {
             let expected = native("write-restart-oracle", restart);
             let (mut k, mut t, mut m) = setup(Arc::new(WriteHost(AtomicBool::new(false))));
@@ -126,7 +126,7 @@ fn write_restart_native_oracle() {
 #[test]
 fn stop_continue_native_oracle() {
     build_signals_time();
-    support::bounded("oracles::stop_continue_native_oracle", || {
+    bounded("oracles::stop_continue_native_oracle", LIMIT, || {
         for mode in 0..7 {
             let expected = native("stop-continue-oracle", mode);
             let (mut k, mut t, mut m) = setup(Arc::new(RecordingHost::new()));
@@ -182,7 +182,7 @@ fn stop_continue_native_oracle() {
 #[test]
 fn realtime_order_native_oracle() {
     build_signals_time();
-    support::bounded("oracles::realtime_order_native_oracle", || {
+    bounded("oracles::realtime_order_native_oracle", LIMIT, || {
         let mut mismatches = Vec::new();
         println!(
             "native_same_process_queue_fifo={:?}",

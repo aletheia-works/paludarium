@@ -12054,7 +12054,7 @@ mod io_uring {
         let mut out = Vec::new();
         while head != tail {
             let at = r.rings + 64 + 16 * u64::from(head & 7);
-            let data = u64::from(u32_at(f, at));
+            let data = f.mem.read_u64(GuestAddr(at)).unwrap();
             out.push((data, u32_at(f, at + 8) as i32, u32_at(f, at + 12)));
             head = head.wrapping_add(1);
         }
@@ -14410,11 +14410,23 @@ mod io_uring {
         let message = net(SENDMSG_ZC, b, 0, msg, 0, 0, 0);
         assert_eq!(submit(&mut f, &[message]), [(1, 3, MORE), (1, 0, NOTIF)]);
         assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), 3);
-        // Before the notification is made: addr3, __pad2 and
-        // IOSQE_CQE_SKIP_SUCCESS are EINVAL alone, as is IOSQE_BUFFER_SELECT
-        // EOPNOTSUPP.
+        // The notification has the entry's addr3 for its user_data, if any,
+        // whether the send goes or fails.
+        let own = |e: [u8; 64]| with(e, 48, &(7u64 << 40).to_le_bytes());
         for (e, res) in [
-            (with(zc(b, 4, 0), 48, &[1]), -22),
+            (own(zc(b, 4, 0)), 4),
+            (own(message), 3),
+            (own(zc(b, 4, 1 << 4)), -22),
+        ] {
+            let done = [(1, res, MORE), (7 << 40, 0, NOTIF)];
+            assert_eq!(submit(&mut f, &[e]), done);
+            if res > 0 {
+                assert_eq!(f.ret(45, &[a, got, 16, 0, 0, 0]), res as u64);
+            }
+        }
+        // Before the notification is made: __pad2 and IOSQE_CQE_SKIP_SUCCESS
+        // are EINVAL alone, as is IOSQE_BUFFER_SELECT EOPNOTSUPP.
+        for (e, res) in [
             (with(zc(b, 4, 0), 56, &[1]), -22),
             (with(zc(b, 4, 0), 1, &[SKIP]), -22),
             (with(zc(b, 4, 0), 1, &[SELECT]), -95),
@@ -14548,8 +14560,8 @@ mod io_uring {
     }
 
     /// IORING_RECVSEND_FIXED_BUF: what a zero-copy send takes of its
-    /// registered buffer, what it refuses, and in which order, as Linux
-    /// 7.0's `io_send_zc` and `io_sendmsg_zc`.
+    /// registered buffer, what it refuses, and in which order, as on Linux
+    /// master.
     #[test]
     fn a_zero_copy_send_goes_from_a_registered_buffer() {
         const SEND_ZC: u8 = 47;
@@ -14615,15 +14627,27 @@ mod io_uring {
         put_message(&f, msg, &[]);
         assert_eq!(run(&mut f, &message(b)), 0);
         assert_eq!(f.ret(45, &[a, got, 64, 0, 0, 0]), 0);
-        // Outside the buffer, or of no buffer; and iovecs, which master
-        // takes.
+        // IORING_SEND_VECTORIZED: `len` iovecs, each in the buffer.
+        let vectored = |len: u32| net(SEND_ZC, b, 0, vec, len, 0, FIXED | VECTORIZED);
+        iovecs(&f, vec, &[(buf + 26, 6), (buf, 2), (buf + 15, 2)]);
+        for (len, data) in [(3u32, &b"012345abpq"[..]), (1, b"012345"), (0, b"")] {
+            assert_eq!(run(&mut f, &vectored(len)), data.len() as i32);
+            let n = f.ret(45, &[a, got, 64, 0, 0, 0]);
+            assert_eq!(
+                (n, bytes(&f, got, n as usize)),
+                (data.len() as u64, data.into())
+            );
+        }
+        assert_eq!(run(&mut f, &vectored(1025)), -22);
+        // Outside the buffer, or of no buffer.
         for (e, res) in [
             (send(b, buf - 1, 4), -14),
             (send(b, buf + 30, 3), -14),
             (send(b, u64::MAX, 4), -14),
             (send(b, buf, 0x7fff_f001), -14),
             (with(send(b, buf, 4), 40, &[1]), -14),
-            (net(SEND_ZC, b, 0, vec, 1, 0, FIXED | VECTORIZED), -22),
+            (with(vectored(1), 40, &[1]), -14),
+            (net(SEND_ZC, b, 0, 8, 1, 0, FIXED | VECTORIZED), -14),
         ] {
             assert_eq!(run(&mut f, &e), res);
         }
@@ -14635,25 +14659,25 @@ mod io_uring {
         ] {
             put_message(&f, msg, iov);
             assert_eq!(run(&mut f, &message(b)), res, "{iov:?}");
+            iovecs(&f, vec, iov);
+            let len = iov.len() as u32;
+            assert_eq!(run(&mut f, &vectored(len)), res, "{iov:?}");
         }
         assert_eq!(f.ret(45, &[a, got, 64, 0x40, 0, 0]), errno(Errno::EAGAIN));
-        // A send looks at its file before the buffer, a message after.
+        // Both look at their file before the buffer.
         let (_, write) = a_pipe(&mut f, DATA + 0x500);
         let (unix, _) = unix_pair(&mut f, 1);
         for (fd, file) in [(write, -88), (unix, -95)] {
             assert_eq!(run(&mut f, &send(fd, 0, 4)), file);
             put_message(&f, msg, &[(0, 4)]);
-            assert_eq!(run(&mut f, &message(fd)), -14);
-            put_message(&f, msg, &[(buf, 4)]);
             assert_eq!(run(&mut f, &message(fd)), file);
         }
     }
 
     /// A zero-copy send that waits keeps the registered buffer it found,
     /// whatever its slot gets, and the buffer's tag posts after the send's
-    /// notification, which holds it. With `IORING_RECVSEND_POLL_FIRST` a
-    /// message found its buffer before it waited, and a send looks for it
-    /// after, as on Linux 7.0.
+    /// notification, which holds it. With `IORING_RECVSEND_POLL_FIRST`
+    /// either looks for it after it waited, as on Linux master.
     #[test]
     fn a_zero_copy_send_that_waits_keeps_its_registered_buffer() {
         const SEND_ZC: u8 = 47;
@@ -14667,7 +14691,7 @@ mod io_uring {
             (SEND_ZC, false, true),
             (SENDMSG_ZC, false, true),
             (SEND_ZC, true, false),
-            (SENDMSG_ZC, true, true),
+            (SENDMSG_ZC, true, false),
         ] {
             let mut f = fixture();
             let (client, server) = transmit_stamps::connected(&mut f, 0);

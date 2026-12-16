@@ -71,6 +71,9 @@ DYNAMIC_SOURCES = frozenset(
         "crates/paludarium-host/src/terminal_tests.rs",
         # workspace_root() and the guest build only the differential tests use.
         "crates/paludarium-harness/src/lib.rs",
+        # Only the file its own child wrote in the same run, under target/:
+        # nothing of the repository.
+        "crates/paludarium-harness/src/bounded.rs",
         # The guest sources CORE_INSTRUCTIONS names, under tests/guests.
         "crates/paludarium-harness/src/coverage.rs",
     }

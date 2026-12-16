@@ -602,14 +602,14 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
                 crate::inet::read_raw(c, at, u64::from(to_len))?;
             }
             // `io_send_setup`: a registered buffer is looked for as it is
-            // sent, and Linux 7.0 takes no iovecs in it (master does,
-            // dce00c83035b).
-            if registered.is_some() {
-                return if vector.is_some() {
-                    Err(Errno::EINVAL)
-                } else {
-                    Ok(())
-                };
+            // sent, for the range or for the `len` iovecs at `buf`, which are
+            // read now.
+            if let Some(registered) = registered {
+                if let Some(vector) = vector {
+                    (*vector, registered.page_pieces) =
+                        super::registered_entries(c, buf, u64::from(*len))?;
+                }
+                return Ok(());
             }
             // `io_net_import_vec`: `len` iovecs at `buf`.
             if let Some(vector) = vector {
@@ -639,9 +639,8 @@ fn read_registered_message(c: &Context<'_>, at: u64) -> Result<(MessageHeader, u
 }
 
 /// Finds a zero-copy send's registered buffer, once, and what it sends of
-/// it, as offsets into its pages: `addr` and `len`, or its message's
-/// iovecs (`io_send_zc`'s `io_import_reg_buf`, `io_sendmsg_zc`'s
-/// `io_import_reg_vec`).
+/// it, as offsets into its pages: `addr` and `len`, or the iovecs its
+/// message or its `vector` has.
 fn import_registered(
     ring: &Ring,
     registered: &mut RegisteredSend,
@@ -653,14 +652,19 @@ fn import_registered(
         return Ok(());
     }
     let node = ring.buffer_slot(registered.index).ok_or(Errno::EFAULT)?;
-    let found = match message {
-        Some(message) => {
+    let found = match (message, &mut *vector) {
+        (Some(message), _) => {
             let found = super::within_vector(&node, &message.iov, registered.page_pieces)?;
             message.iov = found.pieces;
             message.pinned = Some(Arc::clone(&found.pages));
             found.pages
         }
-        None => {
+        (None, Some(vector)) => {
+            let found = super::within_vector(&node, vector, registered.page_pieces)?;
+            *vector = found.pieces;
+            found.pages
+        }
+        (None, None) => {
             let found = super::within(&node, buf, len)?;
             *vector = Some(found.pieces);
             found.pages
@@ -702,18 +706,25 @@ fn past_packet(buffers: &[(u64, usize)], base: Option<u64>) -> bool {
     false
 }
 
-/// The result of the notification of a zero-copy send whose entry is
-/// `sqe` (`io_send_zc_prep`): with `IORING_SEND_ZC_REPORT_USAGE`, and no
+/// The notification of a zero-copy send whose entry is `sqe`
+/// (`io_send_zc_prep`). Its `user_data` is the entry's `addr3`, or the
+/// send's own when that is 0. Its result is 0, or with
+/// `IORING_SEND_ZC_REPORT_USAGE`, and no
 /// other flag it does not know, `IORING_NOTIF_USAGE_ZC_COPIED`, as every
 /// send here copies its bytes, as Linux does over loopback and veth
 /// (`skb_orphan_frags_rx`), and a send of none was not zero-copy either.
-pub(super) fn notification(sqe: &[u8]) -> i32 {
+pub(super) fn notification(sqe: &[u8]) -> (u64, i32) {
+    let user_data = match u64_at(sqe, 48) {
+        0 => u64_at(sqe, 32),
+        own => own,
+    };
     let ioprio = u16_at(sqe, 2);
-    if ioprio & !ZC_FLAGS == 0 && ioprio & SEND_ZC_REPORT_USAGE != 0 {
+    let res = if ioprio & !ZC_FLAGS == 0 && ioprio & SEND_ZC_REPORT_USAGE != 0 {
         NOTIF_USAGE_ZC_COPIED
     } else {
         0
-    }
+    };
+    (user_data, res)
 }
 
 /// What a message's preparation reads (`io_msg_copy_hdr`): the `msghdr`
@@ -1198,14 +1209,6 @@ fn transfer(
         unreachable!()
     };
     let send = *send;
-    // `io_sendmsg_zc` finds its registered buffer before it looks at the
-    // file or waits. Linux master does after, as `io_send_zc`
-    // (403fec55bf93).
-    if let (Some(registered), Some(message)) = (&mut *registered, &mut *message)
-        && let Err(e) = import_registered(ring, registered, (*buf, *len), Some(message), vector)
-    {
-        return Issued::Done(-e.0, 0, true);
-    }
     let mask = if send {
         POLL_OUT_EVENTS
     } else if *msg_flags & MSG_ERRQUEUE != 0 {
@@ -1224,8 +1227,14 @@ fn transfer(
     if !polled && *flags & RECVSEND_POLL_FIRST != 0 {
         return Issued::Again(mask);
     }
-    if let (Some(registered), None) = (&mut *registered, &*message)
-        && let Err(e) = import_registered(ring, registered, (*buf, *len), None, vector)
+    if let Some(registered) = &mut *registered
+        && let Err(e) = import_registered(
+            ring,
+            registered,
+            (*buf, *len),
+            message.as_deref_mut(),
+            vector,
+        )
     {
         return Issued::Done(-e.0, 0, true);
     }

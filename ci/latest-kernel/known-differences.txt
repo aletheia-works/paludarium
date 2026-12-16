@@ -27,5 +27,4 @@ diff_processes linux::processes_sockstat there are no UDP-Lite lines any more; g
 diff_processes linux::uring_futex a cancel of all futex waits counts both
 diff_processes linux::uring_send_zc SEND_ZC takes the notification's user_data in addr3
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl
-diff_processes linux::veth_icmp_limit icmp_msgs_burst and icmp_msgs_per_sec are 10000 by default
 diff_processes linux::veth_ipv6_source about half of the TCP connections take the other of two equal paths than the route lookup gives

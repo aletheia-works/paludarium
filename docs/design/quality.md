@@ -28,6 +28,10 @@ is older than master (Linux 7.0 when this was written). So:
   than a differential test. Once the runner's kernel has master's behaviour,
   the row goes into the comparison.
 
+- A feature that only master has can instead have a case of its own, marked
+  `latest` in the `cases!` list, which must match on the newest tagged kernel
+  ([The latest kernel](#the-latest-kernel)).
+
 Every night the differential tests also run on the newest tagged Linux, which is
 close to master ([The latest kernel](#the-latest-kernel)).
 
@@ -223,10 +227,11 @@ release candidates included, rather than the runner's kernel
 (`latest-kernel.yml`). The kernel is Ubuntu's mainline build of the tag, with no
 patches of Ubuntu's; `ci/latest-kernel/kernel.json` pins its version, URLs and
 SHA-256, which are checked before it is used. The pin moves to a newer tag every
-week, in a pull request. As a runner cannot change its own kernel, both the native and the emulated side run in a virtual machine under KVM,
-set up as the `differential` job sets up the runner. Without KVM the job fails,
-as a CPU that QEMU emulates is not evidence. The native JIT's comparison and
-coverage do not run there.
+week, in a pull request. As a runner cannot change its own kernel, both the
+native and the emulated side run in a virtual machine under KVM, set up as the
+`differential` job sets up the runner. Without KVM the job fails, as a CPU that
+QEMU emulates is not evidence. The native JIT's comparison and coverage do not
+run there.
 
 `ci/latest-kernel/known-differences.txt` names the cases that differ there, one
 a line with a short reason. It is a list of work left to do, not a way to skip
@@ -242,6 +247,18 @@ tests:
 A listed case is compared only as a whole: while it is in the list, another
 difference in the same case goes unseen there. The runner's kernel still checks
 it on every pull request.
+
+A case of `diff_processes` marked `latest` is one only this job compares, for what
+only Linux master has:
+
+- It runs on the runner's kernel too, in every pull request. There it must run to
+  its end on both sides and differ; once that kernel gives the same, the case
+  fails until its mark is taken off. So no case leaves the comparison for good.
+- A difference in it beside the expected one goes unseen there. So its guest has
+  only rows that need master; a row an older kernel can match goes in an
+  ordinary case.
+- The line above it in the list says what only master has, and the summary of the
+  `differential` job names every such case.
 
 `ci-ok` does not need this job. A failure is reported as the other nightly checks'
 are, in the Issue that `nightly.yml` opens, which names the job. The job's summary

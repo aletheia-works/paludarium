@@ -3397,6 +3397,13 @@ mod tests {
         let fields = map(TYPE_HASH, 2).prog_struct();
         let at = map_member_offset("numa_node");
         assert_eq!(fields[at..at + 4], (-1i32).to_le_bytes());
+        // And with it, as the map asked: the flag is still the map's.
+        let mut any = shaped(TYPE_HASH, 2, 8, flag::NUMA_NODE, &Arc::default(), 1);
+        any.node = NO_NODE;
+        let fields = any.prog_struct();
+        assert_eq!(fields[at..at + 4], (-1i32).to_le_bytes());
+        let at = map_member_offset("map_flags");
+        assert_eq!(fields[at..at + 4], flag::NUMA_NODE.to_le_bytes());
     }
 
     /// bpf-prog-map-hash's rows of the values: each takes a multiple of 8

@@ -2743,6 +2743,10 @@ pub(crate) fn generated_place(
     if real == file {
         return Some((file, shown));
     }
+    // The call goes on by the number, through the same mount.
+    if let Some(through) = crate::proc_mounts::reached(&file) {
+        crate::proc_mounts::reach(&real, through);
+    }
     // The names the two share at their ends are the path below the
     // mount's root, so what is before them is the source and the place.
     let parts = |p: &[u8]| -> Vec<Vec<u8>> {
@@ -9774,8 +9778,14 @@ pub(crate) fn open_with(
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
         .and_then(|created| {
             // `file_get_write_access`, once it may be opened: of a regular
-            // file, which in the kernel's own mounts `/proc` alone has.
-            if flags & O_PATH == 0 && flags & 3 != 0 && in_proc(&p) {
+            // file, which in the kernel's own mounts `/proc` alone has; the
+            // open itself tells of a name that is not there.
+            if flags & O_PATH == 0
+                && flags & 3 != 0
+                && in_proc(&p)
+                && let Ok(Some((stat, ..))) = generated_stat(c, &p, true)
+                && stat.mode & 0o170000 == 0o100000
+            {
                 crate::permissions::want_write(c.files, &p, true)?;
             }
             Ok(created)

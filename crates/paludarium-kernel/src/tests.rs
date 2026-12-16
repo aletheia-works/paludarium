@@ -19872,6 +19872,35 @@ fn files_of_a_mounted_proc_are_covered_and_made_read_only() {
             assert_eq!(f.ret(137, &[file, OUT]), 0);
             assert_eq!(f.mem.read_u64(GuestAddr(OUT + 80)).unwrap() & 1, 1);
         }
+        // A name that is not there is not found, whichever the mount.
+        let none = at(&mut f, "sys/none");
+        for flags in [0, 1, 2, 0o101] {
+            assert_eq!(f.ret(2, &[none, flags, 0o644]), errno(Errno::ENOENT));
+        }
+        assert_eq!(f.ret(90, &[none, 0o644]), errno(Errno::ENOENT));
+        // Nor is a directory written, which is what an open says of it.
+        let sys = at(&mut f, "sys");
+        assert_eq!(f.ret(2, &[sys, 1, 0]), errno(Errno::EISDIR));
+        // The whole of it read-only, its files are by way of `self` too.
+        let read_only = |f: &mut Fixture, flag: u64| {
+            assert_eq!(f.ret(165, &[0, dir, 0, 32 | MS_BIND | flag, 0]), 0);
+        };
+        read_only(&mut f, 1);
+        for name in [
+            "self/coredump_filter".to_owned(),
+            "thread-self/comm".to_owned(),
+            format!("{pid}/coredump_filter"),
+        ] {
+            let file = at(&mut f, &name);
+            if name == "thread-self/comm" {
+                // Covered above by a mount of its own.
+                assert_eq!(f.ret(21, &[file, 2]), 0);
+                continue;
+            }
+            assert_eq!(f.ret(2, &[file, 1, 0]), errno(EROFS), "{base}/{name}");
+            assert_eq!(f.ret(21, &[file, 2]), errno(EROFS), "{base}/{name}");
+        }
+        read_only(&mut f, 0);
         // The rest is not read-only, nor is the file once unmounted.
         let file = at(&mut f, "self/oom_score_adj");
         assert_eq!(f.ret(166, &[file, 0]), 0);

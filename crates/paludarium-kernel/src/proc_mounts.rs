@@ -108,13 +108,14 @@ pub(crate) enum Through {
 }
 thread_local! {
     /// The files the running system call reached through mounts, the last
-    /// few of them: a call names two paths at most.
+    /// few of them: a call names two paths at most, each from a descriptor
+    /// perhaps, and each by the caller's number too for `self`.
     static REACHED: RefCell<Vec<Reached>> = const { RefCell::new(Vec::new()) };
 }
 /// Notes that the running system call reached the kernel's `file` `through`
 /// a mount of it.
 pub(crate) fn reach(file: &[u8], through: Through) {
-    const KEPT: usize = 4;
+    const KEPT: usize = 8;
     REACHED.with(|reached| {
         let mut reached = reached.borrow_mut();
         reached.retain(|one| one.file != file);

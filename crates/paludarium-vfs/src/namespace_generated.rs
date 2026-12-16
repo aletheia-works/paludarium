@@ -105,6 +105,8 @@ impl HostFs for GeneratedFs {
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         match self.backing() {
             Some(fs) => fs.open(path, flags, mode),
+            // The kernel opens each file it has, so it has none by this name.
+            None if path != self.0.path.as_slice() => Err(Errno::ENOENT),
             None => self.refused(Errno::EOPNOTSUPP),
         }
     }

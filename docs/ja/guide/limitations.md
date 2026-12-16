@@ -239,7 +239,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
   ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
-  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net` にあるものと `vm/drop_caches`、
+  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと `vm/drop_caches`、
   `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
   `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
@@ -1679,7 +1679,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （948e604aca8a。7.0 は入ります）。`pid_for_children` は、まだプロセスのない PID 名前空間も
   開きます（a3bdc23ba8ea。7.0 は `ENOENT`）。差分テストはこれらを比べず、単体テストで
   確かめています。
-- **名前空間**：ユーザーの名前空間には `user.max_*` の上限がありません。
+- **名前空間**：`/proc/sys/user` にあるのは名前空間の数の上限だけで、
+  `max_inotify_instances`、`max_inotify_watches`、`max_fanotify_groups`、
+  `max_fanotify_marks` はありません。どのユーザー名前空間のユーザーにも、`/proc/sys/fs` にある
+  マシンの上限を使います。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
+  `sysinfo` が示す 4 GiB から決めます。ネットワーク、PID、ユーザーの名前空間は、保つものが
+  なくなるとすぐ数から外れます（Linux では少し遅れることがあります）。あるユーザー名前空間の
+  資格情報で開いたファイルは、Linux と違い、その名前空間を数に残しません。
+  `/proc/<pid>/ns` のファイルのバインドマウントは、そのタスクがその時にいる名前空間を見せ、
+  どの名前空間も保ちません。Linux では、作ったときの名前空間のままで、それを保ちます。
   ダンプできないプロセスの
   `/proc` のファイルは最初の名前空間のルートのものです。Linux では、そのプロセスの
   名前空間がルートを対応させていればそのルートのものです。ネットワーク名前空間には、ループバックと、要求が作る veth の端のほかにインターフェースが

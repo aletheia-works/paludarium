@@ -4621,7 +4621,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   上のものです。
 
 - `/proc` にあるのは、ほかには `/proc/cpuinfo`（後述）、`/proc/key-users` と `/proc/keys`（前述）、`/proc/loadavg`、`/proc/locks`（前述）、`/proc/meminfo`、`/proc/stat`、`/proc/uptime`、`/proc/version` などほかのシステムのファイル（後述）、`/proc/net`、`/proc/sysvipc`（後述）、
-  `fs`、`kernel`、`net`、`vm` だけを持つ `/proc/sys`（後述）、
+  `fs`、`kernel`、`net`、`user`、`vm` だけを持つ `/proc/sys`（後述）、
   プロセスごとのディレクトリと、自分のプロセスのものです。`/proc/<pid>` は、その中のものを相対的に開けて、それらを並べる
   ディレクトリです。`/proc/self` はそこへの
   シンボリックリンク（0777、サイズ 0）で、`readlink` で PID になります。`lstat` と、
@@ -5204,6 +5204,25 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ファイルへの書き込みで `hostname` か `domainname` が変わると、開いたファイルごとに最初の
   ポーリングが、`POLLOUT` のない `POLLIN`、`POLLRDNORM`、`POLLERR`、`POLLPRI` を返します。
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
+
+- `/proc/sys/user` には、各ユーザーが持てる名前空間の数の上限が、開いたプロセスのユーザー
+  名前空間ごとにあります。`max_cgroup_namespaces`、`max_ipc_namespaces`、
+  `max_mnt_namespaces`、`max_net_namespaces`、`max_pid_namespaces`、
+  `max_time_namespaces`、`max_user_namespaces`、`max_uts_namespaces` で、0 から `INT_MAX`
+  までです（それ以外は `EINVAL`）。最初のユーザー名前空間では、`sysinfo` が示す 4 GiB の
+  マシンと同じく 16384、新しい名前空間では `INT_MAX` で始まります。root のモード 0644 の
+  ファイルに見えますが、書くために開けるのはその名前空間で `CAP_SYS_RESOURCE` を持つ者だけで、
+  root でもなければ開けません（`EACCES`）。
+
+  新しい名前空間は、それを持つユーザー名前空間で、作った者（実効ユーザー ID）の分として
+  数えます。その上の各ユーザー名前空間では、1 つ下の名前空間を作ったユーザーの分として
+  数えます。どれかがすでに上限なら、`unshare`、`clone`、`clone3` は `ENOSPC` で、どの数も
+  元のままです。数から外れるのは、名前空間を保つ最後のものがなくなったときです。保つのは、
+  タスク、`/proc/<pid>/ns` のファイルの記述子、その名前空間が持つか親である名前空間です。ネットワーク名前空間ではソケット、IPC 名前空間では共有メモリーの
+  セグメントのマッピング、PID とユーザーの名前空間では、終わってまだ待たれていないタスクも
+  保ちます。ほかの種類は、親がタスクの終わりを知る前に外れます。どこにも付いていないマウントの木
+  （`fsmount` と、`OPEN_TREE_CLONE` を付けた `open_tree` が作るもの）も、付けるか最後の記述子を
+  閉じるまで、マウント名前空間として数えます（上限では `ENOSPC`）。
 
 - `/proc/sys/vm` にあるのは `admin_reserve_kbytes`、`drop_caches`、`max_map_count`、`mmap_min_addr`、
   `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd`、

@@ -4410,7 +4410,7 @@ impl Kernel {
         crate::namespaces::check(flags, credentials.administers_own())?;
         let mut mounts = None;
         if flags & NAMESPACES != 0 {
-            let mut namespaces = own.unshared(flags, &credentials.user.0)?;
+            let mut namespaces = own.unshared(flags, &credentials.user.0, credentials.euid)?;
             crate::netconf::inherit_new(&namespaces, flags, self.files.network.as_ref());
             namespaces.user = Arc::clone(&credentials.user.0);
             if flags & NEWNS != 0 {
@@ -4860,8 +4860,12 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let mut child_namespaces =
-            own.for_child(namespaces, flags & 0x100 != 0, &credentials.user.0)?;
+        let mut child_namespaces = own.for_child(
+            namespaces,
+            flags & 0x100 != 0,
+            &credentials.user.0,
+            credentials.euid,
+        )?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         child_namespaces.user = Arc::clone(&credentials.user.0);
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {

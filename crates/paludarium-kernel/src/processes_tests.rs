@@ -8634,7 +8634,7 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let space = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
             .unwrap()
             .pid;
         // Its first task must be its init, 1.
@@ -8687,7 +8687,7 @@ mod set_tid {
         let owner =
             crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX, false).unwrap();
         let space = first
-            .for_child(CLONE_NEWPID, false, &owner.user.0)
+            .for_child(CLONE_NEWPID, false, &owner.user.0, 0)
             .unwrap()
             .pid;
         // The user who made the user namespace has every capability in it
@@ -8702,7 +8702,7 @@ mod set_tid {
         // The capability is checked before a new namespace's want of an
         // init, as in Linux master (39c8806e2d88).
         let new = first
-            .for_child(CLONE_NEWPID, false, crate::users::first())
+            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
             .unwrap()
             .pid;
         for (credentials, error) in [(user(), Errno::EPERM), (root(), Errno::EINVAL)] {
@@ -11938,4 +11938,361 @@ fn a_socketpair_that_fails_leaves_its_array() {
     assert_eq!(pair(1, 1, 0, DATA), 0);
     let numbers = m.read_u64(GuestAddr(DATA)).unwrap();
     assert_eq!((numbers as u32, (numbers >> 32) as u32), (3, 4));
+}
+/// `/proc/sys/user/max_*_namespaces` and what counts towards them
+/// ([`crate::namespace_counts`]).
+mod namespace_counts {
+    use super::*;
+    use crate::namespaces::{
+        CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWTIME,
+        CLONE_NEWUSER, CLONE_NEWUTS, Kind, Namespace,
+    };
+    const ENOSPC: Errno = Errno(28);
+    /// Each kind with its flag and its file's name.
+    const KINDS: [(Kind, u64, &str); 8] = [
+        (Kind::Mnt, CLONE_NEWNS, "mnt"),
+        (Kind::Uts, CLONE_NEWUTS, "uts"),
+        (Kind::Ipc, CLONE_NEWIPC, "ipc"),
+        (Kind::Pid, CLONE_NEWPID, "pid"),
+        (Kind::Cgroup, CLONE_NEWCGROUP, "cgroup"),
+        (Kind::Net, CLONE_NEWNET, "net"),
+        (Kind::Time, CLONE_NEWTIME, "time"),
+        (Kind::User, CLONE_NEWUSER, "user"),
+    ];
+    fn e(error: Errno) -> u64 {
+        error.to_syscall_return()
+    }
+    /// A task and its memory.
+    struct Task(Box<Kernel>, Thread, Arc<AddressSpace>);
+    impl Task {
+        fn first() -> Self {
+            let (k, t, m) = setup();
+            Self(Box::new(k), t, Arc::new(m))
+        }
+        fn call(&mut self, number: u64, args: &[u64]) -> u64 {
+            let mut a = [0; 6];
+            a[..args.len()].copy_from_slice(args);
+            syscall(&mut self.0, &mut self.1, &self.2, number, a)
+        }
+        fn path(&self, path: &str) -> u64 {
+            let bytes = format!("{path}\0");
+            self.2.write(GuestAddr(DATA), bytes.as_bytes()).unwrap();
+            DATA
+        }
+        fn open(&mut self, path: &str, flags: u64) -> u64 {
+            let path = self.path(path);
+            self.call(2, &[path, flags])
+        }
+        fn unshare(&mut self, flags: u64) -> u64 {
+            self.call(272, &[flags])
+        }
+        /// Writes `text` to the limit of `kind`: the bytes taken, or the
+        /// errno of the open or the write.
+        fn write(&mut self, kind: &str, text: &str) -> u64 {
+            let fd = self.open(&format!("/proc/sys/user/max_{kind}_namespaces"), 1);
+            if fd >= 1024 {
+                return fd;
+            }
+            let at = DATA + 0x800;
+            self.2.write(GuestAddr(at), text.as_bytes()).unwrap();
+            let r = self.call(1, &[fd, at, text.len() as u64]);
+            self.call(3, &[fd]);
+            r
+        }
+        fn limit(&mut self, kind: &str, most: u64) {
+            let text = most.to_string();
+            assert_eq!(self.write(kind, &text), text.len() as u64, "{kind}");
+        }
+        fn read(&mut self, kind: &str) -> String {
+            let fd = self.open(&format!("/proc/sys/user/max_{kind}_namespaces"), 0);
+            assert!(fd < 1024, "{kind}: {}", fd as i64);
+            let count = self.call(0, &[fd, DATA + 0x800, 64]) as usize;
+            self.call(3, &[fd]);
+            let mut bytes = vec![0; count];
+            self.2.read(GuestAddr(DATA + 0x800), &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        }
+        /// How many of `kind` count for kernel user `user` of `at`.
+        fn counted(&self, kind: Kind, at: &Namespace, user: u32) -> u64 {
+            let namespaces = self.0.group.namespaces(self.1.tid);
+            namespaces.ledger.counted(kind, at, user)
+        }
+        /// How many of `kind` count for root of the first user namespace.
+        fn made(&self, kind: Kind) -> u64 {
+            self.counted(kind, crate::users::first(), 0)
+        }
+        fn clone(&mut self, flags: u64) -> Self {
+            let pid = self.call(56, &[flags | 17]);
+            assert!(pid < 1 << 20, "{}", pid as i64);
+            let (mut k, t) = self.0.take_child().unwrap();
+            let m = k.take_spawn_memory().unwrap();
+            Self(k, t, m)
+        }
+        fn exit(&mut self) {
+            finish(&mut self.0, &mut self.1, &self.2, ExitStatus::Exited(0));
+        }
+        fn wait(&mut self, pid: u32) {
+            assert_eq!(self.call(61, &[u64::from(pid), 0, 0]), u64::from(pid));
+        }
+        /// Becomes user 1000, with no capability, its `/proc` files its own.
+        fn become_user(&mut self) {
+            assert_eq!(self.call(119, &[1000, 1000, 1000]), 0);
+            assert_eq!(self.call(117, &[1000, 1000, 1000]), 0);
+            assert_eq!(self.call(157, &[4, 1]), 0);
+        }
+    }
+
+    /// The first user namespace starts with half the threads of a machine
+    /// with 4 GiB, a new one with `INT_MAX`; each shows its own. Whoever has
+    /// `CAP_SYS_RESOURCE` in it writes, and nobody else, root neither, from
+    /// 0 to `INT_MAX`.
+    #[test]
+    fn each_user_namespace_has_limits_its_own_capability_writes() {
+        let mut a = Task::first();
+        for (_, _, kind) in KINDS {
+            assert_eq!(a.read(kind), "16384\n", "{kind}");
+        }
+        assert_eq!(a.write("uts", "7\n"), 2);
+        for bad in ["-1", "2147483648", "x"] {
+            assert_eq!(a.write("uts", bad), e(Errno::EINVAL), "{bad}");
+        }
+        assert_eq!(a.read("uts"), "7\n");
+        let mut user = a.clone(0);
+        user.become_user();
+        let access = |t: &mut Task, mode| {
+            let path = t.path("/proc/sys/user/max_uts_namespaces");
+            t.call(21, &[path, mode])
+        };
+        assert_eq!(user.write("uts", "8"), e(Errno::EACCES));
+        assert_eq!(access(&mut user, 4), 0);
+        assert_eq!(access(&mut user, 2), e(Errno::EACCES));
+        assert_eq!(user.unshare(CLONE_NEWUSER), 0);
+        assert_eq!(user.read("uts"), "2147483647\n");
+        assert_eq!(user.write("uts", "8"), 1);
+        assert_eq!(user.read("uts"), "8\n");
+        assert_eq!(a.read("uts"), "7\n");
+        // Root without the capability.
+        a.1.state.credentials.effective &= !crate::credentials::CAP_SYS_RESOURCE;
+        assert_eq!(a.write("uts", "9"), e(Errno::EACCES));
+        assert_eq!(access(&mut a, 1), e(Errno::EACCES));
+    }
+
+    /// At its limit a user makes no more of a kind with `unshare` or
+    /// `clone`, whatever the other kinds it asks for with it, which are
+    /// given back.
+    #[test]
+    fn a_refused_unshare_or_clone_leaves_the_counts_as_they_were() {
+        let mut a = Task::first();
+        let all = KINDS.iter().fold(0, |all, (_, flag, _)| all | flag);
+        for (kind, flag, name) in KINDS {
+            a.limit(name, 0);
+            for flags in [flag, all] {
+                assert_eq!(a.unshare(flags), e(ENOSPC), "unshare {name}");
+                // `clone` has no flag for a time namespace.
+                if flag != CLONE_NEWTIME {
+                    let flags = flags & !CLONE_NEWTIME;
+                    assert_eq!(a.call(56, &[flags | 17]), e(ENOSPC), "clone {name}");
+                }
+            }
+            for (other, _, _) in KINDS {
+                assert_eq!(a.made(other), 0, "{other:?} after {kind:?}");
+            }
+            a.limit(name, 1);
+        }
+        assert_eq!(a.unshare(CLONE_NEWUTS), 0);
+        assert_eq!(a.made(Kind::Uts), 1);
+        // The old one goes only once the new one is there.
+        assert_eq!(a.unshare(CLONE_NEWUTS), e(ENOSPC));
+        a.limit("uts", 2);
+        assert_eq!(a.unshare(CLONE_NEWUTS), 0);
+        assert_eq!(a.made(Kind::Uts), 1);
+    }
+
+    /// A `clone` that fails after its namespaces are made gives them back
+    /// too: `set_tid` here names a number in use.
+    #[test]
+    fn a_clone_that_fails_later_gives_its_namespaces_back() {
+        let mut a = Task::first();
+        let mut args = [0u64; 11];
+        args[0] = CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWNS;
+        args[4] = 17;
+        args[8] = DATA + 128;
+        args[9] = 1;
+        let bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        a.2.write(GuestAddr(DATA), &bytes).unwrap();
+        a.2.write(GuestAddr(DATA + 128), &1u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(a.call(435, &[DATA, 88]), e(Errno::EEXIST));
+        for (kind, _, _) in KINDS {
+            assert_eq!(a.made(kind), 0, "{kind:?}");
+        }
+    }
+
+    /// The refusal told is the first in the order the kinds are made in:
+    /// a mount, UTS or IPC namespace's before a PID namespace's `EINVAL`,
+    /// and that before the other kinds'.
+    #[test]
+    fn the_first_kind_refused_is_the_one_told() {
+        let mut a = Task::first();
+        assert_eq!(a.unshare(CLONE_NEWPID), 0);
+        assert_eq!(a.unshare(CLONE_NEWPID), e(Errno::EINVAL));
+        for (name, flag, told) in [
+            ("mnt", CLONE_NEWNS, ENOSPC),
+            ("uts", CLONE_NEWUTS, ENOSPC),
+            ("ipc", CLONE_NEWIPC, ENOSPC),
+            ("cgroup", CLONE_NEWCGROUP, Errno::EINVAL),
+            ("net", CLONE_NEWNET, Errno::EINVAL),
+            ("time", CLONE_NEWTIME, Errno::EINVAL),
+        ] {
+            a.limit(name, 0);
+            assert_eq!(a.unshare(CLONE_NEWPID | flag), e(told), "{name}");
+        }
+        // A user namespace's limit comes before the chroot's `EPERM`.
+        a.limit("user", 0);
+        let jail = a.path("/jail");
+        assert_eq!(a.call(83, &[jail, 0o755]), 0);
+        assert_eq!(a.call(161, &[jail]), 0);
+        assert_eq!(a.unshare(CLONE_NEWUSER), e(ENOSPC));
+    }
+
+    /// A namespace made in a nested user namespace counts for its maker
+    /// there and for the nested one's maker in the namespaces above, each
+    /// of which may refuse it.
+    #[test]
+    fn a_namespace_counts_up_to_the_first_user_namespace() {
+        let mut a = Task::first();
+        let mut b = a.clone(0);
+        b.become_user();
+        assert_eq!(b.unshare(CLONE_NEWUSER), 0);
+        let outer = Arc::clone(&b.1.state.credentials.user.0);
+        assert_eq!(b.write("uts", "1"), 1);
+        let mut c = b.clone(0);
+        assert_eq!(c.unshare(CLONE_NEWUTS), 0);
+        assert_eq!(b.counted(Kind::Uts, &outer, 1000), 1);
+        assert_eq!(b.counted(Kind::Uts, crate::users::first(), 1000), 1);
+        assert_eq!(b.unshare(CLONE_NEWUTS), e(ENOSPC));
+        // The first namespace's limit, though the nested one has room.
+        assert_eq!(b.write("uts", "9"), 1);
+        a.limit("uts", 1);
+        assert_eq!(b.unshare(CLONE_NEWUTS), e(ENOSPC));
+        assert_eq!(b.counted(Kind::Uts, &outer, 1000), 1);
+        // Root of the first namespace has a count of its own.
+        assert_eq!(a.unshare(CLONE_NEWUTS), 0);
+        c.exit();
+        assert_eq!(b.unshare(CLONE_NEWUTS), 0);
+    }
+
+    /// A task that ends lets go of its namespaces before its parent can
+    /// learn of it, but of its PID and user ones only as it is reaped.
+    #[test]
+    fn a_zombie_keeps_its_pid_and_user_namespaces_alone() {
+        let mut a = Task::first();
+        let all = KINDS.iter().fold(0, |all, (_, flag, _)| all | flag);
+        let mut b = a.clone(all & !CLONE_NEWTIME);
+        assert_eq!(b.unshare(CLONE_NEWTIME), 0);
+        for (kind, _, _) in KINDS {
+            assert_eq!(a.made(kind), 1, "{kind:?}");
+        }
+        b.exit();
+        let kept = |kind| u64::from(matches!(kind, Kind::Pid | Kind::User));
+        for (kind, _, _) in KINDS {
+            assert_eq!(a.made(kind), kept(kind), "{kind:?}");
+        }
+        let pid = b.1.tid;
+        drop(b);
+        a.wait(pid);
+        for (kind, _, _) in KINDS {
+            assert_eq!(a.made(kind), 0, "{kind:?}");
+        }
+    }
+
+    /// A descriptor of a namespace's file keeps it counted, and the user
+    /// namespace it counts in, once no task is in it.
+    #[test]
+    fn a_descriptor_keeps_a_namespace_counted() {
+        let mut a = Task::first();
+        let mut b = a.clone(CLONE_NEWUSER | CLONE_NEWUTS);
+        let pid = b.1.tid;
+        let fd = a.open(&format!("/proc/{pid}/ns/uts"), 0);
+        assert!(fd < 1024, "{}", fd as i64);
+        b.exit();
+        drop(b);
+        a.wait(pid);
+        assert_eq!((a.made(Kind::Uts), a.made(Kind::User)), (1, 1));
+        assert_eq!(a.call(3, &[fd]), 0);
+        assert_eq!((a.made(Kind::Uts), a.made(Kind::User)), (0, 0));
+    }
+
+    /// A socket keeps its network namespace counted, and an attached
+    /// segment its IPC namespace, once the task has left them.
+    #[test]
+    fn a_socket_and_a_segment_keep_their_namespaces_counted() {
+        let mut a = Task::first();
+        assert_eq!(a.unshare(CLONE_NEWNET | CLONE_NEWIPC), 0);
+        let socket = a.call(41, &[2, 2, 0]);
+        assert!(socket < 1024, "{}", socket as i64);
+        let id = a.call(29, &[0, 4096, 0o1600]);
+        let at = a.call(30, &[id, 0, 0]);
+        assert_eq!(at % 4096, 0, "{}", at as i64);
+        assert_eq!(a.unshare(CLONE_NEWNET | CLONE_NEWIPC), 0);
+        assert_eq!((a.made(Kind::Net), a.made(Kind::Ipc)), (2, 2));
+        assert_eq!(a.call(3, &[socket]), 0);
+        assert_eq!(a.call(11, &[at, 4096]), 0);
+        assert_eq!((a.made(Kind::Net), a.made(Kind::Ipc)), (1, 1));
+    }
+
+    /// A detached mount tree counts as a mount namespace until its
+    /// descriptor closes or it is attached, and a namespace that
+    /// `OPEN_TREE_NAMESPACE` makes until its descriptor closes. At the limit
+    /// `fsmount` and `open_tree` are refused.
+    #[test]
+    fn a_detached_tree_counts_as_a_mount_namespace() {
+        const CLONE: u64 = 1;
+        const NAMESPACE: u64 = 2;
+        let mut a = Task::first();
+        let here = -100i64 as u64;
+        let tmpfs = |a: &mut Task| {
+            let kind = a.path("tmpfs");
+            let context = a.call(430, &[kind, 0]);
+            assert_eq!(a.call(431, &[context, 6, 0, 0, 0]), 0);
+            let tree = a.call(432, &[context, 0, 0]);
+            a.call(3, &[context]);
+            tree
+        };
+        let open_tree = |a: &mut Task, path: &str, flags| {
+            let path = a.path(path);
+            a.call(428, &[here, path, flags])
+        };
+        let dir = a.path("/on");
+        assert_eq!(a.call(83, &[dir, 0o755]), 0);
+        let tree = tmpfs(&mut a);
+        assert!(tree < 1024, "{}", tree as i64);
+        assert_eq!(a.made(Kind::Mnt), 1);
+        a.2.write(GuestAddr(DATA), b"\0/on\0").unwrap();
+        // move_mount(tree, "", AT_FDCWD, "/on", MOVE_MOUNT_F_EMPTY_PATH)
+        assert_eq!(a.call(429, &[tree, DATA, here, DATA + 1, 4]), 0);
+        assert_eq!(a.made(Kind::Mnt), 0);
+        assert_eq!(a.call(3, &[tree]), 0);
+        for flags in [CLONE, NAMESPACE] {
+            let tree = open_tree(&mut a, "/on", flags);
+            assert!(tree < 1024, "{flags}: {}", tree as i64);
+            assert_eq!(a.made(Kind::Mnt), 1, "{flags}");
+            let twin = a.call(32, &[tree]);
+            assert_eq!(a.call(3, &[tree]), 0);
+            assert_eq!(a.made(Kind::Mnt), 1, "{flags}");
+            assert_eq!(a.call(3, &[twin]), 0);
+            assert_eq!(a.made(Kind::Mnt), 0, "{flags}");
+        }
+        a.limit("mnt", 0);
+        assert_eq!(tmpfs(&mut a), e(ENOSPC));
+        for flags in [CLONE, NAMESPACE] {
+            assert_eq!(open_tree(&mut a, "/on", flags), e(ENOSPC));
+        }
+        // What is found first is told first.
+        assert_eq!(open_tree(&mut a, "/none", CLONE), e(Errno::ENOENT));
+        let file = a.path("/file");
+        assert!(a.call(2, &[file, 0o101, 0o644]) < 1024);
+        assert_eq!(open_tree(&mut a, "/file", NAMESPACE), e(Errno::ENOTDIR));
+        assert_eq!(a.made(Kind::Mnt), 0);
+    }
 }

@@ -4690,6 +4690,7 @@ mod tests {
                 crate::namespaces::CLONE_NEWPID,
                 false,
                 crate::users::first(),
+                0,
             )
             .unwrap();
         namespaces.pid.enter(3, &[]).unwrap();

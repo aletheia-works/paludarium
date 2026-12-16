@@ -5473,7 +5473,7 @@ kernel.
 
 - The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/key-users` and `/proc/keys` (above), `/proc/loadavg`, `/proc/locks` (above),
   `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/version` and the other system files (below), `/proc/net` and `/proc/sysvipc` (below), `/proc/sys` with only
-  `fs`, `kernel`, `net` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
+  `fs`, `kernel`, `net`, `user` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
   directory its entries can be opened relative to and that lists them, and `/proc/self`, a
   symbolic link to it (0777, size 0) that `readlink` resolves to the PID:
   `lstat`, and `fstatat` or `statx` with `AT_SYMLINK_NOFOLLOW`, give the
@@ -6168,6 +6168,28 @@ kernel.
   namespace, the first poll of each open file description gives `POLLIN`,
   `POLLRDNORM`, `POLLERR` and `POLLPRI` and no `POLLOUT`. A `dup` and a child
   share what it has seen, and a poll of an epoll that watches it is one too.
+
+- `/proc/sys/user` has the limits of the opener's user namespace on how many
+  namespaces each user may have: `max_cgroup_namespaces`,
+  `max_ipc_namespaces`, `max_mnt_namespaces`, `max_net_namespaces`,
+  `max_pid_namespaces`, `max_time_namespaces`, `max_user_namespaces` and
+  `max_uts_namespaces`, from 0 to `INT_MAX` (`EINVAL`). The first user
+  namespace's are 16384 at first, as on a machine with the 4 GiB `sysinfo`
+  reports, and a new one's `INT_MAX`. They show as root's files of mode
+  0644, but whoever has `CAP_SYS_RESOURCE` in the namespace may open them to
+  write, and nobody else, root neither (`EACCES`).
+
+  A new namespace counts for its maker (the effective user ID) in the user
+  namespace that owns it, and in each one above for the user who made the one
+  below it. Where one of them has its limit already, `unshare`, `clone` and
+  `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
+  counting when the last thing that keeps it goes: a task, a descriptor of its
+  `/proc/<pid>/ns` file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
+  of a shared memory segment, and for a PID or user namespace a task that has
+  ended but is not yet waited for. The others go before the task's parent can
+  learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
+  `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too
+  (`ENOSPC`), until it is attached or its last descriptor closes.
 
 - `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
   `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,

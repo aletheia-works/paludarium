@@ -451,6 +451,9 @@ pub(crate) struct Network {
     /// The user namespace that owns its network namespace, whose
     /// `CAP_NET_ADMIN` changes it; none for the first one's.
     owner: Option<Arc<crate::namespaces::Namespace>>,
+    /// Its network namespace's place in its maker's count, which its sockets
+    /// keep too.
+    counted: OnceLock<Arc<crate::namespace_counts::Counted>>,
     /// Whose the files of its `/proc/net` are: that namespace's root as it
     /// was mapped when the network namespace was made, else the first's
     /// (`proc_net_ns_init`).
@@ -508,6 +511,7 @@ impl Network {
             sockets: Mutex::default(),
             made: Mutex::new(Vec::new()),
             owner: None,
+            counted: OnceLock::new(),
             proc_owner: (0, 0),
             tcp_metrics: Arc::default(),
             mib: Arc::default(),
@@ -535,6 +539,10 @@ impl Network {
             expired: Mutex::new(Vec::new()),
             ..Self::new(NetworkPolicy::default())
         }
+    }
+    /// Its namespace counts as `counted`, as long as anything holds this.
+    pub(crate) fn counts_as(&self, counted: &Arc<crate::namespace_counts::Counted>) {
+        let _ = self.counted.set(Arc::clone(counted));
     }
     /// Its namespace's cookie (`net_cookie`).
     pub(crate) fn cookie(&self) -> u64 {

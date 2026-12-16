@@ -3163,7 +3163,10 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 && mount_says(c.files, &at, ST_NOEXEC) {
         return Err(Errno::EACCES);
     }
-    crate::permissions::permission(&creds, &stat, mode as u32)?;
+    match crate::sysctl::entry(c, &at) {
+        Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
+        _ => crate::permissions::permission(&creds, &stat, mode as u32)?,
+    }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {

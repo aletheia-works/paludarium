@@ -32,7 +32,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{MemFs, NewTmpfs, Propagation, Settings, Target, mount_flags as mnt};
 
 use crate::kstrto;
-use crate::namespaces::Namespace;
+use crate::namespaces::{Kind, Namespace};
 use crate::syscalls::{Context, Outcome};
 
 mod bpffs;
@@ -435,13 +435,19 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
         let owner = Arc::clone(&c.process.credentials.user.0);
         let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
+        let mut counted = None;
         let table = c.files.namespaced().new_namespace(
             &found,
             follow,
-            flags & AT_RECURSIVE != 0,
-            foreign,
+            (flags & AT_RECURSIVE != 0, foreign),
+            || {
+                let maker = c.process.credentials.euid;
+                counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
+                Ok(())
+            },
         )?;
-        let namespace = namespaces.new_mount(&owner, Arc::clone(&table));
+        let counted = counted.ok_or(Errno::EINVAL)?;
+        let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
         crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
         let file = crate::namespaces::NamespaceFile::new(namespace, 0);
         return c
@@ -465,10 +471,18 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     }
     let recurse = flags & AT_RECURSIVE != 0;
     let (point, pin) = match found {
-        Some(found) => c.files.namespaced().clone_tree(&found, follow, recurse)?,
+        Some(found) => {
+            let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
+            c.files
+                .namespaced()
+                .clone_tree(&found, follow, recurse, admit)?
+        }
         None => {
             let generated = crate::files::generated_source(c, dfd, raw, follow)?;
-            c.files.namespaced().clone_generated(generated, recurse)?
+            let counted = count_detached(c)?;
+            let (point, pin) = c.files.namespaced().clone_generated(generated, recurse)?;
+            pin.keep_while_detached(counted);
+            (point, pin)
         }
     };
     let fd = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0)?;
@@ -478,6 +492,17 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         c.files.keep_mount(fd as u32, pin);
     }
     Ok(fd)
+}
+
+/// Counts a detached mount tree the caller makes, which Linux keeps in a
+/// mount namespace of its own: for the caller, in the user namespace that
+/// owns its mount namespace (`ENOSPC` at the limit).
+fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counted>, Errno> {
+    let namespaces = c.group.namespaces(c.tid);
+    let owner = namespaces.mnt.owner_shared();
+    namespaces
+        .ledger
+        .count(Kind::Mnt, &owner, c.process.credentials.euid)
 }
 
 /// `move_mount(from_dfd, from_path, to_dfd, to_path, flags)`, as Linux

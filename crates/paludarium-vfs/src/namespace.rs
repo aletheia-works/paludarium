@@ -205,7 +205,12 @@ struct Token {
     /// `MNT_EXPIRE`'s mark (`mnt_expiry_mark`), which any use of the
     /// mount clears (`mntput`).
     expiry: AtomicBool,
+    /// What the root of a detached tree keeps until it is attached or its
+    /// last pin goes ([`MountPin::keep_while_detached`]).
+    kept: Mutex<Option<WhileDetached>>,
 }
+/// Anything a detached tree keeps.
+type WhileDetached = Arc<dyn std::any::Any + Send + Sync>;
 thread_local! {
     /// Whether this thread's lookups now leave expiry marks ([`keeping_expiry`]).
     static KEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -250,6 +255,7 @@ impl Token {
             writers: AtomicUsize::new(0),
             state,
             expiry: AtomicBool::new(false),
+            kept: Mutex::default(),
         })
     }
 }
@@ -288,6 +294,12 @@ impl MountPin {
         pin.take();
         pin
     }
+    /// Keeps `what` with the detached tree whose root this is a pin of
+    /// ([`NamespacedFs::clone_tree`]), until it is attached to a namespace
+    /// or its last pin goes.
+    pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
+        *lock(&self.0.token().kept) = Some(what);
+    }
     fn take(&self) {
         let token = self.0.token();
         token.pins.fetch_add(1, Ordering::SeqCst);
@@ -308,7 +320,10 @@ impl Drop for MountPin {
     fn drop(&mut self) {
         let token = self.0.token();
         token.used();
-        token.pins.fetch_sub(1, Ordering::SeqCst);
+        if token.pins.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let kept = lock(&token.kept).take();
+            drop(kept);
+        }
         if self.1 {
             token.writers.fetch_sub(1, Ordering::SeqCst);
             token.state.writers.fetch_sub(1, Ordering::SeqCst);
@@ -2067,16 +2082,20 @@ impl NamespacedFs {
     /// anonymous mount namespace). It is named by the path this gives,
     /// which a walk takes into it, and kept while the [`MountPin`] this
     /// gives, or any other on its root, lasts; [`Self::move_mount`]
-    /// attaches it.
+    /// attaches it. Once the source is found and before it is copied,
+    /// `admit` may refuse it, and gives what the tree is to keep while it is
+    /// detached ([`MountPin::keep_while_detached`]).
     pub fn clone_tree(
         &self,
         source: &[u8],
         follow: bool,
         recurse: bool,
+        admit: impl FnOnce() -> Result<Arc<dyn std::any::Any + Send + Sync>, Errno>,
     ) -> Result<(Vec<u8>, MountPin), Errno> {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk(&entries, source, follow, false, true)?;
+        let kept = admit()?;
         let mut new = self.copies(&entries, &from, 0, b"/", recurse, false)?;
         let id = new[0].id();
         let point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
@@ -2085,6 +2104,7 @@ impl NamespacedFs {
         }
         new[0].parent = id;
         let pin = MountPin::new(&new[0].token, false);
+        pin.keep_while_detached(kept);
         self.table.update(|entries| {
             entries.extend(new);
             Ok(())
@@ -2103,13 +2123,14 @@ impl NamespacedFs {
     /// mount with mounts below the source is `EINVAL`, as it would show
     /// what they cover, and each copy is locked with its flags
     /// (`lock_mnt_tree`). The root is locked too when this namespace's
-    /// root is.
+    /// root is. Once the source is known to be a directory, `admit` may
+    /// refuse the namespace, before anything else does.
     pub fn new_namespace(
         &self,
         source: &[u8],
         follow: bool,
-        recurse: bool,
-        foreign: bool,
+        (recurse, foreign): (bool, bool),
+        admit: impl FnOnce() -> Result<(), Errno>,
     ) -> Result<Arc<MountTable>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
@@ -2117,6 +2138,7 @@ impl NamespacedFs {
         if self.lstat(&entries, &from)?.mode & S_IFMT != S_IFDIR {
             return Err(Errno::ENOTDIR);
         }
+        admit()?;
         let numbers = &self.table.numbers;
         let namespace = next_namespace_id();
         let below = numbers.unique();
@@ -2514,6 +2536,9 @@ impl NamespacedFs {
             }
             Ok(())
         })?;
+        // No longer detached, if it was.
+        let kept = lock(&old.token.kept).take();
+        drop(kept);
         self.table.tell(&told);
         // The moved tree propagates from its new parent as a new mount does.
         let moved = self.table.snapshot();

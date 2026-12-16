@@ -142,7 +142,14 @@
 //! drops as its value says, 2 evicting the evictable fanotify marks of the
 //! inodes nothing uses ([`crate::fanotify::Registry::evict`]).
 //!
-//! Each file is the opener's IPC namespace's ([`crate::mqueue::Limits`]),
+//! `/proc/sys/user` has how many namespaces of each kind a user of the
+//! opener's own user namespace may have (`max_user_namespaces` and its like,
+//! [`crate::namespace_counts`]), as `kernel/ucount.c` has them: unsigned
+//! longs from 0 to `INT_MAX` (`proc_doulongvec_minmax`), root's of mode
+//! 0644, which whoever has `CAP_SYS_RESOURCE` in that user namespace may
+//! open to write and nobody else, root neither.
+//!
+//! Each of the other files is the opener's IPC namespace's ([`crate::mqueue::Limits`]),
 //! so a new namespace shows Linux's defaults again. A read gives the value
 //! and a newline from the start of the file, nothing from elsewhere; a
 //! write at the start sets it as Linux's `proc_dointvec_minmax` reads one
@@ -160,7 +167,8 @@
 use crate::events::{DEFAULT_POLLMASK, ReadinessHub};
 use crate::ipc::IPCMNI;
 use crate::mqueue::{HARD_MSGMAX, HARD_MSGSIZEMAX, Limits, Queues};
-use crate::namespaces::Namespace;
+use crate::namespace_counts::{Ledger, MOST};
+use crate::namespaces::{Kind as NamespaceKind, Namespace};
 use crate::netconf::Target;
 use crate::syscalls::Context;
 use crate::users::Ids as Kind;
@@ -201,6 +209,8 @@ pub(crate) enum Directory {
     Seccomp,
     /// `vm`, which has `drop_caches` alone.
     Vm,
+    /// `user`, of the limits of the user namespace of who looks ([`USER`]).
+    User,
     /// `net`, and in it `ipv4`, `ipv6`, their `conf` and a device's
     /// directory in each, and IPv6's `icmp`.
     Net,
@@ -1269,6 +1279,28 @@ pub(crate) enum Entry {
     /// `/proc/sys/kernel/ns_last_pid`, the last number the reader's PID
     /// namespace handed out in turn.
     NsLastPid,
+    /// A file of `/proc/sys/user`, of the reader's user namespace.
+    User(NamespaceKind),
+}
+
+/// The files of `/proc/sys/user`: how many namespaces of each kind a user
+/// of the caller's user namespace may have
+/// ([`crate::namespace_counts`]).
+const USER: [(&[u8], NamespaceKind); 8] = [
+    (b"max_cgroup_namespaces", NamespaceKind::Cgroup),
+    (b"max_ipc_namespaces", NamespaceKind::Ipc),
+    (b"max_mnt_namespaces", NamespaceKind::Mnt),
+    (b"max_net_namespaces", NamespaceKind::Net),
+    (b"max_pid_namespaces", NamespaceKind::Pid),
+    (b"max_time_namespaces", NamespaceKind::Time),
+    (b"max_user_namespaces", NamespaceKind::User),
+    (b"max_uts_namespaces", NamespaceKind::Uts),
+];
+/// The file `name` of `/proc/sys/user`.
+fn user_entry(name: &[u8]) -> Option<Entry> {
+    USER.iter()
+        .find(|(known, _)| *known == name)
+        .map(|&(_, kind)| Entry::User(kind))
 }
 
 /// The entry under `/proc/sys/net` that `rest` (the path after it) names,
@@ -1368,6 +1400,7 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
         b"/kernel/random" => Some(Entry::Directory(Directory::Random)),
         b"/kernel/seccomp" => Some(Entry::Directory(Directory::Seccomp)),
         b"/kernel/seccomp/actions_avail" => Some(Entry::Constant(Constant::ActionsAvail)),
+        b"/user" => Some(Entry::Directory(Directory::User)),
         b"/vm" => Some(Entry::Directory(Directory::Vm)),
         b"/vm/admin_reserve_kbytes" => Some(Entry::Kernel(Kernel::AdminReserveKbytes)),
         b"/vm/drop_caches" => Some(Entry::DropCaches),
@@ -1383,6 +1416,9 @@ fn lookup(path: &[u8], network: Option<&crate::inet::Network>) -> Option<Entry> 
                 && (rest.is_empty() || rest.starts_with(b"/"))
             {
                 return net_entry(rest, network?);
+            }
+            if let Some(name) = rest.strip_prefix(b"/user/") {
+                return user_entry(name);
             }
             if let Some(name) = rest.strip_prefix(b"/kernel/keys/") {
                 return KEYS
@@ -1442,8 +1478,10 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"fs", DT_DIR),
             (b"kernel", DT_DIR),
             (b"net", DT_DIR),
+            (b"user", DT_DIR),
             (b"vm", DT_DIR),
         ],
+        Directory::User => USER.iter().map(|&(name, _)| (name, DT_REG)).collect(),
         Directory::Vm => vec![
             (b"admin_reserve_kbytes", DT_REG),
             (b"drop_caches", DT_REG),
@@ -1550,7 +1588,9 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
 fn parent(directory: Directory) -> Option<Directory> {
     Some(match directory {
         Directory::Sys => return None,
-        Directory::Fs | Directory::Kernel | Directory::Net | Directory::Vm => Directory::Sys,
+        Directory::Fs | Directory::Kernel | Directory::Net | Directory::User | Directory::Vm => {
+            Directory::Sys
+        }
         Directory::Mqueue | Directory::Inotify | Directory::Fanotify => Directory::Fs,
         Directory::Yama | Directory::Keys | Directory::Random | Directory::Seccomp => {
             Directory::Kernel
@@ -1581,9 +1621,11 @@ fn child(
             b"fs" => dir(Directory::Fs),
             b"kernel" => dir(Directory::Kernel),
             b"net" => dir(Directory::Net),
+            b"user" => dir(Directory::User),
             b"vm" => dir(Directory::Vm),
             _ => None,
         },
+        Directory::User => user_entry(name),
         Directory::Vm => match name {
             b"admin_reserve_kbytes" => Some(Entry::Kernel(Kernel::AdminReserveKbytes)),
             b"drop_caches" => Some(Entry::DropCaches),
@@ -1701,6 +1743,30 @@ fn owner(c: &Context<'_>) -> (u32, u32) {
     (
         user.kernel_of(Kind::User, 0).unwrap_or(0),
         user.kernel_of(Kind::Group, 0).unwrap_or(0),
+    )
+}
+
+/// Whether `credentials` may use a file of their `/proc/sys/user` in each way
+/// of `mode`, as `access` asks, its mode and owner aside: anyone to read,
+/// [`Writers::UserAdmin`] to write, and nobody to run (`EACCES`).
+pub(crate) fn user_access(
+    credentials: &crate::credentials::Credentials,
+    mode: u64,
+) -> Result<(), Errno> {
+    let writers = Writers::UserAdmin(Arc::clone(&credentials.user.0));
+    if mode & 1 != 0 || mode & 2 != 0 && !writers.allow(credentials) {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+/// The limit `/proc/sys/user` has for namespaces of `kind`, of the caller's
+/// user namespace.
+fn user_value(c: &Context<'_>, kind: NamespaceKind) -> Value {
+    Value::User(
+        Arc::clone(&c.group.namespaces(c.tid).ledger),
+        Arc::clone(&c.process.credentials.user.0),
+        kind,
     )
 }
 
@@ -1997,6 +2063,11 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
                 ..crate::proc::stat(line(pid_space(c).pid_max() as i32).len())
             }
         }
+        // Root's of mode 0644, whoever may write it ([`Writers::UserAdmin`]).
+        Entry::User(kind) => FileStat {
+            mode: 0o100_644,
+            ..crate::proc::stat(user_value(c, kind).line().len())
+        },
         // Mode 0200: root may only write it.
         Entry::DropCaches => FileStat {
             mode: 0o100_200,
@@ -2270,6 +2341,10 @@ pub(crate) fn open(
             Value::NsLastPid(Arc::clone(c.processes), pid_space(c)),
             Writers::PidRestorer(pid_space(c)),
         ),
+        Entry::User(kind) => (
+            user_value(c, kind),
+            Writers::UserAdmin(Arc::clone(&c.process.credentials.user.0)),
+        ),
         Entry::Inotify(file) => (
             Value::Inotify(Arc::clone(&c.files.caches.notify), file),
             Writers::Root,
@@ -2349,6 +2424,10 @@ enum Writers {
     /// namespace that owns this PID namespace (`pid_ns_ctl_handler`), asked
     /// at the write, not at the open.
     PidRestorer(Arc<Namespace>),
+    /// Whoever has `CAP_SYS_RESOURCE` in this user namespace, and not root
+    /// without it: the files of `/proc/sys/user` are mode 0666 to them and
+    /// 0444 to everyone else.
+    UserAdmin(Arc<Namespace>),
 }
 
 impl Writers {
@@ -2361,6 +2440,9 @@ impl Writers {
                 let owner = space.owner();
                 credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
                     || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
+            }
+            Self::UserAdmin(user) => {
+                credentials.capable_in(crate::credentials::CAP_SYS_RESOURCE, user)
             }
             Self::NetAdmin(_) => credentials.euid == 0 || self.net_admin(credentials),
             Self::PidAdmin(pid) => {
@@ -2432,6 +2514,9 @@ enum Value {
     /// The last number the PID namespace of who opened it handed out in
     /// turn (`kernel.ns_last_pid`), which the processes keep for the first.
     NsLastPid(Arc<crate::processes::Processes>, Arc<Namespace>),
+    /// How many namespaces of a kind each user of the user namespace of who
+    /// opened it may have.
+    User(Arc<Ledger>, Arc<Namespace>, NamespaceKind),
 }
 
 /// A file of `/proc/sys/net` as opened: of the opener's network
@@ -2756,6 +2841,10 @@ impl Value {
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::NsLastPid(processes, pid) => line(processes.last_pid(pid) as i32),
+            Self::User(ledger, user, kind) => {
+                // At most [`MOST`].
+                line(ledger.limit(user, *kind).load(Ordering::SeqCst) as i32)
+            }
             Self::Constant(file, machine, host) => file
                 .int()
                 .map_or_else(|| file.string(machine, host.as_ref()), line),
@@ -2839,6 +2928,11 @@ impl Value {
                 processes.set_last_pid(pid, value as u32);
                 Ok(consumed)
             }
+            Self::User(ledger, user, kind) => {
+                let (value, consumed) = scan_to_most(buf)?;
+                ledger.limit(user, *kind).store(value, Ordering::SeqCst);
+                Ok(consumed)
+            }
             // Taken whole by [`NetFile::take`], [`Uts::write`] and
             // [`SettingFile::take`].
             Self::Net(_) | Self::Uts(_) | Self::Constant(..) => Err(Errno::EINVAL),
@@ -2857,11 +2951,7 @@ impl Value {
                     limits.events.store(value, Ordering::SeqCst);
                     return Ok(consumed);
                 }
-                // `proc_doulongvec_minmax`, from 0 to `INT_MAX`.
-                let (negative, value, consumed) = scan(buf)?;
-                if negative || value > i32::MAX as u64 {
-                    return Err(Errno::EINVAL);
-                }
+                let (value, consumed) = scan_to_most(buf)?;
                 let limit = if *file == Inotify::UserInstances {
                     &limits.instances
                 } else {
@@ -2882,10 +2972,7 @@ impl Value {
                     int.store(value, Ordering::SeqCst);
                     return Ok(consumed);
                 }
-                let (negative, value, consumed) = scan(buf)?;
-                if negative || value > i32::MAX as u64 {
-                    return Err(Errno::EINVAL);
-                }
+                let (value, consumed) = scan_to_most(buf)?;
                 let limit = if *file == Fanotify::UserGroups {
                     &limits.groups
                 } else {
@@ -3142,6 +3229,17 @@ fn scan(buf: &[u8]) -> Result<(bool, u64, usize), Errno> {
     }
     at += buf[at..].iter().take_while(|&&b| space(b)).count();
     Ok((negative, value, at))
+}
+
+/// One `unsigned long` from 0 to `INT_MAX` written to a sysctl, as Linux's
+/// `proc_doulongvec_minmax` takes it ([`scan`], `EINVAL` outside them), and
+/// the bytes taken.
+fn scan_to_most(buf: &[u8]) -> Result<(u64, usize), Errno> {
+    let (negative, value, consumed) = scan(buf)?;
+    if negative || value > MOST {
+        return Err(Errno::EINVAL);
+    }
+    Ok((value, consumed))
 }
 
 /// One `int` written to a sysctl, as Linux's `__do_proc_dointvec` with
@@ -3446,7 +3544,13 @@ mod tests {
             Some(Entry::Kernel(Kernel::Sem))
         );
         assert_eq!(lookup(b"/proc/sys/kernel/other", None), None);
-        assert_eq!(entries_of(Directory::Sys, None).len(), 6);
+        assert_eq!(entries_of(Directory::Sys, None).len(), 7);
+        assert_eq!(entries_of(Directory::User, None).len(), 10);
+        assert_eq!(
+            lookup(b"/proc/sys/user/max_mnt_namespaces", None),
+            Some(Entry::User(NamespaceKind::Mnt))
+        );
+        assert_eq!(lookup(b"/proc/sys/user/max_other", None), None);
         assert_eq!(
             lookup(b"/proc/sys/vm/drop_caches", None),
             Some(Entry::DropCaches)

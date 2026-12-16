@@ -297,7 +297,7 @@ still follow 7.0 and are moving to master
 - **The rest of `/proc`, in part**: only the process directories and a few
   system files are made (see [features](./features)). The other system files
   (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
-  `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
+  `kernel`, `net` and `user` it has and `vm/drop_caches`, `vm/max_map_count`,
   `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
   `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the other names in
   the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
@@ -2092,8 +2092,17 @@ still follow 7.0 and are moving to master
   them); and `pid_for_children` opens a PID namespace that has no process
   yet (a3bdc23ba8ea, 7.0 gives `ENOENT`). The differential tests do not
   compare these; unit tests cover them.
-- **Namespaces**: a user namespace has no
-  `user.max_*` limits, and the `/proc` files
+- **Namespaces**: `/proc/sys/user` has the limits on namespaces only, not
+  `max_inotify_instances`, `max_inotify_watches`, `max_fanotify_groups` and
+  `max_fanotify_marks`: the machine's limits in `/proc/sys/fs` hold for a
+  user in every user namespace. The first user namespace's limits start from
+  the 4 GiB `sysinfo` reports, not the host's memory. A network, PID or user
+  namespace stops counting as soon as nothing keeps it, where Linux may take
+  a moment more; a file opened with the credentials of a user namespace does
+  not keep that namespace counted, as it does on Linux. A bind mount of a
+  `/proc/<pid>/ns` file shows the namespace that task is in at the time, and
+  keeps none, where Linux's stays on the namespace it was made of and keeps
+  it. The `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
   where Linux gives them to root of the process's own when it maps one. A network
   namespace has no interface but its loopback and the veth ends requests

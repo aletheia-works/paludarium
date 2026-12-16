@@ -92,6 +92,7 @@ mod mqueue_tests;
 mod msg;
 mod multicast;
 mod multipath;
+mod namespace_counts;
 mod namespaces;
 #[cfg(test)]
 mod nosymfollow_tests;

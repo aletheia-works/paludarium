@@ -4707,9 +4707,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディレクトリー、PID とユーザー以外の名前空間がありません。これは `task/<pid>` でも
   `/proc/<pid>` と `/proc/self` でも同じです。`fd` と `fdinfo` は何も並べないので、
   `/proc/self/fd/<n>` や `/dev/fd/<n>` を通した `execveat` は `ENOENT` です。`maps`、`smaps`、
-  `cmdline` は何も読めず、ディレクトリー以外のファイルはゾンビのものと同じく root の
-  もの（制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は `EACCES`（root には
-  `ESRCH`）です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
+  `cmdline` は何も読めず、ファイルはゾンビのものと同じく自分のもののまま
+  （制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は、そのユーザーと root には
+  `ESRCH`、ほかの読み手には `EACCES` です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
   `ESRCH` です。`exe`、`cwd`、`root` と
   ほかの `ns` のリンクは `ENOENT`、`mounts`、`mountinfo`、`mountstats` は `EINVAL` です。`statm` はすべて 0、
   `status` には `Vm` の行も `Umask` もなく `FDSize` は 0 で、`stat` には大きさもアドレスも
@@ -4764,9 +4764,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `environ`、`auxv`、`pagemap`、`mem` は、モードが許すどの読み手にも開けません（`ESRCH`）。
   ゾンビの `smaps_rollup` も、Linux の `smaps_rollup_open` と同じく、どの読み手にも開けません
   （`ESRCH`）。ほかのスレッドより先に終わったリーダーも同じです。
-  ゾンビのディレクトリー以外のファイルは、CI ランナーのカーネルと同じく root のもの
-  （制限事項を参照）なので、モードが開くのを許すのは root だけで、ほかの読み手には
-  `EACCES` です。
+  ゾンビのファイルは、Linux の master と同じく自分のもののままです（制限事項を参照。
+  dumpable でなかったものは root のものです）。モードが開くのを許さない読み手には `EACCES` です。
 
 - プロセスやスレッドの `personality` は 0400 で大きさは 0 で、Linux の
   `proc_pid_personality` と同じく、読んだときにスレッドの実行ドメインとフラグを 16 進数 8 桁と

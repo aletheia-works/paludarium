@@ -5580,9 +5580,9 @@ kernel.
   or namespaces but its PID and user ones, in `/proc/<pid>` and `/proc/self`
   as in `task/<pid>`. Its `fd` and `fdinfo` list nothing, so `execveat`
   through `/proc/self/fd/<n>` or `/dev/fd/<n>` is `ENOENT`; `maps`, `smaps` and
-  `cmdline` read nothing; its files but its directory are root's, as a
-  zombie's are (see limitations), so `environ`, `auxv`, `pagemap` and `mem` are
-  `EACCES`, and `ESRCH` for root; `smaps_rollup` is `ESRCH` for any reader
+  `cmdline` read nothing; its files stay its own, as a zombie's do (see
+  limitations), so `environ`, `auxv`, `pagemap` and `mem` are `ESRCH` for its
+  user and root, and `EACCES` for others; `smaps_rollup` is `ESRCH` for any reader
   (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mounts`,
   `mountinfo` and `mountstats` are `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
   `FDSize` of 0; and `stat` has no sizes or addresses. A zombie process keeps
@@ -5647,9 +5647,9 @@ kernel.
   their mode lets), as Linux's `__mem_open` and `pagemap_open` refuse a
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
-  leader that ended before its other threads. Its files but its
-  directory are root's, as on the CI runners' kernel (see limitations), so
-  their mode lets only root open them, and any other reader gets `EACCES`.
+  leader that ended before its other threads. Its files stay its
+  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the
   thread's execution domain and flags in 8 hex digits and a newline, as

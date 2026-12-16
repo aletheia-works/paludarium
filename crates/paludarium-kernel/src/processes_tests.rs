@@ -9798,7 +9798,7 @@ mod proc_other {
                     "{dir}/{file}"
                 );
             }
-            for file in ["environ", "auxv", "pagemap"] {
+            for file in ["environ", "auxv", "pagemap", "mem"] {
                 let path = format!("{dir}/{file}");
                 assert_eq!(&read(&mut k, &mut t, &m, &path), refused, "{path}");
             }

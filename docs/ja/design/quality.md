@@ -202,7 +202,8 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
 毎晩、`ci.yml` の差分テストのスイートを、ランナーのカーネルではなく、最新のタグの Linux
 （リリース候補を含みます）で動かします（`latest-kernel.yml`）。カーネルは、Ubuntu の変更を
 含まない、Ubuntu の mainline のビルドです。版、URL、SHA-256 を
-`ci/latest-kernel/kernel.json` で固定し、使う前に SHA-256 を確かめます。ランナーは自分の
+`ci/latest-kernel/kernel.json` で固定し、使う前に SHA-256 を確かめます。新しいタグへは、
+プルリクエストで手で上げます。ランナーは自分の
 カーネルを替えられないので、native の側もエミュレーターの側も、KVM の仮想マシンの中で
 動かします。仮想マシンの設定は、`differential` のジョブがランナーにする設定と同じです。
 KVM が使えなければジョブは失敗します。QEMU がエミュレートした CPU の結果は証拠に

@@ -11,11 +11,7 @@
 # Keep the lines sorted. docs/design/quality.md describes the job.
 diff_files close_range guest: flag 8 is CLOSE_RANGE_EXCEPT now and closes standard output; the emulator refuses it
 diff_files host_openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
-diff_files host_wide_arguments readv, writev, preadv and vmsplice refuse a count with high bits set
-diff_files memfd a write over the end of a memfd with F_SEAL_GROW writes nothing (tmpfs takes large folios)
 diff_files openat2 OPENAT2_REGULAR (1 << 32) is a flag now; the emulator refuses it
-diff_files wide_arguments readv, writev, preadv and vmsplice refuse a count with high bits set
-diff_processes linux::aio_rw an iovec count with high bits set is EINVAL; guest: it then waits for events that never come
 diff_processes linux::bpf_calls MAP_CREATE takes BPF_F_COMMON_ATTRS
 diff_processes linux::bpf_prog_acqrel a deeper stack loads; guest: the verifier writes more lines after its reason
 diff_processes linux::bpf_prog_atomic a deeper stack loads; guest: the verifier writes more lines after its reason
@@ -53,8 +49,6 @@ diff_processes linux::processes_ipc_sysctl a write to kernel.sem with a bad valu
 diff_processes linux::processes_landlock a network layer over a file system one allows the rename; guest: newer attributes and flags
 diff_processes linux::processes_link_attributes IFLA_PACING_OFFLOAD makes a link 8 bytes longer
 diff_processes linux::processes_namespaces setns by a pidfd is EINVAL for a thread that shares its fs
-diff_processes linux::processes_old_times readahead refuses a negative offset
-diff_processes linux::processes_page_nodes process_madvise refuses a count with high bits set
 diff_processes linux::processes_pid_namespaces pid_for_children names a PID namespace that has no init yet
 diff_processes linux::processes_pidfd_info PIDFD_GET_INFO has coredump_code (88 bytes); guest: it reads that as the supported mask
 diff_processes linux::processes_proc_ksm /proc files of a task without memory give ESRCH

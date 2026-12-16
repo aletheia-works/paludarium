@@ -222,7 +222,8 @@ Every night the differential suites of `ci.yml` run on the newest tagged Linux,
 release candidates included, rather than the runner's kernel
 (`latest-kernel.yml`). The kernel is Ubuntu's mainline build of the tag, with no
 patches of Ubuntu's; `ci/latest-kernel/kernel.json` pins its version, URLs and
-SHA-256, which are checked before it is used. As a runner cannot change its own
+SHA-256, which are checked before it is used. The pin moves to a newer tag by
+hand, in a pull request. As a runner cannot change its own
 kernel, both the native and the emulated side run in a virtual machine under KVM,
 set up as the `differential` job sets up the runner. Without KVM the job fails,
 as a CPU that QEMU emulates is not evidence. The native JIT's comparison and

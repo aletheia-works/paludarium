@@ -905,6 +905,95 @@ static int detach_group_stop(int ready[2]) {
     return 0;
 }
 
+/* Who a signal is from that a tracer other than the parent gives in place of
+ * another: with PTRACE_CONT, with PTRACE_DETACH, and with that for a task a
+ * thread of the parent made. The tracee's handler writes what it was told. */
+static int sender_out;
+static void on_sent(int number, siginfo_t *info, void *context) {
+    (void)context;
+    int told[3] = {number, info->si_pid, (int)info->si_uid};
+    write(sender_out, told, sizeof told);
+}
+static pid_t sender_tracee(int ready, int out) {
+    pid_t child = fork();
+    if (child) return child;
+    struct sigaction action = {.sa_sigaction = on_sent, .sa_flags = SA_SIGINFO};
+    sender_out = out;
+    sigaction(SIGUSR2, &action, NULL);
+    signal(SIGUSR1, on_usr);
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    write(ready, "x", 1);
+    for (;;) pause();
+}
+static struct sender_thread {
+    int ready, out, made[2], leave[2];
+    pid_t tid, child;
+} sender_maker;
+static void *sender_make(void *unused) {
+    (void)unused;
+    char byte;
+    sender_maker.tid = syscall(SYS_gettid);
+    sender_maker.child = sender_tracee(sender_maker.ready, sender_maker.out);
+    write(sender_maker.made[1], "x", 1);
+    read(sender_maker.leave[0], &byte, 1);
+    return NULL;
+}
+static int detach_sender_case(void) {
+    static const char *const names[] = {"cont", "detach", "detach-thread"};
+    if (pipe(sender_maker.made) || pipe(sender_maker.leave)) return 80;
+    for (int how = 0; how < 3; how++) {
+        int ready[2], out[2], told[3] = {0};
+        char byte, line[64];
+        if (pipe(ready) || pipe(out)) return 81;
+        pthread_t thread;
+        pid_t maker = getpid(), child;
+        fflush(stdout);
+        if (how == 2) {
+            sender_maker.ready = ready[1];
+            sender_maker.out = out[1];
+            if (pthread_create(&thread, NULL, sender_make, NULL)) return 82;
+            read(sender_maker.made[0], &byte, 1);
+            maker = sender_maker.tid;
+            child = sender_maker.child;
+        } else {
+            child = sender_tracee(ready[1], out[1]);
+        }
+        read(ready[0], &byte, 1);
+        pid_t tracer = fork();
+        if (tracer == 0) {
+            if (pt(PTRACE_ATTACH, child, 0, 0)) _exit(90);
+            wait_status(child, 0);
+            pt(PTRACE_CONT, child, 0, 0);
+            kill(child, SIGUSR1);
+            wait_status(child, 0);
+            pt(how ? PTRACE_DETACH : PTRACE_CONT, child, 0, SIGUSR2);
+            for (;;) pause();
+        }
+        read(out[0], told, sizeof told);
+        snprintf(line, sizeof line, "%s-signal", names[how]);
+        result(line, told[0]);
+        snprintf(line, sizeof line, "%s-from-tracer", names[how]);
+        result(line, told[1] == tracer);
+        snprintf(line, sizeof line, "%s-from-parent", names[how]);
+        result(line, told[1] == maker);
+        snprintf(line, sizeof line, "%s-own-uid", names[how]);
+        result(line, told[2] == (int)getuid());
+        kill(tracer, SIGKILL);
+        wait_status(tracer, 0);
+        kill(child, SIGKILL);
+        wait_status(child, 0);
+        if (how == 2) {
+            write(sender_maker.leave[1], "x", 1);
+            pthread_join(thread, NULL);
+        }
+        close(ready[0]);
+        close(ready[1]);
+        close(out[0]);
+        close(out[1]);
+    }
+    return 0;
+}
+
 static int detach_case(void) {
     int ready[2];
     if (pipe(ready)) return 80;
@@ -933,6 +1022,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-tracer-exit")) code = tracer_exit_case();
     if (!strcmp(mode, "ptrace-wait")) code = wait_case();
     if (!strcmp(mode, "ptrace-detach")) code = detach_case();
+    if (!strcmp(mode, "ptrace-detach-sender")) code = detach_sender_case();
     fflush(stdout);
     return code;
 }

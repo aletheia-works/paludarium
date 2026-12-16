@@ -1519,6 +1519,7 @@ mod linux {
         ptrace_clone => ("ptrace-clone", "ptrace-syscalls"),
         ptrace_copy_out => ("ptrace-copy-out", "ptrace-requests"),
         ptrace_detach => ("ptrace-detach", "ptrace"),
+        ptrace_detach_sender => ("ptrace-detach-sender", "ptrace"),
         ptrace_events => ("ptrace-events", "ptrace-syscalls"),
         ptrace_exit_core => ("ptrace-exit-core", "ptrace-requests"),
         ptrace_forced_edges => ("ptrace-forced-edges", "single-step"),

@@ -1724,6 +1724,15 @@ impl Processes {
     pub(crate) fn parent_of(&self, pid: u32) -> u32 {
         self.parent(pid)
     }
+    /// The thread process `pid` is a child of (Linux's `real_parent`) and its
+    /// process, 0 for none.
+    pub(crate) fn maker_of(&self, pid: u32) -> (u32, u32) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&pid)
+            .map_or((0, 0), |entry| (entry.maker, entry.parent))
+    }
     fn parent(&self, pid: u32) -> u32 {
         self.entries
             .lock()

@@ -9551,7 +9551,9 @@ one only with an `--allow-net`.
   (`SI_USER`), or with the siginfo `PTRACE_SETSIGINFO` left; a signal it
   blocks waits. A tracee resumed from a group stop runs while the group
   stays stopped. `PTRACE_DETACH` lets it go with a signal, and `PTRACE_KILL`
-  sends its process `SIGKILL`. While traced, a process takes no fatal signal
+  sends its process `SIGKILL`. A signal given in place of the one it stopped
+  for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
+  the parent's thread that made the process. While traced, a process takes no fatal signal
   but `SIGKILL` as it is sent: its tracer sees each first.
 - `wait4` and `waitid` report a tracee's ptrace stops to its tracer whatever
   their options ask for (`CLD_TRAPPED`, the event above the signal in the

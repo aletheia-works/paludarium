@@ -1631,24 +1631,29 @@ impl Kernel {
 }
 
 impl Kernel {
-    /// The tracer of `thread` as the thread's PID namespace numbers its
-    /// task, and its real user ID: who a signal the tracer gave in place of
-    /// another is from (`ptrace_signal`).
-    fn tracer_identity(&self, thread: &Thread) -> (u32, u32) {
-        let Some((tracer, tracer_pid)) = self
+    /// Who a signal the tracer of `thread` gave in place of another is from
+    /// (`ptrace_signal`): the tracer's task or, once it has let go of the
+    /// thread, the parent's that made its process, as the thread's PID
+    /// namespace numbers it; and that task's real user ID as the thread's
+    /// user namespace shows it.
+    pub(crate) fn tracer_identity(&self, thread: &Thread) -> (u32, u32) {
+        let tracer = self
             .processes
             .traces
             .lock()
             .get(&thread.tid)
-            .map(|t| (t.tracer, t.tracer_pid))
-        else {
-            return (0, 0);
-        };
+            .map(|t| (t.tracer, t.tracer_pid));
+        let (task, pid) = tracer.unwrap_or_else(|| self.processes.maker_of(self.process.pid));
         let uid = self
             .processes
-            .view(tracer_pid)
-            .map_or(0, |view| view.group.task_ids(tracer_pid, tracer).uid);
-        (self.pid_space(thread.tid).number(tracer), uid)
+            .view(pid)
+            .map_or(0, |view| view.group.task_ids(pid, task).uid);
+        let shown = thread
+            .state
+            .credentials
+            .user
+            .shown(crate::users::Ids::User, uid);
+        (self.pid_space(thread.tid).number(task), shown)
     }
 
     /// The ptrace traps a checkpoint takes before any signal, as Linux's

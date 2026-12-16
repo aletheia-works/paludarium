@@ -3211,6 +3211,91 @@ fn a_tracee_let_go_of_always_finds_what_it_resumes_with() {
     }
 }
 
+/// Who a signal is from that a tracer gives in place of another: the tracer
+/// while it traces the task, and once it has let go of it, as with
+/// `PTRACE_DETACH`, the parent, the thread of it that made the task. Its user
+/// ID is the one the task's own user namespace shows.
+#[test]
+fn a_signal_given_for_another_is_from_the_tracer_or_once_detached_the_parent() {
+    let (mut k, mut t, m) = setup();
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+    syscall(&mut k, &mut t, &m, CLONE, [0x10f00, 0, 0, 0, 0, 0]);
+    let (mut other, mut ot) = k.take_child().unwrap();
+    let (mut c, mut ct, cm) = fork(&mut other, &mut ot, &m);
+    let child = u64::from(ct.tid);
+    assert_eq!(c.tracer_identity(&ct), (ot.tid, 0));
+    // Not PTRACE_ATTACH, whose SIGSTOP would stop the child in its next call.
+    let seize = [SEIZE, child, 0, 0, 0, 0];
+    assert_eq!(syscall(&mut k, &mut t, &m, PTRACE, seize), 0);
+    assert_eq!(c.tracer_identity(&ct), (t.tid, 0));
+    // CLONE_NEWUSER, with no map yet.
+    assert_eq!(
+        syscall(&mut c, &mut ct, &cm, 272, [0x1000_0000, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(c.tracer_identity(&ct), (t.tid, 65534));
+    c.processes.untrace(ct.tid, Some(0));
+    assert_eq!(c.tracer_identity(&ct), (ot.tid, 65534));
+}
+
+/// `ptrace-detach-sender`: the sender a tracee's handler sees in a signal
+/// its tracer, not its parent, gave in place of another, with PTRACE_CONT
+/// and with PTRACE_DETACH.
+#[test]
+fn detach_sender() {
+    let mut g = Tracer::new();
+    let parent = g.k.process.pid;
+    for detach in [false, true] {
+        let (ready_read, ready_write) = g.pipe();
+        let entered = Arc::new(Entered::new(0));
+        let pausing = Arc::clone(&entered);
+        let (told, seen) = std::sync::mpsc::channel::<(u64, u32, u32)>();
+        let (child, thread) = g.fork(move |c| {
+            c.catch(SIGUSR1, 0);
+            // SA_SIGINFO.
+            c.catch(SIGUSR2, 4);
+            c.sys(PRCTL, [0x5961_6d61, u64::MAX, 0, 0, 0, 0]).unwrap();
+            c.sys(WRITE, [ready_write, HEAP + 0x790, 1, 0, 0, 0])
+                .unwrap();
+            pausing.store(1, std::sync::atomic::Ordering::SeqCst);
+            loop {
+                let mut look = |c: &mut Tracee, signal, info| {
+                    let word = |at| read32(&c.m, info + at);
+                    told.send((signal, word(16), word(20))).unwrap();
+                    None
+                };
+                if let Err(status) = c.call(PAUSE, [0; 6], &mut look) {
+                    return status;
+                }
+            }
+        });
+        g.ready(child, ready_read, &entered);
+        let (tracer, tracer_thread) = g.fork(move |c| {
+            let at = HEAP + 0xe00;
+            c.sys(PTRACE, [ATTACH, child, 0, 0, 0, 0]).unwrap();
+            c.sys(WAIT4, [child, at, 0, 0, 0, 0]).unwrap();
+            c.sys(PTRACE, [CONT, child, 0, 0, 0, 0]).unwrap();
+            c.sys(KILL, [child, SIGUSR1, 0, 0, 0, 0]).unwrap();
+            c.sys(WAIT4, [child, at, 0, 0, 0, 0]).unwrap();
+            let request = if detach { DETACH } else { CONT };
+            c.sys(PTRACE, [request, child, 0, SIGUSR2, 0, 0]).unwrap();
+            loop {
+                if let Err(status) = c.call(PAUSE, [0; 6], &mut |_, _, _| None) {
+                    return status;
+                }
+            }
+        });
+        let got = seen.recv_timeout(PATIENCE).unwrap();
+        let sender = if detach { parent } else { tracer as u32 };
+        assert_eq!(got, (SIGUSR2, sender, 0), "detach: {detach}");
+        for (pid, thread) in [(tracer, tracer_thread), (child, thread)] {
+            g.call(KILL, [pid, 9, 0, 0, 0, 0]);
+            g.wait(pid, 0);
+            thread.join().unwrap();
+        }
+    }
+}
+
 /// `ptrace-detach`: how a tracee goes free. PTRACE_DETACH from a
 /// signal-delivery-stop gives the signal it names in place of the one
 /// stopped for. A tracer that exits lets a tracee in a stop go on with the

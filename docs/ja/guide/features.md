@@ -1359,7 +1359,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `UFFD_FEATURE_EXACT_ADDRESS`、`UFFD_FEATURE_MISSING_SHMEM`、
   `UFFD_FEATURE_MISSING_HUGETLBFS`、`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`、
   `UFFD_FEATURE_WP_UNPOPULATED`、`UFFD_FEATURE_POISON`、`UFFD_FEATURE_WP_ASYNC`、
-  `UFFD_FEATURE_MOVE`、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
+  `UFFD_FEATURE_MOVE`、`UFFD_FEATURE_RWP`、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
   `UFFD_FEATURE_EVENT_REMAP`、`UFFD_FEATURE_EVENT_REMOVE`、
   `UFFD_FEATURE_EVENT_UNMAP` で（`HUGETLBFS` の
   ものは Linux と同じく示しますが、`UFFDIO_REGISTER` は hugetlb のマッピングを受け付けないので、
@@ -1374,9 +1374,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ついて登録します（`UFFDIO_REGISTER_MODE_WP`。示す ioctl に `UFFDIO_WRITEPROTECT`
   が加わります）。`UFFD_FEATURE_WP_ASYNC` では、書き込み保護だけなら、
   `vma_can_userfault` と同じくどのメモリも登録します（ファイルのプライベートまたは
-  共有のマッピングや System V の共有メモリも。vDSO などの特別なマッピングは登録しません）。確かめることと順は Linux と同じで（範囲、次に各 VMA。登録できない
+  共有のマッピングや System V の共有メモリも。vDSO などの特別なマッピングは登録しません）。
+  `UFFD_FEATURE_RWP` では、プライベートな anonymous メモリと shmem を読み書きの保護に
+  ついても登録します（`UFFDIO_REGISTER_MODE_RWP`。後述）。確かめることと順は Linux と同じで（範囲、次に各 VMA。登録できない
   ものは `EINVAL`、ファイルに書き込めない共有のものは `EPERM`、ほかの `userfaultfd` の
-  ものと、書き込み保護のモードがなくなるものは `EBUSY`）、モードは VMA のモードに
+  ものと、書き込み保護か読み書きの保護のモードがなくなるものは `EBUSY`）、モードは VMA のモードに
   置き換わり、なくなるモードがあれば範囲の待ちを終わらせます。範囲は
   `vm.mmap_min_addr` より下でもかまいません。登録した部分は
   `/proc/<pid>/maps` に見えるとおり VMA に分かれ、`smaps` に `um` と `uw` が
@@ -1428,6 +1430,22 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （そのイベントの機能がないときの）`fork` した子と `mremap` による移動、
   `UFFDIO_UNREGISTER`、ファイルを閉じることで保護は外れます。書き込み保護のモードを
   持つ範囲をそのモードなしで登録し直すのは `EBUSY` なので、ほかの操作でモードが外れることはありません。
+  `UFFDIO_REGISTER_MODE_RWP`（Linux 7.0 にはありません）は、Linux の master と同じく、範囲を
+  読み書きの保護について登録します。`UFFD_FEATURE_RWP` が要り、書き込み保護のモードとは
+  一緒に使えず、アクセスを許さないマッピングには登録できません（どれも `EINVAL`）。示す ioctl に
+  `UFFDIO_RWPROTECT` が、`smaps` に `ur` が加わります。`UFFDIO_RWPROTECT` は、
+  `UFFDIO_RWPROTECT_MODE_RWP` があれば範囲のページのうちエントリーのあるものを保護し、
+  なければ保護を解き、`DONTWAKE` でなければそこの待ちを終わらせます。エラーは
+  `UFFDIO_WRITEPROTECT` と同じです。保護されたページへのアクセスは、読み出しも書き込みも、
+  そこからの命令の取得（先にデコードや翻訳をした命令も）も、書き込み保護されたページへの
+  書き込みと同じく待ちます。メッセージには、`do_uffd_rwp` と同じく `UFFD_PAGEFAULT_FLAG_RWP`（8）が
+  入ります。`get_user_pages` は、どの保護を無視できるときでも、上に書いたように待つか失敗します。
+  マッピング自身の保護が許さないアクセスは、先に SIGSEGV です。保護されたページは常駐した
+  ままで、`/proc/<pid>/pagemap` でビット 57 を持ちます。この保護にマーカーはありません。エントリーの
+  ないページは保護されず、`MADV_DONTNEED`、切り詰め、穴あけで保護は終わります。`mprotect` は
+  保護を残し、`fork`、`mremap`、`UFFDIO_UNREGISTER`、ファイルを閉じることは書き込み保護と同じに
+  扱います。`UFFDIO_MOVE` がそのような範囲に移したページは保護され、ほかの操作が埋めたページは
+  保護されません。
   `UFFD_FEATURE_WP_ASYNC`（`/proc/<pid>/fdinfo` が示すとおり
   `UFFD_FEATURE_WP_UNPOPULATED` を伴います）では、書き込み保護されたページへの
   書き込みは、命令のものもシステムコールのものもフォールトせず、`do_wp_page` と
@@ -1493,7 +1511,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   同じく、読まれていないフォールトの数、待っているもの全部の数、API を示します。
   イベントは、Linux の non-cooperative モードと同じく、アドレス空間の変化を
   `userfaultfd` に知らせます。`UFFD_FEATURE_EVENT_FORK` では、`fork` した子が登録と、
-  そのページとマーカーの書き込み保護を、子自身の新しい `userfaultfd` で引き継ぎます。
+  そのページとマーカーの書き込み保護や読み書きの保護を、子自身の新しい `userfaultfd` で引き継ぎます。
   `UFFD_EVENT_FORK` はそれを、read が入れるファイル（古いものの `O_CLOEXEC` と
   `O_NONBLOCK` つき）として渡し、メッセージにはその番号が入ります。
   `UFFD_FEATURE_EVENT_REMAP` では `mremap` が動かしたマッピングも登録を引き継ぎ、
@@ -1513,7 +1531,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `userfaultfd` は子のマッピングから外れます。read はイベントより先にフォールトを取り、
   イベントが読まれるまで `UFFDIO_COPY`、`UFFDIO_ZEROPAGE`、`UFFDIO_POISON`、
   `UFFDIO_CONTINUE`、`UFFDIO_MOVE` は（先に最後のフィールドへ書いてから）
-  `EAGAIN`、`UFFDIO_WRITEPROTECT` も `EAGAIN` です（`mmap_changing`）。
+  `EAGAIN`、`UFFDIO_WRITEPROTECT` と `UFFDIO_RWPROTECT` も `EAGAIN` です（`mmap_changing`）。
 
 - `remap_file_pages` は、共有のマッピングの範囲を、そのファイルや共有メモリの別の
   ページに張り直します。Linux がマッピング自身のファイルを `mmap` し直すのと同じで、
@@ -5831,13 +5849,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   プログラムのセグメントも周りをマップします。Linux がプログラムをマップするのと同じく、
   そのページははじめて触れたときにファイルから読み込みます。エントリーや
   マーカーのあるページはそのままです。System V の共有メモリと秘密のメモリは、Linux で
-  `map_pages` がないので周りをマップしません。`userfaultfd` が書き込みかマイナー
-  フォールトを見ている VMA もマップしません。`pagemap` の present の
+  `map_pages` がないので周りをマップしません。`userfaultfd` が書き込みかすべてのアクセスか
+  マイナーフォールトを見ている VMA もマップしません。`pagemap` の present の
   ビットも同じページを示します。`VmFlags` は VMA の Linux の
   フラグを Linux と同じ順番で並べます。保護とそのなれる先（`mr`、`mw`、`me`、`ms`。
   読むためだけに開いたファイルと書き込みを封じたファイルには `mw` がなく、AIO と
   `io_uring` のリングと秘密のメモリには、何も実行しない疑似ファイルシステムなので
-  `me` がありません）、`sh`、最初のスタックの `gd`、`userfaultfd` が登録した範囲の `um` と `uw`、ロック（`lo`、`lf`）、ガード
+  `me` がありません）、`sh`、最初のスタックの `gd`、`userfaultfd` が登録した範囲の
+  `um`、`uw`、`ui`、`ur`、ロック（`lo`、`lf`）、ガード
   （`gu`）、アドバイス（`sr`、`rr`、`dc`、`wf`、`dd`、`hg`、`nh`、`mg`）、リングと秘密の
   メモリの `de`、`mm`、`dd`、課金（`ac`。書き込めたプライベートメモリが持ち、
   `MAP_NORESERVE` なら代わりに `nr` を持ちます。一度も書いていない匿名メモリは書き込め
@@ -5861,7 +5880,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   Linux が正確なマップ数 1 を見るのと同じく、ここだけにマップされています（ビット 56）。`fork` が
   共有したページは、どちらかが自分の写しに書き込むか手放すまで 2 回マップされ、2 つのマッピングが
   見せるファイルのページも 2 回マップされています。
-  `userfaultfd` が書き込みから守るページはビット 57 を持ちます。フレーム番号（ビット 0 から
+  `userfaultfd` が書き込みか、すべてのアクセスから守るページはビット 57 を持ちます。フレーム番号（ビット 0 から
   54）は、Linux が `CAP_SYS_ADMIN` のない読み手に返すとおり 0 です。`read` と `pread` は
   エントリーの区切りから始め、エントリー単位で読む必要があり（`EINVAL`）、ユーザー空間の
   終わりから先や、開いたときのアドレス空間をどのスレッドも使わなくなったあとは何も

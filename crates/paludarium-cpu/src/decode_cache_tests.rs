@@ -364,6 +364,31 @@ mod blocks {
     }
 
     #[test]
+    fn a_decoded_block_is_fetched_again_once_its_page_is_protected_from_any_access() {
+        // inc eax; jmp to it
+        let mem = memory(&[0xff, 0xc0, 0xeb, 0xfc], CODE);
+        let mut cache = DecodeCache::new();
+        let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+        run_cached(&mut state, &mem, 10, &mut cache);
+        assert_eq!(state.gpr[reg::RAX], 5);
+        let view = mem.view();
+        let end = CODE + 0x1000;
+        view.userfault_register(CODE, end, 7, paludarium_mmu::Userfault::RWP)
+            .unwrap();
+        view.userfault_rw_protect(CODE, end, true).unwrap();
+        let fetch = |exit| {
+            matches!(exit, ExitReason::PageFault { rip, addr, fetch: true, mapped: true, .. }
+                if rip == GuestAddr(CODE) && addr == rip)
+        };
+        assert!(fetch(run_cached(&mut state, &mem, 10, &mut cache)));
+        assert!(fetch(step(&mut state, &mem).unwrap_err()));
+        assert_eq!(state.gpr[reg::RAX], 5);
+        view.userfault_rw_protect(CODE, end, false).unwrap();
+        run_cached(&mut state, &mem, 10, &mut cache);
+        assert_eq!(state.gpr[reg::RAX], 10);
+    }
+
+    #[test]
     fn a_block_grows_only_by_what_runs() {
         // nop; nop; je +1; (invalid); hlt, from a state where je is taken
         let code = [0x90, 0x90, 0x74, 0x01, 0x06, 0xf4];

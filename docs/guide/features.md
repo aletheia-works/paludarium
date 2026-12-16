@@ -1543,7 +1543,7 @@ kernel.
   `UFFD_FEATURE_EXACT_ADDRESS`, `UFFD_FEATURE_MISSING_SHMEM`,
   `UFFD_FEATURE_MISSING_HUGETLBFS`, `UFFD_FEATURE_WP_HUGETLBFS_SHMEM`,
   `UFFD_FEATURE_WP_UNPOPULATED`, `UFFD_FEATURE_POISON`,
-  `UFFD_FEATURE_WP_ASYNC`, `UFFD_FEATURE_MOVE`, and the events'
+  `UFFD_FEATURE_WP_ASYNC`, `UFFD_FEATURE_MOVE`, `UFFD_FEATURE_RWP`, and the events'
   `UFFD_FEATURE_EVENT_FORK`, `UFFD_FEATURE_EVENT_REMAP`,
   `UFFD_FEATURE_EVENT_REMOVE` and `UFFD_FEATURE_EVENT_UNMAP` (the `HUGETLBFS` ones as Linux reports them,
   though no hugetlbfs memory can be registered: `UFFDIO_REGISTER` does not
@@ -1560,10 +1560,13 @@ kernel.
   to the ioctls it reports), and with `UFFD_FEATURE_WP_ASYNC` any memory
   for write protection alone (a file's private or shared mapping and
   System V shared memory too, but no special mapping, such as the vDSO, as
-  `vma_can_userfault` allows), with Linux's checks in its order (the
+  `vma_can_userfault` allows), and, with `UFFD_FEATURE_RWP`, private
+  anonymous memory and shmem for read-write protection
+  (`UFFDIO_REGISTER_MODE_RWP`, below), with Linux's checks in its order (the
   range, then each VMA: `EINVAL` for one that cannot be registered,
   `EPERM` for a shared one that may not write its file, `EBUSY` for one
-  another `userfaultfd` has or that would lose the write-protect mode); the
+  another `userfaultfd` has or that would lose the write-protect or the
+  read-write mode); the
   modes replace a VMA's own, and where that takes one away the waits in the
   range end. A range
   may lie below `vm.mmap_min_addr`. The ranges make VMAs of their own, as
@@ -1622,7 +1625,26 @@ kernel.
   `fork`ed child and a move by `mremap` (without their events' features),
   `UFFDIO_UNREGISTER` and closing the file take it away. A registration
   without the write-protect mode of a range that has it is `EBUSY`, so
-  nothing else takes the mode away. With `UFFD_FEATURE_WP_ASYNC`, which brings
+  nothing else takes the mode away. `UFFDIO_REGISTER_MODE_RWP`, which Linux
+  7.0 does not have, registers a range for read-write protection, as Linux
+  master does: it needs `UFFD_FEATURE_RWP` and cannot go with the
+  write-protect mode (`EINVAL`), nor be registered for a mapping with no
+  access (`EINVAL`); it adds `UFFDIO_RWPROTECT` to the ioctls reported, and
+  `ur` to `smaps`. `UFFDIO_RWPROTECT` with `UFFDIO_RWPROTECT_MODE_RWP`
+  protects the pages of its range that have an entry, and without it ends
+  their protection and, unless `DONTWAKE`, the waits there; its errors are
+  `UFFDIO_WRITEPROTECT`'s. Any access to a protected page, a read, a write or an
+  instruction fetched from it, also one decoded or compiled before, waits as
+  a write to a write-protected page does, its message with
+  `UFFD_PAGEFAULT_FLAG_RWP` (8), as `do_uffd_rwp` has it; `get_user_pages` waits or
+  fails for it as above, whatever protection it may override. An access the
+  mapping's own protection refuses is SIGSEGV first. A protected page stays
+  resident with bit 57 in `/proc/<pid>/pagemap`. There is no marker for this
+  protection: a page with no entry is not protected, and `MADV_DONTNEED`, a
+  truncation or a hole punched ends it. `mprotect` keeps it; `fork`, `mremap`,
+  `UFFDIO_UNREGISTER` and closing the file do with it as with write
+  protection; and a page `UFFDIO_MOVE` brings into such a range is protected,
+  while one another fill brings in is not. With `UFFD_FEATURE_WP_ASYNC`, which brings
   `UFFD_FEATURE_WP_UNPOPULATED` (as `/proc/<pid>/fdinfo` shows), a write
   to a write-protected page, an instruction's or a system call's, does not
   fault: it clears the page's protection and goes on, as `do_wp_page`
@@ -1695,7 +1717,7 @@ kernel.
   the API, as `userfaultfd_show_fdinfo`. The events tell the
   `userfaultfd` of changes to its space, as Linux's non-cooperative mode:
   with `UFFD_FEATURE_EVENT_FORK` a `fork`ed child keeps the registrations,
-  and the write protection of their pages and markers, in a new
+  and the write and read-write protection of their pages and markers, in a new
   `userfaultfd` of its own, which `UFFD_EVENT_FORK` hands over as a file
   the read installs (with the old one's `O_CLOEXEC` and `O_NONBLOCK`), its
   number in the message; with `UFFD_FEATURE_EVENT_REMAP` a mapping
@@ -1719,7 +1741,8 @@ kernel.
   mappings. A read takes the faults before the events, and while an event
   is not read `UFFDIO_COPY`, `UFFDIO_ZEROPAGE`, `UFFDIO_POISON`,
   `UFFDIO_CONTINUE` and `UFFDIO_MOVE` are `EAGAIN` (written to their last
-  field first), as is `UFFDIO_WRITEPROTECT` (`mmap_changing`).
+  field first), as are `UFFDIO_WRITEPROTECT` and `UFFDIO_RWPROTECT`
+  (`mmap_changing`).
 
 - `remap_file_pages` maps a range of a shared mapping again at another page
   of its file or shared memory, as Linux's `mmap` of the mapping's own file
@@ -6944,13 +6967,15 @@ kernel.
   file as they are first touched, as Linux maps the program. A page that
   has an entry or a marker keeps it. System V shared memory and secret
   memory map none around, as Linux's have no `map_pages`, nor does a VMA
-  that `userfaultfd` watches for writes or minor faults. The present bits of `pagemap`
+  that `userfaultfd` watches for writes, any access or minor faults. The
+  present bits of `pagemap`
   show the same pages. `VmFlags` names Linux's flags of the VMA
   in Linux's order: the protection and what it may become (`mr`, `mw`, `me`,
   `ms`, without `mw` for a file open only for reading or sealed against
   writes, and without `me` for the rings of AIO and `io_uring` and secret
   memory, whose pseudo file systems run nothing), `sh`, `gd` for the initial
-  stack, `um` and `uw` for a range a `userfaultfd` registered, the locks (`lo`, `lf`), the guards (`gu`), the advice (`sr`, `rr`,
+  stack, `um`, `uw`, `ui` and `ur` for a range a `userfaultfd` registered,
+  the locks (`lo`, `lf`), the guards (`gu`), the advice (`sr`, `rr`,
   `dc`, `wf`, `dd`, `hg`, `nh`, `mg`), `de`, `mm` and `dd` of the rings and
   secret memory, the charge (`ac`, which private memory that was writable
   has unless `MAP_NORESERVE` gave it `nr`, and which anonymous memory never
@@ -6975,8 +7000,8 @@ kernel.
   exactly one page table entry maps it, in this process or any other, as
   Linux takes a precise map count of 1: a page `fork` shares is mapped
   twice until either process writes its own copy or lets it go, and a
-  file's page that two mappings show is mapped twice; one `userfaultfd` write-protects
-  has bit 57. The frame number (bits 0 to 54) is 0, as Linux gives it to a
+  file's page that two mappings show is mapped twice; one `userfaultfd`
+  protects from writes, or from any access, has bit 57. The frame number (bits 0 to 54) is 0, as Linux gives it to a
   reader without `CAP_SYS_ADMIN`. A read or `pread` must start at a whole
   entry and ask for whole entries (`EINVAL`), and gives nothing from the end
   of user space on, or once no thread uses the address space it was opened

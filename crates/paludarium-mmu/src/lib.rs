@@ -417,7 +417,8 @@ pub struct Reregistered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FillTarget {
     /// The modes the range is registered with ([`Userfault::modes`]), of
-    /// [`Userfault::MISSING`], [`Userfault::WP`] and [`Userfault::MINOR`].
+    /// [`Userfault::MISSING`], [`Userfault::WP`], [`Userfault::MINOR`] and
+    /// [`Userfault::RWP`].
     pub modes: u8,
     shared: bool,
     file: Option<(Option<u64>, u64)>,
@@ -430,8 +431,8 @@ pub struct Userfault {
     /// The kernel's number for the `userfaultfd`.
     pub context: u64,
     /// The modes, as `UFFDIO_REGISTER` numbers them:
-    /// [`Userfault::MISSING`], [`Userfault::WP`] and [`Userfault::MINOR`];
-    /// and those the `userfaultfd`'s features give:
+    /// [`Userfault::MISSING`], [`Userfault::WP`], [`Userfault::MINOR`] and
+    /// [`Userfault::RWP`]; and those the `userfaultfd`'s features give:
     /// [`Userfault::WP_UNPOPULATED`], [`Userfault::WP_ASYNC`],
     /// [`Userfault::EVENT_FORK`] and [`Userfault::EVENT_REMAP`].
     pub modes: u8,
@@ -448,6 +449,13 @@ impl Userfault {
     /// of shmem that its page cache has but the mapping has no entry for
     /// faults to the `userfaultfd`, which `UFFDIO_CONTINUE` maps it for.
     pub const MINOR: u8 = 4;
+    /// `UFFDIO_REGISTER_MODE_RWP` (`VM_UFFD_RWP`, not in Linux 7.0): any
+    /// access to a page `UFFDIO_RWPROTECT` protected faults to the
+    /// `userfaultfd`. Never with [`Userfault::WP`].
+    pub const RWP: u8 = 8;
+    /// The modes whose protection a page's entry keeps (Linux's
+    /// `userfaultfd_protected`), of which a mapping has one at most.
+    const PROTECTS: u8 = Userfault::WP | Userfault::RWP;
     /// Not a mode of `UFFDIO_REGISTER`: the `userfaultfd` took
     /// `UFFD_FEATURE_WP_UNPOPULATED`, so `UFFDIO_WRITEPROTECT` protects the
     /// pages of private anonymous memory that have no entry too, with
@@ -467,7 +475,7 @@ impl Userfault {
     /// `userfaultfd` ([`AddressSpaceData::userfault_renumber`]), and the
     /// write protection of its pages (`dup_userfaultfd`, and
     /// `copy_present_pte` with `userfaultfd_wp(dst_vma)`).
-    pub const EVENT_FORK: u8 = 1 << 3;
+    pub const EVENT_FORK: u8 = 1 << 5;
     /// Not a mode of `UFFDIO_REGISTER`: the `userfaultfd` took
     /// `UFFD_FEATURE_EVENT_REMAP`, so a mapping `mremap` moves keeps the
     /// registration and the write protection of its pages
@@ -485,6 +493,9 @@ pub enum UserfaultReason {
     Minor,
     /// A write to a page `UFFDIO_WRITEPROTECT` protected ([`Userfault::WP`]).
     Protected,
+    /// An access to a page `UFFDIO_RWPROTECT` protected
+    /// ([`Userfault::RWP`]).
+    Accessed,
 }
 
 /// How a mapping is read ([`Mapping::read_hint`]).
@@ -1073,6 +1084,8 @@ pub mod vm {
     /// `VM_DROPPABLE`, which `smaps` names `dp`.
     pub const DROPPABLE: u64 = 1 << 40;
     pub const SEALED: u64 = 1 << 42;
+    /// `VM_UFFD_RWP`, which `smaps` names `ur`.
+    pub const UFFD_RWP: u64 = 1 << 43;
 }
 
 /// How a mapping is locked ([`Mapping::locked`]).
@@ -1460,13 +1473,13 @@ impl Usage {
 }
 
 impl Mapping {
-    /// A `fork`ed child keeps its registration for write protection
-    /// ([`Userfault::EVENT_FORK`]) and gets its page tables, unless
+    /// A `fork`ed child keeps its registration for write or read-write
+    /// protection ([`Userfault::EVENT_FORK`]) and gets its page tables, unless
     /// `MADV_DONTFORK` or `MADV_WIPEONFORK` leaves the child none.
     fn keeps_protection_on_fork(&self) -> bool {
-        let wanted = Userfault::WP | Userfault::EVENT_FORK;
-        self.userfault.is_some_and(|u| u.modes & wanted == wanted)
-            && !self.dont_fork
+        self.userfault.is_some_and(|u| {
+            u.modes & Userfault::EVENT_FORK != 0 && u.modes & Userfault::PROTECTS != 0
+        }) && !self.dont_fork
             && !self.wipe_on_fork
     }
     /// Exclusive end address.
@@ -1949,7 +1962,7 @@ impl PageRanges {
     }
 }
 
-/// What a `userfaultfd` protects a page from, in one byte: an access to a page
+/// What `userfaultfd`s protect a page from, in one byte: an access to a page
 /// without marks, as nearly every page is, looks at nothing more than that.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Marks(u8);
@@ -1965,6 +1978,10 @@ impl Marks {
     /// and keeps `_PAGE_UFFD_WP`, so a write to it faults no more until
     /// `UFFDIO_WRITEPROTECT` protects it again.
     const WP_WRITABLE: Marks = Marks(2);
+    /// `UFFDIO_RWPROTECT` protected it (Linux's `_PAGE_UFFD` on a
+    /// `PROT_NONE` entry of a `VM_UFFD_RWP` VMA): any access faults to the
+    /// `userfaultfd` its mapping is registered with for [`Userfault::RWP`].
+    const RWP: Marks = Marks(4);
     const NONE: Marks = Marks(0);
 
     /// `mark` if `on`, else none.
@@ -1987,10 +2004,12 @@ impl Marks {
         }
     }
     /// What is left of `prot` for an access: no write with [`Self::WP`]
-    /// alone.
+    /// alone, and nothing with [`Self::RWP`].
     fn limit(self, prot: Prot) -> Prot {
         if self == Marks::NONE {
             prot
+        } else if self.has(Marks::RWP) {
+            Prot::NONE
         } else if self.write_protected() {
             Prot(prot.0 & !Prot::WRITE.0)
         } else {
@@ -2029,7 +2048,7 @@ struct Page {
     /// How many times the file had shrunk ([`PageSource::shrinks`]) when
     /// a private mapping copied the page.
     shrinks: u64,
-    /// What a `userfaultfd` protects it from.
+    /// What `userfaultfd`s protect it from.
     marks: Marks,
     /// Linux's `_PAGE_SOFT_DIRTY`: written since `clear_refs` cleared it,
     /// which write-protects the entry so that the next write sets it
@@ -2079,7 +2098,9 @@ impl Page {
 
     /// What an access may do: what its protection allows, but a write
     /// while `UFFDIO_WRITEPROTECT` protects it, as Linux's
-    /// `pte_mkuffd_wp` makes the entry read-only.
+    /// `pte_mkuffd_wp` makes the entry read-only, and nothing while
+    /// `UFFDIO_RWPROTECT` does (`PAGE_NONE`). A [`ThreadTlb`] gets no more
+    /// than this, so that no access passes the protection there.
     fn access(&self) -> Prot {
         self.marks.limit(self.prot)
     }
@@ -2089,10 +2110,11 @@ impl Page {
     /// `clear_soft_dirty` write-protects it, which takes the locks to set
     /// the bit ([`AddressSpaceData::prepare_write`]) and so is no fault.
     fn cached_access(&self) -> Prot {
+        let access = self.access();
         if self.soft_dirty && !self.lazy {
-            self.access()
+            access
         } else {
-            Prot(self.prot.0 & !Prot::WRITE.0)
+            Prot(access.0 & !Prot::WRITE.0)
         }
     }
 }
@@ -2445,6 +2467,9 @@ pub struct SharedPages {
     /// The code generations of the spaces that may run code from the
     /// frames ([`Self::watch`]), which every bump of `generation` bumps too.
     watchers: Arc<Watchers>,
+    /// How many times a truncation or a hole freed each page, by key
+    /// ([`Self::frees`]), once [`RWP_REGISTERED`].
+    freed: Arc<Mutex<BTreeMap<u64, u64>>>,
     /// Held only to keep the owner alive.
     _owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The file of a page cache, which a page without contents is read
@@ -2454,6 +2479,10 @@ pub struct SharedPages {
     /// ([`Self::charged`]).
     _charge: Option<Arc<ShmemCharge>>,
 }
+
+/// Whether a `userfaultfd` ever registered memory for read-write protection
+/// ([`Userfault::RWP`]): only then does anything ask [`SharedPages::frees`].
+static RWP_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 impl Default for SharedPages {
     fn default() -> Self {
@@ -2473,6 +2502,7 @@ impl SharedPages {
             frames: Arc::new(Mutex::new(frames)),
             generation: Arc::default(),
             watchers: Arc::default(),
+            freed: Arc::default(),
             _owner: None,
             source: None,
             _charge: None,
@@ -2681,7 +2711,35 @@ impl SharedPages {
                 }
             }
         }
+        if RWP_REGISTERED.load(Ordering::SeqCst) {
+            self.count_frees(start, end);
+        }
         self.changed();
+    }
+    /// Counts the whole pages of `[start, end)` as freed, for
+    /// [`Self::frees`].
+    fn count_frees(&self, start: u64, end: u64) {
+        let mut freed = self.freed.lock().unwrap_or_else(PoisonError::into_inner);
+        for (key, _) in self.frames_in(start, end) {
+            if key >= start && end - key >= PAGE_SIZE {
+                let count = freed.entry(key).or_default();
+                *count = count.wrapping_add(1);
+            }
+        }
+    }
+    /// How many times a truncation or a hole freed the page at `key`: Linux
+    /// drops the entries that map it then, where an entry here stays and
+    /// shows the zeros.
+    fn frees(&self, key: u64) -> u64 {
+        let freed = self.freed.lock().unwrap_or_else(PoisonError::into_inner);
+        freed.get(&key).copied().unwrap_or_default()
+    }
+    /// [`Self::frees`] of every page freed, by key.
+    fn all_frees(&self) -> BTreeMap<u64, u64> {
+        self.freed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     /// Hands each page a guest store changed since the last call to
     /// `write`, with its key, and marks it clean. A page whose `write`
@@ -3658,6 +3716,14 @@ struct AddressSpaceData {
     /// new space keep too: each new one `mmap` or `brk` makes is
     /// `VM_MERGEABLE` ([`Self::set_merge_any`]).
     merge_any: bool,
+    /// For each page of shared memory or of a file's page cache that
+    /// `UFFDIO_RWPROTECT` protected ([`Marks::RWP`]), by address, how many
+    /// times the memory had freed it ([`SharedPages::frees`]) then: a
+    /// different count now means the page went, and its protection with it
+    /// ([`Self::rwp_gone`]). It is here, not in the [`Page`], so that no
+    /// entry grows for what nearly none has; it follows the marks, as
+    /// entries move or go.
+    rwp_frees: Mutex<BTreeMap<u64, u64>>,
 }
 
 impl Drop for AddressSpaceData {
@@ -3766,6 +3832,7 @@ impl AddressSpaceData {
             peak_resident: 0,
             peak_size: 0,
             dump_filter: DEFAULT_DUMP_FILTER,
+            rwp_frees: Mutex::default(),
             thp_disable: ThpDisable::No,
             merge_any: false,
         }
@@ -4303,6 +4370,13 @@ impl AddressSpaceData {
                     // (`zap_install_uffd_wp_if_needed`).
                     let mut new = self.fresh(page, p.prot);
                     new.marks = Marks::when(p.marks.has(Marks::WP), Marks::WP);
+                    if p.marks.has(Marks::RWP) {
+                        let mut counts = self
+                            .rwp_frees
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        counts.remove(&page);
+                    }
                     *entry = Some(new);
                     if fetched {
                         // The page shows other bytes than the instructions
@@ -4512,7 +4586,7 @@ impl AddressSpaceData {
         if pte.soft_dirty {
             entry |= pagemap::SOFT_DIRTY;
         }
-        if pte.marks.has(Marks::WP) {
+        if pte.marks.has(Marks::WP) || (pte.marks.has(Marks::RWP) && !self.rwp_gone(page, pte)) {
             entry |= pagemap::UFFD_WP;
         }
         let shared = self.shared_at(page).is_some();
@@ -4740,7 +4814,7 @@ impl AddressSpaceData {
     /// entry), lies past the end of the file, or is one that the file does
     /// not hold, as a hole of a memfd; and so is a page the meter has no
     /// room for, as nothing faults for it. Nothing is mapped around in a
-    /// VMA that `userfaultfd` watches for writes or minor faults
+    /// VMA that `userfaultfd` watches for writes, accesses or minor faults
     /// (`uffd_disable_fault_around`), nor in one whose memory has no
     /// `map_pages`: anonymous private memory, System V shared memory
     /// ([`PageSource::merges`], as `shm_vm_ops` has neither `map_pages` nor
@@ -4749,7 +4823,7 @@ impl AddressSpaceData {
     /// around as a file's private mapping is. Like `mincore` here, every page of
     /// a file within its size is taken to be in the page cache.
     fn fault_around(&self, directory: &mut Directory, page: u64) {
-        let watched = Userfault::WP | Userfault::MINOR;
+        let watched = Userfault::PROTECTS | Userfault::MINOR;
         if self
             .mapping_at(page)
             .is_none_or(|m| m.userfault.is_some_and(|u| u.modes & watched != 0))
@@ -4866,6 +4940,17 @@ impl AddressSpaceData {
                 copy.uffd_markers.add(from, to);
             }
         }
+        // So are the counts of the pages it protects from any access.
+        let counts = self
+            .rwp_frees
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let kept_counts = kept_protection
+            .iter()
+            .flat_map(|(&start, &end)| counts.range(start..end))
+            .map(|(&page, &count)| (page, count))
+            .collect();
+        copy.rwp_frees = Mutex::new(kept_counts);
         for m in self.mappings.values() {
             if self.shared_at(m.start.0).is_some()
                 && !m.maybe_guard
@@ -4909,8 +4994,9 @@ impl AddressSpaceData {
                     // in either space; one without contents gets a frame of
                     // its own in the child, so that neither space's first
                     // write fills the other's.
-                    // Its entry is write-protected only if the child's mapping
-                    // stays registered for it (`__copy_present_ptes`).
+                    // Its entry is write-protected, or protected from any
+                    // access, only if the child's mapping stays registered
+                    // for it (`__copy_present_ptes`).
                     let mut child = page.share();
                     let kept = kept_protection
                         .range(..=address)
@@ -4918,6 +5004,7 @@ impl AddressSpaceData {
                         .is_some_and(|(_, &end)| address < end);
                     if !kept {
                         child.marks.remove(Marks::WP);
+                        child.marks.remove(Marks::RWP);
                     }
                     // A pinned page stays the parent's own, and the child gets
                     // a copy now (`page_needs_cow_for_dma`).
@@ -5036,9 +5123,9 @@ impl AddressSpaceData {
     /// Drops the page entries of a forked child that Linux's `fork` does not
     /// copy (`vma_needs_copy`): those of a VMA with no `anon_vma`
     /// ([`Mapping::anon_vma`]), no guards (`VM_MAYBE_GUARD`) and no
-    /// registration for write protection the child keeps (`VM_UFFD_WP`),
-    /// which a fault fills again. Such an entry is one of shared memory, a page of
-    /// the file's page cache, or one with no contents of private
+    /// registration for protection the child keeps (`VM_UFFD_WP`,
+    /// `VM_UFFD_RWP`), which a fault fills again. Such an entry is one of
+    /// shared memory, a page of the file's page cache, or one with no contents of private
     /// anonymous memory. An entry with contents of its own (an ELF
     /// segment's, which the loader wrote) stays, as nothing would give them
     /// back.
@@ -5124,9 +5211,10 @@ impl AddressSpaceData {
     }
 
     /// What [`Self::check`] holds an access to the page at `page` to, whose
-    /// entry `p` has marks.
+    /// entry `p` has marks; `None` for one that faults whatever it may
+    /// override.
     #[cold]
-    fn marked_prot(&self, page: u64, p: &Page, access: Access) -> Prot {
+    fn marked_prot(&self, page: u64, p: &Page, access: Access) -> Option<Prot> {
         // With `WP_ASYNC`, a write to a write-protected page clears the
         // protection ([`Self::refresh`]), as `do_wp_page` does: the
         // entry's own protection decides. So does one whose mapping is no
@@ -5135,7 +5223,18 @@ impl AddressSpaceData {
         let passes = access.is_write()
             && p.marks.has(Marks::WP)
             && (self.wp_async(page) || !self.wp_registered(page));
-        if passes { p.prot } else { p.access() }
+        // Linux's entry went with the file's page, and the mark with it.
+        if passes || self.rwp_gone(page, p) {
+            return Some(p.prot);
+        }
+        // Any access through `get_user_pages` faults on a page
+        // `UFFDIO_RWPROTECT` protected too, whatever it may override
+        // (`gup_can_follow_protnone`), but in a mapping with no access,
+        // where `FOLL_FORCE` passes.
+        if matches!(access, Access::Dump | Access::ForceWrite) && self.rwp_waits(page, p) {
+            return None;
+        }
+        Some(p.access())
     }
 
     /// Checks that `[addr, addr+len)` may be accessed as `access`, else the
@@ -5184,7 +5283,7 @@ impl AddressSpaceData {
             }
             let prot = match lookup(directory, page) {
                 Some(p) if p.marks == Marks::NONE => Some(p.prot),
-                Some(p) => Some(self.marked_prot(page, p, access)),
+                Some(p) => self.marked_prot(page, p, access),
                 None => self.mapping_at(page).map(|m| m.prot),
             };
             match prot {
@@ -5469,6 +5568,7 @@ impl AddressSpaceData {
                     } else if missing && access == Access::Dump {
                         faults::count_forced();
                     }
+                    self.drop_gone_rwp(entry, page);
                     self.refresh(entry, page, prot, false);
                     // A core dump's or `ptrace`'s read faults in through
                     // `get_user_pages`, whose `handle_mm_fault` maps around
@@ -5671,6 +5771,9 @@ impl AddressSpaceData {
             if unprotect && let Some(Some(p)) = table.pages.get_mut(slot) {
                 p.marks.remove(Marks::WP);
             }
+            if let Some(entry) = table.pages.get_mut(slot) {
+                self.drop_gone_rwp(entry, page);
+            }
             // Without the mode, the entry keeps the mark, and becomes
             // writable (`wp_page_reuse`).
             let reused = access != Access::Setup && !self.wp_registered(page);
@@ -5816,7 +5919,7 @@ impl AddressSpaceData {
     fn shares_anon_vma(&self, a: &Mapping, b: &Mapping) -> bool {
         let modes = |m: &Mapping| {
             m.userfault.map_or(0, |u| {
-                u.modes & (Userfault::MISSING | Userfault::WP | Userfault::MINOR)
+                u.modes & (Userfault::MISSING | Userfault::PROTECTS | Userfault::MINOR)
             })
         };
         let alike = Mapping {
@@ -6002,6 +6105,10 @@ impl AddressSpaceData {
             | bit(
                 m.userfault.is_some_and(|u| u.modes & Userfault::MINOR != 0),
                 vm::UFFD_MINOR,
+            )
+            | bit(
+                m.userfault.is_some_and(|u| u.modes & Userfault::RWP != 0),
+                vm::UFFD_RWP,
             );
         for piece in pieces {
             flags |= bit(piece.maybe_guard, vm::MAYBE_GUARD) | bit(piece.soft_dirty, vm::SOFTDIRTY);
@@ -6226,6 +6333,16 @@ impl AddressSpaceData {
     /// Applies `f` to every populated page entry in `[start, end)`. Only the
     /// page tables that exist are visited, so huge ranges are cheap.
     fn for_populated(&mut self, start: u64, end: u64, mut f: impl FnMut(&mut Option<Page>)) {
+        self.for_populated_at(start, end, |_, entry| f(entry));
+    }
+
+    /// [`Self::for_populated`], with each entry's page.
+    fn for_populated_at(
+        &mut self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64, &mut Option<Page>),
+    ) {
         if end <= start {
             return;
         }
@@ -6240,7 +6357,7 @@ impl AddressSpaceData {
             for (slot, entry) in table.pages.iter_mut().enumerate() {
                 let page = (dir * ENTRIES_PER_TABLE + slot as u64) * PAGE_SIZE;
                 if page >= start && page < end && entry.is_some() {
-                    f(entry);
+                    f(page, entry);
                 }
             }
             if table.is_empty() {
@@ -6256,6 +6373,7 @@ impl AddressSpaceData {
     fn clear_populated(&mut self, start: u64, end: u64) {
         self.forget_resident(start, end);
         self.for_populated(start, end, |entry| *entry = None);
+        self.take_rwp_frees(start, end);
     }
 
     /// Before the page entries of `[start, end)` go: notes the pages held
@@ -6717,6 +6835,7 @@ impl AddressSpaceData {
             self.mappings.remove(&start);
         }
         self.for_populated(addr.0, end, |entry| *entry = None);
+        self.take_rwp_frees(addr.0, end);
         self.bump_code_generation();
     }
 
@@ -7017,6 +7136,20 @@ impl AddressSpaceData {
             0
         };
         let pages = self.take_pages(old, old + old_len, keep_old && shared.is_some());
+        // The counts of the protected pages go with their entries, and stay
+        // with the old ones too where those stay.
+        let counts = if keep_old && shared.is_some() {
+            let counts = self
+                .rwp_frees
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            counts
+                .range(old..old + old_len)
+                .map(|(&page, &count)| (page, count))
+                .collect()
+        } else {
+            self.take_rwp_frees(old, old + old_len)
+        };
         // The guard markers move with the page tables, and leave the old
         // range even when `MREMAP_DONTUNMAP` keeps it.
         let guards = self.clear_guards(old, old + old_len);
@@ -7105,13 +7238,24 @@ impl AddressSpaceData {
             .unwrap_or_else(PoisonError::into_inner);
         for (page, mut entry) in pages {
             // Its pages are soft-dirty (`move_soft_dirty_pte`), and stay
-            // write-protected only with its `userfaultfd`.
+            // protected only with its `userfaultfd`.
             if userfault.is_none() {
                 entry.marks.remove(Marks::WP);
+                entry.marks.remove(Marks::RWP);
             }
             entry.soft_dirty = true;
             let (dir, slot) = page_index(page - old + to);
             directory.entry(dir).or_insert_with(PageTable::new).pages[slot] = Some(entry);
+        }
+        self.take_rwp_frees(to, to + new_len);
+        if userfault.is_some() {
+            let moved = counts
+                .into_iter()
+                .map(|(page, count)| (page - old + to, count));
+            self.rwp_frees
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(moved);
         }
         let moved = self.resident_in(to, to + new_len);
         self.resident.fetch_add(moved, Ordering::Relaxed);
@@ -7631,7 +7775,7 @@ impl AddressSpaceData {
         if m.droppable || (self.special(start) && self.page_size_at(start) == PAGE_SIZE) {
             return false;
         }
-        let kinds = Userfault::MISSING | Userfault::WP | Userfault::MINOR;
+        let kinds = Userfault::MISSING | Userfault::PROTECTS | Userfault::MINOR;
         if modes & Userfault::WP_ASYNC != 0 && modes & kinds == Userfault::WP {
             return true;
         }
@@ -7666,13 +7810,8 @@ impl AddressSpaceData {
     /// its file (`filemap_get_entry` finds a folio): a mapping of it
     /// brought the page in, or the file holds it ([`PageSource::holds`]).
     fn shmem_holds(&self, page: u64) -> bool {
-        let cache = match self.shared_at(page) {
-            Some(shared) => Some((&shared.pages, shared.shift)),
-            None => self
-                .backing_at(page)
-                .and_then(|backing| Some((backing.cache.as_ref()?, backing.shift))),
-        };
-        cache.is_some_and(|(pages, shift)| pages.has(page.wrapping_add(shift)))
+        self.cache_at(page)
+            .is_some_and(|(pages, shift)| pages.has(page.wrapping_add(shift)))
             || self
                 .file_at(page)
                 .is_some_and(|(source, offset)| source.holds(offset))
@@ -7697,6 +7836,96 @@ impl AddressSpaceData {
         self.mapping_at(page)
             .and_then(|m| m.userfault)
             .is_some_and(|u| u.modes & Userfault::WP != 0)
+    }
+
+    /// Whether an access to the page at `page`, whose entry is `p`, waits
+    /// for the `userfaultfd`: `UFFDIO_RWPROTECT` protected it, its mapping
+    /// lets some access through (`vma_is_accessible`), and the page is
+    /// still the file's ([`Self::rwp_gone`]).
+    fn rwp_waits(&self, page: u64, p: &Page) -> bool {
+        p.marks.has(Marks::RWP)
+            && !self.rwp_gone(page, p)
+            && self.mapping_at(page).is_some_and(|m| m.prot != Prot::NONE)
+    }
+
+    /// Whether the file let go of the page that the entry `p` at `page`
+    /// shows since `UFFDIO_RWPROTECT` protected it, by a truncation or a
+    /// hole punched: Linux drops the entry then, and the protection with it,
+    /// as there is no marker for it. A private copy goes with a truncation
+    /// alone (`unmap_mapping_range`'s `even_cows`).
+    fn rwp_gone(&self, page: u64, p: &Page) -> bool {
+        p.marks.has(Marks::RWP)
+            && if p.cache || self.shared_at(page).is_some() {
+                self.cache_at(page).is_some_and(|(pages, shift)| {
+                    pages.frees(page.wrapping_add(shift)) != self.rwp_frees_at(page)
+                })
+            } else {
+                self.file_at(page).is_some_and(|(source, offset)| {
+                    source
+                        .shrunk_since(p.shrinks)
+                        .is_some_and(|size| offset >= size.div_ceil(PAGE_SIZE) * PAGE_SIZE)
+                })
+            }
+    }
+
+    /// The memory of the shared mapping or the page cache of the file's
+    /// mapping at `page`, with what to add to an address there for its key.
+    fn cache_at(&self, page: u64) -> Option<(&SharedPages, u64)> {
+        match self.shared_at(page) {
+            Some(shared) => Some((&shared.pages, shared.shift)),
+            None => self
+                .backing_at(page)
+                .and_then(|backing| Some((backing.cache.as_ref()?, backing.shift))),
+        }
+    }
+
+    /// [`Self::rwp_frees`] of the page at `page`.
+    fn rwp_frees_at(&self, page: u64) -> u64 {
+        let counts = self
+            .rwp_frees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        counts.get(&page).copied().unwrap_or_default()
+    }
+
+    /// Takes the pages of `[start, end)` out of [`Self::rwp_frees`], as their
+    /// entries go or lose [`Marks::RWP`], and gives what they had.
+    fn take_rwp_frees(&mut self, start: u64, end: u64) -> BTreeMap<u64, u64> {
+        let counts = self
+            .rwp_frees
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if counts.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut taken = counts.split_off(&start);
+        counts.append(&mut taken.split_off(&end));
+        taken
+    }
+
+    /// Takes the protection of [`Self::rwp_gone`] off an entry. An entry
+    /// with no [`Marks::RWP`], as nearly every one is, costs no more than
+    /// the test of its byte of marks.
+    #[inline(always)]
+    fn drop_gone_rwp(&self, entry: &mut Option<Page>, page: u64) {
+        if let Some(p) = entry
+            && p.marks.has(Marks::RWP)
+        {
+            self.drop_gone_rwp_marked(p, page);
+        }
+    }
+
+    /// [`Self::drop_gone_rwp`] for an entry with [`Marks::RWP`].
+    #[cold]
+    fn drop_gone_rwp_marked(&self, p: &mut Page, page: u64) {
+        if self.rwp_gone(page, p) {
+            p.marks.remove(Marks::RWP);
+            let mut counts = self
+                .rwp_frees
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            counts.remove(&page);
+        }
     }
 
     /// Whether a write to the page at `page`, if `UFFDIO_WRITEPROTECT`
@@ -7822,9 +8051,10 @@ impl AddressSpaceData {
     /// a fetch with `fetch`) waits for, and whether for a write-protected
     /// page: a write the mapping's protection permits to a page
     /// `UFFDIO_WRITEPROTECT` protected, as Linux's `do_wp_page` finds
-    /// `userfaultfd_pte_wp`; else an access the page's protection permits,
-    /// of a page with no guard, that [`Self::userfault_at`] waits for. Any
-    /// other is the CPU's fault, as Linux's `do_user_addr_fault` sends
+    /// `userfaultfd_pte_wp`; an access it permits to a page
+    /// `UFFDIO_RWPROTECT` protected (`do_uffd_rwp`); else an access the
+    /// page's protection permits, of a page with no guard, that
+    /// [`Self::userfault_at`] waits for. Any other is the CPU's fault, as Linux's `do_user_addr_fault` sends
     /// SIGSEGV for an `access_error` before it handles the fault.
     pub fn userfault_for(
         &self,
@@ -7853,6 +8083,14 @@ impl AddressSpaceData {
             && lookup(&directory, page).is_some_and(|p| p.marks.write_protected())
         {
             return Some((registration.context, UserfaultReason::Protected));
+        }
+        let entry = lookup(&directory, page);
+        if let Some(mapping) = self.mapping_at(page)
+            && let Some(registration) = mapping.userfault
+            && access.permitted(mapping.prot)
+            && entry.is_some_and(|p| self.rwp_waits(page, p))
+        {
+            return Some((registration.context, UserfaultReason::Accessed));
         }
         if !self
             .prot_at(&directory, page)
@@ -7898,8 +8136,8 @@ impl AddressSpaceData {
     }
 
     /// Sets or clears the write protection of the pages of `[start, end)`,
-    /// as Linux's `uffd_wp_range` changes the entries: those that have one
-    /// and, with `markers`, those that have none, which get a uffd-wp
+    /// or clears their read-write protection, as Linux's `uffd_wp_range`
+    /// changes the entries: those that have one and, with `markers`, those that have none, which get a uffd-wp
     /// marker unless they have a guard or a poison marker
     /// (`change_pte_range`). The end of the protection drops the markers.
     /// The space's epoch has moved on, so no [`ThreadTlb`] keeps an entry
@@ -7910,6 +8148,7 @@ impl AddressSpaceData {
                 page.marks = Marks::when(protect, Marks::WP);
             }
         });
+        self.take_rwp_frees(start, end);
         if !protect {
             self.uffd_markers.clear(start, end);
         } else if markers {
@@ -7931,9 +8170,9 @@ impl AddressSpaceData {
     /// overlap a VMA (`EINVAL`), and each VMA it overlaps in turn must be
     /// one a `userfaultfd` may register with them (`EINVAL`), one that may
     /// become writable (`EPERM`, Linux's `VM_MAYWRITE`) and one that no other
-    /// `userfaultfd` registered, nor this one for a [`Userfault::WP`] that
-    /// `modes` lacks, which only an unregistering takes away (`EBUSY`). Then
-    /// the part of each in the range takes the modes in place of its own,
+    /// `userfaultfd` registered, nor this one for a [`Userfault::WP`] or
+    /// [`Userfault::RWP`] that `modes` lacks, which only an unregistering
+    /// takes away (`EBUSY`). Then the part of each in the range takes the modes in place of its own,
     /// unless they are the same, and the waits of one that loses a mode end.
     /// One that would split past `vm.max_map_count` ends it, after those
     /// before it ([`Reregistered::refused`]).
@@ -7949,7 +8188,11 @@ impl AddressSpaceData {
             return Err(Errno::EINVAL);
         }
         for m in &pieces {
-            if !self.userfault_capable(m, modes) {
+            // Read-write protection is refused where `mprotect` forbids every
+            // access already; one that comes later leaves the registration.
+            if !self.userfault_capable(m, modes)
+                || (modes & Userfault::RWP != 0 && m.prot == Prot::NONE)
+            {
                 return Err(Errno::EINVAL);
             }
             if self
@@ -7958,11 +8201,14 @@ impl AddressSpaceData {
             {
                 return Err(Errno::EPERM);
             }
-            if m.userfault
-                .is_some_and(|u| u.context != context || u.modes & Userfault::WP & !modes != 0)
-            {
+            if m.userfault.is_some_and(|u| {
+                u.context != context || u.modes & Userfault::PROTECTS & !modes != 0
+            }) {
                 return Err(EBUSY);
             }
+        }
+        if modes & Userfault::RWP != 0 {
+            RWP_REGISTERED.store(true, Ordering::SeqCst);
         }
         let registration = Userfault { context, modes };
         let mut done = Reregistered::default();
@@ -8128,6 +8374,57 @@ impl AddressSpaceData {
         Ok(())
     }
 
+    /// `UFFDIO_RWPROTECT` of `[start, end)` (`protect`, or the end of the
+    /// protection), as Linux's `mrwprotect_range`: each VMA in the range, one
+    /// at least, must be registered for [`Userfault::RWP`] (`ENOENT`, before
+    /// any changes). It protects the pages that have an entry, and leaves no
+    /// marker for the others.
+    pub fn userfault_rw_protect(
+        &mut self,
+        start: u64,
+        end: u64,
+        protect: bool,
+    ) -> Result<(), Errno> {
+        let pieces = self.mappings_in(start, end);
+        if pieces.is_empty()
+            || pieces
+                .iter()
+                .any(|m| !m.userfault.is_some_and(|u| u.modes & Userfault::RWP != 0))
+        {
+            return Err(Errno::ENOENT);
+        }
+        for m in pieces {
+            let (from, to) = (m.start.0.max(start), m.end().min(end));
+            let (shift, frees) = self.cache_at(m.start.0).map_or_else(
+                || (0, BTreeMap::new()),
+                |(pages, shift)| (shift, pages.all_frees()),
+            );
+            let cached = self.cache_at(m.start.0).is_some();
+            let mut counts = BTreeMap::new();
+            self.for_populated_at(from, to, |at, entry| {
+                if let Some(page) = entry {
+                    if protect {
+                        page.marks.add(Marks::RWP);
+                        if cached {
+                            let key = at.wrapping_add(shift);
+                            counts.insert(at, frees.get(&key).copied().unwrap_or_default());
+                        }
+                    } else {
+                        page.marks.remove(Marks::RWP);
+                    }
+                }
+            });
+            self.take_rwp_frees(from, to);
+            self.rwp_frees
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .append(&mut counts);
+        }
+        // No instruction decoded from the pages runs past the protection.
+        self.bump_code_generation();
+        Ok(())
+    }
+
     /// Whether a fill at `start` must first mark the private mapping there
     /// written, as Linux's `find_vma_and_prepare_anon` gives it an
     /// `anon_vma` ([`Self::userfault_prepare_fill`]).
@@ -8176,7 +8473,7 @@ impl AddressSpaceData {
                 )
             }),
         };
-        let kinds = Userfault::MISSING | Userfault::WP | Userfault::MINOR;
+        let kinds = Userfault::MISSING | Userfault::PROTECTS | Userfault::MINOR;
         Ok(FillTarget {
             modes: mapping.userfault.map_or(0, |u| u.modes & kinds),
             shared: shared.is_some(),
@@ -8459,6 +8756,11 @@ impl AddressSpaceData {
             Ok(mappings) => mappings,
             Err(e) => return (0, Some(e)),
         };
+        // A page that comes to a range registered for it is protected from
+        // any access (`move_present_ptes`, `move_zeropage_pte`).
+        let rwp = dst_mapping
+            .userfault
+            .is_some_and(|u| u.modes & Userfault::RWP != 0);
         let mut moved = 0;
         let mut error = None;
         let mut changed = false;
@@ -8506,13 +8808,16 @@ impl AddressSpaceData {
                 // Soft-dirty, so that the move shows (`move_present_ptes`).
                 Some(entry) if !zero => Page {
                     prot: dst_mapping.prot,
-                    marks: Marks::NONE,
+                    marks: Marks::when(rwp, Marks::RWP),
                     soft_dirty: true,
                     young: AtomicBool::new(true),
                     lazy: false,
                     ..entry
                 },
-                _ => self.page(to, dst_mapping.prot),
+                _ => Page {
+                    marks: Marks::when(rwp, Marks::RWP),
+                    ..self.page(to, dst_mapping.prot)
+                },
             };
             self.recount(to, None, Some(&entry));
             let (dir, slot) = page_index(to);
@@ -9102,7 +9407,7 @@ impl AddressSpaceData {
             }
             page += PAGE_SIZE;
         }
-        if modes & Userfault::WP != 0 {
+        if modes & Userfault::PROTECTS != 0 {
             return Err(Collapse::GoOn(Errno::EINVAL));
         }
         let private = self.shared_at(start).is_none();
@@ -9147,7 +9452,7 @@ impl AddressSpaceData {
                 marker = true;
             } else if let Some(pte) = lookup(&directory, page) {
                 table = true;
-                if pte.marks.has(Marks::WP) {
+                if pte.marks.has(Marks::WP) || pte.marks.has(Marks::RWP) {
                     return Err(Errno::EINVAL);
                 }
                 empty |= pte.frame.get().is_none() && !pte.file && self.shared_at(page).is_none();
@@ -10115,10 +10420,11 @@ impl MemoryView {
         }
         Some(copied)
     }
-    /// Runs `f`, a forced access to the page at `page` by its byte at `at`,
-    /// a write with `write`, once the page is mapped, as `__access_remote_vm` expands a stack for
-    /// it; whether it succeeded, not so for a page `get_user_pages` refuses
-    /// or one not mapped. `None` once the space is gone.
+    /// Runs `f`, a forced access to the page at `page` by its byte at `at`, a
+    /// write with `write`, once the page is mapped, as `__access_remote_vm`
+    /// expands a stack for it; whether it succeeded, not so for a page
+    /// `get_user_pages` refuses or one not mapped. `None` once the space is
+    /// gone.
     fn forced(
         &self,
         page: u64,
@@ -10384,6 +10690,12 @@ impl MemoryView {
         self.with_data_mut(|data| data.userfault_write_protect(start, end, protect))
             .unwrap_or(Err(Errno(3))) // ESRCH
     }
+    /// See [`AddressSpaceData::userfault_rw_protect`]; `ESRCH` once the
+    /// space is gone.
+    pub fn userfault_rw_protect(&self, start: u64, end: u64, protect: bool) -> Result<(), Errno> {
+        self.with_data_mut(|data| data.userfault_rw_protect(start, end, protect))
+            .unwrap_or(Err(Errno(3))) // ESRCH
+    }
     /// See [`AddressSpaceData::userfault_target`]: the modes the mapping
     /// was registered with; `ESRCH` once the space is gone.
     pub fn userfault_target(&self, start: u64, end: u64) -> Result<u8, Errno> {
@@ -10472,6 +10784,8 @@ mod jit_tlb_tests;
 mod threads_tests;
 #[cfg(test)]
 mod tlb_tests;
+#[cfg(test)]
+mod uffd_rwp_tests;
 /// The number of core dump filter bits (Linux's `MMF_DUMP_FILTER_BITS`):
 /// anonymous private and shared, file-backed private and shared, ELF
 /// headers, hugetlb private and shared, and DAX private and shared.

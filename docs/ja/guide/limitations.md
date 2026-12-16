@@ -189,9 +189,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `PAGE_IS_ACCESSED` を拒み（`EINVAL`。同じコミットまで）、知らない ioctl に `EINVAL` を
     返し（bfc1d9724c78 まで）、アドレス空間がなくなったあとはページを見つけません
     （4fb975471717 まで）。差分テストはこれらを比べず、単体テストで確かめています。
-  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。`userfaultfd` に読み書きの
-    保護（master の `UFFDIO_REGISTER_MODE_RWP`）はないので、`PAGE_IS_ACCESSED` のページも
-    ありません。
+  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。`PAGE_IS_ACCESSED` の
+    ページもありません。Linux の master は、読み書きの保護について登録した範囲
+    （`UFFDIO_REGISTER_MODE_RWP`）の保護されていないページをそう示しますが、ここの
+    `PAGEMAP_SCAN` はまだ従っていません。
   - ガードやポイズンのマーカーのページを保護しても、書き込まれたままです。Linux は
     マーカーの uffd-wp ビットを立てます。
   - 2 MiB の区画は、そのページのどれかにエントリーかマーカーがあるあいだページ
@@ -1749,8 +1750,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   プロセスの中のワードのアドレスになり、ほかのプロセスや、同じファイルの別のマッピングからの
   wake は、その待ち手を見つけません。
 - **userfaultfd の一部**：登録するのは、ないページと、書き込み保護と、shmem の
-  マイナーフォールトです。Linux の master が 7.0 と違うところは master と同じで、
-  差分テストでは比べません。範囲は `vm.mmap_min_addr` より下でもよく、モードを減らす
+  マイナーフォールトと、読み書きの保護です。Linux の master の `UFFD_FEATURE_RWP_ASYNC` と
+  `UFFDIO_SET_MODE` はありません。`UFFDIO_API` はその機能を提供せず（求めると `EINVAL`）、
+  その ioctl も示しません（呼ぶと `EINVAL`）。Linux 7.0 には読み書きの保護
+  そのものがないので、タグの付いた最新のカーネルでだけ比べ（`latest` の印が付いた
+  ケース）、単体テストでも確かめています。ほかに Linux の master が 7.0 と違うところは
+  master と同じで、差分テストでは比べません。範囲は `vm.mmap_min_addr` より下でもよく、モードを減らす
   登録はほかのモードを外してそこの待ちを終わらせますが、書き込み保護のモードを外すものは
   `EBUSY` です。`UFFD_FEATURE_WP_ASYNC` は特別なマッピングを登録しません。
   `UFFDIO_UNREGISTER` はどのモードの待ちも終わらせ、断った `UFFDIO_WRITEPROTECT` は

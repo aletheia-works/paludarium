@@ -4,7 +4,7 @@ use paludarium_cpu::compile::{Compiler, Fast, Form, REP_CHUNK, run_compiled};
 use paludarium_cpu::{CpuState, DecodeCache, flag, reg, step};
 use paludarium_decoder::decode;
 use paludarium_mmu::{AddressSpace, MappingKind, Prot, Referenced, Userfault, faults};
-use paludarium_types::{GuestAddr, PAGE_SIZE};
+use paludarium_types::{ExitReason, GuestAddr, PAGE_SIZE};
 
 use crate::exec::thread_cpu_time;
 use crate::native::{NativeCompiler, Scratch, Worker};
@@ -1270,6 +1270,70 @@ fn a_store_to_a_page_userfaultfd_write_protects_faults() {
             .unwrap();
     });
     assert_eq!((ran, word), (1, 0x0101_0101_0101_0101));
+}
+
+/// Protects the page at `at` from any access, as `UFFDIO_RWPROTECT` does.
+fn protect_from_access(m: &AddressSpace, at: u64, protect: bool) {
+    let view = m.view();
+    view.userfault_register(at, at + PAGE_SIZE, 7, Userfault::RWP)
+        .unwrap();
+    view.userfault_rw_protect(at, at + PAGE_SIZE, protect)
+        .unwrap();
+}
+
+#[test]
+fn a_load_of_a_page_userfaultfd_protects_from_any_access_faults() {
+    let compiler = NativeCompiler::new(1, false).unwrap();
+    let code = [0x48, 0x8b, 0x0b, 0x48, 0x89, 0x03];
+    let compiled = compiler.compile(&forms(&code)).unwrap();
+    let memory = space(&code, &[1; 8]);
+    warm(&memory);
+    let run = || {
+        let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(STACK - 0x100));
+        state.gpr[reg::RBX] = DATA;
+        compiled.run(&mut state, &memory, memory.code_generation_cached())
+    };
+    assert_eq!(run(), 2);
+    protect_from_access(&memory, DATA, true);
+    assert_eq!(run(), 0);
+    protect_from_access(&memory, DATA, false);
+    assert_eq!(run(), 2);
+}
+
+#[test]
+fn compiled_code_stops_once_its_page_is_protected_from_any_access() {
+    let compiler = NativeCompiler::new(1, false).unwrap();
+    // Anonymous memory, which a userfaultfd may register.
+    let mut memory = AddressSpace::new();
+    memory
+        .map(
+            Some(GuestAddr(CODE)),
+            PAGE_SIZE,
+            Prot::READ_EXEC,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    // inc rax; jmp to it
+    memory
+        .write_initial(GuestAddr(CODE), &[0x48, 0xff, 0xc0, 0xeb, 0xfb])
+        .unwrap();
+    let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(STACK - 0x100));
+    let mut cache = DecodeCache::new();
+    run_compiled(&mut state, &memory, 1000, &mut cache, &compiler);
+    assert_eq!(state.gpr[reg::RAX], 500);
+    protect_from_access(&memory, CODE, true);
+    for _ in 0..2 {
+        let exit = run_compiled(&mut state, &memory, 1000, &mut cache, &compiler);
+        assert!(
+            matches!(exit, ExitReason::PageFault { rip, addr, fetch: true, mapped: true, .. }
+                if rip.0 == CODE && addr.0 == CODE),
+            "{exit:?}"
+        );
+        assert_eq!(state.gpr[reg::RAX], 500);
+    }
+    protect_from_access(&memory, CODE, false);
+    run_compiled(&mut state, &memory, 1000, &mut cache, &compiler);
+    assert_eq!(state.gpr[reg::RAX], 1000);
 }
 
 #[test]

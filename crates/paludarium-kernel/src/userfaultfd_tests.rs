@@ -22,6 +22,7 @@ const WRITEPROTECT: u64 = 0xc018_aa06;
 const POISON: u64 = 0xc020_aa08;
 const MOVE: u64 = 0xc028_aa05;
 const CONTINUE: u64 = 0xc020_aa07;
+const RWPROTECT: u64 = 0xc018_aa09;
 
 const NONBLOCK: u64 = 0o4000;
 const SIGBUS: u64 = 1 << 7;
@@ -30,6 +31,8 @@ const EXACT_ADDRESS: u64 = 1 << 11;
 const FEATURE_POISON: u64 = 1 << 14;
 const WP_UNPOPULATED: u64 = 1 << 13;
 const WP_ASYNC: u64 = 1 << 15;
+const FEATURE_RWP: u64 = 1 << 17;
+const RWP_ASYNC: u64 = 1 << 18;
 const EVENT_FORK: u64 = 1 << 1;
 const EVENT_REMAP: u64 = 1 << 2;
 const EVENT_REMOVE: u64 = 1 << 3;
@@ -248,7 +251,7 @@ fn uffdio_api_takes_the_features_once() {
     assert_eq!(f.ret(16, &[fd, API, 0]), errno(Errno::EFAULT));
     let (ret, out) = f.ioctl(fd, API, &[0xaa, SIGBUS | THREAD_ID, 0]);
     assert_eq!(ret, 0);
-    assert_eq!(out, vec![0xaa, 0x1_ffff, 1 << 63 | 3]);
+    assert_eq!(out, vec![0xaa, 0x3_ffff, 1 << 63 | 3]);
     assert_eq!(
         f.ioctl(fd, API, &[0xaa, 0, 0]),
         (errno(Errno::EINVAL), vec![0, 0, 0])
@@ -1665,9 +1668,14 @@ fn served_by<T>(
                 thread.cpu.gpr[reg::RAX]
             };
             let message = DATA + 0x6000;
-            while call(READ, &[fd, message, 32]) as i64 == -11 {
+            let read = loop {
+                let read = call(READ, &[fd, message, 32]) as i64;
+                if read != -11 {
+                    break read;
+                }
                 std::thread::yield_now();
-            }
+            };
+            assert_eq!(read, 32);
             let address = mem.read_u64(GuestAddr(message + 16)).unwrap();
             server(&mut call, mem, address);
         });
@@ -2283,4 +2291,238 @@ fn a_read_only_page_holds_a_shared_futex_only_of_a_file() {
         f.mem.cache_offset(word),
         f.mem.shared_offset(GuestAddr(shared))
     );
+}
+
+/// The modes and the features of the read-write mode, which Linux 7.0 does
+/// not have; `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE`, which are not
+/// here, are neither offered nor taken.
+#[test]
+fn the_read_write_mode_needs_its_feature() {
+    let mut f = fixture();
+    let einval = errno(Errno::EINVAL);
+    let fd = f.ret(USERFAULTFD, &[NONBLOCK]);
+    assert_eq!(
+        f.ioctl(fd, API, &[0xaa, RWP_ASYNC, 0]),
+        (einval, vec![0, 0, 0])
+    );
+    assert_eq!(f.ioctl(fd, API, &[0xaa, 0, 0]).0, 0);
+    assert_eq!(f.ioctl(fd, 0x4010_aa0a, &[0, 0]).0, einval);
+    assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 8, 0]).0, einval);
+    let fd = f.ready(NONBLOCK, FEATURE_RWP);
+    f.mem.write(GuestAddr(AREA), b"a").unwrap();
+    for (mode, ioctls) in [(10, None), (16, None), (8, Some(0x33c)), (9, Some(0x33c))] {
+        let (ret, out) = f.ioctl(fd, REGISTER, &[AREA, PAGE, mode, 0]);
+        assert_eq!(ret, if ioctls.is_some() { 0 } else { einval }, "{mode}");
+        if let Some(ioctls) = ioctls {
+            assert_eq!(out[3], ioctls, "{mode}");
+        }
+    }
+    // The ranges and the modes of UFFDIO_RWPROTECT.
+    for (words, error) in [
+        ([AREA, PAGE, 4], Errno::EINVAL),
+        ([AREA, PAGE, 3], Errno::EINVAL),
+        ([AREA + 1, PAGE, 1], Errno::EINVAL),
+        ([AREA, 0, 1], Errno::EINVAL),
+        ([AREA, 2 * PAGE, 1], Errno::ENOENT),
+        ([AREA + 4 * PAGE, PAGE, 0], Errno::ENOENT),
+    ] {
+        assert_eq!(f.ioctl(fd, RWPROTECT, &words).0, errno(error));
+    }
+    assert_eq!(f.ret(IOCTL, &[fd, RWPROTECT, 0]), errno(Errno::EFAULT));
+    assert_eq!(
+        f.ioctl(fd, WRITEPROTECT, &[AREA, PAGE, 1]).0,
+        errno(Errno::ENOENT)
+    );
+    // `ur` in smaps, and bit 57 in pagemap.
+    assert!(f.smaps_flags(AREA).contains(" ur"));
+    assert_eq!(f.ioctl(fd, RWPROTECT, &[AREA, PAGE, 1]).0, 0);
+    assert_eq!(f.mem.view().pagemap(AREA, 1).unwrap()[0] >> 57 & 1, 1);
+}
+
+impl Fixture {
+    /// The `VmFlags` line of the mapping that starts at `start`.
+    fn smaps_flags(&mut self, start: u64) -> String {
+        self.mem
+            .write(GuestAddr(DATA), b"/proc/self/smaps\0")
+            .unwrap();
+        let file = self.ret(2, &[DATA, 0, 0]);
+        let mut text = Vec::new();
+        loop {
+            let n = self.ret(0, &[file, DATA + 0x1000, 0x1000]);
+            assert!((n as i64) >= 0, "{n:#x}");
+            if n == 0 {
+                break;
+            }
+            let mut bytes = vec![0; n as usize];
+            self.mem.read(GuestAddr(DATA + 0x1000), &mut bytes).unwrap();
+            text.extend(bytes);
+        }
+        assert_eq!(self.ret(3, &[file]), 0);
+        String::from_utf8(text)
+            .unwrap()
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("{start:08x}-")))
+            .find(|line| line.starts_with("VmFlags:"))
+            .unwrap()
+            .to_owned()
+    }
+    /// A userfaultfd with `flags` and `features`, whose range is the first
+    /// four pages of [`AREA`], each written and protected from any access.
+    fn rw_protected(&mut self, flags: u64, features: u64) -> u64 {
+        let fd = self.ready(flags, FEATURE_RWP | features);
+        for page in 0..4 {
+            self.mem
+                .write(GuestAddr(AREA + page * PAGE), b"kept")
+                .unwrap();
+        }
+        assert_eq!(self.ioctl(fd, REGISTER, &[AREA, 4 * PAGE, 8, 0]).0, 0);
+        assert_eq!(self.ioctl(fd, RWPROTECT, &[AREA, 4 * PAGE, 1]).0, 0);
+        fd
+    }
+}
+
+/// Ends the protection of the page `address` names, as a handler.
+fn unprotect(call: Call<'_>, mem: &AddressSpace, fd: u64, address: u64) {
+    let at = DATA + 0x5000;
+    for (i, word) in [address & !(PAGE - 1), PAGE, 0].into_iter().enumerate() {
+        mem.write_u64(GuestAddr(at + 8 * i as u64), word).unwrap();
+    }
+    assert_eq!(call(IOCTL, &[fd, RWPROTECT, at]), 0);
+}
+
+#[test]
+fn an_instruction_s_access_to_a_protected_page_waits_with_its_flag() {
+    for (write, fetch, flags) in [(false, false, 8), (true, false, 9), (false, true, 8)] {
+        let mut f = fixture();
+        f.kernel.cancellation = f.kernel.inbox.wake_token();
+        let fd = f.rw_protected(NONBLOCK, 0);
+        // To be fetched from; the protection stays.
+        assert_eq!(f.ret(10, &[AREA, 4 * PAGE, 7]), 0);
+        let next = served_by(
+            &mut f,
+            fd,
+            |kernel, thread, mem| {
+                let reason = ExitReason::PageFault {
+                    rip: GuestAddr(0x1234),
+                    addr: GuestAddr(AREA + 9),
+                    write,
+                    fetch,
+                    mapped: true,
+                    present: false,
+                };
+                let next = kernel.handle(thread, mem, reason);
+                assert_eq!(thread.cpu.rip, GuestAddr(0x1234));
+                next
+            },
+            |call, mem, address| {
+                assert_eq!(address, AREA);
+                let message = GuestAddr(DATA + 0x6008);
+                assert_eq!(mem.read_u64(message).unwrap(), flags);
+                unprotect(call, mem, fd, address);
+            },
+        );
+        assert_eq!(next, Next::Resume);
+        assert_eq!(f.mem.userfault_for(GuestAddr(AREA), write, fetch), None);
+        assert!(f.mem.read_u64(GuestAddr(AREA + PAGE)).is_err());
+    }
+}
+
+/// With `UFFD_FEATURE_SIGBUS` the access raises it, and one the mapping
+/// itself refuses is SIGSEGV first.
+#[test]
+fn an_access_to_a_protected_page_raises_sigbus_or_its_mapping_s_sigsegv() {
+    let mut f = fixture();
+    f.rw_protected(0, SIGBUS);
+    assert_eq!(
+        f.fault(AREA, false),
+        Next::Exit(ExitStatus::Signaled(signal::SIGBUS))
+    );
+    let mut f = fixture();
+    f.rw_protected(0, SIGBUS);
+    assert_eq!(f.ret(10, &[AREA, PAGE, 0]), 0);
+    assert_eq!(
+        f.fault(AREA, false),
+        Next::Exit(ExitStatus::Signaled(signal::SIGSEGV))
+    );
+}
+
+#[test]
+fn a_system_call_waits_for_a_page_protected_from_any_access() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.rw_protected(NONBLOCK, 0);
+    assert_eq!(f.ret(293, &[ARG, 0]), 0);
+    let fds = f.mem.read_u64(GuestAddr(ARG)).unwrap();
+    let (reader, writer) = (fds & 0xffff_ffff, fds >> 32);
+    // A write(2) from a protected page, and a read(2) into one.
+    for (number, args) in [(1, [writer, AREA, 4]), (READ, [reader, AREA + PAGE, 4])] {
+        let n = served(&mut f, fd, number, &args, |call, mem, address| {
+            assert_eq!(address, args[1]);
+            unprotect(call, mem, fd, address);
+        });
+        assert_eq!(n, 4);
+    }
+    // `get_user_pages`, for reading whatever the protection says.
+    for (page, number, args) in [
+        (2, MADVISE, [AREA + 2 * PAGE, PAGE, 22]),
+        (3, MLOCK, [AREA + 3 * PAGE, PAGE, 0]),
+    ] {
+        let ret = served(&mut f, fd, number, &args, |call, mem, address| {
+            assert_eq!(address, AREA + page * PAGE);
+            unprotect(call, mem, fd, address);
+        });
+        assert_eq!(ret, 0, "{page}");
+    }
+    let mut got = [0; 4];
+    f.mem.read(GuestAddr(AREA + PAGE), &mut got).unwrap();
+    assert_eq!(&got, b"kept");
+}
+
+#[test]
+fn what_cannot_wait_fails_on_a_page_protected_from_any_access() {
+    let mut f = fixture();
+    let fd = f.rw_protected(1 | NONBLOCK, 0);
+    let path = DATA + 0x4000;
+    f.mem.write(GuestAddr(path), b"/proc/self/mem\0").unwrap();
+    let memory = f.ret(2, &[path, 2, 0]);
+    let eio = errno(Errno::EIO);
+    assert_eq!(f.ret(17, &[memory, DATA + 0x4100, 4, AREA]), eio);
+    assert_eq!(f.ret(18, &[memory, DATA + 0x4100, 4, AREA]), eio);
+    assert_eq!(f.ret(1, &[1, AREA, 1]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(MLOCK, &[AREA, PAGE]), errno(Errno::ENOMEM));
+    assert_eq!(f.ioctl(fd, UNREGISTER, &[AREA, PAGE]).0, 0);
+    assert_eq!(f.ret(17, &[memory, DATA + 0x4100, 4, AREA]), 4);
+    // Closing the file ends the protection of the rest.
+    assert!(f.mem.read_u64(GuestAddr(AREA + PAGE)).is_err());
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert!(f.mem.read_u64(GuestAddr(AREA + PAGE)).is_ok());
+}
+
+#[test]
+fn the_end_of_the_read_write_protection_wakes_its_range_unless_told_not_to() {
+    let mut f = fixture();
+    let fd = f.rw_protected(NONBLOCK, 0);
+    let context = crate::userfaultfd::find(f.userfault(AREA).unwrap().context).unwrap();
+    crate::userfaultfd::tests::queue(&context, AREA, 8, 0);
+    assert_eq!(f.ioctl(fd, RWPROTECT, &[AREA, PAGE, 2]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (1, 1));
+    assert_eq!(f.ioctl(fd, RWPROTECT, &[AREA, PAGE, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (0, 0));
+}
+
+/// `MADV_REMOVE` frees a shared page, whose entry and protection go.
+#[test]
+fn a_hole_madv_remove_makes_ends_the_read_write_protection() {
+    let mut f = fixture();
+    let at = f.ret(9, &[0, 2 * PAGE, 3, 0x21, u64::MAX, 0]);
+    assert!((at as i64) > 0, "{at:#x}");
+    f.mem.write(GuestAddr(at), b"a").unwrap();
+    f.mem.write(GuestAddr(at + PAGE), b"b").unwrap();
+    let fd = f.ready(NONBLOCK, FEATURE_RWP);
+    assert_eq!(f.ioctl(fd, REGISTER, &[at, 2 * PAGE, 8, 0]).0, 0);
+    assert_eq!(f.ioctl(fd, RWPROTECT, &[at, 2 * PAGE, 1]).0, 0);
+    assert!(f.mem.read_u64(GuestAddr(at)).is_err());
+    assert_eq!(f.ret(MADVISE, &[at, PAGE, 9]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(at)), Ok(0));
+    assert!(f.mem.read_u64(GuestAddr(at + PAGE)).is_err());
 }

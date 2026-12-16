@@ -222,8 +222,10 @@ still follow 7.0 and are moving to master
     pages once the address space is gone (until 4fb975471717). The
     differential tests do not compare these; unit tests cover them.
   - No page is `PAGE_IS_HUGE`, as there are no huge pages, nor
-    `PAGE_IS_ACCESSED`, as `userfaultfd` has no read-write protection
-    (master's `UFFDIO_REGISTER_MODE_RWP`).
+    `PAGE_IS_ACCESSED`: Linux master gives it for the pages without
+    protection of a range registered for read-write protection
+    (`UFFDIO_REGISTER_MODE_RWP`), which `PAGEMAP_SCAN` does not follow here
+    yet.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
   - A 2 MiB block has a page table while one of its pages has an entry or
@@ -2177,12 +2179,17 @@ still follow 7.0 and are moving to master
   have their own copy of the file, it is its address in the process: a wake
   by another process, or through another mapping of the file, does not find
   its waiters.
-- **userfaultfd, in part**: missing pages, write protection and the minor
-  faults of shmem are registered. Where Linux master differs from 7.0 it is
-  as master, which the differential tests do not compare: a range may lie
-  below `vm.mmap_min_addr`, a registration with fewer modes takes the others
-  away and ends the waits there but is `EBUSY` without a write-protect mode
-  the range has, `UFFD_FEATURE_WP_ASYNC` registers no special mapping,
+- **userfaultfd, in part**: missing pages, write protection, read-write
+  protection and the minor faults of shmem are registered. Linux master's
+  `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`
+  does not offer the feature (asking for it is `EINVAL`) or report the ioctl
+  (`EINVAL` too). Linux 7.0 does not have read-write protection at all, so it
+  is compared only on the newest tagged kernel (a case marked `latest`), and
+  unit tests cover it. Where Linux master differs from 7.0 elsewhere it is as
+  master, which the differential tests do not compare: a range may lie below
+  `vm.mmap_min_addr`, a registration with fewer modes takes the others away
+  and ends the waits there but is `EBUSY` without a write-protect mode the
+  range has, `UFFD_FEATURE_WP_ASYNC` registers no special mapping,
   `UFFDIO_UNREGISTER` ends the waits of every mode, a refused
   `UFFDIO_WRITEPROTECT` changes nothing, an unmap that fails makes no
   `UFFD_EVENT_UNMAP`, a `UFFDIO_CONTINUE` past the file's end is `EFAULT`

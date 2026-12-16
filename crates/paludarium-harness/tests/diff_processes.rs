@@ -1775,6 +1775,8 @@ mod linux {
         userfaultfd_move => ("userfaultfd-move", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_poison => ("userfaultfd-poison", "userfaultfd", root),
+        // Only master has UFFDIO_REGISTER_MODE_RWP; its files take the kernel's faults too.
+        userfaultfd_rwp => ("userfaultfd-rwp", "userfaultfd-rwp", root, latest),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_scan => ("userfaultfd-scan", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

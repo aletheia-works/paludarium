@@ -45,6 +45,11 @@
 //! Registered for write protection alone, any memory takes it, a file's
 //! mapping too, whose discarded pages keep their protection.
 //!
+//! The read-write mode (not in Linux 7.0) is for anonymous memory and shmem
+//! too: any access to a page `UFFDIO_RWPROTECT` protected waits, as Linux's
+//! `do_uffd_rwp` has it, until the protection ends. It is of the pages that
+//! have an entry alone, and goes with the entry: there is no marker for it.
+//!
 //! The events tell the context of changes to its space, as Linux's
 //! non-cooperative mode does: with `UFFD_FEATURE_EVENT_FORK` a `fork`ed
 //! child keeps the registrations, in a new context of its own that a read
@@ -124,7 +129,11 @@ const FEATURE_WP_ASYNC: u64 = 1 << 15;
 /// `UFFD_FEATURE_MOVE`: `UFFDIO_MOVE` is there, which works whether a
 /// context asked for it or not, as Linux's does.
 const FEATURE_MOVE: u64 = 1 << 16;
-/// The features `UFFDIO_API` offers.
+/// `UFFD_FEATURE_RWP`: the read-write mode may be registered, which needs
+/// the context to have taken it.
+const FEATURE_RWP: u64 = 1 << 17;
+/// The features `UFFDIO_API` offers: Linux master's but
+/// `UFFD_FEATURE_RWP_ASYNC`, which is not here.
 const FEATURES: u64 = FEATURE_PAGEFAULT_FLAG_WP
     | FEATURE_EVENT_FORK
     | FEATURE_EVENT_REMAP
@@ -141,7 +150,8 @@ const FEATURES: u64 = FEATURE_PAGEFAULT_FLAG_WP
     | FEATURE_WP_UNPOPULATED
     | FEATURE_POISON
     | FEATURE_WP_ASYNC
-    | FEATURE_MOVE;
+    | FEATURE_MOVE
+    | FEATURE_RWP;
 /// The context's features once `UFFDIO_API` took them
 /// (`UFFD_FEATURE_INITIALIZED`).
 const INITIALIZED: u32 = 1 << 31;
@@ -158,6 +168,9 @@ const WRITEPROTECT_IOCTL: u64 = 1 << 6;
 /// `UFFDIO_CONTINUE`, by its number, for a range registered for minor
 /// faults.
 const CONTINUE_IOCTL: u64 = 1 << 7;
+/// `UFFDIO_RWPROTECT`, by its number, for a range registered for
+/// read-write protection.
+const RWPROTECT_IOCTL: u64 = 1 << 9;
 
 const UFFDIO_API: u32 = 0xc018_aa3f;
 const UFFDIO_REGISTER: u32 = 0xc020_aa00;
@@ -169,19 +182,23 @@ const UFFDIO_MOVE: u32 = 0xc028_aa05;
 const UFFDIO_WRITEPROTECT: u32 = 0xc018_aa06;
 const UFFDIO_POISON: u32 = 0xc020_aa08;
 const UFFDIO_CONTINUE: u32 = 0xc020_aa07;
+const UFFDIO_RWPROTECT: u32 = 0xc018_aa09;
 
 /// `UFFDIO_REGISTER_MODE_WP`.
 const MODE_WP: u64 = 2;
 /// `UFFDIO_REGISTER_MODE_MINOR`.
 const MODE_MINOR: u64 = 4;
-/// `UFFDIO_REGISTER_MODE_MISSING`, `_WP` and `_MINOR`.
-const MODES: u64 = 7;
+/// `UFFDIO_REGISTER_MODE_RWP`.
+const MODE_RWP: u64 = 8;
+/// `UFFDIO_REGISTER_MODE_MISSING`, `_WP`, `_MINOR` and `_RWP`.
+const MODES: u64 = 15;
 /// `UFFDIO_COPY_MODE_DONTWAKE`, which `UFFDIO_ZEROPAGE` and
 /// `UFFDIO_POISON` have as well.
 const DONTWAKE: u64 = 1;
 /// `UFFDIO_COPY_MODE_WP`.
 const COPY_MODE_WP: u64 = 2;
-/// `UFFDIO_WRITEPROTECT_MODE_WP` and `_DONTWAKE`.
+/// `UFFDIO_WRITEPROTECT_MODE_WP` and `_DONTWAKE`, which are
+/// `UFFDIO_RWPROTECT_MODE_RWP`'s and `_DONTWAKE`'s bits too.
 const WRITEPROTECT_MODE_WP: u64 = 1;
 const WRITEPROTECT_MODE_DONTWAKE: u64 = 2;
 /// `UFFDIO_MOVE_MODE_DONTWAKE` and `_ALLOW_SRC_HOLES`.
@@ -202,6 +219,8 @@ const PAGEFAULT_FLAG_WRITE: u64 = 1;
 const PAGEFAULT_FLAG_WP: u64 = 2;
 /// `UFFD_PAGEFAULT_FLAG_MINOR`: the page cache has the page.
 const PAGEFAULT_FLAG_MINOR: u64 = 4;
+/// `UFFD_PAGEFAULT_FLAG_RWP`: the page was protected from any access.
+const PAGEFAULT_FLAG_RWP: u64 = 8;
 /// The size of a `uffd_msg`.
 const MESSAGE: usize = 32;
 
@@ -269,6 +288,16 @@ enum Taken {
     Message([u8; MESSAGE]),
     /// A fork's event, out of the queue while its file is made.
     Fork(Arc<Event>),
+}
+
+/// The flag of a `uffd_msg` for why its access waits.
+fn reason_flag(reason: UserfaultReason) -> u64 {
+    match reason {
+        UserfaultReason::Missing => 0,
+        UserfaultReason::Minor => PAGEFAULT_FLAG_MINOR,
+        UserfaultReason::Protected => PAGEFAULT_FLAG_WP,
+        UserfaultReason::Accessed => PAGEFAULT_FLAG_RWP,
+    }
 }
 
 /// A thread waiting for a page (`userfaultfd_wait_queue`).
@@ -523,11 +552,7 @@ pub(crate) fn fault(c: &mut Context<'_>, id: u64, access: Access) -> Option<bool
             PAGEFAULT_FLAG_WRITE
         } else {
             0
-        } | match access.reason {
-            UserfaultReason::Missing => 0,
-            UserfaultReason::Minor => PAGEFAULT_FLAG_MINOR,
-            UserfaultReason::Protected => PAGEFAULT_FLAG_WP,
-        },
+        } | reason_flag(access.reason),
         thread,
         woken: AtomicBool::new(false),
         hub: Arc::clone(&c.files.readiness),
@@ -729,11 +754,7 @@ impl KernelCopies {
                 PAGEFAULT_FLAG_WRITE
             } else {
                 0
-            } | match access.reason {
-                UserfaultReason::Missing => 0,
-                UserfaultReason::Minor => PAGEFAULT_FLAG_MINOR,
-                UserfaultReason::Protected => PAGEFAULT_FLAG_WP,
-            },
+            } | reason_flag(access.reason),
             thread,
             woken: AtomicBool::new(false),
             hub: Arc::clone(&self.hub),
@@ -1044,7 +1065,8 @@ pub(crate) fn ioctl(
         UFFDIO_POISON => fill(c, &context, arg, Fill::Poison),
         UFFDIO_CONTINUE => fill(c, &context, arg, Fill::Continue),
         UFFDIO_MOVE => move_pages(c, &context, arg),
-        UFFDIO_WRITEPROTECT => write_protect(c, &context, arg),
+        UFFDIO_WRITEPROTECT => protect(c, &context, arg, MemoryView::userfault_write_protect),
+        UFFDIO_RWPROTECT => protect(c, &context, arg, MemoryView::userfault_rw_protect),
         _ => Err(Errno::EINVAL),
     })
 }
@@ -1144,10 +1166,16 @@ fn api(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errn
 /// ([`paludarium_mmu::MemoryView::userfault_register`]), which take the
 /// minor mode for shmem only; once registered, the ioctls of the range are
 /// written back (`EFAULT`), `UFFDIO_WRITEPROTECT` among them with the
-/// write-protect mode and `UFFDIO_CONTINUE` with the minor mode.
+/// write-protect mode, `UFFDIO_CONTINUE` with the minor mode and
+/// `UFFDIO_RWPROTECT` with the read-write mode.
 fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [start, len, mode] = words::<3>(c, arg)?;
     if mode == 0 || mode & !MODES != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // `UFFDIO_REGISTER_MODE_RWP` is for a context that asked for its feature
+    // at `UFFDIO_API`, and never with `UFFDIO_REGISTER_MODE_WP`.
+    if mode & MODE_RWP != 0 && (context.features() & FEATURE_RWP == 0 || mode & MODE_WP != 0) {
         return Err(Errno::EINVAL);
     }
     validate(start, len)?;
@@ -1175,6 +1203,9 @@ fn register(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64,
     if mode & MODE_MINOR != 0 {
         ioctls |= CONTINUE_IOCTL;
     }
+    if mode & MODE_RWP != 0 {
+        ioctls |= RWPROTECT_IOCTL;
+    }
     put_word(c, arg + 24, ioctls)?;
     Ok(0)
 }
@@ -1201,12 +1232,19 @@ fn end_waits(context: &Userfaultfd, done: paludarium_mmu::Reregistered) -> Resul
     done.refused.map_or(Ok(()), Err)
 }
 
-/// `UFFDIO_WRITEPROTECT` (`userfaultfd_writeprotect`): `EAGAIN` while an
-/// event is not read; a range ([`validate`]) and modes it knows, not both protecting and
-/// `DONTWAKE` (`EINVAL`), of a space that lives (`ESRCH`); then the
-/// space's change ([`paludarium_mmu::MemoryView::userfault_write_protect`]),
-/// and an end of the protection wakes the range unless `DONTWAKE`.
-fn write_protect(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
+/// `UFFDIO_WRITEPROTECT` (`userfaultfd_writeprotect`) and
+/// `UFFDIO_RWPROTECT` (`userfaultfd_rwprotect`): `EAGAIN` while an event is
+/// not read; a range ([`validate`]) and modes it knows, not both protecting
+/// and `DONTWAKE` (`EINVAL`), of a space that lives (`ESRCH`); then the
+/// space's `change` ([`MemoryView::userfault_write_protect`],
+/// [`MemoryView::userfault_rw_protect`]), and an end of the protection wakes
+/// the range unless `DONTWAKE`.
+fn protect(
+    c: &mut Context<'_>,
+    context: &Userfaultfd,
+    arg: u64,
+    change: fn(&MemoryView, u64, u64, bool) -> Result<(), Errno>,
+) -> Result<u64, Errno> {
     if context.changing() {
         return Err(Errno::EAGAIN);
     }
@@ -1220,9 +1258,7 @@ fn write_protect(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result
     if protect && dont_wake {
         return Err(Errno::EINVAL);
     }
-    context
-        .memory
-        .userfault_write_protect(start, start + len, protect)?;
+    change(&context.memory, start, start + len, protect)?;
     if !protect && !dont_wake {
         context.wake(start, len);
     }

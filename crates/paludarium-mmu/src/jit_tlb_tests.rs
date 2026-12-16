@@ -119,6 +119,29 @@ fn a_userfaultfd_write_protected_page_is_not_written_through_its_slot() {
 }
 
 #[test]
+fn a_page_protected_from_any_access_is_not_read_or_written_through_its_slot() {
+    let m = space(Prot::READ_WRITE);
+    m.jit_write_value(GuestAddr(AT), 8, 5).unwrap();
+    m.jit_write_value(GuestAddr(AT), 8, 5).unwrap();
+    assert_eq!(m.jit_slot(AT), (true, AT, AT));
+    let view = m.view();
+    view.userfault_register(AT, AT + PAGE_SIZE, 7, Userfault::RWP)
+        .unwrap();
+    view.userfault_rw_protect(AT, AT + PAGE_SIZE, true).unwrap();
+    for _ in 0..2 {
+        assert!(!m.jit_slot(AT).0, "the slot outlived the protection");
+        assert!(m.jit_read_value(GuestAddr(AT), 8).is_err());
+        assert!(m.jit_write_value(GuestAddr(AT), 8, 6).is_err());
+    }
+    view.userfault_rw_protect(AT, AT + PAGE_SIZE, false)
+        .unwrap();
+    assert_eq!(m.jit_read_value(GuestAddr(AT), 8), Ok(5));
+    m.jit_write_value(GuestAddr(AT), 8, 7).unwrap();
+    m.jit_write_value(GuestAddr(AT), 8, 7).unwrap();
+    assert_eq!(m.jit_slot(AT), (true, AT, AT));
+}
+
+#[test]
 fn another_space_never_holds_the_slots_of_this_one() {
     let m = space(Prot::READ_WRITE);
     m.jit_write_value(GuestAddr(AT), 8, 5).unwrap();

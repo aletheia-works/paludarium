@@ -93,14 +93,17 @@ impl TaskIds {
     /// Whether the thread has `cap` in the first user namespace (Linux's
     /// `capable`).
     pub(crate) fn capable(&self, cap: u64) -> bool {
-        crate::users::first().grants(&self.user, self.euid, self.effective, cap)
+        self.grants_in(cap, crate::users::first())
     }
     /// Whether it has `cap` in the user namespace of `target`'s
     /// credentials (`ns_capable(tcred->user_ns, cap)`).
     fn capable_over(&self, cap: u64, target: &Self) -> bool {
-        target
-            .user
-            .grants(&self.user, self.euid, self.effective, cap)
+        self.grants_in(cap, &target.user)
+    }
+    /// Whether it has `cap` in the user namespace `ns`, and its Landlock
+    /// domain leaves it usable.
+    fn grants_in(&self, cap: u64, ns: &crate::namespaces::Namespace) -> bool {
+        ns.grants(&self.user, self.euid, self.effective, cap) && self.landlock.leaves(cap)
     }
     /// Linux's `kill_ok_by_cred`: the sender's real or effective user ID is
     /// the target's real or saved one, or the sender has CAP_KILL in the
@@ -234,7 +237,7 @@ impl Credentials {
         permitted: u64,
         inheritable: u64,
     ) -> Result<Self, Errno> {
-        let capped = self.effective & CAP_SETPCAP == 0;
+        let capped = !self.may_use(CAP_SETPCAP);
         if (capped && inheritable & !(self.inheritable | self.permitted) != 0)
             || inheritable & !(self.inheritable | self.bounding) != 0
             || permitted & !self.permitted != 0
@@ -347,7 +350,14 @@ impl Credentials {
     /// Whether the thread has `cap` in user namespace `ns`, as Linux's
     /// `ns_capable` ([`crate::namespaces::Namespace::grants`]).
     pub(crate) fn capable_in(&self, cap: u64, ns: &crate::namespaces::Namespace) -> bool {
-        ns.grants(&self.user, self.euid, self.effective, cap)
+        ns.grants(&self.user, self.euid, self.effective, cap) && self.landlock.leaves(cap)
+    }
+    /// Whether the thread has all of `caps` in its own user namespace, and
+    /// its Landlock domain leaves them usable. Whatever asks whether it may
+    /// do something asks this or [`Self::capable_in`]; `effective` is for
+    /// what shows or copies the set.
+    pub(crate) fn may_use(&self, caps: u64) -> bool {
+        caps & !self.effective == 0 && self.landlock.leaves(caps)
     }
     /// Whether it has `cap` in the first user namespace (`capable`), as a
     /// capability over the whole machine asks.
@@ -383,12 +393,12 @@ impl Credentials {
     /// CAP_SYS_CHROOT in the thread's own user namespace, which `chroot`
     /// asks for.
     pub(crate) fn may_chroot(&self) -> bool {
-        self.effective & CAP_SYS_CHROOT != 0
+        self.may_use(CAP_SYS_CHROOT)
     }
     /// CAP_SYS_ADMIN in the thread's own user namespace, which new
     /// namespaces ask for.
     pub(crate) fn administers_own(&self) -> bool {
-        self.effective & CAP_SYS_ADMIN != 0
+        self.may_use(CAP_SYS_ADMIN)
     }
     /// Linux's `scm_check_creds`, for what `SCM_CREDENTIALS` may say: the
     /// caller's own process, or CAP_SYS_ADMIN over its PID namespace
@@ -407,10 +417,10 @@ impl Credentials {
             && (gid == self.gid || gid == self.egid || gid == self.sgid || self.may_setgid())
     }
     fn may_setuid(&self) -> bool {
-        self.effective & CAP_SETUID != 0
+        self.may_use(CAP_SETUID)
     }
     fn may_setgid(&self) -> bool {
-        self.effective & CAP_SETGID != 0
+        self.may_use(CAP_SETGID)
     }
     fn is_uid(&self, id: u32) -> bool {
         id == self.uid || id == self.euid || id == self.suid
@@ -794,7 +804,7 @@ impl Credentials {
     ///   0 (`EINVAL`).
     pub(crate) fn prctl(&mut self, a: [u64; 6]) -> Option<Result<u64, Errno>> {
         let [option, arg2, arg3, arg4, arg5, _] = a;
-        let setpcap = self.effective & CAP_SETPCAP != 0;
+        let setpcap = self.may_use(CAP_SETPCAP);
         let valid = |cap: u64| cap <= CAP_LAST_CAP;
         Some(match option {
             // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS

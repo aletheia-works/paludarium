@@ -9850,7 +9850,11 @@ one only with an `--allow-net`.
   to IPv4's from an IPv4 socket, and is refused from an IPv6 one (`EACCES`).
   Rights in a ruleset's `quiet_*` masks and rules with
   `LANDLOCK_ADD_RULE_QUIET` are checked and change nothing, as denials are
-  not logged. Connecting or
+  not logged. A ruleset with `LANDLOCK_PERMISSION_CAPABILITY_USE` leaves
+  usable only the capabilities its `LANDLOCK_RULE_CAPABILITY` rules allow:
+  any use of another fails as if the thread did not have it, in its own user
+  namespace and in those it owns, though `/proc/<pid>/status` and `capget`
+  show it still. Connecting or
   sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
   for the file (`EACCES`), unless a thread of the same domain or of one below
   it made the socket. A whiteout, which

@@ -900,7 +900,7 @@ fn quiet_masks_and_rules_are_checked_and_allow_nothing() {
         (&[READ, BIND_UDP, SIGNAL, 0, 0, 1], EINVAL),
         (&[0, 0, 0, READ, 0, 0], EINVAL),
         (&[0, 0, 0, 0, 0, 0], ENOMSG),
-        (&[READ, 0, 0, READ, 0, 0, 1], E2BIG),
+        (&[READ, 0, 0, READ, 0, 0, 0, 1], E2BIG),
     ] {
         assert_eq!(e.ruleset(attr), want, "{attr:?}");
     }
@@ -983,4 +983,177 @@ fn a_thread_gives_up_new_privileges_as_it_takes_a_ruleset() {
         // The other threads get it with the ruleset only.
         assert_eq!(e.k.group.no_new_privs(), others != 0);
     }
+}
+
+/// `LANDLOCK_PERMISSION_CAPABILITY_USE`.
+const CAPABILITY_USE: u64 = 1 << 1;
+const ALL: u64 = (1 << 41) - 1;
+
+impl Env {
+    /// A layer that leaves only the capabilities `allowed` usable.
+    fn keep_capabilities(&mut self, allowed: u64) {
+        let ruleset = self.ruleset(&[0, 0, 0, 0, 0, 0, CAPABILITY_USE]);
+        let at = self.words(0x50, &[CAPABILITY_USE, allowed, 1]);
+        assert_eq!(self.call(ADD_RULE, [ruleset as u64, 4, at, 0, 0]), 0);
+        self.enforce(ruleset);
+    }
+    fn text(&mut self, path: &str) -> String {
+        let fd = self.on(OPEN, path, [0, 0]);
+        assert!(fd >= 0, "{path}: {fd}");
+        let buffer = self.put(0x60, "");
+        let n = self.call(0, [fd as u64, buffer, 0x1000, 0, 0]);
+        let mut bytes = vec![0; n as usize];
+        self.m.read(GuestAddr(buffer), &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+    fn writes(&mut self, path: &str, text: &str) -> i64 {
+        let fd = self.on(OPEN, path, [1, 0]);
+        assert!(fd >= 0, "{path}: {fd}");
+        let at = self.put(0x60, text);
+        self.call(WRITE_CALL, [fd as u64, at, text.len() as u64, 0, 0])
+    }
+}
+
+/// A ruleset's capabilities, and what a rule on them is refused for.
+#[test]
+fn a_capability_rule_is_looked_at_in_order() {
+    const ENOMSG: i64 = -42;
+    let mut e = Env::new();
+    assert_eq!(e.ruleset(&[0, 0, 0, 0, 0, 0, 1 << 2]), EINVAL);
+    assert_eq!(e.ruleset(&[0, 0, 0, 0, 0, 0, 0]), ENOMSG);
+    let files = e.ruleset(&[READ]);
+    let handles = e.ruleset(&[0, 0, 0, 0, 0, 0, CAPABILITY_USE]);
+    for (ruleset, words, flags, want) in [
+        (handles, [0, 1, 1], 1, EINVAL),
+        (handles, [0, 1, 1], 0, ENOMSG),
+        (handles, [1, 1, 1], 0, EINVAL),
+        (handles, [3, 1, 1], 0, EINVAL),
+        (files, [CAPABILITY_USE, 0, 0], 0, EINVAL),
+        (handles, [CAPABILITY_USE, 0, 0], 0, ENOMSG),
+        (handles, [CAPABILITY_USE, 0, 1], 0, 0),
+        // A capability there is not.
+        (handles, [CAPABILITY_USE, 1 << 63, 0], 0, 0),
+    ] {
+        let at = e.words(0x50, &words);
+        let got = e.call(ADD_RULE, [ruleset as u64, 4, at, flags, 0]);
+        assert_eq!(got, want, "{words:?} {flags}");
+    }
+    let got = e.call(ADD_RULE, [handles as u64, 4, 8, 0, 0]);
+    assert_eq!(got, EFAULT);
+}
+
+/// Every way a thread uses a capability asks the domain as well: each call
+/// here works for root, and not without the one capability.
+#[test]
+fn a_capability_is_used_only_where_every_layer_allows_it() {
+    const EPERM: i64 = -1;
+    const CHOWN: u32 = 0;
+    const DAC_OVERRIDE: u32 = 1;
+    const SETGID: u32 = 6;
+    const SETUID: u32 = 7;
+    const SETPCAP: u32 = 8;
+    const SYS_RAWIO: u32 = 17;
+    const SYS_CHROOT: u32 = 18;
+    const SYS_ADMIN: u32 = 21;
+    const NEWNS: u64 = 0x2_0000;
+    const PRCTL: u64 = 157;
+    type Use = fn(&mut Env) -> i64;
+    let uses: [(&str, u32, i64, Use); 15] = [
+        ("chown", CHOWN, EPERM, |e| {
+            e.on(92, "/tmp/m/f", [1000, 1000])
+        }),
+        ("open", DAC_OVERRIDE, EACCES, |e| {
+            let fd = e.on(OPEN, "/tmp/m/closed", [1, 0]);
+            fd.min(0)
+        }),
+        ("setgid", SETGID, EPERM, |e| e.call(106, [5, 0, 0, 0, 0])),
+        ("setuid", SETUID, EPERM, |e| e.call(105, [5, 0, 0, 0, 0])),
+        ("PR_CAPBSET_DROP", SETPCAP, EPERM, |e| {
+            e.call(PRCTL, [24, 1, 0, 0, 0])
+        }),
+        ("PR_SET_SECUREBITS", SETPCAP, EPERM, |e| {
+            e.call(PRCTL, [28, 4, 0, 0, 0])
+        }),
+        // Capability 0 is inheritable, and neither was nor is permitted.
+        ("capset", SETPCAP, EPERM, |e| {
+            let header = e.words(0x50, &[0x2008_0522]);
+            let low = |word: u64| word & 0xffff_ffff;
+            let sets = e.words(0x52, &[low(!1) | low(!1) << 32, 1 | 0x1ff << 32, 0x1ff]);
+            e.call(126, [header, sets, 0, 0, 0])
+        }),
+        ("mmap", SYS_RAWIO, EPERM, |e| {
+            e.call6(9, [0, 0x1000, 3, 0x32, u64::MAX, 0])
+        }),
+        ("chroot", SYS_CHROOT, EPERM, |e| e.on(161, "/tmp", [0, 0])),
+        ("setns", SYS_CHROOT, EPERM, |e| {
+            let fd = e.on(OPEN, "/proc/self/ns/mnt", [0, 0]);
+            e.call(308, [fd as u64, NEWNS, 0, 0, 0])
+        }),
+        ("unshare", SYS_ADMIN, EPERM, |e| {
+            e.call(UNSHARE, [NEWNS, 0, 0, 0, 0])
+        }),
+        ("sethostname", SYS_ADMIN, EPERM, |e| {
+            let name = e.put(0x50, "x");
+            e.call(170, [name, 1, 0, 0, 0])
+        }),
+        ("seccomp", SYS_ADMIN, EACCES, |e| {
+            // One instruction that allows all.
+            let filter = e.words(0x50, &[0x7fff_0000 << 32 | 6]);
+            let program = e.words(0x52, &[1, filter]);
+            e.call(317, [1, 0, program, 0, 0])
+        }),
+        ("landlock_restrict_self", SYS_ADMIN, EPERM, |e| {
+            let ruleset = e.ruleset(&[READ]) as u64;
+            e.call(RESTRICT_SELF, [ruleset, 0, 0, 0, 0])
+        }),
+        // Past the check, it has no argument.
+        ("io_uring_register", SYS_ADMIN, EACCES, |e| {
+            let got = e.call(427, [u64::from(u32::MAX), 11, 0, 0, 0]);
+            if got == EINVAL { 0 } else { got }
+        }),
+    ];
+    let prepared = |name: &str| {
+        let mut e = Env::new();
+        e.make("/tmp/m/closed");
+        assert_eq!(e.on(90, "/tmp/m/closed", [0, 0]), 0);
+        if name == "capset" {
+            let header = e.words(0x50, &[0x2008_0522]);
+            let low = |word: u64| word & 0xffff_ffff;
+            let sets = e.words(0x52, &[low(!1) | low(!1) << 32, 0x1ff << 32, 0x1ff]);
+            assert_eq!(e.call(126, [header, sets, 0, 0, 0]), 0);
+        }
+        e
+    };
+    for (name, cap, denied, go) in uses {
+        let mut e = prepared(name);
+        assert_eq!(go(&mut e), 0, "{name} freely");
+        let mut e = prepared(name);
+        e.keep_capabilities(1 << cap | 1 << SYS_ADMIN);
+        e.keep_capabilities(ALL);
+        assert_eq!(go(&mut e), 0, "{name} allowed");
+        // Any layer denies it.
+        let mut e = prepared(name);
+        e.keep_capabilities(ALL);
+        e.keep_capabilities(ALL & !(1 << cap));
+        assert_eq!(go(&mut e), denied, "{name} denied");
+    }
+}
+
+/// What only looks at the sets does not: what a thread is shown, and what a
+/// new user namespace keeps of its maker's `CAP_SETFCAP`.
+#[test]
+fn a_denied_capability_is_still_held() {
+    const SETFCAP: u32 = 31;
+    let line = |e: &mut Env| {
+        let status = e.text("/proc/self/status");
+        let line = status.lines().find(|l| l.starts_with("CapEff")).unwrap();
+        line.to_owned()
+    };
+    let mut e = Env::new();
+    let before = line(&mut e);
+    e.keep_capabilities(ALL & !(1 << SETFCAP));
+    assert_eq!(line(&mut e), before);
+    assert_eq!(e.call(UNSHARE, [0x1000_0000, 0, 0, 0, 0]), 0);
+    // Root of the first namespace as its own root.
+    assert_eq!(e.writes("/proc/self/uid_map", "0 0 1"), 5);
 }

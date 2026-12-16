@@ -654,9 +654,7 @@ fn set_filter(c: &mut Caller<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
     if len == 0 || len > bpf_classic::MAX_INSNS {
         return Err(Errno::EINVAL);
     }
-    if !c.state.no_new_privs
-        && c.state.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
-    {
+    if !c.state.no_new_privs && !c.state.credentials.administers_own() {
         return Err(Errno::EACCES);
     }
     if at == 0 {

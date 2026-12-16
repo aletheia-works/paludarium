@@ -1894,14 +1894,16 @@ still follow 7.0 and are moving to master
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests do not compare these; unit tests cover them. A
   socket's `system.sockprotoname`, which both have, is missing here.
-- **Landlock**: ABI version 11 is the newest there; what version 12 adds in
-  Linux master is missing. Linux 7.0 has version 8, so unit tests cover
-  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version
-  10's UDP rights (9a8ed15ce224, e61247a2e694) and quiet masks
-  (29752205db5f), and version 11's `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS`
-  (6887c03bf260), and the differential tests compare them only on the latest
-  tagged kernel, every night. The logging flags are
-  taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
+- **Landlock**: the version query gives 11. Of what version 12 adds in Linux
+  master, `LANDLOCK_PERMISSION_CAPABILITY_USE` is there (97c8386f1d74) and
+  `LANDLOCK_PERMISSION_NAMESPACE_USE` is missing (`EINVAL`). Linux 7.0 has
+  version 8, so unit tests cover what came later:
+  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's
+  UDP rights (9a8ed15ce224, e61247a2e694) and quiet masks (29752205db5f),
+  version 11's `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` (6887c03bf260) and
+  version 12's capabilities, and the differential tests compare them only on
+  the latest tagged kernel, every night. The logging flags are taken, but
+  nothing is logged. As in Linux master (c2fe8b60b8e4),
   `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
   privileges (`EPERM`), where Linux 7.0 does the opposite; the same tests cover
   it. A unit test also has the move to another

@@ -1,4 +1,4 @@
-// What Landlock has in Linux master and not in 7.0 (ABI versions 9 to 11): a
+// What Landlock has in Linux master and not in 7.0 (ABI versions 9 to 12): a
 // row for each, on one line with what it left, and no row that both could give.
 // A ruleset that the kernel does not know ends its row with the error.
 #define _GNU_SOURCE
@@ -9,12 +9,15 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -27,13 +30,14 @@
 #define BIND_TCP (1ull << 0)
 #define BIND_UDP (1ull << 2)
 #define CONNECT_SEND_UDP (1ull << 3)
+#define CAPABILITY_USE (1ull << 1)
 #define QUIET 1u
 #define LOG_SUBDOMAINS_OFF (1u << 2)
 #define TSYNC (1u << 3)
 #define NO_NEW_PRIVS (1u << 4)
 
 struct attributes {
-    uint64_t fs, net, scoped, quiet_fs, quiet_net, quiet_scoped;
+    uint64_t fs, net, scoped, quiet_fs, quiet_net, quiet_scoped, permissions;
 };
 
 static void need(long r, const char *what) {
@@ -469,6 +473,208 @@ static void new_privs_rows(void) {
     row("layers", layers);
 }
 
+// ABI version 12: LANDLOCK_PERMISSION_CAPABILITY_USE.
+
+#define EVERY_CAPABILITY ((1ull << 41) - 1)
+
+// A rule of type `type` that leaves what `allowed` has usable.
+static long usable(int ruleset, int type, uint64_t permission, uint64_t allowed, uint64_t quiet, unsigned flags) {
+    uint64_t rule[3] = {permission, allowed, quiet};
+    return result(syscall(SYS_landlock_add_rule, ruleset, type, rule, flags));
+}
+
+// A layer that leaves `kept` of what `permission` is for usable.
+static void leave(int type, uint64_t permission, uint64_t kept) {
+    int r = ruleset((struct attributes){.permissions = permission});
+    if (kept && usable(r, type, permission, kept, 0, 0))
+        need(-1, "rule");
+    enforce(r);
+}
+
+// What `call` gives in a child of its own, with the layers of `layer`, each
+// of which leaves what it says usable, until a zero.
+static void in_child(const char *what, int type, uint64_t permission, const uint64_t *layer, long (*call)(void)) {
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    if (!child) {
+        alarm(20);
+        for (; *layer; layer++)
+            leave(type, permission, *layer);
+        show(what, result(call()));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    need(waitpid(child, &status, 0), "waitpid");
+    if (status)
+        printf(" %s ended with %x", what, status);
+}
+
+static pid_t another;
+
+static long opening(const char *path, int flags) {
+    int fd = open(path, flags);
+    if (fd < 0)
+        return fd;
+    close(fd);
+    return 0;
+}
+
+static long chowns(void) { return chown("file", 1234, 1234); }
+static long writes(void) { return opening("private", O_WRONLY); }
+static long reads(void) { return opening("private", O_RDONLY); }
+static long chmods(void) { return chmod("foreign", 0604); }
+static long sets_group_id(void) {
+    struct stat s;
+    long r = chmod("group", 02755);
+    need(stat("group", &s), "stat");
+    return r ? r : s.st_mode & 07777;
+}
+static long kills(void) { return kill(another, 0); }
+static long sets_gid(void) { return setresgid(5, 5, 5); }
+static long sets_groups(void) {
+    gid_t group = 5;
+    return syscall(SYS_setgroups, 1, &group);
+}
+static long sets_uid(void) { return setresuid(5, 5, 5); }
+static long drops_bounding(void) { return prctl(PR_CAPBSET_DROP, 30, 0, 0, 0); }
+static long sets_inheritable(void) {
+    uint32_t header[2] = {0x20080522, 0}, sets[6];
+    need(syscall(SYS_capget, header, sets), "capget");
+    sets[2] |= 1;
+    return syscall(SYS_capset, header, sets);
+}
+static long sets_securebits(void) { return prctl(PR_SET_SECUREBITS, 1, 0, 0, 0); }
+static long locks(void) {
+    static char page[8192];
+    struct rlimit none = {0, 0};
+    need(setrlimit(RLIMIT_MEMLOCK, &none), "setrlimit");
+    return mlock(page, 4096);
+}
+static long maps_low(void) {
+    void *at = mmap((void *)4096, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return at == MAP_FAILED ? -1 : (long)at;
+}
+static long changes_root(void) { return chroot("."); }
+static long names_host(void) {
+    char name[70];
+    need(gethostname(name, sizeof name), "gethostname");
+    return sethostname(name, strlen(name));
+}
+static long makes_uts(void) { return unshare(CLONE_NEWUTS); }
+static long makes_user(void) { return unshare(CLONE_NEWUSER); }
+static long raises_priority(void) { return setpriority(PRIO_PROCESS, 0, -1); }
+static long real_time(void) {
+    struct sched_param p = {1};
+    return syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &p);
+}
+static long raises_limit(void) {
+    struct rlimit limit = {0, 0};
+    need(setrlimit(RLIMIT_CORE, &limit), "setrlimit");
+    limit.rlim_cur = limit.rlim_max = 4096;
+    return setrlimit(RLIMIT_CORE, &limit);
+}
+
+static void capability_uses(void) {
+    static const struct {
+        const char *name;
+        int capability;
+        long (*call)(void);
+    } uses[] = {
+        {"chown", 0, chowns},
+        {"open for writing", 1, writes},
+        {"open for reading", 2, reads},
+        {"chmod", 3, chmods},
+        {"chmod, set-group-ID", 4, sets_group_id},
+        {"kill", 5, kills},
+        {"setresgid", 6, sets_gid},
+        {"setgroups", 6, sets_groups},
+        {"setresuid", 7, sets_uid},
+        {"PR_CAPBSET_DROP", 8, drops_bounding},
+        {"capset", 8, sets_inheritable},
+        {"PR_SET_SECUREBITS", 8, sets_securebits},
+        {"mlock", 14, locks},
+        {"mmap at 4096", 17, maps_low},
+        {"chroot", 18, changes_root},
+        {"sethostname", 21, names_host},
+        {"unshare UTS", 21, makes_uts},
+        {"unshare user", 21, makes_user},
+        {"setpriority", 23, raises_priority},
+        {"SCHED_FIFO", 23, real_time},
+        {"setrlimit", 24, raises_limit},
+    };
+    close(ruleset((struct attributes){.permissions = CAPABILITY_USE}));
+    for (unsigned i = 0; i < sizeof uses / sizeof *uses; i++) {
+        uint64_t one = 1ull << uses[i].capability, others = EVERY_CAPABILITY & ~one;
+        uint64_t layers[][4] = {{one}, {others}, {EVERY_CAPABILITY, others}, {others, EVERY_CAPABILITY}};
+        static const char *const what[] = {"it alone", "the others", "not the second layer", "not the first"};
+        printf("\n  %s:", uses[i].name);
+        for (int k = 0; k < 4; k++)
+            in_child(what[k], 4, CAPABILITY_USE, layers[k], uses[i].call);
+    }
+}
+
+// The sets stay as they are.
+static void capability_sets(void) {
+    char line[200];
+    uint32_t header[2] = {0x20080522, 0}, sets[6];
+    leave(4, CAPABILITY_USE, 0);
+    need(syscall(SYS_capget, header, sets), "capget");
+    printf(" capget %x %x %x", sets[0], sets[1], sets[2]);
+    FILE *status = fopen("/proc/self/status", "r");
+    need(status ? 0 : -1, "status");
+    while (fgets(line, sizeof line, status))
+        if (!strncmp(line, "CapPrm", 6) || !strncmp(line, "CapEff", 6))
+            printf(" %.6s %.16s", line, line + 8);
+    fclose(status);
+}
+
+static void capability_rules(void) {
+    static const uint64_t values[] = {0, 1, 1ull << 40, 1ull << 41, 1ull << 63};
+    int r = ruleset((struct attributes){.permissions = CAPABILITY_USE});
+    int files = ruleset((struct attributes){.fs = READ_FILE});
+    for (int i = 0; i < 5; i++) {
+        show("allowed", usable(r, 4, CAPABILITY_USE, values[i], 0, 0));
+        show("quiet", usable(r, 4, CAPABILITY_USE, 0, values[i], 0));
+    }
+    show("no permission", usable(r, 4, 0, 1, 0, 0));
+    show("another", usable(r, 4, 1ull << 2, 1, 0, 0));
+    show("with another", usable(r, 4, CAPABILITY_USE | 1ull << 2, 1, 0, 0));
+    show("flag quiet", usable(r, 4, CAPABILITY_USE, 1, 0, QUIET));
+    show("flag 2", usable(r, 4, CAPABILITY_USE, 1, 0, 2));
+    show("no attribute", result(syscall(SYS_landlock_add_rule, r, 4, 0, 0)));
+    show("a ruleset of files", usable(files, 4, CAPABILITY_USE, 1, 0, 0));
+}
+
+static int made(const char *path, mode_t mode, uid_t user, gid_t group) {
+    int fd = creat(path, mode);
+    need(fd, path);
+    need(fchown(fd, user, group), path);
+    return close(fd);
+}
+
+static void capability_rows(void) {
+    made("file", 0644, 0, 0);
+    made("private", 0600, 1000, 1000);
+    made("foreign", 0644, 1000, 1000);
+    made("group", 0755, 0, 1234);
+    another = fork();
+    need(another, "fork");
+    if (!another) {
+        need(setresuid(1000, 1000, 1000), "setresuid");
+        // Stopped, it is another user's by now.
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    need(waitpid(another, 0, WUNTRACED), "waitpid");
+    row("capabilities, with each left", capability_uses);
+    row("what shows with none left", capability_sets);
+    row("rules", capability_rules);
+    need(kill(another, SIGKILL), "kill");
+    need(waitpid(another, 0, 0), "waitpid");
+}
+
 int main(int argc, char **argv) {
     char directory[] = "/tmp/landlock-XXXXXX";
     const char *mode = argc > 1 ? argv[1] : "";
@@ -481,6 +687,8 @@ int main(int argc, char **argv) {
         udp_rows();
     else if (!strcmp(mode, "landlock-new-privs"))
         new_privs_rows();
+    else if (!strcmp(mode, "landlock-capabilities"))
+        capability_rows();
     else
         return 2;
 }

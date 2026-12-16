@@ -1107,6 +1107,9 @@ mod linux {
         processes_kill_before_sleep => ("kill-before-sleep", "process"),
         processes_kill_group => ("kill-group", "process"),
         processes_landlock => ("landlock", "process"),
+        // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
+        // capabilities, as root.
+        processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
         // LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS (Landlock's ABI version 11).
         processes_landlock_new_privs => ("landlock-new-privs", "landlock-latest", latest),
         // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a

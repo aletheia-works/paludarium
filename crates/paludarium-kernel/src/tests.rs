@@ -5795,11 +5795,11 @@ fn landlock_restricts_access_beneath_its_rules() {
     assert_eq!(f.ret(444, &[0, 8, 0]), errno(Errno::EFAULT));
     assert_eq!(f.ret(444, &[DATA, 4, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 4097, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA), &[0; 56]).unwrap();
+    f.mem.write(GuestAddr(DATA), &[0; 64]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 8, 0]), errno(Errno(42)));
-    f.mem.write(GuestAddr(DATA + 48), &[1]).unwrap();
-    assert_eq!(f.ret(444, &[DATA, 56, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA + 48), &[0]).unwrap();
+    f.mem.write(GuestAddr(DATA + 56), &[1]).unwrap();
+    assert_eq!(f.ret(444, &[DATA, 64, 0]), errno(Errno(7)));
+    f.mem.write(GuestAddr(DATA + 56), &[0]).unwrap();
     f.mem.write(GuestAddr(DATA + 16), &[4]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 24, 0]), errno(Errno::EINVAL));
     f.mem.write(GuestAddr(DATA + 16), &[0]).unwrap();

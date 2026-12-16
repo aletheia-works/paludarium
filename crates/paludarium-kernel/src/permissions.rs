@@ -217,7 +217,7 @@ pub(crate) fn superblock_writable(
 /// namespace, which maps the file's owner and group.
 pub(crate) fn capable(creds: &Credentials, stat: &FileStat, capability: u64) -> bool {
     use crate::users::Ids;
-    creds.effective & capability != 0
+    creds.may_use(capability)
         && creds.user.id_of(Ids::User, stat.uid).is_some()
         && creds.user.id_of(Ids::Group, stat.gid).is_some()
 }
@@ -231,7 +231,7 @@ pub(crate) fn in_group(creds: &Credentials, gid: u32) -> bool {
 /// with no execute bit), and nothing they make needs another owner.
 pub(crate) fn unchecked(creds: &Credentials) -> bool {
     let all = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID;
-    creds.effective & all == all
+    creds.may_use(all)
         && creds.fsuid == 0
         && creds.fsgid == 0
         && creds.user == crate::users::UserNs::default()

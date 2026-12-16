@@ -198,9 +198,7 @@ pub(super) fn register_task_filter(
     arg: u64,
     count: u32,
 ) -> Result<u64, Errno> {
-    if !c.process.no_new_privs
-        && c.process.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
-    {
+    if !c.process.no_new_privs && !c.process.credentials.administers_own() {
         return Err(Errno::EACCES);
     }
     if count != 1 {
@@ -233,9 +231,7 @@ pub(super) fn register_task_restrictions(
     if c.process.io_uring_restrictions.is_some() {
         return Err(Errno::EPERM);
     }
-    if !c.process.no_new_privs
-        && c.process.credentials.effective & crate::credentials::CAP_SYS_ADMIN == 0
-    {
+    if !c.process.no_new_privs && !c.process.credentials.administers_own() {
         return Err(Errno::EACCES);
     }
     if count != 1 {

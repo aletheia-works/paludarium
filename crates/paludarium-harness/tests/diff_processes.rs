@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "support/processes.rs"]
-mod support;
+use std::time::Duration;
+
+use paludarium_harness::bounded::bounded;
 
 #[test]
 fn runner_ready() {
@@ -29,7 +30,7 @@ fn runner_ready() {
         Some(124),
         "watchdog must interrupt blocked guests"
     );
-    support::bounded("runner_ready", 60, || {});
+    bounded("runner_ready", Duration::from_secs(60), || {});
 }
 
 /// `cases!` below is the only list of the process cases. Its entries are
@@ -77,8 +78,8 @@ fn cases_are_listed_once_in_order() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
-    use super::support;
     use paludarium::{Config, Session, testing::RecordingHost};
+    use paludarium_harness::bounded::{bounded, in_child};
     use paludarium_harness::{Outcome, TIMEOUT, compare, run_native_within, workspace_root};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -186,7 +187,7 @@ mod linux {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = workspace_root().join("target/guests/processes");
-        if std::env::var("PALUDARIUM_PROCESSES_CHILD").is_err() {
+        if !in_child() {
             static BUILT: OnceLock<()> = OnceLock::new();
             BUILT.get_or_init(|| {
                 assert!(
@@ -243,8 +244,8 @@ mod linux {
             );
             SampleRate::save()
         });
-        let watchdog = if mode == "neighbour-ageing" { 150 } else { 60 };
-        support::bounded(test, watchdog, || {
+        let seconds = if mode == "neighbour-ageing" { 150 } else { 60 };
+        bounded(test, Duration::from_secs(seconds), || {
             let program = dir.join(binary);
             let self_path = program.to_str().unwrap().to_owned();
             let args = [mode.to_owned(), self_path.clone()];

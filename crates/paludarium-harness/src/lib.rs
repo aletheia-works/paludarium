@@ -10,6 +10,7 @@
 //! `std::process`, `std::thread` and `std::time` directly.
 #![forbid(unsafe_code)]
 
+pub mod bounded;
 pub mod coverage;
 
 use std::io::Read;

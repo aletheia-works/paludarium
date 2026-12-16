@@ -2,8 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "support/encodings.rs"]
-mod support;
+use paludarium_harness::bounded::{LIMIT, bounded};
 
 #[path = "support/encodings_oracle.rs"]
 mod oracle;
@@ -30,7 +29,7 @@ fn saved_observation_replay() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn fresh_native_differential() {
-    support::bounded("fresh_native_differential", || {
+    bounded("fresh_native_differential", LIMIT, || {
         let root = paludarium_harness::workspace_root();
         let output = root.join("target/encodings-guests");
         assert!(
@@ -78,7 +77,7 @@ fn fresh_native_differential() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn approximations_and_masked_store() {
-    support::bounded("approximations_and_masked_store", || {
+    bounded("approximations_and_masked_store", LIMIT, || {
         // Not in `target/encodings-guests`, which `build.sh` writes over while
         // the tests beside this one run.
         let root = paludarium_harness::workspace_root();
@@ -121,7 +120,7 @@ fn runner_bootstrap() {
 #[test]
 #[ignore = "probe for the bounded runner; started by bounded_reaches_ignored_tests"]
 fn bounded_ignored_probe() {
-    support::bounded("bounded_ignored_probe", || {
+    bounded("bounded_ignored_probe", LIMIT, || {
         let marker =
             std::env::var_os("PALUDARIUM_ENCODINGS_PROBE_MARKER").expect("probe marker path");
         std::fs::write(marker, "ran").expect("write probe marker");
@@ -134,7 +133,7 @@ fn bounded_ignored_probe() {
 #[test]
 fn bounded_reaches_ignored_tests() {
     let marker = paludarium_harness::workspace_root()
-        .join("target/encodings-bounded")
+        .join("target/bounded")
         .join(format!("probe-{}.marker", std::process::id()));
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&marker);
@@ -146,7 +145,6 @@ fn bounded_reaches_ignored_tests() {
             "--nocapture",
         ])
         .env("PALUDARIUM_ENCODINGS_PROBE_MARKER", &marker)
-        .env_remove("PALUDARIUM_ENCODINGS_CHILD")
         .status()
         .unwrap();
     assert!(status.success(), "ignored bounded probe: {status}");
@@ -158,7 +156,7 @@ fn bounded_reaches_ignored_tests() {
 #[test]
 #[ignore = "Explicit native-only collection; does not assert emulator agreement"]
 fn native_observation() {
-    support::bounded("native_observation", || {
+    bounded("native_observation", LIMIT, || {
         // Not in `target/encodings-guests`, where `fresh_native_differential`
         // builds and runs the same guests beside it (`--include-ignored`).
         let root = paludarium_harness::workspace_root();

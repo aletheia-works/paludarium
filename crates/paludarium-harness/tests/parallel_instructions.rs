@@ -2,8 +2,7 @@
 //! Shared-address-space atomic cases are added after the MMU implementation.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "support/instructions.rs"]
-mod support;
+use paludarium_harness::bounded::{LIMIT, bounded, in_child};
 use paludarium_mmu::{AddressSpace, AtomicOp, AtomicWidth, MappingKind, Prot};
 use paludarium_types::GuestAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +36,7 @@ fn workers<T: Send + 'static>(operation: impl Fn() -> T + Send + Sync + 'static)
 }
 #[test]
 fn atomic_add_parallel_native() {
-    support::bounded("atomic_add_parallel_native", || {
+    bounded("atomic_add_parallel_native", LIMIT, || {
         let native = Arc::new(AtomicU64::new(0));
         let n = native.clone();
         let mut expected: Vec<_> = workers(move || {
@@ -73,7 +72,7 @@ fn atomic_add_parallel_native() {
 }
 #[test]
 fn cpu_lock_xadd_parallel_native() {
-    support::bounded("cpu_lock_xadd_parallel_native", || {
+    bounded("cpu_lock_xadd_parallel_native", LIMIT, || {
         let native = Arc::new(AtomicU64::new(0));
         let n = native.clone();
         let mut expected: Vec<_> = workers(move || {
@@ -120,7 +119,7 @@ fn cpu_lock_xadd_parallel_native() {
 }
 #[test]
 fn compare_exchange_parallel_native() {
-    support::bounded("compare_exchange_parallel_native", || {
+    bounded("compare_exchange_parallel_native", LIMIT, || {
         let n = Arc::new(AtomicU64::new(0));
         let mut expected =
             workers(
@@ -150,7 +149,7 @@ fn compare_exchange_parallel_native() {
 }
 #[test]
 fn atomic_exchange_reads_no_tearing() {
-    support::bounded("atomic_exchange_reads_no_tearing", || {
+    bounded("atomic_exchange_reads_no_tearing", LIMIT, || {
         let m = memory();
         workers(move || {
             for j in 0..512 {
@@ -173,7 +172,7 @@ fn atomic_exchange_reads_no_tearing() {
 }
 #[test]
 fn atomic_vs_normal_writes_no_tearing() {
-    support::bounded("atomic_vs_normal_writes_no_tearing", || {
+    bounded("atomic_vs_normal_writes_no_tearing", LIMIT, || {
         let m = memory();
         workers(move || {
             for j in 0..512 {
@@ -190,7 +189,7 @@ fn atomic_vs_normal_writes_no_tearing() {
 }
 #[test]
 fn mapping_protect_competes_with_atomic() {
-    support::bounded("mapping_protect_competes_with_atomic", || {
+    bounded("mapping_protect_competes_with_atomic", LIMIT, || {
         let m = memory();
         workers(move || {
             for j in 0..128 {
@@ -214,7 +213,7 @@ fn mapping_protect_competes_with_atomic() {
 }
 #[test]
 fn mapping_unmap_remap_competes() {
-    support::bounded("mapping_unmap_remap_competes", || {
+    bounded("mapping_unmap_remap_competes", LIMIT, || {
         let m = memory();
         workers(move || {
             for _ in 0..128 {
@@ -234,7 +233,7 @@ fn mapping_unmap_remap_competes() {
 }
 #[test]
 fn unaligned_cross_page_parallel() {
-    support::bounded("unaligned_cross_page_parallel", || {
+    bounded("unaligned_cross_page_parallel", LIMIT, || {
         let native = Arc::new(AtomicU64::new(0));
         let n = native.clone();
         let mut expected: Vec<_> = workers(move || {
@@ -270,7 +269,7 @@ fn unaligned_cross_page_parallel() {
 }
 #[test]
 fn readonly_failed_cmpxchg_parallel() {
-    support::bounded("readonly_failed_cmpxchg_parallel", || {
+    bounded("readonly_failed_cmpxchg_parallel", LIMIT, || {
         let m = memory();
         m.write_u64(GuestAddr(0x10000), 7).unwrap();
         m.protect_shared(GuestAddr(0x10000), 4096, Prot::READ)
@@ -298,10 +297,10 @@ fn readonly_failed_cmpxchg_parallel() {
 fn parallel_runner_bootstrap() {
     // Build fixtures before the execution watchdog, as in diff_instructions. The isolated
     // child inherits their directory, but not ensure_guests_built's OnceLock.
-    if std::env::var("PALUDARIUM_INSTRUCTIONS_CHILD").is_err() {
+    if !in_child() {
         paludarium_harness::ensure_guests_built().expect("build native guests");
     }
-    support::bounded("parallel_runner_bootstrap", || {
+    bounded("parallel_runner_bootstrap", LIMIT, || {
         let workers: Vec<_> = ["insn-alu", "insn-atomic"]
             .into_iter()
             .map(|binary| {

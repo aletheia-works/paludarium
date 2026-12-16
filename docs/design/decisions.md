@@ -247,7 +247,12 @@ criterion is read off CI's own records, so anyone can check it:
    `differential-jit` job and the Debian comparison complement each other: the
    first compiles every block the first time it runs, over
    [most of the differential tests](./quality#the-native-jit); the second uses
-   the default threshold, over Debian's real programs.
+   the default threshold, over Debian's real programs. Until 2026-12-16 the
+   first compiled nearly every block as its first instruction alone, all that
+   is decoded by then, so for the record below blocks of several instructions
+   were compared almost only by the second (in fork run 49787707711, 176 of
+   1.1 billion entries of compiled blocks were of longer ones). It now compiles
+   the whole block from its second run.
 2. **Fuzzing.** The nightly `jit_native` fuzz target, which compares compiled
    code with the interpreter for arbitrary instruction bytes, found nothing in
    each of those 14 nights. The target exists already, so no new one is needed.

@@ -547,7 +547,9 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
 /// then the descriptor (`EBADF`, `EINVAL` for another kind of file), a
 /// superblock (`EINVAL` before one is made) not yet mounted (`EBUSY`). It
 /// gives an `O_PATH` descriptor of the new mount, in a detached tree of its
-/// own, as `open_tree` gives one; the context then reconfigures it.
+/// own, as `open_tree` gives one; the context then reconfigures it, also
+/// when the caller's Landlock domain does not leave it the mount namespace
+/// that tree is (`EPERM`).
 /// `FSMOUNT_NAMESPACE`, new in Linux master, is not supported
 /// (`EOPNOTSUPP`).
 fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, Errno> {
@@ -635,7 +637,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     };
     state.phase = Phase::AwaitingReconf;
     drop(state);
-    // Refused only now (`ENOSPC`), so the mount goes and the context is
+    // Refused only now (`ENOSPC`, `EPERM`), so the mount goes and the context is
     // cleaned then too.
     pin.keep_while_detached(super::count_detached(c)?);
     let cloexec = if flags & FSMOUNT_CLOEXEC != 0 {

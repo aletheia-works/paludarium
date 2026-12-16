@@ -9849,7 +9849,7 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP and UDP
-  ports and what it may reach outside its domain, at ABI version 11 with errata 1 to 5:
+  ports and what it may reach outside its domain, at ABI version 12 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9881,7 +9881,12 @@ one only with an `--allow-net`.
   usable only the capabilities its `LANDLOCK_RULE_CAPABILITY` rules allow:
   any use of another fails as if the thread did not have it, in its own user
   namespace and in those it owns, though `/proc/<pid>/status` and `capget`
-  show it still. Connecting or
+  show it still. One with `LANDLOCK_PERMISSION_NAMESPACE_USE` leaves usable
+  only the namespace types its `LANDLOCK_RULE_NAMESPACE` rules allow
+  (`EPERM`): `clone`, `clone3` and `unshare` make no other and `setns` enters
+  no other, and `open_tree`'s copies and `fsmount` need `CLONE_NEWNS`, as
+  each makes a mount namespace. A type that also needs `CAP_SYS_ADMIN` needs
+  both. Connecting or
   sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
   for the file (`EACCES`), unless a thread of the same domain or of one below
   it made the socket. A whiteout, which

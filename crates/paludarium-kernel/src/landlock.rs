@@ -1,17 +1,17 @@
 //! Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 //! `landlock_restrict_self`), as Linux's `security/landlock` restricts a
 //! thread's access to file hierarchies and to TCP and UDP ports, what
-//! capabilities it may use and what it may reach outside its domain. This is
-//! ABI version 11: the file system access rights of versions 1 to 3
-//! (`LANDLOCK_ACCESS_FS_EXECUTE` to `LANDLOCK_ACCESS_FS_TRUNCATE`, with
+//! capabilities and namespaces it may use and what it may reach outside its
+//! domain. This is ABI version 12: the file system access rights of versions 1
+//! to 3 (`LANDLOCK_ACCESS_FS_EXECUTE` to `LANDLOCK_ACCESS_FS_TRUNCATE`, with
 //! `REFER`), TCP `bind` and `connect` by port (version 4), `ioctl` on devices
 //! (`LANDLOCK_ACCESS_FS_IOCTL_DEV`, version 5), the abstract unix socket and
 //! signal scopes (version 6), the logging flags of `landlock_restrict_self`
 //! (version 7, accepted; nothing is logged), `LANDLOCK_RESTRICT_SELF_TSYNC`
 //! (version 8), finding a unix socket by its file (version 9), UDP ports and
 //! the quiet masks, which are checked alone (version 10), `no_new_privs` set
-//! with a ruleset (version 11) and the rights to use capabilities, of version
-//! 12, with errata 1 to 5.
+//! with a ruleset (version 11) and the rights to use capabilities and
+//! namespaces (version 12), with errata 1 to 5.
 //!
 //! A domain is a stack of up to 16 layers, one for each enforced ruleset.
 //! Each layer handles some access rights and allows them only beneath the
@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The ABI version `LANDLOCK_CREATE_RULESET_VERSION` reports.
-const ABI: u64 = 11;
+const ABI: u64 = 12;
 const CREATE_RULESET_VERSION: u64 = 1;
 const CREATE_RULESET_ERRATA: u64 = 2;
 /// The errata `LANDLOCK_CREATE_RULESET_ERRATA` reports, as Linux's
@@ -46,6 +46,7 @@ const CREATE_RULESET_ERRATA: u64 = 2;
 const ERRATA: u64 = 0b1_1111;
 const RULE_PATH_BENEATH: u64 = 1;
 const RULE_NET_PORT: u64 = 2;
+const RULE_NAMESPACE: u64 = 3;
 const RULE_CAPABILITY: u64 = 4;
 const ADD_RULE_QUIET: u32 = 1;
 /// Linux's `LANDLOCK_MAX_NUM_LAYERS`.
@@ -83,7 +84,8 @@ pub(crate) const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 pub(crate) const SCOPE_SIGNAL: u64 = 1 << 1;
 /// Every scope of this ABI.
 const SCOPE: u64 = (1 << 2) - 1;
-/// `LANDLOCK_PERMISSION_CAPABILITY_USE`.
+// LANDLOCK_PERMISSION_*.
+const NAMESPACE_USE: u64 = 1 << 0;
 const CAPABILITY_USE: u64 = 1 << 1;
 const RESTRICT_SELF_LOG_SUBDOMAINS_OFF: u32 = 1 << 2;
 const RESTRICT_SELF_TSYNC: u32 = 1 << 3;
@@ -107,10 +109,10 @@ pub(crate) struct Ruleset {
     quiet: (bool, bool),
     rules: Mutex<BTreeMap<Object, u64>>,
     ports: Mutex<BTreeMap<u16, u64>>,
-    /// The capabilities its rules leave usable, all of them if it handles
-    /// none.
-    capabilities: AtomicU64,
-    handles_capabilities: bool,
+    /// The namespace types its rules leave usable, if it handles them.
+    namespaces: Option<AtomicU64>,
+    /// The capabilities its rules leave usable, if it handles them.
+    capabilities: Option<AtomicU64>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
 }
@@ -130,6 +132,8 @@ struct Layer {
     rules: BTreeMap<Object, u64>,
     /// What its rules allow on each port.
     ports: BTreeMap<u16, u64>,
+    /// The namespace types (`CLONE_NEW*`) it leaves usable.
+    namespaces: u64,
     /// The capabilities it leaves usable.
     capabilities: u64,
 }
@@ -200,6 +204,15 @@ impl Landlock {
     fn layers(&self) -> &[Arc<Layer>] {
         self.0.as_deref().map_or(&[], |d| &d.0)
     }
+    /// `EPERM` unless every layer lets the thread make and enter namespaces
+    /// of all the types in `flags` (`CLONE_NEW*`).
+    pub(crate) fn namespaces(&self, flags: u64) -> Result<(), Errno> {
+        let flags = flags & crate::namespaces::ALL;
+        if self.layers().iter().any(|l| flags & !l.namespaces != 0) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
     /// Whether every layer leaves the capabilities `wanted` usable. They are
     /// held all the same, as `/proc` and `capget` show them.
     pub(crate) fn leaves(&self, wanted: u64) -> bool {
@@ -245,6 +258,7 @@ pub(crate) fn scoping(scopes: &[u64], ids: &[u64]) -> Landlock {
             scopes,
             rules: BTreeMap::new(),
             ports: BTreeMap::new(),
+            namespaces: u64::MAX,
             capabilities: u64::MAX,
         })
     };
@@ -718,7 +732,7 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         return Err(Errno::EINVAL);
     }
     let permissions = field(48);
-    if permissions & !CAPABILITY_USE != 0 {
+    if permissions & !(NAMESPACE_USE | CAPABILITY_USE) != 0 {
         return Err(Errno::EINVAL);
     }
     if handled | handled_net | scoped | permissions == 0 {
@@ -732,8 +746,8 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         quiet: (quiet != 0, quiet_net != 0),
         rules: Mutex::default(),
         ports: Mutex::default(),
-        capabilities: AtomicU64::new(if permissions == 0 { u64::MAX } else { 0 }),
-        handles_capabilities: permissions != 0,
+        namespaces: (permissions & NAMESPACE_USE != 0).then(AtomicU64::default),
+        capabilities: (permissions & CAPABILITY_USE != 0).then(AtomicU64::default),
     });
     c.files
         .install(ruleset, true, c.group.nofile())
@@ -756,8 +770,13 @@ pub(crate) fn sys_add_rule(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
     match a[1] as u32 as u64 {
         RULE_PATH_BENEATH => {}
         RULE_NET_PORT => return add_port(c, ruleset, a[2], quiet),
-        // Its attribute says itself what not to log.
-        RULE_CAPABILITY if !quiet => return add_capabilities(c, ruleset, a[2]),
+        // The attributes of these say themselves what not to log.
+        RULE_NAMESPACE if !quiet => {
+            return add_usable(c, &ruleset.namespaces, NAMESPACE_USE, a[2]);
+        }
+        RULE_CAPABILITY if !quiet => {
+            return add_usable(c, &ruleset.capabilities, CAPABILITY_USE, a[2]);
+        }
         _ => return Err(Errno::EINVAL),
     }
     let mut attr = [0u8; 12];
@@ -812,18 +831,27 @@ fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64, quiet: bool) -> Result<
     Ok(0)
 }
 
-/// A rule of a `landlock_capability_attr` at `at`: the permission it is for,
-/// the capabilities it leaves usable and those whose denials are not to be
-/// logged. Ones there are not change nothing.
-fn add_capabilities(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
+/// A rule of a `landlock_namespace_attr` or `landlock_capability_attr` at
+/// `at`: the permission it is for, which has to be `own`, the namespace types
+/// or capabilities it leaves usable, which `usable` gathers if the ruleset
+/// handles them, and those whose denials are not to be logged. Ones there are
+/// not change nothing.
+fn add_usable(
+    c: &Context<'_>,
+    usable: &Option<AtomicU64>,
+    own: u64,
+    at: u64,
+) -> Result<u64, Errno> {
     let [permission, allowed, quiet] = crate::syscalls::read_words::<3>(c.mem, at)?;
-    if permission != 0 && (permission != CAPABILITY_USE || !ruleset.handles_capabilities) {
-        return Err(Errno::EINVAL);
-    }
-    if permission == 0 || allowed | quiet == 0 {
+    if permission == 0 {
         return Err(Errno(42)); // ENOMSG
     }
-    ruleset.capabilities.fetch_or(allowed, Ordering::SeqCst);
+    let usable = usable.as_ref().filter(|_| permission == own);
+    let usable = usable.ok_or(Errno::EINVAL)?;
+    if allowed | quiet == 0 {
+        return Err(Errno(42));
+    }
+    usable.fetch_or(allowed, Ordering::SeqCst);
     Ok(0)
 }
 
@@ -870,6 +898,8 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         return Err(Errno(7)); // E2BIG
     }
     let rules = ruleset.rules.lock();
+    let usable =
+        |of: &Option<AtomicU64>| of.as_ref().map_or(u64::MAX, |of| of.load(Ordering::SeqCst));
     let ports = ruleset.ports.lock();
     layers.push(Arc::new(Layer {
         id: LAYERS.fetch_add(1, Ordering::Relaxed),
@@ -881,7 +911,8 @@ pub(crate) fn sys_restrict_self(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64,
         scopes: ruleset.scoped,
         rules: rules.unwrap_or_else(PoisonError::into_inner).clone(),
         ports: ports.unwrap_or_else(PoisonError::into_inner).clone(),
-        capabilities: ruleset.capabilities.load(Ordering::SeqCst),
+        namespaces: usable(&ruleset.namespaces),
+        capabilities: usable(&ruleset.capabilities),
     }));
     let domain = Landlock(Some(Arc::new(Domain(layers))));
     c.process.no_new_privs |= flags & RESTRICT_SELF_NO_NEW_PRIVS != 0;
@@ -971,6 +1002,7 @@ mod tests {
         assert_eq!(uses(&owner), (true, true));
         let without = |kept: u64| {
             Landlock(Some(Arc::new(Domain(vec![Arc::new(Layer {
+                namespaces: u64::MAX,
                 capabilities: kept,
                 id: 1,
                 files: 0,
@@ -985,6 +1017,7 @@ mod tests {
         owner.landlock = without(!KILL);
         assert_eq!(uses(&owner), (false, false));
     }
+
     #[test]
     fn make_access_follows_the_file_type() {
         assert_eq!(make_access(0o100644, 0), MAKE_REG);

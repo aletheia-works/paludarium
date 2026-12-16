@@ -398,7 +398,8 @@ fn maybe_empty(c: &Context<'_>, ptr: u64, empty: bool) -> Result<Vec<u8>, Errno>
 /// which `setns` enters. A copy of what the kernel generates in `/proc` or
 /// `/dev` is made as a bind mount of it is
 /// ([`paludarium_vfs::NamespacedFs::clone_generated`]); a namespace with one
-/// as its root is not supported (`EOPNOTSUPP`).
+/// as its root is not supported (`EOPNOTSUPP`). Either copy needs a Landlock
+/// domain that leaves the caller mount namespaces ([`Namespaces::admit`]).
 fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Errno> {
     let known = AT_EMPTY_PATH
         | AT_NO_AUTOMOUNT
@@ -441,8 +442,7 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
             follow,
             (flags & AT_RECURSIVE != 0, foreign),
             || {
-                let maker = c.process.credentials.euid;
-                counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
+                counted = Some(namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)?);
                 Ok(())
             },
         )?;
@@ -497,13 +497,12 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
 
 /// Counts a detached mount tree the caller makes, which Linux keeps in a
 /// mount namespace of its own: for the caller, in the user namespace that
-/// owns its mount namespace (`ENOSPC` at the limit).
+/// owns its mount namespace (`ENOSPC` at the limit), if its Landlock domain
+/// leaves it mount namespaces (`EPERM`).
 fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counted>, Errno> {
     let namespaces = c.group.namespaces(c.tid);
     let owner = namespaces.mnt.owner_shared();
-    namespaces
-        .ledger
-        .count(Kind::Mnt, &owner, c.process.credentials.euid)
+    namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)
 }
 
 /// `move_mount(from_dfd, from_path, to_dfd, to_path, flags)`, as Linux

@@ -8278,7 +8278,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
 - Landlock は、スレッドがアクセスできるファイルの階層と TCP と UDP のポート、ドメインの外で
-  届くものを、ABI バージョン 11 と errata 1〜5 の範囲で制限します。
+  届くものを、ABI バージョン 12 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
   `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります。どちらもなければ、
@@ -8308,7 +8308,11 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ルールセットは、`LANDLOCK_RULE_CAPABILITY` のルールが許すケーパビリティだけを使えるように
   します。ほかのケーパビリティは、自分のユーザー名前空間でも、自分が所有するユーザー名前空間でも、
   持っていないときと同じように使えません。`/proc/<pid>/status` と `capget` には、持っているままに
-  見えます。unix ソケットのファイルを指定した
+  見えます。`LANDLOCK_PERMISSION_NAMESPACE_USE` を扱うルールセットは、
+  `LANDLOCK_RULE_NAMESPACE` のルールが許す種類の名前空間だけを使えるようにします。ほかの種類は、
+  `clone`、`clone3`、`unshare` で作ることも、`setns` で入ることもできません（`EPERM`）。
+  `open_tree` の複製と `fsmount` もマウント名前空間を作るので、`CLONE_NEWNS` が要ります。
+  `CAP_SYS_ADMIN` も要る種類には、両方の許可が要ります。unix ソケットのファイルを指定した
   接続と送信には、そのファイルについての `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` が要ります
   （`EACCES`）。同じドメインか、その内側のドメインのスレッドが作ったソケットには要りません。ホワイトアウト（`mknod` が
   キャラクタデバイス 0 として作り、`RENAME_WHITEOUT` が残すもの）には `MAKE_REG` が

@@ -10,6 +10,7 @@
 //! monotonic and boot-time clocks ([`TimeOffsets`]); the cgroup namespace
 //! has nothing in it that paludarium keeps apart (there is no cgroup file),
 //! so a new one differs only in its identity.
+use crate::credentials::Credentials;
 use crate::namespace_counts::{Counted, Ledger};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
@@ -60,7 +61,8 @@ pub(crate) fn check(flags: u64, administers: bool) -> Result<(), Errno> {
 /// `set_cred_user_ns`), which keeps the thread's `RLIMIT_MSGQUEUE` soft
 /// limit `msgqueue` as the most its users' message queues may charge. A
 /// thread whose root `chroot` moved (`chrooted`) may not make one, as its
-/// `CAP_SYS_CHROOT` there would let it out (`EPERM`).
+/// `CAP_SYS_CHROOT` there would let it out (`EPERM`), nor one whose Landlock
+/// domain does not leave it user namespaces.
 pub(crate) fn user_for(
     namespaces: &Namespaces,
     creds: &crate::credentials::Credentials,
@@ -81,6 +83,7 @@ pub(crate) fn user_for(
     if chrooted {
         return Err(Errno::EPERM);
     }
+    creds.landlock.namespaces(CLONE_NEWUSER)?;
     namespaces.made(&user);
     Ok(creds.in_user_namespace(crate::users::UserNs(user)))
 }
@@ -932,24 +935,32 @@ impl Namespaces {
             Entry::TimeForChildren => &self.time_for_children,
         }
     }
-    /// A new namespace of `from`'s kind, which user namespace `owner` owns
-    /// and kernel user `maker` makes, once it may have one more (`ENOSPC`).
-    fn fresh(
+    /// Counts a namespace of `kind` that `maker`'s thread makes in user
+    /// namespace `owner`, if its effective user may have one more there
+    /// (`ENOSPC`) and then its Landlock domain leaves it the kind (`EPERM`).
+    pub(crate) fn admit(
         &self,
-        from: &Namespace,
+        kind: Kind,
         owner: &Arc<Namespace>,
-        maker: u32,
-    ) -> Result<Arc<Namespace>, Errno> {
-        self.fresh_with(from, Pids::default(), owner, maker)
+        maker: &Credentials,
+    ) -> Result<Arc<Counted>, Errno> {
+        let counted = self.ledger.count(kind, owner, maker.euid)?;
+        maker.landlock.namespaces(kind.flag())?;
+        Ok(counted)
+    }
+    /// A new namespace of `from`'s kind, which `maker`'s thread makes and its
+    /// user namespace owns, once it may ([`Namespaces::admit`]).
+    fn fresh(&self, from: &Namespace, maker: &Credentials) -> Result<Arc<Namespace>, Errno> {
+        self.fresh_with(from, Pids::default(), maker)
     }
     fn fresh_with(
         &self,
         from: &Namespace,
         pids: Pids,
-        owner: &Arc<Namespace>,
-        maker: u32,
+        maker: &Credentials,
     ) -> Result<Arc<Namespace>, Errno> {
-        let counted = self.ledger.count(from.kind, owner, maker)?;
+        let owner = &maker.user.0;
+        let counted = self.admit(from.kind, owner, maker)?;
         let id = match from.kind {
             // What they hold draws it.
             Kind::Mnt | Kind::Net => 0,
@@ -1032,26 +1043,22 @@ impl Namespaces {
     /// took before. A new PID namespace is `EINVAL` while the children
     /// already take another than the thread's own, or where the thread's is
     /// not of `owner` or a user namespace above it, as after `setns` into
-    /// another user namespace, and `ENOSPC` beyond [`MAX_PID_LEVEL`].
-    /// The new ones are `owner`'s, the user namespace of the thread that
-    /// makes them, and count for `maker`, its effective user, which may be at
-    /// its limit of any (`ENOSPC`). The first refusal in Linux's order of the
-    /// kinds is the one told, and lets go of those already made.
-    pub(crate) fn unshared(
-        &self,
-        flags: u64,
-        owner: &Arc<Namespace>,
-        maker: u32,
-    ) -> Result<Self, Errno> {
+    /// another user namespace, and `ENOSPC` beyond [`MAX_PID_LEVEL`]. The
+    /// new ones are of `maker`'s user namespace and count for its effective
+    /// user, which may be at its limit of any (`ENOSPC`) or not be left a
+    /// kind by its Landlock domain (`EPERM`). The first refusal in Linux's
+    /// order of the kinds is the one told, and lets go of those already made.
+    pub(crate) fn unshared(&self, flags: u64, maker: &Credentials) -> Result<Self, Errno> {
+        let owner = &maker.user.0;
         let mut new = self.clone();
         if flags & CLONE_NEWNS != 0 {
-            new.mnt = self.fresh(&self.mnt, owner, maker)?;
+            new.mnt = self.fresh(&self.mnt, maker)?;
         }
         if flags & CLONE_NEWUTS != 0 {
-            new.uts = self.fresh(&self.uts, owner, maker)?;
+            new.uts = self.fresh(&self.uts, maker)?;
         }
         if flags & CLONE_NEWIPC != 0 {
-            new.ipc = self.fresh(&self.ipc, owner, maker)?;
+            new.ipc = self.fresh(&self.ipc, maker)?;
             if let Some(counted) = &new.ipc.counted {
                 new.ipc.shm.counts_as(counted);
             }
@@ -1073,13 +1080,13 @@ impl Namespaces {
                 depth: self.pid.pids.depth + 1,
                 ..Pids::default()
             };
-            new.pid_for_children = self.fresh_with(&self.pid, pids, owner, maker)?;
+            new.pid_for_children = self.fresh_with(&self.pid, pids, maker)?;
         }
         if flags & CLONE_NEWCGROUP != 0 {
-            new.cgroup = self.fresh(&self.cgroup, owner, maker)?;
+            new.cgroup = self.fresh(&self.cgroup, maker)?;
         }
         if flags & CLONE_NEWNET != 0 {
-            new.net = self.fresh(&self.net, owner, maker)?;
+            new.net = self.fresh(&self.net, maker)?;
             // Its settings come from the first namespace's network, which
             // the caller has ([`crate::netconf::inherit_new`]).
             let network = Arc::new(crate::inet::Network::isolated(owner));
@@ -1089,7 +1096,7 @@ impl Namespaces {
             let _ = new.net.sockets.network.set(network);
         }
         if flags & CLONE_NEWTIME != 0 {
-            new.time_for_children = self.fresh(&self.time_for_children, owner, maker)?;
+            new.time_for_children = self.fresh(&self.time_for_children, maker)?;
             new.time_for_children
                 .offsets
                 .copy(&self.time_for_children.offsets);
@@ -1115,10 +1122,9 @@ impl Namespaces {
         &self,
         flags: u64,
         shares_memory: bool,
-        owner: &Arc<Namespace>,
-        maker: u32,
+        maker: &Credentials,
     ) -> Result<Self, Errno> {
-        let mut new = self.unshared(flags, owner, maker)?;
+        let mut new = self.unshared(flags, maker)?;
         if !shares_memory {
             new.time = new.time_for_children.clone();
             new.time.offsets.freeze();
@@ -1232,7 +1238,7 @@ mod tests {
     fn unsharing_makes_new_namespaces_of_only_the_flags() {
         let first = Namespaces::default();
         let new = first
-            .unshared(CLONE_NEWUTS | CLONE_NEWNS, crate::users::first(), 0)
+            .unshared(CLONE_NEWUTS | CLONE_NEWNS, &Credentials::default())
             .unwrap();
         assert!(!Arc::ptr_eq(&first.uts, &new.uts));
         assert!(!Arc::ptr_eq(&first.mnt, &new.mnt));
@@ -1250,15 +1256,15 @@ mod tests {
     fn a_new_time_namespace_is_for_children() {
         let first = Namespaces::default();
         let new = first
-            .unshared(CLONE_NEWTIME, crate::users::first(), 0)
+            .unshared(CLONE_NEWTIME, &Credentials::default())
             .unwrap();
         assert!(Arc::ptr_eq(&first.time, &new.time));
         assert!(!Arc::ptr_eq(&new.time, &new.time_for_children));
         // A fork enters it; a child sharing the memory (vfork, a thread)
         // does not, until it runs a program.
-        let forked = new.for_child(0, false, crate::users::first(), 0).unwrap();
+        let forked = new.for_child(0, false, &Credentials::default()).unwrap();
         assert!(Arc::ptr_eq(&forked.time, &new.time_for_children));
-        let shared = new.for_child(0, true, crate::users::first(), 0).unwrap();
+        let shared = new.for_child(0, true, &Credentials::default()).unwrap();
         assert!(Arc::ptr_eq(&shared.time, &first.time));
         assert!(Arc::ptr_eq(&shared.exec().time, &new.time_for_children));
     }
@@ -1268,12 +1274,12 @@ mod tests {
         let mut at = Namespaces::default();
         for _ in 0..MAX_PID_LEVEL {
             at = at
-                .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+                .for_child(CLONE_NEWPID, false, &Credentials::default())
                 .unwrap();
         }
         assert_eq!(at.pid.pids.depth, 32);
         assert_eq!(
-            at.unshared(CLONE_NEWPID, crate::users::first(), 0)
+            at.unshared(CLONE_NEWPID, &Credentials::default())
                 .unwrap_err(),
             Errno(28)
         );
@@ -1282,10 +1288,10 @@ mod tests {
     #[test]
     fn a_task_has_a_number_in_each_namespace_it_is_in() {
         let outer = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(CLONE_NEWPID, false, &Credentials::default())
             .unwrap();
         let inner = outer
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(CLONE_NEWPID, false, &Credentials::default())
             .unwrap();
         inner.pid.enter(7, &[]).unwrap();
         assert_eq!((inner.pid.number(7), outer.pid.number(7)), (1, 1));
@@ -1305,7 +1311,7 @@ mod tests {
     fn a_namespace_below_one_whose_init_exited_takes_no_task() {
         let make = |within: &Namespaces| {
             within
-                .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+                .for_child(CLONE_NEWPID, false, &Credentials::default())
                 .unwrap()
         };
         let outer = make(&Namespaces::default());
@@ -1325,11 +1331,11 @@ mod tests {
     #[test]
     fn a_failed_first_task_leaves_number_1_to_the_next() {
         let outer = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(CLONE_NEWPID, false, &Credentials::default())
             .unwrap();
         outer.pid.enter(7, &[]).unwrap();
         let inner = outer
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(CLONE_NEWPID, false, &Credentials::default())
             .unwrap();
         // 1 in the new namespace, and one taken in the other.
         assert_eq!(inner.pid.enter(8, &[1, 1]), Err(Errno::EEXIST));
@@ -1356,7 +1362,7 @@ mod tests {
         assert_eq!(next_number(1000, 400, none), Some(300));
         assert_eq!(next_number(10, 400, |_| true), None);
         let space = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(CLONE_NEWPID, false, &Credentials::default())
             .unwrap()
             .pid;
         assert_eq!(space.pid_max(), PID_MAX);

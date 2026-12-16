@@ -30,6 +30,7 @@
 #define BIND_TCP (1ull << 0)
 #define BIND_UDP (1ull << 2)
 #define CONNECT_SEND_UDP (1ull << 3)
+#define NAMESPACE_USE (1ull << 0)
 #define CAPABILITY_USE (1ull << 1)
 #define QUIET 1u
 #define LOG_SUBDOMAINS_OFF (1u << 2)
@@ -675,6 +676,164 @@ static void capability_rows(void) {
     need(waitpid(another, 0, 0), "waitpid");
 }
 
+// ABI version 12: LANDLOCK_PERMISSION_NAMESPACE_USE.
+
+static const struct {
+    const char *name;
+    uint64_t flag;
+} kinds[] = {
+    {"mnt", 0x20000}, {"cgroup", 0x2000000}, {"uts", 0x4000000}, {"ipc", 0x8000000},
+    {"user", 0x10000000}, {"pid", 0x20000000}, {"net", 0x40000000}, {"time", 0x80},
+};
+#define EVERY_KIND 0x7e020080ull
+
+static int kind;
+
+// Whether the child the call made ended well, or its error.
+static long ended(long child) {
+    int status;
+    if (!child)
+        _exit(0);
+    if (child > 0)
+        need(waitpid(child, &status, 0), "waitpid");
+    return child < 0 ? child : status;
+}
+static long clones_with(uint64_t flags) { return ended(syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0)); }
+static long clones3_with(uint64_t flags) {
+    uint64_t arguments[11] = {flags, 0, 0, 0, SIGCHLD};
+    return ended(syscall(SYS_clone3, arguments, sizeof arguments));
+}
+static int own_file(const char *name) {
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/ns/%s", name);
+    int fd = open(path, O_RDONLY);
+    need(fd, path);
+    return fd;
+}
+static int own_pidfd(void) {
+    int fd = syscall(SYS_pidfd_open, getpid(), 0);
+    need(fd, "pidfd_open");
+    return fd;
+}
+
+static long unshares(void) { return syscall(SYS_unshare, kinds[kind].flag); }
+static long clones(void) { return clones_with(kinds[kind].flag); }
+static long clones3(void) { return clones3_with(kinds[kind].flag); }
+static long enters(void) { return setns(own_file(kinds[kind].name), 0); }
+static long enters_by_pidfd(void) { return setns(own_pidfd(), kinds[kind].flag); }
+
+static void namespace_uses(void) {
+    static const struct {
+        const char *name;
+        long (*call)(void);
+    } uses[] = {
+        {"unshare", unshares}, {"clone3", clones3}, {"setns", enters}, {"setns of a pidfd", enters_by_pidfd},
+        {"clone", clones}, // Its flags have no place for the time namespace's.
+    };
+    close(ruleset((struct attributes){.permissions = NAMESPACE_USE}));
+    for (kind = 0; kind < 8; kind++)
+        for (int i = 0; i < (kind == 7 ? 4 : 5); i++) {
+            uint64_t one = kinds[kind].flag, others = EVERY_KIND & ~one;
+            uint64_t layers[][4] = {{one}, {others}, {EVERY_KIND, others}, {others, EVERY_KIND}};
+            static const char *const what[] = {"it alone", "the others", "not the second layer", "not the first"};
+            printf("\n  %s %s:", uses[i].name, kinds[kind].name);
+            for (int k = 0; k < 4; k++)
+                in_child(what[k], 3, NAMESPACE_USE, layers[k], uses[i].call);
+        }
+}
+
+static void namespace_calls(void) {
+    leave(3, NAMESPACE_USE, CLONE_NEWUTS);
+    show("unshare uts and ipc", result(unshare(CLONE_NEWUTS | CLONE_NEWIPC)));
+    show("user and uts", result(unshare(CLONE_NEWUSER | CLONE_NEWUTS)));
+    show("pid and cgroup", result(unshare(CLONE_NEWPID | CLONE_NEWCGROUP)));
+    show("files", result(unshare(CLONE_FILES)));
+    show("a bad flag", result(unshare(1)));
+    show("clone3 uts and net", result(clones3_with(CLONE_NEWUTS | CLONE_NEWNET)));
+    show("clone mnt and fs", result(clones_with(CLONE_NEWNS | CLONE_FS)));
+    show("setns of a bad descriptor", result(setns(-1, CLONE_NEWIPC)));
+    show("of another kind", result(setns(own_file("uts"), CLONE_NEWIPC)));
+    show("of a pidfd, uts and ipc", result(setns(own_pidfd(), CLONE_NEWUTS | CLONE_NEWIPC)));
+    show("nothing", result(setns(own_pidfd(), 0)));
+}
+
+static long tree(const char *path, unsigned flags) {
+    long fd = syscall(SYS_open_tree, AT_FDCWD, path, flags);
+    if (fd < 0)
+        return -errno;
+    close(fd);
+    return 0;
+}
+
+static void namespace_trees(void) {
+    leave(3, NAMESPACE_USE, EVERY_KIND & ~CLONE_NEWNS);
+    show("open_tree", tree(".", 0));
+    show("a clone", tree(".", 1));
+    show("of none", tree("none", 1));
+    show("a namespace", tree(".", 2));
+    show("of none", tree("none", 2));
+    show("of a file", tree("file", 2));
+    int context = syscall(SYS_fsopen, "tmpfs", 1);
+    need(context, "fsopen");
+    need(syscall(SYS_fsconfig, context, 6, 0, 0, 0), "fsconfig");
+    show("fsmount", result(syscall(SYS_fsmount, context, 0, 0)));
+    show("again", result(syscall(SYS_fsmount, context, 0, 0)));
+}
+
+static void limit_uts(const char *most) {
+    int fd = open("/proc/sys/user/max_uts_namespaces", O_WRONLY);
+    need(fd, "max_uts_namespaces");
+    need(write(fd, most, strlen(most)), "max_uts_namespaces");
+    close(fd);
+}
+
+// The limit of a user namespace is asked first, and a refusal does not count.
+static void namespace_limits(void) {
+    int none = ruleset((struct attributes){.permissions = NAMESPACE_USE});
+    need(unshare(CLONE_NEWUSER), "unshare");
+    limit_uts("1");
+    enforce(none);
+    for (int i = 0; i < 3; i++)
+        show("one left", result(unshare(CLONE_NEWUTS)));
+    limit_uts("0");
+    show("none left", result(unshare(CLONE_NEWUTS)));
+}
+
+// It is asked of the capability a kind needs too.
+static void namespace_capability(void) {
+    leave(3, NAMESPACE_USE, EVERY_KIND);
+    leave(4, CAPABILITY_USE, 1);
+    show("uts", result(unshare(CLONE_NEWUTS)));
+    show("user", result(unshare(CLONE_NEWUSER)));
+}
+
+static void namespace_rules(void) {
+    static const uint64_t values[] = {0, 1, CLONE_NEWUTS, 1ull << 41, 1ull << 63};
+    int r = ruleset((struct attributes){.permissions = NAMESPACE_USE});
+    int capabilities = ruleset((struct attributes){.permissions = CAPABILITY_USE});
+    for (int i = 0; i < 5; i++) {
+        show("allowed", usable(r, 3, NAMESPACE_USE, values[i], 0, 0));
+        show("quiet", usable(r, 3, NAMESPACE_USE, 0, values[i], 0));
+    }
+    show("no permission", usable(r, 3, 0, 1, 0, 0));
+    show("another", usable(r, 3, CAPABILITY_USE, 1, 0, 0));
+    show("both", usable(r, 3, NAMESPACE_USE | CAPABILITY_USE, 1, 0, 0));
+    show("flag quiet", usable(r, 3, NAMESPACE_USE, 1, 0, QUIET));
+    show("flag 2", usable(r, 3, NAMESPACE_USE, 1, 0, 2));
+    show("no attribute", result(syscall(SYS_landlock_add_rule, r, 3, 0, 0)));
+    show("a ruleset of capabilities", usable(capabilities, 3, NAMESPACE_USE, 1, 0, 0));
+}
+
+static void namespace_rows(void) {
+    made("file", 0644, 0, 0);
+    row("namespaces, with each left", namespace_uses);
+    row("calls with several, uts left", namespace_calls);
+    row("mounts with no mnt left", namespace_trees);
+    row("limits", namespace_limits);
+    row("without CAP_SYS_ADMIN", namespace_capability);
+    row("rules", namespace_rules);
+}
+
 int main(int argc, char **argv) {
     char directory[] = "/tmp/landlock-XXXXXX";
     const char *mode = argc > 1 ? argv[1] : "";
@@ -689,6 +848,8 @@ int main(int argc, char **argv) {
         new_privs_rows();
     else if (!strcmp(mode, "landlock-capabilities"))
         capability_rows();
+    else if (!strcmp(mode, "landlock-namespaces"))
+        namespace_rows();
     else
         return 2;
 }

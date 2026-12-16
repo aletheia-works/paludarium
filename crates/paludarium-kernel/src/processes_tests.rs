@@ -8692,7 +8692,11 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let space = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(
+                CLONE_NEWPID,
+                false,
+                &crate::credentials::Credentials::default(),
+            )
             .unwrap()
             .pid;
         // Its first task must be its init, 1.
@@ -8744,10 +8748,7 @@ mod set_tid {
         let first = Namespaces::default();
         let owner =
             crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX, false).unwrap();
-        let space = first
-            .for_child(CLONE_NEWPID, false, &owner.user.0, 0)
-            .unwrap()
-            .pid;
+        let space = first.for_child(CLONE_NEWPID, false, &owner).unwrap().pid;
         // The user who made the user namespace has every capability in it
         // but none in the first.
         let init = processes.allocate_in(&space, &[1], &user()).unwrap();
@@ -8760,7 +8761,11 @@ mod set_tid {
         // The capability is checked before a new namespace's want of an
         // init, as in Linux master (39c8806e2d88).
         let new = first
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(
+                CLONE_NEWPID,
+                false,
+                &crate::credentials::Credentials::default(),
+            )
             .unwrap()
             .pid;
         for (credentials, error) in [(user(), Errno::EPERM), (root(), Errno::EINVAL)] {
@@ -12462,6 +12467,28 @@ mod namespace_counts {
         a.limit("uts", 2);
         assert_eq!(a.unshare(CLONE_NEWUTS), 0);
         assert_eq!(a.made(Kind::Uts), 1);
+    }
+
+    /// A kind the Landlock domain does not leave is `EPERM`, but at its limit
+    /// a user is told that first (`ENOSPC`). Neither counts.
+    #[test]
+    fn a_limit_is_told_before_a_landlock_domain() {
+        let mut a = Task::first();
+        // A layer that handles LANDLOCK_PERMISSION_NAMESPACE_USE, with no rule.
+        let ruleset = [0u64, 0, 0, 0, 0, 0, 1].map(u64::to_le_bytes).concat();
+        a.2.write(GuestAddr(DATA), &ruleset).unwrap();
+        let fd = a.call(444, &[DATA, ruleset.len() as u64, 0]);
+        assert_eq!(a.call(446, &[fd, 0]), 0);
+        for (kind, flag, name) in KINDS {
+            for (most, refused) in [(0, ENOSPC), (1, Errno::EPERM), (1, Errno::EPERM)] {
+                a.limit(name, most);
+                assert_eq!(a.unshare(flag), e(refused), "unshare {name}, {most}");
+                if flag != CLONE_NEWTIME {
+                    assert_eq!(a.call(56, &[flag | 17]), e(refused), "clone {name}, {most}");
+                }
+                assert_eq!(a.made(kind), 0, "{name}");
+            }
+        }
     }
 
     /// A `clone` that fails after its namespaces are made gives them back

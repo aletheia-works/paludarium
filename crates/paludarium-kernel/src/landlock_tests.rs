@@ -931,7 +931,7 @@ fn quiet_masks_and_rules_are_checked_and_allow_nothing() {
     }
     e.enforce(quiet);
     assert_eq!(e.on(OPEN, "/tmp/m/d/g", [0, 0]), EACCES);
-    assert_eq!(e.call(CREATE_RULESET, [0, 0, 1, 0, 0]), 11);
+    assert_eq!(e.call(CREATE_RULESET, [0, 0, 1, 0, 0]), 12);
 }
 
 /// ABI 11: with `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` a thread without
@@ -1055,7 +1055,6 @@ fn a_capability_is_used_only_where_every_layer_allows_it() {
     const SYS_RAWIO: u32 = 17;
     const SYS_CHROOT: u32 = 18;
     const SYS_ADMIN: u32 = 21;
-    const NEWNS: u64 = 0x2_0000;
     const PRCTL: u64 = 157;
     type Use = fn(&mut Env) -> i64;
     let uses: [(&str, u32, i64, Use); 15] = [
@@ -1156,4 +1155,219 @@ fn a_denied_capability_is_still_held() {
     assert_eq!(e.call(UNSHARE, [0x1000_0000, 0, 0, 0, 0]), 0);
     // Root of the first namespace as its own root.
     assert_eq!(e.writes("/proc/self/uid_map", "0 0 1"), 5);
+}
+
+/// `LANDLOCK_PERMISSION_NAMESPACE_USE`.
+const NAMESPACE_USE: u64 = 1 << 0;
+const NEWNS: u64 = 0x2_0000;
+const NEWUTS: u64 = 0x400_0000;
+const NEWUSER: u64 = 0x1000_0000;
+const NEWPID: u64 = 0x2000_0000;
+/// Each namespace type and its name in `/proc/<pid>/ns`.
+const NAMESPACES: [(u64, &str); 8] = [
+    (0x80, "time"),
+    (NEWNS, "mnt"),
+    (0x200_0000, "cgroup"),
+    (NEWUTS, "uts"),
+    (0x800_0000, "ipc"),
+    (NEWUSER, "user"),
+    (NEWPID, "pid"),
+    (0x4000_0000, "net"),
+];
+const CLONE: u64 = 56;
+const SETNS: u64 = 308;
+const CLONE3: u64 = 435;
+const OPEN_TREE: u64 = 428;
+const FSOPEN: u64 = 430;
+const FSCONFIG: u64 = 431;
+const FSMOUNT: u64 = 432;
+
+impl Env {
+    /// A layer that leaves only the namespace types `allowed` usable.
+    fn keep_namespaces(&mut self, allowed: u64) {
+        let ruleset = self.ruleset(&[0, 0, 0, 0, 0, 0, NAMESPACE_USE]);
+        let at = self.words(0x50, &[NAMESPACE_USE, allowed, 1]);
+        assert_eq!(self.call(ADD_RULE, [ruleset as u64, 3, at, 0, 0]), 0);
+        self.enforce(ruleset);
+    }
+    fn open_tree(&mut self, path: &str, flags: u64) -> i64 {
+        let path = self.put(0, path);
+        self.call(OPEN_TREE, [FDCWD, path, flags, 0, 0])
+    }
+}
+
+/// What a rule on namespace types is refused for, and that a rule of the
+/// other permission is not taken for one.
+#[test]
+fn a_namespace_rule_is_looked_at_in_order() {
+    const ENOMSG: i64 = -42;
+    let mut e = Env::new();
+    let spaces = e.ruleset(&[0, 0, 0, 0, 0, 0, NAMESPACE_USE]);
+    let capabilities = e.ruleset(&[0, 0, 0, 0, 0, 0, CAPABILITY_USE]);
+    let both = e.ruleset(&[0, 0, 0, 0, 0, 0, NAMESPACE_USE | CAPABILITY_USE]);
+    for (ruleset, kind, words, flags, want) in [
+        (spaces, 3, [0, NEWUTS, 0], 1, EINVAL),
+        (spaces, 3, [0, NEWUTS, 0], 0, ENOMSG),
+        (spaces, 3, [4, NEWUTS, 0], 0, EINVAL),
+        (both, 3, [CAPABILITY_USE, NEWUTS, 0], 0, EINVAL),
+        (both, 3, [3, NEWUTS, 0], 0, EINVAL),
+        (both, 4, [NAMESPACE_USE, 1, 0], 0, EINVAL),
+        (capabilities, 3, [NAMESPACE_USE, NEWUTS, 0], 0, EINVAL),
+        (spaces, 4, [CAPABILITY_USE, 1, 0], 0, EINVAL),
+        (spaces, 3, [NAMESPACE_USE, 0, 0], 0, ENOMSG),
+        (spaces, 3, [NAMESPACE_USE, 0, NEWUTS], 0, 0),
+        // A flag that names no namespace.
+        (spaces, 3, [NAMESPACE_USE, 1, 0], 0, 0),
+        (both, 3, [NAMESPACE_USE, NEWUTS, 0], 0, 0),
+        (both, 4, [CAPABILITY_USE, 1, 0], 0, 0),
+        (both, 5, [NAMESPACE_USE, 1, 0], 0, EINVAL),
+    ] {
+        let at = e.words(0x50, &words);
+        let got = e.call(ADD_RULE, [ruleset as u64, kind, at, flags, 0]);
+        assert_eq!(got, want, "{kind} {words:?} {flags}");
+    }
+    let got = e.call(ADD_RULE, [spaces as u64, 3, 8, 0, 0]);
+    assert_eq!(got, EFAULT);
+}
+
+/// Making and entering a namespace of each type works for root, and not
+/// where a layer does not allow the type.
+#[test]
+fn a_namespace_is_used_only_where_every_layer_allows_its_type() {
+    const EPERM: i64 = -1;
+    const SIGCHLD: u64 = 17;
+    let every = NAMESPACES.iter().fold(0, |all, (flag, _)| all | flag);
+    let made = |flag: u64, how: u64, layers: &[u64]| {
+        let mut e = Env::new();
+        for &allowed in layers {
+            e.keep_namespaces(allowed);
+        }
+        match how {
+            CLONE => e.call(CLONE, [flag | SIGCHLD, 0, 0, 0, 0]).min(0),
+            CLONE3 => {
+                let args = e.words(0x50, &[flag, 0, 0, 0, SIGCHLD, 0, 0, 0]);
+                e.call(CLONE3, [args, 64, 0, 0, 0]).min(0)
+            }
+            _ => e.call(how, [flag, 0, 0, 0, 0]),
+        }
+    };
+    for (flag, name) in NAMESPACES {
+        for how in [UNSHARE, CLONE, CLONE3] {
+            // `clone` takes CLONE_NEWTIME's bit for one of the signal's.
+            if (flag, how) == (0x80, CLONE) {
+                continue;
+            }
+            let made = |layers: &[u64]| made(flag, how, layers);
+            assert_eq!(made(&[]), 0, "{name} {how} freely");
+            assert_eq!(made(&[flag, every]), 0, "{name} {how} allowed");
+            for layers in [[every, every & !flag], [every & !flag, every]] {
+                assert_eq!(made(&layers), EPERM, "{name} {how} denied");
+            }
+        }
+        // Its own namespace: the domain is asked before what the kind asks,
+        // as the user namespace a thread is in is EINVAL.
+        let entered = |allowed: u64| {
+            let mut e = Env::new();
+            let fd = e.on(OPEN, &format!("/proc/self/ns/{name}"), [0, 0]) as u64;
+            let before = e.call(SETNS, [fd, 0, 0, 0, 0]);
+            e.keep_namespaces(allowed);
+            (before, e.call(SETNS, [fd, 0, 0, 0, 0]))
+        };
+        let free = if flag == NEWUSER { EINVAL } else { 0 };
+        assert_eq!(entered(flag), (free, free), "{name}");
+        assert_eq!(entered(every & !flag), (free, EPERM), "{name}");
+    }
+}
+
+/// One type that is denied fails the whole call, in the order the
+/// namespaces are made, and nothing has changed.
+#[test]
+fn a_denied_namespace_leaves_the_others_unmade() {
+    const EPERM: i64 = -1;
+    let names = |e: &mut Env| {
+        NAMESPACES.map(|(_, name)| {
+            let (path, at) = (e.put(0, &format!("/proc/self/ns/{name}")), e.put(0x60, ""));
+            let n = e.call(89, [path, at, 64, 0, 0]);
+            let mut link = vec![0; n as usize];
+            e.m.read(GuestAddr(at), &mut link).unwrap();
+            link
+        })
+    };
+    let mut e = Env::new();
+    e.keep_namespaces(NEWUSER | NEWPID);
+    let before = names(&mut e);
+    assert_eq!(e.call(UNSHARE, [NEWUSER | NEWUTS, 0, 0, 0, 0]), EPERM);
+    assert_eq!(names(&mut e), before);
+    // A second PID namespace for the children is EINVAL, which is found
+    // after the types before it and before its own.
+    assert_eq!(e.call(UNSHARE, [NEWPID, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(UNSHARE, [NEWPID, 0, 0, 0, 0]), EINVAL);
+    assert_eq!(e.call(UNSHARE, [NEWPID | NEWUTS, 0, 0, 0, 0]), EPERM);
+    e.keep_namespaces(NEWUTS);
+    assert_eq!(e.call(UNSHARE, [NEWPID, 0, 0, 0, 0]), EINVAL);
+}
+
+/// Detaching a mount makes a mount namespace, whether it is to be entered or
+/// only holds the mount.
+#[test]
+fn a_detached_mount_needs_a_mount_namespace() {
+    const EPERM: i64 = -1;
+    const ENOTDIR: i64 = -20;
+    const COPY: u64 = 1;
+    const NAMESPACE: u64 = 2;
+    let run = |allowed: Option<u64>| {
+        let mut e = Env::new();
+        let kind = e.put(0, "tmpfs");
+        let context = e.call(FSOPEN, [kind, 0, 0, 0, 0]);
+        assert!(context >= 0, "{context}");
+        let context = context as u64;
+        assert_eq!(e.call(FSCONFIG, [context, 6, 0, 0, 0]), 0);
+        if let Some(allowed) = allowed {
+            e.keep_namespaces(allowed);
+        }
+        [
+            e.open_tree("/tmp/m", 0),
+            e.open_tree("/tmp/none", COPY),
+            e.open_tree("/tmp/m/f", NAMESPACE),
+            e.open_tree("/tmp/m", COPY),
+            e.open_tree("/tmp/m", NAMESPACE),
+            e.call(FSMOUNT, [context, 0, 0x30, 0, 0]),
+            e.call(FSMOUNT, [context, 0, 0, 0, 0]),
+            e.call(FSMOUNT, [context, 0, 0, 0, 0]),
+        ]
+        .map(|got| got.min(0))
+    };
+    const EBUSY: i64 = -16;
+    let free = [0, ENOENT, ENOTDIR, 0, 0, EINVAL, 0, EBUSY];
+    assert_eq!(run(None), free);
+    assert_eq!(run(Some(NEWNS)), free);
+    // The context is used up all the same.
+    let denied = [0, ENOENT, ENOTDIR, EPERM, EPERM, EINVAL, EPERM, EBUSY];
+    assert_eq!(run(Some(NEWUTS)), denied);
+}
+
+/// A namespace that asks for a capability needs both permissions, a user
+/// namespace only its type.
+#[test]
+fn the_two_permissions_add_up() {
+    const EPERM: i64 = -1;
+    const SYS_ADMIN: u64 = 1 << 21;
+    for (types, capabilities, user, uts, both) in [
+        (NEWUSER | NEWUTS, SYS_ADMIN, 0, 0, 0),
+        (NEWUSER | NEWUTS, 0, 0, EPERM, EPERM),
+        (NEWUSER, SYS_ADMIN, 0, EPERM, EPERM),
+        (NEWUTS, SYS_ADMIN, EPERM, 0, EPERM),
+    ] {
+        let got = [NEWUSER, NEWUTS, NEWUSER | NEWUTS].map(|flags| {
+            let mut e = Env::new();
+            let ruleset = e.ruleset(&[0, 0, 0, 0, 0, 0, NAMESPACE_USE | CAPABILITY_USE]);
+            let at = e.words(0x50, &[NAMESPACE_USE, types, 0]);
+            assert_eq!(e.call(ADD_RULE, [ruleset as u64, 3, at, 0, 0]), 0);
+            let at = e.words(0x50, &[CAPABILITY_USE, capabilities, 1]);
+            assert_eq!(e.call(ADD_RULE, [ruleset as u64, 4, at, 0, 0]), 0);
+            e.enforce(ruleset);
+            e.call(UNSHARE, [flags, 0, 0, 0, 0])
+        });
+        assert_eq!(got, [user, uts, both], "{types:#x} {capabilities:#x}");
+    }
 }

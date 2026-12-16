@@ -1528,14 +1528,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
   そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
   ソケットの `system.sockprotoname` は、ここにはありません。
-- **Landlock**：バージョンの問い合わせには 11 を返します。Linux master の 12 で加わったもののうち、
-  `LANDLOCK_PERMISSION_CAPABILITY_USE`（97c8386f1d74）はありますが、
-  `LANDLOCK_PERMISSION_NAMESPACE_USE` はありません（`EINVAL`）。Linux 7.0 は
+- **Landlock**：バージョンの問い合わせには、Linux master と同じく 12 を返します。Linux 7.0 は
   バージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`（ae97330d1bd6）、10 の UDP の
   権利（9a8ed15ce224、e61247a2e694）と quiet のマスク（29752205db5f）、11 の
-  `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS`（6887c03bf260）、12 のケーパビリティは、単体テストで
-  確かめています。差分テストで比べるのは、毎晩の、最新のタグのカーネルでだけです。記録のフラグは
-  受け付けますが、何も記録しません。
+  `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS`（6887c03bf260）、12 の名前空間の種類（15dd86021b57）と
+  ケーパビリティ（97c8386f1d74）は、単体テストで確かめています。差分テストで比べるのは、毎晩の、
+  最新のタグのカーネルでだけです。記録のフラグは受け付けますが、何も記録しません。
   `landlock_restrict_self` は、Linux master（c2fe8b60b8e4）と同じく、スレッドの特権
   （`EPERM`）より先にフラグ（`EINVAL`）を確かめます。Linux 7.0 は逆の順です。これも
   同じテストで確かめています。ファイルの権利を扱わない層と、移動を許す層が重なったときの

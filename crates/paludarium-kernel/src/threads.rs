@@ -3652,12 +3652,7 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let child_namespaces = own.for_child(
-            namespaces,
-            true,
-            &parent.state.credentials.user.0,
-            parent.state.credentials.euid,
-        )?;
+        let child_namespaces = own.for_child(namespaces, true, &parent.state.credentials)?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
             crate::namespaces::copy_mounts(

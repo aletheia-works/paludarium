@@ -11240,6 +11240,21 @@ pub(crate) fn landlock_name(c: &Context<'_>, p: &[u8], request: u64) -> Result<(
         None => Ok(()),
     }
 }
+/// Landlock's check of finding by the path `p` a unix socket that a thread
+/// in `server` made ([`crate::landlock::resolve_unix`]).
+pub(crate) fn landlock_socket(
+    c: &Context<'_>,
+    p: &[u8],
+    server: &crate::landlock::Landlock,
+) -> Result<(), Errno> {
+    if c.process.credentials.landlock == Default::default() {
+        return Ok(());
+    }
+    match landlock_target(c, p, true) {
+        Some(target) => crate::landlock::resolve_unix(c, &target, server),
+        None => Ok(()),
+    }
+}
 /// The resolved path of the name `p` itself, and whether a file is there.
 fn landlock_named(c: &Context<'_>, p: &[u8]) -> Option<(Vec<u8>, Option<FileStat>)> {
     let target = landlock_target(c, p, false)?;

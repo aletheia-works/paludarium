@@ -113,7 +113,8 @@ pub(crate) struct UnixSocket {
     hub: Arc<ReadinessHub>,
     state: Mutex<State>,
     /// The Landlock domain of the thread that made it (the socket file's
-    /// credentials), which abstract unix socket scoping looks at.
+    /// credentials), which abstract unix socket scoping and `RESOLVE_UNIX`
+    /// look at.
     landlock: crate::landlock::Landlock,
     /// Its cookie, which `sock_diag` gives it when first asked
     /// (`sock_gen_cookie`).
@@ -369,7 +370,7 @@ pub(crate) fn validate(address: &[u8]) -> Result<(), Errno> {
 /// or to the socket file a path leads to, in any namespace, as
 /// `unix_find_bsd` looks it up: the path's error, `ECONNREFUSED` for a file
 /// that is no socket's or one whose socket has gone, `EPROTOTYPE` for a
-/// socket of another type.
+/// socket of another type, then Landlock's check of the path (`EACCES`).
 pub(crate) fn find(
     c: &Context<'_>,
     names: &Names,
@@ -392,6 +393,7 @@ pub(crate) fn find(
         if socket.end.kind() != kind {
             return Err(EPROTOTYPE);
         }
+        crate::files::landlock_socket(c, &path, &socket.landlock)?;
         return Ok(socket);
     }
     names

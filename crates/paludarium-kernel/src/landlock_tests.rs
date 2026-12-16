@@ -9,11 +9,15 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const SOCKET: u64 = 41;
 const CONNECT: u64 = 42;
+const SENDTO: u64 = 44;
 const BIND: u64 = 49;
+const LISTEN: u64 = 50;
 const FTRUNCATE: u64 = 77;
 const MKDIR: u64 = 83;
 const RENAME: u64 = 82;
 const LINK: u64 = 86;
+const SYMLINK: u64 = 88;
+const SETXATTR: u64 = 188;
 const RENAMEAT2: u64 = 316;
 const CREATE_RULESET: u64 = 444;
 const ADD_RULE: u64 = 445;
@@ -23,6 +27,8 @@ const FDCWD: u64 = -100_i64 as u64;
 const O_PATH: u64 = 0o10_000_000;
 const EXCHANGE: u64 = 2;
 const WHITEOUT: u64 = 4;
+const STREAM: u64 = 1;
+const DGRAM: u64 = 2;
 
 // LANDLOCK_ACCESS_FS_*.
 const EXECUTE: u64 = 1 << 0;
@@ -34,6 +40,7 @@ const MKDIRS: u64 = 1 << 7;
 const MKFILE: u64 = 1 << 8;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
+const RESOLVE_UNIX: u64 = 1 << 16;
 /// All that moving and replacing files and directories asks for.
 const MOVE: u64 = RMDIR | RMFILE | MKDIRS | MKFILE | REFER;
 // LANDLOCK_ACCESS_NET_*.
@@ -44,7 +51,10 @@ const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EXDEV: i64 = -18;
 const EINVAL: i64 = -22;
+const EPROTOTYPE: i64 = -91;
+const EOPNOTSUPP: i64 = -95;
 const EAFNOSUPPORT: i64 = -97;
+const ECONNREFUSED: i64 = -111;
 
 /// A layer: the rights it handles, and its rules.
 type Layer<'a> = (u64, &'a [(&'a str, u64)]);
@@ -101,6 +111,43 @@ impl Env {
         }
         self.make(&format!("{base}/a/f"));
         self.make(&format!("{base}/b/g"));
+    }
+    fn unix(&mut self, kind: u64) -> u64 {
+        let fd = self.call(SOCKET, [1, kind, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        fd as u64
+    }
+    /// The address of `path` at `slot`, and its length.
+    fn address(&self, slot: u64, path: &str) -> (u64, u64) {
+        let at = self.put(slot, &format!("\u{1}\0{path}"));
+        (at, path.len() as u64 + 3)
+    }
+    /// A socket of `kind` bound to `path`, listening if a stream's.
+    fn serve(&mut self, kind: u64, path: &str) -> u64 {
+        let fd = self.unix(kind);
+        let (at, len) = self.address(0x50, path);
+        assert_eq!(self.call(BIND, [fd, at, len, 0, 0]), 0, "{path}");
+        if kind == STREAM {
+            assert_eq!(self.call(LISTEN, [fd, 8, 0, 0, 0]), 0);
+        }
+        fd
+    }
+    /// What a new socket of `kind` gets that connects to `path`.
+    fn connects(&mut self, kind: u64, path: &str) -> i64 {
+        let fd = self.unix(kind);
+        let (at, len) = self.address(0x50, path);
+        let got = self.call(CONNECT, [fd, at, len, 0, 0]);
+        self.call(CLOSE, [fd, 0, 0, 0, 0]);
+        got
+    }
+    /// What `fd` gets that sends a byte to `path`.
+    fn sends(&mut self, fd: u64, path: &str) -> i64 {
+        let (at, len) = self.address(0x50, path);
+        self.send(fd, at, [at, len])
+    }
+    /// `sendto` of the byte at `at`, to the address and length `to`.
+    fn send(&mut self, fd: u64, at: u64, to: [u64; 2]) -> i64 {
+        self.call6(SENDTO, [fd, at, 1, 0, to[0], to[1]])
     }
 }
 
@@ -526,5 +573,89 @@ fn a_tcp_address_is_looked_at_before_its_port() {
         assert_eq!(got == EACCES, binds, "{port}: {got}");
         let got = check(&mut e, false, CONNECT, V4, port, 127, 16);
         assert_ne!(got, EACCES, "{port}");
+    }
+}
+
+/// ABI 9: a socket's file is found by `connect` and by a send only where a
+/// rule allows `RESOLVE_UNIX`, unless a thread of the same domain or of one
+/// below it made the socket.
+#[test]
+fn a_socket_file_is_resolved_only_where_a_rule_allows_it() {
+    let mut e = Env::new();
+    for dir in ["/tmp/open", "/tmp/shut"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    for (kind, name) in [(STREAM, "s"), (DGRAM, "d")] {
+        e.serve(kind, &format!("/tmp/open/{name}"));
+        e.serve(kind, &format!("/tmp/shut/{name}"));
+        e.serve(kind, &format!("/tmp/shut/{name}2"));
+    }
+    assert_eq!(e.two(SYMLINK, "/tmp/shut/s", "/tmp/open/link"), 0);
+    e.make("/tmp/shut/file");
+    let before = e.unix(DGRAM);
+    let (at, len) = e.address(0x50, "/tmp/shut/d");
+    assert_eq!(e.call(CONNECT, [before, at, len, 0, 0]), 0);
+
+    assert_eq!(e.ruleset(&[1 << 17]), EINVAL);
+    let ruleset = e.ruleset(&[RESOLVE_UNIX]);
+    assert_eq!(e.beneath(ruleset, "/tmp/open", RESOLVE_UNIX), 0);
+    // A right that a file's own rule may give, too.
+    assert_eq!(e.beneath(ruleset, "/tmp/shut/s2", RESOLVE_UNIX), 0);
+    assert_eq!(e.beneath(ruleset, "/tmp/shut/d2", RESOLVE_UNIX), 0);
+    e.enforce(ruleset);
+
+    let socket = e.unix(DGRAM);
+    for (path, kind, want) in [
+        ("/tmp/open/s", STREAM, 0),
+        ("/tmp/open/d", DGRAM, 0),
+        ("/tmp/shut/s2", STREAM, 0),
+        ("/tmp/shut/d2", DGRAM, 0),
+        ("/tmp/shut/s", STREAM, EACCES),
+        ("/tmp/shut/d", DGRAM, EACCES),
+        // Where the link leads decides, not where it is.
+        ("/tmp/open/link", STREAM, EACCES),
+        // What is wrong with the file or the socket comes first.
+        ("/tmp/shut/file", STREAM, ECONNREFUSED),
+        ("/tmp/shut/s", DGRAM, EPROTOTYPE),
+    ] {
+        assert_eq!(e.connects(kind, path), want, "{path}");
+        if kind == DGRAM {
+            let sent = if want == 0 { 1 } else { want };
+            assert_eq!(e.sends(socket, path), sent, "{path}");
+        }
+    }
+    // One connected before looks up no file.
+    assert_eq!(e.send(before, at, [0, 0]), 1);
+
+    // A socket this domain made is in reach without a rule, for it and for a
+    // domain below; to the one below, its own is and this one's is not if it
+    // handles the right as well.
+    e.serve(STREAM, "/tmp/shut/mine");
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), 0);
+    let other = e.ruleset(&[1 << 2]);
+    e.enforce(other);
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), 0);
+    let nested = e.ruleset(&[RESOLVE_UNIX]);
+    e.enforce(nested);
+    assert_eq!(e.connects(STREAM, "/tmp/shut/mine"), EACCES);
+    assert_eq!(e.connects(STREAM, "/tmp/open/s"), EACCES);
+    e.serve(STREAM, "/tmp/shut/nested");
+    assert_eq!(e.connects(STREAM, "/tmp/shut/nested"), 0);
+}
+
+/// A descriptor of a bound socket's file is the file's, whose attributes
+/// are its file system's; the socket's own takes only `user.*` ones.
+#[test]
+fn an_o_path_descriptor_of_a_socket_file_has_the_files_attributes() {
+    let mut e = Env::new();
+    let socket = e.serve(DGRAM, "/tmp/x");
+    let file = e.on(OPEN, "/tmp/x", [O_PATH, 0]);
+    assert!(file >= 0, "{file}");
+    for (fd, want) in [(file as u64, 0), (socket, EOPNOTSUPP)] {
+        let path = e.put(0, &format!("/proc/self/fd/{fd}"));
+        for (name, want) in [("trusted.a", want), ("user.a", 0)] {
+            let name = e.put(1, name);
+            assert_eq!(e.call(SETXATTR, [path, name, path, 1, 0]), want, "{fd}");
+        }
     }
 }

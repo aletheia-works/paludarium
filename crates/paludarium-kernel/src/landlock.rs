@@ -1,13 +1,14 @@
 //! Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 //! `landlock_restrict_self`), as Linux's `security/landlock` restricts a
 //! thread's access to file hierarchies and TCP ports and what it may reach
-//! outside its domain. This is ABI version 8: the file system access rights
+//! outside its domain. This is ABI version 9: the file system access rights
 //! of versions 1 to 3 (`LANDLOCK_ACCESS_FS_EXECUTE` to
 //! `LANDLOCK_ACCESS_FS_TRUNCATE`, with `REFER`), TCP `bind` and `connect` by
 //! port (version 4), `ioctl` on devices (`LANDLOCK_ACCESS_FS_IOCTL_DEV`,
 //! version 5), the abstract unix socket and signal scopes (version 6), the
 //! logging flags of `landlock_restrict_self` (version 7, accepted; nothing is
-//! logged) and `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8), with errata 1 to 5.
+//! logged), `LANDLOCK_RESTRICT_SELF_TSYNC` (version 8) and finding a unix
+//! socket by its file (version 9), with errata 1 to 5.
 //!
 //! A domain is a stack of up to 16 layers, one for each enforced ruleset.
 //! Each layer handles some access rights and allows them only beneath the
@@ -30,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The ABI version `LANDLOCK_CREATE_RULESET_VERSION` reports.
-const ABI: u64 = 8;
+const ABI: u64 = 9;
 const CREATE_RULESET_VERSION: u64 = 1;
 const CREATE_RULESET_ERRATA: u64 = 2;
 /// The errata `LANDLOCK_CREATE_RULESET_ERRATA` reports, as Linux's
@@ -61,10 +62,12 @@ pub(crate) const MAKE_SYM: u64 = 1 << 12;
 pub(crate) const REFER: u64 = 1 << 13;
 pub(crate) const TRUNCATE: u64 = 1 << 14;
 pub(crate) const IOCTL_DEV: u64 = 1 << 15;
+/// Finding a unix socket by its file (ABI 9).
+const RESOLVE_UNIX: u64 = 1 << 16;
 /// Every file system access right of this ABI.
-pub(crate) const FS: u64 = (1 << 16) - 1;
+pub(crate) const FS: u64 = (1 << 17) - 1;
 /// The rights a rule on a file that is not a directory may grant.
-const ACCESS_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV;
+const ACCESS_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX;
 pub(crate) const BIND_TCP: u64 = 1 << 0;
 pub(crate) const CONNECT_TCP: u64 = 1 << 1;
 /// Every network access right of this ABI.
@@ -257,6 +260,24 @@ pub(crate) fn check_with(
     match &landlock.0 {
         Some(domain) if domain.allowed(identity, path, request) != request => Err(Errno::EACCES),
         _ => Ok(()),
+    }
+}
+
+/// Whether the caller may reach the unix socket whose file is at the resolved
+/// `path` and which a thread in `server` made (`EACCES`): each layer that
+/// handles `RESOLVE_UNIX` has to allow it there, unless the server is inside
+/// that layer.
+pub(crate) fn resolve_unix(c: &Context<'_>, path: &[u8], server: &Landlock) -> Result<(), Errno> {
+    let Some(domain) = c.process.credentials.landlock.on_files() else {
+        return Ok(());
+    };
+    let identity = |p: &[u8]| crate::files::identity(c, p);
+    let rights = domain.rights(&identity, upwards(path), RESOLVE_UNIX);
+    let mut layers = rights.iter().zip(&domain.0);
+    if layers.all(|(right, layer)| *right != 0 || server.inside(layer)) {
+        Ok(())
+    } else {
+        Err(Errno::EACCES)
     }
 }
 

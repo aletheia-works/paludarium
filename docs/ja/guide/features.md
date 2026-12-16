@@ -235,7 +235,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `user.*` の属性は、通常のファイル、ディレクトリ、ソケットが持てます（ほかのファイルでは
   `EPERM`、読むときは `ENODATA`）。ソケットは、バインドしたファイルも、ディスクリプタで指す
   ソケット自身も持ちます。ソケット自身にはほかの名前空間の属性がなく（`EOPNOTSUPP`）、
-  128 個、128 KiB までです（`ENOSPC`）。ソケットと sticky ディレクトリの属性を変えられる
+  128 個、値の合計 128 KiB までです（`ENOSPC`）。ソケットと sticky ディレクトリの属性を変えられる
   のは、持ち主か `CAP_FOWNER` を持つ呼び出し元だけです（`EPERM`）。ソケットの属性は
   Linux master にあり、7.0 にはありません（制限事項を参照）。
 
@@ -8203,7 +8203,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
 - Landlock は、スレッドがアクセスできるファイルの階層と TCP のポート、ドメインの外で
-  届くものを、ABI バージョン 8 と errata 1〜5 の範囲で制限します。
+  届くものを、ABI バージョン 9 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
   `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります）に対応し、
@@ -8221,7 +8221,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファイルの権利を扱わない層は、`REFER` を求めません。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
-  UDP と、`AF_UNSPEC` への `connect` は確かめません。ホワイトアウト（`mknod` が
+  UDP と、`AF_UNSPEC` への `connect` は確かめません。unix ソケットのファイルを指定した
+  接続と送信には、そのファイルについての `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` が要ります
+  （`EACCES`）。同じドメインか、その内側のドメインのスレッドが作ったソケットには要りません。ホワイトアウト（`mknod` が
   キャラクタデバイス 0 として作り、`RENAME_WHITEOUT` が残すもの）には `MAKE_REG` が
   要ります。ルールセットのスコープは、ドメインの外のスレッドが作ったものや、そのスレッド
   そのものからスレッドを遠ざけます。`LANDLOCK_SCOPE_SIGNAL` はそのスレッドへのシグナルを、

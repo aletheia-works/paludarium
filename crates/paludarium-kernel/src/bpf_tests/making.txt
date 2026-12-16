@@ -1,0 +1,2205 @@
+root loads: made
+root loads, past the instructions: E2BIG
+    EFAULT with more than 4096
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EINVAL last insn is not an exit or jmp with no exit
+root loads, more than 4096: EFAULT
+    E2BIG with no instructions
+    EINVAL with unknown flag, a map for a token, attach to no file, attach to a BTF ID, attach to many, a log with no size
+    EBADF with no token
+    EINVAL last insn is not an exit or jmp with no exit
+root loads, no instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EINVAL last insn is not an exit or jmp with no exit
+root loads, unknown flag: EINVAL
+root loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+root loads, a map for a token: EINVAL
+root loads, kprobe: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, sched_cls: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, cgroup_skb: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, cgroup_sock: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, tracing: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, no such type: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+root loads, attach to no file: EINVAL
+root loads, attach to a BTF ID: EINVAL
+root loads, attach to many: EINVAL
+    made with another attach type
+root loads, another attach type: made
+    EFAULT with instructions nowhere, license nowhere, fd_array nowhere
+    EINVAL with a device, a bad name, a log with no size
+    EINVAL last insn is not an exit or jmp with no exit
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+    EINVAL Program of this type cannot be sleepable with sleepable
+root loads, instructions nowhere: EFAULT
+    EINVAL with a log with no size
+root loads, license nowhere: EFAULT
+    made with license not GPL
+    EINVAL with a log with no size
+root loads, license not GPL: made
+    EINVAL with a device, a bad name, a log with no size
+    EINVAL last insn is not an exit or jmp with no exit
+    EFAULT with fd_array nowhere
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+    EINVAL Program of this type cannot be sleepable with sleepable
+root loads, a device: EINVAL
+root loads, a bad name: EINVAL
+root loads, a log with no size: EINVAL
+root loads, no exit: EINVAL last insn is not an exit or jmp
+    EFAULT with fd_array nowhere
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+root loads, fd_array nowhere: EFAULT
+root loads, signed: EINVAL paludarium: signed programs are not verified yet
+root loads, lines with no BTF: EBADF
+root loads, sleepable: EINVAL Program of this type cannot be sleepable
+bpf loads: EPERM
+bpf loads, past the instructions: E2BIG
+    EFAULT with more than 4096
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+bpf loads, more than 4096: EFAULT
+    E2BIG with no instructions
+    EINVAL with unknown flag, a map for a token, attach to no file, attach to a BTF ID, attach to many, a log with no size
+    EBADF with no token
+    EPERM with kprobe, sched_cls, cgroup_sock, tracing, no exit
+bpf loads, no instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+bpf loads, unknown flag: EINVAL
+bpf loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+bpf loads, a map for a token: EINVAL
+bpf loads, kprobe: EPERM
+    EINVAL with cgroup_skb, no such type, a log with no size
+bpf loads, sched_cls: EPERM
+    EINVAL with cgroup_skb, no such type, a log with no size
+bpf loads, cgroup_skb: EINVAL
+    EPERM with cgroup_sock, tracing
+    EFAULT with instructions nowhere, license nowhere
+bpf loads, cgroup_sock: EPERM
+    EINVAL with no such type, a log with no size
+bpf loads, tracing: EPERM
+    EINVAL with no such type, a log with no size
+bpf loads, no such type: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+bpf loads, attach to no file: EINVAL
+bpf loads, attach to a BTF ID: EINVAL
+bpf loads, attach to many: EINVAL
+    EPERM with another attach type
+bpf loads, another attach type: EPERM
+    EFAULT with instructions nowhere, license nowhere
+    EINVAL with a device, a bad name, a log with no size
+bpf loads, instructions nowhere: EFAULT
+    EINVAL with a log with no size
+bpf loads, license nowhere: EFAULT
+    EPERM with license not GPL
+    EINVAL with a log with no size
+bpf loads, license not GPL: EPERM
+    EINVAL with a device, a bad name, a log with no size
+bpf loads, a device: EINVAL
+bpf loads, a bad name: EINVAL
+bpf loads, a log with no size: EINVAL
+bpf loads, no exit: EPERM
+bpf loads, fd_array nowhere: EPERM
+bpf loads, signed: EPERM
+bpf loads, lines with no BTF: EPERM
+bpf loads, sleepable: EPERM
+bpf and perfmon loads: made
+bpf and perfmon loads, past the instructions: E2BIG
+    EFAULT with more than 4096
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EINVAL last insn is not an exit or jmp with no exit
+bpf and perfmon loads, more than 4096: EFAULT
+    E2BIG with no instructions
+    EINVAL with unknown flag, a map for a token, attach to no file, attach to a BTF ID, attach to many, a log with no size
+    EBADF with no token
+    EPERM with sched_cls, cgroup_sock
+    EINVAL last insn is not an exit or jmp with no exit
+bpf and perfmon loads, no instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EINVAL last insn is not an exit or jmp with no exit
+bpf and perfmon loads, unknown flag: EINVAL
+bpf and perfmon loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+bpf and perfmon loads, a map for a token: EINVAL
+bpf and perfmon loads, kprobe: EINVAL
+    EPERM with sched_cls, cgroup_sock
+    EFAULT with instructions nowhere, license nowhere
+bpf and perfmon loads, sched_cls: EPERM
+    EINVAL with cgroup_skb, tracing, no such type, a log with no size
+bpf and perfmon loads, cgroup_skb: EINVAL
+    EPERM with cgroup_sock
+    EFAULT with instructions nowhere, license nowhere
+bpf and perfmon loads, cgroup_sock: EPERM
+    EINVAL with tracing, no such type, a log with no size
+bpf and perfmon loads, tracing: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+bpf and perfmon loads, no such type: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+bpf and perfmon loads, attach to no file: EINVAL
+bpf and perfmon loads, attach to a BTF ID: EINVAL
+bpf and perfmon loads, attach to many: EINVAL
+    made with another attach type
+bpf and perfmon loads, another attach type: made
+    EFAULT with instructions nowhere, license nowhere, fd_array nowhere
+    EINVAL with a device, a bad name, a log with no size
+    EINVAL last insn is not an exit or jmp with no exit
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+    EINVAL Program of this type cannot be sleepable with sleepable
+bpf and perfmon loads, instructions nowhere: EFAULT
+    EINVAL with a log with no size
+bpf and perfmon loads, license nowhere: EFAULT
+    made with license not GPL
+    EINVAL with a log with no size
+bpf and perfmon loads, license not GPL: made
+    EINVAL with a device, a bad name, a log with no size
+    EINVAL last insn is not an exit or jmp with no exit
+    EFAULT with fd_array nowhere
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+    EINVAL Program of this type cannot be sleepable with sleepable
+bpf and perfmon loads, a device: EINVAL
+bpf and perfmon loads, a bad name: EINVAL
+bpf and perfmon loads, a log with no size: EINVAL
+bpf and perfmon loads, no exit: EINVAL last insn is not an exit or jmp
+    EFAULT with fd_array nowhere
+    EINVAL paludarium: signed programs are not verified yet with signed
+    EBADF with lines with no BTF
+bpf and perfmon loads, fd_array nowhere: EFAULT
+bpf and perfmon loads, signed: EINVAL paludarium: signed programs are not verified yet
+bpf and perfmon loads, lines with no BTF: EBADF
+bpf and perfmon loads, sleepable: EINVAL Program of this type cannot be sleepable
+bpf and net_admin loads: EPERM
+bpf and net_admin loads, past the instructions: E2BIG
+    EFAULT with more than 4096
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+bpf and net_admin loads, more than 4096: EFAULT
+    E2BIG with no instructions
+    EINVAL with unknown flag, a map for a token, attach to no file, attach to a BTF ID, attach to many, a log with no size
+    EBADF with no token
+    EPERM with kprobe, tracing, no exit
+bpf and net_admin loads, no instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+bpf and net_admin loads, unknown flag: EINVAL
+bpf and net_admin loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+bpf and net_admin loads, a map for a token: EINVAL
+bpf and net_admin loads, kprobe: EPERM
+    EINVAL with sched_cls, cgroup_skb, cgroup_sock, no such type, a log with no size
+bpf and net_admin loads, sched_cls: EINVAL
+    EPERM with tracing
+    EFAULT with instructions nowhere, license nowhere
+bpf and net_admin loads, cgroup_skb: EINVAL
+    EPERM with tracing
+    EFAULT with instructions nowhere, license nowhere
+bpf and net_admin loads, cgroup_sock: EINVAL
+    EPERM with tracing
+    EFAULT with instructions nowhere, license nowhere
+bpf and net_admin loads, tracing: EPERM
+    EINVAL with no such type, a log with no size
+bpf and net_admin loads, no such type: EINVAL
+    EFAULT with instructions nowhere, license nowhere
+bpf and net_admin loads, attach to no file: EINVAL
+bpf and net_admin loads, attach to a BTF ID: EINVAL
+bpf and net_admin loads, attach to many: EINVAL
+    EPERM with another attach type
+bpf and net_admin loads, another attach type: EPERM
+    EFAULT with instructions nowhere, license nowhere
+    EINVAL with a device, a bad name, a log with no size
+bpf and net_admin loads, instructions nowhere: EFAULT
+    EINVAL with a log with no size
+bpf and net_admin loads, license nowhere: EFAULT
+    EPERM with license not GPL
+    EINVAL with a log with no size
+bpf and net_admin loads, license not GPL: EPERM
+    EINVAL with a device, a bad name, a log with no size
+bpf and net_admin loads, a device: EINVAL
+bpf and net_admin loads, a bad name: EINVAL
+bpf and net_admin loads, a log with no size: EINVAL
+bpf and net_admin loads, no exit: EPERM
+bpf and net_admin loads, fd_array nowhere: EPERM
+bpf and net_admin loads, signed: EPERM
+bpf and net_admin loads, lines with no BTF: EPERM
+bpf and net_admin loads, sleepable: EPERM
+nobody loads: EPERM
+nobody loads, past the instructions: EPERM
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+nobody loads, more than 4096: EPERM
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+nobody loads, no instructions: EPERM
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+nobody loads, unknown flag: EINVAL
+nobody loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+nobody loads, a map for a token: EINVAL
+nobody loads, kprobe: EPERM
+    EINVAL with a log with no size
+nobody loads, sched_cls: EPERM
+    EINVAL with a log with no size
+nobody loads, cgroup_skb: EPERM
+    EINVAL with a log with no size
+nobody loads, cgroup_sock: EPERM
+    EINVAL with a log with no size
+nobody loads, tracing: EPERM
+    EINVAL with a log with no size
+nobody loads, no such type: EPERM
+    EINVAL with a log with no size
+nobody loads, attach to no file: EPERM
+    EINVAL with a log with no size
+nobody loads, attach to a BTF ID: EPERM
+    EINVAL with a log with no size
+nobody loads, attach to many: EPERM
+    EINVAL with a log with no size
+nobody loads, another attach type: EPERM
+    EINVAL with a log with no size
+nobody loads, instructions nowhere: EPERM
+    EINVAL with a log with no size
+nobody loads, license nowhere: EPERM
+    EINVAL with a log with no size
+nobody loads, license not GPL: EPERM
+    EINVAL with a log with no size
+nobody loads, a device: EPERM
+    EINVAL with a log with no size
+nobody loads, a bad name: EPERM
+    EINVAL with a log with no size
+nobody loads, a log with no size: EINVAL
+nobody loads, no exit: EPERM
+nobody loads, fd_array nowhere: EPERM
+nobody loads, signed: EPERM
+nobody loads, lines with no BTF: EPERM
+nobody loads, sleepable: EPERM
+nobody, allowed loads: EPERM
+nobody, allowed loads, past the instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+nobody, allowed loads, more than 4096: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+nobody, allowed loads, no instructions: E2BIG
+    EINVAL with unknown flag, a map for a token, a log with no size
+    EBADF with no token
+    EPERM with no exit
+nobody, allowed loads, unknown flag: EINVAL
+nobody, allowed loads, no token: EBADF
+    EINVAL with a map for a token, a log with no size
+nobody, allowed loads, a map for a token: EINVAL
+nobody, allowed loads, kprobe: EPERM
+    EINVAL with cgroup_skb, a log with no size
+nobody, allowed loads, sched_cls: EPERM
+    EINVAL with cgroup_skb, a log with no size
+nobody, allowed loads, cgroup_skb: EINVAL
+    EPERM with cgroup_sock, tracing, no such type
+    EFAULT with instructions nowhere, license nowhere
+nobody, allowed loads, cgroup_sock: EPERM
+    EINVAL with a log with no size
+nobody, allowed loads, tracing: EPERM
+    EINVAL with a log with no size
+nobody, allowed loads, no such type: EPERM
+    EINVAL with a log with no size
+nobody, allowed loads, attach to no file: EINVAL
+nobody, allowed loads, attach to a BTF ID: EINVAL
+nobody, allowed loads, attach to many: EINVAL
+    EPERM with another attach type
+nobody, allowed loads, another attach type: EPERM
+    EFAULT with instructions nowhere, license nowhere
+    EINVAL with a device, a bad name, a log with no size
+nobody, allowed loads, instructions nowhere: EFAULT
+    EINVAL with a log with no size
+nobody, allowed loads, license nowhere: EFAULT
+    EPERM with license not GPL
+    EINVAL with a log with no size
+nobody, allowed loads, license not GPL: EPERM
+    EINVAL with a device, a bad name, a log with no size
+nobody, allowed loads, a device: EINVAL
+nobody, allowed loads, a bad name: EINVAL
+nobody, allowed loads, a log with no size: EINVAL
+nobody, allowed loads, no exit: EPERM
+nobody, allowed loads, fd_array nowhere: EPERM
+nobody, allowed loads, signed: EPERM
+nobody, allowed loads, lines with no BTF: EPERM
+nobody, allowed loads, sleepable: EPERM
+root makes array: made
+root makes array, past the last member: EINVAL Invalid attr.
+root makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+root makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+root makes array, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+root makes array, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+root makes array, map_extra: EINVAL Invalid map_extra.
+root makes array, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+root makes array, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+root makes array, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+root makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+root makes array, a type not here: EINVAL
+root makes array, a key of 5: EINVAL
+root makes array, no key: EINVAL
+root makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+root makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+root makes array, no entries: EINVAL
+    ENOMEM with all entries
+root makes array, all entries: ENOMEM
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+root makes array, a device: EINVAL
+root makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+root makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+root makes array, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, no preallocation
+root makes array, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EINVAL with no seed, no preallocation
+root makes array, a hash nowhere: EFAULT
+    EINVAL with no seed, no preallocation
+root makes array, both ways of access: EINVAL
+root makes array, no seed: EINVAL
+root makes array, no preallocation: EINVAL
+root makes hash: made
+root makes hash, past the last member: EINVAL Invalid attr.
+root makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+root makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+root makes hash, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+root makes hash, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+root makes hash, map_extra: EINVAL Invalid map_extra.
+root makes hash, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+root makes hash, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+root makes hash, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+root makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+root makes hash, a type not here: EINVAL
+root makes hash, a key of 5: made
+    EINVAL with no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+root makes hash, no key: EINVAL
+root makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+root makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+root makes hash, no entries: EINVAL
+    E2BIG with all entries
+root makes hash, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+root makes hash, a device: EINVAL
+root makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+root makes hash, a map for a token: EINVAL Invalid map_token_fd.
+root makes hash, a bad name: EINVAL Invalid map_name.
+root makes hash, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+root makes hash, a hash nowhere: EFAULT
+root makes hash, both ways of access: EINVAL
+root makes hash, no seed: made
+root makes hash, no preallocation: made
+root makes array of maps: made
+root makes array of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+root makes array of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+root makes array of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+root makes array of maps, a value of 8: EINVAL
+root makes array of maps, a key of 5: EINVAL
+root makes array of maps, no entries: EINVAL
+    ENOMEM with all entries
+root makes array of maps, all entries: ENOMEM
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+root makes array of maps, a device: EINVAL
+root makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+root makes array of maps, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, for programs to read
+root makes array of maps, no seed: EINVAL
+root makes array of maps, for programs to read: EINVAL
+root makes hash of maps: made
+root makes hash of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, no entries, a device
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+root makes hash of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+root makes hash of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+root makes hash of maps, a value of 8: EINVAL
+root makes hash of maps, a key of 5: made
+    EINVAL with no entries, a device
+    E2BIG with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_name. with a bad name
+root makes hash of maps, no entries: EINVAL
+    E2BIG with all entries
+root makes hash of maps, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+root makes hash of maps, a device: EINVAL
+root makes hash of maps, no token: EBADF Invalid map_token_fd.
+root makes hash of maps, a bad name: EINVAL Invalid map_name.
+root makes hash of maps, no seed: made
+root makes hash of maps, for programs to read: made
+bpf makes array: made
+bpf makes array, past the last member: EINVAL Invalid attr.
+bpf makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf makes array, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf makes array, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf makes array, map_extra: EINVAL Invalid map_extra.
+bpf makes array, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf makes array, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf makes array, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf makes array, a type not here: EINVAL
+bpf makes array, a key of 5: EINVAL
+bpf makes array, no key: EINVAL
+bpf makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+bpf makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+bpf makes array, no entries: EINVAL
+    E2BIG with all entries
+bpf makes array, all entries: E2BIG
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+bpf makes array, a device: EINVAL
+bpf makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+bpf makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+bpf makes array, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, no preallocation
+bpf makes array, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EINVAL with no seed, no preallocation
+bpf makes array, a hash nowhere: EFAULT
+    EINVAL with no seed, no preallocation
+bpf makes array, both ways of access: EINVAL
+bpf makes array, no seed: EINVAL
+bpf makes array, no preallocation: EINVAL
+bpf makes hash: made
+bpf makes hash, past the last member: EINVAL Invalid attr.
+bpf makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf makes hash, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf makes hash, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf makes hash, map_extra: EINVAL Invalid map_extra.
+bpf makes hash, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf makes hash, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf makes hash, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf makes hash, a type not here: EINVAL
+bpf makes hash, a key of 5: made
+    EINVAL with no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf makes hash, no key: EINVAL
+    EPERM with no seed
+bpf makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+    EPERM with no seed
+bpf makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+    EPERM with no seed
+bpf makes hash, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf makes hash, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf makes hash, a device: EINVAL
+    EPERM with no seed
+bpf makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf makes hash, a map for a token: EINVAL Invalid map_token_fd.
+    EPERM with no seed
+bpf makes hash, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf makes hash, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf makes hash, a hash nowhere: EFAULT
+    EPERM with no seed
+bpf makes hash, both ways of access: EINVAL
+    EPERM with no seed
+bpf makes hash, no seed: EPERM
+bpf makes hash, no preallocation: made
+bpf makes array of maps: made
+bpf makes array of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf makes array of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf makes array of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf makes array of maps, a value of 8: EINVAL
+bpf makes array of maps, a key of 5: EINVAL
+bpf makes array of maps, no entries: EINVAL
+    E2BIG with all entries
+bpf makes array of maps, all entries: E2BIG
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf makes array of maps, a device: EINVAL
+bpf makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+bpf makes array of maps, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, for programs to read
+bpf makes array of maps, no seed: EINVAL
+bpf makes array of maps, for programs to read: EINVAL
+bpf makes hash of maps: made
+bpf makes hash of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, no entries, a device
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf makes hash of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf makes hash of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf makes hash of maps, a value of 8: EINVAL
+bpf makes hash of maps, a key of 5: made
+    EINVAL with no entries, a device
+    E2BIG with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf makes hash of maps, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf makes hash of maps, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf makes hash of maps, a device: EINVAL
+    EPERM with no seed
+bpf makes hash of maps, no token: EBADF Invalid map_token_fd.
+    EPERM with no seed
+bpf makes hash of maps, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf makes hash of maps, no seed: EPERM
+bpf makes hash of maps, for programs to read: made
+bpf and perfmon makes array: made
+bpf and perfmon makes array, past the last member: EINVAL Invalid attr.
+bpf and perfmon makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf and perfmon makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf and perfmon makes array, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf and perfmon makes array, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf and perfmon makes array, map_extra: EINVAL Invalid map_extra.
+bpf and perfmon makes array, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf and perfmon makes array, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf and perfmon makes array, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31
+    ENOMEM with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf and perfmon makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf and perfmon makes array, a type not here: EINVAL
+bpf and perfmon makes array, a key of 5: EINVAL
+bpf and perfmon makes array, no key: EINVAL
+bpf and perfmon makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+bpf and perfmon makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+bpf and perfmon makes array, no entries: EINVAL
+    ENOMEM with all entries
+bpf and perfmon makes array, all entries: ENOMEM
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+bpf and perfmon makes array, a device: EINVAL
+bpf and perfmon makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+bpf and perfmon makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+bpf and perfmon makes array, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, no preallocation
+bpf and perfmon makes array, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EINVAL with no seed, no preallocation
+bpf and perfmon makes array, a hash nowhere: EFAULT
+    EINVAL with no seed, no preallocation
+bpf and perfmon makes array, both ways of access: EINVAL
+bpf and perfmon makes array, no seed: EINVAL
+bpf and perfmon makes array, no preallocation: EINVAL
+bpf and perfmon makes hash: made
+bpf and perfmon makes hash, past the last member: EINVAL Invalid attr.
+bpf and perfmon makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf and perfmon makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf and perfmon makes hash, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and perfmon makes hash, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and perfmon makes hash, map_extra: EINVAL Invalid map_extra.
+bpf and perfmon makes hash, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf and perfmon makes hash, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and perfmon makes hash, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and perfmon makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf and perfmon makes hash, a type not here: EINVAL
+bpf and perfmon makes hash, a key of 5: made
+    EINVAL with no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and perfmon makes hash, no key: EINVAL
+    EPERM with no seed
+bpf and perfmon makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+    EPERM with no seed
+bpf and perfmon makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+    EPERM with no seed
+bpf and perfmon makes hash, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf and perfmon makes hash, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf and perfmon makes hash, a device: EINVAL
+    EPERM with no seed
+bpf and perfmon makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf and perfmon makes hash, a map for a token: EINVAL Invalid map_token_fd.
+    EPERM with no seed
+bpf and perfmon makes hash, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf and perfmon makes hash, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and perfmon makes hash, a hash nowhere: EFAULT
+    EPERM with no seed
+bpf and perfmon makes hash, both ways of access: EINVAL
+    EPERM with no seed
+bpf and perfmon makes hash, no seed: EPERM
+bpf and perfmon makes hash, no preallocation: made
+bpf and perfmon makes array of maps: made
+bpf and perfmon makes array of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf and perfmon makes array of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf and perfmon makes array of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf and perfmon makes array of maps, a value of 8: EINVAL
+bpf and perfmon makes array of maps, a key of 5: EINVAL
+bpf and perfmon makes array of maps, no entries: EINVAL
+    ENOMEM with all entries
+bpf and perfmon makes array of maps, all entries: ENOMEM
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf and perfmon makes array of maps, a device: EINVAL
+bpf and perfmon makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+bpf and perfmon makes array of maps, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, for programs to read
+bpf and perfmon makes array of maps, no seed: EINVAL
+bpf and perfmon makes array of maps, for programs to read: EINVAL
+bpf and perfmon makes hash of maps: made
+bpf and perfmon makes hash of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, no entries, a device
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and perfmon makes hash of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and perfmon makes hash of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and perfmon makes hash of maps, a value of 8: EINVAL
+bpf and perfmon makes hash of maps, a key of 5: made
+    EINVAL with no entries, a device
+    E2BIG with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and perfmon makes hash of maps, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf and perfmon makes hash of maps, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and perfmon makes hash of maps, a device: EINVAL
+    EPERM with no seed
+bpf and perfmon makes hash of maps, no token: EBADF Invalid map_token_fd.
+    EPERM with no seed
+bpf and perfmon makes hash of maps, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf and perfmon makes hash of maps, no seed: EPERM
+bpf and perfmon makes hash of maps, for programs to read: made
+bpf and net_admin makes array: made
+bpf and net_admin makes array, past the last member: EINVAL Invalid attr.
+bpf and net_admin makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf and net_admin makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf and net_admin makes array, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf and net_admin makes array, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+bpf and net_admin makes array, map_extra: EINVAL Invalid map_extra.
+bpf and net_admin makes array, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf and net_admin makes array, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf and net_admin makes array, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+bpf and net_admin makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf and net_admin makes array, a type not here: EINVAL
+bpf and net_admin makes array, a key of 5: EINVAL
+bpf and net_admin makes array, no key: EINVAL
+bpf and net_admin makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+bpf and net_admin makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+bpf and net_admin makes array, no entries: EINVAL
+    E2BIG with all entries
+bpf and net_admin makes array, all entries: E2BIG
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+bpf and net_admin makes array, a device: EINVAL
+bpf and net_admin makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+bpf and net_admin makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+bpf and net_admin makes array, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, no preallocation
+bpf and net_admin makes array, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EINVAL with no seed, no preallocation
+bpf and net_admin makes array, a hash nowhere: EFAULT
+    EINVAL with no seed, no preallocation
+bpf and net_admin makes array, both ways of access: EINVAL
+bpf and net_admin makes array, no seed: EINVAL
+bpf and net_admin makes array, no preallocation: EINVAL
+bpf and net_admin makes hash: made
+bpf and net_admin makes hash, past the last member: EINVAL Invalid attr.
+bpf and net_admin makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+bpf and net_admin makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+bpf and net_admin makes hash, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and net_admin makes hash, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and net_admin makes hash, map_extra: EINVAL Invalid map_extra.
+bpf and net_admin makes hash, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+bpf and net_admin makes hash, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and net_admin makes hash, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and net_admin makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+bpf and net_admin makes hash, a type not here: EINVAL
+bpf and net_admin makes hash, a key of 5: made
+    EINVAL with no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and net_admin makes hash, no key: EINVAL
+    EPERM with no seed
+bpf and net_admin makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+    EPERM with no seed
+bpf and net_admin makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+    EPERM with no seed
+bpf and net_admin makes hash, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf and net_admin makes hash, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf and net_admin makes hash, a device: EINVAL
+    EPERM with no seed
+bpf and net_admin makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+bpf and net_admin makes hash, a map for a token: EINVAL Invalid map_token_fd.
+    EPERM with no seed
+bpf and net_admin makes hash, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf and net_admin makes hash, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EPERM with no seed
+bpf and net_admin makes hash, a hash nowhere: EFAULT
+    EPERM with no seed
+bpf and net_admin makes hash, both ways of access: EINVAL
+    EPERM with no seed
+bpf and net_admin makes hash, no seed: EPERM
+bpf and net_admin makes hash, no preallocation: made
+bpf and net_admin makes array of maps: made
+bpf and net_admin makes array of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf and net_admin makes array of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+bpf and net_admin makes array of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf and net_admin makes array of maps, a value of 8: EINVAL
+bpf and net_admin makes array of maps, a key of 5: EINVAL
+bpf and net_admin makes array of maps, no entries: EINVAL
+    E2BIG with all entries
+bpf and net_admin makes array of maps, all entries: E2BIG
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+bpf and net_admin makes array of maps, a device: EINVAL
+bpf and net_admin makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+bpf and net_admin makes array of maps, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, for programs to read
+bpf and net_admin makes array of maps, no seed: EINVAL
+bpf and net_admin makes array of maps, for programs to read: EINVAL
+bpf and net_admin makes hash of maps: made
+bpf and net_admin makes hash of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, no entries, a device
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and net_admin makes hash of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and net_admin makes hash of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and net_admin makes hash of maps, a value of 8: EINVAL
+bpf and net_admin makes hash of maps, a key of 5: made
+    EINVAL with no entries, a device
+    E2BIG with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+bpf and net_admin makes hash of maps, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+bpf and net_admin makes hash of maps, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+bpf and net_admin makes hash of maps, a device: EINVAL
+    EPERM with no seed
+bpf and net_admin makes hash of maps, no token: EBADF Invalid map_token_fd.
+    EPERM with no seed
+bpf and net_admin makes hash of maps, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+bpf and net_admin makes hash of maps, no seed: EPERM
+bpf and net_admin makes hash of maps, for programs to read: made
+nobody makes array: EPERM
+nobody makes array, past the last member: EINVAL Invalid attr.
+nobody makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+nobody makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EPERM with types of no file, types of a map
+nobody makes array, types of no file: EPERM
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes array, types of a map: EPERM
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes array, map_extra: EINVAL Invalid map_extra.
+nobody makes array, node 1: EINVAL Invalid numa_node.
+    EPERM with node 0, any node
+nobody makes array, node 0: EPERM
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes array, any node: EPERM
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+nobody makes array, a type not here: EINVAL
+nobody makes array, a key of 5: EINVAL
+nobody makes array, no key: EINVAL
+nobody makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+nobody makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+nobody makes array, no entries: EINVAL
+    EPERM with all entries
+nobody makes array, all entries: EPERM
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes array, a device: EINVAL
+nobody makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+nobody makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+nobody makes array, a bad name: EPERM
+    EINVAL with no seed, no preallocation
+nobody makes array, a hash's size alone: EPERM
+    EINVAL with no seed, no preallocation
+nobody makes array, a hash nowhere: EPERM
+    EINVAL with no seed, no preallocation
+nobody makes array, both ways of access: EPERM
+    EINVAL with no seed, no preallocation
+nobody makes array, no seed: EINVAL
+nobody makes array, no preallocation: EINVAL
+nobody makes hash: EPERM
+nobody makes hash, past the last member: EINVAL Invalid attr.
+nobody makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+nobody makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EPERM with types of no file, types of a map
+nobody makes hash, types of no file: EPERM
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, types of a map: EPERM
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, map_extra: EINVAL Invalid map_extra.
+nobody makes hash, node 1: EINVAL Invalid numa_node.
+    EPERM with node 0, any node
+nobody makes hash, node 0: EPERM
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, any node: EPERM
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+nobody makes hash, a type not here: EINVAL
+nobody makes hash, a key of 5: EPERM
+    EINVAL with no key, no value, no entries, a device
+    E2BIG with a value of 2^31
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, no key: EINVAL
+    EPERM with no seed
+nobody makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+    EPERM with no seed
+nobody makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+    EPERM with no seed
+nobody makes hash, no entries: EINVAL
+    EPERM with all entries, no seed
+nobody makes hash, all entries: EPERM
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody makes hash, a device: EINVAL
+    EPERM with no seed
+nobody makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+nobody makes hash, a map for a token: EINVAL Invalid map_token_fd.
+    EPERM with no seed
+nobody makes hash, a bad name: EPERM
+nobody makes hash, a hash's size alone: EPERM
+nobody makes hash, a hash nowhere: EPERM
+nobody makes hash, both ways of access: EPERM
+nobody makes hash, no seed: EPERM
+nobody makes hash, no preallocation: EPERM
+nobody makes array of maps: EPERM
+nobody makes array of maps, holding nothing: EPERM
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody makes array of maps, holding maps of maps: EPERM
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody makes array of maps, holding an exclusive map: EPERM
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody makes array of maps, a value of 8: EINVAL
+nobody makes array of maps, a key of 5: EINVAL
+nobody makes array of maps, no entries: EINVAL
+    EPERM with all entries
+nobody makes array of maps, all entries: EPERM
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody makes array of maps, a device: EINVAL
+nobody makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+nobody makes array of maps, a bad name: EPERM
+    EINVAL with no seed, for programs to read
+nobody makes array of maps, no seed: EINVAL
+nobody makes array of maps, for programs to read: EINVAL
+nobody makes hash of maps: EPERM
+nobody makes hash of maps, holding nothing: EPERM
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+nobody makes hash of maps, holding maps of maps: EPERM
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+nobody makes hash of maps, holding an exclusive map: EPERM
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+nobody makes hash of maps, a value of 8: EINVAL
+nobody makes hash of maps, a key of 5: EPERM
+    EINVAL with no entries, a device
+    EBADF Invalid map_token_fd. with no token
+nobody makes hash of maps, no entries: EINVAL
+    EPERM with all entries, no seed
+nobody makes hash of maps, all entries: EPERM
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+nobody makes hash of maps, a device: EINVAL
+    EPERM with no seed
+nobody makes hash of maps, no token: EBADF Invalid map_token_fd.
+    EPERM with no seed
+nobody makes hash of maps, a bad name: EPERM
+nobody makes hash of maps, no seed: EPERM
+nobody makes hash of maps, for programs to read: EPERM
+nobody, allowed makes array: made
+nobody, allowed makes array, past the last member: EINVAL Invalid attr.
+nobody, allowed makes array, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+nobody, allowed makes array, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+nobody, allowed makes array, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+nobody, allowed makes array, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+nobody, allowed makes array, map_extra: EINVAL Invalid map_extra.
+nobody, allowed makes array, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+nobody, allowed makes array, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+nobody, allowed makes array, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, a key of 5, no key, no value, no entries, a device, both ways of access, no seed, no preallocation
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+nobody, allowed makes array, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+nobody, allowed makes array, a type not here: EINVAL
+nobody, allowed makes array, a key of 5: EINVAL
+nobody, allowed makes array, no key: EINVAL
+nobody, allowed makes array, no value: EINVAL
+    E2BIG with a value of 2^31
+nobody, allowed makes array, a value of 2^31: E2BIG
+    EINVAL with no entries, no seed, no preallocation
+nobody, allowed makes array, no entries: EINVAL
+    E2BIG with all entries
+nobody, allowed makes array, all entries: E2BIG
+    EINVAL with a device, no seed, no preallocation
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+nobody, allowed makes array, a device: EINVAL
+nobody, allowed makes array, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL with no seed, no preallocation
+nobody, allowed makes array, a map for a token: EINVAL Invalid map_token_fd.
+    EINVAL with no seed, no preallocation
+nobody, allowed makes array, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, no preallocation
+nobody, allowed makes array, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EINVAL with no seed, no preallocation
+nobody, allowed makes array, a hash nowhere: EFAULT
+    EINVAL with no seed, no preallocation
+nobody, allowed makes array, both ways of access: EINVAL
+nobody, allowed makes array, no seed: EINVAL
+nobody, allowed makes array, no preallocation: EINVAL
+nobody, allowed makes hash: made
+nobody, allowed makes hash, past the last member: EINVAL Invalid attr.
+nobody, allowed makes hash, a kernel's type: EINVAL btf_vmlinux_value_type_id can only be used with struct_ops maps.
+nobody, allowed makes hash, a key's type alone: EINVAL Invalid btf_value_type_id.
+    EBADF Invalid btf_fd. with types of no file
+    EINVAL Invalid btf_fd. with types of a map
+nobody, allowed makes hash, types of no file: EBADF Invalid btf_fd.
+    EINVAL Invalid btf_fd. with types of a map
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+nobody, allowed makes hash, types of a map: EINVAL Invalid btf_fd.
+    EINVAL Invalid map_extra. with map_extra
+    EINVAL Invalid numa_node. with node 1
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+nobody, allowed makes hash, map_extra: EINVAL Invalid map_extra.
+nobody, allowed makes hash, node 1: EINVAL Invalid numa_node.
+    made with node 0, any node
+nobody, allowed makes hash, node 0: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+nobody, allowed makes hash, any node: made
+    EINVAL Invalid map_type. with no such type
+    EINVAL with a type not here, no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+nobody, allowed makes hash, no such type: EINVAL Invalid map_type.
+    EINVAL with a type not here
+nobody, allowed makes hash, a type not here: EINVAL
+nobody, allowed makes hash, a key of 5: made
+    EINVAL with no key, no value, no entries, a device, both ways of access
+    E2BIG with a value of 2^31, all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EINVAL Invalid map_name. with a bad name
+    EINVAL Invalid excl_prog_hash_size. with a hash's size alone
+    EFAULT with a hash nowhere
+    EPERM with no seed
+nobody, allowed makes hash, no key: EINVAL
+    EPERM with no seed
+nobody, allowed makes hash, no value: EINVAL
+    E2BIG with a value of 2^31
+    EPERM with no seed
+nobody, allowed makes hash, a value of 2^31: E2BIG
+    EINVAL with no entries
+    EPERM with no seed
+nobody, allowed makes hash, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+nobody, allowed makes hash, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+nobody, allowed makes hash, a device: EINVAL
+    EPERM with no seed
+nobody, allowed makes hash, no token: EBADF Invalid map_token_fd.
+    EINVAL Invalid map_token_fd. with a map for a token
+    EPERM with no seed
+nobody, allowed makes hash, a map for a token: EINVAL Invalid map_token_fd.
+    EPERM with no seed
+nobody, allowed makes hash, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+nobody, allowed makes hash, a hash's size alone: EINVAL Invalid excl_prog_hash_size.
+    EFAULT with a hash nowhere
+    EPERM with no seed
+nobody, allowed makes hash, a hash nowhere: EFAULT
+    EPERM with no seed
+nobody, allowed makes hash, both ways of access: EINVAL
+    EPERM with no seed
+nobody, allowed makes hash, no seed: EPERM
+nobody, allowed makes hash, no preallocation: made
+nobody, allowed makes array of maps: made
+nobody, allowed makes array of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+nobody, allowed makes array of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+nobody, allowed makes array of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, a key of 5, no entries, a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody, allowed makes array of maps, a value of 8: EINVAL
+nobody, allowed makes array of maps, a key of 5: EINVAL
+nobody, allowed makes array of maps, no entries: EINVAL
+    E2BIG with all entries
+nobody, allowed makes array of maps, all entries: E2BIG
+    EINVAL with a device, no seed, for programs to read
+    EBADF Invalid map_token_fd. with no token
+nobody, allowed makes array of maps, a device: EINVAL
+nobody, allowed makes array of maps, no token: EBADF Invalid map_token_fd.
+    EINVAL with no seed, for programs to read
+nobody, allowed makes array of maps, a bad name: EINVAL Invalid map_name.
+    EINVAL with no seed, for programs to read
+nobody, allowed makes array of maps, no seed: EINVAL
+nobody, allowed makes array of maps, for programs to read: EINVAL
+nobody, allowed makes hash of maps: made
+nobody, allowed makes hash of maps, holding nothing: EBADF
+    EINVAL with holding maps of maps, a value of 8, no entries, a device
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+nobody, allowed makes hash of maps, holding maps of maps: EINVAL
+    ENOTSUPP with holding an exclusive map
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+nobody, allowed makes hash of maps, holding an exclusive map: ENOTSUPP
+    EINVAL with a value of 8, no entries, a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+nobody, allowed makes hash of maps, a value of 8: EINVAL
+nobody, allowed makes hash of maps, a key of 5: made
+    EINVAL with no entries, a device
+    E2BIG with all entries
+    EBADF Invalid map_token_fd. with no token
+    EINVAL Invalid map_name. with a bad name
+    EPERM with no seed
+nobody, allowed makes hash of maps, no entries: EINVAL
+    E2BIG with all entries
+    EPERM with no seed
+nobody, allowed makes hash of maps, all entries: E2BIG
+    EINVAL with a device
+    EBADF Invalid map_token_fd. with no token
+    EPERM with no seed
+nobody, allowed makes hash of maps, a device: EINVAL
+    EPERM with no seed
+nobody, allowed makes hash of maps, no token: EBADF Invalid map_token_fd.
+    EPERM with no seed
+nobody, allowed makes hash of maps, a bad name: EINVAL Invalid map_name.
+    EPERM with no seed
+nobody, allowed makes hash of maps, no seed: EPERM
+nobody, allowed makes hash of maps, for programs to read: made
+root array key_size: 0..3=EINVAL 4=made 5..4294967295=EINVAL
+root array value_size: 0=EINVAL 1..4194306=made 2147483647=ENOMEM 2147483648..4294967295=E2BIG
+root array max_entries: 0=EINVAL 1..536870912=made 2147483647..4294967295=ENOMEM
+root array map_extra: 0=made 1..4294967295=EINVAL
+root array flags 1 and 1..524288=EINVAL
+root array flags 2 and 2..524288=EINVAL
+root array flags 4 and 4..16=made 32..64=EINVAL 128..256=made 512=EINVAL 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 8 and 8=made 16..64=EINVAL 128..256=made 512=EINVAL 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 16 and 16=made 32..64=EINVAL 128..256=made 512=EINVAL 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 32 and 32..524288=EINVAL
+root array flags 64 and 64..524288=EINVAL
+root array flags 128 and 128=made 256..512=EINVAL 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 256 and 256=made 512=EINVAL 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 512 and 512..524288=EINVAL
+root array flags 1024 and 1024=made 2048=EINVAL 4096=made 8192..524288=EINVAL
+root array flags 2048 and 2048..524288=EINVAL
+root array flags 4096 and 4096=made 8192..524288=EINVAL
+root array flags 8192 and 8192..524288=EINVAL
+root array flags 16384 and 16384..524288=EINVAL
+root array flags 32768 and 32768..524288=EINVAL
+root array flags 65536 and 65536..524288=EINVAL
+root array flags 131072 and 131072..524288=EINVAL
+root array flags 262144 and 262144..524288=EINVAL
+root array flags 524288 and 524288=EINVAL
+root array no flags: made
+root hash key_size: 0=EINVAL 1..4194247=made 4194248..4294967295=E2BIG
+root hash value_size: 0=EINVAL 1..4194251=made 4194252..4294967295=E2BIG
+root hash max_entries: 0=EINVAL 1..9=made 536870910..4294967295=E2BIG
+root hash map_extra: 0=made 1..4294967295=EINVAL
+root hash flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash flags 2 and 2..524288=EINVAL
+root hash flags 4 and 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash flags 8 and 8=made 16..32=EINVAL 64..256=made 512..524288=EINVAL
+root hash flags 16 and 16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash flags 32 and 32..524288=EINVAL
+root hash flags 64 and 64..256=made 512..524288=EINVAL
+root hash flags 128 and 128=made 256..524288=EINVAL
+root hash flags 256 and 256=made 512..524288=EINVAL
+root hash flags 512 and 512..524288=EINVAL
+root hash flags 1024 and 1024..524288=EINVAL
+root hash flags 2048 and 2048..524288=EINVAL
+root hash flags 4096 and 4096..524288=EINVAL
+root hash flags 8192 and 8192..524288=EINVAL
+root hash flags 16384 and 16384..524288=EINVAL
+root hash flags 32768 and 32768..524288=EINVAL
+root hash flags 65536 and 65536..524288=EINVAL
+root hash flags 131072 and 131072..524288=EINVAL
+root hash flags 262144 and 262144..524288=EINVAL
+root hash flags 524288 and 524288=EINVAL
+root hash no flags: made
+root lru key_size: 0=EINVAL 1..4194247=made 4194248..4294967295=E2BIG
+root lru value_size: 0=EINVAL 1..4194251=made 4194252..4294967295=E2BIG
+root lru max_entries: 0=EINVAL 1..9=made 536870910..4294967295=E2BIG
+root lru map_extra: 0=made 1..4294967295=EINVAL
+root lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+root lru flags 2 and 2=made 4=EINVAL 8..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root lru flags 4 and 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root lru flags 8 and 8=made 16..32=EINVAL 64..256=made 512..524288=EINVAL
+root lru flags 16 and 16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root lru flags 32 and 32..524288=EINVAL
+root lru flags 64 and 64..256=made 512..524288=EINVAL
+root lru flags 128 and 128=made 256..524288=EINVAL
+root lru flags 256 and 256=made 512..524288=EINVAL
+root lru flags 512 and 512..524288=EINVAL
+root lru flags 1024 and 1024..524288=EINVAL
+root lru flags 2048 and 2048..524288=EINVAL
+root lru flags 4096 and 4096..524288=EINVAL
+root lru flags 8192 and 8192..524288=EINVAL
+root lru flags 16384 and 16384..524288=EINVAL
+root lru flags 32768 and 32768..524288=EINVAL
+root lru flags 65536 and 65536..524288=EINVAL
+root lru flags 131072 and 131072..524288=EINVAL
+root lru flags 262144 and 262144..524288=EINVAL
+root lru flags 524288 and 524288=EINVAL
+root lru no flags: made
+root trie key_size: 0..4=EINVAL 5..260=made 261..4294967295=EINVAL
+root trie value_size: 0=EINVAL 1..4194024=made 4194025..4294967295=EINVAL
+root trie max_entries: 0=EINVAL 1..4294967295=made
+root trie map_extra: 0=made 1..4294967295=EINVAL
+root trie flags 1 and 1=made 2=EINVAL 4..16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root trie flags 2 and 2..524288=EINVAL
+root trie flags 4 and 4..16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root trie flags 8 and 8=made 16..64=EINVAL 128..256=made 512..524288=EINVAL
+root trie flags 16 and 16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root trie flags 32 and 32..524288=EINVAL
+root trie flags 64 and 64..524288=EINVAL
+root trie flags 128 and 128=made 256..524288=EINVAL
+root trie flags 256 and 256=made 512..524288=EINVAL
+root trie flags 512 and 512..524288=EINVAL
+root trie flags 1024 and 1024..524288=EINVAL
+root trie flags 2048 and 2048..524288=EINVAL
+root trie flags 4096 and 4096..524288=EINVAL
+root trie flags 8192 and 8192..524288=EINVAL
+root trie flags 16384 and 16384..524288=EINVAL
+root trie flags 32768 and 32768..524288=EINVAL
+root trie flags 65536 and 65536..524288=EINVAL
+root trie flags 131072 and 131072..524288=EINVAL
+root trie flags 262144 and 262144..524288=EINVAL
+root trie flags 524288 and 524288=EINVAL
+root trie no flags: EINVAL
+root array of maps key_size: 0..3=EINVAL 4=made 5..4294967295=EINVAL
+root array of maps value_size: 0..3=EINVAL 4=made 5..4294967295=EINVAL
+root array of maps max_entries: 0=EINVAL 1..536870912=made 2147483647..4294967295=ENOMEM
+root array of maps map_extra: 0=made 1..4294967295=EINVAL
+root array of maps flags 1 and 1..524288=EINVAL
+root array of maps flags 2 and 2..524288=EINVAL
+root array of maps flags 4 and 4..16=made 32..524288=EINVAL
+root array of maps flags 8 and 8=made 16..524288=EINVAL
+root array of maps flags 16 and 16=made 32..524288=EINVAL
+root array of maps flags 32 and 32..524288=EINVAL
+root array of maps flags 64 and 64..524288=EINVAL
+root array of maps flags 128 and 128..524288=EINVAL
+root array of maps flags 256 and 256..524288=EINVAL
+root array of maps flags 512 and 512..524288=EINVAL
+root array of maps flags 1024 and 1024..524288=EINVAL
+root array of maps flags 2048 and 2048..524288=EINVAL
+root array of maps flags 4096 and 4096..524288=EINVAL
+root array of maps flags 8192 and 8192..524288=EINVAL
+root array of maps flags 16384 and 16384..524288=EINVAL
+root array of maps flags 32768 and 32768..524288=EINVAL
+root array of maps flags 65536 and 65536..524288=EINVAL
+root array of maps flags 131072 and 131072..524288=EINVAL
+root array of maps flags 262144 and 262144..524288=EINVAL
+root array of maps flags 524288 and 524288=EINVAL
+root array of maps no flags: made
+root hash of maps key_size: 0=EINVAL 1..4194251=made 4194252..4294967295=E2BIG
+root hash of maps value_size: 0..3=EINVAL 4=made 5..4294967295=EINVAL
+root hash of maps max_entries: 0=EINVAL 1..9=made 536870910..4294967295=E2BIG
+root hash of maps map_extra: 0=made 1..4294967295=EINVAL
+root hash of maps flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash of maps flags 2 and 2..524288=EINVAL
+root hash of maps flags 4 and 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash of maps flags 8 and 8=made 16..32=EINVAL 64..256=made 512..524288=EINVAL
+root hash of maps flags 16 and 16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root hash of maps flags 32 and 32..524288=EINVAL
+root hash of maps flags 64 and 64..256=made 512..524288=EINVAL
+root hash of maps flags 128 and 128=made 256..524288=EINVAL
+root hash of maps flags 256 and 256=made 512..524288=EINVAL
+root hash of maps flags 512 and 512..524288=EINVAL
+root hash of maps flags 1024 and 1024..524288=EINVAL
+root hash of maps flags 2048 and 2048..524288=EINVAL
+root hash of maps flags 4096 and 4096..524288=EINVAL
+root hash of maps flags 8192 and 8192..524288=EINVAL
+root hash of maps flags 16384 and 16384..524288=EINVAL
+root hash of maps flags 32768 and 32768..524288=EINVAL
+root hash of maps flags 65536 and 65536..524288=EINVAL
+root hash of maps flags 131072 and 131072..524288=EINVAL
+root hash of maps flags 262144 and 262144..524288=EINVAL
+root hash of maps flags 524288 and 524288=EINVAL
+root hash of maps no flags: made
+root queue key_size: 0=made 1..4294967295=EINVAL
+root queue value_size: 0=EINVAL 1..4194304=made 4194305..4294967295=E2BIG
+root queue max_entries: 0=EINVAL 1..536870910=made 536870911..4294967295=E2BIG
+root queue map_extra: 0=made 1..4294967295=EINVAL
+root queue flags 1 and 1..524288=EINVAL
+root queue flags 2 and 2..524288=EINVAL
+root queue flags 4 and 4..16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root queue flags 8 and 8=made 16..64=EINVAL 128..256=made 512..524288=EINVAL
+root queue flags 16 and 16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root queue flags 32 and 32..524288=EINVAL
+root queue flags 64 and 64..524288=EINVAL
+root queue flags 128 and 128=made 256..524288=EINVAL
+root queue flags 256 and 256=made 512..524288=EINVAL
+root queue flags 512 and 512..524288=EINVAL
+root queue flags 1024 and 1024..524288=EINVAL
+root queue flags 2048 and 2048..524288=EINVAL
+root queue flags 4096 and 4096..524288=EINVAL
+root queue flags 8192 and 8192..524288=EINVAL
+root queue flags 16384 and 16384..524288=EINVAL
+root queue flags 32768 and 32768..524288=EINVAL
+root queue flags 65536 and 65536..524288=EINVAL
+root queue flags 131072 and 131072..524288=EINVAL
+root queue flags 262144 and 262144..524288=EINVAL
+root queue flags 524288 and 524288=EINVAL
+root queue no flags: made
+root stack key_size: 0=made 1..4294967295=EINVAL
+root stack value_size: 0=EINVAL 1..4194304=made 4194305..4294967295=E2BIG
+root stack max_entries: 0=EINVAL 1..536870910=made 536870911..4294967295=E2BIG
+root stack map_extra: 0=made 1..4294967295=EINVAL
+root stack flags 1 and 1..524288=EINVAL
+root stack flags 2 and 2..524288=EINVAL
+root stack flags 4 and 4..16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root stack flags 8 and 8=made 16..64=EINVAL 128..256=made 512..524288=EINVAL
+root stack flags 16 and 16=made 32..64=EINVAL 128..256=made 512..524288=EINVAL
+root stack flags 32 and 32..524288=EINVAL
+root stack flags 64 and 64..524288=EINVAL
+root stack flags 128 and 128=made 256..524288=EINVAL
+root stack flags 256 and 256=made 512..524288=EINVAL
+root stack flags 512 and 512..524288=EINVAL
+root stack flags 1024 and 1024..524288=EINVAL
+root stack flags 2048 and 2048..524288=EINVAL
+root stack flags 4096 and 4096..524288=EINVAL
+root stack flags 8192 and 8192..524288=EINVAL
+root stack flags 16384 and 16384..524288=EINVAL
+root stack flags 32768 and 32768..524288=EINVAL
+root stack flags 65536 and 65536..524288=EINVAL
+root stack flags 131072 and 131072..524288=EINVAL
+root stack flags 262144 and 262144..524288=EINVAL
+root stack flags 524288 and 524288=EINVAL
+root stack no flags: made
+root bloom filter key_size: 0=made 1..4294967295=EINVAL
+root bloom filter value_size: 0=EINVAL 1..4194304=made 4194305..4294967295=E2BIG
+root bloom filter max_entries: 0=EINVAL 1..4294967295=made
+root bloom filter map_extra: 0..15=made 16..4294967295=EINVAL
+root bloom filter flags 1 and 1..524288=EINVAL
+root bloom filter flags 2 and 2..524288=EINVAL
+root bloom filter flags 4 and 4..16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root bloom filter flags 8 and 8=made 16..32=EINVAL 64..256=made 512..524288=EINVAL
+root bloom filter flags 16 and 16=made 32=EINVAL 64..256=made 512..524288=EINVAL
+root bloom filter flags 32 and 32..524288=EINVAL
+root bloom filter flags 64 and 64..256=made 512..524288=EINVAL
+root bloom filter flags 128 and 128=made 256..524288=EINVAL
+root bloom filter flags 256 and 256=made 512..524288=EINVAL
+root bloom filter flags 512 and 512..524288=EINVAL
+root bloom filter flags 1024 and 1024..524288=EINVAL
+root bloom filter flags 2048 and 2048..524288=EINVAL
+root bloom filter flags 4096 and 4096..524288=EINVAL
+root bloom filter flags 8192 and 8192..524288=EINVAL
+root bloom filter flags 16384 and 16384..524288=EINVAL
+root bloom filter flags 32768 and 32768..524288=EINVAL
+root bloom filter flags 65536 and 65536..524288=EINVAL
+root bloom filter flags 131072 and 131072..524288=EINVAL
+root bloom filter flags 262144 and 262144..524288=EINVAL
+root bloom filter flags 524288 and 524288=EINVAL
+root bloom filter no flags: made
+bpf array max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+bpf hash flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf hash flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf hash flags 64 and 64..524288=EPERM
+bpf lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64=EPERM 128..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+bpf lru flags 2 and 2=made 4=EINVAL 8..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf lru flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf lru flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf lru flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf lru flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf lru flags 64 and 64..524288=EPERM
+bpf array of maps max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+bpf hash of maps flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash of maps flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf hash of maps flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash of maps flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash of maps flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf hash of maps flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf hash of maps flags 64 and 64..524288=EPERM
+bpf and perfmon hash flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and perfmon hash flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and perfmon hash flags 64 and 64..524288=EPERM
+bpf and perfmon lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64=EPERM 128..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+bpf and perfmon lru flags 2 and 2=made 4=EINVAL 8..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon lru flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon lru flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon lru flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon lru flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and perfmon lru flags 64 and 64..524288=EPERM
+bpf and perfmon hash of maps flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash of maps flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and perfmon hash of maps flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash of maps flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash of maps flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and perfmon hash of maps flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and perfmon hash of maps flags 64 and 64..524288=EPERM
+bpf and net_admin array max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+bpf and net_admin hash flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and net_admin hash flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and net_admin hash flags 64 and 64..524288=EPERM
+bpf and net_admin lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64=EPERM 128..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+bpf and net_admin lru flags 2 and 2=made 4=EINVAL 8..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin lru flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin lru flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin lru flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin lru flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and net_admin lru flags 64 and 64..524288=EPERM
+bpf and net_admin array of maps max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+bpf and net_admin hash of maps flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash of maps flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and net_admin hash of maps flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash of maps flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash of maps flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+bpf and net_admin hash of maps flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+bpf and net_admin hash of maps flags 64 and 64..524288=EPERM
+nobody array key_size: 0..3=EINVAL 4=EPERM 5..4294967295=EINVAL
+nobody array value_size: 0=EINVAL 1..2147483647=EPERM 2147483648..4294967295=E2BIG
+nobody array max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody array map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody array flags 4 and 4..16=EPERM 32..64=EINVAL 128..256=EPERM 512=EINVAL 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 8 and 8..16=EPERM 32..64=EINVAL 128..256=EPERM 512=EINVAL 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 16 and 16=EPERM 32..64=EINVAL 128..256=EPERM 512=EINVAL 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 128 and 128=EPERM 256..512=EINVAL 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 256 and 256=EPERM 512=EINVAL 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 1024 and 1024=EPERM 2048=EINVAL 4096=EPERM 8192..524288=EINVAL
+nobody array flags 4096 and 4096=EPERM 8192..524288=EINVAL
+nobody array no flags: EPERM
+nobody hash key_size: 0=EINVAL 1..4194247=EPERM 4194248..4294967295=E2BIG
+nobody hash value_size: 0=EINVAL 1..4194251=EPERM 4194252..4294967295=E2BIG
+nobody hash max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody hash map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody hash flags 1 and 1=EPERM 2=EINVAL 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody hash flags 4 and 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash flags 8 and 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash flags 16 and 16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody hash flags 64 and 64..524288=EPERM
+nobody hash flags 128 and 128=EPERM 256..524288=EINVAL
+nobody hash flags 256 and 256=EPERM 512..524288=EINVAL
+nobody hash no flags: EPERM
+nobody lru key_size: 0=EINVAL 1..4194247=EPERM 4194248..4294967295=E2BIG
+nobody lru value_size: 0=EINVAL 1..4194251=EPERM 4194252..4294967295=E2BIG
+nobody lru max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody lru map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64=EPERM 128..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+nobody lru flags 2 and 2=EPERM 4=EINVAL 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody lru flags 4 and 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody lru flags 8 and 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody lru flags 16 and 16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody lru flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody lru flags 64 and 64..524288=EPERM
+nobody lru flags 128 and 128=EPERM 256..524288=EINVAL
+nobody lru flags 256 and 256=EPERM 512..524288=EINVAL
+nobody lru no flags: EPERM
+nobody trie key_size: 0..4294967295=EPERM
+nobody trie value_size: 0..4294967295=EPERM
+nobody trie max_entries: 0..4294967295=EPERM
+nobody trie map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody trie flags 1 and 1..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 2 and 2..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 4 and 4..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 8 and 8..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 16 and 16..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 32 and 32..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 64 and 64..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 128 and 128..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 256 and 256..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 512 and 512..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 1024 and 1024..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 2048 and 2048..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 4096 and 4096..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 8192 and 8192..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 16384 and 16384..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 32768 and 32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody trie flags 131072 and 131072..524288=EPERM
+nobody trie flags 262144 and 262144..524288=EPERM
+nobody trie flags 524288 and 524288=EPERM
+nobody trie no flags: EPERM
+nobody array of maps key_size: 0..3=EINVAL 4=EPERM 5..4294967295=EINVAL
+nobody array of maps value_size: 0..3=EINVAL 4=EPERM 5..4294967295=EINVAL
+nobody array of maps max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody array of maps map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody array of maps flags 4 and 4..16=EPERM 32..524288=EINVAL
+nobody array of maps flags 8 and 8..16=EPERM 32..524288=EINVAL
+nobody array of maps flags 16 and 16=EPERM 32..524288=EINVAL
+nobody array of maps no flags: EPERM
+nobody hash of maps key_size: 0=EINVAL 1..4194251=EPERM 4194252..4294967295=E2BIG
+nobody hash of maps value_size: 0..3=EINVAL 4=EPERM 5..4294967295=EINVAL
+nobody hash of maps max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody hash of maps map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody hash of maps flags 1 and 1=EPERM 2=EINVAL 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash of maps flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody hash of maps flags 4 and 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash of maps flags 8 and 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash of maps flags 16 and 16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody hash of maps flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody hash of maps flags 64 and 64..524288=EPERM
+nobody hash of maps flags 128 and 128=EPERM 256..524288=EINVAL
+nobody hash of maps flags 256 and 256=EPERM 512..524288=EINVAL
+nobody hash of maps no flags: EPERM
+nobody queue key_size: 0=EPERM 1..4294967295=EINVAL
+nobody queue value_size: 0=EINVAL 1..4194304=EPERM 4194305..4294967295=E2BIG
+nobody queue max_entries: 0=EINVAL 1..536870910=EPERM 536870911..4294967295=E2BIG
+nobody queue map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody queue flags 4 and 4..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody queue flags 8 and 8..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody queue flags 16 and 16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody queue flags 128 and 128=EPERM 256..524288=EINVAL
+nobody queue flags 256 and 256=EPERM 512..524288=EINVAL
+nobody queue no flags: EPERM
+nobody stack key_size: 0=EPERM 1..4294967295=EINVAL
+nobody stack value_size: 0=EINVAL 1..4194304=EPERM 4194305..4294967295=E2BIG
+nobody stack max_entries: 0=EINVAL 1..536870910=EPERM 536870911..4294967295=E2BIG
+nobody stack map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody stack flags 4 and 4..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody stack flags 8 and 8..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody stack flags 16 and 16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody stack flags 128 and 128=EPERM 256..524288=EINVAL
+nobody stack flags 256 and 256=EPERM 512..524288=EINVAL
+nobody stack no flags: EPERM
+nobody bloom filter key_size: 0..4294967295=EPERM
+nobody bloom filter value_size: 0..4194304=EPERM 4194305..4294967295=E2BIG
+nobody bloom filter max_entries: 0..4294967295=EPERM
+nobody bloom filter map_extra: 0..4294967295=EPERM
+nobody bloom filter flags 1 and 1..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 2 and 2..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 4 and 4..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 8 and 8..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 16 and 16..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 32 and 32..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 64 and 64..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 128 and 128..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 256 and 256..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 512 and 512..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 1024 and 1024..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 2048 and 2048..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 4096 and 4096..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 8192 and 8192..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 16384 and 16384..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 32768 and 32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody bloom filter flags 131072 and 131072..524288=EPERM
+nobody bloom filter flags 262144 and 262144..524288=EPERM
+nobody bloom filter flags 524288 and 524288=EPERM
+nobody bloom filter no flags: EPERM
+nobody, allowed array max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+nobody, allowed hash flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody, allowed hash flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody, allowed hash flags 64 and 64..524288=EPERM
+nobody, allowed lru key_size: 0=EINVAL 1..4194247=EPERM 4194248..4294967295=E2BIG
+nobody, allowed lru value_size: 0=EINVAL 1..4194251=EPERM 4194252..4294967295=E2BIG
+nobody, allowed lru max_entries: 0=EINVAL 1..4294967295=EPERM
+nobody, allowed lru map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed lru flags 1 and 1..16=ENOTSUPP 32=EINVAL 64=EPERM 128..256=ENOTSUPP 512..32768=EINVAL 65536=ENOTSUPP 131072..524288=EINVAL
+nobody, allowed lru flags 2 and 2=EPERM 4=EINVAL 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody, allowed lru flags 4 and 4..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody, allowed lru flags 8 and 8..16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody, allowed lru flags 16 and 16=EPERM 32=EINVAL 64..256=EPERM 512..524288=EINVAL
+nobody, allowed lru flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody, allowed lru flags 64 and 64..524288=EPERM
+nobody, allowed lru flags 128 and 128=EPERM 256..524288=EINVAL
+nobody, allowed lru flags 256 and 256=EPERM 512..524288=EINVAL
+nobody, allowed lru no flags: EPERM
+nobody, allowed trie key_size: 0..4294967295=EPERM
+nobody, allowed trie value_size: 0..4294967295=EPERM
+nobody, allowed trie max_entries: 0..4294967295=EPERM
+nobody, allowed trie map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed trie flags 1 and 1..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 2 and 2..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 4 and 4..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 8 and 8..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 16 and 16..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 32 and 32..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 64 and 64..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 128 and 128..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 256 and 256..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 512 and 512..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 1024 and 1024..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 2048 and 2048..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 4096 and 4096..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 8192 and 8192..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 16384 and 16384..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 32768 and 32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed trie flags 131072 and 131072..524288=EPERM
+nobody, allowed trie flags 262144 and 262144..524288=EPERM
+nobody, allowed trie flags 524288 and 524288=EPERM
+nobody, allowed trie no flags: EPERM
+nobody, allowed array of maps max_entries: 0=EINVAL 1..536870912=made 2147483647..2147483648=ENOMEM 2147483649..4294967295=E2BIG
+nobody, allowed hash of maps flags 1 and 1=made 2=EINVAL 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash of maps flags 2 and 2..32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody, allowed hash of maps flags 4 and 4..16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash of maps flags 8 and 8=made 16..32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash of maps flags 16 and 16=made 32=EINVAL 64=EPERM 128..256=made 512..524288=EINVAL
+nobody, allowed hash of maps flags 32 and 32=EINVAL 64=EPERM 128..524288=EINVAL
+nobody, allowed hash of maps flags 64 and 64..524288=EPERM
+nobody, allowed queue key_size: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed queue value_size: 0=EINVAL 1..4194304=EPERM 4194305..4294967295=E2BIG
+nobody, allowed queue max_entries: 0=EINVAL 1..536870910=EPERM 536870911..4294967295=E2BIG
+nobody, allowed queue map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed queue flags 4 and 4..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed queue flags 8 and 8..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed queue flags 16 and 16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed queue flags 128 and 128=EPERM 256..524288=EINVAL
+nobody, allowed queue flags 256 and 256=EPERM 512..524288=EINVAL
+nobody, allowed queue no flags: EPERM
+nobody, allowed stack key_size: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed stack value_size: 0=EINVAL 1..4194304=EPERM 4194305..4294967295=E2BIG
+nobody, allowed stack max_entries: 0=EINVAL 1..536870910=EPERM 536870911..4294967295=E2BIG
+nobody, allowed stack map_extra: 0=EPERM 1..4294967295=EINVAL
+nobody, allowed stack flags 4 and 4..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed stack flags 8 and 8..16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed stack flags 16 and 16=EPERM 32..64=EINVAL 128..256=EPERM 512..524288=EINVAL
+nobody, allowed stack flags 128 and 128=EPERM 256..524288=EINVAL
+nobody, allowed stack flags 256 and 256=EPERM 512..524288=EINVAL
+nobody, allowed stack no flags: EPERM
+nobody, allowed bloom filter key_size: 0..4294967295=EPERM
+nobody, allowed bloom filter value_size: 0..4194304=EPERM 4194305..4294967295=E2BIG
+nobody, allowed bloom filter max_entries: 0..4294967295=EPERM
+nobody, allowed bloom filter map_extra: 0..4294967295=EPERM
+nobody, allowed bloom filter flags 1 and 1..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 2 and 2..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 4 and 4..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 8 and 8..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 16 and 16..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 32 and 32..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 64 and 64..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 128 and 128..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 256 and 256..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 512 and 512..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 1024 and 1024..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 2048 and 2048..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 4096 and 4096..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 8192 and 8192..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 16384 and 16384..32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 32768 and 32768=EPERM 65536=EINVAL 131072..524288=EPERM
+nobody, allowed bloom filter flags 131072 and 131072..524288=EPERM
+nobody, allowed bloom filter flags 262144 and 262144..524288=EPERM
+nobody, allowed bloom filter flags 524288 and 524288=EPERM
+nobody, allowed bloom filter no flags: EPERM

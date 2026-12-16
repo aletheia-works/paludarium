@@ -478,7 +478,8 @@ pub(crate) struct Traces {
     /// The signal each tracee its tracer let go of while it was stopped is
     /// to resume with, and its stop with what the tracer changed there
     /// (registers, mask, siginfo), which Linux's requests write straight
-    /// into the task and a detach keeps.
+    /// into the task and a detach keeps. Changed only with `tracees` locked,
+    /// which comes first, so that no tracee is in neither.
     released: Mutex<BTreeMap<u32, (i32, Stop)>>,
 }
 
@@ -494,6 +495,51 @@ pub(crate) struct Waiter {
 impl Traces {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Tracee>> {
         self.tracees.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Puts tracee `tid` in a stop of code `code`, then holds back the table
+    /// of what tracees let go of resume with while `let_go` runs: whether
+    /// `tid` was ever missing from the tracees meanwhile, when it would have
+    /// resumed with nothing, and the signal it was left in the end.
+    #[cfg(test)]
+    pub(crate) fn seen_let_go(
+        &self,
+        tid: u32,
+        code: i32,
+        let_go: impl FnOnce() + Send,
+    ) -> (bool, Option<i32>) {
+        if let Some(tracee) = self.lock().get_mut(&tid) {
+            tracee.stop = Some(Stop {
+                code,
+                ..tests::stopped()
+            });
+        }
+        let held = self.released.lock().unwrap();
+        let missing = std::thread::scope(|scope| {
+            let run = scope.spawn(let_go);
+            // Locked for this long, the tracees wait for `held` too.
+            let mut locked = None;
+            let missing = loop {
+                if let Ok(tracees) = self.tracees.try_lock() {
+                    locked = None;
+                    if !tracees.contains_key(&tid) {
+                        break true;
+                    }
+                } else if locked
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_millis()
+                    > 50
+                {
+                    break false;
+                }
+                assert!(!run.is_finished(), "it was not let go of");
+                std::thread::yield_now();
+            };
+            drop(held);
+            missing
+        });
+        let left = self.released.lock().unwrap().remove(&tid);
+        (missing, left.map(|(signal, _)| signal))
     }
     /// Whether any task is traced: the fast path of every stop.
     pub(crate) fn any(&self) -> bool {
@@ -613,11 +659,13 @@ impl crate::Processes {
     }
     /// Lets go of tracee `tid`, as Linux's `__ptrace_detach`: one in a
     /// ptrace stop goes on with `signal`, or for a tracer that exits, with
-    /// the signal it stopped for if its tracer did not wait for the stop. A
-    /// traced thread that has exited goes; a process whose exit its tracer
-    /// held is its parent's to wait for now.
+    /// the signal it stopped for if its tracer did not wait for the stop.
+    /// The tracee, which looks when it likes, sees that and its letting go
+    /// at once. A traced thread that has exited goes; a process whose exit
+    /// its tracer held is its parent's to wait for now.
     pub(crate) fn untrace(&self, tid: u32, signal: Option<i32>) {
-        let Some(mut tracee) = self.traces.lock().remove(&tid) else {
+        let mut tracees = self.traces.lock();
+        let Some(mut tracee) = tracees.remove(&tid) else {
             return;
         };
         if let Some(stop) = tracee.stop.take() {
@@ -632,6 +680,9 @@ impl crate::Processes {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(tid, (signal.unwrap_or(code), stop));
         }
+        // Only now may the tracee look: it finds itself gone from here and
+        // takes what was left for it, in one go.
+        drop(tracees);
         let (pid, exited) = (tracee.pid, tracee.exited.is_some());
         drop(tracee);
         if exited && tid == pid {
@@ -2598,7 +2649,7 @@ fn set_fp(stop: &mut Stop, bytes: &[u8]) -> Result<u64, Errno> {
 mod tests {
     use super::*;
 
-    fn stopped() -> Stop {
+    pub(super) fn stopped() -> Stop {
         Stop {
             cpu: CpuState::default(),
             orig_rax: u64::MAX,

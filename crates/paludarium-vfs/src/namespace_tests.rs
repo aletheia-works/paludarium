@@ -524,7 +524,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
         kept: None,
         backing: None,
     };
-    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0)
+    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0, false)
         .unwrap();
     use mount_flags::*;
     assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
@@ -532,11 +532,21 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     // In a copy for a less privileged owner, the flags are locked: the new
     // mount keeps the access-time ones and takes the locks.
     let locked = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
-    assert_eq!(
-        locked.fully_visible("proc", RELATIME),
-        Some(LOCK_ATIME | LOCK_NOSUID)
-    );
+    assert_eq!(locked.fully_visible("proc", RELATIME), Some(LOCK_ATIME));
     assert_eq!(locked.fully_visible("proc", NOATIME), None);
+    // One of a read-only superblock lets only a read-only one be made.
+    let id = fs.target(b"/tmp/m").unwrap().id;
+    let remade = |read_only| {
+        fs.reconfigure(id, read_only, NOSUID | RELATIME, &mut |_| Ok(None))
+            .unwrap();
+    };
+    remade(true);
+    assert_eq!(fs.fully_visible("proc", RELATIME), None);
+    assert_eq!(
+        fs.fully_visible("proc", READONLY | RELATIME),
+        Some(LOCK_READONLY)
+    );
+    remade(false);
     // A mount on a directory in it, locked in the copy, hides part of it.
     fs.mount(b"/tmp/m/sys", tmpfs(0)).unwrap();
     assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
@@ -1027,7 +1037,9 @@ fn a_detached_tree_is_reached_by_its_name_only_and_attaches() {
         .unwrap();
     let listed = fs.mounts().len();
     // Without recursion the mount below is not there: its directory is.
-    let (flat, pin) = fs.clone_tree(b"/tmp/m", true, false).unwrap();
+    let (flat, pin) = fs
+        .clone_tree(b"/tmp/m", true, false, || Ok(Arc::new(())))
+        .unwrap();
     assert!(flat.starts_with(b"/\0"));
     assert_eq!(&*fs.read_file(&[&flat[..], b"/x"].concat()).unwrap(), b"x");
     assert_eq!(
@@ -1045,7 +1057,9 @@ fn a_detached_tree_is_reached_by_its_name_only_and_attaches() {
     assert_eq!(fs.mounts().len(), listed);
     assert_eq!(fs.metadata(&flat, true), Err(Errno::ENOENT));
     // With recursion, attached by a move.
-    let (tree, pin) = fs.clone_tree(b"/tmp/m", true, true).unwrap();
+    let (tree, pin) = fs
+        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .unwrap();
     assert_eq!(
         &*fs.read_file(&[&tree[..], b"/in/y"].concat()).unwrap(),
         b"y"
@@ -1120,7 +1134,9 @@ fn a_file_open_in_a_detached_tree_outlasts_the_tree() {
         .unwrap()
         .write(b"y")
         .unwrap();
-    let (tree, pin) = fs.clone_tree(b"/tmp/m", true, true).unwrap();
+    let (tree, pin) = fs
+        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .unwrap();
     let y = [&tree[..], b"/in/y"].concat();
     let file = fs.open(&y, 2, 0).unwrap();
     let held = fs.mount_pin(&y);
@@ -1173,7 +1189,9 @@ fn a_mount_hook_hears_each_mount_that_comes_goes_or_moves() {
     assert_eq!(take(), [vec![(b, Move)]]);
     // A detached tree tells nothing until it is attached, and then each of
     // its mounts comes in.
-    let (tree, pin) = fs.clone_tree(b"/tmp/m", true, true).unwrap();
+    let (tree, pin) = fs
+        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .unwrap();
     assert!(take().is_empty());
     fs.mkdir(b"/tmp/c", 0o755).unwrap();
     fs.move_mount(&tree, b"/tmp/c", &[]).unwrap();
@@ -1181,7 +1199,9 @@ fn a_mount_hook_hears_each_mount_that_comes_goes_or_moves() {
     let (c, c_in) = (unique(b"/tmp/c"), unique(b"/tmp/c/in"));
     assert_eq!(take(), [vec![(c, Attach), (c_in, Attach)]]);
     // One that goes before it is attached tells nothing.
-    let (_, pin) = fs.clone_tree(b"/tmp/m", true, false).unwrap();
+    let (_, pin) = fs
+        .clone_tree(b"/tmp/m", true, false, || Ok(Arc::new(())))
+        .unwrap();
     drop(pin);
     let _ = fs.mounts();
     fs.umount(fs.target(b"/tmp/m").unwrap().id, true).unwrap();

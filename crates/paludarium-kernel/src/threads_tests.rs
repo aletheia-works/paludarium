@@ -1089,6 +1089,55 @@ fn every_thread_learns_of_a_process_signal_another_took() {
     assert!(!group.drain_process(&mut taker));
     assert!(!group.drain_process(&mut other));
 }
+/// The leader of a forked process, whose inbox is the process's too, is told
+/// of a SIGKILL just after it saw nothing to look at, and the signal leaves
+/// the inbox before it waits: as it goes on with what it began, or as another
+/// thread takes the process's signals in. Its wait still ends at once.
+#[test]
+fn a_signal_moved_before_its_thread_looks_still_wakes_it() {
+    type Move = fn(&ThreadGroup, &mut ThreadState, &mut ThreadState);
+    let moves: [(&str, Move); 4] = [
+        // As `drain_process` goes on when the signal came after it
+        // asked whether to look.
+        ("the leader", |group, leader, _| {
+            group.pass_process(leader);
+        }),
+        ("another thread", |group, _, other| {
+            group.drain_process(other);
+        }),
+        ("another thread's rt_sigtimedwait", |group, _, _| {
+            assert!(group.take_process_signal(signals::bit(10)).is_none());
+        }),
+        ("a look at what is pending", |group, _, _| {
+            group.process_pending_set();
+        }),
+    ];
+    for (by, moves) in moves {
+        let group = ThreadGroup::default();
+        let [leading, following] = [(); 2].map(|()| Arc::new(SignalInbox::default()));
+        group.set_process_inbox(Arc::clone(&leading));
+        group.register(2, Arc::clone(&leading));
+        group.register(3, Arc::clone(&following));
+        let [mut leader, mut other] = [&leading, &following].map(|inbox| {
+            let mut state = ThreadState::default();
+            state.seat.take(inbox.tif(), 0);
+            group.drain_process(&mut state);
+            inbox.drain(&mut state);
+            state
+        });
+        let wake = leading.wake_token();
+        assert!(!wake.load(Ordering::SeqCst), "{by}");
+        group.send_process_from(12, 1, 0).unwrap();
+        moves(&group, &mut leader, &mut other);
+        assert!(signals::next_pending(&leader, true).is_none(), "{by}");
+        assert!(wake.load(Ordering::SeqCst), "{by}");
+        // As its wait ends it takes the signal, and nothing wakes it again.
+        leading.drain(&mut leader);
+        group.drain_process(&mut leader);
+        assert!(signals::next_pending(&leader, true).is_some(), "{by}");
+        assert!(!wake.load(Ordering::SeqCst), "{by}");
+    }
+}
 #[test]
 fn a_signal_taken_in_before_a_wait_still_explains_its_wake() {
     let group = ThreadGroup::default();

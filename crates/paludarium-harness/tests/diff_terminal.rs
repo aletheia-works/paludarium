@@ -1,12 +1,11 @@
 //! Native x86-64 oracle first; emulator comparison follows captured expectations.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use paludarium_harness::workspace_root;
-use std::process::Command;
-#[path = "support/terminal.rs"]
-mod support;
 use paludarium::{Config, Session};
+use paludarium_harness::bounded::{LIMIT, bounded, in_child};
+use paludarium_harness::workspace_root;
 use paludarium_host::{StreamId, TerminalAttributes, TerminalInfo, testing::RecordingHost};
+use std::process::Command;
 use std::sync::Arc;
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
@@ -19,7 +18,7 @@ fn case(name: &'static str, id: usize) {
     static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let root = workspace_root();
     let out = root.join("target/guests/terminal");
-    if std::env::var_os("PALUDARIUM_TERMINAL_CHILD").is_none() {
+    if !in_child() {
         BUILT.get_or_init(|| {
             assert!(
                 Command::new("bash")
@@ -31,7 +30,7 @@ fn case(name: &'static str, id: usize) {
             );
         });
     }
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         let native = Command::new("python3")
             .arg(root.join("tests/guests/terminal/oracle.py"))
             .arg(&out)

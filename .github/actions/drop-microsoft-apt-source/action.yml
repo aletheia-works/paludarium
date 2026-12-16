@@ -1,0 +1,23 @@
+name: Drop Microsoft's apt source
+description: >-
+  Takes packages.microsoft.com, which the runner images add, out of apt's
+  sources. Nothing installed here comes from it, and while it answers 403, as it
+  did on 2026-12-16, apt-get update fails although Ubuntu's mirrors work. The
+  other sources and apt's signature checks stay as they are.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # One file holds that source alone, in either of apt's formats. A file that names
+        # another host too is left as it is.
+        while read -r file; do
+          if grep -v '^[[:space:]]*#' "$file" | grep -oE 'https?://[^/[:space:]]+' |
+            grep -qvxE 'https?://packages\.microsoft\.com'; then
+            echo "::warning::$file names another apt source beside packages.microsoft.com; left as it is"
+          else
+            echo "Dropping $file"
+            sudo rm "$file"
+          fi
+        done < <(grep -lrE 'https?://packages\.microsoft\.com([/[:space:]]|$)' /etc/apt/sources.list.d || true)

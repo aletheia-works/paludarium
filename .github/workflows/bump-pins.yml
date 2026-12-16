@@ -6,11 +6,18 @@ name: Bump pins
 # scripts/bump-pins.py, and opens one pull request per pin as
 # aletheia-works-bot. Each pull request merges itself once ci-ok passes; if it
 # fails, fix the cause on its branch (or upstream, for a guest).
+#
+# Ten hours later it moves the kernel of the nightly differential tests
+# (ci/latest-kernel/kernel.json) to the newest tag, as Linus tags a release
+# candidate on Sunday evening and Ubuntu then builds it. That pull request does
+# not merge itself: ci-ok does not need the check that runs the new kernel.
 
 on:
   schedule:
     # Monday 05:00 Asia/Tokyo.
     - cron: '0 20 * * 0'
+    # Monday 15:00 Asia/Tokyo, the kernel alone.
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -29,7 +36,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pin: [toolchain, rust-version, aube, ripgrep, coreutils]
+        pin: >-
+          ${{ fromJSON(github.event.schedule == '0 6 * * 1' && '["kernel"]'
+          || github.event.schedule && '["toolchain", "rust-version", "aube", "ripgrep", "coreutils"]'
+          || '["toolchain", "rust-version", "kernel", "aube", "ripgrep", "coreutils"]') }}
     steps:
       - name: Get an aletheia-works-bot token
         id: app-token
@@ -65,7 +75,11 @@ jobs:
           cat "${RUNNER_TEMP}/body.md" >> "${GITHUB_STEP_SUMMARY}"
           {
             echo
-            echo "Opened by .github/workflows/bump-pins.yml; it merges itself once the required checks pass."
+            if [ "${PIN}" = kernel ]; then
+              echo "Opened by .github/workflows/bump-pins.yml."
+            else
+              echo "Opened by .github/workflows/bump-pins.yml; it merges itself once the required checks pass."
+            fi
             echo "Fix a failure on this branch; once the branch differs from what the bot last pushed, the weekly run leaves it alone."
           } >> "${RUNNER_TEMP}/body.md"
           echo "title=${title}" >> "${GITHUB_OUTPUT}"
@@ -79,3 +93,4 @@ jobs:
           branch: chore/bump-${{ matrix.pin }}
           title: ${{ steps.bump.outputs.title }}
           body-path: ${{ runner.temp }}/body.md
+          auto-merge: ${{ matrix.pin != 'kernel' }}

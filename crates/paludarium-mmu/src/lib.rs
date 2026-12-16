@@ -12,6 +12,8 @@
 //! depend on its size.
 #![forbid(unsafe_code)]
 
+mod space_lock;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -20,6 +22,7 @@ use std::sync::{
 };
 
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE, USER_ADDRESS_LIMIT};
+use space_lock::{SpaceGuard, SpaceMutex};
 
 /// Number of page entries in one lower-level page table.
 pub const ENTRIES_PER_TABLE: u64 = 512;
@@ -9748,7 +9751,7 @@ pub struct AddressSpace {
     data: Arc<Mutex<AddressSpaceData>>,
     /// The data's `code`, for [`Self::code_generation_cached`].
     code: Arc<CodeCounters>,
-    serialization: Arc<Mutex<()>>,
+    serialization: Arc<SpaceMutex>,
     /// The data's `out_of_memory`, so that every checkpoint can read it
     /// without taking the session-wide serialization lock.
     out_of_memory: Arc<AtomicBool>,
@@ -9768,7 +9771,7 @@ pub struct AddressSpace {
 #[derive(Clone)]
 pub struct MemoryView {
     data: Weak<Mutex<AddressSpaceData>>,
-    serialization: Arc<Mutex<()>>,
+    serialization: Arc<SpaceMutex>,
 }
 
 impl MemoryView {
@@ -9792,8 +9795,8 @@ impl MemoryView {
     #[must_use]
     pub fn dump_filter(&self) -> Option<u32> {
         let data = self.data.upgrade()?;
-        let _serialization = lock_spinning(&self.serialization);
-        Some(lock_spinning(&data).dump_filter)
+        let _serialization = self.serialization.lock();
+        Some(lock_data(&data).dump_filter)
     }
     /// [`AddressSpace::set_dump_filter`] of the space; false once it is
     /// gone.
@@ -9801,23 +9804,23 @@ impl MemoryView {
         let Some(data) = self.data.upgrade() else {
             return false;
         };
-        let _serialization = lock_spinning(&self.serialization);
-        lock_spinning(&data).dump_filter = bits & DUMP_FILTER_MASK;
+        let _serialization = self.serialization.lock();
+        lock_data(&data).dump_filter = bits & DUMP_FILTER_MASK;
         true
     }
     /// [`AddressSpace::thp_disable`] of the space, while it lives.
     #[must_use]
     pub fn thp_disable(&self) -> Option<ThpDisable> {
         let data = self.data.upgrade()?;
-        let _serialization = lock_spinning(&self.serialization);
-        Some(lock_spinning(&data).thp_disable)
+        let _serialization = self.serialization.lock();
+        Some(lock_data(&data).thp_disable)
     }
     /// [`AddressSpace::merge_any`] of the space, while it lives.
     #[must_use]
     pub fn merge_any(&self) -> Option<bool> {
         let data = self.data.upgrade()?;
-        let _serialization = lock_spinning(&self.serialization);
-        Some(lock_spinning(&data).merge_any)
+        let _serialization = self.serialization.lock();
+        Some(lock_data(&data).merge_any)
     }
     /// The first VMA that ends after `addr`, if the space still lives and
     /// has one.
@@ -9825,10 +9828,7 @@ impl MemoryView {
     pub fn vma_from(&self, addr: u64) -> Option<Vma> {
         let data = self.data.upgrade()?;
         let (mut vma, source) = {
-            let _serialization = self
-                .serialization
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let _serialization = self.serialization.lock();
             data.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .vma_from(addr)?
@@ -9845,9 +9845,9 @@ impl MemoryView {
     /// change, as [`AddressSpace`]'s own guard does.
     fn with_guard<T>(&self, f: impl FnOnce(&mut AddressSpaceGuard<'_>) -> T) -> Option<T> {
         let data = self.data.upgrade()?;
-        let serialization = lock_spinning(&self.serialization);
+        let serialization = self.serialization.lock();
         let mut guard = AddressSpaceGuard {
-            data: lock_spinning(&data),
+            data: lock_data(&data),
             _serialization: serialization,
         };
         Some(f(&mut guard))
@@ -9886,10 +9886,7 @@ impl MemoryView {
     #[must_use]
     pub fn vma_source(&self, addr: u64) -> Option<Arc<dyn PageSource>> {
         let data = self.data.upgrade()?;
-        let _serialization = self
-            .serialization
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _serialization = self.serialization.lock();
         let (vma, source) = data
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -9899,10 +9896,7 @@ impl MemoryView {
     /// Runs `f` on the space, if it still lives, under its locks.
     fn with_data<T>(&self, f: impl FnOnce(&AddressSpaceData) -> T) -> Option<T> {
         let data = self.data.upgrade()?;
-        let _serialization = self
-            .serialization
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _serialization = self.serialization.lock();
         let data = data.lock().unwrap_or_else(PoisonError::into_inner);
         Some(f(&data))
     }
@@ -10189,10 +10183,7 @@ impl MemoryView {
     /// lives.
     fn with_data_mut<T>(&self, f: impl FnOnce(&mut AddressSpaceData) -> T) -> Option<T> {
         let data = self.data.upgrade()?;
-        let _serialization = self
-            .serialization
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _serialization = self.serialization.lock();
         let mut data = data.lock().unwrap_or_else(PoisonError::into_inner);
         data.code.bump_epoch();
         data.code.layout.fetch_add(1, Ordering::Release);
@@ -10369,37 +10360,15 @@ pub struct CodeSnapshot {
     pub bytes: Vec<u8>,
 }
 
-/// Locks `mutex`, which guards each memory access of a space's threads
-/// and is held only for that access. On macOS, where a contended
-/// `pthread_mutex` sleeps in the kernel at once, it first tries again a few
-/// times, pausing twice as long after each try so as not to fight the
-/// holder for the lock's cache line: the threads of a multithreaded guest
-/// (Go's compiler, for one) took it millions of times, and sleeping and
-/// waking for each cost more than the emulation. Elsewhere `Mutex` spins
-/// by itself before it sleeps.
-fn lock_spinning<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    #[cfg(target_vendor = "apple")]
-    for round in 0..TRIES {
-        match mutex.try_lock() {
-            Ok(guard) => return guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                for _ in 0..1u32 << round {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-    }
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks a space's data, which nobody waits for: once the space is set up,
+/// it is only locked with the serialization lock held.
+fn lock_data(data: &Mutex<AddressSpaceData>) -> MutexGuard<'_, AddressSpaceData> {
+    data.lock().unwrap_or_else(PoisonError::into_inner)
 }
-/// How many times [`lock_spinning`] tries before it sleeps: 1023 pauses in
-/// all, a few microseconds.
-#[cfg(target_vendor = "apple")]
-const TRIES: u32 = 10;
 
 struct AddressSpaceGuard<'a> {
     data: MutexGuard<'a, AddressSpaceData>,
-    _serialization: MutexGuard<'a, ()>,
+    _serialization: SpaceGuard<'a>,
 }
 impl std::ops::Deref for AddressSpaceGuard<'_> {
     type Target = AddressSpaceData;
@@ -10464,7 +10433,7 @@ impl AddressSpace {
     pub fn new() -> Self {
         Self::with_data(AddressSpaceData::new(), Arc::default())
     }
-    fn with_data(data: AddressSpaceData, serialization: Arc<Mutex<()>>) -> Self {
+    fn with_data(data: AddressSpaceData, serialization: Arc<SpaceMutex>) -> Self {
         Self {
             out_of_memory: Arc::clone(&data.out_of_memory),
             code: Arc::clone(&data.code),
@@ -10475,9 +10444,9 @@ impl AddressSpace {
         }
     }
     fn locked(&self) -> AddressSpaceGuard<'_> {
-        let serialization = lock_spinning(&self.serialization);
+        let serialization = self.serialization.lock();
         AddressSpaceGuard {
-            data: lock_spinning(&self.data),
+            data: lock_data(&self.data),
             _serialization: serialization,
         }
     }
@@ -10555,7 +10524,11 @@ impl AddressSpace {
             .membarrier
             .store(self.membarrier.load(Ordering::SeqCst), Ordering::SeqCst);
         // ldt_dup_context copies the parent's LDT.
-        lock_spinning(&child.ldt).clone_from(&lock_spinning(&self.ldt));
+        child
+            .ldt()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&self.ldt.lock().unwrap_or_else(PoisonError::into_inner));
         Ok(child)
     }
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.

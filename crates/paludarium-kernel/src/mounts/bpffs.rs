@@ -118,18 +118,7 @@ impl Bpffs {
                     .position(|(option, ..)| option.as_bytes() == key)
                     .unwrap_or(0);
                 let (_, names, prefix, _) = DELEGATES[which];
-                let mut mask = 0u64;
-                for part in string()?.split(|&b| b == b':') {
-                    if part == b"any" {
-                        mask |= !0;
-                    } else if let Some(value) = named(names, prefix, part) {
-                        // `1ULL << val`, whose count x86-64 takes modulo 64.
-                        mask |= 1u64.wrapping_shl(value);
-                    } else {
-                        // `kstrtou64(p, 0, &msk)`, which replaces the mask.
-                        mask = kstrto::ull(part, 0)?;
-                    }
-                }
+                let mask = delegated(names, prefix, string()?)?;
                 if mask != 0 && !creds.capable(CAP_SYS_ADMIN) {
                     return Err(Errno::EPERM.into());
                 }
@@ -253,6 +242,20 @@ fn shown(uid: u32, gid: u32, mode: u32, delegates: &[u64; 4]) -> String {
         }
     }
     out
+}
+
+/// The mask a delegation option's value gives: names, `any` and numbers,
+/// joined by `:`, each adding its bits (in Linux 7.0 a number replaced what
+/// came before it, which master's 4151f3558d6e stopped).
+fn delegated(names: &[(&str, u32)], prefix: &str, value: &[u8]) -> Result<u64, Errno> {
+    value.split(|&b| b == b':').try_fold(0, |mask, part| {
+        let bits = match named(names, prefix, part) {
+            _ if part == b"any" => !0,
+            Some(bit) => 1u64.wrapping_shl(bit),
+            None => kstrto::ull(part, 0)?,
+        };
+        Ok(mask | bits)
+    })
 }
 
 /// `name` without `prefix`, which it starts with in any case
@@ -493,6 +496,22 @@ mod tests {
         assert_eq!(named(COMMANDS, "BPF_", b"map_type_array"), None);
         // An alias names its value too, after the name it follows.
         assert_eq!(named(COMMANDS, "BPF_", b"prog_run"), Some(10));
+    }
+
+    /// Linux master's 4151f3558d6e, which the CI machines' Linux 7.0 has
+    /// not: there a number replaces the mask, so `bpf.c` has no such row.
+    #[test]
+    fn a_number_adds_to_the_names_before_it() {
+        let mask = |value: &[u8]| delegated(COMMANDS, "BPF_", value);
+        assert_eq!(mask(b"prog_load:0x1"), Ok(0x21));
+        assert_eq!(mask(b"0x1:prog_load"), Ok(0x21));
+        assert_eq!(mask(b"0x1:2:prog_load"), Ok(0x23));
+        assert_eq!(mask(b"any:1"), Ok(!0));
+        assert_eq!(mask(b"prog_load:0"), Ok(0x20));
+        // What is neither a name nor a number fails wherever it is.
+        assert_eq!(mask(b"prog_load:nothing"), Err(Errno::EINVAL));
+        assert_eq!(mask(b"prog_load:"), Err(Errno::EINVAL));
+        assert_eq!(mask(b"prog_load:0x10000000000000000"), Err(Errno::ERANGE));
     }
 
     #[test]

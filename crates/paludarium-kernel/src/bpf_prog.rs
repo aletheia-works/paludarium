@@ -180,16 +180,6 @@ fn perfmon(kind: u32) -> bool {
     )
 }
 
-/// What a descriptor that must be a BPF object is, for one that is not:
-/// `EBADF` for no descriptor, `EINVAL` for another file
-/// (`bpf_token_get_from_fd`, `btf_get_by_fd`).
-fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
-    match c.files.descriptor(u64::from(fd)) {
-        Ok(_) => Errno::EINVAL,
-        Err(e) => e,
-    }
-}
-
 /// `copy_from_bpfptr` of the instructions: `EFAULT` unless every byte can
 /// be read. Read a page at a time, as the count may be large.
 fn instructions(c: &Context<'_>, at: u64, count: u32) -> Result<Vec<Insn>, Errno> {
@@ -238,71 +228,20 @@ fn gpl_compatible(license: &[u8]) -> bool {
     .contains(&license)
 }
 
-/// `BPF_PROG_LOAD`, in the order of Linux's `bpf_prog_load`. What the
-/// verifier says goes to `log`, which the caller has found to make sense
-/// before anything here is looked at, as in master.
+/// `BPF_PROG_LOAD`: what is wrong with the attributes and what the loader
+/// may not do, then the program and its license as they are read, then what
+/// the emulator has no programs for. What the verifier says goes to `log`,
+/// which the caller has found to make sense before anything here is looked
+/// at, as in master.
 pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, Errno> {
     let kind = half(attr, 0);
     let insn_cnt = half(attr, 4);
-    let insns_at = word(attr, 8);
-    let license_at = word(attr, 16);
     let prog_flags = half(attr, 44);
-    let prog_ifindex = half(attr, 64);
-    let expected_attach_type = half(attr, 68);
-    let attach_btf_id = half(attr, 108);
-    let attach_prog_fd = half(attr, 112);
-    let token_fd = half(attr, 144);
-
-    crate::bpf::check_attr(attr, LAST_FIELD_END)?;
-    if prog_flags & !flag::KNOWN != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // A token would grant what it allows in place of the capabilities;
-    // the emulator has none, so any descriptor here is not one.
-    if prog_flags & flag::TOKEN_FD != 0 {
-        return Err(not_an_object(c, token_fd));
-    }
-    let bpf_cap = capable(c, CAP_BPF);
-    // x86-64 has efficient unaligned access, so BPF_F_ANY_ALIGNMENT needs
-    // no capability.
-    if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_cap {
-        return Err(Errno::EPERM);
-    }
-    let limit = if bpf_cap {
-        COMPLEXITY_LIMIT_INSNS
-    } else {
-        MAX_INSNS
-    };
-    if insn_cnt == 0 || insn_cnt > limit {
-        return Err(E2BIG);
-    }
-    if kind != kind::SOCKET_FILTER && kind != kind::CGROUP_SKB && !bpf_cap {
-        return Err(Errno::EPERM);
-    }
-    if net_admin(kind) && !capable(c, CAP_NET_ADMIN) {
-        return Err(Errno::EPERM);
-    }
-    if perfmon(kind) && !capable(c, CAP_PERFMON) {
-        return Err(Errno::EPERM);
-    }
-    // An attach_prog_fd that is no program is taken as a BTF object's
-    // descriptor, and the emulator has none (EINVAL either way); an
-    // attach_btf_id, or one of master's multi-function attach types, needs
-    // BTF, and a type that is not a tracing one may have neither
-    // (bpf_prog_load_check_attach).
-    if attach_prog_fd != 0 || attach_btf_id != 0 || TRACING_MULTI.contains(&expected_attach_type) {
-        return Err(Errno::EINVAL);
-    }
-    let insns = instructions(c, insns_at, insn_cnt)?;
-    let gpl = gpl_compatible(&license(c, license_at)?);
-    // bpf_prog_dev_bound_init: only XDP and TC programs are bound to a
-    // device.
-    if prog_ifindex != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // find_prog_type: only a socket filter has ops here. A type Linux does
-    // not know is EINVAL at the same check.
-    if kind != kind::SOCKET_FILTER {
+    may_load(c, attr)?;
+    let insns = instructions(c, word(attr, 8), insn_cnt)?;
+    let gpl = gpl_compatible(&license(c, word(attr, 16))?);
+    // Socket filters alone are loaded here, and none is bound to a device.
+    if half(attr, 64) != 0 || kind != kind::SOCKET_FILTER {
         return Err(Errno::EINVAL);
     }
     let name = crate::bpf::name(&attr[48..64])?;
@@ -343,6 +282,47 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         ids: Arc::clone(&c.processes.bpf_progs),
     })?;
     new_fd(c, program)
+}
+
+/// The first reason not to look at the program at all.
+fn may_load(c: &Context<'_>, attr: &[u8]) -> Result<(), Errno> {
+    let kind = half(attr, 0);
+    let insn_cnt = half(attr, 4);
+    let prog_flags = half(attr, 44);
+    let trusted = capable(c, CAP_BPF);
+    let for_anyone = c.processes.sysctls.unprivileged_bpf_disabled() == 0;
+    let most = if trusted {
+        COMPLEXITY_LIMIT_INSNS
+    } else {
+        MAX_INSNS
+    };
+    let unprivileged = matches!(kind, kind::SOCKET_FILTER | kind::CGROUP_SKB);
+    let attached = [
+        // What it would attach to: a program, or else BTF, of which there
+        // is none here.
+        half(attr, 112) != 0,
+        half(attr, 108) != 0,
+        TRACING_MULTI.contains(&half(attr, 68)),
+    ];
+    crate::bpf::first(&[
+        (
+            crate::bpf::check_attr(attr, LAST_FIELD_END).is_err(),
+            Errno::EINVAL,
+        ),
+        (prog_flags & !flag::KNOWN != 0, Errno::EINVAL),
+        // A token would grant what it allows in place of the capabilities,
+        // and there are none here.
+        (
+            prog_flags & flag::TOKEN_FD != 0,
+            crate::bpf::not_an_object(c, half(attr, 144)),
+        ),
+        (!trusted && !for_anyone, Errno::EPERM),
+        (!(1..=most).contains(&insn_cnt), E2BIG),
+        (!trusted && !unprivileged, Errno::EPERM),
+        (net_admin(kind) && !capable(c, CAP_NET_ADMIN), Errno::EPERM),
+        (perfmon(kind) && !capable(c, CAP_PERFMON), Errno::EPERM),
+        (attached.contains(&true), Errno::EINVAL),
+    ])
 }
 
 /// `bpf_prog_new_fd`: a descriptor of `program`, read and write,
@@ -503,7 +483,7 @@ fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
         );
     }
     if func_info_cnt != 0 || line_info_cnt != 0 || core_relo_cnt != 0 {
-        return refuse(not_an_object(c, prog_btf_fd), "");
+        return refuse(crate::bpf::not_an_object(c, prog_btf_fd), "");
     }
     Ok(())
 }

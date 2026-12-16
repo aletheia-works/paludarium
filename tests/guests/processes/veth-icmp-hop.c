@@ -962,8 +962,10 @@ static int unreachable_rows(void) {
    address six at once, then one a second (icmp_ratelimit, 1000 ms by
    default; inet_peer_xrlim_allow), as va counts the errors it takes in
    (/proc/net/dev). With icmp_ratelimit 0 the namespace's credits alone
-   hold them back (icmp_msgs_burst, 50, each error taking up to two), which
-   these errors stay under; with icmp_ratemask 0 nothing does. Each end
+   hold them back (icmp_msgs_burst, each error taking up to two), which
+   these errors stay under whether it is 7.0's 50 or Linux master's 10000;
+   the defaults of it and of icmp_msgs_per_sec, which differ so, are left to
+   the unit tests; with icmp_ratemask 0 nothing does. Each end
    knows the other's link address and IPv6 is off, so that nothing else
    comes in. */
 static void closed_port(int s, int count, const char *label) {
@@ -995,8 +997,6 @@ static int limit_rows(void) {
     int far_events = route_socket(1);
     int far_ns = open("/proc/self/ns/net", O_RDONLY);
     sysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
-    show("/proc/sys/net/ipv4/icmp_msgs_burst");
-    show("/proc/sys/net/ipv4/icmp_msgs_per_sec");
     show("/proc/sys/net/ipv4/icmp_ratelimit");
     show("/proc/sys/net/ipv4/icmp_ratemask");
     show("/proc/sys/net/ipv6/icmp/ratelimit");

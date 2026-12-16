@@ -1,16 +1,15 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "support/files.rs"]
-mod support;
+use paludarium_harness::bounded::{LIMIT, bounded, in_child};
 use paludarium_harness::{compare, run_emulated, run_native, workspace_root};
 /// Builds the files guests into `out` once for the whole test binary. A
 /// second build while another test runs a guest would rewrite a running
 /// program (`ETXTBSY`, "Text file busy"), or leave it missing or not yet
 /// executable for another, so every test goes through this. A child that
-/// [`support::bounded`] starts has none of its own: its parent built them, and
+/// [`bounded`] starts has none of its own: its parent built them, and
 /// other cases run them beside it.
 fn build(out: &std::path::Path) {
-    if std::env::var_os("PALUDARIUM_FILES_CHILD").is_some() {
+    if in_child() {
         return;
     }
     static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -36,7 +35,7 @@ fn case(name_arg: &'static str, id: usize) {
     let out = workspace_root().join("target/guests/files");
     let name = name_arg;
     build(&out);
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         let name = format!("files-{id}");
         let path = out.join(&name);
         let native = run_native(&path, &name, &[]).unwrap();
@@ -180,7 +179,7 @@ fn host_signed_mtime_stat_fstat() {
     let name = "host_signed_mtime_stat_fstat";
     let out = workspace_root().join("target/guests/files");
     build(&out);
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         let root =
             std::env::temp_dir().join(format!("paludarium-files-mtime-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();

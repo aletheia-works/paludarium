@@ -97,6 +97,9 @@ jobs:
       - name: Install pinned browser driver
         if: matrix.environment == 'chromium' || matrix.environment == 'firefox' || matrix.environment == 'webkit'
         run: npm ci --prefix spikes/wasm-threads
+      - name: Drop the apt source the browsers do not need
+        if: matrix.environment == 'chromium' || matrix.environment == 'firefox' || matrix.environment == 'webkit'
+        uses: ./.github/actions/drop-microsoft-apt-source
       - name: Install Playwright browser
         if: matrix.environment == 'chromium' || matrix.environment == 'firefox' || matrix.environment == 'webkit'
         uses: aletheia-works/.github/actions/install-playwright@7909fa16779b51ed8ddd86d5077f11b7ce7901bd # v1.5.1

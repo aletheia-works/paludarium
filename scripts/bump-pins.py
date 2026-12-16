@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Move a pin to its latest release: the nightly Rust, rust-version, or a guest.
+"""Move a pin to its latest release: the nightly Rust, rust-version, the kernel or a guest.
 
     bump-pins.py toolchain --body body.md      # rust-toolchain.toml, source-lock.json
     bump-pins.py rust-version --body body.md   # Cargo.toml: the latest stable Rust
+    bump-pins.py kernel --body body.md         # ci/latest-kernel/kernel.json: the newest tag
     bump-pins.py aube --body body.md           # source-lock.json, evidence.py, the feature pages
     bump-pins.py ripgrep --body body.md        # the same for ripgrep
     bump-pins.py coreutils --body body.md      # the same for uutils coreutils
@@ -25,6 +26,7 @@ import os
 import re
 import sys
 import tomllib
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -35,6 +37,9 @@ SOURCE_LOCK = "tests/guests/programs/source-lock.json"
 FEATURE_PAGES = ("docs/guide/features.md", "docs/ja/guide/features.md")
 EVIDENCE = "tests/guests/programs/evidence.py"
 DIST = "https://static.rust-lang.org/dist"
+KERNEL = "ci/latest-kernel/kernel.json"
+REPORTED = "crates/paludarium-types/src/lib.rs"
+MAINLINE = "https://kernel.ubuntu.com/mainline"
 # The guests built from a fixed release: their GitHub repositories.
 GUESTS = {
     "aube": "aubepkg/aube",
@@ -172,6 +177,86 @@ def bump_rust_version(get=fetch):
         ]
     )
     return f"chore(toolchain): raise rust-version to {new}, the latest stable Rust", body
+
+
+def kernel_tag(tag):
+    """A tag of Linus's tree as a sort key: v7.4-rc7 < v7.4 < v7.5-rc1. A stable
+    release (v7.3.9) is not one."""
+    match = re.fullmatch(r"v(\d+)\.(\d+)(?:-rc(\d+))?", tag)
+    if not match:
+        return None
+    major, minor, rc = match.groups()
+    return int(major), int(minor), int(rc) if rc else 1000
+
+
+def kernel_debs(tag, get):
+    """The release and packages of Ubuntu's amd64 build of a tag, or None
+    while there is none."""
+    base = f"{MAINLINE}/{tag}/amd64"
+    try:
+        sums = get(f"{base}/CHECKSUMS").decode()
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    debs, releases = [], set()
+    for package in ("linux-image-unsigned", "linux-modules"):
+        found = re.findall(
+            rf"^([0-9a-f]{{64}})  ({package}-([\w.]+-[\w.]+-generic)_[\w.+~-]+_amd64\.deb)$",
+            sums,
+            re.M,
+        )
+        if len(found) != 1:
+            return None
+        sha256, name, release = found[0]
+        releases.add(release)
+        debs.append({"url": f"{base}/{name}", "sha256": sha256})
+    return (releases.pop(), debs) if len(releases) == 1 else None
+
+
+def bump_kernel(get=fetch):
+    pinned = json.loads((ROOT / KERNEL).read_text())["tag"]
+    listed = set(re.findall(r'href="(v[^"/]+)/"', get(f"{MAINLINE}/").decode()))
+    newer = [tag for tag in listed if (kernel_tag(tag) or (0,)) > kernel_tag(pinned)]
+    # A tag whose build failed or is not there yet is left for a later week.
+    for tag in sorted(newer, key=kernel_tag, reverse=True):
+        build = kernel_debs(tag, get)
+        if build:
+            break
+    else:
+        return None
+    release, debs = build
+    version = re.compile(r"^linux_version!\((\d+), (\d+), \d+\);$", re.M)
+    reported = version.findall((ROOT / REPORTED).read_text(encoding="utf-8"))
+    if len(reported) != 1:
+        raise ValueError(f"{REPORTED}: no single linux_version! line")
+    major, minor = reported[0]
+    drift = []
+    if kernel_tag(tag)[:2] != (int(major), int(minor)):
+        drift = [
+            "",
+            f"The emulator still reports Linux {major}.{minor}. Raise it in a pull request of its",
+            'own, by the steps in "The kernel version a program sees" in docs/design/decisions.md.',
+        ]
+    pin = {"tag": tag, "release": release, "debs": debs}
+    (ROOT / KERNEL).write_text(json.dumps(pin, indent=2) + "\n")
+    body = "\n".join(
+        [
+            f"Moves the kernel of the nightly differential tests from {pinned} to {tag},",
+            "the newest tag of Linux that Ubuntu's mainline builds have.",
+            "",
+            f"- Changes: https://github.com/torvalds/linux/compare/{pinned}...{tag}",
+            f"- Build: {MAINLINE}/{tag}/",
+            *(f"- `{deb['url'].rsplit('/', 1)[1]}`: SHA-256 `{deb['sha256']}`" for deb in debs),
+            "",
+            "The `Latest kernel` check runs the differential tests on it. ci-ok does not need",
+            "that check, so this pull request does not merge itself: read its result first.",
+            "Add each new difference to ci/latest-kernel/known-differences.txt with its reason,",
+            "take out each case that no longer differs, and hand the new ones on to be fixed.",
+            *drift,
+        ]
+    )
+    return f"chore(ci): bump the latest kernel to {tag}", body
 
 
 def edit_line(path, marker, old, new):
@@ -561,6 +646,56 @@ def self_test():
         else:
             raise AssertionError("dropped from lists that differ")
 
+        # The kernel: the newest tag with a build, past a failed one; never a stable release.
+        (ROOT / KERNEL).parent.mkdir(parents=True)
+        (ROOT / KERNEL).write_text('{"tag": "v7.4-rc7"}\n')
+        (ROOT / REPORTED).parent.mkdir(parents=True, exist_ok=True)
+        (ROOT / REPORTED).write_text("linux_version!(7, 4, 0);\n")
+
+        def mainline(*tags, built=()):
+            def get(url):
+                if url == f"{MAINLINE}/":
+                    return "".join(f'<a href="{tag}/">' for tag in tags).encode()
+                tag = url.split("/")[-3]
+                if tag not in built:
+                    raise urllib.error.HTTPError(url, 404, "", None, None)
+                names = ("image-unsigned", "modules", "headers")
+                return "".join(
+                    f"{i:040x}  linux-{n}-7.5.0-1-generic_7.5.0-1.2_amd64.deb\n"
+                    f"{i:064x}  linux-{n}-7.5.0-1-generic_7.5.0-1.2_amd64.deb\n"
+                    for i, n in enumerate(names)
+                ).encode()
+
+            return get
+
+        if bump_kernel(mainline("v7.3", "v7.3.9", "v7.4-rc7", "v7.4.1", "daily")) is not None:
+            raise AssertionError("bumped to no newer tag")
+        if bump_kernel(mainline("v7.4-rc7", "v7.4")) is not None:
+            raise AssertionError("bumped to a tag without a build")
+        title, body = bump_kernel(
+            mainline("v7.4-rc7", "v7.4-rc10", "v7.4", "v7.5-rc1", built=("v7.4-rc10", "v7.4"))
+        )
+        base = f"{MAINLINE}/v7.4/amd64"
+        if title != "chore(ci): bump the latest kernel to v7.4" or json.loads(
+            (ROOT / KERNEL).read_text()
+        ) != {
+            "tag": "v7.4",
+            "release": "7.5.0-1-generic",
+            "debs": [
+                {
+                    "url": f"{base}/linux-{n}-7.5.0-1-generic_7.5.0-1.2_amd64.deb",
+                    "sha256": f"{i:064x}",
+                }
+                for i, n in enumerate(("image-unsigned", "modules"))
+            ],
+        }:
+            raise AssertionError(f"wrong kernel: {title}")
+        if "still reports" in body:
+            raise AssertionError("said that 7.4 is not the version of v7.4")
+        _, body = bump_kernel(mainline("v7.5-rc1", built=("v7.5-rc1",)))
+        if "still reports Linux 7.4." not in body:
+            raise AssertionError("did not say that v7.5-rc1 is past the reported version")
+
         # A value that is not there exactly once stops the bump.
         try:
             replace_once("a a", "a", "b", "x")
@@ -573,7 +708,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("pin", nargs="?", choices=("toolchain", "rust-version", *GUESTS))
+    parser.add_argument("pin", nargs="?", choices=("toolchain", "rust-version", "kernel", *GUESTS))
     parser.add_argument("--body", type=Path, help="where to write the pull request body")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -586,6 +721,8 @@ def main():
         result = bump_toolchain()
     elif args.pin == "rust-version":
         result = bump_rust_version()
+    elif args.pin == "kernel":
+        result = bump_kernel()
     else:
         result = bump_guest(args.pin)
     if result is None:

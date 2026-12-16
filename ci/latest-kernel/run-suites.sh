@@ -6,6 +6,8 @@ cd "$(cat /vm/workspace)" || exit 1
 root="$PWD"
 export CARGO_MANIFEST_DIR="$root/crates/paludarium-harness" CARGO=/usr/local/bin/cargo
 export PALUDARIUM_PERF_SAMPLE_RATE_WRITES=1
+# The cases marked `latest` must match here (tests/diff_processes.rs).
+export PALUDARIUM_LATEST_KERNEL=1
 uname -a
 grep -m1 'model name' /proc/cpuinfo
 say() { echo "$(date +%T) $*" | tee /dev/console; }

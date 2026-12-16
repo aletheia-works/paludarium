@@ -1218,10 +1218,9 @@ fn socket_pair(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         }
     }
 }
-/// [`socket_pair`]'s sockets: AF_UNIX's as
-/// `unix_create` takes its protocol (0 or `PF_UNIX`) and type (`SOCK_RAW` a
-/// datagram socket), another family's made as `socket` makes them and then
-/// refused.
+/// [`socket_pair`]'s sockets: AF_UNIX's as `unix_create` takes its protocol
+/// (0 or `PF_UNIX`) and type (`SOCK_RAW` a datagram socket), another
+/// family's made as `socket` makes them and then refused.
 fn pair_ends(c: &Context<'_>, a: [u64; 6], kind: u32) -> Result<[Arc<dyn FileHandle>; 2], Errno> {
     match a[0] {
         1 => {

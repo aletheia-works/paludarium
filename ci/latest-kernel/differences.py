@@ -6,9 +6,11 @@
 The results are what run-suites.sh left: for each suite, logs/<suite>.cases and
 logs/<suite>.log. It fails for a case that fails and is not listed, for a listed
 case that passes, is ignored or does not exist, for a suite that did not end and
-when the virtual machine did not start them.
+when the virtual machine did not start them. It also says, without failing, when
+the kernel's version is not the one the emulator reports.
 """
 
+import json
 import re
 import sys
 import tempfile
@@ -18,6 +20,22 @@ RESULT = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out",
     re.M,
 )
+
+REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
+
+
+def drift(tag, source):
+    """What to say when the emulator does not report the tag's version, or None."""
+    reported = re.findall(r"^linux_version!\((\d+), (\d+), \d+\);$", source, re.M)
+    if len(reported) != 1:
+        raise ValueError("no single linux_version! line to read the reported version from")
+    tagged = re.match(r"v(\d+)\.(\d+)", tag).groups()
+    if reported[0] == tagged:
+        return None
+    return (
+        f"The emulator reports Linux {'.'.join(reported[0])}, and this kernel is {tag}: see"
+        ' "The kernel version a program sees" in docs/design/decisions.md.'
+    )
 
 
 def known(text):
@@ -120,6 +138,11 @@ def self_test():
     with tempfile.TemporaryDirectory() as empty:
         if load(Path(empty)) != {}:
             raise AssertionError("no results must give no suites")
+    source = "linux_version!(7, 4, 0);\n"
+    for tag, same in (("v7.4-rc7", True), ("v7.4", True), ("v7.5-rc1", False), ("v8.4", False)):
+        if (drift(tag, source) is None) != same:
+            raise AssertionError(f"wrong drift: {tag}")
+    drift("v7.4", REPORTED.read_text(encoding="utf-8"))
     known((Path(__file__).parent / "known-differences.txt").read_text(encoding="utf-8"))
     print("differences ready")
 
@@ -149,8 +172,16 @@ def main():
     wanted = {line.split()[0] for line in (results / "logs/tests.list").read_text().splitlines()}
     problems, ran, failures = judge(suites, listed)
     problems += [f"{suite}: it did not start" for suite in sorted(wanted - set(suites))]
+    if not (results / "finished").exists():
+        problems.insert(
+            0, "the virtual machine stopped, at its time limit or by itself, before every suite ran"
+        )
     kernel = (results / "kernel").read_text().strip()
     print(f"Linux {kernel}: {ran} cases ran, {failures} differ, {len(listed)} are listed.\n")
+    tag = json.loads((Path(__file__).parent / "kernel.json").read_text())["tag"]
+    notice = drift(tag, REPORTED.read_text(encoding="utf-8"))
+    if notice:
+        print(f"{notice}\n")
     if problems:
         print(f"{len(problems)} problems:\n")
         print("\n".join(f"- {problem}" for problem in problems))

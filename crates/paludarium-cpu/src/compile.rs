@@ -15,12 +15,12 @@
 use std::sync::Arc;
 
 use paludarium_mmu::AddressSpace;
-use paludarium_types::ExitReason;
+use paludarium_types::{ExitReason, PAGE_SIZE};
 
 pub use crate::exec::{Address, Alu, Bit, Count, Fast, REP_CHUNK, Shift, Source, Unary};
 use crate::{
-    CpuState, DecodeCache, MAX_COMPILED, MAX_COMPILED_AT, NOT_COMPILED, decode_block,
-    execute_decoded, fetch_for_state,
+    Code, CpuState, DecodeCache, MAX_BLOCK, MAX_COMPILED, MAX_COMPILED_AT, NOT_COMPILED,
+    decode_block, ends_block, execute_decoded, fetch_and_decode, fetch_for_state,
 };
 
 /// An instruction offered to a [`Compiler`]: its address, the address of
@@ -59,7 +59,11 @@ pub trait CompiledBlock: Send + Sync {
 
 /// Makes [`CompiledBlock`]s.
 pub trait Compiler: Send + Sync {
-    /// How many times a block is entered before it is compiled.
+    /// How many times a block is entered before it is compiled. With 1, the
+    /// first entry compiles the instruction the block starts with, all that
+    /// is decoded of it by then, and the second the whole block: the tests
+    /// then run both what each instruction does alone and what it does after
+    /// others of its block.
     fn threshold(&self) -> u16;
 
     /// The host code of `forms`, the first instructions of a block, which
@@ -72,7 +76,12 @@ impl DecodeCache {
     /// The compiled code of the block in `slot`, compiling it with
     /// `compiler` when it has been entered often enough: on its second
     /// entry if a block at its address was compiled before (`Slot::hot`).
-    fn compiled(&mut self, slot: usize, compiler: &dyn Compiler) -> Option<Arc<dyn CompiledBlock>> {
+    fn compiled(
+        &mut self,
+        slot: usize,
+        compiler: &dyn Compiler,
+        decode_on: impl FnOnce(&mut Code, usize),
+    ) -> Option<Arc<dyn CompiledBlock>> {
         let s = &mut self.slots[slot];
         match s.compiled {
             NOT_COMPILED => return None,
@@ -83,7 +92,41 @@ impl DecodeCache {
         if s.runs < compiler.threshold() && !(s.hot && s.runs >= 2) {
             return None;
         }
+        if compiler.threshold() == 1 {
+            let whole = s.runs > 1 && self.grow_whole(slot, decode_on);
+            let compiled = self.compile(slot, compiler);
+            let s = &mut self.slots[slot];
+            if !whole && s.compiled != NOT_COMPILED {
+                // The next entry compiles the block again, whole.
+                s.compiled = 0;
+            }
+            return compiled;
+        }
         self.compile(slot, compiler)
+    }
+
+    /// Makes the block in `slot` as long as it can be, with the instructions
+    /// after its last that `decode_on` appends to it, until it has the length
+    /// given. False when there is no room for a block of the greatest length
+    /// now: the block's instructions then stay where they are.
+    #[cold]
+    #[inline(never)]
+    fn grow_whole(&mut self, slot: usize, decode_on: impl FnOnce(&mut Code, usize)) -> bool {
+        let range = self.slots[slot].range();
+        let start = self.code.len();
+        if start + MAX_BLOCK > self.slots.len() {
+            return false;
+        }
+        for i in range {
+            let instruction = self.code.instructions[i];
+            self.code.push(instruction);
+        }
+        decode_on(&mut self.code, start + MAX_BLOCK);
+        debug_assert!(self.code.len() <= start + MAX_BLOCK);
+        let s = &mut self.slots[slot];
+        s.start = u32::try_from(start).unwrap_or(u32::MAX);
+        s.len = u8::try_from(self.code.len() - start).unwrap_or(u8::MAX);
+        true
     }
 
     #[cold]
@@ -127,6 +170,29 @@ impl DecodeCache {
     }
 }
 
+/// Appends to `code` the instructions that follow its last in memory, up to
+/// the end of its block and until it holds `most`. It stays in the page of that instruction, which was
+/// fetched from already, so that it touches nothing the guest could notice.
+fn decode_ahead(state: &mut CpuState, mem: &AddressSpace, code: &mut Code, most: usize) {
+    let rip = state.rip;
+    while let Some(last) = code.instructions.last()
+        && !ends_block(last)
+        && code.len() < most
+    {
+        let next = last.next_rip();
+        // An instruction has at most 15 bytes.
+        if last.rip.0 / PAGE_SIZE != (next.0 + 14) / PAGE_SIZE {
+            break;
+        }
+        state.rip = next;
+        match fetch_and_decode(state, mem) {
+            Ok(instruction) => code.push(instruction),
+            Err(_) => break,
+        }
+    }
+    state.rip = rip;
+}
+
 /// [`crate::run_cached`], running the blocks that `compiler` compiles.
 pub fn run_compiled(
     state: &mut CpuState,
@@ -145,7 +211,9 @@ pub fn run_compiled(
         };
         let (mut i, mut end) = (block.start, block.end);
         if state.repeat_continuation.is_none()
-            && let Some(compiled) = cache.compiled(cache.slot(rip), compiler)
+            && let Some(compiled) = cache.compiled(cache.slot(rip), compiler, |code, most| {
+                decode_ahead(state, mem, code, most);
+            })
             && left >= compiled.len() as u64
         {
             let ran = compiled.run(state, mem, generation);

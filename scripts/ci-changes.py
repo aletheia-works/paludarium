@@ -71,8 +71,14 @@ DYNAMIC_SOURCES = frozenset(
         "crates/paludarium-host/src/terminal_tests.rs",
         # workspace_root() and the guest build only the differential tests use.
         "crates/paludarium-harness/src/lib.rs",
+        # Only the file its own child wrote in the same run, under target/:
+        # nothing of the repository.
+        "crates/paludarium-harness/src/bounded.rs",
         # The guest sources CORE_INSTRUCTIONS names, under tests/guests.
         "crates/paludarium-harness/src/coverage.rs",
+        # The text beside each, which it writes when blessed and include_str! names.
+        "crates/paludarium-kernel/src/bpf_tests/batches.rs",
+        "crates/paludarium-kernel/src/bpf_tests/making.rs",
     }
 )
 # The jobs the quick stage waits for.

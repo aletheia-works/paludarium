@@ -69,7 +69,7 @@ jobs:
           body="These nightly checks failed: $failed. $RUN_URL"
           case "$failed" in
             *latest-kernel*)
-              body+=$'\n\n'"latest-kernel: the summary at that link names the cases that differ from \`ci/latest-kernel/known-differences.txt\`, or says that a suite did not start or end."
+              body+=$'\n\n'"latest-kernel: the summary at that link names the cases that differ from \`ci/latest-kernel/known-differences.txt\`, or says that a suite or the virtual machine stopped early."
               ;;
           esac
           if [ -z "$NUMBERS" ]; then

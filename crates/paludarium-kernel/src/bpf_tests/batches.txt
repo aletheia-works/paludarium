@@ -1,0 +1,1616 @@
+array update, 0: 0, count 0
+array update, 1: 0, count 1, holds 0=100 1=101 2=102 3=203
+array update, 3: 0, count 3, holds 0=200 1=201 2=102 3=203
+array update, 4: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, 5: E2BIG, count 4, holds 0=200 1=201 2=202 3=203
+array update, 6: E2BIG, count 4, holds 0=200 1=201 2=202 3=203
+array update, no keys: EFAULT, count 0
+array update, no values: EFAULT, count 0
+array update, half a keys: EFAULT, count 0
+array update, half a values: EFAULT, count 0
+array update, two keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, two values: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, two and a half keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, two and a half values: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, one key, two values: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+array update, two keys, one value: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+array update, one key and one value: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+array update, 0 bytes of out_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, from 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, one from 1: 0, count 1, holds 0=100 1=101 2=102 3=203
+array update, 0 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, 2 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, none from what cannot be read: 0, count 0
+array update, count sealed: EFAULT, count 4
+array update, none, count sealed: 0, count 0
+array update, count sealed, no keys, no in_batch: EFAULT, count 4
+array update, element flags 0x1: EINVAL, count 4
+array update, none, element flags 0x1: EINVAL, count 0
+array update, element flags 0x2: EINVAL, count 4
+array update, none, element flags 0x2: EINVAL, count 0
+array update, element flags 0x3: EINVAL, count 4
+array update, none, element flags 0x3: EINVAL, count 0
+array update, element flags 0x4: EINVAL, count 4
+array update, none, element flags 0x4: EINVAL, count 0
+array update, element flags 0x8: EINVAL, count 4
+array update, none, element flags 0x8: EINVAL, count 0
+array update, element flags 0x10: EINVAL, count 4
+array update, none, element flags 0x10: EINVAL, count 0
+array update, element flags 0x100000000: EINVAL, count 4
+array update, none, element flags 0x100000000: EINVAL, count 0
+array update, element flags 0x8000000000000000: EINVAL, count 4
+array update, none, element flags 0x8000000000000000: EINVAL, count 0
+array update, flags: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, none, flags: 0, count 0
+array update, flags, count sealed: EFAULT, count 4
+array update, a key of none at 2: E2BIG, count 2, holds 0=100 1=201 2=102 3=203
+array update, an absent key at 2, no third value: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+array update, 4 read-only, flags 0: EPERM, count 4
+array update, 0 read-only, flags 0: EPERM, count 0
+array update, 4 read-only, flags 1: EPERM, count 4
+array update, 4 write-only, flags 0: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, 0 write-only, flags 0: 0, count 0
+array update, 4 write-only, flags 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+array update, 4 frozen, flags 0: EPERM, count 4
+array update, 0 frozen, flags 0: EPERM, count 0
+array update, 4 frozen, flags 1: EPERM, count 4
+array delete, 0: ENOTSUPP, count 0
+array delete, 1: ENOTSUPP, count 1
+array delete, 3: ENOTSUPP, count 3
+array delete, 4: ENOTSUPP, count 4
+array delete, 5: ENOTSUPP, count 5
+array delete, 6: ENOTSUPP, count 6
+array delete, no keys: ENOTSUPP, count 4
+array delete, half a keys: ENOTSUPP, count 4
+array delete, two keys: ENOTSUPP, count 4
+array delete, two and a half keys: ENOTSUPP, count 4
+array delete, one key, two values: ENOTSUPP, count 4
+array delete, two keys, one value: ENOTSUPP, count 4
+array delete, one key and one value: ENOTSUPP, count 4
+array delete, 0 bytes of out_batch: ENOTSUPP, count 4
+array delete, 0 bytes of out_batch, two keys: ENOTSUPP, count 4
+array delete, from 1: ENOTSUPP, count 4
+array delete, one from 1: ENOTSUPP, count 1
+array delete, 0 bytes of in_batch: ENOTSUPP, count 4
+array delete, 2 bytes of in_batch: ENOTSUPP, count 4
+array delete, none from what cannot be read: ENOTSUPP, count 0
+array delete, count sealed: ENOTSUPP, count 4
+array delete, none, count sealed: ENOTSUPP, count 0
+array delete, count sealed, no keys, no in_batch: ENOTSUPP, count 4
+array delete, element flags 0x1: ENOTSUPP, count 4
+array delete, none, element flags 0x1: ENOTSUPP, count 0
+array delete, element flags 0x2: ENOTSUPP, count 4
+array delete, none, element flags 0x2: ENOTSUPP, count 0
+array delete, element flags 0x3: ENOTSUPP, count 4
+array delete, none, element flags 0x3: ENOTSUPP, count 0
+array delete, element flags 0x4: ENOTSUPP, count 4
+array delete, none, element flags 0x4: ENOTSUPP, count 0
+array delete, element flags 0x8: ENOTSUPP, count 4
+array delete, none, element flags 0x8: ENOTSUPP, count 0
+array delete, element flags 0x10: ENOTSUPP, count 4
+array delete, none, element flags 0x10: ENOTSUPP, count 0
+array delete, element flags 0x100000000: ENOTSUPP, count 4
+array delete, none, element flags 0x100000000: ENOTSUPP, count 0
+array delete, element flags 0x8000000000000000: ENOTSUPP, count 4
+array delete, none, element flags 0x8000000000000000: ENOTSUPP, count 0
+array delete, flags: ENOTSUPP, count 4
+array delete, none, flags: ENOTSUPP, count 0
+array delete, flags, count sealed: ENOTSUPP, count 4
+array delete, a key of none at 2: ENOTSUPP, count 4
+array delete, an absent key at 2, no third value: ENOTSUPP, count 4
+array delete, 4 read-only, flags 0: EPERM, count 4
+array delete, 0 read-only, flags 0: EPERM, count 0
+array delete, 4 read-only, flags 1: EPERM, count 4
+array delete, 4 write-only, flags 0: ENOTSUPP, count 4
+array delete, 0 write-only, flags 0: ENOTSUPP, count 0
+array delete, 4 write-only, flags 1: ENOTSUPP, count 4
+array delete, 4 frozen, flags 0: EPERM, count 4
+array delete, 0 frozen, flags 0: EPERM, count 0
+array delete, 4 frozen, flags 1: EPERM, count 4
+array lookup, 0: 0, count 0
+array lookup, 1: 0, count 1, out 0, keys 0, values 100
+array lookup, 3: 0, count 3, out 2, keys 0 1 2, values 100 101 102
+array lookup, 4: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 5: ENOENT, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 6: ENOENT, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, no keys: EFAULT, count 0
+array lookup, no values: EFAULT, count 0, keys 0
+array lookup, half a keys: EFAULT, count 0, keys [0000]
+array lookup, half a values: EFAULT, count 0, keys 0, values [64000000]
+array lookup, two keys: EFAULT, count 0, keys 0 1, values 100 101
+array lookup, two values: EFAULT, count 0, keys 0 1 2, values 100 101
+array lookup, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 100 101
+array lookup, two and a half values: EFAULT, count 0, keys 0 1 2, values 100 101 [66000000]
+array lookup, one key, two values: EFAULT, count 0, keys 0, values 100
+array lookup, two keys, one value: EFAULT, count 0, keys 0 1, values 100
+array lookup, one key and one value: EFAULT, count 0, keys 0, values 100
+array lookup, 0 bytes of out_batch: EFAULT, count 4, keys 0 1 2 3, values 100 101 102 103
+array lookup, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+array lookup, 2 bytes of out_batch: EFAULT, count 4, out [0300], keys 0 1 2 3, values 100 101 102 103
+array lookup, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+array lookup, 4 bytes of out_batch: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+array lookup, from 0: ENOENT, count 3, out 3, keys 1 2 3, values 101 102 103
+array lookup, one from 0: 0, count 1, out 1, keys 1, values 101
+array lookup, from 1: ENOENT, count 2, out 3, keys 2 3, values 102 103
+array lookup, one from 1: 0, count 1, out 2, keys 2, values 102
+array lookup, from 2: ENOENT, count 1, out 3, keys 3, values 103
+array lookup, one from 2: 0, count 1, out 3, keys 3, values 103
+array lookup, from 3: ENOENT, count 0
+array lookup, one from 3: ENOENT, count 0
+array lookup, from 4: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, one from 4: 0, count 1, out 0, keys 0, values 100
+array lookup, from 5: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, one from 5: 0, count 1, out 0, keys 0, values 100
+array lookup, from 7: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, one from 7: 0, count 1, out 0, keys 0, values 100
+array lookup, from 8: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, one from 8: 0, count 1, out 0, keys 0, values 100
+array lookup, from 99: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, one from 99: 0, count 1, out 0, keys 0, values 100
+array lookup, 0 bytes of in_batch: EFAULT, count 0
+array lookup, 2 bytes of in_batch: EFAULT, count 0
+array lookup, none from what cannot be read: 0, count 0
+array lookup, count sealed: EFAULT, count 4
+array lookup, none, count sealed: 0, count 0
+array lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+array lookup, element flags 0x1: EINVAL, count 4
+array lookup, none, element flags 0x1: EINVAL, count 0
+array lookup, element flags 0x2: EINVAL, count 4
+array lookup, none, element flags 0x2: EINVAL, count 0
+array lookup, element flags 0x3: EINVAL, count 4
+array lookup, none, element flags 0x3: EINVAL, count 0
+array lookup, element flags 0x4: EINVAL, count 4
+array lookup, none, element flags 0x4: EINVAL, count 0
+array lookup, element flags 0x8: EINVAL, count 4
+array lookup, none, element flags 0x8: EINVAL, count 0
+array lookup, element flags 0x10: EINVAL, count 4
+array lookup, none, element flags 0x10: EINVAL, count 0
+array lookup, element flags 0x100000000: EINVAL, count 4
+array lookup, none, element flags 0x100000000: EINVAL, count 0
+array lookup, element flags 0x8000000000000000: EINVAL, count 4
+array lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+array lookup, flags: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, none, flags: 0, count 0
+array lookup, flags, count sealed: EFAULT, count 4
+array lookup, 4 read-only, flags 0: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 0 read-only, flags 0: 0, count 0
+array lookup, 4 read-only, flags 1: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 4 write-only, flags 0: EPERM, count 4
+array lookup, 0 write-only, flags 0: EPERM, count 0
+array lookup, 4 write-only, flags 1: EPERM, count 4
+array lookup, 4 frozen, flags 0: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup, 0 frozen, flags 0: 0, count 0
+array lookup, 4 frozen, flags 1: 0, count 4, out 3, keys 0 1 2 3, values 100 101 102 103
+array lookup and delete, 0: ENOTSUPP, count 0
+array lookup and delete, 1: ENOTSUPP, count 1
+array lookup and delete, 3: ENOTSUPP, count 3
+array lookup and delete, 4: ENOTSUPP, count 4
+array lookup and delete, 5: ENOTSUPP, count 5
+array lookup and delete, 6: ENOTSUPP, count 6
+array lookup and delete, no keys: ENOTSUPP, count 4
+array lookup and delete, no values: ENOTSUPP, count 4
+array lookup and delete, half a keys: ENOTSUPP, count 4
+array lookup and delete, half a values: ENOTSUPP, count 4
+array lookup and delete, two keys: ENOTSUPP, count 4
+array lookup and delete, two values: ENOTSUPP, count 4
+array lookup and delete, two and a half keys: ENOTSUPP, count 4
+array lookup and delete, two and a half values: ENOTSUPP, count 4
+array lookup and delete, one key, two values: ENOTSUPP, count 4
+array lookup and delete, two keys, one value: ENOTSUPP, count 4
+array lookup and delete, one key and one value: ENOTSUPP, count 4
+array lookup and delete, 0 bytes of out_batch: ENOTSUPP, count 4
+array lookup and delete, 0 bytes of out_batch, two keys: ENOTSUPP, count 4
+array lookup and delete, 2 bytes of out_batch: ENOTSUPP, count 4
+array lookup and delete, 2 bytes of out_batch, two keys: ENOTSUPP, count 4
+array lookup and delete, 4 bytes of out_batch: ENOTSUPP, count 4
+array lookup and delete, 4 bytes of out_batch, two keys: ENOTSUPP, count 4
+array lookup and delete, from 0: ENOTSUPP, count 4
+array lookup and delete, one from 0: ENOTSUPP, count 1
+array lookup and delete, from 1: ENOTSUPP, count 4
+array lookup and delete, one from 1: ENOTSUPP, count 1
+array lookup and delete, from 2: ENOTSUPP, count 4
+array lookup and delete, one from 2: ENOTSUPP, count 1
+array lookup and delete, from 3: ENOTSUPP, count 4
+array lookup and delete, one from 3: ENOTSUPP, count 1
+array lookup and delete, from 4: ENOTSUPP, count 4
+array lookup and delete, one from 4: ENOTSUPP, count 1
+array lookup and delete, from 5: ENOTSUPP, count 4
+array lookup and delete, one from 5: ENOTSUPP, count 1
+array lookup and delete, from 7: ENOTSUPP, count 4
+array lookup and delete, one from 7: ENOTSUPP, count 1
+array lookup and delete, from 8: ENOTSUPP, count 4
+array lookup and delete, one from 8: ENOTSUPP, count 1
+array lookup and delete, from 99: ENOTSUPP, count 4
+array lookup and delete, one from 99: ENOTSUPP, count 1
+array lookup and delete, 0 bytes of in_batch: ENOTSUPP, count 4
+array lookup and delete, 2 bytes of in_batch: ENOTSUPP, count 4
+array lookup and delete, none from what cannot be read: ENOTSUPP, count 0
+array lookup and delete, count sealed: ENOTSUPP, count 4
+array lookup and delete, none, count sealed: ENOTSUPP, count 0
+array lookup and delete, count sealed, no keys, no in_batch: ENOTSUPP, count 4
+array lookup and delete, element flags 0x1: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x1: ENOTSUPP, count 0
+array lookup and delete, element flags 0x2: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x2: ENOTSUPP, count 0
+array lookup and delete, element flags 0x3: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x3: ENOTSUPP, count 0
+array lookup and delete, element flags 0x4: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x4: ENOTSUPP, count 0
+array lookup and delete, element flags 0x8: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x8: ENOTSUPP, count 0
+array lookup and delete, element flags 0x10: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x10: ENOTSUPP, count 0
+array lookup and delete, element flags 0x100000000: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x100000000: ENOTSUPP, count 0
+array lookup and delete, element flags 0x8000000000000000: ENOTSUPP, count 4
+array lookup and delete, none, element flags 0x8000000000000000: ENOTSUPP, count 0
+array lookup and delete, flags: ENOTSUPP, count 4
+array lookup and delete, none, flags: ENOTSUPP, count 0
+array lookup and delete, flags, count sealed: ENOTSUPP, count 4
+array lookup and delete, 4 read-only, flags 0: EPERM, count 4
+array lookup and delete, 0 read-only, flags 0: EPERM, count 0
+array lookup and delete, 4 read-only, flags 1: EPERM, count 4
+array lookup and delete, 4 write-only, flags 0: EPERM, count 4
+array lookup and delete, 0 write-only, flags 0: EPERM, count 0
+array lookup and delete, 4 write-only, flags 1: EPERM, count 4
+array lookup and delete, 4 frozen, flags 0: EPERM, count 4
+array lookup and delete, 0 frozen, flags 0: EPERM, count 0
+array lookup and delete, 4 frozen, flags 1: EPERM, count 4
+hash update, 0: 0, count 0
+hash update, 1: 0, count 1, holds 0=100 1=101 2=102 3=203
+hash update, 3: 0, count 3, holds 0=200 1=201 2=102 3=203
+hash update, 4: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, 5: 0, count 5, holds 0=200 1=201 2=202 3=203 5=205
+hash update, 6: E2BIG, count 5, holds 0=200 1=201 2=202 3=203 5=205
+hash update, no keys: EFAULT, count 0
+hash update, no values: EFAULT, count 0
+hash update, half a keys: EFAULT, count 0
+hash update, half a values: EFAULT, count 0
+hash update, two keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, two values: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, two and a half keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, two and a half values: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, one key, two values: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+hash update, two keys, one value: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+hash update, one key and one value: EFAULT, count 1, holds 0=100 1=101 2=102 3=203
+hash update, 0 bytes of out_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, from 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, one from 1: 0, count 1, holds 0=100 1=101 2=102 3=203
+hash update, 0 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, 2 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, none from what cannot be read: 0, count 0
+hash update, count sealed: EFAULT, count 4
+hash update, none, count sealed: 0, count 0
+hash update, count sealed, no keys, no in_batch: EFAULT, count 4
+hash update, element flags 0x1: EINVAL, count 4
+hash update, none, element flags 0x1: EINVAL, count 0
+hash update, element flags 0x2: EINVAL, count 4
+hash update, none, element flags 0x2: EINVAL, count 0
+hash update, element flags 0x3: EINVAL, count 4
+hash update, none, element flags 0x3: EINVAL, count 0
+hash update, element flags 0x4: EINVAL, count 4
+hash update, none, element flags 0x4: EINVAL, count 0
+hash update, element flags 0x8: EINVAL, count 4
+hash update, none, element flags 0x8: EINVAL, count 0
+hash update, element flags 0x10: EINVAL, count 4
+hash update, none, element flags 0x10: EINVAL, count 0
+hash update, element flags 0x100000000: EINVAL, count 4
+hash update, none, element flags 0x100000000: EINVAL, count 0
+hash update, element flags 0x8000000000000000: EINVAL, count 4
+hash update, none, element flags 0x8000000000000000: EINVAL, count 0
+hash update, flags: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, none, flags: 0, count 0
+hash update, flags, count sealed: EFAULT, count 4
+hash update, a key of none at 2: 0, count 4, holds 0=100 1=201 2=202 3=203 9=200
+hash update, an absent key at 2, no third value: EFAULT, count 2, holds 0=100 1=201 2=102 3=203
+hash update, 4 read-only, flags 0: EPERM, count 4
+hash update, 0 read-only, flags 0: EPERM, count 0
+hash update, 4 read-only, flags 1: EPERM, count 4
+hash update, 4 write-only, flags 0: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, 0 write-only, flags 0: 0, count 0
+hash update, 4 write-only, flags 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+hash update, 4 frozen, flags 0: EPERM, count 4
+hash update, 0 frozen, flags 0: EPERM, count 0
+hash update, 4 frozen, flags 1: EPERM, count 4
+hash delete, 0: 0, count 0
+hash delete, 1: 0, count 1, holds 0=100 1=101 2=102
+hash delete, 3: 0, count 3, holds 2=102
+hash delete, 4: 0, count 4, holds
+hash delete, 5: ENOENT, count 4, holds
+hash delete, 6: ENOENT, count 4, holds
+hash delete, no keys: EFAULT, count 0
+hash delete, half a keys: EFAULT, count 0
+hash delete, two keys: EFAULT, count 2, holds 0=100 2=102
+hash delete, two and a half keys: EFAULT, count 2, holds 0=100 2=102
+hash delete, one key, two values: EFAULT, count 1, holds 0=100 1=101 2=102
+hash delete, two keys, one value: EFAULT, count 2, holds 0=100 2=102
+hash delete, one key and one value: EFAULT, count 1, holds 0=100 1=101 2=102
+hash delete, 0 bytes of out_batch: 0, count 4, holds
+hash delete, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=100 2=102
+hash delete, from 1: 0, count 4, holds
+hash delete, one from 1: 0, count 1, holds 0=100 1=101 2=102
+hash delete, 0 bytes of in_batch: 0, count 4, holds
+hash delete, 2 bytes of in_batch: 0, count 4, holds
+hash delete, none from what cannot be read: 0, count 0
+hash delete, count sealed: EFAULT, count 4
+hash delete, none, count sealed: 0, count 0
+hash delete, count sealed, no keys, no in_batch: EFAULT, count 4
+hash delete, element flags 0x1: EINVAL, count 4
+hash delete, none, element flags 0x1: EINVAL, count 0
+hash delete, element flags 0x2: EINVAL, count 4
+hash delete, none, element flags 0x2: EINVAL, count 0
+hash delete, element flags 0x3: EINVAL, count 4
+hash delete, none, element flags 0x3: EINVAL, count 0
+hash delete, element flags 0x4: EINVAL, count 4
+hash delete, none, element flags 0x4: EINVAL, count 0
+hash delete, element flags 0x8: EINVAL, count 4
+hash delete, none, element flags 0x8: EINVAL, count 0
+hash delete, element flags 0x10: EINVAL, count 4
+hash delete, none, element flags 0x10: EINVAL, count 0
+hash delete, element flags 0x100000000: EINVAL, count 4
+hash delete, none, element flags 0x100000000: EINVAL, count 0
+hash delete, element flags 0x8000000000000000: EINVAL, count 4
+hash delete, none, element flags 0x8000000000000000: EINVAL, count 0
+hash delete, flags: 0, count 4, holds
+hash delete, none, flags: 0, count 0
+hash delete, flags, count sealed: EFAULT, count 4
+hash delete, a key of none at 2: ENOENT, count 2, holds 0=100 2=102
+hash delete, an absent key at 2, no third value: ENOENT, count 2, holds 0=100 2=102
+hash delete, 4 read-only, flags 0: EPERM, count 4
+hash delete, 0 read-only, flags 0: EPERM, count 0
+hash delete, 4 read-only, flags 1: EPERM, count 4
+hash delete, 4 write-only, flags 0: 0, count 4, holds
+hash delete, 0 write-only, flags 0: 0, count 0
+hash delete, 4 write-only, flags 1: 0, count 4, holds
+hash delete, 4 frozen, flags 0: EPERM, count 4
+hash delete, 0 frozen, flags 0: EPERM, count 0
+hash delete, 4 frozen, flags 1: EPERM, count 4
+hash lookup, 0: 0, count 0
+hash lookup, 1: 0, count 1, out 1, keys 0, values 100
+hash lookup, 3: 0, count 3, out 3, keys 0 1 2, values 100 101 102
+hash lookup, 4: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 5: ENOENT, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 6: ENOENT, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, no keys: EFAULT, count 0
+hash lookup, no values: EFAULT, count 0, keys 0
+hash lookup, half a keys: EFAULT, count 0, keys [0000]
+hash lookup, half a values: EFAULT, count 0, keys 0, values [64000000]
+hash lookup, two keys: EFAULT, count 0, keys 0 1, values 100 101
+hash lookup, two values: EFAULT, count 0, keys 0 1 2, values 100 101
+hash lookup, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 100 101
+hash lookup, two and a half values: EFAULT, count 0, keys 0 1 2, values 100 101 [66000000]
+hash lookup, one key, two values: EFAULT, count 0, keys 0, values 100
+hash lookup, two keys, one value: EFAULT, count 0, keys 0 1, values 100
+hash lookup, one key and one value: EFAULT, count 0, keys 0, values 100
+hash lookup, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+hash lookup, 2 bytes of out_batch: EFAULT, count 0, out [0400], keys 0 1 2 3, values 100 101 102 103
+hash lookup, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+hash lookup, 4 bytes of out_batch: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+hash lookup, from 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, one from 0: 0, count 1, out 1, keys 0, values 100
+hash lookup, from 1: ENOENT, count 3, out 4, keys 1 2 3, values 101 102 103
+hash lookup, one from 1: 0, count 1, out 2, keys 1, values 101
+hash lookup, from 2: ENOENT, count 2, out 4, keys 2 3, values 102 103
+hash lookup, one from 2: 0, count 1, out 3, keys 2, values 102
+hash lookup, from 3: ENOENT, count 1, out 4, keys 3, values 103
+hash lookup, one from 3: 0, count 1, out 4, keys 3, values 103
+hash lookup, from 4: ENOENT, count 0, out 4
+hash lookup, one from 4: ENOENT, count 0, out 4
+hash lookup, from 5: ENOENT, count 0, out 5
+hash lookup, one from 5: ENOENT, count 0, out 5
+hash lookup, from 7: ENOENT, count 0, out 7
+hash lookup, one from 7: ENOENT, count 0, out 7
+hash lookup, from 8: ENOENT, count 0
+hash lookup, one from 8: ENOENT, count 0
+hash lookup, from 99: ENOENT, count 0
+hash lookup, one from 99: ENOENT, count 0
+hash lookup, 0 bytes of in_batch: EFAULT, count 0
+hash lookup, 2 bytes of in_batch: EFAULT, count 0
+hash lookup, none from what cannot be read: 0, count 0
+hash lookup, count sealed: EFAULT, count 4
+hash lookup, none, count sealed: 0, count 0
+hash lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+hash lookup, element flags 0x1: EINVAL, count 4
+hash lookup, none, element flags 0x1: EINVAL, count 0
+hash lookup, element flags 0x2: EINVAL, count 4
+hash lookup, none, element flags 0x2: EINVAL, count 0
+hash lookup, element flags 0x3: EINVAL, count 4
+hash lookup, none, element flags 0x3: EINVAL, count 0
+hash lookup, element flags 0x4: EINVAL, count 4
+hash lookup, none, element flags 0x4: EINVAL, count 0
+hash lookup, element flags 0x8: EINVAL, count 4
+hash lookup, none, element flags 0x8: EINVAL, count 0
+hash lookup, element flags 0x10: EINVAL, count 4
+hash lookup, none, element flags 0x10: EINVAL, count 0
+hash lookup, element flags 0x100000000: EINVAL, count 4
+hash lookup, none, element flags 0x100000000: EINVAL, count 0
+hash lookup, element flags 0x8000000000000000: EINVAL, count 4
+hash lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+hash lookup, flags: EINVAL, count 4
+hash lookup, none, flags: EINVAL, count 0
+hash lookup, flags, count sealed: EINVAL, count 4
+hash lookup, 4 read-only, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 0 read-only, flags 0: 0, count 0
+hash lookup, 4 read-only, flags 1: EINVAL, count 4
+hash lookup, 4 write-only, flags 0: EPERM, count 4
+hash lookup, 0 write-only, flags 0: EPERM, count 0
+hash lookup, 4 write-only, flags 1: EPERM, count 4
+hash lookup, 4 frozen, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+hash lookup, 0 frozen, flags 0: 0, count 0
+hash lookup, 4 frozen, flags 1: EINVAL, count 4
+hash lookup and delete, 0: 0, count 0
+hash lookup and delete, 1: 0, count 1, out 0, keys 0, values 100, holds 1=101 2=102 3=103
+hash lookup and delete, 3: 0, count 3, out 0, keys 0 1 2, values 100 101 102, holds 3=103
+hash lookup and delete, 4: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, 5: ENOENT, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, 6: ENOENT, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, no keys: EFAULT, count 0, holds
+hash lookup and delete, no values: EFAULT, count 0, keys 0, holds
+hash lookup and delete, half a keys: EFAULT, count 0, keys [0000], holds
+hash lookup and delete, half a values: EFAULT, count 0, keys 0, values [64000000], holds
+hash lookup and delete, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+hash lookup and delete, two values: EFAULT, count 0, keys 0 1 2, values 100 101, holds
+hash lookup and delete, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 100 101, holds
+hash lookup and delete, two and a half values: EFAULT, count 0, keys 0 1 2, values 100 101 [66000000], holds
+hash lookup and delete, one key, two values: EFAULT, count 0, keys 0, values 100, holds
+hash lookup and delete, two keys, one value: EFAULT, count 0, keys 0 1, values 100, holds
+hash lookup and delete, one key and one value: EFAULT, count 0, keys 0, values 100, holds
+hash lookup and delete, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+hash lookup and delete, 2 bytes of out_batch: EFAULT, count 0, out [0000], keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+hash lookup and delete, 4 bytes of out_batch: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+hash lookup and delete, from 0: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+hash lookup and delete, one from 0: 0, count 1, out 0, keys 0, values 100, holds 1=101 2=102 3=103
+hash lookup and delete, from 1: ENOENT, count 3, out 1, keys 1 2 3, values 101 102 103, holds 0=100
+hash lookup and delete, one from 1: 0, count 1, out 1, keys 1, values 101, holds 0=100 2=102 3=103
+hash lookup and delete, from 2: ENOENT, count 2, out 2, keys 2 3, values 102 103, holds 0=100 1=101
+hash lookup and delete, one from 2: 0, count 1, out 2, keys 2, values 102, holds 0=100 1=101 3=103
+hash lookup and delete, from 3: ENOENT, count 1, out 3, keys 3, values 103, holds 0=100 1=101 2=102
+hash lookup and delete, one from 3: 0, count 1, out 3, keys 3, values 103, holds 0=100 1=101 2=102
+hash lookup and delete, from 4: ENOENT, count 0, out 4
+hash lookup and delete, one from 4: ENOENT, count 0, out 4
+hash lookup and delete, from 5: ENOENT, count 0, out 5
+hash lookup and delete, one from 5: ENOENT, count 0, out 5
+hash lookup and delete, from 7: ENOENT, count 0, out 7
+hash lookup and delete, one from 7: ENOENT, count 0, out 7
+hash lookup and delete, from 8: ENOENT, count 0
+hash lookup and delete, one from 8: ENOENT, count 0
+hash lookup and delete, from 99: ENOENT, count 0
+hash lookup and delete, one from 99: ENOENT, count 0
+hash lookup and delete, 0 bytes of in_batch: EFAULT, count 0
+hash lookup and delete, 2 bytes of in_batch: EFAULT, count 0
+hash lookup and delete, none from what cannot be read: 0, count 0
+hash lookup and delete, count sealed: EFAULT, count 4
+hash lookup and delete, none, count sealed: 0, count 0
+hash lookup and delete, count sealed, no keys, no in_batch: EFAULT, count 4
+hash lookup and delete, element flags 0x1: EINVAL, count 4
+hash lookup and delete, none, element flags 0x1: EINVAL, count 0
+hash lookup and delete, element flags 0x2: EINVAL, count 4
+hash lookup and delete, none, element flags 0x2: EINVAL, count 0
+hash lookup and delete, element flags 0x3: EINVAL, count 4
+hash lookup and delete, none, element flags 0x3: EINVAL, count 0
+hash lookup and delete, element flags 0x4: EINVAL, count 4
+hash lookup and delete, none, element flags 0x4: EINVAL, count 0
+hash lookup and delete, element flags 0x8: EINVAL, count 4
+hash lookup and delete, none, element flags 0x8: EINVAL, count 0
+hash lookup and delete, element flags 0x10: EINVAL, count 4
+hash lookup and delete, none, element flags 0x10: EINVAL, count 0
+hash lookup and delete, element flags 0x100000000: EINVAL, count 4
+hash lookup and delete, none, element flags 0x100000000: EINVAL, count 0
+hash lookup and delete, element flags 0x8000000000000000: EINVAL, count 4
+hash lookup and delete, none, element flags 0x8000000000000000: EINVAL, count 0
+hash lookup and delete, flags: EINVAL, count 4
+hash lookup and delete, none, flags: EINVAL, count 0
+hash lookup and delete, flags, count sealed: EINVAL, count 4
+hash lookup and delete, 4 read-only, flags 0: EPERM, count 4
+hash lookup and delete, 0 read-only, flags 0: EPERM, count 0
+hash lookup and delete, 4 read-only, flags 1: EPERM, count 4
+hash lookup and delete, 4 write-only, flags 0: EPERM, count 4
+hash lookup and delete, 0 write-only, flags 0: EPERM, count 0
+hash lookup and delete, 4 write-only, flags 1: EPERM, count 4
+hash lookup and delete, 4 frozen, flags 0: EPERM, count 4
+hash lookup and delete, 0 frozen, flags 0: EPERM, count 0
+hash lookup and delete, 4 frozen, flags 1: EPERM, count 4
+lru update, 0: 0, count 0
+lru update, 1: 0, count 1, holds 1=101 2=102 3=203
+lru update, 3: 0, count 3, holds 0=200 1=201 2=102 3=203
+lru update, 4: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, 5: 0, count 5, holds 0=200 1=201 2=202 5=205
+lru update, 6: 0, count 6, holds 0=200 1=201 2=202 5=205 6=206
+lru update, no keys: EFAULT, count 0
+lru update, no values: EFAULT, count 0
+lru update, half a keys: EFAULT, count 0
+lru update, half a values: EFAULT, count 0
+lru update, two keys: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, two values: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, two and a half keys: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, two and a half values: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, one key, two values: EFAULT, count 1, holds 1=101 2=102 3=203
+lru update, two keys, one value: EFAULT, count 1, holds 1=101 2=102 3=203
+lru update, one key and one value: EFAULT, count 1, holds 1=101 2=102 3=203
+lru update, 0 bytes of out_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, from 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, one from 1: 0, count 1, holds 1=101 2=102 3=203
+lru update, 0 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, 2 bytes of in_batch: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, none from what cannot be read: 0, count 0
+lru update, count sealed: EFAULT, count 4
+lru update, none, count sealed: 0, count 0
+lru update, count sealed, no keys, no in_batch: EFAULT, count 4
+lru update, element flags 0x1: EINVAL, count 4
+lru update, none, element flags 0x1: EINVAL, count 0
+lru update, element flags 0x2: EINVAL, count 4
+lru update, none, element flags 0x2: EINVAL, count 0
+lru update, element flags 0x3: EINVAL, count 4
+lru update, none, element flags 0x3: EINVAL, count 0
+lru update, element flags 0x4: EINVAL, count 4
+lru update, none, element flags 0x4: EINVAL, count 0
+lru update, element flags 0x8: EINVAL, count 4
+lru update, none, element flags 0x8: EINVAL, count 0
+lru update, element flags 0x10: EINVAL, count 4
+lru update, none, element flags 0x10: EINVAL, count 0
+lru update, element flags 0x100000000: EINVAL, count 4
+lru update, none, element flags 0x100000000: EINVAL, count 0
+lru update, element flags 0x8000000000000000: EINVAL, count 4
+lru update, none, element flags 0x8000000000000000: EINVAL, count 0
+lru update, flags: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, none, flags: 0, count 0
+lru update, flags, count sealed: EFAULT, count 4
+lru update, a key of none at 2: 0, count 4, holds 1=201 2=202 3=203 9=200
+lru update, an absent key at 2, no third value: EFAULT, count 2, holds 1=201 2=102 3=203
+lru update, 4 read-only, flags 0: EPERM, count 4
+lru update, 0 read-only, flags 0: EPERM, count 0
+lru update, 4 read-only, flags 1: EPERM, count 4
+lru update, 4 write-only, flags 0: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, 0 write-only, flags 0: 0, count 0
+lru update, 4 write-only, flags 1: 0, count 4, holds 0=200 1=201 2=202 3=203
+lru update, 4 frozen, flags 0: EPERM, count 4
+lru update, 0 frozen, flags 0: EPERM, count 0
+lru update, 4 frozen, flags 1: EPERM, count 4
+lru delete, 0: 0, count 0
+lru delete, 1: 0, count 1, holds 0=100 1=101 2=102
+lru delete, 3: 0, count 3, holds 2=102
+lru delete, 4: 0, count 4, holds
+lru delete, 5: ENOENT, count 4, holds
+lru delete, 6: ENOENT, count 4, holds
+lru delete, no keys: EFAULT, count 0
+lru delete, half a keys: EFAULT, count 0
+lru delete, two keys: EFAULT, count 2, holds 0=100 2=102
+lru delete, two and a half keys: EFAULT, count 2, holds 0=100 2=102
+lru delete, one key, two values: EFAULT, count 1, holds 0=100 1=101 2=102
+lru delete, two keys, one value: EFAULT, count 2, holds 0=100 2=102
+lru delete, one key and one value: EFAULT, count 1, holds 0=100 1=101 2=102
+lru delete, 0 bytes of out_batch: 0, count 4, holds
+lru delete, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=100 2=102
+lru delete, from 1: 0, count 4, holds
+lru delete, one from 1: 0, count 1, holds 0=100 1=101 2=102
+lru delete, 0 bytes of in_batch: 0, count 4, holds
+lru delete, 2 bytes of in_batch: 0, count 4, holds
+lru delete, none from what cannot be read: 0, count 0
+lru delete, count sealed: EFAULT, count 4
+lru delete, none, count sealed: 0, count 0
+lru delete, count sealed, no keys, no in_batch: EFAULT, count 4
+lru delete, element flags 0x1: EINVAL, count 4
+lru delete, none, element flags 0x1: EINVAL, count 0
+lru delete, element flags 0x2: EINVAL, count 4
+lru delete, none, element flags 0x2: EINVAL, count 0
+lru delete, element flags 0x3: EINVAL, count 4
+lru delete, none, element flags 0x3: EINVAL, count 0
+lru delete, element flags 0x4: EINVAL, count 4
+lru delete, none, element flags 0x4: EINVAL, count 0
+lru delete, element flags 0x8: EINVAL, count 4
+lru delete, none, element flags 0x8: EINVAL, count 0
+lru delete, element flags 0x10: EINVAL, count 4
+lru delete, none, element flags 0x10: EINVAL, count 0
+lru delete, element flags 0x100000000: EINVAL, count 4
+lru delete, none, element flags 0x100000000: EINVAL, count 0
+lru delete, element flags 0x8000000000000000: EINVAL, count 4
+lru delete, none, element flags 0x8000000000000000: EINVAL, count 0
+lru delete, flags: 0, count 4, holds
+lru delete, none, flags: 0, count 0
+lru delete, flags, count sealed: EFAULT, count 4
+lru delete, a key of none at 2: ENOENT, count 2, holds 0=100 2=102
+lru delete, an absent key at 2, no third value: ENOENT, count 2, holds 0=100 2=102
+lru delete, 4 read-only, flags 0: EPERM, count 4
+lru delete, 0 read-only, flags 0: EPERM, count 0
+lru delete, 4 read-only, flags 1: EPERM, count 4
+lru delete, 4 write-only, flags 0: 0, count 4, holds
+lru delete, 0 write-only, flags 0: 0, count 0
+lru delete, 4 write-only, flags 1: 0, count 4, holds
+lru delete, 4 frozen, flags 0: EPERM, count 4
+lru delete, 0 frozen, flags 0: EPERM, count 0
+lru delete, 4 frozen, flags 1: EPERM, count 4
+lru lookup, 0: 0, count 0
+lru lookup, 1: 0, count 1, out 1, keys 0, values 100
+lru lookup, 3: 0, count 3, out 3, keys 0 1 2, values 100 101 102
+lru lookup, 4: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 5: ENOENT, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 6: ENOENT, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, no keys: EFAULT, count 0
+lru lookup, no values: EFAULT, count 0, keys 0
+lru lookup, half a keys: EFAULT, count 0, keys [0000]
+lru lookup, half a values: EFAULT, count 0, keys 0, values [64000000]
+lru lookup, two keys: EFAULT, count 0, keys 0 1, values 100 101
+lru lookup, two values: EFAULT, count 0, keys 0 1 2, values 100 101
+lru lookup, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 100 101
+lru lookup, two and a half values: EFAULT, count 0, keys 0 1 2, values 100 101 [66000000]
+lru lookup, one key, two values: EFAULT, count 0, keys 0, values 100
+lru lookup, two keys, one value: EFAULT, count 0, keys 0 1, values 100
+lru lookup, one key and one value: EFAULT, count 0, keys 0, values 100
+lru lookup, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+lru lookup, 2 bytes of out_batch: EFAULT, count 0, out [0400], keys 0 1 2 3, values 100 101 102 103
+lru lookup, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+lru lookup, 4 bytes of out_batch: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101
+lru lookup, from 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, one from 0: 0, count 1, out 1, keys 0, values 100
+lru lookup, from 1: ENOENT, count 3, out 4, keys 1 2 3, values 101 102 103
+lru lookup, one from 1: 0, count 1, out 2, keys 1, values 101
+lru lookup, from 2: ENOENT, count 2, out 4, keys 2 3, values 102 103
+lru lookup, one from 2: 0, count 1, out 3, keys 2, values 102
+lru lookup, from 3: ENOENT, count 1, out 4, keys 3, values 103
+lru lookup, one from 3: 0, count 1, out 4, keys 3, values 103
+lru lookup, from 4: ENOENT, count 0, out 4
+lru lookup, one from 4: ENOENT, count 0, out 4
+lru lookup, from 5: ENOENT, count 0, out 5
+lru lookup, one from 5: ENOENT, count 0, out 5
+lru lookup, from 7: ENOENT, count 0, out 7
+lru lookup, one from 7: ENOENT, count 0, out 7
+lru lookup, from 8: ENOENT, count 0
+lru lookup, one from 8: ENOENT, count 0
+lru lookup, from 99: ENOENT, count 0
+lru lookup, one from 99: ENOENT, count 0
+lru lookup, 0 bytes of in_batch: EFAULT, count 0
+lru lookup, 2 bytes of in_batch: EFAULT, count 0
+lru lookup, none from what cannot be read: 0, count 0
+lru lookup, count sealed: EFAULT, count 4
+lru lookup, none, count sealed: 0, count 0
+lru lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+lru lookup, element flags 0x1: EINVAL, count 4
+lru lookup, none, element flags 0x1: EINVAL, count 0
+lru lookup, element flags 0x2: EINVAL, count 4
+lru lookup, none, element flags 0x2: EINVAL, count 0
+lru lookup, element flags 0x3: EINVAL, count 4
+lru lookup, none, element flags 0x3: EINVAL, count 0
+lru lookup, element flags 0x4: EINVAL, count 4
+lru lookup, none, element flags 0x4: EINVAL, count 0
+lru lookup, element flags 0x8: EINVAL, count 4
+lru lookup, none, element flags 0x8: EINVAL, count 0
+lru lookup, element flags 0x10: EINVAL, count 4
+lru lookup, none, element flags 0x10: EINVAL, count 0
+lru lookup, element flags 0x100000000: EINVAL, count 4
+lru lookup, none, element flags 0x100000000: EINVAL, count 0
+lru lookup, element flags 0x8000000000000000: EINVAL, count 4
+lru lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+lru lookup, flags: EINVAL, count 4
+lru lookup, none, flags: EINVAL, count 0
+lru lookup, flags, count sealed: EINVAL, count 4
+lru lookup, 4 read-only, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 0 read-only, flags 0: 0, count 0
+lru lookup, 4 read-only, flags 1: EINVAL, count 4
+lru lookup, 4 write-only, flags 0: EPERM, count 4
+lru lookup, 0 write-only, flags 0: EPERM, count 0
+lru lookup, 4 write-only, flags 1: EPERM, count 4
+lru lookup, 4 frozen, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 100 101 102 103
+lru lookup, 0 frozen, flags 0: 0, count 0
+lru lookup, 4 frozen, flags 1: EINVAL, count 4
+lru lookup and delete, 0: 0, count 0
+lru lookup and delete, 1: 0, count 1, out 0, keys 0, values 100, holds 1=101 2=102 3=103
+lru lookup and delete, 3: 0, count 3, out 0, keys 0 1 2, values 100 101 102, holds 3=103
+lru lookup and delete, 4: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, 5: ENOENT, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, 6: ENOENT, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, no keys: EFAULT, count 0, holds
+lru lookup and delete, no values: EFAULT, count 0, keys 0, holds
+lru lookup and delete, half a keys: EFAULT, count 0, keys [0000], holds
+lru lookup and delete, half a values: EFAULT, count 0, keys 0, values [64000000], holds
+lru lookup and delete, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+lru lookup and delete, two values: EFAULT, count 0, keys 0 1 2, values 100 101, holds
+lru lookup and delete, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 100 101, holds
+lru lookup and delete, two and a half values: EFAULT, count 0, keys 0 1 2, values 100 101 [66000000], holds
+lru lookup and delete, one key, two values: EFAULT, count 0, keys 0, values 100, holds
+lru lookup and delete, two keys, one value: EFAULT, count 0, keys 0 1, values 100, holds
+lru lookup and delete, one key and one value: EFAULT, count 0, keys 0, values 100, holds
+lru lookup and delete, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+lru lookup and delete, 2 bytes of out_batch: EFAULT, count 0, out [0000], keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+lru lookup and delete, 4 bytes of out_batch: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 100 101, holds
+lru lookup and delete, from 0: 0, count 4, out 0, keys 0 1 2 3, values 100 101 102 103, holds
+lru lookup and delete, one from 0: 0, count 1, out 0, keys 0, values 100, holds 1=101 2=102 3=103
+lru lookup and delete, from 1: ENOENT, count 3, out 1, keys 1 2 3, values 101 102 103, holds 0=100
+lru lookup and delete, one from 1: 0, count 1, out 1, keys 1, values 101, holds 0=100 2=102 3=103
+lru lookup and delete, from 2: ENOENT, count 2, out 2, keys 2 3, values 102 103, holds 0=100 1=101
+lru lookup and delete, one from 2: 0, count 1, out 2, keys 2, values 102, holds 0=100 1=101 3=103
+lru lookup and delete, from 3: ENOENT, count 1, out 3, keys 3, values 103, holds 0=100 1=101 2=102
+lru lookup and delete, one from 3: 0, count 1, out 3, keys 3, values 103, holds 0=100 1=101 2=102
+lru lookup and delete, from 4: ENOENT, count 0, out 4
+lru lookup and delete, one from 4: ENOENT, count 0, out 4
+lru lookup and delete, from 5: ENOENT, count 0, out 5
+lru lookup and delete, one from 5: ENOENT, count 0, out 5
+lru lookup and delete, from 7: ENOENT, count 0, out 7
+lru lookup and delete, one from 7: ENOENT, count 0, out 7
+lru lookup and delete, from 8: ENOENT, count 0
+lru lookup and delete, one from 8: ENOENT, count 0
+lru lookup and delete, from 99: ENOENT, count 0
+lru lookup and delete, one from 99: ENOENT, count 0
+lru lookup and delete, 0 bytes of in_batch: EFAULT, count 0
+lru lookup and delete, 2 bytes of in_batch: EFAULT, count 0
+lru lookup and delete, none from what cannot be read: 0, count 0
+lru lookup and delete, count sealed: EFAULT, count 4
+lru lookup and delete, none, count sealed: 0, count 0
+lru lookup and delete, count sealed, no keys, no in_batch: EFAULT, count 4
+lru lookup and delete, element flags 0x1: EINVAL, count 4
+lru lookup and delete, none, element flags 0x1: EINVAL, count 0
+lru lookup and delete, element flags 0x2: EINVAL, count 4
+lru lookup and delete, none, element flags 0x2: EINVAL, count 0
+lru lookup and delete, element flags 0x3: EINVAL, count 4
+lru lookup and delete, none, element flags 0x3: EINVAL, count 0
+lru lookup and delete, element flags 0x4: EINVAL, count 4
+lru lookup and delete, none, element flags 0x4: EINVAL, count 0
+lru lookup and delete, element flags 0x8: EINVAL, count 4
+lru lookup and delete, none, element flags 0x8: EINVAL, count 0
+lru lookup and delete, element flags 0x10: EINVAL, count 4
+lru lookup and delete, none, element flags 0x10: EINVAL, count 0
+lru lookup and delete, element flags 0x100000000: EINVAL, count 4
+lru lookup and delete, none, element flags 0x100000000: EINVAL, count 0
+lru lookup and delete, element flags 0x8000000000000000: EINVAL, count 4
+lru lookup and delete, none, element flags 0x8000000000000000: EINVAL, count 0
+lru lookup and delete, flags: EINVAL, count 4
+lru lookup and delete, none, flags: EINVAL, count 0
+lru lookup and delete, flags, count sealed: EINVAL, count 4
+lru lookup and delete, 4 read-only, flags 0: EPERM, count 4
+lru lookup and delete, 0 read-only, flags 0: EPERM, count 0
+lru lookup and delete, 4 read-only, flags 1: EPERM, count 4
+lru lookup and delete, 4 write-only, flags 0: EPERM, count 4
+lru lookup and delete, 0 write-only, flags 0: EPERM, count 0
+lru lookup and delete, 4 write-only, flags 1: EPERM, count 4
+lru lookup and delete, 4 frozen, flags 0: EPERM, count 4
+lru lookup and delete, 0 frozen, flags 0: EPERM, count 0
+lru lookup and delete, 4 frozen, flags 1: EPERM, count 4
+trie update, 0: 0, count 0
+trie update, 1: 0, count 1, holds /32.0=100 /32.1=101 /32.2=102 /32.3=203
+trie update, 3: 0, count 3, holds /32.0=200 /32.1=201 /32.2=102 /32.3=203
+trie update, 4: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, 5: 0, count 5, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203 /32.5=205
+trie update, 6: ENOSPC, count 5, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203 /32.5=205
+trie update, no keys: EFAULT, count 0
+trie update, no values: EFAULT, count 0
+trie update, half a keys: EFAULT, count 0
+trie update, half a values: EFAULT, count 0
+trie update, two keys: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, two values: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, two and a half keys: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, two and a half values: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, one key, two values: EFAULT, count 1, holds /32.0=100 /32.1=101 /32.2=102 /32.3=203
+trie update, two keys, one value: EFAULT, count 1, holds /32.0=100 /32.1=101 /32.2=102 /32.3=203
+trie update, one key and one value: EFAULT, count 1, holds /32.0=100 /32.1=101 /32.2=102 /32.3=203
+trie update, 0 bytes of out_batch: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, from 1: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, one from 1: 0, count 1, holds /32.0=100 /32.1=101 /32.2=102 /32.3=203
+trie update, 0 bytes of in_batch: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, 2 bytes of in_batch: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, none from what cannot be read: 0, count 0
+trie update, count sealed: EFAULT, count 4
+trie update, none, count sealed: 0, count 0
+trie update, count sealed, no keys, no in_batch: EFAULT, count 4
+trie update, element flags 0x1: EINVAL, count 4
+trie update, none, element flags 0x1: EINVAL, count 0
+trie update, element flags 0x2: EINVAL, count 4
+trie update, none, element flags 0x2: EINVAL, count 0
+trie update, element flags 0x3: EINVAL, count 4
+trie update, none, element flags 0x3: EINVAL, count 0
+trie update, element flags 0x4: EINVAL, count 4
+trie update, none, element flags 0x4: EINVAL, count 0
+trie update, element flags 0x8: EINVAL, count 4
+trie update, none, element flags 0x8: EINVAL, count 0
+trie update, element flags 0x10: EINVAL, count 4
+trie update, none, element flags 0x10: EINVAL, count 0
+trie update, element flags 0x100000000: EINVAL, count 4
+trie update, none, element flags 0x100000000: EINVAL, count 0
+trie update, element flags 0x8000000000000000: EINVAL, count 4
+trie update, none, element flags 0x8000000000000000: EINVAL, count 0
+trie update, flags: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, none, flags: 0, count 0
+trie update, flags, count sealed: EFAULT, count 4
+trie update, a key of none at 2: EINVAL, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, an absent key at 2, no third value: EFAULT, count 2, holds /32.0=100 /32.1=201 /32.2=102 /32.3=203
+trie update, 4 read-only, flags 0: EPERM, count 4
+trie update, 0 read-only, flags 0: EPERM, count 0
+trie update, 4 read-only, flags 1: EPERM, count 4
+trie update, 4 write-only, flags 0: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, 0 write-only, flags 0: 0, count 0
+trie update, 4 write-only, flags 1: 0, count 4, holds /32.0=200 /32.1=201 /32.2=202 /32.3=203
+trie update, 4 frozen, flags 0: EPERM, count 4
+trie update, 0 frozen, flags 0: EPERM, count 0
+trie update, 4 frozen, flags 1: EPERM, count 4
+trie delete, 0: 0, count 0
+trie delete, 1: 0, count 1, holds /32.0=100 /32.1=101 /32.2=102
+trie delete, 3: 0, count 3, holds /32.2=102
+trie delete, 4: 0, count 4, holds
+trie delete, 5: ENOENT, count 4, holds
+trie delete, 6: ENOENT, count 4, holds
+trie delete, no keys: EFAULT, count 0
+trie delete, half a keys: EFAULT, count 0
+trie delete, two keys: EFAULT, count 2, holds /32.0=100 /32.2=102
+trie delete, two and a half keys: EFAULT, count 2, holds /32.0=100 /32.2=102
+trie delete, one key, two values: EFAULT, count 1, holds /32.0=100 /32.1=101 /32.2=102
+trie delete, two keys, one value: EFAULT, count 2, holds /32.0=100 /32.2=102
+trie delete, one key and one value: EFAULT, count 1, holds /32.0=100 /32.1=101 /32.2=102
+trie delete, 0 bytes of out_batch: 0, count 4, holds
+trie delete, 0 bytes of out_batch, two keys: EFAULT, count 2, holds /32.0=100 /32.2=102
+trie delete, from 1: 0, count 4, holds
+trie delete, one from 1: 0, count 1, holds /32.0=100 /32.1=101 /32.2=102
+trie delete, 0 bytes of in_batch: 0, count 4, holds
+trie delete, 2 bytes of in_batch: 0, count 4, holds
+trie delete, none from what cannot be read: 0, count 0
+trie delete, count sealed: EFAULT, count 4
+trie delete, none, count sealed: 0, count 0
+trie delete, count sealed, no keys, no in_batch: EFAULT, count 4
+trie delete, element flags 0x1: EINVAL, count 4
+trie delete, none, element flags 0x1: EINVAL, count 0
+trie delete, element flags 0x2: EINVAL, count 4
+trie delete, none, element flags 0x2: EINVAL, count 0
+trie delete, element flags 0x3: EINVAL, count 4
+trie delete, none, element flags 0x3: EINVAL, count 0
+trie delete, element flags 0x4: EINVAL, count 4
+trie delete, none, element flags 0x4: EINVAL, count 0
+trie delete, element flags 0x8: EINVAL, count 4
+trie delete, none, element flags 0x8: EINVAL, count 0
+trie delete, element flags 0x10: EINVAL, count 4
+trie delete, none, element flags 0x10: EINVAL, count 0
+trie delete, element flags 0x100000000: EINVAL, count 4
+trie delete, none, element flags 0x100000000: EINVAL, count 0
+trie delete, element flags 0x8000000000000000: EINVAL, count 4
+trie delete, none, element flags 0x8000000000000000: EINVAL, count 0
+trie delete, flags: 0, count 4, holds
+trie delete, none, flags: 0, count 0
+trie delete, flags, count sealed: EFAULT, count 4
+trie delete, a key of none at 2: EINVAL, count 2, holds /32.0=100 /32.2=102
+trie delete, an absent key at 2, no third value: ENOENT, count 2, holds /32.0=100 /32.2=102
+trie delete, 4 read-only, flags 0: EPERM, count 4
+trie delete, 0 read-only, flags 0: EPERM, count 0
+trie delete, 4 read-only, flags 1: EPERM, count 4
+trie delete, 4 write-only, flags 0: 0, count 4, holds
+trie delete, 0 write-only, flags 0: 0, count 0
+trie delete, 4 write-only, flags 1: 0, count 4, holds
+trie delete, 4 frozen, flags 0: EPERM, count 4
+trie delete, 0 frozen, flags 0: EPERM, count 0
+trie delete, 4 frozen, flags 1: EPERM, count 4
+trie lookup, 0: 0, count 0
+trie lookup, 1: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, 3: 0, count 3, out /32.2, keys /32.0 /32.1 /32.2, values 100 101 102
+trie lookup, 4: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 5: ENOENT, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 6: ENOENT, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, no keys: EFAULT, count 0
+trie lookup, no values: EFAULT, count 0, keys /32.0
+trie lookup, half a keys: EFAULT, count 0, keys [20000000]
+trie lookup, half a values: EFAULT, count 0, keys /32.0, values [64000000]
+trie lookup, two keys: EFAULT, count 0, keys /32.0 /32.1, values 100 101
+trie lookup, two values: EFAULT, count 0, keys /32.0 /32.1 /32.2, values 100 101
+trie lookup, two and a half keys: EFAULT, count 0, keys /32.0 /32.1 [20000000], values 100 101
+trie lookup, two and a half values: EFAULT, count 0, keys /32.0 /32.1 /32.2, values 100 101 [66000000]
+trie lookup, one key, two values: EFAULT, count 0, keys /32.0, values 100
+trie lookup, two keys, one value: EFAULT, count 0, keys /32.0 /32.1, values 100
+trie lookup, one key and one value: EFAULT, count 0, keys /32.0, values 100
+trie lookup, 0 bytes of out_batch: EFAULT, count 4, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 0 bytes of out_batch, two keys: EFAULT, count 0, keys /32.0 /32.1, values 100 101
+trie lookup, 2 bytes of out_batch: EFAULT, count 4, out [2000], keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 2 bytes of out_batch, two keys: EFAULT, count 0, keys /32.0 /32.1, values 100 101
+trie lookup, 4 bytes of out_batch: EFAULT, count 4, out [20000000], keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 4 bytes of out_batch, two keys: EFAULT, count 0, keys /32.0 /32.1, values 100 101
+trie lookup, from 0: ENOENT, count 3, out /32.3, keys /32.1 /32.2 /32.3, values 101 102 103
+trie lookup, one from 0: 0, count 1, out /32.1, keys /32.1, values 101
+trie lookup, from 1: ENOENT, count 2, out /32.3, keys /32.2 /32.3, values 102 103
+trie lookup, one from 1: 0, count 1, out /32.2, keys /32.2, values 102
+trie lookup, from 2: ENOENT, count 1, out /32.3, keys /32.3, values 103
+trie lookup, one from 2: 0, count 1, out /32.3, keys /32.3, values 103
+trie lookup, from 3: ENOENT, count 0
+trie lookup, one from 3: ENOENT, count 0
+trie lookup, from 4: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, one from 4: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, from 5: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, one from 5: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, from 7: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, one from 7: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, from 8: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, one from 8: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, from 99: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, one from 99: 0, count 1, out /32.0, keys /32.0, values 100
+trie lookup, 0 bytes of in_batch: EFAULT, count 0
+trie lookup, 2 bytes of in_batch: EFAULT, count 0
+trie lookup, none from what cannot be read: 0, count 0
+trie lookup, count sealed: EFAULT, count 4
+trie lookup, none, count sealed: 0, count 0
+trie lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+trie lookup, element flags 0x1: EINVAL, count 4
+trie lookup, none, element flags 0x1: EINVAL, count 0
+trie lookup, element flags 0x2: EINVAL, count 4
+trie lookup, none, element flags 0x2: EINVAL, count 0
+trie lookup, element flags 0x3: EINVAL, count 4
+trie lookup, none, element flags 0x3: EINVAL, count 0
+trie lookup, element flags 0x4: EINVAL, count 4
+trie lookup, none, element flags 0x4: EINVAL, count 0
+trie lookup, element flags 0x8: EINVAL, count 4
+trie lookup, none, element flags 0x8: EINVAL, count 0
+trie lookup, element flags 0x10: EINVAL, count 4
+trie lookup, none, element flags 0x10: EINVAL, count 0
+trie lookup, element flags 0x100000000: EINVAL, count 4
+trie lookup, none, element flags 0x100000000: EINVAL, count 0
+trie lookup, element flags 0x8000000000000000: EINVAL, count 4
+trie lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+trie lookup, flags: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, none, flags: 0, count 0
+trie lookup, flags, count sealed: EFAULT, count 4
+trie lookup, 4 read-only, flags 0: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 0 read-only, flags 0: 0, count 0
+trie lookup, 4 read-only, flags 1: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 4 write-only, flags 0: EPERM, count 4
+trie lookup, 0 write-only, flags 0: EPERM, count 0
+trie lookup, 4 write-only, flags 1: EPERM, count 4
+trie lookup, 4 frozen, flags 0: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup, 0 frozen, flags 0: 0, count 0
+trie lookup, 4 frozen, flags 1: 0, count 4, out /32.3, keys /32.0 /32.1 /32.2 /32.3, values 100 101 102 103
+trie lookup and delete, 0: ENOTSUPP, count 0
+trie lookup and delete, 1: ENOTSUPP, count 1
+trie lookup and delete, 3: ENOTSUPP, count 3
+trie lookup and delete, 4: ENOTSUPP, count 4
+trie lookup and delete, 5: ENOTSUPP, count 5
+trie lookup and delete, 6: ENOTSUPP, count 6
+trie lookup and delete, no keys: ENOTSUPP, count 4
+trie lookup and delete, no values: ENOTSUPP, count 4
+trie lookup and delete, half a keys: ENOTSUPP, count 4
+trie lookup and delete, half a values: ENOTSUPP, count 4
+trie lookup and delete, two keys: ENOTSUPP, count 4
+trie lookup and delete, two values: ENOTSUPP, count 4
+trie lookup and delete, two and a half keys: ENOTSUPP, count 4
+trie lookup and delete, two and a half values: ENOTSUPP, count 4
+trie lookup and delete, one key, two values: ENOTSUPP, count 4
+trie lookup and delete, two keys, one value: ENOTSUPP, count 4
+trie lookup and delete, one key and one value: ENOTSUPP, count 4
+trie lookup and delete, 0 bytes of out_batch: ENOTSUPP, count 4
+trie lookup and delete, 0 bytes of out_batch, two keys: ENOTSUPP, count 4
+trie lookup and delete, 2 bytes of out_batch: ENOTSUPP, count 4
+trie lookup and delete, 2 bytes of out_batch, two keys: ENOTSUPP, count 4
+trie lookup and delete, 4 bytes of out_batch: ENOTSUPP, count 4
+trie lookup and delete, 4 bytes of out_batch, two keys: ENOTSUPP, count 4
+trie lookup and delete, from 0: ENOTSUPP, count 4
+trie lookup and delete, one from 0: ENOTSUPP, count 1
+trie lookup and delete, from 1: ENOTSUPP, count 4
+trie lookup and delete, one from 1: ENOTSUPP, count 1
+trie lookup and delete, from 2: ENOTSUPP, count 4
+trie lookup and delete, one from 2: ENOTSUPP, count 1
+trie lookup and delete, from 3: ENOTSUPP, count 4
+trie lookup and delete, one from 3: ENOTSUPP, count 1
+trie lookup and delete, from 4: ENOTSUPP, count 4
+trie lookup and delete, one from 4: ENOTSUPP, count 1
+trie lookup and delete, from 5: ENOTSUPP, count 4
+trie lookup and delete, one from 5: ENOTSUPP, count 1
+trie lookup and delete, from 7: ENOTSUPP, count 4
+trie lookup and delete, one from 7: ENOTSUPP, count 1
+trie lookup and delete, from 8: ENOTSUPP, count 4
+trie lookup and delete, one from 8: ENOTSUPP, count 1
+trie lookup and delete, from 99: ENOTSUPP, count 4
+trie lookup and delete, one from 99: ENOTSUPP, count 1
+trie lookup and delete, 0 bytes of in_batch: ENOTSUPP, count 4
+trie lookup and delete, 2 bytes of in_batch: ENOTSUPP, count 4
+trie lookup and delete, none from what cannot be read: ENOTSUPP, count 0
+trie lookup and delete, count sealed: ENOTSUPP, count 4
+trie lookup and delete, none, count sealed: ENOTSUPP, count 0
+trie lookup and delete, count sealed, no keys, no in_batch: ENOTSUPP, count 4
+trie lookup and delete, element flags 0x1: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x1: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x2: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x2: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x3: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x3: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x4: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x4: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x8: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x8: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x10: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x10: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x100000000: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x100000000: ENOTSUPP, count 0
+trie lookup and delete, element flags 0x8000000000000000: ENOTSUPP, count 4
+trie lookup and delete, none, element flags 0x8000000000000000: ENOTSUPP, count 0
+trie lookup and delete, flags: ENOTSUPP, count 4
+trie lookup and delete, none, flags: ENOTSUPP, count 0
+trie lookup and delete, flags, count sealed: ENOTSUPP, count 4
+trie lookup and delete, 4 read-only, flags 0: EPERM, count 4
+trie lookup and delete, 0 read-only, flags 0: EPERM, count 0
+trie lookup and delete, 4 read-only, flags 1: EPERM, count 4
+trie lookup and delete, 4 write-only, flags 0: EPERM, count 4
+trie lookup and delete, 0 write-only, flags 0: EPERM, count 0
+trie lookup and delete, 4 write-only, flags 1: EPERM, count 4
+trie lookup and delete, 4 frozen, flags 0: EPERM, count 4
+trie lookup and delete, 0 frozen, flags 0: EPERM, count 0
+trie lookup and delete, 4 frozen, flags 1: EPERM, count 4
+array of maps update, 0: 0, count 0
+array of maps update, 1: 0, count 1, holds 0=1 1=ENOENT 2=1 3=2
+array of maps update, 3: 0, count 3, holds 0=2 1=2 2=1 3=2
+array of maps update, 4: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 5: E2BIG, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 6: E2BIG, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, no keys: EFAULT, count 0
+array of maps update, no values: EFAULT, count 0
+array of maps update, half a keys: EFAULT, count 0
+array of maps update, half a values: EFAULT, count 0
+array of maps update, two keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, two values: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, two and a half keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, two and a half values: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, one key, two values: EFAULT, count 1, holds 0=1 1=ENOENT 2=1 3=2
+array of maps update, two keys, one value: EFAULT, count 1, holds 0=1 1=ENOENT 2=1 3=2
+array of maps update, one key and one value: EFAULT, count 1, holds 0=1 1=ENOENT 2=1 3=2
+array of maps update, 0 bytes of out_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, from 1: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, one from 1: 0, count 1, holds 0=1 1=ENOENT 2=1 3=2
+array of maps update, 0 bytes of in_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 2 bytes of in_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, none from what cannot be read: 0, count 0
+array of maps update, count sealed: EFAULT, count 4
+array of maps update, none, count sealed: 0, count 0
+array of maps update, count sealed, no keys, no in_batch: EFAULT, count 4
+array of maps update, element flags 0x1: EINVAL, count 4
+array of maps update, none, element flags 0x1: EINVAL, count 0
+array of maps update, element flags 0x2: EINVAL, count 4
+array of maps update, none, element flags 0x2: EINVAL, count 0
+array of maps update, element flags 0x3: EINVAL, count 4
+array of maps update, none, element flags 0x3: EINVAL, count 0
+array of maps update, element flags 0x4: EINVAL, count 4
+array of maps update, none, element flags 0x4: EINVAL, count 0
+array of maps update, element flags 0x8: EINVAL, count 4
+array of maps update, none, element flags 0x8: EINVAL, count 0
+array of maps update, element flags 0x10: EINVAL, count 4
+array of maps update, none, element flags 0x10: EINVAL, count 0
+array of maps update, element flags 0x100000000: EINVAL, count 4
+array of maps update, none, element flags 0x100000000: EINVAL, count 0
+array of maps update, element flags 0x8000000000000000: EINVAL, count 4
+array of maps update, none, element flags 0x8000000000000000: EINVAL, count 0
+array of maps update, flags: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, none, flags: 0, count 0
+array of maps update, flags, count sealed: EFAULT, count 4
+array of maps update, a key of none at 2: E2BIG, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, an absent key at 2, no third value: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, no map's descriptor at 2: EBADF, count 2, holds 0=1 1=2 2=1 3=2
+array of maps update, 4 read-only, flags 0: EPERM, count 4
+array of maps update, 0 read-only, flags 0: EPERM, count 0
+array of maps update, 4 read-only, flags 1: EPERM, count 4
+array of maps update, 4 write-only, flags 0: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 0 write-only, flags 0: 0, count 0
+array of maps update, 4 write-only, flags 1: 0, count 4, holds 0=2 1=2 2=2 3=2
+array of maps update, 4 frozen, flags 0: EPERM, count 4
+array of maps update, 0 frozen, flags 0: EPERM, count 0
+array of maps update, 4 frozen, flags 1: EPERM, count 4
+array of maps delete, 0: ENOTSUPP, count 0
+array of maps delete, 1: ENOTSUPP, count 1
+array of maps delete, 3: ENOTSUPP, count 3
+array of maps delete, 4: ENOTSUPP, count 4
+array of maps delete, 5: ENOTSUPP, count 5
+array of maps delete, 6: ENOTSUPP, count 6
+array of maps delete, no keys: ENOTSUPP, count 4
+array of maps delete, half a keys: ENOTSUPP, count 4
+array of maps delete, two keys: ENOTSUPP, count 4
+array of maps delete, two and a half keys: ENOTSUPP, count 4
+array of maps delete, one key, two values: ENOTSUPP, count 4
+array of maps delete, two keys, one value: ENOTSUPP, count 4
+array of maps delete, one key and one value: ENOTSUPP, count 4
+array of maps delete, 0 bytes of out_batch: ENOTSUPP, count 4
+array of maps delete, 0 bytes of out_batch, two keys: ENOTSUPP, count 4
+array of maps delete, from 1: ENOTSUPP, count 4
+array of maps delete, one from 1: ENOTSUPP, count 1
+array of maps delete, 0 bytes of in_batch: ENOTSUPP, count 4
+array of maps delete, 2 bytes of in_batch: ENOTSUPP, count 4
+array of maps delete, none from what cannot be read: ENOTSUPP, count 0
+array of maps delete, count sealed: ENOTSUPP, count 4
+array of maps delete, none, count sealed: ENOTSUPP, count 0
+array of maps delete, count sealed, no keys, no in_batch: ENOTSUPP, count 4
+array of maps delete, element flags 0x1: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x1: ENOTSUPP, count 0
+array of maps delete, element flags 0x2: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x2: ENOTSUPP, count 0
+array of maps delete, element flags 0x3: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x3: ENOTSUPP, count 0
+array of maps delete, element flags 0x4: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x4: ENOTSUPP, count 0
+array of maps delete, element flags 0x8: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x8: ENOTSUPP, count 0
+array of maps delete, element flags 0x10: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x10: ENOTSUPP, count 0
+array of maps delete, element flags 0x100000000: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x100000000: ENOTSUPP, count 0
+array of maps delete, element flags 0x8000000000000000: ENOTSUPP, count 4
+array of maps delete, none, element flags 0x8000000000000000: ENOTSUPP, count 0
+array of maps delete, flags: ENOTSUPP, count 4
+array of maps delete, none, flags: ENOTSUPP, count 0
+array of maps delete, flags, count sealed: ENOTSUPP, count 4
+array of maps delete, a key of none at 2: ENOTSUPP, count 4
+array of maps delete, an absent key at 2, no third value: ENOTSUPP, count 4
+array of maps delete, no map's descriptor at 2: ENOTSUPP, count 4
+array of maps delete, 4 read-only, flags 0: EPERM, count 4
+array of maps delete, 0 read-only, flags 0: EPERM, count 0
+array of maps delete, 4 read-only, flags 1: EPERM, count 4
+array of maps delete, 4 write-only, flags 0: ENOTSUPP, count 4
+array of maps delete, 0 write-only, flags 0: ENOTSUPP, count 0
+array of maps delete, 4 write-only, flags 1: ENOTSUPP, count 4
+array of maps delete, 4 frozen, flags 0: EPERM, count 4
+array of maps delete, 0 frozen, flags 0: EPERM, count 0
+array of maps delete, 4 frozen, flags 1: EPERM, count 4
+array of maps lookup, 0: 0, count 0
+array of maps lookup, 1: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, 3: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 4: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 5: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 6: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, no keys: EFAULT, count 0
+array of maps lookup, no values: EFAULT, count 0, keys 0
+array of maps lookup, half a keys: EFAULT, count 0, keys [0000]
+array of maps lookup, half a values: EFAULT, count 0, keys 0, values [0100]
+array of maps lookup, two keys: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, two values: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, two and a half keys: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, two and a half values: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one key, two values: EFAULT, count 0, keys 0, values 1
+array of maps lookup, two keys, one value: EFAULT, count 0, keys 0 2, values 1
+array of maps lookup, one key and one value: EFAULT, count 0, keys 0, values 1
+array of maps lookup, 0 bytes of out_batch: EFAULT, count 2, keys 0 2, values 1 1
+array of maps lookup, 0 bytes of out_batch, two keys: EFAULT, count 2, keys 0 2, values 1 1
+array of maps lookup, 2 bytes of out_batch: EFAULT, count 2, out [0300], keys 0 2, values 1 1
+array of maps lookup, 2 bytes of out_batch, two keys: EFAULT, count 2, out [0300], keys 0 2, values 1 1
+array of maps lookup, 4 bytes of out_batch: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 4 bytes of out_batch, two keys: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, from 0: ENOENT, count 1, out 3, keys 2, values 1
+array of maps lookup, one from 0: 0, count 1, out 2, keys 2, values 1
+array of maps lookup, from 1: ENOENT, count 1, out 3, keys 2, values 1
+array of maps lookup, one from 1: 0, count 1, out 2, keys 2, values 1
+array of maps lookup, from 2: ENOENT, count 0
+array of maps lookup, one from 2: ENOENT, count 0
+array of maps lookup, from 3: ENOENT, count 0
+array of maps lookup, one from 3: ENOENT, count 0
+array of maps lookup, from 4: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one from 4: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, from 5: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one from 5: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, from 7: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one from 7: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, from 8: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one from 8: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, from 99: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, one from 99: 0, count 1, out 0, keys 0, values 1
+array of maps lookup, 0 bytes of in_batch: EFAULT, count 0
+array of maps lookup, 2 bytes of in_batch: EFAULT, count 0
+array of maps lookup, none from what cannot be read: 0, count 0
+array of maps lookup, count sealed: EFAULT, count 4
+array of maps lookup, none, count sealed: 0, count 0
+array of maps lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+array of maps lookup, element flags 0x1: EINVAL, count 4
+array of maps lookup, none, element flags 0x1: EINVAL, count 0
+array of maps lookup, element flags 0x2: EINVAL, count 4
+array of maps lookup, none, element flags 0x2: EINVAL, count 0
+array of maps lookup, element flags 0x3: EINVAL, count 4
+array of maps lookup, none, element flags 0x3: EINVAL, count 0
+array of maps lookup, element flags 0x4: EINVAL, count 4
+array of maps lookup, none, element flags 0x4: EINVAL, count 0
+array of maps lookup, element flags 0x8: EINVAL, count 4
+array of maps lookup, none, element flags 0x8: EINVAL, count 0
+array of maps lookup, element flags 0x10: EINVAL, count 4
+array of maps lookup, none, element flags 0x10: EINVAL, count 0
+array of maps lookup, element flags 0x100000000: EINVAL, count 4
+array of maps lookup, none, element flags 0x100000000: EINVAL, count 0
+array of maps lookup, element flags 0x8000000000000000: EINVAL, count 4
+array of maps lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+array of maps lookup, flags: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, none, flags: 0, count 0
+array of maps lookup, flags, count sealed: EFAULT, count 4
+array of maps lookup, 4 read-only, flags 0: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 0 read-only, flags 0: 0, count 0
+array of maps lookup, 4 read-only, flags 1: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 4 write-only, flags 0: EPERM, count 4
+array of maps lookup, 0 write-only, flags 0: EPERM, count 0
+array of maps lookup, 4 write-only, flags 1: EPERM, count 4
+array of maps lookup, 4 frozen, flags 0: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup, 0 frozen, flags 0: 0, count 0
+array of maps lookup, 4 frozen, flags 1: ENOENT, count 2, out 3, keys 0 2, values 1 1
+array of maps lookup and delete, 0: ENOTSUPP, count 0
+array of maps lookup and delete, 1: ENOTSUPP, count 1
+array of maps lookup and delete, 3: ENOTSUPP, count 3
+array of maps lookup and delete, 4: ENOTSUPP, count 4
+array of maps lookup and delete, 5: ENOTSUPP, count 5
+array of maps lookup and delete, 6: ENOTSUPP, count 6
+array of maps lookup and delete, no keys: ENOTSUPP, count 4
+array of maps lookup and delete, no values: ENOTSUPP, count 4
+array of maps lookup and delete, half a keys: ENOTSUPP, count 4
+array of maps lookup and delete, half a values: ENOTSUPP, count 4
+array of maps lookup and delete, two keys: ENOTSUPP, count 4
+array of maps lookup and delete, two values: ENOTSUPP, count 4
+array of maps lookup and delete, two and a half keys: ENOTSUPP, count 4
+array of maps lookup and delete, two and a half values: ENOTSUPP, count 4
+array of maps lookup and delete, one key, two values: ENOTSUPP, count 4
+array of maps lookup and delete, two keys, one value: ENOTSUPP, count 4
+array of maps lookup and delete, one key and one value: ENOTSUPP, count 4
+array of maps lookup and delete, 0 bytes of out_batch: ENOTSUPP, count 4
+array of maps lookup and delete, 0 bytes of out_batch, two keys: ENOTSUPP, count 4
+array of maps lookup and delete, 2 bytes of out_batch: ENOTSUPP, count 4
+array of maps lookup and delete, 2 bytes of out_batch, two keys: ENOTSUPP, count 4
+array of maps lookup and delete, 4 bytes of out_batch: ENOTSUPP, count 4
+array of maps lookup and delete, 4 bytes of out_batch, two keys: ENOTSUPP, count 4
+array of maps lookup and delete, from 0: ENOTSUPP, count 4
+array of maps lookup and delete, one from 0: ENOTSUPP, count 1
+array of maps lookup and delete, from 1: ENOTSUPP, count 4
+array of maps lookup and delete, one from 1: ENOTSUPP, count 1
+array of maps lookup and delete, from 2: ENOTSUPP, count 4
+array of maps lookup and delete, one from 2: ENOTSUPP, count 1
+array of maps lookup and delete, from 3: ENOTSUPP, count 4
+array of maps lookup and delete, one from 3: ENOTSUPP, count 1
+array of maps lookup and delete, from 4: ENOTSUPP, count 4
+array of maps lookup and delete, one from 4: ENOTSUPP, count 1
+array of maps lookup and delete, from 5: ENOTSUPP, count 4
+array of maps lookup and delete, one from 5: ENOTSUPP, count 1
+array of maps lookup and delete, from 7: ENOTSUPP, count 4
+array of maps lookup and delete, one from 7: ENOTSUPP, count 1
+array of maps lookup and delete, from 8: ENOTSUPP, count 4
+array of maps lookup and delete, one from 8: ENOTSUPP, count 1
+array of maps lookup and delete, from 99: ENOTSUPP, count 4
+array of maps lookup and delete, one from 99: ENOTSUPP, count 1
+array of maps lookup and delete, 0 bytes of in_batch: ENOTSUPP, count 4
+array of maps lookup and delete, 2 bytes of in_batch: ENOTSUPP, count 4
+array of maps lookup and delete, none from what cannot be read: ENOTSUPP, count 0
+array of maps lookup and delete, count sealed: ENOTSUPP, count 4
+array of maps lookup and delete, none, count sealed: ENOTSUPP, count 0
+array of maps lookup and delete, count sealed, no keys, no in_batch: ENOTSUPP, count 4
+array of maps lookup and delete, element flags 0x1: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x1: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x2: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x2: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x3: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x3: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x4: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x4: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x8: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x8: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x10: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x10: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x100000000: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x100000000: ENOTSUPP, count 0
+array of maps lookup and delete, element flags 0x8000000000000000: ENOTSUPP, count 4
+array of maps lookup and delete, none, element flags 0x8000000000000000: ENOTSUPP, count 0
+array of maps lookup and delete, flags: ENOTSUPP, count 4
+array of maps lookup and delete, none, flags: ENOTSUPP, count 0
+array of maps lookup and delete, flags, count sealed: ENOTSUPP, count 4
+array of maps lookup and delete, 4 read-only, flags 0: EPERM, count 4
+array of maps lookup and delete, 0 read-only, flags 0: EPERM, count 0
+array of maps lookup and delete, 4 read-only, flags 1: EPERM, count 4
+array of maps lookup and delete, 4 write-only, flags 0: EPERM, count 4
+array of maps lookup and delete, 0 write-only, flags 0: EPERM, count 0
+array of maps lookup and delete, 4 write-only, flags 1: EPERM, count 4
+array of maps lookup and delete, 4 frozen, flags 0: EPERM, count 4
+array of maps lookup and delete, 0 frozen, flags 0: EPERM, count 0
+array of maps lookup and delete, 4 frozen, flags 1: EPERM, count 4
+hash of maps update, 0: 0, count 0
+hash of maps update, 1: 0, count 1, holds 0=1 1=1 2=1 3=2
+hash of maps update, 3: 0, count 3, holds 0=2 1=2 2=1 3=2
+hash of maps update, 4: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, 5: 0, count 5, holds 0=2 1=2 2=2 3=2 5=2
+hash of maps update, 6: E2BIG, count 5, holds 0=2 1=2 2=2 3=2 5=2
+hash of maps update, no keys: EFAULT, count 0
+hash of maps update, no values: EFAULT, count 0
+hash of maps update, half a keys: EFAULT, count 0
+hash of maps update, half a values: EFAULT, count 0
+hash of maps update, two keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, two values: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, two and a half keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, two and a half values: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, one key, two values: EFAULT, count 1, holds 0=1 1=1 2=1 3=2
+hash of maps update, two keys, one value: EFAULT, count 1, holds 0=1 1=1 2=1 3=2
+hash of maps update, one key and one value: EFAULT, count 1, holds 0=1 1=1 2=1 3=2
+hash of maps update, 0 bytes of out_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, from 1: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, one from 1: 0, count 1, holds 0=1 1=1 2=1 3=2
+hash of maps update, 0 bytes of in_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, 2 bytes of in_batch: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, none from what cannot be read: 0, count 0
+hash of maps update, count sealed: EFAULT, count 4
+hash of maps update, none, count sealed: 0, count 0
+hash of maps update, count sealed, no keys, no in_batch: EFAULT, count 4
+hash of maps update, element flags 0x1: EINVAL, count 4
+hash of maps update, none, element flags 0x1: EINVAL, count 0
+hash of maps update, element flags 0x2: EINVAL, count 4
+hash of maps update, none, element flags 0x2: EINVAL, count 0
+hash of maps update, element flags 0x3: EINVAL, count 4
+hash of maps update, none, element flags 0x3: EINVAL, count 0
+hash of maps update, element flags 0x4: EINVAL, count 4
+hash of maps update, none, element flags 0x4: EINVAL, count 0
+hash of maps update, element flags 0x8: EINVAL, count 4
+hash of maps update, none, element flags 0x8: EINVAL, count 0
+hash of maps update, element flags 0x10: EINVAL, count 4
+hash of maps update, none, element flags 0x10: EINVAL, count 0
+hash of maps update, element flags 0x100000000: EINVAL, count 4
+hash of maps update, none, element flags 0x100000000: EINVAL, count 0
+hash of maps update, element flags 0x8000000000000000: EINVAL, count 4
+hash of maps update, none, element flags 0x8000000000000000: EINVAL, count 0
+hash of maps update, flags: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, none, flags: 0, count 0
+hash of maps update, flags, count sealed: EFAULT, count 4
+hash of maps update, a key of none at 2: 0, count 4, holds 0=1 1=2 2=2 3=2 9=2
+hash of maps update, an absent key at 2, no third value: EFAULT, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, no map's descriptor at 2: EBADF, count 2, holds 0=1 1=2 2=1 3=2
+hash of maps update, 4 read-only, flags 0: EPERM, count 4
+hash of maps update, 0 read-only, flags 0: EPERM, count 0
+hash of maps update, 4 read-only, flags 1: EPERM, count 4
+hash of maps update, 4 write-only, flags 0: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, 0 write-only, flags 0: 0, count 0
+hash of maps update, 4 write-only, flags 1: 0, count 4, holds 0=2 1=2 2=2 3=2
+hash of maps update, 4 frozen, flags 0: EPERM, count 4
+hash of maps update, 0 frozen, flags 0: EPERM, count 0
+hash of maps update, 4 frozen, flags 1: EPERM, count 4
+hash of maps delete, 0: 0, count 0
+hash of maps delete, 1: 0, count 1, holds 0=1 1=1 2=1
+hash of maps delete, 3: 0, count 3, holds 2=1
+hash of maps delete, 4: 0, count 4, holds
+hash of maps delete, 5: ENOENT, count 4, holds
+hash of maps delete, 6: ENOENT, count 4, holds
+hash of maps delete, no keys: EFAULT, count 0
+hash of maps delete, half a keys: EFAULT, count 0
+hash of maps delete, two keys: EFAULT, count 2, holds 0=1 2=1
+hash of maps delete, two and a half keys: EFAULT, count 2, holds 0=1 2=1
+hash of maps delete, one key, two values: EFAULT, count 1, holds 0=1 1=1 2=1
+hash of maps delete, two keys, one value: EFAULT, count 2, holds 0=1 2=1
+hash of maps delete, one key and one value: EFAULT, count 1, holds 0=1 1=1 2=1
+hash of maps delete, 0 bytes of out_batch: 0, count 4, holds
+hash of maps delete, 0 bytes of out_batch, two keys: EFAULT, count 2, holds 0=1 2=1
+hash of maps delete, from 1: 0, count 4, holds
+hash of maps delete, one from 1: 0, count 1, holds 0=1 1=1 2=1
+hash of maps delete, 0 bytes of in_batch: 0, count 4, holds
+hash of maps delete, 2 bytes of in_batch: 0, count 4, holds
+hash of maps delete, none from what cannot be read: 0, count 0
+hash of maps delete, count sealed: EFAULT, count 4
+hash of maps delete, none, count sealed: 0, count 0
+hash of maps delete, count sealed, no keys, no in_batch: EFAULT, count 4
+hash of maps delete, element flags 0x1: EINVAL, count 4
+hash of maps delete, none, element flags 0x1: EINVAL, count 0
+hash of maps delete, element flags 0x2: EINVAL, count 4
+hash of maps delete, none, element flags 0x2: EINVAL, count 0
+hash of maps delete, element flags 0x3: EINVAL, count 4
+hash of maps delete, none, element flags 0x3: EINVAL, count 0
+hash of maps delete, element flags 0x4: EINVAL, count 4
+hash of maps delete, none, element flags 0x4: EINVAL, count 0
+hash of maps delete, element flags 0x8: EINVAL, count 4
+hash of maps delete, none, element flags 0x8: EINVAL, count 0
+hash of maps delete, element flags 0x10: EINVAL, count 4
+hash of maps delete, none, element flags 0x10: EINVAL, count 0
+hash of maps delete, element flags 0x100000000: EINVAL, count 4
+hash of maps delete, none, element flags 0x100000000: EINVAL, count 0
+hash of maps delete, element flags 0x8000000000000000: EINVAL, count 4
+hash of maps delete, none, element flags 0x8000000000000000: EINVAL, count 0
+hash of maps delete, flags: 0, count 4, holds
+hash of maps delete, none, flags: 0, count 0
+hash of maps delete, flags, count sealed: EFAULT, count 4
+hash of maps delete, a key of none at 2: ENOENT, count 2, holds 0=1 2=1
+hash of maps delete, an absent key at 2, no third value: ENOENT, count 2, holds 0=1 2=1
+hash of maps delete, no map's descriptor at 2: 0, count 4, holds
+hash of maps delete, 4 read-only, flags 0: EPERM, count 4
+hash of maps delete, 0 read-only, flags 0: EPERM, count 0
+hash of maps delete, 4 read-only, flags 1: EPERM, count 4
+hash of maps delete, 4 write-only, flags 0: 0, count 4, holds
+hash of maps delete, 0 write-only, flags 0: 0, count 0
+hash of maps delete, 4 write-only, flags 1: 0, count 4, holds
+hash of maps delete, 4 frozen, flags 0: EPERM, count 4
+hash of maps delete, 0 frozen, flags 0: EPERM, count 0
+hash of maps delete, 4 frozen, flags 1: EPERM, count 4
+hash of maps lookup, 0: 0, count 0
+hash of maps lookup, 1: 0, count 1, out 1, keys 0, values 1
+hash of maps lookup, 3: 0, count 3, out 3, keys 0 1 2, values 1 1 1
+hash of maps lookup, 4: 0, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 5: ENOENT, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 6: ENOENT, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, no keys: EFAULT, count 0
+hash of maps lookup, no values: EFAULT, count 0, keys 0
+hash of maps lookup, half a keys: EFAULT, count 0, keys [0000]
+hash of maps lookup, half a values: EFAULT, count 0, keys 0, values [0100]
+hash of maps lookup, two keys: EFAULT, count 0, keys 0 1, values 1 1
+hash of maps lookup, two values: EFAULT, count 0, keys 0 1 2, values 1 1
+hash of maps lookup, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 1 1
+hash of maps lookup, two and a half values: EFAULT, count 0, keys 0 1 2, values 1 1 [0100]
+hash of maps lookup, one key, two values: EFAULT, count 0, keys 0, values 1
+hash of maps lookup, two keys, one value: EFAULT, count 0, keys 0 1, values 1
+hash of maps lookup, one key and one value: EFAULT, count 0, keys 0, values 1
+hash of maps lookup, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1
+hash of maps lookup, 2 bytes of out_batch: EFAULT, count 0, out [0400], keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1
+hash of maps lookup, 4 bytes of out_batch: 0, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1
+hash of maps lookup, from 0: 0, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, one from 0: 0, count 1, out 1, keys 0, values 1
+hash of maps lookup, from 1: ENOENT, count 3, out 4, keys 1 2 3, values 1 1 1
+hash of maps lookup, one from 1: 0, count 1, out 2, keys 1, values 1
+hash of maps lookup, from 2: ENOENT, count 2, out 4, keys 2 3, values 1 1
+hash of maps lookup, one from 2: 0, count 1, out 3, keys 2, values 1
+hash of maps lookup, from 3: ENOENT, count 1, out 4, keys 3, values 1
+hash of maps lookup, one from 3: 0, count 1, out 4, keys 3, values 1
+hash of maps lookup, from 4: ENOENT, count 0, out 4
+hash of maps lookup, one from 4: ENOENT, count 0, out 4
+hash of maps lookup, from 5: ENOENT, count 0, out 5
+hash of maps lookup, one from 5: ENOENT, count 0, out 5
+hash of maps lookup, from 7: ENOENT, count 0, out 7
+hash of maps lookup, one from 7: ENOENT, count 0, out 7
+hash of maps lookup, from 8: ENOENT, count 0
+hash of maps lookup, one from 8: ENOENT, count 0
+hash of maps lookup, from 99: ENOENT, count 0
+hash of maps lookup, one from 99: ENOENT, count 0
+hash of maps lookup, 0 bytes of in_batch: EFAULT, count 0
+hash of maps lookup, 2 bytes of in_batch: EFAULT, count 0
+hash of maps lookup, none from what cannot be read: 0, count 0
+hash of maps lookup, count sealed: EFAULT, count 4
+hash of maps lookup, none, count sealed: 0, count 0
+hash of maps lookup, count sealed, no keys, no in_batch: EFAULT, count 4
+hash of maps lookup, element flags 0x1: EINVAL, count 4
+hash of maps lookup, none, element flags 0x1: EINVAL, count 0
+hash of maps lookup, element flags 0x2: EINVAL, count 4
+hash of maps lookup, none, element flags 0x2: EINVAL, count 0
+hash of maps lookup, element flags 0x3: EINVAL, count 4
+hash of maps lookup, none, element flags 0x3: EINVAL, count 0
+hash of maps lookup, element flags 0x4: EINVAL, count 4
+hash of maps lookup, none, element flags 0x4: EINVAL, count 0
+hash of maps lookup, element flags 0x8: EINVAL, count 4
+hash of maps lookup, none, element flags 0x8: EINVAL, count 0
+hash of maps lookup, element flags 0x10: EINVAL, count 4
+hash of maps lookup, none, element flags 0x10: EINVAL, count 0
+hash of maps lookup, element flags 0x100000000: EINVAL, count 4
+hash of maps lookup, none, element flags 0x100000000: EINVAL, count 0
+hash of maps lookup, element flags 0x8000000000000000: EINVAL, count 4
+hash of maps lookup, none, element flags 0x8000000000000000: EINVAL, count 0
+hash of maps lookup, flags: EINVAL, count 4
+hash of maps lookup, none, flags: EINVAL, count 0
+hash of maps lookup, flags, count sealed: EINVAL, count 4
+hash of maps lookup, 4 read-only, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 0 read-only, flags 0: 0, count 0
+hash of maps lookup, 4 read-only, flags 1: EINVAL, count 4
+hash of maps lookup, 4 write-only, flags 0: EPERM, count 4
+hash of maps lookup, 0 write-only, flags 0: EPERM, count 0
+hash of maps lookup, 4 write-only, flags 1: EPERM, count 4
+hash of maps lookup, 4 frozen, flags 0: 0, count 4, out 4, keys 0 1 2 3, values 1 1 1 1
+hash of maps lookup, 0 frozen, flags 0: 0, count 0
+hash of maps lookup, 4 frozen, flags 1: EINVAL, count 4
+hash of maps lookup and delete, 0: 0, count 0
+hash of maps lookup and delete, 1: 0, count 1, out 0, keys 0, values 1, holds 1=1 2=1 3=1
+hash of maps lookup and delete, 3: 0, count 3, out 0, keys 0 1 2, values 1 1 1, holds 3=1
+hash of maps lookup and delete, 4: 0, count 4, out 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, 5: ENOENT, count 4, out 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, 6: ENOENT, count 4, out 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, no keys: EFAULT, count 0, holds
+hash of maps lookup and delete, no values: EFAULT, count 0, keys 0, holds
+hash of maps lookup and delete, half a keys: EFAULT, count 0, keys [0000], holds
+hash of maps lookup and delete, half a values: EFAULT, count 0, keys 0, values [0100], holds
+hash of maps lookup and delete, two keys: EFAULT, count 0, keys 0 1, values 1 1, holds
+hash of maps lookup and delete, two values: EFAULT, count 0, keys 0 1 2, values 1 1, holds
+hash of maps lookup and delete, two and a half keys: EFAULT, count 0, keys 0 1 [0200], values 1 1, holds
+hash of maps lookup and delete, two and a half values: EFAULT, count 0, keys 0 1 2, values 1 1 [0100], holds
+hash of maps lookup and delete, one key, two values: EFAULT, count 0, keys 0, values 1, holds
+hash of maps lookup and delete, two keys, one value: EFAULT, count 0, keys 0 1, values 1, holds
+hash of maps lookup and delete, one key and one value: EFAULT, count 0, keys 0, values 1, holds
+hash of maps lookup and delete, 0 bytes of out_batch: EFAULT, count 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, 0 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1, holds
+hash of maps lookup and delete, 2 bytes of out_batch: EFAULT, count 0, out [0000], keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, 2 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1, holds
+hash of maps lookup and delete, 4 bytes of out_batch: 0, count 4, out 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, 4 bytes of out_batch, two keys: EFAULT, count 0, keys 0 1, values 1 1, holds
+hash of maps lookup and delete, from 0: 0, count 4, out 0, keys 0 1 2 3, values 1 1 1 1, holds
+hash of maps lookup and delete, one from 0: 0, count 1, out 0, keys 0, values 1, holds 1=1 2=1 3=1
+hash of maps lookup and delete, from 1: ENOENT, count 3, out 1, keys 1 2 3, values 1 1 1, holds 0=1
+hash of maps lookup and delete, one from 1: 0, count 1, out 1, keys 1, values 1, holds 0=1 2=1 3=1
+hash of maps lookup and delete, from 2: ENOENT, count 2, out 2, keys 2 3, values 1 1, holds 0=1 1=1
+hash of maps lookup and delete, one from 2: 0, count 1, out 2, keys 2, values 1, holds 0=1 1=1 3=1
+hash of maps lookup and delete, from 3: ENOENT, count 1, out 3, keys 3, values 1, holds 0=1 1=1 2=1
+hash of maps lookup and delete, one from 3: 0, count 1, out 3, keys 3, values 1, holds 0=1 1=1 2=1
+hash of maps lookup and delete, from 4: ENOENT, count 0, out 4
+hash of maps lookup and delete, one from 4: ENOENT, count 0, out 4
+hash of maps lookup and delete, from 5: ENOENT, count 0, out 5
+hash of maps lookup and delete, one from 5: ENOENT, count 0, out 5
+hash of maps lookup and delete, from 7: ENOENT, count 0, out 7
+hash of maps lookup and delete, one from 7: ENOENT, count 0, out 7
+hash of maps lookup and delete, from 8: ENOENT, count 0
+hash of maps lookup and delete, one from 8: ENOENT, count 0
+hash of maps lookup and delete, from 99: ENOENT, count 0
+hash of maps lookup and delete, one from 99: ENOENT, count 0
+hash of maps lookup and delete, 0 bytes of in_batch: EFAULT, count 0
+hash of maps lookup and delete, 2 bytes of in_batch: EFAULT, count 0
+hash of maps lookup and delete, none from what cannot be read: 0, count 0
+hash of maps lookup and delete, count sealed: EFAULT, count 4
+hash of maps lookup and delete, none, count sealed: 0, count 0
+hash of maps lookup and delete, count sealed, no keys, no in_batch: EFAULT, count 4
+hash of maps lookup and delete, element flags 0x1: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x1: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x2: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x2: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x3: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x3: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x4: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x4: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x8: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x8: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x10: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x10: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x100000000: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x100000000: EINVAL, count 0
+hash of maps lookup and delete, element flags 0x8000000000000000: EINVAL, count 4
+hash of maps lookup and delete, none, element flags 0x8000000000000000: EINVAL, count 0
+hash of maps lookup and delete, flags: EINVAL, count 4
+hash of maps lookup and delete, none, flags: EINVAL, count 0
+hash of maps lookup and delete, flags, count sealed: EINVAL, count 4
+hash of maps lookup and delete, 4 read-only, flags 0: EPERM, count 4
+hash of maps lookup and delete, 0 read-only, flags 0: EPERM, count 0
+hash of maps lookup and delete, 4 read-only, flags 1: EPERM, count 4
+hash of maps lookup and delete, 4 write-only, flags 0: EPERM, count 4
+hash of maps lookup and delete, 0 write-only, flags 0: EPERM, count 0
+hash of maps lookup and delete, 4 write-only, flags 1: EPERM, count 4
+hash of maps lookup and delete, 4 frozen, flags 0: EPERM, count 4
+hash of maps lookup and delete, 0 frozen, flags 0: EPERM, count 0
+hash of maps lookup and delete, 4 frozen, flags 1: EPERM, count 4
+queue update, 0: ENOTSUPP, count 0
+queue update, 1: ENOTSUPP, count 1
+queue update, 3: ENOTSUPP, count 3
+queue update, 4: ENOTSUPP, count 4
+queue update, 4 read-only, flags 0: EPERM, count 4
+queue update, 0 read-only, flags 0: EPERM, count 0
+queue update, 4 read-only, flags 1: EPERM, count 4
+queue update, 4 write-only, flags 0: ENOTSUPP, count 4
+queue update, 0 write-only, flags 0: ENOTSUPP, count 0
+queue update, 4 write-only, flags 1: ENOTSUPP, count 4
+queue update, 4 frozen, flags 0: EPERM, count 4
+queue update, 0 frozen, flags 0: EPERM, count 0
+queue update, 4 frozen, flags 1: EPERM, count 4
+queue delete, 0: ENOTSUPP, count 0
+queue delete, 1: ENOTSUPP, count 1
+queue delete, 3: ENOTSUPP, count 3
+queue delete, 4: ENOTSUPP, count 4
+queue delete, 4 read-only, flags 0: EPERM, count 4
+queue delete, 0 read-only, flags 0: EPERM, count 0
+queue delete, 4 read-only, flags 1: EPERM, count 4
+queue delete, 4 write-only, flags 0: ENOTSUPP, count 4
+queue delete, 0 write-only, flags 0: ENOTSUPP, count 0
+queue delete, 4 write-only, flags 1: ENOTSUPP, count 4
+queue delete, 4 frozen, flags 0: EPERM, count 4
+queue delete, 0 frozen, flags 0: EPERM, count 0
+queue delete, 4 frozen, flags 1: EPERM, count 4
+queue lookup, 0: ENOTSUPP, count 0
+queue lookup, 1: ENOTSUPP, count 1
+queue lookup, 3: ENOTSUPP, count 3
+queue lookup, 4: ENOTSUPP, count 4
+queue lookup, 4 read-only, flags 0: ENOTSUPP, count 4
+queue lookup, 0 read-only, flags 0: ENOTSUPP, count 0
+queue lookup, 4 read-only, flags 1: ENOTSUPP, count 4
+queue lookup, 4 write-only, flags 0: EPERM, count 4
+queue lookup, 0 write-only, flags 0: EPERM, count 0
+queue lookup, 4 write-only, flags 1: EPERM, count 4
+queue lookup, 4 frozen, flags 0: ENOTSUPP, count 4
+queue lookup, 0 frozen, flags 0: ENOTSUPP, count 0
+queue lookup, 4 frozen, flags 1: ENOTSUPP, count 4
+queue lookup and delete, 0: ENOTSUPP, count 0
+queue lookup and delete, 1: ENOTSUPP, count 1
+queue lookup and delete, 3: ENOTSUPP, count 3
+queue lookup and delete, 4: ENOTSUPP, count 4
+queue lookup and delete, 4 read-only, flags 0: EPERM, count 4
+queue lookup and delete, 0 read-only, flags 0: EPERM, count 0
+queue lookup and delete, 4 read-only, flags 1: EPERM, count 4
+queue lookup and delete, 4 write-only, flags 0: EPERM, count 4
+queue lookup and delete, 0 write-only, flags 0: EPERM, count 0
+queue lookup and delete, 4 write-only, flags 1: EPERM, count 4
+queue lookup and delete, 4 frozen, flags 0: EPERM, count 4
+queue lookup and delete, 0 frozen, flags 0: EPERM, count 0
+queue lookup and delete, 4 frozen, flags 1: EPERM, count 4

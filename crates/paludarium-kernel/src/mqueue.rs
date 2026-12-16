@@ -1613,12 +1613,13 @@ fn charged(c: &mut Context<'_>, signo: i32) -> Result<Charge, Errno> {
 /// `mq_notify(mqdes, notification)`, in Linux's order (`do_mq_notify`):
 /// the `struct sigevent` is read (`EFAULT`); a `sigev_notify` other than
 /// `SIGEV_NONE`, `SIGEV_SIGNAL` and `SIGEV_THREAD` is `EINVAL`, and so is a
-/// signal past 64 or, as in Linux master (1184f5e82009), 0; `SIGEV_THREAD`'s cookie is read (`EFAULT`) and its
-/// `sigev_signo` must be a descriptor (`EBADF`) of a socket (`ENOTSOCK`)
-/// of netlink (`EINVAL`), whose receive buffer the cookie is charged to,
-/// waiting for room ([`charged`]). Then the queue (`EBADF`). No notification drops
-/// the caller's own registration, if it has one; another process's is
-/// `EBUSY`; else the caller's process registers.
+/// signal past 64 or, as in Linux master (1184f5e82009), 0;
+/// `SIGEV_THREAD`'s cookie is read (`EFAULT`) and its `sigev_signo` must be
+/// a descriptor (`EBADF`) of a socket (`ENOTSOCK`) of netlink (`EINVAL`),
+/// whose receive buffer the cookie is charged to, waiting for room
+/// ([`charged`]). Then the queue (`EBADF`). No notification drops the
+/// caller's own registration, if it has one; another process's is `EBUSY`;
+/// else the caller's process registers.
 pub(crate) fn sys_mq_notify(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     result(mq_notify(c, a[0], a[1]))
 }

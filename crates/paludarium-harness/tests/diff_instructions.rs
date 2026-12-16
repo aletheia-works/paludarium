@@ -1,18 +1,17 @@
 //! Instruction-form native expectations are generated on every execution.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "support/instructions.rs"]
-mod support;
+use paludarium_harness::bounded::{LIMIT, bounded, in_child};
 use paludarium_harness::{compare, ensure_guests_built, guest_dir, run_emulated, run_native};
 static GUESTS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 macro_rules! cases {
     ($($name:ident => $binary:literal),* $(,)?) => {$(
         #[test]
         fn $name() {
-            if std::env::var("PALUDARIUM_INSTRUCTIONS_CHILD").is_err() {
+            if !in_child() {
                 GUESTS.get_or_init(|| { ensure_guests_built().expect("build native guests"); });
             }
-            support::bounded(stringify!($name), || {
+            bounded(stringify!($name), LIMIT, || {
                 let program=guest_dir().join($binary);
                 let native=run_native(&program,$binary,&[]).expect("native execution");
                 let (emulated,stop)=run_emulated(&program,$binary,&[]).expect("emulator execution");
@@ -39,7 +38,7 @@ cases!(
 );
 
 fn cmps_fault(name: &'static str, completed: u64) {
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         use paludarium_cpu::{CpuState, RepFaultFlags, reg};
         use paludarium_mmu::{AddressSpace, MappingKind, Prot};
         use paludarium_types::{ExitReason, GuestAddr};
@@ -169,7 +168,7 @@ fn scas_fault_budget() {
 }
 
 fn atomic_fault(name: &'static str, scenario: &'static str, misaligned: bool, cross: bool) {
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         use paludarium_cpu::{CpuState, reg};
         use paludarium_mmu::{AddressSpace, MappingKind, Prot};
         use paludarium_types::{ExitReason, GuestAddr};
@@ -321,7 +320,7 @@ fn atomic_misaligned_cmpxchg16b() {
 }
 
 fn divide_fault(name: &'static str, scenario: &'static str, signed: bool, overflow: bool) {
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         use paludarium_cpu::{CpuState, reg};
         use paludarium_mmu::{AddressSpace, MappingKind, Prot};
         use paludarium_types::{ExitReason, GuestAddr};
@@ -413,7 +412,7 @@ fn idiv_overflow() {
 
 #[test]
 fn pop_fault_preserves_stack_and_flags() {
-    support::bounded("pop_fault_preserves_stack_and_flags", || {
+    bounded("pop_fault_preserves_stack_and_flags", LIMIT, || {
         use paludarium_cpu::{CpuState, reg};
         use paludarium_mmu::{AddressSpace, MappingKind, Prot};
         use paludarium_types::{ExitReason, GuestAddr};
@@ -478,7 +477,7 @@ fn pop_fault_preserves_stack_and_flags() {
 }
 
 fn enter_fault(name: &'static str, allocation: bool) {
-    support::bounded(name, || {
+    bounded(name, LIMIT, || {
         use paludarium_cpu::{CpuState, reg};
         use paludarium_mmu::{AddressSpace, MappingKind, Prot};
         use paludarium_types::{ExitReason, GuestAddr};

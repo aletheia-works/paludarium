@@ -2086,19 +2086,16 @@ impl ThreadGroup {
             .and_then(|task| task.namespaces.clone())
             .unwrap_or_else(|| self.first_namespaces.clone())
     }
-    /// Thread `tid` no longer holds its mount namespace (Linux's
-    /// `exit_task_namespaces`, which puts its `nsproxy`): its entry keeps
-    /// the others, the PID namespace that still numbers it among them, and
-    /// takes the first mount namespace in its place.
-    pub(crate) fn leave_mount_namespace(&self, tid: u32) {
+    /// Thread `tid`, which ends, lets go of its namespaces but its PID and
+    /// user ones ([`crate::namespaces::Namespaces::of_ended`]).
+    pub(crate) fn leave_namespaces(&self, tid: u32) {
         let mut tasks = self.tasks();
         let old = tasks
             .by_tid
             .get_mut(&tid)
             .and_then(|task| task.namespaces.as_mut())
             .map(|own| {
-                let mut left = (**own).clone();
-                left.mnt = Arc::clone(&self.first_namespaces.mnt);
+                let left = own.of_ended(&self.first_namespaces);
                 std::mem::replace(own, Arc::new(left))
             });
         drop(tasks);
@@ -3310,13 +3307,13 @@ impl Kernel {
         };
         let ppid = self.processes.parent_of(self.process.pid);
         crate::perf::exit_thread(&self.processes.perf_events, &self.group, &who, ppid);
-        // exit_task_namespaces, before the exit is told (`exit_notify`): the
-        // task lets go of its mount namespace, and one that ends with it
-        // takes out its mounts as this task (`put_mnt_ns`), which fanotify's
-        // mount events name.
+        // exit_task_namespaces, before the exit is told (`exit_notify`), so
+        // that whoever waits for it may make as many namespaces again. A
+        // mount namespace that ends with the task takes out its mounts as
+        // this task (`put_mnt_ns`), which fanotify's mount events name.
         crate::fanotify::enter(thread.state.pid, thread.tid);
         self.files.leave_mount_namespace();
-        self.group.leave_mount_namespace(thread.tid);
+        self.group.leave_namespaces(thread.tid);
         // The group's exit keeps the peak its address space reached
         // (`do_exit`'s `setmax_mm_hiwater_rss` once the group is dead), under
         // the members' lock, so that no wait sees the exit before it.
@@ -3655,7 +3652,12 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let child_namespaces = own.for_child(namespaces, true, &parent.state.credentials.user.0)?;
+        let child_namespaces = own.for_child(
+            namespaces,
+            true,
+            &parent.state.credentials.user.0,
+            parent.state.credentials.euid,
+        )?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
             crate::namespaces::copy_mounts(

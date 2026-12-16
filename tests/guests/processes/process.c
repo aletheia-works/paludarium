@@ -36042,8 +36042,40 @@ static int cpu_sleep_others_case(void) {
     printf("gone=%ld rem=%ld %ld\n", gone, (long)rem.tv_sec, rem.tv_nsec);
     return 0;
 }
+/* A child whose first thread ends alone while another goes on. */
+static void *pg_stays(void *arg) {
+    (void)arg;
+    for (;;) pause();
+}
+static pid_t pg_leaderless(void) {
+    pid_t pid = child();
+    if (pid == 0) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pg_stays, NULL)) _exit(80);
+        syscall(SYS_exit, 0);
+    }
+    /* Until the thread is a zombie, for at most 5 s. */
+    char path[64], text[512], state = 0;
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    for (int i = 0; i < 5000 && state != 'Z'; i++) {
+        int fd = open(path, O_RDONLY);
+        ssize_t n = read(fd, text, sizeof text - 1);
+        close(fd);
+        text[n > 0 ? n : 0] = 0;
+        char *end = strrchr(text, ')');
+        state = end ? end[2] : 0;
+        usleep(1000);
+    }
+    return pid;
+}
 static int pidfd_getfd_case(void) {
     if (pipe(pv_gate)) return 80;
+    pid_t leaderless = pg_leaderless();
+    long leaderless_fd = syscall(SYS_pidfd_open, leaderless, 0);
+    printf("pidfd_getfd leader-ended=%ld\n", pg(leaderless_fd, 0, 0));
+    close(leaderless_fd);
+    kill(leaderless, SIGKILL);
+    waitpid(leaderless, NULL, 0);
     struct pv_task child = pv_child(1), locked = pv_child(0);
     pid_t zombie = pv_zombie(), reaped = pv_zombie();
     long pidfd = syscall(SYS_pidfd_open, child.pid, 0);
@@ -39544,6 +39576,119 @@ static int proc_cover_case(void) {
         rmdir(base);
         printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
+    return 0;
+}
+/* The proc-copy case: a proc file system mounted read-only, by its mount, by
+   its superblock and by both, and what writes to its files; and copies
+   open_tree makes of what is in /proc and /dev, attached with move_mount.
+   Runs as root, in a mount namespace of its own. */
+static void pcopy_writes(const char *what, const char *base, const char *name) {
+    char path[300], other[300];
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    snprintf(other, sizeof other, "%s/none", base);
+    pcov_write(what, base, name);
+    int mode = procm_result(chmod(path, 0644));
+    int gone = procm_result(unlink(path));
+    int dir = procm_result(rmdir(path));
+    int moved = procm_result(rename(path, other));
+    int made = procm_result(mkdir(path, 0755));
+    printf("%s change %s: chmod=%d unlink=%d rmdir=%d rename=%d mkdir=%d\n", what, name, mode, gone, dir, moved, made);
+}
+static void pcopy_readonly(const char *dir) {
+    static const struct {
+        const char *what;
+        unsigned long flags;
+        const char *data;
+    } ways[] = {{"flag", MS_RDONLY, NULL}, {"option", 0, "ro"}};
+    char none[300], shown[1200];
+    snprintf(none, sizeof none, "%s/none", dir);
+    for (int i = 0; i < 2; i++) {
+        const char *what = ways[i].what;
+        printf("%s mount=%d\n", what, procm_result(mount("proc", dir, "proc", ways[i].flags, ways[i].data)));
+        procm_lines(dir, shown, sizeof shown);
+        printf("%s listed: %s\n", what, shown);
+        pcopy_writes(what, dir, "sys/kernel/hostname");
+        pcopy_writes(what, dir, "self/oom_score_adj");
+        int gone = procm_result(unlink(none));
+        int made = procm_result(mkdir(none, 0755));
+        printf("%s missing name: unlink=%d mkdir=%d\n", what, gone, made);
+        pcov_read(what, dir, "version");
+        printf("%s remount bind=%d\n", what, procm_result(mount(NULL, dir, NULL, MS_REMOUNT | MS_BIND, NULL)));
+        pcov_write(what, dir, "self/oom_score_adj");
+        printf("%s remount=%d\n", what, procm_result(mount(NULL, dir, NULL, MS_REMOUNT, NULL)));
+        pcov_write(what, dir, "self/oom_score_adj");
+        printf("%s umount=%d\n", what, procm_result(umount2(dir, 0)));
+    }
+}
+static void pcopy_trees(const char *dir, const char *file) {
+    static const struct {
+        const char *from, *name;
+        int recurse;
+    } trees[] = {{"/proc", "/version", 0},     {"/proc", "/sys/kernel/ostype", 0x8000},
+                 {"/proc/sys", "/kernel/ostype", 0}, {"/proc/self", "/comm", 0},
+                 {"/proc/version", "", 0},     {"/dev", "/zero", 0x8000},
+                 {"/dev/zero", "", 0}};
+    char from[300], at[300];
+    for (int i = 0; i < (int)(sizeof trees / sizeof *trees); i++) {
+        const char *to = *trees[i].name ? dir : file;
+        snprintf(from, sizeof from, "%s%s", trees[i].from, trees[i].name);
+        snprintf(at, sizeof at, "%s%s", to, trees[i].name);
+        for (int named = 0; named < 2; named++) {
+            int pin = open(trees[i].from, O_PATH);
+            int tree = named ? (int)syscall(428, AT_FDCWD, trees[i].from, 1 | trees[i].recurse)
+                             : (int)syscall(428, pin, "", 1 | AT_EMPTY_PATH | trees[i].recurse);
+            int failed = tree < 0 ? errno : 0;
+            if (pin >= 0) close(pin);
+            int moved = procm_result(syscall(429, tree, "", AT_FDCWD, to, 4));
+            if (tree >= 0) close(tree);
+            int same = procm_same(at, from);
+            int gone = procm_result(umount2(to, MNT_DETACH));
+            printf("copy of %s named=%d: open_tree=%d move_mount=%d same=%d umount=%d\n", trees[i].from, named, failed,
+                   moved, same, gone);
+        }
+    }
+    int whole = (int)syscall(428, AT_FDCWD, "/proc", 1), one = (int)syscall(428, AT_FDCWD, "/proc/version", 1);
+    int on_file = procm_result(syscall(429, whole, "", AT_FDCWD, file, 4));
+    int on_dir = procm_result(syscall(429, one, "", AT_FDCWD, dir, 4));
+    printf("directory on file=%d file on directory=%d\n", on_file, on_dir);
+    if (one >= 0) close(one);
+    if (whole >= 0) {
+        /* The copy alone becomes read-only. */
+        uint64_t attr[4] = {1 /* MOUNT_ATTR_RDONLY */, 0, 0, 0};
+        printf("mount_setattr=%d\n", procm_result(syscall(442, whole, "", AT_EMPTY_PATH, attr, sizeof attr)));
+        printf("move_mount=%d\n", procm_result(syscall(429, whole, "", AT_FDCWD, dir, 4)));
+        pcov_write("copy", dir, "self/oom_score_adj");
+        pcov_write("own", "/proc", "self/oom_score_adj");
+        close(whole);
+        printf("umount=%d\n", procm_result(umount2(dir, MNT_DETACH)));
+    }
+    int missing = (int)syscall(428, AT_FDCWD, "/proc/none", 1);
+    printf("missing=%d\n", missing < 0 ? errno : 0);
+}
+static int pcopy_inner(void) {
+    char base[] = "/tmp/proc-copy-XXXXXX", dir[300], file[300];
+    if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 81;
+    if (!mkdtemp(base) || mount("tmpfs", base, "tmpfs", 0, NULL)) return 82;
+    snprintf(dir, sizeof dir, "%s/dir", base);
+    snprintf(file, sizeof file, "%s/file", base);
+    int fd = open(file, O_CREAT | O_WRONLY, 0644);
+    if (fd < 0 || mkdir(dir, 0755)) return 83;
+    close(fd);
+    pcopy_readonly(dir);
+    pcopy_trees(dir, file);
+    umount2(base, MNT_DETACH);
+    rmdir(base);
+    fflush(stdout);
+    return 0;
+}
+static int proc_copy_case(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) _exit(pcopy_inner());
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
 }
 
@@ -55266,6 +55411,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
+    if (!strcmp(mode, "proc-copy")) return proc_copy_case();
     if (!strcmp(mode, "proc-cover")) return proc_cover_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();

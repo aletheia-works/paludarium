@@ -2104,7 +2104,10 @@ pub(crate) fn path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
 /// from, as Linux's walk to the parent leaves it to the call's own lookup,
 /// which finds the link itself there (`EEXIST`, `EISDIR`, `ENOTDIR`).
 fn name_path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
-    let p = string(c, addr)?;
+    through_to_name(c, string(c, addr)?)
+}
+/// [`name_path`] of the path `p`.
+fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let end = p
         .iter()
         .rposition(|&b| b != b'/')
@@ -2557,24 +2560,40 @@ pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8
     }
     Ok(found)
 }
-/// What a bind mount of the file the kernel generates at `raw` shows, as
-/// `kern_path` finds a bind mount's source in `/dev` or `/proc`, its links
-/// followed (`/proc/self` to the caller's own directory): its file system
-/// (procfs, devpts, mqueue or devtmpfs, with the flags Linux mounts each
-/// with), its path there and its `stat`; `ENOENT` for one that is not
-/// there. A descriptor's link to a file no path names is not supported
-/// (`EOPNOTSUPP`).
+/// What a bind mount, or `open_tree`'s copy, of the file the kernel
+/// generates at `raw` from `dir` shows, in `/dev` or `/proc`, its links
+/// followed (`/proc/self` to the caller's own directory), the last one with
+/// `follow`; an empty `raw` names `dir` itself, as for [`mount_at`]: its
+/// file system (procfs, devpts, mqueue or devtmpfs, with the flags Linux
+/// mounts each with), its path there and its `stat`; `ENOENT` for one that
+/// is not there. A descriptor's link to a file no path names, and a link
+/// itself, are not supported (`EOPNOTSUPP`).
 pub(crate) fn generated_source(
     c: &Context<'_>,
+    dir: u64,
     raw: Vec<u8>,
+    follow: bool,
 ) -> Result<paludarium_vfs::GeneratedSource, Errno> {
-    let p = lookup(c, (-100i32) as u64, raw, true)?.0;
-    let p = match followed(c, &p, true)? {
+    let here = (-100i32) as u64;
+    let (dir, raw) = match (raw.is_empty(), dir as i32 == -100) {
+        (false, _) => (dir, raw),
+        (true, true) => (here, b".".to_vec()),
+        (true, false) => (here, c.files.descriptor(dir)?.path),
+    };
+    let follow = follow || raw.ends_with(b"/");
+    let p = lookup(c, dir, raw, follow)?.0;
+    let p = match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(_)) => return Err(Errno::EOPNOTSUPP),
         None => p,
     };
-    let p = own_proc(c, &paludarium_vfs::normalize_path(&p)?);
+    let p = paludarium_vfs::normalize_path(&p)?;
+    if !follow
+        && generated_stat(c, &p, false)?.is_some_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000)
+    {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let p = own_proc(c, &p);
     let (stat, device, _) = generated_stat(c, &p, true)?.ok_or(Errno::ENOENT)?;
     let under = |base: &[u8]| {
         p.strip_prefix(base)
@@ -3147,7 +3166,10 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 && mount_says(c.files, &at, ST_NOEXEC) {
         return Err(Errno::EACCES);
     }
-    crate::permissions::permission(&creds, &stat, mode as u32)?;
+    match crate::sysctl::entry(c, &at) {
+        Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
+        _ => crate::permissions::permission(&creds, &stat, mode as u32)?,
+    }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
@@ -8619,6 +8641,7 @@ fn write_io_with(
         .as_any()
         .and_then(|a| a.downcast_ref::<crate::inet::InetSocket>())
     {
+        socket.landlock_send(c, None, 0)?;
         let ids = (c.process.credentials.uid, c.process.credentials.gid);
         return write_with(c, file, bytes, nosignal, dontwait, |b| {
             socket.write_as(b, ids)
@@ -11240,6 +11263,21 @@ pub(crate) fn landlock_name(c: &Context<'_>, p: &[u8], request: u64) -> Result<(
         None => Ok(()),
     }
 }
+/// Landlock's check of finding by the path `p` a unix socket that a thread
+/// in `server` made ([`crate::landlock::resolve_unix`]).
+pub(crate) fn landlock_socket(
+    c: &Context<'_>,
+    p: &[u8],
+    server: &crate::landlock::Landlock,
+) -> Result<(), Errno> {
+    if c.process.credentials.landlock == Default::default() {
+        return Ok(());
+    }
+    match landlock_target(c, p, true) {
+        Some(target) => crate::landlock::resolve_unix(c, &target, server),
+        None => Ok(()),
+    }
+}
 /// The resolved path of the name `p` itself, and whether a file is there.
 fn landlock_named(c: &Context<'_>, p: &[u8]) -> Option<(Vec<u8>, Option<FileStat>)> {
     let target = landlock_target(c, p, false)?;
@@ -12057,6 +12095,99 @@ fn rename_queue(
     // root's missing `rename`.
     crate::mqueue::may_change_root(c)?;
     Err(Errno::EPERM)
+}
+/// The file a socket's address names, for `connect` and the calls that send
+/// to a name: `raw` followed as any path of a call is, through the links of
+/// `/proc` too, to a file the thread may write (`MAY_WRITE`). Gives its
+/// path, its device and its `stat`; a file no path names any more is
+/// reached by the descriptor that holds it.
+pub(crate) fn addressed(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, u64, FileStat), Errno> {
+    let (_, p) = jumped(
+        raw,
+        |raw| through_magic_links(c, raw),
+        |raw| Ok(lookup_linked(c, AT_FDCWD, raw.to_vec(), true)?.0),
+    )?;
+    let reached = match followed(c, &p, true)? {
+        Some(target) => Some(target),
+        None => followed_of_another(c, &p)?,
+    };
+    let (path, follow) = match reached {
+        Some(Followed::Path { path, follow }) => (path, follow),
+        Some(Followed::File(d)) => {
+            let stat = d.file.stat()?;
+            crate::permissions::permission(&c.process.credentials, &stat, 2)?;
+            return Ok((d.path.clone(), c.files.fs().device(&d.path), stat));
+        }
+        None => (p, true),
+    };
+    let (stat, device) = match generated_stat(c, &path, follow)? {
+        Some((stat, device, _)) => (stat, device),
+        None => {
+            let fs = c.files.fs();
+            (fs.metadata(&path, follow)?, fs.device(&path))
+        }
+    };
+    crate::permissions::permission(&c.process.credentials, &stat, 2)?;
+    Ok((path, device, stat))
+}
+/// `raw` with its magic links jumped through by `jump`, and the path from
+/// the machine's root that `find` then finds. A symbolic link may lead to
+/// `/proc`, and a link there out of it again, so both are done again while
+/// there is a link to jump through in what was found; `ELOOP` past 40
+/// times.
+fn jumped(
+    raw: Vec<u8>,
+    jump: impl Fn(Vec<u8>) -> Result<Vec<u8>, Errno>,
+    find: impl Fn(&[u8]) -> Result<Vec<u8>, Errno>,
+) -> Result<(Vec<u8>, Vec<u8>), Errno> {
+    let mut raw = jump(raw)?;
+    for _ in 0..40 {
+        let found = find(&raw)?;
+        let next = jump(found.clone())?;
+        if next == found {
+            return Ok((raw, found));
+        }
+        raw = next;
+    }
+    Err(Errno(40)) // ELOOP
+}
+/// [`followed`] of a link in another process's `fd` directory, for a caller
+/// that may look at that process.
+fn followed_of_another(c: &Context<'_>, p: &[u8]) -> Result<Option<Followed>, Errno> {
+    let Some(task_path) = task_path(c, p) else {
+        return Ok(None);
+    };
+    let crate::proc::TaskEntry::Descriptor(n) = task_path.entry else {
+        return Ok(None);
+    };
+    let task = tasks::find(c, &task_path)?;
+    tasks::check(c, &task, task_path.entry)?;
+    let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
+    descriptor_followed(c.files, d).map(Some)
+}
+/// Where `bind` makes the socket file `raw`: the path with the links of
+/// `/proc` on the way to its last name jumped through, for the checks of
+/// the walk there, and that path from the machine's root.
+/// A name in a directory the kernel generates gives the error `mknod` gives
+/// there.
+pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), Errno> {
+    let (raw, p) = jumped(
+        raw,
+        |raw| through_to_name(c, raw),
+        |raw| c.files.named_parent_linked(AT_FDCWD, raw.to_vec()),
+    )?;
+    if queue_root(&p) {
+        return Err(Errno::EEXIST);
+    }
+    let access = crate::landlock::MAKE_SOCK;
+    if let Some(name) = queue_name(&p) {
+        crate::mqueue::make_mounted(c, &name, None, || landlock_name(c, &p, access))?;
+        return Err(Errno::EPERM);
+    }
+    match generated_names::make(c, &raw, &p, false, access) {
+        Some(error) => Err(error),
+        None => Ok((raw, p)),
+    }
 }
 /// What a call that changes the file path `p` names reaches ([`followed`]),
 /// or the file of the queue a path in `/dev/mqueue` names, which no

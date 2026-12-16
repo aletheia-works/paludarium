@@ -808,8 +808,18 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
         let got = String::from_utf8(c.get(BUF, n.max(0) as usize)).unwrap();
         let cloexec = c.call(FCNTL, [40, F_GETFD, 0, 0, 0, 0]);
         c.close(40);
+        // The O_PATH one is still that (F_GETFL).
+        assert_eq!(c.call(FCNTL, [41, 3, 0, 0, 0, 0]) & 0o10000000, 0o10000000);
+        c.close(41);
         format!("seccomp notify addfd-setfd ret={r} cloexec={cloexec} read={got}")
     });
+    // An O_PATH descriptor is taken too, as Linux master does
+    // (54971c806194); on 7.0 it is EBADF.
+    e.put(BUF, b"/\0");
+    let path = e.call(2, [BUF, 0o10000000, 0, 0, 0, 0]);
+    assert!(path >= 0);
+    assert_eq!(e.add(fd, ADDFD, n.id, 1, path, 41, 0, 0), 41);
+    e.close(path);
     let added = e.add(fd, ADDFD, n.id, 1, p0, 40, O_CLOEXEC, 0);
     let answer = e.answer(fd, n.id, 40, 0, 0);
     e.say(format!("seccomp turn 5 addfd={added} answer={answer}"));

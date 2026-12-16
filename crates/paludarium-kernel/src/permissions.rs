@@ -1044,18 +1044,6 @@ pub(crate) fn remove_set_ids(creds: &Credentials, file: &dyn FileHandle) {
     }
 }
 
-/// `connect` and `sendto` to the socket file `raw` names, as Linux's
-/// `unix_find_bsd`: searching on the way there, and writing the file it finds,
-/// whatever it is.
-pub(crate) fn connect(files: &Files, creds: &Credentials, raw: &[u8]) -> Result<(), Errno> {
-    const AT_FDCWD: u64 = -100i64 as u64;
-    may_follow_links(files, creds, AT_FDCWD, raw, true)?;
-    match search(files, creds, AT_FDCWD, raw, true)?.file {
-        Some(file) => permission(creds, &file, MAY_WRITE),
-        None => Ok(()),
-    }
-}
-
 /// `utimensat`'s check (`may_setattr`, `setattr_prepare`): an immutable
 /// file is not touched, nor is a time `set` (not now nor left out) on an
 /// immutable or append-only one (EPERM); then the owner or `CAP_FOWNER`

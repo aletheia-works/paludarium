@@ -351,9 +351,9 @@ pub(crate) struct Serials {
     /// The last ID handed out in turn, as the first PID namespace's cursor
     /// (`set_tid` does not move it).
     last_id: u32,
-    /// The IDs handed out in turn, the first process's included, which
-    /// `/proc/stat` shows as `processes`.
-    handed_out: u32,
+    /// The tasks made, the first process and every thread included, however
+    /// their IDs were chosen, which `/proc/stat` shows as `processes`.
+    made: u32,
 }
 impl Serials {
     fn bind(&mut self, id: u32) {
@@ -510,7 +510,7 @@ impl Processes {
             serials: Arc::new(Mutex::new({
                 let mut serials = Serials {
                     last_id: 1,
-                    handed_out: 1,
+                    made: 1,
                     ..Serials::default()
                 };
                 serials.bind(1);
@@ -730,10 +730,9 @@ impl Processes {
     pub(crate) fn committed_pages_of(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
         crate::proc::committed_pages(memories).saturating_add(self.shmem_charges.pages())
     }
-    /// The IDs handed out in turn, the first process's included, for
-    /// `/proc/stat`'s `processes`.
+    /// The tasks made, for `/proc/stat`'s `processes`.
     pub(crate) fn forks(&self) -> u32 {
-        self.serials().handed_out
+        self.serials().made
     }
     /// What every process has used, those reaped included, for
     /// `/proc/stat`.
@@ -833,7 +832,6 @@ impl Processes {
                 let next =
                     crate::namespaces::next_number(serials.last_id, self.first.pid_max(), used);
                 serials.last_id = next.ok_or(Errno::EAGAIN)?;
-                serials.handed_out = serials.handed_out.wrapping_add(1);
                 serials.last_id
             }
         };
@@ -842,6 +840,8 @@ impl Processes {
         }
         seats.fill(id);
         serials.bind(id);
+        // Nothing refuses the task any more: its maker has only to start it.
+        serials.made = serials.made.wrapping_add(1);
         if !space.is_first() {
             serials.spaces.insert(id, Arc::clone(space));
         }

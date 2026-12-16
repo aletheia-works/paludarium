@@ -8507,8 +8507,10 @@ mod pid_namespaces {
             g.checkpoint(&mut gt, &gm),
             Next::Exit(ExitStatus::Signaled(9))
         );
+        let made = k.processes.forks();
         assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), e(Errno::ENOMEM));
         assert!(k.take_child().is_none());
+        assert_eq!(k.processes.forks(), made);
         // The init is not reported before the last of it is gone, which it
         // reaps itself.
         assert_eq!(
@@ -8594,6 +8596,7 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let first = Namespaces::default();
+        let made = processes.forks();
         let next = processes.allocate().unwrap();
         // The next ID out of turn, which the next one passes over.
         assert_eq!(
@@ -8627,6 +8630,9 @@ mod set_tid {
             Err(Errno::EPERM)
         );
         assert_eq!(processes.allocate().unwrap(), next + 3);
+        // `/proc/stat` counts those that got an ID, chosen or in turn, and
+        // none refused.
+        assert_eq!(processes.forks(), made + 5);
     }
 
     #[test]
@@ -10970,8 +10976,7 @@ mod id_reuse {
         );
         assert_ne!(m.read_u64(GuestAddr(DATA + 0x400 + 8)).unwrap(), inode);
         assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), e(Errno::EAGAIN));
-        // `/proc/loadavg` shows the last handed out in turn, and
-        // `/proc/stat` how many were.
+        // `/proc/loadavg` shows the last handed out in turn.
         let loadavg = read(&mut k, &mut t, &m, "/proc/loadavg");
         assert!(
             loadavg.ends_with(b" 300\n"),

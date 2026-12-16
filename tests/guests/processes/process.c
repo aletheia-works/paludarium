@@ -1286,6 +1286,15 @@ static long settid_clone(unsigned long long flags, int exit_signal, const pid_t 
     long r = syscall(435, &args, sizeof args);
     return r < 0 ? -errno : r;
 }
+/* The tasks made since boot, as /proc/stat's `processes` counts them. */
+static long long settid_made(void) {
+    FILE *file = fopen("/proc/stat", "r");
+    char line[8192];
+    long long made = -1;
+    while (file && made < 0 && fgets(line, sizeof line, file)) sscanf(line, "processes %lld", &made);
+    if (file) fclose(file);
+    return made;
+}
 /* An error of settid_clone, whose child (when there is one) exits. */
 static long settid_error(unsigned long long flags, int exit_signal, const pid_t *tids, int count) {
     long r = settid_clone(flags, exit_signal, tids, count);
@@ -36055,6 +36064,7 @@ static pid_t pg_leaderless(void) {
     snprintf(path, sizeof path, "/proc/%d/stat", pid);
     for (int i = 0; i < 5000 && state != 'Z'; i++) {
         int fd = open(path, O_RDONLY);
+        if (fd < 0) _exit(82);
         ssize_t n = read(fd, text, sizeof text - 1);
         close(fd);
         text[n > 0 ? n : 0] = 0;
@@ -45929,6 +45939,19 @@ int main(int argc, char **argv) {
             if (taken == 0) _exit(getpid() == wanted ? 0 : 1);
         }
         printf("first: taken=%d status=%d\n", taken == wanted, taken > 0 ? reaped(taken) : -1);
+        /* /proc/stat counts tasks whose numbers were chosen too. Others may
+           be made meanwhile, so only that it rose by no fewer is shown. */
+        long long before = settid_made();
+        int made = 0;
+        for (int i = 0; i < 64 && made < 4; i++) {
+            tids[0] = getpid() + 250000 + i * 7919;
+            long chosen = settid_clone(0, SIGCHLD, tids, 1);
+            if (chosen == 0) _exit(0);
+            if (chosen > 0) made++, reaped(chosen);
+        }
+        long long after = settid_made();
+        printf("counted: made=%d before=%d rose=%d\n", made, before > 0, after - before >= made);
+        fflush(stdout);
         /* Without the capability over the first namespace. */
         pid_t nobody = child();
         if (nobody == 0) {

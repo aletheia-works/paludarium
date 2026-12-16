@@ -1698,7 +1698,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   下げるには `RLIMIT_NICE` が要り、ユーザーは `SCHED_DEADLINE` を取れず、`SCHED_IDLE`
   からも戻れず、リセットのフラグも外せません。`sched_setattr` は Linux と同じように
   `struct sched_attr` を読み（大きさを書き戻して `E2BIG`）、`SCHED_FLAG_KEEP_POLICY` と
-  `SCHED_FLAG_KEEP_PARAMS` ではポリシーや値を保ち、デッドラインのタスクを Linux 6.12 と
+  `SCHED_FLAG_KEEP_PARAMS` ではポリシーや値を保ちます。使用率のクランプは 0 から 1024 までか、
+  既定に戻す -1 を受け付け、ほかは Linux master と同じく `EINVAL` です。デッドラインのタスクは Linux 6.12 と
   同じく受け入れます。マスクがすべての CPU を含むこと（でなければ `EPERM`）、各 CPU の
   95% から fair server の 5% を引いた範囲に収まること（でなければ `EBUSY`）です。
   `sched_getscheduler`、`sched_getparam`、`sched_getattr` は、どのプロセスのスレッドでも
@@ -5470,7 +5471,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `getrusage` や `times` と同じくユーザー時間とシステム時間で、ほかの時間は 0 です。`/proc/uptime` が
     アイドルの時間を数えないのと同じく、アイドルも 0 です。
   - 続いて `intr 0`、`ctxt`（スレッドが眠った回数）、`btime`（実時間の時計から単調時計を引いた
-    秒数で、`ps` はこれで起動時刻を得ます）、`processes`（最初のプロセスを含め、順に配った ID の数）、`procs_running`
+    秒数で、`ps` はこれで起動時刻を得ます）、`processes`（最初のプロセスとすべてのスレッドを含む、作ったタスクの数）、`procs_running`
     （`/proc/<pid>/stat` が `R` と示す実行中のスレッドの数で、読んでいるスレッドを含みます）、
     `procs_blocked 0`、0 が並ぶ `softirq` の行です。
 

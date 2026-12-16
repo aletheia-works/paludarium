@@ -1949,7 +1949,9 @@ kernel.
   value `RLIMIT_NICE`, and no user may take `SCHED_DEADLINE`, leave `SCHED_IDLE`
   or clear the reset flag). `sched_setattr` reads `struct sched_attr` as Linux
   does (`E2BIG` with the size written back), keeps the policy or parameters
-  for `SCHED_FLAG_KEEP_POLICY` and `SCHED_FLAG_KEEP_PARAMS`, and admits a
+  for `SCHED_FLAG_KEEP_POLICY` and `SCHED_FLAG_KEEP_PARAMS`, takes a
+  utilization clamp of 0 to 1024 or -1, which puts its default back (any
+  other is `EINVAL`, as on Linux master), and admits a
   deadline task as Linux 6.12 does: on every CPU of its mask (`EPERM`), within
   95% of each CPU less the 5% its fair server takes (`EBUSY`).
   `sched_getscheduler`, `sched_getparam` and `sched_getattr` report them, for a
@@ -6490,7 +6492,7 @@ kernel.
     `/proc/uptime` counts no idle time.
   - `intr 0`; `ctxt`, the times threads went to sleep; `btime`, the
     real-time clock less the monotonic one in seconds, so `ps` finds the boot
-    time; `processes`, the IDs handed out in turn, the first process's
+    time; `processes`, the tasks made, the first process and every thread
     included; `procs_running`, the threads
     running as `/proc/<pid>/stat` shows them (`R`), the reader included;
     `procs_blocked 0`; and a `softirq` line of zeros.

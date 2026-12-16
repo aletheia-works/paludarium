@@ -23,7 +23,7 @@ pub(crate) enum TimerClock {
     /// `CLOCK_PROCESS_CPUTIME_ID`: the process's CPU time.
     Process,
     /// `CLOCK_THREAD_CPUTIME_ID`: the CPU time of the thread that created
-    /// the timer.
+    /// the timer. No task has ID 0, so `Thread(0)` names none.
     Thread(u32),
     /// Another process's CPU time, kept as the process rather than its ID,
     /// which another process may have once it is reaped; that process's
@@ -108,7 +108,10 @@ impl Timers {
     /// Thread `tid` joins the process: a timer that signals an earlier
     /// thread of that ID, or is on its CPU clock, is that thread's alone
     /// (Linux keeps its `struct pid`, whose thread is gone), and names no
-    /// thread (ID 0) from now on.
+    /// thread (ID 0) from now on. It is done as a thread joins, not as one
+    /// ends, since members and CPU times are looked up by ID alone: until
+    /// another takes the ID both find nothing, and then this one place sets
+    /// the signal and the clock right.
     pub(crate) fn forget_thread(&mut self, tid: u32) {
         for timer in self.table.values_mut() {
             if let Some(thread) = timer.thread.as_mut().filter(|thread| thread.id == tid) {

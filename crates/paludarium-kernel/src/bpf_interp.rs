@@ -588,7 +588,6 @@ impl Machine<'_, '_> {
                 0x20 => d.wrapping_mul(s),
                 0x30 if signed => match s as i64 {
                     0 => 0,
-                    -1 => d.wrapping_neg(),
                     s => (d as i64).wrapping_div(s) as u64,
                 },
                 0x30 => d.checked_div(s).unwrap_or(0),
@@ -599,7 +598,6 @@ impl Machine<'_, '_> {
                 0x80 => d.wrapping_neg(),
                 0x90 if signed => match s as i64 {
                     0 => d,
-                    -1 => 0,
                     s => (d as i64).wrapping_rem(s) as u64,
                 },
                 0x90 => d.checked_rem(s).unwrap_or(d),
@@ -623,8 +621,7 @@ impl Machine<'_, '_> {
                 0x20 => d32.wrapping_mul(s32),
                 0x30 if signed => match s32 as i32 {
                     0 => 0,
-                    -1 => d32.wrapping_neg(),
-                    _ => signed32(d32, s32, true),
+                    s => (d32 as i32).wrapping_div(s) as u32,
                 },
                 0x30 => d32.checked_div(s32).unwrap_or(0),
                 0x40 => d32 | s32,
@@ -634,8 +631,7 @@ impl Machine<'_, '_> {
                 0x80 => d32.wrapping_neg(),
                 0x90 if signed => match s32 as i32 {
                     0 => d32,
-                    -1 => 0,
-                    _ => signed32(d32, s32, false),
+                    s => (d32 as i32).wrapping_rem(s) as u32,
                 },
                 0x90 => d32.checked_rem(s32).unwrap_or(d32),
                 0xa0 => d32 ^ s32,
@@ -1140,20 +1136,6 @@ fn condition(op: u8, a: u64, b: u64, narrow: bool) -> Option<bool> {
         0xd0 => sa <= sb,
         _ => return None,
     })
-}
-
-/// A 32-bit signed division or remainder, as the interpreter does it on
-/// magnitudes (`abs_s32` and `do_div`), for a divisor neither 0 nor -1.
-fn signed32(d: u32, s: u32, divide: bool) -> u32 {
-    let (dn, sn) = ((d as i32) < 0, (s as i32) < 0);
-    let (a, b) = ((d as i32).unsigned_abs(), (s as i32).unsigned_abs());
-    if divide {
-        let q = a / b;
-        if dn == sn { q } else { q.wrapping_neg() }
-    } else {
-        let r = a % b;
-        if dn { r.wrapping_neg() } else { r }
-    }
 }
 
 /// `__swab16`, `__swab32` and `__swab64`, by `imm`.

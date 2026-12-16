@@ -1,7 +1,7 @@
 //! The BPF file system's mounts (Linux's `kernel/bpf/inode.c`): the
-//! options `bpf_parse_param` takes, the root `bpf_fill_super` makes and
-//! what `bpf_show_options` shows of them. Its files, the maps and the
-//! programs `BPF_OBJ_PIN` leaves there, are [`crate::bpf_fs`]'s.
+//! options it takes, the root it makes and what mountinfo shows of them.
+//! Its files, the maps and the programs `BPF_OBJ_PIN` leaves there, are
+//! [`crate::bpf_fs`]'s.
 use std::sync::Arc;
 
 use paludarium_host::{ClockId, HostFs};
@@ -11,6 +11,7 @@ use paludarium_vfs::{MemFs, NewTmpfs, Settings};
 use super::{Refused, Value, common_flag, common_options};
 use crate::kstrto;
 use crate::syscalls::Context;
+use crate::users::Ids;
 
 /// Its type's name, as `mount` takes it and mountinfo shows it.
 pub(super) const KIND: &str = "bpf";
@@ -37,28 +38,100 @@ pub(super) struct Bpffs {
     pub(super) sb_flags: u64,
 }
 
-/// The delegation options, with the enum each names its bits by and the
-/// prefix those names drop (`bpf_parse_param`'s `enum_t` and
-/// `enum_pfx`), in `bpf_show_options`' order.
 /// An enum's constants: each name and its value.
 type Names = &'static [(&'static str, u32)];
-/// A delegation option: its name, the enum, the prefix and the enum's end.
-type Delegate = (&'static str, Names, &'static str, u32);
 
-const DELEGATES: [Delegate; 4] = [
-    ("delegate_cmds", COMMANDS, "BPF_", MAX_COMMAND),
-    ("delegate_maps", MAP_TYPES, "BPF_MAP_TYPE_", MAX_MAP_TYPE),
-    (
-        "delegate_progs",
-        PROG_TYPES,
-        "BPF_PROG_TYPE_",
-        MAX_PROG_TYPE,
-    ),
-    ("delegate_attachs", ATTACH_TYPES, "BPF_", MAX_ATTACH_TYPE),
+/// An option that says what a BPF token of the mount may allow: a mask with
+/// a bit for each constant of an enum.
+struct Delegation {
+    option: &'static str,
+    names: Names,
+    /// What the option's value leaves out of the names.
+    prefix: &'static str,
+    /// The enum's end: the bits from it on are kept but not shown.
+    end: u32,
+}
+
+/// In mountinfo's order.
+const DELEGATIONS: [Delegation; 4] = [
+    Delegation {
+        option: "delegate_cmds",
+        names: COMMANDS,
+        prefix: "BPF_",
+        end: MAX_COMMAND,
+    },
+    Delegation {
+        option: "delegate_maps",
+        names: MAP_TYPES,
+        prefix: "BPF_MAP_TYPE_",
+        end: MAX_MAP_TYPE,
+    },
+    Delegation {
+        option: "delegate_progs",
+        names: PROG_TYPES,
+        prefix: "BPF_PROG_TYPE_",
+        end: MAX_PROG_TYPE,
+    },
+    Delegation {
+        option: "delegate_attachs",
+        names: ATTACH_TYPES,
+        prefix: "BPF_",
+        end: MAX_ATTACH_TYPE,
+    },
 ];
 
+impl Delegation {
+    /// Each constant's name as the option has it, and its bit. A value past
+    /// the mask's width counts on from its start.
+    fn bits(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let short = |&(name, value): &(&'static str, u32)| {
+            Some((name.strip_prefix(self.prefix)?, 1u64.wrapping_shl(value)))
+        };
+        self.names.iter().filter_map(short)
+    }
+    /// The mask of a value: names in any case, `any` and numbers, joined by
+    /// `:`, each adding its bits (in Linux 7.0 a number replaced what came
+    /// before it, which master's 4151f3558d6e stopped).
+    fn mask(&self, value: &[u8]) -> Result<u64, Errno> {
+        let one = |part: &[u8]| {
+            if part == b"any" {
+                return Ok(!0);
+            }
+            let named = |(name, _): &(&str, u64)| name.as_bytes().eq_ignore_ascii_case(part);
+            match self.bits().find(named) {
+                Some((_, bit)) => Ok(bit),
+                None => kstrto::ull(part, 0),
+            }
+        };
+        let mut mask = 0;
+        for part in value.split(|&b| b == b':') {
+            mask |= one(part)?;
+        }
+        Ok(mask)
+    }
+    /// The option as mountinfo shows it for `mask`, if it shows any bit: by
+    /// the first name of each. (Linux has hex for a bit without one, but
+    /// every bit before the end has one.)
+    fn shown(&self, mask: u64) -> Option<String> {
+        let all = (1 << self.end) - 1;
+        let mask = mask & all;
+        if mask == 0 || mask == all {
+            return (mask != 0).then(|| format!(",{}=any", self.option));
+        }
+        let mut named = 0;
+        let mut parts = vec![];
+        for (name, bit) in self.bits() {
+            if mask & !named & bit != 0 {
+                named |= bit;
+                parts.push(name.to_ascii_lowercase());
+            }
+        }
+        Some(format!(",{}={}", self.option, parts.join(":")))
+    }
+}
+
 impl Bpffs {
-    /// `bpf_init_fs_context`: the caller's filesystem IDs, mode 0777 and
+    /// Before any option: the caller's filesystem IDs, mode 0777 and
     /// nothing delegated.
     pub(super) fn fresh(c: &Context<'_>, source: Option<Vec<u8>>) -> Self {
         let creds = &c.process.credentials;
@@ -73,9 +146,8 @@ impl Bpffs {
             sb_flags: 0,
         }
     }
-    /// One parameter (`vfs_parse_fs_param`): a common superblock flag, then
-    /// the BPF file system's own (`bpf_parse_param`), then the source; any
-    /// other is ignored, as the BPF file system always has.
+    /// One parameter: a common superblock flag, the BPF file system's own or
+    /// the source; any other is ignored, as the BPF file system always has.
     pub(super) fn parse(
         &mut self,
         c: &Context<'_>,
@@ -90,41 +162,18 @@ impl Bpffs {
         let creds = &c.process.credentials;
         let name = String::from_utf8_lossy(key).into_owned();
         let bad = || Refused::plain(format!("bpf: Bad value for '{name}'"));
-        // `fs_param_is_string` and those of numbers: a string, not empty.
+        // A string, not empty.
         let string = || match value {
             Value::String(v) if !v.is_empty() => Ok(v),
             _ => Err(bad()),
         };
+        let number = |base| kstrto::uint(string()?, base).map_err(|_| bad());
+        // An ID of the caller's user namespace, which must map it.
+        let owner = |ids| creds.user.kernel_of(ids, number(0)?).ok_or_else(bad);
         match key {
-            b"uid" | b"gid" => {
-                let ids = if key == b"uid" {
-                    crate::users::Ids::User
-                } else {
-                    crate::users::Ids::Group
-                };
-                let id = kstrto::uint(string()?, 0).map_err(|_| bad())?;
-                // make_kuid in the caller's namespace, which must map it.
-                let kernel = creds.user.kernel_of(ids, id).ok_or_else(bad)?;
-                if key == b"uid" {
-                    self.uid = kernel;
-                } else {
-                    self.gid = kernel;
-                }
-            }
-            b"mode" => self.mode = kstrto::uint(string()?, 8).map_err(|_| bad())? & S_IALLUGO,
-            b"delegate_cmds" | b"delegate_maps" | b"delegate_progs" | b"delegate_attachs" => {
-                let which = DELEGATES
-                    .iter()
-                    .position(|(option, ..)| option.as_bytes() == key)
-                    .unwrap_or(0);
-                let (_, names, prefix, _) = DELEGATES[which];
-                let mask = delegated(names, prefix, string()?)?;
-                if mask != 0 && !creds.capable(CAP_SYS_ADMIN) {
-                    return Err(Errno::EPERM.into());
-                }
-                self.delegates[which] |= mask;
-            }
-            // vfs_parse_fs_param_source.
+            b"uid" => self.uid = owner(Ids::User)?,
+            b"gid" => self.gid = owner(Ids::Group)?,
+            b"mode" => self.mode = number(8)? & S_IALLUGO,
             b"source" => {
                 let Value::String(value) = value else {
                     return Err(Refused::plain("Non-string source".into()));
@@ -134,12 +183,23 @@ impl Bpffs {
                 }
                 self.source = Some(value.to_vec());
             }
-            _ => {}
+            _ => {
+                let mut each = DELEGATIONS.iter().zip(&mut self.delegates);
+                if let Some((option, kept)) = each.find(|(d, _)| d.option.as_bytes() == key) {
+                    // What is wrong with the value is said before the caller's
+                    // lack of privilege; delegating nothing takes none.
+                    let mask = option.mask(string()?)?;
+                    if mask != 0 && !creds.capable(CAP_SYS_ADMIN) {
+                        return Err(Errno::EPERM.into());
+                    }
+                    *kept |= mask;
+                }
+            }
         }
         Ok(())
     }
-    /// `bpf_fill_super`: privileged in the first user namespace unless the
-    /// caller's is it (`EPERM`), a root directory of the mode asked for
+    /// The file system made (`EPERM` in another user namespace than the first
+    /// without privilege in the first): a root directory of the mode asked for
     /// with the sticky bit, owned as asked, with the superblock flags
     /// `sb_flags` and the mount flags `mount_flags`.
     pub(super) fn built(
@@ -174,7 +234,7 @@ impl Bpffs {
         })
     }
     /// What `statfs` and mountinfo report: no size or inodes
-    /// (`simple_statfs`), and the options `bpf_show_options` shows.
+    /// (`simple_statfs`), and the options.
     pub(super) fn settings(self) -> Settings {
         let delegates = self.delegates;
         Settings {
@@ -183,8 +243,8 @@ impl Bpffs {
             common_options: common_options(self.sb_flags),
             super_options: self.shown(),
             parsed: Arc::new(self),
-            // `bpf_show_options` reads the mount's root inode, so a
-            // `chmod` or `chown` of it shows.
+            // Of the root as it is when read, so a `chmod` or `chown` of it
+            // shows.
             show: Some(Arc::new(move |root: &paludarium_host::FileStat| {
                 shown(root.uid, root.gid, root.mode, &delegates)
             })),
@@ -196,83 +256,19 @@ impl Bpffs {
     }
 }
 
-/// `bpf_show_options`, of a root of owner `uid` and `gid` and mode `mode`:
-/// an owner other than root, a mode other than 0777 (the sticky bit and the
-/// file type aside), and each delegation mask by its names, `any` for every
-/// bit there is, and in hex what no name gives.
+/// The options mountinfo shows of a root of owner `uid` and `gid` and mode
+/// `mode`: an owner other than root, a mode other than 0777 (the sticky bit
+/// and the file type aside), and what is delegated.
 fn shown(uid: u32, gid: u32, mode: u32, delegates: &[u64; 4]) -> String {
-    let mut out = String::new();
-    let mode = mode & 0o7777 & !S_ISVTX;
-    if uid != 0 {
-        out.push_str(&format!(",uid={uid}"));
-    }
-    if gid != 0 {
-        out.push_str(&format!(",gid={gid}"));
-    }
-    if mode != S_IRWXUGO {
-        out.push_str(&format!(",mode={mode:o}"));
-    }
-    for (&(option, names, prefix, max), &delegated) in DELEGATES.iter().zip(delegates) {
-        let any = (1u64 << max) - 1;
-        let mut left = delegated & any;
-        if left == 0 {
-            continue;
-        }
-        out.push(',');
-        out.push_str(option);
-        if left == any {
-            out.push_str("=any");
-            continue;
-        }
-        let mut first = true;
-        for &(name, value) in names {
-            let Some(short) = strip_prefix_ignoring_case(name, prefix) else {
-                continue;
-            };
-            let bit = 1u64.wrapping_shl(value);
-            if left & bit != 0 {
-                out.push(if first { '=' } else { ':' });
-                out.push_str(&short.to_ascii_lowercase());
-                left &= !bit;
-                first = false;
-            }
-        }
-        if left != 0 {
-            out.push_str(&format!("{}{left:#x}", if first { '=' } else { ':' }));
-        }
-    }
-    out
-}
-
-/// The mask a delegation option's value gives: names, `any` and numbers,
-/// joined by `:`, each adding its bits (in Linux 7.0 a number replaced what
-/// came before it, which master's 4151f3558d6e stopped).
-fn delegated(names: &[(&str, u32)], prefix: &str, value: &[u8]) -> Result<u64, Errno> {
-    value.split(|&b| b == b':').try_fold(0, |mask, part| {
-        let bits = match named(names, prefix, part) {
-            _ if part == b"any" => !0,
-            Some(bit) => 1u64.wrapping_shl(bit),
-            None => kstrto::ull(part, 0)?,
-        };
-        Ok(mask | bits)
-    })
-}
-
-/// `name` without `prefix`, which it starts with in any case
-/// (`strncasecmp`), or `None`.
-fn strip_prefix_ignoring_case<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = name.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &name[prefix.len()..])
-}
-
-/// `find_btf_enum_const`: the value of the first of `names` with `prefix`
-/// whose rest is `part` in any case.
-fn named(names: &[(&str, u32)], prefix: &str, part: &[u8]) -> Option<u32> {
-    names.iter().find_map(|&(name, value)| {
-        let short = strip_prefix_ignoring_case(name, prefix)?;
-        short.as_bytes().eq_ignore_ascii_case(part).then_some(value)
-    })
+    let mode = mode & S_IALLUGO & !S_ISVTX;
+    let own = [
+        (uid != 0).then(|| format!(",uid={uid}")),
+        (gid != 0).then(|| format!(",gid={gid}")),
+        (mode != S_IRWXUGO).then(|| format!(",mode={mode:o}")),
+    ];
+    let delegated = DELEGATIONS.iter().zip(delegates);
+    let delegated = delegated.filter_map(|(option, &mask)| option.shown(mask));
+    own.into_iter().flatten().chain(delegated).collect()
 }
 
 /// `__MAX_BPF_CMD` and the other ends of the enums, which bound `any`.
@@ -491,18 +487,26 @@ mod tests {
 
     #[test]
     fn names_are_any_case_without_their_prefix() {
-        assert_eq!(named(MAP_TYPES, "BPF_MAP_TYPE_", b"Array"), Some(2));
-        assert_eq!(named(COMMANDS, "BPF_", b"PROG_LOAD"), Some(5));
-        assert_eq!(named(COMMANDS, "BPF_", b"map_type_array"), None);
+        let [commands, maps, ..] = &DELEGATIONS;
+        assert_eq!(maps.mask(b"Array"), Ok(1 << 2));
+        assert_eq!(commands.mask(b"PROG_LOAD"), Ok(1 << 5));
+        assert_eq!(commands.mask(b"map_type_array"), Err(Errno::EINVAL));
         // An alias names its value too, after the name it follows.
-        assert_eq!(named(COMMANDS, "BPF_", b"prog_run"), Some(10));
+        assert_eq!(commands.mask(b"prog_run"), Ok(1 << 10));
+        // Every name has its enum's prefix, and every bit before the end a
+        // name.
+        for option in DELEGATIONS {
+            assert_eq!(option.bits().count(), option.names.len());
+            let named = option.bits().fold(0, |mask, (_, bit)| mask | bit);
+            assert_eq!(named, (1 << option.end) - 1);
+        }
     }
 
     /// Linux master's 4151f3558d6e, which the CI machines' Linux 7.0 has
     /// not: there a number replaces the mask, so `bpf.c` has no such row.
     #[test]
     fn a_number_adds_to_the_names_before_it() {
-        let mask = |value: &[u8]| delegated(COMMANDS, "BPF_", value);
+        let mask = |value: &[u8]| DELEGATIONS[0].mask(value);
         assert_eq!(mask(b"prog_load:0x1"), Ok(0x21));
         assert_eq!(mask(b"0x1:prog_load"), Ok(0x21));
         assert_eq!(mask(b"0x1:2:prog_load"), Ok(0x23));
@@ -515,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn masks_show_by_name_then_in_hex() {
+    fn masks_show_by_name() {
         assert_eq!(options([0; 4]).shown(), "");
         let all = options([!0, 1 << 2 | 1 << 1, 1 << 40 | 1, 0]).shown();
         assert_eq!(

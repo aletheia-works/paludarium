@@ -6494,7 +6494,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   UAPI の列挙の名前（大文字小文字を問わず、`BPF_`、`BPF_MAP_TYPE_`、`BPF_PROG_TYPE_` の
   接頭辞を除いたもの）、数（`EINVAL`、`ERANGE`）、`any` を `:` でつないで受け取り、
   それぞれのビットを足し合わせます。`CAP_SYS_ADMIN` を求めます（`EPERM`）。mountinfo は `bpf_show_options` と同じく、マウントの
-  ルートの今の所有者とモード（`chmod` や `chown` のあとのもの）に続けて、名前、`any`、16 進数で
+  ルートの今の所有者とモード（`chmod` や `chown` のあとのもの）に続けて、名前か `any` で
   見せます。`statfs` は `BPF_FS_MAGIC` で、大きさも inode もなく、
   マウントし直しはスーパーブロックのフラグだけを変えます。どちらのコマンドも自分のフラグ
   （`BPF_F_PATH_FD`、取得では `BPF_F_RDONLY` か `BPF_F_WRONLY` のどちらか一方）だけを受け取り、

@@ -7724,7 +7724,7 @@ kernel.
   `BPF_MAP_TYPE_` or `BPF_PROG_TYPE_` prefix), numbers (`EINVAL`, `ERANGE`)
   or `any`, joined by `:`, each adding its bits, and need `CAP_SYS_ADMIN`
   (`EPERM`); mountinfo
-  shows them as `bpf_show_options` does, by name, `any` or in hex, after
+  shows them as `bpf_show_options` does, by name or as `any`, after
   the mount root's owner and mode as they are now (a `chmod` or `chown` of
   it shows). Its
   `statfs` is `BPF_FS_MAGIC`, with no size and no inodes, and a remount

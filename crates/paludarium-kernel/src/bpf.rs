@@ -2874,20 +2874,17 @@ const LISTS: usize = 5;
 /// they are taken from: each element on it has a stamp, smaller than
 /// every other's when it is put at the front.
 ///
-/// The data structure is this file's own; the steps that choose a key to
-/// evict are Linux's, kept as they were, because which key goes is what a
-/// program sees (the tests fix it with digests of long traces, and the
-/// differential tests compare it with Linux). Its documentation
-/// (`map_hash.rst`, "LRU hash eviction") and the commit that brought the
-/// lists (3a08c2fd7634) describe the steps: a key is put on the CPU's
-/// pending list; a program's lookup sets its reference. When the CPU's
-/// free batch is empty, the pending keys go to the active list
-/// (referenced) or the inactive one, the lists are rotated, and a batch of
-/// `target_free` is taken from the free list, or failing that, shrunk off
-/// the inactive list's back. A per-CPU LRU (`BPF_F_NO_COMMON_LRU`) has no
-/// batches: an element is taken from the free list and put on the
-/// inactive one, and an empty free list is shrunk by
-/// [`PER_CPU_FREE_TARGET`].
+/// Which key goes when one must is what a program sees, so it is Linux's
+/// choice (`map_hash.rst`, "LRU hash eviction", and 3a08c2fd7634): how many
+/// elements are looked at, how many are made free, and when. A test fixes
+/// it operation by operation, and the differential tests compare it with
+/// Linux. How it is come to is this file's own: what is looked at is listed
+/// first, then told apart by whether it was referenced, then moved.
+///
+/// A common LRU keeps new keys pending until the CPU needs free elements,
+/// which it makes `takes` at a time. With lists for each CPU
+/// (`BPF_F_NO_COMMON_LRU`) a key is at once on the inactive list, and the
+/// keys in use are looked at for each element taken.
 struct Lru {
     /// Each list's elements by stamp.
     lists: [BTreeMap<i64, usize>; LISTS],
@@ -2903,30 +2900,29 @@ struct Lru {
     values: Vec<Option<Cell>>,
     /// The hash table: which element holds each key.
     table: BTreeMap<Vec<u8>, usize>,
-    /// Where the inactive list's next rotation starts: an element on it,
+    /// Where the inactive list is looked over from next: an element on it,
     /// or `None`, before its front.
     cursor: Option<usize>,
-    /// How many free elements a shrinking makes: a common LRU's batch size
-    /// (`target_free`), or a per-CPU one's [`PER_CPU_FREE_TARGET`]; and
-    /// how many elements one rotation or shrinking looks at.
-    target_free: usize,
-    scans: usize,
-    per_cpu: bool,
+    /// How many elements of a list are looked at, at a time.
+    looks: usize,
+    /// How many elements are made free at a time.
+    takes: usize,
+    /// The list new keys' elements are taken from, and the one they go on.
+    ready: List,
+    arrivals: List,
 }
 
-/// How many elements a common LRU's rotation looks at, and the most a
-/// batch takes.
-const COMMON_SCANS: usize = 128;
-/// How many a per-CPU LRU's looks at.
-const PER_CPU_SCANS: usize = 4;
-/// How many elements a per-CPU LRU frees when its free list is empty, 4
-/// as its scans are, but a number of its own.
-const PER_CPU_FREE_TARGET: usize = 4;
+/// How many elements a common LRU looks at, and the most it makes free.
+const COMMON_LOOKS: usize = 128;
+/// How many lists for each CPU look at.
+const PER_CPU_LOOKS: usize = 4;
+/// How many they make free, a number of its own though it is the same.
+const PER_CPU_TAKES: usize = 4;
 
 impl Lru {
     /// Every element free, the last one first. A common LRU has all of
-    /// them and batches of half a CPU's share, from 1 to 128; a per-CPU
-    /// one has this CPU's share.
+    /// them and makes half a CPU's share free at a time, from 1 to 128;
+    /// with lists for each CPU there is this one's share.
     fn new(max_entries: u32, cpus: u64, per_cpu: bool) -> Lru {
         let share = (u64::from(max_entries) / cpus.max(1)) as usize;
         let elements = if per_cpu { share } else { max_entries as usize };
@@ -2939,13 +2935,18 @@ impl Lru {
             values: vec![None; elements],
             table: BTreeMap::new(),
             cursor: None,
-            target_free: if per_cpu {
-                PER_CPU_FREE_TARGET
+            looks: if per_cpu { PER_CPU_LOOKS } else { COMMON_LOOKS },
+            takes: if per_cpu {
+                PER_CPU_TAKES
             } else {
-                (share / 2).clamp(1, COMMON_SCANS)
+                (share / 2).clamp(1, COMMON_LOOKS)
             },
-            scans: if per_cpu { PER_CPU_SCANS } else { COMMON_SCANS },
-            per_cpu,
+            ready: if per_cpu { List::Free } else { List::LocalFree },
+            arrivals: if per_cpu {
+                List::Inactive
+            } else {
+                List::Pending
+            },
         };
         for i in 0..elements {
             lru.on[i] = (List::Free, i64::MAX);
@@ -2971,25 +2972,26 @@ impl Lru {
         self.list(list).values().next_back().copied()
     }
 
-    /// The element next to `i` on its list, towards the front or the back.
-    fn before(&self, i: usize) -> Option<usize> {
-        let (list, stamp) = self.on[i];
-        self.list(list).range(..stamp).next_back().map(|(_, &e)| e)
+    /// Up to `n` elements of a list from its back, the first to go first.
+    fn oldest(&self, list: List, n: usize) -> Vec<usize> {
+        self.list(list).values().rev().take(n).copied().collect()
     }
 
-    fn after(&self, i: usize) -> Option<usize> {
-        let (list, stamp) = self.on[i];
-        self.list(list).range(stamp + 1..).next().map(|(_, &e)| e)
+    /// The element of the inactive list next to the place `stamp` is at,
+    /// towards the front.
+    fn inactive_before(&self, stamp: i64) -> Option<usize> {
+        let next = self.list(List::Inactive).range(..stamp).next_back();
+        next.map(|(_, &i)| i)
     }
 
     /// `i` put at the front of `list`, off the list it was on. Taking the
-    /// element the inactive list's next rotation starts at moves that
-    /// start one towards the front.
+    /// element the inactive list is looked over from next moves that place
+    /// one towards the front.
     fn put(&mut self, i: usize, list: List) {
-        if self.cursor == Some(i) {
-            self.cursor = self.before(i);
-        }
         let (old, stamp) = self.on[i];
+        if self.cursor == Some(i) {
+            self.cursor = self.inactive_before(stamp);
+        }
         self.lists[old as usize].remove(&stamp);
         self.front -= 1;
         self.on[i] = (list, self.front);
@@ -3002,190 +3004,104 @@ impl Lru {
         self.put(i, list);
     }
 
-    /// Takes the element's key out of the table, if it still holds it.
-    fn take_out(&mut self, i: usize) -> bool {
-        if self.table.get(&self.keys[i]) == Some(&i) {
-            self.table.remove(&self.keys[i]);
-            // Its value is no longer the map's: a program that still
-            // points at it is its only holder.
-            self.values[i] = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The active list, when the inactive one has fewer: from its back,
-    /// up to a rotation's elements, the referenced ones back to its front
-    /// and the rest to the inactive list's, all unreferenced.
-    fn rotate_active(&mut self) {
-        let mut scan = Vec::new();
-        let mut at = self.back_of(List::Active);
-        while let Some(i) = at {
-            if scan.len() == self.scans {
-                break;
-            }
-            scan.push(i);
-            at = self.before(i);
-        }
-        for i in scan {
-            let to = if self.referenced[i] {
-                List::Active
-            } else {
-                List::Inactive
-            };
-            self.refile(i, to);
-        }
-    }
-
-    /// The inactive list in a circle, from the start the last rotation
-    /// left, towards the front and on from the back, up to a rotation's
-    /// elements, ending after the one past the start: the referenced ones
-    /// go to the active list's front. The next starts before the last one
-    /// looked at.
-    fn rotate_inactive(&mut self) {
-        if self.len(List::Inactive) == 0 {
-            return;
-        }
-        // The circle's next after an element, and before one, past the
-        // place before the front (`None`).
-        let circle_after = |lru: &Lru, at: Option<usize>| match at {
-            Some(i) => lru.after(i),
-            None => lru.front_of(List::Inactive),
-        };
-        let stop = circle_after(self, self.cursor).or_else(|| self.front_of(List::Inactive));
-        let mut at = self.cursor;
-        let mut start = None;
-        let mut looked = 0;
-        while looked < self.scans {
-            let Some(i) = at else {
-                at = self.back_of(List::Inactive);
-                continue;
-            };
-            start = self.before(i);
-            if self.referenced[i] {
-                self.refile(i, List::Active);
-            }
-            if Some(i) == stop {
-                break;
-            }
-            at = start;
-            looked += 1;
-        }
-        self.cursor = start;
-    }
-
-    fn rotate(&mut self) {
-        if self.len(List::Inactive) < self.len(List::Active) {
-            self.rotate_active();
-        }
-        self.rotate_inactive();
-    }
-
-    /// Up to `want` keys evicted onto `to`: from the inactive list's back,
-    /// within a rotation's elements, a referenced one going back to the
-    /// active list. If none goes, the first key from the back of the
-    /// inactive list, or if it is empty of the active one, is evicted
-    /// whatever its reference.
-    fn shrink(&mut self, want: usize, to: List) {
-        let (mut at, mut looked, mut evicted) = (self.back_of(List::Inactive), 0, 0);
-        while let Some(i) = at {
-            let next = self.before(i);
-            if self.referenced[i] {
-                self.refile(i, List::Active);
-            } else if self.take_out(i) {
-                self.put(i, to);
-                evicted += 1;
-                if evicted == want {
-                    break;
-                }
-            }
-            looked += 1;
-            if looked == self.scans {
-                break;
-            }
-            at = next;
-        }
-        if evicted > 0 {
-            return;
-        }
-        let from = if self.len(List::Inactive) > 0 {
-            List::Inactive
-        } else {
+    /// The element of a key in use put where its reference says, which is
+    /// spent: on the active list, or without one on the inactive.
+    fn sort(&mut self, i: usize) {
+        let list = if self.referenced[i] {
             List::Active
+        } else {
+            List::Inactive
         };
-        let mut at = self.back_of(from);
-        while let Some(i) = at {
-            let next = self.before(i);
-            if self.take_out(i) {
-                self.put(i, to);
-                return;
-            }
-            at = next;
-        }
+        self.refile(i, list);
     }
 
-    /// A batch for the CPU: the pending keys onto the lists, oldest first,
-    /// a rotation, then free elements from the free list's front, and
-    /// what it lacks shrunk off.
-    fn take_batch(&mut self) {
-        while let Some(i) = self.back_of(List::Pending) {
-            let to = if self.referenced[i] {
-                List::Active
-            } else {
-                List::Inactive
-            };
-            self.refile(i, to);
-        }
-        self.rotate();
-        let mut taken = 0;
-        while taken < self.target_free
-            && let Some(i) = self.front_of(List::Free)
-        {
-            self.put(i, List::LocalFree);
-            taken += 1;
-        }
-        if taken < self.target_free {
-            self.shrink(self.target_free - taken, List::LocalFree);
-        }
+    /// Takes the key of an element in use out of the table.
+    fn give_up(&mut self, i: usize) {
+        let held = self.table.remove(&self.keys[i]);
+        debug_assert_eq!(held, Some(i), "an element in use holds its key");
+        // Its value is no longer the map's: a program that still points at
+        // it is its only holder.
+        self.values[i] = None;
     }
 
-    /// With no free element anywhere: the oldest pending key, an
-    /// unreferenced one first, whose element is taken back.
-    fn steal_pending(&mut self) -> Option<usize> {
-        for any in [false, true] {
-            let mut at = self.back_of(List::Pending);
-            while let Some(i) = at {
-                if (any || !self.referenced[i]) && self.take_out(i) {
-                    return Some(i);
-                }
-                at = self.before(i);
+    /// Looks over the keys in use. Where more are active than not, the
+    /// oldest active ones are sorted again. Then, of the inactive ones, the
+    /// referenced become active, among those after the ones looked at last
+    /// time, going round from the front to the back.
+    fn look_over(&mut self) {
+        if self.len(List::Inactive) < self.len(List::Active) {
+            for i in self.oldest(List::Active, self.looks) {
+                self.sort(i);
             }
         }
-        None
+        let inactive = self.list(List::Inactive);
+        // Before the front, or on the list.
+        let from = self.cursor.map_or(i64::MIN, |i| self.on[i].1);
+        let first = inactive.range(..=from).rev();
+        let round = first.chain(inactive.range(from + 1..).rev());
+        let seen: Vec<(i64, usize)> = round.take(self.looks).map(|(&s, &i)| (s, i)).collect();
+        let Some(&(end, _)) = seen.last() else {
+            return;
+        };
+        for (_, i) in seen {
+            if self.referenced[i] {
+                self.sort(i);
+            }
+        }
+        self.cursor = self.inactive_before(end);
+    }
+
+    /// Gives up to `want` keys up, their elements onto `to`: the oldest
+    /// inactive ones without a reference, of those looked at. The
+    /// referenced ones passed on the way become active. If that gives none,
+    /// the oldest key goes whatever its reference, an active one only if
+    /// none is inactive.
+    fn evict(&mut self, want: usize, to: List) {
+        let mut seen = self.oldest(List::Inactive, self.looks);
+        // None past the last one that goes is looked at.
+        let going = seen.iter().enumerate();
+        let mut going = going.filter(|&(_, &i)| !self.referenced[i]);
+        if let Some((last, _)) = going.nth(want - 1) {
+            seen.truncate(last + 1);
+        }
+        let (used, mut unused): (Vec<_>, Vec<_>) =
+            seen.into_iter().partition(|&i| self.referenced[i]);
+        for i in used {
+            self.sort(i);
+        }
+        if unused.is_empty() {
+            let oldest = self.back_of(List::Inactive);
+            unused.extend(oldest.or_else(|| self.back_of(List::Active)));
+        }
+        for i in unused {
+            self.give_up(i);
+            self.put(i, to);
+        }
     }
 
     /// An element for a new key, which may evict another.
     fn take_free(&mut self) -> Option<usize> {
-        if self.per_cpu {
-            self.rotate();
-            if self.len(List::Free) == 0 {
-                self.shrink(self.target_free, List::Free);
+        if self.ready == List::Free || self.len(self.ready) == 0 {
+            for i in self.oldest(List::Pending, usize::MAX) {
+                self.sort(i);
             }
-            let i = self.front_of(List::Free)?;
-            self.refile(i, List::Inactive);
-            return Some(i);
+            self.look_over();
         }
-        if self.len(List::LocalFree) == 0 {
-            self.take_batch();
+        if self.len(self.ready) == 0 {
+            let free = self.list(List::Free).values();
+            let free: Vec<usize> = free.take(self.takes).copied().collect();
+            let lacking = self.takes - free.len();
+            for i in free {
+                self.put(i, self.ready);
+            }
+            if lacking > 0 {
+                self.evict(lacking, self.ready);
+            }
         }
-        let i = match self.front_of(List::LocalFree) {
-            Some(i) => i,
-            // Every other CPU's lists are empty: the pending ones are
-            // the only keys left to take.
-            None => self.steal_pending()?,
-        };
-        self.refile(i, List::Pending);
+        // Where none was free, one key in use at least was given up: none is
+        // pending by then. (Linux takes another CPU's pending one last.)
+        let i = self.front_of(self.ready)?;
+        self.refile(i, self.arrivals);
         Some(i)
     }
 
@@ -3195,7 +3111,7 @@ impl Lru {
         // A free element holds no value: not one a refused update put
         // there, nor a replaced key's old one.
         self.values[i] = None;
-        if !self.per_cpu && self.on[i].0 == List::Pending {
+        if self.on[i].0 == List::Pending {
             self.refile(i, List::LocalFree);
         } else {
             self.refile(i, List::Free);

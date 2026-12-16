@@ -8015,6 +8015,73 @@ mod pid_namespaces {
             assert!(timers.contains(notify), "{gone} {timers}");
         }
     }
+    /// A `SIGEV_THREAD_ID` timer whose thread has ended signals no later
+    /// thread of that ID, and one on that thread's CPU clock is not on the
+    /// later one's (ESRCH), as Linux keeps the `struct pid` itself.
+    #[test]
+    fn a_timer_of_an_ended_thread_does_not_signal_the_next_to_have_its_id() {
+        let (mut k, mut t, m) = setup();
+        let clone = [0x10900, 0, 0, 0, 0, 0];
+        let tid = syscall(&mut k, &mut t, &m, 56, clone);
+        let (mut first, mut ft) = k.take_child().unwrap();
+        // SIGEV_THREAD_ID with SIGUSR1, in 1 ns, to that ID.
+        let timer = |k: &mut Kernel, t: &mut Thread| {
+            for (at, word) in [(0, 0), (8, 4 << 32 | 10), (16, tid)] {
+                m.write_u64(GuestAddr(DATA + at), word).unwrap();
+            }
+            let create = [1, DATA, DATA + 64, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 222, create), 0);
+            let id = m.read_u64(GuestAddr(DATA + 64)).unwrap() as u32;
+            for (at, word) in [0, 0, 0, 1].into_iter().enumerate() {
+                m.write_u64(GuestAddr(DATA + 8 * at as u64), word).unwrap();
+            }
+            let set = [u64::from(id), 0, DATA, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 223, set), 0);
+        };
+        timer(&mut k, &mut t);
+        // One on that thread's CPU clock, and what setting it gives.
+        let clock = u64::from(!(tid as u32) << 3 | 6);
+        let on_clock = |k: &mut Kernel, t: &mut Thread| {
+            let create = [clock, 0, DATA + 72, 0, 0, 0];
+            assert_eq!(syscall(k, t, &m, 222, create), 0);
+            m.read_u64(GuestAddr(DATA + 72)).unwrap() as u32
+        };
+        let set = |k: &mut Kernel, t: &mut Thread, id: u32| {
+            for (at, word) in [0, 0, 1 << 20, 0].into_iter().enumerate() {
+                m.write_u64(GuestAddr(DATA + 8 * at as u64), word).unwrap();
+            }
+            syscall(k, t, &m, 223, [u64::from(id), 0, DATA, 0, 0, 0])
+        };
+        let old = on_clock(&mut k, &mut t);
+        assert_eq!(set(&mut k, &mut t, old), 0);
+        syscall(&mut first, &mut ft, &m, 60, [0; 6]);
+        first.finish_thread(&ft, &m);
+        // Another thread takes the ID (clone3's set_tid).
+        let mut args = [0u64; 11];
+        (args[0], args[8], args[9]) = (0x10900, DATA + 128, 1);
+        let bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.write(GuestAddr(DATA), &bytes).unwrap();
+        m.write_u64(GuestAddr(DATA + 128), tid).unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 435, [DATA, 88, 0, 0, 0, 0]),
+            tid
+        );
+        let (mut next, mut nt) = k.take_child().unwrap();
+        nt.state.signal_mask = 1 << 9;
+        let pending = |k: &mut Kernel, nt: &mut Thread| {
+            assert_eq!(syscall(k, nt, &m, 127, [DATA, 8, 0, 0, 0, 0]), 0);
+            m.read_u64(GuestAddr(DATA)).unwrap()
+        };
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(pending(&mut next, &mut nt), 0);
+        assert_eq!(set(&mut k, &mut t, old), e(Errno(3)));
+        let new = on_clock(&mut k, &mut t);
+        assert_eq!(set(&mut k, &mut t, new), 0);
+        // One made for this thread reaches it.
+        timer(&mut k, &mut t);
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(pending(&mut next, &mut nt), 1 << 9);
+    }
     /// A message queue keeps the registration of a process that shared its
     /// descriptors, and so closed none as it ended, with the number it had.
     #[test]

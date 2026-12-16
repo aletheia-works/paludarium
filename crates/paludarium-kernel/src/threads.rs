@@ -1899,6 +1899,13 @@ impl ThreadGroup {
         inbox.attach(Arc::clone(&self.discards), self.signal_arrivals());
         inbox.follow_actions(Arc::clone(&self.actions));
         let wake = inbox.wake_token();
+        // Before it is a member, so before a timer can name it.
+        if !self.has_member(tid) {
+            self.timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_thread(tid);
+        }
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         let owner = self.exec_owner.load(Ordering::SeqCst);
         if owner != 0 && owner != tid {

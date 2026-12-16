@@ -105,6 +105,20 @@ impl Timers {
     pub(crate) fn clear(&mut self) {
         self.table.clear();
     }
+    /// Thread `tid` joins the process: a timer that signals an earlier
+    /// thread of that ID, or is on its CPU clock, is that thread's alone
+    /// (Linux keeps its `struct pid`, whose thread is gone), and names no
+    /// thread (ID 0) from now on.
+    pub(crate) fn forget_thread(&mut self, tid: u32) {
+        for timer in self.table.values_mut() {
+            if let Some(thread) = timer.thread.as_mut().filter(|thread| thread.id == tid) {
+                *thread = crate::processes::TaskRef::default();
+            }
+            if timer.clock == TimerClock::Thread(tid) {
+                timer.clock = TimerClock::Thread(0);
+            }
+        }
+    }
     /// The timers `/proc/<pid>/timers` lists, by ID, newest first, as
     /// Linux's `signal->posix_timers` list puts each new one at its head.
     /// One whose signal is kept aside ([`PosixTimer::aside`]) is listed too:

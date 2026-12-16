@@ -8619,6 +8619,7 @@ fn write_io_with(
         .as_any()
         .and_then(|a| a.downcast_ref::<crate::inet::InetSocket>())
     {
+        socket.landlock_send(c, None, 0)?;
         let ids = (c.process.credentials.uid, c.process.credentials.gid);
         return write_with(c, file, bytes, nosignal, dontwait, |b| {
             socket.write_as(b, ids)

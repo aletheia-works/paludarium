@@ -1876,10 +1876,11 @@ still follow 7.0 and are moving to master
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests do not compare these; unit tests cover them. A
   socket's `system.sockprotoname`, which both have, is missing here.
-- **Landlock**: ABI version 9 is the newest there; what versions 10 to 12 add
-  in Linux master is missing. Linux 7.0 has version 8, so unit tests cover
-  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), not the
-  differential tests. The logging flags are
+- **Landlock**: ABI version 10 is the newest there; what versions 11 and 12
+  add in Linux master is missing. Linux 7.0 has version 8, so unit tests cover
+  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6) and version
+  10's UDP rights (9a8ed15ce224, e61247a2e694) and quiet masks
+  (29752205db5f), not the differential tests. The logging flags are
   taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
   `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
   privileges (`EPERM`), where Linux 7.0 does the opposite; a unit test covers

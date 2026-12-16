@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The ABI version `LANDLOCK_CREATE_RULESET_VERSION` reports.
-const ABI: u64 = 9;
+const ABI: u64 = 10;
 const CREATE_RULESET_VERSION: u64 = 1;
 const CREATE_RULESET_ERRATA: u64 = 2;
 /// The errata `LANDLOCK_CREATE_RULESET_ERRATA` reports, as Linux's
@@ -43,6 +43,7 @@ const CREATE_RULESET_ERRATA: u64 = 2;
 const ERRATA: u64 = 0b1_1111;
 const RULE_PATH_BENEATH: u64 = 1;
 const RULE_NET_PORT: u64 = 2;
+const ADD_RULE_QUIET: u32 = 1;
 /// Linux's `LANDLOCK_MAX_NUM_LAYERS`.
 const MAX_LAYERS: usize = 16;
 
@@ -68,10 +69,12 @@ const RESOLVE_UNIX: u64 = 1 << 16;
 pub(crate) const FS: u64 = (1 << 17) - 1;
 /// The rights a rule on a file that is not a directory may grant.
 const ACCESS_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX;
-pub(crate) const BIND_TCP: u64 = 1 << 0;
-pub(crate) const CONNECT_TCP: u64 = 1 << 1;
+const BIND_TCP: u64 = 1 << 0;
+const CONNECT_TCP: u64 = 1 << 1;
+const BIND_UDP: u64 = 1 << 2;
+const CONNECT_SEND_UDP: u64 = 1 << 3;
 /// Every network access right of this ABI.
-const NET: u64 = (1 << 2) - 1;
+const NET: u64 = (1 << 4) - 1;
 pub(crate) const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 pub(crate) const SCOPE_SIGNAL: u64 = 1 << 1;
 /// Every scope of this ABI.
@@ -92,6 +95,9 @@ pub(crate) struct Ruleset {
     handled: u64,
     handled_net: u64,
     scoped: u64,
+    /// Whether it names file and network rights whose denials are not to be
+    /// logged, for rules to mark what that holds for.
+    quiet: (bool, bool),
     rules: Mutex<BTreeMap<Object, u64>>,
     ports: Mutex<BTreeMap<u16, u64>>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
@@ -111,7 +117,7 @@ struct Layer {
     scopes: u64,
     /// What its rules allow on and beneath each object.
     rules: BTreeMap<Object, u64>,
-    /// What its rules allow on each TCP port.
+    /// What its rules allow on each port.
     ports: BTreeMap<u16, u64>,
 }
 
@@ -180,6 +186,18 @@ impl Landlock {
     /// The domain's layers, the oldest first.
     fn layers(&self) -> &[Arc<Layer>] {
         self.0.as_deref().map_or(&[], |d| &d.0)
+    }
+    /// Whether a layer handles the network right `right`.
+    fn handles_net(&self, right: u64) -> bool {
+        self.layers().iter().any(|layer| layer.net & right != 0)
+    }
+    /// Whether every layer that handles the network right `right` allows it
+    /// on `port`.
+    fn on_port(&self, port: u16, right: u64) -> bool {
+        let allows = |layer: &Layer| layer.ports.get(&port).is_some_and(|r| r & right != 0);
+        self.layers()
+            .iter()
+            .all(|layer| layer.net & right == 0 || allows(layer))
     }
     /// Whether what this domain is for lives inside `layer`.
     fn inside(&self, layer: &Layer) -> bool {
@@ -356,31 +374,58 @@ pub(crate) fn ioctl(allowed: u64, stat: &FileStat, command: u32) -> Result<(), E
     }
 }
 
-/// `bind` (`BIND_TCP`) or `connect` (`CONNECT_TCP`) of a TCP socket of `v6`
-/// or IPv4 to the address `raw`, before the protocol looks at it: `EACCES`
+/// What a socket does with the address it is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Names {
+    Bind,
+    Connect,
+    /// Sends a datagram to it.
+    Send,
+}
+
+/// Whether a TCP socket, or a UDP one for `udp`, of `v6` or IPv4 may do
+/// `what` with the address `raw`, before the protocol looks at it: `EACCES`
 /// when a layer does not allow the port, after what [`port_of`] finds wrong.
-pub(crate) fn socket(c: &Context<'_>, v6: bool, raw: &[u8], request: u64) -> Result<(), Errno> {
-    let layers = c.process.credentials.landlock.layers();
-    let mut asked = layers.iter().filter(|l| l.net & request != 0).peekable();
-    if asked.peek().is_none() {
+pub(crate) fn socket(
+    c: &Context<'_>,
+    (udp, v6): (bool, bool),
+    raw: &[u8],
+    what: Names,
+) -> Result<(), Errno> {
+    let right = match (udp, what) {
+        (false, Names::Bind) => BIND_TCP,
+        (false, _) => CONNECT_TCP,
+        (true, Names::Bind) => BIND_UDP,
+        (true, _) => CONNECT_SEND_UDP,
+    };
+    let landlock = &c.process.credentials.landlock;
+    if !landlock.handles_net(right) {
         return Ok(());
     }
-    let Some(port) = port_of(v6, raw, request == BIND_TCP)? else {
-        return Ok(());
-    };
-    if asked.all(|l| l.ports.get(&port).is_some_and(|rule| rule & request != 0)) {
+    match port_of(v6, raw, what)? {
+        Some(port) if !landlock.on_port(port, right) => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a UDP socket without a port may be given one as it connects or
+/// sends: where it may bind to port 0, which asks for any.
+pub(crate) fn any_udp_port(c: &Context<'_>) -> Result<(), Errno> {
+    if c.process.credentials.landlock.on_port(0, BIND_UDP) {
         Ok(())
     } else {
         Err(Errno::EACCES)
     }
 }
 
-/// The TCP port the address `raw` names for a socket of `v6` or IPv4 that
-/// binds or else connects; none for one that asks for no port: `AF_UNSPEC`,
-/// which dissolves a connection, and a family that is neither IPv4's nor
-/// IPv6's, which is the protocol's to refuse. Too short an address is
-/// `EINVAL`, and so is the other family's.
-fn port_of(v6: bool, raw: &[u8], binds: bool) -> Result<Option<u16>, Errno> {
+/// The port the address `raw` names for a socket of `v6` or IPv4 that does
+/// `what` with it; none for one that asks for no port: `AF_UNSPEC` to
+/// connect, which undoes a connection, and a family that is neither IPv4's
+/// nor IPv6's, which is the protocol's to refuse. Too short an address is
+/// `EINVAL`, and so is the other family's. A datagram to an `AF_UNSPEC`
+/// address goes to IPv4's from an IPv4 socket and is `EACCES` from an IPv6
+/// one, which another thread may be turning into an IPv4 one.
+fn port_of(v6: bool, raw: &[u8], what: Names) -> Result<Option<u16>, Errno> {
     const UNSPEC: u16 = 0;
     const V4: u16 = 2;
     const V6: u16 = 10;
@@ -389,19 +434,24 @@ fn port_of(v6: bool, raw: &[u8], binds: bool) -> Result<Option<u16>, Errno> {
         return Err(Errno::EINVAL);
     };
     let family = u16::from_le_bytes([a, b]);
-    if !matches!(family, V4 | V6) && (family != UNSPEC || !binds) {
-        return Ok(None);
-    }
-    // To bind, AF_UNSPEC stands for the socket's own family. An IPv6 address
-    // may lack its last field, the scope.
-    let as_v6 = family == V6 || family == UNSPEC && v6;
+    let as_v6 = match (family, what) {
+        (UNSPEC, Names::Connect) => return Ok(None),
+        (UNSPEC, Names::Send) if v6 => return Err(Errno::EACCES),
+        // It stands for the socket's own family.
+        (UNSPEC, _) => v6,
+        (V4, _) => false,
+        (V6, _) => true,
+        _ => return Ok(None),
+    };
+    // An IPv6 address may lack its last field, the scope.
     if raw.len() < if as_v6 { 24 } else { 16 } {
         return Err(Errno::EINVAL);
     }
+    let binds = family == UNSPEC && what == Names::Bind;
     match rest {
         // IPv6 does not bind one, and IPv4 only the address 0.0.0.0.
-        _ if family == UNSPEC && v6 => Err(EAFNOSUPPORT),
-        [_, _, ip @ ..] if family == UNSPEC && !ip.starts_with(&[0; 4]) => Err(EAFNOSUPPORT),
+        _ if binds && v6 => Err(EAFNOSUPPORT),
+        [_, _, ip @ ..] if binds && !ip.starts_with(&[0; 4]) => Err(EAFNOSUPPORT),
         &[high, low, ..] if as_v6 == v6 => Ok(Some(u16::from_be_bytes([high, low]))),
         _ => Err(Errno::EINVAL),
     }
@@ -614,8 +664,9 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         };
     }
     // copy_min_struct_from_user: at least handled_access_fs, then
-    // handled_access_net and scoped, the fields of this ABI; any other byte
-    // the caller gives must be zero.
+    // handled_access_net, scoped and, of each of the three, what of it is not
+    // to be logged when denied, the fields of this ABI; any other byte the
+    // caller gives must be zero.
     if attr == 0 {
         return Err(Errno::EFAULT);
     }
@@ -630,15 +681,19 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         .read(GuestAddr(attr), &mut bytes)
         .map_err(|_| Errno::EFAULT)?;
     if bytes
-        .get(24..)
+        .get(48..)
         .is_some_and(|rest| rest.iter().any(|b| *b != 0))
     {
         return Err(Errno(7));
     }
-    bytes.resize(24, 0);
+    bytes.resize(48, 0);
     let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
     let (handled, handled_net, scoped) = (field(0), field(8), field(16));
     if handled & !FS != 0 || handled_net & !NET != 0 || scoped & !SCOPE != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (quiet, quiet_net, quiet_scoped) = (field(24), field(32), field(40));
+    if quiet & !handled != 0 || quiet_net & !handled_net != 0 || quiet_scoped & !scoped != 0 {
         return Err(Errno::EINVAL);
     }
     if handled == 0 && handled_net == 0 && scoped == 0 {
@@ -649,6 +704,7 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         handled,
         handled_net,
         scoped,
+        quiet: (quiet != 0, quiet_net != 0),
         rules: Mutex::default(),
         ports: Mutex::default(),
     });
@@ -657,18 +713,22 @@ pub(crate) fn sys_create_ruleset(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64
         .map(u64::from)
 }
 
-/// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)`.
+/// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)`. With
+/// `LANDLOCK_ADD_RULE_QUIET` a rule may allow nothing, and its ruleset has to
+/// name rights of its kind that are not to be logged; nothing is logged here.
 pub(crate) fn sys_add_rule(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
-    if a[3] as u32 != 0 {
-        return Err(Errno::EINVAL);
-    }
+    let quiet = match a[3] as u32 {
+        0 => false,
+        ADD_RULE_QUIET => true,
+        _ => return Err(Errno::EINVAL),
+    };
     let file = ruleset(c, a[0])?;
     let Some(ruleset) = file.as_any().and_then(|f| f.downcast_ref::<Ruleset>()) else {
         return Err(Errno(77));
     };
     match a[1] as u32 as u64 {
         RULE_PATH_BENEATH => {}
-        RULE_NET_PORT => return add_port(c, ruleset, a[2]),
+        RULE_NET_PORT => return add_port(c, ruleset, a[2], quiet),
         _ => return Err(Errno::EINVAL),
     }
     let mut attr = [0u8; 12];
@@ -677,10 +737,10 @@ pub(crate) fn sys_add_rule(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         .map_err(|_| Errno::EFAULT)?;
     let allowed = u64::from_le_bytes(attr[..8].try_into().unwrap_or([0; 8]));
     let parent_fd = i32::from_le_bytes(attr[8..].try_into().unwrap_or([0; 4]));
-    if allowed == 0 {
+    if allowed == 0 && !quiet {
         return Err(Errno(42)); // ENOMSG
     }
-    if allowed & !ruleset.handled != 0 {
+    if allowed & !ruleset.handled != 0 || quiet && !ruleset.quiet.0 {
         return Err(Errno::EINVAL);
     }
     let (object, directory) = crate::files::rule_object(c, parent_fd)?;
@@ -697,18 +757,18 @@ pub(crate) fn sys_add_rule(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
 }
 
 /// `add_rule_net_port`: a `landlock_net_port_attr` at `at`, the rights
-/// `allowed` on TCP port `port`.
-fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64) -> Result<u64, Errno> {
+/// `allowed` on port `port`.
+fn add_port(c: &Context<'_>, ruleset: &Ruleset, at: u64, quiet: bool) -> Result<u64, Errno> {
     let mut attr = [0u8; 16];
     c.mem
         .read(GuestAddr(at), &mut attr)
         .map_err(|_| Errno::EFAULT)?;
     let allowed = u64::from_le_bytes(attr[..8].try_into().unwrap_or([0; 8]));
     let port = u64::from_le_bytes(attr[8..].try_into().unwrap_or([0; 8]));
-    if allowed == 0 {
+    if allowed == 0 && !quiet {
         return Err(Errno(42)); // ENOMSG
     }
-    if allowed & !ruleset.handled_net != 0 {
+    if allowed & !ruleset.handled_net != 0 || quiet && !ruleset.quiet.1 {
         return Err(Errno::EINVAL);
     }
     let Ok(port) = u16::try_from(port) else {

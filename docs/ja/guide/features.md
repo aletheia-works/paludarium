@@ -8203,8 +8203,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   システムにあります（`EXDEV`）。Linux 6.10 以降は、呼び出し元と違う資格情報で
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
-- Landlock は、スレッドがアクセスできるファイルの階層と TCP のポート、ドメインの外で
-  届くものを、ABI バージョン 9 と errata 1〜5 の範囲で制限します。
+- Landlock は、スレッドがアクセスできるファイルの階層と TCP と UDP のポート、ドメインの外で
+  届くものを、ABI バージョン 10 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
   `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります）に対応し、
@@ -8222,7 +8222,14 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファイルの権利を扱わない層は、`REFER` を求めません。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
-  UDP と、`AF_UNSPEC` への `connect` は確かめません。unix ソケットのファイルを指定した
+  `AF_UNSPEC` への `connect` は確かめません。UDP のソケットの `bind` には
+  `LANDLOCK_ACCESS_NET_BIND_UDP` が、`connect` とアドレスを指定した送信には
+  `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` が要ります。まだポートのないソケットは、接続や
+  送信（アドレスの有無によらず）のときにポートを受け取るので、ポート 0 の `BIND_UDP` も
+  要ります。`AF_UNSPEC` のアドレスへのデータグラムは、IPv4 のソケットからは IPv4 の
+  アドレスへのものとして扱い、IPv6 のソケットからは断ります（`EACCES`）。ルールセットの
+  `quiet_*` のマスクと `LANDLOCK_ADD_RULE_QUIET` のルールは、引数を確かめるだけです。拒否を
+  記録しないので、ほかには何も変わりません。unix ソケットのファイルを指定した
   接続と送信には、そのファイルについての `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` が要ります
   （`EACCES`）。同じドメインか、その内側のドメインのスレッドが作ったソケットには要りません。ホワイトアウト（`mknod` が
   キャラクタデバイス 0 として作り、`RENAME_WHITEOUT` が残すもの）には `MAKE_REG` が

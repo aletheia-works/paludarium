@@ -9756,8 +9756,8 @@ one only with an `--allow-net`.
   (`EXDEV`). Linux 6.10 and later also refuse `AT_EMPTY_PATH` for a file
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
-- Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 9 with errata 1 to 5:
+- Landlock restricts a thread's access to file hierarchies and TCP and UDP
+  ports and what it may reach outside its domain, at ABI version 10 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9775,7 +9775,15 @@ one only with an `--allow-net`.
   (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
-  first; UDP and `connect` to `AF_UNSPEC` are not checked. Connecting or
+  first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs
+  `LANDLOCK_ACCESS_NET_BIND_UDP`, and its `connect` and a send to an address
+  `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`. One that has no port yet takes one
+  as it connects or sends, with or without an address, which needs
+  `BIND_UDP` for port 0. A datagram to an `AF_UNSPEC` address counts as one
+  to IPv4's from an IPv4 socket, and is refused from an IPv6 one (`EACCES`).
+  Rights in a ruleset's `quiet_*` masks and rules with
+  `LANDLOCK_ADD_RULE_QUIET` are checked and change nothing, as denials are
+  not logged. Connecting or
   sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
   for the file (`EACCES`), unless a thread of the same domain or of one below
   it made the socket. A whiteout, which

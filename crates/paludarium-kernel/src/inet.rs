@@ -5677,13 +5677,46 @@ impl InetSocket {
         options.device = device;
         self.ports().set_device(&self.this, device);
     }
-    /// Landlock's `socket_bind` and `socket_connect` hooks, which only a TCP
-    /// socket meets.
-    fn landlock(&self, c: &Context<'_>, raw: &[u8], request: u64) -> Result<(), Errno> {
-        if self.datagram {
-            return Ok(());
+    /// What Landlock has to say to this socket's use of the address `raw`.
+    /// A UDP socket that connects to one takes a port too.
+    fn landlock(
+        &self,
+        c: &Context<'_>,
+        raw: &[u8],
+        what: crate::landlock::Names,
+    ) -> Result<(), Errno> {
+        let kind = (self.datagram, self.family == Family::V6);
+        crate::landlock::socket(c, kind, raw, what)?;
+        if what == crate::landlock::Names::Connect && !raw.starts_with(&[0, 0]) {
+            self.landlock_port(c)?;
         }
-        crate::landlock::socket(c, self.family == Family::V6, raw, request)
+        Ok(())
+    }
+    /// The same of the port a UDP socket without one takes as it connects or
+    /// sends.
+    fn landlock_port(&self, c: &Context<'_>) -> Result<(), Errno> {
+        if self.datagram && self.lock().bound.is_none() {
+            crate::landlock::any_udp_port(c)?;
+        }
+        Ok(())
+    }
+    /// The same of a send to the address `to`, if any, with `flags`: a TCP
+    /// socket's is a connect with `MSG_FASTOPEN`, and else nothing to it.
+    pub(crate) fn landlock_send(
+        &self,
+        c: &Context<'_>,
+        to: Option<&[u8]>,
+        flags: u64,
+    ) -> Result<(), Errno> {
+        const MSG_FASTOPEN: u64 = 0x2000_0000;
+        match to {
+            Some(to) if self.datagram => self.landlock(c, to, crate::landlock::Names::Send)?,
+            Some(to) if flags & MSG_FASTOPEN != 0 => {
+                self.landlock(c, to, crate::landlock::Names::Connect)?;
+            }
+            _ => {}
+        }
+        self.landlock_port(c)
     }
     /// `bind` of a TCP or UDP socket, with Linux's checks in its order
     /// (`__inet_bind`, `__inet6_bind`). The guest's own addresses are the
@@ -7821,17 +7854,25 @@ pub(crate) fn linger(c: &mut Context<'_>, file: &Arc<dyn FileHandle>) {
     }
 }
 
-/// Reads a socket address of `len` bytes at `at` for `socket`, as
-/// `move_addr_to_kernel` (EINVAL past 128 bytes, EFAULT) and the protocol's
-/// checks: `None` for `AF_UNSPEC`, EINVAL when too short, EAFNOSUPPORT for
-/// another family. An IPv6 socket takes IPv4-mapped addresses.
-fn read_address(
+/// Where a send of `socket` with `flags` to the address `raw` goes, if it
+/// has one, once Landlock allows it: `None` for `AF_UNSPEC` of an IPv6 or a
+/// TCP socket, EINVAL when too short, EAFNOSUPPORT for another family. An
+/// IPv6 socket takes IPv4-mapped addresses.
+fn destination(
     c: &Context<'_>,
     socket: &InetSocket,
-    at: u64,
-    len: u64,
+    raw: Option<Vec<u8>>,
+    flags: u64,
 ) -> Result<Option<SocketAddr>, Errno> {
-    parse_address(socket.family, &read_raw(c, at, len)?)
+    socket.landlock_send(c, raw.as_deref(), flags)?;
+    let Some(mut raw) = raw else {
+        return Ok(None);
+    };
+    // `udp_sendmsg` takes one of no family as IPv4's.
+    if socket.datagram && socket.family == Family::V4 && raw.starts_with(&[0, 0]) {
+        raw[..2].copy_from_slice(&AF_INET.to_le_bytes());
+    }
+    parse_address(socket.family, &raw)
 }
 /// The `len` bytes of a socket address at `at`, as `move_addr_to_kernel`.
 pub(crate) fn read_raw(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Errno> {
@@ -7992,7 +8033,7 @@ pub(crate) fn dispatch(
         // bind, to the guest's own addresses
         49 => {
             let raw = read_raw(c, a[1], a[2])?;
-            socket.landlock(c, &raw, crate::landlock::BIND_TCP)?;
+            socket.landlock(c, &raw, crate::landlock::Names::Bind)?;
             socket.bind(&raw)
         }
         // listen
@@ -8014,10 +8055,11 @@ pub(crate) fn dispatch(
         44 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
             let to = if a[4] != 0 {
-                read_address(c, socket, a[4], a[5])?
+                Some(read_raw(c, a[4], a[5])?)
             } else {
                 None
             };
+            let to = destination(c, socket, to, a[3])?;
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -8052,7 +8094,7 @@ pub(crate) fn dispatch(
         46 => {
             let header = crate::sockets::message_header(c, a[1], false)?;
             let to = match header.name {
-                Some((at, len)) => read_address(c, socket, at, len as u64)?,
+                Some((at, len)) => Some(read_raw(c, at, len as u64)?),
                 None => None,
             };
             // ____sys_sendmsg: a control buffer past INT_MAX, or one that
@@ -8064,6 +8106,7 @@ pub(crate) fn dispatch(
             c.mem
                 .read(GuestAddr(header.control), &mut control)
                 .map_err(|_| Errno::EFAULT)?;
+            let to = destination(c, socket, to, a[2])?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
             // One that more may be added to is copied, as `__ip_append_data`
@@ -8267,7 +8310,7 @@ pub(crate) fn connect_raw(
     raw: &[u8],
     nowait: bool,
 ) -> Result<u64, Errno> {
-    socket.landlock(c, raw, crate::landlock::CONNECT_TCP)?;
+    socket.landlock(c, raw, crate::landlock::Names::Connect)?;
     socket.connect(c, parse_address(socket.family, raw)?, nowait)
 }
 /// What fits of a packet in ICMP's error: 576 bytes of IPv4 less its

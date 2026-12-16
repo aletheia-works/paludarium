@@ -5776,18 +5776,18 @@ fn landlock_restricts_access_beneath_its_rules() {
         assert_eq!(f.ret(3, &[fd]), 0);
     }
     // The version, and the attribute's checks.
-    assert_eq!(f.ret(444, &[0, 0, 1]), 9);
+    assert_eq!(f.ret(444, &[0, 0, 1]), 10);
     assert_eq!(f.ret(444, &[0, 0, 2]), 31);
     assert_eq!(f.ret(444, &[0, 0, 4]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 8, 1]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[0, 8, 0]), errno(Errno::EFAULT));
     assert_eq!(f.ret(444, &[DATA, 4, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(444, &[DATA, 4097, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA), &[0; 32]).unwrap();
+    f.mem.write(GuestAddr(DATA), &[0; 56]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 8, 0]), errno(Errno(42)));
-    f.mem.write(GuestAddr(DATA + 24), &[1]).unwrap();
-    assert_eq!(f.ret(444, &[DATA, 32, 0]), errno(Errno(7)));
-    f.mem.write(GuestAddr(DATA + 24), &[0]).unwrap();
+    f.mem.write(GuestAddr(DATA + 48), &[1]).unwrap();
+    assert_eq!(f.ret(444, &[DATA, 56, 0]), errno(Errno(7)));
+    f.mem.write(GuestAddr(DATA + 48), &[0]).unwrap();
     f.mem.write(GuestAddr(DATA + 16), &[4]).unwrap();
     assert_eq!(f.ret(444, &[DATA, 24, 0]), errno(Errno::EINVAL));
     f.mem.write(GuestAddr(DATA + 16), &[0]).unwrap();

@@ -1492,9 +1492,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
   そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
   ソケットの `system.sockprotoname` は、ここにはありません。
-- **Landlock**：ABI バージョン 9 までです。Linux master の 10〜12 で加わったものは
+- **Landlock**：ABI バージョン 10 までです。Linux master の 11 と 12 で加わったものは
   ありません。Linux 7.0 はバージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
-  （ae97330d1bd6）は差分テストでは比べず、単体テストで確かめています。記録のフラグは受け付けますが、何も記録しません。
+  （ae97330d1bd6）と、10 の UDP の権利（9a8ed15ce224、e61247a2e694）と
+  quiet のマスク（29752205db5f）は、差分テストでは比べず、単体テストで確かめています。記録のフラグは受け付けますが、何も記録しません。
   `landlock_restrict_self` は、Linux master（c2fe8b60b8e4）と同じく、スレッドの特権
   （`EPERM`）より先にフラグ（`EINVAL`）を確かめます。Linux 7.0 は逆の順です。差分テストでは
   なく単体テストで確かめています。ファイルの権利を扱わない層と、移動を許す層が重なったときの

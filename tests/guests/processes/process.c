@@ -26505,6 +26505,19 @@ static void pom_fd_stat(const char *label, int fd) {
     }
     printf("%s stat addresses=%d\n", label, strcmp(fields[23], "1") && strcmp(fields[25], "0"));
 }
+/* Waits until the stat at `path`, of a child that has ended, shows wchan 1
+   (the task is not running). Linux wakes the parent's waitid (exit_notify)
+   before the child's last switch away (do_task_dead), so wchan may still be
+   0 when waitid returns. It gives up after about 5 seconds, and the stat is
+   then shown as it is. */
+static void pom_wait_off_cpu(const char *path) {
+    static char buffer[4096];
+    char *fields[64];
+    for (int i = 0; i < 5000; i++) {
+        if (proc_fields(path, buffer, sizeof buffer, fields, 64) > 32 && !strcmp(fields[32], "1")) return;
+        usleep(1000);
+    }
+}
 static int proc_other_maps_case(void) {
     /* What the child reads of itself, shared with this process, its
        pages touched before either reads. */
@@ -26625,6 +26638,7 @@ static int proc_other_maps_case(void) {
     waitid(P_PID, kid, &info, WEXITED | WNOWAIT);
     snprintf(path, sizeof path, "/proc/%d/maps", (int)kid);
     snprintf(path, sizeof path, "/proc/%d/stat", (int)kid);
+    pom_wait_off_cpu(path);
     pom_stat("zombie", path);
     int held = open(path, O_RDONLY);
     snprintf(path, sizeof path, "/proc/%d/maps", (int)kid);

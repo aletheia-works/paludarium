@@ -6581,7 +6581,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   "program's hash doesn't match map's excl_prog_hash"（`EACCES`）です。`BPF_PROG_BIND_MAP` は
   Linux と同じくハッシュを比べません。呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
-  （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
+  （"R1 type=%s expected=map_ptr"。0 か null かもしれないポインタなら、ポインタが必要なほかの
+  引数と同じく "Possibly NULL pointer passed to trusted R1"。どちらも `EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。
   `BPF_F_RDONLY_PROG` を付けて作ったマップの更新と削除は "write into map forbidden"
   （`EACCES`）です。`bpf_map_push_elem` も呼べ、これは値を読みます。`bpf_map_pop_elem` と
@@ -6697,7 +6698,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   値にあるバッファ、そしてその大きさを渡します。大きさは 1 から 2^29 - 1 で、バッファに
   収まらなければなりません。検証器が値を知らない大きさは、取りうる最大の値がバッファに
   収まればよく、そのときバッファのバイトはすべて不明になります（どれも Linux 7.0 の行で
-  `EACCES`、フレームの先に出るバッファは `EINVAL`。master はその後に助言の行を足します）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
+  `EACCES`、フレームの先に出るバッファは `EINVAL`。master と同じく、その後に
+  "R3 and R4 memory, len pair leads to invalid memory access" の行が続きますが、master の助言の
+  行はありません）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
   `bpf_get_netns_cookie` にはコンテキストか 0 を渡します（"R1 type=%s expected=ctx"、
   `EACCES`）。引数のないヘルパーは、`bpf_ktime_get_ns`、`bpf_ktime_get_boot_ns`、
   `bpf_ktime_get_coarse_ns`、`bpf_ktime_get_tai_ns`、`bpf_get_prandom_u32`、

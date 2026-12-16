@@ -7837,7 +7837,9 @@ kernel.
   (`EACCES`). `BPF_PROG_BIND_MAP` compares no hash, as on Linux. It may
   call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
-  with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
+  with the map in R1 ("R1 type=%s expected=map_ptr", or "Possibly NULL
+  pointer passed to trusted R1" for a 0 or a pointer that may be null, as
+  of any argument that must be a pointer; `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to
   R5 are gone after a call, and R0 is its result. An update or delete of
   a map made with `BPF_F_RDONLY_PROG` is "write into map forbidden"
@@ -7981,8 +7983,9 @@ kernel.
   the stack or in a writable map value and its size, from 1 to 2^29 - 1
   and, if the verifier does not know it, the buffer holding its greatest
   value, whose bytes are then all unknown (each with Linux 7.0's line,
-  `EACCES`, or `EINVAL` for a buffer past the frame; master adds lines of
-  advice after it); `bpf_get_socket_cookie` and
+  `EACCES`, or `EINVAL` for a buffer past the frame; as in master,
+  "R3 and R4 memory, len pair leads to invalid memory access" follows,
+  without master's advice); `bpf_get_socket_cookie` and
   `bpf_get_socket_uid` of the context, `bpf_get_netns_cookie` of the
   context or 0 ("R1 type=%s expected=ctx", `EACCES`); and the helpers of
   no arguments: `bpf_ktime_get_ns`, `bpf_ktime_get_boot_ns`,

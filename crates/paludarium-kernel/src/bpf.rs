@@ -1464,8 +1464,8 @@ fn check_op_flags(flags: u64, allowed: u64) -> Result<(), Errno> {
 /// The address of element `i` of `size` bytes from `base`, wrapping as a
 /// guest's pointer may: an address that wraps is not mapped, so its copy is
 /// `EFAULT`.
-fn element(base: u64, i: u64, size: u64) -> u64 {
-    base.wrapping_add(i.wrapping_mul(size))
+fn element(base: u64, i: u32, size: u32) -> u64 {
+    base.wrapping_add(u64::from(i) * u64::from(size))
 }
 
 /// `len` bytes of the caller's memory at `at`, `EFAULT` for any that cannot
@@ -1769,10 +1769,9 @@ impl Map {
         }
     }
     /// The elements from the `start`th, up to `max` of them, by key, taken
-    /// out with `delete`, and how many are left: all under one lock, as
-    /// Linux deletes them under the bucket's, so that no other thread takes
+    /// out with `delete`: all under one lock, so that no other thread takes
     /// one between.
-    fn take(&self, start: usize, max: usize, delete: bool) -> (Vec<Pair>, usize) {
+    fn take(&self, start: usize, max: usize, delete: bool) -> Vec<Pair> {
         let mut elements = self.elements();
         let chosen: Vec<Vec<u8>> = match &*elements {
             Elements::Hash(values) => values.keys().skip(start).take(max).cloned().collect(),
@@ -1805,15 +1804,9 @@ impl Map {
                 taken.push((key, value));
             }
         }
-        let left = match &*elements {
-            Elements::Hash(values) => values.len(),
-            Elements::Lru(lru) => lru.table.len(),
-            Elements::Maps(maps) => maps.len(),
-            Elements::Array(_) | Elements::Trie(_) | Elements::Queue(_) | Elements::Bloom(_) => 0,
-        };
         drop(elements);
         drop(given_up);
-        (taken, left)
+        taken
     }
     /// How many keys it holds.
     fn len(&self) -> usize {
@@ -2388,216 +2381,166 @@ fn freeze(c: &mut Context<'_>, attr: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// The batch commands, as Linux's `bpf_map_do_batch`: the access they
-/// need, then the map type's operation (`ENOTSUPP` for one it lacks: an
-/// array and an array of maps delete nothing).
+/// The batch commands: an element command done on many elements of one map,
+/// with the keys in one array of the caller's and the values in another.
+/// The map's access comes first, then whether its type has the command.
 fn batch(c: &mut Context<'_>, attr: &[u8], at: u64, command: u32) -> Result<u64, Errno> {
     check_attr(attr, 56)?;
-    let reads = matches!(
-        command,
-        cmd::MAP_LOOKUP_BATCH | cmd::MAP_LOOKUP_AND_DELETE_BATCH
-    );
-    let writes = command != cmd::MAP_LOOKUP_BATCH;
+    let takes = command == cmd::MAP_LOOKUP_AND_DELETE_BATCH;
+    let reads = takes || command == cmd::MAP_LOOKUP_BATCH;
     let (map, readable, writable) = map_of(c, half(attr, 36))?;
-    if reads && !readable || writes && !writable {
+    if reads && !readable || (takes || !reads) && !writable {
         return Err(Errno::EPERM);
     }
-    // A hash of maps' batches are a hash's (`BATCH_OPS(htab)`).
-    let hash = map.hashed() || map.kind == TYPE_HASH_OF_MAPS;
-    // A queue, a stack and a bloom filter have no batch operations.
-    if matches!(map.kind, TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER) {
+    let known = match map.kind {
+        TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER => false,
+        // An array's elements are always there.
+        TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => !takes && command != cmd::MAP_DELETE_BATCH,
+        TYPE_LPM_TRIE => !takes,
+        _ => true,
+    };
+    if !known {
         return Err(ENOTSUPP);
     }
+    // A hash's elements are read by their places, the others' by their keys.
+    let placed = reads && (map.hashed() || map.kind == TYPE_HASH_OF_MAPS);
+    // The flags of an element are for locks and values of each CPU, which no
+    // map here has; those of the batch are looked at for a hash's reads only.
+    if word(attr, 40) != 0 || placed && word(attr, 48) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let batch = Batch {
+        map: &map,
+        start: word(attr, 0),
+        next: word(attr, 8),
+        keys: word(attr, 16),
+        values: word(attr, 24),
+        max: half(attr, 32),
+        count: at.wrapping_add(32),
+    };
+    if batch.max == 0 {
+        return Ok(0);
+    }
+    // A command that fails before it says what it did has done nothing.
+    batch.say_count(c, 0)?;
     match command {
-        cmd::MAP_LOOKUP_BATCH if hash => hash_lookup_batch(c, &map, attr, at, false),
-        cmd::MAP_LOOKUP_AND_DELETE_BATCH if hash => hash_lookup_batch(c, &map, attr, at, true),
-        cmd::MAP_LOOKUP_BATCH => array_lookup_batch(c, &map, attr, at),
-        cmd::MAP_UPDATE_BATCH => update_batch(c, &map, attr, at),
-        // A trie's deletes are `generic_map_delete_batch`, as a hash's.
-        cmd::MAP_DELETE_BATCH if hash || map.kind == TYPE_LPM_TRIE => {
-            delete_batch(c, &map, attr, at)
-        }
-        _ => Err(ENOTSUPP),
+        cmd::MAP_UPDATE_BATCH => batch.each_key(c, |key, i| {
+            let value = read_value(c, &map, element(batch.values, i, map.value_size))?;
+            update_value(c, &map, key, value, 0)
+        }),
+        cmd::MAP_DELETE_BATCH => batch.each_key(c, |key, _| map.remove(key).map(drop)),
+        _ if placed => batch.read_places(c, takes),
+        _ => batch.read_keys(c),
     }
 }
 
-/// Where a batch's count is: what it did goes back there.
-const COUNT: u64 = 32;
-
-fn put_count(c: &Context<'_>, at: u64, count: u32) -> Result<(), Errno> {
-    write(c, at.wrapping_add(COUNT), &count.to_le_bytes())
+/// A batch of at least one element, and the caller's addresses for it.
+struct Batch<'a> {
+    map: &'a Map,
+    /// Where to start reading, null for the first element, and where the
+    /// place to go on from goes.
+    start: u64,
+    next: u64,
+    keys: u64,
+    values: u64,
+    /// The elements there is room for, and where the number done goes.
+    max: u32,
+    count: u64,
 }
 
-/// `generic_map_update_batch`.
-fn update_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    let flags = word(attr, 40);
-    check_op_flags(flags, F_LOCK | F_CPU | F_ALL_CPUS)?;
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
+impl Batch<'_> {
+    fn say_count(&self, c: &Context<'_>, done: u32) -> Result<(), Errno> {
+        write(c, self.count, &done.to_le_bytes())
     }
-    put_count(c, at, 0)?;
-    let (keys, values) = (word(attr, 16), word(attr, 24));
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let i = u64::from(done);
-        let step = read_key(c, map, element(keys, i, key_size))
-            .and_then(|key| Ok((key, read_value(c, map, element(values, i, value_size))?)))
-            .and_then(|(key, value)| update_value(c, map, &key, value, flags));
-        if let Err(e) = step {
-            result = Err(e);
-            break;
-        }
-        done += 1;
-    }
-    put_count(c, at, done)?;
-    result
-}
 
-/// `generic_map_delete_batch`.
-fn delete_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    let flags = word(attr, 40);
-    if flags & !F_LOCK != 0 || flags & F_LOCK != 0 {
-        return Err(Errno::EINVAL);
+    /// Does `change` with each of the caller's keys, up to the first that
+    /// fails, whose error it is once the number before it is told.
+    fn each_key(
+        &self,
+        c: &Context<'_>,
+        change: impl Fn(&[u8], u32) -> Result<(), Errno>,
+    ) -> Result<u64, Errno> {
+        let failed = (0..self.max).find_map(|i| {
+            read_key(c, self.map, element(self.keys, i, self.map.key_size))
+                .and_then(|key| change(&key, i))
+                .err()
+                .map(|e| (i, e))
+        });
+        self.say_count(c, failed.map_or(self.max, |(done, _)| done))?;
+        failed.map_or(Ok(0), |(_, e)| Err(e))
     }
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
-    }
-    put_count(c, at, 0)?;
-    let keys = word(attr, 16);
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let step = read_key(
-            c,
-            map,
-            element(keys, u64::from(done), u64::from(map.key_size)),
-        )
-        .and_then(|key| map.remove(&key));
-        if let Err(e) = step {
-            result = Err(e);
-            break;
-        }
-        done += 1;
-    }
-    put_count(c, at, done)?;
-    result
-}
 
-/// `generic_map_lookup_batch`, an array's, an array of maps' and a trie's:
-/// the elements after the key at `in_batch` (from the first for none),
-/// passing over the keys that hold none (an array of maps' empty indexes),
-/// and the last key it came to given back at `out_batch`; `ENOENT` once
-/// they run out.
-fn array_lookup_batch(c: &Context<'_>, map: &Map, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    check_op_flags(word(attr, 40), F_LOCK | F_CPU)?;
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
+    /// Gives the caller the element that is the batch's `i`th.
+    fn give(&self, c: &Context<'_>, i: u32, (key, value): &Pair) -> Result<(), Errno> {
+        copy_partly(c, element(self.keys, i, self.map.key_size), key)?;
+        copy_partly(c, element(self.values, i, self.map.value_size), value)
     }
-    put_count(c, at, 0)?;
-    let (in_batch, out_batch, keys, values) =
-        (word(attr, 0), word(attr, 8), word(attr, 16), word(attr, 24));
-    let mut previous = match in_batch {
-        0 => None,
-        at => Some(read_key(c, map, at)?),
-    };
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    let mut done = 0;
-    let mut result = Ok(0);
-    while done < max {
-        let key = match map.next(previous.as_deref()) {
-            Ok(key) => key,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
+
+    /// Reads the elements after a key, in the order of the next keys. The
+    /// next batch goes on from the last key looked at, which may hold
+    /// nothing: an array of maps has such indexes. `ENOENT` says that there
+    /// are no more, with those there were.
+    fn read_keys(&self, c: &Context<'_>) -> Result<u64, Errno> {
+        let mut last = match self.start {
+            0 => None,
+            at => Some(read_key(c, self.map, at)?),
         };
-        match map.holds(&key) {
-            Ok(()) => {}
-            Err(Errno::ENOENT) => {
-                previous = Some(key);
-                continue;
+        let mut done = 0;
+        let mut end = Ok(0);
+        while done < self.max && end.is_ok() {
+            match self.map.next(last.as_deref()) {
+                Ok(key) => {
+                    let found = match self.map.get(&key) {
+                        Err(Errno::ENOENT) => None,
+                        value => Some((key.clone(), value?)),
+                    };
+                    if let Some(found) = found {
+                        self.give(c, done, &found)?;
+                        done += 1;
+                    }
+                    last = Some(key);
+                }
+                Err(e) => end = Err(e),
             }
-            Err(e) => return Err(e),
         }
-        // The value is taken first, then the key and the value copied out.
-        let value = map.get(&key)?;
-        copy_partly(c, element(keys, u64::from(done), key_size), &key)?;
-        copy_partly(c, element(values, u64::from(done), value_size), &value)?;
-        done += 1;
-        previous = Some(key);
+        self.say_count(c, done)?;
+        if let (Some(last), 1..) = (last, done) {
+            copy_partly(c, self.next, &last)?;
+        }
+        end
     }
-    put_count(c, at, done)?;
-    if done > 0
-        && let Some(last) = &previous
-    {
-        copy_partly(c, out_batch, last)?;
-    }
-    result
-}
 
-/// `__htab_map_lookup_and_delete_batch`, of a hash whose every element is
-/// a bucket of its own, in the order of its keys: `in_batch` and
-/// `out_batch` hold where the batch starts as a `u32`, and one at or past
-/// `roundup_pow_of_two(max_entries)` buckets, or a batch that finds no
-/// element left, is `ENOENT`.
-fn hash_lookup_batch(
-    c: &Context<'_>,
-    map: &Map,
-    attr: &[u8],
-    at: u64,
-    delete: bool,
-) -> Result<u64, Errno> {
-    check_op_flags(word(attr, 40), F_LOCK)?;
-    if word(attr, 48) != 0 {
-        return Err(Errno::EINVAL);
+    /// Reads a hash's elements from a place on, and takes them out with
+    /// `take`. A place is a `u32`, the number of elements before it by key,
+    /// and the last one is below the number of buckets Linux's hash of as
+    /// many entries has. `ENOENT` says that there are no more, with those
+    /// there were; a batch that is full says so only when asked again.
+    fn read_places(&self, c: &Context<'_>, take: bool) -> Result<u64, Errno> {
+        let mut place = [0; 4];
+        if self.start != 0 {
+            c.mem
+                .read(GuestAddr(self.start), &mut place)
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        let place = u32::from_le_bytes(place);
+        let places = self.map.max_entries.checked_next_power_of_two();
+        if place >= places.unwrap_or(u32::MAX) {
+            return Err(Errno::ENOENT);
+        }
+        let found = self.map.take(place as usize, self.max as usize, take);
+        let done = found.len() as u32;
+        for (i, pair) in (0..).zip(&found) {
+            self.give(c, i, pair)?;
+        }
+        // Those taken out leave their places to the ones after them.
+        let next = if take { place } else { place + done };
+        copy_partly(c, self.next, &next.to_le_bytes())?;
+        self.say_count(c, done)?;
+        if done < self.max {
+            return Err(Errno::ENOENT);
+        }
+        Ok(0)
     }
-    let max = half(attr, 32);
-    if max == 0 {
-        return Ok(0);
-    }
-    put_count(c, at, 0)?;
-    let (in_batch, out_batch, keys, values) =
-        (word(attr, 0), word(attr, 8), word(attr, 16), word(attr, 24));
-    let mut start = 0u32;
-    if in_batch != 0 {
-        let mut b = [0; 4];
-        c.mem
-            .read(GuestAddr(in_batch), &mut b)
-            .map_err(|_| Errno::EFAULT)?;
-        start = u32::from_le_bytes(b);
-    }
-    let buckets = map
-        .max_entries
-        .checked_next_power_of_two()
-        .unwrap_or(u32::MAX);
-    if start >= buckets {
-        return Err(Errno::ENOENT);
-    }
-    let (taken, left) = map.take(start as usize, max as usize, delete);
-    let (key_size, value_size) = (u64::from(map.key_size), u64::from(map.value_size));
-    for (i, (key, value)) in taken.iter().enumerate() {
-        copy_partly(c, element(keys, i as u64, key_size), key)?;
-        copy_partly(c, element(values, i as u64, value_size), value)?;
-    }
-    let done = taken.len() as u32;
-    let next = if delete {
-        start
-    } else {
-        start.saturating_add(done)
-    };
-    let remaining = left as u32 > next;
-    // A hash gives back where the next batch starts before the count.
-    copy_partly(c, out_batch, &next.to_le_bytes())?;
-    put_count(c, at, done)?;
-    if done == 0 || !remaining && done < max {
-        return Err(Errno::ENOENT);
-    }
-    Ok(0)
 }
 
 /// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`,

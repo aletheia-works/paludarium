@@ -1008,14 +1008,28 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   テストはそこを比べません。10 ms を越える busy poll の時間はそのまま保ちます。master は 10 ms
   に切り詰めます。`IORING_REGISTER_QUERY` は Linux 7.0 が
   知っているものを答え、ここで `EINVAL` になる上のセットアップのフラグや、ここに登録のない
-  ゼロコピー受信も含みます。master と違うところでは 7.0 に従い、差分テストはそこを比べません。
+  ゼロコピー受信も含みます。features だけは、リングが報告する Linux master のものです。ほかに master と違うところでは 7.0 に従い、差分テストはそこを比べません。
   答えの値もカーネルの版とビルドによるので比べず、カーネルが少なくとも 7.0 のものを知っている
   ことだけを確かめます。ヘッダーの大きさが 1 ページを越えても全部を 0 にします。master は断ります
   （`E2BIG`）。master の 4 つ目の対象（`IO_URING_QUERY_ZCRX_EVENT`）は `EOPNOTSUPP` です。
-  ゼロコピー受信の答えは、7.0 の登録のフラグ、features、補充リングのヘッダーの大きさです。`IORING_REGISTER_MEM_REGION` は、master と違う 1 点で Linux 7.0
-  に従い、差分テストはそこを比べません。2²⁸ ページ以上のプログラムのメモリーの領域は、7.0 の
-  `kvmalloc` がそのページの配列を断るので `ENOMEM` です。master の `io_pin_pages` は
-  `EOVERFLOW` を返します。
+  ゼロコピー受信の答えは、7.0 の登録のフラグ、features、補充リングのヘッダーの大きさです。登録したファイル、バッファー、
+  バッファーのリング、領域は、差分テストを走らせるカーネルである Linux 7.0 と違うところでは
+  Linux master に従います。次の点は差分テストでは比べず、単体テストで確かめます。
+  開いていない記述子の `IORING_REGISTER_FILES_UPDATE` は、スロットのファイルをそのまま残します
+  （7.0 はスロットを空にします）。
+  `O_PATH` のスロットへの open は `EBADF` です（7.0 はファイルをスロットに入れます）。
+  登録バッファーの長さは 1 TiB までです（7.0 は 1 GiB まで）。
+  `IORING_REGISTER_BUFFERS_UPDATE` は、スロットごとにタグをバッファーより先に読み（7.0 は後）、
+  `IORING_FEAT_REGBUF_TYPES` が知らせる `IORING_RSRC_UPDATE_EXTENDED` を受け付けます（7.0 は
+  `EINVAL` で、この feature もありません）。dma-buf の記述（`IO_REGBUF_TYPE_DMABUF`）は、
+  ここに dma-buf がないので `EOPNOTSUPP` です。
+  バッファーのリングは RLIMIT_MEMLOCK を負担させず（7.0 はページを数えます）、`min_left` を取ります
+  （7.0 では予約した欄で `EINVAL`）。1 つのグループの提供バッファーは 65536 個までです
+  （7.0 は 65535 個まで）。
+  2²⁸ ページ以上のプログラムのメモリーの領域は `EOVERFLOW` です（7.0 は `ENOMEM`）。カーネルの
+  ページの領域は、上限に収まれば、割り当てた 2 の累乗のページ全部で RLIMIT_MEMLOCK を負担させます
+  （7.0 は領域のページだけ）。
+  リングのどの領域でもないオフセットのマッピングは `EINVAL` です（7.0 は `ENOMEM`）。
   `IORING_REGISTER_RESIZE_RINGS` は、テストのランナーのカーネルである Linux 7.0 に従います。
   Linux master は違い、差分テストはここを比べません。master は投入キューの配列を書き直します。7.0 は
   新しい配列を 0 のままにするので、そこで待つエントリーは、エントリー 0 として投入
@@ -1035,34 +1049,24 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
-  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。タスクの制限は、Linux 7.0 とテストを
-  走らせるカーネルと同じく、リングなし（記述子 -1）の登録を制限しません。Linux master は
-  許されていないものをそこで断ります（`EACCES`、4a93427e99a8）。テストを走らせるカーネルが
-  追いつけば master に合わせます。BPF フィルター（`IORING_REGISTER_BPF_FILTER`）の 2 点は、
+  猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。タスクの制限は、Linux master と同じく、
+  リングなし（記述子 -1）の登録にも及び、許していないものは `EACCES` です（4a93427e99a8）。7.0 は
+  どれも許します。差分テストはここを比べません。BPF フィルター（`IORING_REGISTER_BPF_FILTER`）の 2 点は、
   7.0 の後に直した Linux master に従います。新しいスレッド、プロセス、リングが持って始まる
   スレッドのフィルターは、どちらかが足すときに写します（50b617ba788e）。7.0 では、その後
   スレッドが足したフィルターが、それを持って始まったものにも届きます。また、リングなしの
   `IORING_REGISTER_SEND_MSG_RING` は、スレッドの制限とフィルターに従います（`EACCES`、
   fc66b07da5f4）。7.0 はそのメッセージをどちらにも従わせないので、両方をすり抜けます。
   master が塞いだ制限の穴を写さないための、7.0 に従うことの例外です。テストを走らせる
-  カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。`IORING_REGISTER_BUFFERS_UPDATE` は、差分テストを走らせる
-  カーネルである Linux 7.0 と同じく、スロットごとに `iovec` をタグより先に読み、
-  `IORING_RSRC_UPDATE_EXTENDED` を断ります。Linux master はタグを先に読み、そのフラグの
-  `struct io_uring_regbuf_desc` を受け付けます。テストを走らせるカーネルが追いつけば master に
-  合わせます。プロセス全体が
+  カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。プロセス全体が
   終わっても、そのスレッドが投入してファイルを待っている要求は、差分テストを走らせるカーネルで
   ある Linux 7.0 がひとりで終わるスレッドについてするのと同じく待ち続け、ファイルの準備が
   できてから `ECANCELED` で失敗します。まだ実行を待っているリンクの次の要求は、終わろうと
   しているスレッドのものと同じく `EFAULT` で失敗します。Linux master はその終了でそれらを
   すぐに取り消し（`io_task_group_exiting`）、リンクの次の要求はスレッドが終わろうとする前に
   実行します。テストを走らせるカーネルが追いつけば master に合わせます。
-  登録したバッファーのヒュージページは 4 KiB のページごとに RLIMIT_MEMLOCK を数えます
-  （Linux は 1 回だけ数えます）。リングは共有でしかマップできません（`MAP_PRIVATE` は `EINVAL`）。
-  リングのどの領域でもないオフセットのマッピングは、差分テストを走らせるカーネルである
-  Linux 7.0 と同じく `ENOMEM` です。Linux master の `io_uring_get_unmapped_area` は `EINVAL` を
-  返します。テストを走らせるカーネルが追いつけば master に合わせます。
-  報告する機能は Linux 7.0 のもの（`IORING_FEAT_NO_IOWAIT` まで）です。`IORING_RSRC_UPDATE_EXTENDED`
-  がないので、master の `IORING_FEAT_REGBUF_TYPES` は報告しません。
+  登録したバッファーのヒュージページは、バッファーが入っている 4 KiB のページごとに RLIMIT_MEMLOCK を
+  数えます（Linux はヒュージページ全体を、リングごとに 1 回だけ数えます）。リングは共有でしかマップできません（`MAP_PRIVATE` は `EINVAL`）。
   `IORING_ASYNC_CANCEL_OP` と `IORING_OP_LAST` 以降の操作を持つ
   `IORING_OP_ASYNC_CANCEL` は、差分テストを走らせるカーネルである Linux 7.0 と同じく要求を
   見つけません（`ENOENT`）。Linux master の `io_async_cancel_prep` は `EINVAL` で断ります。
@@ -1427,7 +1431,18 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。
-- **Landlock**：ABI バージョン 8 までです。記録のフラグは受け付けますが、何も記録しません。
+- **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
+  持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
+  `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
+  そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
+  ソケットの `system.sockprotoname` は、ここにはありません。
+- **Landlock**：ABI バージョン 8（Linux 7.0 と同じ）までです。Linux master の
+  9〜12 で加わったものはありません。記録のフラグは受け付けますが、何も記録しません。
+  `landlock_restrict_self` は、Linux master（c2fe8b60b8e4）と同じく、スレッドの特権
+  （`EPERM`）より先にフラグ（`EINVAL`）を確かめます。Linux 7.0 は逆の順です。差分テストでは
+  なく単体テストで確かめています。ファイルの権利を扱わない層と、移動を許す層が重なったときの
+  別のディレクトリへの移動も同じです。Linux 7.0 はこれを断りますが（`EXDEV`）、master は
+  断りません（0ad8ea7fa7dc、errata 5）。
   `LANDLOCK_RESTRICT_SELF_TSYNC` では、ほかのスレッドが自分の確認に新しいドメインを
   使うのは、次にカーネルに入るときからです。Linux は、すべてのスレッドが受け取るまで
   待ちます。それらのスレッドへのシグナルにはすぐに効き、`/proc` にはそれぞれの次の

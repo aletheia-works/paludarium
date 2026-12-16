@@ -3410,6 +3410,7 @@ pub(crate) struct InetSocket {
     /// Its cookie, which `sock_diag` gives it when first asked
     /// (`sock_gen_cookie`).
     cookie: OnceLock<u64>,
+    xattrs: crate::sockets::SocketXattrs,
     /// A connection in its listener's queue, which has no socket file yet
     /// (`sk_ino` 0 until `sock_graft`).
     embryo: AtomicBool,
@@ -3450,6 +3451,7 @@ impl InetSocket {
             }),
             signals: Arc::default(),
             cookie: OnceLock::new(),
+            xattrs: Default::default(),
             embryo: AtomicBool::new(false),
         });
         let mut sockets = network
@@ -6948,6 +6950,9 @@ impl Received {
 }
 
 impl FileHandle for InetSocket {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.xattrs.with(f)
+    }
     /// As Linux's `tcp_poll`: a socket never connected, or whose connection
     /// ended, is hung up and writable; one connecting is neither readable
     /// nor writable; an open one is readable with bytes or at the end of

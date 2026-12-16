@@ -118,6 +118,7 @@ pub(crate) struct UnixSocket {
     /// Its cookie, which `sock_diag` gives it when first asked
     /// (`sock_gen_cookie`).
     cookie: OnceLock<u64>,
+    xattrs: crate::sockets::SocketXattrs,
 }
 /// What `/proc/net/unix` shows of a socket ([`UnixSocket::shown`]).
 pub(crate) struct Shown {
@@ -233,6 +234,7 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
                 state: Mutex::default(),
                 landlock: c.process.credentials.landlock.clone(),
                 cookie: OnceLock::new(),
+                xattrs: Default::default(),
             }
         })
     });
@@ -447,6 +449,7 @@ impl UnixSocket {
                 state: Mutex::default(),
                 landlock: c.process.credentials.landlock.clone(),
                 cookie: OnceLock::new(),
+                xattrs: Default::default(),
             }
         });
         socket.names.register(&socket);
@@ -722,6 +725,7 @@ impl UnixSocket {
                 }),
                 landlock: self.landlock.clone(),
                 cookie: OnceLock::new(),
+                xattrs: Default::default(),
             }
         });
         client.names.register(&child);
@@ -1032,6 +1036,9 @@ impl Drop for UnixSocket {
     }
 }
 impl FileHandle for UnixSocket {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.xattrs.with(f)
+    }
     /// The end, which the socket calls that a connected socket shares with
     /// a `socketpair` end find.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

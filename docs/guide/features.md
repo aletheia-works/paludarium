@@ -267,6 +267,14 @@ kernel.
   directory, takes them away, whoever does it. `execve` gives them to the
   program it runs (see the credentials below).
 
+- `user.*` attributes are for regular files, directories and sockets
+  (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
+  to, and the socket itself by its descriptor, which has no other namespace
+  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB at most (`ENOSPC`). Only
+  the owner or `CAP_FOWNER` changes those of a socket or of a sticky
+  directory (`EPERM`). Sockets have them in Linux master, not in 7.0 (see
+  limitations).
+
 - `setxattrat`, `getxattrat`, `listxattrat` and `removexattrat` (Linux 6.13)
   find the file from a directory descriptor, and take `AT_SYMLINK_NOFOLLOW`
   and `AT_EMPTY_PATH` only (`EINVAL`). With `AT_EMPTY_PATH`, a null or empty
@@ -2640,8 +2648,9 @@ kernel.
   - none registered yet (`EBUSY`), and 1 to 16384 of them (`EINVAL`);
   - then each `iovec` (`EFAULT`, `EINVAL` for a negative length); a null
     one with no length is an empty slot;
-  - a length of 1 byte to 1 GiB (`EFAULT`), and no end past the address
-    space (`EOVERFLOW`);
+  - a length of at least 1 byte (`EFAULT`) and at most 1 TiB (`EINVAL`), as
+    in Linux master (7.0 takes 1 GiB), no end past the address space, and
+    fewer than 2²⁸ pages (`EOVERFLOW`);
   - its pages pinned for writing (`io_pin_pages`, `FOLL_LONGTERM`), as
     `check_vma_flags` allows them: `EFAULT` for a page not mapped or not
     writable, of a `perf` ring or a `memfd_secret` file, or of a shared
@@ -2671,8 +2680,13 @@ kernel.
   slots: a whole `struct io_uring_rsrc_update2` with a count and no
   reserved field (`EINVAL`), an offset and count that do not wrap
   (`EOVERFLOW`), buffers (`ENXIO`) and slots that are there (`EINVAL`).
-  It gives how many slots it updated, or the first slot's error. A buffer
-  that leaves its slot, by an update or as the buffers are unregistered
+  It gives how many slots it updated, or the first slot's error. Here each
+  tag is read before its `iovec`, as in Linux master. With master's
+  `IORING_RSRC_UPDATE_EXTENDED` (`IORING_FEAT_REGBUF_TYPES`), the only flag,
+  which is looked at once there are buffers, each slot has a
+  `struct io_uring_regbuf_desc` instead: memory, checked as an `iovec`'s is,
+  or none, with no flags, reserved words or descriptors (`EINVAL`). A
+  buffer that leaves its slot, by an update or as the buffers are unregistered
   (the last slot first), posts its tag, if not 0, as the `user_data` of a
   completion of 0 once nothing holds it, and gives its RLIMIT_MEMLOCK
   pages back. A fixed transfer, or a NOP with `IORING_NOP_FIXED_BUFFER`,
@@ -2733,7 +2747,10 @@ kernel.
   one needs `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`). There must be one
   argument (`EINVAL`), a `struct io_uring_task_restriction` that is read
   (`EFAULT`) with no flags or reserved bits (`EINVAL`), whose restrictions
-  follow it and are read as a ring's are. Descriptor -1 with a
+  follow it and are read as a ring's are. They hold the thread's later
+  registrations with descriptor -1 too, as in Linux master (4a93427e99a8):
+  one they do not allow is `EACCES`, so that registering others is `EPERM`
+  only if they allow `IORING_REGISTER_RESTRICTIONS`. Descriptor -1 with a
   registration other than these, `IORING_REGISTER_BPF_FILTER`,
   `IORING_REGISTER_SEND_MSG_RING` and `IORING_REGISTER_QUERY` is `EINVAL`.
 
@@ -2849,7 +2866,7 @@ kernel.
     and the pages must be there to write (`EFAULT`). A setup that fails so
     writes nothing to them; else only `struct io_rings` is cleared. The
     ring keeps the pages whatever is mapped or unmapped there later, and
-    `mmap` of its descriptor shows neither queue (`ENOMEM`).
+    `mmap` of its descriptor shows neither queue (`EINVAL`).
   - With `IORING_SETUP_REGISTERED_FD_ONLY`, which needs `_NO_MMAP`
     (`EINVAL`), setup makes no descriptor: it puts the ring in the first
     free slot of the thread's registered rings and gives the slot
@@ -2907,9 +2924,12 @@ kernel.
     otherwise the kernel's pages are new and zero, and the description
     goes back with `IORING_MAP_OFF_PARAM_REGION` as their offset
     (`EFAULT`, which frees the region). Only the kernel's pages map through
-    the descriptor, whole (`EFAULT`), and the program's give `ENOMEM`.
-    Either is `ENOMEM` from 2²⁸ pages, as Linux 7.0's `kvmalloc` refuses
-    their array.
+    the descriptor, whole (`EFAULT`), and the program's give `EINVAL`. From
+    2²⁸ pages the kernel's are `ENOMEM` and the program's `EOVERFLOW`.
+  - The kernel's pages are allocated as one power of two of them, up to
+    1024. As Linux master does (f12f0234cc14), the pages past the region
+    charge RLIMIT_MEMLOCK too if they fit it; 7.0 charges the region's
+    alone.
   - A wait with `IORING_ENTER_EXT_ARG | _EXT_ARG_REG` takes the offset of
     a `struct io_uring_reg_wait` in that region, of that size (`EINVAL`),
     a multiple of 8 and within a region for waits (`EFAULT`), with no flag
@@ -2935,7 +2955,8 @@ kernel.
   - The data gets as much of the answer as its size holds, then zeros to
     the end of its size, all zeros with an error (`EFAULT`); the header
     gets back its result and the answer's bytes written (`EFAULT`).
-  - The answers are Linux 7.0's, as the ring's features are: 65 request
+  - The answers are Linux 7.0's, but for the features, which are Linux
+    master's, as the ring's are: 65 request
     and 38 registration opcodes, the features, setup flags (`IORING_SETUP_IOPOLL`
     to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and three
     subjects; `ZCRX_REG_IMPORT`, `IORING_ZCRX_AREA_DMABUF`, two control
@@ -3019,10 +3040,10 @@ kernel.
   - `IORING_REGISTER_FILES_UPDATE` and `IORING_OP_FILES_UPDATE` replace the
     files of slots from an offset, as `__io_sqe_files_update` does. The
     slots must not wrap (`EOVERFLOW`), files must be registered (`ENXIO`),
-    and the slots must be within them (`EINVAL`). Each descriptor then
-    empties its slot and puts its file there; `IORING_REGISTER_FILES_SKIP`
-    leaves the slot as it is, and -1 leaves it empty. One that `fget` does
-    not find is `EBADF` after its slot was emptied. They give how many slots
+    and the slots must be within them (`EINVAL`). Each descriptor then puts
+    its file in its slot, in place of the one there; `IORING_REGISTER_FILES_SKIP`
+    leaves the slot as it is, and -1 leaves it empty. One that is not open, or is a ring, is `EBADF`, and its slot keeps its
+    file, as in Linux master (e5a346e4309d; 7.0 empties the slot first). They give how many slots
     they went through, or the error if none.
   - `IORING_OP_FILES_UPDATE` with the offset `IORING_FILE_INDEX_ALLOC`
     puts each file in a free slot of the allocation range, looking from
@@ -3060,8 +3081,8 @@ kernel.
     count from its start (`ENOENT` for no group), giving how many. They check
     the entry as `io_provide_buffers_prep` and `io_remove_buffers_prep` do
     (`E2BIG`, `EINVAL`, `EOVERFLOW`, `EFAULT` for buffers past the user
-    half). A group holds 65535 at most (`EOVERFLOW` if none could be
-    added). A read uses its buffer once it chose it, even if it then fails.
+    half). A group holds 65536 at most (`EOVERFLOW` if none could be added), as in
+    Linux master, where 7.0 holds 65535. A read uses its buffer once it chose it, even if it then fails.
   - `IORING_REGISTER_PBUF_RING` registers a ring of buffers for a group, as
     `io_register_pbuf_ring` does: reserved bytes, an unknown flag, or a
     count of entries not a power of two below 65536 is `EINVAL`, and a ring,
@@ -3070,10 +3091,10 @@ kernel.
     pinned for writing (`EFAULT`, `io_pin_pages`), or with
     `IOU_PBUF_RING_MMAP` in pages the kernel gives, which `mmap` of the
     ring's descriptor at `IORING_OFF_PBUF_RING` and the group's ID shows
-    (`ENOMEM` for a group without them). The pinned pages stay the ring's
+    (`EINVAL` for a group without them). The pinned pages stay the ring's
     once the program unmaps them or maps something else there, as on Linux.
-    Its pages charge RLIMIT_MEMLOCK as registered buffers do, as Linux 7.0's
-    `io_create_region` charges them (master charges none), and not `VmPin`.
+    Its pages charge neither RLIMIT_MEMLOCK, as in Linux master
+    (cde56daf4b93; 7.0 charges them), nor `VmPin`.
     `IORING_UNREGISTER_PBUF_RING` takes it away (`ENOENT`, `EINVAL` for
     provided buffers), and `IORING_REGISTER_PBUF_STATUS` gives its head.
   - A read takes the buffer at a ring's head unless the tail is there. A
@@ -3083,7 +3104,9 @@ kernel.
     `IOU_PBUF_RING_INC` a read uses only the bytes it took (a file that
     cannot be polled: the bytes it asked for), moving the buffer's address
     and length past them, and its completion has `IORING_CQE_F_BUF_MORE`
-    while some of the buffer is left.
+    while some of the buffer is left. With Linux master's `min_left`
+    (7deba791ad49), which needs that flag (`EINVAL`), a buffer with fewer
+    bytes left than that is used up.
 
 - Linux's native asynchronous I/O (the calls libaio wraps) is `fs/aio.c`'s.
   `io_setup` makes the number of events at least four for each CPU and
@@ -9624,7 +9647,7 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 8 with errata 1 to 4:
+  what it may reach outside its domain, at ABI version 8 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9639,7 +9662,8 @@ one only with an `--allow-net`.
   `IOCTL_DEV`, kept the same way, except for the commands every file answers
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
-  (`EXDEV`). A TCP socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
+  (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
+  socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; UDP and `connect` to `AF_UNSPEC` are not checked. A whiteout, which
   `mknod` makes as character device 0 and `RENAME_WHITEOUT` leaves, needs

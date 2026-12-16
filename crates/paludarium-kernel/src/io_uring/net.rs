@@ -981,7 +981,8 @@ fn socket(
 /// its index), emptying it, or in a free one with
 /// `IORING_FILE_INDEX_ALLOC`, whose index it gives: with no free slot, or
 /// no registered files, that is `ENFILE`; otherwise no registered files
-/// are `ENXIO` and a slot past them `EINVAL`. A ring is `EBADF`. The file
+/// are `ENXIO` and a slot past them `EINVAL`. A ring is `EBADF`, and so is
+/// a file opened with `O_PATH`, as in Linux master (e49d11587879). The file
 /// is let go of on an error.
 pub(super) fn install_fixed(ring: &Ring, opened: Descriptor, slot: u32) -> i32 {
     let mut registered = ring
@@ -998,7 +999,8 @@ pub(super) fn install_fixed(ring: &Ring, opened: Descriptor, slot: u32) -> i32 {
     } else {
         slot - 1
     };
-    if opened.file.as_any().is_some_and(|v| v.is::<Ring>()) {
+    if opened.file.as_any().is_some_and(|v| v.is::<Ring>()) || opened.file.flags() & 0o10000000 != 0
+    {
         return -Errno::EBADF.0;
     }
     let Some(files) = registered.as_mut() else {

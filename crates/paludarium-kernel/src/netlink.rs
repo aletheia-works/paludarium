@@ -597,6 +597,7 @@ pub(crate) struct NetlinkSocket {
     this: Weak<NetlinkSocket>,
     /// Its cookie, made when first asked for (`sock_gen_cookie`).
     cookie: std::sync::OnceLock<u64>,
+    xattrs: crate::sockets::SocketXattrs,
     kind: u32,
     protocol: u32,
     network: Arc<Network>,
@@ -680,6 +681,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
     let socket = Arc::new_cyclic(|this| NetlinkSocket {
         this: Weak::clone(this),
         cookie: std::sync::OnceLock::new(),
+        xattrs: Default::default(),
         kind: kind & 0xf,
         protocol,
         network,
@@ -1847,6 +1849,9 @@ impl Drop for NetlinkSocket {
 }
 
 impl FileHandle for NetlinkSocket {
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.xattrs.with(f)
+    }
     /// As `datagram_poll`: always writable, readable with a datagram or an
     /// error waiting.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {

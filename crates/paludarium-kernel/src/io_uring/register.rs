@@ -271,6 +271,20 @@ impl Restrictions {
     }
 }
 
+/// Whether the thread's restrictions allow registration `opcode` without a
+/// ring (`EACCES`), as Linux master holds them to it since 4a93427e99a8.
+pub(super) fn task_allows(c: &Context<'_>, opcode: u64) -> Result<(), Errno> {
+    let allowed = c
+        .process
+        .io_uring_restrictions
+        .as_deref()
+        .and_then(|restrictions| restrictions.register);
+    match allowed {
+        Some(allowed) if allowed & 1 << opcode == 0 => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
+}
+
 /// The thread's restrictions and BPF filters held to the `IORING_OP_MSG_RING`
 /// entry of an `IORING_REGISTER_SEND_MSG_RING` without a ring (`EACCES`),
 /// as Linux master is since fc66b07da5f4; Linux 7.0 holds it to neither.

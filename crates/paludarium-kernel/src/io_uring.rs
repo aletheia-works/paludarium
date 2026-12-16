@@ -34,11 +34,11 @@
 //! is disabled) limits the requests and registrations it takes after, and
 //! `IORING_REGISTER_PERSONALITY` keeps credentials a request with
 //! `personality` runs with ([`register`]). The registered files, their
-//! updates and their allocation range are checked as Linux 7.0's
+//! updates and their allocation range are checked as Linux master's
 //! `io_uring/rsrc.c`, `register.c` and `filetable.c` check them, the
 //! provided buffers and their rings as its `kbuf.c` does, and a NOP's flags
-//! as its `nop.c` takes them (with Linux master's `IOSQE_FIXED_FILE`): the
-//! kernel the differential tests run on.
+//! as the `nop.c` of Linux 7.0, the kernel the differential tests run on,
+//! takes them (with master's `IOSQE_FIXED_FILE`).
 //!
 //! The rings are pages the kernel shares with the mappings of the ring's
 //! descriptor ([`SharedPages`]). A request runs when `io_uring_enter` takes
@@ -136,11 +136,9 @@ const SETUP_IMPLEMENTED: u32 = SETUP_CQSIZE
     | SETUP_SQ_REWIND
     | SETUP_NO_MMAP
     | SETUP_REGISTERED_FD_ONLY;
-/// The features Linux 7.0 reports, `IORING_FEAT_SINGLE_MMAP` to
-/// `_NO_IOWAIT`. Master's `_REGBUF_TYPES` comes with
-/// `IORING_RSRC_UPDATE_EXTENDED`, which the differential tests' runners
-/// do not have.
-const FEATURES: u32 = (1 << 18) - 1;
+/// The features Linux master reports, `IORING_FEAT_SINGLE_MMAP` to
+/// `_REGBUF_TYPES`, which Linux 7.0 lacks.
+const FEATURES: u32 = (1 << 19) - 1;
 
 const ENTER_GETEVENTS: u32 = 1 << 0;
 const ENTER_EXT_ARG: u32 = 1 << 3;
@@ -394,8 +392,17 @@ const FILES_SKIP: i32 = -2;
 const FILE_INDEX_ALLOC: u32 = u32::MAX;
 /// `IORING_MAX_REG_BUFFERS`.
 const MAX_REG_BUFFERS: u64 = 1 << 14;
-/// The largest buffer one may register (`io_validate_user_buf_range`).
-const MAX_BUFFER: u64 = 1 << 30;
+/// The largest buffer one may register (`io_validate_user_buf_range`),
+/// 1 TiB.
+const MAX_BUFFER: u64 = 1 << 40;
+/// The most pages `io_pin_pages` pins at once: an array of their pointers
+/// has at most `INT_MAX` bytes.
+const MAX_PINNED_PAGES: u64 = i32::MAX as u64 / 8;
+/// `IORING_RSRC_UPDATE_EXTENDED`: a buffer update reads `struct
+/// io_uring_regbuf_desc`s ([`read_description`]) and not `iovec`s.
+const RSRC_UPDATE_EXTENDED: u32 = 1 << 1;
+/// The size of `struct io_uring_regbuf_desc`.
+const REGBUF_DESC_SIZE: u64 = 80;
 /// `CAP_IPC_LOCK`, which spares a ring's buffers from RLIMIT_MEMLOCK.
 const CAP_IPC_LOCK: u64 = 1 << 14;
 /// `IORING_REGISTER_LAST` of Linux 7.0, after `_BPF_FILTER`.
@@ -830,9 +837,9 @@ struct BufferRing {
     mask: u16,
     head: u16,
     incremental: bool,
-    /// Who its pages charge, as the registered buffers'.
-    charged: Option<(Arc<crate::memfd::SecretPages>, u32)>,
-    pages: u64,
+    /// The fewest bytes an incremental buffer keeps (`min_left`, 1 for
+    /// none given): one with fewer left is used up.
+    min_left: u32,
 }
 
 /// Where a ring's queue, or a ring of buffers, is: pages the kernel gave,
@@ -862,14 +869,6 @@ impl RingMemory {
 
     fn store_u32(&self, at: u64, value: u32) {
         self.store(at, &value.to_le_bytes());
-    }
-}
-
-impl Drop for BufferRing {
-    fn drop(&mut self) {
-        if let Some((pages, user)) = &self.charged {
-            pages.release(*user, self.pages);
-        }
     }
 }
 
@@ -906,8 +905,9 @@ impl BufferRing {
     /// Uses `len` bytes of one buffer (`io_kbuf_commit`), and says whether
     /// that buffer is used up: a whole one moves the head, and with
     /// `IOU_PBUF_RING_INC` the bytes come off the buffer's start
-    /// (`io_kbuf_inc_commit`), a buffer used up moving the head; no bytes,
-    /// or a buffer of none, leaves it.
+    /// (`io_kbuf_inc_commit`), a buffer used up, or with fewer bytes left
+    /// than the ring's `min_left`, moving the head; no bytes, or a buffer of
+    /// none, leaves it.
     fn commit(&mut self, c: &Context<'_>, mut len: u32) -> Result<bool, Errno> {
         if !self.incremental {
             self.head = self.head.wrapping_add(1);
@@ -921,7 +921,7 @@ impl BufferRing {
             let at = 16 * u64::from(self.head & self.mask);
             let this_len = len.min(buf_len);
             let left = buf_len - this_len;
-            if left != 0 || this_len == 0 {
+            if left >= self.min_left || this_len == 0 {
                 self.store(c, at, &addr.wrapping_add(u64::from(this_len)).to_le_bytes())?;
                 self.store(c, at + 8, &left.to_le_bytes())?;
                 return Ok(false);
@@ -2954,7 +2954,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
 /// `io_manage_buffers_legacy`: removing from a group there is not is
 /// `ENOENT` (providing makes it), and from a ring `EINVAL`. Removing takes
 /// up to `count` buffers from the group's start and gives how many it
-/// took; providing adds them at its end, stopping at 65535 in a group,
+/// took; providing adds them at its end, stopping at 65536 in a group,
 /// which is `EOVERFLOW` if it added none (`io_add_buffers`).
 fn manage_buffers(
     ring: &Ring,
@@ -2985,7 +2985,7 @@ fn manage_buffers(
     }
     let mut at = addr;
     for index in 0..count {
-        if list.len() == usize::from(u16::MAX) {
+        if list.len() as u64 == MAX_BIDS_PER_BGID {
             return if index == 0 { Err(EOVERFLOW) } else { Ok(0) };
         }
         list.push_back(Provided {
@@ -5303,6 +5303,7 @@ fn register(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // Descriptor -1 names no ring (`io_uring_register_blind`).
     if a[0] as u32 == u32::MAX {
+        register::task_allows(c, opcode)?;
         return match opcode {
             register::REGISTER_RESTRICTIONS => {
                 register::register_task_restrictions(c, a[2], a[3] as u32)
@@ -5634,7 +5635,7 @@ fn register_files_update(
 /// empties its slot and puts its file there with the tag, but
 /// `IORING_REGISTER_FILES_SKIP` leaves the slot be and -1 leaves it empty,
 /// which a tag may not go with (`EINVAL`); one `fget` does not find, or a
-/// ring, is `EBADF` once the slot is empty. The files the slots let go of
+/// ring, is `EBADF` and leaves the slot's file there. The files the slots let go of
 /// post their tags ([`Ring::put_nodes`]). It gives how many it went
 /// through, or the error if none.
 fn update_files(
@@ -5670,19 +5671,20 @@ fn update_files(
         };
         if fd != FILES_SKIP {
             let slot = offset + done;
-            gone.extend(files.clear(slot));
-            if fd != -1 {
-                match fget(c, fd) {
-                    Ok(d) if !is_ring(&d) => files.set(slot, d, tag),
-                    Ok(_) => {
-                        error = Errno::EBADF;
-                        break;
-                    }
-                    Err(e) => {
-                        error = e;
-                        break;
-                    }
+            let file = match (fd != -1).then(|| fget(c, fd)).transpose() {
+                Ok(Some(d)) if is_ring(&d) => {
+                    error = Errno::EBADF;
+                    break;
                 }
+                Ok(file) => file,
+                Err(e) => {
+                    error = e;
+                    break;
+                }
+            };
+            gone.extend(files.clear(slot));
+            if let Some(file) = file {
+                files.set(slot, file, tag);
             }
         }
         done += 1;
@@ -5783,12 +5785,67 @@ fn read_iovec(c: &Context<'_>, at: u64) -> Result<(u64, u64), Errno> {
     Ok((base, len))
 }
 
+/// What to put in a slot of registered buffers (`enum
+/// io_uring_regbuf_type`).
+#[derive(Clone, Copy)]
+enum BufferDescription {
+    /// `IO_REGBUF_TYPE_EMPTY`: nothing.
+    Empty,
+    /// `IO_REGBUF_TYPE_UADDR`: the program's memory, its address and length.
+    Memory(u64, u64),
+}
+
+/// What an `iovec` describes: a null one an empty slot, if it has no length
+/// (`EFAULT`).
+fn described((base, len): (u64, u64)) -> Result<BufferDescription, Errno> {
+    match (base, len) {
+        (0, 0) => Ok(BufferDescription::Empty),
+        (0, _) => Err(Errno::EFAULT),
+        _ => Ok(BufferDescription::Memory(base, len)),
+    }
+}
+
+/// The `struct io_uring_regbuf_desc` at `at` (`EFAULT`): a type there is, no
+/// flags and nothing reserved (`EINVAL`). A DMA buffer
+/// (`IO_REGBUF_TYPE_DMABUF`) is `EOPNOTSUPP`, as from a kernel without
+/// `CONFIG_DMA_SHARED_BUFFER`; the others have neither of its descriptors
+/// (`EINVAL`), and an empty one neither address nor size (`EFAULT`).
+fn read_description(c: &Context<'_>, at: u64) -> Result<BufferDescription, Errno> {
+    const EMPTY: u32 = 0;
+    const MEMORY: u32 = 1;
+    const DMABUF: u32 = 2;
+    let mut desc = [0; REGBUF_DESC_SIZE as usize];
+    c.mem
+        .read(GuestAddr(at), &mut desc)
+        .map_err(|_| Errno::EFAULT)?;
+    let (kind, flags, size, addr) = (
+        u32_at(&desc, 0),
+        u32_at(&desc, 4),
+        u64_at(&desc, 8),
+        u64_at(&desc, 16),
+    );
+    if kind > DMABUF || flags != 0 || desc[32..].iter().any(|&b| b != 0) {
+        return Err(Errno::EINVAL);
+    }
+    if kind == DMABUF {
+        return Err(EOPNOTSUPP);
+    }
+    if u64_at(&desc, 24) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    match kind {
+        EMPTY if addr != 0 || size != 0 => Err(Errno::EFAULT),
+        MEMORY => Ok(BufferDescription::Memory(addr, size)),
+        _ => Ok(BufferDescription::Empty),
+    }
+}
+
 /// A buffer as `io_sqe_buffer_register` registers one, tagged `tag`:
 ///
-/// - A null address with no length is an empty slot, which a tag may not
-///   have (`EINVAL`); one with a length is `EFAULT`.
-/// - No length or more than 1 GiB is `EFAULT`, and an end past the address
-///   space `EOVERFLOW` (`io_validate_user_buf_range`).
+/// - An empty slot may not have a tag (`EINVAL`).
+/// - No length is `EFAULT`, more than 1 TiB `EINVAL`, and an end past the
+///   address space `EOVERFLOW` (`io_validate_user_buf_range`), as are 2²⁸
+///   pages or more.
 /// - Its pages are pinned for writing (`io_pin_pages`). The long-term pin
 ///   refuses (`EFAULT`) a page not mapped or not writable, and a shared
 ///   mapping of a disk file, of a `memfd_secret` or of a perf event's ring.
@@ -5797,21 +5854,21 @@ fn read_iovec(c: &Context<'_>, at: u64) -> Result<(u64, u64), Errno> {
 fn buffer_node(
     c: &Context<'_>,
     ring: &Ring,
-    (base, len): (u64, u64),
+    description: BufferDescription,
     tag: u64,
 ) -> Result<Option<Arc<Node>>, Errno> {
-    if base == 0 {
-        if len != 0 {
-            return Err(Errno::EFAULT);
-        }
+    let BufferDescription::Memory(base, len) = description else {
         return if tag == 0 {
             Ok(None)
         } else {
             Err(Errno::EINVAL)
         };
-    }
-    if len > MAX_BUFFER || len == 0 {
+    };
+    if len == 0 {
         return Err(Errno::EFAULT);
+    }
+    if len > MAX_BUFFER {
+        return Err(Errno::EINVAL);
     }
     // The end, page-aligned, must not wrap, as `io_pin_pages` checks
     // again for the end of the last page.
@@ -5820,14 +5877,19 @@ fn buffer_node(
     {
         return Err(EOVERFLOW);
     }
-    let pinned = c.mem.pin(GuestAddr(base), len as usize).map_err(|e| {
+    let count = (base % 4096 + len).div_ceil(4096);
+    if count > MAX_PINNED_PAGES {
+        return Err(EOVERFLOW);
+    }
+    // More than the host can address is never all mapped.
+    let size = usize::try_from(len).map_err(|_| Errno::EFAULT)?;
+    let pinned = c.mem.pin(GuestAddr(base), size).map_err(|e| {
         if e == EOVERFLOW {
             EOVERFLOW
         } else {
             Errno::EFAULT
         }
     })?;
-    let count = (base % 4096 + len).div_ceil(4096);
     let limit = c.processes.soft_limit(c.process.pid, 8) >> 12;
     if let Some((charged, user)) = &ring.charged
         && !charged.charge(*user, count, limit)
@@ -5847,7 +5909,7 @@ fn buffer_node(
     })))
 }
 
-/// `IORING_REGISTER_BUFFERS`, and `_BUFFERS2` with `tags`, as Linux 7.0's
+/// `IORING_REGISTER_BUFFERS`, and `_BUFFERS2` with `tags`, as Linux's
 /// `io_sqe_buffers_register`: none registered yet (`EBUSY`), 1 to
 /// `IORING_MAX_REG_BUFFERS` of them (`EINVAL`), then each `iovec` in turn
 /// ([`read_iovec`]; with no `iovec`s, as `_BUFFERS2` may ask, every slot
@@ -5877,7 +5939,9 @@ fn register_buffers(
             read_iovec(c, arg + 16 * u64::from(index))?
         };
         let tag = read_tag(c, tags, index)?;
-        buffers.slots.push(buffer_node(c, ring, iovec, tag)?);
+        buffers
+            .slots
+            .push(buffer_node(c, ring, described(iovec)?, tag)?);
     }
     *registered = Some(buffers);
     Ok(0)
@@ -5907,15 +5971,15 @@ fn register_buffers2(c: &mut Context<'_>, ring: &Ring, arg: u64, size: u32) -> R
     register_buffers(c, ring, data, count, u64_at(&rr, 24))
 }
 
-/// `IORING_REGISTER_BUFFERS_UPDATE`, as Linux 7.0's
+/// `IORING_REGISTER_BUFFERS_UPDATE`, as Linux master's
 /// `io_register_rsrc_update` and `__io_sqe_buffers_update`: `size` is that
 /// of a `struct io_uring_rsrc_update2` (`EINVAL`), which is read (`EFAULT`)
-/// and must have a count and no reserved field (`EINVAL`; Linux master
-/// takes `IORING_RSRC_UPDATE_EXTENDED` there); an offset and count that
-/// wrap are `EOVERFLOW`, no buffers `ENXIO`, and slots past the last
-/// `EINVAL`. Then each slot in turn: its `iovec`, its tag (both `EFAULT`;
-/// master reads the tag first) and the buffer ([`buffer_node`]), an empty
-/// `iovec` emptying it. What the slot held goes, and its tag posts once
+/// and must have a count and no reserved field (`EINVAL`); an offset and
+/// count that wrap are `EOVERFLOW`, no buffers `ENXIO`, and slots past the
+/// last, or a flag but `IORING_RSRC_UPDATE_EXTENDED`, `EINVAL`. Then each
+/// slot in turn: its tag (`EFAULT`), its `iovec` ([`read_iovec`]) or with
+/// that flag its [`read_description`], and the buffer ([`buffer_node`]), an
+/// empty one emptying it. What the slot held goes, and its tag posts once
 /// nothing holds it ([`Ring::put_nodes`]). It gives how many it updated,
 /// or the error of the first if none.
 fn register_buffers_update(
@@ -5937,22 +6001,28 @@ fn register_buffers_update(
         u64_at(&up, 16),
         u32_at(&up, 24),
     );
-    if count == 0 || u32_at(&up, 4) != 0 || u32_at(&up, 28) != 0 {
+    let flags = u32_at(&up, 4);
+    if count == 0 || u32_at(&up, 28) != 0 {
         return Err(Errno::EINVAL);
     }
     offset.checked_add(count).ok_or(EOVERFLOW)?;
     let mut registered = ring.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     let buffers = registered.as_mut().ok_or(ENXIO)?;
-    if (offset + count) as usize > buffers.slots.len() {
+    if (offset + count) as usize > buffers.slots.len() || flags & !RSRC_UPDATE_EXTENDED != 0 {
         return Err(Errno::EINVAL);
     }
     let mut done = 0;
     let mut gone = Vec::new();
     let failed = (|| -> Result<(), Errno> {
         while done < count {
-            let iovec = read_iovec(c, data + 16 * u64::from(done))?;
             let tag = read_tag(c, tags, done)?;
-            let node = buffer_node(c, ring, iovec, tag)?;
+            let at = |size: u64| data.wrapping_add(size * u64::from(done));
+            let description = if flags & RSRC_UPDATE_EXTENDED != 0 {
+                read_description(c, at(REGBUF_DESC_SIZE))?
+            } else {
+                described(read_iovec(c, at(16))?)?
+            };
+            let node = buffer_node(c, ring, description, tag)?;
             let slot = &mut buffers.slots[(offset + done) as usize];
             gone.extend(std::mem::replace(slot, node));
             done += 1;
@@ -5969,7 +6039,7 @@ fn register_buffers_update(
 
 /// `IORING_REGISTER_PBUF_RING`, as Linux's `io_register_pbuf_ring` reads
 /// `struct io_uring_buf_reg` (`EFAULT`): reserved bytes set, an unknown
-/// flag, or a count of entries not a power of two below 65536, is
+/// flag, a `min_left` without `IOU_PBUF_RING_INC`, or a count of entries not a power of two below 65536, is
 /// `EINVAL`; a group of buffers, or a ring, there already is `EEXIST`,
 /// though an empty group goes. Then its pages, as `io_create_region` makes
 /// them: without `IOU_PBUF_RING_MMAP` the ring is at `ring_addr`, which
@@ -5977,9 +6047,8 @@ fn register_buffers_update(
 /// (`EOVERFLOW`), and its pages are pinned for writing (`io_pin_pages`,
 /// [`paludarium_mmu::AddressSpace::pin`], `EFAULT`), so the ring stays
 /// once the program unmaps them; with it, the address is not looked at and
-/// the kernel gives zeroed pages. They charge the ring's user, as
-/// registered buffers do (`ENOMEM`), as `io_create_region` charges them in
-/// Linux 7.0 (master charges none). The pages are pinned with the groups
+/// the kernel gives zeroed pages. They charge no RLIMIT_MEMLOCK, as in
+/// Linux master (cde56daf4b93). The pages are pinned with the groups
 /// unlocked, as a fault there may wait for a thread that fills it, and the
 /// group is looked for again before the ring goes in.
 fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
@@ -5991,8 +6060,10 @@ fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64,
     let entries = u32_at(&reg, 8);
     let bgid = u16::from_le_bytes([reg[12], reg[13]]);
     let flags = u16::from_le_bytes([reg[14], reg[15]]);
-    if reg[16..].iter().any(|&b| b != 0)
+    let min_left = u32_at(&reg, 16);
+    if reg[20..].iter().any(|&b| b != 0)
         || flags & !(PBUF_RING_MMAP | PBUF_RING_INC) != 0
+        || flags & PBUF_RING_INC == 0 && min_left != 0
         || !entries.is_power_of_two()
         || entries >= 65536
     {
@@ -6026,26 +6097,17 @@ fn register_pbuf_ring(c: &mut Context<'_>, ring: &Ring, arg: u64) -> Result<u64,
     if user_addr.checked_add(size).is_none() {
         return Err(EOVERFLOW);
     }
-    let pages = size / 4096;
-    let limit = c.processes.soft_limit(c.process.pid, 8) >> 12;
-    if let Some((charged, user)) = &ring.charged
-        && !charged.charge(*user, pages, limit)
-    {
-        return Err(Errno::ENOMEM);
-    }
-    // Made now, it gives the charge back if what follows fails.
-    let mut buffers = BufferRing {
-        memory: RingMemory::Kernel(SharedPages::new(), 0),
-        mask: (entries - 1) as u16,
-        head: 0,
-        incremental: flags & PBUF_RING_INC != 0,
-        charged: ring.charged.clone(),
-        pages,
-    };
-    buffers.memory = if user_addr != 0 {
+    let memory = if user_addr != 0 {
         RingMemory::User(c.mem.pin(GuestAddr(user_addr), size as usize)?)
     } else {
         RingMemory::Kernel(ring_pages(c, size)?, size)
+    };
+    let buffers = BufferRing {
+        memory,
+        mask: (entries - 1) as u16,
+        head: 0,
+        incremental: flags & PBUF_RING_INC != 0,
+        min_left: min_left.max(1),
     };
     let mut lists = ring
         .buffer_lists
@@ -6278,7 +6340,7 @@ pub(crate) struct Region {
 /// the rings, the entries, or the ring of buffers of a group
 /// (`IORING_OFF_PBUF_RING`, the group's ID from bit 16 of the offset)
 /// or the ring's region (`IORING_MAP_OFF_PARAM_REGION`) whose pages the
-/// kernel gave (another gives `ENOMEM`).
+/// kernel gave (another gives `EINVAL`, as in Linux master).
 pub(crate) fn region(
     file: &dyn FileHandle,
     addr: u64,
@@ -6291,11 +6353,11 @@ pub(crate) fn region(
     let (pages, whole) = match offset & OFF_MMAP_MASK {
         0 | OFF_CQ_RING => match &ring.queues().rings {
             RingMemory::Kernel(pages, _) => (pages.clone(), None),
-            RingMemory::User(_) => return Some(Err(Errno::ENOMEM)),
+            RingMemory::User(_) => return Some(Err(Errno::EINVAL)),
         },
         OFF_SQES => match &ring.queues().sqes {
             RingMemory::Kernel(pages, size) => (pages.clone(), Some(*size)),
-            RingMemory::User(_) => return Some(Err(Errno::ENOMEM)),
+            RingMemory::User(_) => return Some(Err(Errno::EINVAL)),
         },
         OFF_PBUF_RING => {
             // The ID is an `unsigned int` there.
@@ -6309,16 +6371,16 @@ pub(crate) fn region(
                     memory: RingMemory::Kernel(pages, size),
                     ..
                 })) => (pages.clone(), Some(*size)),
-                _ => return Some(Err(Errno::ENOMEM)),
+                _ => return Some(Err(Errno::EINVAL)),
             }
         }
         region::MAP_OFF_PARAM_REGION => {
             match region::of(ring).and_then(|region| region.mappable()) {
                 Some((pages, size)) => (pages, Some(size)),
-                None => return Some(Err(Errno::ENOMEM)),
+                None => return Some(Err(Errno::EINVAL)),
             }
         }
-        _ => return Some(Err(Errno::ENOMEM)),
+        _ => return Some(Err(Errno::EINVAL)),
     };
     Some(Ok(Region { pages, whole }))
 }

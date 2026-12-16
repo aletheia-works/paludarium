@@ -1288,7 +1288,8 @@ still follow 7.0 and are moving to master
   differential tests do not compare: a busy-poll time past 10 ms is kept
   whole, where master cuts it to 10 ms. `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
   including the setup flags above that give `EINVAL` here and zero-copy
-  receive, which has no registration here. It follows 7.0 where master
+  receive, which has no registration here, but with Linux master's features,
+  which the ring reports. It follows 7.0 where master
   differs, which the differential tests do not compare, nor the answers'
   values, which depend on the kernel's version and build (they check only
   that the kernel knows at least 7.0's): a header's size past a page is
@@ -1296,11 +1297,25 @@ still follow 7.0 and are moving to master
   (`IO_URING_QUERY_ZCRX_EVENT`) is `EOPNOTSUPP`; and the zero-copy receive
   answer has 7.0's registration flags, features and refill ring header
   size.
-  `IORING_REGISTER_MEM_REGION` follows Linux 7.0 in one point where master
-  differs, which the differential tests do not compare: a region of the
-  program's memory of 2²⁸ pages or more is `ENOMEM`, as 7.0's `kvmalloc`
-  refuses the array of their pages, where master's `io_pin_pages` gives
-  `EOVERFLOW`. `IORING_REGISTER_RESIZE_RINGS` follows Linux
+  Registered files, buffers, buffer rings and regions follow Linux master
+  where 7.0, the kernel the differential tests run on, differs. The tests
+  do not compare these points, which unit tests hold instead:
+  `IORING_REGISTER_FILES_UPDATE` with a descriptor that is not open leaves
+  the slot's file there, where 7.0 empties the slot. A direct open with
+  `O_PATH` is `EBADF`, where 7.0 puts the file in the slot. A registered
+  buffer may be 1 TiB long (7.0: 1 GiB). `IORING_REGISTER_BUFFERS_UPDATE`
+  reads each slot's tag before its buffer (7.0: after) and takes
+  `IORING_RSRC_UPDATE_EXTENDED`, which `IORING_FEAT_REGBUF_TYPES` reports
+  (7.0: `EINVAL`, and no such feature). A description of a dma-buf
+  (`IO_REGBUF_TYPE_DMABUF`) is `EOPNOTSUPP`, as there is no dma-buf here. A
+  buffer ring charges no RLIMIT_MEMLOCK (7.0 charges its pages) and has
+  `min_left` (7.0: reserved, `EINVAL`), and a group holds 65536 provided
+  buffers (7.0: 65535). A region of the program's memory of 2²⁸ pages or
+  more is `EOVERFLOW` (7.0: `ENOMEM`), and the kernel's pages charge
+  RLIMIT_MEMLOCK for the whole power of two allocated if it fits (7.0: for
+  the region's). A mapping at an offset no region of a ring has is `EINVAL`
+  (7.0: `ENOMEM`).
+  `IORING_REGISTER_RESIZE_RINGS` follows Linux
   7.0, which the test runners' kernel is; Linux master differs, and the
   differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
   the new one zeroed, so an entry waiting there is submitted as entry 0;
@@ -1325,11 +1340,10 @@ still follow 7.0 and are moving to master
   most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
-  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions do
-  not limit the registrations without a ring (descriptor -1), as on Linux
-  7.0 and the test runners' kernel; Linux master
-  refuses the ones they do not allow there (`EACCES`, 4a93427e99a8). This
-  follows master once the runners' kernel does. Two points of the BPF
+  an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions
+  hold the registrations without a ring (descriptor -1) too, as on Linux
+  master: one they do not allow is `EACCES` (4a93427e99a8), where 7.0 allows
+  every one. The differential tests do not compare it. Two points of the BPF
   filters (`IORING_REGISTER_BPF_FILTER`) follow Linux master, which fixed
   them after 7.0. A thread's filters that a new thread, process or ring
   starts with are copied when either side adds one (50b617ba788e). In
@@ -1340,11 +1354,7 @@ still follow 7.0 and are moving to master
   These are exceptions to following 7.0, so as not to copy holes in the
   restrictions that master closed. The differential tests do not compare
   them, as the runners' kernel may or may not carry the fixes.
-  `IORING_REGISTER_BUFFERS_UPDATE` reads each slot's `iovec`
-  before its tag and refuses `IORING_RSRC_UPDATE_EXTENDED`, as Linux 7.0,
-  the kernel the differential tests run on, does; Linux master reads the
-  tag first and takes that flag's `struct io_uring_regbuf_desc`s. This
-  follows master once the test runners' kernel does. A process's
+  A process's
   whole exit leaves the requests its threads submitted that wait for their
   files waiting, as Linux 7.0, the kernel the differential tests run on,
   does for a thread that exits alone: they fail with `ECANCELED` once their
@@ -1353,16 +1363,9 @@ still follow 7.0 and are moving to master
   once in that exit (`io_task_group_exiting`), running a link's next
   request before the thread is exiting. This follows master once the test
   runners' kernel does. A huge page of a
-  registered buffer charges RLIMIT_MEMLOCK for each of its 4 KiB pages, where
-  Linux charges it once. A ring maps only shared (`MAP_PRIVATE` gives
-  `EINVAL`). An offset that no region of a ring has gives its mapping
-  `ENOMEM`, as on Linux 7.0, the kernel the differential tests run on;
-  Linux master's `io_uring_get_unmapped_area` gives `EINVAL`. This follows
-  master once the test runners' kernel does.
-  The features reported are Linux 7.0's, up to `IORING_FEAT_NO_IOWAIT`;
-  master's `IORING_FEAT_REGBUF_TYPES` is not, as
-  `IORING_RSRC_UPDATE_EXTENDED` is not here.
-  An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
+  registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
+  has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
+  `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` finds no request (`ENOENT`), as on Linux
   7.0, the kernel the differential tests run on; Linux master's
   `io_async_cancel_prep` refuses it with `EINVAL`. This follows master once
@@ -1794,8 +1797,21 @@ still follow 7.0 and are moving to master
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
   the differential tests.
-- **Landlock**: ABI version 8 is the newest there; the logging flags are
-  taken, but nothing is logged. With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
+- **Extended attributes, where Linux 7.0 differs**: as in Linux master,
+  sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
+  CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
+  `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
+  The differential tests do not compare these; unit tests cover them. A
+  socket's `system.sockprotoname`, which both have, is missing here.
+- **Landlock**: ABI version 8 is the newest there, that of Linux 7.0; what
+  versions 9 to 12 add in Linux master is missing. The logging flags are
+  taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
+  `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
+  privileges (`EPERM`), where Linux 7.0 does the opposite; a unit test covers
+  it, not the differential tests. A unit test also has the move to another
+  directory under a layer that handles no file right and one that allows
+  it: Linux 7.0 refuses that (`EXDEV`), master does not (0ad8ea7fa7dc,
+  erratum 5). With `LANDLOCK_RESTRICT_SELF_TSYNC` the other
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
   once, and `/proc` shows it after each one's next system call; the

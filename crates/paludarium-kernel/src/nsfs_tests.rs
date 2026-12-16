@@ -559,6 +559,28 @@ fn listns_gives_the_ids_of_the_namespaces_there_are() {
     assert_eq!(listed(&mut e, 0, 0, ALL, 100), (0, vec![]));
 }
 
+/// One who may not see a namespace is not given its ID, but as in Linux still
+/// learns from the error that it is there: what is looked up is looked up
+/// among all of them.
+#[test]
+fn listns_looks_among_all_namespaces_for_one_who_sees_its_own_only() {
+    let mut e = Env::new();
+    let own = e.own("uts");
+    e.ok(UNSHARE, [NEWUTS, 0, 0, 0]);
+    let other = e.own("uts");
+    assert_eq!(e.ioctl(other, NS_ID), 0);
+    let hidden = e.u64(ARG);
+    e.ok(SETNS, [own, 0, 0, 0]);
+    e.ok(SETRESUID, [1000, 1000, 1000, 0]);
+    assert_eq!(listed(&mut e, 0, NEWUTS, 0, 100), (1, vec![2]));
+    // The hidden one is after the first, and none is after it.
+    assert_eq!(listed(&mut e, 2, NEWUTS, 0, 100), (0, vec![]));
+    assert_eq!(listed(&mut e, hidden, NEWUTS, 0, 100).0, ENOENT);
+    // An owner there is, of which only its own are listed, and one not.
+    assert_eq!(listed(&mut e, 0, NEWUTS, 3, 100), (1, vec![2]));
+    assert_eq!(listed(&mut e, 0, NEWUTS, hidden, 100).0, EINVAL);
+}
+
 #[test]
 fn listns_checks_its_arguments_in_linux_s_order() {
     let mut e = Env::new();

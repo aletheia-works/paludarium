@@ -200,7 +200,9 @@ pub(crate) fn sys_listns(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// (`EINVAL` for none there is) only of those that one owns. `ENOENT` says
 /// that none is after the one named, among those of the kind if it asks for
 /// one kind only, or the owner's. One who may not see every namespace
-/// ([`sees_all`]) is shown its own only.
+/// ([`sees_all`]) is shown its own only, but the owner and what is after the
+/// one named are looked for among all, so these errors tell it, as in Linux,
+/// that a namespace is there.
 fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<u64, Errno> {
     if flags != 0 {
         return Err(Errno::EINVAL);

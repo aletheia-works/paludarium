@@ -10,21 +10,11 @@
 #
 # Keep the lines sorted. docs/design/quality.md describes the job.
 diff_processes linux::bpf_prog_context the verifier words two refusals another way (trusted R1; R3 and R4 memory, len pair)
-diff_processes linux::bpf_prog_corpus the verifier words a refusal another way (R3 and R4 memory, len pair)
-diff_processes linux::copy_out_socketpair a socketpair that fails leaves the array alone, so a bad one gives no EFAULT
 diff_processes linux::fanotify_init FAN_REPORT_PIDFD goes with FAN_REPORT_TID
 diff_processes linux::fanotify_pidfd_info FAN_REPORT_PIDFD goes with FAN_REPORT_TID; a reaped child still has a pidfd
 diff_processes linux::inotify_open_handles a thread's pidfd opened by its handle keeps PIDFD_THREAD in F_GETFL
-diff_processes linux::mqueue_notify mq_notify refuses signal 0
-diff_processes linux::processes_io_uring_cancel cancelling by an opcode out of range is EINVAL
-diff_processes linux::processes_io_uring_exit a process's requests are cancelled as it exits
-diff_processes linux::processes_io_uring_fs a failed mkdir or fsync cancels the requests linked to it
 diff_processes linux::processes_io_uring_net send and recv take IORING_RECVSEND_FIXED_BUF
 diff_processes linux::processes_pidfd_info PIDFD_GET_INFO has coredump_code (88 bytes); guest: it reads that as the supported mask
-diff_processes linux::processes_signal_userns a signal into a user namespace without a map has the sender's own uid
 diff_processes linux::processes_snmp there are no UDP-Lite lines any more
 diff_processes linux::processes_sockstat there are no UDP-Lite lines any more; guest: it stops reading where one is missing
-diff_processes linux::uring_futex a cancel of all futex waits counts both
-diff_processes linux::uring_send_zc SEND_ZC takes the notification's user_data in addr3
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl
-diff_processes linux::veth_ipv6_source about half of the TCP connections take the other of two equal paths than the route lookup gives

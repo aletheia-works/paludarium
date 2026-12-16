@@ -468,8 +468,11 @@ kernel.
   a page or with unknown nonzero bytes past the first version `E2BIG`; an
   unknown flag or `RESOLVE_*` flag, a mode without `O_CREAT` or `O_TMPFILE`
   or with more than the permission bits, `O_CREAT | O_DIRECTORY`, and
-  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW` and
-  `O_CLOEXEC` are `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
+  `O_PATH` with other flags than `O_DIRECTORY`, `O_NOFOLLOW`,
+  `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
+  opens regular files alone: another file is `EFTYPE`, before any permission
+  of it is asked and without waiting for a FIFO's other end, and with
+  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
   included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
@@ -478,6 +481,13 @@ kernel.
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
   and otherwise always finds the file, as if every name were cached.
+
+- `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
+  an empty path for the file the directory descriptor holds itself, any
+  kind of file and one held with `O_PATH` too, or for the working directory
+  (`AT_FDCWD`). It opens as that file's link in `/proc/self/fd` does, with
+  no `/proc` needed, and no `RESOLVE_*` flag refuses it. Without the flag an
+  empty path is `ENOENT`.
 
 - `close_range` closes the open descriptors from `first` to `last`, or with
   `CLOSE_RANGE_CLOEXEC` marks them close-on-exec. `CLOSE_RANGE_UNSHARE` first

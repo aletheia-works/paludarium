@@ -450,6 +450,11 @@ still follow 7.0 and are moving to master
   no device for it to stand for. A FIFO in a mounted host directory can be
   made on Linux hosts only, and connects only the guest's own openers, not
   host programs that open the same node.
+- **`open`'s flags, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  does not know `O_EMPTYPATH` (an empty path stays `ENOENT`, and `openat2`
+  gives `EINVAL`) or `OPENAT2_REGULAR` (`EINVAL`), which Linux master has
+  (31cf44efa6df, 8b82cacad92e). Unit tests cover them, not the differential
+  tests.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its

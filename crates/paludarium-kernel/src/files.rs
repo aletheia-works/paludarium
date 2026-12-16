@@ -32,9 +32,10 @@ pub(crate) struct Descriptor {
     pub(crate) path: Vec<u8>,
     cloexec: bool,
     /// Its open file description came from an open by path, which gives
-    /// it `O_LARGEFILE` ([`status_flags`]); a `dup` or `SCM_RIGHTS` copy
-    /// shares that, as it shares Linux's description.
-    opened: bool,
+    /// it `O_LARGEFILE` ([`status_flags`]), with those of [`OPEN_SHOWN`] it
+    /// had; a `dup` or `SCM_RIGHTS` copy shares that, as it shares Linux's
+    /// description.
+    opened: Option<u32>,
     /// What `getdents64` has returned from it, shared as the position is.
     listed: Arc<Mutex<Listed>>,
     /// The Landlock rights its open file description keeps
@@ -112,7 +113,7 @@ impl Descriptor {
             file,
             path: Vec::new(),
             cloexec,
-            opened: false,
+            opened: None,
             listed: Arc::default(),
             landlock: crate::landlock::FS,
             shown: None,
@@ -1137,7 +1138,7 @@ impl Files {
                 file,
                 path: Vec::new(),
                 cloexec,
-                opened: false,
+                opened: None,
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1163,7 +1164,7 @@ impl Files {
                 file,
                 path,
                 cloexec,
-                opened: true,
+                opened: Some(0),
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1216,7 +1217,7 @@ impl Files {
                 file,
                 path,
                 cloexec,
-                opened: false,
+                opened: None,
                 listed: Arc::default(),
                 landlock: crate::landlock::FS,
             },
@@ -1337,7 +1338,7 @@ impl Files {
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
-                        opened: false,
+                        opened: None,
                         listed: Arc::default(),
                         landlock: crate::landlock::FS,
                     },
@@ -7204,7 +7205,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         file,
                         path: Vec::new(),
                         cloexec,
-                        opened: false,
+                        opened: None,
                         listed: Arc::default(),
                         landlock: crate::landlock::FS,
                     },
@@ -7557,7 +7558,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     }
                 }
                 4 => {
-                    let direct = direct_io(&*d.file, &d.path, d.opened);
+                    let direct = direct_io(&*d.file, &d.path, d.opened.is_some());
                     crate::fasync::set_flags(c, &d.file, a[0], a[2] as u32, direct).map(|()| 0)
                 }
                 // F_NOTIFY: dnotify.
@@ -8845,7 +8846,7 @@ impl StatusFlags {
 /// `O_NOCTTY` and `O_TRUNC` (`do_dentry_open`), and `O_LARGEFILE` for a
 /// description opened by a path ([`Descriptor`]'s `opened`) or a memfd,
 /// which x86-64's `force_o_largefile` adds; an `O_PATH` file keeps only
-/// `O_DIRECTORY`, `O_NOFOLLOW` and `O_PATH`. Pipes, sockets, the kernel's
+/// `O_DIRECTORY`, `O_NOFOLLOW`, `O_EMPTYPATH` and `O_PATH`. Pipes, sockets, the kernel's
 /// own files and the host's standard streams, made with no open by path,
 /// have no `O_LARGEFILE`.
 fn status_flags(d: &Descriptor) -> u32 {
@@ -8854,12 +8855,12 @@ fn status_flags(d: &Descriptor) -> u32 {
     const O_NOFOLLOW: u32 = 0o400000;
     const O_CLOEXEC: u32 = 0o2000000;
     const OPEN_ONLY: u32 = 0o100 | 0o200 | 0o400 | 0o1000 | O_CLOEXEC;
-    let flags = d.file.flags();
+    let flags = d.file.flags() | d.opened.unwrap_or(0);
     if flags & O_PATH != 0 {
-        return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH);
+        return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_EMPTYPATH);
     }
     let any = d.file.as_any();
-    let opened = d.opened || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
+    let opened = d.opened.is_some() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
     // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`: `pidfs_alloc_file`
     // sets it again after `do_dentry_open` drops the flags of the open.
     // One opened by `open_by_handle_at` keeps `O_CLOEXEC` too, as
@@ -9208,7 +9209,7 @@ mod files_tests {
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
-            opened: true,
+            opened: Some(0),
             listed: Arc::default(),
             landlock: crate::landlock::FS,
         }
@@ -9410,6 +9411,17 @@ fn path_flags(flags: u32) -> u32 {
     }
     flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC)
 }
+/// `O_EMPTYPATH`, which takes an empty path for the file `openat`'s
+/// descriptor holds itself (Linux's 31cf44efa6df, after 7.0).
+const O_EMPTYPATH: u32 = 1 << 26;
+/// `OPENAT2_REGULAR`, a flag of `openat2` alone (8b82cacad92e): it is in the
+/// upper half, which the `int` of the others cannot have. [`open_how`] gives
+/// it among the `RESOLVE_*` flags, none of which has its bit.
+const OPENAT2_REGULAR: u64 = 1 << 32;
+const EFTYPE: Errno = Errno(134);
+/// The flags of an open by path that stay in its `f_flags` and that only its
+/// path's walk reads, so that the open file may not have kept them.
+const OPEN_SHOWN: u32 = O_EMPTYPATH | 0o400000; // O_NOFOLLOW
 /// `open`, `creat` and `openat` of `raw` from `dir`, and `openat2` with its
 /// `RESOLVE_*` flags `resolve` ([`resolve_scoped`]).
 pub(crate) fn open_at(
@@ -9436,6 +9448,13 @@ pub(crate) fn open_with(
     resolve: u64,
     reserve: bool,
 ) -> Result<(Option<u32>, Descriptor), Errno> {
+    let asked = flags as u32;
+    let flags = flags & !u64::from(O_EMPTYPATH);
+    if raw.is_empty() && asked & O_EMPTYPATH != 0 {
+        return open_empty(c, dir, asked, mode, resolve, reserve);
+    }
+    let regular = resolve & OPENAT2_REGULAR != 0;
+    let resolve = resolve & !OPENAT2_REGULAR;
     if resolve == 0
         && !raw.is_empty()
         && let Some(end) = c.files.gone_end(dir, &raw)?
@@ -9448,9 +9467,12 @@ pub(crate) fn open_with(
             let fd = reserve
                 .then(|| c.files.reserve(c.group.nofile()))
                 .transpose()?;
-            return match opened
-                .and_then(|file| Ok((file, landlock_after_open(c, &end.path, flags)?)))
-            {
+            return match opened.and_then(|file| {
+                if regular && file.stat()?.mode & 0o170000 != 0o100000 {
+                    return Err(EFTYPE);
+                }
+                Ok((file, landlock_after_open(c, &end.path, flags)?))
+            }) {
                 Ok((file, landlock)) => Ok((
                     fd,
                     Descriptor {
@@ -9461,7 +9483,7 @@ pub(crate) fn open_with(
                         file,
                         path: end.path,
                         cloexec: flags & 0x80000 != 0,
-                        opened: true,
+                        opened: Some(asked & OPEN_SHOWN),
                         listed: Arc::default(),
                         landlock,
                     },
@@ -9519,6 +9541,13 @@ pub(crate) fn open_with(
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| made.map_or(Ok(()), Err))
         .and_then(|()| create_in_sticky(c, &p, flags))
+        .and_then(|()| {
+            if regular {
+                only_regular(c, dir, &raw, &p, flags)
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
     {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
@@ -9577,7 +9606,7 @@ pub(crate) fn open_with(
                     file,
                     path,
                     cloexec,
-                    opened: true,
+                    opened: Some(asked & OPEN_SHOWN),
                     listed: Arc::default(),
                     landlock,
                 },
@@ -9589,6 +9618,65 @@ pub(crate) fn open_with(
             }
             Err(error)
         }
+    }
+}
+/// An open of an empty path with `O_EMPTYPATH`: of the file the descriptor
+/// `dir` holds itself, or of the working directory, as since Linux's
+/// 31cf44efa6df (`LOOKUP_EMPTY`). The walk has no name to look up, so what
+/// the `RESOLVE_*` flags refuse is not there, and neither root nor `/proc`
+/// matters: the file opens again as its link in `/proc/self/fd` opens it.
+fn open_empty(
+    c: &mut Context<'_>,
+    dir: u64,
+    asked: u32,
+    mode: u32,
+    resolve: u64,
+    reserve: bool,
+) -> Result<(Option<u32>, Descriptor), Errno> {
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const O_NOFOLLOW: u32 = 0o400000;
+    let cwd = dir as i32 == -100;
+    let raw = if cwd {
+        b".".to_vec()
+    } else {
+        c.files.descriptor(dir)?;
+        format!("/proc/self/fd/{}", dir as u32).into_bytes()
+    };
+    // The link is this call's way to the file, not a link the caller named.
+    let flags = u64::from(asked & !(O_NOFOLLOW | O_EMPTYPATH));
+    let resolve = resolve & OPENAT2_REGULAR;
+    // The kernel's own `/proc`, whatever the caller's root holds there.
+    let mut rooted = None;
+    if !cwd && c.files.root() != b"/" {
+        let machine = c.files.cloned(None, false);
+        machine.enter_root();
+        rooted = Some(std::mem::replace(&mut *c.files, machine));
+    }
+    let opened = open_with(c, AT_FDCWD, raw, flags, mode, resolve, reserve);
+    if let Some(files) = rooted {
+        *c.files = files;
+    }
+    let (fd, mut opened) = opened?;
+    opened.opened = Some(asked & OPEN_SHOWN);
+    Ok((fd, opened))
+}
+/// `OPENAT2_REGULAR`: `do_open` refuses a file that is not a regular one
+/// (`EFTYPE`) before it asks for any permission of the file, and so before
+/// its open has an effect. The walk to it comes first, and what `O_CREAT`
+/// finds: `EEXIST` with `O_EXCL`, and `EISDIR`.
+fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> Result<(), Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        return Ok(());
+    }
+    let follow = flags & O_NOFOLLOW == 0;
+    crate::permissions::search(c.files, &c.process.credentials, dir, raw, follow)?;
+    match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
+        Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
+        Ok(kind) if kind != 0o100000 => Err(EFTYPE),
+        _ => Ok(()),
     }
 }
 /// `do_open`'s check of an `O_CREAT` open of a file that is there already
@@ -9730,7 +9818,7 @@ pub(crate) fn copy_struct(
 /// version) and `build_open_flags` checks it: unlike `openat`, an unknown
 /// flag, a mode without `O_CREAT` or `O_TMPFILE` or with more than the
 /// permission bits, and `O_PATH` with other flags than `O_DIRECTORY`,
-/// `O_NOFOLLOW` and `O_CLOEXEC` are all `EINVAL`.
+/// `O_NOFOLLOW`, `O_EMPTYPATH` and `O_CLOEXEC` are all `EINVAL`.
 fn openat2(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const OPEN_HOW_SIZE_VER0: u64 = 24;
     let how = copy_struct(c, a[2], a[3], OPEN_HOW_SIZE_VER0)?;
@@ -9756,10 +9844,12 @@ pub(crate) fn open_how(
     const O_PATH: u64 = 0o10000000;
     const O_TMPFILE: u64 = 0o20000000;
     // Linux's `VALID_OPEN_FLAGS`: the access mode and every flag from
-    // `O_CREAT` to `__O_TMPFILE`.
-    const VALID_OPEN_FLAGS: u64 = 0o37777703;
+    // `O_CREAT` to `__O_TMPFILE`, and `O_EMPTYPATH`.
+    const VALID_OPEN_FLAGS: u64 = 0o37777703 | O_EMPTYPATH as u64;
     const VALID_RESOLVE_FLAGS: u64 = 0x3f;
-    let mut flags = flags;
+    const O_PATH_FLAGS: u64 = O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC | O_EMPTYPATH as u64;
+    let regular = flags & OPENAT2_REGULAR;
+    let mut flags = flags & !OPENAT2_REGULAR;
     if flags & !O_CLOEXEC & !VALID_OPEN_FLAGS != 0 || resolve & !VALID_RESOLVE_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
@@ -9779,7 +9869,10 @@ pub(crate) fn open_how(
     if flags & O_TMPFILE != 0 && (flags & O_DIRECTORY == 0 || flags & 3 == 0) {
         return Err(Errno::EINVAL);
     }
-    if flags & O_PATH != 0 && flags & !(O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC) != 0 {
+    // No file is both, and `O_PATH` takes few other flags.
+    if regular != 0 && flags & (O_DIRECTORY | O_PATH) != 0
+        || flags & O_PATH != 0 && flags & !O_PATH_FLAGS != 0
+    {
         return Err(Errno::EINVAL);
     }
     // `RESOLVE_CACHED` would only look in the dentry cache, so an open that
@@ -9797,7 +9890,7 @@ pub(crate) fn open_how(
     } else {
         string(c, at)?
     };
-    Ok((flags, resolve & !RESOLVE_CACHED, raw))
+    Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
 }
 /// The mount `path` is on, for `RESOLVE_NO_XDEV`: procfs, devtmpfs and
 /// devpts, which Linux mounts at `/proc`, `/dev` and `/dev/pts`, or the
@@ -10695,8 +10788,13 @@ fn reopen_descriptor(
     const ENXIO: Errno = Errno(6);
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP).
+    // `O_PATH` takes it as it is (`do_o_path` asks no `may_open`).
     if d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
-        return Err(Errno(40));
+        return match flags & (O_PATH | 0o200000) {
+            O_PATH => Ok((d.file, d.path)),
+            0 | 0o200000 => Err(Errno(40)),
+            _ => Err(Errno::ENOTDIR),
+        };
     }
     if let Some(memfd) = d
         .file
@@ -11663,7 +11761,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
-            opened: true,
+            opened: Some(0),
             listed: Arc::default(),
             landlock: crate::landlock::FS,
         })));
@@ -11680,7 +11778,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         file,
         path: p.to_vec(),
         cloexec: false,
-        opened: true,
+        opened: Some(0),
         listed: Arc::default(),
         landlock: crate::landlock::FS,
     })))

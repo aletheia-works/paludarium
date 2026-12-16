@@ -1608,6 +1608,151 @@ fn statx_fills_the_stat_fields() {
     assert_eq!(f.ret(332, &[fd, 0, 0, 0x7ff, out]), errno(Errno::EFAULT));
     assert_eq!(f.ret(332, &[fd, 0, 0x1000, 0x7ff, 1]), errno(Errno::EFAULT));
 }
+/// `O_EMPTYPATH` opens the file a descriptor holds itself, as Linux has done
+/// since its 31cf44efa6df; 7.0 gives `ENOENT` for the empty path.
+#[test]
+fn an_empty_path_opens_the_file_a_descriptor_holds() {
+    const EMPTYPATH: u64 = 1 << 26;
+    const PATH: u64 = 0o10000000;
+    const NOFOLLOW: u64 = 0o400000;
+    const DIRECTORY: u64 = 0o200000;
+    const CREAT: u64 = 0o100;
+    let cwd = -100i64 as u64;
+    let (enoent, eisdir) = (errno(Errno::ENOENT), errno(Errno::EISDIR));
+    let mut f = fixture();
+    let (empty, file, dir, link, how) = (DATA, DATA + 8, DATA + 16, DATA + 24, DATA + 0x100);
+    for (at, text) in [(empty, "\0"), (file, "/f\0"), (dir, "/d\0"), (link, "/l\0")] {
+        f.mem.write(GuestAddr(at), text.as_bytes()).unwrap();
+    }
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(88, &[file, link]), 0);
+    let written = f.ret(2, &[file, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[written, file, 3]), 3);
+    let held = f.ret(2, &[file, PATH, 0]);
+    let flags = |f: &mut Fixture, fd: u64| {
+        assert!(fd < 1024, "{fd:#x}");
+        f.ret(72, &[fd, 3, 0])
+    };
+    // Without the flag there is no such name; with it the file opens again,
+    // from its start, and `F_GETFL` shows the flag and `O_NOFOLLOW`.
+    assert_eq!(f.ret(257, &[held, empty, 0]), enoent);
+    let again = f.ret(257, &[held, empty, 2 | EMPTYPATH | NOFOLLOW, 0]);
+    assert_eq!(flags(&mut f, again), 0o100002 | EMPTYPATH | NOFOLLOW);
+    assert_eq!(f.ret(0, &[again, DATA + 0x200, 8]), 3);
+    let named = f.ret(2, &[file, EMPTYPATH, 0]);
+    assert_eq!(flags(&mut f, named), 0o100000 | EMPTYPATH);
+    let path = f.ret(257, &[held, empty, PATH | EMPTYPATH, 0]);
+    assert_eq!(flags(&mut f, path), PATH | EMPTYPATH);
+    assert_eq!(f.ret(257, &[999, empty, EMPTYPATH, 0]), errno(Errno::EBADF));
+    // What a path to the file would refuse, and the working directory.
+    let enotdir = errno(Errno::ENOTDIR);
+    assert_eq!(f.ret(257, &[held, empty, EMPTYPATH | DIRECTORY]), enotdir);
+    assert_eq!(
+        f.ret(257, &[held, empty, EMPTYPATH | CREAT | 0o200]),
+        errno(Errno(17))
+    );
+    let here = f.ret(2, &[empty, EMPTYPATH | DIRECTORY, 0]);
+    assert!(here < 1024, "{here:#x}");
+    assert_eq!(f.ret(2, &[empty, EMPTYPATH | 1, 0]), eisdir);
+    assert_eq!(f.ret(2, &[empty, EMPTYPATH | CREAT, 0]), eisdir);
+    // A symbolic link held itself: `O_PATH` alone takes it.
+    let held_link = f.ret(2, &[link, PATH | NOFOLLOW, 0]);
+    let eloop = errno(Errno(40));
+    assert_eq!(f.ret(257, &[held_link, empty, EMPTYPATH]), eloop);
+    assert!(f.ret(257, &[held_link, empty, EMPTYPATH | PATH]) < 1024);
+    // `openat2` takes it too, its `RESOLVE_*` flags refuse nothing here
+    // (`RESOLVE_NO_MAGICLINKS`, `RESOLVE_BENEATH`).
+    let openat2 = |f: &mut Fixture, dir: u64, path: u64, flags: u64, resolve: u64| {
+        for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(how + i as u64 * 8), &word.to_le_bytes())
+                .unwrap();
+        }
+        f.ret(437, &[dir, path, how, 24])
+    };
+    for resolve in [0, 2, 8] {
+        assert!(openat2(&mut f, held, empty, EMPTYPATH, resolve) < 1024);
+    }
+    assert!(openat2(&mut f, held, empty, EMPTYPATH | PATH, 0) < 1024);
+    // Under a root without `/proc`, and once the file has no name.
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(f.ret(161, &[dir]), 0);
+    let gone = f.ret(257, &[held, empty, EMPTYPATH, 0]);
+    assert!(gone < 1024, "{gone:#x}");
+    assert_eq!(f.ret(0, &[gone, DATA + 0x200, 8]), 3);
+    assert_eq!(f.ret(2, &[file, 0, 0]), enoent);
+    assert_eq!(openat2(&mut f, cwd, empty, 0, 0), enoent);
+}
+/// `OPENAT2_REGULAR` opens regular files alone, as `openat2` has since
+/// Linux's 8b82cacad92e; to 7.0 it is an unknown flag (`EINVAL`).
+#[test]
+fn openat2_opens_only_a_regular_file_when_asked() {
+    const REGULAR: u64 = 1 << 32;
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    const NOFOLLOW: u64 = 0o400000;
+    let cwd = -100i64 as u64;
+    let mut f = fixture();
+    let mut at = DATA + 0x200;
+    let mut text = |f: &mut Fixture, s: &str| {
+        let here = at;
+        f.mem.write(GuestAddr(here), s.as_bytes()).unwrap();
+        f.mem.write(GuestAddr(here + s.len() as u64), &[0]).unwrap();
+        at += 32;
+        here
+    };
+    let open = |f: &mut Fixture, path: u64, flags: u64, resolve: u64| {
+        let mode = if flags & CREAT != 0 { 0o600 } else { 0 };
+        for (i, word) in [flags, mode, resolve].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(DATA + i as u64 * 8), &word.to_le_bytes())
+                .unwrap();
+        }
+        f.ret(437, &[cwd, path, DATA, 24])
+    };
+    let eftype = errno(Errno(134));
+    let einval = errno(Errno::EINVAL);
+    let (file, dir, link) = (text(&mut f, "/f"), text(&mut f, "/d"), text(&mut f, "/l"));
+    let fifo = text(&mut f, "/p");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(88, &[file, link]), 0);
+    assert_eq!(f.ret(133, &[fifo, 0o010600, 0]), 0);
+    // It makes a file, opens it and one a link leads to.
+    let made = open(&mut f, file, REGULAR | CREAT | 2, 0);
+    assert!(made < 1024, "{made:#x}");
+    assert_eq!(f.ret(72, &[made, 3, 0]), 0o100002);
+    assert!(open(&mut f, link, REGULAR, 0) < 1024);
+    assert!(open(&mut f, file, REGULAR, 4) < 1024); // RESOLVE_NO_SYMLINKS
+    let status = text(&mut f, "/proc/self/status");
+    assert!(open(&mut f, status, REGULAR, 0) < 1024);
+    // Nothing else, and a FIFO without waiting for its other end.
+    let devices = ["/dev/null", "/dev/ptmx", "/proc/self/fd", "/dev"];
+    let others = devices.map(|name| text(&mut f, name));
+    for path in [dir, fifo].into_iter().chain(others) {
+        assert_eq!(open(&mut f, path, REGULAR, 0), eftype, "{path:#x}");
+        assert_eq!(open(&mut f, path, REGULAR, 2), eftype, "{path:#x}");
+    }
+    assert_eq!(open(&mut f, link, REGULAR | NOFOLLOW, 0), eftype);
+    // What `O_CREAT` finds comes first.
+    for flags in [CREAT, REGULAR | CREAT] {
+        assert_eq!(open(&mut f, dir, flags, 0), errno(Errno::EISDIR));
+    }
+    let eexist = errno(Errno(17));
+    assert_eq!(open(&mut f, fifo, REGULAR | CREAT | EXCL, 0), eexist);
+    assert_eq!(open(&mut f, fifo, REGULAR | CREAT, 0), eftype);
+    // Not with `O_DIRECTORY` or `O_PATH`, and no flag past it.
+    for flags in [0o200000, 0o10000000, 1 << 33, 1 << 27] {
+        assert_eq!(open(&mut f, file, REGULAR | flags, 0), einval, "{flags:#o}");
+    }
+    // `open` has no such flag: what is above its `int` is not read.
+    assert!(f.ret(2, &[dir, REGULAR, 0]) < 1024);
+    // A file not to be read is `EACCES`, another `EFTYPE` before that.
+    assert_eq!(f.ret(90, &[file, 0]), 0);
+    assert_eq!(f.ret(90, &[fifo, 0]), 0);
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+    assert_eq!(open(&mut f, file, REGULAR, 0), errno(Errno::EACCES));
+    assert_eq!(open(&mut f, fifo, REGULAR, 0), eftype);
+}
 #[test]
 fn close_range_marks_closes_and_unshares_the_table() {
     let mut f = fixture();

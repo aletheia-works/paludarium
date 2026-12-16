@@ -408,8 +408,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   より厳しく調べます。24 バイトに満たない大きさは `EINVAL`、1 ページを超えるものや、
   最初の版より後ろに 0 でない未知のバイトがあるものは `E2BIG` です。未知のフラグや
   `RESOLVE_*` フラグ、`O_CREAT` も `O_TMPFILE` もないのに付けたモードや許可ビットを
-  超えるモード、`O_CREAT | O_DIRECTORY`、`O_DIRECTORY`・`O_NOFOLLOW`・`O_CLOEXEC`
-  以外のフラグを伴う `O_PATH` は `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
+  超えるモード、`O_CREAT | O_DIRECTORY`、`O_DIRECTORY`・`O_NOFOLLOW`・
+  `O_EMPTYPATH`・`O_CLOEXEC` 以外のフラグを伴う `O_PATH` は `EINVAL` です。
+  `OPENAT2_REGULAR` を付けると通常のファイルだけを開きます。ほかのファイルは、その
+  許可を調べる前に、FIFO の相手も待たずに `EFTYPE` になり、`O_DIRECTORY` や `O_PATH` と
+  一緒なら `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
   リンクを、`RESOLVE_NO_MAGICLINKS` は `/proc/self/fd` のリンクや `exe`・`cwd`・`root` を
   たどりません（`ELOOP`）。`RESOLVE_NO_XDEV` は `/proc` や `/dev` も含めてマウントを
   越えません（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、
@@ -418,6 +421,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EXDEV`）。両方のスコープのフラグを付けると `EINVAL` です。`RESOLVE_CACHED` は
   `O_CREAT`、`O_TRUNC`、`O_TMPFILE` と一緒なら `EAGAIN` で、それ以外はすべての名前が
   キャッシュにあるものとして常にファイルを見つけます。
+
+- `O_EMPTYPATH` を付けた `open`、`openat`、`openat2` と `io_uring` のオープンは、空のパスを、
+  ディレクトリのディスクリプタが持つファイルそのもの（種類は問わず、`O_PATH` で持つものも）、
+  `AT_FDCWD` なら作業ディレクトリとして開きます。`/proc/self/fd` のそのリンクを開くのと
+  同じですが、`/proc` は要らず、どの `RESOLVE_*` フラグにも拒まれません。このフラグが
+  なければ、空のパスは `ENOENT` です。
 
 - `close_range` は `first` から `last` までの開いているディスクリプタを閉じ、
   `CLOSE_RANGE_CLOEXEC` なら閉じずに close-on-exec を付けます。`CLOSE_RANGE_UNSHARE`
